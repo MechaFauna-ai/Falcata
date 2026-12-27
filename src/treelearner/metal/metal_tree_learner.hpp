@@ -147,6 +147,8 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief Wait for committed command buffer and materialize Tree splits on host. */
   std::unique_ptr<Tree> FinalizeCompleteDeviceTreeAsync(AsyncTreeJob* job);
 
+  static bool ValidateAllPipelines();
+
  protected:
   bool IsCUDATreeLearner() const override { return true; }
 

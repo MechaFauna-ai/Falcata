@@ -14,6 +14,7 @@
 #include <Falcata/utils/quadrature_shap.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -4566,6 +4567,22 @@ DEFINE_TREESHAP_LS(n16_f64_d32_dev, 2u, 16u, 32u, false, 1)
 #undef DEFINE_TREESHAP_LS
 )MSL";
 
+struct MetalPipelineUnavailable {};
+
+struct ScopedComputeEncoder {
+  id<MTLComputeCommandEncoder> enc = nil;
+  explicit ScopedComputeEncoder(id<MTLComputeCommandEncoder> e) : enc(e) {}
+  ~ScopedComputeEncoder() { end(); }
+  void end() {
+    if (enc != nil) {
+      [enc endEncoding];
+      enc = nil;
+    }
+  }
+  ScopedComputeEncoder(const ScopedComputeEncoder&) = delete;
+  ScopedComputeEncoder& operator=(const ScopedComputeEncoder&) = delete;
+};
+
 class MetalPredRuntime {
  public:
   static MetalPredRuntime& Instance() {
@@ -4574,116 +4591,386 @@ class MetalPredRuntime {
   }
 
   bool available() const { return available_; }
-  bool shap_available() const { return available_ && shap_available_; }
+  bool shap_available() const { return available_; }
   bool profile_enabled() const { return profile_enabled_; }
   id<MTLDevice> device() const { return device_; }
   id<MTLCommandQueue> queue() const { return queue_; }
   size_t page_size() const { return page_size_; }
 
-  id<MTLComputePipelineState> pso_n8_det_1t() const { return pso_n8_det_1t_; }
-  id<MTLComputePipelineState> pso_n8_1t() const { return pso_n8_1t_; }
-  id<MTLComputePipelineState> pso_n8_2t() const { return pso_n8_2t_; }
-  id<MTLComputePipelineState> pso_n8_4t_ilp2() const { return pso_n8_4t_ilp2_; }
-  id<MTLComputePipelineState> pso_n8_4t_ilp4_tgx16k() const { return pso_n8_4t_ilp4_tgx16k_; }
-  id<MTLComputePipelineState> pso_n8_8t() const { return pso_n8_8t_; }
-  id<MTLComputePipelineState> pso_n8_16t() const { return pso_n8_16t_; }
-  id<MTLComputePipelineState> pso_leaf_n8() const { return pso_leaf_n8_; }
-
-  id<MTLComputePipelineState> pso_n8_fast_1t() const { return pso_n8_fast_1t_; }
-  id<MTLComputePipelineState> pso_n8_fast_2t() const { return pso_n8_fast_2t_; }
-  id<MTLComputePipelineState> pso_n8_fast_4t_ilp2() const { return pso_n8_fast_4t_ilp2_; }
-  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k() const { return pso_n8_fast_4t_ilp4_tgx16k_; }
-  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_tile() const {
-    return pso_n8_fast_4t_ilp4_tgx16k_tile_;
+  id<MTLComputePipelineState> pso_n8_det_1t() const { return GetPSO(kN8Det1t, "infer_n8_det_1t"); }
+  id<MTLComputePipelineState> pso_n8_1t() const { return GetPSO(kN8_1t, "infer_n8_1t"); }
+  id<MTLComputePipelineState> pso_n8_2t() const { return GetPSO(kN8_2t, "infer_n8_2t"); }
+  id<MTLComputePipelineState> pso_n8_4t_ilp2() const { return GetPSO(kN8_4tIlp2, "infer_n8_4t_ilp2"); }
+  id<MTLComputePipelineState> pso_n8_4t_ilp4_tgx16k() const {
+    return GetPSO(kN8_4tIlp4Tgx16k, "infer_n8_4t_ilp4_tgx16k");
   }
-  id<MTLComputePipelineState> pso_reduce_tiles() const { return pso_reduce_tiles_; }
-  id<MTLComputePipelineState> pso_n8_fast_8t() const { return pso_n8_fast_8t_; }
-  id<MTLComputePipelineState> pso_n8_fast_16t() const { return pso_n8_fast_16t_; }
+  id<MTLComputePipelineState> pso_n8_8t() const { return GetPSO(kN8_8t, "infer_n8_8t"); }
+  id<MTLComputePipelineState> pso_n8_16t() const { return GetPSO(kN8_16t, "infer_n8_16t"); }
+  id<MTLComputePipelineState> pso_leaf_n8() const { return GetPSO(kLeafN8, "infer_leaf_n8"); }
+
+  id<MTLComputePipelineState> pso_n8_fast_1t() const { return GetPSO(kN8Fast1t, "infer_n8_fast_1t"); }
+  id<MTLComputePipelineState> pso_n8_fast_2t() const { return GetPSO(kN8Fast2t, "infer_n8_fast_2t"); }
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp2() const {
+    return GetPSO(kN8Fast4tIlp2, "infer_n8_fast_4t_ilp2");
+  }
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k() const {
+    return GetPSO(kN8Fast4tIlp4Tgx16k, "infer_n8_fast_4t_ilp4_tgx16k");
+  }
+  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_tile() const {
+    return GetPSO(kN8Fast4tIlp4Tgx16kTile, "infer_n8_fast_4t_ilp4_tgx16k_tile");
+  }
+  id<MTLComputePipelineState> pso_reduce_tiles() const { return GetPSO(kReduceTiles, "infer_reduce_tiles"); }
+  id<MTLComputePipelineState> pso_n8_fast_8t() const { return GetPSO(kN8Fast8t, "infer_n8_fast_8t"); }
+  id<MTLComputePipelineState> pso_n8_fast_16t() const { return GetPSO(kN8Fast16t, "infer_n8_fast_16t"); }
   id<MTLComputePipelineState> pso_n8_fast_lockstep_tgxT64() const {
-    return pso_n8_fast_lockstep_tgxT64_;
+    return GetPSO(kN8FastLockstepTgxT64, "infer_n8_fast_lockstep_ilp8_tgxT64");
   }
 
   id<MTLComputePipelineState> pso_eytz_1t_T128(bool d6) const {
-    return d6 ? pso_eytz6_1t_ilp8_T128_ : pso_eytz8_1t_ilp8_T128_;
+    return d6 ? GetPSO(kEytz6_1tIlp8T128, "eytz6_1t_ilp8_T128")
+              : GetPSO(kEytz8_1tIlp8T128, "eytz8_1t_ilp8_T128");
   }
   id<MTLComputePipelineState> pso_eytz_2t_T64(bool d6) const {
-    return d6 ? pso_eytz6_2t_lockstep_ilp8_T64_ : pso_eytz8_2t_lockstep_ilp8_T64_;
+    return d6 ? GetPSO(kEytz6_2tLockstepIlp8T64, "eytz6_2t_lockstep_ilp8_T64")
+              : GetPSO(kEytz8_2tLockstepIlp8T64, "eytz8_2t_lockstep_ilp8_T64");
   }
   id<MTLComputePipelineState> pso_eytz_4t_T64(bool d6) const {
-    return d6 ? pso_eytz6_4t_lockstep_ilp8_T64_ : pso_eytz8_4t_lockstep_ilp8_T64_;
+    return d6 ? GetPSO(kEytz6_4tLockstepIlp8T64, "eytz6_4t_lockstep_ilp8_T64")
+              : GetPSO(kEytz8_4tLockstepIlp8T64, "eytz8_4t_lockstep_ilp8_T64");
   }
   id<MTLComputePipelineState> pso_eytz_8t_T32(bool d6) const {
-    return d6 ? pso_eytz6_8t_lockstep_ilp8_T32_ : pso_eytz8_8t_lockstep_ilp8_T32_;
+    return d6 ? GetPSO(kEytz6_8tLockstepIlp8T32, "eytz6_8t_lockstep_ilp8_T32")
+              : GetPSO(kEytz8_8tLockstepIlp8T32, "eytz8_8t_lockstep_ilp8_T32");
   }
   id<MTLComputePipelineState> pso_eytz_k_T64(bool d6) const {
-    return d6 ? pso_eytz6_k_tgxT64_ : pso_eytz8_k_tgxT64_;
+    return d6 ? GetPSO(kEytz6KTgxT64, "eytz6_k_tgxT64")
+              : GetPSO(kEytz8KTgxT64, "eytz8_k_tgxT64");
   }
   id<MTLComputePipelineState> pso_eytz_dev_16t(bool d6) const {
-    return d6 ? pso_eytz6_dev_16t_ : pso_eytz8_dev_16t_;
+    return d6 ? GetPSO(kEytz6Dev16t, "eytz6_dev_16t")
+              : GetPSO(kEytz8Dev16t, "eytz8_dev_16t");
   }
 
-  id<MTLComputePipelineState> pso_n16_f32_det_1t() const { return pso_n16_f32_det_1t_; }
-  id<MTLComputePipelineState> pso_n16_f32_1t() const { return pso_n16_f32_1t_; }
-  id<MTLComputePipelineState> pso_n16_f32_2t() const { return pso_n16_f32_2t_; }
-  id<MTLComputePipelineState> pso_n16_f32_4t() const { return pso_n16_f32_4t_; }
-  id<MTLComputePipelineState> pso_n16_f32_8t() const { return pso_n16_f32_8t_; }
-  id<MTLComputePipelineState> pso_n16_f32_16t() const { return pso_n16_f32_16t_; }
-  id<MTLComputePipelineState> pso_leaf_n16_f32() const { return pso_leaf_n16_f32_; }
+  id<MTLComputePipelineState> pso_n16_f32_det_1t() const {
+    return GetPSO(kN16F32Det1t, "infer_n16_f32_det_1t");
+  }
+  id<MTLComputePipelineState> pso_n16_f32_1t() const { return GetPSO(kN16F32_1t, "infer_n16_f32_1t"); }
+  id<MTLComputePipelineState> pso_n16_f32_2t() const { return GetPSO(kN16F32_2t, "infer_n16_f32_2t"); }
+  id<MTLComputePipelineState> pso_n16_f32_4t() const { return GetPSO(kN16F32_4t, "infer_n16_f32_4t"); }
+  id<MTLComputePipelineState> pso_n16_f32_8t() const { return GetPSO(kN16F32_8t, "infer_n16_f32_8t"); }
+  id<MTLComputePipelineState> pso_n16_f32_16t() const { return GetPSO(kN16F32_16t, "infer_n16_f32_16t"); }
+  id<MTLComputePipelineState> pso_leaf_n16_f32() const { return GetPSO(kLeafN16F32, "infer_leaf_n16_f32"); }
 
-  id<MTLComputePipelineState> pso_n16_f64_det_1t() const { return pso_n16_f64_det_1t_; }
-  id<MTLComputePipelineState> pso_n16_f64_1t() const { return pso_n16_f64_1t_; }
-  id<MTLComputePipelineState> pso_n16_f64_2t() const { return pso_n16_f64_2t_; }
-  id<MTLComputePipelineState> pso_n16_f64_4t() const { return pso_n16_f64_4t_; }
-  id<MTLComputePipelineState> pso_n16_f64_8t() const { return pso_n16_f64_8t_; }
-  id<MTLComputePipelineState> pso_n16_f64_16t() const { return pso_n16_f64_16t_; }
-  id<MTLComputePipelineState> pso_leaf_n16_f64() const { return pso_leaf_n16_f64_; }
+  id<MTLComputePipelineState> pso_n16_f64_det_1t() const {
+    return GetPSO(kN16F64Det1t, "infer_n16_f64_det_1t");
+  }
+  id<MTLComputePipelineState> pso_n16_f64_1t() const { return GetPSO(kN16F64_1t, "infer_n16_f64_1t"); }
+  id<MTLComputePipelineState> pso_n16_f64_2t() const { return GetPSO(kN16F64_2t, "infer_n16_f64_2t"); }
+  id<MTLComputePipelineState> pso_n16_f64_4t() const { return GetPSO(kN16F64_4t, "infer_n16_f64_4t"); }
+  id<MTLComputePipelineState> pso_n16_f64_8t() const { return GetPSO(kN16F64_8t, "infer_n16_f64_8t"); }
+  id<MTLComputePipelineState> pso_n16_f64_16t() const { return GetPSO(kN16F64_16t, "infer_n16_f64_16t"); }
+  id<MTLComputePipelineState> pso_leaf_n16_f64() const { return GetPSO(kLeafN16F64, "infer_leaf_n16_f64"); }
 
-  id<MTLComputePipelineState> pso_transpose_f32() const { return pso_transpose_f32_; }
-  id<MTLComputePipelineState> pso_transpose_f64() const { return pso_transpose_f64_; }
+  id<MTLComputePipelineState> pso_transpose_f32() const {
+    return GetPSO(kTransposeF32, "transpose_colmajor_f32");
+  }
+  id<MTLComputePipelineState> pso_transpose_f64() const {
+    return GetPSO(kTransposeF64, "transpose_colmajor_f64");
+  }
 
   id<MTLComputePipelineState> pso_eytz_det_1t_T128(bool d6) const {
-    return d6 ? pso_eytz6_det_1t_ilp8_T128_ : pso_eytz8_det_1t_ilp8_T128_;
+    return d6 ? GetPSO(kEytz6Det1tIlp8T128, "eytz6_det_1t_ilp8_T128")
+              : GetPSO(kEytz8Det1tIlp8T128, "eytz8_det_1t_ilp8_T128");
   }
   id<MTLComputePipelineState> pso_eytz_det_1t_T64(bool d6) const {
-    return d6 ? pso_eytz6_det_1t_ilp8_T64_ : pso_eytz8_det_1t_ilp8_T64_;
+    return d6 ? GetPSO(kEytz6Det1tIlp8T64, "eytz6_det_1t_ilp8_T64")
+              : GetPSO(kEytz8Det1tIlp8T64, "eytz8_det_1t_ilp8_T64");
   }
   id<MTLComputePipelineState> pso_eytz_det_1t_T32(bool d6) const {
-    return d6 ? pso_eytz6_det_1t_ilp8_T32_ : pso_eytz8_det_1t_ilp8_T32_;
+    return d6 ? GetPSO(kEytz6Det1tIlp8T32, "eytz6_det_1t_ilp8_T32")
+              : GetPSO(kEytz8Det1tIlp8T32, "eytz8_det_1t_ilp8_T32");
   }
   id<MTLComputePipelineState> pso_eytz_k_det_T64(bool d6) const {
-    return d6 ? pso_eytz6_k_det_tgxT64_ : pso_eytz8_k_det_tgxT64_;
+    return d6 ? GetPSO(kEytz6KDetTgxT64, "eytz6_k_det_tgxT64")
+              : GetPSO(kEytz8KDetTgxT64, "eytz8_k_det_tgxT64");
   }
-  id<MTLComputePipelineState> pso_n8_det_ilp4_tgxT64() const { return pso_n8_det_ilp4_tgxT64_; }
+  id<MTLComputePipelineState> pso_n8_det_ilp4_tgxT64() const {
+    return GetPSO(kN8DetIlp4TgxT64, "infer_n8_det_ilp4_tgxT64");
+  }
 
-  id<MTLComputePipelineState> pso_leaf_n8_tiled_tgx32() const { return pso_leaf_n8_tiled_tgx32_; }
-  id<MTLComputePipelineState> pso_leaf_n8_tiled() const { return pso_leaf_n8_tiled_; }
-  id<MTLComputePipelineState> pso_leaf_n16_f32_tiled() const { return pso_leaf_n16_f32_tiled_; }
-  id<MTLComputePipelineState> pso_leaf_n16_f64_tiled() const { return pso_leaf_n16_f64_tiled_; }
+  id<MTLComputePipelineState> pso_leaf_n8_tiled_tgx32() const {
+    return GetPSO(kLeafN8TiledTgx32, "infer_leaf_n8_tiled_tgx32");
+  }
+  id<MTLComputePipelineState> pso_leaf_n8_tiled() const {
+    return GetPSO(kLeafN8Tiled, "infer_leaf_n8_tiled");
+  }
+  id<MTLComputePipelineState> pso_leaf_n16_f32_tiled() const {
+    return GetPSO(kLeafN16F32Tiled, "infer_leaf_n16_f32_tiled");
+  }
+  id<MTLComputePipelineState> pso_leaf_n16_f64_tiled() const {
+    return GetPSO(kLeafN16F64Tiled, "infer_leaf_n16_f64_tiled");
+  }
 
   id<MTLComputePipelineState> pso_eytz_es_bin_T64(bool d6) const {
-    return d6 ? pso_eytz6_es_bin_tgxT64_ : pso_eytz8_es_bin_tgxT64_;
+    return d6 ? GetPSO(kEytz6EsBinTgxT64, "eytz6_es_bin_tgxT64")
+              : GetPSO(kEytz8EsBinTgxT64, "eytz8_es_bin_tgxT64");
   }
   id<MTLComputePipelineState> pso_eytz_es_multi_T64(bool d6) const {
-    return d6 ? pso_eytz6_es_multi_tgxT64_ : pso_eytz8_es_multi_tgxT64_;
+    return d6 ? GetPSO(kEytz6EsMultiTgxT64, "eytz6_es_multi_tgxT64")
+              : GetPSO(kEytz8EsMultiTgxT64, "eytz8_es_multi_tgxT64");
   }
-  id<MTLComputePipelineState> pso_n8_es_bin_tgxT64() const { return pso_n8_es_bin_tgxT64_; }
-  id<MTLComputePipelineState> pso_n8_es_multi_tgxT64() const { return pso_n8_es_multi_tgxT64_; }
-  id<MTLComputePipelineState> pso_n8_es_1t() const { return pso_n8_es_1t_; }
-  id<MTLComputePipelineState> pso_n16_f32_es_1t() const { return pso_n16_f32_es_1t_; }
-  id<MTLComputePipelineState> pso_n16_f64_es_1t() const { return pso_n16_f64_es_1t_; }
+  id<MTLComputePipelineState> pso_n8_es_bin_tgxT64() const {
+    return GetPSO(kN8EsBinTgxT64, "infer_n8_es_bin_tgxT64");
+  }
+  id<MTLComputePipelineState> pso_n8_es_multi_tgxT64() const {
+    return GetPSO(kN8EsMultiTgxT64, "infer_n8_es_multi_tgxT64");
+  }
+  id<MTLComputePipelineState> pso_n8_es_1t() const { return GetPSO(kN8Es1t, "infer_n8_es_1t"); }
+  id<MTLComputePipelineState> pso_n16_f32_es_1t() const {
+    return GetPSO(kN16F32Es1t, "infer_n16_f32_es_1t");
+  }
+  id<MTLComputePipelineState> pso_n16_f64_es_1t() const {
+    return GetPSO(kN16F64Es1t, "infer_n16_f64_es_1t");
+  }
 
   id<MTLComputePipelineState> pso_treeshap(int mode, int q_idx) const {
-    return pso_treeshap_[mode][q_idx];
+    static constexpr const char* kShapNames[3][4] = {
+        {"treeshap_quad_n8_q4", "treeshap_quad_n8_q8", "treeshap_quad_n8_q16", "treeshap_quad_n8_q32"},
+        {"treeshap_quad_n16_f32_q4", "treeshap_quad_n16_f32_q8", "treeshap_quad_n16_f32_q16", "treeshap_quad_n16_f32_q32"},
+        {"treeshap_quad_n16_f64_q4", "treeshap_quad_n16_f64_q8", "treeshap_quad_n16_f64_q16", "treeshap_quad_n16_f64_q32"},
+    };
+    const int slot = kTreeShapQuadBase + mode * 4 + q_idx;
+    return GetPSO(slot, kShapNames[mode][q_idx]);
   }
   id<MTLComputePipelineState> pso_treeshap_ls(int mode, int d_idx, int tg_idx) const {
-    return pso_treeshap_ls_[mode][d_idx][tg_idx];
+    static constexpr const char* kShapLsNames[3][3][2] = {
+        {{"treeshap_ls_n8_d8_tg", "treeshap_ls_n8_d8_dev"},
+         {"treeshap_ls_n8_d16_tg", "treeshap_ls_n8_d16_dev"},
+         {"treeshap_ls_n8_d32_tg", "treeshap_ls_n8_d32_dev"}},
+        {{"treeshap_ls_n16_f32_d8_tg", "treeshap_ls_n16_f32_d8_dev"},
+         {"treeshap_ls_n16_f32_d16_tg", "treeshap_ls_n16_f32_d16_dev"},
+         {"treeshap_ls_n16_f32_d32_tg", "treeshap_ls_n16_f32_d32_dev"}},
+        {{"treeshap_ls_n16_f64_d8_tg", "treeshap_ls_n16_f64_d8_dev"},
+         {"treeshap_ls_n16_f64_d16_tg", "treeshap_ls_n16_f64_d16_dev"},
+         {"treeshap_ls_n16_f64_d32_tg", "treeshap_ls_n16_f64_d32_dev"}},
+    };
+    const int slot = kTreeShapLsBase + (mode * 3 + d_idx) * 2 + tg_idx;
+    return GetPSO(slot, kShapLsNames[mode][d_idx][tg_idx]);
   }
-  id<MTLBuffer> buf_quad_table() const { return buf_quad_table_; }
-  id<MTLBuffer> buf_quad_table_f32() const { return buf_quad_table_f32_; }
+  id<MTLBuffer> buf_quad_table() const {
+    EnsureQuadTables();
+    if (buf_quad_table_ == nil) {
+      throw MetalPipelineUnavailable();
+    }
+    return buf_quad_table_;
+  }
+  id<MTLBuffer> buf_quad_table_f32() const {
+    EnsureQuadTables();
+    if (buf_quad_table_f32_ == nil) {
+      throw MetalPipelineUnavailable();
+    }
+    return buf_quad_table_f32_;
+  }
   id<MTLBuffer> buf_dummy() const { return buf_dummy_; }
 
+  bool ValidateAllPipelines() const {
+    if (!available_) {
+      return false;
+    }
+    try {
+      (void)pso_n8_det_1t();
+      (void)pso_n8_1t();
+      (void)pso_n8_2t();
+      (void)pso_n8_4t_ilp2();
+      (void)pso_n8_4t_ilp4_tgx16k();
+      (void)pso_n8_8t();
+      (void)pso_n8_16t();
+      (void)pso_leaf_n8();
+      (void)pso_n8_fast_1t();
+      (void)pso_n8_fast_2t();
+      (void)pso_n8_fast_4t_ilp2();
+      (void)pso_n8_fast_4t_ilp4_tgx16k();
+      (void)pso_n8_fast_4t_ilp4_tgx16k_tile();
+      (void)pso_reduce_tiles();
+      (void)pso_n8_fast_8t();
+      (void)pso_n8_fast_16t();
+      (void)pso_n8_fast_lockstep_tgxT64();
+      for (int d = 0; d < 2; ++d) {
+        const bool d6 = (d == 0);
+        (void)pso_eytz_1t_T128(d6);
+        (void)pso_eytz_2t_T64(d6);
+        (void)pso_eytz_4t_T64(d6);
+        (void)pso_eytz_8t_T32(d6);
+        (void)pso_eytz_k_T64(d6);
+        (void)pso_eytz_dev_16t(d6);
+        (void)pso_eytz_det_1t_T128(d6);
+        (void)pso_eytz_det_1t_T64(d6);
+        (void)pso_eytz_det_1t_T32(d6);
+        (void)pso_eytz_k_det_T64(d6);
+        (void)pso_eytz_es_bin_T64(d6);
+        (void)pso_eytz_es_multi_T64(d6);
+      }
+      (void)pso_n16_f32_det_1t();
+      (void)pso_n16_f32_1t();
+      (void)pso_n16_f32_2t();
+      (void)pso_n16_f32_4t();
+      (void)pso_n16_f32_8t();
+      (void)pso_n16_f32_16t();
+      (void)pso_leaf_n16_f32();
+      (void)pso_n16_f64_det_1t();
+      (void)pso_n16_f64_1t();
+      (void)pso_n16_f64_2t();
+      (void)pso_n16_f64_4t();
+      (void)pso_n16_f64_8t();
+      (void)pso_n16_f64_16t();
+      (void)pso_leaf_n16_f64();
+      (void)pso_transpose_f32();
+      (void)pso_transpose_f64();
+      (void)pso_n8_det_ilp4_tgxT64();
+      (void)pso_leaf_n8_tiled_tgx32();
+      (void)pso_leaf_n8_tiled();
+      (void)pso_leaf_n16_f32_tiled();
+      (void)pso_leaf_n16_f64_tiled();
+      (void)pso_n8_es_bin_tgxT64();
+      (void)pso_n8_es_multi_tgxT64();
+      (void)pso_n8_es_1t();
+      (void)pso_n16_f32_es_1t();
+      (void)pso_n16_f64_es_1t();
+      for (int m = 0; m < 3; ++m) {
+        for (int q = 0; q < 4; ++q) {
+          (void)pso_treeshap(m, q);
+        }
+        for (int d = 0; d < 3; ++d) {
+          for (int tg = 0; tg < 2; ++tg) {
+            (void)pso_treeshap_ls(m, d, tg);
+          }
+        }
+      }
+      (void)buf_quad_table();
+      (void)buf_quad_table_f32();
+      return true;
+    } catch (const MetalPipelineUnavailable&) {
+      return false;
+    }
+  }
+
  private:
+  enum PSOSlot : int {
+    kN8Det1t = 0,
+    kN8_1t,
+    kN8_2t,
+    kN8_4tIlp2,
+    kN8_4tIlp4Tgx16k,
+    kN8_8t,
+    kN8_16t,
+    kLeafN8,
+    kN8Fast1t,
+    kN8Fast2t,
+    kN8Fast4tIlp2,
+    kN8Fast4tIlp4Tgx16k,
+    kN8Fast4tIlp4Tgx16kTile,
+    kReduceTiles,
+    kN8Fast8t,
+    kN8Fast16t,
+    kN8FastLockstepTgxT64,
+    kEytz6_1tIlp8T128,
+    kEytz8_1tIlp8T128,
+    kEytz6_2tLockstepIlp8T64,
+    kEytz8_2tLockstepIlp8T64,
+    kEytz6_4tLockstepIlp8T64,
+    kEytz8_4tLockstepIlp8T64,
+    kEytz6_8tLockstepIlp8T32,
+    kEytz8_8tLockstepIlp8T32,
+    kEytz6KTgxT64,
+    kEytz8KTgxT64,
+    kEytz6Dev16t,
+    kEytz8Dev16t,
+    kN16F32Det1t,
+    kN16F32_1t,
+    kN16F32_2t,
+    kN16F32_4t,
+    kN16F32_8t,
+    kN16F32_16t,
+    kLeafN16F32,
+    kN16F64Det1t,
+    kN16F64_1t,
+    kN16F64_2t,
+    kN16F64_4t,
+    kN16F64_8t,
+    kN16F64_16t,
+    kLeafN16F64,
+    kTransposeF32,
+    kTransposeF64,
+    kEytz6Det1tIlp8T128,
+    kEytz8Det1tIlp8T128,
+    kEytz6Det1tIlp8T64,
+    kEytz8Det1tIlp8T64,
+    kEytz6Det1tIlp8T32,
+    kEytz8Det1tIlp8T32,
+    kEytz6KDetTgxT64,
+    kEytz8KDetTgxT64,
+    kN8DetIlp4TgxT64,
+    kLeafN8TiledTgx32,
+    kLeafN8Tiled,
+    kLeafN16F32Tiled,
+    kLeafN16F64Tiled,
+    kEytz6EsBinTgxT64,
+    kEytz8EsBinTgxT64,
+    kEytz6EsMultiTgxT64,
+    kEytz8EsMultiTgxT64,
+    kN8EsBinTgxT64,
+    kN8EsMultiTgxT64,
+    kN8Es1t,
+    kN16F32Es1t,
+    kN16F64Es1t,
+    kTreeShapQuadBase,
+    kTreeShapLsBase = kTreeShapQuadBase + 12,
+    kNumPSOSlots = kTreeShapLsBase + 18,
+  };
+
+  id<MTLComputePipelineState> GetPSO(int slot, const char* name) const {
+    void* const kFailed = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+    void* cached = pso_cache_[slot].load(std::memory_order_acquire);
+    if (cached == kFailed) {
+      throw MetalPipelineUnavailable();
+    }
+    if (cached != nullptr) {
+      return (__bridge id<MTLComputePipelineState>)cached;
+    }
+    try {
+      metal::MetalContext& ctx = metal::MetalContext::Instance();
+      void* ptr = ctx.GetOrCreatePipeline("falcata_predictor_v3", kMetalPredictShaders, name);
+      pso_cache_[slot].store(ptr, std::memory_order_release);
+      return (__bridge id<MTLComputePipelineState>)ptr;
+    } catch (const std::exception& ex) {
+      Log::Warning("MetalPredictor: pipeline '%s' failed: %s", name, ex.what());
+      pso_cache_[slot].store(kFailed, std::memory_order_release);
+      throw MetalPipelineUnavailable();
+    }
+  }
+
+  void EnsureQuadTables() const {
+    std::call_once(quad_tables_once_, [this]() {
+      if (device_ == nil) {
+        return;
+      }
+      @autoreleasepool {
+        const QuadTableDD qt = BuildQuadTableDD();
+        buf_quad_table_ = [device_ newBufferWithBytes:&qt
+                                               length:sizeof(qt)
+                                              options:MTLResourceStorageModeShared];
+        const QuadTableF32 qtf32 = BuildQuadTableF32();
+        buf_quad_table_f32_ = [device_ newBufferWithBytes:&qtf32
+                                                   length:sizeof(qtf32)
+                                                  options:MTLResourceStorageModeShared];
+      }
+    });
+  }
+
   MetalPredRuntime() {
+    for (auto& slot : pso_cache_) {
+      slot.store(nullptr, std::memory_order_relaxed);
+    }
     @autoreleasepool {
       const char* prof_env = std::getenv("FALCATA_METAL_PREDICT_PROFILE");
       profile_enabled_ = (prof_env != nullptr && prof_env[0] == '1');
@@ -4703,263 +4990,24 @@ class MetalPredRuntime {
         return;
       }
 
-      auto make_pso = [&](const char* name) -> id<MTLComputePipelineState> {
-        try {
-          void* ptr = ctx.GetOrCreatePipeline("falcata_predictor_v3", kMetalPredictShaders, name);
-          return (__bridge id<MTLComputePipelineState>)ptr;
-        } catch (const std::exception& ex) {
-          Log::Warning("MetalPredictor: pipeline '%s' failed: %s", name, ex.what());
-          return nil;
-        }
-      };
-
-      pso_n8_det_1t_ = make_pso("infer_n8_det_1t");
-      pso_n8_1t_ = make_pso("infer_n8_1t");
-      pso_n8_2t_ = make_pso("infer_n8_2t");
-      pso_n8_4t_ilp2_ = make_pso("infer_n8_4t_ilp2");
-      pso_n8_4t_ilp4_tgx16k_ = make_pso("infer_n8_4t_ilp4_tgx16k");
-      pso_n8_8t_ = make_pso("infer_n8_8t");
-      pso_n8_16t_ = make_pso("infer_n8_16t");
-      pso_leaf_n8_ = make_pso("infer_leaf_n8");
-
-      pso_n8_fast_1t_ = make_pso("infer_n8_fast_1t");
-      pso_n8_fast_2t_ = make_pso("infer_n8_fast_2t");
-      pso_n8_fast_4t_ilp2_ = make_pso("infer_n8_fast_4t_ilp2");
-      pso_n8_fast_4t_ilp4_tgx16k_ = make_pso("infer_n8_fast_4t_ilp4_tgx16k");
-      pso_n8_fast_4t_ilp4_tgx16k_tile_ = make_pso("infer_n8_fast_4t_ilp4_tgx16k_tile");
-      pso_reduce_tiles_ = make_pso("infer_reduce_tiles");
-      pso_n8_fast_8t_ = make_pso("infer_n8_fast_8t");
-      pso_n8_fast_16t_ = make_pso("infer_n8_fast_16t");
-      pso_n8_fast_lockstep_tgxT64_ = make_pso("infer_n8_fast_lockstep_ilp8_tgxT64");
-
-      pso_eytz6_1t_ilp8_T128_ = make_pso("eytz6_1t_ilp8_T128");
-      pso_eytz8_1t_ilp8_T128_ = make_pso("eytz8_1t_ilp8_T128");
-      pso_eytz6_2t_lockstep_ilp8_T64_ = make_pso("eytz6_2t_lockstep_ilp8_T64");
-      pso_eytz8_2t_lockstep_ilp8_T64_ = make_pso("eytz8_2t_lockstep_ilp8_T64");
-      pso_eytz6_4t_lockstep_ilp8_T64_ = make_pso("eytz6_4t_lockstep_ilp8_T64");
-      pso_eytz8_4t_lockstep_ilp8_T64_ = make_pso("eytz8_4t_lockstep_ilp8_T64");
-      pso_eytz6_8t_lockstep_ilp8_T32_ = make_pso("eytz6_8t_lockstep_ilp8_T32");
-      pso_eytz8_8t_lockstep_ilp8_T32_ = make_pso("eytz8_8t_lockstep_ilp8_T32");
-      pso_eytz6_k_tgxT64_ = make_pso("eytz6_k_tgxT64");
-      pso_eytz8_k_tgxT64_ = make_pso("eytz8_k_tgxT64");
-      pso_eytz6_dev_16t_ = make_pso("eytz6_dev_16t");
-      pso_eytz8_dev_16t_ = make_pso("eytz8_dev_16t");
-
-      pso_n16_f32_det_1t_ = make_pso("infer_n16_f32_det_1t");
-      pso_n16_f32_1t_ = make_pso("infer_n16_f32_1t");
-      pso_n16_f32_2t_ = make_pso("infer_n16_f32_2t");
-      pso_n16_f32_4t_ = make_pso("infer_n16_f32_4t");
-      pso_n16_f32_8t_ = make_pso("infer_n16_f32_8t");
-      pso_n16_f32_16t_ = make_pso("infer_n16_f32_16t");
-      pso_leaf_n16_f32_ = make_pso("infer_leaf_n16_f32");
-
-      pso_n16_f64_det_1t_ = make_pso("infer_n16_f64_det_1t");
-      pso_n16_f64_1t_ = make_pso("infer_n16_f64_1t");
-      pso_n16_f64_2t_ = make_pso("infer_n16_f64_2t");
-      pso_n16_f64_4t_ = make_pso("infer_n16_f64_4t");
-      pso_n16_f64_8t_ = make_pso("infer_n16_f64_8t");
-      pso_n16_f64_16t_ = make_pso("infer_n16_f64_16t");
-      pso_leaf_n16_f64_ = make_pso("infer_leaf_n16_f64");
-
-      pso_transpose_f32_ = make_pso("transpose_colmajor_f32");
-      pso_transpose_f64_ = make_pso("transpose_colmajor_f64");
-
-      pso_eytz6_det_1t_ilp8_T128_ = make_pso("eytz6_det_1t_ilp8_T128");
-      pso_eytz8_det_1t_ilp8_T128_ = make_pso("eytz8_det_1t_ilp8_T128");
-      pso_eytz6_det_1t_ilp8_T64_ = make_pso("eytz6_det_1t_ilp8_T64");
-      pso_eytz8_det_1t_ilp8_T64_ = make_pso("eytz8_det_1t_ilp8_T64");
-      pso_eytz6_det_1t_ilp8_T32_ = make_pso("eytz6_det_1t_ilp8_T32");
-      pso_eytz8_det_1t_ilp8_T32_ = make_pso("eytz8_det_1t_ilp8_T32");
-      pso_eytz6_k_det_tgxT64_ = make_pso("eytz6_k_det_tgxT64");
-      pso_eytz8_k_det_tgxT64_ = make_pso("eytz8_k_det_tgxT64");
-      pso_n8_det_ilp4_tgxT64_ = make_pso("infer_n8_det_ilp4_tgxT64");
-
-      pso_leaf_n8_tiled_tgx32_ = make_pso("infer_leaf_n8_tiled_tgx32");
-      pso_leaf_n8_tiled_ = make_pso("infer_leaf_n8_tiled");
-      pso_leaf_n16_f32_tiled_ = make_pso("infer_leaf_n16_f32_tiled");
-      pso_leaf_n16_f64_tiled_ = make_pso("infer_leaf_n16_f64_tiled");
-
-      pso_eytz6_es_bin_tgxT64_ = make_pso("eytz6_es_bin_tgxT64");
-      pso_eytz8_es_bin_tgxT64_ = make_pso("eytz8_es_bin_tgxT64");
-      pso_eytz6_es_multi_tgxT64_ = make_pso("eytz6_es_multi_tgxT64");
-      pso_eytz8_es_multi_tgxT64_ = make_pso("eytz8_es_multi_tgxT64");
-      pso_n8_es_bin_tgxT64_ = make_pso("infer_n8_es_bin_tgxT64");
-      pso_n8_es_multi_tgxT64_ = make_pso("infer_n8_es_multi_tgxT64");
-      pso_n8_es_1t_ = make_pso("infer_n8_es_1t");
-      pso_n16_f32_es_1t_ = make_pso("infer_n16_f32_es_1t");
-      pso_n16_f64_es_1t_ = make_pso("infer_n16_f64_es_1t");
-
-      const char* shap_names[3][4] = {
-          {"treeshap_quad_n8_q4", "treeshap_quad_n8_q8", "treeshap_quad_n8_q16", "treeshap_quad_n8_q32"},
-          {"treeshap_quad_n16_f32_q4", "treeshap_quad_n16_f32_q8", "treeshap_quad_n16_f32_q16", "treeshap_quad_n16_f32_q32"},
-          {"treeshap_quad_n16_f64_q4", "treeshap_quad_n16_f64_q8", "treeshap_quad_n16_f64_q16", "treeshap_quad_n16_f64_q32"},
-      };
-      const char* shap_ls_names[3][3][2] = {
-          {{"treeshap_ls_n8_d8_tg", "treeshap_ls_n8_d8_dev"},
-           {"treeshap_ls_n8_d16_tg", "treeshap_ls_n8_d16_dev"},
-           {"treeshap_ls_n8_d32_tg", "treeshap_ls_n8_d32_dev"}},
-          {{"treeshap_ls_n16_f32_d8_tg", "treeshap_ls_n16_f32_d8_dev"},
-           {"treeshap_ls_n16_f32_d16_tg", "treeshap_ls_n16_f32_d16_dev"},
-           {"treeshap_ls_n16_f32_d32_tg", "treeshap_ls_n16_f32_d32_dev"}},
-          {{"treeshap_ls_n16_f64_d8_tg", "treeshap_ls_n16_f64_d8_dev"},
-           {"treeshap_ls_n16_f64_d16_tg", "treeshap_ls_n16_f64_d16_dev"},
-           {"treeshap_ls_n16_f64_d32_tg", "treeshap_ls_n16_f64_d32_dev"}},
-      };
-      bool shap_ok = true;
-      for (int m = 0; m < 3; ++m) {
-        for (int q = 0; q < 4; ++q) {
-          pso_treeshap_[m][q] = make_pso(shap_names[m][q]);
-          if (pso_treeshap_[m][q] == nil) {
-            shap_ok = false;
-          }
-        }
-        for (int d = 0; d < 3; ++d) {
-          for (int tg = 0; tg < 2; ++tg) {
-            pso_treeshap_ls_[m][d][tg] = make_pso(shap_ls_names[m][d][tg]);
-            if (pso_treeshap_ls_[m][d][tg] == nil) {
-              shap_ok = false;
-            }
-          }
-        }
-      }
-
-      const QuadTableDD qt = BuildQuadTableDD();
-      buf_quad_table_ = [device_ newBufferWithBytes:&qt
-                                             length:sizeof(qt)
-                                            options:MTLResourceStorageModeShared];
-      const QuadTableF32 qtf32 = BuildQuadTableF32();
-      buf_quad_table_f32_ = [device_ newBufferWithBytes:&qtf32
-                                                 length:sizeof(qtf32)
-                                                options:MTLResourceStorageModeShared];
       const uint32_t zero_dummy = 0u;
       buf_dummy_ = [device_ newBufferWithBytes:&zero_dummy
                                         length:sizeof(zero_dummy)
                                        options:MTLResourceStorageModeShared];
-
-      available_ = (pso_n8_det_1t_ != nil && pso_n8_1t_ != nil && pso_n8_2t_ != nil &&
-                    pso_n8_4t_ilp2_ != nil &&
-                    pso_n8_4t_ilp4_tgx16k_ != nil && pso_n8_8t_ != nil && pso_n8_16t_ != nil &&
-                    pso_leaf_n8_ != nil &&
-                    pso_n8_fast_1t_ != nil && pso_n8_fast_2t_ != nil && pso_n8_fast_4t_ilp2_ != nil &&
-                    pso_n8_fast_4t_ilp4_tgx16k_ != nil && pso_n8_fast_4t_ilp4_tgx16k_tile_ != nil &&
-                    pso_reduce_tiles_ != nil && pso_n8_fast_8t_ != nil && pso_n8_fast_16t_ != nil &&
-                    pso_n8_fast_lockstep_tgxT64_ != nil &&
-                    pso_eytz6_1t_ilp8_T128_ != nil && pso_eytz8_1t_ilp8_T128_ != nil &&
-                    pso_eytz6_2t_lockstep_ilp8_T64_ != nil && pso_eytz8_2t_lockstep_ilp8_T64_ != nil &&
-                    pso_eytz6_4t_lockstep_ilp8_T64_ != nil && pso_eytz8_4t_lockstep_ilp8_T64_ != nil &&
-                    pso_eytz6_8t_lockstep_ilp8_T32_ != nil && pso_eytz8_8t_lockstep_ilp8_T32_ != nil &&
-                    pso_eytz6_k_tgxT64_ != nil && pso_eytz8_k_tgxT64_ != nil &&
-                    pso_eytz6_dev_16t_ != nil && pso_eytz8_dev_16t_ != nil &&
-                    pso_n16_f32_det_1t_ != nil && pso_n16_f32_1t_ != nil && pso_n16_f32_2t_ != nil &&
-                    pso_n16_f32_4t_ != nil && pso_n16_f32_8t_ != nil && pso_n16_f32_16t_ != nil &&
-                    pso_leaf_n16_f32_ != nil &&
-                    pso_n16_f64_det_1t_ != nil && pso_n16_f64_1t_ != nil && pso_n16_f64_2t_ != nil &&
-                    pso_n16_f64_4t_ != nil && pso_n16_f64_8t_ != nil && pso_n16_f64_16t_ != nil &&
-                    pso_leaf_n16_f64_ != nil &&
-                    pso_transpose_f32_ != nil && pso_transpose_f64_ != nil &&
-                    pso_eytz6_det_1t_ilp8_T128_ != nil && pso_eytz8_det_1t_ilp8_T128_ != nil &&
-                    pso_eytz6_det_1t_ilp8_T64_ != nil && pso_eytz8_det_1t_ilp8_T64_ != nil &&
-                    pso_eytz6_det_1t_ilp8_T32_ != nil && pso_eytz8_det_1t_ilp8_T32_ != nil &&
-                    pso_eytz6_k_det_tgxT64_ != nil && pso_eytz8_k_det_tgxT64_ != nil &&
-                    pso_n8_det_ilp4_tgxT64_ != nil &&
-                    pso_leaf_n8_tiled_tgx32_ != nil && pso_leaf_n8_tiled_ != nil &&
-                    pso_leaf_n16_f32_tiled_ != nil && pso_leaf_n16_f64_tiled_ != nil &&
-                    pso_eytz6_es_bin_tgxT64_ != nil && pso_eytz8_es_bin_tgxT64_ != nil &&
-                    pso_eytz6_es_multi_tgxT64_ != nil && pso_eytz8_es_multi_tgxT64_ != nil &&
-                    pso_n8_es_bin_tgxT64_ != nil && pso_n8_es_multi_tgxT64_ != nil &&
-                    pso_n8_es_1t_ != nil && pso_n16_f32_es_1t_ != nil && pso_n16_f64_es_1t_ != nil &&
-                    buf_dummy_ != nil);
-      shap_available_ = (shap_ok && buf_quad_table_ != nil && buf_quad_table_f32_ != nil);
+      available_ = (buf_dummy_ != nil);
     }
   }
 
   bool available_ = false;
-  bool shap_available_ = false;
   bool profile_enabled_ = false;
   size_t page_size_ = 16384u;
   id<MTLDevice> device_ = nil;
   id<MTLCommandQueue> queue_ = nil;
 
-  id<MTLComputePipelineState> pso_n8_det_1t_ = nil;
-  id<MTLComputePipelineState> pso_n8_1t_ = nil;
-  id<MTLComputePipelineState> pso_n8_2t_ = nil;
-  id<MTLComputePipelineState> pso_n8_4t_ilp2_ = nil;
-  id<MTLComputePipelineState> pso_n8_4t_ilp4_tgx16k_ = nil;
-  id<MTLComputePipelineState> pso_n8_8t_ = nil;
-  id<MTLComputePipelineState> pso_n8_16t_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n8_ = nil;
-
-  id<MTLComputePipelineState> pso_n8_fast_1t_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_2t_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_4t_ilp2_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_4t_ilp4_tgx16k_tile_ = nil;
-  id<MTLComputePipelineState> pso_reduce_tiles_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_8t_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_16t_ = nil;
-  id<MTLComputePipelineState> pso_n8_fast_lockstep_tgxT64_ = nil;
-
-  id<MTLComputePipelineState> pso_eytz6_1t_ilp8_T128_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_1t_ilp8_T128_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_2t_lockstep_ilp8_T64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_2t_lockstep_ilp8_T64_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_4t_lockstep_ilp8_T64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_4t_lockstep_ilp8_T64_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_8t_lockstep_ilp8_T32_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_8t_lockstep_ilp8_T32_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_k_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_k_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_dev_16t_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_dev_16t_ = nil;
-
-  id<MTLComputePipelineState> pso_n16_f32_det_1t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_1t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_2t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_4t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_8t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_16t_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n16_f32_ = nil;
-
-  id<MTLComputePipelineState> pso_n16_f64_det_1t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_1t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_2t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_4t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_8t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_16t_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n16_f64_ = nil;
-
-  id<MTLComputePipelineState> pso_transpose_f32_ = nil;
-  id<MTLComputePipelineState> pso_transpose_f64_ = nil;
-
-  id<MTLComputePipelineState> pso_eytz6_det_1t_ilp8_T128_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_det_1t_ilp8_T128_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_det_1t_ilp8_T64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_det_1t_ilp8_T64_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_det_1t_ilp8_T32_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_det_1t_ilp8_T32_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_k_det_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_k_det_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_n8_det_ilp4_tgxT64_ = nil;
-
-  id<MTLComputePipelineState> pso_leaf_n8_tiled_tgx32_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n8_tiled_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n16_f32_tiled_ = nil;
-  id<MTLComputePipelineState> pso_leaf_n16_f64_tiled_ = nil;
-
-  id<MTLComputePipelineState> pso_eytz6_es_bin_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_es_bin_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_eytz6_es_multi_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_eytz8_es_multi_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_n8_es_bin_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_n8_es_multi_tgxT64_ = nil;
-  id<MTLComputePipelineState> pso_n8_es_1t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f32_es_1t_ = nil;
-  id<MTLComputePipelineState> pso_n16_f64_es_1t_ = nil;
-
-  id<MTLComputePipelineState> pso_treeshap_[3][4] = {};
-  id<MTLComputePipelineState> pso_treeshap_ls_[3][3][2] = {};
-  id<MTLBuffer> buf_quad_table_ = nil;
-  id<MTLBuffer> buf_quad_table_f32_ = nil;
+  mutable std::atomic<void*> pso_cache_[kNumPSOSlots];
+  mutable std::once_flag quad_tables_once_;
+  mutable id<MTLBuffer> buf_quad_table_ = nil;
+  mutable id<MTLBuffer> buf_quad_table_f32_ = nil;
   id<MTLBuffer> buf_dummy_ = nil;
 };
 
@@ -6254,8 +6302,11 @@ struct MetalPredictor::Impl {
                        out_result + static_cast<size_t>(r0) * num_out);
           continue;
         }
+        bool pipeline_failed = false;
+        try {
+          ScopedComputeEncoder enc_guard(enc);
 
-        if (need_transpose) {
+          if (need_transpose) {
           TransposeParams tparams;
           tparams.nrow = static_cast<uint32_t>(nr);
           tparams.ncol = active_feat_exact;
@@ -6790,7 +6841,16 @@ struct MetalPredictor::Impl {
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
 
-        [enc endEncoding];
+        enc_guard.end();
+        } catch (const MetalPipelineUnavailable&) {
+          pipeline_failed = true;
+        }
+        if (pipeline_failed) {
+          PredictOnCPU(gbdt_, data, data_type, nrow, r0, nr, ncol, is_row_major,
+                       need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view, early_stop,
+                       out_result + static_cast<size_t>(r0) * num_out);
+          continue;
+        }
         [cb commit];
         struct CmdBufWaitGuard {
           id<MTLCommandBuffer> buf;
@@ -6916,7 +6976,11 @@ MetalPredictor::MetalPredictor(const GBDT* gbdt) : impl_(std::make_unique<Impl>(
 MetalPredictor::~MetalPredictor() = default;
 
 bool MetalPredictor::IsAvailable() {
-  return MetalPredRuntime::Instance().available();
+  return metal::HasMetalDevice();
+}
+
+bool MetalPredictor::ValidateAllPipelines() {
+  return MetalPredRuntime::Instance().ValidateAllPipelines();
 }
 
 void MetalPredictor::Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,

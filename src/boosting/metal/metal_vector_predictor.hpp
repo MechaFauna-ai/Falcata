@@ -28,6 +28,7 @@ class MetalVectorPredictor {
   ~MetalVectorPredictor();
 
   static bool IsAvailable();
+  static bool ValidateAllPipelines();
 
   bool CanPredict(int predict_type, int num_iteration) const;
 
