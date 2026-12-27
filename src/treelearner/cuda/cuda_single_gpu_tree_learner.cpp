@@ -11385,47 +11385,67 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const sc
   std::unique_ptr<CUDATree> cuda_tree(new CUDATree(old_tree));
   const int num_leaves = cuda_tree->num_leaves();
   const cudaStream_t exec_stream = multiclass_exec_stream();
-  if (exec_stream != nullptr) {
-    SetCUDAMemoryAsync<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0,
-                               cuda_leaf_gradient_stat_buffer_.Size(), exec_stream, __FILE__, __LINE__);
-    SetCUDAMemoryAsync<double>(cuda_leaf_hessian_stat_buffer_.RawData(), 0,
-                               cuda_leaf_hessian_stat_buffer_.Size(), exec_stream, __FILE__, __LINE__);
-  } else {
-    cuda_leaf_gradient_stat_buffer_.SetValue(0);
-    cuda_leaf_hessian_stat_buffer_.SetValue(0);
+  const size_t num_leaves_sz = static_cast<size_t>(std::max(0, num_leaves));
+  size_t required_buffer_size = num_leaves_sz;
+  if (num_leaves > 2048 && refit_num_data_ > 0) {
+    const int num_block =
+        (refit_num_data_ + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
+    required_buffer_size *= static_cast<size_t>(num_block + 1);
+  }
+  if (required_buffer_size > cuda_leaf_gradient_stat_buffer_.Size()) {
+    cuda_leaf_gradient_stat_buffer_.ResizeDiscard(required_buffer_size);
+  }
+  if (required_buffer_size > cuda_leaf_hessian_stat_buffer_.Size()) {
+    cuda_leaf_hessian_stat_buffer_.ResizeDiscard(required_buffer_size);
+  }
+  if (num_leaves_sz > cuda_leaf_count_stat_buffer_.Size()) {
+    cuda_leaf_count_stat_buffer_.ResizeDiscard(num_leaves_sz);
+  }
+  if (num_leaves > 0) {
+    if (exec_stream != nullptr) {
+      SetCUDAMemoryAsync<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0,
+                                 static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+      SetCUDAMemoryAsync<double>(cuda_leaf_hessian_stat_buffer_.RawData(), 0,
+                                 static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+      SetCUDAMemoryAsync<data_size_t>(cuda_leaf_count_stat_buffer_.RawData(), 0,
+                                      static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+    } else {
+      SetCUDAMemory<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0,
+                            static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+      SetCUDAMemory<double>(cuda_leaf_hessian_stat_buffer_.RawData(), 0,
+                            static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+      SetCUDAMemory<data_size_t>(cuda_leaf_count_stat_buffer_.RawData(), 0,
+                                 static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+    }
   }
   cuda_data_partition_->EnsureLevelPartitioned();  // cuda_plan key final_map_only: reads the leaf windows
   EnsureLeafMapMaterialized();
-  // the device reduces the per-leaf gradient and hessian sums of the refit rows; the leaf outputs (L1,
+  // the device reduces the per-leaf gradient/hessian sums and row counts of the refit rows; the leaf outputs (L1,
   // max_delta_step, path smoothing toward the parent node's output, decay) are the CPU learner's, on the host
   LaunchReduceLeafStatKernel(gradients, hessians, num_leaves, refit_num_data_);
-  std::vector<double> leaf_sum_grad(num_leaves);
-  std::vector<double> leaf_sum_hess(num_leaves);
-  if (exec_stream != nullptr) {
-    CopyFromCUDADeviceToHostAsync<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
-                                          static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
-    CopyFromCUDADeviceToHostAsync<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
-                                          static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
-    SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
-  } else {
-    CopyFromCUDADeviceToHost<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
-                                     static_cast<size_t>(num_leaves), __FILE__, __LINE__);
-    CopyFromCUDADeviceToHost<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
-                                     static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+  std::vector<double> leaf_sum_grad(num_leaves, 0.0);
+  std::vector<double> leaf_sum_hess(num_leaves, 0.0);
+  std::vector<data_size_t> leaf_cnt(num_leaves, 0);
+  if (num_leaves > 0) {
+    if (exec_stream != nullptr) {
+      CopyFromCUDADeviceToHostAsync<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
+                                            static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
+                                            static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHostAsync<data_size_t>(leaf_cnt.data(), cuda_leaf_count_stat_buffer_.RawData(),
+                                                 static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<double>(leaf_sum_grad.data(), cuda_leaf_gradient_stat_buffer_.RawData(),
+                                       static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<double>(leaf_sum_hess.data(), cuda_leaf_hessian_stat_buffer_.RawData(),
+                                       static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<data_size_t>(leaf_cnt.data(), cuda_leaf_count_stat_buffer_.RawData(),
+                                            static_cast<size_t>(num_leaves), __FILE__, __LINE__);
+    }
   }
   for (double& h : leaf_sum_hess) {
     h += kEpsilon;  // the CPU refit's hessian sums start at kEpsilon
-  }
-  std::vector<data_size_t> leaf_cnt(num_leaves, 0);
-  if (refit_num_data_ > 0) {
-    std::vector<int> row_leaf(static_cast<size_t>(refit_num_data_));
-    CopyFromCUDADeviceToHost<int>(row_leaf.data(), cuda_data_partition_->cuda_data_index_to_leaf_index(),
-                                  row_leaf.size(), __FILE__, __LINE__);
-    for (const int leaf : row_leaf) {
-      if (leaf >= 0 && leaf < num_leaves) {
-        ++leaf_cnt[leaf];
-      }
-    }
   }
   SetRefitLeafOutputs(cuda_tree.get(), leaf_sum_grad, leaf_sum_hess, leaf_cnt);
   cuda_tree->SyncLeafOutputFromHostToCUDA();
@@ -11442,15 +11462,6 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const st
   cuda_data_partition_->EnsureLevelPartitioned();
   cuda_data_partition_->ResetByLeafPred(leaf_pred, old_tree->num_leaves());
   refit_num_data_ = static_cast<data_size_t>(leaf_pred.size());
-  data_size_t buffer_size = static_cast<data_size_t>(old_tree->num_leaves());
-  if (old_tree->num_leaves() > 2048) {
-    const int num_block = (refit_num_data_ + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
-    buffer_size *= static_cast<data_size_t>(num_block + 1);
-  }
-  if (static_cast<size_t>(buffer_size) > cuda_leaf_gradient_stat_buffer_.Size()) {
-    cuda_leaf_gradient_stat_buffer_.Resize(buffer_size);
-    cuda_leaf_hessian_stat_buffer_.Resize(buffer_size);
-  }
   Tree* tree = FitByExistingTree(old_tree, gradients, hessians);
   // a linear tree's prediction is its leaf model, so the refit replaces that too (as the CPU LinearTreeLearner)
   last_tree_is_linear_ = false;

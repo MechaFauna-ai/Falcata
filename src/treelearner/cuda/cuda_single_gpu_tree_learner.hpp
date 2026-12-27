@@ -672,8 +672,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const double* cuda_leaf_coeff, const int* cuda_leaf_coeff_offset, const int* cuda_leaf_coeff_col,
     const int* leaf_num_coeff, const double* cuda_leaf_output, double* score) const;
 
-  /*! \brief refit: sums the refit rows' gradients and hessians per leaf (by the partition's row -> leaf map) into the
-   *  first num_leaves entries of cuda_leaf_gradient_stat_buffer_ / cuda_leaf_hessian_stat_buffer_ */
+  /*! \brief refit: sums the refit rows' gradients, hessians, and row counts per leaf (by the partition's row -> leaf
+   *  map) into the first num_leaves entries of cuda_leaf_gradient_stat_buffer_ / cuda_leaf_hessian_stat_buffer_ /
+   *  cuda_leaf_count_stat_buffer_ */
   void LaunchReduceLeafStatKernel(const score_t* gradients, const score_t* hessians, const int num_leaves,
                                   const data_size_t num_data) const;
 
@@ -1801,7 +1802,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   mutable CUDAVector<double> cuda_leaf_gradient_stat_buffer_;
   mutable CUDAVector<double> cuda_leaf_hessian_stat_buffer_;
-  mutable data_size_t refit_num_data_;
+  mutable CUDAVector<data_size_t> cuda_leaf_count_stat_buffer_;
+  mutable data_size_t refit_num_data_ = 0;
   uint32_t* cuda_bitset_;
   size_t cuda_bitset_len_;
   /*! \brief level-batched categorical bitset construction: per-split slab
