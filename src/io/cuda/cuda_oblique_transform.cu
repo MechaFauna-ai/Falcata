@@ -90,12 +90,12 @@ struct ObliqueDeviceMetaSlot {
     }
     if (bytes > h_cap) {
       if (h_pinned != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned));
         h_pinned = nullptr;
         h_cap = 0;
       }
       const size_t alloc_bytes = std::max<size_t>(bytes, 4096);
-      CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&h_pinned), alloc_bytes));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&h_pinned), alloc_bytes));
       h_cap = alloc_bytes;
     }
     if (bytes > d_cap) {
