@@ -483,6 +483,39 @@ def test_ebm_small_scale_targets_and_boundary_edges():
     np.testing.assert_allclose(m_mtl.predict(X, device="metal"), m_mtl.predict(X, device="cpu"), rtol=1e-5, atol=1e-9)
 
 
+def test_ebm_large_offset_regression_target_resolution():
+    """Regression test: targets with huge offset and small variation (1e8 +/- signal)
+    must not lose precision in float32 staging during Metal training or prediction."""
+    rng = np.random.default_rng(1234)
+    n, p = 700, 4
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    signal = (1.5 * X[:, 0] - 1.0 * X[:, 1] + 0.8 * X[:, 0] * X[:, 2]).astype(np.float64)
+    y = 1e8 + signal + rng.normal(0.0, 0.1, size=n)
+
+    kwargs = {
+        "max_bins": 32,
+        "max_interaction_bins": 12,
+        "outer_bags": 4,
+        "max_rounds": 80,
+        "max_interaction_rounds": 30,
+        "early_stopping_rounds": 20,
+        "learning_rate": 0.05,
+        "interactions": 1,
+        "random_state": 29,
+    }
+    m_cpu = falcata.EBMRegressor(device="cpu", **kwargs).fit(X, y)
+    m_mtl = falcata.EBMRegressor(device="metal", **kwargs).fit(X, y)
+
+    p_cpu = m_cpu.predict(X)
+    p_mtl = m_mtl.predict(X)
+    # Variation around 1e8 must be learned and match CPU closely
+    assert float(np.std(p_mtl - 1e8)) > 1.0
+    assert float(np.corrcoef(p_cpu - 1e8, p_mtl - 1e8)[0, 1]) > 0.995
+    assert float(np.mean((p_mtl - y) ** 2)) < float(np.var(y - 1e8)) * 0.15
+    # Exact cross-device prediction parity preserving double-precision intercept
+    np.testing.assert_allclose(p_mtl - 1e8, m_mtl.predict(X, device="cpu") - 1e8, rtol=1e-5, atol=1e-4)
+
+
 def test_oblique_pool_cuda_on_numpy_raises():
     rng = np.random.default_rng(13)
     X = rng.normal(size=(64, 8)).astype(np.float32)

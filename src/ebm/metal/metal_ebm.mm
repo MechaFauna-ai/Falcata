@@ -1493,6 +1493,29 @@ inline void CheckCmdCompleted(id<MTLCommandBuffer> cmd, const char* context) {
   }
 }
 
+inline double ComputeRegressionLabelShift(const double* labels,
+                                          const double* weights,
+                                          int64_t nrow) {
+  double sum_wy = 0.0;
+  double sum_w = 0.0;
+  for (int64_t r = 0; r < nrow; ++r) {
+    const double w = (weights != nullptr) ? weights[r] : 1.0;
+    if (w > 0.0) {
+      sum_wy += w * labels[r];
+      sum_w += w;
+    }
+  }
+  if (sum_w > 0.0) {
+    return sum_wy / sum_w;
+  }
+  if (nrow > 0) {
+    double sum_y = 0.0;
+    for (int64_t r = 0; r < nrow; ++r) sum_y += labels[r];
+    return sum_y / static_cast<double>(nrow);
+  }
+  return 0.0;
+}
+
 }  // namespace
 
 bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
@@ -1593,17 +1616,21 @@ bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
     id<MTLBuffer> state_buf = [dev newBufferWithLength:static_cast<size_t>(M) * sizeof(MetalEBMBagState)
                                                options:MTLResourceStorageModeShared];
 
+    const double label_shift = (config.objective == EBMObjective::kRegression)
+                                   ? ComputeRegressionLabelShift(labels, weights, nrow)
+                                   : 0.0;
     auto* y_f = reinterpret_cast<float*>([y_buf contents]);
     auto* w_f = reinterpret_cast<float*>([w_buf contents]);
     for (int64_t r = 0; r < nrow; ++r) {
-      y_f[r] = static_cast<float>(labels[r]);
+      y_f[r] = static_cast<float>(labels[r] - label_shift);
       w_f[r] = (weights != nullptr) ? static_cast<float>(weights[r]) : 1.0f;
     }
 
     auto* sc_f = reinterpret_cast<float*>([scores_buf contents]);
     for (int32_t bag = 0; bag < M; ++bag) {
       for (int32_t c = 0; c < C; ++c) {
-        const float init_v = static_cast<float>(bag_init_scores[static_cast<size_t>(bag) * C + c]);
+        const float init_v = static_cast<float>(
+            bag_init_scores[static_cast<size_t>(bag) * C + c] - label_shift);
         float* dst = sc_f + (static_cast<size_t>(bag) * C + c) * static_cast<size_t>(nrow);
         std::fill(dst, dst + nrow, init_v);
       }
@@ -1988,10 +2015,13 @@ bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
     id<MTLBuffer> state_buf = [dev newBufferWithLength:static_cast<size_t>(M) * sizeof(MetalEBMBagState)
                                                options:MTLResourceStorageModeShared];
 
+    const double label_shift = (config.objective == EBMObjective::kRegression)
+                                   ? ComputeRegressionLabelShift(labels, weights, nrow)
+                                   : 0.0;
     auto* y_f = reinterpret_cast<float*>([y_buf contents]);
     auto* w_f = reinterpret_cast<float*>([w_buf contents]);
     for (int64_t r = 0; r < nrow; ++r) {
-      y_f[r] = static_cast<float>(labels[r]);
+      y_f[r] = static_cast<float>(labels[r] - label_shift);
       w_f[r] = (weights != nullptr) ? static_cast<float>(weights[r]) : 1.0f;
     }
 
@@ -1999,7 +2029,7 @@ bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
     auto* sc_f = reinterpret_cast<float*>([scores_buf contents]);
     for (int32_t bag = 0; bag < M; ++bag) {
       for (int32_t c = 0; c < C; ++c) {
-        const double init_v = bag_init_scores[static_cast<size_t>(bag) * C + c];
+        const double init_v = bag_init_scores[static_cast<size_t>(bag) * C + c] - label_shift;
         const double* m_sh = bag_main_shapes +
                              (static_cast<size_t>(bag) * C + c) * static_cast<size_t>(total_main_bins);
         float* dst = sc_f + (static_cast<size_t>(bag) * C + c) * static_cast<size_t>(nrow);
@@ -2244,8 +2274,12 @@ bool PredictOrExplainEBMMetal(const EBMModel& model,
   }
   if (all_scores.empty()) all_scores.push_back(0.0f);
 
+  const bool add_reg_intercept_f64 =
+      (!explain_local && model.objective == EBMObjective::kRegression && C == 1);
   std::vector<float> intercept_f(static_cast<size_t>(C), 0.0f);
-  for (int32_t c = 0; c < C; ++c) intercept_f[static_cast<size_t>(c)] = static_cast<float>(model.intercept[c]);
+  if (!add_reg_intercept_f64) {
+    for (int32_t c = 0; c < C; ++c) intercept_f[static_cast<size_t>(c)] = static_cast<float>(model.intercept[c]);
+  }
 
   @autoreleasepool {
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.device();
@@ -2324,8 +2358,15 @@ bool PredictOrExplainEBMMetal(const EBMModel& model,
       const auto* res = reinterpret_cast<const float*>([out_mtl contents]);
       const size_t chunk_els = static_cast<size_t>(chunk) * out_cols;
       double* dst = out_buf + static_cast<size_t>(start) * out_cols;
-      for (size_t i = 0; i < chunk_els; ++i) {
-        dst[i] = static_cast<double>(res[i]);
+      if (add_reg_intercept_f64) {
+        const double reg_intercept = model.intercept[0];
+        for (size_t i = 0; i < chunk_els; ++i) {
+          dst[i] = reg_intercept + static_cast<double>(res[i]);
+        }
+      } else {
+        for (size_t i = 0; i < chunk_els; ++i) {
+          dst[i] = static_cast<double>(res[i]);
+        }
       }
     }
   }
