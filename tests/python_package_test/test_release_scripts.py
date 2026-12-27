@@ -39,8 +39,15 @@ else:
     key = "runs"
 if responses[key] is None:
     sys.exit(1)
+answer = responses[key]
+if args[:2] == ["run", "list"]:
+    # filter as GitHub does, so a query that asks for too much gets too much
+    for flag, field in [("--branch", "headBranch"), ("--commit", "headSha"), ("--event", "event")]:
+        if flag in args:
+            value = args[args.index(flag) + 1]
+            answer = [run for run in answer if run.get(field, value) == value]
 jq = args[args.index("--jq") + 1]
-subprocess.run(["jq", "-rc", jq], input=json.dumps(responses[key]), text=True, check=True)
+subprocess.run(["jq", "-rc", jq], input=json.dumps(answer), text=True, check=True)
 """
 
 
@@ -73,10 +80,12 @@ def _workflows(off=SWITCHED_OFF):
     ]
 
 
-def _runs():
+def _runs(sha=SHA):
     return [
         {
-            "headSha": SHA,
+            "event": "push",
+            "headBranch": "master",
+            "headSha": sha,
             "status": "completed",
             "conclusion": "success",
             "workflowName": w["name"],
@@ -112,14 +121,15 @@ def release_repo(tmp_path):
     _stub(tmp_path / "bin", "pre-commit", "#!/bin/sh\nexit 0\n")
     _stub(tmp_path / "bin", "curl", "#!/bin/sh\nprintf 404\n")
     _stub(tmp_path / "bin", "gh", GH_STUB.format(python=sys.executable))
-    return work, git("rev-parse", "--short", "HEAD").strip()
+    return work, git("rev-parse", "HEAD").strip()
 
 
 def _preflight(tmp_path, release_repo, *, workflows=None, runs=None, status="PASSED {head}", fail=()):
-    work, head = release_repo
+    work, sha = release_repo
+    head = sha[:7]
     responses = {
         "workflows": {"workflows": _workflows() if workflows is None else workflows},
-        "runs": _runs() if runs is None else runs,
+        "runs": _runs(sha) if runs is None else runs,
     }
     responses.update(dict.fromkeys(fail))
     (tmp_path / "bin" / "responses.json").write_text(json.dumps(responses))
@@ -161,11 +171,41 @@ def test_preflight_fails_on_a_query_error(tmp_path, release_repo, query):
     ],
 )
 def test_preflight_fails_on_an_active_workflow_that_has_not_passed(tmp_path, release_repo, change, message):
-    first, *rest = _runs()
+    first, *rest = _runs(release_repo[1])
     runs = rest if change is None else [{**first, **change}, *rest]
     proc = _preflight(tmp_path, release_repo, runs=runs)
     assert proc.returncode == 1
     assert message in proc.stdout
+
+
+def _with_cuda_build_by_hand(sha, *, push=False, **change):
+    """The push runs, plus a later ``CUDA Build`` started by hand; without ``push`` it is the only one."""
+    runs = _runs(sha)
+    cuda = next(run for run in runs if run["workflowName"] == "CUDA Build")
+    by_hand = {**cuda, "event": "workflow_dispatch", "createdAt": "2026-01-02T00:00:00Z", **change}
+    return [run for run in runs if push or run is not cuda] + [by_hand]
+
+
+def test_preflight_takes_a_cuda_build_started_by_hand_on_the_commit(tmp_path, release_repo):
+    proc = _preflight(tmp_path, release_repo, runs=_with_cuda_build_by_hand(release_repo[1]))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "hosted CI on HEAD (6/6)" in proc.stdout
+
+
+@pytest.mark.parametrize("change", [{"headSha": SHA}, {"headBranch": "other"}, {"event": "pull_request"}])
+def test_preflight_ignores_a_cuda_build_of_something_else(tmp_path, release_repo, change):
+    proc = _preflight(tmp_path, release_repo, runs=_with_cuda_build_by_hand(release_repo[1], **change))
+    assert proc.returncode == 1
+    assert "missing required workflows: CUDA Build" in proc.stdout
+    assert 'gh workflow run "CUDA Build" --ref master' in proc.stdout
+
+
+@pytest.mark.parametrize("change", [{"conclusion": "failure"}, {"status": "in_progress", "conclusion": ""}])
+def test_preflight_fails_when_the_newer_run_by_hand_has_not_passed(tmp_path, release_repo, change):
+    runs = _with_cuda_build_by_hand(release_repo[1], push=True, **change)
+    proc = _preflight(tmp_path, release_repo, runs=runs)
+    assert proc.returncode == 1
+    assert "5/6 green" in proc.stdout
 
 
 @pytest.mark.parametrize(

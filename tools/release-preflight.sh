@@ -84,10 +84,11 @@ else
   bad "pre-commit --all-files" "see ${TMPDIR:-/tmp}/preflight-lint.log"
 fi
 
-# 4. hosted CI green on this exact commit (master push runs, the newest of each
-#    workflow). Each required name must belong to exactly one workflow on GitHub,
-#    and runs count by that workflow's ID. A required workflow that is switched
-#    off (disabled_manually) is named and not checked.
+# 4. hosted CI green on this exact commit (the newest master run of each workflow:
+#    push runs, and for a required workflow also runs started by hand). Each
+#    required name must belong to exactly one workflow on GitHub, and runs count
+#    by that workflow's ID. A required workflow that is switched off
+#    (disabled_manually) is named and not checked.
 REQUIRED_WORKFLOWS='["Build","C++","CUDA Build","Python-package","Tests","R-package","Static Analysis","SWIG"]'
 # prints {name, count, id, off} for each required name
 required_workflows() {
@@ -101,12 +102,17 @@ required_workflows() {
 }
 ci() {
   local runs
-  runs=$(gh run list --branch master --event push --commit "$HEAD_SHA" --limit 50 \
-    --json headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
-    --jq 'group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)') || return 1
+  # --event takes one event only, so the events are picked here
+  runs=$(gh run list --branch master --commit "$HEAD_SHA" --limit 200 \
+    --json event,headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
+    --jq '.') || return 1
   echo "$runs" | jq -c --argjson req "$REQ" \
-    '[$req[] | select(.off) | .id] as $off
-     | map(select(.workflowDatabaseId as $i | $off | index($i) | not))'
+    '[$req[] | .id] as $ids
+     | [$req[] | select(.off) | .id] as $off
+     | map(select(.workflowDatabaseId as $i
+         | (.event == "push" or (.event == "workflow_dispatch" and ($ids | index($i))))
+           and ($off | index($i) | not)))
+     | group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)'
 }
 ci_missing_req() {
   echo "$1" | jq -r --argjson req "$REQ" \
@@ -148,6 +154,10 @@ else
     say "hosted CI on HEAD ($GREEN/$TOTAL)" ok
   elif [ -n "$MISSING_REQ" ]; then
     bad "hosted CI on HEAD" "missing required workflows: $MISSING_REQ ($GREEN/$TOTAL green)"
+    # the one required workflow with a workflow_dispatch trigger
+    if [[ ", $MISSING_REQ, " == *", CUDA Build, "* ]]; then
+      echo '  start the missing CUDA build: gh workflow run "CUDA Build" --ref master'
+    fi
   else
     bad "hosted CI on HEAD" "$GREEN/$TOTAL green, $INCOMPLETE in-progress (use --wait for in-flight runs)"
   fi
