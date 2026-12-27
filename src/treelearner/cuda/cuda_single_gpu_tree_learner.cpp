@@ -697,6 +697,8 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       }
       cuda_gradient_discretizer_->SetHessiansConstant(share_state_->is_constant_hessian &&
                                                       train_data_->metadata().weights() == nullptr);
+      cuda_gradient_discretizer_->SetNextEfSlot(next_quant_ef_slot_);
+      next_quant_ef_slot_ = -1;
       cuda_gradient_discretizer_->DiscretizeGradients(num_data_, gradients_, hessians_);
     }
     cuda_data_partition_->SetQuantizedGradHess(nullptr);
