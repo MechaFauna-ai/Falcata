@@ -62,7 +62,8 @@ On a clean checkout of the release commit, on `master`:
 ./tools/release-preflight.sh
 ```
 
-It requires a successful run for the release commit of each workflow it lists as required, and
+It requires a successful run for the release commit of each workflow it lists as required (if the
+commit got no `CUDA Build`, start one with `gh workflow run "CUDA Build" --ref master`), and
 exactly one workflow of each such name on GitHub. One that is switched off there is named as
 "switched off, not checked" and does not fail the check.
 It also requires `~/.cache/falcata-gates/last-status` to read `PASSED <commit>` for the release
