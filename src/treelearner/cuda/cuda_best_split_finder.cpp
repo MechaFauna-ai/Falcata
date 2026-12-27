@@ -206,10 +206,8 @@ int CUDABestSplitFinder::NonquantThreadMinBlocks() {
     // The thread kernel's launch takes the time of one serial scan over a feature's bins until its blocks outnumber
     // what the SMs hold at once, while the block kernel's time grows with the launch. On an integrated GPU (Jetson
     // Thor: 20 SMs) the two meet near two blocks per SM, not one.
-    int integrated = 0;
-    CUDASUCCESS_OR_FATAL(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device));
     nonquant_thread_min_blocks_ =
-        std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap) * (integrated != 0 ? 2 : 1));
+        std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap) * (GetCUDAHardware(device).integrated ? 2 : 1));
   }
   return nonquant_thread_min_blocks_;
 }
