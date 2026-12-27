@@ -780,6 +780,8 @@ name = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
 with open(os.environ["NIGHTLY_TEST_CALLS"], "a") as output:
     output.write(json.dumps([name, *args]) + "\\n")
+if name == "python" and {{"FALCATA_NIGHTLY_PART", "FALCATA_NIGHTLY_RUN"}} & set(os.environ):
+    sys.exit(9)  # a step must not inherit the run's part
 if name == "git" and "status" in args and os.environ.get("NIGHTLY_TEST_DIRTY"):
     print(" M src/a.cpp")
 if name == "git" and "rev-parse" in args:
@@ -808,6 +810,8 @@ printf '%s\n' '["ci_build"]' >> "$NIGHTLY_TEST_CALLS"
         "GPUQ_CONTENTION_LOG": str(contention),
         "FALCATA_PERF_SEED_RUNS": "1",
         "FALCATA_PERF_BASELINE": str(tmp_path / "baseline.json"),
+        # the checks job runs these tests with its own part and run set
+        "FALCATA_NIGHTLY_PART": "",
         "FALCATA_NIGHTLY_RUN": "2026-12-29",
         "NIGHTLY_TEST_CALLS": str(calls_file),
     }
@@ -826,6 +830,7 @@ printf '%s\n' '["ci_build"]' >> "$NIGHTLY_TEST_CALLS"
             text=True,
             timeout=30,
             check=False,
+            start_new_session=True,
         )
         calls = [json.loads(line) for line in calls_file.read_text().splitlines()]
         log_dir = fake_home / ".cache" / "falcata-gates"
@@ -991,22 +996,31 @@ def test_nightly_interrupted_run_leaves_no_earlier_pass(nightly_shell, tmp_path,
     nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
     _, _, _, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
     assert status.startswith("PASSED ")
-    # the run is killed at its first call to git after the result was invalidated
-    (tmp_path / "bin" / "git").write_text(
-        '#!/bin/bash\n[[ "$*" == *rev-parse* ]] && { echo 01234567; exit 0; }\nkill -KILL "$PPID"\n'
-    )
+    # the whole run, which has its own process group, is killed at its first call to git
+    (tmp_path / "bin" / "git").write_text("#!/bin/bash\nkill -KILL 0\n")
     proc, _, _, status = nightly_shell(0, FALCATA_NIGHTLY_PART=part)
     assert proc.returncode != 0
-    assert status == f"RUNNING {part or 'all'} 01234567\n"
+    assert status == f"RUNNING {part or 'all'}\n"
 
 
-def test_nightly_checks_without_a_build_are_not_timed(nightly_shell, tmp_path):
+def test_nightly_failed_rebuild_is_not_timed_on_the_earlier_build(nightly_shell, tmp_path):
+    proc, before, log, _ = nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
+    assert proc.returncode == 0, log + proc.stderr
     (tmp_path / "repo" / "tests" / "gates" / "ci_build.sh").write_text("exit 1\n")
     nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
     proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
     assert proc.returncode == 1, log + proc.stderr
-    assert not nightly_workloads(calls)
+    assert nightly_workloads(calls) == nightly_workloads(before)
     assert not status.startswith("PASSED")
+
+
+def test_nightly_tests_ignore_the_part_of_the_run_that_runs_them(request, monkeypatch):
+    monkeypatch.setenv("FALCATA_NIGHTLY_PART", "checks")
+    monkeypatch.setenv("FALCATA_NIGHTLY_RUN", "2026-12-28")
+    monkeypatch.delenv("GPUQ_CONTENTION_LOG", raising=False)
+    proc, _, log, status = request.getfixturevalue("nightly_shell")(0)
+    assert proc.returncode == 0, log + proc.stderr
+    assert status == "PASSED 01234567\n"
 
 
 @pytest.mark.parametrize(("part", "passes"), [("checks", True), ("timed", False), ("", False)])

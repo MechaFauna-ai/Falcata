@@ -85,6 +85,21 @@ def test_each_half_runs_alone(monkeypatch, only, calls):
     assert seen == calls
 
 
+@pytest.mark.parametrize(("only", "synthetic"), [(None, True), ("results", True), ("speed", False)])
+def test_main_passes_the_half_to_every_case(tmp_path, monkeypatch, only, synthetic):
+    path = tmp_path / "x.dataset"
+    path.write_bytes(b"")
+    seen = []
+    monkeypatch.delenv("FALCATA_SPARSE_GATE_DATA", raising=False)
+    monkeypatch.setattr(gate, "latest_numerai_dataset", lambda: None)
+    monkeypatch.setattr(gate, "run_dataset", lambda p, _lgb, half: seen.append((p, half)) or True)
+    monkeypatch.setattr(gate, "run_synthetic", lambda _lgb: seen.append("synthetic") or True)
+    option = [] if only is None else ["--only", only]
+    monkeypatch.setattr(sys, "argv", ["gate", "--dataset", str(path), "--require-sparse-dataset", *option])
+    assert gate.main() == 0
+    assert seen == [(path, only), *(["synthetic"] if synthetic else [])]
+
+
 def test_saved_params_do_not_relax_leaf_invariants(tmp_path, monkeypatch):
     booster = SimpleNamespace(model_to_string=lambda: "\nTree=0\nleaf_count=999 2000\nleaf_weight=999 2001\n")
     assert not gate.check("bad leaves", booster, min_data_in_leaf=1000)

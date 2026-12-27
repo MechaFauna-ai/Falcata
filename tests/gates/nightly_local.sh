@@ -31,6 +31,13 @@ NIGHTLY_WINDOW="$(date +%F)"
 LOG="$LOGDIR/nightly-$NIGHTLY_WINDOW.log"
 VENV="$REPO/.gates-venv/bin/python"
 mkdir -p "$LOGDIR"
+PART="${FALCATA_NIGHTLY_PART:-all}"
+RUN="${FALCATA_NIGHTLY_RUN:-}"
+# The Python suite runs this script in its tests: no step may inherit this run's part.
+unset FALCATA_NIGHTLY_PART FALCATA_NIGHTLY_RUN
+# Nothing an earlier run wrote may survive a run that is killed, so this comes
+# before the first Git call.
+echo "RUNNING $PART" > "$LOGDIR/last-status"
 
 # Machine-local data locations. The gate scripts default to repo-relative paths
 # so they stay runnable on any checkout; this box keeps the real caches outside
@@ -39,13 +46,12 @@ export FALCATA_BENCH_CACHE="${FALCATA_BENCH_CACHE:-$HOME/Documents/exaboost-benc
 export FALCATA_NUMERAI_V53="${FALCATA_NUMERAI_V53:-$HOME/Documents/numerai/data/1226_int8nan.dataset}"
 
 log() { echo "[$(date +%H:%M:%S)] $*" >> "$LOG"; }
-PART="${FALCATA_NIGHTLY_PART:-all}"
 head_sha() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null; }
 # Whether checks-built and last-status-checks are this night's: the checks of the
 # run the caller names built the commit that is checked out.
 checks_of_this_run() {
-  [ -n "${FALCATA_NIGHTLY_RUN:-}" ] && [ -f "$LOGDIR/last-status-checks" ] &&
-    [ "$(cat "$LOGDIR/checks-built" 2>/dev/null)" = "$FALCATA_NIGHTLY_RUN $(head_sha)" ]
+  [ -n "$RUN" ] && [ -f "$LOGDIR/last-status-checks" ] &&
+    [ "$(cat "$LOGDIR/checks-built" 2>/dev/null)" = "$RUN $(head_sha)" ]
 }
 # status <line>...: this run's result, in last-status and, for one part, also in
 # last-status-<part>. last-status is the night's result, read by the release
@@ -82,7 +88,6 @@ fail() { log "FAIL: $*"; FAILED_STEPS="$FAILED_STEPS
 
 exec 2>>"$LOG"
 log "=== nightly gates start ($(head_sha))"
-# Nothing an earlier run wrote may survive a run that is killed.
 echo "RUNNING $PART $(head_sha)" > "$LOGDIR/last-status"
 
 case "$PART" in
@@ -92,7 +97,7 @@ case "$PART" in
   *) abort "FALCATA_NIGHTLY_PART must be checks or timed, or unset" ;;
 esac
 # The caller names the night's run, so that the timed part takes over only its checks.
-[ "$PART" = all ] || [ -n "${FALCATA_NIGHTLY_RUN:-}" ] || abort "FALCATA_NIGHTLY_RUN is required for one part"
+[ "$PART" = all ] || [ -n "$RUN" ] || abort "FALCATA_NIGHTLY_RUN is required for one part"
 [[ "${GPUQ_JOB_ID:-}" =~ ^[1-9][0-9]*$ ]] || abort "gpuq job context required: GPUQ_JOB_ID"
 # The daemon writes a contention log for strict jobs only, and only timings are
 # judged against it. A readable log is required even when empty. Never create it
@@ -136,7 +141,7 @@ if [ "$PART" != timed ]; then
 fi
 log "testing $(git rev-parse --short HEAD)"
 [ "$PART" != timed ] || checks_of_this_run ||
-  abort "no checks of run ${FALCATA_NIGHTLY_RUN:-} built $(head_sha): nothing to time"
+  abort "no checks of run $RUN built $(head_sha): nothing to time"
 # The queue recorded a token at dispatch; this is the exact commit we ended up
 # on after the fast-forward above, so it supersedes it.
 if [ -n "${GPUQ_JOB_ID:-}" ] && command -v gpuq >/dev/null 2>&1; then
@@ -179,7 +184,7 @@ result_step() { [ "$PART" = timed ] || step "$@"; }
 if [ "$PART" != timed ]; then
   log "-> build CUDA wheel"
   bounded 1800 bash tests/gates/ci_build.sh >>"$LOG" 2>&1 || abort "build CUDA wheel"
-  [ "$PART" != checks ] || echo "$FALCATA_NIGHTLY_RUN $(head_sha)" > "$LOGDIR/checks-built"
+  [ "$PART" != checks ] || echo "$RUN $(head_sha)" > "$LOGDIR/checks-built"
 fi
 result_step "lattice (FALCATA_VERIFY=1)" 2400 env FALCATA_VERIFY=1 "$VENV" tests/gates/lattice.py --check
 result_step "selective equivalence" 600 "$VENV" tests/gates/selective_equivalence.py --seeds 32 --rounds 30

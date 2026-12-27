@@ -566,6 +566,9 @@ elif args and args[0] == "tests/gates/perf_gate.py":
         "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"],
         "FALCATA_REPO": str(repo),
         "GPUQ_JOB_ID": "1234",
+        # the checks job runs these tests with its own part and run set
+        "FALCATA_NIGHTLY_PART": "",
+        "FALCATA_NIGHTLY_RUN": "",
         "GPUQ_CONTENTION_LOG": str(queue),
         "CALLS": str(calls),
         "REAL_PERF": str(GATES / "perf_gate.py"),
