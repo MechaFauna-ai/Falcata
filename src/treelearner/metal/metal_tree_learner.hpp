@@ -19,8 +19,13 @@
 namespace Falcata {
 
 class ScoreUpdater;
+class PiecewiseLinearTreeCPU;
 
 #ifdef USE_METAL
+
+namespace metal {
+class MetalAdvancedModes;
+}  // namespace metal
 
 /*!
  * \brief Apple Silicon Metal GPU-accelerated tree learner.
@@ -46,6 +51,8 @@ class MetalTreeLearner : public SerialTreeLearner {
                               bool reset_multi_val_bin) override;
 
   void ResetConfig(const Config* config) override;
+
+  void InitLinear(const Dataset* train_data, const int max_leaves) override;
 
   Tree* Train(const score_t* gradients, const score_t* hessians, bool is_first_tree) override;
 
@@ -112,6 +119,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   /*! \brief True if CompleteDeviceTree path is usable for concurrent multiclass execution. */
   bool MulticlassConcurrentSupported() const;
 
+  /*! \brief True if Complete or Selective DeviceTree path is usable for concurrent RF execution. */
+  bool ForestConcurrentSupported() const;
+
   uint64_t tree_counter() const { return tree_counter_; }
   void SetTreeCounter(uint64_t tc) { tree_counter_ = tc; }
   void SetErrorFeedbackClass(int class_id) { ef_class_override_ = class_id; }
@@ -126,6 +136,13 @@ class MetalTreeLearner : public SerialTreeLearner {
                                             const score_t* hessians,
                                             const std::vector<int8_t>& is_feat_used);
 
+  /*! \brief Prepare gradients/bag/root and commit Complete or Selective DeviceTree CB asynchronously. */
+  AsyncTreeJob StartDeviceTreeAsync(const score_t* gradients,
+                                    const score_t* hessians,
+                                    const std::vector<int8_t>& is_feat_used,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt);
+
   /*! \brief Wait for committed command buffer and materialize Tree splits on host. */
   std::unique_ptr<Tree> FinalizeCompleteDeviceTreeAsync(AsyncTreeJob* job);
 
@@ -135,6 +152,8 @@ class MetalTreeLearner : public SerialTreeLearner {
  private:
   struct MetalBuffers;
   std::unique_ptr<MetalBuffers> metal_;
+  std::unique_ptr<metal::MetalAdvancedModes> adv_;
+  std::unique_ptr<PiecewiseLinearTreeCPU> pl_trainer_;
   const MetalTreeLearner* shared_dataset_src_ = nullptr;
 
   bool is_constant_hessian_ = false;
@@ -165,6 +184,7 @@ class MetalTreeLearner : public SerialTreeLearner {
   mutable std::vector<data_size_t> leaf_count_;
   mutable std::vector<data_size_t> scratch_indices_;
   mutable bool root_implicit_iota_ = false;
+  mutable bool indices_sorted_per_leaf_ = false;
   const data_size_t* used_data_indices_ = nullptr;
   data_size_t used_data_count_ = 0;
 
@@ -190,10 +210,14 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   // Fixed-point sigma-delta error-feedback state (matching CUDA fixedpoint):
   // Per-class int8 residuals [2*row] = hess, [2*row+1] = grad in units of 1/128 quantum.
-  // Slot 0 owns ef_residuals_; concurrent multiclass worker slots share a non-owning view.
+  // Slot 0 owns ef_residuals_ and precomputed per-row dither phases; concurrent worker slots share views.
   std::vector<int8_t> ef_residuals_;
   int8_t* ef_residuals_ptr_ = nullptr;
   size_t ef_residuals_size_ = 0;
+  std::vector<float> ef_gphase_;
+  std::vector<float> ef_hphase_;
+  const float* ef_gphase_ptr_ = nullptr;
+  const float* ef_hphase_ptr_ = nullptr;
   int ef_num_slots_ = 1;
   int ef_class_override_ = -1;
   std::string ef_quant_mode_;
@@ -320,6 +344,52 @@ class MetalMulticlassTrainer {
   bool is_constant_hessian_;
   std::vector<MetalTreeLearner*> slots_;
   std::vector<std::unique_ptr<TreeLearner>> owned_;
+};
+
+/*!
+ * \brief Concurrent Random Forest trainer for Apple Silicon Metal.
+ * Pipelines up to kMaxConcurrentSlots independent MetalTreeLearner slots
+ * sharing immutable dataset Metal buffers from slot 0 across independent RF
+ * trees/bags in parallel command buffers while preserving exact tree order,
+ * feature-sampling order, and RNG counter determinism.
+ */
+class MetalForestTrainer {
+ public:
+  static constexpr int kMaxConcurrentSlots = 6;
+
+  struct Job {
+    int slot = 0;
+    const data_size_t* bag = nullptr;
+    data_size_t bag_cnt = 0;
+    const score_t* gradients = nullptr;
+    const score_t* hessians = nullptr;
+    int quant_ef_slot = -1;
+  };
+
+  MetalForestTrainer(const Config* config, const Dataset* train_data,
+                     bool is_constant_hessian, TreeLearner* main_learner);
+  ~MetalForestTrainer();
+
+  static bool Supports(TreeLearner* learner);
+
+  int EnsureSlots(int wanted);
+  int num_slots() const { return static_cast<int>(slots_.size()); }
+  TreeLearner* learner(int slot) const;
+
+  void ResetConfig(const Config* config);
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
+  void RewindTo(int job_index);
+
+  void Train(const std::vector<Job>& jobs, std::vector<std::unique_ptr<Tree>>* trees);
+
+ private:
+  const Config* config_;
+  const Dataset* train_data_;
+  bool is_constant_hessian_;
+  std::vector<MetalTreeLearner*> slots_;
+  std::vector<std::unique_ptr<TreeLearner>> owned_;
+  std::vector<uint64_t> job_tree_counters_;
+  std::vector<std::unique_ptr<ColSampler>> job_samplers_;
 };
 
 #endif  // USE_METAL

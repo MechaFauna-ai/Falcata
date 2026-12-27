@@ -1,0 +1,488 @@
+"""Comprehensive parity, determinism, and edge-case tests for Wave 2C Metal advanced modes and concurrent RF."""
+
+import hashlib
+from typing import Any
+
+import numpy as np
+import pytest
+from sklearn.metrics import log_loss, roc_auc_score  # type: ignore[import-untyped]
+
+import falcata as flc
+from falcata.basic import _has_metal_predictor
+from falcata.diverse_ensemble import DiverseEnsemble, ModelSpec, _resolve_spec_device_native
+
+pytestmark = pytest.mark.skipif(
+    not _has_metal_predictor(),
+    reason="Apple Silicon Metal backend is not available in this build/host",
+)
+
+
+def _md5_trees(bst: flc.Booster) -> str:
+    s = bst.model_to_string()
+    return hashlib.md5(s.split("\nparameters:")[0].encode()).hexdigest()
+
+
+def _rmse(y_true: np.ndarray, y_pred: np.ndarray) -> float:
+    return float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+
+
+def _train(
+    X: np.ndarray,
+    y: np.ndarray,
+    device: str,
+    rounds: int = 20,
+    era: np.ndarray | None = None,
+    weight: np.ndarray | None = None,
+    valid_sets: list[flc.Dataset] | None = None,
+    callbacks: list[Any] | None = None,
+    **extra: Any,
+) -> flc.Booster:
+    params: dict[str, Any] = {
+        "objective": "regression",
+        "verbose": -1,
+        "seed": 17,
+        "num_threads": 4,
+        "device_type": device,
+    }
+    params.update(extra)
+    ds_keys = (
+        "max_bin",
+        "device_type",
+        "zero_as_missing",
+        "use_missing",
+        "linear_tree",
+        "split_axis",
+        "min_data_in_bin",
+        "min_data_in_leaf",
+        "feature_pre_filter",
+    )
+    ds_params = {k: params[k] for k in ds_keys if k in params}
+    ds_params["verbose"] = -1
+    ds = flc.Dataset(X, label=y, weight=weight, era=era, params=ds_params).construct()
+    return flc.train(params, ds, num_boost_round=rounds, valid_sets=valid_sets, callbacks=callbacks)
+
+
+# ---------------------------------------------------------------------------
+# 1. Era Splitting (mean, boltzmann, directional, directional_gain)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mode", ["mean", "boltzmann", "directional", "directional_gain"])
+def test_metal_era_split_all_modes_parity_and_determinism(mode: str) -> None:
+    rng = np.random.default_rng(101)
+    n, p = 2400, 10
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    X[::19, 2] = np.nan
+    era = np.repeat(np.arange(12, dtype=np.int32), n // 12)
+    # Feature 0 is consistent across all eras; feature 1 flips sign by era.
+    sign_flip = np.where((era % 2) == 0, 1.0, -1.0)
+    y = (1.5 * X[:, 0] + 0.8 * sign_flip * X[:, 1] - 0.6 * X[:, 3] + 0.3 * rng.normal(size=n)).astype(np.float32)
+
+    extra: dict[str, Any] = {
+        "era_split_mode": mode,
+        "era_split_beta": 2.0,
+        "era_split_directional_power": 1.5,
+        "era_split_min_eras": 4,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 20,
+    }
+    bm1 = _train(X, y, "metal", rounds=15, era=era, **extra)
+    bm2 = _train(X, y, "metal", rounds=15, era=era, **extra)
+    bc = _train(X, y, "cpu", rounds=15, era=era, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    np.testing.assert_allclose(pm, pc, atol=2e-2, rtol=2e-2)
+    assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.02
+
+
+def test_metal_era_split_large_buckets_monotone_and_missing_era_error() -> None:
+    rng = np.random.default_rng(102)
+    n, p = 1600, 8
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    era = np.repeat(np.arange(32, dtype=np.int32), n // 32)
+    y = (X[:, 0] + 0.5 * X[:, 1] > 0.0).astype(np.float32)
+
+    # Triggers global atomic era histogram path when bins * buckets > 2048
+    extra = {
+        "objective": "binary",
+        "era_split_mode": "boltzmann",
+        "era_split_buckets": 32,
+        "monotone_constraints": [1, 0, 0, 0, 0, 0, 0, 0],
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+    }
+    bm = _train(X, y, "metal", rounds=12, era=era, **extra)
+    bc = _train(X, y, "cpu", rounds=12, era=era, **extra)
+    auc_m = float(roc_auc_score(y, bm.predict(X, device="cpu")))
+    auc_c = float(roc_auc_score(y, bc.predict(X, device="cpu")))
+    assert abs(auc_m - auc_c) < 0.015
+
+    # Missing era metadata must fail loudly
+    with pytest.raises(flc.basic.FalcataError, match="era"):
+        _train(X, y, "metal", rounds=2, era_split_mode="mean")
+
+
+# ---------------------------------------------------------------------------
+# 2. Honest Trees (honest=true)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("objective", ["regression", "binary", "regression_l1"])
+@pytest.mark.parametrize("fixed_sep", [False, True])
+def test_metal_honest_parity_and_determinism(objective: str, fixed_sep: bool) -> None:
+    rng = np.random.default_rng(201)
+    n, p = 2000, 10
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    signal = 1.4 * X[:, 0] - 1.1 * X[:, 1] + 0.7 * X[:, 2] * X[:, 3]
+    if objective == "binary":
+        y = (signal + rng.normal(scale=0.5, size=n) > 0.0).astype(np.float32)
+    else:
+        y = (signal + rng.normal(scale=0.5, size=n)).astype(np.float32)
+
+    extra = {
+        "objective": objective,
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.4,
+        "honest_fixed_separation": fixed_sep,
+        "honest_seed": 23,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "path_smooth": 1.0,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1,
+    }
+    bm1 = _train(X, y, "metal", rounds=15, **extra)
+    bm2 = _train(X, y, "metal", rounds=15, **extra)
+    bc = _train(X, y, "cpu", rounds=15, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    if objective == "binary":
+        assert abs(roc_auc_score(y, pm) - roc_auc_score(y, pc)) < 0.02
+    else:
+        assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.05
+
+
+# ---------------------------------------------------------------------------
+# 3. PGBM Leaf Variance (pgbm_leaf_variance=true + predict_pgbm)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("weighted", [False, True])
+def test_metal_pgbm_leaf_variance_and_predict_pgbm(weighted: bool) -> None:
+    rng = np.random.default_rng(301)
+    n, p = 2000, 8
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    noise_std = 0.2 + 0.8 * (X[:, 0] > 0.0)
+    y = (2.0 * X[:, 0] - X[:, 1] + rng.normal(size=n) * noise_std).astype(np.float32)
+    w = rng.uniform(0.5, 2.0, size=n).astype(np.float32) if weighted else None
+
+    extra = {
+        "objective": "regression",
+        "pgbm_leaf_variance": True,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "lambda_l2": 1.0,
+        "min_data_in_leaf": 20,
+    }
+    bm1 = _train(X, y, "metal", rounds=20, weight=w, **extra)
+    bm2 = _train(X, y, "metal", rounds=20, weight=w, **extra)
+    bc = _train(X, y, "cpu", rounds=20, weight=w, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    mean_m, var_m = bm1.predict_pgbm(X[:200])
+    mean_c, var_c = bc.predict_pgbm(X[:200])
+    assert mean_m.shape == (200,)
+    assert var_m.shape == (200,)
+    assert np.all(np.isfinite(mean_m))
+    assert np.all(np.isfinite(var_m))
+    assert np.all(var_m > 0.0)
+    np.testing.assert_allclose(mean_m, mean_c, atol=5e-2, rtol=5e-2)
+    assert np.corrcoef(var_m, var_c)[0, 1] > 0.90
+
+
+# ---------------------------------------------------------------------------
+# 4. Missing Value Policy (local_imputation / random_local_imputation)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
+@pytest.mark.parametrize("zero_as_missing", [False, True])
+def test_metal_missing_value_policy_parity_and_determinism(policy: str, zero_as_missing: bool) -> None:
+    rng = np.random.default_rng(401)
+    n, p = 2000, 10
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (1.8 * X[:, 0] - 1.2 * X[:, 1] + 0.6 * X[:, 2] + rng.normal(scale=0.4, size=n)).astype(np.float32)
+    mask = rng.random(size=X.shape) < 0.18
+    if zero_as_missing:
+        X[mask] = 0.0
+    else:
+        X[mask] = np.nan
+
+    extra = {
+        "objective": "regression",
+        "missing_value_policy": policy,
+        "missing_imputation_seed": 77,
+        "zero_as_missing": zero_as_missing,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 15,
+    }
+    bm1 = _train(X, y, "metal", rounds=18, **extra)
+    bm2 = _train(X, y, "metal", rounds=18, **extra)
+    bc = _train(X, y, "cpu", rounds=18, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.04
+
+
+# ---------------------------------------------------------------------------
+# 5. Linear Trees (linear_tree=true, including NaNs, refit, linear_split_gain)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("with_nans", [False, True])
+@pytest.mark.parametrize("linear_split_gain", [False, True])
+def test_metal_linear_tree_parity_and_refit(with_nans: bool, linear_split_gain: bool) -> None:
+    rng = np.random.default_rng(501)
+    n, p = 2000, 8
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (
+        2.5 * X[:, 0]
+        - 1.5 * X[:, 1]
+        + np.where(X[:, 2] > 0, 2.0 * X[:, 3], -2.0 * X[:, 3])
+        + rng.normal(scale=0.25, size=n)
+    ).astype(np.float32)
+    if with_nans:
+        X[::17, 0] = np.nan
+        X[::23, 3] = np.nan
+
+    extra = {
+        "objective": "regression",
+        "linear_tree": True,
+        "linear_split_gain": linear_split_gain,
+        "linear_lambda": 0.05,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.15,
+        "min_data_in_leaf": 25,
+    }
+    bm1 = _train(X, y, "metal", rounds=15, **extra)
+    bm2 = _train(X, y, "metal", rounds=15, **extra)
+    bc = _train(X, y, "cpu", rounds=15, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    assert "is_linear=1" in bm1.model_to_string()
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.06
+
+    # Refit on Metal linear tree must succeed and produce finite predictions
+    if not linear_split_gain:
+        refit_m = bm1.refit(X[:1000], y[:1000], decay_rate=0.5)
+        pr = refit_m.predict(X[1000:], device="cpu")
+        assert np.all(np.isfinite(pr))
+
+
+# ---------------------------------------------------------------------------
+# 6. Sparse Oblique Trees (split_axis=sparse_oblique)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("weights_mode", ["continuous", "binary", "mhld"])
+@pytest.mark.parametrize("split_mode", ["histogram", "adaptive", "exact"])
+def test_metal_sparse_oblique_parity_and_determinism(weights_mode: str, split_mode: str) -> None:
+    rng = np.random.default_rng(601)
+    n, p = 1600, 8
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    X[::29, 1] = np.nan
+    z = X[:, 0] + X[:, 1] - X[:, 2] + 0.5 * X[:, 3]
+    z = np.nan_to_num(z, nan=0.0)
+    y = (z > 0.0).astype(np.float32)
+
+    extra = {
+        "objective": "binary",
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_weights": weights_mode,
+        "sparse_oblique_split_mode": split_mode,
+        "sparse_oblique_mhld": True,
+        "sparse_oblique_seed": 31,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.12,
+        "min_data_in_leaf": 20,
+    }
+    bm1 = _train(X, y, "metal", rounds=12, **extra)
+    bm2 = _train(X, y, "metal", rounds=12, **extra)
+    bc = _train(X, y, "cpu", rounds=12, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    assert abs(roc_auc_score(y, pm) - roc_auc_score(y, pc)) < 0.025
+
+
+# ---------------------------------------------------------------------------
+# 7. Concurrent Metal RF (regression, binary, Breiman, multiclass, selective, ES)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("objective", "extra_cfg"),
+    [
+        ("regression", {"max_depth": 6, "num_leaves": 63}),
+        ("regression", {"max_depth": -1, "num_leaves": 31}),
+        ("binary", {"max_depth": 6, "num_leaves": 63, "rf_breiman_leaves": False}),
+        ("binary", {"max_depth": 6, "num_leaves": 63, "rf_breiman_leaves": True}),
+        ("multiclass", {"num_class": 4, "max_depth": 5, "num_leaves": 31}),
+        ("regression", {"max_depth": 6, "num_leaves": 63, "extra_trees": True}),
+        ("regression", {"max_depth": 6, "num_leaves": 63, "quant_mode": "fixedpoint"}),
+    ],
+)
+def test_metal_concurrent_rf_parity_and_determinism(objective: str, extra_cfg: dict[str, Any]) -> None:
+    rng = np.random.default_rng(701)
+    n, p = 3000, 12
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    if objective == "regression":
+        y = (1.5 * X[:, 0] - X[:, 1] + 0.6 * X[:, 2] * X[:, 3] + rng.normal(scale=0.5, size=n)).astype(np.float32)
+    elif objective == "binary":
+        y = (1.2 * X[:, 0] - 0.9 * X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.6, size=n) > 0.0).astype(np.float32)
+    else:
+        logits = np.column_stack([X[:, 0], X[:, 1], -X[:, 0] + X[:, 2], X[:, 3]])
+        y = np.argmax(logits + 0.3 * rng.normal(size=logits.shape), axis=1).astype(np.int32)
+
+    params: dict[str, Any] = {
+        "boosting": "rf",
+        "objective": objective,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.75,
+        "min_data_in_leaf": 15,
+        **extra_cfg,
+    }
+    bm1 = _train(X, y, "metal", rounds=30, **params)
+    bm2 = _train(X, y, "metal", rounds=30, **params)
+    bc = _train(X, y, "cpu", rounds=30, **params)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    if objective == "regression":
+        assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.08
+    elif objective == "binary":
+        assert abs(roc_auc_score(y, pm) - roc_auc_score(y, pc)) < 0.02
+    else:
+        assert abs(log_loss(y, pm) - log_loss(y, pc)) < 0.08
+
+
+def test_metal_rf_deferred_train_score_and_early_stopping() -> None:
+    rng = np.random.default_rng(702)
+    n, p = 2500, 10
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (X[:, 0] - 0.8 * X[:, 1] + rng.normal(scale=0.4, size=n)).astype(np.float32)
+
+    ds_tr = flc.Dataset(X[:2000], label=y[:2000], params={"verbose": -1, "device_type": "metal"}).construct()
+    ds_va = flc.Dataset(
+        X[2000:], label=y[2000:], reference=ds_tr, params={"verbose": -1, "device_type": "metal"}
+    ).construct()
+    params = {
+        "boosting": "rf",
+        "objective": "regression",
+        "device_type": "metal",
+        "max_depth": 6,
+        "num_leaves": 63,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "seed": 11,
+        "verbose": -1,
+    }
+    b_no_eval = flc.train(params, ds_tr, num_boost_round=24)
+    b_with_eval = flc.train(params, ds_tr, num_boost_round=24, valid_sets=[ds_tr, ds_va])
+    # Training score flush must match exact non-deferred predictions!
+    np.testing.assert_allclose(
+        b_no_eval.predict(X[2000:], device="cpu"), b_with_eval.predict(X[2000:], device="cpu"), atol=1e-10
+    )
+    # RollbackOneIter mid-group on live Metal RF Booster must rewind and keep exact tree count
+    live_rf = flc.Booster(params, ds_tr)
+    for _ in range(10):
+        live_rf.update()
+    assert live_rf.current_iteration() == 10
+    live_rf.rollback_one_iter()
+    assert live_rf.current_iteration() == 9
+    live_rf.update()
+    assert live_rf.current_iteration() == 10
+    assert np.all(np.isfinite(live_rf.predict(X[2000:], device="cpu")))
+
+
+# ---------------------------------------------------------------------------
+# 8. DiverseEnsemble native Metal routing + Fixedpoint NEON / Striped Scatter
+# ---------------------------------------------------------------------------
+def test_metal_diverse_ensemble_spec_routing_and_fit() -> None:
+    for spec_params in (
+        {"linear_tree": True, "num_leaves": 15},
+        {"split_axis": "sparse_oblique", "num_leaves": 15},
+        {"missing_value_policy": "local_imputation", "num_leaves": 15},
+        {"era_split_mode": "mean", "num_leaves": 15},
+        {"honest": True, "num_leaves": 15},
+        {"pgbm_leaf_variance": True, "num_leaves": 15},
+    ):
+        assert _resolve_spec_device_native("metal", spec_params) == "metal"
+    assert _resolve_spec_device_native("metal", {"tree_growth": "oblivious", "max_depth": 6}) == "cpu"
+    assert _resolve_spec_device_native("metal", {"tree_mode": "vector_leaf", "num_leaves": 15}) == "cpu"
+
+    rng = np.random.default_rng(801)
+    X = rng.normal(size=(400, 8)).astype(np.float32)
+    X[::13, 0] = np.nan
+    y = (X[:, 1] - 0.7 * X[:, 2] + rng.normal(scale=0.3, size=400)).astype(np.float32)
+    de = DiverseEnsemble(
+        task="regression",
+        specs=[
+            ModelSpec(name="lin_metal", params={"linear_tree": True, "num_leaves": 7}),
+            ModelSpec(name="so_metal", params={"split_axis": "sparse_oblique", "num_leaves": 7}),
+            ModelSpec(name="li_metal", params={"missing_value_policy": "local_imputation", "num_leaves": 7}),
+        ],
+        device_type="metal",
+        nfold=3,
+        num_boost_round=12,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        include_linear_trees=False,
+        include_sparse_oblique=False,
+        feature_interactions=False,
+        seed=9,
+    ).fit(X[:320], y[:320])
+    preds = de.predict(X[320:])
+    assert preds.shape == (80,)
+    assert np.all(np.isfinite(preds))
+
+
+def test_metal_fixedpoint_neon_and_striped_scatter_large_n() -> None:
+    """Exercises NEON fixedpoint quantization and cache-disjoint row-striped AddPredictionToScore (N >= 8192)."""
+    rng = np.random.default_rng(901)
+    n, p = 12000, 12
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y_reg = (1.3 * X[:, 0] - 0.9 * X[:, 1] + 0.5 * X[:, 2] * X[:, 3] + rng.normal(scale=0.4, size=n)).astype(np.float32)
+    y_bin = (y_reg > 0.0).astype(np.float32)
+
+    for obj, y in (("regression", y_reg), ("binary", y_bin)):
+        extra = {
+            "objective": obj,
+            "quant_mode": "fixedpoint",
+            "max_depth": 6,
+            "num_leaves": 63,
+            "learning_rate": 0.1,
+        }
+        bm1 = _train(X, y, "metal", rounds=20, **extra)
+        bm2 = _train(X, y, "metal", rounds=20, **extra)
+        bc = _train(X, y, "cpu", rounds=20, **extra)
+        assert _md5_trees(bm1) == _md5_trees(bm2)
+        pm = bm1.predict(X, device="cpu")
+        pc = bc.predict(X, device="cpu")
+        if obj == "regression":
+            assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.05
+        else:
+            assert abs(roc_auc_score(y, pm) - roc_auc_score(y, pc)) < 0.015

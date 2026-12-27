@@ -1069,15 +1069,6 @@ void FilterFamiliesForDevice(std::vector<Family>* fams, const std::string& devic
           if (k == "tree_growth" && !v.empty() && v != "leaf_wise") {
             return true;
           }
-          if (k == "missing_value_policy" && !v.empty() && v != "default_direction") {
-            return true;
-          }
-          if (k == "split_axis" && !v.empty() && v != "axis_aligned") {
-            return true;
-          }
-          if (k == "linear_tree" && IsTruthyParamString(v)) {
-            return true;
-          }
         }
         return false;
       }),
@@ -1187,21 +1178,8 @@ std::string ResolveSpecDeviceType(const std::string& effective_device, const std
   if (!tg.empty() && tg != "leaf_wise") {
     return "cpu";
   }
-  const std::string mvp = get_low("missing_value_policy");
-  if (!mvp.empty() && mvp != "default_direction") {
-    return "cpu";
-  }
-  const std::string sa = get_low("split_axis");
-  if (!sa.empty() && sa != "axis_aligned") {
-    return "cpu";
-  }
-  if (IsTruthyParamString(get_low("linear_tree")) ||
-      IsTruthyParamString(get_low("pgbm_leaf_variance")) ||
-      IsTruthyParamString(get_low("honest"))) {
-    return "cpu";
-  }
-  const std::string era = get_low("era_split_mode");
-  if (!era.empty() && era != "none") {
+  const std::string tm = get_low("tree_mode");
+  if (!tm.empty() && tm == "vector_leaf") {
     return "cpu";
   }
   const std::string mcm = get_low("monotone_constraints_method");

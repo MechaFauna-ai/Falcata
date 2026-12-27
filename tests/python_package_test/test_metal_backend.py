@@ -469,12 +469,10 @@ def test_metal_unsupported_modes_error_cleanly() -> None:
     y = X[:, 0] + 0.1 * rng.normal(size=500)
     for bad_params in (
         {"tree_growth": "oblivious", "max_depth": 4},
-        {"era_split_mode": "mean"},
-        {"pgbm_leaf_variance": True},
-        {"honest": True},
-        {"missing_value_policy": "always_left"},
+        {"monotone_constraints": [1, 0, 0, 0], "monotone_constraints_method": "intermediate"},
+        {"monotone_constraints": [1, 0, 0, 0], "monotone_penalty": 1.0},
     ):
-        with pytest.raises(flc.basic.FalcataError, match="not yet supported with device_type=metal"):
+        with pytest.raises(flc.basic.FalcataError, match="(?i)metal"):
             _train(X, y, "metal", rounds=2, **bad_params)
 
 

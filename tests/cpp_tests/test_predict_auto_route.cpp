@@ -454,7 +454,14 @@ TEST(PredictAutoRoute, MetalAutoPredictManyAndEnsembleTrain) {
     std::string spec_dev_buf(static_cast<size_t>(spec_dev_len), '\0');
     ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "linear_tree=true num_leaves=15",
                                             spec_dev_len, &spec_dev_len, &spec_dev_buf[0]), 0);
-    EXPECT_STREQ(spec_dev_buf.c_str(), "cpu");
+    EXPECT_STREQ(spec_dev_buf.c_str(), "metal");
+
+    int64_t ob_dev_len = 0;
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "tree_growth=oblivious max_depth=6", 0, &ob_dev_len, nullptr), 0);
+    std::string ob_dev_buf(static_cast<size_t>(ob_dev_len), '\0');
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "tree_growth=oblivious max_depth=6",
+                                            ob_dev_len, &ob_dev_len, &ob_dev_buf[0]), 0);
+    EXPECT_STREQ(ob_dev_buf.c_str(), "cpu");
 
     int64_t fam_len = 0;
     ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
@@ -463,7 +470,7 @@ TEST(PredictAutoRoute, MetalAutoPredictManyAndEnsembleTrain) {
     ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
                                                      "", "metal", fam_len, &fam_len, &fam_json[0]), 0);
     EXPECT_EQ(fam_json.find("oblivious"), std::string::npos);
-    EXPECT_EQ(fam_json.find("local_imputation"), std::string::npos);
+    EXPECT_NE(fam_json.find("local_imputation"), std::string::npos);
 
     EXPECT_EQ(FLC_BoosterFree(strided), 0);
     EXPECT_EQ(FLC_BoosterFree(ens_b[0]), 0);
