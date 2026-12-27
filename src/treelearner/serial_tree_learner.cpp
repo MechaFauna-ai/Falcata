@@ -949,13 +949,16 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
   is_feature_used_scratch_.assign(num_features_, 0);
   int8_t* is_feature_used_data = is_feature_used_scratch_.data();
   const int8_t* is_feature_used_bytree = col_sampler_.is_feature_used_bytree().data();
+  const bool allow_relax = !config_->monotone_constraints.empty() &&
+                           config_->monotone_constraints_method == std::string("advanced");
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 256) if (num_features_ >= 512)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     const bool is_forced = force_features != nullptr && force_features->find(feature_index) != force_features->end();
     if (!is_feature_used_bytree[feature_index] && !is_forced) continue;
     // a feature the parent could not split on is skipped (no histogram is built for it), except
-    // a forced-split feature: ForceSplits reads its histogram whatever the parent found
-    if (!is_forced && parent_leaf_histogram_array_ != nullptr
+    // a forced-split feature (ForceSplits reads its histogram whatever the parent found) or
+    // advanced monotone constraints (where recomputed per-threshold bounds can relax stale parent bounds).
+    if (!is_forced && !allow_relax && parent_leaf_histogram_array_ != nullptr
         && !parent_leaf_histogram_array_[feature_index].is_splittable()) {
       smaller_leaf_histogram_array_[feature_index].set_is_splittable(false);
       continue;
@@ -1135,13 +1138,23 @@ int32_t SerialTreeLearner::ForceSplits(Tree* tree, int* left_leaf,
               left_inner_feature_index, left_threshold_double);
       auto leaf_histogram_array = (left_smaller) ? smaller_leaf_histogram_array_ : larger_leaf_histogram_array_;
       auto left_leaf_splits = (left_smaller) ? smaller_leaf_splits_.get() : larger_leaf_splits_.get();
+      const FeatureConstraint* left_constraint = nullptr;
+      if (!config_->monotone_constraints.empty() && constraints_ != nullptr) {
+        if (train_data_->FeatureBinMapper(left_inner_feature_index)->bin_type() == BinType::NumericalBin) {
+          constraints_->RecomputeConstraintsIfNeeded(
+              constraints_.get(), left_inner_feature_index, ~(*left_leaf),
+              static_cast<uint32_t>(train_data_->FeatureNumBin(left_inner_feature_index)));
+        }
+        left_constraint = constraints_->GetFeatureConstraint(*left_leaf, left_inner_feature_index);
+      }
       leaf_histogram_array[left_inner_feature_index].GatherInfoForThreshold(
               left_leaf_splits->sum_gradients(),
               left_leaf_splits->sum_hessians(),
               left_threshold,
               left_leaf_splits->num_data_in_leaf(),
               left_leaf_splits->weight(),
-              &left_split);
+              &left_split,
+              left_constraint);
       left_split.feature = left_feature;
       forceSplitMap[*left_leaf] = left_split;
       if (left_split.gain < 0) {
@@ -1162,13 +1175,23 @@ int32_t SerialTreeLearner::ForceSplits(Tree* tree, int* left_leaf,
               right_inner_feature_index, right_threshold_double);
       auto leaf_histogram_array = (left_smaller) ? larger_leaf_histogram_array_ : smaller_leaf_histogram_array_;
       auto right_leaf_splits = (left_smaller) ? larger_leaf_splits_.get() : smaller_leaf_splits_.get();
+      const FeatureConstraint* right_constraint = nullptr;
+      if (!config_->monotone_constraints.empty() && constraints_ != nullptr) {
+        if (train_data_->FeatureBinMapper(right_inner_feature_index)->bin_type() == BinType::NumericalBin) {
+          constraints_->RecomputeConstraintsIfNeeded(
+              constraints_.get(), right_inner_feature_index, ~(*right_leaf),
+              static_cast<uint32_t>(train_data_->FeatureNumBin(right_inner_feature_index)));
+        }
+        right_constraint = constraints_->GetFeatureConstraint(*right_leaf, right_inner_feature_index);
+      }
       leaf_histogram_array[right_inner_feature_index].GatherInfoForThreshold(
         right_leaf_splits->sum_gradients(),
         right_leaf_splits->sum_hessians(),
         right_threshold,
         right_leaf_splits->num_data_in_leaf(),
         right_leaf_splits->weight(),
-        &right_split);
+        &right_split,
+        right_constraint);
       right_split.feature = right_feature;
       forceSplitMap[*right_leaf] = right_split;
       if (right_split.gain < 0) {
@@ -1881,11 +1904,12 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
   const std::vector<int8_t>& node_used_features =
       col_sampler_.GetByNode(tree, leaf, &smaller_node_used_features_scratch_);
   const int8_t* node_used_ptr = node_used_features.data();
+  const bool allow_relax = config_->monotone_constraints_method == std::string("advanced");
 #pragma omp parallel for schedule(static) num_threads(num_threads)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     OMP_LOOP_EX_BEGIN();
     if (!col_sampler_.is_feature_used_bytree()[feature_index] ||
-        !histogram_array_[feature_index].is_splittable()) {
+        (!allow_relax && !histogram_array_[feature_index].is_splittable())) {
       continue;
     }
     const int tid = omp_get_thread_num();

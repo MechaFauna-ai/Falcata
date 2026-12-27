@@ -2015,28 +2015,37 @@ def test_cuda_monotone_noop_constraints_match_cpu_exactly(num_boost_round):
 
 
 @_REQUIRES_CUDA
-def test_cuda_monotone_unsupported_configs_raise():
-    """CUDA supports basic and intermediate monotone_constraints_method (with
-    monotone_penalty and quantized gradients); advanced must still be rejected loudly."""
+def test_cuda_monotone_advanced_parity():
+    """CUDA supports advanced monotone_constraints_method with CPU parity and monotonicity."""
     rng = np.random.RandomState(0)
-    X = rng.rand(200, 3)
-    y = X[:, 0] - X[:, 1]
+    X = rng.rand(300, 3)
+    y = 2.0 * X[:, 0] - 1.5 * X[:, 1] + 0.5 * np.sin(6.0 * X[:, 2]) + rng.normal(scale=0.1, size=300)
     base = {
         "objective": "regression",
         "monotone_constraints": [1, -1, 0],
-        "device_type": "cuda",
-        "num_leaves": 7,
+        "monotone_constraints_method": "advanced",
+        "num_leaves": 15,
+        "learning_rate": 0.1,
         "verbose": -1,
     }
-    with pytest.raises(
-        lgb.basic.FalcataError,
-        match=r'only supports the "basic" and "intermediate" monotone_constraints_method',
-    ):
-        lgb.train(
-            {**base, "monotone_constraints_method": "advanced"},
-            lgb.Dataset(X, label=y, params={"verbose": -1}),
-            num_boost_round=1,
-        )
+    m_cpu = lgb.train(
+        {**base, "device_type": "cpu"},
+        lgb.Dataset(X, label=y, params={"verbose": -1}),
+        num_boost_round=15,
+    )
+    m_gpu = lgb.train(
+        {**base, "device_type": "cuda", "quant_mode": "none"},
+        lgb.Dataset(X, label=y, params={"verbose": -1}),
+        num_boost_round=15,
+    )
+    np.testing.assert_allclose(m_gpu.predict(X), m_cpu.predict(X), atol=1e-4, rtol=1e-4)
+    grid = np.linspace(0.0, 1.0, 21)
+    probe = X[:20].copy()
+    preds_f0 = []
+    for v in grid:
+        probe[:, 0] = v
+        preds_f0.append(m_gpu.predict(probe))
+    assert float(np.min(np.diff(np.stack(preds_f0, axis=1), axis=1))) >= -1e-6
 
 
 @_REQUIRES_CUDA

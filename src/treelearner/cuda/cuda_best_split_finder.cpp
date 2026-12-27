@@ -113,7 +113,7 @@ void CUDABestSplitFinder::InitFeatureMetaInfo(const Dataset* train_data) {
   has_categorical_feature_ = false;
   max_num_categorical_bin_ = 0;
   max_num_categorical_bin_hist_ = 0;
-  is_categorical_.resize(train_data->num_features(), 0);
+  is_categorical_.assign(train_data->num_features(), 0);
   for (int inner_feature_index = 0; inner_feature_index < num_features_; ++inner_feature_index) {
     const BinMapper* bin_mapper = train_data->FeatureBinMapper(inner_feature_index);
     const MissingType missing_type = bin_mapper->missing_type();
@@ -562,6 +562,20 @@ void CUDABestSplitFinder::InitCUDAFeatureMetaInfo() {
   UpdateWarpFindEligibility();
   // forced-split support: per-leaf output buffer + inner-feature -> task map
   cuda_forced_split_info_.Resize(static_cast<size_t>(num_leaves_));
+  SetCUDAMemory<CUDASplitInfo>(cuda_forced_split_info_.RawData(), 0,
+                               static_cast<size_t>(num_leaves_), __FILE__, __LINE__);
+  if (has_categorical_feature_) {
+    cuda_cat_threshold_forced_.ResizeDiscard(static_cast<size_t>(num_leaves_));
+    cuda_cat_threshold_real_forced_.ResizeDiscard(static_cast<size_t>(num_leaves_));
+    SetCUDAMemory<uint32_t>(cuda_cat_threshold_forced_.RawData(), 0,
+                            static_cast<size_t>(num_leaves_), __FILE__, __LINE__);
+    SetCUDAMemory<int>(cuda_cat_threshold_real_forced_.RawData(), 0,
+                       static_cast<size_t>(num_leaves_), __FILE__, __LINE__);
+    LaunchAllocateForcedCatVectorsKernel(cuda_forced_split_info_.RawData(),
+                                         cuda_cat_threshold_forced_.RawData(),
+                                         cuda_cat_threshold_real_forced_.RawData(),
+                                         static_cast<size_t>(num_leaves_));
+  }
   feature_to_task_index_.assign(num_features_, -1);
   // Forced splits pin the FORWARD task where one exists (its threshold
   // semantics are direction-agnostic metadata, but keep the choice stable
@@ -614,6 +628,16 @@ void CUDABestSplitFinder::ResetTrainingData(
   num_features_ = train_data->num_features();
   feature_hist_offsets_ = feature_hist_offsets;
   InitFeatureMetaInfo(train_data);
+  if (use_global_memory_ && !feature_hist_offsets_.empty()) {
+    const size_t total_bins = static_cast<size_t>(feature_hist_offsets_.back());
+    cuda_feature_hist_grad_buffer_.Resize(total_bins * 2);
+    cuda_feature_hist_cnt_buffer_.Resize(total_bins * 2);
+    cuda_feature_hist_hess_buffer_.Resize(total_bins * 2);
+    if (has_categorical_feature_) {
+      cuda_feature_hist_stat_buffer_.Resize(total_bins);
+      cuda_feature_hist_index_buffer_.Resize(total_bins);
+    }
+  }
   cuda_is_feature_used_bytree_.Clear();
   cuda_best_split_info_.Clear();
   InitCUDAFeatureMetaInfo();
@@ -685,7 +709,22 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
       cuda_best_leaf_split_info_buffer_size - old_leaf_capacity, exec_stream_, __FILE__, __LINE__);
   }
   if (cuda_forced_split_info_.Size() < static_cast<size_t>(num_leaves_)) {
+    const size_t old_forced_cap = cuda_forced_split_info_.Size();
     cuda_forced_split_info_.Resize(static_cast<size_t>(num_leaves_));
+    SetCUDAMemoryAsync<CUDASplitInfo>(cuda_forced_split_info_.RawData() + old_forced_cap, 0,
+      static_cast<size_t>(num_leaves_) - old_forced_cap, exec_stream_, __FILE__, __LINE__);
+  }
+  if (has_categorical_feature_) {
+    cuda_cat_threshold_forced_.ResizeDiscard(static_cast<size_t>(num_leaves_));
+    cuda_cat_threshold_real_forced_.ResizeDiscard(static_cast<size_t>(num_leaves_));
+    SetCUDAMemoryAsync<uint32_t>(cuda_cat_threshold_forced_.RawData(), 0,
+      static_cast<size_t>(num_leaves_), exec_stream_, __FILE__, __LINE__);
+    SetCUDAMemoryAsync<int>(cuda_cat_threshold_real_forced_.RawData(), 0,
+      static_cast<size_t>(num_leaves_), exec_stream_, __FILE__, __LINE__);
+    LaunchAllocateForcedCatVectorsKernel(cuda_forced_split_info_.RawData(),
+                                         cuda_cat_threshold_forced_.RawData(),
+                                         cuda_cat_threshold_real_forced_.RawData(),
+                                         static_cast<size_t>(num_leaves_));
   }
   max_num_categories_in_split_ = std::min(max_cat_threshold_, max_num_categorical_bin_ / 2);
   size_t total_cat_threshold_size = max_num_categories_in_split_ * cuda_best_leaf_split_info_buffer_size;
@@ -1683,10 +1722,14 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
   CUDASplitInfo* out_host,
   const score_t* grad_scale,
   const score_t* hess_scale,
-  const uint8_t num_bits_in_histogram_bins) {
+  const uint8_t num_bits_in_histogram_bins,
+  const double left_constraint_min,
+  const double left_constraint_max,
+  const double right_constraint_min,
+  const double right_constraint_max,
+  const int8_t monotone_type) {
   if (inner_feature_index < 0 || inner_feature_index >= num_features_ ||
       feature_to_task_index_[inner_feature_index] < 0 ||
-      is_categorical_[inner_feature_index] ||
       leaf_slot < 0 || leaf_slot >= num_leaves_) {
     out_host->is_valid = false;
     out_host->gain = kMinScore;
@@ -1701,6 +1744,11 @@ const CUDASplitInfo* CUDABestSplitFinder::ComputeForcedSplit(
                                  grad_scale,
                                  hess_scale,
                                  num_bits_in_histogram_bins,
+                                 left_constraint_min,
+                                 left_constraint_max,
+                                 right_constraint_min,
+                                 right_constraint_max,
+                                 monotone_type,
                                  device_slot);
   if (exec_stream_ != nullptr) {
     CopyFromCUDADeviceToHostAsync<CUDASplitInfo>(out_host, device_slot, 1, exec_stream_, __FILE__, __LINE__);
@@ -1720,9 +1768,62 @@ const CUDASplitInfo* CUDABestSplitFinder::UploadForcedSplit(
   CHECK_LT(leaf_slot, num_leaves_);
   CUDASplitInfo staged = host_info;
   staged.ScrubDevicePointers();
+  if (has_categorical_feature_ && cuda_cat_threshold_forced_.Size() > static_cast<size_t>(leaf_slot)) {
+    staged.cat_threshold = cuda_cat_threshold_forced_.RawData() + leaf_slot;
+    staged.cat_threshold_real = cuda_cat_threshold_real_forced_.RawData() + leaf_slot;
+    if (staged.num_cat_threshold > 0) {
+      const uint32_t cat_bin = staged.threshold;
+      CopyFromHostToCUDADevice<uint32_t>(staged.cat_threshold, &cat_bin, 1, __FILE__, __LINE__);
+    }
+  }
   CUDASplitInfo* device_slot = cuda_forced_split_info_.RawData() + leaf_slot;
   CopyFromHostToCUDADevice<CUDASplitInfo>(device_slot, &staged, 1, __FILE__, __LINE__);
   return device_slot;
+}
+
+void CUDABestSplitFinder::SetAdvancedMonotoneBounds(
+    const int slot,
+    const std::vector<CUDAAdvancedMonotoneBounds>& task_const_bounds,
+    const std::vector<int>& task_bin_offset,
+    const std::vector<CUDAAdvancedMonotoneBounds>& bin_bounds) {
+  CHECK_GE(slot, 0);
+  CHECK_LT(slot, 2);
+  CHECK_EQ(task_const_bounds.size(), static_cast<size_t>(num_tasks_));
+  CHECK_EQ(task_bin_offset.size(), static_cast<size_t>(num_tasks_));
+  if (num_tasks_ <= 0) {
+    has_adv_monotone_bounds_[slot] = false;
+    return;
+  }
+  if (cuda_adv_task_const_bounds_[slot].Size() < task_const_bounds.size()) {
+    cuda_adv_task_const_bounds_[slot].ResizeDiscard(task_const_bounds.size());
+  }
+  if (cuda_adv_task_bin_offset_[slot].Size() < task_bin_offset.size()) {
+    cuda_adv_task_bin_offset_[slot].ResizeDiscard(task_bin_offset.size());
+  }
+  if (cuda_adv_bin_bounds_[slot].Size() < bin_bounds.size()) {
+    cuda_adv_bin_bounds_[slot].ResizeDiscard(bin_bounds.size());
+  }
+  host_adv_task_const_bounds_[slot] = task_const_bounds;
+  host_adv_task_bin_offset_[slot] = task_bin_offset;
+  host_adv_bin_bounds_[slot] = bin_bounds;
+  cudaStream_t upload_stream = cuda_streams_[slot];
+  CopyFromHostToCUDADeviceAsync<CUDAAdvancedMonotoneBounds>(
+      cuda_adv_task_const_bounds_[slot].RawData(), host_adv_task_const_bounds_[slot].data(),
+      host_adv_task_const_bounds_[slot].size(), upload_stream, __FILE__, __LINE__);
+  CopyFromHostToCUDADeviceAsync<int>(
+      cuda_adv_task_bin_offset_[slot].RawData(), host_adv_task_bin_offset_[slot].data(),
+      host_adv_task_bin_offset_[slot].size(), upload_stream, __FILE__, __LINE__);
+  if (!host_adv_bin_bounds_[slot].empty()) {
+    CopyFromHostToCUDADeviceAsync<CUDAAdvancedMonotoneBounds>(
+        cuda_adv_bin_bounds_[slot].RawData(), host_adv_bin_bounds_[slot].data(),
+        host_adv_bin_bounds_[slot].size(), upload_stream, __FILE__, __LINE__);
+  }
+  has_adv_monotone_bounds_[slot] = true;
+}
+
+void CUDABestSplitFinder::ClearAdvancedMonotoneBounds() {
+  has_adv_monotone_bounds_[0] = false;
+  has_adv_monotone_bounds_[1] = false;
 }
 
 void CUDABestSplitFinder::InvalidateLeafBestSplit(const int left_leaf_index, const int right_leaf_index) {

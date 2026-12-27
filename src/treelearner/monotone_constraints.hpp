@@ -155,6 +155,7 @@ struct CumulativeFeatureConstraint {
   size_t index_min_constraints_right_to_left;
   size_t index_max_constraints_left_to_right;
   size_t index_max_constraints_right_to_left;
+  bool is_reverse_ = true;
 
   static void CumulativeExtremum(
       const double &(*extremum_function)(const double &, const double &),
@@ -198,6 +199,7 @@ struct CumulativeFeatureConstraint {
     CumulativeExtremum(min, true, &cumulative_max_constraints_left_to_right);
     CumulativeExtremum(min, false, &cumulative_max_constraints_right_to_left);
 
+    is_reverse_ = REVERSE;
     if (REVERSE) {
       index_min_constraints_left_to_right =
           thresholds_min_constraints.size() - 1;
@@ -215,32 +217,71 @@ struct CumulativeFeatureConstraint {
     }
   }
 
-  // Only called from the REVERSE (right-to-left) threshold sweep with threshold >= 1, so the
-  // indices start at the end and only move down.
+  // Called from either the REVERSE (right-to-left) or forward (left-to-right) threshold sweep
+  // with threshold >= 1 (left is [0, threshold - 1], right is [threshold, num_bin - 1]).
   void Update(int threshold) {
-    while (
-        static_cast<int>(
-            thresholds_min_constraints[index_min_constraints_left_to_right]) >
-        threshold - 1) {
-      index_min_constraints_left_to_right -= 1;
-    }
-    while (
-        static_cast<int>(
-            thresholds_min_constraints[index_min_constraints_right_to_left]) >
-        threshold) {
-      index_min_constraints_right_to_left -= 1;
-    }
-    while (
-        static_cast<int>(
-            thresholds_max_constraints[index_max_constraints_left_to_right]) >
-        threshold - 1) {
-      index_max_constraints_left_to_right -= 1;
-    }
-    while (
-        static_cast<int>(
-            thresholds_max_constraints[index_max_constraints_right_to_left]) >
-        threshold) {
-      index_max_constraints_right_to_left -= 1;
+    if (is_reverse_) {
+      while (
+          index_min_constraints_left_to_right > 0 &&
+          static_cast<int>(
+              thresholds_min_constraints[index_min_constraints_left_to_right]) >
+          threshold - 1) {
+        index_min_constraints_left_to_right -= 1;
+      }
+      while (
+          index_min_constraints_right_to_left > 0 &&
+          static_cast<int>(
+              thresholds_min_constraints[index_min_constraints_right_to_left]) >
+          threshold) {
+        index_min_constraints_right_to_left -= 1;
+      }
+      while (
+          index_max_constraints_left_to_right > 0 &&
+          static_cast<int>(
+              thresholds_max_constraints[index_max_constraints_left_to_right]) >
+          threshold - 1) {
+        index_max_constraints_left_to_right -= 1;
+      }
+      while (
+          index_max_constraints_right_to_left > 0 &&
+          static_cast<int>(
+              thresholds_max_constraints[index_max_constraints_right_to_left]) >
+          threshold) {
+        index_max_constraints_right_to_left -= 1;
+      }
+    } else {
+      while (
+          index_min_constraints_left_to_right + 1 <
+              thresholds_min_constraints.size() &&
+          static_cast<int>(
+              thresholds_min_constraints[index_min_constraints_left_to_right + 1]) <=
+          threshold - 1) {
+        index_min_constraints_left_to_right += 1;
+      }
+      while (
+          index_min_constraints_right_to_left + 1 <
+              thresholds_min_constraints.size() &&
+          static_cast<int>(
+              thresholds_min_constraints[index_min_constraints_right_to_left + 1]) <=
+          threshold) {
+        index_min_constraints_right_to_left += 1;
+      }
+      while (
+          index_max_constraints_left_to_right + 1 <
+              thresholds_max_constraints.size() &&
+          static_cast<int>(
+              thresholds_max_constraints[index_max_constraints_left_to_right + 1]) <=
+          threshold - 1) {
+        index_max_constraints_left_to_right += 1;
+      }
+      while (
+          index_max_constraints_right_to_left + 1 <
+              thresholds_max_constraints.size() &&
+          static_cast<int>(
+              thresholds_max_constraints[index_max_constraints_right_to_left + 1]) <=
+          threshold) {
+        index_max_constraints_right_to_left += 1;
+      }
     }
   }
 
@@ -354,6 +395,8 @@ class LeafConstraintsBase {
   virtual void RecomputeConstraintsIfNeeded(
       LeafConstraintsBase *constraints_,
       int feature_for_constraint, int leaf_idx, uint32_t it_end) = 0;
+
+  virtual bool IsInMonotoneSubtree(int /*leaf_idx*/) const { return false; }
 
   inline static LeafConstraintsBase* Create(const Config* config, int num_leaves, int num_features);
 
@@ -523,6 +566,11 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
     leaf_is_in_monotone_subtree_.resize(num_leaves_, false);
     node_parent_.resize(num_leaves_ - 1, -1);
     leaves_to_update_.reserve(num_leaves_);
+  }
+
+  bool IsInMonotoneSubtree(int leaf_idx) const override {
+    return leaf_idx >= 0 && static_cast<size_t>(leaf_idx) < leaf_is_in_monotone_subtree_.size() &&
+           leaf_is_in_monotone_subtree_[leaf_idx];
   }
 
   void Reset() override {
