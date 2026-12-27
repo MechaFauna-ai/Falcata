@@ -415,6 +415,20 @@ if(USE_CUDA)
         endif()
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
             list(APPEND CUDA_ARCHS "100")
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            # sm_110 is Jetson Thor (ARM64-only). It needs its own code: neither the cubins of another major
+            # version nor the compute_120 PTX below run on it. Ask nvcc, since toolkits before it lack the target.
+            execute_process(
+                COMMAND ${CMAKE_CUDA_COMPILER} --list-gpu-code
+                OUTPUT_VARIABLE _falcata_gpu_codes
+                ERROR_QUIET
+            )
+            if(_falcata_gpu_codes MATCHES "sm_110")
+                list(APPEND CUDA_ARCHS "110")
+            endif()
+        endif()
+        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
             list(APPEND CUDA_ARCHS "120")
         endif()
         # Generate PTX for the most recent architecture for forwards compatibility

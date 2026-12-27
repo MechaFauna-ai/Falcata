@@ -18,7 +18,13 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 # Size-mode fatbin compression keeps the cubins compressed in the library
 # (about 7% of their raw size); the driver decompresses a module when it
 # loads it.
-ARCHS="${FALCATA_WHEEL_ARCHS:-75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual}"
+MACHINE="$(uname -m)"
+DEFAULT_ARCHS="75-real;80-real;86-real;89-real;90-real;100-real;120-real;120-virtual"
+if [ "$MACHINE" = "aarch64" ]; then
+  # Jetson Orin (sm_87) and Thor (sm_110; no other entry of the list runs on it, the compute_120 PTX included)
+  DEFAULT_ARCHS="75-real;80-real;86-real;87-real;89-real;90-real;100-real;110-real;120-real;120-virtual"
+fi
+ARCHS="${FALCATA_WHEEL_ARCHS:-$DEFAULT_ARCHS}"
 RAW_DIST_DIR="${FALCATA_DIST_DIR:-$HERE/dist}"
 mkdir -p "$RAW_DIST_DIR"
 DIST_DIR="$(cd "$RAW_DIST_DIR" && pwd)"
@@ -39,7 +45,7 @@ FALCATA_DIST_DIR="$RAW_DIR" \
   sh build-python.sh bdist_wheel --cuda
 
 # manylinux tag + graft libgomp; libcuda comes from the user's driver
-RAW_MATCHES=("$RAW_DIR"/falcata-"${VERSION}"-py3-none-linux_x86_64.whl)
+RAW_MATCHES=("$RAW_DIR"/falcata-"${VERSION}"-py3-none-linux_"${MACHINE}".whl)
 if [ "${#RAW_MATCHES[@]}" -ne 1 ] || [ ! -f "${RAW_MATCHES[0]}" ]; then
   echo "ERROR: expected exactly one raw wheel for version ${VERSION} in ${RAW_DIR}" >&2
   exit 1
