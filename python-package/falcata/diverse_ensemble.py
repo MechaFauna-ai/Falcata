@@ -13,7 +13,16 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import Booster, Dataset, FalcataError, _c_str, _ConfigAliases, _safe_call
+from .basic import (
+    Booster,
+    Dataset,
+    FalcataError,
+    _c_str,
+    _ConfigAliases,
+    _cuda_predictor_usable,
+    _has_metal_predictor,
+    _safe_call,
+)
 from .callback import early_stopping
 from .cat_ctr import CatCTRPool, _encode_dataframe_for_ctr
 from .compat import PANDAS_INSTALLED, _is_scipy_spmatrix, pd_DataFrame
@@ -521,9 +530,21 @@ def _has_nonfinite_inf(X: Any) -> bool:
     return bool(np.issubdtype(arr.dtype, np.floating) and np.isinf(arr).any())
 
 
+def _resolve_diverse_device_type(device_type: Any) -> str:
+    """Resolve ``device_type`` ('auto' -> CUDA if usable, else Metal if usable, else CPU)."""
+    dev = str(device_type).strip().lower()
+    if dev == "auto":
+        if _cuda_predictor_usable():
+            return "cuda"
+        if _has_metal_predictor():
+            return "metal"
+        return "cpu"
+    return dev
+
+
 def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: str) -> bool:
     """Return True when base_params set any option rejected by linear_split_gain=true in C++ Config."""
-    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     dss = str(canon_base.get("data_sample_strategy", "bagging")).strip().lower()
     return (
@@ -548,7 +569,7 @@ def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_typ
 
 def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: str) -> bool:
     """Return True when base_params set any option rejected by split_axis=sparse_oblique in C++ Config."""
-    dev = str(canon_base.get("device_type", default_device_type)).strip().lower()
+    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     era = str(canon_base.get("era_split_mode", "none")).strip().lower()
     qmode = str(canon_base.get("quant_mode", "none")).strip().lower()
@@ -571,7 +592,7 @@ def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_dev
         or bool(canon_base.get("cegb_penalty_feature_lazy"))
         or bool(canon_base.get("cegb_penalty_feature_coupled"))
         or _parse_bool_param(canon_base.get("extra_trees", False))
-        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev != "cpu")
+        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev not in ("cpu", "metal"))
         or _parse_bool_param(canon_base.get("use_quantized_grad", False))
         or (qmode not in ("", "none"))
         or (mvp not in ("", "default_direction"))
@@ -2715,7 +2736,7 @@ class DiverseEnsemble:
                 stacklevel=3,
             )
             return None, None
-        dev = "cpu" if str(self.device_type).strip().lower() == "cpu" else "auto"
+        dev = "cpu" if _resolve_diverse_device_type(self.device_type) in ("cpu", "metal") else "auto"
         keep, exempt, _, _ = find_tomek_links_cv(
             X_num, y_arr, fold_ids, standardize=True, remove="majority", device=dev
         )
@@ -3420,7 +3441,12 @@ class DiverseEnsemble:
         else:
             self.num_class_ = 1
             base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
-        base_params.setdefault("device_type", self.device_type)
+        eff_device = _resolve_diverse_device_type(self.device_type)
+        if "device_type" in base_params and str(base_params["device_type"]).strip().lower() == "auto":
+            base_params["device_type"] = eff_device
+        base_params.setdefault("device_type", eff_device)
+        self.effective_device_type_ = _resolve_diverse_device_type(base_params["device_type"])
+        base_params["device_type"] = self.effective_device_type_
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
         raw_has_cats, raw_cat_indices, raw_cat_cards, promotable_bin_indices, cat_spec_unparsed = (
@@ -3708,7 +3734,7 @@ class DiverseEnsemble:
                     for sp_so in so_specs:
                         sp_so.params.pop("min_sum_hessian_in_leaf", None)
                 self.specs_.extend(so_specs)
-            dev_str = str(canon_base.get("device_type", self.device_type)).strip().lower()
+            dev_str = _resolve_diverse_device_type(canon_base.get("device_type", self.device_type))
             qmode_str = str(canon_base.get("quant_mode", "")).strip().lower()
             det_flag = _parse_bool_param(canon_base.get("deterministic", False))
             disallow_oblivious = (
@@ -3719,6 +3745,7 @@ class DiverseEnsemble:
                 or bool(canon_base.get("feature_contri"))
                 or bool(canon_base.get("forcedsplits_filename"))
                 or float(canon_base.get("post_prune_gamma", 0.0) or 0.0) > 0.0
+                or dev_str == "metal"
                 or (det_flag and dev_str != "cpu" and qmode_str == "none")
             )
             if disallow_oblivious:
@@ -3727,6 +3754,17 @@ class DiverseEnsemble:
                     for sp in self.specs_
                     if str(_canonicalize_params(sp.params).get("tree_growth", "leaf_wise")).strip().lower()
                     != "oblivious"
+                ]
+            if dev_str == "metal":
+                # Metal currently supports only missing_value_policy=default_direction; drop local_imputation
+                # auto-catalog specs rather than failing mid-fit on datasets with missing values.
+                self.specs_ = [
+                    sp
+                    for sp in self.specs_
+                    if str(_canonicalize_params(sp.params).get("missing_value_policy", "default_direction"))
+                    .strip()
+                    .lower()
+                    in ("", "default_direction")
                 ]
             if bool(canon_base.get("monotone_constraints")):
                 # rf_breiman_leaves=true is rejected by Config when monotone_constraints is active; strip it from
@@ -4263,13 +4301,17 @@ class DiverseEnsemble:
         has_explicit_max_bin = any(alias in ds_params for alias in _ConfigAliases.get("max_bin"))
         self.auto_max_bin_ = None
         if self.auto_max_bin and not has_explicit_max_bin and self._n_raw_features is not None:
-            eff_dev = str(self.device_type).strip().lower()
+            eff_dev = _resolve_diverse_device_type(self.device_type)
             for dev_alias in _ConfigAliases.get("device_type"):
                 if dev_alias in ds_params and ds_params[dev_alias] is not None:
-                    eff_dev = str(ds_params[dev_alias]).strip().lower()
+                    eff_dev = _resolve_diverse_device_type(ds_params[dev_alias])
                     break
             is_cuda_dev = eff_dev in ("cuda", "gpu")
-            auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=is_cuda_dev)
+            # Metal GPU histogram kernels operate on 8-bit bins (<= 256); keep auto max_bin at 255 on Metal
+            # so numerical features stay on the Metal GPU path instead of falling back to wide CPU columns.
+            auto_mb = (
+                255 if eff_dev == "metal" else _auto_max_bin_native(n_rows, self._n_raw_features, is_cuda=is_cuda_dev)
+            )
             if is_cuda_dev and auto_mb > 255 and cat_indices:
                 # Raising max_bin above 255 also raises categorical retention in BinMapper unless
                 # max_cat_bins caps categoricals to <= 255 (keeping 8-bit CUDARowData and <=256-bin
@@ -4357,6 +4399,13 @@ class DiverseEnsemble:
                         num_boost_round=self.num_boost_round,
                         early_stopping_rounds=self.early_stopping_rounds,
                     )
+                    if self.effective_device_type_ == "metal":
+                        sp_specs = [
+                            sp_s
+                            for sp_s in sp_specs
+                            if str(_canonicalize_params(sp_s.params).get("tree_growth", "leaf_wise")).strip().lower()
+                            != "oblivious"
+                        ]
                     if "min_sum_hessian_in_leaf" in base_params:
                         for sp_s in sp_specs:
                             sp_s.params.pop("min_sum_hessian_in_leaf", None)
@@ -4383,6 +4432,13 @@ class DiverseEnsemble:
                     num_boost_round=self.num_boost_round,
                     early_stopping_rounds=self.early_stopping_rounds,
                 )
+                if self.effective_device_type_ == "metal":
+                    no_fi_specs = [
+                        sp_ni
+                        for sp_ni in no_fi_specs
+                        if str(_canonicalize_params(sp_ni.params).get("tree_growth", "leaf_wise")).strip().lower()
+                        != "oblivious"
+                    ]
                 if "min_sum_hessian_in_leaf" in base_params:
                     for sp_ni in no_fi_specs:
                         sp_ni.params.pop("min_sum_hessian_in_leaf", None)
@@ -5255,6 +5311,9 @@ class DiverseEnsemble:
                 sparse_oblique_indices = []
         if sparse_oblique_indices:
             so_ds_params = dict(ds_params)
+            if _resolve_diverse_device_type(so_ds_params.get("device_type", self.device_type)) == "metal":
+                # split_axis=sparse_oblique is not yet supported on Metal; train these specs cleanly on CPU.
+                so_ds_params["device_type"] = "cpu"
             so_ds_params["split_axis"] = "sparse_oblique"
             ds_so = Dataset(
                 X_train_unified,
@@ -5416,6 +5475,9 @@ class DiverseEnsemble:
                         f"Linear-tree spec {sp_lin.name!r} does not support oblique, tomek, or custom row policies."
                     )
             lin_ds_params = dict(ds_params)
+            if _resolve_diverse_device_type(lin_ds_params.get("device_type", self.device_type)) == "metal":
+                # linear_tree is CPU/CUDA-only; route linear-tree specs cleanly to CPU when Metal is active.
+                lin_ds_params["device_type"] = "cpu"
             lin_ds_params["linear_tree"] = True
             ds_lin = Dataset(
                 X_train_unified,
@@ -6603,7 +6665,7 @@ class DiverseEnsemble:
             "bagging_fraction": 0.8,
             "bagging_freq": 1,
             "boost_from_average": False,
-            "device_type": base_params.get("device_type", self.device_type),
+            "device_type": _resolve_diverse_device_type(base_params.get("device_type", self.device_type)),
             "seed": self.seed + 7919,
             "verbose": -1,
         }

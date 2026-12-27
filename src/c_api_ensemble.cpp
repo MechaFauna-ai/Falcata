@@ -1774,3 +1774,235 @@ int FLC_EnsembleTrainCPU(
       out_completed_iterations, out_valid_metrics, out_oof_preds, out_member_train_priors,
       out_stats_ints, out_stats_doubles);
 }
+
+int FLC_EnsembleTrainMetalEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached) {
+  API_BEGIN();
+#ifdef USE_METAL
+  using Falcata::CpuEnsembleMemberSpec;
+  using Falcata::CpuEnsembleTrainResult;
+  using Falcata::RowMultPolicy;
+  CHECK_NOTNULL(train_data);
+  CHECK_GT(num_members, 0);
+  CHECK_NOTNULL(out_boosters);
+  const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  const int num_total_features = ds->num_total_features();
+  std::vector<CpuEnsembleMemberSpec> specs(static_cast<size_t>(num_members));
+  for (int k = 0; k < num_members; ++k) {
+    auto& sp = specs[static_cast<size_t>(k)];
+    if (member_param_overrides != nullptr && member_param_overrides[k] != nullptr) {
+      sp.param_override = std::string(member_param_overrides[k]);
+    }
+    if (member_row_policies != nullptr) {
+      sp.row_policy = static_cast<RowMultPolicy>(member_row_policies[k]);
+    }
+    if (member_fold_ids != nullptr) {
+      sp.fold_id = member_fold_ids[k];
+    }
+    if (member_row_params != nullptr) {
+      sp.row_param = member_row_params[k];
+    }
+    if (member_row_stochastic != nullptr) {
+      sp.row_stochastic = (member_row_stochastic[k] != 0);
+    }
+    if (member_seeds != nullptr) {
+      sp.member_seed = member_seeds[k];
+    }
+    if (member_max_iterations != nullptr) {
+      sp.max_iterations = member_max_iterations[k];
+    }
+    if (member_feature_masks != nullptr && num_total_features > 0) {
+      const uint8_t* row = member_feature_masks + static_cast<size_t>(k) * static_cast<size_t>(num_total_features);
+      sp.allowed_features.assign(row, row + num_total_features);
+    }
+    if (member_oof_groups != nullptr) {
+      sp.oof_group = member_oof_groups[k];
+    }
+    if (member_apply_base_row_mult != nullptr) {
+      sp.apply_base_row_mult = (member_apply_base_row_mult[k] != 0u);
+    }
+    if (member_early_stopping_rounds != nullptr) {
+      sp.early_stopping_rounds = member_early_stopping_rounds[k];
+    }
+    if (member_valid_metric_kinds != nullptr) {
+      sp.valid_metric_kind = member_valid_metric_kinds[k];
+    }
+    if (member_train_starts != nullptr) {
+      sp.train_start = static_cast<Falcata::data_size_t>(member_train_starts[k]);
+    }
+    if (member_train_ends != nullptr) {
+      sp.train_end = static_cast<Falcata::data_size_t>(member_train_ends[k]);
+    }
+  }
+  const int eff_oof_groups = (member_oof_groups != nullptr && num_oof_groups > 0) ? num_oof_groups : 1;
+  // Validate OOF buffer capacity before launching training (matching FLC_EnsembleTrainCPUEx3/CUDAEx3).
+  if (out_oof_preds != nullptr && return_oof != 0 && fold_ids != nullptr && out_oof_preds_cap >= 0) {
+    Config pre_cfg;
+    if (base_parameters != nullptr && base_parameters[0] != '\0') {
+      auto pre_map = Config::Str2Map(base_parameters);
+      Falcata::ParameterAlias::KeyAliasTransform(&pre_map);
+      pre_map["device_type"] = "metal";
+      pre_cfg.Set(pre_map);
+    }
+    const int pre_nc = (pre_cfg.objective == std::string("multiclass") ||
+                        pre_cfg.objective == std::string("softmax"))
+                           ? std::max(1, pre_cfg.num_class)
+                           : 1;
+    const size_t req_oof = Falcata::CheckedEnsembleOOFElements(
+        ds->num_data(), eff_oof_groups, pre_nc, "FLC_EnsembleTrainMetalEx3");
+    if (static_cast<size_t>(out_oof_preds_cap) < req_oof) {
+      Log::Fatal("FLC_EnsembleTrainMetalEx3: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
+                 out_oof_preds_cap, req_oof);
+    }
+  }
+  CpuEnsembleTrainResult res = Falcata::TrainEnsembleMetal(
+      ds, base_parameters != nullptr ? std::string(base_parameters) : std::string(),
+      specs, fold_ids, base_row_mult, num_iterations, early_stopping_rounds,
+      early_stopping_mode, return_oof != 0, oof_raw_score != 0, valid_metric_kind,
+      eff_oof_groups, base_row_mult_exempt_fold, /*need_valid_metrics=*/out_valid_metrics != nullptr,
+      time_limit_sec, shared_feature_sampling != 0);
+
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty() &&
+      out_oof_preds_cap >= 0 && static_cast<size_t>(out_oof_preds_cap) < res.oof_predictions.size()) {
+    Log::Fatal("FLC_EnsembleTrainMetalEx3: out_oof_preds_cap=%" PRId64 " is smaller than required OOF size %zu.",
+               out_oof_preds_cap, res.oof_predictions.size());
+  }
+
+  std::vector<std::unique_ptr<Booster>> wrapped(static_cast<size_t>(num_members));
+  for (int k = 0; k < num_members; ++k) {
+    wrapped[static_cast<size_t>(k)].reset(new Booster(std::move(res.models[static_cast<size_t>(k)])));
+  }
+  for (int k = 0; k < num_members; ++k) {
+    out_boosters[k] = wrapped[static_cast<size_t>(k)].release();
+    if (out_best_iterations != nullptr) {
+      out_best_iterations[k] = res.best_iterations[static_cast<size_t>(k)];
+    }
+    if (out_member_train_priors != nullptr) {
+      out_member_train_priors[k] = res.member_train_priors[static_cast<size_t>(k)];
+    }
+  }
+  if (out_global_best_iteration != nullptr) {
+    *out_global_best_iteration = res.global_best_iteration;
+  }
+  if (out_completed_iterations != nullptr) {
+    *out_completed_iterations = res.stats.completed_iterations;
+  }
+  if (out_valid_metrics != nullptr && !res.valid_metrics.empty()) {
+    std::memcpy(out_valid_metrics, res.valid_metrics.data(), res.valid_metrics.size() * sizeof(double));
+  }
+  if (out_oof_preds != nullptr && !res.oof_predictions.empty()) {
+    std::memcpy(out_oof_preds, res.oof_predictions.data(), res.oof_predictions.size() * sizeof(double));
+  }
+  if (out_stats_ints != nullptr) {
+    out_stats_ints[0] = res.stats.num_members;
+    out_stats_ints[1] = res.stats.slots_allocated;
+    out_stats_ints[2] = res.stats.num_waves_initial;
+    out_stats_ints[3] = res.stats.completed_iterations;
+    out_stats_ints[4] = static_cast<int>(res.stats.total_trees_trained);
+    out_stats_ints[5] = static_cast<int>(res.stats.idle_member_steps);
+    out_stats_ints[6] = res.stats.shared_feature_sampling ? 1 : 0;
+  }
+  if (out_stats_doubles != nullptr) {
+    out_stats_doubles[0] = res.stats.peak_vram_mb;
+    out_stats_doubles[1] = res.stats.slot_init_ms;
+    out_stats_doubles[2] = res.stats.train_ms;
+  }
+  if (out_time_limit_reached != nullptr) {
+    *out_time_limit_reached = res.stats.time_limit_reached ? 1 : 0;
+  }
+#else
+  (void)train_data; (void)base_parameters; (void)num_members; (void)member_param_overrides;
+  (void)member_row_policies; (void)member_fold_ids; (void)member_row_params;
+  (void)member_row_stochastic; (void)member_seeds; (void)member_max_iterations;
+  (void)member_feature_masks; (void)member_oof_groups; (void)num_oof_groups;
+  (void)member_apply_base_row_mult; (void)member_early_stopping_rounds; (void)member_valid_metric_kinds;
+  (void)member_train_starts; (void)member_train_ends;
+  (void)fold_ids; (void)base_row_mult; (void)base_row_mult_exempt_fold;
+  (void)shared_feature_sampling; (void)num_iterations;
+  (void)early_stopping_rounds; (void)early_stopping_mode; (void)return_oof; (void)oof_raw_score;
+  (void)valid_metric_kind; (void)time_limit_sec; (void)out_boosters; (void)out_best_iterations;
+  (void)out_global_best_iteration; (void)out_completed_iterations; (void)out_valid_metrics;
+  (void)out_oof_preds; (void)out_oof_preds_cap; (void)out_member_train_priors; (void)out_stats_ints;
+  (void)out_stats_doubles; (void)out_time_limit_reached;
+  Log::Fatal("FLC_EnsembleTrainMetalEx3 requires a Metal build.");
+#endif  // USE_METAL
+  API_END();
+}
+
+int FLC_EnsembleTrainMetal(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles) {
+  return FLC_EnsembleTrainMetalEx3(
+      train_data, base_parameters, num_members, member_param_overrides, member_row_policies,
+      member_fold_ids, member_row_params, member_row_stochastic, member_seeds,
+      member_max_iterations, nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+      fold_ids, base_row_mult, nullptr, 0, num_iterations, early_stopping_rounds,
+      early_stopping_mode, return_oof, oof_raw_score, valid_metric_kind, 0.0,
+      out_boosters, out_best_iterations, out_global_best_iteration, out_completed_iterations,
+      out_valid_metrics, out_oof_preds, /*out_oof_preds_cap=*/-1, out_member_train_priors,
+      out_stats_ints, out_stats_doubles, nullptr);
+}

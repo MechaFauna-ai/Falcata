@@ -206,6 +206,10 @@ class Booster {
                        const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                        const Config& config, double* out_result, int64_t* out_len) const;
 
+  void PredictDenseMatUnlocked(int start_iteration, int num_iteration, int predict_type,
+                               const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                               const Config& config, double* out_result, int64_t* out_len) const;
+
   int32_t VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
                                      int start_iteration, int num_iteration, bool raw_score) const;
 
@@ -405,6 +409,8 @@ class Booster {
                                 int start_iteration, int num_iteration,
                                 int* out_use_metal) const;
 
+  std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
+
 #ifdef USE_CUDA
   void PredictCUDA(int start_iteration, int num_iteration, const Config& config, CUDAPredictRequest request,
                    int64_t* out_len, CUDAPredictStats* stats) const;
@@ -412,8 +418,6 @@ class Booster {
   CUDAPredictJob CUDAJob(int start_iteration, int num_iteration, const Config& config, int predict_type,
                          const void* data, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride,
                          void* out, int64_t* out_len) const;
-
-  std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
@@ -421,6 +425,11 @@ class Booster {
                     const void* data, int data_type, int32_t nrow, int32_t ncol,
                     int is_row_major, const Config& config, double* out_result,
                     int64_t* out_len) const;
+
+  void PredictMetalUnlocked(int start_iteration, int num_iteration, int predict_type,
+                            const void* data, int data_type, int32_t nrow, int32_t ncol,
+                            int is_row_major, const Config& config, double* out_result,
+                            int64_t* out_len) const;
 #endif  // USE_METAL
 
   void ExportFpga(const char* options_json,

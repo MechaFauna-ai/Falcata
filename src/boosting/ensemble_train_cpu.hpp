@@ -240,12 +240,10 @@ inline bool IsMulticlassObjectiveName(const std::string& obj) {
 }  // namespace detail
 
 /*!
- * \brief Train K single-output or multiclass ensemble members natively on CPU sharing one parent Dataset.
- *
- * Note: each member materializes its own active-row training/validation Dataset subset
- * via CopySubrow, so peak host memory scales as O(K * N_active) for K concurrent members.
+ * \brief Train K single-output or multiclass ensemble members natively on CPU or Metal GPU
+ *        sharing one parent Dataset.
  */
-inline CpuEnsembleTrainResult TrainEnsembleCPU(
+inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     const Dataset* train_data,
     const std::string& base_parameters,
     const std::vector<CpuEnsembleMemberSpec>& specs,
@@ -257,14 +255,21 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     bool return_oof,
     bool oof_raw_score,
     int valid_metric_kind,
-    int num_oof_groups = 1,
-    const uint8_t* base_exempt_fold = nullptr,
-    bool need_valid_metrics = true,
-    double time_limit_sec = 0.0,
-    bool shared_feature_sampling = false) {
+    int num_oof_groups,
+    const uint8_t* base_exempt_fold,
+    bool need_valid_metrics,
+    double time_limit_sec,
+    bool shared_feature_sampling,
+    bool use_metal) {
+  const char* api_name = use_metal ? "FLC_EnsembleTrainMetal" : "FLC_EnsembleTrainCPU";
+  if (use_metal) {
+#ifndef USE_METAL
+    Log::Fatal("FLC_EnsembleTrainMetal requires a Metal build of Falcata.");
+#endif  // USE_METAL
+  }
   CHECK_NOTNULL(train_data);
   if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
-    Log::Fatal("FLC_EnsembleTrainCPU: time_limit_sec must be finite and >= 0, got %g", time_limit_sec);
+    Log::Fatal("%s: time_limit_sec must be finite and >= 0, got %g", api_name, time_limit_sec);
   }
   const auto t_deadline_start = std::chrono::steady_clock::now();
   const bool has_deadline = (time_limit_sec > 0.0);
@@ -277,32 +282,32 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   CHECK_GT(num_members, 0);
   const int eff_oof_groups = std::max(1, num_oof_groups);
   if (num_iterations <= 0) {
-    Log::Fatal("FLC_EnsembleTrainCPU: num_iterations (%d) must be > 0", num_iterations);
+    Log::Fatal("%s: num_iterations (%d) must be > 0", api_name, num_iterations);
   }
   if (!detail::IsValidMetricKindCpu(valid_metric_kind)) {
-    Log::Fatal("FLC_EnsembleTrainCPU: invalid valid_metric_kind %d (expected 0..7, 9, or 10)", valid_metric_kind);
+    Log::Fatal("%s: invalid valid_metric_kind %d (expected 0..7, 9, or 10)", api_name, valid_metric_kind);
   }
   if (early_stopping_mode < 0 || early_stopping_mode > 2) {
-    Log::Fatal("FLC_EnsembleTrainCPU: invalid early_stopping_mode %d (expected 0..2)", early_stopping_mode);
+    Log::Fatal("%s: invalid early_stopping_mode %d (expected 0..2)", api_name, early_stopping_mode);
   }
   const data_size_t num_data = train_data->num_data();
   const label_t* labels = train_data->metadata().label();
   const label_t* orig_weights = train_data->metadata().weights();
   if (labels == nullptr) {
-    Log::Fatal("FLC_EnsembleTrainCPU: training Dataset has no labels");
+    Log::Fatal("%s: training Dataset has no labels", api_name);
   }
   if (train_data->metadata().init_score() != nullptr) {
-    Log::Fatal("FLC_EnsembleTrainCPU: Dataset init_score is not supported");
+    Log::Fatal("%s: Dataset init_score is not supported", api_name);
   }
   if (train_data->metadata().query_boundaries() != nullptr) {
-    Log::Fatal("FLC_EnsembleTrainCPU: ranking/query datasets are not supported");
+    Log::Fatal("%s: ranking/query datasets are not supported", api_name);
   }
 
   const auto t_init_start = std::chrono::steady_clock::now();
 
   auto base_map = Config::Str2Map(base_parameters.c_str());
   ParameterAlias::KeyAliasTransform(&base_map);
-  base_map["device_type"] = "cpu";
+  base_map["device_type"] = use_metal ? "metal" : "cpu";
   Config base_config;
   base_config.Set(base_map);
   const bool base_is_reg = detail::IsRegressionL2ObjectiveName(base_config.objective);
@@ -310,52 +315,57 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   const bool base_is_multi = detail::IsMulticlassObjectiveName(base_config.objective);
   if (!base_is_reg && !base_is_bin && !base_is_multi) {
     Log::Fatal(
-        "FLC_EnsembleTrainCPU: only regression (L2), binary, focal, and multiclass objectives are supported; got '%s'",
-        base_config.objective.c_str());
+        "%s: only regression (L2), binary, focal, and multiclass objectives are supported; got '%s'",
+        api_name, base_config.objective.c_str());
   }
   const int num_class = base_is_multi ? base_config.num_class : 1;
   if (base_is_multi) {
     if (num_class < 2) {
-      Log::Fatal("FLC_EnsembleTrainCPU: multiclass objective requires num_class >= 2; got num_class=%d", num_class);
+      Log::Fatal("%s: multiclass objective requires num_class >= 2; got num_class=%d", api_name, num_class);
     }
     // Validate ALL dataset labels up front (including held-out validation rows), matching CUDAEnsembleTrainer.
     for (data_size_t i = 0; i < num_data; ++i) {
       const label_t lv = labels[i];
       if (!std::isfinite(static_cast<double>(lv)) || lv < 0.0f || lv >= static_cast<label_t>(num_class)) {
-        Log::Fatal("FLC_EnsembleTrainCPU: multiclass label must be in [0, %d), got %g",
-                   num_class, static_cast<double>(lv));
+        Log::Fatal("%s: multiclass label must be in [0, %d), got %g",
+                   api_name, num_class, static_cast<double>(lv));
       }
       const int lbl = static_cast<int>(lv);
       if (lbl < 0 || lbl >= num_class) {
-        Log::Fatal("FLC_EnsembleTrainCPU: multiclass label must be in [0, %d), got %g",
-                   num_class, static_cast<double>(lv));
+        Log::Fatal("%s: multiclass label must be in [0, %d), got %g",
+                   api_name, num_class, static_cast<double>(lv));
       }
     }
   } else if (base_config.num_class != 1) {
-    Log::Fatal("FLC_EnsembleTrainCPU: non-multiclass objectives require num_class == 1; got num_class=%d",
-               base_config.num_class);
+    Log::Fatal("%s: non-multiclass objectives require num_class == 1; got num_class=%d",
+               api_name, base_config.num_class);
   }
   if (base_config.reg_sqrt) {
-    Log::Fatal("FLC_EnsembleTrainCPU: reg_sqrt=true is not supported");
+    Log::Fatal("%s: reg_sqrt=true is not supported", api_name);
   }
   if ((valid_metric_kind == 0 || valid_metric_kind == 1) && !base_is_reg) {
-    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (L2/RMSE) requires a regression L2 objective; got '%s'",
-               valid_metric_kind, base_config.objective.c_str());
+    Log::Fatal("%s: valid_metric_kind=%d (L2/RMSE) requires a regression L2 objective; got '%s'",
+               api_name, valid_metric_kind, base_config.objective.c_str());
   }
   if ((valid_metric_kind == 2 || valid_metric_kind == 3 || valid_metric_kind == 4 || valid_metric_kind == 5 ||
        valid_metric_kind == 9 || valid_metric_kind == 10) && !base_is_bin) {
-    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (logloss/focal/ap/auc) requires a binary/focal objective; got '%s'",
-               valid_metric_kind, base_config.objective.c_str());
+    Log::Fatal("%s: valid_metric_kind=%d (logloss/focal/ap/auc) requires a binary/focal objective; got '%s'",
+               api_name, valid_metric_kind, base_config.objective.c_str());
   }
   if ((valid_metric_kind == 6 || valid_metric_kind == 7) && !base_is_multi) {
-    Log::Fatal("FLC_EnsembleTrainCPU: valid_metric_kind=%d (multi_logloss/multi_error) requires a multiclass objective; got '%s'",
-               valid_metric_kind, base_config.objective.c_str());
+    Log::Fatal("%s: valid_metric_kind=%d (multi_logloss/multi_error) requires a multiclass objective; got '%s'",
+               api_name, valid_metric_kind, base_config.objective.c_str());
   }
   OMP_SET_NUM_THREADS(base_config.num_threads);
 
   struct MemberState {
     Config config;
-    std::unique_ptr<Dataset> train_ds;
+    std::unique_ptr<Dataset> owned_train_ds;
+    const Dataset* train_ds_ptr = nullptr;
+    bool use_full_train_ds = false;
+    int fold_train_cache_idx = -1;
+    std::vector<data_size_t> active_rows;
+    std::vector<label_t> scaled_weights;
     const Dataset* valid_ds_ptr = nullptr;
     const std::vector<data_size_t>* valid_rows_ptr = nullptr;
     std::unique_ptr<ObjectiveFunction> objective;
@@ -371,6 +381,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     double valid_wsum = 0.0;
     double last_metric = 0.0;
     bool stopped = false;
+    bool finalized = false;
     bool has_valid = false;
     bool is_binary = false;
     bool is_multiclass = false;
@@ -378,9 +389,11 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     double val_score_offset = 0.0;
   };
 
-  // Deduplicate held-out validation rows and Datasets per unique fold_id.
+  // Deduplicate held-out validation rows/Datasets and pure-fold training Datasets per unique fold_id.
   std::vector<std::vector<data_size_t>> shared_valid_rows;
   std::vector<std::unique_ptr<Dataset>> shared_valid_ds;
+  std::vector<std::vector<data_size_t>> shared_fold_train_rows;
+  std::vector<std::unique_ptr<Dataset>> shared_fold_train_ds;
   if (fold_ids != nullptr) {
     int max_fid = -1;
     std::vector<uint8_t> fold_used(256, 0u);
@@ -394,6 +407,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     if (max_fid >= 0) {
       shared_valid_rows.resize(static_cast<size_t>(max_fid + 1));
       shared_valid_ds.resize(static_cast<size_t>(max_fid + 1));
+      shared_fold_train_rows.resize(static_cast<size_t>(max_fid + 1));
+      shared_fold_train_ds.resize(static_cast<size_t>(max_fid + 1));
       for (data_size_t i = 0; i < num_data; ++i) {
         const uint8_t f = fold_ids[i];
         if (f <= static_cast<uint8_t>(max_fid) && fold_used[f] != 0u) {
@@ -424,20 +439,23 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     class_counts.reset(new FoldClassCounts(labels, num_data, base_row_mult, fold_ids, base_exempt_fold, orig_weights));
   }
 
+  const auto& parent_valid_feats = train_data->ValidFeatureIndices();
+  const size_t expected_feats = static_cast<size_t>(train_data->num_total_features());
+
   for (int m = 0; m < num_members; ++m) {
     const auto& sp = specs[static_cast<size_t>(m)];
     auto& st = members[static_cast<size_t>(m)];
     st.max_iters = (sp.max_iterations > 0) ? std::min(sp.max_iterations, num_iterations) : num_iterations;
     if (early_stopping_mode == 1 && sp.early_stopping_rounds >= 0 &&
         sp.early_stopping_rounds != early_stopping_rounds) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d sets per-member early_stopping_rounds=%d, which is "
+      Log::Fatal("%s: member %d sets per-member early_stopping_rounds=%d, which is "
                  "incompatible with early_stopping_mode=mean (global early_stopping_rounds=%d); use per_fold mode.",
-                 m, sp.early_stopping_rounds, early_stopping_rounds);
+                 api_name, m, sp.early_stopping_rounds, early_stopping_rounds);
     }
     st.eff_es_rounds = (sp.early_stopping_rounds >= 0) ? sp.early_stopping_rounds : early_stopping_rounds;
     st.eff_valid_metric_kind = (sp.valid_metric_kind >= 0) ? sp.valid_metric_kind : valid_metric_kind;
     if (!detail::IsValidMetricKindCpu(st.eff_valid_metric_kind)) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d invalid valid_metric_kind %d", m, st.eff_valid_metric_kind);
+      Log::Fatal("%s: member %d invalid valid_metric_kind %d", api_name, m, st.eff_valid_metric_kind);
     }
     if (sp.valid_metric_kind >= 0) {
       const bool vmk_is_reg = (st.eff_valid_metric_kind == 0 || st.eff_valid_metric_kind == 1);
@@ -445,15 +463,15 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
                               st.eff_valid_metric_kind == 9 || st.eff_valid_metric_kind == 10;
       const bool vmk_is_multi = (st.eff_valid_metric_kind == 6 || st.eff_valid_metric_kind == 7);
       if ((base_is_reg && !vmk_is_reg) || (base_is_bin && !vmk_is_bin) || (base_is_multi && !vmk_is_multi)) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d valid_metric_kind %d incompatible with ensemble objective",
-                   m, st.eff_valid_metric_kind);
+        Log::Fatal("%s: member %d valid_metric_kind %d incompatible with ensemble objective",
+                   api_name, m, st.eff_valid_metric_kind);
       }
     }
     if (early_stopping_mode == 1 &&
         detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind) != detail::IsHigherBetterMetricCpu(valid_metric_kind)) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d valid_metric_kind=%d has opposite optimization direction "
+      Log::Fatal("%s: member %d valid_metric_kind=%d has opposite optimization direction "
                  "from global valid_metric_kind=%d under early_stopping_mode=mean; use per_fold mode.",
-                 m, st.eff_valid_metric_kind, valid_metric_kind);
+                 api_name, m, st.eff_valid_metric_kind, valid_metric_kind);
     }
     st.best_score = detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
                         ? -std::numeric_limits<double>::infinity()
@@ -463,7 +481,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
     max_overall_iters = std::max(max_overall_iters, st.max_iters);
 
-    // Merge base parameters + member override, rejecting immutable keys (allowing binary<->focal) and forcing CPU.
+    // Merge base parameters + member override, rejecting immutable keys (allowing binary<->focal).
     auto merged_map = base_map;
     if (!sp.param_override.empty()) {
       auto ov_map = Config::Str2Map(sp.param_override.c_str());
@@ -473,66 +491,84 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
           const bool compat_binary_focal =
               (kv.first == "objective" && base_is_bin && detail::IsBinaryObjectiveName(kv.second));
           if (!compat_binary_focal) {
-            Log::Fatal("FLC_EnsembleTrainCPU: member %d attempts to override immutable parameter '%s'",
-                       m, kv.first.c_str());
+            Log::Fatal("%s: member %d attempts to override immutable parameter '%s'",
+                       api_name, m, kv.first.c_str());
           }
         }
         merged_map[kv.first] = kv.second;
       }
     }
-    merged_map["device_type"] = "cpu";
+    merged_map["device_type"] = use_metal ? "metal" : "cpu";
     st.config.Set(merged_map);
     if (st.config.tree_learner != std::string("serial")) {
       st.config.tree_learner = "serial";
     }
     if (st.config.reg_sqrt) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d sets unsupported reg_sqrt=true", m);
+      Log::Fatal("%s: member %d sets unsupported reg_sqrt=true", api_name, m);
     }
     if (st.config.boosting == std::string("dart") && st.eff_es_rounds > 0 && early_stopping_mode != 0) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d uses boosting=dart which does not support early stopping on CPU", m);
+      Log::Fatal("%s: member %d uses boosting=dart which does not support early stopping", api_name, m);
     }
     if (base_is_multi) {
       if (st.config.boosting != std::string("gbdt")) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d requires boosting=gbdt for multiclass objectives; got '%s'",
-                   m, st.config.boosting.c_str());
+        Log::Fatal("%s: member %d requires boosting=gbdt for multiclass objectives; got '%s'",
+                   api_name, m, st.config.boosting.c_str());
       }
       if (!detail::IsMulticlassObjectiveName(st.config.objective) || st.config.num_class != num_class) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d resolved to incompatible objective '%s' (num_class=%d, expected %d)",
-                   m, st.config.objective.c_str(), st.config.num_class, num_class);
+        Log::Fatal("%s: member %d resolved to incompatible objective '%s' (num_class=%d, expected %d)",
+                   api_name, m, st.config.objective.c_str(), st.config.num_class, num_class);
       }
       if (st.eff_valid_metric_kind == 7 && st.config.multi_error_top_k != 1) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d multi_error_top_k=%d != 1 is not supported",
-                   m, st.config.multi_error_top_k);
+        Log::Fatal("%s: member %d multi_error_top_k=%d != 1 is not supported",
+                   api_name, m, st.config.multi_error_top_k);
       }
     } else if (st.config.num_class != 1 ||
                (!detail::IsRegressionL2ObjectiveName(st.config.objective) &&
                 !detail::IsBinaryObjectiveName(st.config.objective))) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d resolved to unsupported objective '%s' (num_class=%d)",
-                 m, st.config.objective.c_str(), st.config.num_class);
+      Log::Fatal("%s: member %d resolved to unsupported objective '%s' (num_class=%d)",
+                 api_name, m, st.config.objective.c_str(), st.config.num_class);
     }
     st.is_binary = detail::IsBinaryObjectiveName(st.config.objective);
     st.is_multiclass = detail::IsMulticlassObjectiveName(st.config.objective);
     if (early_stopping_mode == 1 && st.config.early_stopping_min_delta != base_config.early_stopping_min_delta) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d sets per-member early_stopping_min_delta=%g, which is "
+      Log::Fatal("%s: member %d sets per-member early_stopping_min_delta=%g, which is "
                  "incompatible with early_stopping_mode=mean (global early_stopping_min_delta=%g); use per_fold mode.",
-                 m, st.config.early_stopping_min_delta, base_config.early_stopping_min_delta);
+                 api_name, m, st.config.early_stopping_min_delta, base_config.early_stopping_min_delta);
+    }
+
+    if (!sp.allowed_features.empty()) {
+      if (sp.allowed_features.size() != expected_feats) {
+        Log::Fatal("%s: member %d allowed_features length (%zu) != num_total_features (%zu)",
+                   api_name, m, sp.allowed_features.size(), expected_feats);
+      }
+      bool any_valid_allowed = false;
+      for (const int feat : parent_valid_feats) {
+        if (feat >= 0 && static_cast<size_t>(feat) < sp.allowed_features.size() &&
+            sp.allowed_features[static_cast<size_t>(feat)] != 0) {
+          any_valid_allowed = true;
+          break;
+        }
+      }
+      if (!any_valid_allowed) {
+        Log::Fatal("%s: member %d allowed_features excludes all valid dataset features", api_name, m);
+      }
     }
 
     // Build uint8_t row_mult using stream_id = 0u (bit-identical to CUDAEnsembleTrainer & pack-order invariant).
     constexpr uint32_t kStreamId = 0u;
     if (sp.fold_id < -1 || sp.fold_id > 255 || (sp.fold_id >= 0 && fold_ids == nullptr)) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d fold_id %d must be -1, or in [0, 255] with fold_ids given",
-                 m, sp.fold_id);
+      Log::Fatal("%s: member %d fold_id %d must be -1, or in [0, 255] with fold_ids given",
+                 api_name, m, sp.fold_id);
     }
     const bool has_explicit_train_range = (sp.train_start >= 0 || sp.train_end >= 0);
     if (has_explicit_train_range) {
       if (sp.train_start < 0 || sp.train_end <= sp.train_start || sp.train_end > num_data) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d invalid explicit train range [%d, %d) for num_data=%d",
-                   m, sp.train_start, sp.train_end, num_data);
+        Log::Fatal("%s: member %d invalid explicit train range [%d, %d) for num_data=%d",
+                   api_name, m, sp.train_start, sp.train_end, num_data);
       }
       if (sp.row_policy != RowMultPolicy::kFoldMask) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d explicit train range [%d, %d) requires row_policy=kFoldMask",
-                   m, sp.train_start, sp.train_end);
+        Log::Fatal("%s: member %d explicit train range [%d, %d) requires row_policy=kFoldMask",
+                   api_name, m, sp.train_start, sp.train_end);
       }
     }
     // A member with fold_id >= 0 is a CV member whatever its row policy (see EnsembleMemberSpec).
@@ -541,8 +577,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         static_cast<size_t>(sp.fold_id) < shared_valid_rows.size()) {
       for (const data_size_t vr : shared_valid_rows[static_cast<size_t>(sp.fold_id)]) {
         if (vr >= sp.train_start && vr < sp.train_end) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d validation row %d overlaps explicit train range [%d, %d)",
-                     m, vr, sp.train_start, sp.train_end);
+          Log::Fatal("%s: member %d validation row %d overlaps explicit train range [%d, %d)",
+                     api_name, m, vr, sp.train_start, sp.train_end);
         }
       }
     }
@@ -555,7 +591,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         break;
       case RowMultPolicy::kSubsample:
         if (!(sp.row_param > 0.0 && sp.row_param <= 1.0)) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d Subsample fraction must be in (0, 1], got %g", m, sp.row_param);
+          Log::Fatal("%s: member %d Subsample fraction must be in (0, 1], got %g", api_name, m, sp.row_param);
         }
         FillRowMultSubsampleCPU(row_mult.data(), num_data, static_cast<float>(sp.row_param),
                                 sp.member_seed, kStreamId);
@@ -565,7 +601,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         break;
       case RowMultPolicy::kFoldMask:
         if (fold_ids == nullptr || sp.fold_id < 0 || sp.fold_id > 255) {
-          Log::Fatal("FLC_EnsembleTrainCPU: fold_ids and valid member fold_id [0..255] required for kFoldMask");
+          Log::Fatal("%s: fold_ids and valid member fold_id [0..255] required for kFoldMask", api_name);
         }
         if (has_explicit_train_range) {
           std::fill(row_mult.begin(), row_mult.end(), static_cast<uint8_t>(0u));
@@ -580,17 +616,17 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         const bool rus = (sp.row_policy == RowMultPolicy::kBalancedRUS);
         const bool rus_dyn = (sp.row_policy == RowMultPolicy::kBalancedRUSDynamic);
         if (!st.is_binary) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d %s requires a binary/focal objective", m,
+          Log::Fatal("%s: member %d %s requires a binary/focal objective", api_name, m,
                      (rus || rus_dyn) ? "BalancedRUS" : "BalancedROS");
         }
         if (!std::isfinite(sp.row_param)) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d balance ratio must be finite (<= 0 for auto), got %g", m,
+          Log::Fatal("%s: member %d balance ratio must be finite (<= 0 for auto), got %g", api_name, m,
                      sp.row_param);
         }
         const BinaryClassCounts cc = class_counts->TrainingCounts(cv_member ? sp.fold_id : -1, use_base);
         if (cc.n_pos <= 0.0 || cc.n_neg <= 0.0) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d BalancedRUS/ROS need both binary classes in its training rows",
-                     m);
+          Log::Fatal("%s: member %d BalancedRUS/ROS need both binary classes in its training rows",
+                     api_name, m);
         }
         const double ratio = ResolveBalanceRatio(sp.row_param, cc);
         if (rus_dyn) {
@@ -627,7 +663,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
         break;
       }
       default:
-        Log::Fatal("FLC_EnsembleTrainCPU: invalid row_policy %d", static_cast<int>(sp.row_policy));
+        Log::Fatal("%s: invalid row_policy %d", api_name, static_cast<int>(sp.row_policy));
     }
     const bool need_fold_compose =
         cv_member && sp.row_policy != RowMultPolicy::kFoldMask && sp.row_policy != RowMultPolicy::kBalancedRUSDynamic;
@@ -641,14 +677,13 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
     // checked here: the rows are materialized below, so GBDT never sees the multiplicities
     if (st.config.trees_per_gradient > 1 && (sp.row_policy != RowMultPolicy::kAll || base_row_mult != nullptr)) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d: trees_per_gradient > 1 is not supported with folds, row sampling "
-                 "or base_row_mult", m);
+      Log::Fatal("%s: member %d: trees_per_gradient > 1 is not supported with folds, row sampling "
+                 "or base_row_mult", api_name, m);
     }
 
     // Collect active training rows, scaled weights, and effective positive training prior.
     std::vector<data_size_t> active_rows;
     active_rows.reserve(static_cast<size_t>(num_data));
-    std::vector<label_t> scaled_weights;
     bool has_gt1 = false;
     double w_pos = 0.0;
     double w_tot = 0.0;
@@ -673,7 +708,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       }
     }
     if (active_rows.empty()) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d has 0 active training rows", m);
+      Log::Fatal("%s: member %d has 0 active training rows", api_name, m);
     }
     st.train_prior = st.is_multiclass
                          ? 0.0
@@ -727,18 +762,29 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       }
     }
 
-    // Build member training Dataset subset.
-    st.train_ds.reset(new Dataset(static_cast<data_size_t>(active_rows.size())));
-    st.train_ds->CopyFeatureMapperFrom(train_data);
-    st.train_ds->CopySubrow(train_data, active_rows.data(), static_cast<data_size_t>(active_rows.size()), true);
-    if (has_gt1) {
-      scaled_weights.resize(active_rows.size());
-      for (size_t idx = 0; idx < active_rows.size(); ++idx) {
-        const data_size_t r = active_rows[idx];
-        const float ow = (orig_weights != nullptr) ? static_cast<float>(orig_weights[r]) : 1.0f;
-        scaled_weights[idx] = static_cast<label_t>(ow * static_cast<float>(row_mult[static_cast<size_t>(r)]));
+    // Determine whether this member can share the full Dataset or a deduplicated per-fold Dataset.
+    const bool all_rows_unit = (active_rows.size() == static_cast<size_t>(num_data)) && !has_gt1;
+    const bool pure_fold_mask =
+        cv_member && !has_gt1 && !use_base && !has_explicit_train_range &&
+        (sp.row_policy == RowMultPolicy::kFoldMask || sp.row_policy == RowMultPolicy::kBalancedRUSDynamic) &&
+        static_cast<size_t>(sp.fold_id) < shared_fold_train_rows.size();
+    if (all_rows_unit) {
+      st.use_full_train_ds = true;
+    } else if (pure_fold_mask) {
+      st.fold_train_cache_idx = sp.fold_id;
+      if (shared_fold_train_rows[static_cast<size_t>(sp.fold_id)].empty()) {
+        shared_fold_train_rows[static_cast<size_t>(sp.fold_id)] = std::move(active_rows);
       }
-      st.train_ds->SetFloatField("weight", scaled_weights.data(), static_cast<int32_t>(scaled_weights.size()));
+    } else {
+      st.active_rows = std::move(active_rows);
+      if (has_gt1) {
+        st.scaled_weights.resize(st.active_rows.size());
+        for (size_t idx = 0; idx < st.active_rows.size(); ++idx) {
+          const data_size_t r = st.active_rows[idx];
+          const float ow = (orig_weights != nullptr) ? static_cast<float>(orig_weights[r]) : 1.0f;
+          st.scaled_weights[idx] = static_cast<label_t>(ow * static_cast<float>(row_mult[static_cast<size_t>(r)]));
+        }
+      }
     }
 
     // Bind deduplicated held-out validation Dataset for CV members.
@@ -748,42 +794,6 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       any_valid = true;
       st.valid_rows_ptr = &shared_valid_rows[static_cast<size_t>(sp.fold_id)];
       st.valid_ds_ptr = shared_valid_ds[static_cast<size_t>(sp.fold_id)].get();
-    }
-
-    st.objective.reset(ObjectiveFunction::CreateObjectiveFunction(st.config.objective, st.config));
-    if (st.objective != nullptr) {
-      st.objective->Init(st.train_ds->metadata(), st.train_ds->num_data());
-    }
-    st.boosting.reset(Boosting::CreateBoosting(st.config.boosting, nullptr, "cpu", 1));
-    std::vector<const Metric*> empty_metrics;
-    st.boosting->Init(&st.config, st.train_ds.get(), st.objective.get(), empty_metrics);
-    st.gbdt_ptr = dynamic_cast<GBDT*>(st.boosting.get());
-    if (st.gbdt_ptr == nullptr || st.boosting->NumberOfClasses() != num_class ||
-        st.boosting->NumModelPerIteration() != num_class || st.boosting->LeafValueDim() != 1) {
-      Log::Fatal("FLC_EnsembleTrainCPU: member %d must be a scalar-leaf GBDT/RF/DART model with num_class=%d",
-                 m, num_class);
-    }
-    if (!sp.allowed_features.empty()) {
-      const size_t expected_feats = static_cast<size_t>(train_data->num_total_features());
-      if (sp.allowed_features.size() != expected_feats) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d allowed_features length (%zu) != num_total_features (%zu)",
-                   m, sp.allowed_features.size(), expected_feats);
-      }
-      bool any_valid_allowed = false;
-      for (const int feat : st.train_ds->ValidFeatureIndices()) {
-        if (feat >= 0 && static_cast<size_t>(feat) < sp.allowed_features.size() &&
-            sp.allowed_features[static_cast<size_t>(feat)] != 0) {
-          any_valid_allowed = true;
-          break;
-        }
-      }
-      if (!any_valid_allowed) {
-        Log::Fatal("FLC_EnsembleTrainCPU: member %d allowed_features excludes all valid dataset features", m);
-      }
-      st.gbdt_ptr->SetAllowedFeatures(sp.allowed_features);
-    }
-    if (st.has_valid) {
-      st.boosting->AddValidDataset(st.valid_ds_ptr, empty_metrics);
       double wsum = 0.0;
       for (const data_size_t row : *st.valid_rows_ptr) {
         wsum += (orig_weights != nullptr) ? static_cast<double>(orig_weights[row]) : 1.0;
@@ -804,7 +814,7 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
       }
     }
     if (!same_allowed_mask) {
-      Log::Warning("FLC_EnsembleTrainCPU: disabling shared_feature_sampling because members use heterogeneous feature masks.");
+      Log::Warning("%s: disabling shared_feature_sampling because members use heterogeneous feature masks.", api_name);
       eff_shared_feature_sampling = false;
     } else {
       shared_col_sampler.reset(new ColSampler(&base_config));
@@ -817,10 +827,8 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
   const bool use_shared_col =
       eff_shared_feature_sampling && shared_col_sampler != nullptr && shared_col_sampler->need_reset_bytree();
 
-  const auto t_init_end = std::chrono::steady_clock::now();
-  const auto t_train_start = t_init_end;
-
   CpuEnsembleTrainResult result;
+  result.models.resize(static_cast<size_t>(num_members));
   result.best_iterations.assign(static_cast<size_t>(num_members), 0);
   result.member_train_priors.resize(static_cast<size_t>(num_members), 0.0);
   for (int m = 0; m < num_members; ++m) {
@@ -832,197 +840,14 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     result.valid_metrics.assign(static_cast<size_t>(max_overall_iters) * static_cast<size_t>(num_members), init_vm);
   }
 
-  // Matches EnsembleEarlyStoppingMode: 0 = kNone, 1 = kMeanAcrossFolds, 2 = kPerFold.
-  const bool use_es_mean = (any_member_es && early_stopping_mode == 1 && any_valid);
-  const bool use_es_per_fold = (any_member_es && early_stopping_mode == 2 && any_valid);
-  const bool global_higher_better = detail::IsHigherBetterMetricCpu(valid_metric_kind);
-  double global_best_mean = global_higher_better ? -std::numeric_limits<double>::infinity()
-                                                 : std::numeric_limits<double>::infinity();
-  int global_best_iter = 0;
-  int global_no_improve = 0;
-  int completed_iters = 0;
-  int64_t total_trees = 0;
-  int64_t idle_steps = 0;
-  std::vector<BinaryAPRow> ap_scratch;
-
-  for (int iter = 1; iter <= max_overall_iters; ++iter) {
-    if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
-      bool any_left = false;
-      for (int m = 0; m < num_members; ++m) {
-        if (!members[static_cast<size_t>(m)].stopped && iter <= members[static_cast<size_t>(m)].max_iters) {
-          any_left = true;
-          break;
-        }
-      }
-      if (any_left) {
-        time_limit_hit = true;
-      }
-      break;
-    }
-    bool any_trained = false;
-    bool mid_iter_timeout = false;
-    double iter_metric_sum = 0.0;
-    int iter_metric_cnt = 0;
-
-    std::vector<std::vector<int>> iter_shared_samples;
-    if (use_shared_col) {
-      iter_shared_samples.resize(static_cast<size_t>(num_class));
-      for (int c = 0; c < num_class; ++c) {
-        shared_col_sampler->ResetByTree();
-        iter_shared_samples[static_cast<size_t>(c)] = shared_col_sampler->used_feature_indices();
-      }
-    }
-
-    for (int m = 0; m < num_members; ++m) {
-      auto& st = members[static_cast<size_t>(m)];
-      if (st.stopped || iter > st.max_iters) {
-        ++idle_steps;
-        if (st.has_valid) {
-          if (need_valid_metrics) {
-            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
-                                 static_cast<size_t>(m)] = st.last_metric;
-          }
-          if (st.valid_wsum > 0.0) {
-            iter_metric_sum += st.last_metric;
-            ++iter_metric_cnt;
-          }
-        }
-        continue;
-      }
-      if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
-        time_limit_hit = true;
-        mid_iter_timeout = true;
-        break;
-      }
-      any_trained = true;
-      if (use_shared_col) {
-        st.gbdt_ptr->SetNextIterSharedFeatureSamples(iter_shared_samples);
-      }
-      const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
-      if (!finished) {
-        total_trees += num_class;
-      }
-
-      const bool member_needs_valid_eval =
-          need_valid_metrics || use_es_mean || (use_es_per_fold && st.eff_es_rounds > 0);
-      if (st.has_valid && member_needs_valid_eval) {
-        int64_t pred_len = 0;
-        const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
-        const int64_t expected_len = static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
-        CHECK_EQ(pred_len, expected_len);
-        const double score =
-            st.is_multiclass
-                ? detail::ComputeMulticlassValidMetricCpu(
-                      raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
-                : detail::ComputeValidMetricCpu(
-                      raw_preds, labels, orig_weights, *st.valid_rows_ptr,
-                      st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                      st.val_score_offset, &ap_scratch);
-        st.last_metric = score;
-        if (need_valid_metrics) {
-          result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
-                               static_cast<size_t>(m)] = score;
-        }
-        if (st.valid_wsum > 0.0) {
-          iter_metric_sum += score;
-          ++iter_metric_cnt;
-        }
-
-        if (use_es_per_fold && st.eff_es_rounds > 0) {
-          const double es_delta = st.config.early_stopping_min_delta;
-          const bool improved = std::isfinite(score) &&
-                                (st.best_iter == 0 ||
-                                 (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
-                                      ? (score > st.best_score + es_delta)
-                                      : (score < st.best_score - es_delta)));
-          if (improved) {
-            st.best_score = score;
-            st.best_iter = iter;
-            st.no_improve = 0;
-            if (return_oof) {
-              st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
-            }
-          } else {
-            ++st.no_improve;
-            if (st.no_improve >= st.eff_es_rounds) {
-              st.stopped = true;
-            }
-          }
-        }
-      }
-      if (finished) {
-        st.stopped = true;
-      }
-    }
-
-    if (!any_trained) {
-      break;
-    }
-    if (mid_iter_timeout) {
-      // Preserve partial-round metrics for members that finished this round (filling unrun members with NaN)
-      // so best_iterations[m] <= completed_iters == valid_metrics.rows() always holds, without updating mean-ES.
-      completed_iters = iter;
-      if (need_valid_metrics && !result.valid_metrics.empty()) {
-        const double kNan = std::numeric_limits<double>::quiet_NaN();
-        for (int m_rem = 0; m_rem < num_members; ++m_rem) {
-          auto& st_rem = members[static_cast<size_t>(m_rem)];
-          if (!st_rem.stopped && st_rem.boosting->GetCurrentIteration() < iter) {
-            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
-                                 static_cast<size_t>(m_rem)] = kNan;
-          }
-        }
-      }
-      break;
-    }
-    completed_iters = iter;
-
-    if (use_es_mean && iter_metric_cnt > 0) {
-      const double mean_score = iter_metric_sum / static_cast<double>(iter_metric_cnt);
-      const double es_delta = base_config.early_stopping_min_delta;
-      const bool mean_improved = std::isfinite(mean_score) &&
-                                 (global_best_iter == 0 ||
-                                  (global_higher_better ? (mean_score > global_best_mean + es_delta)
-                                                        : (mean_score < global_best_mean - es_delta)));
-      if (mean_improved) {
-        global_best_mean = mean_score;
-        global_best_iter = iter;
-        global_no_improve = 0;
-        if (return_oof) {
-          for (int m = 0; m < num_members; ++m) {
-            auto& st = members[static_cast<size_t>(m)];
-            if (st.has_valid) {
-              int64_t pred_len = 0;
-              const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
-              CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class));
-              st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
-            }
-          }
-        }
-      } else {
-        ++global_no_improve;
-        if (global_no_improve >= early_stopping_rounds) {
-          break;
-        }
-      }
-    }
-  }
-
-  // Trim valid_metrics to completed_iters rows if stopped early.
-  if (!result.valid_metrics.empty() && completed_iters < max_overall_iters) {
-    result.valid_metrics.resize(static_cast<size_t>(completed_iters) * static_cast<size_t>(num_members));
-  }
-
-  // Finalize best_iterations and 1-D (num_data), 2-D (num_oof_groups, num_data), or
-  // 3-D multiclass (num_oof_groups, num_data, num_class) row-major OOF predictions.
-  // Pre-fill each group with NaN when its validation folds do not cover all num_data rows
-  // (e.g. TimeSeriesSplit burn-in/gap rows or absent folds), matching CUDAEnsembleTrainer.
+  // Validate OOF groups and pre-allocate OOF buffer up front (NaN-initialized for incomplete groups).
   const size_t group_elems = static_cast<size_t>(num_data) * static_cast<size_t>(num_class);
   if (return_oof && (any_valid || has_fold_masks)) {
     for (int m = 0; m < num_members; ++m) {
       if (members[static_cast<size_t>(m)].has_valid) {
         const int g = specs[static_cast<size_t>(m)].oof_group;
         if (g < 0 || g >= eff_oof_groups) {
-          Log::Fatal("FLC_EnsembleTrainCPU: member %d oof_group (%d) out of range [0, %d)", m, g, eff_oof_groups);
+          Log::Fatal("%s: member %d oof_group (%d) out of range [0, %d)", api_name, m, g, eff_oof_groups);
         }
       }
     }
@@ -1049,9 +874,74 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
     }
   }
 
-  result.models.reserve(static_cast<size_t>(num_members));
-  for (int m = 0; m < num_members; ++m) {
+  // Matches EnsembleEarlyStoppingMode: 0 = kNone, 1 = kMeanAcrossFolds, 2 = kPerFold.
+  const bool use_es_mean = (any_member_es && early_stopping_mode == 1 && any_valid);
+  const bool use_es_per_fold = (any_member_es && early_stopping_mode == 2 && any_valid);
+  const bool global_higher_better = detail::IsHigherBetterMetricCpu(valid_metric_kind);
+  double global_best_mean = global_higher_better ? -std::numeric_limits<double>::infinity()
+                                                 : std::numeric_limits<double>::infinity();
+  int global_best_iter = 0;
+  int global_no_improve = 0;
+  int completed_iters = 0;
+  int64_t total_trees = 0;
+  int64_t idle_steps = 0;
+  std::vector<BinaryAPRow> ap_scratch;
+
+  auto init_member = [&](int m) {
+    const auto& sp = specs[static_cast<size_t>(m)];
     auto& st = members[static_cast<size_t>(m)];
+    if (st.use_full_train_ds) {
+      st.train_ds_ptr = train_data;
+    } else if (st.fold_train_cache_idx >= 0) {
+      const size_t fidx = static_cast<size_t>(st.fold_train_cache_idx);
+      if (shared_fold_train_ds[fidx] == nullptr) {
+        const auto& frows = shared_fold_train_rows[fidx];
+        shared_fold_train_ds[fidx].reset(new Dataset(static_cast<data_size_t>(frows.size())));
+        shared_fold_train_ds[fidx]->CopyFeatureMapperFrom(train_data);
+        shared_fold_train_ds[fidx]->CopySubrow(
+            train_data, frows.data(), static_cast<data_size_t>(frows.size()), true);
+      }
+      st.train_ds_ptr = shared_fold_train_ds[fidx].get();
+    } else {
+      st.owned_train_ds.reset(new Dataset(static_cast<data_size_t>(st.active_rows.size())));
+      st.owned_train_ds->CopyFeatureMapperFrom(train_data);
+      st.owned_train_ds->CopySubrow(
+          train_data, st.active_rows.data(), static_cast<data_size_t>(st.active_rows.size()), true);
+      if (!st.scaled_weights.empty()) {
+        st.owned_train_ds->SetFloatField("weight", st.scaled_weights.data(),
+                                         static_cast<int32_t>(st.scaled_weights.size()));
+      }
+      std::vector<data_size_t>().swap(st.active_rows);
+      std::vector<label_t>().swap(st.scaled_weights);
+      st.train_ds_ptr = st.owned_train_ds.get();
+    }
+
+    st.objective.reset(ObjectiveFunction::CreateObjectiveFunction(st.config.objective, st.config));
+    if (st.objective != nullptr) {
+      st.objective->Init(st.train_ds_ptr->metadata(), st.train_ds_ptr->num_data());
+    }
+    st.boosting.reset(Boosting::CreateBoosting(st.config.boosting, nullptr, st.config.device_type.c_str(), 1));
+    std::vector<const Metric*> empty_metrics;
+    st.boosting->Init(&st.config, st.train_ds_ptr, st.objective.get(), empty_metrics);
+    st.gbdt_ptr = dynamic_cast<GBDT*>(st.boosting.get());
+    if (st.gbdt_ptr == nullptr || st.boosting->NumberOfClasses() != num_class ||
+        st.boosting->NumModelPerIteration() != num_class || st.boosting->LeafValueDim() != 1) {
+      Log::Fatal("%s: member %d must be a scalar-leaf GBDT/RF/DART model with num_class=%d",
+                 api_name, m, num_class);
+    }
+    if (!sp.allowed_features.empty()) {
+      st.gbdt_ptr->SetAllowedFeatures(sp.allowed_features);
+    }
+    if (st.has_valid) {
+      st.boosting->AddValidDataset(st.valid_ds_ptr, empty_metrics);
+    }
+  };
+
+  auto finalize_member = [&](int m, bool release_state) {
+    auto& st = members[static_cast<size_t>(m)];
+    if (st.finalized) {
+      return;
+    }
     int bi = 0;
     if (use_es_per_fold && st.has_valid && st.eff_es_rounds > 0) {
       bi = st.best_iter;
@@ -1131,25 +1021,364 @@ inline CpuEnsembleTrainResult TrainEnsembleCPU(
 
     // Clone into a self-contained Boosting instance owning its own Config/Objective so no
     // raw pointers dangle after temporary MemberState objects are destroyed.
-    result.models.push_back(st.boosting->Clone(0, -1));
+    result.models[static_cast<size_t>(m)] = st.boosting->Clone(0, -1);
+    st.finalized = true;
+    if (release_state) {
+      st.boosting.reset();
+      st.gbdt_ptr = nullptr;
+      st.objective.reset();
+      st.owned_train_ds.reset();
+      std::vector<double>().swap(st.best_valid_preds);
+    }
+  };
+
+  // On Metal, when members are independent (no mean ES, no shared col sampler, no deadline),
+  // train member-by-member so only one MetalTreeLearner's GPU buffers stay live at once
+  // (O(1) peak Metal RAM and better SLC cache locality) while producing identical outputs.
+  const bool use_sequential_metal = use_metal && !use_es_mean && !use_shared_col && !has_deadline;
+  double slot_init_ms = 0.0;
+  double train_ms = 0.0;
+
+  if (use_sequential_metal) {
+    slot_init_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_init_start).count();
+    const auto t_loop_start = std::chrono::steady_clock::now();
+    std::vector<int> member_iters(static_cast<size_t>(num_members), 0);
+    for (int m = 0; m < num_members; ++m) {
+      const auto t_mi0 = std::chrono::steady_clock::now();
+      init_member(m);
+      const auto t_mi1 = std::chrono::steady_clock::now();
+      slot_init_ms += std::chrono::duration<double, std::milli>(t_mi1 - t_mi0).count();
+
+      auto& st = members[static_cast<size_t>(m)];
+      const bool member_needs_valid_eval =
+          need_valid_metrics || (use_es_per_fold && st.eff_es_rounds > 0);
+      for (int iter = 1; iter <= st.max_iters; ++iter) {
+        const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
+        member_iters[static_cast<size_t>(m)] = iter;
+        if (!finished) {
+          total_trees += num_class;
+        }
+        if (st.has_valid && member_needs_valid_eval) {
+          int64_t pred_len = 0;
+          const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+          const int64_t expected_len = static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
+          CHECK_EQ(pred_len, expected_len);
+          const double score =
+              st.is_multiclass
+                  ? detail::ComputeMulticlassValidMetricCpu(
+                        raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
+                  : detail::ComputeValidMetricCpu(
+                        raw_preds, labels, orig_weights, *st.valid_rows_ptr,
+                        st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
+                        st.val_score_offset, &ap_scratch);
+          st.last_metric = score;
+          if (need_valid_metrics) {
+            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                 static_cast<size_t>(m)] = score;
+          }
+          if (use_es_per_fold && st.eff_es_rounds > 0) {
+            const double es_delta = st.config.early_stopping_min_delta;
+            const bool improved = std::isfinite(score) &&
+                                  (st.best_iter == 0 ||
+                                   (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                                        ? (score > st.best_score + es_delta)
+                                        : (score < st.best_score - es_delta)));
+            if (improved) {
+              st.best_score = score;
+              st.best_iter = iter;
+              st.no_improve = 0;
+              if (return_oof) {
+                st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+              }
+            } else {
+              ++st.no_improve;
+              if (st.no_improve >= st.eff_es_rounds) {
+                st.stopped = true;
+              }
+            }
+          }
+        }
+        if (finished || st.stopped) {
+          st.stopped = true;
+          break;
+        }
+      }
+      finalize_member(m, /*release_state=*/true);
+    }
+
+    for (int m = 0; m < num_members; ++m) {
+      completed_iters = std::max(completed_iters, member_iters[static_cast<size_t>(m)]);
+    }
+    for (int iter = 1; iter <= completed_iters; ++iter) {
+      for (int m = 0; m < num_members; ++m) {
+        if (iter > member_iters[static_cast<size_t>(m)]) {
+          ++idle_steps;
+          if (need_valid_metrics && members[static_cast<size_t>(m)].has_valid) {
+            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                 static_cast<size_t>(m)] = members[static_cast<size_t>(m)].last_metric;
+          }
+        }
+      }
+    }
+    const double total_loop_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_loop_start).count();
+    train_ms = std::max(0.0, total_loop_ms);
+  } else {
+    for (int m = 0; m < num_members; ++m) {
+      init_member(m);
+    }
+    const auto t_init_end = std::chrono::steady_clock::now();
+    slot_init_ms = std::chrono::duration<double, std::milli>(t_init_end - t_init_start).count();
+    const auto t_train_start = t_init_end;
+
+    for (int iter = 1; iter <= max_overall_iters; ++iter) {
+      if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
+        bool any_left = false;
+        for (int m = 0; m < num_members; ++m) {
+          if (!members[static_cast<size_t>(m)].stopped && iter <= members[static_cast<size_t>(m)].max_iters) {
+            any_left = true;
+            break;
+          }
+        }
+        if (any_left) {
+          time_limit_hit = true;
+        }
+        break;
+      }
+      bool any_trained = false;
+      bool mid_iter_timeout = false;
+      double iter_metric_sum = 0.0;
+      int iter_metric_cnt = 0;
+
+      std::vector<std::vector<int>> iter_shared_samples;
+      if (use_shared_col) {
+        iter_shared_samples.resize(static_cast<size_t>(num_class));
+        for (int c = 0; c < num_class; ++c) {
+          shared_col_sampler->ResetByTree();
+          iter_shared_samples[static_cast<size_t>(c)] = shared_col_sampler->used_feature_indices();
+        }
+      }
+
+      for (int m = 0; m < num_members; ++m) {
+        auto& st = members[static_cast<size_t>(m)];
+        if (st.stopped || iter > st.max_iters) {
+          ++idle_steps;
+          if (st.has_valid) {
+            if (need_valid_metrics) {
+              result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                   static_cast<size_t>(m)] = st.last_metric;
+            }
+            if (st.valid_wsum > 0.0) {
+              iter_metric_sum += st.last_metric;
+              ++iter_metric_cnt;
+            }
+          }
+          continue;
+        }
+        if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
+          time_limit_hit = true;
+          mid_iter_timeout = true;
+          break;
+        }
+        any_trained = true;
+        if (use_shared_col) {
+          st.gbdt_ptr->SetNextIterSharedFeatureSamples(iter_shared_samples);
+        }
+        const bool finished = st.boosting->TrainOneIter(nullptr, nullptr);
+        if (!finished) {
+          total_trees += num_class;
+        }
+
+        const bool member_needs_valid_eval =
+            need_valid_metrics || use_es_mean || (use_es_per_fold && st.eff_es_rounds > 0);
+        if (st.has_valid && member_needs_valid_eval) {
+          int64_t pred_len = 0;
+          const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+          const int64_t expected_len = static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
+          CHECK_EQ(pred_len, expected_len);
+          const double score =
+              st.is_multiclass
+                  ? detail::ComputeMulticlassValidMetricCpu(
+                        raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
+                  : detail::ComputeValidMetricCpu(
+                        raw_preds, labels, orig_weights, *st.valid_rows_ptr,
+                        st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
+                        st.val_score_offset, &ap_scratch);
+          st.last_metric = score;
+          if (need_valid_metrics) {
+            result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                 static_cast<size_t>(m)] = score;
+          }
+          if (st.valid_wsum > 0.0) {
+            iter_metric_sum += score;
+            ++iter_metric_cnt;
+          }
+
+          if (use_es_per_fold && st.eff_es_rounds > 0) {
+            const double es_delta = st.config.early_stopping_min_delta;
+            const bool improved = std::isfinite(score) &&
+                                  (st.best_iter == 0 ||
+                                   (detail::IsHigherBetterMetricCpu(st.eff_valid_metric_kind)
+                                        ? (score > st.best_score + es_delta)
+                                        : (score < st.best_score - es_delta)));
+            if (improved) {
+              st.best_score = score;
+              st.best_iter = iter;
+              st.no_improve = 0;
+              if (return_oof) {
+                st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+              }
+            } else {
+              ++st.no_improve;
+              if (st.no_improve >= st.eff_es_rounds) {
+                st.stopped = true;
+              }
+            }
+          }
+        }
+        if (finished) {
+          st.stopped = true;
+        }
+        if (use_metal && !use_es_mean && (st.stopped || iter == st.max_iters)) {
+          st.stopped = true;
+          finalize_member(m, /*release_state=*/true);
+        }
+      }
+
+      if (!any_trained) {
+        break;
+      }
+      if (mid_iter_timeout) {
+        // Preserve partial-round metrics for members that finished this round (filling unrun members with NaN)
+        // so best_iterations[m] <= completed_iters == valid_metrics.rows() always holds, without updating mean-ES.
+        completed_iters = iter;
+        if (need_valid_metrics && !result.valid_metrics.empty()) {
+          const double kNan = std::numeric_limits<double>::quiet_NaN();
+          for (int m_rem = 0; m_rem < num_members; ++m_rem) {
+            auto& st_rem = members[static_cast<size_t>(m_rem)];
+            if (!st_rem.stopped && !st_rem.finalized && st_rem.boosting != nullptr &&
+                st_rem.boosting->GetCurrentIteration() < iter) {
+              result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
+                                   static_cast<size_t>(m_rem)] = kNan;
+            }
+          }
+        }
+        break;
+      }
+      completed_iters = iter;
+
+      if (use_es_mean && iter_metric_cnt > 0) {
+        const double mean_score = iter_metric_sum / static_cast<double>(iter_metric_cnt);
+        const double es_delta = base_config.early_stopping_min_delta;
+        const bool mean_improved = std::isfinite(mean_score) &&
+                                   (global_best_iter == 0 ||
+                                    (global_higher_better ? (mean_score > global_best_mean + es_delta)
+                                                          : (mean_score < global_best_mean - es_delta)));
+        if (mean_improved) {
+          global_best_mean = mean_score;
+          global_best_iter = iter;
+          global_no_improve = 0;
+          if (return_oof) {
+            for (int m = 0; m < num_members; ++m) {
+              auto& st = members[static_cast<size_t>(m)];
+              if (st.has_valid) {
+                int64_t pred_len = 0;
+                const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
+                CHECK_EQ(pred_len, static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class));
+                st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
+              }
+            }
+          }
+        } else {
+          ++global_no_improve;
+          if (global_no_improve >= early_stopping_rounds) {
+            break;
+          }
+        }
+      }
+    }
+
+    for (int m = 0; m < num_members; ++m) {
+      if (!members[static_cast<size_t>(m)].finalized) {
+        finalize_member(m, /*release_state=*/false);
+      }
+    }
+    train_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_train_start).count();
   }
 
-  const auto t_train_end = std::chrono::steady_clock::now();
+  // Trim valid_metrics to completed_iters rows if stopped early.
+  if (!result.valid_metrics.empty() && completed_iters < max_overall_iters) {
+    result.valid_metrics.resize(static_cast<size_t>(completed_iters) * static_cast<size_t>(num_members));
+  }
+
   result.global_best_iteration = use_es_mean ? global_best_iter : 0;
   result.stats.num_members = num_members;
-  result.stats.slots_allocated = 1;
-  result.stats.num_waves_initial = num_members;
+  result.stats.slots_allocated = use_sequential_metal ? 1 : (use_metal ? num_members : 1);
+  result.stats.num_waves_initial = use_sequential_metal ? num_members : (use_metal ? 1 : num_members);
   result.stats.completed_iterations = completed_iters;
   result.stats.total_trees_trained = total_trees;
   result.stats.idle_member_steps = idle_steps;
   result.stats.shared_feature_sampling = eff_shared_feature_sampling;
   result.stats.peak_vram_mb = 0.0;
-  result.stats.slot_init_ms =
-      std::chrono::duration<double, std::milli>(t_init_end - t_init_start).count();
-  result.stats.train_ms =
-      std::chrono::duration<double, std::milli>(t_train_end - t_train_start).count();
+  result.stats.slot_init_ms = slot_init_ms;
+  result.stats.train_ms = train_ms;
   result.stats.time_limit_reached = time_limit_hit;
   return result;
+}
+
+/*!
+ * \brief Train K single-output or multiclass ensemble members natively on CPU sharing one parent Dataset.
+ */
+inline CpuEnsembleTrainResult TrainEnsembleCPU(
+    const Dataset* train_data,
+    const std::string& base_parameters,
+    const std::vector<CpuEnsembleMemberSpec>& specs,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    bool return_oof,
+    bool oof_raw_score,
+    int valid_metric_kind,
+    int num_oof_groups = 1,
+    const uint8_t* base_exempt_fold = nullptr,
+    bool need_valid_metrics = true,
+    double time_limit_sec = 0.0,
+    bool shared_feature_sampling = false) {
+  return TrainEnsembleHostOrMetal(
+      train_data, base_parameters, specs, fold_ids, base_row_mult, num_iterations,
+      early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
+      valid_metric_kind, num_oof_groups, base_exempt_fold, need_valid_metrics,
+      time_limit_sec, shared_feature_sampling, /*use_metal=*/false);
+}
+
+/*!
+ * \brief Train K single-output or multiclass ensemble members natively on Apple Silicon Metal GPU
+ *        sharing one parent Dataset.
+ */
+inline CpuEnsembleTrainResult TrainEnsembleMetal(
+    const Dataset* train_data,
+    const std::string& base_parameters,
+    const std::vector<CpuEnsembleMemberSpec>& specs,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    bool return_oof,
+    bool oof_raw_score,
+    int valid_metric_kind,
+    int num_oof_groups = 1,
+    const uint8_t* base_exempt_fold = nullptr,
+    bool need_valid_metrics = true,
+    double time_limit_sec = 0.0,
+    bool shared_feature_sampling = false) {
+  return TrainEnsembleHostOrMetal(
+      train_data, base_parameters, specs, fold_ids, base_row_mult, num_iterations,
+      early_stopping_rounds, early_stopping_mode, return_oof, oof_raw_score,
+      valid_metric_kind, num_oof_groups, base_exempt_fold, need_valid_metrics,
+      time_limit_sec, shared_feature_sampling, /*use_metal=*/true);
 }
 
 }  // namespace Falcata

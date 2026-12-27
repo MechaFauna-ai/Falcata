@@ -2030,6 +2030,164 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx3(
     int* out_time_limit_reached);
 
 /*!
+ * \brief Train K ensemble members natively on Apple Silicon Metal GPU sharing one parent Dataset.
+ *
+ * Mirrors ``FLC_EnsembleTrainCPU``'s exact row-sampling, early-stopping (0=none, 1=mean across folds,
+ * 2=per fold), OOF snapshotting, and output contract while executing tree learning on ``device_type=metal``.
+ * Requires a Metal build (``-DUSE_METAL=ON``).
+ *
+ * \param train_data Handle of training Dataset.
+ * \param base_parameters Space-separated base parameter string shared across members.
+ * \param num_members Number of ensemble members ``K >= 1``.
+ * \param member_param_overrides Array of ``K`` per-member parameter override strings (optional).
+ * \param member_row_policies Array of ``K`` row-sampling policy enum codes.
+ * \param member_fold_ids Array of ``K`` fold IDs (``-1`` for non-CV members).
+ * \param member_row_params Array of ``K`` row-policy parameters (subsample fraction or balance ratio).
+ * \param member_row_stochastic Array of ``K`` flags for stochastic ROS rounding.
+ * \param member_seeds Array of ``K`` per-member random seeds.
+ * \param member_max_iterations Array of ``K`` per-member iteration caps (``<= 0`` uses ``num_iterations``).
+ * \param fold_ids Optional length-``num_data`` uint8 fold assignments.
+ * \param base_row_mult Optional length-``num_data`` uint8 base row multiplicities.
+ * \param num_iterations Maximum boosting iterations.
+ * \param early_stopping_rounds Early-stopping patience (``<= 0`` disables).
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
+ * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
+ * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
+ * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
+ * \param out_best_iterations Optional length-``K`` output best iteration per member.
+ * \param out_global_best_iteration Optional output global best iteration.
+ * \param out_completed_iterations Optional output completed iteration count.
+ * \param out_valid_metrics Optional ``num_iterations * K`` row-major validation metric output.
+ * \param out_oof_preds Optional OOF prediction buffer.
+ * \param out_member_train_priors Optional length-``K`` training positive prior output.
+ * \param out_stats_ints Optional length-7 integer telemetry array.
+ * \param out_stats_doubles Optional length-3 double telemetry array.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainMetal(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles);
+
+/*!
+ * \brief Full-featured Apple Silicon Metal ensemble trainer matching ``FLC_EnsembleTrainCPUEx3`` and
+ *        ``FLC_EnsembleTrainCUDAEx3``'s exact ABI.
+ *
+ * Trains ``K`` ensemble members natively on ``device_type=metal`` with full support for per-member
+ * overrides, row sampling / imbalance policies, feature masks, multi-group OOF, contiguous training
+ * row ranges, ``shared_feature_sampling``, multiclass objectives, early stopping, and native
+ * wall-clock time limits. Requires a Metal build (``-DUSE_METAL=ON``).
+ *
+ * \param train_data Handle of training Dataset.
+ * \param base_parameters Space-separated base parameter string shared across members.
+ * \param num_members Number of ensemble members ``K >= 1``.
+ * \param member_param_overrides Array of ``K`` per-member parameter override strings (optional).
+ * \param member_row_policies Array of ``K`` row-sampling policy enum codes.
+ * \param member_fold_ids Array of ``K`` fold IDs (``-1`` for non-CV members).
+ * \param member_row_params Array of ``K`` row-policy parameters (subsample fraction or balance ratio).
+ * \param member_row_stochastic Array of ``K`` flags for stochastic ROS rounding.
+ * \param member_seeds Array of ``K`` per-member random seeds.
+ * \param member_max_iterations Array of ``K`` per-member iteration caps (``<= 0`` uses ``num_iterations``).
+ * \param member_feature_masks Optional ``K * num_total_features`` uint8 allowed-feature mask.
+ * \param member_oof_groups Optional length-``K`` OOF group index array.
+ * \param num_oof_groups Number of OOF groups ``G >= 1``.
+ * \param member_apply_base_row_mult Optional length-``K`` flags gating ``base_row_mult`` per member.
+ * \param member_early_stopping_rounds Optional length-``K`` per-member early-stopping overrides.
+ * \param member_valid_metric_kinds Optional length-``K`` per-member validation metric kind overrides.
+ * \param member_train_starts Optional length-``K`` inclusive training row starts (``< 0`` disables).
+ * \param member_train_ends Optional length-``K`` exclusive training row ends (``< 0`` disables).
+ * \param fold_ids Optional length-``num_data`` uint8 fold assignments (``255`` = unvalidated burn-in/gap).
+ * \param base_row_mult Optional length-``num_data`` uint8 base row multiplicities.
+ * \param base_row_mult_exempt_fold Optional length-``num_data`` uint8 fold exemption mask.
+ * \param shared_feature_sampling Non-zero to draw one shared feature subset per tree across members.
+ * \param num_iterations Maximum boosting iterations.
+ * \param early_stopping_rounds Early-stopping patience (``<= 0`` disables).
+ * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
+ * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
+ * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
+ * \param time_limit_sec Wall-clock budget in seconds (``<= 0`` disables).
+ * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
+ * \param out_best_iterations Optional length-``K`` output best iteration per member.
+ * \param out_global_best_iteration Optional output global best iteration.
+ * \param out_completed_iterations Optional output completed iteration count.
+ * \param out_valid_metrics Optional ``num_iterations * K`` row-major validation metric output.
+ * \param out_oof_preds Optional OOF prediction buffer of size ``num_oof_groups * num_data * num_class``.
+ * \param out_oof_preds_cap Capacity (in doubles) of ``out_oof_preds`` (``< 0`` disables check).
+ * \param out_member_train_priors Optional length-``K`` training positive prior output.
+ * \param out_stats_ints Optional length-7 integer telemetry array.
+ * \param out_stats_doubles Optional length-3 double telemetry array.
+ * \param out_time_limit_reached Optional output flag set to 1 if ``time_limit_sec`` stopped training.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainMetalEx3(
+    DatasetHandle train_data,
+    const char* base_parameters,
+    int num_members,
+    const char* const* member_param_overrides,
+    const int* member_row_policies,
+    const int* member_fold_ids,
+    const double* member_row_params,
+    const int* member_row_stochastic,
+    const uint32_t* member_seeds,
+    const int* member_max_iterations,
+    const uint8_t* member_feature_masks,
+    const int* member_oof_groups,
+    int num_oof_groups,
+    const uint8_t* member_apply_base_row_mult,
+    const int* member_early_stopping_rounds,
+    const int* member_valid_metric_kinds,
+    const int32_t* member_train_starts,
+    const int32_t* member_train_ends,
+    const uint8_t* fold_ids,
+    const uint8_t* base_row_mult,
+    const uint8_t* base_row_mult_exempt_fold,
+    int shared_feature_sampling,
+    int num_iterations,
+    int early_stopping_rounds,
+    int early_stopping_mode,
+    int return_oof,
+    int oof_raw_score,
+    int valid_metric_kind,
+    double time_limit_sec,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_global_best_iteration,
+    int* out_completed_iterations,
+    double* out_valid_metrics,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    double* out_member_train_priors,
+    int* out_stats_ints,
+    double* out_stats_doubles,
+    int* out_time_limit_reached);
+
+/*!
  * \brief Merge K single-output boosters (GBDT, DART, RF/ERT) into one booster with optional
  *        intercept folding and automatic zero-weight member pruning.
  *
@@ -3141,6 +3299,45 @@ FALCATA_C_EXPORT int FLC_BoostersPredictForMatCUDA(int num_jobs,
                                                      int64_t* out_len);
 
 /*!
+ * \brief Predict dense host matrices for multiple boosters on Apple Silicon Metal in a single call.
+ *
+ * Each job ``i`` in ``[0, num_jobs)`` predicts ``data[i]`` with ``handles[i]`` using
+ * ``start_iteration[i]`` and ``num_iteration[i]``, writing ``double`` scores into ``out_result[i]``
+ * and element count into ``out_len[i]``. All distinct booster handles are shared-locked once in
+ * deterministic pointer order before execution. Requires a Metal build (``-DUSE_METAL=ON``).
+ *
+ * \param num_jobs Number of prediction jobs (>= 0)
+ * \param handles Array of ``num_jobs`` Booster handles
+ * \param data Array of ``num_jobs`` dense host matrix pointers
+ * \param data_type Shared element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Array of ``num_jobs`` row counts (>= 0)
+ * \param ncol Array of ``num_jobs`` column counts (>= 0)
+ * \param is_row_major Array of ``num_jobs`` layout flags (1 = C-contiguous row-major, 0 = col-major)
+ * \param predict_type ``C_API_PREDICT_NORMAL`` or ``C_API_PREDICT_RAW_SCORE``
+ * \param start_iteration Array of ``num_jobs`` start iterations
+ * \param num_iteration Array of ``num_jobs`` iteration counts (<= 0 means all)
+ * \param parameter Shared optional prediction parameter string (nullable)
+ * \param deterministic Non-zero for bit-exact CPU parity in tree order
+ * \param[out] out_result Array of ``num_jobs`` pre-allocated ``double`` output buffers
+ * \param[out] out_len Array of ``num_jobs`` output element counts written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoostersPredictForMatMetal(int num_jobs,
+                                                    const BoosterHandle* handles,
+                                                    const void* const* data,
+                                                    int data_type,
+                                                    const int32_t* nrow,
+                                                    const int32_t* ncol,
+                                                    const int* is_row_major,
+                                                    int predict_type,
+                                                    const int* start_iteration,
+                                                    const int* num_iteration,
+                                                    const char* parameter,
+                                                    int deterministic,
+                                                    double* const* out_result,
+                                                    int64_t* out_len);
+
+/*!
  * \brief Aggregate a ``(nrow, num_members)`` float64 raw-margin matrix natively on CPU or CUDA.
  *
  * Supports ``agg_mode``:
@@ -3285,6 +3482,55 @@ FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggCUDAEx(BoosterHandle handle,
                                                          int out_on_device,
                                                          double* out_result,
                                                          int64_t* out_len);
+
+/*!
+ * \brief Predict with a strided ensemble Booster on Apple Silicon Metal and fuse aggregation natively.
+ *
+ * Runs ``PredictMetal`` for the strided ``K``-class booster (chunked for non-rank modes on large
+ * matrices to bound scratch memory) and executes ``EnsembleAggregatePredictions`` directly on the
+ * unified-memory raw margins, writing the reduced ``(nrow,)`` result (or ``(nrow, K)`` for
+ * ``agg_mode == 3``) into ``out_result``. Requires a Metal build (``-DUSE_METAL=ON``).
+ *
+ * \param handle Handle of strided ``K``-class ensemble Booster
+ * \param data Pointer to dense 2-D host matrix
+ * \param data_type Element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (>= 0, <= INT32_MAX)
+ * \param ncol Number of columns (>= 0)
+ * \param is_row_major 1 for C-contiguous row-major, 0 for col-major
+ * \param start_iteration Start iteration
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param parameter Optional prediction parameter string (nullable)
+ * \param deterministic Non-zero for bit-exact CPU parity in tree order
+ * \param agg_mode 0=margin_mean, 1=prob_mean, 2=rank_mean, 3=members
+ * \param is_binary 1 for binary/focal ensemble, 0 otherwise
+ * \param raw_score 1 for raw margins, 0 for transformed probabilities
+ * \param weights Optional length-``K`` member weights (NULL uses uniform ``1/K``)
+ * \param prior_deltas Optional length-``K`` prior odds margin shifts (NULL uses ``0.0``)
+ * \param sigmoids Optional length-``K`` per-member sigmoids (NULL uses ``1.0``)
+ * \param member_scales Optional length-``K`` per-member raw-margin scales (NULL uses ``1.0``)
+ * \param[out] out_result Pre-allocated output buffer of ``double``
+ * \param[out] out_len Optional output receiving number of ``double`` elements written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
+                                                        const void* data,
+                                                        int data_type,
+                                                        int64_t nrow,
+                                                        int32_t ncol,
+                                                        int is_row_major,
+                                                        int start_iteration,
+                                                        int num_iteration,
+                                                        const char* parameter,
+                                                        int deterministic,
+                                                        int agg_mode,
+                                                        int is_binary,
+                                                        int raw_score,
+                                                        const double* weights,
+                                                        const double* prior_deltas,
+                                                        const double* sigmoids,
+                                                        const double* member_scales,
+                                                        double* out_result,
+                                                        int64_t* out_len);
 
 /*!
  * \brief Summarise binary labels for imbalance-aware ensembling.
@@ -4182,7 +4428,7 @@ FALCATA_C_EXPORT int FLC_EvaluateAutoCudaCost(int64_t nrow,
                                               double* out_diagnostics);
 
 /*!
- * \brief Predict a dense host matrix with native C-ABI device routing (auto, CPU, or CUDA) in one call.
+ * \brief Predict a dense host matrix with native C-ABI device routing (auto, CPU, CUDA, or Metal) in one call.
  *
  * \param handle Handle of booster
  * \param data Pointer to dense 2-D float32 or float64 host matrix
@@ -4194,12 +4440,14 @@ FALCATA_C_EXPORT int FLC_EvaluateAutoCudaCost(int64_t nrow,
  * \param start_iteration Start iteration
  * \param num_iteration Number of iterations (<= 0 means all)
  * \param parameter Optional prediction parameter string
- * \param device_mode 0 = auto (cost-model routed; CUDA only for non-contrib when faster and fits),
- *                    1 = force CPU, 2 = force CUDA
- * \param deterministic Non-zero for bit-exact CPU parity on CUDA
- * \param cost_overrides Optional 10-double cost override array (NULL uses canonical defaults)
+ * \param device_mode 0 = auto (cost-model routed: CUDA if chosen, else Metal if
+ *                        ``FLC_BoosterChoosePredictDeviceMetal`` chooses it for row-major non-early-stop
+ *                        inputs, else CPU),
+ *                    1 = force CPU, 2 = force CUDA, 3 = force Metal
+ * \param deterministic Non-zero for bit-exact CPU parity on CUDA or Metal
+ * \param cost_overrides Optional 10-double cost override array for CUDA routing (NULL uses canonical defaults)
  * \param[out] out_used_cuda Optional output receiving 1 if CUDA executed, else 0
- * \param[out] out_diagnostics Optional 6-double diagnostic array populated when ``device_mode == 0``
+ * \param[out] out_diagnostics Optional 6-double CUDA-router diagnostic array populated when ``device_mode == 0``
  *                             (filled with ``[NaN, NaN, NaN, NaN, NaN, -1]`` when ``device_mode != 0``)
  * \param[out] out_len Required non-null output receiving number of output elements written
  * \param[out] out_result Pre-allocated output buffer of ``double`` (required non-null when ``nrow > 0``)
