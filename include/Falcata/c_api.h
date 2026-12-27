@@ -9219,6 +9219,206 @@ FALCATA_C_EXPORT int FLC_EnsemblePruneIncompleteFamilies(
     int* out_num_kept,
     double* out_oof_compacted);
 
+/*! \brief Per-spec input flag bits for ``FLC_EnsembleClassifySpecs``. */
+#define C_API_ENSEMBLE_SPEC_IN_OBLIQUE              (1u << 0)  /*!< Spec uses ObliquePool projections */
+#define C_API_ENSEMBLE_SPEC_IN_HAS_ROWS             (1u << 1)  /*!< Spec uses custom row resampling policy */
+#define C_API_ENSEMBLE_SPEC_IN_TOMEK                (1u << 2)  /*!< Spec uses Tomek-link cleaning */
+#define C_API_ENSEMBLE_SPEC_IN_SPARSE_PRUNED        (1u << 3)  /*!< Spec uses sparse feature pruning */
+#define C_API_ENSEMBLE_SPEC_IN_MASK_INTERACTIONS    (1u << 4)  /*!< Spec masks FeaturePool pairwise interactions */
+#define C_API_ENSEMBLE_SPEC_IN_HAS_TARGET_TRANSFORM (1u << 5)  /*!< Spec sets a target_transform */
+#define C_API_ENSEMBLE_SPEC_IN_LOG1P                (1u << 6)  /*!< Spec uses target_transform="log1p" */
+
+/*! \brief Per-spec output classification flag bits for ``FLC_EnsembleClassifySpecs``. */
+#define C_API_ENSEMBLE_SPEC_OUT_IS_LINEAR             (1u << 0)   /*!< Effective linear_tree=true */
+#define C_API_ENSEMBLE_SPEC_OUT_IS_SPARSE_OBLIQUE     (1u << 1)   /*!< Effective split_axis in sparse_oblique aliases */
+#define C_API_ENSEMBLE_SPEC_OUT_HAS_ALT_REG_OBJ       (1u << 2)   /*!< Regression spec overrides objective away from base */
+#define C_API_ENSEMBLE_SPEC_OUT_LINEAR_SPLIT_GAIN     (1u << 3)   /*!< Spec sets linear_split_gain=true (GBDT-PL) */
+#define C_API_ENSEMBLE_SPEC_OUT_IS_OBLIVIOUS          (1u << 4)   /*!< Spec sets tree_growth=oblivious */
+#define C_API_ENSEMBLE_SPEC_OUT_HAS_RF_BREIMAN_LEAVES (1u << 5)   /*!< Spec sets rf_breiman_leaves=true */
+#define C_API_ENSEMBLE_SPEC_OUT_FILTER_GBDT_PL        (1u << 6)   /*!< Drop GBDT-PL spec due to base_params incompatibility */
+#define C_API_ENSEMBLE_SPEC_OUT_FILTER_OBLIVIOUS      (1u << 7)   /*!< Drop oblivious spec due to base_params incompatibility */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_LOG1P           (1u << 8)   /*!< Assigned to log1p regression training group */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_LINEAR          (1u << 9)   /*!< Assigned to linear-tree training group */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_SPARSE_OBLIQUE  (1u << 10)  /*!< Assigned to sparse-oblique training group */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_ALT_OBJ         (1u << 11)  /*!< Assigned to alt-objective regression training group */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_NON_LINEAR      (1u << 12)  /*!< Assigned to standard non-linear training group */
+#define C_API_ENSEMBLE_SPEC_OUT_SIGMOID_MISMATCH      (1u << 13)  /*!< Spec sigmoid differs from base_params sigmoid */
+#define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_REG_SQRT (1u << 14) /*!< Spec or base enables reg_sqrt with log1p */
+#define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_OBJ     (1u << 15)  /*!< Spec sets non-L2 regression objective with log1p */
+
+/*! \brief Base-params compatibility flag bits returned in ``*out_compat_flags`` of ``FLC_EnsembleClassifySpecs``. */
+#define C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL        (1u << 0)  /*!< base_params disallow linear_split_gain=true */
+#define C_API_ENSEMBLE_COMPAT_DISALLOW_SPARSE_OBLIQUE (1u << 1)  /*!< base_params disallow split_axis=sparse_oblique */
+#define C_API_ENSEMBLE_COMPAT_DISALLOW_OBLIVIOUS      (1u << 2)  /*!< base_params disallow tree_growth=oblivious */
+#define C_API_ENSEMBLE_COMPAT_HAS_MONOTONE_CONSTRAINTS (1u << 3) /*!< base_params set monotone_constraints */
+#define C_API_ENSEMBLE_COMPAT_HAS_FIXED_WIDTH_PARAMS  (1u << 4)  /*!< base_params set column-indexed constraints */
+
+/*! \brief Canonical boosting kind enum values returned in ``out_boosting_kinds`` of ``FLC_EnsembleClassifySpecs``. */
+#define C_API_ENSEMBLE_BOOSTING_GBDT  0  /*!< gbdt / gbrt */
+#define C_API_ENSEMBLE_BOOSTING_DART  1  /*!< dart */
+#define C_API_ENSEMBLE_BOOSTING_RF    2  /*!< rf / random_forest */
+#define C_API_ENSEMBLE_BOOSTING_GOSS  3  /*!< goss */
+#define C_API_ENSEMBLE_BOOSTING_OTHER 4  /*!< unrecognized / custom boosting string */
+
+/*! \brief Per-spec mask flag bits for ``FLC_EnsembleBuildSpecFeatureMasks``. */
+#define C_API_ENSEMBLE_MASK_IS_OBLIQUE        (1u << 0)  /*!< Spec uses ObliquePool projections */
+#define C_API_ENSEMBLE_MASK_IS_SPARSE_PRUNED  (1u << 1)  /*!< Overlay sparse_mask onto raw columns */
+#define C_API_ENSEMBLE_MASK_IS_NO_INTERACTION (1u << 2)  /*!< Mask FeaturePool pairwise interactions if >=1 col remains */
+#define C_API_ENSEMBLE_MASK_IS_SPARSE_OBLIQUE (1u << 3)  /*!< Mask oblique projections and pairwise interactions */
+#define C_API_ENSEMBLE_MASK_IS_LINEAR         (1u << 4)  /*!< Mask oblique, interactions, and GroupBy stride-5 ratio col */
+#define C_API_ENSEMBLE_MASK_IS_LOG1P          (1u << 5)  /*!< Log1p target-transformed spec marker */
+#define C_API_ENSEMBLE_MASK_INCLUDE_CTR       (1u << 6)  /*!< Include CatCTR columns [n_raw, n_after_ctr) */
+#define C_API_ENSEMBLE_MASK_INCLUDE_FP        (1u << 7)  /*!< Include FeaturePool columns [n_after_ctr, n_after_fp) */
+#define C_API_ENSEMBLE_MASK_INCLUDE_NA        (1u << 8)  /*!< Include NA-summary columns [n_after_oblique, n_total_cols) */
+
+/*!
+ * \brief Compute DiverseEnsemble auto-gating decisions, thresholds, and compatibility flags in C++.
+ *
+ * Parses ``request_json`` (a JSON object; unknown fields and non-integral integer fields are
+ * rejected) together with ``base_params_str`` (whitespace-separated ``key=value`` pairs parsed
+ * with Falcata ``Config`` alias/duplicate precedence, or a JSON object / ``[[k, v], ...]`` pair
+ * array canonicalized via ``Config::alias_table()``) and writes a JSON object describing all
+ * resolved gating booleans, thresholds, densities, and compatibility checks into ``out_str``.
+ *
+ * Request JSON fields (all optional with defaults):
+ * ``task`` ("binary"|"regression"|"multiclass"), ``preset``, ``default_device_type``, ``n_rows``,
+ * ``n_raw_features``, ``num_class``, ``nfold``, ``min_class_count``, ``minority_rate`` (<0 unset),
+ * ``imbalance_threshold``, ``na_rate``, ``n_orig_num``, ``n_cat``, ``n_promoted_bin``,
+ * ``ctr_cat_cards`` (int array), ``n_fp_num`` (<0 defaults to ``n_orig_num``), ``n_fp_cont_num``,
+ * boolean flags (``is_sparse``, ``has_inf``, ``has_custom_specs``, ``has_compression``,
+ * ``small_n_scaling``, ``include_oblique``, ``reg_rec_huber``, ``reg_rec_log1p``), ``reg_y_min``,
+ * tri-state flags ``-1=auto / 0=false / 1=true`` (``imbalance``, ``skewed_target``,
+ * ``include_linear_trees``, ``include_sparse_oblique``, ``cat_ctr``, ``cat_ctr_rsfc``,
+ * ``cat_ctr_nested``, ``feature_interactions``, ``groupby_aggs``, ``freq_encoding``,
+ * ``row_stats``, ``sparse_svd``, ``missing_summary``, ``sparse_pruning``, ``rff_kernel``,
+ * ``neural_tabular``), ``sparse_svd_rank``, ``cat_high_card_threshold``,
+ * ``sparse_missing_threshold``, ``sparse_gain_threshold``, ``rff_n_features``,
+ * ``oblique_densities`` (number array), ``oblique_n_num_cols`` (<0 defaults to ``n_orig_num``).
+ *
+ * Response JSON fields:
+ * ``imbalance_applied``, ``effective_tail_bin_fraction`` (-1 when unchanged),
+ * ``effective_device_type``, ``is_cuda_dev``, ``has_fixed_width_params``, ``base_linear_tree``,
+ * ``base_has_missing_value_policy``, ``base_has_min_sum_hessian_in_leaf``,
+ * ``base_has_max_cat_bins``, ``base_has_max_bin``, ``base_has_tail_bin_fraction``,
+ * ``base_split_axis_is_sparse_oblique``, ``use_small_n``, ``reg_l2_ok``, ``lin_compat_ok``,
+ * ``disallow_gbdt_pl``, ``disallow_sparse_oblique``, ``disallow_oblivious``,
+ * ``strip_rf_breiman_leaves``, ``rff_obj_ok``, ``rff_error_code`` (0=ok, 1=bad_obj, 2=sparse,
+ * 3=width>4096), ``neural_error_code`` (0=ok, 1=bad_obj, 2=sparse_or_no_features),
+ * ``skew_error_code`` (0=ok, 1=non_l2_or_reg_sqrt), ``apply_skewed_regression``, ``want_huber``,
+ * ``want_log1p``, ``apply_linear_trees``, ``sparse_oblique_error_code`` (0=ok, 1=has_cats,
+ * 2=is_sparse, 3=has_inf, 4=disallow_base_params), ``apply_sparse_oblique``,
+ * ``cat_ctr_error_code`` (0=ok, 1=num_class>64), ``should_apply_cat_ctr``, ``apply_cat_ctr``,
+ * ``apply_cat_ctr_rsfc``, ``eff_max_rsfc``, ``eff_rsfc_min_gain``,
+ * ``effective_cat_high_card_threshold``, ``fp_error_code`` (0=ok, 1=num_class>1024),
+ * ``apply_feature_pool``, ``use_fi``, ``use_gb``, ``use_freq``, ``use_row_stats``,
+ * ``use_sparse_svd``, ``eff_max_inter``, ``eff_max_gb``, ``eff_low_card_gb``, ``eff_max_freq``,
+ * ``eff_min_freq_card``, ``eff_row_stats``, ``eff_svd_rank``, ``eff_min_inter_gain``,
+ * ``apply_oblique``, ``oblique_uses_orig_num``, ``expect_nested_ctr_ob_policy``,
+ * ``oblique_densities``, ``apply_na_summary``, ``na_summary_blocks``,
+ * ``effective_sparse_gain_threshold``.
+ *
+ * Follows the standard two-pass buffer sizing pattern: ``*out_len`` always receives the required
+ * byte length including the NUL terminator, and ``out_str`` is populated when
+ * ``*out_len <= buffer_len`` and ``out_str != nullptr``.
+ *
+ * \param request_json    Non-null UTF-8 JSON object specifying dataset profile and user gating flags
+ * \param base_params_str Optional ``base_params`` string (``key=value`` or JSON; may be nullptr)
+ * \param buffer_len      Capacity of ``out_str`` in bytes (>= 0)
+ * \param[out] out_len    Required byte length including trailing NUL terminator
+ * \param[out] out_str    Optional output buffer receiving the resolved plan JSON
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsemblePlanAutoGating(
+    const char* request_json,
+    const char* base_params_str,
+    int64_t buffer_len,
+    int64_t* out_len,
+    char* out_str);
+
+/*!
+ * \brief Classify candidate DiverseEnsemble specs against ``base_params`` and ``task`` in C++.
+ *
+ * Canonicalizes ``base_params_str`` and every ``spec_params_strs[i]`` up front (atomic on parse
+ * failure: no output buffer is modified if any input fails to parse) using Falcata's
+ * ``Config::alias_table()``, and populates:
+ * - ``out_archetype_ids[i]``: structural archetype ID (0..11, or ``explicit_archetypes[i]`` when >= 0),
+ * - ``out_boosting_kinds[i]``: one of ``C_API_ENSEMBLE_BOOSTING_*`` (0..4),
+ * - ``out_spec_flags[i]``: bitwise OR of ``C_API_ENSEMBLE_SPEC_OUT_*``, and
+ * - ``*out_compat_flags``: bitwise OR of ``C_API_ENSEMBLE_COMPAT_*``.
+ *
+ * \param task                Task name: ``"binary"``, ``"regression"``, or ``"multiclass"``
+ * \param default_device_type Optional fallback device type (e.g. ``"cpu"`` or ``"cuda"``; nullptr -> ``"cpu"``)
+ * \param base_params_str     Optional ``base_params`` string (``key=value`` or JSON; may be nullptr)
+ * \param num_specs           Number of candidate specs (>= 0; 0 still populates ``out_compat_flags``)
+ * \param spec_names          Optional array of ``num_specs`` spec name strings (may be nullptr)
+ * \param spec_params_strs    Optional array of ``num_specs`` per-spec param strings (may be nullptr)
+ * \param explicit_archetypes Optional array of ``num_specs`` explicit archetype IDs (< 0 resolves automatically)
+ * \param spec_input_flags    Optional array of ``num_specs`` input bitmasks (``C_API_ENSEMBLE_SPEC_IN_*``)
+ * \param[out] out_archetype_ids  Optional length-``num_specs`` array of resolved archetype IDs
+ * \param[out] out_boosting_kinds Optional length-``num_specs`` array of ``C_API_ENSEMBLE_BOOSTING_*``
+ * \param[out] out_spec_flags     Optional length-``num_specs`` array of ``C_API_ENSEMBLE_SPEC_OUT_*`` bitmasks
+ * \param[out] out_compat_flags   Optional pointer receiving ``C_API_ENSEMBLE_COMPAT_*`` bitmask
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleClassifySpecs(
+    const char* task,
+    const char* default_device_type,
+    const char* base_params_str,
+    int num_specs,
+    const char* const* spec_names,
+    const char* const* spec_params_strs,
+    const int32_t* explicit_archetypes,
+    const uint32_t* spec_input_flags,
+    int32_t* out_archetype_ids,
+    int32_t* out_boosting_kinds,
+    uint32_t* out_spec_flags,
+    uint32_t* out_compat_flags);
+
+/*!
+ * \brief Build the unified ``[num_specs x n_total_cols]`` per-spec ``int8_t`` feature mask matrix in C++.
+ *
+ * Given the monotonic unified feature column boundaries
+ * ``0 <= n_raw <= n_after_ctr <= n_after_fp_inter <= n_after_fp <= n_after_oblique <= n_total_cols``,
+ * optional raw-column ``sparse_mask``, ``oblique_uses_orig_num``, optional FeaturePool GroupBy
+ * layout (``fp_num_groupby``, ``fp_groupby_stride``), and per-spec ``C_API_ENSEMBLE_MASK_*``
+ * bitmask ``spec_mask_flags``, populates row-major ``out_masks`` with 0/1 feature visibility flags
+ * for every spec in a single call. When ``C_API_ENSEMBLE_MASK_IS_NO_INTERACTION`` is set, pairwise
+ * interaction columns are zeroed only if at least one other column remains active.
+ *
+ * \param n_raw                 Number of raw input columns
+ * \param n_after_ctr           End column index after CatCTR columns
+ * \param n_after_fp_inter      End column index after FeaturePool pairwise interactions
+ * \param n_after_fp            End column index after all FeaturePool columns
+ * \param n_after_oblique       End column index after ObliquePool projections
+ * \param n_total_cols          Total column count including trailing NA-summary columns
+ * \param sparse_mask           Optional byte mask of length ``sparse_mask_len`` (0 hides column)
+ * \param sparse_mask_len       Length of ``sparse_mask`` in ``[0, n_total_cols]`` (0 if unused)
+ * \param oblique_uses_orig_num Non-zero if ObliquePool projects original numeric features (hides CTR from oblique specs)
+ * \param fp_num_groupby        Number of FeaturePool GroupBy feature groups (>= 0)
+ * \param fp_groupby_stride     Columns per FeaturePool GroupBy group (when 5, linear specs mask relative-ratio col +4)
+ * \param num_specs             Number of specs (>= 0)
+ * \param spec_mask_flags       Length-``num_specs`` array of ``C_API_ENSEMBLE_MASK_*`` bitmasks
+ * \param[out] out_masks        Pre-allocated row-major ``num_specs * n_total_cols`` ``int8_t`` mask matrix
+ * \param[out] out_any_masked   Optional pointer set to 1 if any entry in ``out_masks`` is 0, else 0
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleBuildSpecFeatureMasks(
+    int n_raw,
+    int n_after_ctr,
+    int n_after_fp_inter,
+    int n_after_fp,
+    int n_after_oblique,
+    int n_total_cols,
+    const int8_t* sparse_mask,
+    int sparse_mask_len,
+    int oblique_uses_orig_num,
+    int fp_num_groupby,
+    int fp_groupby_stride,
+    int num_specs,
+    const uint32_t* spec_mask_flags,
+    int8_t* out_masks,
+    int* out_any_masked);
+
 typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftForest. */
 
 /*!
