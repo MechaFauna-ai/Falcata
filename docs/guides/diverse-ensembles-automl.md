@@ -381,43 +381,39 @@ Because `to_booster()` embeds `CatCTRPool`, `FeaturePool`, and `ObliquePool` nat
 
 ### TabArena-Lite (All 51 Datasets, Split `r0f0`, 0% Imputed, `time_limit=1800` s)
 
-| System | Elo | Median Train (s/1K) | Median Predict (s/1K) |
-| --- | ---: | ---: | ---: |
-| **Falcata `DiverseEnsemble(preset="max")`** | **1458** (+53/-43) | **50.50** | **0.107** |
-| RealMLP (tuned) | 1425 | 2,791.97 | 0.373 |
-| TabM-A (tuned) | 1408 | 6,015.85 | 0.176 |
-| **Falcata `DiverseEnsemble(preset="standard")`** *(pure-tree)* | **1403** (+54/-50) | **13.89** | **0.035** |
-| TabM (tuned + ensembled) | 1398 | 2,462.02 | 1.988 |
-| CatBoost (tuned) | 1391 | 1,347.32 | 0.037 |
-| LightGBM (tuned + ensembled) | 1383 | 416.63 | 2.236 |
-| CatBoost (tuned + ensembled) | 1382 | 1,347.32 | 0.364 |
-| **Falcata `DiverseEnsemble(preset="fast")`** *(pure-tree)* | **1367** (+53/-53) | **4.70** | **0.019** |
-| TabM (tuned) | 1365 | 2,462.02 | 0.231 |
-| XGBoost (tuned + ensembled) | 1344 | 700.96 | 1.438 |
-| CatBoost (default) | 1336 | 5.81 | 0.025 |
+| System | Rank of 134 | Elo | Median Train (s/1K) | Median Predict (s/1K) |
+|---|---:|---:|---:|---:|
+| CAUSILO-1.5 (default), highest | 1 | 2138 | 1.10 | 0.274 |
+| AutoGluon 1.6 (extreme, 4h) | 26 | 1744 | 12.35 | 0.647 |
+| LightGBM-Prep-FTE200 | 38 | 1543 | 1,606.92 | 9.196 |
+| AutoGluon 1.4 (best, 4h) | 40 | 1520 | 1,754.94 | 1.766 |
+| RealMLP (tuned + ensembled) | 44 | 1487 | 2,791.97 | 13.886 |
+| TabM-A (tuned + ensembled) | 45 | 1478 | 6,015.85 | 2.814 |
+| **Falcata (`preset="max"`)** | **46** | **1458** | **50.50** | **0.107** |
+| RealMLP (tuned) | 48 | 1425 | 2,791.97 | 0.373 |
+| TabM-A (tuned) | 52 | 1408 | 6,015.85 | 0.176 |
+| **Falcata (`preset="standard"`, pure-tree)** | **53** | **1403** | **13.89** | **0.035** |
+| TabM (tuned + ensembled) | 54 | 1398 | 2,462.02 | 1.988 |
+| CatBoost (tuned) | 56 | 1391 | 1,347.32 | 0.037 |
+| LightGBM (tuned + ensembled) | 58 | 1383 | 416.63 | 2.236 |
+| CatBoost (tuned + ensembled) | 60 | 1382 | 1,347.32 | 0.364 |
+| **Falcata (`preset="fast"`, pure-tree)** | **62** | **1367** | **4.70** | **0.019** |
+| XGBoost (tuned + ensembled) | 67 | 1344 | 700.96 | 1.438 |
 
-Head-to-head across all 51 datasets, `preset="max"` beats `CatBoost (tuned + ensembled)` on **72.5%** (37/51), `XGBoost (tuned + ensembled)` on **76.5%** (39/51), `LightGBM (tuned + ensembled)` on **66.7%** (34/51), `TabM (tuned + ensembled)` on **52.9%** (27/51), and `TabM (default)` on **80.4%** (41/51, including 13/13 regression). Pure-tree `preset="standard"` breaks **1400 Elo** and beats `CatBoost (tuned + ensembled)` on **58.8%** (30/51).
+Read these as development results:
 
-### Imbalanced datasets: ensemble vs. a single model
+- **Falcata is not the leader.** 45 of the 133 published methods rank above `preset="max"`, including every AutoGluon
+  entry. The table shows selected methods.
+- **The presets were tuned on these same 51 datasets**, with one split each. The other methods' results are the published ones.
+- Each Falcata preset was ranked separately against the published methods. The times come from different machines, so
+  compare them only roughly.
 
-PR-AUC on ten imbalanced datasets (`selector="pr_auc_blend"`, `time_limit=240` s, one split each):
+On single datasets, `preset="max"` scores higher than XGBoost (tuned + ensembled) on 39 of 51, CatBoost (tuned +
+ensembled) on 37 and LightGBM (tuned + ensembled) on 34. It is level with TabM (tuned + ensembled, 27 of 51), and
+`preset="standard"` is level with CatBoost (tuned + ensembled, 30 of 51).
 
-| Dataset | Single 5-fold GBDT | `preset="fast"` | `preset="standard"` |
-| --- | ---: | ---: | ---: |
-| mammography | 0.8341 | 0.8187 | 0.8301 |
-| bank-marketing | 0.6347 | 0.6524 | 0.6523 |
-| amazon-employee | 0.5648 | 0.5661 | 0.5674 |
-| kddcup09-appetency | 0.1439 | 0.1586 | 0.1571 |
-| APSFailure | 0.9237 | 0.9320 | 0.9335 |
-| kick | 0.4991 | 0.5211 | 0.5218 |
-| fraud | 0.8769 | 0.8815 | 0.8823 |
-| home-credit | 0.2557 | 0.2563 | 0.2555 |
-| porto-seguro | 0.0678 | 0.0683 | 0.0685 |
-| baf | 0.1596 | 0.1642 | 0.1655 |
+### Imbalanced datasets
 
-`standard` is higher than the single model on 8 of 10 datasets (median gain 1.0%) and `fast` on 9 of 10. Falcata's presets
-were tuned on these datasets, so treat this as a development result.
-
-An earlier version of this page compared these scores with AutoGluon and FLAML. That comparison was withdrawn: Falcata had
-optimised PR-AUC while the other systems had optimised log loss. It is being rerun under the
-[comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).
+There is no published result for imbalanced datasets at the moment. An earlier version claimed a win over AutoGluon and
+FLAML, but Falcata had optimised PR-AUC while they had optimised log loss, so it was withdrawn. The comparison is being
+rerun under the [comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).
