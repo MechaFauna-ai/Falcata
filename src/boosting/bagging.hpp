@@ -111,7 +111,7 @@ class BaggingSampleStrategy : public SampleStrategy {
           need_re_bagging_ = false;
           row_mult_using_effective_buf_ = false;
           #ifdef USE_CUDA
-          if (config_->device_type == std::string("cuda")) {
+          if (config_->device_type == std::string("cuda") && tree_learner != nullptr) {
             if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
               cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
             }
@@ -136,7 +136,9 @@ class BaggingSampleStrategy : public SampleStrategy {
           }
           bag_data_cnt_ = CompactRowMultCPU(host_row_mult_.data(), num_data_,
                                             bag_data_indices_.data(), &effective_first_active_);
-          tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+          if (tree_learner != nullptr) {
+            tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+          }
         }
         return;
       }
@@ -182,6 +184,31 @@ class BaggingSampleStrategy : public SampleStrategy {
             tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
             return;
           }
+        } else if (config_->device_type == std::string("cuda") && tree_learner == nullptr && !balanced_bagging_) {
+          // Host-partitioned multi-GPU caller (tree_learner == nullptr): use the exact same
+          // Philox draw as RowMultBagBlockCountKernel so single-GPU and multi-GPU match bit-for-bit.
+          if (bag_data_indices_.size() < static_cast<size_t>(num_data_)) {
+            bag_data_indices_.resize(static_cast<size_t>(num_data_));
+          }
+          host_effective_row_mult_.assign(static_cast<size_t>(num_data_), 0u);
+          const float frac = static_cast<float>(config_->bagging_fraction);
+          const uint32_t seed = static_cast<uint32_t>(config_->bagging_seed);
+          const uint32_t iter_u32 = static_cast<uint32_t>(iter);
+          #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+          for (data_size_t i = 0; i < num_data_; ++i) {
+            const uint8_t bm = host_row_mult_[static_cast<size_t>(i)];
+            if (bm > 0u) {
+              const RowMultU32x4 r = RowMultPhilox10Host(
+                  {static_cast<uint32_t>(i), iter_u32, 0u, 0u}, seed, 0x9E3779B9u);
+              if (RowMultUniformHost(r.x) < frac) {
+                host_effective_row_mult_[static_cast<size_t>(i)] = bm;
+              }
+            }
+          }
+          bag_data_cnt_ = CompactRowMultCPU(host_effective_row_mult_.data(), num_data_,
+                                            bag_data_indices_.data(), &effective_first_active_);
+          cuda_effective_row_mult_dirty_host_ = false;
+          return;
         }
         #endif  // USE_CUDA
         if (bag_data_indices_.size() < static_cast<size_t>(num_data_)) {
@@ -205,7 +232,7 @@ class BaggingSampleStrategy : public SampleStrategy {
         bag_data_cnt_ = CompactRowMultCPU(host_effective_row_mult_.data(), num_data_,
                                           bag_data_indices_.data(), &effective_first_active_);
         #ifdef USE_CUDA
-        if (config_->device_type == std::string("cuda")) {
+        if (config_->device_type == std::string("cuda") && tree_learner != nullptr) {
           if (cuda_effective_row_mult_.Size() < static_cast<size_t>(num_data_)) {
             cuda_effective_row_mult_.Resize(static_cast<size_t>(num_data_));
           }
@@ -221,7 +248,9 @@ class BaggingSampleStrategy : public SampleStrategy {
           return;
         }
         #endif  // USE_CUDA
-        tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+        if (tree_learner != nullptr) {
+          tree_learner->SetBaggingData(nullptr, bag_data_indices_.data(), bag_data_cnt_);
+        }
       }
       return;
     }
@@ -229,7 +258,9 @@ class BaggingSampleStrategy : public SampleStrategy {
       // a reset turned bagging off: the learner still holds the last bag (its row indices, or the
       // subset dataset), so hand it every row again before it trains
       need_release_bag_ = false;
-      tree_learner->SetBaggingData(nullptr, nullptr, num_data_);
+      if (tree_learner != nullptr) {
+        tree_learner->SetBaggingData(nullptr, nullptr, num_data_);
+      }
       #ifdef USE_CUDA
       // the CUDA learner read the last bag from this buffer until now
       if (bag_data_cnt_ >= num_data_) {

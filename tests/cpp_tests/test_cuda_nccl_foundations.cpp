@@ -4,6 +4,10 @@
  */
 #include <gtest/gtest.h>
 #include <Falcata/cuda/cuda_utils.hu>
+#include <Falcata/config.h>
+#include <Falcata/dataset.h>
+#include <Falcata/dataset_loader.h>
+#include <Falcata/objective_function.h>
 #ifdef USE_NCCL
 #include <Falcata/cuda/cuda_nccl_topology.hpp>
 #include <Falcata/cuda/nccl_shim.hpp>
@@ -12,9 +16,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -23,6 +31,13 @@
 #include <vector>
 
 #include "../../src/boosting/cuda/nccl_row_split.hpp"
+#include "../../src/boosting/dart.hpp"
+#include "../../src/boosting/gbdt.h"
+#include "../../src/boosting/rf.hpp"
+#ifdef USE_NCCL
+#include "../../src/boosting/cuda/nccl_gbdt.hpp"
+#include "../../src/objective/cuda/cuda_nccl_quantile_renew.hpp"
+#endif  // USE_NCCL
 #include "../../src/metric/cuda/cuda_survival_metric.hpp"
 #include "../../src/objective/cuda/cuda_survival_objective.hpp"
 #include "../../src/treelearner/cuda/cuda_gradient_discretizer.hpp"
@@ -1597,62 +1612,35 @@ TEST(CUDANCCLFoundations, ConfigDeterministicMultiGPUAutoQuantGate) {
     cfg.Set(kv);
     return cfg;
   };
-  // Non-depth-limited multi-GPU data-parallel (max_depth=6, num_leaves=31) must NOT auto-promote to fixedpoint.
-  {
-    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                            {"max_depth", "6"}, {"num_leaves", "31"}, {"deterministic", "true"}});
-    EXPECT_FALSE(cfg.use_quantized_grad);
-    EXPECT_EQ(cfg.quant_mode, "none");
-  }
-  // Default leaf-wise multi-GPU (max_depth=-1, num_leaves=31) must NOT auto-promote to fixedpoint.
-  {
-    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                            {"max_depth", "-1"}, {"num_leaves", "31"}, {"deterministic", "true"}});
-    EXPECT_FALSE(cfg.use_quantized_grad);
-    EXPECT_EQ(cfg.quant_mode, "none");
-  }
-  // Depth-limited + feature_fraction_bynode < 1.0 under multi-GPU must NOT auto-promote.
-  {
-    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                            {"max_depth", "6"}, {"num_leaves", "63"}, {"feature_fraction_bynode", "0.7"},
-                            {"deterministic", "true"}});
-    EXPECT_FALSE(cfg.use_quantized_grad);
-    EXPECT_EQ(cfg.quant_mode, "none");
-  }
-  // Depth-limited + CEGB under multi-GPU must NOT auto-promote.
-  {
-    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                            {"max_depth", "6"}, {"num_leaves", "63"}, {"cegb_penalty_split", "1.0"},
-                            {"deterministic", "true"}});
-    EXPECT_FALSE(cfg.use_quantized_grad);
-    EXPECT_EQ(cfg.quant_mode, "none");
-  }
-  // Depth-limited + cuda_plan=auto,hybrid:off under multi-GPU must NOT auto-promote.
-  {
-    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                            {"max_depth", "6"}, {"num_leaves", "63"}, {"cuda_plan", "auto,hybrid:off"},
-                            {"deterministic", "true"}});
-    EXPECT_FALSE(cfg.use_quantized_grad);
-    EXPECT_EQ(cfg.quant_mode, "none");
-  }
-  // Depth-limited multi-GPU (max_depth=6, num_leaves=63) STILL auto-promotes to fixedpoint!
-  {
-    const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                            {"max_depth", "6"}, {"num_leaves", "63"}, {"deterministic", "true"}});
+  // Multi-GPU data-parallel now supports quantized gradients in both hybrid level flow and classic per-split flow,
+  // so deterministic=true auto-promotes to fixedpoint across all tree shapes, bynode, CEGB, and hybrid:off.
+  for (const auto& extra : std::vector<std::unordered_map<std::string, std::string>>{
+           {{"max_depth", "6"}, {"num_leaves", "31"}},
+           {{"max_depth", "-1"}, {"num_leaves", "31"}},
+           {{"max_depth", "6"}, {"num_leaves", "63"}, {"feature_fraction_bynode", "0.7"}},
+           {{"max_depth", "6"}, {"num_leaves", "63"}, {"cegb_penalty_split", "1.0"}},
+           {{"max_depth", "6"}, {"num_leaves", "63"}, {"cegb_penalty_feature_lazy", "0.1,0.2"}},
+           {{"max_depth", "6"}, {"num_leaves", "63"}, {"cuda_plan", "auto,hybrid:off"}},
+           {{"max_depth", "6"}, {"num_leaves", "63"}},
+           {{"max_depth", "-1"}, {"num_leaves", "2"}},
+           {{"max_depth", "1"}},
+       }) {
+    auto kv = extra;
+    kv["device_type"] = "cuda";
+    kv["num_gpu"] = "2";
+    kv["tree_learner"] = "data";
+    kv["deterministic"] = "true";
+    const auto cfg = parse(kv);
     EXPECT_TRUE(cfg.use_quantized_grad);
     EXPECT_EQ(cfg.quant_mode, "fixedpoint");
   }
-  // Quantized stumps (num_leaves=2, any max_depth) STILL auto-promote to fixedpoint!
-  {
-    const auto cfg1 = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                             {"max_depth", "-1"}, {"num_leaves", "2"}, {"deterministic", "true"}});
-    EXPECT_TRUE(cfg1.use_quantized_grad);
-    EXPECT_EQ(cfg1.quant_mode, "fixedpoint");
-    const auto cfg2 = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
-                             {"max_depth", "1"}, {"deterministic", "true"}});
-    EXPECT_TRUE(cfg2.use_quantized_grad);
-    EXPECT_EQ(cfg2.quant_mode, "fixedpoint");
-  }
+  // Core lifted multi-GPU features parse cleanly without throwing.
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"objective", "mape"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"langevin", "true"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"model_shrink_rate", "0.05"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"nesterov", "true"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"trees_per_gradient", "2"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"cegb_penalty_feature_lazy", "0.1,0.2"}}));
   // Explicit quant_mode=none stays authoritative even on depth-limited multi-GPU.
   {
     const auto cfg = parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_learner", "data"},
@@ -1668,11 +1656,566 @@ TEST(CUDANCCLFoundations, ConfigDeterministicMultiGPUAutoQuantGate) {
     EXPECT_TRUE(cfg.use_quantized_grad);
     EXPECT_EQ(cfg.quant_mode, "fixedpoint");
   }
-  // linear_tree=true with num_gpu > 1 is rejected cleanly at config time.
+  // linear_tree=true with num_gpu > 1 is still rejected at config time (until lifted).
   {
     EXPECT_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"linear_tree", "true"}}),
                  std::runtime_error);
   }
 }
+
+TEST(CUDANCCLFoundations, FeatureParallelBroadcastForcedSplit) {
+  constexpr int kRanks = 4;
+  Falcata::FeatureParallelMergeState state(kRanks);
+  std::vector<Falcata::CUDASplitInfo> results(kRanks);
+  std::vector<std::thread> threads;
+  for (int r = 0; r < kRanks; ++r) {
+    threads.emplace_back([&, r]() {
+      Falcata::CUDASplitInfo info;
+      info.is_valid = false;
+      info.leaf_index = 0;
+      info.gain = -1e30;
+      info.inner_feature_index = -1;
+      info.threshold = 0u;
+      info.default_left = true;
+      info.left_sum_gradients = 0.0;
+      info.left_sum_hessians = 0.0;
+      info.left_sum_of_gradients_hessians = 0;
+      info.left_count = 0;
+      info.left_gain = 0.0;
+      info.left_value = 0.0;
+      info.right_sum_gradients = 0.0;
+      info.right_sum_hessians = 0.0;
+      info.right_sum_of_gradients_hessians = 0;
+      info.right_count = 0;
+      info.right_gain = 0.0;
+      info.right_value = 0.0;
+      const bool is_owner = (r == 2);
+      if (is_owner) {
+        info.is_valid = true;
+        info.inner_feature_index = 6;
+        info.threshold = 17u;
+        info.gain = 42.5;
+        info.left_value = -1.25;
+        info.right_value = 2.75;
+        info.left_count = 100;
+        info.right_count = 200;
+      }
+      state.BroadcastForcedSplit(r, /*leaf_index=*/0, is_owner, &info);
+      results[static_cast<size_t>(r)] = info;
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  for (int r = 0; r < kRanks; ++r) {
+    EXPECT_TRUE(results[static_cast<size_t>(r)].is_valid);
+    EXPECT_EQ(results[static_cast<size_t>(r)].inner_feature_index, 6);
+    EXPECT_EQ(results[static_cast<size_t>(r)].threshold, 17u);
+    EXPECT_DOUBLE_EQ(results[static_cast<size_t>(r)].gain, 42.5);
+    EXPECT_DOUBLE_EQ(results[static_cast<size_t>(r)].left_value, -1.25);
+    EXPECT_DOUBLE_EQ(results[static_cast<size_t>(r)].right_value, 2.75);
+  }
+}
+
+#ifdef USE_NCCL
+TEST(CUDANCCLFoundations, SingleRankNCCLRadixQuantileRenewParity) {
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 not available on this host";
+  }
+  Falcata::NCCLTopology topo(0, 1, "", 16);
+  topo.InitNCCL();
+  ncclComm_t comm = topo.nccl_communicator(0);
+  ASSERT_NE(comm, nullptr);
+
+  // 5 leaves:
+  //   leaf 0: empty (0 rows) -> unchanged or 0 if zero_if_empty
+  //   leaf 1: 1 row
+  //   leaf 2: 7 mixed negative/zero/positive residuals
+  //   leaf 3: 6 rows with duplicates + zero-weight extreme outlier
+  //   leaf 4: 8 rows with fractional (<1) and >1 weights
+  const std::vector<Falcata::label_t> labels = {
+      3.5f,                                              // leaf 1
+      -10.25f, 0.0f, 4.5f, -2.0f, 7.75f, 1.25f, -0.5f,  // leaf 2
+      -1e5f, 2.0f, 2.0f, 5.0f, 5.0f, 8.0f,               // leaf 3
+      -3.0f, -1.0f, 0.5f, 1.5f, 2.5f, 4.0f, 6.0f, 9.0f   // leaf 4
+  };
+  const data_size_t n_total = static_cast<data_size_t>(labels.size());
+  std::vector<double> scores(static_cast<size_t>(n_total), 0.25);
+  const std::vector<Falcata::label_t> weights = {
+      2.0f,
+      1.0f, 2.5f, 0.5f, 3.0f, 1.5f, 0.25f, 4.0f,
+      0.0f, 2.0f, 2.0f, 1.5f, 1.5f, 3.0f,
+      0.3f, 0.4f, 0.2f, 2.0f, 0.5f, 3.0f, 1.5f, 0.8f
+  };
+  std::vector<data_size_t> indices(static_cast<size_t>(n_total));
+  for (data_size_t i = 0; i < n_total; ++i) {
+    indices[static_cast<size_t>(i)] = i;
+  }
+  const std::vector<data_size_t> starts = {0, 0, 1, 8, 14};
+  const std::vector<data_size_t> counts = {0, 1, 7, 6, 8};
+  const int num_leaves = static_cast<int>(counts.size());
+
+  CUDAVector<double> d_score(scores.size());
+  CUDAVector<Falcata::label_t> d_label(labels.size());
+  CUDAVector<Falcata::label_t> d_weight(weights.size());
+  CUDAVector<data_size_t> d_indices(indices.size());
+  CUDAVector<data_size_t> d_starts(starts.size());
+  CUDAVector<data_size_t> d_counts(counts.size());
+  CopyFromHostToCUDADevice<double>(d_score.RawData(), scores.data(), scores.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<Falcata::label_t>(d_label.RawData(), labels.data(), labels.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<Falcata::label_t>(d_weight.RawData(), weights.data(), weights.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<data_size_t>(d_indices.RawData(), indices.data(), indices.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<data_size_t>(d_starts.RawData(), starts.data(), starts.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<data_size_t>(d_counts.RawData(), counts.data(), counts.size(), __FILE__, __LINE__);
+
+  auto ref_unweighted = [&](int leaf, double alpha) -> double {
+    std::vector<double> vals;
+    for (data_size_t i = 0; i < counts[leaf]; ++i) {
+      const data_size_t r = indices[static_cast<size_t>(starts[leaf] + i)];
+      vals.push_back(static_cast<double>(labels[r]) - scores[r]);
+    }
+    std::sort(vals.begin(), vals.end(), std::greater<double>());  // ASCENDING=false
+    const size_t len = vals.size();
+    if (len == 1) return vals[0];
+    const double float_pos = (1.0 - alpha) * static_cast<double>(len - 1);
+    const size_t pos = static_cast<size_t>(float_pos) + 1;
+    if (pos < 1) return vals[0];
+    if (pos >= len) return vals[len - 1];
+    const double bias = float_pos - static_cast<double>(pos - 1);
+    return vals[pos - 1] - (vals[pos - 1] - vals[pos]) * bias;
+  };
+
+  auto ref_weighted = [&](int leaf, double alpha, bool skip_nonpos) -> double {
+    std::vector<std::pair<double, double>> vw;
+    for (data_size_t i = 0; i < counts[leaf]; ++i) {
+      const data_size_t r = indices[static_cast<size_t>(starts[leaf] + i)];
+      const double w = static_cast<double>(weights[r]);
+      if (skip_nonpos && !(w > 0.0)) continue;
+      vw.push_back({static_cast<double>(labels[r]) - scores[r], w});
+    }
+    std::sort(vw.begin(), vw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    const size_t len = vw.size();
+    if (len == 0) return 0.0;
+    if (len == 1) return vw[0].first;
+    std::vector<double> pref(len);
+    double acc = 0.0;
+    for (size_t i = 0; i < len; ++i) {
+      acc += vw[i].second;
+      pref[i] = acc;
+    }
+    const double thr = pref.back() * alpha;
+    size_t pos = len - 1;
+    for (size_t i = 0; i < len; ++i) {
+      if (pref[i] > thr && (i == 0 || pref[i - 1] <= thr)) {
+        pos = i;
+        break;
+      }
+    }
+    if (pos == 0 || pos == len - 1) return vw[pos].first;
+    const double gap = pref[pos] - pref[pos - 1];
+    if (gap >= 1.0) {
+      return (thr - pref[pos - 1]) / gap * (vw[pos].first - vw[pos - 1].first) + vw[pos - 1].first;
+    }
+    return vw[pos - 1].first;
+  };
+
+  CUDAVector<double> d_out(static_cast<size_t>(num_leaves));
+  std::vector<double> h_out(static_cast<size_t>(num_leaves));
+  for (const double alpha : {0.1, 0.25, 0.5, 0.75, 0.9}) {
+    // Unweighted
+    std::vector<double> init_out(static_cast<size_t>(num_leaves), -999.0);
+    CopyFromHostToCUDADevice<double>(d_out.RawData(), init_out.data(), init_out.size(), __FILE__, __LINE__);
+    Falcata::NCCLRenewTreeOutputQuantileCUDA(
+        comm, d_score.RawDataReadOnly(), d_label.RawDataReadOnly(), nullptr,
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        d_indices.RawDataReadOnly(), d_counts.RawDataReadOnly(), d_starts.RawDataReadOnly(),
+        num_leaves, alpha, d_out.RawData());
+    CopyFromCUDADeviceToHost<double>(h_out.data(), d_out.RawDataReadOnly(), h_out.size(), __FILE__, __LINE__);
+    EXPECT_DOUBLE_EQ(h_out[0], -999.0);
+    for (int l = 1; l < num_leaves; ++l) {
+      EXPECT_NEAR(h_out[l], ref_unweighted(l, alpha), 1e-12) << "unweighted alpha=" << alpha << " leaf=" << l;
+    }
+
+    // Weighted with zero-weight outlier skipped (MultiQuantile semantics)
+    CopyFromHostToCUDADevice<double>(d_out.RawData(), init_out.data(), init_out.size(), __FILE__, __LINE__);
+    Falcata::NCCLRenewTreeOutputQuantileCUDA(
+        comm, d_score.RawDataReadOnly(), d_label.RawDataReadOnly(), d_weight.RawDataReadOnly(),
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/true,
+        d_indices.RawDataReadOnly(), d_counts.RawDataReadOnly(), d_starts.RawDataReadOnly(),
+        num_leaves, alpha, d_out.RawData());
+    CopyFromCUDADeviceToHost<double>(h_out.data(), d_out.RawDataReadOnly(), h_out.size(), __FILE__, __LINE__);
+    EXPECT_DOUBLE_EQ(h_out[0], 0.0);
+    for (int l = 1; l < num_leaves; ++l) {
+      EXPECT_NEAR(h_out[l], ref_weighted(l, alpha, true), 1e-12)
+          << "weighted(skip0) alpha=" << alpha << " leaf=" << l;
+    }
+  }
+}
+
+TEST(CUDANCCLFoundations, SingleRankNCCLGBDTCoreRegressions) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
+    GTEST_SKIP() << "Requires at least 1 CUDA GPU";
+  }
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 not loadable";
+  }
+
+  constexpr int kN = 512;
+  constexpr int kP = 12;
+  std::mt19937 rng(2026);
+  std::normal_distribution<double> norm_dist(0.0, 1.0);
+  std::vector<std::vector<double>> cols(kP, std::vector<double>(kN));
+  for (int f = 0; f < kP; ++f) {
+    for (int i = 0; i < kN; ++i) {
+      cols[f][i] = norm_dist(rng);
+    }
+  }
+  std::vector<Falcata::label_t> y(kN);
+  std::vector<Falcata::label_t> w_asym(kN);
+  for (int i = 0; i < kN; ++i) {
+    y[i] = static_cast<Falcata::label_t>(
+        1.7 * cols[0][i] - 1.1 * cols[1][i] + 0.6 * cols[2][i] * cols[3][i] + 0.2 * norm_dist(rng));
+    w_asym[i] = (cols[0][i] > -0.8) ? 100.0f : 0.01f;
+  }
+
+  auto build_ds = [&](const std::vector<Falcata::label_t>* weights) {
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map("device_type=cuda max_bin=63 min_data_in_bin=2 verbose=-1");
+    cfg.Set(pm);
+    Falcata::DatasetLoader loader(cfg, nullptr, 1, nullptr);
+    std::vector<std::vector<double>> sample_vals(kP);
+    std::vector<std::vector<int>> sample_idxs(kP);
+    std::vector<double*> sample_ptrs(kP);
+    std::vector<int*> sample_idx_ptrs(kP);
+    std::vector<int> sample_cnts(kP, kN);
+    for (int f = 0; f < kP; ++f) {
+      sample_vals[f] = cols[f];
+      sample_idxs[f].resize(kN);
+      for (int i = 0; i < kN; ++i) sample_idxs[f][i] = i;
+      sample_ptrs[f] = sample_vals[f].data();
+      sample_idx_ptrs[f] = sample_idxs[f].data();
+    }
+    std::unique_ptr<Falcata::Dataset> ds(loader.ConstructFromSampleData(
+        sample_ptrs.data(), sample_idx_ptrs.data(), kP,
+        sample_cnts.data(), static_cast<size_t>(kN), kN, kN, false));
+    for (int i = 0; i < kN; ++i) {
+      for (int f = 0; f < kP; ++f) {
+        ds->PushOneValue(0, i, f, cols[f][i]);
+      }
+    }
+    ds->FinishLoad();
+    ds->SetFloatField("label", y.data(), kN);
+    if (weights != nullptr) {
+      ds->SetFloatField("weight", weights->data(), kN);
+    }
+    return ds;
+  };
+
+  auto pred_all = [&](const Falcata::Boosting& b, int n_out) {
+    std::vector<double> out(static_cast<size_t>(kN) * static_cast<size_t>(n_out), 0.0);
+    std::vector<double> row(kP);
+    Falcata::PredictionEarlyStopInstance es = Falcata::CreatePredictionEarlyStopInstance("none", {});
+    for (int i = 0; i < kN; ++i) {
+      for (int f = 0; f < kP; ++f) row[f] = cols[f][i];
+      b.PredictRaw(row.data(), out.data() + static_cast<size_t>(i) * static_cast<size_t>(n_out), &es);
+    }
+    return out;
+  };
+
+  auto compare_gbdt_vs_nccl = [&](const std::string& params_str, int iters,
+                                  const std::vector<Falcata::label_t>* weights,
+                                  double tol, int n_out = 1) {
+    auto ds1 = build_ds(weights);
+    auto ds2 = build_ds(weights);
+    Falcata::Config cfg;
+    const std::string full_str = "device_type=cuda num_gpu=1 verbose=-1 seed=17 " + params_str;
+    auto pm = Falcata::Config::Str2Map(full_str.c_str());
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    if (obj1 != nullptr) obj1->Init(ds1->metadata(), kN);
+    if (obj2 != nullptr) obj2->Init(ds2->metadata(), kN);
+
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < iters; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(ref, n_out);
+    auto p2 = pred_all(nccl, n_out);
+    for (size_t i = 0; i < p1.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(p2[i])) << params_str << " idx=" << i;
+      EXPECT_NEAR(p2[i], p1[i], tol) << params_str << " idx=" << i;
+    }
+  };
+
+  // Bug 3: feature_fraction_bynode under data-parallel NCCL (DeviceBynodeMasksUsable guard).
+  compare_gbdt_vs_nccl(
+      "objective=regression max_depth=4 num_leaves=15 feature_fraction_bynode=0.6 "
+      "quant_mode=fixedpoint quant_bins=64 min_data_in_leaf=10",
+      8, nullptr, 1e-4);
+
+  // Bug 7: asymmetric weighted quantized host-level flow (larger_bits >= smaller_bits clamp).
+  compare_gbdt_vs_nccl(
+      "objective=regression max_depth=5 num_leaves=31 quant_mode=fixedpoint quant_bins=64 "
+      "cuda_plan=auto,device_tree:off min_data_in_leaf=5",
+      8, &w_asym, 1e-3);
+
+  // Bug 9: unsplit multi_quantile stump must be AsConstantTree(0.0), not raw leaf_value_[0].
+  compare_gbdt_vs_nccl(
+      "objective=multi_quantile quantile_alpha=0.1,0.5,0.9 num_leaves=15 min_data_in_leaf=5000",
+      3, nullptr, 1e-6, /*n_out=*/3);
+
+  // Bugs 4 & 5: forced splits with num_leaves=2 cap, rejected root forced split, and feature_fraction<1.
+  const std::string tag = std::to_string(reinterpret_cast<uintptr_t>(&cols));
+  const std::string deep_json = "/tmp/falcata_test_deep_forced_" + tag + ".json";
+  const std::string rej_json = "/tmp/falcata_test_rej_forced_" + tag + ".json";
+  {
+    std::ofstream f1(deep_json);
+    f1 << R"({"feature":0,"threshold":0.0,"left":{"feature":1,"threshold":0.0},"right":{"feature":2,"threshold":0.0}})";
+    std::ofstream f2(rej_json);
+    f2 << R"({"feature":0,"threshold":1e9})";
+  }
+  compare_gbdt_vs_nccl(
+      "objective=regression num_leaves=2 quant_mode=fixedpoint quant_bins=64 min_data_in_leaf=10 "
+      "forcedsplits_filename=" + deep_json,
+      4, nullptr, 1e-4);
+  compare_gbdt_vs_nccl(
+      "objective=regression num_leaves=15 quant_mode=fixedpoint quant_bins=64 min_data_in_leaf=10 "
+      "forcedsplits_filename=" + rej_json,
+      4, nullptr, 1e-4);
+  compare_gbdt_vs_nccl(
+      "objective=regression num_leaves=15 feature_fraction=0.25 quant_mode=fixedpoint quant_bins=64 "
+      "min_data_in_leaf=10 forcedsplits_filename=" + deep_json,
+      4, nullptr, 1e-4);
+  std::remove(deep_json.c_str());
+  std::remove(rej_json.c_str());
+
+  // Bug 1: row_mult (static + bagging_fraction<1 + clear) on NCCLGBDT<GBDT> without SIGSEGV.
+  {
+    std::vector<uint8_t> rm(kN);
+    for (int i = 0; i < kN; ++i) rm[i] = static_cast<uint8_t>((i * 7 + 1) % 4);
+    auto ds1 = build_ds(nullptr);
+    auto ds2 = build_ds(nullptr);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=17 bagging_seed=23 "
+        "objective=regression max_depth=4 num_leaves=15 min_data_in_leaf=10 "
+        "quant_mode=fixedpoint quant_bins=64 bagging_fraction=0.7 bagging_freq=1");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    ref.SetRowMult(rm.data(), kN);
+    nccl.SetRowMult(rm.data(), kN);
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    ref.SetRowMult(nullptr, 0);
+    nccl.SetRowMult(nullptr, 0);
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(ref, 1);
+    auto p2 = pred_all(nccl, 1);
+    for (size_t i = 0; i < p1.size(); ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "row_mult idx=" << i;
+    }
+  }
+
+  // Bugs 2 & 8: ResetTrainingData/ResetConfig to objective=none + DART GetTrainingScore custom fobj parity.
+  {
+    auto ds1 = build_ds(nullptr);
+    auto ds2 = build_ds(nullptr);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=31 drop_seed=37 drop_rate=0.5 "
+        "boosting=dart objective=regression max_depth=4 num_leaves=15 min_data_in_leaf=10 "
+        "quant_mode=fixedpoint quant_bins=64");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::DART ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::DART> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+
+    // Switch objective to none (mirrors Booster.update(fobj=...)).
+    Falcata::Config none_cfg = cfg;
+    none_cfg.objective = "none";
+    ref.ResetTrainingData(ds1.get(), nullptr, {});
+    ref.ResetConfig(&none_cfg);
+    nccl.ResetTrainingData(ds2.get(), nullptr, {});
+    nccl.ResetConfig(&none_cfg);
+
+    std::vector<score_t> g1(kN), h1(kN, 1.0f), g2(kN), h2(kN, 1.0f);
+    for (int t = 0; t < 6; ++t) {
+      int64_t len1 = 0, len2 = 0;
+      const double* s1 = ref.GetTrainingScore(&len1);
+      const double* s2 = nccl.GetTrainingScore(&len2);
+      ASSERT_EQ(len1, kN);
+      ASSERT_EQ(len2, kN);
+      for (int i = 0; i < kN; ++i) {
+        EXPECT_NEAR(s2[i], s1[i], 1e-5) << "dart fobj score iter=" << t << " i=" << i;
+        g1[i] = static_cast<score_t>(s1[i] - y[i]);
+        g2[i] = static_cast<score_t>(s2[i] - y[i]);
+      }
+      ref.TrainOneIter(g1.data(), h1.data());
+      nccl.TrainOneIter(g2.data(), h2.data());
+    }
+    auto p1 = pred_all(ref, 1);
+    auto p2 = pred_all(nccl, 1);
+    for (size_t i = 0; i < p1.size(); ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "dart fobj pred idx=" << i;
+    }
+  }
+
+  // Claude Opus Findings 1-7 + Codex ResetConfig findings:
+  // (a) row_mult > 1 WITHOUT bagging over 6 iters (catches m^k Hessian compounding) + clear (catches unreleased bag)
+  // (b) GetPredictAt(0) on NCCLGBDT with built-in CUDA objective (no host-pointer D2H memcpy UB)
+  // (c) Repeated ResetConfig with growing num_leaves (15 -> 31 -> 45) & bagging (no UAF, resizes global_num_data_in_leaf_)
+  {
+    std::vector<uint8_t> rm(kN);
+    for (int i = 0; i < kN; ++i) rm[i] = static_cast<uint8_t>((i % 5 == 0) ? 0 : ((i % 3) + 1));
+    auto ds1 = build_ds(nullptr);
+    auto ds2 = build_ds(nullptr);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=19 bagging_seed=29 "
+        "objective=regression max_depth=4 num_leaves=15 min_data_in_leaf=10 "
+        "quant_mode=fixedpoint quant_bins=64");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+
+    ref.SetRowMult(rm.data(), kN);
+    nccl.SetRowMult(rm.data(), kN);
+    for (int t = 0; t < 6; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    // Clear row_mult with no bagging -> must release old bag and train on all rows.
+    ref.SetRowMult(nullptr, 0);
+    nccl.SetRowMult(nullptr, 0);
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    // Repeated ResetConfig growing num_leaves + turning bagging on then off.
+    Falcata::Config cfg2 = cfg;
+    cfg2.num_leaves = 31;
+    cfg2.learning_rate = 0.05;
+    cfg2.bagging_fraction = 0.8;
+    cfg2.bagging_freq = 1;
+    ref.ResetConfig(&cfg2);
+    nccl.ResetConfig(&cfg2);
+    for (int t = 0; t < 3; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    Falcata::Config cfg3 = cfg2;
+    cfg3.num_leaves = 45;
+    cfg3.bagging_fraction = 1.0;
+    cfg3.bagging_freq = 0;
+    ref.ResetConfig(&cfg3);
+    nccl.ResetConfig(&cfg3);
+    for (int t = 0; t < 3; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    std::vector<double> out1(kN, 0.0), out2(kN, 0.0);
+    int64_t len1 = 0, len2 = 0;
+    ref.GetPredictAt(0, out1.data(), &len1);
+    nccl.GetPredictAt(0, out2.data(), &len2);
+    ASSERT_EQ(len1, kN);
+    ASSERT_EQ(len2, kN);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(out2[i], out1[i], 1e-4) << "GetPredictAt(0) / row_mult / ResetConfig idx=" << i;
+    }
+  }
+
+  // Finding 5: RF SetRowMult recomputes gradients and rejects changes after trees are trained.
+  {
+    std::vector<uint8_t> rm(kN);
+    for (int i = 0; i < kN; ++i) rm[i] = static_cast<uint8_t>((i % 4 == 0) ? 0 : ((i % 3) + 1));
+    auto ds1 = build_ds(nullptr);
+    auto ds2 = build_ds(nullptr);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=41 bagging_seed=43 "
+        "boosting=rf objective=regression max_depth=4 num_leaves=15 min_data_in_leaf=10 "
+        "feature_fraction=0.7 quant_mode=fixedpoint quant_bins=64");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::RF ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::RF> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    ref.SetRowMult(rm.data(), kN);
+    nccl.SetRowMult(rm.data(), kN);
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    EXPECT_THROW(nccl.SetRowMult(nullptr, 0), std::runtime_error);
+    auto p1 = pred_all(ref, 1);
+    auto p2 = pred_all(nccl, 1);
+    for (size_t i = 0; i < p1.size(); ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "RF row_mult idx=" << i;
+    }
+  }
+
+  // Finding 6: Custom objective rejects nesterov=true and negative quantized hessians.
+  {
+    auto ds = build_ds(nullptr);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=51 objective=none "
+        "nesterov=true quant_mode=fixedpoint quant_bins=64 num_leaves=15");
+    cfg.Set(pm);
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds.get(), nullptr, {});
+    std::vector<score_t> g(kN, 0.1f), h_pos(kN, 1.0f), h_neg(kN, 1.0f);
+    h_neg[7] = -0.5f;
+    EXPECT_THROW(nccl.TrainOneIter(g.data(), h_pos.data()), std::runtime_error);
+    Falcata::Config cfg_no_nest = cfg;
+    cfg_no_nest.nesterov = false;
+    nccl.ResetConfig(&cfg_no_nest);
+    EXPECT_THROW(nccl.TrainOneIter(g.data(), h_neg.data()), std::runtime_error);
+  }
+}
+#endif  // USE_NCCL
 
 }  // namespace

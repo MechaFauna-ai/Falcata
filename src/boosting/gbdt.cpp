@@ -682,9 +682,6 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (train_data_ == nullptr || data_sample_strategy_ == nullptr || tree_learner_ == nullptr) {
     Log::Fatal("Cannot set row_mult on a Booster without training data");
   }
-  if (config_ != nullptr && config_->num_gpu > 1) {
-    Log::Fatal("row_mult is not supported with multi-GPU training (num_gpu=%d > 1)", config_->num_gpu);
-  }
   if (vector_leaf_mode_) {
     Log::Fatal("row_mult is not supported with tree_mode=vector_leaf");
   }

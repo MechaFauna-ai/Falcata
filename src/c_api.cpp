@@ -442,7 +442,15 @@ void Booster::ResetConfig(const char* parameters) {
         "eval_at", "multi_error_top_k", "auc_mu_weights",
         "fairness_threshold", "fairness_decision_threshold",
         "dist_family", "distribution", "dist_type"};
-    // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
+    // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_.
+    // Skipping a redundant objective="none" -> "none" reset also keeps Booster.update(fobj=...) zero-overhead.
+    const bool objective_unchanged_none =
+        param.size() == 1 && param.count("objective") > 0 &&
+        config_.objective == previous_config.objective &&
+        config_.objective == "none" && objective_fun_ == nullptr;
+    if (objective_unchanged_none) {
+      return;
+    }
     const bool rebuild_objective =
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
     const bool rebuild_metrics =

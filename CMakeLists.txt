@@ -897,6 +897,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_multi_quantile_objective.cu
+      src/objective/cuda/cuda_nccl_quantile_renew.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
       src/objective/cuda/cuda_distributional_objective.cu

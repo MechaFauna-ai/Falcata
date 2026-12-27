@@ -1095,7 +1095,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Apply forcedsplits_filename before the main split loop, mirroring
   // SerialTreeLearner::ForceSplits (numerical features, single-GPU, non-quantized).
   // Returns the number of forced splits applied.
-  int ForceSplitsCUDA(CUDATree* tree, int* num_splits_done);
+  int ForceSplitsCUDA(CUDATree* tree, int* num_splits_done, bool* pair_search_cached);
 
   #ifdef DEBUG
   void CheckSplitValid(
@@ -1110,7 +1110,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  Zero-cost no-op when config_->post_prune_gamma <= 0.0. */
   void ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t stream, bool force_merge_windows);
 
-  void NCCLReduceHistogram(const int pipeline);
+  void NCCLReduceHistogram(const int pipeline, const int smaller_leaf_index);
 
   /*! \brief (re)build the compacted list of histogram bins this tree can read,
    *  from the histogram constructor's per-tree feature sample. Returns true
