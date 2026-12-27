@@ -19,7 +19,7 @@ namespace {
 
 // Pass 1: deterministic per-block shifted weighted sum of scores (no FP64 atomics,
 // shift by era_ref_row[e] prevents catastrophic cancellation on constant offset scores).
-template <bool USE_WEIGHT>
+template <bool USE_WEIGHT, bool USE_REF = true>
 __global__ void EraScoreSumPass1Kernel(
     const data_size_t* __restrict__ era_rows,
     const data_size_t* __restrict__ block_starts,
@@ -33,7 +33,7 @@ __global__ void EraScoreSumPass1Kernel(
   const int tid = static_cast<int>(threadIdx.x);
   const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
   const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
-  const double s_ref = scores[__ldg(era_ref_row + block_era[blockIdx.x])];
+  const double s_ref = USE_REF ? scores[__ldg(era_ref_row + block_era[blockIdx.x])] : 0.0;
   double acc = 0.0;
   for (int64_t p = beg + tid; p < end; p += CUDAEraObjective::kStatsBlockSize) {
     const data_size_t row = __ldg(era_rows + p);
@@ -52,7 +52,7 @@ __global__ void EraScoreSumPass1Kernel(
 }
 
 // Pass 2: deterministic per-block shifted centered variance & covariance with y_hat (no FP64 atomics).
-template <bool USE_WEIGHT>
+template <bool USE_WEIGHT, bool USE_REF = true>
 __global__ void EraCenteredStatsPass2Kernel(
     const data_size_t* __restrict__ era_rows,
     const data_size_t* __restrict__ block_starts,
@@ -70,7 +70,7 @@ __global__ void EraCenteredStatsPass2Kernel(
   const int64_t beg = static_cast<int64_t>(block_starts[blockIdx.x]);
   const int64_t end = static_cast<int64_t>(block_ends[blockIdx.x]);
   const int32_t e = block_era[blockIdx.x];
-  const double s_ref = scores[__ldg(era_ref_row + e)];
+  const double s_ref = USE_REF ? scores[__ldg(era_ref_row + e)] : 0.0;
   const double dsm = era_sdelta_mean[e];
   double acc_ds2 = 0.0;
   double acc_dsy = 0.0;
@@ -98,7 +98,7 @@ __global__ void EraCenteredStatsPass2Kernel(
 }
 
 // Pass 3: write per-row correlation/Sharpe gradient and orthogonal-curvature Hessian.
-template <bool USE_WEIGHT>
+template <bool USE_WEIGHT, bool USE_REF = true>
 __global__ void EraWriteGradHessKernel(
     const data_size_t num_data,
     const data_size_t* __restrict__ eras,
@@ -130,7 +130,7 @@ __global__ void EraWriteGradHessKernel(
   const double inv_sstd = ep[1];
   const double r_e = ep[2];
   const double coeff = ep[3];
-  const double s_ref = scores[__ldg(era_ref_row + e)];
+  const double s_ref = USE_REF ? scores[__ldg(era_ref_row + e)] : 0.0;
   const double s_norm = ((scores[i] - s_ref) - dsm) * inv_sstd;
   const double r_curv = fmax(r_e, EraObjective::kCurvatureFloor);
   const double g = -(coeff * inv_sstd) * w * (y_hat[i] - r_e * s_norm);
@@ -144,8 +144,113 @@ __global__ void EraWriteGradHessKernel(
 void CUDAEraObjective::LaunchGetGradientsKernel(const double* scores,
                                                 score_t* gradients,
                                                 score_t* hessians) const {
-  if (num_data_ <= 0 || total_stats_blocks_ <= 0) return;
   const bool has_w = (cuda_weights_ != nullptr);
+#ifdef USE_NCCL
+  if (use_global_eras_ && nccl_communicator_ != nullptr) {
+    // Multi-GPU data-parallel path: unshifted (s_ref = 0) per-era sums all-reduced across ranks.
+    std::vector<double> era_sdelta_mean(static_cast<size_t>(num_eras_), 0.0);
+    if (total_stats_blocks_ > 0) {
+      if (has_w) {
+        EraScoreSumPass1Kernel<true, false><<<total_stats_blocks_, kStatsBlockSize>>>(
+            cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+            cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
+            cuda_era_ref_row_.RawDataReadOnly(), scores, cuda_weights_, cuda_block_partials_.RawData());
+      } else {
+        EraScoreSumPass1Kernel<false, false><<<total_stats_blocks_, kStatsBlockSize>>>(
+            cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+            cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
+            cuda_era_ref_row_.RawDataReadOnly(), scores, nullptr, cuda_block_partials_.RawData());
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      std::vector<double> h_part1(static_cast<size_t>(total_stats_blocks_));
+      CopyFromCUDADeviceToHost<double>(h_part1.data(), cuda_block_partials_.RawDataReadOnly(),
+                                       h_part1.size(), __FILE__, __LINE__);
+      for (int32_t e = 0; e < num_eras_; ++e) {
+        if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
+        double acc = 0.0;
+        for (int32_t b = era_block_offsets_[static_cast<size_t>(e)];
+             b < era_block_offsets_[static_cast<size_t>(e) + 1]; ++b) {
+          acc += h_part1[static_cast<size_t>(b)];
+        }
+        era_sdelta_mean[static_cast<size_t>(e)] = acc / era_wsum_[static_cast<size_t>(e)];
+      }
+    }
+    CopyFromHostToCUDADevice<double>(cuda_era_smean_.RawData(), era_sdelta_mean.data(),
+                                     era_sdelta_mean.size(), __FILE__, __LINE__);
+    NCCLAllReduce<double>(cuda_era_smean_.RawDataReadOnly(), cuda_era_smean_.RawData(),
+                          era_sdelta_mean.size(), ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    CopyFromCUDADeviceToHost<double>(era_sdelta_mean.data(), cuda_era_smean_.RawDataReadOnly(),
+                                     era_sdelta_mean.size(), __FILE__, __LINE__);
+
+    // Pass 2: centered (ds^2, ds * y_hat) summed per era and all-reduced across ranks.
+    std::vector<double> era_vc(static_cast<size_t>(num_eras_) * 2, 0.0);
+    if (total_stats_blocks_ > 0) {
+      if (has_w) {
+        EraCenteredStatsPass2Kernel<true, false><<<total_stats_blocks_, kStatsBlockSize>>>(
+            cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+            cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
+            cuda_era_ref_row_.RawDataReadOnly(), cuda_era_smean_.RawDataReadOnly(), scores,
+            cuda_y_hat_.RawDataReadOnly(), cuda_weights_, cuda_block_partials_.RawData());
+      } else {
+        EraCenteredStatsPass2Kernel<false, false><<<total_stats_blocks_, kStatsBlockSize>>>(
+            cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+            cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
+            cuda_era_ref_row_.RawDataReadOnly(), cuda_era_smean_.RawDataReadOnly(), scores,
+            cuda_y_hat_.RawDataReadOnly(), nullptr, cuda_block_partials_.RawData());
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      std::vector<double> h_part2(static_cast<size_t>(total_stats_blocks_) * 2);
+      CopyFromCUDADeviceToHost<double>(h_part2.data(), cuda_block_partials_.RawDataReadOnly(),
+                                       h_part2.size(), __FILE__, __LINE__);
+      for (int32_t e = 0; e < num_eras_; ++e) {
+        if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
+        double acc_ds2 = 0.0;
+        double acc_dsy = 0.0;
+        for (int32_t b = era_block_offsets_[static_cast<size_t>(e)];
+             b < era_block_offsets_[static_cast<size_t>(e) + 1]; ++b) {
+          acc_ds2 += h_part2[static_cast<size_t>(b) * 2 + 0];
+          acc_dsy += h_part2[static_cast<size_t>(b) * 2 + 1];
+        }
+        const double inv_we = 1.0 / era_wsum_[static_cast<size_t>(e)];
+        era_vc[static_cast<size_t>(e) * 2 + 0] = acc_ds2 * inv_we;
+        era_vc[static_cast<size_t>(e) * 2 + 1] = acc_dsy * inv_we;
+      }
+    }
+    CopyFromHostToCUDADevice<double>(cuda_era_vc_.RawData(), era_vc.data(),
+                                     era_vc.size(), __FILE__, __LINE__);
+    NCCLAllReduce<double>(cuda_era_vc_.RawDataReadOnly(), cuda_era_vc_.RawData(),
+                          era_vc.size(), ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    CopyFromCUDADeviceToHost<double>(era_vc.data(), cuda_era_vc_.RawDataReadOnly(),
+                                     era_vc.size(), __FILE__, __LINE__);
+    std::vector<double> era_svar(static_cast<size_t>(num_eras_), 0.0);
+    std::vector<double> era_cov(static_cast<size_t>(num_eras_), 0.0);
+    for (int32_t e = 0; e < num_eras_; ++e) {
+      era_svar[static_cast<size_t>(e)] = std::max<double>(0.0, era_vc[static_cast<size_t>(e) * 2 + 0]);
+      era_cov[static_cast<size_t>(e)] = era_vc[static_cast<size_t>(e) * 2 + 1];
+    }
+
+    ComputeEraGradParams(era_sdelta_mean, era_svar, era_cov, &era_params_);
+    CopyFromHostToCUDADevice<double>(cuda_era_params_.RawData(), era_params_.data(),
+                                     era_params_.size(), __FILE__, __LINE__);
+    if (num_data_ > 0) {
+      const uint32_t grad_blocks = CUDABlockCount(num_data_, kGradBlockSize);
+      if (has_w) {
+        EraWriteGradHessKernel<true, false><<<grad_blocks, kGradBlockSize>>>(
+            num_data_, cuda_eras_, cuda_era_valid_.RawDataReadOnly(),
+            cuda_era_ref_row_.RawDataReadOnly(), cuda_era_params_.RawDataReadOnly(), scores,
+            cuda_y_hat_.RawDataReadOnly(), cuda_weights_, gradients, hessians);
+      } else {
+        EraWriteGradHessKernel<false, false><<<grad_blocks, kGradBlockSize>>>(
+            num_data_, cuda_eras_, cuda_era_valid_.RawDataReadOnly(),
+            cuda_era_ref_row_.RawDataReadOnly(), cuda_era_params_.RawDataReadOnly(), scores,
+            cuda_y_hat_.RawDataReadOnly(), nullptr, gradients, hessians);
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    }
+    return;
+  }
+#endif  // USE_NCCL
+  if (num_data_ <= 0 || total_stats_blocks_ <= 0) return;
 
   // Pass 1: per-block shifted weighted score sum -> deterministic ordered host reduction -> era_sdelta_mean.
   if (has_w) {

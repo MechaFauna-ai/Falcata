@@ -186,6 +186,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
         // reports it
         throw std::runtime_error("[CUDA] out of memory allocating 0.00 GiB (injected for a test)");
       }
+      slot->SetNextQuantEfSlot(job.quant_ef_slot);
       (*trees)[k].reset(slot->Train(job.gradients, job.hessians, false));
     } catch (...) {
       errors[k] = std::current_exception();

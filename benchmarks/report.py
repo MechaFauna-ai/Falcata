@@ -74,6 +74,74 @@ def fmt(x, digits=1):
     return "—" if x is None or (isinstance(x, float) and np.isnan(x)) else f"{x:.{digits}f}"
 
 
+def _fallback_unified_total_memory_mib():
+    """Return total unified memory (MiB) only when CUDA confirms a single integrated GPU."""
+    import ctypes
+
+    cuda_dev_attr_integrated = 18
+    for libname in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0", "libcudart.so.11"):
+        try:
+            lib = ctypes.CDLL(libname)
+            lib.cudaGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+            lib.cudaGetDeviceCount.restype = ctypes.c_int
+            lib.cudaDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+            lib.cudaDeviceGetAttribute.restype = ctypes.c_int
+            lib.cudaSetDevice.argtypes = [ctypes.c_int]
+            lib.cudaSetDevice.restype = ctypes.c_int
+            lib.cudaMemGetInfo.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+            lib.cudaMemGetInfo.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            continue
+        count = ctypes.c_int(0)
+        if lib.cudaGetDeviceCount(ctypes.byref(count)) != 0 or count.value != 1:
+            continue
+        integrated = ctypes.c_int(0)
+        if (
+            lib.cudaDeviceGetAttribute(ctypes.byref(integrated), cuda_dev_attr_integrated, 0) != 0
+            or integrated.value != 1
+        ):
+            continue
+        if lib.cudaSetDevice(0) != 0:
+            continue
+        free_b = ctypes.c_size_t(0)
+        total_b = ctypes.c_size_t(0)
+        if (
+            lib.cudaMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b)) == 0
+            and total_b.value > 0
+            and free_b.value <= total_b.value
+        ):
+            return int(total_b.value // (1024 * 1024))
+    return None
+
+
+def format_gpu_summary(raw_nvidia_smi=None):
+    if raw_nvidia_smi is None:
+        raw_nvidia_smi = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.total,driver_version",
+                "--format=csv,noheader",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    if not raw_nvidia_smi:
+        return raw_nvidia_smi
+    raw_lines = [ln.strip() for ln in raw_nvidia_smi.splitlines() if ln.strip()]
+    # Only substitute unified memory when nvidia-smi reports a single GPU; multi-GPU hosts must not
+    # stamp device 0's total across unrelated rows.
+    if len(raw_lines) != 1:
+        return "\n".join(raw_lines)
+    parts = [p.strip() for p in raw_lines[0].split(",")]
+    if len(parts) == 3 and parts[1].upper() in ("[N/A]", "N/A", "NOT SUPPORTED", "[NOT SUPPORTED]"):
+        fallback_mib = _fallback_unified_total_memory_mib()
+        if fallback_mib is not None:
+            parts[1] = f"{fallback_mib} MiB (unified)"
+        return ", ".join(parts)
+    return raw_lines[0]
+
+
 def main():
     os.makedirs(REPORT_DIR, exist_ok=True)
     df = pd.DataFrame([json.loads(line) for line in open(RUNS_JSONL)])
@@ -85,28 +153,28 @@ def main():
 
     sha_file = os.path.join(RESULTS_DIR, "falcata_sha.txt")
     sha = open(sha_file).read().strip()[:12] if os.path.exists(sha_file) else "unknown"
-    gpu = subprocess.run(
-        [
-            "nvidia-smi",
-            "--query-gpu=name,memory.total,driver_version",
-            "--format=csv,noheader",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
+    gpu = format_gpu_summary()
+    mem_sources = (
+        sorted(timed["gpu_mem_source"].dropna().unique().tolist()) if "gpu_mem_source" in timed.columns else []
+    )
     vers = (
         df[df["status"] == "ok"]
         .groupby("library")["version"]
         .agg(lambda s: s.dropna().iloc[0] if s.notna().any() else "?")
     )
-    lines += [
+    env_lines = [
         "## Environment\n",
         f"- GPU: {gpu}",
         f"- Falcata: `{sha}`",
-        *[f"- {lib}: {v}" for lib, v in vers.items()],
-        NOTES,
     ]
+    if mem_sources:
+        note = (
+            " (system-wide unified memory total-minus-free, not per-process; not directly comparable to discrete VRAM)"
+            if "cudaMemGetInfo" in mem_sources
+            else ""
+        )
+        env_lines.append(f"- GPU memory telemetry source: `{', '.join(mem_sources)}`{note}")
+    lines += [*env_lines, *[f"- {lib}: {v}" for lib, v in vers.items()], NOTES]
 
     # ---- per dataset x regime tables ------------------------------------
     for (ds, reg), g in timed.groupby(["dataset", "regime"], sort=False):

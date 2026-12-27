@@ -1,0 +1,290 @@
+# coding: utf-8
+"""Real multi-GPU (num_gpu >= 2) parity tests for PR 3a: MVS, GOSS, Breiman RF, RF init_model,
+honest trees, oblivious trees, and row-partitioned bagging_by_query."""
+
+import os
+import subprocess
+
+import numpy as np
+import pytest
+
+import falcata as flc
+
+
+def _cuda_gpu_count() -> int:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+        )
+        return len([ln for ln in out.splitlines() if ln.strip()])
+    except Exception:
+        return 0
+
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("TASK", "") != "cuda" or _cuda_gpu_count() < 2,
+    reason="CUDA multi-GPU PR 3a parity tests require TASK=cuda and >= 2 GPUs",
+)
+
+
+def _make_data(seed=42, n=768, p=12):
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((n, p)).astype(np.float32)
+    y_reg = (
+        1.7 * X[:, 0] - 1.1 * X[:, 1] + 0.7 * X[:, 2] * X[:, 3] + 0.3 * np.sin(X[:, 4]) + rng.normal(0.0, 0.25, size=n)
+    ).astype(np.float32)
+    y_bin = (y_reg > np.median(y_reg)).astype(np.float32)
+    return X[:640], y_reg[:640], y_bin[:640], X[640:], y_reg[640:], y_bin[640:]
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"data_sample_strategy": "mvs", "bagging_fraction": 0.6, "mvs_reg": -1.0},
+        {"data_sample_strategy": "mvs", "bagging_fraction": 0.6, "mvs_reg": 0.5, "nesterov": True},
+        {"data_sample_strategy": "goss", "top_rate": 0.2, "other_rate": 0.1, "learning_rate": 0.5},
+    ],
+)
+def test_multigpu_mvs_and_goss_parity(tree_learner, extra):
+    """MVS and GOSS run on GPU across ranks and match single-GPU predictions."""
+    X_tr, y_tr, _, X_va, _, _ = _make_data(seed=101)
+    base = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "seed": 17,
+        "bagging_seed": 23,
+        "verbose": -1,
+        **extra,
+    }
+    m1 = flc.train(
+        {**base, "num_gpu": 1}, flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}), 10
+    )
+    m2 = flc.train(
+        {**base, "num_gpu": 2, "tree_learner": tree_learner},
+        flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}),
+        10,
+    )
+    p1, p2 = m1.predict(X_va), m2.predict(X_va)
+    assert np.all(np.isfinite(p2))
+    np.testing.assert_allclose(p2, p1, rtol=1e-3, atol=1e-3)
+
+
+def test_multigpu_rf_goss_parity():
+    """RF+GOSS runs natively on multi-GPU CUDA and matches between serial and feature-parallel."""
+    X_tr, y_tr, _, X_va, y_va, _ = _make_data(seed=111)
+    base = {
+        "device_type": "cuda",
+        "boosting": "rf",
+        "objective": "regression",
+        "data_sample_strategy": "goss",
+        "top_rate": 0.25,
+        "other_rate": 0.15,
+        "learning_rate": 0.5,
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "seed": 17,
+        "bagging_seed": 23,
+        "num_gpu": 2,
+        "verbose": -1,
+    }
+    m_dp = flc.train(
+        {**base, "tree_learner": "serial"},
+        flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}),
+        10,
+    )
+    m_fp = flc.train(
+        {**base, "tree_learner": "feature"},
+        flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}),
+        10,
+    )
+    p_dp, p_fp = m_dp.predict(X_va), m_fp.predict(X_va)
+    assert np.all(np.isfinite(p_dp))
+    np.testing.assert_allclose(p_dp, p_fp, rtol=1e-4, atol=1e-4)
+    assert np.corrcoef(p_dp, y_va)[0, 1] > 0.7
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize("use_weights", [False, True])
+def test_multigpu_rf_breiman_leaves_parity(tree_learner, use_weights):
+    """rf_breiman_leaves=True matches single-GPU parity across serial and feature-parallel."""
+    X_tr, _, y_bin, X_va, _, _ = _make_data(seed=202)
+    rng = np.random.default_rng(203)
+    w_tr = rng.uniform(0.5, 2.5, size=len(y_bin)).astype(np.float32) if use_weights else None
+    base = {
+        "device_type": "cuda",
+        "boosting": "rf",
+        "objective": "binary",
+        "rf_breiman_leaves": True,
+        "rf_leaf_smoothing": 5.0,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "seed": 31,
+        "bagging_seed": 37,
+        "verbose": -1,
+    }
+    d1 = flc.Dataset(X_tr, label=y_bin, weight=w_tr, params={"device_type": "cuda", "verbose": -1})
+    m1 = flc.train({**base, "num_gpu": 1}, d1, num_boost_round=10)
+
+    d2 = flc.Dataset(X_tr, label=y_bin, weight=w_tr, params={"device_type": "cuda", "verbose": -1})
+    m2 = flc.train({**base, "num_gpu": 2, "tree_learner": tree_learner}, d2, num_boost_round=10)
+
+    p1, p2 = m1.predict(X_va), m2.predict(X_va)
+    assert np.all(np.isfinite(p2))
+    np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize("objective", ["regression", "regression_l1"])
+@pytest.mark.parametrize("fixed_sep", [False, True])
+def test_multigpu_honest_trees_parity(tree_learner, objective, fixed_sep):
+    """honest=True matches single-GPU parity for both L2 and leaf-renewing L1 objectives."""
+    X_tr, y_tr, _, X_va, _, _ = _make_data(seed=303)
+    base = {
+        "device_type": "cuda",
+        "objective": objective,
+        "honest": True,
+        "honest_ratio_leaf_examples": 0.45,
+        "honest_fixed_separation": fixed_sep,
+        "honest_seed": 41,
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "deterministic": True,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "seed": 43,
+        "verbose": -1,
+    }
+    m1 = flc.train(
+        {**base, "num_gpu": 1}, flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}), 8
+    )
+    m2 = flc.train(
+        {**base, "num_gpu": 2, "tree_learner": tree_learner},
+        flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}),
+        8,
+    )
+    p1, p2 = m1.predict(X_va), m2.predict(X_va)
+    assert np.all(np.isfinite(p2))
+    np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+def test_multigpu_oblivious_trees_parity(tree_learner, quant_mode):
+    """tree_growth='oblivious' matches single-GPU parity across both quant modes and categorical features."""
+    X_tr, y_tr, _, X_va, _, _ = _make_data(seed=404)
+    rng = np.random.default_rng(405)
+    X_tr = X_tr.copy()
+    X_va = X_va.copy()
+    X_tr[:, 5] = rng.integers(0, 6, size=len(X_tr)).astype(np.float32)
+    X_va[:, 5] = rng.integers(0, 6, size=len(X_va)).astype(np.float32)
+    base = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "tree_growth": "oblivious",
+        "quant_mode": quant_mode,
+        "quant_bins": 64,
+        "quant_train_renew_leaf": True,
+        "max_depth": 5,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "deterministic": (quant_mode != "none"),
+        "seed": 53,
+        "verbose": -1,
+    }
+    d1 = flc.Dataset(X_tr, label=y_tr, categorical_feature=[5], params={"device_type": "cuda", "verbose": -1})
+    m1 = flc.train({**base, "num_gpu": 1}, d1, num_boost_round=10)
+    d2 = flc.Dataset(X_tr, label=y_tr, categorical_feature=[5], params={"device_type": "cuda", "verbose": -1})
+    m2 = flc.train({**base, "num_gpu": 2, "tree_learner": tree_learner}, d2, num_boost_round=10)
+    p1, p2 = m1.predict(X_va), m2.predict(X_va)
+    assert np.all(np.isfinite(p2))
+    np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+def test_multigpu_oblivious_cegb_parity(tree_learner):
+    """tree_growth='oblivious' with CEGB split + lazy penalties matches single-GPU parity."""
+    X_tr, y_tr, _, X_va, _, _ = _make_data(seed=414)
+    base = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "tree_growth": "oblivious",
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
+        "cegb_tradeoff": 1.0,
+        "cegb_penalty_split": 0.05,
+        "cegb_penalty_feature_lazy": [0.02] * X_tr.shape[1],
+        "deterministic": True,
+        "seed": 59,
+        "bagging_seed": 61,
+        "verbose": -1,
+    }
+    m1 = flc.train(
+        {**base, "num_gpu": 1}, flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}), 8
+    )
+    m2 = flc.train(
+        {**base, "num_gpu": 2, "tree_learner": tree_learner},
+        flc.Dataset(X_tr, label=y_tr, params={"device_type": "cuda", "verbose": -1}),
+        8,
+    )
+    p1, p2 = m1.predict(X_va), m2.predict(X_va)
+    assert np.all(np.isfinite(p2))
+    np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize("objective", ["regression", "lambdarank"])
+def test_multigpu_bagging_by_query_parity(tree_learner, objective):
+    """bagging_by_query=True with query-aligned row partitioning matches single-GPU parity."""
+    X_tr, y_tr, _, X_va, _, _ = _make_data(seed=505)
+    groups = [20] * (len(X_tr) // 20)
+    if objective == "lambdarank":
+        y_tr = np.digitize(y_tr, np.quantile(y_tr, [0.25, 0.5, 0.75])).astype(np.float32)
+    base = {
+        "device_type": "cuda",
+        "objective": objective,
+        "bagging_by_query": True,
+        "bagging_fraction": 0.75,
+        "bagging_freq": 1,
+        "quant_mode": "fixedpoint",
+        "quant_bins": 64,
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "min_data_in_leaf": 10,
+        "seed": 61,
+        "bagging_seed": 67,
+        "verbose": -1,
+    }
+    d1 = flc.Dataset(X_tr, label=y_tr, group=groups, params={"device_type": "cuda", "verbose": -1})
+    m1 = flc.train({**base, "num_gpu": 1}, d1, num_boost_round=8)
+    d2 = flc.Dataset(X_tr, label=y_tr, group=groups, params={"device_type": "cuda", "verbose": -1})
+    m2 = flc.train({**base, "num_gpu": 2, "tree_learner": tree_learner}, d2, num_boost_round=8)
+    p1, p2 = m1.predict(X_va), m2.predict(X_va)
+    assert np.all(np.isfinite(p2))
+    np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)

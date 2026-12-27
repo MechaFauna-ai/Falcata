@@ -166,7 +166,7 @@ struct NoThrowPinnedHostBuffer {
       return true;
     }
     Reset();
-    const cudaError_t err = cudaHostAlloc(
+    const cudaError_t err = AllocatePinnedHost(
         reinterpret_cast<void**>(&ptr), count * sizeof(T), flags);
     if (err != cudaSuccess) {
       (void)cudaGetLastError();
@@ -179,7 +179,7 @@ struct NoThrowPinnedHostBuffer {
   }
   void Reset() noexcept {
     if (ptr != nullptr) {
-      (void)cudaFreeHost(ptr);
+      (void)FreePinnedHost(ptr);
       ptr = nullptr;
       capacity = 0;
     }

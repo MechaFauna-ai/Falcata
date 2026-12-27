@@ -147,12 +147,12 @@ def test_inspect_booster_structure() -> None:
 
 
 def test_optimal_goals_and_hybrid_partitioning() -> None:
-    # 1. Shallow GBDT -> v-quickscorer / rapidscorer
+    # 1. Shallow GBDT -> v-quickscorer
     bst_shallow, X_s, _ = _train_regression_gbdt(num_leaves=15, num_boost_round=40)
     ref_s = bst_shallow.predict(X_s, device="cpu")
     opt_s = bst_shallow.compress("optimal", device="cpu")
     assert isinstance(opt_s, AutoCompressedModel)
-    assert opt_s.cpu_method in ("v-quickscorer", "rapidscorer")
+    assert opt_s.cpu_method == "v-quickscorer"
     assert opt_s.gpu_method == "none"
     np.testing.assert_allclose(opt_s.predict(X_s), ref_s, rtol=1e-5, atol=1e-5)
 
@@ -458,7 +458,7 @@ def test_optimal_wide_low_dedup_cost_guard() -> None:
         num_boost_round=80,
     )
     opt_sparse = bst_sparse.compress("optimal", device="cpu")
-    assert opt_sparse.cpu_method in ("rapidscorer", "v-quickscorer")
+    assert opt_sparse.cpu_method == "v-quickscorer"
     np.testing.assert_allclose(
         opt_sparse.predict(X_sparse[:64]), bst_sparse.predict(X_sparse[:64], device="cpu"), rtol=1e-6, atol=1e-6
     )

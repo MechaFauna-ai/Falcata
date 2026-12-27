@@ -122,7 +122,7 @@ params = {
 ```
 
 !!! note "CUDA constraint limits"
-    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on single-GPU training. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"` or `forcedsplits_filename` combined with `"intermediate"`. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"` or `"basic"` with `post_prune_gamma > 0`, and `cegb_penalty_feature_lazy` / `mape` require single-GPU (`num_gpu=1`).
+    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on both single- and multi-GPU training. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"` or `forcedsplits_filename` combined with `"intermediate"`. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"` or `"basic"` with `post_prune_gamma > 0`.
 
 ### Interaction Constraints
 
@@ -139,7 +139,7 @@ Features `0` and `1` may interact with each other, and `2`, `3`, `4` may interac
 ### Feature Cost, Forced Splits, Feature Neutralization & Nesterov Acceleration
 
 - `feature_contri`: Per-feature split-gain multipliers (default `1.0` per feature).
-- `cegb_tradeoff` (alias `penalties_coefficient`), `cegb_penalty_split`, `cegb_penalty_feature_lazy` (alias `per_object_feature_penalties`), `cegb_penalty_feature_coupled` (alias `first_feature_use_penalties`): Cost-Effective Gradient Boosting feature-acquisition penalties — supported on CPU and single-GPU CUDA for both leaf-wise and **oblivious** (`tree_growth="oblivious"`) trees (see [Advanced Features §25](advanced-features.md)).
+- `cegb_tradeoff` (alias `penalties_coefficient`), `cegb_penalty_split`, `cegb_penalty_feature_lazy` (alias `per_object_feature_penalties`), `cegb_penalty_feature_coupled` (alias `first_feature_use_penalties`): Cost-Effective Gradient Boosting feature-acquisition penalties — supported on CPU and CUDA (single- and multi-GPU) for both leaf-wise and **oblivious** (`tree_growth="oblivious"`) trees (see [Advanced Features §25](advanced-features.md)).
 - `forcedsplits_filename`: Path to a JSON file prescribing fixed top-of-tree splits.
 - **In-training Feature-Neutral Boosting** (`feature_neutral_lambda`, `feature_neutral_per_era`, `feature_neutral_max_features`): Projects out linear feature exposure from gradients during training on CPU and CUDA (see [Advanced Features §23](advanced-features.md)).
 - **Nesterov-Accelerated Gradient Boosting (AGB)** (`nesterov=True` with adaptive restart): Lookahead momentum boosting on CPU and CUDA (see [Advanced Features §15](advanced-features.md)).
@@ -161,8 +161,8 @@ params = {
 }
 ```
 
-- Runs 100% on GPU when `device_type="cuda"` with zero PCIe gradient traffic and deterministic fixed-order reductions.
-- Requires single-GPU (`num_gpu=1`) and non-leaf-renewal objectives (not `regression_l1`, `quantile`, or `mape`).
+- Runs 100% on GPU when `device_type="cuda"` (both single- and multi-GPU) with zero PCIe gradient traffic and deterministic fixed-order reductions.
+- Requires non-leaf-renewal objectives (not `regression_l1`, `quantile`, or `mape`).
 
 ### Langevin Gradient Noise & Model Shrinkage (`langevin`, `model_shrink_rate`)
 
