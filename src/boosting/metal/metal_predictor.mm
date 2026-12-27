@@ -3901,14 +3901,13 @@ struct MetalPredictor::Impl {
           }
         }
       }
-    }
-
-    if (!tail_computed && tail_rows > 0) {
-      tail_computed = true;
-      PredictOnCPU(gbdt_,
-                   static_cast<const uint8_t*>(data) + static_cast<size_t>(gpu_rows) * row_in_bytes,
-                   data_type, tail_rows, ncol, predict_type, range, view,
-                   out_result + static_cast<size_t>(gpu_rows) * num_out);
+      if (!tail_computed && tail_rows > 0) {
+        tail_computed = true;
+        PredictOnCPU(gbdt_,
+                     static_cast<const uint8_t*>(data) + static_cast<size_t>(gpu_rows) * row_in_bytes,
+                     data_type, tail_rows, ncol, predict_type, range, view,
+                     out_result + static_cast<size_t>(gpu_rows) * num_out);
+      }
     }
 
     if (need_host_convert && gpu_rows > 0) {

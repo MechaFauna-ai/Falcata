@@ -4207,7 +4207,8 @@ void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                     const double label_w_pos,
                                                     const data_size_t total_num_data,
                                                     const data_size_t* bag_indices,
-                                                    const data_size_t bag_cnt) const {
+                                                    const data_size_t bag_cnt,
+                                                    const uint8_t* /*cuda_row_mult*/) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }
