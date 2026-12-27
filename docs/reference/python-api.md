@@ -312,6 +312,7 @@ falcata.DiverseEnsemble(
     missing_summary="auto",                # "auto" | True | False
     include_linear_trees="auto",           # "auto" | True | False
     meta_learner=None,                     # None ("auto" on max/tabarena when compression=None, "linear" otherwise) | "linear" | "gbdt_residual" | "auto"
+    l2_eval_mode="fast",                   # "fast" (shared-L1 OOF gate) | "nested" (strictly outer-label-isolated nested CV gate, ~(nfold+1)x cost)
     batch_mode="all_at_once",              # "all_at_once" | "by_family"
     device_type="cuda",
     seed=42,
