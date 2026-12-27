@@ -79,6 +79,10 @@ bool Boosting::LoadFileToBoosting(Boosting* boosting, const char* filename) {
 
 Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename,
   const std::string& device_type, const int num_gpu) {
+  #ifndef USE_CUDA
+  (void)device_type;
+  (void)num_gpu;
+  #endif  // USE_CUDA
   if (filename == nullptr || filename[0] == '\0') {
     if (type == std::string("gbdt") || type == std::string("goss")) {
       #ifdef USE_CUDA
