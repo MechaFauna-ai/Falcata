@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Falcata contributors. Licensed under the MIT License.
 // Linux standalone test. Link only with cuda_utils.cpp, never with the real runtime.
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
@@ -73,8 +74,8 @@ cudaError_t cudaHostUnregister(void* ptr) {
 
 int main() {
   std::mt19937 rng(1197);
-  for (int attr : {-2, -1, int(cudaDevAttrIntegrated), int(cudaDevAttrPageableMemoryAccess),
-                   int(cudaDevAttrPageableMemoryAccessUsesHostPageTables), int(cudaDevAttrHostRegisterSupported)}) {
+  for (int attr : {-2, -1, static_cast<int>(cudaDevAttrIntegrated), static_cast<int>(cudaDevAttrPageableMemoryAccess),
+                   static_cast<int>(cudaDevAttrPageableMemoryAccessUsesHostPageTables), static_cast<int>(cudaDevAttrHostRegisterSupported)}) {
     missing = attr;
     for (int i = 0; i < 128; ++i) {
       fail_registration = i % 2 != 0;
