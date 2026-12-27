@@ -773,6 +773,7 @@ set(
       src/treelearner/feature_histogram.cpp
       src/boosting/boosting.cpp
       src/boosting/composite_boosting.cpp
+      src/boosting/ensemble_l2_stacker.cpp
       src/boosting/gbdt_model_binary.cpp
       src/boosting/gbdt_model_export.cpp
       src/boosting/gbdt_model_import.cpp
@@ -1406,6 +1407,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
+      tests/cpp_tests/test_ensemble_l2_stacker.cpp
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
