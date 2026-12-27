@@ -364,116 +364,173 @@ void FeatureNeutralizer::ApplyCUDA(const double* scores, score_t* gradients, sco
 
   if (!per_era_) {
     // 1. Global score mean on GPU.
-    if (has_w) {
-      FnGlobalScoreSumKernel<true><<<num_global_chunks_, kBlockSize>>>(
-          num_data_, scores, cuda_weights_, cuda_mean_partials_.RawData());
-    } else {
-      FnGlobalScoreSumKernel<false><<<num_global_chunks_, kBlockSize>>>(
-          num_data_, scores, nullptr, cuda_mean_partials_.RawData());
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    if (num_global_chunks_ > 0) {
+      if (has_w) {
+        FnGlobalScoreSumKernel<true><<<num_global_chunks_, kBlockSize>>>(
+            num_data_, scores, cuda_weights_, cuda_mean_partials_.RawData());
+      } else {
+        FnGlobalScoreSumKernel<false><<<num_global_chunks_, kBlockSize>>>(
+            num_data_, scores, nullptr, cuda_mean_partials_.RawData());
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-    FnGlobalReduceMeanKernel<<<1, 1>>>(
-        num_global_chunks_, 1.0 / total_weight_,
-        cuda_mean_partials_.RawDataReadOnly(), cuda_smean_.RawData());
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      FnGlobalReduceMeanKernel<<<1, 1>>>(
+          num_global_chunks_, 1.0 / total_weight_,
+          cuda_mean_partials_.RawDataReadOnly(), cuda_smean_.RawData());
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemset(cuda_smean_.RawData(), 0, sizeof(double)));
+    }
+#ifdef USE_NCCL
+    if (nccl_comm_ != nullptr) {
+      NCCLAllReduce<double>(cuda_smean_.RawDataReadOnly(), cuda_smean_.RawData(), 1,
+                            ncclFloat64, ncclSum, nccl_comm_, nullptr);
+    }
+#endif  // USE_NCCL
 
     // 2. Per-feature exposure dots & alpha on GPU.
-    dim3 dot_grid(static_cast<uint32_t>(num_global_chunks_), grid_y, 1u);
-    if (has_w) {
-      FnGlobalDotChunkKernel<true><<<dot_grid, kBlockSize>>>(
-          num_data_, num_features_, num_global_chunks_, cuda_x_hat_.RawDataReadOnly(),
-          scores, cuda_smean_.RawDataReadOnly(), cuda_weights_, cuda_dot_partials_.RawData());
-    } else {
-      FnGlobalDotChunkKernel<false><<<dot_grid, kBlockSize>>>(
-          num_data_, num_features_, num_global_chunks_, cuda_x_hat_.RawDataReadOnly(),
-          scores, cuda_smean_.RawDataReadOnly(), nullptr, cuda_dot_partials_.RawData());
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    if (num_global_chunks_ > 0) {
+      dim3 dot_grid(static_cast<uint32_t>(num_global_chunks_), grid_y, 1u);
+      if (has_w) {
+        FnGlobalDotChunkKernel<true><<<dot_grid, kBlockSize>>>(
+            num_data_, num_features_, num_global_chunks_, cuda_x_hat_.RawDataReadOnly(),
+            scores, cuda_smean_.RawDataReadOnly(), cuda_weights_, cuda_dot_partials_.RawData());
+      } else {
+        FnGlobalDotChunkKernel<false><<<dot_grid, kBlockSize>>>(
+            num_data_, num_features_, num_global_chunks_, cuda_x_hat_.RawDataReadOnly(),
+            scores, cuda_smean_.RawDataReadOnly(), nullptr, cuda_dot_partials_.RawData());
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-    const uint32_t alpha_blocks = CUDABlockCount(num_features_, 128);
-    FnGlobalReduceAlphaKernel<<<alpha_blocks, 128>>>(
-        num_features_, num_global_chunks_, lambda_ / (global_gamma_ * total_weight_),
-        cuda_dot_partials_.RawDataReadOnly(), cuda_alpha_.RawData());
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      const uint32_t alpha_blocks = CUDABlockCount(num_features_, 128);
+      FnGlobalReduceAlphaKernel<<<alpha_blocks, 128>>>(
+          num_features_, num_global_chunks_, lambda_ / (global_gamma_ * total_weight_),
+          cuda_dot_partials_.RawDataReadOnly(), cuda_alpha_.RawData());
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemset(cuda_alpha_.RawData(), 0,
+                                      static_cast<size_t>(num_features_) * sizeof(double)));
+    }
+#ifdef USE_NCCL
+    if (nccl_comm_ != nullptr) {
+      NCCLAllReduce<double>(cuda_alpha_.RawDataReadOnly(), cuda_alpha_.RawData(),
+                            static_cast<size_t>(num_features_), ncclFloat64, ncclSum,
+                            nccl_comm_, nullptr);
+    }
+#endif  // USE_NCCL
 
     // 3. Apply gradient & Hessian updates on GPU.
-    const uint32_t apply_blocks = CUDABlockCount(num_data_, kBlockSize);
-    if (has_w) {
-      FnGlobalApplyKernel<true><<<apply_blocks, kBlockSize>>>(
-          num_data_, num_features_, hess_lambda_, cuda_x_hat_.RawDataReadOnly(),
-          cuda_alpha_.RawDataReadOnly(), cuda_weights_, gradients, hessians);
-    } else {
-      FnGlobalApplyKernel<false><<<apply_blocks, kBlockSize>>>(
-          num_data_, num_features_, hess_lambda_, cuda_x_hat_.RawDataReadOnly(),
-          cuda_alpha_.RawDataReadOnly(), nullptr, gradients, hessians);
+    if (num_data_ > 0) {
+      const uint32_t apply_blocks = CUDABlockCount(num_data_, kBlockSize);
+      if (has_w) {
+        FnGlobalApplyKernel<true><<<apply_blocks, kBlockSize>>>(
+            num_data_, num_features_, hess_lambda_, cuda_x_hat_.RawDataReadOnly(),
+            cuda_alpha_.RawDataReadOnly(), cuda_weights_, gradients, hessians);
+      } else {
+        FnGlobalApplyKernel<false><<<apply_blocks, kBlockSize>>>(
+            num_data_, num_features_, hess_lambda_, cuda_x_hat_.RawDataReadOnly(),
+            cuda_alpha_.RawDataReadOnly(), nullptr, gradients, hessians);
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
     }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   } else {
-    if (total_era_blocks_ <= 0) return;
+#ifdef USE_NCCL
+    const bool use_nccl = (nccl_comm_ != nullptr);
+#else
+    const bool use_nccl = false;
+#endif  // USE_NCCL
+    if (total_era_blocks_ <= 0 && !use_nccl) return;
     // 1. Per-era score mean on GPU.
-    if (has_w) {
-      FnEraScoreSumKernel<true><<<total_era_blocks_, kBlockSize>>>(
-          cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
-          cuda_block_ends_.RawDataReadOnly(), scores, cuda_weights_, cuda_mean_partials_.RawData());
-    } else {
-      FnEraScoreSumKernel<false><<<total_era_blocks_, kBlockSize>>>(
-          cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
-          cuda_block_ends_.RawDataReadOnly(), scores, nullptr, cuda_mean_partials_.RawData());
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    if (total_era_blocks_ > 0) {
+      if (has_w) {
+        FnEraScoreSumKernel<true><<<total_era_blocks_, kBlockSize>>>(
+            cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+            cuda_block_ends_.RawDataReadOnly(), scores, cuda_weights_, cuda_mean_partials_.RawData());
+      } else {
+        FnEraScoreSumKernel<false><<<total_era_blocks_, kBlockSize>>>(
+            cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+            cuda_block_ends_.RawDataReadOnly(), scores, nullptr, cuda_mean_partials_.RawData());
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-    const uint32_t mean_blocks = CUDABlockCount(num_eras_, 128);
-    FnEraReduceMeanKernel<<<mean_blocks, 128>>>(
-        num_eras_, cuda_era_valid_.RawDataReadOnly(), cuda_era_block_offsets_.RawDataReadOnly(),
-        cuda_era_wsum_.RawDataReadOnly(), cuda_mean_partials_.RawDataReadOnly(), cuda_smean_.RawData());
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      const uint32_t mean_blocks = CUDABlockCount(num_eras_, 128);
+      FnEraReduceMeanKernel<<<mean_blocks, 128>>>(
+          num_eras_, cuda_era_valid_.RawDataReadOnly(), cuda_era_block_offsets_.RawDataReadOnly(),
+          cuda_era_wsum_.RawDataReadOnly(), cuda_mean_partials_.RawDataReadOnly(), cuda_smean_.RawData());
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemset(cuda_smean_.RawData(), 0,
+                                      static_cast<size_t>(num_eras_) * sizeof(double)));
+    }
+#ifdef USE_NCCL
+    if (nccl_comm_ != nullptr) {
+      NCCLAllReduce<double>(cuda_smean_.RawDataReadOnly(), cuda_smean_.RawData(),
+                            static_cast<size_t>(num_eras_), ncclFloat64, ncclSum,
+                            nccl_comm_, nullptr);
+    }
+#endif  // USE_NCCL
 
     // 2. Per-era, per-feature exposure dots & alpha on GPU.
-    dim3 dot_grid(static_cast<uint32_t>(total_era_blocks_), grid_y, 1u);
-    if (has_w) {
-      FnEraDotBlockKernel<true><<<dot_grid, kBlockSize>>>(
-          num_data_, num_features_, total_era_blocks_, cuda_era_rows_.RawDataReadOnly(),
-          cuda_block_starts_.RawDataReadOnly(), cuda_block_ends_.RawDataReadOnly(),
-          cuda_block_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
-          cuda_smean_.RawDataReadOnly(), cuda_x_hat_.RawDataReadOnly(), scores,
-          cuda_weights_, cuda_dot_partials_.RawData());
-    } else {
-      FnEraDotBlockKernel<false><<<dot_grid, kBlockSize>>>(
-          num_data_, num_features_, total_era_blocks_, cuda_era_rows_.RawDataReadOnly(),
-          cuda_block_starts_.RawDataReadOnly(), cuda_block_ends_.RawDataReadOnly(),
-          cuda_block_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
-          cuda_smean_.RawDataReadOnly(), cuda_x_hat_.RawDataReadOnly(), scores,
-          nullptr, cuda_dot_partials_.RawData());
-    }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    if (total_era_blocks_ > 0) {
+      dim3 dot_grid(static_cast<uint32_t>(total_era_blocks_), grid_y, 1u);
+      if (has_w) {
+        FnEraDotBlockKernel<true><<<dot_grid, kBlockSize>>>(
+            num_data_, num_features_, total_era_blocks_, cuda_era_rows_.RawDataReadOnly(),
+            cuda_block_starts_.RawDataReadOnly(), cuda_block_ends_.RawDataReadOnly(),
+            cuda_block_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
+            cuda_smean_.RawDataReadOnly(), cuda_x_hat_.RawDataReadOnly(), scores,
+            cuda_weights_, cuda_dot_partials_.RawData());
+      } else {
+        FnEraDotBlockKernel<false><<<dot_grid, kBlockSize>>>(
+            num_data_, num_features_, total_era_blocks_, cuda_era_rows_.RawDataReadOnly(),
+            cuda_block_starts_.RawDataReadOnly(), cuda_block_ends_.RawDataReadOnly(),
+            cuda_block_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
+            cuda_smean_.RawDataReadOnly(), cuda_x_hat_.RawDataReadOnly(), scores,
+            nullptr, cuda_dot_partials_.RawData());
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-    const int64_t total_alpha = static_cast<int64_t>(num_eras_) * static_cast<int64_t>(num_features_);
-    const uint32_t alpha_blocks = static_cast<uint32_t>(
-        std::min<int64_t>((total_alpha + 127) / 128, 65535));
-    FnEraReduceAlphaKernel<<<alpha_blocks, 128>>>(
-        num_eras_, num_features_, total_era_blocks_, lambda_,
-        cuda_era_valid_.RawDataReadOnly(), cuda_era_block_offsets_.RawDataReadOnly(),
-        cuda_era_wsum_.RawDataReadOnly(), cuda_era_gamma_.RawDataReadOnly(),
-        cuda_dot_partials_.RawDataReadOnly(), cuda_alpha_.RawData());
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      const int64_t total_alpha = static_cast<int64_t>(num_eras_) * static_cast<int64_t>(num_features_);
+      const uint32_t alpha_blocks = static_cast<uint32_t>(
+          std::min<int64_t>((total_alpha + 127) / 128, 65535));
+      FnEraReduceAlphaKernel<<<alpha_blocks, 128>>>(
+          num_eras_, num_features_, total_era_blocks_, lambda_,
+          cuda_era_valid_.RawDataReadOnly(), cuda_era_block_offsets_.RawDataReadOnly(),
+          cuda_era_wsum_.RawDataReadOnly(), cuda_era_gamma_.RawDataReadOnly(),
+          cuda_dot_partials_.RawDataReadOnly(), cuda_alpha_.RawData());
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemset(
+          cuda_alpha_.RawData(), 0,
+          static_cast<size_t>(num_eras_) * static_cast<size_t>(num_features_) * sizeof(double)));
+    }
+#ifdef USE_NCCL
+    if (nccl_comm_ != nullptr) {
+      NCCLAllReduce<double>(
+          cuda_alpha_.RawDataReadOnly(), cuda_alpha_.RawData(),
+          static_cast<size_t>(num_eras_) * static_cast<size_t>(num_features_),
+          ncclFloat64, ncclSum, nccl_comm_, nullptr);
+    }
+#endif  // USE_NCCL
 
     // 3. Apply per-era gradient & Hessian updates on GPU.
-    const uint32_t apply_blocks = CUDABlockCount(num_data_, kBlockSize);
-    if (has_w) {
-      FnEraApplyKernel<true><<<apply_blocks, kBlockSize>>>(
-          num_data_, num_features_, hess_lambda_, cuda_era_rows_.RawDataReadOnly(),
-          cuda_pos_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
-          cuda_x_hat_.RawDataReadOnly(), cuda_alpha_.RawDataReadOnly(),
-          cuda_weights_, gradients, hessians);
-    } else {
-      FnEraApplyKernel<false><<<apply_blocks, kBlockSize>>>(
-          num_data_, num_features_, hess_lambda_, cuda_era_rows_.RawDataReadOnly(),
-          cuda_pos_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
-          cuda_x_hat_.RawDataReadOnly(), cuda_alpha_.RawDataReadOnly(),
-          nullptr, gradients, hessians);
+    if (num_data_ > 0) {
+      const uint32_t apply_blocks = CUDABlockCount(num_data_, kBlockSize);
+      if (has_w) {
+        FnEraApplyKernel<true><<<apply_blocks, kBlockSize>>>(
+            num_data_, num_features_, hess_lambda_, cuda_era_rows_.RawDataReadOnly(),
+            cuda_pos_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
+            cuda_x_hat_.RawDataReadOnly(), cuda_alpha_.RawDataReadOnly(),
+            cuda_weights_, gradients, hessians);
+      } else {
+        FnEraApplyKernel<false><<<apply_blocks, kBlockSize>>>(
+            num_data_, num_features_, hess_lambda_, cuda_era_rows_.RawDataReadOnly(),
+            cuda_pos_era_.RawDataReadOnly(), cuda_era_valid_.RawDataReadOnly(),
+            cuda_x_hat_.RawDataReadOnly(), cuda_alpha_.RawDataReadOnly(),
+            nullptr, gradients, hessians);
+      }
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
     }
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
 }
 

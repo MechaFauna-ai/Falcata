@@ -385,6 +385,59 @@ notably, use Ninja (not the VS generator), and if `nvcc` rejects your MSVC as an
 "unsupported Microsoft Visual Studio version" add
 `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
 
+### Apple Silicon (Metal)
+
+On Apple Silicon macOS (`arm64` with AppleClang), CMake enables the native Metal
+backend by default (`USE_METAL=ON`, `OFF` on Intel macOS and other platforms).
+Embedded Metal Shading Language (MSL) kernels are compiled at runtime via
+`MTLDevice newLibraryWithSource:` and cached per process — only macOS Command
+Line Tools are required, with zero Xcode IDE or offline `xcrun metal` toolchain
+needed.
+
+```bash
+# Build and install the Python package with Metal enabled (or --nometal for CPU-only)
+sh build-python.sh install --metal
+sh build-python.sh install --nometal
+```
+
+Or build the shared library directly with CMake and install against it:
+
+```bash
+cmake -B build -S . -G Ninja -DUSE_METAL=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+sh ./build-python.sh install --precompile
+```
+
+Select Metal with `device_type="metal"` for training (supporting `quant_mode`
+`"none"`, `"fixedpoint"`, and `"stochastic"`, numerical and categorical
+features, regression, binary, multiclass, `boosting="rf"`, forced splits,
+`quant_train_renew_leaf`, and `post_prune_gamma`; `tree_learner=serial` only,
+and `linear_tree=true` falls back to CPU) and `device="metal"` for dense
+prediction (or `device=None` to auto-dispatch Metal-trained models; pass
+`deterministic=True` for exact IEEE-754 double tree-order summation that is
+bit-identical to `device="cpu"`):
+
+```python
+import falcata as flc
+
+ds = flc.Dataset(X_train, label=y_train, params={"device_type": "metal"})
+model = flc.train(
+    {
+        "objective": "regression",
+        "device_type": "metal",
+        "max_depth": 8,
+        "num_leaves": 255,
+        "quant_mode": "fixedpoint",
+    },
+    ds,
+    num_boost_round=100,
+)
+preds = model.predict(X_test, device="metal")
+```
+
+See `benchmarks/apple_silicon_bench.py` for Apple Silicon training and
+inference benchmarks comparing Metal against multi-threaded CPU.
+
 Falcata installs under its own name only, so it coexists with stock LightGBM in
 one environment; `import lightgbm` keeps resolving to LightGBM.
 

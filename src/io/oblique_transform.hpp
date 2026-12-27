@@ -831,6 +831,86 @@ inline void ObliqueGatherSampleRowsCUDA(const void*,
 }
 #endif
 
+#ifdef USE_METAL
+void ObliqueTransformMetalRankGauss(const void* data,
+                                    int data_type,
+                                    int64_t nrow,
+                                    int32_t ncol,
+                                    int64_t row_stride,
+                                    int64_t col_stride,
+                                    int32_t num_proj,
+                                    const int64_t* proj_offsets,
+                                    const int32_t* proj_cols,
+                                    const float* proj_weights,
+                                    const float* center,
+                                    const float* scale,
+                                    const int64_t* rg_offsets,
+                                    const float* rg_knots_x,
+                                    const float* rg_knots_z,
+                                    int copy_orig,
+                                    int out_dtype,
+                                    void* out,
+                                    int device_id);
+
+void ObliqueTransformMetal(const void* data,
+                           int data_type,
+                           int64_t nrow,
+                           int32_t ncol,
+                           int64_t row_stride,
+                           int64_t col_stride,
+                           int32_t num_proj,
+                           const int64_t* proj_offsets,
+                           const int32_t* proj_cols,
+                           const float* proj_weights,
+                           const float* center,
+                           const float* scale,
+                           int copy_orig,
+                           int out_dtype,
+                           void* out,
+                           int device_id);
+#else
+inline void ObliqueTransformMetalRankGauss(const void*,
+                                           int,
+                                           int64_t,
+                                           int32_t,
+                                           int64_t,
+                                           int64_t,
+                                           int32_t,
+                                           const int64_t*,
+                                           const int32_t*,
+                                           const float*,
+                                           const float*,
+                                           const float*,
+                                           const int64_t*,
+                                           const float*,
+                                           const float*,
+                                           int,
+                                           int,
+                                           void*,
+                                           int) {
+  Log::Fatal("FLC_ObliqueTransformMetalRankGauss: Falcata was not built with Metal support.");
+}
+
+inline void ObliqueTransformMetal(const void*,
+                                  int,
+                                  int64_t,
+                                  int32_t,
+                                  int64_t,
+                                  int64_t,
+                                  int32_t,
+                                  const int64_t*,
+                                  const int32_t*,
+                                  const float*,
+                                  const float*,
+                                  const float*,
+                                  int,
+                                  int,
+                                  void*,
+                                  int) {
+  Log::Fatal("FLC_ObliqueTransformMetal: Falcata was not built with Metal support.");
+}
+#endif
+
 namespace oblique_detail {
 
 // Fixed-algorithm SplitMix64 PRNG for bit-identical cross-platform and CPU/CUDA pools.

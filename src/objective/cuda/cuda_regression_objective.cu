@@ -8,6 +8,9 @@
 #ifdef USE_CUDA
 
 #include "cuda_regression_objective.hpp"
+#ifdef USE_NCCL
+#include "cuda_nccl_quantile_renew.hpp"
+#endif  // USE_NCCL
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/falcata_plan.h>
@@ -872,6 +875,16 @@ void CUDARegressionL1loss::LaunchRenewTreeOutputCUDAKernel(
   if (num_leaves <= 0) {
     return;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score, cuda_labels_, cuda_weights_,
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, 0.5, leaf_value);
+    return;
+  }
+#endif  // USE_NCCL
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_RegressionL1<false><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 2>>>(
       score,
@@ -1536,6 +1549,16 @@ void CUDARegressionQuantileloss::LaunchRenewTreeOutputCUDAKernel(
   if (num_leaves <= 0) {
     return;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score, cuda_labels_, cuda_weights_,
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, alpha_, leaf_value);
+    return;
+  }
+#endif  // USE_NCCL
   if (cuda_weights_ == nullptr) {
     RenewTreeOutputCUDAKernel_RegressionQuantile<false><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 2>>>(
       score,
@@ -1774,6 +1797,16 @@ void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
   if (num_leaves <= 0) {
     return;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLRenewTreeOutputQuantileCUDA(
+        nccl_communicator_, score, cuda_labels_, cuda_label_weight_.RawDataReadOnly(),
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        num_leaves, 0.5, leaf_value);
+    return;
+  }
+#endif  // USE_NCCL
   RenewTreeOutputCUDAKernel_RegressionQuantile<true><<<num_leaves, GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 4>>>(
       score,
       cuda_labels_,
