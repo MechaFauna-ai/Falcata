@@ -242,6 +242,23 @@ class CUDABestSplitFinder {
     }
   }
 
+  void CopyLeafVecPayloadToHost(const int leaf_index, std::vector<double>* out) const {
+    CHECK_GT(vec_num_targets_, 1);
+    CHECK_GE(leaf_index, 0);
+    const size_t stride = static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_);
+    const size_t offset = static_cast<size_t>(leaf_index) * stride;
+    CHECK_LE(offset + stride, cuda_vec_payload_leaf_.Size());
+    out->resize(stride);
+    if (exec_stream_ != nullptr) {
+      CopyFromCUDADeviceToHostAsync<double>(out->data(),
+        cuda_vec_payload_leaf_.RawDataReadOnly() + offset, stride, exec_stream_, __FILE__, __LINE__);
+      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+    } else {
+      CopyFromCUDADeviceToHost<double>(out->data(),
+        cuda_vec_payload_leaf_.RawDataReadOnly() + offset, stride, __FILE__, __LINE__);
+    }
+  }
+
   // host-side penalty (feature_contri) for the given inner feature index
   double GetFeaturePenalty(int inner_feature_index) const;
 
@@ -404,7 +421,8 @@ class CUDABestSplitFinder {
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs,
     const CUDALeafSplitsStruct* plane_slab,
-    const VectorQuantArgs& quant);
+    const VectorQuantArgs& quant,
+    const bool gate_on_desc_counts = false);
 
   const CUDASplitInfo* FindBestFromAllSplits(
     const int cur_num_leaves,
@@ -860,7 +878,8 @@ class CUDABestSplitFinder {
   void UploadLeafBestSplit(const int leaf_index,
                            const CUDASplitInfo& host_info,
                            const std::vector<uint32_t>* cat_inner = nullptr,
-                           const std::vector<int>* cat_real = nullptr) {
+                           const std::vector<int>* cat_real = nullptr,
+                           const std::vector<double>* vec_payload = nullptr) {
     CHECK_GE(leaf_index, 0);
     CUDASplitInfo staged = host_info;
     staged.ScrubDevicePointers();
@@ -893,17 +912,32 @@ class CUDABestSplitFinder {
     } else {
       staged.num_cat_threshold = 0;
     }
+    if (vec_num_targets_ > 1 && cuda_vec_payload_leaf_.Size() > 0) {
+      const size_t stride = static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_);
+      double* dst_vec = cuda_vec_payload_leaf_.RawData() + static_cast<size_t>(leaf_index) * stride;
+      staged.vec_payload = dst_vec;
+      if (staged.is_valid && vec_payload != nullptr && vec_payload->size() >= stride) {
+        staged.num_vec_targets = vec_num_targets_;
+        CopyFromHostToCUDADevice<double>(dst_vec, vec_payload->data(), stride, __FILE__, __LINE__);
+      } else {
+        staged.num_vec_targets = 0;
+      }
+    } else {
+      staged.vec_payload = nullptr;
+      staged.num_vec_targets = 0;
+    }
     CopyFromHostToCUDADevice<CUDASplitInfo>(
         cuda_leaf_best_split_info_.RawData() + leaf_index, &staged, 1, __FILE__, __LINE__);
   }
 
   /*! \brief feature-parallel: overwrite the device leaf cache's first num_leaves entries with the
-   *  host-merged winners, patching each leaf's threshold slab pointer on THIS rank's GPU.
+   *  host-merged winners, patching each leaf's threshold and vector payload slab pointers on THIS rank's GPU.
    *  Exception-safe: never frees finder-owned slabs. */
   void UploadLeafBestSplits(const CUDASplitInfo* host_infos,
                             const int num_leaves,
                             const std::vector<std::vector<uint32_t>>* cat_inner_per_leaf = nullptr,
-                            const std::vector<std::vector<int>>* cat_real_per_leaf = nullptr) {
+                            const std::vector<std::vector<int>>* cat_real_per_leaf = nullptr,
+                            const std::vector<double>* vec_payload_flat = nullptr) {
     std::vector<CUDASplitInfo> staged(static_cast<size_t>(num_leaves));
     struct ScrubVecGuard {
       std::vector<CUDASplitInfo>* v;
@@ -916,6 +950,10 @@ class CUDABestSplitFinder {
     const bool has_cat_slabs =
         max_num_categories_in_split_ > 0 && cuda_cat_threshold_leaf_.Size() > 0 &&
         cuda_cat_threshold_real_leaf_.Size() > 0;
+    const bool has_vec_slabs = (vec_num_targets_ > 1 && cuda_vec_payload_leaf_.Size() > 0);
+    const size_t vec_stride = has_vec_slabs
+        ? static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_)
+        : 0;
     for (int leaf = 0; leaf < num_leaves; ++leaf) {
       staged[static_cast<size_t>(leaf)] = host_infos[leaf];
       staged[static_cast<size_t>(leaf)].ScrubDevicePointers();
@@ -946,6 +984,21 @@ class CUDABestSplitFinder {
       } else {
         staged[static_cast<size_t>(leaf)].num_cat_threshold = 0;
       }
+      if (has_vec_slabs) {
+        staged[static_cast<size_t>(leaf)].vec_payload =
+            cuda_vec_payload_leaf_.RawData() + static_cast<size_t>(leaf) * vec_stride;
+        staged[static_cast<size_t>(leaf)].num_vec_targets =
+            (staged[static_cast<size_t>(leaf)].is_valid && vec_payload_flat != nullptr) ? vec_num_targets_ : 0;
+      } else {
+        staged[static_cast<size_t>(leaf)].vec_payload = nullptr;
+        staged[static_cast<size_t>(leaf)].num_vec_targets = 0;
+      }
+    }
+    if (has_vec_slabs && vec_payload_flat != nullptr && num_leaves > 0) {
+      const size_t total_vec = static_cast<size_t>(num_leaves) * vec_stride;
+      CHECK_GE(vec_payload_flat->size(), total_vec);
+      CopyFromHostToCUDADevice<double>(
+          cuda_vec_payload_leaf_.RawData(), vec_payload_flat->data(), total_vec, __FILE__, __LINE__);
     }
     CopyFromHostToCUDADevice<CUDASplitInfo>(
       cuda_leaf_best_split_info_.RawData(), staged.data(),

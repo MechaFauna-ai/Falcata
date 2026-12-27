@@ -1656,11 +1656,16 @@ TEST(CUDANCCLFoundations, ConfigDeterministicMultiGPUAutoQuantGate) {
     EXPECT_TRUE(cfg.use_quantized_grad);
     EXPECT_EQ(cfg.quant_mode, "fixedpoint");
   }
-  // linear_tree=true with num_gpu > 1 is still rejected at config time (until lifted).
-  {
-    EXPECT_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"linear_tree", "true"}}),
-                 std::runtime_error);
-  }
+  // Final lifted multi-GPU modes parse cleanly with num_gpu > 1.
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"linear_tree", "true"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"linear_tree", "true"},
+                         {"tree_learner", "feature"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"linear_tree", "true"},
+                         {"linear_split_gain", "true"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"split_axis", "sparse_oblique"},
+                         {"quant_mode", "none"}}));
+  EXPECT_NO_THROW(parse({{"device_type", "cuda"}, {"num_gpu", "2"}, {"tree_mode", "vector_leaf"},
+                         {"objective", "multi_regression"}, {"num_class", "3"}}));
 }
 
 TEST(CUDANCCLFoundations, FeatureParallelBroadcastForcedSplit) {
@@ -2829,6 +2834,387 @@ TEST(CUDANCCLFoundations, SingleRankNCCLRemainingP1Regressions) {
     auto p2 = pred_all(&nccl);
     for (int i = 0; i < kN; ++i) {
       EXPECT_NEAR(p2[i], p1[i], 1e-4) << "fairgbm reset_config idx=" << i;
+    }
+  }
+}
+
+TEST(CUDANCCLFoundations, FeatureParallelMergePLAndObliqueAndVecPayload) {
+  // 1. MergePLSplit deterministic tie-break on inner_feature + cat_bins propagation.
+  {
+    constexpr int kRanks = 3;
+    Falcata::FeatureParallelMergeState state(kRanks);
+    std::vector<Falcata::PLSplitCandidate> out_cand(kRanks);
+    std::vector<std::vector<uint32_t>> out_cats(kRanks);
+    std::vector<std::thread> threads;
+    for (int r = 0; r < kRanks; ++r) {
+      threads.emplace_back([&, r]() {
+        Falcata::PLSplitCandidate c;
+        std::vector<uint32_t> cats;
+        if (r == 0) {
+          c.valid = 1u;
+          c.gain = 10.0;
+          c.inner_feature = 4;
+        } else if (r == 1) {
+          c.valid = 1u;
+          c.gain = 12.5;
+          c.inner_feature = 3;
+          c.is_categorical = 1u;
+          c.cat_num_left = 2;
+          cats = {1u, 4u};
+        } else {
+          c.valid = 1u;
+          c.gain = 12.5;
+          c.inner_feature = 7;
+        }
+        state.MergePLSplit(r, /*leaf_idx=*/0, &c, &cats);
+        out_cand[static_cast<size_t>(r)] = c;
+        out_cats[static_cast<size_t>(r)] = cats;
+      });
+    }
+    for (auto& t : threads) t.join();
+    for (int r = 0; r < kRanks; ++r) {
+      EXPECT_EQ(out_cand[static_cast<size_t>(r)].valid, 1u);
+      EXPECT_EQ(out_cand[static_cast<size_t>(r)].inner_feature, 3);
+      EXPECT_DOUBLE_EQ(out_cand[static_cast<size_t>(r)].gain, 12.5);
+      EXPECT_EQ(out_cats[static_cast<size_t>(r)], (std::vector<uint32_t>{1u, 4u}));
+    }
+  }
+  // 2. MergeObliqueBatch deterministic tie-break on best_proj across 2 leaves.
+  {
+    constexpr int kRanks = 3;
+    Falcata::FeatureParallelMergeState state(kRanks);
+    std::vector<std::vector<Falcata::FeatureParallelMergeState::ObliqueLeafWinner>> outs(kRanks);
+    std::vector<std::thread> threads;
+    for (int r = 0; r < kRanks; ++r) {
+      threads.emplace_back([&, r]() {
+        std::vector<Falcata::FeatureParallelMergeState::ObliqueLeafWinner> w(2);
+        if (r == 0) {
+          w[0] = {5, 8.0, 0.5};
+          w[1] = {10, 4.0, -0.2};
+        } else if (r == 1) {
+          w[0] = {2, 8.0, 0.25};
+          w[1] = {11, 9.5, 1.25};
+        } else {
+          w[0] = {-1, -1e30, 0.0};
+          w[1] = {9, 9.5, 0.75};
+        }
+        state.MergeObliqueBatch(r, /*batch_tag=*/0, &w);
+        outs[static_cast<size_t>(r)] = w;
+      });
+    }
+    for (auto& t : threads) t.join();
+    for (int r = 0; r < kRanks; ++r) {
+      EXPECT_EQ(outs[static_cast<size_t>(r)][0].best_proj, 2);
+      EXPECT_DOUBLE_EQ(outs[static_cast<size_t>(r)][0].threshold, 0.25);
+      EXPECT_EQ(outs[static_cast<size_t>(r)][1].best_proj, 9);
+      EXPECT_DOUBLE_EQ(outs[static_cast<size_t>(r)][1].threshold, 0.75);
+    }
+  }
+}
+
+TEST(CUDANCCLFoundations, SingleRankNCCLFinalModesRegressions) {
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 not available on this host";
+  }
+  constexpr int kN = 160;
+  constexpr int kF = 6;
+  std::mt19937 rng(2026);
+  std::normal_distribution<double> norm_dist(0.0, 1.0);
+  std::vector<double> X(static_cast<size_t>(kN) * kF);
+  std::vector<double> X_view2(static_cast<size_t>(kN) * kF);
+  std::vector<Falcata::label_t> y_reg(kN);
+  std::vector<Falcata::label_t> y_multi(static_cast<size_t>(kN) * 3);
+  std::vector<Falcata::label_t> y_mc(kN);
+  for (int i = 0; i < kN; ++i) {
+    for (int f = 0; f < kF; ++f) {
+      const double v = norm_dist(rng);
+      X[static_cast<size_t>(i) * kF + f] = v;
+      X_view2[static_cast<size_t>(i) * kF + f] = v * 0.9 + 0.1 * norm_dist(rng);
+    }
+    const double x0 = X[static_cast<size_t>(i) * kF + 0];
+    const double x1 = X[static_cast<size_t>(i) * kF + 1];
+    const double x2 = X[static_cast<size_t>(i) * kF + 2];
+    y_reg[i] = static_cast<Falcata::label_t>(2.0 * x0 - 1.5 * x1 + 0.5 * x2 + 0.2 * norm_dist(rng));
+    y_multi[static_cast<size_t>(i) * 3 + 0] = static_cast<Falcata::label_t>(1.5 * x0 - 0.5 * x1);
+    y_multi[static_cast<size_t>(i) * 3 + 1] = static_cast<Falcata::label_t>(-1.0 * x1 + 0.8 * x2);
+    y_multi[static_cast<size_t>(i) * 3 + 2] = static_cast<Falcata::label_t>(0.5 * x0 + 1.2 * x2);
+    const double s0 = x0;
+    const double s1 = -x1;
+    const double s2 = 0.7 * x2;
+    y_mc[i] = (s0 >= s1 && s0 >= s2) ? 0.0f : ((s1 >= s2) ? 1.0f : 2.0f);
+  }
+  // Inject a NaN into X to exercise linear_contains_nan_ NCCL AllReduce too.
+  X[0 * kF + 3] = std::numeric_limits<double>::quiet_NaN();
+
+  auto build_ds = [&](const std::vector<double>& mat, const std::vector<Falcata::label_t>& y,
+                      const std::string& ds_params) {
+    Falcata::Config dcfg;
+    auto dm = Falcata::Config::Str2Map(ds_params.c_str());
+    dcfg.Set(dm);
+    Falcata::DatasetLoader loader(dcfg, nullptr, 1, nullptr);
+    std::vector<std::vector<double>> samples(kF);
+    std::vector<std::vector<int>> sidxs(kF);
+    for (int f = 0; f < kF; ++f) {
+      samples[f].resize(kN);
+      sidxs[f].resize(kN);
+      for (int i = 0; i < kN; ++i) {
+        samples[f][i] = mat[static_cast<size_t>(i) * kF + f];
+        sidxs[f][i] = i;
+      }
+    }
+    std::vector<double*> sptrs(kF);
+    std::vector<int*> siptrs(kF);
+    std::vector<int> ssize(kF, kN);
+    for (int f = 0; f < kF; ++f) {
+      sptrs[f] = samples[f].data();
+      siptrs[f] = sidxs[f].data();
+    }
+    std::unique_ptr<Falcata::Dataset> ds(loader.ConstructFromSampleData(
+        sptrs.data(), siptrs.data(), kF, ssize.data(),
+        static_cast<size_t>(kN), kN, kN, false));
+    for (int i = 0; i < kN; ++i) {
+      for (int f = 0; f < kF; ++f) {
+        ds->PushOneValue(0, i, f, mat[static_cast<size_t>(i) * kF + f]);
+      }
+    }
+    ds->FinishLoad();
+    ds->SetFloatField("label", y.data(), static_cast<data_size_t>(y.size()));
+    return ds;
+  };
+
+  auto pred_all = [&](Falcata::GBDT* b, int out_dim) {
+    b->InitPredict(0, -1, false);
+    std::vector<double> out(static_cast<size_t>(kN) * static_cast<size_t>(out_dim), 0.0);
+    for (int i = 0; i < kN; ++i) {
+      b->PredictRaw(X.data() + static_cast<size_t>(i) * kF,
+                    out.data() + static_cast<size_t>(i) * static_cast<size_t>(out_dim), nullptr);
+    }
+    return out;
+  };
+
+  auto check_parity = [&](const std::string& label, const std::string& ds_params,
+                          const std::string& cfg_params, const std::vector<Falcata::label_t>& y,
+                          int out_dim, int n_iters, double tol) {
+    auto ds1 = build_ds(X, y, ds_params);
+    auto ds2 = build_ds(X, y, ds_params);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(cfg_params.c_str());
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < n_iters; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(&ref, out_dim);
+    auto p2 = pred_all(&nccl, out_dim);
+    double max_abs = 0.0;
+    for (size_t i = 0; i < p1.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(p2[i])) << label << " non-finite at " << i;
+      max_abs = std::max(max_abs, std::fabs(p1[i]));
+      EXPECT_NEAR(p2[i], p1[i], tol) << label << " idx=" << i;
+    }
+    EXPECT_GT(max_abs, 1e-3) << label << " degenerate zero predictions";
+  };
+
+  // 1. linear_tree=true (standard)
+  check_parity("linear_tree",
+               "device_type=cuda linear_tree=true verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=11 objective=regression "
+               "linear_tree=true linear_lambda=0.1 quant_mode=none max_depth=4 num_leaves=15",
+               y_reg, 1, 5, 1e-4);
+
+  // 2. linear_tree=true + linear_split_gain=true
+  check_parity("linear_split_gain",
+               "device_type=cuda linear_tree=true verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=13 objective=regression "
+               "linear_tree=true linear_split_gain=true linear_lambda=0.1 quant_mode=none "
+               "max_depth=4 num_leaves=15 min_data_in_leaf=8",
+               y_reg, 1, 4, 1e-4);
+
+  // 3. split_axis=sparse_oblique (histogram, adaptive, exact, mhld)
+  check_parity("sparse_oblique_hist",
+               "device_type=cuda split_axis=sparse_oblique verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=17 objective=regression "
+               "split_axis=sparse_oblique sparse_oblique_split_mode=histogram "
+               "sparse_oblique_normalization=standard_deviation quant_mode=none "
+               "max_depth=4 num_leaves=15 min_data_in_leaf=8",
+               y_reg, 1, 4, 1e-4);
+
+  check_parity("sparse_oblique_exact_mhld",
+               "device_type=cuda split_axis=sparse_oblique verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=19 objective=regression "
+               "split_axis=sparse_oblique sparse_oblique_split_mode=exact "
+               "sparse_oblique_weights=mhld sparse_oblique_mhld=true quant_mode=none "
+               "max_depth=3 num_leaves=8 min_data_in_leaf=8",
+               y_reg, 1, 3, 1e-4);
+
+  // 4. tree_mode=vector_leaf (multi_regression nonquant + quantized, and multiclass with refit + top_k sketch)
+  check_parity("vector_leaf_multireg_fp64",
+               "device_type=cuda verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=23 objective=multi_regression num_class=3 "
+               "tree_mode=vector_leaf quant_mode=none max_depth=4 num_leaves=15 min_data_in_leaf=8",
+               y_multi, 3, 5, 1e-4);
+
+  check_parity("vector_leaf_multireg_quant",
+               "device_type=cuda verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=29 objective=multi_regression num_class=3 "
+               "tree_mode=vector_leaf quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15 min_data_in_leaf=8",
+               y_multi, 3, 5, 1e-4);
+
+  check_parity("vector_leaf_multiclass_topk",
+               "device_type=cuda verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=31 objective=multiclass num_class=3 "
+               "tree_mode=vector_leaf sketch_method=top_k sketch_outputs=2 quant_mode=none "
+               "max_depth=4 num_leaves=15 min_data_in_leaf=8",
+               y_mc, 3, 4, 1e-4);
+
+  // 5. feature_views rotating across 2 CUDA Datasets + RollbackOneIter parity!
+  {
+    auto v0_ref = build_ds(X, y_reg, "device_type=cuda verbose=-1");
+    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v0_nccl = build_ds(X, y_reg, "device_type=cuda verbose=-1");
+    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=37 objective=regression "
+        "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15 min_data_in_leaf=8");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(v0_ref->metadata(), kN);
+    obj2->Init(v0_nccl->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, v0_ref.get(), obj1.get(), {});
+    std::vector<const Falcata::Dataset*> ref_views = {v0_ref.get(), v1_ref.get()};
+    ref.SetFeatureViews(ref_views);
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, v0_nccl.get(), obj2.get(), {});
+    std::vector<const Falcata::Dataset*> nccl_views = {v0_nccl.get(), v1_nccl.get()};
+    nccl.SetFeatureViews(nccl_views);
+    for (int t = 0; t < 6; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    ref.RollbackOneIter();
+    nccl.RollbackOneIter();
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    auto p1 = pred_all(&ref, 1);
+    auto p2 = pred_all(&nccl, 1);
+    double max_abs = 0.0;
+    for (int i = 0; i < kN; ++i) {
+      max_abs = std::max(max_abs, std::fabs(p1[i]));
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "feature_views idx=" << i;
+    }
+    EXPECT_GT(max_abs, 1e-3);
+
+    // Detach feature_views, train 2 more iters (with bagging), rollback 1 iter -> must match single-GPU!
+    std::vector<const Falcata::Dataset*> empty_views;
+    ref.SetFeatureViews(empty_views);
+    nccl.SetFeatureViews(empty_views);
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    ref.RollbackOneIter();
+    nccl.RollbackOneIter();
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    auto p1_det = pred_all(&ref, 1);
+    auto p2_det = pred_all(&nccl, 1);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2_det[i], p1_det[i], 1e-4) << "feature_views detach+rollback idx=" << i;
+    }
+  }
+
+  // 6. vector_leaf + model_shrink_rate parity (verifies multi-output bias correction on shrink).
+  check_parity("vector_leaf_model_shrink",
+               "device_type=cuda verbose=-1",
+               "device_type=cuda num_gpu=1 verbose=-1 seed=41 objective=multiclass num_class=3 "
+               "tree_mode=vector_leaf quant_mode=none model_shrink_rate=0.05 "
+               "max_depth=4 num_leaves=15 min_data_in_leaf=8",
+               y_mc, 3, 5, 1e-4);
+
+  // 7. DART + feature_views parity (verifies dropped trees score on their birth view).
+  {
+    auto v0_ref = build_ds(X, y_reg, "device_type=cuda verbose=-1");
+    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v0_nccl = build_ds(X, y_reg, "device_type=cuda verbose=-1");
+    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=43 boosting=dart drop_rate=0.5 drop_seed=9 "
+        "objective=regression quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15 min_data_in_leaf=8");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(v0_ref->metadata(), kN);
+    obj2->Init(v0_nccl->metadata(), kN);
+    Falcata::DART ref;
+    ref.Init(&cfg, v0_ref.get(), obj1.get(), {});
+    std::vector<const Falcata::Dataset*> ref_views = {v0_ref.get(), v1_ref.get()};
+    ref.SetFeatureViews(ref_views);
+    Falcata::NCCLGBDT<Falcata::DART> nccl;
+    nccl.Init(&cfg, v0_nccl.get(), obj2.get(), {});
+    std::vector<const Falcata::Dataset*> nccl_views = {v0_nccl.get(), v1_nccl.get()};
+    nccl.SetFeatureViews(nccl_views);
+    for (int t = 0; t < 6; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(&ref, 1);
+    auto p2 = pred_all(&nccl, 1);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "dart_feature_views idx=" << i;
+    }
+  }
+
+  // 8. CEGB + feature_views parity (verifies coupled feature penalties sync across views).
+  {
+    auto v0_ref = build_ds(X, y_reg, "device_type=cuda verbose=-1");
+    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v0_nccl = build_ds(X, y_reg, "device_type=cuda verbose=-1");
+    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=47 objective=regression "
+        "quant_mode=fixedpoint quant_bins=64 cegb_tradeoff=1.0 "
+        "cegb_penalty_feature_coupled=5,5,5,5,5,5 "
+        "max_depth=4 num_leaves=15 min_data_in_leaf=8");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(v0_ref->metadata(), kN);
+    obj2->Init(v0_nccl->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, v0_ref.get(), obj1.get(), {});
+    std::vector<const Falcata::Dataset*> ref_views = {v0_ref.get(), v1_ref.get()};
+    ref.SetFeatureViews(ref_views);
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, v0_nccl.get(), obj2.get(), {});
+    std::vector<const Falcata::Dataset*> nccl_views = {v0_nccl.get(), v1_nccl.get()};
+    nccl.SetFeatureViews(nccl_views);
+    for (int t = 0; t < 6; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(&ref, 1);
+    auto p2 = pred_all(&nccl, 1);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "cegb_feature_views idx=" << i;
     }
   }
 }

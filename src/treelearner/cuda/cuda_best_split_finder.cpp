@@ -1583,7 +1583,8 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
   const CUDALeafSplitsStruct* plane_slab,
-  const VectorQuantArgs& quant) {
+  const VectorQuantArgs& quant,
+  const bool gate_on_desc_counts) {
   CHECK_GT(vec_num_targets_, 1);
   if (num_pairs <= 0) {
     return;
@@ -1592,7 +1593,7 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   // order the batched find after the whole batched histogram phase of this level
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[0], 0));
   LaunchFindBestSplitsForLevelKernelVector(pair_descs, num_pairs, plane_slab, quant);
-  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, /*gate_on_desc_counts=*/false);
+  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, gate_on_desc_counts);
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLevel(

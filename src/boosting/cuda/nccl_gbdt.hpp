@@ -59,6 +59,10 @@ class NCCLGBDT: public GBDT_T {
 
   void SetRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
+  void SetFeatureViews(const std::vector<const Dataset*>& views) override;
+
+  void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override;
+
   void RollbackOneIter() override;
 
   void ShuffleModels(int start_iter, int end_iter) override;
@@ -119,6 +123,17 @@ class NCCLGBDT: public GBDT_T {
     }
   };
 
+  struct ScopedNCCLFeatureViewGuard {
+    NCCLGBDT<GBDT_T>* owner = nullptr;
+    const Dataset* orig_train_data = nullptr;
+    size_t view_idx = 0;
+    bool active = false;
+    ScopedNCCLFeatureViewGuard(NCCLGBDT<GBDT_T>* gbdt, int iter);
+    ~ScopedNCCLFeatureViewGuard();
+    ScopedNCCLFeatureViewGuard(const ScopedNCCLFeatureViewGuard&) = delete;
+    ScopedNCCLFeatureViewGuard& operator=(const ScopedNCCLFeatureViewGuard&) = delete;
+  };
+
   void InitNCCLComponents(const Config* gbdt_config, const Dataset* train_data);
 
   void GatherTrainingScoreToHost() const;
@@ -130,6 +145,10 @@ class NCCLGBDT: public GBDT_T {
   void InitNCCLFeatureNeutralizers();
 
   void InitNCCLNesterovBuffers();
+
+  void SyncNCCLCEGBUsedFeaturesFromModels(bool reset_existing);
+
+  int FindFeatureViewIndex(const Dataset* ds) const;
 
   void ScaleExistingModel(double factor) override;
 

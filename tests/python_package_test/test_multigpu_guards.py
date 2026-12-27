@@ -24,24 +24,55 @@ def _train_expect_multigpu_error(params, ds, match):
 @pytest.mark.parametrize(
     ("extra_params", "match"),
     [
-        ({"linear_tree": True}, "linear_tree=true is not supported with multi-GPU"),
+        (
+            {
+                "boosting": "gbdt",
+                "num_machines": 2,
+                "tree_mode": "vector_leaf",
+                "objective": "multi_regression",
+                "num_class": 2,
+            },
+            "single-machine only",
+        ),
     ],
 )
 def test_multigpu_ineligible_configs_raise_loudly(extra_params, match):
-    """Ineligible boosting / sampling modes must raise FalcataError instead of silently downgrading."""
+    """Multi-machine-only limits still raise FalcataError instead of silently downgrading."""
     rng = np.random.default_rng(42)
     X = rng.normal(size=(64, 4)).astype(np.float32)
-    y = (rng.random(64) > 0.5).astype(np.float32)
+    y = rng.normal(size=(64, 2)).astype(np.float32)
     ds = flc.Dataset(X, y, params={"device_type": "cpu", "verbose": -1})
 
     params = {
         "device_type": "cuda",
         "num_gpu": 2,
-        "objective": "regression",
         "verbose": -1,
         **extra_params,
     }
     _train_expect_multigpu_error(params, ds, match)
+
+
+@pytest.mark.parametrize(
+    "extra_params",
+    [
+        {"linear_tree": True},
+        {"linear_tree": True, "linear_split_gain": True},
+        {"split_axis": "sparse_oblique", "quant_mode": "none"},
+        {"tree_mode": "vector_leaf", "objective": "multi_regression", "num_class": 2},
+    ],
+)
+def test_multigpu_all_modes_accepted_at_config_parse(extra_params):
+    """All final modes (linear_tree, linear_split_gain, sparse_oblique, vector_leaf) parse with num_gpu=2."""
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(32, 4)).astype(np.float32)
+    y = rng.normal(size=(32, 2) if extra_params.get("num_class", 1) > 1 else 32).astype(np.float32)
+    ds = flc.Dataset(X, y, params={"device_type": "cpu", "verbose": -1})
+    # Verify config parsing no longer rejects num_gpu=2 (fails only on actual CUDA/multi-GPU execution or dataset mismatch).
+    with pytest.raises(flc.basic.FalcataError, match=r".+") as exc_info:
+        flc.train({"device_type": "cuda", "num_gpu": 2, "verbose": -1, **extra_params}, ds, num_boost_round=1)
+    msg = str(exc_info.value)
+    assert "not supported with multi-GPU" not in msg
+    assert "single-GPU" not in msg
 
 
 @pytest.mark.parametrize(

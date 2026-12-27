@@ -806,9 +806,6 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
   if (train_data_ == nullptr || config_ == nullptr || tree_learner_ == nullptr) {
     Log::Fatal("Cannot set feature views on a Booster without training data");
   }
-  if (config_->device_type == std::string("cuda") && config_->num_gpu > 1) {
-    Log::Fatal("feature_views is not supported with multi-GPU training (num_gpu=%d > 1)", config_->num_gpu);
-  }
   if (config_->trees_per_gradient > 1) {
     Log::Fatal("feature_views is not supported with trees_per_gradient > 1");
   }

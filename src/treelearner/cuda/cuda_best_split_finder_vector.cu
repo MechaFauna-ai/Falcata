@@ -1675,7 +1675,7 @@ FindBestSplitsDiscretizedForLevelKernelVectorWarp(
   }
   const CUDALeafSplitsStruct* leaf_splits_planes = plane_slab +
     (static_cast<size_t>(2 * pair_index) + (is_larger ? 1 : 0)) * static_cast<size_t>(num_targets);
-  const data_size_t num_data = leaf_splits_planes[0].num_data_in_leaf;
+  const data_size_t num_data = is_larger ? desc->num_data_in_larger_leaf : desc->num_data_in_smaller_leaf;
   if (leaf_splits_planes[0].leaf_index < 0 || num_data <= min_data_in_leaf ||
       leaf_splits_planes[0].sum_of_hessians <= min_sum_hessian_in_leaf) {
     return;
@@ -2191,7 +2191,7 @@ FindBestSplitsForLevelKernelVectorWarp(
   }
   const CUDALeafSplitsStruct* leaf_splits_planes = plane_slab +
     (static_cast<size_t>(2 * pair_index) + (is_larger ? 1 : 0)) * static_cast<size_t>(num_targets);
-  const data_size_t num_data = leaf_splits_planes[0].num_data_in_leaf;
+  const data_size_t num_data = is_larger ? desc->num_data_in_larger_leaf : desc->num_data_in_smaller_leaf;
   if (leaf_splits_planes[0].leaf_index < 0 || num_data <= min_data_in_leaf ||
       leaf_splits_planes[0].sum_of_hessians <= min_sum_hessian_in_leaf) {
     return;
@@ -2287,9 +2287,10 @@ __global__ void FindBestSplitsForLevelKernelVector(
   }
   const CUDALeafSplitsStruct* leaf_splits_planes = plane_slab +
     (static_cast<size_t>(2 * pair_index) + (is_larger ? 1 : 0)) * static_cast<size_t>(num_targets);
-  // plane 0 mirrors the primary leaf-splits struct of this role (leaf index,
-  // row count and the shared hessian sum), so the gates read it
-  const data_size_t num_data = leaf_splits_planes[0].num_data_in_leaf;
+  // plane 0 mirrors the primary leaf-splits struct of this role (leaf index
+  // and the shared hessian sum), while desc carries the global leaf row count
+  // (identical to leaf_splits_planes[0].num_data_in_leaf on single GPU, global under NCCL).
+  const data_size_t num_data = is_larger ? desc->num_data_in_larger_leaf : desc->num_data_in_smaller_leaf;
   if (leaf_splits_planes[0].leaf_index < 0 || num_data <= min_data_in_leaf ||
       leaf_splits_planes[0].sum_of_hessians <= min_sum_hessian_in_leaf) {
     return;

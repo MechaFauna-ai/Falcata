@@ -18,7 +18,9 @@
 #ifdef USE_CUDA
 
 #include <Falcata/era_split_math.h>
+#include <Falcata/piecewise_linear_math.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -39,18 +41,23 @@ class FeatureParallelMergeState {
         rank_bufs_(num_ranks, nullptr),
         rank_cat_inner_(num_ranks, nullptr),
         rank_cat_real_(num_ranks, nullptr),
+        rank_vec_payload_(num_ranks, nullptr),
         oblivious_cands_(static_cast<size_t>(num_ranks)),
-        era_cands_(static_cast<size_t>(num_ranks)) {}
+        era_cands_(static_cast<size_t>(num_ranks)),
+        pl_cands_(static_cast<size_t>(num_ranks)),
+        oblique_batch_cands_(static_cast<size_t>(num_ranks)) {}
 
   int num_ranks() const { return num_ranks_; }
 
   void Publish(int rank,
                const std::vector<CUDASplitInfo>* buf,
                const std::vector<std::vector<uint32_t>>* cat_inner = nullptr,
-               const std::vector<std::vector<int>>* cat_real = nullptr) {
+               const std::vector<std::vector<int>>* cat_real = nullptr,
+               const std::vector<double>* vec_payload = nullptr) {
     rank_bufs_[rank] = buf;
     rank_cat_inner_[rank] = cat_inner;
     rank_cat_real_[rank] = cat_real;
+    rank_vec_payload_[rank] = vec_payload;
   }
 
   const std::vector<CUDASplitInfo>* rank_buf(int rank) const {
@@ -63,6 +70,10 @@ class FeatureParallelMergeState {
 
   const std::vector<std::vector<int>>* rank_cat_real(int rank) const {
     return rank_cat_real_[rank];
+  }
+
+  const std::vector<double>* rank_vec_payload(int rank) const {
+    return rank_vec_payload_[rank];
   }
 
   /*! \brief Wake all waiting ranks if any worker fails so DispatchPerDevice cannot deadlock. */
@@ -209,13 +220,96 @@ class FeatureParallelMergeState {
     Arrive(/*phase=*/9, leaf_idx, 0);
   }
 
+  struct PLCandidate {
+    PLSplitCandidate split;
+    std::vector<uint32_t> cat_bins;
+  };
+
+  void MergePLSplit(const int rank, const int leaf_idx,
+                    PLSplitCandidate* cand, std::vector<uint32_t>* cat_bins) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    pl_cands_[static_cast<size_t>(rank)].split = *cand;
+    pl_cands_[static_cast<size_t>(rank)].cat_bins = *cat_bins;
+    Arrive(/*phase=*/10, leaf_idx, 0);
+    int best_r = -1;
+    for (int r = 0; r < num_ranks_; ++r) {
+      const auto& c = pl_cands_[static_cast<size_t>(r)].split;
+      if (!c.valid) continue;
+      if (best_r < 0) {
+        best_r = r;
+      } else {
+        const auto& b = pl_cands_[static_cast<size_t>(best_r)].split;
+        if (c.gain > b.gain || (c.gain == b.gain && c.inner_feature < b.inner_feature)) {
+          best_r = r;
+        }
+      }
+    }
+    if (best_r >= 0) {
+      *cand = pl_cands_[static_cast<size_t>(best_r)].split;
+      *cat_bins = pl_cands_[static_cast<size_t>(best_r)].cat_bins;
+    } else {
+      *cand = PLSplitCandidate{};
+      cat_bins->clear();
+    }
+    Arrive(/*phase=*/11, leaf_idx, 0);
+  }
+
+  struct ObliqueLeafWinner {
+    int32_t best_proj = -1;
+    double gain = kMinScore;
+    double threshold = 0.0;
+  };
+
+  void MergeObliqueBatch(const int rank, const int batch_tag,
+                         std::vector<ObliqueLeafWinner>* winners) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    oblique_batch_cands_[static_cast<size_t>(rank)] = *winners;
+    const int n_items = static_cast<int>(winners->size());
+    Arrive(/*phase=*/12, batch_tag, n_items);
+    for (int i = 0; i < n_items; ++i) {
+      ObliqueLeafWinner best;
+      for (int r = 0; r < num_ranks_; ++r) {
+        const auto& c = oblique_batch_cands_[static_cast<size_t>(r)][static_cast<size_t>(i)];
+        if (c.best_proj < 0) continue;
+        if (best.best_proj < 0 || c.gain > best.gain ||
+            (c.gain == best.gain && c.best_proj < best.best_proj)) {
+          best = c;
+        }
+      }
+      (*winners)[static_cast<size_t>(i)] = best;
+    }
+    Arrive(/*phase=*/13, batch_tag, n_items);
+  }
+
+  // Broadcast rank 0's floating-point stats (e.g. oblique root/child sums) so
+  // all feature-parallel ranks make identical threshold checks and leaf outputs
+  // regardless of per-GPU atomicAdd ordering.
+  void BroadcastRank0Doubles(const int rank, const int tag, double* vals, const int count) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    if (rank == 0) {
+      bcast_doubles_.assign(vals, vals + count);
+    }
+    Arrive(/*phase=*/14, tag, count);
+    if (rank != 0 && count > 0) {
+      std::copy(bcast_doubles_.begin(), bcast_doubles_.begin() + count, vals);
+    }
+    Arrive(/*phase=*/15, tag, count);
+  }
+
  private:
   const int num_ranks_;
   std::vector<const std::vector<CUDASplitInfo>*> rank_bufs_;
   std::vector<const std::vector<std::vector<uint32_t>>*> rank_cat_inner_;
   std::vector<const std::vector<std::vector<int>>*> rank_cat_real_;
+  std::vector<const std::vector<double>*> rank_vec_payload_;
   std::vector<ObliviousCandidate> oblivious_cands_;
   std::vector<EraSplitCandidate> era_cands_;
+  std::vector<PLCandidate> pl_cands_;
+  std::vector<std::vector<ObliqueLeafWinner>> oblique_batch_cands_;
+  std::vector<double> bcast_doubles_;
   CUDASplitInfo forced_split_info_;
   bool forced_split_valid_ = false;
   std::mutex mutex_;
