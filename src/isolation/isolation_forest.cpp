@@ -746,10 +746,6 @@ void FitIsolationForestEx(const float* data_row_major,
 
 #ifdef USE_CUDA
   if (resolved_dev == SpecializedDevice::kCUDA) {
-    if (model->effective_samples > kIsolationMaxSharedSamples) {
-      Log::Fatal("CUDA IsolationForest supports max_samples <= %d (got %d); set max_samples <= %d or device_type=cpu.",
-                 kIsolationMaxSharedSamples, model->effective_samples, kIsolationMaxSharedSamples);
-    }
     FitIsolationForestCUDA(data_row_major, nrow, sample_rows.data(), tree_feat_ptr, eff_max_features, model.get());
     model->trained_on_cuda = true;
     *out_model = std::move(model);

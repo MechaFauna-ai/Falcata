@@ -102,10 +102,20 @@ void FitCatCTROrderedPerms(const void* data,
                            int pair_selection_mode = 0);
 
 #ifdef USE_CUDA
-void FitCatCTROrderedPermsCUDA(
+void ValidateCatCTRCUDADevice(int gpu_device_id);
+
+void FitCatCTRCUDA(
+    const void* data,
+    int data_type,
+    int64_t nrow,
+    int32_t ncol,
+    int is_row_major,
     const std::vector<std::vector<uint32_t>>& encoded_cols,
     const std::vector<std::pair<int32_t, int32_t>>& spec_local_pairs,
-    int64_t nrow,
+    const std::vector<std::vector<int32_t>>& rsfc_raw_cols,
+    const std::vector<uint8_t>& col_is_num_rsfc,
+    const std::vector<uint8_t>& col_is_binned_full,
+    const std::vector<std::vector<double>>& col_bin_edges_by_raw,
     int32_t nt,
     bool is_multiclass,
     const double* y,
@@ -113,6 +123,12 @@ void FitCatCTROrderedPermsCUDA(
     const double* sample_weight,
     const std::vector<double>& global_priors,
     const std::vector<double>& eff_priors,
+    bool use_fold_oof,
+    int F,
+    const uint8_t* fold_ids,
+    const int fold_to_idx[256],
+    const std::vector<double>& fold_prior_other,
+    const std::vector<double>& fold_count_scale,
     const std::vector<std::vector<int64_t>>& perms,
     int gpu_device_id,
     int num_threads,

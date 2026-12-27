@@ -19,6 +19,8 @@ namespace Falcata {
 constexpr int32_t kIsolationSplitAxisAligned = 0;
 constexpr int32_t kIsolationSplitSparseOblique = 1;
 constexpr int32_t kIsolationMaxObliqueFeatures = 8;
+// Threshold below which CUDA IsolationForest uses the on-chip shared-memory cooperative fit kernel;
+// larger effective_samples transparently use a batched global-memory workspace kernel.
 constexpr int32_t kIsolationMaxSharedSamples = 1024;
 constexpr int32_t kIsolationMaxDepth = 30;
 

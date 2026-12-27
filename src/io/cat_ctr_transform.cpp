@@ -393,6 +393,14 @@ void FitCatCTRInternal(const void* data,
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(out_pool);
   *out_pool = nullptr;
+  if (use_cuda != 0) {
+#ifdef USE_CUDA
+    ValidateCatCTRCUDADevice(gpu_device_id);
+#else
+    (void)gpu_device_id;
+    Log::Fatal("GPU CatCTRPool fit requires a CUDA-enabled Falcata build.");
+#endif  // USE_CUDA
+  }
   if (pair_selection_mode != 0 && pair_selection_mode != 1) {
     Log::Fatal("FLC_CatCTRFitTransform: pair_selection_mode (%d) must be 0 (supervised) or 1 (unsupervised)",
                pair_selection_mode);
@@ -551,6 +559,7 @@ void FitCatCTRInternal(const void* data,
     const int mem_c_threads =
         (col_ws_bytes > 0) ? std::max(1, static_cast<int>(kMaxColWsBytes / col_ws_bytes)) : nthreads;
     const int c_threads = std::min<int>(std::min<int>(nthreads, C), mem_c_threads);
+    (void)c_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(c_threads) schedule(static)
     for (int32_t ci = 0; ci < C; ++ci) {
@@ -694,6 +703,7 @@ void FitCatCTRInternal(const void* data,
         std::vector<double> col_entropy(static_cast<size_t>(C), 0.0);
         {
           const int h1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
+          (void)h1_threads;
           const int64_t n_active = static_cast<int64_t>(active_cats.size());
           OMP_INIT_EX();
           #pragma omp parallel for num_threads(h1_threads) schedule(static)
@@ -756,6 +766,7 @@ void FitCatCTRInternal(const void* data,
           }
         }
         const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
+        (void)p_threads;
         const int64_t n_cands = static_cast<int64_t>(cands.size());
         OMP_INIT_EX();
         #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
@@ -830,6 +841,7 @@ void FitCatCTRInternal(const void* data,
         std::vector<double> col_var_1way(static_cast<size_t>(C), 0.0);
         {
           const int v1_threads = std::min<int>(nthreads, static_cast<int>(active_cats.size()));
+          (void)v1_threads;
           const int64_t n_active = static_cast<int64_t>(active_cats.size());
           OMP_INIT_EX();
           #pragma omp parallel for num_threads(v1_threads) schedule(static)
@@ -906,6 +918,7 @@ void FitCatCTRInternal(const void* data,
           }
         }
         const int p_threads = std::min<int>(nthreads, static_cast<int>(cands.size()));
+        (void)p_threads;
         const int64_t n_cands = static_cast<int64_t>(cands.size());
         OMP_INIT_EX();
         #pragma omp parallel for num_threads(p_threads) schedule(dynamic, 1)
@@ -1003,6 +1016,12 @@ void FitCatCTRInternal(const void* data,
   constexpr size_t kRSFCBins = 4;
 
   if (max_rsfc_specs > 0 && nrow >= 128 && (C + static_cast<int32_t>(clean_nums.size())) >= 3) {
+#ifdef USE_CUDA
+    if (use_cuda != 0) {
+      Log::Warning("GPU CatCTRPool fit: RSFC subset screening runs on CPU subsample; full table building and "
+                   "OOF/OTS encoding run on CUDA.");
+    }
+#endif  // USE_CUDA
     constexpr int64_t kMaxRSFCRows = 16384;
     // Build a deterministic seeded random subsample of positive-weight rows so periodic/alternating
     // row orders, adjacent duplicates, and zero-weight rows cannot distort 2-fold CV screening.
@@ -1062,6 +1081,7 @@ void FitCatCTRInternal(const void* data,
       std::vector<uint8_t> num_cand_ok(n_num_cands, 0);
       if (n_num_cands > 0) {
         const int nc_threads = std::min<int>(nthreads, static_cast<int>(n_num_cands));
+        (void)nc_threads;
         OMP_INIT_EX();
         #pragma omp parallel for num_threads(nc_threads) schedule(static)
         for (int64_t ni = 0; ni < static_cast<int64_t>(n_num_cands); ++ni) {
@@ -1102,6 +1122,7 @@ void FitCatCTRInternal(const void* data,
       // Score each candidate column with 2-fold out-of-sample CTR validation gain.
       if (col_cands.size() >= 3) {
         const int sc_threads = std::min<int>(nthreads, static_cast<int>(col_cands.size()));
+        (void)sc_threads;
         OMP_INIT_EX();
         #pragma omp parallel for num_threads(sc_threads) schedule(static)
         for (int64_t ci = 0; ci < static_cast<int64_t>(col_cands.size()); ++ci) {
@@ -1161,6 +1182,7 @@ void FitCatCTRInternal(const void* data,
         std::vector<double> sub_gains(static_cast<size_t>(n_subs), -1.0);
         if (n_subs > 0) {
           const int rs_threads = std::min<int>(nthreads, static_cast<int>(n_subs));
+          (void)rs_threads;
           OMP_INIT_EX();
           #pragma omp parallel for num_threads(rs_threads) schedule(dynamic, 1)
           for (int64_t si = 0; si < n_subs; ++si) {
@@ -1269,6 +1291,7 @@ void FitCatCTRInternal(const void* data,
     check_out_capacity(static_cast<int64_t>(out_w));
     if (out_ctr != nullptr && copy_orig != 0) {
       const int cp_threads = (nrow >= 2048) ? nthreads : 1;
+      (void)cp_threads;
       #pragma omp parallel for num_threads(cp_threads) schedule(static)
       for (int64_t i = 0; i < nrow; ++i) {
         const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(out_w);
@@ -1314,6 +1337,7 @@ void FitCatCTRInternal(const void* data,
       CHECK_NOTNULL(out_perms[d]);
     }
     const int cp_threads = (nrow >= 2048) ? nthreads : 1;
+    (void)cp_threads;
     #pragma omp parallel for num_threads(cp_threads) schedule(static)
     for (int64_t i = 0; i < nrow; ++i) {
       const size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(out_width);
@@ -1345,8 +1369,8 @@ void FitCatCTRInternal(const void* data,
     }
   }
 
-  const bool run_cuda_ots = (use_cuda != 0 && !use_fold_oof && num_rsfc_specs == 0);
-  if (run_cuda_ots) {
+  const bool run_cuda_fit = (use_cuda != 0);
+  if (run_cuda_fit) {
 #ifdef USE_CUDA
     if (separate_perms && out_ctr != nullptr) {
       CHECK_EQ(num_out_perms, eff_perms);
@@ -1354,14 +1378,24 @@ void FitCatCTRInternal(const void* data,
         CHECK_NOTNULL(out_perms[p]);
       }
     }
-    FitCatCTROrderedPermsCUDA(
-        encoded_cols, spec_local_pairs, nrow, nt, is_multiclass, y, y_cls, sample_weight,
-        global_priors, eff_priors, perms, gpu_device_id, nthreads, out_dtype, out_width,
+    std::vector<std::vector<int32_t>> rsfc_raw_cols;
+    rsfc_raw_cols.reserve(static_cast<size_t>(num_rsfc_specs));
+    for (const auto& sp : selected_rsfc) {
+      rsfc_raw_cols.push_back(sp.raw_cols);
+    }
+    FitCatCTRCUDA(
+        data, data_type, nrow, ncol, is_row_major,
+        encoded_cols, spec_local_pairs, rsfc_raw_cols,
+        col_is_num_rsfc, col_is_binned_full, col_bin_edges_by_raw,
+        nt, is_multiclass, y, y_cls, sample_weight,
+        global_priors, eff_priors,
+        use_fold_oof, F, fold_ids, fold_to_idx, fold_prior_other, fold_count_scale,
+        perms, gpu_device_id, nthreads, out_dtype, out_width,
         ctr_col_offset, !separate_perms, (out_ctr != nullptr) ? out_perms : nullptr,
         &spec_keys, &spec_counts, &spec_sums);
 #else
     (void)gpu_device_id;
-    Log::Fatal("GPU Ordered Target Statistics requires a CUDA-enabled Falcata build.");
+    Log::Fatal("GPU CatCTRPool fit requires a CUDA-enabled Falcata build.");
 #endif  // USE_CUDA
   } else {
     const size_t ots_per_row =
@@ -1377,6 +1411,7 @@ void FitCatCTRInternal(const void* data,
     const int mem_threads =
         (per_thread_bytes > 0) ? std::max(1, static_cast<int>(kMaxWorkspaceBytes / per_thread_bytes)) : nthreads;
     const int s_threads = std::min<int>(std::min<int>(nthreads, num_specs), mem_threads);
+    (void)s_threads;
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(s_threads) schedule(dynamic, 1)
     for (int32_t s = 0; s < num_specs; ++s) {
@@ -1935,6 +1970,7 @@ void TransformCatCTRPoolCPU(const EmbeddedCatCTRPool& pool,
   const int32_t out_width = (copy_orig != 0 ? pool.num_raw_features : 0) + pool.num_ctr_features;
   const int32_t ctr_off = (copy_orig != 0) ? pool.num_raw_features : 0;
   const int nthreads = (nrow >= 512) ? EffectiveCTRThreads(num_threads) : 1;
+  (void)nthreads;
 
   OMP_INIT_EX();
   #pragma omp parallel num_threads(nthreads)
@@ -2202,6 +2238,7 @@ void FitNestedCatCTRFold(const EmbeddedCatCTRPool& schema_pool,
   const int mem_threads =
       (per_thread_bytes > 0) ? std::max(1, static_cast<int>(kMaxWorkspaceBytes / per_thread_bytes)) : nthreads;
   const int s_threads = std::min<int>(std::min<int>(nthreads, num_specs), mem_threads);
+  (void)s_threads;
   OMP_INIT_EX();
   #pragma omp parallel for num_threads(s_threads) schedule(dynamic, 1)
   for (int32_t s = 0; s < num_specs; ++s) {
