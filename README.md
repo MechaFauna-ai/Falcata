@@ -292,7 +292,8 @@ outs = falcata.predict_many([m1, m2, m2], [X1, X2, X2], num_iteration=[None, 100
   CPU predictor. A failure on the GPU is raised, never retried on the CPU.
 - `falcata.predict_many` predicts many (booster, input, iteration range) jobs
   in a few launches, each job with exactly its own `predict` result: the shape
-  of a daily scoring run of thousands of small predictions.
+  of a daily scoring run of thousands of small predictions. Without a GPU (or
+  with `device="cpu"`) it runs the small jobs side by side on the CPU threads.
 - Host inputs go to the device in row chunks (any number of rows, 64-bit
   offsets); `Booster.cuda_predict_stats` reports the device memory of the last
   CUDA prediction (the cached model and the call's buffers) and its chunking.

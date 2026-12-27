@@ -2396,7 +2396,8 @@ void Booster::PredictSingleRowDense(int start_iteration, int num_iteration, int 
 
 void Booster::PredictDenseMatUnlocked(int start_iteration, int num_iteration, int predict_type,
                              const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
-                             const Config& config, double* out_result, int64_t* out_len) const {
+                             const Config& config, double* out_result, int64_t* out_len,
+                             int num_threads) const {
   auto predictor = CreatePredictor(start_iteration, num_iteration, predict_type, ncol, config);
   if (nrow <= 0) {
     *out_len = 0;
@@ -2408,7 +2409,13 @@ void Booster::PredictDenseMatUnlocked(int start_iteration, int num_iteration, in
   const bool need_zero_sanitize = !always_direct_f32 && predictor.needs_zero_threshold_sanitize();
   PredictDenseMatWithPredictor(
       predictor, predict_type, data, data_type, nrow, ncol, is_row_major,
-      supports_f32, need_zero_sanitize, OMP_NUM_THREADS(), out_result, out_len);
+      supports_f32, need_zero_sanitize, num_threads > 0 ? num_threads : OMP_NUM_THREADS(), out_result, out_len);
+}
+
+int64_t Booster::PredictWorkUnlocked(int start_iteration, int num_iteration, int32_t nrow) const {
+  const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
+  const int64_t num_trees = static_cast<int64_t>(range.num_iteration) * boosting_->NumModelPerIteration();
+  return static_cast<int64_t>(nrow) * std::max<int64_t>(1, num_trees);
 }
 
 void Booster::PredictDenseMat(int start_iteration, int num_iteration, int predict_type,
@@ -5348,6 +5355,125 @@ int FLC_BoostersPredictForMatCUDA(int num_jobs,
   }
   Falcata::CudaPredictorLoadedTracker::Instance().MarkLoaded(common.device_id, active_dev);
 #endif  // USE_CUDA
+  API_END();
+}
+
+int FLC_BoostersPredictForMat(int num_jobs,
+                              const BoosterHandle* handles,
+                              const void* const* data,
+                              int data_type,
+                              const int32_t* nrow,
+                              const int32_t* ncol,
+                              const int* is_row_major,
+                              int predict_type,
+                              const int* start_iteration,
+                              const int* num_iteration,
+                              const char* parameter,
+                              double* const* out_result,
+                              int64_t* out_len) {
+  API_BEGIN();
+  if (num_jobs < 0) {
+    Log::Fatal("FLC_BoostersPredictForMat: negative number of jobs (%d)", num_jobs);
+  }
+  if (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) {
+    Log::Fatal("FLC_BoostersPredictForMat: predicts normal or raw scores (C_API_PREDICT_NORMAL or "
+               "C_API_PREDICT_RAW_SCORE), got predict_type %d", predict_type);
+  }
+  if (num_jobs == 0) {
+    return 0;
+  }
+  CHECK_NOTNULL(handles);
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(nrow);
+  CHECK_NOTNULL(ncol);
+  CHECK_NOTNULL(is_row_major);
+  CHECK_NOTNULL(start_iteration);
+  CHECK_NOTNULL(num_iteration);
+  CHECK_NOTNULL(out_result);
+  CHECK_NOTNULL(out_len);
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("FLC_BoostersPredictForMat: data_type must be C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64, got %d",
+               data_type);
+  }
+  std::vector<const Booster*> boosters;
+  boosters.reserve(static_cast<size_t>(num_jobs));
+  for (int i = 0; i < num_jobs; ++i) {
+    if (handles[i] == nullptr) {
+      Log::Fatal("FLC_BoostersPredictForMat: booster handle %d is null", i);
+    }
+    if (nrow[i] < 0 || ncol[i] < 0) {
+      Log::Fatal("FLC_BoostersPredictForMat: job %d has a negative shape (%d rows, %d cols)", i, nrow[i], ncol[i]);
+    }
+    if (nrow[i] > 0) {
+      if (ncol[i] > 0 && data[i] == nullptr) {
+        Log::Fatal("FLC_BoostersPredictForMat: job %d input data is null", i);
+      }
+      if (out_result[i] == nullptr) {
+        Log::Fatal("FLC_BoostersPredictForMat: job %d output buffer is null", i);
+      }
+    }
+    boosters.push_back(reinterpret_cast<const Booster*>(handles[i]));
+  }
+
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+
+  // Lock each distinct booster once in pointer order (deadlock-free across concurrent batches).
+  std::sort(boosters.begin(), boosters.end());
+  boosters.erase(std::unique(boosters.begin(), boosters.end()), boosters.end());
+  std::vector<std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>>> locks;
+  locks.reserve(boosters.size());
+  for (const Booster* b : boosters) {
+    locks.push_back(b->SharedLock());
+  }
+
+  const auto run_job = [&](int i, int num_threads) {
+    reinterpret_cast<const Booster*>(handles[i])->PredictDenseMatUnlocked(
+        start_iteration[i], num_iteration[i], predict_type, data[i], data_type,
+        nrow[i], ncol[i], is_row_major[i], config, out_result[i], &out_len[i], num_threads);
+  };
+  // A job larger than one thread's share of the batch gets every thread to itself; the others run one per thread.
+  const int max_threads = Falcata::ResolvePredictThreads(config.num_threads);
+  std::vector<int64_t> work(static_cast<size_t>(num_jobs));
+  int64_t total_work = 0;
+  for (int i = 0; i < num_jobs; ++i) {
+    work[static_cast<size_t>(i)] = reinterpret_cast<const Booster*>(handles[i])->PredictWorkUnlocked(
+        start_iteration[i], num_iteration[i], nrow[i]);
+    total_work += work[static_cast<size_t>(i)];
+  }
+  std::vector<int> single_thread_jobs;
+  int64_t single_thread_work = 0;
+  int32_t single_thread_rows = 0;
+  for (int i = 0; i < num_jobs; ++i) {
+    const int64_t job_work = work[static_cast<size_t>(i)];
+    if (job_work <= total_work / max_threads ||
+        Falcata::ChoosePredictBatchThreads(max_threads, nrow[i], job_work) <= 1) {
+      single_thread_jobs.push_back(i);
+      single_thread_work += job_work;
+      single_thread_rows = static_cast<int32_t>(
+          std::min<int64_t>(std::numeric_limits<int32_t>::max(), static_cast<int64_t>(single_thread_rows) + nrow[i]));
+    } else {
+      run_job(i, max_threads);
+    }
+  }
+  const int num_single = static_cast<int>(single_thread_jobs.size());
+  // 1 or max_threads, never a smaller team (see c_api_predict_batch_threads.hpp).
+  const int num_workers = (num_single <= 1) ? 1 : Falcata::ChoosePredictBatchThreads(
+      max_threads, single_thread_rows, single_thread_work);
+  if (num_workers <= 1) {
+    for (const int i : single_thread_jobs) {
+      run_job(i, 1);
+    }
+  } else {
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_workers) schedule(dynamic, 1)
+    for (int j = 0; j < num_single; ++j) {
+      OMP_LOOP_EX_BEGIN();
+      run_job(single_thread_jobs[static_cast<size_t>(j)], 1);
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
   API_END();
 }
 

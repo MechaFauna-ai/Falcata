@@ -53,6 +53,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoostersPredictForMatMetal` — Batched multi-booster Apple Silicon Metal prediction powering `falcata.predict_many(..., device="metal")`.
   - `FLC_BoosterPredictEnsembleAggMetal` — Fused Apple Silicon Metal prediction and aggregation (with optional per-member scaling) for strided multi-member ensemble Boosters.
 - **CPU Dense / Sparse / Columnar / File**:
+  - `FLC_BoostersPredictForMat` — Multi-booster CPU prediction powering `falcata.predict_many(..., device="cpu")`; small jobs run side by side across threads.
   - `FLC_BoosterPredictForMat`, `FLC_BoosterPredictForMats`, `FLC_BoosterPredictForMatSingleRow`, `FLC_BoosterPredictForMatFastInit`, `FLC_BoosterPredictForMatFast`, `FLC_BoosterPredictForMatSingleRowFastInit`, `FLC_BoosterPredictForMatSingleRowFast`
   - `FLC_BoosterPredictForCSR`, `FLC_BoosterPredictForCSRSingleRow`, `FLC_BoosterPredictForCSRFastInit`, `FLC_BoosterPredictForCSRFast`, `FLC_BoosterPredictForCSRSingleRowFastInit`, `FLC_BoosterPredictForCSRSingleRowFast`, `FLC_BoosterPredictForCSC`, `FLC_BoosterPredictSparseOutput`, `FLC_BoosterFreePredictSparse`
   - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`

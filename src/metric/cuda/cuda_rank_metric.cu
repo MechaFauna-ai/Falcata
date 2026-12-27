@@ -405,23 +405,10 @@ void CUDANDCGMetric::Init(const Metadata& metadata, data_size_t num_data) {
     cuda_per_query_metric_.ResizeDiscard(static_cast<size_t>(this->num_queries_) * static_cast<size_t>(num_eval_at_));
   }
 
-  // Query the exact active label_gain table from DCGCalculator (works for both default and custom label_gain).
-  int max_label = 0;
-  for (data_size_t i = 0; i < num_data; ++i) {
-    const int l = static_cast<int>(this->label_[i]);
-    if (l > max_label) max_label = l;
-  }
-  const int lg_size = std::max(max_label + 1, 32);
-  std::vector<double> host_lg(static_cast<size_t>(lg_size), 0.0);
-  const std::vector<data_size_t> k_one = {1};
-  std::vector<double> tmp_dcg(1, 0.0);
-  for (int l = 0; l < lg_size; ++l) {
-    const label_t lbl = static_cast<label_t>(l);
-    DCGCalculator::CalMaxDCG(k_one, &lbl, 1, &tmp_dcg);
-    host_lg[static_cast<size_t>(l)] = tmp_dcg[0];
-  }
-  cuda_label_gain_.ResizeDiscard(host_lg.size());
-  CopyFromHostToCUDADevice<double>(cuda_label_gain_.RawData(), host_lg.data(), host_lg.size(), __FILE__, __LINE__);
+  // The metric's own gains, as in NDCGMetric::Init: the table in DCGCalculator is process-wide.
+  cuda_label_gain_.ResizeDiscard(this->label_gain_.size());
+  CopyFromHostToCUDADevice<double>(cuda_label_gain_.RawData(), this->label_gain_.data(), this->label_gain_.size(),
+                                   __FILE__, __LINE__);
 
   data_size_t max_q_len = 0;
   std::vector<data_size_t> small_q;
