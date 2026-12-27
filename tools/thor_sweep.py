@@ -1,0 +1,132 @@
+"""Run each revision in a fresh interpreter under one exclusive GPUQ job (AB then BA).
+
+Use the fraud training arrays cached by the Thor report. Pass identical arguments
+except --output and compare matching .npy files with --reference on the second run.
+CPU deterministic outputs must match exactly. CUDA atomics permit 1e-5 relative
+and 1e-6 absolute error. Larger deviations require investigation.
+"""
+
+import argparse
+import json
+import os
+import resource
+import time
+from pathlib import Path
+
+import numpy as np
+from scipy.sparse import csr_matrix
+
+import falcata as flc
+
+
+def timed(fn):
+    start = time.perf_counter_ns()
+    result = fn()
+    return result, (time.perf_counter_ns() - start) / 1e6
+
+
+def run(args):
+    job = os.environ["GPUQ_JOB_ID"]
+    if os.environ.get("GPUQ_EXCLUSIVE") != "1":
+        raise RuntimeError("Requires exclusive GPUQ")
+    args.output.mkdir(parents=True, exist_ok=False)
+    x = np.load(args.data / "X_train.npy", mmap_mode="r")[: args.rows].astype(
+        np.float32
+    )
+    y = np.load(args.data / "y_train.npy")[: len(x)].ravel()
+    sparse = csr_matrix(np.where(np.abs(x) < 1, 0, x))
+    for case in ("dense", "root", "rf", "sparse", "cv", "shap", "saved"):
+        config = dict(
+            objective="binary",
+            device_type=args.device,
+            num_threads=args.threads,
+            verbosity=-1,
+            seed=1197,
+            deterministic=args.device == "cpu",
+        )
+        if case == "rf":
+            config.update(
+                boosting_type="rf",
+                bagging_fraction=0.8,
+                bagging_freq=1,
+                feature_fraction=0.8,
+            )
+        if case == "root":
+            config.update(use_quantized_grad=False)
+        features = sparse if case == "sparse" else x
+        data, construct = timed(
+            lambda: flc.Dataset(features, label=y, params=config).construct()
+        )
+        if case == "cv":
+            results, fit = timed(
+                lambda: flc.cv(
+                    config,
+                    data,
+                    num_boost_round=args.rounds,
+                    nfold=3,
+                    return_cvbooster=True,
+                )
+            )
+            models = results["cvbooster"].boosters
+        else:
+            model, fit = timed(
+                lambda: flc.train(config, data, num_boost_round=args.rounds)
+            )
+            models = [model]
+        load = 0
+        if case == "saved":
+            path = str(args.output / "model.txt")
+            models[0].save_model(path)
+            models[0], load = timed(lambda: flc.Booster(model_file=path))
+        sample = x[:1024]
+        for state in ("first", "warm"):
+            pred, predict = timed(
+                lambda: np.mean(
+                    [
+                        m.predict(
+                            sample, device=args.device, pred_contrib=case == "shap"
+                        )
+                        for m in models
+                    ],
+                    axis=0,
+                )
+            )
+            if not np.isfinite(pred).all():
+                raise ValueError(case)
+            name = f"{case}-{state}.npy"
+            np.save(args.output / name, pred)
+            if args.reference:
+                expected = np.load(args.reference / name)
+                if args.device == "cpu":
+                    np.testing.assert_array_equal(pred, expected)
+                else:
+                    np.testing.assert_allclose(pred, expected, rtol=1e-5, atol=1e-6)
+            record = dict(
+                job=job,
+                revision=args.revision,
+                case=case,
+                route=args.device,
+                threads=args.threads,
+                rows=len(x),
+                rounds=args.rounds,
+                state=state,
+                construct_ms=construct,
+                fit_ms=fit,
+                load_ms=load,
+                predict_ms=predict,
+                peak_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            )
+            print(json.dumps(record), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("data", type=Path)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reference", type=Path)
+    parser.add_argument("--revision", required=True)
+    parser.add_argument("--device", choices=["cuda", "cpu"], required=True)
+    parser.add_argument("--threads", type=int, default=14)
+    parser.add_argument("--rounds", type=int, default=30)
+    parser.add_argument("--rows", type=int, default=200000)
+    run(parser.parse_args())
