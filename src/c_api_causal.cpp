@@ -20,6 +20,7 @@
 
 #include "c_api_internal.hpp"
 #include "causal/causal_split_math.hpp"
+#include "metal/specialized_device.hpp"
 
 using Falcata::FLC_APIHandleException;
 
@@ -147,8 +148,14 @@ void FitOOFNuisanceNative(const float* X,
   out_oof->assign(static_cast<size_t>(nrow), 0.0);
 
   const int32_t min_leaf = std::max<int32_t>(2, std::min<int32_t>(20, nrow / (4 * k_folds)));
+  const char* dev_str = "cpu";
+  if (use_cuda == static_cast<int32_t>(Falcata::SpecializedDevice::kCUDA)) {
+    dev_str = "cuda";
+  } else if (use_cuda == static_cast<int32_t>(Falcata::SpecializedDevice::kMetal)) {
+    dev_str = "metal";
+  }
   std::ostringstream oss;
-  oss << "device_type=" << (use_cuda != 0 ? "cuda" : "cpu")
+  oss << "device_type=" << dev_str
       << " gpu_device_id=" << gpu_device_id
       << " objective=" << (is_binary ? "binary" : "regression")
       << " learning_rate=0.05"
@@ -266,7 +273,7 @@ void FitOOFNuisanceNative(const float* X,
     va_preds.assign(static_cast<size_t>(n_va), 0.0);
     int64_t out_len = 0;
     int pred_rc = 0;
-    if (use_cuda != 0) {
+    if (use_cuda == static_cast<int32_t>(Falcata::SpecializedDevice::kCUDA)) {
       pred_rc = FLC_BoosterPredictForMatCUDA(
           booster.handle, X_va.data(), C_API_DTYPE_FLOAT32, n_va, ncol, ncol, 1, 0, nullptr,
           C_API_PREDICT_NORMAL, 0, -1, params_str.c_str(), 0, &out_len, va_preds.data(), nullptr);
@@ -344,6 +351,10 @@ int FLC_CausalForestFit(const float* data_row_major,
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(treatment);
 
+  const Falcata::SpecializedDevice resolved_dev =
+      Falcata::ResolveSpecializedDevice(use_cuda, "FLC_CausalForestFit");
+  const int32_t resolved_mode = static_cast<int32_t>(resolved_dev);
+
   Falcata::CausalForestConfig cfg;
   cfg.num_trees = num_trees;
   cfg.max_depth = max_depth;
@@ -361,7 +372,7 @@ int FLC_CausalForestFit(const float* data_row_major,
   cfg.normalization_penalty = normalization_penalty;
   cfg.ci_group_size = ci_group_size;
   cfg.default_aggregation = default_aggregation;
-  cfg.use_cuda = use_cuda;
+  cfg.use_cuda = resolved_mode;
   cfg.gpu_device_id = gpu_device_id;
   cfg.seed = seed;
   cfg.num_threads = num_threads;
@@ -445,7 +456,7 @@ int FLC_CausalForestFit(const float* data_row_major,
       }
     } else {
       FitOOFNuisanceNative(data_row_major, nrow32, ncol, y, sample_weight, fold_ids, nuisance_folds,
-                           y_is_bin, use_cuda, gpu_device_id, seed ^ 0x13579BDFULL,
+                           y_is_bin, resolved_mode, gpu_device_id, seed ^ 0x13579BDFULL,
                            num_threads, cleaned_params, num_rounds, "outcome", &y_hat_buf);
     }
 
@@ -458,7 +469,7 @@ int FLC_CausalForestFit(const float* data_row_major,
       }
     } else {
       FitOOFNuisanceNative(data_row_major, nrow32, ncol, treatment, sample_weight, fold_ids, nuisance_folds,
-                           (arm_ptr != nullptr), use_cuda, gpu_device_id, seed ^ 0x2468ACE1ULL,
+                           (arm_ptr != nullptr), resolved_mode, gpu_device_id, seed ^ 0x2468ACE1ULL,
                            num_threads, cleaned_params, num_rounds, "propensity", &w_hat_buf);
     }
 

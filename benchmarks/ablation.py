@@ -49,6 +49,7 @@ ALL_KEYS = {
     "dense_rowdata": True,
     "rowdata_4bit": True,
     "gpu_construct": True,
+    "unified_memory": True,
     "construct_staging_pool": True,
     "construct_h2d_overlap": True,
     "construct_tile_bin": True,

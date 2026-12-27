@@ -1,0 +1,104 @@
+{
+    "feature": "grn_inference",
+    "hardware": {
+        "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu": "NVIDIA GeForce RTX 5090"
+    },
+    "reference": {
+        "package": "arboreto",
+        "env": "/mnt/drive2/falcata-bio-envs/pyscenic-sk102/bin/python"
+    },
+    "records": [
+        {
+            "dataset": "DREAM5_net1_in_silico",
+            "method": "grnboost2",
+            "shape": [
+                805,
+                1643
+            ],
+            "n_tfs": 195,
+            "falcata_cuda_auroc": 0.8356223198483673,
+            "falcata_cuda_aupr": 0.34020380649585663,
+            "falcata_cuda_time_s": 37.06266604398843,
+            "falcata_cpu_auroc": 0.8360379909103071,
+            "falcata_cpu_aupr": 0.3408038004068757,
+            "falcata_cpu_time_s": 16.388021969003603,
+            "arboreto_auroc": 0.8384602996181328,
+            "arboreto_aupr": 0.34532924649555846,
+            "arboreto_time_s": 172.455536,
+            "spearman_vs_arboreto": 0.8350839645826146,
+            "top100k_overlap_vs_arboreto": 0.82095,
+            "speedup_cuda_vs_arboreto": 4.653079619132589,
+            "speedup_cpu_vs_arboreto": 10.52326731842216,
+            "arboreto_seed_to_seed_spearman": 0.8413207673466574,
+            "arboreto_seed_to_seed_top100k_overlap": 0.82756
+        },
+        {
+            "dataset": "DREAM5_net1_in_silico",
+            "method": "genie3_rf",
+            "shape": [
+                805,
+                1643
+            ],
+            "n_tfs": 195,
+            "falcata_cuda_auroc": 0.8221242072746415,
+            "falcata_cuda_aupr": 0.30766975668383273,
+            "falcata_cuda_time_s": 283.9943613379728,
+            "falcata_cpu_auroc": 0.8221248282191264,
+            "falcata_cpu_aupr": 0.3076696374266392,
+            "falcata_cpu_time_s": 99.72675145906396,
+            "arboreto_auroc": 0.8302367952234048,
+            "arboreto_aupr": 0.29375198777628236,
+            "arboreto_time_s": 546.128829,
+            "spearman_vs_arboreto": 0.8021338651506225,
+            "top100k_overlap_vs_arboreto": 0.82002,
+            "speedup_cuda_vs_arboreto": 1.923027015138759,
+            "speedup_cpu_vs_arboreto": 5.4762520688761835
+        },
+        {
+            "dataset": "DREAM5_net3_e_coli",
+            "method": "grnboost2",
+            "shape": [
+                805,
+                4511
+            ],
+            "n_tfs": 334,
+            "falcata_cuda_auroc": 0.6886901087194083,
+            "falcata_cuda_aupr": 0.10695072766199802,
+            "falcata_cuda_time_s": 200.76532843802124,
+            "falcata_cpu_auroc": 0.6887390769783752,
+            "falcata_cpu_aupr": 0.10768870007912631,
+            "falcata_cpu_time_s": 80.51130225299858,
+            "arboreto_auroc": 0.6833639771491367,
+            "arboreto_aupr": 0.11105039384892818,
+            "arboreto_time_s": 836.638954,
+            "spearman_vs_arboreto": 0.8116972916779197,
+            "top100k_overlap_vs_arboreto": 0.845,
+            "speedup_cuda_vs_arboreto": 4.167248202212768,
+            "speedup_cpu_vs_arboreto": 10.391571500991839
+        },
+        {
+            "dataset": "DREAM5_net4_s_cerevisiae",
+            "method": "grnboost2",
+            "shape": [
+                536,
+                5950
+            ],
+            "n_tfs": 333,
+            "falcata_cuda_auroc": 0.5460923832918994,
+            "falcata_cuda_aupr": 0.023283511175717024,
+            "falcata_cuda_time_s": 251.36807571304962,
+            "falcata_cpu_auroc": 0.5455982149393366,
+            "falcata_cpu_aupr": 0.02322959550201091,
+            "falcata_cpu_time_s": 83.90226019406691,
+            "arboreto_auroc": 0.5474688702269335,
+            "arboreto_aupr": 0.023180105720810227,
+            "arboreto_time_s": 718.65533,
+            "spearman_vs_arboreto": 0.725768628130917,
+            "top100k_overlap_vs_arboreto": 0.79086,
+            "speedup_cuda_vs_arboreto": 2.858976136732591,
+            "speedup_cpu_vs_arboreto": 8.565387015054682
+        }
+    ]
+}

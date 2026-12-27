@@ -2,6 +2,7 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
+#include <stdexcept>
 #include <string>
 
 #include "train_harness.hpp"
@@ -55,6 +56,16 @@ TEST(TrainHarness, SwitchesAreReadAgain) {
   }
   EXPECT_EQ(Falcata::FalcataDebug().diag, diag_before);
   EXPECT_EQ(Falcata::FalcataVerifyEnabled(), verify_before);
+}
+
+TEST(TrainHarness, AFailedCreationStopsWithTheEngineMessage) {
+  const Data data = RandomData(500, 4, 9, 3);
+  try {
+    Train(data, Params("verbosity=-1 cuda_plan=auto,view_mode:sometimes"), 1);
+    FAIL() << "the bad plan value was accepted";
+  } catch (const std::runtime_error& error) {
+    EXPECT_NE(std::string(error.what()).find("cuda_plan: bad value"), std::string::npos) << error.what();
+  }
 }
 
 }  // namespace

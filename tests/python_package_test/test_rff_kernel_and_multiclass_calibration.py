@@ -236,9 +236,14 @@ def test_diverse_ensemble_rff_kernel_and_pruning(device_type):
         f"Expected RFF blend to beat pure trees on smooth sin/cos: {rmse_rff:.4f} vs {rmse_tree:.4f}"
     )
 
-    # to_booster() raises clear error when RFF survived; compress() + pickle preserve exact predictions.
-    with pytest.raises(flc.basic.FalcataError, match="rff_kernel"):
-        de_rff.to_booster()
+    # to_booster() exports native FLCC v2 CompositeBoosting when RFF survived; compress() + pickle preserve exact predictions.
+    bst_rff = de_rff.to_booster()
+    assert bst_rff.is_composite is True
+    assert bst_rff.composite_kind == "hybrid_additive"
+    np.testing.assert_allclose(bst_rff.predict(X_te), pred_rff, rtol=1e-10, atol=1e-10)
+    rff_bin = bst_rff.model_to_binary()
+    assert rff_bin[:4] == b"FLCC"
+    np.testing.assert_allclose(flc.Booster(model_bin=rff_bin).predict(X_te), pred_rff, rtol=1e-10, atol=1e-10)
 
     restored = pickle.loads(pickle.dumps(de_rff))
     np.testing.assert_allclose(restored.predict(X_te), pred_rff, rtol=1e-10, atol=1e-10)

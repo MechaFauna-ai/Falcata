@@ -53,7 +53,7 @@ Dataset construction (`flc.Dataset(X, label=y)`) and per-tree feature access are
 - **Fused root histogram & async prefill**: On unbagged trees, the root histogram is accumulated inside the compact-view fill kernel (`fused_root_hist`). The next tree's compact view is pre-sampled and filled asynchronously on a low-priority stream (`compact_prefill_dt`) while the current tree trains.
 - **Adaptive shared-memory histograms**: Wide 8-bit dense datasets automatically opt into 48 KB, 96 KB, or 192 KB of dynamic shared memory (`dense_wide_hist`, `dense_wide_hist_96k`) to reduce partition passes. Narrow L2-spilling 8-bit datasets pad rows to power-of-two widths and use sub-warp vectorized gathers (`dense_vec_narrow`).
 - **Sequential row-major score updates (`seq_eval_score`)**: On large narrow 8-bit unbagged datasets where the `row -> leaf` map exceeds L2 cache, Falcata skips scattering the leaf map and evaluates finished trees sequentially in row order directly from coalesced rows.
-- **Sparse datasets**: Sparse input is automatically densified on the GPU when the dense row matrix fits within 25% of device VRAM (`dense_rowdata`). Larger quantized sparse datasets that remain in CSR format use batched level sparse histogram construction (`sparse_batched_level`) and still unlock the complete device tree and CUDA graph route.
+- **Sparse datasets**: Sparse input is automatically densified on the GPU when the dense row matrix fits within 25% of device VRAM (`dense_rowdata`) — at any `sparse_rate` for quantized training, and below `0.65` average `sparse_rate` for non-quantized training. Larger or more sparse datasets that remain in CSR format use batched level sparse histogram construction (`sparse_batched_level`) and still unlock the complete device tree and CUDA graph route.
 
 ---
 
@@ -84,10 +84,10 @@ The following objectives compute gradients, hessians, and score updates directly
 
 ### Host-Gradient Objectives (Trees Still Grown on GPU)
 
-The following objectives compute gradients on the CPU and transfer them to the GPU for tree construction:
+The following configurations compute gradients on the CPU and transfer them to the GPU for tree construction:
 
 - Custom Python/C objectives (`objective="custom"` / `objective="none"`).
-- In addition, `data_sample_strategy="goss"` always evaluates gradients through the host objective path before tree growth.
+- `boosting="rf"` combined with `data_sample_strategy="goss"`. (`boosting="gbdt"` and `boosting="dart"` with `data_sample_strategy="goss"` run gradients, GOSS top-k/random sampling, and CUDA evaluation metrics natively on the GPU.)
 
 Evaluation metrics including `rmse`/`l2`, `l1`, `huber`, `fair`, `quantile`, `multi_quantile`, `mape`, `gamma`, `gamma_deviance`, `tweedie`, `poisson`, `binary_logloss`, `binary_focal`, `binary_error`, `multi_logloss`, `multi_error`, `multi_binary_logloss`, `multi_rmse`, `aft_nll`, `cox_nll`, `c_index`, `rmse_with_uncertainty`, `dist_nll`, `dist_crps`, `fpr_diff`, `fnr_diff`, `equalized_odds_diff`, `demographic_parity_diff`, `era_corr`, and `era_sharpe` evaluate directly on device memory without copying prediction arrays back to the host.
 

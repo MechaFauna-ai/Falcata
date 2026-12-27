@@ -61,7 +61,7 @@ On platforms without a prebuilt wheel (or with `pip install --no-binary falcata 
 
 - **CUDA Toolkit** ≥ 11.0 (for CUDA builds; CUDA 12.x for Pascal/Volta, CUDA ≥ 12.8 for Blackwell `sm_120`)
 - **CMake** ≥ 3.28
-- **C++17 compiler** (GCC, Clang, or MSVC; on macOS, macOS 26+ is required for `std::to_chars`/`std::from_chars` floating-point support)
+- **C++17 compiler** (GCC, Clang, or MSVC; on macOS, an Apple Silicon Mac (M1 or newer) is required, and macOS 26+ for `std::to_chars`/`std::from_chars` floating-point support)
 - **Python** ≥ 3.10
 
 All third-party C++ dependencies are vendored in the source distribution. Starting in 1.4.0, vendored `nanoarrow` has been removed in favor of self-contained C++17 Arrow C Data / Stream helpers.

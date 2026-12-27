@@ -502,8 +502,8 @@
    "metric_name": "rmse"
   },
   "route/r19-forced": {
-   "md5": "5b6533bbc82cb56e65d55977166a8fa4",
-   "metric": 2.002375,
+   "md5": "09e41c06009a2114de8377cf6c9b9e31",
+   "metric": 2.126403,
    "metric_name": "rmse"
   },
   "route/r20-linear-sel": {
@@ -542,8 +542,8 @@
    "metric_name": "rmse"
   },
   "route/r20h-linear-goss": {
-   "md5": "89d33a98c6a4e0dc5a1a2db90358fde4",
-   "metric": 1.73334,
+   "md5": "d081b66f3838263b4403969811148ec0",
+   "metric": 1.529266,
    "metric_name": "rmse"
   },
   "route/r21-stump": {
@@ -562,8 +562,8 @@
    "metric_name": "rmse"
   },
   "route/r27a-goss": {
-   "md5": "6c46377bd0be8a33c63e24bf3494fe81",
-   "metric": 2.038312,
+   "md5": "64a8c7288506d364e0b0010fc7f59d66",
+   "metric": 1.882096,
    "metric_name": "rmse"
   },
   "route/r27b-renew": {

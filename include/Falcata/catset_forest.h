@@ -147,7 +147,7 @@ void LoadCatSetForestFromFile(const char* filename,
                               std::unique_ptr<CatSetForestModel>* out_model);
 
 #ifdef USE_CUDA
-/*! \brief Internal CUDA trainer entrypoint (called by FitCatSetForest when use_cuda != 0). */
+/*! \brief Internal CUDA trainer entrypoint (called by FitCatSetForest when use_cuda == 1). */
 void FitCatSetForestCUDA(const float* num_data_row_major,
                          int64_t nrow,
                          int32_t num_num_features,
@@ -162,7 +162,7 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
                          const CatSetConfig& cfg,
                          CatSetForestModel* model);
 
-/*! \brief Internal CUDA batch predictor entrypoint (called by PredictCatSetForest when use_cuda != 0). */
+/*! \brief Internal CUDA batch predictor entrypoint (called by PredictCatSetForest when use_cuda == 1). */
 void PredictCatSetForestCUDA(const CatSetForestModel& model,
                              const float* num_data_row_major,
                              int64_t nrow,
@@ -170,6 +170,31 @@ void PredictCatSetForestCUDA(const CatSetForestModel& model,
                              int32_t raw_score,
                              double* out_preds);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+/*! \brief Internal Metal trainer entrypoint (called by FitCatSetForest when resolved to Metal). */
+void FitCatSetForestMetal(const float* num_data_row_major,
+                          int64_t nrow,
+                          int32_t num_num_features,
+                          const std::vector<std::vector<int64_t>>& dedup_offsets,
+                          const std::vector<std::vector<int32_t>>& dedup_tokens,
+                          const std::vector<int32_t>& vocab_sizes,
+                          const std::vector<std::vector<double>>& num_bin_edges,
+                          const std::vector<uint8_t>& num_binned_col_major,
+                          const std::vector<int32_t>& num_bins_per_col,
+                          const double* label,
+                          const std::vector<double>& weights,
+                          const CatSetConfig& cfg,
+                          CatSetForestModel* model);
+
+/*! \brief Internal Metal batch predictor entrypoint (called by PredictCatSetForest when resolved to Metal). */
+void PredictCatSetForestMetal(const CatSetForestModel& model,
+                              const float* num_data_row_major,
+                              int64_t nrow,
+                              const CatSetColumnView* set_columns,
+                              int32_t raw_score,
+                              double* out_preds);
+#endif  // USE_METAL
 
 }  // namespace Falcata
 
