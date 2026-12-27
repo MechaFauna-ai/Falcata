@@ -475,3 +475,34 @@ def test_metal_composed_leafwise_monotone_extratrees_quant():
     rmse_cpu = float(np.sqrt(np.mean((bst_cpu.predict(X_te) - y_te) ** 2)))
     rmse_metal = float(np.sqrt(np.mean((bst_m1.predict(X_te) - y_te) ** 2)))
     assert abs(rmse_metal - rmse_cpu) / max(rmse_cpu, 1e-6) < 0.05
+
+
+def test_metal_monotone_large_gradient_scale_and_l1_precision():
+    """Regression test: large leaf gradient sums with small right children and high lambda_l1
+    must not suffer float32 cancellation or falsely reject valid monotone splits.
+    """
+    rng = np.random.default_rng(707)
+    n, m = 4000, 8
+    X = rng.standard_normal((n, m)).astype(np.float32)
+    # Large target scale (~1e4) + sharp monotone step near tail so right child is small
+    y = (1e4 * (1.0 + 0.3 * X[:, 0] - 0.25 * X[:, 1] + 0.8 * (X[:, 0] > 1.8))).astype(np.float32)
+    mc = [1, -1, 0, 0, 0, 0, 0, 0]
+    params = {
+        "objective": "regression",
+        "max_depth": -1,
+        "num_leaves": 31,
+        "min_data_in_leaf": 20,
+        "lambda_l1": 500.0,
+        "lambda_l2": 1.0,
+        "monotone_constraints": mc,
+        "monotone_constraints_method": "basic",
+    }
+    bst_cpu = _train(X[:3200], y[:3200], "cpu", params, rounds=12)
+    bst_m1 = _train(X[:3200], y[:3200], "metal", params, rounds=12)
+    bst_m2 = _train(X[:3200], y[:3200], "metal", params, rounds=12)
+
+    assert _tree_md5(bst_m1) == _tree_md5(bst_m2)
+    _assert_monotone_invariant(bst_m1, X[3200:], mc, tol=1e-2)
+    rmse_cpu = float(np.sqrt(np.mean((bst_cpu.predict(X[3200:]) - y[3200:]) ** 2)))
+    rmse_metal = float(np.sqrt(np.mean((bst_m1.predict(X[3200:]) - y[3200:]) ** 2)))
+    assert abs(rmse_metal - rmse_cpu) / max(rmse_cpu, 1e-6) < 0.02

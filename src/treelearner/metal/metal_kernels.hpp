@@ -1692,9 +1692,7 @@ inline void eval_numerical_split_sg_i32(
 
   float inv_g_f = p.inv_scale_g_hi;
   float inv_h_f = p.inv_scale_h_hi;
-  float tot_g_f = (float)tot_g_i * inv_g_f;
   float tot_h_raw_f = (float)tot_h_i * inv_h_f;
-  float tot_h_eff_f = tot_h_raw_f + 1e-15f;
   float tot_h_f = max(tot_h_raw_f, 1e-15f);
   float cnt_factor = (float)ld.num_data / tot_h_f;
 
@@ -1743,8 +1741,6 @@ inline void eval_numerical_split_sg_i32(
   const float max_f = ld.max_out_hi;
   const dd inv_g_mc = {p.inv_scale_g_hi, p.inv_scale_g_lo};
   const dd inv_h_mc = {p.inv_scale_h_hi, p.inv_scale_h_lo};
-  const dd tot_g_mc = use_mc ? dd_mul(dd_from_long(tot_g_i), inv_g_mc) : dd{0.0f, 0.0f};
-  const dd tot_h_mc = use_mc ? dd_add(dd_mul(dd_from_long(tot_h_i), inv_h_mc), {0.0f, 2e-15f}) : dd{0.0f, 0.0f};
   const dd par_out_mc = {ld.parent_out_hi, ld.parent_out_lo};
   const bool use_et = (p.use_extra_trees != 0u);
   const uint rand_bin = use_et
@@ -1811,42 +1807,46 @@ inline void eval_numerical_split_sg_i32(
       uint rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
       if (rcnt_cand < p.min_data_in_leaf) continue;
 
+      long rg_cand = tot_g_i - lg_cand;
+      long rh_cand = tot_h_i - lh_cand;
       float lh_f = (float)lh_cand * inv_h_f + 1e-15f;
-      float rh_f = tot_h_eff_f - lh_f;
+      float rh_f = (float)rh_cand * inv_h_f + 1e-15f;
       if (lh_f < p.min_sum_hessian || rh_f < p.min_sum_hessian) continue;
 
       float lg_f = (float)lg_cand * inv_g_f;
-      float rg_f = tot_g_f - lg_f;
+      float rg_f = (float)rg_cand * inv_g_f;
       float raw_gain;
       if (use_mc) {
-        float lout_f = clamp(f32_leaf_output(lg_f, lh_f, p.lambda_l1, p.lambda_l2,
-                                             p.max_delta_step, p.path_smooth, lcnt_cand, par_out_f),
-                             min_f, max_f);
-        float rout_f = clamp(f32_leaf_output(rg_f, rh_f, p.lambda_l1, p.lambda_l2,
-                                             p.max_delta_step, p.path_smooth, rcnt_cand, par_out_f),
-                             min_f, max_f);
+        float lout_f, rout_f;
         if (fm.monotone_type != 0) {
-          float diff = (fm.monotone_type > 0) ? (rout_f - lout_f) : (lout_f - rout_f);
-          float tol = 1e-4f * max(max(abs(lout_f), abs(rout_f)), 1.0f);
-          if (diff < -tol) continue;
-          if (diff <= tol) {
-            dd lg_d = dd_mul(dd_from_long(lg_cand), inv_g_mc);
-            dd lh_d = dd_add(dd_mul(dd_from_long(lh_cand), inv_h_mc), {0.0f, 1e-15f});
-            dd rg_d = dd_sub(tot_g_mc, lg_d);
-            dd rh_d = dd_sub(tot_h_mc, lh_d);
-            dd lout_d = dd_clamp(
-                dd_leaf_output(lg_d, lh_d, p.lambda_l1, p.lambda_l2,
-                               p.max_delta_step, p.path_smooth, lcnt_cand, par_out_mc),
-                min_out, max_out);
-            dd rout_d = dd_clamp(
-                dd_leaf_output(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
-                               p.max_delta_step, p.path_smooth, rcnt_cand, par_out_mc),
-                min_out, max_out);
-            if ((fm.monotone_type > 0 && dd_gt(lout_d, rout_d)) ||
-                (fm.monotone_type < 0 && dd_gt(rout_d, lout_d))) {
-              continue;
-            }
+          // Exact dd check using integer-subtracted right sums prevents both false
+          // rejections (catastrophic f32 cancellation) and false acceptances that
+          // would discard valid runner-up splits at lane-0 verification.
+          dd lg_d = dd_mul(dd_from_long(lg_cand), inv_g_mc);
+          dd lh_d = dd_add(dd_mul(dd_from_long(lh_cand), inv_h_mc), {0.0f, 1e-15f});
+          dd rg_d = dd_mul(dd_from_long(rg_cand), inv_g_mc);
+          dd rh_d = dd_add(dd_mul(dd_from_long(rh_cand), inv_h_mc), {0.0f, 1e-15f});
+          dd lout_d = dd_clamp(
+              dd_leaf_output(lg_d, lh_d, p.lambda_l1, p.lambda_l2,
+                             p.max_delta_step, p.path_smooth, lcnt_cand, par_out_mc),
+              min_out, max_out);
+          dd rout_d = dd_clamp(
+              dd_leaf_output(rg_d, rh_d, p.lambda_l1, p.lambda_l2,
+                             p.max_delta_step, p.path_smooth, rcnt_cand, par_out_mc),
+              min_out, max_out);
+          if ((fm.monotone_type > 0 && dd_gt(lout_d, rout_d)) ||
+              (fm.monotone_type < 0 && dd_gt(rout_d, lout_d))) {
+            continue;
           }
+          lout_f = lout_d.hi;
+          rout_f = rout_d.hi;
+        } else {
+          lout_f = clamp(f32_leaf_output(lg_f, lh_f, p.lambda_l1, p.lambda_l2,
+                                         p.max_delta_step, p.path_smooth, lcnt_cand, par_out_f),
+                         min_f, max_f);
+          rout_f = clamp(f32_leaf_output(rg_f, rh_f, p.lambda_l1, p.lambda_l2,
+                                         p.max_delta_step, p.path_smooth, rcnt_cand, par_out_f),
+                         min_f, max_f);
         }
         raw_gain = f32_leaf_gain_given_output(lg_f, lh_f, p.lambda_l1, p.lambda_l2, lout_f) +
                    f32_leaf_gain_given_output(rg_f, rh_f, p.lambda_l1, p.lambda_l2, rout_f);
@@ -1922,8 +1922,8 @@ inline void eval_numerical_split_sg_i32(
           dd_make(p.min_gain_to_split));
       dd lg_d = dd_mul(dd_from_long(best_lg), inv_g);
       dd lh_d = dd_add(dd_mul(dd_from_long(best_lh), inv_h), {0.0f, 1e-15f});
-      dd rg_d = dd_sub(tot_g_d, lg_d);
-      dd rh_d = dd_sub(tot_h_eff, lh_d);
+      dd rg_d = dd_mul(dd_from_long(tot_g_i - best_lg), inv_g);
+      dd rh_d = dd_add(dd_mul(dd_from_long(tot_h_i - best_lh), inv_h), {0.0f, 1e-15f});
       uint rcnt_win = ld.num_data - best_lcnt;
       dd gain_raw;
       if (use_mc) {
@@ -2283,12 +2283,14 @@ kernel void split_find_numerical_simdgroup_long(
       uint rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
       if (rcnt_cand < p.min_data_in_leaf) continue;
 
+      long rg_cand = tot_g_i - lg_cand;
+      long rh_cand = tot_h_i - lh_cand;
       dd lh_d = dd_add(dd_mul(dd_from_long(lh_cand), inv_h), {0.0f, 1e-15f});
-      dd rh_d = dd_sub(tot_h_eff, lh_d);
+      dd rh_d = dd_add(dd_mul(dd_from_long(rh_cand), inv_h), {0.0f, 1e-15f});
       if (!dd_ge(lh_d, min_h_dd) || !dd_ge(rh_d, min_h_dd)) continue;
 
       dd lg_d = dd_mul(dd_from_long(lg_cand), inv_g);
-      dd rg_d = dd_sub(tot_g_d, lg_d);
+      dd rg_d = dd_mul(dd_from_long(rg_cand), inv_g);
       dd gain_raw;
       if (use_mc) {
         dd lout_d = dd_clamp(
@@ -2857,8 +2859,8 @@ kernel void split_find_categorical_i32(
 
       dd lg_d = dd_mul(dd_from_long(best_lg), inv_g);
       dd lh_d = dd_add(dd_mul(dd_from_long(best_lh), inv_h), {0.0f, 1e-15f});
-      dd rg_d = dd_sub(tot_g_d, lg_d);
-      dd rh_d = dd_sub(tot_h_eff, lh_d);
+      dd rg_d = dd_mul(dd_from_long(tot_g_i - best_lg), inv_g);
+      dd rh_d = dd_add(dd_mul(dd_from_long(tot_h_i - best_lh), inv_h), {0.0f, 1e-15f});
       uint rcnt = ld.num_data - best_lcnt;
       dd gain_raw;
       if (use_mc) {

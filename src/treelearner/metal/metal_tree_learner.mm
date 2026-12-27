@@ -4485,6 +4485,19 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       config_->max_depth <= 11 &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
 
+  // Guard single-CB selective leaf-wise growth against macOS GPU command-buffer
+  // watchdog timeouts on extreme row * feature * leaf workloads (falls back to
+  // short-CB hybrid growth above 250B row-feature-splits per tree).
+  constexpr uint64_t kMaxSelectiveDeviceTreeWork = 250000000000ULL;
+  const uint64_t selective_per_split_work =
+      static_cast<uint64_t>(std::max<data_size_t>(0, leaf_count_[0])) *
+      static_cast<uint64_t>(active_gpu_feats.size());
+  const uint64_t selective_max_splits =
+      static_cast<uint64_t>(std::max(1, config_->num_leaves - 1));
+  const bool selective_within_cb_budget =
+      (selective_per_split_work == 0ULL) ||
+      (selective_max_splits <= kMaxSelectiveDeviceTreeWork / selective_per_split_work);
+
   const bool allow_selective_device_tree =
       !allow_complete_device_tree &&
       (!use_mc || use_mc_basic) &&
@@ -4495,7 +4508,8 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       active_wide_feats.empty() &&
       has_gpu_active &&
       config_->num_leaves > 1 &&
-      config_->num_leaves <= kMaxSelectiveDeviceTreeLeaves;
+      config_->num_leaves <= kMaxSelectiveDeviceTreeLeaves &&
+      selective_within_cb_budget;
 
   const bool allow_device_tree_base = allow_complete_device_tree || allow_selective_device_tree;
 
