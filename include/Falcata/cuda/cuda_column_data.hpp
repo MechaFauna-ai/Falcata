@@ -142,6 +142,14 @@ class CUDAColumnData {
 
   ~CUDAColumnData();
 
+  /*!
+   * \brief Initialize per-column device views from host bin data.
+   * \param allow_zero_copy_host_alias When true on a coherent unified-memory GPU (e.g. Jetson Thor),
+   *        dense 8/16/32-bit columns that are >= HostHugePageBytes() and huge-page-aligned are
+   *        borrowed zero-copy instead of copied to device memory. The caller MUST guarantee that
+   *        borrowed host buffers remain immutable and outlive this CUDAColumnData and any views
+   *        created via InitViewOf().
+   */
   void Init(const int num_columns,
             const std::vector<const void*>& column_data,
             const std::vector<BinIterator*>& column_bin_iterator,
@@ -155,13 +163,15 @@ class CUDAColumnData {
             const std::vector<uint8_t>& feature_missing_is_na,
             const std::vector<uint8_t>& feature_mfb_is_zero,
             const std::vector<uint8_t>& feature_mfb_is_na,
-            const std::vector<int>& feature_to_column);
+            const std::vector<int>& feature_to_column,
+            bool allow_zero_copy_host_alias = false);
 
   /*!
    * \brief Make this object a second view of source's columns (cuda_plan key forest_batched): the same column
-   *        buffers (not copied; source owns them and must outlive this view) with a pointer table, bit types and
-   *        compact or packed per-tree view of its own, so a learner growing a tree alongside others installs its
-   *        per-tree view here without touching the view source publishes. Call on a freshly constructed object.
+   *        buffers (not copied; source and any host buffers source borrowed via allow_zero_copy_host_alias must
+   *        outlive this view) with a pointer table, bit types and compact or packed per-tree view of its own, so
+   *        a learner growing a tree alongside others installs its per-tree view here without touching the view
+   *        source publishes. Call on a freshly constructed object.
    */
   void InitViewOf(const CUDAColumnData* source);
 
@@ -330,6 +340,28 @@ class CUDAColumnData {
 
   int num_columns() const { return num_columns_; }
 
+  /*! \brief Number of dense columns aliased zero-copy directly to host THP bin memory on coherent UMA GPUs. */
+  int num_aliased_host_columns() const { return num_aliased_host_columns_; }
+
+  /*! \brief True when this object was populated via CopySubrow() (reusable subset buffer target). */
+  bool is_copy_subrow_target() const { return copy_subrow_initialized_; }
+
+  /*! \brief True when a dense host column buffer meets size and alignment eligibility for zero-copy
+   *  GPU aliasing on a coherent UMA host (buffer length >= runtime huge_page_bytes and base pointer
+   *  aligned to huge_page_bytes, matching CHAllocator / AllocatePinnedHost huge-page allocations).
+   *  Excludes 4-bit columns because colmajor_direct random-gathers directly from CUDAColumnData inside
+   *  hot histogram kernels where cudaMalloc (~3.23 Grd/s) beats ATS THP (~2.98 Grd/s) by ~8-10% on Thor. */
+  static bool CanAliasHostColumn(const void* ptr, uint8_t bit_type, data_size_t num_data, size_t huge_page_bytes) {
+    if (ptr == nullptr || huge_page_bytes == 0 || num_data <= 0) {
+      return false;
+    }
+    if (bit_type != 8 && bit_type != 16 && bit_type != 32) {
+      return false;
+    }
+    const size_t bytes = (static_cast<size_t>(num_data) * static_cast<size_t>(bit_type) + 7) / 8;
+    return bytes >= huge_page_bytes && (reinterpret_cast<uintptr_t>(ptr) % huge_page_bytes) == 0;
+  }
+
   /*! \brief Whether the published pointer table can serve reads of this column.
    *  False for a column the current tree did not sample, and for every column
    *  while a nibble-packed view is published (the plain readers cannot decode
@@ -431,7 +463,8 @@ class CUDAColumnData {
                                size_t* out_device_bytes,
                                bool* out_compressed);
 
-  bool TryInitDenseColumnBatches(const std::vector<const void*>& column_data);
+  bool TryInitDenseColumnBatches(const std::vector<const void*>& column_data,
+                                 const std::vector<uint8_t>& alias_host);
 
   void LaunchCopySubrowKernel(uint8_t* const* in_cuda_data_by_column);
 
@@ -467,6 +500,7 @@ class CUDAColumnData {
   int num_threads_;
   data_size_t num_data_;
   int num_columns_;
+  int num_aliased_host_columns_ = 0;
   // Encoding of what is PUBLISHED in cuda_data_by_column_ right now; a compact
   // view swaps it to 8 for the columns it gathers.
   std::vector<uint8_t> column_bit_type_;
@@ -477,6 +511,8 @@ class CUDAColumnData {
   bool compress_sparse_columns_ = false;
   bool has_compressed_sparse_columns_ = false;
   size_t sparse_device_bytes_ = 0;
+  /*! \brief True once CopySubrow() has performed its initial subset buffer allocation. */
+  bool copy_subrow_initialized_ = false;
   std::vector<uint32_t> feature_min_bin_;
   std::vector<uint32_t> feature_max_bin_;
   std::vector<uint32_t> feature_offset_;

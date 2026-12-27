@@ -7,6 +7,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/cuda/cuda_column_data.hpp>
+#include <Falcata/cuda/vector_cudahost.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
@@ -298,9 +299,10 @@ void CUDAColumnData::InitOneNibbleColumnData(const void* in_column_data,
   InitOneSubByteColumnData(in_column_data, 4, out_column_data_pointer);
 }
 
-bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& column_data) {
+bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& column_data,
+                                               const std::vector<uint8_t>& alias_host) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
-  // Coalesce dense columns into <=64 MiB device slabs uploaded asynchronously on
+  // Coalesce non-aliased dense columns into <=64 MiB device slabs uploaded asynchronously on
   // a non-blocking stream. Already-pinned host columns (e.g. from CHAllocator)
   // issue direct cudaMemcpyAsync with zero host staging memcpy or cudaHostAlloc;
   // pageable or tiny (<64 KiB) columns pack into a double-buffered staging ring.
@@ -310,17 +312,19 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   constexpr size_t kColumnAlignment = 256;  // preserve cudaMalloc alignment for each column
   constexpr size_t kMaxColumnBytes = kBatchBytes;
   constexpr size_t kDirectPinMinBytes = size_t{64} << 10;
-  if (init_skipped_per_column_alloc_ || num_data_ <= 0 || num_columns_ < 4) {
+  if (init_skipped_per_column_alloc_ || num_data_ <= 0) {
     return false;
   }
 
-  const bool shares_host_memory = CUDADeviceSharesHostMemory(gpu_device_id_);
-  std::vector<size_t> column_bytes;
-  std::vector<size_t> offsets(1, 0);
-  std::vector<uint8_t> col_is_pinned(num_columns_, 0);
-  column_bytes.reserve(num_columns_);
-  offsets.reserve(static_cast<size_t>(num_columns_) + 1);
+  // Collect non-aliased dense columns to batch; bail out if any non-aliased column is sparse or > 64 MiB.
+  std::vector<int> dense_cols;
+  dense_cols.reserve(num_columns_);
+  int aliased_count = 0;
   for (int c = 0; c < num_columns_; ++c) {
+    if (alias_host[c] != 0) {
+      ++aliased_count;
+      continue;
+    }
     const uint8_t bit_type = column_bit_type_[c];
     if (column_data[c] == nullptr ||
         (bit_type != 1 && bit_type != 2 && bit_type != 4 && bit_type != 8 && bit_type != 16 && bit_type != 32)) {
@@ -330,15 +334,42 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     if (bytes > kMaxColumnBytes) {
       return false;
     }
+    dense_cols.push_back(c);
+  }
+  if (dense_cols.empty()) {
+    // Every column is THP-backed host memory on a coherent UMA GPU: alias all zero-copy!
+    for (int c = 0; c < num_columns_; ++c) {
+      const uint8_t bit_type = column_bit_type_[c];
+      const size_t bytes = (static_cast<size_t>(num_data_) * bit_type + 7) / 8;
+      data_by_column_[c]->SetView(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(column_data[c])), bytes);
+    }
+    num_aliased_host_columns_ = aliased_count;
+    return true;
+  }
+  if (dense_cols.size() < 4) {
+    return false;
+  }
+
+  const bool shares_host_memory = CUDADeviceSharesHostMemory(gpu_device_id_);
+  const int num_dense = static_cast<int>(dense_cols.size());
+  std::vector<size_t> column_bytes;
+  std::vector<size_t> offsets(1, 0);
+  std::vector<uint8_t> col_is_pinned(num_dense, 0);
+  column_bytes.reserve(num_dense);
+  offsets.reserve(static_cast<size_t>(num_dense) + 1);
+  for (int i = 0; i < num_dense; ++i) {
+    const int c = dense_cols[i];
+    const uint8_t bit_type = column_bit_type_[c];
+    const size_t bytes = (static_cast<size_t>(num_data_) * bit_type + 7) / 8;
     column_bytes.push_back(bytes);
     const size_t aligned_bytes = (bytes + kColumnAlignment - 1) / kColumnAlignment * kColumnAlignment;
     offsets.push_back(offsets.back() + aligned_bytes);
     cudaPointerAttributes attr;
     if (shares_host_memory) {
-      col_is_pinned[c] = 1;
+      col_is_pinned[i] = 1;
     } else if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
       if (attr.type == cudaMemoryTypeHost) {
-        col_is_pinned[c] = 1;
+        col_is_pinned[i] = 1;
       }
     } else {
       (void)cudaGetLastError();
@@ -354,9 +385,9 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   // If a larger allocation fails, discard the batches before trying the
   // original individual allocations. Publish the views only after all allocations succeed.
   int first = 0;
-  while (first < num_columns_) {
+  while (first < num_dense) {
     int end = first + 1;
-    while (end < num_columns_ && offsets[end + 1] - offsets[first] <= kBatchBytes) {
+    while (end < num_dense && offsets[end + 1] - offsets[first] <= kBatchBytes) {
       ++end;
     }
     const size_t batch_bytes = offsets[end] - offsets[first];
@@ -367,8 +398,8 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     bool use_direct = (end - first == 1);
     if (!use_direct) {
       use_direct = true;
-      for (int c = first; c < end; ++c) {
-        if (!col_is_pinned[c] || column_bytes[c] < kDirectPinMinBytes) {
+      for (int i = first; i < end; ++i) {
+        if (!col_is_pinned[i] || column_bytes[i] < kDirectPinMinBytes) {
           use_direct = false;
           break;
         }
@@ -458,9 +489,10 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     uint8_t* device = batches[i]->RawData();
     if (batch_direct[i]) {
       // Already-pinned (or single-column) batch: issue direct async DMA with zero host memcpy.
-      for (int c = first; c < end; ++c) {
+      for (int j = first; j < end; ++j) {
+        const int c = dense_cols[j];
         CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
-            device + (offsets[c] - base), column_data[c], column_bytes[c],
+            device + (offsets[j] - base), column_data[c], column_bytes[j],
             cudaMemcpyHostToDevice, res.stream));
       }
     } else {
@@ -471,9 +503,10 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
       }
       uint8_t* stage_buf = res.stage[b];
       Threading::For<int>(first, end, 8, [&](int, int start, int finish) {
-        for (int c = start; c < finish; ++c) {
-          uint8_t* dst = stage_buf + (offsets[c] - base);
-          std::memcpy(dst, column_data[c], column_bytes[c]);
+        for (int j = start; j < finish; ++j) {
+          const int c = dense_cols[j];
+          uint8_t* dst = stage_buf + (offsets[j] - base);
+          std::memcpy(dst, column_data[c], column_bytes[j]);
         }
       });
       CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
@@ -482,8 +515,9 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
       event_pending[b] = true;
       ++packed_idx;
     }
-    for (int c = first; c < end; ++c) {
-      data_by_column_[c]->SetView(device + (offsets[c] - base), column_bytes[c]);
+    for (int j = first; j < end; ++j) {
+      const int c = dense_cols[j];
+      data_by_column_[c]->SetView(device + (offsets[j] - base), column_bytes[j]);
       if (column_bit_type_[c] == 1) {
         column_bit_type_[c] = kBit1ColumnBitType;
       } else if (column_bit_type_[c] == 2) {
@@ -495,6 +529,14 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     first = end;
   }
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(res.stream));
+  for (int c = 0; c < num_columns_; ++c) {
+    if (alias_host[c] != 0) {
+      const uint8_t bit_type = column_bit_type_[c];
+      const size_t bytes = (static_cast<size_t>(num_data_) * bit_type + 7) / 8;
+      data_by_column_[c]->SetView(const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(column_data[c])), bytes);
+    }
+  }
+  num_aliased_host_columns_ = aliased_count;
   dense_column_batches_ = std::move(batches);
   return true;
 }
@@ -512,7 +554,8 @@ void CUDAColumnData::Init(const int num_columns,
                           const std::vector<uint8_t>& feature_missing_is_na,
                           const std::vector<uint8_t>& feature_mfb_is_zero,
                           const std::vector<uint8_t>& feature_mfb_is_na,
-                          const std::vector<int>& feature_to_column) {
+                          const std::vector<int>& feature_to_column,
+                          const bool allow_zero_copy_host_alias) {
   WarmupCUDAKernelModule();
   num_columns_ = num_columns;
   column_bit_type_ = column_bit_type;
@@ -526,6 +569,19 @@ void CUDAColumnData::Init(const int num_columns,
   feature_mfb_is_zero_ = feature_mfb_is_zero;
   feature_mfb_is_na_ = feature_mfb_is_na;
   InitMissingFlagSnapshots();
+  // On coherent UMA GPUs (e.g. Jetson AGX Thor), dense 8/16/32-bit host columns backed by 2 MiB THP
+  // (CHAllocator / AllocatePinnedHost >= HostHugePageBytes) can be aliased zero-copy directly
+  // without cudaMalloc or H2D copies when the caller guarantees host buffer lifetime & immutability.
+  const bool shares_host_memory = allow_zero_copy_host_alias && CUDADeviceSharesHostMemory(gpu_device_id_);
+  const size_t huge_page_bytes = shares_host_memory ? HostHugePageBytes() : size_t{0};
+  std::vector<uint8_t> alias_host(num_columns_, 0);
+  if (shares_host_memory && huge_page_bytes > 0) {
+    for (int c = 0; c < num_columns_; ++c) {
+      if (CanAliasHostColumn(column_data[c], column_bit_type[c], num_data_, huge_page_bytes)) {
+        alias_host[c] = 1;
+      }
+    }
+  }
   // Decide whether to skip the per-column GPU allocation. With a 32 GB GPU and
   // a 17 GB row matrix on top, we can't afford another 17 GB of per-column data.
   // Skip when total size would exceed 8 GB; the caller (tree learner) will provide
@@ -566,12 +622,14 @@ void CUDAColumnData::Init(const int num_columns,
   }
   init_skipped_per_column_alloc_ = (expected_total_bytes > per_column_max_bytes);
   if (init_skipped_per_column_alloc_) {
+    std::fill(alias_host.begin(), alias_host.end(), 0);
     Log::Warning("CUDAColumnData: skipping per-column allocation (would be %.2f GB). "
                  "Caller must invoke SetCompactColumnView per tree.", expected_total_bytes / 1e9);
     // Safety: ensure GetColumnData() has a valid (null-filled) host view until
     // SetCompactColumnView populates it for the first tree.
     compact_column_host_view_.assign(num_columns_, nullptr);
   }
+  num_aliased_host_columns_ = 0;
   column_is_sparse_.assign(num_columns_, 0);
   has_compressed_sparse_columns_ = false;
   sparse_device_bytes_ = 0;
@@ -580,7 +638,8 @@ void CUDAColumnData::Init(const int num_columns,
   for (int column_index = 0; column_index < num_columns_; ++column_index) {
     data_by_column_.emplace_back(new CUDAVector<uint8_t>());
   }
-  if (!TryInitDenseColumnBatches(column_data)) {
+  if (!TryInitDenseColumnBatches(column_data, alias_host)) {
+    std::atomic<int> aliased_atomic{0};
     OMP_INIT_EX();
     #pragma omp parallel num_threads(num_threads_)
     {
@@ -597,6 +656,11 @@ void CUDAColumnData::Init(const int num_columns,
               column_bit_type_[column_index] = 8;
             }
             data_by_column_[column_index] = nullptr;
+          } else if (alias_host[column_index] != 0) {
+            const size_t bytes = (static_cast<size_t>(num_data_) * static_cast<size_t>(bit_type) + 7) / 8;
+            data_by_column_[column_index]->SetView(
+                const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(column_data[column_index])), bytes);
+            aliased_atomic.fetch_add(1, std::memory_order_relaxed);
           } else if (bit_type == 1) {
             column_bit_type_[column_index] = kBit1ColumnBitType;
             InitOneSubByteColumnData(column_data[column_index], 1, data_by_column_[column_index].get());
@@ -663,6 +727,7 @@ void CUDAColumnData::Init(const int num_columns,
       }
     }
     OMP_THROW_EX();
+    num_aliased_host_columns_ = aliased_atomic.load(std::memory_order_relaxed);
   }
   {
     // Sparse columns are the ones a per-tree compact view may not serve (their
@@ -692,8 +757,8 @@ void CUDAColumnData::Init(const int num_columns,
                 static_cast<double>(total_sparse_bytes) / static_cast<double>(1ULL << 20),
                 static_cast<double>(dense_equiv_bytes) / static_cast<double>(1ULL << 20));
     } else {
-      Log::Debug("CUDAColumnData: %d of %d columns are sparse-encoded (kept out of per-tree compact views)",
-                 num_sparse, num_columns_);
+      Log::Debug("CUDAColumnData: %d of %d columns are sparse-encoded, %d aliased zero-copy from host THP bins",
+                 num_sparse, num_columns_, num_aliased_host_columns_);
     }
   }
   feature_to_column_ = feature_to_column;
@@ -715,6 +780,7 @@ void CUDAColumnData::InitViewOf(const CUDAColumnData* source) {
   num_threads_ = source->num_threads_;
   num_data_ = source->num_data_;
   num_columns_ = source->num_columns_;
+  num_aliased_host_columns_ = source->num_aliased_host_columns_;
   // the original encodings: this view starts out publishing the original buffers, whatever source publishes now
   column_bit_type_ = source->original_column_bit_type_;
   original_column_bit_type_ = source->original_column_bit_type_;
@@ -772,13 +838,9 @@ void CUDAColumnData::CopySubrow(
   feature_mfb_is_na_ = full_set->feature_mfb_is_na_;
   InitMissingFlagSnapshots();
   feature_to_column_ = full_set->feature_to_column_;
-  // Propagate the Tier-2 skip flag from the full set. When the full set's
-  // dense per-column GPU buffers were skipped (e.g. >8GB total — Init() decides),
-  // its dense data_by_column_ entries are null and come from the per-tree compact
-  // view instead. Sparse-encoded columns are STILL materialized on the parent
-  // (their encoding differs from the row matrix's) and must be materialized and
-  // subrow-copied on the subset too, so SetCompactColumnView /
-  // SetCompactPackedColumnView never publish a null pointer for them (#630).
+  // Propagate the Tier-2 skip flag from the full set. Even when dense per-column
+  // allocation is skipped (>8 GiB), sparse columns are still materialized (#630)
+  // because compact per-tree views cannot reconstruct sparse column encodings.
   init_skipped_per_column_alloc_ = full_set->init_skipped_per_column_alloc_;
   bool has_sparse_columns = false;
   for (const uint8_t is_sparse : column_is_sparse_) {
@@ -787,7 +849,10 @@ void CUDAColumnData::CopySubrow(
       break;
     }
   }
-  if (cuda_used_indices_.Size() == 0) {
+  if (!copy_subrow_initialized_) {
+    // CopySubrow targets must be fresh (never overwrite an Init()-populated or aliased CUDAColumnData).
+    CHECK(data_by_column_.empty());
+    CHECK_EQ(num_aliased_host_columns_, 0);
     // initialize the subset cuda column data
     const size_t num_used_indices_size = static_cast<size_t>(num_used_indices);
     cuda_used_indices_.Resize(num_used_indices_size);
@@ -848,6 +913,7 @@ void CUDAColumnData::CopySubrow(
     column_view_generation_ = NextColumnViewGeneration();
     InitColumnMetaInfo();
     cur_subset_buffer_size_ = num_used_indices;
+    copy_subrow_initialized_ = true;
   } else {
     if (num_used_indices > cur_subset_buffer_size_) {
       ResizeWhenCopySubrow(num_used_indices);
