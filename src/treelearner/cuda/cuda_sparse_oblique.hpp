@@ -17,6 +17,7 @@
 #include <Falcata/cuda/cuda_column_data.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 
+#include "cuda_feature_parallel.hpp"
 #include "../col_sampler.hpp"
 
 namespace Falcata {
@@ -97,7 +98,15 @@ class CUDASparseObliqueTrainer {
              data_size_t* out_cuda_leaf_num_data,
              std::vector<data_size_t>* out_host_leaf_data_start,
              std::vector<data_size_t>* out_host_leaf_num_data,
-             cudaStream_t stream);
+             cudaStream_t stream,
+             FeatureParallelMergeState* fp_merge_state = nullptr,
+             int fp_rank = 0,
+#ifdef USE_NCCL
+             int fp_num_ranks = 1,
+             ncclComm_t nccl_comm = nullptr);
+#else
+             int fp_num_ranks = 1);
+#endif
 
  private:
   CUDAVector<data_size_t> d_indices_;
@@ -127,6 +136,25 @@ class CUDASparseObliqueTrainer {
   CUDAVector<int32_t> d_exact_offsets_;
   CUDAVector<int32_t> d_exact_nonfinite_;
   CUDAVector<uint8_t> d_cub_temp_;
+#ifdef USE_NCCL
+  CUDAVector<double> d_nccl_col_stats_;
+  CUDAVector<double> d_nccl_zmin_;
+  CUDAVector<double> d_nccl_zmax_;
+  CUDAVector<int32_t> d_nccl_nonfin_;
+  CUDAVector<double> d_nccl_hist_gh_;
+  CUDAVector<int32_t> d_nccl_hist_c_;
+  CUDAVector<double> d_nccl_hist_bmin_;
+  CUDAVector<double> d_nccl_hist_bmax_;
+  CUDAVector<double> d_nccl_mhld_tmp_;
+  CUDAVector<double> d_nccl_exact_local_z_;
+  CUDAVector<double> d_nccl_exact_local_g_;
+  CUDAVector<double> d_nccl_exact_local_h_;
+  CUDAVector<double> d_nccl_exact_gather_z_;
+  CUDAVector<double> d_nccl_exact_gather_g_;
+  CUDAVector<double> d_nccl_exact_gather_h_;
+  CUDAVector<double> d_nccl_exact_trans_g_;
+  CUDAVector<double> d_nccl_exact_trans_h_;
+#endif
 };
 
 }  // namespace Falcata

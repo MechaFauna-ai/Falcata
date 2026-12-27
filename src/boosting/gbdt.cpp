@@ -806,9 +806,6 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
   if (train_data_ == nullptr || config_ == nullptr || tree_learner_ == nullptr) {
     Log::Fatal("Cannot set feature views on a Booster without training data");
   }
-  if (config_->device_type == std::string("cuda") && config_->num_gpu > 1) {
-    Log::Fatal("feature_views is not supported with multi-GPU training (num_gpu=%d > 1)", config_->num_gpu);
-  }
   if (config_->trees_per_gradient > 1) {
     Log::Fatal("feature_views is not supported with trees_per_gradient > 1");
   }
@@ -888,6 +885,7 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
   view_idx = static_cast<size_t>(std::max(0, iter)) % n_views;
   const Dataset* target_ds = owner->feature_view_datasets_[view_idx];
   if (target_ds == nullptr || target_ds == owner->train_data_) {
+    sync_cegb_on_exit = !owner->feature_view_learners_.empty();
     return;
   }
   if (target_ds->num_data() != owner->num_data_ ||
@@ -910,7 +908,13 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
 }
 
 GBDT::ScopedFeatureViewGuard::~ScopedFeatureViewGuard() {
-  if (!active || owner == nullptr) {
+  if (owner == nullptr) {
+    return;
+  }
+  if (!active) {
+    if (sync_cegb_on_exit) {
+      owner->SyncCEGBUsedFeaturesFromModels(false);
+    }
     return;
   }
   if (swapped_learner && view_idx < owner->feature_view_learners_.size()) {

@@ -566,8 +566,7 @@ def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_typ
     mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
     dss = str(canon_base.get("data_sample_strategy", "bagging")).strip().lower()
     return (
-        int(canon_base.get("num_gpu", 1) or 1) > 1
-        or int(canon_base.get("num_machines", 1) or 1) > 1
+        int(canon_base.get("num_machines", 1) or 1) > 1
         or bool(canon_base.get("forcedsplits_filename"))
         or bool(canon_base.get("monotone_constraints"))
         or bool(canon_base.get("interaction_constraints"))
@@ -601,7 +600,6 @@ def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_dev
         or bool(canon_base.get("forcedsplits_filename"))
         or bool(canon_base.get("interaction_constraints"))
         or bool(canon_base.get("monotone_constraints"))
-        or int(canon_base.get("num_gpu", 1) or 1) > 1
         or int(canon_base.get("num_machines", 1) or 1) > 1
         or bool(canon_base.get("missing_sentinel"))
         or bool(canon_base.get("feature_contri"))
