@@ -19,6 +19,7 @@
 namespace Falcata {
 
 class ScoreUpdater;
+class MetalObliviousTreeTrainer;
 
 #ifdef USE_METAL
 
@@ -135,10 +136,15 @@ class MetalTreeLearner : public SerialTreeLearner {
  private:
   struct MetalBuffers;
   std::unique_ptr<MetalBuffers> metal_;
+  std::unique_ptr<MetalObliviousTreeTrainer> oblivious_trainer_;
   const MetalTreeLearner* shared_dataset_src_ = nullptr;
+  mutable bool last_tree_oblivious_ = false;
+  mutable bool oblivious_indices_materialized_ = false;
 
   bool is_constant_hessian_ = false;
   bool use_i32_hist_ = true;
+  int allocated_hist_leaves_ = 0;
+  bool allocated_hist_i32_ = true;
   uint32_t gpu_num_features_ = 0;
   uint32_t f_pad_ = 0;
   uint32_t fg_count_ = 0;
@@ -233,6 +239,13 @@ class MetalTreeLearner : public SerialTreeLearner {
                          bool use_gpu_argmax,
                          int* out_cur_depth);
   void EnsureRootIndicesMaterialized() const;
+  void EnsureObliviousIndicesMaterialized(int num_leaves) const;
+  Tree* TrainObliviousMetal(const score_t* gradients,
+                            const score_t* hessians,
+                            const std::vector<int8_t>& is_feat_used,
+                            const std::vector<uint32_t>& active_gpu_feats,
+                            const std::vector<uint32_t>& cat_act_indices,
+                            const std::vector<int>& active_wide_feats);
   void PrepareTreeFeatureAndRootState(const std::vector<int8_t>& is_feat_used,
                                       std::vector<uint32_t>* active_gpu_feats,
                                       std::vector<uint32_t>* cat_act_indices,
