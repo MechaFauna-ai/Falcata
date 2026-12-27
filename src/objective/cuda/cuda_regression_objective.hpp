@@ -296,6 +296,36 @@ class CUDARegressionTweedieLoss : public CUDARegressionObjectiveInterface<Regres
 };
 
 
+class CUDARegressionNegBinLoss : public CUDARegressionObjectiveInterface<RegressionNegBinLoss> {
+ public:
+  explicit CUDARegressionNegBinLoss(const Config& config);
+
+  explicit CUDARegressionNegBinLoss(const std::vector<std::string>& strs);
+
+  ~CUDARegressionNegBinLoss();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
+ private:
+  void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  bool NeedConvertOutputCUDA() const override { return true; }
+
+  CUDAOutputTransform GetCUDAOutputTransform(double* /*param*/) const override {
+    return CUDAOutputTransform::kExp;
+  }
+
+  double LaunchCalcInitScoreKernel(const int class_id) const override;
+
+  double EstimateProfileMLEDispersionCUDA(const double* score, double init_r) const;
+
+  mutable CUDAVector<double> cuda_mle_block_buf_;
+  mutable CUDAVector<double> cuda_mle_out_;
+};
+
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

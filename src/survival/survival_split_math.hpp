@@ -57,6 +57,22 @@ SF_HD double SFFabs(double x) {
 #endif
 }
 
+SF_HD double SFLog(double x) {
+#ifdef __CUDA_ARCH__
+  return log(x);
+#else
+  return std::log(x);
+#endif
+}
+
+SF_HD double SFErfc(double x) {
+#ifdef __CUDA_ARCH__
+  return erfc(x);
+#else
+  return std::erfc(x);
+#endif
+}
+
 // Deterministic 10-round Philox4x32 counter-based PRNG returning a uniform uint32_t.
 // Bit-identical on CPU and CUDA.
 SF_HD uint32_t SFPhiloxU32(uint32_t key0, uint32_t key1,
@@ -171,6 +187,76 @@ SF_HD double FinalizeLogRankScoreStat(double sum_m_left, double m_abs_scale,
   }
   const double z = abs_u / SFSqrt(v);
   return (SFIsFinite(z) && z > kNullNumeratorRelTol) ? z : -1.0;
+}
+
+// Exact Harrell's C-index binary split score |C(L, R) - 0.5| (Schmid et al., 2016):
+//   |sum_{i in L} w_i (delta_i * A_i - B_i)| / (2 * C_total)
+// where C_total = sum_{i in S} w_i * delta_i * A_i is the total weight of comparable pairs in S.
+SF_HD double FinalizeCIndexScore(double sum_wc_left, double c_abs_scale, double c_total,
+                                 double w_left, double w_right,
+                                 double ev_left, double ev_right,
+                                 double min_samples_leaf, double min_events_leaf) {
+  if (!MeetsMinBound(w_left, min_samples_leaf) ||
+      !MeetsMinBound(w_right, min_samples_leaf) ||
+      !MeetsMinBound(ev_left, min_events_leaf) ||
+      !MeetsMinBound(ev_right, min_events_leaf)) {
+    return -1.0;
+  }
+  if (!(c_total > kEps) || !SFIsFinite(sum_wc_left) || !SFIsFinite(c_total)) {
+    return -1.0;
+  }
+  const double abs_u = SFFabs(sum_wc_left);
+  const double ref_scale = (c_abs_scale > 1.0) ? c_abs_scale : 1.0;
+  if (abs_u <= kNullNumeratorRelTol * ref_scale) {
+    return -1.0;
+  }
+  const double score = abs_u / (2.0 * c_total);
+  return (SFIsFinite(score) && score > kNullNumeratorRelTol) ? score : -1.0;
+}
+
+// Compute -log(p_adj) for maximally selected rank statistics (Lausen & Schumacher, 1992;
+// Wright, Dankowski & Ziegler, 2017) in overflow/underflow-free negative log p-value space.
+// Higher values correspond to smaller adjusted p-values (more significant splits).
+SF_HD double ComputeMaxstatNegLogPValue(double max_z, double eps1, double eps2,
+                                        int32_t n_cutpoints) {
+  if (!(max_z > 0.0) || !SFIsFinite(max_z) || n_cutpoints <= 0) return -1.0;
+  constexpr double kInvSqrt2 = 0.70710678118654752440;
+  constexpr double kHalfLog2Pi = 0.91893853320467274178;
+  constexpr double kHalfLogPiOver2 = 0.22579135264472743236;
+
+  // Two-sided normal tail -log(erfc(z / sqrt(2))) with exact asymptotic continuation for z > 25.
+  double neg_log_p_single = 0.0;
+  if (max_z <= 25.0) {
+    const double p1 = SFErfc(max_z * kInvSqrt2);
+    neg_log_p_single = (p1 > 0.0) ? -SFLog(p1) : (0.5 * max_z * max_z + SFLog(max_z) + kHalfLogPiOver2);
+  } else {
+    neg_log_p_single = 0.5 * max_z * max_z + SFLog(max_z) + kHalfLogPiOver2 + 1.0 / (max_z * max_z);
+  }
+
+  if (n_cutpoints == 1) {
+    return (neg_log_p_single > 0.0) ? neg_log_p_single : 0.0;
+  }
+
+  // Bonferroni upper bound on p_adj => lower bound on -log(p_adj).
+  const double neg_log_p_bonf = neg_log_p_single - SFLog(static_cast<double>(n_cutpoints));
+  double best_neg_log_p = (neg_log_p_bonf > 0.0) ? neg_log_p_bonf : 0.0;
+
+  // Lausen & Schumacher (1992) asymptotic adjusted p-value approximation for z >= 1:
+  //   p_LS(z) = phi(z) * (4 / z + (z - 1 / z) * log(((1 - eps1) * eps2) / (eps1 * (1 - eps2))))
+  if (max_z >= 1.0 && eps1 > kEps && eps2 < 1.0 - kEps && eps2 > eps1 + kEps) {
+    const double odds_ratio = ((1.0 - eps1) * eps2) / (eps1 * (1.0 - eps2));
+    if (odds_ratio > 1.0 && SFIsFinite(odds_ratio)) {
+      const double log_odds = SFLog(odds_ratio);
+      const double factor = (4.0 / max_z) + (max_z - 1.0 / max_z) * log_odds;
+      if (factor > kEps && SFIsFinite(factor)) {
+        const double neg_log_p_ls = 0.5 * max_z * max_z + kHalfLog2Pi - SFLog(factor);
+        if (neg_log_p_ls > best_neg_log_p) {
+          best_neg_log_p = neg_log_p_ls;
+        }
+      }
+    }
+  }
+  return SFIsFinite(best_neg_log_p) ? best_neg_log_p : -1.0;
 }
 
 // Strictly monotonic, transitive 40-bit-significand quantization of a positive finite double.

@@ -138,6 +138,28 @@ double CUDARegressionTweedieLoss::LaunchCalcInitScoreKernel(const int class_id) 
 }
 
 
+CUDARegressionNegBinLoss::CUDARegressionNegBinLoss(const Config& config):
+CUDARegressionObjectiveInterface<RegressionNegBinLoss>(config) {}
+
+CUDARegressionNegBinLoss::CUDARegressionNegBinLoss(const std::vector<std::string>& strs):
+CUDARegressionObjectiveInterface<RegressionNegBinLoss>(strs) {}
+
+CUDARegressionNegBinLoss::~CUDARegressionNegBinLoss() {}
+
+void CUDARegressionNegBinLoss::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDARegressionObjectiveInterface<RegressionNegBinLoss>::Init(metadata, num_data);
+  if (estimate_dispersion_ && num_data > 0) {
+    const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+    cuda_mle_block_buf_.Resize(static_cast<size_t>(num_blocks) * 3);
+    cuda_mle_out_.Resize(3);
+  }
+}
+
+double CUDARegressionNegBinLoss::LaunchCalcInitScoreKernel(const int class_id) const {
+  return Common::SafeLog(CUDARegressionObjectiveInterface<RegressionNegBinLoss>::LaunchCalcInitScoreKernel(class_id));
+}
+
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -1,0 +1,483 @@
+# coding: utf-8
+"""Multi-label and multi-output models: batched ``fit_many`` binary relevance, classifier chains, and vector-leaf SketchBoost."""
+
+from typing import Any, List, Optional, Sequence, Union
+
+import numpy as np
+
+from .basic import Booster, Dataset
+from .engine import train
+from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
+
+
+def _to_f32_2d(arr: Any, name: str) -> np.ndarray:
+    if hasattr(arr, "toarray") and hasattr(arr, "nnz"):
+        out = np.ascontiguousarray(arr.toarray(), dtype=np.float32)
+    else:
+        out = np.ascontiguousarray(arr, dtype=np.float32)
+    if out.ndim != 2:
+        raise ValueError(f"{name} must be 2-D, got shape {out.shape}.")
+    return out
+
+
+class MultiOutputFalcataClassifier:
+    """Binary-relevance multi-label classifier backed by a single batched ``fit_many`` call (CPU & CUDA).
+
+    Every label's model is bit-identical to training an independent single-label ``fit_many`` model
+    with the same per-label seed.
+    """
+
+    def __init__(
+        self,
+        *,
+        learner: str = "gbdt",
+        n_estimators: int = 100,
+        max_depth: int = 4,
+        learning_rate: float = 0.1,
+        subsample: float = 1.0,
+        max_features: Union[str, int, float] = 1.0,
+        reg_lambda: float = 1.0,
+        min_child_samples: int = 2,
+        early_stopping_window: int = 0,
+        seed: int = 42,
+        device: str = "auto",
+        num_threads: int = 0,
+        max_active_slots: int = 0,
+        max_bin: int = 254,
+    ) -> None:
+        self.learner = learner
+        self.n_estimators = int(n_estimators)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.subsample = float(subsample)
+        self.max_features = max_features
+        self.reg_lambda = float(reg_lambda)
+        self.min_child_samples = int(min_child_samples)
+        self.early_stopping_window = int(early_stopping_window)
+        self.seed = int(seed)
+        self.device = device
+        self.num_threads = int(num_threads)
+        self.max_active_slots = int(max_active_slots)
+        self.max_bin = int(max_bin)
+        self._result: Optional[FitManyResult] = None
+        self.n_labels_: int = 0
+
+    def fit(self, X: Any, Y: Any) -> "MultiOutputFalcataClassifier":
+        """Fit ``L`` independent binary classifiers in one batched ``fit_many`` call."""
+        X_arr = _to_f32_2d(X, "X")
+        Y_arr = _to_f32_2d(Y, "Y")
+        if X_arr.shape[0] != Y_arr.shape[0]:
+            raise ValueError(f"X rows ({X_arr.shape[0]}) != Y rows ({Y_arr.shape[0]}).")
+        self.n_labels_ = Y_arr.shape[1]
+        seeds = [int((self.seed + j * 1009) & 0xFFFFFFFF) for j in range(self.n_labels_)]
+        self._result = fit_many(
+            X_arr,
+            Y_arr,
+            learner=self.learner,
+            tasks="binary",
+            seeds=seeds,
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            learning_rate=self.learning_rate,
+            subsample=self.subsample,
+            bootstrap=self.learner == "rf",
+            max_features=self.max_features,
+            reg_lambda=self.reg_lambda,
+            min_child_samples=self.min_child_samples,
+            early_stopping_window=self.early_stopping_window,
+            max_bin=self.max_bin,
+            device=self.device,
+            num_threads=self.num_threads,
+            max_active_slots=self.max_active_slots,
+            keep_models=True,
+        )
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Return predicted positive-class probabilities of shape ``(n_samples, n_labels)``."""
+        if self._result is None:
+            raise ValueError("Model is not fitted yet.")
+        return self._result.predict(_to_f32_2d(X, "X"))
+
+    def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:
+        """Return binary multi-label predictions of shape ``(n_samples, n_labels)``."""
+        return (self.predict_proba(X) >= threshold).astype(np.int32)
+
+
+class MultiOutputFalcataRegressor:
+    """Multi-output regressor backed by a single batched ``fit_many`` call (CPU & CUDA)."""
+
+    def __init__(
+        self,
+        *,
+        learner: str = "gbdt",
+        n_estimators: int = 100,
+        max_depth: int = 4,
+        learning_rate: float = 0.1,
+        subsample: float = 1.0,
+        max_features: Union[str, int, float] = 1.0,
+        reg_lambda: float = 1.0,
+        min_child_samples: int = 2,
+        early_stopping_window: int = 0,
+        seed: int = 42,
+        device: str = "auto",
+        num_threads: int = 0,
+        max_active_slots: int = 0,
+        max_bin: int = 254,
+    ) -> None:
+        self.learner = learner
+        self.n_estimators = int(n_estimators)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.subsample = float(subsample)
+        self.max_features = max_features
+        self.reg_lambda = float(reg_lambda)
+        self.min_child_samples = int(min_child_samples)
+        self.early_stopping_window = int(early_stopping_window)
+        self.seed = int(seed)
+        self.device = device
+        self.num_threads = int(num_threads)
+        self.max_active_slots = int(max_active_slots)
+        self.max_bin = int(max_bin)
+        self._result: Optional[FitManyResult] = None
+        self.n_outputs_: int = 0
+
+    def fit(self, X: Any, Y: Any) -> "MultiOutputFalcataRegressor":
+        """Fit ``T`` independent regressors in one batched ``fit_many`` call."""
+        X_arr = _to_f32_2d(X, "X")
+        Y_arr = _to_f32_2d(Y, "Y")
+        self.n_outputs_ = Y_arr.shape[1]
+        seeds = [int((self.seed + j * 1009) & 0xFFFFFFFF) for j in range(self.n_outputs_)]
+        self._result = fit_many(
+            X_arr,
+            Y_arr,
+            learner=self.learner,
+            tasks="regression",
+            seeds=seeds,
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            learning_rate=self.learning_rate,
+            subsample=self.subsample,
+            bootstrap=self.learner == "rf",
+            max_features=self.max_features,
+            reg_lambda=self.reg_lambda,
+            min_child_samples=self.min_child_samples,
+            early_stopping_window=self.early_stopping_window,
+            max_bin=self.max_bin,
+            device=self.device,
+            num_threads=self.num_threads,
+            max_active_slots=self.max_active_slots,
+            keep_models=True,
+        )
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Return multi-output predictions of shape ``(n_samples, n_outputs)``."""
+        if self._result is None:
+            raise ValueError("Model is not fitted yet.")
+        return self._result.predict(_to_f32_2d(X, "X"))
+
+
+class FalcataClassifierChain:
+    """Classifier chain (Read et al. 2011) trained in ONE batched ``fit_many`` pass over ``[X, Y]``.
+
+    At training time every link uses the true earlier labels as extra features, so all ``L`` links
+    are independent and train simultaneously via per-link CSR ``feature_masks``.
+    """
+
+    def __init__(
+        self,
+        *,
+        order: Optional[Sequence[int]] = None,
+        learner: str = "gbdt",
+        n_estimators: int = 100,
+        max_depth: int = 4,
+        learning_rate: float = 0.1,
+        subsample: float = 1.0,
+        max_features: Union[str, int, float] = 1.0,
+        reg_lambda: float = 1.0,
+        min_child_samples: int = 2,
+        seed: int = 42,
+        device: str = "auto",
+        num_threads: int = 0,
+        max_active_slots: int = 0,
+        max_bin: int = 254,
+    ) -> None:
+        self.order = order
+        self.learner = learner
+        self.n_estimators = int(n_estimators)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.subsample = float(subsample)
+        self.max_features = max_features
+        self.reg_lambda = float(reg_lambda)
+        self.min_child_samples = int(min_child_samples)
+        self.seed = int(seed)
+        self.device = device
+        self.num_threads = int(num_threads)
+        self.max_active_slots = int(max_active_slots)
+        self.max_bin = int(max_bin)
+        self._result: Optional[FitManyResult] = None
+        self.order_: List[int] = []
+        self.n_features_in_: int = 0
+        self.n_labels_: int = 0
+
+    def fit(self, X: Any, Y: Any) -> "FalcataClassifierChain":
+        """Fit all ``L`` chain classifiers simultaneously in one ``fit_many`` batch."""
+        X_arr = _to_f32_2d(X, "X")
+        Y_arr = _to_f32_2d(Y, "Y")
+        n_feat = X_arr.shape[1]
+        n_lbl = Y_arr.shape[1]
+        self.n_features_in_ = n_feat
+        self.n_labels_ = n_lbl
+
+        if self.order is None:
+            self.order_ = list(range(n_lbl))
+        else:
+            self.order_ = [int(i) for i in self.order]
+            if sorted(self.order_) != list(range(n_lbl)):
+                raise ValueError(f"order must be a permutation of 0..{n_lbl - 1}.")
+
+        # Concatenate [X, Y] once, bin once, and give link k features [0..p-1] + earlier chain labels!
+        XY = np.ascontiguousarray(np.hstack([X_arr, Y_arr]), dtype=np.float32)
+        base_feats = list(range(n_feat))
+        masks: List[List[int]] = []
+        Y_ordered = np.empty_like(Y_arr)
+        for pos, lbl_idx in enumerate(self.order_):
+            earlier = [n_feat + self.order_[prev] for prev in range(pos)]
+            masks.append(base_feats + earlier)
+            Y_ordered[:, pos] = Y_arr[:, lbl_idx]
+
+        seeds = [int((self.seed + pos * 1009) & 0xFFFFFFFF) for pos in range(n_lbl)]
+        self._result = fit_many(
+            XY,
+            Y_ordered,
+            learner=self.learner,
+            tasks="binary",
+            seeds=seeds,
+            feature_masks=masks,
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            learning_rate=self.learning_rate,
+            subsample=self.subsample,
+            bootstrap=self.learner == "rf",
+            max_features=self.max_features,
+            reg_lambda=self.reg_lambda,
+            min_child_samples=self.min_child_samples,
+            max_bin=self.max_bin,
+            device=self.device,
+            num_threads=self.num_threads,
+            max_active_slots=self.max_active_slots,
+            keep_models=True,
+        )
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Predict multi-label probabilities sequentially along the chain order."""
+        if self._result is None:
+            raise ValueError("Model is not fitted yet.")
+        X_arr = _to_f32_2d(X, "X")
+        n_test = X_arr.shape[0]
+        XY_buf = np.zeros((n_test, self.n_features_in_ + self.n_labels_), dtype=np.float32)
+        XY_buf[:, : self.n_features_in_] = X_arr
+        probs = np.empty((n_test, self.n_labels_), dtype=np.float64)
+
+        for pos, lbl_idx in enumerate(self.order_):
+            all_p = self._result.predict(XY_buf)
+            p_pos = all_p[:, pos]
+            probs[:, lbl_idx] = p_pos
+            XY_buf[:, self.n_features_in_ + lbl_idx] = (p_pos >= 0.5).astype(np.float32)
+        return probs
+
+    def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:
+        """Predict binary multi-label targets of shape ``(n_samples, n_labels)``."""
+        return (self.predict_proba(X) >= threshold).astype(np.int32)
+
+
+class FalcataClassifierChainEnsemble:
+    """Ensemble of ``n_chains`` Classifier Chains with random label orderings trained in ONE ``fit_many`` batch."""
+
+    def __init__(
+        self,
+        *,
+        n_chains: int = 5,
+        learner: str = "gbdt",
+        n_estimators: int = 100,
+        max_depth: int = 4,
+        learning_rate: float = 0.1,
+        subsample: float = 1.0,
+        max_features: Union[str, int, float] = 1.0,
+        reg_lambda: float = 1.0,
+        min_child_samples: int = 2,
+        seed: int = 42,
+        device: str = "auto",
+        num_threads: int = 0,
+        max_active_slots: int = 0,
+        max_bin: int = 254,
+    ) -> None:
+        self.n_chains = max(1, int(n_chains))
+        self.learner = learner
+        self.n_estimators = int(n_estimators)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.subsample = float(subsample)
+        self.max_features = max_features
+        self.reg_lambda = float(reg_lambda)
+        self.min_child_samples = int(min_child_samples)
+        self.seed = int(seed)
+        self.device = device
+        self.num_threads = int(num_threads)
+        self.max_active_slots = int(max_active_slots)
+        self.max_bin = int(max_bin)
+        self._result: Optional[FitManyResult] = None
+        self.orders_: List[List[int]] = []
+        self.n_features_in_: int = 0
+        self.n_labels_: int = 0
+
+    def fit(self, X: Any, Y: Any) -> "FalcataClassifierChainEnsemble":
+        """Bin ``[X, Y]`` ONCE and fit all ``n_chains * n_labels`` models in ONE ``fit_many`` call."""
+        X_arr = _to_f32_2d(X, "X")
+        Y_arr = _to_f32_2d(Y, "Y")
+        n_feat = X_arr.shape[1]
+        n_lbl = Y_arr.shape[1]
+        self.n_features_in_ = n_feat
+        self.n_labels_ = n_lbl
+
+        rng = np.random.default_rng(self.seed)
+        self.orders_ = [rng.permutation(n_lbl).tolist() for _ in range(self.n_chains)]
+        XY = np.ascontiguousarray(np.hstack([X_arr, Y_arr]), dtype=np.float32)
+        binned_xy = FitManyBinnedMatrix(XY, max_bin=self.max_bin, num_threads=self.num_threads)
+
+        base_feats = list(range(n_feat))
+        masks: List[List[int]] = []
+        Y_cols: List[np.ndarray] = []
+        seeds: List[int] = []
+        for c_idx, order in enumerate(self.orders_):
+            for pos, lbl_idx in enumerate(order):
+                earlier = [n_feat + order[prev] for prev in range(pos)]
+                masks.append(base_feats + earlier)
+                Y_cols.append(Y_arr[:, lbl_idx])
+                seeds.append(int((self.seed + c_idx * 100003 + pos * 1009) & 0xFFFFFFFF))
+
+        Y_all = np.ascontiguousarray(np.column_stack(Y_cols), dtype=np.float32)
+        self._result = fit_many(
+            binned_xy,
+            Y_all,
+            learner=self.learner,
+            tasks="binary",
+            seeds=seeds,
+            feature_masks=masks,
+            n_estimators=self.n_estimators,
+            max_depth=self.max_depth,
+            learning_rate=self.learning_rate,
+            subsample=self.subsample,
+            bootstrap=self.learner == "rf",
+            max_features=self.max_features,
+            reg_lambda=self.reg_lambda,
+            min_child_samples=self.min_child_samples,
+            device=self.device,
+            num_threads=self.num_threads,
+            max_active_slots=self.max_active_slots,
+            keep_models=True,
+        )
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Average predicted probabilities across all random-order chains."""
+        if self._result is None:
+            raise ValueError("Model is not fitted yet.")
+        X_arr = _to_f32_2d(X, "X")
+        n_test = X_arr.shape[0]
+        acc = np.zeros((n_test, self.n_labels_), dtype=np.float64)
+        for c_idx, order in enumerate(self.orders_):
+            XY_buf = np.zeros((n_test, self.n_features_in_ + self.n_labels_), dtype=np.float32)
+            XY_buf[:, : self.n_features_in_] = X_arr
+            base_m = c_idx * self.n_labels_
+            for pos, lbl_idx in enumerate(order):
+                p_pos = self._result.predict(XY_buf)[:, base_m + pos]
+                acc[:, lbl_idx] += p_pos
+                XY_buf[:, self.n_features_in_ + lbl_idx] = (p_pos >= 0.5).astype(np.float32)
+        return acc / float(self.n_chains)
+
+    def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:
+        """Return thresholded ensemble binary predictions."""
+        return (self.predict_proba(X) >= threshold).astype(np.int32)
+
+
+class VectorLeafMultiLabelClassifier:
+    """Single shared-structure vector-leaf GBDT with SketchBoost output sketching (CPU & CUDA)."""
+
+    def __init__(
+        self,
+        *,
+        n_estimators: int = 100,
+        num_leaves: int = 31,
+        max_depth: int = -1,
+        learning_rate: float = 0.1,
+        sketch_method: str = "top_k",
+        sketch_dim: int = 16,
+        reg_lambda: float = 1.0,
+        seed: int = 42,
+        device: str = "auto",
+        num_threads: int = 0,
+    ) -> None:
+        self.n_estimators = int(n_estimators)
+        self.num_leaves = int(num_leaves)
+        self.max_depth = int(max_depth)
+        self.learning_rate = float(learning_rate)
+        self.sketch_method = sketch_method
+        self.sketch_dim = int(sketch_dim)
+        self.reg_lambda = float(reg_lambda)
+        self.seed = int(seed)
+        self.device = device
+        self.num_threads = int(num_threads)
+        self.booster_: Optional[Booster] = None
+        self.n_labels_: int = 0
+
+    def fit(self, X: Any, Y: Any) -> "VectorLeafMultiLabelClassifier":
+        """Fit a single vector-leaf multi-label GBDT using SketchBoost output sketching."""
+        X_arr = _to_f32_2d(X, "X")
+        Y_arr = _to_f32_2d(Y, "Y")
+        self.n_labels_ = Y_arr.shape[1]
+        dev_str = "cpu" if self.device == "cpu" else ("cuda" if self.device in ("cuda", "gpu") else "cpu")
+        ds_params = {"device_type": dev_str}
+        dtrain = Dataset(X_arr, label=Y_arr, params=ds_params)
+        params = {
+            "objective": "multi_label",
+            "num_class": self.n_labels_,
+            "tree_mode": "vector_leaf",
+            "sketch_method": self.sketch_method,
+            "sketch_dim": min(self.sketch_dim, self.n_labels_),
+            "num_leaves": self.num_leaves,
+            "max_depth": self.max_depth,
+            "learning_rate": self.learning_rate,
+            "lambda_l2": self.reg_lambda,
+            "device_type": dev_str,
+            "seed": self.seed,
+            "verbose": -1,
+        }
+        if self.num_threads > 0:
+            params["num_threads"] = self.num_threads
+        self.booster_ = train(params, dtrain, num_boost_round=self.n_estimators)
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Return predicted probabilities of shape ``(n_samples, n_labels)``."""
+        if self.booster_ is None:
+            raise ValueError("Model is not fitted yet.")
+        X_arr = _to_f32_2d(X, "X")
+        preds = np.asarray(self.booster_.predict(X_arr, device="cpu"), dtype=np.float64)
+        return preds.reshape(X_arr.shape[0], self.n_labels_)
+
+    def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:
+        """Return thresholded multi-label binary predictions."""
+        return (self.predict_proba(X) >= threshold).astype(np.int32)
+
+
+__all__ = [
+    "FalcataClassifierChain",
+    "FalcataClassifierChainEnsemble",
+    "MultiOutputFalcataClassifier",
+    "MultiOutputFalcataRegressor",
+    "VectorLeafMultiLabelClassifier",
+]

@@ -11,6 +11,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/tree_split_math.h>
 #include <Falcata/utils/array_args.h>
+#include <Falcata/utils/sse2_neon.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,8 @@
 #elif defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
     (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
+#define FALCATA_FH_USE_SSE2 1
+#elif FALCATA_SSE2_NEON
 #define FALCATA_FH_USE_SSE2 1
 #else
 #define FALCATA_FH_USE_SSE2 0

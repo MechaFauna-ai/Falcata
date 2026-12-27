@@ -114,6 +114,9 @@ class TreeLearner {
   /*! \brief Device per-row leaf map for the most recently trained tree (CUDA learner only; nullptr otherwise). */
   virtual const int* CUDATrainingLeafMap() const { return nullptr; }
 
+  /*! \brief True when CUDA wide column-parallel mtry-only learner is active (p >> n). */
+  virtual bool IsWideColParallelMode() const { return false; }
+
   virtual void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                                data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const = 0;
 
@@ -150,7 +153,8 @@ class TreeLearner {
                                             double /*label_w_pos*/,
                                             data_size_t /*total_num_data*/,
                                             const data_size_t* /*bag_indices*/,
-                                            data_size_t /*bag_cnt*/) const {}
+                                            data_size_t /*bag_cnt*/,
+                                            const uint8_t* /*cuda_row_mult*/ = nullptr) const {}
 
   /*!
    * \brief Compute and attach PGBM (Sprangers et al., JMLR 2021) per-leaf delta-method variance

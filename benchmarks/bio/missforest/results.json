@@ -1,0 +1,228 @@
+{
+    "feature": "missforest_imputation",
+    "hardware": {
+        "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu": "NVIDIA GeForce RTX 5090"
+    },
+    "reference": {
+        "package": "scikit-learn IterativeImputer(RandomForestRegressor)",
+        "version": "1.9.1"
+    },
+    "records": [
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 10,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.2211736663741983,
+            "oob_nrmse": 0.5762585990236588,
+            "time_s": 0.024754025973379612,
+            "sklearn_rf_nrmse": 0.15337847854849798,
+            "sklearn_rf_time_s": 3.5778212600853294,
+            "speedup_vs_sklearn": 144.53492389209356
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 10,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.2211736663741983,
+            "oob_nrmse": 0.5762585990236588,
+            "time_s": 0.15111271804198623,
+            "sklearn_rf_nrmse": 0.15337847854849798,
+            "sklearn_rf_time_s": 3.5778212600853294,
+            "speedup_vs_sklearn": 23.676506560428898
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 10,
+            "method": "falcata_sequential_cpu",
+            "nrmse": 0.22161543875960643,
+            "oob_nrmse": 0.5750962926249199,
+            "time_s": 0.06654686306137592,
+            "sklearn_rf_nrmse": 0.15337847854849798,
+            "sklearn_rf_time_s": 3.5778212600853294,
+            "speedup_vs_sklearn": 53.763935601074365
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 20,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.2722298083782201,
+            "oob_nrmse": 0.590397527929847,
+            "time_s": 0.02171257499139756,
+            "sklearn_rf_nrmse": 0.16106172777318098,
+            "sklearn_rf_time_s": 3.6501154699362814,
+            "speedup_vs_sklearn": 168.1106672691951
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 20,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.2722298083782201,
+            "oob_nrmse": 0.590397527929847,
+            "time_s": 0.1486344620352611,
+            "sklearn_rf_nrmse": 0.16106172777318098,
+            "sklearn_rf_time_s": 3.6501154699362814,
+            "speedup_vs_sklearn": 24.557665967602798
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 20,
+            "method": "falcata_sequential_cpu",
+            "nrmse": 0.2694317235833455,
+            "oob_nrmse": 0.5953977011232414,
+            "time_s": 0.047260954044759274,
+            "sklearn_rf_nrmse": 0.16106172777318098,
+            "sklearn_rf_time_s": 3.6501154699362814,
+            "speedup_vs_sklearn": 77.23321595411254
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 30,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.2676039053246477,
+            "oob_nrmse": 0.6097616589648023,
+            "time_s": 0.021302364068105817,
+            "sklearn_rf_nrmse": 0.19314357005647814,
+            "sklearn_rf_time_s": 3.562359699048102,
+            "speedup_vs_sklearn": 167.22837369875367
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 30,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.2676039053246477,
+            "oob_nrmse": 0.6097616589648023,
+            "time_s": 0.15134152700193226,
+            "sklearn_rf_nrmse": 0.19314357005647814,
+            "sklearn_rf_time_s": 3.562359699048102,
+            "speedup_vs_sklearn": 23.53854734796365
+        },
+        {
+            "dataset": "iris_150x4",
+            "mcar_pct": 30,
+            "method": "falcata_sequential_cpu",
+            "nrmse": 0.24895314625905873,
+            "oob_nrmse": 0.6159716752680424,
+            "time_s": 0.05501758703030646,
+            "sklearn_rf_nrmse": 0.19314357005647814,
+            "sklearn_rf_time_s": 3.562359699048102,
+            "speedup_vs_sklearn": 64.74947178410014
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 10,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.09761015366841422,
+            "oob_nrmse": 0.5198306903532821,
+            "time_s": 0.4202266710344702,
+            "sklearn_rf_nrmse": 0.03557814689529262,
+            "sklearn_rf_time_s": 29.557767661986873,
+            "speedup_vs_sklearn": 70.33767654305387
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 10,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.09761015366841422,
+            "oob_nrmse": 0.5198306903532821,
+            "time_s": 1.29279888398014,
+            "sklearn_rf_nrmse": 0.03557814689529262,
+            "sklearn_rf_time_s": 29.557767661986873,
+            "speedup_vs_sklearn": 22.863392000298894
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 10,
+            "method": "falcata_sequential_cpu",
+            "nrmse": 0.09874845997944214,
+            "oob_nrmse": 0.5200569898315597,
+            "time_s": 5.376058112946339,
+            "sklearn_rf_nrmse": 0.03557814689529262,
+            "sklearn_rf_time_s": 29.557767661986873,
+            "speedup_vs_sklearn": 5.498037231183833
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 20,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.20422436877385142,
+            "oob_nrmse": 0.5253771485262083,
+            "time_s": 0.37797722104005516,
+            "sklearn_rf_nrmse": 0.14770604927248498,
+            "sklearn_rf_time_s": 27.1903558250051,
+            "speedup_vs_sklearn": 71.93649328969396
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 20,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.20422436877385142,
+            "oob_nrmse": 0.5253771485262083,
+            "time_s": 1.223844280000776,
+            "sklearn_rf_nrmse": 0.14770604927248498,
+            "sklearn_rf_time_s": 27.1903558250051,
+            "speedup_vs_sklearn": 22.217169511947922
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 20,
+            "method": "falcata_sequential_cpu",
+            "nrmse": 0.20558030387325926,
+            "oob_nrmse": 0.5237954575533419,
+            "time_s": 5.101575474021956,
+            "sklearn_rf_nrmse": 0.14770604927248498,
+            "sklearn_rf_time_s": 27.1903558250051,
+            "speedup_vs_sklearn": 5.329795856880442
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 30,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.10791779187072936,
+            "oob_nrmse": 0.541520978544581,
+            "time_s": 0.37663566297851503,
+            "sklearn_rf_nrmse": 0.11163923529532507,
+            "sklearn_rf_time_s": 27.353514002054,
+            "speedup_vs_sklearn": 72.62592656716728
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 30,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.10791779187072936,
+            "oob_nrmse": 0.541520978544581,
+            "time_s": 1.165975618059747,
+            "sklearn_rf_nrmse": 0.11163923529532507,
+            "sklearn_rf_time_s": 27.353514002054,
+            "speedup_vs_sklearn": 23.459765005697015
+        },
+        {
+            "dataset": "breast_cancer_569x30",
+            "mcar_pct": 30,
+            "method": "falcata_sequential_cpu",
+            "nrmse": 0.09792358130621008,
+            "oob_nrmse": 0.5407467351471911,
+            "time_s": 4.564967497019097,
+            "sklearn_rf_nrmse": 0.11163923529532507,
+            "sklearn_rf_time_s": 27.353514002054,
+            "speedup_vs_sklearn": 5.99205011205791
+        },
+        {
+            "dataset": "wide_omics_500x500",
+            "mcar_pct": 15,
+            "method": "falcata_jacobi_cpu",
+            "nrmse": 0.6119749929123574,
+            "oob_nrmse": 0.6201026886222535,
+            "time_s": 12.6281756979879
+        },
+        {
+            "dataset": "wide_omics_500x500",
+            "mcar_pct": 15,
+            "method": "falcata_jacobi_cuda",
+            "nrmse": 0.6119749929123574,
+            "oob_nrmse": 0.6201026886222535,
+            "time_s": 38.918753589037806
+        }
+    ]
+}

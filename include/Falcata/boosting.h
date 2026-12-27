@@ -565,6 +565,14 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("This boosting type does not convert raw scores for device predictors");
   }
 
+  /*! \brief Apply the objective's link inverse transform to row-major raw scores (without RF averaging). */
+  virtual void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const {
+    const int64_t n = num_rows * static_cast<int64_t>(NumberOfClasses());
+    for (int64_t i = 0; i < n; ++i) {
+      out_scores[i] = raw_scores[i];
+    }
+  }
+
   /*! \brief Whether ConvertRawToPrediction can change a raw score (an average or an objective with a transform) */
   virtual bool HasOutputConversion() const { return true; }
 
@@ -1087,6 +1095,38 @@ class FALCATA_EXPORT Boosting {
   virtual void PredictInteractionsInRange(const double* /*features*/, double* /*output*/,
                                           const PredictRange& /*range*/) const {
     Log::Fatal("PredictInteractionsInRange is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Compute exact tree-based partial dependence (Friedman 2001 recursion method) on CPU.
+  */
+  virtual void PartialDependenceRecursion(const int32_t* /*target_features*/,
+                                          int /*num_target_features*/,
+                                          const double* /*grid_values*/,
+                                          int /*num_grid_points*/,
+                                          const PredictRange& /*range*/,
+                                          double* /*out*/) const {
+    Log::Fatal("PartialDependenceRecursion is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Compute exact empirical partial dependence (brute-force average over background data) on CPU.
+  */
+  virtual void PartialDependenceBrute(const int32_t* /*target_features*/,
+                                      int /*num_target_features*/,
+                                      const double* /*grid_values*/,
+                                      int /*num_grid_points*/,
+                                      const void* /*data*/,
+                                      int /*data_type*/,
+                                      int64_t /*nrow*/,
+                                      int32_t /*ncol*/,
+                                      int64_t /*row_stride*/,
+                                      int64_t /*col_stride*/,
+                                      const double* /*sample_weight*/,
+                                      bool /*raw_score*/,
+                                      const PredictRange& /*range*/,
+                                      double* /*out*/) const {
+    Log::Fatal("PartialDependenceBrute is not implemented for this boosting type");
   }
 };
 

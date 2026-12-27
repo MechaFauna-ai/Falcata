@@ -1225,6 +1225,7 @@ _KILL_SWITCH_CASES = [
     ("dense", {}, {"cuda_plan": "auto,pin_bins:always"}, "pin_bins"),
     ("fewbin", {}, {"cuda_plan": "auto,construct_staging_pool:off"}, "construct_staging_pool"),
     ("fewbin", {}, {"cuda_plan": "auto,construct_h2d_overlap:off"}, "construct_h2d_overlap"),
+    ("fewbin", {}, {"cuda_plan": "auto,unified_memory:off"}, "unified_memory"),
     # compact column view for QUANT construct: default ON (materializes only the
     # sampled columns and feeds the same discretized kernel); ff<1 engages it, so
     # the model must be bit-identical to the full-column path.

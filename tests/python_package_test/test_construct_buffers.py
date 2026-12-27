@@ -9,6 +9,7 @@ Dataset:
   - construct_staging_pool: the GPU binner's page-locked staging blocks are kept for the next construct in the process
     (best fit). The blocks a construct reuses hold the previous construct's bytes.
   - construct_h2d_overlap: the binner's chunk upload runs on its own stream.
+  - unified_memory: on integrated GPUs that read host memory in place, page-locked blocks are registered malloc memory.
 The saved binary of every construct must equal the default build's and the host binning path's (gpu_construct:off,
 which also fills the 4-bit odd-nibble buffer that the GPU path never touches), byte for byte, and a short training on
 it the same model.
@@ -56,6 +57,7 @@ PLANS = [
     "auto,pin_bins:never",
     "auto,construct_staging_pool:off",
     "auto,construct_h2d_overlap:off",
+    "auto,unified_memory:off",
     "auto,pin_bins:always,construct_staging_pool:off,construct_h2d_overlap:off",
     "auto,gpu_construct:off",
 ]
@@ -115,6 +117,42 @@ def test_staging_pool_reuse_across_shapes_cuda(tmp_path):
         for plan in ("auto,construct_staging_pool:off", "auto,gpu_construct:off"):
             blob = _binary(X, y, _params(shape, plan), tmp_path / f"ref{i}.bin")[1]
             assert pooled[i] == blob, f"construct {i} ({shape}) differs from its {plan} build"
+
+
+@_REQUIRES_CUDA
+def test_validation_dataset_follows_its_own_unified_memory_key_cuda(tmp_path):
+    """A Dataset with a reference takes unified_memory from its own cuda_plan, not from the plan its reference left
+    behind, and staging blocks allocated under the other value are not reused: every combination, in one process,
+    builds the host path's bytes."""
+    X, y = _data("byte")
+    Xv, yv = _data("byte", seed=1)
+    host = flc.Dataset(X, label=y, params=_params("byte", "auto,gpu_construct:off"), free_raw_data=False).construct()
+    ref_path = tmp_path / "ref.bin"
+    host.create_valid(Xv, label=yv, params=_params("byte", "auto,gpu_construct:off")).construct().save_binary(ref_path)
+    for i, train_plan in enumerate(["auto", "auto,unified_memory:off"]):
+        train = flc.Dataset(X, label=y, params=_params("byte", train_plan), free_raw_data=False).construct()
+        for j, plan in enumerate(
+            ["auto,unified_memory:off", "auto", "auto,unified_memory:off,construct_staging_pool:off", "auto"]
+        ):
+            path = tmp_path / f"{i}{j}.bin"
+            train.create_valid(Xv, label=yv, params=_params("byte", plan)).construct().save_binary(path)
+            assert path.read_bytes() == ref_path.read_bytes(), f"train {train_plan}, validation {plan}"
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int16])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_misaligned_host_matrix_cuda(dtype, order, tmp_path):
+    """A contiguous matrix that starts at an odd address builds the Dataset of its aligned copy, also where the device
+    could read the host's memory in place: its kernels load whole elements, so such input is staged."""
+    X, y = _data("byte")
+    X = np.asarray(X, dtype=dtype, order=order)
+    raw = np.empty(X.nbytes + 1, dtype=np.uint8)
+    odd = np.ndarray(X.shape, dtype=dtype, buffer=raw, offset=1, order=order)
+    odd[:] = X
+    assert not odd.flags.aligned
+    aligned = _binary(X, y, _params("byte", "auto"), tmp_path / "aligned.bin")[1]
+    assert _binary(odd, y, _params("byte", "auto"), tmp_path / "odd.bin")[1] == aligned
 
 
 def test_pin_bins_plan_key_parses():

@@ -1,0 +1,1532 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for
+ * license information.
+ */
+#include <Falcata/ranger_forest.h>
+#include <Falcata/utils/log.h>
+#include <Falcata/utils/openmp_wrapper.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <utility>
+#include <vector>
+
+#include "ranger_internal.hpp"
+#include "ranger_math.hpp"
+
+namespace Falcata {
+
+namespace {
+
+inline uint8_t LookupNumBin(double val, const double* bounds, int32_t n_bounds) {
+  if (!std::isfinite(val)) return kRangerMissingBin;
+  if (n_bounds <= 0) return 0u;
+  int32_t lo = 0;
+  int32_t hi = n_bounds;
+  while (lo < hi) {
+    const int32_t mid = lo + ((hi - lo) >> 1);
+    if (val <= bounds[mid]) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return static_cast<uint8_t>(lo);
+}
+
+inline uint8_t LookupCatBin(double val, const double* cats, int32_t n_cats) {
+  if (!std::isfinite(val)) return kRangerMissingBin;
+  const double rounded = std::floor(val + 0.5);
+  int32_t lo = 0;
+  int32_t hi = n_cats;
+  while (lo < hi) {
+    const int32_t mid = lo + ((hi - lo) >> 1);
+    if (cats[mid] < rounded) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < n_cats && cats[lo] == rounded) {
+    return static_cast<uint8_t>(lo);
+  }
+  return kRangerMissingBin;
+}
+
+inline bool CatBitsetTest(const uint64_t* words, uint8_t b) {
+  return ((words[b >> 6] >> (b & 63)) & 1ULL) != 0ULL;
+}
+
+inline void CatBitsetSet(uint64_t* words, uint8_t b) {
+  words[b >> 6] |= (1ULL << (b & 63));
+}
+
+}  // namespace
+
+namespace ranger_detail {
+
+BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin, int32_t n_threads) {
+  BinnedRangerData out;
+  out.n_rows = input.n_rows;
+  out.n_features = input.n_features;
+  out.bins.resize(static_cast<size_t>(input.n_features) * static_cast<size_t>(input.n_rows), 0u);
+  out.num_bins.assign(static_cast<size_t>(input.n_features), 1);
+  out.is_categorical.assign(static_cast<size_t>(input.n_features), 0u);
+  if (input.is_categorical != nullptr) {
+    std::memcpy(out.is_categorical.data(), input.is_categorical, static_cast<size_t>(input.n_features));
+  }
+  const int32_t eff_max_bin = std::max(2, std::min(max_bin, 254));
+  std::vector<std::vector<double>> per_feat_bounds(static_cast<size_t>(input.n_features));
+
+  #pragma omp parallel for num_threads(n_threads) schedule(static)
+  for (int32_t f = 0; f < input.n_features; ++f) {
+    std::vector<double> vals;
+    vals.reserve(static_cast<size_t>(input.n_rows));
+    for (int32_t r = 0; r < input.n_rows; ++r) {
+      const float v = input.x[static_cast<size_t>(r) * static_cast<size_t>(input.n_features) + static_cast<size_t>(f)];
+      if (std::isfinite(v)) {
+        vals.push_back(out.is_categorical[static_cast<size_t>(f)] ? std::floor(static_cast<double>(v) + 0.5)
+                                                                   : static_cast<double>(v));
+      }
+    }
+    uint8_t* dst = out.bins.data() + static_cast<size_t>(f) * static_cast<size_t>(input.n_rows);
+    if (vals.empty()) {
+      std::fill(dst, dst + input.n_rows, kRangerMissingBin);
+      out.num_bins[static_cast<size_t>(f)] = 1;
+      continue;
+    }
+    std::sort(vals.begin(), vals.end());
+    if (out.is_categorical[static_cast<size_t>(f)]) {
+      vals.erase(std::unique(vals.begin(), vals.end()), vals.end());
+      if (static_cast<int32_t>(vals.size()) > eff_max_bin) {
+        vals.resize(static_cast<size_t>(eff_max_bin));
+      }
+      per_feat_bounds[static_cast<size_t>(f)] = vals;
+      out.num_bins[static_cast<size_t>(f)] = static_cast<int32_t>(vals.size());
+      for (int32_t r = 0; r < input.n_rows; ++r) {
+        const float v = input.x[static_cast<size_t>(r) * static_cast<size_t>(input.n_features) + static_cast<size_t>(f)];
+        dst[r] = LookupCatBin(static_cast<double>(v), vals.data(), static_cast<int32_t>(vals.size()));
+      }
+    } else {
+      std::vector<double> uniq = vals;
+      uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+      std::vector<double> bounds;
+      if (uniq.size() <= 1) {
+        // Constant feature.
+      } else if (static_cast<int32_t>(uniq.size()) <= eff_max_bin) {
+        bounds.reserve(uniq.size() - 1);
+        for (size_t i = 0; i + 1 < uniq.size(); ++i) {
+          bounds.push_back(0.5 * (uniq[i] + uniq[i + 1]));
+        }
+      } else {
+        bounds.reserve(static_cast<size_t>(eff_max_bin - 1));
+        const size_t nv = vals.size();
+        for (int32_t b = 1; b < eff_max_bin; ++b) {
+          const size_t idx = (static_cast<size_t>(b) * nv) / static_cast<size_t>(eff_max_bin);
+          const double cand = vals[std::min(idx, nv - 1)];
+          if (bounds.empty() || cand > bounds.back()) {
+            bounds.push_back(cand);
+          }
+        }
+      }
+      per_feat_bounds[static_cast<size_t>(f)] = bounds;
+      out.num_bins[static_cast<size_t>(f)] = static_cast<int32_t>(bounds.size()) + 1;
+      for (int32_t r = 0; r < input.n_rows; ++r) {
+        const float v = input.x[static_cast<size_t>(r) * static_cast<size_t>(input.n_features) + static_cast<size_t>(f)];
+        dst[r] = LookupNumBin(static_cast<double>(v), bounds.data(), static_cast<int32_t>(bounds.size()));
+      }
+    }
+  }
+
+  out.bin_offsets.assign(static_cast<size_t>(input.n_features) + 1, 0);
+  for (int32_t f = 0; f < input.n_features; ++f) {
+    out.bin_offsets[static_cast<size_t>(f) + 1] =
+        out.bin_offsets[static_cast<size_t>(f)] + static_cast<int32_t>(per_feat_bounds[static_cast<size_t>(f)].size());
+  }
+  out.bin_bounds.reserve(static_cast<size_t>(out.bin_offsets.back()));
+  for (int32_t f = 0; f < input.n_features; ++f) {
+    out.bin_bounds.insert(out.bin_bounds.end(),
+                          per_feat_bounds[static_cast<size_t>(f)].begin(),
+                          per_feat_bounds[static_cast<size_t>(f)].end());
+  }
+  return out;
+}
+
+// Deterministic per-tree row sampling supporting replace=True/False, case_weights,
+// per_class_sample_frac, and holdout mode (case_weights == 0 held out as OOB).
+void SampleTreeRows(const RangerFitInput& input,
+                    const RangerParams& params,
+                    int32_t tree_id,
+                    std::vector<uint16_t>* out_inbag,
+                    std::vector<int32_t>* out_active_rows) {
+  const int32_t n = input.n_rows;
+  out_inbag->assign(static_cast<size_t>(n), 0u);
+  out_active_rows->clear();
+
+  const bool is_clf = (params.task_type != kRangerTaskRegression);
+  const int32_t n_cls = is_clf ? input.num_classes : 1;
+  const bool use_per_class = (is_clf && input.per_class_sample_frac != nullptr);
+
+  auto draw_from_pool = [&](const std::vector<int32_t>& pool,
+                            const std::vector<double>& pool_w,
+                            int32_t k_draw,
+                            uint32_t stream_tag) {
+    if (pool.empty() || k_draw <= 0) return;
+    const int32_t m = static_cast<int32_t>(pool.size());
+    bool uniform_w = pool_w.empty();
+    if (!uniform_w) {
+      double first = pool_w[0];
+      uniform_w = true;
+      for (double v : pool_w) {
+        if (std::fabs(v - first) > 1e-12) {
+          uniform_w = false;
+          break;
+        }
+      }
+    }
+    if (params.replace != 0) {
+      if (uniform_w) {
+        for (int32_t i = 0; i < k_draw; ++i) {
+          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(i), static_cast<uint32_t>(tree_id),
+                                            stream_tag, 0xB00757A9u, params.seed, 0x517CC1B7u);
+          const int32_t pick = static_cast<int32_t>(static_cast<uint64_t>(u.x) * static_cast<uint64_t>(m) >> 32);
+          (*out_inbag)[static_cast<size_t>(pool[static_cast<size_t>(pick)])] += 1u;
+        }
+      } else {
+        std::vector<double> cdf(static_cast<size_t>(m));
+        double acc = 0.0;
+        for (int32_t i = 0; i < m; ++i) {
+          acc += pool_w[static_cast<size_t>(i)];
+          cdf[static_cast<size_t>(i)] = acc;
+        }
+        if (!(acc > 0.0)) return;
+        for (int32_t i = 0; i < k_draw; ++i) {
+          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(i), static_cast<uint32_t>(tree_id),
+                                            stream_tag, 0xB00757A9u, params.seed, 0x517CC1B7u);
+          const double target = RFUint32ToUniform01(u.x) * acc;
+          auto it = std::lower_bound(cdf.begin(), cdf.end(), target);
+          int32_t pick = static_cast<int32_t>(it - cdf.begin());
+          if (pick >= m) pick = m - 1;
+          (*out_inbag)[static_cast<size_t>(pool[static_cast<size_t>(pick)])] += 1u;
+        }
+      }
+    } else {
+      const int32_t k_eff = std::min(k_draw, m);
+      if (k_eff >= m) {
+        for (int32_t idx : pool) (*out_inbag)[static_cast<size_t>(idx)] = 1u;
+      } else if (uniform_w) {
+        // Partial Fisher-Yates using Philox.
+        std::vector<int32_t> tmp = pool;
+        for (int32_t i = 0; i < k_eff; ++i) {
+          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(i), static_cast<uint32_t>(tree_id),
+                                            stream_tag, 0x50B5A11u, params.seed, 0x9E3779B9u);
+          const int32_t j = i + static_cast<int32_t>(static_cast<uint64_t>(u.x) * static_cast<uint64_t>(m - i) >> 32);
+          std::swap(tmp[static_cast<size_t>(i)], tmp[static_cast<size_t>(j)]);
+          (*out_inbag)[static_cast<size_t>(tmp[static_cast<size_t>(i)])] = 1u;
+        }
+      } else {
+        // Weighted without-replacement sampling via Efraimidis-Spirakis keys: log(u) / w.
+        std::vector<std::pair<double, int32_t>> keys;
+        keys.reserve(static_cast<size_t>(m));
+        for (int32_t i = 0; i < m; ++i) {
+          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(i), static_cast<uint32_t>(tree_id),
+                                            stream_tag, 0x50B5A11u, params.seed, 0x9E3779B9u);
+          const double uv = RFUint32ToUniform01(u.x);
+          const double key = std::log(uv) / std::max(pool_w[static_cast<size_t>(i)], 1e-30);
+          keys.emplace_back(key, pool[static_cast<size_t>(i)]);
+        }
+        std::nth_element(keys.begin(), keys.begin() + k_eff, keys.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (int32_t i = 0; i < k_eff; ++i) {
+          (*out_inbag)[static_cast<size_t>(keys[static_cast<size_t>(i)].second)] = 1u;
+        }
+      }
+    }
+  };
+
+  if (use_per_class) {
+    std::vector<std::vector<int32_t>> cls_pool(static_cast<size_t>(n_cls));
+    std::vector<std::vector<double>> cls_w(static_cast<size_t>(n_cls));
+    for (int32_t r = 0; r < n; ++r) {
+      const double w = (input.case_weights != nullptr) ? static_cast<double>(input.case_weights[r]) : 1.0;
+      if (!(w > 0.0) || !std::isfinite(input.y[r])) continue;
+      const int32_t c = static_cast<int32_t>(input.y[r]);
+      if (c >= 0 && c < n_cls) {
+        cls_pool[static_cast<size_t>(c)].push_back(r);
+        if (input.case_weights != nullptr) cls_w[static_cast<size_t>(c)].push_back(w);
+      }
+    }
+    for (int32_t c = 0; c < n_cls; ++c) {
+      const double frac = input.per_class_sample_frac[c];
+      const int32_t k = std::max<int32_t>(
+          1, static_cast<int32_t>(std::floor(frac * static_cast<double>(cls_pool[static_cast<size_t>(c)].size()) + 0.5)));
+      draw_from_pool(cls_pool[static_cast<size_t>(c)], cls_w[static_cast<size_t>(c)], k, static_cast<uint32_t>(c + 1));
+    }
+  } else {
+    std::vector<int32_t> pool;
+    std::vector<double> pool_w;
+    pool.reserve(static_cast<size_t>(n));
+    if (input.case_weights != nullptr) pool_w.reserve(static_cast<size_t>(n));
+    for (int32_t r = 0; r < n; ++r) {
+      const double w = (input.case_weights != nullptr) ? static_cast<double>(input.case_weights[r]) : 1.0;
+      if (!(w > 0.0) || !std::isfinite(input.y[r])) continue;
+      pool.push_back(r);
+      if (input.case_weights != nullptr) pool_w.push_back(w);
+    }
+    const int32_t k = std::max<int32_t>(
+        1, static_cast<int32_t>(std::floor(params.sample_fraction * static_cast<double>(pool.size()) + 0.5)));
+    draw_from_pool(pool, pool_w, k, 0u);
+  }
+
+  out_active_rows->reserve(static_cast<size_t>(n));
+  for (int32_t r = 0; r < n; ++r) {
+    if ((*out_inbag)[static_cast<size_t>(r)] > 0u) {
+      out_active_rows->push_back(r);
+    }
+  }
+}
+
+void SampleCandidateFeatures(const RangerFitInput& input,
+                             const RangerParams& params,
+                             int32_t tree_id,
+                             int32_t node_id,
+                             int32_t mtry,
+                             bool air_mode,
+                             const std::vector<uint8_t>& always_mask,
+                             const std::vector<int32_t>& always_list,
+                             const std::vector<int32_t>& non_always_pool,
+                             std::vector<int32_t>* out_cands) {
+  out_cands->clear();
+  const int32_t P = input.n_features;
+  // Always include always_split_variables (and their shadow copies in AIR mode).
+  for (int32_t f : always_list) {
+    out_cands->push_back(f);
+    if (air_mode) out_cands->push_back(f + P);
+  }
+  const int32_t pool_n = static_cast<int32_t>(non_always_pool.size());
+  if (pool_n <= 0 || mtry <= 0) return;
+
+  const double* sw = nullptr;
+  if (input.split_select_weights != nullptr) {
+    sw = input.split_select_weights_per_tree
+             ? (input.split_select_weights + static_cast<size_t>(tree_id) * static_cast<size_t>(P))
+             : input.split_select_weights;
+  }
+
+  const int32_t total_pool = air_mode ? (2 * pool_n) : pool_n;
+  const int32_t k_draw = std::min(mtry, total_pool);
+
+  if (sw == nullptr) {
+    if (k_draw >= total_pool) {
+      for (int32_t f : non_always_pool) {
+        out_cands->push_back(f);
+        if (air_mode) out_cands->push_back(f + P);
+      }
+    } else {
+      // O(mtry) zero-allocation cycle-walking Feistel selection without replacement!
+      const int32_t bits = RFComputeFeistelBits(total_pool);
+      const uint32_t tag = (static_cast<uint32_t>(tree_id) * 0x9E3779B1u) ^
+                           (static_cast<uint32_t>(node_id) * 0x85EBCA77u) ^ 0xF3A71234u;
+      for (int32_t k = 0; k < k_draw; ++k) {
+        const int32_t slot = RFFeistelPermute(k, total_pool, bits, params.seed, tag);
+        if (slot < pool_n) {
+          out_cands->push_back(non_always_pool[static_cast<size_t>(slot)]);
+        } else {
+          out_cands->push_back(non_always_pool[static_cast<size_t>(slot - pool_n)] + P);
+        }
+      }
+    }
+  } else {
+    // Weighted sampling without replacement via Efraimidis-Spirakis (excludes zero-weight features).
+    std::vector<std::pair<double, int32_t>> keys;
+    keys.reserve(static_cast<size_t>(total_pool));
+    for (int32_t i = 0; i < total_pool; ++i) {
+      const int32_t feat_id = (i < pool_n) ? non_always_pool[static_cast<size_t>(i)]
+                                           : (non_always_pool[static_cast<size_t>(i - pool_n)] + P);
+      const int32_t real_f = (feat_id >= P) ? (feat_id - P) : feat_id;
+      const double w = sw[real_f];
+      if (!(w > 0.0)) continue;
+      const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(node_id),
+                                        static_cast<uint32_t>(tree_id), 0x71E1D5u, params.seed, 0xC2B2AE35u);
+      const double key = std::log(RFUint32ToUniform01(u.x)) / w;
+      keys.emplace_back(key, feat_id);
+    }
+    const int32_t k_eff = std::min<int32_t>(k_draw, static_cast<int32_t>(keys.size()));
+    if (k_eff > 0) {
+      std::nth_element(keys.begin(), keys.begin() + k_eff, keys.end(),
+                       [](const auto& a, const auto& b) { return a.first > b.first; });
+      for (int32_t i = 0; i < k_eff; ++i) {
+        out_cands->push_back(keys[static_cast<size_t>(i)].second);
+      }
+    }
+  }
+  (void)always_mask;
+}
+
+}  // namespace ranger_detail
+
+namespace {
+
+using ranger_detail::BinnedRangerData;
+using ranger_detail::BinRangerFeatures;
+using ranger_detail::ComputeOOBAndPermImportance;
+using ranger_detail::kMaxDepthCap;
+using ranger_detail::SampleCandidateFeatures;
+using ranger_detail::SampleTreeRows;
+
+struct NodeSplitResult {
+  double score = -1e300;
+  double imp_gain = 0.0;
+  int32_t feat_id = -1;     // in [0, 2P) when AIR enabled
+  uint8_t bin_thr = 0u;
+  uint8_t default_left = 1u;
+  uint8_t is_cat = 0u;
+  uint64_t cat_mask[4] = {0, 0, 0, 0};
+};
+
+// Traverse a single tree for one pre-binned row (or raw float row), returning terminal node ID.
+inline int32_t TraverseTreeBinned(const RangerTree& tree,
+                                  const BinnedRangerData& binned,
+                                  int32_t row,
+                                  int32_t perm_feat,
+                                  int32_t perm_src_row) {
+  int32_t nid = 0;
+  while (tree.left_child[static_cast<size_t>(nid)] >= 0) {
+    const int32_t f = tree.split_feature[static_cast<size_t>(nid)];
+    const int32_t src_r = (f == perm_feat) ? perm_src_row : row;
+    const uint8_t b = binned.bins[static_cast<size_t>(f) * static_cast<size_t>(binned.n_rows) + static_cast<size_t>(src_r)];
+    bool go_left = false;
+    if (b == kRangerMissingBin) {
+      go_left = (tree.default_left[static_cast<size_t>(nid)] != 0u);
+    } else if (tree.is_cat_split[static_cast<size_t>(nid)] != 0u) {
+      const uint64_t* mask = tree.cat_bitsets.data() + tree.cat_mask_offset[static_cast<size_t>(nid)];
+      go_left = CatBitsetTest(mask, b);
+    } else {
+      go_left = (b <= tree.split_bin[static_cast<size_t>(nid)]);
+    }
+    nid = go_left ? tree.left_child[static_cast<size_t>(nid)] : tree.right_child[static_cast<size_t>(nid)];
+  }
+  return nid;
+}
+
+inline int32_t TraverseTreeRaw(const RangerTree& tree,
+                               const RangerForestModel& model,
+                               const float* x_row) {
+  int32_t nid = 0;
+  while (tree.left_child[static_cast<size_t>(nid)] >= 0) {
+    const int32_t f = tree.split_feature[static_cast<size_t>(nid)];
+    const float val = x_row[f];
+    bool go_left = false;
+    if (!std::isfinite(val)) {
+      go_left = (tree.default_left[static_cast<size_t>(nid)] != 0u);
+    } else if (tree.is_cat_split[static_cast<size_t>(nid)] != 0u) {
+      const int32_t off = model.bin_offsets[static_cast<size_t>(f)];
+      const int32_t n_cats = model.bin_offsets[static_cast<size_t>(f) + 1] - off;
+      const uint8_t b = LookupCatBin(static_cast<double>(val), model.bin_bounds.data() + off, n_cats);
+      if (b == kRangerMissingBin) {
+        go_left = (tree.default_left[static_cast<size_t>(nid)] != 0u);
+      } else {
+        const uint64_t* mask = tree.cat_bitsets.data() + tree.cat_mask_offset[static_cast<size_t>(nid)];
+        go_left = CatBitsetTest(mask, b);
+      }
+    } else {
+      go_left = (static_cast<double>(val) <= tree.split_threshold[static_cast<size_t>(nid)]);
+    }
+    nid = go_left ? tree.left_child[static_cast<size_t>(nid)] : tree.right_child[static_cast<size_t>(nid)];
+  }
+  return nid;
+}
+
+}  // namespace
+
+namespace ranger_detail {
+
+// Compute OOB predictions, OOB error, and optional permutation / local importance on CPU (OpenMP).
+void ComputeOOBAndPermImportance(const RangerFitInput& input,
+                                 const RangerParams& params,
+                                 const BinnedRangerData& binned,
+                                 const std::vector<uint16_t>& inbag_all,
+                                 RangerForestModel* model) {
+  const int32_t n = input.n_rows;
+  const int32_t P = input.n_features;
+  const int32_t T = params.num_trees;
+  const int32_t C = model->num_classes;
+  const bool is_reg = (params.task_type == kRangerTaskRegression);
+  const bool is_prob = (params.task_type == kRangerTaskProbability);
+  const int32_t out_dim = is_reg ? 1 : C;
+  const int32_t n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
+
+  std::vector<double> oob_sum(static_cast<size_t>(n) * static_cast<size_t>(out_dim), 0.0);
+  std::vector<int32_t> oob_cnt(static_cast<size_t>(n), 0);
+
+  #pragma omp parallel for num_threads(n_threads) schedule(static)
+  for (int32_t r = 0; r < n; ++r) {
+    if (params.holdout != 0 && input.case_weights != nullptr && input.case_weights[r] > 0.0f) {
+      continue;  // In holdout mode, only zero-weight rows are OOB.
+    }
+    for (int32_t t = 0; t < T; ++t) {
+      if (inbag_all[static_cast<size_t>(r) * static_cast<size_t>(T) + static_cast<size_t>(t)] != 0u) {
+        continue;
+      }
+      const RangerTree& tree = model->trees[static_cast<size_t>(t)];
+      const int32_t leaf = TraverseTreeBinned(tree, binned, r, -1, r);
+      if (is_reg) {
+        oob_sum[static_cast<size_t>(r)] += tree.node_values[static_cast<size_t>(leaf)];
+      } else if (is_prob) {
+        for (int32_t c = 0; c < C; ++c) {
+          oob_sum[static_cast<size_t>(r) * static_cast<size_t>(C) + static_cast<size_t>(c)] +=
+              tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+        }
+      } else {
+        // Hard-vote classification forest: accumulate tree's majority class vote.
+        int32_t best_c = 0;
+        double best_p = -1.0;
+        for (int32_t c = 0; c < C; ++c) {
+          const double p = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+          if (p > best_p) {
+            best_p = p;
+            best_c = c;
+          }
+        }
+        oob_sum[static_cast<size_t>(r) * static_cast<size_t>(C) + static_cast<size_t>(best_c)] += 1.0;
+      }
+      oob_cnt[static_cast<size_t>(r)] += 1;
+    }
+  }
+
+  model->oob_predictions.assign(static_cast<size_t>(n) * static_cast<size_t>(out_dim),
+                                std::numeric_limits<double>::quiet_NaN());
+  double err_sum = 0.0;
+  int32_t err_cnt = 0;
+  for (int32_t r = 0; r < n; ++r) {
+    const int32_t cnt = oob_cnt[static_cast<size_t>(r)];
+    if (cnt <= 0 || !std::isfinite(input.y[r])) continue;
+    const double inv = 1.0 / static_cast<double>(cnt);
+    if (is_reg) {
+      const double pred = oob_sum[static_cast<size_t>(r)] * inv;
+      model->oob_predictions[static_cast<size_t>(r)] = pred;
+      const double d = pred - static_cast<double>(input.y[r]);
+      err_sum += d * d;
+      ++err_cnt;
+    } else if (is_prob) {
+      const int32_t y_cls = static_cast<int32_t>(input.y[r]);
+      double brier = 0.0;
+      for (int32_t c = 0; c < C; ++c) {
+        const double p = oob_sum[static_cast<size_t>(r) * static_cast<size_t>(C) + static_cast<size_t>(c)] * inv;
+        model->oob_predictions[static_cast<size_t>(r) * static_cast<size_t>(C) + static_cast<size_t>(c)] = p;
+        const double tgt = (c == y_cls) ? 1.0 : 0.0;
+        const double d = p - tgt;
+        brier += d * d;
+      }
+      err_sum += brier;
+      ++err_cnt;
+    } else {
+      int32_t best_c = 0;
+      double best_v = -1.0;
+      for (int32_t c = 0; c < C; ++c) {
+        const double p = oob_sum[static_cast<size_t>(r) * static_cast<size_t>(C) + static_cast<size_t>(c)] * inv;
+        model->oob_predictions[static_cast<size_t>(r) * static_cast<size_t>(C) + static_cast<size_t>(c)] = p;
+        if (p > best_v) {
+          best_v = p;
+          best_c = c;
+        }
+      }
+      err_sum += (best_c != static_cast<int32_t>(input.y[r])) ? 1.0 : 0.0;
+      ++err_cnt;
+    }
+  }
+  model->oob_error = (err_cnt > 0) ? (err_sum / static_cast<double>(err_cnt))
+                                   : std::numeric_limits<double>::quiet_NaN();
+
+  // OOB permutation importance & optional local importance.
+  if (params.importance_mode == kRangerImpPermutation || params.local_importance != 0) {
+    std::vector<double> perm_sum(static_cast<size_t>(P), 0.0);
+    std::vector<double> perm_sum2(static_cast<size_t>(P), 0.0);
+    if (params.local_importance != 0) {
+      model->local_importance.assign(static_cast<size_t>(n) * static_cast<size_t>(P), 0.0);
+    }
+
+    auto row_loss = [&](const RangerTree& tree, int32_t r, int32_t leaf) -> double {
+      if (is_reg) {
+        const double d = tree.node_values[static_cast<size_t>(leaf)] - static_cast<double>(input.y[r]);
+        return d * d;
+      } else if (is_prob) {
+        const int32_t y_cls = static_cast<int32_t>(input.y[r]);
+        double brier = 0.0;
+        for (int32_t c = 0; c < C; ++c) {
+          const double p = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+          const double d = p - ((c == y_cls) ? 1.0 : 0.0);
+          brier += d * d;
+        }
+        return brier;
+      } else {
+        int32_t best_c = 0;
+        double best_p = -1.0;
+        for (int32_t c = 0; c < C; ++c) {
+          const double p = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+          if (p > best_p) {
+            best_p = p;
+            best_c = c;
+          }
+        }
+        return (best_c != static_cast<int32_t>(input.y[r])) ? 1.0 : 0.0;
+      }
+    };
+
+    std::vector<std::vector<double>> tree_perm(static_cast<size_t>(T), std::vector<double>(static_cast<size_t>(P), 0.0));
+
+    #pragma omp parallel num_threads(n_threads)
+    {
+      std::vector<int32_t> oob_rows;
+      std::vector<double> base_loss;
+      std::vector<int32_t> used_feats;
+      std::vector<uint8_t> feat_seen(static_cast<size_t>(P), 0u);
+      #pragma omp for schedule(dynamic, 4)
+      for (int32_t t = 0; t < T; ++t) {
+        const RangerTree& tree = model->trees[static_cast<size_t>(t)];
+        oob_rows.clear();
+        for (int32_t r = 0; r < n; ++r) {
+          if (params.holdout != 0 && input.case_weights != nullptr && input.case_weights[r] > 0.0f) continue;
+          if (inbag_all[static_cast<size_t>(r) * static_cast<size_t>(T) + static_cast<size_t>(t)] == 0u &&
+              std::isfinite(input.y[r])) {
+            oob_rows.push_back(r);
+          }
+        }
+        const int32_t n_oob = static_cast<int32_t>(oob_rows.size());
+        if (n_oob <= 1) continue;
+
+        used_feats.clear();
+        for (size_t nid = 0; nid < tree.split_feature.size(); ++nid) {
+          const int32_t f = tree.split_feature[nid];
+          if (f >= 0 && f < P && feat_seen[static_cast<size_t>(f)] == 0u) {
+            feat_seen[static_cast<size_t>(f)] = 1u;
+            used_feats.push_back(f);
+          }
+        }
+        if (used_feats.empty()) continue;
+
+        base_loss.resize(static_cast<size_t>(n_oob));
+        for (int32_t i = 0; i < n_oob; ++i) {
+          const int32_t r = oob_rows[static_cast<size_t>(i)];
+          const int32_t leaf = TraverseTreeBinned(tree, binned, r, -1, r);
+          base_loss[static_cast<size_t>(i)] = row_loss(tree, r, leaf);
+        }
+
+        const int32_t perm_bits = RFComputeFeistelBits(n_oob);
+        for (int32_t f : used_feats) {
+          double diff_acc = 0.0;
+          const uint32_t tag = (static_cast<uint32_t>(t) * 0x9E3779B9u) ^ (static_cast<uint32_t>(f) * 0x85EBCA6Bu);
+          for (int32_t i = 0; i < n_oob; ++i) {
+            const int32_t r = oob_rows[static_cast<size_t>(i)];
+            const int32_t pi = RFFeistelPermute(i, n_oob, perm_bits, params.seed ^ 0xA5A5A5A5u, tag);
+            const int32_t src_r = oob_rows[static_cast<size_t>(pi)];
+            const int32_t leaf = TraverseTreeBinned(tree, binned, r, f, src_r);
+            const double delta = row_loss(tree, r, leaf) - base_loss[static_cast<size_t>(i)];
+            diff_acc += delta;
+            if (params.local_importance != 0) {
+              #pragma omp atomic
+              model->local_importance[static_cast<size_t>(r) * static_cast<size_t>(P) + static_cast<size_t>(f)] += delta;
+            }
+          }
+          const double tree_imp = diff_acc / static_cast<double>(n_oob);
+          tree_perm[static_cast<size_t>(t)][static_cast<size_t>(f)] = tree_imp;
+          feat_seen[static_cast<size_t>(f)] = 0u;
+        }
+      }
+    }
+
+    for (int32_t t = 0; t < T; ++t) {
+      for (int32_t f = 0; f < P; ++f) {
+        const double v = tree_perm[static_cast<size_t>(t)][static_cast<size_t>(f)];
+        perm_sum[static_cast<size_t>(f)] += v;
+        perm_sum2[static_cast<size_t>(f)] += v * v;
+      }
+    }
+    if (params.local_importance != 0) {
+      for (int32_t r = 0; r < n; ++r) {
+        const int32_t c = oob_cnt[static_cast<size_t>(r)];
+        const double inv = (c > 0) ? (1.0 / static_cast<double>(c)) : 0.0;
+        for (int32_t f = 0; f < P; ++f) {
+          model->local_importance[static_cast<size_t>(r) * static_cast<size_t>(P) + static_cast<size_t>(f)] *= inv;
+        }
+      }
+    }
+    if (params.importance_mode == kRangerImpPermutation) {
+      model->importance_raw.assign(static_cast<size_t>(P), 0.0);
+      model->importance_normalized.assign(static_cast<size_t>(P), 0.0);
+      const double inv_t = (T > 0) ? (1.0 / static_cast<double>(T)) : 0.0;
+      double total = 0.0;
+      for (int32_t f = 0; f < P; ++f) {
+        const double mean = perm_sum[static_cast<size_t>(f)] * inv_t;
+        double val = mean;
+        if (params.scale_permutation_importance != 0 && T > 1) {
+          const double var = std::max(0.0, perm_sum2[static_cast<size_t>(f)] * inv_t - mean * mean);
+          const double se = std::sqrt(var / static_cast<double>(T));
+          val = (se > 1e-12) ? (mean / se) : 0.0;
+        }
+        model->importance_raw[static_cast<size_t>(f)] = val;
+        if (val > 0.0) total += val;
+      }
+      for (int32_t f = 0; f < P; ++f) {
+        model->importance_normalized[static_cast<size_t>(f)] =
+            (total > 0.0) ? (model->importance_raw[static_cast<size_t>(f)] / total) : 0.0;
+      }
+    }
+  }
+}
+
+}  // namespace ranger_detail
+
+namespace {
+
+// Grow a single tree on CPU with full ranger feature set.
+void GrowSingleTreeCPU(const RangerFitInput& input,
+                       const RangerParams& params,
+                       const BinnedRangerData& binned,
+                       const std::vector<double>& class_w,
+                       const std::vector<double>& y_log,
+                       const std::vector<double>& y_log1m,
+                       const std::vector<uint8_t>& always_mask,
+                       const std::vector<int32_t>& always_list,
+                       const std::vector<int32_t>& non_always_pool,
+                       int32_t tree_id,
+                       int32_t mtry,
+                       bool air_mode,
+                       std::vector<uint16_t>* tree_inbag,
+                       RangerTree* tree,
+                       std::vector<double>* imp_real,
+                       std::vector<double>* imp_shadow) {
+  const int32_t n = input.n_rows;
+  const int32_t P = input.n_features;
+  const int32_t C = (params.task_type == kRangerTaskRegression) ? 1 : input.num_classes;
+  const bool is_reg = (params.task_type == kRangerTaskRegression);
+  const int32_t max_depth = (params.max_depth > 0) ? std::min(params.max_depth, kMaxDepthCap) : kMaxDepthCap;
+  const int32_t min_node_size = std::max(1, params.min_node_size);
+  const int32_t feistel_bits = RFComputeFeistelBits(n);
+  const uint32_t air_perm_seed = params.seed ^ (static_cast<uint32_t>(tree_id + 1) * 0x9E3779B9u);
+
+  std::vector<int32_t> row_idx;
+  SampleTreeRows(input, params, tree_id, tree_inbag, &row_idx);
+
+  struct NodeTask {
+    int32_t nid;
+    int32_t start;
+    int32_t end;
+    int32_t depth;
+  };
+
+  auto add_node = [&]() -> int32_t {
+    const int32_t id = static_cast<int32_t>(tree->left_child.size());
+    tree->left_child.push_back(-1);
+    tree->right_child.push_back(-1);
+    tree->split_feature.push_back(-1);
+    tree->split_threshold.push_back(0.0);
+    tree->split_bin.push_back(0u);
+    tree->default_left.push_back(1u);
+    tree->is_cat_split.push_back(0u);
+    tree->cat_mask_offset.push_back(-1);
+    tree->leaf_count.push_back(0);
+    for (int32_t c = 0; c < C; ++c) {
+      tree->node_values.push_back(0.0);
+    }
+    return id;
+  };
+
+  std::vector<NodeTask> stack;
+  stack.reserve(256);
+  const int32_t root_id = add_node();
+  stack.push_back(NodeTask{root_id, 0, static_cast<int32_t>(row_idx.size()), 0});
+
+  std::vector<int32_t> cands;
+  cands.reserve(static_cast<size_t>(mtry + input.n_always_split + 8));
+
+  // Reusable per-node histograms (256 bins max, bin 255 = missing).
+  double h_w[256];
+  double h_sy[256];
+  double h_sy2[256];
+  double h_slogy[256];
+  double h_slog1my[256];
+  std::vector<double> h_cls(static_cast<size_t>(256) * static_cast<size_t>(C), 0.0);
+  std::vector<int32_t> order_bins;
+  order_bins.reserve(256);
+  std::vector<std::pair<double, int32_t>> cat_order_buf;
+  cat_order_buf.reserve(256);
+
+  // Quantile regression leaf tracking (store leaf slices until tree finishes).
+  std::vector<std::pair<int32_t, std::pair<int32_t, int32_t>>> quant_leaf_ranges;
+
+  while (!stack.empty()) {
+    const NodeTask task = stack.back();
+    stack.pop_back();
+    const int32_t nid = task.nid;
+    const int32_t st = task.start;
+    const int32_t en = task.end;
+    const int32_t n_unique_rows = en - st;
+
+    // Compute parent stats and store node prediction.
+    double parent_w = 0.0;
+    double parent_sy = 0.0;
+    double parent_sy2 = 0.0;
+    double parent_slogy = 0.0;
+    double parent_slog1my = 0.0;
+    int32_t total_inbag_cnt = 0;
+    std::vector<double> parent_cls(static_cast<size_t>(C), 0.0);
+
+    for (int32_t i = st; i < en; ++i) {
+      const int32_t r = row_idx[static_cast<size_t>(i)];
+      const int32_t mult = static_cast<int32_t>((*tree_inbag)[static_cast<size_t>(r)]);
+      total_inbag_cnt += mult;
+      if (is_reg) {
+        const double w = static_cast<double>(mult);
+        const double yv = static_cast<double>(input.y[r]);
+        parent_w += w;
+        parent_sy += w * yv;
+        parent_sy2 += w * yv * yv;
+        if (params.split_rule == kRangerSplitBeta) {
+          parent_slogy += w * y_log[static_cast<size_t>(r)];
+          parent_slog1my += w * y_log1m[static_cast<size_t>(r)];
+        }
+      } else {
+        const int32_t c = static_cast<int32_t>(input.y[r]);
+        if (c >= 0 && c < C) {
+          const double w = static_cast<double>(mult) * class_w[static_cast<size_t>(c)];
+          parent_cls[static_cast<size_t>(c)] += w;
+          parent_w += w;
+        }
+      }
+    }
+
+    tree->leaf_count[static_cast<size_t>(nid)] = total_inbag_cnt;
+    bool pure = false;
+    if (is_reg) {
+      const double mean_y = (parent_w > 0.0) ? (parent_sy / parent_w) : 0.0;
+      tree->node_values[static_cast<size_t>(nid)] = mean_y;
+      const double var = (parent_w > 0.0) ? (parent_sy2 / parent_w - mean_y * mean_y) : 0.0;
+      pure = !(var > 1e-12);
+    } else {
+      int32_t non_empty_cls = 0;
+      for (int32_t c = 0; c < C; ++c) {
+        tree->node_values[static_cast<size_t>(nid) * static_cast<size_t>(C) + static_cast<size_t>(c)] =
+            (parent_w > 0.0) ? (parent_cls[static_cast<size_t>(c)] / parent_w) : (1.0 / static_cast<double>(C));
+        if (parent_cls[static_cast<size_t>(c)] > 0.0) ++non_empty_cls;
+      }
+      pure = (non_empty_cls <= 1);
+    }
+
+    // Check stopping criteria (matches ranger: min.node.size is minimum node size to attempt splitting,
+    // or minimum leaf size >= 1 for children; ranger splits if n >= min_node_size and children >= 1).
+    if (task.depth >= max_depth || total_inbag_cnt < std::max(2, min_node_size) || n_unique_rows < 2 || pure) {
+      if (params.quantreg != 0 && is_reg) {
+        quant_leaf_ranges.push_back({nid, {st, en}});
+      }
+      continue;
+    }
+
+    const double parent_mean = (parent_w > 0.0) ? (parent_sy / parent_w) : 0.0;
+    const double parent_var_s = (is_reg && parent_w > 0.0) ? (parent_sy * parent_sy / parent_w) : 0.0;
+    double parent_gini_s = 0.0;
+    if (!is_reg && parent_w > 0.0) {
+      for (int32_t c = 0; c < C; ++c) parent_gini_s += parent_cls[static_cast<size_t>(c)] * parent_cls[static_cast<size_t>(c)];
+      parent_gini_s /= parent_w;
+    }
+    const double parent_beta_ll = (params.split_rule == kRangerSplitBeta)
+                                      ? RFBetaNodeLogLikelihood(parent_w, parent_sy, parent_sy2, parent_slogy, parent_slog1my)
+                                      : 0.0;
+    const double parent_pois = (params.split_rule == kRangerSplitPoisson) ? RFPoissonNodeTerm(parent_w, parent_sy) : 0.0;
+    const double parent_sigma2 =
+        (is_reg && parent_w > 1.0) ? std::max(1e-12, (parent_sy2 - parent_sy * parent_sy / parent_w) / (parent_w - 1.0)) : 1.0;
+
+    SampleCandidateFeatures(input, params, tree_id, nid, mtry, air_mode, always_mask, always_list,
+                            non_always_pool, &cands);
+
+    NodeSplitResult best;
+    const double maxstat_thresh = (params.split_rule == kRangerSplitMaxstat) ? -std::log(std::max(params.alpha, 1e-12)) : 0.0;
+
+    for (int32_t feat_id : cands) {
+      const bool is_shadow = (feat_id >= P);
+      const int32_t real_f = is_shadow ? (feat_id - P) : feat_id;
+      const int32_t nbins = binned.num_bins[static_cast<size_t>(real_f)];
+      if (nbins <= 1) continue;
+
+      // Clear bins 0..nbins-1 and 255 (missing).
+      std::memset(h_w, 0, static_cast<size_t>(nbins) * sizeof(double));
+      h_w[kRangerMissingBin] = 0.0;
+      if (is_reg) {
+        std::memset(h_sy, 0, static_cast<size_t>(nbins) * sizeof(double));
+        h_sy[kRangerMissingBin] = 0.0;
+        if (params.split_rule == kRangerSplitBeta) {
+          std::memset(h_sy2, 0, static_cast<size_t>(nbins) * sizeof(double));
+          std::memset(h_slogy, 0, static_cast<size_t>(nbins) * sizeof(double));
+          std::memset(h_slog1my, 0, static_cast<size_t>(nbins) * sizeof(double));
+          h_sy2[kRangerMissingBin] = 0.0;
+          h_slogy[kRangerMissingBin] = 0.0;
+          h_slog1my[kRangerMissingBin] = 0.0;
+        }
+      } else {
+        std::memset(h_cls.data(), 0, static_cast<size_t>(nbins) * static_cast<size_t>(C) * sizeof(double));
+        std::memset(h_cls.data() + static_cast<size_t>(kRangerMissingBin) * static_cast<size_t>(C), 0,
+                    static_cast<size_t>(C) * sizeof(double));
+      }
+
+      const uint8_t* col_bins = binned.bins.data() + static_cast<size_t>(real_f) * static_cast<size_t>(n);
+      for (int32_t i = st; i < en; ++i) {
+        const int32_t r = row_idx[static_cast<size_t>(i)];
+        const int32_t src_r = is_shadow
+                                  ? RFFeistelPermute(r, n, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f))
+                                  : r;
+        const uint8_t b = col_bins[src_r];
+        const int32_t mult = static_cast<int32_t>((*tree_inbag)[static_cast<size_t>(r)]);
+        if (is_reg) {
+          const double w = static_cast<double>(mult);
+          const double yv = static_cast<double>(input.y[r]);
+          h_w[b] += w;
+          h_sy[b] += w * yv;
+          if (params.split_rule == kRangerSplitBeta) {
+            h_sy2[b] += w * yv * yv;
+            h_slogy[b] += w * y_log[static_cast<size_t>(r)];
+            h_slog1my[b] += w * y_log1m[static_cast<size_t>(r)];
+          }
+        } else {
+          const int32_t c = static_cast<int32_t>(input.y[r]);
+          if (c >= 0 && c < C) {
+            const double w = static_cast<double>(mult) * class_w[static_cast<size_t>(c)];
+            h_w[b] += w;
+            h_cls[static_cast<size_t>(b) * static_cast<size_t>(C) + static_cast<size_t>(c)] += w;
+          }
+        }
+      }
+
+      const bool is_cat_order =
+          (binned.is_categorical[static_cast<size_t>(real_f)] != 0u &&
+           params.respect_unordered_factors == kRangerFactorOrder);
+      order_bins.clear();
+      if (is_cat_order) {
+        cat_order_buf.clear();
+        for (int32_t b = 0; b < nbins; ++b) {
+          if (h_w[b] > 0.0) {
+            double key = 0.0;
+            if (is_reg) {
+              key = h_sy[b] / h_w[b];
+            } else if (C == 2) {
+              key = h_cls[static_cast<size_t>(b) * 2 + 1] / h_w[b];
+            } else {
+              // Multiclass ordering by class-0 vs remaining weighted index (deterministic, Wright & Konig 2019).
+              double weighted_c = 0.0;
+              for (int32_t c = 0; c < C; ++c) {
+                weighted_c += static_cast<double>(c) * h_cls[static_cast<size_t>(b) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+              }
+              key = weighted_c / h_w[b];
+            }
+            cat_order_buf.emplace_back(key, b);
+          }
+        }
+        std::sort(cat_order_buf.begin(), cat_order_buf.end());
+        for (const auto& kv : cat_order_buf) order_bins.push_back(kv.second);
+      } else {
+        for (int32_t b = 0; b < nbins; ++b) {
+          if (h_w[b] > 0.0) order_bins.push_back(b);
+        }
+      }
+      const int32_t n_act = static_cast<int32_t>(order_bins.size());
+      if (n_act <= 1) continue;
+
+      // Determine candidate cut positions in [0, n_act - 2].
+      std::vector<int32_t> cut_positions;
+      if (params.split_rule == kRangerSplitExtraTrees) {
+        const int32_t n_rs = std::max(1, params.num_random_splits);
+        cut_positions.reserve(static_cast<size_t>(n_rs));
+        for (int32_t k = 0; k < n_rs; ++k) {
+          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(nid),
+                                            static_cast<uint32_t>(tree_id * 131 + k), 0xE77A7EE5u,
+                                            params.seed, 0x9E3779B9u);
+          cut_positions.push_back(static_cast<int32_t>(u.x % static_cast<uint32_t>(n_act - 1)));
+        }
+        std::sort(cut_positions.begin(), cut_positions.end());
+        cut_positions.erase(std::unique(cut_positions.begin(), cut_positions.end()), cut_positions.end());
+      }
+
+      const double miss_w = h_w[kRangerMissingBin];
+      const double miss_sy = is_reg ? h_sy[kRangerMissingBin] : 0.0;
+      const double miss_sy2 = (params.split_rule == kRangerSplitBeta) ? h_sy2[kRangerMissingBin] : 0.0;
+      const double miss_slogy = (params.split_rule == kRangerSplitBeta) ? h_slogy[kRangerMissingBin] : 0.0;
+      const double miss_slog1my = (params.split_rule == kRangerSplitBeta) ? h_slog1my[kRangerMissingBin] : 0.0;
+      const int32_t n_miss_dirs = (miss_w > 0.0) ? 2 : 1;
+
+      double acc_w = 0.0;
+      double acc_sy = 0.0;
+      double acc_sy2 = 0.0;
+      double acc_slogy = 0.0;
+      double acc_slog1my = 0.0;
+      std::vector<double> acc_cls(static_cast<size_t>(C), 0.0);
+
+      // For maxstat, track max |T| across valid cutpoints and p_first/p_last for Lausen-Schumacher adjustment.
+      double feat_max_t = -1.0;
+      double feat_p_first = 1.0;
+      double feat_p_last = 0.0;
+      int32_t feat_best_pos = -1;
+      uint8_t feat_best_def_left = 1u;
+      double feat_best_imp = 0.0;
+
+      size_t et_cursor = 0;
+      for (int32_t pos = 0; pos < n_act - 1; ++pos) {
+        const int32_t b = order_bins[static_cast<size_t>(pos)];
+        acc_w += h_w[b];
+        if (is_reg) {
+          acc_sy += h_sy[b];
+          if (params.split_rule == kRangerSplitBeta) {
+            acc_sy2 += h_sy2[b];
+            acc_slogy += h_slogy[b];
+            acc_slog1my += h_slog1my[b];
+          }
+        } else {
+          for (int32_t c = 0; c < C; ++c) {
+            acc_cls[static_cast<size_t>(c)] += h_cls[static_cast<size_t>(b) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+          }
+        }
+
+        if (params.split_rule == kRangerSplitExtraTrees) {
+          if (et_cursor >= cut_positions.size() || pos != cut_positions[et_cursor]) continue;
+          ++et_cursor;
+        }
+
+        for (int32_t md = 0; md < n_miss_dirs; ++md) {
+          const bool m_left = (md == 1);
+          const double lw = acc_w + (m_left ? miss_w : 0.0);
+          const double rw = parent_w - lw;
+          if (!(lw >= 1.0 && rw >= 1.0)) continue;
+
+          if (params.split_rule == kRangerSplitMaxstat && is_reg) {
+            const double prop = lw / parent_w;
+            if (prop < params.minprop || prop > 1.0 - params.minprop) continue;
+            const double lsy = acc_sy + (m_left ? miss_sy : 0.0);
+            const double centered = lsy - lw * parent_mean;
+            const double denom = std::sqrt(parent_sigma2 * (lw * rw / parent_w));
+            if (!(denom > 1e-12)) continue;
+            const double t_stat = std::fabs(centered) / denom;
+            if (prop < feat_p_first) feat_p_first = prop;
+            if (prop > feat_p_last) feat_p_last = prop;
+            if (t_stat > feat_max_t) {
+              feat_max_t = t_stat;
+              feat_best_pos = pos;
+              feat_best_def_left = m_left ? 1u : 0u;
+              const double rsy = parent_sy - lsy;
+              feat_best_imp = (lsy * lsy / lw + rsy * rsy / rw) - parent_var_s;
+            }
+            continue;
+          }
+
+          double cand_score = -1e300;
+          double cand_imp = 0.0;
+          if (is_reg) {
+            const double lsy = acc_sy + (m_left ? miss_sy : 0.0);
+            const double rsy = parent_sy - lsy;
+            const double var_gain = (lsy * lsy / lw + rsy * rsy / rw) - parent_var_s;
+            if (params.split_rule == kRangerSplitBeta) {
+              const double lsy2 = acc_sy2 + (m_left ? miss_sy2 : 0.0);
+              const double lslogy = acc_slogy + (m_left ? miss_slogy : 0.0);
+              const double lslog1my = acc_slog1my + (m_left ? miss_slog1my : 0.0);
+              const double ll_l = RFBetaNodeLogLikelihood(lw, lsy, lsy2, lslogy, lslog1my);
+              const double ll_r = RFBetaNodeLogLikelihood(rw, rsy, parent_sy2 - lsy2,
+                                                   parent_slogy - lslogy, parent_slog1my - lslog1my);
+              if (ll_l > -1e200 && ll_r > -1e200) {
+                cand_score = (ll_l + ll_r) - parent_beta_ll;
+                cand_imp = std::max(0.0, cand_score);
+              }
+            } else if (params.split_rule == kRangerSplitPoisson) {
+              cand_score = RFPoissonNodeTerm(lw, lsy) + RFPoissonNodeTerm(rw, rsy) - parent_pois;
+              cand_imp = std::max(0.0, cand_score);
+            } else {
+              // variance or extratrees regression
+              cand_score = var_gain;
+              cand_imp = std::max(0.0, var_gain);
+            }
+          } else {
+            double l_sq = 0.0;
+            double r_sq = 0.0;
+            for (int32_t c = 0; c < C; ++c) {
+              const double mc = m_left ? h_cls[static_cast<size_t>(kRangerMissingBin) * static_cast<size_t>(C) + static_cast<size_t>(c)] : 0.0;
+              const double lc = acc_cls[static_cast<size_t>(c)] + mc;
+              const double rc = parent_cls[static_cast<size_t>(c)] - lc;
+              l_sq += lc * lc;
+              r_sq += rc * rc;
+            }
+            const double gini_gain = (l_sq / lw + r_sq / rw) - parent_gini_s;
+            if (params.split_rule == kRangerSplitHellinger && C == 2) {
+              const double mc0 = m_left ? h_cls[static_cast<size_t>(kRangerMissingBin) * 2] : 0.0;
+              const double mc1 = m_left ? h_cls[static_cast<size_t>(kRangerMissingBin) * 2 + 1] : 0.0;
+              cand_score = RFHellingerScore(acc_cls[0] + mc0, acc_cls[1] + mc1, parent_cls[0], parent_cls[1]);
+              cand_imp = std::max(0.0, gini_gain);
+            } else {
+              cand_score = gini_gain;
+              cand_imp = std::max(0.0, gini_gain);
+            }
+          }
+
+          if (cand_score > 1e-12 &&
+              (cand_score > best.score || (cand_score == best.score && (best.feat_id < 0 || feat_id < best.feat_id)))) {
+            best.score = cand_score;
+            best.imp_gain = cand_imp;
+            best.feat_id = feat_id;
+            best.default_left = m_left ? 1u : 0u;
+            best.is_cat = is_cat_order ? 1u : 0u;
+            best.bin_thr = static_cast<uint8_t>(order_bins[static_cast<size_t>(pos)]);
+            if (is_cat_order) {
+              std::memset(best.cat_mask, 0, sizeof(best.cat_mask));
+              for (int32_t k = 0; k <= pos; ++k) {
+                CatBitsetSet(best.cat_mask, static_cast<uint8_t>(order_bins[static_cast<size_t>(k)]));
+              }
+            }
+          }
+        }
+      }
+
+      if (params.split_rule == kRangerSplitMaxstat && is_reg && feat_best_pos >= 0 && feat_max_t > 0.0) {
+        const double neg_log_p = RFMaxstatNegLogP(feat_max_t, feat_p_first, feat_p_last);
+        if (neg_log_p >= maxstat_thresh &&
+            (neg_log_p > best.score || (neg_log_p == best.score && (best.feat_id < 0 || feat_id < best.feat_id)))) {
+          best.score = neg_log_p;
+          best.imp_gain = std::max(0.0, feat_best_imp);
+          best.feat_id = feat_id;
+          best.default_left = feat_best_def_left;
+          best.is_cat = is_cat_order ? 1u : 0u;
+          best.bin_thr = static_cast<uint8_t>(order_bins[static_cast<size_t>(feat_best_pos)]);
+          if (is_cat_order) {
+            std::memset(best.cat_mask, 0, sizeof(best.cat_mask));
+            for (int32_t k = 0; k <= feat_best_pos; ++k) {
+              CatBitsetSet(best.cat_mask, static_cast<uint8_t>(order_bins[static_cast<size_t>(k)]));
+            }
+          }
+        }
+      }
+    }
+
+    if (best.feat_id < 0) {
+      if (params.quantreg != 0 && is_reg) {
+        quant_leaf_ranges.push_back({nid, {st, en}});
+      }
+      continue;
+    }
+
+    // Partition active rows in-place around best split.
+    const bool best_shadow = (best.feat_id >= P);
+    const int32_t best_real_f = best_shadow ? (best.feat_id - P) : best.feat_id;
+    const uint8_t* best_col = binned.bins.data() + static_cast<size_t>(best_real_f) * static_cast<size_t>(n);
+
+    int32_t mid = st;
+    for (int32_t i = st; i < en; ++i) {
+      const int32_t r = row_idx[static_cast<size_t>(i)];
+      const int32_t src_r = best_shadow
+                                ? RFFeistelPermute(r, n, feistel_bits, air_perm_seed, static_cast<uint32_t>(best_real_f))
+                                : r;
+      const uint8_t b = best_col[src_r];
+      bool go_left = false;
+      if (b == kRangerMissingBin) {
+        go_left = (best.default_left != 0u);
+      } else if (best.is_cat != 0u) {
+        go_left = CatBitsetTest(best.cat_mask, b);
+      } else {
+        go_left = (b <= best.bin_thr);
+      }
+      if (go_left) {
+        std::swap(row_idx[static_cast<size_t>(mid)], row_idx[static_cast<size_t>(i)]);
+        ++mid;
+      }
+    }
+
+    if (mid <= st || mid >= en) {
+      if (params.quantreg != 0 && is_reg) {
+        quant_leaf_ranges.push_back({nid, {st, en}});
+      }
+      continue;
+    }
+
+    // Record impurity / AIR importance.
+    if (best_shadow) {
+      (*imp_shadow)[static_cast<size_t>(best_real_f)] += best.imp_gain;
+    } else {
+      (*imp_real)[static_cast<size_t>(best_real_f)] += best.imp_gain;
+    }
+
+    // Note: for AIR shadow splits, the tree only uses the real split feature for prediction
+    // (or in ranger's AIR implementation, splits on shadow variables still partition the tree using
+    // the permuted feature during training to keep bias=0, while real predictions use real_f).
+    const int32_t left_id = add_node();
+    const int32_t right_id = add_node();
+    tree->left_child[static_cast<size_t>(nid)] = left_id;
+    tree->right_child[static_cast<size_t>(nid)] = right_id;
+    tree->split_feature[static_cast<size_t>(nid)] = best_real_f;
+    tree->split_bin[static_cast<size_t>(nid)] = best.bin_thr;
+    tree->default_left[static_cast<size_t>(nid)] = best.default_left;
+    tree->is_cat_split[static_cast<size_t>(nid)] = best.is_cat;
+    if (best.is_cat != 0u) {
+      const int32_t m_off = static_cast<int32_t>(tree->cat_bitsets.size());
+      tree->cat_mask_offset[static_cast<size_t>(nid)] = m_off;
+      for (int k = 0; k < 4; ++k) tree->cat_bitsets.push_back(best.cat_mask[k]);
+      tree->split_threshold[static_cast<size_t>(nid)] = 0.0;
+    } else {
+      const int32_t boff = binned.bin_offsets[static_cast<size_t>(best_real_f)];
+      const int32_t nb = binned.bin_offsets[static_cast<size_t>(best_real_f) + 1] - boff;
+      tree->split_threshold[static_cast<size_t>(nid)] =
+          (static_cast<int32_t>(best.bin_thr) < nb)
+              ? binned.bin_bounds[static_cast<size_t>(boff + best.bin_thr)]
+              : std::numeric_limits<double>::infinity();
+    }
+
+    stack.push_back(NodeTask{right_id, mid, en, task.depth + 1});
+    stack.push_back(NodeTask{left_id, st, mid, task.depth + 1});
+  }
+
+  // Finalize compact CSR leaf value store for quantile regression forests (Meinshausen 2006).
+  if (params.quantreg != 0 && is_reg) {
+    const int32_t n_nodes = static_cast<int32_t>(tree->left_child.size());
+    std::vector<std::pair<int32_t, int32_t>> node_range(static_cast<size_t>(n_nodes), {0, 0});
+    for (const auto& kv : quant_leaf_ranges) {
+      node_range[static_cast<size_t>(kv.first)] = kv.second;
+    }
+    tree->leaf_y_offsets.assign(static_cast<size_t>(n_nodes) + 1, 0);
+    for (int32_t nid = 0; nid < n_nodes; ++nid) {
+      const auto rg = node_range[static_cast<size_t>(nid)];
+      for (int32_t i = rg.first; i < rg.second; ++i) {
+        const int32_t r = row_idx[static_cast<size_t>(i)];
+        tree->leaf_y_vals.push_back(input.y[r]);
+        tree->leaf_y_weights.push_back(static_cast<float>((*tree_inbag)[static_cast<size_t>(r)]));
+      }
+      tree->leaf_y_offsets[static_cast<size_t>(nid) + 1] = static_cast<int32_t>(tree->leaf_y_vals.size());
+    }
+  }
+}
+
+}  // namespace
+
+std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& input,
+                                                      const RangerParams& params) {
+  if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
+    Log::Fatal("FitRangerForestCPU: x, y must be non-null and n_rows, n_features > 0.");
+  }
+  const int32_t n = input.n_rows;
+  const int32_t P = input.n_features;
+  const int32_t T = std::max(1, params.num_trees);
+  const int32_t C = (params.task_type == kRangerTaskRegression) ? 1 : std::max(2, input.num_classes);
+  const int32_t n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
+  const int32_t mtry = (params.mtry > 0) ? params.mtry : std::max<int32_t>(1, static_cast<int32_t>(std::sqrt(static_cast<double>(P))));
+  const bool air_mode = (params.importance_mode == kRangerImpImpurityCorrected);
+
+  BinnedRangerData binned = BinRangerFeatures(input, params.max_bin, n_threads);
+
+  std::vector<double> class_w(static_cast<size_t>(C), 1.0);
+  if (input.class_weights != nullptr && params.task_type != kRangerTaskRegression) {
+    for (int32_t c = 0; c < C; ++c) class_w[static_cast<size_t>(c)] = std::max(0.0, input.class_weights[c]);
+  }
+
+  std::vector<double> y_log, y_log1m;
+  if (params.task_type == kRangerTaskRegression && params.split_rule == kRangerSplitBeta) {
+    y_log.resize(static_cast<size_t>(n));
+    y_log1m.resize(static_cast<size_t>(n));
+    for (int32_t r = 0; r < n; ++r) {
+      const double yv = std::max(1e-6, std::min(1.0 - 1e-6, static_cast<double>(input.y[r])));
+      y_log[static_cast<size_t>(r)] = std::log(yv);
+      y_log1m[static_cast<size_t>(r)] = std::log1p(-yv);
+    }
+  }
+
+  std::vector<uint8_t> always_mask(static_cast<size_t>(P), 0u);
+  std::vector<int32_t> always_list;
+  if (input.always_split_vars != nullptr && input.n_always_split > 0) {
+    for (int32_t i = 0; i < input.n_always_split; ++i) {
+      const int32_t f = input.always_split_vars[i];
+      if (f >= 0 && f < P && always_mask[static_cast<size_t>(f)] == 0u) {
+        always_mask[static_cast<size_t>(f)] = 1u;
+        always_list.push_back(f);
+      }
+    }
+  }
+  std::vector<int32_t> non_always_pool;
+  non_always_pool.reserve(static_cast<size_t>(P));
+  for (int32_t f = 0; f < P; ++f) {
+    if (always_mask[static_cast<size_t>(f)] == 0u) non_always_pool.push_back(f);
+  }
+
+  auto model = std::make_unique<RangerForestModel>();
+  model->params = params;
+  model->n_rows = n;
+  model->n_features = P;
+  model->num_classes = C;
+  model->used_cuda = false;
+  model->num_bins = binned.num_bins;
+  model->bin_offsets = binned.bin_offsets;
+  model->bin_bounds = binned.bin_bounds;
+  model->is_categorical = binned.is_categorical;
+  model->trees.resize(static_cast<size_t>(T));
+
+  std::vector<uint16_t> inbag_all(static_cast<size_t>(n) * static_cast<size_t>(T), 0u);
+  std::vector<std::vector<double>> tree_imp_real(static_cast<size_t>(T), std::vector<double>(static_cast<size_t>(P), 0.0));
+  std::vector<std::vector<double>> tree_imp_shadow(static_cast<size_t>(T), std::vector<double>(static_cast<size_t>(P), 0.0));
+
+  #pragma omp parallel num_threads(n_threads)
+  {
+    std::vector<uint16_t> tree_inbag;
+    #pragma omp for schedule(dynamic, 4)
+    for (int32_t t = 0; t < T; ++t) {
+      GrowSingleTreeCPU(input, params, binned, class_w, y_log, y_log1m,
+                        always_mask, always_list, non_always_pool,
+                        t, mtry, air_mode, &tree_inbag, &model->trees[static_cast<size_t>(t)],
+                        &tree_imp_real[static_cast<size_t>(t)],
+                        &tree_imp_shadow[static_cast<size_t>(t)]);
+      for (int32_t r = 0; r < n; ++r) {
+        inbag_all[static_cast<size_t>(r) * static_cast<size_t>(T) + static_cast<size_t>(t)] = tree_inbag[static_cast<size_t>(r)];
+      }
+    }
+  }
+
+  // Aggregate impurity / AIR importances in strict tree order t = 0..T-1 for bit-exact thread invariance.
+  model->importance_raw.assign(static_cast<size_t>(P), 0.0);
+  model->importance_normalized.assign(static_cast<size_t>(P), 0.0);
+  if (params.importance_mode == kRangerImpImpurity || params.importance_mode == kRangerImpImpurityCorrected) {
+    const double inv_t = 1.0 / static_cast<double>(T);
+    double total = 0.0;
+    for (int32_t f = 0; f < P; ++f) {
+      double r_acc = 0.0;
+      double s_acc = 0.0;
+      for (int32_t t = 0; t < T; ++t) {
+        r_acc += tree_imp_real[static_cast<size_t>(t)][static_cast<size_t>(f)];
+        s_acc += tree_imp_shadow[static_cast<size_t>(t)][static_cast<size_t>(f)];
+      }
+      const double raw_val = air_mode ? ((r_acc - s_acc) * inv_t) : (r_acc * inv_t);
+      model->importance_raw[static_cast<size_t>(f)] = raw_val;
+      if (raw_val > 0.0) total += raw_val;
+    }
+    for (int32_t f = 0; f < P; ++f) {
+      model->importance_normalized[static_cast<size_t>(f)] =
+          (total > 0.0) ? (model->importance_raw[static_cast<size_t>(f)] / total) : 0.0;
+    }
+  }
+
+  ComputeOOBAndPermImportance(input, params, binned, inbag_all, model.get());
+
+  if (params.keep_inbag != 0) {
+    model->inbag_counts = std::move(inbag_all);
+  }
+  return model;
+}
+
+void RangerForestModel::Predict(const float* x, int32_t n_test, int32_t se_mode, int32_t num_threads,
+                                double* out_preds, double* out_se) const {
+  if (x == nullptr || out_preds == nullptr || n_test <= 0) return;
+  const int32_t T = static_cast<int32_t>(trees.size());
+  const bool is_reg = (params.task_type == kRangerTaskRegression);
+  const bool is_prob = (params.task_type == kRangerTaskProbability);
+  const int32_t C = num_classes;
+  const int32_t out_dim = is_reg ? 1 : C;
+  const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const bool want_se = (se_mode != kRangerSENone && out_se != nullptr);
+  if (want_se && inbag_counts.empty()) {
+    Log::Fatal("RangerForestModel::Predict: standard errors (jack/infjack) require keep_inbag=True during fit.");
+  }
+
+  #pragma omp parallel for num_threads(n_thr) schedule(static)
+  for (int32_t r = 0; r < n_test; ++r) {
+    const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+    std::vector<double> per_tree;
+    if (want_se) per_tree.resize(static_cast<size_t>(T) * static_cast<size_t>(out_dim), 0.0);
+    std::vector<double> acc(static_cast<size_t>(out_dim), 0.0);
+
+    for (int32_t t = 0; t < T; ++t) {
+      const RangerTree& tree = trees[static_cast<size_t>(t)];
+      const int32_t leaf = TraverseTreeRaw(tree, *this, x_row);
+      if (is_reg) {
+        const double v = tree.node_values[static_cast<size_t>(leaf)];
+        acc[0] += v;
+        if (want_se) per_tree[static_cast<size_t>(t)] = v;
+      } else if (is_prob) {
+        for (int32_t c = 0; c < C; ++c) {
+          const double v = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+          acc[static_cast<size_t>(c)] += v;
+          if (want_se) per_tree[static_cast<size_t>(t) * static_cast<size_t>(C) + static_cast<size_t>(c)] = v;
+        }
+      } else {
+        int32_t best_c = 0;
+        double best_p = -1.0;
+        for (int32_t c = 0; c < C; ++c) {
+          const double p = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+          if (p > best_p) {
+            best_p = p;
+            best_c = c;
+          }
+        }
+        acc[static_cast<size_t>(best_c)] += 1.0;
+        if (want_se) per_tree[static_cast<size_t>(t) * static_cast<size_t>(C) + static_cast<size_t>(best_c)] = 1.0;
+      }
+    }
+
+    const double inv_t = 1.0 / static_cast<double>(T);
+    for (int32_t d = 0; d < out_dim; ++d) {
+      out_preds[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] =
+          acc[static_cast<size_t>(d)] * inv_t;
+    }
+
+    if (want_se) {
+      for (int32_t d = 0; d < out_dim; ++d) {
+        const double y_bar = acc[static_cast<size_t>(d)] * inv_t;
+        double tree_var = 0.0;
+        for (int32_t t = 0; t < T; ++t) {
+          const double diff = per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] - y_bar;
+          tree_var += diff * diff;
+        }
+        tree_var *= inv_t;
+
+        double var_est = 0.0;
+        if (se_mode == kRangerSEInfJack) {
+          // Wager, Hastie & Efron (2014) Eq. 7 bias-corrected Infinitesimal Jackknife:
+          //   V_IJ-U = sum_i Cov_*(N_{b,i}, y_b)^2 - (n / B) * Var_*(y_b)
+          double cov2_sum = 0.0;
+          for (int32_t i = 0; i < n_rows; ++i) {
+            const uint16_t* ib_i = inbag_counts.data() + static_cast<size_t>(i) * static_cast<size_t>(T);
+            double sum_n = 0.0;
+            double sum_ny = 0.0;
+            for (int32_t t = 0; t < T; ++t) {
+              const double nib = static_cast<double>(ib_i[t]);
+              if (nib > 0.0) {
+                sum_n += nib;
+                sum_ny += nib * per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)];
+              }
+            }
+            const double cov = (sum_ny - sum_n * y_bar) * inv_t;
+            cov2_sum += cov * cov;
+          }
+          const double bias = (static_cast<double>(n_rows) * inv_t) * tree_var;
+          var_est = std::max(0.0, cov2_sum - bias);
+        } else {
+          // Bias-corrected Jackknife-after-bootstrap (Efron 1992 / Wager et al. 2014 / ranger se="jack").
+          double jack_sum = 0.0;
+          int32_t valid_i = 0;
+          for (int32_t i = 0; i < n_rows; ++i) {
+            const uint16_t* ib_i = inbag_counts.data() + static_cast<size_t>(i) * static_cast<size_t>(T);
+            double oob_y_sum = 0.0;
+            int32_t oob_c = 0;
+            for (int32_t t = 0; t < T; ++t) {
+              if (ib_i[t] == 0u) {
+                oob_y_sum += per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)];
+                ++oob_c;
+              }
+            }
+            if (oob_c > 0) {
+              const double y_minus_i = oob_y_sum / static_cast<double>(oob_c);
+              const double diff = y_minus_i - y_bar;
+              jack_sum += diff * diff;
+              ++valid_i;
+            }
+          }
+          if (valid_i > 1) {
+            const double scale = static_cast<double>(valid_i - 1) / static_cast<double>(valid_i);
+            const double bias = (std::exp(1.0) - 1.0) * (static_cast<double>(valid_i) * inv_t) * tree_var;
+            var_est = std::max(0.0, scale * jack_sum - bias);
+          }
+        }
+        out_se[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] = std::sqrt(var_est);
+      }
+    }
+  }
+}
+
+void RangerForestModel::PredictTerminalNodes(const float* x, int32_t n_test, int32_t num_threads,
+                                             int32_t* out_nodes) const {
+  if (x == nullptr || out_nodes == nullptr || n_test <= 0) return;
+  const int32_t T = static_cast<int32_t>(trees.size());
+  const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  #pragma omp parallel for num_threads(n_thr) schedule(static)
+  for (int32_t r = 0; r < n_test; ++r) {
+    const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+    int32_t* dst = out_nodes + static_cast<size_t>(r) * static_cast<size_t>(T);
+    for (int32_t t = 0; t < T; ++t) {
+      dst[t] = TraverseTreeRaw(trees[static_cast<size_t>(t)], *this, x_row);
+    }
+  }
+}
+
+void RangerForestModel::PredictQuantiles(const float* x, int32_t n_test,
+                                         const double* quantiles, int32_t n_quantiles,
+                                         int32_t num_threads, double* out_quantiles) const {
+  if (params.quantreg == 0 || params.task_type != kRangerTaskRegression) {
+    Log::Fatal("RangerForestModel::PredictQuantiles: model was not trained with quantreg=True.");
+  }
+  if (x == nullptr || quantiles == nullptr || out_quantiles == nullptr || n_test <= 0 || n_quantiles <= 0) {
+    return;
+  }
+  const int32_t T = static_cast<int32_t>(trees.size());
+  const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const double inv_t = 1.0 / static_cast<double>(T);
+
+  #pragma omp parallel num_threads(n_thr)
+  {
+    std::vector<std::pair<float, double>> obs;
+    obs.reserve(1024);
+    #pragma omp for schedule(static)
+    for (int32_t r = 0; r < n_test; ++r) {
+      obs.clear();
+      const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+      for (int32_t t = 0; t < T; ++t) {
+        const RangerTree& tree = trees[static_cast<size_t>(t)];
+        const int32_t leaf = TraverseTreeRaw(tree, *this, x_row);
+        const int32_t off0 = tree.leaf_y_offsets[static_cast<size_t>(leaf)];
+        const int32_t off1 = tree.leaf_y_offsets[static_cast<size_t>(leaf) + 1];
+        double leaf_w = 0.0;
+        for (int32_t k = off0; k < off1; ++k) leaf_w += static_cast<double>(tree.leaf_y_weights[static_cast<size_t>(k)]);
+        if (!(leaf_w > 0.0)) continue;
+        const double w_scale = inv_t / leaf_w;
+        for (int32_t k = off0; k < off1; ++k) {
+          obs.emplace_back(tree.leaf_y_vals[static_cast<size_t>(k)],
+                           static_cast<double>(tree.leaf_y_weights[static_cast<size_t>(k)]) * w_scale);
+        }
+      }
+      double* dst = out_quantiles + static_cast<size_t>(r) * static_cast<size_t>(n_quantiles);
+      if (obs.empty()) {
+        for (int32_t q = 0; q < n_quantiles; ++q) dst[q] = std::numeric_limits<double>::quiet_NaN();
+        continue;
+      }
+      std::sort(obs.begin(), obs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+      double total_w = 0.0;
+      for (const auto& kv : obs) total_w += kv.second;
+      for (int32_t q = 0; q < n_quantiles; ++q) {
+        const double target = std::max(0.0, std::min(1.0, quantiles[q])) * total_w;
+        double acc = 0.0;
+        double val = static_cast<double>(obs.back().first);
+        for (const auto& kv : obs) {
+          acc += kv.second;
+          if (acc >= target) {
+            val = static_cast<double>(kv.first);
+            break;
+          }
+        }
+        dst[q] = val;
+      }
+    }
+  }
+}
+
+std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
+                                                   const RangerParams& params) {
+#ifdef USE_CUDA
+  if (params.device_type == kRangerDeviceCUDA || params.device_type == kRangerDeviceAuto) {
+    try {
+      return FitRangerForestCUDA(input, params);
+    } catch (const std::exception&) {
+      if (params.device_type == kRangerDeviceCUDA) {
+        throw;
+      }
+    }
+  }
+#else
+  if (params.device_type == kRangerDeviceCUDA) {
+    Log::Fatal("FitRangerForest: device='cuda' requested but Falcata was built without USE_CUDA.");
+  }
+#endif
+  return FitRangerForestCPU(input, params);
+}
+
+}  // namespace Falcata

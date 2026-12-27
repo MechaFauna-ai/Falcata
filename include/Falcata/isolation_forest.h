@@ -40,6 +40,13 @@ struct CUDADeviceIsolationForestDeleter {
 };
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+struct MetalDeviceIsolationForest;
+struct MetalDeviceIsolationForestDeleter {
+  void operator()(MetalDeviceIsolationForest* ptr) const noexcept;
+};
+#endif  // USE_METAL
+
 struct IsolationForestModel {
   int32_t num_trees = 0;
   int32_t max_samples = 256;
@@ -75,6 +82,9 @@ struct IsolationForestModel {
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceIsolationForest, CUDADeviceIsolationForestDeleter> device_forest;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  mutable std::unique_ptr<MetalDeviceIsolationForest, MetalDeviceIsolationForestDeleter> metal_forest;
+#endif  // USE_METAL
 
   ~IsolationForestModel();
 };
@@ -177,6 +187,15 @@ void ScoreIsolationForestCUDA(const IsolationForestModel& model,
                               int64_t nrow,
                               double* out_scores);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+void UploadIsolationForestMetal(const IsolationForestModel& model);
+
+void ScoreIsolationForestMetal(const IsolationForestModel& model,
+                               const float* data_row_major,
+                               int64_t nrow,
+                               double* out_scores);
+#endif  // USE_METAL
 
 }  // namespace Falcata
 

@@ -153,6 +153,7 @@ Metadata::Metadata() {
   position_load_from_file_ = false;
   query_load_from_file_ = false;
   init_score_load_from_file_ = false;
+  init_score_is_offset_ = false;
   #ifdef USE_CUDA
   cuda_metadata_ = nullptr;
   #endif  // USE_CUDA
@@ -205,6 +206,7 @@ void Metadata::InitByReference(data_size_t num_data, const Metadata* reference) 
   int has_queries = reference->num_queries_ > 0;
   int nclasses = reference->num_init_score_classes();
   Init(num_data, has_weights, has_init_scores, has_queries, nclasses);
+  init_score_is_offset_ = reference->init_score_is_offset_;
 }
 
 void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_scores, int32_t has_queries, int32_t nclasses) {
@@ -291,6 +293,7 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     int num_class = static_cast<int>(fullset.num_init_score_ / fullset.num_data_);
     init_score_ = std::vector<double>(static_cast<size_t>(num_used_indices) * num_class);
     num_init_score_ = static_cast<int64_t>(num_used_indices) * num_class;
+    init_score_is_offset_ = fullset.init_score_is_offset_;
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int k = 0; k < num_class; ++k) {
       const size_t offset_dest = static_cast<size_t>(k) * num_data_;
@@ -301,6 +304,7 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
     }
   } else {
     num_init_score_ = 0;
+    init_score_is_offset_ = false;
   }
 
   if (!fullset.query_boundaries_.empty()) {
@@ -628,6 +632,7 @@ void Metadata::SetInitScoresFromIterator(It first, It last) {
     init_score_[i] = Common::AvoidInf(first[i]);
   }
   init_score_load_from_file_ = false;
+  init_score_is_offset_ = false;
 }
 
 void Metadata::SetInitScore(const double* init_score, data_size_t len) {
@@ -691,6 +696,7 @@ void Metadata::InsertInitScores(const double* init_scores, data_size_t start_ind
     }
   }
   init_score_load_from_file_ = false;
+  init_score_is_offset_ = false;
   // CUDA is handled after all insertions are complete
 }
 
@@ -1047,6 +1053,31 @@ void Metadata::SetEra(const data_size_t* eras, data_size_t len) {
 #endif  // USE_CUDA
 }
 
+void Metadata::SetEraPreservingGlobalIds(const data_size_t* eras, data_size_t len, int32_t global_num_eras) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++era_version_;
+  if (eras == nullptr || len == 0) {
+    eras_.clear();
+    num_eras_ = global_num_eras;
+#ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetEra(nullptr, 0);
+    }
+#endif  // USE_CUDA
+    return;
+  }
+  if (num_data_ != len) {
+    Log::Fatal("Era size (%i) doesn't match data size (%i)", len, num_data_);
+  }
+  num_eras_ = global_num_eras;
+  eras_.assign(eras, eras + len);
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetEra(eras_.data(), num_data_);
+  }
+#endif  // USE_CUDA
+}
+
 void Metadata::SetConstraintGroup(const data_size_t* constraint_groups, data_size_t len) {
   std::lock_guard<std::mutex> lock(mutex_);
   if (constraint_groups == nullptr || len == 0) {
@@ -1072,6 +1103,31 @@ void Metadata::SetConstraintGroup(const data_size_t* constraint_groups, data_siz
     const auto it = std::lower_bound(unique_groups.begin(), unique_groups.end(), constraint_groups[i]);
     constraint_groups_[static_cast<size_t>(i)] = static_cast<data_size_t>(it - unique_groups.begin());
   }
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetConstraintGroup(constraint_groups_.data(), num_data_);
+  }
+#endif  // USE_CUDA
+}
+
+void Metadata::SetConstraintGroupPreservingGlobalIds(const data_size_t* constraint_groups, data_size_t len,
+                                                     int32_t global_num_groups) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (constraint_groups == nullptr || len == 0) {
+    constraint_groups_.clear();
+    num_constraint_groups_ = global_num_groups;
+#ifdef USE_CUDA
+    if (cuda_metadata_ != nullptr) {
+      cuda_metadata_->SetConstraintGroup(nullptr, 0);
+    }
+#endif  // USE_CUDA
+    return;
+  }
+  if (num_data_ != len) {
+    Log::Fatal("Constraint group size (%i) doesn't match data size (%i)", len, num_data_);
+  }
+  num_constraint_groups_ = global_num_groups;
+  constraint_groups_.assign(constraint_groups, constraint_groups + len);
 #ifdef USE_CUDA
   if (cuda_metadata_ != nullptr) {
     cuda_metadata_->SetConstraintGroup(constraint_groups_.data(), num_data_);
