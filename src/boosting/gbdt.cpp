@@ -2147,7 +2147,7 @@ bool GBDT::GrowBatchRounds(int rounds) {
       const size_t offset = static_cast<size_t>(trained[k]) * num_data_;
       round.slots[trained[k]] = r * per_round + k;
       jobs.push_back({r * per_round + k, round.bag, round.bag_cnt, gradients_pointer_ + offset,
-                      hessians_pointer_ + offset});
+                      hessians_pointer_ + offset, trained[k]});
     }
     grown.push_back(std::move(round));
   }

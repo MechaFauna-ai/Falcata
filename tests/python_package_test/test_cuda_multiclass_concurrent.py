@@ -215,11 +215,15 @@ def test_stump_trees_bit_identical():
     assert md5_on == md5_off
 
 
-def test_skipped_class_bit_identical():
-    """Empty class (class_need_train_[c] == false) with fixedpoint + shared quant_ef residuals."""
+@pytest.mark.parametrize("empty_class", [0, 3, 6])
+def test_skipped_class_bit_identical(empty_class):
+    """Empty class (class_need_train_[c] == false) with fixedpoint + shared quant_ef residuals.
+
+    Every tree must use its own class's residuals: the discretizer counter skips the empty class, so counter %
+    num_class names another class from the second round on."""
     X, y7, _ = _make_multiclass_data()
-    # Remap class 3 to class 0 so class 3 has zero training samples (skipped by multiclass objective).
-    y_skip = np.where(y7 == 3, 0.0, y7).astype(np.float32)
+    # Move the class's rows to its neighbour, so the multiclass objective skips it.
+    y_skip = np.where(y7 == empty_class, (empty_class + 1) % 7, y7).astype(np.float32)
     params = {**BASE7, "quant_mode": "fixedpoint"}
     md5_off, _ = _train_arm(X, y_skip, params, _plan(False), rounds=10)
     md5_on, _ = _train_arm(X, y_skip, params, _plan(True), rounds=10)

@@ -787,7 +787,7 @@ class RF : public GBDT {
         const size_t offset = static_cast<size_t>(c) * num_data_;
         round.slots[c] = r * per_round + k;
         jobs.push_back({round.slots[c], round.bag, round.bag_cnt, gradients_pointer_ + offset,
-                        hessians_pointer_ + offset});
+                        hessians_pointer_ + offset, c});
       }
       forest_rounds_.push_back(std::move(round));
     }
