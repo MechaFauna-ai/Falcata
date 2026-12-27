@@ -1472,7 +1472,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off).
   bool fixedpoint_robust_scale_ = false;
 
-  /*! \brief quantized training: the batched construct's saturation floor for this device (160 x SM count / 170,
+  /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,
    *  clamped to [10, 5120]; 0 = the plan's value), see Init */
   int construct_saturation_floor_ = 0;
   int effective_quant_bins_ = 0;

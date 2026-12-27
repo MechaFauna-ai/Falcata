@@ -220,18 +220,17 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   fixedpoint_quant_ = (quant_mode == QuantMode::kFixedPoint);
   ResolveQuantBins(is_constant_hessian);
   construct_saturation_floor_ = 0;
-  if (config_->use_quantized_grad) {
-    // the batched quantized construct's saturation floor (FalcataPlan::batch_construct_saturation_floor): 160 was
-    // tuned on the RTX 5090's 170 SMs and scales with the device's SM count, clamped to [10, 5120] -- the seed rule
-    // of the runtime tuner removed 2026-10-15, now static. A 170-SM device keeps 160. The quantized small-leaf
-    // threshold keeps its compile-time 1024. Both are schedule-only: any value trains the same model. Set again at
-    // every tree (Train), as the tuner did: a Dataset constructed after this Init re-resolves the plan.
-    int sm_count = 0;
-    if (FalcataTryDeviceSMCount(gpu_device_id_ < 0 ? 0 : gpu_device_id_, kSMSiteSaturationFloor, &sm_count)) {
-      construct_saturation_floor_ = std::max(10, std::min(5120, static_cast<int>(160.0 * sm_count / 170.0 + 0.5)));
-      if (!skip_global_plan) {
-        FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
-      }
+  // The batched construct's saturation floor (FalcataPlan::batch_construct_saturation_floor): 160 was tuned on the
+  // RTX 5090's 170 SMs and scales with the device's SM count, clamped to [10, 5120] -- for both quantized and
+  // non-quantized batched construct. A 170-SM device keeps 160; a 20-SM Jetson Thor scales to 19 instead of 8x
+  // oversubscribing partial-histogram blocks. Order-invariant for quantized and deterministic histograms; default
+  // float-atomic histograms may differ in the last bits across grid shapes. Set again at every tree (Train), since
+  // a Dataset constructed after this Init re-resolves the plan.
+  int sm_count = 0;
+  if (FalcataTryDeviceSMCount(gpu_device_id_ < 0 ? 0 : gpu_device_id_, kSMSiteSaturationFloor, &sm_count)) {
+    construct_saturation_floor_ = std::max(10, std::min(5120, static_cast<int>(160.0 * sm_count / 170.0 + 0.5)));
+    if (!skip_global_plan) {
+      FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
     }
   }
   // cuda_precision=fp32 engages both fp32 switches (histogram storage + gain
@@ -10458,7 +10457,8 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   cudaStream_t exec_stream = multiclass_exec_stream_;
   TreeStartStreamScope stream_scope(exec_stream);
 
-  if (construct_saturation_floor_ > 0 &&
+  if (nccl_communicator_ == nullptr && fp_merge_state_ == nullptr &&
+      !multigpu_ensemble_shard_ && construct_saturation_floor_ > 0 &&
       FalcataPlan::Get().batch_construct_saturation_floor != construct_saturation_floor_) {
     FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
   }

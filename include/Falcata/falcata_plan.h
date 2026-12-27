@@ -1165,8 +1165,8 @@ struct FalcataPlan {
 
   // --- baked tuning constants (no keys) ------------------------------------
   int batch_construct_min_rows_per_thread = 64;
-  // under quantized training the tree learner's Init scales the floor by the device's SM count / 170 (the RTX 5090
-  // it was tuned on), clamped to [10, 5120]; the runtime tuner that probed it per tree was removed 2026-10-15
+  // the tree learner's Init scales the floor by the device's SM count / 170 (the RTX 5090 it was tuned on),
+  // clamped to [10, 5120]; the runtime tuner that probed it per tree was removed 2026-10-15
   int batch_construct_saturation_floor = 160;
   // quant small-leaf direct-kernel row threshold (0 = off). Behavior-
   // preserving at any value (order-invariant integer atomics).
