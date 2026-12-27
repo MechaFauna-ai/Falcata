@@ -11,6 +11,7 @@
 #include <Falcata/refit_leaves.h>
 #include <Falcata/utils/json11.h>
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,8 @@ class ObjectiveFunction;
 /*!
 * \brief Interface for tree learner
 */
+struct HistogramStore;
+
 class TreeLearner {
  public:
   /*! \brief virtual destructor */
@@ -39,6 +42,12 @@ class TreeLearner {
   * \param is_constant_hessian True if all hessians share the same value
   */
   virtual void Init(const Dataset* train_data, bool is_constant_hessian) = 0;
+
+  /*!
+  * \brief Take the histogram memory from a store shared with other learners that train on the same thread, never at
+  *        the same time. Call before Init. A learner that ignores this keeps histograms of its own.
+  */
+  virtual void ShareHistogramStore(std::shared_ptr<HistogramStore> /*store*/) {}
 
   /*! Initialise some temporary storage, only needed for the linear tree; needs to be a method of TreeLearner since we call it in GBDT::RefitTree */
   virtual void InitLinear(const Dataset* /*train_data*/, const int /*max_leaves*/) {}

@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <cmath>
 #include <cstdio>
 #include <memory>
@@ -58,6 +59,10 @@ class SerialTreeLearner: public TreeLearner {
   ~SerialTreeLearner();
 
   void Init(const Dataset* train_data, bool is_constant_hessian) override;
+
+  void ShareHistogramStore(std::shared_ptr<HistogramStore> store) override {
+    histogram_pool_.ShareStore(std::move(store));
+  }
 
   void ResetTrainingData(const Dataset* train_data,
                          bool is_constant_hessian) override {

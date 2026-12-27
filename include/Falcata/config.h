@@ -454,6 +454,8 @@ struct Config {
   // alias = hist_pool_size
   // desc = max cache size in MB for historical histogram
   // desc = ``< 0`` means no limit
+  // desc = **Note**: a limit that holds fewer histograms than ``num_leaves`` can change the model: a histogram that left the cache is built again from the data instead of being subtracted from its parent's, which rounds differently
+  // desc = the limit is per model. The members of an ensemble on the CPU share one set of histograms, sized for the largest member, so an ensemble needs no limit to keep its members' histograms small
   double histogram_pool_size = -1.0;
 
   // desc = limit the max depth for tree model. This is used to deal with over-fitting when ``#data`` is small. Tree still grows leaf-wise

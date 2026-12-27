@@ -44,6 +44,7 @@
 #include "../metric/rank_metric.hpp"
 #include "../objective/binary_objective.hpp"
 #include "../treelearner/col_sampler.hpp"
+#include "../treelearner/feature_histogram.hpp"
 #include "ensemble_imbalance.hpp"
 
 #include "ensemble_override_policy.hpp"
@@ -726,6 +727,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
   }
 
+  // CPU members take turns, one tree at a time, so one set of histograms serves them all. Declared before the
+  // members, whose learners point into it.
+  const auto histogram_store = std::make_shared<HistogramStore>();
   std::vector<MemberState> members(static_cast<size_t>(num_members));
   int max_overall_iters = 0;
   bool any_valid = false;
@@ -1326,17 +1330,20 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     }
     st.boosting.reset(Boosting::CreateBoosting(st.config.boosting, nullptr, st.config.device_type.c_str(), 1));
     std::vector<const Metric*> empty_metrics;
+    st.gbdt_ptr = dynamic_cast<GBDT*>(st.boosting.get());
 #ifdef USE_METAL
     if (metal_donor != nullptr && st.config.device_type == std::string("metal")) {
-      if (auto* g_pre = dynamic_cast<GBDT*>(st.boosting.get())) {
-        g_pre->SetSharedMetalDatasetFrom(metal_donor);
+      if (st.gbdt_ptr != nullptr) {
+        st.gbdt_ptr->SetSharedMetalDatasetFrom(metal_donor);
       }
     }
 #else
     (void)metal_donor;
 #endif  // USE_METAL
+    if (st.gbdt_ptr != nullptr && !use_metal) {
+      st.gbdt_ptr->ShareHistogramStore(histogram_store);
+    }
     st.boosting->Init(&st.config, st.train_ds_ptr, st.objective.get(), empty_metrics);
-    st.gbdt_ptr = dynamic_cast<GBDT*>(st.boosting.get());
     if (st.gbdt_ptr == nullptr || st.boosting->NumberOfClasses() != num_class ||
         st.boosting->NumModelPerIteration() != num_class || st.boosting->LeafValueDim() != 1) {
       Log::Fatal("%s: member %d must be a scalar-leaf GBDT/RF/DART model with num_class=%d",

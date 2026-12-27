@@ -381,6 +381,9 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     #endif  // USE_METAL
 
     // init tree learner
+    if (histogram_store_ != nullptr) {
+      tree_learner_->ShareHistogramStore(histogram_store_);
+    }
     tree_learner_->Init(train_data_, is_constant_hessian_);
     tree_learner_->SetForcedSplit(&forced_splits_json_);
   }

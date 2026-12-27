@@ -5,6 +5,13 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## Unreleased
+
+- Fixed: an ensemble fit on the CPU kept every member's histograms at the same
+  time and could need tens of GiB (`DiverseEnsemble` on 12,000 rows: over
+  48 GiB). The members now share one set, sized for the largest. Models are
+  unchanged.
+
 ## [1.5.0] - 2026-12-24
 
 - Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,

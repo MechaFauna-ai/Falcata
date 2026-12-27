@@ -726,6 +726,7 @@ void SerialTreeLearner::BeforeTrain() {
   Common::FunctionTimer fun_timer("SerialTreeLearner::BeforeTrain", global_timer);
   // reset histogram pool
   histogram_pool_.ResetMap();
+  histogram_pool_.Acquire();
 
   if (has_next_tree_feature_sample_) {
     col_sampler_.SetByTreeSample(next_tree_feature_sample_);

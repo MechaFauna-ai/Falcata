@@ -489,6 +489,9 @@ class GBDT : public GBDTBase {
   /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
   virtual void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
 
+  /*! \brief TreeLearner::ShareHistogramStore for the learner that Init creates. Call before Init. */
+  void ShareHistogramStore(std::shared_ptr<HistogramStore> store) { histogram_store_ = std::move(store); }
+
   /*! \brief Provide per-tree ColSampler samples for the next TrainOneIter (used by shared_feature_sampling on CPU). */
   void SetNextIterSharedFeatureSamples(const std::vector<std::vector<int>>& per_tree_samples) {
     next_iter_shared_feature_samples_ = per_tree_samples;
@@ -1378,6 +1381,8 @@ class GBDT : public GBDTBase {
   std::unique_ptr<Config> config_;
   /*! \brief Tree learner, will use this class to learn trees */
   std::unique_ptr<TreeLearner> tree_learner_;
+  /*! \brief Set by ShareHistogramStore, handed to the tree learner */
+  std::shared_ptr<HistogramStore> histogram_store_;
   /*! \brief Objective function */
   const ObjectiveFunction* objective_function_;
   /*! \brief Store and update training data's score */
