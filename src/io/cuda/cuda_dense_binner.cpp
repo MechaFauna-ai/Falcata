@@ -785,6 +785,7 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
   }
   const int num_threads = num_threads_;
   const uint8_t* in_base = static_cast<const uint8_t*>(data);
+  int64_t staged_output = 0;
   ChunkDesc pending[2];
   const data_size_t num_chunks = static_cast<data_size_t>(
       (static_cast<int64_t>(nrow) + chunk_rows_ - 1) / chunk_rows_);
@@ -880,6 +881,7 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
         static_cast<size_t>(bytes_per_pair_total_ * desc.pairs),
         cudaMemcpyDeviceToHost, d2h_stream_));
     CUDASUCCESS_OR_FATAL(cudaEventRecord(d2h_done_[b], d2h_stream_));
+    staged_output += bytes_per_pair_total_ * desc.pairs;
     pending[b] = desc;
     pending[b].valid = true;
   }
@@ -897,6 +899,11 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(h2d_stream_));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream_));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(d2h_stream_));
+  const int64_t staged_input = read_in_place ? 0 : static_cast<int64_t>(nrow) * row_bytes_;
+  Log::Debug("GPU construct route: start=%d direct_read_rows=%d direct_write_rows=%d "
+             "staged_input_bytes=%zu staged_output_bytes=%zu",
+             start_row, read_in_place ? nrow : 0, direct ? nrow : 0,
+             static_cast<size_t>(staged_input), static_cast<size_t>(staged_output));
   rows_binned_ += nrow;
   seconds_ +=
       std::chrono::duration<double>(std::chrono::steady_clock::now() -

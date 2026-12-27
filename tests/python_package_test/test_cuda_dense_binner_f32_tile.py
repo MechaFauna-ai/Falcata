@@ -652,6 +652,35 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
             captured_log=captured_log,
             expect_gpu_binner=True,
         )
+        def routes():
+            return [
+                tuple(map(int, match))
+                for match in re.findall(
+                    r"GPU construct route: start=(\d+) direct_read_rows=(\d+) direct_write_rows=(\d+) "
+                    r"staged_input_bytes=(\d+) staged_output_bytes=(\d+)",
+                    "\n".join(captured_log.lines),
+                )
+            ]
+
+        [(start, reads, writes, uploaded, downloaded)] = routes()
+        assert start == 0
+        uma = reads == rows
+        if "FALCATA_TEST_EXPECT_UMA" in os.environ:
+            assert uma == (os.environ["FALCATA_TEST_EXPECT_UMA"] == "1")
+        assert (reads, writes, uploaded) == ((rows, rows, 0) if uma else (0, 0, X.nbytes))
+        assert (downloaded == 0) == uma
+        _, b_staged = _build_binary(
+            X,
+            y,
+            {**params, "cuda_plan": "auto,unified_memory:off"},
+            tmp_path / "staged.bin",
+            captured_log=captured_log,
+            expect_gpu_binner=True,
+        )
+        [(start, reads, writes, uploaded, downloaded)] = routes()
+        assert (start, reads, writes, uploaded) == (0, 0, 0, X.nbytes)
+        assert downloaded > 0
+        assert b_staged == b_single
         _, b_chunks_on = _build_binary(
             dev_chunks,
             y,
@@ -660,6 +689,12 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
             captured_log=captured_log,
             expect_gpu_binner=True,
         )
+        records = routes()
+        assert [record[0] for record in records] == [0, 137, 290, 513]
+        for (start, reads, writes, uploaded, downloaded), part in zip(records, splits):
+            direct = uma and start % 2 == 0
+            assert (reads, writes, uploaded) == (len(part), len(part) if direct else 0, 0)
+            assert (downloaded == 0) == direct
         _, b_chunks_off = _build_binary(
             dev_chunks,
             y,
