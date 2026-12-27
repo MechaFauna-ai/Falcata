@@ -188,7 +188,7 @@ class CUDADenseBinnerCtx {
   int tile_rows_ = 64;
   int tile_threads_ = 256;
   CUDADenseBinnerTables tables_;
-  // the device reads and writes ordinary host memory in place (CUDADeviceSharesHostMemory): host input is binned
+  // the device reads and writes ordinary host memory in place (CUDAHardware::shares_host_memory, cuda_plan key unified_memory): host input is binned
   // where it lies and every chunk that starts at an even row is written straight into the bin storage
   bool zero_copy_ = false;
   // staging ring
@@ -205,6 +205,7 @@ class CUDADenseBinnerCtx {
   cudaStream_t h2d_stream_ = nullptr;
   bool h2d_overlap_ = false;  // uploads on h2d_stream_ instead of stream_
   bool construct_staging_pool_ = true;
+  bool unified_memory_ = true;  // cuda_plan key unified_memory of this construct
   cudaEvent_t kernel_done_[2] = {nullptr, nullptr};
   cudaEvent_t d2h_done_[2] = {nullptr, nullptr};
   cudaEvent_t h2d_done_[2] = {nullptr, nullptr};

@@ -15,7 +15,9 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <mutex>
+#include <new>
 #include <unordered_set>
 
 namespace Falcata {
@@ -39,6 +41,7 @@ void SetCUDADevice(int gpu_device_id, const char* file, int line) {
   }
   // fail with an actionable message instead of "no kernel image" mid-launch
   CheckCUDADeviceSupportsThisBuild(gpu_device_id);
+  (void)GetCUDAHardware(gpu_device_id);  // detect the hardware now: later calls only read it
 }
 
 int GetCUDADevice(const char* file, int line) {
@@ -49,20 +52,24 @@ int GetCUDADevice(const char* file, int line) {
 
 namespace {
 
-bool QuerySharesHostMemory(const int device) {
-  for (const cudaDeviceAttr attr : {cudaDevAttrIntegrated, cudaDevAttrPageableMemoryAccess,
-                                    cudaDevAttrPageableMemoryAccessUsesHostPageTables,
-                                    cudaDevAttrHostRegisterSupported}) {
-    int value = 0;
-    if (cudaDeviceGetAttribute(&value, attr, device) != cudaSuccess) {
-      (void)cudaGetLastError();  // an attribute this driver does not know: treat the device as discrete
-      return false;
-    }
-    if (value == 0) {
-      return false;
-    }
+// an attribute this driver does not know, or a failing query, counts as "no": the device keeps the default paths
+bool HasDeviceAttribute(const cudaDeviceAttr attr, const int device) {
+  int value = 0;
+  if (cudaDeviceGetAttribute(&value, attr, device) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return true;
+  return value != 0;
+}
+
+CUDAHardware DetectCUDAHardware(const int device) {
+  CUDAHardware hardware;
+  hardware.integrated = HasDeviceAttribute(cudaDevAttrIntegrated, device);
+  hardware.shares_host_memory = hardware.integrated &&
+                                HasDeviceAttribute(cudaDevAttrPageableMemoryAccess, device) &&
+                                HasDeviceAttribute(cudaDevAttrPageableMemoryAccessUsesHostPageTables, device) &&
+                                HasDeviceAttribute(cudaDevAttrHostRegisterSupported, device);
+  return hardware;
 }
 
 // the live blocks AllocatePinnedHost registered: FreePinnedHost must tell them from cudaHostAlloc's, whatever the
@@ -78,29 +85,35 @@ struct RegisteredBlocks {
 
 }  // namespace
 
-bool CUDADeviceSharesHostMemory(int device_id) {
-  if (!FalcataPlan::Get().unified_memory) {
-    return false;
-  }
+const CUDAHardware& GetCUDAHardware(int device_id) {
+  static const CUDAHardware kDefault;
   if (device_id < 0 && cudaGetDevice(&device_id) != cudaSuccess) {
     (void)cudaGetLastError();
-    return false;
+    return kDefault;
   }
-  // the attributes never change; one query per device and thread
-  constexpr int kMaxCached = 16;
-  static thread_local int8_t cached[kMaxCached] = {};  // 0: not asked, 1: no, 2: yes
-  if (device_id >= kMaxCached) {
-    return QuerySharesHostMemory(device_id);
+  // never destroyed, like RegisteredBlocks; a map's elements keep their addresses
+  static std::mutex* mu = new std::mutex();
+  static std::map<int, CUDAHardware>* detected = new std::map<int, CUDAHardware>();
+  std::lock_guard<std::mutex> lock(*mu);
+  const auto found = detected->find(device_id);
+  if (found != detected->end()) {
+    return found->second;
   }
-  if (cached[device_id] == 0) {
-    cached[device_id] = QuerySharesHostMemory(device_id) ? 2 : 1;
-  }
-  return cached[device_id] == 2;
+  return detected->emplace(device_id, DetectCUDAHardware(device_id)).first->second;
+}
+
+bool CUDADeviceSharesHostMemory(int device_id) {
+  return FalcataPlan::Get().unified_memory && GetCUDAHardware(device_id).shares_host_memory;
 }
 
 cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags) {
+  return AllocatePinnedHost(host_ptr, size_in_bytes, flags, FalcataPlan::Get().unified_memory);
+}
+
+cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags, bool unified_memory) {
 #if defined(__linux__)
-  if (size_in_bytes > 0 && (flags & cudaHostAllocWriteCombined) == 0 && CUDADeviceSharesHostMemory()) {
+  if (size_in_bytes > 0 && (flags & cudaHostAllocWriteCombined) == 0 && unified_memory &&
+      GetCUDAHardware().shares_host_memory) {
     // whole pages, so that no other allocation shares a registered page; 2 MiB alignment lets large blocks sit on
     // huge pages
     constexpr size_t kLargeAlignment = size_t(2) << 20;
@@ -110,9 +123,16 @@ cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned i
     void* block = nullptr;
     if (posix_memalign(&block, alignment, bytes) == 0) {
       if (cudaHostRegister(block, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
-        RegisteredBlocks& registered = RegisteredBlocks::Get();
-        std::lock_guard<std::mutex> lock(registered.mu);
-        registered.blocks.insert(block);
+        try {
+          RegisteredBlocks& registered = RegisteredBlocks::Get();
+          std::lock_guard<std::mutex> lock(registered.mu);
+          registered.blocks.insert(block);
+        } catch (const std::bad_alloc&) {  // callers may be noexcept and handle the status only
+          if (cudaHostUnregister(block) == cudaSuccess) {
+            free(block);
+          }
+          return cudaErrorMemoryAllocation;
+        }
         *host_ptr = block;
         return cudaSuccess;
       }
