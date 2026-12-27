@@ -4761,6 +4761,42 @@ int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterPGBMIntervals(const double* mean,
+                             const double* variance,
+                             int64_t nrow,
+                             double alpha,
+                             double* out_lower,
+                             double* out_upper) {
+  API_BEGIN();
+  if (nrow < 0) {
+    Log::Fatal("FLC_BoosterPGBMIntervals: nrow must be >= 0 (got %" PRId64 ").", nrow);
+  }
+  const double half_alpha = 0.5 * alpha;
+  if (!std::isfinite(alpha) || !(alpha > 0.0 && alpha < 1.0) || !(half_alpha > 0.0)) {
+    Log::Fatal("FLC_BoosterPGBMIntervals: alpha must be finite and strictly in (0, 1) with 0.5 * alpha > 0, got %g.",
+               alpha);
+  }
+  const double z = Falcata::DistNormalInvSF(half_alpha);
+  if (!std::isfinite(z)) {
+    Log::Fatal("FLC_BoosterPGBMIntervals: alpha=%g produces a non-finite normal quantile.", alpha);
+  }
+  if (nrow == 0) {
+    return 0;
+  }
+  if (mean == nullptr || variance == nullptr || out_lower == nullptr || out_upper == nullptr) {
+    Log::Fatal("FLC_BoosterPGBMIntervals: input and output buffers must be non-null when nrow > 0.");
+  }
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (nrow >= 512)
+  for (int64_t i = 0; i < nrow; ++i) {
+    const double m = mean[i];
+    const double v = (variance[i] < 0.0) ? 0.0 : variance[i];
+    const double half = z * std::sqrt(v);
+    out_lower[i] = m - half;
+    out_upper[i] = m + half;
+  }
+  API_END();
+}
+
 int FLC_BoosterPredictForMatCUDA(BoosterHandle handle,
                                   const void* data,
                                   int data_type,
@@ -4949,11 +4985,50 @@ int FLC_EnsembleAggregatePredictions(const double* raw_margins,
   API_BEGIN();
   Falcata::EnsembleAggregatePredictions(
       raw_margins, nrow, num_members, agg_mode, is_binary, raw_score,
-      weights, prior_deltas, sigmoids, is_device, device_id, cuda_stream, num_threads, out);
+      weights, prior_deltas, sigmoids, is_device, device_id, cuda_stream, num_threads, out, nullptr,
+      "FLC_EnsembleAggregatePredictions");
   API_END();
 }
 
-int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
+int FLC_EnsembleAggregatePredictionsEx(const double* raw_margins,
+                                       int64_t nrow,
+                                       int32_t num_members,
+                                       int agg_mode,
+                                       int is_binary,
+                                       int raw_score,
+                                       const double* weights,
+                                       const double* prior_deltas,
+                                       const double* sigmoids,
+                                       const double* member_scales,
+                                       int is_device,
+                                       int device_id,
+                                       void* cuda_stream,
+                                       int num_threads,
+                                       double* out) {
+  API_BEGIN();
+  Falcata::EnsembleAggregatePredictions(
+      raw_margins, nrow, num_members, agg_mode, is_binary, raw_score,
+      weights, prior_deltas, sigmoids, is_device, device_id, cuda_stream, num_threads, out, member_scales,
+      "FLC_EnsembleAggregatePredictionsEx");
+  API_END();
+}
+
+int FLC_EnsembleComputeRFSliceScales(const int32_t* member_num_trees,
+                                     const int32_t* member_is_rf,
+                                     int32_t num_members,
+                                     int32_t start_iteration,
+                                     int32_t num_iteration,
+                                     double* out_scales,
+                                     int* out_any_scaled) {
+  API_BEGIN();
+  Falcata::ComputeEnsembleRFSliceScales(
+      member_num_trees, member_is_rf, num_members, start_iteration, num_iteration, out_scales, out_any_scaled);
+  API_END();
+}
+
+namespace {
+int BoosterPredictEnsembleAggCUDAImpl(const char* api_name,
+                                      BoosterHandle handle,
                                       const void* data,
                                       int data_type,
                                       int64_t nrow,
@@ -4972,6 +5047,7 @@ int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
                                       const double* weights,
                                       const double* prior_deltas,
                                       const double* sigmoids,
+                                      const double* member_scales,
                                       int out_on_device,
                                       double* out_result,
                                       int64_t* out_len) {
@@ -4996,30 +5072,31 @@ int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
   (void)weights;
   (void)prior_deltas;
   (void)sigmoids;
+  (void)member_scales;
   (void)out_on_device;
   (void)out_result;
   (void)out_len;
-  Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA requires a CUDA build of Falcata");
+  Log::Fatal("%s requires a CUDA build of Falcata", api_name);
 #else
   if (handle == nullptr) {
-    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: booster handle is null");
+    Log::Fatal("%s: booster handle is null", api_name);
   }
   if (nrow < 0 || ncol < 0) {
-    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
+    Log::Fatal("%s: negative shape (%" PRId64 " rows, %d columns)", api_name, nrow, ncol);
   }
   if (data_on_device != 0 && data_on_device != 1) {
-    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: data_on_device (%d) must be 0 or 1", data_on_device);
+    Log::Fatal("%s: data_on_device (%d) must be 0 or 1", api_name, data_on_device);
   }
   if (out_on_device != 0 && out_on_device != 1) {
-    Log::Fatal("FLC_BoosterPredictEnsembleAggCUDA: out_on_device (%d) must be 0 or 1", out_on_device);
+    Log::Fatal("%s: out_on_device (%d) must be 0 or 1", api_name, out_on_device);
   }
   using Falcata::gpuAssert;
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   const int32_t num_members = ref_booster->GetBoosting()->NumberOfClasses();
   Falcata::ensemble_agg_detail::ValidateEnsembleAggArgs(
-      "FLC_BoosterPredictEnsembleAggCUDA",
+      api_name,
       reinterpret_cast<const double*>(nrow > 0 ? static_cast<uintptr_t>(1) : uintptr_t{0}),
-      nrow, num_members, agg_mode, is_binary, raw_score, weights, prior_deltas, sigmoids, out_result);
+      nrow, num_members, agg_mode, is_binary, raw_score, weights, prior_deltas, sigmoids, out_result, member_scales);
   const int64_t expected_out_len =
       (agg_mode == Falcata::kEnsembleAggMembers) ? (nrow * static_cast<int64_t>(num_members)) : nrow;
   if (out_len != nullptr) {
@@ -5104,19 +5181,79 @@ int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
   if (out_on_device != 0) {
     Falcata::EnsembleAggregatePredictionsCUDA(
         d_raw.ptr, nrow, num_members, agg_mode, is_binary, raw_score,
-        weights, prior_deltas, sigmoids, device_id, agg_stream, out_result);
+        weights, prior_deltas, sigmoids, device_id, agg_stream, out_result, member_scales, api_name);
   } else {
     DevAlloc d_out;
     const size_t out_bytes = static_cast<size_t>(expected_out_len) * sizeof(double);
     CUDASUCCESS_OR_FATAL(cudaMalloc(reinterpret_cast<void**>(&d_out.ptr), out_bytes));
     Falcata::EnsembleAggregatePredictionsCUDA(
         d_raw.ptr, nrow, num_members, agg_mode, is_binary, raw_score,
-        weights, prior_deltas, sigmoids, device_id, agg_stream, d_out.ptr);
+        weights, prior_deltas, sigmoids, device_id, agg_stream, d_out.ptr, member_scales, api_name);
     CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(out_result, d_out.ptr, out_bytes, cudaMemcpyDeviceToHost, agg_stream));
     CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(agg_stream));
   }
 #endif  // USE_CUDA
   API_END();
+}
+}  // namespace
+
+int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
+                                      const void* data,
+                                      int data_type,
+                                      int64_t nrow,
+                                      int32_t ncol,
+                                      int64_t row_stride,
+                                      int64_t col_stride,
+                                      int data_on_device,
+                                      void* stream,
+                                      int start_iteration,
+                                      int num_iteration,
+                                      const char* parameter,
+                                      int deterministic,
+                                      int agg_mode,
+                                      int is_binary,
+                                      int raw_score,
+                                      const double* weights,
+                                      const double* prior_deltas,
+                                      const double* sigmoids,
+                                      int out_on_device,
+                                      double* out_result,
+                                      int64_t* out_len) {
+  return BoosterPredictEnsembleAggCUDAImpl(
+      "FLC_BoosterPredictEnsembleAggCUDA",
+      handle, data, data_type, nrow, ncol, row_stride, col_stride, data_on_device, stream,
+      start_iteration, num_iteration, parameter, deterministic, agg_mode, is_binary, raw_score,
+      weights, prior_deltas, sigmoids, nullptr, out_on_device, out_result, out_len);
+}
+
+int FLC_BoosterPredictEnsembleAggCUDAEx(BoosterHandle handle,
+                                        const void* data,
+                                        int data_type,
+                                        int64_t nrow,
+                                        int32_t ncol,
+                                        int64_t row_stride,
+                                        int64_t col_stride,
+                                        int data_on_device,
+                                        void* stream,
+                                        int start_iteration,
+                                        int num_iteration,
+                                        const char* parameter,
+                                        int deterministic,
+                                        int agg_mode,
+                                        int is_binary,
+                                        int raw_score,
+                                        const double* weights,
+                                        const double* prior_deltas,
+                                        const double* sigmoids,
+                                        const double* member_scales,
+                                        int out_on_device,
+                                        double* out_result,
+                                        int64_t* out_len) {
+  return BoosterPredictEnsembleAggCUDAImpl(
+      "FLC_BoosterPredictEnsembleAggCUDAEx",
+      handle, data, data_type, nrow, ncol, row_stride, col_stride, data_on_device, stream,
+      start_iteration, num_iteration, parameter, deterministic, agg_mode, is_binary, raw_score,
+      weights, prior_deltas, sigmoids, member_scales, out_on_device, out_result, out_len);
 }
 
 int FLC_HasCUDAPredictor(int* out) {
@@ -5189,6 +5326,41 @@ int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
       nrow, ncol, in_itemsize, predict_type, start_iteration, num_iteration,
       gpu_device_id, resolved_threads, gpu_loaded_override, cost_overrides,
       out_use_cuda, out_diagnostics);
+  API_END();
+}
+
+int FLC_EvaluateAutoCudaCost(int64_t nrow,
+                             int32_t ncol,
+                             int in_itemsize,
+                             int64_t out_bytes_per_row,
+                             double splits_per_row,
+                             double free_device_bytes,
+                             int32_t num_trees,
+                             int packed,
+                             int loaded,
+                             int threads,
+                             const double* cost_overrides,
+                             int* out_use_cuda,
+                             double* out_diagnostics) {
+  API_BEGIN();
+  if (out_use_cuda == nullptr) {
+    Log::Fatal("FLC_EvaluateAutoCudaCost: out_use_cuda is null");
+  }
+  if (nrow < 0 || ncol < 0 || in_itemsize < 0 || out_bytes_per_row < 0 || num_trees < 0) {
+    Log::Fatal("FLC_EvaluateAutoCudaCost: shape and size inputs must be non-negative");
+  }
+  const Falcata::AutoCudaCostParams params = Falcata::AutoCudaCostParams::FromArrayOrDefault(cost_overrides);
+  const Falcata::AutoCudaEstimate est = Falcata::EvaluateAutoCudaCost(
+      nrow, ncol, in_itemsize, out_bytes_per_row, splits_per_row, free_device_bytes,
+      num_trees, packed != 0, loaded != 0, std::max(1, threads), params);
+  *out_use_cuda = est.use_cuda ? 1 : 0;
+  if (out_diagnostics != nullptr) {
+    out_diagnostics[0] = est.cpu_s;
+    out_diagnostics[1] = est.cuda_s;
+    out_diagnostics[2] = est.buffer_bytes;
+    out_diagnostics[3] = est.free_device_bytes;
+    out_diagnostics[4] = est.fits ? 1.0 : 0.0;
+  }
   API_END();
 }
 

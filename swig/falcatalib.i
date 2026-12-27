@@ -37,10 +37,14 @@
 %ignore FLC_CatCTRPoolToString;
 %ignore FLC_CatCTRPoolFromString;
 %ignore FLC_EnsembleAggregatePredictions;
+%ignore FLC_EnsembleAggregatePredictionsEx;
+%ignore FLC_EnsembleComputeRFSliceScales;
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
+%ignore FLC_BoosterPredictEnsembleAggCUDAEx;
 %ignore FLC_ComposeRowMult;
 %ignore FLC_RecalibratePrior;
 %ignore FLC_BoosterChoosePredictDevice;
+%ignore FLC_EvaluateAutoCudaCost;
 %ignore FLC_BoosterPredictForMatAuto;
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
@@ -108,6 +112,7 @@
 %ignore FLC_ConformalClassificationMetrics;
 %ignore FLC_BoosterPredictPGBMForMat;
 %ignore FLC_BoosterCalibratePGBM;
+%ignore FLC_BoosterPGBMIntervals;
 %ignore FLC_BoosterDistributionalIntervals;
 %ignore FLC_IBUGCreate;
 %ignore FLC_IBUGFree;

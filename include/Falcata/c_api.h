@@ -3171,6 +3171,57 @@ FALCATA_C_EXPORT int FLC_EnsembleAggregatePredictions(const double* raw_margins,
                                                       double* out);
 
 /*!
+ * \brief Extended ``FLC_EnsembleAggregatePredictions`` adding optional per-member margin scaling.
+ *
+ * When ``member_scales`` is non-NULL (length ``num_members`` host array of finite doubles),
+ * each member's raw margin is scaled before shifting: ``row[k] * member_scales[k] + prior_deltas[k]``.
+ * NULL uses ``1.0`` for every member (identical to ``FLC_EnsembleAggregatePredictions``).
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleAggregatePredictionsEx(const double* raw_margins,
+                                                        int64_t nrow,
+                                                        int32_t num_members,
+                                                        int agg_mode,
+                                                        int is_binary,
+                                                        int raw_score,
+                                                        const double* weights,
+                                                        const double* prior_deltas,
+                                                        const double* sigmoids,
+                                                        const double* member_scales,
+                                                        int is_device,
+                                                        int device_id,
+                                                        void* cuda_stream,
+                                                        int num_threads,
+                                                        double* out);
+
+/*!
+ * \brief Compute per-member RF margin rescale factors for a requested iteration slice.
+ *
+ * When a strided ensemble contains RF (``average_output``) members whose tree weights were
+ * pre-scaled by ``1 / member_num_trees[k]``, predicting a subset of iterations
+ * ``[start_iteration, start_iteration + num_iteration)`` requires multiplying each RF member's
+ * summed raw margin by ``member_num_trees[k] / used_trees[k]``. Non-RF members and unclipped
+ * slices receive scale ``1.0``.
+ *
+ * \param member_num_trees Length-``num_members`` array of effective tree counts (>= 0)
+ * \param member_is_rf Length-``num_members`` flags (non-zero if member ``k`` is RF / average_output)
+ * \param num_members Number of members ``K`` (> 0)
+ * \param start_iteration First iteration to include (values < 0 are clamped to 0)
+ * \param num_iteration Number of iterations to include (<= 0 means through the end)
+ * \param[out] out_scales Pre-allocated length-``num_members`` array of double scale factors
+ * \param[out] out_any_scaled Optional flag set to 1 if any member scale differs from 1.0, else 0
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleComputeRFSliceScales(const int32_t* member_num_trees,
+                                                      const int32_t* member_is_rf,
+                                                      int32_t num_members,
+                                                      int32_t start_iteration,
+                                                      int32_t num_iteration,
+                                                      double* out_scales,
+                                                      int* out_any_scaled);
+
+/*!
  * \brief Predict with a strided ensemble Booster on CUDA and fuse aggregation on device.
  *
  * Runs ``PredictCUDA`` for the strided ``K``-class booster into an on-device ``(nrow, K)``
@@ -3202,6 +3253,38 @@ FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggCUDA(BoosterHandle handle,
                                                        int out_on_device,
                                                        double* out_result,
                                                        int64_t* out_len);
+
+/*!
+ * \brief Extended ``FLC_BoosterPredictEnsembleAggCUDA`` adding optional per-member margin scaling.
+ *
+ * When ``member_scales`` is non-NULL (length ``num_members`` host array of finite doubles),
+ * each member's raw margin is scaled on device before adding ``prior_deltas``.
+ *
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictEnsembleAggCUDAEx(BoosterHandle handle,
+                                                         const void* data,
+                                                         int data_type,
+                                                         int64_t nrow,
+                                                         int32_t ncol,
+                                                         int64_t row_stride,
+                                                         int64_t col_stride,
+                                                         int data_on_device,
+                                                         void* stream,
+                                                         int start_iteration,
+                                                         int num_iteration,
+                                                         const char* parameter,
+                                                         int deterministic,
+                                                         int agg_mode,
+                                                         int is_binary,
+                                                         int raw_score,
+                                                         const double* weights,
+                                                         const double* prior_deltas,
+                                                         const double* sigmoids,
+                                                         const double* member_scales,
+                                                         int out_on_device,
+                                                         double* out_result,
+                                                         int64_t* out_len);
 
 /*!
  * \brief Summarise binary labels for imbalance-aware ensembling.
@@ -4006,6 +4089,38 @@ FALCATA_C_EXPORT int FLC_BoosterChoosePredictDevice(BoosterHandle handle,
                                                     double* out_diagnostics);
 
 /*!
+ * \brief Evaluate the native auto-CUDA prediction cost model directly from explicit inputs.
+ *
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param in_itemsize Input element size in bytes (e.g. 4 for float32, 8 for float64)
+ * \param out_bytes_per_row Output buffer size per row in bytes
+ * \param splits_per_row Expected split evaluations per row across the predicted trees
+ * \param free_device_bytes Free CUDA device memory in bytes (< 0 when unavailable)
+ * \param num_trees Total number of trees in the model (used when ``packed == 0``)
+ * \param packed 1 if the model is already packed on device, else 0
+ * \param loaded 1 if CUDA predictor kernels are already loaded, else 0
+ * \param threads Effective CPU thread count (>= 1)
+ * \param cost_overrides Optional 10-double override array matching ``FLC_BoosterChoosePredictDevice`` (NULL for defaults)
+ * \param[out] out_use_cuda Receives 1 if CUDA is chosen, else 0
+ * \param[out] out_diagnostics Optional 5-double array receiving ``[cpu_s, cuda_s, buffer_bytes, free_device_bytes, fits]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EvaluateAutoCudaCost(int64_t nrow,
+                                              int32_t ncol,
+                                              int in_itemsize,
+                                              int64_t out_bytes_per_row,
+                                              double splits_per_row,
+                                              double free_device_bytes,
+                                              int32_t num_trees,
+                                              int packed,
+                                              int loaded,
+                                              int threads,
+                                              const double* cost_overrides,
+                                              int* out_use_cuda,
+                                              double* out_diagnostics);
+
+/*!
  * \brief Predict a dense host matrix with native C-ABI device routing (auto, CPU, or CUDA) in one call.
  *
  * \param handle Handle of booster
@@ -4276,6 +4391,29 @@ FALCATA_C_EXPORT int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
                                                         double* out_point,
                                                         double* out_lower,
                                                         double* out_upper);
+
+/*!
+ * \brief Compute symmetric Gaussian ``(1 - alpha)`` predictive intervals from PGBM mean and variance.
+ *
+ * Uses the native high-accuracy normal inverse survival function (``DistNormalInvSF``) in C++
+ * to compute ``lower[i] = mean[i] - z * sqrt(max(variance[i], 0))`` and
+ * ``upper[i] = mean[i] + z * sqrt(max(variance[i], 0))`` with ``z = Phi^{-1}(1 - alpha / 2)``.
+ * Negative variances are clamped to ``0.0`` while ``NaN`` variances propagate as ``NaN`` intervals.
+ *
+ * \param mean Length-``nrow`` array of predicted PGBM means
+ * \param variance Length-``nrow`` array of predicted PGBM variances (negative values clamped to 0; NaN propagates)
+ * \param nrow Number of rows (>= 0)
+ * \param alpha Miscoverage level strictly in ``(0, 1)`` with ``0.5 * alpha > 0`` (e.g. 0.1 for 90% central intervals)
+ * \param[out] out_lower Caller-allocated buffer of length ``nrow`` receiving lower bounds
+ * \param[out] out_upper Caller-allocated buffer of length ``nrow`` receiving upper bounds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPGBMIntervals(const double* mean,
+                                              const double* variance,
+                                              int64_t nrow,
+                                              double alpha,
+                                              double* out_lower,
+                                              double* out_upper);
 
 /*!
  * \brief Make prediction for a new dataset. This method re-uses the internal predictor structure

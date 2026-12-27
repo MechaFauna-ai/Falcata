@@ -5039,36 +5039,34 @@ def _auto_cuda_estimate(
     loaded: bool,
     threads: int,
 ) -> Dict[str, Any]:
-    """Estimate both predictors' seconds for one host-array prediction and choose for ``predict(device=None)``.
-
-    ``splits_per_row`` is the split nodes one row passes over the predicted trees (FLC_BoosterCUDAPredictCostInputs).
-    The CPU predictor reads each row's values and walks its trees, on ``threads`` threads. The CUDA predictor pays,
-    once per process, the load of its kernels; once per model, the packing; per call, a fixed cost, the copies of the
-    rows in and the result out (pageable host memory), and the walks on the device; ``num_trees`` (the whole model's)
-    sizes the packing. The GPU is chosen when its time times the margin is below the CPU's and its buffers (rows and
-    result, one chunk) fit in ``max_buffer_bytes`` and in ``max_free_fraction`` of the free device memory.
-    """
-    c = _AUTO_CUDA_COST
-    splits = float(nrow) * splits_per_row
-    # the CPU predictor parallelizes over rows
-    cpu_s = (splits * c["cpu_s_per_split"] + float(nrow) * ncol * c["cpu_s_per_value"]) / max(1, min(threads, nrow))
-    buffer_bytes = float(nrow) * (ncol * in_itemsize + out_bytes_per_row)
-    gpu_s = (
-        (0.0 if loaded else c["gpu_load_s"])
-        + (0.0 if packed else num_trees * c["gpu_pack_s_per_tree"])
-        + c["gpu_call_s"]
-        + buffer_bytes / c["gpu_copy_bytes_per_s"]
-        + splits / c["gpu_splits_per_s"]
+    """Evaluate the native C++ auto-CUDA prediction cost model (``FLC_EvaluateAutoCudaCost``)."""
+    cost_arr = (ctypes.c_double * 10)(*(float(_AUTO_CUDA_COST[k]) for k in _AUTO_CUDA_COST_KEYS))
+    use_cuda = ctypes.c_int(0)
+    diag = (ctypes.c_double * 5)()
+    _safe_call(
+        _LIB.FLC_EvaluateAutoCudaCost(
+            ctypes.c_int64(nrow),
+            ctypes.c_int32(ncol),
+            ctypes.c_int(in_itemsize),
+            ctypes.c_int64(out_bytes_per_row),
+            ctypes.c_double(splits_per_row),
+            ctypes.c_double(free_device_bytes),
+            ctypes.c_int32(num_trees),
+            ctypes.c_int(1 if packed else 0),
+            ctypes.c_int(1 if loaded else 0),
+            ctypes.c_int(threads),
+            cost_arr,
+            ctypes.byref(use_cuda),
+            diag,
+        )
     )
-    fits = buffer_bytes <= c["max_buffer_bytes"] and buffer_bytes <= c["max_free_fraction"] * free_device_bytes
-    faster = gpu_s * c["margin"] < cpu_s
     return {
-        "device": "cuda" if (fits and faster) else "cpu",
-        "cpu_s": cpu_s,
-        "cuda_s": gpu_s,
-        "buffer_bytes": buffer_bytes,
-        "free_device_bytes": free_device_bytes,
-        "fits": fits,
+        "device": "cuda" if use_cuda.value != 0 else "cpu",
+        "cpu_s": float(diag[0]),
+        "cuda_s": float(diag[1]),
+        "buffer_bytes": float(diag[2]),
+        "free_device_bytes": float(diag[3]),
+        "fits": bool(diag[4] != 0.0),
     }
 
 
@@ -8718,52 +8716,6 @@ class Booster:
             return out_preds.reshape((nrow, num_out, 2))
         return out_preds.reshape((nrow, width))
 
-    @staticmethod
-    def _pgbm_norm_ppf(p: float) -> float:
-        """Inverse standard normal CDF (Acklam's rational approximation, |err| < 1.15e-9)."""
-        if not (0.0 < p < 1.0):
-            raise ValueError(f"Probability p must be strictly in (0, 1), got {p}")
-        a1 = -3.969683028665376e01
-        a2 = 2.209460984245205e02
-        a3 = -2.759285104469687e02
-        a4 = 1.383577518672690e02
-        a5 = -3.066479806614716e01
-        a6 = 2.506628277459239e00
-        b1 = -5.447609879822406e01
-        b2 = 1.615858368580409e02
-        b3 = -1.556989798598866e02
-        b4 = 6.680131188771972e01
-        b5 = -1.328068155288572e01
-        c1 = -7.784894002430293e-03
-        c2 = -3.223964580411365e-01
-        c3 = -2.400758277161838e00
-        c4 = -2.549732539343734e00
-        c5 = 4.374664141464968e00
-        c6 = 2.938163982698783e00
-        d1 = 7.784695709041462e-03
-        d2 = 3.224671290700398e-01
-        d3 = 2.445134137142996e00
-        d4 = 3.754408661907416e00
-        p_low = 0.02425
-        p_high = 1.0 - p_low
-        if p < p_low:
-            q = math.sqrt(-2.0 * math.log(p))
-            return (((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / (
-                (((d1 * q + d2) * q + d3) * q + d4) * q + 1.0
-            )
-        if p <= p_high:
-            q = p - 0.5
-            r = q * q
-            return (
-                (((((a1 * r + a2) * r + a3) * r + a4) * r + a5) * r + a6)
-                * q
-                / (((((b1 * r + b2) * r + b3) * r + b4) * r + b5) * r + 1.0)
-            )
-        q = math.sqrt(-2.0 * math.log(1.0 - p))
-        return -(((((c1 * q + c2) * q + c3) * q + c4) * q + c5) * q + c6) / (
-            (((d1 * q + d2) * q + d3) * q + d4) * q + 1.0
-        )
-
     def _prepare_pgbm_matrix(
         self,
         data: _FALCATA_PredictDataType,
@@ -8976,9 +8928,22 @@ class Booster:
             device=device,
             **kwargs,
         )
-        z = self._pgbm_norm_ppf(1.0 - 0.5 * alpha_f)
-        half = z * np.sqrt(np.maximum(var, 0.0))
-        return mean, mean - half, mean + half
+        mean_c = np.ascontiguousarray(mean, dtype=np.float64)
+        var_c = np.ascontiguousarray(var, dtype=np.float64)
+        nrow = int(mean_c.shape[0])
+        lower = np.empty(nrow, dtype=np.float64)
+        upper = np.empty(nrow, dtype=np.float64)
+        _safe_call(
+            _LIB.FLC_BoosterPGBMIntervals(
+                mean_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                var_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                ctypes.c_int64(nrow),
+                ctypes.c_double(alpha_f),
+                lower.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+                upper.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
+            )
+        )
+        return mean, lower, upper
 
     def calibrate_pgbm(
         self,
