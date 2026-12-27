@@ -40,7 +40,9 @@ def main():
     model = flc.train(params, data, num_boost_round=16)
     cpu = model.predict(x, device="cpu")
     gpu = model.predict(x, device="cuda")
-    if not np.isfinite(cpu).all() or np.mean((cpu - y) ** 2) >= np.var(y):
+    if not model.cuda_predict_stats or model.cuda_predict_stats["num_chunks"] < 1:
+        raise RuntimeError("CUDA prediction did not run")
+    if not np.isfinite(cpu).all() or np.mean((cpu - y) ** 2) >= 0.5 * np.var(y):
         raise RuntimeError("Invalid regression predictions")
     np.testing.assert_allclose(gpu, cpu, rtol=1e-5, atol=1e-6)
     print("CUDA wheel smoke test passed", flc.__file__)  # noqa: T201
