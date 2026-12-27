@@ -30,6 +30,15 @@ namespace Falcata {
 
 namespace {
 
+constexpr bool RegisterHistogramEligible(bool enabled, bool has_features, uint32_t max_bins) {
+  return enabled && has_features && max_bins <= 8;
+}
+
+static_assert(RegisterHistogramEligible(true, true, 8));
+static_assert(!RegisterHistogramEligible(true, true, 9));
+static_assert(!RegisterHistogramEligible(false, true, 8));
+static_assert(!RegisterHistogramEligible(true, false, 0));
+
 // FALCATA_CONSTRUCT_COMPACT_QUANT: enable the compact column view for quantized
 // training (default ON). The compact view materializes ONLY the tree's sampled
 // columns into a row-major-in-partition bin matrix and feeds the SAME discretized
@@ -192,7 +201,7 @@ void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, co
       max_num_bin = num_bin;
     }
   }
-  construct_reg_bins_ = reg_hist_enabled && max_num_bin <= 8 && !feature_num_bins_.empty();
+  construct_reg_bins_ = RegisterHistogramEligible(reg_hist_enabled, !feature_num_bins_.empty(), max_num_bin);
   if (construct_reg_bins_) {
     int device = 0;
     int integrated = 0;
