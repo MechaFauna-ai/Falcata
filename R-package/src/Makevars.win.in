@@ -25,6 +25,7 @@ OBJECTS = \
     boosting/boosting.o \
     boosting/ensemble_imbalance.o \
     boosting/ensemble_l2_stacker.o \
+    boosting/ensemble_orchestrator.o \
     boosting/feature_neutral.o \
     boosting/gbdt.o \
     boosting/gbdt_model_binary.o \
@@ -87,6 +88,7 @@ OBJECTS = \
     c_api_compressor.o \
     c_api_dataset.o \
     c_api_ensemble.o \
+    c_api_ensemble_orchestrator.o \
     c_api_ensemble_select.o \
     c_api_oblique.o \
     c_api_predict.o \

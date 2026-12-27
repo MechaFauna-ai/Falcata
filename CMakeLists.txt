@@ -1054,6 +1054,8 @@ set(
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/c_api_ensemble.cpp
+    src/boosting/ensemble_orchestrator.cpp
+    src/c_api_ensemble_orchestrator.cpp
     src/c_api_ensemble_select.cpp
     src/c_api_compressor.cpp
     src/compressor/auto_compressor.cpp
@@ -1418,6 +1420,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
+      tests/cpp_tests/test_ensemble_orchestrator.cpp
       tests/cpp_tests/test_cat_ctr_pool.cpp
       tests/cpp_tests/test_cuda_feature_pool_transform.cpp
       tests/cpp_tests/test_vector_df_and_ensemble_cpu.cpp
