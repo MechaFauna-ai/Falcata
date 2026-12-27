@@ -1917,10 +1917,10 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     }
   };
 
-  // Helper to query effective free VRAM (respecting FALCATA_DEBUG=vramfree=N test cap).
+  // Helper to query effective free VRAM (respecting UMA MemAvailable and FALCATA_DEBUG=vramfree=N test cap).
   auto get_free_vram = [&]() {
     size_t free_b = 0, total_b = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_b, &total_b));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_b, &total_b));
     const int64_t cap_mib = FalcataDebug().vramfree_mib;
     if (cap_mib >= 0) {
       free_b = std::min(free_b, static_cast<size_t>(cap_mib) << 20);
@@ -2841,12 +2841,12 @@ void CUDAHistogramConstructor::ChooseViewRegime(const size_t reserve_bytes, cons
     return;
   }
   const bool initial = colmajor_bin_.Size() == 0 && full_view_.Size() == 0;
-  // Does the compact regime fit? Deterministic: its sizes against what cudaMemGetInfo reports free now, plus what
-  // the views hold now (a regime change frees them first), plus the reserve the tree learner computed for
-  // everything it can still allocate. FALCATA_DEBUG=vramfree=N caps the free figure, for tests.
+  // Does the compact regime fit? Compare its sizes against QueryAvailableGPUMemory (cudaMemGetInfo on discrete
+  // GPUs, capped by Linux MemAvailable - 1 GiB on integrated UMA hosts), plus what the views hold now (a regime
+  // change frees them first), plus the reserve the tree learner computed. FALCATA_DEBUG=vramfree=N caps it for tests.
   const CompactRegimeBytes need = CompactRegimeNeed(one_byte_split_view);
   size_t free_b = 0, total_b = 0;
-  CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_b, &total_b));
+  CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_b, &total_b));
   const int64_t cap_mib = FalcataDebug().vramfree_mib;
   if (cap_mib >= 0) {
     free_b = std::min(free_b, static_cast<size_t>(cap_mib) << 20);
@@ -3132,7 +3132,7 @@ bool CUDAHistogramConstructor::InitColMajorFill(const size_t reserve_bytes) {
   const size_t cap = cap_mib >= 0 ? static_cast<size_t>(cap_mib) << 20 : std::numeric_limits<size_t>::max();
   auto free_bytes = [](size_t limit) {
     size_t free_b = 0, total_b = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_b, &total_b));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_b, &total_b));
     return std::min(free_b, limit);
   };
   constexpr size_t kMiB = 1ULL << 20;

@@ -9,7 +9,10 @@
 #include <cassert>
 #include <cerrno>
 #include <cstdlib>
+#include <fstream>
+#include <limits>
 #include <random>
+#include <sstream>
 
 namespace {
 void* registered = nullptr;
@@ -21,7 +24,6 @@ int clears = 0;
 int fallbacks = 0;
 int releases = 0;
 int unregistered = 0;
-
 int hugepage_madvise_calls = 0;
 void* last_madvise_addr = nullptr;
 size_t last_madvise_len = 0;
@@ -30,6 +32,10 @@ int madvise_seq = 0;
 int register_seq = 0;
 int seq_counter = 0;
 bool fail_hugepage_madvise = false;
+
+size_t stub_cuda_free = size_t(100) << 30;
+size_t stub_cuda_total = size_t(120) << 30;
+bool fail_mem_info = false;
 }  // namespace
 
 Falcata::FalcataPlan& Falcata::FalcataPlan::Mutable() {
@@ -98,6 +104,14 @@ cudaError_t cudaHostUnregister(void* ptr) {
   assert(static_cast<unsigned char*>(ptr)[requested - 1] == 42);
   registered = nullptr;
   ++unregistered;
+  return cudaSuccess;
+}
+cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
+  if (fail_mem_info) {
+    return cudaErrorInvalidDevice;
+  }
+  if (free_b) *free_b = stub_cuda_free;
+  if (total_b) *total_b = stub_cuda_total;
   return cudaSuccess;
 }
 }
@@ -214,4 +228,79 @@ int main() {
   }
   assert(clears == 66 && unregistered == 69);
   assert(releases == fallbacks);
+
+  // Verify ParseProcMemAvailableBytes deterministically across valid, malformed, and overflow inputs.
+  {
+    auto parse = [](const char* text, size_t* out) {
+      std::istringstream iss(text);
+      return Falcata::ParseProcMemAvailableBytes(iss, out);
+    };
+    size_t bytes = 999;
+    assert(parse("MemTotal:       128766528 kB\nMemFree:        1000 kB\nMemAvailable:   4096 kB\n", &bytes));
+    assert(bytes == size_t(4096) * 1024);
+    assert(!parse("MemTotal: 128 kB\n", &bytes));                  // missing MemAvailable
+    assert(!parse("MemAvailable:\n", &bytes));                     // missing number
+    assert(!parse("MemAvailable: -1 kB\n", &bytes));               // negative
+    assert(!parse("MemAvailable: 123 MB\n", &bytes));              // wrong unit
+    assert(!parse("MemAvailable: 123 kB extra\n", &bytes));        // trailing garbage
+    assert(!parse("MemAvailable: 12a3 kB\n", &bytes));             // non-digit
+    assert(!parse("MemAvailable:\n1024 kB\n", &bytes));            // split across newline
+    assert(parse("MemAvailable: 999999999999999999999999999 kB\n", &bytes));  // saturates on overflow
+    assert(bytes == std::numeric_limits<size_t>::max());
+  }
+
+  // Verify ClampUmaAvailableBytes around the 1 GiB OS headroom boundary.
+  {
+    constexpr size_t kGiB = size_t(1) << 30;
+    assert(Falcata::ClampUmaAvailableBytes(10 * kGiB, 0) == 0);
+    assert(Falcata::ClampUmaAvailableBytes(10 * kGiB, kGiB - 1) == 0);
+    assert(Falcata::ClampUmaAvailableBytes(10 * kGiB, kGiB) == 0);
+    assert(Falcata::ClampUmaAvailableBytes(10 * kGiB, kGiB + 4096) == 4096);
+    assert(Falcata::ClampUmaAvailableBytes(10 * kGiB, 5 * kGiB) == 4 * kGiB);
+    assert(Falcata::ClampUmaAvailableBytes(2 * kGiB, 5 * kGiB) == 2 * kGiB);
+  }
+
+  // Verify QueryAvailableGPUMemory:
+  // 1) Failure propagation without mutating outputs.
+  {
+    fail_mem_info = true;
+    size_t f = 123, t = 456, raw = 789;
+    const cudaError_t rc = Falcata::QueryAvailableGPUMemory(&f, &t, &raw);
+    assert(rc == cudaErrorInvalidDevice);
+    assert(f == 123 && t == 456 && raw == 789);
+    fail_mem_info = false;
+  }
+  // 2) Discrete GPU (integrated == 0): returns raw cudaMemGetInfo unchanged even when > host RAM.
+  {
+    missing = static_cast<int>(cudaDevAttrIntegrated);
+    stub_cuda_free = size_t(1) << 50;
+    stub_cuda_total = size_t(2) << 50;
+    size_t f = 0, t = 0, raw = 0;
+    const cudaError_t rc = Falcata::QueryAvailableGPUMemory(&f, &t, &raw);
+    assert(rc == cudaSuccess);
+    assert(f == stub_cuda_free && t == stub_cuda_total && raw == stub_cuda_free);
+  }
+  // 3) Integrated/UMA GPU (even with unified_memory=false): clamps huge cuda_free on Linux and preserves raw_cuda_free.
+  {
+    missing = -1;
+    Falcata::FalcataPlan::Mutable().unified_memory = false;
+    stub_cuda_free = size_t(1) << 50;
+    stub_cuda_total = size_t(2) << 50;
+    size_t f = 0, t = 0, raw = 0;
+    const cudaError_t rc = Falcata::QueryAvailableGPUMemory(&f, &t, &raw);
+    assert(rc == cudaSuccess);
+    assert(t == stub_cuda_total && raw == stub_cuda_free);
+#if defined(__linux__)
+    std::ifstream probe("/proc/meminfo");
+    size_t host_avail = 0;
+    if (probe.is_open() && Falcata::ParseProcMemAvailableBytes(probe, &host_avail)) {
+      assert(f == Falcata::ClampUmaAvailableBytes(stub_cuda_free, host_avail));
+    } else {
+      assert(f == stub_cuda_free);
+    }
+#else
+    assert(f == stub_cuda_free);
+#endif
+    Falcata::FalcataPlan::Mutable().unified_memory = true;
+  }
 }

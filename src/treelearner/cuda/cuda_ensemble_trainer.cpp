@@ -605,10 +605,10 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
   }
   if (num_dart_members > 0) {
-    size_t free_vram_now = 0, total_vram_now = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_vram_now, &total_vram_now));
-    LogMemorySnapshot("dart", free_vram_now);
-    const size_t dart_pool_cap = std::min<size_t>(512ULL << 20, free_vram_now / 8);
+    size_t avail_vram_now = 0, raw_vram_now = 0, total_vram_now = 0;
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail_vram_now, &total_vram_now, &raw_vram_now));
+    LogMemorySnapshot("dart", raw_vram_now);
+    const size_t dart_pool_cap = std::min<size_t>(512ULL << 20, avail_vram_now / 8);
     const size_t dart_budget = std::min<size_t>(256ULL << 20, dart_pool_cap / num_dart_members);
     for (auto& m : members_) {
       if (m->is_dart) {
@@ -1721,7 +1721,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   int slot_cap = capped;
   if (first_normal_member < 0 && max_giant_leaves_init > 256 && slot_cap > 1) {
     size_t f_init = 0, t_init = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_init, &t_init));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&f_init, &t_init));
     const size_t res_init = Reserve(t_init);
     const size_t avail_init = (f_init > res_init) ? (f_init - res_init) : 0ULL;
     const int giant_pool_cap =
@@ -1733,8 +1733,8 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   // Numerical wide-bin tables (e.g. auto_max_bin=511) use SMEM and scale freely up to real VRAM.
   constexpr size_t kWideSoftSlotBudget = 2560ULL << 20;
   while (static_cast<int>(slots_.size()) < slot_cap && !memory_bound_) {
-    size_t free_before = 0, total = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
+    size_t avail_before = 0, free_before = 0, total = 0;
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail_before, &total, &free_before));
     LogMemorySnapshot("slot_before", free_before);
     const size_t high_card_giant_headroom =
         (first_normal_member >= 0)
@@ -1753,7 +1753,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     }
     const size_t gh_elems = (obj_kind_ == ObjKind::kMulticlass) ? 0ULL : static_cast<size_t>(num_data_);
     const size_t extra_gh = gh_elems * 2 * sizeof(score_t) + ndcg_query_buf_bytes + fallback_valid_scores_bytes;
-    if (free_before < reserve + pending + init_est + tree_bytes + extra_gh) {
+    if (avail_before < reserve + pending + init_est + tree_bytes + extra_gh) {
       memory_bound_ = true;
       break;
     }
@@ -1879,7 +1879,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
     const int max_desired = std::min<int>(static_cast<int>(members_.size()), final_s);
     const size_t per_buf_bytes = mc_gh_elems * 2 * sizeof(score_t);
     size_t f_mc = 0, t_mc = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_mc, &t_mc));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&f_mc, &t_mc));
     const size_t grad_budget = std::min<size_t>(
         t_mc / 8, f_mc > Reserve(t_mc) ? (f_mc - Reserve(t_mc)) / 2 : size_t{0});
     const int target_bufs = std::max(
@@ -2959,7 +2959,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   size_t train_avail_vram = 0;
   if (total_giant_members > 0 && S > 1 && any_normal_member_train) {
     size_t f_tr = 0, t_tr = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_tr, &t_tr));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&f_tr, &t_tr));
     const size_t res_tr = Reserve(t_tr);
     train_avail_vram = (f_tr > res_tr) ? (f_tr - res_tr) : 0ULL;
   }

@@ -16,9 +16,14 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
+#include <istream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <new>
+#include <sstream>
+#include <string>
 #include <unordered_map>
 
 namespace Falcata {
@@ -177,6 +182,83 @@ cudaError_t FreePinnedHost(void* host_ptr) {
     }
   }
   return cudaFreeHost(host_ptr);
+}
+
+bool ParseProcMemAvailableBytes(std::istream& meminfo, size_t* out_bytes) {
+  if (out_bytes == nullptr) {
+    return false;
+  }
+  std::string line;
+  while (std::getline(meminfo, line)) {
+    std::istringstream iss(line);
+    std::string key;
+    if (!(iss >> key) || key != "MemAvailable:") {
+      continue;
+    }
+    std::string num_tok;
+    std::string unit;
+    std::string extra;
+    if (!(iss >> num_tok) || !(iss >> unit) || (iss >> extra) || unit != "kB") {
+      return false;
+    }
+    if (num_tok.empty()) {
+      return false;
+    }
+    uint64_t kb = 0;
+    for (const char ch : num_tok) {
+      if (ch < '0' || ch > '9') {
+        return false;
+      }
+      const uint64_t digit = static_cast<uint64_t>(ch - '0');
+      if (kb > (std::numeric_limits<uint64_t>::max() - digit) / 10ULL) {
+        kb = std::numeric_limits<uint64_t>::max();
+      } else {
+        kb = kb * 10ULL + digit;
+      }
+    }
+    if (kb > std::numeric_limits<size_t>::max() / size_t(1024)) {
+      *out_bytes = std::numeric_limits<size_t>::max();
+    } else {
+      *out_bytes = static_cast<size_t>(kb) * size_t(1024);
+    }
+    return true;
+  }
+  return false;
+}
+
+size_t ClampUmaAvailableBytes(size_t cuda_free, size_t host_avail) {
+  constexpr size_t kUmaOsHeadroom = size_t(1) << 30;
+  const size_t safe_host = host_avail > kUmaOsHeadroom ? (host_avail - kUmaOsHeadroom) : size_t(0);
+  return std::min(cuda_free, safe_host);
+}
+
+cudaError_t QueryAvailableGPUMemory(size_t* free_bytes, size_t* total_bytes, size_t* raw_cuda_free) {
+  size_t cuda_free = 0;
+  size_t cuda_total = 0;
+  const cudaError_t err = cudaMemGetInfo(&cuda_free, &cuda_total);
+  if (err != cudaSuccess) {
+    return err;
+  }
+  size_t effective_free = cuda_free;
+#if defined(__linux__)
+  if (GetCUDAHardware().integrated) {
+    std::ifstream meminfo("/proc/meminfo");
+    size_t host_avail = 0;
+    if (meminfo.is_open() && ParseProcMemAvailableBytes(meminfo, &host_avail)) {
+      effective_free = ClampUmaAvailableBytes(cuda_free, host_avail);
+    }
+  }
+#endif
+  if (free_bytes != nullptr) {
+    *free_bytes = effective_free;
+  }
+  if (total_bytes != nullptr) {
+    *total_bytes = cuda_total;
+  }
+  if (raw_cuda_free != nullptr) {
+    *raw_cuda_free = cuda_free;
+  }
+  return cudaSuccess;
 }
 
 cudaStream_t CUDAStreamCreate() {
