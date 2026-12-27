@@ -231,6 +231,8 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   // a non-blocking stream. Already-pinned host columns (e.g. from CHAllocator)
   // issue direct cudaMemcpyAsync with zero host staging memcpy or cudaHostAlloc;
   // pageable or tiny (<64 KiB) columns pack into a double-buffered staging ring.
+  // Where the device shares the host's memory, pageable columns copy directly too:
+  // packing them first would move the same bytes through the same DRAM twice.
   constexpr size_t kBatchBytes = size_t{64} << 20;
   constexpr size_t kColumnAlignment = 256;  // preserve cudaMalloc alignment for each column
   constexpr size_t kMaxColumnBytes = kBatchBytes;
@@ -239,6 +241,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     return false;
   }
 
+  const bool shares_host_memory = CUDADeviceSharesHostMemory(gpu_device_id_);
   std::vector<size_t> column_bytes;
   std::vector<size_t> offsets(1, 0);
   std::vector<uint8_t> col_is_pinned(num_columns_, 0);
@@ -257,7 +260,9 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     const size_t aligned_bytes = (bytes + kColumnAlignment - 1) / kColumnAlignment * kColumnAlignment;
     offsets.push_back(offsets.back() + aligned_bytes);
     cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
+    if (shares_host_memory) {
+      col_is_pinned[c] = 1;
+    } else if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
       if (attr.type == cudaMemoryTypeHost) {
         col_is_pinned[c] = 1;
       }

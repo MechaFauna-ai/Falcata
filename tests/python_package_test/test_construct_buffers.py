@@ -139,6 +139,22 @@ def test_validation_dataset_follows_its_own_unified_memory_key_cuda(tmp_path):
             assert path.read_bytes() == ref_path.read_bytes(), f"train {train_plan}, validation {plan}"
 
 
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.int16])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_misaligned_host_matrix_cuda(dtype, order, tmp_path):
+    """A contiguous matrix that starts at an odd address builds the Dataset of its aligned copy, also where the device
+    could read the host's memory in place: its kernels load whole elements, so such input is staged."""
+    X, y = _data("byte")
+    X = np.asarray(X, dtype=dtype, order=order)
+    raw = np.empty(X.nbytes + 1, dtype=np.uint8)
+    odd = np.ndarray(X.shape, dtype=dtype, buffer=raw, offset=1, order=order)
+    odd[:] = X
+    assert not odd.flags.aligned
+    aligned = _binary(X, y, _params("byte", "auto"), tmp_path / "aligned.bin")[1]
+    assert _binary(odd, y, _params("byte", "auto"), tmp_path / "odd.bin")[1] == aligned
+
+
 def test_pin_bins_plan_key_parses():
     """pin_bins takes auto|always|never; anything else is refused (the plan is resolved at Dataset construction, so
     this needs no GPU)."""
