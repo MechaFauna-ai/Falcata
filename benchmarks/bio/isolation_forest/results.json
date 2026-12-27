@@ -54,7 +54,7 @@
                 "sklearn_seed_to_seed_spearman": 0.972
             },
             {
-                "dataset": "gatk_variant_annotations_10k",
+                "dataset": "synthetic_variant_annotations_10k",
                 "shape": [
                     10000,
                     8

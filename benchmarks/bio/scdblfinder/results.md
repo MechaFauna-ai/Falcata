@@ -1,5 +1,7 @@
 # Feature 10 Benchmark: `scDblFinder` Doublet Detection Engine Swap
 
+> **Data:** every dataset here is simulated by the script, not one of the 16 labelled datasets of Xi and Li (2021).
+
 - **CPU**: `Intel(R) Core(TM) Ultra 9 285K` (24 threads)
 - **GPU**: `NVIDIA GeForce RTX 5090`
 - **Reference**: `xgboost` `3.5.0`

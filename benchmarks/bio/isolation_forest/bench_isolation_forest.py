@@ -110,7 +110,7 @@ def _make_outlier_datasets() -> List[Tuple[str, np.ndarray, np.ndarray]]:
     X_v_out = rng.normal(2.5, 1.8, size=(n_out, 8)).astype(np.float32)
     X_v = np.vstack([X_v_in, X_v_out])
     y_v = np.concatenate([np.zeros(n_in), np.ones(n_out)]).astype(np.int32)
-    datasets.append(("gatk_variant_annotations_10k", X_v, y_v))
+    datasets.append(("synthetic_variant_annotations_10k", X_v, y_v))
 
     return datasets
 
@@ -243,6 +243,8 @@ def format_markdown(results: Dict[str, Any]) -> str:
     thr = results["throughput"]
     lines = [
         "# Feature 11 Benchmark Results: Isolation Forest (Parity & 100M-Row Scoring)",
+        "",
+        "> **Data:** the first three datasets are built from scikit-learn's bundled data. The variant annotations are generated, not extracted with GATK.",
         "",
         f"- **Hardware:** {hw['cpu_model']} ({hw['cpu_cores']} cores) · {hw['gpu']}",
         f"- **Versions:** Falcata `{hw['falcata_version']}`, scikit-learn `{hw['sklearn_version']}`",

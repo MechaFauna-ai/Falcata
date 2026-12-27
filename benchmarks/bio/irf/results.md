@@ -1,5 +1,7 @@
 # Feature 12: Iterative Random Forests (iRF) & Generalized RIT Benchmark
 
+> **Data:** every dataset here is simulated, including `Enhancer_Motifs`, which is not the *Drosophila* enhancer dataset.
+
 - **CPU:** Intel(R) Core(TM) Ultra 9 285K (24 cores)
 - **GPU:** NVIDIA GeForce RTX 5090, 32607 MiB
 - **Falcata:** `1.5.0` | **Reference:** scikit-learn `1.9.1` (24 cores, Basu et al. 2018 iRF+gRIT)

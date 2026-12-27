@@ -36,7 +36,7 @@
     },
     "workloads": [
         {
-            "name": "Morgan_Fingerprints_HIV_41kx2k",
+            "name": "synthetic_fingerprints_41kx2k",
             "n_rows": 41127,
             "n_cols": 2048,
             "bits": 1,
@@ -84,7 +84,7 @@
             }
         },
         {
-            "name": "1000G_chr22_PLINK_2.5kx50k",
+            "name": "synthetic_genotypes_PLINK_2.5kx50k",
             "n_rows": 2504,
             "n_cols": 50000,
             "bits": 2,
@@ -144,7 +144,7 @@
             }
         },
         {
-            "name": "BVBRC_AMR_kmers_10kx20k",
+            "name": "synthetic_kmers_10kx20k",
             "n_rows": 10000,
             "n_cols": 20000,
             "bits": 1,
