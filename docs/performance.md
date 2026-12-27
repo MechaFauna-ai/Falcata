@@ -2362,13 +2362,11 @@ buffers for every tree; the train and validation score updaters keep no host mir
 path (`Metric::CreateMetric` now gives rf the CUDA metrics too; metrics without a CUDA kernel read one host copy of
 the score per evaluation, as for gbdt). Leaf renewal (L1, quantile) renews against the init score, not the train
 score: the device path hands `RenewTreeOutputCUDA` a device column holding the init score (kept only for the
-objectives that renew). Objectives without a CUDA kernel, and GOSS, keep the host objective and the host metrics as
+objectives that renew). Objectives without a CUDA kernel, and RF with GOSS, keep the host objective and the host metrics as
 before: the objective and metric factories decide by one predicate, `ObjectiveFunction::RFBoostsOnDevice` (a CUDA
 metric converts the score only through a CUDA objective, so a CUDA metric beside a host objective would evaluate raw
-scores). gbdt follows the same rule: the metric factory gives the CUDA metrics only when
-`ObjectiveFunction::BoostsOnDevice` (no GOSS, an objective with a CUDA kernel), so gbdt with GOSS, with cross_entropy,
-tweedie, gamma, mape or a custom objective evaluates on the host (before, its CUDA metrics read the raw scores there,
-e.g. GOSS binary_logloss 0.999 for 0.324). A `reset_parameter` that changes the objective (or `update(fobj=...)`,
+scores). gbdt and dart follow `ObjectiveFunction::BoostsOnDevice` (any built-in CUDA objective, including GOSS via
+`CUDAGOSSSample`), so only custom objectives or RF+GOSS evaluate on the host. A `reset_parameter` that changes the objective (or `update(fobj=...)`,
 which resets it to `none`) rebuilds the objective and the train and valid metrics together, and switches the score
 updaters and gradient buffers when boosting moves between the device and the host. The key is read where the
 objective and the metrics are created, before the learner's `Init` resolves the plan (`FalcataPlan::FromConfig`
