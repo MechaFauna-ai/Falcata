@@ -108,6 +108,9 @@ int GetCUDADevice(const char* file, int line);
  *  unified_memory:off. device_id < 0: the current device. */
 bool CUDADeviceSharesHostMemory(int device_id = -1);
 
+// Page-rounded size of live AllocatePinnedHost registrations, excluding cudaHostAlloc.
+size_t CUDARegisteredHostBytes();
+
 /*! \brief cudaHostAlloc, except where CUDADeviceSharesHostMemory: there the block is ordinary page-aligned memory
  *  registered with cudaHostRegister. It is page-locked host memory to every CUDA call either way (asynchronous copies,
  *  MappedHostDevicePointer, cudaMemoryTypeHost), but on Jetson AGX Thor registering takes 11 us against 1.4 ms for a
