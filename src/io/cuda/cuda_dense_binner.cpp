@@ -232,14 +232,14 @@ class PinnedStagingPool {
         return ptr;
       }
       if (smallest < free_.size()) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(free_[smallest]));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(free_[smallest]));
         capacity_.erase(free_[smallest]);
         free_[smallest] = free_.back();
         free_.pop_back();
       }
     }
     void* ptr = nullptr;
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&ptr, static_cast<size_t>(bytes),
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&ptr, static_cast<size_t>(bytes),
                                        cudaHostAllocDefault));
     if (pooled) {
       capacity_[static_cast<uint8_t*>(ptr)] = bytes;
@@ -257,7 +257,7 @@ class PinnedStagingPool {
     if (capacity_.count(ptr) != 0) {
       free_.push_back(ptr);
     } else {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(ptr));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(ptr));
     }
   }
 

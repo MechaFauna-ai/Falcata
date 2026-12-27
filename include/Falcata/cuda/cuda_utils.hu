@@ -101,6 +101,28 @@ void SetCUDADevice(int gpu_device_id, const char* file, int line);
 
 int GetCUDADevice(const char* file, int line);
 
+/*! \brief Whether kernels on the device read and write ordinary host memory (malloc, mmap) in place, through the host's
+ *  page tables, and the device shares that memory physically with the CPU: an integrated GPU with full pageable memory
+ *  access (Jetson AGX Thor). A host <-> device copy there moves bytes from one place in the DRAM to another. False on
+ *  every discrete GPU, on integrated GPUs without pageable access (Jetson Orin and older) and under cuda_plan key
+ *  unified_memory:off. device_id < 0: the current device. */
+bool CUDADeviceSharesHostMemory(int device_id = -1);
+
+/*! \brief cudaHostAlloc, except where CUDADeviceSharesHostMemory: there the block is ordinary page-aligned memory
+ *  registered with cudaHostRegister. It is page-locked host memory to every CUDA call either way (asynchronous copies,
+ *  MappedHostDevicePointer, cudaMemoryTypeHost), but on Jetson AGX Thor registering takes 11 us against 1.4 ms for a
+ *  small block and a fifteenth of the time for a large one, and the GPU caches its reads of it. The contents are
+ *  undefined. Free with FreePinnedHost only. Returns the CUDA error, as cudaHostAlloc does. */
+cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags = cudaHostAllocDefault);
+
+template <typename T>
+cudaError_t AllocatePinnedHost(T** host_ptr, size_t size_in_bytes, unsigned int flags = cudaHostAllocDefault) {
+  return AllocatePinnedHost(reinterpret_cast<void**>(host_ptr), size_in_bytes, flags);
+}
+
+/*! \brief free a block of AllocatePinnedHost (or cudaHostAlloc) */
+cudaError_t FreePinnedHost(void* host_ptr);
+
 template <typename T>
 void AllocateCUDAMemory(T** out_ptr, size_t size, const char* file, const int line) {
   void* tmp_ptr = nullptr;

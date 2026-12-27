@@ -9,6 +9,7 @@ Dataset:
   - construct_staging_pool: the GPU binner's page-locked staging blocks are kept for the next construct in the process
     (best fit). The blocks a construct reuses hold the previous construct's bytes.
   - construct_h2d_overlap: the binner's chunk upload runs on its own stream.
+  - unified_memory: on integrated GPUs that read host memory in place, page-locked blocks are registered malloc memory.
 The saved binary of every construct must equal the default build's and the host binning path's (gpu_construct:off,
 which also fills the 4-bit odd-nibble buffer that the GPU path never touches), byte for byte, and a short training on
 it the same model.
@@ -56,6 +57,7 @@ PLANS = [
     "auto,pin_bins:never",
     "auto,construct_staging_pool:off",
     "auto,construct_h2d_overlap:off",
+    "auto,unified_memory:off",
     "auto,pin_bins:always,construct_staging_pool:off,construct_h2d_overlap:off",
     "auto,gpu_construct:off",
 ]
