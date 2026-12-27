@@ -128,25 +128,23 @@ void NCCLGBDT<GBDT_T>::InitNCCLComponents(const Config* gbdt_config, const Datas
   nccl_global_bag_cnt_ = train_data->num_data();
   nccl_grad_batch_remaining_ = 0;
 
-  // Resolve process-global CUDA plan, FP32 flags, and quantized saturation floor ONCE on the
+  // Resolve process-global CUDA plan, FP32 flags, and saturation floor ONCE on the
   // caller thread before dispatching concurrent per-GPU rank workers (no cross-thread races).
   FalcataPlan::ResolveFromConfig(*gbdt_config);
   {
     const bool fp32 = (gbdt_config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
     FalcataFP32HistRequestedFlag() = fp32;
     FalcataFP32GainEnabledFlag() = fp32;
-    if (gbdt_config->use_quantized_grad) {
-      int min_sm = std::numeric_limits<int>::max();
-      for (const int dev_id : nccl_topology_->gpu_list()) {
-        int sm = 0;
-        if (FalcataTryDeviceSMCount(dev_id < 0 ? 0 : dev_id, kSMSiteSaturationFloor, &sm) && sm > 0) {
-          min_sm = std::min(min_sm, sm);
-        }
+    int min_sm = std::numeric_limits<int>::max();
+    for (const int dev_id : nccl_topology_->gpu_list()) {
+      int sm = 0;
+      if (FalcataTryDeviceSMCount(dev_id < 0 ? 0 : dev_id, kSMSiteSaturationFloor, &sm) && sm > 0) {
+        min_sm = std::min(min_sm, sm);
       }
-      if (min_sm < std::numeric_limits<int>::max()) {
-        FalcataPlan::Mutable().batch_construct_saturation_floor =
-            std::max(10, std::min(5120, static_cast<int>(160.0 * min_sm / 170.0 + 0.5)));
-      }
+    }
+    if (min_sm < std::numeric_limits<int>::max()) {
+      FalcataPlan::Mutable().batch_construct_saturation_floor =
+          std::max(10, std::min(5120, static_cast<int>(160.0 * min_sm / 170.0 + 0.5)));
     }
   }
 

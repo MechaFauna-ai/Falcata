@@ -5262,19 +5262,17 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
     const bool fp32 = (base_cfg.ResolvedCudaPrecision() == CudaPrecision::kFP32);
     FalcataFP32HistRequestedFlag() = fp32;
     FalcataFP32GainEnabledFlag() = fp32;
-    if (base_cfg.use_quantized_grad) {
-      int min_sm = std::numeric_limits<int>::max();
-      for (int g = 0; g < G; ++g) {
-        const int dev_id = gpu_ids[static_cast<size_t>(g)];
-        int sm = 0;
-        if (FalcataTryDeviceSMCount(dev_id < 0 ? 0 : dev_id, kSMSiteSaturationFloor, &sm) && sm > 0) {
-          min_sm = std::min(min_sm, sm);
-        }
+    int min_sm = std::numeric_limits<int>::max();
+    for (int g = 0; g < G; ++g) {
+      const int dev_id = gpu_ids[static_cast<size_t>(g)];
+      int sm = 0;
+      if (FalcataTryDeviceSMCount(dev_id < 0 ? 0 : dev_id, kSMSiteSaturationFloor, &sm) && sm > 0) {
+        min_sm = std::min(min_sm, sm);
       }
-      if (min_sm < std::numeric_limits<int>::max()) {
-        FalcataPlan::Mutable().batch_construct_saturation_floor =
-            std::max(10, std::min(5120, static_cast<int>(160.0 * min_sm / 170.0 + 0.5)));
-      }
+    }
+    if (min_sm < std::numeric_limits<int>::max()) {
+      FalcataPlan::Mutable().batch_construct_saturation_floor =
+          std::max(10, std::min(5120, static_cast<int>(160.0 * min_sm / 170.0 + 0.5)));
     }
   }
   if (IsRankingObjective(base_cfg.objective)) {

@@ -647,8 +647,7 @@ class CUDAHistogramConstructor {
   /*! \brief device-saturation floor (total y-blocks shared across the level's
    *  pairs) of the batched construct grid sizing
    *  (FalcataPlan::batch_construct_saturation_floor: 160 at 170 SMs, scaled
-   *  by the device's SM count under quantized training, see the tree
-   *  learner's Init) */
+   *  by the device's SM count in the tree learner's Init) */
   static int BatchConstructSaturationFloor() {
     return FalcataPlan::Get().batch_construct_saturation_floor;
   }
