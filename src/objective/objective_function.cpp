@@ -84,6 +84,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunctionCUDA(const std::str
     return new CUDARegressionGammaLoss(config);
   } else if (type == std::string("tweedie")) {
     return new CUDARegressionTweedieLoss(config);
+  } else if (type == std::string("negative_binomial")) {
+    return new CUDARegressionNegBinLoss(config);
   } else if (type == std::string("survival_aft")) {
     return new CUDASurvivalAFTLoss(config);
   } else if (type == std::string("survival_cox")) {
@@ -109,7 +111,7 @@ bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
   // the types CreateObjectiveFunctionCUDA builds a CUDA class for
   for (const char* cuda_type : {"regression", "regression_l1", "quantile", "multi_quantile", "huber", "fair", "poisson", "binary", "fairgbm",
                                 "lambdarank", "rank_xendcg", "query_softmax", "yetirank", "multi_regression", "multiclass", "multiclassova", "multi_label",
-                                "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie",
+                                "cross_entropy", "cross_entropy_lambda", "mape", "gamma", "tweedie", "negative_binomial",
                                 "survival_aft", "survival_cox", "rmse_with_uncertainty", "distributional",
                                 "era_corr", "era_sharpe"}) {
     if (type == std::string(cuda_type)) {
@@ -121,9 +123,15 @@ bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
 
 bool ObjectiveFunction::RFBoostsOnDevice(const Config& config) {
   #ifdef USE_CUDA
+  #ifdef SCORE_T_USE_DOUBLE
+  const bool goss_on_device = false;
+  #else
+  const bool goss_on_device = (config.num_gpu > 1);
+  #endif  // SCORE_T_USE_DOUBLE
   return config.boosting == std::string("rf") && config.device_type == std::string("cuda") &&
-         config.data_sample_strategy != std::string("goss") && HasCUDAObjective(config.objective) &&
-         FalcataPlan::FromConfig(config).rf_device_objective;
+         (config.data_sample_strategy != std::string("goss") || goss_on_device) &&
+         HasCUDAObjective(config.objective) &&
+         (config.num_gpu > 1 || FalcataPlan::FromConfig(config).rf_device_objective);
   #else
   (void)config;
   return false;
@@ -132,8 +140,12 @@ bool ObjectiveFunction::RFBoostsOnDevice(const Config& config) {
 
 bool ObjectiveFunction::BoostsOnDevice(const Config& config) {
   #ifdef USE_CUDA
-  if (config.device_type != std::string("cuda") || config.data_sample_strategy == std::string("goss") ||
-      !HasCUDAObjective(config.objective)) {
+  #ifdef SCORE_T_USE_DOUBLE
+  if (config.data_sample_strategy == std::string("goss")) {
+    return false;
+  }
+  #endif  // SCORE_T_USE_DOUBLE
+  if (config.device_type != std::string("cuda") || !HasCUDAObjective(config.objective)) {
     return false;
   }
   return config.boosting == std::string("gbdt") || config.boosting == std::string("dart") || RFBoostsOnDevice(config);
@@ -147,8 +159,13 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
   #ifdef USE_CUDA
   // cuda_plan key rf_device_objective: a random forest boosts on the device too (its constant gradients from the
   // objective's kernel, once) when RFBoostsOnDevice; otherwise rf keeps the host objective
+  #ifdef SCORE_T_USE_DOUBLE
+  const bool goss_host_only = (config.data_sample_strategy == std::string("goss"));
+  #else
+  const bool goss_host_only = false;
+  #endif  // SCORE_T_USE_DOUBLE
   if (config.device_type == std::string("cuda") &&
-      config.data_sample_strategy != std::string("goss") &&
+      !goss_host_only &&
       (config.boosting != std::string("rf") || RFBoostsOnDevice(config))) {
     ObjectiveFunction* objective = CreateObjectiveFunctionCUDA(type, config);
     if (config.boosting == std::string("rf")) {
@@ -205,6 +222,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
       return new RegressionGammaLoss(config);
     } else if (type == std::string("tweedie")) {
       return new RegressionTweedieLoss(config);
+    } else if (type == std::string("negative_binomial")) {
+      return new RegressionNegBinLoss(config);
     } else if (type == std::string("survival_aft")) {
       return new SurvivalAFTLoss(config);
     } else if (type == std::string("survival_cox")) {
@@ -277,6 +296,8 @@ ObjectiveFunction* ObjectiveFunction::CreateObjectiveFunction(const std::string&
     return new RegressionGammaLoss(strs);
   } else if (type == std::string("tweedie")) {
     return new RegressionTweedieLoss(strs);
+  } else if (type == std::string("negative_binomial")) {
+    return new RegressionNegBinLoss(strs);
   } else if (type == std::string("survival_aft")) {
     return new SurvivalAFTLoss(strs);
   } else if (type == std::string("survival_cox")) {

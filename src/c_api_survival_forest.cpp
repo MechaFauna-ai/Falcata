@@ -89,6 +89,87 @@ int FLC_SurvivalForestFit(const float* data_row_major,
   API_END();
 }
 
+int FLC_SurvivalForestFitEx(const float* data_row_major,
+                            int64_t nrow,
+                            int32_t ncol,
+                            const double* time,
+                            const uint8_t* event,
+                            const double* sample_weight,
+                            int32_t num_trees,
+                            int32_t max_depth,
+                            int32_t max_leaves,
+                            int32_t max_bins,
+                            int32_t max_time_grid,
+                            int32_t min_samples_leaf,
+                            int32_t min_events_leaf,
+                            int32_t criterion,
+                            int32_t bootstrap,
+                            double subsample_fraction,
+                            double colsample_fraction,
+                            int32_t honest,
+                            double honest_fraction,
+                            int32_t compute_oob,
+                            int32_t use_cuda,
+                            int32_t gpu_device_id,
+                            uint64_t seed,
+                            int32_t num_threads,
+                            double maxstat_minprop,
+                            double maxstat_alpha,
+                            const int32_t* feature_blocks,
+                            int32_t num_blocks,
+                            const double* block_weights,
+                            const int32_t* block_mtry,
+                            SurvivalForestHandle* out_handle) {
+  API_BEGIN();
+  if (out_handle == nullptr) {
+    Falcata::Log::Fatal("FLC_SurvivalForestFitEx: out_handle is null.");
+  }
+  *out_handle = nullptr;
+
+  SurvivalForestConfig cfg;
+  cfg.num_trees = num_trees;
+  cfg.max_depth = max_depth;
+  cfg.max_leaves = max_leaves;
+  cfg.max_bins = max_bins;
+  cfg.max_time_grid = max_time_grid;
+  cfg.min_samples_leaf = min_samples_leaf;
+  cfg.min_events_leaf = min_events_leaf;
+  cfg.criterion = criterion;
+  cfg.bootstrap = bootstrap;
+  cfg.subsample_fraction = subsample_fraction;
+  cfg.colsample_fraction = colsample_fraction;
+  cfg.honest = honest;
+  cfg.honest_fraction = honest_fraction;
+  cfg.compute_oob = compute_oob;
+  cfg.use_cuda = use_cuda;
+  cfg.gpu_device_id = gpu_device_id;
+  cfg.seed = seed;
+  cfg.num_threads = num_threads;
+  cfg.maxstat_minprop = maxstat_minprop;
+  cfg.maxstat_alpha = maxstat_alpha;
+
+  if (feature_blocks != nullptr) {
+    if (ncol <= 0) {
+      Falcata::Log::Fatal("FLC_SurvivalForestFitEx: ncol must be > 0.");
+    }
+    cfg.feature_blocks.assign(feature_blocks, feature_blocks + ncol);
+    if (num_blocks < 0) {
+      Falcata::Log::Fatal("FLC_SurvivalForestFitEx: num_blocks must be >= 0.");
+    }
+    if (block_weights != nullptr && num_blocks > 0) {
+      cfg.block_weights.assign(block_weights, block_weights + num_blocks);
+    }
+    if (block_mtry != nullptr && num_blocks > 0) {
+      cfg.block_mtry.assign(block_mtry, block_mtry + num_blocks);
+    }
+  }
+
+  std::unique_ptr<SurvivalForestModel> model;
+  Falcata::FitSurvivalForest(data_row_major, nrow, ncol, time, event, sample_weight, cfg, &model);
+  *out_handle = reinterpret_cast<SurvivalForestHandle>(model.release());
+  API_END();
+}
+
 int FLC_SurvivalForestFree(SurvivalForestHandle handle) {
   API_BEGIN();
   if (handle != nullptr) {
@@ -390,5 +471,60 @@ int FLC_SurvivalIntegratedBrierScore(const double* train_time,
       train_time, train_event, nrow_train,
       test_time, test_event, nrow_test,
       surv_probs, time_grid, num_times);
+  API_END();
+}
+
+int FLC_SurvivalUnoConcordanceIndex(const double* train_time,
+                                    const uint8_t* train_event,
+                                    int64_t nrow_train,
+                                    const double* test_time,
+                                    const uint8_t* test_event,
+                                    const double* risk_score,
+                                    int64_t nrow_test,
+                                    double tau,
+                                    double* out_c_index) {
+  API_BEGIN();
+  if (out_c_index == nullptr) {
+    Falcata::Log::Fatal("FLC_SurvivalUnoConcordanceIndex: out_c_index is null.");
+  }
+  *out_c_index = Falcata::ComputeSurvivalUnoConcordanceIndex(
+      train_time, train_event, nrow_train,
+      test_time, test_event, risk_score, nrow_test, tau);
+  API_END();
+}
+
+int FLC_SurvivalBreslowBaseline(const double* train_time,
+                                const uint8_t* train_event,
+                                const double* train_log_risk,
+                                const double* sample_weight,
+                                int64_t nrow_train,
+                                int32_t max_time_grid,
+                                int32_t buffer_len,
+                                int32_t* out_num_times,
+                                double* out_time_grid,
+                                double* out_baseline_chf) {
+  API_BEGIN();
+  if (out_num_times == nullptr) {
+    Falcata::Log::Fatal("FLC_SurvivalBreslowBaseline: out_num_times is null.");
+  }
+  std::vector<double> tgrid;
+  std::vector<double> h0;
+  Falcata::ComputeSurvivalBreslowBaseline(
+      train_time, train_event, train_log_risk, sample_weight, nrow_train,
+      max_time_grid, &tgrid, &h0);
+  const int32_t m = static_cast<int32_t>(tgrid.size());
+  *out_num_times = m;
+  if (out_time_grid != nullptr || out_baseline_chf != nullptr) {
+    if (buffer_len < m) {
+      Falcata::Log::Fatal("FLC_SurvivalBreslowBaseline: buffer_len (%d) < num_times (%d).",
+                          buffer_len, m);
+    }
+    if (out_time_grid != nullptr && m > 0) {
+      std::memcpy(out_time_grid, tgrid.data(), static_cast<size_t>(m) * sizeof(double));
+    }
+    if (out_baseline_chf != nullptr && m > 0) {
+      std::memcpy(out_baseline_chf, h0.data(), static_cast<size_t>(m) * sizeof(double));
+    }
+  }
   API_END();
 }

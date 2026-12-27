@@ -45,9 +45,9 @@ namespace Falcata {
  *
  * Absent rows evaluate to 0 (the feature's most-frequent bin in SparseBin encoding).
  */
-constexpr uint8_t kSparse8ColumnBitType = 1;
-constexpr uint8_t kSparse16ColumnBitType = 2;
-constexpr uint8_t kSparse32ColumnBitType = 3;
+constexpr uint8_t kSparse8ColumnBitType = 20;
+constexpr uint8_t kSparse16ColumnBitType = 21;
+constexpr uint8_t kSparse32ColumnBitType = 22;
 
 inline bool IsSparseColumnBitType(uint8_t bit_type) {
   return bit_type == kSparse8ColumnBitType ||
@@ -185,6 +185,9 @@ class CUDAColumnData {
     return column_index < static_cast<int>(column_is_sparse_.size()) &&
            column_is_sparse_[column_index] != 0;
   }
+
+  /*! \brief Set before Init: keep sparse columns as (row, value) pairs instead of one value per row. */
+  void set_compress_sparse_columns(bool compress) { compress_sparse_columns_ = compress; }
 
   bool has_compressed_sparse_columns() const { return has_compressed_sparse_columns_; }
 
@@ -449,6 +452,7 @@ class CUDAColumnData {
   std::vector<uint8_t> original_column_bit_type_;
   /*! \brief per column: bins came from a sparse bin iterator (see column_is_sparse) */
   std::vector<uint8_t> column_is_sparse_;
+  bool compress_sparse_columns_ = false;
   bool has_compressed_sparse_columns_ = false;
   size_t sparse_device_bytes_ = 0;
   std::vector<uint32_t> feature_min_bin_;

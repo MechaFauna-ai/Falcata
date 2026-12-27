@@ -1,0 +1,127 @@
+{
+    "feature": "13_shap_pdp_gbm_step",
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_cores": 24,
+        "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB",
+        "falcata_version": "1.5.0",
+        "xgboost_version": "3.5.0",
+        "shap_version": "0.54.1",
+        "numpy_version": "2.5.5"
+    },
+    "treeshap_and_interactions": {
+        "config": {
+            "n_score": 100000,
+            "n_inter": 4000,
+            "n_features": 50,
+            "n_trees": 300,
+            "max_depth": 6
+        },
+        "parity": {
+            "falcata_cpu_vs_cuda_shap_max_diff": 0.0,
+            "falcata_cpu_vs_cuda_inter_max_diff": 0.0,
+            "falcata_efficiency_max_err": 6.394884621840902e-14,
+            "falcata_inter_row_sum_err": 8.08242361927114e-14,
+            "falcata_vs_xgb_gputreeshap_max_diff": 1.6473512653547573e-5,
+            "falcata_vs_shap_TreeExplainer_max_diff": 1.6092297508762954e-5,
+            "falcata_vs_shap_expected_val_diff": 5.207814823826595e-8,
+            "falcata_vs_xgb_interactions_max_diff": 8.240595262165584e-6
+        },
+        "treeshap_throughput": {
+            "falcata_cuda_sec": 0.8153,
+            "falcata_cuda_rows_per_sec": 122661.0,
+            "falcata_cpu_sec": 3.716,
+            "falcata_cpu_rows_per_sec": 26910.5,
+            "xgboost_gputreeshap_cuda_sec": 0.1748,
+            "xgboost_gputreeshap_cuda_rows_per_sec": 572204.6,
+            "xgboost_cpu_sec": 4.6561,
+            "xgboost_cpu_rows_per_sec": 21477.0,
+            "shap_treeexplainer_cpu_sec_20k": 0.9203,
+            "shap_treeexplainer_cpu_rows_per_sec": 21731.8
+        },
+        "interactions_throughput": {
+            "falcata_cuda_sec": 0.2534,
+            "falcata_cuda_rows_per_sec": 15784.5,
+            "falcata_cpu_sec": 0.2524,
+            "falcata_cpu_rows_per_sec": 15845.8,
+            "xgboost_gputreeshap_cuda_sec": 0.0266,
+            "xgboost_gputreeshap_cuda_rows_per_sec": 150590.5,
+            "xgboost_cpu_sec": 0.2675,
+            "xgboost_cpu_rows_per_sec": 14950.8
+        }
+    },
+    "partial_dependence": {
+        "config": {
+            "n_rows": 100000,
+            "n_features": 30,
+            "n_trees": 300,
+            "grid_1d": 50,
+            "grid_2d": "10x10 (100)"
+        },
+        "parity": {
+            "brute_cpu_vs_sklearn_max_diff": 1.7763568394002505e-15,
+            "brute_cuda_vs_sklearn_max_diff": 8.881784197001252e-16,
+            "recursion_cpu_vs_cuda_max_diff": 1.865174681370263e-14
+        },
+        "timings_1d_sec": {
+            "sklearn_brute_cpu": 0.096,
+            "falcata_brute_cpu": 1.7804,
+            "falcata_brute_cuda": 0.0321,
+            "falcata_recursion_cpu": 0.00218,
+            "falcata_recursion_cuda": 0.00036,
+            "speedup_brute_cuda_vs_sklearn": 3.0,
+            "speedup_recursion_cuda_vs_sklearn": 265.5
+        },
+        "timings_2d_sec": {
+            "sklearn_brute_cpu": 28.0165,
+            "falcata_brute_cpu": 3.3337,
+            "falcata_brute_cuda": 0.0624,
+            "falcata_recursion_cpu": 0.00203,
+            "falcata_recursion_cuda": 0.00034,
+            "speedup_brute_cuda_vs_sklearn": 448.6,
+            "speedup_recursion_cuda_vs_sklearn": 81927.6
+        }
+    },
+    "dismo_eel_workflow": {
+        "dataset_source": "synthetic_fallback_eel_shape",
+        "n_train": 1000,
+        "n_eval": 500,
+        "n_features": 12,
+        "falcata_cpu": {
+            "wall_sec": 38.783,
+            "best_iteration": 283,
+            "one_se_iteration": 150,
+            "best_cv_logloss": 0.4701,
+            "eval_auroc": 0.8232,
+            "eval_bernoulli_deviance": 0.9506,
+            "pdp_1d_shape": [
+                1,
+                30
+            ],
+            "pdp_2d_shape": [
+                1,
+                10,
+                10
+            ],
+            "shap_efficiency_err": 5.329070518200751e-15
+        },
+        "falcata_cuda": {
+            "wall_sec": 1.362,
+            "best_iteration": 287,
+            "one_se_iteration": 150,
+            "best_cv_logloss": 0.4707,
+            "eval_auroc": 0.8234,
+            "eval_bernoulli_deviance": 0.9472,
+            "pdp_1d_shape": [
+                1,
+                30
+            ],
+            "pdp_2d_shape": [
+                1,
+                10,
+                10
+            ],
+            "shap_efficiency_err": 5.329070518200751e-15
+        }
+    }
+}

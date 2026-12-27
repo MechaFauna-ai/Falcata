@@ -40,6 +40,13 @@ struct CUDADeviceIsolationForestDeleter {
 };
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+struct MetalDeviceIsolationForest;
+struct MetalDeviceIsolationForestDeleter {
+  void operator()(MetalDeviceIsolationForest* ptr) const noexcept;
+};
+#endif  // USE_METAL
+
 struct IsolationForestModel {
   int32_t num_trees = 0;
   int32_t max_samples = 256;
@@ -75,6 +82,9 @@ struct IsolationForestModel {
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceIsolationForest, CUDADeviceIsolationForestDeleter> device_forest;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  mutable std::unique_ptr<MetalDeviceIsolationForest, MetalDeviceIsolationForestDeleter> metal_forest;
+#endif  // USE_METAL
 
   ~IsolationForestModel();
 };
@@ -93,6 +103,23 @@ void FitIsolationForest(const float* data_row_major,
                         uint64_t seed,
                         int32_t num_threads,
                         std::unique_ptr<IsolationForestModel>* out_model);
+
+void FitIsolationForestEx(const float* data_row_major,
+                          int64_t nrow,
+                          int32_t ncol,
+                          int32_t num_trees,
+                          int32_t max_samples,
+                          int32_t max_depth,
+                          int32_t min_samples_leaf,
+                          int32_t split_axis,
+                          int32_t oblique_num_features,
+                          int32_t max_features,
+                          int32_t bootstrap,
+                          int32_t use_cuda,
+                          int32_t gpu_device_id,
+                          uint64_t seed,
+                          int32_t num_threads,
+                          std::unique_ptr<IsolationForestModel>* out_model);
 
 void ScoreIsolationForest(const IsolationForestModel& model,
                           const float* data_row_major,
@@ -149,6 +176,8 @@ void LoadIsolationForestFromFile(const char* filename,
 void FitIsolationForestCUDA(const float* data_row_major,
                             int64_t nrow,
                             const int32_t* sample_rows,
+                            const int32_t* tree_features,
+                            int32_t eff_max_features,
                             IsolationForestModel* model);
 
 void SyncIsolationForestToHostCUDA(const IsolationForestModel& model);
@@ -158,6 +187,15 @@ void ScoreIsolationForestCUDA(const IsolationForestModel& model,
                               int64_t nrow,
                               double* out_scores);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+void UploadIsolationForestMetal(const IsolationForestModel& model);
+
+void ScoreIsolationForestMetal(const IsolationForestModel& model,
+                               const float* data_row_major,
+                               int64_t nrow,
+                               double* out_scores);
+#endif  // USE_METAL
 
 }  // namespace Falcata
 

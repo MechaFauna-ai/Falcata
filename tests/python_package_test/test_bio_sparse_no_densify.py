@@ -211,6 +211,7 @@ def test_cuda_compressed_sparse_columns_exact_cpu_parity_and_subset():
         gpu_use_dp=True,
         quant_mode="none",
         use_quantized_grad=False,
+        cuda_compressed_sparse_columns=True,
     )
 
     d_cpu = flc.Dataset(X_csr, label=y, params=cpu_params)
@@ -224,6 +225,11 @@ def test_cuda_compressed_sparse_columns_exact_cpu_parity_and_subset():
         rtol=1e-10,
         atol=1e-10,
     )
+
+    # The option changes only how the columns are stored, not the model.
+    dense_params = dict(gpu_params, cuda_compressed_sparse_columns=False)
+    b_dense = flc.train(dense_params, flc.Dataset(X_csr, label=y, params=dense_params), num_boost_round=20)
+    np.testing.assert_array_equal(b_dense.predict(X_csr, device="cpu"), b_gpu.predict(X_csr, device="cpu"))
 
     # Also test Dataset.subset() + validation set (exercises OOB/validation CUDA tree scoring on sparse cols).
     sub_tr = d_gpu.subset(np.arange(0, 1000))

@@ -156,7 +156,9 @@ def _bench_case(
     }
 
     def _run_flc(label: str, mat: Any, dev: str, enable_bundle: bool = True) -> np.ndarray:
-        params = dict(base_flc, device_type=dev, enable_bundle=enable_bundle)
+        params = dict(
+            base_flc, device_type=dev, enable_bundle=enable_bundle, cuda_compressed_sparse_columns=(dev == "cuda")
+        )
         # Warm-up
         gc.collect()
         d_w = flc.Dataset(mat, label=y, params=params).construct()

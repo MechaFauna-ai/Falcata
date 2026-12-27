@@ -1071,10 +1071,14 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
 
   stage_efb_enable_sparse_ = io_config.is_enable_sparse;
   auto is_sparse = io_config.is_enable_sparse;
-  if (io_config.device_type == std::string("cuda")) {
-    FLC_config_::current_device = lgbm_device_cuda;
+  const bool is_device_bins =
+      io_config.device_type == std::string("cuda") || io_config.device_type == std::string("metal");
+  if (is_device_bins) {
+    if (io_config.device_type == std::string("cuda")) {
+      FLC_config_::current_device = lgbm_device_cuda;
+    }
     if (is_sparse) {
-      // The CUDA kernels address dense per-group bins, so sparse bin storage
+      // The GPU kernels address dense bins, so sparse bin storage
       // never engages on this device. That only deserves a mention when the
       // data actually has columns sparse enough to have used it -- for dense
       // data disabling the flag changes nothing.
@@ -1082,20 +1086,20 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
       for (const int fidx : used_features) {
         if (ref_bin_mappers[fidx]->sparse_rate() >= kSparseThreshold) {
           Log::Info(
-              "Sparse columns are stored dense on CUDA; memory use may be "
-              "higher than the CPU path for this dataset.");
+              "Sparse columns are stored dense on %s; memory use may be "
+              "higher than the CPU path for this dataset.",
+              io_config.device_type == std::string("cuda") ? "CUDA" : "Metal");
           break;
         }
       }
     }
   }
-  force_dense_efb_output_ =
-      (io_config.device_type == std::string("cuda")) && !is_sparse;
+  force_dense_efb_output_ = is_device_bins && !is_sparse;
 
   std::vector<int8_t> group_is_multi_val(used_features.size(), 0);
   bool stage_efb_verify = false;
   if (io_config.enable_bundle && !used_features.empty()) {
-    bool lgbm_is_gpu_used = io_config.device_type == std::string("cuda");
+    bool lgbm_is_gpu_used = is_device_bins;
     features_in_group = FastFeatureBundling(
         *bin_mappers, sample, static_cast<data_size_t>(total_sample_cnt),
         used_features, num_data_, lgbm_is_gpu_used,
@@ -1227,6 +1231,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
   device_type_ = io_config.device_type;
   gpu_device_id_ = io_config.gpu_device_id;
+  cuda_compressed_sparse_columns_ = io_config.cuda_compressed_sparse_columns;
 }
 
 template <typename T, bool IS_FLOAT16>
@@ -2133,9 +2138,14 @@ double Dataset::DenseRowWiseBytes(int64_t num_rows) const {
   int64_t num_columns = 0;
   for (int gid = 0; gid < num_groups_; ++gid) {
     const FeatureGroup* group = feature_groups_[gid].get();
-    num_columns += group->is_multi_val_ ? group->num_feature_ : 1;
-    for (int fid = 0; fid < group->num_feature_; ++fid) {
-      max_num_bin = std::max(max_num_bin, group->bin_mappers_[fid]->num_bin());
+    if (group->is_multi_val_) {
+      num_columns += group->num_feature_;
+      for (int fid = 0; fid < group->num_feature_; ++fid) {
+        max_num_bin = std::max(max_num_bin, group->bin_mappers_[fid]->num_bin());
+      }
+    } else {
+      num_columns += 1;
+      max_num_bin = std::max(max_num_bin, group->num_total_bin_);
     }
   }
   const double value_bytes = max_num_bin <= 256 ? 1.0 : (max_num_bin <= 65536 ? 2.0 : 4.0);
@@ -2164,26 +2174,32 @@ size_t Dataset::DeviceTotalMemory(int device_id) {
 double Dataset::RowWiseSparseThreshold(bool use_quantized_grad, bool is_cuda_tree_learner) const {
   const double host_threshold = MultiValBin::multi_val_bin_sparse_threshold;
 #ifdef USE_CUDA
-  // cuda_plan key dense_rowdata: the GPU's batched level kernels read the dense row-wise bin; the sparse one trains
-  // through the per-leaf kernels (2-8x the time per round on 25%-99.8% sparse features). Quantized training only:
-  // its integer histograms sum to the same values on either layout, so the model is the same; the non-quantized
-  // sparse construct is the deterministic float kernel, which the dense batched flow does not replace everywhere.
-  // The dense bin's size (rows x columns at the widest column's width) against kDenseRowDataMaxDeviceShare of the
-  // device's total memory decides; a dataset above it keeps the sparse bin (same model, per-leaf kernels).
-  if (!use_quantized_grad || !is_cuda_tree_learner || device_type_ != std::string("cuda") ||
+  // cuda_plan key dense_rowdata: the GPU's batched level, device-tree, and oblivious kernels read the dense
+  // row-wise bin and skip the host MultiValSparseBin build (CUDARowData transposes directly on device from
+  // CUDAColumnData); the sparse row-wise bin forces a costly host MultiValSparseBin construction and per-leaf
+  // sparse histogram kernels on datasets with average sparse_rate >= 0.25.
+  // - Quantized training (integer histograms) stays dense at any sparse_rate while the dense bin fits within
+  //   kDenseRowDataMaxDeviceShare of total device memory.
+  // - Non-quantized training uses dense up to kNonQuantDenseRowDataSparseThreshold (0.65 average sparse_rate,
+  //   i.e. share of rows in each feature's most frequent bin, near the CSR vs dense memory/bandwidth crossover)
+  //   while the dense bin fits; genuinely sparse matrices (average sparse_rate >= 0.65) keep the sparse row-wise
+  //   bin so non-quantized histograms do not scan mostly default-bin entries.
+  static constexpr double kNonQuantDenseRowDataSparseThreshold = 0.65;
+  if (!is_cuda_tree_learner || device_type_ != std::string("cuda") ||
       !FalcataPlan::Get().dense_rowdata) {
     return host_threshold;
   }
   // One GPU: this Dataset's rows on the total memory of this Dataset's gpu_device_id_ (unreadable memory: 0, the
-  // sparse bin, the same model on the per-leaf kernels). Multi-GPU ranks: the outcome decided once for the whole
-  // training (NCCLGBDT::Init -> SetDenseRowDataFits), because every rank must lay out the same row-wise bin: the
-  // histogram all-reduce exchanges num_total_bin_ values per rank, and the dense and sparse layouts run different
-  // collective sequences (batched level flow vs per-leaf).
+  // sparse bin). Multi-GPU ranks: the outcome decided once for the whole training (NCCLGBDT::Init ->
+  // SetDenseRowDataFits), because every rank must lay out the same row-wise bin: the histogram all-reduce
+  // exchanges num_total_bin_ values per rank, and the dense and sparse layouts run different collective sequences
+  // (batched level flow vs per-leaf).
   const bool fits = dense_rowdata_fits_ >= 0
       ? dense_rowdata_fits_ == 1
       : DenseRowDataFits(DenseRowWiseBytes(num_data_), DeviceTotalMemory(gpu_device_id_ >= 0 ? gpu_device_id_ : 0));
   if (fits) {
-    return std::numeric_limits<double>::infinity();
+    return use_quantized_grad ? std::numeric_limits<double>::infinity()
+                              : std::max(host_threshold, kNonQuantDenseRowDataSparseThreshold);
   }
 #else
   (void)use_quantized_grad;
@@ -2434,7 +2450,7 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   parser_config_str_ = dataset->parser_config_str_;
 }
 
-void Dataset::CreateValid(const Dataset* dataset) {
+void Dataset::CreateValid(const Dataset* dataset, bool force_dense) {
   feature_groups_.clear();
   num_features_ = dataset->num_features_;
   num_groups_ = num_features_;
@@ -2466,6 +2482,7 @@ void Dataset::CreateValid(const Dataset* dataset) {
     use_parallel_alloc = false;
   }
 #endif  // USE_CUDA
+  const bool use_force_dense = force_dense && (dataset->device_type_ == std::string("cuda"));
   OMP_INIT_EX();
   #pragma omp parallel num_threads(outer_num_threads) if (use_parallel_alloc)
   {
@@ -2477,7 +2494,7 @@ void Dataset::CreateValid(const Dataset* dataset) {
       OMP_LOOP_EX_BEGIN();
       std::vector<std::unique_ptr<BinMapper>> bin_mappers;
       bin_mappers.emplace_back(new BinMapper(*(dataset->FeatureBinMapper(i))));
-      feature_groups_[i].reset(new FeatureGroup(&bin_mappers, num_data_));
+      feature_groups_[i].reset(new FeatureGroup(&bin_mappers, num_data_, use_force_dense));
       feature_groups_[i]->ReservePushThreads(outer_num_threads);
       OMP_LOOP_EX_END();
     }
@@ -2508,6 +2525,7 @@ void Dataset::CreateValid(const Dataset* dataset) {
   forced_bin_bounds_ = dataset->forced_bin_bounds_;
   device_type_ = dataset->device_type_;
   gpu_device_id_ = dataset->gpu_device_id_;
+  cuda_compressed_sparse_columns_ = dataset->cuda_compressed_sparse_columns_;
 }
 
 void Dataset::ReSize(data_size_t num_data) {
@@ -2595,6 +2613,7 @@ void Dataset::CopySubrow(const Dataset* fullset,
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = fullset->gpu_device_id_;
+  cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
@@ -2610,9 +2629,10 @@ void Dataset::CopySubrow(const Dataset* fullset,
       }
       cuda_column_data_->CopySubrow(fullset->cuda_column_data(), used_indices, num_used_indices);
     } else {
-      // Parent is host-only or holds compressed sparse columns: upload the
-      // host-subsetted compressed sparse columns lazily on first use without
-      // densifying on GPU.
+      // Parent is host-only: leave it that way. The child uploads its own
+      // rows on first device use, so subsetting a freshly loaded dataset
+      // never needs two copies resident. A parent with compressed sparse
+      // columns takes this path too: the device gather reads dense columns.
       metadata_.CreateCUDAMetadata(gpu_device_id_);
       ReleaseCUDAColumnData();
     }
@@ -2629,6 +2649,7 @@ void Dataset::CopySubrowToDevice(const Dataset* fullset,
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = gpu_device_id;
+  cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
@@ -2721,6 +2742,25 @@ bool Dataset::SetDoubleField(const char* field_name, const double* field_data,
   name = Common::Trim(name);
   if (name == std::string("init_score")) {
     metadata_.SetInitScore(field_data, num_element);
+    metadata_.SetInitScoreIsOffset(false);
+  } else if (name == std::string("offset")) {
+    for (data_size_t i = 0; i < num_element; ++i) {
+      if (!std::isfinite(field_data[i])) {
+        Log::Fatal("offset must contain finite values, found %g at index %d", field_data[i], i);
+      }
+    }
+    metadata_.SetInitScore(field_data, num_element);
+    metadata_.SetInitScoreIsOffset(num_element > 0);
+  } else if (name == std::string("exposure")) {
+    std::vector<double> log_exp(static_cast<size_t>(num_element));
+    for (data_size_t i = 0; i < num_element; ++i) {
+      if (!std::isfinite(field_data[i]) || !(field_data[i] > 0.0)) {
+        Log::Fatal("exposure must contain finite strictly positive values, found %g at index %d", field_data[i], i);
+      }
+      log_exp[static_cast<size_t>(i)] = std::log(field_data[i]);
+    }
+    metadata_.SetInitScore(log_exp.data(), num_element);
+    metadata_.SetInitScoreIsOffset(num_element > 0);
   } else {
     return false;
   }
@@ -2785,6 +2825,14 @@ bool Dataset::GetDoubleField(const char* field_name, data_size_t* out_len,
   if (name == std::string("init_score")) {
     *out_ptr = metadata_.init_score();
     *out_len = static_cast<data_size_t>(metadata_.num_init_score());
+  } else if (name == std::string("offset")) {
+    if (metadata_.init_score_is_offset()) {
+      *out_ptr = metadata_.init_score();
+      *out_len = static_cast<data_size_t>(metadata_.num_init_score());
+    } else {
+      *out_ptr = nullptr;
+      *out_len = 0;
+    }
   } else {
     return false;
   }
@@ -3071,6 +3119,118 @@ void Dataset::ConstructHistogramsMultiVal(const data_size_t* data_indices,
                                  global_timer);
   share_state->ConstructHistograms<USE_INDICES, ORDERED, USE_QUANT_GRAD, HIST_BITS>(
       data_indices, num_data, gradients, hessians, hist_data);
+}
+
+void Dataset::ConstructHistogramsForFeatureList(
+    const std::vector<int>& inner_features,
+    const data_size_t* data_indices, data_size_t num_data,
+    const score_t* gradients, const score_t* hessians,
+    score_t* ordered_gradients, score_t* ordered_hessians,
+    TrainingShareStates* share_state, hist_t* hist_data) const {
+  if (inner_features.empty() || num_data <= 0) return;
+  auto& used_dense_group = share_state->used_dense_group_scratch();
+  used_dense_group.clear();
+  int multi_val_group_id = -1;
+  for (int fidx : inner_features) {
+    const int group = feature2group_[fidx];
+    if (feature_groups_[group]->is_multi_val_) {
+      multi_val_group_id = group;
+    } else if (used_dense_group.empty() || used_dense_group.back() != group) {
+      used_dense_group.push_back(group);
+    }
+  }
+  if (used_dense_group.size() > 1) {
+    std::sort(used_dense_group.begin(), used_dense_group.end());
+    used_dense_group.erase(std::unique(used_dense_group.begin(), used_dense_group.end()),
+                           used_dense_group.end());
+  }
+  const int num_used_dense_group = static_cast<int>(used_dense_group.size());
+  const bool use_indices = (data_indices != nullptr);
+  const bool use_hessian = !share_state->is_constant_hessian;
+  const score_t* ptr_ordered_grad = gradients;
+  const score_t* ptr_ordered_hess = hessians;
+  if (num_used_dense_group > 0) {
+    if (use_indices) {
+      if (use_hessian) {
+        for (data_size_t i = 0; i < num_data; ++i) {
+          const data_size_t idx = data_indices[i];
+          ordered_gradients[i] = gradients[idx];
+          ordered_hessians[i] = hessians[idx];
+        }
+        ptr_ordered_grad = ordered_gradients;
+        ptr_ordered_hess = ordered_hessians;
+      } else {
+        for (data_size_t i = 0; i < num_data; ++i) {
+          ordered_gradients[i] = gradients[data_indices[i]];
+        }
+        ptr_ordered_grad = ordered_gradients;
+      }
+    }
+    const int hist_threads = share_state->num_threads;
+    OMP_INIT_EX();
+    #pragma omp parallel for schedule(static) num_threads(hist_threads) if (num_used_dense_group >= 4)
+    for (int gi = 0; gi < num_used_dense_group; ++gi) {
+      OMP_LOOP_EX_BEGIN();
+      const int group = used_dense_group[gi];
+      const int num_bin = feature_groups_[group]->num_total_bin_;
+      hist_t* data_ptr = hist_data + group_bin_boundaries_[group] * 2;
+      std::memset(reinterpret_cast<void*>(data_ptr), 0, num_bin * kHistEntrySize);
+      if (use_hessian) {
+        if (use_indices) {
+          feature_groups_[group]->bin_data_->ConstructHistogram(
+              data_indices, 0, num_data, ptr_ordered_grad, ptr_ordered_hess, data_ptr);
+        } else {
+          feature_groups_[group]->bin_data_->ConstructHistogram(
+              0, num_data, ptr_ordered_grad, ptr_ordered_hess, data_ptr);
+        }
+      } else {
+        bool used_double_count = false;
+        if (use_indices) {
+          used_double_count = feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+              data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+          if (!used_double_count) {
+            feature_groups_[group]->bin_data_->ConstructHistogram(
+                data_indices, 0, num_data, ptr_ordered_grad, data_ptr);
+          }
+        } else {
+          used_double_count = feature_groups_[group]->bin_data_->ConstructHistogramDoubleCount(
+              0, num_data, ptr_ordered_grad, data_ptr);
+          if (!used_double_count) {
+            feature_groups_[group]->bin_data_->ConstructHistogram(
+                0, num_data, ptr_ordered_grad, data_ptr);
+          }
+        }
+        if (used_double_count) {
+          const double const_hess = static_cast<double>(hessians[0]);
+          for (int i = 0; i < num_bin * 2; i += 2) {
+            data_ptr[i + 1] *= const_hess;
+          }
+        } else {
+          auto cnt_dst = reinterpret_cast<hist_cnt_t*>(data_ptr + 1);
+          for (int i = 0; i < num_bin * 2; i += 2) {
+            data_ptr[i + 1] = static_cast<double>(cnt_dst[i]) * hessians[0];
+          }
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  }
+  if (multi_val_group_id >= 0) {
+    hist_t* mv_ptr = hist_data + group_bin_boundaries_[multi_val_group_id] * 2;
+    if (use_indices) {
+      if (num_used_dense_group > 0) {
+        ConstructHistogramsMultiVal<true, true, false, 0>(
+            data_indices, num_data, ptr_ordered_grad, ptr_ordered_hess, share_state, mv_ptr);
+      } else {
+        ConstructHistogramsMultiVal<true, false, false, 0>(
+            data_indices, num_data, gradients, hessians, share_state, mv_ptr);
+      }
+    } else {
+      ConstructHistogramsMultiVal<false, false, false, 0>(
+          data_indices, num_data, gradients, hessians, share_state, mv_ptr);
+    }
+  }
 }
 
 template <bool USE_INDICES, bool USE_HESSIAN, bool USE_QUANT_GRAD, int HIST_BITS>
@@ -3732,6 +3892,7 @@ void Dataset::CreateCUDAColumnData() const {
   // non-null object with no columns in it.
   std::unique_ptr<CUDAColumnData> column_data_holder(
       new CUDAColumnData(num_data_, gpu_device_id_));
+  column_data_holder->set_compress_sparse_columns(cuda_compressed_sparse_columns_);
   int num_columns = 0;
   std::vector<const void*> column_data;
   std::vector<BinIterator*> column_bin_iterator;

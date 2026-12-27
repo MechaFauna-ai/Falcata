@@ -1,0 +1,4 @@
+# Pinned benchmark environment for Feature 9 (Multi-label & multi-output)
+numpy==2.3.5
+scikit-learn==1.9.1
+xgboost==3.5.0

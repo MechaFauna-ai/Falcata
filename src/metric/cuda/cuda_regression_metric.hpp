@@ -216,6 +216,131 @@ class CUDATweedieMetric : public CUDARegressionMetricInterface<TweedieMetric, CU
   const double tweedie_variance_power_;
 };
 
+class CUDAPoissonDevianceMetric : public CUDARegressionMetricInterface<PoissonDevianceMetric, CUDAPoissonDevianceMetric> {
+ public:
+  explicit CUDAPoissonDevianceMetric(const Config& config);
+
+  virtual ~CUDAPoissonDevianceMetric() {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+  __device__ inline static double MetricOnPointCUDA(label_t label, double score, double /*alpha*/) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double log_term = (y > 0.0) ? y * log(y / mu) : 0.0;
+    const double dev = 2.0 * (log_term - (y - mu));
+    return dev > 0.0 ? dev : 0.0;
+  }
+};
+
+class CUDAMeanGammaDevianceMetric : public CUDARegressionMetricInterface<MeanGammaDevianceMetric, CUDAMeanGammaDevianceMetric> {
+ public:
+  explicit CUDAMeanGammaDevianceMetric(const Config& config);
+
+  virtual ~CUDAMeanGammaDevianceMetric() {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+  __device__ inline static double MetricOnPointCUDA(label_t label, double score, double /*alpha*/) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double ratio = y / mu;
+    const double dev = 2.0 * (ratio - log(ratio) - 1.0);
+    return dev > 0.0 ? dev : 0.0;
+  }
+};
+
+class CUDATweedieDevianceMetric : public CUDARegressionMetricInterface<TweedieDevianceMetric, CUDATweedieDevianceMetric> {
+ public:
+  explicit CUDATweedieDevianceMetric(const Config& config);
+
+  virtual ~CUDATweedieDevianceMetric() {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+  __device__ inline static double MetricOnPointCUDA(label_t label, double score, double tweedie_variance_power) {
+    const double p = tweedie_variance_power;
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    if (fabs(p - 1.0) < 1e-12) {
+      const double log_term = (y > 0.0) ? y * log(y / mu) : 0.0;
+      const double dev = 2.0 * (log_term - (y - mu));
+      return dev > 0.0 ? dev : 0.0;
+    }
+    const double term1 = (y > 0.0) ? (pow(y, 2.0 - p) / ((1.0 - p) * (2.0 - p))) : 0.0;
+    const double term2 = (y * pow(mu, 1.0 - p)) / (1.0 - p);
+    const double term3 = pow(mu, 2.0 - p) / (2.0 - p);
+    const double dev = 2.0 * (term1 - term2 + term3);
+    return dev > 0.0 ? dev : 0.0;
+  }
+
+  double GetParamFromConfig() const override {
+    return tweedie_variance_power_;
+  }
+
+ private:
+  const double tweedie_variance_power_;
+};
+
+class CUDANegBinMetric : public CUDARegressionMetricInterface<NegBinMetric, CUDANegBinMetric> {
+ public:
+  explicit CUDANegBinMetric(const Config& config);
+
+  virtual ~CUDANegBinMetric() {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+  __device__ inline static double MetricOnPointCUDA(label_t label, double score, double r) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double log_mu_r = log(mu + r);
+    double nll = lgamma(r) + lgamma(y + 1.0) - lgamma(y + r) + r * (log_mu_r - log(r));
+    if (y > 0.0) {
+      nll += y * (log_mu_r - log(mu));
+    }
+    return nll;
+  }
+
+  double GetParamFromConfig() const override {
+    return active_dispersion_;
+  }
+
+ private:
+  const double default_dispersion_;
+  mutable double active_dispersion_;
+};
+
+class CUDANegBinDevianceMetric : public CUDARegressionMetricInterface<NegBinDevianceMetric, CUDANegBinDevianceMetric> {
+ public:
+  explicit CUDANegBinDevianceMetric(const Config& config);
+
+  virtual ~CUDANegBinDevianceMetric() {}
+
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
+
+  __device__ inline static double MetricOnPointCUDA(label_t label, double score, double r) {
+    const double eps = 1e-10;
+    const double mu = score < eps ? eps : score;
+    const double y = static_cast<double>(label);
+    const double t1 = (y > 0.0) ? y * log(y / mu) : 0.0;
+    const double t2 = (y + r) * log((y + r) / (mu + r));
+    const double dev = 2.0 * (t1 - t2);
+    return dev > 0.0 ? dev : 0.0;
+  }
+
+  double GetParamFromConfig() const override {
+    return active_dispersion_;
+  }
+
+ private:
+  const double default_dispersion_;
+  mutable double active_dispersion_;
+};
+
 class CUDAR2Metric : public CUDAPointwiseMetricInterface<R2Metric, CUDAR2Metric> {
  public:
   explicit CUDAR2Metric(const Config& config);

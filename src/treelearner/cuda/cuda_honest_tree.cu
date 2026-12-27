@@ -65,6 +65,7 @@ template <bool USE_INDICES>
 __global__ void HonestSplitCountKernel(
     const data_size_t* __restrict__ active_indices,
     const data_size_t num_active,
+    const data_size_t row_offset,
     const uint64_t key_base,
     const uint64_t est_thresh,
     uint8_t* __restrict__ is_est,
@@ -77,7 +78,8 @@ __global__ void HonestSplitCountKernel(
   int32_t sc = 0, ec = 0;
   if (i < num_active) {
     const data_size_t row = USE_INDICES ? __ldg(active_indices + i) : i;
-    const uint64_t h = HonestMix64(key_base ^ (static_cast<uint64_t>(row) * 0x9e3779b97f4a7c15ULL));
+    const uint64_t global_row = static_cast<uint64_t>(row) + static_cast<uint64_t>(row_offset);
+    const uint64_t h = HonestMix64(key_base ^ (global_row * 0x9e3779b97f4a7c15ULL));
     const bool est = (h < est_thresh);
     is_est[i] = est ? 1u : 0u;
     sc = est ? 0 : 1;
@@ -314,29 +316,44 @@ bool CUDAHonestTreeHelper::SplitActiveIndices(
     const uint64_t sep_id,
     const double est_ratio,
     const bool fixed_separation,
-    cudaStream_t stream) {
-  if (num_active < 2) {
+    cudaStream_t stream,
+    const data_size_t row_offset
+#ifdef USE_NCCL
+    , ncclComm_t nccl_comm
+#endif
+) {
+#ifdef USE_NCCL
+  const bool use_nccl = (nccl_comm != nullptr);
+#else
+  const bool use_nccl = false;
+#endif  // USE_NCCL
+  if (!use_nccl && num_active < 2) {
     fixed_cache_valid_ = false;
     num_struct_ = num_active;
     num_est_ = 0;
+    global_num_struct_ = num_active;
+    global_num_est_ = 0;
     return false;
   }
   if (fixed_separation && active_indices == nullptr && fixed_cache_valid_ &&
       cached_num_active_ == num_active && cached_seed_ == honest_seed &&
       cached_ratio_ == est_ratio) {
-    return (num_struct_ > 0 && num_est_ > 0);
+    return (global_num_struct_ > 0 && global_num_est_ > 0);
   }
   // Invalidate cached fixed separation before overwriting the shared partition buffers.
   fixed_cache_valid_ = false;
 
-  const size_t n_u = static_cast<size_t>(num_active);
-  if (d_struct_indices_.Size() < n_u) {
-    d_struct_indices_.Resize(n_u);
-    d_est_indices_.Resize(n_u);
+  const size_t n_u = static_cast<size_t>(std::max<data_size_t>(0, num_active));
+  const size_t min_alloc = std::max<size_t>(1, n_u);
+  if (d_struct_indices_.Size() < min_alloc) {
+    d_struct_indices_.Resize(min_alloc);
+    d_est_indices_.Resize(min_alloc);
+  }
+  if (n_u > 0 && d_is_est_.Size() < n_u) {
     d_is_est_.Resize(n_u);
     d_est_leaf_ids_.Resize(n_u);
   }
-  const int n_blocks = std::max<int>(1, CUDABlockCount(num_active, kHonestBlockSize));
+  const int n_blocks = std::max<int>(1, CUDABlockCount(std::max<data_size_t>(1, num_active), kHonestBlockSize));
   if (d_block_struct_cnt_.Size() < static_cast<size_t>(n_blocks)) {
     d_block_struct_cnt_.Resize(static_cast<size_t>(n_blocks));
     d_block_est_cnt_.Resize(static_cast<size_t>(n_blocks));
@@ -354,61 +371,76 @@ bool CUDAHonestTreeHelper::SplitActiveIndices(
                                   ? UINT64_MAX
                                   : static_cast<uint64_t>(scaled);
 
-  if (active_indices != nullptr) {
-    HonestSplitCountKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        active_indices, num_active, key_base, est_thresh,
-        d_is_est_.RawData(), d_block_struct_cnt_.RawData(),
-        d_block_est_cnt_.RawData(), d_totals_.RawData());
-  } else {
-    HonestSplitCountKernel<false><<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        nullptr, num_active, key_base, est_thresh,
-        d_is_est_.RawData(), d_block_struct_cnt_.RawData(),
-        d_block_est_cnt_.RawData(), d_totals_.RawData());
+  if (num_active > 0) {
+    if (active_indices != nullptr) {
+      HonestSplitCountKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          active_indices, num_active, row_offset, key_base, est_thresh,
+          d_is_est_.RawData(), d_block_struct_cnt_.RawData(),
+          d_block_est_cnt_.RawData(), d_totals_.RawData());
+    } else {
+      HonestSplitCountKernel<false><<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          nullptr, num_active, row_offset, key_base, est_thresh,
+          d_is_est_.RawData(), d_block_struct_cnt_.RawData(),
+          d_block_est_cnt_.RawData(), d_totals_.RawData());
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
   int32_t totals[2] = {0, 0};
-  std::vector<int32_t> h_sc(static_cast<size_t>(n_blocks));
-  std::vector<int32_t> h_ec(static_cast<size_t>(n_blocks));
-  CopyFromCUDADeviceToHostAsync<int32_t>(totals, d_totals_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
-  CopyFromCUDADeviceToHostAsync<int32_t>(h_sc.data(), d_block_struct_cnt_.RawDataReadOnly(),
-                                         static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
-  CopyFromCUDADeviceToHostAsync<int32_t>(h_ec.data(), d_block_est_cnt_.RawDataReadOnly(),
-                                         static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
+  std::vector<int32_t> h_sc(static_cast<size_t>(n_blocks), 0);
+  std::vector<int32_t> h_ec(static_cast<size_t>(n_blocks), 0);
+  if (num_active > 0) {
+    CopyFromCUDADeviceToHostAsync<int32_t>(totals, d_totals_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(h_sc.data(), d_block_struct_cnt_.RawDataReadOnly(),
+                                           static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(h_ec.data(), d_block_est_cnt_.RawDataReadOnly(),
+                                           static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
+  }
+  int32_t global_totals[2] = {0, 0};
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<int32_t>(d_totals_.RawDataReadOnly(), d_totals_.RawData(), 2, ncclInt32, ncclSum, nccl_comm, stream);
+    CopyFromCUDADeviceToHostAsync<int32_t>(global_totals, d_totals_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
+  }
+#endif  // USE_NCCL
   SynchronizeCUDAStream(stream, __FILE__, __LINE__);
 
   num_struct_ = totals[0];
   num_est_ = totals[1];
-  if (num_struct_ <= 0 || num_est_ <= 0) {
+  global_num_struct_ = use_nccl ? global_totals[0] : totals[0];
+  global_num_est_ = use_nccl ? global_totals[1] : totals[1];
+  if (global_num_struct_ <= 0 || global_num_est_ <= 0) {
     return false;
   }
 
-  int32_t s_off = 0, e_off = 0;
-  for (int b = 0; b < n_blocks; ++b) {
-    const int32_t cs = h_sc[static_cast<size_t>(b)];
-    const int32_t ce = h_ec[static_cast<size_t>(b)];
-    h_sc[static_cast<size_t>(b)] = s_off;
-    h_ec[static_cast<size_t>(b)] = e_off;
-    s_off += cs;
-    e_off += ce;
-  }
-  CopyFromHostToCUDADeviceAsync<int32_t>(d_block_struct_cnt_.RawData(), h_sc.data(),
-                                         static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
-  CopyFromHostToCUDADeviceAsync<int32_t>(d_block_est_cnt_.RawData(), h_ec.data(),
-                                         static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
+  if (num_active > 0) {
+    int32_t s_off = 0, e_off = 0;
+    for (int b = 0; b < n_blocks; ++b) {
+      const int32_t cs = h_sc[static_cast<size_t>(b)];
+      const int32_t ce = h_ec[static_cast<size_t>(b)];
+      h_sc[static_cast<size_t>(b)] = s_off;
+      h_ec[static_cast<size_t>(b)] = e_off;
+      s_off += cs;
+      e_off += ce;
+    }
+    CopyFromHostToCUDADeviceAsync<int32_t>(d_block_struct_cnt_.RawData(), h_sc.data(),
+                                           static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
+    CopyFromHostToCUDADeviceAsync<int32_t>(d_block_est_cnt_.RawData(), h_ec.data(),
+                                           static_cast<size_t>(n_blocks), stream, __FILE__, __LINE__);
 
-  if (active_indices != nullptr) {
-    HonestScatterIndicesKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        active_indices, num_active, d_is_est_.RawDataReadOnly(),
-        d_block_struct_cnt_.RawDataReadOnly(), d_block_est_cnt_.RawDataReadOnly(),
-        d_struct_indices_.RawData(), d_est_indices_.RawData());
-  } else {
-    HonestScatterIndicesKernel<false><<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        nullptr, num_active, d_is_est_.RawDataReadOnly(),
-        d_block_struct_cnt_.RawDataReadOnly(), d_block_est_cnt_.RawDataReadOnly(),
-        d_struct_indices_.RawData(), d_est_indices_.RawData());
+    if (active_indices != nullptr) {
+      HonestScatterIndicesKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          active_indices, num_active, d_is_est_.RawDataReadOnly(),
+          d_block_struct_cnt_.RawDataReadOnly(), d_block_est_cnt_.RawDataReadOnly(),
+          d_struct_indices_.RawData(), d_est_indices_.RawData());
+    } else {
+      HonestScatterIndicesKernel<false><<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          nullptr, num_active, d_is_est_.RawDataReadOnly(),
+          d_block_struct_cnt_.RawDataReadOnly(), d_block_est_cnt_.RawDataReadOnly(),
+          d_struct_indices_.RawData(), d_est_indices_.RawData());
+    }
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
   if (fixed_separation && active_indices == nullptr) {
     fixed_cache_valid_ = true;
@@ -427,12 +459,16 @@ void CUDAHonestTreeHelper::ReestimateLeaves(
     const score_t* gradients,
     const score_t* hessians,
     const bool is_constant_hessian,
-    cudaStream_t stream) {
+    cudaStream_t stream
+#ifdef USE_NCCL
+    , ncclComm_t nccl_comm
+#endif
+) {
   CHECK_NOTNULL(tree);
   CHECK_NOTNULL(train_data);
   CHECK_NOTNULL(column_data);
   CHECK_NOTNULL(config);
-  if (num_est_ <= 0 || tree->num_leaves() <= 0) {
+  if (global_num_est_ <= 0 || tree->num_leaves() <= 0) {
     return;
   }
 
@@ -513,43 +549,56 @@ void CUDAHonestTreeHelper::ReestimateLeaves(
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_hess_.RawData(), 0, static_cast<size_t>(num_leaves) * sizeof(double), stream));
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_leaf_cnt_.RawData(), 0, static_cast<size_t>(num_leaves) * sizeof(int32_t), stream));
 
-  const int n_blocks = std::max<int>(1, CUDABlockCount(num_est_, kHonestBlockSize));
-  if (config != nullptr && config->deterministic) {
-    HonestAssignEstLeavesKernel<<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        d_est_indices_.RawDataReadOnly(), num_est_,
-        num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
-        h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
-        num_leaves, d_est_leaf_ids_.RawData());
-    CUDASUCCESS_OR_FATAL(cudaGetLastError());
-    if (is_constant_hessian) {
-      HonestReduceLeavesDetKernel<true><<<num_leaves, kHonestBlockSize, 0, stream>>>(
-          d_est_indices_.RawDataReadOnly(), d_est_leaf_ids_.RawDataReadOnly(), num_est_,
-          gradients, hessians,
-          d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData());
+  if (num_est_ > 0) {
+    const int n_blocks = std::max<int>(1, CUDABlockCount(num_est_, kHonestBlockSize));
+    if (config != nullptr && config->deterministic) {
+      HonestAssignEstLeavesKernel<<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          d_est_indices_.RawDataReadOnly(), num_est_,
+          num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
+          h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
+          num_leaves, d_est_leaf_ids_.RawData());
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      if (is_constant_hessian) {
+        HonestReduceLeavesDetKernel<true><<<num_leaves, kHonestBlockSize, 0, stream>>>(
+            d_est_indices_.RawDataReadOnly(), d_est_leaf_ids_.RawDataReadOnly(), num_est_,
+            gradients, hessians,
+            d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData());
+      } else {
+        HonestReduceLeavesDetKernel<false><<<num_leaves, kHonestBlockSize, 0, stream>>>(
+            d_est_indices_.RawDataReadOnly(), d_est_leaf_ids_.RawDataReadOnly(), num_est_,
+            gradients, hessians,
+            d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData());
+      }
+    } else if (is_constant_hessian) {
+      HonestEstimateLeavesKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          d_est_indices_.RawDataReadOnly(), num_est_,
+          num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
+          h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
+          num_leaves, gradients, hessians,
+          d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData(),
+          d_est_leaf_ids_.RawData());
     } else {
-      HonestReduceLeavesDetKernel<false><<<num_leaves, kHonestBlockSize, 0, stream>>>(
-          d_est_indices_.RawDataReadOnly(), d_est_leaf_ids_.RawDataReadOnly(), num_est_,
-          gradients, hessians,
-          d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData());
+      HonestEstimateLeavesKernel<false><<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          d_est_indices_.RawDataReadOnly(), num_est_,
+          num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
+          h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
+          num_leaves, gradients, hessians,
+          d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData(),
+          d_est_leaf_ids_.RawData());
     }
-  } else if (is_constant_hessian) {
-    HonestEstimateLeavesKernel<true><<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        d_est_indices_.RawDataReadOnly(), num_est_,
-        num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
-        h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
-        num_leaves, gradients, hessians,
-        d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData(),
-        d_est_leaf_ids_.RawData());
-  } else {
-    HonestEstimateLeavesKernel<false><<<n_blocks, kHonestBlockSize, 0, stream>>>(
-        d_est_indices_.RawDataReadOnly(), num_est_,
-        num_nodes > 0 ? d_nodes_.RawDataReadOnly() : nullptr,
-        h_cat_words.empty() ? nullptr : d_cat_words_.RawDataReadOnly(),
-        num_leaves, gradients, hessians,
-        d_leaf_grad_.RawData(), d_leaf_hess_.RawData(), d_leaf_cnt_.RawData(),
-        d_est_leaf_ids_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<double>(d_leaf_grad_.RawDataReadOnly(), d_leaf_grad_.RawData(),
+                          static_cast<size_t>(num_leaves), ncclFloat64, ncclSum, nccl_comm, stream);
+    NCCLAllReduce<double>(d_leaf_hess_.RawDataReadOnly(), d_leaf_hess_.RawData(),
+                          static_cast<size_t>(num_leaves), ncclFloat64, ncclSum, nccl_comm, stream);
+    NCCLAllReduce<int32_t>(d_leaf_cnt_.RawDataReadOnly(), d_leaf_cnt_.RawData(),
+                           static_cast<size_t>(num_leaves), ncclInt32, ncclSum, nccl_comm, stream);
+  }
+#endif  // USE_NCCL
 
   std::vector<double> h_lg(static_cast<size_t>(num_leaves));
   std::vector<double> h_lh(static_cast<size_t>(num_leaves));
@@ -671,23 +720,29 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     std::vector<data_size_t>* out_bucket_starts,
     std::vector<data_size_t>* out_bucket_counts,
     std::vector<int>* out_leaf_to_bucket,
-    std::vector<std::vector<int>>* out_disjoint_batches) {
+    std::vector<std::vector<int>>* out_disjoint_batches
+#ifdef USE_NCCL
+    , ncclComm_t nccl_comm
+#endif
+) {
   const int num_leaves = (tree != nullptr) ? tree->num_leaves() : 0;
   out_host_sorted_indices->clear();
   out_bucket_starts->clear();
   out_bucket_counts->clear();
   out_leaf_to_bucket->assign(static_cast<size_t>(std::max(0, num_leaves)), -1);
   out_disjoint_batches->clear();
-  if (num_est_ <= 0 || num_leaves <= 0) {
+  if (global_num_est_ <= 0 || num_leaves <= 0) {
     return;
   }
-  std::vector<data_size_t> h_est_idx(static_cast<size_t>(num_est_));
-  std::vector<int32_t> h_est_leaf(static_cast<size_t>(num_est_));
-  CopyFromCUDADeviceToHostAsync<data_size_t>(
-      h_est_idx.data(), d_est_indices_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
-  CopyFromCUDADeviceToHostAsync<int32_t>(
-      h_est_leaf.data(), d_est_leaf_ids_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
-  SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  std::vector<data_size_t> h_est_idx(static_cast<size_t>(std::max<data_size_t>(0, num_est_)));
+  std::vector<int32_t> h_est_leaf(static_cast<size_t>(std::max<data_size_t>(0, num_est_)));
+  if (num_est_ > 0) {
+    CopyFromCUDADeviceToHostAsync<data_size_t>(
+        h_est_idx.data(), d_est_indices_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(
+        h_est_leaf.data(), d_est_leaf_ids_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  }
 
   std::vector<data_size_t> leaf_counts(static_cast<size_t>(num_leaves), 0);
   for (data_size_t i = 0; i < num_est_; ++i) {
@@ -696,6 +751,19 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
       ++leaf_counts[static_cast<size_t>(leaf)];
     }
   }
+  std::vector<data_size_t> global_leaf_counts = leaf_counts;
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    CUDAVector<data_size_t> d_lc(static_cast<size_t>(num_leaves));
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        d_lc.RawData(), leaf_counts.data(), static_cast<size_t>(num_leaves), stream, __FILE__, __LINE__);
+    NCCLAllReduce<data_size_t>(d_lc.RawDataReadOnly(), d_lc.RawData(),
+                               static_cast<size_t>(num_leaves), ncclInt32, ncclSum, nccl_comm, stream);
+    CopyFromCUDADeviceToHostAsync<data_size_t>(
+        global_leaf_counts.data(), d_lc.RawDataReadOnly(), static_cast<size_t>(num_leaves), stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+  }
+#endif  // USE_NCCL
 
   // Compute DFS leaf order, parent links, and node depths so every internal subtree is one
   // contiguous range inside [0, num_est_) with zero row duplication.
@@ -753,17 +821,18 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
   for (int l : dfs_leaves) {
     leaf_starts[static_cast<size_t>(l)] = offset;
     cursor[static_cast<size_t>(l)] = offset;
-    const data_size_t cnt = leaf_counts[static_cast<size_t>(l)];
-    if (cnt > 0) {
+    const data_size_t local_cnt = leaf_counts[static_cast<size_t>(l)];
+    const data_size_t global_cnt = global_leaf_counts[static_cast<size_t>(l)];
+    if (global_cnt > 0) {
       const int bucket_id = static_cast<int>(out_bucket_starts->size());
       (*out_leaf_to_bucket)[static_cast<size_t>(l)] = bucket_id;
       out_bucket_starts->push_back(offset);
-      out_bucket_counts->push_back(cnt);
+      out_bucket_counts->push_back(local_cnt);
       leaf_batch.push_back(bucket_id);
     } else {
       has_empty_leaf = true;
     }
-    offset += cnt;
+    offset += local_cnt;
   }
   out_host_sorted_indices->resize(static_cast<size_t>(offset));
   for (data_size_t i = 0; i < num_est_; ++i) {
@@ -777,12 +846,13 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     out_disjoint_batches->push_back(std::move(leaf_batch));
   }
 
-  // For empty estimation leaves, register their nearest-nonempty ancestor subtrees.
+  // For globally empty estimation leaves, register their nearest globally-nonempty ancestor subtrees.
   // Each ancestor subtree is an exact contiguous slice [node_start[u], node_start[u] + node_cnt[u])
   // inside out_host_sorted_indices, and ancestors at the same depth are pairwise disjoint.
-  if (has_empty_leaf && num_leaves > 1 && offset > 0) {
+  if (has_empty_leaf && num_leaves > 1 && global_num_est_ > 0) {
     std::vector<data_size_t> node_start(static_cast<size_t>(n_nodes), 0);
     std::vector<data_size_t> node_cnt(static_cast<size_t>(n_nodes), 0);
+    std::vector<data_size_t> global_node_cnt(static_cast<size_t>(n_nodes), 0);
     for (auto it = bfs.rbegin(); it != bfs.rend(); ++it) {
       const int u = *it;
       const int lc = tree->left_child(u);
@@ -791,8 +861,11 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
       const data_size_t l_cnt = (lc >= 0) ? node_cnt[static_cast<size_t>(lc)] : leaf_counts[static_cast<size_t>(~lc)];
       const data_size_t r_start = (rc >= 0) ? node_start[static_cast<size_t>(rc)] : leaf_starts[static_cast<size_t>(~rc)];
       const data_size_t r_cnt = (rc >= 0) ? node_cnt[static_cast<size_t>(rc)] : leaf_counts[static_cast<size_t>(~rc)];
+      const data_size_t gl_cnt = (lc >= 0) ? global_node_cnt[static_cast<size_t>(lc)] : global_leaf_counts[static_cast<size_t>(~lc)];
+      const data_size_t gr_cnt = (rc >= 0) ? global_node_cnt[static_cast<size_t>(rc)] : global_leaf_counts[static_cast<size_t>(~rc)];
       node_start[static_cast<size_t>(u)] = (l_cnt > 0) ? l_start : r_start;
       node_cnt[static_cast<size_t>(u)] = l_cnt + r_cnt;
+      global_node_cnt[static_cast<size_t>(u)] = gl_cnt + gr_cnt;
     }
     std::unordered_map<int, int> ancestor_to_bucket;
     std::unordered_map<int, std::vector<int>> depth_to_buckets;
@@ -800,7 +873,7 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     for (int l = 0; l < num_leaves; ++l) {
       if ((*out_leaf_to_bucket)[static_cast<size_t>(l)] >= 0) continue;
       int u = leaf_parent_arr[static_cast<size_t>(l)];
-      while (u >= 0 && node_cnt[static_cast<size_t>(u)] == 0) {
+      while (u >= 0 && global_node_cnt[static_cast<size_t>(u)] == 0) {
         u = node_parent[static_cast<size_t>(u)];
       }
       if (u < 0) continue;

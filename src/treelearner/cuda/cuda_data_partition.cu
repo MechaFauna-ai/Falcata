@@ -2943,13 +2943,13 @@ void CUDADataPartition::UploadPostPruneMapAsync(const std::vector<int>& old_to_n
       } else {
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_map_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_map_));
       pinned_post_prune_map_ = nullptr;
       pinned_post_prune_map_cap_ = 0;
     }
     const size_t cap = std::max<size_t>(n, std::max<size_t>(static_cast<size_t>(num_leaves_), 256));
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_post_prune_map_),
-                                       cap * sizeof(int), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_post_prune_map_),
+                                       cap * sizeof(int)));
     pinned_post_prune_map_cap_ = cap;
   }
   std::memcpy(pinned_post_prune_map_, old_to_new_leaf.data(), n * sizeof(int));
@@ -3250,6 +3250,10 @@ __global__ void AddPredictionToScoreMappedKernel(
 void CUDADataPartition::LaunchAddPredictionToScoreKernel(const double* leaf_value, double* cuda_scores) {
   global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
   const data_size_t num_data_in_root = root_num_data();
+  if (num_data_in_root <= 0) {
+    global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+    return;
+  }
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   if (!post_prune_leaf_map_active_) {
     // cuda_plan key pdl_level_chain: a programmatic dependent of the kernel before it (the leaf value shrinkage)
@@ -3286,6 +3290,10 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
   const double* leaf_values_vec, const int leaf_value_dim, double* cuda_scores) {
   global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
   const data_size_t num_data_in_root = root_num_data();
+  if (num_data_in_root <= 0) {
+    global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+    return;
+  }
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   if (use_bagging_) {
     AddPredictionToScoreVectorKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
@@ -3465,7 +3473,7 @@ void CUDADataPartition::ReleaseSeqEvalStaging() {
       seq_eval_events_[i] = nullptr;
     }
     if (seq_eval_host_slots_[i] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(seq_eval_host_slots_[i]));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[i]));
       seq_eval_host_slots_[i] = nullptr;
     }
     seq_eval_host_caps_[i] = 0;
@@ -3525,13 +3533,13 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
   }
   if (seq_eval_host_caps_[slot] < static_cast<size_t>(num_nodes)) {
     if (seq_eval_host_slots_[slot] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(seq_eval_host_slots_[slot]));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[slot]));
       seq_eval_host_slots_[slot] = nullptr;
     }
     const size_t new_cap = std::max<size_t>(static_cast<size_t>(num_nodes),
                                             std::max<size_t>(seq_eval_host_caps_[slot] * 2, 1024));
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&seq_eval_host_slots_[slot]),
-                                       new_cap * sizeof(CUDASeqEvalNode), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&seq_eval_host_slots_[slot]),
+                                       new_cap * sizeof(CUDASeqEvalNode)));
     seq_eval_host_caps_[slot] = new_cap;
   }
   CUDASeqEvalNode* host_nodes = seq_eval_host_slots_[slot];

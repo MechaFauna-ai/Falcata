@@ -40,6 +40,33 @@ int FLC_IsolationForestFit(const float* data_row_major,
   API_END();
 }
 
+int FLC_IsolationForestFitEx(const float* data_row_major,
+                             int64_t nrow,
+                             int32_t ncol,
+                             int32_t num_trees,
+                             int32_t max_samples,
+                             int32_t max_depth,
+                             int32_t min_samples_leaf,
+                             int32_t split_axis,
+                             int32_t oblique_num_features,
+                             int32_t max_features,
+                             int32_t bootstrap,
+                             int32_t use_cuda,
+                             int32_t gpu_device_id,
+                             uint64_t seed,
+                             int32_t num_threads,
+                             IsolationForestHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  std::unique_ptr<Falcata::IsolationForestModel> model;
+  Falcata::FitIsolationForestEx(data_row_major, nrow, ncol, num_trees, max_samples, max_depth,
+                                min_samples_leaf, split_axis, oblique_num_features, max_features,
+                                bootstrap, use_cuda, gpu_device_id, seed, num_threads, &model);
+  *out_handle = reinterpret_cast<IsolationForestHandle>(model.release());
+  API_END();
+}
+
 int FLC_IsolationForestScore(IsolationForestHandle handle,
                              const float* data_row_major,
                              int64_t nrow,

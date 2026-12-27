@@ -1,0 +1,1037 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifdef USE_CUDA
+
+#include "cuda_wide_tree_learner.hpp"
+
+#include <Falcata/tree_split_math.h>
+#include <Falcata/utils/log.h>
+#include <Falcata/utils/openmp_wrapper.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace Falcata {
+
+namespace {
+
+constexpr int kWideBlock = 256;
+
+__device__ __forceinline__ uint32_t WideDecodeBin(const uint8_t* __restrict__ col_ptr,
+                                                  const WideFeatureMeta& meta,
+                                                  const data_size_t row) {
+  uint32_t raw = 0u;
+  if (meta.bit_type == 4u) {
+    const uint8_t packed = col_ptr[row >> 1];
+    raw = static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xfu);
+  } else if (meta.bit_type == 8u) {
+    raw = static_cast<uint32_t>(col_ptr[row]);
+  } else {
+    raw = static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(col_ptr)[row]);
+  }
+  if (meta.is_single_feat != 0u) {
+    if (raw == 0u) return meta.most_freq_bin;
+    return (meta.most_freq_bin == 0u) ? raw : (raw - 1u);
+  }
+  if (raw >= meta.min_bin && raw <= meta.max_bin) {
+    return raw - meta.min_bin + meta.offset;
+  }
+  return meta.most_freq_bin;
+}
+
+__device__ __forceinline__ double WideThresholdL1(double s, double l1) {
+  if (l1 <= 0.0) return s;
+  if (s > l1) return s - l1;
+  if (s < -l1) return s + l1;
+  return 0.0;
+}
+
+__device__ __forceinline__ double WideLeafOutput(double sum_g, double sum_h, int32_t cnt,
+                                                 double l1, double l2, double max_delta,
+                                                 double path_smooth, double parent_out) {
+  const double denom = sum_h + l2;
+  if (!(denom > 1e-12)) return 0.0;
+  double out = -WideThresholdL1(sum_g, l1) / denom;
+  if (max_delta > 0.0) {
+    if (out > max_delta) out = max_delta;
+    if (out < -max_delta) out = -max_delta;
+  }
+  if (path_smooth > 1e-12 && cnt > 0) {
+    out = (out * static_cast<double>(cnt) + parent_out * path_smooth) /
+          (static_cast<double>(cnt) + path_smooth);
+  }
+  return out;
+}
+
+__device__ __forceinline__ double WideLeafGain(double sum_g, double sum_h, int32_t cnt,
+                                               double l1, double l2, double max_delta,
+                                               double path_smooth, double parent_out) {
+  const double denom = sum_h + l2;
+  if (!(denom > 1e-12)) return 0.0;
+  if (max_delta <= 0.0 && path_smooth <= 1e-12) {
+    const double g = WideThresholdL1(sum_g, l1);
+    return (g * g) / denom;
+  }
+  const double out = WideLeafOutput(sum_g, sum_h, cnt, l1, l2, max_delta, path_smooth, parent_out);
+  const double abs_out = fabs(out);
+  return -(2.0 * sum_g * out + denom * out * out + 2.0 * l1 * abs_out);
+}
+
+__device__ __forceinline__ uint32_t WideHashU32(uint32_t a, uint32_t b, uint32_t c) {
+  uint32_t h = a * 0x9E3779B1u ^ b * 0x85EBCA77u ^ c * 0xC2B2AE3Du;
+  h ^= h >> 16;
+  h *= 0x7FEB352Du;
+  h ^= h >> 15;
+  h *= 0x846CA68Bu;
+  h ^= h >> 16;
+  return h;
+}
+
+__global__ void WideHistAndSplitKernel(
+    const uint8_t* __restrict__ col_slab,
+    const uint64_t* __restrict__ pair_col_offsets,
+    const WideFeatureMeta* __restrict__ feat_meta,
+    const score_t* __restrict__ gradients,
+    const score_t* __restrict__ hessians,
+    const data_size_t* __restrict__ data_indices,
+    const int32_t* __restrict__ pair_leaf_slot,
+    const int32_t* __restrict__ pair_feat,
+    const data_size_t* __restrict__ active_starts,
+    const data_size_t* __restrict__ active_counts,
+    const double* __restrict__ active_sum_g,
+    const double* __restrict__ active_sum_h,
+    const double* __restrict__ active_parent_out,
+    int32_t total_pairs,
+    int32_t min_data_in_leaf,
+    double min_sum_hessian_in_leaf,
+    double min_gain_to_split,
+    double lambda_l1,
+    double lambda_l2,
+    double max_delta_step,
+    double path_smooth,
+    int32_t extra_trees,
+    uint32_t extra_seed,
+    WideSplitCand* __restrict__ out_cands) {
+  const int32_t pair_idx = static_cast<int32_t>(blockIdx.x);
+  if (pair_idx >= total_pairs) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+  const int32_t slot = pair_leaf_slot[pair_idx];
+  const int32_t feat = pair_feat[pair_idx];
+  const WideFeatureMeta meta = feat_meta[feat];
+  const data_size_t start = active_starts[slot];
+  const data_size_t n_rows = active_counts[slot];
+
+  if (meta.num_bin < 2u || n_rows < 2 * min_data_in_leaf || !(meta.gain_weight > 0.0)) {
+    if (tid == 0) {
+      out_cands[pair_idx].gain = -1e300;
+      out_cands[pair_idx].valid = 0u;
+    }
+    return;
+  }
+
+  __shared__ double s_g[256];
+  __shared__ double s_h[256];
+  __shared__ int32_t s_cnt[256];
+
+  s_g[tid] = 0.0;
+  s_h[tid] = 0.0;
+  s_cnt[tid] = 0;
+  __syncthreads();
+
+  const uint64_t col_off = (pair_col_offsets != nullptr)
+                               ? pair_col_offsets[pair_idx]
+                               : meta.col_byte_offset;
+  const uint8_t* col_ptr = col_slab + col_off;
+
+  for (data_size_t i = tid; i < n_rows; i += kWideBlock) {
+    const data_size_t r = data_indices[start + i];
+    const uint32_t b = WideDecodeBin(col_ptr, meta, r);
+    atomicAdd(&s_g[b], static_cast<double>(gradients[r]));
+    atomicAdd(&s_h[b], static_cast<double>(hessians[r]));
+    atomicAdd(&s_cnt[b], 1);
+  }
+  __syncthreads();
+
+  if (tid != 0) return;
+
+  const double sum_g = active_sum_g[slot];
+  const double sum_h = active_sum_h[slot];
+  const double parent_out = active_parent_out[slot];
+  const double parent_gain = WideLeafGain(sum_g, sum_h, static_cast<int32_t>(n_rows),
+                                          lambda_l1, lambda_l2, max_delta_step,
+                                          path_smooth, parent_out);
+
+  const uint32_t num_bin = meta.num_bin;
+  const bool has_na_bin = (meta.missing_type == 2u);
+  const uint32_t max_num_bin = has_na_bin ? (num_bin - 1u) : num_bin;
+  const uint32_t na_bin = num_bin - 1u;
+  const double na_g = has_na_bin ? s_g[na_bin] : 0.0;
+  const double na_h = has_na_bin ? s_h[na_bin] : 0.0;
+  const int32_t na_cnt = has_na_bin ? s_cnt[na_bin] : 0;
+
+  // Extra-trees: choose 1 random valid threshold bin between min and max occupied finite bins.
+  uint32_t et_lo = 0u;
+  uint32_t et_hi = (max_num_bin > 1u) ? (max_num_bin - 2u) : 0u;
+  if (extra_trees != 0 && max_num_bin >= 2u) {
+    uint32_t first_occ = max_num_bin;
+    uint32_t last_occ = 0u;
+    for (uint32_t b = 0u; b < max_num_bin; ++b) {
+      if (s_cnt[b] > 0) {
+        if (first_occ == max_num_bin) first_occ = b;
+        last_occ = b;
+      }
+    }
+    if (first_occ >= last_occ) {
+      out_cands[pair_idx].gain = -1e300;
+      out_cands[pair_idx].valid = 0u;
+      return;
+    }
+    const uint32_t span = last_occ - first_occ;
+    const uint32_t h = WideHashU32(extra_seed, static_cast<uint32_t>(slot),
+                                   static_cast<uint32_t>(feat));
+    et_lo = first_occ + (h % span);
+    et_hi = et_lo;
+  }
+
+  WideSplitCand best;
+  best.gain = -1e300;
+  best.valid = 0u;
+  best.inner_feat = feat;
+  best.threshold = 0u;
+  best.default_left = 1u;
+
+  auto eval_split = [&](uint32_t th, double lg, double lh, int32_t lc, uint8_t dl) {
+    const int32_t rc = static_cast<int32_t>(n_rows) - lc;
+    if (lc < min_data_in_leaf || rc < min_data_in_leaf) return;
+    const double rg = sum_g - lg;
+    const double rh = sum_h - lh;
+    if (lh < min_sum_hessian_in_leaf || rh < min_sum_hessian_in_leaf) return;
+    const double raw_gain =
+        WideLeafGain(lg, lh, lc, lambda_l1, lambda_l2, max_delta_step, path_smooth, parent_out) +
+        WideLeafGain(rg, rh, rc, lambda_l1, lambda_l2, max_delta_step, path_smooth, parent_out) -
+        parent_gain;
+    const double gain = (raw_gain > 0.0) ? (raw_gain * meta.gain_weight) : raw_gain;
+    if (gain > min_gain_to_split && gain > 1e-12) {
+      if (best.valid == 0u || gain > best.gain + 1e-12 ||
+          (fabs(gain - best.gain) <= 1e-12 &&
+           (th < best.threshold || (th == best.threshold && dl > best.default_left)))) {
+        best.gain = gain;
+        best.left_sum_g = lg;
+        best.left_sum_h = lh;
+        best.right_sum_g = rg;
+        best.right_sum_h = rh;
+        best.left_cnt = lc;
+        best.right_cnt = rc;
+        best.inner_feat = feat;
+        best.threshold = th;
+        best.default_left = dl;
+        best.valid = 1u;
+      }
+    }
+  };
+
+  if (max_num_bin >= 2u) {
+    // Direction 1: default_left = 0 (missing goes right).
+    double lg = 0.0, lh = 0.0;
+    int32_t lc = 0;
+    for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
+      lg += s_g[b];
+      lh += s_h[b];
+      lc += s_cnt[b];
+      if (b < et_lo || b > et_hi) continue;
+      if (meta.missing_type == 1u && b >= meta.default_bin) {
+        // MissingType::Zero with default_left=0 excludes default_bin from left.
+        eval_split(b, lg - s_g[meta.default_bin], lh - s_h[meta.default_bin],
+                   lc - s_cnt[meta.default_bin], 0u);
+      } else {
+        eval_split(b, lg, lh, lc, has_na_bin ? 0u : 1u);
+      }
+    }
+    // Direction 2: default_left = 1 (missing goes left), when NaN or Zero-missing present.
+    if (has_na_bin && na_cnt > 0) {
+      lg = na_g;
+      lh = na_h;
+      lc = na_cnt;
+      for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
+        lg += s_g[b];
+        lh += s_h[b];
+        lc += s_cnt[b];
+        if (b < et_lo || b > et_hi) continue;
+        eval_split(b, lg, lh, lc, 1u);
+      }
+    } else if (meta.missing_type == 1u && s_cnt[meta.default_bin] > 0) {
+      lg = 0.0;
+      lh = 0.0;
+      lc = 0;
+      for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
+        lg += s_g[b];
+        lh += s_h[b];
+        lc += s_cnt[b];
+        if (b < et_lo || b > et_hi) continue;
+        if (b < meta.default_bin) {
+          eval_split(b, lg + s_g[meta.default_bin], lh + s_h[meta.default_bin],
+                     lc + s_cnt[meta.default_bin], 1u);
+        } else {
+          eval_split(b, lg, lh, lc, 1u);
+        }
+      }
+    }
+  }
+  out_cands[pair_idx] = best;
+}
+
+__global__ void WideReduceBestSplitKernel(
+    const WideSplitCand* __restrict__ cands,
+    const int32_t* __restrict__ leaf_pair_offsets,
+    int32_t num_active,
+    WideSplitCand* __restrict__ out_best) {
+  const int32_t slot = static_cast<int32_t>(blockIdx.x);
+  if (slot >= num_active) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t p_start = leaf_pair_offsets[slot];
+  const int32_t p_end = leaf_pair_offsets[slot + 1];
+
+  WideSplitCand best;
+  best.gain = -1e300;
+  best.valid = 0u;
+  best.inner_feat = -1;
+  best.threshold = 0u;
+  best.default_left = 1u;
+
+  auto is_better = [](const WideSplitCand& a, const WideSplitCand& b) -> bool {
+    if (a.valid == 0u) return false;
+    if (b.valid == 0u) return true;
+    if (a.gain > b.gain + 1e-12) return true;
+    if (b.gain > a.gain + 1e-12) return false;
+    if (a.inner_feat != b.inner_feat) return a.inner_feat < b.inner_feat;
+    if (a.threshold != b.threshold) return a.threshold < b.threshold;
+    return a.default_left > b.default_left;
+  };
+
+  for (int32_t p = p_start + tid; p < p_end; p += kWideBlock) {
+    const WideSplitCand c = cands[p];
+    if (is_better(c, best)) best = c;
+  }
+
+  __shared__ WideSplitCand s_best[kWideBlock];
+  s_best[tid] = best;
+  __syncthreads();
+
+  for (int off = kWideBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      if (is_better(s_best[tid + off], s_best[tid])) {
+        s_best[tid] = s_best[tid + off];
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) out_best[slot] = s_best[0];
+}
+
+__global__ void WidePartitionLeafKernel(
+    const uint8_t* __restrict__ col_ptr,
+    WideFeatureMeta meta,
+    uint32_t threshold,
+    uint8_t default_left,
+    data_size_t leaf_start,
+    data_size_t leaf_count,
+    int32_t left_leaf_id,
+    int32_t right_leaf_id,
+    data_size_t* __restrict__ data_indices,
+    data_size_t* __restrict__ tmp_indices,
+    int32_t* __restrict__ data_to_leaf,
+    int32_t* __restrict__ out_left_cnt) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const uint32_t na_bin = meta.num_bin - 1u;
+
+  auto goes_left = [&](uint32_t b) -> bool {
+    if (meta.missing_type == 2u && b == na_bin) {
+      return default_left != 0u;
+    }
+    if (meta.missing_type == 1u && b == meta.default_bin) {
+      return default_left != 0u;
+    }
+    return b <= threshold;
+  };
+
+  __shared__ int32_t s_cnt[kWideBlock];
+  int32_t local_l = 0;
+  for (data_size_t i = tid; i < leaf_count; i += kWideBlock) {
+    const data_size_t r = data_indices[leaf_start + i];
+    if (goes_left(WideDecodeBin(col_ptr, meta, r))) ++local_l;
+  }
+  s_cnt[tid] = local_l;
+  __syncthreads();
+  for (int off = kWideBlock >> 1; off > 0; off >>= 1) {
+    if (tid < off) s_cnt[tid] += s_cnt[tid + off];
+    __syncthreads();
+  }
+  const int32_t total_left = s_cnt[0];
+  if (tid == 0) *out_left_cnt = total_left;
+  __syncthreads();
+
+  __shared__ int32_t s_warp_cnt[8];
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const uint32_t lane_mask = (lane == 0) ? 0u : ((1u << lane) - 1u);
+
+  data_size_t lbase = leaf_start;
+  data_size_t rbase = leaf_start + total_left;
+  for (data_size_t tile = 0; tile < leaf_count; tile += kWideBlock) {
+    const int32_t tile_len = static_cast<int32_t>(
+        min(static_cast<data_size_t>(kWideBlock), leaf_count - tile));
+    data_size_t r = 0;
+    bool is_left = false;
+    if (tid < tile_len) {
+      r = data_indices[leaf_start + tile + tid];
+      is_left = goes_left(WideDecodeBin(col_ptr, meta, r));
+    }
+    const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, (tid < tile_len) && is_left);
+    if (lane == 0) s_warp_cnt[warp] = __popc(ballot);
+    __syncthreads();
+    if (warp == 0) {
+      int32_t wc = (lane < 8) ? s_warp_cnt[lane] : 0;
+      for (int off = 1; off < 8; off <<= 1) {
+        const int32_t up = __shfl_up_sync(0xFFFFFFFFu, wc, off);
+        if (lane >= off) wc += up;
+      }
+      if (lane < 8) s_warp_cnt[lane] = wc;
+    }
+    __syncthreads();
+    const int32_t tile_left = s_warp_cnt[7];
+    if (tid < tile_len) {
+      const int32_t woff = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+      const int32_t lrank = woff + __popc(ballot & lane_mask);
+      if (is_left) {
+        tmp_indices[lbase + lrank] = r;
+        data_to_leaf[r] = left_leaf_id;
+      } else {
+        tmp_indices[rbase + (tid - lrank)] = r;
+        data_to_leaf[r] = right_leaf_id;
+      }
+    }
+    lbase += tile_left;
+    rbase += (tile_len - tile_left);
+    __syncthreads();
+  }
+
+  for (data_size_t i = tid; i < leaf_count; i += kWideBlock) {
+    data_indices[leaf_start + i] = tmp_indices[leaf_start + i];
+  }
+}
+
+__global__ void WideInitRootLeafMapKernel(const data_size_t* __restrict__ data_indices,
+                                          data_size_t n_rows,
+                                          int32_t* __restrict__ data_to_leaf) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x) * kWideBlock +
+                        static_cast<data_size_t>(threadIdx.x);
+  if (i < n_rows) {
+    data_to_leaf[data_indices[i]] = 0;
+  }
+}
+
+__global__ void WideAddPredictionToScoreKernel(const data_size_t* __restrict__ data_indices,
+                                               data_size_t n_rows,
+                                               const int32_t* __restrict__ data_to_leaf,
+                                               const double* __restrict__ leaf_values,
+                                               double* __restrict__ out_score) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x) * kWideBlock +
+                        static_cast<data_size_t>(threadIdx.x);
+  if (i < n_rows) {
+    const data_size_t r = data_indices[i];
+    out_score[r] += leaf_values[data_to_leaf[r]];
+  }
+}
+
+}  // namespace
+
+CUDAWideTreeLearner::CUDAWideTreeLearner(const Config* config, int gpu_device_id)
+    : config_(config), gpu_device_id_(gpu_device_id) {}
+
+CUDAWideTreeLearner::~CUDAWideTreeLearner() = default;
+
+bool CUDAWideTreeLearner::CanUse(const Dataset* train_data, const Config* config,
+                                 const ColSampler& col_sampler) {
+  if (train_data == nullptr || config == nullptr) return false;
+  const int nf = train_data->num_features();
+  const data_size_t num_rows = train_data->num_data();
+  if (nf <= 0 || num_rows <= 0) return false;
+  const bool custom_bio_sampling = !config->split_select_weights.empty() ||
+                                   !config->always_split_variables.empty() ||
+                                   !config->feature_groups.empty() ||
+                                   !config->feature_group_weights.empty();
+  // Trigger in the p >> n regime (wide omics) when wide_bynode_histograms asks for it,
+  // or whenever custom ranger/blockForest sampling is requested on CUDA.
+  const bool wide_shape = (nf >= 1024) && ((nf > num_rows) ||
+      (static_cast<uint64_t>(nf) * static_cast<uint64_t>(config->num_leaves) * 256ULL * 16ULL >
+       (256ULL << 20)));
+  const bool bynode_active =
+      (config->wide_bynode_histograms && config->feature_fraction_bynode < 0.5) || custom_bio_sampling;
+  if (!(wide_shape && bynode_active) && !custom_bio_sampling) return false;
+  if (config->tree_growth == std::string("oblivious") ||
+      config->tree_mode == std::string("vector_leaf") ||
+      config->linear_tree ||
+      config->split_axis == std::string("sparse_oblique") ||
+      !config->monotone_constraints.empty() ||
+      !config->forcedsplits_filename.empty() ||
+      !config->interaction_constraints_vector.empty() ||
+      config->honest ||
+      config->post_prune_gamma > 0.0 ||
+      config->missing_value_policy != std::string("default_direction") ||
+      (!config->era_split_mode.empty() && config->era_split_mode != std::string("none")) ||
+      config->cegb_penalty_split > 0.0 ||
+      !config->cegb_penalty_feature_lazy.empty() ||
+      !config->cegb_penalty_feature_coupled.empty() ||
+      config->objective == std::string("regression_l1") ||
+      config->objective == std::string("l1") ||
+      config->objective == std::string("huber") ||
+      config->objective == std::string("fair") ||
+      config->objective == std::string("quantile") ||
+      config->objective == std::string("mape")) {
+    return false;
+  }
+  (void)col_sampler;
+  // Require numerical features with <= 256 bins (4-bit / 8-bit / 16-bit).
+  for (int f = 0; f < nf; ++f) {
+    const BinMapper* bm = train_data->FeatureBinMapper(f);
+    if (bm == nullptr || bm->bin_type() != BinType::NumericalBin || bm->num_bin() > 256) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void CUDAWideTreeLearner::UpdateFeatureGainWeights(const ColSampler& col_sampler) {
+  for (int f = 0; f < num_features_; ++f) {
+    const int raw_f = train_data_->RealFeatureIndex(f);
+    double gw = col_sampler.feature_group_gain_weight(f);
+    if (!config_->feature_contri.empty() &&
+        raw_f >= 0 && static_cast<size_t>(raw_f) < config_->feature_contri.size()) {
+      const double fc = config_->feature_contri[static_cast<size_t>(raw_f)];
+      gw *= (fc > 0.0) ? fc : 0.0;
+    }
+    h_feat_meta_[static_cast<size_t>(f)].gain_weight = gw;
+  }
+  d_feat_meta_.InitFromHostVector(h_feat_meta_);
+}
+
+void CUDAWideTreeLearner::BuildColumnStorage(const Dataset* train_data,
+                                             const ColSampler& col_sampler) {
+  SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  num_data_ = train_data->num_data();
+  num_features_ = train_data->num_features();
+  h_feat_meta_.resize(static_cast<size_t>(num_features_));
+  h_col_ptrs_.assign(static_cast<size_t>(num_features_), nullptr);
+  h_col_bytes_.assign(static_cast<size_t>(num_features_), 0);
+  h_owned_sparse_cols_.clear();
+
+  std::vector<int> group_feat_cnt(static_cast<size_t>(train_data->num_feature_groups()), 0);
+  for (int f = 0; f < num_features_; ++f) {
+    ++group_feat_cnt[static_cast<size_t>(train_data->Feature2Group(f))];
+  }
+
+  size_t total_bytes = 0;
+  for (int f = 0; f < num_features_; ++f) {
+    const int g = train_data->Feature2Group(f);
+    const int sub = train_data->Feature2SubFeature(f);
+    const bool is_multi_val = train_data->IsMultiGroup(g);
+    uint8_t bit_type = 8;
+    bool is_sparse = false;
+    BinIterator* bin_iter = nullptr;
+    const void* col_ptr = train_data->GetColWiseData(
+        g, is_multi_val ? sub : -1, &bit_type, &is_sparse, &bin_iter);
+
+    WideFeatureMeta& meta = h_feat_meta_[static_cast<size_t>(f)];
+    const BinMapper* bm = train_data->FeatureBinMapper(f);
+    meta.num_bin = static_cast<uint32_t>(bm->num_bin());
+    meta.min_bin = train_data->feature_min_bin(f);
+    meta.max_bin = train_data->feature_max_bin(f);
+    meta.most_freq_bin = bm->GetMostFreqBin();
+    meta.default_bin = bm->GetDefaultBin();
+    meta.offset = (meta.most_freq_bin == 0u) ? 1u : 0u;
+    meta.missing_type = static_cast<uint8_t>(bm->missing_type());
+    meta.is_single_feat = (is_multi_val || group_feat_cnt[static_cast<size_t>(g)] == 1) ? 1u : 0u;
+    meta.pad = 0u;
+    meta.gain_weight = 1.0;
+
+    size_t cbytes = 0;
+    if (col_ptr != nullptr) {
+      meta.bit_type = bit_type;
+      if (bit_type == 4u) {
+        cbytes = (static_cast<size_t>(num_data_) + 1u) / 2u;
+      } else if (bit_type == 8u) {
+        cbytes = static_cast<size_t>(num_data_);
+      } else {
+        cbytes = static_cast<size_t>(num_data_) * sizeof(uint16_t);
+      }
+      h_col_ptrs_[static_cast<size_t>(f)] = reinterpret_cast<const uint8_t*>(col_ptr);
+    } else {
+      // Sparse column: expand into an owned compact byte buffer (small n in p >> n).
+      meta.bit_type = 8u;
+      cbytes = static_cast<size_t>(num_data_);
+      h_owned_sparse_cols_.emplace_back(cbytes, 0u);
+      auto& dst = h_owned_sparse_cols_.back();
+      for (data_size_t r = 0; r < num_data_; ++r) {
+        dst[static_cast<size_t>(r)] = static_cast<uint8_t>(bin_iter->RawGet(r));
+      }
+      h_col_ptrs_[static_cast<size_t>(f)] = dst.data();
+    }
+    const size_t aligned = (cbytes + 15u) & ~size_t{15};
+    meta.col_byte_offset = total_bytes;
+    h_col_bytes_[static_cast<size_t>(f)] = cbytes;
+    total_bytes += aligned;
+  }
+
+  size_t free_vram = 0, total_vram = 0;
+  CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_vram, &total_vram));
+  size_t col_budget = std::min<size_t>(free_vram / 3, size_t{2} << 30);
+  if (const char* env = std::getenv("FALCATA_WIDE_GPU_COL_BUDGET_MB"); env != nullptr) {
+    const int64_t mb = std::atoll(env);
+    if (mb >= 0) col_budget = static_cast<size_t>(mb) << 20;
+  }
+
+  streaming_mode_ = (total_bytes > col_budget);
+  if (!streaming_mode_) {
+    std::vector<uint8_t> packed(total_bytes, 0u);
+    OMP_INIT_EX();
+    #pragma omp parallel for schedule(static)
+    for (int f = 0; f < num_features_; ++f) {
+      OMP_LOOP_EX_BEGIN();
+      std::memcpy(packed.data() + h_feat_meta_[static_cast<size_t>(f)].col_byte_offset,
+                  h_col_ptrs_[static_cast<size_t>(f)],
+                  h_col_bytes_[static_cast<size_t>(f)]);
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+    d_resident_cols_.InitFromHostVector(packed);
+    Log::Info("CUDAWideTreeLearner: resident column slab %.2f MiB on GPU (%d features x %d rows).",
+              static_cast<double>(total_bytes) / static_cast<double>(1ULL << 20),
+              num_features_, num_data_);
+  } else {
+    d_resident_cols_.Clear();
+    Log::Info("CUDAWideTreeLearner: out-of-core chunked streaming active (%.2f MiB cols > %.2f MiB budget).",
+              static_cast<double>(total_bytes) / static_cast<double>(1ULL << 20),
+              static_cast<double>(col_budget) / static_cast<double>(1ULL << 20));
+  }
+  UpdateFeatureGainWeights(col_sampler);
+}
+
+void CUDAWideTreeLearner::Init(const Dataset* train_data, const Config* config,
+                               const ColSampler& col_sampler, bool is_constant_hessian) {
+  config_ = config;
+  train_data_ = train_data;
+  is_constant_hessian_ = is_constant_hessian;
+  has_bag_ = false;
+  bag_indices_ptr_ = nullptr;
+  bag_num_data_ = train_data->num_data();
+  BuildColumnStorage(train_data, col_sampler);
+
+  d_gradients_.Resize(static_cast<size_t>(num_data_));
+  d_hessians_.Resize(static_cast<size_t>(num_data_));
+  d_data_indices_.Resize(static_cast<size_t>(num_data_));
+  d_tmp_indices_.Resize(static_cast<size_t>(num_data_));
+  d_data_to_leaf_.Resize(static_cast<size_t>(num_data_));
+  d_part_left_cnt_.Resize(1);
+}
+
+void CUDAWideTreeLearner::ResetConfig(const Config* config, const ColSampler& col_sampler) {
+  config_ = config;
+  UpdateFeatureGainWeights(col_sampler);
+}
+
+void CUDAWideTreeLearner::SetBaggingData(const data_size_t* used_indices, data_size_t num_used) {
+  bag_indices_ptr_ = used_indices;
+  bag_num_data_ = num_used;
+  has_bag_ = (used_indices != nullptr && num_used < num_data_);
+}
+
+void CUDAWideTreeLearner::PrepareStreamingBatch(const std::vector<int32_t>& sampled_feats,
+                                                std::vector<uint64_t>* out_pair_offsets) {
+  std::unordered_map<int32_t, uint64_t> feat_to_off;
+  feat_to_off.reserve(sampled_feats.size() * 2);
+  size_t total_bytes = 0;
+  std::vector<int32_t> unique_feats;
+  unique_feats.reserve(sampled_feats.size());
+  for (int32_t f : sampled_feats) {
+    if (feat_to_off.find(f) == feat_to_off.end()) {
+      feat_to_off[f] = total_bytes;
+      unique_feats.push_back(f);
+      const size_t aligned = (h_col_bytes_[static_cast<size_t>(f)] + 15u) & ~size_t{15};
+      total_bytes += aligned;
+    }
+  }
+  if (h_stage_buf_.size() < total_bytes) h_stage_buf_.resize(total_bytes);
+  for (int32_t f : unique_feats) {
+    std::memcpy(h_stage_buf_.data() + feat_to_off[f],
+                h_col_ptrs_[static_cast<size_t>(f)],
+                h_col_bytes_[static_cast<size_t>(f)]);
+  }
+  if (d_staged_cols_.Size() < total_bytes) d_staged_cols_.Resize(total_bytes);
+  if (total_bytes > 0) {
+    CopyFromHostToCUDADevice<uint8_t>(d_staged_cols_.RawData(), h_stage_buf_.data(),
+                                      total_bytes, __FILE__, __LINE__);
+  }
+  out_pair_offsets->resize(sampled_feats.size());
+  for (size_t i = 0; i < sampled_feats.size(); ++i) {
+    (*out_pair_offsets)[i] = feat_to_off[sampled_feats[i]];
+  }
+  if (d_pair_col_offsets_.Size() < out_pair_offsets->size()) {
+    d_pair_col_offsets_.Resize(out_pair_offsets->size());
+  }
+  if (!out_pair_offsets->empty()) {
+    CopyFromHostToCUDADevice<uint64_t>(d_pair_col_offsets_.RawData(), out_pair_offsets->data(),
+                                       out_pair_offsets->size(), __FILE__, __LINE__);
+  }
+}
+
+Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessians,
+                                 ColSampler* col_sampler, bool boosting_on_gpu) {
+  SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  auto tree = std::make_unique<Tree>(config_->num_leaves, false, false);
+
+  const data_size_t n_used = has_bag_ ? bag_num_data_ : num_data_;
+  if (n_used <= 0) {
+    tree->SetLeafOutput(0, 0.0);
+    return tree.release();
+  }
+
+  // Copy gradients / hessians to device (or read directly if already on GPU).
+  std::vector<score_t> h_g(static_cast<size_t>(num_data_));
+  std::vector<score_t> h_h(static_cast<size_t>(num_data_));
+  if (boosting_on_gpu) {
+    CopyFromCUDADeviceToHost<score_t>(h_g.data(), gradients, static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<score_t>(h_h.data(), hessians, static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaMemcpy(d_gradients_.RawData(), gradients,
+                                    static_cast<size_t>(num_data_) * sizeof(score_t),
+                                    cudaMemcpyDeviceToDevice));
+    CUDASUCCESS_OR_FATAL(cudaMemcpy(d_hessians_.RawData(), hessians,
+                                    static_cast<size_t>(num_data_) * sizeof(score_t),
+                                    cudaMemcpyDeviceToDevice));
+  } else {
+    std::memcpy(h_g.data(), gradients, static_cast<size_t>(num_data_) * sizeof(score_t));
+    std::memcpy(h_h.data(), hessians, static_cast<size_t>(num_data_) * sizeof(score_t));
+    CopyFromHostToCUDADevice<score_t>(d_gradients_.RawData(), gradients,
+                                      static_cast<size_t>(num_data_), __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<score_t>(d_hessians_.RawData(), hessians,
+                                      static_cast<size_t>(num_data_), __FILE__, __LINE__);
+  }
+
+  std::vector<data_size_t> init_idx(static_cast<size_t>(n_used));
+  if (has_bag_) {
+    cudaPointerAttributes attr{};
+    const cudaError_t qerr = cudaPointerGetAttributes(&attr, bag_indices_ptr_);
+    const bool is_dev = (qerr == cudaSuccess &&
+                         (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged));
+    if (qerr != cudaSuccess) {
+      cudaGetLastError();
+    }
+    if (is_dev) {
+      CopyFromCUDADeviceToHost<data_size_t>(init_idx.data(), bag_indices_ptr_,
+                                            static_cast<size_t>(n_used), __FILE__, __LINE__);
+    } else {
+      std::memcpy(init_idx.data(), bag_indices_ptr_, static_cast<size_t>(n_used) * sizeof(data_size_t));
+    }
+  } else {
+    std::iota(init_idx.begin(), init_idx.end(), 0);
+  }
+  CopyFromHostToCUDADevice<data_size_t>(d_data_indices_.RawData(), init_idx.data(),
+                                        static_cast<size_t>(n_used), __FILE__, __LINE__);
+  WideInitRootLeafMapKernel<<<CUDABlockCount(n_used, kWideBlock), kWideBlock>>>(
+      d_data_indices_.RawData(), n_used, d_data_to_leaf_.RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+  double root_g = 0.0, root_h = 0.0;
+  for (data_size_t i = 0; i < n_used; ++i) {
+    const data_size_t r = init_idx[static_cast<size_t>(i)];
+    root_g += static_cast<double>(h_g[static_cast<size_t>(r)]);
+    root_h += static_cast<double>(h_h[static_cast<size_t>(r)]);
+  }
+
+  auto calc_leaf_out = [&](double sg, double sh, int32_t cnt, double parent_out) -> double {
+    const double denom = sh + config_->lambda_l2;
+    if (!(denom > 1e-12)) return 0.0;
+    double g = sg;
+    if (config_->lambda_l1 > 0.0) {
+      if (g > config_->lambda_l1) g -= config_->lambda_l1;
+      else if (g < -config_->lambda_l1) g += config_->lambda_l1;
+      else g = 0.0;
+    }
+    double out = -g / denom;
+    if (config_->max_delta_step > 0.0) {
+      out = std::max(-config_->max_delta_step, std::min(config_->max_delta_step, out));
+    }
+    if (config_->path_smooth > 1e-12 && cnt > 0) {
+      out = (out * static_cast<double>(cnt) + parent_out * config_->path_smooth) /
+            (static_cast<double>(cnt) + config_->path_smooth);
+    }
+    return out;
+  };
+
+  const int max_leaves = config_->num_leaves;
+  std::vector<data_size_t> leaf_starts(static_cast<size_t>(max_leaves), 0);
+  std::vector<data_size_t> leaf_counts(static_cast<size_t>(max_leaves), 0);
+  std::vector<double> leaf_sum_g(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<double> leaf_sum_h(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<double> leaf_parent_out(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<WideSplitCand> leaf_best(static_cast<size_t>(max_leaves));
+  for (auto& b : leaf_best) {
+    b.gain = -1e300;
+    b.valid = 0u;
+  }
+
+  leaf_starts[0] = 0;
+  leaf_counts[0] = n_used;
+  leaf_sum_g[0] = root_g;
+  leaf_sum_h[0] = root_h;
+  const double root_out = calc_leaf_out(root_g, root_h, static_cast<int32_t>(n_used), 0.0);
+  tree->AsConstantTree(root_out, n_used);
+
+  std::vector<int32_t> pending_leaves = {0};
+  std::vector<int> feat_list_scratch;
+  std::vector<int32_t> h_pair_leaf_slot;
+  std::vector<int32_t> h_pair_feat;
+  std::vector<int32_t> h_leaf_pair_offsets;
+  std::vector<data_size_t> h_act_starts;
+  std::vector<data_size_t> h_act_counts;
+  std::vector<double> h_act_g;
+  std::vector<double> h_act_h;
+  std::vector<double> h_act_pout;
+  std::vector<uint64_t> h_pair_offsets;
+
+  const uint32_t tree_et_seed =
+      static_cast<uint32_t>(config_->extra_seed) ^ (++extra_trees_seed_counter_ * 0x9E3779B9u);
+
+  for (int split_idx = 0; split_idx < max_leaves - 1; ++split_idx) {
+    // 1. Evaluate all newly created pending leaves (1 at root, 2 after each split) on GPU using
+    //    strictly their mtry sampled features.
+    if (!pending_leaves.empty()) {
+      std::vector<int32_t> eval_leaves;
+      for (int32_t lid : pending_leaves) {
+        if (config_->max_depth > 0 && tree->leaf_depth(lid) >= config_->max_depth) continue;
+        if (leaf_counts[static_cast<size_t>(lid)] < 2 * config_->min_data_in_leaf) continue;
+        eval_leaves.push_back(lid);
+      }
+      pending_leaves.clear();
+
+      if (!eval_leaves.empty()) {
+        const int32_t n_act = static_cast<int32_t>(eval_leaves.size());
+        h_pair_leaf_slot.clear();
+        h_pair_feat.clear();
+        h_leaf_pair_offsets.assign(static_cast<size_t>(n_act) + 1, 0);
+        h_act_starts.resize(static_cast<size_t>(n_act));
+        h_act_counts.resize(static_cast<size_t>(n_act));
+        h_act_g.resize(static_cast<size_t>(n_act));
+        h_act_h.resize(static_cast<size_t>(n_act));
+        h_act_pout.resize(static_cast<size_t>(n_act));
+
+        for (int32_t s = 0; s < n_act; ++s) {
+          const int32_t lid = eval_leaves[static_cast<size_t>(s)];
+          h_act_starts[static_cast<size_t>(s)] = leaf_starts[static_cast<size_t>(lid)];
+          h_act_counts[static_cast<size_t>(s)] = leaf_counts[static_cast<size_t>(lid)];
+          h_act_g[static_cast<size_t>(s)] = leaf_sum_g[static_cast<size_t>(lid)];
+          h_act_h[static_cast<size_t>(s)] = leaf_sum_h[static_cast<size_t>(lid)];
+          h_act_pout[static_cast<size_t>(s)] = leaf_parent_out[static_cast<size_t>(lid)];
+          col_sampler->GetByNodeFeatureList(tree.get(), lid, &feat_list_scratch, nullptr);
+          for (int f : feat_list_scratch) {
+            h_pair_leaf_slot.push_back(s);
+            h_pair_feat.push_back(static_cast<int32_t>(f));
+          }
+          h_leaf_pair_offsets[static_cast<size_t>(s + 1)] =
+              static_cast<int32_t>(h_pair_feat.size());
+        }
+
+        const int32_t total_pairs = static_cast<int32_t>(h_pair_feat.size());
+        if (total_pairs > 0) {
+          if (streaming_mode_) {
+            PrepareStreamingBatch(h_pair_feat, &h_pair_offsets);
+          }
+          auto ensure_cap = [](auto* vec, size_t n) {
+            if (vec->Size() < n) vec->Resize(n);
+          };
+          ensure_cap(&d_pair_leaf_slot_, static_cast<size_t>(total_pairs));
+          ensure_cap(&d_pair_feat_, static_cast<size_t>(total_pairs));
+          ensure_cap(&d_active_starts_, static_cast<size_t>(n_act));
+          ensure_cap(&d_active_counts_, static_cast<size_t>(n_act));
+          ensure_cap(&d_active_sum_g_, static_cast<size_t>(n_act));
+          ensure_cap(&d_active_sum_h_, static_cast<size_t>(n_act));
+          ensure_cap(&d_active_parent_out_, static_cast<size_t>(n_act));
+          ensure_cap(&d_leaf_pair_offsets_, static_cast<size_t>(n_act + 1));
+          ensure_cap(&d_cands_, static_cast<size_t>(total_pairs));
+          ensure_cap(&d_best_, static_cast<size_t>(n_act));
+
+          CopyFromHostToCUDADevice<int32_t>(d_pair_leaf_slot_.RawData(), h_pair_leaf_slot.data(),
+                                            static_cast<size_t>(total_pairs), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<int32_t>(d_pair_feat_.RawData(), h_pair_feat.data(),
+                                            static_cast<size_t>(total_pairs), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<data_size_t>(d_active_starts_.RawData(), h_act_starts.data(),
+                                                static_cast<size_t>(n_act), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<data_size_t>(d_active_counts_.RawData(), h_act_counts.data(),
+                                                static_cast<size_t>(n_act), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<double>(d_active_sum_g_.RawData(), h_act_g.data(),
+                                           static_cast<size_t>(n_act), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<double>(d_active_sum_h_.RawData(), h_act_h.data(),
+                                           static_cast<size_t>(n_act), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<double>(d_active_parent_out_.RawData(), h_act_pout.data(),
+                                           static_cast<size_t>(n_act), __FILE__, __LINE__);
+          CopyFromHostToCUDADevice<int32_t>(d_leaf_pair_offsets_.RawData(), h_leaf_pair_offsets.data(),
+                                            static_cast<size_t>(n_act + 1), __FILE__, __LINE__);
+
+          const uint8_t* slab_ptr = streaming_mode_ ? d_staged_cols_.RawData()
+                                                    : d_resident_cols_.RawData();
+          const uint64_t* pair_off_ptr = streaming_mode_ ? d_pair_col_offsets_.RawData() : nullptr;
+
+          WideHistAndSplitKernel<<<static_cast<unsigned>(total_pairs), kWideBlock>>>(
+              slab_ptr, pair_off_ptr, d_feat_meta_.RawData(),
+              d_gradients_.RawData(), d_hessians_.RawData(), d_data_indices_.RawData(),
+              d_pair_leaf_slot_.RawData(), d_pair_feat_.RawData(),
+              d_active_starts_.RawData(), d_active_counts_.RawData(),
+              d_active_sum_g_.RawData(), d_active_sum_h_.RawData(), d_active_parent_out_.RawData(),
+              total_pairs, config_->min_data_in_leaf, config_->min_sum_hessian_in_leaf,
+              config_->min_gain_to_split, config_->lambda_l1, config_->lambda_l2,
+              config_->max_delta_step, config_->path_smooth,
+              config_->extra_trees ? 1 : 0, tree_et_seed ^ static_cast<uint32_t>(split_idx),
+              d_cands_.RawData());
+          WideReduceBestSplitKernel<<<static_cast<unsigned>(n_act), kWideBlock>>>(
+              d_cands_.RawData(), d_leaf_pair_offsets_.RawData(), n_act, d_best_.RawData());
+          CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+          std::vector<WideSplitCand> h_best(static_cast<size_t>(n_act));
+          CopyFromCUDADeviceToHost<WideSplitCand>(h_best.data(), d_best_.RawData(),
+                                                  static_cast<size_t>(n_act), __FILE__, __LINE__);
+          for (int32_t s = 0; s < n_act; ++s) {
+            leaf_best[static_cast<size_t>(eval_leaves[static_cast<size_t>(s)])] =
+                h_best[static_cast<size_t>(s)];
+          }
+        }
+      }
+    }
+
+    // 2. Pick best leaf to split across all current leaves (exact best-first).
+    int best_leaf = -1;
+    double best_gain = -1e300;
+    const int cur_num_leaves = tree->num_leaves();
+    for (int l = 0; l < cur_num_leaves; ++l) {
+      const auto& cand = leaf_best[static_cast<size_t>(l)];
+      if (cand.valid != 0u && cand.gain > best_gain) {
+        best_gain = cand.gain;
+        best_leaf = l;
+      }
+    }
+    if (best_leaf < 0) break;
+
+    const WideSplitCand sp = leaf_best[static_cast<size_t>(best_leaf)];
+    const int inner_f = sp.inner_feat;
+    const int raw_f = train_data_->RealFeatureIndex(inner_f);
+    const double real_thresh = train_data_->RealThreshold(inner_f, sp.threshold);
+    const double parent_val = tree->LeafOutput(best_leaf);
+    const double left_out = calc_leaf_out(sp.left_sum_g, sp.left_sum_h, sp.left_cnt, parent_val);
+    const double right_out = calc_leaf_out(sp.right_sum_g, sp.right_sum_h, sp.right_cnt, parent_val);
+
+    const int right_leaf = tree->Split(
+        best_leaf, inner_f, raw_f, sp.threshold, real_thresh,
+        left_out, right_out,
+        static_cast<data_size_t>(sp.left_cnt), static_cast<data_size_t>(sp.right_cnt),
+        sp.left_sum_h, sp.right_sum_h, static_cast<float>(sp.gain),
+        train_data_->FeatureBinMapper(inner_f)->missing_type(),
+        sp.default_left != 0u);
+
+    // 3. Partition best_leaf on GPU (upload winning column alone if in streaming mode).
+    const WideFeatureMeta& fmeta = h_feat_meta_[static_cast<size_t>(inner_f)];
+    const uint8_t* split_col_ptr = nullptr;
+    if (!streaming_mode_) {
+      split_col_ptr = d_resident_cols_.RawData() + fmeta.col_byte_offset;
+    } else {
+      const size_t cbytes = h_col_bytes_[static_cast<size_t>(inner_f)];
+      if (d_staged_cols_.Size() < cbytes) d_staged_cols_.Resize(cbytes);
+      CopyFromHostToCUDADevice<uint8_t>(d_staged_cols_.RawData(),
+                                        h_col_ptrs_[static_cast<size_t>(inner_f)],
+                                        cbytes, __FILE__, __LINE__);
+      split_col_ptr = d_staged_cols_.RawData();
+    }
+
+    const data_size_t old_start = leaf_starts[static_cast<size_t>(best_leaf)];
+    const data_size_t old_count = leaf_counts[static_cast<size_t>(best_leaf)];
+    WidePartitionLeafKernel<<<1, kWideBlock>>>(
+        split_col_ptr, fmeta, sp.threshold, sp.default_left,
+        old_start, old_count, best_leaf, right_leaf,
+        d_data_indices_.RawData(), d_tmp_indices_.RawData(),
+        d_data_to_leaf_.RawData(), d_part_left_cnt_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+    int32_t actual_left_cnt = 0;
+    CopyFromCUDADeviceToHost<int32_t>(&actual_left_cnt, d_part_left_cnt_.RawData(), 1, __FILE__, __LINE__);
+
+    leaf_starts[static_cast<size_t>(best_leaf)] = old_start;
+    leaf_counts[static_cast<size_t>(best_leaf)] = actual_left_cnt;
+    leaf_sum_g[static_cast<size_t>(best_leaf)] = sp.left_sum_g;
+    leaf_sum_h[static_cast<size_t>(best_leaf)] = sp.left_sum_h;
+    leaf_parent_out[static_cast<size_t>(best_leaf)] = parent_val;
+    leaf_best[static_cast<size_t>(best_leaf)].valid = 0u;
+    leaf_best[static_cast<size_t>(best_leaf)].gain = -1e300;
+
+    leaf_starts[static_cast<size_t>(right_leaf)] = old_start + actual_left_cnt;
+    leaf_counts[static_cast<size_t>(right_leaf)] = old_count - actual_left_cnt;
+    leaf_sum_g[static_cast<size_t>(right_leaf)] = sp.right_sum_g;
+    leaf_sum_h[static_cast<size_t>(right_leaf)] = sp.right_sum_h;
+    leaf_parent_out[static_cast<size_t>(right_leaf)] = parent_val;
+    leaf_best[static_cast<size_t>(right_leaf)].valid = 0u;
+    leaf_best[static_cast<size_t>(right_leaf)].gain = -1e300;
+
+    pending_leaves.push_back(best_leaf);
+    pending_leaves.push_back(right_leaf);
+  }
+
+  last_num_leaves_ = tree->num_leaves();
+  h_last_leaf_starts_.assign(leaf_starts.begin(), leaf_starts.begin() + last_num_leaves_);
+  h_last_leaf_counts_.assign(leaf_counts.begin(), leaf_counts.begin() + last_num_leaves_);
+  h_last_data_indices_.resize(static_cast<size_t>(n_used));
+  CopyFromCUDADeviceToHost<data_size_t>(h_last_data_indices_.data(), d_data_indices_.RawData(),
+                                        static_cast<size_t>(n_used), __FILE__, __LINE__);
+  return tree.release();
+}
+
+void CUDAWideTreeLearner::AddPredictionToScore(const Tree* tree, double* out_score,
+                                               bool score_on_gpu) const {
+  const int n_leaves = tree->num_leaves();
+  std::vector<double> lv(static_cast<size_t>(n_leaves), 0.0);
+  for (int l = 0; l < n_leaves; ++l) {
+    lv[static_cast<size_t>(l)] = static_cast<double>(tree->LeafOutput(l));
+  }
+  const data_size_t n_used = has_bag_ ? bag_num_data_ : num_data_;
+  if (score_on_gpu) {
+    SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+    CUDAVector<double> d_lv;
+    d_lv.InitFromHostVector(lv);
+    WideAddPredictionToScoreKernel<<<CUDABlockCount(n_used, kWideBlock), kWideBlock>>>(
+        d_data_indices_.RawDataReadOnly(), n_used, d_data_to_leaf_.RawDataReadOnly(),
+        d_lv.RawDataReadOnly(), out_score);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  } else {
+    for (int l = 0; l < n_leaves && l < last_num_leaves_; ++l) {
+      const double v = lv[static_cast<size_t>(l)];
+      const int32_t st = h_last_leaf_starts_[static_cast<size_t>(l)];
+      const int32_t cnt = h_last_leaf_counts_[static_cast<size_t>(l)];
+      for (int32_t i = 0; i < cnt; ++i) {
+        out_score[h_last_data_indices_[static_cast<size_t>(st + i)]] += v;
+      }
+    }
+  }
+}
+
+}  // namespace Falcata
+
+#endif  // USE_CUDA
