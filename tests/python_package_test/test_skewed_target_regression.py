@@ -153,10 +153,15 @@ def test_diverse_ensemble_skewed_target_end_to_end(device_type):
     assert ens_on.selection_.oof_metric < ens_off.selection_.oof_metric
     assert rmse_on < rmse_off
 
-    # Compression + pickle roundtrip preserve exact predictions when log1p family survives.
+    # Native CompositeBoosting export, compression, and pickle roundtrip preserve exact predictions when log1p survives.
     assert len(ens_on.log_target_boosters_) >= 1
-    with pytest.raises(flc.basic.FalcataError, match="log_target_boosters_"):
-        ens_on.to_booster()
+    bst_hyb = ens_on.to_booster()
+    assert bst_hyb.is_composite is True
+    assert bst_hyb.composite_kind == "hybrid_additive"
+    np.testing.assert_allclose(bst_hyb.predict(X_te), pred_on, rtol=1e-10, atol=1e-10)
+    bst_bin = bst_hyb.model_to_binary()
+    assert bst_bin[:4] == b"FLCC"
+    np.testing.assert_allclose(flc.Booster(model_bin=bst_bin).predict(X_te), pred_on, rtol=1e-10, atol=1e-10)
     with pytest.raises(ValueError, match="pred_contrib"):
         ens_on.predict(X_te, pred_contrib=True)
     ens_on.compress("lossless-encoding")

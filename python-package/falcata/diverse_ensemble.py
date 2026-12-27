@@ -2134,6 +2134,9 @@ class DiverseEnsemble:
         self.datetime_cols_parsed_: List[Any] = []
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Any] = {}
+        self._hybrid_booster_: Optional[Booster] = None
+        self._train_pandas_categorical_: Optional[List[List[Any]]] = None
+        self.feature_names_: Optional[List[str]] = None
         self._log_target_only_intercept: float = 0.0
         self.minority_rate_: Optional[float] = None
         self.imbalance_applied_: bool = False
@@ -3460,6 +3463,14 @@ class DiverseEnsemble:
 
         self.na_rate_ = self._detect_missing_rate(X)
         self._n_raw_features = int(X.shape[1]) if hasattr(X, "shape") and len(X.shape) == 2 else None
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            self.feature_names_ = [str(c) for c in X.columns]
+            self._train_pandas_categorical_ = [
+                list(X[c].cat.categories) for c in X.columns if str(X[c].dtype) == "category"
+            ]
+        else:
+            self.feature_names_ = None
+            self._train_pandas_categorical_ = None
         orig_num_cols: Optional[List[Any]] = None
         orig_num_positions: Optional[List[int]] = None
         cat_set = set(cat_indices)
@@ -7016,6 +7027,7 @@ class DiverseEnsemble:
         self._neural_only_intercept_ = 0.0
         self.multiclass_temperature_ = 1.0
         self.multiclass_temperature_applied_ = False
+        self._hybrid_booster_ = None
         selected_trees = 0
 
         if self.task == "multiclass":
@@ -7116,6 +7128,7 @@ class DiverseEnsemble:
                     self.oblique_booster_ = self.unified_booster_
                 else:
                     self.raw_booster_ = self.unified_booster_
+            self._hybrid_booster_ = self._build_hybrid_booster()
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
@@ -7360,6 +7373,7 @@ class DiverseEnsemble:
                 self.oblique_booster_ = self.unified_booster_
             else:
                 self.raw_booster_ = self.unified_booster_
+            self._hybrid_booster_ = self._build_hybrid_booster()
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
@@ -7452,35 +7466,245 @@ class DiverseEnsemble:
                     f"The number of features in data ({got}) is not the same as it was in training data ({expected})."
                 )
 
+    def _build_hybrid_booster(self) -> Optional[Booster]:  # noqa: PLR0911
+        """Compile selected raw-space hybrid members (log1p, RFF, TabM neural, clipped linear) into one native C++ CompositeBoosting Booster."""
+        if self.selection_ is None or self.selection_.prediction_space != "raw":
+            return None
+        if getattr(self, "l2_applied_", False):
+            return None
+        unified = getattr(self, "unified_booster_", None)
+        lin_bst = getattr(self, "linear_booster_", None)
+        log_bsts = list(getattr(self, "log_target_boosters_", ()))
+        rff_m = getattr(self, "rff_model_", None)
+        rff_w = float(getattr(self, "rff_weight_", 0.0))
+        has_rff = rff_m is not None and rff_w != 0.0
+        nt_entries = self._get_selected_neural_entries()
+        has_nt = bool(nt_entries)
+        if not log_bsts and not has_rff and not has_nt:
+            return None
+
+        n_raw = getattr(self, "_n_raw_features", None)
+        if n_raw is None:
+            if unified is not None:
+                n_raw = int(unified.num_feature())
+            elif lin_bst is not None:
+                n_raw = int(lin_bst.num_feature())
+            elif log_bsts:
+                n_raw = int(log_bsts[0][0].num_feature())
+            else:
+                return None
+
+        rff_pos: Optional[List[int]] = None
+        if has_rff:
+            pos_raw = getattr(self, "_rff_num_positions", None)
+            if pos_raw is not None:
+                rff_pos = [int(i) for i in pos_raw]
+            else:
+                rff_cols = getattr(self, "_rff_num_cols", None)
+                if rff_cols is not None and all(isinstance(c, (int, np.integer)) for c in rff_cols):
+                    rff_pos = [int(c) for c in rff_cols]
+                else:
+                    return None
+
+        neural_terms: List[Tuple[NeuralTabularModel, float, List[int], List[int]]] = []
+        neural_group_ids: List[int] = []
+        if has_nt:
+            num_pos_raw = getattr(self, "_neural_num_positions", None)
+            cat_pos_raw = getattr(self, "_neural_cat_positions", None)
+            if num_pos_raw is not None:
+                nt_num_pos = [int(i) for i in num_pos_raw]
+            else:
+                nt_num_cols = getattr(self, "_neural_num_cols", ())
+                if not nt_num_cols:
+                    nt_num_pos = []
+                elif all(isinstance(c, (int, np.integer)) for c in nt_num_cols):
+                    nt_num_pos = [int(c) for c in nt_num_cols]
+                else:
+                    return None
+            if cat_pos_raw is not None:
+                nt_cat_pos = [int(i) for i in cat_pos_raw]
+            else:
+                nt_cat_cols = getattr(self, "_neural_cat_cols", ())
+                if not nt_cat_cols:
+                    nt_cat_pos = []
+                elif all(isinstance(c, (int, np.integer)) for c in nt_cat_cols):
+                    nt_cat_pos = [int(c) for c in nt_cat_cols]
+                else:
+                    return None
+            for grp_idx, (nt_list, nt_w_e) in enumerate(nt_entries):
+                if not nt_list or float(nt_w_e) == 0.0:
+                    continue
+                for m_nt in nt_list:
+                    neural_terms.append((m_nt, float(nt_w_e), nt_num_pos, nt_cat_pos))
+                    neural_group_ids.append(grp_idx)
+
+        # Do not fail fit()/select() when term/class counts exceed the FLCC v2 export caps;
+        # leave _hybrid_booster_ = None so Python fallback remains usable.
+        nc_eff = int(getattr(self, "num_class_", 1)) if self.task == "multiclass" else 1
+        if len(log_bsts) > 256 or len(neural_terms) > 256 or nc_eff > 64:
+            return None
+
+        sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        scalar_intercept = 0.0
+        class_intercepts: Optional[np.ndarray] = None
+        if unified is None and lin_bst is None:
+            if self.task == "multiclass":
+                class_intercepts = self.class_intercepts_
+            else:
+                scalar_intercept = (
+                    float(getattr(self, "_log_target_only_intercept", 0.0))
+                    if log_bsts
+                    else (
+                        float(getattr(self, "_rff_only_intercept_", 0.0))
+                        if has_rff
+                        else float(getattr(self, "_neural_only_intercept_", 0.0))
+                    )
+                )
+
+        if self.task == "multiclass":
+            nc = nc_eff
+            obj_str: Optional[str] = f"multiclass num_class:{nc}"
+            is_bin = False
+        elif self.task == "binary":
+            nc = 1
+            obj_str = f"binary sigmoid:{sig_scale:.17g}"
+            is_bin = True
+        else:
+            nc = 1
+            obj_str = "regression"
+            is_bin = False
+
+        pcat_fallback = getattr(self, "_train_pandas_categorical_", None)
+        if unified is not None or lin_bst is not None or log_bsts:
+            pcat_arg = None
+        else:
+            if pcat_fallback is None:
+                # Older pickles without _train_pandas_categorical_: recover only if no ambiguous categorical vocabs exist.
+                nt_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+                prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+                if nt_vocabs or prom_vocabs:
+                    pos_to_vocab: Dict[int, List[Any]] = {}
+                    for cname, pos in zip(
+                        getattr(self, "_rff_num_cols", None) or (),
+                        getattr(self, "_rff_num_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in prom_vocabs:
+                            pos_to_vocab[int(pos)] = list(prom_vocabs[cname])
+                    for cname, pos in zip(
+                        getattr(self, "_neural_num_cols", None) or (),
+                        getattr(self, "_neural_num_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in prom_vocabs:
+                            pos_to_vocab[int(pos)] = list(prom_vocabs[cname])
+                    for cname, pos in zip(
+                        getattr(self, "_neural_cat_cols", None) or (),
+                        getattr(self, "_neural_cat_positions", None) or (),
+                        strict=False,
+                    ):
+                        if cname in nt_vocabs:
+                            pos_to_vocab[int(pos)] = list(nt_vocabs[cname])
+                    if len(pos_to_vocab) != len(set(nt_vocabs) | set(prom_vocabs)):
+                        return None
+                    pcat_fallback = [pos_to_vocab[p] for p in sorted(pos_to_vocab)]
+            pcat_arg = pcat_fallback if pcat_fallback else None
+
+        return Booster.create_composite_hybrid(
+            num_raw_features=int(n_raw),
+            primary=unified,
+            linear=lin_bst,
+            linear_weight=1.0,
+            linear_clip_bounds=getattr(self, "_linear_clip_bounds_", None),
+            log1p_terms=log_bsts,
+            rff_model=rff_m if has_rff else None,
+            rff_weight=rff_w if has_rff else 0.0,
+            rff_col_indices=rff_pos if has_rff else None,
+            neural_terms=neural_terms,
+            neural_group_ids=neural_group_ids if neural_terms else None,
+            scalar_intercept=scalar_intercept,
+            class_intercepts=class_intercepts,
+            temperature=1.0,
+            is_binary=is_bin,
+            num_classes=nc,
+            objective=obj_str,
+            pandas_categorical=pcat_arg,
+        )
+
+    def _has_cuda_hybrid_preference(self, X: Any, kwargs: Dict[str, Any]) -> bool:
+        """Whether this predict call should use the CUDA-capable path instead of CPU-only CompositeBoosting."""
+        req_dev = kwargs.get("device") or kwargs.get("device_type")
+        if isinstance(req_dev, str) and req_dev.strip().lower() in ("cuda", "gpu"):
+            return True
+        n_rows = int(X.shape[0]) if hasattr(X, "shape") else len(X)
+        if n_rows >= 256:
+            for nt_list, _ in self._get_selected_neural_entries():
+                if any(getattr(m, "device_type", "cpu") in ("cuda", "gpu") for m in nt_list):
+                    return True
+        return False
+
+    def _can_use_native_hybrid_predict(self, X: Any, kwargs: Optional[Dict[str, Any]] = None) -> bool:
+        """Check whether X can be passed directly to the native C++ CompositeBoosting hybrid Booster."""
+        if _is_scipy_spmatrix(X):
+            return False
+        kw = kwargs or {}
+        if self._has_cuda_hybrid_preference(X, kw):
+            return False
+        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+            # If DataFrame columns are reordered relative to training (and validate_features is False),
+            # fall back to name-based extraction so RFF/neural column lookup remains name-aligned.
+            expected_names = getattr(self, "feature_names_", None)
+            if expected_names is not None and not kw.get("validate_features"):
+                if [str(c) for c in X.columns] != list(expected_names):
+                    return False
+            # If any neural categorical or promoted binary categorical column is passed as non-category
+            # (e.g. object strings or plain 0/1 ints), fall back to the vocabulary-coercing extractor.
+            nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+            for cname in nt_cat_vocabs:
+                if cname in X.columns and str(X[cname].dtype) != "category":
+                    return False
+            prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+            for cname in prom_vocabs:
+                if cname in X.columns and str(X[cname].dtype) != "category":
+                    return False
+        return True
+
+    def _prepare_df_for_compressed_hybrid(self, X: Any, *, validate_features: bool = False) -> Any:
+        """Align DataFrame column order and coerce string/non-category vocab columns for compressed native hybrids."""
+        if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
+            return X
+        import pandas as _pd  # noqa: PLC0415
+
+        df = X
+        expected_names = getattr(self, "feature_names_", None)
+        if expected_names is not None and not validate_features:
+            got_names = [str(c) for c in df.columns]
+            if got_names != list(expected_names) and set(got_names) == set(expected_names):
+                str_to_col = {str(c): c for c in df.columns}
+                df = df[[str_to_col[n] for n in expected_names]]
+        nt_cat_vocabs = getattr(self, "_neural_cat_vocabs", None) or {}
+        prom_vocabs = getattr(self, "_promoted_binary_cat_vocabs", None) or {}
+        all_vocabs = {**prom_vocabs, **nt_cat_vocabs}
+        needs_coerce = any(c in df.columns and str(df[c].dtype) != "category" for c in all_vocabs)
+        if needs_coerce:
+            df = df.copy(deep=False)
+            for cname, cats in all_vocabs.items():
+                if cname in df.columns and str(df[cname].dtype) != "category":
+                    df[cname] = _pd.Categorical(df[cname], categories=cats)
+        return df
+
     def to_booster(self) -> Booster:
         """Return the single compiled pruned native ``Booster``.
 
         Flat pure-tree ensembles (including mixed ``linear_tree`` + piecewise-constant merges
         without clipping) export as a flat ``GBDT`` ``Booster`` supporting CPU and CUDA inference
-        plus ``.falb`` / text persistence. Clipped linear-tree hybrids and pure-tree L2 residual
-        stacked ensembles export as a native C++ ``CompositeBoosting`` ``Booster`` supporting
-        CPU inference, ``FLCC``/``.falb`` and text persistence, and ``compress("auto")``.
+        plus ``.falb`` / text persistence. Clipped linear-tree hybrids, pure-tree L2 residual
+        stacked ensembles, and raw-space ``log1p`` / RFF / TabM neural hybrids export as a native
+        C++ ``CompositeBoosting`` ``Booster`` supporting CPU inference, ``FLCC``/``.falb`` and text
+        persistence, and ``compress("auto")``.
         """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
-        if getattr(self, "log_target_boosters_", None):
-            raise FalcataError(
-                "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) which apply an "
-                "expm1/Duan-smearing output transform and cannot be merged into one flat additive Booster; "
-                "use DiverseEnsemble.predict(X) or set skewed_target=False for single-Booster export."
-            )
-        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
-            raise FalcataError(
-                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) alongside or instead of "
-                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
-                "rff_kernel=False for single-Booster export."
-            )
-        if self._get_selected_neural_entries():
-            raise FalcataError(
-                "DiverseEnsemble selected one or more native TabM neural candidates alongside or instead of "
-                "trees and cannot be collapsed into a pure-tree Booster; use DiverseEnsemble.predict(X) or set "
-                "neural_tabular=False for single-Booster export."
-            )
         if self.selection_.prediction_space != "raw":
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
@@ -7506,6 +7730,28 @@ class DiverseEnsemble:
                 sig_scale=sig_scale,
                 top_col_indices=self._l2_top_col_indices,
                 objective=l2_obj,
+            )
+        hybrid_bst = getattr(self, "_hybrid_booster_", None)
+        if hybrid_bst is None:
+            hybrid_bst = self._build_hybrid_booster()
+            if hybrid_bst is not None:
+                self._hybrid_booster_ = hybrid_bst
+        if hybrid_bst is not None:
+            return hybrid_bst
+        if getattr(self, "log_target_boosters_", None):
+            raise FalcataError(
+                "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) that could not be compiled "
+                "into a native CompositeBoosting Booster."
+            )
+        if getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0:
+            raise FalcataError(
+                "DiverseEnsemble selected the native RFF kernel candidate (rff_model_) without column positions "
+                "needed for native CompositeBoosting export."
+            )
+        if self._get_selected_neural_entries():
+            raise FalcataError(
+                "DiverseEnsemble selected native TabM neural candidates without column positions "
+                "needed for native CompositeBoosting export."
             )
         lin_bst = getattr(self, "linear_booster_", None)
         if lin_bst is not None:
@@ -7576,7 +7822,17 @@ class DiverseEnsemble:
                     l2_top_col_indices=self._l2_top_col_indices,
                     n_surviving=len(self._l2_surviving_indices),
                 )
-        elif lin_bst is not None and not log_bsts and not has_rff and not has_nt and method == "auto":
+        elif (
+            (lin_bst is not None or log_bsts or has_rff or has_nt)
+            and method == "auto"
+            and self.selection_ is not None
+            and self.selection_.prediction_space == "raw"
+            and (
+                (lin_bst is not None and not log_bsts and not has_rff and not has_nt)
+                or getattr(self, "_hybrid_booster_", None) is not None
+                or self._build_hybrid_booster() is not None
+            )
+        ):
             auto_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
             self.compressed_model_ = _compress(self.to_booster(), method="auto", **auto_kw)
         elif (
@@ -7636,6 +7892,7 @@ class DiverseEnsemble:
 
     def __getstate__(self) -> Dict[str, Any]:
         state = self.__dict__.copy()
+        state["_hybrid_booster_"] = None
         cm = state.get("compressed_model_")
         if cm is not None:
             from .compressor.add import AddModel  # noqa: PLC0415
@@ -7761,7 +8018,12 @@ class DiverseEnsemble:
         state.setdefault("_l2_log_entries", [])
         state.setdefault("_l2_rff_pos", None)
         state.setdefault("_l2_neural_pos", None)
+        state.setdefault("_hybrid_booster_", None)
+        state.setdefault("_train_pandas_categorical_", None)
+        state.setdefault("feature_names_", None)
         self.__dict__.update(state)
+        if self._hybrid_booster_ is None and self.selection_ is not None:
+            self._hybrid_booster_ = self._build_hybrid_booster()
         if self.compressed_model_ is None and self.selection_ is not None:
             spec = getattr(self, "_compression_spec", None)
             if spec is not None:
@@ -7793,9 +8055,15 @@ class DiverseEnsemble:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
         X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
+            has_comp_hybrid = bool(
+                getattr(self, "linear_booster_", None) is not None
+                or getattr(self, "log_target_boosters_", ())
+                or (getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0)
+                or self._get_selected_neural_entries()
+            )
             if getattr(self, "l2_applied_", False):
                 _validate_l2_predict_kwargs(kwargs)
-            elif getattr(self, "linear_booster_", None) is not None:
+            elif has_comp_hybrid:
                 _validate_hybrid_predict_kwargs(kwargs, context="hybrid linear_tree/log1p/RFF/Neural models")
             if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
                 expected_names = getattr(self, "feature_names_", None)
@@ -7806,13 +8074,17 @@ class DiverseEnsemble:
                             "The feature names in data do not match training feature names: "
                             f"expected {list(expected_names)!r}, got {got_names!r}."
                         )
-            if _is_scipy_spmatrix(X):
-                from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
+            from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
 
-                if isinstance(self.compressed_model_, AutoCompressedModel):
+            if isinstance(self.compressed_model_, AutoCompressedModel):
+                if _is_scipy_spmatrix(X):
                     return np.asarray(
                         self.to_booster().predict(X, raw_score=raw_score, **kwargs),
                         dtype=np.float64,
+                    )
+                if has_comp_hybrid:
+                    X = self._prepare_df_for_compressed_hybrid(
+                        X, validate_features=bool(kwargs.get("validate_features", False))
                     )
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
         res = self.selection_
@@ -7934,6 +8206,19 @@ class DiverseEnsemble:
                     )
                 )
                 _validate_hybrid_predict_kwargs(kwargs, context=ctx)
+                hybrid_bst = getattr(self, "_hybrid_booster_", None)
+                if hybrid_bst is not None and self._can_use_native_hybrid_predict(X, kwargs):
+                    if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                        expected_names = getattr(self, "feature_names_", None)
+                        if expected_names is not None:
+                            got_names = [str(c) for c in X.columns]
+                            if got_names != list(expected_names):
+                                raise FalcataError(
+                                    "The feature names in data do not match training feature names: "
+                                    f"expected {list(expected_names)!r}, got {got_names!r}."
+                                )
+                    h_kw = {k: v for k, v in kwargs.items() if k != "validate_features"}
+                    return np.asarray(hybrid_bst.predict(X, raw_score=raw_score, **h_kw), dtype=np.float64)
                 margin_acc: Optional[np.ndarray] = None
                 if unified is not None:
                     margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)

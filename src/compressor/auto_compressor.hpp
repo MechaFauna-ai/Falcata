@@ -232,6 +232,7 @@ class AutoCompressorModel {
   // CompositeBoosting sub-compressors (used when cpu_kind_ == kComposite)
   std::unique_ptr<AutoCompressorModel> comp_primary_;
   std::unique_ptr<AutoCompressorModel> comp_secondary_;
+  std::vector<std::unique_ptr<AutoCompressorModel>> comp_log1p_;
 
   // Lazy GPU backend storage
   mutable std::mutex gpu_mu_;
