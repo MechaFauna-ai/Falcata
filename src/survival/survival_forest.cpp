@@ -2097,15 +2097,30 @@ void FitSurvivalForest(const float* data_row_major,
   model->feature_importances.assign(static_cast<size_t>(ncol), 0.0);
 
   [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitSurvivalForest");
+#ifdef USE_METAL
+  // Calibrated Metal-only auto routing (explicit device="metal" always runs on Metal):
+  // exact logrank/breslow win on Metal for moderate+ workloads, while linear-stat criteria
+  // (logrank_score/cindex/maxstat) are CPU-bound by per-node O(n) score prep unless the
+  // per-level histogram work is very large.
   if (resolved_dev == SpecializedDevice::kMetal &&
-      (cfg.criterion == kSurvivalCriterionCIndex || cfg.criterion == kSurvivalCriterionMaxstat ||
-       !cfg.feature_blocks.empty())) {
-    if (static_cast<SpecializedDevice>(cfg.use_cuda) == SpecializedDevice::kMetal) {
-      Log::Fatal("FitSurvivalForest: the C-index and maxstat split rules and feature blocks are not implemented on "
-                 "Metal yet; use device='cpu' or 'auto'.");
+      cfg.use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto)) {
+    const bool is_exact_lr =
+        (cfg.criterion == kSurvivalCriterionLogRank || cfg.criterion == kSurvivalCriterionBreslow);
+    const int64_t work = static_cast<int64_t>(nrow) * static_cast<int64_t>(cfg.num_trees);
+    if (is_exact_lr) {
+      if (work < 500000LL) {
+        resolved_dev = SpecializedDevice::kCPU;
+      }
+    } else {
+      SurvivalBlockPlan auto_plan;
+      BuildSurvivalBlockPlan(cfg, ncol, &auto_plan);
+      const int64_t hist_work = work * static_cast<int64_t>(std::max<int32_t>(1, auto_plan.total_mtry));
+      if (hist_work < 120000000LL) {
+        resolved_dev = SpecializedDevice::kCPU;
+      }
     }
-    resolved_dev = SpecializedDevice::kCPU;
   }
+#endif  // USE_METAL
   std::vector<int32_t> tree_attempts(static_cast<size_t>(cfg.num_trees), 0);
 
   if (resolved_dev == SpecializedDevice::kCUDA) {
@@ -2221,7 +2236,14 @@ void PredictSurvivalForestRisk(const SurvivalForestModel& model,
     Log::Fatal("PredictSurvivalForestRisk: invalid shape (nrow=%lld, ncol=%d, expected ncol=%d).",
                static_cast<long long>(nrow), ncol, model.num_features);  // NOLINT(runtime/int)
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestRisk");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestRisk");
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      static_cast<int64_t>(nrow) * static_cast<int64_t>(model.num_trees) < 200000LL) {
+    resolved_dev = SpecializedDevice::kCPU;
+  }
+#endif  // USE_METAL
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_risk == nullptr) {
     Log::Fatal("PredictSurvivalForestRisk: null pointer argument.");
@@ -2335,7 +2357,14 @@ void PredictSurvivalForestCHF(const SurvivalForestModel& model,
     Log::Fatal("PredictSurvivalForestCHF: invalid shape (nrow=%lld, ncol=%d, expected ncol=%d).",
                static_cast<long long>(nrow), ncol, model.num_features);  // NOLINT(runtime/int)
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestCHF");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestCHF");
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      static_cast<int64_t>(nrow) * static_cast<int64_t>(model.num_trees) < 100000LL) {
+    resolved_dev = SpecializedDevice::kCPU;
+  }
+#endif  // USE_METAL
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_chf == nullptr) {
     Log::Fatal("PredictSurvivalForestCHF: null pointer argument.");
@@ -2347,7 +2376,7 @@ void PredictSurvivalForestCHF(const SurvivalForestModel& model,
 #endif
   } else if (resolved_dev == SpecializedDevice::kMetal) {
 #ifdef USE_METAL
-    PredictSurvivalForestCurveMetal(model, data_row_major, nrow, ncol, false, out_chf);
+    PredictSurvivalForestCurveMetal(model, data_row_major, nrow, ncol, false, ResolveNumThreads(num_threads), out_chf);
     return;
 #endif
   }
@@ -2365,7 +2394,14 @@ void PredictSurvivalForestSurvival(const SurvivalForestModel& model,
     Log::Fatal("PredictSurvivalForestSurvival: invalid shape (nrow=%lld, ncol=%d, expected ncol=%d).",
                static_cast<long long>(nrow), ncol, model.num_features);  // NOLINT(runtime/int)
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestSurvival");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictSurvivalForestSurvival");
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      static_cast<int64_t>(nrow) * static_cast<int64_t>(model.num_trees) < 100000LL) {
+    resolved_dev = SpecializedDevice::kCPU;
+  }
+#endif  // USE_METAL
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_surv == nullptr) {
     Log::Fatal("PredictSurvivalForestSurvival: null pointer argument.");
@@ -2377,7 +2413,7 @@ void PredictSurvivalForestSurvival(const SurvivalForestModel& model,
 #endif
   } else if (resolved_dev == SpecializedDevice::kMetal) {
 #ifdef USE_METAL
-    PredictSurvivalForestCurveMetal(model, data_row_major, nrow, ncol, true, out_surv);
+    PredictSurvivalForestCurveMetal(model, data_row_major, nrow, ncol, true, ResolveNumThreads(num_threads), out_surv);
     return;
 #endif
   }

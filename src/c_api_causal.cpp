@@ -372,7 +372,11 @@ int FLC_CausalForestFit(const float* data_row_major,
   cfg.normalization_penalty = normalization_penalty;
   cfg.ci_group_size = ci_group_size;
   cfg.default_aggregation = default_aggregation;
+#ifdef USE_METAL
+  cfg.use_cuda = use_cuda;
+#else
   cfg.use_cuda = resolved_mode;
+#endif  // USE_METAL
   cfg.gpu_device_id = gpu_device_id;
   cfg.seed = seed;
   cfg.num_threads = num_threads;
