@@ -15,7 +15,13 @@ from falcata.compressor import compress_quickscorer
 def test_quickscorer_predicate_tails(flag):
     env = dict(os.environ, FALCATA_EXPERIMENTAL_QS_SVE=flag)
     env["PYTHONPATH"] = os.pathsep.join(sys.path)
-    subprocess.run([sys.executable, __file__], env=env, check=True, timeout=180)
+    run = subprocess.run(
+        [sys.executable, __file__], env=env, check=True, timeout=180, stdout=subprocess.PIPE, text=True
+    )
+    active = "QuickScorer float32: SVE threshold predicates" in run.stdout
+    if flag == "1" and not active and os.environ.get("FALCATA_TEST_EXPECT_SVE") != "1":
+        pytest.skip("Build or hardware lacks the optional SVE path")
+    assert active == (flag == "1")
 
 
 def _check(leaves, threads):
@@ -28,7 +34,8 @@ def _check(leaves, threads):
             "num_leaves": leaves,
             "min_data_in_leaf": 2,
             "num_threads": threads,
-            "verbosity": -1,
+            "verbosity": 2,
+            "device_type": "cpu",
             "force_col_wise": True,
         },
         flc.Dataset(x, label=y),
@@ -51,7 +58,7 @@ def _check(leaves, threads):
             np.nextafter(threshold, np.float32(np.inf)),
         ]
     for n in (1, 3, 7, 8, 9, 31, 127, len(data)):
-        expected = model.predict(data[:n], num_threads=threads, raw_score=True)
+        expected = model.predict(data[:n], device="cpu", num_threads=threads, raw_score=True)
         actual = scorer.predict(data[:n], num_threads=threads, raw_score=True)
         np.testing.assert_array_equal(actual, expected)
 

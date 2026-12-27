@@ -396,6 +396,7 @@ template <bool WritePerTree>
 inline void EvalBlockScalarF32Impl(const QuickScorerBlock& blk,
                                    const float* row,
                                    bool use_merged,
+                                   [[maybe_unused]] bool use_sve,
                                    uint64_t* bv,
                                    double* out_ptr) {
   const int W = blk.total_words;
@@ -431,7 +432,7 @@ inline void EvalBlockScalarF32Impl(const QuickScorerBlock& blk,
         continue;
       }
 #ifdef FALCATA_QS_SVE_PROTOTYPE
-      if (UseSVEThresholds()) {
+      if (use_sve) {
         const int32_t end = fi + 1 < n_af ? fbeg[fi + 1] : static_cast<int32_t>(blk.thresholds_f32.size());
         const int32_t stop = ThresholdEndSVE(thrs, fbeg[fi], end, v);
         for (int32_t idx = fbeg[fi]; idx < stop; ++idx) {
@@ -1402,6 +1403,14 @@ void QuickScorerModel::PredictFloat32(const float* data,
   }
 
   const bool use_merged = (variant_ == QuickScorerVariant::kRapidScorer);
+#ifdef FALCATA_QS_SVE_PROTOTYPE
+  const bool use_sve = !use_merged && UseSVEThresholds();
+  if (use_sve) {
+    Log::Debug("QuickScorer float32: SVE threshold predicates");
+  }
+#else
+  constexpr bool use_sve = false;
+#endif
   const bool use_avx2 =
       (variant_ != QuickScorerVariant::kQuickScorer) && CpuSupportsAvx2();
   const ObjectiveFunction* obj = (!raw_score && objective_ != nullptr) ? objective_.get() : nullptr;
@@ -1504,7 +1513,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
           const QuickScorerBlock& blk = blocks_[static_cast<size_t>(b)];
           for (int lr = 0; lr < tn; ++lr) {
             const float* row = data + (tr + lr) * stride;
-            EvalBlockScalarF32Impl<false>(blk, row, use_merged, bv.data(), &s_sums[lr]);
+            EvalBlockScalarF32Impl<false>(blk, row, use_merged, use_sve, bv.data(), &s_sums[lr]);
           }
         }
         for (int lr = 0; lr < tn; ++lr) {
@@ -1648,7 +1657,7 @@ void QuickScorerModel::PredictFloat32(const float* data,
                             static_cast<size_t>(si) * static_cast<size_t>(total_active_trees) +
                             tree_off;
               EvalBlockScalarF32Impl<true>(
-                  blk, data + (r_scalar_start + si) * stride, use_merged, bv.data(), dst);
+                  blk, data + (r_scalar_start + si) * stride, use_merged, use_sve, bv.data(), dst);
             }
           }
         }
