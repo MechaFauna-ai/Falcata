@@ -182,7 +182,7 @@ std::vector<float> Map(std::vector<float> values, F f) {
 std::string Base(const std::string& more, const std::string& device = "cpu") {
   // later keys do not override earlier ones: what a case sets comes first
   return more + " device_type=" + device +
-         " verbosity=-1 num_leaves=15 min_data_in_leaf=5 learning_rate=0.3 seed=7 deterministic=true num_threads=4";
+         " verbosity=-1 num_leaves=15 min_data_in_leaf=5 learning_rate=0.3 seed=7 deterministic=true";
 }
 
 #define CAPI_OK(call)                                                      \
@@ -348,11 +348,12 @@ const std::vector<Kind>& Zoo() {
   return zoo;
 }
 
-const Kind& FromZoo(const std::string& name) {
+// (a C string: GCC takes a std::string temporary for the source of the returned reference)
+const Kind& FromZoo(const char* name) {
   for (const Kind& kind : Zoo()) {
     if (kind.name == name) return kind;
   }
-  throw std::runtime_error("no model " + name);
+  throw std::runtime_error(std::string("no model ") + name);
 }
 
 bool Linear(const Kind& kind) { return kind.name.rfind("linear_tree", 0) == 0; }
@@ -699,7 +700,7 @@ TEST_F(CUDAPredictorOnCard, DefaultModeIsThePairwiseSum) {
   for (const std::string name : {"regression", "regression_zero_missing", "binary", "multiclass", "multiclassova",
                                  "rf", "dart", "linear_tree_nan", "categorical", "deep", "stumps"}) {
     SCOPED_TRACE(name);
-    const Kind& kind = FromZoo(name);
+    const Kind& kind = FromZoo(name.c_str());
     std::mt19937 rng(static_cast<uint32_t>(name.size()) + 100);
     const Matrix rows = kind.x.Head(400).Stack(Probes(*kind.model, kind.x, &rng));
     for (const Layout& layout : kLayouts) {
@@ -789,7 +790,7 @@ TEST_F(CUDAPredictorOnCard, EarlyStopMatchesCpu) {
   const Kind& regression = FromZoo("regression");
   Same(*regression.model, regression.x, C_API_PREDICT_NORMAL, {}, "pred_early_stop=true");
   for (const std::string name : {"binary", "multiclass"}) {
-    const Kind& kind = FromZoo(name);
+    const Kind& kind = FromZoo(name.c_str());
     const std::string stop = "pred_early_stop=true pred_early_stop_freq=3 pred_early_stop_margin=0.5";
     Same(*kind.model, kind.x, C_API_PREDICT_RAW_SCORE, {}, stop);
     Same(*kind.model, kind.x, C_API_PREDICT_NORMAL, {}, stop);
@@ -924,7 +925,7 @@ TEST_F(CUDAPredictorOnCard, ManyModelsAtOnceEqualOneByOne) {
     std::vector<int32_t> rows, cols, starts, nums;
     std::vector<int32_t> row_strides, col_strides;
     for (const std::string& name : names) {
-      const Kind& kind = FromZoo(name);
+      const Kind& kind = FromZoo(name.c_str());
       const Matrix x = kind.x.Head(200 + static_cast<int>(name.size()));
       handles.push_back(kind.model->handle());
       inputs.push_back(Arrange(x, {false, false}));
@@ -948,7 +949,7 @@ TEST_F(CUDAPredictorOnCard, ManyModelsAtOnceEqualOneByOne) {
                   starts.data(), nums.data(), "", deterministic, results.data(), lengths.data()),
               0) << FLC_GetLastError();
     for (size_t i = 0; i < names.size(); ++i) {
-      const Kind& kind = FromZoo(names[i]);
+      const Kind& kind = FromZoo(names[i].c_str());
       EXPECT_EQ(Differing(outputs[i], Card(*kind.model, kind.x.Head(rows[i]), C_API_PREDICT_RAW_SCORE, deterministic,
                                            {2, 11}).out), 0u) << names[i];
     }
