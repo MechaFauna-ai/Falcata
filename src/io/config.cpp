@@ -1662,30 +1662,13 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu, tree_growth=leaf_wise, or tree_growth=oblivious.",
                  tree_growth.c_str());
     }
-    if (era_split_mode != std::string("none")) {
-      Log::Fatal("era_split_mode=%s is not yet supported with device_type=metal; use device_type=cpu.",
-                 era_split_mode.c_str());
-    }
-    if (split_axis != std::string("axis_aligned")) {
-      Log::Fatal("split_axis=%s is not yet supported with device_type=metal; use device_type=cpu.",
-                 split_axis.c_str());
-    }
-    if (pgbm_leaf_variance) {
-      Log::Fatal("pgbm_leaf_variance=true is not yet supported with device_type=metal; use device_type=cpu.");
-    }
-    if (honest) {
-      Log::Fatal("honest=true is not yet supported with device_type=metal; use device_type=cpu.");
-    }
-    if (missing_value_policy != std::string("default_direction")) {
-      Log::Fatal("missing_value_policy=%s is not yet supported with device_type=metal; use device_type=cpu.",
-                 missing_value_policy.c_str());
-    }
   }
-  // linear tree learner must be serial type and run on CPU or CUDA device
+  // linear tree learner must be serial type and run on CPU, CUDA, or Metal device
   if (linear_tree) {
-    if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
+    if (device_type != std::string("cpu") && device_type != std::string("cuda") &&
+        device_type != std::string("metal")) {
       device_type = "cpu";
-      Log::Warning("Linear tree learner only works with CPU and CUDA. Falling back to CPU now.");
+      Log::Warning("Linear tree learner only works with CPU, CUDA, and Metal. Falling back to CPU now.");
     }
     if (tree_learner != std::string("serial")) {
       tree_learner = "serial";

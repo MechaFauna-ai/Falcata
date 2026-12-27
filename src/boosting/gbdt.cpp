@@ -2652,6 +2652,7 @@ bool GBDT::MetalMulticlassConcurrentUsable() const {
       !forced_splits_json_.is_null() || config_->era_split_mode != std::string("none") ||
       config_->nesterov || config_->split_axis != std::string("axis_aligned") ||
       config_->tree_growth != std::string("leaf_wise") ||
+      config_->honest || config_->missing_value_policy != std::string("default_direction") ||
       config_->trees_per_gradient > 1 || gradient_batch_left_ > 1 ||
       config_->post_prune_gamma > 0.0 || config_->pgbm_leaf_variance ||
       !next_iter_shared_feature_samples_.empty()) {
