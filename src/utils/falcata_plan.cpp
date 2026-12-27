@@ -340,6 +340,17 @@ FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) 
       overridden = true;
       continue;
     }
+    if (kv[0] == std::string("ridge_retries")) {
+      char* end = nullptr;
+      const long value = std::strtol(kv[1].c_str(), &end, 10);  // NOLINT(runtime/int)
+      if (end == kv[1].c_str() || *end != '\0' || value < 0 || value > 1024) {
+        Log::Fatal("cuda_plan: bad value \"%s\" for key \"ridge_retries\" (expected an integer in [0, 1024])",
+                   kv[1].c_str());
+      }
+      plan.ridge_retries = static_cast<int>(value);
+      overridden = true;
+      continue;
+    }
     double* number = kv[0] == std::string("view_mask_ff") ? &plan.view_mask_ff :
                      kv[0] == std::string("root_hist_block_rounds") ? &plan.root_hist_block_rounds :
                      kv[0] == std::string("find_split_waves") ? &plan.find_split_waves : nullptr;

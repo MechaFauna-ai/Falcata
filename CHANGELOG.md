@@ -51,6 +51,21 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   Known limits: weights that vary per row within a class are not covered by
   row counts, and very unequal class weights with similar row counts can still
   produce an empty model.
+- Fixed: `quant_mode=fixedpoint` (also chosen by `deterministic=true` on CUDA) could
+  return a binary model without a single split under very unequal class weights
+  (`scale_pos_weight`, `is_unbalance`), on CPU and CUDA. Such a model is now grown
+  without the mode's per-split safety term and with the automatic `max_delta_step`
+  of non-quantized training; it is about as good as a non-quantized model, not
+  better. This also applies to random forests (without the step limit), DART and
+  rotating feature views. What changes: binary models that had no split, and
+  random forests whose first tree had none while a later tree did (they can now be
+  grown without the term from the first tree on).
+  Not repaired: multiclass, where a warning names the cause and `quant_mode=none`;
+  binary members of batched ensemble training on CUDA (`Ensemble`, batched `cv`),
+  which warn the same way; multiclass members of batched ensemble training, which
+  keep the term and give no warning. A model whose first three trees find no split
+  without the term either is not tried again (a random forest warns once). A model
+  loaded from a file starts with the term.
 
 ## [1.5.0] - 2026-12-24
 

@@ -715,7 +715,7 @@ Learning Control Parameters
 
    -  positive values specify a raw leaf-output limit, with final max output ``learning_rate * max_delta_step``, and override automatic stabilization
 
-   -  automatic stabilization leaves quantized training, regression, custom objectives, other objectives and random forests unconstrained
+   -  automatic stabilization leaves quantized training (but see ``quant_mode``), regression, custom objectives, other objectives and random forests unconstrained
 
    -  with ``linear_tree=true``, the limit applies to constant split outputs; fitted linear leaf predictions are not bounded
 
@@ -1118,6 +1118,12 @@ Learning Control Parameters
    -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins. On ``objective=binary`` (CPU and CUDA) when the rarer class has at most 10% of training rows with weight > 0, ``fixedpoint`` automatically disables ``robust_scale``, raises auto ``quant_bins`` to ``256`` (still capped by the CUDA int32 histogram ceiling from 8,355,968 rows upward), and enables ``quant_train_renew_leaf`` unless those settings are given explicitly
 
    -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types (automatic rare-class override currently applies on ``cuda`` and ``cpu``)
+
+   -  on ``cpu`` and ``cuda``, ``fixedpoint`` charges every split a safety term (an L2 ridge of a few quantization levels). Under very unequal class weights it can be more than any split gains. If a model with one output per row has no split yet and its next tree would not split either, the tree is grown without the term (at most three trees are tried that find no split either), and so is the rest of that model, with the automatic ``max_delta_step`` of non-quantized training unless ``max_delta_step`` is set (an info line says so). Such a model is about as good as a non-quantized one, not better
+
+   -  the model file does not record that the term was left out: a loaded model starts with it, like other training state that is not saved, so continued training can add no tree (a warning says so). Rolling back to before the first tree grown without it switches it on again
+
+   -  multiclass training and the members of batched ensemble training on ``cuda`` (``Ensemble``, batched ``cv``) keep the term. If it leaves a multiclass model or a binary ensemble member without a split, a warning says so and ``quant_mode=none`` trains without it; multiclass ensemble members give no warning
 
 -  ``num_grad_quant_bins`` :raw-html:`<a id="num_grad_quant_bins" title="Permalink to this parameter" href="#num_grad_quant_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``quant_bins``, constraints: ``num_grad_quant_bins >= 0``
 

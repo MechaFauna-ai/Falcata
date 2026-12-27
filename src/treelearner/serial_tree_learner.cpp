@@ -4859,16 +4859,57 @@ void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian,
                             static_cast<data_size_t>(quant_row_mult_.size()));
 }
 
-double SerialTreeLearner::ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const {
+void SerialTreeLearner::FillDrawState(SerialDrawState* state) const {
+  if (cpu_quantizer_ != nullptr) {
+    state->quantizer.reset(new CpuGradientDiscretizer(*cpu_quantizer_));
+  }
+  state->extra_tree_rands = histogram_pool_.GetRands();
+  state->next_feature_sample = next_tree_feature_sample_;
+  state->has_next_feature_sample = has_next_tree_feature_sample_;
+  state->missing_policy_tree_counter = missing_policy_tree_counter_;
+  state->honest_tree_counter = honest_tree_counter_;
+  state->oblivious_tree_counter = oblivious_tree_counter_;
+  state->sparse_oblique_tree_counter = sparse_oblique_tree_counter_;
+  state->vec_sketch_iter = vec_sketch_iter_;
+}
+
+std::unique_ptr<TreeLearner::DrawState> SerialTreeLearner::SaveDrawState() {
+  std::unique_ptr<SerialDrawState> state(new SerialDrawState(col_sampler_));
+  FillDrawState(state.get());
+  return state;
+}
+
+void SerialTreeLearner::RestoreDrawState(const DrawState* state) {
+  const auto* saved = static_cast<const SerialDrawState*>(state);
+  col_sampler_ = saved->col_sampler;
+  col_sampler_.SetConfig(config_);  // the sampler was saved under another config object, maybe
+  if (cpu_quantizer_ != nullptr && saved->quantizer != nullptr) {
+    *cpu_quantizer_ = *saved->quantizer;
+  }
+  histogram_pool_.SetRands(saved->extra_tree_rands);
+  next_tree_feature_sample_ = saved->next_feature_sample;
+  has_next_tree_feature_sample_ = saved->has_next_feature_sample;
+  missing_policy_tree_counter_ = saved->missing_policy_tree_counter;
+  honest_tree_counter_ = saved->honest_tree_counter;
+  oblivious_tree_counter_ = saved->oblivious_tree_counter;
+  sparse_oblique_tree_counter_ = saved->sparse_oblique_tree_counter;
+  vec_sketch_iter_ = saved->vec_sketch_iter;
+}
+
+double SerialTreeLearner::ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) {
   if (cpu_quantizer_ == nullptr || !config_->use_quantized_grad) {
     return 0.0;
   }
   constexpr double kFixedpointHessianRidgeQuanta = 4.0;
   constexpr double kBaggedHessianRidgeQuanta = 1.0;
+  if (quant_hessian_ridge_off_ && cpu_quantizer_->is_fixedpoint()) {
+    return 0.0;
+  }
   const double quanta =
       (cpu_quantizer_->is_fixedpoint() && !hessians_exact)
           ? kFixedpointHessianRidgeQuanta
           : (is_bagged ? kBaggedHessianRidgeQuanta : 0.0);
+  quant_hessian_ridge_active_ = cpu_quantizer_->is_fixedpoint() && quanta > 0.0;
   return quanta * cpu_quantizer_->last_hess_dequant();
 }
 

@@ -115,6 +115,14 @@ class SerialTreeLearner: public TreeLearner {
     next_quant_ef_slot_ = slot_id;
   }
 
+  bool QuantHessianRidgeActive() const override { return quant_hessian_ridge_active_; }
+
+  void SetQuantHessianRidgeOff(bool off) override { quant_hessian_ridge_off_ = off; }
+
+  std::unique_ptr<DrawState> SaveDrawState() override;
+
+  void RestoreDrawState(const DrawState* state) override;
+
   inline void SetForcedSplit(const Json* forced_split_json) override {
     if (forced_split_json != nullptr && !forced_split_json->is_null()) {
       forced_split_json_ = forced_split_json;
@@ -604,12 +612,31 @@ class SerialTreeLearner: public TreeLearner {
   int next_quant_ef_slot_ = -1;
   double quant_hessian_ridge_ = 0.0;
   double cpu_scalar_quant_hess_scale_ = 0.0;
+  /*! \brief see TreeLearner::QuantHessianRidgeActive; set by the CPU and CUDA learners for each tree */
+  bool quant_hessian_ridge_active_ = false;
+  /*! \brief see TreeLearner::SetQuantHessianRidgeOff */
+  bool quant_hessian_ridge_off_ = false;
+
+  struct SerialDrawState : DrawState {
+    explicit SerialDrawState(const ColSampler& sampler) : col_sampler(sampler) {}
+    ColSampler col_sampler;
+    std::unique_ptr<CpuGradientDiscretizer> quantizer;
+    std::vector<Random> extra_tree_rands;
+    std::vector<int> next_feature_sample;
+    bool has_next_feature_sample = false;
+    uint64_t missing_policy_tree_counter = 0;
+    uint64_t honest_tree_counter = 0;
+    uint64_t oblivious_tree_counter = 0;
+    uint64_t sparse_oblique_tree_counter = 0;
+    uint64_t vec_sketch_iter = 0;
+  };
+  void FillDrawState(SerialDrawState* state) const;
 
   /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
   int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;
   void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false,
                              bool rescan_labels = true);
-  double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const;
+  double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact);
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
                                     const score_t* orig_hessians) const;
   Tree* TrainVectorLeaf(const score_t* gradients, const score_t* hessians);

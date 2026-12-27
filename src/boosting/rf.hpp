@@ -280,7 +280,9 @@ class RF : public GBDT {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
     #ifdef USE_CUDA
-    if (!forest_rounds_.empty() || ForestGrowthUsable()) {
+    // the forest slots' learners keep the ridge and their own rounding residuals: once a model had to leave them
+    // (TrainOneIterForest), it stays sequential
+    if (!(forest_left_ && !models_.empty()) && (!forest_rounds_.empty() || ForestGrowthUsable())) {
       if (TrainOneIterForest()) {
         return false;
       }
@@ -353,7 +355,7 @@ class RF : public GBDT {
                 next_iter_shared_feature_samples_[static_cast<size_t>(cur_tree_id)]);
           }
           tree_learner_->SetNextQuantEfSlot(cur_tree_id);
-          new_tree.reset(tree_learner_->Train(grad, hess, false));
+          new_tree.reset(TrainTreeRidgeFallback(grad, hess, false));
           if (new_tree->num_leaves() == 1 && !std::isfinite(new_tree->LeafOutput(0))) {
             // a root that could not split and has no hessian mass (e.g. every in-bag weight
             // 0): its Newton step is 0/0, so it takes no step and carries the class bias alone
@@ -805,8 +807,19 @@ class RF : public GBDT {
    *        round's class trees): the caller trains the round sequentially.
    */
   bool TrainOneIterForest() {
-    if (forest_rounds_.empty() && !GrowForestGroup()) {
-      return false;
+    if (forest_rounds_.empty()) {
+      forest_left_ = false;
+      if (!GrowForestGroup()) {
+        return false;
+      }
+      // no split in the model yet and none in its next tree: the sequential path may drop the ridge for it
+      const Tree* first = forest_rounds_.front().trees[0].get();
+      if (num_tree_per_iteration_ == 1 && first != nullptr && first->num_leaves() <= 1 &&
+          config_->ResolvedQuantMode() == QuantMode::kFixedPoint && !ModelHasSplit()) {
+        ResetForest();
+        forest_left_ = true;
+        return false;
+      }
     }
     ForestRound round = std::move(forest_rounds_.front());
     forest_rounds_.pop_front();
@@ -1096,6 +1109,8 @@ class RF : public GBDT {
   int forest_auto_size_groups_ = 0;
   double forest_auto_size_ms_ = 0.0;
   std::unique_ptr<CUDAForestTrainer> forest_trainer_;
+  /*! \brief see TrainOneIter */
+  bool forest_left_ = false;
   /*! \brief rounds grown ahead, oldest first */
   std::deque<ForestRound> forest_rounds_;
   /*! \brief per round of a group: the copy of its bag */

@@ -1231,6 +1231,48 @@ class GBDT : public GBDTBase {
   }
 
   /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
+  /*! \brief grow the following trees without the ridge and, where max_delta_step is automatic, with its limit */
+  void SetRidgeFree(bool ridge_free);
+
+  /*!
+  * \brief per learner that is on one, its config with the automatic step limit; a separate object, as the learner
+  *        finds what changed by comparing with the config it holds
+  */
+  std::unordered_map<const TreeLearner*, std::unique_ptr<Config>> ridge_free_configs_;
+
+  /*! \brief the config tree_learner_ was made or reset with: a rotating feature view's learner has its own */
+  const Config* ActiveTreeConfig() const;
+
+  /*! \brief the first of this model's trees grown without the ridge, -1: none; see TrainTreeRidgeFallback */
+  int quant_ridge_off_from_tree_ = -1;
+
+  bool QuantRidgeOff() const { return quant_ridge_off_from_tree_ >= 0; }
+
+  /*! \brief whether this training said that trying without the ridge gave no split */
+  bool no_split_ridge_warned_ = false;
+
+  /*! \brief whether any tree of the model, loaded or trained, has a split */
+  bool ModelHasSplit() const {
+    for (const auto& tree : models_) {
+      if (tree->num_leaves() > 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /*!
+  * \brief tree_learner_->Train, regrown without the hessian ridge of fixed-point quantized training when the ridge
+  *        would leave a single-output model without any split: under very unequal class weights the ridge costs
+  *        more than every split gains. A model that needed this grows all its later trees without the ridge too
+  *        (it would block the next tree the same way) and takes the automatic step limit of full precision, as the
+  *        ridge was also what kept quantized leaf values small; the model file records neither.
+  */
+  Tree* TrainTreeRidgeFallback(const score_t* gradients, const score_t* hessians, bool is_first_tree);
+
+  /*! \brief the warning that a round grew no split; the caller's trees are not in the model yet or hold none */
+  void WarnNoSplit() const;
+
   inline void PushModelTree(std::unique_ptr<Tree> tree) {
     CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
     models_.push_back(std::move(tree));

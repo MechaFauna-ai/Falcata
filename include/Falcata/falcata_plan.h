@@ -271,6 +271,9 @@ struct FalcataPlan {
   // rounding residual into the next tree, so round-to-nearest bias telescopes
   // away. Deterministic; changes the model -- NOT an equality key.
   bool quant_ef = true;             // key: quant_ef
+  // fixedpoint quant only: a model's first trees that find no split are tried again without the hessian ridge, at
+  // most this many of them (GBDT::TrainTreeRidgeFallback); 0 = one attempt. Changes the model -- NOT an equality key.
+  int ridge_retries = 3;            // key: ridge_retries
   // experimental compact-view packing codecs (uniform per tree; eligible only
   // when every sampled feature's bin count fits the codec). Bit-identical by
   // construction (lossless packing). Priority radix5 > radix6 > bit3.

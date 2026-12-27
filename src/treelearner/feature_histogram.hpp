@@ -1533,6 +1533,22 @@ class HistogramPool {
     }
   }
 
+  /*! \brief every feature's extra_trees generator, see TreeLearner::SaveDrawState */
+  std::vector<Random> GetRands() const {
+    std::vector<Random> rands;
+    rands.reserve(feature_metas_.size());
+    for (const auto& meta : feature_metas_) {
+      rands.push_back(meta.rand);
+    }
+    return rands;
+  }
+
+  void SetRands(const std::vector<Random>& rands) {
+    for (size_t i = 0; i < rands.size() && i < feature_metas_.size(); ++i) {
+      feature_metas_[i].rand = rands[i];
+    }
+  }
+
   /*!
    * \brief Set additional per-tree L2 regularization ridge on every feature's metadata
    *        (used for CPU quantized Hessian ridge stabilization matching CUDA).

@@ -636,6 +636,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  quantized discretizer's tree counter (stochastic rounding noise, error-feedback slot). Sequential training
    *  advances each by one per tree; the forest trainer gives every tree the values sequential training would. */
   TreeCounters tree_counters() const;
+  std::unique_ptr<DrawState> SaveDrawState() override;
+  void RestoreDrawState(const DrawState* state) override;
   void SetTreeCounters(const TreeCounters& counters);
   bool bynode_keyed() const { return bynode_keyed_; }
   /*! \brief whether a node may search fewer features than its tree has, by sampling */
@@ -1553,6 +1555,14 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDAColumnData> private_column_view_;
   std::vector<int> forest_next_sample_;
   bool forest_next_sample_ready_ = false;
+  struct CUDADrawState : SerialDrawState {
+    using SerialDrawState::SerialDrawState;
+    TreeCounters counters;
+    std::vector<int8_t> error_feedback;
+    std::vector<CUDARandom> randoms;
+    std::vector<int> forest_sample;
+    bool forest_sample_ready = false;
+  };
   // cuda_plan key multiclass_concurrent: per-slot non-blocking streams & async state
   CUDASingleGPUTreeLearner* multiclass_ef_source_ = nullptr;
   cudaStream_t multiclass_exec_stream_ = nullptr;
