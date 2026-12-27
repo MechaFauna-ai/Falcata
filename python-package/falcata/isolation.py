@@ -1,15 +1,21 @@
 # coding: utf-8
-"""Native CPU/CUDA Axis-Aligned and Sparse-Oblique Isolation Forest."""
+"""Native CPU/CUDA Axis-Aligned and Sparse-Oblique Isolation Forest.
+
+Drop-in scikit-learn-compatible outlier detector (passes ``check_estimator``, works with
+``clone``, ``Pipeline``, ``GridSearchCV``, and GATK's custom-backend hook) without eagerly
+importing scikit-learn at module import time.
+"""
 
 import contextlib
 import ctypes
+import inspect
 import numbers
 import os
 import threading
 import warnings
 import weakref
 from pathlib import Path
-from typing import Any, Iterator, Optional, Union
+from typing import Any, Dict, Iterator, Optional, Union
 
 import numpy as np
 
@@ -21,8 +27,24 @@ _SPLIT_AXIS_MAP = {
     "oblique": 1,
 }
 
+_DEVICE_MODE_MAP = {
+    "cpu": 0,
+    "cuda": 1,
+    "gpu": 1,
+    "metal": 2,
+    "auto": 3,
+}
+
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
+
+
+class _IsolationNotFittedError(RuntimeError, ValueError, AttributeError):
+    """Raised when scoring/saving an unfitted IsolationForest.
+
+    Inherits from RuntimeError (backward compatibility), ValueError, and AttributeError
+    so both legacy callers and scikit-learn's check_is_fitted / NotFittedError checks match.
+    """
 
 
 def _validate_int32(name: str, value: Any, min_val: int = _INT32_MIN, max_val: int = _INT32_MAX) -> int:
@@ -34,15 +56,79 @@ def _validate_int32(name: str, value: Any, min_val: int = _INT32_MIN, max_val: i
     return iv
 
 
-def _as_float32_c_matrix(X: Any) -> np.ndarray:
-    # Reject scipy sparse matrices clearly rather than turning them into 0-D object arrays.
+def _validate_max_samples(value: Any) -> Union[str, int, float]:
+    if isinstance(value, str):
+        if value.lower() != "auto":
+            raise ValueError(f"max_samples must be 'auto', an int >= 2, or a float in (0, 1], got {value!r}")
+        return "auto"
+    if isinstance(value, bool):
+        raise TypeError("max_samples must not be bool")
+    if isinstance(value, numbers.Integral):
+        return _validate_int32("max_samples", value, min_val=2)
+    if isinstance(value, numbers.Real):
+        fv = float(value)
+        if not np.isfinite(fv) or not (0.0 < fv <= 1.0):
+            raise ValueError(f"float max_samples must be in (0, 1], got {value!r}")
+        return fv
+    raise TypeError(f"max_samples must be 'auto', int, or float, got {type(value).__name__}")
+
+
+def _validate_max_features(value: Any) -> Union[int, float]:
+    if isinstance(value, bool):
+        raise TypeError("max_features must not be bool")
+    if isinstance(value, numbers.Integral):
+        return _validate_int32("max_features", value, min_val=1)
+    if isinstance(value, numbers.Real):
+        fv = float(value)
+        if not np.isfinite(fv) or not (0.0 < fv <= 1.0):
+            raise ValueError(f"float max_features must be in (0, 1], got {value!r}")
+        return fv
+    raise TypeError(f"max_features must be int or float, got {type(value).__name__}")
+
+
+def _resolve_seed(seed: int, random_state: Any) -> int:
+    if random_state is None:
+        return int(seed)
+    if isinstance(random_state, bool):
+        raise TypeError("random_state must not be bool")
+    if isinstance(random_state, numbers.Integral):
+        return int(random_state)
+    if isinstance(random_state, np.random.RandomState):
+        return int(random_state.randint(0, (1 << 31) - 1))
+    if isinstance(random_state, np.random.Generator):
+        return int(random_state.integers(0, (1 << 63) - 1))
+    raise TypeError(f"Unsupported random_state type: {type(random_state).__name__}")
+
+
+def _resolve_num_threads(num_threads: int, n_jobs: Optional[int]) -> int:
+    if n_jobs is None:
+        return int(num_threads)
+    if isinstance(n_jobs, bool) or not isinstance(n_jobs, numbers.Integral):
+        raise TypeError(f"n_jobs must be an int or None, got {type(n_jobs).__name__}")
+    nj = int(n_jobs)
+    if nj <= 0:
+        return 0
+    return nj
+
+
+def _as_float32_c_matrix(X: Any, *, accept_sparse: bool = True) -> np.ndarray:
     if hasattr(X, "tocsr") and hasattr(X, "nnz"):
-        raise TypeError("IsolationForest requires a dense 2-D array; convert sparse matrices with .toarray() first.")
-    raw = np.asarray(X)
+        if not accept_sparse:
+            raise TypeError(
+                "IsolationForest requires a dense 2-D array; convert sparse matrices with .toarray() first."
+            )
+        raw = np.asarray(X.toarray())
+    else:
+        raw = np.asarray(X)
     if np.iscomplexobj(raw):
         raise TypeError(f"IsolationForest does not support complex input dtype {raw.dtype}.")
     if raw.ndim != 2:
         raise ValueError(f"Expected 2-D feature matrix, got shape {raw.shape}")
+    if raw.dtype == object or raw.dtype.kind in ("U", "S"):
+        try:
+            raw = raw.astype(np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"IsolationForest requires numeric features, got dtype {raw.dtype}.") from exc
     if raw.dtype == np.float64 and raw.size > 0:
         finite_mask = np.isfinite(raw)
         if np.any(finite_mask) and np.any(np.abs(raw[finite_mask]) > np.finfo(np.float32).max):
@@ -53,6 +139,13 @@ def _as_float32_c_matrix(X: Any) -> np.ndarray:
             )
     # Require C-contiguous and naturally aligned float32 memory for native C++/CUDA access.
     return np.require(raw, dtype=np.float32, requirements=["C", "A"])
+
+
+def _extract_feature_names(X: Any) -> Optional[np.ndarray]:
+    if hasattr(X, "columns"):
+        cols = [str(c) for c in X.columns]
+        return np.asarray(cols, dtype=object)
+    return None
 
 
 def _encode_path_checked(filename: Union[str, Path]) -> bytes:
@@ -77,51 +170,32 @@ class IsolationForest:
 
     Implements Liu, Ting & Zhou (2008) Isolation Forests and Hariri et al. (2019) /
     YDF-style Sparse-Oblique Isolation Forests natively in C++/CUDA with exact
-    deterministic without-replacement Floyd sampling (Philox4x32-10, 64-bit seed),
-    double-precision thresholds/projections, and CPU/CUDA parity.
-
-    Parameters
-    ----------
-    n_estimators : int, optional (default=300)
-        Number of isolation trees.
-    max_samples : int, optional (default=256)
-        Number of samples drawn without replacement per tree (``psi``).
-        CUDA training supports ``max_samples <= 1024`` in shared memory.
-    max_depth : int or None, optional (default=None)
-        Maximum depth per tree (up to 30). If None, defaults to ``ceil(log2(effective_samples))``.
-    min_samples_leaf : int, optional (default=1)
-        Minimum number of samples required in each child leaf.
-    split_axis : {'axis_aligned', 'sparse_oblique'}, optional (default='axis_aligned')
-        Axis-aligned random feature splits or centered, std-normalized sparse oblique hyperplanes.
-    oblique_num_features : int or None, optional (default=None)
-        Number of distinct features per sparse-oblique projection (max 8).
-        If None, defaults to ``min(max(2, ceil(sqrt(n_features))), min(n_features, 8))``.
-    contamination : 'auto' or float in (0, 0.5], optional (default='auto')
-        Expected fraction of outliers used to set ``offset_`` for ``decision_function``
-        and ``predict``. When ``'auto'``, uses ``offset_ = -0.5`` (anomaly score > 0.5).
-    device_type : {'cuda', 'cpu'}, optional (default='cuda')
-        Execution backend for training and scoring.
-    gpu_device_id : int, optional (default=0)
-        CUDA device ordinal (>= 0) when ``device_type='cuda'``.
-    seed : int, optional (default=42)
-        Deterministic 64-bit Philox4x32-10 random seed.
-    num_threads : int, optional (default=0)
-        OpenMP thread count for CPU execution (0 = default).
+    deterministic Floyd / bootstrap sampling (Philox4x32-10, 64-bit seed),
+    double-precision thresholds/projections, scikit-learn estimator compatibility
+    (``check_estimator``, ``clone``, ``fit_predict``), and exact CPU/CUDA parity.
     """
+
+    _estimator_type = "outlier_detector"
 
     def __init__(
         self,
         n_estimators: int = 300,
-        max_samples: int = 256,
+        max_samples: Union[str, int, float] = 256,
         max_depth: Optional[int] = None,
         min_samples_leaf: int = 1,
         split_axis: str = "axis_aligned",
         oblique_num_features: Optional[int] = None,
         contamination: Union[str, float] = "auto",
+        max_features: Union[int, float] = 1.0,
+        bootstrap: bool = False,
         device_type: str = "cuda",
         gpu_device_id: int = 0,
         seed: int = 42,
         num_threads: int = 0,
+        n_jobs: Optional[int] = None,
+        random_state: Any = None,
+        verbose: int = 0,
+        warm_start: bool = False,
     ) -> None:
         if not isinstance(split_axis, str):
             raise ValueError(f"split_axis must be a string, got {type(split_axis).__name__}")
@@ -131,39 +205,128 @@ class IsolationForest:
 
         if not isinstance(device_type, str):
             raise ValueError(f"device_type must be a string, got {type(device_type).__name__}")
-        dev_key = device_type.lower()
-        if dev_key not in ("cuda", "cpu"):
-            raise ValueError(f"Unknown device_type={device_type!r}; expected 'cuda' or 'cpu'")
+        dev_key = device_type.strip().lower()
+        if dev_key not in _DEVICE_MODE_MAP:
+            raise ValueError(f"Unknown device_type={device_type!r}; expected 'cpu', 'cuda', 'metal', or 'auto'")
+        if dev_key == "gpu":
+            dev_key = "cuda"
 
         if contamination != "auto":
             c_val = float(contamination)
             if not np.isfinite(c_val) or not (0.0 < c_val <= 0.5):
                 raise ValueError(f"contamination must be 'auto' or in (0, 0.5], got {contamination!r}")
 
-        self.n_estimators = _validate_int32("n_estimators", n_estimators, min_val=1)
-        self.max_samples = _validate_int32("max_samples", max_samples, min_val=2)
-        self.max_depth = None if max_depth is None else _validate_int32("max_depth", max_depth, min_val=1, max_val=30)
-        self.min_samples_leaf = _validate_int32("min_samples_leaf", min_samples_leaf, min_val=1)
-        self.split_axis = axis_key
-        self.oblique_num_features = (
-            None
-            if oblique_num_features is None
-            else _validate_int32("oblique_num_features", oblique_num_features, min_val=1, max_val=8)
-        )
-        self.contamination = contamination
-        self.device_type = dev_key
-        self.gpu_device_id = _validate_int32("gpu_device_id", gpu_device_id, min_val=0)
+        _validate_int32("n_estimators", n_estimators, min_val=1)
+        _validate_max_samples(max_samples)
+        if max_depth is not None:
+            _validate_int32("max_depth", max_depth, min_val=1, max_val=30)
+        _validate_int32("min_samples_leaf", min_samples_leaf, min_val=1)
+        if oblique_num_features is not None:
+            _validate_int32("oblique_num_features", oblique_num_features, min_val=1, max_val=8)
+        _validate_max_features(max_features)
+        if not isinstance(bootstrap, (bool, np.bool_)):
+            raise TypeError(f"bootstrap must be a bool, got {type(bootstrap).__name__}")
+        _validate_int32("gpu_device_id", gpu_device_id, min_val=0)
         if isinstance(seed, bool) or not isinstance(seed, numbers.Integral):
             raise TypeError(f"seed must be an integer, got {type(seed).__name__}")
-        self.seed: int = int(seed)
-        self.num_threads: int = _validate_int32("num_threads", num_threads, min_val=0)
+        _validate_int32("num_threads", num_threads, min_val=0)
+
+        # Store original parameter objects unmodified so sklearn.base.clone() identity checks pass.
+        self.n_estimators: int = n_estimators
+        self.max_samples: Union[str, int, float] = max_samples
+        self.max_depth: Optional[int] = max_depth
+        self.min_samples_leaf: int = min_samples_leaf
+        self.split_axis: str = split_axis
+        self.oblique_num_features: Optional[int] = oblique_num_features
+        self.contamination: Union[str, float] = contamination
+        self.max_features: Union[int, float] = max_features
+        self.bootstrap: bool = bootstrap
+        self.device_type: str = device_type
+        self.gpu_device_id: int = gpu_device_id
+        self.seed: int = seed
+        self.num_threads: int = num_threads
+        self.n_jobs: Optional[int] = n_jobs
+        self.random_state: Any = random_state
+        self.verbose: int = verbose
+        self.warm_start: bool = warm_start
 
         self._handle_box: list = [None]
         self._finalizer: Optional[weakref.finalize] = None
         self._rw_cond: threading.Condition = threading.Condition(threading.Lock())
         self._active_readers: int = 0
-        self.n_features_in_: Optional[int] = None
-        self.offset_: float = -0.5
+        self._n_features_in: Optional[int] = None
+        self._offset: float = -0.5
+        self._max_samples_fitted: Optional[int] = None
+        self._feature_names_in: Optional[np.ndarray] = None
+
+    # ---- scikit-learn estimator protocol (duck-typed; no eager sklearn import) ----
+    @classmethod
+    def _get_param_names(cls) -> list:
+        init = cls.__init__
+        sig = inspect.signature(init)
+        return sorted(p.name for p in sig.parameters.values() if p.name != "self")
+
+    def get_params(self, deep: bool = True) -> Dict[str, Any]:
+        """Get parameters for this estimator."""
+        del deep
+        return {name: getattr(self, name) for name in self._get_param_names()}
+
+    def set_params(self, **params: Any) -> "IsolationForest":
+        """Set the parameters of this estimator."""
+        valid = set(self._get_param_names())
+        for key, value in params.items():
+            if key not in valid:
+                raise ValueError(f"Invalid parameter {key!r} for estimator {type(self).__name__}.")
+            setattr(self, key, value)
+        return self
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return self._handle_box[0] is not None
+
+    def __sklearn_tags__(self) -> Any:
+        from sklearn.utils._tags import InputTags, Tags, TargetTags  # noqa: PLC0415
+
+        return Tags(
+            estimator_type="outlier_detector",
+            target_tags=TargetTags(required=False),
+            input_tags=InputTags(
+                two_d_array=True,
+                sparse=True,
+                allow_nan=True,
+            ),
+        )
+
+    @property
+    def n_features_in_(self) -> Optional[int]:
+        """Number of features seen during fit."""
+        return self._n_features_in
+
+    @n_features_in_.setter
+    def n_features_in_(self, value: Optional[int]) -> None:
+        self._n_features_in = value
+
+    @property
+    def offset_(self) -> float:
+        """Decision-function offset calibrated on training data."""
+        return self._offset
+
+    @offset_.setter
+    def offset_(self, value: float) -> None:
+        self._offset = value
+
+    @property
+    def max_samples_(self) -> int:
+        """Effective subsample size used per tree during fit."""
+        if self._max_samples_fitted is None:
+            raise AttributeError("max_samples_ is only available after fit().")
+        return self._max_samples_fitted
+
+    @property
+    def feature_names_in_(self) -> np.ndarray:
+        """Names of features seen during fit when trained on a DataFrame."""
+        if self._feature_names_in is None:
+            raise AttributeError("feature_names_in_ is only available when fitted on a DataFrame with column names.")
+        return self._feature_names_in
 
     @property
     def _handle(self) -> Optional[ctypes.c_void_p]:
@@ -175,7 +338,7 @@ class IsolationForest:
         with self._rw_cond:
             handle = self._handle_box[0]
             if handle is None:
-                raise RuntimeError("IsolationForest instance is not fitted yet.")
+                raise _IsolationNotFittedError("IsolationForest instance is not fitted yet.")
             self._active_readers += 1
         try:
             yield handle
@@ -237,8 +400,9 @@ class IsolationForest:
             _LIB.FLC_IsolationForestFree(handle)
             raise
         obj._replace_handle(handle)
-        obj.n_features_in_ = int(num_features.value)
-        obj.offset_ = float(offset)
+        obj._n_features_in = int(num_features.value)
+        obj._max_samples_fitted = int(effective_samples.value)
+        obj._offset = float(offset)
         return obj
 
     def save_model(self, filename: Union[str, Path]) -> "IsolationForest":
@@ -248,7 +412,7 @@ class IsolationForest:
             _safe_call(
                 _LIB.FLC_IsolationForestSaveToFile(
                     handle,
-                    ctypes.c_double(float(self.offset_)),
+                    ctypes.c_double(float(self._offset)),
                     ctypes.c_char_p(path_bytes),
                 )
             )
@@ -290,7 +454,7 @@ class IsolationForest:
             _safe_call(
                 _LIB.FLC_IsolationForestSaveToBuffer(
                     handle,
-                    ctypes.c_double(float(self.offset_)),
+                    ctypes.c_double(float(self._offset)),
                     ctypes.c_int64(0),
                     ctypes.byref(out_len),
                     ctypes.c_char_p(None),
@@ -301,7 +465,7 @@ class IsolationForest:
             _safe_call(
                 _LIB.FLC_IsolationForestSaveToBuffer(
                     handle,
-                    ctypes.c_double(float(self.offset_)),
+                    ctypes.c_double(float(self._offset)),
                     ctypes.c_int64(nbytes),
                     ctypes.byref(out_len),
                     buf,
@@ -362,20 +526,26 @@ class IsolationForest:
             "split_axis": self.split_axis,
             "oblique_num_features": self.oblique_num_features,
             "contamination": self.contamination,
+            "max_features": self.max_features,
+            "bootstrap": self.bootstrap,
             "device_type": self.device_type,
             "gpu_device_id": self.gpu_device_id,
             "seed": self.seed,
             "num_threads": self.num_threads,
-            "n_features_in_": self.n_features_in_,
-            "offset_": self.offset_,
+            "n_jobs": self.n_jobs,
+            "random_state": self.random_state,
+            "verbose": self.verbose,
+            "warm_start": self.warm_start,
+            "n_features_in_": self._n_features_in,
+            "max_samples_": self._max_samples_fitted,
+            "feature_names_in_": self._feature_names_in,
+            "offset_": self._offset,
             "flif_bytes": self.model_to_bytes() if is_fitted else None,
         }
 
     def __setstate__(self, state: dict) -> None:
-        # Validate and deserialize replacement state first so a failed __setstate__ leaves any
-        # pre-existing fitted instance untouched.
         n_estimators = _validate_int32("n_estimators", state["n_estimators"], min_val=1)
-        max_samples = _validate_int32("max_samples", state["max_samples"], min_val=2)
+        max_samples = _validate_max_samples(state["max_samples"])
         raw_depth = state["max_depth"]
         max_depth = None if raw_depth is None else _validate_int32("max_depth", raw_depth, min_val=1, max_val=30)
         min_samples_leaf = _validate_int32("min_samples_leaf", state["min_samples_leaf"], min_val=1)
@@ -387,15 +557,20 @@ class IsolationForest:
             None if raw_obl is None else _validate_int32("oblique_num_features", raw_obl, min_val=1, max_val=8)
         )
         contamination = state["contamination"]
-        dev_key = str(state["device_type"]).lower()
-        if dev_key not in ("cuda", "cpu"):
+        max_features = _validate_max_features(state.get("max_features", 1.0))
+        bootstrap = bool(state.get("bootstrap", False))
+        dev_key = str(state["device_type"]).strip().lower()
+        if dev_key not in _DEVICE_MODE_MAP:
             raise ValueError(f"Unknown device_type={state['device_type']!r}")
+        if dev_key == "gpu":
+            dev_key = "cuda"
         gpu_device_id = _validate_int32("gpu_device_id", state["gpu_device_id"], min_val=0)
         seed = int(state["seed"])
         num_threads = _validate_int32("num_threads", state["num_threads"], min_val=0)
 
         new_handle: Optional[ctypes.c_void_p] = None
         new_n_features: Optional[int] = state.get("n_features_in_")
+        new_max_samples_fitted: Optional[int] = state.get("max_samples_")
         new_offset: float = float(state.get("offset_", -0.5))
         flif_bytes = state.get("flif_bytes")
         if flif_bytes is not None:
@@ -414,13 +589,14 @@ class IsolationForest:
                 )
             )
             num_features = ctypes.c_int32()
+            eff_samples = ctypes.c_int32()
             try:
                 _safe_call(
                     _LIB.FLC_IsolationForestGetMetadata(
                         out_handle,
                         None,
                         None,
-                        None,
+                        ctypes.byref(eff_samples),
                         None,
                         None,
                         None,
@@ -434,9 +610,9 @@ class IsolationForest:
                 raise
             new_handle = out_handle
             new_n_features = int(num_features.value)
+            new_max_samples_fitted = int(eff_samples.value)
             new_offset = float(state.get("offset_", out_offset.value))
 
-        # Initialize handle tracking if constructing fresh via __new__, otherwise cleanly close old handle.
         if getattr(self, "_rw_cond", None) is None:
             self._rw_cond = threading.Condition(threading.Lock())
             self._active_readers = 0
@@ -450,16 +626,24 @@ class IsolationForest:
         self.split_axis = axis_key
         self.oblique_num_features = oblique_num_features
         self.contamination = contamination
+        self.max_features = max_features
+        self.bootstrap = bootstrap
         self.device_type = dev_key
         self.gpu_device_id = gpu_device_id
         self.seed = seed
         self.num_threads = num_threads
+        self.n_jobs = state.get("n_jobs")
+        self.random_state = state.get("random_state")
+        self.verbose = state.get("verbose", 0)
+        self.warm_start = state.get("warm_start", False)
         if new_handle is not None:
             self._replace_handle(new_handle)
         else:
             self.close()
-        self.n_features_in_ = new_n_features
-        self.offset_ = new_offset
+        self._n_features_in = new_n_features
+        self._max_samples_fitted = new_max_samples_fitted
+        self._feature_names_in = state.get("feature_names_in_")
+        self._offset = new_offset
 
     def close(self) -> None:
         """Explicitly release native CPU/CUDA resources (idempotent; waits for active native readers)."""
@@ -502,40 +686,75 @@ class IsolationForest:
         out = np.empty(nrow, dtype=np.float64)
         data_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if nrow > 0 else ctypes.POINTER(ctypes.c_float)()
         out_ptr = out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else ctypes.POINTER(ctypes.c_double)()
+        eff_threads = _resolve_num_threads(self.num_threads, self.n_jobs)
         _safe_call(
             _LIB.FLC_IsolationForestScore(
                 handle,
                 data_ptr,
                 ctypes.c_int64(nrow),
                 ctypes.c_int32(ncol),
-                ctypes.c_int32(1 if dev == "cuda" else 0),
-                ctypes.c_int32(self.num_threads),
+                ctypes.c_int32(_DEVICE_MODE_MAP[dev]),
+                ctypes.c_int32(eff_threads),
                 out_ptr,
             )
         )
         return out
 
-    def fit(self, X: Any, y: Any = None) -> "IsolationForest":
-        """Fit the isolation forest on dense matrix X (atomic on failure)."""
+    def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "IsolationForest":
+        """Fit the isolation forest on matrix X (dense or sparse, atomic on failure)."""
         del y
-        arr = _as_float32_c_matrix(X)
+        if sample_weight is not None:
+            warnings.warn(
+                "IsolationForest ignores sample_weight during tree construction.",
+                UserWarning,
+                stacklevel=2,
+            )
+        feat_names = _extract_feature_names(X)
+        arr = _as_float32_c_matrix(X, accept_sparse=True)
         nrow, ncol = arr.shape
+        if nrow < 1 or ncol < 1:
+            raise ValueError(f"IsolationForest requires non-empty 2-D input, got shape {(nrow, ncol)}.")
+
+        # Resolve max_samples ("auto", int, or float fraction)
+        ms = _validate_max_samples(self.max_samples)
+        if ms == "auto":
+            ms_int = min(256, max(2, nrow))
+        elif isinstance(ms, float):
+            ms_int = max(2, int(round(ms * nrow)))
+        else:
+            ms_int = int(ms)
+
+        # Resolve max_features (int or float fraction)
+        mf = _validate_max_features(self.max_features)
+        if isinstance(mf, float):
+            mf_int = max(1, int(round(mf * ncol)))
+        else:
+            mf_int = int(mf)
+            if mf_int > ncol:
+                raise ValueError(f"max_features ({mf_int}) cannot exceed n_features ({ncol}).")
+
+        eff_seed = _resolve_seed(int(self.seed), self.random_state)
+        eff_threads = _resolve_num_threads(int(self.num_threads), self.n_jobs)
+        axis_key = str(self.split_axis).lower()
+        dev_key = str(self.device_type).strip().lower()
         out_handle = ctypes.c_void_p()
         _safe_call(
-            _LIB.FLC_IsolationForestFit(
+            _LIB.FLC_IsolationForestFitEx(
                 arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int64(nrow),
                 ctypes.c_int32(ncol),
-                ctypes.c_int32(self.n_estimators),
-                ctypes.c_int32(self.max_samples),
-                ctypes.c_int32(0 if self.max_depth is None else self.max_depth),
-                ctypes.c_int32(self.min_samples_leaf),
-                ctypes.c_int32(_SPLIT_AXIS_MAP[self.split_axis]),
-                ctypes.c_int32(0 if self.oblique_num_features is None else self.oblique_num_features),
-                ctypes.c_int32(1 if self.device_type == "cuda" else 0),
-                ctypes.c_int32(self.gpu_device_id),
-                ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
-                ctypes.c_int32(self.num_threads),
+                ctypes.c_int32(int(self.n_estimators)),
+                ctypes.c_int32(ms_int),
+                ctypes.c_int32(0 if self.max_depth is None else int(self.max_depth)),
+                ctypes.c_int32(int(self.min_samples_leaf)),
+                ctypes.c_int32(_SPLIT_AXIS_MAP[axis_key]),
+                ctypes.c_int32(0 if self.oblique_num_features is None else int(self.oblique_num_features)),
+                ctypes.c_int32(mf_int),
+                ctypes.c_int32(1 if self.bootstrap else 0),
+                ctypes.c_int32(_DEVICE_MODE_MAP[dev_key]),
+                ctypes.c_int32(int(self.gpu_device_id)),
+                ctypes.c_uint64(eff_seed & 0xFFFFFFFFFFFFFFFF),
+                ctypes.c_int32(eff_threads),
                 ctypes.byref(out_handle),
             )
         )
@@ -543,7 +762,7 @@ class IsolationForest:
             if self.contamination == "auto":
                 new_offset = -0.5
             else:
-                scores = self._score_with_handle(out_handle, arr, self.device_type)
+                scores = self._score_with_handle(out_handle, arr, dev_key)
                 offset_c = ctypes.c_double()
                 _safe_call(
                     _LIB.FLC_IsolationForestComputeOffset(
@@ -559,21 +778,29 @@ class IsolationForest:
             raise
 
         self._replace_handle(out_handle)
-        self.n_features_in_ = ncol
-        self.offset_ = new_offset
+        self._n_features_in = ncol
+        self._max_samples_fitted = min(nrow, ms_int)
+        self._feature_names_in = feat_names
+        self._offset = new_offset
         return self
+
+    def fit_predict(self, X: Any, y: Any = None) -> np.ndarray:
+        """Fit on X and return inlier (+1) / outlier (-1) predictions for X."""
+        return self.fit(X, y).predict(X)
 
     def score_anomaly(self, X: Any, device_type: Optional[str] = None) -> np.ndarray:
         """Compute Liu et al. (2008) / YDF anomaly scores in (0, 1] (higher = more anomalous)."""
-        arr = _as_float32_c_matrix(X)
+        arr = _as_float32_c_matrix(X, accept_sparse=True)
         if device_type is None:
-            dev = self.device_type
+            dev = str(self.device_type).strip().lower()
         else:
             if not isinstance(device_type, str):
                 raise ValueError(f"device_type must be a string, got {type(device_type).__name__}")
-            dev = device_type.lower()
-            if dev not in ("cuda", "cpu"):
-                raise ValueError(f"Unknown device_type={device_type!r}; expected 'cuda' or 'cpu'")
+            dev = device_type.strip().lower()
+            if dev not in _DEVICE_MODE_MAP:
+                raise ValueError(f"Unknown device_type={device_type!r}; expected 'cpu', 'cuda', 'metal', or 'auto'")
+            if dev == "gpu":
+                dev = "cuda"
         with self._borrow_handle() as handle:
             return self._score_with_handle(handle, arr, dev)
 
@@ -583,7 +810,7 @@ class IsolationForest:
 
     def decision_function(self, X: Any, device_type: Optional[str] = None) -> np.ndarray:
         """Return shifted anomaly scores (negative = outlier, positive = inlier)."""
-        return self.score_samples(X, device_type=device_type) - self.offset_
+        return self.score_samples(X, device_type=device_type) - self._offset
 
     def predict(self, X: Any, device_type: Optional[str] = None) -> np.ndarray:
         """Predict inliers (+1) vs outliers (-1) matching scikit-learn convention."""

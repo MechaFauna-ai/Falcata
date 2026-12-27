@@ -164,16 +164,15 @@ TEST(TreeDatasetScore, Dense4Bit8Bit16BitAndMixedBitWidthsBitIdentical) {
       std::string params;
       std::vector<uint8_t> expected_bits_by_col;
     };
-    // Note: (r * 3) % 12 has 4 distinct values {0, 3, 6, 9}, so col 0 automatically packs as 2-bit!
     const std::vector<WidthCase> cases = {
         {"device_type=cpu max_bin=15 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
-         {2, 4, 4, 4}},
+         {4, 4, 4, 4}},
         {"device_type=cpu max_bin=255 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
-         {2, 8, 8, 8}},
+         {4, 8, 8, 8}},
         {"device_type=cpu max_bin=511 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
-         {2, 8, 16, 16}},
+         {4, 8, 16, 16}},
         {"device_type=cpu max_bin_by_feature=15,255,511,15 min_data_in_bin=1 min_data_in_leaf=1 feature_pre_filter=false verbosity=-1",
-         {2, 8, 16, 4}},
+         {4, 8, 16, 4}},
     };
     for (const auto& tc : cases) {
       DatasetHandle handle = CreateMatDataset(mat, nrow, ncol, tc.params);

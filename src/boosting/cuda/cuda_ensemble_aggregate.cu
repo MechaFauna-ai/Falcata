@@ -125,6 +125,7 @@ __global__ void EnsembleMarginOrProbKernel(const double* __restrict__ raw_margin
                                            const double* __restrict__ weights,
                                            const double* __restrict__ deltas,
                                            const double* __restrict__ sigmoids,
+                                           const double* __restrict__ scales,
                                            double* __restrict__ out) {
   const int64_t step = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
   const bool prob_sig = (agg_mode == kEnsembleAggProbMean && is_binary != 0);
@@ -137,7 +138,7 @@ __global__ void EnsembleMarginOrProbKernel(const double* __restrict__ raw_margin
     const double* row = raw_margins + i * static_cast<int64_t>(K);
     double acc = 0.0;
     for (int32_t k = 0; k < K; ++k) {
-      const double v = row[k] + deltas[k];
+      const double v = __dadd_rn(__dmul_rn(row[k], scales[k]), deltas[k]);
       const double term = prob_sig ? StableSigmoidDev(sigmoids[k] * v) : v;
       acc += term * weights[k];
     }
@@ -152,6 +153,7 @@ __global__ void EnsembleMembersKernel(const double* __restrict__ raw_margins,
                                       int raw_score,
                                       const double* __restrict__ deltas,
                                       const double* __restrict__ sigmoids,
+                                      const double* __restrict__ scales,
                                       double* __restrict__ out) {
   const int64_t total = nrow * static_cast<int64_t>(K);
   const int64_t step = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
@@ -161,7 +163,7 @@ __global__ void EnsembleMembersKernel(const double* __restrict__ raw_margins,
        idx < total;
        idx += step) {
     const int32_t k = static_cast<int32_t>(idx % static_cast<int64_t>(K));
-    const double v = raw_margins[idx] + deltas[k];
+    const double v = __dadd_rn(__dmul_rn(raw_margins[idx], scales[k]), deltas[k]);
     out[idx] = apply_sig ? StableSigmoidDev(sigmoids[k] * v) : v;
   }
 }
@@ -172,6 +174,7 @@ __global__ void TransposeToRankKeysKernel(const double* __restrict__ raw_margins
                                           int64_t nrow,
                                           int32_t K,
                                           const double* __restrict__ deltas,
+                                          const double* __restrict__ scales,
                                           double* __restrict__ keys_kn,
                                           int32_t* __restrict__ rows_kn) {
   const int64_t total = nrow * static_cast<int64_t>(K);
@@ -182,7 +185,8 @@ __global__ void TransposeToRankKeysKernel(const double* __restrict__ raw_margins
        idx += step) {
     const int32_t k = static_cast<int32_t>(idx / nrow);
     const int64_t r = idx - static_cast<int64_t>(k) * nrow;
-    double v = raw_margins[r * static_cast<int64_t>(K) + static_cast<int64_t>(k)] + deltas[k];
+    double v = __dadd_rn(__dmul_rn(raw_margins[r * static_cast<int64_t>(K) + static_cast<int64_t>(k)], scales[k]),
+                         deltas[k]);
     if (isnan(v)) {
       // Canonicalize all NaNs (including negative x86 qNaN 0xFFF8...) to positive quiet NaN
       // so CUB IEEE radix sort places every NaN strictly after +Inf, matching CPU/NumPy.
@@ -290,25 +294,28 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
                                       const double* sigmoids,
                                       int device_id,
                                       void* cuda_stream,
-                                      double* out) {
+                                      double* out,
+                                      const double* member_scales,
+                                      const char* api_name) {
   if (nrow == 0) {
     return;
   }
   if (const char* missing_driver = CudaDriverShim::MissingDriverMessage()) {
     Log::Fatal("%s", missing_driver);
   }
-  const int resolved_dev = ResolveDevicePtrs("FLC_EnsembleAggregatePredictions", raw_margins, out, device_id);
+  const int resolved_dev = ResolveDevicePtrs(api_name, raw_margins, out, device_id);
   ScopedCudaDevice dev_guard(resolved_dev);
   CheckCUDADeviceSupportsThisBuild(resolved_dev);
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
 
   const int32_t K = num_members;
-  // Pack host metadata [weights (K), deltas (K), sigmoids (K)] into one upload.
-  std::vector<double> h_meta(static_cast<size_t>(K) * 3u);
+  // Pack host metadata [weights (K), deltas (K), sigmoids (K), scales (K)] into one upload.
+  std::vector<double> h_meta(static_cast<size_t>(K) * 4u);
   for (int32_t k = 0; k < K; ++k) {
     h_meta[static_cast<size_t>(k)] = (weights != nullptr) ? weights[k] : (1.0 / static_cast<double>(K));
     h_meta[static_cast<size_t>(K + k)] = (prior_deltas != nullptr) ? prior_deltas[k] : 0.0;
     h_meta[static_cast<size_t>(2 * K + k)] = (sigmoids != nullptr) ? sigmoids[k] : 1.0;
+    h_meta[static_cast<size_t>(3 * K + k)] = (member_scales != nullptr) ? member_scales[k] : 1.0;
   }
 
   ScopedDeviceBuf d_meta_buf;
@@ -318,12 +325,13 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
   const double* d_weights = reinterpret_cast<const double*>(d_meta_buf.ptr);
   const double* d_deltas = d_weights + K;
   const double* d_sigmoids = d_deltas + K;
+  const double* d_scales = d_sigmoids + K;
 
   if (agg_mode == kEnsembleAggMarginMean || agg_mode == kEnsembleAggProbMean) {
     const unsigned int grid = static_cast<unsigned int>(
         std::min<int64_t>((nrow + kAggBlockThreads - 1) / kAggBlockThreads, 262144LL));
     EnsembleMarginOrProbKernel<<<grid, kAggBlockThreads, 0, stream>>>(
-        raw_margins, nrow, K, agg_mode, is_binary, raw_score, d_weights, d_deltas, d_sigmoids, out);
+        raw_margins, nrow, K, agg_mode, is_binary, raw_score, d_weights, d_deltas, d_sigmoids, d_scales, out);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
     // Sync before freeing temporary d_meta_buf (and ensures h_meta lifetime is complete).
     CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
@@ -335,7 +343,7 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
     const unsigned int grid = static_cast<unsigned int>(
         std::min<int64_t>((total + kAggBlockThreads - 1) / kAggBlockThreads, 262144LL));
     EnsembleMembersKernel<<<grid, kAggBlockThreads, 0, stream>>>(
-        raw_margins, nrow, K, is_binary, raw_score, d_deltas, d_sigmoids, out);
+        raw_margins, nrow, K, is_binary, raw_score, d_deltas, d_sigmoids, d_scales, out);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
     CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
     return;
@@ -349,8 +357,8 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
   }
   const int64_t total = nrow * static_cast<int64_t>(K);
   if (total > static_cast<int64_t>(INT32_MAX)) {
-    Log::Fatal("FLC_EnsembleAggregatePredictions: rank_mean total elements (%" PRId64 ") exceeds int32 limit on CUDA",
-               total);
+    Log::Fatal("%s: rank_mean total elements (%" PRId64 ") exceeds int32 limit on CUDA",
+               api_name, total);
   }
   const int num_items = static_cast<int>(total);
   const unsigned int grid_total = static_cast<unsigned int>(
@@ -371,7 +379,7 @@ void EnsembleAggregatePredictionsCUDA(const double* raw_margins,
       d_offsets.ptr, h_offsets.data(), h_offsets.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
 
   TransposeToRankKeysKernel<<<grid_total, kAggBlockThreads, 0, stream>>>(
-      raw_margins, nrow, K, d_deltas,
+      raw_margins, nrow, K, d_deltas, d_scales,
       reinterpret_cast<double*>(d_keys_in.ptr),
       reinterpret_cast<int32_t*>(d_rows_in.ptr));
   CUDASUCCESS_OR_FATAL(cudaGetLastError());

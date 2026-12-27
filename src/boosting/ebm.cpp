@@ -22,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+#include "../metal/specialized_device.hpp"
+
 namespace Falcata {
 
 namespace {
@@ -2244,11 +2246,9 @@ void FitEBM(const float* data_row_major,
   out_model->reset();
   ValidateConfigAndInputs(data_row_major, labels, weights, nrow, ncol, config);
 
-#ifndef USE_CUDA
-  if (config.use_cuda) {
-    Log::Fatal("FitEBM: use_cuda=true requested, but Falcata was compiled without CUDA support.");
-  }
-#endif
+  const int32_t raw_dev_mode = (config.device_mode >= 0) ? config.device_mode
+                                                         : (config.use_cuda ? 1 : 0);
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(raw_dev_mode, "FitEBM");
 
   const int32_t num_threads = ResolveNumThreads(config.num_threads);
   const int32_t num_score_cols =
@@ -2291,19 +2291,28 @@ void FitEBM(const float* data_row_major,
 
   std::vector<double> bag_main_shapes;
   std::vector<int32_t> main_best_rounds;
-  bool ran_main_cuda = false;
+  bool ran_main_accel = false;
 #ifdef USE_CUDA
-  if (config.use_cuda) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
     cuda_ebm::FitEBMMainEffectsCUDA(x_main_col_major.data(), labels, weights,
                                     bag_is_train.data(), num_main_bins.data(),
                                     main_bin_offsets.data(), is_categorical.data(),
                                     monotone.data(), bag_init_scores.data(),
                                     nrow, ncol, total_main_bins, config,
                                     &bag_main_shapes, &main_best_rounds);
-    ran_main_cuda = true;
+    ran_main_accel = true;
   }
 #endif
-  if (!ran_main_cuda) {
+#ifdef USE_METAL
+  if (!ran_main_accel && resolved_dev == SpecializedDevice::kMetal) {
+    ran_main_accel = metal_ebm::FitEBMMainEffectsMetal(
+        x_main_col_major.data(), labels, weights, bag_is_train.data(),
+        num_main_bins.data(), main_bin_offsets.data(), is_categorical.data(),
+        monotone.data(), bag_init_scores.data(), nrow, ncol, total_main_bins,
+        config, &bag_main_shapes, &main_best_rounds);
+  }
+#endif
+  if (!ran_main_accel) {
     FitEBMMainEffectsCPU(x_main_col_major.data(), labels, weights,
                          bag_is_train.data(), num_main_bins.data(),
                          main_bin_offsets.data(), is_categorical.data(),
@@ -2397,17 +2406,25 @@ void FitEBM(const float* data_row_major,
       OMP_THROW_EX();
 
       std::vector<double> pair_scores;
-      bool ran_fast_cuda = false;
+      bool ran_fast_accel = false;
 #ifdef USE_CUDA
-      if (config.use_cuda) {
+      if (resolved_dev == SpecializedDevice::kCUDA) {
         cuda_ebm::DetectFastInteractionsCUDA(x_inter_col_major.data(), res_grad.data(),
                                              res_hess.data(), weights, num_inter_bins.data(),
                                              candidate_pairs, nrow, num_score_cols,
                                              config, &pair_scores);
-        ran_fast_cuda = true;
+        ran_fast_accel = true;
       }
 #endif
-      if (!ran_fast_cuda) {
+#ifdef USE_METAL
+      if (!ran_fast_accel && resolved_dev == SpecializedDevice::kMetal) {
+        ran_fast_accel = metal_ebm::DetectFastInteractionsMetal(
+            x_inter_col_major.data(), res_grad.data(), res_hess.data(), weights,
+            num_inter_bins.data(), candidate_pairs, nrow, ncol, num_score_cols,
+            config, &pair_scores);
+      }
+#endif
+      if (!ran_fast_accel) {
         DetectFastInteractionsCPU(x_inter_col_major.data(), res_grad.data(),
                                   res_hess.data(), weights, num_inter_bins.data(),
                                   candidate_pairs, nrow, num_score_cols,
@@ -2468,9 +2485,9 @@ void FitEBM(const float* data_row_major,
   std::vector<double> bag_inter_shapes;
   std::vector<int32_t> inter_best_rounds(static_cast<size_t>(config.outer_bags), 0);
   if (K_inter > 0 && config.max_interaction_rounds > 0) {
-    bool ran_inter_cuda = false;
+    bool ran_inter_accel = false;
 #ifdef USE_CUDA
-    if (config.use_cuda) {
+    if (resolved_dev == SpecializedDevice::kCUDA) {
       cuda_ebm::FitEBMInteractionsCUDA(x_main_col_major.data(),
                                        x_inter_pairs_col_major.data(),
                                        labels, weights, bag_is_train.data(),
@@ -2480,10 +2497,21 @@ void FitEBM(const float* data_row_major,
                                        inter_cell_offsets.data(),
                                        nrow, ncol, total_main_bins, total_inter_cells,
                                        config, &bag_inter_shapes, &inter_best_rounds);
-      ran_inter_cuda = true;
+      ran_inter_accel = true;
     }
 #endif
-    if (!ran_inter_cuda) {
+#ifdef USE_METAL
+    if (!ran_inter_accel && resolved_dev == SpecializedDevice::kMetal) {
+      ran_inter_accel = metal_ebm::FitEBMInteractionsMetal(
+          x_main_col_major.data(), x_inter_pairs_col_major.data(),
+          labels, weights, bag_is_train.data(), main_bin_offsets.data(),
+          bag_init_scores.data(), bag_main_shapes.data(), selected_pairs,
+          inter_bins_a.data(), inter_bins_b.data(), inter_cell_offsets.data(),
+          nrow, ncol, total_main_bins, total_inter_cells,
+          config, &bag_inter_shapes, &inter_best_rounds);
+    }
+#endif
+    if (!ran_inter_accel) {
       FitEBMInteractionsCPU(x_main_col_major.data(), x_inter_pairs_col_major.data(),
                             labels, weights, bag_is_train.data(),
                             main_bin_offsets.data(), bag_init_scores.data(),
@@ -2681,15 +2709,15 @@ void FitEBM(const float* data_row_major,
   *out_model = std::move(model);
 }
 
-void PredictEBM(const EBMModel& model,
-                const float* data_row_major,
-                int64_t nrow,
-                int32_t ncol,
-                bool raw_score,
-                bool use_cuda,
-                int32_t gpu_device_id,
-                int32_t num_threads,
-                double* out_preds) {
+void PredictEBMWithDevice(const EBMModel& model,
+                          const float* data_row_major,
+                          int64_t nrow,
+                          int32_t ncol,
+                          bool raw_score,
+                          int32_t device_mode,
+                          int32_t gpu_device_id,
+                          int32_t num_threads,
+                          double* out_preds) {
   if (nrow < 0) {
     Log::Fatal("PredictEBM: nrow must be >= 0, got %" PRId64 ".", nrow);
   }
@@ -2697,21 +2725,26 @@ void PredictEBM(const EBMModel& model,
     Log::Fatal("PredictEBM: ncol (%d) does not match model num_features (%d).",
                ncol, model.num_features);
   }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(device_mode, "PredictEBM");
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_preds == nullptr) {
     Log::Fatal("PredictEBM: data_row_major and out_preds must be non-null.");
   }
 
+  (void)gpu_device_id;
 #ifdef USE_CUDA
-  if (use_cuda) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
     cuda_ebm::PredictOrExplainEBMCUDA(model, data_row_major, nrow, raw_score,
                                       /*explain_local=*/false, gpu_device_id, out_preds);
     return;
   }
-#else
-  (void)gpu_device_id;
-  if (use_cuda) {
-    Log::Fatal("PredictEBM: use_cuda=true requested, but Falcata was compiled without CUDA support.");
+#endif
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal) {
+    if (metal_ebm::PredictOrExplainEBMMetal(model, data_row_major, nrow, raw_score,
+                                            /*explain_local=*/false, out_preds)) {
+      return;
+    }
   }
 #endif
 
@@ -2772,14 +2805,27 @@ void PredictEBM(const EBMModel& model,
   OMP_THROW_EX();
 }
 
-void ExplainLocalEBM(const EBMModel& model,
-                     const float* data_row_major,
-                     int64_t nrow,
-                     int32_t ncol,
-                     bool use_cuda,
-                     int32_t gpu_device_id,
-                     int32_t num_threads,
-                     double* out_contribs) {
+void PredictEBM(const EBMModel& model,
+                const float* data_row_major,
+                int64_t nrow,
+                int32_t ncol,
+                bool raw_score,
+                bool use_cuda,
+                int32_t gpu_device_id,
+                int32_t num_threads,
+                double* out_preds) {
+  PredictEBMWithDevice(model, data_row_major, nrow, ncol, raw_score,
+                       use_cuda ? 1 : 0, gpu_device_id, num_threads, out_preds);
+}
+
+void ExplainLocalEBMWithDevice(const EBMModel& model,
+                               const float* data_row_major,
+                               int64_t nrow,
+                               int32_t ncol,
+                               int32_t device_mode,
+                               int32_t gpu_device_id,
+                               int32_t num_threads,
+                               double* out_contribs) {
   if (nrow < 0) {
     Log::Fatal("ExplainLocalEBM: nrow must be >= 0, got %" PRId64 ".", nrow);
   }
@@ -2787,21 +2833,26 @@ void ExplainLocalEBM(const EBMModel& model,
     Log::Fatal("ExplainLocalEBM: ncol (%d) does not match model num_features (%d).",
                ncol, model.num_features);
   }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(device_mode, "ExplainLocalEBM");
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_contribs == nullptr) {
     Log::Fatal("ExplainLocalEBM: data_row_major and out_contribs must be non-null.");
   }
 
+  (void)gpu_device_id;
 #ifdef USE_CUDA
-  if (use_cuda) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
     cuda_ebm::PredictOrExplainEBMCUDA(model, data_row_major, nrow, /*raw_score=*/true,
                                       /*explain_local=*/true, gpu_device_id, out_contribs);
     return;
   }
-#else
-  (void)gpu_device_id;
-  if (use_cuda) {
-    Log::Fatal("ExplainLocalEBM: use_cuda=true requested, but Falcata was compiled without CUDA support.");
+#endif
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal) {
+    if (metal_ebm::PredictOrExplainEBMMetal(model, data_row_major, nrow, /*raw_score=*/true,
+                                            /*explain_local=*/true, out_contribs)) {
+      return;
+    }
   }
 #endif
 
@@ -2841,6 +2892,18 @@ void ExplainLocalEBM(const EBMModel& model,
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
+}
+
+void ExplainLocalEBM(const EBMModel& model,
+                     const float* data_row_major,
+                     int64_t nrow,
+                     int32_t ncol,
+                     bool use_cuda,
+                     int32_t gpu_device_id,
+                     int32_t num_threads,
+                     double* out_contribs) {
+  ExplainLocalEBMWithDevice(model, data_row_major, nrow, ncol,
+                            use_cuda ? 1 : 0, gpu_device_id, num_threads, out_contribs);
 }
 
 size_t ComputeEBMSerializedBytes(const EBMModel& model) {

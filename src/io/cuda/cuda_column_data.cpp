@@ -58,7 +58,7 @@ uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
         : std::max<size_t>(bytes, std::max<size_t>(4096, host_caps[s] * 2));
     if (host_slots[s] != nullptr) {
       if (host_pinned[s]) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(host_slots[s]));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(host_slots[s]));
       } else {
         ::operator delete[](host_slots[s], std::align_val_t{16});
       }
@@ -77,7 +77,7 @@ uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
       }
     }
     void* ptr = nullptr;
-    if (can_async && cudaHostAlloc(&ptr, new_cap, cudaHostAllocDefault) == cudaSuccess) {
+    if (can_async && AllocatePinnedHost(&ptr, new_cap) == cudaSuccess) {
       host_slots[s] = static_cast<uint8_t*>(ptr);
       host_caps[s] = new_cap;
       host_pinned[s] = true;
@@ -171,7 +171,7 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
     }
     if (host_slots[i] != nullptr) {
       if (host_pinned[i]) {
-        (void)cudaFreeHost(host_slots[i]);
+        (void)FreePinnedHost(host_slots[i]);
       } else {
         ::operator delete[](host_slots[i], std::align_val_t{16});
       }
@@ -214,6 +214,76 @@ void CUDAColumnData::InitOneColumnData(const void* in_column_data, BinIterator* 
   out_column_data_pointer->MoveFrom(cuda_column_data, sizeof(BIN_TYPE) * cuda_column_data.Size());
 }
 
+template <typename BIN_TYPE>
+void CUDAColumnData::InitOneSparseColumnData(BinIterator* bin_iterator,
+                                             CUDAVector<uint8_t>* out_column_data_pointer,
+                                             uint8_t* out_bit_type,
+                                             size_t* out_device_bytes,
+                                             bool* out_compressed) {
+  std::vector<uint32_t> rows;
+  std::vector<uint32_t> vals;
+  const bool extracted = (bin_iterator != nullptr) &&
+                         bin_iterator->ExtractSparseEntries(&rows, &vals);
+  if (!extracted) {
+    // Fallback for custom iterators that do not expose sparse entries directly.
+    std::vector<BIN_TYPE> expanded(static_cast<size_t>(num_data_), 0);
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      expanded[static_cast<size_t>(i)] = static_cast<BIN_TYPE>(bin_iterator->RawGet(i));
+    }
+    CUDAVector<BIN_TYPE> cuda_column_data;
+    cuda_column_data.InitFromHostVector(expanded);
+    const size_t bytes = sizeof(BIN_TYPE) * cuda_column_data.Size();
+    out_column_data_pointer->MoveFrom(cuda_column_data, bytes);
+    *out_bit_type = static_cast<uint8_t>(sizeof(BIN_TYPE) * 8);
+    *out_device_bytes = bytes;
+    *out_compressed = false;
+    return;
+  }
+
+  const size_t nnz = rows.size();
+  const size_t sparse_bytes = 8u + nnz * (sizeof(uint32_t) + sizeof(BIN_TYPE));
+  const size_t dense_bytes = static_cast<size_t>(num_data_) * sizeof(BIN_TYPE);
+
+  // Store compressed sparse layout whenever it saves device memory over a dense column,
+  // avoiding any num_data-length host or GPU allocation on sparse omics / single-cell matrices.
+  if (sparse_bytes < dense_bytes) {
+    std::vector<uint8_t> host_buf(sparse_bytes, 0);
+    const uint32_t nnz_u32 = static_cast<uint32_t>(nnz);
+    std::memcpy(host_buf.data(), &nnz_u32, sizeof(uint32_t));
+    if (nnz > 0) {
+      std::memcpy(host_buf.data() + 8u, rows.data(), nnz * sizeof(uint32_t));
+      BIN_TYPE* val_dst = reinterpret_cast<BIN_TYPE*>(host_buf.data() + 8u + nnz * sizeof(uint32_t));
+      for (size_t k = 0; k < nnz; ++k) {
+        val_dst[k] = static_cast<BIN_TYPE>(vals[k]);
+      }
+    }
+    CUDAVector<uint8_t> cuda_column_data;
+    cuda_column_data.InitFromHostVector(host_buf);
+    out_column_data_pointer->MoveFrom(cuda_column_data, sparse_bytes);
+    if constexpr (sizeof(BIN_TYPE) == 1) {
+      *out_bit_type = kSparse8ColumnBitType;
+    } else if constexpr (sizeof(BIN_TYPE) == 2) {
+      *out_bit_type = kSparse16ColumnBitType;
+    } else {
+      *out_bit_type = kSparse32ColumnBitType;
+    }
+    *out_device_bytes = sparse_bytes;
+    *out_compressed = true;
+  } else {
+    // Column is too dense for compressed (row, val) to beat dense bytes: scatter O(nnz).
+    std::vector<BIN_TYPE> expanded(static_cast<size_t>(num_data_), 0);
+    for (size_t k = 0; k < nnz; ++k) {
+      expanded[static_cast<size_t>(rows[k])] = static_cast<BIN_TYPE>(vals[k]);
+    }
+    CUDAVector<BIN_TYPE> cuda_column_data;
+    cuda_column_data.InitFromHostVector(expanded);
+    out_column_data_pointer->MoveFrom(cuda_column_data, dense_bytes);
+    *out_bit_type = static_cast<uint8_t>(sizeof(BIN_TYPE) * 8);
+    *out_device_bytes = dense_bytes;
+    *out_compressed = false;
+  }
+}
+
 void CUDAColumnData::InitOneSubByteColumnData(const void* in_column_data,
                                               uint8_t bits_per_val,
                                               CUDAVector<uint8_t>* out_column_data_pointer) {
@@ -234,6 +304,8 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   // a non-blocking stream. Already-pinned host columns (e.g. from CHAllocator)
   // issue direct cudaMemcpyAsync with zero host staging memcpy or cudaHostAlloc;
   // pageable or tiny (<64 KiB) columns pack into a double-buffered staging ring.
+  // Where the device shares the host's memory, pageable columns copy directly too:
+  // packing them first would move the same bytes through the same DRAM twice.
   constexpr size_t kBatchBytes = size_t{64} << 20;
   constexpr size_t kColumnAlignment = 256;  // preserve cudaMalloc alignment for each column
   constexpr size_t kMaxColumnBytes = kBatchBytes;
@@ -242,6 +314,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     return false;
   }
 
+  const bool shares_host_memory = CUDADeviceSharesHostMemory(gpu_device_id_);
   std::vector<size_t> column_bytes;
   std::vector<size_t> offsets(1, 0);
   std::vector<uint8_t> col_is_pinned(num_columns_, 0);
@@ -261,7 +334,9 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     const size_t aligned_bytes = (bytes + kColumnAlignment - 1) / kColumnAlignment * kColumnAlignment;
     offsets.push_back(offsets.back() + aligned_bytes);
     cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
+    if (shares_host_memory) {
+      col_is_pinned[c] = 1;
+    } else if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
       if (attr.type == cudaMemoryTypeHost) {
         col_is_pinned[c] = 1;
       }
@@ -327,7 +402,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
         }
         if (stage[b] != nullptr) {
           if (pinned[b]) {
-            (void)cudaFreeHost(stage[b]);
+            (void)FreePinnedHost(stage[b]);
           } else {
             delete[] stage[b];
           }
@@ -358,7 +433,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     for (int b = 0; b < res.num_bufs; ++b) {
       void* ptr = nullptr;
       if (try_pin_stage &&
-          cudaHostAlloc(&ptr, max_packed_batch_bytes, cudaHostAllocDefault) == cudaSuccess) {
+          AllocatePinnedHost(&ptr, max_packed_batch_bytes) == cudaSuccess) {
         res.stage[b] = static_cast<uint8_t*>(ptr);
         res.pinned[b] = true;
       } else {
@@ -458,11 +533,17 @@ void CUDAColumnData::Init(const int num_columns,
   size_t expected_total_bytes = 0;
   bool has_subbyte_1_or_2 = false;
   for (int c = 0; c < num_columns_; ++c) {
-    const uint8_t bt = column_bit_type[c];
+    if (compress_sparse_columns_ && column_data[c] == nullptr) {
+      continue;  // sparse columns are stored compressed on GPU without densifying
+    }
+    const int8_t bt = column_bit_type[c];
     if (bt == 1 || bt == 2) {
       has_subbyte_1_or_2 = true;
+      expected_total_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
+      continue;
     }
-    expected_total_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
+    int bytes_per = (bt == 4 || bt == 8) ? 1 : (bt == 16 ? 2 : 4);
+    expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
   }
   size_t per_column_max_bytes = kCUDAPerColumnMaxBytes;
   if (has_subbyte_1_or_2) {
@@ -492,6 +573,10 @@ void CUDAColumnData::Init(const int num_columns,
     compact_column_host_view_.assign(num_columns_, nullptr);
   }
   column_is_sparse_.assign(num_columns_, 0);
+  has_compressed_sparse_columns_ = false;
+  sparse_device_bytes_ = 0;
+  std::vector<size_t> sparse_col_bytes(num_columns_, 0);
+  std::vector<uint8_t> sparse_col_compressed(num_columns_, 0);
   for (int column_index = 0; column_index < num_columns_; ++column_index) {
     data_by_column_.emplace_back(new CUDAVector<uint8_t>());
   }
@@ -538,15 +623,41 @@ void CUDAColumnData::Init(const int num_columns,
           // correct source for the split-apply kernels, and there are few enough
           // sparse columns for the cost to be noise.
           column_is_sparse_[column_index] = 1;
+          if (!compress_sparse_columns_) {
+            if (bit_type == 8) {
+              InitOneColumnData<true, false, uint8_t>(nullptr, column_bin_iterator[column_index], data_by_column_[column_index].get());
+            } else if (bit_type == 16) {
+              InitOneColumnData<true, false, uint16_t>(nullptr, column_bin_iterator[column_index], data_by_column_[column_index].get());
+            } else if (bit_type == 32) {
+              InitOneColumnData<true, false, uint32_t>(nullptr, column_bin_iterator[column_index], data_by_column_[column_index].get());
+            } else {
+              Log::Fatal("Unknown column bit type %d", bit_type);
+            }
+            continue;
+          }
+          // cuda_compressed_sparse_columns: sorted (row, value) entries, without
+          // a num_data-length buffer on the host or the device.
+          uint8_t out_bt = static_cast<uint8_t>(bit_type);
+          size_t dev_bytes = 0;
+          bool compressed = false;
           if (bit_type == 8) {
-            InitOneColumnData<true, false, uint8_t>(nullptr, column_bin_iterator[column_index], data_by_column_[column_index].get());
+            InitOneSparseColumnData<uint8_t>(column_bin_iterator[column_index],
+                                             data_by_column_[column_index].get(),
+                                             &out_bt, &dev_bytes, &compressed);
           } else if (bit_type == 16) {
-            InitOneColumnData<true, false, uint16_t>(nullptr, column_bin_iterator[column_index], data_by_column_[column_index].get());
+            InitOneSparseColumnData<uint16_t>(column_bin_iterator[column_index],
+                                              data_by_column_[column_index].get(),
+                                              &out_bt, &dev_bytes, &compressed);
           } else if (bit_type == 32) {
-            InitOneColumnData<true, false, uint32_t>(nullptr, column_bin_iterator[column_index], data_by_column_[column_index].get());
+            InitOneSparseColumnData<uint32_t>(column_bin_iterator[column_index],
+                                              data_by_column_[column_index].get(),
+                                              &out_bt, &dev_bytes, &compressed);
           } else {
             Log::Fatal("Unknown column bit type %d", bit_type);
           }
+          column_bit_type_[column_index] = out_bt;
+          sparse_col_bytes[column_index] = dev_bytes;
+          sparse_col_compressed[column_index] = compressed ? 1 : 0;
         }
         OMP_LOOP_EX_END();
       }
@@ -558,11 +669,32 @@ void CUDAColumnData::Init(const int num_columns,
     // encoding differs from the row matrix's), so how many there are decides
     // how much of the view's win is available on this dataset.
     int num_sparse = 0;
-    for (const uint8_t is_sparse : column_is_sparse_) {
-      num_sparse += (is_sparse != 0);
+    int num_compressed = 0;
+    size_t total_sparse_bytes = 0;
+    size_t dense_equiv_bytes = 0;
+    for (int c = 0; c < num_columns_; ++c) {
+      if (column_is_sparse_[c] != 0) {
+        ++num_sparse;
+        total_sparse_bytes += sparse_col_bytes[c];
+        const int8_t raw_bt = column_bit_type[c];
+        dense_equiv_bytes += static_cast<size_t>(num_data_) * (raw_bt / 8);
+        if (sparse_col_compressed[c] != 0) {
+          ++num_compressed;
+        }
+      }
     }
-    Log::Debug("CUDAColumnData: %d of %d columns are sparse-encoded (kept out of per-tree compact views)",
-               num_sparse, num_columns_);
+    has_compressed_sparse_columns_ = (num_compressed > 0);
+    sparse_device_bytes_ = total_sparse_bytes;
+    if (num_compressed > 0) {
+      Log::Info("CUDAColumnData: %d of %d sparse columns stored compressed on GPU "
+                "(%.2f MiB vs %.2f MiB dense)",
+                num_compressed, num_sparse,
+                static_cast<double>(total_sparse_bytes) / static_cast<double>(1ULL << 20),
+                static_cast<double>(dense_equiv_bytes) / static_cast<double>(1ULL << 20));
+    } else {
+      Log::Debug("CUDAColumnData: %d of %d columns are sparse-encoded (kept out of per-tree compact views)",
+                 num_sparse, num_columns_);
+    }
   }
   feature_to_column_ = feature_to_column;
   // What the ORIGINAL per-column buffers are. column_bit_type_ tracks whatever
@@ -587,6 +719,8 @@ void CUDAColumnData::InitViewOf(const CUDAColumnData* source) {
   column_bit_type_ = source->original_column_bit_type_;
   original_column_bit_type_ = source->original_column_bit_type_;
   column_is_sparse_ = source->column_is_sparse_;
+  has_compressed_sparse_columns_ = source->has_compressed_sparse_columns_;
+  sparse_device_bytes_ = source->sparse_device_bytes_;
   feature_min_bin_ = source->feature_min_bin_;
   feature_max_bin_ = source->feature_max_bin_;
   feature_offset_ = source->feature_offset_;

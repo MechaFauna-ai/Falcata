@@ -188,7 +188,7 @@ class PrefillMetaBatch {
       }
     }
     if (pinned_host_ != nullptr) {
-      gpuAssert(cudaFreeHost(pinned_host_), __FILE__, __LINE__);
+      gpuAssert(FreePinnedHost(pinned_host_), __FILE__, __LINE__);
     }
   }
 
@@ -234,12 +234,12 @@ class PrefillMetaBatch {
     if (needed > pinned_cap_) {
       const size_t fresh_cap = std::max<size_t>(size_t{64} << 10, (needed * 2 + 4095) & ~static_cast<size_t>(4095));
       void* fresh = nullptr;
-      CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, fresh_cap, cudaHostAllocDefault));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, fresh_cap));
       if (pinned_host_ != nullptr) {
         if (host_size_ > 0) {
           std::memcpy(fresh, pinned_host_, host_size_);
         }
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_host_));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_host_));
       }
       pinned_host_ = fresh;
       pinned_cap_ = fresh_cap;

@@ -812,20 +812,22 @@ class DenseSubByteBin : public Bin {
                       const std::vector<data_size_t>& local_used_indices) override {
     loading_ = false;
     const uint8_t* mem_data = reinterpret_cast<const uint8_t*>(memory);
-    if (!local_used_indices.empty()) {
-      const size_t nbytes = PackedBytes(num_data_);
-      for (size_t b = 0; b < nbytes; ++b) {
-        uint8_t packed = 0u;
-        const data_size_t base = static_cast<data_size_t>(b << kByteShift);
-        for (int lane = 0; lane < kValsPerByte && (base + lane) < num_data_; ++lane) {
-          const data_size_t src_idx = local_used_indices[static_cast<size_t>(base + lane)];
-          const uint8_t v = ReadBinPtr(mem_data, src_idx);
-          packed = static_cast<uint8_t>(packed | (v << (lane << kBitShiftLog2)));
-        }
-        data_[b] = packed;
+    const size_t nbytes = PackedBytes(num_data_);
+    uint8_t seen = 0u;
+    for (size_t b = 0; b < nbytes; ++b) {
+      uint8_t packed = 0u;
+      const data_size_t base = static_cast<data_size_t>(b << kByteShift);
+      for (int lane = 0; lane < kValsPerByte && (base + lane) < num_data_; ++lane) {
+        const data_size_t src_idx = local_used_indices.empty()
+            ? base + lane : local_used_indices[static_cast<size_t>(base + lane)];
+        const uint8_t v = static_cast<uint8_t>((mem_data[src_idx >> 1] >> ((src_idx & 1) << 2)) & 0xfu);
+        seen = static_cast<uint8_t>(seen | v);
+        packed = static_cast<uint8_t>(packed | ((v & (kNumBinsCap - 1)) << (lane << kBitShiftLog2)));
       }
-    } else if (data_.size() > 0) {
-      std::memcpy(data_.data(), mem_data, data_.size());
+      data_[b] = packed;
+    }
+    if (seen >= kNumBinsCap) {
+      Log::Fatal("Binary dataset is corrupt: a %d-bit feature stores a bin beyond its %d bins", BITS, kNumBinsCap);
     }
   }
 
@@ -850,12 +852,21 @@ class DenseSubByteBin : public Bin {
     }
   }
 
+  // Binary dataset files hold a feature of at most 16 bins in 4 bits (DenseBin<uint8_t, true>), whatever its
+  // width in memory, so that files from before 1-bit and 2-bit storage load, and older versions read new ones.
+  static size_t SerializedBytes(data_size_t num_data) { return (static_cast<size_t>(num_data) + 1) / 2; }
+
   void SaveBinaryToFile(BinaryWriter* writer) const override {
-    writer->AlignedWrite(data_.data(), data_.size());
+    std::vector<uint8_t> nibbles(SerializedBytes(num_data_), 0);
+    const uint8_t* src = data_.data();
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      nibbles[static_cast<size_t>(i >> 1)] |= static_cast<uint8_t>(ReadBinPtr(src, i) << ((i & 1) << 2));
+    }
+    writer->AlignedWrite(nibbles.data(), nibbles.size());
   }
 
   size_t SizesInByte() const override {
-    return VirtualFileWriter::AlignedSize(data_.size());
+    return VirtualFileWriter::AlignedSize(SerializedBytes(num_data_));
   }
 
   uint32_t MaxStoredBin() const override {
@@ -881,7 +892,7 @@ class DenseSubByteBin : public Bin {
   }
 
   size_t SerializedSize(const void*, size_t available, data_size_t num_all_data) const override {
-    const size_t need = VirtualFileWriter::AlignedSize(PackedBytes(num_all_data));
+    const size_t need = VirtualFileWriter::AlignedSize(SerializedBytes(num_all_data));
     if (num_all_data < 0 || need > available) {
       Log::Fatal("Binary dataset is corrupt: %d-bit dense bin data of %d rows needs %zu bytes, %zu left",
                  BITS, num_all_data, need, available);

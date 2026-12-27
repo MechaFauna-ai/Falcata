@@ -1,0 +1,172 @@
+{
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_cores": 24,
+        "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB",
+        "falcata_version": "1.5.0",
+        "scikit_learn_version": "1.9.1",
+        "numpy_version": "2.5.5"
+    },
+    "workloads": [
+        {
+            "dataset": "AND_order2_800x40",
+            "n_rows": 800,
+            "n_cols": 40,
+            "planted": [
+                "0_1"
+            ],
+            "sklearn_ref_cpu_s": 9.8084,
+            "sklearn_ref_auroc": 0.9994,
+            "sklearn_ref_stability": {
+                "0_1": 1.0
+            },
+            "falcata_cpu_s": 0.4639,
+            "falcata_cpu_auroc": 0.9993,
+            "falcata_cpu_stability": {
+                "0_1": 1.0
+            },
+            "falcata_cuda_s": 1.6712,
+            "falcata_cuda_auroc": 0.9993,
+            "falcata_cuda_stability": {
+                "0_1": 1.0
+            },
+            "speedup_cuda_vs_ref": 5.87,
+            "speedup_cpu_vs_ref": 21.14,
+            "peak_gpu_mb": 2.0
+        },
+        {
+            "dataset": "AND_order3_1000x40",
+            "n_rows": 1000,
+            "n_cols": 40,
+            "planted": [
+                "0_1_2"
+            ],
+            "sklearn_ref_cpu_s": 9.8548,
+            "sklearn_ref_auroc": 0.9992,
+            "sklearn_ref_stability": {
+                "0_1_2": 0.65
+            },
+            "falcata_cpu_s": 0.6015,
+            "falcata_cpu_auroc": 0.9992,
+            "falcata_cpu_stability": {
+                "0_1_2": 1.0
+            },
+            "falcata_cuda_s": 1.7348,
+            "falcata_cuda_auroc": 0.9992,
+            "falcata_cuda_stability": {
+                "0_1_2": 1.0
+            },
+            "speedup_cuda_vs_ref": 5.68,
+            "speedup_cpu_vs_ref": 16.38,
+            "peak_gpu_mb": 2.0
+        },
+        {
+            "dataset": "AND_order4_1200x40",
+            "n_rows": 1200,
+            "n_cols": 40,
+            "planted": [
+                "0_1_2_3"
+            ],
+            "sklearn_ref_cpu_s": 9.9663,
+            "sklearn_ref_auroc": 0.9985,
+            "sklearn_ref_stability": {
+                "0_1_2_3": 0.1
+            },
+            "falcata_cpu_s": 0.8412,
+            "falcata_cpu_auroc": 0.9984,
+            "falcata_cpu_stability": {
+                "0_1_2_3": 1.0
+            },
+            "falcata_cuda_s": 1.9201,
+            "falcata_cuda_auroc": 0.9984,
+            "falcata_cuda_stability": {
+                "0_1_2_3": 1.0
+            },
+            "speedup_cuda_vs_ref": 5.19,
+            "speedup_cpu_vs_ref": 11.85,
+            "peak_gpu_mb": 2.0
+        },
+        {
+            "dataset": "AND_order5_1500x40",
+            "n_rows": 1500,
+            "n_cols": 40,
+            "planted": [
+                "0_1_2_3_4"
+            ],
+            "sklearn_ref_cpu_s": 9.5897,
+            "sklearn_ref_auroc": 0.9979,
+            "sklearn_ref_stability": {
+                "0_1_2_3_4": 0.0
+            },
+            "falcata_cpu_s": 1.0538,
+            "falcata_cpu_auroc": 0.999,
+            "falcata_cpu_stability": {
+                "0_1_2_3_4": 1.0
+            },
+            "falcata_cuda_s": 2.0321,
+            "falcata_cuda_auroc": 0.999,
+            "falcata_cuda_stability": {
+                "0_1_2_3_4": 1.0
+            },
+            "speedup_cuda_vs_ref": 4.72,
+            "speedup_cpu_vs_ref": 9.1,
+            "peak_gpu_mb": 4.0
+        },
+        {
+            "dataset": "XOR_order2_1000x40",
+            "n_rows": 1000,
+            "n_cols": 40,
+            "planted": [
+                "0_1"
+            ],
+            "sklearn_ref_cpu_s": 9.9448,
+            "sklearn_ref_auroc": 1.0,
+            "sklearn_ref_stability": {
+                "0_1": 0.0
+            },
+            "falcata_cpu_s": 0.9378,
+            "falcata_cpu_auroc": 0.9996,
+            "falcata_cpu_stability": {
+                "0_1": 1.0
+            },
+            "falcata_cuda_s": 1.7817,
+            "falcata_cuda_auroc": 0.9996,
+            "falcata_cuda_stability": {
+                "0_1": 1.0
+            },
+            "speedup_cuda_vs_ref": 5.58,
+            "speedup_cpu_vs_ref": 10.6,
+            "peak_gpu_mb": 2.0
+        },
+        {
+            "dataset": "Enhancer_Motifs_1200x80",
+            "n_rows": 1200,
+            "n_cols": 80,
+            "planted": [
+                "0_1_2",
+                "3_4"
+            ],
+            "sklearn_ref_cpu_s": 10.0636,
+            "sklearn_ref_auroc": 0.9986,
+            "sklearn_ref_stability": {
+                "0_1_2": 0.0,
+                "3_4": 0.2
+            },
+            "falcata_cpu_s": 1.2614,
+            "falcata_cpu_auroc": 0.9971,
+            "falcata_cpu_stability": {
+                "0_1_2": 0.85,
+                "3_4": 1.0
+            },
+            "falcata_cuda_s": 2.0127,
+            "falcata_cuda_auroc": 0.9971,
+            "falcata_cuda_stability": {
+                "0_1_2": 0.85,
+                "3_4": 1.0
+            },
+            "speedup_cuda_vs_ref": 5.0,
+            "speedup_cpu_vs_ref": 7.98,
+            "peak_gpu_mb": 4.0
+        }
+    ]
+}

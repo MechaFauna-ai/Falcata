@@ -1,13 +1,16 @@
 # coding: utf-8
-"""dense_rowdata trains quantized sparse-ish data on the dense row-wise bin and never changes the model.
+"""dense_rowdata trains sparse-ish CUDA data on the dense row-wise bin without regressing accuracy or determinism.
 
-cuda_plan key dense_rowdata: a dataset whose features have an average sparse rate of at least 0.25 gets the sparse
-row-wise bin on the host's heuristic, which the CUDA learner trains through its per-leaf kernels; with the key,
-quantized training takes the dense bin (the batched level kernels) while it needs at most a quarter of the device's
-total memory. Layout only: every quantized model must be byte-identical with the key off. Non-quantized training
-keeps the sparse bin and its deterministic float construct: the key must not touch it (same model as with the key off,
-and the same model on every run). The shapes cover mildly and very sparse columns, NaNs next to zeros, 4-bit columns,
-few-value integer columns (a 4-value uniform column alone has a sparse rate of 0.25), bagging and multiclass.
+cuda_plan key dense_rowdata: a dataset whose features have an average sparse_rate (share of rows in each feature's
+most frequent bin) of at least 0.25 gets the sparse row-wise bin on the host's heuristic, which forces a host
+MultiValSparseBin build and slower sparse kernels on CUDA. With dense_rowdata enabled and the dense bin within a
+quarter of the device's total memory:
+- quantized training takes the dense bin at any average sparse_rate (byte-identical with dense_rowdata:off);
+- non-quantized training takes the dense bin below 0.65 average sparse_rate (keeping CSR sparse at >= 0.65) and
+  remains deterministic under nonquant_deterministic:on.
+Also verifies that dense CUDA validation datasets created with reference=dtr keep dense bin storage for >=70%
+(kSparseThreshold) sparse columns so GPU dense binning engages, while validation-specific gpu_construct:off and
+CSR/CSC validation matrices do not force dense GPU construct or mutate a live booster's cuda_plan.
 """
 
 import os
@@ -15,6 +18,7 @@ import re
 
 import numpy as np
 import pytest
+from scipy import sparse as sp
 
 import falcata as flc
 
@@ -108,27 +112,160 @@ def test_dense_rowdata_bit_identical(shape):
 
 
 @_REQUIRES_CUDA
-def test_dense_rowdata_engages_quantized_only(capfd):
+def test_dense_rowdata_engagement_by_sparsity(capfd):
+    # Moderate sparse_rate (~0.45): both quantized and non-quantized engage dense rowdata when enabled.
     rows, cols, sparse_cols, zero_frac, nan_frac, levels, extra = SHAPES["sparse_continuous"]
     X, z = _data(rows, cols, sparse_cols, zero_frac, nan_frac, levels)
     params = {**BASE, **extra}
     assert _dense_row_data(capfd, X, z, params, "")
     assert not _dense_row_data(capfd, X, z, params, "dense_rowdata:off")
-    assert not _dense_row_data(capfd, X, z, {**params, "quant_mode": "none"}, "")
+    assert _dense_row_data(capfd, X, z, {**params, "quant_mode": "none"}, "")
+    assert not _dense_row_data(capfd, X, z, {**params, "quant_mode": "none"}, "dense_rowdata:off")
+
+    # Boundary around 0.65 average sparse_rate (most-frequent-bin share):
+    # Use exact binary-representable fractions (41/64 = 0.640625 < 0.65 -> dense; 42/64 = 0.65625 >= 0.65 -> sparse)
+    # so float32 sparse_rate accumulation has zero rounding ambiguity regardless of column count.
+    n_bnd, m_bnd = 8192, 8
+    rng_bnd = np.random.default_rng(1042)
+    base_bnd = rng_bnd.standard_normal((n_bnd, m_bnd)).astype(np.float32)
+    base_bnd[base_bnd == 0.0] = 1.0
+    X_below = base_bnd.copy()
+    X_below[: (n_bnd * 41) // 64, :] = 0.0  # exact 0.640625 sparse_rate
+    z_below = X_below[:, 0] + 0.5 * X_below[:, 1]
+    assert _dense_row_data(capfd, X_below, z_below, {**BASE, "quant_mode": "none"}, "")
+
+    X_above = base_bnd.copy()
+    X_above[: (n_bnd * 42) // 64, :] = 0.0  # exact 0.65625 sparse_rate -> sparse (>= 0.65)
+    z_above = X_above[:, 0] + 0.5 * X_above[:, 1]
+    assert not _dense_row_data(capfd, X_above, z_above, {**BASE, "quant_mode": "none"}, "")
+    assert _dense_row_data(capfd, X_above, z_above, BASE, "")
+
+    # High sparse_rate (~0.99): quantized stays dense, while non-quantized keeps sparse CSR rowdata.
+    v_rows, v_cols, v_sc, v_zf, v_nf, v_lv, v_extra = SHAPES["very_sparse_wide"]
+    Xv, zv = _data(v_rows, v_cols, v_sc, v_zf, v_nf, v_lv)
+    v_params = {**BASE, **v_extra}
+    assert _dense_row_data(capfd, Xv, zv, v_params, "")
+    assert not _dense_row_data(capfd, Xv, zv, {**v_params, "quant_mode": "none"}, "")
+
+
+@_REQUIRES_CUDA
+def test_cuda_valid_dataset_uses_dense_gpu_construct_and_csr_csc_parity(capfd):
+    """Dense CUDA validation datasets built with reference=dtr keep dense bins for >=70% (kSparseThreshold)
+    sparse columns so GPU dense binning engages; validation-specific gpu_construct:off on the same reference
+    disables it without clobbering the process-global plan; CSR/CSC validation datasets keep sparse bins and
+    match dense validation RMSE."""
+    rows, cols, sparse_cols, zero_frac, nan_frac, levels, _ = SHAPES["sparse_continuous"]
+    X, y = _data(rows, cols, sparse_cols, zero_frac, nan_frac, levels)
+    X_tr, y_tr = X[:30_000], y[:30_000].astype(np.float32)
+    X_va, y_va = X[30_000:], y[30_000:].astype(np.float32)
+
+    capfd.readouterr()
+    ds_p = {"device_type": "cuda", "max_bin": 63, "verbosity": 2}
+    dtr = flc.Dataset(X_tr, label=y_tr, params=ds_p).construct()
+    dva = flc.Dataset(X_va, label=y_va, reference=dtr, params=ds_p).construct()
+    out = capfd.readouterr()
+    log = out.out + out.err
+    assert "ineligible (sparse bin storage)" not in log
+    assert f"binned {len(X_va)} x {cols} dense matrix on device" in log
+
+    # Same reference, but validation explicitly disables gpu_construct: must skip GPU dense binning
+    # and restore the process-global plan so a subsequent dense validation still uses GPU binning.
+    capfd.readouterr()
+    ds_p_val_off = {"device_type": "cuda", "max_bin": 63, "cuda_plan": "auto,gpu_construct:off", "verbosity": 2}
+    dva_host = flc.Dataset(X_va, label=y_va, reference=dtr, params=ds_p_val_off).construct()
+    out_off = capfd.readouterr()
+    assert f"binned {len(X_va)} x {cols} dense matrix on device" not in (out_off.out + out_off.err)
+
+    capfd.readouterr()
+    dva_after = flc.Dataset(X_va, label=y_va, reference=dtr, params=ds_p).construct()
+    out_after = capfd.readouterr()
+    assert f"binned {len(X_va)} x {cols} dense matrix on device" in (out_after.out + out_after.err)
+
+    # CSR/CSC validation datasets against the same reference preserve sparse bin storage (no forced dense blowup).
+    dva_csr = flc.Dataset(sp.csr_matrix(X_va), label=y_va, reference=dtr, params=ds_p).construct()
+    dva_csc = flc.Dataset(sp.csc_matrix(X_va), label=y_va, reference=dtr, params=ds_p).construct()
+
+    tr_p = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "metric": "rmse",
+        "quant_mode": "none",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "max_bin": 63,
+        "learning_rate": 0.1,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "seed": 11,
+        "verbosity": 2,
+    }
+    res_all = {}
+    flc.train(
+        tr_p,
+        dtr,
+        num_boost_round=6,
+        valid_sets=[dva, dva_after, dva_host, dva_csr, dva_csc],
+        valid_names=["gpu_dense", "gpu_dense_after", "host_dense", "csr", "csc"],
+        callbacks=[flc.record_evaluation(res_all)],
+    )
+    for name in ("gpu_dense_after", "host_dense", "csr", "csc"):
+        np.testing.assert_allclose(res_all["gpu_dense"]["rmse"], res_all[name]["rmse"], rtol=1e-6, atol=1e-6)
+
+    # Independently verify that both CSR and CSC validation datasets kept sparse bin storage (not forced dense).
+    sparse_re = re.compile(r"CUDAColumnData: ([1-9]\d*) of \d+ columns are sparse-encoded")
+    for sparse_mat in (sp.csr_matrix(X_va), sp.csc_matrix(X_va)):
+        dva_sp = flc.Dataset(sparse_mat, label=y_va, reference=dtr, params=ds_p).construct()
+        capfd.readouterr()
+        flc.train(tr_p, dtr, num_boost_round=1, valid_sets=[dva_sp])
+        sp_log = capfd.readouterr()
+        assert sparse_re.search(sp_log.out + sp_log.err)
+
+
+@_REQUIRES_CUDA
+def test_nonquant_dense_rowdata_oblivious_parity():
+    """Oblivious non-quantized training on moderately sparse data matches dense_rowdata:off."""
+    rows, cols, sparse_cols, zero_frac, nan_frac, levels, _ = SHAPES["sparse_continuous"]
+    X, y = _data(rows, cols, sparse_cols, zero_frac, nan_frac, levels)
+    params = {
+        **BASE,
+        "quant_mode": "none",
+        "tree_growth": "oblivious",
+        "max_depth": 5,
+        "num_leaves": 32,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.5,
+    }
+    ds = flc.Dataset(X, label=y.astype(np.float32), params=params)
+    bst_on = flc.train({**params, "cuda_plan": "auto,dense_rowdata:on"}, ds, num_boost_round=8)
+    bst_off = flc.train({**params, "cuda_plan": "auto,dense_rowdata:off"}, ds, num_boost_round=8)
+    assert "[tree_growth: oblivious]" in bst_on.model_to_string()
+    assert "[tree_growth: oblivious]" in bst_off.model_to_string()
+    np.testing.assert_allclose(bst_on.predict(X[:2000]), bst_off.predict(X[:2000]), rtol=1e-4, atol=1e-4)
 
 
 @_REQUIRES_CUDA
 @pytest.mark.parametrize("shape", NONQUANT)
-def test_dense_rowdata_nonquantized_untouched(shape):
+def test_dense_rowdata_nonquantized_deterministic_and_parity(shape):
     rows, cols, sparse_cols, zero_frac, nan_frac, levels, extra = SHAPES[shape]
     X, z = _data(rows, cols, sparse_cols, zero_frac, nan_frac, levels)
     params = {**BASE, **extra, "quant_mode": "none"}
-    # three trainings compared bit for bit: the deterministic histograms (cuda_plan key nonquant_deterministic, opt-in
-    # since 1.2)
     det = "auto,nonquant_deterministic:on"
-    first = _train(X, z, params, det)
-    assert first == _train(X, z, params, det)
-    assert first == _train(X, z, params, det + ",dense_rowdata:off")
+    det_off = det + ",dense_rowdata:off"
+    # Both dense and sparse layouts must be bit-identical run-to-run under nonquant_deterministic:on.
+    dense_first = _train(X, z, params, det)
+    assert dense_first == _train(X, z, params, det)
+    sparse_first = _train(X, z, params, det_off)
+    assert sparse_first == _train(X, z, params, det_off)
+    # Predictions across layouts must agree closely.
+    y = z
+    if params["objective"] == "binary":
+        y = (z > np.median(z)).astype(np.float32)
+    elif params["objective"] == "multiclass":
+        y = np.digitize(z, np.quantile(z, [1 / 3, 2 / 3])).astype(np.float32)
+    ds = flc.Dataset(X, label=y, params=params)
+    b_on = flc.train({**params, "cuda_plan": det}, ds, num_boost_round=6)
+    b_off = flc.train({**params, "cuda_plan": det_off}, ds, num_boost_round=6)
+    np.testing.assert_allclose(b_on.predict(X[:1000]), b_off.predict(X[:1000]), rtol=1e-4, atol=1e-4)
 
 
 @_REQUIRES_CUDA

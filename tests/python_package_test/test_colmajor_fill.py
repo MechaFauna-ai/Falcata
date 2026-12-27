@@ -11,7 +11,7 @@ either side of the line without filling the GPU; FALCATA_DEBUG=diag logs the dec
 process, so every run here is a subprocess.
 
 Every run pins colmajor_direct:off: by default the device holds the store built from the Dataset's columns (or the
-full view) and no row-major matrix, so there is no copy to decide on (test_colmajor_direct.py).
+full view) and no row-major matrix, so there is no copy to decide on (test_colmajor_direct.cpp).
 """
 
 import ast

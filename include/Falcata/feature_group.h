@@ -136,10 +136,27 @@ class FeatureGroup {
       bin_mappers_.emplace_back(new BinMapper(*bin_mapper));
     }
     CreateBinData(num_data, is_multi_val_, !is_sparse_, is_sparse_, zero_init);
+    // CopySubrow copies between bins of one width, and packed input is stored in 1 or 2 bits
+    auto match_sub_byte = [num_data, zero_init](const Bin* source, std::unique_ptr<Bin>* bin) {
+      uint8_t bits = 0;
+      if (source != nullptr && source->DenseData(&bits) != nullptr && (bits == 1 || bits == 2)) {
+        uint8_t own_bits = 0;
+        if ((*bin)->DenseData(&own_bits) == nullptr || own_bits != bits) {
+          bin->reset(Bin::CreateSubByteDenseBin(num_data, bits, zero_init));
+        }
+      }
+    };
+    if (is_multi_val_) {
+      for (int i = 0; i < num_feature_; ++i) {
+        match_sub_byte(other.multi_bin_data_[i].get(), &multi_bin_data_[i]);
+      }
+    } else {
+      match_sub_byte(other.bin_data_.get(), &bin_data_);
+    }
   }
 
   FeatureGroup(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
-    data_size_t num_data) : num_feature_(1), is_multi_val_(false), efb_stage_separate_(false) {
+    data_size_t num_data, bool force_dense = false) : num_feature_(1), is_multi_val_(false), efb_stage_separate_(false) {
     CHECK_EQ(static_cast<int>(bin_mappers->size()), 1);
     // use bin at zero to store default_bin
     num_total_bin_ = 1;
@@ -155,7 +172,7 @@ class FeatureGroup {
       num_total_bin_ += num_bin;
       bin_offsets_.emplace_back(num_total_bin_);
     }
-    CreateBinData(num_data, false, false, false);
+    CreateBinData(num_data, false, force_dense, false);
   }
 
   /*!

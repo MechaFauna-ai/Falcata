@@ -913,7 +913,12 @@ const CUDAColumnData* CUDARowData::TryGetColumnDataForDeviceTranspose(
     size_t expected_total_bytes = 0;
     for (int c = 0; c < num_total_columns && c < static_cast<int>(column_bit_types.size()); ++c) {
       const uint8_t bt = column_bit_types[c];
-      expected_total_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
+      if (bt == 1 || bt == 2) {
+        expected_total_bytes += (static_cast<size_t>(num_data_) * static_cast<size_t>(bt) + 7) / 8;
+        continue;
+      }
+      const size_t bytes_per = (bt == 4 || bt == 8) ? 1 : (bt == 16 ? 2 : 4);
+      expected_total_bytes += static_cast<size_t>(num_data_) * bytes_per;
     }
     if (expected_total_bytes > kCUDAPerColumnMaxBytes) {
       return nullptr;

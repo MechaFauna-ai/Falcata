@@ -506,6 +506,7 @@ Dataset* DatasetLoader::LoadFromFile(const char* filename, int rank, int num_mac
 
     dataset->device_type_ = config_.device_type;
     dataset->gpu_device_id_ = config_.gpu_device_id;
+    dataset->cuda_compressed_sparse_columns_ = config_.cuda_compressed_sparse_columns;
     #ifdef USE_CUDA
     // Columns upload on first use, not at load, so a dataset loaded only
     // to be subset or predicted from on the host stays off the card. See
@@ -624,6 +625,7 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
     // without device metadata
     dataset->device_type_ = train_data->device_type_;
     dataset->gpu_device_id_ = train_data->gpu_device_id_;
+    dataset->cuda_compressed_sparse_columns_ = train_data->cuda_compressed_sparse_columns_;
     #ifdef USE_CUDA
     dataset->ReleaseCUDAColumnData();
     if (dataset->device_type_ == std::string("cuda")) {

@@ -20,6 +20,8 @@ template class DenseBin<uint16_t, false>;
 template class DenseBin<uint32_t, false>;
 
 namespace {
+// The narrowest storage CreateDenseBin picks. 1-bit and 2-bit storage is for datasets built from packed input
+// (Dataset::ConstructFromPreloadedSubByte); FALCATA_MIN_DENSE_BIN_BITS=1 or 2 also uses it for ordinary datasets.
 int MinDenseBinBits() {
   const char* env = std::getenv("FALCATA_MIN_DENSE_BIN_BITS");
   if (env != nullptr && env[0] != '\0') {
@@ -28,9 +30,17 @@ int MinDenseBinBits() {
       return v;
     }
   }
-  return 1;
+  return 4;
 }
 }  // namespace
+
+Bin* Bin::CreateSubByteDenseBin(data_size_t num_data, int bits, bool zero_init) {
+  CHECK(bits == 1 || bits == 2);
+  if (bits == 1) {
+    return new DenseSubByteBin<1>(num_data, zero_init);
+  }
+  return new DenseSubByteBin<2>(num_data, zero_init);
+}
 
 Bin* Bin::CreateDenseBin(data_size_t num_data, int num_bin, bool zero_init) {
   const int min_bits = MinDenseBinBits();

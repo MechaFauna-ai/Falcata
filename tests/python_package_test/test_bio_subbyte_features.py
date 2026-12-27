@@ -349,3 +349,52 @@ def test_read_plink_pgen_mode10_zero_expansion_parity(tmp_path: Path, device: st
     np.testing.assert_array_equal(preds_pg, preds_ref)
     for t1, t2 in zip(trees_pg, trees_ref, strict=True):
         assert t1["tree_structure"] == t2["tree_structure"]
+
+
+def test_ordinary_datasets_keep_4bit_storage(monkeypatch) -> None:
+    """Only packed input is stored in 1 or 2 bits by default."""
+    monkeypatch.delenv("FALCATA_MIN_DENSE_BIN_BITS", raising=False)
+    rng = np.random.default_rng(3)
+    X = np.hstack([rng.integers(0, 2, size=(200, 3)), rng.integers(0, 4, size=(200, 3))]).astype(np.float32)
+    ds = flc.Dataset(X, label=X[:, 0], params={"enable_bundle": False, "verbose": -1}).construct()
+    bit_widths, _ = flc.dataset_bit_widths(ds)
+    assert np.all(bit_widths == 4)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("bits", [1, 2])
+def test_packed_dataset_subset_and_binary_file(tmp_path: Path, device: str, bits: int, monkeypatch) -> None:
+    """Subsets of a packed dataset stay packed; a saved one loads as an ordinary dataset with the same bins."""
+    monkeypatch.delenv("FALCATA_MIN_DENSE_BIN_BITS", raising=False)
+    rng = np.random.default_rng(11 + bits)
+    n, p = 301, 12  # an odd row count leaves the last byte partly filled
+    X = rng.integers(0, 1 << bits, size=(n, p)).astype(np.uint8)
+    if bits == 1:
+        packed = np.packbits(X, axis=1, bitorder="little")
+    else:
+        packed = np.zeros((n, (p + 3) // 4), dtype=np.uint8)
+        for c in range(p):
+            packed[:, c >> 2] |= X[:, c] << ((c & 3) << 1)
+    y = (X[:, 0] + 0.5 * X[:, 1] + 0.1 * rng.normal(size=n)).astype(np.float32)
+    params = {"objective": "regression", "num_leaves": 7, "device_type": device, "num_threads": 2, "verbose": -1}
+
+    def packed_dataset() -> flc.Dataset:
+        return flc.dataset_from_packed_bits(
+            packed, n_rows=n, n_cols=p, bits_per_value=bits, row_major=True, bitorder="little", label=y, params=params
+        )
+
+    full = flc.train(params, packed_dataset(), num_boost_round=5)
+    path = tmp_path / "packed.bin"
+    packed_dataset().save_binary(path)
+    loaded = flc.Dataset(path, params=params).construct()
+    assert np.all(flc.dataset_bit_widths(loaded)[0] == 4)
+    from_file = flc.train(params, loaded, num_boost_round=5)
+    np.testing.assert_array_equal(from_file.predict(X, device="cpu"), full.predict(X, device="cpu"))
+
+    rows = np.arange(0, n, 2)
+    subset = packed_dataset().subset(rows, params=params).construct()
+    assert np.all(flc.dataset_bit_widths(subset)[0] == bits)
+    on_subset = flc.train(params, subset, num_boost_round=5)
+    loaded_subset = flc.Dataset(path, params=params).subset(rows, params=params)
+    on_loaded_subset = flc.train(params, loaded_subset, num_boost_round=5)
+    np.testing.assert_array_equal(on_subset.predict(X, device="cpu"), on_loaded_subset.predict(X, device="cpu"))

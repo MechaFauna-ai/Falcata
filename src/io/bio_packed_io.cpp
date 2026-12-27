@@ -260,6 +260,8 @@ void Dataset::ConstructFromPreloadedSubByte(
   group_bin_boundaries_.clear();
   group_bin_boundaries_.push_back(0);
   numeric_feature_map_.clear();
+  // SaveBinaryFile writes one (here empty) list of forced bin bounds per feature
+  forced_bin_bounds_.assign(static_cast<size_t>(num_total_features), std::vector<double>());
 
   int used_idx = 0;
   for (int f = 0; f < num_total_features; ++f) {
@@ -314,7 +316,16 @@ void Dataset::GetFeatureBitWidths(std::vector<uint8_t>* out_bit_widths,
   if (out_host_bin_bytes != nullptr) {
     uint64_t total = 0;
     for (int g = 0; g < num_groups_; ++g) {
-      total += static_cast<uint64_t>(feature_groups_[static_cast<size_t>(g)]->FeatureGroupSizesInByte());
+      const FeatureGroup* group = feature_groups_[static_cast<size_t>(g)].get();
+      const int num_bins = group->is_multi_val_ ? group->num_feature_ : 1;
+      for (int i = 0; i < num_bins; ++i) {
+        const Bin* bin = group->is_multi_val_ ? group->multi_bin_data_[static_cast<size_t>(i)].get()
+                                              : group->bin_data_.get();
+        uint8_t bits = 0;
+        total += bin->DenseData(&bits) != nullptr
+            ? (static_cast<uint64_t>(num_data_) * bits + 7) / 8
+            : static_cast<uint64_t>(bin->SizesInByte());
+      }
     }
     *out_host_bin_bytes = total;
   }

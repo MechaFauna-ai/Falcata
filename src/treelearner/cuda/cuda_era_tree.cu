@@ -39,6 +39,10 @@ __device__ __forceinline__ uint32_t EraLoadBin(const EraFeatureDesc& d, const da
   } else if (d.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(col_ptr + (data_idx >> 1));
     bin = static_cast<uint32_t>((packed >> ((data_idx & 1) << 2)) & 0xfu);
+  } else if (d.bit_type == kSparse8ColumnBitType ||
+             d.bit_type == kSparse16ColumnBitType ||
+             d.bit_type == kSparse32ColumnBitType) {
+    bin = ReadCUDASparseColumnBinByType(col_ptr, static_cast<uint8_t>(d.bit_type), data_idx);
   } else if (d.bit_type == 4u) {
     const size_t byte_idx = static_cast<size_t>(data_idx) * static_cast<size_t>(d.col_stride);
     bin = static_cast<uint32_t>((__ldg(col_ptr + byte_idx) >> d.col_shift) & 0xfu);
@@ -565,35 +569,51 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
                                data_size_t* out_cuda_leaf_counts,
                                std::vector<data_size_t>* out_leaf_starts,
                                std::vector<data_size_t>* out_leaf_counts,
-                               cudaStream_t stream) {
+                               cudaStream_t stream,
+                               const int global_num_eras,
+                               FeatureParallelMergeState* fp_merge_state,
+                               const int fp_rank,
+#ifdef USE_NCCL
+                               const int fp_num_ranks,
+                               ncclComm_t nccl_comm) {
+#else
+                               const int fp_num_ranks) {
+#endif  // USE_NCCL
   CHECK_NOTNULL(train_data);
   CHECK_NOTNULL(column_data);
   CHECK_NOTNULL(config);
   CHECK_NOTNULL(col_sampler);
   CHECK_NOTNULL(tree);
+#ifdef USE_NCCL
+  const bool use_nccl = (nccl_comm != nullptr);
+#else
+  const bool use_nccl = false;
+#endif  // USE_NCCL
+  const bool use_fp = (fp_merge_state != nullptr && fp_num_ranks > 1);
 
   const Metadata& meta = train_data->metadata();
-  if (meta.eras() == nullptr || meta.num_eras() <= 0) {
+  const int num_eras = (global_num_eras > 0) ? global_num_eras : meta.num_eras();
+  if ((meta.eras() == nullptr && train_data->num_data() > 0) || num_eras <= 0) {
     Log::Fatal("era_split_mode=%s requires per-row era metadata (pass Dataset(..., era=...)).",
                config->era_split_mode.c_str());
   }
   const CUDAMetadata* cuda_meta = meta.cuda_metadata();
-  if (cuda_meta == nullptr || cuda_meta->cuda_eras() == nullptr) {
+  if (train_data->num_data() > 0 && (cuda_meta == nullptr || cuda_meta->cuda_eras() == nullptr)) {
     Log::Fatal("era_split_mode=%s on CUDA requires GPU era metadata (call Dataset(..., era=...) before training).",
                config->era_split_mode.c_str());
   }
 
   const data_size_t num_data = train_data->num_data();
-  const int num_eras = meta.num_eras();
   const int num_buckets = ResolveEraNumBuckets(num_eras, config->era_split_buckets);
   const int req_min_eras = config->era_split_min_eras;
   const EraSplitMode mode = ParseEraSplitMode(config->era_split_mode.c_str());
   CHECK(mode != EraSplitMode::kNone);
 
   // Build / refresh era -> bucket device table whenever dataset, era_version, or bucket count changes.
-  if (cached_era_dataset_ != train_data || cached_era_ptr_ != cuda_meta->cuda_eras() ||
-      cached_era_version_ != meta.era_version() || cached_num_eras_ != num_eras ||
-      cached_num_buckets_ != num_buckets || d_era_bucket_.Size() < static_cast<size_t>(num_data)) {
+  if (num_data > 0 &&
+      (cached_era_dataset_ != train_data || cached_era_ptr_ != cuda_meta->cuda_eras() ||
+       cached_era_version_ != meta.era_version() || cached_num_eras_ != num_eras ||
+       cached_num_buckets_ != num_buckets || d_era_bucket_.Size() < static_cast<size_t>(num_data))) {
     d_era_bucket_.ResizeDiscard(static_cast<size_t>(num_data));
     const int nb = CUDABlockCount(num_data, kEraBlockSize);
     EraMapBucketsKernel<<<nb, kEraBlockSize, 0, stream>>>(
@@ -607,12 +627,17 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
   }
 
   // Build by-tree active numerical feature descriptors.
+  // In feature-parallel mode, all_descs keeps every by-tree feature so any rank can partition
+  // by the global winning split, while h_descs holds only this rank's feature stripe.
   const int num_features = train_data->num_features();
   const auto& bytree_mask = col_sampler->is_feature_used_bytree();
+  std::vector<EraFeatureDesc> all_descs(static_cast<size_t>(num_features));
+  std::vector<uint8_t> has_desc(static_cast<size_t>(num_features), 0u);
   std::vector<EraFeatureDesc> h_descs;
   h_descs.reserve(static_cast<size_t>(num_features));
   std::vector<int> inner_to_slot(static_cast<size_t>(num_features), -1);
   int total_bins = 0;
+  int total_global_active_feats = 0;
 
   for (int f = 0; f < num_features; ++f) {
     const BinMapper* bm = train_data->FeatureBinMapper(f);
@@ -675,10 +700,15 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
     desc.num_bin = num_bin;
     desc.inner_feature = f;
     desc.real_feature = real_f;
-    desc.hist_bin_offset = total_bins;
-    inner_to_slot[static_cast<size_t>(f)] = static_cast<int>(h_descs.size());
-    h_descs.push_back(desc);
-    total_bins += num_bin;
+    all_descs[static_cast<size_t>(f)] = desc;
+    has_desc[static_cast<size_t>(f)] = 1u;
+    ++total_global_active_feats;
+    if (!use_fp || (f % fp_num_ranks) == fp_rank) {
+      desc.hist_bin_offset = total_bins;
+      inner_to_slot[static_cast<size_t>(f)] = static_cast<int>(h_descs.size());
+      h_descs.push_back(desc);
+      total_bins += num_bin;
+    }
   }
 
   const int num_active_feats = static_cast<int>(h_descs.size());
@@ -690,14 +720,18 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
   const double ps = config->path_smooth;
 
   // Initialize partitioned index array and root (g, h) sum.
-  if (d_indices_.Size() < static_cast<size_t>(num_used_data)) {
-    d_indices_.ResizeDiscard(static_cast<size_t>(num_used_data));
+  const size_t min_idx_sz = static_cast<size_t>(std::max<data_size_t>(1, num_used_data));
+  if (d_indices_.Size() < min_idx_sz) {
+    d_indices_.ResizeDiscard(min_idx_sz);
   }
-  if (d_indices_tmp_.Size() < static_cast<size_t>(num_used_data)) {
-    d_indices_tmp_.ResizeDiscard(static_cast<size_t>(num_used_data));
+  if (d_indices_tmp_.Size() < min_idx_sz) {
+    d_indices_tmp_.ResizeDiscard(min_idx_sz);
   }
   if (d_root_gh_.Size() < 2) {
     d_root_gh_.ResizeDiscard(2);
+  }
+  if (d_reduce_counts_.Size() < 2) {
+    d_reduce_counts_.ResizeDiscard(2);
   }
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_root_gh_.RawData(), 0, 2 * sizeof(double), stream));
   if (num_used_data > 0) {
@@ -707,15 +741,29 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
         d_indices_.RawData(), d_root_gh_.RawData());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
+  int32_t h_root_cnt = static_cast<int32_t>(num_used_data);
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<double>(d_root_gh_.RawDataReadOnly(), d_root_gh_.RawData(), 2,
+                          ncclFloat64, ncclSum, nccl_comm, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_reduce_counts_.RawData(), &h_root_cnt, sizeof(int32_t),
+                                         cudaMemcpyHostToDevice, stream));
+    NCCLAllReduce<int32_t>(d_reduce_counts_.RawDataReadOnly(), d_reduce_counts_.RawData(), 1,
+                           ncclInt32, ncclSum, nccl_comm, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&h_root_cnt, d_reduce_counts_.RawDataReadOnly(), sizeof(int32_t),
+                                         cudaMemcpyDeviceToHost, stream));
+  }
+#endif  // USE_NCCL
   double h_root_gh[2] = {0.0, 0.0};
   CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_root_gh, d_root_gh_.RawDataReadOnly(), 2 * sizeof(double),
                                        cudaMemcpyDeviceToHost, stream));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
 
+  const data_size_t global_num_used = static_cast<data_size_t>(h_root_cnt);
   const double root_g = h_root_gh[0];
   const double root_h = h_root_gh[1];
   // Root node is exempt from path smoothing (matches standard LightGBM/Falcata).
-  const double root_out = EraLeafOutput(root_g, root_h, num_used_data, 0.0, l1, l2, max_delta, 0.0);
+  const double root_out = EraLeafOutput(root_g, root_h, global_num_used, 0.0, l1, l2, max_delta, 0.0);
   tree->SetLeafOutput(0, root_out);
   tree->SyncLeafOutputFromHostToCUDA();
 
@@ -723,6 +771,7 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
   struct LeafState {
     data_size_t begin = 0;
     data_size_t count = 0;
+    data_size_t global_count = 0;
     int depth = 0;
     int hist_slot = -1;
     double sum_g = 0.0;
@@ -736,25 +785,27 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
 
   std::vector<LeafState> leaves;
   leaves.reserve(static_cast<size_t>(max_leaves));
-  leaves.push_back(LeafState{0, num_used_data, 0, 0, root_g, root_h, root_out,
+  leaves.push_back(LeafState{0, num_used_data, global_num_used, 0, 0, root_g, root_h, root_out,
                              -std::numeric_limits<double>::infinity(),
                              std::numeric_limits<double>::infinity(),
                              false, EraSplitCandidate{}});
   std::vector<CUDATreeHostSplit> host_splits;
 
-  if (num_active_feats > 0 && num_used_data >= 2 * config->min_data_in_leaf && max_leaves > 1 &&
+  if (total_global_active_feats > 0 && global_num_used >= 2 * config->min_data_in_leaf && max_leaves > 1 &&
       num_buckets >= req_min_eras) {
-    if (d_feat_descs_.Size() < static_cast<size_t>(num_active_feats)) {
-      d_feat_descs_.ResizeDiscard(static_cast<size_t>(num_active_feats));
-    }
-    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_feat_descs_.RawData(), h_descs.data(),
-                                         static_cast<size_t>(num_active_feats) * sizeof(EraFeatureDesc),
-                                         cudaMemcpyHostToDevice, stream));
-    if (d_eval_feat_slots_.Size() < static_cast<size_t>(num_active_feats)) {
-      d_eval_feat_slots_.ResizeDiscard(static_cast<size_t>(num_active_feats));
-    }
-    if (d_cand_splits_.Size() < static_cast<size_t>(num_active_feats)) {
-      d_cand_splits_.ResizeDiscard(static_cast<size_t>(num_active_feats));
+    if (num_active_feats > 0) {
+      if (d_feat_descs_.Size() < static_cast<size_t>(num_active_feats)) {
+        d_feat_descs_.ResizeDiscard(static_cast<size_t>(num_active_feats));
+      }
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_feat_descs_.RawData(), h_descs.data(),
+                                           static_cast<size_t>(num_active_feats) * sizeof(EraFeatureDesc),
+                                           cudaMemcpyHostToDevice, stream));
+      if (d_eval_feat_slots_.Size() < static_cast<size_t>(num_active_feats)) {
+        d_eval_feat_slots_.ResizeDiscard(static_cast<size_t>(num_active_feats));
+      }
+      if (d_cand_splits_.Size() < static_cast<size_t>(num_active_feats)) {
+        d_cand_splits_.ResizeDiscard(static_cast<size_t>(num_active_feats));
+      }
     }
 
     const size_t cells_per_slot = static_cast<size_t>(total_bins) * static_cast<size_t>(num_buckets);
@@ -770,13 +821,13 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
                                   static_cast<size_t>(max_leaves) <= kEraMaxHistBytes / bytes_per_slot);
     const int num_hist_slots = use_subtraction ? max_leaves : 1;
     const size_t total_cells = static_cast<size_t>(num_hist_slots) * cells_per_slot;
-    if (d_hist_g_.Size() < total_cells) {
+    if (total_cells > 0 && d_hist_g_.Size() < total_cells) {
       d_hist_g_.ResizeDiscard(total_cells);
       d_hist_h_.ResizeDiscard(total_cells);
       d_hist_c_.ResizeDiscard(total_cells);
     }
 
-    const int max_part_blocks = CUDABlockCount(num_used_data, kEraBlockSize);
+    const int max_part_blocks = CUDABlockCount(std::max<data_size_t>(1, num_used_data), kEraBlockSize);
     if (d_block_left_counts_.Size() < static_cast<size_t>(max_part_blocks)) {
       d_block_left_counts_.ResizeDiscard(static_cast<size_t>(max_part_blocks));
       d_block_left_offsets_.ResizeDiscard(static_cast<size_t>(max_part_blocks));
@@ -786,11 +837,12 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
     }
 
     std::vector<int> h_eval_slots;
-    h_eval_slots.reserve(static_cast<size_t>(num_active_feats));
-    std::vector<EraSplitCandidate> h_cands(static_cast<size_t>(num_active_feats));
+    h_eval_slots.reserve(static_cast<size_t>(std::max(1, num_active_feats)));
+    std::vector<EraSplitCandidate> h_cands(static_cast<size_t>(std::max(1, num_active_feats)));
     const int find_block_dim = NextPow2Clamped(num_buckets);
 
     auto build_hist_slot = [&](int leaf_idx, int slot) {
+      if (cells_per_slot == 0) return;
       const LeafState& lf = leaves[static_cast<size_t>(leaf_idx)];
       const size_t slot_base = static_cast<size_t>(slot) * cells_per_slot;
       CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_g_.RawData() + slot_base, 0,
@@ -799,31 +851,42 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
                                            cells_per_slot * sizeof(double), stream));
       CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_hist_c_.RawData() + slot_base, 0,
                                            cells_per_slot * sizeof(uint32_t), stream));
-      if (lf.count <= 0) return;
-      const int row_blocks = std::min(CUDABlockCount(lf.count, kEraBlockSize), 128);
-      const unsigned int feat_grid_y = static_cast<unsigned int>(std::min(num_active_feats, 65535));
-      const dim3 grid(static_cast<unsigned int>(row_blocks), feat_grid_y);
-      if (is_constant_hessian) {
-        EraBuildHistKernel<true><<<grid, kEraBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), lf.begin, lf.count,
-            gradients, hessians, d_era_bucket_.RawDataReadOnly(),
-            d_feat_descs_.RawDataReadOnly(), num_active_feats, num_buckets, slot_base,
-            d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
-      } else {
-        EraBuildHistKernel<false><<<grid, kEraBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), lf.begin, lf.count,
-            gradients, hessians, d_era_bucket_.RawDataReadOnly(),
-            d_feat_descs_.RawDataReadOnly(), num_active_feats, num_buckets, slot_base,
-            d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+      if (lf.count > 0 && num_active_feats > 0) {
+        const int row_blocks = std::min(CUDABlockCount(lf.count, kEraBlockSize), 128);
+        const unsigned int feat_grid_y = static_cast<unsigned int>(std::min(num_active_feats, 65535));
+        const dim3 grid(static_cast<unsigned int>(row_blocks), feat_grid_y);
+        if (is_constant_hessian) {
+          EraBuildHistKernel<true><<<grid, kEraBlockSize, 0, stream>>>(
+              d_indices_.RawDataReadOnly(), lf.begin, lf.count,
+              gradients, hessians, d_era_bucket_.RawDataReadOnly(),
+              d_feat_descs_.RawDataReadOnly(), num_active_feats, num_buckets, slot_base,
+              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+        } else {
+          EraBuildHistKernel<false><<<grid, kEraBlockSize, 0, stream>>>(
+              d_indices_.RawDataReadOnly(), lf.begin, lf.count,
+              gradients, hessians, d_era_bucket_.RawDataReadOnly(),
+              d_feat_descs_.RawDataReadOnly(), num_active_feats, num_buckets, slot_base,
+              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+        }
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
       }
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+#ifdef USE_NCCL
+      if (nccl_comm != nullptr) {
+        NCCLAllReduce<double>(d_hist_g_.RawDataReadOnly() + slot_base, d_hist_g_.RawData() + slot_base,
+                              cells_per_slot, ncclFloat64, ncclSum, nccl_comm, stream);
+        NCCLAllReduce<double>(d_hist_h_.RawDataReadOnly() + slot_base, d_hist_h_.RawData() + slot_base,
+                              cells_per_slot, ncclFloat64, ncclSum, nccl_comm, stream);
+        NCCLAllReduce<uint32_t>(d_hist_c_.RawDataReadOnly() + slot_base, d_hist_c_.RawData() + slot_base,
+                                cells_per_slot, ncclUint32, ncclSum, nccl_comm, stream);
+      }
+#endif  // USE_NCCL
     };
 
     auto eval_leaf = [&](int leaf_idx) {
       LeafState& lf = leaves[static_cast<size_t>(leaf_idx)];
       lf.evaluated = true;
       lf.best = EraSplitCandidate{};
-      if (lf.count < 2 * config->min_data_in_leaf) return;
+      if (lf.global_count < 2 * config->min_data_in_leaf) return;
       if (max_depth > 0 && lf.depth >= max_depth) return;
 
       const int slot = use_subtraction ? lf.hist_slot : 0;
@@ -831,7 +894,7 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
         build_hist_slot(leaf_idx, 0);
       }
 
-      // Resolve by-node feature subsample if configured.
+      // Resolve by-node feature subsample if configured (always advance col_sampler identically on every rank!).
       h_eval_slots.clear();
       if (config->feature_fraction_bynode < 1.0) {
         const auto bynode = col_sampler->GetByNode(tree, leaf_idx);
@@ -847,32 +910,35 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
         }
       }
       const int num_eval = static_cast<int>(h_eval_slots.size());
-      if (num_eval <= 0) return;
-
-      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_eval_feat_slots_.RawData(), h_eval_slots.data(),
-                                           static_cast<size_t>(num_eval) * sizeof(int),
-                                           cudaMemcpyHostToDevice, stream));
-      const size_t slot_base = static_cast<size_t>(slot) * cells_per_slot;
-      EraFindBestSplitKernel<<<num_eval, find_block_dim, 0, stream>>>(
-          d_feat_descs_.RawDataReadOnly(), d_eval_feat_slots_.RawDataReadOnly(), num_eval,
-          slot_base, num_buckets,
-          d_hist_g_.RawDataReadOnly(), d_hist_h_.RawDataReadOnly(), d_hist_c_.RawDataReadOnly(),
-          lf.output, lf.constraint_min, lf.constraint_max, has_monotone,
-          static_cast<int>(mode), config->era_split_beta, config->era_split_directional_power,
-          req_min_eras, config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
-          l1, l2, max_delta, ps, config->min_gain_to_split,
-          d_cand_splits_.RawData());
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
-
-      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_cands.data(), d_cand_splits_.RawDataReadOnly(),
-                                           static_cast<size_t>(num_eval) * sizeof(EraSplitCandidate),
-                                           cudaMemcpyDeviceToHost, stream));
-      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
       EraSplitCandidate best;
-      for (int i = 0; i < num_eval; ++i) {
-        if (EraSplitIsBetter(h_cands[static_cast<size_t>(i)], best)) {
-          best = h_cands[static_cast<size_t>(i)];
+      if (num_eval > 0) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_eval_feat_slots_.RawData(), h_eval_slots.data(),
+                                             static_cast<size_t>(num_eval) * sizeof(int),
+                                             cudaMemcpyHostToDevice, stream));
+        const size_t slot_base = static_cast<size_t>(slot) * cells_per_slot;
+        EraFindBestSplitKernel<<<num_eval, find_block_dim, 0, stream>>>(
+            d_feat_descs_.RawDataReadOnly(), d_eval_feat_slots_.RawDataReadOnly(), num_eval,
+            slot_base, num_buckets,
+            d_hist_g_.RawDataReadOnly(), d_hist_h_.RawDataReadOnly(), d_hist_c_.RawDataReadOnly(),
+            lf.output, lf.constraint_min, lf.constraint_max, has_monotone,
+            static_cast<int>(mode), config->era_split_beta, config->era_split_directional_power,
+            req_min_eras, config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+            l1, l2, max_delta, ps, config->min_gain_to_split,
+            d_cand_splits_.RawData());
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_cands.data(), d_cand_splits_.RawDataReadOnly(),
+                                             static_cast<size_t>(num_eval) * sizeof(EraSplitCandidate),
+                                             cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        for (int i = 0; i < num_eval; ++i) {
+          if (EraSplitIsBetter(h_cands[static_cast<size_t>(i)], best)) {
+            best = h_cands[static_cast<size_t>(i)];
+          }
         }
+      }
+      if (use_fp) {
+        fp_merge_state->MergeEraSplit(fp_rank, leaf_idx, &best);
       }
       lf.best = best;
     };
@@ -899,35 +965,55 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
       }
 
       const LeafState cur = leaves[static_cast<size_t>(best_leaf)];
-      const int feat_slot = inner_to_slot[static_cast<size_t>(best_cand.inner_feature)];
-      CHECK_GE(feat_slot, 0);
-      const EraFeatureDesc& win_desc = h_descs[static_cast<size_t>(feat_slot)];
+      CHECK_GE(best_cand.inner_feature, 0);
+      CHECK_LT(best_cand.inner_feature, num_features);
+      CHECK_NE(has_desc[static_cast<size_t>(best_cand.inner_feature)], 0u);
+      const EraFeatureDesc& win_desc = all_descs[static_cast<size_t>(best_cand.inner_feature)];
 
-      // Partition cur leaf rows on GPU.
-      const int n_blocks = CUDABlockCount(cur.count, kEraBlockSize);
-      EraPartitionCountKernel<<<n_blocks, kEraBlockSize, 0, stream>>>(
-          d_indices_.RawDataReadOnly(), cur.begin, cur.count,
-          win_desc, best_cand.threshold_bin, best_cand.default_left,
-          d_block_left_counts_.RawData());
-      EraPrefixSumBlocksKernel<<<1, 1, 0, stream>>>(
-          d_block_left_counts_.RawDataReadOnly(), n_blocks,
-          d_block_left_offsets_.RawData(), d_total_left_.RawData());
-      EraPartitionScatterKernel<<<n_blocks, kEraBlockSize, 0, stream>>>(
-          d_indices_.RawDataReadOnly(), cur.begin, cur.count,
-          win_desc, best_cand.threshold_bin, best_cand.default_left,
-          d_block_left_offsets_.RawDataReadOnly(), d_total_left_.RawDataReadOnly(),
-          d_indices_tmp_.RawData());
-      EraCopySliceKernel<<<n_blocks, kEraBlockSize, 0, stream>>>(
-          d_indices_tmp_.RawDataReadOnly(), d_indices_.RawData() + cur.begin, cur.count);
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      // Partition cur leaf rows on GPU (skip kernels if this rank has 0 local rows in cur).
+      data_size_t lc = 0;
+      if (cur.count > 0) {
+        const int n_blocks = CUDABlockCount(cur.count, kEraBlockSize);
+        EraPartitionCountKernel<<<n_blocks, kEraBlockSize, 0, stream>>>(
+            d_indices_.RawDataReadOnly(), cur.begin, cur.count,
+            win_desc, best_cand.threshold_bin, best_cand.default_left,
+            d_block_left_counts_.RawData());
+        EraPrefixSumBlocksKernel<<<1, 1, 0, stream>>>(
+            d_block_left_counts_.RawDataReadOnly(), n_blocks,
+            d_block_left_offsets_.RawData(), d_total_left_.RawData());
+        EraPartitionScatterKernel<<<n_blocks, kEraBlockSize, 0, stream>>>(
+            d_indices_.RawDataReadOnly(), cur.begin, cur.count,
+            win_desc, best_cand.threshold_bin, best_cand.default_left,
+            d_block_left_offsets_.RawDataReadOnly(), d_total_left_.RawDataReadOnly(),
+            d_indices_tmp_.RawData());
+        EraCopySliceKernel<<<n_blocks, kEraBlockSize, 0, stream>>>(
+            d_indices_tmp_.RawDataReadOnly(), d_indices_.RawData() + cur.begin, cur.count);
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
-      uint32_t h_left_cnt = 0;
-      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&h_left_cnt, d_total_left_.RawDataReadOnly(),
-                                           sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
-      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
-      const data_size_t lc = static_cast<data_size_t>(h_left_cnt);
+        uint32_t h_left_cnt = 0;
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&h_left_cnt, d_total_left_.RawDataReadOnly(),
+                                             sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        lc = static_cast<data_size_t>(h_left_cnt);
+      }
       const data_size_t rc = cur.count - lc;
-      if (lc <= 0 || rc <= 0) {
+      data_size_t global_lc = lc;
+      data_size_t global_rc = rc;
+#ifdef USE_NCCL
+      if (nccl_comm != nullptr) {
+        int32_t h_lr[2] = {static_cast<int32_t>(lc), static_cast<int32_t>(rc)};
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_reduce_counts_.RawData(), h_lr, 2 * sizeof(int32_t),
+                                             cudaMemcpyHostToDevice, stream));
+        NCCLAllReduce<int32_t>(d_reduce_counts_.RawDataReadOnly(), d_reduce_counts_.RawData(), 2,
+                               ncclInt32, ncclSum, nccl_comm, stream);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_lr, d_reduce_counts_.RawDataReadOnly(), 2 * sizeof(int32_t),
+                                             cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        global_lc = static_cast<data_size_t>(h_lr[0]);
+        global_rc = static_cast<data_size_t>(h_lr[1]);
+      }
+#endif  // USE_NCCL
+      if (global_lc <= 0 || global_rc <= 0) {
         leaves[static_cast<size_t>(best_leaf)].best.valid = 0;
         continue;
       }
@@ -943,8 +1029,8 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
       s.default_left = best_cand.default_left;
       s.left_sum_hessians = best_cand.left_h;
       s.right_sum_hessians = best_cand.right_h;
-      s.left_count = lc;
-      s.right_count = rc;
+      s.left_count = global_lc;
+      s.right_count = global_rc;
       s.left_value = best_cand.left_out;
       s.right_value = best_cand.right_out;
       host_splits.push_back(std::move(s));
@@ -953,9 +1039,10 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
       const int parent_slot = cur.hist_slot;
       int left_slot = 0;
       int right_slot = 0;
+      const bool left_is_smaller = (global_lc <= global_rc);
       if (use_subtraction) {
         const int new_slot = next_hist_slot++;
-        if (lc <= rc) {
+        if (left_is_smaller) {
           left_slot = new_slot;
           right_slot = parent_slot;
         } else {
@@ -979,33 +1066,36 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
       }
 
       leaves[static_cast<size_t>(best_leaf)] = LeafState{
-          cur.begin, lc, cur.depth + 1, left_slot,
+          cur.begin, lc, global_lc, cur.depth + 1, left_slot,
           best_cand.left_g, best_cand.left_h, best_cand.left_out,
           left_cmin, left_cmax, false, EraSplitCandidate{}};
       leaves.push_back(LeafState{
-          cur.begin + lc, rc, cur.depth + 1, right_slot,
+          cur.begin + lc, rc, global_rc, cur.depth + 1, right_slot,
           best_cand.right_g, best_cand.right_h, best_cand.right_out,
           right_cmin, right_cmax, false, EraSplitCandidate{}});
 
       if (static_cast<int>(leaves.size()) < max_leaves) {
         if (use_subtraction) {
-          const int smaller_leaf = (lc <= rc) ? best_leaf : right_leaf;
-          const int smaller_slot = (lc <= rc) ? left_slot : right_slot;
+          const int smaller_leaf = left_is_smaller ? best_leaf : right_leaf;
+          const int smaller_slot = left_is_smaller ? left_slot : right_slot;
           build_hist_slot(smaller_leaf, smaller_slot);
-          const int sub_blocks = static_cast<int>(
-              std::min<size_t>((cells_per_slot + kEraBlockSize - 1) / kEraBlockSize, 65535));
-          EraSubtractHistKernel<<<sub_blocks, kEraBlockSize, 0, stream>>>(
-              static_cast<size_t>(parent_slot) * cells_per_slot,
-              static_cast<size_t>(smaller_slot) * cells_per_slot,
-              cells_per_slot,
-              d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
-          CUDASUCCESS_OR_FATAL(cudaGetLastError());
+          if (cells_per_slot > 0) {
+            const int sub_blocks = static_cast<int>(
+                std::min<size_t>((cells_per_slot + kEraBlockSize - 1) / kEraBlockSize, 65535));
+            EraSubtractHistKernel<<<sub_blocks, kEraBlockSize, 0, stream>>>(
+                static_cast<size_t>(parent_slot) * cells_per_slot,
+                static_cast<size_t>(smaller_slot) * cells_per_slot,
+                cells_per_slot,
+                d_hist_g_.RawData(), d_hist_h_.RawData(), d_hist_c_.RawData());
+            CUDASUCCESS_OR_FATAL(cudaGetLastError());
+          }
         }
         eval_leaf(best_leaf);
         eval_leaf(right_leaf);
       }
     }
   }
+  (void)use_nccl;
 
   tree->RebuildFromHostSplits(host_splits, stream);
 

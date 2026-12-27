@@ -74,27 +74,113 @@ class ResourceMonitor:
                 raise ValueError("Select a GPU UUID or set FALCATA_BENCH_GPU_ID to its nvidia-smi ID")
         self.gpu_peak_mb = 0
         self.rss_peak_mb = 0
+        self.host_mem_avail_min_mb = None
+        self.gpu_mem_source = None
+        self._nvidia_smi_mem_na = False
+        self._cudart = None
+        self._cudart_checked = False
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
-    def _gpu_memory_mb(self):
-        if self._gpu_id == "":
-            return 0
+    @staticmethod
+    def _is_unavailable_smi_value(text):
+        upper = text.strip().upper()
+        return upper in ("[N/A]", "N/A", "NOT SUPPORTED", "[NOT SUPPORTED]")
+
+    def _cuda_mem_info_mb(self):
+        """Query single integrated GPU memory via cudaMemGetInfo on the monitor thread."""
+        import ctypes
+
+        # cudaDevAttrIntegrated = 18 in the CUDA runtime ABI.
+        cuda_dev_attr_integrated = 18
+        if not self._cudart_checked:
+            self._cudart_checked = True
+            for libname in (
+                "libcudart.so",
+                "libcudart.so.13",
+                "libcudart.so.12",
+                "libcudart.so.11.0",
+                "libcudart.so.11",
+            ):
+                try:
+                    lib = ctypes.CDLL(libname)
+                    lib.cudaGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+                    lib.cudaGetDeviceCount.restype = ctypes.c_int
+                    lib.cudaDeviceGetAttribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+                    lib.cudaDeviceGetAttribute.restype = ctypes.c_int
+                    lib.cudaSetDevice.argtypes = [ctypes.c_int]
+                    lib.cudaSetDevice.restype = ctypes.c_int
+                    lib.cudaMemGetInfo.argtypes = [ctypes.POINTER(ctypes.c_size_t), ctypes.POINTER(ctypes.c_size_t)]
+                    lib.cudaMemGetInfo.restype = ctypes.c_int
+                except (OSError, AttributeError):
+                    continue
+                count = ctypes.c_int(0)
+                if lib.cudaGetDeviceCount(ctypes.byref(count)) != 0 or count.value != 1:
+                    continue
+                integrated = ctypes.c_int(0)
+                if (
+                    lib.cudaDeviceGetAttribute(ctypes.byref(integrated), cuda_dev_attr_integrated, 0) != 0
+                    or integrated.value != 1
+                ):
+                    continue
+                if lib.cudaSetDevice(0) != 0:
+                    continue
+                self._cudart = lib
+                break
+        if self._cudart is None:
+            return None
+        free_b = ctypes.c_size_t(0)
+        total_b = ctypes.c_size_t(0)
+        if (
+            self._cudart.cudaMemGetInfo(ctypes.byref(free_b), ctypes.byref(total_b)) != 0
+            or total_b.value == 0
+            or free_b.value > total_b.value
+        ):
+            return None
+        return int((total_b.value - free_b.value) // (1024 * 1024))
+
+    def _host_mem_avail_mb(self):
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("MemAvailable:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            val_kb = int(parts[1])
+                            return val_kb // 1024 if val_kb >= 0 else None
+        except (OSError, ValueError):
+            return None
+        return None
+
+    def _poll_cuda_fallback_mb(self, allow_cuda_fallback):
+        if not allow_cuda_fallback:
+            return None, None
+        mem = self._cuda_mem_info_mb()
+        if mem is None:
+            return None, None
+        return mem, "cudaMemGetInfo"
+
+    def _resolve_gpu_uuid(self):
+        result = subprocess.run(
+            ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode != 0:
+            return False
+        matches = [row.strip() for row in result.stdout.splitlines() if row.strip().startswith(self._gpu_id)]
+        if len(matches) != 1:
+            raise ValueError("GPU UUID must match exactly one device")
+        self._gpu_id = matches[0]
+        self._gpu_uuid_resolved = True
+        return True
+
+    def _query_nvidia_smi_memory_rows(self):
         if self._gpu_id and self._gpu_id.startswith("GPU-") and not self._gpu_uuid_resolved:
-            result = subprocess.run(
-                ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader"],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-            if result.returncode != 0:
+            if not self._resolve_gpu_uuid():
                 return None
-            matches = [row.strip() for row in result.stdout.splitlines() if row.strip().startswith(self._gpu_id)]
-            if len(matches) != 1:
-                raise ValueError("GPU UUID must match exactly one device")
-            self._gpu_id = matches[0]
-            self._gpu_uuid_resolved = True
         command = ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]
         if self._gpu_id is not None:
             command.append(f"--id={self._gpu_id}")
@@ -104,10 +190,29 @@ class ResourceMonitor:
         rows = result.stdout.strip().splitlines()
         if len(rows) > 1:
             raise ValueError("Multiple GPUs: select a GPU UUID or set FALCATA_BENCH_GPU_ID")
+        return rows
+
+    def _gpu_memory_sample(self, allow_cuda_fallback=False):
+        if self._gpu_id == "":
+            return 0, None
+        if self._nvidia_smi_mem_na:
+            return self._poll_cuda_fallback_mb(allow_cuda_fallback)
+        rows = self._query_nvidia_smi_memory_rows()
+        if not rows:
+            return None, None
         try:
-            return int(rows[0]) if rows else None
+            return int(rows[0]), "nvidia-smi"
         except ValueError:
-            return None  # Optional memory telemetry can be unavailable (e.g. [N/A]).
+            # Latch fallback only on explicit unavailable/unsupported telemetry (e.g. Jetson/Tegra [N/A]),
+            # never on transient nvidia-smi errors.
+            if self._is_unavailable_smi_value(rows[0]):
+                self._nvidia_smi_mem_na = True
+                return self._poll_cuda_fallback_mb(allow_cuda_fallback)
+            return None, None
+
+    def _gpu_memory_mb(self, allow_cuda_fallback=False):
+        memory, _ = self._gpu_memory_sample(allow_cuda_fallback=allow_cuda_fallback)
+        return memory
 
     def _run(self):
         import psutil
@@ -115,9 +220,19 @@ class ResourceMonitor:
         proc = psutil.Process()
         while not self._stop.is_set():
             try:
-                memory = self._gpu_memory_mb()
-                if memory is not None:
+                memory, source = self._gpu_memory_sample(allow_cuda_fallback=True)
+                if memory is not None and (memory > self.gpu_peak_mb or self.gpu_mem_source is None):
                     self.gpu_peak_mb = max(self.gpu_peak_mb, memory)
+                    if source is not None:
+                        self.gpu_mem_source = source
+            except Exception:
+                pass
+            try:
+                avail = self._host_mem_avail_mb()
+                if avail is not None:
+                    self.host_mem_avail_min_mb = (
+                        avail if self.host_mem_avail_min_mb is None else min(self.host_mem_avail_min_mb, avail)
+                    )
             except Exception:
                 pass
             try:
@@ -135,11 +250,13 @@ class ResourceMonitor:
     def __enter__(self):
         # Validate ambiguous multi-GPU selection before any timed work starts.
         try:
-            memory = self._gpu_memory_mb()
+            memory, source = self._gpu_memory_sample(allow_cuda_fallback=False)
         except (FileNotFoundError, subprocess.SubprocessError):
-            memory = None
+            memory, source = None, None
         if memory is not None:
             self.gpu_peak_mb = max(self.gpu_peak_mb, memory)
+            if source is not None:
+                self.gpu_mem_source = source
         self._thread.start()
         return self
 
@@ -783,6 +900,12 @@ def run_cell(args, task, reg_name, kind, data, shared):
             rec["physical_trees_per_s"] = r["num_trees"] / r["train_s"]
         rec["gpu_mem_peak_mb"] = mon.gpu_peak_mb
         rec["rss_peak_mb"] = mon.rss_peak_mb
+        gpu_mem_source = getattr(mon, "gpu_mem_source", None)
+        if gpu_mem_source is not None:
+            rec["gpu_mem_source"] = gpu_mem_source
+        host_mem_avail_min_mb = getattr(mon, "host_mem_avail_min_mb", None)
+        if host_mem_avail_min_mb is not None:
+            rec["host_mem_avail_min_mb"] = host_mem_avail_min_mb
         t0 = time.perf_counter()
         rec["metrics"] = quality_metrics(task, np.asarray(preds), y_te, extra)
         rec["eval_s"] = time.perf_counter() - t0

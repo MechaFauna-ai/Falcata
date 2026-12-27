@@ -261,3 +261,402 @@ TEST(EnsembleSelector, RadixSortRankingExactParityWithTiesAndNegZero) {
     EXPECT_NEAR(w_serial[j], w_par[j], 1e-12);
   }
 }
+
+TEST(EnsembleSelector, RankNormalizeColsTiesConstantNaNsNegZeroSingleRowAndLargeN) {
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+
+  // Basic ties + constant column + negative zero + infinities + NaNs.
+  // 5 rows x 4 cols (row-major):
+  // col0: [2.0, 1.0, 2.0, 3.0, 2.0] -> sorted [1, 2, 2, 2, 3] -> ranks [0.5, 0.0, 0.5, 1.0, 0.5]
+  // col1: [7.0, 7.0, 7.0, 7.0, 7.0] -> constant -> all 0.5
+  // col2: [-0.0, +0.0, -inf, +inf, -0.0] -> [-inf, 0, 0, 0, +inf] -> [0.5, 0.5, 0.0, 1.0, 0.5]
+  // col3: [2.0, NaN, 1.0, NaN, 2.0] -> [1.0(r2), 2.0(r0,r4), NaN(r1), NaN(r3)] -> [0.375, 0.75, 0.0, 1.0, 0.375]
+  const double X[20] = {
+      2.0,  7.0, -0.0, 2.0,
+      1.0,  7.0,  0.0, qnan,
+      2.0,  7.0, -inf, 1.0,
+      3.0,  7.0,  inf, qnan,
+      2.0,  7.0, -0.0, 2.0,
+  };
+  double out[20] = {};
+  ASSERT_EQ(FLC_RankNormalizeCols(X, 5, 4, 2, out), 0);
+  const double expected[20] = {
+      0.5, 0.5, 0.5, 0.375,
+      0.0, 0.5, 0.5, 0.75,
+      0.5, 0.5, 0.0, 0.0,
+      1.0, 0.5, 1.0, 1.0,
+      0.5, 0.5, 0.5, 0.375,
+  };
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_NEAR(out[i], expected[i], 1e-15) << "index " << i;
+  }
+
+  // In-place execution (X == out) matches out-of-place bit-for-bit.
+  std::vector<double> inplace(X, X + 20);
+  ASSERT_EQ(FLC_RankNormalizeCols(inplace.data(), 5, 4, 2, inplace.data()), 0);
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_DOUBLE_EQ(inplace[static_cast<size_t>(i)], out[i]);
+  }
+
+  // All-NaN column preserves row order [0.0, 0.5, 1.0].
+  const double all_nan[3] = {qnan, qnan, qnan};
+  double out_nan[3] = {};
+  ASSERT_EQ(FLC_RankNormalizeCols(all_nan, 3, 1, 1, out_nan), 0);
+  EXPECT_DOUBLE_EQ(out_nan[0], 0.0);
+  EXPECT_DOUBLE_EQ(out_nan[1], 0.5);
+  EXPECT_DOUBLE_EQ(out_nan[2], 1.0);
+
+  // Single row -> 0.0 across all columns (even for constant/NaN inputs).
+  const double single_row[3] = {42.0, -0.0, qnan};
+  double out_single[3] = {-1.0, -1.0, -1.0};
+  ASSERT_EQ(FLC_RankNormalizeCols(single_row, 1, 3, 2, out_single), 0);
+  for (int j = 0; j < 3; ++j) {
+    EXPECT_DOUBLE_EQ(out_single[j], 0.0);
+  }
+
+  // Empty matrix is a clean no-op even with null pointers.
+  ASSERT_EQ(FLC_RankNormalizeCols(nullptr, 0, 3, 1, nullptr), 0);
+  ASSERT_EQ(FLC_RankNormalizeCols(nullptr, 5, 0, 1, nullptr), 0);
+
+  // Invalid dimensions / null pointers must fail.
+  EXPECT_NE(FLC_RankNormalizeCols(X, -1, 2, 1, out), 0);
+  EXPECT_NE(FLC_RankNormalizeCols(X, 2, -1, 1, out), 0);
+  EXPECT_NE(FLC_RankNormalizeCols(nullptr, 2, 2, 1, out), 0);
+  EXPECT_NE(FLC_RankNormalizeCols(X, 2, 2, 1, nullptr), 0);
+
+  // Large N = 4096 exercises the 11-bit LSD radix sort path with ties, -0.0, subnormals, NaNs, and constant col.
+  constexpr int64_t kN = 4096;
+  constexpr int kC = 4;
+  std::vector<double> X_big(static_cast<size_t>(kN) * kC);
+  std::mt19937_64 rng(1136001ULL);
+  std::normal_distribution<double> norm_dist(0.0, 3.0);
+  for (int64_t i = 0; i < kN; ++i) {
+    const size_t base = static_cast<size_t>(i) * kC;
+    if (i < 100) {
+      X_big[base + 0] = -0.0;
+    } else if (i < 200) {
+      X_big[base + 0] = +0.0;
+    } else if (i < 300) {
+      X_big[base + 0] = (i % 2 == 0) ? -1e-310 : 1e-310;
+    } else {
+      X_big[base + 0] = std::round(norm_dist(rng) * 10.0) / 10.0;
+    }
+    X_big[base + 1] = 3.14159;  // constant
+    X_big[base + 2] = (i % 97 == 0) ? qnan : std::round(norm_dist(rng) * 4.0) / 4.0;
+    X_big[base + 3] = static_cast<double>(kN - 1 - i);  // strictly descending
+  }
+  std::vector<double> out_1t(static_cast<size_t>(kN) * kC);
+  std::vector<double> out_4t(static_cast<size_t>(kN) * kC);
+  ASSERT_EQ(FLC_RankNormalizeCols(X_big.data(), kN, kC, 1, out_1t.data()), 0);
+  ASSERT_EQ(FLC_RankNormalizeCols(X_big.data(), kN, kC, 4, out_4t.data()), 0);
+  for (size_t idx = 0; idx < out_1t.size(); ++idx) {
+    EXPECT_DOUBLE_EQ(out_1t[idx], out_4t[idx]);
+  }
+  // Verify col1 constant == 0.5 and col3 strictly reversed [0, 1].
+  for (int64_t i = 0; i < kN; ++i) {
+    EXPECT_DOUBLE_EQ(out_1t[static_cast<size_t>(i) * kC + 1], 0.5);
+    EXPECT_NEAR(out_1t[static_cast<size_t>(i) * kC + 3],
+                static_cast<double>(kN - 1 - i) / static_cast<double>(kN - 1), 1e-15);
+  }
+  // Verify col0 and col2 against reference std::stable_sort tie-averaging.
+  for (int col : {0, 2}) {
+    std::vector<int64_t> ord(static_cast<size_t>(kN));
+    std::iota(ord.begin(), ord.end(), int64_t{0});
+    std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) {
+      const double va = X_big[static_cast<size_t>(a) * kC + static_cast<size_t>(col)];
+      const double vb = X_big[static_cast<size_t>(b) * kC + static_cast<size_t>(col)];
+      const bool na = std::isnan(va), nb = std::isnan(vb);
+      if (na != nb) return !na;
+      if (na) return false;
+      return va < vb;
+    });
+    std::vector<double> ref(static_cast<size_t>(kN));
+    int64_t pos = 0;
+    while (pos < kN) {
+      const double v0 = X_big[static_cast<size_t>(ord[static_cast<size_t>(pos)]) * kC + static_cast<size_t>(col)];
+      int64_t end = pos + 1;
+      if (!std::isnan(v0)) {
+        while (end < kN &&
+               X_big[static_cast<size_t>(ord[static_cast<size_t>(end)]) * kC + static_cast<size_t>(col)] == v0) {
+          ++end;
+        }
+      }
+      const double avg = 0.5 * static_cast<double>(pos + end - 1) / static_cast<double>(kN - 1);
+      for (int64_t p = pos; p < end; ++p) {
+        ref[static_cast<size_t>(ord[static_cast<size_t>(p)])] = avg;
+      }
+      pos = end;
+    }
+    for (int64_t i = 0; i < kN; ++i) {
+      EXPECT_DOUBLE_EQ(out_1t[static_cast<size_t>(i) * kC + static_cast<size_t>(col)],
+                       ref[static_cast<size_t>(i)]);
+    }
+  }
+}
+
+TEST(EnsembleSelector, EvalOOFLossAllMetricsWeightsAndEdgeCases) {
+  double loss = 0.0;
+
+  // 1. Regression RMSE (unweighted and weighted with zero-weight row).
+  const double pred_r[4] = {1.0, 2.0, 5.0, 100.0};
+  const double y_r[4] = {1.0, 4.0, 2.0, 0.0};
+  const double sw_r[4] = {1.0, 2.0, 1.0, 0.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(pred_r, y_r, nullptr, 4, 1, 0, 0, 0, &loss), 0);
+  EXPECT_NEAR(loss, std::sqrt((0.0 + 4.0 + 9.0 + 10000.0) / 4.0), 1e-12);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(pred_r, y_r, sw_r, 4, 1, 0, 0, 0, &loss), 0);
+  EXPECT_NEAR(loss, std::sqrt((0.0 + 8.0 + 9.0) / 4.0), 1e-12);
+
+  // 2. Binary raw-logit logloss including extreme +/-1000 logits (no overflow/NaN).
+  const double z_ext[4] = {1000.0, -1000.0, 1000.0, -1000.0};
+  const double y_b[4] = {1.0, 0.0, 0.0, 1.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(z_ext, y_b, nullptr, 4, 1, 1, 0, 1, &loss), 0);
+  EXPECT_NEAR(loss, 500.0, 1e-12);
+
+  // 3. Binary probability logloss with clipping outside [1e-15, 1 - 1e-15].
+  const double p_clip[4] = {1.5, -0.2, 0.75, 0.25};
+  const double sw_b[4] = {1.0, 2.0, 3.0, 4.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_clip, y_b, sw_b, 4, 1, 1, 1, 1, &loss), 0);
+  const double exp_p_ll = (1.0 * (-std::log(1.0 - 1e-15)) + 2.0 * (-std::log(1.0 - 1e-15)) +
+                           3.0 * (-std::log(0.25)) + 4.0 * (-std::log(0.25))) /
+                          10.0;
+  EXPECT_NEAR(loss, exp_p_ll, 1e-12);
+
+  // 4. Binary ROC-AUC & PR-AUC (ties, unweighted & weighted, degenerate single-class).
+  const double sc_b[4] = {0.9, 0.5, 0.5, 0.1};
+  const double y_rank[4] = {1.0, 1.0, 0.0, 0.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_rank, nullptr, 4, 1, 1, 0, 2, &loss), 0);
+  // Ties at 0.5 -> AUC = (1*1 + 1*0.5 + 1*0 + 0) / 4 = 0.875 -> 1 - AUC = 0.125.
+  EXPECT_NEAR(loss, 0.125, 1e-13);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_rank, nullptr, 4, 1, 1, 1, 2, &loss), 0);
+  EXPECT_NEAR(loss, 0.125, 1e-13);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_rank, nullptr, 4, 1, 1, 0, 3, &loss), 0);
+  // AP: group0 (tp=1, fp=0): 0.5 * 1.0; group1 (tp=2, fp=1): 0.5 * (2/3) => AP = 5/6 -> 1 - AP = 1/6.
+  EXPECT_NEAR(loss, 1.0 / 6.0, 1e-13);
+
+  // Weighted ROC-AUC & PR-AUC with known hand-calculated values.
+  // weights = [2, 3, 1, 4], total_pos = 5, total_neg = 5:
+  //   group 0.9: gp=2, gn=0 -> tp=2, fp=0, auc_num=0, ap += (2/5)*(2/2) = 0.4
+  //   group 0.5: gp=3, gn=1 -> auc_num += 1*(2 + 1.5)=3.5; tp=5, fp=1; ap += (3/5)*(5/6) = 0.5
+  //   group 0.1: gp=0, gn=4 -> auc_num += 4*(5 + 0)=20.0; tp=5, fp=5
+  // => AUC = 23.5 / 25 = 0.94 -> 1 - AUC = 0.06; AP = 0.9 -> 1 - AP = 0.1.
+  const double sw_rank[4] = {2.0, 3.0, 1.0, 4.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_rank, sw_rank, 4, 1, 1, 0, 2, &loss), 0);
+  EXPECT_NEAR(loss, 0.06, 1e-13);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_rank, sw_rank, 4, 1, 1, 0, 3, &loss), 0);
+  EXPECT_NEAR(loss, 0.10, 1e-13);
+
+  // Degenerate all-negative binary labels: ROC-AUC loss = 0.5, PR-AUC loss = 1.0.
+  const double y_all0[4] = {0.0, 0.0, 0.0, 0.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_all0, nullptr, 4, 1, 1, 0, 2, &loss), 0);
+  EXPECT_DOUBLE_EQ(loss, 0.5);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(sc_b, y_all0, nullptr, 4, 1, 1, 0, 3, &loss), 0);
+  EXPECT_DOUBLE_EQ(loss, 1.0);
+
+  // 5. Multiclass raw-logit logloss (including extreme logits and sample_weight).
+  const double mc_logits[9] = {
+      1000.0, -1000.0, -1000.0,  // y=0 -> loss ~ 0
+      0.0, 0.0, 0.0,             // y=1 -> loss = log(3)
+      -1000.0, 1000.0, -1000.0,  // y=2 -> loss = 2000
+  };
+  const double y_mc[3] = {0.0, 1.0, 2.0};
+  const double sw_mc[3] = {2.0, 3.0, 0.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(mc_logits, y_mc, nullptr, 3, 3, 2, 0, 4, &loss), 0);
+  EXPECT_NEAR(loss, (0.0 + std::log(3.0) + 2000.0) / 3.0, 1e-12);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(mc_logits, y_mc, sw_mc, 3, 3, 2, 0, 4, &loss), 0);
+  EXPECT_NEAR(loss, (3.0 * std::log(3.0)) / 5.0, 1e-12);
+
+  // 6. Non-finite preds yield +inf cleanly across ALL metrics (including is_prob=1 with NaN).
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double p_nan[4] = {0.5, qnan, 0.2, 0.8};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan, y_r, nullptr, 4, 1, 0, 0, 0, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan, y_b, nullptr, 4, 1, 1, 0, 1, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan, y_b, nullptr, 4, 1, 1, 1, 1, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan, y_b, nullptr, 4, 1, 1, 0, 2, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan, y_b, nullptr, 4, 1, 1, 0, 3, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  double mc_nan[9];
+  std::copy(mc_logits, mc_logits + 9, mc_nan);
+  mc_nan[4] = qnan;
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(mc_nan, y_mc, nullptr, 3, 3, 2, 0, 4, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+
+  // Non-finite pred on a zero-weight row also yields +inf consistently across all 5 metrics.
+  const double p_nan_zw[4] = {0.5, 0.3, 0.2, qnan};
+  const double sw_zw[4] = {1.0, 1.0, 1.0, 0.0};
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan_zw, y_r, sw_zw, 4, 1, 0, 0, 0, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan_zw, y_b, sw_zw, 4, 1, 1, 0, 1, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan_zw, y_b, sw_zw, 4, 1, 1, 1, 1, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan_zw, y_b, sw_zw, 4, 1, 1, 0, 2, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(p_nan_zw, y_b, sw_zw, 4, 1, 1, 0, 3, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+  double mc_nan_zw[9];
+  std::copy(mc_logits, mc_logits + 9, mc_nan_zw);
+  mc_nan_zw[8] = qnan;  // row 2 has sample_weight = 0.0
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(mc_nan_zw, y_mc, sw_mc, 3, 3, 2, 0, 4, &loss), 0);
+  EXPECT_TRUE(std::isinf(loss) && loss > 0.0);
+
+  // 7. Invalid arguments must fail with non-zero status.
+  const double sw_zero[4] = {0.0, 0.0, 0.0, 0.0};
+  const double sw_neg[4] = {1.0, -0.5, 1.0, 1.0};
+  const double y_bad_mc[3] = {0.0, 3.0, 1.0};
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, nullptr, 0, 1, 0, 0, 0, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, nullptr, 4, 1, 3, 0, 0, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, nullptr, 4, 1, 0, 1, 0, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, nullptr, 4, 1, 0, 0, 1, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(sc_b, y_b, nullptr, 4, 1, 1, 0, 0, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(mc_logits, y_mc, nullptr, 3, 1, 2, 0, 4, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(mc_logits, y_mc, nullptr, 3, 3, 2, 1, 4, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(mc_logits, y_bad_mc, nullptr, 3, 3, 2, 0, 4, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, sw_zero, 4, 1, 0, 0, 0, &loss), 0);
+  EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, sw_neg, 4, 1, 0, 0, 0, &loss), 0);
+}
+
+TEST(EnsembleSelector, SelectAndMergeRankMeanMethod16AndInterleaveByArchetype) {
+  // 1. Test method_kind = 16 (rank_mean) in FLC_EnsembleSelectAndMerge.
+  constexpr int64_t kN = 120;
+  constexpr int kM = 3;
+  std::vector<double> X(static_cast<size_t>(kN) * kM);
+  std::vector<double> y(static_cast<size_t>(kN));
+  std::vector<double> sw(static_cast<size_t>(kN));
+  std::mt19937_64 rng(1136002ULL);
+  std::normal_distribution<double> norm_dist(0.0, 1.0);
+  for (int64_t i = 0; i < kN; ++i) {
+    const double s = norm_dist(rng);
+    y[static_cast<size_t>(i)] = (s > 0.0) ? 1.0 : 0.0;
+    sw[static_cast<size_t>(i)] = (i % 5 == 0) ? 0.0 : (1.0 + static_cast<double>(i % 4));
+    // Deliberately different scales & tie buckets across columns.
+    X[static_cast<size_t>(i) * kM + 0] = std::round((s + 0.3 * norm_dist(rng)) * 5.0) / 5.0;
+    X[static_cast<size_t>(i) * kM + 1] = 100.0 * s - 50.0 + 10.0 * norm_dist(rng);
+    X[static_cast<size_t>(i) * kM + 2] = 0.01 * s + 0.005 * norm_dist(rng);
+  }
+
+  // Reference: RankNormalizeCols -> uniform average -> EvalOOFLoss(ROC-AUC).
+  std::vector<double> X_rank(static_cast<size_t>(kN) * kM);
+  ASSERT_EQ(FLC_RankNormalizeCols(X.data(), kN, kM, 2, X_rank.data()), 0);
+  std::vector<double> comb(static_cast<size_t>(kN), 0.0);
+  for (int64_t i = 0; i < kN; ++i) {
+    for (int j = 0; j < kM; ++j) {
+      comb[static_cast<size_t>(i)] += X_rank[static_cast<size_t>(i) * kM + static_cast<size_t>(j)] / kM;
+    }
+  }
+  double ref_loss = 0.0;
+  ASSERT_EQ(FLC_EnsembleEvalOOFLoss(comb.data(), y.data(), sw.data(), kN, 1, 1, 0, 2, &ref_loss), 0);
+
+  double w[kM] = {};
+  double intercept = 99.0;
+  double best_alpha = 99.0;
+  double oof_loss = 99.0;
+  int pred_space = -1;
+  double thr_stats[4] = {1.0, 1.0, 1.0, 1.0};
+  BoosterHandle merged = reinterpret_cast<BoosterHandle>(0x1);
+  ASSERT_EQ(
+      FLC_EnsembleSelectAndMerge(
+          X.data(), y.data(), sw.data(), nullptr, kN, kM, /*is_binary=*/1, /*sigmoid=*/2.0,
+          /*method_kind=*/16, nullptr, 0, 5, 50, 1, /*threshold_metric=*/0, 1.0,
+          nullptr, nullptr, nullptr, 0, 2, w, &intercept, &best_alpha, &oof_loss,
+          &pred_space, thr_stats, &merged),
+      0);
+  for (int j = 0; j < kM; ++j) {
+    EXPECT_DOUBLE_EQ(w[j], 1.0 / static_cast<double>(kM));
+  }
+  EXPECT_DOUBLE_EQ(intercept, 0.0);
+  EXPECT_TRUE(std::isnan(best_alpha));
+  EXPECT_EQ(pred_space, 2);
+  EXPECT_EQ(merged, nullptr);
+  EXPECT_NEAR(oof_loss, ref_loss, 1e-14);
+  for (int t = 0; t < 4; ++t) {
+    EXPECT_TRUE(std::isnan(thr_stats[t]));
+  }
+
+  // Exact tie preservation across column permutations:
+  // [x, 0, 0, 0, -x] and [0, 0, 0, x, -x] both have exact doubled-rank sum = 20 for every row,
+  // so every row ties at 0.5 and ROC-AUC loss must be strictly 0.5 (not flipped by 1-ULP rounding).
+  const double X_tie1[25] = {
+      0.0, 0.0, 0.0, 0.0,  0.0,
+      1.0, 0.0, 0.0, 0.0, -1.0,
+      2.0, 0.0, 0.0, 0.0, -2.0,
+      3.0, 0.0, 0.0, 0.0, -3.0,
+      4.0, 0.0, 0.0, 0.0, -4.0,
+  };
+  const double X_tie2[25] = {
+      0.0, 0.0, 0.0, 0.0,  0.0,
+      0.0, 0.0, 0.0, 1.0, -1.0,
+      0.0, 0.0, 0.0, 2.0, -2.0,
+      0.0, 0.0, 0.0, 3.0, -3.0,
+      0.0, 0.0, 0.0, 4.0, -4.0,
+  };
+  const double y_tie[5] = {0.0, 0.0, 0.0, 1.0, 0.0};
+  double w5[5] = {};
+  double loss_t1 = -1.0, loss_t2 = -1.0;
+  ASSERT_EQ(
+      FLC_EnsembleSelectAndMerge(
+          X_tie1, y_tie, nullptr, nullptr, 5, 5, 1, 1.0, 16, nullptr, 0, 5, 50, 1, -1, 1.0,
+          nullptr, nullptr, nullptr, 0, 1, w5, &intercept, &best_alpha, &loss_t1, &pred_space, nullptr, nullptr),
+      0);
+  ASSERT_EQ(
+      FLC_EnsembleSelectAndMerge(
+          X_tie2, y_tie, nullptr, nullptr, 5, 5, 1, 1.0, 16, nullptr, 0, 5, 50, 1, -1, 1.0,
+          nullptr, nullptr, nullptr, 0, 1, w5, &intercept, &best_alpha, &loss_t2, &pred_space, nullptr, nullptr),
+      0);
+  EXPECT_DOUBLE_EQ(loss_t1, 0.5);
+  EXPECT_DOUBLE_EQ(loss_t2, 0.5);
+
+  // Large-N (4096) rank_mean exercises both radix sort (>=2048) and parallel row reduction (>=4096).
+  constexpr int64_t kNBig = 4096;
+  std::vector<double> X_big_rm(static_cast<size_t>(kNBig) * 3);
+  std::vector<double> y_big_rm(static_cast<size_t>(kNBig));
+  for (int64_t i = 0; i < kNBig; ++i) {
+    const double s = static_cast<double>(i % 64) - 32.0;
+    y_big_rm[static_cast<size_t>(i)] = (s > 0.0) ? 1.0 : 0.0;
+    X_big_rm[static_cast<size_t>(i) * 3 + 0] = s;
+    X_big_rm[static_cast<size_t>(i) * 3 + 1] = 0.0;
+    X_big_rm[static_cast<size_t>(i) * 3 + 2] = -s;
+  }
+  double w3_1t[3] = {}, w3_4t[3] = {};
+  double loss_1t = -1.0, loss_4t = -1.0;
+  ASSERT_EQ(
+      FLC_EnsembleSelectAndMerge(
+          X_big_rm.data(), y_big_rm.data(), nullptr, nullptr, kNBig, 3, 1, 1.0, 16, nullptr, 0, 5, 50, 1, -1, 1.0,
+          nullptr, nullptr, nullptr, 0, 1, w3_1t, &intercept, &best_alpha, &loss_1t, &pred_space, nullptr, nullptr),
+      0);
+  ASSERT_EQ(
+      FLC_EnsembleSelectAndMerge(
+          X_big_rm.data(), y_big_rm.data(), nullptr, nullptr, kNBig, 3, 1, 1.0, 16, nullptr, 0, 5, 50, 1, -1, 1.0,
+          nullptr, nullptr, nullptr, 0, 4, w3_4t, &intercept, &best_alpha, &loss_4t, &pred_space, nullptr, nullptr),
+      0);
+  EXPECT_DOUBLE_EQ(loss_1t, 0.5);
+  EXPECT_DOUBLE_EQ(loss_4t, 0.5);
+
+  // rank_mean must reject regression (is_binary == 0).
+  EXPECT_NE(
+      FLC_EnsembleSelectAndMerge(
+          X.data(), y.data(), nullptr, nullptr, kN, kM, /*is_binary=*/0, 1.0,
+          /*method_kind=*/16, nullptr, 0, 5, 50, 1, -1, 1.0,
+          nullptr, nullptr, nullptr, 0, 1, w, &intercept, &best_alpha, &oof_loss,
+          &pred_space, nullptr, nullptr),
+      0);
+
+  // 2. Test FLC_EnsembleInterleaveByArchetype.
+  const int32_t archs[7] = {0, 0, 2, 1, 3, 2, 0};
+  const uint8_t deferred[7] = {0, 0, 0, 0, 1, 0, 0};
+  int32_t order[7] = {};
+  ASSERT_EQ(FLC_EnsembleInterleaveByArchetype(archs, deferred, 7, order), 0);
+  // Non-deferred buckets in first-seen order: 0:[0,1,6], 2:[2,5], 1:[3]; deferred: [4]
+  // Round-robin: 0, 2, 3, 1, 5, 6, then deferred 4.
+  const int32_t expected_order[7] = {0, 2, 3, 1, 5, 6, 4};
+  for (int i = 0; i < 7; ++i) {
+    EXPECT_EQ(order[i], expected_order[i]);
+  }
+  // Empty and invalid cases.
+  ASSERT_EQ(FLC_EnsembleInterleaveByArchetype(nullptr, nullptr, 0, nullptr), 0);
+  EXPECT_NE(FLC_EnsembleInterleaveByArchetype(archs, nullptr, -1, order), 0);
+}

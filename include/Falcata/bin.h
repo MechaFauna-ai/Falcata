@@ -337,6 +337,14 @@ class BinIterator {
   virtual uint32_t Get(data_size_t idx) = 0;
   virtual uint32_t RawGet(data_size_t idx) = 0;
   virtual void Reset(data_size_t idx) = 0;
+  /*!
+   * \brief Extract all non-zero (non-default) entries as strictly ascending row indices and raw bin values
+   *        in O(nnz) without materializing a dense num_data-length buffer.
+   */
+  virtual bool ExtractSparseEntries(std::vector<uint32_t>* /*out_rows*/,
+                                    std::vector<uint32_t>* /*out_vals*/) const {
+    return false;
+  }
   virtual ~BinIterator() = default;
 };
 
@@ -614,6 +622,14 @@ class Bin {
   * \return The bin data object
   */
   static Bin* CreateDenseBin(data_size_t num_data, int num_bin, bool zero_init = true);
+
+  /*!
+  * \brief Create a dense bin that packs each value into 1 or 2 bits
+  * \param num_data Total number of data
+  * \param bits Bits per value, 1 or 2
+  * \param zero_init Whether to fill it with zeros
+  */
+  static Bin* CreateSubByteDenseBin(data_size_t num_data, int bits, bool zero_init = true);
 
   /*!
   * \brief Create object for bin data of one feature, used for sparse feature

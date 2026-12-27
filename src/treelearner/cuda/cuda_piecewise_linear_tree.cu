@@ -39,6 +39,10 @@ __device__ __forceinline__ uint32_t PLLoadBin(const PLFeatureDesc& d, const data
   } else if (d.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(col_ptr + (data_idx >> 1));
     bin = static_cast<uint32_t>((packed >> ((data_idx & 1) << 2)) & 0xfu);
+  } else if (d.bit_type == kSparse8ColumnBitType ||
+             d.bit_type == kSparse16ColumnBitType ||
+             d.bit_type == kSparse32ColumnBitType) {
+    bin = ReadCUDASparseColumnBinByType(col_ptr, static_cast<uint8_t>(d.bit_type), data_idx);
   } else if (d.bit_type == 4u) {
     const size_t byte_idx = static_cast<size_t>(data_idx) * static_cast<size_t>(d.col_stride);
     bin = static_cast<uint32_t>((__ldg(col_ptr + byte_idx) >> d.col_shift) & 0xfu);
@@ -818,45 +822,147 @@ __global__ void PLWriteLeafMapRangeKernel(const data_size_t* __restrict__ indice
 
 void CUDAPiecewiseLinearTreeTrainer::EnsureFeatureStats(
     const Dataset* train_data,
-    const std::vector<int>& inner_to_numeric_col) {
+    const std::vector<int>& inner_to_numeric_col,
+    cudaStream_t stream
+#ifdef USE_NCCL
+    , ncclComm_t nccl_comm
+#endif
+    ) {
   const int num_numeric = train_data->num_numeric_features();
   const int n_feats = train_data->num_features();
   const data_size_t n_rows = train_data->num_data();
-  if (cached_ds_ == train_data && cached_version_ == train_data->field_version() &&
-      cached_num_data_ == n_rows && cached_num_features_ == n_feats &&
-      cached_num_numeric_ == num_numeric &&
-      static_cast<int>(host_num_mean_.size()) == num_numeric) {
+#ifdef USE_NCCL
+  const bool nccl_active = (nccl_comm != nullptr);
+#else
+  const bool nccl_active = false;
+#endif
+  const bool local_cache_hit =
+      (cached_ds_ == train_data && cached_version_ == train_data->field_version() &&
+       cached_num_data_ == n_rows && cached_num_features_ == n_feats &&
+       cached_num_numeric_ == num_numeric && cached_nccl_active_ == nccl_active &&
+       static_cast<int>(host_num_mean_.size()) == std::max(1, num_numeric));
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    double refresh_flag = local_cache_hit ? 0.0 : 1.0;
+    if (d_nccl_stats_buf_.Size() < 1) {
+      d_nccl_stats_buf_.ResizeDiscard(1);
+    }
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_nccl_stats_buf_.RawData(), &refresh_flag,
+                                         sizeof(double), cudaMemcpyHostToDevice, stream));
+    NCCLAllReduce<double>(d_nccl_stats_buf_.RawDataReadOnly(), d_nccl_stats_buf_.RawData(),
+                          1, ncclFloat64, ncclMax, nccl_comm, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&refresh_flag, d_nccl_stats_buf_.RawDataReadOnly(),
+                                         sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    if (refresh_flag == 0.0) {
+      return;
+    }
+  }
+  if (nccl_comm == nullptr && local_cache_hit) {
     return;
   }
+#else
+  if (local_cache_hit) {
+    return;
+  }
+#endif
   host_num_mean_.assign(static_cast<size_t>(std::max(1, num_numeric)), 0.0);
   host_num_inv_std_.assign(static_cast<size_t>(std::max(1, num_numeric)), 1.0);
 
   const int n_threads = OMP_NUM_THREADS();
   (void)n_threads;
-  #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
-  for (int f = 0; f < n_feats; ++f) {
-    const int num_col = inner_to_numeric_col[static_cast<size_t>(f)];
-    if (num_col < 0) continue;
-    const float* raw = train_data->raw_index(f);
-    double v_min = std::numeric_limits<double>::infinity();
-    double v_max = -std::numeric_limits<double>::infinity();
-    double v_ref = 0.0;
-    int64_t cnt = 0;
-    for (data_size_t i = 0; i < n_rows; ++i) {
-      const double v = static_cast<double>(raw[i]);
-      if (!std::isfinite(v)) continue;
-      if (cnt == 0) v_ref = v;
-      if (v < v_min) v_min = v;
-      if (v > v_max) v_max = v;
-      ++cnt;
+  bool nccl_stats_done = false;
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr && num_numeric > 0) {
+    nccl_stats_done = true;
+    std::vector<double> h_min(static_cast<size_t>(num_numeric), std::numeric_limits<double>::infinity());
+    std::vector<double> h_max(static_cast<size_t>(num_numeric), -std::numeric_limits<double>::infinity());
+    std::vector<double> h_cnt(static_cast<size_t>(num_numeric), 0.0);
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
+    for (int f = 0; f < n_feats; ++f) {
+      const int num_col = inner_to_numeric_col[static_cast<size_t>(f)];
+      if (num_col < 0) continue;
+      const float* raw = train_data->raw_index(f);
+      double v_min = std::numeric_limits<double>::infinity();
+      double v_max = -std::numeric_limits<double>::infinity();
+      int64_t cnt = 0;
+      for (data_size_t i = 0; i < n_rows; ++i) {
+        const double v = static_cast<double>(raw[i]);
+        if (!std::isfinite(v)) continue;
+        if (v < v_min) v_min = v;
+        if (v > v_max) v_max = v;
+        ++cnt;
+      }
+      h_min[static_cast<size_t>(num_col)] = v_min;
+      h_max[static_cast<size_t>(num_col)] = v_max;
+      h_cnt[static_cast<size_t>(num_col)] = static_cast<double>(cnt);
     }
-    if (cnt >= 2) {
+    const size_t n_num = static_cast<size_t>(num_numeric);
+    if (d_nccl_stats_buf_.Size() < 3 * n_num) {
+      d_nccl_stats_buf_.ResizeDiscard(3 * n_num);
+    }
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_nccl_stats_buf_.RawData(), h_min.data(),
+                                         n_num * sizeof(double), cudaMemcpyHostToDevice, stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_nccl_stats_buf_.RawData() + n_num, h_max.data(),
+                                         n_num * sizeof(double), cudaMemcpyHostToDevice, stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_nccl_stats_buf_.RawData() + 2 * n_num, h_cnt.data(),
+                                         n_num * sizeof(double), cudaMemcpyHostToDevice, stream));
+    NCCLGroupStart();
+    NCCLAllReduce<double>(d_nccl_stats_buf_.RawDataReadOnly(), d_nccl_stats_buf_.RawData(),
+                          n_num, ncclFloat64, ncclMin, nccl_comm, stream);
+    NCCLAllReduce<double>(d_nccl_stats_buf_.RawDataReadOnly() + n_num, d_nccl_stats_buf_.RawData() + n_num,
+                          n_num, ncclFloat64, ncclMax, nccl_comm, stream);
+    NCCLAllReduce<double>(d_nccl_stats_buf_.RawDataReadOnly() + 2 * n_num, d_nccl_stats_buf_.RawData() + 2 * n_num,
+                          n_num, ncclFloat64, ncclSum, nccl_comm, stream);
+    NCCLGroupEnd();
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_min.data(), d_nccl_stats_buf_.RawDataReadOnly(),
+                                         n_num * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_max.data(), d_nccl_stats_buf_.RawDataReadOnly() + n_num,
+                                         n_num * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_cnt.data(), d_nccl_stats_buf_.RawDataReadOnly() + 2 * n_num,
+                                         n_num * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+
+    std::vector<double> h_ref(n_num, 0.0);
+    std::vector<double> h_sum_d(n_num, 0.0);
+    for (size_t c = 0; c < n_num; ++c) {
+      if (h_cnt[c] >= 2.0 && std::isfinite(h_min[c]) && std::isfinite(h_max[c])) {
+        h_ref[c] = 0.5 * h_min[c] + 0.5 * h_max[c];
+      }
+    }
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
+    for (int f = 0; f < n_feats; ++f) {
+      const int num_col = inner_to_numeric_col[static_cast<size_t>(f)];
+      if (num_col < 0 || h_cnt[static_cast<size_t>(num_col)] < 2.0) continue;
+      const float* raw = train_data->raw_index(f);
+      const double v_ref = h_ref[static_cast<size_t>(num_col)];
       double sum_d = 0.0;
       for (data_size_t i = 0; i < n_rows; ++i) {
         const double v = static_cast<double>(raw[i]);
         if (std::isfinite(v)) sum_d += (v - v_ref);
       }
-      const double mean = v_ref + sum_d / static_cast<double>(cnt);
+      h_sum_d[static_cast<size_t>(num_col)] = sum_d;
+    }
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_nccl_stats_buf_.RawData(), h_sum_d.data(),
+                                         n_num * sizeof(double), cudaMemcpyHostToDevice, stream));
+    NCCLAllReduce<double>(d_nccl_stats_buf_.RawDataReadOnly(), d_nccl_stats_buf_.RawData(),
+                          n_num, ncclFloat64, ncclSum, nccl_comm, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_sum_d.data(), d_nccl_stats_buf_.RawDataReadOnly(),
+                                         n_num * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+
+    for (size_t c = 0; c < n_num; ++c) {
+      if (h_cnt[c] >= 2.0) {
+        host_num_mean_[c] = h_ref[c] + h_sum_d[c] / h_cnt[c];
+      }
+    }
+    std::vector<double> h_var(n_num, 0.0);
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
+    for (int f = 0; f < n_feats; ++f) {
+      const int num_col = inner_to_numeric_col[static_cast<size_t>(f)];
+      if (num_col < 0 || h_cnt[static_cast<size_t>(num_col)] < 2.0) continue;
+      const float* raw = train_data->raw_index(f);
+      const double mean = host_num_mean_[static_cast<size_t>(num_col)];
       double var_acc = 0.0;
       for (data_size_t i = 0; i < n_rows; ++i) {
         const double v = static_cast<double>(raw[i]);
@@ -865,11 +971,65 @@ void CUDAPiecewiseLinearTreeTrainer::EnsureFeatureStats(
           var_acc += d * d;
         }
       }
-      const double std_v = std::sqrt(std::max<double>(0.0, var_acc / static_cast<double>(cnt)));
-      const double scale = std::max<double>(1.0, std::max<double>(std::fabs(v_min), std::fabs(v_max)));
-      host_num_mean_[static_cast<size_t>(num_col)] = mean;
-      host_num_inv_std_[static_cast<size_t>(num_col)] =
-          (std_v > 1e-12 * scale && std::isfinite(std_v)) ? (1.0 / std_v) : 1.0;
+      h_var[static_cast<size_t>(num_col)] = var_acc;
+    }
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_nccl_stats_buf_.RawData(), h_var.data(),
+                                         n_num * sizeof(double), cudaMemcpyHostToDevice, stream));
+    NCCLAllReduce<double>(d_nccl_stats_buf_.RawDataReadOnly(), d_nccl_stats_buf_.RawData(),
+                          n_num, ncclFloat64, ncclSum, nccl_comm, stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_var.data(), d_nccl_stats_buf_.RawDataReadOnly(),
+                                         n_num * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    for (size_t c = 0; c < n_num; ++c) {
+      if (h_cnt[c] >= 2.0) {
+        const double std_v = std::sqrt(std::max<double>(0.0, h_var[c] / h_cnt[c]));
+        const double scale = std::max<double>(1.0, std::max<double>(std::fabs(h_min[c]), std::fabs(h_max[c])));
+        host_num_inv_std_[c] =
+            (std_v > 1e-12 * scale && std::isfinite(std_v)) ? (1.0 / std_v) : 1.0;
+      }
+    }
+  }
+#endif  // USE_NCCL
+  if (!nccl_stats_done) {
+    (void)stream;
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(n_threads)
+    for (int f = 0; f < n_feats; ++f) {
+      const int num_col = inner_to_numeric_col[static_cast<size_t>(f)];
+      if (num_col < 0) continue;
+      const float* raw = train_data->raw_index(f);
+      double v_min = std::numeric_limits<double>::infinity();
+      double v_max = -std::numeric_limits<double>::infinity();
+      double v_ref = 0.0;
+      int64_t cnt = 0;
+      for (data_size_t i = 0; i < n_rows; ++i) {
+        const double v = static_cast<double>(raw[i]);
+        if (!std::isfinite(v)) continue;
+        if (cnt == 0) v_ref = v;
+        if (v < v_min) v_min = v;
+        if (v > v_max) v_max = v;
+        ++cnt;
+      }
+      if (cnt >= 2) {
+        double sum_d = 0.0;
+        for (data_size_t i = 0; i < n_rows; ++i) {
+          const double v = static_cast<double>(raw[i]);
+          if (std::isfinite(v)) sum_d += (v - v_ref);
+        }
+        const double mean = v_ref + sum_d / static_cast<double>(cnt);
+        double var_acc = 0.0;
+        for (data_size_t i = 0; i < n_rows; ++i) {
+          const double v = static_cast<double>(raw[i]);
+          if (std::isfinite(v)) {
+            const double d = v - mean;
+            var_acc += d * d;
+          }
+        }
+        const double std_v = std::sqrt(std::max<double>(0.0, var_acc / static_cast<double>(cnt)));
+        const double scale = std::max<double>(1.0, std::max<double>(std::fabs(v_min), std::fabs(v_max)));
+        host_num_mean_[static_cast<size_t>(num_col)] = mean;
+        host_num_inv_std_[static_cast<size_t>(num_col)] =
+            (std_v > 1e-12 * scale && std::isfinite(std_v)) ? (1.0 / std_v) : 1.0;
+      }
     }
   }
 
@@ -880,6 +1040,7 @@ void CUDAPiecewiseLinearTreeTrainer::EnsureFeatureStats(
   cached_num_data_ = n_rows;
   cached_num_features_ = n_feats;
   cached_num_numeric_ = num_numeric;
+  cached_nccl_active_ = nccl_active;
 }
 
 void CUDAPiecewiseLinearTreeTrainer::Train(
@@ -902,12 +1063,23 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
     data_size_t* out_cuda_leaf_counts,
     std::vector<data_size_t>* out_leaf_starts,
     std::vector<data_size_t>* out_leaf_counts,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    FeatureParallelMergeState* fp_merge_state,
+    const int fp_rank,
+    const int fp_num_ranks
+#ifdef USE_NCCL
+    , ncclComm_t nccl_comm
+#endif
+    ) {
   if (!train_data->has_raw()) {
     Log::Fatal("linear_split_gain=true requires a Dataset constructed with linear_tree=true.");
   }
   CHECK_NOTNULL(column_data);
-  EnsureFeatureStats(train_data, inner_to_numeric_col);
+#ifdef USE_NCCL
+  EnsureFeatureStats(train_data, inner_to_numeric_col, stream, nccl_comm);
+#else
+  EnsureFeatureStats(train_data, inner_to_numeric_col, stream);
+#endif
 
   const data_size_t num_data = train_data->num_data();
   const int num_features = train_data->num_features();
@@ -1025,20 +1197,30 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
     PLReduceParentStatsKernel<<<1, s1, 0, stream>>>(
         root_chunks, s1, d_parent_partials_.RawDataReadOnly(), d_parent_stats_.RawData());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
-    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(root_stats_h, d_parent_stats_.RawDataReadOnly(),
-                                         4 * sizeof(double), cudaMemcpyDeviceToHost, stream));
-    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+  } else {
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_parent_stats_.RawData(), 0, 4 * sizeof(double), stream));
   }
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<double>(d_parent_stats_.RawDataReadOnly(), d_parent_stats_.RawData(),
+                          4, ncclFloat64, ncclSum, nccl_comm, stream);
+  }
+#endif
+  CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(root_stats_h, d_parent_stats_.RawDataReadOnly(),
+                                       4 * sizeof(double), cudaMemcpyDeviceToHost, stream));
+  CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
 
+  const data_size_t global_root_cnt = static_cast<data_size_t>(root_stats_h[0] + 0.5);
   const double root_g = root_stats_h[1];
   const double root_h = root_stats_h[2];
   const double root_out = PLConstantLeafOutput(root_g, root_h, lambda_l2, max_delta_step);
-  static_cast<Tree*>(tree)->AsConstantTree(root_out, num_used_data);
+  static_cast<Tree*>(tree)->AsConstantTree(root_out, global_root_cnt);
   tree->SetIsLinear(true);
 
   struct GPULeafState {
     data_size_t begin = 0;
     data_size_t count = 0;
+    data_size_t global_count = 0;
     int depth = 0;
     double sum_g = 0.0;
     double sum_h = 0.0;
@@ -1051,6 +1233,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
   std::vector<GPULeafState> leaves(1);
   leaves[0].begin = 0;
   leaves[0].count = num_used_data;
+  leaves[0].global_count = global_root_cnt;
   leaves[0].depth = 0;
   leaves[0].sum_g = root_g;
   leaves[0].sum_h = root_h;
@@ -1058,7 +1241,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
 
   std::vector<CUDATreeHostSplit> host_splits;
 
-  if (!feat_descs.empty() && static_cast<int64_t>(num_used_data) >= 2LL * static_cast<int64_t>(min_data) && max_leaves > 1) {
+  if (!feat_descs.empty() && static_cast<int64_t>(global_root_cnt) >= 2LL * static_cast<int64_t>(min_data) && max_leaves > 1) {
     const int num_all_slots = static_cast<int>(feat_descs.size());
     if (d_feat_descs_.Size() < static_cast<size_t>(num_all_slots)) {
       d_feat_descs_.ResizeDiscard(static_cast<size_t>(num_all_slots));
@@ -1117,7 +1300,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       auto& st = leaves[static_cast<size_t>(leaf_id)];
       st.best = PLSplitCandidate{};
       st.best_cat_bins.clear();
-      if (static_cast<int64_t>(st.count) < 2LL * static_cast<int64_t>(min_data)) return;
+      if (static_cast<int64_t>(st.global_count) < 2LL * static_cast<int64_t>(min_data)) return;
       if (max_depth > 0 && st.depth >= max_depth) return;
       if (st.sum_h < 2.0 * min_hess) return;
 
@@ -1130,7 +1313,8 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
             static_cast<size_t>(p_ancestor) * sizeof(int), cudaMemcpyHostToDevice, stream));
       }
 
-      // 2. Determine per-node candidate feature slots.
+      // 2. Determine per-node candidate feature slots (every rank draws the identical by-node sample;
+      // feature-parallel ranks keep only their inner_feature % fp_num_ranks == fp_rank stripe).
       std::vector<int> eval_slots;
       if (config->feature_fraction_bynode < 1.0) {
         const auto node_mask = col_sampler->GetByNode(tree, leaf_id);
@@ -1138,13 +1322,27 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
         for (int s_idx = 0; s_idx < num_all_slots; ++s_idx) {
           const int f = feat_descs[static_cast<size_t>(s_idx)].inner_feature;
           if (f < static_cast<int>(node_mask.size()) && node_mask[static_cast<size_t>(f)]) {
+            if (fp_merge_state == nullptr || (f % fp_num_ranks) == fp_rank) {
+              eval_slots.push_back(s_idx);
+            }
+          }
+        }
+      } else if (fp_merge_state != nullptr) {
+        eval_slots.reserve(all_slots.size());
+        for (int s_idx = 0; s_idx < num_all_slots; ++s_idx) {
+          if ((feat_descs[static_cast<size_t>(s_idx)].inner_feature % fp_num_ranks) == fp_rank) {
             eval_slots.push_back(s_idx);
           }
         }
       } else {
         eval_slots = all_slots;
       }
-      if (eval_slots.empty()) return;
+      if (eval_slots.empty()) {
+        if (fp_merge_state != nullptr) {
+          fp_merge_state->MergePLSplit(fp_rank, leaf_id, &st.best, &st.best_cat_bins);
+        }
+        return;
+      }
 
       const int num_eval_total = static_cast<int>(eval_slots.size());
       const int leaf_max_dim = std::min(p_ancestor + 1, max_basis) + 1;
@@ -1152,6 +1350,11 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       const int total_512_chunks = std::max(1, static_cast<int>((static_cast<int64_t>(st.count) + kChunkRows - 1) / kChunkRows));
       const int n_chunks = std::min(total_512_chunks, eff_max_chunks);
       std::vector<PLSplitCandidate> h_cands;
+#ifdef USE_NCCL
+      const bool use_nccl = (nccl_comm != nullptr);
+#else
+      const bool use_nccl = false;
+#endif
 
       // Process candidate features in VRAM-bounded batches (single batch for standard widths).
       for (int f_off = 0; f_off < num_eval_total; f_off += max_feats_per_batch) {
@@ -1160,7 +1363,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
             d_eval_feat_slots_.RawData(), eval_slots.data() + f_off,
             static_cast<size_t>(batch_eval) * sizeof(int), cudaMemcpyHostToDevice, stream));
 
-        if (total_512_chunks <= eff_max_chunks) {
+        if (!use_nccl && total_512_chunks <= eff_max_chunks) {
           dim3 grid(static_cast<uint32_t>(batch_eval), static_cast<uint32_t>(n_chunks), 1u);
           PLBuildBinHistChunkKernel<<<grid, kBlockSize, 0, stream>>>(
               d_indices_.RawDataReadOnly(), st.begin, st.count, n_chunks, kChunkRows, max_bins,
@@ -1180,30 +1383,39 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
               d_cand_splits_.RawData(), d_cat_sorted_bins_.RawData());
           CUDASUCCESS_OR_FATAL(cudaGetLastError());
         } else {
-          // Multi-wave VRAM-bounded deterministic accumulation for leaves > eff_max_chunks * 512 rows.
-          const size_t active_feat_hist_bytes = static_cast<size_t>(batch_eval) * static_cast<size_t>(max_bins) *
-                                                static_cast<size_t>(leaf_stride) * sizeof(double);
-          CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_feat_hist_.RawData(), 0, active_feat_hist_bytes, stream));
-          const int64_t wave_rows = static_cast<int64_t>(eff_max_chunks) * static_cast<int64_t>(kChunkRows);
-          for (int64_t off = 0; off < static_cast<int64_t>(st.count); off += wave_rows) {
-            const data_size_t w_cnt = static_cast<data_size_t>(
-                std::min<int64_t>(wave_rows, static_cast<int64_t>(st.count) - off));
-            const int w_chunks = std::max(1, static_cast<int>((static_cast<int64_t>(w_cnt) + kChunkRows - 1) / kChunkRows));
-            dim3 grid(static_cast<uint32_t>(batch_eval), static_cast<uint32_t>(w_chunks), 1u);
-            PLBuildBinHistChunkKernel<<<grid, kBlockSize, 0, stream>>>(
-                d_indices_.RawDataReadOnly(), st.begin + static_cast<data_size_t>(off), w_cnt,
-                w_chunks, kChunkRows, max_bins,
-                batch_eval, d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
-                p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), cuda_raw_data, num_data,
-                d_num_mean_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
-                gradients, hessians, is_constant_hessian, leaf_stride, d_chunk_hist_.RawData());
-            CUDASUCCESS_OR_FATAL(cudaGetLastError());
-            PLAccumulateWaveKernel<<<batch_eval, kBlockSize, 0, stream>>>(
-                batch_eval, w_chunks, max_bins, leaf_stride,
-                d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
-                d_chunk_hist_.RawDataReadOnly(), d_feat_hist_.RawData());
-            CUDASUCCESS_OR_FATAL(cudaGetLastError());
+          // Multi-wave (or NCCL data-parallel) deterministic accumulation into d_feat_hist_.
+          const size_t active_feat_hist_elems =
+              static_cast<size_t>(batch_eval) * static_cast<size_t>(max_bins) * static_cast<size_t>(leaf_stride);
+          CUDASUCCESS_OR_FATAL(cudaMemsetAsync(
+              d_feat_hist_.RawData(), 0, active_feat_hist_elems * sizeof(double), stream));
+          if (st.count > 0) {
+            const int64_t wave_rows = static_cast<int64_t>(eff_max_chunks) * static_cast<int64_t>(kChunkRows);
+            for (int64_t off = 0; off < static_cast<int64_t>(st.count); off += wave_rows) {
+              const data_size_t w_cnt = static_cast<data_size_t>(
+                  std::min<int64_t>(wave_rows, static_cast<int64_t>(st.count) - off));
+              const int w_chunks = std::max(1, static_cast<int>((static_cast<int64_t>(w_cnt) + kChunkRows - 1) / kChunkRows));
+              dim3 grid(static_cast<uint32_t>(batch_eval), static_cast<uint32_t>(w_chunks), 1u);
+              PLBuildBinHistChunkKernel<<<grid, kBlockSize, 0, stream>>>(
+                  d_indices_.RawDataReadOnly(), st.begin + static_cast<data_size_t>(off), w_cnt,
+                  w_chunks, kChunkRows, max_bins,
+                  batch_eval, d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
+                  p_ancestor, max_basis, d_ancestor_num_cols_.RawDataReadOnly(), cuda_raw_data, num_data,
+                  d_num_mean_.RawDataReadOnly(), d_num_inv_std_.RawDataReadOnly(),
+                  gradients, hessians, is_constant_hessian, leaf_stride, d_chunk_hist_.RawData());
+              CUDASUCCESS_OR_FATAL(cudaGetLastError());
+              PLAccumulateWaveKernel<<<batch_eval, kBlockSize, 0, stream>>>(
+                  batch_eval, w_chunks, max_bins, leaf_stride,
+                  d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
+                  d_chunk_hist_.RawDataReadOnly(), d_feat_hist_.RawData());
+              CUDASUCCESS_OR_FATAL(cudaGetLastError());
+            }
           }
+#ifdef USE_NCCL
+          if (nccl_comm != nullptr) {
+            NCCLAllReduce<double>(d_feat_hist_.RawDataReadOnly(), d_feat_hist_.RawData(),
+                                  active_feat_hist_elems, ncclFloat64, ncclSum, nccl_comm, stream);
+          }
+#endif
           PLReduceAndScanFeatureKernel<<<batch_eval, kBlockSize, 0, stream>>>(
               batch_eval, 1, /*already_reduced=*/true, max_bins, leaf_stride,
               d_eval_feat_slots_.RawDataReadOnly(), d_feat_descs_.RawDataReadOnly(),
@@ -1245,6 +1457,9 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
           }
         }
       }
+      if (fp_merge_state != nullptr) {
+        fp_merge_state->MergePLSplit(fp_rank, leaf_id, &st.best, &st.best_cat_bins);
+      }
     };
 
     evaluate_leaf(0);
@@ -1267,7 +1482,13 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       const PLSplitCandidate win = cur.best;
       const int slot = inner_to_slot[static_cast<size_t>(win.inner_feature)];
       const PLFeatureDesc win_desc = feat_descs[static_cast<size_t>(slot)];
-      const int n_blocks = CUDABlockCount(cur.count, kBlockSize);
+
+      const data_size_t global_lc = static_cast<data_size_t>(win.left_cnt);
+      const data_size_t global_rc = cur.global_count - global_lc;
+      if (global_lc <= 0 || global_rc <= 0) {
+        leaves[static_cast<size_t>(best_leaf)].best.valid = 0u;
+        continue;
+      }
 
       std::vector<uint32_t> cat_bitset;
       std::vector<uint32_t> cat_bitset_inner;
@@ -1287,51 +1508,64 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
         }
         cat_bitset_inner.assign(static_cast<size_t>(max_bin_c / 32 + 1), 0u);
         for (uint32_t b : cat_bins) Common::InsertBitset(&cat_bitset_inner, static_cast<int>(b));
+      }
 
-        if (d_cat_bitset_inner_.Size() < cat_bitset_inner.size()) {
-          d_cat_bitset_inner_.Resize(cat_bitset_inner.size());
+      data_size_t local_lc = 0;
+      if (cur.count > 0) {
+        const int n_blocks = CUDABlockCount(cur.count, kBlockSize);
+        if (win.is_categorical) {
+          if (d_cat_bitset_inner_.Size() < cat_bitset_inner.size()) {
+            d_cat_bitset_inner_.Resize(cat_bitset_inner.size());
+          }
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+              d_cat_bitset_inner_.RawData(), cat_bitset_inner.data(),
+              cat_bitset_inner.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+
+          PLPartitionCountKernel<true><<<n_blocks, kBlockSize, 0, stream>>>(
+              d_indices_.RawDataReadOnly(), cur.begin, cur.count,
+              win_desc, 0u, 0u, d_cat_bitset_inner_.RawDataReadOnly(),
+              static_cast<int>(cat_bitset_inner.size()), d_block_left_counts_.RawData());
+          PLPrefixSumBlocksKernel<<<1, 1, 0, stream>>>(
+              d_block_left_counts_.RawDataReadOnly(), n_blocks,
+              d_block_left_offsets_.RawData(), d_total_left_.RawData());
+          PLPartitionScatterKernel<true><<<n_blocks, kBlockSize, 0, stream>>>(
+              d_indices_.RawDataReadOnly(), cur.begin, cur.count,
+              win_desc, 0u, 0u, d_cat_bitset_inner_.RawDataReadOnly(),
+              static_cast<int>(cat_bitset_inner.size()),
+              d_block_left_offsets_.RawDataReadOnly(), d_total_left_.RawDataReadOnly(),
+              d_indices_tmp_.RawData());
+        } else {
+          PLPartitionCountKernel<false><<<n_blocks, kBlockSize, 0, stream>>>(
+              d_indices_.RawDataReadOnly(), cur.begin, cur.count,
+              win_desc, win.threshold_bin, win.default_left, nullptr, 0,
+              d_block_left_counts_.RawData());
+          PLPrefixSumBlocksKernel<<<1, 1, 0, stream>>>(
+              d_block_left_counts_.RawDataReadOnly(), n_blocks,
+              d_block_left_offsets_.RawData(), d_total_left_.RawData());
+          PLPartitionScatterKernel<false><<<n_blocks, kBlockSize, 0, stream>>>(
+              d_indices_.RawDataReadOnly(), cur.begin, cur.count,
+              win_desc, win.threshold_bin, win.default_left, nullptr, 0,
+              d_block_left_offsets_.RawDataReadOnly(), d_total_left_.RawDataReadOnly(),
+              d_indices_tmp_.RawData());
         }
-        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
-            d_cat_bitset_inner_.RawData(), cat_bitset_inner.data(),
-            cat_bitset_inner.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-
-        PLPartitionCountKernel<true><<<n_blocks, kBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), cur.begin, cur.count,
-            win_desc, 0u, 0u, d_cat_bitset_inner_.RawDataReadOnly(),
-            static_cast<int>(cat_bitset_inner.size()), d_block_left_counts_.RawData());
-        PLPrefixSumBlocksKernel<<<1, 1, 0, stream>>>(
-            d_block_left_counts_.RawDataReadOnly(), n_blocks,
-            d_block_left_offsets_.RawData(), d_total_left_.RawData());
-        PLPartitionScatterKernel<true><<<n_blocks, kBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), cur.begin, cur.count,
-            win_desc, 0u, 0u, d_cat_bitset_inner_.RawDataReadOnly(),
-            static_cast<int>(cat_bitset_inner.size()),
-            d_block_left_offsets_.RawDataReadOnly(), d_total_left_.RawDataReadOnly(),
-            d_indices_tmp_.RawData());
-      } else {
-        PLPartitionCountKernel<false><<<n_blocks, kBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), cur.begin, cur.count,
-            win_desc, win.threshold_bin, win.default_left, nullptr, 0,
-            d_block_left_counts_.RawData());
-        PLPrefixSumBlocksKernel<<<1, 1, 0, stream>>>(
-            d_block_left_counts_.RawDataReadOnly(), n_blocks,
-            d_block_left_offsets_.RawData(), d_total_left_.RawData());
-        PLPartitionScatterKernel<false><<<n_blocks, kBlockSize, 0, stream>>>(
-            d_indices_.RawDataReadOnly(), cur.begin, cur.count,
-            win_desc, win.threshold_bin, win.default_left, nullptr, 0,
-            d_block_left_offsets_.RawDataReadOnly(), d_total_left_.RawDataReadOnly(),
-            d_indices_tmp_.RawData());
+        PLCopySliceKernel<<<n_blocks, kBlockSize, 0, stream>>>(
+            d_indices_tmp_.RawDataReadOnly(), d_indices_.RawData() + cur.begin, cur.count);
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+#ifdef USE_NCCL
+        if (nccl_comm != nullptr) {
+          uint32_t h_local_left = 0u;
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&h_local_left, d_total_left_.RawDataReadOnly(),
+                                               sizeof(uint32_t), cudaMemcpyDeviceToHost, stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          local_lc = static_cast<data_size_t>(h_local_left);
+        } else {
+          local_lc = global_lc;
+        }
+#else
+        local_lc = global_lc;
+#endif
       }
-      PLCopySliceKernel<<<n_blocks, kBlockSize, 0, stream>>>(
-          d_indices_tmp_.RawDataReadOnly(), d_indices_.RawData() + cur.begin, cur.count);
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
-
-      const data_size_t lc = static_cast<data_size_t>(win.left_cnt);
-      const data_size_t rc = cur.count - lc;
-      if (lc <= 0 || rc <= 0) {
-        leaves[static_cast<size_t>(best_leaf)].best.valid = 0u;
-        continue;
-      }
+      const data_size_t local_rc = cur.count - local_lc;
 
       CUDATreeHostSplit s;
       s.leaf_index = best_leaf;
@@ -1342,8 +1576,8 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       s.default_left = win.default_left;
       s.left_sum_hessians = win.left_h;
       s.right_sum_hessians = win.right_h;
-      s.left_count = lc;
-      s.right_count = rc;
+      s.left_count = global_lc;
+      s.right_count = global_rc;
       s.left_value = win.left_out;
       s.right_value = win.right_out;
       if (win.is_categorical) {
@@ -1379,9 +1613,9 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
 
       const int right_leaf = static_cast<int>(leaves.size());
       leaves[static_cast<size_t>(best_leaf)] = GPULeafState{
-          cur.begin, lc, cur.depth + 1, win.left_g, win.left_h, win.left_score, child_ancestor, PLSplitCandidate{}, {}};
+          cur.begin, local_lc, global_lc, cur.depth + 1, win.left_g, win.left_h, win.left_score, child_ancestor, PLSplitCandidate{}, {}};
       leaves.push_back(GPULeafState{
-          cur.begin + lc, rc, cur.depth + 1, win.right_g, win.right_h, win.right_score, child_ancestor, PLSplitCandidate{}, {}});
+          cur.begin + local_lc, local_rc, global_rc, cur.depth + 1, win.right_g, win.right_h, win.right_score, child_ancestor, PLSplitCandidate{}, {}});
 
       if (static_cast<int>(leaves.size()) < max_leaves) {
         evaluate_leaf(best_leaf);

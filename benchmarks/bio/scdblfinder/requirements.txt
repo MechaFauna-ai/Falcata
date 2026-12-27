@@ -1,0 +1,4 @@
+# Pinned benchmark environment for Feature 10 (scDblFinder doublet detection)
+numpy==2.3.5
+scikit-learn==1.9.1
+xgboost==3.5.0

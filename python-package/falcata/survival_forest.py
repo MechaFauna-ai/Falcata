@@ -11,13 +11,15 @@ from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import FalcataError, _cuda_predictor_usable, _safe_call
+from .basic import FalcataError, _safe_call
 from .libpath import _LIB
 
 __all__ = [
     "RandomSurvivalForest",
     "concordance_index",
+    "uno_concordance_index",
     "integrated_brier_score",
+    "cox_predict_survival_function",
 ]
 
 _INT32_MIN = -(1 << 31)
@@ -30,15 +32,22 @@ _CRITERION_MAP = {
     "logrankscore": 1,
     "breslow": 2,
     "gehan_breslow": 2,
+    "c_index": 3,
+    "cindex": 3,
+    "concordance": 3,
+    "maxstat": 4,
 }
 
 _INV_CRITERION_MAP = {
     0: "logrank",
     1: "logrank_score",
     2: "breslow",
+    3: "c_index",
+    4: "maxstat",
 }
 
 _FLC_SF_FIT: Any = None
+_FLC_SF_FIT_EX: Any = None
 _FLC_SF_FREE: Any = None
 _FLC_SF_PREDICT_RISK: Any = None
 _FLC_SF_PREDICT_CHF: Any = None
@@ -53,6 +62,8 @@ _FLC_SF_LOAD_FROM_FILE: Any = None
 _FLC_SF_LOAD_FROM_BUFFER: Any = None
 _FLC_SF_C_INDEX: Any = None
 _FLC_SF_IBS: Any = None
+_FLC_SF_UNO_C_INDEX: Any = None
+_FLC_SF_BRESLOW: Any = None
 
 if environ.get("FALCATA_BUILD_DOC", "False") != "True":
     _FLC_SF_FIT = ctypes.CFUNCTYPE(
@@ -208,6 +219,65 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int32,
         ctypes.POINTER(ctypes.c_double),
     )(("FLC_SurvivalIntegratedBrierScore", _LIB))
+    _FLC_SF_FIT_EX = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # data_row_major
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_void_p,  # time
+        ctypes.c_void_p,  # event
+        ctypes.c_void_p,  # sample_weight
+        ctypes.c_int32,  # num_trees
+        ctypes.c_int32,  # max_depth
+        ctypes.c_int32,  # max_leaves
+        ctypes.c_int32,  # max_bins
+        ctypes.c_int32,  # max_time_grid
+        ctypes.c_int32,  # min_samples_leaf
+        ctypes.c_int32,  # min_events_leaf
+        ctypes.c_int32,  # criterion
+        ctypes.c_int32,  # bootstrap
+        ctypes.c_double,  # subsample_fraction
+        ctypes.c_double,  # colsample_fraction
+        ctypes.c_int32,  # honest
+        ctypes.c_double,  # honest_fraction
+        ctypes.c_int32,  # compute_oob
+        ctypes.c_int32,  # use_cuda
+        ctypes.c_int32,  # gpu_device_id
+        ctypes.c_uint64,  # seed
+        ctypes.c_int32,  # num_threads
+        ctypes.c_double,  # maxstat_minprop
+        ctypes.c_double,  # maxstat_alpha
+        ctypes.c_void_p,  # feature_blocks
+        ctypes.c_int32,  # num_blocks
+        ctypes.c_void_p,  # block_weights
+        ctypes.c_void_p,  # block_mtry
+        ctypes.POINTER(ctypes.c_void_p),  # out_handle
+    )(("FLC_SurvivalForestFitEx", _LIB))
+    _FLC_SF_UNO_C_INDEX = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_double,
+        ctypes.POINTER(ctypes.c_double),
+    )(("FLC_SurvivalUnoConcordanceIndex", _LIB))
+    _FLC_SF_BRESLOW = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    )(("FLC_SurvivalBreslowBaseline", _LIB))
 
 
 def _check_int32(val: int, name: str) -> ctypes.c_int32:
@@ -260,7 +330,10 @@ def _as_2d_float32(X: Any) -> Tuple[np.ndarray, Optional[Tuple[str, ...]]]:
     feat_names: Optional[Tuple[str, ...]] = None
     if hasattr(X, "columns"):
         feat_names = tuple(str(c) for c in X.columns)
-    arr = np.asarray(X)
+    if hasattr(X, "toarray") and callable(X.toarray):
+        arr = np.asarray(X.toarray())
+    else:
+        arr = np.asarray(X)
     if np.iscomplexobj(arr):
         raise ValueError("X must be real-valued.")
     arr_f32 = np.asarray(arr, dtype=np.float32)
@@ -317,9 +390,11 @@ def _resolve_device(device: str) -> int:
         return 0
     if d in ("cuda", "gpu"):
         return 1
+    if d == "metal":
+        return 2
     if d == "auto":
-        return 1 if _cuda_predictor_usable() else 0
-    raise ValueError(f"Unknown device {device!r}; expected 'cpu', 'cuda', or 'auto'.")
+        return 3
+    raise ValueError(f"Unknown device {device!r}; expected 'cpu', 'cuda', 'metal', or 'auto'.")
 
 
 def _read_config_from_handle(handle: ctypes.c_void_p) -> Dict[str, Any]:
@@ -556,6 +631,119 @@ def integrated_brier_score(
     return float(out.value)
 
 
+def uno_concordance_index(
+    train_time: Any,
+    train_event: Any,
+    test_time: Any,
+    test_event: Any,
+    risk_score: Any,
+    tau: Optional[float] = None,
+) -> float:
+    """Compute exact O(N log N) Uno et al. (2011) IPCW Concordance Index.
+
+    Matches ``sksurv.metrics.concordance_index_ipcw`` using reverse Kaplan-Meier
+    estimation of the censoring distribution ``G(t)`` on the training set.
+    """
+    tr_t, tr_e = _unpack_survival_targets(train_time, train_event)
+    te_t, te_e = _unpack_survival_targets(test_time, test_event)
+    arr_r = np.asarray(risk_score)
+    if arr_r.ndim != 1 or np.iscomplexobj(arr_r):
+        raise ValueError("risk_score must be a 1D real-valued array.")
+    risk = np.ascontiguousarray(arr_r, dtype=np.float64)
+    if risk.shape[0] != te_t.shape[0]:
+        raise ValueError(f"risk_score length mismatch ({risk.shape[0]} vs {te_t.shape[0]}).")
+    tau_val = 0.0 if tau is None else float(tau)
+    out = ctypes.c_double(0.0)
+    _safe_call(
+        _FLC_SF_UNO_C_INDEX(
+            tr_t.ctypes.data_as(ctypes.c_void_p),
+            tr_e.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int64(tr_t.shape[0]),
+            te_t.ctypes.data_as(ctypes.c_void_p),
+            te_e.ctypes.data_as(ctypes.c_void_p),
+            risk.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int64(te_t.shape[0]),
+            ctypes.c_double(tau_val),
+            ctypes.byref(out),
+        )
+    )
+    return float(out.value)
+
+
+def cox_predict_survival_function(
+    train_time: Any,
+    train_event: Any,
+    train_log_risk: Any,
+    test_log_risk: Optional[Any] = None,
+    sample_weight: Optional[Any] = None,
+    max_time_grid: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute Breslow cumulative hazard and survival curves from Cox log-risk predictions.
+
+    Given training survival outcomes ``(train_time, train_event)`` and Cox partial-likelihood
+    log-risk scores ``eta = f(x)`` (e.g., from ``falcata.train({"objective": "survival_cox"}, ...)``
+    with ``raw_score=True``), computes the exact Breslow cumulative baseline hazard ``H_0(t)``
+    and evaluates ``H(t | x) = H_0(t) * exp(eta)`` and ``S(t | x) = exp(-H(t | x))`` for
+    ``test_log_risk`` (defaults to ``train_log_risk``).
+
+    Returns ``(time_grid, chf, survival_probs)`` where ``chf`` and ``survival_probs`` have
+    shape ``(n_test, len(time_grid))``.
+    """
+    tr_t, tr_e = _unpack_survival_targets(train_time, train_event)
+    tr_eta = np.ascontiguousarray(np.asarray(train_log_risk, dtype=np.float64))
+    if tr_eta.ndim != 1 or tr_eta.shape[0] != tr_t.shape[0]:
+        raise ValueError(f"train_log_risk must be 1D of length {tr_t.shape[0]}.")
+    te_eta = tr_eta if test_log_risk is None else np.ascontiguousarray(np.asarray(test_log_risk, dtype=np.float64))
+    if te_eta.ndim != 1:
+        raise ValueError("test_log_risk must be 1D.")
+
+    sw_ptr = None
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(np.asarray(sample_weight, dtype=np.float64))
+        if sw_arr.ndim != 1 or sw_arr.shape[0] != tr_t.shape[0]:
+            raise ValueError("sample_weight length mismatch.")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.c_void_p)
+
+    max_tg_c = _check_int32(max_time_grid, "max_time_grid")
+    n_times = ctypes.c_int32(0)
+    _safe_call(
+        _FLC_SF_BRESLOW(
+            tr_t.ctypes.data_as(ctypes.c_void_p),
+            tr_e.ctypes.data_as(ctypes.c_void_p),
+            tr_eta.ctypes.data_as(ctypes.c_void_p),
+            sw_ptr,
+            ctypes.c_int64(tr_t.shape[0]),
+            max_tg_c,
+            ctypes.c_int32(0),
+            ctypes.byref(n_times),
+            None,
+            None,
+        )
+    )
+    m = int(n_times.value)
+    time_grid = np.empty(m, dtype=np.float64)
+    h0 = np.empty(m, dtype=np.float64)
+    _safe_call(
+        _FLC_SF_BRESLOW(
+            tr_t.ctypes.data_as(ctypes.c_void_p),
+            tr_e.ctypes.data_as(ctypes.c_void_p),
+            tr_eta.ctypes.data_as(ctypes.c_void_p),
+            sw_ptr,
+            ctypes.c_int64(tr_t.shape[0]),
+            max_tg_c,
+            ctypes.c_int32(m),
+            ctypes.byref(n_times),
+            time_grid.ctypes.data_as(ctypes.c_void_p),
+            h0.ctypes.data_as(ctypes.c_void_p),
+        )
+    )
+    exp_eta = np.exp(np.clip(te_eta, -500.0, 500.0))[:, np.newaxis]
+    chf = exp_eta * h0[np.newaxis, :]
+    surv = np.exp(-chf)
+    return time_grid, chf, surv
+
+
 class RandomSurvivalForest:
     """CPU & CUDA Random Survival Forest (Ishwaran et al., 2008).
 
@@ -586,6 +774,11 @@ class RandomSurvivalForest:
         gpu_device_id: int = 0,
         random_state: int = 42,
         n_jobs: int = 0,
+        maxstat_minprop: float = 0.1,
+        maxstat_alpha: float = 0.5,
+        feature_blocks: Optional[Sequence[int]] = None,
+        block_weights: Optional[Sequence[float]] = None,
+        block_mtry: Optional[Sequence[int]] = None,
     ) -> None:
         self.n_estimators = n_estimators
         self.max_depth = max_depth
@@ -605,8 +798,55 @@ class RandomSurvivalForest:
         self.gpu_device_id = gpu_device_id
         self.random_state = random_state
         self.n_jobs = n_jobs
+        self.maxstat_minprop = float(maxstat_minprop)
+        self.maxstat_alpha = float(maxstat_alpha)
+        self.feature_blocks = None if feature_blocks is None else list(feature_blocks)
+        self.block_weights = None if block_weights is None else [float(w) for w in block_weights]
+        self.block_mtry = None if block_mtry is None else [int(m) for m in block_mtry]
         self._state_lock = threading.RLock()
         self._state: Optional[_FittedRSFState] = None
+
+    def get_params(self, deep: bool = True) -> Dict[str, Any]:
+        """Get parameters for this estimator (scikit-learn compatible)."""
+        del deep
+        return {
+            "n_estimators": self.n_estimators,
+            "max_depth": self.max_depth,
+            "max_leaves": self.max_leaves,
+            "max_bins": self.max_bins,
+            "max_time_grid": self.max_time_grid,
+            "min_samples_leaf": self.min_samples_leaf,
+            "min_events_leaf": self.min_events_leaf,
+            "criterion": self.criterion,
+            "bootstrap": self.bootstrap,
+            "subsample_fraction": self.subsample_fraction,
+            "colsample_fraction": self.colsample_fraction,
+            "honest": self.honest,
+            "honest_fraction": self.honest_fraction,
+            "oob_score": self.oob_score,
+            "device": self.device,
+            "gpu_device_id": self.gpu_device_id,
+            "random_state": self.random_state,
+            "n_jobs": self.n_jobs,
+            "maxstat_minprop": self.maxstat_minprop,
+            "maxstat_alpha": self.maxstat_alpha,
+            "feature_blocks": self.feature_blocks,
+            "block_weights": self.block_weights,
+            "block_mtry": self.block_mtry,
+        }
+
+    def set_params(self, **params: Any) -> "RandomSurvivalForest":
+        """Set parameters for this estimator (scikit-learn compatible)."""
+        valid = set(self.get_params(deep=False).keys())
+        for key, value in params.items():
+            if key not in valid:
+                raise ValueError(f"Invalid parameter {key!r} for RandomSurvivalForest.")
+            setattr(self, key, value)
+        return self
+
+    def __sklearn_is_fitted__(self) -> bool:
+        with self._state_lock:
+            return self._state is not None
 
     def _acquire_state(self) -> _FittedRSFState:
         with self._state_lock:
@@ -712,9 +952,35 @@ class RandomSurvivalForest:
 
         colsample = 0.0 if self.colsample_fraction is None else float(self.colsample_fraction)
 
+        fb_arr: Optional[np.ndarray] = None
+        fb_ptr = None
+        num_blocks = 0
+        bw_arr: Optional[np.ndarray] = None
+        bw_ptr = None
+        bm_arr: Optional[np.ndarray] = None
+        bm_ptr = None
+        if self.feature_blocks is not None:
+            fb_arr = np.ascontiguousarray(np.asarray(self.feature_blocks, dtype=np.int32))
+            if fb_arr.ndim != 1 or fb_arr.shape[0] != ncol:
+                raise ValueError(f"feature_blocks must be 1D of length {ncol}, got {fb_arr.shape}.")
+            if fb_arr.size == 0 or int(fb_arr.min()) < 0:
+                raise ValueError("feature_blocks entries must be non-negative integers.")
+            num_blocks = int(fb_arr.max()) + 1
+            fb_ptr = fb_arr.ctypes.data_as(ctypes.c_void_p)
+            if self.block_weights is not None:
+                bw_arr = np.ascontiguousarray(np.asarray(self.block_weights, dtype=np.float64))
+                if bw_arr.ndim != 1 or bw_arr.shape[0] != num_blocks:
+                    raise ValueError(f"block_weights must be 1D of length {num_blocks}, got {bw_arr.shape}.")
+                bw_ptr = bw_arr.ctypes.data_as(ctypes.c_void_p)
+            if self.block_mtry is not None:
+                bm_arr = np.ascontiguousarray(np.asarray(self.block_mtry, dtype=np.int32))
+                if bm_arr.ndim != 1 or bm_arr.shape[0] != num_blocks:
+                    raise ValueError(f"block_mtry must be 1D of length {num_blocks}, got {bm_arr.shape}.")
+                bm_ptr = bm_arr.ctypes.data_as(ctypes.c_void_p)
+
         out_handle = ctypes.c_void_p(None)
         _safe_call(
-            _FLC_SF_FIT(
+            _FLC_SF_FIT_EX(
                 X_f32.ctypes.data_as(ctypes.c_void_p),
                 ctypes.c_int64(nrow),
                 ncol_c,
@@ -739,6 +1005,12 @@ class RandomSurvivalForest:
                 gpu_dev_c,
                 seed_c,
                 n_jobs_c,
+                ctypes.c_double(self.maxstat_minprop),
+                ctypes.c_double(self.maxstat_alpha),
+                fb_ptr,
+                ctypes.c_int32(num_blocks),
+                bw_ptr,
+                bm_ptr,
                 ctypes.byref(out_handle),
             )
         )
@@ -847,6 +1119,96 @@ class RandomSurvivalForest:
         risk = self.predict(X, device=device)
         return concordance_index(time, event, risk, sample_weight=sample_weight)
 
+    def permutation_importance(
+        self,
+        X: Any,
+        time: Any,
+        event: Optional[Any] = None,
+        *,
+        metric: str = "c_index",
+        train_time: Optional[Any] = None,
+        train_event: Optional[Any] = None,
+        tau: Optional[float] = None,
+        n_repeats: int = 5,
+        random_state: int = 42,
+        device: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compute permutation feature importance under Harrell's C-index, Uno's IPCW C-index, or IBS.
+
+        Higher values always indicate greater feature importance (for ``metric="ibs"``, importance is
+        ``ibs_permuted - ibs_baseline`` since lower IBS is better; for C-index metrics it is
+        ``c_baseline - c_permuted``).
+        """
+        state = self._acquire_state()
+        X_f32, _ = _as_2d_float32(X)
+        nrow, ncol = X_f32.shape
+        if ncol != state.n_features_in:
+            raise ValueError(f"Expected {state.n_features_in} features, got {ncol}.")
+        if n_repeats < 1:
+            raise ValueError(f"n_repeats must be >= 1, got {n_repeats}.")
+        te_t, te_e = _unpack_survival_targets(time, event)
+        if te_t.shape[0] != nrow:
+            raise ValueError(f"X has {nrow} rows, but time/event has {te_t.shape[0]} rows.")
+
+        mkey = str(metric).strip().lower()
+        if mkey not in ("c_index", "harrell", "uno", "uno_c_index", "ibs"):
+            raise ValueError(f"Unknown metric {metric!r}; expected 'c_index', 'uno_c_index', or 'ibs'.")
+
+        if mkey in ("uno", "uno_c_index", "ibs"):
+            if train_time is None:
+                tr_t, tr_e = te_t, te_e
+            else:
+                tr_t, tr_e = _unpack_survival_targets(train_time, train_event)
+
+        if mkey == "ibs":
+            tgrid = state.time_grid
+            mask_t = (tgrid >= float(te_t.min())) & (tgrid < float(te_t.max()))
+            if not np.any(mask_t):
+                mask_t = np.ones_like(tgrid, dtype=bool)
+            eval_grid = tgrid[mask_t]
+
+            def _eval(X_in: np.ndarray) -> float:
+                surv = self.predict_survival_function(X_in, device=device)[:, mask_t]
+                return integrated_brier_score(tr_t, tr_e, te_t, te_e, surv, eval_grid)
+
+            base_score = _eval(X_f32)
+            higher_is_better = False
+        elif mkey in ("uno", "uno_c_index"):
+
+            def _eval(X_in: np.ndarray) -> float:
+                risk = self.predict(X_in, device=device)
+                return uno_concordance_index(tr_t, tr_e, te_t, te_e, risk, tau=tau)
+
+            base_score = _eval(X_f32)
+            higher_is_better = True
+        else:
+
+            def _eval(X_in: np.ndarray) -> float:
+                risk = self.predict(X_in, device=device)
+                return concordance_index(te_t, te_e, risk)
+
+            base_score = _eval(X_f32)
+            higher_is_better = True
+
+        rng = np.random.default_rng(random_state)
+        X_work = X_f32.copy()
+        importances = np.empty((ncol, n_repeats), dtype=np.float64)
+        for j in range(ncol):
+            orig_col = X_f32[:, j].copy()
+            for r in range(n_repeats):
+                perm_idx = rng.permutation(nrow)
+                X_work[:, j] = orig_col[perm_idx]
+                sc = _eval(X_work)
+                importances[j, r] = (base_score - sc) if higher_is_better else (sc - base_score)
+            X_work[:, j] = orig_col
+
+        return {
+            "importances_mean": np.mean(importances, axis=1),
+            "importances_std": np.std(importances, axis=1),
+            "importances": importances,
+            "baseline_score": float(base_score),
+        }
+
     def save_model(self, filename: Union[str, Path]) -> None:
         """Save the fitted RandomSurvivalForest to a binary ``FLSF`` file."""
         state = self._acquire_state()
@@ -902,6 +1264,11 @@ class RandomSurvivalForest:
                 "gpu_device_id": self.gpu_device_id,
                 "random_state": self.random_state,
                 "n_jobs": self.n_jobs,
+                "maxstat_minprop": self.maxstat_minprop,
+                "maxstat_alpha": self.maxstat_alpha,
+                "feature_blocks": self.feature_blocks,
+                "block_weights": self.block_weights,
+                "block_mtry": self.block_mtry,
             }
             payload: Optional[bytes] = None
             if state is not None:
@@ -935,6 +1302,11 @@ class RandomSurvivalForest:
         self.gpu_device_id = params["gpu_device_id"]
         self.random_state = params["random_state"]
         self.n_jobs = params["n_jobs"]
+        self.maxstat_minprop = float(params.get("maxstat_minprop", 0.1))
+        self.maxstat_alpha = float(params.get("maxstat_alpha", 0.5))
+        self.feature_blocks = params.get("feature_blocks", None)
+        self.block_weights = params.get("block_weights", None)
+        self.block_mtry = params.get("block_mtry", None)
         self._state_lock = threading.RLock()
         self._state = None
         payload: Optional[bytes] = d.get("payload")

@@ -478,3 +478,18 @@ overhead is ~2% of a vector tree and was never the mechanism.
   fold's serial tail inside the gather kernel costs more than the launch saved.
 - **Re-open when:** the fold can use a wider block (e.g. a gen-bit block of 256+ threads), or the host stops being the
   level's bound.
+
+## Jetson Thor: three that did not pay (2026-12-27)
+
+All measured on a Jetson AGX Thor (integrated GPU, 20 SMs, 14 ARM cores).
+
+- **Compact-view fill without tiling.** The profile showed 24 ms in `CUDAFillCompactData4BitTiledKernel`, so we tried a
+  plain gather. Training did not change (1.00x): that time is the low-priority prefill running beside other kernels; the
+  fill a tree waits for takes 1.6 ms. **Re-open when:** the prefill is off or the fill becomes blocking.
+- **QuickScorer's 8-row AVX2 kernels on NEON**, each intrinsic as a pair of 128-bit ones. RapidScorer gained 1.15x to
+  1.47x, but v-QuickScorer lost 4 to 26 %: NEON has no movemask, and the kernels need one per threshold. At 64 leaves or
+  more both stay slower than the booster's own predictor. **Re-open when:** someone writes a kernel around NEON's
+  comparison masks instead of a bit mask, or uses SVE predicates.
+- **Predicting from the caller's rows in place.** Judged from memory measurements, not built: the copy runs at about
+  120 GB/s, and random GPU reads of pageable memory are slower than of device memory. **Re-open when:** prediction input
+  is so large that its copy does not fit.

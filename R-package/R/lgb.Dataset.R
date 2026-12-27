@@ -229,6 +229,43 @@ Dataset <- R6::R6Class(
             , ref_handle
           )
 
+        } else if (methods::is(private$raw_data, "SummarizedExperiment")) {
+          if (!requireNamespace("SummarizedExperiment", quietly = TRUE)) {
+            stop("lgb.Dataset.construct: package 'SummarizedExperiment' is required for SummarizedExperiment inputs")
+          }
+          assay_mat <- SummarizedExperiment::assay(private$raw_data)
+          # SummarizedExperiment stores features x samples; transpose without densifying to samples x features.
+          if (methods::is(assay_mat, "sparseMatrix")) {
+            csc_mat <- methods::as(Matrix::t(assay_mat), "CsparseMatrix")
+            if (!methods::is(csc_mat, "dgCMatrix")) {
+              csc_mat <- methods::as(csc_mat, "dgCMatrix")
+            }
+            if (length(csc_mat@p) > 2147483647L) {
+              stop("Cannot support large CSC matrix")
+            }
+            handle <- .Call(
+              FLC_DatasetCreateFromCSC_R
+              , csc_mat@p
+              , csc_mat@i
+              , csc_mat@x
+              , length(csc_mat@p)
+              , length(csc_mat@x)
+              , nrow(csc_mat)
+              , params_str
+              , ref_handle
+            )
+          } else {
+            dense_t <- t(as.matrix(assay_mat))
+            handle <- .Call(
+              FLC_DatasetCreateFromMat_R
+              , dense_t
+              , nrow(dense_t)
+              , ncol(dense_t)
+              , params_str
+              , ref_handle
+            )
+          }
+
         } else if (methods::is(private$raw_data, "dgCMatrix")) {
           if (length(private$raw_data@p) > 2147483647L) {
             stop("Cannot support large CSC matrix")

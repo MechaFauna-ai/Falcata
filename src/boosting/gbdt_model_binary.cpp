@@ -18,8 +18,6 @@
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
-#include <zlib.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -31,6 +29,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <Falcata/utils/zlib_codec.hpp>
 
 #include "falb.h"
 #include "gbdt.h"
@@ -1032,16 +1032,21 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
         src = staged.data();
         sb.entry.shuffle = static_cast<uint32_t>(sb.shuffle_item);
       }
-      uLongf bound = compressBound(static_cast<uLong>(sb.payload.size()));
+      size_t bound = ZlibCodec::CompressBound(sb.payload.size());
+      if (bound == 0) {
+        Log::Fatal("FALB: section size (%zu) exceeds zlib compress bound", sb.payload.size());
+      }
       std::vector<char> out(bound);
-      const int rc = compress2(reinterpret_cast<Bytef*>(out.data()), &bound,
-                               reinterpret_cast<const Bytef*>(src),
-                               static_cast<uLong>(sb.payload.size()),
-                               compress_level);
-      if (rc != Z_OK) Log::Fatal("FALB: zlib compression failed (%d)", rc);
+      const ZlibCodec::Status rc = ZlibCodec::Compress(
+          reinterpret_cast<uint8_t*>(out.data()), &bound,
+          reinterpret_cast<const uint8_t*>(src), sb.payload.size(),
+          compress_level);
+      if (rc != ZlibCodec::Status::kOk) {
+        Log::Fatal("FALB: zlib compression failed (%s)", ZlibCodec::StatusString(rc));
+      }
       // keep whichever is actually smaller; a section that does not compress
       // stays raw and mmap-able
-      if (static_cast<size_t>(bound) < sb.payload.size()) {
+      if (bound < sb.payload.size()) {
         out.resize(bound);
         sb.payload = std::move(out);
         sb.entry.codec = kCodecZlib;
@@ -1165,13 +1170,14 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
                  static_cast<unsigned long long>(e.stored_len));  // NOLINT(runtime/int): %llu format
     }
     std::vector<char> out(static_cast<size_t>(e.raw_len));
-    uLongf out_len = static_cast<uLongf>(e.raw_len);
-    const int rc = uncompress(reinterpret_cast<Bytef*>(out.data()), &out_len,
-                              reinterpret_cast<const Bytef*>(stored),
-                              static_cast<uLong>(e.stored_len));
-    if (rc != Z_OK || out_len != e.raw_len) {
-      Log::Fatal("FALB: corrupt model -- section %u failed to decompress (%d)",
-                 e.id, rc);
+    size_t out_len = static_cast<size_t>(e.raw_len);
+    const ZlibCodec::Status rc = ZlibCodec::Decompress(
+        reinterpret_cast<uint8_t*>(out.data()), &out_len,
+        reinterpret_cast<const uint8_t*>(stored),
+        static_cast<size_t>(e.stored_len));
+    if (rc != ZlibCodec::Status::kOk || out_len != e.raw_len) {
+      Log::Fatal("FALB: corrupt model -- section %u failed to decompress (%s)",
+                 e.id, ZlibCodec::StatusString(rc));
     }
     if (e.shuffle > 1) {
       if (out.size() % e.shuffle != 0) {

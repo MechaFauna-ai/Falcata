@@ -46,6 +46,7 @@ from .compat import (
     _FalcataCpuCount,
     _FalcataLabelEncoder,
     _FalcataModelBase,
+    _FalcataOutlierBase,
     _FalcataRegressorBase,
     _FalcataValidateData,
     _is_arrow_dataframe,
@@ -1061,6 +1062,10 @@ class FalcataModel(_FalcataModelBase):
         *,
         eval_X: Optional[Union[_FALCATA_ScikitMatrixLike, Tuple[_FALCATA_ScikitMatrixLike]]] = None,
         eval_y: Optional[Union[_FALCATA_LabelType, Tuple[_FALCATA_LabelType]]] = None,
+        offset: Optional[_FALCATA_InitScoreType] = None,
+        exposure: Optional[_FALCATA_InitScoreType] = None,
+        eval_offset: Optional[List[_FALCATA_InitScoreType]] = None,
+        eval_exposure: Optional[List[_FALCATA_InitScoreType]] = None,
     ) -> "FalcataModel":
         """Docstring is set after definition, using a template."""
         params = self._process_params(stage="fit")
@@ -1130,6 +1135,8 @@ class FalcataModel(_FalcataModelBase):
             weight=sample_weight,
             group=group,
             init_score=init_score,
+            offset=offset,
+            exposure=exposure,
             categorical_feature=categorical_feature,
             feature_name=feature_name,
             params=params,
@@ -1173,6 +1180,16 @@ class FalcataModel(_FalcataModelBase):
                         name="eval_init_score",
                         i=i,
                     )
+                    valid_offset = _extract_evaluation_meta_data(
+                        collection=eval_offset,
+                        name="eval_offset",
+                        i=i,
+                    )
+                    valid_exposure = _extract_evaluation_meta_data(
+                        collection=eval_exposure,
+                        name="eval_exposure",
+                        i=i,
+                    )
                     valid_group = _extract_evaluation_meta_data(
                         collection=eval_group,
                         name="eval_group",
@@ -1184,6 +1201,8 @@ class FalcataModel(_FalcataModelBase):
                         weight=valid_weight,
                         group=valid_group,
                         init_score=valid_init_score,
+                        offset=valid_offset,
+                        exposure=valid_exposure,
                         categorical_feature="auto",
                         params=params,
                     )
@@ -1362,6 +1381,8 @@ class FalcataModel(_FalcataModelBase):
         validate_features: bool = False,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -1428,6 +1449,8 @@ class FalcataModel(_FalcataModelBase):
             and not pred_leaf
             and not pred_contrib
             and not pred_interactions
+            and offset is None
+            and exposure is None
             and not validate_features
             and start_iteration == 0
             and num_iteration is None
@@ -1452,6 +1475,8 @@ class FalcataModel(_FalcataModelBase):
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
             pred_interactions=pred_interactions,
+            offset=offset,
+            exposure=exposure,
             validate_features=validate_features,
             **predict_params,
         )
@@ -1624,6 +1649,19 @@ class FalcataModel(_FalcataModelBase):
             raise FalcataNotFittedError("No feature_importances found. Need to call fit beforehand.")
         return self._Booster.feature_importance(importance_type=self.importance_type)  # type: ignore[union-attr]
 
+    def partial_dependence(
+        self,
+        features: Any,
+        X: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Compute 1D, 2D, or k-D partial dependence using Falcata's native C++/CUDA engine."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Model must be fitted before calling partial_dependence.")
+        from .explain import partial_dependence as _partial_dependence  # noqa: PLC0415
+
+        return _partial_dependence(self, features, X=X, **kwargs)
+
     @property
     def feature_name_(self) -> List[str]:
         """:obj:`list` of shape = [n_features]: The names of features.
@@ -1765,6 +1803,10 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
         *,
         eval_X: Optional[Union[_FALCATA_ScikitMatrixLike, Tuple[_FALCATA_ScikitMatrixLike]]] = None,
         eval_y: Optional[Union[_FALCATA_LabelType, Tuple[_FALCATA_LabelType]]] = None,
+        offset: Optional[_FALCATA_InitScoreType] = None,
+        exposure: Optional[_FALCATA_InitScoreType] = None,
+        eval_offset: Optional[List[_FALCATA_InitScoreType]] = None,
+        eval_exposure: Optional[List[_FALCATA_InitScoreType]] = None,
     ) -> "FalcataRegressor":
         """Docstring is inherited from the FalcataModel."""
         super().fit(
@@ -1783,8 +1825,19 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
             categorical_feature=categorical_feature,
             callbacks=callbacks,
             init_model=init_model,
+            offset=offset,
+            exposure=exposure,
+            eval_offset=eval_offset,
+            eval_exposure=eval_exposure,
         )
         return self
+
+    @property
+    def negbin_dispersion_(self) -> Optional[float]:
+        """Fitted or estimated Negative Binomial size/dispersion parameter ``r``, if applicable."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before accessing negbin_dispersion_.")
+        return self._Booster.negbin_dispersion  # type: ignore[union-attr]
 
     _base_doc = FalcataModel.fit.__doc__.replace("self : FalcataModel", "self : FalcataRegressor")  # type: ignore
     _base_doc = (
@@ -1991,6 +2044,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         validate_features: bool = False,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is inherited from the FalcataModel."""
@@ -2031,6 +2086,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         validate_features: bool = False,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Docstring is set after definition, using a template."""
@@ -2273,3 +2330,119 @@ class FalcataRanker(FalcataModel):
     fit.__doc__ = f"""{_before_feature_name}eval_at : list or tuple of int, optional (default=(1, 2, 3, 4, 5))
         The evaluation positions of the specified metric.
     {_feature_name}{_after_feature_name}"""
+
+
+class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
+    """Scikit-learn-compliant GPU/CPU Isolation Forest (drop-in for ``sklearn.ensemble.IsolationForest``).
+
+    Wraps Falcata's native C++/CUDA ``IsolationForest`` while strictly adhering to scikit-learn's
+    estimator contract (no parameter mutation or validation in ``__init__``, full ``validate_data``,
+    ``clone``, ``Pipeline``, ``GridSearchCV``, and ``check_estimator`` compliance).
+    """
+
+    def __init__(
+        self,
+        *,
+        n_estimators: int = 100,
+        max_samples: Union[str, int, float] = "auto",
+        contamination: Union[str, float] = "auto",
+        max_features: Union[int, float] = 1.0,
+        bootstrap: bool = False,
+        n_jobs: Optional[int] = None,
+        random_state: Any = None,
+        verbose: int = 0,
+        warm_start: bool = False,
+        max_depth: Optional[int] = None,
+        min_samples_leaf: int = 1,
+        split_axis: str = "axis_aligned",
+        oblique_num_features: Optional[int] = None,
+        device_type: str = "cpu",
+        gpu_device_id: int = 0,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_samples = max_samples
+        self.contamination = contamination
+        self.max_features = max_features
+        self.bootstrap = bootstrap
+        self.n_jobs = n_jobs
+        self.random_state = random_state
+        self.verbose = verbose
+        self.warm_start = warm_start
+        self.max_depth = max_depth
+        self.min_samples_leaf = min_samples_leaf
+        self.split_axis = split_axis
+        self.oblique_num_features = oblique_num_features
+        self.device_type = device_type
+        self.gpu_device_id = gpu_device_id
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.input_tags.sparse = True
+        tags.input_tags.allow_nan = True
+        return tags
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return hasattr(self, "_impl_") and self._impl_.__sklearn_is_fitted__()
+
+    def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "FalcataIsolationForest":
+        del y
+        X_val = _FalcataValidateData(
+            self,
+            X,
+            accept_sparse=True,
+            ensure_all_finite="allow-nan",
+            ensure_min_samples=2,
+            dtype="numeric",
+            reset=True,
+        )
+        if sample_weight is not None:
+            _FalcataCheckSampleWeight(sample_weight, X_val)
+        from .isolation import IsolationForest as _NativeIsolationForest  # noqa: PLC0415
+
+        impl = _NativeIsolationForest(
+            n_estimators=self.n_estimators,
+            max_samples=self.max_samples,
+            max_depth=self.max_depth,
+            min_samples_leaf=self.min_samples_leaf,
+            split_axis=self.split_axis,
+            oblique_num_features=self.oblique_num_features,
+            contamination=self.contamination,
+            max_features=self.max_features,
+            bootstrap=self.bootstrap,
+            device_type=self.device_type,
+            gpu_device_id=self.gpu_device_id,
+            n_jobs=self.n_jobs,
+            random_state=self.random_state,
+            verbose=self.verbose,
+            warm_start=self.warm_start,
+        )
+        impl.fit(X_val)
+        self._impl_ = impl
+        self.offset_ = impl.offset_
+        self.max_samples_ = impl.max_samples_
+        return self
+
+    def _validate_score_input(self, X: Any) -> Any:
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("This FalcataIsolationForest instance is not fitted yet.")
+        return _FalcataValidateData(
+            self,
+            X,
+            accept_sparse=True,
+            ensure_all_finite="allow-nan",
+            ensure_min_samples=0,
+            dtype="numeric",
+            reset=False,
+        )
+
+    def score_samples(self, X: Any) -> np.ndarray:
+        X_val = self._validate_score_input(X)
+        return self._impl_.score_samples(X_val)
+
+    def decision_function(self, X: Any) -> np.ndarray:
+        X_val = self._validate_score_input(X)
+        return self._impl_.decision_function(X_val)
+
+    def predict(self, X: Any) -> np.ndarray:
+        X_val = self._validate_score_input(X)
+        return self._impl_.predict(X_val)

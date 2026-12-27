@@ -1,0 +1,111 @@
+{
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu_model": "NVIDIA GeForce RTX 5090",
+        "falcata_version": "1.5.0",
+        "ranger_version": "0.18.0"
+    },
+    "methylation_500x500k": {
+        "n_train": 400,
+        "n_test": 100,
+        "p": 500000,
+        "mtry": 707,
+        "n_planted": 50,
+        "n_trees": 100,
+        "falcata_rf_cpu": {
+            "bin_s": 3.9306,
+            "train_median_s": 9.8924,
+            "e2e_s": 13.823,
+            "test_mse": 77.007,
+            "recovered_top2x": 0
+        },
+        "falcata_rf_cuda_resident": {
+            "bin_s": 2.9616,
+            "train_median_s": 8.7027,
+            "e2e_s": 11.6643,
+            "test_mse": 75.779,
+            "recovered_top2x": 1
+        },
+        "falcata_rf_cuda_streaming": {
+            "bin_s": 2.8859,
+            "train_median_s": 8.97,
+            "e2e_s": 11.8559,
+            "test_mse": 75.779,
+            "recovered_top2x": 1
+        },
+        "ranger_cpu_24t": {
+            "train_median_s": 25.107,
+            "test_mse": 78.392318,
+            "oob_mse": 83.693439,
+            "recovered_top2x": 1
+        }
+    },
+    "mtry_scaling_p20k": [
+        {
+            "p": 20000,
+            "mtry": 50,
+            "falcata_cpu_s": 3.2188,
+            "falcata_cuda_s": 0.437,
+            "ranger_cpu_s": 0.739
+        },
+        {
+            "p": 20000,
+            "mtry": 141,
+            "falcata_cpu_s": 3.2936,
+            "falcata_cuda_s": 0.4657,
+            "ranger_cpu_s": 0.782
+        },
+        {
+            "p": 20000,
+            "mtry": 500,
+            "falcata_cpu_s": 3.6527,
+            "falcata_cuda_s": 0.6559,
+            "ranger_cpu_s": 0.955
+        },
+        {
+            "p": 20000,
+            "mtry": 1000,
+            "falcata_cpu_s": 3.9772,
+            "falcata_cuda_s": 0.9179,
+            "ranger_cpu_s": 1.171
+        },
+        {
+            "p": 20000,
+            "mtry": 2000,
+            "falcata_cpu_s": 5.3013,
+            "falcata_cuda_s": 1.5499,
+            "ranger_cpu_s": 1.652
+        }
+    ],
+    "width_scaling_mtry150": [
+        {
+            "p": 5000,
+            "mtry": 150,
+            "falcata_cpu_s": 3.2776,
+            "falcata_cuda_s": 0.3214,
+            "ranger_cpu_s": 0.253
+        },
+        {
+            "p": 20000,
+            "mtry": 150,
+            "falcata_cpu_s": 3.2914,
+            "falcata_cuda_s": 0.4649,
+            "ranger_cpu_s": 0.787
+        },
+        {
+            "p": 100000,
+            "mtry": 150,
+            "falcata_cpu_s": 4.237,
+            "falcata_cuda_s": 1.7086,
+            "ranger_cpu_s": 3.618
+        },
+        {
+            "p": 250000,
+            "mtry": 150,
+            "falcata_cpu_s": 5.7157,
+            "falcata_cuda_s": 3.7897,
+            "ranger_cpu_s": 8.951
+        }
+    ]
+}

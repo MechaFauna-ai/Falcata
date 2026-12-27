@@ -18,6 +18,8 @@ namespace Falcata {
 constexpr int32_t kSurvivalCriterionLogRank = 0;       // Exact Mantel-Haenszel log-rank test (Ishwaran et al., 2008)
 constexpr int32_t kSurvivalCriterionLogRankScore = 1;  // Martingale / log-rank score (Hothorn & Lausen, 2003)
 constexpr int32_t kSurvivalCriterionBreslow = 2;       // Gehan-Breslow / risk-set-weighted log-rank
+constexpr int32_t kSurvivalCriterionCIndex = 3;        // Exact Harrell's C-index split rule (Schmid et al., 2016)
+constexpr int32_t kSurvivalCriterionMaxstat = 4;       // Maximally selected rank statistics (Wright et al., 2017)
 
 constexpr int32_t kSurvivalMaxDepth = 20;
 constexpr int32_t kSurvivalMaxBins = 255;     // 0..254 finite bins, 255 = NaN bin
@@ -32,6 +34,13 @@ struct CUDADeviceSurvivalForestDeleter {
   void operator()(CUDADeviceSurvivalForest* ptr) const noexcept;
 };
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+struct MetalDeviceSurvivalForest;
+struct MetalDeviceSurvivalForestDeleter {
+  void operator()(MetalDeviceSurvivalForest* ptr) const noexcept;
+};
+#endif  // USE_METAL
 
 struct SurvivalForestConfig {
   int32_t num_trees = 100;
@@ -52,7 +61,37 @@ struct SurvivalForestConfig {
   int32_t gpu_device_id = 0;
   uint64_t seed = 42;
   int32_t num_threads = 0;
+  // Maximally selected rank statistics (criterion == kSurvivalCriterionMaxstat) options.
+  double maxstat_minprop = 0.1;  // Trim candidate splits outside [minprop, 1 - minprop]
+  double maxstat_alpha = 0.5;    // Significance threshold (adjusted p <= alpha; 1.0 = no threshold)
+  // Optional multi-omics feature blocks (blockForest, Hornung & Wright 2019).
+  // Empty feature_blocks disables block mode and uses uniform colsample_fraction.
+  std::vector<int32_t> feature_blocks;  // length ncol; block id in [0, num_blocks)
+  std::vector<double> block_weights;    // empty (all 1.0) or length num_blocks (>= 0, at least one > 0)
+  std::vector<int32_t> block_mtry;      // empty (ceil(sqrt(|B_b|))) or length num_blocks
 };
+
+// Precomputed multi-omics feature block sampling plan shared by CPU and CUDA.
+struct SurvivalBlockPlan {
+  bool enabled = false;
+  int32_t ncol = 0;
+  int32_t total_mtry = 0;
+  std::vector<std::vector<int32_t>> block_features;  // features belonging to each block
+  std::vector<int32_t> block_mtry;                   // sampled feature count per block
+  std::vector<double> feat_weight;                   // length ncol; split-score multiplier per feature
+};
+
+// Build and validate a SurvivalBlockPlan from SurvivalForestConfig.
+void BuildSurvivalBlockPlan(const SurvivalForestConfig& cfg,
+                            int32_t ncol,
+                            SurvivalBlockPlan* out_plan);
+
+// Deterministic per-node feature sampling (uniform or per-block) shared identically by CPU and CUDA.
+void SampleNodeFeaturesDeterministic(uint32_t key_lo, uint32_t key_hi,
+                                     int32_t tree_id, int32_t node_id,
+                                     const SurvivalBlockPlan& plan,
+                                     int32_t* out_feats,
+                                     std::vector<std::pair<uint32_t, int32_t>>* scratch);
 
 struct SurvivalForestModel {
   int32_t num_trees = 0;
@@ -112,6 +151,9 @@ struct SurvivalForestModel {
 #ifdef USE_CUDA
   mutable std::unique_ptr<CUDADeviceSurvivalForest, CUDADeviceSurvivalForestDeleter> device_forest;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  mutable std::unique_ptr<MetalDeviceSurvivalForest, MetalDeviceSurvivalForestDeleter> metal_forest;
+#endif  // USE_METAL
 };
 
 // Preprocessed binned dataset sorted in descending survival time order (largest time first).
@@ -238,6 +280,29 @@ double ComputeSurvivalConcordanceIndex(const double* time,
                                        const double* sample_weight,
                                        int64_t nrow);
 
+// Compute exact O(N log N) Uno et al. (2011) IPCW Concordance Index.
+// Uses training data to estimate censoring distribution G(t) via reverse Kaplan-Meier.
+// If tau > 0 and finite, restricts evaluated events to test_time < tau (matching scikit-survival).
+double ComputeSurvivalUnoConcordanceIndex(const double* train_time,
+                                          const uint8_t* train_event,
+                                          int64_t nrow_train,
+                                          const double* test_time,
+                                          const uint8_t* test_event,
+                                          const double* risk_score,
+                                          int64_t nrow_test,
+                                          double tau);
+
+// Compute Breslow cumulative baseline hazard H_0(t) from Cox log-risk scores eta_i = f(x_i)
+// on unique training event times (optionally capped to max_time_grid knots when > 0).
+void ComputeSurvivalBreslowBaseline(const double* train_time,
+                                    const uint8_t* train_event,
+                                    const double* train_log_risk,
+                                    const double* sample_weight,
+                                    int64_t nrow_train,
+                                    int32_t max_time_grid,
+                                    std::vector<double>* out_time_grid,
+                                    std::vector<double>* out_baseline_chf);
+
 // Compute Graf et al. (1999) IPCW Integrated Brier Score across time_grid[0..num_times-1].
 // surv_probs is row-major [nrow_test * num_times] predicted survival probabilities in [0, 1].
 double ComputeSurvivalIntegratedBrierScore(const double* train_time,
@@ -283,6 +348,27 @@ void PredictSurvivalForestCurveCUDA(const SurvivalForestModel& model,
                                     bool survival_mode,
                                     double* out_curve);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+void FitSurvivalForestMetal(const SurvivalBinnedData& binned,
+                            const SurvivalForestConfig& cfg,
+                            int32_t num_threads,
+                            SurvivalForestModel* model,
+                            std::vector<int32_t>* out_tree_attempts);
+
+void PredictSurvivalForestRiskMetal(const SurvivalForestModel& model,
+                                    const float* data_row_major,
+                                    int64_t nrow,
+                                    int32_t ncol,
+                                    double* out_risk);
+
+void PredictSurvivalForestCurveMetal(const SurvivalForestModel& model,
+                                     const float* data_row_major,
+                                     int64_t nrow,
+                                     int32_t ncol,
+                                     bool survival_mode,
+                                     double* out_curve);
+#endif  // USE_METAL
 
 }  // namespace Falcata
 
