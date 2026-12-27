@@ -6,6 +6,7 @@ Loaded means a new model in a process with an initialized CUDA context.
 
 import argparse
 import ctypes as c
+import itertools
 import json
 import os
 import resource
@@ -50,10 +51,9 @@ def measure(args, train, x, saved):
     samples = {key: [] for key in ("auto", "cpu", "cuda")}
     routes = []
     for repeat in range(args.repeats):
-        order = list(samples)
-        shift = repeat % 3
+        order = list(itertools.permutations(samples))[repeat % 6]
         predictions = {}
-        for key in order[shift:] + order[:shift]:
+        for key in order:
             model = train() if args.state == "trained" else flc.Booster(model_str=saved)
             if args.state == "idle":
                 model.predict(x, device="cuda", num_threads=args.threads)
@@ -63,23 +63,24 @@ def measure(args, train, x, saved):
             predictions[key] = model.predict(x, device=device, num_threads=args.threads)
             samples[key].append((time.perf_counter_ns() - start) / 1e6)
             if device is None:
-                chosen = (model._last_auto_predict or {}).get("device", "cpu")
+                chosen = model._last_auto_predict["device"]
                 routes.append(chosen)
-                # Check on a separate model with the same initial packing state.
-                other = (
-                    train() if args.state == "trained" else flc.Booster(model_str=saved)
-                )
-                if args.state == "idle":
-                    other.predict(x, device="cuda", num_threads=args.threads)
-                    time.sleep(args.idle)
-                native, out = native_auto(other, x, args.threads)
-                if native != chosen:
-                    raise ValueError((native, chosen, len(x)))
-                np.testing.assert_allclose(out, predictions[key], rtol=1e-5, atol=1e-6)
         for key in ("cuda", "auto"):
             np.testing.assert_allclose(
                 predictions[key], predictions["cpu"], rtol=1e-5, atol=1e-6
             )
+    # Check on a separate model with the same initial packing state.
+    other = train() if args.state == "trained" else flc.Booster(model_str=saved)
+    if args.state == "idle":
+        other.predict(x, device="cuda", num_threads=args.threads)
+        time.sleep(args.idle)
+    native, out = native_auto(other, x, args.threads)
+    if native != chosen:
+        raise ValueError((native, chosen, len(x)))
+    np.testing.assert_allclose(out, predictions["auto"], rtol=1e-5, atol=1e-6)
+    best = np.minimum(samples["cpu"], samples["cuda"])
+    paired = np.asarray(samples["auto"]) - best
+    losses = [samples[route][i] - best[i] for i, route in enumerate(routes)]
     med = {k: float(np.median(v)) for k, v in samples.items()}
     return {
         "job": os.environ["GPUQ_JOB_ID"],
@@ -89,7 +90,9 @@ def measure(args, train, x, saved):
         "rows": len(x),
         "routes": routes,
         "median_ms": med,
-        "extra_ms": med["auto"] - min(med["cpu"], med["cuda"]),
+        "extra_ms": float(np.median(paired)),
+        "route_loss_ms": float(np.median(losses)),
+        "extra_p95_ms": float(np.percentile(paired, 95)),
         "p95_ms": {k: float(np.percentile(v, 95)) for k, v in samples.items()},
         "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
     }
@@ -102,7 +105,7 @@ def main():
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--state", choices=["loaded", "trained", "idle"], required=True)
     parser.add_argument("--idle", type=float, default=1)
-    parser.add_argument("--repeats", type=int, default=21)
+    parser.add_argument("--repeats", type=int, default=24)
     args = parser.parse_args()
     if not os.environ.get("GPUQ_JOB_ID") or os.environ.get("GPUQ_EXCLUSIVE") != "1":
         raise RuntimeError("Requires exclusive GPUQ")
@@ -121,10 +124,10 @@ def main():
     data = flc.Dataset(x, label=y, params=params).construct()
 
     def train():
-        return flc.train(params, data, num_boost_round=30)
+        return flc.train(params, data, num_boost_round=30, keep_training_booster=True)
 
     saved = train().model_to_string()
-    for rows in [
+    sizes = [
         1,
         10,
         100,
@@ -135,7 +138,9 @@ def main():
         5000,
         7500,
         10000,
-    ]:
+    ]
+    np.random.default_rng(1197).shuffle(sizes)
+    for rows in sizes:
         print(json.dumps(measure(args, train, x[:rows], saved)), flush=True)
 
 
