@@ -58,6 +58,7 @@ def test_device_alias_is_respected(which):
     assert "device_type is unset" not in res.stdout + res.stderr
 
 
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires a CUDA build")
 @pytest.mark.parametrize("which", ["ensemble", "diverse"])
 def test_explicit_cuda_still_fails_without_a_gpu(which):
     res = _run_without_gpu(which, "cuda")
