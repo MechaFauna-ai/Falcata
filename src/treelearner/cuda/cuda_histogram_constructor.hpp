@@ -1683,6 +1683,10 @@ class CUDAHistogramConstructor {
    *  selects the contention-free construct body on the batched compact path
    *  (non-quantized only; FALCATA_BATCH_REGHIST=0 disables) */
   bool construct_reg_bins_ = false;
+  /*! \brief whether construct_reg_bins_ also covers the pre-scaled fixed-point construct. Not on an integrated GPU:
+   *  the register body has one row per thread in flight, and there waits for memory longer than the eight-row batches
+   *  of the shared-memory body (FixedHistPlanes) take for their atomics. Integer sums: bit-identical either way */
+  bool fixed_reg_bins_ = true;
 
   // FALCATA_DEBUG=diag: the batched quantized construct kernel last logged
   const char* construct_diag_kernel_ = nullptr;

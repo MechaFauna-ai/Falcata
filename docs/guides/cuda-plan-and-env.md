@@ -91,7 +91,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `compact_prefill` | **`off`** | Legacy side-stream compact-view prefill (superseded by `compact_prefill_dt`). |
 | `compact_prefill_dt` | `on` | Modernized double-buffered async compact-view prefill compatible with `device_tree`, `pair_code5`, and `async_tree_start`. |
 | `row_batch` | `on` | Batch 8 rows of index/grad/bin loads per thread in quantized histogram construct. |
-| `batch_reghist` | `on` | Register-tiled batched histogram construct. |
+| `batch_reghist` | `on` | Register-tiled batched histogram construct (on an integrated GPU, not for the fixed-point construct). |
 | `gh_interleave` | `on` | Interleaved packed `(grad, hess)` layout. |
 | `partition_pack_gh` | `on` (auto) | Maintain a partition-ordered `(grad, hess)` ping-pong buffer alongside row indices for coalesced L2-spilling gathers (`:on` forces everywhere, `:off` disables). |
 | `small_leaf_construct` | `on` | Direct-kernel quantized construct for small leaves (≤ 1024 rows). |
