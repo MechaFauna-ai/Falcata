@@ -673,10 +673,7 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
         value = ctypes.c_int()
         uma = True
         for attribute in (18, 88, 100, 99):
-            if (
-                runtime.cudaDeviceGetAttribute(ctypes.byref(value), attribute, device)
-                != 0
-            ):
+            if runtime.cudaDeviceGetAttribute(ctypes.byref(value), attribute, device) != 0:
                 runtime.cudaGetLastError()
                 uma = False
                 break
@@ -709,7 +706,7 @@ def test_device_chunked_odd_parity_bit_identical_cuda(dtype, max_bin, tmp_path, 
         )
         records = routes()
         assert [record[0] for record in records] == [0, 137, 290, 513]
-        for (start, reads, writes, uploaded, downloaded), part in zip(records, splits):
+        for (start, reads, writes, uploaded, downloaded), part in zip(records, splits, strict=True):
             direct = uma and start % 2 == 0
             assert (reads, writes, uploaded) == (len(part), len(part) if direct else 0, 0)
             assert (downloaded == 0) == direct
