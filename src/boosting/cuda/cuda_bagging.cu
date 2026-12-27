@@ -295,6 +295,61 @@ __global__ void BaggingBlockScatterKernel(const data_size_t num_data,
   }
 }
 
+namespace {
+
+data_size_t FinishFusedBagging(const data_size_t num_data,
+                               const int fused_blocks,
+                               uint32_t* keep_mask,
+                               data_size_t* block_counts,
+                               data_size_t* out_indices,
+                               data_size_t* pinned_bag_cnt,
+                               data_size_t* mapped_bag_cnt_device) {
+  const bool use_mapped_readback =
+      pinned_bag_cnt != nullptr && mapped_bag_cnt_device != nullptr && FalcataPlan::Get().readback_kernel;
+  data_size_t* mapped_dst = use_mapped_readback ? mapped_bag_cnt_device : nullptr;
+  const bool pdl = PdlLevelChainEnabled();
+  LaunchLevelChainKernel(pdl, BaggingBlockBaseKernel, dim3(1), dim3(kBagBaseBlock), 0, nullptr, fused_blocks,
+                         block_counts, mapped_dst);
+  LaunchLevelChainKernel(pdl, BaggingBlockScatterKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr,
+                         num_data, keep_mask, block_counts, out_indices);
+  if (use_mapped_readback) {
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
+    return *pinned_bag_cnt;
+  }
+  if (pinned_bag_cnt != nullptr) {
+    CopyFromCUDADeviceToHostAsync<data_size_t>(pinned_bag_cnt, block_counts + fused_blocks, 1, nullptr, __FILE__,
+                                               __LINE__);
+    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
+    return *pinned_bag_cnt;
+  }
+  data_size_t fused_bag_cnt = 0;
+  CopyFromCUDADeviceToHost<data_size_t>(&fused_bag_cnt, block_counts + fused_blocks, 1, __FILE__, __LINE__);
+  return fused_bag_cnt;
+}
+
+data_size_t FinishUnfusedBagging(const data_size_t num_data,
+                                 const int num_blocks,
+                                 const size_t padded,
+                                 data_size_t* flags,
+                                 CUDAVector<data_size_t>* block_buffer,
+                                 data_size_t* out_indices,
+                                 data_size_t* pinned_bag_cnt) {
+  constexpr int kBlock = GLOBAL_PREFIX_SUM_BLOCK_SIZE;
+  ShufflePrefixSumGlobal<data_size_t>(flags, padded, block_buffer->RawData());
+  BaggingScatterKernel<<<num_blocks, kBlock>>>(num_data, flags, out_indices);
+  if (pinned_bag_cnt != nullptr) {
+    CopyFromCUDADeviceToHostAsync<data_size_t>(pinned_bag_cnt, flags + (num_data - 1), 1, nullptr, __FILE__, __LINE__);
+    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
+    return *pinned_bag_cnt;
+  }
+  data_size_t bag_cnt = 0;
+  CopyFromCUDADeviceToHost<data_size_t>(&bag_cnt, flags + (num_data - 1), 1, __FILE__, __LINE__);
+  return bag_cnt;
+}
+
+}  // namespace
+
 data_size_t CUDABaggingSample(const data_size_t num_data,
                               const double bagging_fraction,
                               const int iter,
@@ -321,33 +376,14 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
     }
     uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
     data_size_t* block_counts = block_buffer->RawData();
-    const bool use_mapped_readback =
-        pinned_bag_cnt != nullptr && mapped_bag_cnt_device != nullptr && FalcataPlan::Get().readback_kernel;
-    data_size_t* mapped_dst = use_mapped_readback ? mapped_bag_cnt_device : nullptr;
     // cuda_plan key pdl_level_chain: the count (after the gradients), the base and the scatter as programmatic
     // dependents of the kernel before each
     const bool pdl = PdlLevelChainEnabled();
     LaunchLevelChainKernel(pdl, BaggingBlockCountKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr, num_data,
                            row_offset, static_cast<float>(bagging_fraction), iter, static_cast<uint32_t>(seed),
                            keep_mask, block_counts);
-    LaunchLevelChainKernel(pdl, BaggingBlockBaseKernel, dim3(1), dim3(kBagBaseBlock), 0, nullptr, fused_blocks,
-                           block_counts, mapped_dst);
-    LaunchLevelChainKernel(pdl, BaggingBlockScatterKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr,
-                           num_data, keep_mask, block_counts, out_indices);
-    if (use_mapped_readback) {
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
-      SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
-      return *pinned_bag_cnt;
-    }
-    if (pinned_bag_cnt != nullptr) {
-      CopyFromCUDADeviceToHostAsync<data_size_t>(pinned_bag_cnt, block_counts + fused_blocks, 1, nullptr, __FILE__,
-                                                 __LINE__);
-      SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
-      return *pinned_bag_cnt;
-    }
-    data_size_t fused_bag_cnt = 0;
-    CopyFromCUDADeviceToHost<data_size_t>(&fused_bag_cnt, block_counts + fused_blocks, 1, __FILE__, __LINE__);
-    return fused_bag_cnt;
+    return FinishFusedBagging(num_data, fused_blocks, keep_mask, block_counts, out_indices,
+                              pinned_bag_cnt, mapped_bag_cnt_device);
   }
   constexpr int kBlock = GLOBAL_PREFIX_SUM_BLOCK_SIZE;
   const int num_blocks = CUDABlockCount(num_data, kBlock);
@@ -365,19 +401,283 @@ data_size_t CUDABaggingSample(const data_size_t num_data,
 
   BaggingFlagKernel<<<num_blocks, kBlock>>>(num_data, row_offset, static_cast<float>(bagging_fraction),
                                             iter, static_cast<uint32_t>(seed), flags);
-  ShufflePrefixSumGlobal<data_size_t>(flags, padded, block_buffer->RawData());
-  BaggingScatterKernel<<<num_blocks, kBlock>>>(num_data, flags, out_indices);
+  return FinishUnfusedBagging(num_data, num_blocks, padded, flags, block_buffer, out_indices, pinned_bag_cnt);
+}
 
-  // The only host round trip left is these 4 bytes: GBDT needs the count to
-  // split the score update into its in-bag and out-of-bag halves.
-  if (pinned_bag_cnt != nullptr) {
-    CopyFromCUDADeviceToHostAsync<data_size_t>(pinned_bag_cnt, flags + (num_data - 1), 1, nullptr, __FILE__, __LINE__);
-    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);
-    return *pinned_bag_cnt;
+namespace {
+
+__global__ void BalancedBaggingFlagKernel(const data_size_t num_data,
+                                          const data_size_t row_offset,
+                                          const label_t* __restrict__ labels,
+                                          const float pos_fraction,
+                                          const float neg_fraction,
+                                          const int iter,
+                                          const uint32_t seed,
+                                          data_size_t* __restrict__ flags) {
+  const data_size_t i = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (i >= num_data) {
+    return;
   }
-  data_size_t bag_cnt = 0;
-  CopyFromCUDADeviceToHost<data_size_t>(&bag_cnt, flags + (num_data - 1), 1, __FILE__, __LINE__);
-  return bag_cnt;
+  const float frac = (labels[i] > 0) ? pos_fraction : neg_fraction;
+  flags[i] = BagKeep(i + row_offset, frac, iter, seed) ? 1 : 0;
+}
+
+__global__ void BalancedBaggingBlockCountKernel(const data_size_t num_data,
+                                                const data_size_t row_offset,
+                                                const label_t* __restrict__ labels,
+                                                const float pos_fraction,
+                                                const float neg_fraction,
+                                                const int iter,
+                                                const uint32_t seed,
+                                                uint32_t* __restrict__ keep_mask,
+                                                data_size_t* __restrict__ block_counts) {
+  // Wait for prior kernel before reading global labels memory (PDL contract).
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  __shared__ uint32_t s_masks[kBagWarpsPerTile];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * kBagTile + static_cast<int64_t>(threadIdx.x);
+
+  bool keeps[kBagItemsPerThread];
+#pragma unroll
+  for (int item = 0; item < kBagItemsPerThread; ++item) {
+    const int64_t i64 = base + static_cast<int64_t>(item) * kBagThreads;
+    if (i64 < num_data) {
+      const float frac = (labels[i64] > 0) ? pos_fraction : neg_fraction;
+      keeps[item] = BagKeep(static_cast<data_size_t>(i64) + row_offset, frac, iter, seed);
+    } else {
+      keeps[item] = false;
+    }
+  }
+#pragma unroll
+  for (int item = 0; item < kBagItemsPerThread; ++item) {
+    const uint32_t mask = __ballot_sync(0xffffffffu, keeps[item]);
+    if (lane == 0) {
+      s_masks[item * kBagWarpsPerBlock + warp] = mask;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t m = s_masks[lane];
+    keep_mask[static_cast<size_t>(blockIdx.x) * kBagWarpsPerTile + static_cast<size_t>(lane)] = m;
+    int sum = __popc(m);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+      block_counts[blockIdx.x] = static_cast<data_size_t>(sum);
+    }
+  }
+}
+
+// Find unique non-empty query q in [lo, hi] with query_boundaries[q] <= row < query_boundaries[q + 1].
+__device__ __forceinline__ data_size_t FindQueryForRow(const data_size_t* __restrict__ query_boundaries,
+                                                       data_size_t lo,
+                                                       data_size_t hi,
+                                                       const data_size_t row) {
+  while (lo < hi) {
+    const data_size_t mid = lo + ((hi - lo) >> 1);
+    if (query_boundaries[mid + 1] <= row) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+__global__ void QueryBaggingFlagKernel(const data_size_t num_data,
+                                       const data_size_t num_queries,
+                                       const data_size_t* __restrict__ query_boundaries,
+                                       const float bagging_fraction,
+                                       const int iter,
+                                       const uint32_t seed,
+                                       data_size_t* __restrict__ flags) {
+  const data_size_t i = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (i >= num_data) {
+    return;
+  }
+  const data_size_t q = FindQueryForRow(query_boundaries, 0, num_queries - 1, i);
+  flags[i] = BagKeep(q, bagging_fraction, iter, seed) ? 1 : 0;
+}
+
+__global__ void QueryBaggingBlockCountKernel(const data_size_t num_data,
+                                             const data_size_t num_queries,
+                                             const data_size_t* __restrict__ query_boundaries,
+                                             const float bagging_fraction,
+                                             const int iter,
+                                             const uint32_t seed,
+                                             uint32_t* __restrict__ keep_mask,
+                                             data_size_t* __restrict__ block_counts) {
+  // Wait for prior kernel before reading global query_boundaries memory (PDL contract).
+  PdlWaitForProducer();
+  PdlLaunchDependents();
+  __shared__ uint32_t s_masks[kBagWarpsPerTile];
+  __shared__ data_size_t s_q_lo;
+  __shared__ data_size_t s_q_hi;
+  __shared__ int s_single_keep;
+
+  const int64_t tile_start64 = static_cast<int64_t>(blockIdx.x) * kBagTile;
+  if (threadIdx.x == 0) {
+    const data_size_t first_row = static_cast<data_size_t>(tile_start64);
+    const int64_t last64 = tile_start64 + kBagTile - 1;
+    const data_size_t last_row = static_cast<data_size_t>(last64 < num_data ? last64 : (num_data - 1));
+    const data_size_t q_lo = FindQueryForRow(query_boundaries, 0, num_queries - 1, first_row);
+    const data_size_t q_hi = FindQueryForRow(query_boundaries, q_lo, num_queries - 1, last_row);
+    s_q_lo = q_lo;
+    s_q_hi = q_hi;
+    s_single_keep = (q_lo == q_hi) ? (BagKeep(q_lo, bagging_fraction, iter, seed) ? 1 : 0) : -1;
+  }
+  __syncthreads();
+
+  const data_size_t q_lo = s_q_lo;
+  const data_size_t q_hi = s_q_hi;
+  const int single_keep = s_single_keep;
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int64_t base = tile_start64 + static_cast<int64_t>(threadIdx.x);
+
+  bool keeps[kBagItemsPerThread];
+#pragma unroll
+  for (int item = 0; item < kBagItemsPerThread; ++item) {
+    const int64_t i64 = base + static_cast<int64_t>(item) * kBagThreads;
+    if (i64 < num_data) {
+      if (single_keep >= 0) {
+        keeps[item] = (single_keep != 0);
+      } else {
+        const data_size_t q = FindQueryForRow(query_boundaries, q_lo, q_hi, static_cast<data_size_t>(i64));
+        keeps[item] = BagKeep(q, bagging_fraction, iter, seed);
+      }
+    } else {
+      keeps[item] = false;
+    }
+  }
+#pragma unroll
+  for (int item = 0; item < kBagItemsPerThread; ++item) {
+    const uint32_t mask = __ballot_sync(0xffffffffu, keeps[item]);
+    if (lane == 0) {
+      s_masks[item * kBagWarpsPerBlock + warp] = mask;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t m = s_masks[lane];
+    keep_mask[static_cast<size_t>(blockIdx.x) * kBagWarpsPerTile + static_cast<size_t>(lane)] = m;
+    int sum = __popc(m);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+      block_counts[blockIdx.x] = static_cast<data_size_t>(sum);
+    }
+  }
+}
+
+}  // namespace
+
+data_size_t CUDABalancedBaggingSample(const data_size_t num_data,
+                                      const label_t* d_labels,
+                                      const double pos_bagging_fraction,
+                                      const double neg_bagging_fraction,
+                                      const int iter,
+                                      const int seed,
+                                      CUDAVector<data_size_t>* scratch,
+                                      CUDAVector<data_size_t>* block_buffer,
+                                      data_size_t* out_indices,
+                                      data_size_t* pinned_bag_cnt,
+                                      data_size_t* mapped_bag_cnt_device,
+                                      const data_size_t row_offset) {
+  if (num_data <= 0) {
+    return 0;
+  }
+  CHECK_NOTNULL(d_labels);
+  const float pos_f = static_cast<float>(pos_bagging_fraction);
+  const float neg_f = static_cast<float>(neg_bagging_fraction);
+  if (FalcataPlan::Get().bagging_fused_scan) {
+    const int fused_blocks = CUDABlockCount(num_data, kBagTile);
+    const size_t mask_words = static_cast<size_t>(fused_blocks) * kBagWarpsPerTile;
+    if (scratch->Size() < mask_words) {
+      scratch->ResizeDiscard(mask_words);
+    }
+    if (block_buffer->Size() < static_cast<size_t>(fused_blocks) + 1) {
+      block_buffer->ResizeDiscard(static_cast<size_t>(fused_blocks) + 1);
+    }
+    uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
+    data_size_t* block_counts = block_buffer->RawData();
+    const bool pdl = PdlLevelChainEnabled();
+    LaunchLevelChainKernel(pdl, BalancedBaggingBlockCountKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr,
+                           num_data, row_offset, d_labels, pos_f, neg_f, iter, static_cast<uint32_t>(seed),
+                           keep_mask, block_counts);
+    return FinishFusedBagging(num_data, fused_blocks, keep_mask, block_counts, out_indices,
+                              pinned_bag_cnt, mapped_bag_cnt_device);
+  }
+  constexpr int kBlock = GLOBAL_PREFIX_SUM_BLOCK_SIZE;
+  const int num_blocks = CUDABlockCount(num_data, kBlock);
+  const size_t padded = static_cast<size_t>(num_blocks) * kBlock;
+  if (scratch->Size() < padded) {
+    scratch->ResizeDiscard(padded);
+  }
+  if (block_buffer->Size() < static_cast<size_t>(num_blocks) + 1) {
+    block_buffer->ResizeDiscard(static_cast<size_t>(num_blocks) + 1);
+  }
+  data_size_t* flags = scratch->RawData();
+  SetCUDAMemory<data_size_t>(flags + num_data, 0, padded - num_data, __FILE__, __LINE__);
+  BalancedBaggingFlagKernel<<<num_blocks, kBlock>>>(num_data, row_offset, d_labels, pos_f, neg_f,
+                                                    iter, static_cast<uint32_t>(seed), flags);
+  return FinishUnfusedBagging(num_data, num_blocks, padded, flags, block_buffer, out_indices, pinned_bag_cnt);
+}
+
+data_size_t CUDABaggingByQuerySample(const data_size_t num_data,
+                                     const data_size_t num_queries,
+                                     const data_size_t* d_query_boundaries,
+                                     const double bagging_fraction,
+                                     const int iter,
+                                     const int seed,
+                                     CUDAVector<data_size_t>* scratch,
+                                     CUDAVector<data_size_t>* block_buffer,
+                                     data_size_t* out_indices,
+                                     data_size_t* pinned_bag_cnt,
+                                     data_size_t* mapped_bag_cnt_device) {
+  if (num_data <= 0 || num_queries <= 0) {
+    return 0;
+  }
+  CHECK_NOTNULL(d_query_boundaries);
+  const float frac_f = static_cast<float>(bagging_fraction);
+  if (FalcataPlan::Get().bagging_fused_scan) {
+    const int fused_blocks = CUDABlockCount(num_data, kBagTile);
+    const size_t mask_words = static_cast<size_t>(fused_blocks) * kBagWarpsPerTile;
+    if (scratch->Size() < mask_words) {
+      scratch->ResizeDiscard(mask_words);
+    }
+    if (block_buffer->Size() < static_cast<size_t>(fused_blocks) + 1) {
+      block_buffer->ResizeDiscard(static_cast<size_t>(fused_blocks) + 1);
+    }
+    uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
+    data_size_t* block_counts = block_buffer->RawData();
+    const bool pdl = PdlLevelChainEnabled();
+    LaunchLevelChainKernel(pdl, QueryBaggingBlockCountKernel, dim3(fused_blocks), dim3(kBagThreads), 0, nullptr,
+                           num_data, num_queries, d_query_boundaries, frac_f, iter, static_cast<uint32_t>(seed),
+                           keep_mask, block_counts);
+    return FinishFusedBagging(num_data, fused_blocks, keep_mask, block_counts, out_indices,
+                              pinned_bag_cnt, mapped_bag_cnt_device);
+  }
+  constexpr int kBlock = GLOBAL_PREFIX_SUM_BLOCK_SIZE;
+  const int num_blocks = CUDABlockCount(num_data, kBlock);
+  const size_t padded = static_cast<size_t>(num_blocks) * kBlock;
+  if (scratch->Size() < padded) {
+    scratch->ResizeDiscard(padded);
+  }
+  if (block_buffer->Size() < static_cast<size_t>(num_blocks) + 1) {
+    block_buffer->ResizeDiscard(static_cast<size_t>(num_blocks) + 1);
+  }
+  data_size_t* flags = scratch->RawData();
+  SetCUDAMemory<data_size_t>(flags + num_data, 0, padded - num_data, __FILE__, __LINE__);
+  QueryBaggingFlagKernel<<<num_blocks, kBlock>>>(num_data, num_queries, d_query_boundaries, frac_f,
+                                                 iter, static_cast<uint32_t>(seed), flags);
+  return FinishUnfusedBagging(num_data, num_blocks, padded, flags, block_buffer, out_indices, pinned_bag_cnt);
 }
 
 namespace {
