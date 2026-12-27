@@ -13,38 +13,40 @@ import resource
 import time
 from pathlib import Path
 
-import falcata as flc
 import numpy as np
 from scipy.sparse import csr_matrix
 
+import falcata as flc
+
 
 def timed(fn):
+    """Return the result and elapsed milliseconds."""
     start = time.perf_counter_ns()
     result = fn()
     return result, (time.perf_counter_ns() - start) / 1e6
 
 
 def run(args):
+    """Compare the selected build with optional reference predictions."""
     job = os.environ["GPUQ_JOB_ID"]
     if os.environ.get("GPUQ_EXCLUSIVE") != "1":
         raise RuntimeError("Requires exclusive GPUQ")
     args.output.mkdir(parents=True, exist_ok=False)
-    x = np.load(args.data / "X_train.npy", mmap_mode="r")[: args.rows].astype(
-        np.float32
-    )
+    x = np.load(args.data / "X_train.npy", mmap_mode="r")[: args.rows].astype(np.float32)
     y = np.load(args.data / "y_train.npy")[: len(x)].ravel()
     sparse = csr_matrix(np.where(np.abs(x) < 1, 0, x))
     failures = []
     for case in ("dense", "root", "rf", "sparse", "cv", "shap", "saved"):
         try:
-            run_case(args, job, x, y, sparse, case)
+            run_case(args, job, x, y, sparse, case=case)
         except AssertionError as error:
             failures.append((case, str(error)))
     if failures:
         raise AssertionError(failures)
 
 
-def run_case(args, job, x, y, sparse, case):
+def run_case(args, job, x, y, sparse, *, case):
+    """Measure one workload including first and repeated prediction."""
     config = {
         "objective": "binary",
         "device_type": args.device,
@@ -67,9 +69,7 @@ def run_case(args, job, x, y, sparse, case):
     if case == "root":
         config.update(use_quantized_grad=False)
     features = sparse if case == "sparse" else x
-    data, construct = timed(
-        lambda: flc.Dataset(features, label=y, params=config).construct()
-    )
+    data, construct = timed(lambda: flc.Dataset(features, label=y, params=config).construct())
     if case == "cv":
         results, fit = timed(
             lambda: flc.cv(
@@ -128,7 +128,7 @@ def run_case(args, job, x, y, sparse, case):
             "predict_ms": predict,
             "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
-        print(json.dumps(record), flush=True)
+        print(json.dumps(record), flush=True)  # noqa: T201
         if case == "saved":
             np.testing.assert_allclose(pred, before, rtol=1e-5, atol=1e-6)
         if args.reference:
@@ -141,9 +141,7 @@ def run_case(args, job, x, y, sparse, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--parity", action="store_true", help="Pin deterministic nonquant CUDA plan"
-    )
+    parser.add_argument("--parity", action="store_true", help="Pin deterministic nonquant CUDA plan")
     parser.add_argument("data", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
