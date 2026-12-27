@@ -2677,7 +2677,8 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectAndMerge(
     BoosterHandle* out_merged_booster);
 
 /*!
- * \brief ``FLC_EnsembleSelectAndMerge`` with a choice of hard or soft binary labels.
+ * \brief ``FLC_EnsembleSelectAndMerge`` with a choice of hard or soft binary labels, regression extrapolation
+ *        guard, and non-finite prediction handling.
  *
  * With ``soft_labels != 0``, ``y`` holds probabilities in ``[0, 1]`` and the loss is the cross-entropy against them.
  * This needs ``is_binary != 0`` and ``sigmoid == 1``, and refuses what needs two classes: ``method_kind`` 5, 6 and
@@ -2710,6 +2711,20 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectAndMerge(
  * \param num_members Number of trained member boosters (0 skips merge)
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
  * \param soft_labels 0: a label > 0 is the positive class; non-zero: labels are probabilities in [0, 1]
+ * \param regression_guard Non-zero (matches ``FLC_EnsembleSelectAndMerge``): in regression, every method
+ *                         other than ``mean`` drops candidates whose positive-weight predictions leave
+ *                         ``[y_min - 1.5 * span, y_max + 1.5 * span]`` whenever at least one candidate
+ *                         remains inside. Zero disables the guard so every candidate participates.
+ * \param allow_non_finite Zero (matches ``FLC_EnsembleSelectAndMerge``): every OOF prediction must be finite.
+ *                         Non-zero: allows NaN or infinite OOF predictions where a method can still produce
+ *                         weights (``mean``, ``prob_mean``, and ``rank_mean`` return uniform weights even with
+ *                         NaN or infinite losses; ``best`` fails if any candidate has a NaN loss or if the
+ *                         winning loss is non-finite, even when another candidate is finite; ``top_k`` sorts
+ *                         NaN losses last and fails only when selecting fewer than all remaining candidates
+ *                         and a selected candidate's loss is non-finite—when ``top_k`` selects all remaining
+ *                         candidates, it returns uniform weights and ``out_oof_loss`` may be NaN or infinite;
+ *                         binary ``nn_ridge`` / ``nn_ridge_simplex`` map infinite margins to probabilities
+ *                         0 and 1). ``y`` and ``sample_weight`` must still be finite.
  * \param[out] out_weights Pre-allocated length-``n_families`` array receiving fitted family weights
  * \param[out] out_intercept Optional output receiving fitted intercept
  * \param[out] out_best_alpha Optional output receiving selected alpha (NaN if non-CV method)
@@ -2742,6 +2757,8 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectAndMergeEx(
     int num_members,
     int num_threads,
     int soft_labels,
+    int regression_guard,
+    int allow_non_finite,
     double* out_weights,
     double* out_intercept,
     double* out_best_alpha,

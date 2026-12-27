@@ -1964,11 +1964,10 @@ def select_ensemble_weights(
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
-    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMerge`` (``FLC_EnsembleSelectPearson`` for
-    ``"pearson_*"``). For regression
-    selectors other than ``"mean"``, candidate columns whose positive-weight OOF predictions
-    extrapolate beyond ``[y_min - 1.5 * span, y_max + 1.5 * span]`` are excluded whenever at least
-    one well-behaved candidate remains (matching :meth:`DiverseEnsemble.select`).
+    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMergeEx`` (``FLC_EnsembleSelectPearson`` for
+    ``"pearson_*"``) with ``regression_guard=False`` and ``allow_non_finite=True`` (matching pre-#1166 direct-caller
+    semantics except that ``best`` refuses non-finite losses instead of returning a NaN winner, and ``rank_mean``
+    reports exact tie-aware losses; :meth:`DiverseEnsemble.select` keeps the regression guard enabled).
 
     Supported ``method`` values:
     - ``"best"``: keep single best candidate by OOF metric
@@ -2038,6 +2037,8 @@ def select_ensemble_weights(
         sample_weight=sw_arr,
         num_threads=num_threads,
         soft_labels=soft_labels,
+        regression_guard=False,
+        allow_non_finite=True,
     )
     return SelectionResult(
         method=method,

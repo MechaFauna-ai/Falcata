@@ -2014,6 +2014,8 @@ def select_and_merge_ensemble(
     merge: bool = True,
     num_threads: int = 0,
     soft_labels: bool = False,
+    regression_guard: bool = True,
+    allow_non_finite: bool = False,
 ) -> Dict[str, Any]:
     """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation.
 
@@ -2160,6 +2162,8 @@ def select_and_merge_ensemble(
                 ctypes.c_int(num_members),
                 ctypes.c_int(int(num_threads)),
                 ctypes.c_int(1 if soft_labels else 0),
+                ctypes.c_int(1 if regression_guard else 0),
+                ctypes.c_int(1 if allow_non_finite else 0),
                 out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 ctypes.byref(out_b),
                 ctypes.byref(out_alpha),
