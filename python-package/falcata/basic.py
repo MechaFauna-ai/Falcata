@@ -1617,20 +1617,35 @@ def _dump_pandas_categorical(
 def _flcc_payload_end(file: Any, size: int) -> Optional[int]:
     # FLCC v1 (CompositeBoosting::SaveModelToBinary): 92-byte fixed header
     # followed by objective_str, l2_weights (f64), l2_top_col_indices (i32),
-    # primary FALB, secondary FALB. Any pandas_categorical trailer follows.
-    if size < 92:
+    # primary FALB, secondary FALB.
+    # FLCC v2 (CompositeBoosting::SaveModelToBinaryV2): 112-byte fixed header
+    # storing total_payload_bytes at bytes [8..16).
+    # Any pandas_categorical trailer follows immediately after payload_end.
+    if size < 16:
         return None
     file.seek(0)
-    flcc_hdr = file.read(92)
-    if len(flcc_hdr) != 92 or int.from_bytes(flcc_hdr[4:8], "little") != 1:
+    hdr_prefix = file.read(16)
+    if len(hdr_prefix) != 16:
         return None
-    obj_len = int.from_bytes(flcc_hdr[64:68], "little")
-    w_len = int.from_bytes(flcc_hdr[68:72], "little")
-    top_len = int.from_bytes(flcc_hdr[72:76], "little")
-    p_len = int.from_bytes(flcc_hdr[76:84], "little")
-    s_len = int.from_bytes(flcc_hdr[84:92], "little")
-    payload_end = 92 + obj_len + 8 * w_len + 4 * top_len + p_len + s_len
-    return payload_end if payload_end <= size else None
+    version = int.from_bytes(hdr_prefix[4:8], "little")
+    result: Optional[int] = None
+    if version == 1 and size >= 92:
+        file.seek(0)
+        flcc_hdr = file.read(92)
+        if len(flcc_hdr) == 92:
+            obj_len = int.from_bytes(flcc_hdr[64:68], "little")
+            w_len = int.from_bytes(flcc_hdr[68:72], "little")
+            top_len = int.from_bytes(flcc_hdr[72:76], "little")
+            p_len = int.from_bytes(flcc_hdr[76:84], "little")
+            s_len = int.from_bytes(flcc_hdr[84:92], "little")
+            payload_end = 92 + obj_len + 8 * w_len + 4 * top_len + p_len + s_len
+            if payload_end <= size:
+                result = payload_end
+    elif version == 2:
+        total_bytes = int.from_bytes(hdr_prefix[8:16], "little")
+        if 112 <= total_bytes <= size:
+            result = total_bytes
+    return result
 
 
 def _falb_payload_end(file: Any, header: bytes, size: int) -> Optional[int]:
@@ -5001,6 +5016,16 @@ def _has_metal_predictor() -> bool:
         _safe_call(_LIB.FLC_HasMetalPredictor(ctypes.byref(out)))
         _METAL_PREDICTOR_USABLE = bool(out.value)
     return _METAL_PREDICTOR_USABLE
+
+
+def _resolve_device_type(device_type: Any) -> str:
+    """Resolve and canonicalize ``device_type`` via native C API ``FLC_ResolveDeviceType``."""
+    raw = "" if device_type is None else str(device_type)
+    out_len = ctypes.c_int64(0)
+    _safe_call(_LIB.FLC_ResolveDeviceType(_c_str(raw), ctypes.c_int64(0), ctypes.byref(out_len), None))
+    buf = ctypes.create_string_buffer(int(out_len.value))
+    _safe_call(_LIB.FLC_ResolveDeviceType(_c_str(raw), ctypes.c_int64(out_len.value), ctypes.byref(out_len), buf))
+    return buf.value.decode("utf-8")
 
 
 def _gpu_device_key(kwargs: Dict[str, Any]) -> int:
@@ -9597,7 +9622,7 @@ class Booster:
 
     @property
     def composite_kind(self) -> Optional[str]:
-        """Return ``'additive_residual'``, ``'l2_residual_stack'``, or ``None`` if non-composite."""
+        """Return ``'additive_residual'``, ``'l2_residual_stack'``, ``'hybrid_additive'``, or ``None`` if non-composite."""
         if self._handle is None:
             return None
         out_comp = ctypes.c_int(0)
@@ -9609,6 +9634,8 @@ class Booster:
             return "additive_residual"
         if out_kind.value == 1:
             return "l2_residual_stack"
+        if out_kind.value == 2:
+            return "hybrid_additive"
         return None
 
     @classmethod
@@ -9730,6 +9757,230 @@ class Booster:
         bst = cls._from_handle(out_handle)
         if l1_strided.pandas_categorical is not None:
             bst.pandas_categorical = deepcopy(l1_strided.pandas_categorical)
+        return bst
+
+    @classmethod
+    def create_composite_hybrid(
+        cls,
+        *,
+        num_raw_features: int = 0,
+        primary: Optional["Booster"] = None,
+        linear: Optional["Booster"] = None,
+        linear_weight: float = 1.0,
+        linear_clip_bounds: Optional[Tuple[float, float]] = None,
+        log1p_terms: Iterable[Tuple["Booster", float, float, float, float]] = (),
+        rff_model: Optional[Any] = None,
+        rff_weight: float = 1.0,
+        rff_col_indices: Optional[Iterable[int]] = None,
+        neural_terms: Iterable[Tuple[Any, float, Iterable[int], Iterable[int]]] = (),
+        neural_group_ids: Optional[Iterable[int]] = None,
+        scalar_intercept: float = 0.0,
+        class_intercepts: Optional[Iterable[float]] = None,
+        temperature: float = 1.0,
+        is_binary: bool = False,
+        num_classes: int = 1,
+        objective: Optional[str] = None,
+        pandas_categorical: Optional[List[List]] = None,
+    ) -> "Booster":
+        """Create a native C++ hybrid additive ``CompositeBoosting`` Booster (``FLCC`` v2).
+
+        Combines an optional primary GBDT, optional clipped/weighted linear-tree GBDT, optional
+        ``log1p`` Duan-smearing GBDT terms ``(booster, weight, smearing, z_lo, z_hi)``, optional
+        ``RFFKernelModel``, optional ``NeuralTabularModel`` terms ``(model, weight, num_cols, cat_cols)``,
+        scalar or per-class intercepts, and optional temperature scaling into one native ``Booster``
+        supporting ``.save_model()`` (``FLCC`` v2 / text), ``predict()``, and ``compress("auto")``.
+
+        When ``objective`` is ``None``, the output link is inferred from ``is_binary`` and ``num_classes``
+        (``"multiclass num_class:<C>"`` for ``num_classes > 1``, ``"binary sigmoid:1"`` when
+        ``is_binary=True``, otherwise ``"regression"``). Pass ``objective`` explicitly to use custom
+        objectives or non-unit binary sigmoid scaling (e.g. ``"binary sigmoid:2.0"``).
+        """
+        import contextlib  # noqa: PLC0415
+
+        from .neural_tabular import NeuralTabularModel  # noqa: PLC0415
+
+        if primary is not None and primary._handle is None:
+            raise ValueError("primary must be a valid Booster or None")
+        if linear is not None and linear._handle is None:
+            raise ValueError("linear must be a valid Booster or None")
+
+        log_list = list(log1p_terms)
+        n_log = len(log_list)
+        gbdt_members: List["Booster"] = []
+        if primary is not None:
+            gbdt_members.append(primary)
+        if linear is not None:
+            gbdt_members.append(linear)
+        for entry in log_list:
+            lb = entry[0]
+            if lb is None or lb._handle is None:
+                raise ValueError("Each log1p term must start with a valid Booster")
+            gbdt_members.append(lb)
+
+        ref_pcat: Optional[List[List]] = deepcopy(pandas_categorical) if pandas_categorical is not None else None
+        for m in gbdt_members:
+            if m.pandas_categorical is not None:
+                if ref_pcat is None:
+                    ref_pcat = deepcopy(m.pandas_categorical)
+                elif m.pandas_categorical != ref_pcat:
+                    raise ValueError(
+                        "Submodels in create_composite_hybrid have incompatible pandas_categorical schemas."
+                    )
+
+        has_clip = 0
+        clip_lo = 0.0
+        clip_hi = 0.0
+        if linear_clip_bounds is not None:
+            bt = tuple(linear_clip_bounds)
+            if len(bt) != 2:
+                raise ValueError(f"linear_clip_bounds must be a 2-tuple (lo, hi), got length {len(bt)}")
+            has_clip = 1
+            clip_lo = float(bt[0])
+            clip_hi = float(bt[1])
+
+        log_h_arr: Any = None
+        log_w_arr: Optional[np.ndarray] = None
+        log_s_arr: Optional[np.ndarray] = None
+        log_zlo_arr: Optional[np.ndarray] = None
+        log_zhi_arr: Optional[np.ndarray] = None
+        if n_log > 0:
+            log_h_arr = (ctypes.c_void_p * n_log)(*[entry[0]._handle for entry in log_list])
+            log_w_arr = np.ascontiguousarray([float(entry[1]) for entry in log_list], dtype=np.float64)
+            log_s_arr = np.ascontiguousarray([float(entry[2]) for entry in log_list], dtype=np.float64)
+            log_zlo_arr = np.ascontiguousarray([float(entry[3]) for entry in log_list], dtype=np.float64)
+            log_zhi_arr = np.ascontiguousarray([float(entry[4]) for entry in log_list], dtype=np.float64)
+
+        rff_bytes_arr: Optional[np.ndarray] = None
+        rff_bytes_ptr: Any = None
+        rff_bytes_len = 0
+        rff_cols_arr: Optional[np.ndarray] = None
+        rff_cols_ptr: Any = None
+        n_rff_cols = 0
+        if rff_model is not None:
+            rff_raw = rff_model if isinstance(rff_model, (bytes, bytearray)) else rff_model.to_bytes()
+            rff_bytes_arr = np.frombuffer(rff_raw, dtype=np.uint8)
+            rff_bytes_ptr = rff_bytes_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            rff_bytes_len = int(rff_bytes_arr.size)
+            if rff_col_indices is not None:
+                rff_cols_arr = np.ascontiguousarray([operator.index(c) for c in rff_col_indices], dtype=np.int32)
+                n_rff_cols = int(rff_cols_arr.size)
+                if n_rff_cols > 0:
+                    rff_cols_ptr = rff_cols_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+
+        nt_list = list(neural_terms)
+        n_nt = len(nt_list)
+        nt_grp_arr: Optional[np.ndarray] = None
+        if neural_group_ids is not None:
+            nt_grp_list = [operator.index(g) for g in neural_group_ids]
+            if len(nt_grp_list) != n_nt:
+                raise ValueError(
+                    f"neural_group_ids length ({len(nt_grp_list)}) must match neural_terms length ({n_nt})"
+                )
+            if n_nt > 0:
+                nt_grp_arr = np.ascontiguousarray(nt_grp_list, dtype=np.int32)
+
+        for nm, _, _, _ in nt_list:
+            if not isinstance(nm, NeuralTabularModel):
+                raise TypeError(f"Each neural term must provide a NeuralTabularModel instance, got {type(nm).__name__}")
+
+        ci_arr: Optional[np.ndarray] = None
+        ci_ptr: Any = None
+        n_ci = 0
+        if class_intercepts is not None:
+            ci_arr = np.ascontiguousarray([float(v) for v in class_intercepts], dtype=np.float64)
+            n_ci = int(ci_arr.size)
+            if n_ci > 0:
+                ci_ptr = ci_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+        out_handle = ctypes.c_void_p()
+        with contextlib.ExitStack() as lock_stack:
+            # Acquire participating NeuralTabularModel locks in deterministic id() order to prevent
+            # concurrent fit_cv() handle replacement/free during native cloning.
+            unique_nt_models = sorted({id(nm): nm for nm, _, _, _ in nt_list}.items())
+            for _, nm in unique_nt_models:
+                lock_stack.enter_context(nm._lock)
+
+            nt_h_arr: Any = None
+            nt_w_arr: Optional[np.ndarray] = None
+            nt_num_idx_arr: Optional[np.ndarray] = None
+            nt_num_off_arr: Optional[np.ndarray] = None
+            nt_cat_idx_arr: Optional[np.ndarray] = None
+            nt_cat_off_arr: Optional[np.ndarray] = None
+            if n_nt > 0:
+                handles_nt: List[Any] = []
+                ws_nt: List[float] = []
+                num_flat: List[int] = []
+                num_offs: List[int] = [0]
+                cat_flat: List[int] = []
+                cat_offs: List[int] = [0]
+                for nm, nw, n_cols_it, c_cols_it in nt_list:
+                    h = nm._handle
+                    if h is None:
+                        raise ValueError("Each neural term must provide a fitted NeuralTabularModel")
+                    handles_nt.append(h)
+                    ws_nt.append(float(nw))
+                    num_flat.extend(operator.index(c) for c in n_cols_it)
+                    num_offs.append(len(num_flat))
+                    cat_flat.extend(operator.index(c) for c in c_cols_it)
+                    cat_offs.append(len(cat_flat))
+                nt_h_arr = (ctypes.c_void_p * n_nt)(*handles_nt)
+                nt_w_arr = np.ascontiguousarray(ws_nt, dtype=np.float64)
+                nt_num_off_arr = np.ascontiguousarray(num_offs, dtype=np.int32)
+                nt_cat_off_arr = np.ascontiguousarray(cat_offs, dtype=np.int32)
+                if num_flat:
+                    nt_num_idx_arr = np.ascontiguousarray(num_flat, dtype=np.int32)
+                if cat_flat:
+                    nt_cat_idx_arr = np.ascontiguousarray(cat_flat, dtype=np.int32)
+
+            _safe_call(
+                _LIB.FLC_BoosterCreateCompositeHybrid(
+                    ctypes.c_int32(int(num_raw_features)),
+                    primary._handle if primary is not None else ctypes.c_void_p(0),
+                    linear._handle if linear is not None else ctypes.c_void_p(0),
+                    ctypes.c_double(float(linear_weight)),
+                    ctypes.c_int(has_clip),
+                    ctypes.c_double(clip_lo),
+                    ctypes.c_double(clip_hi),
+                    log_h_arr,
+                    log_w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if log_w_arr is not None else None,
+                    log_s_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if log_s_arr is not None else None,
+                    log_zlo_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if log_zlo_arr is not None else None,
+                    log_zhi_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if log_zhi_arr is not None else None,
+                    ctypes.c_int32(n_log),
+                    rff_bytes_ptr,
+                    ctypes.c_int64(rff_bytes_len),
+                    ctypes.c_double(float(rff_weight)),
+                    rff_cols_ptr,
+                    ctypes.c_int32(n_rff_cols),
+                    nt_h_arr,
+                    nt_w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nt_w_arr is not None else None,
+                    nt_grp_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if nt_grp_arr is not None else None,
+                    nt_num_idx_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+                    if nt_num_idx_arr is not None
+                    else None,
+                    nt_num_off_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+                    if nt_num_off_arr is not None
+                    else None,
+                    nt_cat_idx_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+                    if nt_cat_idx_arr is not None
+                    else None,
+                    nt_cat_off_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+                    if nt_cat_off_arr is not None
+                    else None,
+                    ctypes.c_int32(n_nt),
+                    ctypes.c_double(float(scalar_intercept)),
+                    ci_ptr,
+                    ctypes.c_int32(n_ci),
+                    ctypes.c_double(float(temperature)),
+                    ctypes.c_int(1 if is_binary else 0),
+                    ctypes.c_int32(int(num_classes)),
+                    _c_str(objective) if objective else None,
+                    ctypes.byref(out_handle),
+                )
+            )
+        bst = cls._from_handle(out_handle)
+        if ref_pcat is not None:
+            bst.pandas_categorical = ref_pcat
         return bst
 
     @property
@@ -10409,14 +10660,17 @@ def predict_many(
     num_iteration: Any = None,
     raw_score: bool = False,
     deterministic: bool = False,
+    device: Optional[str] = None,
     **kwargs: Any,
 ) -> List[Any]:
-    """Predict with several boosters on the GPU, in as few launches as possible.
+    """Predict with several boosters on the GPU (CUDA or Apple Silicon Metal).
 
     Each job is one booster on one input, and gets exactly what
-    ``booster.predict(data, device="cuda", start_iteration=..., num_iteration=..., raw_score=..., deterministic=...)``
-    returns for it; in the default summation mode the jobs share kernel launches, which is what makes many small
-    predictions fast. Needs a CUDA build and a GPU (an error otherwise).
+    ``booster.predict(data, device=..., start_iteration=..., num_iteration=..., raw_score=..., deterministic=...)``
+    returns for it. On CUDA, jobs share kernel launches in the default summation mode (minimizing launch
+    overhead for many small predictions). On Apple Silicon with a Metal build, ``device="metal"`` or
+    ``device=None`` (when CUDA is unavailable) runs each job natively on the Metal GPU through
+    ``FLC_BoostersPredictForMatMetal`` with zero-copy unified-memory input reads.
 
     Parameters
     ----------
@@ -10424,9 +10678,9 @@ def predict_many(
         The booster of each job; one booster may appear in several jobs (e.g. at several ``num_iteration``).
     data : 2-D array, or list of 2-D arrays
         One input for every job, or one per job: all numpy arrays (the results are numpy arrays), or all device
-        arrays (CuPy, PyTorch, any ``__cuda_array_interface__``) on one GPU (the results are device arrays of the
+        arrays (CuPy, PyTorch, any ``__cuda_array_interface__``) on one CUDA GPU (the results are device arrays of the
         same library). The inputs of one call are all float32 or all float64; other dtypes are read as float32.
-        An input given to several jobs is copied to the device once.
+        An input given to several jobs is copied to the device once on CUDA and read zero-copy on unified-memory Metal.
     start_iteration : int or list of int, optional (default=0)
         For every job, or per job, as in ``Booster.predict``.
     num_iteration : int, None, or list of them, optional (default=None)
@@ -10437,6 +10691,8 @@ def predict_many(
     deterministic : bool, optional (default=False)
         As in ``Booster.predict``: True adds each output's leaf values in tree order (bit-identical to the CPU
         predictor); its jobs then run one after the other.
+    device : {'cuda', 'gpu', 'metal', None}, optional (default=None)
+        GPU backend to use. ``None`` selects CUDA when usable, else Metal on Apple Silicon.
     **kwargs
         Other parameters for the prediction, shared by every job (``predict_disable_shape_check``,
         ``gpu_device_id``).
@@ -10446,12 +10702,12 @@ def predict_many(
     results : list
         One prediction per job, in the order of ``boosters``.
     """
+    if device is not None and device not in ("cuda", "gpu", "metal"):
+        raise ValueError(f"predict_many: device must be None, 'cuda', 'gpu', or 'metal', got {device!r}")
     boosters = list(boosters)
     n = len(boosters)
     if n == 0:
         return []
-    if not _cuda_predictor_usable():
-        raise FalcataError("predict_many needs the CUDA predictor: a CUDA build of Falcata and a usable GPU")
     inputs = list(data) if isinstance(data, (list, tuple)) else [data] * n
     starts = list(start_iteration) if isinstance(start_iteration, (list, tuple)) else [start_iteration] * n
     nums = list(num_iteration) if isinstance(num_iteration, (list, tuple)) else [num_iteration] * n
@@ -10462,6 +10718,27 @@ def predict_many(
         )
     first_cai = getattr(inputs[0], "__cuda_array_interface__", None)
     on_device = first_cai is not None
+    if device == "metal":
+        if on_device:
+            raise ValueError("predict_many(device='metal') cannot read a CUDA device array: copy it to the host first")
+        if not _has_metal_predictor():
+            raise FalcataError(
+                "predict_many(device='metal') needs the Metal predictor: a Metal build of Falcata and a Metal GPU"
+            )
+        backend = "metal"
+    elif device in ("cuda", "gpu") or on_device:
+        if not _cuda_predictor_usable():
+            raise FalcataError("predict_many needs the CUDA predictor: a CUDA build of Falcata and a usable GPU")
+        backend = "cuda"
+    else:
+        if _cuda_predictor_usable():
+            backend = "cuda"
+        elif _has_metal_predictor():
+            backend = "metal"
+        else:
+            raise FalcataError(
+                "predict_many needs the CUDA or Metal predictor: a CUDA/Metal build of Falcata and a usable GPU"
+            )
     prepared: Dict[int, Tuple[Any, int, int, int, int, int, int]] = {}
     parts = []
     stream = 0
@@ -10526,34 +10803,60 @@ def predict_many(
             )
     c_nrow = (ctypes.c_int32 * n)(*[p[3] for p in parts])
     c_ncol = (ctypes.c_int32 * n)(*[p[4] for p in parts])
-    c_rs = (ctypes.c_int32 * n)(*[p[5] for p in parts])
-    c_cs = (ctypes.c_int32 * n)(*[p[6] for p in parts])
     c_start = (ctypes.c_int * n)(*[r[0] for r in resolved])
     c_num = (ctypes.c_int * n)(*[r[1] for r in resolved])
-    ptrs = [int(o.__cuda_array_interface__["data"][0]) if on_device else o.ctypes.data for o in outs]
-    c_out = (ctypes.c_void_p * n)(*ptrs)
     c_len = (ctypes.c_int64 * n)()
-    _safe_call(
-        _LIB.FLC_BoostersPredictForMatCUDA(
-            ctypes.c_int(n),
-            c_handles,
-            c_data,
-            ctypes.c_int(codes.pop()),
-            c_nrow,
-            c_ncol,
-            c_rs,
-            c_cs,
-            ctypes.c_int(1 if on_device else 0),
-            ctypes.c_void_p(stream),
-            ctypes.c_int(predict_type),
-            c_start,
-            c_num,
-            _c_str(_param_dict_to_str(kwargs)),
-            ctypes.c_int(1 if deterministic else 0),
-            c_out,
-            c_len,
+    dtype_code = codes.pop()
+    param_cstr = _c_str(_param_dict_to_str(kwargs))
+    if backend == "metal":
+        c_is_row_major = (ctypes.c_int * n)(*[1 if p[0].flags["C_CONTIGUOUS"] else 0 for p in parts])
+        c_out_metal = (ctypes.POINTER(ctypes.c_double) * n)(
+            *[o.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) for o in outs]
         )
-    )
+        _safe_call(
+            _LIB.FLC_BoostersPredictForMatMetal(
+                ctypes.c_int(n),
+                c_handles,
+                c_data,
+                ctypes.c_int(dtype_code),
+                c_nrow,
+                c_ncol,
+                c_is_row_major,
+                ctypes.c_int(predict_type),
+                c_start,
+                c_num,
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                c_out_metal,
+                c_len,
+            )
+        )
+    else:
+        c_rs = (ctypes.c_int32 * n)(*[p[5] for p in parts])
+        c_cs = (ctypes.c_int32 * n)(*[p[6] for p in parts])
+        ptrs = [int(o.__cuda_array_interface__["data"][0]) if on_device else o.ctypes.data for o in outs]
+        c_out = (ctypes.c_void_p * n)(*ptrs)
+        _safe_call(
+            _LIB.FLC_BoostersPredictForMatCUDA(
+                ctypes.c_int(n),
+                c_handles,
+                c_data,
+                ctypes.c_int(dtype_code),
+                c_nrow,
+                c_ncol,
+                c_rs,
+                c_cs,
+                ctypes.c_int(1 if on_device else 0),
+                ctypes.c_void_p(stream),
+                ctypes.c_int(predict_type),
+                c_start,
+                c_num,
+                param_cstr,
+                ctypes.c_int(1 if deterministic else 0),
+                c_out,
+                c_len,
+            )
+        )
     for i in range(n):
         if c_len[i] != parts[i][3] * widths[i]:
             raise FalcataError(f"predict_many: job {i} wrote {c_len[i]} values, expected {parts[i][3] * widths[i]}")

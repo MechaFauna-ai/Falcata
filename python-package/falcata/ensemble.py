@@ -22,6 +22,7 @@ from .basic import (
     _c_str,
     _ConfigAliases,
     _param_dict_to_str,
+    _resolve_device_type,
     _safe_call,
     _validate_params_if_strict,
 )
@@ -477,13 +478,14 @@ def _run_ensemble_train_cuda(
     oof_raw_score: bool,
     valid_metric_kind: int,
     use_cpu: bool = False,
+    use_metal: bool = False,
     collect_valid_metrics: bool = True,
     member_train_starts: Optional[Sequence[int]] = None,
     member_train_ends: Optional[Sequence[int]] = None,
     num_class: int = 1,
     time_limit: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Invoke FLC_EnsembleTrainCUDAEx3 or FLC_EnsembleTrainCPUEx3 and wrap outputs as Python objects."""
+    """Invoke FLC_EnsembleTrainCUDAEx3, FLC_EnsembleTrainMetalEx3, or FLC_EnsembleTrainCPUEx3."""
     time_limit_sec = _validate_time_limit_sec(time_limit)
     train_set = train_set.construct()
     k = len(member_overrides)
@@ -621,7 +623,52 @@ def _run_ensemble_train_cuda(
     stats_doubles = (ctypes.c_double * 3)()
     out_tl_reached = ctypes.c_int(0)
 
-    if use_cpu:
+    if use_metal:
+        _safe_call(
+            _LIB.FLC_EnsembleTrainMetalEx3(
+                train_set._handle,
+                _c_str(base_str),
+                ctypes.c_int(k),
+                ov_arr,
+                rp_arr,
+                fi_arr,
+                rv_arr,
+                rs_arr,
+                sd_arr,
+                mi_arr,
+                feat_mask_ptr,
+                oof_grp_ptr,
+                ctypes.c_int(eff_oof_groups),
+                apply_base_ptr,
+                member_es_ptr,
+                member_vmk_ptr,
+                train_starts_ptr,
+                train_ends_ptr,
+                fold_ptr,
+                base_rm_ptr,
+                base_exempt_ptr,
+                ctypes.c_int(1 if shared_feature_sampling else 0),
+                ctypes.c_int(num_boost_round),
+                ctypes.c_int(early_stopping_rounds),
+                ctypes.c_int(early_stopping_mode),
+                ctypes.c_int(1 if return_oof else 0),
+                ctypes.c_int(1 if oof_raw_score else 0),
+                ctypes.c_int(valid_metric_kind),
+                ctypes.c_double(time_limit_sec),
+                out_handles,
+                out_best_iters,
+                ctypes.byref(out_global_best),
+                ctypes.byref(out_completed),
+                valid_metrics_ptr,
+                oof_ptr,
+                ctypes.c_int64(int(oof_buf.size) if oof_buf is not None else 0),
+                out_train_priors,
+                stats_ints,
+                stats_doubles,
+                ctypes.byref(out_tl_reached),
+            )
+        )
+    elif use_cpu:
         _safe_call(
             _LIB.FLC_EnsembleTrainCPUEx3(
                 train_set._handle,
@@ -2417,17 +2464,27 @@ class Ensemble:
         if rounds <= 0:
             raise ValueError(f"num_boost_round must be > 0, got {rounds}")
         per_member_ov, override_classes = self._resolve_overrides()
-        ens_strict = _validate_params_if_strict(self.params)
+        raw_dev = str(_get_param_by_aliases(self.params, "device_type", "cuda")).strip().lower()
+        effective_params = dict(self.params)
+        if raw_dev == "auto":
+            dev_str = _resolve_device_type(raw_dev)
+            for alias in _ConfigAliases.get("device_type"):
+                effective_params.pop(alias, None)
+            effective_params["device_type"] = dev_str
+        else:
+            dev_str = raw_dev
+
+        ens_strict = _validate_params_if_strict(effective_params)
         for ov in per_member_ov:
             _validate_params_if_strict(ov, inherited_strict=ens_strict)
         if isinstance(X, Dataset) and X._handle is None:
-            _validate_params_if_strict({**(X.params or {}), **self.params}, inherited_strict=ens_strict)
+            _validate_params_if_strict({**(X.params or {}), **effective_params}, inherited_strict=ens_strict)
         needs_raw_oblique = any(
-            str(m.get("split_axis", self.params.get("split_axis", ""))).strip().lower()
+            str(m.get("split_axis", effective_params.get("split_axis", ""))).strip().lower()
             in ("sparse_oblique", "sparse-oblique", "oblique")
             for m in per_member_ov
         )
-        ds_params = {**self.params, "split_axis": "sparse_oblique"} if needs_raw_oblique else self.params
+        ds_params = {**effective_params, "split_axis": "sparse_oblique"} if needs_raw_oblique else effective_params
 
         if isinstance(X, Dataset):
             if self.members_spec.tomek_links:
@@ -2597,8 +2654,8 @@ class Ensemble:
             es_mode_int = _ES_MEAN if early_stopping_mode == "mean" else _ES_PER_FOLD
 
         valid_metric_kind = self._resolve_valid_metric_kind(require_supported=fold_arr is not None)
-        dev_str = str(_get_param_by_aliases(self.params, "device_type", "cuda")).lower()
         use_cpu_trainer = dev_str == "cpu"
+        use_metal_trainer = dev_str == "metal"
 
         ordered_feature_masks: Optional[np.ndarray] = None
         if member_feature_masks is not None:
@@ -2633,7 +2690,7 @@ class Ensemble:
 
         res = _run_ensemble_train_cuda(
             train_set=train_set,
-            base_params=self.params,
+            base_params=effective_params,
             member_overrides=[per_member_ov[i] for i in order],
             member_row_policies=[row_policies[i] for i in order],
             member_fold_ids=[m_fold_ids[i] for i in order],
@@ -2658,6 +2715,7 @@ class Ensemble:
             oof_raw_score=oof_raw_score,
             valid_metric_kind=valid_metric_kind,
             use_cpu=use_cpu_trainer,
+            use_metal=use_metal_trainer,
             collect_valid_metrics=collect_valid_metrics,
             num_class=self._num_class,
             time_limit=time_limit,
@@ -2994,8 +3052,49 @@ class Ensemble:
             num_iteration=num_iter,
             predict_type=_C_API_PREDICT_RAW_SCORE,
         )
-        if chosen_device != "cuda":
+        if chosen_device not in ("cuda", "metal") or (chosen_device == "metal" and nrow > 2_147_483_647):
             return None
+
+        dtype_code = _C_API_DTYPE_FLOAT64 if X.dtype == np.float64 else _C_API_DTYPE_FLOAT32
+        det_arg = kwargs.get("deterministic", None)
+        # Preserve Booster._cuda_predict / _metal_predict default: deterministic=True when device=None auto-routed, else False.
+        deterministic = 1 if ((device_arg is None) if det_arg is None else bool(det_arg)) else 0
+        param_str = _param_dict_to_str(pred_kwargs)
+
+        w_c = np.ascontiguousarray(weights, dtype=np.float64)
+        d_c = np.ascontiguousarray(deltas, dtype=np.float64) if deltas is not None else None
+        s_c = np.ascontiguousarray(sigmoids, dtype=np.float64)
+        sc_c = np.ascontiguousarray(member_scales, dtype=np.float64) if member_scales is not None else None
+        out_shape: Tuple[int, ...] = (nrow, num_members) if agg_mode == _AGG_MEMBERS else (nrow,)
+        out = np.empty(out_shape, dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+
+        if chosen_device == "metal":
+            is_row_major = 1 if X.flags["C_CONTIGUOUS"] else 0
+            _safe_call(
+                _LIB.FLC_BoosterPredictEnsembleAggMetal(
+                    strided_bst._handle,
+                    X.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.c_int(dtype_code),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int(is_row_major),
+                    ctypes.c_int(start_iter),
+                    ctypes.c_int(num_iter),
+                    _c_str(param_str),
+                    ctypes.c_int(deterministic),
+                    ctypes.c_int(agg_mode),
+                    ctypes.c_int(1 if self._is_binary else 0),
+                    ctypes.c_int(1 if raw_score else 0),
+                    w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,
+                    s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    sc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if sc_c is not None else None,
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_len),
+                )
+            )
+            return out
 
         # Verify free VRAM can hold the full (N, K) device buffer (plus CUB sort scratch for rank_mean);
         # otherwise fall back cleanly to chunked predict + CPU aggregation instead of OOMing.
@@ -3010,19 +3109,6 @@ class Ensemble:
             row_stride, col_stride = ncol, 1
         else:
             row_stride, col_stride = 1, nrow
-        dtype_code = _C_API_DTYPE_FLOAT64 if X.dtype == np.float64 else _C_API_DTYPE_FLOAT32
-        det_arg = kwargs.get("deterministic", None)
-        # Preserve Booster._cuda_predict's default: deterministic=True when device=None auto-routed, else False.
-        deterministic = 1 if ((device_arg is None) if det_arg is None else bool(det_arg)) else 0
-        param_str = _param_dict_to_str(pred_kwargs)
-
-        w_c = np.ascontiguousarray(weights, dtype=np.float64)
-        d_c = np.ascontiguousarray(deltas, dtype=np.float64) if deltas is not None else None
-        s_c = np.ascontiguousarray(sigmoids, dtype=np.float64)
-        sc_c = np.ascontiguousarray(member_scales, dtype=np.float64) if member_scales is not None else None
-        out_shape: Tuple[int, ...] = (nrow, num_members) if agg_mode == _AGG_MEMBERS else (nrow,)
-        out = np.empty(out_shape, dtype=np.float64)
-        out_len = ctypes.c_int64(0)
         _safe_call(
             _LIB.FLC_BoosterPredictEnsembleAggCUDAEx(
                 strided_bst._handle,

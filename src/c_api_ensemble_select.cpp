@@ -313,6 +313,120 @@ int FLC_RFFKernelPredictMulticlass(
   API_END();
 }
 
+int FLC_RFFKernelToBytes(
+    int32_t task,
+    int32_t num_classes,
+    int32_t n_cols,
+    int32_t n_rff,
+    const double* mu,
+    const double* inv_sd,
+    const double* W,
+    const double* b,
+    const double* weights,
+    const int32_t* col_indices,
+    int32_t num_col_indices,
+    double intercept,
+    int64_t buffer_len,
+    int64_t* out_len,
+    uint8_t* out_buf) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(mu);
+  CHECK_NOTNULL(inv_sd);
+  CHECK_NOTNULL(W);
+  CHECK_NOTNULL(b);
+  CHECK_NOTNULL(weights);
+  if (n_cols < 1 || n_rff < 1 || n_rff > Falcata::rff_detail::kMaxRff ||
+      num_classes < 1 || num_classes > Falcata::RFFKernelModelData::kMaxClasses ||
+      1 + static_cast<int64_t>(n_cols) + static_cast<int64_t>(n_rff) > Falcata::rff_detail::kMaxTotalFeatures) {
+    Log::Fatal("FLC_RFFKernelToBytes: invalid dims n_cols=%d, n_rff=%d, num_classes=%d",
+               n_cols, n_rff, num_classes);
+  }
+  if (num_col_indices < 0 || (num_col_indices != 0 && num_col_indices != n_cols)) {
+    Log::Fatal("FLC_RFFKernelToBytes: num_col_indices (%d) must be 0 or n_cols (%d)", num_col_indices, n_cols);
+  }
+  if (num_col_indices > 0) CHECK_NOTNULL(col_indices);
+  Falcata::RFFKernelModelData m;
+  m.task = task;
+  m.num_classes = num_classes;
+  m.n_cols = n_cols;
+  m.n_rff = n_rff;
+  m.intercept = intercept;
+  if (num_col_indices > 0) {
+    m.col_indices.assign(col_indices, col_indices + num_col_indices);
+  }
+  const size_t Du = static_cast<size_t>(n_cols);
+  const size_t Ku = static_cast<size_t>(n_rff);
+  const size_t Pu = 1 + Du + Ku;
+  const size_t Cu = static_cast<size_t>(num_classes);
+  m.mu.assign(mu, mu + Du);
+  m.inv_sd.assign(inv_sd, inv_sd + Du);
+  m.W.assign(W, W + Ku * Du);
+  m.b.assign(b, b + Ku);
+  m.weights.assign(weights, weights + Cu * Pu);
+  const std::vector<uint8_t> bytes = m.ToBytes();
+  const int64_t req = static_cast<int64_t>(bytes.size());
+  *out_len = req;
+  if (out_buf != nullptr) {
+    if (buffer_len < req) {
+      Log::Fatal("FLC_RFFKernelToBytes: buffer_len (%" PRId64 ") is smaller than required size (%" PRId64 ")",
+                 buffer_len, req);
+    }
+    if (req > 0) {
+      std::memcpy(out_buf, bytes.data(), static_cast<size_t>(req));
+    }
+  }
+  API_END();
+}
+
+int FLC_RFFKernelFromBytesInfo(
+    const uint8_t* data,
+    int64_t len,
+    int32_t* out_task,
+    int32_t* out_num_classes,
+    int32_t* out_n_cols,
+    int32_t* out_n_rff,
+    int32_t* out_num_col_indices,
+    double* out_intercept) {
+  API_BEGIN();
+  auto m = Falcata::RFFKernelModelData::FromBytes(data, len);
+  if (out_task != nullptr) *out_task = m->task;
+  if (out_num_classes != nullptr) *out_num_classes = m->num_classes;
+  if (out_n_cols != nullptr) *out_n_cols = m->n_cols;
+  if (out_n_rff != nullptr) *out_n_rff = m->n_rff;
+  if (out_num_col_indices != nullptr) *out_num_col_indices = static_cast<int32_t>(m->col_indices.size());
+  if (out_intercept != nullptr) *out_intercept = m->intercept;
+  API_END();
+}
+
+int FLC_RFFKernelFromBytes(
+    const uint8_t* data,
+    int64_t len,
+    double* out_mu,
+    double* out_inv_sd,
+    double* out_W,
+    double* out_b,
+    double* out_weights,
+    int32_t* out_col_indices) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_mu);
+  CHECK_NOTNULL(out_inv_sd);
+  CHECK_NOTNULL(out_W);
+  CHECK_NOTNULL(out_b);
+  CHECK_NOTNULL(out_weights);
+  auto m = Falcata::RFFKernelModelData::FromBytes(data, len);
+  std::memcpy(out_mu, m->mu.data(), m->mu.size() * sizeof(double));
+  std::memcpy(out_inv_sd, m->inv_sd.data(), m->inv_sd.size() * sizeof(double));
+  std::memcpy(out_W, m->W.data(), m->W.size() * sizeof(double));
+  std::memcpy(out_b, m->b.data(), m->b.size() * sizeof(double));
+  std::memcpy(out_weights, m->weights.data(), m->weights.size() * sizeof(double));
+  if (!m->col_indices.empty()) {
+    CHECK_NOTNULL(out_col_indices);
+    std::memcpy(out_col_indices, m->col_indices.data(), m->col_indices.size() * sizeof(int32_t));
+  }
+  API_END();
+}
+
 int FLC_NeuralTabularFitCVEx(
     const float* X_num,
     int64_t n_rows,
@@ -1208,5 +1322,204 @@ int FLC_BuildL2InnerEarlyStopSplit(int64_t n_train,
   Falcata::BuildL2InnerEarlyStopSplit(
       n_train, y_train, group_ids, is_classification, valid_frac, seed,
       out_is_valid, out_n_valid);
+  API_END();
+}
+
+int FLC_BoosterCreateCompositeHybrid(
+    int32_t num_raw_features,
+    BoosterHandle primary_handle,
+    BoosterHandle linear_handle,
+    double linear_weight,
+    int has_linear_clip,
+    double linear_clip_lo,
+    double linear_clip_hi,
+    const BoosterHandle* log1p_handles,
+    const double* log1p_weights,
+    const double* log1p_smearings,
+    const double* log1p_z_lo,
+    const double* log1p_z_hi,
+    int32_t num_log1p,
+    const uint8_t* rff_bytes,
+    int64_t rff_bytes_len,
+    double rff_weight,
+    const int32_t* rff_col_indices,
+    int32_t num_rff_cols,
+    const NeuralTabularHandle* neural_handles,
+    const double* neural_weights,
+    const int32_t* neural_group_ids,
+    const int32_t* neural_num_col_indices,
+    const int32_t* neural_num_col_offsets,
+    const int32_t* neural_cat_col_indices,
+    const int32_t* neural_cat_col_offsets,
+    int32_t num_neural,
+    double scalar_intercept,
+    const double* class_intercepts,
+    int32_t num_class_intercepts,
+    double temperature,
+    int is_binary,
+    int32_t num_classes,
+    const char* objective_str,
+    BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+
+  if (num_log1p < 0 || static_cast<uint32_t>(num_log1p) > Falcata::CompositeBoosting::kMaxHybridTerms) {
+    Log::Fatal("FLC_BoosterCreateCompositeHybrid: num_log1p (%d) out of range [0, %u]",
+               num_log1p, Falcata::CompositeBoosting::kMaxHybridTerms);
+  }
+  if (num_neural < 0 || static_cast<uint32_t>(num_neural) > Falcata::CompositeBoosting::kMaxHybridTerms) {
+    Log::Fatal("FLC_BoosterCreateCompositeHybrid: num_neural (%d) out of range [0, %u]",
+               num_neural, Falcata::CompositeBoosting::kMaxHybridTerms);
+  }
+  if (rff_bytes_len < 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeHybrid: rff_bytes_len (%" PRId64 ") must be >= 0", rff_bytes_len);
+  }
+  if (num_rff_cols < 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeHybrid: num_rff_cols (%d) must be >= 0", num_rff_cols);
+  }
+  if (num_class_intercepts < 0) {
+    Log::Fatal("FLC_BoosterCreateCompositeHybrid: num_class_intercepts (%d) must be >= 0", num_class_intercepts);
+  }
+
+  std::unique_ptr<Falcata::Booster> primary_snap;
+  const Falcata::GBDT* primary_gbdt = nullptr;
+  if (primary_handle != nullptr) {
+    const auto* pb = reinterpret_cast<const Falcata::Booster*>(primary_handle);
+    primary_snap = pb->Clone(0, -1);
+    primary_gbdt = dynamic_cast<const Falcata::GBDT*>(primary_snap->GetBoosting());
+    if (primary_gbdt == nullptr) {
+      Log::Fatal("FLC_BoosterCreateCompositeHybrid: primary_handle must wrap a GBDT Booster");
+    }
+  }
+
+  std::unique_ptr<Falcata::Booster> linear_snap;
+  const Falcata::GBDT* linear_gbdt = nullptr;
+  if (linear_handle != nullptr) {
+    const auto* lb = reinterpret_cast<const Falcata::Booster*>(linear_handle);
+    linear_snap = lb->Clone(0, -1);
+    linear_gbdt = dynamic_cast<const Falcata::GBDT*>(linear_snap->GetBoosting());
+    if (linear_gbdt == nullptr) {
+      Log::Fatal("FLC_BoosterCreateCompositeHybrid: linear_handle must wrap a GBDT Booster");
+    }
+  }
+
+  std::vector<std::unique_ptr<Falcata::Booster>> log1p_snaps;
+  std::vector<Falcata::HybridLog1pSpec> log1p_specs;
+  if (num_log1p > 0) {
+    CHECK_NOTNULL(log1p_handles);
+    CHECK_NOTNULL(log1p_weights);
+    CHECK_NOTNULL(log1p_smearings);
+    CHECK_NOTNULL(log1p_z_lo);
+    CHECK_NOTNULL(log1p_z_hi);
+    log1p_snaps.reserve(static_cast<size_t>(num_log1p));
+    log1p_specs.reserve(static_cast<size_t>(num_log1p));
+    for (int32_t i = 0; i < num_log1p; ++i) {
+      CHECK_NOTNULL(log1p_handles[i]);
+      const auto* b = reinterpret_cast<const Falcata::Booster*>(log1p_handles[i]);
+      auto snap = b->Clone(0, -1);
+      const auto* g = dynamic_cast<const Falcata::GBDT*>(snap->GetBoosting());
+      if (g == nullptr) {
+        Log::Fatal("FLC_BoosterCreateCompositeHybrid: log1p_handles[%d] must wrap a GBDT Booster", i);
+      }
+      Falcata::HybridLog1pSpec sp;
+      sp.booster = g;
+      sp.weight = log1p_weights[i];
+      sp.smearing = log1p_smearings[i];
+      sp.z_lo = log1p_z_lo[i];
+      sp.z_hi = log1p_z_hi[i];
+      log1p_snaps.push_back(std::move(snap));
+      log1p_specs.push_back(sp);
+    }
+  }
+
+  std::unique_ptr<Falcata::RFFKernelModelData> rff_model;
+  Falcata::HybridRFFSpec rff_spec;
+  const Falcata::HybridRFFSpec* rff_spec_ptr = nullptr;
+  if (rff_bytes_len > 0) {
+    CHECK_NOTNULL(rff_bytes);
+    rff_model = Falcata::RFFKernelModelData::FromBytes(rff_bytes, rff_bytes_len);
+    rff_spec.model = rff_model.get();
+    rff_spec.weight = rff_weight;
+    if (num_rff_cols > 0) {
+      CHECK_NOTNULL(rff_col_indices);
+      rff_spec.col_indices.assign(rff_col_indices, rff_col_indices + num_rff_cols);
+    }
+    rff_spec_ptr = &rff_spec;
+  }
+
+  std::vector<Falcata::HybridNeuralSpec> neural_specs;
+  if (num_neural > 0) {
+    CHECK_NOTNULL(neural_handles);
+    CHECK_NOTNULL(neural_weights);
+    if (neural_num_col_offsets != nullptr) {
+      if (neural_num_col_offsets[0] != 0) {
+        Log::Fatal("FLC_BoosterCreateCompositeHybrid: neural_num_col_offsets[0] must be 0");
+      }
+      for (int32_t i = 0; i < num_neural; ++i) {
+        if (neural_num_col_offsets[i + 1] < neural_num_col_offsets[i]) {
+          Log::Fatal("FLC_BoosterCreateCompositeHybrid: non-monotonic neural_num_col_offsets");
+        }
+      }
+    }
+    if (neural_cat_col_offsets != nullptr) {
+      if (neural_cat_col_offsets[0] != 0) {
+        Log::Fatal("FLC_BoosterCreateCompositeHybrid: neural_cat_col_offsets[0] must be 0");
+      }
+      for (int32_t i = 0; i < num_neural; ++i) {
+        if (neural_cat_col_offsets[i + 1] < neural_cat_col_offsets[i]) {
+          Log::Fatal("FLC_BoosterCreateCompositeHybrid: non-monotonic neural_cat_col_offsets");
+        }
+      }
+    }
+    neural_specs.reserve(static_cast<size_t>(num_neural));
+    for (int32_t i = 0; i < num_neural; ++i) {
+      CHECK_NOTNULL(neural_handles[i]);
+      const auto* nm = reinterpret_cast<const Falcata::NeuralTabularModelData*>(neural_handles[i]);
+      Falcata::HybridNeuralSpec sp;
+      sp.model = nm;
+      sp.weight = neural_weights[i];
+      if (neural_group_ids != nullptr) {
+        if (neural_group_ids[i] < 0) {
+          Log::Fatal("FLC_BoosterCreateCompositeHybrid: neural_group_ids[%d]=%d must be >= 0",
+                     i, neural_group_ids[i]);
+        }
+        sp.group_id = neural_group_ids[i];
+      }
+      if (neural_num_col_offsets != nullptr) {
+        const int32_t lo = neural_num_col_offsets[i];
+        const int32_t hi = neural_num_col_offsets[i + 1];
+        if (hi > lo) {
+          CHECK_NOTNULL(neural_num_col_indices);
+          sp.num_col_indices.assign(neural_num_col_indices + lo, neural_num_col_indices + hi);
+        }
+      }
+      if (neural_cat_col_offsets != nullptr) {
+        const int32_t lo = neural_cat_col_offsets[i];
+        const int32_t hi = neural_cat_col_offsets[i + 1];
+        if (hi > lo) {
+          CHECK_NOTNULL(neural_cat_col_indices);
+          sp.cat_col_indices.assign(neural_cat_col_indices + lo, neural_cat_col_indices + hi);
+        }
+      }
+      neural_specs.push_back(std::move(sp));
+    }
+  }
+
+  std::vector<double> ci_vec;
+  if (num_class_intercepts > 0) {
+    CHECK_NOTNULL(class_intercepts);
+    ci_vec.assign(class_intercepts, class_intercepts + num_class_intercepts);
+  }
+
+  const std::string obj = (objective_str != nullptr) ? std::string(objective_str) : std::string();
+  std::unique_ptr<Falcata::CompositeBoosting> comp = Falcata::CompositeBoosting::CreateHybrid(
+      num_raw_features, primary_gbdt, linear_gbdt, linear_weight,
+      has_linear_clip != 0, linear_clip_lo, linear_clip_hi,
+      log1p_specs, rff_spec_ptr, neural_specs,
+      scalar_intercept, ci_vec, temperature,
+      is_binary != 0, num_classes, obj);
+  auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(comp)));
+  *out_handle = out.release();
   API_END();
 }

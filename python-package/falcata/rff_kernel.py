@@ -75,6 +75,7 @@ class RFFKernelModel:
 
         self.n_cols_: int = 0
         self.n_rff_: int = 0
+        self.col_indices_: Optional[list[int]] = None
         self.mu_: Optional[np.ndarray] = None
         self.inv_sd_: Optional[np.ndarray] = None
         self.W_: Optional[np.ndarray] = None
@@ -297,3 +298,150 @@ class RFFKernelModel:
         if self.task == "binary" and not raw_score:
             return _sigmoid_stable(out)
         return out
+
+    def to_bytes(self, *, col_indices: Optional[Sequence[int]] = None, intercept: float = 0.0) -> bytes:
+        """Serialize fitted RFFKernelModel to a deterministic native C++ ``FLRF`` binary payload."""
+        if self.mu_ is None or self.inv_sd_ is None or self.W_ is None or self.b_ is None or self.weights_ is None:
+            raise FalcataError("RFFKernelModel must be fitted via fit_cv() before serialization.")
+        task_code = 0 if self.task == "regression" else (1 if self.task == "binary" else 2)
+        nc = int(self.num_class) if self.task == "multiclass" else 1
+        n_cols = int(self.n_cols_)
+        n_rff = int(getattr(self, "n_rff_", 0) or len(self.b_))
+        mu_arr = np.ascontiguousarray(self.mu_, dtype=np.float64)
+        inv_sd_arr = np.ascontiguousarray(self.inv_sd_, dtype=np.float64)
+        W_arr = np.ascontiguousarray(self.W_, dtype=np.float64)
+        b_arr = np.ascontiguousarray(self.b_, dtype=np.float64)
+        w_arr = np.ascontiguousarray(self.weights_, dtype=np.float64)
+        P = 1 + n_cols + n_rff
+        expected_w_shape = (nc, P) if self.task == "multiclass" else (P,)
+        if (
+            n_cols < 1
+            or n_rff < 1
+            or mu_arr.shape != (n_cols,)
+            or inv_sd_arr.shape != (n_cols,)
+            or W_arr.shape != (n_rff, n_cols)
+            or b_arr.shape != (n_rff,)
+            or w_arr.shape != expected_w_shape
+        ):
+            raise FalcataError("RFFKernelModel fitted buffers have inconsistent shapes.")
+        eff_col_indices = col_indices if col_indices is not None else getattr(self, "col_indices_", None)
+        col_arr: Optional[np.ndarray] = None
+        col_ptr: Any = None
+        n_col_idx = 0
+        if eff_col_indices is not None:
+            col_arr = np.ascontiguousarray([int(c) for c in eff_col_indices], dtype=np.int32)
+            n_col_idx = int(col_arr.size)
+            if n_col_idx > 0:
+                col_ptr = col_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        req = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_RFFKernelToBytes(
+                ctypes.c_int32(task_code),
+                ctypes.c_int32(nc),
+                ctypes.c_int32(n_cols),
+                ctypes.c_int32(n_rff),
+                mu_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                inv_sd_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                W_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                b_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                col_ptr,
+                ctypes.c_int32(n_col_idx),
+                ctypes.c_double(float(intercept)),
+                ctypes.c_int64(0),
+                ctypes.byref(req),
+                None,
+            )
+        )
+        nbytes = int(req.value)
+        buf = (ctypes.c_uint8 * nbytes)()
+        _safe_call(
+            _LIB.FLC_RFFKernelToBytes(
+                ctypes.c_int32(task_code),
+                ctypes.c_int32(nc),
+                ctypes.c_int32(n_cols),
+                ctypes.c_int32(n_rff),
+                mu_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                inv_sd_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                W_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                b_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                w_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                col_ptr,
+                ctypes.c_int32(n_col_idx),
+                ctypes.c_double(float(intercept)),
+                ctypes.c_int64(nbytes),
+                ctypes.byref(req),
+                ctypes.byref(buf),
+            )
+        )
+        return bytes(buf)
+
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "RFFKernelModel":
+        """Deserialize an ``RFFKernelModel`` from ``FLRF`` bytes produced by ``to_bytes()``."""
+        arr = np.frombuffer(data, dtype=np.uint8)
+        data_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        nbytes = ctypes.c_int64(int(arr.size))
+        out_task = ctypes.c_int32(0)
+        out_nc = ctypes.c_int32(1)
+        out_ncols = ctypes.c_int32(0)
+        out_nrff = ctypes.c_int32(0)
+        out_ncol_idx = ctypes.c_int32(0)
+        out_int = ctypes.c_double(0.0)
+        _safe_call(
+            _LIB.FLC_RFFKernelFromBytesInfo(
+                data_ptr,
+                nbytes,
+                ctypes.byref(out_task),
+                ctypes.byref(out_nc),
+                ctypes.byref(out_ncols),
+                ctypes.byref(out_nrff),
+                ctypes.byref(out_ncol_idx),
+                ctypes.byref(out_int),
+            )
+        )
+        task_map = {0: "regression", 1: "binary", 2: "multiclass"}
+        task_s = task_map.get(int(out_task.value))
+        if task_s is None:
+            raise FalcataError(f"Invalid RFF task code {out_task.value}")
+        nc = int(out_nc.value)
+        n_cols = int(out_ncols.value)
+        n_rff = int(out_nrff.value)
+        n_col_idx = int(out_ncol_idx.value)
+        P = 1 + n_cols + n_rff
+
+        mu = np.empty(n_cols, dtype=np.float64)
+        inv_sd = np.empty(n_cols, dtype=np.float64)
+        W = np.empty((n_rff, n_cols), dtype=np.float64)
+        b = np.empty(n_rff, dtype=np.float64)
+        weights = np.empty((nc, P), dtype=np.float64) if task_s == "multiclass" else np.empty(P, dtype=np.float64)
+        col_idx = np.empty(n_col_idx, dtype=np.int32) if n_col_idx > 0 else None
+        col_ptr = col_idx.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if col_idx is not None else None
+        _safe_call(
+            _LIB.FLC_RFFKernelFromBytes(
+                data_ptr,
+                nbytes,
+                mu.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                inv_sd.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                W.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                b.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                col_ptr,
+            )
+        )
+        obj = cls(task=task_s, num_class=nc, n_rff=max(8, n_rff))
+        obj.n_rff = n_rff
+        obj.n_cols_ = n_cols
+        obj.n_rff_ = n_rff
+        obj.col_indices_ = col_idx.tolist() if col_idx is not None else None
+        obj.mu_ = mu
+        obj.inv_sd_ = inv_sd
+        obj.W_ = W
+        obj.b_ = b
+        obj.weights_ = weights
+        if out_int.value != 0.0:
+            if task_s == "multiclass":
+                obj.weights_[:, 0] += float(out_int.value)
+            else:
+                obj.weights_[0] += float(out_int.value)
+        return obj

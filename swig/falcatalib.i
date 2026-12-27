@@ -43,6 +43,14 @@
 %ignore FLC_EnsembleComputeRFSliceScales;
 %ignore FLC_BoosterPredictEnsembleAggCUDA;
 %ignore FLC_BoosterPredictEnsembleAggCUDAEx;
+%ignore FLC_BoosterPredictEnsembleAggMetal;
+%ignore FLC_BoostersPredictForMatMetal;
+%ignore FLC_ResolveDeviceType;
+%ignore FLC_EnsembleResolveSpecDevice;
+%ignore FLC_EnsembleAutoMaxBinEx;
+%ignore FLC_EnsembleDiverseFamiliesAdaptiveEx2;
+%ignore FLC_EnsembleSparsePrunedFamiliesEx;
+%ignore FLC_EnsembleNoInteractionFamiliesEx;
 %ignore FLC_ComposeRowMult;
 %ignore FLC_RecalibratePrior;
 %ignore FLC_BoosterChoosePredictDevice;
@@ -70,6 +78,8 @@
 %ignore FLC_EnsembleTrainCPUEx;
 %ignore FLC_EnsembleTrainCPUEx2;
 %ignore FLC_EnsembleTrainCPUEx3;
+%ignore FLC_EnsembleTrainMetal;
+%ignore FLC_EnsembleTrainMetalEx3;
 %ignore FLC_EnsembleTrainFoldMembersEx2;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
 %ignore FLC_FitNonNegativeRidge;
@@ -86,6 +96,10 @@
 %ignore FLC_RFFKernelPredict;
 %ignore FLC_RFFKernelFitCVMulticlass;
 %ignore FLC_RFFKernelPredictMulticlass;
+%ignore FLC_RFFKernelToBytes;
+%ignore FLC_RFFKernelFromBytesInfo;
+%ignore FLC_RFFKernelFromBytes;
+%ignore FLC_BoosterCreateCompositeHybrid;
 %ignore FLC_NeuralTabularFitCV;
 %ignore FLC_NeuralTabularFitCVEx;
 %ignore FLC_NeuralTabularPredict;
