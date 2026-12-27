@@ -3809,9 +3809,10 @@ RowFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_
 // Bin-mapper sampler for dense matrices: per column, the sampled values that `keep` accepts (as `convert` makes them)
 // and their sample positions, in sample order, exactly what the row-function sampling loop collects.
 //
-// Two passes. The first transposes the sampled rows into one column-major block, in tiles that stay in the L1/L2 cache,
-// so that the source is read once. The second compacts each column on its own. Scattering row by row into the per-column
-// vectors instead walks 2 * ncol output streams at once. Measured on ARM64 only, so other CPUs keep the samplers below.
+// Two passes over each batch of columns. The first transposes the sampled rows into one column-major block, in tiles
+// that stay in the L1/L2 cache, so that the source is read once. The second compacts each column on its own. Scattering
+// row by row into the per-column vectors instead walks 2 * ncol output streams at once. A batch's block takes at most
+// kMaxBlockBytes (or one column tile). Measured on ARM64 only, so other CPUs keep the samplers below.
 template <typename T, typename Convert, typename Keep>
 static void SampleDenseMatrix(const void** data, const std::vector<int32_t>& sample_indices,
                               const int32_t* nrow, int32_t ncol, const int* is_row_major,
@@ -3835,79 +3836,85 @@ static void SampleDenseMatrix(const void** data, const std::vector<int32_t>& sam
     mat_of[i] = j;
     row_of[i] = idx - offset;
   }
-  // [column][sample]
-  std::unique_ptr<T[]> columns(new T[static_cast<size_t>(n) * static_cast<size_t>(ncol)]);
   constexpr int64_t kRowTile = 256;
   constexpr int kColTile = 64;
+  constexpr int64_t kMaxBlockBytes = int64_t{256} << 20;
+  const int64_t fitting = kMaxBlockBytes / (n * static_cast<int64_t>(sizeof(T)) * kColTile) * kColTile;
+  const int batch = static_cast<int>(std::min<int64_t>(ncol, std::max<int64_t>(fitting, kColTile)));
+  // [column of the batch][sample]
+  std::unique_ptr<T[]> columns(new T[static_cast<size_t>(n) * static_cast<size_t>(batch)]);
   const int64_t num_row_tiles = (n + kRowTile - 1) / kRowTile;
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-  for (int64_t tile = 0; tile < num_row_tiles; ++tile) {
-    const int64_t row_begin = tile * kRowTile;
-    const int row_cnt = static_cast<int>(std::min(kRowTile, n - row_begin));
-    // value of (row k of the tile, column c): base[k][c * step[k]]
-    const T* base[kRowTile];
-    size_t step[kRowTile];
-    bool unit_step = true;
-    for (int k = 0; k < row_cnt; ++k) {
-      const int m = mat_of[row_begin + k];
-      const T* mat = reinterpret_cast<const T*>(data[m]);
-      const size_t row = static_cast<size_t>(row_of[row_begin + k]);
-      base[k] = is_row_major[m] ? mat + row * static_cast<size_t>(ncol) : mat + row;
-      step[k] = is_row_major[m] ? 1 : static_cast<size_t>(nrow[m]);
-      unit_step = unit_step && step[k] == 1;
-    }
-    for (int c0 = 0; c0 < ncol; c0 += kColTile) {
-      const int c1 = std::min(c0 + kColTile, ncol);
-      for (int c = c0; c < c1; ++c) {
-        T* out = columns.get() + static_cast<size_t>(c) * static_cast<size_t>(n) + row_begin;
-        if (unit_step) {
-          for (int k = 0; k < row_cnt; ++k) {
-            out[k] = base[k][c];
-          }
-        } else {
-          for (int k = 0; k < row_cnt; ++k) {
-            out[k] = base[k][static_cast<size_t>(c) * step[k]];
+  for (int batch_begin = 0; batch_begin < ncol; batch_begin += batch) {
+    const int batch_end = std::min(batch_begin + batch, ncol);
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int64_t tile = 0; tile < num_row_tiles; ++tile) {
+      const int64_t row_begin = tile * kRowTile;
+      const int row_cnt = static_cast<int>(std::min(kRowTile, n - row_begin));
+      // value of (row k of the tile, column c): base[k][c * step[k]]
+      const T* base[kRowTile];
+      size_t step[kRowTile];
+      bool unit_step = true;
+      for (int k = 0; k < row_cnt; ++k) {
+        const int m = mat_of[row_begin + k];
+        const T* mat = reinterpret_cast<const T*>(data[m]);
+        const size_t row = static_cast<size_t>(row_of[row_begin + k]);
+        base[k] = is_row_major[m] ? mat + row * static_cast<size_t>(ncol) : mat + row;
+        step[k] = is_row_major[m] ? 1 : static_cast<size_t>(nrow[m]);
+        unit_step = unit_step && step[k] == 1;
+      }
+      for (int c0 = batch_begin; c0 < batch_end; c0 += kColTile) {
+        const int c1 = std::min(c0 + kColTile, batch_end);
+        for (int c = c0; c < c1; ++c) {
+          T* out = columns.get() + static_cast<size_t>(c - batch_begin) * static_cast<size_t>(n) + row_begin;
+          if (unit_step) {
+            for (int k = 0; k < row_cnt; ++k) {
+              out[k] = base[k][c];
+            }
+          } else {
+            for (int k = 0; k < row_cnt; ++k) {
+              out[k] = base[k][static_cast<size_t>(c) * step[k]];
+            }
           }
         }
       }
     }
-  }
-  OMP_INIT_EX();
-  #pragma omp parallel num_threads(OMP_NUM_THREADS())
-  {
-    std::vector<double> values;
-    std::vector<int> positions;
-    #pragma omp for schedule(static)
-    for (int col = 0; col < ncol; ++col) {
-      OMP_LOOP_EX_BEGIN();
-      values.resize(n);
-      positions.resize(n);
-      const T* in = columns.get() + static_cast<size_t>(col) * static_cast<size_t>(n);
-      double* v = values.data();
-      int* p = positions.data();
-      int64_t cnt = 0;
-      for (int64_t i = 0; i < n; ++i) {
-        cnt += keep(in[i]) ? 1 : 0;
-      }
-      if (cnt == n) {
+    OMP_INIT_EX();
+    #pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
+      std::vector<double> values;
+      std::vector<int> positions;
+      #pragma omp for schedule(static)
+      for (int col = batch_begin; col < batch_end; ++col) {
+        OMP_LOOP_EX_BEGIN();
+        values.resize(n);
+        positions.resize(n);
+        const T* in = columns.get() + static_cast<size_t>(col - batch_begin) * static_cast<size_t>(n);
+        double* v = values.data();
+        int* p = positions.data();
+        int64_t cnt = 0;
         for (int64_t i = 0; i < n; ++i) {
-          v[i] = convert(in[i]);
-          p[i] = static_cast<int>(i);
-        }
-      } else {
-        cnt = 0;
-        for (int64_t i = 0; i < n; ++i) {
-          v[cnt] = convert(in[i]);
-          p[cnt] = static_cast<int>(i);
           cnt += keep(in[i]) ? 1 : 0;
         }
+        if (cnt == n) {
+          for (int64_t i = 0; i < n; ++i) {
+            v[i] = convert(in[i]);
+            p[i] = static_cast<int>(i);
+          }
+        } else {
+          cnt = 0;
+          for (int64_t i = 0; i < n; ++i) {
+            v[cnt] = convert(in[i]);
+            p[cnt] = static_cast<int>(i);
+            cnt += keep(in[i]) ? 1 : 0;
+          }
+        }
+        (*sample_values)[col].assign(v, v + cnt);
+        (*sample_idx)[col].assign(p, p + cnt);
+        OMP_LOOP_EX_END();
       }
-      (*sample_values)[col].assign(v, v + cnt);
-      (*sample_idx)[col].assign(p, p + cnt);
-      OMP_LOOP_EX_END();
     }
+    OMP_THROW_EX();
   }
-  OMP_THROW_EX();
 }
 
 // Ints are never NaN and pass the kZeroThreshold check iff nonzero. For halves every value except +-0 passes: NaNs via
