@@ -1391,6 +1391,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_tree_add_prediction_score.cpp
       tests/cpp_tests/test_log.cpp
       tests/cpp_tests/test_main.cpp
+      tests/cpp_tests/test_metal_context.cpp
       tests/cpp_tests/test_metric_score_transfer_scope.cpp
       tests/cpp_tests/test_model_importers.cpp
       tests/cpp_tests/test_multi_val_sparse_bin.cpp
