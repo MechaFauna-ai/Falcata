@@ -34,7 +34,93 @@ namespace Falcata {
  * addresses the histogram constructor's packed MATRIX -- one nibble per row at
  * a fixed shift, rows a stride apart. Same width, different addressing.
  */
+/*!
+ * \brief Compressed sparse per-column GPU encoding for unbundled SparseBin columns.
+ *
+ * Buffer layout (8-byte header + sorted non-default entries, zero dense num_data allocation):
+ *   bytes [0..4):                          uint32_t nnz
+ *   bytes [4..8):                          uint32_t reserved (0)
+ *   bytes [8..8 + nnz*4):                  uint32_t row_indices[nnz] (strictly ascending)
+ *   bytes [8 + nnz*4 .. + nnz*sizeof(T)):  BIN_TYPE bin_values[nnz]  (T = uint8/16/32)
+ *
+ * Absent rows evaluate to 0 (the feature's most-frequent bin in SparseBin encoding).
+ */
+constexpr uint8_t kSparse8ColumnBitType = 20;
+constexpr uint8_t kSparse16ColumnBitType = 21;
+constexpr uint8_t kSparse32ColumnBitType = 22;
+
+inline bool IsSparseColumnBitType(uint8_t bit_type) {
+  return bit_type == kSparse8ColumnBitType ||
+         bit_type == kSparse16ColumnBitType ||
+         bit_type == kSparse32ColumnBitType;
+}
+
+#ifdef __CUDACC__
+template <typename BIN_TYPE>
+__device__ __forceinline__ uint32_t ReadCUDASparseColumnBin(const uint8_t* __restrict__ ptr,
+                                                            const data_size_t row) {
+  const uint32_t nnz = __ldg(reinterpret_cast<const uint32_t*>(ptr));
+  if (nnz == 0u) return 0u;
+  const uint32_t* rows = reinterpret_cast<const uint32_t*>(ptr + 8);
+  const uint32_t target = static_cast<uint32_t>(row);
+  uint32_t lo = 0u;
+  uint32_t hi = nnz;
+  while (lo < hi) {
+    const uint32_t mid = lo + ((hi - lo) >> 1);
+    const uint32_t r = __ldg(rows + mid);
+    if (r < target) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo < nnz && __ldg(rows + lo) == target) {
+    const BIN_TYPE* vals = reinterpret_cast<const BIN_TYPE*>(
+        ptr + 8 + static_cast<size_t>(nnz) * sizeof(uint32_t));
+    return static_cast<uint32_t>(__ldg(vals + lo));
+  }
+  return 0u;
+}
+
+__device__ __forceinline__ uint32_t ReadCUDASparseColumnBinByType(
+    const uint8_t* __restrict__ ptr, const uint8_t bit_type, const data_size_t row) {
+  if (bit_type == kSparse8ColumnBitType) {
+    return ReadCUDASparseColumnBin<uint8_t>(ptr, row);
+  } else if (bit_type == kSparse16ColumnBitType) {
+    return ReadCUDASparseColumnBin<uint16_t>(ptr, row);
+  } else {
+    return ReadCUDASparseColumnBin<uint32_t>(ptr, row);
+  }
+}
+
+template <typename BIN_TYPE>
+struct CUDASparseColumnReader {
+  const uint8_t* ptr;
+  __device__ __forceinline__ uint32_t operator[](const data_size_t i) const {
+    return ReadCUDASparseColumnBin<BIN_TYPE>(ptr, i);
+  }
+};
+#endif  // __CUDACC__
+
 constexpr uint8_t kNibbleColumnBitType = 5;
+
+/*! \brief 1-bit column-major packed encoding: 8 rows per byte, row r at bit (r & 7) of byte (r >> 3). */
+constexpr uint8_t kBit1ColumnBitType = 10;
+
+/*! \brief 2-bit column-major packed encoding: 4 rows per byte, row r at bits [(r & 3)*2 .. +1] of byte (r >> 2). */
+constexpr uint8_t kBit2ColumnBitType = 11;
+
+#ifdef __CUDACC__
+__device__ __forceinline__ uint32_t ReadSubByteColumnBin(const uint8_t* ptr, uint8_t bit_type, data_size_t row) {
+  if (bit_type == kBit1ColumnBitType) {
+    return static_cast<uint32_t>((ptr[row >> 3] >> (row & 7)) & 0x1u);
+  }
+  if (bit_type == kBit2ColumnBitType) {
+    return static_cast<uint32_t>((ptr[row >> 2] >> ((row & 3) << 1)) & 0x3u);
+  }
+  return static_cast<uint32_t>((ptr[row >> 1] >> ((row & 1) << 2)) & 0xfu);
+}
+#endif
 
 /*!
  * \brief Width code of a per-tree packed-view column read as one BYTE of an 8-bit row-major matrix: column c's
@@ -56,6 +142,14 @@ class CUDAColumnData {
 
   ~CUDAColumnData();
 
+  /*!
+   * \brief Initialize per-column device views from host bin data.
+   * \param allow_zero_copy_host_alias When true on a coherent unified-memory GPU (e.g. Jetson Thor),
+   *        dense 8/16/32-bit columns that are >= HostHugePageBytes() and huge-page-aligned are
+   *        borrowed zero-copy instead of copied to device memory. The caller MUST guarantee that
+   *        borrowed host buffers remain immutable and outlive this CUDAColumnData and any views
+   *        created via InitViewOf().
+   */
   void Init(const int num_columns,
             const std::vector<const void*>& column_data,
             const std::vector<BinIterator*>& column_bin_iterator,
@@ -69,13 +163,15 @@ class CUDAColumnData {
             const std::vector<uint8_t>& feature_missing_is_na,
             const std::vector<uint8_t>& feature_mfb_is_zero,
             const std::vector<uint8_t>& feature_mfb_is_na,
-            const std::vector<int>& feature_to_column);
+            const std::vector<int>& feature_to_column,
+            bool allow_zero_copy_host_alias = false);
 
   /*!
    * \brief Make this object a second view of source's columns (cuda_plan key forest_batched): the same column
-   *        buffers (not copied; source owns them and must outlive this view) with a pointer table, bit types and
-   *        compact or packed per-tree view of its own, so a learner growing a tree alongside others installs its
-   *        per-tree view here without touching the view source publishes. Call on a freshly constructed object.
+   *        buffers (not copied; source and any host buffers source borrowed via allow_zero_copy_host_alias must
+   *        outlive this view) with a pointer table, bit types and compact or packed per-tree view of its own, so
+   *        a learner growing a tree alongside others installs its per-tree view here without touching the view
+   *        source publishes. Call on a freshly constructed object.
    */
   void InitViewOf(const CUDAColumnData* source);
 
@@ -117,6 +213,13 @@ class CUDAColumnData {
     return column_index < static_cast<int>(column_is_sparse_.size()) &&
            column_is_sparse_[column_index] != 0;
   }
+
+  /*! \brief Set before Init: keep sparse columns as (row, value) pairs instead of one value per row. */
+  void set_compress_sparse_columns(bool compress) { compress_sparse_columns_ = compress; }
+
+  bool has_compressed_sparse_columns() const { return has_compressed_sparse_columns_; }
+
+  size_t sparse_device_bytes() const { return sparse_device_bytes_; }
 
   void CopySubrow(const CUDAColumnData* full_set, const data_size_t* used_indices, const data_size_t num_used_indices);
 
@@ -237,6 +340,28 @@ class CUDAColumnData {
 
   int num_columns() const { return num_columns_; }
 
+  /*! \brief Number of dense columns aliased zero-copy directly to host THP bin memory on coherent UMA GPUs. */
+  int num_aliased_host_columns() const { return num_aliased_host_columns_; }
+
+  /*! \brief True when this object was populated via CopySubrow() (reusable subset buffer target). */
+  bool is_copy_subrow_target() const { return copy_subrow_initialized_; }
+
+  /*! \brief True when a dense host column buffer meets size and alignment eligibility for zero-copy
+   *  GPU aliasing on a coherent UMA host (buffer length >= runtime huge_page_bytes and base pointer
+   *  aligned to huge_page_bytes, matching CHAllocator / AllocatePinnedHost huge-page allocations).
+   *  Excludes 4-bit columns because colmajor_direct random-gathers directly from CUDAColumnData inside
+   *  hot histogram kernels where cudaMalloc (~3.23 Grd/s) beats ATS THP (~2.98 Grd/s) by ~8-10% on Thor. */
+  static bool CanAliasHostColumn(const void* ptr, uint8_t bit_type, data_size_t num_data, size_t huge_page_bytes) {
+    if (ptr == nullptr || huge_page_bytes == 0 || num_data <= 0) {
+      return false;
+    }
+    if (bit_type != 8 && bit_type != 16 && bit_type != 32) {
+      return false;
+    }
+    const size_t bytes = (static_cast<size_t>(num_data) * static_cast<size_t>(bit_type) + 7) / 8;
+    return bytes >= huge_page_bytes && (reinterpret_cast<uintptr_t>(ptr) % huge_page_bytes) == 0;
+  }
+
   /*! \brief Whether the published pointer table can serve reads of this column.
    *  False for a column the current tree did not sample, and for every column
    *  while a nibble-packed view is published (the plain readers cannot decode
@@ -324,10 +449,22 @@ class CUDAColumnData {
   template <bool IS_SPARSE, bool IS_4BIT, typename BIN_TYPE>
   void InitOneColumnData(const void* in_column_data, BinIterator* bin_iterator, CUDAVector<uint8_t>* out_column_data_pointer);
 
+  /*! \brief Upload a 1-, 2-, or 4-bit packed column without expanding it. */
+  void InitOneSubByteColumnData(const void* in_column_data, uint8_t bits_per_val,
+                                CUDAVector<uint8_t>* out_column_data_pointer);
+
   /*! \brief Upload a nibble-packed column without expanding it. */
   void InitOneNibbleColumnData(const void* in_column_data, CUDAVector<uint8_t>* out_column_data_pointer);
 
-  bool TryInitDenseColumnBatches(const std::vector<const void*>& column_data);
+  template <typename BIN_TYPE>
+  void InitOneSparseColumnData(BinIterator* bin_iterator,
+                               CUDAVector<uint8_t>* out_column_data_pointer,
+                               uint8_t* out_bit_type,
+                               size_t* out_device_bytes,
+                               bool* out_compressed);
+
+  bool TryInitDenseColumnBatches(const std::vector<const void*>& column_data,
+                                 const std::vector<uint8_t>& alias_host);
 
   void LaunchCopySubrowKernel(uint8_t* const* in_cuda_data_by_column);
 
@@ -363,6 +500,7 @@ class CUDAColumnData {
   int num_threads_;
   data_size_t num_data_;
   int num_columns_;
+  int num_aliased_host_columns_ = 0;
   // Encoding of what is PUBLISHED in cuda_data_by_column_ right now; a compact
   // view swaps it to 8 for the columns it gathers.
   std::vector<uint8_t> column_bit_type_;
@@ -370,6 +508,11 @@ class CUDAColumnData {
   std::vector<uint8_t> original_column_bit_type_;
   /*! \brief per column: bins came from a sparse bin iterator (see column_is_sparse) */
   std::vector<uint8_t> column_is_sparse_;
+  bool compress_sparse_columns_ = false;
+  bool has_compressed_sparse_columns_ = false;
+  size_t sparse_device_bytes_ = 0;
+  /*! \brief True once CopySubrow() has performed its initial subset buffer allocation. */
+  bool copy_subrow_initialized_ = false;
   std::vector<uint32_t> feature_min_bin_;
   std::vector<uint32_t> feature_max_bin_;
   std::vector<uint32_t> feature_offset_;

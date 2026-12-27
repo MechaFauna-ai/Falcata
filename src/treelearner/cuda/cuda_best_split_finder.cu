@@ -1779,7 +1779,7 @@ void CUDABestSplitFinder::EnsurePinnedLeafBestSplitCapacity(const int num_leaves
     return;
   }
   if (pinned_leaf_best_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_leaf_best_split_info_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_leaf_best_split_info_));
   }
   pinned_leaf_best_split_info_size_ = static_cast<size_t>(num_leaves_ > num_leaves ? num_leaves_ : num_leaves);
   AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_leaf_best_split_info_),

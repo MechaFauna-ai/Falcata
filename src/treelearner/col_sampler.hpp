@@ -29,6 +29,7 @@ class ColSampler {
         seed_(config->feature_fraction_seed),
         random_(config->feature_fraction_seed) {
     SetInteractionConstraints(config);
+    SetBioSamplingConfig(config);
   }
 
   static int GetCnt(size_t total_cnt, double fraction) {
@@ -79,12 +80,20 @@ class ColSampler {
 
   const std::vector<int>& valid_feature_indices() const { return valid_feature_indices_; }
 
+  Random GetRandom() const { return random_; }
+
+  void SetRandom(const Random& rng) {
+    InvalidatePeek();
+    random_ = rng;
+  }
+
   void SetConfig(const Config* config) {
     InvalidatePeek();
     fraction_bytree_ = config->feature_fraction;
     fraction_bynode_ = config->feature_fraction_bynode;
     // reset_parameter can change interaction_constraints too; a copy made only at construction kept the old ones
     SetInteractionConstraints(config);
+    SetBioSamplingConfig(config);
     is_feature_used_.resize(train_data_->num_features(), 1);
     // seed is changed
     if (seed_ != config->feature_fraction_seed) {
@@ -94,6 +103,50 @@ class ColSampler {
     RebuildValidFeatures();
     // no ResetByTree() here: every tree draws its sample in BeforeTrain, and an extra draw at a parameter reset
     // advanced the feature_fraction stream, so even a reset that changes nothing gave later trees other features
+  }
+
+  double fraction_bynode() const { return fraction_bynode_; }
+
+  /*! \brief Whether to build histograms for a node's sampled features only: opt-in, or implied by the custom sampling */
+  bool use_node_feature_histograms(int num_features) const {
+    return has_custom_bynode_sampling() ||
+           (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024);
+  }
+
+  bool has_interaction_constraints() const { return !interaction_constraints_.empty(); }
+
+  bool has_custom_bynode_sampling() const {
+    return !split_select_weights_.empty() || !always_split_raw_.empty() ||
+           !feature_groups_.empty() || !feature_group_weights_.empty();
+  }
+
+  double feature_group_gain_weight(int inner_feat) const {
+    if (inner_group_gain_weight_.empty()) return 1.0;
+    return inner_group_gain_weight_[static_cast<size_t>(inner_feat)];
+  }
+
+  // O(mtry) per-node feature list sampling without O(num_features) mask allocation or zero-fill.
+  // Writes sorted unique inner feature indices to list_out (and optionally populates mask_out if non-null).
+  void GetByNodeFeatureList(const Tree* tree, int leaf,
+                            std::vector<int>* list_out,
+                            std::vector<int8_t>* mask_out = nullptr) {
+    InvalidatePeek();
+    list_out->clear();
+    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty() &&
+        !has_custom_bynode_sampling()) {
+      const std::vector<int>& pool = need_reset_bytree_ ? used_feature_indices_ : valid_feature_indices_;
+      list_out->reserve(pool.size());
+      for (size_t i = 0; i < pool.size(); ++i) {
+        const int raw = need_reset_bytree_ ? valid_feature_indices_[pool[i]] : pool[i];
+        list_out->push_back(train_data_->InnerFeatureIndex(raw));
+      }
+      std::sort(list_out->begin(), list_out->end());
+      if (mask_out != nullptr) {
+        *mask_out = need_reset_bytree_ ? is_feature_used_ : all_features_used_;
+      }
+      return;
+    }
+    GetByNodeFeatureListSlow(tree, leaf, list_out, mask_out);
   }
 
   void ResetByTree() {
@@ -185,7 +238,8 @@ class ColSampler {
   const std::vector<int8_t>& GetByNode(const Tree* tree, int leaf,
                                        std::vector<int8_t>* out) {
     InvalidatePeek();
-    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty()) {
+    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty() &&
+        !has_custom_bynode_sampling()) {
       return all_features_used_;
     }
     GetByNodeSlow(tree, leaf, out);
@@ -194,7 +248,8 @@ class ColSampler {
 
   std::vector<int8_t> GetByNode(const Tree* tree, int leaf) {
     InvalidatePeek();
-    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty()) {
+    if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty() &&
+        !has_custom_bynode_sampling()) {
       return all_features_used_;
     }
     std::vector<int8_t> ret;
@@ -305,6 +360,298 @@ class ColSampler {
   std::vector<uint8_t> allowed_raw_mask_;
   /*! \brief interaction constraints index in original (raw data) features */
   std::vector<std::unordered_set<int>> interaction_constraints_;
+  // Bioinformatics p >> n sampling extensions: split_select_weights, always_split_variables, feature_groups.
+  bool wide_bynode_histograms_ = false;
+  std::vector<double> split_select_weights_;
+  std::vector<int> always_split_raw_;
+  std::unordered_set<int> always_split_raw_set_;
+  std::vector<int> always_split_inner_;
+  std::vector<int> feature_groups_;
+  std::vector<double> feature_group_weights_;
+  std::vector<double> inner_group_gain_weight_;
+  // Precomputed pool for O(mtry log p) weighted sampling without O(p) scans per node.
+  std::vector<int> sample_pool_raw_;
+  std::vector<double> sample_pool_cdf_;
+  double sample_pool_total_w_ = 0.0;
+  // Precomputed per-group pools for blockForest feature_groups sampling.
+  std::vector<std::vector<int>> group_pool_raw_;
+  std::vector<std::vector<double>> group_pool_cdf_;
+  std::vector<double> group_pool_total_w_;
+
+  void SetBioSamplingConfig(const Config* config) {
+    wide_bynode_histograms_ = config->wide_bynode_histograms;
+    split_select_weights_ = config->split_select_weights;
+    always_split_raw_ = config->always_split_variables;
+    always_split_raw_set_.clear();
+    for (int f : always_split_raw_) {
+      always_split_raw_set_.insert(f);
+    }
+    feature_groups_ = config->feature_groups;
+    feature_group_weights_ = config->feature_group_weights;
+  }
+
+  void RebuildBioSamplingPools() {
+    always_split_inner_.clear();
+    inner_group_gain_weight_.clear();
+    sample_pool_raw_.clear();
+    sample_pool_cdf_.clear();
+    sample_pool_total_w_ = 0.0;
+    group_pool_raw_.clear();
+    group_pool_cdf_.clear();
+    group_pool_total_w_.clear();
+
+    if (train_data_ == nullptr || !has_custom_bynode_sampling()) return;
+    const int n_total = train_data_->num_total_features();
+    const int n_inner = train_data_->num_features();
+
+    if (!split_select_weights_.empty()) {
+      if (static_cast<int>(split_select_weights_.size()) != n_total) {
+        Log::Fatal("split_select_weights length (%zu) must match num_total_features (%d).",
+                   split_select_weights_.size(), n_total);
+      }
+      for (int f = 0; f < n_total; ++f) {
+        if (!std::isfinite(split_select_weights_[static_cast<size_t>(f)]) ||
+            split_select_weights_[static_cast<size_t>(f)] < 0.0) {
+          Log::Fatal("split_select_weights[%d] must be finite and >= 0.", f);
+        }
+      }
+    }
+
+    int num_groups = 0;
+    if (!feature_groups_.empty()) {
+      if (static_cast<int>(feature_groups_.size()) != n_total) {
+        Log::Fatal("feature_groups length (%zu) must match num_total_features (%d).",
+                   feature_groups_.size(), n_total);
+      }
+      for (int f = 0; f < n_total; ++f) {
+        const int g = feature_groups_[static_cast<size_t>(f)];
+        if (g < 0) Log::Fatal("feature_groups[%d] must be >= 0 (got %d).", f, g);
+        if (g + 1 > num_groups) num_groups = g + 1;
+      }
+    }
+    if (!feature_group_weights_.empty()) {
+      if (feature_groups_.empty()) {
+        Log::Fatal("feature_group_weights requires feature_groups to be set.");
+      }
+      if (static_cast<int>(feature_group_weights_.size()) != num_groups) {
+        Log::Fatal("feature_group_weights length (%zu) must match num feature groups (%d).",
+                   feature_group_weights_.size(), num_groups);
+      }
+      inner_group_gain_weight_.assign(static_cast<size_t>(n_inner), 1.0);
+      for (int inner = 0; inner < n_inner; ++inner) {
+        const int raw = train_data_->RealFeatureIndex(inner);
+        const int g = feature_groups_[static_cast<size_t>(raw)];
+        const double gw = feature_group_weights_[static_cast<size_t>(g)];
+        if (!std::isfinite(gw) || gw < 0.0) {
+          Log::Fatal("feature_group_weights[%d] must be finite and >= 0.", g);
+        }
+        inner_group_gain_weight_[static_cast<size_t>(inner)] = gw;
+      }
+    }
+
+    // Build valid always-split inner list and remaining sampling pool(s).
+    for (int raw : valid_feature_indices_) {
+      if (always_split_raw_set_.count(raw) > 0) {
+        const int inner = train_data_->InnerFeatureIndex(raw);
+        if (inner >= 0) always_split_inner_.push_back(inner);
+      } else {
+        sample_pool_raw_.push_back(raw);
+      }
+    }
+    std::sort(always_split_inner_.begin(), always_split_inner_.end());
+
+    auto build_cdf = [&](const std::vector<int>& raw_pool,
+                         std::vector<double>* out_cdf, double* out_tot) {
+      out_cdf->clear();
+      *out_tot = 0.0;
+      if (split_select_weights_.empty() || raw_pool.empty()) return;
+      out_cdf->reserve(raw_pool.size());
+      double acc = 0.0;
+      for (int raw : raw_pool) {
+        acc += split_select_weights_[static_cast<size_t>(raw)];
+        out_cdf->push_back(acc);
+      }
+      *out_tot = acc;
+    };
+
+    if (!feature_groups_.empty()) {
+      group_pool_raw_.resize(static_cast<size_t>(num_groups));
+      group_pool_cdf_.resize(static_cast<size_t>(num_groups));
+      group_pool_total_w_.assign(static_cast<size_t>(num_groups), 0.0);
+      for (int raw : sample_pool_raw_) {
+        const int g = feature_groups_[static_cast<size_t>(raw)];
+        group_pool_raw_[static_cast<size_t>(g)].push_back(raw);
+      }
+      for (int g = 0; g < num_groups; ++g) {
+        build_cdf(group_pool_raw_[static_cast<size_t>(g)],
+                  &group_pool_cdf_[static_cast<size_t>(g)],
+                  &group_pool_total_w_[static_cast<size_t>(g)]);
+      }
+    } else {
+      build_cdf(sample_pool_raw_, &sample_pool_cdf_, &sample_pool_total_w_);
+    }
+  }
+
+  // Sample k unique raw features from raw_pool using uniform or weighted CDF without O(p) scans.
+  void SampleFromPool(const std::vector<int>& raw_pool,
+                      const std::vector<double>& cdf,
+                      double total_w,
+                      int k,
+                      std::vector<int>* out_inner) {
+    const int n = static_cast<int>(raw_pool.size());
+    if (k <= 0 || n <= 0) return;
+    if (k >= n) {
+      for (int raw : raw_pool) {
+        if (!split_select_weights_.empty() &&
+            !(split_select_weights_[static_cast<size_t>(raw)] > 0.0)) {
+          continue;
+        }
+        out_inner->push_back(train_data_->InnerFeatureIndex(raw));
+      }
+      return;
+    }
+    if (split_select_weights_.empty()) {
+      const auto sampled = random_.Sample(n, k);
+      for (int idx : sampled) {
+        out_inner->push_back(train_data_->InnerFeatureIndex(raw_pool[static_cast<size_t>(idx)]));
+      }
+      return;
+    }
+    if (!(total_w > 0.0)) return;
+    // Fast O(k log n) CDF rejection sampling when k is small; exact Efraimidis-Spirakis fallback.
+    std::unordered_set<int> chosen;
+    chosen.reserve(static_cast<size_t>(k) * 2);
+    const int max_draws = k * 8 + 32;
+    int draws = 0;
+    while (static_cast<int>(chosen.size()) < k && draws < max_draws) {
+      ++draws;
+      const double u = static_cast<double>(random_.NextFloat()) * total_w;
+      auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
+      int pos = (it == cdf.end()) ? (n - 1) : static_cast<int>(it - cdf.begin());
+      const int raw = raw_pool[static_cast<size_t>(pos)];
+      if (split_select_weights_[static_cast<size_t>(raw)] > 0.0) {
+        chosen.insert(raw);
+      }
+    }
+    if (static_cast<int>(chosen.size()) < k) {
+      // Complete remaining slots deterministically via Efraimidis-Spirakis keys.
+      std::vector<std::pair<double, int>> keys;
+      keys.reserve(static_cast<size_t>(n));
+      for (int raw : raw_pool) {
+        if (chosen.count(raw) > 0) continue;
+        const double w = split_select_weights_[static_cast<size_t>(raw)];
+        if (!(w > 0.0)) continue;
+        const double u = std::max(1e-12, static_cast<double>(random_.NextFloat()));
+        keys.emplace_back(std::log(u) / w, raw);
+      }
+      const int rem = std::min<int>(k - static_cast<int>(chosen.size()),
+                                    static_cast<int>(keys.size()));
+      if (rem > 0) {
+        std::nth_element(keys.begin(), keys.begin() + rem, keys.end(),
+                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (int i = 0; i < rem; ++i) chosen.insert(keys[static_cast<size_t>(i)].second);
+      }
+    }
+    for (int raw : chosen) {
+      out_inner->push_back(train_data_->InnerFeatureIndex(raw));
+    }
+  }
+
+  void GetByNodeFeatureListSlow(const Tree* tree, int leaf,
+                                std::vector<int>* list_out,
+                                std::vector<int8_t>* mask_out) {
+    list_out->clear();
+    if (!has_custom_bynode_sampling()) {
+      // Exact existing LightGBM/Falcata RNG draw order, returning compact O(mtry) list.
+      std::unordered_set<int> allowed_features;
+      if (!interaction_constraints_.empty()) {
+        std::vector<int> branch_features = tree->branch_features(leaf);
+        allowed_features.insert(branch_features.begin(), branch_features.end());
+        for (const auto& constraint : interaction_constraints_) {
+          int num_feat_found = 0;
+          if (branch_features.empty()) {
+            allowed_features.insert(constraint.begin(), constraint.end());
+          }
+          for (int feat : branch_features) {
+            if (constraint.count(feat) == 0) break;
+            ++num_feat_found;
+            if (num_feat_found == static_cast<int>(branch_features.size())) {
+              allowed_features.insert(constraint.begin(), constraint.end());
+              break;
+            }
+          }
+        }
+      }
+      if (fraction_bynode_ >= 1.0f) {
+        for (int feat : allowed_features) {
+          if (!IsRawFeatureAllowed(feat)) continue;
+          const int inner = train_data_->InnerFeatureIndex(feat);
+          if (inner >= 0) list_out->push_back(inner);
+        }
+      } else if (need_reset_bytree_) {
+        auto used_feature_cnt = GetCnt(used_feature_indices_.size(), fraction_bynode_);
+        const std::vector<int>* pool = &used_feature_indices_;
+        std::vector<int> filtered;
+        if (!interaction_constraints_.empty()) {
+          for (int feat_ind : used_feature_indices_) {
+            if (allowed_features.count(valid_feature_indices_[feat_ind]) == 1) {
+              filtered.push_back(feat_ind);
+            }
+          }
+          used_feature_cnt = std::min(used_feature_cnt, static_cast<int>(filtered.size()));
+          pool = &filtered;
+        }
+        const auto sampled = random_.Sample(static_cast<int>(pool->size()), used_feature_cnt);
+        list_out->reserve(sampled.size());
+        for (int i : sampled) {
+          const int raw = valid_feature_indices_[(*pool)[static_cast<size_t>(i)]];
+          list_out->push_back(train_data_->InnerFeatureIndex(raw));
+        }
+      } else {
+        auto used_feature_cnt = GetCnt(valid_feature_indices_.size(), fraction_bynode_);
+        const std::vector<int>* pool = &valid_feature_indices_;
+        std::vector<int> filtered;
+        if (!interaction_constraints_.empty()) {
+          for (int feat : valid_feature_indices_) {
+            if (allowed_features.count(feat) == 1) filtered.push_back(feat);
+          }
+          used_feature_cnt = std::min(used_feature_cnt, static_cast<int>(filtered.size()));
+          pool = &filtered;
+        }
+        const auto sampled = random_.Sample(static_cast<int>(pool->size()), used_feature_cnt);
+        list_out->reserve(sampled.size());
+        for (int i : sampled) {
+          list_out->push_back(train_data_->InnerFeatureIndex((*pool)[static_cast<size_t>(i)]));
+        }
+      }
+    } else {
+      // Custom bioinformatics sampling: always_split_variables + split_select_weights + feature_groups.
+      list_out->insert(list_out->end(), always_split_inner_.begin(), always_split_inner_.end());
+      if (!feature_groups_.empty()) {
+        for (size_t g = 0; g < group_pool_raw_.size(); ++g) {
+          const auto& gp = group_pool_raw_[g];
+          if (gp.empty()) continue;
+          const int kg = (fraction_bynode_ >= 1.0f)
+                             ? static_cast<int>(gp.size())
+                             : GetCnt(gp.size(), fraction_bynode_);
+          SampleFromPool(gp, group_pool_cdf_[g], group_pool_total_w_[g], kg, list_out);
+        }
+      } else {
+        const int k = (fraction_bynode_ >= 1.0f)
+                          ? static_cast<int>(sample_pool_raw_.size())
+                          : GetCnt(sample_pool_raw_.size(), fraction_bynode_);
+        SampleFromPool(sample_pool_raw_, sample_pool_cdf_, sample_pool_total_w_, k, list_out);
+      }
+    }
+    std::sort(list_out->begin(), list_out->end());
+    list_out->erase(std::unique(list_out->begin(), list_out->end()), list_out->end());
+    if (mask_out != nullptr) {
+      mask_out->assign(static_cast<size_t>(train_data_->num_features()), 0);
+      for (int inner : *list_out) {
+        (*mask_out)[static_cast<size_t>(inner)] = 1;
+      }
+    }
+  }
 
   void RebuildValidFeatures() {
     const std::vector<int> all_valid = train_data_->ValidFeatureIndices();
@@ -332,9 +679,15 @@ class ColSampler {
       need_reset_bytree_ = true;
       used_cnt_bytree_ = GetCnt(valid_feature_indices_.size(), fraction_bytree_);
     }
+    RebuildBioSamplingPools();
   }
 
   void GetByNodeSlow(const Tree* tree, int leaf, std::vector<int8_t>* out) {
+    if (has_custom_bynode_sampling()) {
+      std::vector<int> tmp_list;
+      GetByNodeFeatureListSlow(tree, leaf, &tmp_list, out);
+      return;
+    }
     std::unordered_set<int> allowed_features;
     if (!interaction_constraints_.empty()) {
       std::vector<int> branch_features = tree->branch_features(leaf);

@@ -101,6 +101,21 @@ class ObjectiveFunction {
     return BoostFromScore(class_id);
   }
 
+  /*!
+  * \brief Optimal constant intercept given a per-row GLM offset / log(exposure) vector.
+  *        Returns 0.0 by default; log-link count objectives return the exact MLE rate intercept.
+  */
+  virtual double BoostFromScoreWithOffset(int /*class_id*/, const double* /*offset*/,
+                                          const uint8_t* /*row_mult*/) const {
+    return 0.0;
+  }
+
+  /*!
+  * \brief Current Negative Binomial size/dispersion parameter r (Var = mu + mu^2 / r),
+  *        or a negative sentinel when not applicable.
+  */
+  virtual double GetNegBinDispersion() const { return -1.0; }
+
   /*! \brief Return true if this CUDA objective has decoupled per-target gradients and implements
    *  LaunchSingleTargetCUDAGradient() on an arbitrary non-blocking stream. */
   virtual bool SupportsSingleTargetCUDAGradient() const { return false; }

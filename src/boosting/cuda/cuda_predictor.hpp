@@ -391,6 +391,20 @@ template <typename TIn, typename TThr>
 void LaunchPredictInteractionsKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                      int num_iteration, int num_tree_per_iteration, int num_feature,
                                      const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
+
+/*! \brief Friedman (2001) exact tree-based partial dependence (recursion method) on GPU. */
+void LaunchPredictPDPRecursionKernel(const DeviceForestView<double>& forest, int tree_begin, int num_iteration,
+                                     int num_tree_per_iteration, const int32_t* target_features,
+                                     int num_target_features, const double* grid_values, int num_grid_points,
+                                     double avg_div, double* out, cudaStream_t stream);
+
+/*! \brief Fused zero-copy empirical partial dependence (brute method) on GPU. */
+template <typename TIn>
+void LaunchPredictPDPBruteKernel(const DeviceForestView<double>& forest, const DeviceRows<TIn>& rows, int tree_begin,
+                                 int num_iteration, int num_tree_per_iteration, const int32_t* target_features,
+                                 int num_target_features, const double* grid_values, int num_grid_points,
+                                 const double* sample_weight, bool apply_convert, bool rowwise_convert,
+                                 const ScalarOutputConversion& scalar_conv, double* out, cudaStream_t stream);
 size_t ContribScratchWarpBytes(int max_depth);
 
 /*! \brief shared memory a kTileWs launch needs, and the most the device grants a block */
@@ -451,6 +465,13 @@ class CUDAPredictor {
   void PredictPGBM(const Boosting* boosting, const Boosting::PredictRange& range,
                    double tree_correlation, double init_var, bool raw_score,
                    const CUDAPredictRequest& request, CUDAPredictStats* stats);
+  void PartialDependence(const Boosting* boosting, const Boosting::PredictRange& range,
+                         const int32_t* target_features, int32_t num_target_features,
+                         const double* grid_values, int32_t num_grid_points,
+                         const void* data, int data_type, int64_t num_row, int32_t num_col,
+                         int64_t row_stride, int64_t col_stride,
+                         const double* sample_weight, int method, bool raw_score,
+                         int device_id, double* out);
   void Invalidate();
   /*!
    * \brief whether a packed copy of the model is kept for `device_id` (-1: the current device), in any layout; false

@@ -1,0 +1,171 @@
+{
+    "feature": "multilabel_multioutput",
+    "hardware": {
+        "cpu": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu": "NVIDIA GeForce RTX 5090"
+    },
+    "reference": {
+        "package": "xgboost",
+        "version": "3.5.0"
+    },
+    "records": [
+        {
+            "dataset": "yeast_like_L14",
+            "n_labels": 14,
+            "method": "falcata_fit_many_cpu",
+            "micro_f1": 0.7462270133164236,
+            "macro_f1": 0.745190674479053,
+            "macro_ap": 0.8318005842014689,
+            "time_s": 0.5613627589773387
+        },
+        {
+            "dataset": "yeast_like_L14",
+            "n_labels": 14,
+            "method": "falcata_fit_many_cuda",
+            "micro_f1": 0.743421052631579,
+            "macro_f1": 0.7424169695289392,
+            "macro_ap": 0.8321384623848797,
+            "time_s": 0.5676493000937626
+        },
+        {
+            "dataset": "yeast_like_L14",
+            "n_labels": 14,
+            "method": "falcata_chain_ens3_cuda",
+            "micro_f1": 0.7679676645193887,
+            "macro_f1": 0.7671917182378986,
+            "macro_ap": 0.8608418891559219,
+            "time_s": 1.4198757319245487
+        },
+        {
+            "dataset": "yeast_like_L14",
+            "n_labels": 14,
+            "method": "falcata_vector_leaf_cuda",
+            "micro_f1": 0.7183568677792042,
+            "macro_f1": 0.7171956095533243,
+            "macro_ap": 0.8110888125721195,
+            "time_s": 0.6815075939521194
+        },
+        {
+            "dataset": "yeast_like_L14",
+            "n_labels": 14,
+            "method": "xgboost_loop_cpu",
+            "micro_f1": 0.7513254228730119,
+            "macro_f1": 0.7506584951791194,
+            "macro_ap": 0.8423997030998217,
+            "time_s": 3.397128943935968
+        },
+        {
+            "dataset": "yeast_like_L14",
+            "n_labels": 14,
+            "method": "xgboost_vector_leaf_cuda",
+            "micro_f1": 0.7103210129172528,
+            "macro_f1": 0.7085832594469539,
+            "macro_ap": 0.7906839152005232,
+            "time_s": 0.3375035630306229
+        },
+        {
+            "dataset": "genbase_like_L27",
+            "n_labels": 27,
+            "method": "falcata_fit_many_cpu",
+            "micro_f1": 0.6733496332518337,
+            "macro_f1": 0.668030944053742,
+            "macro_ap": 0.7384199565515183,
+            "time_s": 0.5070911729708314
+        },
+        {
+            "dataset": "genbase_like_L27",
+            "n_labels": 27,
+            "method": "falcata_fit_many_cuda",
+            "micro_f1": 0.6702729284484878,
+            "macro_f1": 0.6654040305462502,
+            "macro_ap": 0.7339954534379823,
+            "time_s": 1.0801684380276129
+        },
+        {
+            "dataset": "genbase_like_L27",
+            "n_labels": 27,
+            "method": "falcata_chain_ens3_cuda",
+            "micro_f1": 0.698016164584864,
+            "macro_f1": 0.6938344174239326,
+            "macro_ap": 0.7611242065729515,
+            "time_s": 2.9518644489580765
+        },
+        {
+            "dataset": "genbase_like_L27",
+            "n_labels": 27,
+            "method": "falcata_vector_leaf_cuda",
+            "micro_f1": 0.6513919684651392,
+            "macro_f1": 0.6467771878249677,
+            "macro_ap": 0.7150825462412667,
+            "time_s": 0.3407812409568578
+        },
+        {
+            "dataset": "genbase_like_L27",
+            "n_labels": 27,
+            "method": "xgboost_loop_cpu",
+            "micro_f1": 0.6742125984251969,
+            "macro_f1": 0.6702045943567418,
+            "macro_ap": 0.7396160419583788,
+            "time_s": 8.132091192994267
+        },
+        {
+            "dataset": "genbase_like_L27",
+            "n_labels": 27,
+            "method": "xgboost_vector_leaf_cuda",
+            "micro_f1": 0.6396821455177552,
+            "macro_f1": 0.6328183607066628,
+            "macro_ap": 0.7059416192096366,
+            "time_s": 0.27480647596530616
+        },
+        {
+            "dataset": "cafa_go_L10",
+            "n_labels": 10,
+            "method": "falcata_fit_many_cpu",
+            "time_s": 0.14447323291096836,
+            "labels_per_sec": 69.21697395781612
+        },
+        {
+            "dataset": "cafa_go_L10",
+            "n_labels": 10,
+            "method": "falcata_fit_many_cuda",
+            "time_s": 0.12145198392681777,
+            "labels_per_sec": 82.33706586485742
+        },
+        {
+            "dataset": "cafa_go_L100",
+            "n_labels": 100,
+            "method": "falcata_fit_many_cpu",
+            "time_s": 0.6178922180552036,
+            "labels_per_sec": 161.84052344071733
+        },
+        {
+            "dataset": "cafa_go_L100",
+            "n_labels": 100,
+            "method": "falcata_fit_many_cuda",
+            "time_s": 0.8468548139790073,
+            "labels_per_sec": 118.08399544916432
+        },
+        {
+            "dataset": "cafa_go_L1000",
+            "n_labels": 1000,
+            "method": "falcata_fit_many_cpu",
+            "time_s": 4.574590755975805,
+            "labels_per_sec": 218.59878912527776
+        },
+        {
+            "dataset": "cafa_go_L1000",
+            "n_labels": 1000,
+            "method": "falcata_fit_many_cuda",
+            "time_s": 7.736647550947964,
+            "labels_per_sec": 129.25495098680966
+        },
+        {
+            "dataset": "cafa_go_L5000",
+            "n_labels": 5000,
+            "method": "falcata_fit_many_cuda",
+            "time_s": 38.49640001996886,
+            "labels_per_sec": 129.88227463883374
+        }
+    ]
+}

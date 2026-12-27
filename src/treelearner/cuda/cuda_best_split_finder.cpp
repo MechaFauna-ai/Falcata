@@ -80,17 +80,17 @@ CUDABestSplitFinder::~CUDABestSplitFinder() {
   cuda_streams_.clear();
   cuda_streams_.shrink_to_fit();
   if (pinned_leaf_best_split_info_ != nullptr) {
-    gpuAssert(cudaFreeHost(pinned_leaf_best_split_info_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(pinned_leaf_best_split_info_), __FILE__, __LINE__);
   }
   if (level_node_masks_copied_ != nullptr) {
     gpuAssert(cudaEventSynchronize(level_node_masks_copied_), __FILE__, __LINE__);
     gpuAssert(cudaEventDestroy(level_node_masks_copied_), __FILE__, __LINE__);
   }
   if (host_level_node_masks_ != nullptr) {
-    gpuAssert(cudaFreeHost(host_level_node_masks_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(host_level_node_masks_), __FILE__, __LINE__);
   }
   if (host_level_node_tasks_ != nullptr) {
-    gpuAssert(cudaFreeHost(host_level_node_tasks_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(host_level_node_tasks_), __FILE__, __LINE__);
   }
   for (int i = 0; i < 2; ++i) {
     if (cegb_nccl_ready_events_[i] != nullptr) {
@@ -207,11 +207,27 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+namespace {
+constexpr int ThreadSplitThreshold(int sm_count, bool integrated) {
+  return std::max(1, sm_count * (integrated ? 2 : 1));
+}
+
+// Compare identical SM counts to isolate the device property from the host architecture.
+static_assert(ThreadSplitThreshold(20, false) == 20);
+static_assert(ThreadSplitThreshold(20, true) == 40);
+static_assert(ThreadSplitThreshold(0, true) == 1);
+static_assert(ThreadSplitThreshold(8, true) == 16);
+}  // namespace
+
 int CUDABestSplitFinder::NonquantThreadMinBlocks() {
   if (nonquant_thread_min_blocks_ < 0) {
     int device = 0;
     CUDASUCCESS_OR_FATAL(cudaGetDevice(&device));
-    nonquant_thread_min_blocks_ = std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap));
+    // The thread kernel's launch takes the time of one serial scan over a feature's bins until its blocks outnumber
+    // what the SMs hold at once, while the block kernel's time grows with the launch. On an integrated GPU (Jetson
+    // Thor: 20 SMs) the two meet near two blocks per SM, not one.
+    nonquant_thread_min_blocks_ =
+        ThreadSplitThreshold(FalcataDeviceSMCount(device, kSMSiteFindSplitCap), GetCUDAHardware(device).integrated);
   }
   return nonquant_thread_min_blocks_;
 }
@@ -1583,7 +1599,8 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   const CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
   const CUDALeafSplitsStruct* plane_slab,
-  const VectorQuantArgs& quant) {
+  const VectorQuantArgs& quant,
+  const bool gate_on_desc_counts) {
   CHECK_GT(vec_num_targets_, 1);
   if (num_pairs <= 0) {
     return;
@@ -1592,7 +1609,7 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   // order the batched find after the whole batched histogram phase of this level
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[0], 0));
   LaunchFindBestSplitsForLevelKernelVector(pair_descs, num_pairs, plane_slab, quant);
-  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, /*gate_on_desc_counts=*/false);
+  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, gate_on_desc_counts);
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLevel(
@@ -1732,10 +1749,10 @@ void CUDABestSplitFinder::EnsureLevelNodeMaskCapacity() {
     level_node_masks_copy_pending_ = false;
   }
   if (host_level_node_masks_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(host_level_node_masks_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(host_level_node_masks_));
     host_level_node_masks_ = nullptr;
   }
-  CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&host_level_node_masks_), bytes));
+  CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&host_level_node_masks_), bytes));
   std::memset(host_level_node_masks_, 0, bytes);
   cuda_level_node_masks_.Resize(bytes);
   level_node_masks_capacity_ = bytes;
@@ -1777,10 +1794,10 @@ void CUDABestSplitFinder::CommitLevelNodeMasks(const std::vector<int>& leaves,
   const size_t task_ints = 2 * slots + total_tasks;
   if (level_node_tasks_capacity_ < task_ints) {
     if (host_level_node_tasks_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(host_level_node_tasks_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(host_level_node_tasks_));
     }
     const size_t capacity = std::max(task_ints, 2 * level_node_tasks_capacity_);
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&host_level_node_tasks_), capacity * sizeof(int)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&host_level_node_tasks_), capacity * sizeof(int)));
     std::memset(host_level_node_tasks_, 0, capacity * sizeof(int));
     cuda_level_node_tasks_.ResizeDiscard(capacity);
     level_node_tasks_capacity_ = capacity;

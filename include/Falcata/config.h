@@ -151,19 +151,20 @@ struct Config {
   // [no-automatically-extract]
   // [no-save]
   // type = enum
-  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, survival_aft, survival_cox, rmse_with_uncertainty, distributional, era_corr, era_sharpe, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
+  // options = regression, regression_l1, huber, fair, poisson, quantile, multi_quantile, mape, gamma, tweedie, negative_binomial, survival_aft, survival_cox, rmse_with_uncertainty, distributional, era_corr, era_sharpe, binary, fairgbm, multiclass, multiclassova, multi_label, cross_entropy, cross_entropy_lambda, lambdarank, rank_xendcg, query_softmax, yetirank
   // alias = objective_type, app, application, loss
   // desc = regression application
   // descl2 = ``regression``, L2 loss, aliases: ``regression_l2``, ``l2``, ``mean_squared_error``, ``mse``, ``l2_root``, ``root_mean_squared_error``, ``rmse``
   // descl2 = ``regression_l1``, L1 loss, aliases: ``l1``, ``mean_absolute_error``, ``mae``
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
-  // descl2 = ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
+  // descl2 = ``poisson``, `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__, alias: ``count:poisson``
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
   // descl2 = ``multi_quantile``, joint multi-quantile pinball regression over a vector of levels ``quantile_alpha`` (aliases: ``multiquantile``, ``quantile_multi``); supports both ``tree_mode="scalar"`` and shared-structure GPU ``tree_mode="vector_leaf"`` with optional ``quantile_non_crossing=true``
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
-  // descl2 = ``gamma``, Gamma regression with log-link. It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
-  // descl2 = ``tweedie``, Tweedie regression with log-link. It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+  // descl2 = ``gamma``, Gamma regression with log-link (alias: ``reg:gamma``). It might be useful, e.g., for modeling insurance claims severity, or for any target that might be `gamma-distributed <https://en.wikipedia.org/wiki/Gamma_distribution#Occurrence_and_applications>`__
+  // descl2 = ``tweedie``, Tweedie regression with log-link (alias: ``reg:tweedie``). It might be useful, e.g., for modeling total loss in insurance, or for any target that might be `tweedie-distributed <https://en.wikipedia.org/wiki/Tweedie_distribution#Occurrence_and_applications>`__
+  // descl2 = ``negative_binomial``, Negative Binomial count regression with log-link and size/dispersion parameter ``negbin_dispersion`` (``Var(Y) = mu + mu^2 / r``, aliases: ``negbin``, ``nb``, ``count:negbin``, ``count:negative_binomial``); set ``negbin_estimate_dispersion=true`` to estimate ``r`` via profile MLE during training
   // descl2 = ``survival_aft``, Accelerated Failure Time survival regression with log-link (aliases: ``survival:aft``, ``aft``). Supports uncensored, right-, left-, and interval-censored targets via ``label_upper_bound`` or signed labels
   // descl2 = ``survival_cox``, Cox proportional hazards partial likelihood (aliases: ``survival:cox``, ``cox``) with Breslow ties and signed survival labels (``>0`` event, ``<0`` right-censored)
   // descl2 = ``rmse_with_uncertainty``, Gaussian negative log-likelihood regression predicting both mean and aleatoric variance ``[mean, variance]`` with natural-gradient Hessians (aliases: ``rmsewithuncertainty``, ``gaussian_nll``); pairs with SGLB (``langevin=true``) and ``predict_virtual_ensemble`` for data/knowledge uncertainty decomposition
@@ -213,7 +214,7 @@ struct Config {
   // desc = ``bagging``, Randomly Bagging Sampling
   // descl2 = **Note**: ``bagging`` is only effective when ``bagging_freq > 0`` and ``bagging_fraction < 1.0``
   // desc = ``goss``, Gradient-based One-Side Sampling
-  // desc = ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA; requires ``bagging_fraction < 1.0`` and single GPU on CUDA)
+  // desc = ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA including ``num_gpu > 1``; requires ``bagging_fraction < 1.0``)
   // desc = *New in version 4.0.0*
   std::string data_sample_strategy = "bagging";
 
@@ -246,8 +247,8 @@ struct Config {
   // desc = ``1`` (default) computes new gradients for every iteration. With ``K > 1`` the gradients of one iteration are reused for the next ``K - 1``: every tree is a Newton step from the same point, and ``num_iterations`` still counts trees
   // desc = each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
   // desc = the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
-  // desc = only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
-  // desc = a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
+  // desc = only with ``boosting=gbdt``; not with a custom objective, GOSS, MVS, ``langevin``, ``model_shrink_rate > 0``, ``bagging_by_query``, ``row_mult``, or ``tree_mode=vector_leaf``
+  // desc = a parameter reset keeps the current batch on single-GPU/CPU unless it changes the objective or ``trees_per_gradient`` (multi-GPU NCCL resets always invalidate the current batch); the value is written to model files only when above ``1``
   // [no-save]
   int trees_per_gradient = 1;
 
@@ -403,7 +404,7 @@ struct Config {
   // desc = this seed has lower priority in comparison with other seeds, which means that it will be overridden, if you set other seeds explicitly
   int seed = 0;
 
-  // desc = on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request the quantized mode does not serve (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or multi-GPU data-parallel configurations outside the hybrid level flow), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, multi-GPU training
+  // desc = on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request where automatic deterministic promotion skips quantization (forced splits, monotone or interaction constraints, or single-target vector-leaf trees — though explicit ``quant_mode=fixedpoint``/``stochastic`` supports forced splits and monotone/interaction constraints), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, and non-quantized or variable-Hessian multi-GPU reductions
   // desc = on ``cpu``, setting this to ``true`` should ensure the stable results when using the same data and the same parameters (and different ``num_threads``)
   // desc = when you use the different seeds, different Falcata versions, the binaries compiled by different compilers, or in different systems, the results are expected to be different
   // desc = you can `raise issues <https://github.com/MechaFauna-ai/Falcata/issues>`__ in Falcata GitHub repo when you meet the unstable results
@@ -525,6 +526,38 @@ struct Config {
 
   // desc = random seed for ``feature_fraction``
   int feature_fraction_seed = 2;
+
+  // type = multi-double
+  // default = None
+  // desc = per-feature non-negative sampling weights for ``feature_fraction`` and ``feature_fraction_bynode`` (matching ranger's ``split.select.weights``)
+  // desc = length must equal the number of input features; empty uses uniform sampling
+  std::vector<double> split_select_weights;
+
+  // type = multi-int
+  // default = None
+  // desc = 0-based feature indices always included in every node's candidate split set alongside sampled features (matching ranger's ``always.split.variables``)
+  std::vector<int> always_split_variables;
+
+  // type = multi-int
+  // default = None
+  // desc = 0-based group/block ID per feature for blockForest-style per-group feature sampling at each node
+  std::vector<int> feature_groups;
+
+  // type = multi-double
+  // default = None
+  // desc = optional per-group non-negative split gain multipliers (length equal to number of ``feature_groups``)
+  std::vector<double> feature_group_weights;
+
+  // desc = build histograms only for the features sampled at each node, for data with far more features than rows (``p >> n``)
+  // desc = used only with ``feature_fraction_bynode < 0.5`` and at least 1024 features; the model can differ from the default path in the last digits
+  // desc = on by itself when ``split_select_weights``, ``always_split_variables``, ``feature_groups`` or ``feature_group_weights`` is set
+  bool wide_bynode_histograms = false;
+
+  // desc = used only with ``cuda`` device type
+  // desc = store sparse columns on the GPU as (row, value) pairs instead of one value per row, which saves GPU memory on very sparse data such as single-cell counts
+  // desc = every read of such a column is a binary search, so training can be slower; the model is the same
+  // desc = set it in the ``Dataset`` parameters
+  bool cuda_compressed_sparse_columns = false;
 
   // alias = extra_tree
   // desc = use extremely randomized trees
@@ -669,7 +702,7 @@ struct Config {
   // desc = negative values (default ``-1.0``) auto-estimate ``lambda = max(sum(g^2) / max(sum(h^2), 1e-12), 1e-6)`` each iteration
   double mvs_reg = -1.0;
 
-  // desc = enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and single-GPU CUDA, ``boosting=gbdt`` only)
+  // desc = enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and CUDA including ``num_gpu > 1``, ``boosting=gbdt`` only)
   bool langevin = false;
 
   // check = >0.0
@@ -677,7 +710,7 @@ struct Config {
   double diffusion_temperature = 10000.0;
 
   // check = >=0.0
-  // desc = per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, ``init_model``, and ``init_score``)
+  // desc = per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (CPU and CUDA including ``num_gpu > 1``; incompatible with custom objectives, ``init_model``, and ``init_score``)
   double model_shrink_rate = 0.0;
 
   // options = constant, decreasing
@@ -685,7 +718,7 @@ struct Config {
   std::string model_shrink_mode = "constant";
 
   // alias = nesterov_boosting
-  // desc = if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine / single-GPU ``boosting=gbdt`` only)
+  // desc = if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine CPU or CUDA including ``num_gpu > 1``, ``boosting=gbdt`` only)
   bool nesterov = false;
 
   // alias = nesterov_momentum
@@ -814,7 +847,7 @@ struct Config {
   // type = multi-double
   // default = 0,0,...,0
   // desc = cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``per_object_feature_penalties``)
-  // desc = applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
+  // desc = applied per data point (supported on CPU and CUDA including ``num_gpu > 1`` for both leaf-wise and oblivious trees)
   std::vector<double> cegb_penalty_feature_lazy;
 
   // alias = first_feature_use_penalties
@@ -1008,6 +1041,7 @@ struct Config {
 
   // desc = set this to ``true`` to treat all zero as missing values (including the unshown values in LibSVM / sparse matrices)
   // desc = set this to ``false`` to use ``na`` for representing missing values
+  // desc = **Note on sparse inputs (CSR/CSC, AnnData, dgCMatrix)**: with the default ``zero_as_missing=false``, both explicitly stored zeros and structurally absent entries mean numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing)
   bool zero_as_missing = false;
 
   // desc = raw feature value to treat as missing in dense matrix inputs, e.g. ``missing_sentinel=-1``; the value is rewritten to NaN before bin boundaries are found and before rows are binned, exactly as if the caller had converted it to NaN in a float matrix
@@ -1370,6 +1404,17 @@ struct Config {
   // desc = set this closer to ``1`` to shift towards a **Poisson** distribution
   double tweedie_variance_power = 1.5;
 
+  // check = >0.0
+  // alias = negbin_theta, negbin_size, nb_dispersion
+  // desc = used only in ``negative_binomial`` application and ``negbin`` / ``negbin_deviance`` metrics
+  // desc = size / shape parameter ``r > 0`` of the Negative Binomial distribution (``Var(Y) = mu + mu^2 / r``; larger values approach Poisson)
+  double negbin_dispersion = 1.0;
+
+  // alias = estimate_negbin_dispersion, auto_negbin_dispersion
+  // desc = used only in ``negative_binomial`` application
+  // desc = if ``true``, initialize ``negbin_dispersion`` by method of moments and refine it via profile MLE during training
+  bool negbin_estimate_dispersion = false;
+
   // options = normal, logistic, extreme
   // desc = used only in ``survival_aft`` application
   // desc = probability distribution for Accelerated Failure Time survival loss: ``normal``, ``logistic``, or ``extreme``
@@ -1460,9 +1505,14 @@ struct Config {
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
   // descl2 = ``poisson``, negative log-likelihood for `Poisson regression <https://en.wikipedia.org/wiki/Poisson_regression>`__
+  // descl2 = ``poisson_deviance``, mean residual deviance for Poisson regression (aliases: ``poisson-deviance``, ``mean_poisson_deviance``)
   // descl2 = ``gamma``, negative log-likelihood for **Gamma** regression
   // descl2 = ``gamma_deviance``, residual deviance for **Gamma** regression
+  // descl2 = ``mean_gamma_deviance``, mean residual deviance for **Gamma** regression
   // descl2 = ``tweedie``, negative log-likelihood for **Tweedie** regression
+  // descl2 = ``tweedie_deviance``, mean residual deviance for **Tweedie** regression (aliases: ``tweedie-deviance``, ``mean_tweedie_deviance``)
+  // descl2 = ``negbin``, negative log-likelihood for **Negative Binomial** regression (aliases: ``negative_binomial``, ``nb``, ``negbin_nll``, ``negative_binomial_nll``)
+  // descl2 = ``negbin_deviance``, mean residual deviance for **Negative Binomial** regression (aliases: ``negative_binomial_deviance``, ``nb_deviance``, ``mean_negbin_deviance``)
   // descl2 = ``aft_nll``, negative log-likelihood for **survival_aft** regression (aliases: ``aft-nloglik``, ``aft_nloglik``)
   // descl2 = ``cox_nll``, Breslow negative partial log-likelihood for **survival_cox** (aliases: ``cox-nloglik``, ``cox_nloglik``)
   // descl2 = ``c_index``, Harrell's concordance index for survival models (aliases: ``concordance_index``, ``harrell_c``)
@@ -1587,16 +1637,13 @@ struct Config {
   bool gpu_use_dp = false;
 
   // check = >0
-  // desc = number of GPUs used for training in this node
-  // desc = **Note**: can be used only in CUDA implementation (``device_type="cuda"``)
-  // desc = if ``0``, only 1 GPU will be used
-  // desc = used in both single-machine and distributed learning applications
-  // desc = in distributed learning application, each machine can use different number of GPUs
-  // desc = **Note**: with ``device_type="cuda"``, ``num_gpu>1`` supports ``boosting=gbdt``, ``rf``, and ``dart`` (with GPU-native Philox row bagging), quantized gradients across all tree shapes (both hybrid level flow and classic leaf-wise per-split flow, ``feature_fraction_bynode``, ``forcedsplits_filename``, and CEGB including ``cegb_penalty_feature_lazy``), leaf-output-renewing objectives (``regression_l1``, ``quantile``, ``mape``, ``multi_quantile`` via cross-rank GPU radix selection), custom objectives (``fobj``), ``langevin``, ``model_shrink_rate``, ``nesterov``, ``trees_per_gradient > 1``, and ``row_mult``. It does not yet support ``data_sample_strategy=goss``, ``data_sample_strategy=mvs``, ``rf_breiman_leaves=true``, or row-partitioned ``bagging_by_query=true`` (set ``num_gpu=1``, or ``tree_learner=feature`` for ``bagging_by_query``)
+  // desc = number of GPUs used for training on this node (must be ``>= 1``)
+  // desc = **Note**: can be used only in single-machine CUDA implementation (``device_type="cuda"``; multi-machine CUDA distributed training is not supported, and ``num_threads`` must be unset or ``>= num_gpu``)
+  // desc = **Note**: with ``device_type="cuda"``, ``num_gpu>1`` has full single-GPU CUDA feature parity across both row-partitioned data-parallel NCCL (``tree_learner="serial"``) and single-node feature-parallel (``tree_learner="feature"``): ``boosting=gbdt``, ``rf`` (including ``rf_breiman_leaves=true`` and CLI continuation), and ``dart``; all sampling strategies (Philox row bagging, balanced bagging, ``bagging_by_query=true`` when each row-partitioned rank has at least one nonempty query, ``goss``, ``mvs``, ``row_mult``); quantized and non-quantized gradients everywhere single-GPU supports quantization (hybrid level flow and classic leaf-wise per-split flow, ``feature_fraction_bynode``, ``forcedsplits_filename``, CEGB including ``cegb_penalty_feature_lazy``); all tree structures (``tree_growth="oblivious"``, ``split_axis="sparse_oblique"``, ``linear_tree=true`` / ``linear_split_gain=true``, ``honest=true``, ``tree_mode="vector_leaf"`` with SketchBoost); all built-in CUDA objectives (including ``regression_l1``, ``quantile``, ``mape``, ``multi_quantile``, ``survival_cox``, ``distributional``, ``fairgbm``, ``era_corr``, ``era_sharpe``), custom ``fobj``, ``langevin``, ``model_shrink_rate``, ``nesterov``, ``trees_per_gradient > 1``, ``pgbm_leaf_variance=true``, ``era_split_mode``, ``feature_neutral_lambda``, and rotating ``feature_views``
   // desc = **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
   // desc = **Note**: for supported ``boosting=gbdt``, ``rf``, and ``dart`` configurations, if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
-  // desc = **Note**: ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
-  // desc = **Note**: with quantized gradients (``quant_mode="fixedpoint"``) and constant-Hessian objectives (e.g., L2 regression), ``num_gpu>1`` typically matches ``num_gpu=1`` closely or bit-for-bit because integer histogram sums are order-invariant; per-chunk root-sum FP64 reduction, ``quant_train_renew_leaf=true`` (supported under multi-GPU via cross-rank leaf-stat all-reduce), and non-quantized floating-point reductions can differ slightly across rank counts due to cross-rank summation order (see ``deterministic``)
+  // desc = **Note**: in row-partitioned data-parallel training (``tree_learner="serial"``), ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``; in single-node feature-parallel training (``tree_learner="feature"``), each GPU holds all rows for its feature stripe and merges split winners on the host. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
+  // desc = **Note**: with quantized gradients (``quant_mode="fixedpoint"``) and constant-Hessian objectives (e.g., L2 regression), ``num_gpu>1`` matched ``num_gpu=1`` closely or bit-for-bit on measured runs because integer histogram sums are order-invariant; per-chunk root-sum FP64 reduction, ``quant_train_renew_leaf=true`` (supported under multi-GPU via cross-rank leaf-stat all-reduce), and non-quantized floating-point reductions can differ slightly across rank counts due to cross-rank summation order (see ``deterministic``)
   int num_gpu = 1;
 
   // desc = floating-point precision of CUDA histogram accumulation and split-gain math (Falcata)
@@ -1835,6 +1882,15 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
     return "cross_entropy_lambda";
   } else if (type == std::string("mean_absolute_percentage_error") || type == std::string("mape")) {
     return "mape";
+  } else if (type == std::string("count:poisson")) {
+    return "poisson";
+  } else if (type == std::string("reg:tweedie")) {
+    return "tweedie";
+  } else if (type == std::string("reg:gamma")) {
+    return "gamma";
+  } else if (type == std::string("negative_binomial") || type == std::string("negbin") || type == std::string("nb")
+             || type == std::string("count:negbin") || type == std::string("count:negative_binomial")) {
+    return "negative_binomial";
   } else if (type == std::string("survival_aft") || type == std::string("survival:aft") || type == std::string("aft")) {
     return "survival_aft";
   } else if (type == std::string("survival_cox") || type == std::string("survival:cox") || type == std::string("cox")) {
@@ -1908,6 +1964,21 @@ inline std::string ParseMetricAlias(const std::string& type) {
     return "kullback_leibler";
   } else if (type == std::string("mean_absolute_percentage_error") || type == std::string("mape")) {
     return "mape";
+  } else if (type == std::string("poisson_deviance") || type == std::string("poisson-deviance")
+             || type == std::string("mean_poisson_deviance")) {
+    return "poisson_deviance";
+  } else if (type == std::string("tweedie_deviance") || type == std::string("tweedie-deviance")
+             || type == std::string("mean_tweedie_deviance")) {
+    return "tweedie_deviance";
+  } else if (type == std::string("mean_gamma_deviance")) {
+    return "mean_gamma_deviance";
+  } else if (type == std::string("negbin") || type == std::string("negative_binomial") || type == std::string("nb")
+             || type == std::string("negbin_nll") || type == std::string("negative_binomial_nll")
+             || type == std::string("count:negbin") || type == std::string("count:negative_binomial")) {
+    return "negbin";
+  } else if (type == std::string("negbin_deviance") || type == std::string("negative_binomial_deviance")
+             || type == std::string("nb_deviance") || type == std::string("mean_negbin_deviance")) {
+    return "negbin_deviance";
   } else if (type == std::string("aft_nll") || type == std::string("aft-nloglik") || type == std::string("aft_nloglik")
              || type == std::string("survival_aft") || type == std::string("survival:aft") || type == std::string("aft")) {
     return "aft_nll";

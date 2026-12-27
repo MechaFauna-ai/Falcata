@@ -43,6 +43,8 @@ from .compat import (
     _ArrowCStreamLike,
     _ArrowLike,
     _export_arrow_c_stream,
+    _extract_anndata_matrix,
+    _is_anndata,
     _is_arrow_dataframe,
     _is_arrow_object,
     _is_arrow_series,
@@ -1016,6 +1018,8 @@ _FIELD_TYPE_MAPPER = {
     "label_upper_bound": _C_API_DTYPE_FLOAT32,
     "weight": _C_API_DTYPE_FLOAT32,
     "init_score": _C_API_DTYPE_FLOAT64,
+    "offset": _C_API_DTYPE_FLOAT64,
+    "exposure": _C_API_DTYPE_FLOAT64,
     "group": _C_API_DTYPE_INT32,
     "position": _C_API_DTYPE_INT32,
     "era": _C_API_DTYPE_INT32,
@@ -1990,6 +1994,8 @@ class _InnerPredictor:
                 empty_leaf_range = True
                 predict_type = _C_API_PREDICT_RAW_SCORE
 
+        if _is_anndata(data):
+            data, _ = _extract_anndata_matrix(data)
         if isinstance(data, np.ndarray):
             preds, nrow = self.__pred_for_np2d(
                 mat=data,
@@ -2765,14 +2771,21 @@ class Dataset:
         label_upper_bound: Optional[_FALCATA_LabelType] = None,
         era: Optional[_FALCATA_PositionType] = None,
         constraint_group: Optional[_FALCATA_PositionType] = None,
+        offset: Optional[_FALCATA_InitScoreType] = None,
+        exposure: Optional[_FALCATA_InitScoreType] = None,
+        layer: Optional[str] = None,
     ):
         """Initialize Dataset.
 
         Parameters
         ----------
-        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, Sequence, list of Sequence, list of numpy array, pyarrow Table or polars DataFrame
+        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, AnnData, Sequence, list of Sequence, list of numpy array, pyarrow Table or polars DataFrame
             Data source of Dataset.
             If str or pathlib.Path, it represents the path to a text file (CSV, TSV, or LibSVM) or a Falcata Dataset binary file.
+            For sparse inputs (``scipy.sparse`` CSR/CSC matrices and arrays, or sparse ``AnnData``), binning runs
+            directly on the sparse representation without densifying. Both stored zeros and absent entries represent
+            numeric zero (``0.0``), never missing values (unlike XGBoost, which treats absent entries as missing);
+            pass ``params={"zero_as_missing": True}`` only if zeros should explicitly be treated as missing.
         label : list, numpy 1-D array, pandas Series / one-column DataFrame, pyarrow ChunkedArray, polars Series or None, optional (default=None)
             Label of the data.
         reference : Dataset or None, optional (default=None)
@@ -2830,7 +2843,12 @@ class Dataset:
         self._era_cleared = False
         self.constraint_group = constraint_group
         self._constraint_group_cleared = False
+        if sum(x is not None for x in (init_score, offset, exposure)) > 1:
+            raise ValueError("Specify at most one of init_score, offset, or exposure.")
+        self.layer = layer
         self.init_score = init_score
+        self.offset = offset
+        self.exposure = exposure
         self.feature_name: _FALCATA_FeatureNameConfiguration = feature_name
         self.categorical_feature: _FALCATA_CategoricalFeatureConfiguration = categorical_feature
         self.params = deepcopy(params)
@@ -3148,7 +3166,12 @@ class Dataset:
             self.pandas_categorical = reference.pandas_categorical
             categorical_feature = reference.categorical_feature
         data_obj: Union[_FALCATA_TrainDataType, _PandasColumnTable]
-        if isinstance(data, pd_DataFrame):
+        if _is_anndata(data):
+            ad_mat, ad_var_names = _extract_anndata_matrix(data, layer=self.layer)
+            data_obj = ad_mat
+            if feature_name == "auto" and ad_var_names is not None:
+                feature_name = ad_var_names
+        elif isinstance(data, pd_DataFrame):
             if _should_use_pandas_columnar(data, params=params):
                 data_obj, feature_name, categorical_feature, self.pandas_categorical = _columns_from_pandas(
                     data=data,
@@ -3285,6 +3308,10 @@ class Dataset:
             if self._predictor is None and init_score is not None:
                 _log_warning("The init_score will be overridden by the prediction of init_model.")
             self._set_init_score_by_predictor(predictor=predictor, data=data_obj, used_indices=None)
+        elif self.offset is not None:
+            self.set_offset(self.offset)
+        elif self.exposure is not None:
+            self.set_exposure(self.exposure)
         elif init_score is not None:
             self.set_init_score(init_score)
         elif predictor is not None:
@@ -3579,11 +3606,7 @@ class Dataset:
         """Initialize data from a list of 2-D numpy matrices."""
         ncol = mats[0].shape[1]
         nrow = np.empty((len(mats),), np.int32)
-        ptr_data: _ctypes_float_array
-        if mats[0].dtype == np.float64:
-            ptr_data = (ctypes.POINTER(ctypes.c_double) * len(mats))()
-        else:
-            ptr_data = (ctypes.POINTER(ctypes.c_float) * len(mats))()
+        ptr_data = (ctypes.c_void_p * len(mats))()
         layouts = (ctypes.c_int * len(mats))()
 
         holders = []
@@ -3603,7 +3626,7 @@ class Dataset:
             chunk_ptr_data, chunk_type_ptr_data, holder = _c_float_array(mat)
             if type_ptr_data != -1 and chunk_type_ptr_data != type_ptr_data:
                 raise ValueError("Input chunks must have same type")
-            ptr_data[i] = chunk_ptr_data
+            ptr_data[i] = ctypes.cast(chunk_ptr_data, ctypes.c_void_p)
             layouts[i] = layout
             type_ptr_data = chunk_type_ptr_data
             holders.append(holder)
@@ -4087,17 +4110,21 @@ class Dataset:
             return self
 
         dtype: "np.typing.DTypeLike"
-        if field_name == "init_score":
+        if field_name in {"init_score", "offset", "exposure"}:
             dtype = np.float64
             if _is_1d_collection(data):
                 data = _list_to_1d_numpy(data=data, dtype=dtype, name=field_name)
-            elif _is_2d_collection(data):
+            elif field_name == "init_score" and _is_2d_collection(data):
                 data = _data_to_2d_numpy(data=data, dtype=dtype, name=field_name)
                 data = data.ravel(order="F")
             else:
                 raise TypeError(
-                    "init_score must be list, numpy 1-D array or pandas Series.\n"
-                    "In multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
+                    f"{field_name} must be list, numpy 1-D array or pandas Series."
+                    + (
+                        "\nIn multiclass classification init_score can also be a list of lists, numpy 2-D array or pandas DataFrame."
+                        if field_name == "init_score"
+                        else ""
+                    )
                 )
         else:
             if field_name in {"era", "constraint_group"}:
@@ -4420,6 +4447,45 @@ class Dataset:
             self.set_field("init_score", init_score)
             self.init_score = self.get_field("init_score")  # original values can be modified at cpp side
         return self
+
+    def set_offset(
+        self,
+        offset: Optional[_FALCATA_InitScoreType],
+    ) -> "Dataset":
+        """Set additive link-scale offset (e.g. ``log(exposure)``) for count/GLM objectives.
+
+        Unlike ``init_score``, setting an offset preserves automatic intercept estimation
+        (``boost_from_average``) on log-link count objectives.
+        """
+        self.offset = offset
+        self.exposure = None
+        if self._handle is not None and offset is not None:
+            self.set_field("offset", offset)
+            self.offset = self.get_field("offset")
+            self.init_score = self.offset
+        return self
+
+    def set_exposure(
+        self,
+        exposure: Optional[_FALCATA_InitScoreType],
+    ) -> "Dataset":
+        """Set multiplicative strictly-positive exposure (e.g. library size or person-years).
+
+        Stored internally on the link scale as ``offset = log(exposure)``.
+        """
+        self.exposure = exposure
+        self.offset = None
+        if self._handle is not None and exposure is not None:
+            self.set_field("exposure", exposure)
+            self.offset = self.get_field("offset")
+            self.init_score = self.offset
+        return self
+
+    def get_offset(self) -> Optional[_FALCATA_InitScoreType]:
+        """Get the link-scale offset of the Dataset, if set."""
+        if self._handle is not None:
+            return self.get_field("offset")
+        return self.offset
 
     def set_group(
         self,
@@ -4958,29 +5024,7 @@ class Dataset:
 _CUDA_PREDICTOR_USABLE: Optional[bool] = None
 
 # The cost model by which ``Booster.predict(device=None)`` chooses the predictor for a host numpy array of a
-# ``device_type="cuda"`` model (``_auto_predict_on_cuda``). The constants were measured on ONE machine -- an RTX 5090
-# (driver 615) with an AMD Ryzen 9 9950X3D (16 cores) -- and say nothing exact about another; the margin makes the
-# GPU win clearly before it is chosen, so that a wrong guess costs a missed speedup rather than a slowdown against
-# the CPU predictor. See docs/performance.md, section 8 ("Host arrays and device=None").
-_AUTO_CUDA_COST = {
-    # the CPU predictor, per thread: seconds per split node a row passes and per input value it reads
-    "cpu_s_per_split": 11e-9,
-    "cpu_s_per_value": 3e-9,
-    # the CUDA predictor: the first prediction of a process loads its kernels; packing a model for the device, per
-    # tree; a call's fixed cost; host<->device copies of pageable memory; split nodes per second on the device
-    "gpu_load_s": 0.07,
-    "gpu_pack_s_per_tree": 10e-6,
-    "gpu_call_s": 0.003,
-    "gpu_copy_bytes_per_s": 10e9,
-    "gpu_splits_per_s": 1e11,
-    # the GPU is chosen only when its estimate times this is below the CPU's
-    "margin": 1.3,
-    # device memory: a call's input and output buffers at most this, and at most this fraction of the free memory (an
-    # eighth would be the predictor's single-chunk limit; a tenth leaves room for the model it packs first)
-    "max_buffer_bytes": 256 << 20,
-    "max_free_fraction": 0.1,
-}
-
+# ``device_type="cuda"`` model (``_auto_predict_on_cuda``): the constants' names, in the C API's order.
 _AUTO_CUDA_COST_KEYS = (
     "cpu_s_per_split",
     "cpu_s_per_value",
@@ -4993,6 +5037,17 @@ _AUTO_CUDA_COST_KEYS = (
     "max_buffer_bytes",
     "max_free_fraction",
 )
+
+
+def _auto_cuda_cost_defaults() -> Dict[str, float]:
+    """Return the core's cost constants for this host (``src/boosting/predict_device_router.hpp``)."""
+    values = (ctypes.c_double * len(_AUTO_CUDA_COST_KEYS))()
+    if environ.get("FALCATA_BUILD_DOC", "False") != "True":
+        _safe_call(_LIB.FLC_GetAutoCudaCostDefaults(values))
+    return {key: values[i] for i, key in enumerate(_AUTO_CUDA_COST_KEYS)}
+
+
+_AUTO_CUDA_COST = _auto_cuda_cost_defaults()
 
 
 def _cuda_predictor_usable() -> bool:
@@ -6820,6 +6875,23 @@ class Booster:
         )
         return num_trees.value
 
+    @property
+    def negbin_dispersion(self) -> Optional[float]:
+        """Return the Negative Binomial size/dispersion parameter ``r`` if trained with ``negative_binomial``, else ``None``."""
+        model_str = self.model_to_string(num_iteration=0)
+        for line in model_str.splitlines():
+            if line.startswith("objective="):
+                tokens = line[len("objective=") :].split()
+                if tokens and tokens[0] == "negative_binomial":
+                    for tok in tokens[1:]:
+                        if tok.startswith("dispersion:"):
+                            try:
+                                return float(tok.split(":", 1)[1])
+                            except ValueError:
+                                return None
+                return None
+        return None
+
     def upper_bound(self) -> float:
         """Get upper bound value of a model.
 
@@ -8442,7 +8514,67 @@ class Booster:
             raise FalcataError(msg)
         raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
 
-    def predict(
+    def _predict_with_offset(
+        self,
+        data: _FALCATA_PredictDataType,
+        start_iteration: int,
+        num_iteration: Optional[int],
+        raw_score: bool,
+        data_has_header: bool,
+        validate_features: bool,
+        device: Optional[str],
+        deterministic: Optional[bool],
+        offset: Optional[Any],
+        exposure: Optional[Any],
+        kwargs: Dict[str, Any],
+    ) -> np.ndarray:
+        if exposure is not None:
+            exp_arr = np.asarray(exposure, dtype=np.float64).ravel()
+            if not np.all(np.isfinite(exp_arr)) or np.any(exp_arr <= 0.0):
+                raise ValueError("exposure must contain finite strictly positive values.")
+            off_arr = np.log(exp_arr)
+        else:
+            off_arr = np.asarray(offset, dtype=np.float64).ravel()
+            if not np.all(np.isfinite(off_arr)):
+                raise ValueError("offset must contain finite values.")
+        raw_pred = np.asarray(
+            self.predict(
+                data=data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=True,
+                pred_leaf=False,
+                pred_contrib=False,
+                data_has_header=data_has_header,
+                validate_features=validate_features,
+                device=device,
+                deterministic=deterministic,
+                **kwargs,
+            ),
+            dtype=np.float64,
+        )
+        n_rows = raw_pred.shape[0]
+        if off_arr.shape[0] == 1:
+            off_arr = np.broadcast_to(off_arr, (n_rows,))
+        elif off_arr.shape[0] != n_rows:
+            raise ValueError(f"offset/exposure length ({off_arr.shape[0]}) must match number of rows ({n_rows}).")
+        combined = np.ascontiguousarray(
+            raw_pred + (off_arr[:, None] if raw_pred.ndim == 2 else off_arr), dtype=np.float64
+        )
+        if raw_score:
+            return combined
+        out_conv = np.empty_like(combined, dtype=np.float64)
+        _safe_call(
+            _LIB.FLC_BoosterConvertOutput(
+                self._handle,
+                ctypes.c_int64(n_rows),
+                combined.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_conv.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        return out_conv
+
+    def predict(  # noqa: PLR0911
         self,
         data: _FALCATA_PredictDataType,
         start_iteration: int = 0,
@@ -8456,6 +8588,8 @@ class Booster:
         deterministic: Optional[bool] = None,
         *,
         pred_interactions: bool = False,
+        offset: Optional[Any] = None,
+        exposure: Optional[Any] = None,
         **kwargs: Any,
     ) -> _FALCATA_PredictReturnType:
         """Make a prediction.
@@ -8567,11 +8701,32 @@ class Booster:
                 "predict() no longer takes use_fil: the Forest Inference Library path was removed; Falcata predicts "
                 "on the GPU with its own CUDA predictor (see the device argument)"
             )
+        if _is_anndata(data):
+            ad_layer = kwargs.pop("layer", None)
+            data, _ = _extract_anndata_matrix(data, layer=ad_layer)
         is_ndarray = type(data) is np.ndarray
         is_exact_df = type(data) is pd_DataFrame
         is_exact_csr = _is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse")
         if pred_interactions and (pred_leaf or pred_contrib):
             raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
+        if offset is not None and exposure is not None:
+            raise ValueError("Specify at most one of offset or exposure.")
+        if (offset is not None or exposure is not None) and (pred_leaf or pred_contrib or pred_interactions):
+            raise ValueError("offset/exposure cannot be combined with pred_leaf, pred_contrib, or pred_interactions.")
+        if offset is not None or exposure is not None:
+            return self._predict_with_offset(
+                data=data,
+                start_iteration=start_iteration,
+                num_iteration=num_iteration,
+                raw_score=raw_score,
+                data_has_header=data_has_header,
+                validate_features=validate_features,
+                device=device,
+                deterministic=deterministic,
+                offset=offset,
+                exposure=exposure,
+                kwargs=kwargs,
+            )
         predict_type = _C_API_PREDICT_NORMAL
         if raw_score:
             predict_type = _C_API_PREDICT_RAW_SCORE
@@ -9052,6 +9207,20 @@ class Booster:
         )
         out_2d = out_buf.reshape((nrow, 2))
         return out_2d[:, 0].copy(), out_2d[:, 1].copy()
+
+    def partial_dependence(
+        self,
+        features: Any,
+        X: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Compute 1D, 2D, or k-D partial dependence using Falcata's native C++/CUDA engine.
+
+        See :func:`falcata.partial_dependence` for full parameter documentation.
+        """
+        from .explain import partial_dependence as _partial_dependence  # noqa: PLC0415
+
+        return _partial_dependence(self, features, X=X, **kwargs)
 
     def predict_pgbm_interval(
         self,

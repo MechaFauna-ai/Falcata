@@ -647,8 +647,7 @@ class CUDAHistogramConstructor {
   /*! \brief device-saturation floor (total y-blocks shared across the level's
    *  pairs) of the batched construct grid sizing
    *  (FalcataPlan::batch_construct_saturation_floor: 160 at 170 SMs, scaled
-   *  by the device's SM count under quantized training, see the tree
-   *  learner's Init) */
+   *  by the device's SM count in the tree learner's Init) */
   static int BatchConstructSaturationFloor() {
     return FalcataPlan::Get().batch_construct_saturation_floor;
   }
@@ -1683,6 +1682,11 @@ class CUDAHistogramConstructor {
    *  selects the contention-free construct body on the batched compact path
    *  (non-quantized only; FALCATA_BATCH_REGHIST=0 disables) */
   bool construct_reg_bins_ = false;
+  /*! \brief integrated GPUs only: the pre-scaled fixed-point construct keeps its block histogram in planes
+   *  (FixedHist<true>), also where construct_reg_bins_ would select the register body: that has one row per thread in
+   *  flight, and there waits for memory longer than the eight-row batches take for their atomics. Integer sums:
+   *  bit-identical either way */
+  bool fixed_hist_planes_ = false;
 
   // FALCATA_DEBUG=diag: the batched quantized construct kernel last logged
   const char* construct_diag_kernel_ = nullptr;
@@ -1998,6 +2002,14 @@ class CUDAHistogramConstructor {
   int max_depth_ = -1;
   /*! \brief resolves whether original 8-bit CUDAColumnData columns can serve the 8-bit compact fill */
   void InitDense8BitColPtrs(const Dataset* train_data);
+  /*! \brief initializes direct per-column sub-byte (1/2/4/8-bit) GPU histogram state when active */
+  void InitSubByteDirect(const Dataset* train_data, const TrainingShareStates* share_state);
+  bool subbyte_col_direct_ = false;
+  int sb_num_columns_ = 0;
+  CUDAVector<const uint8_t*> d_sb_col_ptrs_;
+  CUDAVector<uint8_t> d_sb_col_bt_;
+  CUDAVector<uint32_t> d_sb_col_hist_off_;
+  CUDAVector<uint32_t> d_sb_col_num_bin_;
   /*! \brief resolves the non-quantized construct and storage layout after InitNonquantFixed */
   void DecideNonquantHistograms();
   // widest partition's bin count and per-instance dynamic shared-memory opt-in records (NqBatchedSmem),

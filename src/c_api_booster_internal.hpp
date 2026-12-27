@@ -231,6 +231,14 @@ class Booster {
                       bool use_cuda, const Config& config,
                       int64_t out_capacity, int64_t* out_len, double* out_result) const;
 
+  void PartialDependenceMat(const int32_t* target_features, int32_t num_target_features,
+                            const double* grid_values, int32_t num_grid_points,
+                            const void* data, int data_type, int32_t nrow, int32_t ncol,
+                            int is_row_major, const double* sample_weight, int method,
+                            bool raw_score, int start_iteration, int num_iteration,
+                            int use_cuda, const Config& config, int64_t out_capacity,
+                            int64_t* out_len, double* out_result) const;
+
   void CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
                      int is_row_major, const double* label, const double* weight,
                      int start_iteration, int num_iteration, const double* init_var,
@@ -445,6 +453,11 @@ class Booster {
                   int64_t report_buf_len,
                   int64_t* out_report_len,
                   char* out_report_json) const;
+
+  void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const {
+    yamc::shared_lock<yamc::alternate::shared_mutex> lock(&mutex_);
+    boosting_->ConvertOutputScores(num_rows, raw_scores, out_scores);
+  }
 
  private:
   /*! \brief the model changed: device copies, cached single-row predictors, and external FastConfigs are stale */

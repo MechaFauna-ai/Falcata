@@ -286,3 +286,60 @@ def test_isolation_forest_cuda_oblique_threshold_retries_min_samples_leaf():
         seed=5,
     ).fit(X)
     np.testing.assert_allclose(m_gpu.score_anomaly(X), m_cpu.score_anomaly(X), atol=1e-12, rtol=1e-12)
+
+
+def test_isolation_forest_cuda_uma_unified_memory_toggle_parity():
+    """Verify bit-exact parity across unified_memory on/off for compact/non-compact fit, max_features, sparse_oblique, and multi-chunk scoring.
+
+    Note: On non-UMA GPUs both plan settings execute the discrete path; on coherent UMA GPUs (e.g. Jetson Thor)
+    this exercises the direct-host fit path and pinned-staging skip plus dynamic toggle transitions.
+    """
+    rng = np.random.default_rng(1234)
+    X_tiny = rng.normal(size=(32, 4)).astype(np.float32)
+    y_tiny = (X_tiny[:, 0] > 0.0).astype(np.float32)
+
+    def _set_plan(plan: str) -> None:
+        ds = flc.Dataset(
+            X_tiny, label=y_tiny, params={"device": "cuda", "cuda_plan": plan, "verbosity": -1}
+        ).construct()
+        flc.train({"device": "cuda", "objective": "binary", "cuda_plan": plan, "verbosity": -1}, ds, num_boost_round=1)
+
+    X_noncompact = rng.normal(size=(1500, 16)).astype(np.float32)
+    # 140_000 rows > 2 * 65536 chunk cap so double-buffered scoring slot reuse is exercised.
+    X_score = rng.normal(size=(140_000, 16)).astype(np.float32)
+    try:
+        for X_fit, n_est, max_samp, mf, axis in (
+            (X_noncompact, 50, 256, 1.0, "axis_aligned"),
+            (X_noncompact, 50, 256, 0.5, "axis_aligned"),
+            (X_noncompact, 30, 256, 1.0, "sparse_oblique"),
+            (X_score[:80_000], 20, 128, 0.5, "axis_aligned"),
+        ):
+            _set_plan("auto,unified_memory:off")
+            m_off = flc.IsolationForest(
+                n_estimators=n_est,
+                max_samples=max_samp,
+                max_features=mf,
+                split_axis=axis,
+                device_type="cuda",
+                seed=77,
+            ).fit(X_fit)
+            s_off = m_off.score_samples(X_score)
+
+            _set_plan("auto,unified_memory:on")
+            m_on = flc.IsolationForest(
+                n_estimators=n_est,
+                max_samples=max_samp,
+                max_features=mf,
+                split_axis=axis,
+                device_type="cuda",
+                seed=77,
+            ).fit(X_fit)
+            s_on = m_on.score_samples(X_score)
+            np.testing.assert_array_equal(s_on, s_off)
+
+            # Toggle unified_memory dynamically on an already-cached scoring pipeline
+            np.testing.assert_array_equal(m_off.score_samples(X_score), s_off)
+            _set_plan("auto,unified_memory:off")
+            np.testing.assert_array_equal(m_on.score_samples(X_score), s_on)
+    finally:
+        _set_plan("auto")

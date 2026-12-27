@@ -19,6 +19,7 @@ from .basic import (
     FalcataError,
     _c_str,
     _ConfigAliases,
+    _log_info,
     _param_dict_to_str,
     _resolve_device_type,
     _safe_call,
@@ -270,14 +271,244 @@ def _canonicalize_params(params: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+_SPEC_IN_OBLIQUE = 1 << 0
+_SPEC_IN_HAS_ROWS = 1 << 1
+_SPEC_IN_TOMEK = 1 << 2
+_SPEC_IN_SPARSE_PRUNED = 1 << 3
+_SPEC_IN_MASK_INTERACTIONS = 1 << 4
+_SPEC_IN_HAS_TARGET_TRANSFORM = 1 << 5
+_SPEC_IN_LOG1P = 1 << 6
+
+_SPEC_OUT_IS_LINEAR = 1 << 0
+_SPEC_OUT_IS_SPARSE_OBLIQUE = 1 << 1
+_SPEC_OUT_HAS_ALT_REG_OBJ = 1 << 2
+_SPEC_OUT_LINEAR_SPLIT_GAIN = 1 << 3
+_SPEC_OUT_IS_OBLIVIOUS = 1 << 4
+_SPEC_OUT_HAS_RF_BREIMAN_LEAVES = 1 << 5
+_SPEC_OUT_FILTER_GBDT_PL = 1 << 6
+_SPEC_OUT_FILTER_OBLIVIOUS = 1 << 7
+_SPEC_OUT_GROUP_LOG1P = 1 << 8
+_SPEC_OUT_GROUP_LINEAR = 1 << 9
+_SPEC_OUT_GROUP_SPARSE_OBLIQUE = 1 << 10
+_SPEC_OUT_GROUP_ALT_OBJ = 1 << 11
+_SPEC_OUT_GROUP_NON_LINEAR = 1 << 12
+_SPEC_OUT_SIGMOID_MISMATCH = 1 << 13
+_SPEC_OUT_LOG1P_INVALID_REG_SQRT = 1 << 14
+_SPEC_OUT_LOG1P_INVALID_OBJ = 1 << 15
+
+_COMPAT_DISALLOW_GBDT_PL = 1 << 0
+_COMPAT_DISALLOW_SPARSE_OBLIQUE = 1 << 1
+_COMPAT_DISALLOW_OBLIVIOUS = 1 << 2
+_COMPAT_HAS_MONOTONE_CONSTRAINTS = 1 << 3
+_COMPAT_HAS_FIXED_WIDTH_PARAMS = 1 << 4
+
+_MASK_IS_OBLIQUE = 1 << 0
+_MASK_IS_SPARSE_PRUNED = 1 << 1
+_MASK_IS_NO_INTERACTION = 1 << 2
+_MASK_IS_SPARSE_OBLIQUE = 1 << 3
+_MASK_IS_LINEAR = 1 << 4
+_MASK_IS_LOG1P = 1 << 5
+_MASK_INCLUDE_CTR = 1 << 6
+_MASK_INCLUDE_FP = 1 << 7
+_MASK_INCLUDE_NA = 1 << 8
+
+_BOOSTING_KIND_NAMES = ("gbdt", "dart", "rf", "goss")
+
+
+def _tri_state(val: Any) -> int:
+    if isinstance(val, str) and val == "auto":
+        return -1
+    if val is True or (isinstance(val, np.bool_) and bool(val)):
+        return 1
+    return 0
+
+
+def _planner_param_val(v: Any) -> Any:
+    if v is None or isinstance(v, (str, bool)):
+        out: Any = v
+    elif isinstance(v, np.bool_):
+        out = bool(v)
+    elif isinstance(v, (int, np.integer)):
+        out = int(v)
+    elif isinstance(v, (float, np.floating)):
+        fv = float(v)
+        out = "nan" if np.isnan(fv) else ("inf" if fv > 0.0 else "-inf") if np.isinf(fv) else fv
+    elif isinstance(v, np.ndarray):
+        out = [1] if v.size > 0 else []
+    elif isinstance(v, (list, tuple, set, frozenset)):
+        out = [1] if len(v) > 0 else []
+    elif isinstance(v, dict):
+        out = {"_": 1} if len(v) > 0 else {}
+    else:
+        out = str(v)
+    return out
+
+
+def _planner_params_json(params: Optional[Dict[str, Any]]) -> str:
+    if not params:
+        return ""
+    return json.dumps([[str(k), _planner_param_val(v)] for k, v in params.items()])
+
+
+def _plan_auto_gating_native(request: Dict[str, Any], base_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Query native C++ ``FLC_EnsemblePlanAutoGating`` for auto-gating decisions and thresholds."""
+    req_c = _c_str(json.dumps(request))
+    base_c = _c_str(_planner_params_json(base_params)) if base_params else ctypes.c_void_p(0)
+    buf_len = 4096
+    out_len = ctypes.c_int64(0)
+    buf = ctypes.create_string_buffer(buf_len)
+    _safe_call(
+        _LIB.FLC_EnsemblePlanAutoGating(
+            req_c,
+            base_c,
+            ctypes.c_int64(buf_len),
+            ctypes.byref(out_len),
+            buf,
+        )
+    )
+    if out_len.value > buf_len:
+        buf_len = int(out_len.value)
+        buf = ctypes.create_string_buffer(buf_len)
+        _safe_call(
+            _LIB.FLC_EnsemblePlanAutoGating(
+                req_c,
+                base_c,
+                ctypes.c_int64(buf_len),
+                ctypes.byref(out_len),
+                buf,
+            )
+        )
+    return json.loads(buf.value.decode("utf-8"))
+
+
+def _classify_specs_native(
+    specs: Sequence["ModelSpec"],
+    base_params: Optional[Dict[str, Any]],
+    *,
+    task: str = "binary",
+    default_device_type: str = "cpu",
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Classify candidate specs and check base_params compatibility via native C++ ``FLC_EnsembleClassifySpecs``."""
+    n = len(specs)
+    base_c = _c_str(_planner_params_json(base_params)) if base_params else ctypes.c_void_p(0)
+    out_arch = np.empty(n, dtype=np.int32)
+    out_kind = np.empty(n, dtype=np.int32)
+    out_sflags = np.empty(n, dtype=np.uint32)
+    out_cflags = ctypes.c_uint32(0)
+    if n > 0:
+        name_bytes = [sp.name.encode("utf-8") for sp in specs]
+        param_bytes = [_planner_params_json(sp.params).encode("utf-8") for sp in specs]
+        names_arr = (ctypes.c_char_p * n)(*name_bytes)
+        params_arr = (ctypes.c_char_p * n)(*param_bytes)
+        exp_arch = np.array([-1 if sp.archetype is None else int(sp.archetype) for sp in specs], dtype=np.int32)
+        in_flags = np.array(
+            [
+                (_SPEC_IN_OBLIQUE if sp.oblique else 0)
+                | (_SPEC_IN_HAS_ROWS if sp.rows is not None else 0)
+                | (_SPEC_IN_TOMEK if sp.tomek else 0)
+                | (_SPEC_IN_SPARSE_PRUNED if sp.sparse_pruned else 0)
+                | (_SPEC_IN_MASK_INTERACTIONS if sp.mask_interactions else 0)
+                | (_SPEC_IN_HAS_TARGET_TRANSFORM if sp.target_transform is not None else 0)
+                | (_SPEC_IN_LOG1P if sp.target_transform == "log1p" else 0)
+                for sp in specs
+            ],
+            dtype=np.uint32,
+        )
+        names_ptr: Any = names_arr
+        params_ptr: Any = params_arr
+        exp_ptr: Any = exp_arch.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        in_ptr: Any = in_flags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+        arch_ptr: Any = out_arch.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        kind_ptr: Any = out_kind.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        sflags_ptr: Any = out_sflags.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+    else:
+        names_ptr = ctypes.c_void_p(0)
+        params_ptr = ctypes.c_void_p(0)
+        exp_ptr = ctypes.c_void_p(0)
+        in_ptr = ctypes.c_void_p(0)
+        arch_ptr = ctypes.c_void_p(0)
+        kind_ptr = ctypes.c_void_p(0)
+        sflags_ptr = ctypes.c_void_p(0)
+    _safe_call(
+        _LIB.FLC_EnsembleClassifySpecs(
+            _c_str(task),
+            _c_str(default_device_type),
+            base_c,
+            ctypes.c_int(n),
+            names_ptr,
+            params_ptr,
+            exp_ptr,
+            in_ptr,
+            arch_ptr,
+            kind_ptr,
+            sflags_ptr,
+            ctypes.byref(out_cflags),
+        )
+    )
+    return out_arch, out_kind, out_sflags, int(out_cflags.value)
+
+
+def _build_spec_feature_masks_native(
+    *,
+    n_raw: int,
+    n_after_ctr: int,
+    n_after_fp_inter: int,
+    n_after_fp: int,
+    n_after_oblique: int,
+    n_total_cols: int,
+    spec_mask_flags: Sequence[int],
+    sparse_mask: Optional[np.ndarray] = None,
+    oblique_uses_orig_num: bool = False,
+    fp_num_groupby: int = 0,
+    fp_groupby_stride: int = 0,
+) -> Tuple[np.ndarray, bool]:
+    """Build the unified ``(num_specs, n_total_cols)`` uint8 feature mask matrix via C++."""
+    num_specs = len(spec_mask_flags)
+    flags_arr = np.ascontiguousarray(np.asarray(spec_mask_flags, dtype=np.uint32))
+    out_i8 = np.empty((num_specs, n_total_cols), dtype=np.int8)
+    any_masked = ctypes.c_int(0)
+    sp_ptr: Any = ctypes.c_void_p(0)
+    sp_len = 0
+    sp_arr: Optional[np.ndarray] = None
+    if sparse_mask is not None and sparse_mask.size > 0:
+        sp_arr = np.ascontiguousarray(np.asarray(sparse_mask, dtype=np.int8).ravel()[:n_total_cols])
+        sp_len = int(sp_arr.size)
+        sp_ptr = sp_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+    _safe_call(
+        _LIB.FLC_EnsembleBuildSpecFeatureMasks(
+            ctypes.c_int(int(n_raw)),
+            ctypes.c_int(int(n_after_ctr)),
+            ctypes.c_int(int(n_after_fp_inter)),
+            ctypes.c_int(int(n_after_fp)),
+            ctypes.c_int(int(n_after_oblique)),
+            ctypes.c_int(int(n_total_cols)),
+            sp_ptr,
+            ctypes.c_int(sp_len),
+            ctypes.c_int(1 if oblique_uses_orig_num else 0),
+            ctypes.c_int(int(fp_num_groupby)),
+            ctypes.c_int(int(fp_groupby_stride)),
+            ctypes.c_int(num_specs),
+            flags_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if num_specs > 0 else ctypes.c_void_p(0),
+            out_i8.ctypes.data_as(ctypes.POINTER(ctypes.c_int8))
+            if (num_specs > 0 and n_total_cols > 0)
+            else ctypes.c_void_p(0),
+            ctypes.byref(any_masked),
+        )
+    )
+    return out_i8.view(np.uint8), bool(any_masked.value)
+
+
 def _resolve_boosting_kind(base_params: Dict[str, Any], spec_params: Dict[str, Any]) -> str:
-    """Resolve canonical boosting type from canonicalized base and spec params."""
+    """Resolve canonical boosting type via native C++ ``FLC_EnsembleClassifySpecs``."""
+    _, kinds, _, _ = _classify_specs_native(
+        [ModelSpec("", dict(spec_params))], base_params, task="binary", default_device_type="cpu"
+    )
+    k = int(kinds[0])
+    if 0 <= k < len(_BOOSTING_KIND_NAMES):
+        return _BOOSTING_KIND_NAMES[k]
     merged = _canonicalize_params(base_params)
     merged.update(_canonicalize_params(spec_params))
-    kind = str(merged.get("boosting", "gbdt")).strip().lower()
-    if kind == "random_forest":
-        return "rf"
-    return kind
+    return str(merged.get("boosting", "gbdt")).strip().lower()
 
 
 def _rank_normalize_cols(mat: np.ndarray, *, num_threads: int = 0) -> np.ndarray:
@@ -378,47 +609,10 @@ def _select_diverse_top_k_native(
     return out_idx[: int(out_n.value)].copy()
 
 
-_SPARSE_OBLIQUE_AXIS_ALIASES = frozenset({"sparse_oblique", "sparse-oblique", "oblique"})
-
-
 def _spec_archetype_id(sp: "ModelSpec", base_params: Dict[str, Any]) -> int:
-    """Resolve structural archetype ID from C++ catalog metadata or merged effective config."""
-    if sp.archetype is not None:
-        return int(sp.archetype)
-    merged = _canonicalize_params(base_params)
-    merged.update(_canonicalize_params(sp.params))
-    aid = 0
-    if sp.oblique:
-        aid = 5
-    elif str(merged.get("split_axis", "")).strip().lower() in _SPARSE_OBLIQUE_AXIS_ALIASES:
-        aid = 11
-    elif sp.rows is not None or sp.tomek:
-        aid = 6
-    elif float(merged.get("asl_gamma_neg", 0.0) or 0.0) > 0.0:
-        aid = 8
-    elif (
-        _parse_bool_param(merged.get("is_unbalance", False))
-        or float(merged.get("binary_pos_margin", 0.0) or 0.0) > 0.0
-        or str(merged.get("objective", "")).strip().lower() in _FOCAL_OBJECTIVES
-    ):
-        aid = 6
-    elif sp.sparse_pruned:
-        aid = 7
-    elif sp.mask_interactions:
-        aid = 10
-    elif sp.name.startswith("gbdt_imb_"):
-        aid = 9
-    elif str(merged.get("tree_growth", "leaf_wise")).strip().lower() == "oblivious":
-        aid = 2
-    else:
-        kind = _resolve_boosting_kind(base_params, sp.params)
-        if kind == "dart":
-            aid = 3
-        elif kind == "rf":
-            aid = 4
-        elif _parse_bool_param(merged.get("extra_trees", False)):
-            aid = 1
-    return aid
+    """Resolve structural archetype ID via native C++ ``FLC_EnsembleClassifySpecs``."""
+    archs, _, _, _ = _classify_specs_native([sp], base_params)
+    return int(archs[0])
 
 
 def _specs_from_native_json(raw_json: str) -> List[ModelSpec]:
@@ -462,13 +656,9 @@ def _canonical_reg_obj(obj: Any) -> str:
 
 
 def _has_alt_regression_objective(sp: "ModelSpec", base_params: Dict[str, Any], task: str) -> bool:
-    """Return True if a regression ModelSpec overrides ``objective`` away from ``base_params`` (e.g. ``huber``)."""
-    if task != "regression":
-        return False
-    canon = _canonicalize_params(sp.params)
-    if "objective" not in canon or canon["objective"] is None:
-        return False
-    return _canonical_reg_obj(canon["objective"]) != _canonical_reg_obj(base_params.get("objective", "regression"))
+    """Return True if a regression ModelSpec overrides ``objective`` away from ``base_params`` (via C++)."""
+    _, _, sflags, _ = _classify_specs_native([sp], base_params, task=task)
+    return bool(int(sflags[0]) & _SPEC_OUT_HAS_ALT_REG_OBJ)
 
 
 def _validate_hybrid_predict_kwargs(kwargs: Dict[str, Any], *, context: str) -> None:
@@ -490,23 +680,13 @@ def _parse_bool_param(val: Any) -> bool:
 
 
 def _is_linear_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
-    canon = _canonicalize_params(sp.params)
-    if "linear_tree" in canon and canon["linear_tree"] is not None:
-        return _parse_bool_param(canon["linear_tree"])
-    canon_base = _canonicalize_params(base_params)
-    if "linear_tree" in canon_base and canon_base["linear_tree"] is not None:
-        return _parse_bool_param(canon_base["linear_tree"])
-    return False
+    _, _, sflags, _ = _classify_specs_native([sp], base_params)
+    return bool(int(sflags[0]) & _SPEC_OUT_IS_LINEAR)
 
 
 def _is_sparse_oblique_spec(sp: "ModelSpec", base_params: Dict[str, Any]) -> bool:
-    canon = _canonicalize_params(sp.params)
-    if "split_axis" in canon and canon["split_axis"] is not None:
-        return str(canon["split_axis"]).strip().lower() in _SPARSE_OBLIQUE_AXIS_ALIASES
-    canon_base = _canonicalize_params(base_params)
-    if "split_axis" in canon_base and canon_base["split_axis"] is not None:
-        return str(canon_base["split_axis"]).strip().lower() in _SPARSE_OBLIQUE_AXIS_ALIASES
-    return False
+    _, _, sflags, _ = _classify_specs_native([sp], base_params)
+    return bool(int(sflags[0]) & _SPEC_OUT_IS_SPARSE_OBLIQUE)
 
 
 def _has_nonfinite_inf(X: Any) -> bool:
@@ -560,62 +740,32 @@ def _resolve_spec_device_native(requested_device: Any, spec_params: Dict[str, An
     return buf.value.decode("utf-8")
 
 
-def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: str) -> bool:
+def _resolve_compat_device_args(
+    canon_base: Dict[str, Any], default_device_type: Optional[str]
+) -> Tuple[Dict[str, Any], str]:
+    eff_default = _resolve_diverse_device_type(default_device_type)
+    dev_aliases = _ConfigAliases.get("device_type")
+    resolved_base = canon_base
+    for k, v in canon_base.items():
+        if k in dev_aliases and isinstance(v, str) and v.strip().lower() == "auto":
+            if resolved_base is canon_base:
+                resolved_base = dict(canon_base)
+            resolved_base[k] = _resolve_diverse_device_type(v)
+    return resolved_base, eff_default
+
+
+def _base_params_disallow_gbdt_pl(canon_base: Dict[str, Any], default_device_type: Optional[str]) -> bool:
     """Return True when base_params set any option rejected by linear_split_gain=true in C++ Config."""
-    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
-    mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
-    dss = str(canon_base.get("data_sample_strategy", "bagging")).strip().lower()
-    return (
-        int(canon_base.get("num_gpu", 1) or 1) > 1
-        or int(canon_base.get("num_machines", 1) or 1) > 1
-        or bool(canon_base.get("forcedsplits_filename"))
-        or bool(canon_base.get("monotone_constraints"))
-        or bool(canon_base.get("interaction_constraints"))
-        or _parse_bool_param(canon_base.get("honest", False))
-        or int(canon_base.get("trees_per_gradient", 1) or 1) > 1
-        or float(canon_base.get("lambda_l1", 0.0) or 0.0) > 0.0
-        or float(canon_base.get("path_smooth", 0.0) or 0.0) > 0.0
-        or _parse_bool_param(canon_base.get("extra_trees", False))
-        or float(canon_base.get("cegb_penalty_split", 0.0) or 0.0) > 0.0
-        or bool(canon_base.get("cegb_penalty_feature_lazy"))
-        or bool(canon_base.get("cegb_penalty_feature_coupled"))
-        or bool(canon_base.get("feature_contri"))
-        or (mvp not in ("", "default_direction"))
-        or (dev == "cuda" and dss == "goss")
-    )
+    resolved_base, eff_default = _resolve_compat_device_args(canon_base, default_device_type)
+    _, _, _, cflags = _classify_specs_native([], resolved_base, default_device_type=eff_default)
+    return bool(cflags & _COMPAT_DISALLOW_GBDT_PL)
 
 
-def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: str) -> bool:
+def _base_params_disallow_sparse_oblique(canon_base: Dict[str, Any], default_device_type: Optional[str]) -> bool:
     """Return True when base_params set any option rejected by split_axis=sparse_oblique in C++ Config."""
-    dev = _resolve_diverse_device_type(canon_base.get("device_type", default_device_type))
-    mvp = str(canon_base.get("missing_value_policy", "default_direction")).strip().lower()
-    era = str(canon_base.get("era_split_mode", "none")).strip().lower()
-    qmode = str(canon_base.get("quant_mode", "none")).strip().lower()
-    return (
-        _parse_bool_param(canon_base.get("linear_tree", False))
-        or _parse_bool_param(canon_base.get("zero_as_missing", False))
-        or _parse_bool_param(canon_base.get("reg_sqrt", False))
-        or str(canon_base.get("tree_mode", "")).strip().lower() == "vector_leaf"
-        or str(canon_base.get("tree_growth", "")).strip().lower() == "oblivious"
-        or (era not in ("", "none"))
-        or bool(canon_base.get("forcedsplits_filename"))
-        or bool(canon_base.get("interaction_constraints"))
-        or bool(canon_base.get("monotone_constraints"))
-        or int(canon_base.get("num_gpu", 1) or 1) > 1
-        or int(canon_base.get("num_machines", 1) or 1) > 1
-        or bool(canon_base.get("missing_sentinel"))
-        or bool(canon_base.get("feature_contri"))
-        or float(canon_base.get("cegb_tradeoff", 1.0) or 1.0) != 1.0
-        or float(canon_base.get("cegb_penalty_split", 0.0) or 0.0) > 0.0
-        or bool(canon_base.get("cegb_penalty_feature_lazy"))
-        or bool(canon_base.get("cegb_penalty_feature_coupled"))
-        or _parse_bool_param(canon_base.get("extra_trees", False))
-        or (_parse_bool_param(canon_base.get("deterministic", False)) and dev not in ("cpu", "metal"))
-        or _parse_bool_param(canon_base.get("use_quantized_grad", False))
-        or (qmode not in ("", "none"))
-        or (mvp not in ("", "default_direction"))
-        or _parse_bool_param(canon_base.get("honest", False))
-    )
+    resolved_base, eff_default = _resolve_compat_device_args(canon_base, default_device_type)
+    _, _, _, cflags = _classify_specs_native([], resolved_base, default_device_type=eff_default)
+    return bool(cflags & _COMPAT_DISALLOW_SPARSE_OBLIQUE)
 
 
 def _extract_numeric_for_rff(
@@ -1772,7 +1922,7 @@ class DiverseEnsemble:
         meta_learner: Optional[str] = None,
         l2_eval_mode: str = "fast",
         batch_mode: str = "all_at_once",
-        device_type: str = "cuda",
+        device_type: Optional[str] = None,
         seed: int = 42,
         compression: Optional[str] = None,
         compression_kwargs: Optional[Dict[str, Any]] = None,
@@ -2257,16 +2407,15 @@ class DiverseEnsemble:
         self.selected_trees_: int = 0
 
     def _resolved_oblique_density(self, n_num_cols: int) -> Union[float, Tuple[float, ...]]:
-        cap = float(n_num_cols)
-        if isinstance(self.oblique_density, tuple):
-            clamped = tuple(max(1.0, min(d, cap)) for d in self.oblique_density)
-            # Collapse duplicates if n_num_cols is tiny (e.g. 2 numeric columns).
-            dedup: List[float] = []
-            for d in clamped:
-                if d not in dedup:
-                    dedup.append(d)
-            return dedup[0] if len(dedup) == 1 else tuple(dedup)
-        return max(1.0, min(float(self.oblique_density), cap))
+        cap = float(max(1, int(n_num_cols)))
+        raw_dens = self.oblique_density if isinstance(self.oblique_density, tuple) else (self.oblique_density,)
+        dens_in = [
+            cap if np.isposinf(float(d)) else (1.0 if (np.isnan(float(d)) or np.isneginf(float(d))) else float(d))
+            for d in raw_dens
+        ]
+        plan = _plan_auto_gating_native({"oblique_densities": dens_in, "oblique_n_num_cols": int(n_num_cols)})
+        dedup = [float(d) for d in plan["oblique_densities"]]
+        return dedup[0] if len(dedup) == 1 else tuple(dedup)
 
     def _resolve_categorical_schema(
         self, X: Any, base_params: Optional[Dict[str, Any]] = None
@@ -2361,22 +2510,21 @@ class DiverseEnsemble:
         return has_cats, cat_idx, cards
 
     def _effective_sparse_gain_threshold(self, n_rows: int) -> float:
-        if (
-            n_rows >= 500
-            and (self._n_raw_features or 0) >= 30
-            and self.sparse_gain_threshold < self.sparse_missing_threshold
-        ):
-            return self.sparse_gain_threshold
-        return 1.0
+        plan = _plan_auto_gating_native(
+            {
+                "n_rows": int(n_rows),
+                "n_raw_features": int(self._n_raw_features or 0),
+                "sparse_missing_threshold": float(self.sparse_missing_threshold),
+                "sparse_gain_threshold": float(self.sparse_gain_threshold),
+            }
+        )
+        return float(plan["effective_sparse_gain_threshold"])
 
     def _should_apply_cat_ctr(self, cat_idx: List[int], cards: List[int]) -> bool:
-        if not cat_idx or self.cat_ctr is False:
+        if not cat_idx:
             return False
-        if self.cat_ctr is True:
-            return True
-        max_card = max(cards) if cards else 0
-        sum_card = sum(cards)
-        return max_card >= 16 or (len(cat_idx) >= 2 and sum_card >= 32)
+        plan = _plan_auto_gating_native({"ctr_cat_cards": [int(c) for c in cards], "cat_ctr": _tri_state(self.cat_ctr)})
+        return bool(plan["should_apply_cat_ctr"])
 
     def _compute_na_summary_any(self, X: Any, na_blocks: int) -> np.ndarray:
         """Compute ``[total_na, blk_0_na, ..., blk_{B-1}_na]`` natively via C++ matching EmbeddedObliquePool."""
@@ -3200,11 +3348,17 @@ class DiverseEnsemble:
         else:
             self.num_class_ = 1
             base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
+        # an unset device_type means auto, as in train()
+        if base_params.get("device_type") is None:
+            base_params.pop("device_type", None)
+        device_unset = self.device_type is None and "device_type" not in base_params
         eff_device = _resolve_diverse_device_type(self.device_type)
         if "device_type" in base_params and str(base_params["device_type"]).strip().lower() == "auto":
             base_params["device_type"] = eff_device
         base_params.setdefault("device_type", eff_device)
         self.effective_device_type_ = _resolve_diverse_device_type(base_params["device_type"])
+        if device_unset and int(base_params.get("verbosity", 1)) >= 1:
+            _log_info(f"device_type is unset: training the ensemble on {self.effective_device_type_}")
         base_params["device_type"] = self.effective_device_type_
         base_params.setdefault("feature_pre_filter", False)
         base_params.setdefault("verbose", -1)
@@ -3320,11 +3474,6 @@ class DiverseEnsemble:
             else None
         )
         self.minority_rate_ = profile.minority_rate if profile is not None else None
-        self.imbalance_applied_ = self.task == "binary" and (
-            self.imbalance is True or (self.imbalance == "auto" and profile is not None and profile.is_imbalanced)
-        )
-        if self.imbalance_applied_ and "tail_bin_fraction" not in base_params:
-            base_params["tail_bin_fraction"] = 0.2
 
         if self.task == "binary" and profile is not None and n_rows > 0:
             min_cls_n = int(round(profile.minority_rate * n_rows))
@@ -3375,17 +3524,74 @@ class DiverseEnsemble:
             )
             self.target_skewness_ = reg_skew
 
+        so_mode = getattr(self, "include_sparse_oblique", False)
+        is_sparse_x = bool(_is_scipy_spmatrix(X))
+        so_has_inf = _has_nonfinite_inf(X) if (self.specs_input is None and so_mode is not False) else False
+        plan = _plan_auto_gating_native(
+            {
+                "task": self.task,
+                "preset": self.preset,
+                "default_device_type": self.effective_device_type_,
+                "n_rows": int(n_rows),
+                "n_raw_features": int(self._n_raw_features or 0),
+                "num_class": int(self.num_class_),
+                "nfold": int(self.nfold_),
+                "min_class_count": int(min_cls_n),
+                "minority_rate": (-1.0 if self.minority_rate_ is None else float(self.minority_rate_)),
+                "imbalance_threshold": float(self.imbalance_threshold),
+                "na_rate": float(self.na_rate_),
+                "n_orig_num": int(n_orig_num),
+                "n_cat": int(len(cat_indices)),
+                "n_promoted_bin": int(len(promoted_set)),
+                "ctr_cat_cards": [int(c) for c in ctr_cat_cards],
+                "is_sparse": is_sparse_x,
+                "has_inf": bool(so_has_inf),
+                "has_custom_specs": self.specs_input is not None,
+                "has_compression": self.compression is not None,
+                "small_n_scaling": bool(self.small_n_scaling),
+                "include_oblique": bool(self.include_oblique),
+                "reg_rec_huber": bool(reg_rec_huber),
+                "reg_rec_log1p": bool(reg_rec_log1p),
+                "reg_y_min": float(reg_y_min),
+                "imbalance": _tri_state(self.imbalance),
+                "skewed_target": _tri_state(self.skewed_target),
+                "include_linear_trees": _tri_state(self.include_linear_trees),
+                "include_sparse_oblique": _tri_state(so_mode),
+                "cat_ctr": _tri_state(self.cat_ctr),
+                "cat_ctr_rsfc": _tri_state(self.cat_ctr_rsfc),
+                "cat_ctr_nested": _tri_state(self.cat_ctr_nested),
+                "feature_interactions": _tri_state(self.feature_interactions),
+                "groupby_aggs": _tri_state(self.groupby_aggs),
+                "freq_encoding": _tri_state(self.freq_encoding),
+                "row_stats": _tri_state(self.row_stats),
+                "sparse_svd": _tri_state(self.sparse_svd),
+                "missing_summary": _tri_state(self.missing_summary),
+                "sparse_pruning": _tri_state(self.sparse_pruning),
+                "rff_kernel": _tri_state(self.rff_kernel),
+                "neural_tabular": _tri_state(self.neural_tabular),
+                "sparse_svd_rank": int(self.sparse_svd_rank),
+                "cat_high_card_threshold": int(self.cat_high_card_threshold),
+                "sparse_missing_threshold": float(self.sparse_missing_threshold),
+                "sparse_gain_threshold": float(self.sparse_gain_threshold),
+                "rff_n_features": int(self.rff_n_features),
+            },
+            base_params,
+        )
+        self.imbalance_applied_ = bool(plan["imbalance_applied"])
+        if float(plan["effective_tail_bin_fraction"]) >= 0.0:
+            base_params["tail_bin_fraction"] = float(plan["effective_tail_bin_fraction"])
+
         self.small_n_applied_ = False
         if self.specs_input is not None:
             self.specs_ = list(self.specs_input)
         else:
-            catalog_na_rate = 0.0 if "missing_value_policy" in base_params else self.na_rate_
+            catalog_na_rate = 0.0 if plan["base_has_missing_value_policy"] else self.na_rate_
             eff_nfold = (
                 int(np.unique(np.asarray(fold_ids).ravel()).size)
                 if (fold_ids is not None and np.asarray(fold_ids).size > 0)
                 else self.nfold_
             )
-            use_small_n = self.small_n_scaling and not _parse_bool_param(base_params.get("linear_tree", False))
+            use_small_n = bool(plan["use_small_n"])
             self.specs_ = default_diverse_specs(
                 task=self.task,
                 has_categoricals=has_cats,
@@ -3402,50 +3608,30 @@ class DiverseEnsemble:
                 device_type=self.effective_device_type_,
             )
             self.small_n_applied_ = any(sp.name == "gbdt_small_n_fine" for sp in self.specs_)
-            lin_obj = (
-                str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
-            )
-            has_reg_sqrt = _parse_bool_param(base_params.get("reg_sqrt", False))
-            reg_l2_ok = _canonical_reg_obj(lin_obj) == "regression" and not has_reg_sqrt
-            if self.task == "regression" and self.skewed_target is True and not reg_l2_ok:
+            if int(plan["skew_error_code"]) == 1:
+                lin_obj = str(base_params.get("objective", "regression")).strip().lower()
+                has_reg_sqrt = _parse_bool_param(base_params.get("reg_sqrt", False))
                 raise ValueError(
                     "skewed_target=True requires an identity-scale L2 regression objective without reg_sqrt=True "
                     f"(got objective={lin_obj!r}, reg_sqrt={has_reg_sqrt!r})."
                 )
-            if (
-                self.task == "regression"
-                and self.skewed_target is not False
-                and reg_l2_ok
-                and not _parse_bool_param(base_params.get("linear_tree", False))
-            ):
-                want_huber = True if self.skewed_target is True else reg_rec_huber
-                want_log1p = (reg_y_min >= 0.0) if self.skewed_target is True else reg_rec_log1p
-                if want_huber or want_log1p:
-                    skew_specs = _skewed_regression_specs_native(
-                        self.preset,
-                        recommend_huber=want_huber,
-                        recommend_log1p=want_log1p,
-                        include_oblique=self.include_oblique,
-                        huber_alpha=reg_huber_alpha,
-                        num_boost_round=self.num_boost_round,
-                        early_stopping_rounds=self.early_stopping_rounds,
-                    )
-                    if skew_specs:
-                        self.specs_.extend(skew_specs)
-                        self.skewed_target_applied_ = True
-            if "min_sum_hessian_in_leaf" in base_params:
+            if plan["apply_skewed_regression"]:
+                skew_specs = _skewed_regression_specs_native(
+                    self.preset,
+                    recommend_huber=bool(plan["want_huber"]),
+                    recommend_log1p=bool(plan["want_log1p"]),
+                    include_oblique=self.include_oblique,
+                    huber_alpha=reg_huber_alpha,
+                    num_boost_round=self.num_boost_round,
+                    early_stopping_rounds=self.early_stopping_rounds,
+                )
+                if skew_specs:
+                    self.specs_.extend(skew_specs)
+                    self.skewed_target_applied_ = True
+            if plan["base_has_min_sum_hessian_in_leaf"]:
                 for sp in self.specs_:
                     sp.params.pop("min_sum_hessian_in_leaf", None)
-            lin_compat_ok = not _parse_bool_param(base_params.get("zero_as_missing", False)) and (
-                lin_obj in ("binary", "binary_logloss", "regression", "regression_l2", "l2", "rmse", "l2_root")
-            )
-            canon_base = _canonicalize_params(base_params)
-            if (
-                self.task != "multiclass"
-                and self.include_linear_trees is not False
-                and not _parse_bool_param(base_params.get("linear_tree", False))
-                and (self.include_linear_trees is True or lin_compat_ok)
-            ):
+            if plan["apply_linear_trees"]:
                 lin_specs = _linear_diverse_specs(
                     task=self.task,
                     preset=self.preset,
@@ -3454,37 +3640,26 @@ class DiverseEnsemble:
                     na_rate=self.na_rate_,
                     force=(self.include_linear_trees is True),
                 )
-                if _base_params_disallow_gbdt_pl(canon_base, self.device_type):
+                if plan["disallow_gbdt_pl"] and lin_specs:
+                    _, _, lin_sflags, _ = _classify_specs_native(
+                        lin_specs, base_params, task=self.task, default_device_type=self.effective_device_type_
+                    )
                     lin_specs = [
                         sp
-                        for sp in lin_specs
-                        if not _parse_bool_param(_canonicalize_params(sp.params).get("linear_split_gain", False))
+                        for sp, sf in zip(lin_specs, lin_sflags, strict=True)
+                        if not (int(sf) & _SPEC_OUT_FILTER_GBDT_PL)
                     ]
                 self.specs_.extend(lin_specs)
-            so_disallow = _base_params_disallow_sparse_oblique(canon_base, self.device_type)
-            so_mode = getattr(self, "include_sparse_oblique", False)
-            so_has_inf = _has_nonfinite_inf(X)
-            if so_mode is True:
-                if has_cats:
-                    raise ValueError("include_sparse_oblique=True requires numeric-only features (no categoricals).")
-                if _is_scipy_spmatrix(X):
-                    raise ValueError("include_sparse_oblique=True does not support scipy sparse inputs.")
-                if so_has_inf:
-                    raise ValueError("include_sparse_oblique=True does not support infinite (+/-inf) feature values.")
-                if so_disallow:
-                    raise ValueError(
-                        "include_sparse_oblique=True is incompatible with one or more options in base_params."
-                    )
-            so_auto_ok = (
-                so_mode == "auto"
-                and self.compression is None
-                and not has_cats
-                and not _is_scipy_spmatrix(X)
-                and not so_has_inf
-                and not so_disallow
-                and str(canon_base.get("split_axis", "")).strip().lower() not in _SPARSE_OBLIQUE_AXIS_ALIASES
-            )
-            if so_mode is True or so_auto_ok:
+            so_err = int(plan["sparse_oblique_error_code"])
+            if so_err == 1:
+                raise ValueError("include_sparse_oblique=True requires numeric-only features (no categoricals).")
+            if so_err == 2:
+                raise ValueError("include_sparse_oblique=True does not support scipy sparse inputs.")
+            if so_err == 3:
+                raise ValueError("include_sparse_oblique=True does not support infinite (+/-inf) feature values.")
+            if so_err == 4:
+                raise ValueError("include_sparse_oblique=True is incompatible with one or more options in base_params.")
+            if plan["apply_sparse_oblique"]:
                 so_specs = _sparse_oblique_specs_native(
                     task=self.task,
                     preset=self.preset,
@@ -3498,36 +3673,20 @@ class DiverseEnsemble:
                     early_stopping_rounds=self.early_stopping_rounds,
                     force=(so_mode is True),
                 )
-                if "min_sum_hessian_in_leaf" in base_params:
+                if plan["base_has_min_sum_hessian_in_leaf"]:
                     for sp_so in so_specs:
                         sp_so.params.pop("min_sum_hessian_in_leaf", None)
                 self.specs_.extend(so_specs)
-            dev_str = _resolve_diverse_device_type(canon_base.get("device_type", self.device_type))
-            qmode_str = str(canon_base.get("quant_mode", "")).strip().lower()
-            det_flag = _parse_bool_param(canon_base.get("deterministic", False))
-            disallow_oblivious = (
-                _parse_bool_param(canon_base.get("linear_tree", False))
-                or str(canon_base.get("tree_mode", "")).strip().lower() == "vector_leaf"
-                or bool(canon_base.get("monotone_constraints"))
-                or bool(canon_base.get("interaction_constraints"))
-                or bool(canon_base.get("feature_contri"))
-                or bool(canon_base.get("forcedsplits_filename"))
-                or float(canon_base.get("post_prune_gamma", 0.0) or 0.0) > 0.0
-                or (det_flag and dev_str != "cpu" and qmode_str == "none")
-            )
-            if disallow_oblivious:
-                self.specs_ = [
-                    sp
-                    for sp in self.specs_
-                    if str(_canonicalize_params(sp.params).get("tree_growth", "leaf_wise")).strip().lower()
-                    != "oblivious"
-                ]
-            if bool(canon_base.get("monotone_constraints")):
-                # rf_breiman_leaves=true is rejected by Config when monotone_constraints is active; strip it from
-                # auto-catalog RF/ERT families so monotone_constraints works end-to-end across all presets.
+            if (plan["disallow_oblivious"] or plan["strip_rf_breiman_leaves"]) and self.specs_:
+                _, _, filt_sflags, _ = _classify_specs_native(
+                    self.specs_, base_params, task=self.task, default_device_type=self.effective_device_type_
+                )
                 cleaned_specs: List[ModelSpec] = []
-                for sp in self.specs_:
-                    if _parse_bool_param(_canonicalize_params(sp.params).get("rf_breiman_leaves", False)):
+                for sp, sf in zip(self.specs_, filt_sflags, strict=True):
+                    sfi = int(sf)
+                    if sfi & _SPEC_OUT_FILTER_OBLIVIOUS:
+                        continue
+                    if plan["strip_rf_breiman_leaves"] and (sfi & _SPEC_OUT_HAS_RF_BREIMAN_LEAVES):
                         new_p = {k: v for k, v in sp.params.items() if k != "rf_breiman_leaves"}
                         cleaned_specs.append(dataclasses.replace(sp, params=new_p))
                     else:
@@ -3537,8 +3696,12 @@ class DiverseEnsemble:
             isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek for sp in self.specs_
         ):
             raise ValueError("BalancedRUS / BalancedROS / tomek specs require task='binary'")
-        for sp in self.specs_:
+        _, _, spec_flags_all, _ = _classify_specs_native(
+            self.specs_, base_params, task=self.task, default_device_type=self.effective_device_type_
+        )
+        for sp, sf in zip(self.specs_, spec_flags_all, strict=True):
             if sp.target_transform is not None:
+                sfi = int(sf)
                 if self.task != "regression":
                     raise ValueError(
                         f"Spec {sp.name!r} target_transform={sp.target_transform!r} requires task='regression'"
@@ -3547,25 +3710,18 @@ class DiverseEnsemble:
                     raise ValueError(
                         f"Spec {sp.name!r} target_transform='log1p' requires non-negative targets (min={reg_y_min:g})"
                     )
-                if (
-                    _is_linear_spec(sp, base_params)
-                    or _is_sparse_oblique_spec(sp, base_params)
-                    or sp.tomek
-                    or sp.rows is not None
-                ):
+                if (sfi & (_SPEC_OUT_IS_LINEAR | _SPEC_OUT_IS_SPARSE_OBLIQUE)) or sp.tomek or sp.rows is not None:
                     raise ValueError(
                         f"Spec {sp.name!r} with target_transform={sp.target_transform!r} does not support "
                         "linear_tree, split_axis='sparse_oblique', tomek, or custom row policies."
                     )
-                sp_canon = _canonicalize_params(sp.params)
-                if _parse_bool_param(sp_canon.get("reg_sqrt", False)) or _parse_bool_param(
-                    base_params.get("reg_sqrt", False)
-                ):
+                if sfi & _SPEC_OUT_LOG1P_INVALID_REG_SQRT:
                     raise ValueError(f"Spec {sp.name!r} with target_transform='log1p' does not support reg_sqrt=True.")
-                if "objective" in sp_canon and _canonical_reg_obj(sp_canon["objective"]) != "regression":
+                if sfi & _SPEC_OUT_LOG1P_INVALID_OBJ:
+                    sp_canon = _canonicalize_params(sp.params)
                     raise ValueError(
                         f"Spec {sp.name!r} with target_transform='log1p' requires an L2 regression objective, "
-                        f"got {sp_canon['objective']!r}."
+                        f"got {sp_canon.get('objective')!r}."
                     )
 
         # Build deterministic GroupKFold (when groups is given), stratified (binary/multiclass),
@@ -3621,14 +3777,13 @@ class DiverseEnsemble:
         self._l2_fit_cat_indices_: List[int] = list(raw_cat_indices)
 
         base_sigmoid = float(base_params.get("sigmoid", 1.0))
-        for sp in self.specs_:
-            canon_sp = _canonicalize_params(sp.params)
-            if "sigmoid" in canon_sp and canon_sp["sigmoid"] is not None:
-                if float(canon_sp["sigmoid"]) != base_sigmoid:
-                    raise ValueError(
-                        f"Spec {sp.name!r} sets sigmoid={canon_sp['sigmoid']!r}, differing from "
-                        f"base_params sigmoid={base_sigmoid!r}; configure a shared 'sigmoid' in base_params instead."
-                    )
+        for sp, sf in zip(self.specs_, spec_flags_all, strict=True):
+            if int(sf) & _SPEC_OUT_SIGMOID_MISMATCH:
+                canon_sp = _canonicalize_params(sp.params)
+                raise ValueError(
+                    f"Spec {sp.name!r} sets sigmoid={canon_sp['sigmoid']!r}, differing from "
+                    f"base_params sigmoid={base_sigmoid!r}; configure a shared 'sigmoid' in base_params instead."
+                )
 
         raw_indices = [i for i, sp in enumerate(self.specs_) if not sp.oblique]
         oblique_indices = [i for i, sp in enumerate(self.specs_) if sp.oblique]
@@ -3650,82 +3805,26 @@ class DiverseEnsemble:
         self.sparse_pruned_ratio_ = 0.0
 
         # Fit optional native CatBoost-style 1-way + 2-way fold-clean CTR pool once
-        # (scalar tasks and multiclass tasks with 2 < num_class <= 12).
-        canon_base_auto = _canonicalize_params(base_params)
-        has_fixed_width_params = (
-            bool(canon_base_auto.get("monotone_constraints"))
-            or bool(canon_base_auto.get("feature_contri"))
-            or bool(canon_base_auto.get("max_bin_by_feature"))
-            or bool(canon_base_auto.get("cegb_penalty_feature_coupled"))
-            or bool(canon_base_auto.get("cegb_penalty_feature_lazy"))
-            or bool(canon_base_auto.get("interaction_constraints"))
-        )
+        # (decisions planned natively in C++ via FLC_EnsemblePlanAutoGating).
         cat_ctr_fit_s = 0.0
         X_after_ctr: Any = X
-        cat_ctr_is_true = isinstance(self.cat_ctr, (bool, np.bool_)) and bool(self.cat_ctr)
-        if self.task == "multiclass" and cat_ctr_is_true and self.num_class_ > 64:
+        if int(plan["cat_ctr_error_code"]) == 1:
             raise ValueError(
                 f"cat_ctr=True supports at most 64 classes for multiclass, got num_class={self.num_class_}"
             )
-        # On multiclass tables in "auto" mode, avoid flooding wide low-cardinality tables (e.g. >25 low-card
-        # categoricals with max_card < 16 like splice/MIC) where native categorical splits are optimal and
-        # C-channel CTR would multiply feature width by (1 + C).
-        mc_max_card = max(ctr_cat_cards) if ctr_cat_cards else 0
-        mc_auto_ok = 2 < self.num_class_ <= 12 and (len(ctr_cat_indices) <= 25 or mc_max_card >= 16)
-        ctr_task_ok = self.task != "multiclass" or (
-            (cat_ctr_is_true and 2 <= self.num_class_ <= 64) or (self.cat_ctr == "auto" and mc_auto_ok)
-        )
-        use_cat_ctr = (
-            ctr_task_ok
-            and self._should_apply_cat_ctr(ctr_cat_indices, ctr_cat_cards)
-            and (cat_ctr_is_true or not has_fixed_width_params)
-        )
-        rsfc_task_ok = self.task != "multiclass" or (
-            (self.cat_ctr_rsfc is True and 2 <= self.num_class_ <= 64)
-            or (self.cat_ctr_rsfc == "auto" and 2 < self.num_class_ <= 12)
-        )
-        # Skip automatic k-way RSFC on rare-positive high-dimensional mixed tables (matching auto CatCTR's
-        # 1-way guard against rare-cell target-encoding overfitting).
-        rsfc_rare_mixed = (
-            self.task == "binary"
-            and self.minority_rate_ is not None
-            and self.minority_rate_ < 0.05
-            and n_orig_num >= 10
-        )
+        use_cat_ctr = bool(plan["apply_cat_ctr"])
+        use_rsfc = bool(plan["apply_cat_ctr_rsfc"])
         rsfc_discrete_num_cols = sorted(promoted_set)
-        use_rsfc = (
-            rsfc_task_ok
-            and not _is_scipy_spmatrix(X)
-            and (
-                self.cat_ctr_rsfc is True
-                or (
-                    self.cat_ctr_rsfc == "auto"
-                    and self.cat_ctr is not False
-                    and self.specs_input is None
-                    and not has_fixed_width_params
-                    and not rsfc_rare_mixed
-                    and n_rows >= 250
-                    and (self._n_raw_features or 0) <= 250
-                    and (len(cat_indices) + len(rsfc_discrete_num_cols)) >= 3
-                )
-            )
-        )
         if use_cat_ctr or use_rsfc:
             t_ctr = time.perf_counter()
-            eff_max_rsfc = (6 if self.preset in ("standard", "automl", "max", "tabarena") else 4) if use_rsfc else 0
-            eff_rsfc_gain = max(0.025, 0.75 / float(np.sqrt(max(n_rows, 1))))
+            eff_max_rsfc = int(plan["eff_max_rsfc"])
+            eff_rsfc_gain = float(plan["eff_rsfc_min_gain"])
             eff_cat_cols = ctr_cat_indices if use_cat_ctr else cat_indices
             eff_max_order: Union[int, str] = self.cat_ctr_max_order if use_cat_ctr else 0
             if use_rsfc and self._n_raw_features is not None:
-                if self.cat_ctr_rsfc is True:
-                    # Explicit opt-in includes all true numeric + promoted binary columns (quantile-binned
-                    # continuous columns require super-additive CV gain in C++). Unordered multi-level
-                    # categoricals always stay in eff_cat_cols so they are hashed by exact category code.
+                if _tri_state(self.cat_ctr_rsfc) == 1:
                     rsfc_num_cols = [j for j in range(self._n_raw_features) if j not in cat_set]
                 else:
-                    # Auto mode restricts RSFC to unordered categoricals + promoted binary 0/1 flags,
-                    # avoiding coarse 4-bin quantization on continuous features and keeping all-numeric
-                    # saved models backward-compatible with pre-v1.5 loaders.
                     rsfc_num_cols = rsfc_discrete_num_cols
             else:
                 rsfc_num_cols = []
@@ -3762,160 +3861,47 @@ class DiverseEnsemble:
         feature_pool_fit_s = 0.0
         X_after_fp: Any = X_after_ctr
         self._n_after_fp_features = self._n_after_ctr_features
-        fp_mc_ok = self.task != "multiclass" or self.num_class_ <= 1024
-        if (self.feature_interactions is True or self.groupby_aggs is True) and not fp_mc_ok:
+        if int(plan["fp_error_code"]) == 1:
             raise ValueError(
                 f"FeaturePool supports at most 1024 classes for multiclass, got num_class={self.num_class_}"
             )
-        # Skip noisy auto pairwise interactions & group-by aggs on symmetric rare-minority (<5%),
-        # high-missingness (>=30% NaN), wide (>=100 raw features) binary tables; explicit True overrides.
-        rare_minority_noisy_wide = (
-            self.task == "binary"
-            and self.minority_rate_ is not None
-            and self.minority_rate_ < 0.05
-            and self.na_rate_ >= 0.30
-            and (self._n_raw_features or 0) >= 100
-        )
-        use_fi = self.feature_interactions is True or (
-            self.feature_interactions == "auto"
-            and self.specs_input is None
-            and not has_fixed_width_params
-            and fp_mc_ok
-            and n_rows >= 100
-            and (self._n_raw_features or 0) <= 250
-            and not rare_minority_noisy_wide
-        )
-        use_gb = self.groupby_aggs is True or (
-            self.groupby_aggs == "auto"
-            and self.specs_input is None
-            and not has_fixed_width_params
-            and fp_mc_ok
-            and n_rows >= 100
-            and (self._n_raw_features or 0) <= 250
-            and not rare_minority_noisy_wide
-        )
-        is_hi_preset = self.preset in ("standard", "automl", "max", "tabarena")
-        is_max_fp = self.preset in ("max", "tabarena")
-        fp_max_cat_card = max(ctr_cat_cards, default=0)
-        use_freq = self.freq_encoding is True or (
-            self.freq_encoding == "auto"
-            and self.specs_input is None
-            and not has_fixed_width_params
-            and fp_mc_ok
-            and n_rows >= 250
-            and (self._n_raw_features or 0) <= 250
-            and fp_max_cat_card >= 16
-        )
-        use_rs = self.row_stats is True or (
-            self.row_stats == "auto"
-            and self.specs_input is None
-            and not has_fixed_width_params
-            and fp_mc_ok
-            and n_rows >= 2500
-            and (self._n_raw_features or 0) <= 500
-        )
-        use_svd = self.sparse_svd_rank > 0 and (
-            self.sparse_svd is True
-            or (
-                self.sparse_svd == "auto"
-                and is_hi_preset
-                and self.specs_input is None
-                and not has_fixed_width_params
-                and self.task != "multiclass"
-                and n_rows >= 2500
-                and (self._n_raw_features or 0) <= 500
-                and len(cat_indices) >= 12
-            )
-        )
-        if (
-            (use_fi or use_gb or use_freq or use_rs or use_svd)
-            and self._n_raw_features is not None
-            and not _is_scipy_spmatrix(X)
-        ):
-            raw_cat_set_fp = set(raw_cat_indices)
-            promoted_set_fp = set(self.promoted_binary_cat_indices_)
-            if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-                fp_num_cols = [
-                    j
-                    for j in range(self._n_raw_features)
-                    if (str(X.iloc[:, j].dtype) != "category" and j not in raw_cat_set_fp) or j in promoted_set_fp
-                ]
-            else:
-                fp_num_cols = [
-                    j for j in range(self._n_raw_features) if j not in raw_cat_set_fp or j in promoted_set_fp
-                ]
+        if plan["apply_feature_pool"] and self._n_raw_features is not None and not is_sparse_x:
+            fp_num_cols = list(orig_num_positions) if orig_num_positions is not None else []
             fp_cat_cols = list(cat_indices)
-            # Continuous (non-promoted-binary) numeric count for auto row-wise z-score summaries
-            fp_cont_num_count = sum(1 for j in fp_num_cols if j not in promoted_set_fp)
-            small_n_fp = n_rows < 2500
-            eff_max_inter = (
-                (32 if is_max_fp else (24 if is_hi_preset else 16)) if (use_fi and len(fp_num_cols) >= 2) else 0
+            t_fp = time.perf_counter()
+            fp_pool = FeaturePool(
+                max_interactions=int(plan["eff_max_inter"]),
+                max_groupby_pairs=int(plan["eff_max_gb"]),
+                groupby_prior=5.0,
+                min_interaction_gain=float(plan["eff_min_inter_gain"]),
+                max_freq_cols=int(plan["eff_max_freq"]),
+                min_freq_cardinality=int(plan["eff_min_freq_card"]),
+                enable_row_stats=int(plan["eff_row_stats"]),
+                enable_low_card_int_groupby=bool(plan["eff_low_card_gb"]),
+                svd_rank=int(plan["eff_svd_rank"]),
+                svd_seed=(int(self.seed) & 0xFFFFFFFFFFFFFFFF),
             )
-            if small_n_fp and self.feature_interactions == "auto":
-                eff_max_inter = min(eff_max_inter, 16)
-            eff_low_card_gb = bool(use_gb and is_hi_preset)
-            if use_gb and len(fp_cat_cols) >= 1 and len(fp_num_cols) >= 1:
-                eff_max_gb = 8 if is_hi_preset else 6
-            elif (
-                use_gb
-                and len(fp_cat_cols) == 0
-                and len(fp_num_cols) >= 2
-                and (eff_low_card_gb or (3 <= len(fp_num_cols) <= 32 and n_rows >= 1500))
-            ):
-                eff_max_gb = 6 if eff_low_card_gb else 4
-            else:
-                eff_max_gb = 0
-            if small_n_fp and self.groupby_aggs == "auto":
-                eff_max_gb = min(eff_max_gb, 4)
-            eff_max_freq = (
-                (16 if is_max_fp else 12) if (use_freq and (len(fp_cat_cols) >= 1 or len(fp_num_cols) >= 1)) else 0
+            X_fp_cand = fp_pool.fit_transform(
+                X_after_ctr,
+                y_arr,
+                numeric_cols=fp_num_cols,
+                categorical_cols=fp_cat_cols,
+                num_classes=(self.num_class_ if self.task == "multiclass" else 1),
+                fold_ids=fids,
+                copy_orig=True,
+                dtype=np.float32,
             )
-            eff_min_freq_card = 16 if self.freq_encoding == "auto" else 2
-            if self.row_stats is True:
-                eff_row_stats = 1 if len(fp_num_cols) >= 6 else 0
-            elif use_rs and fp_cont_num_count >= 20:
-                eff_row_stats = 2
-            else:
-                eff_row_stats = 0
-            eff_svd_rank = self.sparse_svd_rank if use_svd else 0
-            if eff_max_inter > 0 or eff_max_gb > 0 or eff_max_freq > 0 or eff_row_stats or eff_svd_rank > 0:
-                t_fp = time.perf_counter()
-                eff_min_gain = (
-                    max(0.02, 0.5 / float(np.sqrt(max(n_rows, 1)))) if self.feature_interactions == "auto" else 0.015
+            feature_pool_fit_s = time.perf_counter() - t_fp
+            if fp_pool.is_fitted_:
+                X_after_fp = X_fp_cand
+                self.feature_pool_ = fp_pool
+                self.feature_pool_applied_ = True
+                self.sparse_svd_rank_ = int(fp_pool.svd_rank_)
+                self._n_after_fp_features = (
+                    int(X_after_fp.shape[1])
+                    if hasattr(X_after_fp, "shape") and len(X_after_fp.shape) == 2
+                    else self._n_after_ctr_features
                 )
-                fp_pool = FeaturePool(
-                    max_interactions=eff_max_inter,
-                    max_groupby_pairs=eff_max_gb,
-                    groupby_prior=5.0,
-                    min_interaction_gain=eff_min_gain,
-                    max_freq_cols=eff_max_freq,
-                    min_freq_cardinality=eff_min_freq_card,
-                    enable_row_stats=eff_row_stats,
-                    enable_low_card_int_groupby=eff_low_card_gb,
-                    svd_rank=eff_svd_rank,
-                    svd_seed=(int(self.seed) & 0xFFFFFFFFFFFFFFFF),
-                )
-                X_fp_cand = fp_pool.fit_transform(
-                    X_after_ctr,
-                    y_arr,
-                    numeric_cols=fp_num_cols,
-                    categorical_cols=fp_cat_cols,
-                    num_classes=(self.num_class_ if self.task == "multiclass" else 1),
-                    fold_ids=fids,
-                    copy_orig=True,
-                    dtype=np.float32,
-                )
-                feature_pool_fit_s = time.perf_counter() - t_fp
-                if fp_pool.is_fitted_:
-                    X_after_fp = X_fp_cand
-                    self.feature_pool_ = fp_pool
-                    self.feature_pool_applied_ = True
-                    self.sparse_svd_rank_ = int(fp_pool.svd_rank_)
-                    self._n_after_fp_features = (
-                        int(X_after_fp.shape[1])
-                        if hasattr(X_after_fp, "shape") and len(X_after_fp.shape) == 2
-                        else self._n_after_ctr_features
-                    )
 
         # Fit optional multi-scale ObliquePool once and build ONE unified Dataset shared by BOTH raw
         # (masked to raw + CTR + FeaturePool columns only) and oblique families via per-member feature masks.
@@ -3923,21 +3909,9 @@ class DiverseEnsemble:
         ds_oblique_s = 0.0
         X_train_unified: Any = X_after_fp
         spec_feature_masks: Optional[Dict[int, np.ndarray]] = None
-        oblique_uses_orig_num = n_orig_num >= 2
-        max_ctr_card_early = max(ctr_cat_cards) if ctr_cat_cards else 0
-        expect_nested_ctr_ob = (
-            self.cat_ctr_applied_
-            and self.cat_ctr_pool_ is not None
-            and not oblique_uses_orig_num
-            and (
-                self.cat_ctr_nested is True
-                or (
-                    self.cat_ctr_nested == "auto"
-                    and max_ctr_card_early >= 64
-                    and 400 <= n_rows <= 150_000
-                    and self.nfold_ <= 10
-                )
-            )
+        oblique_uses_orig_num = bool(plan["oblique_uses_orig_num"])
+        expect_nested_ctr_ob = bool(
+            self.cat_ctr_applied_ and self.cat_ctr_pool_ is not None and plan["expect_nested_ctr_ob_policy"]
         )
 
         if oblique_indices:
@@ -3985,54 +3959,25 @@ class DiverseEnsemble:
         # Optional native row-missingness summary columns appended after oblique projections
         # (visible to BOTH raw/CTR and oblique families, and computed natively inside EmbeddedObliquePool).
         self.na_summary_blocks_ = 0
-        if self._n_raw_features is not None and self._n_raw_features >= 1:
-            want_na = self.missing_summary is True or (
-                self.missing_summary == "auto"
-                and not has_fixed_width_params
-                and self.na_rate_ >= 0.01
-                and self._n_raw_features >= 4
-            )
-            if want_na:
-                na_blocks = min(4, int(self._n_raw_features))
-                na_mat = self._compute_na_summary_any(X, na_blocks)
-                if PANDAS_INSTALLED and isinstance(X_train_unified, pd_DataFrame):
-                    import pandas as pd  # noqa: PLC0415
+        if plan["apply_na_summary"]:
+            na_blocks = int(plan["na_summary_blocks"])
+            na_mat = self._compute_na_summary_any(X, na_blocks)
+            if PANDAS_INSTALLED and isinstance(X_train_unified, pd_DataFrame):
+                import pandas as pd  # noqa: PLC0415
 
-                    na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
-                    na_df = pd_DataFrame(na_mat, index=X_train_unified.index, columns=na_cols)
-                    X_train_unified = pd.concat([X_train_unified, na_df], axis=1)
-                else:
-                    arr_u = np.asarray(X_train_unified)
-                    X_train_unified = np.ascontiguousarray(np.hstack([arr_u, na_mat.astype(arr_u.dtype, copy=False)]))
-                self.na_summary_blocks_ = na_blocks
+                na_cols = ["__na_total"] + [f"__na_blk_{b}" for b in range(na_blocks)]
+                na_df = pd_DataFrame(na_mat, index=X_train_unified.index, columns=na_cols)
+                X_train_unified = pd.concat([X_train_unified, na_df], axis=1)
+            else:
+                arr_u = np.asarray(X_train_unified)
+                X_train_unified = np.ascontiguousarray(np.hstack([arr_u, na_mat.astype(arr_u.dtype, copy=False)]))
+            self.na_summary_blocks_ = na_blocks
 
-        log1p_indices = [i for i, sp in enumerate(self.specs_) if sp.target_transform == "log1p"]
-        linear_indices = [
-            i for i, sp in enumerate(self.specs_) if sp.target_transform is None and _is_linear_spec(sp, base_params)
-        ]
-        sparse_oblique_indices = [
-            i
-            for i, sp in enumerate(self.specs_)
-            if sp.target_transform is None
-            and not _is_linear_spec(sp, base_params)
-            and _is_sparse_oblique_spec(sp, base_params)
-        ]
-        alt_obj_indices = [
-            i
-            for i, sp in enumerate(self.specs_)
-            if sp.target_transform is None
-            and not _is_linear_spec(sp, base_params)
-            and not _is_sparse_oblique_spec(sp, base_params)
-            and _has_alt_regression_objective(sp, base_params, self.task)
-        ]
-        non_linear_indices = [
-            i
-            for i, sp in enumerate(self.specs_)
-            if sp.target_transform is None
-            and not _is_linear_spec(sp, base_params)
-            and not _is_sparse_oblique_spec(sp, base_params)
-            and not _has_alt_regression_objective(sp, base_params, self.task)
-        ]
+        log1p_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_LOG1P]
+        linear_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_LINEAR]
+        sparse_oblique_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_SPARSE_OBLIQUE]
+        alt_obj_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_ALT_OBJ]
+        non_linear_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_NON_LINEAR]
 
         ds_params = dict(base_params)
         ds_cat_feature: Any = "auto"
@@ -4051,18 +3996,12 @@ class DiverseEnsemble:
                 ]
             else:
                 ds_cat_feature = list(cat_indices)
-        has_explicit_cat_cap = any(alias in ds_params for alias in _ConfigAliases.get("max_cat_bins"))
-        if self.cat_ctr_applied_ and self.cat_high_card_threshold > 0 and not has_explicit_cat_cap:
-            ds_params["max_cat_bins"] = self.cat_high_card_threshold
-        has_explicit_max_bin = any(alias in ds_params for alias in _ConfigAliases.get("max_bin"))
+        if self.cat_ctr_applied_ and int(plan["effective_cat_high_card_threshold"]) > 0:
+            ds_params["max_cat_bins"] = int(plan["effective_cat_high_card_threshold"])
         self.auto_max_bin_ = None
-        if self.auto_max_bin and not has_explicit_max_bin and self._n_raw_features is not None:
-            eff_dev = _resolve_diverse_device_type(self.device_type)
-            for dev_alias in _ConfigAliases.get("device_type"):
-                if dev_alias in ds_params and ds_params[dev_alias] is not None:
-                    eff_dev = _resolve_diverse_device_type(ds_params[dev_alias])
-                    break
-            is_cuda_dev = eff_dev in ("cuda", "gpu")
+        if self.auto_max_bin and not plan["base_has_max_bin"] and self._n_raw_features is not None:
+            eff_dev = _resolve_diverse_device_type(plan["effective_device_type"])
+            is_cuda_dev = bool(plan["is_cuda_dev"])
             auto_mb = _auto_max_bin_native(n_rows, self._n_raw_features, device_type=eff_dev)
             if is_cuda_dev and auto_mb > 255 and cat_indices:
                 # Raising max_bin above 255 also raises categorical retention in BinMapper unless
@@ -4114,7 +4053,7 @@ class DiverseEnsemble:
 
             # Native C++ constant / ultra-sparse + 2-fold OOF gain feature mask (family-masked).
             any_user_sparse_spec = any(sp.sparse_pruned for sp in self.specs_)
-            eff_gain_thr = self._effective_sparse_gain_threshold(n_rows)
+            eff_gain_thr = float(plan["effective_sparse_gain_threshold"])
             if (self.sparse_pruning is not False or any_user_sparse_spec) and ds_unified.num_feature() > 0:
                 sp_feat_limit = int(self._n_raw_features) if self._n_raw_features is not None else 0
                 sparse_mask, n_pruned, pruned_ratio = _sparse_feature_mask_ex_native(
@@ -4131,7 +4070,7 @@ class DiverseEnsemble:
                 self.sparse_pruned_ratio_ = pruned_ratio
                 want_auto_sparse = (
                     self.specs_input is None
-                    and not _parse_bool_param(base_params.get("linear_tree", False))
+                    and not plan["base_linear_tree"]
                     and (
                         (self.sparse_pruning is True and n_pruned >= 1)
                         or (self.sparse_pruning == "auto" and pruned_ratio >= 0.15 and n_pruned >= 2)
@@ -4152,7 +4091,7 @@ class DiverseEnsemble:
                         early_stopping_rounds=self.early_stopping_rounds,
                         device_type=self.effective_device_type_,
                     )
-                    if "min_sum_hessian_in_leaf" in base_params:
+                    if plan["base_has_min_sum_hessian_in_leaf"]:
                         for sp_s in sp_specs:
                             sp_s.params.pop("min_sum_hessian_in_leaf", None)
                     for sp_s in sp_specs:
@@ -4179,7 +4118,7 @@ class DiverseEnsemble:
                     early_stopping_rounds=self.early_stopping_rounds,
                     device_type=self.effective_device_type_,
                 )
-                if "min_sum_hessian_in_leaf" in base_params:
+                if plan["base_has_min_sum_hessian_in_leaf"]:
                     for sp_ni in no_fi_specs:
                         sp_ni.params.pop("min_sum_hessian_in_leaf", None)
                 for sp_ni in no_fi_specs:
@@ -4188,45 +4127,56 @@ class DiverseEnsemble:
                     raw_indices.append(new_idx)
                     non_linear_indices.append(new_idx)
 
-            if self.oblique_pool_ is not None and raw_indices:
+            # Build unified per-spec feature mask matrix natively in C++ only when at least one exclusion applies.
+            want_raw_template = self.oblique_pool_ is not None and bool(raw_indices)
+            sp_mask_arg = sparse_mask if (sparse_mask is not None and self.sparse_features_pruned_ > 0) else None
+            eff_fp_inter = n_fp_inter if (n_fp_inter > 0 and self._n_after_ctr_features is not None) else 0
+            need_any_mask = (
+                want_raw_template
+                or (sp_mask_arg is not None and any(sp.sparse_pruned for sp in self.specs_))
+                or (eff_fp_inter > 0 and any(sp.mask_interactions for sp in self.specs_))
+            )
+            if need_any_mask:
                 n_total_feats = ds_unified.num_feature()
                 n_na_feats = (1 + self.na_summary_blocks_) if self.na_summary_blocks_ > 0 else 0
-                n_after_ctr = n_total_feats - self.oblique_pool_.num_projections - n_na_feats
-                raw_mask = np.zeros(n_total_feats, dtype=np.uint8)
-                raw_mask[:n_after_ctr] = 1
-                if n_na_feats > 0:
-                    # Non-oblique families see raw + CTR + NA summary features (only oblique projections masked).
-                    raw_mask[n_total_feats - n_na_feats :] = 1
-                ob_mask = np.ones(n_total_feats, dtype=np.uint8)
-                if self.cat_ctr_pool_ is not None and oblique_uses_orig_num and self._n_raw_features is not None:
-                    # Keep oblique families focused on [raw | fp | orig_numeric_oblique | na_summary] so the selector
-                    # can freely blend pure-numeric oblique trees with CTR-augmented trees!
-                    ctr_end = int(self._n_after_ctr_features or n_after_ctr)
-                    ob_mask[self._n_raw_features : ctr_end] = 0
-                spec_feature_masks = {i: (ob_mask if sp.oblique else raw_mask) for i, sp in enumerate(self.specs_)}
-
-            if (
-                sparse_mask is not None
-                and self.sparse_features_pruned_ > 0
-                and any(sp.sparse_pruned for sp in self.specs_)
-            ):
-                n_total_feats = ds_unified.num_feature()
-                ones_all = np.ones(n_total_feats, dtype=np.uint8)
-                if spec_feature_masks is None:
-                    spec_feature_masks = dict.fromkeys(range(len(self.specs_)), ones_all)
-                for i, sp in enumerate(self.specs_):
-                    if sp.sparse_pruned:
-                        base_m = spec_feature_masks.get(i, ones_all)
-                        spec_feature_masks[i] = np.ascontiguousarray(base_m & sparse_mask, dtype=np.uint8)
-
-            if (
-                n_fp_inter > 0
-                and self._n_after_ctr_features is not None
-                and any(sp.mask_interactions for sp in self.specs_)
-            ):
-                spec_feature_masks = self._apply_interaction_masks(
-                    spec_feature_masks, ds_unified.num_feature(), n_fp_inter, range(len(self.specs_))
+                n_ob_proj = int(self.oblique_pool_.num_projections) if self.oblique_pool_ is not None else 0
+                n_after_ob = max(0, n_total_feats - n_na_feats)
+                n_after_fp_u = max(0, n_after_ob - n_ob_proj)
+                n_raw_u = min(int(self._n_raw_features or 0), n_after_fp_u)
+                n_after_ctr_u = (
+                    min(max(n_raw_u, int(self._n_after_ctr_features)), n_after_fp_u)
+                    if self._n_after_ctr_features is not None
+                    else n_raw_u
                 )
+                n_after_fpi_u = min(n_after_fp_u, n_after_ctr_u + eff_fp_inter)
+                inc_all = _MASK_INCLUDE_CTR | _MASK_INCLUDE_FP | _MASK_INCLUDE_NA
+                mask_flags = [
+                    inc_all
+                    | (_MASK_IS_OBLIQUE if sp.oblique else 0)
+                    | (_MASK_IS_SPARSE_PRUNED if sp.sparse_pruned else 0)
+                    | (_MASK_IS_NO_INTERACTION if sp.mask_interactions else 0)
+                    | (_MASK_IS_LOG1P if sp.target_transform == "log1p" else 0)
+                    for sp in self.specs_
+                ]
+                if want_raw_template:
+                    mask_flags.append(inc_all)
+                mask_mat, any_masked = _build_spec_feature_masks_native(
+                    n_raw=n_raw_u,
+                    n_after_ctr=n_after_ctr_u,
+                    n_after_fp_inter=n_after_fpi_u,
+                    n_after_fp=n_after_fp_u,
+                    n_after_oblique=n_after_ob,
+                    n_total_cols=n_total_feats,
+                    spec_mask_flags=mask_flags,
+                    sparse_mask=sp_mask_arg,
+                    oblique_uses_orig_num=bool(self.cat_ctr_pool_ is not None and oblique_uses_orig_num),
+                )
+                if want_raw_template:
+                    raw_mask = np.ascontiguousarray(mask_mat[-1], dtype=np.uint8)
+                if any_masked:
+                    spec_feature_masks = {
+                        i: np.ascontiguousarray(mask_mat[i], dtype=np.uint8) for i in range(len(self.specs_))
+                    }
 
         # Optional schema-aligned strictly nested per-fold CatCTR Datasets (eliminates outer-fold
         # CTR label leakage on high-cardinality categorical tables while keeping pool_full schema!).

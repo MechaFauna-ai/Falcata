@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -672,6 +673,37 @@ TEST(EnsembleOrchestrator, PruneIncompleteFamiliesScalarAndMulticlassAndInPlace)
   ASSERT_EQ(fb_n_kept, 1);
   EXPECT_EQ(fb_kept[0], 0);
 }
+
+#ifndef USE_CUDA
+TEST(EnsembleOrchestrator, RejectsCudaInABuildWithoutCuda) {
+  constexpr int32_t kRows = 60;
+  constexpr int32_t kCols = 4;
+  DatasetGuard ds = MakeSyntheticDataset(kRows, kCols, /*task=*/1, /*num_class=*/1);
+  std::vector<uint8_t> fids = MakeRepeatedFolds(kRows, 3, 1);
+  BoosterHandle out_b[3] = {};
+  for (int is_cuda : {0, 1}) {
+    const int ret = FLC_EnsembleTrainGroup(
+        ds.h, nullptr, 0, nullptr, "objective=binary verbose=-1",
+        1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+        3, 1, fids.data(), kRows, nullptr, nullptr, 0, nullptr, 0, 0,
+        0, is_cuda, 0, 1, 5, 0, 42, 0, 0, 0.0, 1.0, 0, nullptr,
+        out_b, nullptr, nullptr, nullptr, 0,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr);
+    EXPECT_EQ(ret, is_cuda ? -1 : 0);
+    if (is_cuda) {
+      EXPECT_NE(std::string(FLC_GetLastError()).find("CUDA Tree Learner was not enabled"), std::string::npos);
+    }
+    for (BoosterHandle& b : out_b) {
+      if (b != nullptr) {
+        FLC_BoosterFree(b);
+        b = nullptr;
+      }
+    }
+  }
+}
+#endif  // USE_CUDA
 
 TEST(EnsembleOrchestrator, RejectsInvalidArgumentsMetricsAndImmutableOverrides) {
   constexpr int32_t kRows = 60;

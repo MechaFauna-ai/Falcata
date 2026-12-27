@@ -55,6 +55,7 @@
 %ignore FLC_RecalibratePrior;
 %ignore FLC_BoosterChoosePredictDevice;
 %ignore FLC_EvaluateAutoCudaCost;
+%ignore FLC_GetAutoCudaCostDefaults;
 %ignore FLC_BoosterPredictForMatAuto;
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
@@ -86,10 +87,19 @@
 %ignore FLC_FitNonNegativeLogistic;
 %ignore FLC_FitCaruanaGreedy;
 %ignore FLC_IsolationForestSaveToFile;
+%ignore FLC_IsolationForestFitEx;
 %ignore FLC_IsolationForestSaveToBuffer;
 %ignore FLC_IsolationForestLoadFromFile;
 %ignore FLC_IsolationForestLoadFromBuffer;
 %ignore FLC_IsolationForestGetMetadata;
+%ignore FLC_FitManyBinnedCreate;
+%ignore FLC_FitManyBinnedFree;
+%ignore FLC_FitManyRun;
+%ignore FLC_FitManyRunWeighted;
+%ignore FLC_FitManyModelPredict;
+%ignore FLC_FitManyModelFree;
+%ignore FLC_FitManyExportPaths;
+%ignore FLC_GeneralizedRIT;
 %ignore FLC_FitMulticlassTemperatureCV;
 %ignore FLC_SelectMulticlassEnsembleWeightsCVCalibrated;
 %ignore FLC_RFFKernelFitCV;
@@ -120,6 +130,9 @@
 %ignore FLC_EnsembleTrainGroup;
 %ignore FLC_EnsembleRunStage1Halving;
 %ignore FLC_EnsemblePruneIncompleteFamilies;
+%ignore FLC_EnsemblePlanAutoGating;
+%ignore FLC_EnsembleClassifySpecs;
+%ignore FLC_EnsembleBuildSpecFeatureMasks;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;
@@ -137,9 +150,11 @@
 %ignore FLC_ConformalRegressionMetrics;
 %ignore FLC_ConformalClassificationMetrics;
 %ignore FLC_BoosterPredictPGBMForMat;
+%ignore FLC_BoosterPartialDependence;
 %ignore FLC_BoosterCalibratePGBM;
 %ignore FLC_BoosterPGBMIntervals;
 %ignore FLC_BoosterDistributionalIntervals;
+%ignore FLC_BoosterConvertOutput;
 %ignore FLC_IBUGCreate;
 %ignore FLC_IBUGFree;
 %ignore FLC_IBUGPredict;
@@ -158,6 +173,7 @@
 %ignore FLC_EBMSetMetadataStrings;
 %ignore FLC_EBMGetMetadataStrings;
 %ignore FLC_SurvivalForestFit;
+%ignore FLC_SurvivalForestFitEx;
 %ignore FLC_SurvivalForestFree;
 %ignore FLC_SurvivalForestPredictRisk;
 %ignore FLC_SurvivalForestPredictCHF;
@@ -170,8 +186,18 @@
 %ignore FLC_SurvivalForestSaveToBuffer;
 %ignore FLC_SurvivalForestLoadFromFile;
 %ignore FLC_SurvivalForestLoadFromBuffer;
+%ignore FLC_RangerForestFit;
+%ignore FLC_RangerForestFree;
+%ignore FLC_RangerForestGetMeta;
+%ignore FLC_RangerForestGetOutputs;
+%ignore FLC_RangerForestPredict;
+%ignore FLC_RangerForestPredictTerminalNodes;
+%ignore FLC_RangerForestPredictQuantiles;
+%ignore FLC_RangerForestGetTreeInfo;
 %ignore FLC_SurvivalConcordanceIndex;
 %ignore FLC_SurvivalIntegratedBrierScore;
+%ignore FLC_SurvivalUnoConcordanceIndex;
+%ignore FLC_SurvivalBreslowBaseline;
 %ignore FLC_CatSetForestFit;
 %ignore FLC_CatSetForestFree;
 %ignore FLC_CatSetForestPredict;
@@ -194,6 +220,11 @@
 %ignore FLC_CompileNativeModel;
 %ignore FLC_CompiledNativeFree;
 %ignore FLC_CompiledNativePredictFloat32;
+%ignore FLC_ManyTargetImportance;
+%ignore FLC_DatasetCreateFromPackedBits;
+%ignore FLC_DatasetCreateFromPlinkBed;
+%ignore FLC_DatasetCreateFromPlinkPgen;
+%ignore FLC_DatasetGetFeatureBitWidths;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

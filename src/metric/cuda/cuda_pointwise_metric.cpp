@@ -34,6 +34,11 @@ template void CUDAPointwiseMetricInterface<MAPEMetric, CUDAMAPEMetric>::Init(con
 template void CUDAPointwiseMetricInterface<GammaMetric, CUDAGammaMetric>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDAPointwiseMetricInterface<GammaDevianceMetric, CUDAGammaDevianceMetric>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDAPointwiseMetricInterface<TweedieMetric, CUDATweedieMetric>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDAPointwiseMetricInterface<PoissonDevianceMetric, CUDAPoissonDevianceMetric>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDAPointwiseMetricInterface<MeanGammaDevianceMetric, CUDAMeanGammaDevianceMetric>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDAPointwiseMetricInterface<TweedieDevianceMetric, CUDATweedieDevianceMetric>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDAPointwiseMetricInterface<NegBinMetric, CUDANegBinMetric>::Init(const Metadata& metadata, data_size_t num_data);
+template void CUDAPointwiseMetricInterface<NegBinDevianceMetric, CUDANegBinDevianceMetric>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDAPointwiseMetricInterface<R2Metric, CUDAR2Metric>::Init(const Metadata& metadata, data_size_t num_data);
 
 // Binary metrics

@@ -2074,3 +2074,18 @@ def test_columnar_pandas_unaligned_buffers(rng):
         bst_col.predict(df_unaligned, pred_contrib=True, num_threads=2),
         bst_ref.predict(ref_arr, pred_contrib=True, num_threads=2),
     )
+
+
+@pytest.mark.parametrize(
+    "dtype", [np.float16, np.float32, np.float64, np.int8, np.int16, np.uint8, np.uint16, np.int32]
+)
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_list_of_chunks_makes_the_same_dataset_as_one_array(tmp_path, dtype, order):
+    data = np.random.default_rng(0).integers(0, 100, size=(300, 4)).astype(dtype)
+    chunks = [np.array(chunk, order=order) for chunk in (data[:100], data[100:])]
+    dumps = []
+    for i, source in enumerate((data, chunks)):
+        path = tmp_path / f"{i}.txt"
+        lgb.Dataset(source, params={"verbose": -1}).construct()._dump_text(path)
+        dumps.append(path.read_text())
+    assert dumps[0] == dumps[1]

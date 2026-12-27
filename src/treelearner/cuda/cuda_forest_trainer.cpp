@@ -62,8 +62,8 @@ size_t CUDAForestTrainer::Reserve(const size_t total) const {
 int CUDAForestTrainer::EnsureSlots(const int wanted) {
   SetCUDADevice(slots_[0]->gpu_device_id(), __FILE__, __LINE__);
   while (num_slots() < wanted && !memory_bound_) {
-    size_t free_before = 0, total = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
+    size_t avail_before = 0, free_before = 0, total = 0;
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail_before, &total, &free_before));
     // a slot's footprint: what its Init took (its presized level buffers included) plus what its first tree
     // allocates (measured once a group grew a slot's first tree; until then assumed as large again)
     const size_t reserve = Reserve(total);
@@ -73,7 +73,8 @@ int CUDAForestTrainer::EnsureSlots(const int wanted) {
     for (const bool trained : slot_trained_) {
       pending += trained ? 0 : tree_bytes;
     }
-    if (slot_init_bytes_ > 0 && free_before < reserve + pending + slot_init_bytes_ + tree_bytes) {
+    if (avail_before < reserve ||
+        (slot_init_bytes_ > 0 && avail_before < reserve + pending + slot_init_bytes_ + tree_bytes)) {
       memory_bound_ = true;
       break;
     }
@@ -224,7 +225,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   {
     // the device must keep the reserve after a group: below it, the next group shrinks (RF::GrowForestGroup)
     size_t free_now = 0, total_now = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_now, &total_now));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_now, &total_now));
     memory_low_ = free_now < Reserve(total_now);
   }
   if (first_trees > 0) {

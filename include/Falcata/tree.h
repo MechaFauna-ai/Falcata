@@ -592,6 +592,12 @@ class Tree {
   /*! \brief Append numerical split thresholds for ``feature_idx`` into ``out``; fatal on categorical split. */
   void CollectSplitThresholds(int feature_idx, std::vector<double>* out) const;
 
+  /*! \brief Friedman (2001) exact tree-based weighted traversal for partial dependence. */
+  void PartialDependenceRecursion(const int32_t* target_features,
+                                  const double* grid_point,
+                                  int num_target_features,
+                                  double* out) const;
+
   /*! \brief Serialize linear model of tree node to json*/
   std::string LinearModelToJSON(int index) const;
 

@@ -65,7 +65,24 @@ endif()
 
 project(falcata LANGUAGES C CXX)
 
-if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+if(APPLE)
+  # CMAKE_OSX_ARCHITECTURES, when set, overrides the host architecture (cross and universal builds)
+  if(CMAKE_OSX_ARCHITECTURES)
+    set(FLC_APPLE_ARCHS "${CMAKE_OSX_ARCHITECTURES}")
+  else()
+    set(FLC_APPLE_ARCHS "${CMAKE_SYSTEM_PROCESSOR}")
+  endif()
+  if(FLC_APPLE_ARCHS MATCHES "x86_64|i386")
+    message(
+      FATAL_ERROR
+      "Intel Macs are not supported: Falcata on macOS requires Apple Silicon (M1 or newer), "
+      "but this build targets '${FLC_APPLE_ARCHS}'. On an Apple Silicon Mac, this means CMake or "
+      "Python is running under Rosetta: use arm64 versions of them."
+    )
+  endif()
+endif()
+
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
     set(FLC_USE_METAL_DEFAULT ON)
 else()
     set(FLC_USE_METAL_DEFAULT OFF)
@@ -164,7 +181,7 @@ if(USE_SWIG)
       set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/windows/x86_64")
       include_directories($ENV{JAVA_HOME}/include/win32)
   elseif(APPLE)
-      set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/osx/x86_64")
+      set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/osx/aarch64")
       include_directories($ENV{JAVA_HOME}/include/darwin)
   else()
       set(FLC_SWIG_DESTINATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/ai/falcata/linux/x86_64")
@@ -422,11 +439,40 @@ if(USE_CUDA)
         endif()
         if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
             list(APPEND CUDA_ARCHS "100")
+        endif()
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+            # sm_110 is Jetson Thor (ARM64-only). It needs its own code: neither the cubins of another major
+            # version nor the compute_120 PTX below run on it. Ask nvcc, since toolkits before it lack the target.
+            execute_process(
+                COMMAND ${CMAKE_CUDA_COMPILER} --list-gpu-code
+                RESULT_VARIABLE _falcata_gpu_codes_rc
+                OUTPUT_VARIABLE _falcata_gpu_codes
+                ERROR_QUIET
+            )
+            if(NOT _falcata_gpu_codes_rc EQUAL 0)
+                message(
+                    WARNING
+                    "${CMAKE_CUDA_COMPILER} --list-gpu-code exited with ${_falcata_gpu_codes_rc}; "
+                    "cannot probe sm_110 (Jetson Thor) support"
+                )
+            elseif(_falcata_gpu_codes MATCHES "(^|[ \t\r\n])sm_110([ \t\r\n]|$)")
+                list(APPEND CUDA_ARCHS "110")
+            endif()
+        endif()
+        if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
             list(APPEND CUDA_ARCHS "120")
         endif()
         # Generate PTX for the most recent architecture for forwards compatibility
         list(POP_BACK CUDA_ARCHS CUDA_LAST_SUPPORTED_ARCH)
         list(TRANSFORM CUDA_ARCHS APPEND "-real")
+        # Emit compute_110 PTX alongside sm_110 SASS so sm_11x Tegra derivatives can JIT
+        # (compute_120 PTX cannot JIT onto sm_11x). If 110 were the last arch, it was popped
+        # above and gets -real/-virtual below without duplication.
+        list(FIND CUDA_ARCHS "110-real" _sm110_idx)
+        if(_sm110_idx GREATER_EQUAL 0)
+            math(EXPR _sm110_ptx_idx "${_sm110_idx} + 1")
+            list(INSERT CUDA_ARCHS ${_sm110_ptx_idx} "110-virtual")
+        endif()
         list(APPEND CUDA_ARCHS "${CUDA_LAST_SUPPORTED_ARCH}-real" "${CUDA_LAST_SUPPORTED_ARCH}-virtual")
     endif()
     message(STATUS "CUDA_ARCHITECTURES: ${CUDA_ARCHS}")
@@ -783,6 +829,7 @@ set(
       src/boosting/prediction_early_stop.cpp
       src/boosting/sample_strategy.cpp
       src/boosting/ensemble_imbalance.cpp
+      src/boosting/diverse_ensemble_planner.cpp
       src/boosting/ebm.cpp
       src/io/bin.cpp
       src/io/cat_ctr_transform.cpp
@@ -791,12 +838,17 @@ set(
       src/io/sparse_svd.cpp
       src/io/neural_tabular.cpp
       src/isolation/isolation_forest.cpp
+      src/fit_many/fit_many.cpp
+      src/fit_many/fit_many_irf.cpp
+      src/many_target/many_target.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
+      src/ranger/ranger_forest.cpp
       src/catset/catset_forest.cpp
       src/conformal/conformal.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
+      src/io/bio_packed_io.cpp
       src/io/dense_bin.cpp
       src/io/file_io.cpp
       src/io/json11.cpp
@@ -849,6 +901,7 @@ set(
       src/boosting/cuda/cuda_ebm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
       src/boosting/cuda/cuda_predictor_contrib_double.cu
+      src/boosting/cuda/cuda_predictor_pdp.cu
       src/boosting/cuda/cuda_predictor_raw_float.cu
       src/boosting/cuda/cuda_predictor_raw_double.cu
       src/boosting/cuda/cuda_predictor_early_stop_float.cu
@@ -933,6 +986,7 @@ set(
       src/treelearner/cuda/cuda_honest_tree.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
+      src/treelearner/cuda/cuda_subbyte_hist.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5_dl.cu
@@ -953,8 +1007,12 @@ set(
       src/io/cuda/cuda_feature_pool_transform.cu
       src/io/cuda/cuda_neural_tabular.cu
       src/isolation/cuda/cuda_isolation_forest.cu
+      src/fit_many/cuda/cuda_fit_many.cu
+      src/many_target/cuda/cuda_many_target.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
+      src/ranger/cuda/cuda_ranger_forest.cu
+      src/treelearner/cuda/cuda_wide_tree_learner.cu
       src/catset/cuda/cuda_catset_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
@@ -1048,8 +1106,12 @@ set(
     src/c_api_cat_ctr.cpp
     src/c_api_feature_pool.cpp
     src/c_api_isolation.cpp
+    src/c_api_fit_many.cpp
+    src/c_api_many_target.cpp
     src/c_api_causal.cpp
+    src/c_api_bio_io.cpp
     src/c_api_survival_forest.cpp
+    src/c_api_ranger.cpp
     src/c_api_catset.cpp
     src/c_api_conformal.cpp
     src/c_api_ibug.cpp
@@ -1060,6 +1122,7 @@ set(
     src/c_api_ensemble.cpp
     src/boosting/ensemble_orchestrator.cpp
     src/c_api_ensemble_orchestrator.cpp
+    src/c_api_ensemble_planner.cpp
     src/c_api_ensemble_select.cpp
     src/c_api_compressor.cpp
     src/compressor/auto_compressor.cpp
@@ -1373,6 +1436,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ensemble_aggregate.cpp
       tests/cpp_tests/test_dense_bin.cpp
       tests/cpp_tests/test_device_check_once.cpp
+      tests/cpp_tests/test_arm64_simd_parity.cpp
       tests/cpp_tests/test_discretizer_zero_scale.cpp
       tests/cpp_tests/test_empty_binary_ranking_metrics.cpp
       tests/cpp_tests/test_empty_global_leaf.cpp
@@ -1421,6 +1485,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
       tests/cpp_tests/test_ensemble_l2_stacker.cpp
+      tests/cpp_tests/test_ensemble_planner.cpp
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp

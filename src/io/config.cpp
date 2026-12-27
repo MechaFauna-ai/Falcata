@@ -1114,9 +1114,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training requires "
                    "cuda_precision=fp64.");
       }
-      if (num_gpu > 1 || num_machines > 1) {
+      if (num_machines > 1) {
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
-                   "single-GPU, single-machine only.");
+                   "single-machine only.");
       }
       if (boost_from_average && objective == std::string("multi_regression")) {
         // Keep historical multi_regression vector-leaf default (trees fit means directly).
@@ -1347,8 +1347,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!monotone_constraints.empty()) {
       Log::Fatal("split_axis=sparse_oblique does not support monotone_constraints.");
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("split_axis=sparse_oblique currently requires single-machine single-GPU or CPU training.");
+    if (num_machines > 1) {
+      Log::Fatal("split_axis=sparse_oblique currently requires single-machine training.");
     }
     if (zero_as_missing) {
       Log::Fatal("split_axis=sparse_oblique does not support zero_as_missing=true.");
@@ -1596,8 +1596,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!linear_tree) {
       Log::Fatal("linear_split_gain=true requires linear_tree=true.");
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("linear_split_gain=true currently requires single-machine single-GPU or CPU training.");
+    if (num_machines > 1) {
+      Log::Fatal("linear_split_gain=true currently requires single-machine training.");
     }
     if (!forcedsplits_filename.empty()) {
       Log::Fatal("linear_split_gain=true does not support forcedsplits_filename.");
@@ -1662,6 +1662,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu, tree_growth=leaf_wise, or tree_growth=oblivious.",
                  tree_growth.c_str());
     }
+    if (!split_select_weights.empty() || !always_split_variables.empty() || !feature_groups.empty() ||
+        !feature_group_weights.empty()) {
+      Log::Fatal("split_select_weights, always_split_variables, feature_groups and feature_group_weights are not yet "
+                 "supported with device_type=metal; use device_type=cpu.");
+    }
   }
   // linear tree learner must be serial type and run on CPU, CUDA, or Metal device
   if (linear_tree) {
@@ -1670,12 +1675,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       device_type = "cpu";
       Log::Warning("Linear tree learner only works with CPU, CUDA, and Metal. Falling back to CPU now.");
     }
-    if (tree_learner != std::string("serial")) {
+    if (tree_learner != std::string("serial") &&
+        !(device_type == std::string("cuda") && num_gpu > 1 &&
+          tree_learner == std::string("feature"))) {
       tree_learner = "serial";
       Log::Warning("Linear tree learner must be serial.");
-    }
-    if (device_type == std::string("cuda") && num_gpu > 1) {
-      Log::Fatal("linear_tree=true is not supported with multi-GPU training (num_gpu > 1); set num_gpu=1.");
     }
     if (zero_as_missing) {
       Log::Fatal("zero_as_missing must be false when fitting linear trees.");

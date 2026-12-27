@@ -1,0 +1,320 @@
+{
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu_model": "NVIDIA GeForce RTX 5090",
+        "falcata_version": "1.5.0",
+        "sksurv_version": "0.28.0",
+        "xgboost_version": "3.5.0",
+        "ranger_version": "0.18.0"
+    },
+    "clinical_cv": [
+        {
+            "dataset": "GBSG2",
+            "n_samples": 686,
+            "n_features": 9,
+            "n_events": 299,
+            "n_trees": 200,
+            "n_seeds": 10,
+            "n_folds": 5,
+            "methods": {
+                "falcata_rsf_logrank_cpu": {
+                    "harrell_c_mean": 0.6931934353291723,
+                    "harrell_c_std": 0.0295461302726625,
+                    "uno_c_mean": 0.6857761670802237,
+                    "ibs_mean": 0.16951660191477413,
+                    "fit_median_s": 0.015208875003736466,
+                    "fit_total_s": 0.8181688076583669
+                },
+                "falcata_rsf_logrank_cuda": {
+                    "harrell_c_mean": 0.6931934353291723,
+                    "harrell_c_std": 0.0295461302726625,
+                    "uno_c_mean": 0.6857761670802237,
+                    "ibs_mean": 0.16951660191477413,
+                    "fit_median_s": 0.03708610747708008,
+                    "fit_total_s": 2.1930473221000284
+                },
+                "falcata_rsf_cindex_cuda": {
+                    "harrell_c_mean": 0.6870081800218522,
+                    "harrell_c_std": 0.030584248537953235,
+                    "uno_c_mean": 0.6807103198051699,
+                    "ibs_mean": 0.17107220083136584,
+                    "fit_median_s": 0.03140643297228962,
+                    "fit_total_s": 1.5990825250046328
+                },
+                "falcata_rsf_maxstat_cuda": {
+                    "harrell_c_mean": 0.6932543075698425,
+                    "harrell_c_std": 0.029000001243818064,
+                    "uno_c_mean": 0.686045715496526,
+                    "ibs_mean": 0.16984171184278504,
+                    "fit_median_s": 0.02780460548819974,
+                    "fit_total_s": 1.435236404184252
+                },
+                "sksurv_rsf_cpu": {
+                    "harrell_c_mean": 0.6928389573080321,
+                    "harrell_c_std": 0.029808509835471234,
+                    "uno_c_mean": 0.6849164885428936,
+                    "ibs_mean": 0.16957914781479266,
+                    "fit_median_s": 0.32410718844039366,
+                    "fit_total_s": 16.176119217299856
+                },
+                "ranger_logrank_cpu": {
+                    "harrell_c_mean": 0.68644876,
+                    "harrell_c_std": 0.0307088,
+                    "fit_median_s": 0.082,
+                    "fit_total_s": 5.645
+                }
+            }
+        },
+        {
+            "dataset": "veterans_lung_cancer",
+            "n_samples": 137,
+            "n_features": 8,
+            "n_events": 128,
+            "n_trees": 200,
+            "n_seeds": 10,
+            "n_folds": 5,
+            "methods": {
+                "falcata_rsf_logrank_cpu": {
+                    "harrell_c_mean": 0.7069550752927509,
+                    "harrell_c_std": 0.060712207026628315,
+                    "uno_c_mean": 0.7008774705479297,
+                    "ibs_mean": 0.12566352192104158,
+                    "fit_median_s": 0.002115509007126093,
+                    "fit_total_s": 0.10853334527928382
+                },
+                "falcata_rsf_logrank_cuda": {
+                    "harrell_c_mean": 0.7069550752927509,
+                    "harrell_c_std": 0.060712207026628315,
+                    "uno_c_mean": 0.7008774705479297,
+                    "ibs_mean": 0.12566352192104158,
+                    "fit_median_s": 0.013672598463017493,
+                    "fit_total_s": 0.6934753339737654
+                },
+                "falcata_rsf_cindex_cuda": {
+                    "harrell_c_mean": 0.7013886777559758,
+                    "harrell_c_std": 0.060616955125356094,
+                    "uno_c_mean": 0.694337864716472,
+                    "ibs_mean": 0.1278114943965133,
+                    "fit_median_s": 0.012342464528046548,
+                    "fit_total_s": 0.6191029663896188
+                },
+                "falcata_rsf_maxstat_cuda": {
+                    "harrell_c_mean": 0.7034766182687996,
+                    "harrell_c_std": 0.059843552933404195,
+                    "uno_c_mean": 0.6971625417470225,
+                    "ibs_mean": 0.1259298284854308,
+                    "fit_median_s": 0.01183290348853916,
+                    "fit_total_s": 0.5957389591494575
+                },
+                "sksurv_rsf_cpu": {
+                    "harrell_c_mean": 0.7029330239420841,
+                    "harrell_c_std": 0.06033790145386162,
+                    "uno_c_mean": 0.6966491023092594,
+                    "ibs_mean": 0.13096771295894968,
+                    "fit_median_s": 0.2590563675039448,
+                    "fit_total_s": 13.017764003016055
+                },
+                "ranger_logrank_cpu": {
+                    "harrell_c_mean": 0.70387714,
+                    "harrell_c_std": 0.06040045,
+                    "fit_median_s": 0.014,
+                    "fit_total_s": 0.743
+                }
+            }
+        },
+        {
+            "dataset": "whas500",
+            "n_samples": 500,
+            "n_features": 14,
+            "n_events": 215,
+            "n_trees": 200,
+            "n_seeds": 10,
+            "n_folds": 5,
+            "methods": {
+                "falcata_rsf_logrank_cpu": {
+                    "harrell_c_mean": 0.7706020144263109,
+                    "harrell_c_std": 0.032231740390449536,
+                    "uno_c_mean": 0.7721822145221071,
+                    "ibs_mean": 0.16469069443518738,
+                    "fit_median_s": 0.00763909105444327,
+                    "fit_total_s": 0.3961044193711132
+                },
+                "falcata_rsf_logrank_cuda": {
+                    "harrell_c_mean": 0.7706020144263109,
+                    "harrell_c_std": 0.032231740390449536,
+                    "uno_c_mean": 0.7721822145221071,
+                    "ibs_mean": 0.16469069443518738,
+                    "fit_median_s": 0.027238571492489427,
+                    "fit_total_s": 1.3674182913964614
+                },
+                "falcata_rsf_cindex_cuda": {
+                    "harrell_c_mean": 0.7642674017402282,
+                    "harrell_c_std": 0.03443776952021709,
+                    "uno_c_mean": 0.7663883971474296,
+                    "ibs_mean": 0.16618378109053644,
+                    "fit_median_s": 0.02013173798331991,
+                    "fit_total_s": 1.007188544026576
+                },
+                "falcata_rsf_maxstat_cuda": {
+                    "harrell_c_mean": 0.7674591183703744,
+                    "harrell_c_std": 0.033694537004618406,
+                    "uno_c_mean": 0.7696950375391266,
+                    "ibs_mean": 0.16461336019245792,
+                    "fit_median_s": 0.0199275694321841,
+                    "fit_total_s": 1.0027242746436968
+                },
+                "sksurv_rsf_cpu": {
+                    "harrell_c_mean": 0.7700893096306537,
+                    "harrell_c_std": 0.03153188566278708,
+                    "uno_c_mean": 0.772572883043712,
+                    "ibs_mean": 0.16949966718482565,
+                    "fit_median_s": 0.2775373290060088,
+                    "fit_total_s": 13.92233056447003
+                },
+                "ranger_logrank_cpu": {
+                    "harrell_c_mean": 0.76957994,
+                    "harrell_c_std": 0.03191299,
+                    "fit_median_s": 0.054,
+                    "fit_total_s": 3.389
+                }
+            }
+        },
+        {
+            "dataset": "flchain",
+            "n_samples": 7874,
+            "n_features": 38,
+            "n_events": 2169,
+            "n_trees": 200,
+            "n_seeds": 10,
+            "n_folds": 5,
+            "methods": {
+                "falcata_rsf_logrank_cpu": {
+                    "harrell_c_mean": 0.9299130240655958,
+                    "harrell_c_std": 0.0024885093455105606,
+                    "uno_c_mean": 0.9295107545991264,
+                    "ibs_mean": 0.05135564328243875,
+                    "fit_median_s": 0.061948292539455,
+                    "fit_total_s": 3.137117578764446
+                },
+                "falcata_rsf_logrank_cuda": {
+                    "harrell_c_mean": 0.9299130992978283,
+                    "harrell_c_std": 0.002488468253075742,
+                    "uno_c_mean": 0.9295110404900278,
+                    "ibs_mean": 0.051354738232492564,
+                    "fit_median_s": 0.2747779610217549,
+                    "fit_total_s": 13.793912493973039
+                },
+                "falcata_rsf_cindex_cuda": {
+                    "harrell_c_mean": 0.9175145575538727,
+                    "harrell_c_std": 0.004006807465705976,
+                    "uno_c_mean": 0.9174450596552,
+                    "ibs_mean": 0.06270914380180752,
+                    "fit_median_s": 0.06832795700756833,
+                    "fit_total_s": 3.516918561188504
+                },
+                "falcata_rsf_maxstat_cuda": {
+                    "harrell_c_mean": 0.8330510688814479,
+                    "harrell_c_std": 0.008628288967219828,
+                    "uno_c_mean": 0.8326191251735644,
+                    "ibs_mean": 0.09107320322288417,
+                    "fit_median_s": 0.06192592950537801,
+                    "fit_total_s": 3.2254995685070753
+                },
+                "sksurv_rsf_cpu": {
+                    "harrell_c_mean": 0.9281681382209065,
+                    "harrell_c_std": 0.0028748035831908754,
+                    "uno_c_mean": 0.9278466648417094,
+                    "ibs_mean": 0.053046291936882047,
+                    "fit_median_s": 1.1867514260229655,
+                    "fit_total_s": 83.55098149296828
+                },
+                "ranger_logrank_cpu": {
+                    "harrell_c_mean": 0.93219297,
+                    "harrell_c_std": 0.00241852,
+                    "fit_median_s": 4.186,
+                    "fit_total_s": 224.795
+                }
+            }
+        }
+    ],
+    "wide_multiomics": {
+        "n_train": 800,
+        "n_test": 200,
+        "n_features": 10000,
+        "block_sizes": [
+            15,
+            300,
+            4000,
+            4000,
+            1685
+        ],
+        "n_trees": 200,
+        "methods": {
+            "falcata_rsf_logrank_cpu": {
+                "median_s": 1.5755318299634382,
+                "harrell_c": 0.6324479062645629,
+                "uno_c": 0.6334991878947882,
+                "ibs": 0.13201410542198602
+            },
+            "falcata_rsf_logrank_cuda": {
+                "median_s": 0.39789487700909376,
+                "harrell_c": 0.6324479062645629,
+                "uno_c": 0.6334991878947882,
+                "ibs": 0.13201410542198602
+            },
+            "falcata_rsf_cindex_cpu": {
+                "median_s": 0.1948868769686669,
+                "harrell_c": 0.6204646827774449,
+                "uno_c": 0.6183739818901524,
+                "ibs": 0.13443401119365828
+            },
+            "falcata_rsf_cindex_cuda": {
+                "median_s": 0.24670618097297847,
+                "harrell_c": 0.6204646827774449,
+                "uno_c": 0.6183739818901524,
+                "ibs": 0.13443401119365828
+            },
+            "falcata_rsf_maxstat_cpu": {
+                "median_s": 0.19100499793421477,
+                "harrell_c": 0.634311963251448,
+                "uno_c": 0.6326842852393032,
+                "ibs": 0.1330670367389976
+            },
+            "falcata_rsf_maxstat_cuda": {
+                "median_s": 0.2646050170296803,
+                "harrell_c": 0.634311963251448,
+                "uno_c": 0.6326842852393032,
+                "ibs": 0.1330670367389976
+            },
+            "falcata_blockforest_logrank_cuda": {
+                "median_s": 0.8066851409384981,
+                "harrell_c": 0.7424938419545969,
+                "uno_c": 0.746923160219822,
+                "ibs": 0.10451191168863205
+            },
+            "ranger_logrank_cpu": {
+                "median_s": 43.806,
+                "harrell_c": 0.61933293
+            },
+            "falcata_gbdt_cox_cpu": {
+                "median_s": 1.8284677440533414,
+                "harrell_c": 0.6154716729911457,
+                "ibs": 0.1388189388079698
+            },
+            "falcata_gbdt_cox_cuda": {
+                "median_s": 0.43379142798949033,
+                "harrell_c": 0.6160042607016843,
+                "ibs": 0.13879008441633003
+            },
+            "xgboost_cox_cpu": {
+                "median_s": 14.274556641932577,
+                "harrell_c": 0.6612742160974635
+            },
+            "xgboost_cox_cuda": {
+                "median_s": 0.31486323091667145,
+                "harrell_c": 0.6732574395845816
+            }
+        }
+    }
+}

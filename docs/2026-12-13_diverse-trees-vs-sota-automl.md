@@ -6,6 +6,9 @@
 > **Reproducible Benchmark CLI:** [`benchmarks/diverse_trees_vs_sota_automl.py`](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/diverse_trees_vs_sota_automl.py)
 > **Verbatim Raw Results JSON:** [`docs/2026-12-13_diverse-trees-vs-sota-automl-results.json`](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/2026-12-13_diverse-trees-vs-sota-automl-results.json) *(recorded on the initial benchmark run before subsequent CLI hardening added cache-key metadata, unrounded parity floats, and `.flca` reload verification — parity values in the JSON are rounded to 6 decimals where `0.0` denotes `< 5e-7`, and fresh reruns populate the additional metadata fields)*
 
+> **Read with care:** this report predates the [comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).
+> It uses one split per dataset. Falcata ran on the GPU without a time limit (84–255 s), while FLAML (120 s) and AutoGluon (120 s and 240 s) ran on 24 CPU cores.
+
 ---
 
 ## Executive Summary

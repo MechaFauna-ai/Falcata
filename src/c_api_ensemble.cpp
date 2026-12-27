@@ -40,6 +40,11 @@
 #include "io/cv_folds.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
+
+namespace Falcata {
+// defined in src/cuda/cuda_device_probe.cu
+bool CUDADeviceUsableByDefault(int device_id);
+}  // namespace Falcata
 #endif  // USE_CUDA
 
 using Falcata::Booster;
@@ -595,10 +600,12 @@ std::string ResolveDeviceTypeImpl(const char* device_type, const char* api_name)
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   }
   if (dev.empty() || dev == "auto") {
-    int has_cuda = 0;
-    if (FLC_HasCUDAPredictor(&has_cuda) == 0 && has_cuda != 0) {
+#ifdef USE_CUDA
+    // the same check as an unset device_type in training (Config::Set)
+    if (Falcata::CUDADeviceUsableByDefault(-1)) {
       return "cuda";
     }
+#endif  // USE_CUDA
     int has_metal = 0;
     if (FLC_HasMetalPredictor(&has_metal) == 0 && has_metal != 0) {
       return "metal";

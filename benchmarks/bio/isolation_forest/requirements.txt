@@ -1,0 +1,5 @@
+# Pinned reference environment for Feature 11 (Isolation Forest) benchmarks
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
+scikit-learn==1.9.1

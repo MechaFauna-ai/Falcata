@@ -22,9 +22,10 @@ benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML, and
 [Falcata 1.4.0: AutoML-level accuracy with microsecond inference](https://mechafauna.ai/blog/falcata-1.4.0)
 covers batched diverse ensembles, lossless compression, and multi-architecture
 GPU support.
-Full documentation — covering installation, GPU training & quantized modes, GPU
-inference, `DiverseEnsemble`, lossless forest compression, imbalanced learning,
-`cuda_plan`, parameters, and the Python/C/R/CLI APIs — is hosted at
+Full documentation — covering installation, GPU training & quantized modes,
+[multi-GPU scaling & benchmarks](MULTI_GPU.md), GPU inference, `DiverseEnsemble`,
+lossless forest compression, imbalanced learning, `cuda_plan`, parameters, and
+the Python/C/R/CLI APIs — is hosted at
 [docs.mechafauna.ai/Falcata](https://docs.mechafauna.ai/Falcata/).
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
 notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
@@ -36,16 +37,16 @@ What makes it fast
   synchronized, and applied in one launch each instead of per split — turning a
   latency-bound loop into a throughput-bound one, with leaf-wise-identical
   trees.
-- **Complete device trees.** Eligible single-GPU trees grow level by level on
-  the GPU (split search, apply and partition, with one readback per tree).
-  Eligible are quantized trees within the depth bound
-  (`2^max_depth <= num_leaves + 1`) at any depth (in chunks where device memory
-  is short), with per-node feature sampling, L1 and path smoothing, categorical
-  splits and single-tree random-forest groups; quantized leaf-budgeted or
-  unlimited-depth trees up to their first binding level; and non-quantized
-  trees within the depth bound up to depth 11 and 2,047 leaves, without
-  categorical features, per-node sampling, L1 or path smoothing. Multi-GPU,
-  vector-leaf and constrained training keep their earlier routes.
+- **Complete device trees.** Eligible CUDA trees (both single-GPU and eligible
+  multi-GPU NCCL trees) grow level by level on the GPU (split search, apply and
+  partition, with one readback per tree). Eligible are quantized trees within
+  the depth bound (`2^max_depth <= num_leaves + 1`) at any depth (in chunks
+  where device memory is short), with per-node feature sampling, L1 and path
+  smoothing, categorical splits and single-tree random-forest groups; quantized
+  leaf-budgeted or unlimited-depth trees up to their first binding level; and
+  non-quantized trees within the depth bound up to depth 11 and 2,047 leaves,
+  without categorical features, per-node sampling, L1 or path smoothing.
+  Vector-leaf and constrained training keep their earlier routes.
 - **Per-tree compact column view.** With any `feature_fraction < 1`, only the
   sampled columns are materialized and gathered for histogram construction.
   The win scales with the excluded fraction: on the Numerai deep regime
@@ -79,6 +80,16 @@ What makes it fast
   `cuda_plan` documentation says otherwise (`robust_scale`,
   `nonquant_deterministic`, `nonquant_hist_cost`), and individually
   overridable for experiments.
+- **Single-node multi-GPU scaling with full CUDA feature parity.** Set `num_gpu=N`
+  (`tree_learner="serial"` for row-split NCCL or `tree_learner="feature"` for
+  in-process feature-parallel) to scale across 1–8 GPUs with full single-GPU CUDA
+  feature parity (every boosting type, objective, sampler, tree structure
+  including oblivious, sparse-oblique, piecewise-linear, vector-leaf, and
+  rotating `feature_views`). On 200M × 64F (depth 8, quantized fixed-point),
+  8× RTX PRO 6000 PCIe scales **8.21×** (`17.27 s → 2.10 s`, no NVLink
+  required) and 8× H100 SXM NVLink scales **6.76×** (`13.44 s → 1.99 s`), both
+  with measured `pred_head_max_diff = 0.0`. See [MULTI_GPU.md](MULTI_GPU.md)
+  for full benchmarks, wire-traffic measurements, and setup instructions.
 - **Native GPU inference & lossless forest compression.** `Booster.predict()`
   scores dense rows with its own CUDA predictor, faster than NVIDIA FIL's
   default configuration on all 113 benchmark cells with device input (median
@@ -169,36 +180,40 @@ cm = flc.compress(booster, "dynamic", X_sample=X_val)  # lossless CPU/CUDA auto-
 On the 51-dataset **TabArena-Lite (`r0f0`)** benchmark (NVIDIA RTX 5090, 0%
 imputed), `DiverseEnsemble` achieves:
 
-| System | Elo | Median Train (s/1K) | Median Predict (s/1K) |
-|---|---:|---:|---:|
-| **Falcata (`preset="max"`)** | **1458** | **50.50** | **0.107** |
-| RealMLP (tuned) | 1425 | 2,791.97 | 0.373 |
-| TabM-A (tuned) | 1408 | 6,015.85 | 0.176 |
-| **Falcata (`preset="standard"`, pure-tree)** | **1403** | **13.89** | **0.035** |
-| TabM (tuned + ensembled) | 1398 | 2,462.02 | 1.988 |
-| CatBoost (tuned) | 1391 | 1,347.32 | 0.037 |
-| LightGBM (tuned + ensembled) | 1383 | 416.63 | 2.236 |
-| CatBoost (tuned + ensembled) | 1382 | 1,347.32 | 0.364 |
-| **Falcata (`preset="fast"`, pure-tree)** | **1367** | **4.70** | **0.019** |
-| TabM (tuned) | 1365 | 2,462.02 | 0.231 |
-| XGBoost (tuned + ensembled) | 1344 | 700.96 | 1.438 |
+| System | Rank of 134 | Elo | Median Train (s/1K) | Median Predict (s/1K) |
+|---|---:|---:|---:|---:|
+| CAUSILO-1.5 (default), highest | 1 | 2138 | 1.10 | 0.274 |
+| AutoGluon 1.6 (extreme, 4h) | 26 | 1744 | 12.35 | 0.647 |
+| LightGBM-Prep-FTE200 | 38 | 1543 | 1,606.92 | 9.196 |
+| AutoGluon 1.4 (best, 4h) | 40 | 1520 | 1,754.94 | 1.766 |
+| RealMLP (tuned + ensembled) | 44 | 1487 | 2,791.97 | 13.886 |
+| TabM-A (tuned + ensembled) | 45 | 1478 | 6,015.85 | 2.814 |
+| **Falcata (`preset="max"`)** | **46** | **1458** | **50.50** | **0.107** |
+| RealMLP (tuned) | 48 | 1425 | 2,791.97 | 0.373 |
+| TabM-A (tuned) | 52 | 1408 | 6,015.85 | 0.176 |
+| **Falcata (`preset="standard"`, pure-tree)** | **53** | **1403** | **13.89** | **0.035** |
+| TabM (tuned + ensembled) | 54 | 1398 | 2,462.02 | 1.988 |
+| CatBoost (tuned) | 56 | 1391 | 1,347.32 | 0.037 |
+| LightGBM (tuned + ensembled) | 58 | 1383 | 416.63 | 2.236 |
+| CatBoost (tuned + ensembled) | 60 | 1382 | 1,347.32 | 0.364 |
+| **Falcata (`preset="fast"`, pure-tree)** | **62** | **1367** | **4.70** | **0.019** |
+| XGBoost (tuned + ensembled) | 67 | 1344 | 700.96 | 1.438 |
 
-Head-to-head across all 51 TabArena-Lite datasets, `preset="max"` beats
-CatBoost (tuned + ensembled) on **72.5%** (37/51), XGBoost (tuned + ensembled)
-on **76.5%** (39/51), LightGBM (tuned + ensembled) on **66.7%** (34/51), and
-TabM (tuned + ensembled) on **52.9%** (27/51); pure-tree `preset="standard"`
-breaks **1400 Elo** while beating CatBoost (tuned + ensembled) on **58.8%**
-(30/51) in **13.9 s/1K** median training time.
+Read these as development results:
 
-On the 10-dataset **Imbalanced AutoML** benchmark (`selector="pr_auc_blend"`,
-matched `time_limit=240` s per dataset), `DiverseEnsemble` beats AutoGluon-Best
-(`0.50250`, 2,429.7 s fit, 46.1 s infer) on both `preset="max"` (**`0.50321`**
-mean PR-AUC, `+0.00071`, 1,576.9 s fit, 2.18 s infer — **21.1×** faster
-inference) and pure-tree `preset="standard"` (**`0.50295`** mean PR-AUC,
-`+0.00045`, 1,458.7 s fit, 0.87 s infer — **53.1×** faster inference), while
-`preset="fast"` reaches **`0.50188`** in **487.0 s** total fit (**5.0×** faster
-training and **94.7×** faster inference than AutoGluon-Best), well ahead of
-AutoGluon-Medium (`0.49216`) and FLAML (`0.48598`).
+- **Falcata is not the leader.** 45 of the 133 published methods rank above `preset="max"`, including every AutoGluon
+  entry. The table shows selected methods.
+- **The presets were tuned on these same 51 datasets**, with one split each. The other methods' results are the published ones.
+- Each Falcata preset was ranked separately against the published methods. The times come from different machines, so
+  compare them only roughly.
+
+On single datasets, `preset="max"` scores higher than XGBoost (tuned + ensembled) on 39 of 51, CatBoost (tuned +
+ensembled) on 37 and LightGBM (tuned + ensembled) on 34. It is level with TabM (tuned + ensembled, 27 of 51), and
+`preset="standard"` is level with CatBoost (tuned + ensembled, 30 of 51).
+
+There is no published result for imbalanced datasets at the moment. An earlier version claimed a win over AutoGluon and
+FLAML, but Falcata had optimised PR-AUC while they had optimised log loss, so it was withdrawn. The comparison is being
+rerun under the [comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).
 
 Correctness discipline
 ----------------------
@@ -314,10 +329,9 @@ fail fast with a message pointing at the source build below; build with CUDA
 `libnccl.so.2` at runtime: install it with `pip install "falcata[multigpu]"`,
 or an NCCL 2.x wheel that installs into `nvidia/nccl/lib` (e.g.
 `nvidia-nccl-cu13`), or a system `libnccl.so.2` on the loader path (without
-it, training warns and continues on one GPU); with quantized gradients it
-needs at least a positive `max_depth` with `2^max_depth <= num_leaves + 1`,
-and it is meant for data that does not fit one GPU, not for speed (see
-`num_gpu` in [docs/Parameters.rst](docs/Parameters.rst#num_gpu)).
+it, training warns and continues on one GPU). See [MULTI_GPU.md](MULTI_GPU.md)
+and `num_gpu` in [docs/Parameters.rst](docs/Parameters.rst#num_gpu) for scaling
+benchmarks and guidance.
 
 Everywhere else (and with `pip install --no-binary falcata falcata`), pip
 builds from source, which needs the **CUDA toolkit (>= 11.0)**, CMake >= 3.28,
@@ -387,8 +401,9 @@ notably, use Ninja (not the VS generator), and if `nvcc` rejects your MSVC as an
 
 ### Apple Silicon (Metal)
 
-On Apple Silicon macOS (`arm64` with AppleClang), CMake enables the native Metal
-backend by default (`USE_METAL=ON`, `OFF` on Intel macOS and other platforms).
+On macOS, Falcata requires Apple Silicon (M1 or newer); Intel Macs are not
+supported. With AppleClang, CMake enables the native Metal backend by default
+(`USE_METAL=ON`; `OFF` with other compilers and on other platforms).
 Embedded Metal Shading Language (MSL) kernels are compiled at runtime via
 `MTLDevice newLibraryWithSource:` and cached per process — only macOS Command
 Line Tools are required, with zero Xcode IDE or offline `xcrun metal` toolchain

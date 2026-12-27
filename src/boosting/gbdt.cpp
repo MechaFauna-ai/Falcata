@@ -747,6 +747,9 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
         view_learner->ResetIsConstantHessian(is_constant_hessian_);
       }
     }
+#ifdef USE_METAL
+    metal_multiclass_trainer_.reset();
+#endif
   }
 }
 
@@ -805,9 +808,6 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
   }
   if (train_data_ == nullptr || config_ == nullptr || tree_learner_ == nullptr) {
     Log::Fatal("Cannot set feature views on a Booster without training data");
-  }
-  if (config_->device_type == std::string("cuda") && config_->num_gpu > 1) {
-    Log::Fatal("feature_views is not supported with multi-GPU training (num_gpu=%d > 1)", config_->num_gpu);
   }
   if (config_->trees_per_gradient > 1) {
     Log::Fatal("feature_views is not supported with trees_per_gradient > 1");
@@ -888,6 +888,7 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
   view_idx = static_cast<size_t>(std::max(0, iter)) % n_views;
   const Dataset* target_ds = owner->feature_view_datasets_[view_idx];
   if (target_ds == nullptr || target_ds == owner->train_data_) {
+    sync_cegb_on_exit = !owner->feature_view_learners_.empty();
     return;
   }
   if (target_ds->num_data() != owner->num_data_ ||
@@ -910,7 +911,13 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
 }
 
 GBDT::ScopedFeatureViewGuard::~ScopedFeatureViewGuard() {
-  if (!active || owner == nullptr) {
+  if (owner == nullptr) {
+    return;
+  }
+  if (!active) {
+    if (sync_cegb_on_exit) {
+      owner->SyncCEGBUsedFeaturesFromModels(false);
+    }
     return;
   }
   if (swapped_learner && view_idx < owner->feature_view_learners_.size()) {
@@ -1586,8 +1593,11 @@ double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
 double GBDT::BoostFromAverage(int class_id, bool update_scorer) {
   Common::FunctionTimer fun_timer("GBDT::BoostFromAverage", global_timer);
   // boosting from average label; or customized "average" if implemented for the current objective
-  if (models_.empty() && !train_score_updater_->has_init_score() && objective_function_ != nullptr) {
-    if (config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0)) {
+  if (models_.empty() && objective_function_ != nullptr) {
+    const bool has_init = train_score_updater_->has_init_score();
+    const bool has_offset =
+        has_init && train_data_ != nullptr && train_data_->metadata().init_score_is_offset();
+    if (!has_init && (config_->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0))) {
       const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
       double init_score = ObtainAutomaticInitialScore(objective_function_, class_id, row_mult);
       if (std::fabs(init_score) > kEpsilon) {
@@ -1600,10 +1610,27 @@ double GBDT::BoostFromAverage(int class_id, bool update_scorer) {
         Log::Info("Start training from score %lf", init_score);
         return init_score;
       }
-    } else if (std::string(objective_function_->GetName()) == std::string("regression_l1")
+    } else if (has_offset && config_->boost_from_average) {
+      const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+      double init_score = objective_function_->BoostFromScoreWithOffset(
+          class_id, train_data_->metadata().init_score(), row_mult);
+      if (Network::num_machines() > 1) {
+        init_score = Network::GlobalSyncUpByMean(init_score);
+      }
+      if (std::fabs(init_score) > kEpsilon) {
+        if (update_scorer) {
+          train_score_updater_->AddScore(init_score, class_id);
+          for (auto& score_updater : valid_score_updater_) {
+            score_updater->AddScore(init_score, class_id);
+          }
+        }
+        Log::Info("Start training from offset-adjusted score %lf", init_score);
+        return init_score;
+      }
+    } else if (!has_init && (std::string(objective_function_->GetName()) == std::string("regression_l1")
                || std::string(objective_function_->GetName()) == std::string("quantile")
                || std::string(objective_function_->GetName()) == std::string("multi_quantile")
-               || std::string(objective_function_->GetName()) == std::string("mape")) {
+               || std::string(objective_function_->GetName()) == std::string("mape"))) {
       Log::Warning("Disabling boost_from_average in %s may cause the slow convergence", objective_function_->GetName());
     }
   }
@@ -2660,10 +2687,13 @@ bool GBDT::MetalMulticlassConcurrentUsable() const {
   }
   if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
       data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
-      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange()) {
+      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange() ||
+      data_sample_strategy_->host_row_mult() != nullptr) {
     return false;
   }
-  if (!config_->interaction_constraints_vector.empty() || !config_->monotone_constraints.empty()) {
+  if (!config_->interaction_constraints_vector.empty() ||
+      (!config_->monotone_constraints.empty() &&
+       config_->monotone_constraints_method != std::string("basic"))) {
     return false;
   }
   if (CostEfficientGradientBoosting::IsEnable(config_.get())) {

@@ -35,11 +35,8 @@ struct MetalContext::Impl {
       if (dev != nil) {
         // Metal training/prediction kernels rely on Apple Silicon's 32-wide SIMD groups
         // and unified memory (Apple7 = M1 and newer).
-        bool is_apple_silicon_gpu = false;
-        if (@available(macOS 11.0, *)) {
-          is_apple_silicon_gpu = [dev supportsFamily:MTLGPUFamilyApple7];
-        }
-        if (is_apple_silicon_gpu) {
+        // Virtual machines may expose a GPU without this family.
+        if ([dev supportsFamily:MTLGPUFamilyApple7]) {
           device = dev;
           queue = [device newCommandQueue];
           if (device.name != nil) {

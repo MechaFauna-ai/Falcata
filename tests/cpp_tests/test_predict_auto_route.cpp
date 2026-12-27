@@ -9,12 +9,140 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "../../src/boosting/predict_device_router.hpp"
 #include "../../src/compressor/auto_compressor.hpp"
 
 namespace {
+
+TEST(PredictHostFamily, ReadsSysfsWithoutCUDA) {
+  std::istringstream thor("Tegra\n");
+  std::istringstream older("Tegra");
+  std::istringstream arm_server("Grace\n");
+  std::istringstream missing;
+  missing.setstate(std::ios::failbit);
+  std::istringstream partial("TegraX");
+  EXPECT_TRUE(Falcata::IsTegraFamily(thor));
+  EXPECT_TRUE(Falcata::IsTegraFamily(older));
+  EXPECT_FALSE(Falcata::IsTegraFamily(arm_server));
+  EXPECT_FALSE(Falcata::IsTegraFamily(missing));
+  EXPECT_FALSE(Falcata::IsTegraFamily(partial));
+}
+
+TEST(PredictHostFamily, LoadedTrackerDeviceMapping) {
+  Falcata::CudaPredictorLoadedTracker tracker;
+  EXPECT_FALSE(tracker.IsLoaded(-1));
+  EXPECT_FALSE(tracker.IsLoaded(0));
+  EXPECT_FALSE(tracker.IsLoaded(1));
+
+  // Training on non-default device 1 marks device 1 only, not default device (-1) or 0.
+  tracker.MarkLoaded(1, /*active_device_id=*/0);
+  EXPECT_TRUE(tracker.IsLoaded(1));
+  EXPECT_FALSE(tracker.IsLoaded(0));
+  EXPECT_FALSE(tracker.IsLoaded(-1));
+
+  // Negative device ID is ignored by MarkLoadedIfTegra.
+  tracker.MarkLoadedIfTegra(-1);
+  EXPECT_FALSE(tracker.IsLoaded(-1));
+
+  // Training on device 0 warms both device 0 and default (-1).
+  tracker.MarkLoaded(0, /*active_device_id=*/0);
+  EXPECT_TRUE(tracker.IsLoaded(0));
+  EXPECT_TRUE(tracker.IsLoaded(-1));
+
+  // Separate tracker: default raw_device_id (-1) with active_device_id 2 warms both -1 and 2.
+  Falcata::CudaPredictorLoadedTracker tracker2;
+  tracker2.MarkLoaded(-1, /*active_device_id=*/2);
+  EXPECT_TRUE(tracker2.IsLoaded(-1));
+  EXPECT_TRUE(tracker2.IsLoaded(2));
+  EXPECT_FALSE(tracker2.IsLoaded(0));
+
+  // MarkLoadedIfTegra warms device 0 and default (-1) iff HostIsTegra() is true.
+  Falcata::CudaPredictorLoadedTracker tracker3;
+  tracker3.MarkLoadedIfTegra(0);
+  EXPECT_EQ(tracker3.IsLoaded(0), Falcata::HostIsTegra());
+  EXPECT_EQ(tracker3.IsLoaded(-1), Falcata::HostIsTegra());
+  tracker3.MarkLoadedIfTegra(1);
+  EXPECT_EQ(tracker3.IsLoaded(1), Falcata::HostIsTegra());
+}
+
+TEST(PredictHostFamily, DetectsPerSocProfileWithoutCUDA) {
+  using Falcata::HostPredictProfile;
+  auto detect = [](const std::string& fam, const std::string& soc, const std::string& mach) {
+    std::istringstream f(fam);
+    std::istringstream s(soc);
+    std::istringstream m(mach);
+    return Falcata::DetectHostPredictProfile(f, s, m);
+  };
+
+  // Jetson AGX Thor via soc_id alone (decimal, hex, surrounding whitespace)
+  EXPECT_EQ(detect("Tegra\n", "38\n", ""), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", " \t38 \r\n", ""), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", "0x26\n", ""), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", "0X26\n", ""), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", "38\n", "NVIDIA Jetson AGX Thor Developer Kit\n"), HostPredictProfile::kTegraThor);
+
+  // Machine fallback when soc_id is missing/empty (word-boundary case-insensitive)
+  EXPECT_EQ(detect("Tegra\n", "", "NVIDIA Jetson AGX Thor Developer Kit\n"), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", "", "nvidia,tegra264\n"), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", "", "jetson-agx-thor\n"), HostPredictProfile::kTegraThor);
+  EXPECT_EQ(detect("Tegra\n", "", "Tegra264\n"), HostPredictProfile::kTegraThor);
+
+  // False-positive protection on machine substrings and malformed/near-miss soc_id tokens
+  EXPECT_EQ(detect("Tegra\n", "", "Author\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "", "Thorough\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "", "Thornton\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "", "Tegra2640\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "380\n", ""), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "138\n", ""), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "38 garbage\n", ""), HostPredictProfile::kTegraOther);
+
+  // Authoritative soc_id precedence: known older Tegra soc_id overrides machine string.
+  EXPECT_EQ(detect("Tegra\n", "35\n", "NVIDIA Jetson AGX Thor\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "35\n", "NVIDIA Jetson AGX Orin Developer Kit\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "25\n", "NVIDIA Jetson AGX Xavier\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "24\n", "NVIDIA Jetson TX2\n"), HostPredictProfile::kTegraOther);
+  EXPECT_EQ(detect("Tegra\n", "", ""), HostPredictProfile::kTegraOther);
+
+  // Failed/unopened streams must behave identically to empty streams, and failed soc_id falls back to machine.
+  {
+    std::istringstream fam("Tegra\n");
+    std::istringstream bad_soc;
+    bad_soc.setstate(std::ios::failbit);
+    std::istringstream bad_mach;
+    bad_mach.setstate(std::ios::failbit);
+    EXPECT_EQ(Falcata::DetectHostPredictProfile(fam, bad_soc, bad_mach), HostPredictProfile::kTegraOther);
+
+    std::istringstream fam2("Tegra\n");
+    std::istringstream bad_soc2;
+    bad_soc2.setstate(std::ios::failbit);
+    std::istringstream good_mach("NVIDIA Jetson\nAGX Thor\n");
+    EXPECT_EQ(Falcata::DetectHostPredictProfile(fam2, bad_soc2, good_mach), HostPredictProfile::kTegraThor);
+  }
+
+  // Non-Tegra hosts must never match Tegra even if soc_id or machine happens to match.
+  EXPECT_EQ(detect("Grace\n", "38\n", "NVIDIA Jetson AGX Thor\n"), HostPredictProfile::kDefault);
+  EXPECT_EQ(detect("", "38\n", "Thor\n"), HostPredictProfile::kDefault);
+  EXPECT_EQ(detect("TegraX\n", "38\n", "Thor\n"), HostPredictProfile::kDefault);
+
+  // Cost params dispatch pins all 10 Thor constants and preserves Tegra/ForProfile parity.
+  const double expected_thor[10] = {8e-9, 0.5e-9, 0.2, 10e-6, 0.0003, 50e9, 1e10, 1.3,
+                                    static_cast<double>(256 << 20), 0.1};
+  double arr_def[10] = {}, arr_thor[10] = {}, arr_tegra[10] = {}, arr_other[10] = {};
+  Falcata::AutoCudaCostParams::ForProfile(HostPredictProfile::kDefault).ToArray(arr_def);
+  Falcata::AutoCudaCostParams::ForProfile(HostPredictProfile::kTegraThor).ToArray(arr_thor);
+  Falcata::AutoCudaCostParams::Tegra().ToArray(arr_tegra);
+  Falcata::AutoCudaCostParams::ForProfile(HostPredictProfile::kTegraOther).ToArray(arr_other);
+  EXPECT_DOUBLE_EQ(arr_def[2], 0.07);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_DOUBLE_EQ(arr_thor[i], expected_thor[i]) << "i=" << i;
+    EXPECT_DOUBLE_EQ(arr_tegra[i], expected_thor[i]) << "i=" << i;
+    EXPECT_DOUBLE_EQ(arr_other[i], expected_thor[i]) << "i=" << i;
+  }
+}
 
 BoosterHandle TrainSmallRegressionBooster(int32_t nrow, int32_t ncol, int n_rounds) {
   std::vector<float> X(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));

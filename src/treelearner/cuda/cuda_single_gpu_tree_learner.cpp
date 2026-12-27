@@ -36,6 +36,7 @@
 
 #include "cuda_single_gpu_tree_learner.hpp"
 #include "cuda_selective_r3.hpp"
+#include "../../boosting/predict_device_router.hpp"
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../linear_leaf_solver.h"
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
@@ -89,7 +90,7 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
     (void)cudaStreamDestroy(nccl_stream_);
   }
   if (readback_staging_ != nullptr) {
-    cudaFreeHost(readback_staging_);
+    FreePinnedHost(readback_staging_);
   }
   if (tree_record_done_event_ != nullptr) {
     cudaEventDestroy(tree_record_done_event_);
@@ -97,17 +98,17 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
   device_level_graphs_.clear();
   if (pinned_device_level_journal_ != nullptr) {
-    cudaFreeHost(pinned_device_level_journal_);
+    FreePinnedHost(pinned_device_level_journal_);
   }
   if (pinned_selective_prefix_split_infos_ != nullptr) {
-    cudaFreeHost(pinned_selective_prefix_split_infos_);
+    FreePinnedHost(pinned_selective_prefix_split_infos_);
   }
   if (pinned_device_level_flag_ != nullptr) {
-    cudaFreeHost(pinned_device_level_flag_);
+    FreePinnedHost(pinned_device_level_flag_);
   }
   ReleaseSelectiveR3LiveBuffers();
   if (r3_live_flag_pinned_ != nullptr) {
-    cudaFreeHost(r3_live_flag_pinned_);
+    FreePinnedHost(r3_live_flag_pinned_);
   }
   if (device_level_select_event_ != nullptr) {
     cudaEventDestroy(device_level_select_event_);
@@ -137,7 +138,7 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
       cudaFree(r3_device_blob_[path]);
     }
     if (r3_pinned_blob_[path] != nullptr) {
-      cudaFreeHost(r3_pinned_blob_[path]);
+      FreePinnedHost(r3_pinned_blob_[path]);
     }
   }
   if (r3_par_state_ != nullptr) {
@@ -156,10 +157,10 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
     cudaStreamDestroy(multiclass_exec_stream_);
   }
   if (pinned_multiclass_root_sums_ != nullptr) {
-    cudaFreeHost(pinned_multiclass_root_sums_);
+    FreePinnedHost(pinned_multiclass_root_sums_);
   }
   if (pinned_post_prune_leaf_val_ != nullptr) {
-    cudaFreeHost(pinned_post_prune_leaf_val_);
+    FreePinnedHost(pinned_post_prune_leaf_val_);
   }
 }
 
@@ -173,6 +174,15 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   if (!skip_global_plan) {
     FalcataPlan::ResolveFromConfig(*config_);
   }
+  wide_mode_requested_ = !multi_gpu_worker && !forest_slot_ &&
+                         CUDAWideTreeLearner::CanUse(train_data, config_, col_sampler_);
+  if (!wide_mode_requested_ && !forest_slot_ &&
+      (!config_->split_select_weights.empty() || !config_->always_split_variables.empty() ||
+       !config_->feature_groups.empty() || !config_->feature_group_weights.empty())) {
+    Log::Fatal("split_select_weights, always_split_variables, feature_groups and feature_group_weights on CUDA need a "
+               "single GPU, numerical features with at most 256 bins, and none of the special tree modes or L1-type "
+               "objectives; use device_type=cpu.");
+  }
   SerialTreeLearner::Init(train_data, is_constant_hessian);
   num_threads_ = OMP_NUM_THREADS();
   // use the first gpu by default (preserve rank-assigned device under NCCL or feature-parallel multi-GPU)
@@ -180,6 +190,15 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     gpu_device_id_ = config_->gpu_device_id >= 0 ? config_->gpu_device_id : 0;
   }
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  // On Tegra, the load time the prediction router counts is CUDA's start and the library's; training has paid both,
+  // and the first GPU prediction after it takes about 2 ms (measured on Thor; on a discrete GPU the router still
+  // counts it). Requests without a device run on device 0 unless the caller chose another.
+  CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(gpu_device_id_);
+  if (wide_mode_requested_) {
+    cuda_wide_tree_learner_.reset(new CUDAWideTreeLearner(config_, gpu_device_id_));
+    cuda_wide_tree_learner_->Init(train_data_, config_, col_sampler_, is_constant_hessian);
+    return;
+  }
   if (cuda_tree_stream_ == nullptr) {
     CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_tree_stream_));
   }
@@ -212,18 +231,17 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   fixedpoint_quant_ = (quant_mode == QuantMode::kFixedPoint);
   ResolveQuantBins(is_constant_hessian);
   construct_saturation_floor_ = 0;
-  if (config_->use_quantized_grad) {
-    // the batched quantized construct's saturation floor (FalcataPlan::batch_construct_saturation_floor): 160 was
-    // tuned on the RTX 5090's 170 SMs and scales with the device's SM count, clamped to [10, 5120] -- the seed rule
-    // of the runtime tuner removed 2026-10-15, now static. A 170-SM device keeps 160. The quantized small-leaf
-    // threshold keeps its compile-time 1024. Both are schedule-only: any value trains the same model. Set again at
-    // every tree (Train), as the tuner did: a Dataset constructed after this Init re-resolves the plan.
-    int sm_count = 0;
-    if (FalcataTryDeviceSMCount(gpu_device_id_ < 0 ? 0 : gpu_device_id_, kSMSiteSaturationFloor, &sm_count)) {
-      construct_saturation_floor_ = std::max(10, std::min(5120, static_cast<int>(160.0 * sm_count / 170.0 + 0.5)));
-      if (!skip_global_plan) {
-        FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
-      }
+  // The batched construct's saturation floor (FalcataPlan::batch_construct_saturation_floor): 160 was tuned on the
+  // RTX 5090's 170 SMs and scales with the device's SM count, clamped to [10, 5120] -- for both quantized and
+  // non-quantized batched construct. A 170-SM device keeps 160; a 20-SM Jetson Thor scales to 19 instead of 8x
+  // oversubscribing partial-histogram blocks. Order-invariant for quantized and deterministic histograms; default
+  // float-atomic histograms may differ in the last bits across grid shapes. Set again at every tree (Train), since
+  // a Dataset constructed after this Init re-resolves the plan.
+  int sm_count = 0;
+  if (FalcataTryDeviceSMCount(gpu_device_id_ < 0 ? 0 : gpu_device_id_, kSMSiteSaturationFloor, &sm_count)) {
+    construct_saturation_floor_ = std::max(10, std::min(5120, static_cast<int>(160.0 * sm_count / 170.0 + 0.5)));
+    if (!skip_global_plan) {
+      FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
     }
   }
   // cuda_precision=fp32 engages both fp32 switches (histogram storage + gain
@@ -611,6 +629,7 @@ void CUDASingleGPUTreeLearner::SyncHistFP32() {
 }
 
 void CUDASingleGPUTreeLearner::BeforeTrain() {
+  if (cuda_wide_tree_learner_ != nullptr) return;
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
   WholeMapOnlyFaultCheckpoint(this, WholeMapOnlyFaultPoint::BeforeRootReuse);
 #endif
@@ -654,8 +673,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
   WholeMapOnlyFaultCheckpoint(this, WholeMapOnlyFaultPoint::AfterRootInit);
 #endif
-  if (config_->linear_tree && config_->linear_split_gain &&
-      vec_num_targets_ <= 1 && nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
+  if (config_->linear_tree && config_->linear_split_gain && vec_num_targets_ <= 1) {
     // GBDT-PL uses full-precision FP64 normal equations directly from gradients_/hessians_,
     // so skip gradient discretization, leaf-wise histogram zeroing, and root-sum readbacks.
     cuda_data_partition_->SetQuantizedGradHess(nullptr);
@@ -1258,7 +1276,8 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
   // compact_column_buffer_, blocking on cudaDeviceSynchronize(), and striding
   // 8-bit rows under split_packed_read8.
   CUDAColumnData* col_data = ColumnView();
-  if (FalcataPlan::Get().orig_split_view && col_data->has_original_column_view()) {
+  if (row_data->subbyte_columns_only() ||
+      (FalcataPlan::Get().orig_split_view && col_data->has_original_column_view())) {
     col_data->RestoreOriginalColumnView();
     compact_packed_view_active_ = false;
     static_packed_view_active_ = false;
@@ -1723,6 +1742,10 @@ void CUDASingleGPUTreeLearner::EnsureClassicColumnView() {
 }
 
 void CUDASingleGPUTreeLearner::AddPredictionToScore(const Tree* tree, double* out_score) const {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    cuda_wide_tree_learner_->AddPredictionToScore(tree, out_score, boosting_on_cuda_);
+    return;
+  }
   if (config_->linear_tree && last_tree_is_linear_ && tree->is_linear()) {
     EnsureLeafMapMaterialized();
     // Linear tree: score += leaf_const + sum(coeff * raw_feat), NaN -> leaf_output.
@@ -1762,10 +1785,14 @@ void CUDASingleGPUTreeLearner::AddPredictionToScore(const Tree* tree, double* ou
 }
 
 void CUDASingleGPUTreeLearner::RestoreBagOrder() {
+  if (cuda_wide_tree_learner_ != nullptr) return;
   cuda_data_partition_->RestoreBagOrder();
 }
 
 const int* CUDASingleGPUTreeLearner::CUDATrainingLeafMap() const {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    return cuda_wide_tree_learner_->device_leaf_map();
+  }
   // Post-pruning merges leaves after partition; honest mode only partitions
   // structure rows in cuda_data_partition_ (estimation rows are routed
   // separately), so DART's training leaf cache must route all rows via the tree.
@@ -1843,13 +1870,7 @@ bool CUDASingleGPUTreeLearner::HybridGrowthUsable() const {
   return depth_limited || UseSelectiveGrowth();
 }
 
-void CUDASingleGPUTreeLearner::CheckMultiGPUFlowUsable(int /*num_splits_done*/) const {
-  if (fp_merge_state_ != nullptr && vec_num_targets_ > 1) {
-    Log::Fatal(
-        "feature-parallel multi-GPU (tree_learner=feature) does not support "
-        "vector_leaf mode yet. Use tree_learner=serial or num_gpu=1.");
-  }
-}
+void CUDASingleGPUTreeLearner::CheckMultiGPUFlowUsable(int /*num_splits_done*/) const {}
 
 bool CUDASingleGPUTreeLearner::UseSelectiveGrowth() const {
   // Insufficient fixed shared memory: the existing classic per-pair kernels are deterministic for every layout.
@@ -1919,7 +1940,8 @@ void CUDASingleGPUTreeLearner::RefreshSeqEvalRowDataCompatible() {
   if (row_data == nullptr || col_data == nullptr) {
     return;
   }
-  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->bit_type() != 8 ||
+  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->subbyte_columns_only() ||
+      row_data->bit_type() != 8 ||
       row_data->num_feature_partitions() != 1 || row_data->NumLargeBinPartition() != 0) {
     return;
   }
@@ -2048,7 +2070,7 @@ bool CUDASingleGPUTreeLearner::EnsureReadbackStaging(const size_t bytes) {
   }
   if (readback_staging_bytes_ < bytes) {
     if (readback_staging_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(readback_staging_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(readback_staging_));
     }
     // sized for the largest tree-end readback up front (the tree's pooled slab), so it is allocated once
     const size_t capacity = std::max(bytes, CUDATree::PooledDeviceBufferSize(config_->num_leaves));
@@ -2337,6 +2359,13 @@ void CUDASingleGPUTreeLearner::PrepareVectorSketchBeforeTrain(
     }
     LaunchSketchTargetEnergyKernel(vec_full_gradients_, bag_indices, root_num_data, num_data_, T,
                                    cuda_vec_target_energy_.RawData());
+#ifdef USE_NCCL
+    if (nccl_communicator_ != nullptr) {
+      NCCLAllReduce<double>(cuda_vec_target_energy_.RawDataReadOnly(),
+                            cuda_vec_target_energy_.RawData(),
+                            static_cast<size_t>(T), ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    }
+#endif
     std::vector<double> energies(static_cast<size_t>(T), 0.0);
     CopyFromCUDADeviceToHost<double>(energies.data(), cuda_vec_target_energy_.RawData(),
                                      static_cast<size_t>(T), __FILE__, __LINE__);
@@ -2434,6 +2463,40 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
   CHECK_NOTNULL(vec_full_gradients_);
   CHECK_NOTNULL(vec_full_hessians_);
   cuda_data_partition_->EnsureLevelPartitioned();
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    const int n_leaves = tree->num_leaves();
+    const size_t gh_elems = static_cast<size_t>(n_leaves) * static_cast<size_t>(vec_full_targets_) * 2;
+    if (cuda_vec_refit_gh_.Size() < gh_elems) {
+      cuda_vec_refit_gh_.ResizeDiscard(gh_elems);
+    }
+    if (cuda_vec_refit_global_cnt_.Size() < static_cast<size_t>(n_leaves)) {
+      cuda_vec_refit_global_cnt_.ResizeDiscard(static_cast<size_t>(n_leaves));
+    }
+    CopyFromHostToCUDADevice<data_size_t>(
+        cuda_vec_refit_global_cnt_.RawData(), global_num_data_in_leaf_.data(),
+        static_cast<size_t>(n_leaves), __FILE__, __LINE__);
+    LaunchVectorRefitFullLeafSumsKernel(
+        vec_full_gradients_, vec_full_hessians_,
+        cuda_data_partition_->cuda_data_indices(),
+        cuda_data_partition_->cuda_leaf_data_start(),
+        cuda_data_partition_->cuda_leaf_num_data(),
+        num_data_, n_leaves, vec_full_targets_,
+        cuda_vec_refit_gh_.RawData());
+    NCCLAllReduce<double>(cuda_vec_refit_gh_.RawDataReadOnly(), cuda_vec_refit_gh_.RawData(),
+                          gh_elems, ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    LaunchVectorRefitApplyLeafValuesKernel(
+        cuda_vec_refit_gh_.RawDataReadOnly(),
+        cuda_vec_refit_global_cnt_.RawDataReadOnly(),
+        n_leaves, vec_full_targets_,
+        config_->lambda_l1, config_->lambda_l2, config_->max_delta_step,
+        config_->min_sum_hessian_in_leaf,
+        tree->cuda_leaf_values_vec_ref(),
+        tree->cuda_leaf_value_ref());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    return;
+  }
+#endif
   LaunchVectorRefitFullLeafValuesKernel(
       vec_full_gradients_,
       vec_full_hessians_,
@@ -2488,8 +2551,10 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "interaction constraints or feature_fraction_bynode.");
   }
-  if (nccl_communicator_ != nullptr || fp_merge_state_ != nullptr) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training is single-GPU only.");
+  if (!config_->forcedsplits_filename.empty() ||
+      (forced_split_json_ != nullptr && !forced_split_json_->is_null())) {
+    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
+               "forcedsplits_filename yet.");
   }
   if (cuda_histogram_constructor_->hist_fp32()) {
     Log::Fatal("tree_mode=vector_leaf multi-target training requires "
@@ -2565,6 +2630,11 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
     const int smaller_leaf_index, const int larger_leaf_index) {
   const int num_targets = vec_num_targets_;
   CUDALeafSplitsStruct* planes = vec_plane_structs_.RawData();
+  const data_size_t global_num_data_in_smaller_leaf = nccl_communicator_ != nullptr ?
+    global_num_data_in_leaf_[smaller_leaf_index] : leaf_num_data_[smaller_leaf_index];
+  const data_size_t global_num_data_in_larger_leaf = nccl_communicator_ != nullptr ?
+    (larger_leaf_index < 0 ? 0 : global_num_data_in_leaf_[larger_leaf_index]) :
+    (larger_leaf_index < 0 ? 0 : leaf_num_data_[larger_leaf_index]);
   const data_size_t num_data_in_smaller_leaf = leaf_num_data_[smaller_leaf_index];
   const data_size_t num_data_in_larger_leaf =
     larger_leaf_index < 0 ? 0 : leaf_num_data_[larger_leaf_index];
@@ -2576,16 +2646,21 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
   if (config_->use_quantized_grad) {
     quant.grad_scales = cuda_gradient_discretizer_->grad_scale_ptr(0);
     quant.hess_scale = cuda_gradient_discretizer_->hess_scale_ptr();
-    // bit widths are a function of the leaf's row count, which every plane
-    // shares, so one lookup covers all T planes (single-GPU: vector mode is
-    // fenced to one rank, so the local counts are the global ones)
     if (larger_leaf_index >= 0) {
       const int parent_leaf_index = std::min(smaller_leaf_index, larger_leaf_index);
-      parent_num_bits = cuda_gradient_discretizer_->GetHistBitsInNode<false>(parent_leaf_index);
-      smaller_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(smaller_leaf_index);
-      larger_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(larger_leaf_index);
+      if (nccl_communicator_ != nullptr) {
+        parent_num_bits = cuda_gradient_discretizer_->GetHistBitsInNode<true>(parent_leaf_index);
+        smaller_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<true>(smaller_leaf_index);
+        larger_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<true>(larger_leaf_index);
+      } else {
+        parent_num_bits = cuda_gradient_discretizer_->GetHistBitsInNode<false>(parent_leaf_index);
+        smaller_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(smaller_leaf_index);
+        larger_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(larger_leaf_index);
+      }
     } else {
-      parent_num_bits = cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(0);
+      parent_num_bits = nccl_communicator_ != nullptr ?
+        cuda_gradient_discretizer_->GetHistBitsInLeaf<true>(0) :
+        cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(0);
       smaller_num_bits = parent_num_bits;
       larger_num_bits = parent_num_bits;
     }
@@ -2593,43 +2668,93 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
     quant.larger_num_bits = larger_num_bits;
   }
   global_timer.Start("CUDASingleGPUTreeLearner::ConstructHistogramForLeaf");
-  const bool use_pipelines = num_targets > 1 && cuda_histogram_constructor_->CanPipelineVectorConstruct();
+  const bool use_pipelines = num_targets > 1 && nccl_communicator_ == nullptr &&
+                             cuda_histogram_constructor_->CanPipelineVectorConstruct();
   if (use_pipelines) {
     cuda_histogram_constructor_->FanOutPipelinesFromPrimary();
   }
-  for (int t = 0; t < num_targets; ++t) {
-    if (use_pipelines) {
-      cuda_histogram_constructor_->SetActivePipeline(t % CUDAHistogramConstructor::kNumHistPipelines);
+  if (nccl_communicator_ != nullptr) {
+    // Under NCCL: construct all T planes' smaller histograms first, all-reduce them across
+    // ranks, and then run SubtractHistogramForLeaf (which also fixes MFB against global totals).
+    for (int t = 0; t < num_targets; ++t) {
+      if (config_->use_quantized_grad) {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          reinterpret_cast<const score_t*>(
+            cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
+          nullptr, /*grad_only=*/t > 0);
+      } else {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          gradients_ + static_cast<size_t>(t) * num_data_,
+          VectorPlaneHessianPtr(t),
+          /*grad_only=*/t > 0);
+      }
+      cuda_histogram_constructor_->ConstructHistogramForLeaf(
+        planes + t,
+        planes + num_targets + t,
+        global_num_data_in_smaller_leaf,
+        global_num_data_in_larger_leaf,
+        num_data_in_smaller_leaf,
+        num_data_in_larger_leaf,
+        sum_hessians_in_smaller_leaf,
+        sum_hessians_in_larger_leaf,
+        smaller_num_bits);
     }
-    // planes 1..T-1 accumulate gradients only: the hessian is target-independent
-    // and the finder reads it from plane 0, so their hessian cells are unused.
-    // (Quantized planes pack gradient and hessian into one word per row, so
-    // there the flag is inert -- plane t already carries plane 0's hessians.)
-    if (config_->use_quantized_grad) {
-      cuda_histogram_constructor_->SelectGradientPlane(
-        reinterpret_cast<const score_t*>(
-          cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
-        nullptr, /*grad_only=*/t > 0);
-    } else {
-      cuda_histogram_constructor_->SelectGradientPlane(
-        gradients_ + static_cast<size_t>(t) * num_data_,
-        VectorPlaneHessianPtr(t),
-        /*grad_only=*/t > 0);
+    const bool construct_ran =
+        !((global_num_data_in_smaller_leaf <= config_->min_data_in_leaf ||
+           sum_hessians_in_smaller_leaf <= config_->min_sum_hessian_in_leaf) &&
+          (global_num_data_in_larger_leaf <= config_->min_data_in_leaf ||
+           sum_hessians_in_larger_leaf <= config_->min_sum_hessian_in_leaf));
+    if (construct_ran) {
+      NCCLReduceVectorPairHistograms(smaller_leaf_index, num_targets, smaller_num_bits);
     }
-    cuda_histogram_constructor_->ConstructHistogramForLeaf(
-      planes + t,
-      planes + num_targets + t,
-      num_data_in_smaller_leaf,
-      num_data_in_larger_leaf,
-      num_data_in_smaller_leaf,
-      num_data_in_larger_leaf,
-      sum_hessians_in_smaller_leaf,
-      sum_hessians_in_larger_leaf,
-      smaller_num_bits);
-    cuda_histogram_constructor_->SubtractHistogramForLeaf(
-      planes + t,
-      planes + num_targets + t,
-      config_->use_quantized_grad, parent_num_bits, smaller_num_bits, larger_num_bits);
+    for (int t = 0; t < num_targets; ++t) {
+      if (config_->use_quantized_grad) {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          reinterpret_cast<const score_t*>(
+            cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
+          nullptr, /*grad_only=*/t > 0);
+      } else {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          gradients_ + static_cast<size_t>(t) * num_data_,
+          VectorPlaneHessianPtr(t),
+          /*grad_only=*/t > 0);
+      }
+      cuda_histogram_constructor_->SubtractHistogramForLeaf(
+        planes + t,
+        planes + num_targets + t,
+        config_->use_quantized_grad, parent_num_bits, smaller_num_bits, larger_num_bits);
+    }
+  } else {
+    for (int t = 0; t < num_targets; ++t) {
+      if (use_pipelines) {
+        cuda_histogram_constructor_->SetActivePipeline(t % CUDAHistogramConstructor::kNumHistPipelines);
+      }
+      if (config_->use_quantized_grad) {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          reinterpret_cast<const score_t*>(
+            cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
+          nullptr, /*grad_only=*/t > 0);
+      } else {
+        cuda_histogram_constructor_->SelectGradientPlane(
+          gradients_ + static_cast<size_t>(t) * num_data_,
+          VectorPlaneHessianPtr(t),
+          /*grad_only=*/t > 0);
+      }
+      cuda_histogram_constructor_->ConstructHistogramForLeaf(
+        planes + t,
+        planes + num_targets + t,
+        num_data_in_smaller_leaf,
+        num_data_in_larger_leaf,
+        num_data_in_smaller_leaf,
+        num_data_in_larger_leaf,
+        sum_hessians_in_smaller_leaf,
+        sum_hessians_in_larger_leaf,
+        smaller_num_bits);
+      cuda_histogram_constructor_->SubtractHistogramForLeaf(
+        planes + t,
+        planes + num_targets + t,
+        config_->use_quantized_grad, parent_num_bits, smaller_num_bits, larger_num_bits);
+    }
   }
   if (use_pipelines) {
     cuda_histogram_constructor_->JoinPipelinesToPrimary(num_targets);
@@ -2648,7 +2773,7 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
     planes,
     planes + num_targets,
     smaller_leaf_index, larger_leaf_index,
-    num_data_in_smaller_leaf, num_data_in_larger_leaf,
+    global_num_data_in_smaller_leaf, global_num_data_in_larger_leaf,
     sum_hessians_in_smaller_leaf, sum_hessians_in_larger_leaf,
     GrowthMaxDepth() <= 0 || tree->leaf_depth(smaller_leaf_index) < GrowthMaxDepth(),
     larger_leaf_index < 0 || GrowthMaxDepth() <= 0 ||
@@ -2697,10 +2822,7 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
     const bool any_bit_change_copy,
     CUDALeafSplitsStruct* plane_slab) {
   const int num_targets = vec_num_targets_;
-  if (config_->use_quantized_grad) {
-    // Quantized vector-leaf: build all T * num_pairs plane descriptors in one async H2D copy
-    // and run ConstructHistogramsForLevel per target plane (unlocks batched construct with
-    // row_batch/wide_partitions/pair_block_map/bin_used and single-launch batched subtract).
+  auto upload_plane_descs = [&]() {
     const size_t total_descs = static_cast<size_t>(num_targets) * static_cast<size_t>(num_pairs);
     host_vec_plane_pair_descs_.resize(total_descs);
     for (int t = 0; t < num_targets; ++t) {
@@ -2719,26 +2841,93 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
     CopyFromHostToCUDADeviceAsync<CUDAHybridPairDescriptor>(
       cuda_vec_plane_pair_descs_.RawData(), host_vec_plane_pair_descs_.data(),
       total_descs, cuda_histogram_constructor_->hist_stream(), __FILE__, __LINE__);
+  };
+  if (config_->use_quantized_grad) {
+    upload_plane_descs();
     for (int t = 0; t < num_targets; ++t) {
       const size_t offset = static_cast<size_t>(t) * static_cast<size_t>(num_pairs);
+      const CUDAHybridPairDescriptor* dev_descs = cuda_vec_plane_pair_descs_.RawDataReadOnly() + offset;
       cuda_histogram_constructor_->SelectGradientPlane(
         reinterpret_cast<const score_t*>(
           cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
         nullptr, /*grad_only=*/t > 0);
       cuda_histogram_constructor_->SetLevelHostPairDescs(
-        host_vec_plane_pair_descs_.data() + offset, num_pairs);
+        nccl_communicator_ == nullptr ? (host_vec_plane_pair_descs_.data() + offset) : nullptr, num_pairs);
       cuda_histogram_constructor_->ConstructHistogramsForLevel(
-        cuda_vec_plane_pair_descs_.RawDataReadOnly() + offset,
+        dev_descs,
         num_pairs,
         max_num_data_in_smaller_leaf,
-        any_bit_change_copy);
+        any_bit_change_copy,
+        /*level_smaller_num_data=*/nullptr,
+        /*defer_subtract=*/nccl_communicator_ != nullptr);
       cuda_histogram_constructor_->SetLevelHostPairDescs(nullptr, 0);
+      if (nccl_communicator_ != nullptr) {
+        NCCLReduceLevelHistograms(num_pairs, dev_descs, /*wait_construct_event=*/true);
+        cuda_histogram_constructor_->SubtractHistogramsForLevel(
+          dev_descs, num_pairs, any_bit_change_copy);
+      }
+    }
+  } else if (nccl_communicator_ != nullptr) {
+    upload_plane_descs();
+    int launched = 0;
+    for (int i = 0; i < num_pairs; ++i) {
+      const CUDAHybridPairDescriptor& desc = host_hybrid_pair_descs_[i];
+      if (desc.construct_valid == 0) {
+        continue;
+      }
+      const data_size_t local_smaller = leaf_num_data_[desc.smaller_leaf_index];
+      const data_size_t local_larger = desc.larger_leaf_index < 0 ? 0 : leaf_num_data_[desc.larger_leaf_index];
+      const double sum_hessians_in_smaller_leaf = leaf_sum_hessians_[desc.smaller_leaf_index];
+      const double sum_hessians_in_larger_leaf = desc.larger_leaf_index < 0 ?
+        0.0 : leaf_sum_hessians_[desc.larger_leaf_index];
+      CUDALeafSplitsStruct* smaller_planes = plane_slab + static_cast<size_t>(2 * i) * num_targets;
+      CUDALeafSplitsStruct* larger_planes = plane_slab + (static_cast<size_t>(2 * i) + 1) * num_targets;
+      for (int t = 0; t < num_targets; ++t) {
+        ++launched;
+        cuda_histogram_constructor_->SelectGradientPlane(
+          gradients_ + static_cast<size_t>(t) * num_data_,
+          VectorPlaneHessianPtr(t),
+          /*grad_only=*/t > 0);
+        cuda_histogram_constructor_->ConstructHistogramForLeaf(
+          smaller_planes + t, larger_planes + t,
+          desc.num_data_in_smaller_leaf, desc.num_data_in_larger_leaf,
+          local_smaller, local_larger,
+          sum_hessians_in_smaller_leaf, sum_hessians_in_larger_leaf,
+          desc.smaller_num_bits);
+      }
+    }
+    if (launched > 0) {
+      CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, cuda_histogram_constructor_->hist_stream()));
+      CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+      for (int t = 0; t < num_targets; ++t) {
+        const size_t offset = static_cast<size_t>(t) * static_cast<size_t>(num_pairs);
+        NCCLReduceLevelHistograms(num_pairs, cuda_vec_plane_pair_descs_.RawDataReadOnly() + offset,
+                                  /*wait_construct_event=*/false);
+      }
+      for (int i = 0; i < num_pairs; ++i) {
+        const CUDAHybridPairDescriptor& desc = host_hybrid_pair_descs_[i];
+        if (desc.construct_valid == 0) {
+          continue;
+        }
+        CUDALeafSplitsStruct* smaller_planes = plane_slab + static_cast<size_t>(2 * i) * num_targets;
+        CUDALeafSplitsStruct* larger_planes = plane_slab + (static_cast<size_t>(2 * i) + 1) * num_targets;
+        for (int t = 0; t < num_targets; ++t) {
+          cuda_histogram_constructor_->SelectGradientPlane(
+            gradients_ + static_cast<size_t>(t) * num_data_,
+            VectorPlaneHessianPtr(t),
+            /*grad_only=*/t > 0);
+          cuda_histogram_constructor_->SubtractHistogramForLeaf(
+            smaller_planes + t, larger_planes + t, /*use_quantized_grad=*/false,
+            desc.parent_num_bits, desc.smaller_num_bits, desc.larger_num_bits);
+        }
+      }
+    } else {
+      cuda_histogram_constructor_->JoinPipelinesToPrimary(0);
     }
   } else {
-    // Non-quantized vector-leaf: keep all T planes of each pair back-to-back on the primary stream
-    // so deterministic dense constructs reuse the single L2-resident det_slots slab (4 concurrent
-    // streams would thrash L2) while planes t > 0 use compact half-stride grad-only slots and
-    // grad-only histogram subtraction.
+    // Non-quantized single-GPU / feature-parallel vector-leaf: keep all T planes of each pair
+    // back-to-back on the primary stream so deterministic dense constructs reuse the single
+    // L2-resident det_slots slab.
     int launched = 0;
     for (int i = 0; i < num_pairs; ++i) {
       const CUDAHybridPairDescriptor& desc = host_hybrid_pair_descs_[i];
@@ -2755,8 +2944,6 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
         plane_slab + (static_cast<size_t>(2 * i) + 1) * num_targets;
       for (int t = 0; t < num_targets; ++t) {
         ++launched;
-        // planes 1..T-1 accumulate gradients only: the hessian is target-independent
-        // and the finder reads it from plane 0, so their hessian cells are unused.
         cuda_histogram_constructor_->SelectGradientPlane(
           gradients_ + static_cast<size_t>(t) * num_data_,
           VectorPlaneHessianPtr(t),
@@ -2773,7 +2960,6 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
       }
     }
     if (launched == 0) {
-      // Ensure subtract_done_events_[0] is recorded after any descriptor/fan-out work on hist_stream().
       cuda_histogram_constructor_->JoinPipelinesToPrimary(0);
     }
   }
@@ -2789,7 +2975,8 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
     cuda_histogram_constructor_->SelectGradientPlane(gradients_, hessians_);
   }
   cuda_best_split_finder_->FindBestSplitsForLevelVector(
-    cuda_hybrid_pair_descs_.RawDataReadOnly(), num_pairs, plane_slab, quant);
+    cuda_hybrid_pair_descs_.RawDataReadOnly(), num_pairs, plane_slab, quant,
+    /*gate_on_desc_counts=*/nccl_communicator_ != nullptr);
 }
 
 void CUDASingleGPUTreeLearner::WaitForInFlightApply() {
@@ -3721,6 +3908,10 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergeLevel(const int num_leaves) {
   global_timer.Start("CUDASingleGPUTreeLearner::FeatureParallelMergeLevel");
   FeatureParallelMergeState* st = fp_merge_state_;
   const size_t n_leaves = static_cast<size_t>(num_leaves);
+  const bool has_vec = (vec_num_targets_ > 1);
+  const size_t vec_stride = has_vec
+      ? static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_)
+      : 0;
   if (has_categorical_feature_) {
     fp_cat_inner_local_.resize(n_leaves);
     fp_cat_real_local_.resize(n_leaves);
@@ -3737,15 +3928,22 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergeLevel(const int num_leaves) {
       }
     }
   }
+  if (has_vec) {
+    cuda_best_split_finder_->CopyLeafVecPayloadsToHost(num_leaves, &fp_vec_payload_local_);
+  }
   st->Publish(fp_rank_, &host_leaf_best_splits_,
               has_categorical_feature_ ? &fp_cat_inner_local_ : nullptr,
-              has_categorical_feature_ ? &fp_cat_real_local_ : nullptr);
+              has_categorical_feature_ ? &fp_cat_real_local_ : nullptr,
+              has_vec ? &fp_vec_payload_local_ : nullptr);
   st->Arrive(/*phase=*/1, num_leaves, 0);  // every rank's host buffer is published and final
   // deterministic winner per leaf, computed identically on every rank using canonical real-feature order
   fp_merge_tmp_.resize(n_leaves);
   if (has_categorical_feature_) {
     fp_cat_inner_tmp_.resize(n_leaves);
     fp_cat_real_tmp_.resize(n_leaves);
+  }
+  if (has_vec) {
+    fp_vec_payload_tmp_.assign(n_leaves * vec_stride, 0.0);
   }
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     int best_r = 0;
@@ -3771,6 +3969,14 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergeLevel(const int num_leaves) {
         fp_cat_real_tmp_[static_cast<size_t>(leaf)].clear();
       }
     }
+    if (has_vec && best->is_valid && st->rank_vec_payload(best_r) != nullptr) {
+      const auto& src_vec = *st->rank_vec_payload(best_r);
+      const size_t off = static_cast<size_t>(leaf) * vec_stride;
+      if (off + vec_stride <= src_vec.size()) {
+        std::copy(src_vec.begin() + off, src_vec.begin() + off + vec_stride,
+                  fp_vec_payload_tmp_.begin() + off);
+      }
+    }
   }
   st->Arrive(/*phase=*/2, num_leaves, 0);  // all ranks done READING each other's buffers
   for (size_t l = 0; l < n_leaves; ++l) {
@@ -3780,7 +3986,8 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergeLevel(const int num_leaves) {
   cuda_best_split_finder_->UploadLeafBestSplits(
       fp_merge_tmp_.data(), num_leaves,
       has_categorical_feature_ ? &fp_cat_inner_tmp_ : nullptr,
-      has_categorical_feature_ ? &fp_cat_real_tmp_ : nullptr);
+      has_categorical_feature_ ? &fp_cat_real_tmp_ : nullptr,
+      has_vec ? &fp_vec_payload_tmp_ : nullptr);
   global_timer.Stop("CUDASingleGPUTreeLearner::FeatureParallelMergeLevel");
 }
 
@@ -3794,6 +4001,10 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergePair(const int smaller_leaf, 
     return;
   }
   const size_t need = static_cast<size_t>(max_leaf + 1);
+  const bool has_vec = (vec_num_targets_ > 1);
+  const size_t vec_stride = has_vec
+      ? static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_)
+      : 0;
   if (host_leaf_best_splits_.size() < need) {
     host_leaf_best_splits_.resize(need);
   }
@@ -3801,6 +4012,10 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergePair(const int smaller_leaf, 
     if (fp_cat_inner_local_.size() < need) fp_cat_inner_local_.resize(need);
     if (fp_cat_real_local_.size() < need) fp_cat_real_local_.resize(need);
   }
+  if (has_vec && fp_vec_payload_local_.size() < need * vec_stride) {
+    fp_vec_payload_local_.resize(need * vec_stride, 0.0);
+  }
+  std::vector<double> tmp_leaf_vec;
   for (int idx = 0; idx < 2; ++idx) {
     const int leaf = leaves[idx];
     if (leaf < 0) continue;
@@ -3817,14 +4032,22 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergePair(const int smaller_leaf, 
         fp_cat_real_local_[static_cast<size_t>(leaf)].clear();
       }
     }
+    if (has_vec && host_leaf_best_splits_[static_cast<size_t>(leaf)].is_valid &&
+        host_leaf_best_splits_[static_cast<size_t>(leaf)].num_vec_targets == vec_num_targets_) {
+      cuda_best_split_finder_->CopyLeafVecPayloadToHost(leaf, &tmp_leaf_vec);
+      std::copy(tmp_leaf_vec.begin(), tmp_leaf_vec.end(),
+                fp_vec_payload_local_.begin() + static_cast<size_t>(leaf) * vec_stride);
+    }
   }
   st->Publish(fp_rank_, &host_leaf_best_splits_,
               has_categorical_feature_ ? &fp_cat_inner_local_ : nullptr,
-              has_categorical_feature_ ? &fp_cat_real_local_ : nullptr);
+              has_categorical_feature_ ? &fp_cat_real_local_ : nullptr,
+              has_vec ? &fp_vec_payload_local_ : nullptr);
   st->Arrive(/*phase=*/3, smaller_leaf, larger_leaf);
   CUDASplitInfo winners[2];
   std::vector<uint32_t> win_cat_inner[2];
   std::vector<int> win_cat_real[2];
+  std::vector<double> win_vec[2];
   for (int idx = 0; idx < 2; ++idx) {
     const int leaf = leaves[idx];
     if (leaf < 0) continue;
@@ -3844,6 +4067,13 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergePair(const int smaller_leaf, 
       win_cat_inner[idx] = (*st->rank_cat_inner(best_r))[static_cast<size_t>(leaf)];
       win_cat_real[idx] = (*st->rank_cat_real(best_r))[static_cast<size_t>(leaf)];
     }
+    if (has_vec && best->is_valid && st->rank_vec_payload(best_r) != nullptr) {
+      const auto& src_vec = *st->rank_vec_payload(best_r);
+      const size_t off = static_cast<size_t>(leaf) * vec_stride;
+      if (off + vec_stride <= src_vec.size()) {
+        win_vec[idx].assign(src_vec.begin() + off, src_vec.begin() + off + vec_stride);
+      }
+    }
   }
   st->Arrive(/*phase=*/4, smaller_leaf, larger_leaf);
   for (int idx = 0; idx < 2; ++idx) {
@@ -3854,7 +4084,8 @@ void CUDASingleGPUTreeLearner::FeatureParallelMergePair(const int smaller_leaf, 
     cuda_best_split_finder_->UploadLeafBestSplit(
         leaf, winners[idx],
         has_categorical_feature_ ? &win_cat_inner[idx] : nullptr,
-        has_categorical_feature_ ? &win_cat_real[idx] : nullptr);
+        has_categorical_feature_ ? &win_cat_real[idx] : nullptr,
+        has_vec ? &win_vec[idx] : nullptr);
   }
   global_timer.Stop("CUDASingleGPUTreeLearner::FeatureParallelMergePair");
 }
@@ -4974,11 +5205,11 @@ bool CUDASingleGPUTreeLearner::SetupDeviceLevels(const int num_levels, const boo
   cuda_device_level_journal_.ResizeDiscard(device_level_journal_size_);
   SetCUDAMemory<int>(cuda_device_level_journal_.RawData(), 0, device_level_journal_size_, __FILE__, __LINE__);
   if (pinned_device_level_journal_ != nullptr) {
-    cudaFreeHost(pinned_device_level_journal_);
+    FreePinnedHost(pinned_device_level_journal_);
     pinned_device_level_journal_ = nullptr;
   }
-  if (cudaHostAlloc(reinterpret_cast<void**>(&pinned_device_level_journal_),
-                    device_level_journal_size_ * sizeof(int), cudaHostAllocDefault) != cudaSuccess) {
+  if (AllocatePinnedHost(reinterpret_cast<void**>(&pinned_device_level_journal_),
+                    device_level_journal_size_ * sizeof(int)) != cudaSuccess) {
     return false;
   }
   if (device_level_select_event_ == nullptr) {
@@ -6741,10 +6972,10 @@ void CUDASingleGPUTreeLearner::SelectiveR3ShadowLaunch(const std::vector<int>& c
     r3_record_capacity_ = std::max(4 * num_leaves, 2 * (num_records + num_leaves));
     for (int path = 0; path < 2; ++path) {
       CUDASUCCESS_OR_FATAL(cudaFree(r3_device_blob_[path]));
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(r3_pinned_blob_[path]));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(r3_pinned_blob_[path]));
       SelectiveR3BlobConfig(nullptr, num_leaves, r3_record_capacity_, &bytes, path == 1);
       CUDASUCCESS_OR_FATAL(cudaMalloc(&r3_device_blob_[path], bytes));
-      CUDASUCCESS_OR_FATAL(cudaHostAlloc(&r3_pinned_blob_[path], bytes, cudaHostAllocDefault));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&r3_pinned_blob_[path], bytes));
     }
   }
   const size_t order_bytes = 6 * (static_cast<size_t>(num_leaves) + 2) * sizeof(int);
@@ -7200,11 +7431,11 @@ bool CUDASingleGPUTreeLearner::TrainSelectiveDevicePrefix(CUDATree* tree, std::v
   }
   if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
     if (pinned_selective_prefix_split_infos_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_selective_prefix_split_infos_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_selective_prefix_split_infos_));
       pinned_selective_prefix_split_infos_ = nullptr;
     }
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&pinned_selective_prefix_split_infos_,
-                                       static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&pinned_selective_prefix_split_infos_,
+                                       static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo)));
     pinned_selective_prefix_split_infos_count_ = static_cast<size_t>(max_splits);
   }
   if (!SetupSelectiveFlag()) {
@@ -7359,7 +7590,7 @@ void CUDASingleGPUTreeLearner::ReleaseSelectiveR3LiveBuffers() {
     r3_live_final_device_ = nullptr;
   }
   if (r3_live_final_pinned_ != nullptr) {
-    cudaFreeHost(r3_live_final_pinned_);
+    FreePinnedHost(r3_live_final_pinned_);
     r3_live_final_pinned_ = nullptr;
   }
   r3_live_rec_info_.Clear();
@@ -7419,12 +7650,12 @@ bool CUDASingleGPUTreeLearner::EnsureSelectiveR3LiveBuffers(const int num_leaves
       r3_live_final_device_ = nullptr;
     }
     if (r3_live_final_pinned_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(r3_live_final_pinned_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(r3_live_final_pinned_));
       r3_live_final_pinned_ = nullptr;
     }
     SelectiveR3FinalPackConfig(nullptr, num_leaves, &r3_live_final_bytes_);
     if (cudaMalloc(&r3_live_final_device_, r3_live_final_bytes_) != cudaSuccess ||
-        cudaHostAlloc(&r3_live_final_pinned_, r3_live_final_bytes_, cudaHostAllocDefault) != cudaSuccess) {
+        AllocatePinnedHost(&r3_live_final_pinned_, r3_live_final_bytes_) != cudaSuccess) {
       return oom();
     }
     r3_live_num_leaves_ = num_leaves;
@@ -7992,6 +8223,10 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     // the CPU learner
     return new Tree(2, false, false);
   }
+  if (cuda_wide_tree_learner_ != nullptr) {
+    col_sampler_.ResetByTree();
+    return cuda_wide_tree_learner_->Train(gradients, hessians, &col_sampler_, boosting_on_cuda_);
+  }
   // a forest slot sharing the booster learner's views follows a regime it chose anew since (a parameter reset)
   cuda_histogram_constructor_->FollowSourceViews();
   MaybeInitColMajorFill();
@@ -8085,19 +8320,21 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   // up a stump (any split overwrites leaf 0's output on device). When full
   // vector-leaf refit is enabled, RefitFullVectorLeavesCUDA writes all T leaf
   // outputs (including leaf 0 of a stump) directly on device after growth.
+  const data_size_t root_count =
+      nccl_communicator_ != nullptr ? global_num_data_in_leaf_[0] : static_cast<data_size_t>(num_data_);
   if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
     for (int t = 0; t < vec_num_targets_; ++t) {
       tree->SetLeafOutput(0, t, CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
         vec_root_sum_gradients_[t], vec_root_sum_hessians_[t],
         config_->lambda_l1, config_->lambda_l2, config_->path_smooth, config_->max_delta_step,
-        static_cast<data_size_t>(num_data_), 0.0));
+        root_count, 0.0));
     }
     tree->SyncLeafOutputFromHostToCUDA();
   } else if (vec_num_targets_ <= 1 && !root_sums_deferred_) {
     tree->SetLeafOutput(0, CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
       leaf_sum_gradients_[smaller_leaf_index_], leaf_sum_hessians_[smaller_leaf_index_],
       config_->lambda_l1, config_->lambda_l2,  config_->path_smooth, config_->max_delta_step,
-      static_cast<data_size_t>(num_data_), 0.0));
+      root_count, 0.0));
     tree->SyncLeafOutputFromHostToCUDA();
   }
   if (config_->tree_growth == std::string("oblivious")) {
@@ -8177,7 +8414,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         cuda_data_partition_->cuda_leaf_data_start_mut(),
         cuda_data_partition_->cuda_leaf_data_end_mut(),
         cuda_data_partition_->cuda_leaf_num_data_mut(),
-        &ob_leaf_starts, &ob_leaf_counts, exec_stream);
+        &ob_leaf_starts, &ob_leaf_counts, exec_stream,
+        fp_merge_state_, fp_rank_,
+#ifdef USE_NCCL
+        fp_num_ranks_, nccl_communicator_);
+#else
+        fp_num_ranks_);
+#endif
     if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(ob_leaf_starts.size())) {
       leaf_data_start_.resize(ob_leaf_starts.size(), 0);
       leaf_num_data_.resize(ob_leaf_counts.size(), 0);
@@ -8269,7 +8512,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         cuda_data_partition_->cuda_leaf_data_start_mut(),
         cuda_data_partition_->cuda_leaf_data_end_mut(),
         cuda_data_partition_->cuda_leaf_num_data_mut(),
-        &pl_leaf_starts, &pl_leaf_counts, exec_stream);
+        &pl_leaf_starts, &pl_leaf_counts, exec_stream,
+        fp_merge_state_, fp_rank_,
+#ifdef USE_NCCL
+        fp_num_ranks_, nccl_communicator_);
+#else
+        fp_num_ranks_);
+#endif
     if (static_cast<int>(leaf_data_start_.size()) < static_cast<int>(pl_leaf_starts.size())) {
       leaf_data_start_.resize(pl_leaf_starts.size(), 0);
       leaf_num_data_.resize(pl_leaf_counts.size(), 0);
@@ -8372,6 +8621,9 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       }
       if (vec_num_targets_ > 1) {
         EnqueuePairBestSplitSearchVector(tree.get(), smaller_leaf_index_, larger_leaf_index_);
+        if (fp_merge_state_ != nullptr) {
+          FeatureParallelMergePair(smaller_leaf_index_, larger_leaf_index_);
+        }
       } else {
         EnqueuePairBestSplitSearch(tree.get(),
           cuda_smaller_leaf_splits_->GetCUDAStruct(),
@@ -9438,6 +9690,11 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
 void CUDASingleGPUTreeLearner::ResetTrainingData(
   const Dataset* train_data,
   bool is_constant_hessian) {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    SerialTreeLearner::ResetTrainingData(train_data, is_constant_hessian);
+    cuda_wide_tree_learner_->Init(train_data_, config_, col_sampler_, is_constant_hessian);
+    return;
+  }
   // cuda_plan key compact_prefill_dt: the last tree's prefill may still be running on its own stream and reading
   // the old data's buffers; it finishes before anything below resizes or frees them
   InvalidatePrefillMeta();
@@ -9552,6 +9809,11 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 }
 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    SerialTreeLearner::ResetConfig(config);
+    cuda_wide_tree_learner_->ResetConfig(config, col_sampler_);
+    return;
+  }
   // cuda_plan key compact_prefill_dt: the last tree's prefill finishes before any buffer below is resized
   InvalidatePrefillMeta();
   nccl_rs_plan_valid_ = false;
@@ -10231,7 +10493,8 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   cudaStream_t exec_stream = multiclass_exec_stream_;
   TreeStartStreamScope stream_scope(exec_stream);
 
-  if (construct_saturation_floor_ > 0 &&
+  if (nccl_communicator_ == nullptr && fp_merge_state_ == nullptr &&
+      !multigpu_ensemble_shard_ && construct_saturation_floor_ > 0 &&
       FalcataPlan::Get().batch_construct_saturation_floor != construct_saturation_floor_) {
     FalcataPlan::Mutable().batch_construct_saturation_floor = construct_saturation_floor_;
   }
@@ -10579,10 +10842,10 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
         }
         if (pinned_selective_prefix_split_infos_count_ < static_cast<size_t>(max_splits)) {
           if (pinned_selective_prefix_split_infos_ != nullptr) {
-            CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_selective_prefix_split_infos_));
+            CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_selective_prefix_split_infos_));
             pinned_selective_prefix_split_infos_ = nullptr;
           }
-          CUDASUCCESS_OR_FATAL(cudaHostAlloc(&pinned_selective_prefix_split_infos_,
+          CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&pinned_selective_prefix_split_infos_,
                                              static_cast<size_t>(max_splits) * sizeof(CUDASplitInfo),
                                              cudaHostAllocDefault));
           pinned_selective_prefix_split_infos_count_ = static_cast<size_t>(max_splits);
@@ -10599,8 +10862,8 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     state->sel_max_total_splits = config_->num_leaves - 1;
     if (root_sums_deferred_) {
       if (pinned_multiclass_root_sums_ == nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_multiclass_root_sums_),
-                                           2 * sizeof(double), cudaHostAllocDefault));
+        CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_multiclass_root_sums_),
+                                           2 * sizeof(double)));
       }
       cuda_smaller_leaf_splits_->PrefetchRootSumsAsync(pinned_multiclass_root_sums_, exec_stream);
       CUDASUCCESS_OR_FATAL(cudaEventRecord(multiclass_done_event_, exec_stream));
@@ -11197,6 +11460,10 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
 
 void CUDASingleGPUTreeLearner::SetBaggingData(const Dataset* /*subset*/,
   const data_size_t* used_indices, data_size_t num_data) {
+  if (cuda_wide_tree_learner_ != nullptr) {
+    cuda_wide_tree_learner_->SetBaggingData(used_indices, num_data);
+    return;
+  }
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
   oblivious_partition_deferred_ = false;
@@ -11227,6 +11494,7 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* train_score) const {
+  if (cuda_wide_tree_learner_ != nullptr) return;
   CHECK(tree->is_cuda_tree());
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
@@ -11868,6 +12136,7 @@ const CUDACountHistCodes* CUDASingleGPUTreeLearner::CountHistCodesForTree() {
 
 void CUDASingleGPUTreeLearner::ResetBoostingOnGPU(const bool boosting_on_cuda) {
   boosting_on_cuda_ = boosting_on_cuda;
+  if (cuda_wide_tree_learner_ != nullptr) return;
   cuda_gradients_.Clear();
   cuda_hessians_.Clear();
   if (!boosting_on_cuda_) {
@@ -12132,14 +12401,14 @@ void CUDASingleGPUTreeLearner::ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t s
       } else {
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_leaf_val_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_leaf_val_));
       pinned_post_prune_leaf_val_ = nullptr;
       pinned_post_prune_leaf_val_cap_ = 0;
     }
     const size_t cap = std::max<size_t>(static_cast<size_t>(new_num_leaves),
                                         std::max<size_t>(static_cast<size_t>(config_->num_leaves), 256));
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_post_prune_leaf_val_),
-                                       cap * sizeof(double), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_post_prune_leaf_val_),
+                                       cap * sizeof(double)));
     pinned_post_prune_leaf_val_cap_ = cap;
   }
   tree->SyncPostPrunedToCUDA(orig_num_cat, stream, pinned_post_prune_leaf_val_);
@@ -12323,7 +12592,10 @@ void CUDASingleGPUTreeLearner::PrepareNCCLReduceScatterPlan(const std::vector<in
   nccl_rs_active_this_tree_ = true;
 }
 
-void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
+void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(
+    const int num_pairs,
+    const CUDAHybridPairDescriptor* custom_descs,
+    const bool wait_construct_event) {
   if (num_pairs <= 0) return;
   global_timer.Start("CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms");
   // Compact only pairs with construct_valid == 1. construct_valid and
@@ -12402,11 +12674,14 @@ void CUDASingleGPUTreeLearner::NCCLReduceLevelHistograms(const int num_pairs) {
     SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
     cuda_nccl_reduce_buf_.Resize(required_doubles);
   }
-  // ConstructHistogramsForLevel(defer_subtract=true) recorded this event on
-  // its stream right after the batched construct launch
-  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(
-      nccl_stream_, cuda_histogram_constructor_->construct_done_events()[0], 0));
-  const CUDAHybridPairDescriptor* descs = cuda_hybrid_pair_descs_.RawDataReadOnly();
+  if (wait_construct_event) {
+    // ConstructHistogramsForLevel(defer_subtract=true) recorded this event on
+    // its stream right after the batched construct launch
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(
+        nccl_stream_, cuda_histogram_constructor_->construct_done_events()[0], 0));
+  }
+  const CUDAHybridPairDescriptor* descs =
+      (custom_descs != nullptr) ? custom_descs : cuda_hybrid_pair_descs_.RawDataReadOnly();
   if (nccl_rs_active_this_tree_) {
     const int slice_bins = nccl_rs_slice_bins_;
     const int my_bins = nccl_rs_my_bins_;
@@ -12888,6 +13163,68 @@ void CUDASingleGPUTreeLearner::NCCLReduceHistogram(const int pipeline, const int
   SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
 }
 
+void CUDASingleGPUTreeLearner::NCCLReduceVectorPairHistograms(
+    const int smaller_leaf_index, const int num_targets, const uint8_t smaller_num_bits) {
+  if (num_targets <= 0 || num_total_bin_ <= 0) return;
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_caller_ready_event_, cuda_histogram_constructor_->hist_stream()));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(nccl_stream_, nccl_caller_ready_event_, 0));
+  // Read the exact device histogram pointer written by VectorPlaneFanOutKernel / InitValues
+  // rather than relying on host leaf_to_hist_index_map_ (which is not updated during a
+  // hybrid level-wise prefix).
+  hist_t* base_hist = nullptr;
+  CopyFromCUDADeviceToHostAsync<hist_t*>(
+      &base_hist, &vec_plane_structs_.RawDataReadOnly()->hist_in_leaf, 1,
+      nccl_stream_, __FILE__, __LINE__);
+  SynchronizeCUDAStream(nccl_stream_, __FILE__, __LINE__);
+  const size_t plane_stride = static_cast<size_t>(num_total_bin_) * 2;
+  const size_t leaf_stride = plane_stride * static_cast<size_t>(num_targets);
+  if (leaf_num_data_[smaller_leaf_index] == 0) {
+    // Ranks with 0 local rows in the smaller leaf skipped ConstructHistogramForLeaf;
+    // zero their histogram slots so NCCLAllReduce sums exact zeros from empty ranks.
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(base_hist, 0, leaf_stride * sizeof(hist_t), nccl_stream_));
+  }
+  if (config_->use_quantized_grad) {
+    const bool use_16 = (smaller_num_bits <= 16);
+    const size_t elem_bytes = use_16 ? sizeof(int32_t) : sizeof(int64_t);
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(num_targets) * static_cast<uint64_t>(num_total_bin_) * elem_bytes,
+                      /*is_allreduce=*/true);
+    NCCLGroupStart();
+    for (int t = 0; t < num_targets; ++t) {
+      hist_t* p_hist = base_hist + static_cast<size_t>(t) * plane_stride;
+      if (use_16) {
+        int32_t* p32 = reinterpret_cast<int32_t*>(p_hist);
+        NCCLAllReduce<int32_t>(p32, p32, static_cast<size_t>(num_total_bin_),
+                               ncclInt32, ncclSum, nccl_communicator_, nccl_stream_);
+      } else {
+        int64_t* p64 = reinterpret_cast<int64_t*>(p_hist);
+        NCCLAllReduce<int64_t>(p64, p64, static_cast<size_t>(num_total_bin_),
+                               ncclInt64, ncclSum, nccl_communicator_, nccl_stream_);
+      }
+    }
+    NCCLGroupEnd();
+  } else if (cuda_histogram_constructor_->hist_fp32()) {
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(num_targets) * static_cast<uint64_t>(num_total_bin_) * 2 * sizeof(float),
+                      /*is_allreduce=*/true);
+    NCCLGroupStart();
+    for (int t = 0; t < num_targets; ++t) {
+      float* pf = reinterpret_cast<float*>(base_hist + static_cast<size_t>(t) * plane_stride);
+      NCCLAllReduce<float>(pf, pf, static_cast<size_t>(num_total_bin_) * 2,
+                           ncclFloat32, ncclSum, nccl_communicator_, nccl_stream_);
+    }
+    NCCLGroupEnd();
+  } else {
+    RecordNCCLTraffic(&nccl_hist_bytes_sent_,
+                      static_cast<uint64_t>(leaf_stride) * sizeof(hist_t),
+                      /*is_allreduce=*/true);
+    NCCLAllReduce<hist_t>(base_hist, base_hist, leaf_stride,
+                          ncclFloat64, ncclSum, nccl_communicator_, nccl_stream_);
+  }
+  CUDASUCCESS_OR_FATAL(cudaEventRecord(nccl_reduce_done_event_, nccl_stream_));
+  CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_histogram_constructor_->hist_stream(), nccl_reduce_done_event_, 0));
+}
+
 void CUDASingleGPUTreeLearner::InitRawDataCUDA(const Dataset* train_data) {
   if (!train_data->has_raw()) {
     Log::Fatal("split_axis=sparse_oblique needs a Dataset constructed with split_axis=sparse_oblique "
@@ -12966,6 +13303,30 @@ void CUDASingleGPUTreeLearner::InitLinearTreeCUDA(const Dataset* train_data) {
       }
     }
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr && num_features > 0) {
+    std::vector<int32_t> nan_i32(static_cast<size_t>(num_features), 0);
+    for (int f = 0; f < num_features; ++f) {
+      nan_i32[static_cast<size_t>(f)] = linear_contains_nan_[static_cast<size_t>(f)] ? 1 : 0;
+    }
+    CUDAVector<int32_t> d_nan(static_cast<size_t>(num_features));
+    CopyFromHostToCUDADevice<int32_t>(d_nan.RawData(), nan_i32.data(),
+                                      static_cast<size_t>(num_features), __FILE__, __LINE__);
+    NCCLAllReduce<int32_t>(d_nan.RawDataReadOnly(), d_nan.RawData(),
+                           static_cast<size_t>(num_features), ncclInt32, ncclMax,
+                           nccl_communicator_, nullptr);
+    CopyFromCUDADeviceToHost<int32_t>(nan_i32.data(), d_nan.RawDataReadOnly(),
+                                      static_cast<size_t>(num_features), __FILE__, __LINE__);
+    for (int f = 0; f < num_features; ++f) {
+      linear_contains_nan_[static_cast<size_t>(f)] = nan_i32[static_cast<size_t>(f)] != 0 ? 1 : 0;
+      const int num_col = inner_feature_to_numeric_col_[static_cast<size_t>(f)];
+      if (num_col >= 0) {
+        linear_col_contains_nan_[static_cast<size_t>(num_col)] =
+            linear_contains_nan_[static_cast<size_t>(f)];
+      }
+    }
+  }
+#endif
   if (num_numeric_features_ == 0) {
     return;
   }

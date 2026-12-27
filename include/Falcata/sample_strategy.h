@@ -32,12 +32,12 @@ class SampleStrategy {
   virtual ~SampleStrategy() {
     #ifdef USE_CUDA
     if (cuda_bag_pinned_cnt_ != nullptr) {
-      (void)cudaFreeHost(cuda_bag_pinned_cnt_);
+      (void)FreePinnedHost(cuda_bag_pinned_cnt_);
       cuda_bag_pinned_cnt_ = nullptr;
       cuda_bag_mapped_cnt_device_ = nullptr;
     }
     if (cuda_row_mult_pinned_meta_ != nullptr) {
-      (void)cudaFreeHost(cuda_row_mult_pinned_meta_);
+      (void)FreePinnedHost(cuda_row_mult_pinned_meta_);
       cuda_row_mult_pinned_meta_ = nullptr;
       cuda_row_mult_mapped_meta_device_ = nullptr;
     }

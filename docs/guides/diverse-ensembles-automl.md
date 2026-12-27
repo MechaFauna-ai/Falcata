@@ -17,7 +17,7 @@ ens = flc.DiverseEnsemble(
     num_boost_round=500,
     early_stopping_rounds=50,
     selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
-    device_type="cuda",     # or "cpu"
+    device_type="cuda",     # or "cpu"; unset uses a usable GPU, otherwise the CPU
     seed=42,
 )
 ens.fit(X_train, y_train)
@@ -394,30 +394,39 @@ Because `to_booster()` embeds `CatCTRPool`, `FeaturePool`, and `ObliquePool` nat
 
 ### TabArena-Lite (All 51 Datasets, Split `r0f0`, 0% Imputed, `time_limit=1800` s)
 
-| System | Elo | Median Train (s/1K) | Median Predict (s/1K) |
-| --- | ---: | ---: | ---: |
-| **Falcata `DiverseEnsemble(preset="max")`** | **1458** (+53/-43) | **50.50** | **0.107** |
-| RealMLP (tuned) | 1425 | 2,791.97 | 0.373 |
-| TabM-A (tuned) | 1408 | 6,015.85 | 0.176 |
-| **Falcata `DiverseEnsemble(preset="standard")`** *(pure-tree)* | **1403** (+54/-50) | **13.89** | **0.035** |
-| TabM (tuned + ensembled) | 1398 | 2,462.02 | 1.988 |
-| CatBoost (tuned) | 1391 | 1,347.32 | 0.037 |
-| LightGBM (tuned + ensembled) | 1383 | 416.63 | 2.236 |
-| CatBoost (tuned + ensembled) | 1382 | 1,347.32 | 0.364 |
-| **Falcata `DiverseEnsemble(preset="fast")`** *(pure-tree)* | **1367** (+53/-53) | **4.70** | **0.019** |
-| TabM (tuned) | 1365 | 2,462.02 | 0.231 |
-| XGBoost (tuned + ensembled) | 1344 | 700.96 | 1.438 |
-| CatBoost (default) | 1336 | 5.81 | 0.025 |
+| System | Rank of 134 | Elo | Median Train (s/1K) | Median Predict (s/1K) |
+|---|---:|---:|---:|---:|
+| CAUSILO-1.5 (default), highest | 1 | 2138 | 1.10 | 0.274 |
+| AutoGluon 1.6 (extreme, 4h) | 26 | 1744 | 12.35 | 0.647 |
+| LightGBM-Prep-FTE200 | 38 | 1543 | 1,606.92 | 9.196 |
+| AutoGluon 1.4 (best, 4h) | 40 | 1520 | 1,754.94 | 1.766 |
+| RealMLP (tuned + ensembled) | 44 | 1487 | 2,791.97 | 13.886 |
+| TabM-A (tuned + ensembled) | 45 | 1478 | 6,015.85 | 2.814 |
+| **Falcata (`preset="max"`)** | **46** | **1458** | **50.50** | **0.107** |
+| RealMLP (tuned) | 48 | 1425 | 2,791.97 | 0.373 |
+| TabM-A (tuned) | 52 | 1408 | 6,015.85 | 0.176 |
+| **Falcata (`preset="standard"`, pure-tree)** | **53** | **1403** | **13.89** | **0.035** |
+| TabM (tuned + ensembled) | 54 | 1398 | 2,462.02 | 1.988 |
+| CatBoost (tuned) | 56 | 1391 | 1,347.32 | 0.037 |
+| LightGBM (tuned + ensembled) | 58 | 1383 | 416.63 | 2.236 |
+| CatBoost (tuned + ensembled) | 60 | 1382 | 1,347.32 | 0.364 |
+| **Falcata (`preset="fast"`, pure-tree)** | **62** | **1367** | **4.70** | **0.019** |
+| XGBoost (tuned + ensembled) | 67 | 1344 | 700.96 | 1.438 |
 
-Head-to-head across all 51 datasets, `preset="max"` beats `CatBoost (tuned + ensembled)` on **72.5%** (37/51), `XGBoost (tuned + ensembled)` on **76.5%** (39/51), `LightGBM (tuned + ensembled)` on **66.7%** (34/51), `TabM (tuned + ensembled)` on **52.9%** (27/51), and `TabM (default)` on **80.4%** (41/51, including 13/13 regression). Pure-tree `preset="standard"` breaks **1400 Elo** and beats `CatBoost (tuned + ensembled)` on **58.8%** (30/51).
+Read these as development results:
 
-### 10-Dataset Imbalanced AutoML Benchmark (`selector="pr_auc_blend"`, Matched `time_limit=240` s)
+- **Falcata is not the leader.** 45 of the 133 published methods rank above `preset="max"`, including every AutoGluon
+  entry. The table shows selected methods.
+- **The presets were tuned on these same 51 datasets**, with one split each. The other methods' results are the published ones.
+- Each Falcata preset was ranked separately against the published methods. The times come from different machines, so
+  compare them only roughly.
 
-| System | 10-Dataset Mean PR-AUC | Total Fit (10 ds) | Total Infer (10 ds) | Notes |
-| --- | ---: | ---: | ---: | --- |
-| **Falcata `DiverseEnsemble(preset="max")`** | **0.50321** | **1,576.9 s** | **2.18 s** | **+0.00071** vs AG-Best (5/10 wins); **21.1×** faster inference, **1.54×** faster fit |
-| **Falcata `DiverseEnsemble(preset="standard")`** *(pure-tree)* | **0.50295** | **1,458.7 s** | **0.87 s** | **+0.00045** vs AG-Best (5/10 wins); single-`Booster`, **53.1×** faster inference |
-| AutoGluon-Best (240 s/ds) | 0.50250 | 2,429.7 s | 46.11 s | Multi-layer stack (GBDT + NN + CatBoost) |
-| **Falcata `DiverseEnsemble(preset="fast")`** *(pure-tree)* | **0.50188** | **487.0 s** | **0.49 s** | Within `0.00062` of AG-Best at **5.0×** faster fit and **94.7×** faster inference |
-| AutoGluon-Medium | 0.49216 | ~1,200 s | — | Multi-model AutoML |
-| FLAML (240 s/ds) | 0.48598 | ~2,400 s | — | Cost-frugal HPO |
+On single datasets, `preset="max"` scores higher than XGBoost (tuned + ensembled) on 39 of 51, CatBoost (tuned +
+ensembled) on 37 and LightGBM (tuned + ensembled) on 34. It is level with TabM (tuned + ensembled, 27 of 51), and
+`preset="standard"` is level with CatBoost (tuned + ensembled, 30 of 51).
+
+### Imbalanced datasets
+
+There is no published result for imbalanced datasets at the moment. An earlier version claimed a win over AutoGluon and
+FLAML, but Falcata had optimised PR-AUC while they had optimised log loss, so it was withdrawn. The comparison is being
+rerun under the [comparison rules](https://github.com/MechaFauna-ai/Falcata/blob/master/benchmarks/README.md#comparing-against-other-automl-systems).

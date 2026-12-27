@@ -747,3 +747,12 @@ TEST(CommonBitset, HandlesHighBitAndIgnoresNegativeValues) {
   ASSERT_EQ(inserted.size(), 1u);
   EXPECT_EQ(inserted[0], 1u << 31);
 }
+
+TEST(CommonAlignedMalloc, RespectsPowerOfTwoAlignmentsUpTo2MiB) {
+  for (const size_t align : {size_t{16}, size_t{32}, size_t{64}, size_t{4096}, size_t{2} << 20}) {
+    void* ptr = _mm_malloc(align, align);
+    ASSERT_NE(ptr, nullptr) << "align=" << align;
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % align, 0u) << "align=" << align;
+    _mm_free(ptr);
+  }
+}

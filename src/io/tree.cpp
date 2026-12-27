@@ -655,6 +655,12 @@ inline uint32_t ReadRawDenseBin(const DenseScoreNode& n, data_size_t row) {
     } else if (n.bit_kind == 4) {
       const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 1];
       return static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xf);
+    } else if (n.bit_kind == 2) {
+      const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 2];
+      return static_cast<uint32_t>((packed >> ((row & 3) << 1)) & 0x3);
+    } else if (n.bit_kind == 1) {
+      const uint8_t packed = static_cast<const uint8_t*>(n.data)[row >> 3];
+      return static_cast<uint32_t>((packed >> (row & 7)) & 0x1);
     } else {
       return static_cast<uint32_t>(static_cast<const uint16_t*>(n.data)[row]);
     }
@@ -842,18 +848,19 @@ bool TryScoreDense(const Dataset* data,
     uint32_t max_bin = 0;
     uint32_t most_freq_bin = 0;
     const void* ptr = data->GetDenseFeatureData(fidx, &bit_type, &min_bin, &max_bin, &most_freq_bin);
-    if (ptr == nullptr || (bit_type != 4 && bit_type != 8 && bit_type != 16)) {
+    if (ptr == nullptr ||
+        (bit_type != 1 && bit_type != 2 && bit_type != 4 && bit_type != 8 && bit_type != 16)) {
       return false;
     }
     seen_bits |= bit_type;
 
     // Narrow min_bin, max_bin, and most_freq_bin to the backing DenseBin's VAL_T
-    // (uint8_t for 4/8-bit, uint16_t for 16-bit) before computing offset, matching
+    // (uint8_t for 1/2/4/8-bit, uint16_t for 16-bit) before computing offset, matching
     // DenseBinIterator<VAL_T, IS_4BIT>'s constructor verbatim for bit-identity.
     uint16_t min_b = 0;
     uint16_t max_b = 0;
     uint16_t mfb = 0;
-    if (bit_type == 4 || bit_type == 8) {
+    if (bit_type <= 8) {
       min_b = static_cast<uint8_t>(min_bin);
       max_b = static_cast<uint8_t>(max_bin);
       mfb = static_cast<uint8_t>(most_freq_bin);
@@ -1652,7 +1659,9 @@ void Tree::AppendToString(std::string* out, const std::string* preformatted_shri
   AppendIntToString(num_leaves_, out);
   out->append("\nnum_cat=");
   AppendIntToString(num_cat_, out);
-  out->append("\nsplit_feature=");
+  // Stock LightGBM ignores the oblique_* lines below and would predict wrongly without an error. It requires a
+  // split_feature line, so a tree with oblique nodes names it differently, and LightGBM refuses the model.
+  out->append(num_oblique_ > 0 ? "\noblique_split_feature=" : "\nsplit_feature=");
   AppendArrayToString(split_feature_, n_internal, out);
   out->append("\nsplit_gain=");
   AppendArrayToString(split_gain_, n_internal, out);
@@ -2673,7 +2682,10 @@ Tree::Tree(const char* str, size_t* used_len) {
     Log::Fatal("Tree model string format error, should contain right_child field");
   }
 
-  if (key_vals.count("split_feature")) {
+  // oblique_split_feature: the name in trees with oblique nodes; files written before 1.5 use split_feature there too
+  if (key_vals.count("oblique_split_feature")) {
+    split_feature_ = CommonC::StringToArrayFast<int>(key_vals["oblique_split_feature"], num_leaves_ - 1);
+  } else if (key_vals.count("split_feature")) {
     split_feature_ = CommonC::StringToArrayFast<int>(key_vals["split_feature"], num_leaves_ - 1);
   } else {
     Log::Fatal("Tree model string format error, should contain split_feature field");
@@ -3627,6 +3639,107 @@ void Tree::TreeSHAPInteractionsQuadrature(const double* feature_values,
     else if (nq == 8) TreeSHAPQuadDenseImpl<8, false, true>(feature_values, num_features, interactions);
     else if (nq == 16) TreeSHAPQuadDenseImpl<16, false, true>(feature_values, num_features, interactions);
     else TreeSHAPQuadDenseImpl<32, false, true>(feature_values, num_features, interactions);
+  }
+}
+
+void Tree::PartialDependenceRecursion(const int32_t* target_features,
+                                      const double* grid_point,
+                                      int num_target_features,
+                                      double* out) const {
+  if (is_linear_) {
+    Log::Fatal("Partial dependence (method='recursion') is not supported for linear trees; use method='brute'.");
+  }
+  if (num_oblique_ > 0) {
+    Log::Fatal("Partial dependence (method='recursion') is not supported for sparse oblique trees; use method='brute'.");
+  }
+  if (num_leaves_ <= 1) {
+    if (leaf_value_dim_ == 1) {
+      out[0] += leaf_value_[0];
+    } else {
+      for (int d = 0; d < leaf_value_dim_; ++d) {
+        out[d] += leaf_values_vec_[static_cast<size_t>(d)];
+      }
+    }
+    return;
+  }
+
+  constexpr int kStackCap = 128;
+  int32_t fixed_nodes[kStackCap];
+  double fixed_weights[kStackCap];
+  std::vector<int32_t> dyn_nodes;
+  std::vector<double> dyn_weights;
+  int32_t* stk_node = fixed_nodes;
+  double* stk_w = fixed_weights;
+  int stk_cap = kStackCap;
+  int sp = 0;
+
+  auto push = [&](int32_t node, double w) {
+    if (sp >= stk_cap) {
+      const int new_cap = stk_cap * 2;
+      if (dyn_nodes.empty()) {
+        dyn_nodes.assign(fixed_nodes, fixed_nodes + sp);
+        dyn_weights.assign(fixed_weights, fixed_weights + sp);
+      }
+      dyn_nodes.resize(static_cast<size_t>(new_cap));
+      dyn_weights.resize(static_cast<size_t>(new_cap));
+      stk_node = dyn_nodes.data();
+      stk_w = dyn_weights.data();
+      stk_cap = new_cap;
+    }
+    stk_node[sp] = node;
+    stk_w[sp] = w;
+    ++sp;
+  };
+
+  push(0, 1.0);
+  while (sp > 0) {
+    --sp;
+    const int32_t u = stk_node[sp];
+    const double w = stk_w[sp];
+    if (u < 0) {
+      const int leaf = ~u;
+      if (leaf_value_dim_ == 1) {
+        out[0] += w * leaf_value_[static_cast<size_t>(leaf)];
+      } else {
+        const size_t base = static_cast<size_t>(leaf) * static_cast<size_t>(leaf_value_dim_);
+        for (int d = 0; d < leaf_value_dim_; ++d) {
+          out[d] += w * leaf_values_vec_[base + static_cast<size_t>(d)];
+        }
+      }
+      continue;
+    }
+
+    const int feat = split_feature_[static_cast<size_t>(u)];
+    int matched = -1;
+    for (int t = 0; t < num_target_features; ++t) {
+      if (target_features[t] == feat) {
+        matched = t;
+        break;
+      }
+    }
+    if (matched >= 0) {
+      const double fval = grid_point[matched];
+      const int child = GetDecisionType(decision_type_[static_cast<size_t>(u)], kCategoricalMask)
+                            ? CategoricalDecision(fval, u)
+                            : NumericalDecision(fval, u);
+      push(child, w);
+    } else {
+      const int left = left_child_[static_cast<size_t>(u)];
+      const int right = right_child_[static_cast<size_t>(u)];
+      const int ic = internal_count_[static_cast<size_t>(u)];
+      const int lc = (left >= 0) ? internal_count_[static_cast<size_t>(left)] : leaf_count_[static_cast<size_t>(~left)];
+      const int rc =
+          (right >= 0) ? internal_count_[static_cast<size_t>(right)] : leaf_count_[static_cast<size_t>(~right)];
+      const double denom = static_cast<double>(ic);
+      const double lf = denom > 0.0 ? (static_cast<double>(lc) / denom) : 0.0;
+      const double rf = denom > 0.0 ? (static_cast<double>(rc) / denom) : 0.0;
+      if (rf > 0.0) {
+        push(right, w * rf);
+      }
+      if (lf > 0.0) {
+        push(left, w * lf);
+      }
+    }
   }
 }
 

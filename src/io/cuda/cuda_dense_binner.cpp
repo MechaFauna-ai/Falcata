@@ -198,8 +198,8 @@ int64_t GroupTotalBytes(int width, data_size_t num_data) {
 // key construct_staging_pool): page-locking and freeing the ring (2 input and
 // 2 output blocks, ~1.5 GB on the Numerai split) cost ~0.35 s of host time per
 // construct. Only allocations are reused, never contents: a chunk reads back
-// only the bytes it wrote. Best fit; a request no free block fits frees one
-// free block (all are too small for it) before allocating, so the pool never
+// only the bytes it wrote. Best fit; a request no free block fits frees the
+// smallest free block before allocating, so the pool never
 // holds more blocks than were in use at once. Never destroyed: at process exit
 // the CUDA runtime may already be gone, and the driver releases the memory.
 class PinnedStagingPool {
@@ -210,18 +210,20 @@ class PinnedStagingPool {
   }
 
   // a page-locked block of at least `bytes`: from the pool if `pooled`, else a
-  // new one that Release frees again
-  uint8_t* Acquire(int64_t bytes, bool pooled) {
+  // new one that Release frees again. A pooled block serves only requests with
+  // the unified_memory value it was allocated under (AllocatePinnedHost).
+  uint8_t* Acquire(int64_t bytes, bool pooled, bool unified_memory) {
     std::lock_guard<std::mutex> lock(mu_);
     if (pooled) {
       size_t best = free_.size();
       size_t smallest = free_.size();
       for (size_t i = 0; i < free_.size(); ++i) {
-        const int64_t cap = capacity_.at(free_[i]);
-        if (cap >= bytes && (best == free_.size() || cap < capacity_.at(free_[best]))) {
+        const Block& block = blocks_.at(free_[i]);
+        if (block.unified_memory == unified_memory && block.bytes >= bytes &&
+            (best == free_.size() || block.bytes < blocks_.at(free_[best]).bytes)) {
           best = i;
         }
-        if (smallest == free_.size() || cap < capacity_.at(free_[smallest])) {
+        if (smallest == free_.size() || block.bytes < blocks_.at(free_[smallest]).bytes) {
           smallest = i;
         }
       }
@@ -232,17 +234,17 @@ class PinnedStagingPool {
         return ptr;
       }
       if (smallest < free_.size()) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(free_[smallest]));
-        capacity_.erase(free_[smallest]);
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(free_[smallest]));
+        blocks_.erase(free_[smallest]);
         free_[smallest] = free_.back();
         free_.pop_back();
       }
     }
     void* ptr = nullptr;
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&ptr, static_cast<size_t>(bytes),
-                                       cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&ptr, static_cast<size_t>(bytes),
+                                            cudaHostAllocDefault, unified_memory));
     if (pooled) {
-      capacity_[static_cast<uint8_t*>(ptr)] = bytes;
+      blocks_[static_cast<uint8_t*>(ptr)] = Block{bytes, unified_memory};
     }
     return static_cast<uint8_t*>(ptr);
   }
@@ -254,17 +256,21 @@ class PinnedStagingPool {
       return;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    if (capacity_.count(ptr) != 0) {
+    if (blocks_.count(ptr) != 0) {
       free_.push_back(ptr);
     } else {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(ptr));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(ptr));
     }
   }
 
  private:
+  struct Block {
+    int64_t bytes;
+    bool unified_memory;
+  };
   PinnedStagingPool() = default;
   std::mutex mu_;
-  std::unordered_map<uint8_t*, int64_t> capacity_;  // every pooled block
+  std::unordered_map<uint8_t*, Block> blocks_;  // every pooled block
   std::vector<uint8_t*> free_;                      // the idle ones
 };
 
@@ -395,11 +401,13 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   std::vector<float> bounds_f32;
   std::vector<uint32_t> cat_bins;
   std::vector<CUDADenseBinnerColMeta> col_meta;
-  // construct_tile_bin_f32 serves device-resident input; host-resident input only under
-  // construct_tile_bin_f32_host (one choice per session, by its first chunk)
+  // construct_tile_bin_f32 serves device-resident input (one choice per session, by its first chunk); host-resident
+  // input only under
+  // construct_tile_bin_f32_host, or where the kernel reads the host's memory in place, so that no copy bounds it
+  const bool zero_copy = plan.unified_memory && GetCUDAHardware(gpu_device_id_).shares_host_memory;
   const bool tile_bin_f32 =
       plan.construct_tile_bin_f32 &&
-      (input_is_device || plan.construct_tile_bin_f32_host);
+      (input_is_device || zero_copy || plan.construct_tile_bin_f32_host);
   const bool use_f32_bounds = !use_lut &&
                               dtype == Dataset::DenseBinnerDType::kFloat32 &&
                               tile_bin_f32;
@@ -565,8 +573,10 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   ctx->gpu_device_id_ = resolved_gpu;
   ctx->num_threads_ = OMP_NUM_THREADS();
   ctx->verify_ = verify;
+  ctx->zero_copy_ = zero_copy;
   ctx->h2d_overlap_ = plan.construct_h2d_overlap;
   ctx->construct_staging_pool_ = plan.construct_staging_pool;
+  ctx->unified_memory_ = plan.unified_memory;
   ctx->dtype_code_ = dtype_code;
   ctx->elem_size_ = elem_size;
   ctx->row_bytes_ = row_bytes;
@@ -656,7 +666,9 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   // the upload of chunk k, the kernel of chunk k-1 and the download of chunk
   // k-2 overlap; the host scatters chunk k-2 while the GPU works on chunk k-1.
   // Input staging (host sources only) is allocated lazily in
-  // EnsureInputStaging.
+  // EnsureInputStaging, output staging in EnsureOutputStaging. With zero_copy_
+  // host sources need no input staging, and output staging only serves chunks
+  // that start at an odd row.
   ctx->chunk_rows_ = chunk_rows;
   ctx->chunk_in_bytes_ = static_cast<int64_t>(chunk_rows) * row_bytes;
   // +1 pair: a chunk starting at an odd dataset row spans one extra pair
@@ -666,11 +678,6 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   CUDASUCCESS_OR_FATAL(cudaStreamCreate(&ctx->d2h_stream_));
   CUDASUCCESS_OR_FATAL(cudaStreamCreate(&ctx->h2d_stream_));
   for (int b = 0; b < 2; ++b) {
-    ctx->h_out_[b] = PinnedStagingPool::Get().Acquire(
-        ctx->chunk_out_bytes_, ctx->construct_staging_pool_);
-    AllocateCUDAMemory<uint8_t>(&ctx->d_out_[b],
-                                static_cast<size_t>(ctx->chunk_out_bytes_),
-                                __FILE__, __LINE__);
     CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(
         &ctx->kernel_done_[b], cudaEventDisableTiming));
     CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(
@@ -696,10 +703,27 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
           static_cast<uint8_t*>(feature_groups_[gid]->bin_data_->get_data());
     }
   }
+  if (zero_copy) {
+    InitCUDAMemoryFromHostMemory<uint8_t*>(&ctx->d_group_direct_, ctx->group_dst_.data(), ctx->group_dst_.size(),
+                                           __FILE__, __LINE__);
+  }
   ctx->seconds_ =
       std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                     time_start).count();
   return ctx;
+}
+
+void CUDADenseBinnerCtx::EnsureOutputStaging() {
+  if (h_out_[0] != nullptr) {
+    return;
+  }
+  for (int b = 0; b < 2; ++b) {
+    h_out_[b] = PinnedStagingPool::Get().Acquire(
+        chunk_out_bytes_, construct_staging_pool_, unified_memory_);
+    AllocateCUDAMemory<uint8_t>(&d_out_[b],
+                                static_cast<size_t>(chunk_out_bytes_),
+                                __FILE__, __LINE__);
+  }
 }
 
 void CUDADenseBinnerCtx::EnsureInputStaging() {
@@ -708,7 +732,7 @@ void CUDADenseBinnerCtx::EnsureInputStaging() {
   }
   for (int b = 0; b < 2; ++b) {
     h_in_[b] = PinnedStagingPool::Get().Acquire(
-        chunk_in_bytes_, construct_staging_pool_);
+        chunk_in_bytes_, construct_staging_pool_, unified_memory_);
     AllocateCUDAMemory<uint8_t>(&d_in_[b],
                                 static_cast<size_t>(chunk_in_bytes_),
                                 __FILE__, __LINE__);
@@ -756,17 +780,27 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
     SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
   }
   const auto time_start = std::chrono::steady_clock::now();
-  if (!data_is_device) {
+  // the kernels load whole elements: host input that is not aligned to them is staged, which copies bytes
+  const bool host_in_place = zero_copy_ && reinterpret_cast<uintptr_t>(data) % static_cast<size_t>(elem_size_) == 0;
+  const bool read_in_place = data_is_device || host_in_place;
+  if (!read_in_place) {
     EnsureInputStaging();
+  }
+  // chunk_rows_ is even: every chunk of this call starts at a row of start_row's parity. An odd start shares its first
+  // byte of a 4-bit group with the row before it, which Scatter merges
+  const bool direct = zero_copy_ && (start_row & 1) == 0;
+  if (!direct) {
+    EnsureOutputStaging();
   }
   const int num_threads = num_threads_;
   const uint8_t* in_base = static_cast<const uint8_t*>(data);
+  int64_t staged_output = 0;
   ChunkDesc pending[2];
   const data_size_t num_chunks = static_cast<data_size_t>(
       (static_cast<int64_t>(nrow) + chunk_rows_ - 1) / chunk_rows_);
   for (data_size_t k = 0; k < num_chunks; ++k) {
     const int b = static_cast<int>(k & 1);
-    if (k >= 2) {
+    if (k >= 2 && !direct) {
       // chunk k-2 fully downloaded implies h_in[b]'s H2D finished too, so
       // both staging buffers of this ring slot are reusable after the sync
       CUDASUCCESS_OR_FATAL(cudaEventSynchronize(d2h_done_[b]));
@@ -781,7 +815,7 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
     desc.pairs = (desc.rows + desc.parity + 1) / 2;
     const void* kernel_in;
     int64_t in_stride;
-    if (data_is_device) {
+    if (read_in_place) {
       const int64_t elem_off = is_row_major
           ? static_cast<int64_t>(local_start) * ncol_
           : static_cast<int64_t>(local_start);
@@ -829,16 +863,24 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
       kernel_in = d_in_[b];
       in_stride = is_row_major ? ncol_ : desc.rows;
     }
+    CUDADenseBinnerTables tables = tables_;
+    if (direct) {
+      tables.group_direct = d_group_direct_;
+      tables.direct_first_pair = desc.start_row / 2;
+    }
     if (tiled_ && is_row_major) {
       LaunchCUDADenseBinTileKernel(kernel_in, dtype_code_, in_stride, ncol_,
                                    desc.rows, desc.pairs, desc.parity,
-                                   tile_rows_, tile_threads_, tables_,
+                                   tile_rows_, tile_threads_, tables,
                                    d_out_[b], stream_);
     } else {
       LaunchCUDADenseBinChunkKernel(kernel_in, dtype_code_, is_row_major,
                                     in_stride, desc.rows, desc.pairs,
-                                    desc.parity, num_groups_, tables_,
+                                    desc.parity, num_groups_, tables,
                                     d_out_[b], stream_);
+    }
+    if (direct) {
+      continue;  // the drain below waits for stream_
     }
     CUDASUCCESS_OR_FATAL(cudaEventRecord(kernel_done_[b], stream_));
     CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(d2h_stream_, kernel_done_[b],
@@ -848,6 +890,7 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
         static_cast<size_t>(bytes_per_pair_total_ * desc.pairs),
         cudaMemcpyDeviceToHost, d2h_stream_));
     CUDASUCCESS_OR_FATAL(cudaEventRecord(d2h_done_[b], d2h_stream_));
+    staged_output += bytes_per_pair_total_ * desc.pairs;
     pending[b] = desc;
     pending[b].valid = true;
   }
@@ -865,6 +908,11 @@ void CUDADenseBinnerCtx::BinChunk(const void* data, data_size_t nrow,
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(h2d_stream_));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream_));
   CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(d2h_stream_));
+  const int64_t staged_input = read_in_place ? 0 : static_cast<int64_t>(nrow) * row_bytes_;
+  Log::Debug("GPU construct route: start=%d direct_read_rows=%d direct_write_rows=%d "
+             "staged_input_bytes=%zu staged_output_bytes=%zu",
+             start_row, read_in_place ? nrow : 0, direct ? nrow : 0,
+             static_cast<size_t>(staged_input), static_cast<size_t>(staged_output));
   rows_binned_ += nrow;
   seconds_ +=
       std::chrono::duration<double>(std::chrono::steady_clock::now() -
@@ -959,6 +1007,7 @@ CUDADenseBinnerCtx::~CUDADenseBinnerCtx() {
   }
   DeallocateCUDAMemory<uint8_t>(&d_group_width_, __FILE__, __LINE__);
   DeallocateCUDAMemory<int64_t>(&d_group_pair_off_, __FILE__, __LINE__);
+  DeallocateCUDAMemory<uint8_t*>(&d_group_direct_, __FILE__, __LINE__);
   if (d_group_collided_ != nullptr) {
     DeallocateCUDAMemory<uint32_t>(&d_group_collided_, __FILE__, __LINE__);
   }

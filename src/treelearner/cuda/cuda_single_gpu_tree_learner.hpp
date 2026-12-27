@@ -31,6 +31,7 @@
 #include "cuda_piecewise_linear_tree.hpp"
 #include "cuda_oblivious_tree.hpp"
 #include "cuda_sparse_oblique.hpp"
+#include "cuda_wide_tree_learner.hpp"
 #include "../serial_tree_learner.h"
 
 namespace Falcata {
@@ -68,6 +69,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void RestoreBagOrder() override;
 
   const int* CUDATrainingLeafMap() const override;
+
+  bool IsWideColParallelMode() const override {
+    return wide_mode_requested_ || cuda_wide_tree_learner_ != nullptr;
+  }
 
   void RenewTreeOutput(Tree* tree, const ObjectiveFunction* obj, std::function<double(const label_t*, int)> residual_getter,
                        data_size_t total_num_data, const data_size_t* bag_indices, data_size_t bag_cnt, const double* train_score) const override;
@@ -1133,7 +1138,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  smaller_struct->hist_in_leaf -- the pointer the construct kernel itself
    *  wrote through -- because the level flow does not maintain the host-side
    *  leaf_to_hist_index_map_. */
-  void NCCLReduceLevelHistograms(const int num_pairs);
+  void NCCLReduceLevelHistograms(const int num_pairs,
+                                 const CUDAHybridPairDescriptor* custom_descs = nullptr,
+                                 const bool wait_construct_event = true);
+
+  void NCCLReduceVectorPairHistograms(const int smaller_leaf_index,
+                                      const int num_targets,
+                                      const uint8_t smaller_num_bits);
 
   /*! \brief Device-driven multi-GPU level histogram reduction (ReduceScatter or AllReduce)
    *  on nccl_stream_, handed off from/to caller_stream via events with zero host sync. */
@@ -1327,6 +1338,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   CUDAVector<score_t> cuda_vec_sketch_gradients_;
   CUDAVector<score_t> cuda_vec_sketch_hessians_;
   CUDAVector<double> cuda_vec_target_energy_;
+  CUDAVector<double> cuda_vec_refit_gh_;
+  CUDAVector<data_size_t> cuda_vec_refit_global_cnt_;
   CUDAVector<int> cuda_vec_selected_targets_;
   CUDAVector<float> cuda_vec_proj_matrix_;
   std::vector<int> vec_sketch_host_selected_;
@@ -1380,6 +1393,18 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                              double lambda_l1, double lambda_l2, double max_delta_step,
                                              double min_sum_hessian_in_leaf,
                                              double* out_leaf_values_vec, double* out_leaf_value_scalar);
+  void LaunchVectorRefitFullLeafSumsKernel(const score_t* full_gradients, const score_t* full_hessians,
+                                           const data_size_t* data_indices,
+                                           const data_size_t* leaf_data_start,
+                                           const data_size_t* leaf_num_data,
+                                           data_size_t num_data, int num_leaves, int num_targets,
+                                           double* out_gh_sums);
+  void LaunchVectorRefitApplyLeafValuesKernel(const double* gh_sums,
+                                              const data_size_t* global_leaf_num_data,
+                                              int num_leaves, int num_targets,
+                                              double lambda_l1, double lambda_l2, double max_delta_step,
+                                              double min_sum_hessian_in_leaf,
+                                              double* out_leaf_values_vec, double* out_leaf_value_scalar);
 
   /*! \brief resolve effective_quant_bins_ and fixedpoint_robust_scale_ for quantized training: both depend on
    *  whether the hessians are constant (Init, ResetIsConstantHessian) */
@@ -1452,7 +1477,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off).
   bool fixedpoint_robust_scale_ = false;
 
-  /*! \brief quantized training: the batched construct's saturation floor for this device (160 x SM count / 170,
+  /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,
    *  clamped to [10, 5120]; 0 = the plan's value), see Init */
   int construct_saturation_floor_ = 0;
   int effective_quant_bins_ = 0;
@@ -1717,6 +1742,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDADataPartition> cuda_data_partition_;
   // for histogram construction
   std::unique_ptr<CUDAHistogramConstructor> cuda_histogram_constructor_;
+  std::unique_ptr<CUDAWideTreeLearner> cuda_wide_tree_learner_;
+  bool wide_mode_requested_ = false;
   // cuda_plan key forest_count_hist: codes per gradient array (shared with the forest slots) and the diag line's state
   std::shared_ptr<CUDACountHistCache> count_hist_cache_;
   bool count_hist_logged_ = false;
@@ -1858,6 +1885,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<std::vector<int>> fp_cat_real_local_;
   std::vector<std::vector<uint32_t>> fp_cat_inner_tmp_;
   std::vector<std::vector<int>> fp_cat_real_tmp_;
+  std::vector<double> fp_vec_payload_local_;
+  std::vector<double> fp_vec_payload_tmp_;
   /*! \brief scatter-complete marker of the level all-reduce: the deferred
    *  fix/subtract on the histogram stream waits on this instead of a
    *  host-blocking stream sync (one host round trip per level saved) */

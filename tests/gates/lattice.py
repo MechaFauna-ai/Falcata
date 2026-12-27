@@ -884,6 +884,7 @@ def build_cells():
             ("pin_bins_always", "auto,pin_bins:always"),
             ("construct_staging_pool", "auto,construct_staging_pool:off"),
             ("construct_h2d_overlap", "auto,construct_h2d_overlap:off"),
+            ("unified_memory", "auto,unified_memory:off"),
             ("construct_buffers", construct_off),
         ]:
             cell(f"{profile}/flip-{name}", profile, {"cuda_plan": plan}, equal_to=f"{profile}/quant")

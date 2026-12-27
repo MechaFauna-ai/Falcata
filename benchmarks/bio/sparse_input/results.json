@@ -1,0 +1,169 @@
+{
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_threads": 24,
+        "gpu_model": "NVIDIA GeForce RTX 5090",
+        "falcata_version": "1.5.0",
+        "xgboost_version": "3.5.0",
+        "anndata_version": "0.13.5"
+    },
+    "cases": [
+        {
+            "name": "synthetic_68k_cells_2k_genes",
+            "n_cells": 68000,
+            "n_genes": 2000,
+            "nnz": 7918415,
+            "sparsity": 0.9417763602941176,
+            "csr_host_mib": 60.67,
+            "dense_f32_mib": 518.8,
+            "num_rounds": 100,
+            "methods": {
+                "falcata_anndata_sparse_cpu": {
+                    "e2e_median_s": 6.91950103698764,
+                    "train_median_s": 6.792263720068149,
+                    "bin_median_s": 0.1287012150278315,
+                    "peak_host_rss_mib": 397.9,
+                    "peak_gpu_mib": null
+                },
+                "falcata_anndata_sparse_cuda": {
+                    "e2e_median_s": 0.3649713930208236,
+                    "train_median_s": 0.30065938807092607,
+                    "bin_median_s": 0.06005960190668702,
+                    "peak_host_rss_mib": 852.4,
+                    "peak_gpu_mib": 1700.0
+                },
+                "falcata_unbundled_sparse_cuda": {
+                    "e2e_median_s": 0.40161560208071023,
+                    "train_median_s": 0.33864660805556923,
+                    "bin_median_s": 0.05036249593831599,
+                    "peak_host_rss_mib": 891.1,
+                    "peak_gpu_mib": 1702.0
+                },
+                "falcata_dense_cpu": {
+                    "e2e_median_s": 7.054433869081549,
+                    "train_median_s": 6.815896796062589,
+                    "bin_median_s": 0.24012540793046355,
+                    "peak_host_rss_mib": 1414.1,
+                    "peak_gpu_mib": null
+                },
+                "falcata_dense_cuda": {
+                    "e2e_median_s": 0.4796238209819421,
+                    "train_median_s": 0.34956160199362785,
+                    "bin_median_s": 0.13006221898831427,
+                    "peak_host_rss_mib": 2720.7,
+                    "peak_gpu_mib": 1683.0
+                },
+                "xgboost_csr_cpu": {
+                    "e2e_median_s": 2.6020135370781645,
+                    "train_median_s": 2.56211559206713,
+                    "bin_median_s": 0.04755519109312445,
+                    "peak_host_rss_mib": 2490.6,
+                    "peak_gpu_mib": null
+                },
+                "xgboost_csr_cuda": {
+                    "e2e_median_s": 0.19309195200912654,
+                    "train_median_s": 0.15183024702128023,
+                    "bin_median_s": 0.041261704987846315,
+                    "peak_host_rss_mib": 2434.6,
+                    "peak_gpu_mib": 1745.0
+                }
+            },
+            "parity_sparse_vs_dense_cpu_max_diff": 0.0,
+            "parity_sparse_vs_dense_cuda_max_diff": 0.0
+        },
+        {
+            "name": "synthetic_68k_cells_10k_genes",
+            "n_cells": 68000,
+            "n_genes": 10000,
+            "nnz": 26654334,
+            "sparsity": 0.96080245,
+            "csr_host_mib": 203.62,
+            "dense_f32_mib": 2593.99,
+            "num_rounds": 100,
+            "methods": {
+                "falcata_anndata_sparse_cpu": {
+                    "e2e_median_s": 16.647324378951453,
+                    "train_median_s": 15.78770721401088,
+                    "bin_median_s": 0.8250877789687365,
+                    "peak_host_rss_mib": 2725.8,
+                    "peak_gpu_mib": null
+                },
+                "falcata_anndata_sparse_cuda": {
+                    "e2e_median_s": 2.28366829699371,
+                    "train_median_s": 1.8833828460192308,
+                    "bin_median_s": 0.3853515860391781,
+                    "peak_host_rss_mib": 3640.3,
+                    "peak_gpu_mib": 2354.0
+                },
+                "falcata_unbundled_sparse_cuda": {
+                    "e2e_median_s": 2.1457655609119684,
+                    "train_median_s": 1.9550190729787573,
+                    "bin_median_s": 0.23520835698582232,
+                    "peak_host_rss_mib": 3794.4,
+                    "peak_gpu_mib": 2360.0
+                },
+                "xgboost_csr_cpu": {
+                    "e2e_median_s": 19.774698058026843,
+                    "train_median_s": 19.638254284043796,
+                    "bin_median_s": 0.1372003040742129,
+                    "peak_host_rss_mib": 4861.6,
+                    "peak_gpu_mib": null
+                },
+                "xgboost_csr_cuda": {
+                    "e2e_median_s": 0.5305035550845787,
+                    "train_median_s": 0.3997370369033888,
+                    "bin_median_s": 0.13155616505537182,
+                    "peak_host_rss_mib": 4458.2,
+                    "peak_gpu_mib": 1790.0
+                }
+            }
+        },
+        {
+            "name": "synthetic_1M_cells_2k_genes",
+            "n_cells": 1000000,
+            "n_genes": 2000,
+            "nnz": 97545725,
+            "sparsity": 0.9512271375,
+            "csr_host_mib": 748.03,
+            "dense_f32_mib": 7629.39,
+            "num_rounds": 50,
+            "methods": {
+                "falcata_anndata_sparse_cpu": {
+                    "e2e_median_s": 9.652370859053917,
+                    "train_median_s": 9.128237541066483,
+                    "bin_median_s": 0.5499438380356878,
+                    "peak_host_rss_mib": 4860.7,
+                    "peak_gpu_mib": null
+                },
+                "falcata_anndata_sparse_cuda": {
+                    "e2e_median_s": 3.0670575100230053,
+                    "train_median_s": 2.6529774690279737,
+                    "bin_median_s": 0.4185106920776889,
+                    "peak_host_rss_mib": 5470.6,
+                    "peak_gpu_mib": 3637.0
+                },
+                "falcata_unbundled_sparse_cuda": {
+                    "e2e_median_s": 3.026459018001333,
+                    "train_median_s": 2.661485265009105,
+                    "bin_median_s": 0.3649737529922277,
+                    "peak_host_rss_mib": 5484.0,
+                    "peak_gpu_mib": 3614.0
+                },
+                "xgboost_csr_cpu": {
+                    "e2e_median_s": 18.664932522922754,
+                    "train_median_s": 18.108824924915098,
+                    "bin_median_s": 0.5561075980076566,
+                    "peak_host_rss_mib": 7119.6,
+                    "peak_gpu_mib": null
+                },
+                "xgboost_csr_cuda": {
+                    "e2e_median_s": 0.9675715009216219,
+                    "train_median_s": 0.49291538493707776,
+                    "bin_median_s": 0.46435821696650237,
+                    "peak_host_rss_mib": 5910.2,
+                    "peak_gpu_mib": 2007.0
+                }
+            }
+        }
+    ]
+}

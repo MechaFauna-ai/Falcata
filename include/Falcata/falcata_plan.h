@@ -184,6 +184,11 @@ struct FalcataPlan {
   bool rowdata_4bit = true;         // key: rowdata_4bit
   // GPU dense-matrix binning during dataset construction
   bool gpu_construct = true;        // key: gpu_construct
+  // integrated GPUs that read ordinary host memory in place (CUDADeviceSharesHostMemory: Jetson AGX Thor): page-locked
+  // host blocks are registered malloc memory instead of cudaHostAlloc's, and huge-page-aligned dense 8/16/32-bit host
+  // bin columns in Dataset are aliased zero-copy by CUDAColumnData instead of copied to device memory. No effect on any
+  // other device. Off: the discrete-GPU handling. Only where bytes live changes: bit-identical.
+  bool unified_memory = true;       // key: unified_memory
   // GPU binning: the page-locked staging blocks stay in a process-wide pool for
   // the next construct (off: page-locked and freed by every construct). Holds
   // the ring (~1.5 GB on the Numerai split) after the first construct.
@@ -409,7 +414,7 @@ struct FalcataPlan {
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
   // non-quantized fp64 split finder (level and per-leaf): run one thread per numerical (task, leaf) when the
-  // launch saturates the device SMs (total_blocks >= sm_count), with warp-padded direction-grouped task order
+  // launch saturates the device SMs (total_blocks >= sm_count, twice that on an integrated GPU), with warp-padded direction-grouped task order
   // and certified fp32 SplitGainBoundsF32 pruning (indirect device graphs, mixed numerical + categorical where
   // only categorical tasks run in the block kernel, max_delta_step, and L1/path_smooth on the per-leaf path).
   // Same scan order, tie-break and outputs: bit-identical.
@@ -814,7 +819,9 @@ struct FalcataPlan {
   // per 1024-row chunk sums 32 rows per lane, instead of one 1024-thread block
   // per chunk with one row per thread and two block reductions. Each chunk's
   // integer sums, and so every per-chunk partial the final reduction reads,
-  // are the same. Bit-identical.
+  // are the same. Bit-identical. Non-quantized fp64 root sums, on integrated GPUs only: a lane sums 32
+  // consecutive rows in the order the block's shuffle reduction adds them,
+  // with a fifth of its fp64 additions. Bit-identical.
   bool root_sums_warp = true;       // key: root_sums_warp
   // quantized gradient discretizer's per-chunk min/max: one warp per chunk of
   // 1024 rows runs the block reduction's shuffle trees itself (the 32 per-warp
@@ -1159,8 +1166,8 @@ struct FalcataPlan {
 
   // --- baked tuning constants (no keys) ------------------------------------
   int batch_construct_min_rows_per_thread = 64;
-  // under quantized training the tree learner's Init scales the floor by the device's SM count / 170 (the RTX 5090
-  // it was tuned on), clamped to [10, 5120]; the runtime tuner that probed it per tree was removed 2026-10-15
+  // the tree learner's Init scales the floor by the device's SM count / 170 (the RTX 5090 it was tuned on),
+  // clamped to [10, 5120]; the runtime tuner that probed it per tree was removed 2026-10-15
   int batch_construct_saturation_floor = 160;
   // quant small-leaf direct-kernel row threshold (0 = off). Behavior-
   // preserving at any value (order-invariant integer atomics).
@@ -1254,6 +1261,8 @@ struct FalcataPlan {
   FALCATA_EXPORT static FalcataPlan& Mutable();
   /*! \brief The process-global plan, as consumers read it. */
   static const FalcataPlan& Get() { return Mutable(); }
+  /*! \brief Thread-safe read of the process-global unified_memory flag synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static bool ReadUnifiedMemory();
 
   /*!
    * \brief Resolve the global plan from a parsed Config. Called from

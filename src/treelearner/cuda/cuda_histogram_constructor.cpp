@@ -30,6 +30,15 @@ namespace Falcata {
 
 namespace {
 
+constexpr bool RegisterHistogramEligible(bool enabled, bool has_features, uint32_t max_bins) {
+  return enabled && has_features && max_bins <= 8;
+}
+
+static_assert(RegisterHistogramEligible(true, true, 8));
+static_assert(!RegisterHistogramEligible(true, true, 9));
+static_assert(!RegisterHistogramEligible(false, true, 8));
+static_assert(!RegisterHistogramEligible(true, false, 0));
+
 // FALCATA_CONSTRUCT_COMPACT_QUANT: enable the compact column view for quantized
 // training (default ON). The compact view materializes ONLY the tree's sampled
 // columns into a row-major-in-partition bin matrix and feeds the SAME discretized
@@ -130,7 +139,7 @@ CUDAHistogramConstructor::~CUDAHistogramConstructor() {
     gpuAssert(cudaEventDestroy(prev_tree_done_event_), __FILE__, __LINE__);
   }
   if (prefill_pinned_ != nullptr) {
-    gpuAssert(cudaFreeHost(prefill_pinned_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(prefill_pinned_), __FILE__, __LINE__);
   }
 }
 
@@ -192,7 +201,8 @@ void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, co
       max_num_bin = num_bin;
     }
   }
-  construct_reg_bins_ = reg_hist_enabled && max_num_bin <= 8 && !feature_num_bins_.empty();
+  construct_reg_bins_ = RegisterHistogramEligible(reg_hist_enabled, !feature_num_bins_.empty(), max_num_bin);
+  fixed_hist_planes_ = GetCUDAHardware().integrated;
 }
 
 void LaunchInterleaveGradHessKernel(
@@ -756,7 +766,7 @@ bool CUDAHistogramConstructor::ScanCompactLayout(
     const std::vector<int8_t>& is_feature_used_bytree, CompactLayout* layout) const {
   // Gate: only support the standard dense path (uint8 bins, no large-bin partitions, no sparse).
   // This is what our Numerai workload uses; other paths fall back to the full kernel.
-  if (cuda_row_data_->is_sparse() || cuda_row_data_->bit_type() != 8 ||
+  if (subbyte_col_direct_ || cuda_row_data_->is_sparse() || cuda_row_data_->bit_type() != 8 ||
       cuda_row_data_->NumLargeBinPartition() > 0 ||
       (use_quantized_grad_ && !CompactQuantEnabled())) {
     return false;
@@ -1263,9 +1273,9 @@ void CUDAHistogramConstructor::LaunchCompactFill(
       // grow pinned staging (rare; sizes are KB-scale)
       const size_t need = ((*pin_off + bytes) * 2 + 4095) & ~static_cast<size_t>(4095);
       void* fresh = nullptr;
-      CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, need, cudaHostAllocDefault));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, need));
       if (prefill_pinned_ != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(prefill_pinned_));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(prefill_pinned_));
       }
       prefill_pinned_ = fresh;
       prefill_pinned_bytes_ = need;
@@ -1907,10 +1917,10 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
     }
   };
 
-  // Helper to query effective free VRAM (respecting FALCATA_DEBUG=vramfree=N test cap).
+  // Helper to query effective free VRAM (respecting UMA MemAvailable and FALCATA_DEBUG=vramfree=N test cap).
   auto get_free_vram = [&]() {
     size_t free_b = 0, total_b = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_b, &total_b));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_b, &total_b));
     const int64_t cap_mib = FalcataDebug().vramfree_mib;
     if (cap_mib >= 0) {
       free_b = std::min(free_b, static_cast<size_t>(cap_mib) << 20);
@@ -2330,9 +2340,9 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
   if (total_pinned_bytes > prefill_pinned_bytes_) {
     const size_t need = (total_pinned_bytes * 2 + 4095) & ~static_cast<size_t>(4095);
     void* fresh = nullptr;
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, need, cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, need));
     if (prefill_pinned_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(prefill_pinned_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(prefill_pinned_));
     }
     prefill_pinned_ = fresh;
     prefill_pinned_bytes_ = need;
@@ -2710,6 +2720,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
   colmajor_pad_ = 0;
   full_view_.Clear();
   colmajor_direct_ = cuda_row_data_->dense_4bit_columns_only();
+  InitSubByteDirect(train_data, share_state);
   InitCountConstruct();
 
   // one 16-byte-aligned int32 region of BitChangePairStride(num_total_bin_) entries per histogram pipeline
@@ -2831,12 +2842,12 @@ void CUDAHistogramConstructor::ChooseViewRegime(const size_t reserve_bytes, cons
     return;
   }
   const bool initial = colmajor_bin_.Size() == 0 && full_view_.Size() == 0;
-  // Does the compact regime fit? Deterministic: its sizes against what cudaMemGetInfo reports free now, plus what
-  // the views hold now (a regime change frees them first), plus the reserve the tree learner computed for
-  // everything it can still allocate. FALCATA_DEBUG=vramfree=N caps the free figure, for tests.
+  // Does the compact regime fit? Compare its sizes against QueryAvailableGPUMemory (cudaMemGetInfo on discrete
+  // GPUs, capped by Linux MemAvailable - 1 GiB on integrated UMA hosts), plus what the views hold now (a regime
+  // change frees them first), plus the reserve the tree learner computed. FALCATA_DEBUG=vramfree=N caps it for tests.
   const CompactRegimeBytes need = CompactRegimeNeed(one_byte_split_view);
   size_t free_b = 0, total_b = 0;
-  CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_b, &total_b));
+  CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_b, &total_b));
   const int64_t cap_mib = FalcataDebug().vramfree_mib;
   if (cap_mib >= 0) {
     free_b = std::min(free_b, static_cast<size_t>(cap_mib) << 20);
@@ -3122,7 +3133,7 @@ bool CUDAHistogramConstructor::InitColMajorFill(const size_t reserve_bytes) {
   const size_t cap = cap_mib >= 0 ? static_cast<size_t>(cap_mib) << 20 : std::numeric_limits<size_t>::max();
   auto free_bytes = [](size_t limit) {
     size_t free_b = 0, total_b = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_b, &total_b));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_b, &total_b));
     return std::min(free_b, limit);
   };
   constexpr size_t kMiB = 1ULL << 20;
@@ -3537,13 +3548,54 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   InitFixMFBMask();
   // the tree learner chooses the regime for the new data (ChooseViewRegime)
   colmajor_direct_ = cuda_row_data_->dense_4bit_columns_only();
+  InitSubByteDirect(train_data, share_states);
   InitCountConstruct();
+}
+
+void CUDAHistogramConstructor::InitSubByteDirect(const Dataset* train_data,
+                                                 const TrainingShareStates* share_state) {
+  subbyte_col_direct_ = false;
+  sb_num_columns_ = 0;
+  d_sb_col_ptrs_.Clear();
+  d_sb_col_bt_.Clear();
+  d_sb_col_hist_off_.Clear();
+  d_sb_col_num_bin_.Clear();
+  if (cuda_row_data_ == nullptr || train_data == nullptr || share_state == nullptr ||
+      !cuda_row_data_->subbyte_columns_only() || !train_data->has_cuda_column_data()) {
+    return;
+  }
+  const CUDAColumnData* col_data = train_data->cuda_column_data();
+  const auto& col_hist_offsets = share_state->column_hist_offsets();
+  const int num_cols = col_data->num_columns();
+  if (num_cols <= 0 || static_cast<int>(col_hist_offsets.size()) < num_cols + 1) {
+    return;
+  }
+  std::vector<const uint8_t*> ptrs(static_cast<size_t>(num_cols), nullptr);
+  std::vector<uint8_t> bts(static_cast<size_t>(num_cols), 0u);
+  std::vector<uint32_t> hoffs(static_cast<size_t>(num_cols), 0u);
+  std::vector<uint32_t> nbins(static_cast<size_t>(num_cols), 0u);
+  for (int c = 0; c < num_cols; ++c) {
+    ptrs[static_cast<size_t>(c)] = col_data->OriginalColumnPointer(c);
+    bts[static_cast<size_t>(c)] = col_data->original_column_bit_type(c);
+    hoffs[static_cast<size_t>(c)] = col_hist_offsets[static_cast<size_t>(c)];
+    nbins[static_cast<size_t>(c)] = col_hist_offsets[static_cast<size_t>(c) + 1] - col_hist_offsets[static_cast<size_t>(c)];
+    if (ptrs[static_cast<size_t>(c)] == nullptr) {
+      return;
+    }
+  }
+  d_sb_col_ptrs_.InitFromHostVector(ptrs);
+  d_sb_col_bt_.InitFromHostVector(bts);
+  d_sb_col_hist_off_.InitFromHostVector(hoffs);
+  d_sb_col_num_bin_.InitFromHostVector(nbins);
+  sb_num_columns_ = num_cols;
+  subbyte_col_direct_ = true;
 }
 
 void CUDAHistogramConstructor::InitDense8BitColPtrs(const Dataset* train_data) {
   dense_8bit_col_ptrs_.clear();
   dense_8bit_col_bit_types_.clear();
   if (cuda_row_data_ == nullptr || train_data == nullptr || cuda_row_data_->is_sparse() ||
+      cuda_row_data_->subbyte_columns_only() ||
       cuda_row_data_->bit_type() != 8 || cuda_row_data_->is_4bit_packed() ||
       !train_data->has_cuda_column_data()) {
     return;

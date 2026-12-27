@@ -565,6 +565,26 @@ class GBDT : public GBDTBase {
                                   const PredictRange& range) const override;
   void PredictInteractionsInRange(const double* features, double* output,
                                   const PredictRange& range) const override;
+  void PartialDependenceRecursion(const int32_t* target_features,
+                                  int num_target_features,
+                                  const double* grid_values,
+                                  int num_grid_points,
+                                  const PredictRange& range,
+                                  double* out) const override;
+  void PartialDependenceBrute(const int32_t* target_features,
+                              int num_target_features,
+                              const double* grid_values,
+                              int num_grid_points,
+                              const void* data,
+                              int data_type,
+                              int64_t nrow,
+                              int32_t ncol,
+                              int64_t row_stride,
+                              int64_t col_stride,
+                              const double* sample_weight,
+                              bool raw_score,
+                              const PredictRange& range,
+                              double* out) const override;
   void PredictDenseBatchInRange(const double* const* rows, int num_rows, double* output,
                                 bool is_raw_score, const PredictionEarlyStopInstance* early_stop,
                                 const PredictRange& range) const override;
@@ -585,6 +605,21 @@ class GBDT : public GBDTBase {
   TreeRangeView TreesInRange(const PredictRange& range) const override;
   TreeRangeView RangeShape(const PredictRange& range) const override;
   void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
+  void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const override {
+    const int k = num_class_;
+    if (objective_function_ == nullptr) {
+      const int64_t total = num_rows * static_cast<int64_t>(k);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (total >= 4096)
+      for (int64_t i = 0; i < total; ++i) {
+        out_scores[i] = raw_scores[i];
+      }
+      return;
+    }
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_rows >= 1024)
+    for (int64_t i = 0; i < num_rows; ++i) {
+      objective_function_->ConvertOutput(raw_scores + i * k, out_scores + i * k);
+    }
+  }
   bool HasOutputConversion() const override { return average_output_ || objective_function_ != nullptr; }
   OutputConversion DescribeOutputConversion(const PredictRange& range) const override;
   /*! \brief the range set by the last InitPredict (the legacy, model-wide prediction state) */
@@ -1383,6 +1418,7 @@ class GBDT : public GBDTBase {
     size_t view_idx = 0;
     bool active = false;
     bool swapped_learner = false;
+    bool sync_cegb_on_exit = false;
     const Dataset* orig_train_data = nullptr;
 
     ScopedFeatureViewGuard(GBDT* gbdt, int iter);
