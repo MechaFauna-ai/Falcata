@@ -180,6 +180,8 @@ def main() -> None:
     lines = [
         "# Feature 10 Benchmark: `scDblFinder` Doublet Detection Engine Swap",
         "",
+        "> **Data:** every dataset here is simulated by the script, not one of the 16 labelled datasets of Xi and Li (2021).",
+        "",
         f"- **CPU**: `{_cpu_name()}` ({N_THREADS} threads)",
         f"- **GPU**: `{_gpu_name()}`",
         f"- **Reference**: `xgboost` `{xgb.__version__}`",
