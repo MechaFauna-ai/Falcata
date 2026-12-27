@@ -34,8 +34,14 @@ def run(args):
     )
     y = np.load(args.data / "y_train.npy")[: len(x)].ravel()
     sparse = csr_matrix(np.where(np.abs(x) < 1, 0, x))
+    failures = []
     for case in ("dense", "root", "rf", "sparse", "cv", "shap", "saved"):
-        run_case(args, job, x, y, sparse, case)
+        try:
+            run_case(args, job, x, y, sparse, case)
+        except AssertionError as error:
+            failures.append((case, str(error)))
+    if failures:
+        raise AssertionError(failures)
 
 
 def run_case(args, job, x, y, sparse, case):
@@ -47,6 +53,10 @@ def run_case(args, job, x, y, sparse, case):
         "seed": 1197,
         "deterministic": args.device == "cpu",
     }
+    if args.device == "cpu":
+        config.update(force_col_wise=True)
+    elif args.parity:
+        config.update(cuda_plan="auto,nonquant_deterministic:on")
     if case == "rf":
         config.update(
             boosting_type="rf",
@@ -74,17 +84,24 @@ def run_case(args, job, x, y, sparse, case):
     else:
         model, fit = timed(lambda: flc.train(config, data, num_boost_round=args.rounds))
         models = [model]
+    sample = features[:1024]
+    route = "cpu" if case in ("shap", "sparse") else args.device
     load = 0
     if case == "saved":
+        before = models[0].predict(sample, device=route, num_threads=args.threads)
         path = str(args.output / "model.txt")
         models[0].save_model(path)
         models[0], load = timed(lambda: flc.Booster(model_file=path))
-    sample = x[:1024]
     for state in ("first", "warm"):
         pred, predict = timed(
             lambda: np.mean(
                 [
-                    m.predict(sample, device=args.device, pred_contrib=case == "shap")
+                    m.predict(
+                        sample,
+                        device=route,
+                        num_threads=args.threads,
+                        pred_contrib=case == "shap",
+                    )
                     for m in models
                 ],
                 axis=0,
@@ -94,17 +111,13 @@ def run_case(args, job, x, y, sparse, case):
             raise ValueError(case)
         name = f"{case}-{state}.npy"
         np.save(args.output / name, pred)
-        if args.reference:
-            expected = np.load(args.reference / name)
-            if args.device == "cpu":
-                np.testing.assert_array_equal(pred, expected)
-            else:
-                np.testing.assert_allclose(pred, expected, rtol=1e-5, atol=1e-6)
         record = {
             "job": job,
             "revision": args.revision,
             "case": case,
-            "route": args.device,
+            "train_route": args.device,
+            "predict_route": route,
+            "parity_mode": args.parity,
             "threads": args.threads,
             "rows": len(x),
             "rounds": args.rounds,
@@ -113,13 +126,24 @@ def run_case(args, job, x, y, sparse, case):
             "fit_ms": fit,
             "load_ms": load,
             "predict_ms": predict,
-            "peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
         print(json.dumps(record), flush=True)
+        if case == "saved":
+            np.testing.assert_allclose(pred, before, rtol=1e-5, atol=1e-6)
+        if args.reference:
+            expected = np.load(args.reference / name)
+            if args.device == "cpu" or args.parity:
+                np.testing.assert_array_equal(pred, expected)
+            else:
+                np.testing.assert_allclose(pred, expected, rtol=1e-5, atol=1e-6)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--parity", action="store_true", help="Pin deterministic nonquant CUDA plan"
+    )
     parser.add_argument("data", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--reference", type=Path)
