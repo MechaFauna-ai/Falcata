@@ -16,6 +16,10 @@
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/threading.h>
 
+#ifdef USE_METAL
+#include <unistd.h>
+#endif  // USE_METAL
+
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -41,7 +45,11 @@
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
+#include <cstdlib>
+#include <exception>
+#include <thread>
 #include "boosting/gbdt.h"
+#include "boosting/metal/metal_ensemble_aggregate.hpp"
 #include "boosting/metal/metal_predictor.hpp"
 #include "boosting/metal/metal_vector_predictor.hpp"
 #endif  // USE_METAL
@@ -4196,11 +4204,99 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
     return;
   }
   const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
-  if (gbdt == nullptr ||
-      gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
-      gbdt->GetObliquePool() != nullptr) {
+  if (gbdt == nullptr) {
     PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                             nrow, ncol, is_row_major, config, out_result, out_len);
+    return;
+  }
+  const EmbeddedCatCTRPool* ctr_pool = gbdt->GetCatCTRPool();
+  const EmbeddedFeaturePool* fp_pool = gbdt->GetFeaturePool();
+  const EmbeddedObliquePool* oblique_pool = gbdt->GetObliquePool();
+  const bool has_embedded_pools = (ctr_pool != nullptr || fp_pool != nullptr || oblique_pool != nullptr);
+  if (has_embedded_pools) {
+    if (gbdt->LeafValueDim() != 1 ||
+        (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64)) {
+      PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
+                              nrow, ncol, is_row_major, config, out_result, out_len);
+      return;
+    }
+    const MetalEarlyStopConfig early_stop = BuildMetalEarlyStopConfig(boosting_.get(), config, predict_type);
+    {
+      std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
+      if (metal_predictor_ == nullptr) {
+        metal_predictor_.reset(new MetalPredictor(gbdt));
+      }
+    }
+    const int total_features = gbdt->MaxFeatureIdx() + 1;
+    const int p_raw = (ctr_pool != nullptr)
+                          ? ctr_pool->num_raw_features
+                          : ((fp_pool != nullptr) ? fp_pool->num_input_features : oblique_pool->num_raw_features);
+    if (total_features <= 0 || ncol < p_raw || !metal_predictor_->CanPredict(predict_type, num_iteration)) {
+      PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
+                              nrow, ncol, is_row_major, config, out_result, out_len);
+      return;
+    }
+    const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+    const bool is_contrib = (predict_type == C_API_PREDICT_CONTRIB);
+    if (is_contrib) {
+      (void)boosting_->ResolvePredictRange(start_iteration, num_iteration, true);
+    }
+    const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, false);
+    const int64_t total_out = CheckedMulI64(per_row, nrow, "FLC_BoosterPredictForMatMetal");
+
+    const bool use_f32_embed = (data_type == C_API_DTYPE_FLOAT32) && !is_leaf && !is_contrib &&
+                               (early_stop.mode == 0) && boosting_->SupportsDenseFloatPredict();
+    const bool need_sanitize =
+        (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+        boosting_->NeedsZeroThresholdSanitize();
+    const int n_omp_threads = OMP_NUM_THREADS();
+    const size_t elem_bytes = use_f32_embed ? sizeof(float) : sizeof(double);
+    constexpr int64_t kMaxAugChunkBytes = 64LL << 20;
+    const int64_t max_chunk_rows = std::max<int64_t>(
+        1, kMaxAugChunkBytes / (static_cast<int64_t>(total_features) * static_cast<int64_t>(elem_bytes)));
+    const int32_t chunk_rows = static_cast<int32_t>(std::min<int64_t>(nrow, max_chunk_rows));
+    if (use_f32_embed) {
+      std::vector<float> aug_f32(static_cast<size_t>(chunk_rows) * static_cast<size_t>(total_features));
+      const float* src_f32 = reinterpret_cast<const float*>(data);
+      for (int32_t r0 = 0; r0 < nrow; r0 += chunk_rows) {
+        const int32_t nr = std::min<int32_t>(chunk_rows, nrow - r0);
+        OMP_INIT_EX();
+        #pragma omp parallel for schedule(static) num_threads(n_omp_threads) if (nr >= 256)
+        for (int32_t r = 0; r < nr; ++r) {
+          OMP_LOOP_EX_BEGIN();
+          FillDenseEmbeddedRowFloat(
+              ctr_pool, fp_pool, oblique_pool, src_f32, nrow, ncol, is_row_major, r0 + r,
+              aug_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(total_features));
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+        metal_predictor_->Predict(
+            aug_f32.data(), C_API_DTYPE_FLOAT32, nr, total_features, /*is_row_major=*/1,
+            predict_type, start_iteration, num_iteration, config.deterministic, early_stop,
+            out_result + static_cast<size_t>(r0) * static_cast<size_t>(per_row));
+      }
+    } else {
+      std::vector<double> aug_f64(static_cast<size_t>(chunk_rows) * static_cast<size_t>(total_features));
+      for (int32_t r0 = 0; r0 < nrow; r0 += chunk_rows) {
+        const int32_t nr = std::min<int32_t>(chunk_rows, nrow - r0);
+        OMP_INIT_EX();
+        #pragma omp parallel for schedule(static) num_threads(n_omp_threads) if (nr >= 256)
+        for (int32_t r = 0; r < nr; ++r) {
+          OMP_LOOP_EX_BEGIN();
+          FillDenseEmbeddedRowDouble(
+              ctr_pool, fp_pool, oblique_pool, data, data_type, nrow, ncol, is_row_major, r0 + r,
+              need_sanitize, total_features,
+              aug_f64.data() + static_cast<size_t>(r) * static_cast<size_t>(total_features));
+          OMP_LOOP_EX_END();
+        }
+        OMP_THROW_EX();
+        metal_predictor_->Predict(
+            aug_f64.data(), C_API_DTYPE_FLOAT64, nr, total_features, /*is_row_major=*/1,
+            predict_type, start_iteration, num_iteration, config.deterministic, early_stop,
+            out_result + static_cast<size_t>(r0) * static_cast<size_t>(per_row));
+      }
+    }
+    *out_len = total_out;
     return;
   }
   if (gbdt->LeafValueDim() > 1) {
@@ -5575,10 +5671,64 @@ int FLC_BoostersPredictForMatMetal(int num_jobs,
     locks.push_back(b->SharedLock());
   }
 
-  for (int i = 0; i < num_jobs; ++i) {
-    reinterpret_cast<const Booster*>(handles[i])->PredictMetalUnlocked(
-        start_iteration[i], num_iteration[i], predict_type, data[i], data_type,
-        nrow[i], ncol[i], is_row_major[i], config, out_result[i], &out_len[i]);
+  const int orig_omp = config.num_threads;
+  const int eff_omp = (orig_omp > 0) ? orig_omp : OMP_NUM_THREADS();
+  const int num_workers = std::min(num_jobs, std::min(4, std::max(1, eff_omp)));
+  if (num_workers <= 1) {
+    for (int i = 0; i < num_jobs; ++i) {
+      reinterpret_cast<const Booster*>(handles[i])->PredictMetalUnlocked(
+          start_iteration[i], num_iteration[i], predict_type, data[i], data_type,
+          nrow[i], ncol[i], is_row_major[i], config, out_result[i], &out_len[i]);
+    }
+  } else {
+    struct OmpRestoreGuard {
+      int prev;
+      ~OmpRestoreGuard() { OMP_SET_NUM_THREADS(prev); }
+    } omp_guard{orig_omp};
+    OMP_SET_NUM_THREADS(std::max(1, eff_omp / num_workers));
+
+    std::atomic<int> next_job{0};
+    std::mutex err_mtx;
+    std::exception_ptr first_err;
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(num_workers));
+    struct ThreadJoinGuard {
+      std::vector<std::thread>* vec;
+      ~ThreadJoinGuard() {
+        for (auto& t : *vec) {
+          if (t.joinable()) t.join();
+        }
+      }
+    } join_guard{&workers};
+    for (int w = 0; w < num_workers; ++w) {
+      workers.emplace_back([&]() {
+        while (true) {
+          const int i = next_job.fetch_add(1, std::memory_order_relaxed);
+          if (i >= num_jobs) break;
+          {
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (first_err != nullptr) break;
+          }
+          try {
+            reinterpret_cast<const Booster*>(handles[i])->PredictMetalUnlocked(
+                start_iteration[i], num_iteration[i], predict_type, data[i], data_type,
+                nrow[i], ncol[i], is_row_major[i], config, out_result[i], &out_len[i]);
+          } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mtx);
+            if (first_err == nullptr) {
+              first_err = std::current_exception();
+            }
+            break;
+          }
+        }
+      });
+    }
+    for (auto& t : workers) {
+      if (t.joinable()) t.join();
+    }
+    if (first_err != nullptr) {
+      std::rethrow_exception(first_err);
+    }
   }
 #endif  // USE_METAL
   API_END();
@@ -5987,7 +6137,19 @@ int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
     const int64_t max_rows = std::max<int64_t>(1, kMaxScratchElems / static_cast<int64_t>(num_members));
     chunk_rows = std::min<int64_t>(nrow, max_rows);
   }
-  std::vector<double> raw_buf(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_members));
+  // Page-aligned raw-margin scratch buffer so Metal GPU aggregation wraps it zero-copy (NoCopy) on UMA.
+  const size_t raw_buf_bytes =
+      static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_members) * sizeof(double);
+  const size_t page_size = static_cast<size_t>(getpagesize());
+  const size_t aligned_raw_bytes = ((raw_buf_bytes + page_size - 1) / page_size) * page_size;
+  struct AlignedFree {
+    void operator()(double* p) const { std::free(p); }
+  };
+  void* raw_mem = nullptr;
+  if (posix_memalign(&raw_mem, page_size, std::max(page_size, aligned_raw_bytes)) != 0 || raw_mem == nullptr) {
+    Log::Fatal("%s: failed to allocate %zu bytes for raw prediction scratch buffer", api_name, aligned_raw_bytes);
+  }
+  std::unique_ptr<double, AlignedFree> raw_buf(reinterpret_cast<double*>(raw_mem));
 
   for (int64_t r0 = 0; r0 < nrow; r0 += chunk_rows) {
     const int64_t nr = std::min<int64_t>(chunk_rows, nrow - r0);
@@ -6000,16 +6162,25 @@ int FLC_BoosterPredictEnsembleAggMetal(BoosterHandle handle,
     ref_booster->PredictMetalUnlocked(
         start_iteration, num_iteration, C_API_PREDICT_RAW_SCORE,
         chunk_data, data_type, static_cast<int32_t>(nr), ncol, is_row_major,
-        config, raw_buf.data(), &raw_len);
+        config, raw_buf.get(), &raw_len);
     CHECK_EQ(raw_len, nr * static_cast<int64_t>(num_members));
     double* chunk_out =
         out_result + ((agg_mode == Falcata::kEnsembleAggMembers)
                           ? (static_cast<size_t>(r0) * static_cast<size_t>(num_members))
                           : static_cast<size_t>(r0));
-    Falcata::EnsembleAggregatePredictions(
-        raw_buf.data(), nr, num_members, agg_mode, is_binary, raw_score,
-        weights, prior_deltas, sigmoids, /*is_device=*/0, /*device_id=*/-1,
-        /*cuda_stream=*/nullptr, config.num_threads, chunk_out, member_scales, api_name);
+    // Preserve bit-exact sequential FP64 aggregation when deterministic=true;
+    // otherwise offload large batches to zero-copy Metal GPU double-double aggregation.
+    const bool agg_done_metal =
+        !config.deterministic &&
+        Falcata::EnsembleAggregatePredictionsMetal(
+            raw_buf.get(), nr, num_members, agg_mode, is_binary, raw_score,
+            weights, prior_deltas, sigmoids, member_scales, chunk_out);
+    if (!agg_done_metal) {
+      Falcata::EnsembleAggregatePredictions(
+          raw_buf.get(), nr, num_members, agg_mode, is_binary, raw_score,
+          weights, prior_deltas, sigmoids, /*is_device=*/0, /*device_id=*/-1,
+          /*cuda_stream=*/nullptr, config.num_threads, chunk_out, member_scales, api_name);
+    }
   }
 #endif  // USE_METAL
   API_END();
