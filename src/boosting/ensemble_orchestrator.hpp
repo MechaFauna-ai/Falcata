@@ -110,8 +110,8 @@ struct Stage1HalvingResult {
 /*!
  * \brief Execute repeated-CV tree training for a homogeneous group of families natively in C++/CUDA.
  *
- * Dispatches to CUDAEnsembleTrainer::TrainMultiGPU (when is_cuda && USE_CUDA), TrainEnsembleCPU
- * (when !is_cuda or CUDA unavailable), or TrainEnsembleFoldMembers (when use_fold_members is true),
+ * Dispatches to CUDAEnsembleTrainer::TrainMultiGPU (when is_cuda; an error without a usable CUDA device),
+ * TrainEnsembleCPU (when !is_cuda), or TrainEnsembleFoldMembers (when use_fold_members is true),
  * handling archetype interleaving under time limits, LPT bucketed packing when unlimited,
  * optional nested per-fold Datasets, per-repeat Tomek masks, optional CV-clean Duan smearing,
  * float64 OOF averaging across completed repeats, and abort-incomplete-repeat semantics.

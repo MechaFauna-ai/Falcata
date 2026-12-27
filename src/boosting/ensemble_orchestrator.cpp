@@ -1274,11 +1274,16 @@ GroupTrainResult TrainEnsembleGroup(
 
   ValidateFoldIds(repeated_fold_ids, cfg.n_repeats, num_data, cfg.nfold);
 
-  bool effective_is_cuda = cfg.is_cuda;
+  // CUDA is only requested explicitly here ("auto" is resolved by the caller), so never fall back to the CPU.
+  const bool effective_is_cuda = cfg.is_cuda;
   if (effective_is_cuda && !HasUsableCUDADevice()) {
-    Log::Warning("FLC_EnsembleTrainGroup: CUDA requested (is_cuda=1) but no usable CUDA device is available; "
-                 "falling back to CPU.");
-    effective_is_cuda = false;
+#ifdef USE_CUDA
+    Log::Fatal("CUDA was requested for ensemble training, but no usable CUDA device is available.");
+#else
+    // the same error as training a single booster with device_type=cuda
+    Log::Fatal("CUDA Tree Learner was not enabled in this build.\n"
+               "Please recompile with CMake option -DUSE_CUDA=1 (NVIDIA GPUs)");
+#endif  // USE_CUDA
   }
 
   const ParamMap base_map = ParseCanonicalParamMap(cfg.base_parameters);

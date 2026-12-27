@@ -8957,8 +8957,8 @@ FALCATA_C_EXPORT int FLC_EnsembleInterleaveByArchetype(
  *
  * Orchestrates repeated-CV tree training for ``num_families`` candidate families sharing a constructed
  * ``Dataset`` (or optional per-fold nested CatCTR ``Dataset``s). Dispatches to
- * ``CUDAEnsembleTrainer::TrainMultiGPU`` (when ``is_cuda != 0`` and CUDA is compiled in),
- * ``TrainEnsembleCPU`` (when ``is_cuda == 0`` or CUDA is unavailable), or ``TrainEnsembleFoldMembers``
+ * ``CUDAEnsembleTrainer::TrainMultiGPU`` (when ``is_cuda != 0``; an error without a usable CUDA device),
+ * ``TrainEnsembleCPU`` (when ``is_cuda == 0``), or ``TrainEnsembleFoldMembers``
  * (when ``use_fold_members != 0``, covering multiclass, alternative regression objectives, sparse
  * oblique trees, and linear trees). Handles archetype interleaving under wall-clock deadlines,
  * LPT bucketed packing when unlimited, per-repeat Tomek masks, optional CV-clean Duan smearing for
@@ -8996,7 +8996,7 @@ FALCATA_C_EXPORT int FLC_EnsembleInterleaveByArchetype(
  * \param tomek_num_features            Number of columns in ``tomek_x`` (0 when ``tomek_x == nullptr``)
  * \param tomek_device_type             Device selector for lazy Tomek computation: 0=auto, 1=cpu, 2=cuda
  * \param batch_mode                    ``0`` = ``all_at_once`` (packed), ``1`` = ``by_family``
- * \param is_cuda                       ``1`` = prefer CUDA (CPU fallback if unavailable), ``0`` = CPU
+ * \param is_cuda                       ``1`` = CUDA (an error if unavailable), ``0`` = CPU
  * \param use_fold_members              ``0`` = batched Ensemble trainer, ``1`` = ``TrainEnsembleFoldMembers``
  * \param num_class                     Number of output classes (>= 1; 1 for regression/binary)
  * \param default_num_iterations        Default boosting iterations (> 0)
@@ -9117,7 +9117,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroup(
  * \param tomek_keep                    Optional length-``num_data`` uint8 Tomek keep mask
  * \param tomek_exempt                  Optional length-``num_data`` uint8 CV-clean Tomek partner-fold mask
  * \param batch_mode                    ``0`` = ``all_at_once``, ``1`` = ``by_family``
- * \param is_cuda                       ``1`` = prefer CUDA (CPU fallback if unavailable), ``0`` = CPU
+ * \param is_cuda                       ``1`` = CUDA (an error if unavailable), ``0`` = CPU
  * \param use_fold_members              ``0`` = batched Ensemble trainer, ``1`` = ``TrainEnsembleFoldMembers``
  * \param num_class                     Number of classes (>= 1)
  * \param default_num_iterations        Ensemble default uncapped iterations (> 0)
