@@ -471,7 +471,8 @@ TEST(CUDAPredictor, CostInputsReportTheSplitNodesPerRow) {
     const Model model(Base("objective=regression num_leaves=" + std::to_string(leaves)), x, y, 12);
     for (const auto& [start, num] : std::vector<std::pair<int, int>>{{0, -1}, {3, 4}, {0, 1}}) {
       const std::vector<double> values = inputs(model, start, num, 3);
-      EXPECT_NEAR(values[0], splits(model, start, num), 1e-9);
+      const double expected = splits(model, start, num);
+      EXPECT_NEAR(values[0], expected, 1e-12 * std::abs(expected));
       if (leaves == 2) {
         EXPECT_EQ(values[0], num <= 0 ? 12 - start : num);
       }
@@ -487,7 +488,8 @@ TEST(CUDAPredictor, CostInputsReportTheSplitNodesPerRow) {
     EXPECT_EQ(inputs(model, 0, -1, 2)[0], -1.0);
     // a model read back from text keeps its row counts, so the same number
     const auto again = Model::FromString(model.Text());
-    EXPECT_NEAR(inputs(*again, 0, -1, 3)[0], splits(model, 0, -1), 1e-9);
+    const double text_expected = splits(model, 0, -1);
+    EXPECT_NEAR(inputs(*again, 0, -1, 3)[0], text_expected, 1e-12 * std::abs(text_expected));
     // a binary model saved without row counts: the mean leaf depth of each tree
     int64_t length = 0;
     char* blob = nullptr;
@@ -500,15 +502,18 @@ TEST(CUDAPredictor, CostInputsReportTheSplitNodesPerRow) {
     ASSERT_EQ(loaded, 0) << FLC_GetLastError();
     std::vector<double> values(3, 0.0);
     EXPECT_EQ(FLC_BoosterCUDAPredictCostInputs(bare, 0, -1, "", 1, values.data()), 0) << FLC_GetLastError();
-    EXPECT_NEAR(values[0], leaf_depths(model), 1e-9);
+    const double depth_expected = leaf_depths(model);
+    EXPECT_NEAR(values[0], depth_expected, 1e-12 * std::abs(depth_expected));
     EXPECT_EQ(FLC_BoosterFree(bare), 0);
   }
   // multiclass: every class's trees count
   const std::vector<float> yk = Digitize(y, {0.33, 0.66});
   const Model multi(Base("objective=multiclass num_class=3"), x, yk, 5);
   EXPECT_EQ(multi.Trees().size(), 15u);
-  EXPECT_NEAR(inputs(multi, 0, -1, 3)[0], splits(multi, 0, -1), 1e-9);
-  EXPECT_NEAR(inputs(multi, 1, 2, 3)[0], splits(multi, 1, 2), 1e-9);
+  const double multi_all = splits(multi, 0, -1);
+  const double multi_slice = splits(multi, 1, 2);
+  EXPECT_NEAR(inputs(multi, 0, -1, 3)[0], multi_all, 1e-12 * std::abs(multi_all));
+  EXPECT_NEAR(inputs(multi, 1, 2, 3)[0], multi_slice, 1e-12 * std::abs(multi_slice));
   // single-leaf trees pass no split node
   const Model flat(Base("objective=regression min_data_in_leaf=10000"), x, y, 3);
   EXPECT_EQ(inputs(flat, 0, -1, 3)[0], 0.0);

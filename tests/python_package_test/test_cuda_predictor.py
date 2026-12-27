@@ -214,6 +214,8 @@ def _pairwise_reference(booster, X, start_iteration=0, num_iteration=-1):
 @requires_cuda
 def test_non_contiguous_and_empty_inputs(zoo):
     booster, X = zoo["multiclass"]
+    reg, X_reg = zoo["regression"]
+    _assert_same(reg, X_reg[:8], pred_leaf=True, num_iteration=1)
     _assert_same(booster, X[::3, :], raw_score=True)
     _assert_same(booster, X[:0], raw_score=True)
     _assert_same(booster, X[:0], pred_leaf=True)
@@ -225,6 +227,24 @@ def test_non_contiguous_and_empty_inputs(zoo):
         np.nan_to_num(X[:200], posinf=100, neginf=-100).astype(np.int16),
         raw_score=True,
     )
+
+
+@requires_cuda
+def test_refused_contributions_raise(zoo):
+    """Linear trees and vector-leaf models raise FalcataError for pred_contrib on CUDA."""
+    linear, X_lin = zoo["linear_tree"]
+    with pytest.raises(lgb.basic.FalcataError, match="linear trees"):
+        linear.predict(X_lin[:10], device="cuda", pred_contrib=True)
+    rng = np.random.default_rng(11)
+    X_vec = rng.normal(size=(120, 4))
+    y_vec = np.column_stack([X_vec[:, 0], X_vec[:, 1]])
+    vector = lgb.train(
+        _base(objective="multi_regression", num_class=2, tree_mode="vector_leaf"),
+        lgb.Dataset(X_vec, y_vec),
+        num_boost_round=2,
+    )
+    with pytest.raises(lgb.basic.FalcataError, match="vector-leaf"):
+        vector.predict(X_vec[:10], device="cuda", pred_contrib=True)
 
 
 # --------------------------------------------------------------------------- device=None on host arrays
