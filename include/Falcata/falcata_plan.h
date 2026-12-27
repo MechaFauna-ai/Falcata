@@ -818,7 +818,9 @@ struct FalcataPlan {
   // per 1024-row chunk sums 32 rows per lane, instead of one 1024-thread block
   // per chunk with one row per thread and two block reductions. Each chunk's
   // integer sums, and so every per-chunk partial the final reduction reads,
-  // are the same. Bit-identical.
+  // are the same. Bit-identical. Non-quantized fp64 root sums, on integrated GPUs only: a lane sums 32
+  // consecutive rows in the order the block's shuffle reduction adds them,
+  // with a fifth of its fp64 additions. Bit-identical.
   bool root_sums_warp = true;       // key: root_sums_warp
   // quantized gradient discretizer's per-chunk min/max: one warp per chunk of
   // 1024 rows runs the block reduction's shuffle trees itself (the 32 per-warp

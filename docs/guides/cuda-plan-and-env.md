@@ -218,7 +218,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `shape_memo` | `on` | Memoize `pair_capped_rows` occupancy/carveout choices per launch shape. |
 | `oob_node_table` | `on` | Single-upload 48-byte/node packed table for validation, OOB, DART, and linear-tree leaf routing. |
 | `bagging_fused_scan` | `on` | 3-kernel Philox4x32-10 1-bit L2 ballot mask bagging pipeline. |
-| `root_sums_warp` | `on` | Warp-per-1024-row quantized root sum reduction. |
+| `root_sums_warp` | `on` | Warp-per-1024-row root sum reduction (quantized; on an integrated GPU also non-quantized fp64, in the same order of additions). |
 | `minmax_warp` | `on` | Warp-per-1024-row gradient discretizer min/max reduction. |
 | `const_hess_reads` | `on` | Read row 0's hessian once in discretizer for unweighted constant-hessian objectives. |
 | `const_hess_no_write` | `on` | Skip rewriting constant `1.0f` hessian buffer on subsequent iterations. |
