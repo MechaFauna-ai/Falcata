@@ -66,6 +66,7 @@ OBJECTS = \
     metric/dcg_calculator.o \
     metric/metric.o \
     objective/objective_function.o \
+    ranger/ranger_forest.o \
     network/linker_topo.o \
     network/linkers_mpi.o \
     network/linkers_socket.o \
@@ -94,4 +95,5 @@ OBJECTS = \
     c_api_ensemble_select.o \
     c_api_oblique.o \
     c_api_predict.o \
+    c_api_ranger.o \
     falcata_R.o

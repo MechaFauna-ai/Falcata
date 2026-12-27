@@ -842,6 +842,7 @@ set(
       src/fit_many/fit_many_irf.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
+      src/ranger/ranger_forest.cpp
       src/catset/catset_forest.cpp
       src/conformal/conformal.cpp
       src/io/config_auto.cpp
@@ -1005,6 +1006,7 @@ set(
       src/fit_many/cuda/cuda_fit_many.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
+      src/ranger/cuda/cuda_ranger_forest.cu
       src/catset/cuda/cuda_catset_forest.cu
       src/io/cuda/cuda_column_data.cu
       src/io/cuda/cuda_dense_binner.cu
@@ -1101,6 +1103,7 @@ set(
     src/c_api_fit_many.cpp
     src/c_api_causal.cpp
     src/c_api_survival_forest.cpp
+    src/c_api_ranger.cpp
     src/c_api_catset.cpp
     src/c_api_conformal.cpp
     src/c_api_ibug.cpp

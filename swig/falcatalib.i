@@ -182,6 +182,14 @@
 %ignore FLC_SurvivalForestSaveToBuffer;
 %ignore FLC_SurvivalForestLoadFromFile;
 %ignore FLC_SurvivalForestLoadFromBuffer;
+%ignore FLC_RangerForestFit;
+%ignore FLC_RangerForestFree;
+%ignore FLC_RangerForestGetMeta;
+%ignore FLC_RangerForestGetOutputs;
+%ignore FLC_RangerForestPredict;
+%ignore FLC_RangerForestPredictTerminalNodes;
+%ignore FLC_RangerForestPredictQuantiles;
+%ignore FLC_RangerForestGetTreeInfo;
 %ignore FLC_SurvivalConcordanceIndex;
 %ignore FLC_SurvivalIntegratedBrierScore;
 %ignore FLC_CatSetForestFit;

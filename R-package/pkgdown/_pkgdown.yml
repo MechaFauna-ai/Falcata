@@ -84,6 +84,9 @@ reference:
       - '`lgb.configure_fast_predict`'
       - '`falcata.xgbtrain`'
       - '`falcata.use_in_scDblFinder`'
+      - '`falcata.ranger`'
+      - '`predict.falcata.ranger`'
+      - '`falcata.treeInfo`'
   - title: Saving / Loading Models
     desc: Save and load Falcata models
     contents:
