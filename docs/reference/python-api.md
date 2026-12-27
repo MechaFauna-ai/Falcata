@@ -227,11 +227,12 @@ falcata.predict_many(
     num_iteration=None,
     raw_score=False,
     deterministic=False,
+    device=None,
     **kwargs,
 ) -> List[Any]
 ```
 
-Batches multiple `(booster, data)` prediction jobs on the GPU, copying any shared host input matrix to VRAM only once. See [GPU Inference & `predict_many`](../guides/gpu-inference.md).
+Runs multiple `(booster, data)` prediction jobs in one call. On the GPU, jobs share launches and a shared host input matrix is copied to VRAM only once; on the CPU (`device="cpu"`, or `device=None` without a usable GPU), small jobs run side by side across threads. See [GPU Inference & `predict_many`](../guides/gpu-inference.md).
 
 ---
 

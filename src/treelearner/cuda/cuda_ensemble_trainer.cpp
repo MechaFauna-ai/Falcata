@@ -854,7 +854,8 @@ double CUDAEnsembleTrainer::ComputeMemberRankingNDCGSum(const MemberState& m,
       ndcg_sum += qw;
     } else if (q_cnt > 0) {
       double dcg = 0.0;
-      DCGCalculator::CalDCG(eval_vec, host_labels + q_start, h_scores + off, q_cnt, &dcg, &dcg_ws);
+      DCGCalculator::CalDCG(eval_vec, host_labels + q_start, h_scores + off, q_cnt, &dcg, &dcg_ws,
+                            &ranking_label_gain_);
       ndcg_sum += (dcg * inv_max) * qw;
     }
     off += static_cast<size_t>(q_cnt);
@@ -983,7 +984,8 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
     if (has_fold_masks_ && !host_fold_valid_rows_.empty()) {
       DCGCalculator::Init(label_gain);
       DCGCalculator::CheckMetadata(meta, num_queries);
-      DCGCalculator::CheckLabel(h_labels, num_data_);
+      DCGCalculator::CheckLabel(h_labels, num_data_, &label_gain);
+      ranking_label_gain_ = label_gain;
       ranking_eval_at_ = static_cast<int>(eval_at[0]);
       const std::vector<data_size_t> single_eval = {static_cast<data_size_t>(ranking_eval_at_)};
 
@@ -992,7 +994,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
       for (data_size_t q = 0; q < num_queries; ++q) {
         const data_size_t q_start = q_bounds[q];
         const data_size_t q_cnt = q_bounds[q + 1] - q_start;
-        DCGCalculator::CalMaxDCG(single_eval, h_labels + q_start, q_cnt, &tmp_max_dcg);
+        DCGCalculator::CalMaxDCG(single_eval, h_labels + q_start, q_cnt, &tmp_max_dcg, &label_gain);
         ranking_inv_max_dcgs_[static_cast<size_t>(q)] = (tmp_max_dcg[0] > 0.0) ? (1.0 / tmp_max_dcg[0]) : -1.0;
       }
 

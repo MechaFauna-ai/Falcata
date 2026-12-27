@@ -176,13 +176,13 @@ class LambdarankNDCG : public RankingObjective {
   void Init(const Metadata& metadata, data_size_t num_data) override {
     RankingObjective::Init(metadata, num_data);
     DCGCalculator::CheckMetadata(metadata, num_queries_);
-    DCGCalculator::CheckLabel(label_, num_data_);
+    DCGCalculator::CheckLabel(label_, num_data_, &label_gain_);
     inverse_max_dcgs_.resize(num_queries_);
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (data_size_t i = 0; i < num_queries_; ++i) {
       inverse_max_dcgs_[i] = DCGCalculator::CalMaxDCGAtK(
           truncation_level_, label_ + query_boundaries_[i],
-          query_boundaries_[i + 1] - query_boundaries_[i]);
+          query_boundaries_[i + 1] - query_boundaries_[i], &label_gain_);
 
       if (inverse_max_dcgs_[i] > 0.0) {
         inverse_max_dcgs_[i] = 1.0f / inverse_max_dcgs_[i];
