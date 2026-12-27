@@ -17,6 +17,8 @@
 #include <utility>
 #include <vector>
 
+#include "../predict_device_router.hpp"
+
 namespace Falcata {
 namespace cuda_ebm {
 
@@ -59,6 +61,7 @@ class ScopedCudaDevice {
       EBM_CUDA_CHECK(cudaSetDevice(target_device));
       switched_ = true;
     }
+    CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(target_device);
   }
   ~ScopedCudaDevice() noexcept {
     if (switched_ && prev_device_ >= 0) {
