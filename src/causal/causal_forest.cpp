@@ -1166,7 +1166,19 @@ void FitCausalForest(const float* data_row_major,
   model->default_aggregation = eff_cfg.default_aggregation;
   model->is_binary_treatment = vi.is_binary_raw ? 1 : 0;
   model->has_binary_arm = vi.has_binary_arm ? 1 : 0;
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(eff_cfg.use_cuda, "FitCausalForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(eff_cfg.use_cuda, "FitCausalForest");
+#ifdef USE_METAL
+  // Calibrated Metal-only auto routing (explicit device="metal" always uses Metal):
+  // route small workloads to CPU where multi-core Apple Silicon beats GPU launch overhead.
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      eff_cfg.use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto)) {
+    const int64_t work = static_cast<int64_t>(nrow) * static_cast<int64_t>(ncol) *
+                         static_cast<int64_t>(eff_cfg.num_trees);
+    if (work < 35000000LL) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif  // USE_METAL
   model->device_id = eff_cfg.gpu_device_id;
   model->trained_on_cuda = (resolved_dev == SpecializedDevice::kCUDA);
   model->seed = eff_cfg.seed;
@@ -1227,7 +1239,14 @@ void PredictCausalForest(const CausalForestModel& model,
     Log::Fatal("CausalForest predict: invalid aggregation_mode (%d); expected -1, 0 (grf), or 1 (tree_mean).",
                aggregation_mode);
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictCausalForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictCausalForest");
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      static_cast<int64_t>(nrow) * static_cast<int64_t>(model.num_trees) < 500000LL) {
+    resolved_dev = SpecializedDevice::kCPU;
+  }
+#endif  // USE_METAL
   if (nrow == 0) {
     return;
   }
@@ -1312,7 +1331,14 @@ void EstimateCausalForestATE(const CausalForestModel& model,
   if (eff_agg != kCausalAggGRF && eff_agg != kCausalAggTreeMean) {
     Log::Fatal("CausalForest estimate_ate: invalid aggregation_mode (%d).", aggregation_mode);
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "EstimateCausalForestATE");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "EstimateCausalForestATE");
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal &&
+      use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      static_cast<int64_t>(nrow) * static_cast<int64_t>(model.num_trees) < 500000LL) {
+    resolved_dev = SpecializedDevice::kCPU;
+  }
+#endif  // USE_METAL
   CHECK_NOTNULL(out_ate);
 
   const double nan_val = CausalMath::CFNaN();
@@ -1338,6 +1364,7 @@ void EstimateCausalForestATE(const CausalForestModel& model,
   } else if (resolved_dev == SpecializedDevice::kMetal) {
 #ifdef USE_METAL
     AccumulateATEInfluenceMetal(model, data_row_major, nrow, ncol, eff_agg,
+                                EffectiveThreads(num_threads),
                                 &cate_sum, &valid_rows, &tree_psi_sum, &tree_valid_rows);
 #endif  // USE_METAL
   } else {
