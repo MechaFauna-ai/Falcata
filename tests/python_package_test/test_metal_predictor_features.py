@@ -1,0 +1,439 @@
+"""Tests for Wave 1C Metal predictor features: TreeSHAP, column-major, early-stop, fast deterministic, and pred_leaf."""
+
+from __future__ import annotations
+
+import ctypes
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+import falcata as flc
+from falcata.basic import _LIB, _has_metal_predictor
+
+pytestmark = pytest.mark.skipif(
+    not _has_metal_predictor(),
+    reason="Apple Silicon Metal backend is not available in this build/host",
+)
+
+
+def _train_model(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    objective: str = "regression",
+    num_boost_round: int = 30,
+    categorical_feature: Any = "auto",
+    **extra: Any,
+) -> flc.Booster:
+    params: dict[str, Any] = {
+        "objective": objective,
+        "num_leaves": 31,
+        "learning_rate": 0.08,
+        "verbose": -1,
+        "seed": 42,
+        "num_threads": 4,
+    }
+    params.update(extra)
+    ds_keys = ("max_bin", "zero_as_missing", "use_missing", "verbose")
+    ds_params = {k: v for k, v in params.items() if k in ds_keys}
+    ds = flc.Dataset(X, label=y, categorical_feature=categorical_feature, params=ds_params)
+    return flc.train(params, ds, num_boost_round=num_boost_round)
+
+
+# ---------------------------------------------------------------------------
+# 1. Native Metal GPU TreeSHAP (pred_contrib)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_metal_treeshap_regression_parity_and_efficiency(dtype: Any, deterministic: bool) -> None:
+    rng = np.random.default_rng(101)
+    X_tr = rng.standard_normal((1200, 16)).astype(np.float32)
+    y_tr = 2.0 * X_tr[:, 0] - 1.3 * X_tr[:, 1] + X_tr[:, 2] * X_tr[:, 3] + 0.2 * rng.standard_normal(1200)
+    bst = _train_model(X_tr, y_tr, num_boost_round=40)
+
+    X_te = rng.standard_normal((512, 16)).astype(dtype)
+    cpu_c = bst.predict(X_te, pred_contrib=True, device="cpu")
+    met_c = bst.predict(X_te, pred_contrib=True, device="metal", deterministic=deterministic)
+    raw = bst.predict(X_te, raw_score=True, device="cpu")
+
+    assert met_c.shape == (512, 17)
+    tol = 1e-10 if deterministic else 1e-4
+    np.testing.assert_allclose(met_c, cpu_c, rtol=tol, atol=tol)
+    # SHAP efficiency: sum(phi) + bias == raw prediction
+    np.testing.assert_allclose(met_c.sum(axis=1), raw, rtol=tol, atol=tol)
+
+
+@pytest.mark.parametrize(("objective", "num_class"), [("binary", 1), ("multiclass", 5)])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_metal_treeshap_binary_and_multiclass(objective: str, num_class: int, dtype: Any) -> None:
+    rng = np.random.default_rng(102)
+    n_feat = 14
+    X_tr = rng.standard_normal((1500, n_feat)).astype(np.float32)
+    if num_class == 1:
+        y_tr = (X_tr[:, 0] - 0.7 * X_tr[:, 1] + 0.4 * rng.standard_normal(1500) > 0).astype(np.int32)
+        extra: dict[str, Any] = {}
+    else:
+        logits = X_tr[:, :num_class] + 0.3 * rng.standard_normal((1500, num_class))
+        y_tr = np.argmax(logits, axis=1).astype(np.int32)
+        extra = {"num_class": num_class}
+    bst = _train_model(X_tr, y_tr, objective=objective, num_boost_round=25, **extra)
+
+    X_te = rng.standard_normal((300, n_feat)).astype(dtype)
+    cpu_c = bst.predict(X_te, pred_contrib=True, device="cpu")
+    met_c = bst.predict(X_te, pred_contrib=True, device="metal")
+    raw = bst.predict(X_te, raw_score=True, device="cpu")
+
+    assert met_c.shape == cpu_c.shape
+    np.testing.assert_allclose(met_c, cpu_c, rtol=1e-4, atol=1e-4)
+    if num_class == 1:
+        np.testing.assert_allclose(met_c.sum(axis=1), raw, rtol=1e-4, atol=1e-4)
+    else:
+        reshaped = met_c.reshape(300, num_class, n_feat + 1)
+        np.testing.assert_allclose(reshaped.sum(axis=2), raw, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_metal_treeshap_categoricals_nans_and_missing_modes(dtype: Any) -> None:
+    rng = np.random.default_rng(103)
+    n = 1500
+    X_tr = rng.standard_normal((n, 10)).astype(np.float32)
+    X_tr[:, 2] = rng.integers(0, 12, size=n).astype(np.float32)
+    X_tr[:, 5] = rng.integers(0, 8, size=n).astype(np.float32)
+    # Inject NaNs and zeros
+    X_tr[rng.random(n) < 0.1, 0] = np.nan
+    X_tr[rng.random(n) < 0.2, 1] = 0.0
+    y_tr = (
+        np.nan_to_num(X_tr[:, 0], nan=1.2)
+        + (X_tr[:, 2] % 3) * 0.8
+        - (X_tr[:, 5] == 4).astype(np.float32)
+        + 0.2 * rng.standard_normal(n)
+    )
+
+    for extra in (
+        {"zero_as_missing": False, "use_missing": True},
+        {"zero_as_missing": True, "use_missing": True},
+        {"zero_as_missing": False, "use_missing": False},
+    ):
+        bst = _train_model(X_tr, y_tr, num_boost_round=25, categorical_feature=[2, 5], **extra)
+        X_te = rng.standard_normal((256, 10)).astype(dtype)
+        X_te[:, 2] = rng.integers(0, 14, size=256).astype(dtype)  # includes unseen categories
+        X_te[:, 5] = rng.integers(-1, 9, size=256).astype(dtype)  # includes negative/unseen
+        X_te[rng.random(256) < 0.15, 0] = np.nan
+        X_te[rng.random(256) < 0.25, 1] = 0.0
+
+        cpu_c = bst.predict(X_te, pred_contrib=True, device="cpu")
+        met_c = bst.predict(X_te, pred_contrib=True, device="metal")
+        met_det = bst.predict(X_te, pred_contrib=True, device="metal", deterministic=True)
+        np.testing.assert_allclose(met_c, cpu_c, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(met_det, cpu_c, rtol=1e-10, atol=1e-10)
+
+
+def test_metal_treeshap_wide_features_slices_constant_and_deep_trees() -> None:
+    rng = np.random.default_rng(104)
+    # 1) Wide features (> 64 -> *_dev non-TG phi path) + iteration slicing
+    X_w = rng.standard_normal((1000, 80)).astype(np.float32)
+    y_w = X_w[:, 0] - X_w[:, 40] + X_w[:, 79] + 0.1 * rng.standard_normal(1000)
+    bst_w = _train_model(X_w, y_w, num_boost_round=30)
+    X_te = rng.standard_normal((200, 80)).astype(np.float32)
+    for start_it, num_it in [(0, 30), (5, 15), (10, 1)]:
+        cpu_c = bst_w.predict(X_te, pred_contrib=True, start_iteration=start_it, num_iteration=num_it, device="cpu")
+        met_c = bst_w.predict(X_te, pred_contrib=True, start_iteration=start_it, num_iteration=num_it, device="metal")
+        np.testing.assert_allclose(met_c, cpu_c, rtol=1e-4, atol=1e-4)
+
+    # 2) Constant trees (num_leaves=1 due to min_data_in_leaf > n)
+    bst_const = _train_model(X_w[:100, :8], y_w[:100], num_boost_round=10, min_data_in_leaf=200)
+    cpu_const = bst_const.predict(X_te[:64, :8], pred_contrib=True, device="cpu")
+    met_const = bst_const.predict(X_te[:64, :8], pred_contrib=True, device="metal")
+    np.testing.assert_allclose(met_const, cpu_const, rtol=1e-12, atol=1e-12)
+
+    # 3) Deep trees (> 16 -> d32 path)
+    X_d = rng.standard_normal((2000, 12)).astype(np.float32)
+    y_d = np.sin(X_d[:, 0] * 3.0) + X_d[:, 1] * X_d[:, 2] + 0.05 * rng.standard_normal(2000)
+    bst_d = _train_model(X_d, y_d, num_boost_round=15, num_leaves=127, max_depth=-1, min_data_in_leaf=5)
+    cpu_d = bst_d.predict(X_d[:128], pred_contrib=True, device="cpu")
+    met_d = bst_d.predict(X_d[:128], pred_contrib=True, device="metal")
+    np.testing.assert_allclose(met_d, cpu_d, rtol=1e-4, atol=1e-4)
+
+
+def test_metal_treeshap_linear_fallback_and_falb_without_stats(tmp_path: Path) -> None:
+    rng = np.random.default_rng(105)
+    X = rng.standard_normal((600, 8)).astype(np.float32)
+    y = 2.0 * X[:, 0] + X[:, 1] + 0.1 * rng.standard_normal(600)
+
+    # Linear tree falls back cleanly to CPU: normal predict matches CPU, pred_contrib raises same FalcataError
+    bst_lin = _train_model(X, y, num_boost_round=10, linear_tree=True, num_leaves=15)
+    np.testing.assert_allclose(
+        bst_lin.predict(X[:64], device="metal"), bst_lin.predict(X[:64], device="cpu"), rtol=1e-12, atol=1e-12
+    )
+    with pytest.raises(flc.basic.FalcataError, match="linear"):
+        bst_lin.predict(X[:64], pred_contrib=True, device="metal")
+
+    # Core-only FALB file (no stats) must raise FalcataError cleanly on pred_contrib
+    bst = _train_model(X, y, num_boost_round=10, num_leaves=15)
+    falb_path = tmp_path / "core_only.falb"
+    bst.save_model(str(falb_path), format="falb", with_stats=False)
+    loaded = flc.Booster(model_file=str(falb_path))
+    with pytest.raises(flc.basic.FalcataError, match="stats|count|TreeSHAP|contrib|FALB"):
+        loaded.predict(X[:64], pred_contrib=True, device="metal")
+
+
+def test_metal_choose_predict_device_contrib_routing() -> None:
+    rng = np.random.default_rng(106)
+    X = rng.standard_normal((1000, 20)).astype(np.float32)
+    y = X[:, 0] - X[:, 1] + 0.2 * rng.standard_normal(1000)
+    bst = _train_model(X, y, num_boost_round=50)
+
+    out_flag = ctypes.c_int(0)
+    # Large contrib batch -> Metal
+    ret = _LIB.FLC_BoosterChoosePredictDeviceMetal(
+        bst._handle,
+        ctypes.c_int64(10000),
+        ctypes.c_int32(20),
+        ctypes.c_int(4),
+        ctypes.c_int(3),  # C_API_PREDICT_CONTRIB
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+        ctypes.byref(out_flag),
+    )
+    assert ret == 0
+    assert out_flag.value == 1
+
+    # Tiny contrib batch (1 row * 50 trees = 50 < 2000) -> CPU
+    ret = _LIB.FLC_BoosterChoosePredictDeviceMetal(
+        bst._handle,
+        ctypes.c_int64(1),
+        ctypes.c_int32(20),
+        ctypes.c_int(4),
+        ctypes.c_int(3),
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+        ctypes.byref(out_flag),
+    )
+    assert ret == 0
+    assert out_flag.value == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Native Metal Column-Major (is_row_major=0 / Fortran-order)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_metal_colmajor_all_predict_modes_and_bit_exact_det(dtype: Any) -> None:
+    rng = np.random.default_rng(201)
+    X_tr = rng.standard_normal((1200, 24)).astype(np.float32)
+    y_tr = (X_tr[:, 0] - 0.5 * X_tr[:, 1] + 0.3 * rng.standard_normal(1200) > 0).astype(np.int32)
+    bst = _train_model(X_tr, y_tr, objective="binary", num_boost_round=40)
+
+    X_f = np.asfortranarray(rng.standard_normal((2048, 24)).astype(dtype))
+    assert X_f.flags["F_CONTIGUOUS"]
+    assert not X_f.flags["C_CONTIGUOUS"]
+
+    # Normal + raw
+    np.testing.assert_allclose(bst.predict(X_f, device="metal"), bst.predict(X_f, device="cpu"), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        bst.predict(X_f, raw_score=True, device="metal"),
+        bst.predict(X_f, raw_score=True, device="cpu"),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    # Bit-exact deterministic
+    np.testing.assert_array_equal(
+        bst.predict(X_f, device="metal", deterministic=True),
+        bst.predict(X_f, device="cpu"),
+    )
+    # Leaf index
+    np.testing.assert_array_equal(
+        bst.predict(X_f, pred_leaf=True, device="metal"),
+        bst.predict(X_f, pred_leaf=True, device="cpu"),
+    )
+    # TreeSHAP contrib
+    np.testing.assert_allclose(
+        bst.predict(X_f, pred_contrib=True, device="metal"),
+        bst.predict(X_f, pred_contrib=True, device="cpu"),
+        rtol=1e-4,
+        atol=1e-4,
+    )
+    # Early stop bit-exact
+    np.testing.assert_array_equal(
+        bst.predict(X_f, pred_early_stop=True, pred_early_stop_freq=5, pred_early_stop_margin=1.5, device="metal"),
+        bst.predict(X_f, pred_early_stop=True, pred_early_stop_freq=5, pred_early_stop_margin=1.5, device="cpu"),
+    )
+
+
+def test_metal_colmajor_extra_columns_and_large_page_aligned() -> None:
+    rng = np.random.default_rng(202)
+    X_tr = rng.standard_normal((1000, 16)).astype(np.float32)
+    y_tr = X_tr[:, 0] + 0.5 * X_tr[:, 1] + 0.1 * rng.standard_normal(1000)
+    bst = _train_model(X_tr, y_tr, num_boost_round=30)
+
+    # Extra trailing columns (ncol=25 > num_feature=16)
+    X_extra = np.asfortranarray(rng.standard_normal((1024, 25)).astype(np.float32))
+    cpu_extra = bst.predict(X_extra, predict_disable_shape_check=True, device="cpu")
+    met_extra = bst.predict(X_extra, predict_disable_shape_check=True, device="metal", deterministic=True)
+    np.testing.assert_array_equal(met_extra, cpu_extra)
+
+    # Large (> 4 MiB) Fortran array to exercise zero-copy / staging + tiled transpose
+    X_big = np.asfortranarray(rng.standard_normal((70000, 16)).astype(np.float32))
+    cpu_big = bst.predict(X_big, device="cpu")
+    met_big_fast = bst.predict(X_big, device="metal")
+    met_big_det = bst.predict(X_big, device="metal", deterministic=True)
+    np.testing.assert_allclose(met_big_fast, cpu_big, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(met_big_det, cpu_big)
+
+
+# ---------------------------------------------------------------------------
+# 3. Native Metal pred_early_stop (100% CPU Bit-Exact)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("raw_score", [False, True])
+@pytest.mark.parametrize(("freq", "margin"), [(1, 0.5), (5, 1.5), (10, 0.0), (100, 2.0), (5, 1e9)])
+def test_metal_early_stop_binary_bit_exact(dtype: Any, raw_score: bool, freq: int, margin: float) -> None:
+    rng = np.random.default_rng(301)
+    X_tr = rng.standard_normal((2000, 20)).astype(np.float32)
+    y_tr = (X_tr[:, 0] - 0.8 * X_tr[:, 1] + 0.3 * rng.standard_normal(2000) > 0).astype(np.int32)
+    # Test both shallow (Eytzinger ES) and deep (N8/N16 ES)
+    for max_depth in (6, -1):
+        bst = _train_model(X_tr, y_tr, objective="binary", num_boost_round=60, max_depth=max_depth)
+        X_te = rng.standard_normal((1024, 20)).astype(dtype)
+        X_te[rng.random(1024) < 0.05, 0] = np.nan
+
+        cpu_out = bst.predict(
+            X_te,
+            raw_score=raw_score,
+            pred_early_stop=True,
+            pred_early_stop_freq=freq,
+            pred_early_stop_margin=margin,
+            device="cpu",
+        )
+        met_out = bst.predict(
+            X_te,
+            raw_score=raw_score,
+            pred_early_stop=True,
+            pred_early_stop_freq=freq,
+            pred_early_stop_margin=margin,
+            device="metal",
+        )
+        if freq <= 60:
+            np.testing.assert_array_equal(met_out, cpu_out)
+        else:
+            np.testing.assert_allclose(met_out, cpu_out, rtol=1e-5, atol=1e-5)
+            met_det = bst.predict(
+                X_te,
+                raw_score=raw_score,
+                pred_early_stop=True,
+                pred_early_stop_freq=freq,
+                pred_early_stop_margin=margin,
+                deterministic=True,
+                device="metal",
+            )
+            np.testing.assert_array_equal(met_det, cpu_out)
+
+
+@pytest.mark.parametrize("num_class", [4, 20])  # 4 -> reg path (<=16), 20 -> dev path (>16)
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_metal_early_stop_multiclass_bit_exact(num_class: int, dtype: Any) -> None:
+    rng = np.random.default_rng(302 + num_class)
+    n_feat = 16
+    X_tr = rng.standard_normal((2000, n_feat)).astype(np.float32)
+    X_tr[:, 3] = rng.integers(0, 6, size=2000).astype(np.float32)
+    y_tr = rng.integers(0, num_class, size=2000).astype(np.int32)
+    bst = _train_model(
+        X_tr,
+        y_tr,
+        objective="multiclass",
+        num_class=num_class,
+        num_boost_round=25,
+        categorical_feature=[3],
+        num_leaves=15,
+    )
+
+    X_te = rng.standard_normal((512, n_feat)).astype(dtype)
+    X_te[:, 3] = rng.integers(0, 7, size=512).astype(dtype)
+    for raw_score in (False, True):
+        cpu_out = bst.predict(
+            X_te,
+            raw_score=raw_score,
+            pred_early_stop=True,
+            pred_early_stop_freq=4,
+            pred_early_stop_margin=1.0,
+            device="cpu",
+        )
+        met_out = bst.predict(
+            X_te,
+            raw_score=raw_score,
+            pred_early_stop=True,
+            pred_early_stop_freq=4,
+            pred_early_stop_margin=1.0,
+            device="metal",
+        )
+        np.testing.assert_array_equal(met_out, cpu_out)
+
+
+# ---------------------------------------------------------------------------
+# 4. Faster deterministic=True (100% CPU Bit-Exact including subnormals & NaNs)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("max_depth", [6, -1])
+@pytest.mark.parametrize("n_feat", [12, 50, 96])
+def test_metal_deterministic_bit_exact_and_edge_floats(max_depth: int, n_feat: int) -> None:
+    rng = np.random.default_rng(401 + n_feat)
+    X_tr = rng.standard_normal((1500, n_feat)).astype(np.float32)
+    y_tr = X_tr[:, 0] - 0.5 * X_tr[:, 1] + 0.2 * rng.standard_normal(1500)
+    bst = _train_model(X_tr, y_tr, num_boost_round=80, max_depth=max_depth)
+
+    X_te = rng.standard_normal((1024, n_feat)).astype(np.float32)
+    # Inject IEEE-754 edge values: subnormals, +/-0.0, +/-inf, NaN
+    X_te[0, :] = np.float32(1e-40)
+    X_te[1, :] = np.float32(-1e-40)
+    X_te[2, :] = np.float32(-0.0)
+    X_te[3, :] = np.float32(0.0)
+    X_te[4, :] = np.float32(np.inf)
+    X_te[5, :] = np.float32(-np.inf)
+    X_te[6, :] = np.float32(np.nan)
+    X_te[7, :] = np.float32(1e-36)
+
+    cpu_out = bst.predict(X_te, device="cpu")
+    met_det = bst.predict(X_te, device="metal", deterministic=True)
+    np.testing.assert_array_equal(met_det, cpu_out)
+
+
+def test_metal_deterministic_multiclass_eytzinger_bit_exact() -> None:
+    rng = np.random.default_rng(402)
+    X_tr = rng.standard_normal((1500, 20)).astype(np.float32)
+    y_tr = np.argmax(X_tr[:, :5], axis=1).astype(np.int32)
+    bst = _train_model(X_tr, y_tr, objective="multiclass", num_class=5, num_boost_round=30, max_depth=6)
+
+    X_te = rng.standard_normal((1024, 20)).astype(np.float32)
+    for raw_score in (False, True):
+        cpu_out = bst.predict(X_te, raw_score=raw_score, device="cpu")
+        met_det = bst.predict(X_te, raw_score=raw_score, device="metal", deterministic=True)
+        np.testing.assert_array_equal(met_det, cpu_out)
+
+
+# ---------------------------------------------------------------------------
+# 5. Faster Tiled pred_leaf
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("n_feat", [20, 150])  # <=128 -> tgx32, >128 -> tiled
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_metal_pred_leaf_tiled_exact(n_feat: int, dtype: Any) -> None:
+    rng = np.random.default_rng(501 + n_feat)
+    X_tr = rng.standard_normal((1200, n_feat)).astype(np.float32)
+    X_tr[:, 2] = rng.integers(0, 8, size=1200).astype(np.float32)
+    y_tr = X_tr[:, 0] + (X_tr[:, 2] == 3).astype(np.float32) + 0.2 * rng.standard_normal(1200)
+    for cats in ("auto", [2]):
+        bst = _train_model(X_tr, y_tr, num_boost_round=45, categorical_feature=cats)
+        X_te = rng.standard_normal((1024, n_feat)).astype(dtype)
+        X_te[:, 2] = rng.integers(0, 9, size=1024).astype(dtype)
+        cpu_leaf = bst.predict(X_te, pred_leaf=True, start_iteration=5, num_iteration=35, device="cpu")
+        met_leaf = bst.predict(X_te, pred_leaf=True, start_iteration=5, num_iteration=35, device="metal")
+        np.testing.assert_array_equal(met_leaf, cpu_leaf)

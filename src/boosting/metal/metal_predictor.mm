@@ -7,9 +7,11 @@
 #ifdef USE_METAL
 
 #include <Falcata/meta.h>
+#include <Falcata/prediction_early_stop.h>
 #include <Falcata/tree.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
+#include <Falcata/utils/quadrature_shap.h>
 
 #include <algorithm>
 #include <chrono>
@@ -50,6 +52,14 @@ struct TreeDevicePacker {
     return t.leaf_value_dim_ > 1 ? t.leaf_values_vec_[static_cast<size_t>(leaf) * t.leaf_value_dim_ + k]
                                  : t.leaf_value_[leaf];
   }
+  static bool HasCounts(const Tree& t) {
+    const int nl = t.num_leaves_;
+    return static_cast<int>(t.leaf_count_.size()) >= nl &&
+           (nl <= 1 || static_cast<int>(t.internal_count_.size()) >= nl - 1);
+  }
+  static int NodeCount(const Tree& t, int node) { return t.internal_count_[node]; }
+  static int LeafCount(const Tree& t, int leaf) { return t.leaf_count_[leaf]; }
+  static double ExpectedValue(const Tree& t) { return t.ExpectedValue(); }
 };
 
 namespace {
@@ -104,9 +114,79 @@ struct alignas(16) InferParams {
   uint32_t tile_sz;
   uint32_t n_tiles;
   uint32_t max_depth;
-  uint32_t pad1;
+  uint32_t trees_per_tg;
+  uint32_t es_mode;
+  uint32_t es_period;
+  uint32_t es_margin_lo;
+  uint32_t es_margin_hi;
 };
-static_assert(sizeof(InferParams) == 80, "InferParams must be 80 bytes");
+static_assert(sizeof(InferParams) == 96, "InferParams must be 96 bytes");
+
+struct alignas(16) TransposeParams {
+  uint32_t nrow;
+  uint32_t ncol;
+  uint32_t src_col_stride;
+  uint32_t src_row_offset;
+};
+static_assert(sizeof(TransposeParams) == 16, "TransposeParams must be 16 bytes");
+
+struct alignas(16) ShapParams {
+  uint32_t N;
+  uint32_t K;
+  uint32_t ncol;
+  uint32_t num_feat;
+  uint32_t start_iter;
+  uint32_t num_iter;
+  uint32_t zero_lo;
+  uint32_t zero_hi;
+  uint32_t stage_phi;
+  uint32_t stage_x;
+  uint32_t max_depth;
+  uint32_t pad0;
+};
+static_assert(sizeof(ShapParams) == 48, "ShapParams must be 48 bytes");
+
+struct alignas(16) ShapNodeZF {
+  Float2 left;
+  Float2 right;
+};
+static_assert(sizeof(ShapNodeZF) == 16, "ShapNodeZF must be 16 bytes");
+static_assert(std::is_trivially_copyable<ShapNodeZF>::value, "ShapNodeZF must be trivially copyable");
+
+struct alignas(16) ShapOp {
+  uint32_t meta;  // bits 0..1: kind, 2: is_left, 3..7: d, 8..13: prev_d, 14..31: arg0 (18 bits)
+  float z_old;
+  float z_new;
+  float leaf_val;
+};
+static_assert(sizeof(ShapOp) == 16, "ShapOp must be 16 bytes");
+static_assert(std::is_trivially_copyable<ShapOp>::value, "ShapOp must be trivially copyable");
+
+struct QuadTableDD {
+  Float2 t4[4];
+  Float2 w4[4];
+  Float2 t8[8];
+  Float2 w8[8];
+  Float2 t16[16];
+  Float2 w16[16];
+  Float2 t32[32];
+  Float2 w32[32];
+};
+static_assert(sizeof(QuadTableDD) == (4 + 8 + 16 + 32) * 2 * sizeof(Float2),
+              "QuadTableDD size mismatch");
+
+struct QuadTableF32 {
+  float t4[4];
+  float w4[4];
+  float t8[8];
+  float w8[8];
+  float t16[16];
+  float w16[16];
+  float t32[32];
+  float w32[32];
+};
+static_assert(sizeof(QuadTableF32) == (4 + 8 + 16 + 32) * 2 * sizeof(float),
+              "QuadTableF32 size mismatch");
 
 constexpr uint32_t kN16FlagLeaf = 1u << 31;
 constexpr uint32_t kN16FlagCat = 1u << 30;
@@ -230,6 +310,89 @@ inline void FastParallelMemcpy(void* dst, const void* src, size_t bytes) {
 #endif
 }
 
+inline void CopyColMajorChunk(void* dst, const void* src, int32_t full_nrow,
+                              int32_t row_offset, int32_t nr, int32_t active_cols,
+                              size_t elem_bytes) {
+  if (nr <= 0 || active_cols <= 0) {
+    return;
+  }
+  const size_t col_copy_bytes = static_cast<size_t>(nr) * elem_bytes;
+  const size_t total_bytes = static_cast<size_t>(active_cols) * col_copy_bytes;
+  const size_t src_col_stride = static_cast<size_t>(full_nrow) * elem_bytes;
+  const size_t src_row_off = static_cast<size_t>(row_offset) * elem_bytes;
+  uint8_t* d = static_cast<uint8_t*>(dst);
+  const uint8_t* s = static_cast<const uint8_t*>(src);
+#ifdef _OPENMP
+  const int n_threads = OMP_NUM_THREADS();
+  if (n_threads > 1 && total_bytes >= (size_t(2) << 20)) {
+    const int workers = std::min(n_threads, 8);
+    if (active_cols >= workers) {
+      #pragma omp parallel for num_threads(workers) schedule(static)
+      for (int32_t c = 0; c < active_cols; ++c) {
+        std::memcpy(d + static_cast<size_t>(c) * col_copy_bytes,
+                    s + static_cast<size_t>(c) * src_col_stride + src_row_off,
+                    col_copy_bytes);
+      }
+      return;
+    }
+    for (int32_t c = 0; c < active_cols; ++c) {
+      FastParallelMemcpy(d + static_cast<size_t>(c) * col_copy_bytes,
+                         s + static_cast<size_t>(c) * src_col_stride + src_row_off,
+                         col_copy_bytes);
+    }
+    return;
+  }
+#endif
+  (void)total_bytes;
+  for (int32_t c = 0; c < active_cols; ++c) {
+    std::memcpy(d + static_cast<size_t>(c) * col_copy_bytes,
+                s + static_cast<size_t>(c) * src_col_stride + src_row_off,
+                col_copy_bytes);
+  }
+}
+
+inline QuadTableDD BuildQuadTableDD() {
+  QuadTableDD q;
+  for (int i = 0; i < 4; ++i) {
+    q.t4[i] = SplitDouble(QuadSHAP::kHostQuadTable.t4[i]);
+    q.w4[i] = SplitDouble(QuadSHAP::kHostQuadTable.w4[i]);
+  }
+  for (int i = 0; i < 8; ++i) {
+    q.t8[i] = SplitDouble(QuadSHAP::kHostQuadTable.t8[i]);
+    q.w8[i] = SplitDouble(QuadSHAP::kHostQuadTable.w8[i]);
+  }
+  for (int i = 0; i < 16; ++i) {
+    q.t16[i] = SplitDouble(QuadSHAP::kHostQuadTable.t16[i]);
+    q.w16[i] = SplitDouble(QuadSHAP::kHostQuadTable.w16[i]);
+  }
+  for (int i = 0; i < 32; ++i) {
+    q.t32[i] = SplitDouble(QuadSHAP::kHostQuadTable.t32[i]);
+    q.w32[i] = SplitDouble(QuadSHAP::kHostQuadTable.w32[i]);
+  }
+  return q;
+}
+
+inline QuadTableF32 BuildQuadTableF32() {
+  QuadTableF32 q;
+  for (int i = 0; i < 4; ++i) {
+    q.t4[i] = static_cast<float>(QuadSHAP::kHostQuadTable.t4[i]);
+    q.w4[i] = static_cast<float>(QuadSHAP::kHostQuadTable.w4[i]);
+  }
+  for (int i = 0; i < 8; ++i) {
+    q.t8[i] = static_cast<float>(QuadSHAP::kHostQuadTable.t8[i]);
+    q.w8[i] = static_cast<float>(QuadSHAP::kHostQuadTable.w8[i]);
+  }
+  for (int i = 0; i < 16; ++i) {
+    q.t16[i] = static_cast<float>(QuadSHAP::kHostQuadTable.t16[i]);
+    q.w16[i] = static_cast<float>(QuadSHAP::kHostQuadTable.w16[i]);
+  }
+  for (int i = 0; i < 32; ++i) {
+    q.t32[i] = static_cast<float>(QuadSHAP::kHostQuadTable.t32[i]);
+    q.w32[i] = static_cast<float>(QuadSHAP::kHostQuadTable.w32[i]);
+  }
+  return q;
+}
+
 const char* const kMetalPredictShaders = R"MSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -272,7 +435,67 @@ struct InferParams {
   uint tile_sz;
   uint n_tiles;
   uint max_depth;
-  uint pad1;
+  uint trees_per_tg;
+  uint es_mode;
+  uint es_period;
+  uint es_margin_lo;
+  uint es_margin_hi;
+};
+
+struct TransposeParams {
+  uint nrow;
+  uint ncol;
+  uint src_col_stride;
+  uint src_row_offset;
+};
+
+struct ShapParams {
+  uint N;
+  uint K;
+  uint ncol;
+  uint num_feat;
+  uint start_iter;
+  uint num_iter;
+  uint zero_lo;
+  uint zero_hi;
+  uint stage_phi;
+  uint stage_x;
+  uint max_depth;
+  uint pad0;
+};
+
+struct ShapNodeZF {
+  float2 left;
+  float2 right;
+};
+
+struct ShapOp {
+  uint meta;
+  float z_old;
+  float z_new;
+  float leaf_val;
+};
+
+struct QuadTableDD {
+  float2 t4[4];
+  float2 w4[4];
+  float2 t8[8];
+  float2 w8[8];
+  float2 t16[16];
+  float2 w16[16];
+  float2 t32[32];
+  float2 w32[32];
+};
+
+struct QuadTableF32 {
+  float4 t4;
+  float4 w4;
+  float4 t8[2];
+  float4 w8[2];
+  float4 t16[4];
+  float4 w16[4];
+  float4 t32[8];
+  float4 w32[8];
 };
 
 constant uint kN16FlagLeaf        = (1u << 31);
@@ -570,6 +793,32 @@ inline ulong f64_add_bits(ulong a, ulong b) {
   return (s_res << 63) | (e_res << 52) | (m & 0xFFFFFFFFFFFFFUL);
 }
 
+inline bool f64_is_nan(ulong a) {
+  return (a & 0x7FFFFFFFFFFFFFFFUL) > 0x7FF0000000000000UL;
+}
+
+inline ulong f64_to_ordered(ulong a) {
+  if ((a & 0x7FFFFFFFFFFFFFFFUL) == 0ul) a = 0ul;
+  return (a & 0x8000000000000000UL) ? ~a : (a | 0x8000000000000000UL);
+}
+
+inline bool f64_gt_bits(ulong a, ulong b) {
+  if (f64_is_nan(a) || f64_is_nan(b)) return false;
+  return f64_to_ordered(a) > f64_to_ordered(b);
+}
+
+inline bool f64_binary_es_stop(ulong acc, ulong margin_bits) {
+  if (f64_is_nan(acc) || f64_is_nan(margin_bits)) return false;
+  ulong ax = acc & 0x7FFFFFFFFFFFFFFFUL;
+  ulong ax2 = f64_add_bits(ax, ax);
+  return f64_gt_bits(ax2, margin_bits);
+}
+
+inline ulong dd_to_fp64_u64(float2 dd) {
+  uint2 b = dd_to_fp64_bits(dd);
+  return ((ulong)b.y << 32) | (ulong)b.x;
+}
+
 // Ordered-integer float32 comparison: never flushes subnormals to zero.
 inline bool f32_le_exact(float v, float thr) {
   uint vb = as_type<uint>(v);
@@ -629,6 +878,36 @@ inline float eval_tree_n8_fast(
   }
 }
 
+inline bool n16_f32_go_left(TreeNode16 node, device const uint* cat_words, float v) {
+  uint ff = node.feat_flags;
+  if (ff & kN16FlagCat) {
+    if (v > -1.0f && v < 2147483648.0f) {
+      uint c = (uint)(int)v;
+      uint w = c >> 5;
+      if (w < node.val_hi) {
+        return ((cat_words[node.val_lo + w] >> (c & 31u)) & 1u) != 0u;
+      }
+    }
+    return false;
+  }
+  uint mtype = (ff >> 27) & 3u;
+  bool def_left = (ff & kN16FlagDefaultLeft) != 0u;
+  bool v_nan = isnan(v);
+  if (mtype == 2u) {
+    if (v_nan) return def_left;
+    if (ff & kN16FlagThrNaN) return false;
+    return f32_le_exact(v, as_type<float>(node.val_lo));
+  } else if (mtype == 1u) {
+    if (v_nan || fabs(v) <= 1e-35f) return def_left;
+    if (ff & kN16FlagThrNaN) return false;
+    return f32_le_exact(v, as_type<float>(node.val_lo));
+  } else {
+    float fv = v_nan ? 0.0f : v;
+    if (ff & kN16FlagThrNaN) return false;
+    return f32_le_exact(fv, as_type<float>(node.val_lo));
+  }
+}
+
 inline uint eval_tree_n16_f32(
     device const TreeNode16* tree,
     device const uint* cat_words,
@@ -644,45 +923,7 @@ inline uint eval_tree_n16_f32(
       return node.val_lo;
     }
     float v = row[ff & kN16FeatMask];
-    bool go_left;
-    if (ff & kN16FlagCat) {
-      go_left = false;
-      if (v > -1.0f && v < 2147483648.0f) {
-        uint c = (uint)(int)v;
-        uint w = c >> 5;
-        if (w < node.val_hi) {
-          go_left = ((cat_words[node.val_lo + w] >> (c & 31u)) & 1u) != 0u;
-        }
-      }
-    } else {
-      uint mtype = (ff >> 27) & 3u;
-      bool def_left = (ff & kN16FlagDefaultLeft) != 0u;
-      bool v_nan = isnan(v);
-      if (mtype == 2u) {
-        if (v_nan) {
-          go_left = def_left;
-        } else if (ff & kN16FlagThrNaN) {
-          go_left = false;
-        } else {
-          go_left = f32_le_exact(v, as_type<float>(node.val_lo));
-        }
-      } else if (mtype == 1u) {
-        if (v_nan || fabs(v) <= 1e-35f) {
-          go_left = def_left;
-        } else if (ff & kN16FlagThrNaN) {
-          go_left = false;
-        } else {
-          go_left = f32_le_exact(v, as_type<float>(node.val_lo));
-        }
-      } else {
-        float fv = v_nan ? 0.0f : v;
-        if (ff & kN16FlagThrNaN) {
-          go_left = false;
-        } else {
-          go_left = f32_le_exact(fv, as_type<float>(node.val_lo));
-        }
-      }
-    }
+    bool go_left = n16_f32_go_left(node, cat_words, v);
     idx = node.left + (go_left ? 0u : 1u);
   }
 }
@@ -693,6 +934,62 @@ inline bool f64_le(uint2 xv, uint2 thr_ord) {
   }
   uint2 x_ord = (xv.y & 0x80000000u) ? uint2(~xv.x, ~xv.y) : uint2(xv.x, xv.y | 0x80000000u);
   return (x_ord.y < thr_ord.y) || (x_ord.y == thr_ord.y && x_ord.x <= thr_ord.x);
+}
+
+inline bool n16_f64_go_left(TreeNode16 node, device const uint* cat_words, uint2 xv,
+                            uint zero_lo, uint zero_hi) {
+  uint ff = node.feat_flags;
+  bool v_nan = ((xv.y & 0x7FFFFFFFu) > 0x7FF00000u) ||
+               (((xv.y & 0x7FFFFFFFu) == 0x7FF00000u) && (xv.x != 0u));
+  if (ff & kN16FlagCat) {
+    if (!v_nan) {
+      if (xv.y & 0x80000000u) {
+        if ((xv.y & 0x7FF00000u) < 0x3FF00000u) {
+          if (node.val_hi > 0u) {
+            return (cat_words[node.val_lo] & 1u) != 0u;
+          }
+        }
+      } else {
+        uint exp64 = (xv.y >> 20) & 0x7FFu;
+        if (exp64 < 1023u) {
+          if (node.val_hi > 0u) {
+            return (cat_words[node.val_lo] & 1u) != 0u;
+          }
+        } else if (exp64 < 1053u ||
+                   (exp64 == 1053u &&
+                    ((xv.y < 0x41DFFFFFu) || (xv.y == 0x41DFFFFFu && xv.x <= 0xFFC00000u)))) {
+          uint k = exp64 - 1023u;
+          uint hi20 = (1u << 20) | (xv.y & 0xFFFFFu);
+          uint top32 = (hi20 << 11) | (xv.x >> 21);
+          uint c = top32 >> (31u - k);
+          uint w = c >> 5;
+          if (w < node.val_hi) {
+            return ((cat_words[node.val_lo + w] >> (c & 31u)) & 1u) != 0u;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  uint mtype = (ff >> 27) & 3u;
+  bool def_left = (ff & kN16FlagDefaultLeft) != 0u;
+  if (mtype == 2u) {
+    if (v_nan) return def_left;
+    if (ff & kN16FlagThrNaN) return false;
+    return f64_le(xv, uint2(node.val_lo, node.val_hi));
+  } else if (mtype == 1u) {
+    uint abs_hi = xv.y & 0x7FFFFFFFu;
+    bool v_zero = (abs_hi < zero_hi) || (abs_hi == zero_hi && xv.x <= zero_lo);
+    if (v_nan || v_zero) return def_left;
+    if (ff & kN16FlagThrNaN) return false;
+    return f64_le(xv, uint2(node.val_lo, node.val_hi));
+  } else {
+    if (v_nan) {
+      xv = uint2(0u, 0u);
+    }
+    if (ff & kN16FlagThrNaN) return false;
+    return f64_le(xv, uint2(node.val_lo, node.val_hi));
+  }
 }
 
 inline uint eval_tree_n16_f64(
@@ -712,70 +1009,7 @@ inline uint eval_tree_n16_f64(
       return node.val_lo;
     }
     uint2 xv = row[ff & kN16FeatMask];
-    bool v_nan = ((xv.y & 0x7FFFFFFFu) > 0x7FF00000u) ||
-                 (((xv.y & 0x7FFFFFFFu) == 0x7FF00000u) && (xv.x != 0u));
-    bool go_left;
-    if (ff & kN16FlagCat) {
-      go_left = false;
-      if (!v_nan) {
-        if (xv.y & 0x80000000u) {
-          if ((xv.y & 0x7FF00000u) < 0x3FF00000u) {
-            if (node.val_hi > 0u) {
-              go_left = (cat_words[node.val_lo] & 1u) != 0u;
-            }
-          }
-        } else {
-          uint exp64 = (xv.y >> 20) & 0x7FFu;
-          if (exp64 < 1023u) {
-            if (node.val_hi > 0u) {
-              go_left = (cat_words[node.val_lo] & 1u) != 0u;
-            }
-          } else if (exp64 < 1053u ||
-                     (exp64 == 1053u &&
-                      ((xv.y < 0x41DFFFFFu) || (xv.y == 0x41DFFFFFu && xv.x <= 0xFFC00000u)))) {
-            uint k = exp64 - 1023u;
-            uint hi20 = (1u << 20) | (xv.y & 0xFFFFFu);
-            uint top32 = (hi20 << 11) | (xv.x >> 21);
-            uint c = top32 >> (31u - k);
-            uint w = c >> 5;
-            if (w < node.val_hi) {
-              go_left = ((cat_words[node.val_lo + w] >> (c & 31u)) & 1u) != 0u;
-            }
-          }
-        }
-      }
-    } else {
-      uint mtype = (ff >> 27) & 3u;
-      bool def_left = (ff & kN16FlagDefaultLeft) != 0u;
-      if (mtype == 2u) {
-        if (v_nan) {
-          go_left = def_left;
-        } else if (ff & kN16FlagThrNaN) {
-          go_left = false;
-        } else {
-          go_left = f64_le(xv, uint2(node.val_lo, node.val_hi));
-        }
-      } else if (mtype == 1u) {
-        uint abs_hi = xv.y & 0x7FFFFFFFu;
-        bool v_zero = (abs_hi < zero_hi) || (abs_hi == zero_hi && xv.x <= zero_lo);
-        if (v_nan || v_zero) {
-          go_left = def_left;
-        } else if (ff & kN16FlagThrNaN) {
-          go_left = false;
-        } else {
-          go_left = f64_le(xv, uint2(node.val_lo, node.val_hi));
-        }
-      } else {
-        if (v_nan) {
-          xv = uint2(0u, 0u);
-        }
-        if (ff & kN16FlagThrNaN) {
-          go_left = false;
-        } else {
-          go_left = f64_le(xv, uint2(node.val_lo, node.val_hi));
-        }
-      }
-    }
+    bool go_left = n16_f64_go_left(node, cat_words, xv, zero_lo, zero_hi);
     idx = node.left + (go_left ? 0u : 1u);
   }
 }
@@ -2474,6 +2708,1860 @@ kernel void infer_leaf_n16_f64(
   eval_tree_n16_f64(nodes + tree_offsets[t], cat_words, row, p.zero_lo, p.zero_hi, local_leaf);
   out[(ulong)gid.y * p.total_trees + gid.x] = uint_to_fp64_bits(local_leaf);
 }
+
+// ---- Column-Major to Row-Major Tiled Transpose Kernels ----
+
+kernel void transpose_colmajor_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant TransposeParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]])
+{
+  threadgroup float tile[32][33];
+  uint tile_r = tgid.x * 32u;
+  uint tile_c = tgid.y * 32u;
+  uint r = tile_r + tid.x;
+  for (uint j = 0u; j < 32u; j += 8u) {
+    uint c = tile_c + tid.y + j;
+    if (r < p.nrow && c < p.ncol) {
+      tile[tid.x][tid.y + j] = src[(ulong)c * p.src_col_stride + p.src_row_offset + r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint c_out = tile_c + tid.x;
+  for (uint j = 0u; j < 32u; j += 8u) {
+    uint r_out = tile_r + tid.y + j;
+    if (r_out < p.nrow && c_out < p.ncol) {
+      dst[(ulong)r_out * p.ncol + c_out] = tile[tid.y + j][tid.x];
+    }
+  }
+}
+
+kernel void transpose_colmajor_f64(
+    device const uint2* src [[buffer(0)]],
+    device uint2* dst [[buffer(1)]],
+    constant TransposeParams& p [[buffer(2)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid [[thread_position_in_threadgroup]])
+{
+  threadgroup uint2 tile[16][17];
+  uint tile_r = tgid.x * 16u;
+  uint tile_c = tgid.y * 16u;
+  uint r = tile_r + tid.x;
+  uint c = tile_c + tid.y;
+  if (r < p.nrow && c < p.ncol) {
+    tile[tid.x][tid.y] = src[(ulong)c * p.src_col_stride + p.src_row_offset + r];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint c_out = tile_c + tid.x;
+  uint r_out = tile_r + tid.y;
+  if (r_out < p.nrow && c_out < p.ncol) {
+    dst[(ulong)r_out * p.ncol + c_out] = tile[tid.y][tid.x];
+  }
+}
+
+// ---- Fast Bit-Exact Deterministic Kernels (Eytzinger + TreeNode8 TG-staged) ----
+
+template <uint DEPTH, uint ROW_SHIFT>
+inline ulong eval_eytz_det_one_T(
+    constant EytzNode8* tree,
+    device const ulong* leaves_f64,
+    threadgroup const float* col_base)
+{
+  uint idx = 1u;
+  #pragma unroll
+  for (uint d = 0u; d < DEPTH; ++d) {
+    EytzNode8 node = tree[idx];
+    float v = col_base[(node.feat_flag & 0x3FFFu) << ROW_SHIFT];
+    uint go_right = f32_go_right_exact(v, node.val, (node.feat_flag & 0x4000u) != 0u);
+    idx = (idx << 1) | go_right;
+  }
+  return leaves_f64[idx & ((1u << DEPTH) - 1u)];
+}
+
+template <uint DEPTH, uint ROW_SHIFT>
+inline void eytz_det_1t_ilp8_T_impl(
+    device const float* X,
+    constant EytzNode8* nodes,
+    device const ulong* leaves_f64,
+    device ulong* out,
+    constant InferParams& p,
+    threadgroup float* tg_x,
+    uint tgid,
+    uint tid,
+    uint tg_size)
+{
+  constexpr uint ROWS_PER_TG = 1u << ROW_SHIFT;
+  constexpr uint MASK = (1u << DEPTH) - 1u;
+  uint base_row = tgid * ROWS_PER_TG;
+  uint nrows = (base_row < p.N) ? min(ROWS_PER_TG, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, ROW_SHIFT, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint row_id = base_row + tid;
+  if (row_id >= p.N) return;
+  threadgroup const float* col_base = tg_x + tid;
+  ulong acc = 0ul;
+  uint end_iter = p.start_iter + p.num_iter;
+  uint t = p.start_iter;
+  for (; t + 7u < end_iter; t += 8u) {
+    constant EytzNode8* t0 = nodes + (t << DEPTH);
+    constant EytzNode8* t1 = nodes + ((t + 1u) << DEPTH);
+    constant EytzNode8* t2 = nodes + ((t + 2u) << DEPTH);
+    constant EytzNode8* t3 = nodes + ((t + 3u) << DEPTH);
+    constant EytzNode8* t4 = nodes + ((t + 4u) << DEPTH);
+    constant EytzNode8* t5 = nodes + ((t + 5u) << DEPTH);
+    constant EytzNode8* t6 = nodes + ((t + 6u) << DEPTH);
+    constant EytzNode8* t7 = nodes + ((t + 7u) << DEPTH);
+    uint i0 = 1u, i1 = 1u, i2 = 1u, i3 = 1u, i4 = 1u, i5 = 1u, i6 = 1u, i7 = 1u;
+    #pragma unroll
+    for (uint d = 0u; d < DEPTH; ++d) {
+      EytzNode8 n0 = t0[i0]; i0 = (i0 << 1) | f32_go_right_exact(col_base[(n0.feat_flag & 0x3FFFu) << ROW_SHIFT], n0.val, (n0.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n1 = t1[i1]; i1 = (i1 << 1) | f32_go_right_exact(col_base[(n1.feat_flag & 0x3FFFu) << ROW_SHIFT], n1.val, (n1.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n2 = t2[i2]; i2 = (i2 << 1) | f32_go_right_exact(col_base[(n2.feat_flag & 0x3FFFu) << ROW_SHIFT], n2.val, (n2.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n3 = t3[i3]; i3 = (i3 << 1) | f32_go_right_exact(col_base[(n3.feat_flag & 0x3FFFu) << ROW_SHIFT], n3.val, (n3.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n4 = t4[i4]; i4 = (i4 << 1) | f32_go_right_exact(col_base[(n4.feat_flag & 0x3FFFu) << ROW_SHIFT], n4.val, (n4.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n5 = t5[i5]; i5 = (i5 << 1) | f32_go_right_exact(col_base[(n5.feat_flag & 0x3FFFu) << ROW_SHIFT], n5.val, (n5.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n6 = t6[i6]; i6 = (i6 << 1) | f32_go_right_exact(col_base[(n6.feat_flag & 0x3FFFu) << ROW_SHIFT], n6.val, (n6.feat_flag & 0x4000u) != 0u);
+      EytzNode8 n7 = t7[i7]; i7 = (i7 << 1) | f32_go_right_exact(col_base[(n7.feat_flag & 0x3FFFu) << ROW_SHIFT], n7.val, (n7.feat_flag & 0x4000u) != 0u);
+    }
+    acc = f64_add_bits(acc, leaves_f64[(t << DEPTH) | (i0 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 1u) << DEPTH) | (i1 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 2u) << DEPTH) | (i2 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 3u) << DEPTH) | (i3 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 4u) << DEPTH) | (i4 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 5u) << DEPTH) | (i5 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 6u) << DEPTH) | (i6 & MASK)]);
+    acc = f64_add_bits(acc, leaves_f64[((t + 7u) << DEPTH) | (i7 & MASK)]);
+  }
+  for (; t < end_iter; ++t) {
+    acc = f64_add_bits(acc, eval_eytz_det_one_T<DEPTH, ROW_SHIFT>(
+        nodes + (t << DEPTH), leaves_f64 + (t << DEPTH), col_base));
+  }
+  out[row_id] = acc;
+}
+
+kernel void eytz6_det_1t_ilp8_T128(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_det_1t_ilp8_T_impl<6u, 7u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz8_det_1t_ilp8_T128(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_det_1t_ilp8_T_impl<8u, 7u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz6_det_1t_ilp8_T64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_det_1t_ilp8_T_impl<6u, 6u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz8_det_1t_ilp8_T64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_det_1t_ilp8_T_impl<8u, 6u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz6_det_1t_ilp8_T32(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_det_1t_ilp8_T_impl<6u, 5u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz8_det_1t_ilp8_T32(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_det_1t_ilp8_T_impl<8u, 5u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+
+template <uint DEPTH>
+inline void eytz_k_det_tgxT64_impl(
+    device const float* X,
+    constant EytzNode8* nodes,
+    device const ulong* leaves_f64,
+    device ulong* out,
+    constant InferParams& p,
+    threadgroup float* tg_x,
+    uint tgid,
+    uint tid,
+    uint tg_size)
+{
+  constexpr uint MASK = (1u << DEPTH) - 1u;
+  uint base_row = tgid * tg_size;
+  uint nrows = (base_row < p.N) ? min(tg_size, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 6u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint row_id = base_row + tid;
+  if (row_id >= p.N) return;
+  threadgroup const float* col_base = tg_x + tid;
+  uint end_iter = p.start_iter + p.num_iter;
+  for (uint k = 0u; k < p.K; ++k) {
+    ulong acc = 0ul;
+    uint it = p.start_iter;
+    for (; it + 3u < end_iter; it += 4u) {
+      uint idx0 = it * p.K + k;
+      uint idx1 = (it + 1u) * p.K + k;
+      uint idx2 = (it + 2u) * p.K + k;
+      uint idx3 = (it + 3u) * p.K + k;
+      constant EytzNode8* t0 = nodes + (idx0 << DEPTH);
+      constant EytzNode8* t1 = nodes + (idx1 << DEPTH);
+      constant EytzNode8* t2 = nodes + (idx2 << DEPTH);
+      constant EytzNode8* t3 = nodes + (idx3 << DEPTH);
+      uint i0 = 1u, i1 = 1u, i2 = 1u, i3 = 1u;
+      #pragma unroll
+      for (uint d = 0u; d < DEPTH; ++d) {
+        EytzNode8 n0 = t0[i0]; i0 = (i0 << 1) | f32_go_right_exact(col_base[(n0.feat_flag & 0x3FFFu) << 6], n0.val, (n0.feat_flag & 0x4000u) != 0u);
+        EytzNode8 n1 = t1[i1]; i1 = (i1 << 1) | f32_go_right_exact(col_base[(n1.feat_flag & 0x3FFFu) << 6], n1.val, (n1.feat_flag & 0x4000u) != 0u);
+        EytzNode8 n2 = t2[i2]; i2 = (i2 << 1) | f32_go_right_exact(col_base[(n2.feat_flag & 0x3FFFu) << 6], n2.val, (n2.feat_flag & 0x4000u) != 0u);
+        EytzNode8 n3 = t3[i3]; i3 = (i3 << 1) | f32_go_right_exact(col_base[(n3.feat_flag & 0x3FFFu) << 6], n3.val, (n3.feat_flag & 0x4000u) != 0u);
+      }
+      acc = f64_add_bits(acc, leaves_f64[(idx0 << DEPTH) | (i0 & MASK)]);
+      acc = f64_add_bits(acc, leaves_f64[(idx1 << DEPTH) | (i1 & MASK)]);
+      acc = f64_add_bits(acc, leaves_f64[(idx2 << DEPTH) | (i2 & MASK)]);
+      acc = f64_add_bits(acc, leaves_f64[(idx3 << DEPTH) | (i3 & MASK)]);
+    }
+    for (; it < end_iter; ++it) {
+      uint tidx = it * p.K + k;
+      acc = f64_add_bits(acc, eval_eytz_det_one_T<DEPTH, 6u>(
+          nodes + (tidx << DEPTH), leaves_f64 + (tidx << DEPTH), col_base));
+    }
+    out[(ulong)row_id * p.K + k] = acc;
+  }
+}
+
+kernel void eytz6_k_det_tgxT64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_k_det_tgxT64_impl<6u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz8_k_det_tgxT64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_k_det_tgxT64_impl<8u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+
+inline uint finish_n8_gleaf_T64(device const TreeNode8* tree, threadgroup const float* col_base, uint idx) {
+  for (;;) {
+    TreeNode8 node = tree[idx];
+    if (node.feat_flag & 0x8000u) return as_type<uint>(node.val);
+    float v = col_base[(node.feat_flag & 0x3FFFu) << 6];
+    idx = (uint)node.left + ((node.feat_flag & 0x4000u) ? (uint)(v > node.val) : (uint)(!(v <= node.val)));
+  }
+}
+
+inline uint step_n8_branchless_T32(TreeNode8 node, threadgroup const float* col_base, uint idx) {
+  float v = col_base[(node.feat_flag & 0x3FFFu) << 5];
+  uint r = (node.feat_flag & 0x4000u) ? (uint)(v > node.val) : (uint)(!(v <= node.val));
+  return (node.feat_flag & 0x8000u) ? idx : ((uint)node.left + r);
+}
+
+inline uint finish_n8_local_leaf_T32(device const TreeNode8* tree, threadgroup const float* col_base, uint idx) {
+  for (;;) {
+    TreeNode8 node = tree[idx];
+    if (node.feat_flag & 0x8000u) return (uint)node.left;
+    float v = col_base[(node.feat_flag & 0x3FFFu) << 5];
+    idx = (uint)node.left + ((node.feat_flag & 0x4000u) ? (uint)(v > node.val) : (uint)(!(v <= node.val)));
+  }
+}
+
+// 4T per row (tg_size=256), 64 rows/TG, ILP=4 unrolled branchless + strict ascending-order f64_add_bits.
+kernel void infer_n8_det_ilp4_tgxT64(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device ulong* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup float tg_x[4096];
+  threadgroup ulong tg_leaves[64 * 12];
+  uint base_row = tgid * 64u;
+  uint nrows = (base_row < p.N) ? min(64u, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 6u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint local_r = tid & 63u;
+  uint sub = tid >> 6;  // 0..3
+  uint row_id = base_row + local_r;
+  bool active = (row_id < p.N);
+  threadgroup const float* col_base = tg_x + local_r;
+  ulong acc = 0ul;
+  uint end_iter = p.start_iter + p.num_iter;
+  uint t = p.start_iter;
+
+  for (; t + 15u < end_iter; t += 16u) {
+    if (active) {
+      uint tb = t + (sub << 2);
+      device const TreeNode8* t0 = nodes + tree_offsets[tb];
+      device const TreeNode8* t1 = nodes + tree_offsets[tb + 1u];
+      device const TreeNode8* t2 = nodes + tree_offsets[tb + 2u];
+      device const TreeNode8* t3 = nodes + tree_offsets[tb + 3u];
+      uint i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u;
+      #pragma unroll
+      for (uint d = 0u; d < 8u; ++d) {
+        i0 = step_n8_branchless_T64(t0[i0], col_base, i0);
+        i1 = step_n8_branchless_T64(t1[i1], col_base, i1);
+        i2 = step_n8_branchless_T64(t2[i2], col_base, i2);
+        i3 = step_n8_branchless_T64(t3[i3], col_base, i3);
+      }
+      ulong v0 = leaf_f64[finish_n8_gleaf_T64(t0, col_base, i0)];
+      ulong v1 = leaf_f64[finish_n8_gleaf_T64(t1, col_base, i1)];
+      ulong v2 = leaf_f64[finish_n8_gleaf_T64(t2, col_base, i2)];
+      ulong v3 = leaf_f64[finish_n8_gleaf_T64(t3, col_base, i3)];
+      if (sub == 0u) {
+        acc = f64_add_bits(acc, v0);
+        acc = f64_add_bits(acc, v1);
+        acc = f64_add_bits(acc, v2);
+        acc = f64_add_bits(acc, v3);
+      } else {
+        uint off = local_r * 12u + ((sub - 1u) << 2);
+        tg_leaves[off]      = v0;
+        tg_leaves[off + 1u] = v1;
+        tg_leaves[off + 2u] = v2;
+        tg_leaves[off + 3u] = v3;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (active && sub == 0u) {
+      uint off = local_r * 12u;
+      acc = f64_add_bits(acc, tg_leaves[off]);
+      acc = f64_add_bits(acc, tg_leaves[off + 1u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 2u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 3u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 4u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 5u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 6u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 7u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 8u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 9u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 10u]);
+      acc = f64_add_bits(acc, tg_leaves[off + 11u]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (active && sub == 0u) {
+    for (; t < end_iter; ++t) {
+      acc = f64_add_bits(acc, leaf_f64[finish_n8_gleaf_T64(nodes + tree_offsets[t], col_base, 0u)]);
+    }
+    out[row_id] = acc;
+  }
+}
+
+// ---- Tiled Coalesced pred_leaf Kernels (32 rows x 32 trees, ILP=4 uniform tree per SIMD group) ----
+
+kernel void infer_leaf_n8_tiled_tgx32(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint2 tg_size2 [[threads_per_threadgroup]])
+{
+  uint tid = tid2.x;
+  uint tg_size = tg_size2.x;
+  threadgroup float tg_x[4096];
+  threadgroup uint tg_leaf[32 * 33];
+  uint base_row = tgid.y * 32u;
+  uint nrows = (base_row < p.N) ? min(32u, p.N - base_row) : 0u;
+  if (nrows == 0u) return;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 5u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint sg = tid >> 5;
+  uint lane = tid & 31u;
+  uint tree_begin = tgid.x * p.trees_per_tg;
+  uint tree_end = min(p.total_trees, tree_begin + p.trees_per_tg);
+  uint base_tree_offset = p.start_iter * p.K;
+  threadgroup const float* col_base = tg_x + lane;
+
+  for (uint t0 = tree_begin; t0 < tree_end; t0 += 32u) {
+    uint nt = min(32u, tree_end - t0);
+    if (lane < nrows) {
+      uint lt0 = sg << 2;
+      if (lt0 + 3u < nt) {
+        device const TreeNode8* tr0 = nodes + tree_offsets[base_tree_offset + t0 + lt0];
+        device const TreeNode8* tr1 = nodes + tree_offsets[base_tree_offset + t0 + lt0 + 1u];
+        device const TreeNode8* tr2 = nodes + tree_offsets[base_tree_offset + t0 + lt0 + 2u];
+        device const TreeNode8* tr3 = nodes + tree_offsets[base_tree_offset + t0 + lt0 + 3u];
+        uint i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u;
+        #pragma unroll
+        for (uint d = 0u; d < 8u; ++d) {
+          i0 = step_n8_branchless_T32(tr0[i0], col_base, i0);
+          i1 = step_n8_branchless_T32(tr1[i1], col_base, i1);
+          i2 = step_n8_branchless_T32(tr2[i2], col_base, i2);
+          i3 = step_n8_branchless_T32(tr3[i3], col_base, i3);
+        }
+        uint row_off = lane * 33u + lt0;
+        tg_leaf[row_off]      = finish_n8_local_leaf_T32(tr0, col_base, i0);
+        tg_leaf[row_off + 1u] = finish_n8_local_leaf_T32(tr1, col_base, i1);
+        tg_leaf[row_off + 2u] = finish_n8_local_leaf_T32(tr2, col_base, i2);
+        tg_leaf[row_off + 3u] = finish_n8_local_leaf_T32(tr3, col_base, i3);
+      } else {
+        for (uint lt = lt0; lt < min(lt0 + 4u, nt); ++lt) {
+          tg_leaf[lane * 33u + lt] = finish_n8_local_leaf_T32(
+              nodes + tree_offsets[base_tree_offset + t0 + lt], col_base, 0u);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < nt) {
+      for (uint r = sg; r < nrows; r += 8u) {
+        out[(ulong)(base_row + r) * p.total_trees + (t0 + lane)] = uint_to_fp64_bits(tg_leaf[r * 33u + lane]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+kernel void infer_leaf_n8_tiled(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device uint2* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+  uint tid = tid2.x;
+  threadgroup uint tg_leaf[32 * 33];
+  uint base_row = tgid.y * 32u;
+  uint nrows = (base_row < p.N) ? min(32u, p.N - base_row) : 0u;
+  if (nrows == 0u) return;
+
+  uint sg = tid >> 5;
+  uint lane = tid & 31u;
+  uint tree_begin = tgid.x * p.trees_per_tg;
+  uint tree_end = min(p.total_trees, tree_begin + p.trees_per_tg);
+  uint base_tree_offset = p.start_iter * p.K;
+  device const float* row = X + (ulong)(base_row + lane) * p.ncol;
+
+  for (uint t0 = tree_begin; t0 < tree_end; t0 += 32u) {
+    uint nt = min(32u, tree_end - t0);
+    if (lane < nrows) {
+      for (uint lt = sg; lt < nt; lt += 8u) {
+        uint local_leaf = 0u;
+        eval_tree_n8_leaf_idx(nodes + tree_offsets[base_tree_offset + t0 + lt], row, local_leaf);
+        tg_leaf[lane * 33u + lt] = local_leaf;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < nt) {
+      for (uint r = sg; r < nrows; r += 8u) {
+        out[(ulong)(base_row + r) * p.total_trees + (t0 + lane)] = uint_to_fp64_bits(tg_leaf[r * 33u + lane]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+kernel void infer_leaf_n16_f32_tiled(
+    device const float* X [[buffer(0)]],
+    device const TreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const uint* cat_words [[buffer(3)]],
+    device uint2* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+  uint tid = tid2.x;
+  threadgroup uint tg_leaf[32 * 33];
+  uint base_row = tgid.y * 32u;
+  uint nrows = (base_row < p.N) ? min(32u, p.N - base_row) : 0u;
+  if (nrows == 0u) return;
+
+  uint sg = tid >> 5;
+  uint lane = tid & 31u;
+  uint tree_begin = tgid.x * p.trees_per_tg;
+  uint tree_end = min(p.total_trees, tree_begin + p.trees_per_tg);
+  uint base_tree_offset = p.start_iter * p.K;
+  device const float* row = X + (ulong)(base_row + lane) * p.ncol;
+
+  for (uint t0 = tree_begin; t0 < tree_end; t0 += 32u) {
+    uint nt = min(32u, tree_end - t0);
+    if (lane < nrows) {
+      for (uint lt = sg; lt < nt; lt += 8u) {
+        uint local_leaf = 0u;
+        eval_tree_n16_f32(nodes + tree_offsets[base_tree_offset + t0 + lt], cat_words, row, local_leaf);
+        tg_leaf[lane * 33u + lt] = local_leaf;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < nt) {
+      for (uint r = sg; r < nrows; r += 8u) {
+        out[(ulong)(base_row + r) * p.total_trees + (t0 + lane)] = uint_to_fp64_bits(tg_leaf[r * 33u + lane]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+kernel void infer_leaf_n16_f64_tiled(
+    device const uint2* X [[buffer(0)]],
+    device const TreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const uint* cat_words [[buffer(3)]],
+    device uint2* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]])
+{
+  uint tid = tid2.x;
+  threadgroup uint tg_leaf[32 * 33];
+  uint base_row = tgid.y * 32u;
+  uint nrows = (base_row < p.N) ? min(32u, p.N - base_row) : 0u;
+  if (nrows == 0u) return;
+
+  uint sg = tid >> 5;
+  uint lane = tid & 31u;
+  uint tree_begin = tgid.x * p.trees_per_tg;
+  uint tree_end = min(p.total_trees, tree_begin + p.trees_per_tg);
+  uint base_tree_offset = p.start_iter * p.K;
+  device const uint2* row = X + (ulong)(base_row + lane) * p.ncol;
+
+  for (uint t0 = tree_begin; t0 < tree_end; t0 += 32u) {
+    uint nt = min(32u, tree_end - t0);
+    if (lane < nrows) {
+      for (uint lt = sg; lt < nt; lt += 8u) {
+        uint local_leaf = 0u;
+        eval_tree_n16_f64(nodes + tree_offsets[base_tree_offset + t0 + lt], cat_words, row,
+                          p.zero_lo, p.zero_hi, local_leaf);
+        tg_leaf[lane * 33u + lt] = local_leaf;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < nt) {
+      for (uint r = sg; r < nrows; r += 8u) {
+        out[(ulong)(base_row + r) * p.total_trees + (t0 + lane)] = uint_to_fp64_bits(tg_leaf[r * 33u + lane]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
+// ---- Exact Early-Stop Kernels (100% CPU Bit-Exact Binary & Multiclass) ----
+
+template <uint DEPTH>
+inline void eytz_es_bin_tgxT64_impl(
+    device const float* X,
+    constant EytzNode8* nodes,
+    device const ulong* leaves_f64,
+    device ulong* out,
+    constant InferParams& p,
+    threadgroup float* tg_x,
+    uint tgid,
+    uint tid,
+    uint tg_size)
+{
+  constexpr uint MASK = (1u << DEPTH) - 1u;
+  uint base_row = tgid * 64u;
+  uint nrows = (base_row < p.N) ? min(64u, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 6u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint row_id = base_row + tid;
+  if (row_id >= p.N) return;
+  threadgroup const float* col_base = tg_x + tid;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  ulong acc = 0ul;
+  uint end_iter = p.start_iter + p.num_iter;
+  uint it = p.start_iter;
+  while (it < end_iter) {
+    uint next_check = min(it + p.es_period, end_iter);
+    for (; it + 3u < next_check; it += 4u) {
+      constant EytzNode8* t0 = nodes + (it << DEPTH);
+      constant EytzNode8* t1 = nodes + ((it + 1u) << DEPTH);
+      constant EytzNode8* t2 = nodes + ((it + 2u) << DEPTH);
+      constant EytzNode8* t3 = nodes + ((it + 3u) << DEPTH);
+      uint i0 = 1u, i1 = 1u, i2 = 1u, i3 = 1u;
+      #pragma unroll
+      for (uint d = 0u; d < DEPTH; ++d) {
+        EytzNode8 n0 = t0[i0]; i0 = (i0 << 1) | f32_go_right_exact(col_base[(n0.feat_flag & 0x3FFFu) << 6], n0.val, (n0.feat_flag & 0x4000u) != 0u);
+        EytzNode8 n1 = t1[i1]; i1 = (i1 << 1) | f32_go_right_exact(col_base[(n1.feat_flag & 0x3FFFu) << 6], n1.val, (n1.feat_flag & 0x4000u) != 0u);
+        EytzNode8 n2 = t2[i2]; i2 = (i2 << 1) | f32_go_right_exact(col_base[(n2.feat_flag & 0x3FFFu) << 6], n2.val, (n2.feat_flag & 0x4000u) != 0u);
+        EytzNode8 n3 = t3[i3]; i3 = (i3 << 1) | f32_go_right_exact(col_base[(n3.feat_flag & 0x3FFFu) << 6], n3.val, (n3.feat_flag & 0x4000u) != 0u);
+      }
+      acc = f64_add_bits(acc, leaves_f64[(it << DEPTH) | (i0 & MASK)]);
+      acc = f64_add_bits(acc, leaves_f64[((it + 1u) << DEPTH) | (i1 & MASK)]);
+      acc = f64_add_bits(acc, leaves_f64[((it + 2u) << DEPTH) | (i2 & MASK)]);
+      acc = f64_add_bits(acc, leaves_f64[((it + 3u) << DEPTH) | (i3 & MASK)]);
+    }
+    for (; it < next_check; ++it) {
+      acc = f64_add_bits(acc, eval_eytz_det_one_T<DEPTH, 6u>(
+          nodes + (it << DEPTH), leaves_f64 + (it << DEPTH), col_base));
+    }
+    if (it < end_iter && f64_binary_es_stop(acc, margin_bits)) {
+      break;
+    }
+  }
+  out[row_id] = acc;
+}
+
+kernel void eytz6_es_bin_tgxT64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_es_bin_tgxT64_impl<6u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz8_es_bin_tgxT64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_es_bin_tgxT64_impl<8u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+
+inline bool f64_multiclass_es_stop_reg(thread const ulong* acc, uint K, ulong margin_bits) {
+  ulong largest = acc[0];
+  ulong second = acc[1];
+  if (f64_gt_bits(second, largest)) {
+    ulong tmp = largest;
+    largest = second;
+    second = tmp;
+  }
+  for (uint k = 2u; k < K; ++k) {
+    ulong v = acc[k];
+    if (f64_gt_bits(v, largest)) {
+      second = largest;
+      largest = v;
+    } else if (f64_gt_bits(v, second)) {
+      second = v;
+    }
+  }
+  ulong margin = f64_add_bits(largest, second ^ 0x8000000000000000UL);
+  return f64_gt_bits(margin, margin_bits);
+}
+
+inline bool f64_multiclass_es_stop_dev(device const ulong* acc, uint K, ulong margin_bits) {
+  ulong largest = acc[0];
+  ulong second = acc[1];
+  if (f64_gt_bits(second, largest)) {
+    ulong tmp = largest;
+    largest = second;
+    second = tmp;
+  }
+  for (uint k = 2u; k < K; ++k) {
+    ulong v = acc[k];
+    if (f64_gt_bits(v, largest)) {
+      second = largest;
+      largest = v;
+    } else if (f64_gt_bits(v, second)) {
+      second = v;
+    }
+  }
+  ulong margin = f64_add_bits(largest, second ^ 0x8000000000000000UL);
+  return f64_gt_bits(margin, margin_bits);
+}
+
+template <uint DEPTH>
+inline void eytz_es_multi_tgxT64_impl(
+    device const float* X,
+    constant EytzNode8* nodes,
+    device const ulong* leaves_f64,
+    device ulong* out,
+    constant InferParams& p,
+    threadgroup float* tg_x,
+    uint tgid,
+    uint tid,
+    uint tg_size)
+{
+  uint base_row = tgid * 64u;
+  uint nrows = (base_row < p.N) ? min(64u, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 6u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint row_id = base_row + tid;
+  if (row_id >= p.N) return;
+  threadgroup const float* col_base = tg_x + tid;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  uint end_iter = p.start_iter + p.num_iter;
+  device ulong* row_out = out + (ulong)row_id * p.K;
+
+  if (p.K <= 16u) {
+    ulong acc[16];
+    for (uint k = 0u; k < p.K; ++k) acc[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint tidx = base_t + k;
+          acc[k] = f64_add_bits(acc[k], eval_eytz_det_one_T<DEPTH, 6u>(
+              nodes + (tidx << DEPTH), leaves_f64 + (tidx << DEPTH), col_base));
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_reg(acc, p.K, margin_bits)) {
+        break;
+      }
+    }
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = acc[k];
+  } else {
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint tidx = base_t + k;
+          row_out[k] = f64_add_bits(row_out[k], eval_eytz_det_one_T<DEPTH, 6u>(
+              nodes + (tidx << DEPTH), leaves_f64 + (tidx << DEPTH), col_base));
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_dev(row_out, p.K, margin_bits)) {
+        break;
+      }
+    }
+  }
+}
+
+kernel void eytz6_es_multi_tgxT64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_es_multi_tgxT64_impl<6u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+kernel void eytz8_es_multi_tgxT64(
+    device const float* X [[buffer(0)]], constant EytzNode8* nodes [[buffer(1)]],
+    device const ulong* leaves_f64 [[buffer(2)]], device ulong* out [[buffer(3)]],
+    constant InferParams& p [[buffer(4)]], uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+  threadgroup float tg_x[4096];
+  eytz_es_multi_tgxT64_impl<8u>(X, nodes, leaves_f64, out, p, tg_x, tgid, tid, tg_size);
+}
+
+kernel void infer_n8_es_1t(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device ulong* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint row_id [[thread_position_in_grid]])
+{
+  if (row_id >= p.N) return;
+  device const float* row = X + (ulong)row_id * p.ncol;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  uint end_iter = p.start_iter + p.num_iter;
+  device ulong* row_out = out + (ulong)row_id * p.K;
+
+  if (p.K == 1u) {
+    ulong acc = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint dummy_leaf = 0u;
+        uint gleaf = eval_tree_n8_leaf_idx(nodes + tree_offsets[it], row, dummy_leaf);
+        acc = f64_add_bits(acc, leaf_f64[gleaf]);
+      }
+      if (it < end_iter && f64_binary_es_stop(acc, margin_bits)) break;
+    }
+    row_out[0] = acc;
+  } else if (p.K <= 16u) {
+    ulong acc[16];
+    for (uint k = 0u; k < p.K; ++k) acc[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint dummy_leaf = 0u;
+          uint gleaf = eval_tree_n8_leaf_idx(nodes + tree_offsets[base_t + k], row, dummy_leaf);
+          acc[k] = f64_add_bits(acc[k], leaf_f64[gleaf]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_reg(acc, p.K, margin_bits)) break;
+    }
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = acc[k];
+  } else {
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint dummy_leaf = 0u;
+          uint gleaf = eval_tree_n8_leaf_idx(nodes + tree_offsets[base_t + k], row, dummy_leaf);
+          row_out[k] = f64_add_bits(row_out[k], leaf_f64[gleaf]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_dev(row_out, p.K, margin_bits)) break;
+    }
+  }
+}
+
+kernel void infer_n16_f32_es_1t(
+    device const float* X [[buffer(0)]],
+    device const TreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device const uint* cat_words [[buffer(4)]],
+    device ulong* out [[buffer(5)]],
+    constant InferParams& p [[buffer(6)]],
+    uint row_id [[thread_position_in_grid]])
+{
+  if (row_id >= p.N) return;
+  device const float* row = X + (ulong)row_id * p.ncol;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  uint end_iter = p.start_iter + p.num_iter;
+  device ulong* row_out = out + (ulong)row_id * p.K;
+
+  if (p.K == 1u) {
+    ulong acc = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint dummy_leaf = 0u;
+        uint gleaf = eval_tree_n16_f32(nodes + tree_offsets[it], cat_words, row, dummy_leaf);
+        acc = f64_add_bits(acc, leaf_f64[gleaf]);
+      }
+      if (it < end_iter && f64_binary_es_stop(acc, margin_bits)) break;
+    }
+    row_out[0] = acc;
+  } else if (p.K <= 16u) {
+    ulong acc[16];
+    for (uint k = 0u; k < p.K; ++k) acc[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint dummy_leaf = 0u;
+          uint gleaf = eval_tree_n16_f32(nodes + tree_offsets[base_t + k], cat_words, row, dummy_leaf);
+          acc[k] = f64_add_bits(acc[k], leaf_f64[gleaf]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_reg(acc, p.K, margin_bits)) break;
+    }
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = acc[k];
+  } else {
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint dummy_leaf = 0u;
+          uint gleaf = eval_tree_n16_f32(nodes + tree_offsets[base_t + k], cat_words, row, dummy_leaf);
+          row_out[k] = f64_add_bits(row_out[k], leaf_f64[gleaf]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_dev(row_out, p.K, margin_bits)) break;
+    }
+  }
+}
+
+kernel void infer_n16_f64_es_1t(
+    device const uint2* X [[buffer(0)]],
+    device const TreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device const uint* cat_words [[buffer(4)]],
+    device ulong* out [[buffer(5)]],
+    constant InferParams& p [[buffer(6)]],
+    uint row_id [[thread_position_in_grid]])
+{
+  if (row_id >= p.N) return;
+  device const uint2* row = X + (ulong)row_id * p.ncol;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  uint end_iter = p.start_iter + p.num_iter;
+  device ulong* row_out = out + (ulong)row_id * p.K;
+
+  if (p.K == 1u) {
+    ulong acc = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint dummy_leaf = 0u;
+        uint gleaf = eval_tree_n16_f64(nodes + tree_offsets[it], cat_words, row, p.zero_lo, p.zero_hi, dummy_leaf);
+        acc = f64_add_bits(acc, leaf_f64[gleaf]);
+      }
+      if (it < end_iter && f64_binary_es_stop(acc, margin_bits)) break;
+    }
+    row_out[0] = acc;
+  } else if (p.K <= 16u) {
+    ulong acc[16];
+    for (uint k = 0u; k < p.K; ++k) acc[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint dummy_leaf = 0u;
+          uint gleaf = eval_tree_n16_f64(nodes + tree_offsets[base_t + k], cat_words, row,
+                                         p.zero_lo, p.zero_hi, dummy_leaf);
+          acc[k] = f64_add_bits(acc[k], leaf_f64[gleaf]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_reg(acc, p.K, margin_bits)) break;
+    }
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = acc[k];
+  } else {
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          uint dummy_leaf = 0u;
+          uint gleaf = eval_tree_n16_f64(nodes + tree_offsets[base_t + k], cat_words, row,
+                                         p.zero_lo, p.zero_hi, dummy_leaf);
+          row_out[k] = f64_add_bits(row_out[k], leaf_f64[gleaf]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_dev(row_out, p.K, margin_bits)) break;
+    }
+  }
+}
+
+// ---- Native GPU Quadrature-TreeSHAP Kernels (C_API_PREDICT_CONTRIB) ----
+
+struct ShapFrame {
+  uint node_idx;
+  uint feat_flags;  // bits 0..23: feat, 24..25: stage, 26: old_o, 27: has_old, 28: edge_o
+  uint cold_child;
+  uint pad0;
+  float2 old_z;
+  float2 edge_z;
+  float2 cold_wf;
+};
+
+inline void load_quad_dd(constant QuadTableDD& qt, uint n_q, uint lane,
+                         thread float2& tq, thread float2& wq) {
+  if (lane >= n_q) {
+    tq = float2(0.5f, 0.0f);
+    wq = float2(0.0f, 0.0f);
+    return;
+  }
+  if (n_q == 4u) {
+    tq = qt.t4[lane];
+    wq = qt.w4[lane];
+  } else if (n_q == 8u) {
+    tq = qt.t8[lane];
+    wq = qt.w8[lane];
+  } else if (n_q == 16u) {
+    tq = qt.t16[lane];
+    wq = qt.w16[lane];
+  } else {
+    tq = qt.t32[lane];
+    wq = qt.w32[lane];
+  }
+}
+
+inline float2 subwarp_dd_sum(float2 val, uint n_q) {
+  for (uint stride = 1u; stride < n_q; stride <<= 1) {
+    float ox = simd_shuffle_down(val.x, (ushort)stride);
+    float oy = simd_shuffle_down(val.y, (ushort)stride);
+    val = dd_add(val, float2(ox, oy));
+  }
+  return val;
+}
+
+inline bool dd_is_positive(float2 a) {
+  return (a.x > 0.0f) || (a.x == 0.0f && a.y > 0.0f);
+}
+
+inline void compute_quad_child_edge_dd(
+    float2 tq,
+    float2 P_parent,
+    float2 old_z,
+    bool old_o,
+    bool has_old,
+    float2 new_z,
+    bool new_o,
+    thread float2& P_child,
+    thread float2& delta_out)
+{
+  float2 one = float2(1.0f, 0.0f);
+  float2 omt = dd_add(one, float2(-tq.x, -tq.y));
+  float2 new_g = dd_mul(omt, new_z);
+  if (new_o) new_g = dd_add(new_g, tq);
+  float2 num_new = new_o ? dd_add(one, float2(-new_z.x, -new_z.y)) : float2(-new_z.x, -new_z.y);
+  if (has_old) {
+    float2 old_g = dd_mul(omt, old_z);
+    if (old_o) old_g = dd_add(old_g, tq);
+    float2 num_old = old_o ? dd_add(one, float2(-old_z.x, -old_z.y)) : float2(-old_z.x, -old_z.y);
+    P_child = dd_mul(P_parent, dd_div(new_g, old_g));
+    float2 d_new = dd_div(num_new, new_g);
+    float2 d_old = dd_div(num_old, old_g);
+    delta_out = dd_add(d_new, float2(-d_old.x, -d_old.y));
+  } else {
+    P_child = dd_mul(P_parent, new_g);
+    delta_out = dd_div(num_new, new_g);
+  }
+}
+
+template <uint MODE, uint SUBWARP, uint MAX_ST, bool USE_TG_PQD, bool STAGE_X_ENABLED>
+inline void treeshap_quad_impl(
+    device const void* X_raw,
+    device const void* nodes_raw,
+    device const uint* tree_offsets,
+    device const float2* leaf_dd,
+    device const uint* cat_words,
+    device const ShapNodeZF* node_zf,
+    device const ulong* tree_expected_f64,
+    device const uint* tree_quad_order,
+    constant QuadTableDD& quad_table,
+    device ulong* out,
+    constant ShapParams& p,
+    threadgroup ShapFrame* all_frames,
+    threadgroup float2* all_pqd,
+    threadgroup float2* all_phi,
+    threadgroup float* all_tg_x,
+    uint2 tgid,
+    uint tid)
+{
+  constexpr uint GROUPS = 32u / SUBWARP;
+  uint group = tid / SUBWARP;
+  uint lane = tid & (SUBWARP - 1u);
+  uint row_id = tgid.x * GROUPS + group;
+  uint k_cls = tgid.y;
+  bool valid_row = (row_id < p.N) && (k_cls < p.K);
+
+  threadgroup ShapFrame* frames = all_frames + group * MAX_ST;
+  threadgroup float2* tg_pqd = all_pqd + group * (MAX_ST * 3u * SUBWARP);
+  threadgroup float2* s_phi = all_phi + group * 64u;
+  threadgroup float* row_tg_x = all_tg_x + group * 64u;
+
+  float2 priv_P[USE_TG_PQD ? 1 : MAX_ST];
+  float2 priv_Q[USE_TG_PQD ? 1 : MAX_ST];
+  float2 priv_D[USE_TG_PQD ? 1 : MAX_ST];
+
+  ulong f1 = (ulong)p.num_feat + 1ul;
+  device ulong* out_dst = valid_row ? (out + ((ulong)row_id * p.K + k_cls) * f1) : nullptr;
+
+  if (valid_row) {
+    if (p.stage_phi != 0u) {
+      for (uint f = lane; f < p.num_feat; f += SUBWARP) {
+        s_phi[f] = float2(0.0f, 0.0f);
+      }
+    } else {
+      for (uint f = lane; f <= p.num_feat; f += SUBWARP) {
+        out_dst[f] = 0ul;
+      }
+    }
+    if (STAGE_X_ENABLED && MODE == 0u && p.stage_x != 0u) {
+      device const float* row_g = ((device const float*)X_raw) + (ulong)row_id * p.ncol;
+      for (uint f = lane; f < p.num_feat; f += SUBWARP) {
+        row_tg_x[f] = row_g[f];
+      }
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  device const float* row_f32 = (valid_row && MODE != 2u)
+      ? (((device const float*)X_raw) + (ulong)row_id * p.ncol) : nullptr;
+  device const uint2* row_f64 = (valid_row && MODE == 2u)
+      ? (((device const uint2*)X_raw) + (ulong)row_id * p.ncol) : nullptr;
+
+  ulong bias_f64 = 0ul;
+  uint end_iter = p.start_iter + p.num_iter;
+
+  for (uint it = p.start_iter; it < end_iter; ++it) {
+    uint tree = it * p.K + k_cls;
+    if (valid_row && lane == 0u) {
+      bias_f64 = f64_add_bits(bias_f64, tree_expected_f64[tree]);
+    }
+
+    uint base = tree_offsets[tree];
+    bool root_is_leaf = false;
+    if (MODE == 0u) {
+      root_is_leaf = (((device const TreeNode8*)nodes_raw)[base].feat_flag & 0x8000u) != 0u;
+    } else {
+      root_is_leaf = (((device const TreeNode16*)nodes_raw)[base].feat_flags & kN16FlagLeaf) != 0u;
+    }
+    if (root_is_leaf) {
+      continue;
+    }
+
+    uint n_q = tree_quad_order[tree];
+    float2 tq = float2(0.5f, 0.0f);
+    float2 wq = float2(0.0f, 0.0f);
+    load_quad_dd(quad_table, n_q, lane, tq, wq);
+    bool active_lane = (lane < n_q);
+
+    int d = valid_row ? 0 : -1;
+    if (valid_row) {
+      if (lane == 0u) {
+        frames[0].node_idx = 0u;
+        frames[0].feat_flags = (1u << 26) | (1u << 28);
+      }
+      if (active_lane) {
+        if (USE_TG_PQD) {
+          tg_pqd[lane] = float2(1.0f, 0.0f);
+        } else {
+          priv_P[0] = float2(1.0f, 0.0f);
+        }
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    while (simd_any(d >= 0)) {
+      bool active_row = (d >= 0);
+      uint sf = active_row ? frames[d].feat_flags : 0u;
+      uint stage = active_row ? ((sf >> 24) & 3u) : 3u;
+
+      bool do_acc = active_row && (stage == 1u || stage == 2u);
+      float2 acc_term = float2(0.0f, 0.0f);
+      float2 qc_val = float2(0.0f, 0.0f);
+      if (do_acc && active_lane) {
+        float2 d_vec;
+        if (USE_TG_PQD) {
+          qc_val = tg_pqd[((uint)(d + 1) * 3u + 1u) * SUBWARP + lane];
+          d_vec = tg_pqd[((uint)d * 3u + 2u) * SUBWARP + lane];
+        } else {
+          qc_val = priv_Q[d + 1];
+          d_vec = priv_D[d];
+        }
+        acc_term = dd_mul(dd_mul(wq, qc_val), d_vec);
+      }
+      float2 first_order = subwarp_dd_sum(acc_term, n_q);
+      if (do_acc) {
+        if (lane == 0u) {
+          uint f = sf & 0xFFFFFFu;
+          if (p.stage_phi != 0u) {
+            s_phi[f] = dd_add(s_phi[f], first_order);
+          } else {
+            out_dst[f] = f64_add_bits(out_dst[f], dd_to_fp64_u64(first_order));
+          }
+        }
+        if (active_lane) {
+          if (USE_TG_PQD) {
+            uint q_idx = ((uint)d * 3u + 1u) * SUBWARP + lane;
+            tg_pqd[q_idx] = dd_add(tg_pqd[q_idx], qc_val);
+          } else {
+            priv_Q[d] = dd_add(priv_Q[d], qc_val);
+          }
+        }
+      }
+
+      int next_d = d;
+      bool write_cur = false;
+      ShapFrame new_cur;
+      bool write_child = false;
+      uint child_node_idx = 0u;
+      bool write_p_child = false;
+      float2 next_p_child = float2(0.0f, 0.0f);
+      float2 next_d_edge = float2(0.0f, 0.0f);
+      bool clear_q_cur = false;
+      bool write_q_leaf = false;
+      float2 leaf_q_val = float2(0.0f, 0.0f);
+
+      if (active_row) {
+        float2 p_cur = float2(1.0f, 0.0f);
+        if (active_lane) {
+          p_cur = USE_TG_PQD ? tg_pqd[((uint)d * 3u + 0u) * SUBWARP + lane] : priv_P[d];
+        }
+
+        if (stage == 0u) {
+          uint u = frames[d].node_idx;
+          bool is_leaf = false;
+          uint gleaf = 0u;
+          uint split_feat = 0u;
+          uint child_left = 0u;
+          bool hot_is_left = true;
+
+          if (MODE == 0u) {
+            TreeNode8 node = ((device const TreeNode8*)nodes_raw)[base + u];
+            if (node.feat_flag & 0x8000u) {
+              is_leaf = true;
+              gleaf = as_type<uint>(node.val);
+            } else {
+              split_feat = (uint)(node.feat_flag & 0x3FFFu);
+              child_left = (uint)node.left;
+              float v = (STAGE_X_ENABLED && p.stage_x != 0u) ? row_tg_x[split_feat] : row_f32[split_feat];
+              hot_is_left = (f32_go_right_exact(v, node.val, (node.feat_flag & 0x4000u) != 0u) == 0u);
+            }
+          } else if (MODE == 1u) {
+            TreeNode16 node = ((device const TreeNode16*)nodes_raw)[base + u];
+            if (node.feat_flags & kN16FlagLeaf) {
+              is_leaf = true;
+              gleaf = node.val_lo;
+            } else {
+              split_feat = node.feat_flags & kN16FeatMask;
+              child_left = node.left;
+              float v = row_f32[split_feat];
+              hot_is_left = n16_f32_go_left(node, cat_words, v);
+            }
+          } else {
+            TreeNode16 node = ((device const TreeNode16*)nodes_raw)[base + u];
+            if (node.feat_flags & kN16FlagLeaf) {
+              is_leaf = true;
+              gleaf = node.val_lo;
+            } else {
+              split_feat = node.feat_flags & kN16FeatMask;
+              child_left = node.left;
+              uint2 xv = row_f64[split_feat];
+              hot_is_left = n16_f64_go_left(node, cat_words, xv, p.zero_lo, p.zero_hi);
+            }
+          }
+
+          if (is_leaf) {
+            if (active_lane) {
+              leaf_q_val = dd_mul(leaf_dd[gleaf], p_cur);
+              write_q_leaf = true;
+            }
+            next_d = d - 1;
+          } else {
+            ShapNodeZF zf = node_zf[base + u];
+            float2 hot_wf = hot_is_left ? zf.left : zf.right;
+            float2 cold_wf = hot_is_left ? zf.right : zf.left;
+            uint hot_idx = child_left + (hot_is_left ? 0u : 1u);
+            uint cold_idx = child_left + (hot_is_left ? 1u : 0u);
+
+            float2 old_z = float2(1.0f, 0.0f);
+            bool old_o = true;
+            bool has_old = false;
+            for (int k = d - 1; k >= 0; --k) {
+              uint kff = frames[k].feat_flags;
+              if ((kff & 0xFFFFFFu) == split_feat) {
+                old_z = frames[k].edge_z;
+                old_o = ((kff >> 28) & 1u) != 0u;
+                has_old = true;
+                break;
+              }
+            }
+
+            clear_q_cur = true;
+            float2 hot_zf = dd_mul(hot_wf, old_z);
+            if (dd_is_positive(hot_zf) || old_o) {
+              if (active_lane) {
+                compute_quad_child_edge_dd(tq, p_cur, old_z, old_o, has_old,
+                                           hot_zf, old_o, next_p_child, next_d_edge);
+                write_p_child = true;
+              }
+              write_cur = true;
+              new_cur.node_idx = u;
+              new_cur.feat_flags = split_feat | (1u << 24) | (old_o ? (1u << 26) : 0u)
+                                 | (has_old ? (1u << 27) : 0u) | (old_o ? (1u << 28) : 0u);
+              new_cur.cold_child = cold_idx;
+              new_cur.pad0 = 0u;
+              new_cur.old_z = old_z;
+              new_cur.edge_z = hot_zf;
+              new_cur.cold_wf = cold_wf;
+              write_child = true;
+              child_node_idx = hot_idx;
+              next_d = d + 1;
+            } else {
+              float2 cold_zf = dd_mul(cold_wf, old_z);
+              if (dd_is_positive(cold_zf)) {
+                if (active_lane) {
+                  compute_quad_child_edge_dd(tq, p_cur, old_z, old_o, has_old,
+                                             cold_zf, false, next_p_child, next_d_edge);
+                  write_p_child = true;
+                }
+                write_cur = true;
+                new_cur.node_idx = u;
+                new_cur.feat_flags = split_feat | (2u << 24) | (old_o ? (1u << 26) : 0u)
+                                   | (has_old ? (1u << 27) : 0u);
+                new_cur.cold_child = cold_idx;
+                new_cur.pad0 = 0u;
+                new_cur.old_z = old_z;
+                new_cur.edge_z = cold_zf;
+                new_cur.cold_wf = cold_wf;
+                write_child = true;
+                child_node_idx = cold_idx;
+                next_d = d + 1;
+              } else {
+                next_d = d - 1;
+              }
+            }
+          }
+        } else if (stage == 1u) {
+          float2 old_z = frames[d].old_z;
+          float2 cold_wf = frames[d].cold_wf;
+          uint cold_idx = frames[d].cold_child;
+          float2 cold_zf = dd_mul(cold_wf, old_z);
+          if (dd_is_positive(cold_zf)) {
+            bool old_o = ((sf >> 26) & 1u) != 0u;
+            bool has_old = ((sf >> 27) & 1u) != 0u;
+            if (active_lane) {
+              compute_quad_child_edge_dd(tq, p_cur, old_z, old_o, has_old,
+                                         cold_zf, false, next_p_child, next_d_edge);
+              write_p_child = true;
+            }
+            write_cur = true;
+            new_cur.node_idx = frames[d].node_idx;
+            new_cur.feat_flags = (sf & 0x0CFFFFFFu) | (2u << 24);
+            new_cur.cold_child = cold_idx;
+            new_cur.pad0 = 0u;
+            new_cur.old_z = old_z;
+            new_cur.edge_z = cold_zf;
+            new_cur.cold_wf = cold_wf;
+            write_child = true;
+            child_node_idx = cold_idx;
+            next_d = d + 1;
+          } else {
+            next_d = d - 1;
+          }
+        } else {
+          next_d = d - 1;
+        }
+      }
+
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+
+      if (active_row) {
+        if (write_q_leaf) {
+          if (USE_TG_PQD) {
+            tg_pqd[((uint)d * 3u + 1u) * SUBWARP + lane] = leaf_q_val;
+          } else {
+            priv_Q[d] = leaf_q_val;
+          }
+        }
+        if (clear_q_cur && active_lane) {
+          if (USE_TG_PQD) {
+            tg_pqd[((uint)d * 3u + 1u) * SUBWARP + lane] = float2(0.0f, 0.0f);
+          } else {
+            priv_Q[d] = float2(0.0f, 0.0f);
+          }
+        }
+        if (write_p_child) {
+          if (USE_TG_PQD) {
+            tg_pqd[((uint)(d + 1) * 3u + 0u) * SUBWARP + lane] = next_p_child;
+            tg_pqd[((uint)d * 3u + 2u) * SUBWARP + lane] = next_d_edge;
+          } else {
+            priv_P[d + 1] = next_p_child;
+            priv_D[d] = next_d_edge;
+          }
+        }
+        if (lane == 0u) {
+          if (write_cur) {
+            frames[d] = new_cur;
+          }
+          if (write_child) {
+            frames[d + 1].node_idx = child_node_idx;
+            frames[d + 1].feat_flags = (1u << 26) | (1u << 28);
+          }
+        }
+        d = next_d;
+      }
+
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (valid_row) {
+    if (p.stage_phi != 0u) {
+      for (uint f = lane; f < p.num_feat; f += SUBWARP) {
+        out_dst[f] = dd_to_fp64_u64(s_phi[f]);
+      }
+    }
+    if (lane == 0u) {
+      out_dst[p.num_feat] = bias_f64;
+    }
+  }
+}
+
+#define DEFINE_TREESHAP_KERNELS(TAG, MODE, SUBWARP, MAX_ST, GROUPS, USE_TG_PQD, STAGE_X, X_ELEMS, PQD_ELEMS) \
+kernel void treeshap_quad_##TAG( \
+    device const void* X [[buffer(0)]], \
+    device const void* nodes [[buffer(1)]], \
+    device const uint* tree_offsets [[buffer(2)]], \
+    device const float2* leaf_dd [[buffer(3)]], \
+    device const uint* cat_words [[buffer(4)]], \
+    device const ShapNodeZF* node_zf [[buffer(5)]], \
+    device const ulong* tree_expected_f64 [[buffer(6)]], \
+    device const uint* tree_quad_order [[buffer(7)]], \
+    constant QuadTableDD& quad_table [[buffer(8)]], \
+    device ulong* out [[buffer(9)]], \
+    constant ShapParams& p [[buffer(10)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+  uint tid = tid2.x; \
+  threadgroup ShapFrame all_frames[(GROUPS) * (MAX_ST)]; \
+  threadgroup float2 all_pqd[PQD_ELEMS]; \
+  threadgroup float2 all_phi[(GROUPS) * 64]; \
+  threadgroup float all_tg_x[X_ELEMS]; \
+  treeshap_quad_impl<MODE, SUBWARP, MAX_ST, USE_TG_PQD, STAGE_X>( \
+      X, nodes, tree_offsets, leaf_dd, cat_words, node_zf, tree_expected_f64, \
+      tree_quad_order, quad_table, out, p, all_frames, all_pqd, all_phi, all_tg_x, tgid, tid); \
+}
+
+DEFINE_TREESHAP_KERNELS(n8_q4,       0u,  4u, 10u, 8u, true,  true,  8 * 64, 8 * 10 * 3 * 4)
+DEFINE_TREESHAP_KERNELS(n8_q8,       0u,  8u, 18u, 4u, true,  true,  4 * 64, 4 * 18 * 3 * 8)
+DEFINE_TREESHAP_KERNELS(n8_q16,      0u, 16u, 34u, 2u, true,  false, 1,      2 * 34 * 3 * 16)
+DEFINE_TREESHAP_KERNELS(n8_q32,      0u, 32u, 66u, 1u, false, false, 1,      1)
+
+DEFINE_TREESHAP_KERNELS(n16_f32_q4,  1u,  4u, 10u, 8u, true,  false, 1,      8 * 10 * 3 * 4)
+DEFINE_TREESHAP_KERNELS(n16_f32_q8,  1u,  8u, 18u, 4u, true,  false, 1,      4 * 18 * 3 * 8)
+DEFINE_TREESHAP_KERNELS(n16_f32_q16, 1u, 16u, 34u, 2u, true,  false, 1,      2 * 34 * 3 * 16)
+DEFINE_TREESHAP_KERNELS(n16_f32_q32, 1u, 32u, 66u, 1u, false, false, 1,      1)
+
+DEFINE_TREESHAP_KERNELS(n16_f64_q4,  2u,  4u, 10u, 8u, true,  false, 1,      8 * 10 * 3 * 4)
+DEFINE_TREESHAP_KERNELS(n16_f64_q8,  2u,  8u, 18u, 4u, true,  false, 1,      4 * 18 * 3 * 8)
+DEFINE_TREESHAP_KERNELS(n16_f64_q16, 2u, 16u, 34u, 2u, true,  false, 1,      2 * 34 * 3 * 16)
+DEFINE_TREESHAP_KERNELS(n16_f64_q32, 2u, 32u, 66u, 1u, false, false, 1,      1)
+
+#undef DEFINE_TREESHAP_KERNELS
+
+// ---- Fast TG-Staged N8 Early-Stop Kernels (64 rows/TG, unrolled ILP=4, 100% CPU Bit-Exact) ----
+
+kernel void infer_n8_es_bin_tgxT64(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device ulong* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup float tg_x[4096];
+  uint base_row = tgid * 64u;
+  uint nrows = (base_row < p.N) ? min(64u, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 6u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint row_id = base_row + tid;
+  if (row_id >= p.N) return;
+  threadgroup const float* col_base = tg_x + tid;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  ulong acc = 0ul;
+  uint end_iter = p.start_iter + p.num_iter;
+  uint it = p.start_iter;
+  while (it < end_iter) {
+    uint next_check = min(it + p.es_period, end_iter);
+    for (; it + 3u < next_check; it += 4u) {
+      device const TreeNode8* t0 = nodes + tree_offsets[it];
+      device const TreeNode8* t1 = nodes + tree_offsets[it + 1u];
+      device const TreeNode8* t2 = nodes + tree_offsets[it + 2u];
+      device const TreeNode8* t3 = nodes + tree_offsets[it + 3u];
+      uint i0 = 0u, i1 = 0u, i2 = 0u, i3 = 0u;
+      #pragma unroll
+      for (uint d = 0u; d < 8u; ++d) {
+        i0 = step_n8_branchless_T64(t0[i0], col_base, i0);
+        i1 = step_n8_branchless_T64(t1[i1], col_base, i1);
+        i2 = step_n8_branchless_T64(t2[i2], col_base, i2);
+        i3 = step_n8_branchless_T64(t3[i3], col_base, i3);
+      }
+      acc = f64_add_bits(acc, leaf_f64[finish_n8_gleaf_T64(t0, col_base, i0)]);
+      acc = f64_add_bits(acc, leaf_f64[finish_n8_gleaf_T64(t1, col_base, i1)]);
+      acc = f64_add_bits(acc, leaf_f64[finish_n8_gleaf_T64(t2, col_base, i2)]);
+      acc = f64_add_bits(acc, leaf_f64[finish_n8_gleaf_T64(t3, col_base, i3)]);
+    }
+    for (; it < next_check; ++it) {
+      acc = f64_add_bits(acc, leaf_f64[finish_n8_gleaf_T64(nodes + tree_offsets[it], col_base, 0u)]);
+    }
+    if (it < end_iter && f64_binary_es_stop(acc, margin_bits)) break;
+  }
+  out[row_id] = acc;
+}
+
+kernel void infer_n8_es_multi_tgxT64(
+    device const float* X [[buffer(0)]],
+    device const TreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device ulong* out [[buffer(4)]],
+    constant InferParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+  threadgroup float tg_x[4096];
+  uint base_row = tgid * 64u;
+  uint nrows = (base_row < p.N) ? min(64u, p.N - base_row) : 0u;
+  load_tgxT_rows(X, tg_x, base_row, nrows, tid, tg_size, 6u, p);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint row_id = base_row + tid;
+  if (row_id >= p.N) return;
+  threadgroup const float* col_base = tg_x + tid;
+  ulong margin_bits = ((ulong)p.es_margin_hi << 32) | (ulong)p.es_margin_lo;
+  uint end_iter = p.start_iter + p.num_iter;
+  device ulong* row_out = out + (ulong)row_id * p.K;
+
+  if (p.K <= 16u) {
+    ulong acc[16];
+    for (uint k = 0u; k < p.K; ++k) acc[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          acc[k] = f64_add_bits(acc[k], leaf_f64[finish_n8_gleaf_T64(nodes + tree_offsets[base_t + k], col_base, 0u)]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_reg(acc, p.K, margin_bits)) break;
+    }
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = acc[k];
+  } else {
+    for (uint k = 0u; k < p.K; ++k) row_out[k] = 0ul;
+    uint it = p.start_iter;
+    while (it < end_iter) {
+      uint next_check = min(it + p.es_period, end_iter);
+      for (; it < next_check; ++it) {
+        uint base_t = it * p.K;
+        for (uint k = 0u; k < p.K; ++k) {
+          row_out[k] = f64_add_bits(row_out[k], leaf_f64[finish_n8_gleaf_T64(nodes + tree_offsets[base_t + k], col_base, 0u)]);
+        }
+      }
+      if (it < end_iter && f64_multiclass_es_stop_dev(row_out, p.K, margin_bits)) break;
+    }
+  }
+}
+
+// ---- 100% Lockstep Subwarp-Quadrature Static-Topology TreeSHAP (zero divergence, zero spill, 5-12KB TG) ----
+
+inline void load_quad_f32_lane(constant QuadTableF32& qt, uint n_q, uint lane_q,
+                               thread float& tq, thread float& wq) {
+  if (lane_q >= n_q) {
+    tq = 0.5f;
+    wq = 0.0f;
+    return;
+  }
+  uint v = lane_q >> 2;
+  uint c = lane_q & 3u;
+  if (n_q == 4u) {
+    tq = qt.t4[c];
+    wq = qt.w4[c];
+  } else if (n_q == 8u) {
+    tq = qt.t8[v][c];
+    wq = qt.w8[v][c];
+  } else {
+    tq = qt.t16[v][c];
+    wq = qt.w16[v][c];
+  }
+}
+
+inline void quad_edge_safe_f32(
+    float tq, float omt, float P_parent,
+    float old_z, bool old_o, bool has_old,
+    float new_z, bool new_o,
+    thread float& P_child, thread float& D_cur)
+{
+  float new_g = new_o ? fma(omt, new_z, tq) : (omt * new_z);
+  bool ok = (P_parent != 0.0f) && (new_g > 0.0f);
+  float inv_new = fast::divide(1.0f, ok ? new_g : 1.0f);
+  float num_new = new_o ? (1.0f - new_z) : (-new_z);
+  if (has_old) {
+    float old_g = old_o ? fma(omt, old_z, tq) : (omt * old_z);
+    ok = ok && (old_g > 0.0f);
+    float inv_old = fast::divide(1.0f, ok ? old_g : 1.0f);
+    float num_old = old_o ? (1.0f - old_z) : (-old_z);
+    P_child = ok ? (P_parent * (new_g * inv_old)) : 0.0f;
+    D_cur = ok ? fma(num_new, inv_new, -(num_old * inv_old)) : 0.0f;
+  } else {
+    P_child = ok ? (P_parent * new_g) : 0.0f;
+    D_cur = ok ? (num_new * inv_new) : 0.0f;
+  }
+}
+
+template <uint MODE>
+inline uint eval_split_left_ls(
+    constant void* nodes_raw,
+    uint slot,
+    device const uint* cat_words,
+    device const float* row_f32,
+    device const uint2* row_f64,
+    uint zero_lo,
+    uint zero_hi)
+{
+  if (MODE == 0u) {
+    TreeNode8 node = ((constant TreeNode8*)nodes_raw)[slot];
+    float v = row_f32[(uint)(node.feat_flag & 0x3FFFu)];
+    return (node.feat_flag & 0x4000u) ? (uint)(!(v > node.val)) : (uint)(v <= node.val);
+  } else if (MODE == 1u) {
+    TreeNode16 node = ((constant TreeNode16*)nodes_raw)[slot];
+    float v = row_f32[node.feat_flags & kN16FeatMask];
+    return n16_f32_go_left(node, cat_words, v) ? 1u : 0u;
+  } else {
+    TreeNode16 node = ((constant TreeNode16*)nodes_raw)[slot];
+    uint2 xv = row_f64[node.feat_flags & kN16FeatMask];
+    return n16_f64_go_left(node, cat_words, xv, zero_lo, zero_hi) ? 1u : 0u;
+  }
+}
+
+template <uint SUBWARP>
+inline float subwarp_reduce_sum_f32(float v) {
+  if (SUBWARP >= 16u) v += simd_shuffle_xor(v, (ushort)8);
+  if (SUBWARP >= 8u)  v += simd_shuffle_xor(v, (ushort)4);
+  if (SUBWARP >= 4u)  v += simd_shuffle_xor(v, (ushort)2);
+  v += simd_shuffle_xor(v, (ushort)1);
+  return v;
+}
+
+template <uint MODE, uint SUBWARP, uint MAX_D, bool STAGE_PHI>
+inline void treeshap_ls_impl(
+    device const void* X_raw,
+    constant void* nodes_raw,
+    constant uint* tree_offsets,
+    device const uint* cat_words,
+    constant ShapOp* shap_ops,
+    constant uint* shap_op_offsets,
+    constant ulong* tree_expected_f64,
+    constant uint* tree_quad_order,
+    constant QuadTableF32& qt,
+    device ulong* out,
+    constant ShapParams& p,
+    threadgroup float* tg_P,
+    threadgroup float* tg_Q,
+    threadgroup float* tg_D,
+    threadgroup float* tg_phi,
+    uint2 tgid,
+    uint lane)
+{
+  constexpr uint GROUPS = 32u / SUBWARP;
+  uint group = lane / SUBWARP;
+  uint lane_q = lane & (SUBWARP - 1u);
+  ushort src_lane = (ushort)(group * SUBWARP);
+  uint row_id = tgid.x * GROUPS + group;
+  uint k_cls = tgid.y;
+  bool valid_row = (row_id < p.N) && (k_cls < p.K);
+
+  ulong f1 = (ulong)p.num_feat + 1ul;
+  device ulong* out_dst = valid_row ? (out + ((ulong)row_id * p.K + k_cls) * f1) : nullptr;
+  device float2* out_dd = (device float2*)out_dst;
+  threadgroup float* row_phi = tg_phi + group * 65u;
+
+  device const float* row_f32 = (valid_row && MODE != 2u)
+      ? (((device const float*)X_raw) + (ulong)row_id * p.ncol) : nullptr;
+  device const uint2* row_f64 = (valid_row && MODE == 2u)
+      ? (((device const uint2*)X_raw) + (ulong)row_id * p.ncol) : nullptr;
+
+  if (valid_row) {
+    if (STAGE_PHI) {
+      for (uint f = lane_q; f < p.num_feat; f += SUBWARP) {
+        row_phi[f] = 0.0f;
+        out_dst[f] = 0ul;
+      }
+    } else {
+      for (uint f = lane_q; f < p.num_feat; f += SUBWARP) {
+        out_dd[f] = float2(0.0f, 0.0f);
+      }
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  ulong bias_f64 = 0ul;
+  uint end_iter = p.start_iter + p.num_iter;
+  uint flush_cnt = 0u;
+
+  for (uint it = p.start_iter; it < end_iter; ++it) {
+    uint tree = it * p.K + k_cls;
+    if (valid_row && lane_q == 0u) {
+      bias_f64 = f64_add_bits(bias_f64, tree_expected_f64[tree]);
+    }
+    uint op_begin = shap_op_offsets[tree];
+    uint op_end = shap_op_offsets[tree + 1u];
+    if (op_begin == op_end) continue;
+
+    uint base = tree_offsets[tree];
+    uint n_q = tree_quad_order[tree];
+    float tq = 0.5f;
+    float wq = 0.0f;
+    load_quad_f32_lane(qt, n_q, lane_q, tq, wq);
+    float omt = 1.0f - tq;
+    bool active_q = (lane_q < n_q);
+
+    uint root_left_local = (valid_row && lane_q == 0u)
+        ? eval_split_left_ls<MODE>(nodes_raw, base, cat_words, row_f32, row_f64, p.zero_lo, p.zero_hi)
+        : 0u;
+    uint dir_mask = simd_shuffle(root_left_local, src_lane);
+    uint edge_o_mask = 0u;
+    tg_P[lane] = 1.0f;
+    tg_Q[lane] = 0.0f;
+
+    for (uint oi = op_begin; oi < op_end; ++oi) {
+      ShapOp op = shap_ops[oi];
+      uint kind = op.meta & 3u;
+      uint d = (op.meta >> 3) & 31u;
+      uint arg0 = op.meta >> 14;
+
+      if (kind == 2u) {
+        // POP_EDGE
+        float qc = tg_Q[((d + 1u) << 5) | lane];
+        tg_Q[(d << 5) | lane] += qc;
+        float contrib = active_q ? ((wq * qc) * tg_D[(d << 5) | lane]) : 0.0f;
+        float sum_c = subwarp_reduce_sum_f32<SUBWARP>(contrib);
+        if (valid_row && lane_q == 0u) {
+          if (STAGE_PHI) {
+            row_phi[arg0] += sum_c;
+          } else {
+            out_dd[arg0] = dd_add(out_dd[arg0], float2(sum_c, 0.0f));
+          }
+        }
+      } else {
+        uint is_left = (op.meta >> 2) & 1u;
+        uint prev_d = (op.meta >> 8) & 63u;
+        bool take_hot = (((dir_mask >> d) & 1u) == is_left);
+        bool has_old = (prev_d != 63u);
+        bool old_o = has_old ? (((edge_o_mask >> prev_d) & 1u) != 0u) : true;
+        bool new_o = take_hot ? old_o : false;
+
+        float p_cur = tg_P[(d << 5) | lane];
+        float p_ch = 0.0f;
+        float d_e = 0.0f;
+        quad_edge_safe_f32(tq, omt, p_cur, op.z_old, old_o, has_old, op.z_new, new_o, p_ch, d_e);
+
+        if (kind == 1u) {
+          // LEAF_EDGE
+          float qc = op.leaf_val * p_ch;
+          tg_Q[(d << 5) | lane] += qc;
+          float contrib = active_q ? ((wq * qc) * d_e) : 0.0f;
+          float sum_c = subwarp_reduce_sum_f32<SUBWARP>(contrib);
+          if (valid_row && lane_q == 0u) {
+            if (STAGE_PHI) {
+              row_phi[arg0] += sum_c;
+            } else {
+              out_dd[arg0] = dd_add(out_dd[arg0], float2(sum_c, 0.0f));
+            }
+          }
+        } else {
+          // PUSH_INT
+          if (new_o) {
+            edge_o_mask |= (1u << d);
+          } else {
+            edge_o_mask &= ~(1u << d);
+          }
+          uint cd = d + 1u;
+          tg_P[(cd << 5) | lane] = p_ch;
+          tg_Q[(cd << 5) | lane] = 0.0f;
+          tg_D[(d << 5) | lane] = d_e;
+          uint cl_local = (valid_row && lane_q == 0u)
+              ? eval_split_left_ls<MODE>(nodes_raw, base + arg0, cat_words, row_f32, row_f64, p.zero_lo, p.zero_hi)
+              : 0u;
+          uint cl = simd_shuffle(cl_local, src_lane);
+          if (cl != 0u) {
+            dir_mask |= (1u << cd);
+          } else {
+            dir_mask &= ~(1u << cd);
+          }
+        }
+      }
+    }
+
+    if (STAGE_PHI) {
+      ++flush_cnt;
+      if (flush_cnt == 64u) {
+        flush_cnt = 0u;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid_row) {
+          for (uint f = lane_q; f < p.num_feat; f += SUBWARP) {
+            float v = row_phi[f];
+            row_phi[f] = 0.0f;
+            if (v != 0.0f) {
+              out_dst[f] = f64_add_bits(out_dst[f], dd_to_fp64_u64(float2(v, 0.0f)));
+            }
+          }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+  }
+
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  if (valid_row) {
+    if (STAGE_PHI) {
+      for (uint f = lane_q; f < p.num_feat; f += SUBWARP) {
+        float v = row_phi[f];
+        if (v != 0.0f) {
+          out_dst[f] = f64_add_bits(out_dst[f], dd_to_fp64_u64(float2(v, 0.0f)));
+        }
+      }
+    } else {
+      for (uint f = lane_q; f < p.num_feat; f += SUBWARP) {
+        float2 v = out_dd[f];
+        out_dst[f] = dd_to_fp64_u64(v);
+      }
+    }
+    if (lane_q == 0u) {
+      out_dst[p.num_feat] = bias_f64;
+    }
+  }
+}
+
+#define DEFINE_TREESHAP_LS(TAG, MODE, SUBWARP, MAX_D, STAGE_PHI, PHI_ELEMS) \
+kernel void treeshap_ls_##TAG( \
+    device const void* X [[buffer(0)]], \
+    constant void* nodes [[buffer(1)]], \
+    constant uint* tree_offsets [[buffer(2)]], \
+    device const uint* cat_words [[buffer(3)]], \
+    constant ShapOp* shap_ops [[buffer(4)]], \
+    constant uint* shap_op_offsets [[buffer(5)]], \
+    constant ulong* tree_expected_f64 [[buffer(6)]], \
+    constant uint* tree_quad_order [[buffer(7)]], \
+    constant QuadTableF32& qt [[buffer(8)]], \
+    device ulong* out [[buffer(9)]], \
+    constant ShapParams& p [[buffer(10)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], \
+    uint2 tid2 [[thread_position_in_threadgroup]]) \
+{ \
+  threadgroup float tg_P[(MAX_D) * 32]; \
+  threadgroup float tg_Q[(MAX_D) * 32]; \
+  threadgroup float tg_D[(MAX_D) * 32]; \
+  threadgroup float tg_phi[PHI_ELEMS]; \
+  treeshap_ls_impl<MODE, SUBWARP, MAX_D, STAGE_PHI>( \
+      X, nodes, tree_offsets, cat_words, shap_ops, shap_op_offsets, \
+      tree_expected_f64, tree_quad_order, qt, out, p, \
+      tg_P, tg_Q, tg_D, tg_phi, tgid, tid2.x); \
+}
+
+DEFINE_TREESHAP_LS(n8_d8_tg,        0u,  4u,  8u, true,  8 * 65)
+DEFINE_TREESHAP_LS(n8_d8_dev,       0u,  4u,  8u, false, 1)
+DEFINE_TREESHAP_LS(n8_d16_tg,       0u,  8u, 16u, true,  4 * 65)
+DEFINE_TREESHAP_LS(n8_d16_dev,      0u,  8u, 16u, false, 1)
+DEFINE_TREESHAP_LS(n8_d32_tg,       0u, 16u, 32u, true,  2 * 65)
+DEFINE_TREESHAP_LS(n8_d32_dev,      0u, 16u, 32u, false, 1)
+
+DEFINE_TREESHAP_LS(n16_f32_d8_tg,   1u,  4u,  8u, true,  8 * 65)
+DEFINE_TREESHAP_LS(n16_f32_d8_dev,  1u,  4u,  8u, false, 1)
+DEFINE_TREESHAP_LS(n16_f32_d16_tg,  1u,  8u, 16u, true,  4 * 65)
+DEFINE_TREESHAP_LS(n16_f32_d16_dev, 1u,  8u, 16u, false, 1)
+DEFINE_TREESHAP_LS(n16_f32_d32_tg,  1u, 16u, 32u, true,  2 * 65)
+DEFINE_TREESHAP_LS(n16_f32_d32_dev, 1u, 16u, 32u, false, 1)
+
+DEFINE_TREESHAP_LS(n16_f64_d8_tg,   2u,  4u,  8u, true,  8 * 65)
+DEFINE_TREESHAP_LS(n16_f64_d8_dev,  2u,  4u,  8u, false, 1)
+DEFINE_TREESHAP_LS(n16_f64_d16_tg,  2u,  8u, 16u, true,  4 * 65)
+DEFINE_TREESHAP_LS(n16_f64_d16_dev, 2u,  8u, 16u, false, 1)
+DEFINE_TREESHAP_LS(n16_f64_d32_tg,  2u, 16u, 32u, true,  2 * 65)
+DEFINE_TREESHAP_LS(n16_f64_d32_dev, 2u, 16u, 32u, false, 1)
+
+#undef DEFINE_TREESHAP_LS
 )MSL";
 
 class MetalPredRuntime {
@@ -2547,6 +4635,50 @@ class MetalPredRuntime {
   id<MTLComputePipelineState> pso_n16_f64_16t() const { return pso_n16_f64_16t_; }
   id<MTLComputePipelineState> pso_leaf_n16_f64() const { return pso_leaf_n16_f64_; }
 
+  id<MTLComputePipelineState> pso_transpose_f32() const { return pso_transpose_f32_; }
+  id<MTLComputePipelineState> pso_transpose_f64() const { return pso_transpose_f64_; }
+
+  id<MTLComputePipelineState> pso_eytz_det_1t_T128(bool d6) const {
+    return d6 ? pso_eytz6_det_1t_ilp8_T128_ : pso_eytz8_det_1t_ilp8_T128_;
+  }
+  id<MTLComputePipelineState> pso_eytz_det_1t_T64(bool d6) const {
+    return d6 ? pso_eytz6_det_1t_ilp8_T64_ : pso_eytz8_det_1t_ilp8_T64_;
+  }
+  id<MTLComputePipelineState> pso_eytz_det_1t_T32(bool d6) const {
+    return d6 ? pso_eytz6_det_1t_ilp8_T32_ : pso_eytz8_det_1t_ilp8_T32_;
+  }
+  id<MTLComputePipelineState> pso_eytz_k_det_T64(bool d6) const {
+    return d6 ? pso_eytz6_k_det_tgxT64_ : pso_eytz8_k_det_tgxT64_;
+  }
+  id<MTLComputePipelineState> pso_n8_det_ilp4_tgxT64() const { return pso_n8_det_ilp4_tgxT64_; }
+
+  id<MTLComputePipelineState> pso_leaf_n8_tiled_tgx32() const { return pso_leaf_n8_tiled_tgx32_; }
+  id<MTLComputePipelineState> pso_leaf_n8_tiled() const { return pso_leaf_n8_tiled_; }
+  id<MTLComputePipelineState> pso_leaf_n16_f32_tiled() const { return pso_leaf_n16_f32_tiled_; }
+  id<MTLComputePipelineState> pso_leaf_n16_f64_tiled() const { return pso_leaf_n16_f64_tiled_; }
+
+  id<MTLComputePipelineState> pso_eytz_es_bin_T64(bool d6) const {
+    return d6 ? pso_eytz6_es_bin_tgxT64_ : pso_eytz8_es_bin_tgxT64_;
+  }
+  id<MTLComputePipelineState> pso_eytz_es_multi_T64(bool d6) const {
+    return d6 ? pso_eytz6_es_multi_tgxT64_ : pso_eytz8_es_multi_tgxT64_;
+  }
+  id<MTLComputePipelineState> pso_n8_es_bin_tgxT64() const { return pso_n8_es_bin_tgxT64_; }
+  id<MTLComputePipelineState> pso_n8_es_multi_tgxT64() const { return pso_n8_es_multi_tgxT64_; }
+  id<MTLComputePipelineState> pso_n8_es_1t() const { return pso_n8_es_1t_; }
+  id<MTLComputePipelineState> pso_n16_f32_es_1t() const { return pso_n16_f32_es_1t_; }
+  id<MTLComputePipelineState> pso_n16_f64_es_1t() const { return pso_n16_f64_es_1t_; }
+
+  id<MTLComputePipelineState> pso_treeshap(int mode, int q_idx) const {
+    return pso_treeshap_[mode][q_idx];
+  }
+  id<MTLComputePipelineState> pso_treeshap_ls(int mode, int d_idx, int tg_idx) const {
+    return pso_treeshap_ls_[mode][d_idx][tg_idx];
+  }
+  id<MTLBuffer> buf_quad_table() const { return buf_quad_table_; }
+  id<MTLBuffer> buf_quad_table_f32() const { return buf_quad_table_f32_; }
+  id<MTLBuffer> buf_dummy() const { return buf_dummy_; }
+
  private:
   MetalPredRuntime() {
     @autoreleasepool {
@@ -2570,7 +4702,7 @@ class MetalPredRuntime {
 
       auto make_pso = [&](const char* name) -> id<MTLComputePipelineState> {
         try {
-          void* ptr = ctx.GetOrCreatePipeline("falcata_predictor_v2", kMetalPredictShaders, name);
+          void* ptr = ctx.GetOrCreatePipeline("falcata_predictor_v3", kMetalPredictShaders, name);
           return (__bridge id<MTLComputePipelineState>)ptr;
         } catch (const std::exception& ex) {
           Log::Warning("MetalPredictor: pipeline '%s' failed: %s", name, ex.what());
@@ -2626,6 +4758,81 @@ class MetalPredRuntime {
       pso_n16_f64_16t_ = make_pso("infer_n16_f64_16t");
       pso_leaf_n16_f64_ = make_pso("infer_leaf_n16_f64");
 
+      pso_transpose_f32_ = make_pso("transpose_colmajor_f32");
+      pso_transpose_f64_ = make_pso("transpose_colmajor_f64");
+
+      pso_eytz6_det_1t_ilp8_T128_ = make_pso("eytz6_det_1t_ilp8_T128");
+      pso_eytz8_det_1t_ilp8_T128_ = make_pso("eytz8_det_1t_ilp8_T128");
+      pso_eytz6_det_1t_ilp8_T64_ = make_pso("eytz6_det_1t_ilp8_T64");
+      pso_eytz8_det_1t_ilp8_T64_ = make_pso("eytz8_det_1t_ilp8_T64");
+      pso_eytz6_det_1t_ilp8_T32_ = make_pso("eytz6_det_1t_ilp8_T32");
+      pso_eytz8_det_1t_ilp8_T32_ = make_pso("eytz8_det_1t_ilp8_T32");
+      pso_eytz6_k_det_tgxT64_ = make_pso("eytz6_k_det_tgxT64");
+      pso_eytz8_k_det_tgxT64_ = make_pso("eytz8_k_det_tgxT64");
+      pso_n8_det_ilp4_tgxT64_ = make_pso("infer_n8_det_ilp4_tgxT64");
+
+      pso_leaf_n8_tiled_tgx32_ = make_pso("infer_leaf_n8_tiled_tgx32");
+      pso_leaf_n8_tiled_ = make_pso("infer_leaf_n8_tiled");
+      pso_leaf_n16_f32_tiled_ = make_pso("infer_leaf_n16_f32_tiled");
+      pso_leaf_n16_f64_tiled_ = make_pso("infer_leaf_n16_f64_tiled");
+
+      pso_eytz6_es_bin_tgxT64_ = make_pso("eytz6_es_bin_tgxT64");
+      pso_eytz8_es_bin_tgxT64_ = make_pso("eytz8_es_bin_tgxT64");
+      pso_eytz6_es_multi_tgxT64_ = make_pso("eytz6_es_multi_tgxT64");
+      pso_eytz8_es_multi_tgxT64_ = make_pso("eytz8_es_multi_tgxT64");
+      pso_n8_es_bin_tgxT64_ = make_pso("infer_n8_es_bin_tgxT64");
+      pso_n8_es_multi_tgxT64_ = make_pso("infer_n8_es_multi_tgxT64");
+      pso_n8_es_1t_ = make_pso("infer_n8_es_1t");
+      pso_n16_f32_es_1t_ = make_pso("infer_n16_f32_es_1t");
+      pso_n16_f64_es_1t_ = make_pso("infer_n16_f64_es_1t");
+
+      const char* shap_names[3][4] = {
+          {"treeshap_quad_n8_q4", "treeshap_quad_n8_q8", "treeshap_quad_n8_q16", "treeshap_quad_n8_q32"},
+          {"treeshap_quad_n16_f32_q4", "treeshap_quad_n16_f32_q8", "treeshap_quad_n16_f32_q16", "treeshap_quad_n16_f32_q32"},
+          {"treeshap_quad_n16_f64_q4", "treeshap_quad_n16_f64_q8", "treeshap_quad_n16_f64_q16", "treeshap_quad_n16_f64_q32"},
+      };
+      const char* shap_ls_names[3][3][2] = {
+          {{"treeshap_ls_n8_d8_tg", "treeshap_ls_n8_d8_dev"},
+           {"treeshap_ls_n8_d16_tg", "treeshap_ls_n8_d16_dev"},
+           {"treeshap_ls_n8_d32_tg", "treeshap_ls_n8_d32_dev"}},
+          {{"treeshap_ls_n16_f32_d8_tg", "treeshap_ls_n16_f32_d8_dev"},
+           {"treeshap_ls_n16_f32_d16_tg", "treeshap_ls_n16_f32_d16_dev"},
+           {"treeshap_ls_n16_f32_d32_tg", "treeshap_ls_n16_f32_d32_dev"}},
+          {{"treeshap_ls_n16_f64_d8_tg", "treeshap_ls_n16_f64_d8_dev"},
+           {"treeshap_ls_n16_f64_d16_tg", "treeshap_ls_n16_f64_d16_dev"},
+           {"treeshap_ls_n16_f64_d32_tg", "treeshap_ls_n16_f64_d32_dev"}},
+      };
+      bool shap_ok = true;
+      for (int m = 0; m < 3; ++m) {
+        for (int q = 0; q < 4; ++q) {
+          pso_treeshap_[m][q] = make_pso(shap_names[m][q]);
+          if (pso_treeshap_[m][q] == nil) {
+            shap_ok = false;
+          }
+        }
+        for (int d = 0; d < 3; ++d) {
+          for (int tg = 0; tg < 2; ++tg) {
+            pso_treeshap_ls_[m][d][tg] = make_pso(shap_ls_names[m][d][tg]);
+            if (pso_treeshap_ls_[m][d][tg] == nil) {
+              shap_ok = false;
+            }
+          }
+        }
+      }
+
+      const QuadTableDD qt = BuildQuadTableDD();
+      buf_quad_table_ = [device_ newBufferWithBytes:&qt
+                                             length:sizeof(qt)
+                                            options:MTLResourceStorageModeShared];
+      const QuadTableF32 qtf32 = BuildQuadTableF32();
+      buf_quad_table_f32_ = [device_ newBufferWithBytes:&qtf32
+                                                 length:sizeof(qtf32)
+                                                options:MTLResourceStorageModeShared];
+      const uint32_t zero_dummy = 0u;
+      buf_dummy_ = [device_ newBufferWithBytes:&zero_dummy
+                                        length:sizeof(zero_dummy)
+                                       options:MTLResourceStorageModeShared];
+
       available_ = (pso_n8_det_1t_ != nil && pso_n8_1t_ != nil && pso_n8_2t_ != nil &&
                     pso_n8_4t_ilp2_ != nil &&
                     pso_n8_4t_ilp4_tgx16k_ != nil && pso_n8_8t_ != nil && pso_n8_16t_ != nil &&
@@ -2645,7 +4852,20 @@ class MetalPredRuntime {
                     pso_leaf_n16_f32_ != nil &&
                     pso_n16_f64_det_1t_ != nil && pso_n16_f64_1t_ != nil && pso_n16_f64_2t_ != nil &&
                     pso_n16_f64_4t_ != nil && pso_n16_f64_8t_ != nil && pso_n16_f64_16t_ != nil &&
-                    pso_leaf_n16_f64_ != nil);
+                    pso_leaf_n16_f64_ != nil &&
+                    pso_transpose_f32_ != nil && pso_transpose_f64_ != nil &&
+                    pso_eytz6_det_1t_ilp8_T128_ != nil && pso_eytz8_det_1t_ilp8_T128_ != nil &&
+                    pso_eytz6_det_1t_ilp8_T64_ != nil && pso_eytz8_det_1t_ilp8_T64_ != nil &&
+                    pso_eytz6_det_1t_ilp8_T32_ != nil && pso_eytz8_det_1t_ilp8_T32_ != nil &&
+                    pso_eytz6_k_det_tgxT64_ != nil && pso_eytz8_k_det_tgxT64_ != nil &&
+                    pso_n8_det_ilp4_tgxT64_ != nil &&
+                    pso_leaf_n8_tiled_tgx32_ != nil && pso_leaf_n8_tiled_ != nil &&
+                    pso_leaf_n16_f32_tiled_ != nil && pso_leaf_n16_f64_tiled_ != nil &&
+                    pso_eytz6_es_bin_tgxT64_ != nil && pso_eytz8_es_bin_tgxT64_ != nil &&
+                    pso_eytz6_es_multi_tgxT64_ != nil && pso_eytz8_es_multi_tgxT64_ != nil &&
+                    pso_n8_es_bin_tgxT64_ != nil && pso_n8_es_multi_tgxT64_ != nil &&
+                    pso_n8_es_1t_ != nil && pso_n16_f32_es_1t_ != nil && pso_n16_f64_es_1t_ != nil &&
+                    shap_ok && buf_quad_table_ != nil && buf_quad_table_f32_ != nil && buf_dummy_ != nil);
     }
   }
 
@@ -2702,6 +4922,40 @@ class MetalPredRuntime {
   id<MTLComputePipelineState> pso_n16_f64_8t_ = nil;
   id<MTLComputePipelineState> pso_n16_f64_16t_ = nil;
   id<MTLComputePipelineState> pso_leaf_n16_f64_ = nil;
+
+  id<MTLComputePipelineState> pso_transpose_f32_ = nil;
+  id<MTLComputePipelineState> pso_transpose_f64_ = nil;
+
+  id<MTLComputePipelineState> pso_eytz6_det_1t_ilp8_T128_ = nil;
+  id<MTLComputePipelineState> pso_eytz8_det_1t_ilp8_T128_ = nil;
+  id<MTLComputePipelineState> pso_eytz6_det_1t_ilp8_T64_ = nil;
+  id<MTLComputePipelineState> pso_eytz8_det_1t_ilp8_T64_ = nil;
+  id<MTLComputePipelineState> pso_eytz6_det_1t_ilp8_T32_ = nil;
+  id<MTLComputePipelineState> pso_eytz8_det_1t_ilp8_T32_ = nil;
+  id<MTLComputePipelineState> pso_eytz6_k_det_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_eytz8_k_det_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_n8_det_ilp4_tgxT64_ = nil;
+
+  id<MTLComputePipelineState> pso_leaf_n8_tiled_tgx32_ = nil;
+  id<MTLComputePipelineState> pso_leaf_n8_tiled_ = nil;
+  id<MTLComputePipelineState> pso_leaf_n16_f32_tiled_ = nil;
+  id<MTLComputePipelineState> pso_leaf_n16_f64_tiled_ = nil;
+
+  id<MTLComputePipelineState> pso_eytz6_es_bin_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_eytz8_es_bin_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_eytz6_es_multi_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_eytz8_es_multi_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_n8_es_bin_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_n8_es_multi_tgxT64_ = nil;
+  id<MTLComputePipelineState> pso_n8_es_1t_ = nil;
+  id<MTLComputePipelineState> pso_n16_f32_es_1t_ = nil;
+  id<MTLComputePipelineState> pso_n16_f64_es_1t_ = nil;
+
+  id<MTLComputePipelineState> pso_treeshap_[3][4] = {};
+  id<MTLComputePipelineState> pso_treeshap_ls_[3][3][2] = {};
+  id<MTLBuffer> buf_quad_table_ = nil;
+  id<MTLBuffer> buf_quad_table_f32_ = nil;
+  id<MTLBuffer> buf_dummy_ = nil;
 };
 
 void ConvertOnHost(const GBDT* gbdt, const Boosting::PredictRange& range, double* out,
@@ -2723,19 +4977,38 @@ void ConvertOnHost(const GBDT* gbdt, const Boosting::PredictRange& range, double
   }
 }
 
-void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type, int32_t nrow, int32_t ncol,
-                  int predict_type, const Boosting::PredictRange& range,
-                  const Boosting::TreeRangeView& view, double* out_result,
-                  bool allow_omp = true) {
+void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type,
+                  int32_t full_nrow, int32_t row_offset, int32_t nrow, int32_t ncol,
+                  int is_row_major, int predict_type, const Boosting::PredictRange& range,
+                  const Boosting::TreeRangeView& view, const MetalEarlyStopConfig& early_stop,
+                  double* out_result, bool allow_omp = true) {
+  if (nrow <= 0) {
+    return;
+  }
   const int num_feature = std::max(0, view.num_feature);
   const int K = view.num_tree_per_iteration;
   const int total_trees = range.num_iteration * K;
-  const int num_out = (predict_type == C_API_PREDICT_LEAF_INDEX) ? total_trees : view.num_output;
+  const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+  const bool is_contrib = (predict_type == C_API_PREDICT_CONTRIB);
+  const bool is_raw = (predict_type == C_API_PREDICT_RAW_SCORE);
+  const int num_out = is_leaf ? total_trees
+                              : (is_contrib ? K * (num_feature + 1) : view.num_output);
 
-  if (predict_type != C_API_PREDICT_LEAF_INDEX && data_type == C_API_DTYPE_FLOAT32 &&
-      ncol >= num_feature && gbdt->SupportsDenseFloatPredict()) {
-    const bool is_raw = (predict_type == C_API_PREDICT_RAW_SCORE);
-    const float* base = reinterpret_cast<const float*>(data);
+  const bool has_es = !is_leaf && !is_contrib && early_stop.mode != 0 &&
+                      early_stop.round_period > 0 && early_stop.round_period <= range.num_iteration;
+  PredictionEarlyStopInstance es_inst;
+  const PredictionEarlyStopInstance* es_ptr = nullptr;
+  if (has_es) {
+    PredictionEarlyStopConfig es_cfg;
+    es_cfg.round_period = early_stop.round_period;
+    es_cfg.margin_threshold = early_stop.margin_threshold;
+    es_inst = CreatePredictionEarlyStopInstance(early_stop.mode == 1 ? "binary" : "multiclass", es_cfg);
+    es_ptr = &es_inst;
+  }
+
+  if (!is_leaf && !is_contrib && !has_es && is_row_major != 0 &&
+      data_type == C_API_DTYPE_FLOAT32 && ncol >= num_feature && gbdt->SupportsDenseFloatPredict()) {
+    const float* base = reinterpret_cast<const float*>(data) + static_cast<size_t>(row_offset) * ncol;
     constexpr int32_t kBlock = 64;
     const int64_t nblocks = (static_cast<int64_t>(nrow) + kBlock - 1) / kBlock;
     const int n_threads = (allow_omp && OMP_NUM_THREADS() > 1 &&
@@ -2768,15 +5041,15 @@ void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type, int32_t nro
     return;
   }
 
-  const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
-  const bool is_raw = (predict_type == C_API_PREDICT_RAW_SCORE);
   const bool need_sanitize = !is_leaf && gbdt->NeedsZeroThresholdSanitize();
-  const bool direct_f64 = (data_type == C_API_DTYPE_FLOAT64 && ncol >= num_feature && !need_sanitize);
+  const bool direct_f64 = (is_row_major != 0 && data_type == C_API_DTYPE_FLOAT64 &&
+                           ncol >= num_feature && !need_sanitize);
   const int copy_cols = std::min(ncol, num_feature);
   constexpr int32_t kBlock = 64;
   const int64_t nblocks = (static_cast<int64_t>(nrow) + kBlock - 1) / kBlock;
+  const int64_t work_scale = is_contrib ? 64 : 1;
   const int n_threads = (allow_omp && OMP_NUM_THREADS() > 1 &&
-                         static_cast<int64_t>(nrow) * std::max(1, total_trees) >= 8192)
+                         static_cast<int64_t>(nrow) * std::max(1, total_trees) * work_scale >= 8192)
                             ? OMP_NUM_THREADS()
                             : 1;
 
@@ -2785,7 +5058,7 @@ void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type, int32_t nro
     const int32_t nr = std::min<int32_t>(kBlock, nrow - r0);
     const double* row_ptrs[kBlock];
     if (direct_f64) {
-      const double* base = reinterpret_cast<const double*>(data);
+      const double* base = reinterpret_cast<const double*>(data) + static_cast<size_t>(row_offset) * ncol;
       for (int32_t r = 0; r < nr; ++r) {
         row_ptrs[r] = base + static_cast<size_t>(r0 + r) * ncol;
       }
@@ -2796,23 +5069,46 @@ void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type, int32_t nro
       }
       for (int32_t r = 0; r < nr; ++r) {
         double* dst = stage->data() + static_cast<size_t>(r) * stride;
-        if (data_type == C_API_DTYPE_FLOAT32) {
-          const float* src = reinterpret_cast<const float*>(data) + static_cast<size_t>(r0 + r) * ncol;
-          for (int c = 0; c < copy_cols; ++c) {
-            double v = static_cast<double>(src[c]);
-            if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
-              v = 0.0;
+        const size_t global_r = static_cast<size_t>(row_offset + r0 + r);
+        if (is_row_major != 0) {
+          if (data_type == C_API_DTYPE_FLOAT32) {
+            const float* src = reinterpret_cast<const float*>(data) + global_r * ncol;
+            for (int c = 0; c < copy_cols; ++c) {
+              double v = static_cast<double>(src[c]);
+              if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
+                v = 0.0;
+              }
+              dst[c] = v;
             }
-            dst[c] = v;
+          } else {
+            const double* src = reinterpret_cast<const double*>(data) + global_r * ncol;
+            for (int c = 0; c < copy_cols; ++c) {
+              double v = src[c];
+              if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
+                v = 0.0;
+              }
+              dst[c] = v;
+            }
           }
         } else {
-          const double* src = reinterpret_cast<const double*>(data) + static_cast<size_t>(r0 + r) * ncol;
-          for (int c = 0; c < copy_cols; ++c) {
-            double v = src[c];
-            if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
-              v = 0.0;
+          if (data_type == C_API_DTYPE_FLOAT32) {
+            const float* base = reinterpret_cast<const float*>(data);
+            for (int c = 0; c < copy_cols; ++c) {
+              double v = static_cast<double>(base[static_cast<size_t>(c) * full_nrow + global_r]);
+              if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
+                v = 0.0;
+              }
+              dst[c] = v;
             }
-            dst[c] = v;
+          } else {
+            const double* base = reinterpret_cast<const double*>(data);
+            for (int c = 0; c < copy_cols; ++c) {
+              double v = base[static_cast<size_t>(c) * full_nrow + global_r];
+              if (need_sanitize && !(std::fabs(v) > kZeroThreshold || std::isnan(v))) {
+                v = 0.0;
+              }
+              dst[c] = v;
+            }
           }
         }
         for (int c = copy_cols; c < num_feature; ++c) {
@@ -2824,8 +5120,12 @@ void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type, int32_t nro
     double* out_blk = out_result + static_cast<size_t>(r0) * num_out;
     if (is_leaf) {
       gbdt->PredictLeafIndexBatchInRange(row_ptrs, nr, out_blk, range);
+    } else if (is_contrib) {
+      for (int32_t r = 0; r < nr; ++r) {
+        gbdt->PredictContribInRange(row_ptrs[r], out_blk + static_cast<size_t>(r) * num_out, range);
+      }
     } else {
-      gbdt->PredictDenseBatchInRange(row_ptrs, nr, out_blk, is_raw, nullptr, range);
+      gbdt->PredictDenseBatchInRange(row_ptrs, nr, out_blk, is_raw, es_ptr, range);
     }
   };
 
@@ -2878,12 +5178,21 @@ struct MetalPredictor::Impl {
     buf_nodes8_fast_ = nil;
     buf_eytz_nodes_ = nil;
     buf_eytz_leaves_ = nil;
+    buf_eytz_leaves_f64_ = nil;
     buf_nodes16_f32_ = nil;
     buf_nodes16_f64_ = nil;
     buf_tree_offsets_ = nil;
     buf_leaf_dd_ = nil;
     buf_leaf_f64_ = nil;
     buf_cat_words_ = nil;
+    buf_shap_node_zf_ = nil;
+    buf_shap_ops_ = nil;
+    buf_shap_op_offsets_ = nil;
+    buf_shap_expected_f64_ = nil;
+    buf_shap_quad_order_ = nil;
+    shap_valid_ = false;
+    shap_ls_ok_ = true;
+    tree_depths_.clear();
     packed_trees_ = view.trees;
     num_tree_per_iteration_ = view.num_tree_per_iteration;
     num_feature_ = view.num_feature;
@@ -2896,6 +5205,7 @@ struct MetalPredictor::Impl {
     using P = TreeDevicePacker;
     std::vector<uint32_t> tree_offsets;
     tree_offsets.reserve(view.trees.size());
+    tree_depths_.reserve(view.trees.size());
     std::vector<Float2> leaf_dd;
     std::vector<uint64_t> leaf_f64;
     std::vector<std::pair<int, int>> depth_stack;
@@ -2941,6 +5251,33 @@ struct MetalPredictor::Impl {
       }
       leaf_total += n_leaves;
 
+      int this_tree_depth = 0;
+      if (n_leaves > 1) {
+        const auto& lc = P::LeftChild(*tree);
+        const auto& rc = P::RightChild(*tree);
+        depth_stack.clear();
+        depth_stack.emplace_back(0, 0);
+        while (!depth_stack.empty()) {
+          const int cur = depth_stack.back().first;
+          const int dp = depth_stack.back().second;
+          depth_stack.pop_back();
+          if (lc[cur] < 0) {
+            if (dp + 1 > this_tree_depth) this_tree_depth = dp + 1;
+          } else {
+            depth_stack.emplace_back(lc[cur], dp + 1);
+          }
+          if (rc[cur] < 0) {
+            if (dp + 1 > this_tree_depth) this_tree_depth = dp + 1;
+          } else {
+            depth_stack.emplace_back(rc[cur], dp + 1);
+          }
+        }
+      }
+      tree_depths_.push_back(this_tree_depth);
+      if (this_tree_depth > max_tree_depth_) {
+        max_tree_depth_ = this_tree_depth;
+      }
+
       if (can_use_n8_) {
         if (P::NumCat(*tree) > 0 || n_leaves > 32768) {
           can_use_n8_ = false;
@@ -2959,27 +5296,6 @@ struct MetalPredictor::Impl {
               if (!((def_left && thr[i] >= kZeroThreshold) || (!def_left && thr[i] < -kZeroThreshold))) {
                 can_use_n8_ = false;
                 break;
-              }
-            }
-          }
-          if (can_use_n8_) {
-            const auto& lc = P::LeftChild(*tree);
-            const auto& rc = P::RightChild(*tree);
-            depth_stack.clear();
-            depth_stack.emplace_back(0, 0);
-            while (!depth_stack.empty()) {
-              const int cur = depth_stack.back().first;
-              const int dp = depth_stack.back().second;
-              depth_stack.pop_back();
-              if (lc[cur] < 0) {
-                if (dp + 1 > max_tree_depth_) max_tree_depth_ = dp + 1;
-              } else {
-                depth_stack.emplace_back(lc[cur], dp + 1);
-              }
-              if (rc[cur] < 0) {
-                if (dp + 1 > max_tree_depth_) max_tree_depth_ = dp + 1;
-              } else {
-                depth_stack.emplace_back(rc[cur], dp + 1);
               }
             }
           }
@@ -3080,8 +5396,11 @@ struct MetalPredictor::Impl {
 
   bool EnsureNodes8Fast() { return BuildNodes8(buf_nodes8_fast_, /*direct_leaf_float=*/true); }
 
-  bool EnsureEytzinger8Fast() {
-    if (buf_eytz_nodes_ != nil && buf_eytz_leaves_ != nil) {
+  bool EnsureEytzinger8(bool need_f32_leaves, bool need_f64_leaves) {
+    const bool have_nodes = (buf_eytz_nodes_ != nil);
+    const bool have_f32 = (!need_f32_leaves || buf_eytz_leaves_ != nil);
+    const bool have_f64 = (!need_f64_leaves || buf_eytz_leaves_f64_ != nil);
+    if (have_nodes && have_f32 && have_f64) {
       return true;
     }
     if (!can_use_n8_ || max_tree_depth_ > 8 || packed_trees_.size() > 4096) {
@@ -3092,8 +5411,16 @@ struct MetalPredictor::Impl {
     const size_t total_trees = packed_trees_.size();
 
     using P = TreeDevicePacker;
-    std::vector<EytzNode8> eytz_nodes(total_trees * stride, EytzNode8{0u, 0.0f});
-    std::vector<float> eytz_leaves(total_trees * stride, 0.0f);
+    const bool build_nodes = !have_nodes;
+    const bool build_f32 = !have_f32;
+    const bool build_f64 = !have_f64;
+    std::vector<EytzNode8> eytz_nodes;
+    std::vector<float> eytz_leaves;
+    std::vector<uint64_t> eytz_leaves_f64;
+    if (build_nodes) eytz_nodes.assign(total_trees * stride, EytzNode8{0u, 0.0f});
+    if (build_f32) eytz_leaves.assign(total_trees * stride, 0.0f);
+    if (build_f64) eytz_leaves_f64.assign(total_trees * stride, 0ull);
+
     struct StackEntry {
       int src;
       uint32_t eytz;
@@ -3104,13 +5431,18 @@ struct MetalPredictor::Impl {
 
     for (size_t ti = 0; ti < total_trees; ++ti) {
       const Tree& t = *packed_trees_[ti];
-      EytzNode8* en = eytz_nodes.data() + ti * stride;
-      float* el = eytz_leaves.data() + ti * stride;
+      EytzNode8* en = build_nodes ? (eytz_nodes.data() + ti * stride) : nullptr;
+      float* el = build_f32 ? (eytz_leaves.data() + ti * stride) : nullptr;
+      uint64_t* el64 = build_f64 ? (eytz_leaves_f64.data() + ti * stride) : nullptr;
       const int n_leaves = P::NumLeaves(t);
       if (n_leaves == 1) {
-        const float lv = static_cast<float>(P::LeafValue(t, 0, 0));
+        const double lv_d = P::LeafValue(t, 0, 0);
+        const float lv = static_cast<float>(lv_d);
+        uint64_t lv_bits = 0ull;
+        std::memcpy(&lv_bits, &lv_d, sizeof(lv_bits));
         for (uint32_t j = 0; j < stride; ++j) {
-          el[j] = lv;
+          if (build_f32) el[j] = lv;
+          if (build_f64) el64[j] = lv_bits;
         }
         continue;
       }
@@ -3127,30 +5459,38 @@ struct MetalPredictor::Impl {
         stack.pop_back();
         if (e.src < 0) {
           const int local_leaf = ~e.src;
-          const float lv = static_cast<float>(P::LeafValue(t, local_leaf, 0));
+          const double lv_d = P::LeafValue(t, local_leaf, 0);
+          const float lv = static_cast<float>(lv_d);
+          uint64_t lv_bits = 0ull;
+          std::memcpy(&lv_bits, &lv_d, sizeof(lv_bits));
           if (e.depth == eytz_depth_) {
-            el[e.eytz - stride] = lv;
+            const uint32_t idx = e.eytz - stride;
+            if (build_f32) el[idx] = lv;
+            if (build_f64) el64[idx] = lv_bits;
           } else {
             const uint32_t rem = eytz_depth_ - e.depth;
             const uint32_t span = 1u << rem;
             const uint32_t first_leaf = (e.eytz << rem) - stride;
             for (uint32_t j = 0; j < span; ++j) {
-              el[first_leaf + j] = lv;
+              if (build_f32) el[first_leaf + j] = lv;
+              if (build_f64) el64[first_leaf + j] = lv_bits;
             }
           }
         } else {
-          const int8_t mtype = Tree::GetMissingType(decision[e.src]);
-          const bool raw_def_left = Tree::GetDecisionType(decision[e.src], kDefaultLeftMask);
-          const double thr = threshold[e.src];
-          float folded_thr = 0.0f;
-          uint32_t folded_mtype = 0u;
-          bool folded_def_left = false;
-          FoldNumericalThresholdF32(thr, mtype, raw_def_left, &folded_thr, &folded_mtype, &folded_def_left);
-          const bool nan_goes_left =
-              (folded_mtype == static_cast<uint32_t>(MissingType::None)) ? (0.0 <= thr) : folded_def_left;
+          if (build_nodes) {
+            const int8_t mtype = Tree::GetMissingType(decision[e.src]);
+            const bool raw_def_left = Tree::GetDecisionType(decision[e.src], kDefaultLeftMask);
+            const double thr = threshold[e.src];
+            float folded_thr = 0.0f;
+            uint32_t folded_mtype = 0u;
+            bool folded_def_left = false;
+            FoldNumericalThresholdF32(thr, mtype, raw_def_left, &folded_thr, &folded_mtype, &folded_def_left);
+            const bool nan_goes_left =
+                (folded_mtype == static_cast<uint32_t>(MissingType::None)) ? (0.0 <= thr) : folded_def_left;
 
-          en[e.eytz].feat_flag = static_cast<uint32_t>(feature[e.src]) | (nan_goes_left ? 0x4000u : 0u);
-          en[e.eytz].val = folded_thr;
+            en[e.eytz].feat_flag = static_cast<uint32_t>(feature[e.src]) | (nan_goes_left ? 0x4000u : 0u);
+            en[e.eytz].val = folded_thr;
+          }
           stack.push_back(StackEntry{right[e.src], (e.eytz << 1) | 1u, e.depth + 1u});
           stack.push_back(StackEntry{left[e.src], e.eytz << 1, e.depth + 1u});
         }
@@ -3158,13 +5498,203 @@ struct MetalPredictor::Impl {
     }
 
     id<MTLDevice> dev = MetalPredRuntime::Instance().device();
-    buf_eytz_nodes_ = [dev newBufferWithBytes:eytz_nodes.data()
-                                      length:eytz_nodes.size() * sizeof(EytzNode8)
-                                     options:MTLResourceStorageModeShared];
-    buf_eytz_leaves_ = [dev newBufferWithBytes:eytz_leaves.data()
-                                       length:eytz_leaves.size() * sizeof(float)
-                                      options:MTLResourceStorageModeShared];
-    return buf_eytz_nodes_ != nil && buf_eytz_leaves_ != nil;
+    if (build_nodes) {
+      buf_eytz_nodes_ = [dev newBufferWithBytes:eytz_nodes.data()
+                                         length:eytz_nodes.size() * sizeof(EytzNode8)
+                                        options:MTLResourceStorageModeShared];
+    }
+    if (build_f32) {
+      buf_eytz_leaves_ = [dev newBufferWithBytes:eytz_leaves.data()
+                                          length:eytz_leaves.size() * sizeof(float)
+                                         options:MTLResourceStorageModeShared];
+    }
+    if (build_f64) {
+      buf_eytz_leaves_f64_ = [dev newBufferWithBytes:eytz_leaves_f64.data()
+                                              length:eytz_leaves_f64.size() * sizeof(uint64_t)
+                                             options:MTLResourceStorageModeShared];
+    }
+    return buf_eytz_nodes_ != nil &&
+           (!need_f32_leaves || buf_eytz_leaves_ != nil) &&
+           (!need_f64_leaves || buf_eytz_leaves_f64_ != nil);
+  }
+
+  bool EnsureEytzinger8Fast() { return EnsureEytzinger8(/*need_f32_leaves=*/true, /*need_f64_leaves=*/false); }
+  bool EnsureEytzinger8Det() { return EnsureEytzinger8(/*need_f32_leaves=*/false, /*need_f64_leaves=*/true); }
+
+  bool EnsureShapData() {
+    if (shap_valid_) {
+      return buf_shap_node_zf_ != nil && buf_shap_ops_ != nil &&
+             buf_shap_op_offsets_ != nil && buf_shap_expected_f64_ != nil &&
+             buf_shap_quad_order_ != nil;
+    }
+    shap_valid_ = true;
+    if (max_tree_depth_ > 64 || num_feature_ > 0xFFFFFF) {
+      return false;
+    }
+    using P = TreeDevicePacker;
+    std::vector<ShapNodeZF> node_zf(static_cast<size_t>(total_slots_), ShapNodeZF{Float2{0.0f, 0.0f}, Float2{0.0f, 0.0f}});
+    std::vector<ShapOp> shap_ops;
+    shap_ops.reserve(static_cast<size_t>(total_slots_) * 2u);
+    std::vector<uint32_t> shap_op_offsets(packed_trees_.size() + 1u, 0u);
+    std::vector<uint64_t> expected_f64(packed_trees_.size(), 0ull);
+    std::vector<uint32_t> quad_order(packed_trees_.size(), 4u);
+    std::vector<int> queue;
+    std::vector<uint32_t> bfs_slot;
+    std::vector<double> left_wf;
+    std::vector<double> right_wf;
+    std::vector<int> prev_depth(static_cast<size_t>(std::max(0, num_feature_)), -1);
+    std::vector<double> prev_z_table(static_cast<size_t>(std::max(0, num_feature_)), 1.0);
+    size_t slot_cursor = 0;
+
+    for (size_t ti = 0; ti < packed_trees_.size(); ++ti) {
+      const Tree& t = *packed_trees_[ti];
+      if (!P::HasCounts(t)) {
+        return false;
+      }
+      const double ev = P::ExpectedValue(t);
+      uint64_t ev_bits = 0ull;
+      std::memcpy(&ev_bits, &ev, sizeof(ev_bits));
+      expected_f64[ti] = ev_bits;
+      quad_order[ti] = static_cast<uint32_t>(QuadSHAP::SelectQuadOrder(tree_depths_[ti]));
+      shap_op_offsets[ti] = static_cast<uint32_t>(shap_ops.size());
+
+      const int n_leaves = P::NumLeaves(t);
+      if (n_leaves == 1) {
+        slot_cursor += 1u;
+        shap_op_offsets[ti + 1u] = static_cast<uint32_t>(shap_ops.size());
+        continue;
+      }
+      const auto& left = P::LeftChild(t);
+      const auto& right = P::RightChild(t);
+      const auto& feature = P::SplitFeature(t);
+      const size_t n_int = static_cast<size_t>(n_leaves - 1);
+      bfs_slot.assign(n_int, 0u);
+      left_wf.assign(n_int, 0.0);
+      right_wf.assign(n_int, 0.0);
+
+      queue.assign(1, 0);
+      for (size_t head = 0; head < queue.size(); ++head) {
+        const int cur = queue[head];
+        if (cur >= 0) {
+          bfs_slot[static_cast<size_t>(cur)] = static_cast<uint32_t>(head);
+          queue.push_back(left[cur]);
+          queue.push_back(right[cur]);
+          const int ic = P::NodeCount(t, cur);
+          const int lc = left[cur] >= 0 ? P::NodeCount(t, left[cur]) : P::LeafCount(t, ~left[cur]);
+          const int rc = right[cur] >= 0 ? P::NodeCount(t, right[cur]) : P::LeafCount(t, ~right[cur]);
+          const double w = static_cast<double>(ic);
+          const double lzf = (w > 0.0) ? (static_cast<double>(lc) / w) : 0.0;
+          const double rzf = (w > 0.0) ? (static_cast<double>(rc) / w) : 0.0;
+          left_wf[static_cast<size_t>(cur)] = lzf;
+          right_wf[static_cast<size_t>(cur)] = rzf;
+          node_zf[slot_cursor + head] = ShapNodeZF{SplitDouble(lzf), SplitDouble(rzf)};
+        }
+      }
+      slot_cursor += queue.size();
+
+      if (tree_depths_[ti] <= 32 && num_feature_ <= (1 << 18) && n_leaves <= (1 << 17)) {
+        if (shap_ops.size() + static_cast<size_t>(n_leaves) * 4u >
+            static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+          return false;
+        }
+        bool ops_ok = true;
+        auto emit_dfs = [&](auto& self, int u, int d) -> void {
+          const int feat = feature[u];
+          if (feat < 0 || feat >= num_feature_ || feat >= (1 << 18)) {
+            ops_ok = false;
+            return;
+          }
+          const int prev_d = prev_depth[static_cast<size_t>(feat)];
+          const double prev_z = prev_z_table[static_cast<size_t>(feat)];
+          const uint32_t prev_enc = (prev_d < 0) ? 63u : static_cast<uint32_t>(prev_d);
+
+          for (int side = 0; side < 2; ++side) {
+            const uint32_t is_left = (side == 0) ? 1u : 0u;
+            const int child = (side == 0) ? left[u] : right[u];
+            const double wf = (side == 0) ? left_wf[static_cast<size_t>(u)] : right_wf[static_cast<size_t>(u)];
+            const double child_z = wf * prev_z;
+            if (child < 0) {
+              const int local_leaf = ~child;
+              ShapOp op;
+              op.meta = 1u | (is_left << 2) | (static_cast<uint32_t>(d) << 3) |
+                        (prev_enc << 8) | (static_cast<uint32_t>(feat) << 14);
+              op.z_old = static_cast<float>(prev_z);
+              op.z_new = static_cast<float>(child_z);
+              op.leaf_val = static_cast<float>(P::LeafValue(t, local_leaf, 0));
+              shap_ops.push_back(op);
+            } else {
+              const uint32_t cslot = bfs_slot[static_cast<size_t>(child)];
+              if (cslot >= (1u << 18)) {
+                ops_ok = false;
+                return;
+              }
+              ShapOp push_op;
+              push_op.meta = 0u | (is_left << 2) | (static_cast<uint32_t>(d) << 3) |
+                             (prev_enc << 8) | (cslot << 14);
+              push_op.z_old = static_cast<float>(prev_z);
+              push_op.z_new = static_cast<float>(child_z);
+              push_op.leaf_val = 0.0f;
+              shap_ops.push_back(push_op);
+
+              prev_depth[static_cast<size_t>(feat)] = d;
+              prev_z_table[static_cast<size_t>(feat)] = child_z;
+              self(self, child, d + 1);
+              prev_depth[static_cast<size_t>(feat)] = prev_d;
+              prev_z_table[static_cast<size_t>(feat)] = prev_z;
+              if (!ops_ok) {
+                return;
+              }
+
+              ShapOp pop_op;
+              pop_op.meta = 2u | (static_cast<uint32_t>(d) << 3) |
+                            (static_cast<uint32_t>(feat) << 14);
+              pop_op.z_old = 0.0f;
+              pop_op.z_new = 0.0f;
+              pop_op.leaf_val = 0.0f;
+              shap_ops.push_back(pop_op);
+            }
+          }
+        };
+        emit_dfs(emit_dfs, 0, 0);
+        if (!ops_ok) {
+          return false;
+        }
+      } else if (tree_depths_[ti] <= 32) {
+        shap_ls_ok_ = false;
+      }
+      shap_op_offsets[ti + 1u] = static_cast<uint32_t>(shap_ops.size());
+    }
+
+    if (shap_ops.empty()) {
+      shap_ops.push_back(ShapOp{0u, 0.0f, 0.0f, 0.0f});
+    }
+
+    id<MTLDevice> dev = MetalPredRuntime::Instance().device();
+    buf_shap_node_zf_ = [dev newBufferWithBytes:node_zf.data()
+                                         length:std::max<size_t>(1u, node_zf.size()) * sizeof(ShapNodeZF)
+                                        options:MTLResourceStorageModeShared];
+    buf_shap_ops_ = [dev newBufferWithBytes:shap_ops.data()
+                                     length:shap_ops.size() * sizeof(ShapOp)
+                                    options:MTLResourceStorageModeShared];
+    buf_shap_op_offsets_ = [dev newBufferWithBytes:shap_op_offsets.data()
+                                            length:shap_op_offsets.size() * sizeof(uint32_t)
+                                           options:MTLResourceStorageModeShared];
+    buf_shap_expected_f64_ = [dev newBufferWithBytes:expected_f64.data()
+                                              length:expected_f64.size() * sizeof(uint64_t)
+                                             options:MTLResourceStorageModeShared];
+    buf_shap_quad_order_ = [dev newBufferWithBytes:quad_order.data()
+                                            length:quad_order.size() * sizeof(uint32_t)
+                                           options:MTLResourceStorageModeShared];
+    if (buf_shap_node_zf_ == nil || buf_shap_ops_ == nil || buf_shap_op_offsets_ == nil ||
+        buf_shap_expected_f64_ == nil || buf_shap_quad_order_ == nil) {
+      buf_shap_node_zf_ = nil;
+      buf_shap_ops_ = nil;
+      buf_shap_op_offsets_ = nil;
+      buf_shap_expected_f64_ = nil;
+      buf_shap_quad_order_ = nil;
+      return false;
+    }
+    return true;
   }
 
   bool EnsureNodes16(bool is_f64) {
@@ -3315,14 +5845,16 @@ struct MetalPredictor::Impl {
   }
 
   void Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
-               int predict_type, int start_iteration, int num_iteration,
-               bool deterministic, double* out_result) {
+               int is_row_major, int predict_type, int start_iteration, int num_iteration,
+               bool deterministic, const MetalEarlyStopConfig& early_stop,
+               double* out_result) {
     if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
       Log::Fatal("MetalPredictor: data_type must be float32 or float64 (got %d)", data_type);
     }
     if (predict_type != C_API_PREDICT_NORMAL &&
         predict_type != C_API_PREDICT_RAW_SCORE &&
-        predict_type != C_API_PREDICT_LEAF_INDEX) {
+        predict_type != C_API_PREDICT_LEAF_INDEX &&
+        predict_type != C_API_PREDICT_CONTRIB) {
       Log::Fatal("MetalPredictor: unsupported predict_type %d", predict_type);
     }
     if (nrow <= 0) {
@@ -3335,11 +5867,15 @@ struct MetalPredictor::Impl {
       Log::Fatal("MetalPredictor: null GBDT");
     }
 
-    const Boosting::PredictRange range = gbdt_->ResolvePredictRange(start_iteration, num_iteration, false);
+    const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+    const bool is_contrib = (predict_type == C_API_PREDICT_CONTRIB);
+    const Boosting::PredictRange range = gbdt_->ResolvePredictRange(start_iteration, num_iteration, is_contrib);
     const Boosting::TreeRangeView view = gbdt_->RangeShape(range);
     const int K = view.num_tree_per_iteration;
     const int total_range_trees = range.num_iteration * K;
-    const int num_out = (predict_type == C_API_PREDICT_LEAF_INDEX) ? total_range_trees : view.num_output;
+    const int num_out = is_leaf
+                            ? total_range_trees
+                            : (is_contrib ? K * (std::max(0, view.num_feature) + 1) : view.num_output);
 
     if (num_out > 0 && out_result == nullptr) {
       Log::Fatal("MetalPredictor: out_result cannot be null");
@@ -3348,7 +5884,7 @@ struct MetalPredictor::Impl {
       Log::Fatal("MetalPredictor: data cannot be null");
     }
     if (range.num_iteration <= 0) {
-      if (predict_type != C_API_PREDICT_LEAF_INDEX && num_out > 0) {
+      if (!is_leaf && num_out > 0) {
         std::memset(out_result, 0, static_cast<size_t>(nrow) * num_out * sizeof(double));
         if (predict_type == C_API_PREDICT_NORMAL && gbdt_->HasOutputConversion()) {
           ConvertOnHost(gbdt_, range, out_result, nrow, num_out);
@@ -3357,11 +5893,17 @@ struct MetalPredictor::Impl {
       return;
     }
 
+    const bool es_active = !is_leaf && !is_contrib && early_stop.mode != 0 &&
+                           early_stop.round_period > 0 && early_stop.round_period <= range.num_iteration;
+    const bool es_invalid_k = es_active && ((early_stop.mode == 1 && K != 1) || (early_stop.mode == 2 && K < 2));
+
     const int64_t work = static_cast<int64_t>(nrow) * std::max(1, total_range_trees);
-    if (!MetalPredRuntime::Instance().available() ||
+    const int64_t min_work = is_contrib ? 1 : 4096;
+    if (!MetalPredRuntime::Instance().available() || es_invalid_k ||
         view.vector_leaf || gbdt_->IsLinear() || gbdt_->LeafValueDim() != 1 ||
-        ncol < view.num_feature || work < 4096) {
-      PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+        ncol < view.num_feature || work < min_work) {
+      PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                   predict_type, range, view, early_stop, out_result);
       return;
     }
 
@@ -3370,16 +5912,62 @@ struct MetalPredictor::Impl {
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!EnsureForestCommon()) {
-      PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+      PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                   predict_type, range, view, early_stop, out_result);
       return;
     }
 
-    const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+    int range_max_depth = 0;
+    if (is_contrib) {
+      const int start_t = range.start_iteration * K;
+      const int end_t = start_t + total_range_trees;
+      for (int ti = start_t; ti < end_t; ++ti) {
+        if (tree_depths_[static_cast<size_t>(ti)] > range_max_depth) {
+          range_max_depth = tree_depths_[static_cast<size_t>(ti)];
+        }
+      }
+      if (range_max_depth > 64 || !EnsureShapData()) {
+        PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                     predict_type, range, view, early_stop, out_result);
+        return;
+      }
+    }
+
     const bool is_f64 = (data_type == C_API_DTYPE_FLOAT64);
     const bool use_n8 = (!is_f64 && can_use_n8_);
     bool use_fast_n8 = false;
     bool use_eytz = false;
-    if (use_n8) {
+    bool use_eytz_det = false;
+    bool use_eytz_es = false;
+
+    if (is_contrib) {
+      if (use_n8) {
+        if (!EnsureNodes8()) {
+          PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                       predict_type, range, view, early_stop, out_result);
+          return;
+        }
+      } else if (!EnsureNodes16(is_f64)) {
+        PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                     predict_type, range, view, early_stop, out_result);
+        return;
+      }
+    } else if (es_active) {
+      const bool want_eytz_es = use_n8 && num_feature_ > 0 && num_feature_ <= 64 && ncol > 0;
+      if (want_eytz_es && EnsureEytzinger8Det()) {
+        use_eytz_es = true;
+      } else if (use_n8) {
+        if (!EnsureNodes8()) {
+          PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                       predict_type, range, view, early_stop, out_result);
+          return;
+        }
+      } else if (!EnsureNodes16(is_f64)) {
+        PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                     predict_type, range, view, early_stop, out_result);
+        return;
+      }
+    } else if (use_n8) {
       if (!is_leaf && !deterministic) {
         if (num_feature_ > 0 && ncol > 0 && EnsureEytzinger8Fast()) {
           use_eytz = true;
@@ -3388,17 +5976,31 @@ struct MetalPredictor::Impl {
         if (!use_eytz && !EnsureNodes8Fast()) {
           use_fast_n8 = false;
           if (!EnsureNodes8()) {
-            PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+            PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                         predict_type, range, view, early_stop, out_result);
             return;
           }
         }
+      } else if (!is_leaf && deterministic) {
+        const bool want_eytz_det =
+            num_feature_ > 0 && ncol > 0 &&
+            ((K == 1 && num_feature_ <= 128) || (K > 1 && K <= 64 && num_feature_ <= 64));
+        if (want_eytz_det && EnsureEytzinger8Det()) {
+          use_eytz_det = true;
+        } else if (!EnsureNodes8()) {
+          PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                       predict_type, range, view, early_stop, out_result);
+          return;
+        }
       } else if (!EnsureNodes8()) {
-        PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+        PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                     predict_type, range, view, early_stop, out_result);
         return;
       }
     } else {
       if (!EnsureNodes16(is_f64)) {
-        PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+        PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
+                     predict_type, range, view, early_stop, out_result);
         return;
       }
     }
@@ -3413,7 +6015,7 @@ struct MetalPredictor::Impl {
       const Boosting::OutputConversion conv = gbdt_->DescribeOutputConversion(range);
       if (!conv.is_noop()) {
         const bool can_fuse_gpu =
-            !deterministic &&
+            !deterministic && !es_active &&
             (conv.kind == Boosting::OutputConversion::kNone ||
              conv.kind == Boosting::OutputConversion::kSigmoid ||
              conv.kind == Boosting::OutputConversion::kExp ||
@@ -3443,30 +6045,40 @@ struct MetalPredictor::Impl {
       id<MTLCommandQueue> queue = rt.queue();
       const size_t page_size = rt.page_size();
       const size_t elem_in = is_f64 ? sizeof(double) : sizeof(float);
+      const uint32_t active_feat_exact = static_cast<uint32_t>(std::max(0, num_feature_));
+      const bool need_transpose = (is_row_major == 0 && active_feat_exact > 0u);
       const size_t row_in_bytes = static_cast<size_t>(ncol) * elem_in;
+      const size_t active_row_in_bytes = static_cast<size_t>(active_feat_exact) * elem_in;
       const size_t row_out_bytes = static_cast<size_t>(num_out) * sizeof(double);
       const size_t total_in_bytes = static_cast<size_t>(nrow) * row_in_bytes;
       const size_t total_out_bytes = static_cast<size_t>(nrow) * row_out_bytes;
 
-      // For >= 4 MiB page-aligned inputs (e.g. 200K x 50 = 40 MB, 1M x 28 = 112 MB),
-      // aligned-prefix zero-copy + parallel CPU tail beats FastParallelMemcpy.
       id<MTLBuffer> nocopy_in = nil;
       const bool prefer_in_nocopy =
           (total_in_bytes >= (size_t(4) << 20)) ||
           ((total_in_bytes >= page_size) && ((total_in_bytes % page_size) == 0));
-      if (prefer_in_nocopy && total_in_bytes >= page_size &&
-          (reinterpret_cast<uintptr_t>(data) % page_size) == 0) {
-        const size_t aligned_in_bytes = (total_in_bytes / page_size) * page_size;
-        const int32_t prefix_rows = static_cast<int32_t>(aligned_in_bytes / row_in_bytes);
-        if (aligned_in_bytes == total_in_bytes || prefix_rows >= 4096) {
-          nocopy_in = [dev newBufferWithBytesNoCopy:const_cast<void*>(data)
-                                             length:aligned_in_bytes
-                                            options:MTLResourceStorageModeShared
-                                        deallocator:nil];
-          if (nocopy_in != nil) {
-            gpu_rows = prefix_rows;
+      if (is_row_major != 0) {
+        if (prefer_in_nocopy && total_in_bytes >= page_size &&
+            (reinterpret_cast<uintptr_t>(data) % page_size) == 0) {
+          const size_t aligned_in_bytes = (total_in_bytes / page_size) * page_size;
+          const int32_t prefix_rows = static_cast<int32_t>(aligned_in_bytes / row_in_bytes);
+          if (aligned_in_bytes == total_in_bytes || prefix_rows >= 4096) {
+            nocopy_in = [dev newBufferWithBytesNoCopy:const_cast<void*>(data)
+                                               length:aligned_in_bytes
+                                              options:MTLResourceStorageModeShared
+                                          deallocator:nil];
+            if (nocopy_in != nil) {
+              gpu_rows = prefix_rows;
+            }
           }
         }
+      } else if (need_transpose && prefer_in_nocopy && total_in_bytes >= page_size &&
+                 (total_in_bytes % page_size) == 0 &&
+                 (reinterpret_cast<uintptr_t>(data) % page_size) == 0) {
+        nocopy_in = [dev newBufferWithBytesNoCopy:const_cast<void*>(data)
+                                           length:total_in_bytes
+                                          options:MTLResourceStorageModeShared
+                                      deallocator:nil];
       }
 
       id<MTLBuffer> nocopy_out = nil;
@@ -3478,7 +6090,7 @@ struct MetalPredictor::Impl {
         const size_t gpu_out_bytes = static_cast<size_t>(gpu_rows) * row_out_bytes;
         const size_t aligned_out_bytes = (gpu_out_bytes / page_size) * page_size;
         const int32_t prefix_out_rows = static_cast<int32_t>(aligned_out_bytes / row_out_bytes);
-        if (aligned_out_bytes >= page_size && prefix_out_rows >= 4096) {
+        if (aligned_out_bytes >= page_size && (aligned_out_bytes == gpu_out_bytes || prefix_out_rows >= 4096)) {
           nocopy_out = [dev newBufferWithBytesNoCopy:out_result
                                               length:aligned_out_bytes
                                              options:MTLResourceStorageModeShared
@@ -3491,9 +6103,11 @@ struct MetalPredictor::Impl {
 
       const size_t max_chunk_bytes = size_t(128) << 20;
       int32_t chunk_rows = gpu_rows;
-      if (nocopy_in == nil || nocopy_out == nil) {
-        const size_t staged_row_bytes =
-            (nocopy_in == nil ? row_in_bytes : 0u) + (nocopy_out == nil ? row_out_bytes : 0u);
+      if (nocopy_in == nil || nocopy_out == nil || need_transpose) {
+        const size_t in_stage_row = need_transpose
+                                        ? ((nocopy_in == nil ? active_row_in_bytes : 0u) + active_row_in_bytes)
+                                        : (nocopy_in == nil ? row_in_bytes : 0u);
+        const size_t staged_row_bytes = in_stage_row + (nocopy_out == nil ? row_out_bytes : 0u);
         if (staged_row_bytes > 0 && static_cast<size_t>(gpu_rows) * staged_row_bytes > max_chunk_bytes) {
           chunk_rows = std::max<int32_t>(1, static_cast<int32_t>(max_chunk_bytes / staged_row_bytes));
         }
@@ -3503,14 +6117,20 @@ struct MetalPredictor::Impl {
       std::memcpy(&zero_bits, &kZeroThreshold, sizeof(zero_bits));
       const uint32_t zero_lo = static_cast<uint32_t>(zero_bits & 0xFFFFFFFFULL);
       const uint32_t zero_hi = static_cast<uint32_t>(zero_bits >> 32);
+
+      uint64_t margin_bits = 0;
+      const double es_margin_canon = (early_stop.margin_threshold == 0.0) ? 0.0 : early_stop.margin_threshold;
+      std::memcpy(&margin_bits, &es_margin_canon, sizeof(margin_bits));
+      const uint32_t es_margin_lo = static_cast<uint32_t>(margin_bits & 0xFFFFFFFFULL);
+      const uint32_t es_margin_hi = static_cast<uint32_t>(margin_bits >> 32);
+
       const int32_t tail_rows = nrow - gpu_rows;
       bool tail_computed = false;
 
-      // Determine if TG-staged 16KB ILP=4 kernel applies (K==1, non-det, TreeNode8, num_feat<=127)
       const uint32_t active_feat = static_cast<uint32_t>(std::max(1, num_feature_));
       const uint32_t tg_stride = ((active_feat & 1u) == 0u) ? (active_feat + 1u) : active_feat;
       uint32_t tgx_tg_size = 0u;
-      if (use_n8 && !is_leaf && !deterministic && K == 1 &&
+      if (use_n8 && !is_leaf && !is_contrib && !deterministic && !es_active && K == 1 &&
           num_feature_ > 0 && ncol > 0 && range.num_iteration >= 16) {
         if (64u * tg_stride <= 4096u) {
           tgx_tg_size = 256u;
@@ -3522,27 +6142,66 @@ struct MetalPredictor::Impl {
       for (int32_t r0 = 0; r0 < gpu_rows; r0 += chunk_rows) {
         const double tp0 = prof ? NowMs() : 0.0;
         const int32_t nr = std::min(chunk_rows, gpu_rows - r0);
-        const size_t chunk_in_bytes = static_cast<size_t>(nr) * row_in_bytes;
         const size_t chunk_out_bytes = static_cast<size_t>(nr) * row_out_bytes;
 
-        id<MTLBuffer> buf_in = nocopy_in;
-        size_t in_offset = static_cast<size_t>(r0) * row_in_bytes;
-        if (buf_in == nil) {
-          if (chunk_in_bytes == 0) {
-            buf_in = EnsureStaging(in_staging_, in_staging_bytes_, 64u);
+        id<MTLBuffer> buf_in = nil;
+        size_t in_offset = 0u;
+        id<MTLBuffer> transpose_src = nil;
+        uint32_t transpose_col_stride = 0u;
+        uint32_t transpose_row_offset = 0u;
+        uint32_t eff_ncol = static_cast<uint32_t>(ncol);
+
+        if (need_transpose) {
+          const size_t chunk_active_bytes = static_cast<size_t>(nr) * active_row_in_bytes;
+          if (nocopy_in != nil) {
+            transpose_src = nocopy_in;
+            transpose_col_stride = static_cast<uint32_t>(nrow);
+            transpose_row_offset = static_cast<uint32_t>(r0);
           } else {
-            buf_in = EnsureStaging(in_staging_, in_staging_bytes_, chunk_in_bytes);
-            if (buf_in == nil) {
-              Log::Fatal("MetalPredictor: failed to allocate %zu-byte input staging buffer", chunk_in_bytes);
+            transpose_src = EnsureStaging(in_staging_, in_staging_bytes_, chunk_active_bytes);
+            if (transpose_src == nil) {
+              Log::Fatal("MetalPredictor: failed to allocate %zu-byte colmajor staging buffer", chunk_active_bytes);
             }
-            FastParallelMemcpy([buf_in contents],
-                               static_cast<const uint8_t*>(data) + static_cast<size_t>(r0) * row_in_bytes,
-                               chunk_in_bytes);
+            CopyColMajorChunk([transpose_src contents], data, nrow, r0, nr,
+                              static_cast<int32_t>(active_feat_exact), elem_in);
+            transpose_col_stride = static_cast<uint32_t>(nr);
+            transpose_row_offset = 0u;
           }
+          buf_in = EnsureStaging(transposed_staging_, transposed_staging_bytes_, chunk_active_bytes);
+          if (buf_in == nil) {
+            Log::Fatal("MetalPredictor: failed to allocate %zu-byte transpose buffer", chunk_active_bytes);
+          }
+          in_offset = 0u;
+          eff_ncol = active_feat_exact;
+        } else if (is_row_major == 0) {
+          // Column-major with 0 active features (constant trees only)
+          buf_in = EnsureStaging(in_staging_, in_staging_bytes_, 64u);
           if (buf_in == nil) {
             Log::Fatal("MetalPredictor: failed to allocate input staging buffer");
           }
           in_offset = 0u;
+          eff_ncol = 0u;
+        } else {
+          const size_t chunk_in_bytes = static_cast<size_t>(nr) * row_in_bytes;
+          buf_in = nocopy_in;
+          in_offset = static_cast<size_t>(r0) * row_in_bytes;
+          if (buf_in == nil) {
+            if (chunk_in_bytes == 0) {
+              buf_in = EnsureStaging(in_staging_, in_staging_bytes_, 64u);
+            } else {
+              buf_in = EnsureStaging(in_staging_, in_staging_bytes_, chunk_in_bytes);
+              if (buf_in == nil) {
+                Log::Fatal("MetalPredictor: failed to allocate %zu-byte input staging buffer", chunk_in_bytes);
+              }
+              FastParallelMemcpy([buf_in contents],
+                                 static_cast<const uint8_t*>(data) + static_cast<size_t>(r0) * row_in_bytes,
+                                 chunk_in_bytes);
+            }
+            if (buf_in == nil) {
+              Log::Fatal("MetalPredictor: failed to allocate input staging buffer");
+            }
+            in_offset = 0u;
+          }
         }
 
         id<MTLBuffer> buf_out = nocopy_out;
@@ -3557,10 +6216,46 @@ struct MetalPredictor::Impl {
         const double tp1 = prof ? NowMs() : 0.0;
         prep_ms += (tp1 - tp0);
 
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+        if (cb == nil || enc == nil) {
+          PredictOnCPU(gbdt_, data, data_type, nrow, r0, nr, ncol, is_row_major,
+                       need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view, early_stop,
+                       out_result + static_cast<size_t>(r0) * num_out);
+          continue;
+        }
+
+        if (need_transpose) {
+          TransposeParams tparams;
+          tparams.nrow = static_cast<uint32_t>(nr);
+          tparams.ncol = active_feat_exact;
+          tparams.src_col_stride = transpose_col_stride;
+          tparams.src_row_offset = transpose_row_offset;
+          if (is_f64) {
+            [enc setComputePipelineState:rt.pso_transpose_f64()];
+            [enc setBuffer:transpose_src offset:0 atIndex:0];
+            [enc setBuffer:buf_in offset:0 atIndex:1];
+            [enc setBytes:&tparams length:sizeof(tparams) atIndex:2];
+            const NSUInteger gx = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 15u) / 16u);
+            const NSUInteger gy = static_cast<NSUInteger>((active_feat_exact + 15u) / 16u);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+          } else {
+            [enc setComputePipelineState:rt.pso_transpose_f32()];
+            [enc setBuffer:transpose_src offset:0 atIndex:0];
+            [enc setBuffer:buf_in offset:0 atIndex:1];
+            [enc setBytes:&tparams length:sizeof(tparams) atIndex:2];
+            const NSUInteger gx = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 31u) / 32u);
+            const NSUInteger gy = static_cast<NSUInteger>((active_feat_exact + 31u) / 32u);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+          }
+        }
+
         InferParams params;
         params.N = static_cast<uint32_t>(nr);
         params.K = static_cast<uint32_t>(K);
-        params.ncol = static_cast<uint32_t>(ncol);
+        params.ncol = eff_ncol;
         params.start_iter = static_cast<uint32_t>(range.start_iteration);
         params.num_iter = static_cast<uint32_t>(range.num_iteration);
         params.total_trees = static_cast<uint32_t>(total_range_trees);
@@ -3577,46 +6272,247 @@ struct MetalPredictor::Impl {
         params.tile_sz = 0u;
         params.n_tiles = 1u;
         params.max_depth = static_cast<uint32_t>(std::max(0, max_tree_depth_));
-        params.pad1 = 0u;
+        params.trees_per_tg = 0u;
+        params.es_mode = es_active ? static_cast<uint32_t>(early_stop.mode) : 0u;
+        params.es_period = es_active ? static_cast<uint32_t>(early_stop.round_period) : 0u;
+        params.es_margin_lo = es_margin_lo;
+        params.es_margin_hi = es_margin_hi;
 
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
-        if (cb == nil || enc == nil) {
-          PredictOnCPU(gbdt_,
-                       static_cast<const uint8_t*>(data) + static_cast<size_t>(r0) * row_in_bytes,
-                       data_type, nr, ncol,
-                       need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view,
-                       out_result + static_cast<size_t>(r0) * num_out);
-          continue;
-        }
+        if (is_contrib) {
+          const int subwarp = QuadSHAP::SelectQuadOrder(range_max_depth);
+          const int q_idx = (subwarp == 4) ? 0 : ((subwarp == 8) ? 1 : ((subwarp == 16) ? 2 : 3));
+          const int mode = use_n8 ? 0 : (is_f64 ? 2 : 1);
+          const bool use_lockstep = (!deterministic && shap_ls_ok_ && range_max_depth <= 32);
 
-        if (is_leaf) {
-          kernel_tag = use_n8 ? "leaf_n8" : (is_f64 ? "leaf_n16_f64" : "leaf_n16_f32");
-          id<MTLComputePipelineState> pso =
-              use_n8 ? rt.pso_leaf_n8() : (is_f64 ? rt.pso_leaf_n16_f64() : rt.pso_leaf_n16_f32());
-          [enc setComputePipelineState:pso];
-          [enc setBuffer:buf_in offset:in_offset atIndex:0];
-          if (use_n8) {
+          ShapParams sparams;
+          sparams.N = static_cast<uint32_t>(nr);
+          sparams.K = static_cast<uint32_t>(K);
+          sparams.ncol = eff_ncol;
+          sparams.num_feat = active_feat_exact;
+          sparams.start_iter = static_cast<uint32_t>(range.start_iteration);
+          sparams.num_iter = static_cast<uint32_t>(range.num_iteration);
+          sparams.zero_lo = zero_lo;
+          sparams.zero_hi = zero_hi;
+          sparams.stage_phi = (active_feat_exact > 0u && active_feat_exact <= 64u) ? 1u : 0u;
+          sparams.stage_x = (mode == 0 && q_idx <= 1 && active_feat_exact > 0u && active_feat_exact <= 64u) ? 1u : 0u;
+          sparams.max_depth = static_cast<uint32_t>(std::max(0, range_max_depth));
+          sparams.pad0 = 0u;
+
+          id<MTLBuffer> nodes_buf = use_n8 ? buf_nodes8_ : (is_f64 ? buf_nodes16_f64_ : buf_nodes16_f32_);
+          id<MTLBuffer> cat_buf = (buf_cat_words_ != nil) ? buf_cat_words_ : rt.buf_dummy();
+
+          if (use_lockstep) {
+            const int d_idx = (range_max_depth <= 8) ? 0 : ((range_max_depth <= 16) ? 1 : 2);
+            const int tg_idx = (active_feat_exact > 0u && active_feat_exact <= 64u) ? 0 : 1;
+            const uint32_t ls_groups = (d_idx == 0) ? 8u : ((d_idx == 1) ? 4u : 2u);
+            static const char* kShapLsTags[3][3][2] = {
+                {{"treeshap_ls_n8_d8_tg", "treeshap_ls_n8_d8_dev"},
+                 {"treeshap_ls_n8_d16_tg", "treeshap_ls_n8_d16_dev"},
+                 {"treeshap_ls_n8_d32_tg", "treeshap_ls_n8_d32_dev"}},
+                {{"treeshap_ls_n16_f32_d8_tg", "treeshap_ls_n16_f32_d8_dev"},
+                 {"treeshap_ls_n16_f32_d16_tg", "treeshap_ls_n16_f32_d16_dev"},
+                 {"treeshap_ls_n16_f32_d32_tg", "treeshap_ls_n16_f32_d32_dev"}},
+                {{"treeshap_ls_n16_f64_d8_tg", "treeshap_ls_n16_f64_d8_dev"},
+                 {"treeshap_ls_n16_f64_d16_tg", "treeshap_ls_n16_f64_d16_dev"},
+                 {"treeshap_ls_n16_f64_d32_tg", "treeshap_ls_n16_f64_d32_dev"}},
+            };
+            kernel_tag = kShapLsTags[mode][d_idx][tg_idx];
+            [enc setComputePipelineState:rt.pso_treeshap_ls(mode, d_idx, tg_idx)];
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
+            [enc setBuffer:nodes_buf offset:0 atIndex:1];
+            [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:cat_buf offset:0 atIndex:3];
+            [enc setBuffer:buf_shap_ops_ offset:0 atIndex:4];
+            [enc setBuffer:buf_shap_op_offsets_ offset:0 atIndex:5];
+            [enc setBuffer:buf_shap_expected_f64_ offset:0 atIndex:6];
+            [enc setBuffer:buf_shap_quad_order_ offset:0 atIndex:7];
+            [enc setBuffer:rt.buf_quad_table_f32() offset:0 atIndex:8];
+            [enc setBuffer:buf_out offset:out_offset atIndex:9];
+            [enc setBytes:&sparams length:sizeof(sparams) atIndex:10];
+            const NSUInteger gx = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + ls_groups - 1u) / ls_groups);
+            const NSUInteger gy = static_cast<NSUInteger>(K);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          } else {
+            const uint32_t groups = 32u / static_cast<uint32_t>(subwarp);
+            static const char* kShapTags[3][4] = {
+                {"treeshap_n8_q4", "treeshap_n8_q8", "treeshap_n8_q16", "treeshap_n8_q32"},
+                {"treeshap_n16_f32_q4", "treeshap_n16_f32_q8", "treeshap_n16_f32_q16", "treeshap_n16_f32_q32"},
+                {"treeshap_n16_f64_q4", "treeshap_n16_f64_q8", "treeshap_n16_f64_q16", "treeshap_n16_f64_q32"},
+            };
+            kernel_tag = kShapTags[mode][q_idx];
+            [enc setComputePipelineState:rt.pso_treeshap(mode, q_idx)];
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
+            [enc setBuffer:nodes_buf offset:0 atIndex:1];
+            [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:buf_leaf_dd_ offset:0 atIndex:3];
+            [enc setBuffer:cat_buf offset:0 atIndex:4];
+            [enc setBuffer:buf_shap_node_zf_ offset:0 atIndex:5];
+            [enc setBuffer:buf_shap_expected_f64_ offset:0 atIndex:6];
+            [enc setBuffer:buf_shap_quad_order_ offset:0 atIndex:7];
+            [enc setBuffer:rt.buf_quad_table() offset:0 atIndex:8];
+            [enc setBuffer:buf_out offset:out_offset atIndex:9];
+            [enc setBytes:&sparams length:sizeof(sparams) atIndex:10];
+            const NSUInteger gx = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + groups - 1u) / groups);
+            const NSUInteger gy = static_cast<NSUInteger>(K);
+            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
+                threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+          }
+        } else if (is_leaf) {
+          const uint32_t total_t = static_cast<uint32_t>(total_range_trees);
+          const uint32_t trees_per_tg = (nr >= 4096) ? total_t : std::min<uint32_t>(total_t, 64u);
+          params.trees_per_tg = std::max<uint32_t>(32u, ((trees_per_tg + 31u) / 32u) * 32u);
+          const uint32_t gx = (total_t + params.trees_per_tg - 1u) / params.trees_per_tg;
+          const uint32_t gy = (static_cast<uint32_t>(nr) + 31u) / 32u;
+          if (use_n8 && num_feature_ > 0 && num_feature_ <= 128 && eff_ncol > 0) {
+            kernel_tag = "leaf_n8_tiled_tgx32";
+            [enc setComputePipelineState:rt.pso_leaf_n8_tiled_tgx32()];
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
+            [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
+            [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:buf_out offset:out_offset atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+          } else if (use_n8) {
+            kernel_tag = "leaf_n8_tiled";
+            [enc setComputePipelineState:rt.pso_leaf_n8_tiled()];
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
             [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
             [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
             [enc setBuffer:buf_out offset:out_offset atIndex:3];
             [enc setBytes:&params length:sizeof(params) atIndex:4];
           } else {
+            kernel_tag = is_f64 ? "leaf_n16_f64_tiled" : "leaf_n16_f32_tiled";
+            [enc setComputePipelineState:(is_f64 ? rt.pso_leaf_n16_f64_tiled() : rt.pso_leaf_n16_f32_tiled())];
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
             [enc setBuffer:(is_f64 ? buf_nodes16_f64_ : buf_nodes16_f32_) offset:0 atIndex:1];
             [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
             [enc setBuffer:buf_cat_words_ offset:0 atIndex:3];
             [enc setBuffer:buf_out offset:out_offset atIndex:4];
             [enc setBytes:&params length:sizeof(params) atIndex:5];
           }
-          uint32_t tx = 1u;
-          while (tx < 32u && tx < static_cast<uint32_t>(total_range_trees)) {
-            tx <<= 1;
-          }
-          const uint32_t ty = 256u / tx;
-          const uint32_t gx = (static_cast<uint32_t>(total_range_trees) + tx - 1u) / tx;
-          const uint32_t gy = (static_cast<uint32_t>(nr) + ty - 1u) / ty;
           [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1)
-              threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)];
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        } else if (es_active) {
+          if (use_eytz_es) {
+            const bool d6 = (eytz_depth_ == 6u);
+            if (K == 1) {
+              kernel_tag = d6 ? "eytz6_es_bin_tgxT64" : "eytz8_es_bin_tgxT64";
+              [enc setComputePipelineState:rt.pso_eytz_es_bin_T64(d6)];
+            } else {
+              kernel_tag = d6 ? "eytz6_es_multi_tgxT64" : "eytz8_es_multi_tgxT64";
+              [enc setComputePipelineState:rt.pso_eytz_es_multi_T64(d6)];
+            }
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
+            [enc setBuffer:buf_eytz_nodes_ offset:0 atIndex:1];
+            [enc setBuffer:buf_eytz_leaves_f64_ offset:0 atIndex:2];
+            [enc setBuffer:buf_out offset:out_offset atIndex:3];
+            [enc setBytes:&params length:sizeof(params) atIndex:4];
+            const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 63u) / 64u);
+            [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+          } else if (use_n8 && num_feature_ > 0 && num_feature_ <= 64 && eff_ncol > 0) {
+            if (K == 1) {
+              kernel_tag = "n8_es_bin_tgxT64";
+              [enc setComputePipelineState:rt.pso_n8_es_bin_tgxT64()];
+            } else {
+              kernel_tag = "n8_es_multi_tgxT64";
+              [enc setComputePipelineState:rt.pso_n8_es_multi_tgxT64()];
+            }
+            [enc setBuffer:buf_in offset:in_offset atIndex:0];
+            [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
+            [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+            [enc setBuffer:buf_leaf_f64_ offset:0 atIndex:3];
+            [enc setBuffer:buf_out offset:out_offset atIndex:4];
+            [enc setBytes:&params length:sizeof(params) atIndex:5];
+            const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 63u) / 64u);
+            [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+          } else {
+            if (use_n8) {
+              kernel_tag = "n8_es_1t";
+              [enc setComputePipelineState:rt.pso_n8_es_1t()];
+              [enc setBuffer:buf_in offset:in_offset atIndex:0];
+              [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
+              [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+              [enc setBuffer:buf_leaf_f64_ offset:0 atIndex:3];
+              [enc setBuffer:buf_out offset:out_offset atIndex:4];
+              [enc setBytes:&params length:sizeof(params) atIndex:5];
+            } else {
+              kernel_tag = is_f64 ? "n16_f64_es_1t" : "n16_f32_es_1t";
+              [enc setComputePipelineState:(is_f64 ? rt.pso_n16_f64_es_1t() : rt.pso_n16_f32_es_1t())];
+              [enc setBuffer:buf_in offset:in_offset atIndex:0];
+              [enc setBuffer:(is_f64 ? buf_nodes16_f64_ : buf_nodes16_f32_) offset:0 atIndex:1];
+              [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+              [enc setBuffer:buf_leaf_f64_ offset:0 atIndex:3];
+              [enc setBuffer:buf_cat_words_ offset:0 atIndex:4];
+              [enc setBuffer:buf_out offset:out_offset atIndex:5];
+              [enc setBytes:&params length:sizeof(params) atIndex:6];
+            }
+            const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 255u) / 256u);
+            [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          }
+        } else if (use_eytz_det && K == 1 && num_feature_ <= 32) {
+          const bool d6 = (eytz_depth_ == 6u);
+          kernel_tag = d6 ? "eytz6_det_1t_ilp8_T128" : "eytz8_det_1t_ilp8_T128";
+          [enc setComputePipelineState:rt.pso_eytz_det_1t_T128(d6)];
+          [enc setBuffer:buf_in offset:in_offset atIndex:0];
+          [enc setBuffer:buf_eytz_nodes_ offset:0 atIndex:1];
+          [enc setBuffer:buf_eytz_leaves_f64_ offset:0 atIndex:2];
+          [enc setBuffer:buf_out offset:out_offset atIndex:3];
+          [enc setBytes:&params length:sizeof(params) atIndex:4];
+          const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 127u) / 128u);
+          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (use_eytz_det && K == 1 && num_feature_ <= 64) {
+          const bool d6 = (eytz_depth_ == 6u);
+          kernel_tag = d6 ? "eytz6_det_1t_ilp8_T64" : "eytz8_det_1t_ilp8_T64";
+          [enc setComputePipelineState:rt.pso_eytz_det_1t_T64(d6)];
+          [enc setBuffer:buf_in offset:in_offset atIndex:0];
+          [enc setBuffer:buf_eytz_nodes_ offset:0 atIndex:1];
+          [enc setBuffer:buf_eytz_leaves_f64_ offset:0 atIndex:2];
+          [enc setBuffer:buf_out offset:out_offset atIndex:3];
+          [enc setBytes:&params length:sizeof(params) atIndex:4];
+          const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 63u) / 64u);
+          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (use_eytz_det && K == 1 && num_feature_ <= 128) {
+          const bool d6 = (eytz_depth_ == 6u);
+          kernel_tag = d6 ? "eytz6_det_1t_ilp8_T32" : "eytz8_det_1t_ilp8_T32";
+          [enc setComputePipelineState:rt.pso_eytz_det_1t_T32(d6)];
+          [enc setBuffer:buf_in offset:in_offset atIndex:0];
+          [enc setBuffer:buf_eytz_nodes_ offset:0 atIndex:1];
+          [enc setBuffer:buf_eytz_leaves_f64_ offset:0 atIndex:2];
+          [enc setBuffer:buf_out offset:out_offset atIndex:3];
+          [enc setBytes:&params length:sizeof(params) atIndex:4];
+          const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 31u) / 32u);
+          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        } else if (use_eytz_det && K > 1 && K <= 64 && num_feature_ <= 64) {
+          const bool d6 = (eytz_depth_ == 6u);
+          kernel_tag = d6 ? "eytz6_k_det_tgxT64" : "eytz8_k_det_tgxT64";
+          [enc setComputePipelineState:rt.pso_eytz_k_det_T64(d6)];
+          [enc setBuffer:buf_in offset:in_offset atIndex:0];
+          [enc setBuffer:buf_eytz_nodes_ offset:0 atIndex:1];
+          [enc setBuffer:buf_eytz_leaves_f64_ offset:0 atIndex:2];
+          [enc setBuffer:buf_out offset:out_offset atIndex:3];
+          [enc setBytes:&params length:sizeof(params) atIndex:4];
+          const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 63u) / 64u);
+          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        } else if (deterministic && use_n8 && K == 1 && num_feature_ > 0 && num_feature_ <= 64 &&
+                   eff_ncol > 0 && nr >= 256 && EnsureNodes8()) {
+          kernel_tag = "n8_det_4t_ilp4_tgxT64";
+          [enc setComputePipelineState:rt.pso_n8_det_ilp4_tgxT64()];
+          [enc setBuffer:buf_in offset:in_offset atIndex:0];
+          [enc setBuffer:buf_nodes8_ offset:0 atIndex:1];
+          [enc setBuffer:buf_tree_offsets_ offset:0 atIndex:2];
+          [enc setBuffer:buf_leaf_f64_ offset:0 atIndex:3];
+          [enc setBuffer:buf_out offset:out_offset atIndex:4];
+          [enc setBytes:&params length:sizeof(params) atIndex:5];
+          const NSUInteger ntg = static_cast<NSUInteger>((static_cast<uint32_t>(nr) + 63u) / 64u);
+          [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (use_eytz && K == 1 && num_feature_ <= 32 && nr >= 1024 && range.num_iteration >= 16) {
           const bool d6 = (eytz_depth_ == 6u);
           kernel_tag = d6 ? "eytz6_1t_ilp8_T128" : "eytz8_1t_ilp8_T128";
@@ -3691,7 +6587,7 @@ struct MetalPredictor::Impl {
           [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         } else if (use_fast_n8 && K == 1 && num_feature_ > 0 && num_feature_ <= 64 &&
-                   ncol > 0 && nr >= 1024 && range.num_iteration >= 32 && EnsureNodes8Fast()) {
+                   eff_ncol > 0 && nr >= 1024 && range.num_iteration >= 32 && EnsureNodes8Fast()) {
           const uint32_t tg_sz = (range.num_iteration >= 128) ? 256u : 128u;
           kernel_tag = (tg_sz == 256u) ? "n8_fast_lockstep_ilp8_T64_256"
                                        : "n8_fast_lockstep_ilp8_T64_128";
@@ -3774,7 +6670,7 @@ struct MetalPredictor::Impl {
         } else {
           int tpr = 1;
           if (!deterministic && range.num_iteration >= 8) {
-            if (ncol >= 128) {
+            if (eff_ncol >= 128u) {
               tpr = (range.num_iteration >= 16) ? 16 : 8;
             } else if (range.num_iteration >= 128 && static_cast<int64_t>(nr) * K <= 400000) {
               tpr = 4;
@@ -3787,6 +6683,9 @@ struct MetalPredictor::Impl {
             if (!EnsureNodes8()) {
               Log::Fatal("MetalPredictor: failed to allocate TreeNode8 buffer");
             }
+          }
+          if (use_n8 && (!use_fast_n8 || deterministic) && !EnsureNodes8()) {
+            Log::Fatal("MetalPredictor: failed to allocate TreeNode8 buffer");
           }
           id<MTLComputePipelineState> pso = nil;
           if (deterministic) {
@@ -3875,9 +6774,8 @@ struct MetalPredictor::Impl {
 
         if (!tail_computed && tail_rows > 0) {
           tail_computed = true;
-          PredictOnCPU(gbdt_,
-                       static_cast<const uint8_t*>(data) + static_cast<size_t>(gpu_rows) * row_in_bytes,
-                       data_type, tail_rows, ncol, predict_type, range, view,
+          PredictOnCPU(gbdt_, data, data_type, nrow, gpu_rows, tail_rows, ncol, is_row_major,
+                       predict_type, range, view, early_stop,
                        out_result + static_cast<size_t>(gpu_rows) * num_out,
                        /*allow_omp=*/false);
         }
@@ -3903,9 +6801,8 @@ struct MetalPredictor::Impl {
       }
       if (!tail_computed && tail_rows > 0) {
         tail_computed = true;
-        PredictOnCPU(gbdt_,
-                     static_cast<const uint8_t*>(data) + static_cast<size_t>(gpu_rows) * row_in_bytes,
-                     data_type, tail_rows, ncol, predict_type, range, view,
+        PredictOnCPU(gbdt_, data, data_type, nrow, gpu_rows, tail_rows, ncol, is_row_major,
+                     predict_type, range, view, early_stop,
                      out_result + static_cast<size_t>(gpu_rows) * num_out);
       }
     }
@@ -3917,9 +6814,9 @@ struct MetalPredictor::Impl {
     if (prof) {
       const double total_ms = NowMs() - t_start;
       std::fprintf(stderr,
-                   "[MetalPredictor] N=%d ncol=%d iter=%d K=%d kernel=%s tail=%d "
+                   "[MetalPredictor] N=%d ncol=%d iter=%d K=%d rm=%d kernel=%s tail=%d "
                    "pack=%.2fms prep=%.2fms gpu=%.2fms out=%.2fms total=%.2fms\n",
-                   nrow, ncol, range.num_iteration, K, kernel_tag, nrow - gpu_rows,
+                   nrow, ncol, range.num_iteration, K, is_row_major, kernel_tag, nrow - gpu_rows,
                    t_pack_done - t_start, prep_ms, gpu_cb_ms, out_copy_ms, total_ms);
     }
   }
@@ -3934,7 +6831,8 @@ struct MetalPredictor::Impl {
     }
     return predict_type == C_API_PREDICT_NORMAL ||
            predict_type == C_API_PREDICT_RAW_SCORE ||
-           predict_type == C_API_PREDICT_LEAF_INDEX;
+           predict_type == C_API_PREDICT_LEAF_INDEX ||
+           predict_type == C_API_PREDICT_CONTRIB;
   }
 
   const GBDT* gbdt_;
@@ -3943,26 +6841,37 @@ struct MetalPredictor::Impl {
   bool packed_common_valid_ = false;
   bool can_use_n8_ = false;
   bool all_leaves_dd_safe_ = true;
+  bool shap_valid_ = false;
+  bool shap_ls_ok_ = true;
   uint32_t total_slots_ = 0;
   int num_tree_per_iteration_ = 1;
   int num_feature_ = 0;
   int max_tree_depth_ = 0;
   uint32_t eytz_depth_ = 0;
   std::vector<const Tree*> packed_trees_;
+  std::vector<int> tree_depths_;
 
   id<MTLBuffer> buf_nodes8_ = nil;
   id<MTLBuffer> buf_nodes8_fast_ = nil;
   id<MTLBuffer> buf_eytz_nodes_ = nil;
   id<MTLBuffer> buf_eytz_leaves_ = nil;
+  id<MTLBuffer> buf_eytz_leaves_f64_ = nil;
   id<MTLBuffer> buf_nodes16_f32_ = nil;
   id<MTLBuffer> buf_nodes16_f64_ = nil;
   id<MTLBuffer> buf_tree_offsets_ = nil;
   id<MTLBuffer> buf_leaf_dd_ = nil;
   id<MTLBuffer> buf_leaf_f64_ = nil;
   id<MTLBuffer> buf_cat_words_ = nil;
+  id<MTLBuffer> buf_shap_node_zf_ = nil;
+  id<MTLBuffer> buf_shap_ops_ = nil;
+  id<MTLBuffer> buf_shap_op_offsets_ = nil;
+  id<MTLBuffer> buf_shap_expected_f64_ = nil;
+  id<MTLBuffer> buf_shap_quad_order_ = nil;
 
   id<MTLBuffer> in_staging_ = nil;
   size_t in_staging_bytes_ = 0;
+  id<MTLBuffer> transposed_staging_ = nil;
+  size_t transposed_staging_bytes_ = 0;
   id<MTLBuffer> out_staging_ = nil;
   size_t out_staging_bytes_ = 0;
   id<MTLBuffer> partial_staging_ = nil;
@@ -3978,10 +6887,11 @@ bool MetalPredictor::IsAvailable() {
 }
 
 void MetalPredictor::Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
-                             int predict_type, int start_iteration, int num_iteration,
-                             bool deterministic, double* out_result) {
-  impl_->Predict(data, data_type, nrow, ncol, predict_type, start_iteration, num_iteration,
-                 deterministic, out_result);
+                             int is_row_major, int predict_type, int start_iteration, int num_iteration,
+                             bool deterministic, const MetalEarlyStopConfig& early_stop,
+                             double* out_result) {
+  impl_->Predict(data, data_type, nrow, ncol, is_row_major, predict_type, start_iteration,
+                 num_iteration, deterministic, early_stop, out_result);
 }
 
 bool MetalPredictor::CanPredict(int predict_type, int num_iteration) const {

@@ -4075,7 +4075,8 @@ void Booster::ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsi
   }
   if (predict_type != C_API_PREDICT_NORMAL &&
       predict_type != C_API_PREDICT_RAW_SCORE &&
-      predict_type != C_API_PREDICT_LEAF_INDEX) {
+      predict_type != C_API_PREDICT_LEAF_INDEX &&
+      predict_type != C_API_PREDICT_CONTRIB) {
     return;
   }
   const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
@@ -4093,6 +4094,22 @@ void Booster::ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsi
     return;
   }
   const double work = static_cast<double>(nrow) * static_cast<double>(n_trees);
+  if (predict_type == C_API_PREDICT_CONTRIB) {
+    if (work < 2000.0) {
+      return;
+    }
+    const double input_bytes =
+        static_cast<double>(nrow) * static_cast<double>(ncol) * static_cast<double>(in_itemsize);
+    const double output_bytes = static_cast<double>(nrow) * static_cast<double>(gbdt->NumModelPerIteration()) *
+                                static_cast<double>(gbdt->MaxFeatureIdx() + 2) * static_cast<double>(sizeof(double));
+    const double metal_est_s = 0.0004 + (input_bytes + output_bytes) / 18e9 + work * 5.0e-9;
+    const double cpu_est_s = work * 100.0e-9;
+    if (metal_est_s * 1.3 >= cpu_est_s) {
+      return;
+    }
+    *out_use_metal = Falcata::MetalPredictor::IsAvailable() ? 1 : 0;
+    return;
+  }
   if (work < 50000.0) {
     return;
   }
@@ -4107,6 +4124,24 @@ void Booster::ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsi
 }
 
 #ifdef USE_METAL
+namespace {
+
+MetalEarlyStopConfig BuildMetalEarlyStopConfig(const Boosting* boosting, const Config& config, int predict_type) {
+  MetalEarlyStopConfig es;
+  if (config.pred_early_stop && !boosting->NeedAccuratePrediction()) {
+    CHECK_GT(config.pred_early_stop_freq, 0);
+    CHECK_GE(config.pred_early_stop_margin, 0.0);
+    if (predict_type == C_API_PREDICT_NORMAL || predict_type == C_API_PREDICT_RAW_SCORE) {
+      es.mode = (boosting->NumberOfClasses() == 1) ? 1 : 2;
+      es.round_period = config.pred_early_stop_freq;
+      es.margin_threshold = config.pred_early_stop_margin;
+    }
+  }
+  return es;
+}
+
+}  // namespace
+
 void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_type,
                            const void* data, int data_type, int32_t nrow, int32_t ncol,
                            int is_row_major, const Config& config, double* out_result,
@@ -4122,11 +4157,12 @@ void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_t
       return;
     }
     const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
-    if (gbdt == nullptr || is_row_major == 0 || config.pred_early_stop ||
+    if (gbdt == nullptr ||
         gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
         gbdt->GetObliquePool() != nullptr) {
       fallback_to_cpu = true;
     } else {
+      const MetalEarlyStopConfig early_stop = BuildMetalEarlyStopConfig(boosting_.get(), config, predict_type);
       {
         std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
         if (metal_predictor_ == nullptr) {
@@ -4141,10 +4177,11 @@ void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_t
         if (is_contrib) {
           (void)boosting_->ResolvePredictRange(start_iteration, num_iteration, true);
         }
-        const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, is_contrib);
-        metal_predictor_->Predict(data, data_type, nrow, ncol, predict_type, start_iteration, num_iteration,
-                                  config.deterministic, out_result);
-        *out_len = per_row * static_cast<int64_t>(nrow);
+        const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, false);
+        const int64_t total_out = CheckedMulI64(per_row, nrow, "FLC_BoosterPredictForMatMetal");
+        metal_predictor_->Predict(data, data_type, nrow, ncol, is_row_major, predict_type,
+                                  start_iteration, num_iteration, config.deterministic, early_stop, out_result);
+        *out_len = total_out;
         return;
       }
     }
