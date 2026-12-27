@@ -1156,8 +1156,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!monotone_constraints.empty()) {
       Log::Fatal("tree_growth=oblivious does not support monotone_constraints.");
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("tree_growth=oblivious currently requires single-machine single-GPU or CPU training.");
+    if (num_machines > 1) {
+      Log::Fatal("tree_growth=oblivious currently requires single-machine training.");
     }
     if (post_prune_gamma > 0.0) {
       Log::Fatal("tree_growth=oblivious does not support post_prune_gamma > 0 (node-wise pruning breaks symmetric tree structure).");
@@ -1828,11 +1828,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   if (!std::isfinite(model_shrink_rate) || model_shrink_rate < 0.0) {
     Log::Fatal("model_shrink_rate must be finite and >= 0.0 (got %g).", model_shrink_rate);
   }
-  if (num_gpu > 1) {
-    if (data_sample_strategy == std::string("mvs")) {
-      Log::Fatal("data_sample_strategy=mvs is not supported with multi-GPU training (num_gpu > 1).");
-    }
-  }
   if (model_shrink_rate > 0.0) {
     if (boosting != std::string("gbdt")) {
       Log::Fatal("model_shrink_rate > 0 is only supported with boosting=gbdt (got boosting=%s).",
@@ -2093,19 +2088,6 @@ void Config::CheckMultiGPUBoostingSupport() const {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, rf, or dart, "
                  "not boosting=%s; set num_gpu=1.",
                  num_gpu, boosting.c_str());
-    }
-    if (data_sample_strategy == std::string("goss")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
-                 "set num_gpu=1.",
-                 num_gpu);
-    }
-    if (rf_breiman_leaves) {
-      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
-    }
-    if (bagging_by_query && tree_learner != std::string("feature")) {
-      Log::Fatal("bagging_by_query=true is not supported with row-partitioned multi-GPU training "
-                 "(num_gpu=%d > 1 with tree_learner=%s); use num_gpu=1 or tree_learner=feature.",
-                 num_gpu, tree_learner.c_str());
     }
     if (objective == std::string("distributional")) {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=distributional "

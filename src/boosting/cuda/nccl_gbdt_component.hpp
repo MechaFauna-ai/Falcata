@@ -57,19 +57,26 @@ class NCCLGBDTComponent: public NCCLInfo {
   // num_ranks: the ranks that train on this machine (NCCLTopology::num_gpu()), over which the rows are split.
   void Init(const Config* config, const Dataset* train_data, const int num_tree_per_iteration, const bool boosting_on_gpu, const bool is_constant_hessian,
             const bool dense_rowdata_fits, const int num_ranks, FeatureParallelMergeState* fp_state = nullptr,
-            const Json* forced_splits_json = nullptr) {
+            const Json* forced_splits_json = nullptr, const NCCLRowRange* explicit_range = nullptr) {
     if (fp_state != nullptr) {
       // feature-parallel: every rank holds the FULL row set; the parallelism
       // is over feature stripes inside the tree learner
       data_start_index_ = 0;
       data_end_index_ = train_data->num_data();
       num_data_in_gpu_ = train_data->num_data();
+    } else if (explicit_range != nullptr) {
+      data_start_index_ = explicit_range->start;
+      data_end_index_ = explicit_range->end;
+      num_data_in_gpu_ = explicit_range->num_data();
     } else {
       const NCCLRowRange rows = NCCLRankRowRange(train_data->num_data(), num_ranks, local_gpu_rank_);
       data_start_index_ = rows.start;
       data_end_index_ = rows.end;
       num_data_in_gpu_ = rows.num_data();
     }
+    hessian_modified_in_place_ =
+        (config->data_sample_strategy == std::string("mvs") ||
+         config->data_sample_strategy == std::string("goss"));
 
     dataset_.reset(new Dataset(num_data_in_gpu_));
     dataset_->ReSize(num_data_in_gpu_);
@@ -139,6 +146,62 @@ class NCCLGBDTComponent: public NCCLInfo {
                                        cuda_bag_indices_.RawData(),
                                        cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_,
                                        row_offset);
+    bagging_active_ = true;
+    tree_learner_->SetBaggingData(nullptr, cuda_bag_indices_.RawData(), local_bag_cnt_);
+    return local_bag_cnt_;
+  }
+
+  data_size_t DrawMVSBag(const double bagging_fraction, const double mvs_reg, const int iter, const int seed,
+                         const data_size_t global_num_data, const bool feature_parallel) {
+    if (cuda_bag_indices_.Size() < static_cast<size_t>(num_data_in_gpu_)) {
+      cuda_bag_indices_.Resize(static_cast<size_t>(num_data_in_gpu_));
+    }
+    if (cuda_bag_pinned_cnt_ == nullptr) {
+      AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                               sizeof(data_size_t), __FILE__, __LINE__);
+      cuda_bag_mapped_cnt_device_ =
+          static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+    }
+    const data_size_t row_offset = feature_parallel ? 0 : data_start_index_;
+    local_bag_cnt_ = CUDAMVSSample(
+        num_data_in_gpu_, num_tree_per_iteration_, bagging_fraction, mvs_reg, iter, seed,
+        gradients_->RawData(), hessians_->RawData(),
+        &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+        &cuda_mvs_stats_, &cuda_mvs_hist_cnt_, &cuda_mvs_hist_sum_,
+        cuda_bag_indices_.RawData(), cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_,
+#ifdef USE_NCCL
+        global_num_data, row_offset, feature_parallel ? nullptr : nccl_communicator_);
+#else
+        global_num_data, row_offset);
+#endif
+    bagging_active_ = true;
+    tree_learner_->SetBaggingData(nullptr, cuda_bag_indices_.RawData(), local_bag_cnt_);
+    return local_bag_cnt_;
+  }
+
+  data_size_t DrawGOSSBag(const double top_rate, const double other_rate, const int iter, const int seed,
+                          const data_size_t global_num_data, const bool feature_parallel) {
+    if (cuda_bag_indices_.Size() < static_cast<size_t>(num_data_in_gpu_)) {
+      cuda_bag_indices_.Resize(static_cast<size_t>(num_data_in_gpu_));
+    }
+    if (cuda_bag_pinned_cnt_ == nullptr) {
+      AllocatePinnedMappedHost(reinterpret_cast<void**>(&cuda_bag_pinned_cnt_),
+                               sizeof(data_size_t), __FILE__, __LINE__);
+      cuda_bag_mapped_cnt_device_ =
+          static_cast<data_size_t*>(MappedHostDevicePointer(cuda_bag_pinned_cnt_));
+    }
+    const data_size_t row_offset = feature_parallel ? 0 : data_start_index_;
+    local_bag_cnt_ = CUDAGOSSSample(
+        num_data_in_gpu_, num_tree_per_iteration_, top_rate, other_rate, iter, seed,
+        gradients_->RawData(), hessians_->RawData(),
+        &cuda_goss_keys_, &cuda_goss_hist_, &cuda_goss_meta_,
+        &cuda_bag_scratch_, &cuda_bag_block_buffer_,
+        cuda_bag_indices_.RawData(), cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_,
+#ifdef USE_NCCL
+        global_num_data, row_offset, feature_parallel ? nullptr : nccl_communicator_);
+#else
+        global_num_data, row_offset);
+#endif
     bagging_active_ = true;
     tree_learner_->SetBaggingData(nullptr, cuda_bag_indices_.RawData(), local_bag_cnt_);
     return local_bag_cnt_;
@@ -234,6 +297,8 @@ class NCCLGBDTComponent: public NCCLInfo {
       has_row_mult_ = false;
       row_mult_has_gt1_ = false;
       row_mult_first_active_ = 0;
+      host_row_mult_.clear();
+      host_row_mult_eff_.clear();
       cuda_row_mult_.Clear();
       cuda_row_mult_eff_.Clear();
       if (objective_function_ != nullptr) {
@@ -244,6 +309,8 @@ class NCCLGBDTComponent: public NCCLInfo {
     has_row_mult_ = true;
     row_mult_has_gt1_ = false;
     row_mult_first_active_ = 0;
+    host_row_mult_.assign(local_row_mult, local_row_mult + num_data_in_gpu_);
+    host_row_mult_eff_.clear();
     data_size_t active = 0;
     bool found_first = false;
     for (data_size_t i = 0; i < num_data_in_gpu_; ++i) {
@@ -271,12 +338,24 @@ class NCCLGBDTComponent: public NCCLInfo {
 
   void SetEffectiveRowMult(const std::vector<uint8_t>& eff_mult, const data_size_t first_active) {
     row_mult_first_active_ = first_active;
+    host_row_mult_eff_ = eff_mult;
     cuda_row_mult_eff_.Resize(static_cast<size_t>(num_data_in_gpu_));
     if (num_data_in_gpu_ > 0) {
       CopyFromHostToCUDADevice<uint8_t>(cuda_row_mult_eff_.RawData(), eff_mult.data(),
                                         static_cast<size_t>(num_data_in_gpu_), __FILE__, __LINE__);
     }
   }
+
+  const uint8_t* host_effective_row_mult() const {
+    if (!has_row_mult_) {
+      return nullptr;
+    }
+    return !host_row_mult_eff_.empty() ? host_row_mult_eff_.data()
+                                       : (!host_row_mult_.empty() ? host_row_mult_.data() : nullptr);
+  }
+
+  const Dataset* dataset() const { return dataset_.get(); }
+  bool hessian_modified_in_place() const { return hessian_modified_in_place_; }
 
   void ApplyRowMultToGradients() {
     if (!has_row_mult_) {
@@ -355,6 +434,9 @@ class NCCLGBDTComponent: public NCCLInfo {
   }
 
   void ResetConfig(const Config* config) {
+    hessian_modified_in_place_ =
+        (config->data_sample_strategy == std::string("mvs") ||
+         config->data_sample_strategy == std::string("goss"));
     if (tree_learner_ != nullptr) {
       tree_learner_->ResetConfig(config);
     }
@@ -408,8 +490,11 @@ class NCCLGBDTComponent: public NCCLInfo {
   CUDAVector<uint8_t> cuda_row_mult_;
   CUDAVector<uint8_t> cuda_row_mult_eff_;
   CUDAVector<score_t> cuda_row_mult_fill_scratch_;
+  std::vector<uint8_t> host_row_mult_;
+  std::vector<uint8_t> host_row_mult_eff_;
   bool has_row_mult_ = false;
   bool row_mult_has_gt1_ = false;
+  bool hessian_modified_in_place_ = false;
   data_size_t row_mult_first_active_ = 0;
   int num_tree_per_iteration_ = 1;
   std::unique_ptr<Dataset> dataset_;
@@ -420,6 +505,12 @@ class NCCLGBDTComponent: public NCCLInfo {
   CUDAVector<data_size_t> cuda_bag_indices_;
   CUDAVector<data_size_t> cuda_bag_scratch_;
   CUDAVector<data_size_t> cuda_bag_block_buffer_;
+  CUDAVector<double> cuda_mvs_stats_;
+  CUDAVector<uint32_t> cuda_mvs_hist_cnt_;
+  CUDAVector<double> cuda_mvs_hist_sum_;
+  CUDAVector<uint32_t> cuda_goss_keys_;
+  CUDAVector<uint32_t> cuda_goss_hist_;
+  CUDAVector<uint32_t> cuda_goss_meta_;
   data_size_t* cuda_bag_pinned_cnt_ = nullptr;
   data_size_t* cuda_bag_mapped_cnt_device_ = nullptr;
   data_size_t local_bag_cnt_ = 0;
