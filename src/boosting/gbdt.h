@@ -230,6 +230,10 @@ class GBDT : public GBDTBase {
     ValidateLeafValueDimensions();
     ResetLazyShrinkage();
     InvalidateFlatForest();
+    // Other trees were put in front, so the remembered round no longer names the same tree.
+    if (QuantRidgeOff()) {
+      quant_ridge_off_from_tree_ = 0;
+    }
     SyncCEGBUsedFeaturesFromModels(false);
   }
 
@@ -282,6 +286,10 @@ class GBDT : public GBDTBase {
         auto new_tree = std::unique_ptr<Tree>(new Tree(*(original_models[tree_idx].get())));
         models_.push_back(std::move(new_tree));
       }
+    }
+    // The trees changed order, so the remembered round no longer names the same tree.
+    if (QuantRidgeOff()) {
+      quant_ridge_off_from_tree_ = 0;
     }
     ResetLazyShrinkage();
     InvalidateFlatForest();

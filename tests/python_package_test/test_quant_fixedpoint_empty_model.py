@@ -392,3 +392,24 @@ def test_rollback_to_before_the_repair_puts_the_ridge_back(device):
     assert "".join(log.lines).count("grown without the term") == 2
     assert booster.num_trees() == 2
     assert _splits(booster) > 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("gain_schedule", [[UNREACHABLE, 0.0], [0.0, UNREACHABLE]])
+def test_shuffled_model_keeps_the_ridge_off_after_rollback(device, gain_schedule):
+    X, y, params = _rare(device)
+    schedule = [flc.reset_parameter(min_gain_to_split=gain_schedule)]
+    log = _Log()
+    previous = flc.basic._LOGGER
+    flc.register_logger(log)
+    try:
+        booster = _train(params, X, y, rounds=2, callbacks=schedule, keep_training_booster=True)
+        booster.shuffle_models(0, 2)
+        booster.rollback_one_iter()
+        booster.reset_parameter({"min_gain_to_split": 0.0})
+        booster.update()
+    finally:
+        flc.register_logger(previous)
+    assert "".join(log.lines).count("grown without the term") == 1
+    assert booster.num_trees() == 2
+    assert booster.dump_model()["tree_info"][1]["num_leaves"] > 1
