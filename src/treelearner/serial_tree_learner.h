@@ -74,7 +74,7 @@ class SerialTreeLearner: public TreeLearner {
   void ResetIsConstantHessian(bool is_constant_hessian) override {
     share_state_->is_constant_hessian = is_constant_hessian;
     if (!IsCUDATreeLearner() && config_->use_quantized_grad) {
-      ConfigureCpuQuantizer(is_constant_hessian, /*preserve_state=*/true);
+      ConfigureCpuQuantizer(is_constant_hessian, /*preserve_state=*/true, /*rescan_labels=*/false);
     }
   }
 
@@ -590,7 +590,8 @@ class SerialTreeLearner: public TreeLearner {
 
   /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
   int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;
-  void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false);
+  void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false,
+                             bool rescan_labels = true);
   double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const;
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
                                     const score_t* orig_hessians) const;

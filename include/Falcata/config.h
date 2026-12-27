@@ -1732,8 +1732,10 @@ struct Config {
   // NOT a parameter: records whether num_grad_quant_bins was 0 ("auto")
   // before ResolveFalcataParams resolved it to a concrete default, so the
   // tree learners can distinguish "auto" (clamp to the dataset-safe ceiling,
-  // auto-raise for deterministic fixedpoint or small-leaf stochastic) from an
-  // explicit user value (including across partial parameter resets).
+  // auto-raise for deterministic fixedpoint, rare-class fixedpoint, or
+  // small-leaf stochastic) from an explicit user value. Preserved across
+  // partial parameter resets when neither quant_bins nor num_grad_quant_bins
+  // is passed.
   //
   // MUST live outside the #ifndef __NVCC__ region above. Anything declared in
   // there is invisible to nvcc, so Config would have one layout in .cu objects
@@ -1848,7 +1850,7 @@ struct Config {
   void CheckParamConflict(const std::unordered_map<std::string, std::string>& params);
   /*! \brief the checks Set and SetForPrediction share: what guards a value the predictor reads too (num_threads) */
   void CheckSharedParams() const;
-  void ResolveFalcataParams();
+  void ResolveFalcataParams(bool quant_bins_in_params = true);
   void GetMembersFromString(const std::unordered_map<std::string, std::string>& params);
   std::string SaveMembersToString() const;
   void GetAucMuWeights();

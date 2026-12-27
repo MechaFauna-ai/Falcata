@@ -8,6 +8,7 @@
 #include <Falcata/config.h>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
+#include <Falcata/network.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -75,14 +76,13 @@ class CpuGradientDiscretizer {
   static inline int ResolveEffectiveQuantBins(const Config* config,
                                               const Dataset* train_data,
                                               data_size_t num_data,
-                                              bool is_constant_hessian) {
+                                              bool is_constant_hessian,
+                                              bool rare_binary_fixedpoint) {
     int eff_bins = config->num_grad_quant_bins;
     const bool fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     if (!config->use_quantized_grad) {
       return eff_bins;
     }
-    const bool rare_binary_fixedpoint =
-        fixedpoint && IsRareBinaryClassForFixedpoint(config, train_data, num_data);
     if (rare_binary_fixedpoint && config->quant_bins_from_auto && eff_bins < kRareClassQuantBins) {
       eff_bins = kRareClassQuantBins;
       Log::Info("rare binary class (<=10%% of rows with weight > 0): quant_mode=fixedpoint "
@@ -151,12 +151,29 @@ class CpuGradientDiscretizer {
                  bool is_constant_hessian,
                  int num_ef_slots,
                  bool disable_ef = false,
-                 bool preserve_state = false) {
+                 bool preserve_state = false,
+                 bool rescan_labels = true) {
     const bool new_fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     const bool new_stochastic = new_fixedpoint ? false : config->stochastic_rounding;
-    const int new_bins = ResolveEffectiveQuantBins(config, train_data, num_data, is_constant_hessian);
+    if (rescan_labels || !configured_) {
+      rare_binary_class_ = IsRareBinaryClassForFixedpoint(config, train_data, num_data);
+      logged_rare_distributed_ = false;
+    }
+    const bool is_distributed = (Network::num_machines() > 1) || (config->num_machines > 1);
+    if (new_fixedpoint && is_distributed && rare_binary_class_ && !logged_rare_distributed_) {
+      Log::Info("rare binary class detected in distributed training (num_machines=%d): "
+                "automatic rare-class fixedpoint override is disabled; set "
+                "quant_bins=256, quant_train_renew_leaf=true, and robust_scale:off "
+                "explicitly if needed.",
+                std::max(Network::num_machines(), config->num_machines));
+      logged_rare_distributed_ = true;
+    }
     const bool rare_binary_fixedpoint =
-        new_fixedpoint && IsRareBinaryClassForFixedpoint(config, train_data, num_data);
+        new_fixedpoint && !is_distributed &&
+        config->num_class <= 1 && config->objective == std::string("binary") &&
+        rare_binary_class_;
+    const int new_bins = ResolveEffectiveQuantBins(
+        config, train_data, num_data, is_constant_hessian, rare_binary_fixedpoint);
     const std::string raw_plan = Common::Trim(config->cuda_plan);
     const bool plan_is_default_auto = (raw_plan.empty() || raw_plan == std::string("auto"));
     const FalcataPlan plan = plan_is_default_auto ? FalcataPlan::Get() : FalcataPlan::FromConfig(*config);
@@ -591,6 +608,8 @@ class CpuGradientDiscretizer {
   bool stochastic_rounding_ = true;
   bool robust_scale_ = false;
   bool renew_leaf_ = false;
+  bool rare_binary_class_ = false;
+  bool logged_rare_distributed_ = false;
   bool error_feedback_ = false;
   int num_grad_quant_bins_ = 4;
   int ef_num_slots_ = 1;

@@ -333,7 +333,7 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   if (!IsCUDATreeLearner()) {
     if (config_->use_quantized_grad) {
       ConfigureCpuQuantizer(share_state_ != nullptr ? share_state_->is_constant_hessian : false,
-                            /*preserve_state=*/true);
+                            /*preserve_state=*/true, /*rescan_labels=*/false);
     } else {
       cpu_quantizer_.reset();
       quant_hessian_ridge_ = 0.0;
@@ -4837,7 +4837,9 @@ int SerialTreeLearner::NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& 
   return std::max(plan.sketch_targets > 1 ? plan.num_planes() : config_->num_class, 1);
 }
 
-void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state) {
+void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian,
+                                              bool preserve_state,
+                                              bool rescan_labels) {
   if (cpu_quantizer_ == nullptr) {
     cpu_quantizer_.reset(new CpuGradientDiscretizer());
   }
@@ -4846,7 +4848,7 @@ void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian, bool pre
   const bool disable_ef =
       (plan.full_targets > 1 && plan.sketch_method != vector_leaf_cpu::SketchMethod::kNone);
   cpu_quantizer_->Configure(config_, train_data_, num_data_, is_constant_hessian,
-                            num_ef_slots, disable_ef, preserve_state);
+                            num_ef_slots, disable_ef, preserve_state, rescan_labels);
 }
 
 double SerialTreeLearner::ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const {

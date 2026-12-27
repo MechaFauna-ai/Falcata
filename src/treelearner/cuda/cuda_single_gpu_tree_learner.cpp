@@ -232,6 +232,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   // down to quant_mode=stochastic or none, not tune the scale.
   const QuantMode quant_mode = config_->ResolvedQuantMode();
   fixedpoint_quant_ = (quant_mode == QuantMode::kFixedPoint);
+  RefreshRareBinaryClassCache();
   ResolveQuantBins(is_constant_hessian);
   construct_saturation_floor_ = 0;
   // The batched construct's saturation floor (FalcataPlan::batch_construct_saturation_floor): 160 was tuned on the
@@ -10370,9 +10371,14 @@ void CUDASingleGPUTreeLearner::UpdateLeafConstraints(
   }
 }
 
-// The gradient quantization resolution: the bin count (effective_quant_bins_) and the outlier-robust scale. Both
-// depend on whether the hessians are constant (the objective, dataset weights, a hessian-changing sample strategy),
-// so ResetIsConstantHessian resolves them again when that changes.
+void CUDASingleGPUTreeLearner::RefreshRareBinaryClassCache() {
+  rare_binary_class_ = IsRareBinaryClassForFixedpoint(config_, train_data_, num_data_);
+  logged_rare_distributed_ = false;
+}
+
+// The gradient quantization resolution: the bin count (effective_quant_bins_),
+// the outlier-robust scale, and effective leaf renewal. Uses cached rare_binary_class_
+// so ResetIsConstantHessian and ResetConfig never rescan labels.
 void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   effective_quant_bins_ = config_->num_grad_quant_bins;
   // Use the global row count under data-parallel NCCL so every rank resolves the
@@ -10516,14 +10522,29 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
                 "fixedpoint resolution for this dataset)", effective_quant_bins_);
     }
   }
-  // Rare-class fixedpoint override (b-20261225): on binary data where the
-  // rarer class has at most 10% of training rows with weight > 0 (full
+  // Rare-class fixedpoint override (b-20261225): on single-machine binary data
+  // where the rarer class has at most 10% of training rows with weight > 0 (full
   // training set, not per bag), fixedpoint defaults to robust_scale=off,
   // quant_bins=256 (still capped by guard_cap for large datasets), and
-  // quant_train_renew_leaf=true unless specified explicitly.
+  // quant_train_renew_leaf=true unless specified explicitly. Disabled in
+  // distributed training (multi-GPU / multi-machine) so workers never split on
+  // local shard counts.
+  const bool is_distributed =
+      nccl_communicator_ != nullptr || fp_merge_state_ != nullptr ||
+      Network::num_machines() > 1 || config_->num_machines > 1;
+  if (fixedpoint_quant_ && is_distributed && rare_binary_class_ &&
+      !logged_rare_distributed_) {
+    Log::Info("rare binary class detected in distributed CUDA training "
+              "(num_machines=%d, num_gpu=%d): automatic rare-class fixedpoint "
+              "override is disabled; set quant_bins=256, quant_train_renew_leaf=true, "
+              "and cuda_plan=auto,robust_scale:off explicitly if needed.",
+              std::max(Network::num_machines(), config_->num_machines), config_->num_gpu);
+    logged_rare_distributed_ = true;
+  }
   const bool rare_binary_fixedpoint =
-      fixedpoint_quant_ && nccl_communicator_ == nullptr &&
-      IsRareBinaryClassForFixedpoint(config_, train_data_, num_data_);
+      fixedpoint_quant_ && !is_distributed &&
+      config_->num_class <= 1 && config_->objective == std::string("binary") &&
+      rare_binary_class_;
   if (rare_binary_fixedpoint && config_->quant_bins_from_auto) {
     const int rare_cap = static_cast<int>(std::min<uint64_t>(guard_cap, kRareClassQuantBins));
     if (rare_cap > effective_quant_bins_) {
@@ -10625,8 +10646,10 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
     cuda_hessians_.Resize(static_cast<size_t>(num_data_) * grad_planes);
   }
   if (cuda_gradient_discretizer_ != nullptr) {
-    // Re-resolve quantization policy for the new dataset (rare-class binary
-    // detection and large-data int32 histogram ceiling depend on the data).
+    // Re-scan class counts once for the new dataset and re-resolve quantization
+    // policy (rare-class binary detection and large-data int32 histogram ceiling
+    // depend on the data).
+    RefreshRareBinaryClassCache();
     ResolveQuantBins(is_constant_hessian);
     cuda_histogram_constructor_->SetNumGradQuantBins(effective_quant_bins_);
     cuda_gradient_discretizer_->SetNumGradQuantBins(effective_quant_bins_);
@@ -10836,6 +10859,25 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   cuda_best_split_finder_->EnableLevelNodeMasks(bynode_level_masks_);
   cuda_data_partition_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist_pointer());
   SyncHistFP32();
+  if (cuda_gradient_discretizer_ != nullptr) {
+    // Re-apply resolved quantization policy (e.g. explicit quant_train_renew_leaf=false
+    // or partial resets) using cached rare_binary_class_ without rescanning labels.
+    const int old_quant_bins = effective_quant_bins_;
+    const bool old_robust_scale = fixedpoint_robust_scale_;
+    fixedpoint_quant_ = (config_->ResolvedQuantMode() == QuantMode::kFixedPoint);
+    ResolveQuantBins(share_state_->is_constant_hessian);
+    if (effective_quant_bins_ != old_quant_bins ||
+        fixedpoint_robust_scale_ != old_robust_scale) {
+      cuda_histogram_constructor_->SetNumGradQuantBins(effective_quant_bins_);
+      cuda_gradient_discretizer_->SetNumGradQuantBins(effective_quant_bins_);
+      cuda_gradient_discretizer_->SetRobustScale(fixedpoint_robust_scale_);
+      const int iteration = cuda_gradient_discretizer_->iteration();
+      cuda_gradient_discretizer_->Init(num_data_, config_->num_leaves, train_data_->num_features(), train_data_);
+      cuda_gradient_discretizer_->SetIteration(iteration);
+    }
+  } else {
+    effective_quant_train_renew_leaf_ = config_->quant_train_renew_leaf;
+  }
   // config changed: SerialTreeLearner::ResetConfig re-seeded the column
   // sampler, so the predrawn sample / prefilled view are stale
   last_tree_num_leaves_ = 0;

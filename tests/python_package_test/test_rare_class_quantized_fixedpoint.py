@@ -1,7 +1,9 @@
 # coding: utf-8
 """Tests for automatic rare-class binary fixedpoint defaults (CPU and CUDA)."""
 
+import multiprocessing as mp
 import os
+import socket
 
 import numpy as np
 import pytest
@@ -279,3 +281,167 @@ def test_rare_binary_deterministic_cuda_matches_arm6():
         rounds=15,
     )
     assert _model_trees(m_auto) == _model_trees(m_arm6)
+
+
+def _free_ports(n: int):
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    return ports
+
+
+def _dp_split_worker(rank: int, ports, X_all, y_all, extra_params, queue):
+    n_half = len(y_all) // 2
+    sl = slice(0, n_half) if rank == 0 else slice(n_half, len(y_all))
+    params = {
+        "device_type": "cpu",
+        "objective": "binary",
+        "tree_learner": "data",
+        "num_machines": 2,
+        "machines": ",".join(f"127.0.0.1:{p}" for p in ports),
+        "local_listen_port": ports[rank],
+        "pre_partition": True,
+        "quant_mode": "fixedpoint",
+        "num_leaves": 15,
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "learning_rate": 0.1,
+        "num_threads": 1,
+        "force_row_wise": True,
+        "seed": 42,
+        "verbose": -1,
+        "metric": "None",
+        **extra_params,
+    }
+    ds = flc.Dataset(X_all[sl], label=y_all[sl], params=params).construct()
+    booster = flc.train(params, ds, num_boost_round=8)
+    queue.put((rank, _model_trees(booster)))
+
+
+def test_rare_binary_data_parallel_two_workers_disabled():
+    """Distributed CPU workers with asymmetric local shards (5% vs 20%) must not hang or disagree."""
+    rng = np.random.default_rng(77)
+    n_half = 1000
+    m = 6
+    X = rng.integers(0, 8, size=(2 * n_half, m)).astype(np.float32)
+    y = np.zeros(2 * n_half, dtype=np.float32)
+    # Worker 0: 50 / 1000 positives (5%, locally rare).
+    o0 = np.argsort(X[:n_half, 0] + 0.5 * X[:n_half, 1])
+    y[o0[-50:]] = 1.0
+    # Worker 1: 200 / 1000 positives (20%, locally balanced).
+    o1 = np.argsort(X[n_half:, 0] + 0.5 * X[n_half:, 1])
+    y[n_half + o1[-200:]] = 1.0
+
+    def _run_pair(extra):
+        ctx = mp.get_context("spawn")
+        queue = ctx.Queue()
+        ports = _free_ports(2)
+        procs = [ctx.Process(target=_dp_split_worker, args=(r, ports, X, y, extra, queue)) for r in (0, 1)]
+        for p in procs:
+            p.start()
+        results = {}
+        for _ in procs:
+            rank, trees = queue.get(timeout=30)
+            results[rank] = trees
+        for p in procs:
+            p.join(timeout=30)
+            assert p.exitcode == 0
+        assert results[0] == results[1]
+        return results[0]
+
+    auto_trees = _run_pair({})
+    old_trees = _run_pair(
+        {
+            "quant_bins": 64,
+            "quant_train_renew_leaf": False,
+            "cuda_plan": "auto,robust_scale:on",
+        }
+    )
+    assert auto_trees == old_trees
+
+
+def _check_partial_reset_preserves_auto(device: str):
+    """Changing only learning_rate via reset_parameter must keep auto quant_bins=256 and renew_leaf=True."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=244, pos_fraction=0.02, n_train=2000, n_test=100)
+    base = {**_base_params(device), "num_leaves": 31, "max_depth": 5}
+
+    def _train_with_lr_schedule(extra_params):
+        p = {**base, **extra_params}
+        ds = flc.Dataset(X_tr, label=y_tr, params=p).construct()
+        b = flc.Booster(p, ds)
+        b.update()
+        b.reset_parameter({"learning_rate": 0.05})
+        for _ in range(9):
+            b.update()
+        return _model_trees(b)
+
+    t_auto = _train_with_lr_schedule({"quant_mode": "fixedpoint"})
+    t_arm6 = _train_with_lr_schedule(
+        {
+            "quant_mode": "fixedpoint",
+            "quant_bins": 256,
+            "quant_train_renew_leaf": True,
+            "cuda_plan": "auto,robust_scale:off",
+        }
+    )
+    t_b64 = _train_with_lr_schedule(
+        {
+            "quant_mode": "fixedpoint",
+            "quant_bins": 64,
+            "quant_train_renew_leaf": True,
+            "cuda_plan": "auto,robust_scale:off",
+        }
+    )
+    assert t_auto == t_arm6
+    assert t_auto != t_b64
+
+
+def test_rare_binary_partial_reset_preserves_auto_cpu():
+    _check_partial_reset_preserves_auto("cpu")
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_partial_reset_preserves_auto_cuda():
+    _check_partial_reset_preserves_auto("cuda")
+
+
+def _check_reset_explicit_renew_leaf_false(device: str):
+    """Explicitly passing quant_train_renew_leaf=False during training must turn off auto renewal."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=245, pos_fraction=0.02, n_train=2000, n_test=100)
+    base = {**_base_params(device), "num_leaves": 31, "max_depth": 5}
+
+    def _train_step(extra_params, reset_params):
+        p = {**base, **extra_params}
+        ds = flc.Dataset(X_tr, label=y_tr, params=p).construct()
+        b = flc.Booster(p, ds)
+        b.update()
+        b.reset_parameter(reset_params)
+        for _ in range(9):
+            b.update()
+        return _model_trees(b)
+
+    t_auto_to_off = _train_step({"quant_mode": "fixedpoint"}, {"quant_train_renew_leaf": False})
+    t_exp_to_off = _train_step(
+        {
+            "quant_mode": "fixedpoint",
+            "quant_bins": 256,
+            "quant_train_renew_leaf": True,
+            "cuda_plan": "auto,robust_scale:off",
+        },
+        {"quant_train_renew_leaf": False},
+    )
+    t_auto_stay_on = _train_step({"quant_mode": "fixedpoint"}, {"learning_rate": 0.1})
+    assert t_auto_to_off == t_exp_to_off
+    assert t_auto_to_off != t_auto_stay_on
+
+
+def test_rare_binary_reset_explicit_renew_leaf_false_cpu():
+    _check_reset_explicit_renew_leaf_false("cpu")
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_reset_explicit_renew_leaf_false_cuda():
+    _check_reset_explicit_renew_leaf_false("cuda")
