@@ -1033,6 +1033,9 @@ add_library(falcata_capi_objs OBJECT ${API_SOURCES})
 add_library(falcata_objs OBJECT ${FLC_SOURCES})
 if(NOT __BUILD_FOR_R)
   target_link_libraries(falcata_objs PUBLIC ZLIB::ZLIB)
+  if(UNIX)
+    target_link_libraries(falcata_objs PUBLIC ${CMAKE_DL_LIBS})
+  endif()
 endif()
 
 if(BUILD_CLI)
@@ -1320,6 +1323,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_column_arrays.cpp
       tests/cpp_tests/test_colwise_iterators.cpp
       tests/cpp_tests/test_common.cpp
+      tests/cpp_tests/test_compilers.cpp
       tests/cpp_tests/test_csc_row_iterator.cpp
       tests/cpp_tests/test_csr_csc_bounds_and_empty.cpp
       tests/cpp_tests/test_dataset_constructor_init.cpp

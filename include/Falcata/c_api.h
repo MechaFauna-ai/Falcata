@@ -7002,6 +7002,10 @@ typedef void* AddModelHandle;
 typedef void* QuickScorerHandle;
 /*! \brief Handle of a Forest Inference Library (FIL) GPU compiled model. */
 typedef void* FilModelHandle;
+/*! \brief Handle of a Hummingbird-style Tensor/GEMM compiled model. */
+typedef void* TensorModelHandle;
+/*! \brief Handle of an AOT-compiled native C or LLVM IR inference model. */
+typedef void* CompiledNativeHandle;
 /*! \brief Handle of an automatic optimal/dynamic compressed inference model. */
 typedef void* AutoModelHandle;
 
@@ -7221,6 +7225,120 @@ FALCATA_C_EXPORT int FLC_CompilerExtractHummingbirdOwned(BoosterHandle handle,
                                                          char** out_buf,
                                                          int64_t* out_stats_i64,
                                                          double* out_emit_time_s);
+
+/*!
+ * \brief Compile a booster into a native C++ Hummingbird-style Tensor/GEMM model.
+ *
+ * \param handle Booster handle
+ * \param max_leaves_per_block Maximum leaves packed per tensor block (<= 0 uses default 1024)
+ * \param batch_size Row tile size used during inference (<= 0 uses default 4096)
+ * \param[out] out_model Receives newly allocated TensorModelHandle (free with ``FLC_TensorModelFree``)
+ * \param[out] out_stats_i64 Optional length-7 array: ``[trees, nodes, leaves, max_depth, num_features, num_blocks, matrix_bytes]``
+ * \param[out] out_compress_time_s Optional compile time in seconds
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompileTensorModel(BoosterHandle handle,
+                                            int max_leaves_per_block,
+                                            int batch_size,
+                                            TensorModelHandle* out_model,
+                                            int64_t* out_stats_i64,
+                                            double* out_compress_time_s);
+
+/*! \brief Free a Hummingbird Tensor/GEMM compiled model handle. */
+FALCATA_C_EXPORT int FLC_TensorModelFree(TensorModelHandle handle);
+
+/*!
+ * \brief Run batch float32 prediction on a native Tensor/GEMM model.
+ *
+ * \param handle TensorModelHandle created by ``FLC_CompileTensorModel`` or ``FLC_TensorModelDeserialize``
+ * \param data Row-major ``num_rows x num_cols`` float32 feature matrix
+ * \param num_rows Number of rows (>= 0)
+ * \param num_cols Number of columns (>= model ``num_features``)
+ * \param raw_score Non-zero to return raw margins, 0 to apply objective transform
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out Pre-allocated length-``num_rows`` float64 output array
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_TensorModelPredictFloat32(TensorModelHandle handle,
+                                                   const float* data,
+                                                   int64_t num_rows,
+                                                   int num_cols,
+                                                   int raw_score,
+                                                   int num_threads,
+                                                   double* out);
+
+/*!
+ * \brief Serialize a native Tensor/GEMM model into an owned binary buffer (free with ``FLC_FreeOwnedBuffer``).
+ *
+ * \param handle TensorModelHandle
+ * \param[out] out_len Byte length of the serialized buffer
+ * \param[out] out_buf Receives newly allocated buffer (free with ``FLC_FreeOwnedBuffer``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_TensorModelSerializeOwned(TensorModelHandle handle,
+                                                   int64_t* out_len,
+                                                   char** out_buf);
+
+/*!
+ * \brief Deserialize a binary Tensor/GEMM model buffer created by ``FLC_TensorModelSerializeOwned``.
+ *
+ * \param data Serialized binary buffer
+ * \param len Byte length of ``data``
+ * \param batch_size Row tile size used during inference (<= 0 uses default 4096)
+ * \param[out] out_model Receives newly allocated TensorModelHandle (free with ``FLC_TensorModelFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_TensorModelDeserialize(const char* data,
+                                                int64_t len,
+                                                int batch_size,
+                                                TensorModelHandle* out_model);
+
+/*!
+ * \brief Compile a booster into a native shared library via C (Treelite) or LLVM IR (lleaves) and load it.
+ *
+ * \param handle Booster handle
+ * \param backend_kind ``0`` for C (gcc/clang/cc), ``1`` for LLVM IR (clang)
+ * \param opt_level Optimization level in ``[0, 3]``
+ * \param compiler_override Optional explicit compiler binary name/path (NULL or empty auto-detects on PATH)
+ * \param[out] out_model Receives newly allocated CompiledNativeHandle (free with ``FLC_CompiledNativeFree``)
+ * \param[out] out_stats_i64 Optional length-7 array: ``[trees, nodes, leaves, max_depth, num_features, source_bytes, so_bytes]``
+ * \param[out] out_times_f64 Optional length-3 array: ``[emit_time_s, compile_time_s, total_time_s]``
+ * \param[out] out_compiler_used Optional buffer receiving the resolved compiler path (NUL-terminated)
+ * \param out_compiler_used_cap Capacity of ``out_compiler_used`` in bytes (0 to skip)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompileNativeModel(BoosterHandle handle,
+                                            int backend_kind,
+                                            int opt_level,
+                                            const char* compiler_override,
+                                            CompiledNativeHandle* out_model,
+                                            int64_t* out_stats_i64,
+                                            double* out_times_f64,
+                                            char* out_compiler_used,
+                                            int64_t out_compiler_used_cap);
+
+/*! \brief Free an AOT-compiled native C/LLVM model handle and delete its temporary artifacts. */
+FALCATA_C_EXPORT int FLC_CompiledNativeFree(CompiledNativeHandle handle);
+
+/*!
+ * \brief Run batch float32 prediction on an AOT-compiled native C/LLVM model.
+ *
+ * \param handle CompiledNativeHandle created by ``FLC_CompileNativeModel``
+ * \param data Row-major ``num_rows x num_cols`` float32 feature matrix
+ * \param num_rows Number of rows (>= 0)
+ * \param num_cols Number of columns (>= model ``num_features``)
+ * \param raw_score Non-zero to return raw margins, 0 to apply objective transform
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out Pre-allocated length-``num_rows`` float64 output array
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CompiledNativePredictFloat32(CompiledNativeHandle handle,
+                                                      const float* data,
+                                                      int64_t num_rows,
+                                                      int num_cols,
+                                                      int raw_score,
+                                                      int num_threads,
+                                                      double* out);
 
 /*! \brief Compile a booster into a CUDA FIL GPU inference model. */
 FALCATA_C_EXPORT int FLC_CompileFilGpu(BoosterHandle handle,

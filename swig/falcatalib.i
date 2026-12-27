@@ -160,6 +160,14 @@
 %ignore FLC_BoosterExportTreeliteJsonOwned;
 %ignore FLC_BoosterExportOnnxOwned;
 %ignore FLC_BoosterExportPmmlOwned;
+%ignore FLC_CompileTensorModel;
+%ignore FLC_TensorModelFree;
+%ignore FLC_TensorModelPredictFloat32;
+%ignore FLC_TensorModelSerializeOwned;
+%ignore FLC_TensorModelDeserialize;
+%ignore FLC_CompileNativeModel;
+%ignore FLC_CompiledNativeFree;
+%ignore FLC_CompiledNativePredictFloat32;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"
