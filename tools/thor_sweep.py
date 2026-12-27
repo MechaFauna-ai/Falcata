@@ -7,9 +7,12 @@ and 1e-6 absolute error. Larger deviations require investigation.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import resource
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -17,6 +20,8 @@ import numpy as np
 from scipy.sparse import csr_matrix
 
 import falcata as flc
+
+CASES = ("dense", "root", "rf", "sparse", "cv", "shap", "saved")
 
 
 def timed(fn):
@@ -31,22 +36,36 @@ def run(args):
     job = os.environ["GPUQ_JOB_ID"]
     if os.environ.get("GPUQ_EXCLUSIVE") != "1":
         raise RuntimeError("Requires exclusive GPUQ")
-    args.output.mkdir(parents=True, exist_ok=False)
+    if not args.case:
+        args.output.mkdir(parents=True, exist_ok=False)
+        failed = []
+        for case in CASES:
+            result = subprocess.run([sys.executable, *sys.argv, "--case", case], check=False)
+            if result.returncode:
+                failed.append(case)
+        if failed:
+            raise RuntimeError(f"Failed workloads: {failed}")
+        return
+    case = args.case
+    args.output.mkdir(parents=True, exist_ok=True)
     x = np.load(args.data / "X_train.npy", mmap_mode="r")[: args.rows].astype(np.float32)
     y = np.load(args.data / "y_train.npy")[: len(x)].ravel()
-    sparse = csr_matrix(np.where(np.abs(x) < 1, 0, x))
-    failures = []
-    for case in ("dense", "root", "rf", "sparse", "cv", "shap", "saved"):
-        try:
-            run_case(args, job, x, y, sparse, case=case)
-        except AssertionError as error:
-            failures.append((case, str(error)))
-    if failures:
-        raise AssertionError(failures)
-
-
-def run_case(args, job, x, y, sparse, *, case):
-    """Measure one workload including first and repeated prediction."""
+    settings = {
+        "case": case,
+        "train_route": args.device,
+        "parity_mode": args.parity,
+        "threads": args.threads,
+        "rows": len(x),
+        "rounds": args.rounds,
+        "data_sha256": hashlib.sha256(x.tobytes() + y.tobytes()).hexdigest(),
+    }
+    manifest = f"{case}.json"
+    if args.reference and json.loads((args.reference / manifest).read_text()) != settings:
+        raise ValueError("Reference settings or data differ")
+    (args.output / manifest).write_text(json.dumps(settings))
+    library = Path(flc.basic._LIB._name).resolve()
+    with library.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
     config = {
         "objective": "binary",
         "device_type": args.device,
@@ -68,7 +87,9 @@ def run_case(args, job, x, y, sparse, *, case):
         )
     if case == "root":
         config.update(use_quantized_grad=False)
-    features = sparse if case == "sparse" else x
+    if case == "dense":
+        config.update(use_quantized_grad=True)
+    features = csr_matrix(np.where(np.abs(x) < 1, 0, x)) if case == "sparse" else x
     data, construct = timed(lambda: flc.Dataset(features, label=y, params=config).construct())
     if case == "cv":
         results, fit = timed(
@@ -88,10 +109,13 @@ def run_case(args, job, x, y, sparse, *, case):
     route = "cpu" if case in ("shap", "sparse") else args.device
     load = 0
     if case == "saved":
-        before = models[0].predict(sample, device=route, num_threads=args.threads)
+        before = models[0].predict(
+            sample, device=route, num_threads=args.threads, deterministic=args.parity or args.device == "cpu"
+        )
         path = str(args.output / "model.txt")
         models[0].save_model(path)
         models[0], load = timed(lambda: flc.Booster(model_file=path))
+    results_to_check = {}
     for state in ("first", "warm"):
         pred, predict = timed(
             lambda: np.mean(
@@ -100,6 +124,7 @@ def run_case(args, job, x, y, sparse, *, case):
                         sample,
                         device=route,
                         num_threads=args.threads,
+                        deterministic=args.parity or args.device == "cpu",
                         pred_contrib=case == "shap",
                     )
                     for m in models
@@ -114,23 +139,23 @@ def run_case(args, job, x, y, sparse, *, case):
         record = {
             "job": job,
             "revision": args.revision,
-            "case": case,
-            "train_route": args.device,
+            **settings,
+            "library": str(library),
+            "library_sha256": digest,
             "predict_route": route,
-            "parity_mode": args.parity,
-            "threads": args.threads,
-            "rows": len(x),
-            "rounds": args.rounds,
             "state": state,
-            "construct_ms": construct,
-            "fit_ms": fit,
-            "load_ms": load,
+            **({"cold_construct_ms": construct, "fit_ms": fit, "load_ms": load} if state == "first" else {}),
             "predict_ms": predict,
             "process_peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
         }
         print(json.dumps(record), flush=True)  # noqa: T201
+        results_to_check[name] = pred
+    for name, pred in results_to_check.items():
         if case == "saved":
-            np.testing.assert_allclose(pred, before, rtol=1e-5, atol=1e-6)
+            if args.device == "cpu" or args.parity:
+                np.testing.assert_array_equal(pred, before)
+            else:
+                np.testing.assert_allclose(pred, before, rtol=1e-5, atol=1e-6)
         if args.reference:
             expected = np.load(args.reference / name)
             if args.device == "cpu" or args.parity:
@@ -141,6 +166,7 @@ def run_case(args, job, x, y, sparse, *, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", choices=CASES)
     parser.add_argument("--parity", action="store_true", help="Pin deterministic nonquant CUDA plan")
     parser.add_argument("data", type=Path)
     parser.add_argument("--output", type=Path, required=True)
