@@ -1261,6 +1261,8 @@ struct FalcataPlan {
   FALCATA_EXPORT static FalcataPlan& Mutable();
   /*! \brief The process-global plan, as consumers read it. */
   static const FalcataPlan& Get() { return Mutable(); }
+  /*! \brief Thread-safe read of the process-global unified_memory flag synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static bool ReadUnifiedMemory();
 
   /*!
    * \brief Resolve the global plan from a parsed Config. Called from
