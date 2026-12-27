@@ -63,7 +63,9 @@ __global__ void ShufflePrefixSumGlobalAddBase(size_t len, const T* block_prefix_
 
 template <typename T>
 void ShufflePrefixSumGlobal(T* values, size_t len, T* block_prefix_sum_buffer) {
-  const int num_blocks = (static_cast<int>(len) + GLOBAL_PREFIX_SUM_BLOCK_SIZE - 1) / GLOBAL_PREFIX_SUM_BLOCK_SIZE;
+  const int num_blocks =
+      static_cast<int>((len + static_cast<size_t>(GLOBAL_PREFIX_SUM_BLOCK_SIZE) - 1) /
+                       static_cast<size_t>(GLOBAL_PREFIX_SUM_BLOCK_SIZE));
   ShufflePrefixSumGlobalKernel<<<num_blocks, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(values, len, block_prefix_sum_buffer);
   ShufflePrefixSumGlobalReduceBlockKernel<<<1, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(block_prefix_sum_buffer, num_blocks);
   ShufflePrefixSumGlobalAddBase<<<num_blocks, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(len, block_prefix_sum_buffer, values);

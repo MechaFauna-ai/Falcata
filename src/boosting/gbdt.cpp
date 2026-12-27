@@ -2038,8 +2038,8 @@ bool GBDT::ForestGrowthUsable() const {
                       config_->cegb_penalty_feature_coupled.empty() && config_->cegb_penalty_feature_lazy.empty());
   const bool shared_stream_bynode = config_->feature_fraction_bynode < 1.0 &&
       (!plan.level_bynode_masks || !config_->interaction_constraints_vector.empty());
-  // the device sampler keyed by the round (no state carried from one round's bag to the next): every round
-  // re-bags, or no round does; not by query, not balanced (the host sampler's stream)
+  // the batched forest trainer uses plain row bagging keyed by round (every round re-bags, or none does);
+  // query bagging and balanced bagging use their own device samplers outside ForestGrowth
   const bool bagging = config_->bagging_freq > 0 && config_->bagging_fraction < 1.0;
   const bool keyed_bags = !config_->bagging_by_query && config_->pos_bagging_fraction >= 1.0 &&
       config_->neg_bagging_fraction >= 1.0 && (!bagging || config_->bagging_freq == 1);

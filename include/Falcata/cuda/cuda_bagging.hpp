@@ -48,6 +48,40 @@ data_size_t CUDABaggingSample(data_size_t num_data,
                               data_size_t row_offset = 0);
 
 /*!
+ * \brief Draw a class-balanced bagging sample on the device using separate positive
+ *        and negative keep probabilities (pos_bagging_fraction / neg_bagging_fraction).
+ */
+data_size_t CUDABalancedBaggingSample(data_size_t num_data,
+                                      const label_t* d_labels,
+                                      double pos_bagging_fraction,
+                                      double neg_bagging_fraction,
+                                      int iter,
+                                      int seed,
+                                      CUDAVector<data_size_t>* scratch,
+                                      CUDAVector<data_size_t>* block_buffer,
+                                      data_size_t* out_indices,
+                                      data_size_t* pinned_bag_cnt = nullptr,
+                                      data_size_t* mapped_bag_cnt_device = nullptr,
+                                      data_size_t row_offset = 0);
+
+/*!
+ * \brief Draw a query-grouped bagging sample on the device (bagging_by_query=true):
+ *        keeps or drops whole queries via Philox4x32-10 keyed by (query_id, iter, seed)
+ *        and scatters rows into [in-bag | out-of-bag] layout with zero O(num_data) PCIe traffic.
+ */
+data_size_t CUDABaggingByQuerySample(data_size_t num_data,
+                                     data_size_t num_queries,
+                                     const data_size_t* d_query_boundaries,
+                                     double bagging_fraction,
+                                     int iter,
+                                     int seed,
+                                     CUDAVector<data_size_t>* scratch,
+                                     CUDAVector<data_size_t>* block_buffer,
+                                     data_size_t* out_indices,
+                                     data_size_t* pinned_bag_cnt = nullptr,
+                                     data_size_t* mapped_bag_cnt_device = nullptr);
+
+/*!
  * \brief Draw a Minimal Variance Sampling (MVS) sample on the device and apply
  *        unbiased 1 / p_i importance reweighting to in-bag gradients and hessians in place.
  *
