@@ -517,6 +517,7 @@ TEST(CUDAPredictor, CostInputsReportTheSplitNodesPerRow) {
 TEST(CUDAPredictor, CpuPredictionIgnoresTrainingOnlyParameters) {
   const std::vector<std::string> training_only = {
       "quant_mode=fixedpoint", "use_quantized_grad=true", "tree_mode=vector_leaf", "device_type=cuda",
+      "quant_mode=fixedpoint tree_mode=vector_leaf",
       "quant_mode=fixedpoint use_quantized_grad=true device_type=cuda cuda_precision=fp32"};
   for (const std::string objective : {"regression", "binary", "multiclass", "lambdarank", "poisson"}) {
     SCOPED_TRACE(objective);
