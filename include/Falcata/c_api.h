@@ -6979,6 +6979,137 @@ FALCATA_C_EXPORT int FLC_BoosterIsComposite(BoosterHandle handle,
                                             int* out_kind);
 
 /*!
+ * \brief Assemble the dense L2 residual-stacker meta-feature matrix natively in C++ using the
+ *        exact ``CompositeBoosting::ComputeL2RowCore`` formula (OpenMP-parallel across rows).
+ *
+ * For each row ``r``, computes ``fs[j] = (sig_scale != 1.0) ? (fam_margins[r, j] * sig_scale) : fam_margins[r, j]``,
+ * ``z_l1`` (either ``dot(fs, weights) + intercept`` when ``weights != NULL`` or ``z_l1_override[r]`` when
+ * ``weights == NULL``), and writes ``5 + n_families + n_top_cols`` features quantized through IEEE-754 ``float``:
+ * ``[z_l1, std(fs), min(fs), max(fs), max(fs) - min(fs), fs[0..n_families-1], raw_pass[0..n_top_cols-1]]``.
+ *
+ * \param fam_margins Row-major ``(n_rows, n_families)`` FP64 L1 family margins (nullable only when ``n_rows == 0``)
+ * \param n_rows Number of rows (``>= 0``)
+ * \param n_families Number of L1 families (``> 0``)
+ * \param weights Optional length-``n_families`` finite FP64 blend weights (mutually exclusive with ``z_l1_override``)
+ * \param intercept Finite FP64 blend intercept (used when ``weights != NULL``)
+ * \param sig_scale Positive finite FP64 sigmoid scale applied to ``fam_margins`` (1.0 when already scaled)
+ * \param z_l1_override Optional length-``n_rows`` FP64 precomputed L1 margins (mutually exclusive with ``weights``)
+ * \param raw_cols Optional row-major dense matrix of raw pass-through features (nullable when ``n_top_cols == 0`` or ``n_rows == 0``)
+ * \param raw_dtype Data type of ``raw_cols`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``; validated when ``n_top_cols > 0``)
+ * \param n_raw_cols_total Column stride of ``raw_cols`` (``>= 0``; must cover ``top_col_indices`` or ``n_top_cols`` when ``n_top_cols > 0``)
+ * \param top_col_indices Optional length-``n_top_cols`` raw column indices in ``[0, n_raw_cols_total)``; when NULL, reads columns ``0..n_top_cols-1``
+ * \param n_top_cols Number of raw pass-through features (``>= 0``)
+ * \param num_threads OpenMP thread count (``<= 0`` uses default thread count)
+ * \param[out] out_l2 Row-major output matrix of shape ``(n_rows, 5 + n_families + n_top_cols)`` of type ``out_dtype``
+ * \param out_dtype Data type of ``out_l2`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param[out] out_z_l1 Optional length-``n_rows`` FP64 output receiving ``z_l1`` per row (may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleBuildL2Matrix(const double* fam_margins,
+                                               int64_t n_rows,
+                                               int n_families,
+                                               const double* weights,
+                                               double intercept,
+                                               double sig_scale,
+                                               const double* z_l1_override,
+                                               const void* raw_cols,
+                                               int raw_dtype,
+                                               int n_raw_cols_total,
+                                               const int32_t* top_col_indices,
+                                               int n_top_cols,
+                                               int num_threads,
+                                               void* out_l2,
+                                               int out_dtype,
+                                               double* out_z_l1);
+
+/*!
+ * \brief Select up to ``max_cols`` top raw feature indices by aggregated gain feature importance
+ *        across all trees (``num_iteration = -1``) of one or more Boosters, sorted deterministically
+ *        by ``(-total_gain, col_idx)``.
+ *
+ * Acquires each booster's shared read lock via ``Booster::FeatureImportance``. Note that all trees
+ * in each booster are included (``best_iteration`` is not applied).
+ *
+ * \param boosters Array of ``num_boosters`` Booster handles (nullable when ``num_boosters == 0``)
+ * \param num_boosters Number of Booster handles (``>= 0``)
+ * \param num_raw_features Number of leading raw features to consider (``>= 0``)
+ * \param exclude_cols Optional array of ``num_exclude_cols`` non-negative feature indices to exclude (e.g., categoricals)
+ * \param num_exclude_cols Number of excluded feature indices (``>= 0``)
+ * \param max_cols Maximum number of top feature indices to return (``>= 0``)
+ * \param[out] out_cols Output array receiving up to ``max_cols`` selected raw feature indices
+ * \param[out] out_num_cols Actual number of selected feature indices written to ``out_cols``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectTopRawColsByGain(const BoosterHandle* boosters,
+                                                        int num_boosters,
+                                                        int num_raw_features,
+                                                        const int32_t* exclude_cols,
+                                                        int num_exclude_cols,
+                                                        int max_cols,
+                                                        int32_t* out_cols,
+                                                        int32_t* out_num_cols);
+
+/*!
+ * \brief Build outer-fold-isolated inner CV fold assignments on rows where
+ *        ``outer_fold_ids[i] != outer_fold``, never inspecting ``y`` or ``group_ids`` on held-out
+ *        outer rows.
+ *
+ * When ``inner_nfold == 0`` (auto) and at least 2 distinct outer folds remain in the training split,
+ * remaps the remaining outer fold IDs to ``0..(K-1)`` to preserve group/time/stratified boundaries.
+ * When ``inner_nfold >= 2`` (explicit), or when fewer than 2 outer folds remain in auto mode,
+ * builds ``inner_nfold`` (or 2 when auto) fresh folds via ``GroupKFold`` (when ``group_ids != NULL``),
+ * stratified CV (when ``is_classification != 0`` and every class has ``>= k`` rows), or deterministic
+ * modulo. Note: passing an explicit ``inner_nfold >= 2`` without ``group_ids`` rebuilds splits from
+ * scratch and does not preserve implicit group/time boundaries encoded only in ``outer_fold_ids``.
+ *
+ * \param outer_fold_ids Length-``n_rows`` array of outer fold IDs (``uint8_t``)
+ * \param n_rows Total number of rows (``>= 0``)
+ * \param outer_fold Held-out outer fold ID in ``[0, 255]``
+ * \param inner_nfold Target inner fold count: ``0`` for auto, or ``[2, 255]``
+ * \param y Optional length-``n_rows`` FP64 labels (only read on rows where ``outer_fold_ids[i] != outer_fold``)
+ * \param group_ids Optional length-``n_rows`` int64 group IDs (only read on rows where ``outer_fold_ids[i] != outer_fold``)
+ * \param is_classification ``1`` for classification (enables stratified fallback), ``0`` for regression
+ * \param seed Deterministic RNG seed for stratified inner folding
+ * \param[out] out_inner_fids Compact output buffer receiving ``n_tr`` inner fold IDs in ascending row order
+ * \param[out] out_inner_nfold Actual number of inner folds produced (``>= 2``), or ``0`` if infeasible
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildNestedInnerFolds(const uint8_t* outer_fold_ids,
+                                               int64_t n_rows,
+                                               int outer_fold,
+                                               int inner_nfold,
+                                               const double* y,
+                                               const int64_t* group_ids,
+                                               int is_classification,
+                                               uint64_t seed,
+                                               uint8_t* out_inner_fids,
+                                               int* out_inner_nfold);
+
+/*!
+ * \brief Build a deterministic inner holdout mask for L2 residual stacker early stopping
+ *        (group-aware when ``group_ids != NULL``, binary-stratified when ``is_classification != 0``,
+ *        or random holdout for regression).
+ *
+ * \param n_train Number of training rows (``>= 0``)
+ * \param y_train Optional length-``n_train`` FP64 labels (required when ``is_classification != 0 && n_train >= 2``)
+ * \param group_ids Optional length-``n_train`` int64 group IDs (never splits a group across train/valid)
+ * \param is_classification ``1`` for binary classification (positive defined as ``y_train[i] > 0.5``), ``0`` for regression
+ * \param valid_frac Target validation fraction strictly in ``(0, 1)``
+ * \param seed Deterministic RNG seed
+ * \param[out] out_is_valid Length-``n_train`` output mask (``1`` = validation, ``0`` = train)
+ * \param[out] out_n_valid Optional output receiving number of validation rows (``0`` if infeasible; may be NULL)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildL2InnerEarlyStopSplit(int64_t n_train,
+                                                    const double* y_train,
+                                                    const int64_t* group_ids,
+                                                    int is_classification,
+                                                    double valid_frac,
+                                                    uint64_t seed,
+                                                    uint8_t* out_is_valid,
+                                                    int64_t* out_n_valid);
+
+/*!
  * \brief Serialize a ``CatCTRPoolHandle`` to a UTF-8 text string.
  *
  * Call first with ``buffer_len == 0`` (and ``out_str == NULL``) to query the required buffer

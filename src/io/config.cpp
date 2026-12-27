@@ -1156,8 +1156,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!monotone_constraints.empty()) {
       Log::Fatal("tree_growth=oblivious does not support monotone_constraints.");
     }
-    if (num_gpu > 1 || num_machines > 1) {
-      Log::Fatal("tree_growth=oblivious currently requires single-machine single-GPU or CPU training.");
+    if (num_machines > 1) {
+      Log::Fatal("tree_growth=oblivious currently requires single-machine training.");
     }
     if (post_prune_gamma > 0.0) {
       Log::Fatal("tree_growth=oblivious does not support post_prune_gamma > 0 (node-wise pruning breaks symmetric tree structure).");
@@ -1463,7 +1463,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     // not run quantized. An explicitly requested feature outranks an inferred
     // execution mode.
     const char* quant_incompatible_request = nullptr;
-    const char* quant_incompatible_multigpu_reason = nullptr;
     if (!forcedsplits_filename.empty()) {
       quant_incompatible_request = "forced splits";
     } else if (!monotone_constraints.empty()) {
@@ -1480,34 +1479,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // multi-target vector-leaf trees DO run quantized (one discretized
       // gradient plane per target); the T=1 plumbing milestone does not
       quant_incompatible_request = "single-target vector-leaf trees";
-    } else if (num_gpu > 1 && tree_learner != std::string("feature")) {
-      // Multi-GPU quantized data-parallel training requires the hybrid level
-      // flow (depth-limited shape or quantized stump num_leaves=2, no per-node
-      // feature sampling, no CEGB, hybrid plan enabled, leaf count <= 131070).
-      // When the user requests deterministic=true without explicitly choosing
-      // quant_mode, keep unsupported multi-GPU configs on non-quantized
-      // histograms instead of auto-promoting to a mode that would Fatal.
-      const bool stump = (num_leaves == 2);
-      const bool depth_limited = stump ||
-          (max_depth > 0 && max_depth < 31 &&
-           (1LL << max_depth) <= static_cast<int64_t>(num_leaves) + 1);
-      const bool cegb_enabled = cegb_tradeoff > 0.0 &&
-          !(cegb_tradeoff >= 1.0 && cegb_penalty_split <= 0.0 &&
-            cegb_penalty_feature_coupled.empty() &&
-            cegb_penalty_feature_lazy.empty());
-      const bool hybrid_enabled = FalcataPlan::FromConfig(*this).hybrid;
-      if (!depth_limited) {
-        quant_incompatible_multigpu_reason =
-            "non-depth-limited tree shape (needs 2^max_depth <= num_leaves + 1 or num_leaves=2)";
-      } else if (feature_fraction_bynode < 1.0) {
-        quant_incompatible_multigpu_reason = "per-node feature sampling (feature_fraction_bynode < 1.0)";
-      } else if (cegb_enabled) {
-        quant_incompatible_multigpu_reason = "cost-effective gradient boosting (CEGB)";
-      } else if (!hybrid_enabled) {
-        quant_incompatible_multigpu_reason = "cuda_plan hybrid:off";
-      } else if (num_leaves > 2 * 65535) {
-        quant_incompatible_multigpu_reason = "num_leaves > 131070";
-      }
     }
     // Saying quant_mode explicitly settles it: the mapping below infers a mode
     // for callers who expressed no preference, and inferring over a stated one
@@ -1520,17 +1491,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     const bool quant_mode_chosen_by_user =
         (qm_it != params.end() && !raw_qm.empty() && raw_qm != std::string("auto"));
-    if (deterministic && quant_incompatible_multigpu_reason != nullptr &&
-        !quant_mode_chosen_by_user &&
-        ResolvedQuantMode() == QuantMode::kNone) {
-      Log::Warning("deterministic=true with device_type=cuda normally switches to "
-                   "quant_mode=fixedpoint; under multi-GPU data-parallel training with %s, "
-                   "fixedpoint quantization requires the hybrid level flow, so training stays "
-                   "non-quantized instead (note: multi-GPU models are not guaranteed run-to-run "
-                   "deterministic). Use a supported depth-limited shape or num_gpu=1 for "
-                   "quant_mode=fixedpoint.",
-                   quant_incompatible_multigpu_reason);
-    } else if (deterministic && quant_incompatible_request != nullptr &&
+    if (deterministic && quant_incompatible_request != nullptr &&
         !quant_mode_chosen_by_user &&
         ResolvedQuantMode() == QuantMode::kNone) {
       // deterministic=true also turns on the deterministic histograms of the non-quantized path (cuda_plan key
@@ -1587,12 +1548,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         quant_mode = std::string("none");
         use_quantized_grad = false;
       }
-    }
-    if (num_gpu > 1 && !cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("cegb_penalty_feature_lazy is not supported with multi-GPU training (num_gpu > 1).");
-    }
-    if (num_gpu > 1 && objective == std::string("mape")) {
-      Log::Fatal("objective=mape is not supported with multi-GPU training (num_gpu > 1).");
     }
   }
   if (num_machines > 1 || is_data_based_parallel) {
@@ -1873,17 +1828,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   if (!std::isfinite(model_shrink_rate) || model_shrink_rate < 0.0) {
     Log::Fatal("model_shrink_rate must be finite and >= 0.0 (got %g).", model_shrink_rate);
   }
-  if (num_gpu > 1) {
-    if (data_sample_strategy == std::string("mvs")) {
-      Log::Fatal("data_sample_strategy=mvs is not supported with multi-GPU training (num_gpu > 1).");
-    }
-    if (langevin) {
-      Log::Fatal("langevin=true is not supported with multi-GPU training (num_gpu > 1).");
-    }
-    if (model_shrink_rate > 0.0) {
-      Log::Fatal("model_shrink_rate > 0 is not supported with multi-GPU training (num_gpu > 1).");
-    }
-  }
   if (model_shrink_rate > 0.0) {
     if (boosting != std::string("gbdt")) {
       Log::Fatal("model_shrink_rate > 0 is only supported with boosting=gbdt (got boosting=%s).",
@@ -1917,9 +1861,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   if (nesterov) {
     if (boosting != std::string("gbdt")) {
       Log::Fatal("nesterov=true is only supported with boosting=gbdt (got boosting=%s).", boosting.c_str());
-    }
-    if (num_gpu > 1) {
-      Log::Fatal("nesterov=true is not supported with multi-GPU training (num_gpu=%d > 1).", num_gpu);
     }
     if (trees_per_gradient > 1) {
       Log::Fatal("nesterov=true is not supported with trees_per_gradient > 1 (got %d).", trees_per_gradient);
@@ -2147,24 +2088,6 @@ void Config::CheckMultiGPUBoostingSupport() const {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is only supported with boosting=gbdt, rf, or dart, "
                  "not boosting=%s; set num_gpu=1.",
                  num_gpu, boosting.c_str());
-    }
-    if (data_sample_strategy == std::string("goss")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with data_sample_strategy=goss; "
-                 "set num_gpu=1.",
-                 num_gpu);
-    }
-    if (rf_breiman_leaves) {
-      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
-    }
-    if (bagging_by_query && tree_learner != std::string("feature")) {
-      Log::Fatal("bagging_by_query=true is not supported with row-partitioned multi-GPU training "
-                 "(num_gpu=%d > 1 with tree_learner=%s); use num_gpu=1 or tree_learner=feature.",
-                 num_gpu, tree_learner.c_str());
-    }
-    if (objective == std::string("multi_quantile")) {
-      Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=multi_quantile "
-                 "(per-leaf quantile renewal requires single-GPU); set num_gpu=1.",
-                 num_gpu);
     }
     if (objective == std::string("distributional")) {
       Log::Fatal("Multi-GPU training (num_gpu=%d > 1) is not supported with objective=distributional "

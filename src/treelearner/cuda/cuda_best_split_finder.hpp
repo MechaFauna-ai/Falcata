@@ -11,6 +11,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/bin.h>
+#include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/dataset.h>
 #include <Falcata/falcata_plan.h>
 
@@ -123,6 +124,12 @@ class CUDABestSplitFinder {
   /*! \brief non-quantized histogram storage is float pairs (FALCATA_FP32_HIST);
    *  decided by the histogram constructor, wired in by the tree learner */
   void SetHistFP32(const bool hist_fp32) { hist_fp32_ = hist_fp32; }
+
+  /*! \brief multi-GPU data-parallel communicator for cross-rank CEGB lazy cost all-reduce */
+  void SetNCCLInfo(ncclComm_t comm, cudaStream_t nccl_stream) {
+    nccl_communicator_ = comm;
+    nccl_stream_ = nccl_stream;
+  }
 
   /*! \brief l2 ridge of this many hessian quanta in the discretized find
    *  kernels (0 = none): bounds gains/outputs by the quantized hessian's
@@ -485,7 +492,13 @@ class CUDABestSplitFinder {
     const uint32_t threshold,
     const data_size_t num_data_in_leaf,
     const int leaf_slot,
-    CUDASplitInfo* out_host);
+    CUDASplitInfo* out_host,
+    const score_t* grad_scale = nullptr,
+    const score_t* hess_scale = nullptr,
+    const uint8_t num_bits_in_histogram_bins = 0);
+
+  /*! \brief feature-parallel: upload a host-broadcasted forced split to this rank's device slot */
+  const CUDASplitInfo* UploadForcedSplit(const int leaf_slot, const CUDASplitInfo& host_info);
 
   // Invalidate the cached per-leaf best-split entries of the given leaves (after a
   // forced split is applied, the parent's cached entry describes the pre-split leaf).
@@ -987,6 +1000,9 @@ class CUDABestSplitFinder {
     const SplitFindTask* device_task,
     const uint32_t threshold,
     const data_size_t num_data_in_leaf,
+    const score_t* grad_scale,
+    const score_t* hess_scale,
+    const uint8_t num_bits_in_histogram_bins,
     CUDASplitInfo* out);
 
   void LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index);
@@ -1437,6 +1453,10 @@ class CUDABestSplitFinder {
   CUDAVector<double> cuda_cegb_lazy_penalty_per_feature_;
   CUDAVector<double> cuda_cegb_lazy_cost_smaller_;
   CUDAVector<double> cuda_cegb_lazy_cost_larger_;
+  ncclComm_t nccl_communicator_ = nullptr;
+  cudaStream_t nccl_stream_ = nullptr;
+  cudaEvent_t cegb_nccl_ready_events_[2] = {nullptr, nullptr};
+  cudaEvent_t cegb_nccl_done_event_ = nullptr;
 };
 
 }  // namespace Falcata

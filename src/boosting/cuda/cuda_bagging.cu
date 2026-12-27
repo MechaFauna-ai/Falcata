@@ -779,6 +779,27 @@ __global__ void MVSReduceG2H2PartialsKernel(const data_size_t num_data,
   }
 }
 
+#ifdef USE_NCCL
+__global__ void MVSCollapseG2H2PartialsKernel(const int num_blocks, double* __restrict__ block_partials) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) {
+    return;
+  }
+  double sum_g2 = 0.0;
+  double sum_h2 = 0.0;
+  double bad = 0.0;
+  for (int b = 0; b < num_blocks; ++b) {
+    sum_g2 += block_partials[b * 3 + 0];
+    sum_h2 += block_partials[b * 3 + 1];
+    if (block_partials[b * 3 + 2] > 0.5) {
+      bad = 1.0;
+    }
+  }
+  block_partials[0] = sum_g2;
+  block_partials[1] = sum_h2;
+  block_partials[2] = bad;
+}
+#endif  // USE_NCCL
+
 // Stage 1b: fixed-order combine of g^2/h^2 partials -> lambda.
 // stats layout: [0]=sum_g2, [1]=sum_h2, [2]=lambda, [3]=mu, [4]=log_min, [5]=log_max, [6]=w_max, [7]=nonfinite
 __global__ void MVSFinalizeLambdaKernel(const int num_blocks,
@@ -870,6 +891,31 @@ __global__ void MVSReduceMinMaxWPartialsKernel(const data_size_t num_data,
   }
 }
 
+#ifdef USE_NCCL
+__global__ void MVSCollapseMinMaxWPartialsKernel(const int num_blocks,
+                                                 const double* __restrict__ stats,
+                                                 double* __restrict__ block_partials) {
+  if (threadIdx.x != 0 || blockIdx.x != 0) {
+    return;
+  }
+  if (stats[7] > 0.5) {
+    block_partials[0] = 1e300;
+    block_partials[1] = 0.0;
+    return;
+  }
+  double w_min = 1e300;
+  double w_max = 0.0;
+  for (int b = 0; b < num_blocks; ++b) {
+    const double bm = block_partials[b * 2 + 0];
+    const double bx = block_partials[b * 2 + 1];
+    if (bm < w_min) w_min = bm;
+    if (bx > w_max) w_max = bx;
+  }
+  block_partials[0] = w_min;
+  block_partials[1] = w_max;
+}
+#endif  // USE_NCCL
+
 __global__ void MVSFinalizeBoundsKernel(const int num_blocks,
                                         const double* __restrict__ block_partials,
                                         double* __restrict__ stats) {
@@ -946,6 +992,32 @@ __global__ void MVSLogHistPartialsKernel(const data_size_t num_data,
     block_sum[base + static_cast<size_t>(b)] = s_sum[b];
   }
 }
+
+#ifdef USE_NCCL
+__global__ void MVSCollapseLogHistPartialsKernel(const int num_hist_blocks,
+                                                 const double* __restrict__ stats,
+                                                 uint32_t* __restrict__ block_cnt,
+                                                 double* __restrict__ block_sum) {
+  if (stats[6] <= 0.0 || stats[7] > 0.5) {
+    for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+      block_cnt[b] = 0u;
+      block_sum[b] = 0.0;
+    }
+    return;
+  }
+  for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+    uint32_t c = 0u;
+    double sw = 0.0;
+    for (int blk = 0; blk < num_hist_blocks; ++blk) {
+      const size_t off = static_cast<size_t>(blk) * static_cast<size_t>(kMvsHistBins + 1) + static_cast<size_t>(b);
+      c += block_cnt[off];
+      sw += block_sum[off];
+    }
+    block_cnt[b] = c;
+    block_sum[b] = sw;
+  }
+}
+#endif  // USE_NCCL
 
 // Stage 2b: fixed-order combine of per-block histograms + 48-step bisection for mu*.
 __global__ void MVSSolveLogThresholdKernel(const data_size_t num_data,
@@ -1031,7 +1103,8 @@ __global__ void MVSBlockCountAndReweightKernel(const data_size_t num_data,
                                                score_t* __restrict__ gradients,
                                                score_t* __restrict__ hessians,
                                                uint32_t* __restrict__ keep_mask,
-                                               data_size_t* __restrict__ block_counts) {
+                                               data_size_t* __restrict__ block_counts,
+                                               const data_size_t row_offset) {
   __shared__ uint32_t s_masks[kBagWarpsPerTile];
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -1047,8 +1120,9 @@ __global__ void MVSBlockCountAndReweightKernel(const data_size_t num_data,
     bool keep = false;
     if (i64 < num_data) {
       const data_size_t i = static_cast<data_size_t>(i64);
-      const uint4 rand = BagPhilox10(make_uint4(static_cast<uint32_t>(i), static_cast<uint32_t>(iter), 0x4D565331u, 0u),
-                                     make_uint2(seed, 0x9E3779B9u));
+      const uint4 rand = BagPhilox10(
+          make_uint4(static_cast<uint32_t>(i + row_offset), static_cast<uint32_t>(iter), 0x4D565331u, 0u),
+          make_uint2(seed, 0x9E3779B9u));
       const double u = static_cast<double>(BagPhiloxUniform(rand.x));
       double p = bagging_fraction;
       if (mu >= 0.0) {
@@ -1103,7 +1177,8 @@ __global__ void LangevinAddNoiseKernel(const data_size_t num_data,
                                        const int iter,
                                        const uint32_t seed,
                                        const label_t* __restrict__ weights,
-                                       score_t* __restrict__ gradients) {
+                                       score_t* __restrict__ gradients,
+                                       const data_size_t row_offset) {
   const int64_t total = static_cast<int64_t>(num_data) * static_cast<int64_t>(num_planes);
   const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
   for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
@@ -1113,7 +1188,7 @@ __global__ void LangevinAddNoiseKernel(const data_size_t num_data,
       continue;
     }
     const uint4 rand = BagPhilox10(
-        make_uint4(static_cast<uint32_t>(row), static_cast<uint32_t>(iter), static_cast<uint32_t>(plane), 0x4C414E47u),
+        make_uint4(static_cast<uint32_t>(row + row_offset), static_cast<uint32_t>(iter), static_cast<uint32_t>(plane), 0x4C414E47u),
         make_uint2(seed, 0x9E3779B9u));
     const double u1 = (static_cast<double>(rand.x >> 8) + 0.5) * 5.9604644775390625e-08;
     const double u2 = static_cast<double>(rand.y >> 8) * 5.9604644775390625e-08;
@@ -1139,10 +1214,17 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
                           CUDAVector<double>* mvs_hist_sum,
                           data_size_t* out_indices,
                           data_size_t* pinned_bag_cnt,
-                          data_size_t* mapped_bag_cnt_device) {
+                          data_size_t* mapped_bag_cnt_device,
+                          const data_size_t global_num_data,
+                          const data_size_t row_offset
+#ifdef USE_NCCL
+                          , ncclComm_t nccl_comm
+#endif
+) {
   if (num_data <= 0) {
     return 0;
   }
+  const data_size_t eff_global_n = (global_num_data > 0) ? global_num_data : num_data;
   const int reduce_blocks = std::min<int>(kMvsReduceBlocks, CUDABlockCount(num_data, 256));
   const int hist_blocks = std::min<int>(kMvsHistBlocks, CUDABlockCount(num_data, 256));
   const size_t stats_need = 8u + static_cast<size_t>(reduce_blocks) * 3u;
@@ -1160,14 +1242,52 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
   double* d_partials = d_stats + 8;
 
   MVSReduceG2H2PartialsKernel<<<reduce_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_partials);
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    MVSCollapseG2H2PartialsKernel<<<1, 1>>>(reduce_blocks, d_partials);
+    NCCLAllReduce<double>(d_partials, d_partials, 3, ncclFloat64, ncclSum, nccl_comm, nullptr);
+    MVSFinalizeLambdaKernel<<<1, 1>>>(1, mvs_reg, d_partials, d_stats);
+  } else {
+    MVSFinalizeLambdaKernel<<<1, 1>>>(reduce_blocks, mvs_reg, d_partials, d_stats);
+  }
+#else
   MVSFinalizeLambdaKernel<<<1, 1>>>(reduce_blocks, mvs_reg, d_partials, d_stats);
+#endif  // USE_NCCL
+
   MVSReduceMinMaxWPartialsKernel<<<reduce_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
                                                          d_partials);
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    MVSCollapseMinMaxWPartialsKernel<<<1, 1>>>(reduce_blocks, d_stats, d_partials);
+    NCCLAllReduce<double>(d_partials, d_partials, 1, ncclFloat64, ncclMin, nccl_comm, nullptr);
+    NCCLAllReduce<double>(d_partials + 1, d_partials + 1, 1, ncclFloat64, ncclMax, nccl_comm, nullptr);
+    MVSFinalizeBoundsKernel<<<1, 1>>>(1, d_partials, d_stats);
+  } else {
+    MVSFinalizeBoundsKernel<<<1, 1>>>(reduce_blocks, d_partials, d_stats);
+  }
+#else
   MVSFinalizeBoundsKernel<<<1, 1>>>(reduce_blocks, d_partials, d_stats);
+#endif  // USE_NCCL
+
   MVSLogHistPartialsKernel<<<hist_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
                                                  mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
-  MVSSolveLogThresholdKernel<<<1, 256>>>(num_data, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    MVSCollapseLogHistPartialsKernel<<<1, 256>>>(hist_blocks, d_stats, mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
+    NCCLAllReduce<uint32_t>(mvs_hist_cnt->RawData(), mvs_hist_cnt->RawData(),
+                            static_cast<size_t>(kMvsHistBins + 1), ncclUint32, ncclSum, nccl_comm, nullptr);
+    NCCLAllReduce<double>(mvs_hist_sum->RawData(), mvs_hist_sum->RawData(),
+                          static_cast<size_t>(kMvsHistBins + 1), ncclFloat64, ncclSum, nccl_comm, nullptr);
+    MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, 1, bagging_fraction, mvs_hist_cnt->RawData(),
+                                           mvs_hist_sum->RawData(), d_stats);
+  } else {
+    MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
+                                           mvs_hist_sum->RawData(), d_stats);
+  }
+#else
+  MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
                                          mvs_hist_sum->RawData(), d_stats);
+#endif  // USE_NCCL
 
   const int fused_blocks = CUDABlockCount(num_data, kBagTile);
   const size_t mask_words = static_cast<size_t>(fused_blocks) * kBagWarpsPerTile;
@@ -1185,7 +1305,7 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
 
   MVSBlockCountAndReweightKernel<<<fused_blocks, kBagThreads>>>(
       num_data, num_planes, bagging_fraction, iter, static_cast<uint32_t>(seed), d_stats,
-      cuda_gradients, cuda_hessians, keep_mask, block_counts);
+      cuda_gradients, cuda_hessians, keep_mask, block_counts, row_offset);
   BaggingBlockBaseKernel<<<1, kBagBaseBlock>>>(fused_blocks, block_counts, mapped_dst);
   BaggingBlockScatterKernel<<<fused_blocks, kBagThreads>>>(num_data, keep_mask, block_counts, out_indices);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
@@ -1209,7 +1329,18 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
     Log::Fatal("Non-finite gradients or hessians encountered during CUDA MVS sampling.");
   }
 
-  if (bag_cnt <= 0) {
+  data_size_t global_bag_cnt = bag_cnt;
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    // Only fall back to keeping all rows if EVERY rank drew zero rows.
+    CUDAVector<data_size_t> d_cnt_tmp(1);
+    CopyFromHostToCUDADevice<data_size_t>(d_cnt_tmp.RawData(), &bag_cnt, 1, __FILE__, __LINE__);
+    NCCLAllReduce<data_size_t>(d_cnt_tmp.RawDataReadOnly(), d_cnt_tmp.RawData(), 1, ncclInt32, ncclSum, nccl_comm, nullptr);
+    CopyFromCUDADeviceToHost<data_size_t>(&global_bag_cnt, d_cnt_tmp.RawDataReadOnly(), 1, __FILE__, __LINE__);
+  }
+#endif  // USE_NCCL
+
+  if (global_bag_cnt <= 0) {
     // Empty draw: zero rows were kept (so zero gradients/hessians were modified in place).
     // Fall back cleanly to keeping all rows with identity index permutation [0..num_data-1].
     const int id_blocks = std::min<int>(1024, CUDABlockCount(num_data, 256));
@@ -1405,6 +1536,7 @@ __device__ __forceinline__ double BagPhiloxUniformDouble(const uint32_t hi, cons
 }
 
 __global__ void GOSSBlockCountAndReweightKernel(const data_size_t num_data,
+                                                const data_size_t global_num_data,
                                                 const int num_planes,
                                                 const uint32_t other_k,
                                                 const int iter,
@@ -1414,7 +1546,8 @@ __global__ void GOSSBlockCountAndReweightKernel(const data_size_t num_data,
                                                 score_t* __restrict__ gradients,
                                                 score_t* __restrict__ hessians,
                                                 uint32_t* __restrict__ keep_mask,
-                                                data_size_t* __restrict__ block_counts) {
+                                                data_size_t* __restrict__ block_counts,
+                                                const data_size_t row_offset) {
   __shared__ uint32_t s_masks[kBagWarpsPerTile];
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -1422,7 +1555,7 @@ __global__ void GOSSBlockCountAndReweightKernel(const data_size_t num_data,
 
   const uint32_t threshold_key = meta[0];
   const uint32_t ge_cnt = meta[2] + meta[3];
-  const uint32_t u_num_data = static_cast<uint32_t>(num_data);
+  const uint32_t u_num_data = static_cast<uint32_t>(global_num_data);
   const uint32_t lt_cnt = (u_num_data > ge_cnt) ? (u_num_data - ge_cnt) : 0u;
   // Unbiased draw over the lt_cnt rows strictly below threshold_key.
   // When no rows tie at the boundary, lt_cnt == num_data - top_k, so
@@ -1451,7 +1584,7 @@ __global__ void GOSSBlockCountAndReweightKernel(const data_size_t num_data,
         keep = true;
       } else if (sample_lt) {
         const uint4 rand = BagPhilox10(
-            make_uint4(static_cast<uint32_t>(i), static_cast<uint32_t>(iter), 0x474F5353u, 0u),
+            make_uint4(static_cast<uint32_t>(i + row_offset), static_cast<uint32_t>(iter), 0x474F5353u, 0u),
             make_uint2(seed, 0x9E3779B9u));
         if (BagPhiloxUniformDouble(rand.x, rand.y) < p_other) {
           keep = true;
@@ -1505,13 +1638,20 @@ data_size_t CUDAGOSSSample(const data_size_t num_data,
                            CUDAVector<data_size_t>* block_buffer,
                            data_size_t* out_indices,
                            data_size_t* pinned_bag_cnt,
-                           data_size_t* mapped_bag_cnt_device) {
+                           data_size_t* mapped_bag_cnt_device,
+                           const data_size_t global_num_data,
+                           const data_size_t row_offset
+#ifdef USE_NCCL
+                           , ncclComm_t nccl_comm
+#endif
+) {
   if (num_data <= 0) {
     return 0;
   }
-  const data_size_t top_k = std::max<data_size_t>(1, static_cast<data_size_t>(num_data * top_rate));
-  const data_size_t other_k = static_cast<data_size_t>(num_data * other_rate);
-  if (top_k >= num_data || other_k >= num_data - top_k) {
+  const data_size_t eff_global_n = (global_num_data > 0) ? global_num_data : num_data;
+  const data_size_t top_k = std::max<data_size_t>(1, static_cast<data_size_t>(eff_global_n * top_rate));
+  const data_size_t other_k = static_cast<data_size_t>(eff_global_n * other_rate);
+  if (top_k >= eff_global_n || other_k >= eff_global_n - top_k) {
     const int id_blocks = std::min<int>(1024, CUDABlockCount(num_data, 256));
     MVSFillIdentityIndicesKernel<<<id_blocks, 256>>>(num_data, out_indices);
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
@@ -1540,10 +1680,25 @@ data_size_t CUDAGOSSSample(const data_size_t num_data,
 
   GOSSComputeKeysAndHist0Kernel<<<hist_blocks, 256>>>(
       num_data, num_planes, cuda_gradients, cuda_hessians, d_keys, d_hist);
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<uint32_t>(d_hist, d_hist, static_cast<size_t>(kGossHist0Bins), ncclUint32, ncclSum, nccl_comm, nullptr);
+  }
+#endif  // USE_NCCL
   GOSSSelectBucketKernel<kGossHist0Bins, 0><<<1, kGossSelectThreads>>>(u_top_k, d_hist, d_meta);
   GOSSHist1Kernel<<<hist_blocks, 256>>>(num_data, d_keys, d_meta, d_hist);
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<uint32_t>(d_hist, d_hist, static_cast<size_t>(kGossHist12Bins), ncclUint32, ncclSum, nccl_comm, nullptr);
+  }
+#endif  // USE_NCCL
   GOSSSelectBucketKernel<kGossHist12Bins, 1><<<1, kGossSelectThreads>>>(u_top_k, d_hist, d_meta);
   GOSSHist2Kernel<<<hist_blocks, 256>>>(num_data, d_keys, d_meta, d_hist);
+#ifdef USE_NCCL
+  if (nccl_comm != nullptr) {
+    NCCLAllReduce<uint32_t>(d_hist, d_hist, static_cast<size_t>(kGossHist12Bins), ncclUint32, ncclSum, nccl_comm, nullptr);
+  }
+#endif  // USE_NCCL
   GOSSSelectBucketKernel<kGossHist12Bins, 2><<<1, kGossSelectThreads>>>(u_top_k, d_hist, d_meta);
 
   const int fused_blocks = CUDABlockCount(num_data, kBagTile);
@@ -1561,8 +1716,8 @@ data_size_t CUDAGOSSSample(const data_size_t num_data,
   data_size_t* mapped_dst = use_mapped_readback ? mapped_bag_cnt_device : nullptr;
 
   GOSSBlockCountAndReweightKernel<<<fused_blocks, kBagThreads>>>(
-      num_data, num_planes, u_other_k, iter, static_cast<uint32_t>(seed),
-      d_keys, d_meta, cuda_gradients, cuda_hessians, keep_mask, block_counts);
+      num_data, eff_global_n, num_planes, u_other_k, iter, static_cast<uint32_t>(seed),
+      d_keys, d_meta, cuda_gradients, cuda_hessians, keep_mask, block_counts, row_offset);
   BaggingBlockBaseKernel<<<1, kBagBaseBlock>>>(fused_blocks, block_counts, mapped_dst);
   BaggingBlockScatterKernel<<<fused_blocks, kBagThreads>>>(num_data, keep_mask, block_counts, out_indices);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
@@ -1589,7 +1744,8 @@ void CUDALangevinAddNoise(const data_size_t num_data,
                           const int iter,
                           const int seed,
                           const label_t* cuda_weights,
-                          score_t* cuda_gradients) {
+                          score_t* cuda_gradients,
+                          const data_size_t row_offset) {
   if (num_data <= 0 || num_planes <= 0 || noise_std <= 0.0) {
     return;
   }
@@ -1598,7 +1754,7 @@ void CUDALangevinAddNoise(const data_size_t num_data,
   const int64_t raw_blocks = (total + kBlock - 1) / kBlock;
   const int num_blocks = static_cast<int>(std::min<int64_t>(raw_blocks, 65535));
   LangevinAddNoiseKernel<<<num_blocks, kBlock>>>(
-      num_data, num_planes, noise_std, iter, static_cast<uint32_t>(seed), cuda_weights, cuda_gradients);
+      num_data, num_planes, noise_std, iter, static_cast<uint32_t>(seed), cuda_weights, cuda_gradients, row_offset);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

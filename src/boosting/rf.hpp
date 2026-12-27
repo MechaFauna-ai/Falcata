@@ -50,9 +50,6 @@ class RF : public GBDT {
     if (config.linear_tree) {
       Log::Fatal("rf_breiman_leaves=true is not supported with linear_tree=true.");
     }
-    if (config.device_type == std::string("cuda") && config.num_gpu > 1) {
-      Log::Fatal("rf_breiman_leaves=true is not supported with multi-GPU (num_gpu > 1).");
-    }
     for (const int8_t mc : config.monotone_constraints) {
       if (mc != 0) {
         Log::Fatal("rf_breiman_leaves=true is not supported with monotone_constraints.");
@@ -913,6 +910,8 @@ class RF : public GBDT {
 
   std::vector<score_t> tmp_grad_;
   std::vector<score_t> tmp_hess_;
+
+ protected:
   bool IsBreimanBinaryRF() const {
     return config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
            (config_->objective == std::string("binary") || config_->objective == std::string("binary_logloss")) &&
@@ -920,26 +919,10 @@ class RF : public GBDT {
            config_->asl_gamma_neg <= 0.0 && config_->binary_pos_margin <= 0.0;
   }
 
-  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
-                                  const data_size_t* bag_indices, data_size_t bag_cnt, bool grown) const {
-    if (tree == nullptr || tree->num_leaves() <= 0) {
-      return;
-    }
+  void EnsureBreimanStats() const {
     const label_t* labels = train_data_->metadata().label();
     const label_t* weights = train_data_->metadata().weights();
     const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
-    const uint8_t* eff_rm = nullptr;
-    const uint8_t* cuda_eff_rm = nullptr;
-    if (data_sample_strategy_ != nullptr) {
-      #ifdef USE_CUDA
-      if (tree->is_cuda_tree()) {
-        cuda_eff_rm = data_sample_strategy_->effective_cuda_row_mult();
-      }
-      #endif  // USE_CUDA
-      if (cuda_eff_rm == nullptr) {
-        eff_rm = data_sample_strategy_->effective_host_row_mult();
-      }
-    }
     // Cache class weights and weighted training positive rate once per (train_data_, base_rm, is_unbalance, scale_pos_weight)
     // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
     if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
@@ -992,6 +975,28 @@ class RF : public GBDT {
       breiman_stats_spw_ = config_->scale_pos_weight;
       breiman_stats_cached_ = true;
     }
+  }
+
+  void ApplyBreimanBinaryRFLeaves(TreeLearner* learner, Tree* tree, int /*cur_tree_id*/,
+                                  const data_size_t* bag_indices, data_size_t bag_cnt, bool grown) const {
+    if (tree == nullptr || tree->num_leaves() <= 0) {
+      return;
+    }
+    const label_t* labels = train_data_->metadata().label();
+    const label_t* weights = train_data_->metadata().weights();
+    const uint8_t* eff_rm = nullptr;
+    const uint8_t* cuda_eff_rm = nullptr;
+    if (data_sample_strategy_ != nullptr) {
+      #ifdef USE_CUDA
+      if (tree->is_cuda_tree()) {
+        cuda_eff_rm = data_sample_strategy_->effective_cuda_row_mult();
+      }
+      #endif  // USE_CUDA
+      if (cuda_eff_rm == nullptr) {
+        eff_rm = data_sample_strategy_->effective_host_row_mult();
+      }
+    }
+    EnsureBreimanStats();
     const double sig = static_cast<double>(config_->sigmoid);
     if (!grown) {
       const double bp = std::min(1.0 - 1e-6, std::max(1e-6, breiman_prior_));

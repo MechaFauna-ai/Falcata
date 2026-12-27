@@ -107,6 +107,10 @@
 %ignore FLC_RankNormalizeCols;
 %ignore FLC_EnsembleEvalOOFLoss;
 %ignore FLC_EnsembleInterleaveByArchetype;
+%ignore FLC_EnsembleBuildL2Matrix;
+%ignore FLC_EnsembleSelectTopRawColsByGain;
+%ignore FLC_BuildNestedInnerFolds;
+%ignore FLC_BuildL2InnerEarlyStopSplit;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;

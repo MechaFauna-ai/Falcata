@@ -23,6 +23,7 @@
 #include "boosting/composite_boosting.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_imbalance.hpp"
+#include "boosting/ensemble_l2_stacker.hpp"
 #include "boosting/ensemble_selector.hpp"
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
@@ -1120,5 +1121,92 @@ int FLC_BoosterIsComposite(BoosterHandle handle, int* out_is_composite, int* out
   const auto* comp = dynamic_cast<const Falcata::CompositeBoosting*>(ref->GetBoosting());
   if (out_is_composite != nullptr) *out_is_composite = (comp != nullptr) ? 1 : 0;
   if (out_kind != nullptr) *out_kind = (comp != nullptr) ? static_cast<int>(comp->kind()) : -1;
+  API_END();
+}
+
+int FLC_EnsembleBuildL2Matrix(const double* fam_margins,
+                              int64_t n_rows,
+                              int n_families,
+                              const double* weights,
+                              double intercept,
+                              double sig_scale,
+                              const double* z_l1_override,
+                              const void* raw_cols,
+                              int raw_dtype,
+                              int n_raw_cols_total,
+                              const int32_t* top_col_indices,
+                              int n_top_cols,
+                              int num_threads,
+                              void* out_l2,
+                              int out_dtype,
+                              double* out_z_l1) {
+  API_BEGIN();
+  Falcata::EnsembleBuildL2Matrix(
+      fam_margins, n_rows, n_families, weights, intercept, sig_scale, z_l1_override,
+      raw_cols, raw_dtype, n_raw_cols_total, top_col_indices, n_top_cols,
+      num_threads, out_l2, out_dtype, out_z_l1);
+  API_END();
+}
+
+int FLC_EnsembleSelectTopRawColsByGain(const BoosterHandle* boosters,
+                                       int num_boosters,
+                                       int num_raw_features,
+                                       const int32_t* exclude_cols,
+                                       int num_exclude_cols,
+                                       int max_cols,
+                                       int32_t* out_cols,
+                                       int32_t* out_num_cols) {
+  API_BEGIN();
+  if (num_boosters < 0) {
+    Log::Fatal("FLC_EnsembleSelectTopRawColsByGain: num_boosters (%d) must be >= 0", num_boosters);
+  }
+  if (num_boosters > 0) {
+    CHECK_NOTNULL(boosters);
+  }
+  std::vector<std::vector<double>> booster_gains;
+  booster_gains.reserve(static_cast<size_t>(num_boosters));
+  for (int i = 0; i < num_boosters; ++i) {
+    if (boosters[i] == nullptr) {
+      Log::Fatal("FLC_EnsembleSelectTopRawColsByGain: boosters[%d] must be non-NULL", i);
+    }
+    const auto* ref = reinterpret_cast<const Falcata::Booster*>(boosters[i]);
+    // Use Booster::FeatureImportance so the booster's shared read lock is acquired safely.
+    booster_gains.push_back(ref->FeatureImportance(/*num_iteration=*/-1, C_API_FEATURE_IMPORTANCE_GAIN));
+  }
+  Falcata::EnsembleSelectTopRawColsByGain(
+      booster_gains, num_raw_features, exclude_cols, num_exclude_cols,
+      max_cols, out_cols, out_num_cols);
+  API_END();
+}
+
+int FLC_BuildNestedInnerFolds(const uint8_t* outer_fold_ids,
+                              int64_t n_rows,
+                              int outer_fold,
+                              int inner_nfold,
+                              const double* y,
+                              const int64_t* group_ids,
+                              int is_classification,
+                              uint64_t seed,
+                              uint8_t* out_inner_fids,
+                              int* out_inner_nfold) {
+  API_BEGIN();
+  Falcata::BuildNestedInnerFolds(
+      outer_fold_ids, n_rows, outer_fold, inner_nfold, y, group_ids,
+      is_classification, seed, out_inner_fids, out_inner_nfold);
+  API_END();
+}
+
+int FLC_BuildL2InnerEarlyStopSplit(int64_t n_train,
+                                   const double* y_train,
+                                   const int64_t* group_ids,
+                                   int is_classification,
+                                   double valid_frac,
+                                   uint64_t seed,
+                                   uint8_t* out_is_valid,
+                                   int64_t* out_n_valid) {
+  API_BEGIN();
+  Falcata::BuildL2InnerEarlyStopSplit(
+      n_train, y_train, group_ids, is_classification, valid_frac, seed,
+      out_is_valid, out_n_valid);
   API_END();
 }

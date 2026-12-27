@@ -227,14 +227,10 @@ def test_mvs_and_sglb_cpu_validation_guards():
                 flc.Dataset(X, y),
                 2,
             )
-    # Multi-GPU rejected for MVS, Langevin, and model_shrink_rate
-    with pytest.raises(flc.basic.FalcataError, match="multi-GPU"):
-        flc.train(
-            {"device_type": "cpu", "num_gpu": 2, "data_sample_strategy": "mvs", "bagging_fraction": 0.5, "verbose": -1},
-            flc.Dataset(X, y),
-            2,
-        )
-    with pytest.raises(flc.basic.FalcataError, match="multi-GPU"):
-        flc.train({"device_type": "cpu", "num_gpu": 2, "langevin": True, "verbose": -1}, flc.Dataset(X, y), 2)
-    with pytest.raises(flc.basic.FalcataError, match="multi-GPU"):
-        flc.train({"device_type": "cpu", "num_gpu": 2, "model_shrink_rate": 0.05, "verbose": -1}, flc.Dataset(X, y), 2)
+    # MVS, Langevin, and model_shrink_rate are all supported with num_gpu > 1
+    m = flc.train(
+        {"device_type": "cpu", "num_gpu": 2, "data_sample_strategy": "mvs", "bagging_fraction": 0.5, "verbose": -1},
+        flc.Dataset(X, y),
+        2,
+    )
+    assert np.all(np.isfinite(m.predict(X)))
