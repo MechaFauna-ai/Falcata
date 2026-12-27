@@ -25,6 +25,8 @@ SMALL = {"num_leaves": 7, "min_data_in_leaf": 20}
 FOREST = {"boosting": "rf", "num_leaves": 255, "min_data_in_leaf": 2, "bagging_freq": 1, "bagging_fraction": 0.6}
 # copies the sampled rows into a Dataset of their own, which can lay its histograms out differently
 BAGGED = {"num_leaves": 31, "bagging_freq": 1, "bagging_fraction": 0.3}
+# keeps two histograms for up to 16 leaves, so it moves them between slots within a tree
+TWO_SLOTS = {"tree_growth": "oblivious", "max_depth": 4, "num_leaves": 16, "histogram_pool_size": 0.001}
 
 
 @pytest.mark.parametrize("quantized", [False, True])
@@ -41,7 +43,7 @@ def test_members_train_as_if_alone(quantized, reverse):
         # left open, each member picks row- or column-wise building by a timing test
         "force_col_wise": True,
     }
-    members = [BIG, SMALL, FOREST, BAGGED, dict(BIG, feature_fraction=0.5)]
+    members = [BIG, SMALL, FOREST, BAGGED, TWO_SLOTS, dict(BIG, feature_fraction=0.5)]
     # without seeds of its own a member gets them from its position
     members = [dict(m, bagging_seed=3, extra_seed=3, feature_fraction_seed=3) for m in members]
     if reverse:

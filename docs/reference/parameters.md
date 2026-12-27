@@ -389,7 +389,7 @@ default = `-1.0`, type = double, aliases: `hist_pool_size`
 - max cache size in MB for historical histogram
 - `< 0` means no limit
 - **Note**: a limit that holds fewer histograms than `num_leaves` can change the model: a histogram that left the cache is built again from the data instead of being subtracted from its parent's, which rounds differently
-- the limit is per model. The members of an ensemble on the CPU share one set of histograms, sized for the largest member, so an ensemble needs no limit to keep its members' histograms small
+- the limit is per model. The members of an ensemble on the CPU share one set of histogram buffers, one per cache slot, each as large as the widest member using that slot needs. A wide member with few leaves beside a narrow member with many can so need more than either alone
 
 #### max_depth
 

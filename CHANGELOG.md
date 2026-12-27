@@ -9,8 +9,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 - Fixed: an ensemble fit on the CPU kept every member's histograms at the same
   time and could need tens of GiB (`DiverseEnsemble` on 12,000 rows: over
-  48 GiB). The members now share one set, sized for the largest. Models are
-  unchanged.
+  48 GiB). The members now share one set of buffers, one per histogram slot,
+  each as large as the widest member using it needs (a wide member with few
+  leaves beside a narrow one with many can need more than either alone). Models
+  are unchanged.
 
 ## [1.5.0] - 2026-12-24
 
