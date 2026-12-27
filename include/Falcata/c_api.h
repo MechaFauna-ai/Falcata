@@ -11233,4 +11233,171 @@ FALCATA_C_EXPORT int FLC_FitManyModelPredict(FitManyModelHandle model_handle,
  */
 FALCATA_C_EXPORT int FLC_FitManyModelFree(FitManyModelHandle handle);
 
+/*!
+ * \brief Fit T independent GBDT / RF / Extra-Trees models with optional per-feature sampling weights (iRF).
+ *
+ * \param binned_handle          Handle from FLC_FitManyBinnedCreate
+ * \param n_models               Number of models ``T`` to train
+ * \param y_model_major          Target array in model-major layout ``[T, n_rows]``
+ * \param task_types             Optional per-model task codes ``[T]`` (0=regression, 1=binary)
+ * \param seeds                  Optional per-model RNG seeds ``[T]``
+ * \param feature_mask_indptr    Optional CSR indptr ``[T + 1]`` of per-model allowed features
+ * \param feature_mask_indices   Optional CSR indices of allowed features
+ * \param exclude_feature        Optional single excluded feature per model ``[T]``
+ * \param n_features_out         Output importance width
+ * \param perm_seeds             Optional per-model virtual permutation seeds ``[T]``
+ * \param row_weights_mode       Row-weight layout: 0=none, 1=shared, 2=per-model
+ * \param row_weights            Optional continuous row weights
+ * \param n_test                 Number of streaming test rows
+ * \param x_test                 Optional row-major float32 test matrix ``[n_test, n_features]``
+ * \param feature_weights        Optional non-negative feature sampling weights ``[n_features_out]``
+ * \param learner_type           Learner: 0=gbdt, 1=rf, 2=extra_trees
+ * \param n_estimators           Maximum trees per model
+ * \param max_depth              Maximum depth per tree
+ * \param min_child_samples      Minimum samples per leaf
+ * \param learning_rate          Shrinkage rate for GBDT
+ * \param reg_lambda             L2 regularization weight
+ * \param min_split_gain         Minimum gain required to split
+ * \param subsample              Row subsample fraction in ``(0, 1]``
+ * \param bootstrap              Non-zero to sample rows with replacement
+ * \param max_features           Features sampled per split
+ * \param early_stopping_window  OOB rolling improvement window
+ * \param device_type            Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param gpu_device_id          CUDA device ordinal
+ * \param num_threads            CPU OpenMP thread count
+ * \param keep_models            Non-zero to retain trained ensembles
+ * \param max_active_slots       Maximum concurrent GPU model slots
+ * \param[out] out_importances_gain     Normalized gain importances ``[T, n_features_out]``
+ * \param[out] out_importances_gain_raw Unnormalized gain importances ``[T, n_features_out]``
+ * \param[out] out_importances_split    Split-count importances ``[T, n_features_out]``
+ * \param[out] out_n_iters              Trees fitted per model ``[T]``
+ * \param[out] out_oob_preds            Optional OOB predictions ``[T, n_rows]``
+ * \param[out] out_train_preds          Optional training predictions ``[T, n_rows]``
+ * \param[out] out_test_preds           Optional test predictions ``[T, n_test]``
+ * \param[out] out_peak_gpu_mb          Optional peak GPU memory allocation in MiB
+ * \param[out] out_model_handle         Optional retained model handle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyRunWeighted(FitManyBinnedHandle binned_handle,
+                                            int32_t n_models,
+                                            const float* y_model_major,
+                                            const int32_t* task_types,
+                                            const uint32_t* seeds,
+                                            const int32_t* feature_mask_indptr,
+                                            const int32_t* feature_mask_indices,
+                                            const int32_t* exclude_feature,
+                                            int32_t n_features_out,
+                                            const uint32_t* perm_seeds,
+                                            int32_t row_weights_mode,
+                                            const float* row_weights,
+                                            int32_t n_test,
+                                            const float* x_test,
+                                            const double* feature_weights,
+                                            int32_t learner_type,
+                                            int32_t n_estimators,
+                                            int32_t max_depth,
+                                            int32_t min_child_samples,
+                                            double learning_rate,
+                                            double reg_lambda,
+                                            double min_split_gain,
+                                            double subsample,
+                                            int32_t bootstrap,
+                                            double max_features,
+                                            int32_t early_stopping_window,
+                                            int32_t device_type,
+                                            int32_t gpu_device_id,
+                                            int32_t num_threads,
+                                            int32_t keep_models,
+                                            int32_t max_active_slots,
+                                            double* out_importances_gain,
+                                            double* out_importances_gain_raw,
+                                            double* out_importances_split,
+                                            int32_t* out_n_iters,
+                                            double* out_oob_preds,
+                                            double* out_train_preds,
+                                            double* out_test_preds,
+                                            double* out_peak_gpu_mb,
+                                            FitManyModelHandle* out_model_handle);
+
+/*!
+ * \brief Export all reachable root-to-leaf decision paths from a retained FitManyModelHandle.
+ *        Pass ``out_path_indptr == NULL`` to query ``*out_n_paths`` and ``*out_total_entries``.
+ *
+ * \param model_handle           Retained model set handle
+ * \param[out] out_n_paths       Total number of exported leaf paths
+ * \param[out] out_total_entries Total number of feature entries across all paths
+ * \param[out] out_path_model_idx  Optional model index per path ``[n_paths]``
+ * \param[out] out_path_tree_idx   Optional tree index per path ``[n_paths]``
+ * \param[out] out_path_leaf_value Optional leaf prediction per path ``[n_paths]``
+ * \param[out] out_path_leaf_weight Optional leaf sample count per path ``[n_paths]``
+ * \param[out] out_path_indptr     Optional CSR indptr ``[n_paths + 1]`` (NULL to query sizes)
+ * \param[out] out_path_features   Optional CSR feature indices ``[total_entries]``
+ * \param[out] out_path_signs      Optional CSR branch signs ``[total_entries]`` (+1 right, -1 left)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FitManyExportPaths(FitManyModelHandle model_handle,
+                                            int32_t* out_n_paths,
+                                            int32_t* out_total_entries,
+                                            int32_t* out_path_model_idx,
+                                            int32_t* out_path_tree_idx,
+                                            double* out_path_leaf_value,
+                                            int32_t* out_path_leaf_weight,
+                                            int32_t* out_path_indptr,
+                                            int32_t* out_path_features,
+                                            int8_t* out_path_signs);
+
+/*!
+ * \brief Run Generalized Random Intersection Trees (gRIT) across B bootstrap replicates of decision paths.
+ *
+ * \param n_models             Number of bootstrap replicates ``B``
+ * \param n_paths              Total number of leaf paths across all replicates
+ * \param path_model_idx       Replicate index per path ``[n_paths]``
+ * \param path_leaf_weight     Leaf sample weight/count per path ``[n_paths]``
+ * \param path_leaf_value      Leaf prediction per path ``[n_paths]``
+ * \param path_indptr          CSR indptr ``[n_paths + 1]``
+ * \param path_features        CSR feature indices
+ * \param path_signs           Optional CSR branch signs (+1 right, -1 left)
+ * \param target_threshold     Minimum ``leaf_value`` for target-class paths (NaN uses all paths)
+ * \param signed_interactions  Non-zero to distinguish signed items ``2*f + (sign>0)``
+ * \param n_rit_trees          Number of RIT trees per bootstrap replicate
+ * \param rit_depth            Depth of each RIT tree
+ * \param n_child              Branching factor of each RIT node
+ * \param min_inter_size       Minimum interaction order to retain
+ * \param max_inter_size       Maximum interaction order to retain
+ * \param max_interactions     Maximum top interactions to return
+ * \param seed                 Deterministic RNG seed
+ * \param num_threads          OpenMP thread count (``<= 0`` for default)
+ * \param[out] out_n_interactions Number of recovered interactions (``<= max_interactions``)
+ * \param[out] out_inter_indptr   Output CSR indptr ``[max_interactions + 1]``
+ * \param[out] out_inter_items    Output CSR item indices ``[max_interactions * max_inter_size]``
+ * \param[out] out_stability      Output bootstrap stability scores ``[max_interactions]``
+ * \param[out] out_prevalence     Output target-class weighted prevalence ``[max_interactions]``
+ * \param[out] out_precision      Output weighted leaf precision ``[max_interactions]``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_GeneralizedRIT(int32_t n_models,
+                                        int32_t n_paths,
+                                        const int32_t* path_model_idx,
+                                        const int32_t* path_leaf_weight,
+                                        const double* path_leaf_value,
+                                        const int32_t* path_indptr,
+                                        const int32_t* path_features,
+                                        const int8_t* path_signs,
+                                        double target_threshold,
+                                        int32_t signed_interactions,
+                                        int32_t n_rit_trees,
+                                        int32_t rit_depth,
+                                        int32_t n_child,
+                                        int32_t min_inter_size,
+                                        int32_t max_inter_size,
+                                        int32_t max_interactions,
+                                        uint32_t seed,
+                                        int32_t num_threads,
+                                        int32_t* out_n_interactions,
+                                        int32_t* out_inter_indptr,
+                                        int32_t* out_inter_items,
+                                        double* out_stability,
+                                        double* out_prevalence,
+                                        double* out_precision);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

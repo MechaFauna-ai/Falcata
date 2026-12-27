@@ -160,6 +160,7 @@ def fit_many(
     perm_seeds: Optional[Sequence[int]] = None,
     row_weights: Optional[Any] = None,
     X_test: Optional[Any] = None,
+    feature_weights: Optional[Any] = None,
     n_estimators: int = 100,
     max_depth: int = 3,
     min_child_samples: int = 2,
@@ -315,6 +316,13 @@ def fit_many(
                 raise ValueError(f"X_test has {x_test_arr.shape[1]} features, expected {n_features}.")
             n_test = int(x_test_arr.shape[0])
 
+        # Optional per-feature sampling weights (length feat_out)
+        fw_arr: Optional[np.ndarray] = None
+        if feature_weights is not None:
+            fw_arr = np.ascontiguousarray(feature_weights, dtype=np.float64).ravel()
+            if fw_arr.shape[0] != feat_out:
+                raise ValueError(f"feature_weights length ({fw_arr.shape[0]}) must match n_features_out ({feat_out}).")
+
         # max_features parsing
         if isinstance(max_features, str):
             if max_features.lower() == "sqrt":
@@ -335,49 +343,99 @@ def fit_many(
         peak_gpu_mb = ctypes.c_double(0.0)
         model_handle = ctypes.c_void_p()
 
-        _safe_call(
-            _LIB.FLC_FitManyRun(
-                binned._handle,
-                ctypes.c_int32(n_models),
-                y_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                task_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if task_arr is not None else None,
-                seed_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if seed_arr is not None else None,
-                mask_indptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if mask_indptr is not None else None,
-                mask_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if mask_indices is not None else None,
-                excl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if excl_arr is not None else None,
-                ctypes.c_int32(feat_out),
-                perm_seed_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if perm_seed_arr is not None else None,
-                ctypes.c_int32(rw_mode),
-                rw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if rw_arr is not None else None,
-                ctypes.c_int32(n_test),
-                x_test_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if x_test_arr is not None else None,
-                ctypes.c_int32(learner_code),
-                ctypes.c_int32(int(n_estimators)),
-                ctypes.c_int32(int(max_depth)),
-                ctypes.c_int32(int(min_child_samples)),
-                ctypes.c_double(float(learning_rate)),
-                ctypes.c_double(float(reg_lambda)),
-                ctypes.c_double(float(min_split_gain)),
-                ctypes.c_double(float(subsample)),
-                ctypes.c_int32(1 if bootstrap else 0),
-                ctypes.c_double(mf_val),
-                ctypes.c_int32(int(early_stopping_window)),
-                ctypes.c_int32(device_code),
-                ctypes.c_int32(int(gpu_device_id)),
-                ctypes.c_int32(int(num_threads)),
-                ctypes.c_int32(1 if keep_models else 0),
-                ctypes.c_int32(int(max_active_slots)),
-                imp_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                imp_gain_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                imp_split.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                n_iters.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                oob_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if oob_tm is not None else None,
-                train_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if train_tm is not None else None,
-                test_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if test_tm is not None else None,
-                ctypes.byref(peak_gpu_mb),
-                ctypes.byref(model_handle) if keep_models else None,
+        if fw_arr is not None:
+            _safe_call(
+                _LIB.FLC_FitManyRunWeighted(
+                    binned._handle,
+                    ctypes.c_int32(n_models),
+                    y_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    task_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if task_arr is not None else None,
+                    seed_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if seed_arr is not None else None,
+                    mask_indptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if mask_indptr is not None else None,
+                    mask_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if mask_indices is not None else None,
+                    excl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if excl_arr is not None else None,
+                    ctypes.c_int32(feat_out),
+                    perm_seed_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+                    if perm_seed_arr is not None
+                    else None,
+                    ctypes.c_int32(rw_mode),
+                    rw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if rw_arr is not None else None,
+                    ctypes.c_int32(n_test),
+                    x_test_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if x_test_arr is not None else None,
+                    fw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int32(learner_code),
+                    ctypes.c_int32(int(n_estimators)),
+                    ctypes.c_int32(int(max_depth)),
+                    ctypes.c_int32(int(min_child_samples)),
+                    ctypes.c_double(float(learning_rate)),
+                    ctypes.c_double(float(reg_lambda)),
+                    ctypes.c_double(float(min_split_gain)),
+                    ctypes.c_double(float(subsample)),
+                    ctypes.c_int32(1 if bootstrap else 0),
+                    ctypes.c_double(mf_val),
+                    ctypes.c_int32(int(early_stopping_window)),
+                    ctypes.c_int32(device_code),
+                    ctypes.c_int32(int(gpu_device_id)),
+                    ctypes.c_int32(int(num_threads)),
+                    ctypes.c_int32(1 if keep_models else 0),
+                    ctypes.c_int32(int(max_active_slots)),
+                    imp_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    imp_gain_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    imp_split.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    n_iters.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    oob_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if oob_tm is not None else None,
+                    train_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if train_tm is not None else None,
+                    test_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if test_tm is not None else None,
+                    ctypes.byref(peak_gpu_mb),
+                    ctypes.byref(model_handle) if keep_models else None,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_FitManyRun(
+                    binned._handle,
+                    ctypes.c_int32(n_models),
+                    y_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    task_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if task_arr is not None else None,
+                    seed_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)) if seed_arr is not None else None,
+                    mask_indptr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if mask_indptr is not None else None,
+                    mask_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if mask_indices is not None else None,
+                    excl_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if excl_arr is not None else None,
+                    ctypes.c_int32(feat_out),
+                    perm_seed_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+                    if perm_seed_arr is not None
+                    else None,
+                    ctypes.c_int32(rw_mode),
+                    rw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if rw_arr is not None else None,
+                    ctypes.c_int32(n_test),
+                    x_test_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if x_test_arr is not None else None,
+                    ctypes.c_int32(learner_code),
+                    ctypes.c_int32(int(n_estimators)),
+                    ctypes.c_int32(int(max_depth)),
+                    ctypes.c_int32(int(min_child_samples)),
+                    ctypes.c_double(float(learning_rate)),
+                    ctypes.c_double(float(reg_lambda)),
+                    ctypes.c_double(float(min_split_gain)),
+                    ctypes.c_double(float(subsample)),
+                    ctypes.c_int32(1 if bootstrap else 0),
+                    ctypes.c_double(mf_val),
+                    ctypes.c_int32(int(early_stopping_window)),
+                    ctypes.c_int32(device_code),
+                    ctypes.c_int32(int(gpu_device_id)),
+                    ctypes.c_int32(int(num_threads)),
+                    ctypes.c_int32(1 if keep_models else 0),
+                    ctypes.c_int32(int(max_active_slots)),
+                    imp_gain.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    imp_gain_raw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    imp_split.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    n_iters.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    oob_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if oob_tm is not None else None,
+                    train_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if train_tm is not None else None,
+                    test_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if test_tm is not None else None,
+                    ctypes.byref(peak_gpu_mb),
+                    ctypes.byref(model_handle) if keep_models else None,
+                )
+            )
 
         res = FitManyResult(
             importances_gain=imp_gain,

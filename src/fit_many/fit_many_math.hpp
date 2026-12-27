@@ -188,6 +188,19 @@ FM_HD int32_t FMSampleNodeFeatureSlot(int32_t cand_k, int32_t n_avail, int32_t m
   return FMFeistelPermute(cand_k, n_avail, bits, model_seed, tag);
 }
 
+// Deterministic Efraimidis-Spirakis weighted without-replacement key: smallest mtry keys
+// form an exact weighted sample proportional to feature_weights[feat_out], bit-identical CPU == CUDA.
+FM_HD double FMWeightedFeatKey(int32_t feat_out, double weight,
+                               uint32_t model_seed, int32_t tree_id, int32_t node_id) {
+  if (!(weight > 0.0)) {
+    return 1e300;
+  }
+  const FMUint4 u4 = FMPhilox4x32_10(static_cast<uint32_t>(feat_out), static_cast<uint32_t>(tree_id),
+                                     static_cast<uint32_t>(node_id), 0x1AF5EED0u, model_seed, 0x9E3779B9u);
+  const double u = (static_cast<double>(u4.x) + 0.5) * (1.0 / 4294967296.0);
+  return -std::log(u) / weight;
+}
+
 // ---------------------------------------------------------------------------
 // Sigmoid and binary logloss helpers
 // ---------------------------------------------------------------------------
