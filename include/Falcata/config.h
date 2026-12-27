@@ -883,7 +883,7 @@ struct Config {
   // desc = enabling this will discretize (quantize) the gradients and hessians into bins of ``num_grad_quant_bins``
   // desc = with quantized training, most arithmetics in the training process will be integer operations
   // desc = gradient quantization can accelerate training, with little accuracy drop in most cases
-  // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
+  // desc = **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
   // desc = *New in version 4.0.0*
   bool use_quantized_grad = false;
 
@@ -892,7 +892,7 @@ struct Config {
   // desc = ``none``: non-quantized gradients/hessians; on CUDA, histograms built by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): float atomics (the summation order, and so the last bits of the model, can change from run to run) or deterministic fixed-point accumulation with fp64 storage; ``deterministic=true`` or the ``cuda_plan`` key ``nonquant_deterministic:on`` guarantee the deterministic constructs (fixed-point, or ordered fp64 kernels; see `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__ for precision bounds and fallbacks)
   // desc = ``stochastic``: Falcata-native quantized training (same as ``use_quantized_grad=true``): stochastic rounding into ``quant_bins`` bins; aggressive speed end of the trade-off
   // desc = ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
-  // desc = **Note**: ``stochastic`` and ``fixedpoint`` are supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
+  // desc = **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types
   std::string quant_mode = "auto";
 
   // alias = quant_bins
@@ -901,7 +901,7 @@ struct Config {
   // desc = number of bins to quantization gradients and hessians
   // desc = with more bins, the quantized training will be closer to full precision training
   // desc = ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
-  // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types
+  // desc = **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
   // desc = *New in version 4.0.0*
   int num_grad_quant_bins = 0;
 

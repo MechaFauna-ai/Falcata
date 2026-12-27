@@ -1829,7 +1829,18 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   }
 #elif defined(USE_METAL)
   if (!custom_objective && MetalMulticlassConcurrentUsable()) {
-    return TrainOneIterMetalMulticlassConcurrent(gradients, hessians, &init_scores);
+    const bool was_first_iter = models_.empty();
+    const bool done = TrainOneIterMetalMulticlassConcurrent(gradients, hessians, &init_scores);
+    if (done) {
+      if (was_first_iter) {
+        shrink_factors_.push_back(applied_shrink_factor);
+      } else if (applied_shrink_factor != 1.0 && !models_.empty()) {
+        ScaleExistingModel(1.0 / applied_shrink_factor);
+      }
+    } else {
+      shrink_factors_.push_back(applied_shrink_factor);
+    }
+    return done;
   }
   if (metal_multiclass_trainer_ != nullptr) {
     metal_multiclass_trainer_.reset();
@@ -2626,6 +2637,9 @@ bool GBDT::TryTrainManyItersDecoupled(int, bool, int*, bool*) {
 
 #ifdef USE_METAL
 bool GBDT::MetalMulticlassConcurrentUsable() const {
+  if (!feature_view_datasets_.empty()) {
+    return false;
+  }
   if (boosting_on_gpu_ || config_ == nullptr || config_->device_type != std::string("metal") ||
       config_->boosting != std::string("gbdt")) {
     return false;
@@ -2638,12 +2652,17 @@ bool GBDT::MetalMulticlassConcurrentUsable() const {
     return false;
   }
   if (linear_tree_ || config_->linear_tree || !config_->forcedsplits_filename.empty() ||
-      !forced_splits_json_.is_null()) {
+      !forced_splits_json_.is_null() || config_->era_split_mode != std::string("none") ||
+      config_->nesterov || config_->split_axis != std::string("axis_aligned") ||
+      config_->tree_growth != std::string("leaf_wise") ||
+      config_->trees_per_gradient > 1 || gradient_batch_left_ > 1 ||
+      config_->post_prune_gamma > 0.0 || config_->pgbm_leaf_variance ||
+      !next_iter_shared_feature_samples_.empty()) {
     return false;
   }
   if (data_sample_strategy_ == nullptr || data_sample_strategy_->is_use_subset() ||
       data_sample_strategy_->bag_data_cnt() != num_data_ || config_->bagging_by_query ||
-      config_->bagging_freq != 0) {
+      config_->bagging_freq != 0 || data_sample_strategy_->IsHessianChange()) {
     return false;
   }
   if (!config_->interaction_constraints_vector.empty() || !config_->monotone_constraints.empty()) {
@@ -2711,7 +2730,7 @@ bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const
       }
     }
     CheckLeafOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
-    models_.push_back(std::move(new_tree));
+    PushModelTree(std::move(new_tree));
   }
   InvalidateFlatForest();
 
@@ -2722,12 +2741,16 @@ bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const
         models_.pop_back();
       }
     } else {
+      iter_birth_views_.push_back(train_data_);
       ++iter_;
+      objective_function_->OnCommitIter();
     }
     return true;
   }
 
+  iter_birth_views_.push_back(train_data_);
   ++iter_;
+  objective_function_->OnCommitIter();
   return false;
 }
 #endif  // USE_METAL

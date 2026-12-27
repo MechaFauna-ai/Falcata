@@ -387,11 +387,12 @@ notably, use Ninja (not the VS generator), and if `nvcc` rejects your MSVC as an
 
 ### Apple Silicon (Metal)
 
-On macOS, CMake enables the native Metal backend by default (`USE_METAL=ON`,
-`OFF` elsewhere). Embedded Metal Shading Language (MSL) kernels are compiled at
-runtime via `MTLDevice newLibraryWithSource:` and cached per process — only
-macOS Command Line Tools are required, with zero Xcode IDE or offline `xcrun
-metal` toolchain needed.
+On Apple Silicon macOS (`arm64` with AppleClang), CMake enables the native Metal
+backend by default (`USE_METAL=ON`, `OFF` on Intel macOS and other platforms).
+Embedded Metal Shading Language (MSL) kernels are compiled at runtime via
+`MTLDevice newLibraryWithSource:` and cached per process — only macOS Command
+Line Tools are required, with zero Xcode IDE or offline `xcrun metal` toolchain
+needed.
 
 ```bash
 # Build and install the Python package with Metal enabled (or --nometal for CPU-only)
@@ -409,33 +410,33 @@ sh ./build-python.sh install --precompile
 
 Select Metal with `device_type="metal"` for training (supporting `quant_mode`
 `"none"`, `"fixedpoint"`, and `"stochastic"`, numerical and categorical
-features, regression, binary, multiclass, and `boosting="rf"`) and
-`device="metal"` for dense prediction (or `device=None` to auto-dispatch
-Metal-trained models; pass `deterministic=True` for tree-order summation
-matching `device="cpu"`):
+features, regression, binary, multiclass, `boosting="rf"`, forced splits,
+`quant_train_renew_leaf`, and `post_prune_gamma`; `tree_learner=serial` only,
+and `linear_tree=true` falls back to CPU) and `device="metal"` for dense
+prediction (or `device=None` to auto-dispatch Metal-trained models; pass
+`deterministic=True` for exact IEEE-754 double tree-order summation that is
+bit-identical to `device="cpu"`):
 
 ```python
 import falcata as flc
 
 ds = flc.Dataset(X_train, label=y_train, params={"device_type": "metal"})
 model = flc.train(
-    {"objective": "regression", "device_type": "metal", "num_leaves": 255, "quant_mode": "fixedpoint"},
+    {
+        "objective": "regression",
+        "device_type": "metal",
+        "max_depth": 8,
+        "num_leaves": 255,
+        "quant_mode": "fixedpoint",
+    },
     ds,
     num_boost_round=100,
 )
 preds = model.predict(X_test, device="metal")
 ```
 
-On an Apple M4 (10-core CPU / 10-core GPU, 16 GB unified memory;
-`benchmarks/apple_silicon_bench.py`), Metal delivers **3.0x–7.9x** training
-speedups over 10-thread CPU (`bin_deep` 200K×50 depth-10: **7.89x**
-`fixedpoint`; `multiclass_7` 200K×54 7-class: **7.45x** `stochastic`, **7.20x**
-`fixedpoint`; `wide_ff10` 200K×500: **6.66x** `stochastic`, **6.50x**
-`fixedpoint`; `wide_ff01` 200K×500 `ff=0.1`: **6.11x** `fixedpoint`; `cat_bin`
-200K×20 with 5 categoricals: **5.18x** `fixedpoint`; `large_higgs` 1M×28:
-**3.42x** `stochastic`) and **24.4x** dense inference speedup (**78.6 Mrows/s**
-on 1M×28 with 200 depth-8 trees; **31.4 Mrows/s** on 200K×50 with 500 depth-8
-trees).
+See `benchmarks/apple_silicon_bench.py` for Apple Silicon training and
+inference benchmarks comparing Metal against multi-threaded CPU.
 
 Falcata installs under its own name only, so it coexists with stock LightGBM in
 one environment; `import lightgbm` keeps resolving to LightGBM.

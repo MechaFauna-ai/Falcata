@@ -29,6 +29,8 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <queue>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -575,7 +577,14 @@ size_t MetalTreeLearner::EstimateMulticlassSlotBytes() const {
   const size_t row_b = 2ULL * n * sizeof(data_size_t) +
                        static_cast<size_t>(n_pad_) * (4ULL * sizeof(int32_t) + 2ULL * sizeof(uint32_t));
   const size_t split_b = ml * std::max<uint32_t>(1u, gpu_num_features_) * sizeof(metal::MetalSplitOut);
-  return hist_b + partial_b + row_b + split_b;
+  size_t compact_b = 0ULL;
+  if (config_->feature_fraction < 1.0 - 1e-9 && gpu_num_features_ > 0u) {
+    const uint32_t approx_act = std::max<uint32_t>(
+        1u, static_cast<uint32_t>(std::ceil(config_->feature_fraction * gpu_num_features_)));
+    const uint32_t compact_fg = (approx_act + 7u) / 8u;
+    compact_b = static_cast<size_t>(compact_fg) * static_cast<size_t>(n_pad_) * 8ULL;
+  }
+  return hist_b + partial_b + row_b + split_b + compact_b;
 }
 
 void MetalTreeLearner::SyncSharedErrorFeedbackFrom(const MetalTreeLearner* src) {
@@ -598,7 +607,7 @@ void MetalTreeLearner::ResetErrorFeedbackBuffer() {
     SyncSharedErrorFeedbackFrom(shared_dataset_src_);
     return;
   }
-  const bool need_ef = (ef_quant_mode_ == "fixedpoint") && (ef_qbins_ <= 128) && use_i32_hist_ && (num_data_ > 0);
+  const bool need_ef = (ef_quant_mode_ == "fixedpoint") && (num_data_ > 0);
   if (need_ef) {
     const size_t sz = static_cast<size_t>(ef_num_slots_) * static_cast<size_t>(num_data_) * 2ULL;
     ef_residuals_.assign(sz, 0);
@@ -967,12 +976,15 @@ void MetalTreeLearner::EnsureRootIndicesMaterialized() const {
 }
 
 void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const score_t* hessians,
-                                            bool gh_by_pos) {
+                                            bool allow_device_tree, bool* out_use_device_tree) {
   auto t0 = prof_.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const data_size_t n_used = leaf_count_[0];
   if (n_used <= 0) {
     leaf_states_[0].sum_grad = 0.0;
     leaf_states_[0].sum_hess = 0.0;
+    if (out_use_device_tree != nullptr) {
+      *out_use_device_tree = false;
+    }
     return;
   }
   const bool has_bag = (used_data_indices_ != nullptr);
@@ -982,13 +994,15 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
   std::vector<double> t_sh(nthreads, 0.0);
   std::vector<double> t_mg(nthreads, 0.0);
   std::vector<double> t_mh(nthreads, 0.0);
+  std::vector<double> t_ag(nthreads, 0.0);
+  std::vector<double> t_ah(nthreads, 0.0);
 
   #pragma omp parallel num_threads(nthreads)
   {
     const int tid = omp_get_thread_num();
     const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * n_used) / nthreads);
     const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * n_used) / nthreads);
-    double sg = 0.0, sh = 0.0, mg = 0.0, mh = 0.0;
+    double sg = 0.0, sh = 0.0, mg = 0.0, mh = 0.0, sag = 0.0, sah = 0.0;
     if (!has_bag) {
       data_size_t i = s;
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -998,20 +1012,32 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       float64x2_t vsum_g1 = vdupq_n_f64(0.0);
       float64x2_t vsum_h0 = vdupq_n_f64(0.0);
       float64x2_t vsum_h1 = vdupq_n_f64(0.0);
+      float64x2_t vabs_g0 = vdupq_n_f64(0.0);
+      float64x2_t vabs_g1 = vdupq_n_f64(0.0);
+      float64x2_t vabs_h0 = vdupq_n_f64(0.0);
+      float64x2_t vabs_h1 = vdupq_n_f64(0.0);
       for (; i + 4 <= e; i += 4) {
         float32x4_t vg = vld1q_f32(gradients + i);
         float32x4_t vh = vld1q_f32(hessians + i);
-        vmax_g = vmaxq_f32(vmax_g, vabsq_f32(vg));
-        vmax_h = vmaxq_f32(vmax_h, vabsq_f32(vh));
+        float32x4_t avg = vabsq_f32(vg);
+        float32x4_t avh = vabsq_f32(vh);
+        vmax_g = vmaxq_f32(vmax_g, avg);
+        vmax_h = vmaxq_f32(vmax_h, avh);
         vsum_g0 = vaddq_f64(vsum_g0, vcvt_f64_f32(vget_low_f32(vg)));
         vsum_g1 = vaddq_f64(vsum_g1, vcvt_high_f64_f32(vg));
         vsum_h0 = vaddq_f64(vsum_h0, vcvt_f64_f32(vget_low_f32(vh)));
         vsum_h1 = vaddq_f64(vsum_h1, vcvt_high_f64_f32(vh));
+        vabs_g0 = vaddq_f64(vabs_g0, vcvt_f64_f32(vget_low_f32(avg)));
+        vabs_g1 = vaddq_f64(vabs_g1, vcvt_high_f64_f32(avg));
+        vabs_h0 = vaddq_f64(vabs_h0, vcvt_f64_f32(vget_low_f32(avh)));
+        vabs_h1 = vaddq_f64(vabs_h1, vcvt_high_f64_f32(avh));
       }
       mg = static_cast<double>(vmaxvq_f32(vmax_g));
       mh = static_cast<double>(vmaxvq_f32(vmax_h));
       sg = vaddvq_f64(vaddq_f64(vsum_g0, vsum_g1));
       sh = vaddvq_f64(vaddq_f64(vsum_h0, vsum_h1));
+      sag = vaddvq_f64(vaddq_f64(vabs_g0, vabs_g1));
+      sah = vaddvq_f64(vaddq_f64(vabs_h0, vabs_h1));
 #endif
       for (; i < e; ++i) {
         double g = static_cast<double>(gradients[i]);
@@ -1020,6 +1046,8 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
         sh += h;
         double ag = std::fabs(g);
         double ah = std::fabs(h);
+        sag += ag;
+        sah += ah;
         if (ag > mg) mg = ag;
         if (ah > mh) mh = ah;
       }
@@ -1032,6 +1060,8 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
         sh += h;
         double ag = std::fabs(g);
         double ah = std::fabs(h);
+        sag += ag;
+        sah += ah;
         if (ag > mg) mg = ag;
         if (ah > mh) mh = ah;
       }
@@ -1040,12 +1070,17 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     t_sh[tid] = sh;
     t_mg[tid] = mg;
     t_mh[tid] = mh;
+    t_ag[tid] = sag;
+    t_ah[tid] = sah;
   }
 
   double sum_g = 0.0, sum_h = 0.0, max_abs_g = 0.0, max_abs_h = 0.0;
+  double sum_abs_g = 0.0, sum_abs_h = 0.0;
   for (int t = 0; t < nthreads; ++t) {
     sum_g += t_sg[t];
     sum_h += t_sh[t];
+    sum_abs_g += t_ag[t];
+    sum_abs_h += t_ah[t];
     if (t_mg[t] > max_abs_g) max_abs_g = t_mg[t];
     if (t_mh[t] > max_abs_h) max_abs_h = t_mh[t];
   }
@@ -1055,12 +1090,49 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
   const bool is_stoch = (config_->quant_mode == "stochastic");
   const bool is_fixed = (config_->quant_mode == "fixedpoint");
   qbins_ = std::max(2, config_->num_grad_quant_bins);
+
+  // Dynamically determine whether int32 histograms are overflow-free and accurate enough
+  // for this tree. Quantized modes guard against n_used * (qbins + 2) >= INT32_MAX;
+  // quant_mode="none" guards against outlier-heavy gradients where int32 scaling loses
+  // resolution on typical rows (switching to 30-bit per-row int64 histograms).
+  constexpr uint64_t kMaxI32Sum = (1ULL << 31) - 4194304ULL;
+  bool want_i32 = (n_used <= kMaxI32HistRows);
+  if (want_i32 && (is_stoch || is_fixed)) {
+    const uint64_t worst_q = static_cast<uint64_t>(qbins_) + 2ULL;
+    if (static_cast<uint64_t>(n_used) * worst_q >= kMaxI32Sum) {
+      want_i32 = false;
+    }
+  } else if (want_i32) {
+    const double per_row_cap = std::min(
+        65536.0, std::floor(static_cast<double>(kMaxI32Sum) / std::max<double>(1.0, static_cast<double>(n_used))));
+    const double mean_abs_g = sum_abs_g / std::max<double>(1.0, static_cast<double>(n_used));
+    if (max_abs_g > 0.0 && mean_abs_g > 0.0 &&
+        per_row_cap * (mean_abs_g / max_abs_g) < 256.0) {
+      want_i32 = false;
+    }
+    if (want_i32 && !is_constant_hessian_) {
+      const double mean_abs_h = sum_abs_h / std::max<double>(1.0, static_cast<double>(n_used));
+      if (max_abs_h > 0.0 && mean_abs_h > 0.0 &&
+          per_row_cap * (mean_abs_h / max_abs_h) < 256.0) {
+        want_i32 = false;
+      }
+    }
+  }
+  if (want_i32 != use_i32_hist_) {
+    use_i32_hist_ = want_i32;
+    AllocateHistBuffers(config_->num_leaves);
+  }
+  const bool gh_by_pos = allow_device_tree && use_i32_hist_;
+  if (out_use_device_tree != nullptr) {
+    *out_use_device_tree = gh_by_pos;
+  }
+
   use_packed16_ = ((is_stoch || is_fixed) && qbins_ <= 128 && use_i32_hist_);
 
   int32_t* dst_gh = metal_->gh_a_ptr;
   uint32_t* dst_pk = metal_->packed_a_ptr;
 
-  if (use_packed16_) {
+  if (is_stoch || is_fixed) {
     const double g_step = (max_abs_g > 0.0) ? (max_abs_g / (static_cast<double>(qbins_) * 0.5)) : 1.0;
     const double h_step = is_constant_hessian_
                               ? (max_abs_h > 0.0 ? max_abs_h : 1.0)
@@ -1069,23 +1141,11 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     inv_scale_g_ = g_step;
     scale_h_ = 1.0 / h_step;
     inv_scale_h_ = h_step;
-    {
-      // With sigma-delta error feedback (|ge| < 1.0) + subtractive dither (|phase| <= 0.5),
-      // quantized magnitudes can exceed max_abs * scale by up to 2 quanta.
-      const double margin = is_stoch ? 1.0 : (is_fixed ? 2.0 : 0.0);
-      const uint32_t max_qg = static_cast<uint32_t>(std::ceil(max_abs_g * scale_g_ + margin));
-      const uint32_t max_qh = is_constant_hessian_
-                                  ? 1u
-                                  : static_cast<uint32_t>(std::ceil(max_abs_h * scale_h_ + margin));
-      const uint32_t safe_g = 32000u / std::max<uint32_t>(1u, max_qg);
-      const uint32_t safe_h = 65000u / std::max<uint32_t>(1u, max_qh);
-      const uint32_t safe_rows = std::min(safe_g, safe_h);
-      packed_flush_iters_ = std::min<uint32_t>(64u, std::max<uint32_t>(1u, safe_rows / 256u));
-    }
 
     if (is_stoch) {
       const uint64_t tree_seed = static_cast<uint64_t>(config_->seed) +
                                  tree_counter_ * 0x9E3779B97F4A7C15ULL;
+      const bool pack16 = use_packed16_;
       #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
       for (data_size_t i = 0; i < n_used; ++i) {
         data_size_t row = has_bag ? used_data_indices_[i] : i;
@@ -1100,14 +1160,16 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
           double u_h = SplitMixUnit((tree_seed + 1ULL) ^ (static_cast<uint64_t>(row) * 0xA5A3564E27F8862DULL));
           qh = std::max(0, static_cast<int>(h * scale_h_ + u_h));
         }
-        dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
+        if (pack16) {
+          dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
+        } else {
+          dst_gh[2 * dst_i] = qg;
+          dst_gh[2 * dst_i + 1] = qh;
+        }
       }
     } else {
       // Fixed-point quantization with sigma-delta error feedback and fixed per-row
-      // subtractive dither (matching CUDA quant_mode="fixedpoint"). Plain round-to-nearest
-      // deterministically truncates sub-quantum gradients/hessians to zero (e.g. lower-weight
-      // rows under sample weights), causing severe cumulative bias. Out-of-bag rows are skipped
-      // naturally since only in-bag indices [0..n_used) are visited.
+      // subtractive dither (matching CUDA quant_mode="fixedpoint") for ALL qbins and row counts.
       const int ef_slot_idx =
           (ef_class_override_ >= 0 && ef_class_override_ < ef_num_slots_)
               ? ef_class_override_
@@ -1122,6 +1184,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
       const uint64_t phase_seed =
           static_cast<uint64_t>(config_->seed) * 0x9E3779B97F4A7C15ULL ^ 0x243F6A8885A308D3ULL;
       const float sg_f = static_cast<float>(scale_g_);
+      const bool pack16 = use_packed16_;
       if (is_constant_hessian_) {
         #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
         for (data_size_t i = 0; i < n_used; ++i) {
@@ -1143,7 +1206,12 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
             rg = (rg > 127) ? 127 : ((rg < -127) ? -127 : rg);
             ef_slot[2 * row + 1] = static_cast<int8_t>(rg);
           }
-          dst_pk[dst_i] = static_cast<uint32_t>(qg) + (1u << 16);
+          if (pack16) {
+            dst_pk[dst_i] = static_cast<uint32_t>(qg) + (1u << 16);
+          } else {
+            dst_gh[2 * dst_i] = qg;
+            dst_gh[2 * dst_i + 1] = 1;
+          }
         }
       } else {
         const float sh_f = static_cast<float>(scale_h_);
@@ -1178,44 +1246,20 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
             ef_slot[2 * row] = static_cast<int8_t>(rh);
             ef_slot[2 * row + 1] = static_cast<int8_t>(rg);
           }
-          dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
+          if (pack16) {
+            dst_pk[dst_i] = static_cast<uint32_t>(qg) + (static_cast<uint32_t>(qh) << 16);
+          } else {
+            dst_gh[2 * dst_i] = qg;
+            dst_gh[2 * dst_i + 1] = qh;
+          }
         }
       }
-    }
-  } else if (is_stoch) {
-    // Stochastic with qbins > 128 or > 2M rows: store int2 gh_a
-    const double g_step = (max_abs_g > 0.0) ? (max_abs_g / (static_cast<double>(qbins_) * 0.5)) : 1.0;
-    const double h_step = is_constant_hessian_
-                              ? (max_abs_h > 0.0 ? max_abs_h : 1.0)
-                              : ((max_abs_h > 0.0) ? (max_abs_h / static_cast<double>(qbins_)) : 1.0);
-    scale_g_ = 1.0 / g_step;
-    inv_scale_g_ = g_step;
-    scale_h_ = 1.0 / h_step;
-    inv_scale_h_ = h_step;
-    const uint64_t tree_seed = static_cast<uint64_t>(config_->seed) +
-                               tree_counter_ * 0x9E3779B97F4A7C15ULL;
-    #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
-    for (data_size_t i = 0; i < n_used; ++i) {
-      data_size_t row = has_bag ? used_data_indices_[i] : i;
-      data_size_t dst_i = (has_bag && gh_by_pos) ? i : row;
-      double g = static_cast<double>(gradients[row]);
-      double u_g = SplitMixUnit(tree_seed ^ (static_cast<uint64_t>(row) * 0xD6E8FEB86659FD93ULL));
-      int qg = (g >= 0.0) ? static_cast<int>(g * scale_g_ + u_g)
-                          : -static_cast<int>((-g) * scale_g_ + u_g);
-      int qh = 1;
-      if (!is_constant_hessian_) {
-        double h = static_cast<double>(hessians[row]);
-        double u_h = SplitMixUnit((tree_seed + 1ULL) ^ (static_cast<uint64_t>(row) * 0xA5A3564E27F8862DULL));
-        qh = std::max(0, static_cast<int>(h * scale_h_ + u_h));
-      }
-      dst_gh[2 * dst_i] = qg;
-      dst_gh[2 * dst_i + 1] = qh;
     }
   } else {
     if (use_i32_hist_) {
       // Adaptive scale guaranteeing |sum| < 2^31 - 4M across all n_used rows -> ZERO int32 overflow!
-      constexpr double kMaxSumCap = static_cast<double>((1ULL << 31) - 4194304ULL);
-      const double per_row_cap = std::min(65536.0, std::floor(kMaxSumCap / std::max<double>(1.0, static_cast<double>(n_used))));
+      const double per_row_cap = std::min(
+          65536.0, std::floor(static_cast<double>(kMaxI32Sum) / std::max<double>(1.0, static_cast<double>(n_used))));
       scale_g_ = (max_abs_g > 0.0) ? (per_row_cap / max_abs_g) : 1.0;
       inv_scale_g_ = 1.0 / scale_g_;
 
@@ -1292,8 +1336,9 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
         }
       }
     } else {
-      // > 2M rows: 18-bit per row + int64 histograms
-      scale_g_ = (max_abs_g > 0.0) ? (std::ldexp(1.0, 18) / max_abs_g) : 1.0;
+      // High-precision int64 histograms (>2M rows or outlier-heavy gradients):
+      // 30-bit per-row signed integers (~1.07e9 levels) accumulated via exact 64-bit TG atomics!
+      scale_g_ = (max_abs_g > 0.0) ? (std::ldexp(1.0, 30) / max_abs_g) : 1.0;
       inv_scale_g_ = 1.0 / scale_g_;
       if (is_constant_hessian_) {
         double h0 = static_cast<double>(hessians[has_bag ? used_data_indices_[0] : 0]);
@@ -1307,7 +1352,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
           dst_gh[2 * dst_i + 1] = 1;
         }
       } else {
-        scale_h_ = (max_abs_h > 0.0) ? (std::ldexp(1.0, 18) / max_abs_h) : 1.0;
+        scale_h_ = (max_abs_h > 0.0) ? (std::ldexp(1.0, 30) / max_abs_h) : 1.0;
         inv_scale_h_ = 1.0 / scale_h_;
         #pragma omp parallel for num_threads(nthreads) schedule(static, 1024) if (n_used >= 2048)
         for (data_size_t i = 0; i < n_used; ++i) {
@@ -1351,7 +1396,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
   const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats.size());
   const uint32_t num_active_cat = static_cast<uint32_t>(cat_act_indices.size());
   const size_t elem_size = use_i32_hist_ ? sizeof(int32_t) : sizeof(int64_t);
-  const uint32_t flush_iters = packed_flush_iters_;
+  const uint32_t flush_iters = 0u;
   const uint32_t const_hess_u = is_constant_hessian_ ? 1u : 0u;
   const bool is_contig_active = compact_active_ || (num_active == gpu_num_features_);
   id<MTLBuffer> tiled_bins_use = compact_active_ ? metal_->compact_tiled_bins : metal_->tiled_bins;
@@ -1706,6 +1751,10 @@ void MetalTreeLearner::RunGpuHistAndSplit(
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) {
+      Log::Fatal("Metal hybrid command buffer failed: %s",
+                 cb.error ? [[cb.error localizedDescription] UTF8String] : "unknown");
+    }
     if (prof_.enabled) {
       prof_.cb_count++;
     }
@@ -1724,7 +1773,7 @@ void* MetalTreeLearner::EncodeCompleteDeviceTreeCB(
   const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats.size());
   const uint32_t num_active_cat = static_cast<uint32_t>(cat_act_indices.size());
   const uint32_t fgroups = (num_active + 7u) / 8u;
-  const uint32_t flush_iters = packed_flush_iters_;
+  const uint32_t flush_iters = 0u;
   const uint32_t const_hess_u = is_constant_hessian_ ? 1u : 0u;
   const bool is_contig_active = compact_active_ || (num_active == gpu_num_features_);
   id<MTLBuffer> tiled_bins_use = compact_active_ ? metal_->compact_tiled_bins : metal_->tiled_bins;
@@ -2465,14 +2514,14 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
     SplitInfo& best = leaf_bests[li];
 
     // 1. Reduce GPU numerical split results
-    if (gpu_split_valid && !force_cpu_all_num) {
+    if (gpu_split_valid && !force_cpu_all_num && num_active_gpu > 0u) {
       bool have_win = false;
       uint32_t win_g = 0;
       uint32_t win_bf = 0;
       uint32_t win_lcnt = 0;
       int64_t win_lg = 0, win_lh = 0, win_tg = 0, win_th = 0;
 
-      if (gpu_argmax_valid) {
+      if (gpu_argmax_valid && metal_->best_leaf_out_ptr != nullptr) {
         const metal::MetalBestLeafOut& blo = metal_->best_leaf_out_ptr[li];
         if ((blo.bin_and_flag & (1u << 17)) != 0u) {
           double gval = static_cast<double>(blo.gain_hi) + static_cast<double>(blo.gain_lo);
@@ -2487,7 +2536,7 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
             win_th = blo.tot_h;
           }
         }
-      } else {
+      } else if (metal_->split_out_ptr != nullptr) {
         const metal::MetalSplitOut* row_out =
             metal_->split_out_ptr + li * static_cast<size_t>(num_active_gpu);
         double best_gain = kMinScore;
@@ -2618,7 +2667,20 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
     }
   }
 
-  // 2. CPU evaluation for categorical features (parallelized across (leaf, feature) when safe!)
+  // 2. CPU evaluation for categorical / extra_trees / MC / CEGB features
+  const bool need_det_rand = (use_extra || config_->cat_random_search > 0);
+  auto make_leaf_feat_meta = [&](int leaf_id, int inner_f) -> FeatureMetainfo {
+    FeatureMetainfo m = host_feat_metas_[inner_f];
+    uint64_t h = static_cast<uint64_t>(config_->extra_seed) * 0x9E3779B97F4A7C15ULL;
+    h ^= tree_counter_ * 0xBF58476D1CE4E5B9ULL;
+    h ^= static_cast<uint64_t>(leaf_id + 1) * 0x94D049BB133111EBULL;
+    h ^= static_cast<uint64_t>(inner_f + 1) * 0xD6E8FEB86659FD93ULL;
+    h ^= (h >> 30);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27);
+    m.rand = Random(static_cast<int>(h & 0x7FFFFFFFULL));
+    return m;
+  };
   if (!cpu_eval_gpu_indices.empty() && !valid_lis.empty()) {
     const size_t n_valid = valid_lis.size();
     const size_t n_cpu = cpu_eval_gpu_indices.size();
@@ -2632,6 +2694,7 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
         std::vector<hist_t> local_hist(512, 0.0);
         FeatureHistogram fh;
         SplitInfo scratch;
+        FeatureMetainfo local_meta;
         std::vector<SplitInfo> local_bests(n_valid);
         for (auto& sb : local_bests) sb.ResetAll();
 
@@ -2681,7 +2744,12 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
               sum_h_hist += vh;
             }
           }
-          fh.Init(local_hist.data(), &host_feat_metas_[inner_f]);
+          if (need_det_rand) {
+            local_meta = make_leaf_feat_meta(leaf, inner_f);
+            fh.Init(local_hist.data(), &local_meta);
+          } else {
+            fh.Init(local_hist.data(), &host_feat_metas_[inner_f]);
+          }
           scratch.ResetAll();
           double sg_use = is_stoch ? sum_g_hist : lst.sum_grad;
           double sh_use = is_stoch ? sum_h_hist : lst.sum_hess;
@@ -2706,6 +2774,7 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
       std::vector<hist_t> local_hist(512, 0.0);
       FeatureHistogram fh;
       SplitInfo scratch;
+      FeatureMetainfo local_meta;
       for (size_t vi = 0; vi < n_valid; ++vi) {
         const size_t li = valid_lis[vi];
         const int leaf = eval_leaves[li];
@@ -2749,7 +2818,12 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
               sum_h_hist += vh;
             }
           }
-          fh.Init(local_hist.data(), &host_feat_metas_[inner_f]);
+          if (need_det_rand) {
+            local_meta = make_leaf_feat_meta(leaf, inner_f);
+            fh.Init(local_hist.data(), &local_meta);
+          } else {
+            fh.Init(local_hist.data(), &host_feat_metas_[inner_f]);
+          }
 
           if (host_feat_metas_[inner_f].bin_type == BinType::NumericalBin && use_mc) {
             constraints_->RecomputeConstraintsIfNeeded(constraints_.get(), inner_f, ~leaf, nb);
@@ -2762,7 +2836,8 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
                                lst.parent_output, &scratch);
           scratch.feature = real_f;
           if (cegb_ != nullptr) {
-            scratch.gain -= cegb_->DeltaGain(inner_f, real_f, leaf, leaf_cnt, scratch);
+            scratch.gain -= cegb_->DeltaGain(inner_f, real_f, leaf, leaf_cnt);
+            cegb_->CacheSplitForLeaf(inner_f, leaf, scratch, true);
           }
           if (scratch.monotone_type != 0) {
             scratch.gain *= constraints_->ComputeMonotoneSplitGainPenalty(
@@ -2812,7 +2887,13 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           }
         }
         FeatureHistogram fh;
-        fh.Init(wide_hist.data(), &host_feat_metas_[inner_f]);
+        FeatureMetainfo wide_meta;
+        if (need_det_rand) {
+          wide_meta = make_leaf_feat_meta(leaf, inner_f);
+          fh.Init(wide_hist.data(), &wide_meta);
+        } else {
+          fh.Init(wide_hist.data(), &host_feat_metas_[inner_f]);
+        }
         if (host_feat_metas_[inner_f].bin_type == BinType::NumericalBin && use_mc) {
           constraints_->RecomputeConstraintsIfNeeded(constraints_.get(), inner_f, ~leaf, nb);
         }
@@ -2823,7 +2904,8 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
                              lst.parent_output, &scratch);
         scratch.feature = train_data_->RealFeatureIndex(inner_f);
         if (cegb_ != nullptr) {
-          scratch.gain -= cegb_->DeltaGain(inner_f, scratch.feature, leaf, leaf_cnt, scratch);
+          scratch.gain -= cegb_->DeltaGain(inner_f, scratch.feature, leaf, leaf_cnt);
+          cegb_->CacheSplitForLeaf(inner_f, leaf, scratch, node_used[inner_f] != 0);
         }
         if (scratch.monotone_type != 0) {
           scratch.gain *= constraints_->ComputeMonotoneSplitGainPenalty(
@@ -3253,6 +3335,305 @@ std::unique_ptr<Tree> MetalTreeLearner::CreateInitializedRootTree() {
   return tree;
 }
 
+void MetalTreeLearner::RenewQuantizedLeafOutputsMetal(Tree* tree) const {
+  if (tree == nullptr || tree->num_leaves() <= 1) return;
+  const bool has_monotone = !config_->monotone_constraints.empty();
+  if (has_monotone &&
+      (config_->monotone_constraints_method != std::string("basic") ||
+       config_->post_prune_gamma > 0.0 ||
+       constraints_ == nullptr)) {
+    Log::Warning("quant_train_renew_leaf=true is skipped on Metal when using non-basic "
+                 "monotone constraints or monotone constraints with post_prune_gamma > 0.");
+    return;
+  }
+  EnsureRootIndicesMaterialized();
+  const int num_leaves = tree->num_leaves();
+  const data_size_t* indices = metal_->indices_ptr;
+  std::vector<double> sum_g(static_cast<size_t>(num_leaves), 0.0);
+  std::vector<double> sum_h(static_cast<size_t>(num_leaves), 0.0);
+  const int nthreads = std::max(1, OMP_NUM_THREADS());
+  #pragma omp parallel for num_threads(nthreads) schedule(static) if (num_leaves >= 4)
+  for (int leaf_id = 0; leaf_id < num_leaves; ++leaf_id) {
+    const data_size_t cnt = leaf_count_[leaf_id];
+    if (cnt <= 0) continue;
+    const data_size_t* idx = indices + leaf_begin_[leaf_id];
+    double sg = 0.0;
+    double sh = 0.0;
+    for (data_size_t i = 0; i < cnt; ++i) {
+      const data_size_t row = idx[i];
+      sg += static_cast<double>(gradients_[row]);
+      sh += static_cast<double>(hessians_[row]);
+    }
+    sum_g[static_cast<size_t>(leaf_id)] = sg;
+    sum_h[static_cast<size_t>(leaf_id)] = sh;
+  }
+  for (int leaf_id = 0; leaf_id < num_leaves; ++leaf_id) {
+    const data_size_t cnt = leaf_count_[leaf_id];
+    if (cnt <= 0) {
+      tree->SetLeafOutput(leaf_id, 0.0);
+      continue;
+    }
+    double output = FeatureHistogram::CalculateSplittedLeafOutput<true, true, false>(
+        sum_g[static_cast<size_t>(leaf_id)],
+        sum_h[static_cast<size_t>(leaf_id)],
+        config_->lambda_l1,
+        config_->lambda_l2,
+        config_->max_delta_step,
+        0.0,
+        cnt,
+        0.0);
+    if (has_monotone) {
+      const auto* entry = dynamic_cast<const BasicConstraintEntry*>(constraints_->Get(leaf_id));
+      if (entry != nullptr) {
+        output = std::min(std::max(output, entry->min), entry->max);
+      }
+    }
+    tree->SetLeafOutput(leaf_id, output);
+  }
+}
+
+void MetalTreeLearner::ApplyPostPruneIfNeeded(Tree* tree, int* out_cur_depth) {
+  if (tree == nullptr || config_->post_prune_gamma <= 0.0 || tree->num_leaves() <= 1) {
+    return;
+  }
+  const int orig_num_leaves = tree->num_leaves();
+  std::vector<int> old_to_new_leaf;
+  const int pruned = tree->PostPrune(config_->post_prune_gamma, &old_to_new_leaf);
+  if (pruned <= 0) {
+    return;
+  }
+  EnsureRootIndicesMaterialized();
+  const int new_num_leaves = tree->num_leaves();
+  std::vector<data_size_t> new_counts(static_cast<size_t>(new_num_leaves), 0);
+  for (int old_l = 0; old_l < orig_num_leaves; ++old_l) {
+    const int new_l = old_to_new_leaf[static_cast<size_t>(old_l)];
+    if (new_l >= 0 && new_l < new_num_leaves) {
+      new_counts[static_cast<size_t>(new_l)] += leaf_count_[old_l];
+    }
+  }
+  std::vector<data_size_t> new_begins(static_cast<size_t>(new_num_leaves), 0);
+  data_size_t offset = 0;
+  for (int nl = 0; nl < new_num_leaves; ++nl) {
+    new_begins[static_cast<size_t>(nl)] = offset;
+    offset += new_counts[static_cast<size_t>(nl)];
+  }
+  std::vector<data_size_t> write_pos = new_begins;
+  const data_size_t* src_idx = metal_->indices_ptr;
+  data_size_t* dst_idx = (metal_->indices_ptr == metal_->indices_a_ptr)
+                             ? metal_->indices_b_ptr
+                             : metal_->indices_a_ptr;
+  for (int old_l = 0; old_l < orig_num_leaves; ++old_l) {
+    const int new_l = old_to_new_leaf[static_cast<size_t>(old_l)];
+    const data_size_t cnt = leaf_count_[old_l];
+    if (cnt > 0 && new_l >= 0 && new_l < new_num_leaves) {
+      std::memcpy(dst_idx + write_pos[static_cast<size_t>(new_l)],
+                  src_idx + leaf_begin_[old_l],
+                  static_cast<size_t>(cnt) * sizeof(data_size_t));
+      write_pos[static_cast<size_t>(new_l)] += cnt;
+    }
+  }
+  metal_->indices_ptr = dst_idx;
+  for (int nl = 0; nl < new_num_leaves; ++nl) {
+    leaf_begin_[nl] = new_begins[static_cast<size_t>(nl)];
+    leaf_count_[nl] = new_counts[static_cast<size_t>(nl)];
+  }
+  for (int l = new_num_leaves; l < orig_num_leaves; ++l) {
+    leaf_begin_[l] = 0;
+    leaf_count_[l] = 0;
+  }
+  int cur_d = 0;
+  for (int nl = 0; nl < new_num_leaves; ++nl) {
+    cur_d = std::max(cur_d, tree->leaf_depth(nl));
+  }
+  if (out_cur_depth != nullptr) {
+    *out_cur_depth = cur_d;
+  }
+}
+
+void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
+                                         const std::vector<uint32_t>& active_gpu_feats,
+                                         const std::vector<uint32_t>& cat_act_indices,
+                                         const std::vector<int>& active_wide_feats,
+                                         bool skip_gpu_split,
+                                         bool gpu_cat_split_valid,
+                                         bool use_gpu_argmax,
+                                         int* out_cur_depth) {
+  if (forced_split_json_ == nullptr || tree_ptr == nullptr) return;
+  const uint32_t num_active_gpu = static_cast<uint32_t>(active_gpu_feats.size());
+  const bool dense_hist = (hist_feat_stride_ == num_active_gpu);
+  const bool is_stoch = (config_->quant_mode == "stochastic");
+
+  auto gather_forced_split = [&](int leaf, int real_f, double thr_double, SplitInfo* out_si) -> bool {
+    const int inner_f = train_data_->InnerFeatureIndex(real_f);
+    if (inner_f < 0) {
+      Log::Warning("Forced split feature %d is not used in dataset; skipping forced split.", real_f);
+      return false;
+    }
+    const auto& lst = leaf_states_[leaf];
+    const data_size_t leaf_cnt = leaf_count_[leaf];
+    if (leaf_cnt < 2 * config_->min_data_in_leaf) {
+      return false;
+    }
+    if (config_->max_depth > 0 && lst.depth >= config_->max_depth) {
+      return false;
+    }
+    const uint32_t bin_thr = train_data_->BinThreshold(inner_f, thr_double);
+    const int nb = host_feat_metas_[inner_f].num_bin;
+    std::vector<hist_t> local_hist(static_cast<size_t>(nb) * 2ULL, 0.0);
+    double sum_g_hist = 0.0, sum_h_hist = 0.0;
+    const int32_t g = feat_to_gpu_[inner_f];
+    if (g >= 0) {
+      uint32_t hist_f = static_cast<uint32_t>(g);
+      if (dense_hist) {
+        auto it = std::find(active_gpu_feats.begin(), active_gpu_feats.end(), static_cast<uint32_t>(g));
+        if (it == active_gpu_feats.end()) return false;
+        hist_f = static_cast<uint32_t>(it - active_gpu_feats.begin());
+      }
+      if (use_i32_hist_) {
+        const int32_t* hg = metal_->hist_g32_ptr +
+                            (static_cast<size_t>(lst.hist_slot) * hist_feat_stride_ + hist_f) * 256ULL;
+        const int32_t* hh = metal_->hist_h32_ptr +
+                            (static_cast<size_t>(lst.hist_slot) * hist_feat_stride_ + hist_f) * 256ULL;
+        for (int b = 0; b < nb; ++b) {
+          double vg = static_cast<double>(hg[b]) * inv_scale_g_;
+          double vh = static_cast<double>(hh[b]) * inv_scale_h_;
+          local_hist[2 * b] = vg;
+          local_hist[2 * b + 1] = vh;
+          sum_g_hist += vg;
+          sum_h_hist += vh;
+        }
+      } else {
+        const int64_t* hg = metal_->hist_g64_ptr +
+                            (static_cast<size_t>(lst.hist_slot) * hist_feat_stride_ + hist_f) * 256ULL;
+        const int64_t* hh = metal_->hist_h64_ptr +
+                            (static_cast<size_t>(lst.hist_slot) * hist_feat_stride_ + hist_f) * 256ULL;
+        for (int b = 0; b < nb; ++b) {
+          double vg = static_cast<double>(hg[b]) * inv_scale_g_;
+          double vh = static_cast<double>(hh[b]) * inv_scale_h_;
+          local_hist[2 * b] = vg;
+          local_hist[2 * b + 1] = vh;
+          sum_g_hist += vg;
+          sum_h_hist += vh;
+        }
+      }
+    } else {
+      auto wit = std::find(wide_feats_.begin(), wide_feats_.end(), inner_f);
+      if (wit == wide_feats_.end()) return false;
+      const size_t wi = static_cast<size_t>(wit - wide_feats_.begin());
+      const uint16_t* wcol = wide_cols_[wi].data();
+      if (root_implicit_iota_ && leaf == 0) {
+        for (data_size_t i = 0; i < leaf_cnt; ++i) {
+          uint16_t b = wcol[i];
+          local_hist[2 * b] += gradients_[i];
+          local_hist[2 * b + 1] += hessians_[i];
+        }
+      } else {
+        const data_size_t* idx_ptr = metal_->indices_ptr + leaf_begin_[leaf];
+        for (data_size_t i = 0; i < leaf_cnt; ++i) {
+          data_size_t r = idx_ptr[i];
+          uint16_t b = wcol[r];
+          local_hist[2 * b] += gradients_[r];
+          local_hist[2 * b + 1] += hessians_[r];
+        }
+      }
+      sum_g_hist = lst.sum_grad;
+      sum_h_hist = lst.sum_hess;
+    }
+    FeatureHistogram fh;
+    fh.Init(local_hist.data(), &host_feat_metas_[inner_f]);
+    out_si->ResetAll();
+    const double sg_use = is_stoch ? sum_g_hist : lst.sum_grad;
+    const double sh_use = is_stoch ? sum_h_hist : lst.sum_hess;
+    fh.GatherInfoForThreshold(sg_use, sh_use, bin_thr, leaf_cnt, lst.parent_output, out_si);
+    out_si->feature = real_f;
+    return out_si->gain >= 0.0;
+  };
+
+  std::queue<std::pair<Json, int>> q;
+  if (forced_split_json_->object_items().count("feature") > 0 &&
+      forced_split_json_->object_items().count("threshold") > 0) {
+    q.push(std::make_pair(*forced_split_json_, 0));
+  }
+  while (!q.empty() && tree_ptr->num_leaves() < config_->num_leaves) {
+    auto pair = q.front();
+    q.pop();
+    const int current_leaf = pair.second;
+    const int real_f = pair.first["feature"].int_value();
+    const double thr_double = pair.first["threshold"].number_value();
+    SplitInfo forced_si;
+    if (!gather_forced_split(current_leaf, real_f, thr_double, &forced_si)) {
+      break;
+    }
+    const SplitInfo ordinary_split = best_split_per_leaf_[current_leaf];
+    best_split_per_leaf_[current_leaf] = forced_si;
+    int left_leaf = -1, right_leaf = -1;
+    bool did_split = false;
+    ApplySingleLeafSplit(tree_ptr, current_leaf, &left_leaf, &right_leaf, &did_split);
+    if (!did_split) {
+      best_split_per_leaf_[current_leaf] = ordinary_split;
+      break;
+    }
+    if (out_cur_depth != nullptr) {
+      *out_cur_depth = std::max(*out_cur_depth, tree_ptr->leaf_depth(left_leaf));
+    }
+    if (tree_ptr->num_leaves() >= config_->num_leaves) {
+      break;
+    }
+    const int d = leaf_states_[left_leaf].depth;
+    if (config_->max_depth > 0 && d >= config_->max_depth) {
+      best_split_per_leaf_[left_leaf].gain = kMinScore;
+      best_split_per_leaf_[right_leaf].gain = kMinScore;
+      continue;
+    }
+    const bool lc_ok = (leaf_count_[left_leaf] >= 2 * config_->min_data_in_leaf);
+    const bool rc_ok = (leaf_count_[right_leaf] >= 2 * config_->min_data_in_leaf);
+    if (!lc_ok && !rc_ok) {
+      best_split_per_leaf_[left_leaf].gain = kMinScore;
+      best_split_per_leaf_[right_leaf].gain = kMinScore;
+      continue;
+    }
+    int smaller_leaf = (leaf_count_[left_leaf] < leaf_count_[right_leaf]) ? left_leaf : right_leaf;
+    int larger_leaf = (smaller_leaf == left_leaf) ? right_leaf : left_leaf;
+    const bool need_sub = (smaller_leaf == left_leaf) ? rc_ok : lc_ok;
+    std::vector<int> eval_leaves;
+    if (lc_ok) eval_leaves.push_back(left_leaf);
+    else best_split_per_leaf_[left_leaf].gain = kMinScore;
+    if (rc_ok) eval_leaves.push_back(right_leaf);
+    else best_split_per_leaf_[right_leaf].gain = kMinScore;
+
+    const uint64_t work = static_cast<uint64_t>(leaf_count_[smaller_leaf]) *
+                          static_cast<uint64_t>(active_gpu_feats.size());
+    if (work < 200000ULL) {
+      RunCpuHistAndSub(smaller_leaf, leaf_states_[larger_leaf].hist_slot, need_sub, active_gpu_feats);
+      EvaluateCpuAndReduceSplits(eval_leaves, active_gpu_feats, active_wide_feats,
+                                 tree_ptr, false, false, false);
+    } else {
+      std::vector<int> compute_leaves = {smaller_leaf};
+      std::vector<std::pair<int, int>> sub_pairs;
+      if (need_sub) {
+        sub_pairs.emplace_back(leaf_states_[larger_leaf].hist_slot, leaf_states_[smaller_leaf].hist_slot);
+      }
+      RunGpuHistAndSplit(compute_leaves, sub_pairs, eval_leaves, active_gpu_feats, cat_act_indices,
+                         false, skip_gpu_split, use_gpu_argmax);
+      EvaluateCpuAndReduceSplits(eval_leaves, active_gpu_feats, active_wide_feats,
+                                 tree_ptr, !skip_gpu_split && !active_gpu_feats.empty(),
+                                 gpu_cat_split_valid, use_gpu_argmax);
+    }
+    if (pair.first.object_items().count("left") > 0) {
+      const Json& left_j = pair.first["left"];
+      if (left_j.object_items().count("feature") > 0 && left_j.object_items().count("threshold") > 0) {
+        q.push(std::make_pair(left_j, left_leaf));
+      }
+    }
+    if (pair.first.object_items().count("right") > 0) {
+      const Json& right_j = pair.first["right"];
+      if (right_j.object_items().count("feature") > 0 && right_j.object_items().count("threshold") > 0) {
+        q.push(std::make_pair(right_j, right_leaf));
+      }
+    }
+  }
+}
+
 MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
     const score_t* gradients,
     const score_t* hessians,
@@ -3263,10 +3644,68 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartCompleteDeviceTreeAsync(
   std::vector<int> active_wide_feats;
   PrepareTreeFeatureAndRootState(
       is_feat_used, &job.active_gpu_feats, &job.cat_act_indices, &active_wide_feats);
-  PrepareTreeGradients(gradients, hessians, /*gh_by_pos=*/true);
+  bool can_device_tree = false;
+  PrepareTreeGradients(gradients, hessians, /*allow_device_tree=*/true, &can_device_tree);
   job.tree = CreateInitializedRootTree();
   if (num_features_ == 0 || leaf_count_[0] < 2 * config_->min_data_in_leaf ||
       config_->num_leaves <= 1 || job.active_gpu_feats.empty()) {
+    return job;
+  }
+  if (!can_device_tree) {
+    // Dynamic int64 precision (e.g. outlier-heavy gradients or large quant_bins):
+    // run hybrid synchronous growth on this slot without a device-tree CB.
+    Tree* tree_ptr = job.tree.get();
+    const bool gpu_cat_split_valid = (use_i32_hist_ && config_->cat_random_search == 0);
+    const bool use_gpu_argmax = !job.active_gpu_feats.empty() &&
+                                (job.cat_act_indices.empty() || gpu_cat_split_valid);
+    std::vector<int> frontier = {0};
+    {
+      std::vector<int> compute_leaves = {0};
+      std::vector<std::pair<int, int>> no_sub;
+      RunGpuHistAndSplit(compute_leaves, no_sub, frontier, job.active_gpu_feats, job.cat_act_indices,
+                         compact_active_, false, use_gpu_argmax);
+      EvaluateCpuAndReduceSplits(frontier, job.active_gpu_feats, active_wide_feats, tree_ptr,
+                                 true, gpu_cat_split_valid, use_gpu_argmax);
+    }
+    while (tree_ptr->num_leaves() < config_->num_leaves) {
+      int best_leaf = static_cast<int>(ArrayArgs<SplitInfo>::ArgMax(best_split_per_leaf_));
+      if (best_leaf < 0 || !(best_split_per_leaf_[best_leaf].gain > 0.0)) break;
+      int left_leaf = -1, right_leaf = -1;
+      bool did_split = false;
+      ApplySingleLeafSplit(tree_ptr, best_leaf, &left_leaf, &right_leaf, &did_split);
+      if (!did_split) continue;
+      if (tree_ptr->num_leaves() >= config_->num_leaves) break;
+      const int d = leaf_states_[left_leaf].depth;
+      if (config_->max_depth > 0 && d >= config_->max_depth) {
+        best_split_per_leaf_[left_leaf].gain = kMinScore;
+        best_split_per_leaf_[right_leaf].gain = kMinScore;
+        continue;
+      }
+      const bool lc_ok = (leaf_count_[left_leaf] >= 2 * config_->min_data_in_leaf);
+      const bool rc_ok = (leaf_count_[right_leaf] >= 2 * config_->min_data_in_leaf);
+      if (!lc_ok && !rc_ok) {
+        best_split_per_leaf_[left_leaf].gain = kMinScore;
+        best_split_per_leaf_[right_leaf].gain = kMinScore;
+        continue;
+      }
+      int smaller_leaf = (leaf_count_[left_leaf] < leaf_count_[right_leaf]) ? left_leaf : right_leaf;
+      int larger_leaf = (smaller_leaf == left_leaf) ? right_leaf : left_leaf;
+      const bool need_sub = (smaller_leaf == left_leaf) ? rc_ok : lc_ok;
+      std::vector<int> eval_leaves;
+      if (lc_ok) eval_leaves.push_back(left_leaf);
+      else best_split_per_leaf_[left_leaf].gain = kMinScore;
+      if (rc_ok) eval_leaves.push_back(right_leaf);
+      else best_split_per_leaf_[right_leaf].gain = kMinScore;
+      std::vector<int> compute_leaves = {smaller_leaf};
+      std::vector<std::pair<int, int>> sub_pairs;
+      if (need_sub) {
+        sub_pairs.emplace_back(leaf_states_[larger_leaf].hist_slot, leaf_states_[smaller_leaf].hist_slot);
+      }
+      RunGpuHistAndSplit(compute_leaves, sub_pairs, eval_leaves, job.active_gpu_feats, job.cat_act_indices,
+                         false, false, use_gpu_argmax);
+      EvaluateCpuAndReduceSplits(eval_leaves, job.active_gpu_feats, active_wide_feats,
+                                 tree_ptr, true, gpu_cat_split_valid, use_gpu_argmax);
+    }
     return job;
   }
   job.retained_cb = EncodeCompleteDeviceTreeCB(job.active_gpu_feats, job.cat_act_indices);
@@ -3289,7 +3728,17 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   hessians_ = hessians;
   tree_counter_++;
 
-  col_sampler_.ResetByTree();
+  struct ResetEfOverrideGuard {
+    int* slot;
+    ~ResetEfOverrideGuard() { *slot = -1; }
+  } ef_reset_guard{&ef_class_override_};
+
+  if (has_next_tree_feature_sample_) {
+    col_sampler_.SetByTreeSample(next_tree_feature_sample_);
+    has_next_tree_feature_sample_ = false;
+  } else {
+    col_sampler_.ResetByTree();
+  }
   std::vector<int8_t> is_feat_used = col_sampler_.is_feature_used_bytree();
   if (forced_split_json_ != nullptr) {
     for (int f : FindAllForceFeatures(*forced_split_json_)) {
@@ -3311,24 +3760,26 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   const bool allow_level_batch =
       !use_mc && !use_cegb && !use_extra && (forced_split_json_ == nullptr);
   const bool skip_gpu_split = use_mc || use_extra || use_cegb;
-  const bool gpu_cat_split_valid =
-      (!skip_gpu_split && use_i32_hist_ && config_->cat_random_search == 0);
-  const bool use_gpu_argmax = !skip_gpu_split && !has_per_node_col &&
-                              (cat_act_indices.empty() || gpu_cat_split_valid);
-
+  const bool has_gpu_active = !active_gpu_feats.empty();
   const bool has_cat_active = !cat_act_indices.empty();
-  const bool use_complete_device_tree =
+
+  const bool allow_device_tree_base =
       allow_level_batch &&
-      use_i32_hist_ &&
       !has_per_node_col &&
-      (!has_cat_active || gpu_cat_split_valid) &&
+      (!has_cat_active || (!skip_gpu_split && config_->cat_random_search == 0)) &&
       active_wide_feats.empty() &&
-      !active_gpu_feats.empty() &&
+      has_gpu_active &&
       config_->max_depth > 0 &&
       config_->max_depth <= 11 &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
 
-  PrepareTreeGradients(gradients, hessians, use_complete_device_tree);
+  bool use_complete_device_tree = false;
+  PrepareTreeGradients(gradients, hessians, allow_device_tree_base, &use_complete_device_tree);
+
+  const bool gpu_cat_split_valid =
+      (!skip_gpu_split && use_i32_hist_ && has_gpu_active && config_->cat_random_search == 0);
+  const bool use_gpu_argmax = !skip_gpu_split && !has_per_node_col && has_gpu_active &&
+                              (!has_cat_active || gpu_cat_split_valid);
 
   auto tree = CreateInitializedRootTree();
   Tree* tree_ptr = tree.get();
@@ -3341,6 +3792,10 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   if (use_complete_device_tree) {
     int cur_depth = 0;
     RunCompleteDeviceTree(tree_ptr, active_gpu_feats, cat_act_indices, &cur_depth);
+    ApplyPostPruneIfNeeded(tree_ptr, &cur_depth);
+    if (config_->use_quantized_grad && config_->quant_train_renew_leaf && tree_ptr->num_leaves() > 1) {
+      RenewQuantizedLeafOutputsMetal(tree_ptr);
+    }
     Log::Debug("MetalTreeLearner trained device tree with leaves = %d and depth = %d",
                tree_ptr->num_leaves(), cur_depth);
     return tree.release();
@@ -3354,10 +3809,14 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     RunGpuHistAndSplit(compute_leaves, no_sub, frontier, active_gpu_feats, cat_act_indices,
                        compact_active_, skip_gpu_split, use_gpu_argmax);
     EvaluateCpuAndReduceSplits(frontier, active_gpu_feats, active_wide_feats, tree_ptr,
-                               !skip_gpu_split, gpu_cat_split_valid, use_gpu_argmax);
+                               !skip_gpu_split && has_gpu_active, gpu_cat_split_valid, use_gpu_argmax);
   }
 
   int cur_depth = 1;
+  if (forced_split_json_ != nullptr) {
+    ApplyForcedSplits(tree_ptr, active_gpu_feats, cat_act_indices, active_wide_feats,
+                      skip_gpu_split, gpu_cat_split_valid, use_gpu_argmax, &cur_depth);
+  }
   const int batch_mult = (config_->max_depth > 0) ? 1 : 4;
 
   // Phase 1: Level-Batched GPU Growth
@@ -3503,7 +3962,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       RunGpuHistAndSplit(next_compute_leaves, next_sub_pairs, next_eval_leaves,
                          active_gpu_feats, cat_act_indices, false, false, use_gpu_argmax);
       EvaluateCpuAndReduceSplits(next_eval_leaves, active_gpu_feats, active_wide_feats,
-                                 tree_ptr, true, gpu_cat_split_valid, use_gpu_argmax);
+                                 tree_ptr, has_gpu_active, gpu_cat_split_valid, use_gpu_argmax);
     }
     frontier = std::move(next_eval_leaves);
   }
@@ -3577,8 +4036,13 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       RunGpuHistAndSplit(compute_leaves, sub_pairs, eval_leaves, active_gpu_feats, cat_act_indices,
                          false, skip_gpu_split, use_gpu_argmax);
       EvaluateCpuAndReduceSplits(eval_leaves, active_gpu_feats, active_wide_feats,
-                                 tree_ptr, !skip_gpu_split, gpu_cat_split_valid, use_gpu_argmax);
+                                 tree_ptr, !skip_gpu_split && has_gpu_active, gpu_cat_split_valid, use_gpu_argmax);
     }
+  }
+
+  ApplyPostPruneIfNeeded(tree_ptr, &cur_depth);
+  if (config_->use_quantized_grad && config_->quant_train_renew_leaf && tree_ptr->num_leaves() > 1) {
+    RenewQuantizedLeafOutputsMetal(tree_ptr);
   }
 
   Log::Debug("MetalTreeLearner trained tree with leaves = %d and depth = %d",
@@ -3682,6 +4146,14 @@ void MetalTreeLearner::RenewTreeOutput(
     Tree* tree, const ObjectiveFunction* obj,
     std::function<double(const label_t*, int)> residual_getter,
     data_size_t total_num_data, const data_size_t* bag_indices,
+    data_size_t bag_cnt, const double* train_score) const {
+  RenewTreeOutputForClass(0, tree, obj, residual_getter, total_num_data, bag_indices, bag_cnt, train_score);
+}
+
+void MetalTreeLearner::RenewTreeOutputForClass(
+    int class_id, Tree* tree, const ObjectiveFunction* obj,
+    std::function<double(const label_t*, int)> residual_getter,
+    data_size_t total_num_data, const data_size_t* bag_indices,
     data_size_t bag_cnt, const double* /*train_score*/) const {
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     EnsureRootIndicesMaterialized();
@@ -3696,14 +4168,85 @@ void MetalTreeLearner::RenewTreeOutput(
       const double output = static_cast<double>(tree->LeafOutput(i));
       const data_size_t cnt = leaf_count_[i];
       if (cnt > 0) {
-        const double new_output = obj->RenewTreeOutput(
-            output, residual_getter, indices + leaf_begin_[i], bag_mapper, cnt);
+        const double new_output = obj->RenewTreeOutputForClass(
+            class_id, output, residual_getter, indices + leaf_begin_[i], bag_mapper, cnt);
         tree->SetLeafOutput(i, new_output);
       } else {
         tree->SetLeafOutput(i, 0.0);
       }
     }
   }
+}
+
+void MetalTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
+                                                    const label_t* labels,
+                                                    const label_t* weights,
+                                                    const uint8_t* row_mult,
+                                                    const double prior,
+                                                    const double alpha,
+                                                    const double sigmoid,
+                                                    const double label_w_neg,
+                                                    const double label_w_pos,
+                                                    const data_size_t total_num_data,
+                                                    const data_size_t* bag_indices,
+                                                    const data_size_t bag_cnt) const {
+  if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
+    return;
+  }
+  EnsureRootIndicesMaterialized();
+  const int n_leaves = tree->num_leaves();
+  const data_size_t* bag_mapper = nullptr;
+  if (total_num_data != num_data_ && bag_indices != nullptr) {
+    CHECK_EQ(bag_cnt, num_data_);
+    bag_mapper = bag_indices;
+  }
+  const double safe_prior = std::min(1.0 - 1e-6, std::max(1e-6, prior));
+  const double safe_alpha = std::max(0.0, alpha);
+  const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
+
+  const data_size_t* indices = metal_->indices_ptr;
+  std::vector<double> sum_wy(static_cast<size_t>(n_leaves), 0.0);
+  std::vector<double> sum_w(static_cast<size_t>(n_leaves), 0.0);
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int i = 0; i < n_leaves; ++i) {
+    const data_size_t cnt_leaf_data = leaf_count_[i];
+    const data_size_t* rows = indices + leaf_begin_[i];
+    double l_wy = 0.0;
+    double l_w = 0.0;
+    for (data_size_t j = 0; j < cnt_leaf_data; ++j) {
+      const data_size_t r = (bag_mapper != nullptr) ? bag_mapper[rows[j]] : rows[j];
+      const uint8_t rm = (row_mult != nullptr) ? row_mult[r] : 1u;
+      if (rm == 0u) {
+        continue;
+      }
+      const bool is_pos = (labels[r] > 0);
+      double w = (weights != nullptr) ? static_cast<double>(weights[r]) : 1.0;
+      if (rm > 1u) {
+        w *= static_cast<double>(rm);
+      }
+      w *= is_pos ? label_w_pos : label_w_neg;
+      if (w <= 0.0) {
+        continue;
+      }
+      l_w += w;
+      if (is_pos) {
+        l_wy += w;
+      }
+    }
+    sum_wy[static_cast<size_t>(i)] = l_wy;
+    sum_w[static_cast<size_t>(i)] = l_w;
+  }
+  for (int i = 0; i < n_leaves; ++i) {
+    const double denom = sum_w[static_cast<size_t>(i)] + safe_alpha;
+    const double p_hat =
+        (denom > 0.0) ? ((sum_wy[static_cast<size_t>(i)] + safe_alpha * safe_prior) / denom) : safe_prior;
+    const double p_clamped = std::min(1.0 - 1e-6, std::max(1e-6, p_hat));
+    tree->SetLeafOutput(i, std::log(p_clamped / (1.0 - p_clamped)) * inv_sig);
+  }
+}
+
+void MetalTreeLearner::ComputePGBMLeafVariance(Tree* /*tree*/) const {
+  Log::Fatal("pgbm_leaf_variance=true is not yet supported with device_type=metal; use device_type=cpu.");
 }
 
 Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,

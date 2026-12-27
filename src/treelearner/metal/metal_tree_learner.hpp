@@ -65,6 +65,28 @@ class MetalTreeLearner : public SerialTreeLearner {
                        data_size_t total_num_data, const data_size_t* bag_indices,
                        data_size_t bag_cnt, const double* train_score) const override;
 
+  void RenewTreeOutputForClass(int class_id, Tree* tree, const ObjectiveFunction* obj,
+                               std::function<double(const label_t*, int)> residual_getter,
+                               data_size_t total_num_data, const data_size_t* bag_indices,
+                               data_size_t bag_cnt, const double* train_score) const override;
+
+  void RenewTreeOutputBreimanBinary(Tree* tree,
+                                    const label_t* labels,
+                                    const label_t* weights,
+                                    const uint8_t* row_mult,
+                                    double prior,
+                                    double alpha,
+                                    double sigmoid,
+                                    double label_w_neg,
+                                    double label_w_pos,
+                                    data_size_t total_num_data,
+                                    const data_size_t* bag_indices,
+                                    data_size_t bag_cnt) const override;
+
+  void ComputePGBMLeafVariance(Tree* tree) const override;
+
+  void SetNextQuantEfSlot(int slot_id) override { ef_class_override_ = slot_id; }
+
   /*! \brief Async CompleteDeviceTree job handle (pure C++ header; holds retained MTLCommandBuffer). */
   struct AsyncTreeJob {
     std::unique_ptr<Tree> tree;
@@ -163,7 +185,6 @@ class MetalTreeLearner : public SerialTreeLearner {
   double inv_scale_h_ = 1.0;
   bool use_packed16_ = false;
   int qbins_ = 64;
-  uint32_t packed_flush_iters_ = 1u;
   uint64_t tree_counter_ = 0;
 
   // Fixed-point sigma-delta error-feedback state (matching CUDA fixedpoint):
@@ -198,7 +219,18 @@ class MetalTreeLearner : public SerialTreeLearner {
   void ResetErrorFeedbackBuffer();
   void AllocateHistBuffers(int num_leaves);
   void AllocateDeviceTreeBuffers(int max_leaves, data_size_t num_data);
-  void PrepareTreeGradients(const score_t* gradients, const score_t* hessians, bool gh_by_pos);
+  void PrepareTreeGradients(const score_t* gradients, const score_t* hessians,
+                            bool allow_device_tree, bool* out_use_device_tree);
+  void RenewQuantizedLeafOutputsMetal(Tree* tree) const;
+  void ApplyPostPruneIfNeeded(Tree* tree, int* out_cur_depth);
+  void ApplyForcedSplits(Tree* tree,
+                         const std::vector<uint32_t>& active_gpu_feats,
+                         const std::vector<uint32_t>& cat_act_indices,
+                         const std::vector<int>& active_wide_feats,
+                         bool skip_gpu_split,
+                         bool gpu_cat_split_valid,
+                         bool use_gpu_argmax,
+                         int* out_cur_depth);
   void EnsureRootIndicesMaterialized() const;
   void PrepareTreeFeatureAndRootState(const std::vector<int8_t>& is_feat_used,
                                       std::vector<uint32_t>* active_gpu_feats,

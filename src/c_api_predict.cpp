@@ -4062,17 +4062,15 @@ void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_t
   bool fallback_to_cpu = false;
   {
     SHARED_LOCK(mutex_);
-    if (!config.predict_disable_shape_check && ncol != boosting_->MaxFeatureIdx() + 1) {
-      Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n"
-                 "You can set ``predict_disable_shape_check=true`` to discard this error, but please be aware what you are doing.",
-                 ncol, boosting_->MaxFeatureIdx() + 1);
-    }
+    CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
     if (nrow <= 0) {
       *out_len = 0;
       return;
     }
     const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
-    if (gbdt == nullptr || is_row_major == 0 || config.pred_early_stop) {
+    if (gbdt == nullptr || is_row_major == 0 || config.pred_early_stop ||
+        gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
+        gbdt->GetObliquePool() != nullptr) {
       fallback_to_cpu = true;
     } else {
       {

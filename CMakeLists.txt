@@ -5,11 +5,6 @@ option(USE_OPENMP "Enable OpenMP" ON)
 option(USE_SWIG "Enable SWIG to generate Java API" OFF)
 option(USE_TIMETAG "Set to ON to output time costs" OFF)
 option(USE_CUDA "Enable CUDA-accelerated training " OFF)
-if(APPLE)
-    option(USE_METAL "Enable Apple Silicon Metal backend" ON)
-else()
-    option(USE_METAL "Enable Apple Silicon Metal backend" OFF)
-endif()
 # NCCL is never linked: types come from the vendored header
 # (external_libs/nccl) and libnccl.so.2 is dlopen'ed on first multi-GPU use
 # (src/cuda/nccl_shim.cpp), so enabling this costs nothing at build or install
@@ -69,6 +64,13 @@ if(CMAKE_GENERATOR MATCHES "Visual Studio")
 endif()
 
 project(falcata LANGUAGES C CXX)
+
+if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$" AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+    set(FLC_USE_METAL_DEFAULT ON)
+else()
+    set(FLC_USE_METAL_DEFAULT OFF)
+endif()
+option(USE_METAL "Enable Apple Silicon Metal backend" ${FLC_USE_METAL_DEFAULT})
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -547,6 +549,9 @@ if(USE_METAL)
     if(NOT APPLE)
       message(FATAL_ERROR "USE_METAL=ON is only supported on Apple/macOS.")
     endif()
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+      message(FATAL_ERROR "USE_METAL=ON requires AppleClang/Clang (Objective-C++ ARC); got ${CMAKE_CXX_COMPILER_ID}.")
+    endif()
     enable_language(OBJCXX)
     set(CMAKE_OBJCXX_STANDARD 17)
     set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
@@ -674,7 +679,11 @@ if(UNIX OR MINGW OR CYGWIN)
   if(USE_METAL)
     set(
       CMAKE_OBJCXX_FLAGS
-      "${CMAKE_OBJCXX_FLAGS} -fobjc-arc -pthread -Wextra -Wall -Wno-ignored-attributes -Wno-unknown-pragmas -Wno-return-type -ffp-contract=off"
+      "${CMAKE_OBJCXX_FLAGS} -fobjc-arc -pthread -Wextra -Wall -Wno-ignored-attributes"
+    )
+    set(
+      CMAKE_OBJCXX_FLAGS
+      "${CMAKE_OBJCXX_FLAGS} -Wno-unknown-pragmas -Wno-return-type -ffp-contract=off"
     )
     if(USE_DEBUG)
       set(CMAKE_OBJCXX_FLAGS "${CMAKE_OBJCXX_FLAGS} -g -O0")

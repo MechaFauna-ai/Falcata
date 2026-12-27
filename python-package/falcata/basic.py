@@ -5033,10 +5033,10 @@ def _cpu_predict_threads(kwargs: Dict[str, Any]) -> int:
             return n
     except ValueError:
         pass
-    try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except AttributeError:  # not on Linux
-        return max(1, os.cpu_count() or 1)
+    sched_getaffinity = getattr(os, "sched_getaffinity", None)
+    if sched_getaffinity is not None:
+        return max(1, len(sched_getaffinity(0)))
+    return max(1, os.cpu_count() or 1)
 
 
 def _auto_cuda_estimate(
@@ -7767,6 +7767,7 @@ class Booster:
         # can run it (see predict). Every check that can say "CPU" runs on the host first: only a request headed for
         # the GPU touches CUDA (_auto_predict_on_cuda), so a process that predicts on the CPU never initializes it
         self._last_auto_predict: Optional[Dict[str, Any]] = None
+        chosen = "cpu"
         if predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS) and self._trained_on_cuda():
             if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
                 in_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
@@ -7780,10 +7781,11 @@ class Booster:
             if in_itemsize is not None and self._auto_predict_on_cuda_shape(
                 nrow, ncol, in_itemsize, start_iteration, num_iteration, predict_type, kwargs
             ):
-                return "cuda"
+                chosen = "cuda"
         early_stop = bool(kwargs.get("pred_early_stop", False))
         if (
-            not early_stop
+            chosen == "cpu"
+            and not early_stop
             and predict_type not in (_C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
             and self._trained_on_metal()
         ):
@@ -7803,8 +7805,8 @@ class Booster:
                 start_iteration=start_iteration,
                 num_iteration=num_iteration,
             ):
-                return "metal"
-        return "cpu"
+                chosen = "metal"
+        return chosen
 
     def _predict_output_width(self, predict_type: int, start_iteration: int, num_iteration: int) -> int:
         """Return the values per row of a prediction, as ``FLC_BoosterCalcNumPredict`` counts them.
@@ -8510,18 +8512,18 @@ class Booster:
             accumulation. ``Booster.cuda_predict_stats`` reports the device memory of the last CUDA prediction (the
             cached model and the call's own buffers) and how a host input was split into row chunks.
         deterministic : bool or None, optional (default=None)
-            How the CUDA predictor adds each output's leaf values; the CPU predictor always adds them in tree
-            order and ignores this. ``None`` is ``True`` when ``device=None`` sends a host array to the GPU (so
-            that the choice of predictor never changes a result) and ``False`` otherwise (``device="cuda"``,
-            device arrays).
+            How the GPU predictor (CUDA or Metal) adds each output's leaf values; the CPU predictor always adds
+            them in tree order and ignores this. ``None`` is ``True`` when ``device=None`` sends a host array to
+            the GPU (so that the choice of predictor never changes a result) and ``False`` otherwise
+            (``device="cuda"``, ``device="metal"``, or device arrays).
 
-            - ``False`` (fast): in a fixed pairwise order -- groups of 8 iterations in tree order,
-              then a binary tree over the groups -- so that one row's trees are spread over the GPU. The order
-              depends only on the model and the iteration range: a row gets the same bits in any batch, call
-              and GPU. It differs from the in-order sum by rounding only (measured differences are in
-              docs/performance.md, section 8).
-            - ``True``: in tree order, as the CPU predictor does: raw scores and normal predictions are
-              bit-identical to ``device="cpu"``, at a lower speed on small batches.
+            - ``False`` (fast): on CUDA, sums in a fixed pairwise order -- groups of 8 iterations in tree order,
+              then a binary tree over the groups -- so a row gets the same bits in any batch, call, and GPU.
+              On Metal, uses fast float32 / double-float accumulation whose kernel schedule can vary with batch
+              shape (slightly changing the last float32 digits across batches).
+            - ``True``: in tree order using exact IEEE-754 float64 arithmetic, as the CPU predictor does: raw
+              scores and normal predictions are bit-identical to ``device="cpu"`` in any batch, at a lower speed
+              on small batches.
 
             Vector-leaf models always add in tree order.
         **kwargs

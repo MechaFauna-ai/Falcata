@@ -31,14 +31,23 @@ struct MetalContext::Impl {
 
   Impl() {
     @autoreleasepool {
-      device = MTLCreateSystemDefaultDevice();
-      if (device != nil) {
-        queue = [device newCommandQueue];
-        if (device.name != nil) {
-          device_name = [device.name UTF8String];
+      id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+      if (dev != nil) {
+        // Metal training/prediction kernels rely on Apple Silicon's 32-wide SIMD groups
+        // and unified memory (Apple7 = M1 and newer).
+        bool is_apple_silicon_gpu = false;
+        if (@available(macOS 11.0, *)) {
+          is_apple_silicon_gpu = [dev supportsFamily:MTLGPUFamilyApple7];
         }
-        recommended_max_working_set = static_cast<size_t>(device.recommendedMaxWorkingSetSize);
-        max_buffer_length = static_cast<size_t>(device.maxBufferLength);
+        if (is_apple_silicon_gpu) {
+          device = dev;
+          queue = [device newCommandQueue];
+          if (device.name != nil) {
+            device_name = [device.name UTF8String];
+          }
+          recommended_max_working_set = static_cast<size_t>(device.recommendedMaxWorkingSetSize);
+          max_buffer_length = static_cast<size_t>(device.maxBufferLength);
+        }
       }
     }
   }
@@ -88,6 +97,14 @@ void* MetalContext::GetOrCompileLibrary(const std::string& key, const char* msl_
   @autoreleasepool {
     NSString* src = [NSString stringWithUTF8String:msl_source];
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    if (@available(macOS 15.0, *)) {
+      opts.mathMode = MTLMathModeSafe;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
     if (@available(macOS 14.0, *)) {
       opts.languageVersion = MTLLanguageVersion3_1;
     } else if (@available(macOS 13.0, *)) {
@@ -138,6 +155,13 @@ void* MetalContext::GetOrCreatePipeline(const std::string& lib_key,
                             ? [err.localizedDescription UTF8String]
                             : "unknown PSO creation error";
       Log::Fatal("Failed to create Metal pipeline '%s': %s", fn_name, msg);
+    }
+    if (pso.threadExecutionWidth != 32 || pso.maxTotalThreadsPerThreadgroup < 256) {
+      Log::Fatal("Metal pipeline '%s' requires threadExecutionWidth == 32 and "
+                 "maxTotalThreadsPerThreadgroup >= 256 (got width=%lu, max_tg=%lu).",
+                 fn_name,
+                 static_cast<unsigned long>(pso.threadExecutionWidth),
+                 static_cast<unsigned long>(pso.maxTotalThreadsPerThreadgroup));
     }
     impl_->pipelines.emplace(cache_key, pso);
     return (__bridge void*)pso;

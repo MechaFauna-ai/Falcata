@@ -394,9 +394,9 @@ def run_determinism_check(cpu_only: bool = False) -> str:
 def run_serialization_interop(cpu_only: bool = False) -> str:
     device = "cpu" if cpu_only else "metal"
     cases = [
-        CaseSpec("ser_reg", objective="regression", rounds=15, nan_frac=0.05),
-        CaseSpec("ser_bin_cat", objective="binary", rounds=15, nan_frac=0.05, cat_cols=[0, 3], cat_cards=[12, 40]),
-        CaseSpec("ser_mc", objective="multiclass", num_class=4, rounds=10, nan_frac=0.03),
+        CaseSpec("serial_reg", objective="regression", rounds=15, nan_frac=0.05),
+        CaseSpec("serial_bin_cat", objective="binary", rounds=15, nan_frac=0.05, cat_cols=[0, 3], cat_cards=[12, 40]),
+        CaseSpec("serial_mc", objective="multiclass", num_class=4, rounds=10, nan_frac=0.03),
     ]
     with tempfile.TemporaryDirectory() as tmpdir:
         for c in cases:
@@ -518,8 +518,10 @@ def run_prediction_parity(cpu_only: bool = False) -> str:
                 d_dev = bst.predict(X_in, raw_score=True, device="metal", deterministic=True)
                 assert isinstance(d_cpu, np.ndarray)
                 assert isinstance(d_dev, np.ndarray)
-                tol = 1e-6 if dtype_name == "f32" else 1e-4
-                assert np.allclose(d_cpu, d_dev, rtol=tol, atol=tol), f"{tag}/{dtype_name}/deterministic=True mismatch"
+                if dtype_name == "f32":
+                    assert np.array_equal(d_cpu, d_dev), f"{tag}/f32/deterministic=True mismatch"
+                else:
+                    assert np.allclose(d_cpu, d_dev, rtol=1e-4, atol=1e-4), f"{tag}/f64/deterministic=True mismatch"
                 checked += 1
 
     return f"checked {checked} prediction parity assertions ({target_device} vs cpu)"
