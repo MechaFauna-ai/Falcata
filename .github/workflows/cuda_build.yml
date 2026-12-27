@@ -21,6 +21,8 @@ on:
       - 'external_libs/**'
       - 'include/**'
       - 'src/**'
+      # every release changes it, so the release commit gets its own build
+      - 'VERSION.txt'
   pull_request:
     branches:
       - master

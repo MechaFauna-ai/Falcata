@@ -78,24 +78,53 @@ else
 fi
 
 # 3. the pinned lint over the full tree (identical to CI's lint job)
-if pre-commit run --all-files > /tmp/preflight-lint.log 2>&1; then
+if pre-commit run --all-files >"${TMPDIR:-/tmp}/preflight-lint.log" 2>&1; then
   say "pre-commit --all-files" ok
 else
-  bad "pre-commit --all-files" "see /tmp/preflight-lint.log"
+  bad "pre-commit --all-files" "see ${TMPDIR:-/tmp}/preflight-lint.log"
 fi
 
-# 4. hosted CI green on this exact commit (master push runs, deduplicated by workflow)
+# 4. hosted CI green on this exact commit (master push runs, the newest of each
+#    workflow). Each required name must belong to exactly one workflow on GitHub,
+#    and runs count by that workflow's ID. A required workflow that is switched
+#    off (disabled_manually) is named and not checked.
 REQUIRED_WORKFLOWS='["Build","C++","CUDA Build","Python-package","Tests","R-package","Static Analysis","SWIG"]'
+# prints {name, count, id, off} for each required name
+required_workflows() {
+  local all
+  all=$(gh api --paginate 'repos/{owner}/{repo}/actions/workflows' \
+    --jq '.workflows[] | {id, name, state}') || return 1
+  echo "$all" | jq -sc --argjson req "$REQUIRED_WORKFLOWS" \
+    '. as $all | $req | map(. as $n | [$all[] | select(.name == $n and .state != "deleted")]
+       | {name: $n, count: length, id: .[0].id,
+          off: (length == 1 and .[0].state == "disabled_manually")})'
+}
 ci() {
-  gh run list --branch master --event push --commit "$HEAD_SHA" --limit 50 \
+  local runs
+  runs=$(gh run list --branch master --event push --commit "$HEAD_SHA" --limit 50 \
     --json headSha,status,conclusion,workflowName,workflowDatabaseId,createdAt \
-    --jq 'group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)'
+    --jq 'group_by(.workflowDatabaseId) | map(sort_by(.createdAt) | last)') || return 1
+  echo "$runs" | jq -c --argjson req "$REQ" \
+    '[$req[] | select(.off) | .id] as $off
+     | map(select(.workflowDatabaseId as $i | $off | index($i) | not))'
 }
 ci_missing_req() {
-  echo "$1" | jq -r --argjson req "$REQUIRED_WORKFLOWS" \
-    '([.[].workflowName]) as $seen | $req - $seen | join(", ")'
+  echo "$1" | jq -r --argjson req "$REQ" \
+    '[.[].workflowDatabaseId] as $seen
+     | [$req[] | select(.count == 1 and (.off | not))
+        | select(.id as $i | $seen | index($i) | not) | .name] | join(", ")'
 }
-S=$(ci 2>/dev/null || echo "GH_ERR")
+if REQ=$(required_workflows); then
+  while IFS= read -r name; do
+    say "workflow $name" "switched off, not checked"
+  done < <(echo "$REQ" | jq -r '.[] | select(.off) | .name')
+  while IFS=$'\t' read -r name count; do
+    bad "workflow $name" "$count workflows of this name on GitHub, expected 1"
+  done < <(echo "$REQ" | jq -r '.[] | select(.count != 1) | [.name, .count] | @tsv')
+  S=$(ci 2>/dev/null || echo "GH_ERR")
+else
+  S="GH_ERR"
+fi
 if [ "$WAIT" = 1 ] && [ "$S" != "GH_ERR" ]; then
   DEADLINE=$(( $(date +%s) + 3600 ))
   while [ "$(echo "$S" | jq '[.[] | select(.status!="completed")] | length')" != "0" ] \
@@ -109,7 +138,7 @@ if [ "$WAIT" = 1 ] && [ "$S" != "GH_ERR" ]; then
   done
 fi
 if [ "$S" = "GH_ERR" ]; then
-  bad "hosted CI on HEAD" "gh run list failed"
+  bad "hosted CI on HEAD" "GitHub query failed"
 else
   MISSING_REQ=$(ci_missing_req "$S")
   GREEN=$(echo "$S" | jq '[.[] | select(.conclusion=="success")] | length')
@@ -124,12 +153,13 @@ else
   fi
 fi
 
-# 5. the nightly gate suite has passed this exact commit
+# 5. the nightly gate suite has passed this exact commit. Only "PASSED <commit>"
+#    counts; the file also says when a run is unfinished or only partly passed.
 NIGHTLY=$(cat "$HOME/.cache/falcata-gates/last-status" 2>/dev/null || echo none)
 if [ "$NIGHTLY" = "PASSED $(git rev-parse --short HEAD)" ]; then
   say "nightly gates on HEAD" ok
 else
-  bad "nightly gates on HEAD" "last-status: '$NIGHTLY' (enqueue via gpuq, key falcata-nightly)"
+  bad "nightly gates on HEAD" "last-status: '${NIGHTLY%%$'\n'*}' (run the nightly gates through allot, key falcata-nightly)"
 fi
 
 if [ "$FAIL" = 0 ] && [ "$RELEASED" = 1 ]; then
