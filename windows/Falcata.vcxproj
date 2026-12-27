@@ -313,6 +313,7 @@
     <ClInclude Include="..\src\treelearner\oblivious_cegb.hpp" />
     <ClInclude Include="..\src\treelearner\parallel_tree_learner.h" />
     <ClInclude Include="..\src\treelearner\serial_tree_learner.h" />
+    <ClInclude Include="..\src\boosting\diverse_ensemble_planner.hpp" />
     <ClInclude Include="..\src\treelearner\split_info.hpp" />
     <ClInclude Include="..\src\treelearner\gradient_discretizer.hpp" />
     <ClInclude Include="..\src\fpga\fpga_export.hpp" />
@@ -321,6 +322,7 @@
   <ItemGroup>
     <ClCompile Include="..\src\application\application.cpp" />
     <ClCompile Include="..\src\boosting\boosting.cpp" />
+    <ClCompile Include="..\src\boosting\diverse_ensemble_planner.cpp" />
     <ClCompile Include="..\src\boosting\feature_neutral.cpp" />
     <ClCompile Include="..\src\boosting\gbdt.cpp" />
     <ClCompile Include="..\src\boosting\gbdt_model_export.cpp" />
@@ -340,6 +342,7 @@
     <ClCompile Include="..\src\c_api_survival_forest.cpp" />
     <ClCompile Include="..\src\c_api_catset.cpp" />
     <ClCompile Include="..\src\c_api_fpga.cpp" />
+    <ClCompile Include="..\src\c_api_ensemble_planner.cpp" />
     <ClCompile Include="..\src\fpga\fpga_export.cpp" />
     <ClCompile Include="..\src\fpga\fpga_ir.cpp" />
     <ClCompile Include="..\src\io\bin.cpp" />
@@ -357,6 +360,7 @@
     <ClCompile Include="..\src\io\sparse_bin.cpp" />
     <ClCompile Include="..\src\io\train_share_states.cpp" />
     <ClCompile Include="..\src\io\tree.cpp" />
+    <ClCompile Include="..\src\io\zlib_codec.cpp" />
     <ClCompile Include="..\src\metric\dcg_calculator.cpp" />
     <ClCompile Include="..\src\metric\metric.cpp" />
     <ClCompile Include="..\src\network\network.cpp" />

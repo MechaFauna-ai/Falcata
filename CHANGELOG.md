@@ -7,6 +7,17 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## [1.5.0] - 2026-12-24
 
+- Fixed: two identical CUDA ensemble fits could give different models. The
+  validation loss was summed in varying order, so an unchanged model could count
+  as improved and restart the early-stopping patience. Folds with rounds that
+  find no split can now stop earlier than in 1.4.0.
+- Fixed: CUDA ensemble fits with non-integer row weights could differ in the last
+  bits of the initial score, the multiclass class weights and Breiman forest leaves.
+  Weighted ensemble fits can change in the last digits, and so can Breiman forest
+  leaves with unit weights when the class weight factors are fractional.
+- Fixed: CUDA `quant_mode=fixedpoint` training of a multiclass model with an empty
+  class carried one class's rounding residuals into another class's trees. Such
+  models can change; data with rows in every class is not affected.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo
@@ -52,11 +63,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   CUDA leaf-wise configs now promotes to `fixedpoint` (#942; pass
   `quant_mode="none"` for the previous mode); secondary multi-slot CUDA
   RF/multiclass trainers now enforce allowed-feature masks (#965); `num_gpu > 1`
-  now runs RF/DART via NCCL, activates previously ignored NCCL GBDT row
-  bagging, fixes NCCL validation double bias (#964), and raises validation
-  errors for `data_sample_strategy=goss`, `rf_breiman_leaves=true`,
-  row-partitioned `bagging_by_query=true` (#939), multi-GPU `mape` (#920), and
-  NCCL RF/DART leaf renewal (#964); oblivious trees with `local_imputation` /
+  now runs RF/DART via NCCL, enables NCCL P2P by default, activates previously
+  ignored NCCL GBDT row bagging, fixes NCCL validation double bias (#964), and
+  reaches full single-GPU CUDA feature parity across data-parallel NCCL and
+  single-node feature-parallel modes (including `goss`, `mvs`,
+  `rf_breiman_leaves`, `bagging_by_query`, `mape`/leaf renewal, `oblivious`,
+  `honest`, `distributional`, `fairgbm`, `era_*`, `feature_neutral_lambda`,
+  `pgbm_leaf_variance`, `linear_tree`/`linear_split_gain`, `sparse_oblique`,
+  `vector_leaf`, and rotating `feature_views`; #1076, #1156, #1167, #1172,
+  #1180, #1195); oblivious trees with `local_imputation` /
   `random_local_imputation` (#962) and negative/non-finite CEGB penalties
   (#1011) now fail validation; GPU `mape`/`gamma`/`tweedie`/`cross_entropy`/
   `cross_entropy_lambda` moved gradients to CUDA and updated weighted

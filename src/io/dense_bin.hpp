@@ -9,6 +9,7 @@
 
 #include <Falcata/bin.h>
 #include <Falcata/cuda/vector_cudahost.h>
+#include <Falcata/utils/sse2_neon.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -24,6 +25,8 @@
 #if (defined(__SSE2__) || (defined(_M_X64) && !defined(_M_ARM64EC)) || \
      (defined(_M_IX86_FP) && _M_IX86_FP >= 2)) && !defined(SCORE_T_USE_DOUBLE)
 #include <emmintrin.h>
+#define FALCATA_DB_USE_SSE2 1
+#elif FALCATA_SSE2_NEON && !defined(SCORE_T_USE_DOUBLE)
 #define FALCATA_DB_USE_SSE2 1
 #else
 #define FALCATA_DB_USE_SSE2 0

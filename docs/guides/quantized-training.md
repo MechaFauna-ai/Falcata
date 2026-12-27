@@ -90,7 +90,7 @@ Reproducibility in Falcata depends on `device_type`, `quant_mode`, and `determin
 - **Single-GPU quantized training is run-to-run deterministic and cross-GPU bit-identical** (for the same Falcata version, dataset, seed, and single-GPU config), across both leaf-wise (`tree_growth="leaf_wise"`) and oblivious (`tree_growth="oblivious"`) trees, because all histogram sums are order-invariant integers and random draws (bagging, stochastic rounding, keyed `feature_fraction_bynode`) use deterministic counter-based RNGs — with these exceptions:
   - **`lambdarank` with `deterministic=False`**: its default CUDA gradient kernel uses floating-point `atomicAdd_block`; set `deterministic=True` to select its ordered gradient kernel.
   - **`honest=True` with `deterministic=False`**: estimation-set leaf re-estimation on CUDA uses floating-point atomics; set `deterministic=True` to use the ordered leaf-reduction path.
-  - **Multi-GPU (`num_gpu > 1`)**: never guaranteed deterministic (NCCL reduction order).
+  - **Multi-GPU (`num_gpu > 1`)**: quantized constant-Hessian data-parallel workloads (e.g., L2 regression) sum integer histograms identically across ranks and matched single-GPU bit-for-bit on measured runs, whereas variable-Hessian objectives, FP64 root/leaf reductions (`quant_train_renew_leaf=True`), and non-quantized floating-point reductions are not guaranteed bit-identical across runs or rank counts due to NCCL floating-point reduction order.
 
 ### 2. Non-Quantized CUDA Training (`quant_mode="none"`)
 
@@ -117,7 +117,7 @@ params = {
 
 Even with `deterministic=True`, the following modes are **not** guaranteed run-to-run bit-identical on CUDA:
 
-- **Multi-GPU training (`num_gpu > 1`)**: NCCL histogram all-reduce order can differ across runs and from single-GPU models.
+- **Non-quantized or variable-Hessian multi-GPU training (`num_gpu > 1`)**: floating-point NCCL reductions (including FP64 root statistics and renewed leaves) can differ across runs and rank counts; quantized constant-Hessian workloads sum integer histograms order-invariantly.
 - **Ranking objectives**: `lambdarank` with `deterministic=False` uses floating-point `atomicAdd_block` in its gradient kernel; `deterministic=True` selects its ordered kernel (`rank_xendcg`, `query_softmax`, and `yetirank` use zero-atomic block/two-pass reductions, though `config.h` lists ranking conservatively as an exception).
 - **Multi-target vector-leaf trees (`tree_mode="vector_leaf"`)** without quantization.
 - **Linear trees (`linear_tree=True`) & GBDT-PL (`linear_split_gain=True`)**: `nonquant_deterministic` does not cover `linear_tree=True` histogram accumulation on CUDA (the FP64 linear-tree Gram reduction itself is already a fixed-order deterministic reduction; Ozaki II Tensor Cores are selected purely for speed). Split-time GBDT-PL (`linear_split_gain=True`) bypasses quantized gradient discretization on CUDA and uses atomic-free FP64 normal equations.

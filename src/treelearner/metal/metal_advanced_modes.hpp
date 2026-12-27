@@ -1,0 +1,225 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifndef FALCATA_SRC_TREELEARNER_METAL_METAL_ADVANCED_MODES_HPP_
+#define FALCATA_SRC_TREELEARNER_METAL_METAL_ADVANCED_MODES_HPP_
+
+#ifdef USE_METAL
+
+#include <Falcata/config.h>
+#include <Falcata/dataset.h>
+#include <Falcata/tree.h>
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "../col_sampler.hpp"
+#include "metal_kernels.hpp"
+
+namespace Falcata {
+namespace metal {
+
+// ABI structs for Metal advanced mode compute shaders (naturally aligned).
+struct MetalLocalImpParams {
+  uint32_t num_leaves;
+  uint32_t num_active;
+  uint32_t hist_stride;
+  uint32_t compact_active;
+  uint32_t min_data_in_leaf;
+  uint32_t is_random;
+  uint32_t missing_imputation_seed;
+  uint32_t use_monotone;
+  uint32_t use_extra_trees;
+  uint32_t extra_seed;
+  uint32_t imp_tree_id_lo;
+  uint32_t imp_tree_id_hi;
+  uint32_t tree_ctr_lo;
+  uint32_t tree_ctr_hi;
+  uint32_t pad0;
+  uint32_t pad1;
+  float inv_scale_g_hi;
+  float inv_scale_g_lo;
+  float inv_scale_h_hi;
+  float inv_scale_h_lo;
+  float lambda_l1;
+  float lambda_l2;
+  float max_delta_step;
+  float path_smooth;
+  float min_sum_hessian;
+  float min_gain_to_split;
+  float pad_f0;
+  float pad_f1;
+};
+
+struct MetalEraHistParams {
+  uint32_t begin;
+  uint32_t count;
+  uint32_t N_pad;
+  uint32_t num_active;
+  uint32_t bin_stride;
+  uint32_t num_buckets;
+  uint32_t blocks_per_feat;
+  uint32_t implicit_iota;
+  uint32_t const_hess;
+  uint32_t dst_slot;
+  uint32_t pad0;
+  uint32_t pad1;
+};
+
+struct MetalEraSubParams {
+  uint32_t total_cells;
+  uint32_t parent_slot;
+  uint32_t smaller_slot;
+  uint32_t pad0;
+};
+
+struct MetalObliqueMinMaxParams {
+  uint32_t begin;
+  uint32_t count;
+  uint32_t N_pad;
+  uint32_t num_projs;
+  uint32_t implicit_iota;
+  uint32_t pad0;
+  uint32_t pad1;
+  uint32_t pad2;
+};
+
+struct MetalObliqueHistParams {
+  uint32_t begin;
+  uint32_t count;
+  uint32_t N_pad;
+  uint32_t num_projs;
+  uint32_t blocks_per_proj;
+  uint32_t implicit_iota;
+  uint32_t const_hess;
+  uint32_t pad0;
+};
+
+/*!
+ * \brief Returns Metal Shading Language (MSL) source for advanced training modes:
+ *        local_imputation / random_local_imputation split finding, per-era GPU
+ *        histograms & subtraction, and sparse_oblique projection minmax + hist128.
+ */
+const char* GetAdvancedModesMetalSource();
+
+/*!
+ * \brief Owns Metal compute pipelines and lazily allocated buffers for advanced
+ *        training modes (local_imputation, era_split_mode, sparse_oblique,
+ *        linear_tree) so standard Metal GBDT/RF pays zero extra memory or setup.
+ */
+class MetalAdvancedModes {
+ public:
+  MetalAdvancedModes();
+  ~MetalAdvancedModes();
+
+  MetalAdvancedModes(const MetalAdvancedModes&) = delete;
+  MetalAdvancedModes& operator=(const MetalAdvancedModes&) = delete;
+
+  /*! \brief Invalidate dataset-dependent cached GPU buffers and linear metadata. */
+  void ResetDataset();
+
+  /*! \brief Scan raw numerical columns for non-finite values (linear_tree=true). */
+  void InitLinearTree(const Dataset* train_data);
+
+  /*! \brief Fit per-leaf ridge regression models via LinearLeafSolver::SolveAndStore. */
+  void FitLinearLeaves(Tree* tree,
+                       const Dataset* train_data,
+                       const Config* config,
+                       bool is_refit,
+                       const score_t* gradients,
+                       const score_t* hessians,
+                       bool is_first_tree,
+                       const data_size_t* indices,
+                       const std::vector<data_size_t>& leaf_begin,
+                       const std::vector<data_size_t>& leaf_count) const;
+
+  /*! \brief Add piecewise-linear leaf predictions to out_score for partitioned rows. */
+  void AddLinearPredictionToScore(const Tree* tree,
+                                  const Dataset* train_data,
+                                  const data_size_t* indices,
+                                  const std::vector<data_size_t>& leaf_begin,
+                                  const std::vector<data_size_t>& leaf_count,
+                                  double* out_score) const;
+
+  /*!
+   * \brief Encode split_find_local_imputation_i32 on an active MTLComputeCommandEncoder.
+   *        Opaque void* pointers avoid exposing Objective-C types in pure C++ headers.
+   */
+  void EncodeLocalImputationSplit(void* encoder_ptr,
+                                  void* hist_g_buf,
+                                  void* hist_h_buf,
+                                  void* active_feats_buf,
+                                  void* feat_meta_buf,
+                                  void* split_leaves_buf,
+                                  void* split_out_buf,
+                                  const MetalLocalImpParams& params);
+
+  /*!
+   * \brief Train a full leaf-wise era-splitting tree using GPU per-era histogram
+   *        accumulation + sibling subtraction and exact double-precision era scoring
+   *        (mean, boltzmann, directional, directional_gain).
+   */
+  void TrainEraSplitMetal(Tree* tree,
+                          const Dataset* train_data,
+                          const Config* config,
+                          ColSampler* col_sampler,
+                          const score_t* gradients,
+                          const score_t* hessians,
+                          bool is_constant_hessian,
+                          double root_sum_g,
+                          double root_sum_h,
+                          uint32_t gpu_num_features,
+                          uint32_t n_pad,
+                          bool has_col_bins,
+                          const std::vector<int32_t>& feat_to_gpu,
+                          const std::vector<int32_t>& gpu_to_feat,
+                          const std::vector<int32_t>& wide_feats,
+                          const std::vector<std::vector<uint32_t>>& wide_cols,
+                          void* col_bins_buf,
+                          const uint8_t* col_bins_ptr,
+                          void* indices_a_buf,
+                          data_size_t* indices_a_ptr,
+                          data_size_t* scratch_indices,
+                          std::vector<data_size_t>* leaf_begin,
+                          std::vector<data_size_t>* leaf_count,
+                          bool* root_implicit_iota,
+                          bool* indices_sorted_per_leaf,
+                          int* out_cur_depth);
+
+  /*!
+   * \brief Train a leaf-wise sparse oblique tree using GPU projection minmax +
+   *        128-bin histograms for large nodes and exact double-precision evaluation
+   *        for small/exact nodes + MHLD supervised directions.
+   */
+  void TrainSparseObliqueMetal(Tree* tree,
+                               const Dataset* train_data,
+                               const Config* config,
+                               ColSampler* col_sampler,
+                               uint64_t tree_counter,
+                               const score_t* gradients,
+                               const score_t* hessians,
+                               bool is_constant_hessian,
+                               double root_sum_g,
+                               double root_sum_h,
+                               void* indices_a_buf,
+                               data_size_t* indices_a_ptr,
+                               data_size_t* scratch_indices,
+                               std::vector<data_size_t>* leaf_begin,
+                               std::vector<data_size_t>* leaf_count,
+                               bool* root_implicit_iota,
+                               bool* indices_sorted_per_leaf,
+                               int* out_cur_depth);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace metal
+}  // namespace Falcata
+
+#endif  // USE_METAL
+
+#endif  // FALCATA_SRC_TREELEARNER_METAL_METAL_ADVANCED_MODES_HPP_

@@ -58,7 +58,7 @@ uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
         : std::max<size_t>(bytes, std::max<size_t>(4096, host_caps[s] * 2));
     if (host_slots[s] != nullptr) {
       if (host_pinned[s]) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(host_slots[s]));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(host_slots[s]));
       } else {
         ::operator delete[](host_slots[s], std::align_val_t{16});
       }
@@ -77,7 +77,7 @@ uint8_t* CUDAColumnData::ScoreNodeStaging::AcquireHostSlot(
       }
     }
     void* ptr = nullptr;
-    if (can_async && cudaHostAlloc(&ptr, new_cap, cudaHostAllocDefault) == cudaSuccess) {
+    if (can_async && AllocatePinnedHost(&ptr, new_cap) == cudaSuccess) {
       host_slots[s] = static_cast<uint8_t*>(ptr);
       host_caps[s] = new_cap;
       host_pinned[s] = true;
@@ -171,7 +171,7 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
     }
     if (host_slots[i] != nullptr) {
       if (host_pinned[i]) {
-        (void)cudaFreeHost(host_slots[i]);
+        (void)FreePinnedHost(host_slots[i]);
       } else {
         ::operator delete[](host_slots[i], std::align_val_t{16});
       }
@@ -231,6 +231,8 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
   // a non-blocking stream. Already-pinned host columns (e.g. from CHAllocator)
   // issue direct cudaMemcpyAsync with zero host staging memcpy or cudaHostAlloc;
   // pageable or tiny (<64 KiB) columns pack into a double-buffered staging ring.
+  // Where the device shares the host's memory, pageable columns copy directly too:
+  // packing them first would move the same bytes through the same DRAM twice.
   constexpr size_t kBatchBytes = size_t{64} << 20;
   constexpr size_t kColumnAlignment = 256;  // preserve cudaMalloc alignment for each column
   constexpr size_t kMaxColumnBytes = kBatchBytes;
@@ -239,6 +241,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     return false;
   }
 
+  const bool shares_host_memory = CUDADeviceSharesHostMemory(gpu_device_id_);
   std::vector<size_t> column_bytes;
   std::vector<size_t> offsets(1, 0);
   std::vector<uint8_t> col_is_pinned(num_columns_, 0);
@@ -257,7 +260,9 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     const size_t aligned_bytes = (bytes + kColumnAlignment - 1) / kColumnAlignment * kColumnAlignment;
     offsets.push_back(offsets.back() + aligned_bytes);
     cudaPointerAttributes attr;
-    if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
+    if (shares_host_memory) {
+      col_is_pinned[c] = 1;
+    } else if (cudaPointerGetAttributes(&attr, column_data[c]) == cudaSuccess) {
       if (attr.type == cudaMemoryTypeHost) {
         col_is_pinned[c] = 1;
       }
@@ -323,7 +328,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
         }
         if (stage[b] != nullptr) {
           if (pinned[b]) {
-            (void)cudaFreeHost(stage[b]);
+            (void)FreePinnedHost(stage[b]);
           } else {
             delete[] stage[b];
           }
@@ -354,7 +359,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     for (int b = 0; b < res.num_bufs; ++b) {
       void* ptr = nullptr;
       if (try_pin_stage &&
-          cudaHostAlloc(&ptr, max_packed_batch_bytes, cudaHostAllocDefault) == cudaSuccess) {
+          AllocatePinnedHost(&ptr, max_packed_batch_bytes) == cudaSuccess) {
         res.stage[b] = static_cast<uint8_t*>(ptr);
         res.pinned[b] = true;
       } else {

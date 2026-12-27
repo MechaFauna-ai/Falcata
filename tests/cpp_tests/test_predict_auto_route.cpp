@@ -9,11 +9,28 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <vector>
 
+#include "../../src/boosting/predict_device_router.hpp"
 #include "../../src/compressor/auto_compressor.hpp"
 
 namespace {
+
+TEST(PredictHostFamily, ReadsSysfsWithoutCUDA) {
+  std::istringstream thor("Tegra\n");
+  std::istringstream older("Tegra");
+  std::istringstream arm_server("Grace\n");
+  std::istringstream missing;
+  missing.setstate(std::ios::failbit);
+  std::istringstream partial("TegraX");
+  EXPECT_TRUE(Falcata::IsTegraFamily(thor));
+  EXPECT_TRUE(Falcata::IsTegraFamily(older));
+  EXPECT_FALSE(Falcata::IsTegraFamily(arm_server));
+  EXPECT_FALSE(Falcata::IsTegraFamily(missing));
+  EXPECT_FALSE(Falcata::IsTegraFamily(partial));
+}
 
 BoosterHandle TrainSmallRegressionBooster(int32_t nrow, int32_t ncol, int n_rounds) {
   std::vector<float> X(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));
@@ -293,4 +310,218 @@ TEST(PredictAutoRoute, SmallBatchCpuCandidateScoringRespectsCrossover) {
   // Small calibration set (cal_rows < 8 or < 16) falls back cleanly to available sizes.
   EXPECT_DOUBLE_EQ(ScoreSmallBatchCpuCandidate(cand_a, 32, 4), 20e-6);
   EXPECT_NEAR(ScoreSmallBatchCpuCandidate(cand_a, 32, 12), std::sqrt(20e-6 * 120e-6), 1e-15);
+}
+
+TEST(PredictAutoRoute, MetalAutoPredictManyAndEnsembleTrain) {
+  constexpr int32_t kRows = 2000;
+  constexpr int32_t kCols = 8;
+  constexpr int kRounds = 30;
+  BoosterHandle booster = TrainSmallRegressionBooster(500, kCols, kRounds);
+  ASSERT_NE(booster, nullptr);
+
+  std::vector<float> X(static_cast<size_t>(kRows) * kCols);
+  for (int32_t i = 0; i < kRows; ++i) {
+    for (int32_t j = 0; j < kCols; ++j) {
+      X[static_cast<size_t>(i) * kCols + j] = static_cast<float>(((i * 17 + j * 31) % 89) - 44) * 0.05f;
+    }
+  }
+
+  std::vector<double> ref_normal(kRows), ref_leaf(static_cast<size_t>(kRows) * kRounds);
+  int64_t ref_len = 0;
+  ASSERT_EQ(FLC_BoosterPredictForMat(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                     C_API_PREDICT_NORMAL, 0, -1, "", &ref_len, ref_normal.data()),
+            0);
+  ASSERT_EQ(ref_len, kRows);
+  ASSERT_EQ(FLC_BoosterPredictForMat(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                     C_API_PREDICT_LEAF_INDEX, 0, -1, "", &ref_len, ref_leaf.data()),
+            0);
+  ASSERT_EQ(ref_len, static_cast<int64_t>(kRows) * kRounds);
+
+  int has_metal = 0;
+  ASSERT_EQ(FLC_HasMetalPredictor(&has_metal), 0);
+
+  std::vector<double> out(kRows, 0.0);
+  int64_t out_len = 0;
+  int used_cuda = -1;
+
+  // Invalid device_mode=4 rejected in both Metal and non-Metal builds.
+  EXPECT_EQ(FLC_BoosterPredictForMatAuto(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                         C_API_PREDICT_NORMAL, 0, -1, "", 4, 1, nullptr,
+                                         &used_cuda, nullptr, &out_len, out.data()),
+            -1);
+
+  if (has_metal) {
+    // Auto (device_mode=0) on large batch routes to Metal and matches CPU bit-for-bit with deterministic=1.
+    ASSERT_EQ(FLC_BoosterPredictForMatAuto(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                           C_API_PREDICT_NORMAL, 0, -1, "", 0, 1, nullptr,
+                                           &used_cuda, nullptr, &out_len, out.data()),
+              0);
+    EXPECT_EQ(used_cuda, 0);
+    EXPECT_EQ(out_len, kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      EXPECT_DOUBLE_EQ(out[i], ref_normal[i]);
+    }
+
+    // Explicit Metal (device_mode=3) normal + leaf index bit-exact with deterministic=1.
+    std::fill(out.begin(), out.end(), 0.0);
+    ASSERT_EQ(FLC_BoosterPredictForMatAuto(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                           C_API_PREDICT_NORMAL, 0, -1, "", 3, 1, nullptr,
+                                           &used_cuda, nullptr, &out_len, out.data()),
+              0);
+    EXPECT_EQ(used_cuda, 0);
+    EXPECT_EQ(out_len, kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      EXPECT_DOUBLE_EQ(out[i], ref_normal[i]);
+    }
+
+    std::vector<double> out_leaf(static_cast<size_t>(kRows) * kRounds, -1.0);
+    ASSERT_EQ(FLC_BoosterPredictForMatAuto(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                           C_API_PREDICT_LEAF_INDEX, 0, -1, "", 3, 1, nullptr,
+                                           nullptr, nullptr, &out_len, out_leaf.data()),
+              0);
+    EXPECT_EQ(out_len, static_cast<int64_t>(kRows) * kRounds);
+    for (size_t i = 0; i < ref_leaf.size(); ++i) {
+      EXPECT_DOUBLE_EQ(out_leaf[i], ref_leaf[i]);
+    }
+
+    // FLC_BoostersPredictForMatMetal with 2 jobs (same booster, different iteration ranges).
+    std::vector<double> out0(kRows, 0.0), out1(kRows, 0.0);
+    BoosterHandle handles[2] = {booster, booster};
+    const void* datas[2] = {X.data(), X.data()};
+    int32_t nrows[2] = {kRows, kRows};
+    int32_t ncols[2] = {kCols, kCols};
+    int row_majors[2] = {1, 1};
+    int starts[2] = {0, 5};
+    int nums[2] = {kRounds, 10};
+    double* outs[2] = {out0.data(), out1.data()};
+    int64_t lens[2] = {0, 0};
+    ASSERT_EQ(FLC_BoostersPredictForMatMetal(2, handles, datas, C_API_DTYPE_FLOAT32, nrows, ncols, row_majors,
+                                             C_API_PREDICT_NORMAL, starts, nums, "", 1, outs, lens),
+              0);
+    EXPECT_EQ(lens[0], kRows);
+    EXPECT_EQ(lens[1], kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      EXPECT_DOUBLE_EQ(out0[i], ref_normal[i]);
+    }
+
+    // FLC_EnsembleTrainMetalEx3 + FLC_BoosterPredictEnsembleAggMetal
+    std::vector<float> y(kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      y[i] = X[static_cast<size_t>(i) * kCols] - 0.5f * X[static_cast<size_t>(i) * kCols + 1];
+    }
+    DatasetHandle ds = nullptr;
+    ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1, "verbose=-1", nullptr, &ds), 0);
+    ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kRows, C_API_DTYPE_FLOAT32), 0);
+    BoosterHandle ens_b[2] = {nullptr, nullptr};
+    int best_iters[2] = {0, 0};
+    int stats_i[7] = {};
+    double stats_d[3] = {};
+    int row_pol[2] = {0, 0};
+    int fold_m[2] = {-1, -1};
+    double row_p[2] = {1.0, 1.0};
+    int row_s[2] = {1, 1};
+    uint32_t seeds[2] = {7u, 11u};
+    int max_it[2] = {-1, -1};
+    ASSERT_EQ(FLC_EnsembleTrainMetalEx3(ds, "objective=regression num_leaves=15 learning_rate=0.1 verbose=-1",
+                                        2, nullptr, row_pol, fold_m, row_p, row_s, seeds, max_it,
+                                        nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, nullptr, 0, 10, 0, 0, 0, 0, 0, 0.0,
+                                        ens_b, best_iters, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
+                                        stats_i, stats_d, nullptr),
+              0);
+    EXPECT_EQ(stats_i[0], 2);
+    BoosterHandle strided = nullptr;
+    ASSERT_EQ(FLC_EnsembleMergeBoosters(ens_b, 2, nullptr, nullptr, 1, &strided), 0);
+    std::vector<double> agg_out(kRows, 0.0);
+    int64_t agg_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictEnsembleAggMetal(strided, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                                 0, -1, "", 1, 0, 0, 0, nullptr, nullptr, nullptr, nullptr,
+                                                 agg_out.data(), &agg_len),
+              0);
+    EXPECT_EQ(agg_len, kRows);
+    // Verify bit-exact parity against CPU raw prediction + FLC_EnsembleAggregatePredictions.
+    std::vector<double> raw_cpu(static_cast<size_t>(kRows) * 2, 0.0);
+    int64_t raw_len = 0;
+    ASSERT_EQ(FLC_BoosterPredictForMat(strided, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                       C_API_PREDICT_RAW_SCORE, 0, -1, "", &raw_len, raw_cpu.data()),
+              0);
+    ASSERT_EQ(raw_len, static_cast<int64_t>(kRows) * 2);
+    std::vector<double> agg_cpu(kRows, 0.0);
+    ASSERT_EQ(FLC_EnsembleAggregatePredictions(raw_cpu.data(), kRows, 2, 0, 0, 0,
+                                               nullptr, nullptr, nullptr, 0, 0, nullptr, 1, agg_cpu.data()),
+              0);
+    for (int32_t i = 0; i < kRows; ++i) {
+      EXPECT_DOUBLE_EQ(agg_out[i], agg_cpu[i]);
+    }
+
+    // Native device resolution, auto max_bin, spec routing, and Metal-filtered family catalog.
+    int64_t dev_len = 0;
+    ASSERT_EQ(FLC_ResolveDeviceType("auto", 0, &dev_len, nullptr), 0);
+    std::string dev_buf(static_cast<size_t>(dev_len), '\0');
+    ASSERT_EQ(FLC_ResolveDeviceType("auto", dev_len, &dev_len, &dev_buf[0]), 0);
+    EXPECT_STREQ(dev_buf.c_str(), "metal");
+
+    int max_bin_metal = 0;
+    ASSERT_EQ(FLC_EnsembleAutoMaxBinEx(5000, 16, "metal", &max_bin_metal), 0);
+    EXPECT_EQ(max_bin_metal, 255);
+
+    int64_t spec_dev_len = 0;
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "linear_tree=true num_leaves=15", 0, &spec_dev_len, nullptr), 0);
+    std::string spec_dev_buf(static_cast<size_t>(spec_dev_len), '\0');
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "linear_tree=true num_leaves=15",
+                                            spec_dev_len, &spec_dev_len, &spec_dev_buf[0]), 0);
+    EXPECT_STREQ(spec_dev_buf.c_str(), "metal");
+
+    int64_t obliv_dev_len = 0;
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "tree_growth=oblivious max_depth=6", 0, &obliv_dev_len, nullptr), 0);
+    std::string obliv_dev_buf(static_cast<size_t>(obliv_dev_len), '\0');
+    ASSERT_EQ(FLC_EnsembleResolveSpecDevice("metal", "tree_growth=oblivious max_depth=6",
+                                            obliv_dev_len, &obliv_dev_len, &obliv_dev_buf[0]), 0);
+    EXPECT_STREQ(obliv_dev_buf.c_str(), "metal");
+
+    int64_t fam_len = 0;
+    ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
+                                                     "", "metal", 0, &fam_len, nullptr), 0);
+    std::string fam_json(static_cast<size_t>(fam_len), '\0');
+    ASSERT_EQ(FLC_EnsembleDiverseFamiliesAdaptiveEx2("binary", "standard", 0, 1, 1, 0.2, 5000, 5, 500, 100, 20,
+                                                     "", "metal", fam_len, &fam_len, &fam_json[0]), 0);
+    EXPECT_NE(fam_json.find("oblivious_d6"), std::string::npos);
+    EXPECT_NE(fam_json.find("local_imputation"), std::string::npos);
+
+    EXPECT_EQ(FLC_BoosterFree(strided), 0);
+    EXPECT_EQ(FLC_BoosterFree(ens_b[0]), 0);
+    EXPECT_EQ(FLC_BoosterFree(ens_b[1]), 0);
+    EXPECT_EQ(FLC_DatasetFree(ds), 0);
+  } else {
+    // Non-Metal build: explicit Metal entry points fail cleanly without crashing.
+    EXPECT_EQ(FLC_BoosterPredictForMatAuto(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                           C_API_PREDICT_NORMAL, 0, -1, "", 3, 1, nullptr,
+                                           &used_cuda, nullptr, &out_len, out.data()),
+              -1);
+    BoosterHandle handles[1] = {booster};
+    const void* datas[1] = {X.data()};
+    int32_t nrows[1] = {kRows};
+    int32_t ncols[1] = {kCols};
+    int row_majors[1] = {1};
+    int starts[1] = {0};
+    int nums[1] = {-1};
+    double* outs[1] = {out.data()};
+    int64_t lens[1] = {0};
+    EXPECT_EQ(FLC_BoostersPredictForMatMetal(1, handles, datas, C_API_DTYPE_FLOAT32, nrows, ncols, row_majors,
+                                             C_API_PREDICT_NORMAL, starts, nums, "", 1, outs, lens),
+              -1);
+    EXPECT_EQ(FLC_BoosterPredictEnsembleAggMetal(booster, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+                                                 0, -1, "", 1, 0, 0, 0, nullptr, nullptr, nullptr, nullptr,
+                                                 out.data(), &out_len),
+              -1);
+    BoosterHandle ens_b[1] = {nullptr};
+    EXPECT_EQ(FLC_EnsembleTrainMetalEx3(nullptr, "", 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, nullptr, 0, 5, 0, 0, 0, 0, 0, 0.0,
+                                        ens_b, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr,
+                                        nullptr, nullptr, nullptr),
+              -1);
+  }
+
+  EXPECT_EQ(FLC_BoosterFree(booster), 0);
 }

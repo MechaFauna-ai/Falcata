@@ -179,12 +179,14 @@ void Booster::CheckDatasetResetConfig(
   if ((new_param.count("device_type") || new_param.count("device")) &&
       new_config.device_type != old_config.device_type &&
       (new_config.device_type == std::string("cuda") ||
-       old_config.device_type == std::string("cuda"))) {
-    // CUDA needs device-specific metadata baked in at construction; switching
-    // a Dataset to/from cuda after the fact leaves cuda_metadata_ unset and
-    // SIGSEGVs. cpu is the only other device type, so guarding the cuda case
-    // covers every switch.
-    Log::Fatal("Cannot change device_type to/from cuda after constructed Dataset handle.");
+       old_config.device_type == std::string("cuda") ||
+       new_config.device_type == std::string("metal") ||
+       old_config.device_type == std::string("metal"))) {
+    // CUDA/Metal need device-specific dataset layout baked in at construction;
+    // switching a Dataset to/from cuda or metal after construction is unsupported.
+    Log::Fatal("Cannot change device_type to/from %s after constructed Dataset handle.",
+               (new_config.device_type == std::string("cuda") ||
+                old_config.device_type == std::string("cuda")) ? "cuda" : "metal");
   }
   if (new_param.count("max_bin") &&
       new_config.max_bin != old_config.max_bin) {
@@ -440,7 +442,15 @@ void Booster::ResetConfig(const char* parameters) {
         "eval_at", "multi_error_top_k", "auc_mu_weights",
         "fairness_threshold", "fairness_decision_threshold",
         "dist_family", "distribution", "dist_type"};
-    // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_
+    // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_.
+    // Skipping a redundant objective="none" -> "none" reset also keeps Booster.update(fobj=...) zero-overhead.
+    const bool objective_unchanged_none =
+        param.size() == 1 && param.count("objective") > 0 &&
+        config_.objective == previous_config.objective &&
+        config_.objective == "none" && objective_fun_ == nullptr;
+    if (objective_unchanged_none) {
+      return;
+    }
     const bool rebuild_objective =
         param.count("objective") > 0 || (train_data_ != nullptr && ResetsAnyOf(param, kObjectiveParameters));
     const bool rebuild_metrics =

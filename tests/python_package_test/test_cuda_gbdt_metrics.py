@@ -1,12 +1,13 @@
 # coding: utf-8
 """gbdt on CUDA must report the metric of its predictions, whether its objective runs on the device or the host.
 
-The CUDA metrics convert the raw score only through a CUDA objective (ConvertOutputCUDA). GOSS, objectives without a
-CUDA kernel (cross_entropy, tweedie, ...) and custom objectives keep the host objective, and with it the host
-metrics; a CUDA metric beside a host objective evaluated the raw scores (binary_logloss 0.999 for 0.324). Each case
-trains on CUDA and on the CPU, and the train and valid metrics of both must match the metric computed with numpy
-from predict(). The reset cases change the objective of a live booster (reset_parameter, and update(fobj=...), which
-resets the objective to "none") between a device and a host objective: the metrics must follow the new objective.
+The CUDA metrics convert the raw score only through a CUDA objective (ConvertOutputCUDA). GBDT and DART with GOSS now
+run on the device objective and CUDA metrics; RF+GOSS, objectives without a CUDA kernel, and custom objectives keep
+the host objective, and with it the host metrics (a CUDA metric beside a host objective evaluated the raw scores, e.g.
+binary_logloss 0.999 for 0.324). Each case trains on CUDA and on the CPU, and the train and valid metrics of both must
+match the metric computed with numpy from predict(). The reset cases change the objective of a live booster
+(reset_parameter, and update(fobj=...), which resets the objective to "none") between a device and a host objective:
+the metrics must follow the new objective.
 """
 
 import hashlib
@@ -120,7 +121,7 @@ def _numpy_metric(metric, y, pred, groups):
 @pytest.mark.parametrize(
     ("sample", "objective", "label", "metric"),
     [
-        # GOSS keeps the host objective
+        # GOSS runs on the device objective with CUDA metrics for built-in CUDA objectives
         ("goss", "binary", "binary", "binary_logloss"),
         ("goss", "binary", "binary", "binary_error"),
         ("goss", "multiclass", "multi", "multi_logloss"),
@@ -131,7 +132,7 @@ def _numpy_metric(metric, y, pred, groups):
         ("goss", "cross_entropy", "prob", "cross_entropy"),
         ("goss", "cross_entropy", "binary", "binary_logloss"),
         ("goss", "lambdarank", "rank", "ndcg"),
-        # objectives without a CUDA kernel keep the host objective without GOSS too
+        # built-in objectives without GOSS (device objective + CUDA metrics)
         ("none", "cross_entropy", "binary", "binary_logloss"),
         ("none", "tweedie", "count", "tweedie"),
         ("none", "tweedie", "count", "l2"),

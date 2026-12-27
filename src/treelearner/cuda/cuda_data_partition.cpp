@@ -71,10 +71,10 @@ CUDADataPartition::~CUDADataPartition() {
     CUDASUCCESS_OR_FATAL(cudaEventDestroy(aggregate_done_event_));
   }
   if (pinned_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_split_info_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
   }
   if (pinned_post_prune_map_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_map_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_map_));
   }
   ReleaseSeqEvalStaging();
 }
@@ -310,7 +310,7 @@ void CUDADataPartition::EnsurePinnedSplitInfoCapacity(const size_t num_ints) {
     return;
   }
   if (pinned_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_split_info_));
+    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
   }
   const size_t capacity = std::max(num_ints, static_cast<size_t>(num_leaves_ / 2 + 2) * 18);
   AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_split_info_), capacity * sizeof(int), __FILE__, __LINE__);

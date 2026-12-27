@@ -30,6 +30,15 @@ namespace Falcata {
 
 namespace {
 
+constexpr bool RegisterHistogramEligible(bool enabled, bool has_features, uint32_t max_bins) {
+  return enabled && has_features && max_bins <= 8;
+}
+
+static_assert(RegisterHistogramEligible(true, true, 8));
+static_assert(!RegisterHistogramEligible(true, true, 9));
+static_assert(!RegisterHistogramEligible(false, true, 8));
+static_assert(!RegisterHistogramEligible(true, false, 0));
+
 // FALCATA_CONSTRUCT_COMPACT_QUANT: enable the compact column view for quantized
 // training (default ON). The compact view materializes ONLY the tree's sampled
 // columns into a row-major-in-partition bin matrix and feeds the SAME discretized
@@ -130,7 +139,7 @@ CUDAHistogramConstructor::~CUDAHistogramConstructor() {
     gpuAssert(cudaEventDestroy(prev_tree_done_event_), __FILE__, __LINE__);
   }
   if (prefill_pinned_ != nullptr) {
-    gpuAssert(cudaFreeHost(prefill_pinned_), __FILE__, __LINE__);
+    gpuAssert(FreePinnedHost(prefill_pinned_), __FILE__, __LINE__);
   }
 }
 
@@ -192,7 +201,8 @@ void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, co
       max_num_bin = num_bin;
     }
   }
-  construct_reg_bins_ = reg_hist_enabled && max_num_bin <= 8 && !feature_num_bins_.empty();
+  construct_reg_bins_ = RegisterHistogramEligible(reg_hist_enabled, !feature_num_bins_.empty(), max_num_bin);
+  fixed_hist_planes_ = GetCUDAHardware().integrated;
 }
 
 void LaunchInterleaveGradHessKernel(
@@ -1263,9 +1273,9 @@ void CUDAHistogramConstructor::LaunchCompactFill(
       // grow pinned staging (rare; sizes are KB-scale)
       const size_t need = ((*pin_off + bytes) * 2 + 4095) & ~static_cast<size_t>(4095);
       void* fresh = nullptr;
-      CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, need, cudaHostAllocDefault));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, need));
       if (prefill_pinned_ != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(prefill_pinned_));
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(prefill_pinned_));
       }
       prefill_pinned_ = fresh;
       prefill_pinned_bytes_ = need;
@@ -2330,9 +2340,9 @@ void CUDAHistogramConstructor::PrefillNextCompactView(
   if (total_pinned_bytes > prefill_pinned_bytes_) {
     const size_t need = (total_pinned_bytes * 2 + 4095) & ~static_cast<size_t>(4095);
     void* fresh = nullptr;
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(&fresh, need, cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&fresh, need));
     if (prefill_pinned_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(prefill_pinned_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(prefill_pinned_));
     }
     prefill_pinned_ = fresh;
     prefill_pinned_bytes_ = need;
@@ -2733,7 +2743,7 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
 // INVARIANT (quantized training): both regimes feed every kernel the same bin values for the same sampled columns,
 // and the quantized histograms are integer sums (order-invariant), so a tree trains to the same bytes in either
 // regime. Switching regimes between trees -- a feature_fraction change does -- is therefore legal at any tree and
-// never changes the model (tests/python_package_test/test_colmajor_direct.py
+// never changes the model (tests/cpp_tests/test_colmajor_direct.cpp
 // checks it). Float histograms are not order-invariant: non-quantized training takes the mask regime only where every
 // tree samples every column (the same kernels either way), see ViewMaskWanted.
 // The tree learner chooses (ChooseViewRegime: FalcataPlan::view_mode / view_mask_ff / view_pair_rule, the memory
@@ -3214,10 +3224,13 @@ if ((global_num_data_in_smaller_leaf <= min_data_in_leaf_ || sum_hessians_in_sma
     (global_num_data_in_larger_leaf <= min_data_in_leaf_ || sum_hessians_in_larger_leaf <= min_sum_hessian_in_leaf_)) {
     return;
   }
-  LaunchConstructHistogramKernel(cuda_smaller_leaf_splits, num_data_in_smaller_leaf, num_bits_in_histogram_bins);
+  if (num_data_in_smaller_leaf > 0) {
+    LaunchConstructHistogramKernel(cuda_smaller_leaf_splits, num_data_in_smaller_leaf, num_bits_in_histogram_bins);
+  }
   // Record completion on cuda_stream_ instead of a device-wide sync. The best split
-  // finder waits on this event before reading the smaller-leaf histogram, so the host
-  // is not stalled here (see CUDABestSplitFinder::FindBestSplitsForLeaf).
+  // finder (and NCCLReduceHistogram when multi-GPU is active) waits on this event
+  // before reading the smaller-leaf histogram, so even a rank with 0 local rows
+  // records the event cleanly and contributes its zeroed histogram slot.
   CUDASUCCESS_OR_FATAL(cudaEventRecord(construct_done_events_[active_pipeline_], current_stream()));
 }
 
