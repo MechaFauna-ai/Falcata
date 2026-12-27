@@ -531,6 +531,43 @@ int FLC_EnsembleScoreStage1OOF(
   API_END();
 }
 
+int FLC_RankNormalizeCols(
+    const double* X,
+    int64_t n_rows,
+    int n_cols,
+    int num_threads,
+    double* out) {
+  API_BEGIN();
+  Falcata::RankNormalizeCols(X, n_rows, n_cols, num_threads, out);
+  API_END();
+}
+
+int FLC_EnsembleEvalOOFLoss(
+    const double* preds,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int num_classes,
+    int task_kind,
+    int is_prob,
+    int metric_kind,
+    double* out_loss) {
+  API_BEGIN();
+  Falcata::EvalOOFLoss(
+      preds, y, sample_weight, n_rows, num_classes, task_kind, is_prob, metric_kind, out_loss);
+  API_END();
+}
+
+int FLC_EnsembleInterleaveByArchetype(
+    const int32_t* archetype_ids,
+    const uint8_t* is_deferred,
+    int n_items,
+    int32_t* out_order) {
+  API_BEGIN();
+  Falcata::InterleaveByArchetype(archetype_ids, is_deferred, n_items, out_order);
+  API_END();
+}
+
 int FLC_OptimizeBinaryThreshold(
     const double* scores,
     const double* y,
@@ -586,8 +623,8 @@ int FLC_EnsembleSelectAndMerge(
     Log::Fatal("FLC_EnsembleSelectAndMerge: n_rows (%" PRId64 ") and n_families (%d) must be > 0",
                n_rows, n_families);
   }
-  if (method_kind < 0 || method_kind > 15) {
-    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..15)", method_kind);
+  if (method_kind < 0 || method_kind > 16) {
+    Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..16)", method_kind);
   }
   const bool bin = (is_binary != 0);
   if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
@@ -600,10 +637,10 @@ int FLC_EnsembleSelectAndMerge(
   // Validate finite OOF/labels and finite non-negative sample weights across ALL selector methods.
   Falcata::detail::ValidateSelectorInputs(oof_raw, y, sample_weight, n_rows, M, nthreads, "FLC_EnsembleSelectAndMerge");
 
-  // Scale raw OOF margins by sigmoid if sigmoid != 1.0 (zero-copy when sig_scale == 1.0).
+  // Scale raw OOF margins by sigmoid if sigmoid != 1.0 (zero-copy when sig_scale == 1.0 or rank_mean).
   std::vector<double> scaled_buf;
   const double* X_raw = oof_raw;
-  if (bin && sig_scale != 1.0) {
+  if (bin && sig_scale != 1.0 && method_kind != 16) {
     scaled_buf.resize(N * M);
     const int sc_threads = (n_rows >= 4096) ? nthreads : 1;
     #pragma omp parallel for num_threads(sc_threads) schedule(static)
@@ -616,7 +653,7 @@ int FLC_EnsembleSelectAndMerge(
   std::vector<double> w(M, 0.0);
   double intercept = 0.0;
   double best_alpha = std::numeric_limits<double>::quiet_NaN();
-  int pred_space = 0;  // 0 = raw, 1 = prob
+  int pred_space = 0;  // 0 = raw, 1 = prob, 2 = rank
 
   // Native regression OOF extrapolation guard: for learned/ranked selectors (!bin && method_kind != 1 "mean"),
   // exclude any candidate family whose OOF predictions explode beyond [y_min - 1.5*span, y_max + 1.5*span]
@@ -815,6 +852,10 @@ int FLC_EnsembleSelectAndMerge(
       w_sel[j] *= platt_scale;
     }
     intercept = align_bias ? platt_bias : 0.0;
+  } else if (method_kind == 16) {
+    // rank_mean: uniform mean of exact tie-averaged normalized column ranks (binary ranking diagnostic).
+    std::fill(w_sel.begin(), w_sel.end(), 1.0 / static_cast<double>(Ms));
+    pred_space = 2;
   } else {
     // pr_auc_blend (13) / auc_blend (14) / roc_auc_optimal (15): leak-free nested-CV + fold-bagged
     // binary ranking blend compiled into one flat calibrated Booster.
@@ -839,69 +880,83 @@ int FLC_EnsembleSelectAndMerge(
   // Compute combined OOF predictions ONCE in parallel for both OOF loss and optional threshold optimization.
   std::vector<double> oof_comb(N, 0.0);
   std::vector<double> oof_probs;
-  const bool need_probs = bin && (threshold_metric >= 0 && out_threshold_stats != nullptr);
+  const bool need_probs = bin && (pred_space != 2) && (threshold_metric >= 0 && out_threshold_stats != nullptr);
   if (need_probs) {
     oof_probs.resize(N, 0.0);
   }
-  double sum_loss = 0.0;
-  double sum_w_eval = 0.0;
-  {
-    const int e_threads = (n_rows >= 4096) ? nthreads : 1;
-    std::vector<double> tl(static_cast<size_t>(e_threads), 0.0);
-    std::vector<double> tw(static_cast<size_t>(e_threads), 0.0);
-    #pragma omp parallel num_threads(e_threads)
-    {
-      const int tid = omp_get_thread_num();
-      double ll = 0.0, lw = 0.0;
-      #pragma omp for schedule(static)
-      for (int64_t i = 0; i < n_rows; ++i) {
-        const double* row = X_raw + static_cast<size_t>(i) * M;
-        double acc = intercept;
-        if (pred_space == 1) {
-          for (size_t j = 0; j < M; ++j) {
-            if (w[j] == 0.0) continue;
-            const double z = row[j];
-            const double pj = (z >= 0.0) ? (1.0 / (1.0 + std::exp(-z))) : (std::exp(z) / (1.0 + std::exp(z)));
-            acc += pj * w[j];
-          }
-          const double p = std::min(1.0 - 1e-15, std::max(1e-15, acc));
-          oof_comb[static_cast<size_t>(i)] = p;
-          if (need_probs) oof_probs[static_cast<size_t>(i)] = p;
-          const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-          const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
-          ll += wi * (-(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p)));
-          lw += wi;
-        } else {
-          for (size_t j = 0; j < M; ++j) {
-            if (w[j] != 0.0) acc += row[j] * w[j];
-          }
-          oof_comb[static_cast<size_t>(i)] = acc;
-          const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-          if (bin) {
-            const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
-            const double sp = (acc >= 0.0) ? (acc + std::log1p(std::exp(-acc))) : std::log1p(std::exp(acc));
-            ll += wi * (sp - yi * acc);
-            if (need_probs) {
-              oof_probs[static_cast<size_t>(i)] =
-                  (acc >= 0.0) ? (1.0 / (1.0 + std::exp(-acc))) : (std::exp(acc) / (1.0 + std::exp(acc)));
-            }
-          } else {
-            const double diff = acc - y[i];
-            ll += wi * diff * diff;
-          }
-          lw += wi;
-        }
+  double oof_metric = 0.0;
+  if (pred_space == 2) {
+    Falcata::detail::ComputeUniformRankMeanScores(X_raw, n_rows, n_families, num_threads, oof_comb.data());
+    std::vector<int64_t> order_buf;
+    oof_metric = Falcata::detail::ComputeNegROCAUC(
+        oof_comb.data(), y, sample_weight, n_rows, &order_buf);
+    if (out_threshold_stats != nullptr) {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      for (int t = 0; t < 4; ++t) {
+        out_threshold_stats[t] = qnan;
       }
-      tl[static_cast<size_t>(tid)] = ll;
-      tw[static_cast<size_t>(tid)] = lw;
     }
-    for (int t = 0; t < e_threads; ++t) {
-      sum_loss += tl[static_cast<size_t>(t)];
-      sum_w_eval += tw[static_cast<size_t>(t)];
+  } else {
+    double sum_loss = 0.0;
+    double sum_w_eval = 0.0;
+    {
+      const int e_threads = (n_rows >= 4096) ? nthreads : 1;
+      std::vector<double> tl(static_cast<size_t>(e_threads), 0.0);
+      std::vector<double> tw(static_cast<size_t>(e_threads), 0.0);
+      #pragma omp parallel num_threads(e_threads)
+      {
+        const int tid = omp_get_thread_num();
+        double ll = 0.0, lw = 0.0;
+        #pragma omp for schedule(static)
+        for (int64_t i = 0; i < n_rows; ++i) {
+          const double* row = X_raw + static_cast<size_t>(i) * M;
+          double acc = intercept;
+          if (pred_space == 1) {
+            for (size_t j = 0; j < M; ++j) {
+              if (w[j] == 0.0) continue;
+              const double z = row[j];
+              const double pj = (z >= 0.0) ? (1.0 / (1.0 + std::exp(-z))) : (std::exp(z) / (1.0 + std::exp(z)));
+              acc += pj * w[j];
+            }
+            const double p = std::min(1.0 - 1e-15, std::max(1e-15, acc));
+            oof_comb[static_cast<size_t>(i)] = p;
+            if (need_probs) oof_probs[static_cast<size_t>(i)] = p;
+            const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+            const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+            ll += wi * (-(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p)));
+            lw += wi;
+          } else {
+            for (size_t j = 0; j < M; ++j) {
+              if (w[j] != 0.0) acc += row[j] * w[j];
+            }
+            oof_comb[static_cast<size_t>(i)] = acc;
+            const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+            if (bin) {
+              const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+              const double sp = (acc >= 0.0) ? (acc + std::log1p(std::exp(-acc))) : std::log1p(std::exp(acc));
+              ll += wi * (sp - yi * acc);
+              if (need_probs) {
+                oof_probs[static_cast<size_t>(i)] =
+                    (acc >= 0.0) ? (1.0 / (1.0 + std::exp(-acc))) : (std::exp(acc) / (1.0 + std::exp(acc)));
+              }
+            } else {
+              const double diff = acc - y[i];
+              ll += wi * diff * diff;
+            }
+            lw += wi;
+          }
+        }
+        tl[static_cast<size_t>(tid)] = ll;
+        tw[static_cast<size_t>(tid)] = lw;
+      }
+      for (int t = 0; t < e_threads; ++t) {
+        sum_loss += tl[static_cast<size_t>(t)];
+        sum_w_eval += tw[static_cast<size_t>(t)];
+      }
     }
+    const double mean_oof = (sum_w_eval > 0.0) ? (sum_loss / sum_w_eval) : 0.0;
+    oof_metric = bin ? mean_oof : std::sqrt(std::max(0.0, mean_oof));
   }
-  const double mean_oof = (sum_w_eval > 0.0) ? (sum_loss / sum_w_eval) : 0.0;
-  const double oof_metric = bin ? mean_oof : std::sqrt(std::max(0.0, mean_oof));
 
   if (need_probs) {
     Falcata::OptimizeBinaryThreshold(

@@ -1755,7 +1755,176 @@ _SELECT_MERGE_METHOD_MAP = {
     "pr_auc_blend": 13,
     "auc_blend": 14,
     "roc_auc_optimal": 15,
+    "rank_mean": 16,
 }
+
+_SELECT_MERGE_PRED_SPACE_MAP = {
+    0: "raw",
+    1: "prob",
+    2: "rank",
+}
+
+
+def rank_normalize_cols(X: Any, *, num_threads: int = 0) -> np.ndarray:
+    """Exact tie-averaged column-wise rank normalization to ``[0, 1]`` via native OpenMP C++.
+
+    Constant columns (``n_rows >= 2``) receive ``0.5``; single-row inputs (``n_rows == 1``) receive
+    ``0.0``; NaN entries are placed after all non-NaN entries in original row order without
+    tie-grouping (matching NumPy mergesort and ``FLC_EnsembleAggregatePredictions``).
+    """
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    if X_arr.ndim != 2:
+        raise ValueError(f"rank_normalize_cols expects a 2-D matrix, got shape {X_arr.shape}")
+    n_rows, n_cols = X_arr.shape
+    out = np.empty((n_rows, n_cols), dtype=np.float64)
+    if n_rows == 0 or n_cols == 0:
+        return out
+    _safe_call(
+        _LIB.FLC_RankNormalizeCols(
+            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(n_cols),
+            ctypes.c_int(int(num_threads)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    return out
+
+
+_EVAL_OOF_TASK_MAP = {
+    "regression": 0,
+    "binary": 1,
+    "multiclass": 2,
+}
+
+_EVAL_OOF_METRIC_MAP = {
+    "rmse": 0,
+    "binary_logloss": 1,
+    "logloss": 1,
+    "roc_auc": 2,
+    "neg_roc_auc": 2,
+    "pr_auc": 3,
+    "neg_pr_auc": 3,
+    "multiclass_logloss": 4,
+    "multi_logloss": 4,
+}
+
+
+def eval_oof_loss(
+    preds: Any,
+    y: Any,
+    *,
+    task: str = "binary",
+    space: str = "raw",
+    metric: Optional[str] = None,
+    sample_weight: Optional[Any] = None,
+) -> float:
+    """Evaluate an OOF prediction vector/matrix loss natively in C++ via ``FLC_EnsembleEvalOOFLoss``."""
+    if task not in _EVAL_OOF_TASK_MAP:
+        raise ValueError(f"task must be 'regression', 'binary', or 'multiclass', got {task!r}")
+    if space not in ("raw", "prob"):
+        raise ValueError(f"space must be 'raw' or 'prob', got {space!r}")
+    if space == "prob" and task != "binary":
+        raise ValueError(f"space='prob' is only supported for task='binary', got task={task!r}")
+    task_kind = _EVAL_OOF_TASK_MAP[task]
+    is_prob = 1 if space == "prob" else 0
+    if metric is None:
+        metric_kind = 0 if task == "regression" else (4 if task == "multiclass" else 1)
+    else:
+        key = str(metric).strip().lower()
+        if key not in _EVAL_OOF_METRIC_MAP:
+            raise ValueError(f"Unknown metric={metric!r}; expected one of {sorted(_EVAL_OOF_METRIC_MAP)}")
+        metric_kind = _EVAL_OOF_METRIC_MAP[key]
+
+    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+    n_rows = int(y_arr.shape[0])
+    if task == "multiclass":
+        p_arr = np.ascontiguousarray(preds, dtype=np.float64)
+        if p_arr.ndim != 2 or p_arr.shape[0] != n_rows or p_arr.shape[1] < 2:
+            raise ValueError(f"multiclass preds must have shape ({n_rows}, K >= 2), got {p_arr.shape}")
+        num_classes = int(p_arr.shape[1])
+    else:
+        p_arr = np.ascontiguousarray(preds, dtype=np.float64).ravel()
+        if p_arr.shape[0] != n_rows:
+            raise ValueError(f"preds length ({p_arr.shape[0]}) != y length ({n_rows})")
+        num_classes = 1
+
+    sw_ptr: Any = ctypes.c_void_p(0)
+    sw_arr: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+        if sw_arr.shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != n_rows ({n_rows})")
+        if not np.all(np.isfinite(sw_arr)) or np.any(sw_arr < 0.0) or not (float(np.sum(sw_arr)) > 0.0):
+            raise ValueError("sample_weight must be finite, non-negative, and have positive sum")
+        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+
+    out_loss = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_EnsembleEvalOOFLoss(
+            p_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_ptr,
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(num_classes),
+            ctypes.c_int(task_kind),
+            ctypes.c_int(is_prob),
+            ctypes.c_int(metric_kind),
+            ctypes.byref(out_loss),
+        )
+    )
+    return float(out_loss.value)
+
+
+def interleave_by_archetype(
+    archetype_ids: Sequence[int],
+    is_deferred: Optional[Sequence[bool]] = None,
+) -> List[int]:
+    """Round-robin interleave item positions by archetype ID, placing deferred items last (native C++)."""
+    raw_ids = list(archetype_ids)
+    n_items = len(raw_ids)
+    if n_items == 0:
+        if is_deferred is not None and len(is_deferred) != 0:
+            raise ValueError(f"is_deferred length ({len(is_deferred)}) != archetype_ids length (0)")
+        return []
+    # Validate integer types and losslessly relabel wide (>32-bit) IDs before narrowing to int32.
+    needs_remap = False
+    for v in raw_ids:
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)):
+            raise ValueError(f"archetype_ids must contain integers, got {type(v).__name__}")
+        iv = int(v)
+        if iv < -2147483648 or iv > 2147483647:
+            needs_remap = True
+    if needs_remap:
+        remap: Dict[int, int] = {}
+        compact: List[int] = []
+        for v in raw_ids:
+            iv = int(v)
+            cid = remap.get(iv)
+            if cid is None:
+                cid = len(remap)
+                remap[iv] = cid
+            compact.append(cid)
+        arch_arr = np.ascontiguousarray(np.asarray(compact, dtype=np.int32))
+    else:
+        arch_arr = np.ascontiguousarray(np.asarray([int(v) for v in raw_ids], dtype=np.int32))
+    def_ptr: Any = ctypes.c_void_p(0)
+    def_arr: Optional[np.ndarray] = None
+    if is_deferred is not None:
+        def_arr = np.ascontiguousarray(np.asarray(is_deferred, dtype=np.uint8).ravel())
+        if def_arr.size != n_items:
+            raise ValueError(f"is_deferred length ({def_arr.size}) != archetype_ids length ({n_items})")
+        def_ptr = def_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    out_order = np.empty(n_items, dtype=np.int32)
+    _safe_call(
+        _LIB.FLC_EnsembleInterleaveByArchetype(
+            arch_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            def_ptr,
+            ctypes.c_int(n_items),
+            out_order.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+    )
+    return [int(v) for v in out_order]
 
 
 def select_and_merge_ensemble(
@@ -1816,7 +1985,7 @@ def select_and_merge_ensemble(
     thr_code = -1
     out_thr_stats: Optional[np.ndarray] = None
     thr_ptr: Any = None
-    if threshold_metric is not None and task == "binary":
+    if threshold_metric is not None and task == "binary" and method != "rank_mean":
         key = str(threshold_metric).strip().lower()
         if key not in _THRESHOLD_METRIC_MAP:
             raise ValueError(f"Unknown threshold metric={threshold_metric!r}; expected {sorted(_THRESHOLD_METRIC_MAP)}")
@@ -1851,6 +2020,8 @@ def select_and_merge_ensemble(
     out_loss = ctypes.c_double(0.0)
     out_space = ctypes.c_int(0)
 
+    top_k_int = int(top_k)
+    top_k_c = min(top_k_int, int(X_arr.shape[1])) if top_k_int > 0 else 0
     _safe_call(
         _LIB.FLC_EnsembleSelectAndMerge(
             X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -1864,7 +2035,7 @@ def select_and_merge_ensemble(
             ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
             alpha_ptr,
             ctypes.c_int(num_alphas),
-            ctypes.c_int(int(top_k)),
+            ctypes.c_int(top_k_c),
             ctypes.c_int(int(caruana_steps)),
             ctypes.c_int(1 if fit_intercept else 0),
             ctypes.c_int(thr_code),
@@ -1908,7 +2079,7 @@ def select_and_merge_ensemble(
         "intercept": float(out_b.value),
         "alpha": alpha_val,
         "oof_metric": float(out_loss.value),
-        "prediction_space": "prob" if int(out_space.value) == 1 else "raw",
+        "prediction_space": _SELECT_MERGE_PRED_SPACE_MAP.get(int(out_space.value), "raw"),
         "threshold_stats": thr_dict,
         "merged_booster": merged_bst,
     }
