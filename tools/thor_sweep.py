@@ -1,4 +1,4 @@
-"""Run each revision in a fresh interpreter under one exclusive GPUQ job (AB then BA).
+"""Run each revision in a fresh interpreter under one exclusive GPUQ job (base, head, head, base).
 
 Use the fraud training arrays cached by the Thor report. Pass identical arguments
 except --output and compare matching .npy files with --reference on the second run.
