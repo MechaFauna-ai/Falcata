@@ -17,7 +17,7 @@ ens = flc.DiverseEnsemble(
     num_boost_round=500,
     early_stopping_rounds=50,
     selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
-    device_type="cuda",     # or "cpu"
+    device_type="cuda",     # or "cpu"; unset uses a usable GPU, otherwise the CPU
     seed=42,
 )
 ens.fit(X_train, y_train)
@@ -125,7 +125,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
 - **Skewed-target regression families (`skewed_target="auto"`)**:
   - Controlled by `skewed_target="auto"` (default for `task="regression"`), `True`, or `False`. C++ (`FLC_RegressionTargetProfile`) profiles target skewness and non-negativity in one pass (`ens.target_skewness_`).
   - When `|skewness| > 1.5` (`n_rows >= 30`), C++ (`FLC_EnsembleSkewedRegressionFamilies`) appends a robust `gbdt_huber` (`objective="huber"`) family trained on the shared `Dataset` via `FLC_EnsembleTrainFoldMembers` and merged directly into the single flat `Booster`.
-  - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` still exports one flat native `Booster`; if any `log1p` family survives selection, `predict()` and `compress()` compose the primary and `log1p` boosters seamlessly (set `skewed_target=False` to force single-Booster export).
+  - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` exports one flat native `Booster`; if any `log1p` family survives selection, `to_booster()`, `predict()`, and `compress("auto")` compile and evaluate the hybrid natively in C++ `CompositeBoosting` (`FLCC` v2; set `skewed_target=False` to force a flat single-GBDT export).
 - **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
@@ -366,7 +366,7 @@ For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="
 
 ## Exporting & Lossless Compression Handoff
 
-Any pure-tree raw-space `DiverseEnsemble` (including mixed `linear_tree` and pure-tree L2-stacked ensembles via `CompositeBoosting`, as long as no `log1p`/`rff_kernel`/`neural_tabular` hybrid components survive selection) exports directly to a single native `Booster` via `to_booster()` and plugs straight into `falcata.compress` (a *flat* single `GBDT` `Booster` requires `meta_learner="linear"` and no clipped `linear_tree` component):
+Any raw-space `DiverseEnsemble` (including mixed `linear_tree`, pure-tree L2-stacked ensembles, and `log1p` / `rff_kernel` / `neural_tabular` hybrids via native C++ `CompositeBoosting` / `FLCC` v2, excluding hybrid L2 stackers) exports directly to a single native `Booster` via `to_booster()` and plugs straight into `falcata.compress(..., "auto")` (a *flat* single `GBDT` `Booster` requires `meta_learner="linear"` and no clipped `linear_tree`, `log1p`, RFF, or neural components):
 
 ```python
 # Option 1: Compress automatically at the end of fit()

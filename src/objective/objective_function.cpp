@@ -121,9 +121,15 @@ bool ObjectiveFunction::HasCUDAObjective(const std::string& type) {
 
 bool ObjectiveFunction::RFBoostsOnDevice(const Config& config) {
   #ifdef USE_CUDA
+  #ifdef SCORE_T_USE_DOUBLE
+  const bool goss_on_device = false;
+  #else
+  const bool goss_on_device = (config.num_gpu > 1);
+  #endif  // SCORE_T_USE_DOUBLE
   return config.boosting == std::string("rf") && config.device_type == std::string("cuda") &&
-         config.data_sample_strategy != std::string("goss") && HasCUDAObjective(config.objective) &&
-         FalcataPlan::FromConfig(config).rf_device_objective;
+         (config.data_sample_strategy != std::string("goss") || goss_on_device) &&
+         HasCUDAObjective(config.objective) &&
+         (config.num_gpu > 1 || FalcataPlan::FromConfig(config).rf_device_objective);
   #else
   (void)config;
   return false;

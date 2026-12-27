@@ -167,6 +167,19 @@ TEST(EnsembleAggregate, MemberScalesAndRFSliceScalesAndNativeHelpers) {
                                      lo.data(), hi.data()),
             0);
 
+  // FLC_GetAutoCudaCostDefaults: what a NULL cost_overrides means.
+  double costs[10] = {};
+  ASSERT_EQ(FLC_GetAutoCudaCostDefaults(costs), 0);
+  EXPECT_NE(FLC_GetAutoCudaCostDefaults(nullptr), 0);
+  int by_default = -1, by_array = -1;
+  double diag_default[5] = {}, diag_array[5] = {};
+  ASSERT_EQ(FLC_EvaluateAutoCudaCost(3000, 30, 4, 8, 900.0, 1e9, 100, 0, 0, 8, nullptr, &by_default, diag_default), 0);
+  ASSERT_EQ(FLC_EvaluateAutoCudaCost(3000, 30, 4, 8, 900.0, 1e9, 100, 0, 0, 8, costs, &by_array, diag_array), 0);
+  EXPECT_EQ(by_default, by_array);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_DOUBLE_EQ(diag_default[i], diag_array[i]);
+  }
+
   // FLC_EvaluateAutoCudaCost: small batch chooses CPU, large batch chooses CUDA when memory fits.
   int use_cuda = -1;
   double diag[5] = {};

@@ -3224,10 +3224,13 @@ if ((global_num_data_in_smaller_leaf <= min_data_in_leaf_ || sum_hessians_in_sma
     (global_num_data_in_larger_leaf <= min_data_in_leaf_ || sum_hessians_in_larger_leaf <= min_sum_hessian_in_leaf_)) {
     return;
   }
-  LaunchConstructHistogramKernel(cuda_smaller_leaf_splits, num_data_in_smaller_leaf, num_bits_in_histogram_bins);
+  if (num_data_in_smaller_leaf > 0) {
+    LaunchConstructHistogramKernel(cuda_smaller_leaf_splits, num_data_in_smaller_leaf, num_bits_in_histogram_bins);
+  }
   // Record completion on cuda_stream_ instead of a device-wide sync. The best split
-  // finder waits on this event before reading the smaller-leaf histogram, so the host
-  // is not stalled here (see CUDABestSplitFinder::FindBestSplitsForLeaf).
+  // finder (and NCCLReduceHistogram when multi-GPU is active) waits on this event
+  // before reading the smaller-leaf histogram, so even a rank with 0 local rows
+  // records the event cleanly and contributes its zeroed histogram slot.
   CUDASUCCESS_OR_FATAL(cudaEventRecord(construct_done_events_[active_pipeline_], current_stream()));
 }
 

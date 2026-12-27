@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -57,6 +58,19 @@ struct CUDAPredictorDeleter {
   void operator()(CUDAPredictor* ptr) const;
 };
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+class MetalPredictor;
+class MetalVectorPredictor;
+
+struct MetalPredictorDeleter {
+  void operator()(MetalPredictor* ptr) const;
+};
+
+struct MetalVectorPredictorDeleter {
+  void operator()(MetalVectorPredictor* ptr) const;
+};
+#endif  // USE_METAL
 
 class Booster {
  public:
@@ -196,6 +210,10 @@ class Booster {
   void PredictDenseMat(int start_iteration, int num_iteration, int predict_type,
                        const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
                        const Config& config, double* out_result, int64_t* out_len) const;
+
+  void PredictDenseMatUnlocked(int start_iteration, int num_iteration, int predict_type,
+                               const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                               const Config& config, double* out_result, int64_t* out_len) const;
 
   int32_t VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
                                      int start_iteration, int num_iteration, bool raw_score) const;
@@ -392,6 +410,12 @@ class Booster {
                            int num_threads, int gpu_loaded_override, const double* cost_overrides,
                            int* out_use_cuda, double* out_diagnostics) const;
 
+  void ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsize, int predict_type,
+                                int start_iteration, int num_iteration,
+                                int* out_use_metal) const;
+
+  std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
+
 #ifdef USE_CUDA
   void PredictCUDA(int start_iteration, int num_iteration, const Config& config, CUDAPredictRequest request,
                    int64_t* out_len, CUDAPredictStats* stats) const;
@@ -399,9 +423,19 @@ class Booster {
   CUDAPredictJob CUDAJob(int start_iteration, int num_iteration, const Config& config, int predict_type,
                          const void* data, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride,
                          void* out, int64_t* out_len) const;
-
-  std::unique_ptr<yamc::shared_lock<yamc::alternate::shared_mutex>> SharedLock() const;
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+  void PredictMetal(int start_iteration, int num_iteration, int predict_type,
+                    const void* data, int data_type, int32_t nrow, int32_t ncol,
+                    int is_row_major, const Config& config, double* out_result,
+                    int64_t* out_len) const;
+
+  void PredictMetalUnlocked(int start_iteration, int num_iteration, int predict_type,
+                            const void* data, int data_type, int32_t nrow, int32_t ncol,
+                            int is_row_major, const Config& config, double* out_result,
+                            int64_t* out_len) const;
+#endif  // USE_METAL
 
   void ExportFpga(const char* options_json,
                   const char* out_dir,
@@ -420,6 +454,12 @@ class Booster {
   /*! \brief the model packed for the CUDA predictor, kept across predictions until the model changes */
   mutable std::unique_ptr<CUDAPredictor, CUDAPredictorDeleter> cuda_predictor_{CreateCUDAPredictor()};
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+  mutable std::mutex metal_predictor_mutex_;
+  mutable std::unique_ptr<MetalPredictor, MetalPredictorDeleter> metal_predictor_;
+  mutable std::unique_ptr<MetalVectorPredictor, MetalVectorPredictorDeleter> metal_vector_predictor_;
+#endif  // USE_METAL
 
   // nullptr for a model-loaded Booster: the filename constructor never
   // attaches training data

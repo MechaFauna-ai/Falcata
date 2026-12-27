@@ -13,6 +13,10 @@
 #include "parallel_tree_learner.h"
 #include "serial_tree_learner.h"
 #include "cuda/cuda_single_gpu_tree_learner.hpp"
+#ifdef USE_METAL
+#include "metal/metal_tree_learner.hpp"
+#include "metal/metal_vector_tree_learner.hpp"
+#endif  // USE_METAL
 
 namespace Falcata {
 
@@ -64,6 +68,25 @@ TreeLearner* TreeLearner::CreateTreeLearner(const std::string& learner_type, con
                  "Supported learners: tree_learner=serial, or tree_learner=feature with num_gpu>1 "
                  "(got tree_learner=%s, num_gpu=%d, num_machines=%d).",
                  lt.c_str(), c->num_gpu, c->num_machines);
+      return nullptr;
+    }},
+    {"metal", [](const std::string& lt, const Config* c, bool) -> TreeLearner* {
+      if (lt == std::string("serial")) {
+#ifdef USE_METAL
+        if (c->tree_mode == std::string("vector_leaf") && c->num_class > 1) {
+          return new MetalVectorTreeLearner(c);
+        }
+        return new MetalTreeLearner(c);
+#else
+        (void)c;
+        Log::Fatal("Metal TreeLearner is not enabled in this build. "
+                   "Please recompile on macOS with CMake option -DUSE_METAL=ON.");
+        return nullptr;
+#endif  // USE_METAL
+      }
+      Log::Fatal("Currently metal version only supports tree_learner=serial on a single machine "
+                 "(got tree_learner=%s, num_machines=%d).",
+                 lt.c_str(), c->num_machines);
       return nullptr;
     }},
   };

@@ -54,6 +54,12 @@ jobs:
             method: with-sanitizers
             sanitizers: "address;undefined"
             container: null
+          - os: macos-26
+            task: cpp-tests
+            compiler: clang
+            method: metal
+            os-display-name: 'macos-26-arm64-metal'
+            container: null
           - os: windows-2022
             task: cpp-tests
             compiler: msvc

@@ -192,7 +192,12 @@ class Metadata {
 
   void SetEra(const data_size_t* era, data_size_t len);
 
+  void SetEraPreservingGlobalIds(const data_size_t* era, data_size_t len, int32_t global_num_eras);
+
   void SetConstraintGroup(const data_size_t* constraint_group, data_size_t len);
+
+  void SetConstraintGroupPreservingGlobalIds(const data_size_t* constraint_group, data_size_t len,
+                                             int32_t global_num_groups);
 
   /*!
   * \brief Set initial scores
@@ -1415,6 +1420,8 @@ class Dataset {
   * \return Pointer of meta data
   */
   inline const Metadata& metadata() const { return metadata_; }
+
+  inline Metadata* mutable_metadata() { return &metadata_; }
 
   /*! \brief Get Number of used features */
   inline int num_features() const { return num_features_; }

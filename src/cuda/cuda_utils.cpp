@@ -17,7 +17,8 @@
 #include <cstdlib>
 #include <map>
 #include <mutex>
-#include <unordered_set>
+#include <new>
+#include <unordered_map>
 
 namespace Falcata {
 
@@ -75,7 +76,7 @@ CUDAHardware DetectCUDAHardware(const int device) {
 // plan says by then. Never destroyed: static destructors of other objects free blocks at process exit.
 struct RegisteredBlocks {
   std::mutex mu;
-  std::unordered_set<void*> blocks;
+  std::unordered_map<void*, size_t> blocks;
   static RegisteredBlocks& Get() {
     static RegisteredBlocks* instance = new RegisteredBlocks();
     return *instance;
@@ -83,6 +84,16 @@ struct RegisteredBlocks {
 };
 
 }  // namespace
+
+size_t CUDARegisteredHostBytes() {
+  RegisteredBlocks& registered = RegisteredBlocks::Get();
+  std::lock_guard<std::mutex> lock(registered.mu);
+  size_t total = 0;
+  for (const auto& block : registered.blocks) {
+    total += block.second;
+  }
+  return total;
+}
 
 const CUDAHardware& GetCUDAHardware(int device_id) {
   static const CUDAHardware kDefault;
@@ -106,8 +117,13 @@ bool CUDADeviceSharesHostMemory(int device_id) {
 }
 
 cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags) {
+  return AllocatePinnedHost(host_ptr, size_in_bytes, flags, FalcataPlan::Get().unified_memory);
+}
+
+cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags, bool unified_memory) {
 #if defined(__linux__)
-  if (size_in_bytes > 0 && (flags & cudaHostAllocWriteCombined) == 0 && CUDADeviceSharesHostMemory()) {
+  if (size_in_bytes > 0 && (flags & cudaHostAllocWriteCombined) == 0 && unified_memory &&
+      GetCUDAHardware().shares_host_memory) {
     // whole pages, so that no other allocation shares a registered page; 2 MiB alignment lets large blocks sit on
     // huge pages
     constexpr size_t kLargeAlignment = size_t(2) << 20;
@@ -117,9 +133,16 @@ cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned i
     void* block = nullptr;
     if (posix_memalign(&block, alignment, bytes) == 0) {
       if (cudaHostRegister(block, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
-        RegisteredBlocks& registered = RegisteredBlocks::Get();
-        std::lock_guard<std::mutex> lock(registered.mu);
-        registered.blocks.insert(block);
+        try {
+          RegisteredBlocks& registered = RegisteredBlocks::Get();
+          std::lock_guard<std::mutex> lock(registered.mu);
+          registered.blocks.emplace(block, bytes);
+        } catch (const std::bad_alloc&) {  // callers may be noexcept and handle the status only
+          if (cudaHostUnregister(block) == cudaSuccess) {
+            free(block);
+          }
+          return cudaErrorMemoryAllocation;
+        }
         *host_ptr = block;
         return cudaSuccess;
       }
