@@ -94,6 +94,12 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   // at least need 2 leaves
   max_cache_size = std::max(2, max_cache_size);
   max_cache_size = std::min(max_cache_size, config_->num_leaves);
+  // In wide p >> n col-wise bynode mode, histograms are built directly for only mtry features per node
+  // (no parent subtraction), so 2 pool slots suffice and avoid multi-GB host allocations at p >= 100k.
+  if (!IsCUDATreeLearner() && !config_->force_row_wise && !config_->use_quantized_grad &&
+      col_sampler_.use_node_feature_histograms(num_features_) && num_features_ >= 1024) {
+    max_cache_size = 2;
+  }
   const bool host_state_unused = HostGrowthStateUnused();
 
   // push split information for all leaves
@@ -144,7 +150,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
 void SerialTreeLearner::GetShareStates(const Dataset* dataset,
                                        bool is_constant_hessian,
                                        bool is_first_time) {
-  const bool use_packed_int_share_states = config_->use_quantized_grad && IsCUDATreeLearner();
+  const bool use_packed_int_share_states = config_->use_quantized_grad && IsCUDATreeLearner() && !IsWideColParallelMode();
   score_t* ordered_int_gh = gradient_discretizer_ != nullptr
       ? reinterpret_cast<score_t*>(gradient_discretizer_->ordered_int_gradients_and_hessians())
       : nullptr;
@@ -157,11 +163,16 @@ void SerialTreeLearner::GetShareStates(const Dataset* dataset,
         config_->force_col_wise, config_->force_row_wise, config_->num_grad_quant_bins,
         IsCUDATreeLearner()));
     } else {
+      const bool auto_col_wise_wide =
+          IsWideColParallelMode() ||
+          (!IsCUDATreeLearner() && !config_->force_row_wise &&
+           col_sampler_.use_node_feature_histograms(dataset->num_features()) && dataset->num_features() >= 1024);
       share_state_.reset(dataset->GetShareStates<false, 0>(
           ordered_gradients_.data(), ordered_hessians_.data(),
           col_sampler_.is_feature_used_bytree(), is_constant_hessian,
-          config_->force_col_wise, config_->force_row_wise, config_->num_grad_quant_bins,
-          IsCUDATreeLearner()));
+          config_->force_col_wise || auto_col_wise_wide,
+          IsWideColParallelMode() ? false : config_->force_row_wise,
+          config_->num_grad_quant_bins, IsCUDATreeLearner()));
     }
   } else {
     CHECK_NOTNULL(share_state_);
@@ -835,6 +846,106 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree) {
 }
 
 void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* force_features) {
+  // O(mtry) per-node fast path for p >> n (col-wise): build histograms, fix histograms, and find splits
+  // ONLY for each node's sampled mtry features (no O(p) scan and no all-p histogram subtraction).
+  const bool use_bynode_only =
+      force_features == nullptr &&
+      share_state_->is_col_wise &&
+      !config_->use_quantized_grad &&
+      col_sampler_.use_node_feature_histograms(num_features_) &&
+      (col_sampler_.fraction_bynode() < 0.5 || num_features_ >= 1024);
+  if (use_bynode_only) {
+    const int num_threads = share_state_->num_threads;
+    const bool has_larger_leaf =
+        larger_leaf_splits_ != nullptr && larger_leaf_splits_->leaf_index() >= 0;
+    smaller_best_splits_.resize(num_threads);
+    thread_split_scratch_.resize(num_threads);
+    for (int t = 0; t < num_threads; ++t) {
+      smaller_best_splits_[t].info.ResetAll();
+    }
+    if (has_larger_leaf) {
+      larger_best_splits_.resize(num_threads);
+      for (int t = 0; t < num_threads; ++t) {
+        larger_best_splits_[t].info.ResetAll();
+      }
+    }
+    col_sampler_.GetByNodeFeatureList(tree, smaller_leaf_splits_->leaf_index(),
+                                      &smaller_node_feature_list_scratch_, nullptr);
+    double smaller_leaf_parent_output = GetParentOutput(tree, smaller_leaf_splits_.get());
+    double larger_leaf_parent_output = 0.0;
+    if (has_larger_leaf) {
+      larger_leaf_parent_output = GetParentOutput(tree, larger_leaf_splits_.get());
+      col_sampler_.GetByNodeFeatureList(tree, larger_leaf_splits_->leaf_index(),
+                                        &larger_node_feature_list_scratch_, nullptr);
+    }
+
+    hist_t* ptr_smaller_hist = smaller_leaf_histogram_array_[0].RawData() - kHistOffset;
+    train_data_->ConstructHistogramsForFeatureList(
+        smaller_node_feature_list_scratch_,
+        smaller_leaf_splits_->data_indices(),
+        smaller_leaf_splits_->num_data_in_leaf(),
+        gradients_, hessians_,
+        ordered_gradients_.data(), ordered_hessians_.data(),
+        share_state_.get(), ptr_smaller_hist);
+
+    const int n_sm = static_cast<int>(smaller_node_feature_list_scratch_.size());
+    OMP_INIT_EX();
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (n_sm >= 8)
+    for (int idx = 0; idx < n_sm; ++idx) {
+      OMP_LOOP_EX_BEGIN();
+      const int feature_index = smaller_node_feature_list_scratch_[idx];
+      const int tid = omp_get_thread_num();
+      train_data_->FixHistogram(
+          feature_index, smaller_leaf_splits_->sum_gradients(),
+          smaller_leaf_splits_->sum_hessians(),
+          smaller_leaf_histogram_array_[feature_index].RawData());
+      const int real_fidx = train_data_->RealFeatureIndex(feature_index);
+      ComputeBestSplitForFeatureWithScratch(
+          smaller_leaf_histogram_array_, feature_index, real_fidx, 1,
+          smaller_leaf_splits_->num_data_in_leaf(), smaller_leaf_splits_.get(),
+          &smaller_best_splits_[tid].info, smaller_leaf_parent_output,
+          &thread_split_scratch_[tid].info);
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+    auto smaller_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best_splits_);
+    best_split_per_leaf_[smaller_leaf_splits_->leaf_index()] = smaller_best_splits_[smaller_best_idx].info;
+
+    if (has_larger_leaf) {
+      hist_t* ptr_larger_hist = larger_leaf_histogram_array_[0].RawData() - kHistOffset;
+      train_data_->ConstructHistogramsForFeatureList(
+          larger_node_feature_list_scratch_,
+          larger_leaf_splits_->data_indices(),
+          larger_leaf_splits_->num_data_in_leaf(),
+          gradients_, hessians_,
+          ordered_gradients_.data(), ordered_hessians_.data(),
+          share_state_.get(), ptr_larger_hist);
+
+      const int n_lg = static_cast<int>(larger_node_feature_list_scratch_.size());
+      #pragma omp parallel for schedule(static) num_threads(num_threads) if (n_lg >= 8)
+      for (int idx = 0; idx < n_lg; ++idx) {
+        OMP_LOOP_EX_BEGIN();
+        const int feature_index = larger_node_feature_list_scratch_[idx];
+        const int tid = omp_get_thread_num();
+        train_data_->FixHistogram(
+            feature_index, larger_leaf_splits_->sum_gradients(),
+            larger_leaf_splits_->sum_hessians(),
+            larger_leaf_histogram_array_[feature_index].RawData());
+        const int real_fidx = train_data_->RealFeatureIndex(feature_index);
+        ComputeBestSplitForFeatureWithScratch(
+            larger_leaf_histogram_array_, feature_index, real_fidx, 1,
+            larger_leaf_splits_->num_data_in_leaf(), larger_leaf_splits_.get(),
+            &larger_best_splits_[tid].info, larger_leaf_parent_output,
+            &thread_split_scratch_[tid].info);
+        OMP_LOOP_EX_END();
+      }
+      OMP_THROW_EX();
+      auto larger_best_idx = ArrayArgs<AlignedSplitInfo>::ArgMax(larger_best_splits_);
+      best_split_per_leaf_[larger_leaf_splits_->leaf_index()] = larger_best_splits_[larger_best_idx].info;
+    }
+    return;
+  }
+
   is_feature_used_scratch_.assign(num_features_, 0);
   int8_t* is_feature_used_data = is_feature_used_scratch_.data();
   const int8_t* is_feature_used_bytree = col_sampler_.is_feature_used_bytree().data();
@@ -1687,6 +1798,10 @@ void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
         constraints_->GetFeatureConstraint(leaf_splits->leaf_index(), feature_index), parent_output, scratch_split);
   }
   scratch_split->feature = real_fidx;
+  const double group_gw = col_sampler_.feature_group_gain_weight(feature_index);
+  if (group_gw != 1.0 && scratch_split->gain > 0.0) {
+    scratch_split->gain *= group_gw;
+  }
   if (cegb_ != nullptr) {
     scratch_split->gain -=
         cegb_->DeltaGain(feature_index, real_fidx, leaf_splits->leaf_index(), num_data);

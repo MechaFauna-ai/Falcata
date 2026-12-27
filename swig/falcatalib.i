@@ -87,6 +87,7 @@
 %ignore FLC_FitNonNegativeLogistic;
 %ignore FLC_FitCaruanaGreedy;
 %ignore FLC_IsolationForestSaveToFile;
+%ignore FLC_IsolationForestFitEx;
 %ignore FLC_IsolationForestSaveToBuffer;
 %ignore FLC_IsolationForestLoadFromFile;
 %ignore FLC_IsolationForestLoadFromBuffer;
@@ -220,6 +221,10 @@
 %ignore FLC_CompiledNativeFree;
 %ignore FLC_CompiledNativePredictFloat32;
 %ignore FLC_ManyTargetImportance;
+%ignore FLC_DatasetCreateFromPackedBits;
+%ignore FLC_DatasetCreateFromPlinkBed;
+%ignore FLC_DatasetCreateFromPlinkPgen;
+%ignore FLC_DatasetGetFeatureBitWidths;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

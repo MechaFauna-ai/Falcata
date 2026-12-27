@@ -326,6 +326,8 @@ def main() -> None:
     lines = [
         "# Feature 12: Iterative Random Forests (iRF) & Generalized RIT Benchmark",
         "",
+        "> **Data:** every dataset here is simulated, including `Enhancer_Motifs`, which is not the *Drosophila* enhancer dataset.",
+        "",
         f"- **CPU:** {hw['cpu_model']} ({hw['cpu_cores']} cores)",
         f"- **GPU:** {hw['gpu']}",
         f"- **Falcata:** `{hw['falcata_version']}` | **Reference:** scikit-learn `{hw['scikit_learn_version']}` (24 cores, Basu et al. 2018 iRF+gRIT)",

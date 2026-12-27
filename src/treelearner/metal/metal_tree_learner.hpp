@@ -125,6 +125,7 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   uint64_t tree_counter() const { return tree_counter_; }
   void SetTreeCounter(uint64_t tc) { tree_counter_ = tc; }
+  void AdvanceMissingPolicyTreeCounter(uint64_t delta) { missing_policy_tree_counter_ += delta; }
   void SetErrorFeedbackClass(int class_id) { ef_class_override_ = class_id; }
   void SyncSharedErrorFeedbackFrom(const MetalTreeLearner* src);
   ColSampler* mutable_col_sampler() { return &col_sampler_; }

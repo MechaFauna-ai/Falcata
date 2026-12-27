@@ -1284,6 +1284,14 @@ class Dataset {
   void InitTrain(const std::vector<int8_t>& is_feature_used,
                  TrainingShareStates* share_state) const;
 
+  // O(mtry) col-wise histogram construction restricted strictly to inner_features (zero O(p) scan).
+  FALCATA_EXPORT void ConstructHistogramsForFeatureList(
+      const std::vector<int>& inner_features,
+      const data_size_t* data_indices, data_size_t num_data,
+      const score_t* gradients, const score_t* hessians,
+      score_t* ordered_gradients, score_t* ordered_hessians,
+      TrainingShareStates* share_state, hist_t* hist_data) const;
+
   template <bool USE_INDICES, bool USE_HESSIAN, bool USE_QUANT_GRAD, int HIST_BITS>
   void ConstructHistogramsInner(const std::vector<int8_t>& is_feature_used,
                                 const data_size_t* data_indices,
@@ -1430,6 +1438,19 @@ class Dataset {
   inline const Metadata& metadata() const { return metadata_; }
 
   inline Metadata* mutable_metadata() { return &metadata_; }
+
+  #ifdef USE_CUDA
+  /*! \brief Number of retired host FeatureGroups kept alive for aliased CUDA column views (testing/diagnostics). */
+  size_t num_retired_feature_groups() const {
+    std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
+    return retired_feature_groups_.size();
+  }
+  /*! \brief Number of retired CUDAColumnData objects kept alive for older consumers (testing/diagnostics). */
+  size_t num_retired_cuda_column_data() const {
+    std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
+    return retired_cuda_column_data_.size();
+  }
+  #endif  // USE_CUDA
 
   /*! \brief Get Number of used features */
   inline int num_features() const { return num_features_; }
@@ -1618,6 +1639,38 @@ class Dataset {
         sub_feature_index, bit_type, min_bin, max_bin, most_freq_bin);
   }
 
+  /*!
+  * \brief Construct a finalized Dataset directly from pre-populated dense sub-byte (1-bit/2-bit)
+  *        BinMappers and Bins without ever expanding values to bytes or floats on the host.
+  */
+  void ConstructFromPreloadedSubByte(
+      data_size_t num_data,
+      int num_total_features,
+      std::vector<std::unique_ptr<BinMapper>>&& mappers,
+      std::vector<std::unique_ptr<Bin>>&& bins,
+      const std::vector<std::string>& feature_names,
+      const Config& io_config);
+
+  /*!
+  * \brief Query per-feature stored bit width (1, 2, 4, 8, 16, 32; 0 if sparse or unused)
+  *        and total host bin bytes across all feature groups.
+  */
+  void GetFeatureBitWidths(std::vector<uint8_t>* out_bit_widths,
+                           uint64_t* out_host_bin_bytes) const;
+
+  static std::unique_ptr<Dataset> CreateFromPackedBits(
+      const uint8_t* data, int32_t nrow, int32_t ncol, int32_t bits_per_value,
+      int32_t row_major, int32_t bitorder_msb, int32_t missing_code, const char* parameters);
+
+  static std::unique_ptr<Dataset> CreateFromPlinkBed(
+      const char* bed_path, const char* bim_path, const char* fam_path,
+      int32_t n_samples, int32_t n_variants, int32_t a1_dosage,
+      int32_t load_fam_label, const char* parameters);
+
+  static std::unique_ptr<Dataset> CreateFromPlinkPgen(
+      const char* pgen_path, const char* pvar_path, const char* psam_path,
+      int32_t n_samples, int32_t n_variants, const char* parameters);
+
   #ifdef USE_CUDA
 
   /*! \brief Device columns for this dataset, uploaded on first use.
@@ -1739,12 +1792,27 @@ class Dataset {
   int num_numeric_features_ = 0;
   std::string device_type_;
   int gpu_device_id_ = -1;
+  /*! \brief upload sparse columns as (row, value) pairs (cuda_compressed_sparse_columns) */
+  bool cuda_compressed_sparse_columns_ = false;
   /*! \brief dense_rowdata's size rule set by SetDenseRowDataFits (0 no / 1 yes), or -1: decide from this Dataset */
   int dense_rowdata_fits_ = -1;
   /*! \brief mutex for threading safe call */
   std::mutex mutex_;
 
   #ifdef USE_CUDA
+  bool CurrentFeatureGroupsBorrowedLocked() const;
+  void RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
+                                         data_size_t new_num_data,
+                                         bool preserve_prefix_rows);
+
+  /*! \brief Host FeatureGroups retired before mutation/replacement while an
+   *  active or retired CUDAColumnData aliases their THP buffers zero-copy.
+   *  Declared BEFORE cuda_column_data_ and retired_cuda_column_data_ so all
+   *  device views are destroyed before any borrowed host buffers are freed. */
+  std::vector<std::unique_ptr<FeatureGroup>> retired_feature_groups_;
+  /*! \brief True when at least one retired CUDAColumnData still borrows a host
+   *  bin buffer from the current feature_groups_ generation (e.g. after AddFeaturesFrom). */
+  mutable bool feature_groups_borrowed_by_retired_ = false;
   /*! \brief Device columns. Mutable and mutex-guarded: they are built on
    *  demand from the const accessor, concurrently on the NCCL path. */
   mutable std::unique_ptr<CUDAColumnData> cuda_column_data_;

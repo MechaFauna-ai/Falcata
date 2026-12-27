@@ -213,6 +213,7 @@ struct IFScorePipeline {
   size_t x_cap_elems = 0;
   bool initialized = false;
   bool use_pinned = false;
+  bool pinned_skipped_for_uma = false;
   std::unique_ptr<NoThrowCUDAStream> h2d_stream;
   std::unique_ptr<NoThrowCUDAStream> compute_stream;
   std::unique_ptr<NoThrowCUDAStream> d2h_stream;
@@ -251,7 +252,9 @@ struct IFScorePipeline {
       }
       initialized = true;
     }
-    if (req_rows > chunk_cap || req_x > x_cap_elems) {
+    const bool shares_host_memory = CUDADeviceSharesHostMemory(dev);
+    const bool need_device_grow = (req_rows > chunk_cap || req_x > x_cap_elems);
+    if (need_device_grow) {
       // Transactional device reallocation: allocate replacements before freeing old buffers
       // so an OOM failure leaves existing capacity metadata and device pointers consistent.
       NoThrowDeviceBuffer<float> new_dx[2] = {
@@ -270,12 +273,27 @@ struct IFScorePipeline {
       }
       chunk_cap = req_rows;
       x_cap_elems = req_x;
-
+    }
+    // On coherent UMA GPUs (e.g. Jetson Thor), skip pinned host staging (h_x/h_out): copying
+    // caller host memory directly into device chunk buffers avoids both 32+ MiB pinned staging
+    // allocation and an extra host-to-host memcpy across the same physical LPDDR5X DRAM while
+    // keeping device-allocated huge-page d_x/d_out for fast random tree gathers.
+    if (shares_host_memory) {
+      if (use_pinned) {
+        h_x[0].Reset();
+        h_x[1].Reset();
+        h_out[0].Reset();
+        h_out[1].Reset();
+        use_pinned = false;
+      }
+      pinned_skipped_for_uma = true;
+    } else if (need_device_grow || pinned_skipped_for_uma) {
+      pinned_skipped_for_uma = false;
       use_pinned =
-          h_x[0].TryAlloc(req_x, cudaHostAllocWriteCombined) &&
-          h_x[1].TryAlloc(req_x, cudaHostAllocWriteCombined) &&
-          h_out[0].TryAlloc(static_cast<size_t>(req_rows), cudaHostAllocDefault) &&
-          h_out[1].TryAlloc(static_cast<size_t>(req_rows), cudaHostAllocDefault);
+          h_x[0].TryAlloc(x_cap_elems, cudaHostAllocWriteCombined) &&
+          h_x[1].TryAlloc(x_cap_elems, cudaHostAllocWriteCombined) &&
+          h_out[0].TryAlloc(static_cast<size_t>(chunk_cap), cudaHostAllocDefault) &&
+          h_out[1].TryAlloc(static_cast<size_t>(chunk_cap), cudaHostAllocDefault);
       if (!use_pinned) {
         // Release any partially allocated pinned buffers on fallback to avoid holding unused locked RAM.
         h_x[0].Reset();
@@ -643,6 +661,8 @@ __device__ bool TryAxisFeatureCoop(const float* __restrict__ data,
 
 __global__ void IsolationForestFitKernel(const float* __restrict__ data,
                                          const int32_t* __restrict__ sample_rows,
+                                         const int32_t* __restrict__ tree_features,
+                                         const int32_t eff_max_features,
                                          const int32_t ncol,
                                          const int32_t psi,
                                          const int32_t max_depth,
@@ -668,6 +688,13 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
   const uint32_t lane_lt_mask = (1u << lane_id) - 1u;
   const uint32_t u_tree = static_cast<uint32_t>(tree_id);
   const size_t base_node = static_cast<size_t>(tree_id) * static_cast<size_t>(stride_nodes);
+  const int32_t n_cand = (tree_features != nullptr) ? eff_max_features : ncol;
+  const int32_t* tree_feat_row =
+      (tree_features != nullptr) ? (tree_features + static_cast<size_t>(tree_id) * static_cast<size_t>(eff_max_features))
+                                 : nullptr;
+  auto map_feat = [&](int32_t slot) -> int32_t {
+    return (tree_feat_row != nullptr) ? tree_feat_row[slot] : slot;
+  };
 
   // Initialize ALL node metadata and projection buffers in parallel (eliminates uninitialized memory).
   for (int32_t i = tid; i < stride_nodes; i += kIFFitBlock) {
@@ -757,20 +784,20 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
       }
       __syncthreads();
 
-      const int32_t n_rand = (ncol < kIFMaxAxisRandomTries) ? ncol : kIFMaxAxisRandomTries;
+      const int32_t n_rand = (n_cand < kIFMaxAxisRandomTries) ? n_cand : kIFMaxAxisRandomTries;
       // Sparse Fisher-Yates state maintained by thread 0 in shared memory (zero per-thread local spill).
       int32_t n_swaps = 0;
       for (int32_t k = 0; k < n_rand; ++k) {
         if (tid == 0) {
           const int32_t r = k + static_cast<int32_t>(IFPhiloxBoundedDev(
               key_lo, key_hi, u_tree, &s_split_step, static_cast<uint32_t>(k), kIFDomainSplit,
-              static_cast<uint32_t>(ncol - k)));
-          const int32_t cand = SparseFYGetDev(s_sw_a, s_sw_b, n_swaps, r);
+              static_cast<uint32_t>(n_cand - k)));
+          const int32_t slot = SparseFYGetDev(s_sw_a, s_sw_b, n_swaps, r);
           s_sw_a[n_swaps] = k;
           s_sw_b[n_swaps] = r;
           ++n_swaps;
-          s_picked[k] = cand;
-          s_coop.cand_feat = cand;
+          s_picked[k] = slot;
+          s_coop.cand_feat = map_feat(slot);
         }
         __syncthreads();
         const int32_t cand = s_coop.cand_feat;
@@ -784,29 +811,29 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
         }
       }
 
-      if (s_split_ok == 0 && n_rand < ncol) {
+      if (s_split_ok == 0 && n_rand < n_cand) {
         int32_t start_f = 0;
         if (tid == 0) {
           start_f = static_cast<int32_t>(
               IFPhiloxBoundedDev(key_lo, key_hi, u_tree, &s_split_step, 0u, kIFDomainSplit,
-                                 static_cast<uint32_t>(ncol)));
+                                 static_cast<uint32_t>(n_cand)));
         }
         int32_t step_cursor = 0;
         while (true) {
           if (tid == 0) {
             int32_t next_cand = -1;
-            while (step_cursor < ncol) {
-              const int32_t cand = (start_f + step_cursor) % ncol;
+            while (step_cursor < n_cand) {
+              const int32_t slot = (start_f + step_cursor) % n_cand;
               ++step_cursor;
               bool tried = false;
               for (int32_t j = 0; j < n_rand; ++j) {
-                if (s_picked[j] == cand) {
+                if (s_picked[j] == slot) {
                   tried = true;
                   break;
                 }
               }
               if (!tried) {
-                next_cand = cand;
+                next_cand = map_feat(slot);
                 break;
               }
             }
@@ -913,8 +940,9 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
           for (int32_t j = 0; j < k_obl; ++j) {
             const int32_t r = j + static_cast<int32_t>(IFPhiloxBoundedDev(
                 key_lo, key_hi, u_tree, &s_split_step, static_cast<uint32_t>(j), kIFDomainSplit,
-                static_cast<uint32_t>(ncol - j)));
-            s_cols[j] = SparseFYGetDev(sw_a, sw_b, j, r);
+                static_cast<uint32_t>(n_cand - j)));
+            const int32_t slot = SparseFYGetDev(sw_a, sw_b, j, r);
+            s_cols[j] = map_feat(slot);
             sw_a[j] = j;
             sw_b[j] = r;
           }
@@ -1346,6 +1374,8 @@ void EnsureDeviceForestLocked(const IsolationForestModel& model) {
 void FitIsolationForestCUDA(const float* data_row_major,
                             int64_t nrow,
                             const int32_t* sample_rows,
+                            const int32_t* tree_features,
+                            int32_t eff_max_features,
                             IsolationForestModel* model) {
   CHECK_NOTNULL(data_row_major);
   CHECK_NOTNULL(sample_rows);
@@ -1379,11 +1409,18 @@ void FitIsolationForestCUDA(const float* data_row_major,
   }
 
   // Upload only the gathered sampled rows when nrow > num_trees * psi (avoids OOM on 100M-row tables).
+  // On coherent UMA GPUs (CUDADeviceSharesHostMemory), the fit kernel reads populated host buffers
+  // directly (avoiding redundant device allocations and synchronous H2D copies); compact stays alive
+  // on the stack until SynchronizeCUDADevice() finishes below.
+  const bool shares_host_memory = CUDADeviceSharesHostMemory(model->device_id);
+  std::vector<float> compact;
   NoThrowDeviceBuffer<float> d_data;
   NoThrowDeviceBuffer<int32_t> d_sample_rows;
+  const float* kernel_data_ptr = nullptr;
+  const int32_t* kernel_sample_rows_ptr = nullptr;
   const bool use_compact = (static_cast<uint64_t>(nrow) > static_cast<uint64_t>(total_samples));
   if (use_compact) {
-    std::vector<float> compact(total_samples * static_cast<size_t>(ncol));
+    compact.resize(total_samples * static_cast<size_t>(ncol));
     const size_t row_bytes = static_cast<size_t>(ncol) * sizeof(float);
     for (size_t i = 0; i < total_samples; ++i) {
       const int32_t r = sample_rows[i];
@@ -1391,25 +1428,62 @@ void FitIsolationForestCUDA(const float* data_row_major,
                   data_row_major + static_cast<size_t>(r) * static_cast<size_t>(ncol),
                   row_bytes);
     }
-    d_data.device_id = model->device_id;
-    d_data.ptr = AllocDeviceBuffer<float>(compact.size());
-    CUDASUCCESS_OR_FATAL(cudaMemcpy(d_data.ptr, compact.data(), compact.size() * sizeof(float), cudaMemcpyHostToDevice));
+    if (shares_host_memory) {
+      kernel_data_ptr = compact.data();
+    } else {
+      d_data.device_id = model->device_id;
+      d_data.ptr = AllocDeviceBuffer<float>(compact.size());
+      CUDASUCCESS_OR_FATAL(cudaMemcpy(d_data.ptr, compact.data(), compact.size() * sizeof(float), cudaMemcpyHostToDevice));
+      std::vector<float>().swap(compact);  // release host staging immediately after synchronous H2D upload
+      kernel_data_ptr = d_data.ptr;
+    }
+  } else if (shares_host_memory) {
+    kernel_data_ptr = data_row_major;
+    kernel_sample_rows_ptr = sample_rows;
   } else {
     const size_t total_elems = static_cast<size_t>(nrow) * static_cast<size_t>(ncol);
     d_data.device_id = model->device_id;
     d_data.ptr = AllocDeviceBuffer<float>(total_elems);
     CUDASUCCESS_OR_FATAL(cudaMemcpy(d_data.ptr, data_row_major, total_elems * sizeof(float), cudaMemcpyHostToDevice));
+    kernel_data_ptr = d_data.ptr;
 
     d_sample_rows.device_id = model->device_id;
     d_sample_rows.ptr = AllocDeviceBuffer<int32_t>(total_samples);
     CUDASUCCESS_OR_FATAL(cudaMemcpy(d_sample_rows.ptr, sample_rows, total_samples * sizeof(int32_t), cudaMemcpyHostToDevice));
+    kernel_sample_rows_ptr = d_sample_rows.ptr;
+  }
+
+  NoThrowDeviceBuffer<int32_t> d_tree_features;
+  const int32_t* kernel_tree_features_ptr = nullptr;
+  if (tree_features != nullptr) {
+    if (shares_host_memory) {
+      kernel_tree_features_ptr = tree_features;
+    } else {
+      const size_t total_tf =
+          static_cast<size_t>(model->num_trees) * static_cast<size_t>(eff_max_features);
+      d_tree_features.device_id = model->device_id;
+      d_tree_features.ptr = AllocDeviceBuffer<int32_t>(total_tf);
+      CUDASUCCESS_OR_FATAL(
+          cudaMemcpy(d_tree_features.ptr, tree_features, total_tf * sizeof(int32_t), cudaMemcpyHostToDevice));
+      kernel_tree_features_ptr = d_tree_features.ptr;
+    }
   }
 
   const uint32_t key_lo = static_cast<uint32_t>(model->seed & 0xFFFFFFFFULL);
   const uint32_t key_hi = static_cast<uint32_t>(model->seed >> 32);
+  struct DeviceDrainOnError {
+    bool synced = false;
+    ~DeviceDrainOnError() noexcept {
+      if (!synced) {
+        (void)cudaDeviceSynchronize();
+      }
+    }
+  } fit_drain;
   IsolationForestFitKernel<<<model->num_trees, kIFFitBlock>>>(
-      d_data.ptr,
-      d_sample_rows.ptr,
+      kernel_data_ptr,
+      kernel_sample_rows_ptr,
+      kernel_tree_features_ptr,
+      eff_max_features,
       ncol,
       model->effective_samples,
       model->max_depth,
@@ -1431,6 +1505,7 @@ void FitIsolationForestCUDA(const float* data_row_major,
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
   BuildPackedDeviceNodes(df.get(), total_nodes);
   SynchronizeCUDADevice(__FILE__, __LINE__);
+  fit_drain.synced = true;
 
   model->device_forest = std::move(df);
   model->host_synced = false;

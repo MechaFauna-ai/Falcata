@@ -148,9 +148,19 @@ __device__ __forceinline__ uint32_t HonestReadBin(const HonestNodeDesc& node_des
   uint32_t bin = 0;
   if (node_desc.bit_type == 8u) {
     bin = static_cast<uint32_t>(__ldg(ptr + row));
+  } else if (node_desc.bit_type == kBit1ColumnBitType) {
+    const uint8_t packed = __ldg(ptr + (row >> 3));
+    bin = static_cast<uint32_t>((packed >> (row & 7)) & 0x1u);
+  } else if (node_desc.bit_type == kBit2ColumnBitType) {
+    const uint8_t packed = __ldg(ptr + (row >> 2));
+    bin = static_cast<uint32_t>((packed >> ((row & 3) << 1)) & 0x3u);
   } else if (node_desc.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(ptr + (row >> 1));
     bin = static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xfu);
+  } else if (node_desc.bit_type == kSparse8ColumnBitType ||
+             node_desc.bit_type == kSparse16ColumnBitType ||
+             node_desc.bit_type == kSparse32ColumnBitType) {
+    bin = ReadCUDASparseColumnBinByType(ptr, static_cast<uint8_t>(node_desc.bit_type), row);
   } else if (node_desc.bit_type == 4u) {
     bin = static_cast<uint32_t>((__ldg(ptr + static_cast<size_t>(row) * node_desc.col_stride) >> node_desc.col_shift) & 0xfu);
   } else if (node_desc.bit_type == kStrided8ColumnBitType) {

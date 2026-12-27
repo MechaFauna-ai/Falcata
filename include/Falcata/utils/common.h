@@ -59,6 +59,20 @@
   #include <malloc.h>
   #define _mm_malloc(a, b) memalign(b, a)
   #define _mm_free(a) free(a)
+#elif defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+#include <stdlib.h>
+static inline void* falcata_posix_mm_malloc(size_t size, size_t align) {
+  if (align == 0 || (align & (align - 1)) != 0) {
+    return nullptr;
+  }
+  if (align < sizeof(void*)) {
+    align = sizeof(void*);
+  }
+  void* ptr = nullptr;
+  return (posix_memalign(&ptr, align, size) == 0) ? ptr : nullptr;
+}
+#define _mm_malloc(a, b) falcata_posix_mm_malloc((a), (b))
+#define _mm_free(a) free(a)
 #else
 #include <stdlib.h>
 #define _mm_malloc(a, b) malloc(a)

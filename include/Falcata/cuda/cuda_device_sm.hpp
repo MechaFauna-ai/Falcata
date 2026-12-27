@@ -25,6 +25,7 @@ enum FalcataSMSite : unsigned {
   kSMSiteFindSplitCap = 1u << 4,       // split finder: 4 warps vs 1 warp per wide task
   kSMSitePairJointShape = 1u << 5,     // pair-joint code5 word construct: device slots
   kSMSiteLiveGridBudget = 1u << 6,     // device_tree_live_grid: blocks per SM times the SM count
+  kSMSiteEnsembleSlots = 1u << 7,      // CUDAEnsembleTrainer concurrent slot ceiling on integrated GPUs
 };
 
 /*! \brief The name a site's FALCATA_DEBUG=smcount log line carries. */
@@ -37,6 +38,7 @@ inline const char* FalcataSMSiteName(const unsigned site) {
     case kSMSiteFindSplitCap: return "find_split_cap";
     case kSMSitePairJointShape: return "pair_joint_shape";
     case kSMSiteLiveGridBudget: return "live_grid_budget";
+    case kSMSiteEnsembleSlots: return "ensemble_slots";
     default: return "unknown";
   }
 }

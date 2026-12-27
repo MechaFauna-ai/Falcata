@@ -1,0 +1,4 @@
+# Pinned reference dependencies for benchmarks/bio/subbyte_features/
+numpy==2.4.4
+scipy==1.17.1
+xgboost==3.5.0
