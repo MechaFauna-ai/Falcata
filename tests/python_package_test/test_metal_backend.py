@@ -468,7 +468,6 @@ def test_metal_unsupported_modes_error_cleanly() -> None:
     X = rng.normal(size=(500, 4)).astype(np.float32)
     y = X[:, 0] + 0.1 * rng.normal(size=500)
     for bad_params in (
-        {"tree_growth": "oblivious", "max_depth": 4},
         {"era_split_mode": "mean"},
         {"pgbm_leaf_variance": True},
         {"honest": True},

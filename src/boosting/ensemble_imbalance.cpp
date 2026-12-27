@@ -1066,7 +1066,8 @@ void FilterFamiliesForDevice(std::vector<Family>* fams, const std::string& devic
         for (const auto& p : fam.params) {
           const std::string k = LowerTrimCopy(p.key);
           const std::string v = LowerTrimCopy(p.value);
-          if (k == "tree_growth" && !v.empty() && v != "leaf_wise") {
+          if (k == "tree_growth" && !v.empty() && v != "leaf_wise" &&
+              v != "oblivious" && v != "symmetric" && v != "oblivious_trees") {
             return true;
           }
           if (k == "missing_value_policy" && !v.empty() && v != "default_direction") {
@@ -1184,7 +1185,9 @@ std::string ResolveSpecDeviceType(const std::string& effective_device, const std
     return (it == pmap.end()) ? std::string() : LowerTrimCopy(it->second);
   };
   const std::string tg = get_low("tree_growth");
-  if (!tg.empty() && tg != "leaf_wise") {
+  if (!tg.empty() && tg != "leaf_wise" && tg != "leafwise" &&
+      tg != "best_first" && tg != "best_first_global" &&
+      tg != "oblivious" && tg != "symmetric" && tg != "oblivious_trees") {
     return "cpu";
   }
   const std::string mvp = get_low("missing_value_policy");
