@@ -63,11 +63,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   CUDA leaf-wise configs now promotes to `fixedpoint` (#942; pass
   `quant_mode="none"` for the previous mode); secondary multi-slot CUDA
   RF/multiclass trainers now enforce allowed-feature masks (#965); `num_gpu > 1`
-  now runs RF/DART via NCCL, activates previously ignored NCCL GBDT row
-  bagging, fixes NCCL validation double bias (#964), and raises validation
-  errors for `data_sample_strategy=goss`, `rf_breiman_leaves=true`,
-  row-partitioned `bagging_by_query=true` (#939), multi-GPU `mape` (#920), and
-  NCCL RF/DART leaf renewal (#964); oblivious trees with `local_imputation` /
+  now runs RF/DART via NCCL, enables NCCL P2P by default, activates previously
+  ignored NCCL GBDT row bagging, fixes NCCL validation double bias (#964), and
+  reaches full single-GPU CUDA feature parity across data-parallel NCCL and
+  single-node feature-parallel modes (including `goss`, `mvs`,
+  `rf_breiman_leaves`, `bagging_by_query`, `mape`/leaf renewal, `oblivious`,
+  `honest`, `distributional`, `fairgbm`, `era_*`, `feature_neutral_lambda`,
+  `pgbm_leaf_variance`, `linear_tree`/`linear_split_gain`, `sparse_oblique`,
+  `vector_leaf`, and rotating `feature_views`; #1076, #1156, #1167, #1172,
+  #1180, #1195); oblivious trees with `local_imputation` /
   `random_local_imputation` (#962) and negative/non-finite CEGB penalties
   (#1011) now fail validation; GPU `mape`/`gamma`/`tweedie`/`cross_entropy`/
   `cross_entropy_lambda` moved gradients to CUDA and updated weighted
