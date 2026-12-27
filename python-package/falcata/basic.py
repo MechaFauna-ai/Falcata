@@ -3579,11 +3579,7 @@ class Dataset:
         """Initialize data from a list of 2-D numpy matrices."""
         ncol = mats[0].shape[1]
         nrow = np.empty((len(mats),), np.int32)
-        ptr_data: _ctypes_float_array
-        if mats[0].dtype == np.float64:
-            ptr_data = (ctypes.POINTER(ctypes.c_double) * len(mats))()
-        else:
-            ptr_data = (ctypes.POINTER(ctypes.c_float) * len(mats))()
+        ptr_data = (ctypes.c_void_p * len(mats))()
         layouts = (ctypes.c_int * len(mats))()
 
         holders = []
@@ -3603,7 +3599,7 @@ class Dataset:
             chunk_ptr_data, chunk_type_ptr_data, holder = _c_float_array(mat)
             if type_ptr_data != -1 and chunk_type_ptr_data != type_ptr_data:
                 raise ValueError("Input chunks must have same type")
-            ptr_data[i] = chunk_ptr_data
+            ptr_data[i] = ctypes.cast(chunk_ptr_data, ctypes.c_void_p)
             layouts[i] = layout
             type_ptr_data = chunk_type_ptr_data
             holders.append(holder)
