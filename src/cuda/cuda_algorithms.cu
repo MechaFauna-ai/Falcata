@@ -522,11 +522,11 @@ void* MappedHostDevicePointer(void* host_ptr) {
 
 void AllocatePinnedMappedHost(void** host_ptr, size_t size_in_bytes, const char* file, const int line) {
   // portable: pinned and mapped for every device context (multi-GPU ranks), not only the allocating one
-  if (cudaHostAlloc(host_ptr, size_in_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+  if (AllocatePinnedHost(host_ptr, size_in_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
     return;
   }
   cudaGetLastError();  // the device cannot map host memory: a plain pinned buffer (MappedHostDevicePointer fails)
-  CUDASUCCESS_OR_FATAL_OUTER(cudaHostAlloc(host_ptr, size_in_bytes, cudaHostAllocDefault));
+  CUDASUCCESS_OR_FATAL_OUTER(AllocatePinnedHost(host_ptr, size_in_bytes));
 }
 
 }  // namespace Falcata

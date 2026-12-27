@@ -1825,8 +1825,8 @@ void PushDeviceMatrixViaHost(Dataset* ret, const void* data, int data_type,
   bool overlap = nrow > chunk_rows;
   if (overlap) {
     overlap = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
-              cudaHostAlloc(&pinned[0], chunk_bytes, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc(&pinned[1], chunk_bytes, cudaHostAllocDefault) == cudaSuccess &&
+              Falcata::AllocatePinnedHost(&pinned[0], chunk_bytes) == cudaSuccess &&
+              Falcata::AllocatePinnedHost(&pinned[1], chunk_bytes) == cudaSuccess &&
               cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) == cudaSuccess &&
               cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) == cudaSuccess;
     if (!overlap) {
@@ -1842,7 +1842,7 @@ void PushDeviceMatrixViaHost(Dataset* ret, const void* data, int data_type,
         cudaEventDestroy(copied[b]);
       }
       if (pinned[b] != nullptr) {
-        cudaFreeHost(pinned[b]);
+        Falcata::FreePinnedHost(pinned[b]);
       }
     }
     if (stream != nullptr) {

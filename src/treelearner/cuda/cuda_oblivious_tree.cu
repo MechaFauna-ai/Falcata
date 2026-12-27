@@ -1990,7 +1990,7 @@ CUDAObliviousTreeTrainer::~CUDAObliviousTreeTrainer() {
 void CUDAObliviousTreeTrainer::FreePinnedHostBuffers() noexcept {
   auto safe_free = [](auto*& ptr) {
     if (ptr != nullptr) {
-      const cudaError_t err = cudaFreeHost(ptr);
+      const cudaError_t err = FreePinnedHost(ptr);
       if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
         (void)cudaGetLastError();
       }
@@ -2015,63 +2015,64 @@ void CUDAObliviousTreeTrainer::FreePinnedHostBuffers() noexcept {
 void CUDAObliviousTreeTrainer::EnsureWholeHostBuffers(
     const size_t need_descs, const int max_depth, const int max_leaves, const bool need_renew) {
   if (h_pinned_meta_ == nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_meta_, sizeof(ObliviousWholeMeta)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_meta_, sizeof(ObliviousWholeMeta)));
   }
   if (need_descs > h_pinned_descs_cap_) {
     if (h_pinned_descs_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_descs_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_descs_));
       h_pinned_descs_ = nullptr;
       h_pinned_descs_cap_ = 0;
     }
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_descs_, need_descs * sizeof(ObliviousFeatureDesc)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_descs_, need_descs * sizeof(ObliviousFeatureDesc)));
     h_pinned_descs_cap_ = need_descs;
   }
   if (max_depth > h_pinned_splits_cap_) {
     if (h_pinned_splits_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_splits_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_splits_));
       h_pinned_splits_ = nullptr;
       h_pinned_splits_cap_ = 0;
     }
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_splits_, static_cast<size_t>(max_depth) * sizeof(ObliviousDeviceSplit)));
+    CUDASUCCESS_OR_FATAL(
+        AllocatePinnedHost(&h_pinned_splits_, static_cast<size_t>(max_depth) * sizeof(ObliviousDeviceSplit)));
     h_pinned_splits_cap_ = max_depth;
   }
   const size_t need_all = static_cast<size_t>(2 * max_leaves);
   if (need_all > h_pinned_all_cap_) {
     if (h_pinned_all_g_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_all_g_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_all_g_));
       h_pinned_all_g_ = nullptr;
     }
     if (h_pinned_all_h_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_all_h_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_all_h_));
       h_pinned_all_h_ = nullptr;
     }
     if (h_pinned_all_c_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_all_c_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_all_c_));
       h_pinned_all_c_ = nullptr;
     }
     h_pinned_all_cap_ = 0;
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_all_g_, need_all * sizeof(double)));
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_all_h_, need_all * sizeof(double)));
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_all_c_, need_all * sizeof(int32_t)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_all_g_, need_all * sizeof(double)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_all_h_, need_all * sizeof(double)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_all_c_, need_all * sizeof(int32_t)));
     h_pinned_all_cap_ = need_all;
   }
   if (need_renew && static_cast<size_t>(max_leaves) > h_pinned_renew_cap_) {
     if (h_pinned_renew_g_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_renew_g_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_renew_g_));
       h_pinned_renew_g_ = nullptr;
     }
     if (h_pinned_renew_h_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_renew_h_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_renew_h_));
       h_pinned_renew_h_ = nullptr;
     }
     if (h_pinned_renew_c_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(h_pinned_renew_c_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(h_pinned_renew_c_));
       h_pinned_renew_c_ = nullptr;
     }
     h_pinned_renew_cap_ = 0;
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_renew_g_, static_cast<size_t>(max_leaves) * sizeof(double)));
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_renew_h_, static_cast<size_t>(max_leaves) * sizeof(double)));
-    CUDASUCCESS_OR_FATAL(cudaMallocHost(&h_pinned_renew_c_, static_cast<size_t>(max_leaves) * sizeof(int32_t)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_renew_g_, static_cast<size_t>(max_leaves) * sizeof(double)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_renew_h_, static_cast<size_t>(max_leaves) * sizeof(double)));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(&h_pinned_renew_c_, static_cast<size_t>(max_leaves) * sizeof(int32_t)));
     h_pinned_renew_cap_ = static_cast<size_t>(max_leaves);
   }
 }

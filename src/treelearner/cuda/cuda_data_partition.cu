@@ -2899,13 +2899,13 @@ void CUDADataPartition::UploadPostPruneMapAsync(const std::vector<int>& old_to_n
       } else {
         SynchronizeCUDADevice(__FILE__, __LINE__);
       }
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(pinned_post_prune_map_));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_map_));
       pinned_post_prune_map_ = nullptr;
       pinned_post_prune_map_cap_ = 0;
     }
     const size_t cap = std::max<size_t>(n, std::max<size_t>(static_cast<size_t>(num_leaves_), 256));
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_post_prune_map_),
-                                       cap * sizeof(int), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_post_prune_map_),
+                                       cap * sizeof(int)));
     pinned_post_prune_map_cap_ = cap;
   }
   std::memcpy(pinned_post_prune_map_, old_to_new_leaf.data(), n * sizeof(int));
@@ -3429,7 +3429,7 @@ void CUDADataPartition::ReleaseSeqEvalStaging() {
       seq_eval_events_[i] = nullptr;
     }
     if (seq_eval_host_slots_[i] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(seq_eval_host_slots_[i]));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[i]));
       seq_eval_host_slots_[i] = nullptr;
     }
     seq_eval_host_caps_[i] = 0;
@@ -3489,13 +3489,13 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
   }
   if (seq_eval_host_caps_[slot] < static_cast<size_t>(num_nodes)) {
     if (seq_eval_host_slots_[slot] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaFreeHost(seq_eval_host_slots_[slot]));
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[slot]));
       seq_eval_host_slots_[slot] = nullptr;
     }
     const size_t new_cap = std::max<size_t>(static_cast<size_t>(num_nodes),
                                             std::max<size_t>(seq_eval_host_caps_[slot] * 2, 1024));
-    CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&seq_eval_host_slots_[slot]),
-                                       new_cap * sizeof(CUDASeqEvalNode), cudaHostAllocDefault));
+    CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&seq_eval_host_slots_[slot]),
+                                       new_cap * sizeof(CUDASeqEvalNode)));
     seq_eval_host_caps_[slot] = new_cap;
   }
   CUDASeqEvalNode* host_nodes = seq_eval_host_slots_[slot];

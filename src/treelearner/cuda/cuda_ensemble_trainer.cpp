@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -39,6 +40,35 @@
 namespace Falcata {
 
 namespace {
+
+// These quantities overlap on UMA. Never sum them or use them to estimate headroom.
+void LogMemorySnapshot(const char* phase, size_t cuda_free) {
+#if defined(__linux__)
+  if (Log::CurrentLevel() != LogLevel::Debug) {
+    return;
+  }
+  const auto read_kib = [](const char* path, const std::string& key) -> int64_t {
+    std::ifstream input(path);
+    std::string field;
+    std::string rest;
+    while (input >> field) {
+      if (field == key) {
+        int64_t value = 0;
+        return (input >> value) ? value : -1;
+      }
+      std::getline(input, rest);
+    }
+    return -1;
+  };
+  const auto available = read_kib("/proc/meminfo", "MemAvailable:");
+  const auto rss = read_kib("/proc/self/status", "VmRSS:");
+  Log::Debug("ensemble memory phase=%s available_kib=%.0f rss_kib=%.0f registered_bytes=%zu cuda_free_bytes=%zu",
+             phase, static_cast<double>(available), static_cast<double>(rss), CUDARegisteredHostBytes(), cuda_free);
+#else
+  (void)phase;
+  (void)cuda_free;
+#endif
+}
 
 bool IsRegressionL2Objective(const std::string& obj) {
   return obj == "regression" || obj == "regression_l2" || obj == "l2" ||
@@ -577,6 +607,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (num_dart_members > 0) {
     size_t free_vram_now = 0, total_vram_now = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_vram_now, &total_vram_now));
+    LogMemorySnapshot("dart", free_vram_now);
     const size_t dart_pool_cap = std::min<size_t>(512ULL << 20, free_vram_now / 8);
     const size_t dart_budget = std::min<size_t>(256ULL << 20, dart_pool_cap / num_dart_members);
     for (auto& m : members_) {
@@ -628,15 +659,15 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   }
 
   // Pinned buffers for bag metadata ([2*w] = active_cnt, [2*w+1] = first_active) and metric reductions.
-  CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_bag_meta_),
+  CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_bag_meta_),
                                      sizeof(data_size_t) * 2 * static_cast<size_t>(kMaxConcurrentSlots),
                                      cudaHostAllocMapped));
   CUDASUCCESS_OR_FATAL(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped_bag_meta_dev_),
                                                 pinned_bag_meta_, 0));
   cuda_metric_buf_.Resize(members_.size());
   cuda_loss_block_sums_.Resize(static_cast<size_t>(kMaxConcurrentSlots) * kEnsembleSumBlocks);
-  CUDASUCCESS_OR_FATAL(cudaHostAlloc(reinterpret_cast<void**>(&pinned_metric_sums_),
-                                     sizeof(double) * members_.size(), cudaHostAllocDefault));
+  CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&pinned_metric_sums_),
+                                     sizeof(double) * members_.size()));
 }
 
 CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
@@ -677,10 +708,10 @@ CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
     }
   }
   if (pinned_bag_meta_ != nullptr) {
-    (void)cudaFreeHost(pinned_bag_meta_);
+    (void)FreePinnedHost(pinned_bag_meta_);
   }
   if (pinned_metric_sums_ != nullptr) {
-    (void)cudaFreeHost(pinned_metric_sums_);
+    (void)FreePinnedHost(pinned_metric_sums_);
   }
 }
 
@@ -1704,6 +1735,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
   while (static_cast<int>(slots_.size()) < slot_cap && !memory_bound_) {
     size_t free_before = 0, total = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
+    LogMemorySnapshot("slot_before", free_before);
     const size_t high_card_giant_headroom =
         (first_normal_member >= 0)
             ? ComputeGiantHeadroomBytes(total, bin_count, max_giant_leaves_init, has_high_card_cat_bins)
@@ -1802,6 +1834,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted) {
 
       size_t free_after = 0;
       CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_after, &total));
+      LogMemorySnapshot("slot_after", free_after);
       const size_t init_bytes = free_before > free_after ? free_before - free_after : size_t{0};
       slot_init_bytes_ = std::max(slot_init_bytes_, init_bytes);
 
@@ -2198,6 +2231,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   // Track peak VRAM during training.
   size_t free_now = 0, total_vram = 0;
   CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_now, &total_vram));
+  LogMemorySnapshot("train_start", free_now);
   size_t min_free_vram = free_now;
 
   // Defer per-iteration valid-loss D2H & host sync whenever no member needs early stopping
@@ -2901,6 +2935,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     if (atomic_trees_trained.load(std::memory_order_relaxed) <= static_cast<int64_t>(2 * S)) {
       size_t f_cur = 0, t_cur = 0;
       CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_cur, &t_cur));
+      LogMemorySnapshot("training", f_cur);
       min_free_vram = std::min(min_free_vram, f_cur);
     }
   };
@@ -3486,6 +3521,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         if (it == 0) {
           size_t f_cur = 0, t_cur = 0;
           CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_cur, &t_cur));
+          LogMemorySnapshot("training", f_cur);
           min_free_vram = std::min(min_free_vram, f_cur);
         }
       }
@@ -3911,6 +3947,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
                   atomic_trees_trained.load(std::memory_order_relaxed) >= static_cast<int64_t>(2 * S)) {
                 size_t f_cur = 0, t_cur = 0;
                 CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_cur, &t_cur));
+                LogMemorySnapshot("training", f_cur);
                 min_free_vram = std::min(min_free_vram, f_cur);
                 sampled_mid_vram = true;
               }
@@ -4566,6 +4603,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   {
     size_t f_end = 0, t_end = 0;
     CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&f_end, &t_end));
+    LogMemorySnapshot("train_end", f_end);
     min_free_vram = std::min(min_free_vram, f_end);
   }
 
