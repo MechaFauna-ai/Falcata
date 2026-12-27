@@ -117,6 +117,9 @@
 %ignore FLC_EnsembleSelectTopRawColsByGain;
 %ignore FLC_BuildNestedInnerFolds;
 %ignore FLC_BuildL2InnerEarlyStopSplit;
+%ignore FLC_EnsembleTrainGroup;
+%ignore FLC_EnsembleRunStage1Halving;
+%ignore FLC_EnsemblePruneIncompleteFamilies;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;

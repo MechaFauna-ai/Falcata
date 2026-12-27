@@ -1658,8 +1658,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "Set monotone_penalty=0 or use device_type=cpu.");
       }
     }
-    if (tree_growth != std::string("leaf_wise")) {
-      Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu or tree_growth=leaf_wise.",
+    if (tree_growth != std::string("leaf_wise") && tree_growth != std::string("oblivious")) {
+      Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu, tree_growth=leaf_wise, or tree_growth=oblivious.",
                  tree_growth.c_str());
     }
     if (era_split_mode != std::string("none")) {

@@ -1665,6 +1665,18 @@ inline uint extra_trees_rand_bin(uint extra_seed, uint tree_ctr_lo, uint tree_ct
   return (uint)(r % (ulong)upper_bound);
 }
 
+// Tie-break order matching CPU FeatureHistogram::FindBestThresholdNumericalDispatch:
+// - default_left=true (dl=1) runs first (strict '>' to replace), so dl=1 beats dl=0.
+// - Within REVERSE=true (dl=1, or missing_mode==3 where CPU scans REVERSE=true), highest bin wins.
+// - Within REVERSE=false (dl=0 && missing_mode<=1), lowest bin wins.
+inline bool numerical_split_tie_better(uint cand_bin, uint cand_dl,
+                                       uint best_bin, uint best_dl,
+                                       uint missing_mode) {
+  if (cand_dl != best_dl) return cand_dl > best_dl;
+  bool reverse_scan = (cand_dl != 0u) || (missing_mode == 3u);
+  return reverse_scan ? (cand_bin > best_bin) : (cand_bin < best_bin);
+}
+
 inline void eval_numerical_split_sg_i32(
     thread int* g,
     thread int* h,
@@ -1868,7 +1880,7 @@ inline void eval_numerical_split_sg_i32(
       if (!any_found || raw_gain > best_gain) {
         take = true;
       } else if (raw_gain == best_gain) {
-        if (bin < best_bin || (bin == best_bin && dl_u > best_def_left)) take = true;
+        if (numerical_split_tie_better(bin, dl_u, best_bin, best_def_left, fm.missing_mode)) take = true;
       }
       if (take) {
         any_found = true;
@@ -1895,7 +1907,7 @@ inline void eval_numerical_split_sg_i32(
       if (!any_found || og > best_gain) {
         take = true;
       } else if (og == best_gain) {
-        if (ob < best_bin || (ob == best_bin && odl > best_def_left)) take = true;
+        if (numerical_split_tie_better(ob, odl, best_bin, best_def_left, fm.missing_mode)) take = true;
       }
       if (take) {
         any_found = true;
@@ -2323,7 +2335,7 @@ kernel void split_find_numerical_simdgroup_long(
       if (!any_found || dd_gt(net_gain, best_gain)) {
         take = true;
       } else if (net_gain.hi == best_gain.hi && net_gain.lo == best_gain.lo) {
-        if (bin < best_bin || (bin == best_bin && dl_u > best_def_left)) take = true;
+        if (numerical_split_tie_better(bin, dl_u, best_bin, best_def_left, fm.missing_mode)) take = true;
       }
       if (take) {
         any_found = true;
@@ -2352,7 +2364,7 @@ kernel void split_find_numerical_simdgroup_long(
       if (!any_found || dd_gt(og, best_gain)) {
         take = true;
       } else if (og.hi == best_gain.hi && og.lo == best_gain.lo) {
-        if (ob < best_bin || (ob == best_bin && odl > best_def_left)) take = true;
+        if (numerical_split_tie_better(ob, odl, best_bin, best_def_left, fm.missing_mode)) take = true;
       }
       if (take) {
         any_found = true;
