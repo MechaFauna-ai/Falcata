@@ -3787,7 +3787,7 @@ inline void treeshap_quad_impl(
       }
     }
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   device const float* row_f32 = (valid_row && MODE != 2u)
       ? (((device const float*)X_raw) + (ulong)row_id * p.ncol) : nullptr;
@@ -4374,7 +4374,8 @@ inline void treeshap_ls_impl(
       }
     }
   }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_barrier(STAGE_PHI ? mem_flags::mem_threadgroup
+                              : (mem_flags::mem_device | mem_flags::mem_threadgroup));
 
   ulong bias_f64 = 0ul;
   uint end_iter = p.start_iter + p.num_iter;
@@ -4493,7 +4494,8 @@ inline void treeshap_ls_impl(
     }
   }
 
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_barrier(STAGE_PHI ? mem_flags::mem_threadgroup
+                              : (mem_flags::mem_device | mem_flags::mem_threadgroup));
   if (valid_row) {
     if (STAGE_PHI) {
       for (uint f = lane_q; f < p.num_feat; f += SUBWARP) {
@@ -4572,6 +4574,7 @@ class MetalPredRuntime {
   }
 
   bool available() const { return available_; }
+  bool shap_available() const { return available_ && shap_available_; }
   bool profile_enabled() const { return profile_enabled_; }
   id<MTLDevice> device() const { return device_; }
   id<MTLCommandQueue> queue() const { return queue_; }
@@ -4865,11 +4868,13 @@ class MetalPredRuntime {
                     pso_eytz6_es_multi_tgxT64_ != nil && pso_eytz8_es_multi_tgxT64_ != nil &&
                     pso_n8_es_bin_tgxT64_ != nil && pso_n8_es_multi_tgxT64_ != nil &&
                     pso_n8_es_1t_ != nil && pso_n16_f32_es_1t_ != nil && pso_n16_f64_es_1t_ != nil &&
-                    shap_ok && buf_quad_table_ != nil && buf_quad_table_f32_ != nil && buf_dummy_ != nil);
+                    buf_dummy_ != nil);
+      shap_available_ = (shap_ok && buf_quad_table_ != nil && buf_quad_table_f32_ != nil);
     }
   }
 
   bool available_ = false;
+  bool shap_available_ = false;
   bool profile_enabled_ = false;
   size_t page_size_ = 16384u;
   id<MTLDevice> device_ = nil;
@@ -5041,7 +5046,7 @@ void PredictOnCPU(const GBDT* gbdt, const void* data, int data_type,
     return;
   }
 
-  const bool need_sanitize = !is_leaf && gbdt->NeedsZeroThresholdSanitize();
+  const bool need_sanitize = gbdt->NeedsZeroThresholdSanitize();
   const bool direct_f64 = (is_row_major != 0 && data_type == C_API_DTYPE_FLOAT64 &&
                            ncol >= num_feature && !need_sanitize);
   const int copy_cols = std::min(ncol, num_feature);
@@ -5620,7 +5625,9 @@ struct MetalPredictor::Impl {
                         (prev_enc << 8) | (static_cast<uint32_t>(feat) << 14);
               op.z_old = static_cast<float>(prev_z);
               op.z_new = static_cast<float>(child_z);
-              op.leaf_val = static_cast<float>(P::LeafValue(t, local_leaf, 0));
+              // Center leaf value by tree expected value in double before narrowing to float32:
+              // Shapley values are shift-invariant, so this preserves small leaf differences on large baselines.
+              op.leaf_val = static_cast<float>(P::LeafValue(t, local_leaf, 0) - ev);
               shap_ops.push_back(op);
             } else {
               const uint32_t cslot = bfs_slot[static_cast<size_t>(child)];
@@ -5899,7 +5906,8 @@ struct MetalPredictor::Impl {
 
     const int64_t work = static_cast<int64_t>(nrow) * std::max(1, total_range_trees);
     const int64_t min_work = is_contrib ? 1 : 4096;
-    if (!MetalPredRuntime::Instance().available() || es_invalid_k ||
+    if (!MetalPredRuntime::Instance().available() ||
+        (is_contrib && !MetalPredRuntime::Instance().shap_available()) || es_invalid_k ||
         view.vector_leaf || gbdt_->IsLinear() || gbdt_->LeafValueDim() != 1 ||
         ncol < view.num_feature || work < min_work) {
       PredictOnCPU(gbdt_, data, data_type, nrow, 0, nrow, ncol, is_row_major,
@@ -6111,6 +6119,13 @@ struct MetalPredictor::Impl {
         if (staged_row_bytes > 0 && static_cast<size_t>(gpu_rows) * staged_row_bytes > max_chunk_bytes) {
           chunk_rows = std::max<int32_t>(1, static_cast<int32_t>(max_chunk_bytes / staged_row_bytes));
         }
+      }
+      if (is_contrib && total_range_trees > 0) {
+        // Bound per-command-buffer SHAP work so huge zero-copy batches never hit the macOS GPU watchdog.
+        const int64_t max_shap_work = deterministic ? 5000000LL : 25000000LL;
+        const int32_t shap_chunk_rows =
+            std::max<int32_t>(32, static_cast<int32_t>(std::min<int64_t>(gpu_rows, max_shap_work / total_range_trees)));
+        chunk_rows = std::min(chunk_rows, shap_chunk_rows);
       }
 
       uint64_t zero_bits = 0;
@@ -6829,10 +6844,12 @@ struct MetalPredictor::Impl {
     if (gbdt_ == nullptr || gbdt_->IsLinear() || gbdt_->LeafValueDim() != 1) {
       return false;
     }
+    if (predict_type == C_API_PREDICT_CONTRIB) {
+      return MetalPredRuntime::Instance().shap_available();
+    }
     return predict_type == C_API_PREDICT_NORMAL ||
            predict_type == C_API_PREDICT_RAW_SCORE ||
-           predict_type == C_API_PREDICT_LEAF_INDEX ||
-           predict_type == C_API_PREDICT_CONTRIB;
+           predict_type == C_API_PREDICT_LEAF_INDEX;
   }
 
   const GBDT* gbdt_;

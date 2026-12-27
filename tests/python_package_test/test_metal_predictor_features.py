@@ -437,3 +437,55 @@ def test_metal_pred_leaf_tiled_exact(n_feat: int, dtype: Any) -> None:
         cpu_leaf = bst.predict(X_te, pred_leaf=True, start_iteration=5, num_iteration=35, device="cpu")
         met_leaf = bst.predict(X_te, pred_leaf=True, start_iteration=5, num_iteration=35, device="metal")
         np.testing.assert_array_equal(met_leaf, cpu_leaf)
+
+
+def test_metal_treeshap_large_baseline_and_wide_deterministic() -> None:
+    """Large-baseline leaf centering preserves small SHAP signal; wide deterministic uses device barriers."""
+    rng = np.random.default_rng(601)
+    # 1) Large baseline (1e8 + small signal): raw float32 leaves would round 1e8 +/- 1 to 1e8
+    X_tr = rng.standard_normal((1000, 8)).astype(np.float32)
+    y_tr = 1e8 + 2.0 * X_tr[:, 0] - 1.5 * X_tr[:, 1] + 0.1 * rng.standard_normal(1000)
+    bst = _train_model(X_tr, y_tr, num_boost_round=15, num_leaves=15)
+    X_te = rng.standard_normal((128, 8)).astype(np.float32)
+    cpu_c = bst.predict(X_te, pred_contrib=True, device="cpu")
+    met_c = bst.predict(X_te, pred_contrib=True, device="metal")
+    # Feature contributions (excluding the ~1e8 bias column) must be non-trivial and tightly match CPU
+    assert float(np.max(np.abs(cpu_c[:, :-1]))) > 1.0
+    np.testing.assert_allclose(met_c[:, :-1], cpu_c[:, :-1], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(met_c[:, -1], cpu_c[:, -1], rtol=1e-12, atol=1e-6)
+
+    # 2) Wide (> 64 features) deterministic TreeSHAP (device-memory accumulation + barriers)
+    X_w = rng.standard_normal((800, 80)).astype(np.float32)
+    y_w = X_w[:, 0] - X_w[:, 40] + X_w[:, 79] + 0.1 * rng.standard_normal(800)
+    bst_w = _train_model(X_w, y_w, num_boost_round=15, num_leaves=15)
+    X_w_te = rng.standard_normal((128, 80)).astype(np.float32)
+    cpu_w = bst_w.predict(X_w_te, pred_contrib=True, device="cpu")
+    met_w_fast = bst_w.predict(X_w_te, pred_contrib=True, device="metal")
+    met_w_det = bst_w.predict(X_w_te, pred_contrib=True, device="metal", deterministic=True)
+    np.testing.assert_allclose(met_w_fast, cpu_w, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(met_w_det, cpu_w, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("col_major", [False, True])
+@pytest.mark.parametrize("n_rows", [16, 512])  # 16*20=320 (<4096 PredictOnCPU), 512*20=10240 (>=4096 GPU)
+def test_metal_pred_leaf_zero_threshold_tiny_values(col_major: bool, n_rows: int) -> None:
+    """pred_leaf must sanitize |x| <= kZeroThreshold identically on both GPU and PredictOnCPU fallback."""
+    rng = np.random.default_rng(602)
+    X_tr = np.zeros((400, 4), dtype=np.float32)
+    X_tr[:200, 0] = 0.0
+    X_tr[200:, 0] = 1.0
+    X_tr[:, 1:] = rng.standard_normal((400, 3)).astype(np.float32)
+    y_tr = (X_tr[:, 0] > 0.5).astype(np.float32) * 3.0 + 0.05 * rng.standard_normal(400)
+    bst = _train_model(X_tr, y_tr, num_boost_round=20, num_leaves=7)
+
+    X_te = rng.standard_normal((n_rows, 4)).astype(np.float64)
+    X_te[0::4, 0] = 1e-36
+    X_te[1::4, 0] = -1e-36
+    X_te[2::4, 0] = 0.0
+    X_te[3::4, 0] = 1e-34
+    if col_major:
+        X_te = np.asfortranarray(X_te)
+
+    cpu_leaf = bst.predict(X_te, pred_leaf=True, device="cpu")
+    met_leaf = bst.predict(X_te, pred_leaf=True, device="metal")
+    np.testing.assert_array_equal(met_leaf, cpu_leaf)
