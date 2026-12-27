@@ -35,20 +35,50 @@ namespace metal {
 
 namespace {
 
-constexpr const char* kMetalAdvLibKey = "falcata_advanced_modes_v1";
+constexpr const char* kMetalAdvLibKey = "falcata_advanced_modes_v2";
 constexpr uint32_t kEraTgMaxCells = 2048u;
+constexpr int kEraGpuScoreMaxBuckets = 64;
 constexpr size_t kMaxEraHistBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr int kObliqueHistBins = 128;
 constexpr data_size_t kObliqueGpuMinRows = 512;
 
-inline void EnsureSharedBuf(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size_t bytes) {
+inline void EnsureBufWithMode(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size_t bytes,
+                              MTLResourceOptions opts, const char* kind) {
   const size_t need = std::max<size_t>(bytes, 64ULL);
-  if (buf == nil || buf.length < need) {
-    buf = [dev newBufferWithLength:need options:MTLResourceStorageModeShared];
+  const MTLStorageMode want_mode =
+      ((opts & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate)
+          ? MTLStorageModePrivate
+          : MTLStorageModeShared;
+  if (buf == nil || buf.length < need || buf.storageMode != want_mode) {
+    buf = [dev newBufferWithLength:need options:opts];
     if (buf == nil) {
-      Log::Fatal("MetalAdvancedModes: failed to allocate %zu bytes shared MTLBuffer.", need);
+      Log::Fatal("MetalAdvancedModes: failed to allocate %zu bytes %s MTLBuffer.", need, kind);
     }
   }
+}
+
+inline void EnsureSharedBuf(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size_t bytes) {
+  EnsureBufWithMode(dev, buf, bytes, MTLResourceStorageModeShared, "shared");
+}
+
+inline void EnsurePrivateBuf(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size_t bytes) {
+  EnsureBufWithMode(dev, buf, bytes, MTLResourceStorageModePrivate, "private");
+}
+
+inline void DoubleToDDAdv(double x, float* hi, float* lo) {
+  if (!std::isfinite(x)) {
+    *hi = static_cast<float>(x);
+    *lo = 0.0f;
+    return;
+  }
+  const float h = static_cast<float>(x);
+  if (!std::isfinite(h)) {
+    *hi = h;
+    *lo = 0.0f;
+    return;
+  }
+  *hi = h;
+  *lo = static_cast<float>(x - static_cast<double>(h));
 }
 
 inline uint64_t ObMix64(uint64_t x) {
@@ -60,13 +90,6 @@ inline uint64_t ObMix64(uint64_t x) {
 
 inline double ObRandUniform(uint64_t* rng) {
   return static_cast<double>((ObMix64(++(*rng)) >> 11)) * (1.0 / 9007199254740992.0);
-}
-
-inline float OrderedUintToFloat(uint32_t o) {
-  const uint32_t u = ((o & 0x80000000u) != 0u) ? (o ^ 0x80000000u) : (~o);
-  float f = 0.0f;
-  std::memcpy(&f, &u, sizeof(float));
-  return f;
 }
 
 inline void CheckMetalCmdBuf(id<MTLCommandBuffer> cb, const char* where) {
@@ -391,15 +414,87 @@ struct MetalEraSubParams {
   uint pad0;
 };
 
+struct MetalEraFeatMeta {
+  uint num_bin;
+  int skip_bin;
+  int monotone_type;
+  int inner_feature;
+};
+
+struct MetalEraEvalLeaf {
+  uint hist_slot;
+  uint node_count;
+  float node_g_hi;
+  float node_g_lo;
+  float node_h_hi;
+  float node_h_lo;
+  float parent_out_hi;
+  float parent_out_lo;
+  float node_gain_hi;
+  float node_gain_lo;
+  float cmin_hi;
+  float cmin_lo;
+  float cmax_hi;
+  float cmax_lo;
+  uint pad0;
+  uint pad1;
+};
+
+struct MetalEraScoreParams {
+  uint num_eval_leaves;
+  uint num_active;
+  uint bin_stride;
+  uint num_buckets;
+  uint req_min_eras;
+  uint mode;
+  uint min_data_in_leaf;
+  uint has_monotone;
+  uint use_bynode;
+  uint pad0;
+  float inv_scale_g_hi;
+  float inv_scale_g_lo;
+  float inv_scale_h_hi;
+  float inv_scale_h_lo;
+  float lambda_l1;
+  float lambda_l2;
+  float max_delta_step;
+  float path_smooth;
+  float min_sum_hessian_hi;
+  float min_sum_hessian_lo;
+  float min_gain_to_split_hi;
+  float min_gain_to_split_lo;
+  float era_split_beta;
+  float era_split_directional_power;
+};
+
+struct MetalEraSplitOut {
+  float primary_hi;
+  float primary_lo;
+  float secondary_hi;
+  float secondary_lo;
+  float pooled_gain_hi;
+  float pooled_gain_lo;
+  uint threshold_bin;
+  int left_g_i;
+  int left_h_i;
+  uint left_count;
+  int default_left;
+  int valid;
+  int inner_feature;
+  uint pad0;
+  uint pad1;
+  uint pad2;
+};
+
 struct MetalObliqueMinMaxParams {
   uint begin;
   uint count;
   uint N_pad;
   uint num_projs;
+  uint blocks_per_proj;
   uint implicit_iota;
   uint pad0;
   uint pad1;
-  uint pad2;
 };
 
 struct MetalObliqueHistParams {
@@ -411,6 +506,44 @@ struct MetalObliqueHistParams {
   uint implicit_iota;
   uint const_hess;
   uint pad0;
+};
+
+struct MetalObliqueScoreParams {
+  uint num_projs;
+  uint node_count;
+  uint min_data_in_leaf;
+  uint pad0;
+  float node_g_hi;
+  float node_g_lo;
+  float node_h_hi;
+  float node_h_lo;
+  float parent_out_hi;
+  float parent_out_lo;
+  float node_gain_hi;
+  float node_gain_lo;
+  float inv_scale_g_hi;
+  float inv_scale_g_lo;
+  float inv_scale_h_hi;
+  float inv_scale_h_lo;
+  float lambda_l1;
+  float lambda_l2;
+  float max_delta_step;
+  float path_smooth;
+  float min_sum_hessian_hi;
+  float min_sum_hessian_lo;
+  float min_gain_to_split_hi;
+  float min_gain_to_split_lo;
+};
+
+struct MetalObliqueSplitOut {
+  float best_gain_hi;
+  float best_gain_lo;
+  float left_max;
+  float right_min;
+  int best_bin;
+  uint nonfin_or_zero_span;
+  uint pad0;
+  uint pad1;
 };
 
 struct dd {
@@ -980,12 +1113,774 @@ kernel void era_hist_sub_i32(
   hist_c[p_idx] -= hist_c[s_idx];
 }
 
+inline dd dd_abs(dd a) { return (a.hi < 0.0f) ? dd_neg(a) : a; }
+
+inline dd dd_fast_div(dd a, dd b) {
+  float q1 = a.hi / b.hi;
+  dd r = dd_sub(a, dd_mul(b, {q1, 0.0f}));
+  float q2 = r.hi / b.hi;
+  return dd_add({q1, 0.0f}, {q2, 0.0f});
+}
+
+inline dd dd_era_leaf_output(dd sum_g, dd sum_h, uint cnt, dd parent_out,
+                             float l1, float l2, float max_delta, float path_smooth) {
+  if (cnt == 0u) return parent_out;
+  dd denom = dd_add(sum_h, dd_make(l2));
+  if (!dd_gt(denom, {1e-15f, 0.0f})) {
+    if (path_smooth > 1e-15f) {
+      dd ps = dd_make(path_smooth);
+      dd ratio = dd_fast_div(dd_make((float)cnt), ps);
+      dd denom_ps = dd_add(ratio, dd_make(1.0f));
+      return dd_fast_div(parent_out, denom_ps);
+    }
+    return {0.0f, 0.0f};
+  }
+  dd g = (l1 > 0.0f) ? dd_threshold_l1(sum_g, l1) : sum_g;
+  dd ret = dd_fast_div(dd_neg(g), denom);
+  if (max_delta > 0.0f) {
+    dd md = dd_make(max_delta);
+    dd nmd = dd_make(-max_delta);
+    if (dd_gt(ret, md)) ret = md;
+    else if (dd_gt(nmd, ret)) ret = nmd;
+  }
+  if (path_smooth > 1e-15f) {
+    dd ps = dd_make(path_smooth);
+    dd ratio = dd_fast_div(dd_make((float)cnt), ps);
+    dd denom_ps = dd_add(ratio, dd_make(1.0f));
+    dd t1 = dd_fast_div(dd_mul(ret, ratio), denom_ps);
+    dd t2 = dd_fast_div(parent_out, denom_ps);
+    ret = dd_add(t1, t2);
+  }
+  return ret;
+}
+
+inline dd dd_era_leaf_gain_given_output(dd sum_g, dd sum_h, float l1, float l2, dd out) {
+  dd denom = dd_add(sum_h, dd_make(l2));
+  if (!dd_gt(denom, {1e-15f, 0.0f})) return {0.0f, 0.0f};
+  dd g = (l1 > 0.0f) ? dd_threshold_l1(sum_g, l1) : sum_g;
+  dd term1 = dd_mul(dd_make(2.0f), dd_mul(g, out));
+  dd term2 = dd_mul(denom, dd_mul(out, out));
+  return dd_neg(dd_add(term1, term2));
+}
+
+inline dd dd_era_leaf_gain(dd sum_g, dd sum_h, uint cnt, dd parent_out,
+                           float l1, float l2, float max_delta, float path_smooth) {
+  if (cnt == 0u) return {0.0f, 0.0f};
+  dd denom = dd_add(sum_h, dd_make(l2));
+  if (!dd_gt(denom, {1e-15f, 0.0f})) return {0.0f, 0.0f};
+  if (!(max_delta > 0.0f) && !(path_smooth > 1e-15f)) {
+    dd g = (l1 > 0.0f) ? dd_threshold_l1(sum_g, l1) : sum_g;
+    return dd_fast_div(dd_mul(g, g), denom);
+  }
+  dd out = dd_era_leaf_output(sum_g, sum_h, cnt, parent_out, l1, l2, max_delta, path_smooth);
+  return dd_era_leaf_gain_given_output(sum_g, sum_h, l1, l2, out);
+}
+
+inline bool era_cand_is_better(dd a_prim, dd a_sec, dd a_pool, uint a_thr, int a_dl,
+                               int b_valid, dd b_prim, dd b_sec, dd b_pool, uint b_thr, int b_dl) {
+  if (b_valid == 0) return true;
+  if (!dd_eq(a_prim, b_prim)) return dd_gt(a_prim, b_prim);
+  if (!dd_eq(a_sec, b_sec)) return dd_gt(a_sec, b_sec);
+  if (!dd_eq(a_pool, b_pool)) return dd_gt(a_pool, b_pool);
+  if (a_thr != b_thr) return a_thr < b_thr;
+  return a_dl > b_dl;
+}
+
+// Bin-parallel GPU Era-Split Scorer (tg_size = 256: 1 thread per bin, 1 TG per (leaf, feat, sweep))
+// Handles kMean (1), kDirectional (3), kDirectionalGain (4) with zero register-array spills.
+kernel void era_score_splits_i32(
+    device const int* hist_g [[buffer(0)]],
+    device const int* hist_h [[buffer(1)]],
+    device const uint* hist_c [[buffer(2)]],
+    device const MetalEraFeatMeta* feat_metas [[buffer(3)]],
+    device const MetalEraEvalLeaf* eval_leaves [[buffer(4)]],
+    device const uchar* bynode_mask [[buffer(5)]],
+    device MetalEraSplitOut* out [[buffer(6)]],
+    constant MetalEraScoreParams& p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+  uint sweep = tgid & 1u;
+  uint pair = tgid >> 1;
+  uint li = pair / p.num_active;
+  uint act_idx = pair % p.num_active;
+  if (li >= p.num_eval_leaves) return;
+
+  device MetalEraSplitOut* dst = out + tgid;
+  MetalEraFeatMeta fm = feat_metas[act_idx];
+
+  int skip_bin = fm.skip_bin;
+  int B = (int)fm.num_bin;
+  int last_bin = B - 2;
+  if ((sweep == 1u && skip_bin < 0) || last_bin < 0 ||
+      (p.use_bynode != 0u && bynode_mask[(ulong)li * p.num_active + act_idx] == 0u)) {
+    if (tid == 0u) {
+      dst->valid = 0;
+      dst->inner_feature = fm.inner_feature;
+    }
+    return;
+  }
+
+  MetalEraEvalLeaf ld = eval_leaves[li];
+  ulong cells_per_feat = (ulong)p.bin_stride * (ulong)p.num_buckets;
+  ulong cells_per_leaf = (ulong)p.num_active * cells_per_feat;
+  ulong f_base = (ulong)ld.hist_slot * cells_per_leaf + (ulong)act_idx * cells_per_feat;
+
+  const dd inv_sg = {p.inv_scale_g_hi, p.inv_scale_g_lo};
+  const dd inv_sh = {p.inv_scale_h_hi, p.inv_scale_h_lo};
+  const dd node_g = {ld.node_g_hi, ld.node_g_lo};
+  const dd node_h = {ld.node_h_hi, ld.node_h_lo};
+  const dd parent_out = {ld.parent_out_hi, ld.parent_out_lo};
+  const dd node_gain = {ld.node_gain_hi, ld.node_gain_lo};
+  const dd cmin = {ld.cmin_hi, ld.cmin_lo};
+  const dd cmax = {ld.cmax_hi, ld.cmax_lo};
+  const dd min_hess_dd = {p.min_sum_hessian_hi, p.min_sum_hessian_lo};
+  const dd min_gain_dd = {p.min_gain_to_split_hi, p.min_gain_to_split_lo};
+  const dd kEps = {1e-15f, 0.0f};
+  const dd kZero = {0.0f, 0.0f};
+
+  const int default_left = (sweep == 0u) ? 1 : 0;
+  const bool in_range = ((int)tid < B);
+  const bool is_skip = (skip_bin >= 0 && (int)tid == skip_bin);
+  const bool eval_bin = ((int)tid <= last_bin);
+
+  threadgroup int sh_sg_g[2][8];
+  threadgroup int sh_sg_h[2][8];
+  threadgroup uint sh_sg_c[2][8];
+  threadgroup int sh_sk_g[2];
+  threadgroup int sh_sk_h[2];
+  threadgroup uint sh_sk_c[2];
+
+  int pool_lg_i = 0;
+  int pool_lh_i = 0;
+  uint pool_lc = 0u;
+  int act_cnt = 0;
+  int sum_dir = 0;
+  dd sum_gnorm = kZero;
+
+  for (uint e = 0u; e < p.num_buckets; ++e) {
+    uint buf = e & 1u;
+    int hg = 0;
+    int hh = 0;
+    uint hc = 0u;
+    if (in_range) {
+      ulong idx = f_base + (ulong)tid * p.num_buckets + e;
+      hg = hist_g[idx];
+      hh = hist_h[idx];
+      hc = hist_c[idx];
+    }
+    if (is_skip) {
+      sh_sk_g[buf] = hg;
+      sh_sk_h[buf] = hh;
+      sh_sk_c[buf] = hc;
+      hg = 0;
+      hh = 0;
+      hc = 0u;
+    }
+
+    int pg = simd_prefix_inclusive_sum(hg);
+    int ph = simd_prefix_inclusive_sum(hh);
+    uint pc = simd_prefix_inclusive_sum(hc);
+    if (lane == 31u) {
+      sh_sg_g[buf][sg] = pg;
+      sh_sg_h[buf][sg] = ph;
+      sh_sg_c[buf][sg] = pc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int off_g = 0;
+    int off_h = 0;
+    uint off_c = 0u;
+    int tot_gi = 0;
+    int tot_hi = 0;
+    uint tot_ci = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      int sgv = sh_sg_g[buf][s];
+      int shv = sh_sg_h[buf][s];
+      uint scv = sh_sg_c[buf][s];
+      if (s < sg) {
+        off_g += sgv;
+        off_h += shv;
+        off_c += scv;
+      }
+      tot_gi += sgv;
+      tot_hi += shv;
+      tot_ci += scv;
+    }
+    int lg_i = pg + off_g;
+    int lh_i = ph + off_h;
+    uint lc = pc + off_c;
+    if (skip_bin >= 0) {
+      int skg = sh_sk_g[buf];
+      int skh = sh_sk_h[buf];
+      uint skc = sh_sk_c[buf];
+      tot_gi += skg;
+      tot_hi += skh;
+      tot_ci += skc;
+      if (default_left != 0) {
+        lg_i += skg;
+        lh_i += skh;
+        lc += skc;
+      }
+    }
+
+    pool_lg_i += lg_i;
+    pool_lh_i += lh_i;
+    pool_lc += lc;
+
+    if (eval_bin) {
+      uint erc = tot_ci - lc;
+      if (lc > 0u && erc > 0u) {
+        dd tot_hd = dd_mul(dd_from_long((long)tot_hi), inv_sh);
+        dd elh = dd_mul(dd_from_long((long)lh_i), inv_sh);
+        dd erh = dd_sub(tot_hd, elh);
+        if (dd_gt(elh, kEps) && dd_gt(erh, kEps)) {
+          dd tot_gd = dd_mul(dd_from_long((long)tot_gi), inv_sg);
+          dd elg = dd_mul(dd_from_long((long)lg_i), inv_sg);
+          dd erg = dd_sub(tot_gd, elg);
+          dd era_par_gain = dd_era_leaf_gain(tot_gd, tot_hd, tot_ci, parent_out,
+                                             p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd elout = dd_era_leaf_output(elg, elh, lc, parent_out,
+                                        p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd erout = dd_era_leaf_output(erg, erh, erc, parent_out,
+                                        p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd elg_v = dd_era_leaf_gain(elg, elh, lc, parent_out,
+                                      p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd erg_v = dd_era_leaf_gain(erg, erh, erc, parent_out,
+                                      p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd egain = dd_sub(dd_add(elg_v, erg_v), era_par_gain);
+          if (!dd_gt(egain, kZero)) egain = kZero;
+          dd h_denom = dd_gt(tot_hd, kEps) ? tot_hd : kEps;
+          sum_gnorm = dd_add(sum_gnorm, dd_fast_div(egain, h_denom));
+          if (p.mode != 1u) {
+            dd abs_l = dd_abs(elout);
+            dd abs_r = dd_abs(erout);
+            dd max_abs = dd_gt(abs_l, abs_r) ? abs_l : abs_r;
+            dd dir_tol = dd_mul(dd_make(1e-12f), max_abs);
+            if (dd_gt(elout, dd_add(erout, dir_tol))) {
+              sum_dir += 1;
+            } else if (dd_gt(dd_sub(erout, dir_tol), elout)) {
+              sum_dir -= 1;
+            }
+          }
+          act_cnt += 1;
+        }
+      }
+    }
+  }
+
+  int my_valid = 0;
+  dd my_prim = {-INFINITY, 0.0f};
+  dd my_sec = {-INFINITY, 0.0f};
+  dd my_pool = {-INFINITY, 0.0f};
+
+  if (eval_bin && act_cnt >= (int)p.req_min_eras) {
+    uint pool_rc = ld.node_count - pool_lc;
+    if (pool_lc >= p.min_data_in_leaf && pool_rc >= p.min_data_in_leaf) {
+      dd pool_lg = dd_mul(dd_from_long((long)pool_lg_i), inv_sg);
+      dd pool_lh = dd_mul(dd_from_long((long)pool_lh_i), inv_sh);
+      dd pool_rg = dd_sub(node_g, pool_lg);
+      dd pool_rh = dd_sub(node_h, pool_lh);
+      if (!dd_gt(min_hess_dd, pool_lh) && !dd_gt(min_hess_dd, pool_rh)) {
+        dd lout = dd_era_leaf_output(pool_lg, pool_lh, pool_lc, parent_out,
+                                     p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+        dd rout = dd_era_leaf_output(pool_rg, pool_rh, pool_rc, parent_out,
+                                     p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+        if (p.has_monotone != 0u) {
+          if (dd_gt(cmin, lout)) lout = cmin;
+          if (dd_gt(lout, cmax)) lout = cmax;
+          if (dd_gt(cmin, rout)) rout = cmin;
+          if (dd_gt(rout, cmax)) rout = cmax;
+        }
+        bool mono_ok = !((fm.monotone_type > 0 && dd_gt(lout, rout)) ||
+                         (fm.monotone_type < 0 && dd_gt(rout, lout)));
+        if (mono_ok) {
+          dd lgain = (p.has_monotone != 0u)
+                         ? dd_era_leaf_gain_given_output(pool_lg, pool_lh, p.lambda_l1, p.lambda_l2, lout)
+                         : dd_era_leaf_gain(pool_lg, pool_lh, pool_lc, parent_out,
+                                            p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd rgain = (p.has_monotone != 0u)
+                         ? dd_era_leaf_gain_given_output(pool_rg, pool_rh, p.lambda_l1, p.lambda_l2, rout)
+                         : dd_era_leaf_gain(pool_rg, pool_rh, pool_rc, parent_out,
+                                            p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd pool_gain = dd_sub(dd_add(lgain, rgain), node_gain);
+          if (dd_gt(pool_gain, min_gain_dd) && dd_gt(pool_gain, kZero)) {
+            dd mean_gnorm = dd_fast_div(sum_gnorm, dd_make((float)act_cnt));
+            dd mean_era_gain = dd_mul(mean_gnorm, node_h);
+            bool score_ok = true;
+            if (p.mode == 1u) {
+              my_prim = mean_era_gain;
+              my_sec = pool_gain;
+            } else {
+              dd abs_l = dd_abs(lout);
+              dd abs_r = dd_abs(rout);
+              dd max_abs = dd_gt(abs_l, abs_r) ? abs_l : abs_r;
+              dd pool_tol = dd_mul(dd_make(1e-12f), max_abs);
+              int pool_dir = dd_gt(lout, dd_add(rout, pool_tol))
+                                 ? 1
+                                 : (dd_gt(dd_sub(rout, pool_tol), lout) ? -1 : 0);
+              if (pool_dir == 0 || pool_dir * sum_dir <= 0) {
+                score_ok = false;
+              } else {
+                dd agreement = dd_fast_div(dd_make(fabs((float)sum_dir)), dd_make((float)act_cnt));
+                if (p.mode == 3u) {
+                  my_prim = agreement;
+                  my_sec = mean_era_gain;
+                } else {
+                  float agr_f = agreement.hi + agreement.lo;
+                  my_prim = dd_mul(mean_era_gain, dd_make(pow(agr_f, p.era_split_directional_power)));
+                  my_sec = agreement;
+                }
+              }
+            }
+            if (score_ok && isfinite(my_prim.hi) && isfinite(my_prim.lo)) {
+              my_pool = dd_sub(pool_gain, min_gain_dd);
+              my_valid = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  threadgroup int sh_v[256];
+  threadgroup float sh_phi[256];
+  threadgroup float sh_plo[256];
+  threadgroup float sh_shi[256];
+  threadgroup float sh_slo[256];
+  threadgroup float sh_ghi[256];
+  threadgroup float sh_glo[256];
+  sh_v[tid] = my_valid;
+  sh_phi[tid] = my_prim.hi;
+  sh_plo[tid] = my_prim.lo;
+  sh_shi[tid] = my_sec.hi;
+  sh_slo[tid] = my_sec.lo;
+  sh_ghi[tid] = my_pool.hi;
+  sh_glo[tid] = my_pool.lo;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup int sh_sg_win[8];
+  if (tid < 8u) {
+    int win = -1;
+    dd wp = {-INFINITY, 0.0f};
+    dd ws = {-INFINITY, 0.0f};
+    dd wg = {-INFINITY, 0.0f};
+    uint start = tid * 32u;
+    uint end = min((uint)(last_bin + 1), start + 32u);
+    for (uint b = start; b < end; ++b) {
+      if (sh_v[b] != 0) {
+        dd cp = {sh_phi[b], sh_plo[b]};
+        dd cs = {sh_shi[b], sh_slo[b]};
+        dd cg = {sh_ghi[b], sh_glo[b]};
+        if (era_cand_is_better(cp, cs, cg, b, default_left,
+                               win >= 0 ? 1 : 0, wp, ws, wg, (uint)win, default_left)) {
+          win = (int)b;
+          wp = cp;
+          ws = cs;
+          wg = cg;
+        }
+      }
+    }
+    sh_sg_win[tid] = win;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup int sh_final_win;
+  if (tid == 0u) {
+    int win = -1;
+    dd wp = {-INFINITY, 0.0f};
+    dd ws = {-INFINITY, 0.0f};
+    dd wg = {-INFINITY, 0.0f};
+    for (uint s = 0u; s < 8u; ++s) {
+      int sb = sh_sg_win[s];
+      if (sb >= 0) {
+        dd cp = {sh_phi[sb], sh_plo[sb]};
+        dd cs = {sh_shi[sb], sh_slo[sb]};
+        dd cg = {sh_ghi[sb], sh_glo[sb]};
+        if (era_cand_is_better(cp, cs, cg, (uint)sb, default_left,
+                               win >= 0 ? 1 : 0, wp, ws, wg, (uint)win, default_left)) {
+          win = sb;
+          wp = cp;
+          ws = cs;
+          wg = cg;
+        }
+      }
+    }
+    sh_final_win = win;
+    if (win < 0) {
+      dst->valid = 0;
+      dst->inner_feature = fm.inner_feature;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int win = sh_final_win;
+  if (win >= 0 && (int)tid == win) {
+    dst->primary_hi = my_prim.hi;
+    dst->primary_lo = my_prim.lo;
+    dst->secondary_hi = my_sec.hi;
+    dst->secondary_lo = my_sec.lo;
+    dst->pooled_gain_hi = my_pool.hi;
+    dst->pooled_gain_lo = my_pool.lo;
+    dst->threshold_bin = tid;
+    dst->left_g_i = pool_lg_i;
+    dst->left_h_i = pool_lh_i;
+    dst->left_count = pool_lc;
+    dst->default_left = default_left;
+    dst->valid = 1;
+    dst->inner_feature = fm.inner_feature;
+  }
+}
+
+// Bin-parallel GPU Era-Split Scorer for kBoltzmann (num_buckets <= 64)
+kernel void era_score_boltzmann_i32(
+    device const int* hist_g [[buffer(0)]],
+    device const int* hist_h [[buffer(1)]],
+    device const uint* hist_c [[buffer(2)]],
+    device const MetalEraFeatMeta* feat_metas [[buffer(3)]],
+    device const MetalEraEvalLeaf* eval_leaves [[buffer(4)]],
+    device const uchar* bynode_mask [[buffer(5)]],
+    device MetalEraSplitOut* out [[buffer(6)]],
+    constant MetalEraScoreParams& p [[buffer(7)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+  uint sweep = tgid & 1u;
+  uint pair = tgid >> 1;
+  uint li = pair / p.num_active;
+  uint act_idx = pair % p.num_active;
+  if (li >= p.num_eval_leaves) return;
+
+  device MetalEraSplitOut* dst = out + tgid;
+  MetalEraFeatMeta fm = feat_metas[act_idx];
+
+  int skip_bin = fm.skip_bin;
+  int B = (int)fm.num_bin;
+  int last_bin = B - 2;
+  if ((sweep == 1u && skip_bin < 0) || last_bin < 0 ||
+      (p.use_bynode != 0u && bynode_mask[(ulong)li * p.num_active + act_idx] == 0u)) {
+    if (tid == 0u) {
+      dst->valid = 0;
+      dst->inner_feature = fm.inner_feature;
+    }
+    return;
+  }
+
+  MetalEraEvalLeaf ld = eval_leaves[li];
+  ulong cells_per_feat = (ulong)p.bin_stride * (ulong)p.num_buckets;
+  ulong cells_per_leaf = (ulong)p.num_active * cells_per_feat;
+  ulong f_base = (ulong)ld.hist_slot * cells_per_leaf + (ulong)act_idx * cells_per_feat;
+
+  const dd inv_sg = {p.inv_scale_g_hi, p.inv_scale_g_lo};
+  const dd inv_sh = {p.inv_scale_h_hi, p.inv_scale_h_lo};
+  const dd node_g = {ld.node_g_hi, ld.node_g_lo};
+  const dd node_h = {ld.node_h_hi, ld.node_h_lo};
+  const dd parent_out = {ld.parent_out_hi, ld.parent_out_lo};
+  const dd node_gain = {ld.node_gain_hi, ld.node_gain_lo};
+  const dd cmin = {ld.cmin_hi, ld.cmin_lo};
+  const dd cmax = {ld.cmax_hi, ld.cmax_lo};
+  const dd min_hess_dd = {p.min_sum_hessian_hi, p.min_sum_hessian_lo};
+  const dd min_gain_dd = {p.min_gain_to_split_hi, p.min_gain_to_split_lo};
+  const dd kEps = {1e-15f, 0.0f};
+  const dd kZero = {0.0f, 0.0f};
+
+  const int default_left = (sweep == 0u) ? 1 : 0;
+  const bool in_range = ((int)tid < B);
+  const bool is_skip = (skip_bin >= 0 && (int)tid == skip_bin);
+  const bool eval_bin = ((int)tid <= last_bin);
+
+  threadgroup int sh_sg_g[2][8];
+  threadgroup int sh_sg_h[2][8];
+  threadgroup uint sh_sg_c[2][8];
+  threadgroup int sh_sk_g[2];
+  threadgroup int sh_sk_h[2];
+  threadgroup uint sh_sk_c[2];
+
+  int pool_lg_i = 0;
+  int pool_lh_i = 0;
+  uint pool_lc = 0u;
+  int act_cnt = 0;
+  dd sum_gnorm = kZero;
+  float gn_arr[64];
+  ulong act_mask = 0ul;
+
+  for (uint e = 0u; e < p.num_buckets; ++e) {
+    uint buf = e & 1u;
+    int hg = 0;
+    int hh = 0;
+    uint hc = 0u;
+    if (in_range) {
+      ulong idx = f_base + (ulong)tid * p.num_buckets + e;
+      hg = hist_g[idx];
+      hh = hist_h[idx];
+      hc = hist_c[idx];
+    }
+    if (is_skip) {
+      sh_sk_g[buf] = hg;
+      sh_sk_h[buf] = hh;
+      sh_sk_c[buf] = hc;
+      hg = 0;
+      hh = 0;
+      hc = 0u;
+    }
+
+    int pg = simd_prefix_inclusive_sum(hg);
+    int ph = simd_prefix_inclusive_sum(hh);
+    uint pc = simd_prefix_inclusive_sum(hc);
+    if (lane == 31u) {
+      sh_sg_g[buf][sg] = pg;
+      sh_sg_h[buf][sg] = ph;
+      sh_sg_c[buf][sg] = pc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int off_g = 0;
+    int off_h = 0;
+    uint off_c = 0u;
+    int tot_gi = 0;
+    int tot_hi = 0;
+    uint tot_ci = 0u;
+    for (uint s = 0u; s < 8u; ++s) {
+      int sgv = sh_sg_g[buf][s];
+      int shv = sh_sg_h[buf][s];
+      uint scv = sh_sg_c[buf][s];
+      if (s < sg) {
+        off_g += sgv;
+        off_h += shv;
+        off_c += scv;
+      }
+      tot_gi += sgv;
+      tot_hi += shv;
+      tot_ci += scv;
+    }
+    int lg_i = pg + off_g;
+    int lh_i = ph + off_h;
+    uint lc = pc + off_c;
+    if (skip_bin >= 0) {
+      int skg = sh_sk_g[buf];
+      int skh = sh_sk_h[buf];
+      uint skc = sh_sk_c[buf];
+      tot_gi += skg;
+      tot_hi += skh;
+      tot_ci += skc;
+      if (default_left != 0) {
+        lg_i += skg;
+        lh_i += skh;
+        lc += skc;
+      }
+    }
+
+    pool_lg_i += lg_i;
+    pool_lh_i += lh_i;
+    pool_lc += lc;
+
+    if (eval_bin) {
+      uint erc = tot_ci - lc;
+      if (lc > 0u && erc > 0u) {
+        dd tot_hd = dd_mul(dd_from_long((long)tot_hi), inv_sh);
+        dd elh = dd_mul(dd_from_long((long)lh_i), inv_sh);
+        dd erh = dd_sub(tot_hd, elh);
+        if (dd_gt(elh, kEps) && dd_gt(erh, kEps)) {
+          dd tot_gd = dd_mul(dd_from_long((long)tot_gi), inv_sg);
+          dd elg = dd_mul(dd_from_long((long)lg_i), inv_sg);
+          dd erg = dd_sub(tot_gd, elg);
+          dd era_par_gain = dd_era_leaf_gain(tot_gd, tot_hd, tot_ci, parent_out,
+                                             p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd elg_v = dd_era_leaf_gain(elg, elh, lc, parent_out,
+                                      p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd erg_v = dd_era_leaf_gain(erg, erh, erc, parent_out,
+                                      p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd egain = dd_sub(dd_add(elg_v, erg_v), era_par_gain);
+          if (!dd_gt(egain, kZero)) egain = kZero;
+          dd h_denom = dd_gt(tot_hd, kEps) ? tot_hd : kEps;
+          dd gn = dd_fast_div(egain, h_denom);
+          sum_gnorm = dd_add(sum_gnorm, gn);
+          gn_arr[e] = gn.hi + gn.lo;
+          act_mask |= (1ul << e);
+          act_cnt += 1;
+        }
+      }
+    }
+  }
+
+  int my_valid = 0;
+  dd my_prim = {-INFINITY, 0.0f};
+  dd my_sec = {-INFINITY, 0.0f};
+  dd my_pool = {-INFINITY, 0.0f};
+
+  if (eval_bin && act_cnt >= (int)p.req_min_eras) {
+    uint pool_rc = ld.node_count - pool_lc;
+    if (pool_lc >= p.min_data_in_leaf && pool_rc >= p.min_data_in_leaf) {
+      dd pool_lg = dd_mul(dd_from_long((long)pool_lg_i), inv_sg);
+      dd pool_lh = dd_mul(dd_from_long((long)pool_lh_i), inv_sh);
+      dd pool_rg = dd_sub(node_g, pool_lg);
+      dd pool_rh = dd_sub(node_h, pool_lh);
+      if (!dd_gt(min_hess_dd, pool_lh) && !dd_gt(min_hess_dd, pool_rh)) {
+        dd lout = dd_era_leaf_output(pool_lg, pool_lh, pool_lc, parent_out,
+                                     p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+        dd rout = dd_era_leaf_output(pool_rg, pool_rh, pool_rc, parent_out,
+                                     p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+        if (p.has_monotone != 0u) {
+          if (dd_gt(cmin, lout)) lout = cmin;
+          if (dd_gt(lout, cmax)) lout = cmax;
+          if (dd_gt(cmin, rout)) rout = cmin;
+          if (dd_gt(rout, cmax)) rout = cmax;
+        }
+        bool mono_ok = !((fm.monotone_type > 0 && dd_gt(lout, rout)) ||
+                         (fm.monotone_type < 0 && dd_gt(rout, lout)));
+        if (mono_ok) {
+          dd lgain = (p.has_monotone != 0u)
+                         ? dd_era_leaf_gain_given_output(pool_lg, pool_lh, p.lambda_l1, p.lambda_l2, lout)
+                         : dd_era_leaf_gain(pool_lg, pool_lh, pool_lc, parent_out,
+                                            p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd rgain = (p.has_monotone != 0u)
+                         ? dd_era_leaf_gain_given_output(pool_rg, pool_rh, p.lambda_l1, p.lambda_l2, rout)
+                         : dd_era_leaf_gain(pool_rg, pool_rh, pool_rc, parent_out,
+                                            p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+          dd pool_gain = dd_sub(dd_add(lgain, rgain), node_gain);
+          if (dd_gt(pool_gain, min_gain_dd) && dd_gt(pool_gain, kZero)) {
+            dd mean_gnorm = dd_fast_div(sum_gnorm, dd_make((float)act_cnt));
+            dd mean_era_gain = dd_mul(mean_gnorm, node_h);
+            if (p.era_split_beta == 0.0f) {
+              my_prim = mean_era_gain;
+            } else if (dd_gt(mean_gnorm, kZero)) {
+              float inv_scale_gn = p.era_split_beta / (mean_gnorm.hi + mean_gnorm.lo);
+              float max_u = -INFINITY;
+              for (uint e = 0u; e < p.num_buckets; ++e) {
+                if (((act_mask >> e) & 1ul) != 0ul) {
+                  float u = inv_scale_gn * gn_arr[e];
+                  max_u = max(max_u, u);
+                }
+              }
+              dd sum_w = kZero;
+              dd sum_wg = kZero;
+              for (uint e = 0u; e < p.num_buckets; ++e) {
+                if (((act_mask >> e) & 1ul) != 0ul) {
+                  float w = exp(inv_scale_gn * gn_arr[e] - max_u);
+                  dd wd = dd_make(w);
+                  sum_w = dd_add(sum_w, wd);
+                  sum_wg = dd_add(sum_wg, dd_mul(wd, dd_make(gn_arr[e])));
+                }
+              }
+              my_prim = dd_gt(sum_w, kZero) ? dd_mul(dd_fast_div(sum_wg, sum_w), node_h) : mean_era_gain;
+            } else {
+              my_prim = kZero;
+            }
+            my_sec = pool_gain;
+            if (isfinite(my_prim.hi) && isfinite(my_prim.lo)) {
+              my_pool = dd_sub(pool_gain, min_gain_dd);
+              my_valid = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  threadgroup int sh_v[256];
+  threadgroup float sh_phi[256];
+  threadgroup float sh_plo[256];
+  threadgroup float sh_shi[256];
+  threadgroup float sh_slo[256];
+  threadgroup float sh_ghi[256];
+  threadgroup float sh_glo[256];
+  sh_v[tid] = my_valid;
+  sh_phi[tid] = my_prim.hi;
+  sh_plo[tid] = my_prim.lo;
+  sh_shi[tid] = my_sec.hi;
+  sh_slo[tid] = my_sec.lo;
+  sh_ghi[tid] = my_pool.hi;
+  sh_glo[tid] = my_pool.lo;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup int sh_sg_win[8];
+  if (tid < 8u) {
+    int win = -1;
+    dd wp = {-INFINITY, 0.0f};
+    dd ws = {-INFINITY, 0.0f};
+    dd wg = {-INFINITY, 0.0f};
+    uint start = tid * 32u;
+    uint end = min((uint)(last_bin + 1), start + 32u);
+    for (uint b = start; b < end; ++b) {
+      if (sh_v[b] != 0) {
+        dd cp = {sh_phi[b], sh_plo[b]};
+        dd cs = {sh_shi[b], sh_slo[b]};
+        dd cg = {sh_ghi[b], sh_glo[b]};
+        if (era_cand_is_better(cp, cs, cg, b, default_left,
+                               win >= 0 ? 1 : 0, wp, ws, wg, (uint)win, default_left)) {
+          win = (int)b;
+          wp = cp;
+          ws = cs;
+          wg = cg;
+        }
+      }
+    }
+    sh_sg_win[tid] = win;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup int sh_final_win;
+  if (tid == 0u) {
+    int win = -1;
+    dd wp = {-INFINITY, 0.0f};
+    dd ws = {-INFINITY, 0.0f};
+    dd wg = {-INFINITY, 0.0f};
+    for (uint s = 0u; s < 8u; ++s) {
+      int sb = sh_sg_win[s];
+      if (sb >= 0) {
+        dd cp = {sh_phi[sb], sh_plo[sb]};
+        dd cs = {sh_shi[sb], sh_slo[sb]};
+        dd cg = {sh_ghi[sb], sh_glo[sb]};
+        if (era_cand_is_better(cp, cs, cg, (uint)sb, default_left,
+                               win >= 0 ? 1 : 0, wp, ws, wg, (uint)win, default_left)) {
+          win = sb;
+          wp = cp;
+          ws = cs;
+          wg = cg;
+        }
+      }
+    }
+    sh_final_win = win;
+    if (win < 0) {
+      dst->valid = 0;
+      dst->inner_feature = fm.inner_feature;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int win = sh_final_win;
+  if (win >= 0 && (int)tid == win) {
+    dst->primary_hi = my_prim.hi;
+    dst->primary_lo = my_prim.lo;
+    dst->secondary_hi = my_sec.hi;
+    dst->secondary_lo = my_sec.lo;
+    dst->pooled_gain_hi = my_pool.hi;
+    dst->pooled_gain_lo = my_pool.lo;
+    dst->threshold_bin = tid;
+    dst->left_g_i = pool_lg_i;
+    dst->left_h_i = pool_lh_i;
+    dst->left_count = pool_lc;
+    dst->default_left = default_left;
+    dst->valid = 1;
+    dst->inner_feature = fm.inner_feature;
+  }
+}
+
 // ============================================================================
 // 3. SPARSE OBLIQUE GPU PROJECTION MINMAX + 128-BIN HISTOGRAMS
 // ============================================================================
 inline uint float_to_ordered_uint(float f) {
   uint u = as_type<uint>(f);
   return ((u & 0x80000000u) != 0u) ? (~u) : (u ^ 0x80000000u);
+}
+
+inline float ordered_uint_to_float(uint o) {
+  uint u = ((o & 0x80000000u) != 0u) ? (o ^ 0x80000000u) : (~o);
+  return as_type<float>(u);
 }
 
 kernel void oblique_proj_minmax(
@@ -996,24 +1891,28 @@ kernel void oblique_proj_minmax(
     device const uint* term_cols [[buffer(4)]],
     device const float* term_wts [[buffer(5)]],
     device const float* term_centers [[buffer(6)]],
-    device float* out_zmin [[buffer(7)]],
-    device float* out_zmax [[buffer(8)]],
-    device uint* out_nonfinite [[buffer(9)]],
+    device atomic_uint* out_zmin_u [[buffer(7)]],
+    device atomic_uint* out_zmax_u [[buffer(8)]],
+    device atomic_uint* out_nonfinite [[buffer(9)]],
     constant MetalObliqueMinMaxParams& p [[buffer(10)]],
     uint tgid [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]])
 {
-  if (tgid >= p.num_projs) return;
-  uint off = proj_offsets[tgid];
-  uint k = proj_lens[tgid];
+  uint proj = tgid / p.blocks_per_proj;
+  uint blk = tgid % p.blocks_per_proj;
+  if (proj >= p.num_projs) return;
+  uint off = proj_offsets[proj];
+  uint k = proj_lens[proj];
+  uint start = (uint)(((ulong)blk * p.count) / p.blocks_per_proj);
+  uint end = (uint)(((ulong)(blk + 1u) * p.count) / p.blocks_per_proj);
   const bool iota = (p.implicit_iota != 0u);
 
   float lmin = INFINITY;
   float lmax = -INFINITY;
   uint nonfin = 0u;
 
-  for (uint i = tid; i < p.count; i += tg_size) {
+  for (uint i = start + tid; i < end; i += tg_size) {
     uint row = iota ? (p.begin + i) : (uint)data_indices[p.begin + i];
     float z = 0.0f;
     for (uint j = 0u; j < k; ++j) {
@@ -1047,9 +1946,15 @@ kernel void oblique_proj_minmax(
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (tid == 0u) {
-    out_zmin[tgid] = tg_min[0];
-    out_zmax[tgid] = tg_max[0];
-    out_nonfinite[tgid] = tg_nf[0];
+    if (tg_nf[0] != 0u) {
+      atomic_fetch_or_explicit(&out_nonfinite[proj], 1u, memory_order_relaxed);
+    }
+    if (isfinite(tg_min[0])) {
+      atomic_fetch_min_explicit(&out_zmin_u[proj], float_to_ordered_uint(tg_min[0]), memory_order_relaxed);
+    }
+    if (isfinite(tg_max[0])) {
+      atomic_fetch_max_explicit(&out_zmax_u[proj], float_to_ordered_uint(tg_max[0]), memory_order_relaxed);
+    }
   }
 }
 
@@ -1062,8 +1967,8 @@ kernel void oblique_proj_hist128(
     device const uint* term_cols [[buffer(5)]],
     device const float* term_wts [[buffer(6)]],
     device const float* term_centers [[buffer(7)]],
-    device const float* zmin_buf [[buffer(8)]],
-    device const float* zmax_buf [[buffer(9)]],
+    device const uint* zmin_u_buf [[buffer(8)]],
+    device const uint* zmax_u_buf [[buffer(9)]],
     device const uint* nonfinite_buf [[buffer(10)]],
     device atomic_int* out_g [[buffer(11)]],
     device atomic_int* out_h [[buffer(12)]],
@@ -1080,8 +1985,11 @@ kernel void oblique_proj_hist128(
   if (proj >= p.num_projs) return;
   if (nonfinite_buf[proj] != 0u) return;
 
-  float zmin = zmin_buf[proj];
-  float zmax = zmax_buf[proj];
+  uint zmin_u = zmin_u_buf[proj];
+  uint zmax_u = zmax_u_buf[proj];
+  if (zmin_u == 0xFFFFFFFFu || zmax_u == 0x00000000u) return;
+  float zmin = ordered_uint_to_float(zmin_u);
+  float zmax = ordered_uint_to_float(zmax_u);
   float span = zmax - zmin;
   if (!isfinite(span) || !(span > 0.0f)) return;
   float inv_span = 127.0f / span;
@@ -1141,6 +2049,200 @@ kernel void oblique_proj_hist128(
     }
   }
 }
+
+// GPU 128-bin Oblique Split Scorer (128 threads = 4 simdgroups, 1 thread per bin)
+kernel void oblique_score_hist128(
+    device const uint* zmin_u_buf [[buffer(0)]],
+    device const uint* zmax_u_buf [[buffer(1)]],
+    device const uint* nonfinite_buf [[buffer(2)]],
+    device const int* hist_g [[buffer(3)]],
+    device const int* hist_h [[buffer(4)]],
+    device const uint* hist_c [[buffer(5)]],
+    device const uint* hist_bmin [[buffer(6)]],
+    device const uint* hist_bmax [[buffer(7)]],
+    device MetalObliqueSplitOut* out [[buffer(8)]],
+    constant MetalObliqueScoreParams& p [[buffer(9)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+  if (tgid >= p.num_projs) return;
+  device MetalObliqueSplitOut* dst = out + tgid;
+
+  uint zmin_u = zmin_u_buf[tgid];
+  uint zmax_u = zmax_u_buf[tgid];
+  float span = (zmin_u != 0xFFFFFFFFu && zmax_u != 0x00000000u)
+                   ? (ordered_uint_to_float(zmax_u) - ordered_uint_to_float(zmin_u))
+                   : 0.0f;
+  if (nonfinite_buf[tgid] != 0u || !isfinite(span) || !(span > 0.0f)) {
+    if (tid == 0u) {
+      dst->best_gain_hi = -1e30f;
+      dst->best_gain_lo = 0.0f;
+      dst->left_max = 0.0f;
+      dst->right_min = 0.0f;
+      dst->best_bin = -1;
+      dst->nonfin_or_zero_span = 1u;
+    }
+    return;
+  }
+
+  ulong base = (ulong)tgid * 128ul;
+  int hg = hist_g[base + tid];
+  int hh = hist_h[base + tid];
+  uint hc = hist_c[base + tid];
+  uint bmin_u = hist_bmin[base + tid];
+  uint bmax_u = hist_bmax[base + tid];
+
+  // Inclusive prefix sum across 128 threads (4 simdgroups)
+  int pg = simd_prefix_inclusive_sum(hg);
+  int ph = simd_prefix_inclusive_sum(hh);
+  uint pc = simd_prefix_inclusive_sum(hc);
+
+  threadgroup int sg_g[4];
+  threadgroup int sg_h[4];
+  threadgroup uint sg_c[4];
+  if (lane == 31u) {
+    sg_g[sg] = pg;
+    sg_h[sg] = ph;
+    sg_c[sg] = pc;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int off_g = 0;
+  int off_h = 0;
+  uint off_c = 0u;
+  for (uint s = 0u; s < sg; ++s) {
+    off_g += sg_g[s];
+    off_h += sg_h[s];
+    off_c += sg_c[s];
+  }
+  int lg_i = pg + off_g;
+  int lh_i = ph + off_h;
+  uint lc = pc + off_c;
+
+  const dd inv_sg = {p.inv_scale_g_hi, p.inv_scale_g_lo};
+  const dd inv_sh = {p.inv_scale_h_hi, p.inv_scale_h_lo};
+  const dd node_g = {p.node_g_hi, p.node_g_lo};
+  const dd node_h = {p.node_h_hi, p.node_h_lo};
+  const dd parent_out = {p.parent_out_hi, p.parent_out_lo};
+  const dd node_gain = {p.node_gain_hi, p.node_gain_lo};
+  const dd min_hess_dd = {p.min_sum_hessian_hi, p.min_sum_hessian_lo};
+  const dd min_gain_dd = {p.min_gain_to_split_hi, p.min_gain_to_split_lo};
+
+  dd delta = {-INFINITY, 0.0f};
+  int ok = 0;
+  if (tid < 127u) {
+    uint rc = p.node_count - lc;
+    if (lc >= p.min_data_in_leaf && rc >= p.min_data_in_leaf) {
+      dd lg = dd_mul(dd_from_long((long)lg_i), inv_sg);
+      dd lh = dd_mul(dd_from_long((long)lh_i), inv_sh);
+      dd rg = dd_sub(node_g, lg);
+      dd rh = dd_sub(node_h, lh);
+      if (!dd_gt(min_hess_dd, lh) && !dd_gt(min_hess_dd, rh)) {
+        dd lgain = dd_era_leaf_gain(lg, lh, lc, parent_out,
+                                    p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+        dd rgain = dd_era_leaf_gain(rg, rh, rc, parent_out,
+                                    p.lambda_l1, p.lambda_l2, p.max_delta_step, p.path_smooth);
+        dd cand = dd_sub(dd_add(lgain, rgain), node_gain);
+        if (dd_gt(cand, min_gain_dd) && isfinite(cand.hi) && isfinite(cand.lo)) {
+          delta = cand;
+          ok = 1;
+        }
+      }
+    }
+  }
+
+  threadgroup float sh_ghi[128];
+  threadgroup float sh_glo[128];
+  threadgroup int sh_ok[128];
+  sh_ghi[tid] = delta.hi;
+  sh_glo[tid] = delta.lo;
+  sh_ok[tid] = ok;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup float sg_bghi[4];
+  threadgroup float sg_bglo[4];
+  threadgroup int sg_bbin[4];
+  if (tid < 4u) {
+    dd bg = {-INFINITY, 0.0f};
+    int bb = -1;
+    uint start = tid * 32u;
+    uint end = (tid == 3u) ? 127u : (start + 32u);
+    for (uint b = start; b < end; ++b) {
+      if (sh_ok[b] != 0) {
+        dd cand = {sh_ghi[b], sh_glo[b]};
+        if (bb < 0 || dd_gt(cand, bg)) {
+          bg = cand;
+          bb = (int)b;
+        }
+      }
+    }
+    sg_bghi[tid] = bg.hi;
+    sg_bglo[tid] = bg.lo;
+    sg_bbin[tid] = bb;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup int sh_best_bin;
+  threadgroup float sh_best_ghi;
+  threadgroup float sh_best_glo;
+  if (tid == 0u) {
+    dd bg = {-INFINITY, 0.0f};
+    int bb = -1;
+    for (uint s = 0u; s < 4u; ++s) {
+      int sb = sg_bbin[s];
+      if (sb >= 0) {
+        dd cand = {sg_bghi[s], sg_bglo[s]};
+        if (bb < 0 || dd_gt(cand, bg)) {
+          bg = cand;
+          bb = sb;
+        }
+      }
+    }
+    sh_best_bin = bb;
+    sh_best_ghi = bg.hi;
+    sh_best_glo = bg.lo;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int bb = sh_best_bin;
+  if (bb < 0) {
+    if (tid == 0u) {
+      dst->best_gain_hi = -1e30f;
+      dst->best_gain_lo = 0.0f;
+      dst->left_max = 0.0f;
+      dst->right_min = 0.0f;
+      dst->best_bin = -1;
+      dst->nonfin_or_zero_span = 0u;
+    }
+    return;
+  }
+
+  // Parallel left_max / right_min reduction via ordered uint representation
+  uint my_lmax = ((int)tid <= bb && hc > 0u) ? bmax_u : 0x00000000u;
+  uint my_rmin = ((int)tid > bb && hc > 0u) ? bmin_u : 0xFFFFFFFFu;
+  uint sg_lm = simd_max(my_lmax);
+  uint sg_rm = simd_min(my_rmin);
+  threadgroup uint sh_lm[4];
+  threadgroup uint sh_rm[4];
+  if (lane == 0u) {
+    sh_lm[sg] = sg_lm;
+    sh_rm[sg] = sg_rm;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    uint lm = max(max(sh_lm[0], sh_lm[1]), max(sh_lm[2], sh_lm[3]));
+    uint rm = min(min(sh_rm[0], sh_rm[1]), min(sh_rm[2], sh_rm[3]));
+    dst->best_gain_hi = sh_best_ghi;
+    dst->best_gain_lo = sh_best_glo;
+    dst->left_max = ordered_uint_to_float(lm);
+    dst->right_min = ordered_uint_to_float(rm);
+    dst->best_bin = bb;
+    dst->nonfin_or_zero_span = 0u;
+  }
+}
 )MSL";
 }
 
@@ -1153,8 +2255,11 @@ struct MetalAdvancedModes::Impl {
   id<MTLComputePipelineState> pso_era_hist_tg_i32 = nil;
   id<MTLComputePipelineState> pso_era_hist_global_i32 = nil;
   id<MTLComputePipelineState> pso_era_sub_i32 = nil;
+  id<MTLComputePipelineState> pso_era_score_i32 = nil;
+  id<MTLComputePipelineState> pso_era_score_boltz_i32 = nil;
   id<MTLComputePipelineState> pso_oblique_minmax = nil;
   id<MTLComputePipelineState> pso_oblique_hist128 = nil;
+  id<MTLComputePipelineState> pso_oblique_score128 = nil;
 
   // Era-split cached buffers
   const Dataset* era_cached_ds = nullptr;
@@ -1163,6 +2268,10 @@ struct MetalAdvancedModes::Impl {
   id<MTLBuffer> era_bucket_buf = nil;
   id<MTLBuffer> era_gh_buf = nil;
   id<MTLBuffer> era_active_feats_buf = nil;
+  id<MTLBuffer> era_feat_meta_buf = nil;
+  id<MTLBuffer> era_eval_leaves_buf = nil;
+  id<MTLBuffer> era_bynode_buf = nil;
+  id<MTLBuffer> era_split_out_buf = nil;
   id<MTLBuffer> era_hist_g_buf = nil;
   id<MTLBuffer> era_hist_h_buf = nil;
   id<MTLBuffer> era_hist_c_buf = nil;
@@ -1176,6 +2285,7 @@ struct MetalAdvancedModes::Impl {
     double gpu_center = 0.0;
     double gpu_span = 0.0;
     bool needs_f64 = false;
+    bool has_nan = false;
     const double* raw_col_d = nullptr;
     const float* raw_col_f = nullptr;
     inline double ValueAt(data_size_t row) const {
@@ -1202,6 +2312,7 @@ struct MetalAdvancedModes::Impl {
   id<MTLBuffer> ob_hist_c_buf = nil;
   id<MTLBuffer> ob_hist_bmin_buf = nil;
   id<MTLBuffer> ob_hist_bmax_buf = nil;
+  id<MTLBuffer> ob_split_out_buf = nil;
 
   // Linear-tree state
   bool linear_initialized = false;
@@ -1224,8 +2335,11 @@ struct MetalAdvancedModes::Impl {
     pso_era_hist_tg_i32 = get_pso("era_hist_build_leaf_tg_i32");
     pso_era_hist_global_i32 = get_pso("era_hist_build_leaf_global_i32");
     pso_era_sub_i32 = get_pso("era_hist_sub_i32");
+    pso_era_score_i32 = get_pso("era_score_splits_i32");
+    pso_era_score_boltz_i32 = get_pso("era_score_boltzmann_i32");
     pso_oblique_minmax = get_pso("oblique_proj_minmax");
     pso_oblique_hist128 = get_pso("oblique_proj_hist128");
+    pso_oblique_score128 = get_pso("oblique_score_hist128");
     pipelines_ready = true;
   }
 };
@@ -1650,7 +2764,19 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
     }
   }
   constexpr uint64_t kMaxI32Sum = (1ULL << 31) - 4194304ULL;
+  const double est_max_g_sum = max_abs_g * static_cast<double>(root_cnt);
+  const double root_h_scale_ref = is_constant_hessian
+                                      ? std::fabs(static_cast<double>(
+                                            hessians[(*root_implicit_iota) ? 0 : indices_a_ptr[0]]))
+                                      : max_abs_h;
+  const double est_max_h_sum = root_h_scale_ref * static_cast<double>(root_cnt);
+  // Keep GPU dd gain arithmetic safely inside float32's exponent range (g^2 well below FLT_MAX and above FLT_MIN).
+  const bool era_dd_range_safe =
+      (est_max_g_sum == 0.0 || (est_max_g_sum >= 1e-12 && est_max_g_sum <= 1e15)) &&
+      (est_max_h_sum == 0.0 || (est_max_h_sum >= 1e-12 && est_max_h_sum <= 1e15)) &&
+      (std::fabs(l1) <= 1e15) && (std::fabs(l2) <= 1e15);
   const bool use_gpu_era = has_col_bins && !active_gpu_inner.empty() && root_cnt <= 2000000;
+  const bool use_gpu_era_score = use_gpu_era && (num_buckets <= kEraGpuScoreMaxBuckets) && era_dd_range_safe;
   double scale_g = 1.0, inv_scale_g = 1.0, scale_h = 1.0, inv_scale_h = 1.0;
 
   const uint32_t num_gpu_act = static_cast<uint32_t>(active_gpu_ids.size());
@@ -1704,9 +2830,38 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
         max_leaves,
         std::max<int>(2, static_cast<int>(kMaxEraHistBytes / std::max<size_t>(bytes_per_leaf, 1ULL))));
     const size_t total_cells_pool = static_cast<size_t>(pool_slots) * static_cast<size_t>(cells_per_leaf);
-    EnsureSharedBuf(impl_->dev, impl_->era_hist_g_buf, total_cells_pool * sizeof(int32_t));
-    EnsureSharedBuf(impl_->dev, impl_->era_hist_h_buf, total_cells_pool * sizeof(int32_t));
-    EnsureSharedBuf(impl_->dev, impl_->era_hist_c_buf, total_cells_pool * sizeof(uint32_t));
+    if (use_gpu_era_score) {
+      EnsurePrivateBuf(impl_->dev, impl_->era_hist_g_buf, total_cells_pool * sizeof(int32_t));
+      EnsurePrivateBuf(impl_->dev, impl_->era_hist_h_buf, total_cells_pool * sizeof(int32_t));
+      EnsurePrivateBuf(impl_->dev, impl_->era_hist_c_buf, total_cells_pool * sizeof(uint32_t));
+
+      EnsureSharedBuf(impl_->dev, impl_->era_feat_meta_buf,
+                      static_cast<size_t>(num_gpu_act) * sizeof(MetalEraFeatMeta));
+      auto* fm_dst = reinterpret_cast<MetalEraFeatMeta*>(impl_->era_feat_meta_buf.contents);
+      for (uint32_t ai = 0; ai < num_gpu_act; ++ai) {
+        const int f = active_gpu_inner[static_cast<size_t>(ai)];
+        const BinMapper* bm = train_data->FeatureBinMapper(f);
+        const int B = bm->num_bin();
+        const MissingType mt = bm->missing_type();
+        const int skip_bin = (mt == MissingType::None)
+                                 ? -1
+                                 : ((mt == MissingType::NaN) ? (B - 1) : static_cast<int>(bm->GetDefaultBin()));
+        const int real_f = train_data->RealFeatureIndex(f);
+        int32_t mono = 0;
+        if (real_f >= 0 && real_f < static_cast<int>(config->monotone_constraints.size())) {
+          mono = static_cast<int32_t>(config->monotone_constraints[static_cast<size_t>(real_f)]);
+        }
+        fm_dst[ai] = MetalEraFeatMeta{static_cast<uint32_t>(B), skip_bin, mono, f};
+      }
+      EnsureSharedBuf(impl_->dev, impl_->era_eval_leaves_buf, 2ULL * sizeof(MetalEraEvalLeaf));
+      EnsureSharedBuf(impl_->dev, impl_->era_bynode_buf, 2ULL * static_cast<size_t>(num_gpu_act));
+      EnsureSharedBuf(impl_->dev, impl_->era_split_out_buf,
+                      4ULL * static_cast<size_t>(num_gpu_act) * sizeof(MetalEraSplitOut));
+    } else {
+      EnsureSharedBuf(impl_->dev, impl_->era_hist_g_buf, total_cells_pool * sizeof(int32_t));
+      EnsureSharedBuf(impl_->dev, impl_->era_hist_h_buf, total_cells_pool * sizeof(int32_t));
+      EnsureSharedBuf(impl_->dev, impl_->era_hist_c_buf, total_cells_pool * sizeof(uint32_t));
+    }
   }
 
   // Slot allocator for bounded pool (each active leaf owns a slot or -1 if evicted).
@@ -1758,66 +2913,225 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
     return victim;
   };
 
-  auto gpu_build_and_sub = [&](int build_leaf, int build_slot, int sub_parent_slot) {
+  struct EraBuildOp {
+    int build_leaf = -1;
+    int build_slot = -1;
+    int sub_parent_slot = -1;
+  };
+
+  auto gpu_build_sub_and_score = [&](const EraBuildOp* build_ops,
+                                     int num_build_ops,
+                                     const int* score_leaves,
+                                     int num_score_leaves,
+                                     const std::vector<std::vector<int8_t>>& bynode_masks,
+                                     bool use_bynode) {
+    if (num_build_ops == 0 && num_score_leaves == 0) return;
+
+    if (num_score_leaves > 0) {
+      auto* el_dst = reinterpret_cast<MetalEraEvalLeaf*>(impl_->era_eval_leaves_buf.contents);
+      auto* bn_dst = reinterpret_cast<uint8_t*>(impl_->era_bynode_buf.contents);
+      for (int li = 0; li < num_score_leaves; ++li) {
+        const MetalEraLeaf& lf = leaves[static_cast<size_t>(score_leaves[li])];
+        MetalEraEvalLeaf el{};
+        el.hist_slot = static_cast<uint32_t>(lf.hist_slot);
+        el.node_count = static_cast<uint32_t>(lf.count);
+        DoubleToDDAdv(lf.sum_g, &el.node_g_hi, &el.node_g_lo);
+        DoubleToDDAdv(lf.sum_h, &el.node_h_hi, &el.node_h_lo);
+        DoubleToDDAdv(lf.output, &el.parent_out_hi, &el.parent_out_lo);
+        const double ng = (lf.count > 0) ? EraLeafGainGivenOutput(lf.sum_g, lf.sum_h, l1, l2, lf.output) : 0.0;
+        DoubleToDDAdv(ng, &el.node_gain_hi, &el.node_gain_lo);
+        DoubleToDDAdv(lf.constraint_min, &el.cmin_hi, &el.cmin_lo);
+        DoubleToDDAdv(lf.constraint_max, &el.cmax_hi, &el.cmax_lo);
+        el_dst[li] = el;
+
+        if (use_bynode) {
+          const auto& mask = bynode_masks[static_cast<size_t>(li)];
+          uint8_t* row_bn = bn_dst + static_cast<size_t>(li) * static_cast<size_t>(num_gpu_act);
+          for (uint32_t ai = 0; ai < num_gpu_act; ++ai) {
+            const int f = active_gpu_inner[static_cast<size_t>(ai)];
+            row_bn[ai] = (f < static_cast<int>(mask.size()) && mask[static_cast<size_t>(f)] != 0) ? 1u : 0u;
+          }
+        }
+      }
+    }
+
     @autoreleasepool {
       id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
-      const size_t slot_byte_off = static_cast<size_t>(build_slot) * static_cast<size_t>(cells_per_leaf) * 4ULL;
-      const size_t slot_byte_len = static_cast<size_t>(cells_per_leaf) * 4ULL;
-      id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-      [blit fillBuffer:impl_->era_hist_g_buf range:NSMakeRange(slot_byte_off, slot_byte_len) value:0];
-      [blit fillBuffer:impl_->era_hist_h_buf range:NSMakeRange(slot_byte_off, slot_byte_len) value:0];
-      [blit fillBuffer:impl_->era_hist_c_buf range:NSMakeRange(slot_byte_off, slot_byte_len) value:0];
-      [blit endEncoding];
+      if (num_build_ops > 0) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        const size_t slot_byte_len = static_cast<size_t>(cells_per_leaf) * 4ULL;
+        for (int oi = 0; oi < num_build_ops; ++oi) {
+          const size_t slot_byte_off =
+              static_cast<size_t>(build_ops[oi].build_slot) * static_cast<size_t>(cells_per_leaf) * 4ULL;
+          [blit fillBuffer:impl_->era_hist_g_buf range:NSMakeRange(slot_byte_off, slot_byte_len) value:0];
+          [blit fillBuffer:impl_->era_hist_h_buf range:NSMakeRange(slot_byte_off, slot_byte_len) value:0];
+          [blit fillBuffer:impl_->era_hist_c_buf range:NSMakeRange(slot_byte_off, slot_byte_len) value:0];
+        }
+        [blit endEncoding];
+      }
 
       id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-      const data_size_t cnt = (*leaf_count)[static_cast<size_t>(build_leaf)];
-      const uint32_t blocks = std::max<uint32_t>(
-          1u, std::min<uint32_t>(32u, static_cast<uint32_t>((cnt + 8191) / 8192)));
-      MetalEraHistParams hp{};
-      hp.begin = static_cast<uint32_t>((*leaf_begin)[static_cast<size_t>(build_leaf)]);
-      hp.count = static_cast<uint32_t>(cnt);
-      hp.N_pad = n_pad;
-      hp.num_active = num_gpu_act;
-      hp.bin_stride = bin_stride;
-      hp.num_buckets = static_cast<uint32_t>(num_buckets);
-      hp.blocks_per_feat = blocks;
-      hp.implicit_iota = (*root_implicit_iota && build_leaf == 0) ? 1u : 0u;
-      hp.const_hess = is_constant_hessian ? 1u : 0u;
-      hp.dst_slot = static_cast<uint32_t>(build_slot);
-
       const bool use_tg = (cells_per_feat <= kEraTgMaxCells);
-      [enc setComputePipelineState:use_tg ? impl_->pso_era_hist_tg_i32 : impl_->pso_era_hist_global_i32];
-      [enc setBuffer:(__bridge id<MTLBuffer>)col_bins_buf offset:0 atIndex:0];
-      [enc setBuffer:impl_->era_gh_buf offset:0 atIndex:1];
-      [enc setBuffer:impl_->era_bucket_buf offset:0 atIndex:2];
-      [enc setBuffer:(__bridge id<MTLBuffer>)indices_a_buf offset:0 atIndex:3];
-      [enc setBuffer:impl_->era_active_feats_buf offset:0 atIndex:4];
-      [enc setBuffer:impl_->era_hist_g_buf offset:0 atIndex:5];
-      [enc setBuffer:impl_->era_hist_h_buf offset:0 atIndex:6];
-      [enc setBuffer:impl_->era_hist_c_buf offset:0 atIndex:7];
-      [enc setBytes:&hp length:sizeof(hp) atIndex:8];
-      [enc dispatchThreadgroups:MTLSizeMake(num_gpu_act * blocks, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      for (int oi = 0; oi < num_build_ops; ++oi) {
+        const int build_leaf = build_ops[oi].build_leaf;
+        const int build_slot = build_ops[oi].build_slot;
+        const int sub_parent_slot = build_ops[oi].sub_parent_slot;
+        const data_size_t cnt = (*leaf_count)[static_cast<size_t>(build_leaf)];
+        const uint32_t blocks = std::max<uint32_t>(
+            1u, std::min<uint32_t>(32u, static_cast<uint32_t>((cnt + 8191) / 8192)));
+        MetalEraHistParams hp{};
+        hp.begin = static_cast<uint32_t>((*leaf_begin)[static_cast<size_t>(build_leaf)]);
+        hp.count = static_cast<uint32_t>(cnt);
+        hp.N_pad = n_pad;
+        hp.num_active = num_gpu_act;
+        hp.bin_stride = bin_stride;
+        hp.num_buckets = static_cast<uint32_t>(num_buckets);
+        hp.blocks_per_feat = blocks;
+        hp.implicit_iota = (*root_implicit_iota && build_leaf == 0) ? 1u : 0u;
+        hp.const_hess = is_constant_hessian ? 1u : 0u;
+        hp.dst_slot = static_cast<uint32_t>(build_slot);
 
-      if (sub_parent_slot >= 0) {
-        MetalEraSubParams sp{};
-        sp.total_cells = static_cast<uint32_t>(cells_per_leaf);
-        sp.parent_slot = static_cast<uint32_t>(sub_parent_slot);
-        sp.smaller_slot = static_cast<uint32_t>(build_slot);
-        [enc setComputePipelineState:impl_->pso_era_sub_i32];
+        [enc setComputePipelineState:use_tg ? impl_->pso_era_hist_tg_i32 : impl_->pso_era_hist_global_i32];
+        [enc setBuffer:(__bridge id<MTLBuffer>)col_bins_buf offset:0 atIndex:0];
+        [enc setBuffer:impl_->era_gh_buf offset:0 atIndex:1];
+        [enc setBuffer:impl_->era_bucket_buf offset:0 atIndex:2];
+        [enc setBuffer:(__bridge id<MTLBuffer>)indices_a_buf offset:0 atIndex:3];
+        [enc setBuffer:impl_->era_active_feats_buf offset:0 atIndex:4];
+        [enc setBuffer:impl_->era_hist_g_buf offset:0 atIndex:5];
+        [enc setBuffer:impl_->era_hist_h_buf offset:0 atIndex:6];
+        [enc setBuffer:impl_->era_hist_c_buf offset:0 atIndex:7];
+        [enc setBytes:&hp length:sizeof(hp) atIndex:8];
+        [enc dispatchThreadgroups:MTLSizeMake(num_gpu_act * blocks, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+        if (sub_parent_slot >= 0) {
+          MetalEraSubParams sp{};
+          sp.total_cells = static_cast<uint32_t>(cells_per_leaf);
+          sp.parent_slot = static_cast<uint32_t>(sub_parent_slot);
+          sp.smaller_slot = static_cast<uint32_t>(build_slot);
+          [enc setComputePipelineState:impl_->pso_era_sub_i32];
+          [enc setBuffer:impl_->era_hist_g_buf offset:0 atIndex:0];
+          [enc setBuffer:impl_->era_hist_h_buf offset:0 atIndex:1];
+          [enc setBuffer:impl_->era_hist_c_buf offset:0 atIndex:2];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+          const uint32_t tgs = (sp.total_cells + 255u) / 256u;
+          [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        }
+      }
+
+      if (num_score_leaves > 0) {
+        MetalEraScoreParams sc{};
+        sc.num_eval_leaves = static_cast<uint32_t>(num_score_leaves);
+        sc.num_active = num_gpu_act;
+        sc.bin_stride = bin_stride;
+        sc.num_buckets = static_cast<uint32_t>(num_buckets);
+        sc.req_min_eras = static_cast<uint32_t>(req_min_eras);
+        const bool boltz_nonzero = (mode == EraSplitMode::kBoltzmann && config->era_split_beta != 0.0);
+        sc.mode = (mode == EraSplitMode::kBoltzmann && !boltz_nonzero)
+                      ? static_cast<uint32_t>(EraSplitMode::kMean)
+                      : static_cast<uint32_t>(mode);
+        sc.min_data_in_leaf = static_cast<uint32_t>(std::max<data_size_t>(0, min_data_in_leaf));
+        sc.has_monotone = has_monotone ? 1u : 0u;
+        sc.use_bynode = use_bynode ? 1u : 0u;
+        DoubleToDDAdv(inv_scale_g, &sc.inv_scale_g_hi, &sc.inv_scale_g_lo);
+        DoubleToDDAdv(inv_scale_h, &sc.inv_scale_h_hi, &sc.inv_scale_h_lo);
+        sc.lambda_l1 = static_cast<float>(l1);
+        sc.lambda_l2 = static_cast<float>(l2);
+        sc.max_delta_step = static_cast<float>(max_delta);
+        sc.path_smooth = static_cast<float>(ps);
+        DoubleToDDAdv(min_sum_hess, &sc.min_sum_hessian_hi, &sc.min_sum_hessian_lo);
+        DoubleToDDAdv(min_gain, &sc.min_gain_to_split_hi, &sc.min_gain_to_split_lo);
+        sc.era_split_beta = static_cast<float>(config->era_split_beta);
+        sc.era_split_directional_power = static_cast<float>(config->era_split_directional_power);
+
+        id<MTLComputePipelineState> score_pso =
+            boltz_nonzero ? impl_->pso_era_score_boltz_i32 : impl_->pso_era_score_i32;
+        [enc setComputePipelineState:score_pso];
         [enc setBuffer:impl_->era_hist_g_buf offset:0 atIndex:0];
         [enc setBuffer:impl_->era_hist_h_buf offset:0 atIndex:1];
         [enc setBuffer:impl_->era_hist_c_buf offset:0 atIndex:2];
-        [enc setBytes:&sp length:sizeof(sp) atIndex:3];
-        const uint32_t tgs = (sp.total_cells + 255u) / 256u;
-        [enc dispatchThreadgroups:MTLSizeMake(tgs, 1, 1)
+        [enc setBuffer:impl_->era_feat_meta_buf offset:0 atIndex:3];
+        [enc setBuffer:impl_->era_eval_leaves_buf offset:0 atIndex:4];
+        [enc setBuffer:impl_->era_bynode_buf offset:0 atIndex:5];
+        [enc setBuffer:impl_->era_split_out_buf offset:0 atIndex:6];
+        [enc setBytes:&sc length:sizeof(sc) atIndex:7];
+        [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(num_score_leaves) * num_gpu_act * 2u, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
+
       [enc endEncoding];
       [cb commit];
       [cb waitUntilCompleted];
       CheckMetalCmdBuf(cb, "TrainEraSplitMetal");
     }
+  };
+
+  auto reconstruct_gpu_best = [&](int leaf_idx, int out_slice_idx) -> EraSplitCandidate {
+    const MetalEraLeaf& lf = leaves[static_cast<size_t>(leaf_idx)];
+    const uint32_t num_outs = num_gpu_act * 2u;
+    const auto* out_ptr = reinterpret_cast<const MetalEraSplitOut*>(impl_->era_split_out_buf.contents) +
+                          static_cast<size_t>(out_slice_idx) * static_cast<size_t>(num_outs);
+    const double node_gain =
+        (lf.count > 0) ? EraLeafGainGivenOutput(lf.sum_g, lf.sum_h, l1, l2, lf.output) : 0.0;
+    EraSplitCandidate best;
+    for (uint32_t oi = 0; oi < num_outs; ++oi) {
+      const MetalEraSplitOut& so = out_ptr[oi];
+      if (so.valid == 0) continue;
+      const double pool_lg = static_cast<double>(so.left_g_i) * inv_scale_g;
+      const double pool_lh = static_cast<double>(so.left_h_i) * inv_scale_h;
+      const data_size_t pool_lc = static_cast<data_size_t>(so.left_count);
+      const double pool_rg = lf.sum_g - pool_lg;
+      const double pool_rh = lf.sum_h - pool_lh;
+      const data_size_t pool_rc = lf.count - pool_lc;
+      if (pool_lc < min_data_in_leaf || pool_rc < min_data_in_leaf ||
+          pool_lh < min_sum_hess || pool_rh < min_sum_hess) {
+        continue;
+      }
+      double lout = EraLeafOutput(pool_lg, pool_lh, pool_lc, lf.output, l1, l2, max_delta, ps);
+      double rout = EraLeafOutput(pool_rg, pool_rh, pool_rc, lf.output, l1, l2, max_delta, ps);
+      if (has_monotone) {
+        lout = std::min(std::max(lout, lf.constraint_min), lf.constraint_max);
+        rout = std::min(std::max(rout, lf.constraint_min), lf.constraint_max);
+        const int real_f = train_data->RealFeatureIndex(so.inner_feature);
+        const int8_t mono = (real_f >= 0 && real_f < static_cast<int>(config->monotone_constraints.size()))
+                                ? config->monotone_constraints[static_cast<size_t>(real_f)]
+                                : 0;
+        if ((mono > 0 && lout > rout) || (mono < 0 && lout < rout)) {
+          continue;
+        }
+      }
+      const double lgain = has_monotone
+                               ? EraLeafGainGivenOutput(pool_lg, pool_lh, l1, l2, lout)
+                               : EraLeafGain(pool_lg, pool_lh, pool_lc, lf.output, l1, l2, max_delta, ps);
+      const double rgain = has_monotone
+                               ? EraLeafGainGivenOutput(pool_rg, pool_rh, l1, l2, rout)
+                               : EraLeafGain(pool_rg, pool_rh, pool_rc, lf.output, l1, l2, max_delta, ps);
+      const double pool_gain = lgain + rgain - node_gain;
+      if (!(pool_gain > min_gain) || !(pool_gain > 0.0)) {
+        continue;
+      }
+      EraSplitCandidate cand;
+      cand.primary_score = static_cast<double>(so.primary_hi) + static_cast<double>(so.primary_lo);
+      cand.secondary_score = static_cast<double>(so.secondary_hi) + static_cast<double>(so.secondary_lo);
+      cand.pooled_gain = pool_gain - min_gain;
+      cand.left_g = pool_lg;
+      cand.left_h = pool_lh;
+      cand.right_g = pool_rg;
+      cand.right_h = pool_rh;
+      cand.left_out = lout;
+      cand.right_out = rout;
+      cand.left_count = pool_lc;
+      cand.right_count = pool_rc;
+      cand.inner_feature = so.inner_feature;
+      cand.threshold_bin = so.threshold_bin;
+      cand.default_left = static_cast<int8_t>(so.default_left);
+      cand.valid = 1;
+      if (EraSplitIsBetter(cand, best)) {
+        best = cand;
+      }
+    }
+    return best;
   };
 
   auto score_feature_hist = [&](int f,
@@ -2043,17 +3357,20 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
     return best;
   };
 
-  auto eval_leaf = [&](int leaf_idx) {
+  auto eval_leaf = [&](int leaf_idx, const EraSplitCandidate* precomputed_gpu_best,
+                       const std::vector<int8_t>* precomputed_bynode) {
     MetalEraLeaf& lf = leaves[static_cast<size_t>(leaf_idx)];
     lf.evaluated = true;
     lf.best = EraSplitCandidate{};
     if (lf.count < 2 * min_data_in_leaf) return;
     if (max_depth > 0 && lf.depth >= max_depth) return;
 
-    std::vector<int8_t> bynode_mask;
+    std::vector<int8_t> bynode_mask_local;
     const bool use_bynode = (config->feature_fraction_bynode < 1.0);
-    if (use_bynode) {
-      bynode_mask = col_sampler->GetByNode(tree, leaf_idx);
+    const std::vector<int8_t>* bynode_ptr = precomputed_bynode;
+    if (use_bynode && bynode_ptr == nullptr) {
+      bynode_mask_local = col_sampler->GetByNode(tree, leaf_idx);
+      bynode_ptr = &bynode_mask_local;
     }
 
     const double node_g = lf.sum_g;
@@ -2067,7 +3384,9 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
 
     EraSplitCandidate overall_best;
 
-    if (use_gpu_era && lf.hist_slot >= 0) {
+    if (precomputed_gpu_best != nullptr) {
+      overall_best = *precomputed_gpu_best;
+    } else if (use_gpu_era && !use_gpu_era_score && lf.hist_slot >= 0) {
       const int32_t* base_g = reinterpret_cast<const int32_t*>(impl_->era_hist_g_buf.contents) +
                               static_cast<size_t>(lf.hist_slot) * static_cast<size_t>(cells_per_leaf);
       const int32_t* base_h = reinterpret_cast<const int32_t*>(impl_->era_hist_h_buf.contents) +
@@ -2076,26 +3395,33 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
                                static_cast<size_t>(lf.hist_slot) * static_cast<size_t>(cells_per_leaf);
 
       std::vector<EraSplitCandidate> cands(static_cast<size_t>(num_gpu_act));
-      #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (num_gpu_act >= 2 && nthreads > 1)
-      for (uint32_t ai = 0; ai < num_gpu_act; ++ai) {
-        const int f = active_gpu_inner[static_cast<size_t>(ai)];
-        if (use_bynode && (f >= static_cast<int>(bynode_mask.size()) || bynode_mask[static_cast<size_t>(f)] == 0)) {
-          continue;
+      #pragma omp parallel num_threads(nthreads) if (num_gpu_act >= 2 && nthreads > 1)
+      {
+        std::vector<double> hg;
+        std::vector<double> hh;
+        std::vector<data_size_t> hc;
+        #pragma omp for schedule(dynamic, 1)
+        for (uint32_t ai = 0; ai < num_gpu_act; ++ai) {
+          const int f = active_gpu_inner[static_cast<size_t>(ai)];
+          if (use_bynode &&
+              (f >= static_cast<int>(bynode_ptr->size()) || (*bynode_ptr)[static_cast<size_t>(f)] == 0)) {
+            continue;
+          }
+          const int B = train_data->FeatureBinMapper(f)->num_bin();
+          const size_t f_off = static_cast<size_t>(ai) * static_cast<size_t>(cells_per_feat);
+          const size_t cells = static_cast<size_t>(B) * static_cast<size_t>(num_buckets);
+          hg.resize(cells);
+          hh.resize(cells);
+          hc.resize(cells);
+          for (size_t c = 0; c < cells; ++c) {
+            hg[c] = static_cast<double>(base_g[f_off + c]) * inv_scale_g;
+            hh[c] = static_cast<double>(base_h[f_off + c]) * inv_scale_h;
+            hc[c] = static_cast<data_size_t>(base_c[f_off + c]);
+          }
+          cands[static_cast<size_t>(ai)] = score_feature_hist(
+              f, B, hg.data(), hh.data(), hc.data(), node_g, node_h, node_c,
+              parent_out, node_gain, leaf_cmin, leaf_cmax);
         }
-        const int B = train_data->FeatureBinMapper(f)->num_bin();
-        const size_t f_off = static_cast<size_t>(ai) * static_cast<size_t>(cells_per_feat);
-        const size_t cells = static_cast<size_t>(B) * static_cast<size_t>(num_buckets);
-        std::vector<double> hg(cells);
-        std::vector<double> hh(cells);
-        std::vector<data_size_t> hc(cells);
-        for (size_t c = 0; c < cells; ++c) {
-          hg[c] = static_cast<double>(base_g[f_off + c]) * inv_scale_g;
-          hh[c] = static_cast<double>(base_h[f_off + c]) * inv_scale_h;
-          hc[c] = static_cast<data_size_t>(base_c[f_off + c]);
-        }
-        cands[static_cast<size_t>(ai)] = score_feature_hist(
-            f, B, hg.data(), hh.data(), hc.data(), node_g, node_h, node_c,
-            parent_out, node_gain, leaf_cmin, leaf_cmax);
       }
       for (uint32_t ai = 0; ai < num_gpu_act; ++ai) {
         if (EraSplitIsBetter(cands[static_cast<size_t>(ai)], overall_best)) {
@@ -2130,7 +3456,8 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
       #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (cpu_feats.size() >= 2 && nthreads > 1)
       for (size_t ci = 0; ci < cpu_feats.size(); ++ci) {
         const int f = cpu_feats[ci];
-        if (use_bynode && (f >= static_cast<int>(bynode_mask.size()) || bynode_mask[static_cast<size_t>(f)] == 0)) {
+        if (use_bynode &&
+            (f >= static_cast<int>(bynode_ptr->size()) || (*bynode_ptr)[static_cast<size_t>(f)] == 0)) {
           continue;
         }
         const int B = train_data->FeatureBinMapper(f)->num_bin();
@@ -2165,9 +3492,24 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
 
   if (use_gpu_era) {
     leaves[0].hist_slot = alloc_slot(0, -1);
-    gpu_build_and_sub(0, leaves[0].hist_slot, -1);
+    EraBuildOp op{0, leaves[0].hist_slot, -1};
+    const bool use_bynode = (config->feature_fraction_bynode < 1.0);
+    if (use_gpu_era_score) {
+      std::vector<std::vector<int8_t>> bn_masks(1);
+      if (use_bynode) {
+        bn_masks[0] = col_sampler->GetByNode(tree, 0);
+      }
+      const int score_leaf = 0;
+      gpu_build_sub_and_score(&op, 1, &score_leaf, 1, bn_masks, use_bynode);
+      const EraSplitCandidate gpu_best = reconstruct_gpu_best(0, 0);
+      eval_leaf(0, &gpu_best, use_bynode ? &bn_masks[0] : nullptr);
+    } else {
+      gpu_build_sub_and_score(&op, 1, nullptr, 0, {}, false);
+      eval_leaf(0, nullptr, nullptr);
+    }
+  } else {
+    eval_leaf(0, nullptr, nullptr);
   }
-  eval_leaf(0);
 
   for (int split_step = 0; split_step < max_leaves - 1; ++split_step) {
     int best_leaf = -1;
@@ -2294,6 +3636,11 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
         const int larger = (smaller == best_leaf) ? right_leaf : best_leaf;
         const int parent_slot = cur.hist_slot;
 
+        EraBuildOp build_ops[2];
+        int num_build_ops = 0;
+        int release_small_slot = -1;
+        int release_small_leaf = -1;
+
         if (!l_can && !r_can) {
           if (parent_slot >= 0) slot_owner[static_cast<size_t>(parent_slot)] = -1;
         } else if (parent_slot >= 0 && ((smaller == best_leaf && r_can) || (smaller == right_leaf && l_can))) {
@@ -2302,27 +3649,75 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
           leaves[static_cast<size_t>(larger)].hist_slot = parent_slot;
           const int small_slot = alloc_slot(smaller, parent_slot);
           leaves[static_cast<size_t>(smaller)].hist_slot = small_slot;
-          gpu_build_and_sub(smaller, small_slot, parent_slot);
+          build_ops[num_build_ops++] = EraBuildOp{smaller, small_slot, parent_slot};
           if (!((smaller == best_leaf) ? l_can : r_can)) {
-            slot_owner[static_cast<size_t>(small_slot)] = -1;
-            leaves[static_cast<size_t>(smaller)].hist_slot = -1;
+            release_small_slot = small_slot;
+            release_small_leaf = smaller;
           }
         } else {
           if (parent_slot >= 0) slot_owner[static_cast<size_t>(parent_slot)] = -1;
           if (l_can) {
             const int s = alloc_slot(best_leaf, -1);
             leaves[static_cast<size_t>(best_leaf)].hist_slot = s;
-            gpu_build_and_sub(best_leaf, s, -1);
+            build_ops[num_build_ops++] = EraBuildOp{best_leaf, s, -1};
           }
           if (r_can) {
             const int s = alloc_slot(right_leaf, leaves[static_cast<size_t>(best_leaf)].hist_slot);
             leaves[static_cast<size_t>(right_leaf)].hist_slot = s;
-            gpu_build_and_sub(right_leaf, s, -1);
+            build_ops[num_build_ops++] = EraBuildOp{right_leaf, s, -1};
           }
         }
+
+        if (use_gpu_era_score) {
+          // Evaluate in exact (best_leaf, right_leaf) order to match CPU ColSampler RNG stream.
+          int score_leaves[2];
+          int num_score_leaves = 0;
+          if (l_can && leaves[static_cast<size_t>(best_leaf)].hist_slot >= 0) {
+            score_leaves[num_score_leaves++] = best_leaf;
+          }
+          if (r_can && leaves[static_cast<size_t>(right_leaf)].hist_slot >= 0) {
+            score_leaves[num_score_leaves++] = right_leaf;
+          }
+          const bool use_bynode = (config->feature_fraction_bynode < 1.0);
+          std::vector<std::vector<int8_t>> bn_masks(static_cast<size_t>(num_score_leaves));
+          if (use_bynode) {
+            for (int k = 0; k < num_score_leaves; ++k) {
+              bn_masks[static_cast<size_t>(k)] = col_sampler->GetByNode(tree, score_leaves[k]);
+            }
+          }
+          gpu_build_sub_and_score(build_ops, num_build_ops, score_leaves, num_score_leaves, bn_masks, use_bynode);
+          if (release_small_slot >= 0) {
+            slot_owner[static_cast<size_t>(release_small_slot)] = -1;
+            leaves[static_cast<size_t>(release_small_leaf)].hist_slot = -1;
+          }
+
+          int score_idx = 0;
+          if (l_can && score_idx < num_score_leaves && score_leaves[score_idx] == best_leaf) {
+            const EraSplitCandidate gpu_best = reconstruct_gpu_best(best_leaf, score_idx);
+            eval_leaf(best_leaf, &gpu_best, use_bynode ? &bn_masks[static_cast<size_t>(score_idx)] : nullptr);
+            ++score_idx;
+          } else {
+            eval_leaf(best_leaf, nullptr, nullptr);
+          }
+          if (r_can && score_idx < num_score_leaves && score_leaves[score_idx] == right_leaf) {
+            const EraSplitCandidate gpu_best = reconstruct_gpu_best(right_leaf, score_idx);
+            eval_leaf(right_leaf, &gpu_best, use_bynode ? &bn_masks[static_cast<size_t>(score_idx)] : nullptr);
+          } else {
+            eval_leaf(right_leaf, nullptr, nullptr);
+          }
+        } else {
+          gpu_build_sub_and_score(build_ops, num_build_ops, nullptr, 0, {}, false);
+          if (release_small_slot >= 0) {
+            slot_owner[static_cast<size_t>(release_small_slot)] = -1;
+            leaves[static_cast<size_t>(release_small_leaf)].hist_slot = -1;
+          }
+          eval_leaf(best_leaf, nullptr, nullptr);
+          eval_leaf(right_leaf, nullptr, nullptr);
+        }
+      } else {
+        eval_leaf(best_leaf, nullptr, nullptr);
+        eval_leaf(right_leaf, nullptr, nullptr);
       }
-      eval_leaf(best_leaf);
-      eval_leaf(right_leaf);
     }
   }
 
@@ -2349,7 +3744,7 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
                                                  std::vector<data_size_t>* leaf_begin,
                                                  std::vector<data_size_t>* leaf_count,
                                                  bool* root_implicit_iota,
-                                                 bool* indices_sorted_per_leaf,
+                                                 bool* /*indices_sorted_per_leaf*/,
                                                  int* out_cur_depth) {
   impl_->EnsurePipelines();
   if (!train_data->has_raw()) {
@@ -2426,6 +3821,7 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       cm.gpu_center = (raw_col_d != nullptr) ? (0.5 * vmin + 0.5 * vmax) : 0.0;
       cm.gpu_span = vmax - vmin;
       cm.needs_f64 = false;
+      cm.has_nan = (finite_cnt < num_data);
       cm.raw_col_d = raw_col_d;
       cm.raw_col_f = raw_col_f;
       impl_->ob_inner_to_col[static_cast<size_t>(f)] = static_cast<int>(impl_->ob_all_cols.size());
@@ -2519,7 +3915,17 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
     }
   }
   constexpr uint64_t kMaxI32Sum = (1ULL << 31) - 4194304ULL;
-  const bool can_gpu_ob = (root_cnt <= 2000000 && root_cnt >= kObliqueGpuMinRows);
+  const double ob_est_max_g_sum = max_abs_g * static_cast<double>(root_cnt);
+  const double ob_root_h_ref = is_constant_hessian
+                                   ? std::fabs(static_cast<double>(
+                                         hessians[(*root_implicit_iota) ? 0 : indices_a_ptr[0]]))
+                                   : max_abs_h;
+  const double ob_est_max_h_sum = ob_root_h_ref * static_cast<double>(root_cnt);
+  const bool ob_dd_range_safe =
+      (ob_est_max_g_sum == 0.0 || (ob_est_max_g_sum >= 1e-12 && ob_est_max_g_sum <= 1e15)) &&
+      (ob_est_max_h_sum == 0.0 || (ob_est_max_h_sum >= 1e-12 && ob_est_max_h_sum <= 1e15)) &&
+      (std::fabs(config->lambda_l1) <= 1e15) && (std::fabs(config->lambda_l2) <= 1e15);
+  const bool can_gpu_ob = (root_cnt <= 2000000 && root_cnt >= kObliqueGpuMinRows) && ob_dd_range_safe;
   double scale_g = 1.0, inv_scale_g = 1.0, scale_h = 1.0, inv_scale_h = 1.0;
   if (can_gpu_ob) {
     const double per_row_cap = std::min(
@@ -2590,6 +3996,8 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
   const data_size_t exact_threshold = static_cast<data_size_t>(std::max<int>(2, config->sparse_oblique_exact_threshold));
   const double density = std::max(1.0, config->sparse_oblique_projection_density_factor);
   std::vector<int8_t> bynode_scratch;
+  std::vector<ObliqueMHLD::MhldNodeStats> mhld_thread_st(static_cast<size_t>(eval_threads));
+  std::vector<uint8_t> split_go_left_flags;
 
   auto get_col = [&](int tree_slot) -> const Impl::ObColMeta& {
     return impl_->ob_all_cols[static_cast<size_t>(tree_col_indices[static_cast<size_t>(tree_slot)])];
@@ -2684,23 +4092,65 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       return is_iota ? (begin + i) : indices_a_ptr[begin + i];
     };
 
-    // Supervised MHLD directions (exact CPU parity)
+    // Supervised MHLD directions (exact CPU parity, parallelized with deterministic reduction)
     if (use_mhld && P >= 1 && cnt >= 4) {
       const double inv_cnt = 1.0 / static_cast<double>(cnt);
       const double g_mean = ls.sum_g * inv_cnt;
       double sum_r = 0.0;
-      for (data_size_t i = 0; i < cnt; ++i) {
-        const data_size_t row = row_at(i);
-        sum_r += ObliqueMHLD::ClippedPseudoResidual(
-            static_cast<double>(gradients[row]), static_cast<double>(hessians[row]));
-      }
-      const double r_mean = sum_r * inv_cnt;
       double sum_dr2 = 0.0;
-      for (data_size_t i = 0; i < cnt; ++i) {
-        const data_size_t row = row_at(i);
-        const double dr = ObliqueMHLD::ClippedPseudoResidual(
-                              static_cast<double>(gradients[row]), static_cast<double>(hessians[row])) - r_mean;
-        sum_dr2 += dr * dr;
+      double r_mean = 0.0;
+      if (eval_threads > 1 && cnt >= 4096) {
+        // Reduce fixed logical row blocks in fixed order so results are independent of OpenMP team size.
+        constexpr data_size_t kMhldChunk = 2048;
+        const int n_chunks = static_cast<int>((cnt + kMhldChunk - 1) / kMhldChunk);
+        std::vector<double> chunk_sum(static_cast<size_t>(n_chunks), 0.0);
+        #pragma omp parallel num_threads(eval_threads)
+        {
+          #pragma omp for schedule(static)
+          for (int ci = 0; ci < n_chunks; ++ci) {
+            const data_size_t s = static_cast<data_size_t>(ci) * kMhldChunk;
+            const data_size_t e = std::min(cnt, s + kMhldChunk);
+            double loc = 0.0;
+            for (data_size_t i = s; i < e; ++i) {
+              const data_size_t row = row_at(i);
+              loc += ObliqueMHLD::ClippedPseudoResidual(
+                  static_cast<double>(gradients[row]), static_cast<double>(hessians[row]));
+            }
+            chunk_sum[static_cast<size_t>(ci)] = loc;
+          }
+          #pragma omp single
+          {
+            for (int ci = 0; ci < n_chunks; ++ci) sum_r += chunk_sum[static_cast<size_t>(ci)];
+            r_mean = sum_r * inv_cnt;
+          }
+          #pragma omp for schedule(static)
+          for (int ci = 0; ci < n_chunks; ++ci) {
+            const data_size_t s = static_cast<data_size_t>(ci) * kMhldChunk;
+            const data_size_t e = std::min(cnt, s + kMhldChunk);
+            double loc2 = 0.0;
+            for (data_size_t i = s; i < e; ++i) {
+              const data_size_t row = row_at(i);
+              const double dr = ObliqueMHLD::ClippedPseudoResidual(
+                                    static_cast<double>(gradients[row]), static_cast<double>(hessians[row])) - r_mean;
+              loc2 += dr * dr;
+            }
+            chunk_sum[static_cast<size_t>(ci)] = loc2;
+          }
+        }
+        for (int ci = 0; ci < n_chunks; ++ci) sum_dr2 += chunk_sum[static_cast<size_t>(ci)];
+      } else {
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t row = row_at(i);
+          sum_r += ObliqueMHLD::ClippedPseudoResidual(
+              static_cast<double>(gradients[row]), static_cast<double>(hessians[row]));
+        }
+        r_mean = sum_r * inv_cnt;
+        for (data_size_t i = 0; i < cnt; ++i) {
+          const data_size_t row = row_at(i);
+          const double dr = ObliqueMHLD::ClippedPseudoResidual(
+                                static_cast<double>(gradients[row]), static_cast<double>(hessians[row])) - r_mean;
+          sum_dr2 += dr * dr;
+        }
       }
       const double r_std = std::sqrt(std::max<double>(0.0, sum_dr2 * inv_cnt));
 
@@ -2709,25 +4159,67 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       #pragma omp parallel for num_threads(eval_threads) schedule(static) if (P >= 4 && cnt >= 64)
       for (int s = 0; s < P; ++s) {
         const Impl::ObColMeta& ci = get_col(active_slots[static_cast<size_t>(s)]);
-        double sx = 0.0;
-        for (data_size_t i = 0; i < cnt; ++i) {
-          const double v = ci.ValueAt(row_at(i));
-          sx += std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale);
-        }
-        const double mx = sx * inv_cnt;
-        active_means[static_cast<size_t>(s)] = mx;
-        double sx2 = 0.0, sxg = 0.0;
-        for (data_size_t i = 0; i < cnt; ++i) {
-          const data_size_t row = row_at(i);
-          const double v = ci.ValueAt(row);
-          const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale)) - mx;
-          sx2 += dx * dx;
-          sxg += dx * (static_cast<double>(gradients[row]) - g_mean);
-        }
-        const double vx = sx2 * inv_cnt;
-        const double cov = sxg * inv_cnt;
-        if (vx > 0.0 && std::isfinite(vx) && std::isfinite(cov)) {
-          active_scores[static_cast<size_t>(s)] = std::fabs(cov) / std::sqrt(vx);
+        const double inv_scale = 1.0 / ci.scale;
+        if (!ci.has_nan && ci.raw_col_d == nullptr && ci.raw_col_f != nullptr) {
+          const float* __restrict__ cf = ci.raw_col_f;
+          double sx_raw = 0.0;
+          if (is_iota) {
+            const float* __restrict__ cf_b = cf + begin;
+            for (data_size_t i = 0; i < cnt; ++i) {
+              sx_raw += static_cast<double>(cf_b[i]);
+            }
+          } else {
+            const data_size_t* __restrict__ idx_b = indices_a_ptr + begin;
+            for (data_size_t i = 0; i < cnt; ++i) {
+              sx_raw += static_cast<double>(cf[idx_b[i]]);
+            }
+          }
+          const double raw_mean = sx_raw * inv_cnt;
+          active_means[static_cast<size_t>(s)] = (raw_mean - ci.center) * inv_scale;
+          double sx2 = 0.0, sxg = 0.0;
+          if (is_iota) {
+            const float* __restrict__ cf_b = cf + begin;
+            const score_t* __restrict__ g_b = gradients + begin;
+            for (data_size_t i = 0; i < cnt; ++i) {
+              const double dx = static_cast<double>(cf_b[i]) - raw_mean;
+              sx2 += dx * dx;
+              sxg += dx * (static_cast<double>(g_b[i]) - g_mean);
+            }
+          } else {
+            const data_size_t* __restrict__ idx_b = indices_a_ptr + begin;
+            for (data_size_t i = 0; i < cnt; ++i) {
+              const data_size_t row = idx_b[i];
+              const double dx = static_cast<double>(cf[row]) - raw_mean;
+              sx2 += dx * dx;
+              sxg += dx * (static_cast<double>(gradients[row]) - g_mean);
+            }
+          }
+          const double vx = (sx2 * inv_cnt) * (inv_scale * inv_scale);
+          const double cov = (sxg * inv_cnt) * inv_scale;
+          if (vx > 0.0 && std::isfinite(vx) && std::isfinite(cov)) {
+            active_scores[static_cast<size_t>(s)] = std::fabs(cov) / std::sqrt(vx);
+          }
+        } else {
+          double sx = 0.0;
+          for (data_size_t i = 0; i < cnt; ++i) {
+            const double v = ci.ValueAt(row_at(i));
+            sx += std::isnan(v) ? 0.0 : ((v - ci.center) * inv_scale);
+          }
+          const double mx = sx * inv_cnt;
+          active_means[static_cast<size_t>(s)] = mx;
+          double sx2 = 0.0, sxg = 0.0;
+          for (data_size_t i = 0; i < cnt; ++i) {
+            const data_size_t row = row_at(i);
+            const double v = ci.ValueAt(row);
+            const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) * inv_scale)) - mx;
+            sx2 += dx * dx;
+            sxg += dx * (static_cast<double>(gradients[row]) - g_mean);
+          }
+          const double vx = sx2 * inv_cnt;
+          const double cov = sxg * inv_cnt;
+          if (vx > 0.0 && std::isfinite(vx) && std::isfinite(cov)) {
+            active_scores[static_cast<size_t>(s)] = std::fabs(cov) / std::sqrt(vx);
+          }
         }
       }
 
@@ -2765,30 +4257,130 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
         ObliqueMHLD::MhldNodeStats st;
         st.K = K;
         st.total_count = static_cast<double>(cnt);
-        double dx_buf[ObliqueMHLD::kMaxMhldFeatures];
-        for (data_size_t i = 0; i < cnt; ++i) {
-          const data_size_t row = row_at(i);
-          const double g = static_cast<double>(gradients[row]);
-          const double h = static_cast<double>(hessians[row]);
-          const double dg = g - g_mean;
-          const int c = ObliqueMHLD::AssignMhldStratum(
-              ObliqueMHLD::ClippedPseudoResidual(g, h), r_mean, r_std);
-          st.strata_counts[c] += 1.0;
-          double* sdx = st.strata_means_centered + c * K;
-          for (int j = 0; j < K; ++j) {
-            const Impl::ObColMeta& ci = get_col(sel_slots[static_cast<size_t>(j)]);
-            const double v = ci.ValueAt(row);
-            const double dx = (std::isnan(v) ? 0.0 : ((v - ci.center) / ci.scale)) - sel_means[static_cast<size_t>(j)];
-            dx_buf[j] = dx;
-            sdx[j] += dx;
-            st.grad_cov[j] += dg * dx;
-          }
-          for (int j = 0; j < K; ++j) {
-            const double dxj = dx_buf[j];
-            for (int l = j; l < K; ++l) {
-              st.cov_total[j * K + l] += dxj * dx_buf[l];
+        const double* col_d[ObliqueMHLD::kMaxMhldFeatures];
+        const float* col_f[ObliqueMHLD::kMaxMhldFeatures];
+        double col_center[ObliqueMHLD::kMaxMhldFeatures];
+        double col_inv_scale[ObliqueMHLD::kMaxMhldFeatures];
+        double col_mean[ObliqueMHLD::kMaxMhldFeatures];
+        double col_shift[ObliqueMHLD::kMaxMhldFeatures];
+        bool col_has_nan[ObliqueMHLD::kMaxMhldFeatures];
+        for (int j = 0; j < K; ++j) {
+          const Impl::ObColMeta& ci = get_col(sel_slots[static_cast<size_t>(j)]);
+          col_d[j] = ci.raw_col_d;
+          col_f[j] = ci.raw_col_f;
+          col_center[j] = ci.center;
+          col_inv_scale[j] = 1.0 / ci.scale;
+          col_mean[j] = sel_means[static_cast<size_t>(j)];
+          col_shift[j] = ci.center * col_inv_scale[j] + col_mean[j];
+          col_has_nan[j] = ci.has_nan;
+        }
+        auto accum_mhld_range = [&](data_size_t s, data_size_t e, ObliqueMHLD::MhldNodeStats* dst_st) {
+          constexpr int kBlk = 64;
+          data_size_t rows_blk[kBlk];
+          double dg_blk[kBlk];
+          int stratum_blk[kBlk];
+          double dx_blk[ObliqueMHLD::kMaxMhldFeatures][kBlk];
+          for (data_size_t i0 = s; i0 < e; i0 += kBlk) {
+            const int nb = static_cast<int>(std::min<data_size_t>(kBlk, e - i0));
+            for (int bi = 0; bi < nb; ++bi) {
+              const data_size_t row = row_at(i0 + bi);
+              rows_blk[bi] = row;
+              const double g = static_cast<double>(gradients[row]);
+              const double h = static_cast<double>(hessians[row]);
+              dg_blk[bi] = g - g_mean;
+              const int c = ObliqueMHLD::AssignMhldStratum(
+                  ObliqueMHLD::ClippedPseudoResidual(g, h), r_mean, r_std);
+              stratum_blk[bi] = c;
+              dst_st->strata_counts[c] += 1.0;
+            }
+            for (int j = 0; j < K; ++j) {
+              double* __restrict__ dxj = dx_blk[j];
+              const double inv_sc = col_inv_scale[j];
+              const double sh = col_shift[j];
+              if (!col_has_nan[j] && col_d[j] == nullptr && col_f[j] != nullptr) {
+                const float* __restrict__ cf = col_f[j];
+                if (is_iota) {
+                  const float* __restrict__ cf_b = cf + begin + i0;
+                  for (int bi = 0; bi < nb; ++bi) {
+                    dxj[bi] = static_cast<double>(cf_b[bi]) * inv_sc - sh;
+                  }
+                } else {
+                  for (int bi = 0; bi < nb; ++bi) {
+                    dxj[bi] = static_cast<double>(cf[rows_blk[bi]]) * inv_sc - sh;
+                  }
+                }
+              } else {
+                const double ctr = col_center[j];
+                const double mn = col_mean[j];
+                const double* cd = col_d[j];
+                const float* cf = col_f[j];
+                for (int bi = 0; bi < nb; ++bi) {
+                  const data_size_t row = rows_blk[bi];
+                  const double v = (cd != nullptr) ? cd[row] : static_cast<double>(cf[row]);
+                  dxj[bi] = (std::isnan(v) ? 0.0 : ((v - ctr) * inv_sc)) - mn;
+                }
+              }
+              double gcov_j = 0.0;
+              double sdx_c[ObliqueMHLD::kNumMhldStrata] = {0.0, 0.0, 0.0, 0.0};
+              for (int bi = 0; bi < nb; ++bi) {
+                const double d = dxj[bi];
+                gcov_j += dg_blk[bi] * d;
+                sdx_c[stratum_blk[bi]] += d;
+              }
+              dst_st->grad_cov[j] += gcov_j;
+              for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+                dst_st->strata_means_centered[c * K + j] += sdx_c[c];
+              }
+            }
+            for (int j = 0; j < K; ++j) {
+              const double* __restrict__ dxj = dx_blk[j];
+              double* __restrict__ cov_row = dst_st->cov_total + j * K;
+              for (int l = j; l < K; ++l) {
+                const double* __restrict__ dxl = dx_blk[l];
+                double acc = 0.0;
+                for (int bi = 0; bi < nb; ++bi) {
+                  acc += dxj[bi] * dxl[bi];
+                }
+                cov_row[l] += acc;
+              }
             }
           }
+        };
+        if (eval_threads > 1 && cnt >= 2048) {
+          int used_nt = eval_threads;
+          #pragma omp parallel num_threads(eval_threads)
+          {
+            const int tid = omp_get_thread_num();
+            const int nt = omp_get_num_threads();
+            if (tid == 0) used_nt = nt;
+            auto& dst_st = mhld_thread_st[static_cast<size_t>(tid)];
+            for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+              dst_st.strata_counts[c] = 0.0;
+              std::memset(dst_st.strata_means_centered + c * K, 0, static_cast<size_t>(K) * sizeof(double));
+            }
+            std::memset(dst_st.grad_cov, 0, static_cast<size_t>(K) * sizeof(double));
+            std::memset(dst_st.cov_total, 0, static_cast<size_t>(K) * static_cast<size_t>(K) * sizeof(double));
+            const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * cnt) / nt);
+            const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * cnt) / nt);
+            accum_mhld_range(s, e, &dst_st);
+          }
+          for (int t = 0; t < used_nt; ++t) {
+            const auto& ts = mhld_thread_st[static_cast<size_t>(t)];
+            for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
+              st.strata_counts[c] += ts.strata_counts[c];
+              for (int j = 0; j < K; ++j) {
+                st.strata_means_centered[c * K + j] += ts.strata_means_centered[c * K + j];
+              }
+            }
+            for (int j = 0; j < K; ++j) {
+              st.grad_cov[j] += ts.grad_cov[j];
+              for (int l = j; l < K; ++l) {
+                st.cov_total[j * K + l] += ts.cov_total[j * K + l];
+              }
+            }
+          }
+        } else {
+          accum_mhld_range(0, cnt, &st);
         }
         for (int c = 0; c < ObliqueMHLD::kNumMhldStrata; ++c) {
           if (st.strata_counts[c] > 0.0) {
@@ -3038,14 +4630,16 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
         EnsureSharedBuf(impl_->dev, impl_->ob_term_cols_buf, n_terms_tot * sizeof(uint32_t));
         EnsureSharedBuf(impl_->dev, impl_->ob_term_wts_buf, n_terms_tot * sizeof(float));
         EnsureSharedBuf(impl_->dev, impl_->ob_term_centers_buf, n_terms_tot * sizeof(float));
-        EnsureSharedBuf(impl_->dev, impl_->ob_zmin_buf, static_cast<size_t>(n_gpu) * sizeof(float));
-        EnsureSharedBuf(impl_->dev, impl_->ob_zmax_buf, static_cast<size_t>(n_gpu) * sizeof(float));
-        EnsureSharedBuf(impl_->dev, impl_->ob_nonfin_buf, static_cast<size_t>(n_gpu) * sizeof(uint32_t));
-        EnsureSharedBuf(impl_->dev, impl_->ob_hist_g_buf, hist_cells * sizeof(int32_t));
-        EnsureSharedBuf(impl_->dev, impl_->ob_hist_h_buf, hist_cells * sizeof(int32_t));
-        EnsureSharedBuf(impl_->dev, impl_->ob_hist_c_buf, hist_cells * sizeof(uint32_t));
-        EnsureSharedBuf(impl_->dev, impl_->ob_hist_bmin_buf, hist_cells * sizeof(uint32_t));
-        EnsureSharedBuf(impl_->dev, impl_->ob_hist_bmax_buf, hist_cells * sizeof(uint32_t));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_zmin_buf, static_cast<size_t>(n_gpu) * sizeof(float));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_zmax_buf, static_cast<size_t>(n_gpu) * sizeof(float));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_nonfin_buf, static_cast<size_t>(n_gpu) * sizeof(uint32_t));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_hist_g_buf, hist_cells * sizeof(int32_t));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_hist_h_buf, hist_cells * sizeof(int32_t));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_hist_c_buf, hist_cells * sizeof(uint32_t));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_hist_bmin_buf, hist_cells * sizeof(uint32_t));
+        EnsurePrivateBuf(impl_->dev, impl_->ob_hist_bmax_buf, hist_cells * sizeof(uint32_t));
+        EnsureSharedBuf(impl_->dev, impl_->ob_split_out_buf,
+                        static_cast<size_t>(n_gpu) * sizeof(MetalObliqueSplitOut));
 
         std::memcpy(impl_->ob_proj_offsets_buf.contents, p_off.data(), p_off.size() * sizeof(uint32_t));
         std::memcpy(impl_->ob_proj_lens_buf.contents, p_len.data(), p_len.size() * sizeof(uint32_t));
@@ -3058,6 +4652,9 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
         @autoreleasepool {
           id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
           id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+          [blit fillBuffer:impl_->ob_zmin_buf range:NSMakeRange(0, static_cast<size_t>(n_gpu) * 4ULL) value:0xFF];
+          [blit fillBuffer:impl_->ob_zmax_buf range:NSMakeRange(0, static_cast<size_t>(n_gpu) * 4ULL) value:0x00];
+          [blit fillBuffer:impl_->ob_nonfin_buf range:NSMakeRange(0, static_cast<size_t>(n_gpu) * 4ULL) value:0x00];
           [blit fillBuffer:impl_->ob_hist_g_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
           [blit fillBuffer:impl_->ob_hist_h_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
           [blit fillBuffer:impl_->ob_hist_c_buf range:NSMakeRange(0, hist_cells * 4ULL) value:0];
@@ -3066,11 +4663,14 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
           [blit endEncoding];
 
           id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+          const uint32_t mm_blocks = std::max<uint32_t>(
+              1u, std::min<uint32_t>(16u, static_cast<uint32_t>((cnt + 4095) / 4096)));
           MetalObliqueMinMaxParams mp{};
           mp.begin = static_cast<uint32_t>(begin);
           mp.count = static_cast<uint32_t>(cnt);
           mp.N_pad = impl_->ob_n_pad;
           mp.num_projs = static_cast<uint32_t>(n_gpu);
+          mp.blocks_per_proj = mm_blocks;
           mp.implicit_iota = is_iota ? 1u : 0u;
           [enc setComputePipelineState:impl_->pso_oblique_minmax];
           [enc setBuffer:impl_->ob_raw_f32_buf offset:0 atIndex:0];
@@ -3084,7 +4684,7 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
           [enc setBuffer:impl_->ob_zmax_buf offset:0 atIndex:8];
           [enc setBuffer:impl_->ob_nonfin_buf offset:0 atIndex:9];
           [enc setBytes:&mp length:sizeof(mp) atIndex:10];
-          [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_gpu), 1, 1)
+          [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_gpu) * mm_blocks, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
           const uint32_t blocks = std::max<uint32_t>(
@@ -3117,70 +4717,55 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
           [enc setBytes:&hp length:sizeof(hp) atIndex:16];
           [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_gpu) * blocks, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+          MetalObliqueScoreParams sp{};
+          sp.num_projs = static_cast<uint32_t>(n_gpu);
+          sp.node_count = static_cast<uint32_t>(cnt);
+          sp.min_data_in_leaf = static_cast<uint32_t>(std::max<data_size_t>(0, config->min_data_in_leaf));
+          DoubleToDDAdv(ls.sum_g, &sp.node_g_hi, &sp.node_g_lo);
+          DoubleToDDAdv(ls.sum_h, &sp.node_h_hi, &sp.node_h_lo);
+          DoubleToDDAdv(ls.output, &sp.parent_out_hi, &sp.parent_out_lo);
+          DoubleToDDAdv(ls.gain, &sp.node_gain_hi, &sp.node_gain_lo);
+          DoubleToDDAdv(inv_scale_g, &sp.inv_scale_g_hi, &sp.inv_scale_g_lo);
+          DoubleToDDAdv(inv_scale_h, &sp.inv_scale_h_hi, &sp.inv_scale_h_lo);
+          sp.lambda_l1 = static_cast<float>(config->lambda_l1);
+          sp.lambda_l2 = static_cast<float>(config->lambda_l2);
+          sp.max_delta_step = static_cast<float>(config->max_delta_step);
+          sp.path_smooth = static_cast<float>(config->path_smooth);
+          DoubleToDDAdv(config->min_sum_hessian_in_leaf, &sp.min_sum_hessian_hi, &sp.min_sum_hessian_lo);
+          DoubleToDDAdv(config->min_gain_to_split, &sp.min_gain_to_split_hi, &sp.min_gain_to_split_lo);
+          [enc setComputePipelineState:impl_->pso_oblique_score128];
+          [enc setBuffer:impl_->ob_zmin_buf offset:0 atIndex:0];
+          [enc setBuffer:impl_->ob_zmax_buf offset:0 atIndex:1];
+          [enc setBuffer:impl_->ob_nonfin_buf offset:0 atIndex:2];
+          [enc setBuffer:impl_->ob_hist_g_buf offset:0 atIndex:3];
+          [enc setBuffer:impl_->ob_hist_h_buf offset:0 atIndex:4];
+          [enc setBuffer:impl_->ob_hist_c_buf offset:0 atIndex:5];
+          [enc setBuffer:impl_->ob_hist_bmin_buf offset:0 atIndex:6];
+          [enc setBuffer:impl_->ob_hist_bmax_buf offset:0 atIndex:7];
+          [enc setBuffer:impl_->ob_split_out_buf offset:0 atIndex:8];
+          [enc setBytes:&sp length:sizeof(sp) atIndex:9];
+          [enc dispatchThreadgroups:MTLSizeMake(static_cast<uint32_t>(n_gpu), 1, 1)
+              threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
           [enc endEncoding];
           [cb commit];
           [cb waitUntilCompleted];
           CheckMetalCmdBuf(cb, "TrainSparseObliqueMetal");
         }
 
-        const float* zmin_ptr = reinterpret_cast<const float*>(impl_->ob_zmin_buf.contents);
-        const float* zmax_ptr = reinterpret_cast<const float*>(impl_->ob_zmax_buf.contents);
-        const uint32_t* nf_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_nonfin_buf.contents);
-        const int32_t* hg_ptr = reinterpret_cast<const int32_t*>(impl_->ob_hist_g_buf.contents);
-        const int32_t* hh_ptr = reinterpret_cast<const int32_t*>(impl_->ob_hist_h_buf.contents);
-        const uint32_t* hc_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_c_buf.contents);
-        const uint32_t* bmin_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_bmin_buf.contents);
-        const uint32_t* bmax_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_hist_bmax_buf.contents);
-
+        const auto* out_ptr = reinterpret_cast<const MetalObliqueSplitOut*>(impl_->ob_split_out_buf.contents);
         for (int g = 0; g < n_gpu; ++g) {
           const int orig_p = gpu_projs[static_cast<size_t>(g)];
-          const float span_g = zmax_ptr[g] - zmin_ptr[g];
-          if (nf_ptr[g] != 0u || !std::isfinite(span_g) || !(span_g > 0.0f)) {
+          const MetalObliqueSplitOut& so = out_ptr[g];
+          if (so.nonfin_or_zero_span != 0u) {
             if (gpu_has_f64[static_cast<size_t>(g)] != 0u) {
               cpu_fallback_projs.push_back(orig_p);
             }
             continue;
           }
-          const size_t base = static_cast<size_t>(g) * kObliqueHistBins;
-          double lg = 0.0, lh = 0.0;
-          data_size_t lc = 0;
-          double bg = kMinScore;
-          int bb = -1;
-          for (int b = 0; b < kObliqueHistBins - 1; ++b) {
-            lg += static_cast<double>(hg_ptr[base + b]) * inv_scale_g;
-            lh += static_cast<double>(hh_ptr[base + b]) * inv_scale_h;
-            lc += static_cast<data_size_t>(hc_ptr[base + b]);
-            const data_size_t rc = cnt - lc;
-            const double rh = ls.sum_h - lh;
-            if (lc < config->min_data_in_leaf || rc < config->min_data_in_leaf ||
-                lh < config->min_sum_hessian_in_leaf || rh < config->min_sum_hessian_in_leaf) {
-              continue;
-            }
-            const double rg = ls.sum_g - lg;
-            const double delta = ObLeafGain(lg, lh, lc, ls.output, true, config) +
-                                 ObLeafGain(rg, rh, rc, ls.output, true, config) - ls.gain;
-            if (delta > config->min_gain_to_split && delta > bg) {
-              bg = delta;
-              bb = b;
-            }
-          }
-          if (bb >= 0) {
-            double left_max = -std::numeric_limits<double>::infinity();
-            for (int b = 0; b <= bb; ++b) {
-              if (hc_ptr[base + b] > 0u) {
-                const double mx = static_cast<double>(OrderedUintToFloat(bmax_ptr[base + b]));
-                if (mx > left_max) left_max = mx;
-              }
-            }
-            double right_min = std::numeric_limits<double>::infinity();
-            for (int b = bb + 1; b < kObliqueHistBins; ++b) {
-              if (hc_ptr[base + b] > 0u) {
-                const double mn = static_cast<double>(OrderedUintToFloat(bmin_ptr[base + b]));
-                if (mn < right_min) right_min = mn;
-              }
-            }
-            const double lmax_d = left_max + gpu_offsets[static_cast<size_t>(g)];
-            const double rmin_d = right_min + gpu_offsets[static_cast<size_t>(g)];
+          if (so.best_bin >= 0) {
+            const double lmax_d = static_cast<double>(so.left_max) + gpu_offsets[static_cast<size_t>(g)];
+            const double rmin_d = static_cast<double>(so.right_min) + gpu_offsets[static_cast<size_t>(g)];
             if (!(rmin_d > lmax_d) && gpu_has_f64[static_cast<size_t>(g)] != 0u) {
               cpu_fallback_projs.push_back(orig_p);
               continue;
@@ -3189,7 +4774,8 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
             if (!std::isfinite(thr) || !(thr >= lmax_d && thr < rmin_d)) {
               thr = lmax_d;
             }
-            best_gains[static_cast<size_t>(orig_p)] = bg;
+            best_gains[static_cast<size_t>(orig_p)] =
+                static_cast<double>(so.best_gain_hi) + static_cast<double>(so.best_gain_lo);
             best_thrs[static_cast<size_t>(orig_p)] = thr;
           }
         }
@@ -3249,29 +4835,92 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
     const bool is_iota = (*root_implicit_iota && best_leaf == 0);
     const size_t n_terms = cur.split_col_slots.size();
 
+    std::vector<const double*> term_d(n_terms);
+    std::vector<const float*> term_f(n_terms);
+    std::vector<double> term_w(n_terms);
+    std::vector<double> term_c(n_terms);
+    bool any_term_d = false;
+    bool any_term_nan = false;
+    for (size_t t = 0; t < n_terms; ++t) {
+      const Impl::ObColMeta& ci = get_col(cur.split_col_slots[t]);
+      term_d[t] = ci.raw_col_d;
+      term_f[t] = ci.raw_col_f;
+      term_w[t] = cur.split_weights_eff[t];
+      term_c[t] = ci.center;
+      if (ci.raw_col_d != nullptr) any_term_d = true;
+      if (ci.has_nan) any_term_nan = true;
+    }
+
     auto eval_go_left = [&](data_size_t row) -> bool {
       double z = 0.0;
-      for (size_t t = 0; t < n_terms; ++t) {
-        const Impl::ObColMeta& ci = get_col(cur.split_col_slots[t]);
-        double v = ci.ValueAt(row);
-        if (std::isnan(v)) v = ci.center;
-        z += cur.split_weights_eff[t] * v;
+      if (!any_term_d && !any_term_nan) {
+        for (size_t t = 0; t < n_terms; ++t) {
+          z += term_w[t] * static_cast<double>(term_f[t][row]);
+        }
+      } else {
+        for (size_t t = 0; t < n_terms; ++t) {
+          double v = (term_d[t] != nullptr) ? term_d[t][row] : static_cast<double>(term_f[t][row]);
+          if (std::isnan(v)) v = term_c[t];
+          z += term_w[t] * v;
+        }
       }
       return z <= cur.threshold;
     };
 
+    split_go_left_flags.resize(static_cast<size_t>(cnt));
     double lg = 0.0, lh = 0.0, rg = 0.0, rh = 0.0;
     data_size_t lc = 0, rc = 0;
-    for (data_size_t i = 0; i < cnt; ++i) {
-      const data_size_t row = is_iota ? (begin + i) : indices_a_ptr[begin + i];
-      if (eval_go_left(row)) {
-        lg += static_cast<double>(gradients[row]);
-        lh += static_cast<double>(hessians[row]);
-        ++lc;
-      } else {
-        rg += static_cast<double>(gradients[row]);
-        rh += static_cast<double>(hessians[row]);
-        ++rc;
+    if (eval_threads > 1 && cnt >= 4096) {
+      struct SplitAcc {
+        double lg = 0.0, lh = 0.0, rg = 0.0, rh = 0.0;
+        data_size_t lc = 0, rc = 0;
+      };
+      std::vector<SplitAcc> t_acc(static_cast<size_t>(eval_threads));
+      #pragma omp parallel num_threads(eval_threads)
+      {
+        const int tid = omp_get_thread_num();
+        const int nt = omp_get_num_threads();
+        const data_size_t s = static_cast<data_size_t>((static_cast<int64_t>(tid) * cnt) / nt);
+        const data_size_t e = static_cast<data_size_t>((static_cast<int64_t>(tid + 1) * cnt) / nt);
+        SplitAcc a;
+        for (data_size_t i = s; i < e; ++i) {
+          const data_size_t row = is_iota ? (begin + i) : indices_a_ptr[begin + i];
+          const bool gl = eval_go_left(row);
+          split_go_left_flags[static_cast<size_t>(i)] = gl ? 1u : 0u;
+          if (gl) {
+            a.lg += static_cast<double>(gradients[row]);
+            a.lh += static_cast<double>(hessians[row]);
+            ++a.lc;
+          } else {
+            a.rg += static_cast<double>(gradients[row]);
+            a.rh += static_cast<double>(hessians[row]);
+            ++a.rc;
+          }
+        }
+        t_acc[static_cast<size_t>(tid)] = a;
+      }
+      for (int t = 0; t < eval_threads; ++t) {
+        lg += t_acc[static_cast<size_t>(t)].lg;
+        lh += t_acc[static_cast<size_t>(t)].lh;
+        rg += t_acc[static_cast<size_t>(t)].rg;
+        rh += t_acc[static_cast<size_t>(t)].rh;
+        lc += t_acc[static_cast<size_t>(t)].lc;
+        rc += t_acc[static_cast<size_t>(t)].rc;
+      }
+    } else {
+      for (data_size_t i = 0; i < cnt; ++i) {
+        const data_size_t row = is_iota ? (begin + i) : indices_a_ptr[begin + i];
+        const bool gl = eval_go_left(row);
+        split_go_left_flags[static_cast<size_t>(i)] = gl ? 1u : 0u;
+        if (gl) {
+          lg += static_cast<double>(gradients[row]);
+          lh += static_cast<double>(hessians[row]);
+          ++lc;
+        } else {
+          rg += static_cast<double>(gradients[row]);
+          rh += static_cast<double>(hessians[row]);
+          ++rc;
+        }
       }
     }
     if (lc < config->min_data_in_leaf || rc < config->min_data_in_leaf ||
@@ -3280,11 +4929,32 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       continue;
     }
 
-    const data_size_t part_lc = PartitionLeafIndices(
-        indices_a_ptr + begin, cnt, scratch_indices, is_iota, indices_sorted_per_leaf, eval_go_left);
-    CHECK_EQ(part_lc, lc);
+    // Partition directly from cached split_go_left_flags (no redundant projection evaluation!)
     if (is_iota) {
+      data_size_t lpos = 0;
+      data_size_t rpos = lc;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        if (split_go_left_flags[static_cast<size_t>(i)] != 0u) {
+          indices_a_ptr[begin + lpos++] = begin + i;
+        } else {
+          indices_a_ptr[begin + rpos++] = begin + i;
+        }
+      }
+      CHECK_EQ(lpos, lc);
       *root_implicit_iota = false;
+    } else {
+      data_size_t lpos = 0;
+      data_size_t rpos = lc;
+      const data_size_t* src_idx = indices_a_ptr + begin;
+      for (data_size_t i = 0; i < cnt; ++i) {
+        if (split_go_left_flags[static_cast<size_t>(i)] != 0u) {
+          scratch_indices[lpos++] = src_idx[i];
+        } else {
+          scratch_indices[rpos++] = src_idx[i];
+        }
+      }
+      CHECK_EQ(lpos, lc);
+      std::memcpy(indices_a_ptr + begin, scratch_indices, static_cast<size_t>(cnt) * sizeof(data_size_t));
     }
 
     std::vector<int> ob_real_feats(n_terms);

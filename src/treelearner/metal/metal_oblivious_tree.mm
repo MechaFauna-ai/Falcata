@@ -124,6 +124,16 @@ inline void EnsureSharedBuf(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size
   }
 }
 
+inline void EnsurePrivateBuf(id<MTLDevice> dev, __strong id<MTLBuffer>& buf, size_t bytes) {
+  size_t need = std::max<size_t>(bytes, 64);
+  if (buf == nil || buf.length < need) {
+    buf = [dev newBufferWithLength:need options:MTLResourceStorageModePrivate];
+    if (buf == nil) {
+      Log::Fatal("MetalObliviousTreeTrainer: failed to allocate %zu bytes private MTLBuffer.", need);
+    }
+  }
+}
+
 // Shared Host <-> MSL ABI structs.
 struct alignas(16) OblivFeatMeta {
   uint32_t num_bin;
@@ -3060,7 +3070,7 @@ struct MetalObliviousTreeTrainer::Impl {
     even_smem_ch_ok = (pso_even_smem_gh_ch.staticThreadgroupMemoryLength <= max_tg_mem);
     even_smem_vh_ok = (pso_even_smem_gh_vh.staticThreadgroupMemoryLength <= max_tg_mem);
 
-    EnsureSharedBuf(dev, dummy_buf, 64);
+    EnsurePrivateBuf(dev, dummy_buf, 64);
     EnsureSharedBuf(dev, whole_meta_buf, sizeof(OblivWholeMeta));
     EnsureSharedBuf(dev, level_splits_buf, static_cast<size_t>(kMaxObliviousDepth + 1) * sizeof(OblivFeatureBest));
     EnsureSharedBuf(dev, root_qg_buf, 64);
@@ -3070,7 +3080,7 @@ struct MetalObliviousTreeTrainer::Impl {
     const size_t max_leaves = 1u << kMaxObliviousDepth;
     const size_t all_levels_cap = (1u << (kMaxObliviousDepth + 1)) - 2u;
     EnsureSharedBuf(dev, leaves_a_buf, max_leaves * sizeof(OblivLeafStat));
-    EnsureSharedBuf(dev, leaves_b_buf, max_leaves * sizeof(OblivLeafStat));
+    EnsurePrivateBuf(dev, leaves_b_buf, max_leaves * sizeof(OblivLeafStat));
     EnsureSharedBuf(dev, next_qg_buf, max_leaves * sizeof(int32_t));
     EnsureSharedBuf(dev, next_qg_hi_buf, max_leaves * sizeof(uint32_t));
     EnsureSharedBuf(dev, next_qh_buf, max_leaves * sizeof(int32_t));
@@ -3197,13 +3207,13 @@ struct MetalObliviousTreeTrainer::Impl {
     std::memcpy(active_feats_buf.contents, ctx.active_gpu_feats->data(),
                 static_cast<size_t>(num_active) * sizeof(uint32_t));
     EnsureSharedBuf(dev, feat_best_buf, static_cast<size_t>(num_active) * sizeof(OblivFeatureBest));
-    EnsureSharedBuf(dev, hist_even_gh_buf, ((even_slots + 1ULL) & ~1ULL) * 2ULL * sizeof(int32_t));
-    EnsureSharedBuf(dev, hist_a_gh_buf, ((a_slots + 1ULL) & ~1ULL) * 2ULL * sizeof(int32_t));
-    EnsureSharedBuf(dev, hist_b_gh_buf, ((b_slots + 1ULL) & ~1ULL) * 2ULL * sizeof(int32_t));
+    EnsurePrivateBuf(dev, hist_even_gh_buf, ((even_slots + 1ULL) & ~1ULL) * 2ULL * sizeof(int32_t));
+    EnsurePrivateBuf(dev, hist_a_gh_buf, ((a_slots + 1ULL) & ~1ULL) * 2ULL * sizeof(int32_t));
+    EnsurePrivateBuf(dev, hist_b_gh_buf, ((b_slots + 1ULL) & ~1ULL) * 2ULL * sizeof(int32_t));
     if (!ctx.is_constant_hessian) {
-      EnsureSharedBuf(dev, hist_even_c_buf, ((even_slots + 3ULL) & ~3ULL) * sizeof(uint32_t));
-      EnsureSharedBuf(dev, hist_a_c_buf, ((a_slots + 3ULL) & ~3ULL) * sizeof(uint32_t));
-      EnsureSharedBuf(dev, hist_b_c_buf, ((b_slots + 3ULL) & ~3ULL) * sizeof(uint32_t));
+      EnsurePrivateBuf(dev, hist_even_c_buf, ((even_slots + 3ULL) & ~3ULL) * sizeof(uint32_t));
+      EnsurePrivateBuf(dev, hist_a_c_buf, ((a_slots + 3ULL) & ~3ULL) * sizeof(uint32_t));
+      EnsurePrivateBuf(dev, hist_b_c_buf, ((b_slots + 3ULL) & ~3ULL) * sizeof(uint32_t));
     }
 
     // Check if active_gpu_feats == [0, 1, ..., gpu_num_features - 1]
