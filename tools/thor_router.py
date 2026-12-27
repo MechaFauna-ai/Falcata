@@ -76,10 +76,13 @@ def measure(args, train, x, saved):
                 routes.append(chosen)
         for key in ("cuda", "auto"):
             np.testing.assert_allclose(predictions[key], predictions["cpu"], rtol=1e-5, atol=1e-6)
-    # Check on a separate model with the same initial packing state.
-    native, out = native_auto(prepare(), x, args.threads)
-    if any(route != native for route in routes):
-        raise ValueError((native, routes, len(x)))
+    # A previous prediction may have initialized CUDA for this process.
+    # Compare both decisions on the same model before prediction packs it.
+    other = prepare()
+    python_route = other._predict_device(x, None, {"num_threads": args.threads}, False)
+    native, out = native_auto(other, x, args.threads)
+    if python_route != native:
+        raise ValueError((native, python_route, len(x)))
     np.testing.assert_array_equal(out, predictions["auto"])
     med = {k: float(np.median(v)) for k, v in samples.items()}
     best = min(("cpu", "cuda"), key=med.get)
@@ -94,7 +97,8 @@ def measure(args, train, x, saved):
         "median_ms": med,
         "extra_ms": float(np.median(paired)),
         "best_forced": best,
-        "route_loss_ms": med[native] - med[best],
+        "route_loss_ms": float(np.mean([med[route] - med[best] for route in routes])),
+        "verified_route": native,
         "idle_seconds": args.idle if args.state == "idle" else 0,
         "extra_p95_ms": float(np.percentile(paired, 95)),
         "p95_ms": {k: float(np.percentile(v, 95)) for k, v in samples.items()},

@@ -20,6 +20,11 @@
 
 namespace Falcata {
 
+inline bool IsTegraFamily(std::istream& family) {
+  std::string name;
+  return static_cast<bool>(family >> name) && name == "Tegra";
+}
+
 /*!
  * \brief Whether this host is an NVIDIA Tegra SoC (Jetson): its GPU shares the CPU's memory. Read from sysfs, because
  *  the router must not initialize CUDA for a request the CPU wins
@@ -28,8 +33,7 @@ inline bool HostIsTegra() {
   static const bool is_tegra = []() {
 #if defined(__linux__) && defined(__aarch64__)
     std::ifstream family("/sys/devices/soc0/family");
-    std::string name;
-    return static_cast<bool>(family >> name) && name == "Tegra";
+    return IsTegraFamily(family);
 #else
     return false;
 #endif

@@ -9,12 +9,28 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "../../src/boosting/predict_device_router.hpp"
 #include "../../src/compressor/auto_compressor.hpp"
 
 namespace {
+
+TEST(PredictHostFamily, ReadsSysfsWithoutCUDA) {
+  std::istringstream thor("Tegra\n");
+  std::istringstream older("Tegra");
+  std::istringstream arm_server("Grace\n");
+  std::istringstream missing;
+  missing.setstate(std::ios::failbit);
+  std::istringstream partial("TegraX");
+  EXPECT_TRUE(Falcata::IsTegraFamily(thor));
+  EXPECT_TRUE(Falcata::IsTegraFamily(older));
+  EXPECT_FALSE(Falcata::IsTegraFamily(arm_server));
+  EXPECT_FALSE(Falcata::IsTegraFamily(missing));
+  EXPECT_FALSE(Falcata::IsTegraFamily(partial));
+}
 
 BoosterHandle TrainSmallRegressionBooster(int32_t nrow, int32_t ncol, int n_rounds) {
   std::vector<float> X(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));
