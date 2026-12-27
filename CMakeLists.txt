@@ -980,8 +980,10 @@ set(
     FLC_METAL_SOURCES
       src/metal/metal_context.mm
       src/treelearner/metal/metal_tree_learner.mm
+      src/treelearner/metal/metal_vector_tree_learner.mm
       src/treelearner/metal/metal_oblivious_tree.mm
       src/boosting/metal/metal_predictor.mm
+      src/boosting/metal/metal_vector_predictor.mm
       src/isolation/metal/metal_isolation_forest.mm
       src/ebm/metal/metal_ebm.mm
       src/survival/metal/metal_survival_forest.mm

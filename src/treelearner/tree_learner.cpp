@@ -15,6 +15,7 @@
 #include "cuda/cuda_single_gpu_tree_learner.hpp"
 #ifdef USE_METAL
 #include "metal/metal_tree_learner.hpp"
+#include "metal/metal_vector_tree_learner.hpp"
 #endif  // USE_METAL
 
 namespace Falcata {
@@ -72,6 +73,9 @@ TreeLearner* TreeLearner::CreateTreeLearner(const std::string& learner_type, con
     {"metal", [](const std::string& lt, const Config* c, bool) -> TreeLearner* {
       if (lt == std::string("serial")) {
 #ifdef USE_METAL
+        if (c->tree_mode == std::string("vector_leaf") && c->num_class > 1) {
+          return new MetalVectorTreeLearner(c);
+        }
         return new MetalTreeLearner(c);
 #else
         (void)c;

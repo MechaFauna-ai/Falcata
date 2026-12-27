@@ -61,9 +61,14 @@ struct CUDAPredictorDeleter {
 
 #ifdef USE_METAL
 class MetalPredictor;
+class MetalVectorPredictor;
 
 struct MetalPredictorDeleter {
   void operator()(MetalPredictor* ptr) const;
+};
+
+struct MetalVectorPredictorDeleter {
+  void operator()(MetalVectorPredictor* ptr) const;
 };
 #endif  // USE_METAL
 
@@ -453,6 +458,7 @@ class Booster {
 #ifdef USE_METAL
   mutable std::mutex metal_predictor_mutex_;
   mutable std::unique_ptr<MetalPredictor, MetalPredictorDeleter> metal_predictor_;
+  mutable std::unique_ptr<MetalVectorPredictor, MetalVectorPredictorDeleter> metal_vector_predictor_;
 #endif  // USE_METAL
 
   // nullptr for a model-loaded Booster: the filename constructor never
