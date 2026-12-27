@@ -1231,6 +1231,7 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   }
   device_type_ = io_config.device_type;
   gpu_device_id_ = io_config.gpu_device_id;
+  cuda_compressed_sparse_columns_ = io_config.cuda_compressed_sparse_columns;
 }
 
 template <typename T, bool IS_FLOAT16>
@@ -2524,6 +2525,7 @@ void Dataset::CreateValid(const Dataset* dataset, bool force_dense) {
   forced_bin_bounds_ = dataset->forced_bin_bounds_;
   device_type_ = dataset->device_type_;
   gpu_device_id_ = dataset->gpu_device_id_;
+  cuda_compressed_sparse_columns_ = dataset->cuda_compressed_sparse_columns_;
 }
 
 void Dataset::ReSize(data_size_t num_data) {
@@ -2611,10 +2613,12 @@ void Dataset::CopySubrow(const Dataset* fullset,
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = fullset->gpu_device_id_;
+  cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
-    if (fullset->has_cuda_column_data()) {
+    if (fullset->has_cuda_column_data() &&
+        !fullset->cuda_column_data()->has_compressed_sparse_columns()) {
       // Parent already resident: gather on the device and reuse this
       // subset's existing allocation. This is the bagging/GOSS steady
       // state, which re-subsets every iteration, so a host round trip
@@ -2627,7 +2631,8 @@ void Dataset::CopySubrow(const Dataset* fullset,
     } else {
       // Parent is host-only: leave it that way. The child uploads its own
       // rows on first device use, so subsetting a freshly loaded dataset
-      // never needs two copies resident.
+      // never needs two copies resident. A parent with compressed sparse
+      // columns takes this path too: the device gather reads dense columns.
       metadata_.CreateCUDAMetadata(gpu_device_id_);
       ReleaseCUDAColumnData();
     }
@@ -2644,6 +2649,7 @@ void Dataset::CopySubrowToDevice(const Dataset* fullset,
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = gpu_device_id;
+  cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
@@ -3886,6 +3892,7 @@ void Dataset::CreateCUDAColumnData() const {
   // non-null object with no columns in it.
   std::unique_ptr<CUDAColumnData> column_data_holder(
       new CUDAColumnData(num_data_, gpu_device_id_));
+  column_data_holder->set_compress_sparse_columns(cuda_compressed_sparse_columns_);
   int num_columns = 0;
   std::vector<const void*> column_data;
   std::vector<BinIterator*> column_bin_iterator;

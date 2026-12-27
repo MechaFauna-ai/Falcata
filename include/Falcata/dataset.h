@@ -1747,6 +1747,8 @@ class Dataset {
   int num_numeric_features_ = 0;
   std::string device_type_;
   int gpu_device_id_ = -1;
+  /*! \brief upload sparse columns as (row, value) pairs (cuda_compressed_sparse_columns) */
+  bool cuda_compressed_sparse_columns_ = false;
   /*! \brief dense_rowdata's size rule set by SetDenseRowDataFits (0 no / 1 yes), or -1: decide from this Dataset */
   int dense_rowdata_fits_ = -1;
   /*! \brief mutex for threading safe call */

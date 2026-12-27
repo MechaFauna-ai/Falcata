@@ -113,6 +113,10 @@ __device__ __forceinline__ uint32_t ObliviousLoadBin(const ObliviousFeatureDesc&
   } else if (d.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(col_ptr + (data_idx >> 1));
     bin = static_cast<uint32_t>((packed >> ((data_idx & 1) << 2)) & 0xfu);
+  } else if (d.bit_type == kSparse8ColumnBitType ||
+             d.bit_type == kSparse16ColumnBitType ||
+             d.bit_type == kSparse32ColumnBitType) {
+    bin = ReadCUDASparseColumnBinByType(col_ptr, static_cast<uint8_t>(d.bit_type), data_idx);
   } else if (d.bit_type == 4u) {
     const size_t byte_idx = static_cast<size_t>(data_idx) * static_cast<size_t>(d.col_stride);
     bin = static_cast<uint32_t>((__ldg(col_ptr + byte_idx) >> d.col_shift) & 0xfu);

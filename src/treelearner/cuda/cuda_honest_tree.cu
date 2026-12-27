@@ -151,6 +151,10 @@ __device__ __forceinline__ uint32_t HonestReadBin(const HonestNodeDesc& node_des
   } else if (node_desc.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(ptr + (row >> 1));
     bin = static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xfu);
+  } else if (node_desc.bit_type == kSparse8ColumnBitType ||
+             node_desc.bit_type == kSparse16ColumnBitType ||
+             node_desc.bit_type == kSparse32ColumnBitType) {
+    bin = ReadCUDASparseColumnBinByType(ptr, static_cast<uint8_t>(node_desc.bit_type), row);
   } else if (node_desc.bit_type == 4u) {
     bin = static_cast<uint32_t>((__ldg(ptr + static_cast<size_t>(row) * node_desc.col_stride) >> node_desc.col_shift) & 0xfu);
   } else if (node_desc.bit_type == kStrided8ColumnBitType) {

@@ -941,6 +941,10 @@ __global__ void AddPredictionToScoreKernel(
                                            static_cast<size_t>(cuda_packed_column_stride[column])]);
         } else if (packed_bit_type == kNibbleColumnBitType) {
           bin = static_cast<uint32_t>((base[data_index >> 1] >> ((data_index & 1) << 2)) & 0xf);
+        } else if (packed_bit_type == kSparse8ColumnBitType ||
+                   packed_bit_type == kSparse16ColumnBitType ||
+                   packed_bit_type == kSparse32ColumnBitType) {
+          bin = ReadCUDASparseColumnBinByType(base, packed_bit_type, data_index);
         } else if (packed_bit_type == 8) {
           bin = static_cast<uint32_t>(base[data_index]);
         } else if (packed_bit_type == 16) {
@@ -955,6 +959,10 @@ __global__ void AddPredictionToScoreKernel(
         const uint8_t packed =
           (reinterpret_cast<const uint8_t*>(cuda_data_by_column[column]))[data_index >> 1];
         bin = static_cast<uint32_t>((packed >> ((data_index & 1) << 2)) & 0xf);
+      } else if (column_bit_type == kSparse8ColumnBitType ||
+                 column_bit_type == kSparse16ColumnBitType ||
+                 column_bit_type == kSparse32ColumnBitType) {
+        bin = ReadCUDASparseColumnBinByType(cuda_data_by_column[column], column_bit_type, data_index);
       } else if (column_bit_type == 16) {
         bin = static_cast<uint32_t>((reinterpret_cast<const uint16_t*>(cuda_data_by_column[column]))[data_index]);
       } else if (column_bit_type == 32) {
@@ -1085,6 +1093,10 @@ __global__ void AddPredictionToScoreNodeTableKernel(
     } else if (bit_type == kNibbleColumnBitType) {
       const uint8_t packed = __ldg(col_ptr + (data_index >> 1));
       bin = static_cast<uint32_t>((packed >> ((data_index & 1) << 2)) & 0xfu);
+    } else if (bit_type == kSparse8ColumnBitType ||
+               bit_type == kSparse16ColumnBitType ||
+               bit_type == kSparse32ColumnBitType) {
+      bin = ReadCUDASparseColumnBinByType(col_ptr, static_cast<uint8_t>(bit_type), data_index);
     } else if (USE_INDICES && bit_type == 4u) {
       const uint32_t col_shift = (col_meta >> 8) & 0xffu;
       const size_t byte_index = static_cast<size_t>(data_index) * static_cast<size_t>(col_stride);
@@ -1282,6 +1294,10 @@ __device__ __forceinline__ uint32_t ObliqueScoreLoadBin(const ObliqueScoreColDes
   } else if (d.bit_type == kNibbleColumnBitType) {
     const uint8_t packed = __ldg(ptr + (row >> 1));
     bin = static_cast<uint32_t>((packed >> ((row & 1) << 2)) & 0xfu);
+  } else if (d.bit_type == kSparse8ColumnBitType ||
+             d.bit_type == kSparse16ColumnBitType ||
+             d.bit_type == kSparse32ColumnBitType) {
+    bin = ReadCUDASparseColumnBinByType(ptr, static_cast<uint8_t>(d.bit_type), row);
   } else if (d.bit_type == 4u) {
     bin = static_cast<uint32_t>((__ldg(ptr + static_cast<size_t>(row) * d.col_stride) >> d.col_shift) & 0xfu);
   } else if (d.bit_type == kStrided8ColumnBitType) {
@@ -1722,6 +1738,7 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
           shift = cuda_column_data->packed_column_shift(column);
           if (col_ptr == nullptr || raw_stride < 0 ||
               (bit_type != 4 && bit_type != kNibbleColumnBitType && bit_type != kStrided8ColumnBitType &&
+               !IsSparseColumnBitType(bit_type) &&
                bit_type != 8 && bit_type != 16 && bit_type != 32) ||
               (bit_type == 4 && shift >= 8)) {
             build_ok = false;
@@ -1732,7 +1749,8 @@ void CUDATree::LaunchAddPredictionToScoreKernel(
           col_ptr = cuda_column_data->GetColumnData(column);
           bit_type = cuda_column_data->column_bit_type(column);
           if (col_ptr == nullptr ||
-              (bit_type != 8 && bit_type != kNibbleColumnBitType && bit_type != 16 && bit_type != 32)) {
+              (bit_type != 8 && bit_type != kNibbleColumnBitType &&
+               !IsSparseColumnBitType(bit_type) && bit_type != 16 && bit_type != 32)) {
             build_ok = false;
             break;
           }

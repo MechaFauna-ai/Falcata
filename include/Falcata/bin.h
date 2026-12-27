@@ -314,6 +314,14 @@ class BinIterator {
   virtual uint32_t Get(data_size_t idx) = 0;
   virtual uint32_t RawGet(data_size_t idx) = 0;
   virtual void Reset(data_size_t idx) = 0;
+  /*!
+   * \brief Extract all non-zero (non-default) entries as strictly ascending row indices and raw bin values
+   *        in O(nnz) without materializing a dense num_data-length buffer.
+   */
+  virtual bool ExtractSparseEntries(std::vector<uint32_t>* /*out_rows*/,
+                                    std::vector<uint32_t>* /*out_vals*/) const {
+    return false;
+  }
   virtual ~BinIterator() = default;
 };
 
