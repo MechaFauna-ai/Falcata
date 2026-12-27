@@ -121,6 +121,9 @@
 %ignore FLC_EnsembleTrainGroup;
 %ignore FLC_EnsembleRunStage1Halving;
 %ignore FLC_EnsemblePruneIncompleteFamilies;
+%ignore FLC_EnsemblePlanAutoGating;
+%ignore FLC_EnsembleClassifySpecs;
+%ignore FLC_EnsembleBuildSpecFeatureMasks;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;

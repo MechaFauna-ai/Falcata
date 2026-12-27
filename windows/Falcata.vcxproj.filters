@@ -264,6 +264,9 @@
     <ClInclude Include="..\src\c_api_internal.hpp">
       <Filter>src</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\boosting\diverse_ensemble_planner.hpp">
+      <Filter>src\boosting</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\boosting\ibug.hpp">
       <Filter>src\boosting</Filter>
     </ClInclude>
@@ -380,6 +383,9 @@
     <ClCompile Include="..\src\c_api_fpga.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\c_api_ensemble_planner.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\fpga\fpga_export.cpp">
       <Filter>src</Filter>
     </ClCompile>
@@ -393,6 +399,9 @@
       <Filter>src\treelearner</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\gbdt_prediction.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\diverse_ensemble_planner.cpp">
       <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\prediction_early_stop.cpp">
