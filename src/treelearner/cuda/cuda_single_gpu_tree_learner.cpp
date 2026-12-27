@@ -11254,6 +11254,21 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const Objective
   }
 }
 
+void LaunchRenewTreeOutputBreimanBinaryCUDA(const data_size_t* data_indices,
+                                            const data_size_t* leaf_data_start,
+                                            const data_size_t* leaf_num_data,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const uint8_t* row_mult,
+                                            int num_leaves,
+                                            double safe_prior,
+                                            double safe_alpha,
+                                            double inv_sig,
+                                            double label_w_neg,
+                                            double label_w_pos,
+                                            cudaStream_t stream,
+                                            double* out_leaf_values);
+
 void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                             const label_t* labels,
                                                             const label_t* weights,
@@ -11265,7 +11280,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
                                                             const double label_w_pos,
                                                             const data_size_t total_num_data,
                                                             const data_size_t* bag_indices,
-                                                            const data_size_t bag_cnt) const {
+                                                            const data_size_t bag_cnt,
+                                                            const uint8_t* cuda_row_mult) const {
   if (tree == nullptr || labels == nullptr || tree->num_leaves() <= 0) {
     return;
   }
@@ -11278,6 +11294,47 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const double inv_sig = (std::fabs(sigmoid) > kEpsilon) ? (1.0 / sigmoid) : 1.0;
 
   cuda_data_partition_->EnsureLevelPartitioned();
+
+  const CUDAMetadata* cuda_meta =
+      (train_data_ != nullptr) ? train_data_->metadata().cuda_metadata() : nullptr;
+  const bool labels_match_meta =
+      (train_data_ != nullptr && labels == train_data_->metadata().label());
+  const bool weights_match_meta =
+      (train_data_ != nullptr && weights == train_data_->metadata().weights());
+  const label_t* d_labels =
+      (labels_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_label() : nullptr;
+  const label_t* d_weights =
+      (weights != nullptr && weights_match_meta && cuda_meta != nullptr) ? cuda_meta->cuda_weights() : nullptr;
+  const bool weights_ready = (weights == nullptr || d_weights != nullptr);
+  const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
+  if (d_labels != nullptr && weights_ready && row_mult_ready &&
+      total_num_data == num_data_ && Network::num_machines() <= 1 &&
+      cuda_tree->cuda_leaf_value_ref() != nullptr) {
+    const cudaStream_t stream = multiclass_exec_stream();
+    LaunchRenewTreeOutputBreimanBinaryCUDA(
+        cuda_data_partition_->cuda_data_indices(),
+        cuda_data_partition_->cuda_leaf_data_start(),
+        cuda_data_partition_->cuda_leaf_num_data(),
+        d_labels, d_weights, cuda_row_mult, n_leaves,
+        safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos,
+        stream, cuda_tree->cuda_leaf_value_ref());
+    if (stream != nullptr) {
+      cuda_tree->SyncLeafValuesToHostOnStream(stream);
+      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+    } else {
+      cuda_tree->SyncLeafOutputFromCUDAToHost();
+    }
+    return;
+  }
+
+  std::vector<uint8_t> h_row_mult_fallback;
+  if (row_mult == nullptr && cuda_row_mult != nullptr && total_num_data > 0) {
+    h_row_mult_fallback.resize(static_cast<size_t>(total_num_data));
+    CopyFromCUDADeviceToHost<uint8_t>(h_row_mult_fallback.data(), cuda_row_mult,
+                                      static_cast<size_t>(total_num_data), __FILE__, __LINE__);
+    row_mult = h_row_mult_fallback.data();
+  }
+
   std::vector<data_size_t> h_starts(static_cast<size_t>(n_leaves), 0);
   std::vector<data_size_t> h_counts(static_cast<size_t>(n_leaves), 0);
   CopyFromCUDADeviceToHost<data_size_t>(h_starts.data(), cuda_data_partition_->cuda_leaf_data_start(),

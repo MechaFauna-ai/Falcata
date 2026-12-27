@@ -928,8 +928,18 @@ class RF : public GBDT {
     const label_t* labels = train_data_->metadata().label();
     const label_t* weights = train_data_->metadata().weights();
     const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
-    const uint8_t* eff_rm =
-        (data_sample_strategy_ != nullptr) ? data_sample_strategy_->effective_host_row_mult() : nullptr;
+    const uint8_t* eff_rm = nullptr;
+    const uint8_t* cuda_eff_rm = nullptr;
+    if (data_sample_strategy_ != nullptr) {
+      #ifdef USE_CUDA
+      if (tree->is_cuda_tree()) {
+        cuda_eff_rm = data_sample_strategy_->effective_cuda_row_mult();
+      }
+      #endif  // USE_CUDA
+      if (cuda_eff_rm == nullptr) {
+        eff_rm = data_sample_strategy_->effective_host_row_mult();
+      }
+    }
     // Cache class weights and weighted training positive rate once per (train_data_, base_rm, is_unbalance, scale_pos_weight)
     // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
     if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
@@ -996,7 +1006,7 @@ class RF : public GBDT {
     }
     learner->RenewTreeOutputBreimanBinary(
         tree, labels, weights, eff_rm, breiman_prior_, config_->rf_leaf_smoothing,
-        sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt);
+        sig, breiman_w_neg_, breiman_w_pos_, num_data_, bag_indices, bag_cnt, cuda_eff_rm);
   }
 
   mutable bool breiman_stats_cached_ = false;

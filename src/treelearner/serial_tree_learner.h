@@ -283,7 +283,8 @@ class SerialTreeLearner: public TreeLearner {
                                     double label_w_pos,
                                     data_size_t total_num_data,
                                     const data_size_t* bag_indices,
-                                    data_size_t bag_cnt) const override;
+                                    data_size_t bag_cnt,
+                                    const uint8_t* cuda_row_mult = nullptr) const override;
 
   void ComputePGBMLeafVariance(Tree* tree) const override;
 
