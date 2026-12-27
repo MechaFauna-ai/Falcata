@@ -21,6 +21,7 @@ from .basic import (
     FalcataError,
     _c_str,
     _ConfigAliases,
+    _log_info,
     _param_dict_to_str,
     _resolve_device_type,
     _safe_call,
@@ -2216,7 +2217,6 @@ class Ensemble:
         if pack not in ("lockstep", "bucketed"):
             raise ValueError("pack must be 'lockstep' or 'bucketed'")
         self.params = dict(params)
-        self.params.setdefault("device_type", "cuda")
         if num_boost_round is None:
             param_rounds = _get_param_by_aliases(self.params, "num_iterations", 100)
             resolved_rounds = int(param_rounds)
@@ -2464,13 +2464,17 @@ class Ensemble:
         if rounds <= 0:
             raise ValueError(f"num_boost_round must be > 0, got {rounds}")
         per_member_ov, override_classes = self._resolve_overrides()
-        raw_dev = str(_get_param_by_aliases(self.params, "device_type", "cuda")).strip().lower()
+        # an unset device_type means auto, as in train()
+        requested_dev = _get_param_by_aliases(self.params, "device_type")
+        raw_dev = "auto" if requested_dev is None else str(requested_dev).strip().lower()
         effective_params = dict(self.params)
         if raw_dev == "auto":
             dev_str = _resolve_device_type(raw_dev)
             for alias in _ConfigAliases.get("device_type"):
                 effective_params.pop(alias, None)
             effective_params["device_type"] = dev_str
+            if requested_dev is None and int(_get_param_by_aliases(self.params, "verbosity", 1)) >= 1:
+                _log_info(f"device_type is unset: training the ensemble on {dev_str}")
         else:
             dev_str = raw_dev
 
