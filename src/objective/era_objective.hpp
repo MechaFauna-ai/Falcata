@@ -213,6 +213,53 @@ class EraObjective : public ObjectiveFunction {
     era_params_.assign(static_cast<size_t>(num_eras_) * 4, 0.0);
   }
 
+  void InitFromGlobalMetadata(const Metadata& global_metadata,
+                              const data_size_t global_num_data,
+                              const Metadata& local_metadata,
+                              const data_size_t local_start,
+                              const data_size_t local_num_data) {
+    CHECK_GE(local_start, 0);
+    CHECK_GE(local_num_data, 0);
+    CHECK_LE(local_start + local_num_data, global_num_data);
+    // Compute exact global era validity, global era_wsum_, global era_ymean_/era_ystd_, and global y_hat_.
+    Init(global_metadata, global_num_data);
+
+    // Slice y_hat_ and rebuild local CSR era_offsets_/era_rows_ for this rank's shard.
+    std::vector<double> local_y_hat(static_cast<size_t>(local_num_data), 0.0);
+    for (data_size_t i = 0; i < local_num_data; ++i) {
+      local_y_hat[static_cast<size_t>(i)] = y_hat_[static_cast<size_t>(local_start + i)];
+    }
+    y_hat_.swap(local_y_hat);
+
+    num_data_ = local_num_data;
+    label_ = local_metadata.label();
+    weights_ = local_metadata.weights();
+    eras_ = local_metadata.eras();
+    if (local_num_data > 0 && eras_ == nullptr) {
+      Log::Fatal("EraObjective::InitFromGlobalMetadata requires local era metadata.");
+    }
+    std::vector<data_size_t> local_counts(static_cast<size_t>(num_eras_), 0);
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const int32_t e = eras_[i];
+      if (e < 0 || e >= num_eras_) {
+        Log::Fatal("EraObjective: local era[%d]=%d out of [0, %d).", i, e, num_eras_);
+      }
+      ++local_counts[static_cast<size_t>(e)];
+    }
+    era_offsets_.assign(static_cast<size_t>(num_eras_) + 1, 0);
+    for (int32_t e = 0; e < num_eras_; ++e) {
+      era_offsets_[static_cast<size_t>(e) + 1] =
+          era_offsets_[static_cast<size_t>(e)] + local_counts[static_cast<size_t>(e)];
+    }
+    era_rows_.resize(static_cast<size_t>(num_data_));
+    std::vector<data_size_t> cursor = era_offsets_;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const size_t e = static_cast<size_t>(eras_[i]);
+      era_rows_[static_cast<size_t>(cursor[e]++)] = i;
+    }
+    era_ref_row_.assign(static_cast<size_t>(num_eras_), 0);
+  }
+
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
     std::vector<double> era_sdelta_mean(static_cast<size_t>(num_eras_), 0.0);
     std::vector<double> era_svar(static_cast<size_t>(num_eras_), 0.0);

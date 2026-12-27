@@ -240,12 +240,18 @@ class MetalTreeLearner : public SerialTreeLearner {
   std::unique_ptr<Tree> CreateInitializedRootTree();
   void* EncodeCompleteDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
                                    const std::vector<uint32_t>& cat_act_indices);
+  void* EncodeSelectiveDeviceTreeCB(const std::vector<uint32_t>& active_gpu_feats,
+                                    const std::vector<uint32_t>& cat_act_indices);
   void WaitAndReleaseDeviceTreeCB(void* retained_cb);
   void CommitCompleteDeviceTreeSplits(Tree* tree_ptr, int* out_cur_depth);
   void RunCompleteDeviceTree(Tree* tree_ptr,
                              const std::vector<uint32_t>& active_gpu_feats,
                              const std::vector<uint32_t>& cat_act_indices,
                              int* out_cur_depth);
+  void RunSelectiveDeviceTree(Tree* tree_ptr,
+                              const std::vector<uint32_t>& active_gpu_feats,
+                              const std::vector<uint32_t>& cat_act_indices,
+                              int* out_cur_depth);
   void RunGpuHistAndSplit(
       const std::vector<int>& compute_leaves,
       const std::vector<std::pair<int, int>>& sub_pairs,
@@ -277,7 +283,8 @@ class MetalTreeLearner : public SerialTreeLearner {
                            const std::vector<int>& right_leaves,
                            std::vector<uint8_t>* split_ok);
   void ApplySingleLeafSplit(Tree* tree, int best_leaf, int* out_left, int* out_right,
-                            bool* out_did_split);
+                            bool* out_did_split,
+                            std::vector<int>* out_leaves_need_update = nullptr);
 };
 
 /*!

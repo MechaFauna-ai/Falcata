@@ -23,6 +23,9 @@
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #include "cuda_score_updater.hpp"
 #include "nccl_row_split.hpp"
+#include "../feature_neutral.hpp"
+#include "../../objective/cuda/cuda_era_objective.hpp"
+#include "../../objective/cuda/cuda_fairgbm_objective.hpp"
 #include "../../objective/cuda/cuda_survival_objective.hpp"
 #include "../../treelearner/cuda/cuda_single_gpu_tree_learner.hpp"
 #include "../../treelearner/cuda/cuda_feature_parallel.hpp"
@@ -86,6 +89,19 @@ class NCCLGBDTComponent: public NCCLInfo {
       used_indices[data_index - data_start_index_] = data_index;
     }
     dataset_->CopySubrowToDevice(train_data, used_indices.data(), num_data_in_gpu_, true, gpu_device_id_);
+    if (fp_state == nullptr) {
+      // Preserve global era & constraint_group IDs across row shards so every rank
+      // indexes identical global era / constraint-group slots in NCCL reductions.
+      const Metadata& gmeta = train_data->metadata();
+      if (gmeta.eras() != nullptr && gmeta.num_eras() > 0) {
+        dataset_->mutable_metadata()->SetEraPreservingGlobalIds(
+            gmeta.eras() + data_start_index_, num_data_in_gpu_, gmeta.num_eras());
+      }
+      if (gmeta.constraint_groups() != nullptr && gmeta.num_constraint_groups() > 0) {
+        dataset_->mutable_metadata()->SetConstraintGroupPreservingGlobalIds(
+            gmeta.constraint_groups() + data_start_index_, num_data_in_gpu_, gmeta.num_constraint_groups());
+      }
+    }
     // before tree_learner_->Init, whose GetShareStates lays out the row-wise bin
     dataset_->SetDenseRowDataFits(dense_rowdata_fits);
 
@@ -108,19 +124,31 @@ class NCCLGBDTComponent: public NCCLInfo {
     if (fp_state == nullptr) {
       tree_learner_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, train_data->num_data());
       tree_learner_->SetGlobalDataStartIndex(data_start_index_);
+      tree_learner_->SetGlobalNumEras(train_data->metadata().num_eras());
     } else {
       // no communicator: the learner runs the ordinary single-GPU flow on
       // its feature stripe on this rank's own GPU and merges winners host-side per level
       tree_learner_->SetFeatureParallel(local_gpu_rank_, fp_state->num_ranks(), fp_state, gpu_device_id_);
+      tree_learner_->SetGlobalNumEras(train_data->metadata().num_eras());
     }
 
     if (objective_function_ != nullptr) {
-      objective_function_->Init(dataset_->metadata(), dataset_->num_data());
       if (fp_state == nullptr) {
-        if (auto* cox_obj = dynamic_cast<CUDASurvivalCoxLoss*>(objective_function_.get())) {
-          cox_obj->InitGlobalTimeGrid(train_data->metadata(), train_data->num_data(),
-                                      data_start_index_, num_data_in_gpu_);
+        if (auto* fair_obj = dynamic_cast<CUDAFairGBMLoss*>(objective_function_.get())) {
+          fair_obj->InitGlobalGroups(train_data->metadata(), train_data->num_data(),
+                                     dataset_->metadata(), data_start_index_, num_data_in_gpu_);
+        } else if (auto* era_obj = dynamic_cast<CUDAEraObjective*>(objective_function_.get())) {
+          era_obj->InitGlobalEras(train_data->metadata(), train_data->num_data(),
+                                  dataset_->metadata(), data_start_index_, num_data_in_gpu_);
+        } else {
+          objective_function_->Init(dataset_->metadata(), dataset_->num_data());
+          if (auto* cox_obj = dynamic_cast<CUDASurvivalCoxLoss*>(objective_function_.get())) {
+            cox_obj->InitGlobalTimeGrid(train_data->metadata(), train_data->num_data(),
+                                        data_start_index_, num_data_in_gpu_);
+          }
         }
+      } else {
+        objective_function_->Init(dataset_->metadata(), dataset_->num_data());
       }
     }
     tree_learner_->Init(dataset_.get(), is_constant_hessian);
@@ -409,26 +437,141 @@ class NCCLGBDTComponent: public NCCLInfo {
       rank_models_.pop_back();
     }
   }
+  void ResetRankModelsFromMaster(const std::vector<std::unique_ptr<Tree>>& master_models, const size_t start_idx) {
+    rank_models_.clear();
+    if (start_idx < master_models.size()) {
+      rank_models_.reserve(master_models.size() - start_idx);
+      for (size_t i = start_idx; i < master_models.size(); ++i) {
+        rank_models_.push_back(std::unique_ptr<Tree>(new Tree(*(master_models[i].get()))));
+      }
+    }
+  }
   Tree* rank_model(const size_t idx) { return rank_models_[idx].get(); }
   size_t num_rank_models() const { return rank_models_.size(); }
+
+  void SyncShardMetadata(const Dataset* global_train_data, const bool feature_parallel) {
+    if (global_train_data == nullptr || dataset_ == nullptr) {
+      return;
+    }
+    const Metadata& gmeta = global_train_data->metadata();
+    const data_size_t start = feature_parallel ? 0 : data_start_index_;
+    const data_size_t n_loc = num_data_in_gpu_;
+    if (gmeta.eras() != nullptr && gmeta.num_eras() > 0) {
+      dataset_->mutable_metadata()->SetEraPreservingGlobalIds(gmeta.eras() + start, n_loc, gmeta.num_eras());
+    } else if (dataset_->metadata().eras() != nullptr) {
+      dataset_->mutable_metadata()->SetEra(nullptr, 0);
+    }
+    if (gmeta.constraint_groups() != nullptr && gmeta.num_constraint_groups() > 0) {
+      dataset_->mutable_metadata()->SetConstraintGroupPreservingGlobalIds(
+          gmeta.constraint_groups() + start, n_loc, gmeta.num_constraint_groups());
+    } else if (dataset_->metadata().constraint_groups() != nullptr) {
+      dataset_->mutable_metadata()->SetConstraintGroup(nullptr, 0);
+    }
+    if (gmeta.weights() != nullptr) {
+      dataset_->mutable_metadata()->SetWeights(gmeta.weights() + start, n_loc);
+    } else if (dataset_->metadata().weights() != nullptr) {
+      dataset_->mutable_metadata()->SetWeights(nullptr, 0);
+    }
+    if (tree_learner_ != nullptr) {
+      tree_learner_->SetGlobalNumEras(gmeta.num_eras());
+    }
+  }
+
+  void ResetTrainScoreToInitScore() {
+    if (train_score_updater_ == nullptr) {
+      return;
+    }
+    auto* cuda_updater = dynamic_cast<CUDAScoreUpdater*>(train_score_updater_.get());
+    CHECK_NOTNULL(cuda_updater);
+    const size_t total = static_cast<size_t>(num_data_in_gpu_) * static_cast<size_t>(num_tree_per_iteration_);
+    const double* init_s = dataset_->metadata().init_score();
+    if (init_s != nullptr && static_cast<size_t>(dataset_->metadata().num_init_score()) == total) {
+      CopyFromHostToCUDADevice<double>(cuda_updater->mutable_cuda_score(), init_s, total, __FILE__, __LINE__);
+    } else if (total > 0) {
+      SetCUDAMemory<double>(cuda_updater->mutable_cuda_score(), 0, total, __FILE__, __LINE__);
+    }
+  }
 
   void ResetObjective(const Config* config, const Dataset* global_train_data, const bool feature_parallel) {
     if (config->objective == std::string("none") || config->objective == std::string("custom")) {
       objective_function_.reset(nullptr);
       return;
     }
+    std::unique_ptr<ObjectiveFunction> prev_obj = std::move(objective_function_);
     objective_function_.reset(ObjectiveFunction::CreateObjectiveFunctionCUDA(config->objective, *config));
     if (objective_function_ != nullptr) {
       if (!feature_parallel) {
         objective_function_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_,
                                          global_train_data->num_data());
-      }
-      objective_function_->Init(dataset_->metadata(), dataset_->num_data());
-      if (!feature_parallel) {
-        if (auto* cox_obj = dynamic_cast<CUDASurvivalCoxLoss*>(objective_function_.get())) {
-          cox_obj->InitGlobalTimeGrid(global_train_data->metadata(), global_train_data->num_data(),
-                                      data_start_index_, num_data_in_gpu_);
+        if (auto* fair_obj = dynamic_cast<CUDAFairGBMLoss*>(objective_function_.get())) {
+          fair_obj->InitGlobalGroups(global_train_data->metadata(), global_train_data->num_data(),
+                                     dataset_->metadata(), data_start_index_, num_data_in_gpu_);
+        } else if (auto* era_obj = dynamic_cast<CUDAEraObjective*>(objective_function_.get())) {
+          era_obj->InitGlobalEras(global_train_data->metadata(), global_train_data->num_data(),
+                                  dataset_->metadata(), data_start_index_, num_data_in_gpu_);
+        } else {
+          objective_function_->Init(dataset_->metadata(), dataset_->num_data());
+          if (auto* cox_obj = dynamic_cast<CUDASurvivalCoxLoss*>(objective_function_.get())) {
+            cox_obj->InitGlobalTimeGrid(global_train_data->metadata(), global_train_data->num_data(),
+                                        data_start_index_, num_data_in_gpu_);
+          }
         }
+      } else {
+        objective_function_->Init(dataset_->metadata(), dataset_->num_data());
+      }
+      if (prev_obj != nullptr) {
+        objective_function_->TransferStateFrom(prev_obj.get());
+      }
+    }
+  }
+
+  void SetFeatureNeutralizerFromGlobal(const FeatureNeutralizer* global_fn, const bool feature_parallel) {
+    if (global_fn == nullptr || !global_fn->active()) {
+      feature_neutralizer_.reset(nullptr);
+      return;
+    }
+    feature_neutralizer_.reset(new FeatureNeutralizer());
+    feature_neutralizer_->InitShardFromGlobal(
+        *global_fn, dataset_.get(), data_start_index_,
+#ifdef USE_NCCL
+        num_data_in_gpu_, feature_parallel ? nullptr : nccl_communicator_);
+#else
+        num_data_in_gpu_);
+#endif  // USE_NCCL
+  }
+
+  bool is_feature_neutral_active() const {
+    return feature_neutralizer_ != nullptr && feature_neutralizer_->active();
+  }
+
+  void SetFeatureNeutralizerLambda(const double lambda, const double learning_rate) {
+    if (feature_neutralizer_ != nullptr) {
+      feature_neutralizer_->SetLambda(lambda, learning_rate);
+    }
+  }
+
+  void ApplyFeatureNeutralizer(const double* scores) {
+    if (feature_neutralizer_ != nullptr && feature_neutralizer_->active()) {
+      feature_neutralizer_->ApplyCUDA(scores, gradients_->RawData(), hessians_->RawData());
+      if (objective_function_ != nullptr) {
+        objective_function_->InvalidateConstHessCache();
+      }
+    }
+  }
+
+  void UploadHostScoresSlice(const double* full_host_scores, const data_size_t global_num_data) {
+    if (train_score_updater_ == nullptr || full_host_scores == nullptr) {
+      return;
+    }
+    auto* cuda_updater = dynamic_cast<CUDAScoreUpdater*>(train_score_updater_.get());
+    CHECK_NOTNULL(cuda_updater);
+    double* dst = cuda_updater->mutable_cuda_score();
+    for (int c = 0; c < num_tree_per_iteration_; ++c) {
+      const double* src = full_host_scores + NCCLClassMajorOffset(c, global_num_data, data_start_index_);
+      if (num_data_in_gpu_ > 0) {
+        CopyFromHostToCUDADevice<double>(
+            dst + NCCLClassMajorOffset(c, num_data_in_gpu_), src,
+            static_cast<size_t>(num_data_in_gpu_), __FILE__, __LINE__);
       }
     }
   }
@@ -499,6 +642,7 @@ class NCCLGBDTComponent: public NCCLInfo {
   int num_tree_per_iteration_ = 1;
   std::unique_ptr<Dataset> dataset_;
   std::unique_ptr<CUDASingleGPUTreeLearner> tree_learner_;
+  std::unique_ptr<FeatureNeutralizer> feature_neutralizer_;
   std::unique_ptr<Tree> new_tree_;
   std::vector<std::unique_ptr<Tree>> rank_models_;
 

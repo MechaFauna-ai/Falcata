@@ -2444,6 +2444,394 @@ TEST(CUDANCCLFoundations, QueryAlignedRowSplitAndSingleRankAdvancedP1Regressions
     }
   }
 }
+
+TEST(CUDANCCLFoundations, SingleRankNCCLRemainingP1Regressions) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
+    GTEST_SKIP() << "Requires at least 1 CUDA GPU";
+  }
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 not loadable";
+  }
+
+  constexpr int kN = 640;
+  constexpr int kP = 10;
+  std::mt19937 rng(4040);
+  std::normal_distribution<double> norm_dist(0.0, 1.0);
+  std::vector<std::vector<double>> cols(kP, std::vector<double>(kN));
+  for (int f = 0; f < kP; ++f) {
+    for (int i = 0; i < kN; ++i) {
+      cols[f][i] = norm_dist(rng);
+    }
+  }
+  std::vector<Falcata::label_t> y_reg(kN), y_bin(kN);
+  std::vector<data_size_t> eras(kN), groups(kN);
+  for (int i = 0; i < kN; ++i) {
+    y_reg[i] = static_cast<Falcata::label_t>(
+        1.6 * cols[0][i] - 1.1 * cols[1][i] + 0.7 * cols[2][i] * cols[3][i] + 0.25 * norm_dist(rng));
+    y_bin[i] = (y_reg[i] > 0.0f) ? 1.0f : 0.0f;
+    eras[i] = static_cast<data_size_t>(i / 40);  // 16 time-ordered eras
+    groups[i] = (cols[0][i] > 0.0) ? 1 : 0;
+  }
+
+  auto build_ds = [&](const std::vector<Falcata::label_t>& labels, bool with_eras, bool with_groups, int n_rows = 640) {
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map("device_type=cuda max_bin=63 min_data_in_bin=2 verbose=-1");
+    cfg.Set(pm);
+    Falcata::DatasetLoader loader(cfg, nullptr, 1, nullptr);
+    std::vector<std::vector<double>> sample_vals(kP);
+    std::vector<std::vector<int>> sample_idxs(kP);
+    std::vector<double*> sample_ptrs(kP);
+    std::vector<int*> sample_idx_ptrs(kP);
+    std::vector<int> sample_cnts(kP, n_rows);
+    for (int f = 0; f < kP; ++f) {
+      sample_vals[f].assign(cols[f].begin(), cols[f].begin() + n_rows);
+      sample_idxs[f].resize(n_rows);
+      for (int i = 0; i < n_rows; ++i) sample_idxs[f][i] = i;
+      sample_ptrs[f] = sample_vals[f].data();
+      sample_idx_ptrs[f] = sample_idxs[f].data();
+    }
+    std::unique_ptr<Falcata::Dataset> ds(loader.ConstructFromSampleData(
+        sample_ptrs.data(), sample_idx_ptrs.data(), kP,
+        sample_cnts.data(), static_cast<size_t>(n_rows), n_rows, n_rows, false));
+    for (int i = 0; i < n_rows; ++i) {
+      for (int f = 0; f < kP; ++f) {
+        ds->PushOneValue(0, i, f, cols[f][i]);
+      }
+    }
+    ds->FinishLoad();
+    ds->SetFloatField("label", labels.data(), n_rows);
+    if (with_eras) {
+      ds->mutable_metadata()->SetEra(eras.data(), n_rows);
+    }
+    if (with_groups) {
+      ds->mutable_metadata()->SetConstraintGroup(groups.data(), n_rows);
+    }
+    return ds;
+  };
+
+  auto pred_all = [&](Falcata::Boosting* b, int n_out = 1) {
+    b->InitPredict(0, -1, false);
+    std::vector<double> out(static_cast<size_t>(kN) * static_cast<size_t>(n_out), 0.0);
+    std::vector<double> row(kP);
+    Falcata::PredictionEarlyStopInstance es = Falcata::CreatePredictionEarlyStopInstance("none", {});
+    for (int i = 0; i < kN; ++i) {
+      for (int f = 0; f < kP; ++f) row[f] = cols[f][i];
+      b->PredictRaw(row.data(), out.data() + static_cast<size_t>(i) * static_cast<size_t>(n_out), &es);
+    }
+    return out;
+  };
+
+  auto compare_gbdt = [&](const std::string& params_str, int iters,
+                          const std::vector<Falcata::label_t>& labels,
+                          bool with_eras, bool with_groups, double tol, int n_out = 1) {
+    auto ds1 = build_ds(labels, with_eras, with_groups);
+    auto ds2 = build_ds(labels, with_eras, with_groups);
+    const std::string full = "device_type=cuda num_gpu=1 verbose=-1 seed=23 " + params_str;
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(full.c_str());
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < iters; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(&ref, n_out);
+    auto p2 = pred_all(&nccl, n_out);
+    double max_abs = 0.0;
+    for (size_t i = 0; i < p1.size(); ++i) {
+      ASSERT_TRUE(std::isfinite(p2[i])) << params_str << " idx=" << i;
+      max_abs = std::max(max_abs, std::fabs(p1[i]));
+      EXPECT_NEAR(p2[i], p1[i], tol) << params_str << " idx=" << i;
+    }
+    EXPECT_GT(max_abs, 1e-4) << params_str << " predictions unexpectedly all zero";
+  };
+
+  // 1. Distributional (Normal NLL + Student-T NLL + Laplace CRPS)
+  compare_gbdt("objective=distributional dist_family=normal dist_scoring_rule=nll "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               6, y_reg, false, false, 1e-4, 2);
+  compare_gbdt("objective=distributional dist_family=student_t dist_scoring_rule=nll "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               6, y_reg, false, false, 1e-4, 3);
+  compare_gbdt("objective=distributional dist_family=laplace dist_scoring_rule=crps "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               6, y_reg, false, false, 1e-4, 2);
+
+  // 2. FairGBM (equalized_odds + demographic_parity)
+  compare_gbdt("objective=fairgbm fairness_constraint=equalized_odds fairness_multiplier_lr=0.25 "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               8, y_bin, false, true, 1e-4);
+  compare_gbdt("objective=fairgbm fairness_constraint=demographic_parity fairness_multiplier_lr=0.25 "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               8, y_bin, false, true, 1e-4);
+
+  // 3. Era objectives (era_corr + era_sharpe)
+  compare_gbdt("objective=era_corr quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               8, y_reg, true, false, 1e-4);
+  compare_gbdt("objective=era_sharpe quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               8, y_reg, true, false, 1e-4);
+
+  // 4. Feature-neutral regularizer (global + per-era)
+  compare_gbdt("objective=regression feature_neutral_lambda=0.5 feature_neutral_per_era=false "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               8, y_reg, false, false, 1e-4);
+  compare_gbdt("objective=regression feature_neutral_lambda=0.5 feature_neutral_per_era=true "
+               "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15",
+               8, y_reg, true, false, 1e-4);
+
+  // 5. Era splitting (boltzmann + directional)
+  compare_gbdt("objective=regression era_split_mode=boltzmann era_split_beta=2.0 max_depth=4 num_leaves=15",
+               8, y_reg, true, false, 1e-4);
+  compare_gbdt("objective=regression era_split_mode=directional max_depth=4 num_leaves=15",
+               8, y_reg, true, false, 1e-4);
+
+  // 6. PGBM leaf variance (check serialized model leaf_var parity!)
+  {
+    auto ds1 = build_ds(y_reg, false, false);
+    auto ds2 = build_ds(y_reg, false, false);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=37 objective=regression "
+        "pgbm_leaf_variance=true quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < 6; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(&ref);
+    auto p2 = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "pgbm mean idx=" << i;
+    }
+    const std::string s1 = ref.SaveModelToString(0, -1, 0);
+    const std::string s2 = nccl.SaveModelToString(0, -1, 0);
+    EXPECT_NE(s2.find("leaf_var="), std::string::npos);
+    EXPECT_EQ(s1.find("leaf_var=") != std::string::npos, s2.find("leaf_var=") != std::string::npos);
+  }
+
+  // 7. NCCLGBDT RollbackOneIter, ShuffleModels, MergeFrom, and ResetTrainingData(different Dataset)
+  {
+    auto ds1 = build_ds(y_reg, false, false, kN);
+    auto ds2 = build_ds(y_reg, false, false, kN);
+    // Build ds_small with shared bin mappers from ds2 (matching Dataset(reference=ds2)).
+    std::unique_ptr<Falcata::Dataset> ds_small(new Falcata::Dataset(480));
+    ds_small->ReSize(480);
+    ds_small->CopyFeatureMapperFrom(ds2.get());
+    std::vector<data_size_t> sub_idx(480);
+    for (int i = 0; i < 480; ++i) sub_idx[static_cast<size_t>(i)] = i;
+    ds_small->CopySubrowToDevice(ds2.get(), sub_idx.data(), 480, true, 0);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=43 objective=regression "
+        "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj_s(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    obj_s->Init(ds_small->metadata(), 480);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto before_rb = pred_all(&nccl);
+    nccl.TrainOneIter(nullptr, nullptr);
+    nccl.RollbackOneIter();
+    auto after_rb = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(after_rb[i], before_rb[i], 1e-5) << "rollback idx=" << i;
+    }
+    // 7a. RefitTree parity vs single-GPU GBDT (mirrors Booster.refit: fresh booster + MergeFrom + RefitTree)!
+    {
+      const size_t ncol = static_cast<size_t>(ref.GetCurrentIteration());
+      std::vector<int> leaf_preds(static_cast<size_t>(kN) * ncol, 0);
+      ref.InitPredict(0, -1, false);
+      std::vector<double> row(kP);
+      std::vector<double> tmp_leaf(ncol, 0.0);
+      for (int i = 0; i < kN; ++i) {
+        for (int f = 0; f < kP; ++f) row[f] = cols[f][i];
+        ref.PredictLeafIndex(row.data(), tmp_leaf.data());
+        for (size_t c = 0; c < ncol; ++c) {
+          leaf_preds[static_cast<size_t>(i) * ncol + c] = static_cast<int>(tmp_leaf[c]);
+        }
+      }
+      auto ds_rf1 = build_ds(y_reg, false, false, kN);
+      auto ds_rf2 = build_ds(y_reg, false, false, kN);
+      std::unique_ptr<Falcata::ObjectiveFunction> obj_rf1(
+          Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+      std::unique_ptr<Falcata::ObjectiveFunction> obj_rf2(
+          Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+      obj_rf1->Init(ds_rf1->metadata(), kN);
+      obj_rf2->Init(ds_rf2->metadata(), kN);
+      Falcata::GBDT ref_rf;
+      ref_rf.Init(&cfg, ds_rf1.get(), obj_rf1.get(), {});
+      ref_rf.MergeFrom(&ref);
+      Falcata::NCCLGBDT<Falcata::GBDT> nccl_rf;
+      nccl_rf.Init(&cfg, ds_rf2.get(), obj_rf2.get(), {});
+      nccl_rf.MergeFrom(&nccl);
+      ref_rf.RefitTree(leaf_preds.data(), static_cast<size_t>(kN), ncol);
+      nccl_rf.RefitTree(leaf_preds.data(), static_cast<size_t>(kN), ncol);
+      auto pr1 = pred_all(&ref_rf);
+      auto pr2 = pred_all(&nccl_rf);
+      for (int i = 0; i < kN; ++i) {
+        EXPECT_NEAR(pr2[i], pr1[i], 1e-4) << "refit idx=" << i;
+      }
+    }
+
+    // 7b. ResetTrainingData with a DIFFERENT Dataset (different row count!) + continue training
+    nccl.ResetTrainingData(ds_small.get(), obj_s.get(), {});
+    nccl.TrainOneIter(nullptr, nullptr);
+    auto after_reset = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      ASSERT_TRUE(std::isfinite(after_reset[i]));
+    }
+    // 7c. ShuffleModels + MergeFrom
+    nccl.ShuffleModels(0, nccl.GetCurrentIteration());
+    nccl.MergeFrom(&ref);
+    auto after_merge = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      ASSERT_TRUE(std::isfinite(after_merge[i]));
+    }
+  }
+
+  // 8. Rollback with model_shrink_rate + Nesterov + FairGBM dual preservation on ResetConfig!
+  {
+    auto ds1 = build_ds(y_reg, false, false, kN);
+    auto ds2 = build_ds(y_reg, false, false, kN);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=53 objective=regression "
+        "model_shrink_rate=0.95 quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    ref.RollbackOneIter();
+    nccl.RollbackOneIter();
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    auto p1 = pred_all(&ref);
+    auto p2 = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "shrink rollback idx=" << i;
+    }
+  }
+  {
+    auto ds1 = build_ds(y_reg, false, false, kN);
+    auto ds2 = build_ds(y_reg, false, false, kN);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=59 objective=regression "
+        "nesterov=true quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    ref.RollbackOneIter();
+    nccl.RollbackOneIter();
+    ref.TrainOneIter(nullptr, nullptr);
+    nccl.TrainOneIter(nullptr, nullptr);
+    auto p1 = pred_all(&ref);
+    auto p2 = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "nesterov rollback idx=" << i;
+    }
+  }
+  {
+    // FairGBM dual state preserved across ResetTrainingData(same ds) + ResetConfig(learning_rate change).
+    auto ds1 = build_ds(y_bin, false, true, kN);
+    auto ds2 = build_ds(y_bin, false, true, kN);
+    Falcata::Config cfg;
+    auto pm = Falcata::Config::Str2Map(
+        "device_type=cuda num_gpu=1 verbose=-1 seed=61 objective=fairgbm "
+        "fairness_constraint=equalized_odds fairness_multiplier_lr=0.3 "
+        "quant_mode=fixedpoint quant_bins=64 max_depth=4 num_leaves=15");
+    cfg.Set(pm);
+    std::unique_ptr<Falcata::ObjectiveFunction> obj1(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    std::unique_ptr<Falcata::ObjectiveFunction> obj2(
+        Falcata::ObjectiveFunction::CreateObjectiveFunctionCUDA(cfg.objective, cfg));
+    obj1->Init(ds1->metadata(), kN);
+    obj2->Init(ds2->metadata(), kN);
+    Falcata::GBDT ref;
+    ref.Init(&cfg, ds1.get(), obj1.get(), {});
+    Falcata::NCCLGBDT<Falcata::GBDT> nccl;
+    nccl.Init(&cfg, ds2.get(), obj2.get(), {});
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    Falcata::Config cfg2 = cfg;
+    cfg2.learning_rate = 0.05;
+    ref.ResetTrainingData(ds1.get(), obj1.get(), {});
+    ref.ResetConfig(&cfg2);
+    nccl.ResetTrainingData(ds2.get(), obj2.get(), {});
+    nccl.ResetConfig(&cfg2);
+    for (int t = 0; t < 4; ++t) {
+      ref.TrainOneIter(nullptr, nullptr);
+      nccl.TrainOneIter(nullptr, nullptr);
+    }
+    auto p1 = pred_all(&ref);
+    auto p2 = pred_all(&nccl);
+    for (int i = 0; i < kN; ++i) {
+      EXPECT_NEAR(p2[i], p1[i], 1e-4) << "fairgbm reset_config idx=" << i;
+    }
+  }
+}
 #endif  // USE_NCCL
 
 }  // namespace
