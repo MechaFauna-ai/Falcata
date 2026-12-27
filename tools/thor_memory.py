@@ -1,10 +1,11 @@
 """Run inside an exclusive GPUQ job with a finite Linux cgroup v2 memory.max.
 
 Use a dedicated scope for the workload, e.g. systemd-run --user --scope
--p MemoryMax=8G python tools/thor_memory.py. The host cap does not constrain
+-p MemoryMax=8G python tools/thor_memory.py --members 1. Repeat with --members 4. The host cap does not constrain
 all CUDA allocations. Inputs and member counts are deliberately bounded.
 """
 
+import argparse
 import os
 from pathlib import Path
 
@@ -33,20 +34,22 @@ def main():
         "seed": 1197,
         "cuda_plan": "auto,nonquant_deterministic:on",
     }
-    for count in (1, 4):
-        reference = None
-        for repeat in range(3):
-            print(f"memory.max={limit} members={count} repeat={repeat}", flush=True)  # noqa: T201
-            model = Ensemble(params, members=count, num_boost_round=30)
-            model.fit(x, y)
-            prediction = np.stack([m.predict(x[:1024], device="cpu", num_threads=4) for m in model.boosters_])
-            if len(prediction) != count or not np.isfinite(prediction).all():
-                raise ValueError("Unexpected member predictions")
-            if reference is None:
-                reference = prediction
-            else:
-                np.testing.assert_array_equal(prediction, reference)
-            del model
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--members", type=int, choices=(1, 4), required=True)
+    count = parser.parse_args().members
+    reference = None
+    for repeat in range(3):
+        print(f"memory.max={limit} members={count} repeat={repeat}", flush=True)  # noqa: T201
+        model = Ensemble(params, members=count, num_boost_round=30)
+        model.fit(x, y)
+        prediction = np.stack([m.predict(x[:1024], device="cpu", num_threads=4) for m in model.boosters_])
+        if len(prediction) != count or not np.isfinite(prediction).all():
+            raise ValueError("Unexpected member predictions")
+        if reference is None:
+            reference = prediction
+        else:
+            np.testing.assert_array_equal(prediction, reference)
+        del model
 
 
 if __name__ == "__main__":
