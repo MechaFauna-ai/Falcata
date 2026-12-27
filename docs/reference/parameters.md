@@ -1038,7 +1038,7 @@ default = `auto`, type = string
 - `auto`: resolves to `stochastic` if `use_quantized_grad=true`, otherwise `none`
 - `none`: non-quantized gradients/hessians; on CUDA, histograms built by default with whichever construct is expected to be faster for the training's shape (`cuda_plan` key `nonquant_hist_cost`): float atomics (the summation order, and so the last bits of the model, can change from run to run) or deterministic fixed-point accumulation with fp64 storage; `deterministic=true` or the `cuda_plan` key `nonquant_deterministic:on` guarantee the deterministic constructs (fixed-point, or ordered fp64 kernels; see [performance](https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md) for precision bounds and fallbacks)
 - `stochastic`: Falcata-native quantized training (same as `use_quantized_grad=true`): stochastic rounding into `quant_bins` bins; aggressive speed end of the trade-off
-- `fixedpoint`: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
+- `fixedpoint`: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins. On `objective=binary` when the rarer class has at most 10% of training rows with weight > 0, `fixedpoint` automatically disables `robust_scale`, raises auto `quant_bins` to `256` (still capped by the CUDA int32 histogram ceiling from 8,355,968 rows upward), and enables `quant_train_renew_leaf` unless those settings are given explicitly
 - **Note**: `stochastic` and `fixedpoint` are supported on `cuda`, `metal`, and `cpu` device types
 
 #### num_grad_quant_bins
@@ -1048,7 +1048,7 @@ default = `0`, type = int, aliases: `quant_bins`, constraints: `num_grad_quant_b
 - used only when quantized training is active (`quant_mode` = `stochastic` or `fixedpoint`)
 - number of bins to quantization gradients and hessians
 - with more bins, the quantized training will be closer to full precision training
-- `0` means auto: `4` for `stochastic` (Falcata default), `64` for `fixedpoint`
+- `0` means auto: `4` for `stochastic` (Falcata default), `64` for `fixedpoint` (`256` on `objective=binary` when the rarer class has at most 10% of training rows with weight > 0, capped by `floor(2^31 / rows) - 1` on CUDA from 8,355,968 rows upward)
 - **Note**: supported on `cuda`, `metal`, and `cpu` device types
 - *New in version 4.0.0*
 
@@ -1058,7 +1058,7 @@ default = `false`, type = bool
 
 - used only if `use_quantized_grad=true`
 - whether to renew the leaf values with original gradients when quantized training
-- renewing is very helpful for good quantized training accuracy for ranking objectives
+- renewing is very helpful for good quantized training accuracy for ranking objectives, and is auto-enabled for `quant_mode=fixedpoint` on `objective=binary` when the rarer class has at most 10% of training rows with weight > 0 (an explicit `true` or `false` always wins)
 - **Note**: supported on both `cuda` and `cpu` device types
 - *New in version 4.0.0*
 
@@ -1950,7 +1950,7 @@ default = `auto`, type = string
 - CUDA execution-plan override string (Falcata)
 - `auto` resolves every shape-conditional kernel choice from the data/params via the built-in planner; the resolved plan is logged at startup
 - experts can pin individual decisions with comma-separated `key:on|off` overrides after `auto`, e.g. `auto,device_tree:off,row_batch:off`
-- nearly all plan decisions preserve the trained model bit for bit. `robust_scale` changes the model when it fires for `quant_mode=fixedpoint` on extreme label imbalance. For non-quantized training, `nonquant_deterministic:on` requests deterministic histograms. With determinism off, `nonquant_hist_cost` chooses between float atomics and fixed point based on tree work and histogram footprint. Set `nonquant_hist_cost:off` with determinism off to use float atomics. The two constructs can give different model bits.
+- nearly all plan decisions preserve the trained model bit for bit. `robust_scale` changes the model when it fires for `quant_mode=fixedpoint` on extreme label imbalance; on `objective=binary` when the rarer class has at most 10% of training rows with weight > 0 it is automatically turned off unless set explicitly (`robust_scale:on` or `robust_scale:off`). For non-quantized training, `nonquant_deterministic:on` requests deterministic histograms. With determinism off, `nonquant_hist_cost` chooses between float atomics and fixed point based on tree work and histogram footprint. Set `nonquant_hist_cost:off` with determinism off to use float atomics. The two constructs can give different model bits.
 - **Note**: can be used only in CUDA implementation (`device_type="cuda"`)
 
 <!-- end params list -->

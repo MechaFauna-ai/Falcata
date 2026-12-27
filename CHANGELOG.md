@@ -28,6 +28,20 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `quant_mode` no longer expose their default `use_quantized_grad=0` in
   `Booster.params`, and a warning is logged when `use_quantized_grad` contradicts
   `quant_mode`, which still wins.
+- **Models change:** on `objective=binary` when the rarer class has at most
+  10% of training rows with weight > 0 (full training set, not per bag),
+  `quant_mode=fixedpoint` now automatically turns `robust_scale` off, raises
+  auto `quant_bins` from `64` to `256` (capped on CUDA by
+  `floor(2^31 / rows) - 1` from `8,355,968` rows upward), and enables
+  `quant_train_renew_leaf`, on both CPU and CUDA. Previously the outlier cut
+  clipped rare-class gradients and produced models worse than predicting the
+  base rate (on releases up to 1.4.0 this affected CUDA only; CPU quantized
+  training joins in 1.5.0). Explicit `robust_scale`, `quant_bins`, or
+  `quant_train_renew_leaf` values always win. Balanced binary (`> 10%`),
+  multiclass, regression, ranking, and `quant_mode=stochastic` are unchanged.
+  Known limits: weights that vary per row within a class are not covered by
+  row counts, and very unequal class weights with similar row counts can still
+  produce an empty model.
 
 ## [1.5.0] - 2026-12-24
 

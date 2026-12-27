@@ -1,0 +1,95 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ */
+#ifndef FALCATA_SRC_TREELEARNER_QUANTIZED_RARE_CLASS_HPP_
+#define FALCATA_SRC_TREELEARNER_QUANTIZED_RARE_CLASS_HPP_
+
+#include <Falcata/config.h>
+#include <Falcata/dataset.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <string>
+
+namespace Falcata {
+
+// Rare-class fixedpoint override:
+// On two-class binary data where the rarer class accounts for at most 10% of
+// training rows with weight > 0 (full training set, not per bag), the default
+// gap-gated outlier-robust scale clips the rare class's gradients and produces
+// models worse than predicting the base rate. When active, fixedpoint training
+// uses robust_scale=off, quant_bins=256 (still capped by CUDA's int32
+// histogram ceiling for large datasets), and quant_train_renew_leaf=true.
+//
+// Any explicit user setting for robust_scale, quant_bins, or
+// quant_train_renew_leaf always wins independently.
+//
+// Known limits:
+// - Rows with differing weights within a class are not covered by row counts.
+// - Very unequal class weights with similar row counts can still produce an
+//   empty model (tracked separately).
+constexpr int kRareClassQuantBins = 256;
+constexpr int64_t kRareClassShareDenom = 10;  // minority * 10 <= total (<= 10%)
+
+inline void CountBinaryClassRowsWithPositiveWeight(const Config* config,
+                                                   const Dataset* train_data,
+                                                   data_size_t num_data,
+                                                   int64_t* out_pos,
+                                                   int64_t* out_total) {
+  *out_pos = 0;
+  *out_total = 0;
+  if (config == nullptr || train_data == nullptr || num_data <= 0) {
+    return;
+  }
+  if (config->num_class > 1 || config->objective != std::string("binary")) {
+    return;
+  }
+  const label_t* labels = train_data->metadata().label();
+  if (labels == nullptr) {
+    return;
+  }
+  const label_t* weights = train_data->metadata().weights();
+  int64_t pos = 0;
+  int64_t total = 0;
+  if (weights != nullptr) {
+    for (data_size_t i = 0; i < num_data; ++i) {
+      if (weights[i] > 0) {
+        ++total;
+        if (labels[i] > 0) {
+          ++pos;
+        }
+      }
+    }
+  } else {
+    total = static_cast<int64_t>(num_data);
+    for (data_size_t i = 0; i < num_data; ++i) {
+      if (labels[i] > 0) {
+        ++pos;
+      }
+    }
+  }
+  *out_pos = pos;
+  *out_total = total;
+}
+
+inline bool IsRareBinaryClassFromCounts(int64_t pos, int64_t total) {
+  if (total <= 0) {
+    return false;
+  }
+  const int64_t minority = std::min(pos, total - pos);
+  return minority > 0 && minority * kRareClassShareDenom <= total;
+}
+
+inline bool IsRareBinaryClassForFixedpoint(const Config* config,
+                                           const Dataset* train_data,
+                                           data_size_t num_data) {
+  int64_t pos = 0;
+  int64_t total = 0;
+  CountBinaryClassRowsWithPositiveWeight(config, train_data, num_data, &pos, &total);
+  return IsRareBinaryClassFromCounts(pos, total);
+}
+
+}  // namespace Falcata
+
+#endif  // FALCATA_SRC_TREELEARNER_QUANTIZED_RARE_CLASS_HPP_

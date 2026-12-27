@@ -1115,7 +1115,7 @@ Learning Control Parameters
 
    -  ``stochastic``: Falcata-native quantized training (same as ``use_quantized_grad=true``): stochastic rounding into ``quant_bins`` bins; aggressive speed end of the trade-off
 
-   -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
+   -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins. On ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0, ``fixedpoint`` automatically disables ``robust_scale``, raises auto ``quant_bins`` to ``256`` (still capped by the CUDA int32 histogram ceiling from 8,355,968 rows upward), and enables ``quant_train_renew_leaf`` unless those settings are given explicitly
 
    -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types
 
@@ -1127,7 +1127,7 @@ Learning Control Parameters
 
    -  with more bins, the quantized training will be closer to full precision training
 
-   -  ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
+   -  ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint`` (``256`` on ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0, capped by ``floor(2^31 / rows) - 1`` on CUDA from 8,355,968 rows upward)
 
    -  **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
 
@@ -1139,7 +1139,7 @@ Learning Control Parameters
 
    -  whether to renew the leaf values with original gradients when quantized training
 
-   -  renewing is very helpful for good quantized training accuracy for ranking objectives
+   -  renewing is very helpful for good quantized training accuracy for ranking objectives, and is auto-enabled for ``quant_mode=fixedpoint`` on ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0 (an explicit ``true`` or ``false`` always wins)
 
    -  **Note**: supported on both ``cuda`` and ``cpu`` device types
 
@@ -2075,7 +2075,7 @@ GPU Parameters
 
    -  experts can pin individual decisions with comma-separated ``key:on|off`` overrides after ``auto``, e.g. ``auto,device_tree:off,row_batch:off``
 
-   -  nearly all plan decisions preserve the trained model bit for bit. ``robust_scale`` changes the model when it fires for ``quant_mode=fixedpoint`` on extreme label imbalance. For non-quantized training, ``nonquant_deterministic:on`` requests deterministic histograms. With determinism off, ``nonquant_hist_cost`` chooses between float atomics and fixed point based on tree work and histogram footprint. Set ``nonquant_hist_cost:off`` with determinism off to use float atomics. The two constructs can give different model bits.
+   -  nearly all plan decisions preserve the trained model bit for bit. ``robust_scale`` changes the model when it fires for ``quant_mode=fixedpoint`` on extreme label imbalance; on ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0 it is automatically turned off unless set explicitly (``robust_scale:on`` or ``robust_scale:off``). For non-quantized training, ``nonquant_deterministic:on`` requests deterministic histograms. With determinism off, ``nonquant_hist_cost`` chooses between float atomics and fixed point based on tree work and histogram footprint. Set ``nonquant_hist_cost:off`` with determinism off to use float atomics. The two constructs can give different model bits.
 
    -  **Note**: can be used only in CUDA implementation (``device_type="cuda"``)
 

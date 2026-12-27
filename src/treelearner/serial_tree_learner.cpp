@@ -512,8 +512,10 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
     }
   }
 
+  const bool renew_quant_leaf =
+      (cpu_quantizer_ != nullptr) ? cpu_quantizer_->renew_leaf() : config_->quant_train_renew_leaf;
   if (!IsCUDATreeLearner() && config_->use_quantized_grad &&
-      config_->quant_train_renew_leaf && !honest_for_this_tree && tree->num_leaves() > 1) {
+      renew_quant_leaf && !honest_for_this_tree && tree->num_leaves() > 1) {
     RenewQuantizedLeafOutputsCPU(tree.get(), gradients, hessians);
   }
   gradients_ = gradients;

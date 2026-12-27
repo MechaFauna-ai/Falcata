@@ -263,7 +263,10 @@ struct FalcataPlan {
   bool small_leaf_construct = true;  // key: small_leaf_construct
   // gap-gated outlier-robust gradient scale (fixedpoint quant only; no-op in
   // other modes). Changes the model when it fires -- NOT an equality key.
+  // Automatically disabled on rare binary data (minority class <= 10% of rows
+  // with weight > 0) unless robust_scale was set explicitly in cuda_plan.
   bool robust_scale = true;         // key: robust_scale
+  bool robust_scale_explicit = false;
   // error-feedback accumulation for fixedpoint rounding: rows carry their
   // rounding residual into the next tree, so round-to-nearest bias telescopes
   // away. Deterministic; changes the model -- NOT an equality key.

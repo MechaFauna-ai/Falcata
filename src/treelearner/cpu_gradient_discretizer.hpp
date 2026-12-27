@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "quantized_rare_class.hpp"
+
 namespace Falcata {
 
 /*!
@@ -78,6 +80,14 @@ class CpuGradientDiscretizer {
     const bool fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     if (!config->use_quantized_grad) {
       return eff_bins;
+    }
+    const bool rare_binary_fixedpoint =
+        fixedpoint && IsRareBinaryClassForFixedpoint(config, train_data, num_data);
+    if (rare_binary_fixedpoint && config->quant_bins_from_auto && eff_bins < kRareClassQuantBins) {
+      eff_bins = kRareClassQuantBins;
+      Log::Info("rare binary class (<=10%% of rows with weight > 0): quant_mode=fixedpoint "
+                "auto-raised quant_bins to %d (set quant_bins explicitly to override).",
+                eff_bins);
     }
     if (!fixedpoint && config->quant_bins_from_auto) {
       const int64_t depth_leaf_cap = (config->max_depth > 0 && config->max_depth < 31)
@@ -145,11 +155,21 @@ class CpuGradientDiscretizer {
     const bool new_fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     const bool new_stochastic = new_fixedpoint ? false : config->stochastic_rounding;
     const int new_bins = ResolveEffectiveQuantBins(config, train_data, num_data, is_constant_hessian);
+    const bool rare_binary_fixedpoint =
+        new_fixedpoint && IsRareBinaryClassForFixedpoint(config, train_data, num_data);
+    const std::string raw_plan = Common::Trim(config->cuda_plan);
+    const bool plan_is_default_auto = (raw_plan.empty() || raw_plan == std::string("auto"));
+    const FalcataPlan plan = plan_is_default_auto ? FalcataPlan::Get() : FalcataPlan::FromConfig(*config);
     constexpr int kRobustScaleMaxBins = 256;
     // Match CUDA's robust-scale gate: only coarse fixedpoint on single-output objectives
     // (multiclass softmax gradients are bounded & bimodal, so clipping drops informative signal).
-    const bool new_robust_scale = new_fixedpoint && FalcataPlan::Get().robust_scale &&
+    // On rare binary data (minority class <= 10% of rows with weight > 0), disable robust_scale
+    // and enable leaf renewal unless those settings were passed explicitly.
+    const bool auto_disable_robust_scale = rare_binary_fixedpoint && !plan.robust_scale_explicit;
+    const bool new_robust_scale = new_fixedpoint && plan.robust_scale && !auto_disable_robust_scale &&
                                   new_bins <= kRobustScaleMaxBins && config->num_class <= 1;
+    const bool new_renew_leaf = config->quant_train_renew_leaf ||
+                                (rare_binary_fixedpoint && config->quant_train_renew_leaf_from_auto);
     const uint32_t new_seed = static_cast<uint32_t>(config->seed);
     const bool new_ef = new_fixedpoint && FalcataPlan::Get().quant_ef && !disable_ef;
     const int new_slots = std::max(1, num_ef_slots);
@@ -165,6 +185,7 @@ class CpuGradientDiscretizer {
     fixedpoint_ = new_fixedpoint;
     stochastic_rounding_ = new_stochastic;
     robust_scale_ = new_robust_scale;
+    renew_leaf_ = new_renew_leaf;
     num_grad_quant_bins_ = new_bins;
     random_seed_ = new_seed;
     error_feedback_ = new_ef;
@@ -560,6 +581,8 @@ class CpuGradientDiscretizer {
   int effective_quant_bins() const { return num_grad_quant_bins_; }
   bool is_fixedpoint() const { return fixedpoint_; }
   int num_ef_slots() const { return ef_num_slots_; }
+  bool robust_scale() const { return robust_scale_; }
+  bool renew_leaf() const { return renew_leaf_; }
   double last_hess_dequant() const { return last_hess_dequant_; }
 
  private:
@@ -567,6 +590,7 @@ class CpuGradientDiscretizer {
   bool fixedpoint_ = false;
   bool stochastic_rounding_ = true;
   bool robust_scale_ = false;
+  bool renew_leaf_ = false;
   bool error_feedback_ = false;
   int num_grad_quant_bins_ = 4;
   int ef_num_slots_ = 1;
