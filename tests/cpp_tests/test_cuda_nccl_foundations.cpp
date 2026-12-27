@@ -2947,31 +2947,37 @@ TEST(CUDANCCLFoundations, SingleRankNCCLFinalModesRegressions) {
   X[0 * kF + 3] = std::numeric_limits<double>::quiet_NaN();
 
   auto build_ds = [&](const std::vector<double>& mat, const std::vector<Falcata::label_t>& y,
-                      const std::string& ds_params) {
-    Falcata::Config dcfg;
-    auto dm = Falcata::Config::Str2Map(ds_params.c_str());
-    dcfg.Set(dm);
-    Falcata::DatasetLoader loader(dcfg, nullptr, 1, nullptr);
-    std::vector<std::vector<double>> samples(kF);
-    std::vector<std::vector<int>> sidxs(kF);
-    for (int f = 0; f < kF; ++f) {
-      samples[f].resize(kN);
-      sidxs[f].resize(kN);
-      for (int i = 0; i < kN; ++i) {
-        samples[f][i] = mat[static_cast<size_t>(i) * kF + f];
-        sidxs[f][i] = i;
+                      const std::string& ds_params, const Falcata::Dataset* ref_ds = nullptr) {
+    std::unique_ptr<Falcata::Dataset> ds;
+    if (ref_ds != nullptr) {
+      ds.reset(new Falcata::Dataset(kN));
+      ds->CreateValid(ref_ds);
+    } else {
+      Falcata::Config dcfg;
+      auto dm = Falcata::Config::Str2Map(ds_params.c_str());
+      dcfg.Set(dm);
+      Falcata::DatasetLoader loader(dcfg, nullptr, 1, nullptr);
+      std::vector<std::vector<double>> samples(kF);
+      std::vector<std::vector<int>> sidxs(kF);
+      for (int f = 0; f < kF; ++f) {
+        samples[f].resize(kN);
+        sidxs[f].resize(kN);
+        for (int i = 0; i < kN; ++i) {
+          samples[f][i] = mat[static_cast<size_t>(i) * kF + f];
+          sidxs[f][i] = i;
+        }
       }
+      std::vector<double*> sptrs(kF);
+      std::vector<int*> siptrs(kF);
+      std::vector<int> ssize(kF, kN);
+      for (int f = 0; f < kF; ++f) {
+        sptrs[f] = samples[f].data();
+        siptrs[f] = sidxs[f].data();
+      }
+      ds.reset(loader.ConstructFromSampleData(
+          sptrs.data(), siptrs.data(), kF, ssize.data(),
+          static_cast<size_t>(kN), kN, kN, false));
     }
-    std::vector<double*> sptrs(kF);
-    std::vector<int*> siptrs(kF);
-    std::vector<int> ssize(kF, kN);
-    for (int f = 0; f < kF; ++f) {
-      sptrs[f] = samples[f].data();
-      siptrs[f] = sidxs[f].data();
-    }
-    std::unique_ptr<Falcata::Dataset> ds(loader.ConstructFromSampleData(
-        sptrs.data(), siptrs.data(), kF, ssize.data(),
-        static_cast<size_t>(kN), kN, kN, false));
     for (int i = 0; i < kN; ++i) {
       for (int f = 0; f < kF; ++f) {
         ds->PushOneValue(0, i, f, mat[static_cast<size_t>(i) * kF + f]);
@@ -3080,9 +3086,9 @@ TEST(CUDANCCLFoundations, SingleRankNCCLFinalModesRegressions) {
   // 5. feature_views rotating across 2 CUDA Datasets + RollbackOneIter parity!
   {
     auto v0_ref = build_ds(X, y_reg, "device_type=cuda verbose=-1");
-    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1", v0_ref.get());
     auto v0_nccl = build_ds(X, y_reg, "device_type=cuda verbose=-1");
-    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1", v0_nccl.get());
     Falcata::Config cfg;
     auto pm = Falcata::Config::Str2Map(
         "device_type=cuda num_gpu=1 verbose=-1 seed=37 objective=regression "
@@ -3147,9 +3153,9 @@ TEST(CUDANCCLFoundations, SingleRankNCCLFinalModesRegressions) {
   // 7. DART + feature_views parity (verifies dropped trees score on their birth view).
   {
     auto v0_ref = build_ds(X, y_reg, "device_type=cuda verbose=-1");
-    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1", v0_ref.get());
     auto v0_nccl = build_ds(X, y_reg, "device_type=cuda verbose=-1");
-    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1", v0_nccl.get());
     Falcata::Config cfg;
     auto pm = Falcata::Config::Str2Map(
         "device_type=cuda num_gpu=1 verbose=-1 seed=43 boosting=dart drop_rate=0.5 drop_seed=9 "
@@ -3183,9 +3189,9 @@ TEST(CUDANCCLFoundations, SingleRankNCCLFinalModesRegressions) {
   // 8. CEGB + feature_views parity (verifies coupled feature penalties sync across views).
   {
     auto v0_ref = build_ds(X, y_reg, "device_type=cuda verbose=-1");
-    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v1_ref = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1", v0_ref.get());
     auto v0_nccl = build_ds(X, y_reg, "device_type=cuda verbose=-1");
-    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1");
+    auto v1_nccl = build_ds(X_view2, y_reg, "device_type=cuda verbose=-1", v0_nccl.get());
     Falcata::Config cfg;
     auto pm = Falcata::Config::Str2Map(
         "device_type=cuda num_gpu=1 verbose=-1 seed=47 objective=regression "
