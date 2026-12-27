@@ -486,3 +486,171 @@ def test_metal_fixedpoint_neon_and_striped_scatter_large_n() -> None:
             assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.05
         else:
             assert abs(roc_auc_score(y, pm) - roc_auc_score(y, pc)) < 0.015
+
+
+# ---------------------------------------------------------------------------
+# 9. Review Regression Tests (bagging_freq > 1, ResetConfig/rewind, refit, sparse wide era, zero-hess oblique)
+# ---------------------------------------------------------------------------
+def test_metal_rf_bagging_freq_gt_1_and_continued_training() -> None:
+    """bagging_freq > 1 with leftover sequential rounds and update() past num_iterations must stay valid and deterministic."""
+    rng = np.random.default_rng(1001)
+    X = rng.normal(size=(1500, 10)).astype(np.float32)
+    y = (1.5 * X[:, 0] - 0.8 * X[:, 1] + 0.4 * X[:, 2] + rng.normal(scale=0.3, size=1500)).astype(np.float32)
+
+    def _run() -> tuple[str, np.ndarray, list[float]]:
+        params = {
+            "boosting_type": "rf",
+            "device_type": "metal",
+            "objective": "regression",
+            "metric": "l2",
+            "num_iterations": 7,
+            "bagging_freq": 4,
+            "bagging_fraction": 0.7,
+            "feature_fraction": 0.8,
+            "max_depth": 5,
+            "num_leaves": 31,
+            "seed": 42,
+            "deterministic": True,
+            "verbosity": -1,
+        }
+        ds = flc.Dataset(X, label=y, params={"device_type": "metal"}, free_raw_data=False)
+        booster = flc.Booster(params, ds)
+        evals: list[float] = []
+        # 7 rounds (= 6 concurrent + 1 sequential with bagging_freq=4), plus 3 continued rounds past num_iterations
+        for _ in range(10):
+            booster.update()
+            evals.append(float(booster.eval_train()[0][2]))
+        return _md5_trees(booster), booster.predict(X, device="cpu"), evals
+
+    md5_1, pred_1, evals_1 = _run()
+    md5_2, pred_2, evals_2 = _run()
+    assert md5_1 == md5_2
+    assert len(evals_1) == 10
+    assert np.all(np.isfinite(pred_1))
+    assert np.all(np.isfinite(evals_1))
+    np.testing.assert_allclose(pred_1, pred_2, atol=0.0, rtol=0.0)
+    np.testing.assert_allclose(evals_1, evals_2, atol=0.0, rtol=0.0)
+
+
+def test_metal_rf_reset_parameter_mid_group_exact_parity() -> None:
+    """Mid-group reset_parameter must rewind bagging RNG + col sampler cleanly (no UAF, bit-exact on no-op reset)."""
+    rng = np.random.default_rng(1002)
+    X = rng.normal(size=(1600, 10)).astype(np.float32)
+    y = (1.2 * X[:, 0] - 0.9 * X[:, 1] + 0.5 * X[:, 3] + rng.normal(scale=0.35, size=1600)).astype(np.float32)
+
+    base_params = {
+        "boosting_type": "rf",
+        "device_type": "metal",
+        "objective": "regression",
+        "num_iterations": 12,
+        "bagging_freq": 2,
+        "bagging_fraction": 0.7,
+        "feature_fraction": 0.75,
+        "max_depth": 5,
+        "num_leaves": 31,
+        "seed": 42,
+        "deterministic": True,
+        "verbosity": -1,
+    }
+    ds_a = flc.Dataset(X, label=y, params={"device_type": "metal"}, free_raw_data=False)
+    booster_a = flc.Booster(base_params, ds_a)
+    for _ in range(12):
+        booster_a.update()
+
+    ds_b = flc.Dataset(X, label=y, params={"device_type": "metal"}, free_raw_data=False)
+    booster_b = flc.Booster(base_params, ds_b)
+    for _ in range(3):
+        booster_b.update()
+    # No-op parameter reset mid-group: must drop speculative rounds and rewind bagging RNG + col sampler bit-exactly.
+    booster_b.reset_parameter({"bagging_fraction": 0.7})
+    for _ in range(9):
+        booster_b.update()
+    assert _md5_trees(booster_a) == _md5_trees(booster_b)
+
+    # Also test changing num_leaves mid-group (previously caused UAF on worker slots' old Config*).
+    ds_c = flc.Dataset(X, label=y, params={"device_type": "metal"}, free_raw_data=False)
+    booster_c = flc.Booster(base_params, ds_c)
+    for _ in range(3):
+        booster_c.update()
+    booster_c.reset_parameter({"num_leaves": 15, "max_depth": 4})
+    for _ in range(9):
+        booster_c.update()
+    assert booster_c.num_trees() == 12
+    assert np.all(np.isfinite(booster_c.predict(X, device="cpu")))
+
+
+def test_metal_honest_refit_in_place() -> None:
+    """In-place refit on an honest Metal model must clear honest_est_active_ and avoid double-scoring."""
+    rng = np.random.default_rng(1003)
+    X = rng.normal(size=(1200, 8)).astype(np.float32)
+    y = (1.5 * X[:, 0] - X[:, 1] + rng.normal(scale=0.3, size=1200)).astype(np.float32)
+    y2 = (1.8 * X[:, 0] - 0.6 * X[:, 1] + 0.4 + rng.normal(scale=0.3, size=1200)).astype(np.float32)
+
+    extra = {
+        "honest": True,
+        "honest_split_fraction": 0.5,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "learning_rate": 0.1,
+    }
+    bm = _train(X, y, "metal", rounds=15, **extra)
+    bc = _train(X, y, "cpu", rounds=15, **extra)
+
+    bm_refit = bm.refit(X, y2, decay_rate=0.5)
+    bc_refit = bc.refit(X, y2, decay_rate=0.5)
+    pm = bm_refit.predict(X, device="cpu")
+    pc = bc_refit.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    assert abs(_rmse(y2, pm) - _rmse(y2, pc)) < 0.08
+
+
+def test_metal_era_split_sparse_wide_bins() -> None:
+    """Era split CPU fallback with sparse features (>256 bins) must handle unordered non-root leaves accurately."""
+    rng = np.random.default_rng(1004)
+    n, p = 1500, 6
+    X = np.zeros((n, p), dtype=np.float32)
+    # 85% sparse features with >300 unique nonzero values so max_bin=511 forces sparse wide CPU fallback.
+    for j in range(p):
+        mask = rng.random(n) < 0.15
+        X[mask, j] = rng.normal(size=int(mask.sum())).astype(np.float32)
+    era = np.repeat(np.arange(5, dtype=np.int32), n // 5)
+    y = (2.0 * X[:, 0] - 1.5 * X[:, 1] + rng.normal(scale=0.25, size=n)).astype(np.float32)
+
+    extra = {
+        "era_split_mode": "mean",
+        "max_bin": 511,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+    }
+    bm1 = _train(X, y, "metal", rounds=15, era=era, **extra)
+    bm2 = _train(X, y, "metal", rounds=15, era=era, **extra)
+    bc = _train(X, y, "cpu", rounds=15, era=era, **extra)
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.05
+
+
+def test_metal_sparse_oblique_zero_hessian_guard() -> None:
+    """Sparse oblique with lambda_l2=0 and min_sum_hessian_in_leaf=0 must guard zero-hessian splits cleanly."""
+    rng = np.random.default_rng(1005)
+    n, p = 600, 6
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (X[:, 0] + X[:, 1] + rng.normal(scale=0.2, size=n)).astype(np.float32)
+    w = np.ones(n, dtype=np.float32)
+    w[:100] = 0.0
+
+    extra = {
+        "split_axis": "sparse_oblique",
+        "oblique_method": "exact",
+        "lambda_l2": 0.0,
+        "min_sum_hessian_in_leaf": 0.0,
+        "min_data_in_leaf": 10,
+        "num_leaves": 15,
+        "learning_rate": 0.1,
+    }
+    bm = _train(X, y, "metal", rounds=10, weight=w, **extra)
+    pm = bm.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))

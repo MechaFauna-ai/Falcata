@@ -549,6 +549,7 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
   }
   ResetErrorFeedbackBuffer();
   AllocateHistBuffers(config_->num_leaves);
+  allocated_num_leaves_ = config_->num_leaves;
 
   if (prof_.enabled) {
     prof_.init_extract_us += ElapsedUs(t0);
@@ -802,6 +803,7 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   }
   ResetErrorFeedbackBuffer();
   AllocateHistBuffers(config_->num_leaves);
+  allocated_num_leaves_ = config_->num_leaves;
   if (cegb_ != nullptr) {
     cegb_->Init();
   }
@@ -817,15 +819,14 @@ void MetalTreeLearner::InitLinear(const Dataset* train_data, const int /*max_lea
 }
 
 void MetalTreeLearner::ResetConfig(const Config* config) {
-  if (config_->num_leaves != config->num_leaves) {
-    config_ = config;
+  config_ = config;
+  if (allocated_num_leaves_ != config_->num_leaves) {
     best_split_per_leaf_.resize(config_->num_leaves);
     leaf_begin_.assign(config_->num_leaves, 0);
     leaf_count_.assign(config_->num_leaves, 0);
     leaf_states_.resize(config_->num_leaves);
     AllocateHistBuffers(config_->num_leaves);
-  } else {
-    config_ = config;
+    allocated_num_leaves_ = config_->num_leaves;
   }
   if (ef_quant_mode_ != config_->quant_mode ||
       ef_qbins_ != std::max(2, config_->num_grad_quant_bins) ||
@@ -4882,7 +4883,17 @@ MetalTreeLearner::AsyncTreeJob MetalTreeLearner::StartDeviceTreeAsync(
   const bool is_complete =
       config_->max_depth > 0 && config_->max_depth <= 11 &&
       ((1 << config_->max_depth) <= config_->num_leaves + 1);
-  if (can_device_tree) {
+  // Mirror Train()'s GPU command-buffer watchdog budget for single-CB selective trees.
+  constexpr uint64_t kMaxSelectiveDeviceTreeWork = 250000000000ULL;
+  const uint64_t selective_per_split_work =
+      static_cast<uint64_t>(std::max<data_size_t>(0, leaf_count_[0])) *
+      static_cast<uint64_t>(job.active_gpu_feats.size());
+  const uint64_t selective_max_splits =
+      static_cast<uint64_t>(std::max(1, config_->num_leaves - 1));
+  const bool selective_within_cb_budget =
+      (selective_per_split_work == 0ULL) ||
+      (selective_max_splits <= kMaxSelectiveDeviceTreeWork / selective_per_split_work);
+  if (can_device_tree && (is_complete || selective_within_cb_budget)) {
     if (is_complete) {
       job.retained_cb = EncodeCompleteDeviceTreeCB(job.active_gpu_feats, job.cat_act_indices);
     } else {
@@ -6057,6 +6068,7 @@ void MetalTreeLearner::ComputePGBMLeafVariance(Tree* tree) const {
 Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
                                           const score_t* gradients,
                                           const score_t* hessians) const {
+  honest_est_active_ = false;
   EnsureRootIndicesMaterialized();
   auto tree = std::unique_ptr<Tree>(new Tree(*old_tree));
   const int num_leaves = tree->num_leaves();
@@ -6092,6 +6104,7 @@ Tree* MetalTreeLearner::FitByExistingTree(const Tree* old_tree,
                                           const std::vector<int>& leaf_pred,
                                           const score_t* gradients,
                                           const score_t* hessians) const {
+  honest_est_active_ = false;
   root_implicit_iota_ = false;
   indices_sorted_per_leaf_ = true;
   const int num_leaves = old_tree->num_leaves();

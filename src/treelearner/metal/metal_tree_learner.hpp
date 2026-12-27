@@ -158,6 +158,7 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   bool is_constant_hessian_ = false;
   bool use_i32_hist_ = true;
+  int allocated_num_leaves_ = 0;
   uint32_t gpu_num_features_ = 0;
   uint32_t f_pad_ = 0;
   uint32_t fg_count_ = 0;

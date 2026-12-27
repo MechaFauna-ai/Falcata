@@ -631,6 +631,47 @@ class BaggingSampleStrategy : public SampleStrategy {
     return (bag_query_indices_.empty() || bag_data_indices_.empty()) ? nullptr : bag_query_indices_.data();
   }
 
+  bool SnapshotBaggingState(BaggingStateSnapshot* out) const override {
+    if (out == nullptr || is_use_subset_ || row_mult_active_ ||
+        (config_ != nullptr && config_->bagging_by_query)) {
+      return false;
+    }
+    out->bagging_rands = bagging_rands_;
+    out->bagging_rands_seed = bagging_rands_seed_;
+    out->bag_data_indices = bag_data_indices_;
+    out->bag_data_cnt = bag_data_cnt_;
+    out->need_re_bagging = need_re_bagging_;
+    out->need_release_bag = need_release_bag_;
+    return true;
+  }
+
+  bool SnapshotBaggingMeta(std::vector<Random>* out_rands,
+                           int* out_seed,
+                           data_size_t* out_bag_cnt,
+                           bool* out_need_re_bagging,
+                           bool* out_need_release_bag) const override {
+    if (is_use_subset_ || row_mult_active_ ||
+        (config_ != nullptr && config_->bagging_by_query)) {
+      return false;
+    }
+    if (out_rands != nullptr) *out_rands = bagging_rands_;
+    if (out_seed != nullptr) *out_seed = bagging_rands_seed_;
+    if (out_bag_cnt != nullptr) *out_bag_cnt = bag_data_cnt_;
+    if (out_need_re_bagging != nullptr) *out_need_re_bagging = need_re_bagging_;
+    if (out_need_release_bag != nullptr) *out_need_release_bag = need_release_bag_;
+    return true;
+  }
+
+  void RestoreBaggingState(const BaggingStateSnapshot& snap, TreeLearner* tree_learner) override {
+    bagging_rands_ = snap.bagging_rands;
+    bagging_rands_seed_ = snap.bagging_rands_seed;
+    bag_data_indices_ = snap.bag_data_indices;
+    bag_data_cnt_ = snap.bag_data_cnt;
+    need_re_bagging_ = snap.need_re_bagging;
+    need_release_bag_ = snap.need_release_bag;
+    SyncLearnerBag(tree_learner);
+  }
+
  private:
   #ifdef USE_CUDA
   // Exact host mirror of BagKeep (Philox4x32-10) in src/boosting/cuda/cuda_bagging.cu so CUDA

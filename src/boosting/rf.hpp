@@ -119,6 +119,11 @@ class RF : public GBDT {
     CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)
     ResetForest(true);
+    #ifdef USE_METAL
+    // Release Metal worker slots before GBDT::ResetConfig frees the old config_ so no slot
+    // retains a dangling Config* (slot 0 is tree_learner_, which keeps error-feedback residuals).
+    metal_forest_trainer_.reset();
+    #endif  // USE_METAL
     GBDT::ResetConfig(config);
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr) {
@@ -129,15 +134,6 @@ class RF : public GBDT {
       }
     }
     #endif  // USE_CUDA
-    #ifdef USE_METAL
-    if (metal_forest_trainer_ != nullptr) {
-      if (MetalForestGrowthUsable()) {
-        metal_forest_trainer_->ResetConfig(config_.get());
-      } else {
-        metal_forest_trainer_.reset();
-      }
-    }
-    #endif  // USE_METAL
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
     breiman_stats_cached_ = false;
@@ -625,11 +621,33 @@ class RF : public GBDT {
     forest_auto_size_ms_ = 0.0;
     #endif  // USE_CUDA
     #ifdef USE_METAL
-    if (!metal_forest_rounds_.empty() && metal_forest_rounds_.front().first_job >= 0 &&
-        metal_forest_trainer_ != nullptr) {
-      metal_forest_trainer_->RewindTo(metal_forest_rounds_.front().first_job);
+    if (!metal_forest_rounds_.empty()) {
+      const MetalForestRound& first = metal_forest_rounds_.front();
+      if (first.first_job >= 0 && metal_forest_trainer_ != nullptr) {
+        metal_forest_trainer_->RewindTo(first.first_job);
+      }
+      if (first.has_bag_snapshot && data_sample_strategy_ != nullptr) {
+        SampleStrategy::BaggingStateSnapshot snap;
+        snap.bagging_rands = first.pre_bag_rands;
+        snap.bagging_rands_seed = first.pre_bag_rands_seed;
+        snap.bag_data_cnt = first.pre_bag_cnt;
+        snap.need_re_bagging = first.pre_need_re_bagging;
+        snap.need_release_bag = first.pre_need_release_bag;
+        if (first.prev_bag_idx < 0) {
+          snap.bag_data_indices = metal_forest_initial_snap_.bag_data_indices;
+        } else {
+          const auto& prev_bag = metal_forest_bags_[static_cast<size_t>(first.prev_bag_idx)];
+          snap.bag_data_indices.assign(prev_bag.begin(), prev_bag.end());
+        }
+        data_sample_strategy_->RestoreBaggingState(snap, tree_learner_.get());
+      } else if (data_sample_strategy_ != nullptr) {
+        data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+      }
+    } else if (data_sample_strategy_ != nullptr && !metal_forest_bags_.empty()) {
+      data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
     }
     metal_forest_rounds_.clear();
+    metal_forest_bags_.clear();
     if (!keep_trainer) {
       metal_forest_trainer_.reset();
     }
@@ -656,6 +674,9 @@ class RF : public GBDT {
       metal_forest_trainer_.reset();
     }
     if (metal_forest_rounds_.empty()) {
+      if (data_sample_strategy_ != nullptr && !metal_forest_bags_.empty()) {
+        data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+      }
       metal_forest_bags_.clear();
     }
     #endif  // USE_METAL
@@ -1062,6 +1083,9 @@ class RF : public GBDT {
     InvalidateFlatForest();
     iter_birth_views_.push_back(train_data_);
     ++iter_;
+    if (metal_forest_rounds_.empty() && data_sample_strategy_ != nullptr) {
+      data_sample_strategy_->SyncLearnerBag(tree_learner_.get());
+    }
     if (iter_ == config_->num_iterations && metal_forest_rounds_.empty()) {
       ReleaseForestSlots();
     }
@@ -1076,7 +1100,7 @@ class RF : public GBDT {
       }
     }
     const int per_round = static_cast<int>(trained.size());
-    if (per_round == 0) {
+    if (per_round == 0 || per_round > MetalForestTrainer::kMaxConcurrentSlots) {
       return false;
     }
     if (metal_forest_trainer_ == nullptr) {
@@ -1120,17 +1144,26 @@ class RF : public GBDT {
     if (metal_forest_bags_.size() < static_cast<size_t>(rounds)) {
       metal_forest_bags_.resize(static_cast<size_t>(rounds));
     }
+    const bool has_initial_snap =
+        data_sample_strategy_->SnapshotBaggingState(&metal_forest_initial_snap_);
     std::vector<MetalForestTrainer::Job> jobs;
     jobs.reserve(static_cast<size_t>(rounds * per_round));
     for (int r = 0; r < rounds; ++r) {
       MetalForestRound round;
+      round.has_bag_snapshot =
+          has_initial_snap &&
+          data_sample_strategy_->SnapshotBaggingMeta(
+              &round.pre_bag_rands, &round.pre_bag_rands_seed, &round.pre_bag_cnt,
+              &round.pre_need_re_bagging, &round.pre_need_release_bag);
+      round.prev_bag_idx = r - 1;
       data_sample_strategy_->Bagging(iter_ + r, tree_learner_.get(), gradients_.data(), hessians_.data());
       round.bag_cnt = data_sample_strategy_->bag_data_cnt();
-      if (round.bag_cnt < num_data_) {
-        const auto& src_bag = data_sample_strategy_->bag_data_indices();
+      const auto& src_bag = data_sample_strategy_->bag_data_indices();
+      if (!src_bag.empty()) {
         metal_forest_bags_[static_cast<size_t>(r)].assign(src_bag.begin(), src_bag.begin() + num_data_);
-        round.bag = metal_forest_bags_[static_cast<size_t>(r)].data();
+        round.bag = (round.bag_cnt < num_data_) ? metal_forest_bags_[static_cast<size_t>(r)].data() : nullptr;
       } else {
+        metal_forest_bags_[static_cast<size_t>(r)].clear();
         round.bag = nullptr;
       }
       round.trees.resize(static_cast<size_t>(num_tree_per_iteration_));
@@ -1175,10 +1208,18 @@ class RF : public GBDT {
     const data_size_t* bag = nullptr;
     data_size_t bag_cnt = 0;
     int first_job = -1;
+    bool has_bag_snapshot = false;
+    int prev_bag_idx = -1;
+    std::vector<Random> pre_bag_rands;
+    int pre_bag_rands_seed = 0;
+    data_size_t pre_bag_cnt = 0;
+    bool pre_need_re_bagging = false;
+    bool pre_need_release_bag = false;
   };
   std::unique_ptr<MetalForestTrainer> metal_forest_trainer_;
   std::deque<MetalForestRound> metal_forest_rounds_;
   std::vector<std::vector<data_size_t>> metal_forest_bags_;
+  SampleStrategy::BaggingStateSnapshot metal_forest_initial_snap_;
   #endif  // USE_METAL
 
   std::vector<score_t> tmp_grad_;

@@ -69,12 +69,24 @@ inline float OrderedUintToFloat(uint32_t o) {
   return f;
 }
 
+inline void CheckMetalCmdBuf(id<MTLCommandBuffer> cb, const char* where) {
+  if ([cb status] == MTLCommandBufferStatusError) {
+    NSError* err = [cb error];
+    const char* desc = err ? [[err localizedDescription] UTF8String] : "unknown Metal error";
+    Log::Fatal("Metal command buffer failed in %s: %s", where, desc ? desc : "unknown");
+  }
+}
+
 inline double ObLeafOutput(double sum_g, double sum_h, data_size_t cnt, double parent_out,
                            bool use_smoothing, const Config* config) {
+  if (cnt <= 0) return parent_out;
   const double l1 = config->lambda_l1;
   const double l2 = config->lambda_l2;
   const double max_delta = config->max_delta_step;
   const double ps = use_smoothing ? config->path_smooth : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) {
+    return (ps > kEpsilon) ? SplitGainMath::ApplyPathSmoothing(0.0, ps, cnt, parent_out) : 0.0;
+  }
   if (ps > kEpsilon) {
     if (max_delta > 0.0) {
       return SplitGainMath::CalculateLeafOutput<true, true, true>(
@@ -93,10 +105,12 @@ inline double ObLeafOutput(double sum_g, double sum_h, data_size_t cnt, double p
 
 inline double ObLeafGain(double sum_g, double sum_h, data_size_t cnt, double parent_out,
                          bool use_smoothing, const Config* config) {
+  if (cnt <= 0) return 0.0;
   const double l1 = config->lambda_l1;
   const double l2 = config->lambda_l2;
   const double max_delta = config->max_delta_step;
   const double ps = use_smoothing ? config->path_smooth : 0.0;
+  if (!(sum_h + l2 > kEpsilon)) return 0.0;
   if (ps > kEpsilon) {
     if (max_delta > 0.0) {
       return SplitGainMath::LeafGain<true, true, true>(
@@ -1546,9 +1560,13 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
 
   const data_size_t num_data = train_data->num_data();
   const int num_features = train_data->num_features();
-  if (impl_->era_cached_ds != train_data || impl_->era_cached_num_buckets != num_buckets) {
+  {
+    // Refresh era bucket mapping every tree (reusing the cached MTLBuffer allocation)
+    // so mid-training era metadata updates match CPU SerialTreeLearner::TrainEraSplit.
     const data_size_t* raw_eras = meta.eras();
     impl_->era_bucket_host.resize(static_cast<size_t>(num_data));
+    const int nthreads_era = std::max(1, OMP_NUM_THREADS());
+    #pragma omp parallel for num_threads(nthreads_era) schedule(static, 4096) if (num_data >= 8192)
     for (data_size_t r = 0; r < num_data; ++r) {
       impl_->era_bucket_host[static_cast<size_t>(r)] =
           static_cast<uint8_t>(EraToBucket(raw_eras[r], num_eras, num_buckets));
@@ -1795,6 +1813,7 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
       [enc endEncoding];
       [cb commit];
       [cb waitUntilCompleted];
+      CheckMetalCmdBuf(cb, "TrainEraSplitMetal");
     }
   };
 
@@ -2091,6 +2110,19 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
       const data_size_t begin = (*leaf_begin)[static_cast<size_t>(leaf_idx)];
       const data_size_t cnt = (*leaf_count)[static_cast<size_t>(leaf_idx)];
       const bool iota = (*root_implicit_iota && leaf_idx == 0);
+      // SparseBinIterator::Get() requires ascending row indices; PartitionLeafIndices can leave
+      // non-root leaves unordered when swapping in place, so sort once per leaf when needed.
+      std::vector<data_size_t> sorted_rows;
+      const data_size_t* ordered_rows = nullptr;
+      if (!iota) {
+        if (*indices_sorted_per_leaf) {
+          ordered_rows = indices_a_ptr + begin;
+        } else {
+          sorted_rows.assign(indices_a_ptr + begin, indices_a_ptr + begin + cnt);
+          std::sort(sorted_rows.begin(), sorted_rows.end());
+          ordered_rows = sorted_rows.data();
+        }
+      }
       std::vector<EraSplitCandidate> cands(cpu_feats.size());
       #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (cpu_feats.size() >= 2 && nthreads > 1)
       for (size_t ci = 0; ci < cpu_feats.size(); ++ci) {
@@ -2106,7 +2138,7 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
         std::unique_ptr<BinIterator> iter(train_data->FeatureIterator(f));
         iter->Reset(0);
         for (data_size_t i = 0; i < cnt; ++i) {
-          const data_size_t row = iota ? (begin + i) : indices_a_ptr[begin + i];
+          const data_size_t row = iota ? (begin + i) : ordered_rows[i];
           const uint32_t bin = iter->Get(row);
           const int era = static_cast<int>(impl_->era_bucket_host[static_cast<size_t>(row)]);
           const size_t cell = static_cast<size_t>(bin) * static_cast<size_t>(num_buckets) + static_cast<size_t>(era);
@@ -2865,6 +2897,7 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        CheckMetalCmdBuf(cb, "TrainSparseObliqueMetal");
       }
 
       const uint32_t* nf_ptr = reinterpret_cast<const uint32_t*>(impl_->ob_nonfin_buf.contents);
