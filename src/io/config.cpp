@@ -1722,10 +1722,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Fatal("post_prune_gamma > 0 only supports the \"basic\" monotone_constraints_method. Got \"%s\".",
                monotone_constraints_method.c_str());
   }
-  if (device_type == std::string("cuda") && !forcedsplits_filename.empty() && !monotone_constraints.empty() &&
-      monotone_constraints_method == std::string("intermediate")) {
-    Log::Fatal("forcedsplits_filename with monotone_constraints_method=intermediate is not supported on CUDA.");
-  }
   if (missing_value_policy != std::string("default_direction") &&
       missing_value_policy != std::string("local_imputation") &&
       missing_value_policy != std::string("random_local_imputation")) {
@@ -1756,14 +1752,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   }
   if (max_depth > 0 && monotone_penalty >= max_depth) {
     Log::Warning("Monotone penalty greater than tree depth. Monotone features won't be used.");
-  }
-  if (device_type == std::string("cuda") && !monotone_constraints.empty()) {
-    if (monotone_constraints_method != std::string("basic") &&
-        monotone_constraints_method != std::string("intermediate")) {
-      Log::Fatal("CUDA only supports the \"basic\" and \"intermediate\" monotone_constraints_method. "
-                 "Got \"%s\". Use device_type=cpu for the advanced method.",
-                 monotone_constraints_method.c_str());
-    }
   }
   if (min_data_in_leaf <= 0 && min_sum_hessian_in_leaf <= kEpsilon) {
     Log::Warning(

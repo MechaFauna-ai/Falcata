@@ -1316,7 +1316,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   double ComputeMonotonePenaltyFactor(const CUDATree* tree, const int leaf_index) const;
 
+  void PrepareAdvancedMonotoneBounds(const int slot, const int leaf_index);
+
   void RecomputeBestSplitForMonotoneLeaf(CUDATree* tree, const int leaf_index);
+
+  bool UseShadowMonotoneTree() const {
+    return use_monotone_intermediate_ || use_monotone_advanced_;
+  }
 
   // ---- vector-leaf (multi-target) training ----
   // Full model target count T (= num_class when tree_mode=vector_leaf and num_class > 1),
@@ -1794,6 +1800,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int8_t> monotone_constraints_;
   bool use_monotone_constraints_;
   bool use_monotone_intermediate_ = false;
+  bool use_monotone_advanced_ = false;
   std::unique_ptr<LeafConstraintsBase> cuda_leaf_constraints_;
   std::unique_ptr<Tree> monotone_shadow_tree_;
   std::vector<SplitInfo> monotone_best_splits_;

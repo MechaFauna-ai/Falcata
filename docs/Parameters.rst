@@ -1135,7 +1135,7 @@ Dataset Parameters
 
    -  maximum total bins (including bin 0 for rare/missing values) for native categorical histograms (``0`` disables the cap)
 
-   -  caps native categorical features to the top ``max_cat_bins - 1`` most frequent categories plus bin 0 (subject to ``min_data_in_bin`` and the 99%% coverage rule), preserving Fisher categorical splits; sparse category IDs > 131072 fall back to numerical bins to bound split-bitset memory; values <= 255 keep 8-bit CUDA row storage and shared-memory histograms (values > 256 can exceed CUDA's 256-bin quantized categorical limit); bin 0 routes right, so pair with ``CatCTRPool`` when rare tails carry signal
+   -  caps native categorical features to the top ``max_cat_bins - 1`` most frequent categories plus bin 0 (subject to ``min_data_in_bin`` and the 99%% coverage rule), preserving Fisher categorical splits; sparse category IDs > 131072 fall back to numerical bins to bound split-bitset memory; values <= 255 keep 8-bit CUDA row storage and shared-memory histograms (values > 256 switch CUDA categorical split finding to the global-memory path); bin 0 routes right, so pair with ``CatCTRPool`` when rare tails carry signal
 
 -  ``max_bin_by_feature`` :raw-html:`<a id="max_bin_by_feature" title="Permalink to this parameter" href="#max_bin_by_feature">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-int
 

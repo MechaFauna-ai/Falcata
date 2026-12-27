@@ -371,16 +371,6 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   bynode_level_masks_ = bynode_keyed_ && vec_num_targets_ <= 1;
   cuda_best_split_finder_->EnableLevelNodeMasks(bynode_level_masks_);
   bynode_tree_count_ = 0;
-  if (config_->use_quantized_grad && cuda_best_split_finder_->use_global_memory()) {
-    // The discretized best-split finder has no global-memory categorical sort
-    // (upstream left the branch as a TODO that launches NOTHING, silently
-    // training on stale split info). Numerical features > 256 bins use the
-    // multi-chunk SMEM finder; only > 256 stored categorical bins require global mem.
-    Log::Fatal("use_quantized_grad is not supported on CUDA when a categorical feature has more than %d "
-               "histogram bins (observed_categorical_bins=%d). Group rare categories, or disable quantized gradients.",
-               NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER,
-               cuda_best_split_finder_->max_num_categorical_bin_hist());
-  }
   // Wire the histogram subtraction completion events into the best split finder so
   // per-leaf FindBestSplits kernels are ordered after histogram subtraction
   // via cudaStreamWaitEvent instead of per-split device syncs.
@@ -419,6 +409,8 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   use_monotone_constraints_ = !config_->monotone_constraints.empty();
   use_monotone_intermediate_ = use_monotone_constraints_ &&
     (config_->monotone_constraints_method == std::string("intermediate"));
+  use_monotone_advanced_ = use_monotone_constraints_ &&
+    (config_->monotone_constraints_method == std::string("advanced"));
   if (use_monotone_constraints_) {
     leaf_constraint_min_.resize(config_->num_leaves, -std::numeric_limits<double>::max());
     leaf_constraint_max_.resize(config_->num_leaves, std::numeric_limits<double>::max());
@@ -429,7 +421,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
       monotone_constraints_[inner_feature_index] =
         config_->monotone_constraints[real_feature_index];
     }
-    if (use_monotone_intermediate_) {
+    if (UseShadowMonotoneTree()) {
       cuda_leaf_constraints_.reset(
         LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
       monotone_leaf_splits_cache_.Resize(static_cast<size_t>(config_->num_leaves));
@@ -1093,7 +1085,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
               -std::numeric_limits<double>::max());
     std::fill(leaf_constraint_max_.begin(), leaf_constraint_max_.end(),
               std::numeric_limits<double>::max());
-    if (use_monotone_intermediate_) {
+    if (UseShadowMonotoneTree()) {
       monotone_shadow_tree_.reset(new Tree(config_->num_leaves, false, false));
       cuda_leaf_constraints_->Reset();
       cuda_leaf_constraints_->ShareTreePointer(monotone_shadow_tree_.get());
@@ -1101,6 +1093,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
         si.Reset();
       }
     }
+  }
+  if (!use_monotone_advanced_) {
+    cuda_best_split_finder_->ClearAdvancedMonotoneBounds();
   }
 
   if (nccl_communicator_ != nullptr) {
@@ -2185,7 +2180,7 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearch(const CUDATree* tree,
     larger_num_bits_bin);
 
   SelectFeatureByNode(tree, smaller_leaf_index, larger_leaf_index);
-  if (use_monotone_intermediate_) {
+  if (UseShadowMonotoneTree()) {
     if (smaller_leaf_index >= 0) {
       CopyFromCUDADeviceToCUDADevice<CUDALeafSplitsStruct>(
         monotone_leaf_splits_cache_.RawData() + smaller_leaf_index,
@@ -2195,6 +2190,14 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearch(const CUDATree* tree,
       CopyFromCUDADeviceToCUDADevice<CUDALeafSplitsStruct>(
         monotone_leaf_splits_cache_.RawData() + larger_leaf_index,
         larger_struct, 1, __FILE__, __LINE__);
+    }
+  }
+  if (use_monotone_advanced_) {
+    if (smaller_leaf_index >= 0) {
+      PrepareAdvancedMonotoneBounds(0, smaller_leaf_index);
+    }
+    if (larger_leaf_index >= 0) {
+      PrepareAdvancedMonotoneBounds(1, larger_leaf_index);
     }
   }
   // monotone constraints for this pair (identity bounds when unused)
@@ -8666,7 +8669,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     }
     global_timer.Stop("CUDASingleGPUTreeLearner::FindBestFromAllSplits");
 
-    if (use_monotone_intermediate_) {
+    if (UseShadowMonotoneTree()) {
       if (smaller_leaf_index_ >= 0) {
         monotone_best_splits_[smaller_leaf_index_].gain =
           (leaf_best_split_feature_[smaller_leaf_index_] >= 0) ? 1.0 : kMinScore;
@@ -8716,7 +8719,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     }
 
     CUDASplitInfo host_monotone_split;
-    if (use_monotone_intermediate_) {
+    if (UseShadowMonotoneTree()) {
       CopyFromCUDADeviceToHost<CUDASplitInfo>(&host_monotone_split, best_split_info, 1, __FILE__, __LINE__);
       host_monotone_split.ScrubDevicePointers();
       const int split_inner_feature = leaf_best_split_feature_[best_leaf_index_];
@@ -8752,7 +8755,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
 
     const int right_leaf_index = ApplySplit(tree.get(), best_split_info, best_leaf_index_);
 
-    if (use_monotone_intermediate_) {
+    if (UseShadowMonotoneTree()) {
       const int split_inner_feature = leaf_best_split_feature_[best_leaf_index_];
       const bool is_numerical_split =
         train_data_->FeatureBinMapper(split_inner_feature)->bin_type() == BinType::NumericalBin;
@@ -8767,9 +8770,11 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         host_monotone_split.right_value, host_monotone_split.left_value,
         split_inner_feature, si, monotone_best_splits_);
       auto sync_leaf_bounds = [&](int leaf_idx) {
-        const auto* entry = static_cast<const BasicConstraintEntry*>(cuda_leaf_constraints_->Get(leaf_idx));
-        leaf_constraint_min_[leaf_idx] = entry->min;
-        leaf_constraint_max_[leaf_idx] = entry->max;
+        if (use_monotone_intermediate_) {
+          const auto* entry = static_cast<const BasicConstraintEntry*>(cuda_leaf_constraints_->Get(leaf_idx));
+          leaf_constraint_min_[leaf_idx] = entry->min;
+          leaf_constraint_max_[leaf_idx] = entry->max;
+        }
       };
       sync_leaf_bounds(best_leaf_index_);
       sync_leaf_bounds(right_leaf_index);
@@ -9244,6 +9249,30 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
   };
   std::unordered_map<int, ForcedSplitEntry> force_split_map;
   while (!q.empty() && tree->num_leaves() < config_->num_leaves) {
+    // Mirror SerialTreeLearner::BeforeFindBestSplit and CUDAHistogramConstructor::ConstructHistogramForLeaf:
+    // if the active sibling pair is at max_depth or neither child meets min_data/min_hessian to build
+    // histograms, stop forcing so we never read stale histograms or exceed max_depth.
+    if (GrowthMaxDepth() > 0 && GrowthLeafDepth(tree, smaller_leaf_index_) >= GrowthMaxDepth()) {
+      break;
+    }
+    const data_size_t smaller_n = (nccl_communicator_ != nullptr)
+                                      ? global_num_data_in_leaf_[smaller_leaf_index_]
+                                      : leaf_num_data_[smaller_leaf_index_];
+    const double smaller_h = leaf_sum_hessians_[smaller_leaf_index_];
+    const data_size_t larger_n = (larger_leaf_index_ >= 0)
+                                     ? ((nccl_communicator_ != nullptr)
+                                            ? global_num_data_in_leaf_[larger_leaf_index_]
+                                            : leaf_num_data_[larger_leaf_index_])
+                                     : 0;
+    const double larger_h = (larger_leaf_index_ >= 0) ? leaf_sum_hessians_[larger_leaf_index_] : 0.0;
+    const bool smaller_hist_ok =
+        (smaller_n > config_->min_data_in_leaf && smaller_h > config_->min_sum_hessian_in_leaf);
+    const bool larger_hist_ok =
+        (larger_leaf_index_ >= 0 && larger_n > config_->min_data_in_leaf &&
+         larger_h > config_->min_sum_hessian_in_leaf);
+    if (!smaller_hist_ok && !larger_hist_ok) {
+      break;
+    }
     EnqueuePairBestSplitSearch(
       tree,
       cuda_smaller_leaf_splits_->GetCUDAStruct(),
@@ -9268,6 +9297,16 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
     if (pair_search_cached != nullptr) {
       *pair_search_cached = true;
     }
+    if (UseShadowMonotoneTree()) {
+      if (smaller_leaf_index_ >= 0) {
+        monotone_best_splits_[smaller_leaf_index_].gain =
+          (leaf_best_split_feature_[smaller_leaf_index_] >= 0) ? 1.0 : kMinScore;
+      }
+      if (larger_leaf_index_ >= 0) {
+        monotone_best_splits_[larger_leaf_index_].gain =
+          (leaf_best_split_feature_[larger_leaf_index_] >= 0) ? 1.0 : kMinScore;
+      }
+    }
 
     // compute forced split info for every pending JSON node whose target leaf is active
     auto compute_for = [&](const Json& node_json, const int leaf_index) {
@@ -9283,12 +9322,12 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
         Log::Warning("Forced split feature %d not in training data; skipping.", real_feature_index);
         return;
       }
-      if (train_data_->FeatureBinMapper(inner_feature_index)->bin_type() == BinType::CategoricalBin) {
-        Log::Warning("Forced splits on categorical features are not supported on CUDA; skipping feature %d.",
-                     real_feature_index);
+      if (GrowthMaxDepth() > 0 && GrowthLeafDepth(tree, leaf_index) >= GrowthMaxDepth()) {
         return;
       }
       const uint32_t threshold_bin = train_data_->BinThreshold(inner_feature_index, threshold_double);
+      const bool is_numerical_split =
+          train_data_->FeatureBinMapper(inner_feature_index)->bin_type() == BinType::NumericalBin;
       const bool is_smaller = (leaf_index == smaller_leaf_index_);
       const CUDALeafSplitsStruct* leaf_struct = is_smaller ?
         cuda_smaller_leaf_splits_->GetCUDAStruct() : cuda_larger_leaf_splits_->GetCUDAStruct();
@@ -9302,6 +9341,38 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
                                           ? cuda_gradient_discretizer_->GetHistBitsInLeaf<true>(leaf_index)
                                           : cuda_gradient_discretizer_->GetHistBitsInLeaf<false>(leaf_index))
                                    : 0;
+      double left_cmin = -std::numeric_limits<double>::max();
+      double left_cmax = std::numeric_limits<double>::max();
+      double right_cmin = -std::numeric_limits<double>::max();
+      double right_cmax = std::numeric_limits<double>::max();
+      int8_t mc = 0;
+      if (use_monotone_constraints_) {
+        mc = is_numerical_split ? monotone_constraints_[inner_feature_index] : 0;
+        if (use_monotone_advanced_) {
+          if (is_numerical_split) {
+            cuda_leaf_constraints_->RecomputeConstraintsIfNeeded(
+                cuda_leaf_constraints_.get(), inner_feature_index, ~leaf_index,
+                static_cast<uint32_t>(train_data_->FeatureNumBin(inner_feature_index)));
+          }
+          FeatureConstraint* fc = cuda_leaf_constraints_->GetFeatureConstraint(leaf_index, inner_feature_index);
+          fc->InitCumulativeConstraints(true);
+          const int feat_num_bin = train_data_->FeatureNumBin(inner_feature_index);
+          if (is_numerical_split && fc->ConstraintDifferentDependingOnThreshold() && feat_num_bin >= 2) {
+            const uint32_t clamped_thr =
+                std::min<uint32_t>(threshold_bin, static_cast<uint32_t>(feat_num_bin - 2));
+            fc->Update(static_cast<int>(clamped_thr) + 1);
+          }
+          const BasicConstraint l = fc->LeftToBasicConstraint();
+          const BasicConstraint r = fc->RightToBasicConstraint();
+          left_cmin = l.min;
+          left_cmax = l.max;
+          right_cmin = r.min;
+          right_cmax = r.max;
+        } else {
+          left_cmin = right_cmin = leaf_constraint_min_[leaf_index];
+          left_cmax = right_cmax = leaf_constraint_max_[leaf_index];
+        }
+      }
       ForcedSplitEntry entry;
       entry.inner_feature_index = inner_feature_index;
       entry.threshold_bin = threshold_bin;
@@ -9313,7 +9384,8 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
         if (is_owner) {
           entry.device_info = cuda_best_split_finder_->ComputeForcedSplit(
               leaf_struct, inner_feature_index, threshold_bin, leaf_n,
-              leaf_index, &entry.host_info, grad_scale, hess_scale, bits_bin);
+              leaf_index, &entry.host_info, grad_scale, hess_scale, bits_bin,
+              left_cmin, left_cmax, right_cmin, right_cmax, mc);
         }
         fp_merge_state_->BroadcastForcedSplit(fp_rank_, leaf_index, is_owner, &entry.host_info);
         if (!entry.host_info.is_valid) {
@@ -9326,7 +9398,8 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
       } else {
         entry.device_info = cuda_best_split_finder_->ComputeForcedSplit(
             leaf_struct, inner_feature_index, threshold_bin, leaf_n,
-            leaf_index, &entry.host_info, grad_scale, hess_scale, bits_bin);
+            leaf_index, &entry.host_info, grad_scale, hess_scale, bits_bin,
+            left_cmin, left_cmax, right_cmin, right_cmax, mc);
         if (entry.device_info == nullptr || !entry.host_info.is_valid) {
           Log::Warning("'Forced Split' will be ignored since the gain getting worse.");
           return;
@@ -9351,17 +9424,84 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
     std::pair<Json, int> pair = q.front();
     q.pop();
     const int current_leaf = pair.second;
+    if (GrowthMaxDepth() > 0 && GrowthLeafDepth(tree, current_leaf) >= GrowthMaxDepth()) {
+      break;
+    }
     auto it = force_split_map.find(current_leaf);
     if (it == force_split_map.end()) {
       // forced split for this leaf was invalid / unsupported: stop forcing (mirrors CPU abort)
       break;
     }
     const ForcedSplitEntry& entry = it->second;
+    const bool is_numerical_split =
+      train_data_->FeatureBinMapper(entry.inner_feature_index)->bin_type() == BinType::NumericalBin;
+    const int8_t forced_mc =
+        (is_numerical_split && use_monotone_constraints_) ? monotone_constraints_[entry.inner_feature_index] : 0;
     leaf_best_split_feature_[current_leaf] = entry.inner_feature_index;
     leaf_best_split_threshold_[current_leaf] = entry.threshold_bin;
-    leaf_best_split_default_left_[current_leaf] = 1;
-    num_cat_threshold_ = 0;
+    leaf_best_split_default_left_[current_leaf] = is_numerical_split ? 1 : 0;
+    num_cat_threshold_ = is_numerical_split ? 0 : entry.host_info.num_cat_threshold;
+    if (num_cat_threshold_ > 0) {
+      ConstructBitsetForCategoricalSplit(entry.device_info);
+    }
+    if (UseShadowMonotoneTree()) {
+      const int real_feature = train_data_->RealFeatureIndex(entry.inner_feature_index);
+      const int new_leaf_id = tree->num_leaves();
+      cuda_leaf_constraints_->BeforeSplit(current_leaf, new_leaf_id, forced_mc);
+      if (is_numerical_split) {
+        monotone_shadow_tree_->Split(
+          current_leaf, entry.inner_feature_index, real_feature,
+          entry.threshold_bin,
+          train_data_->RealThreshold(entry.inner_feature_index, entry.threshold_bin),
+          entry.host_info.left_value, entry.host_info.right_value,
+          entry.host_info.left_count, entry.host_info.right_count,
+          entry.host_info.left_sum_hessians, entry.host_info.right_sum_hessians,
+          static_cast<float>(entry.host_info.gain),
+          train_data_->FeatureBinMapper(entry.inner_feature_index)->missing_type(),
+          true);
+      } else {
+        uint32_t dummy_bitset = 0;
+        monotone_shadow_tree_->SplitCategorical(
+          current_leaf, entry.inner_feature_index, real_feature,
+          &dummy_bitset, 1, &dummy_bitset, 1,
+          entry.host_info.left_value, entry.host_info.right_value,
+          entry.host_info.left_count, entry.host_info.right_count,
+          entry.host_info.left_sum_hessians, entry.host_info.right_sum_hessians,
+          static_cast<float>(entry.host_info.gain),
+          train_data_->FeatureBinMapper(entry.inner_feature_index)->missing_type());
+      }
+    }
     const int right_leaf_index = ApplySplit(tree, entry.device_info, current_leaf);
+    if (UseShadowMonotoneTree()) {
+      SplitInfo si;
+      si.feature = train_data_->RealFeatureIndex(entry.inner_feature_index);
+      si.threshold = entry.threshold_bin;
+      si.left_output = entry.host_info.left_value;
+      si.right_output = entry.host_info.right_value;
+      si.monotone_type = forced_mc;
+      const auto leaves_need_update = cuda_leaf_constraints_->Update(
+        is_numerical_split, current_leaf, right_leaf_index, forced_mc,
+        entry.host_info.right_value, entry.host_info.left_value,
+        entry.inner_feature_index, si, monotone_best_splits_);
+      auto sync_leaf_bounds = [&](int leaf_idx) {
+        if (use_monotone_intermediate_) {
+          const auto* c_entry = static_cast<const BasicConstraintEntry*>(cuda_leaf_constraints_->Get(leaf_idx));
+          leaf_constraint_min_[leaf_idx] = c_entry->min;
+          leaf_constraint_max_[leaf_idx] = c_entry->max;
+        }
+      };
+      sync_leaf_bounds(current_leaf);
+      sync_leaf_bounds(right_leaf_index);
+      monotone_best_splits_[current_leaf].gain = kMinScore;
+      monotone_best_splits_[right_leaf_index].gain = kMinScore;
+      for (const int u_leaf : leaves_need_update) {
+        sync_leaf_bounds(u_leaf);
+        RecomputeBestSplitForMonotoneLeaf(tree, u_leaf);
+      }
+    } else if (use_monotone_constraints_) {
+      UpdateLeafConstraints(current_leaf, right_leaf_index, entry.inner_feature_index,
+                            entry.host_info.left_value, entry.host_info.right_value, is_numerical_split);
+    }
     force_split_map.erase(current_leaf);
     // both children's cached entries (host + device) describe the pre-split leaf:
     // invalidate the device entries; the host arrays will be overwritten when the
@@ -9435,6 +9575,54 @@ double CUDASingleGPUTreeLearner::ComputeMonotonePenaltyFactor(
   return 1.0 - std::pow(2.0, penalization - 1.0 - depth) + kEpsilon;
 }
 
+void CUDASingleGPUTreeLearner::PrepareAdvancedMonotoneBounds(const int slot, const int leaf_index) {
+  if (!use_monotone_advanced_ || leaf_index < 0) {
+    return;
+  }
+  if (!cuda_leaf_constraints_->IsInMonotoneSubtree(leaf_index)) {
+    cuda_best_split_finder_->ClearAdvancedMonotoneBounds(slot);
+    return;
+  }
+  const int num_features = train_data_->num_features();
+  for (int inner_f = 0; inner_f < num_features; ++inner_f) {
+    if (train_data_->FeatureBinMapper(inner_f)->bin_type() == BinType::NumericalBin) {
+      cuda_leaf_constraints_->RecomputeConstraintsIfNeeded(
+          cuda_leaf_constraints_.get(), inner_f, ~leaf_index,
+          static_cast<uint32_t>(train_data_->FeatureNumBin(inner_f)));
+    }
+  }
+  const auto& tasks = cuda_best_split_finder_->split_find_tasks();
+  const int num_tasks = static_cast<int>(tasks.size());
+  std::vector<CUDAAdvancedMonotoneBounds> task_const_bounds(static_cast<size_t>(num_tasks));
+  std::vector<int> task_bin_offset(static_cast<size_t>(num_tasks), -1);
+  std::vector<CUDAAdvancedMonotoneBounds> bin_bounds;
+  for (int t = 0; t < num_tasks; ++t) {
+    const SplitFindTask& task = tasks[t];
+    FeatureConstraint* fc = cuda_leaf_constraints_->GetFeatureConstraint(leaf_index, task.inner_feature_index);
+    fc->InitCumulativeConstraints(true);
+    if (!task.is_categorical && fc->ConstraintDifferentDependingOnThreshold() && task.num_bin >= 2) {
+      const int offset = static_cast<int>(bin_bounds.size());
+      task_bin_offset[t] = offset;
+      bin_bounds.resize(static_cast<size_t>(offset) + static_cast<size_t>(task.num_bin));
+      for (int thr = static_cast<int>(task.num_bin) - 2; thr >= 0; --thr) {
+        fc->Update(thr + 1);
+        const BasicConstraint l = fc->LeftToBasicConstraint();
+        const BasicConstraint r = fc->RightToBasicConstraint();
+        bin_bounds[static_cast<size_t>(offset) + static_cast<size_t>(thr)] =
+            CUDAAdvancedMonotoneBounds{l.min, l.max, r.min, r.max};
+      }
+      bin_bounds[static_cast<size_t>(offset) + static_cast<size_t>(task.num_bin - 1)] =
+          bin_bounds[static_cast<size_t>(offset) + static_cast<size_t>(task.num_bin - 2)];
+      task_const_bounds[t] = bin_bounds[static_cast<size_t>(offset)];
+    } else {
+      const BasicConstraint l = fc->LeftToBasicConstraint();
+      const BasicConstraint r = fc->RightToBasicConstraint();
+      task_const_bounds[t] = CUDAAdvancedMonotoneBounds{l.min, l.max, r.min, r.max};
+    }
+  }
+  cuda_best_split_finder_->SetAdvancedMonotoneBounds(slot, task_const_bounds, task_bin_offset, bin_bounds);
+}
+
 void CUDASingleGPUTreeLearner::RecomputeBestSplitForMonotoneLeaf(CUDATree* tree, const int leaf_index) {
   // Refresh the cached leaf descriptor's row-index pointer and count from the
   // authoritative partition arrays (classic partitioning initially pointed it
@@ -9446,6 +9634,9 @@ void CUDASingleGPUTreeLearner::RecomputeBestSplitForMonotoneLeaf(CUDATree* tree,
       cuda_data_partition_->cuda_data_indices() + leaf_data_start_[leaf_index],
       leaf_num_data_[leaf_index]);
   SelectFeatureByNode(tree, leaf_index, -1);
+  if (use_monotone_advanced_) {
+    PrepareAdvancedMonotoneBounds(0, leaf_index);
+  }
   const CUDALeafSplitsStruct* leaf_struct = leaf_struct_mut;
   const data_size_t global_n = (nccl_communicator_ == nullptr) ? leaf_num_data_[leaf_index] : global_num_data_in_leaf_[leaf_index];
   const double sum_hess = leaf_sum_hessians_[leaf_index];
@@ -9894,6 +10085,8 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   use_monotone_constraints_ = !config_->monotone_constraints.empty();
   use_monotone_intermediate_ = use_monotone_constraints_ &&
     (config_->monotone_constraints_method == std::string("intermediate"));
+  use_monotone_advanced_ = use_monotone_constraints_ &&
+    (config_->monotone_constraints_method == std::string("advanced"));
   if (use_monotone_constraints_) {
     leaf_constraint_min_.resize(config_->num_leaves, -std::numeric_limits<double>::max());
     leaf_constraint_max_.resize(config_->num_leaves, std::numeric_limits<double>::max());
@@ -9903,7 +10096,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
       monotone_constraints_[inner_feature_index] =
         config_->monotone_constraints[real_feature_index];
     }
-    if (use_monotone_intermediate_) {
+    if (UseShadowMonotoneTree()) {
       cuda_leaf_constraints_.reset(
         LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
       monotone_leaf_splits_cache_.Resize(static_cast<size_t>(config_->num_leaves));
@@ -9913,6 +10106,9 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
     }
   } else {
     cuda_leaf_constraints_.reset();
+  }
+  if (!use_monotone_advanced_) {
+    cuda_best_split_finder_->ClearAdvancedMonotoneBounds();
   }
   if (!config_->monotone_constraints.empty() || CostEfficientGradientBoosting::IsEnable(config_)) {
     use_hybrid_growth_ = false;
@@ -11993,12 +12189,6 @@ void CUDASingleGPUTreeLearner::AllocateBitset() {
       if (bin_mapper->bin_type() == BinType::CategoricalBin) {
         max_cat_value = std::max(bin_mapper->MaxCatValue(), max_cat_value);
         max_cat_num_bin = std::max(bin_mapper->num_bin(), max_cat_num_bin);
-        if (bin_mapper->num_bin() > 256) {
-          Log::Warning("Categorical feature %d has %d category bins; the CUDA "
-                       "many-vs-many split search considers the 255 most frequent "
-                       "categories (rarer ones route to the right child). Group "
-                       "rare categories to avoid this.", i, bin_mapper->num_bin());
-        }
       }
     }
     // at least one word, also when there are NaN's in the categorical values; a split holding the value max_cat_value needs word max_cat_value / 32, so max_cat_value / 32 + 1 words: the
@@ -12017,7 +12207,7 @@ void CUDASingleGPUTreeLearner::AllocateBitset() {
     cuda_tree_cat_arena_.bitset.Reserve(std::min(max_cat_splits * cuda_bitset_max_size, kCatArenaReserveCapWords));
     cuda_tree_cat_arena_.bitset_inner.Reserve(
       std::min(max_cat_splits * cuda_bitset_inner_max_size, kCatArenaReserveCapWords));
-    const int max_cat_in_split = std::min(config_->max_cat_threshold, max_cat_num_bin / 2);
+    const int max_cat_in_split = std::max(1, max_cat_num_bin / 2);
     const int num_blocks = (max_cat_in_split + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
     AllocateCUDAMemory<size_t>(&cuda_block_bitset_len_buffer_, num_blocks, __FILE__, __LINE__);
 
@@ -12305,10 +12495,10 @@ void CUDASingleGPUTreeLearner::CheckSplitValid(
 #endif  // DEBUG
 
 void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
-  if (use_monotone_intermediate_ || (use_monotone_constraints_ && config_->post_prune_gamma > 0.0)) {
-    // Keep the strictly monotone quantized leaf values when intermediate bounds
+  if (UseShadowMonotoneTree() || (use_monotone_constraints_ && config_->post_prune_gamma > 0.0)) {
+    // Keep the strictly monotone quantized leaf values when intermediate/advanced bounds
     // or post-pruning remapped leaves are active.
-    Log::Warning("quant_train_renew_leaf=true is skipped on CUDA when using intermediate monotone constraints "
+    Log::Warning("quant_train_renew_leaf=true is skipped on CUDA when using intermediate/advanced monotone constraints "
                  "or monotone constraints with post_prune_gamma > 0; retaining strictly monotone quantized leaf values.");
     return;
   }

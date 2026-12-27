@@ -11,11 +11,6 @@ import pytest
 
 import falcata as flc
 
-# CUDA implements only the basic method and rejects the others by design ("CUDA only supports the basic
-# monotone_constraints_method"); on a CUDA build an unset device_type auto-selects cuda, so the tests of the other
-# methods pin the CPU learner, which implements all three
-_DEVICE = {"basic": {}, "intermediate": {"device_type": "cpu"}, "advanced": {"device_type": "cpu"}}
-
 
 def _data():
     rng = np.random.default_rng(0)
@@ -40,7 +35,6 @@ def test_valid_monotone_constraints_still_train(method):
         "verbose": -1,
         "monotone_constraints": [1, -1, 0],
         "monotone_constraints_method": method,
-        **_DEVICE[method],
     }
     flc.train(params, flc.Dataset(X, y), 2)
 
@@ -62,7 +56,7 @@ def test_monotone_constraints_method_is_case_insensitive():
             "verbose": -1,
             "monotone_constraints": [1, -1, 0],
             "monotone_constraints_method": method,
-            **_DEVICE["advanced"],
+            "cuda_plan": "auto,nonquant_deterministic:on",
         }
         return flc.train(params, flc.Dataset(X, y), 3).model_to_string().split("parameters:")[0]
 
