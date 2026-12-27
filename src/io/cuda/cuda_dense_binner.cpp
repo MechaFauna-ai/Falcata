@@ -274,11 +274,13 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
                                                  int ncol,
                                                  bool host_input_possible,
                                                  bool input_is_device,
-                                                 double missing_sentinel) {
+                                                 double missing_sentinel,
+                                                 const FalcataPlan* plan_override) {
   if (device_type_ != std::string("cuda")) {
     return nullptr;
   }
-  if (!FalcataPlan::Get().gpu_construct) {
+  const FalcataPlan& plan = plan_override != nullptr ? *plan_override : FalcataPlan::Get();
+  if (!plan.gpu_construct) {
     return nullptr;
   }
   const bool verify = FalcataVerifyEnabled();
@@ -396,8 +398,8 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   // construct_tile_bin_f32 serves device-resident input; host-resident input only under
   // construct_tile_bin_f32_host (one choice per session, by its first chunk)
   const bool tile_bin_f32 =
-      FalcataPlan::Get().construct_tile_bin_f32 &&
-      (input_is_device || FalcataPlan::Get().construct_tile_bin_f32_host);
+      plan.construct_tile_bin_f32 &&
+      (input_is_device || plan.construct_tile_bin_f32_host);
   const bool use_f32_bounds = !use_lut &&
                               dtype == Dataset::DenseBinnerDType::kFloat32 &&
                               tile_bin_f32;
@@ -506,7 +508,7 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   const bool tile_grid_y_fits =
       (static_cast<int64_t>(ncol) + tile_cols - 1) / tile_cols <= 65535;
   const bool tiled =
-      FalcataPlan::Get().construct_tile_bin && single_col_groups &&
+      plan.construct_tile_bin && single_col_groups &&
       tile_grid_y_fits &&
       (is_tile_i8 ||
        (tile_bin_f32 && (is_tile_i16 || is_tile_f32)));
@@ -528,8 +530,12 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
            : 0) +
       (tiled ? static_cast<int64_t>(ncol) * static_cast<int64_t>(sizeof(int))
              : 0);
-  if (gpu_device_id_ >= 0) {
-    SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
+  int resolved_gpu = gpu_device_id_;
+  if (resolved_gpu >= 0) {
+    SetCUDADevice(resolved_gpu, __FILE__, __LINE__);
+  } else if (cudaGetDevice(&resolved_gpu) != cudaSuccess) {
+    cudaGetLastError();
+    resolved_gpu = -1;
   }
   size_t free_bytes = 0;
   size_t total_bytes = 0;
@@ -556,10 +562,11 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   ctx->num_groups_ = num_groups_;
   ctx->num_data_ = num_data_;
   ctx->ncol_ = ncol;
-  ctx->gpu_device_id_ = gpu_device_id_;
+  ctx->gpu_device_id_ = resolved_gpu;
   ctx->num_threads_ = OMP_NUM_THREADS();
   ctx->verify_ = verify;
-  ctx->h2d_overlap_ = FalcataPlan::Get().construct_h2d_overlap;
+  ctx->h2d_overlap_ = plan.construct_h2d_overlap;
+  ctx->construct_staging_pool_ = plan.construct_staging_pool;
   ctx->dtype_code_ = dtype_code;
   ctx->elem_size_ = elem_size;
   ctx->row_bytes_ = row_bytes;
@@ -583,8 +590,8 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   ctx->tiled_ = tiled;
   ctx->tile_bin_f32_ = use_f32_bounds || (tiled && is_tile_i16);
   if (ctx->tiled_) {
-    ctx->tile_rows_ = FalcataPlan::Get().construct_tile_rows;
-    ctx->tile_threads_ = FalcataPlan::Get().construct_tile_threads;
+    ctx->tile_rows_ = plan.construct_tile_rows;
+    ctx->tile_threads_ = plan.construct_tile_threads;
     std::vector<int> col_group(ncol, -1);
     for (int gid = 0; gid < num_groups_; ++gid) {
       col_group[group_col_sub[gid][0].first] = gid;
@@ -660,7 +667,7 @@ CUDADenseBinnerCtx* Dataset::GPUDenseBinnerBegin(DenseBinnerDType dtype,
   CUDASUCCESS_OR_FATAL(cudaStreamCreate(&ctx->h2d_stream_));
   for (int b = 0; b < 2; ++b) {
     ctx->h_out_[b] = PinnedStagingPool::Get().Acquire(
-        ctx->chunk_out_bytes_, FalcataPlan::Get().construct_staging_pool);
+        ctx->chunk_out_bytes_, ctx->construct_staging_pool_);
     AllocateCUDAMemory<uint8_t>(&ctx->d_out_[b],
                                 static_cast<size_t>(ctx->chunk_out_bytes_),
                                 __FILE__, __LINE__);
@@ -701,7 +708,7 @@ void CUDADenseBinnerCtx::EnsureInputStaging() {
   }
   for (int b = 0; b < 2; ++b) {
     h_in_[b] = PinnedStagingPool::Get().Acquire(
-        chunk_in_bytes_, FalcataPlan::Get().construct_staging_pool);
+        chunk_in_bytes_, construct_staging_pool_);
     AllocateCUDAMemory<uint8_t>(&d_in_[b],
                                 static_cast<size_t>(chunk_in_bytes_),
                                 __FILE__, __LINE__);
@@ -978,7 +985,8 @@ CUDADenseBinnerCtx::~CUDADenseBinnerCtx() {
 
 bool Dataset::GPUBinDenseRows(const void* data, DenseBinnerDType dtype,
                               data_size_t nrow, int ncol, bool is_row_major,
-                              bool data_is_device, double missing_sentinel) {
+                              bool data_is_device, double missing_sentinel,
+                              const FalcataPlan* plan_override) {
   if (nrow <= 0 || nrow != num_data_) {
     // partial-matrix push: only the chunked builder handles row subranges
     MaterializeStagedEFBForHostPush(nullptr, false);
@@ -986,7 +994,7 @@ bool Dataset::GPUBinDenseRows(const void* data, DenseBinnerDType dtype,
   }
   CUDADenseBinnerCtx* ctx = GPUDenseBinnerBegin(
       dtype, ncol, /*host_input_possible=*/!data_is_device,
-      /*input_is_device=*/data_is_device, missing_sentinel);
+      /*input_is_device=*/data_is_device, missing_sentinel, plan_override);
   if (ctx == nullptr) {
     MaterializeStagedEFBForHostPush(nullptr, false);
     return false;

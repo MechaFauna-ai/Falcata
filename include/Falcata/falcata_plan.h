@@ -172,12 +172,13 @@ struct FalcataPlan {
   bool root_hist_short_blocks = true;  // key: root_hist_short_blocks
   // dense row-data build from column bins (skips host multi-val bin)
   bool fast_rowdata = true;         // key: fast_rowdata
-  // quantized training of sparse-ish data (average sparse rate of the features at least the host's 0.25) on the dense
-  // row-wise bin: the batched level kernels need it, the sparse bin falls back to per-leaf kernels. Taken while the
-  // dense bin needs at most a quarter of the total memory of the Dataset's device (its gpu_device_id_, not the Booster's;
-  // Dataset::RowWiseSparseThreshold); multi-GPU decides once for all ranks (largest rank's rows, smallest card:
-  // NCCLGBDT::Init -> Dataset::SetDenseRowDataFits); non-quantized training keeps the sparse bin (its deterministic
-  // float construct)
+  // dense row-wise bin for sparse-ish CUDA datasets (average sparse_rate >= host's 0.25): batched level, device-tree,
+  // and oblivious kernels read the dense bin and skip the host MultiValSparseBin build (transposing directly on device
+  // from CUDAColumnData). Taken while the dense bin needs at most a quarter of the total memory of the Dataset's device
+  // (its gpu_device_id_, not the Booster's; Dataset::RowWiseSparseThreshold): at any sparsity for quantized training,
+  // and up to 0.65 average sparse_rate (share of rows in each feature's most frequent bin) for non-quantized training
+  // (genuinely sparse >= 0.65 non-quantized matrices keep the sparse bin). Multi-GPU decides once for all ranks
+  // (largest rank's rows, smallest card: NCCLGBDT::Init -> Dataset::SetDenseRowDataFits).
   bool dense_rowdata = true;        // key: dense_rowdata
   // 4-bit packed row data for <=16-bin features
   bool rowdata_4bit = true;         // key: rowdata_4bit
