@@ -642,20 +642,31 @@ def test_cuda_era_splitting_multiclass_cache_invalidation_path_smooth_and_honest
     )
     assert np.all(np.isfinite(bst_hp.predict(X)))
 
-    # 5. CUDA-specific unsupported flags fail loudly
-    for bad_params, pattern in [
-        ({"deterministic": True}, "deterministic"),
-        ({"quant_mode": "stochastic"}, "quant_mode"),
+    # 5. CUDA deterministic=True, quantized gradients, and both together work and are bit-reproducible
+    for extra in [
+        {"deterministic": True, "quant_mode": "none"},
+        {"quant_mode": "fixedpoint"},
+        {"quant_mode": "stochastic"},
+        {"deterministic": True, "quant_mode": "fixedpoint"},
     ]:
-        with pytest.raises(flc.basic.FalcataError, match=pattern):
-            flc.train(
+        preds_runs = []
+        for _ in range(2):
+            bst_det = flc.train(
                 {
                     "objective": "regression",
                     "device_type": "cuda",
-                    "era_split_mode": "mean",
+                    "era_split_mode": "boltzmann",
+                    "era_split_buckets": 10,
+                    "num_leaves": 7,
+                    "max_depth": 3,
+                    "learning_rate": 0.1,
+                    "seed": 11,
                     "verbosity": -1,
-                    **bad_params,
+                    **extra,
                 },
                 flc.Dataset(X, label=y_reg, era=eras_a, params={"device_type": "cuda"}),
-                num_boost_round=2,
+                num_boost_round=4,
             )
+            preds_runs.append(bst_det.predict(X))
+        assert np.all(np.isfinite(preds_runs[0]))
+        np.testing.assert_array_equal(preds_runs[0], preds_runs[1])

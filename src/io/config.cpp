@@ -1366,9 +1366,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (extra_trees) {
       Log::Fatal("split_axis=sparse_oblique does not support extra_trees=true.");
     }
-    if (deterministic && device_type == std::string("cuda")) {
-      Log::Fatal("split_axis=sparse_oblique with device_type=cuda does not support deterministic=true yet.");
-    }
     if (use_quantized_grad || quant_mode != std::string("none")) {
       Log::Fatal("split_axis=sparse_oblique does not support quantized gradient training "
                  "(quant_mode=%s). Set quant_mode=none.",
@@ -1480,6 +1477,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // multi-target vector-leaf trees DO run quantized (one discretized
       // gradient plane per target); the T=1 plumbing milestone does not
       quant_incompatible_request = "single-target vector-leaf trees";
+    } else if (split_axis == std::string("sparse_oblique")) {
+      // sparse oblique splits operate on full-precision raw projections;
+      // deterministic=true runs its fixed-point deterministic histograms instead
+      quant_incompatible_request = "sparse oblique splits";
     }
     // Saying quant_mode explicitly settles it: the mapping below infers a mode
     // for callers who expressed no preference, and inferring over a stated one
@@ -1498,12 +1499,21 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // deterministic=true also turns on the deterministic histograms of the non-quantized path (cuda_plan key
       // nonquant_deterministic, off by default; FalcataPlan::FromConfig), so the run repeats run to run; what it does
       // not promise is the quantized mode's identity across GPU models
-      Log::Warning("deterministic=true with device_type=cuda normally switches to "
-                   "quant_mode=fixedpoint; with %s it keeps the non-quantized path "
-                   "instead, with its deterministic histograms (run-to-run deterministic "
-                   "unless cuda_plan has nonquant_deterministic:off). Set "
-                   "quant_mode=fixedpoint explicitly to prefer the quantized mode instead.",
-                   quant_incompatible_request);
+      if (split_axis == std::string("sparse_oblique")) {
+        Log::Warning("deterministic=true with device_type=cuda normally switches to "
+                     "quant_mode=fixedpoint; with %s it keeps the non-quantized path "
+                     "with deterministic fixed-point histograms (run-to-run deterministic "
+                     "unless cuda_plan has nonquant_deterministic:off), as sparse oblique "
+                     "splits do not support quantized gradients.",
+                     quant_incompatible_request);
+      } else {
+        Log::Warning("deterministic=true with device_type=cuda normally switches to "
+                     "quant_mode=fixedpoint; with %s it keeps the non-quantized path "
+                     "instead, with its deterministic histograms (run-to-run deterministic "
+                     "unless cuda_plan has nonquant_deterministic:off). Set "
+                     "quant_mode=fixedpoint explicitly to prefer the quantized mode instead.",
+                     quant_incompatible_request);
+      }
     } else if (deterministic && !quant_mode_chosen_by_user &&
                ResolvedQuantMode() == QuantMode::kNone) {
       // quantized CUDA training is deterministic across runs, machines and
@@ -1533,22 +1543,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("tree_growth=oblivious with device_type=cuda and deterministic=true requires quantized gradients "
                  "(omit quant_mode or set quant_mode=fixedpoint; explicit quant_mode=none uses non-deterministic "
                  "floating-point atomics).");
-    }
-    if (era_split_mode != std::string("none")) {
-      if (deterministic) {
-        Log::Fatal("era_split_mode=%s with device_type=cuda does not support deterministic=true "
-                   "(GPU per-era histograms use FP64 floating-point atomics).",
-                   era_split_mode.c_str());
-      }
-      if (use_quantized_grad || quant_mode != std::string("none")) {
-        if (quant_mode_chosen_by_user) {
-          Log::Fatal("era_split_mode=%s with device_type=cuda does not support quantized gradient training "
-                     "(quant_mode=%s). Set quant_mode=none.",
-                     era_split_mode.c_str(), quant_mode.c_str());
-        }
-        quant_mode = std::string("none");
-        use_quantized_grad = false;
-      }
     }
   }
   if (num_machines > 1 || is_data_based_parallel) {
@@ -1633,10 +1627,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (missing_value_policy != std::string("default_direction")) {
       Log::Fatal("linear_split_gain=true does not support missing_value_policy=%s.",
                  missing_value_policy.c_str());
-    }
-    if (device_type == std::string("cuda") && data_sample_strategy == std::string("goss")) {
-      Log::Fatal("linear_split_gain=true on CUDA does not support data_sample_strategy=goss; "
-                 "use bagging or device_type=cpu.");
     }
   }
   if (device_type == std::string("metal")) {

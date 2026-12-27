@@ -41,12 +41,23 @@ struct EraFeatureDesc {
   int hist_bin_offset = 0;
 };
 
+/*! \brief Optional quantized gradient/hessian inputs for GPU era-splitting tree training. */
+struct EraQuantizedGradInput {
+  const uint32_t* packed_gh = nullptr;      // device array [num_data]: low 16b = int16 qh, high 16b = int16 qg
+  const score_t* grad_scale_ptr = nullptr;  // device scalar dequantization multiplier for gradient sums
+  const score_t* hess_scale_ptr = nullptr;  // device scalar dequantization multiplier for hessian sums
+  int num_grad_quant_bins = 0;              // resolved effective quant bins
+  double hessian_ridge_quanta = 0.0;        // extra L2 ridge in hessian quanta (matches leaf-wise/oblivious)
+  bool renew_leaf = false;                  // renew final non-empty leaves from exact gradients/hessians
+};
+
 /*!
  * \brief Self-contained GPU trainer for Era Splitting and Directional Era Splitting
  *        (DeLise, arXiv:2309.14496). Builds per-era histograms with zero E-fold atomic
  *        amplification (each row updates only its own era bucket), uses histogram
  *        subtraction for larger children, evaluates Boltzmann soft-min / directional
- *        agreement / mean-of-eras split criteria in registers across eras, and emits
+ *        agreement / mean-of-eras split criteria in registers across eras, supports
+ *        quantized gradients and deterministic fixed-point integer histograms, and emits
  *        a standard CUDATree via RebuildFromHostSplits().
  */
 class CUDAEraTreeTrainer {
@@ -72,6 +83,7 @@ class CUDAEraTreeTrainer {
              std::vector<data_size_t>* out_leaf_starts,
              std::vector<data_size_t>* out_leaf_counts,
              cudaStream_t stream,
+             const EraQuantizedGradInput* quant = nullptr,
              int global_num_eras = 0,
              FeatureParallelMergeState* fp_merge_state = nullptr,
              int fp_rank = 0,
@@ -80,6 +92,25 @@ class CUDAEraTreeTrainer {
              ncclComm_t nccl_comm = nullptr);
 #else
              int fp_num_ranks = 1);
+#endif  // USE_NCCL
+
+  /*! \brief Recompute final leaf outputs from full-precision gradients/hessians after quantized
+   *  era-split tree growth (and optional post-pruning) using a deterministic zero-atomic reduction. */
+  void RenewLeafOutputs(CUDATree* tree,
+                        const Config* config,
+                        const score_t* gradients,
+                        const score_t* hessians,
+                        bool is_constant_hessian,
+                        const data_size_t* cuda_data_indices,
+                        const data_size_t* cuda_leaf_starts,
+                        const data_size_t* cuda_leaf_counts,
+#ifdef USE_NCCL
+                        bool apply_monotone_bounds,
+                        cudaStream_t stream,
+                        ncclComm_t nccl_comm = nullptr);
+#else
+                        bool apply_monotone_bounds,
+                        cudaStream_t stream);
 #endif  // USE_NCCL
 
  private:
@@ -102,10 +133,23 @@ class CUDAEraTreeTrainer {
 
   CUDAVector<double> d_hist_g_;
   CUDAVector<double> d_hist_h_;
+  CUDAVector<int64_t> d_hist_ig_;
+  CUDAVector<int64_t> d_hist_ih_;
   CUDAVector<uint32_t> d_hist_c_;
 
   CUDAVector<double> d_root_gh_;
+  CUDAVector<int64_t> d_root_igh_;
+  CUDAVector<double> d_root_block_stats_;
+  CUDAVector<int32_t> d_root_block_nonfin_;
+  CUDAVector<double> d_root_absmax_;
+  CUDAVector<int32_t> d_root_nonfin_;
   CUDAVector<int32_t> d_reduce_counts_;
+  CUDAVector<double> d_renew_gh_;
+  CUDAVector<int32_t> d_renew_cnts_;
+  CUDAVector<double> d_renew_cmin_;
+  CUDAVector<double> d_renew_cmax_;
+  std::vector<double> last_leaf_cmin_;
+  std::vector<double> last_leaf_cmax_;
 };
 
 }  // namespace Falcata

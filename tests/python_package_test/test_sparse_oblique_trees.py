@@ -600,20 +600,25 @@ def test_sparse_oblique_rejects_extra_trees_and_dataframe_export():
     )
     with pytest.raises(flc.basic.FalcataError, match="oblique"):
         bst.trees_to_dataframe()
-    with pytest.raises(flc.basic.FalcataError, match="deterministic"):
-        flc.train(
-            {
-                "device_type": "cuda",
-                "objective": "regression",
-                "split_axis": "sparse_oblique",
-                "deterministic": True,
-                "num_leaves": 4,
-                "min_data_in_leaf": 5,
-                "verbose": -1,
-            },
-            flc.Dataset(X, label=y),
-            num_boost_round=1,
-        )
+    if os.environ.get("TASK", "") == "cuda":
+        det_preds = []
+        for _ in range(2):
+            bst_det = flc.train(
+                {
+                    "device_type": "cuda",
+                    "objective": "regression",
+                    "split_axis": "sparse_oblique",
+                    "deterministic": True,
+                    "num_leaves": 4,
+                    "min_data_in_leaf": 5,
+                    "seed": 17,
+                    "verbose": -1,
+                },
+                flc.Dataset(X, label=y, params={"split_axis": "sparse_oblique", "device_type": "cuda"}),
+                num_boost_round=3,
+            )
+            det_preds.append(bst_det.predict(X))
+        np.testing.assert_array_equal(det_preds[0], det_preds[1])
     # Large exponent where P**exponent overflows int32 must clamp cleanly to max_num_projections.
     bst_hi_exp = flc.train(
         {

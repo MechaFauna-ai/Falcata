@@ -692,7 +692,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     whole_host_leaf_cache_stale_ = false;
     return;
   }
-  if (config_->tree_growth == std::string("oblivious") &&
+  if ((config_->tree_growth == std::string("oblivious") ||
+       config_->era_split_mode != std::string("none") ||
+       config_->split_axis == std::string("sparse_oblique")) &&
       vec_num_targets_ <= 1 && nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
     if (config_->use_quantized_grad) {
       constexpr double kFixedpointHessianRidgeQuanta = 4.0;
@@ -1756,6 +1758,7 @@ void CUDASingleGPUTreeLearner::AddPredictionToScore(const Tree* tree, double* ou
       cuda_linear_leaf_num_coeff_.RawData(),
       cuda_linear_leaf_output_.RawData(),
       out_score);
+    cuda_data_partition_->RestoreBagOrder();
     return;
   }
   auto add_honest_est = [&]() {
@@ -8454,6 +8457,18 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     const data_size_t num_used = cuda_data_partition_->root_num_data();
     std::vector<data_size_t> era_leaf_starts;
     std::vector<data_size_t> era_leaf_counts;
+    EraQuantizedGradInput era_quant;
+    const EraQuantizedGradInput* era_quant_ptr = nullptr;
+    if (config_->use_quantized_grad && cuda_gradient_discretizer_ != nullptr) {
+      era_quant.packed_gh = reinterpret_cast<const uint32_t*>(
+          cuda_gradient_discretizer_->discretized_gradients_and_hessians());
+      era_quant.grad_scale_ptr = cuda_gradient_discretizer_->grad_scale_ptr();
+      era_quant.hess_scale_ptr = cuda_gradient_discretizer_->hess_scale_ptr();
+      era_quant.num_grad_quant_bins = effective_quant_bins_;
+      era_quant.hessian_ridge_quanta = oblivious_hessian_ridge_quanta_;
+      era_quant.renew_leaf = config_->quant_train_renew_leaf && !honest_for_this_tree;
+      era_quant_ptr = &era_quant;
+    }
     cuda_era_trainer_->Train(
         train_data_, col_data, config_, &col_sampler_,
         gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
@@ -8463,7 +8478,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         cuda_data_partition_->cuda_leaf_data_start_mut(),
         cuda_data_partition_->cuda_leaf_data_end_mut(),
         cuda_data_partition_->cuda_leaf_num_data_mut(),
-        &era_leaf_starts, &era_leaf_counts, exec_stream,
+        &era_leaf_starts, &era_leaf_counts, exec_stream, era_quant_ptr,
         global_num_eras_, fp_merge_state_, fp_rank_,
 #ifdef USE_NCCL
         fp_num_ranks_, nccl_communicator_);
@@ -8481,6 +8496,27 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     whole_host_leaf_cache_stale_ = false;
     if (config_->post_prune_gamma > 0.0 && tree->num_leaves() > 1) {
       ApplyPostPruneCUDA(tree.get(), exec_stream, /*force_merge_windows=*/true);
+    }
+    if (era_quant_ptr != nullptr && era_quant_ptr->renew_leaf && tree->num_leaves() > 1) {
+      const bool has_monotone = !config_->monotone_constraints.empty();
+      if (has_monotone && config_->post_prune_gamma > 0.0) {
+        Log::Warning("quant_train_renew_leaf=true is skipped on CUDA era splitting when monotone "
+                     "constraints are combined with post_prune_gamma > 0; retaining strictly "
+                     "monotone quantized leaf values.");
+      } else {
+        cuda_era_trainer_->RenewLeafOutputs(
+            tree.get(), config_, gradients_, hessians_,
+            /*is_constant_hessian=*/(hessians_ == nullptr),
+            cuda_data_partition_->cuda_data_indices(),
+            cuda_data_partition_->cuda_leaf_data_start(),
+            cuda_data_partition_->cuda_leaf_num_data(),
+#ifdef USE_NCCL
+            /*apply_monotone_bounds=*/has_monotone, exec_stream,
+            nccl_communicator_);
+#else
+            /*apply_monotone_bounds=*/has_monotone, exec_stream);
+#endif  // USE_NCCL
+      }
     }
     if (honest_for_this_tree) {
       ApplyHonestReestimateCUDA(tree.get(), exec_stream);

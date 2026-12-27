@@ -122,6 +122,11 @@ class CUDASparseObliqueTrainer {
   CUDAVector<ObliqueProjBest> d_proj_best_;
   CUDAVector<double> d_child_stats_;  // [0]=lg, [1]=lh, [2]=rg, [3]=rh
   CUDAVector<int32_t> d_child_counts_;  // [0]=lc, [1]=rc
+  // Deterministic zero-FP-atomic reduction scratch for root and child stats.
+  CUDAVector<double> d_block_gh_stats_;
+  CUDAVector<int32_t> d_block_nonfin_;
+  CUDAVector<double> d_root_absmax_;
+  CUDAVector<int32_t> d_root_nonfin_;
   // Reusable scratch buffers for GPU MHLD sufficient statistics and large-node exact CUB sort.
   CUDAVector<int32_t> d_mhld_slots_;
   CUDAVector<double> d_mhld_screen_scores_;
@@ -142,6 +147,7 @@ class CUDASparseObliqueTrainer {
   CUDAVector<double> d_nccl_zmax_;
   CUDAVector<int32_t> d_nccl_nonfin_;
   CUDAVector<double> d_nccl_hist_gh_;
+  CUDAVector<int64_t> d_nccl_hist_igh_;
   CUDAVector<int32_t> d_nccl_hist_c_;
   CUDAVector<double> d_nccl_hist_bmin_;
   CUDAVector<double> d_nccl_hist_bmax_;

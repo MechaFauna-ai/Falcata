@@ -480,7 +480,20 @@ TEST(EnsemblePlanner, EngineParamPrecedenceGpuAliasGbrtAndAtomicErrors) {
   EXPECT_NE(sflags[2] & C_API_ENSEMBLE_SPEC_OUT_IS_LINEAR, 0u);
   EXPECT_NE(sflags[2] & C_API_ENSEMBLE_SPEC_OUT_HAS_ALT_REG_OBJ, 0u);
   EXPECT_EQ(bkinds[3], C_API_ENSEMBLE_BOOSTING_GBDT);
-  EXPECT_NE(cflags & C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL, 0u);
+  // CUDA/GPU + GOSS now supports GBDT-PL (linear_split_gain=true).
+  EXPECT_EQ(cflags & C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL, 0u);
+  // reg_alpha alias still disallows GBDT-PL.
+  uint32_t cflags_l1 = 0u;
+  ASSERT_EQ(FLC_EnsembleClassifySpecs(
+      "regression", "cpu", "device=gpu reg_alpha=0.25", 4, nullptr, params, nullptr, nullptr,
+      nullptr, bkinds, sflags, &cflags_l1), 0);
+  EXPECT_NE(cflags_l1 & C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL, 0u);
+  // CUDA + deterministic + quant_mode=auto allows sparse_oblique.
+  uint32_t cflags_so = 0u;
+  ASSERT_EQ(FLC_EnsembleClassifySpecs(
+      "regression", "cpu", "device=cuda deterministic=true quant_mode=auto", 4, nullptr, params,
+      nullptr, nullptr, nullptr, bkinds, sflags, &cflags_so), 0);
+  EXPECT_EQ(cflags_so & C_API_ENSEMBLE_COMPAT_DISALLOW_SPARSE_OBLIQUE, 0u);
 
   // Atomic error: failing spec[1] must not mutate output slot[0].
   const char* bad_params[] = {"boosting=dart", "{invalid json"};

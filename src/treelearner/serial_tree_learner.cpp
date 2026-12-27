@@ -3464,7 +3464,7 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
   const int max_leaves = std::max(1, config_->num_leaves);
   const int max_depth = config_->max_depth;
   const double l1 = config_->lambda_l1;
-  const double l2 = config_->lambda_l2;
+  const double l2 = config_->lambda_l2 + quant_hessian_ridge_;
   const double max_delta = config_->max_delta_step;
   const double ps = config_->path_smooth;
   const double min_sum_hess = config_->min_sum_hessian_in_leaf;
@@ -3820,6 +3820,12 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
     int8_t win_mono = 0;
     if (real_f >= 0 && real_f < static_cast<int>(config_->monotone_constraints.size())) {
       win_mono = config_->monotone_constraints[static_cast<size_t>(real_f)];
+    }
+    if (has_monotone && constraints_ != nullptr) {
+      SplitInfo dummy_si;
+      constraints_->Update(true, best_leaf, right_leaf, win_mono,
+                           best_cand.right_out, best_cand.left_out, inner_f,
+                           dummy_si, best_split_per_leaf_);
     }
     double left_cmin = cur.constraint_min;
     double left_cmax = cur.constraint_max;

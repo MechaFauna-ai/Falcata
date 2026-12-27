@@ -9,6 +9,7 @@
 #include <cub/device/device_segmented_radix_sort.cuh>
 #include <math_constants.h>
 
+#include <Falcata/falcata_plan.h>
 #include <Falcata/tree_split_math.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
@@ -17,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -119,6 +121,21 @@ __device__ __forceinline__ int ObAssignMhldStratum(double r, double r_mean, doub
   return 3;
 }
 
+inline int ObComputeFixedExp(double absmax, int64_t num_rows) {
+  if (!(absmax > 0.0) || !std::isfinite(absmax)) {
+    return 0;
+  }
+  int e = 0;
+  std::frexp(absmax, &e);
+  int lg_n = 1;
+  int64_t cap = 2;
+  while (cap < num_rows && lg_n < 40) {
+    cap <<= 1;
+    ++lg_n;
+  }
+  return 61 - e - lg_n;
+}
+
 template <bool USE_INDICES, bool CONST_HESS>
 __global__ void ObInitIndicesAndRootKernel(
     const data_size_t num_used_data,
@@ -126,12 +143,17 @@ __global__ void ObInitIndicesAndRootKernel(
     const score_t* __restrict__ gradients,
     const score_t* __restrict__ hessians,
     data_size_t* __restrict__ out_indices,
-    double* __restrict__ root_stats,
+    double* __restrict__ block_stats,
+    int32_t* __restrict__ block_nonfin,
     int32_t* __restrict__ root_cnt) {
   __shared__ double sg[kObBlockSize];
   __shared__ double sh[kObBlockSize];
+  __shared__ double sag[kObBlockSize];
+  __shared__ double sah[kObBlockSize];
+  __shared__ int32_t snf[kObBlockSize];
   __shared__ int32_t sc[kObBlockSize];
-  double lg = 0.0, lh = 0.0;
+  double lg = 0.0, lh = 0.0, mag = 0.0, mah = 0.0;
+  int32_t nf = 0;
   int32_t lc = 0;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
   for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -139,26 +161,133 @@ __global__ void ObInitIndicesAndRootKernel(
        i += stride) {
     const data_size_t row = USE_INDICES ? __ldg(used_indices + i) : static_cast<data_size_t>(i);
     out_indices[i] = row;
-    lg += static_cast<double>(__ldg(gradients + row));
-    lh += CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+    const double g = static_cast<double>(__ldg(gradients + row));
+    const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
+    if (!isfinite(g) || !isfinite(h)) {
+      nf = 1;
+    } else {
+      const double ag = fabs(g);
+      const double ah = fabs(h);
+      if (ag > mag) mag = ag;
+      if (ah > mah) mah = ah;
+    }
+    lg += g;
+    lh += h;
     ++lc;
   }
   sg[threadIdx.x] = lg;
   sh[threadIdx.x] = lh;
+  sag[threadIdx.x] = mag;
+  sah[threadIdx.x] = mah;
+  snf[threadIdx.x] = nf;
   sc[threadIdx.x] = lc;
   __syncthreads();
   for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
     if (threadIdx.x < off) {
       sg[threadIdx.x] += sg[threadIdx.x + off];
       sh[threadIdx.x] += sh[threadIdx.x + off];
+      if (sag[threadIdx.x + off] > sag[threadIdx.x]) sag[threadIdx.x] = sag[threadIdx.x + off];
+      if (sah[threadIdx.x + off] > sah[threadIdx.x]) sah[threadIdx.x] = sah[threadIdx.x + off];
+      snf[threadIdx.x] |= snf[threadIdx.x + off];
       sc[threadIdx.x] += sc[threadIdx.x + off];
     }
     __syncthreads();
   }
   if (threadIdx.x == 0) {
-    atomicAdd(&root_stats[0], sg[0]);
-    atomicAdd(&root_stats[1], sh[0]);
+    const size_t base = static_cast<size_t>(blockIdx.x) * 4u;
+    block_stats[base + 0] = sg[0];
+    block_stats[base + 1] = sh[0];
+    block_stats[base + 2] = sag[0];
+    block_stats[base + 3] = sah[0];
+    block_nonfin[blockIdx.x] = snf[0];
     atomicAdd(&root_cnt[0], sc[0]);
+  }
+}
+
+__global__ void ObReduceRootBlocksKernel(
+    const int num_blocks,
+    const double* __restrict__ block_stats,
+    const int32_t* __restrict__ block_nonfin,
+    double* __restrict__ root_stats,
+    double* __restrict__ root_absmax,
+    int32_t* __restrict__ root_nonfin) {
+  __shared__ double s_g[kObBlockSize];
+  __shared__ double s_h[kObBlockSize];
+  __shared__ double s_ag[kObBlockSize];
+  __shared__ double s_ah[kObBlockSize];
+  __shared__ int32_t s_nf[kObBlockSize];
+  const int tid = static_cast<int>(threadIdx.x);
+  double sg = 0.0, sh = 0.0, mag = 0.0, mah = 0.0;
+  int32_t nf = 0;
+  for (int b = tid; b < num_blocks; b += kObBlockSize) {
+    const size_t base = static_cast<size_t>(b) * 4u;
+    sg += block_stats[base + 0];
+    sh += block_stats[base + 1];
+    if (block_stats[base + 2] > mag) mag = block_stats[base + 2];
+    if (block_stats[base + 3] > mah) mah = block_stats[base + 3];
+    nf |= block_nonfin[b];
+  }
+  s_g[tid] = sg;
+  s_h[tid] = sh;
+  s_ag[tid] = mag;
+  s_ah[tid] = mah;
+  s_nf[tid] = nf;
+  __syncthreads();
+  for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      s_g[tid] += s_g[tid + off];
+      s_h[tid] += s_h[tid + off];
+      if (s_ag[tid + off] > s_ag[tid]) s_ag[tid] = s_ag[tid + off];
+      if (s_ah[tid + off] > s_ah[tid]) s_ah[tid] = s_ah[tid + off];
+      s_nf[tid] |= s_nf[tid + off];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    root_stats[0] = s_g[0];
+    root_stats[1] = s_h[0];
+    root_absmax[0] = s_ag[0];
+    root_absmax[1] = s_ah[0];
+    root_nonfin[0] = s_nf[0];
+  }
+}
+
+__global__ void ObReduceChildStatsKernel(
+    const int num_blocks,
+    const double* __restrict__ block_stats,
+    double* __restrict__ child_stats) {
+  __shared__ double s0[kObBlockSize];
+  __shared__ double s1[kObBlockSize];
+  __shared__ double s2[kObBlockSize];
+  __shared__ double s3[kObBlockSize];
+  const int tid = static_cast<int>(threadIdx.x);
+  double v0 = 0.0, v1 = 0.0, v2 = 0.0, v3 = 0.0;
+  for (int b = tid; b < num_blocks; b += kObBlockSize) {
+    const size_t base = static_cast<size_t>(b) * 4u;
+    v0 += block_stats[base + 0];
+    v1 += block_stats[base + 1];
+    v2 += block_stats[base + 2];
+    v3 += block_stats[base + 3];
+  }
+  s0[tid] = v0;
+  s1[tid] = v1;
+  s2[tid] = v2;
+  s3[tid] = v3;
+  __syncthreads();
+  for (int off = kObBlockSize >> 1; off > 0; off >>= 1) {
+    if (tid < off) {
+      s0[tid] += s0[tid + off];
+      s1[tid] += s1[tid + off];
+      s2[tid] += s2[tid + off];
+      s3[tid] += s3[tid + off];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    child_stats[0] = s0[0];
+    child_stats[1] = s1[0];
+    child_stats[2] = s2[0];
+    child_stats[3] = s3[0];
   }
 }
 
@@ -173,7 +302,9 @@ __device__ __forceinline__ double ObOrderedU64ToDouble(uint64_t u) {
 }
 
 // Batched 1-block-per-projection 128-bin histogram split kernel across one or more leaves.
-template <bool CONST_HESS>
+// When DET_FIXED is true, accumulates bin (g, h) sums in exact 64-bit fixed-point integer
+// arithmetic (zero FP atomics) for bit-exact determinism across runs and GPU models.
+template <bool CONST_HESS, bool DET_FIXED>
 __global__ void ObFindBestProjHistKernel(
     const data_size_t* __restrict__ all_indices,
     const ObliqueLeafJob* __restrict__ leaf_jobs,
@@ -190,6 +321,12 @@ __global__ void ObFindBestProjHistKernel(
     const double max_delta,
     const double path_smooth,
     const double min_gain_to_split,
+    const int exp_g,
+    const int exp_h,
+    const bool g_nonzero,
+    const bool h_nonzero,
+    const double inv_scale_g,
+    const double inv_scale_h,
     ObliqueProjBest* __restrict__ out_best) {
   const int p_idx = blockIdx.x;
   const ObliqueProjSpec spec = projs[p_idx];
@@ -199,11 +336,14 @@ __global__ void ObFindBestProjHistKernel(
   const int t0 = spec.term_begin;
   const int t1 = spec.term_end;
 
+  using CudaU64 = unsigned long long;  // NOLINT(runtime/int)
   __shared__ double s_min[kObBlockSize];
   __shared__ double s_max[kObBlockSize];
   __shared__ int32_t s_nonfinite[kObBlockSize];
   __shared__ double s_g[kObHistBins];
   __shared__ double s_h[kObHistBins];
+  __shared__ CudaU64 s_ig[kObHistBins];
+  __shared__ CudaU64 s_ih[kObHistBins];
   __shared__ int32_t s_c[kObHistBins];
 
   // Pass 1: find z_min and z_max across leaf rows in raw feature space.
@@ -249,12 +389,16 @@ __global__ void ObFindBestProjHistKernel(
   }
 
   // Pass 2: build 128-bin shared-memory histogram plus exact per-bin min/max z.
-  using CudaU64 = unsigned long long;  // NOLINT(runtime/int)
   __shared__ CudaU64 s_bin_max_u64[kObHistBins];
   __shared__ CudaU64 s_bin_min_u64[kObHistBins];
   if (threadIdx.x < kObHistBins) {
-    s_g[threadIdx.x] = 0.0;
-    s_h[threadIdx.x] = 0.0;
+    if constexpr (DET_FIXED) {
+      s_ig[threadIdx.x] = 0ULL;
+      s_ih[threadIdx.x] = 0ULL;
+    } else {
+      s_g[threadIdx.x] = 0.0;
+      s_h[threadIdx.x] = 0.0;
+    }
     s_c[threadIdx.x] = 0;
     s_bin_max_u64[threadIdx.x] = 0ULL;
     s_bin_min_u64[threadIdx.x] = 0xffffffffffffffffULL;
@@ -274,8 +418,20 @@ __global__ void ObFindBestProjHistKernel(
     if (b >= kObHistBins) b = kObHistBins - 1;
     const double g = static_cast<double>(__ldg(gradients + row));
     const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
-    atomicAdd(&s_g[b], g);
-    atomicAdd(&s_h[b], h);
+    if constexpr (DET_FIXED) {
+      static_assert(sizeof(CudaU64) == sizeof(int64_t), "64-bit ULL required");
+      if (g_nonzero) {
+        const int64_t ig = static_cast<int64_t>(llrint(ldexp(g, exp_g)));
+        atomicAdd(&s_ig[b], static_cast<CudaU64>(ig));
+      }
+      if (!CONST_HESS && h_nonzero) {
+        const int64_t ih = static_cast<int64_t>(llrint(ldexp(h, exp_h)));
+        atomicAdd(&s_ih[b], static_cast<CudaU64>(ih));
+      }
+    } else {
+      atomicAdd(&s_g[b], g);
+      atomicAdd(&s_h[b], h);
+    }
     atomicAdd(&s_c[b], 1);
     const CudaU64 zu = static_cast<CudaU64>(ObDoubleToOrderedU64(z));
     atomicMax(&s_bin_max_u64[b], zu);
@@ -285,23 +441,50 @@ __global__ void ObFindBestProjHistKernel(
 
   // Pass 3: scan 128 bins on thread 0.
   if (threadIdx.x == 0) {
+    int64_t tot_ig = 0LL;
+    int64_t tot_ih = 0LL;
+    if constexpr (DET_FIXED) {
+      for (int b = 0; b < kObHistBins; ++b) {
+        tot_ig += static_cast<int64_t>(s_ig[b]);
+        if (!CONST_HESS) {
+          tot_ih += static_cast<int64_t>(s_ih[b]);
+        }
+      }
+    }
     double lg = 0.0, lh = 0.0;
+    int64_t lig = 0LL, lih = 0LL;
     int32_t lc = 0;
     double best_gain = kMinScore;
     int best_b = -1;
     double best_lg = 0.0, best_lh = 0.0;
     int32_t best_lc = 0;
     for (int b = 0; b < kObHistBins - 1; ++b) {
-      lg += s_g[b];
-      lh += s_h[b];
       lc += s_c[b];
       const int32_t rc = leaf_cnt - lc;
-      const double rh = job.parent_h - lh;
+      double rg = 0.0;
+      double rh = 0.0;
+      if constexpr (DET_FIXED) {
+        lig += static_cast<int64_t>(s_ig[b]);
+        lg = static_cast<double>(lig) * inv_scale_g;
+        rg = static_cast<double>(tot_ig - lig) * inv_scale_g;
+        if constexpr (CONST_HESS) {
+          lh = static_cast<double>(lc);
+          rh = static_cast<double>(rc);
+        } else {
+          lih += static_cast<int64_t>(s_ih[b]);
+          lh = static_cast<double>(lih) * inv_scale_h;
+          rh = static_cast<double>(tot_ih - lih) * inv_scale_h;
+        }
+      } else {
+        lg += s_g[b];
+        lh += s_h[b];
+        rg = job.parent_g - lg;
+        rh = job.parent_h - lh;
+      }
       if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
           lh < min_sum_hess || rh < min_sum_hess) {
         continue;
       }
-      const double rg = job.parent_g - lg;
       const double delta =
           ObLeafGain(lg, lh, lc, job.parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) +
           ObLeafGain(rg, rh, rc, job.parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) -
@@ -927,7 +1110,7 @@ __global__ void ObEvalSplitMaskKernel(
     uint8_t* __restrict__ go_left,
     int32_t* __restrict__ block_left_cnt,
     int32_t* __restrict__ block_right_cnt,
-    double* __restrict__ child_stats,
+    double* __restrict__ block_child_stats,
     int32_t* __restrict__ child_counts) {
   __shared__ int32_t s_lc[kObBlockSize];
   __shared__ int32_t s_rc[kObBlockSize];
@@ -980,10 +1163,11 @@ __global__ void ObEvalSplitMaskKernel(
   if (threadIdx.x == 0) {
     block_left_cnt[blockIdx.x] = s_lc[0];
     block_right_cnt[blockIdx.x] = s_rc[0];
-    atomicAdd(&child_stats[0], s_lg[0]);
-    atomicAdd(&child_stats[1], s_lh[0]);
-    atomicAdd(&child_stats[2], s_rg[0]);
-    atomicAdd(&child_stats[3], s_rh[0]);
+    const size_t base = static_cast<size_t>(blockIdx.x) * 4u;
+    block_child_stats[base + 0] = s_lg[0];
+    block_child_stats[base + 1] = s_lh[0];
+    block_child_stats[base + 2] = s_rg[0];
+    block_child_stats[base + 3] = s_rh[0];
     atomicAdd(&child_counts[0], s_lc[0]);
     atomicAdd(&child_counts[1], s_rc[0]);
   }
@@ -1105,7 +1289,7 @@ __global__ void ObNCCLProjMinMaxKernel(
   }
 }
 
-template <bool CONST_HESS>
+template <bool CONST_HESS, bool DET_FIXED>
 __global__ void ObNCCLProjBuildHistKernel(
     const data_size_t* __restrict__ all_indices,
     const ObliqueLeafJob* __restrict__ leaf_jobs,
@@ -1118,7 +1302,12 @@ __global__ void ObNCCLProjBuildHistKernel(
     const double* __restrict__ global_zmin,
     const double* __restrict__ global_zmax,
     const int32_t* __restrict__ global_nonfin,
+    const int exp_g,
+    const int exp_h,
+    const bool g_nonzero,
+    const bool h_nonzero,
     double* __restrict__ out_gh,
+    int64_t* __restrict__ out_igh,
     int32_t* __restrict__ out_c,
     double* __restrict__ out_bmin,
     double* __restrict__ out_bmax) {
@@ -1130,13 +1319,20 @@ __global__ void ObNCCLProjBuildHistKernel(
   using CudaU64 = unsigned long long;  // NOLINT(runtime/int)
   __shared__ double s_g[kObHistBins];
   __shared__ double s_h[kObHistBins];
+  __shared__ CudaU64 s_ig[kObHistBins];
+  __shared__ CudaU64 s_ih[kObHistBins];
   __shared__ int32_t s_c[kObHistBins];
   __shared__ CudaU64 s_bin_max_u64[kObHistBins];
   __shared__ CudaU64 s_bin_min_u64[kObHistBins];
 
   if (threadIdx.x < kObHistBins) {
-    s_g[threadIdx.x] = 0.0;
-    s_h[threadIdx.x] = 0.0;
+    if constexpr (DET_FIXED) {
+      s_ig[threadIdx.x] = 0ULL;
+      s_ih[threadIdx.x] = 0ULL;
+    } else {
+      s_g[threadIdx.x] = 0.0;
+      s_h[threadIdx.x] = 0.0;
+    }
     s_c[threadIdx.x] = 0;
     s_bin_max_u64[threadIdx.x] = 0ULL;
     s_bin_min_u64[threadIdx.x] = 0xffffffffffffffffULL;
@@ -1161,8 +1357,20 @@ __global__ void ObNCCLProjBuildHistKernel(
       if (b >= kObHistBins) b = kObHistBins - 1;
       const double g = static_cast<double>(__ldg(gradients + row));
       const double h = CONST_HESS ? 1.0 : static_cast<double>(__ldg(hessians + row));
-      atomicAdd(&s_g[b], g);
-      atomicAdd(&s_h[b], h);
+      if constexpr (DET_FIXED) {
+        static_assert(sizeof(CudaU64) == sizeof(int64_t), "64-bit ULL required");
+        if (g_nonzero) {
+          const int64_t ig = static_cast<int64_t>(llrint(ldexp(g, exp_g)));
+          atomicAdd(&s_ig[b], static_cast<CudaU64>(ig));
+        }
+        if (!CONST_HESS && h_nonzero) {
+          const int64_t ih = static_cast<int64_t>(llrint(ldexp(h, exp_h)));
+          atomicAdd(&s_ih[b], static_cast<CudaU64>(ih));
+        }
+      } else {
+        atomicAdd(&s_g[b], g);
+        atomicAdd(&s_h[b], h);
+      }
       atomicAdd(&s_c[b], 1);
       const CudaU64 zu = static_cast<CudaU64>(ObDoubleToOrderedU64(z));
       atomicMax(&s_bin_max_u64[b], zu);
@@ -1173,8 +1381,14 @@ __global__ void ObNCCLProjBuildHistKernel(
 
   if (threadIdx.x < kObHistBins) {
     const size_t base = static_cast<size_t>(p_idx) * static_cast<size_t>(kObHistBins) + static_cast<size_t>(threadIdx.x);
-    out_gh[2 * base] = s_g[threadIdx.x];
-    out_gh[2 * base + 1] = s_h[threadIdx.x];
+    if constexpr (DET_FIXED) {
+      out_igh[2 * base] = static_cast<int64_t>(s_ig[threadIdx.x]);
+      out_igh[2 * base + 1] = CONST_HESS ? static_cast<int64_t>(s_c[threadIdx.x])
+                                         : static_cast<int64_t>(s_ih[threadIdx.x]);
+    } else {
+      out_gh[2 * base] = s_g[threadIdx.x];
+      out_gh[2 * base + 1] = s_h[threadIdx.x];
+    }
     out_c[base] = s_c[threadIdx.x];
     if (s_c[threadIdx.x] > 0) {
       out_bmin[base] = ObOrderedU64ToDouble(static_cast<uint64_t>(s_bin_min_u64[threadIdx.x]));
@@ -1186,6 +1400,7 @@ __global__ void ObNCCLProjBuildHistKernel(
   }
 }
 
+template <bool DET_FIXED>
 __global__ void ObNCCLProjScanHistKernel(
     const ObliqueLeafJob* __restrict__ leaf_jobs,
     const ObliqueProjSpec* __restrict__ projs,
@@ -1193,6 +1408,9 @@ __global__ void ObNCCLProjScanHistKernel(
     const double* __restrict__ global_zmax,
     const int32_t* __restrict__ global_nonfin,
     const double* __restrict__ hist_gh,
+    const int64_t* __restrict__ hist_igh,
+    const double inv_scale_g,
+    const double inv_scale_h,
     const int32_t* __restrict__ hist_c,
     const double* __restrict__ hist_bmin,
     const double* __restrict__ hist_bmax,
@@ -1215,23 +1433,41 @@ __global__ void ObNCCLProjScanHistKernel(
   const ObliqueProjSpec spec = projs[p_idx];
   const ObliqueLeafJob job = leaf_jobs[spec.leaf_job_idx];
   const size_t base = static_cast<size_t>(p_idx) * static_cast<size_t>(kObHistBins);
+  int64_t tot_ig = 0LL, tot_ih = 0LL;
+  if constexpr (DET_FIXED) {
+    for (int b = 0; b < kObHistBins; ++b) {
+      tot_ig += hist_igh[2 * (base + b)];
+      tot_ih += hist_igh[2 * (base + b) + 1];
+    }
+  }
   double lg = 0.0, lh = 0.0;
+  int64_t lig = 0LL, lih = 0LL;
   int32_t lc = 0;
   double best_gain = kMinScore;
   int best_b = -1;
   double best_lg = 0.0, best_lh = 0.0;
   int32_t best_lc = 0;
   for (int b = 0; b < kObHistBins - 1; ++b) {
-    lg += hist_gh[2 * (base + b)];
-    lh += hist_gh[2 * (base + b) + 1];
     lc += hist_c[base + b];
     const int32_t rc = job.count - lc;
-    const double rh = job.parent_h - lh;
+    double rg = 0.0, rh = 0.0;
+    if constexpr (DET_FIXED) {
+      lig += hist_igh[2 * (base + b)];
+      lih += hist_igh[2 * (base + b) + 1];
+      lg = static_cast<double>(lig) * inv_scale_g;
+      lh = static_cast<double>(lih) * inv_scale_h;
+      rg = static_cast<double>(tot_ig - lig) * inv_scale_g;
+      rh = static_cast<double>(tot_ih - lih) * inv_scale_h;
+    } else {
+      lg += hist_gh[2 * (base + b)];
+      lh += hist_gh[2 * (base + b) + 1];
+      rg = job.parent_g - lg;
+      rh = job.parent_h - lh;
+    }
     if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
         lh < min_sum_hess || rh < min_sum_hess) {
       continue;
     }
-    const double rg = job.parent_g - lg;
     const double delta =
         ObLeafGain(lg, lh, lc, job.parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) +
         ObLeafGain(rg, rh, rc, job.parent_out, lambda_l1, lambda_l2, max_delta, path_smooth, /*use_smoothing=*/true) -
@@ -1629,6 +1865,7 @@ void CUDASparseObliqueTrainer::Train(
 #endif
   if (!use_nccl && num_used_data <= 0) {
     tree->SetLeafOutput(0, 0.0);
+    tree->SyncLeafOutputFromHostToCUDA(stream);
     return;
   }
 
@@ -1644,43 +1881,70 @@ void CUDASparseObliqueTrainer::Train(
     d_block_left_cnt_.Resize(static_cast<size_t>(max_blocks));
     d_block_right_cnt_.Resize(static_cast<size_t>(max_blocks));
   }
+  if (d_block_gh_stats_.Size() < static_cast<size_t>(max_blocks) * 4u) {
+    d_block_gh_stats_.ResizeDiscard(static_cast<size_t>(max_blocks) * 4u);
+  }
+  if (d_block_nonfin_.Size() < static_cast<size_t>(max_blocks)) {
+    d_block_nonfin_.ResizeDiscard(static_cast<size_t>(max_blocks));
+  }
   if (d_child_stats_.Size() < 4) d_child_stats_.Resize(4);
   if (d_child_counts_.Size() < 2) d_child_counts_.Resize(2);
+  if (d_root_absmax_.Size() < 2) d_root_absmax_.Resize(2);
+  if (d_root_nonfin_.Size() < 1) d_root_nonfin_.Resize(1);
 
-  // Initialize d_indices_ and root gradient/hessian sums on GPU.
+  // Initialize d_indices_ and root gradient/hessian sums deterministically (zero FP atomics).
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_child_stats_.RawData(), 0, 4 * sizeof(double), stream));
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_child_counts_.RawData(), 0, 2 * sizeof(int32_t), stream));
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_root_absmax_.RawData(), 0, 2 * sizeof(double), stream));
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_root_nonfin_.RawData(), 0, sizeof(int32_t), stream));
   if (num_used_data > 0) {
     const int init_blocks = std::min<int>(max_blocks, 256);
     if (used_indices != nullptr) {
       if (is_constant_hessian) {
         ObInitIndicesAndRootKernel<true, true><<<init_blocks, kObBlockSize, 0, stream>>>(
             num_used_data, used_indices, gradients, hessians,
-            d_indices_.RawData(), d_child_stats_.RawData(), d_child_counts_.RawData());
+            d_indices_.RawData(), d_block_gh_stats_.RawData(), d_block_nonfin_.RawData(),
+            d_child_counts_.RawData());
       } else {
         ObInitIndicesAndRootKernel<true, false><<<init_blocks, kObBlockSize, 0, stream>>>(
             num_used_data, used_indices, gradients, hessians,
-            d_indices_.RawData(), d_child_stats_.RawData(), d_child_counts_.RawData());
+            d_indices_.RawData(), d_block_gh_stats_.RawData(), d_block_nonfin_.RawData(),
+            d_child_counts_.RawData());
       }
     } else {
       if (is_constant_hessian) {
         ObInitIndicesAndRootKernel<false, true><<<init_blocks, kObBlockSize, 0, stream>>>(
             num_used_data, nullptr, gradients, hessians,
-            d_indices_.RawData(), d_child_stats_.RawData(), d_child_counts_.RawData());
+            d_indices_.RawData(), d_block_gh_stats_.RawData(), d_block_nonfin_.RawData(),
+            d_child_counts_.RawData());
       } else {
         ObInitIndicesAndRootKernel<false, false><<<init_blocks, kObBlockSize, 0, stream>>>(
             num_used_data, nullptr, gradients, hessians,
-            d_indices_.RawData(), d_child_stats_.RawData(), d_child_counts_.RawData());
+            d_indices_.RawData(), d_block_gh_stats_.RawData(), d_block_nonfin_.RawData(),
+            d_child_counts_.RawData());
       }
     }
+    ObReduceRootBlocksKernel<<<1, kObBlockSize, 0, stream>>>(
+        init_blocks, d_block_gh_stats_.RawDataReadOnly(), d_block_nonfin_.RawDataReadOnly(),
+        d_child_stats_.RawData(), d_root_absmax_.RawData(), d_root_nonfin_.RawData());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
+
+  const bool want_det_fixed_hist =
+      FalcataPlan::Get().nonquant_deterministic &&
+      config->sparse_oblique_split_mode != std::string("exact");
 
 #ifdef USE_NCCL
   if (nccl_comm != nullptr) {
     NCCLGroupStart();
     NCCLAllReduce<double>(d_child_stats_.RawDataReadOnly(), d_child_stats_.RawData(),
                           2, ncclFloat64, ncclSum, nccl_comm, stream);
+    if (want_det_fixed_hist) {
+      NCCLAllReduce<double>(d_root_absmax_.RawDataReadOnly(), d_root_absmax_.RawData(),
+                            2, ncclFloat64, ncclMax, nccl_comm, stream);
+      NCCLAllReduce<int32_t>(d_root_nonfin_.RawDataReadOnly(), d_root_nonfin_.RawData(),
+                             1, ncclInt32, ncclMax, nccl_comm, stream);
+    }
     NCCLAllReduce<int32_t>(d_child_counts_.RawDataReadOnly(), d_child_counts_.RawData(),
                            1, ncclInt32, ncclSum, nccl_comm, stream);
     NCCLGroupEnd();
@@ -1688,14 +1952,37 @@ void CUDASparseObliqueTrainer::Train(
 #endif
 
   double root_gh[2] = {0.0, 0.0};
+  double root_absmax[2] = {0.0, 0.0};
+  int32_t root_nonfin = 0;
   int32_t global_root_c = 0;
   CopyFromCUDADeviceToHostAsync<double>(root_gh, d_child_stats_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
+  if (want_det_fixed_hist) {
+    CopyFromCUDADeviceToHostAsync<double>(root_absmax, d_root_absmax_.RawDataReadOnly(), 2, stream, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHostAsync<int32_t>(&root_nonfin, d_root_nonfin_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
+  }
   CopyFromCUDADeviceToHostAsync<int32_t>(&global_root_c, d_child_counts_.RawDataReadOnly(), 1, stream, __FILE__, __LINE__);
   SynchronizeCUDAStream(stream, __FILE__, __LINE__);
   if (global_root_c <= 0) {
     tree->SetLeafOutput(0, 0.0);
+    tree->SyncLeafOutputFromHostToCUDA(stream);
     return;
   }
+  if (want_det_fixed_hist && root_nonfin != 0) {
+    Log::Warning("CUDA sparse_oblique encountered non-finite gradients/hessians under "
+                 "nonquant_deterministic; falling back to FP64 histogram accumulation.");
+  }
+  const bool det_fixed_hist = (want_det_fixed_hist && root_nonfin == 0);
+  const bool det_g_nonzero = (root_absmax[0] > 0.0);
+  const bool det_h_nonzero = (!is_constant_hessian && root_absmax[1] > 0.0);
+  const int det_exp_g = (det_fixed_hist && det_g_nonzero)
+                            ? ObComputeFixedExp(root_absmax[0], static_cast<int64_t>(global_root_c))
+                            : 0;
+  const int det_exp_h = (det_fixed_hist && det_h_nonzero)
+                            ? ObComputeFixedExp(root_absmax[1], static_cast<int64_t>(global_root_c))
+                            : 0;
+  const double det_inv_scale_g = (det_fixed_hist && det_g_nonzero) ? std::ldexp(1.0, -det_exp_g) : 0.0;
+  const double det_inv_scale_h =
+      is_constant_hessian ? 1.0 : ((det_fixed_hist && det_h_nonzero) ? std::ldexp(1.0, -det_exp_h) : 0.0);
 
   // Build active numerical column descriptors for this tree (honoring feature_fraction).
   // Under NCCL, synchronize global min/max/mean/var across ranks so every rank sees the exact
@@ -2433,10 +2720,18 @@ void CUDASparseObliqueTrainer::Train(
             d_nccl_zmin_.ResizeDiscard(pc);
             d_nccl_zmax_.ResizeDiscard(pc);
             d_nccl_nonfin_.ResizeDiscard(pc);
-            d_nccl_hist_gh_.ResizeDiscard(2 * hbins);
             d_nccl_hist_c_.ResizeDiscard(hbins);
             d_nccl_hist_bmin_.ResizeDiscard(hbins);
             d_nccl_hist_bmax_.ResizeDiscard(hbins);
+          }
+          if (det_fixed_hist) {
+            if (d_nccl_hist_igh_.Size() < 2 * hbins) {
+              d_nccl_hist_igh_.ResizeDiscard(2 * hbins);
+            }
+          } else {
+            if (d_nccl_hist_gh_.Size() < 2 * hbins) {
+              d_nccl_hist_gh_.ResizeDiscard(2 * hbins);
+            }
           }
           ObNCCLProjMinMaxKernel<<<p_cnt, kObBlockSize, 0, stream>>>(
               d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
@@ -2451,26 +2746,53 @@ void CUDASparseObliqueTrainer::Train(
           NCCLAllReduce<int32_t>(d_nccl_nonfin_.RawDataReadOnly(), d_nccl_nonfin_.RawData(),
                                  pc, ncclInt32, ncclMax, nccl_comm, stream);
           NCCLGroupEnd();
-          if (is_constant_hessian) {
-            ObNCCLProjBuildHistKernel<true><<<p_cnt, kObBlockSize, 0, stream>>>(
+          if (det_fixed_hist) {
+            if (is_constant_hessian) {
+              ObNCCLProjBuildHistKernel<true, true><<<p_cnt, kObBlockSize, 0, stream>>>(
+                  d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
+                  gradients, hessians, d_cols_.RawDataReadOnly(),
+                  d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
+                  d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
+                  det_exp_g, det_exp_h, det_g_nonzero, det_h_nonzero,
+                  nullptr, d_nccl_hist_igh_.RawData(), d_nccl_hist_c_.RawData(),
+                  d_nccl_hist_bmin_.RawData(), d_nccl_hist_bmax_.RawData());
+            } else {
+              ObNCCLProjBuildHistKernel<false, true><<<p_cnt, kObBlockSize, 0, stream>>>(
+                  d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
+                  gradients, hessians, d_cols_.RawDataReadOnly(),
+                  d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
+                  d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
+                  det_exp_g, det_exp_h, det_g_nonzero, det_h_nonzero,
+                  nullptr, d_nccl_hist_igh_.RawData(), d_nccl_hist_c_.RawData(),
+                  d_nccl_hist_bmin_.RawData(), d_nccl_hist_bmax_.RawData());
+            }
+          } else if (is_constant_hessian) {
+            ObNCCLProjBuildHistKernel<true, false><<<p_cnt, kObBlockSize, 0, stream>>>(
                 d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
                 gradients, hessians, d_cols_.RawDataReadOnly(),
                 d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
                 d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
-                d_nccl_hist_gh_.RawData(), d_nccl_hist_c_.RawData(),
+                0, 0, false, false,
+                d_nccl_hist_gh_.RawData(), nullptr, d_nccl_hist_c_.RawData(),
                 d_nccl_hist_bmin_.RawData(), d_nccl_hist_bmax_.RawData());
           } else {
-            ObNCCLProjBuildHistKernel<false><<<p_cnt, kObBlockSize, 0, stream>>>(
+            ObNCCLProjBuildHistKernel<false, false><<<p_cnt, kObBlockSize, 0, stream>>>(
                 d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
                 gradients, hessians, d_cols_.RawDataReadOnly(),
                 d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
                 d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
-                d_nccl_hist_gh_.RawData(), d_nccl_hist_c_.RawData(),
+                0, 0, false, false,
+                d_nccl_hist_gh_.RawData(), nullptr, d_nccl_hist_c_.RawData(),
                 d_nccl_hist_bmin_.RawData(), d_nccl_hist_bmax_.RawData());
           }
           NCCLGroupStart();
-          NCCLAllReduce<double>(d_nccl_hist_gh_.RawDataReadOnly(), d_nccl_hist_gh_.RawData(),
-                                2 * hbins, ncclFloat64, ncclSum, nccl_comm, stream);
+          if (det_fixed_hist) {
+            NCCLAllReduce<int64_t>(d_nccl_hist_igh_.RawDataReadOnly(), d_nccl_hist_igh_.RawData(),
+                                   2 * hbins, ncclInt64, ncclSum, nccl_comm, stream);
+          } else {
+            NCCLAllReduce<double>(d_nccl_hist_gh_.RawDataReadOnly(), d_nccl_hist_gh_.RawData(),
+                                  2 * hbins, ncclFloat64, ncclSum, nccl_comm, stream);
+          }
           NCCLAllReduce<int32_t>(d_nccl_hist_c_.RawDataReadOnly(), d_nccl_hist_c_.RawData(),
                                  hbins, ncclInt32, ncclSum, nccl_comm, stream);
           NCCLAllReduce<double>(d_nccl_hist_bmin_.RawDataReadOnly(), d_nccl_hist_bmin_.RawData(),
@@ -2478,15 +2800,29 @@ void CUDASparseObliqueTrainer::Train(
           NCCLAllReduce<double>(d_nccl_hist_bmax_.RawDataReadOnly(), d_nccl_hist_bmax_.RawData(),
                                 hbins, ncclFloat64, ncclMax, nccl_comm, stream);
           NCCLGroupEnd();
-          ObNCCLProjScanHistKernel<<<p_cnt, 1, 0, stream>>>(
-              d_leaf_jobs_.RawDataReadOnly() + h_jobs.size(),
-              d_projs_.RawDataReadOnly() + p_beg,
-              d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
-              d_nccl_hist_gh_.RawDataReadOnly(), d_nccl_hist_c_.RawDataReadOnly(),
-              d_nccl_hist_bmin_.RawDataReadOnly(), d_nccl_hist_bmax_.RawDataReadOnly(),
-              config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
-              l1, l2, max_delta, ps, config->min_gain_to_split,
-              d_proj_best_.RawData() + p_beg);
+          if (det_fixed_hist) {
+            ObNCCLProjScanHistKernel<true><<<p_cnt, 1, 0, stream>>>(
+                d_leaf_jobs_.RawDataReadOnly() + h_jobs.size(),
+                d_projs_.RawDataReadOnly() + p_beg,
+                d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
+                nullptr, d_nccl_hist_igh_.RawDataReadOnly(), det_inv_scale_g, det_inv_scale_h,
+                d_nccl_hist_c_.RawDataReadOnly(),
+                d_nccl_hist_bmin_.RawDataReadOnly(), d_nccl_hist_bmax_.RawDataReadOnly(),
+                config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+                l1, l2, max_delta, ps, config->min_gain_to_split,
+                d_proj_best_.RawData() + p_beg);
+          } else {
+            ObNCCLProjScanHistKernel<false><<<p_cnt, 1, 0, stream>>>(
+                d_leaf_jobs_.RawDataReadOnly() + h_jobs.size(),
+                d_projs_.RawDataReadOnly() + p_beg,
+                d_nccl_zmin_.RawDataReadOnly(), d_nccl_zmax_.RawDataReadOnly(), d_nccl_nonfin_.RawDataReadOnly(),
+                d_nccl_hist_gh_.RawDataReadOnly(), nullptr, 1.0, 1.0,
+                d_nccl_hist_c_.RawDataReadOnly(),
+                d_nccl_hist_bmin_.RawDataReadOnly(), d_nccl_hist_bmax_.RawDataReadOnly(),
+                config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+                l1, l2, max_delta, ps, config->min_gain_to_split,
+                d_proj_best_.RawData() + p_beg);
+          }
         };
 
         auto launch_nccl_exact = [&](int p_beg, int p_cnt, int job_idx) {
@@ -2633,21 +2969,43 @@ void CUDASparseObliqueTrainer::Train(
         auto launch_range = [&](int p_beg, int p_cnt, int mode, int job_idx_for_large) {
           if (p_cnt <= 0) return;
           if (mode == 0) {
-            if (is_constant_hessian) {
-              ObFindBestProjHistKernel<true><<<p_cnt, kObBlockSize, 0, stream>>>(
+            if (det_fixed_hist) {
+              if (is_constant_hessian) {
+                ObFindBestProjHistKernel<true, true><<<p_cnt, kObBlockSize, 0, stream>>>(
+                    d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
+                    gradients, hessians, d_cols_.RawDataReadOnly(),
+                    d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
+                    config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+                    l1, l2, max_delta, ps, config->min_gain_to_split,
+                    det_exp_g, det_exp_h, det_g_nonzero, det_h_nonzero, det_inv_scale_g, det_inv_scale_h,
+                    d_proj_best_.RawData() + p_beg);
+              } else {
+                ObFindBestProjHistKernel<false, true><<<p_cnt, kObBlockSize, 0, stream>>>(
+                    d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
+                    gradients, hessians, d_cols_.RawDataReadOnly(),
+                    d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
+                    config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
+                    l1, l2, max_delta, ps, config->min_gain_to_split,
+                    det_exp_g, det_exp_h, det_g_nonzero, det_h_nonzero, det_inv_scale_g, det_inv_scale_h,
+                    d_proj_best_.RawData() + p_beg);
+              }
+            } else if (is_constant_hessian) {
+              ObFindBestProjHistKernel<true, false><<<p_cnt, kObBlockSize, 0, stream>>>(
                   d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
                   gradients, hessians, d_cols_.RawDataReadOnly(),
                   d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
                   config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
                   l1, l2, max_delta, ps, config->min_gain_to_split,
+                  0, 0, false, false, 1.0, 1.0,
                   d_proj_best_.RawData() + p_beg);
             } else {
-              ObFindBestProjHistKernel<false><<<p_cnt, kObBlockSize, 0, stream>>>(
+              ObFindBestProjHistKernel<false, false><<<p_cnt, kObBlockSize, 0, stream>>>(
                   d_indices_.RawDataReadOnly(), d_leaf_jobs_.RawDataReadOnly(),
                   gradients, hessians, d_cols_.RawDataReadOnly(),
                   d_projs_.RawDataReadOnly() + p_beg, d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
                   config->min_data_in_leaf, config->min_sum_hessian_in_leaf,
                   l1, l2, max_delta, ps, config->min_gain_to_split,
+                  0, 0, false, false, 1.0, 1.0,
                   d_proj_best_.RawData() + p_beg);
             }
           } else if (mode == 1) {
@@ -2852,7 +3210,7 @@ void CUDASparseObliqueTrainer::Train(
               d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
               n_terms, cur.threshold,
               d_go_left_.RawData(), d_block_left_cnt_.RawData(), d_block_right_cnt_.RawData(),
-              d_child_stats_.RawData(), d_child_counts_.RawData());
+              d_block_gh_stats_.RawData(), d_child_counts_.RawData());
         } else {
           ObEvalSplitMaskKernel<false><<<n_blocks, kObBlockSize, 0, stream>>>(
               d_indices_.RawDataReadOnly() + cur.begin, cur.count,
@@ -2861,8 +3219,10 @@ void CUDASparseObliqueTrainer::Train(
               d_term_col_.RawDataReadOnly(), d_term_weight_.RawDataReadOnly(),
               n_terms, cur.threshold,
               d_go_left_.RawData(), d_block_left_cnt_.RawData(), d_block_right_cnt_.RawData(),
-              d_child_stats_.RawData(), d_child_counts_.RawData());
+              d_block_gh_stats_.RawData(), d_child_counts_.RawData());
         }
+        ObReduceChildStatsKernel<<<1, kObBlockSize, 0, stream>>>(
+            n_blocks, d_block_gh_stats_.RawDataReadOnly(), d_child_stats_.RawData());
         CUDASUCCESS_OR_FATAL(cudaGetLastError());
       }
 

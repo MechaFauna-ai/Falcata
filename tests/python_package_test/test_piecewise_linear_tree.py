@@ -347,8 +347,6 @@ def test_gbdt_pl_validation_errors():
         ({"feature_contri": [1.0, 0.5, 1.0, 1.0]}, "feature_contri"),
         ({"missing_value_policy": "local_imputation"}, "missing_value_policy"),
     ]
-    if CUDA_ENABLED:
-        bad_cases.append(({"device_type": "cuda", "data_sample_strategy": "goss"}, "goss"))
 
     for extra, pattern in bad_cases:
         params = {
@@ -360,3 +358,34 @@ def test_gbdt_pl_validation_errors():
         params.update(extra)
         with pytest.raises(flc.basic.FalcataError, match=pattern):
             flc.train(params, flc.Dataset(X, label=y, params={"linear_tree": True}), num_boost_round=2)
+
+    if CUDA_ENABLED:
+        # CUDA linear_split_gain + GOSS must train cleanly and match CPU quality.
+        goss_base = {
+            "objective": "regression",
+            "data_sample_strategy": "goss",
+            "top_rate": 0.3,
+            "other_rate": 0.2,
+            "linear_tree": True,
+            "linear_split_gain": True,
+            "num_leaves": 7,
+            "learning_rate": 0.2,
+            "seed": 7,
+            "verbosity": -1,
+        }
+        bst_cpu_goss = flc.train(
+            {**goss_base, "device_type": "cpu"},
+            flc.Dataset(X, label=y, params={"linear_tree": True, "device_type": "cpu"}),
+            num_boost_round=10,
+        )
+        bst_cuda_goss = flc.train(
+            {**goss_base, "device_type": "cuda"},
+            flc.Dataset(X, label=y, params={"linear_tree": True, "device_type": "cuda"}),
+            num_boost_round=10,
+        )
+        p_cpu_goss = bst_cpu_goss.predict(X)
+        p_cuda_goss = bst_cuda_goss.predict(X)
+        assert np.all(np.isfinite(p_cuda_goss))
+        rmse_cpu = float(np.sqrt(np.mean((p_cpu_goss - y) ** 2)))
+        rmse_cuda = float(np.sqrt(np.mean((p_cuda_goss - y) ** 2)))
+        assert abs(rmse_cuda - rmse_cpu) < 0.25
