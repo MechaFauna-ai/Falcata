@@ -1,0 +1,275 @@
+{
+    "feature": "subbyte_features",
+    "hardware": {
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 285K",
+        "cpu_cores": 24,
+        "gpu": "NVIDIA GeForce RTX 5090, 32607 MiB",
+        "falcata_version": "1.5.0",
+        "xgboost_version": "3.5.0",
+        "numpy_version": "2.5.5"
+    },
+    "popcount_ablation": {
+        "cpu": {
+            "popcount_1": {
+                "train_median_s": 4.402829918079078,
+                "pred_sum": 34.27222773797036
+            },
+            "popcount_0": {
+                "train_median_s": 4.299120650975965,
+                "pred_sum": 34.27222773797036
+            },
+            "popcount_speedup": 0.9764448618200631,
+            "bit_identical": true
+        },
+        "cuda": {
+            "popcount_1": {
+                "train_median_s": 0.11892457096837461,
+                "pred_sum": 33.41604101460642
+            },
+            "popcount_0": {
+                "train_median_s": 0.10273419006261975,
+                "pred_sum": 33.41604101460642
+            },
+            "popcount_speedup": 0.8638600856499172,
+            "bit_identical": true
+        }
+    },
+    "workloads": [
+        {
+            "name": "Morgan_Fingerprints_HIV_41kx2k",
+            "n_rows": 41127,
+            "n_cols": 2048,
+            "bits": 1,
+            "methods": {
+                "falcata_1bit_packed_cpu": {
+                    "e2e_median_s": 4.431248459033668,
+                    "train_median_s": 4.429116366081871,
+                    "host_bin_mb": 10.046875,
+                    "mean_bits_per_val": 1.0,
+                    "bytes_per_val": 0.125,
+                    "max_diff_vs_8bit": 0.0
+                },
+                "falcata_8bit_cpu": {
+                    "e2e_median_s": 4.52480289794039,
+                    "train_median_s": 4.443476137006655,
+                    "host_bin_mb": 80.328125,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "falcata_1bit_packed_cuda": {
+                    "e2e_median_s": 0.1341546189505607,
+                    "train_median_s": 0.10677045898046345,
+                    "host_bin_mb": 10.046875,
+                    "mean_bits_per_val": 1.0,
+                    "bytes_per_val": 0.125,
+                    "max_diff_vs_8bit": 0.0
+                },
+                "falcata_8bit_cuda": {
+                    "e2e_median_s": 0.266745591070503,
+                    "train_median_s": 0.193892317940481,
+                    "host_bin_mb": 80.328125,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "xgboost_cpu": {
+                    "e2e_median_s": 2.2704302580095828,
+                    "train_median_s": 1.8833940150216222,
+                    "bytes_per_val": 1.0
+                },
+                "xgboost_cuda": {
+                    "e2e_median_s": 0.622662125970237,
+                    "train_median_s": 0.23425108892843127,
+                    "bytes_per_val": 1.0
+                }
+            }
+        },
+        {
+            "name": "1000G_chr22_PLINK_2.5kx50k",
+            "n_rows": 2504,
+            "n_cols": 50000,
+            "bits": 2,
+            "methods": {
+                "falcata_plink_bed_2bit_cpu": {
+                    "e2e_median_s": 16.798609919962473,
+                    "train_median_s": 16.04894476989284,
+                    "host_bin_mb": 30.1361083984375,
+                    "mean_bits_per_val": 2.0,
+                    "bytes_per_val": 0.25
+                },
+                "falcata_plink_pgen_2bit_cpu": {
+                    "e2e_median_s": 16.849803364952095,
+                    "train_median_s": 16.11500272003468,
+                    "host_bin_mb": 30.1361083984375,
+                    "mean_bits_per_val": 2.0,
+                    "bytes_per_val": 0.25
+                },
+                "falcata_8bit_cpu": {
+                    "e2e_median_s": 16.42380410002079,
+                    "train_median_s": 16.047019904013723,
+                    "host_bin_mb": 119.4000244140625,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "falcata_plink_bed_2bit_cuda": {
+                    "e2e_median_s": 1.632181938039139,
+                    "train_median_s": 0.8586608449695632,
+                    "host_bin_mb": 30.1361083984375,
+                    "mean_bits_per_val": 2.0,
+                    "bytes_per_val": 0.25
+                },
+                "falcata_plink_pgen_2bit_cuda": {
+                    "e2e_median_s": 1.6217793599935248,
+                    "train_median_s": 0.8427558609982952,
+                    "host_bin_mb": 30.1361083984375,
+                    "mean_bits_per_val": 2.0,
+                    "bytes_per_val": 0.25
+                },
+                "falcata_8bit_cuda": {
+                    "e2e_median_s": 1.1608579450985417,
+                    "train_median_s": 0.8493890590034425,
+                    "host_bin_mb": 119.4000244140625,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "xgboost_cpu": {
+                    "e2e_median_s": 23.274044499034062,
+                    "train_median_s": 22.68334708409384,
+                    "bytes_per_val": 1.0
+                },
+                "xgboost_cuda": {
+                    "e2e_median_s": 2.160381515044719,
+                    "train_median_s": 1.6087329799775034,
+                    "bytes_per_val": 1.0
+                }
+            }
+        },
+        {
+            "name": "BVBRC_AMR_kmers_10kx20k",
+            "n_rows": 10000,
+            "n_cols": 20000,
+            "bits": 1,
+            "methods": {
+                "falcata_1bit_packed_cpu": {
+                    "e2e_median_s": 9.131096819066443,
+                    "train_median_s": 8.958496206090786,
+                    "host_bin_mb": 23.956298828125,
+                    "mean_bits_per_val": 1.0,
+                    "bytes_per_val": 0.125
+                },
+                "falcata_8bit_cpu": {
+                    "e2e_median_s": 9.25285041204188,
+                    "train_median_s": 9.014382872032002,
+                    "host_bin_mb": 190.73486328125,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "falcata_1bit_packed_cuda": {
+                    "e2e_median_s": 0.5256596300750971,
+                    "train_median_s": 0.3359762419713661,
+                    "host_bin_mb": 23.956298828125,
+                    "mean_bits_per_val": 1.0,
+                    "bytes_per_val": 0.125
+                },
+                "falcata_8bit_cuda": {
+                    "e2e_median_s": 0.6746496829437092,
+                    "train_median_s": 0.4747586150187999,
+                    "host_bin_mb": 190.73486328125,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "xgboost_cpu": {
+                    "e2e_median_s": 11.352036176947877,
+                    "train_median_s": 10.439479488995858,
+                    "bytes_per_val": 1.0
+                },
+                "xgboost_cuda": {
+                    "e2e_median_s": 1.5769964079372585,
+                    "train_median_s": 0.6773491760250181,
+                    "bytes_per_val": 1.0
+                }
+            }
+        },
+        {
+            "name": "Mixed_GWAS_10kx10k2bit_plus_20cov",
+            "n_rows": 10000,
+            "n_cols": 10020,
+            "bits": 2,
+            "methods": {
+                "falcata_mixed_auto_cpu": {
+                    "e2e_median_s": 8.815915421000682,
+                    "train_median_s": 8.526798016973771,
+                    "host_bin_mb": 24.07073974609375,
+                    "mean_bits_per_val": 2.0119760479041915,
+                    "bytes_per_val": 0.25149700598802394
+                },
+                "falcata_8bit_cpu": {
+                    "e2e_median_s": 8.778149051941,
+                    "train_median_s": 8.530105219921097,
+                    "host_bin_mb": 95.55816650390625,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                },
+                "falcata_mixed_auto_cuda": {
+                    "e2e_median_s": 0.47963573900051415,
+                    "train_median_s": 0.22627174004446715,
+                    "host_bin_mb": 24.07073974609375,
+                    "mean_bits_per_val": 2.0119760479041915,
+                    "bytes_per_val": 0.25149700598802394
+                },
+                "falcata_8bit_cuda": {
+                    "e2e_median_s": 0.4314134259475395,
+                    "train_median_s": 0.2379641029983759,
+                    "host_bin_mb": 95.55816650390625,
+                    "mean_bits_per_val": 8.0,
+                    "bytes_per_val": 1.0
+                }
+            }
+        }
+    ],
+    "capacity_16gb_gpu": [
+        {
+            "bits_per_value": 1,
+            "bytes_per_value": 0.125,
+            "max_values_on_16gb_gpu": 115964116992,
+            "max_cols_at_100k_rows_on_16gb_gpu": 1159641,
+            "size_of_100kx1M_gb": 12.5,
+            "fits_100kx1M_on_16gb_gpu": true,
+            "empirical_100kx100k_1bit_load_s": 2.226355960010551,
+            "empirical_100kx100k_1bit_train10_s": 83.57218981406186,
+            "empirical_100kx100k_1bit_host_gb": 1.2504
+        },
+        {
+            "bits_per_value": 2,
+            "bytes_per_value": 0.25,
+            "max_values_on_16gb_gpu": 57982058496,
+            "max_cols_at_100k_rows_on_16gb_gpu": 579820,
+            "size_of_100kx1M_gb": 25.0,
+            "fits_100kx1M_on_16gb_gpu": false,
+            "empirical_100kx100k_1bit_load_s": null,
+            "empirical_100kx100k_1bit_train10_s": null,
+            "empirical_100kx100k_1bit_host_gb": null
+        },
+        {
+            "bits_per_value": 4,
+            "bytes_per_value": 0.5,
+            "max_values_on_16gb_gpu": 28991029248,
+            "max_cols_at_100k_rows_on_16gb_gpu": 289910,
+            "size_of_100kx1M_gb": 50.0,
+            "fits_100kx1M_on_16gb_gpu": false,
+            "empirical_100kx100k_1bit_load_s": null,
+            "empirical_100kx100k_1bit_train10_s": null,
+            "empirical_100kx100k_1bit_host_gb": null
+        },
+        {
+            "bits_per_value": 8,
+            "bytes_per_value": 1.0,
+            "max_values_on_16gb_gpu": 14495514624,
+            "max_cols_at_100k_rows_on_16gb_gpu": 144955,
+            "size_of_100kx1M_gb": 100.0,
+            "fits_100kx1M_on_16gb_gpu": false,
+            "empirical_100kx100k_1bit_load_s": null,
+            "empirical_100kx100k_1bit_train10_s": null,
+            "empirical_100kx100k_1bit_host_gb": null
+        }
+    ]
+}

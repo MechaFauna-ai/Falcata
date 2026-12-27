@@ -4,19 +4,51 @@
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
 #include "dense_bin.hpp"
+#include "dense_subbyte_bin.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace Falcata {
 
+template class DenseSubByteBin<1>;
+template class DenseSubByteBin<2>;
 template class DenseBin<uint8_t, true>;
 template class DenseBin<uint8_t, false>;
 template class DenseBin<uint16_t, false>;
 template class DenseBin<uint32_t, false>;
 
+namespace {
+// The narrowest storage CreateDenseBin picks. 1-bit and 2-bit storage is for datasets built from packed input
+// (Dataset::ConstructFromPreloadedSubByte); FALCATA_MIN_DENSE_BIN_BITS=1 or 2 also uses it for ordinary datasets.
+int MinDenseBinBits() {
+  const char* env = std::getenv("FALCATA_MIN_DENSE_BIN_BITS");
+  if (env != nullptr && env[0] != '\0') {
+    const int v = std::atoi(env);
+    if (v == 1 || v == 2 || v == 4 || v == 8) {
+      return v;
+    }
+  }
+  return 4;
+}
+}  // namespace
+
+Bin* Bin::CreateSubByteDenseBin(data_size_t num_data, int bits, bool zero_init) {
+  CHECK(bits == 1 || bits == 2);
+  if (bits == 1) {
+    return new DenseSubByteBin<1>(num_data, zero_init);
+  }
+  return new DenseSubByteBin<2>(num_data, zero_init);
+}
+
 Bin* Bin::CreateDenseBin(data_size_t num_data, int num_bin, bool zero_init) {
-  if (num_bin <= 16) {
+  const int min_bits = MinDenseBinBits();
+  if (num_bin <= 2 && min_bits <= 1) {
+    return new DenseSubByteBin<1>(num_data, zero_init);
+  } else if (num_bin <= 4 && min_bits <= 2) {
+    return new DenseSubByteBin<2>(num_data, zero_init);
+  } else if (num_bin <= 16 && min_bits <= 4) {
     return new DenseBin<uint8_t, true>(num_data, zero_init);
   } else if (num_bin <= 256) {
     return new DenseBin<uint8_t, false>(num_data, zero_init);

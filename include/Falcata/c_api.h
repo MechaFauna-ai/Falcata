@@ -11856,5 +11856,91 @@ FALCATA_C_EXPORT int FLC_RangerForestGetTreeInfo(
     uint8_t* out_is_cat_split,
     int32_t* out_leaf_count,
     double* out_node_values);
+/*!
+ * \brief Create a Dataset directly from a packed 1-bit or 2-bit byte buffer (e.g. ``np.packbits``)
+ *        without ever expanding values to bytes or floats on the host.
+ *
+ * \param data             Packed byte buffer
+ * \param nrow             Number of samples (rows)
+ * \param ncol             Number of features (columns)
+ * \param bits_per_value   Bit width per value: ``1`` (8 values/byte) or ``2`` (4 values/byte)
+ * \param row_major        ``1`` if each row is packed contiguously; ``0`` if each column is packed contiguously
+ * \param bitorder_msb     ``1`` for big-endian bit order (``np.packbits(..., bitorder='big')``); ``0`` for little-endian
+ * \param missing_code     For 2-bit inputs, raw code in ``{0,1,2,3}`` representing NaN (e.g. ``3``), or ``-1`` for none
+ * \param parameters       Optional Falcata Dataset parameters string (e.g. ``"device_type=cuda"``)
+ * \param[out] out         Created DatasetHandle
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromPackedBits(const uint8_t* data,
+                                                     int32_t nrow,
+                                                     int32_t ncol,
+                                                     int32_t bits_per_value,
+                                                     int32_t row_major,
+                                                     int32_t bitorder_msb,
+                                                     int32_t missing_code,
+                                                     const char* parameters,
+                                                     DatasetHandle* out);
+
+/*!
+ * \brief Create a Dataset directly from a PLINK 1 ``.bed`` file (+ optional ``.bim``/``.fam``)
+ *        without expanding 2-bit genotypes to bytes on the host.
+ *
+ * \param bed_path         Path to ``.bed`` file
+ * \param bim_path         Optional path to ``.bim`` file (NULL/"" to infer variant count from ``.bed`` size)
+ * \param fam_path         Optional path to ``.fam`` file (NULL/"" if ``n_samples`` is provided)
+ * \param n_samples        Sample count (``<= 0`` to infer from ``.fam``)
+ * \param n_variants       Variant count (``<= 0`` to infer from ``.bim`` or ``.bed`` file size)
+ * \param a1_dosage        ``0`` for ALT/A2 dosage (00->0, 10->1, 11->2, 01->NaN); ``1`` for A1 dosage (00->2, 10->1, 11->0)
+ * \param load_fam_label   ``1`` to load ``.fam`` column 6 phenotype as Dataset label when available; ``0`` to skip
+ * \param parameters       Optional Falcata Dataset parameters string
+ * \param[out] out         Created DatasetHandle
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkBed(const char* bed_path,
+                                                   const char* bim_path,
+                                                   const char* fam_path,
+                                                   int32_t n_samples,
+                                                   int32_t n_variants,
+                                                   int32_t a1_dosage,
+                                                   int32_t load_fam_label,
+                                                   const char* parameters,
+                                                   DatasetHandle* out);
+
+/*!
+ * \brief Create a Dataset directly from a PLINK 2 ``.pgen`` file (+ optional ``.pvar``/``.psam``)
+ *        without expanding 1-bit/2-bit genotypes to bytes on the host.
+ *
+ * \param pgen_path        Path to ``.pgen`` file
+ * \param pvar_path        Optional path to ``.pvar``/``.bim`` file for variant names/counts
+ * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts
+ * \param n_samples        Sample count (``<= 0`` to read from ``.pgen`` header or ``.psam``)
+ * \param n_variants       Variant count (``<= 0`` to read from ``.pgen`` header or ``.pvar``)
+ * \param parameters       Optional Falcata Dataset parameters string
+ * \param[out] out         Created DatasetHandle
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkPgen(const char* pgen_path,
+                                                    const char* pvar_path,
+                                                    const char* psam_path,
+                                                    int32_t n_samples,
+                                                    int32_t n_variants,
+                                                    const char* parameters,
+                                                    DatasetHandle* out);
+
+/*!
+ * \brief Query per-feature bin bit widths (1, 2, 4, 8, 16, 32; 0 if sparse/unused) and total host bin bytes.
+ *
+ * \param handle              DatasetHandle
+ * \param[out] out_bit_widths Buffer of length >= ``num_total_features`` (may be NULL to query bytes only)
+ * \param buffer_len          Length of ``out_bit_widths``
+ * \param[out] out_num_features Optional output total feature count
+ * \param[out] out_host_bytes Optional output total host bin bytes
+ * \return 0 on success, -1 on error
+ */
+FALCATA_C_EXPORT int FLC_DatasetGetFeatureBitWidths(DatasetHandle handle,
+                                                    uint8_t* out_bit_widths,
+                                                    int32_t buffer_len,
+                                                    int32_t* out_num_features,
+                                                    uint64_t* out_host_bytes);
 
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

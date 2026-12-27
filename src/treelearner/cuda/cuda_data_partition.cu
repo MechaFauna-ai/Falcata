@@ -26,6 +26,20 @@ namespace Falcata {
 // A column stored two rows per byte (kNibbleColumnBitType). Indexing it looks
 // like indexing an array, so the split kernels take a reader rather than an
 // element pointer and work unchanged for both.
+struct Bit1ColumnReader {
+  const uint8_t* data;
+  __device__ __forceinline__ uint8_t operator[](const data_size_t index) const {
+    return static_cast<uint8_t>((data[index >> 3] >> (index & 7)) & 0x1);
+  }
+};
+
+struct Bit2ColumnReader {
+  const uint8_t* data;
+  __device__ __forceinline__ uint8_t operator[](const data_size_t index) const {
+    return static_cast<uint8_t>((data[index >> 2] >> ((index & 3) << 1)) & 0x3);
+  }
+};
+
 struct NibbleColumnReader {
   const uint8_t* data;
   __device__ __forceinline__ uint8_t operator[](const data_size_t index) const {
@@ -416,7 +430,15 @@ void CUDADataPartition::LaunchGenDataToLeftBitVectorKernel(
   const data_size_t* data_indices_in_leaf = cuda_data_indices_.RawData() + leaf_data_start;
   const void* column_data_pointer = cuda_column_data_->GetColumnData(column_index);
 
-  if (bit_type == kNibbleColumnBitType) {
+  if (bit_type == kBit1ColumnBitType) {
+    const Bit1ColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
+    LaunchGenDataToLeftBitVectorKernelInner<Bit1ColumnReader>(GenBitVector_ARGS, split_flags);
+    LaunchUpdateDataIndexToLeafIndexKernel<Bit1ColumnReader>(UpdateDataIndexToLeafIndex_ARGS, split_flags);
+  } else if (bit_type == kBit2ColumnBitType) {
+    const Bit2ColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
+    LaunchGenDataToLeftBitVectorKernelInner<Bit2ColumnReader>(GenBitVector_ARGS, split_flags);
+    LaunchUpdateDataIndexToLeafIndexKernel<Bit2ColumnReader>(UpdateDataIndexToLeafIndex_ARGS, split_flags);
+  } else if (bit_type == kNibbleColumnBitType) {
     // two rows per byte: hand the kernels a reader instead of a pointer
     const NibbleColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
     LaunchGenDataToLeftBitVectorKernelInner<NibbleColumnReader>(GenBitVector_ARGS, split_flags);
@@ -537,7 +559,25 @@ void CUDADataPartition::LaunchGenDataToLeftBitVectorCategoricalKernel(
   const uint32_t most_freq_bin = cuda_column_data_->feature_most_freq_bin(split_feature_index);
   const void* column_data_pointer = cuda_column_data_->GetColumnData(column_index);
   const int8_t mfb_offset = static_cast<int8_t>(most_freq_bin == 0);
-  if (bit_type == kNibbleColumnBitType) {
+  if (bit_type == kBit1ColumnBitType) {
+    const Bit1ColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
+    if (is_single_feature_in_column) {
+      GenDataToLeftBitVectorKernel_Categorical<Bit1ColumnReader, false><<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_Categorical_ARGS);
+      UpdateDataIndexToLeafIndexKernel_Categorical<Bit1ColumnReader, false><<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(UpdateDataIndexToLeafIndex_Categorical_ARGS);
+    } else {
+      GenDataToLeftBitVectorKernel_Categorical<Bit1ColumnReader, true><<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_Categorical_ARGS);
+      UpdateDataIndexToLeafIndexKernel_Categorical<Bit1ColumnReader, true><<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(UpdateDataIndexToLeafIndex_Categorical_ARGS);
+    }
+  } else if (bit_type == kBit2ColumnBitType) {
+    const Bit2ColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
+    if (is_single_feature_in_column) {
+      GenDataToLeftBitVectorKernel_Categorical<Bit2ColumnReader, false><<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_Categorical_ARGS);
+      UpdateDataIndexToLeafIndexKernel_Categorical<Bit2ColumnReader, false><<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(UpdateDataIndexToLeafIndex_Categorical_ARGS);
+    } else {
+      GenDataToLeftBitVectorKernel_Categorical<Bit2ColumnReader, true><<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_Categorical_ARGS);
+      UpdateDataIndexToLeafIndexKernel_Categorical<Bit2ColumnReader, true><<<grid_dim_, block_dim_, 0, cuda_streams_[3]>>>(UpdateDataIndexToLeafIndex_Categorical_ARGS);
+    }
+  } else if (bit_type == kNibbleColumnBitType) {
     const NibbleColumnReader column_data{reinterpret_cast<const uint8_t*>(column_data_pointer)};
     if (is_single_feature_in_column) {
       GenDataToLeftBitVectorKernel_Categorical<NibbleColumnReader, false><<<grid_dim_, block_dim_, 0, cuda_streams_[0]>>>(GenBitVector_Categorical_ARGS);
@@ -1105,6 +1145,12 @@ __device__ __forceinline__ uint32_t HybridLoadBin(
     // 8-bit row-major source (split_packed_read8): this column's byte of row 0, rows packed_row_stride apart
     return static_cast<uint32_t>(static_cast<const uint8_t*>(d.column_data)[
       static_cast<size_t>(global_data_index) * static_cast<size_t>(d.packed_row_stride)]);
+  } else if (d.bit_type == kBit1ColumnBitType) {
+    const uint8_t packed = static_cast<const uint8_t*>(d.column_data)[global_data_index >> 3];
+    return static_cast<uint32_t>((packed >> (global_data_index & 7)) & 0x1u);
+  } else if (d.bit_type == kBit2ColumnBitType) {
+    const uint8_t packed = static_cast<const uint8_t*>(d.column_data)[global_data_index >> 2];
+    return static_cast<uint32_t>((packed >> ((global_data_index & 3) << 1)) & 0x3u);
   } else if (d.bit_type == kNibbleColumnBitType) {
     // flat nibble-packed column: two rows per byte, alternating nibble
     const uint8_t packed = static_cast<const uint8_t*>(d.column_data)[global_data_index >> 1];
@@ -3515,7 +3561,8 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
   if (!tree->HasDatasetScoringMetadata()) {
     return false;
   }
-  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->bit_type() != 8 ||
+  if (row_data->is_sparse() || row_data->is_4bit_packed() || row_data->subbyte_columns_only() ||
+      row_data->bit_type() != 8 ||
       row_data->num_feature_partitions() != 1 || row_data->NumLargeBinPartition() != 0) {
     return false;
   }

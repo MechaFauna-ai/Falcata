@@ -848,6 +848,7 @@ set(
       src/conformal/conformal.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
+      src/io/bio_packed_io.cpp
       src/io/dense_bin.cpp
       src/io/file_io.cpp
       src/io/json11.cpp
@@ -985,6 +986,7 @@ set(
       src/treelearner/cuda/cuda_honest_tree.cu
       src/treelearner/cuda/cuda_gradient_discretizer.cu
       src/treelearner/cuda/cuda_histogram_constructor.cu
+      src/treelearner/cuda/cuda_subbyte_hist.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5.cu
       src/treelearner/cuda/cuda_histogram_constructor_pair_joint_code5_dl.cu
@@ -1107,6 +1109,7 @@ set(
     src/c_api_fit_many.cpp
     src/c_api_many_target.cpp
     src/c_api_causal.cpp
+    src/c_api_bio_io.cpp
     src/c_api_survival_forest.cpp
     src/c_api_ranger.cpp
     src/c_api_catset.cpp

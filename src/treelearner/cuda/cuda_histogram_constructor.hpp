@@ -2002,6 +2002,14 @@ class CUDAHistogramConstructor {
   int max_depth_ = -1;
   /*! \brief resolves whether original 8-bit CUDAColumnData columns can serve the 8-bit compact fill */
   void InitDense8BitColPtrs(const Dataset* train_data);
+  /*! \brief initializes direct per-column sub-byte (1/2/4/8-bit) GPU histogram state when active */
+  void InitSubByteDirect(const Dataset* train_data, const TrainingShareStates* share_state);
+  bool subbyte_col_direct_ = false;
+  int sb_num_columns_ = 0;
+  CUDAVector<const uint8_t*> d_sb_col_ptrs_;
+  CUDAVector<uint8_t> d_sb_col_bt_;
+  CUDAVector<uint32_t> d_sb_col_hist_off_;
+  CUDAVector<uint32_t> d_sb_col_num_bin_;
   /*! \brief resolves the non-quantized construct and storage layout after InitNonquantFixed */
   void DecideNonquantHistograms();
   // widest partition's bin count and per-instance dynamic shared-memory opt-in records (NqBatchedSmem),

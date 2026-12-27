@@ -31,6 +31,7 @@
 #include "cuda_meta_batch.hpp"
 #include "cuda_nonquant_fixed.cuh"
 #include "cuda_pdl_launch.hpp"
+#include "cuda_subbyte_hist.hpp"
 
 #include "cuda_histogram_constructor_kernels.cuh"
 
@@ -1373,6 +1374,29 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernel(
   const CUDALeafSplitsStruct* cuda_smaller_leaf_splits,
   const data_size_t num_data_in_smaller_leaf,
   const uint8_t num_bits_in_histogram_bins) {
+  if (subbyte_col_direct_) {
+    SubByteHistLaunchArgs sb_args{};
+    sb_args.col_ptrs = d_sb_col_ptrs_.RawDataReadOnly();
+    sb_args.col_bit_types = d_sb_col_bt_.RawDataReadOnly();
+    sb_args.col_hist_offsets = d_sb_col_hist_off_.RawDataReadOnly();
+    sb_args.col_num_bins = d_sb_col_num_bin_.RawDataReadOnly();
+    sb_args.col_used_bytree = any_feature_unused_bytree_ ? column_used_bytree_device() : nullptr;
+    sb_args.num_columns = sb_num_columns_;
+    sb_args.num_data = num_data_;
+    sb_args.min_data_in_leaf = static_cast<data_size_t>(min_data_in_leaf_);
+    sb_args.min_sum_hessian_in_leaf = min_sum_hessian_in_leaf_;
+    sb_args.use_quantized_grad = use_quantized_grad_;
+    sb_args.hist_fp32 = hist_fp32_;
+    sb_args.nq_fixed = false;
+    sb_args.cuda_gradients = cuda_gradients_;
+    sb_args.cuda_hessians = cuda_hessians_;
+    sb_args.cuda_quant_gh = use_quantized_grad_ ? reinterpret_cast<const int32_t*>(cuda_gradients_) : nullptr;
+    sb_args.cuda_nq_fixed_gh = nullptr;
+    sb_args.cuda_nq_scale = nullptr;
+    sb_args.stream = current_stream();
+    LaunchSubByteConstructLeaf(sb_args, cuda_smaller_leaf_splits, num_data_in_smaller_leaf, num_bits_in_histogram_bins);
+    return;
+  }
   if (colmajor_direct_ && use_quantized_grad_) {
     // the quantized per-leaf construct (classic loop, hybrid per-pair fallback, leaf-wise tail) has no compact-view
     // branch: it reads every column of the row-major layout. The tree learner picks the mask regime where its trees
@@ -3303,6 +3327,34 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernel(
   // (nq_fixed_kernel_launched_): only then are the words converted in place (a device level's convert is guarded
   // by the level's live pairs)
   nq_fixed_kernel_launched_ = false;
+  if (subbyte_col_direct_) {
+    const bool use_nq_fixed = !use_quantized_grad_ && NonquantFixedActive();
+    SubByteHistLaunchArgs sb_args{};
+    sb_args.col_ptrs = d_sb_col_ptrs_.RawDataReadOnly();
+    sb_args.col_bit_types = d_sb_col_bt_.RawDataReadOnly();
+    sb_args.col_hist_offsets = d_sb_col_hist_off_.RawDataReadOnly();
+    sb_args.col_num_bins = d_sb_col_num_bin_.RawDataReadOnly();
+    sb_args.col_used_bytree = any_feature_unused_bytree_ ? column_used_bytree_device() : nullptr;
+    sb_args.num_columns = sb_num_columns_;
+    sb_args.num_data = num_data_;
+    sb_args.min_data_in_leaf = static_cast<data_size_t>(min_data_in_leaf_);
+    sb_args.min_sum_hessian_in_leaf = min_sum_hessian_in_leaf_;
+    sb_args.use_quantized_grad = use_quantized_grad_;
+    sb_args.hist_fp32 = hist_fp32_;
+    sb_args.nq_fixed = use_nq_fixed;
+    sb_args.cuda_gradients = cuda_gradients_;
+    sb_args.cuda_hessians = cuda_hessians_;
+    sb_args.cuda_quant_gh = use_quantized_grad_ ? reinterpret_cast<const int32_t*>(cuda_gradients_) : nullptr;
+    sb_args.cuda_nq_fixed_gh = (use_nq_fixed && nq_fixed_prescale_valid_) ? cuda_nonquant_fixed_gh_.RawDataReadOnly() : nullptr;
+    sb_args.cuda_nq_scale = use_nq_fixed ? nq_scale_.RawDataReadOnly() : nullptr;
+    sb_args.stream = cuda_stream_;
+    LaunchSubByteConstructBatched(sb_args, pair_descs, num_pairs, max_num_data_in_smaller_leaf);
+    if (use_nq_fixed) {
+      nq_fixed_kernel_launched_ = true;
+      LaunchConvertFixedHistBatched(pair_descs, num_pairs);
+    }
+    return;
+  }
   if (use_quantized_grad_) {
     if (!((cuda_row_data_->shared_hist_size() == DP_SHARED_HIST_SIZE && gpu_use_dp_) ||
           (cuda_row_data_->shared_hist_size() == SP_SHARED_HIST_SIZE && !gpu_use_dp_))) {
@@ -3344,6 +3396,9 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernel(
 }
 
 bool CUDAHistogramConstructor::DeviceLevelConstructSupported() {
+  if (subbyte_col_direct_) {
+    return false;
+  }
   // the dense batched kernels (quantized and non-quantized) and the pair-joint family take the device block map
   return SupportsBatchedLevel();
 }

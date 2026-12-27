@@ -221,6 +221,10 @@
 %ignore FLC_CompiledNativeFree;
 %ignore FLC_CompiledNativePredictFloat32;
 %ignore FLC_ManyTargetImportance;
+%ignore FLC_DatasetCreateFromPackedBits;
+%ignore FLC_DatasetCreateFromPlinkBed;
+%ignore FLC_DatasetCreateFromPlinkPgen;
+%ignore FLC_DatasetGetFeatureBitWidths;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

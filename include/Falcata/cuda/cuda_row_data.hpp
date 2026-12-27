@@ -134,6 +134,9 @@ class CUDARowData {
   void RequestDense4BitColumnsOnly(bool columns_only) { request_columns_only_ = columns_only; }
   /*! \brief whether Init left the 4-bit row-major matrix off the device; GetBin is fatal then */
   bool dense_4bit_columns_only() const { return dense_4bit_columns_only_; }
+  /*! \brief whether Init left the row-major matrix off the device because 1-bit/2-bit sub-byte
+   *  columns are served directly from CUDAColumnData (zero duplicate row-major VRAM). */
+  bool subbyte_columns_only() const { return subbyte_columns_only_; }
   /*! \brief device bytes of the 4-bit packed row-major layout (packed row widths x rows) */
   size_t dense_4bit_bytes() const {
     return packed_partition_byte_offsets_.empty() ? 0 :
@@ -277,6 +280,8 @@ class CUDARowData {
   bool request_columns_only_ = false;
   /*! \brief the 4-bit row-major matrix is not on the device (see dense_4bit_columns_only()) */
   bool dense_4bit_columns_only_ = false;
+  /*! \brief sub-byte 1-bit/2-bit column-direct mode: no row-major matrix allocated on device */
+  bool subbyte_columns_only_ = false;
   /*! \brief whether Init() used on-device GPU transpose from CUDAColumnData */
   bool used_device_transpose_ = false;
   /*! \brief the Dataset's column buffers (host) the views are built from */

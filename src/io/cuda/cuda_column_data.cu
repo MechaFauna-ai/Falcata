@@ -46,7 +46,27 @@ __global__ void CopySubrowKernel_ColumnData(
         continue;
       }
       const uint8_t bit_type = cuda_column_bit_type[column_index];
-      if (bit_type == kNibbleColumnBitType) {
+      if (bit_type == kBit1ColumnBitType) {
+        if ((local_data_index & 7) == 0) {
+          uint8_t packed = 0u;
+          for (int k = 0; k < 8 && (local_data_index + k) < num_used_indices; ++k) {
+            const data_size_t src_idx = cuda_used_indices[local_data_index + k];
+            const uint8_t b = static_cast<uint8_t>((in_column_data[src_idx >> 3] >> (src_idx & 7)) & 0x1u);
+            packed = static_cast<uint8_t>(packed | (b << k));
+          }
+          out_column_data[local_data_index >> 3] = packed;
+        }
+      } else if (bit_type == kBit2ColumnBitType) {
+        if ((local_data_index & 3) == 0) {
+          uint8_t packed = 0u;
+          for (int k = 0; k < 4 && (local_data_index + k) < num_used_indices; ++k) {
+            const data_size_t src_idx = cuda_used_indices[local_data_index + k];
+            const uint8_t b = static_cast<uint8_t>((in_column_data[src_idx >> 2] >> ((src_idx & 3) << 1)) & 0x3u);
+            packed = static_cast<uint8_t>(packed | (b << (k << 1)));
+          }
+          out_column_data[local_data_index >> 2] = packed;
+        }
+      } else if (bit_type == kNibbleColumnBitType) {
         // Two output rows share a byte, so let the even thread compose both
         // nibbles and write once -- the alternative is two threads writing the
         // same byte.
@@ -122,7 +142,11 @@ __device__ __forceinline__ void LoadColumnTileToShared(
         const uint8_t* ptr = d_col_ptrs[gcol];
         const uint8_t bt = d_col_bit_types[gcol];
         BIN_TYPE val = 0;
-        if (bt == kNibbleColumnBitType) {
+        if (bt == kBit1ColumnBitType) {
+          val = static_cast<BIN_TYPE>((ptr[r_read >> 3] >> (r_read & 7)) & 0x1u);
+        } else if (bt == kBit2ColumnBitType) {
+          val = static_cast<BIN_TYPE>((ptr[r_read >> 2] >> ((r_read & 3) << 1)) & 0x3u);
+        } else if (bt == kNibbleColumnBitType) {
           val = static_cast<BIN_TYPE>((ptr[r_read >> 1] >> ((r_read & 1) << 2)) & 0xf);
         } else if (bt == 8) {
           val = static_cast<BIN_TYPE>(ptr[r_read]);
