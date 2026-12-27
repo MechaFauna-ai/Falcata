@@ -2389,13 +2389,13 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
  * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
  *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex,
  *                    11=caruana_pr_auc_calibrated, 12=caruana_auc_calibrated, 13=pr_auc_blend, 14=auc_blend,
- *                    15=roc_auc_optimal
+ *                    15=roc_auc_optimal, 16=rank_mean
  * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
  * \param num_alphas Number of alpha candidates (0 uses default grid)
  * \param top_k Number of top families for ``method_kind == 3``
  * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]`` and ``[11, 15]``
  * \param fit_intercept Non-zero to fit an additive intercept term
- * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary only)
+ * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary non-rank methods only; skipped for ``method_kind == 16``)
  * \param threshold_beta Positive beta parameter for F-beta threshold optimization
  * \param member_handles Optional length-``num_members`` array of trained Booster handles to merge
  * \param member_family_ids Optional length-``num_members`` family index ``[0, n_families)`` per member
@@ -2405,9 +2405,9 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
  * \param[out] out_weights Pre-allocated length-``n_families`` array receiving fitted family weights
  * \param[out] out_intercept Optional output receiving fitted intercept
  * \param[out] out_best_alpha Optional output receiving selected alpha (NaN if non-CV method)
- * \param[out] out_oof_loss Optional output receiving combined OOF metric (RMSE or binary logloss)
- * \param[out] out_pred_space Optional output: 0=raw (additive margin/regression), 1=prob (probability space)
- * \param[out] out_threshold_stats Optional 4-double buffer ``[threshold, score, precision, recall]``
+ * \param[out] out_oof_loss Optional output receiving combined OOF metric (RMSE, binary logloss, or ``1 - ROC-AUC`` for ``rank_mean``)
+ * \param[out] out_pred_space Optional output: 0=raw (additive margin/regression), 1=prob (probability space), 2=rank (rank-normalized diagnostic space)
+ * \param[out] out_threshold_stats Optional 4-double buffer ``[threshold, score, precision, recall]`` (filled with NaN when ``method_kind == 16``)
  * \param[out] out_merged_booster Optional output merged Booster handle (set to nullptr when not raw space)
  * \return 0 when succeed, -1 when failure happens
  */
@@ -7892,6 +7892,81 @@ FALCATA_C_EXPORT int FLC_EnsembleScoreStage1OOF(
     double sigmoid,
     int num_threads,
     double* out_losses);
+
+/*!
+ * \brief Exact tie-averaged column-wise rank normalization to ``[0, 1]`` in OpenMP C++.
+ *
+ * Each column of the row-major ``(n_rows, n_cols)`` float64 matrix ``X`` is sorted independently
+ * in ascending order (with ``-0.0`` canonicalized to ``+0.0``) and assigned tie-averaged
+ * normalized ranks ``0.5 * (start + end - 1) / (n_rows - 1)``. Constant columns with
+ * ``n_rows >= 2`` receive ``0.5``; single-row inputs (``n_rows == 1``) receive ``0.0``; NaN values
+ * are placed after all non-NaN entries in original row order without tie-grouping (matching NumPy
+ * mergesort and ``FLC_EnsembleAggregatePredictions``). Safe for in-place execution (``X == out``).
+ *
+ * \param X           Row-major ``(n_rows, n_cols)`` float64 input matrix (may be nullptr if ``n_rows == 0`` or ``n_cols == 0``)
+ * \param n_rows      Number of rows (>= 0)
+ * \param n_cols      Number of columns (>= 0)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out    Pre-allocated row-major ``(n_rows, n_cols)`` float64 output buffer
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RankNormalizeCols(
+    const double* X,
+    int64_t n_rows,
+    int n_cols,
+    int num_threads,
+    double* out);
+
+/*!
+ * \brief Evaluate a single OOF prediction vector/matrix loss natively in C++.
+ *
+ * Supports regression RMSE, binary logloss (both raw logit via numerically stable softplus and
+ * probability via ``[1e-15, 1 - 1e-15]`` clipped log), binary exact tie-aware ``1 - ROC-AUC`` and
+ * ``1 - PR-AUC``, and multiclass raw-logit logloss (row-wise log-sum-exp over ``(n_rows, num_classes)``),
+ * all with optional non-negative ``sample_weight``. Any non-finite value in ``preds`` (including on
+ * zero-weight rows) yields ``+inf`` in ``*out_loss``.
+ *
+ * \param preds         Row-major float64 predictions: length ``n_rows`` for regression/binary or
+ *                      ``(n_rows, num_classes)`` for multiclass raw logits
+ * \param y             Target labels of length ``n_rows`` (finite; integer in ``[0, num_classes)`` for multiclass)
+ * \param sample_weight Optional non-negative sample weights of length ``n_rows`` with positive sum (may be nullptr)
+ * \param n_rows        Number of rows (>= 1)
+ * \param num_classes   Number of classes (>= 2 when ``task_kind == 2``, ignored for scalar tasks)
+ * \param task_kind     0 = regression, 1 = binary, 2 = multiclass
+ * \param is_prob       0 = raw margin / regression value, 1 = probability (binary ``task_kind == 1`` only)
+ * \param metric_kind   0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss
+ * \param[out] out_loss Output scalar loss value
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleEvalOOFLoss(
+    const double* preds,
+    const double* y,
+    const double* sample_weight,
+    int64_t n_rows,
+    int num_classes,
+    int task_kind,
+    int is_prob,
+    int metric_kind,
+    double* out_loss);
+
+/*!
+ * \brief Round-robin interleave candidate family positions across structural archetypes, placing deferred items last.
+ *
+ * Non-deferred items (``is_deferred == nullptr || is_deferred[i] == 0``) are grouped by
+ * ``archetype_ids[i]`` in first-seen archetype order and emitted one per bucket per round-robin
+ * pass. Deferred items (e.g. slow DART families) are appended afterward in their original order.
+ *
+ * \param archetype_ids Structural archetype ID per item of length ``n_items`` (may be nullptr if ``n_items == 0``)
+ * \param is_deferred   Optional length-``n_items`` byte flag array (non-zero defers item to end; may be nullptr)
+ * \param n_items       Number of candidate items (>= 0)
+ * \param[out] out_order Pre-allocated length-``n_items`` int32 array receiving permuted item positions
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleInterleaveByArchetype(
+    const int32_t* archetype_ids,
+    const uint8_t* is_deferred,
+    int n_items,
+    int32_t* out_order);
 
 typedef void* CausalForestHandle;  /*!< \brief Handle of CausalForest / UpliftForest. */
 

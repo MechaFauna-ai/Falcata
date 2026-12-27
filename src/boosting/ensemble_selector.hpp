@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -24,7 +25,11 @@ namespace Falcata {
 namespace detail {
 
 inline int EffectiveSelectorThreads(int num_threads) {
-  return (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  int nt = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  if (FLC_MAX_NUM_THREADS > 0 && nt > FLC_MAX_NUM_THREADS) {
+    nt = FLC_MAX_NUM_THREADS;
+  }
+  return std::max(1, nt);
 }
 
 /*!
@@ -106,22 +111,28 @@ struct RankRadixWorkspace {
   std::vector<RankRadixPair> b;
 };
 
-inline uint64_t DoubleToDescSortKey(double v) {
+inline uint64_t DoubleToAscSortKey(double v) {
   // Canonicalize -0.0 to +0.0 so both map to the exact same tie-equal key.
   if (v == 0.0) {
     v = 0.0;
   }
   uint64_t u = 0;
   std::memcpy(&u, &v, sizeof(u));
-  const uint64_t asc = (u >> 63) ? ~u : (u ^ (uint64_t{1} << 63));
-  return ~asc;
+  return (u >> 63) ? ~u : (u ^ (uint64_t{1} << 63));
+}
+
+inline uint64_t DoubleToDescSortKey(double v) {
+  return ~DoubleToAscSortKey(v);
 }
 
 /*!
- * \brief Exact 6-pass 11-bit LSD radix sort of IEEE-754 float64 descending keys.
+ * \brief Exact 6-pass 11-bit LSD radix sort of 64-bit unsigned keys in ascending order.
  *        Skips passes where all keys share the same 11-bit digit. Returns pointer to sorted buffer.
  */
-inline const RankRadixPair* RadixSortDescPairs(RankRadixPair* src, RankRadixPair* dst, size_t n) {
+inline const RankRadixPair* RadixSortPairs(RankRadixPair* src, RankRadixPair* dst, size_t n) {
+  if (n == 0) {
+    return src;
+  }
   constexpr int kPasses = 6;
   constexpr int kBits = 11;
   constexpr size_t kBuckets = size_t{1} << kBits;
@@ -188,7 +199,7 @@ inline double ComputeNegROCAUC(const double* scores,
         w->a[i] = {DoubleToDescSortKey(scores[i]), static_cast<uint32_t>(i)};
       }
     }
-    const RankRadixPair* sorted = RadixSortDescPairs(w->a.data(), w->b.data(), nu);
+    const RankRadixPair* sorted = RadixSortPairs(w->a.data(), w->b.data(), nu);
     double total_pos = 0.0;
     double total_neg = 0.0;
     double tp = 0.0;
@@ -311,7 +322,7 @@ inline double ComputeNegPRAUC(const double* scores,
         w->a[i] = {DoubleToDescSortKey(scores[i]), static_cast<uint32_t>(i)};
       }
     }
-    const RankRadixPair* sorted = RadixSortDescPairs(w->a.data(), w->b.data(), nu);
+    const RankRadixPair* sorted = RadixSortPairs(w->a.data(), w->b.data(), nu);
     double tp = 0.0;
     double fp = 0.0;
     double ap = 0.0;
@@ -3905,6 +3916,457 @@ inline void ScoreStage1OOF(const double* oof,
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
+}
+
+namespace detail {
+
+/*!
+ * \brief Compute exact integer doubled tie-averaged ranks ``(pos + end - 1)`` for column ``j``
+ *        of row-major ``(N, M)`` matrix ``X`` (requires ``N >= 2``).
+ *
+ * Non-NaN entries are sorted ascending (``-0.0`` canonicalized to ``+0.0``). Constant columns
+ * receive ``N - 1``; NaN entries are placed after all non-NaN entries in original row order
+ * without tie-grouping, receiving ``2 * (n_non_nan + k)``. Uses 11-bit LSD radix sort when
+ * ``n_non_nan >= 2048`` and ``N <= UINT32_MAX``.
+ */
+inline void ComputeColumnDoubledRanks(const double* X,
+                                      size_t N,
+                                      size_t M,
+                                      size_t j,
+                                      uint64_t* out_doubled) {
+  std::vector<double> col_vals(N);
+  std::vector<size_t> nan_rows;
+  double first_val = 0.0;
+  bool has_first = false;
+  bool all_equal = true;
+  for (size_t i = 0; i < N; ++i) {
+    const double v = X[i * M + j];
+    col_vals[i] = v;
+    if (std::isnan(v)) {
+      nan_rows.push_back(i);
+      all_equal = false;
+    } else if (!has_first) {
+      first_val = v;
+      has_first = true;
+    } else if (v != first_val) {
+      all_equal = false;
+    }
+  }
+  const size_t n_nan = nan_rows.size();
+  const size_t n_non_nan = N - n_nan;
+  if (n_nan == 0 && all_equal) {
+    const uint64_t mid = static_cast<uint64_t>(N - 1);
+    for (size_t i = 0; i < N; ++i) {
+      out_doubled[i] = mid;
+    }
+    return;
+  }
+  if (n_non_nan >= 2048 && N <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+    RankRadixWorkspace ws;
+    ws.a.reserve(n_non_nan);
+    ws.b.resize(n_non_nan);
+    for (size_t i = 0; i < N; ++i) {
+      const double v = col_vals[i];
+      if (!std::isnan(v)) {
+        ws.a.push_back({DoubleToAscSortKey(v), static_cast<uint32_t>(i)});
+      }
+    }
+    const RankRadixPair* sorted = RadixSortPairs(ws.a.data(), ws.b.data(), n_non_nan);
+    size_t pos = 0;
+    while (pos < n_non_nan) {
+      const uint64_t cur_k = sorted[pos].key;
+      size_t end = pos + 1;
+      while (end < n_non_nan && sorted[end].key == cur_k) {
+        ++end;
+      }
+      const uint64_t doubled = static_cast<uint64_t>(pos + end - 1);
+      for (size_t p = pos; p < end; ++p) {
+        out_doubled[static_cast<size_t>(sorted[p].tag)] = doubled;
+      }
+      pos = end;
+    }
+  } else if (n_non_nan > 0) {
+    std::vector<size_t> order;
+    order.reserve(n_non_nan);
+    for (size_t i = 0; i < N; ++i) {
+      if (!std::isnan(col_vals[i])) {
+        order.push_back(i);
+      }
+    }
+    std::sort(order.begin(), order.end(), [&col_vals](size_t a, size_t b) {
+      return col_vals[a] < col_vals[b];
+    });
+    size_t pos = 0;
+    while (pos < n_non_nan) {
+      const double v0 = col_vals[order[pos]];
+      size_t end = pos + 1;
+      while (end < n_non_nan && col_vals[order[end]] == v0) {
+        ++end;
+      }
+      const uint64_t doubled = static_cast<uint64_t>(pos + end - 1);
+      for (size_t p = pos; p < end; ++p) {
+        out_doubled[order[p]] = doubled;
+      }
+      pos = end;
+    }
+  }
+  for (size_t k = 0; k < n_nan; ++k) {
+    out_doubled[nan_rows[k]] = static_cast<uint64_t>(2 * (n_non_nan + k));
+  }
+}
+
+/*!
+ * \brief Exact tie-preserving uniform rank-mean across ``n_cols`` columns.
+ *
+ * Accumulates exact integer doubled ranks across columns before applying the single common
+ * denominator ``2 * (n_rows - 1) * n_cols`` so mathematically tied rows remain bit-identical
+ * regardless of column order.
+ */
+inline void ComputeUniformRankMeanScores(const double* X,
+                                         int64_t n_rows,
+                                         int n_cols,
+                                         int num_threads,
+                                         double* out_scores) {
+  if (n_rows <= 0 || n_cols <= 0) {
+    return;
+  }
+  const size_t N = static_cast<size_t>(n_rows);
+  const size_t M = static_cast<size_t>(n_cols);
+  if (n_rows == 1) {
+    out_scores[0] = 0.0;
+    return;
+  }
+  std::vector<uint64_t> col_doubled(M * N);
+  const int nthreads = EffectiveSelectorThreads(num_threads);
+  const int c_threads = std::max(1, std::min<int>(nthreads, n_cols));
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(c_threads) schedule(static) if (c_threads > 1)
+  for (int col_j = 0; col_j < n_cols; ++col_j) {
+    OMP_LOOP_EX_BEGIN();
+    const size_t j = static_cast<size_t>(col_j);
+    ComputeColumnDoubledRanks(X, N, M, j, col_doubled.data() + j * N);
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+
+  const double denom = 2.0 * static_cast<double>(n_rows - 1) * static_cast<double>(n_cols);
+  const int e_threads = (n_rows >= 4096) ? nthreads : 1;
+  #pragma omp parallel for num_threads(e_threads) schedule(static) if (e_threads > 1)
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const size_t idx = static_cast<size_t>(i);
+    uint64_t acc = 0;
+    for (size_t j = 0; j < M; ++j) {
+      acc += col_doubled[j * N + idx];
+    }
+    out_scores[idx] = static_cast<double>(acc) / denom;
+  }
+}
+
+}  // namespace detail
+
+/*!
+ * \brief Exact tie-averaged column-wise rank normalization to [0, 1].
+ *
+ * For each column independently, sorts non-NaN entries in ascending order (with ``-0.0``
+ * canonicalized to ``+0.0``) and assigns tie-averaged normalized ranks
+ * ``0.5 * (start + end - 1) / (n_rows - 1)``. Constant columns with ``n_rows >= 2`` receive
+ * ``0.5``; single-row inputs (``n_rows == 1``) receive ``0.0``; NaN entries are placed after all
+ * non-NaN entries in original row order and are not tie-grouped with each other (matching NumPy
+ * mergesort and ``FLC_EnsembleAggregatePredictions``). Uses 11-bit LSD radix sort when
+ * ``n_non_nan >= 2048`` and ``n_rows <= UINT32_MAX``. Safe for in-place execution (``X == out``).
+ */
+inline void RankNormalizeCols(const double* X,
+                              int64_t n_rows,
+                              int n_cols,
+                              int num_threads,
+                              double* out) {
+  if (n_rows < 0 || n_cols < 0) {
+    Log::Fatal("FLC_RankNormalizeCols: n_rows (%" PRId64 ") and n_cols (%d) must be >= 0",
+               n_rows, n_cols);
+  }
+  if (n_rows == 0 || n_cols == 0) {
+    return;
+  }
+  CHECK_NOTNULL(X);
+  CHECK_NOTNULL(out);
+  if (n_rows > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(n_cols)) {
+    Log::Fatal("FLC_RankNormalizeCols: matrix size n_rows (%" PRId64 ") * n_cols (%d) overflows int64",
+               n_rows, n_cols);
+  }
+  const size_t N = static_cast<size_t>(n_rows);
+  const size_t M = static_cast<size_t>(n_cols);
+  if (n_rows == 1) {
+    for (size_t j = 0; j < M; ++j) {
+      out[j] = 0.0;
+    }
+    return;
+  }
+  const double denom = static_cast<double>(n_rows - 1);
+  const int c_threads = std::max(1, std::min<int>(detail::EffectiveSelectorThreads(num_threads), n_cols));
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(c_threads) schedule(static) if (c_threads > 1)
+  for (int col_j = 0; col_j < n_cols; ++col_j) {
+    OMP_LOOP_EX_BEGIN();
+    const size_t j = static_cast<size_t>(col_j);
+    std::vector<uint64_t> doubled(N);
+    detail::ComputeColumnDoubledRanks(X, N, M, j, doubled.data());
+    for (size_t i = 0; i < N; ++i) {
+      out[i * M + j] = 0.5 * static_cast<double>(doubled[i]) / denom;
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
+/*!
+ * \brief Evaluate a single OOF prediction vector/matrix loss natively in C++.
+ *
+ * task_kind:
+ *   0 = regression (requires metric_kind == 0, is_prob == 0)
+ *   1 = binary     (requires metric_kind in {1, 2, 3})
+ *   2 = multiclass (requires metric_kind == 4, num_classes >= 2, is_prob == 0)
+ *
+ * metric_kind:
+ *   0 = regression RMSE
+ *   1 = binary logloss (raw logit via softplus if is_prob == 0; clipped probability if is_prob == 1)
+ *   2 = binary 1.0 - ROC-AUC (exact tie-aware)
+ *   3 = binary 1.0 - PR-AUC / Average Precision (exact tie-aware)
+ *   4 = multiclass raw-logit logloss (row-wise log-sum-exp over (n_rows, num_classes))
+ *
+ * Any non-finite element in ``preds`` (including on zero-weight rows) yields ``+inf`` in ``*out_loss``.
+ */
+inline void EvalOOFLoss(const double* preds,
+                        const double* y,
+                        const double* sample_weight,
+                        int64_t n_rows,
+                        int num_classes,
+                        int task_kind,
+                        int is_prob,
+                        int metric_kind,
+                        double* out_loss) {
+  CHECK_NOTNULL(preds);
+  CHECK_NOTNULL(y);
+  CHECK_NOTNULL(out_loss);
+  if (n_rows <= 0) {
+    Log::Fatal("FLC_EnsembleEvalOOFLoss: n_rows (%" PRId64 ") must be > 0", n_rows);
+  }
+  if (task_kind < 0 || task_kind > 2) {
+    Log::Fatal("FLC_EnsembleEvalOOFLoss: invalid task_kind=%d (expected 0=regression, 1=binary, 2=multiclass)",
+               task_kind);
+  }
+  if (is_prob != 0 && is_prob != 1) {
+    Log::Fatal("FLC_EnsembleEvalOOFLoss: is_prob (%d) must be 0 or 1", is_prob);
+  }
+  if (task_kind == 0) {
+    if (metric_kind != 0) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: regression task_kind=0 requires metric_kind=0 (RMSE), got %d",
+                 metric_kind);
+    }
+    if (is_prob != 0) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: is_prob=1 is only valid for binary task_kind=1");
+    }
+  } else if (task_kind == 1) {
+    if (metric_kind < 1 || metric_kind > 3) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: binary task_kind=1 requires metric_kind in {1, 2, 3}, got %d",
+                 metric_kind);
+    }
+  } else {
+    if (metric_kind != 4) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: multiclass task_kind=2 requires metric_kind=4, got %d", metric_kind);
+    }
+    if (is_prob != 0) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: is_prob=1 is only valid for binary task_kind=1");
+    }
+    if (num_classes < 2) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: multiclass requires num_classes >= 2, got %d", num_classes);
+    }
+    if (n_rows > std::numeric_limits<int64_t>::max() / static_cast<int64_t>(num_classes)) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: n_rows (%" PRId64 ") * num_classes (%d) overflows int64",
+                 n_rows, num_classes);
+    }
+  }
+
+  double total_w = 0.0;
+  std::vector<int> y_cls;
+  if (metric_kind == 4) {
+    y_cls.resize(static_cast<size_t>(n_rows), 0);
+  }
+  for (int64_t i = 0; i < n_rows; ++i) {
+    if (!std::isfinite(y[i])) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: non-finite y[%" PRId64 "]", i);
+    }
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (!std::isfinite(wi) || wi < 0.0) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: invalid sample_weight[%" PRId64 "]", i);
+    }
+    total_w += wi;
+    if (metric_kind == 4) {
+      const double yv = y[i];
+      if (yv < -1e-6 || yv > static_cast<double>(num_classes - 1) + 1e-6 ||
+          std::fabs(yv - std::round(yv)) > 1e-6) {
+        Log::Fatal("FLC_EnsembleEvalOOFLoss: y[%" PRId64 "]=%g must be an integer in [0, %d)",
+                   i, yv, num_classes);
+      }
+      y_cls[static_cast<size_t>(i)] = static_cast<int>(std::llround(yv));
+    }
+  }
+  if (!std::isfinite(total_w) || !(total_w > 0.0)) {
+    Log::Fatal("FLC_EnsembleEvalOOFLoss: sum of sample weights must be finite and > 0");
+  }
+
+  const double kInf = std::numeric_limits<double>::infinity();
+  if (metric_kind == 0) {
+    double se = 0.0;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double v = preds[i];
+      if (!std::isfinite(v)) {
+        *out_loss = kInf;
+        return;
+      }
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      if (wi == 0.0) continue;
+      const double d = v - y[i];
+      se += wi * d * d;
+    }
+    *out_loss = std::isfinite(se) ? std::sqrt(std::max(0.0, se / total_w)) : kInf;
+    return;
+  }
+
+  if (metric_kind == 1) {
+    double ll = 0.0;
+    if (is_prob != 0) {
+      constexpr double kEps = 1e-15;
+      constexpr double kOneMinusEps = 1.0 - 1e-15;
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double raw_p = preds[i];
+        if (!std::isfinite(raw_p)) {
+          *out_loss = kInf;
+          return;
+        }
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
+        const double p = std::min(kOneMinusEps, std::max(kEps, raw_p));
+        const double yb = (y[i] > 0.0) ? 1.0 : 0.0;
+        ll += wi * (-(yb * std::log(p) + (1.0 - yb) * std::log(1.0 - p)));
+      }
+    } else {
+      for (int64_t i = 0; i < n_rows; ++i) {
+        const double z = preds[i];
+        if (!std::isfinite(z)) {
+          *out_loss = kInf;
+          return;
+        }
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
+        const double yb = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double sp = (z >= 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
+        ll += wi * (sp - yb * z);
+      }
+    }
+    *out_loss = std::isfinite(ll) ? (ll / total_w) : kInf;
+    return;
+  }
+
+  if (metric_kind == 2 || metric_kind == 3) {
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (!std::isfinite(preds[i])) {
+        *out_loss = kInf;
+        return;
+      }
+    }
+    std::vector<int64_t> order_buf;
+    *out_loss = (metric_kind == 2)
+                    ? detail::ComputeNegROCAUC(preds, y, sample_weight, n_rows, &order_buf)
+                    : detail::ComputeNegPRAUC(preds, y, sample_weight, n_rows, &order_buf);
+    return;
+  }
+
+  // metric_kind == 4: multiclass raw-logit logloss
+  const size_t C = static_cast<size_t>(num_classes);
+  double ll = 0.0;
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double* row = preds + static_cast<size_t>(i) * C;
+    double z_max = row[0];
+    if (!std::isfinite(z_max)) {
+      *out_loss = kInf;
+      return;
+    }
+    for (size_t c = 1; c < C; ++c) {
+      if (!std::isfinite(row[c])) {
+        *out_loss = kInf;
+        return;
+      }
+      if (row[c] > z_max) z_max = row[c];
+    }
+    const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+    if (wi == 0.0) continue;
+    double sum_exp = 0.0;
+    for (size_t c = 0; c < C; ++c) {
+      const double dc = row[c] - z_max;
+      sum_exp += std::isfinite(dc) ? std::exp(dc) : 0.0;
+    }
+    const double dy = row[static_cast<size_t>(y_cls[static_cast<size_t>(i)])] - z_max;
+    if (!std::isfinite(dy)) {
+      *out_loss = kInf;
+      return;
+    }
+    ll += wi * (std::log(sum_exp) - dy);
+  }
+  *out_loss = std::isfinite(ll) ? (ll / total_w) : kInf;
+}
+
+/*!
+ * \brief Round-robin interleave item positions across structural archetypes, placing deferred items last.
+ *
+ * Non-deferred items (``is_deferred == nullptr || is_deferred[i] == 0``) are bucketed by
+ * ``archetype_ids[i]`` in first-seen archetype order and emitted one per bucket per round-robin
+ * pass. Deferred items (e.g. slow DART families) are appended afterward in their original order.
+ */
+inline void InterleaveByArchetype(const int32_t* archetype_ids,
+                                  const uint8_t* is_deferred,
+                                  int n_items,
+                                  int32_t* out_order) {
+  if (n_items < 0) {
+    Log::Fatal("FLC_EnsembleInterleaveByArchetype: n_items (%d) must be >= 0", n_items);
+  }
+  if (n_items == 0) {
+    return;
+  }
+  CHECK_NOTNULL(archetype_ids);
+  CHECK_NOTNULL(out_order);
+  std::unordered_map<int32_t, size_t> arch_to_bucket;
+  std::vector<std::vector<int32_t>> buckets;
+  std::vector<int32_t> deferred;
+  for (int i = 0; i < n_items; ++i) {
+    if (is_deferred != nullptr && is_deferred[i] != 0) {
+      deferred.push_back(static_cast<int32_t>(i));
+      continue;
+    }
+    const int32_t aid = archetype_ids[i];
+    auto it = arch_to_bucket.find(aid);
+    if (it == arch_to_bucket.end()) {
+      const size_t b_idx = buckets.size();
+      arch_to_bucket.emplace(aid, b_idx);
+      buckets.emplace_back(1, static_cast<int32_t>(i));
+    } else {
+      buckets[it->second].push_back(static_cast<int32_t>(i));
+    }
+  }
+  int out_pos = 0;
+  size_t max_len = 0;
+  for (const auto& b : buckets) {
+    if (b.size() > max_len) max_len = b.size();
+  }
+  for (size_t round = 0; round < max_len; ++round) {
+    for (const auto& b : buckets) {
+      if (round < b.size()) {
+        out_order[out_pos++] = b[round];
+      }
+    }
+  }
+  for (int32_t pos : deferred) {
+    out_order[out_pos++] = pos;
+  }
 }
 
 /*!

@@ -32,11 +32,12 @@ from .ensemble import (
     _stable_sigmoid,
     _validate_fold_ids_uint8,
     _validate_time_limit_sec,
-    fit_caruana_greedy,
+    eval_oof_loss,
+    interleave_by_archetype,
     merge_boosters,
     optimize_binary_threshold,
+    rank_normalize_cols,
     select_and_merge_ensemble,
-    select_ensemble_weights_cv,
     select_multiclass_ensemble_weights_cv_calibrated,
     train_fold_members,
 )
@@ -166,33 +167,6 @@ def _build_fold_ids_native(
     return out_i32
 
 
-def _weighted_mean(values: np.ndarray, sample_weight: Optional[np.ndarray]) -> float:
-    if sample_weight is None:
-        return float(np.mean(values))
-    w_sum = float(np.sum(sample_weight))
-    if not (w_sum > 0.0):
-        raise ValueError("sample_weight must have positive sum")
-    return float(np.sum(values * sample_weight) / w_sum)
-
-
-def _binary_logloss_raw(raw: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    z = np.asarray(raw, dtype=np.float64)
-    yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
-    sp = np.where(z >= 0.0, z + np.log1p(np.exp(-np.abs(z))), np.log1p(np.exp(-np.abs(z))))
-    return _weighted_mean(sp - yb * z, sample_weight)
-
-
-def _binary_logloss_prob(prob: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    p = np.clip(np.asarray(prob, dtype=np.float64), 1e-15, 1.0 - 1e-15)
-    yb = (np.asarray(y, dtype=np.float64) > 0.0).astype(np.float64)
-    return _weighted_mean(-(yb * np.log(p) + (1.0 - yb) * np.log(1.0 - p)), sample_weight)
-
-
-def _rmse(pred: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    diff = np.asarray(pred, dtype=np.float64) - np.asarray(y, dtype=np.float64)
-    return float(np.sqrt(_weighted_mean(diff * diff, sample_weight)))
-
-
 def _validate_l2_predict_kwargs(kwargs: Dict[str, Any]) -> None:
     unsupported = [
         k
@@ -251,14 +225,6 @@ class _CompressedL2Model:
         return _stable_sigmoid(self.sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
 
-def _multiclass_logloss_raw(logits: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    z = np.asarray(logits, dtype=np.float64)
-    yi = np.rint(np.asarray(y, dtype=np.float64)).astype(np.int64).ravel()
-    z_max = np.max(z, axis=1, keepdims=True)
-    losses = (z_max[:, 0] - z[np.arange(z.shape[0]), yi]) + np.log(np.sum(np.exp(z - z_max), axis=1))
-    return _weighted_mean(losses, sample_weight)
-
-
 def _eval_oof_loss(
     pred: np.ndarray,
     y: np.ndarray,
@@ -267,13 +233,7 @@ def _eval_oof_loss(
     space: str,
     sample_weight: Optional[np.ndarray] = None,
 ) -> float:
-    if task == "regression":
-        return _rmse(pred, y, sample_weight=sample_weight)
-    if task == "multiclass":
-        return _multiclass_logloss_raw(pred, y, sample_weight=sample_weight)
-    if space == "prob":
-        return _binary_logloss_prob(pred, y, sample_weight=sample_weight)
-    return _binary_logloss_raw(pred, y, sample_weight=sample_weight)
+    return eval_oof_loss(pred, y, task=task, space=space, sample_weight=sample_weight)
 
 
 _ALIAS_TO_CANON_CACHE: Optional[Dict[str, str]] = None
@@ -313,70 +273,9 @@ def _resolve_boosting_kind(base_params: Dict[str, Any], spec_params: Dict[str, A
     return kind
 
 
-def _rank_normalize_cols(mat: np.ndarray) -> np.ndarray:
-    """Tie-aware average-rank normalization to [0, 1] per column (batch ranking; not calibrated probabilities)."""
-    n, m = mat.shape
-    if n <= 1:
-        return np.full_like(mat, 0.5, dtype=np.float64)
-    out = np.empty_like(mat, dtype=np.float64)
-    denom = float(n - 1)
-    for j in range(m):
-        col = mat[:, j]
-        order = np.argsort(col, kind="mergesort")
-        sorted_vals = col[order]
-        change = np.empty(n + 1, dtype=bool)
-        change[0] = True
-        change[-1] = True
-        change[1:-1] = sorted_vals[1:] != sorted_vals[:-1]
-        bounds = np.flatnonzero(change)
-        starts = bounds[:-1]
-        ends = bounds[1:]
-        avg_ranks = 0.5 * (starts + ends - 1) / denom
-        sorted_ranks = np.repeat(avg_ranks, ends - starts)
-        ranks = np.empty(n, dtype=np.float64)
-        ranks[order] = sorted_ranks
-        out[:, j] = ranks
-    return out
-
-
-def _neg_roc_auc(scores: np.ndarray, y: np.ndarray, sample_weight: Optional[np.ndarray] = None) -> float:
-    """Tie-aware (optionally weighted) 1 - ROC-AUC for ranking diagnostics."""
-    sc = np.asarray(scores, dtype=np.float64).ravel()
-    yb = (np.asarray(y, dtype=np.float64).ravel() > 0.0).astype(np.float64)
-    sw = (
-        np.ones_like(yb, dtype=np.float64)
-        if sample_weight is None
-        else np.asarray(sample_weight, dtype=np.float64).ravel()
-    )
-    pos_w = float(np.sum(sw * yb))
-    neg_w = float(np.sum(sw * (1.0 - yb)))
-    if pos_w <= 0.0 or neg_w <= 0.0:
-        return 0.5
-    order = np.argsort(-sc, kind="mergesort")
-    sorted_sc = sc[order]
-    sorted_y = yb[order]
-    sorted_w = sw[order]
-    n = len(sc)
-    change = np.empty(n + 1, dtype=bool)
-    change[0] = True
-    change[-1] = True
-    change[1:-1] = sorted_sc[1:] != sorted_sc[:-1]
-    bounds = np.flatnonzero(change)
-    starts = bounds[:-1]
-    ends = bounds[1:]
-    # Trapezoidal integration over equal-score tie groups (matches C++ ComputeNegROCAUC).
-    tp_prev = 0.0
-    fp_prev = 0.0
-    area = 0.0
-    for s, e in zip(starts, ends, strict=True):
-        w_grp = sorted_w[s:e]
-        y_grp = sorted_y[s:e]
-        tp_cur = tp_prev + float(np.sum(w_grp * y_grp))
-        fp_cur = fp_prev + float(np.sum(w_grp * (1.0 - y_grp)))
-        area += (fp_cur - fp_prev) * 0.5 * (tp_cur + tp_prev)
-        tp_prev = tp_cur
-        fp_prev = fp_cur
-    return float(1.0 - area / (pos_w * neg_w))
+def _rank_normalize_cols(mat: np.ndarray, *, num_threads: int = 0) -> np.ndarray:
+    """Tie-aware average-rank normalization to [0, 1] per column via native C++ ``FLC_RankNormalizeCols``."""
+    return rank_normalize_cols(mat, num_threads=num_threads)
 
 
 def _score_stage1_oof_native(
@@ -1657,6 +1556,23 @@ def _numeric_matrix_for_tomek(X: Any) -> Optional[np.ndarray]:
     return np.ascontiguousarray(arr, dtype=np.float32)
 
 
+_BINARY_ONLY_SELECTOR_METHODS = frozenset(
+    {
+        "prob_mean",
+        "rank_mean",
+        "caruana_auc",
+        "caruana_pr_auc",
+        "nn_logistic",
+        "nn_logistic_simplex",
+        "caruana_pr_auc_calibrated",
+        "caruana_auc_calibrated",
+        "pr_auc_blend",
+        "auc_blend",
+        "roc_auc_optimal",
+    }
+)
+
+
 def select_ensemble_weights(
     oof_raw: np.ndarray,
     y: np.ndarray,
@@ -1673,6 +1589,11 @@ def select_ensemble_weights(
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
+    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMerge``. For regression
+    selectors other than ``"mean"``, candidate columns whose positive-weight OOF predictions
+    extrapolate beyond ``[y_min - 1.5 * span, y_max + 1.5 * span]`` are excluded whenever at least
+    one well-behaved candidate remains (matching :meth:`DiverseEnsemble.select`).
+
     Supported ``method`` values:
     - ``"best"``: keep single best candidate by OOF metric
     - ``"mean"``: uniform mean across all M candidates (margin space)
@@ -1682,21 +1603,27 @@ def select_ensemble_weights(
     - ``"top_k"``: uniform margin mean of top-K candidates by OOF metric
     - ``"caruana"``: Caruana et al. (2004) greedy forward selection (MSE / binary logloss)
     - ``"caruana_auc"``: Caruana greedy optimizing ROC-AUC (binary only)
+    - ``"caruana_pr_auc"``: Caruana greedy optimizing PR-AUC (binary only)
     - ``"nn_ridge"``: native C++ Non-Negative Ridge (regression in raw space; binary in prob space)
     - ``"nn_ridge_simplex"``: native C++ simplex-constrained Non-Negative Ridge
     - ``"nn_logistic"``: native C++ Non-Negative L2 Logistic Regression in raw-margin space (binary)
     - ``"nn_logistic_simplex"``: native C++ simplex-constrained Non-Negative L2 Logistic (binary)
+    - ``"caruana_pr_auc_calibrated"``, ``"caruana_auc_calibrated"``, ``"pr_auc_blend"``,
+      ``"auc_blend"``, ``"roc_auc_optimal"``: binary ranking + Platt calibration selectors
     """
     t0 = time.perf_counter()
     X_raw = np.ascontiguousarray(oof_raw, dtype=np.float64)
     y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
     if X_raw.ndim != 2 or X_raw.shape[0] != y_arr.shape[0]:
         raise ValueError(f"oof_raw shape {X_raw.shape} incompatible with y shape {y_arr.shape}")
-    _, m = X_raw.shape
-    if m <= 0:
+    if X_raw.shape[0] <= 0:
+        raise ValueError("oof_raw must have at least 1 row")
+    if X_raw.shape[1] <= 0:
         raise ValueError("oof_raw must have at least 1 candidate column")
-    if task not in ("binary", "regression", "multiclass"):
-        raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
+    if task not in ("binary", "regression"):
+        raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
+    if method in _BINARY_ONLY_SELECTOR_METHODS and task != "binary":
+        raise ValueError(f"method={method!r} is only valid for binary classification")
 
     sw_arr: Optional[np.ndarray] = None
     if sample_weight is not None:
@@ -1708,164 +1635,28 @@ def select_ensemble_weights(
 
     fids_u8: Optional[np.ndarray] = _validate_fold_ids_uint8(fold_ids, y_arr.shape[0]) if fold_ids is not None else None
     fids_arg: Optional[np.ndarray] = fids_u8 if (fids_u8 is not None and fids_u8.size > 0) else None
-    alpha_grid = (
-        [float(a) for a in alphas]
-        if alphas is not None
-        else (
-            [0.0, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0]
-            if "ridge" in method
-            else [0.0, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0]
-        )
+
+    native = select_and_merge_ensemble(
+        X_raw,
+        y_arr,
+        task=task,
+        method=method,
+        fold_ids=fids_arg,
+        alphas=alphas,
+        top_k=max(1, min(int(top_k), int(X_raw.shape[1]))),
+        caruana_steps=caruana_steps,
+        fit_intercept=fit_intercept,
+        sample_weight=sw_arr,
+        num_threads=num_threads,
     )
-
-    single_losses: Optional[np.ndarray] = None
-    if method in ("best", "top_k"):
-        single_losses = np.array(
-            [_eval_oof_loss(X_raw[:, j], y_arr, task=task, space="raw", sample_weight=sw_arr) for j in range(m)],
-            dtype=np.float64,
-        )
-
-    weights = np.zeros(m, dtype=np.float64)
-    intercept = 0.0
-    chosen_alpha: Optional[float] = None
-    pred_space = "raw"
-
-    if method == "best":
-        assert single_losses is not None
-        best_j = int(np.argmin(single_losses))
-        weights[best_j] = 1.0
-    elif method == "mean":
-        weights[:] = 1.0 / m
-    elif method == "prob_mean":
-        if task != "binary":
-            raise ValueError("method='prob_mean' is only valid for binary classification")
-        weights[:] = 1.0 / m
-        pred_space = "prob"
-    elif method == "rank_mean":
-        if task != "binary":
-            raise ValueError("method='rank_mean' is only valid for binary classification")
-        weights[:] = 1.0 / m
-        pred_space = "rank"
-    elif method == "top_k":
-        assert single_losses is not None
-        k_use = max(1, min(int(top_k), m))
-        top_idx = np.argsort(single_losses)[:k_use]
-        weights[top_idx] = 1.0 / k_use
-    elif method in ("caruana", "caruana_auc", "caruana_pr_auc"):
-        if method in ("caruana_auc", "caruana_pr_auc") and task != "binary":
-            raise ValueError(f"method={method!r} is only valid for binary classification")
-        if method == "caruana_auc":
-            c_metric = "roc_auc"
-        elif method == "caruana_pr_auc":
-            c_metric = "pr_auc"
-        else:
-            c_metric = "logloss" if task == "binary" else "mse"
-        weights, _ = fit_caruana_greedy(
-            X_raw,
-            y_arr,
-            metric=c_metric,
-            max_steps=caruana_steps,
-            init_top_k=0,
-            sample_weight=sample_weight,
-            num_threads=num_threads,
-        )
-    elif method in ("nn_ridge", "nn_ridge_simplex"):
-        simplex = method == "nn_ridge_simplex"
-        if task == "binary":
-            # In binary classification, Ridge minimizes Brier score in probability space.
-            X_fit = _stable_sigmoid(X_raw)
-            y_fit = (y_arr > 0.0).astype(np.float64)
-            pred_space = "prob"
-            eval_space = 1
-        else:
-            X_fit = X_raw
-            y_fit = y_arr
-            pred_space = "raw"
-            eval_space = 0
-        use_intercept = fit_intercept and not (task == "binary" and simplex)
-        weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
-            X_fit,
-            y_fit,
-            method=method,
-            eval_space=eval_space,
-            alphas=alpha_grid,
-            fold_ids=fids_arg,
-            fit_intercept=use_intercept,
-            sample_weight=sw_arr,
-            max_iter=2000,
-            tol=1e-10,
-            num_threads=num_threads,
-        )
-    elif method in ("nn_logistic", "nn_logistic_simplex"):
-        if task != "binary":
-            raise ValueError(f"method={method!r} is only valid for binary classification")
-        pred_space = "raw"
-        weights, intercept, chosen_alpha, _ = select_ensemble_weights_cv(
-            X_raw,
-            y_arr,
-            method=method,
-            eval_space=2,
-            alphas=alpha_grid,
-            fold_ids=fids_arg,
-            fit_intercept=fit_intercept,
-            sample_weight=sw_arr,
-            max_iter=500,
-            tol=1e-8,
-            num_threads=num_threads,
-        )
-    elif method in (
-        "caruana_pr_auc_calibrated",
-        "caruana_auc_calibrated",
-        "pr_auc_blend",
-        "auc_blend",
-        "roc_auc_optimal",
-    ):
-        if task != "binary":
-            raise ValueError(f"method={method!r} is only valid for binary classification")
-        native = select_and_merge_ensemble(
-            X_raw,
-            y_arr,
-            task=task,
-            method=method,
-            fold_ids=fids_arg,
-            alphas=alphas,
-            top_k=top_k,
-            caruana_steps=caruana_steps,
-            fit_intercept=fit_intercept,
-            sample_weight=sw_arr,
-            num_threads=num_threads,
-        )
-        return SelectionResult(
-            method=method,
-            weights=native["weights"],
-            intercept=float(native["intercept"]),
-            alpha=native["alpha"],
-            oof_metric=float(native["oof_metric"]),
-            prediction_space=str(native["prediction_space"]),
-            n_selected=int(np.sum(native["weights"] > 0.0)),
-            fit_time_s=float(time.perf_counter() - t0),
-        )
-    else:
-        raise ValueError(f"Unknown selector method={method!r}")
-
-    if pred_space == "prob":
-        oof_comb = _stable_sigmoid(X_raw) @ weights + intercept
-        oof_metric = _binary_logloss_prob(oof_comb, y_arr, sample_weight=sw_arr)
-    elif pred_space == "rank":
-        oof_comb = _rank_normalize_cols(X_raw) @ weights
-        oof_metric = _neg_roc_auc(oof_comb, y_arr, sample_weight=sw_arr)
-    else:
-        oof_comb = X_raw @ weights + intercept
-        oof_metric = _eval_oof_loss(oof_comb, y_arr, task=task, space="raw", sample_weight=sw_arr)
-
     return SelectionResult(
         method=method,
-        weights=weights,
-        intercept=float(intercept),
-        alpha=chosen_alpha,
-        oof_metric=float(oof_metric),
-        prediction_space=pred_space,
-        n_selected=int(np.sum(weights > 0.0)),
+        weights=native["weights"],
+        intercept=float(native["intercept"]),
+        alpha=native["alpha"],
+        oof_metric=float(native["oof_metric"]),
+        prediction_space=str(native["prediction_space"]),
+        n_selected=int(np.sum(native["weights"] > 0.0)),
         fit_time_s=float(time.perf_counter() - t0),
     )
 
@@ -2932,24 +2723,12 @@ class DiverseEnsemble:
         return keep, exempt
 
     def _interleave_positions_by_archetype(self, spec_indices: List[int], base_params: Dict[str, Any]) -> List[int]:
-        """Round-robin interleave spec positions across model archetypes (placing slow DART last)."""
-        buckets: Dict[int, List[int]] = {}
-        dart_positions: List[int] = []
-        for pos, si in enumerate(spec_indices):
-            sp = self.specs_[si]
-            if _resolve_boosting_kind(base_params, sp.params) == "dart":
-                dart_positions.append(pos)
-                continue
-            aid = _spec_archetype_id(sp, base_params)
-            buckets.setdefault(aid, []).append(pos)
-        order: List[int] = []
-        bucket_lists = list(buckets.values())
-        while any(bucket_lists):
-            for bl in bucket_lists:
-                if bl:
-                    order.append(bl.pop(0))
-        order.extend(dart_positions)
-        return order
+        """Round-robin interleave spec positions across model archetypes (placing slow DART last) via C++."""
+        if not spec_indices:
+            return []
+        arch_ids = [_spec_archetype_id(self.specs_[si], base_params) for si in spec_indices]
+        is_dart = [_resolve_boosting_kind(base_params, self.specs_[si].params) == "dart" for si in spec_indices]
+        return interleave_by_archetype(arch_ids, is_deferred=is_dart)
 
     def _train_group(
         self,
@@ -7333,283 +7112,236 @@ class DiverseEnsemble:
             or has_neural_candidate
         )
 
-        if method != "rank_mean":
-            # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge!
-            t0 = time.perf_counter()
-            flat_bsts: Optional[List[Booster]] = None
-            flat_fids: Optional[List[int]] = None
+        # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge
+        # (covers all 17 scalar/binary selectors including rank_mean).
+        t0 = time.perf_counter()
+        flat_bsts: Optional[List[Booster]] = None
+        flat_fids: Optional[List[int]] = None
+        if not needs_split_merge and method != "rank_mean":
+            flat_bsts = []
+            flat_fids = []
+            for fam_idx, fold_bsts in enumerate(self.family_boosters_):
+                for b in fold_bsts:
+                    flat_bsts.append(b)
+                    flat_fids.append(fam_idx)
+        native = select_and_merge_ensemble(
+            self.oof_raw_,
+            self.y_train_,
+            task=self.task,
+            method=method,
+            sigmoid=sig_scale,
+            fold_ids=self.fold_ids_,
+            alphas=alphas,
+            top_k=top_k,
+            caruana_steps=caruana_steps,
+            fit_intercept=True,
+            threshold_metric=(
+                self.threshold_metric
+                if (self.task == "binary" and self.y_train_.size > 0 and method != "rank_mean")
+                else None
+            ),
+            threshold_beta=self.threshold_beta,
+            member_boosters=flat_bsts,
+            member_family_ids=flat_fids,
+            use_best_iteration=True,
+        )
+        dt_all = float(time.perf_counter() - t0)
+        res = SelectionResult(
+            method=method,
+            weights=native["weights"],
+            intercept=native["intercept"],
+            alpha=native["alpha"],
+            oof_metric=native["oof_metric"],
+            prediction_space=native["prediction_space"],
+            n_selected=int(np.sum(native["weights"] > 0.0)),
+            fit_time_s=dt_all,
+        )
+        self.selection_ = res
+        if native["threshold_stats"] is not None:
+            self.optimal_threshold_ = float(native["threshold_stats"]["threshold"])
+            self.threshold_stats_ = dict(native["threshold_stats"])
+
+        def _attach_pools(bst: Booster) -> None:
+            na_blocks = int(getattr(self, "na_summary_blocks_", 0))
+            if self.oblique_pool_ is not None or na_blocks > 0:
+                bst.set_oblique_pool(
+                    self.oblique_pool_,
+                    num_raw_features=self._n_after_fp_features,
+                    raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
+                    zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
+                    na_summary_blocks=na_blocks,
+                    na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+                )
+            if self.feature_pool_ is not None:
+                bst.set_feature_pool(self.feature_pool_)
+            if self.cat_ctr_pool_ is not None:
+                bst.set_cat_ctr_pool(self.cat_ctr_pool_)
+
+        t_comp = time.perf_counter()
+        if res.prediction_space == "raw":
+            any_oblique = any(sp.oblique and float(res.weights[idx]) != 0.0 for idx, sp in enumerate(self.specs_))
+            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
             if not needs_split_merge:
-                flat_bsts = []
-                flat_fids = []
-                for fam_idx, fold_bsts in enumerate(self.family_boosters_):
-                    for b in fold_bsts:
-                        flat_bsts.append(b)
-                        flat_fids.append(fam_idx)
-            native = select_and_merge_ensemble(
-                self.oof_raw_,
-                self.y_train_,
-                task=self.task,
-                method=method,
-                sigmoid=sig_scale,
-                fold_ids=self.fold_ids_,
-                alphas=alphas,
-                top_k=top_k,
-                caruana_steps=caruana_steps,
-                fit_intercept=True,
-                threshold_metric=self.threshold_metric if (self.task == "binary" and self.y_train_.size > 0) else None,
-                threshold_beta=self.threshold_beta,
-                member_boosters=flat_bsts,
-                member_family_ids=flat_fids,
-                use_best_iteration=True,
-            )
-            dt_all = float(time.perf_counter() - t0)
-            res = SelectionResult(
-                method=method,
-                weights=native["weights"],
-                intercept=native["intercept"],
-                alpha=native["alpha"],
-                oof_metric=native["oof_metric"],
-                prediction_space=native["prediction_space"],
-                n_selected=int(np.sum(native["weights"] > 0.0)),
-                fit_time_s=dt_all,
-            )
-            self.selection_ = res
-            if native["threshold_stats"] is not None:
-                self.optimal_threshold_ = float(native["threshold_stats"]["threshold"])
-                self.threshold_stats_ = dict(native["threshold_stats"])
-
-            def _attach_pools(bst: Booster) -> None:
-                na_blocks = int(getattr(self, "na_summary_blocks_", 0))
-                if self.oblique_pool_ is not None or na_blocks > 0:
-                    bst.set_oblique_pool(
-                        self.oblique_pool_,
-                        num_raw_features=self._n_after_fp_features,
-                        raw_col_indices=getattr(self, "_oblique_raw_col_indices", None),
-                        zero_terms=(self.oblique_pool_ is not None and not self.selected_uses_oblique_),
-                        na_summary_blocks=na_blocks,
-                        na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
-                    )
-                if self.feature_pool_ is not None:
-                    bst.set_feature_pool(self.feature_pool_)
-                if self.cat_ctr_pool_ is not None:
-                    bst.set_cat_ctr_pool(self.cat_ctr_pool_)
-
-            t_comp = time.perf_counter()
-            if res.prediction_space == "raw":
-                any_oblique = any(sp.oblique and float(res.weights[idx]) != 0.0 for idx, sp in enumerate(self.specs_))
-                self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
-                if not needs_split_merge:
-                    self.unified_booster_ = native["merged_booster"]
-                    if self.unified_booster_ is not None:
-                        selected_trees += self.unified_booster_.num_trees()
-                        _attach_pools(self.unified_booster_)
-                else:
-                    folded_b = (
-                        float(res.intercept) / sig_scale
-                        if (self.task == "binary" and sig_scale != 1.0)
-                        else float(res.intercept)
-                    )
-                    nl_bsts: List[Booster] = []
-                    nl_ws: List[float] = []
-                    lin_bsts: List[Booster] = []
-                    lin_ws: List[float] = []
-                    log_entries: List[Tuple[Booster, float, float, float, float]] = []
-                    raw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
-                    for idx, sp in enumerate(self.specs_):
-                        wf = float(res.weights[idx])
-                        if has_rff_candidate and idx == rff_idx:
-                            if wf != 0.0:
-                                self.rff_weight_ = (
-                                    (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
-                                )
-                            continue
-                        if idx in nt_zoo_map:
-                            if wf != 0.0:
-                                w_nt = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
-                                raw_nt_entries.append((idx, nt_zoo_map[idx], w_nt))
-                            continue
-                        if wf == 0.0 or not self.family_boosters_[idx]:
-                            continue
-                        if sp.target_transform == "log1p":
-                            fold_bsts = self.family_boosters_[idx]
-                            raw_ltp = self._log_target_params[idx]
-                            # Support both per-repeat list of (smear, z_lo, z_hi) and legacy single 3-tuple.
-                            rep_params: List[Tuple[float, float, float]] = (
-                                list(raw_ltp) if (isinstance(raw_ltp, list) and len(raw_ltp) > 0) else [tuple(raw_ltp)]  # type: ignore[list-item]
-                            )
-                            n_rep_lt = len(rep_params)
-                            if n_rep_lt > 1 and len(fold_bsts) % n_rep_lt == 0:
-                                k_per_rep = len(fold_bsts) // n_rep_lt
-                                w_rep = wf / float(n_rep_lt)
-                                for r_i, (smear_r, z_lo_r, z_hi_r) in enumerate(rep_params):
-                                    rep_bsts = fold_bsts[r_i * k_per_rep : (r_i + 1) * k_per_rep]
-                                    log_merged = merge_boosters(
-                                        rep_bsts,
-                                        weights=[1.0 / len(rep_bsts)] * len(rep_bsts),
-                                        use_best_iteration=True,
-                                        strided_members=False,
-                                        intercept=0.0,
-                                    )
-                                    _attach_pools(log_merged)
-                                    selected_trees += log_merged.num_trees()
-                                    log_entries.append((log_merged, w_rep, smear_r, z_lo_r, z_hi_r))
-                            else:
+                self.unified_booster_ = native["merged_booster"]
+                if self.unified_booster_ is not None:
+                    selected_trees += self.unified_booster_.num_trees()
+                    _attach_pools(self.unified_booster_)
+            else:
+                folded_b = (
+                    float(res.intercept) / sig_scale
+                    if (self.task == "binary" and sig_scale != 1.0)
+                    else float(res.intercept)
+                )
+                nl_bsts: List[Booster] = []
+                nl_ws: List[float] = []
+                lin_bsts: List[Booster] = []
+                lin_ws: List[float] = []
+                log_entries: List[Tuple[Booster, float, float, float, float]] = []
+                raw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
+                for idx, sp in enumerate(self.specs_):
+                    wf = float(res.weights[idx])
+                    if has_rff_candidate and idx == rff_idx:
+                        if wf != 0.0:
+                            self.rff_weight_ = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
+                        continue
+                    if idx in nt_zoo_map:
+                        if wf != 0.0:
+                            w_nt = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
+                            raw_nt_entries.append((idx, nt_zoo_map[idx], w_nt))
+                        continue
+                    if wf == 0.0 or not self.family_boosters_[idx]:
+                        continue
+                    if sp.target_transform == "log1p":
+                        fold_bsts = self.family_boosters_[idx]
+                        raw_ltp = self._log_target_params[idx]
+                        # Support both per-repeat list of (smear, z_lo, z_hi) and legacy single 3-tuple.
+                        rep_params: List[Tuple[float, float, float]] = (
+                            list(raw_ltp) if (isinstance(raw_ltp, list) and len(raw_ltp) > 0) else [tuple(raw_ltp)]  # type: ignore[list-item]
+                        )
+                        n_rep_lt = len(rep_params)
+                        if n_rep_lt > 1 and len(fold_bsts) % n_rep_lt == 0:
+                            k_per_rep = len(fold_bsts) // n_rep_lt
+                            w_rep = wf / float(n_rep_lt)
+                            for r_i, (smear_r, z_lo_r, z_hi_r) in enumerate(rep_params):
+                                rep_bsts = fold_bsts[r_i * k_per_rep : (r_i + 1) * k_per_rep]
                                 log_merged = merge_boosters(
-                                    fold_bsts,
-                                    weights=[1.0 / len(fold_bsts)] * len(fold_bsts),
+                                    rep_bsts,
+                                    weights=[1.0 / len(rep_bsts)] * len(rep_bsts),
                                     use_best_iteration=True,
                                     strided_members=False,
                                     intercept=0.0,
                                 )
                                 _attach_pools(log_merged)
                                 selected_trees += log_merged.num_trees()
-                                smear_g, z_lo, z_hi = rep_params[0]
-                                log_entries.append((log_merged, wf, smear_g, z_lo, z_hi))
-                            continue
-                        is_lin_sp = _is_linear_spec(sp, self.base_params)
-                        per_f = wf / len(self.family_boosters_[idx])
-                        if is_lin_sp:
-                            for b in self.family_boosters_[idx]:
-                                lin_bsts.append(b)
-                                lin_ws.append(per_f)
+                                log_entries.append((log_merged, w_rep, smear_r, z_lo_r, z_hi_r))
                         else:
-                            for b in self.family_boosters_[idx]:
-                                nl_bsts.append(b)
-                                nl_ws.append(per_f)
-                    self._finalize_selected_neural_entries(raw_nt_entries)
-                    self.log_target_boosters_ = log_entries
-                    self._linear_clip_bounds_ = None
+                            log_merged = merge_boosters(
+                                fold_bsts,
+                                weights=[1.0 / len(fold_bsts)] * len(fold_bsts),
+                                use_best_iteration=True,
+                                strided_members=False,
+                                intercept=0.0,
+                            )
+                            _attach_pools(log_merged)
+                            selected_trees += log_merged.num_trees()
+                            smear_g, z_lo, z_hi = rep_params[0]
+                            log_entries.append((log_merged, wf, smear_g, z_lo, z_hi))
+                        continue
+                    is_lin_sp = _is_linear_spec(sp, self.base_params)
+                    per_f = wf / len(self.family_boosters_[idx])
+                    if is_lin_sp:
+                        for b in self.family_boosters_[idx]:
+                            lin_bsts.append(b)
+                            lin_ws.append(per_f)
+                    else:
+                        for b in self.family_boosters_[idx]:
+                            nl_bsts.append(b)
+                            nl_ws.append(per_f)
+                self._finalize_selected_neural_entries(raw_nt_entries)
+                self.log_target_boosters_ = log_entries
+                self._linear_clip_bounds_ = None
 
-                    def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
-                        if (
-                            self.task != "regression"
-                            or w_sum <= 0.0
-                            or self.y_train_ is None
-                            or self.y_train_.size == 0
-                        ):
-                            return None
-                        y_fin = self.y_train_[np.isfinite(self.y_train_)]
-                        if y_fin.size == 0:
-                            return None
-                        y_lo = float(np.min(y_fin))
-                        y_hi = float(np.max(y_fin))
-                        y_span = y_hi - y_lo
-                        if y_span <= 0.0:
-                            return None
-                        return (w_sum * (y_lo - 0.5 * y_span) + bias, w_sum * (y_hi + 0.5 * y_span) + bias)
+                def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
+                    if self.task != "regression" or w_sum <= 0.0 or self.y_train_ is None or self.y_train_.size == 0:
+                        return None
+                    y_fin = self.y_train_[np.isfinite(self.y_train_)]
+                    if y_fin.size == 0:
+                        return None
+                    y_lo = float(np.min(y_fin))
+                    y_hi = float(np.max(y_fin))
+                    y_span = y_hi - y_lo
+                    if y_span <= 0.0:
+                        return None
+                    return (w_sum * (y_lo - 0.5 * y_span) + bias, w_sum * (y_hi + 0.5 * y_span) + bias)
 
-                    lin_weight_sum = float(sum(lin_ws))
-                    if nl_bsts:
+                lin_weight_sum = float(sum(lin_ws))
+                if nl_bsts:
+                    self.unified_booster_ = merge_boosters(
+                        nl_bsts, weights=nl_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
+                    )
+                    _attach_pools(self.unified_booster_)
+                    selected_trees += self.unified_booster_.num_trees()
+                    if lin_bsts:
+                        self.linear_booster_ = merge_boosters(
+                            lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=0.0
+                        )
+                        _attach_pools(self.linear_booster_)
+                        self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
+                        selected_trees += self.linear_booster_.num_trees()
+                elif lin_bsts:
+                    if log_entries or self.task == "regression":
+                        # Keep linear trees in linear_booster_ on regression or alongside log1p
+                        # so the regression clip envelope and hybrid compress() path always apply.
+                        self.linear_booster_ = merge_boosters(
+                            lin_bsts,
+                            weights=lin_ws,
+                            use_best_iteration=True,
+                            strided_members=False,
+                            intercept=folded_b,
+                        )
+                        _attach_pools(self.linear_booster_)
+                        self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, folded_b)
+                        selected_trees += self.linear_booster_.num_trees()
+                    else:
                         self.unified_booster_ = merge_boosters(
-                            nl_bsts, weights=nl_ws, use_best_iteration=True, strided_members=False, intercept=folded_b
+                            lin_bsts,
+                            weights=lin_ws,
+                            use_best_iteration=True,
+                            strided_members=False,
+                            intercept=folded_b,
                         )
                         _attach_pools(self.unified_booster_)
                         selected_trees += self.unified_booster_.num_trees()
-                        if lin_bsts:
-                            self.linear_booster_ = merge_boosters(
-                                lin_bsts, weights=lin_ws, use_best_iteration=True, strided_members=False, intercept=0.0
-                            )
-                            _attach_pools(self.linear_booster_)
-                            self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
-                            selected_trees += self.linear_booster_.num_trees()
-                    elif lin_bsts:
-                        if log_entries or self.task == "regression":
-                            # Keep linear trees in linear_booster_ on regression or alongside log1p
-                            # so the regression clip envelope and hybrid compress() path always apply.
-                            self.linear_booster_ = merge_boosters(
-                                lin_bsts,
-                                weights=lin_ws,
-                                use_best_iteration=True,
-                                strided_members=False,
-                                intercept=folded_b,
-                            )
-                            _attach_pools(self.linear_booster_)
-                            self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, folded_b)
-                            selected_trees += self.linear_booster_.num_trees()
-                        else:
-                            self.unified_booster_ = merge_boosters(
-                                lin_bsts,
-                                weights=lin_ws,
-                                use_best_iteration=True,
-                                strided_members=False,
-                                intercept=folded_b,
-                            )
-                            _attach_pools(self.unified_booster_)
-                            selected_trees += self.unified_booster_.num_trees()
-                    elif log_entries:
-                        self._log_target_only_intercept = folded_b
-                    elif self.rff_weight_ != 0.0:
-                        self._rff_only_intercept_ = folded_b
-                    elif self.neural_weight_ != 0.0:
-                        self._neural_only_intercept_ = folded_b
-                    else:
-                        # Intercept-only constant Booster (e.g., constant labels with split-merge families).
-                        tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
-                        if tmpl_bst is not None:
-                            self.unified_booster_ = merge_boosters(
-                                [tmpl_bst],
-                                weights=[0.0],
-                                use_best_iteration=False,
-                                strided_members=False,
-                                intercept=folded_b,
-                            )
-                            _attach_pools(self.unified_booster_)
-                            selected_trees += self.unified_booster_.num_trees()
-                if self.selected_uses_oblique_:
-                    self.oblique_booster_ = self.unified_booster_
+                elif log_entries:
+                    self._log_target_only_intercept = folded_b
+                elif self.rff_weight_ != 0.0:
+                    self._rff_only_intercept_ = folded_b
+                elif self.neural_weight_ != 0.0:
+                    self._neural_only_intercept_ = folded_b
                 else:
-                    self.raw_booster_ = self.unified_booster_
-                self.selected_trees_ = int(selected_trees)
-                self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
-                return res
-            # Probability space: merge each surviving family's K folds into 1 family Booster.
-            any_oblique = False
-            prob_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
-            for idx, sp in enumerate(self.specs_):
-                w = float(res.weights[idx])
-                if has_rff_candidate and idx == rff_idx:
-                    self.rff_weight_ = w
-                    continue
-                if idx in nt_zoo_map:
-                    if w != 0.0:
-                        prob_nt_entries.append((idx, nt_zoo_map[idx], w))
-                    continue
-                if w == 0.0 or not self.family_boosters_[idx]:
-                    continue
-                fam_merged = merge_boosters(
-                    self.family_boosters_[idx],
-                    weights=[1.0 / len(self.family_boosters_[idx])] * len(self.family_boosters_[idx]),
-                    use_best_iteration=True,
-                    strided_members=False,
-                )
-                selected_trees += fam_merged.num_trees()
-                if sp.oblique:
-                    any_oblique = True
-                    self.oblique_prob_boosters_.append((fam_merged, w))
-                else:
-                    self.raw_prob_boosters_.append((fam_merged, w))
-            self._finalize_selected_neural_entries(prob_nt_entries)
-            self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
+                    # Intercept-only constant Booster (e.g., constant labels with split-merge families).
+                    tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
+                    if tmpl_bst is not None:
+                        self.unified_booster_ = merge_boosters(
+                            [tmpl_bst],
+                            weights=[0.0],
+                            use_best_iteration=False,
+                            strided_members=False,
+                            intercept=folded_b,
+                        )
+                        _attach_pools(self.unified_booster_)
+                        selected_trees += self.unified_booster_.num_trees()
+            if self.selected_uses_oblique_:
+                self.oblique_booster_ = self.unified_booster_
+            else:
+                self.raw_booster_ = self.unified_booster_
             self.selected_trees_ = int(selected_trees)
             self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
             return res
 
-        # rank_mean diagnostic path
-        oof_for_sel = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
-        res = select_ensemble_weights(
-            oof_for_sel,
-            self.y_train_,
-            task=self.task,
-            method=method,
-            fold_ids=self.fold_ids_,
-            alphas=alphas,
-            top_k=top_k,
-            caruana_steps=caruana_steps,
-        )
-        self.selection_ = res
-        t_comp = time.perf_counter()
+        # Probability or rank space: merge each surviving family's K folds into 1 family Booster.
         any_oblique = False
-        rank_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
+        nonraw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
         for idx, sp in enumerate(self.specs_):
             w = float(res.weights[idx])
             if has_rff_candidate and idx == rff_idx:
@@ -7617,7 +7349,7 @@ class DiverseEnsemble:
                 continue
             if idx in nt_zoo_map:
                 if w != 0.0:
-                    rank_nt_entries.append((idx, nt_zoo_map[idx], w))
+                    nonraw_nt_entries.append((idx, nt_zoo_map[idx], w))
                 continue
             if w == 0.0 or not self.family_boosters_[idx]:
                 continue
@@ -7633,12 +7365,10 @@ class DiverseEnsemble:
                 self.oblique_prob_boosters_.append((fam_merged, w))
             else:
                 self.raw_prob_boosters_.append((fam_merged, w))
-        self._finalize_selected_neural_entries(rank_nt_entries)
+        self._finalize_selected_neural_entries(nonraw_nt_entries)
         self.selected_uses_oblique_ = any_oblique and self.oblique_pool_ is not None
         self.selected_trees_ = int(selected_trees)
         self.timings_["compile_s"] = float(time.perf_counter() - t_comp)
-        if self.task == "binary" and self.y_train_.size > 0 and res.prediction_space != "rank":
-            self.optimize_threshold(metric=self.threshold_metric, beta=self.threshold_beta)
         return res
 
     def optimize_threshold(self, metric: str = "f1", *, beta: float = 1.0) -> Dict[str, float]:
@@ -8380,7 +8110,9 @@ class DiverseEnsemble:
                 return np.full(len(X), 0.5, dtype=np.float64)
             probs = np.full(len(X), float(np.clip(res.intercept, 1e-15, 1.0 - 1e-15)), dtype=np.float64)
         elif res.prediction_space == "rank":
-            return _rank_normalize_cols(np.column_stack(cols)) @ np.asarray(ws, dtype=np.float64)
+            return _rank_normalize_cols(
+                np.column_stack(cols), num_threads=int(kwargs.get("num_threads") or 0)
+            ) @ np.asarray(ws, dtype=np.float64)
         else:
             probs = np.clip(
                 np.column_stack(cols) @ np.asarray(ws, dtype=np.float64) + res.intercept, 1e-15, 1.0 - 1e-15

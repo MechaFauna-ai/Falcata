@@ -94,6 +94,9 @@
 %ignore FLC_NeuralTabularFree;
 %ignore FLC_EnsembleSelectDiverseTopK;
 %ignore FLC_EnsembleScoreStage1OOF;
+%ignore FLC_RankNormalizeCols;
+%ignore FLC_EnsembleEvalOOFLoss;
+%ignore FLC_EnsembleInterleaveByArchetype;
 %ignore FLC_FeaturePoolFitTransformV3;
 %ignore FLC_FeaturePoolGetInfoV3;
 %ignore FLC_FeaturePoolFitTransformV4;
