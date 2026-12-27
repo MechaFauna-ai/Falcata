@@ -643,6 +643,8 @@ __device__ bool TryAxisFeatureCoop(const float* __restrict__ data,
 
 __global__ void IsolationForestFitKernel(const float* __restrict__ data,
                                          const int32_t* __restrict__ sample_rows,
+                                         const int32_t* __restrict__ tree_features,
+                                         const int32_t eff_max_features,
                                          const int32_t ncol,
                                          const int32_t psi,
                                          const int32_t max_depth,
@@ -668,6 +670,13 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
   const uint32_t lane_lt_mask = (1u << lane_id) - 1u;
   const uint32_t u_tree = static_cast<uint32_t>(tree_id);
   const size_t base_node = static_cast<size_t>(tree_id) * static_cast<size_t>(stride_nodes);
+  const int32_t n_cand = (tree_features != nullptr) ? eff_max_features : ncol;
+  const int32_t* tree_feat_row =
+      (tree_features != nullptr) ? (tree_features + static_cast<size_t>(tree_id) * static_cast<size_t>(eff_max_features))
+                                 : nullptr;
+  auto map_feat = [&](int32_t slot) -> int32_t {
+    return (tree_feat_row != nullptr) ? tree_feat_row[slot] : slot;
+  };
 
   // Initialize ALL node metadata and projection buffers in parallel (eliminates uninitialized memory).
   for (int32_t i = tid; i < stride_nodes; i += kIFFitBlock) {
@@ -757,20 +766,20 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
       }
       __syncthreads();
 
-      const int32_t n_rand = (ncol < kIFMaxAxisRandomTries) ? ncol : kIFMaxAxisRandomTries;
+      const int32_t n_rand = (n_cand < kIFMaxAxisRandomTries) ? n_cand : kIFMaxAxisRandomTries;
       // Sparse Fisher-Yates state maintained by thread 0 in shared memory (zero per-thread local spill).
       int32_t n_swaps = 0;
       for (int32_t k = 0; k < n_rand; ++k) {
         if (tid == 0) {
           const int32_t r = k + static_cast<int32_t>(IFPhiloxBoundedDev(
               key_lo, key_hi, u_tree, &s_split_step, static_cast<uint32_t>(k), kIFDomainSplit,
-              static_cast<uint32_t>(ncol - k)));
-          const int32_t cand = SparseFYGetDev(s_sw_a, s_sw_b, n_swaps, r);
+              static_cast<uint32_t>(n_cand - k)));
+          const int32_t slot = SparseFYGetDev(s_sw_a, s_sw_b, n_swaps, r);
           s_sw_a[n_swaps] = k;
           s_sw_b[n_swaps] = r;
           ++n_swaps;
-          s_picked[k] = cand;
-          s_coop.cand_feat = cand;
+          s_picked[k] = slot;
+          s_coop.cand_feat = map_feat(slot);
         }
         __syncthreads();
         const int32_t cand = s_coop.cand_feat;
@@ -784,29 +793,29 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
         }
       }
 
-      if (s_split_ok == 0 && n_rand < ncol) {
+      if (s_split_ok == 0 && n_rand < n_cand) {
         int32_t start_f = 0;
         if (tid == 0) {
           start_f = static_cast<int32_t>(
               IFPhiloxBoundedDev(key_lo, key_hi, u_tree, &s_split_step, 0u, kIFDomainSplit,
-                                 static_cast<uint32_t>(ncol)));
+                                 static_cast<uint32_t>(n_cand)));
         }
         int32_t step_cursor = 0;
         while (true) {
           if (tid == 0) {
             int32_t next_cand = -1;
-            while (step_cursor < ncol) {
-              const int32_t cand = (start_f + step_cursor) % ncol;
+            while (step_cursor < n_cand) {
+              const int32_t slot = (start_f + step_cursor) % n_cand;
               ++step_cursor;
               bool tried = false;
               for (int32_t j = 0; j < n_rand; ++j) {
-                if (s_picked[j] == cand) {
+                if (s_picked[j] == slot) {
                   tried = true;
                   break;
                 }
               }
               if (!tried) {
-                next_cand = cand;
+                next_cand = map_feat(slot);
                 break;
               }
             }
@@ -913,8 +922,9 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
           for (int32_t j = 0; j < k_obl; ++j) {
             const int32_t r = j + static_cast<int32_t>(IFPhiloxBoundedDev(
                 key_lo, key_hi, u_tree, &s_split_step, static_cast<uint32_t>(j), kIFDomainSplit,
-                static_cast<uint32_t>(ncol - j)));
-            s_cols[j] = SparseFYGetDev(sw_a, sw_b, j, r);
+                static_cast<uint32_t>(n_cand - j)));
+            const int32_t slot = SparseFYGetDev(sw_a, sw_b, j, r);
+            s_cols[j] = map_feat(slot);
             sw_a[j] = j;
             sw_b[j] = r;
           }
@@ -1346,6 +1356,8 @@ void EnsureDeviceForestLocked(const IsolationForestModel& model) {
 void FitIsolationForestCUDA(const float* data_row_major,
                             int64_t nrow,
                             const int32_t* sample_rows,
+                            const int32_t* tree_features,
+                            int32_t eff_max_features,
                             IsolationForestModel* model) {
   CHECK_NOTNULL(data_row_major);
   CHECK_NOTNULL(sample_rows);
@@ -1405,11 +1417,23 @@ void FitIsolationForestCUDA(const float* data_row_major,
     CUDASUCCESS_OR_FATAL(cudaMemcpy(d_sample_rows.ptr, sample_rows, total_samples * sizeof(int32_t), cudaMemcpyHostToDevice));
   }
 
+  NoThrowDeviceBuffer<int32_t> d_tree_features;
+  if (tree_features != nullptr) {
+    const size_t total_tf =
+        static_cast<size_t>(model->num_trees) * static_cast<size_t>(eff_max_features);
+    d_tree_features.device_id = model->device_id;
+    d_tree_features.ptr = AllocDeviceBuffer<int32_t>(total_tf);
+    CUDASUCCESS_OR_FATAL(
+        cudaMemcpy(d_tree_features.ptr, tree_features, total_tf * sizeof(int32_t), cudaMemcpyHostToDevice));
+  }
+
   const uint32_t key_lo = static_cast<uint32_t>(model->seed & 0xFFFFFFFFULL);
   const uint32_t key_hi = static_cast<uint32_t>(model->seed >> 32);
   IsolationForestFitKernel<<<model->num_trees, kIFFitBlock>>>(
       d_data.ptr,
       d_sample_rows.ptr,
+      d_tree_features.ptr,
+      eff_max_features,
       ncol,
       model->effective_samples,
       model->max_depth,

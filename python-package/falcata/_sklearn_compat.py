@@ -13,7 +13,7 @@ from typing import Any
 
 try:
     from sklearn import __version__ as _sklearn_version
-    from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
+    from sklearn.base import BaseEstimator, ClassifierMixin, OutlierMixin, RegressorMixin
     from sklearn.preprocessing import LabelEncoder
     from sklearn.utils.class_weight import compute_sample_weight
     from sklearn.utils.multiclass import check_classification_targets
@@ -120,6 +120,7 @@ try:
     _FalcataModelBase = BaseEstimator
     _FalcataRegressorBase = RegressorMixin
     _FalcataClassifierBase = ClassifierMixin
+    _FalcataOutlierBase = OutlierMixin
     _FalcataLabelEncoder = LabelEncoder
     FalcataNotFittedError = NotFittedError
     _FalcataStratifiedKFold = StratifiedKFold
@@ -145,6 +146,11 @@ except ImportError:
 
     class _FalcataRegressorBase:  # type: ignore
         """Dummy class for sklearn.base.RegressorMixin."""
+
+        pass
+
+    class _FalcataOutlierBase:  # type: ignore
+        """Dummy class for sklearn.base.OutlierMixin."""
 
         pass
 

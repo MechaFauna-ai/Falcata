@@ -125,6 +125,7 @@ _LAZY_ATTRS = {
     "FalcataRandomForestRegressor": ("ranger", "FalcataRandomForestRegressor"),
     "FalcataRandomForestClassifier": ("ranger", "FalcataRandomForestClassifier"),
     "ranger": ("ranger", "ranger"),
+    "FalcataIsolationForest": ("sklearn", "FalcataIsolationForest"),
     "LGBMModel": ("sklearn", "FalcataModel"),
     "LGBMRegressor": ("sklearn", "FalcataRegressor"),
     "LGBMClassifier": ("sklearn", "FalcataClassifier"),
@@ -142,7 +143,7 @@ if _TYPE_CHECKING:
     # let type checkers see the real classes
     from . import irf
     from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
-    from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
+    from .sklearn import FalcataClassifier, FalcataIsolationForest, FalcataModel, FalcataRanker, FalcataRegressor
 
     LGBMModel = FalcataModel
     LGBMRegressor = FalcataRegressor
@@ -311,6 +312,7 @@ __all__ = [
     "FalcataRandomForestRegressor",
     "FalcataRandomForestClassifier",
     "ranger",
+    "FalcataIsolationForest",
     "LGBMRanker",
     "DaskFalcataRegressor",
     "DaskLGBMRegressor",
