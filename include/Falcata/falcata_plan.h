@@ -409,7 +409,7 @@ struct FalcataPlan {
   // Bit-identical to warp_find_mixed_cat:off.
   bool warp_find_mixed_cat = true;   // key: warp_find_mixed_cat
   // non-quantized fp64 split finder (level and per-leaf): run one thread per numerical (task, leaf) when the
-  // launch saturates the device SMs (total_blocks >= sm_count), with warp-padded direction-grouped task order
+  // launch saturates the device SMs (total_blocks >= sm_count, twice that on an integrated GPU), with warp-padded direction-grouped task order
   // and certified fp32 SplitGainBoundsF32 pruning (indirect device graphs, mixed numerical + categorical where
   // only categorical tasks run in the block kernel, max_delta_step, and L1/path_smooth on the per-leaf path).
   // Same scan order, tie-break and outputs: bit-identical.
