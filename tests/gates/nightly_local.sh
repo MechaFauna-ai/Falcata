@@ -40,25 +40,33 @@ export FALCATA_NUMERAI_V53="${FALCATA_NUMERAI_V53:-$HOME/Documents/numerai/data/
 
 log() { echo "[$(date +%H:%M:%S)] $*" >> "$LOG"; }
 PART="${FALCATA_NIGHTLY_PART:-all}"
+head_sha() { git -C "$REPO" rev-parse --short HEAD 2>/dev/null; }
+# Whether checks-built and last-status-checks are this night's: the checks of the
+# run the caller names built the commit that is checked out.
+checks_of_this_run() {
+  [ -n "${FALCATA_NIGHTLY_RUN:-}" ] && [ -f "$LOGDIR/last-status-checks" ] &&
+    [ "$(cat "$LOGDIR/checks-built" 2>/dev/null)" = "$FALCATA_NIGHTLY_RUN $(head_sha)" ]
+}
 # status <line>...: this run's result, in last-status and, for one part, also in
 # last-status-<part>. last-status is the night's result, read by the release
-# preflight: it says "PASSED <commit>" only once both parts of the same commit
-# passed.
+# preflight: it says "PASSED <commit>" only if this run of the gates, or both
+# parts of one run, passed that commit.
 status() {
-  local checks="$LOGDIR/last-status-checks"
   case "$PART" in
     checks|timed) printf '%s\n' "$@" > "$LOGDIR/last-status-$PART" ;;
   esac
   if [ "$PART" = checks ] && [[ "$1" == PASSED* ]]; then
     echo "CHECKS ${1}, not timed yet" > "$LOGDIR/last-status"
-  elif [ "$PART" != timed ]; then
-    printf '%s\n' "$@" > "$LOGDIR/last-status"
-  elif [ "$(cat "$checks" 2>/dev/null)" = "PASSED $(git -C "$REPO" rev-parse --short HEAD)" ]; then
-    printf '%s\n' "$@" > "$LOGDIR/last-status"
-  elif [[ "$1" == PASSED* ]]; then
-    cat "$checks" > "$LOGDIR/last-status" 2>/dev/null || echo "FAILED: no checks result" > "$LOGDIR/last-status"
+  elif [ "$PART" = timed ] && checks_of_this_run &&
+    [ "$(head -n 1 "$LOGDIR/last-status-checks")" != "PASSED $(head_sha)" ]; then
+    {
+      cat "$LOGDIR/last-status-checks"
+      [[ "$1" == PASSED* ]] || printf '%s\n' "$@"
+    } > "$LOGDIR/last-status"
+  elif [ "$PART" = timed ] && [[ "$1" == PASSED* ]] && ! checks_of_this_run; then
+    echo "FAILED: timed without the checks of this run" > "$LOGDIR/last-status"
   else
-    { cat "$checks" 2>/dev/null; printf '%s\n' "$@"; } > "$LOGDIR/last-status"
+    printf '%s\n' "$@" > "$LOGDIR/last-status"
   fi
 }
 # A failed build is a hard stop: every later gate tests its artifact.
@@ -73,14 +81,18 @@ fail() { log "FAIL: $*"; FAILED_STEPS="$FAILED_STEPS
   - $*"; }
 
 exec 2>>"$LOG"
-log "=== nightly gates start ($(git -C "$REPO" rev-parse --short HEAD 2>/dev/null))"
+log "=== nightly gates start ($(head_sha))"
+# Nothing an earlier run wrote may survive a run that is killed.
+echo "RUNNING $PART $(head_sha)" > "$LOGDIR/last-status"
 
 case "$PART" in
-  all) ;;
-  # A run that is killed must not leave an earlier run's result.
-  checks|timed) rm -f "$LOGDIR/last-status-$PART" ;;
+  all) rm -f "$LOGDIR/checks-built" ;;
+  checks) rm -f "$LOGDIR/checks-built" "$LOGDIR/last-status-checks" "$LOGDIR/last-status-timed" ;;
+  timed) rm -f "$LOGDIR/last-status-timed" ;;
   *) abort "FALCATA_NIGHTLY_PART must be checks or timed, or unset" ;;
 esac
+# The caller names the night's run, so that the timed part takes over only its checks.
+[ "$PART" = all ] || [ -n "${FALCATA_NIGHTLY_RUN:-}" ] || abort "FALCATA_NIGHTLY_RUN is required for one part"
 [[ "${GPUQ_JOB_ID:-}" =~ ^[1-9][0-9]*$ ]] || abort "gpuq job context required: GPUQ_JOB_ID"
 # The daemon writes a contention log for strict jobs only, and only timings are
 # judged against it. A readable log is required even when empty. Never create it
@@ -123,6 +135,8 @@ if [ "$PART" != timed ]; then
   fi
 fi
 log "testing $(git rev-parse --short HEAD)"
+[ "$PART" != timed ] || checks_of_this_run ||
+  abort "no checks of run ${FALCATA_NIGHTLY_RUN:-} built $(head_sha): nothing to time"
 # The queue recorded a token at dispatch; this is the exact commit we ended up
 # on after the fast-forward above, so it supersedes it.
 if [ -n "${GPUQ_JOB_ID:-}" ] && command -v gpuq >/dev/null 2>&1; then
@@ -158,13 +172,14 @@ step() {  # step <name> <limit seconds> <command...>
   return 0
 }
 
-# A step either compares results or speeds; each runs in its part only.
+# A gate that compares results: not part of the timing. The speed gates are the
+# sparse column view's ratio and the bench loop below.
 result_step() { [ "$PART" = timed ] || step "$@"; }
-speed_step() { [ "$PART" = checks ] || step "$@"; }
 
 if [ "$PART" != timed ]; then
   log "-> build CUDA wheel"
   bounded 1800 bash tests/gates/ci_build.sh >>"$LOG" 2>&1 || abort "build CUDA wheel"
+  [ "$PART" != checks ] || echo "$FALCATA_NIGHTLY_RUN $(head_sha)" > "$LOGDIR/checks-built"
 fi
 result_step "lattice (FALCATA_VERIFY=1)" 2400 env FALCATA_VERIFY=1 "$VENV" tests/gates/lattice.py --check
 result_step "selective equivalence" 600 "$VENV" tests/gates/selective_equivalence.py --seeds 32 --rounds 30
@@ -197,7 +212,13 @@ result_step "canonical md5 locks" 900 "$VENV" tests/gates/canonical.py all
 # --require-sparse-dataset: this box always has a numerai round on disk; if
 # none is found the throughput assertion silently degrades to synthetic-only,
 # which is exactly the blind spot that let the 21358be8 regression ship.
-speed_step "sparse column view" 600 "$VENV" tests/gates/sparse_column_view.py --require-sparse-dataset
+# It checks leaf results and one speed ratio; each part runs its half.
+sparse_view=("$VENV" tests/gates/sparse_column_view.py --require-sparse-dataset)
+case "$PART" in
+  all) step "sparse column view" 600 "${sparse_view[@]}" ;;
+  checks) step "sparse column view" 600 "${sparse_view[@]}" --only results ;;
+  timed) step "sparse column speed" 600 "${sparse_view[@]}" --only speed ;;
+esac
 # Nibble-packed device columns: a broken nibble read collapses signal rather
 # than moving a digit, so the contracts are prediction-level (see the gate's
 # docstring on why an md5 assertion would be noise here).

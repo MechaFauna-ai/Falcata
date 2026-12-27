@@ -783,7 +783,7 @@ with open(os.environ["NIGHTLY_TEST_CALLS"], "a") as output:
 if name == "git" and "status" in args and os.environ.get("NIGHTLY_TEST_DIRTY"):
     print(" M src/a.cpp")
 if name == "git" and "rev-parse" in args:
-    print("01234567")
+    print(os.environ.get("NIGHTLY_TEST_HEAD", "01234567"))
 if name == "python" and args and args[0] == "tests/gates/lattice.py":
     sys.exit(int(os.environ.get("NIGHTLY_TEST_LATTICE_STATUS", "0")))
 if name == "python" and args and args[0] == "tests/gates/fuzz.py":
@@ -808,6 +808,7 @@ printf '%s\n' '["ci_build"]' >> "$NIGHTLY_TEST_CALLS"
         "GPUQ_CONTENTION_LOG": str(contention),
         "FALCATA_PERF_SEED_RUNS": "1",
         "FALCATA_PERF_BASELINE": str(tmp_path / "baseline.json"),
+        "FALCATA_NIGHTLY_RUN": "2026-12-29",
         "NIGHTLY_TEST_CALLS": str(calls_file),
     }
 
@@ -916,25 +917,96 @@ def nightly_workloads(calls):
     ]
 
 
-@pytest.mark.parametrize("part", ["", "checks", "timed"])
-def test_nightly_parts_split_the_gates_between_results_and_speeds(nightly_shell, part):
-    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART=part)
+CHECKS_WORKLOADS = [
+    "ci_build",
+    "tests/gates/lattice.py",
+    "tests/gates/selective_equivalence.py",
+    "tests/gates/fuzz.py",
+    "tests/gates/valid_metric.py",
+    "tests/gates/falb_python.py",
+    "tests/gates/falb_roundtrip.py",
+    "tests/gates/falb_compat.py",
+    "tests/gates/falb_golden.py",
+    "tests/gates/falb_fuzz.py",
+    "-m",  # pytest
+    "cpp_suite",
+    "tests/gates/import_xgboost.py",
+    "tests/gates/import_catboost.py",
+    "tests/gates/canonical.py",
+    "tests/gates/canonical.py",
+    "tests/gates/sparse_column_view.py",
+    "tests/gates/nibble_validate.py",
+    "tests/gates/leaf_integrity.py",
+]
+
+
+def sparse_view_options(calls):
+    return [call[2:] for call in calls if call[1:2] == ["tests/gates/sparse_column_view.py"]]
+
+
+def test_nightly_without_a_part_runs_every_gate(nightly_shell):
+    proc, calls, log, status = nightly_shell(0)
     assert proc.returncode == 0, log + proc.stderr
-    # one part alone is not a passed night
-    assert status.startswith("PASSED ") is (not part)
-    assert f"part={part or 'all'}" in log
-    workloads = nightly_workloads(calls)
-    results = {"ci_build", "cpp_suite", "tests/gates/lattice.py", "tests/gates/canonical.py"}
-    if part == "checks":
-        assert results <= set(workloads)
-        assert not set(SPEED_GATES) & set(workloads)
-    elif part == "timed":
-        # the build of the checks run is timed as it is
-        assert workloads == SPEED_GATES
-        assert not any(call[0] == "git" and ("fetch" in call or "merge" in call) for call in calls)
-    else:
-        # a caller that does not know the parts gets every gate
-        assert results | set(SPEED_GATES) <= set(workloads)
+    assert status == "PASSED 01234567\n"
+    assert "part=all" in log
+    assert nightly_workloads(calls) == CHECKS_WORKLOADS + SPEED_GATES[1:]
+    assert sparse_view_options(calls) == [["--require-sparse-dataset"]]
+
+
+def test_nightly_checks_run_every_result_gate_and_time_nothing(nightly_shell):
+    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
+    assert proc.returncode == 0, log + proc.stderr
+    assert status == "CHECKS PASSED 01234567, not timed yet\n"
+    assert "part=checks" in log
+    assert nightly_workloads(calls) == CHECKS_WORKLOADS
+    assert sparse_view_options(calls) == [["--require-sparse-dataset", "--only", "results"]]
+
+
+def test_nightly_timed_part_times_the_build_of_its_checks(nightly_shell):
+    _, before, _, _ = nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
+    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
+    assert proc.returncode == 0, log + proc.stderr
+    assert status == "PASSED 01234567\n"
+    assert "part=timed" in log
+    assert nightly_workloads(calls[len(before) :]) == SPEED_GATES
+    assert sparse_view_options(calls[len(before) :]) == [["--require-sparse-dataset", "--only", "speed"]]
+    assert not any(call[0] == "git" and ("fetch" in call or "merge" in call) for call in calls[len(before) :])
+
+
+@pytest.mark.parametrize(
+    "timed_updates",
+    [{"NIGHTLY_TEST_HEAD": "89abcdef"}, {"FALCATA_NIGHTLY_RUN": "2026-12-30"}],
+    ids=["changed commit", "checks of an earlier run"],
+)
+def test_nightly_never_times_without_the_checks_of_its_run(nightly_shell, timed_updates):
+    _, before, _, _ = nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
+    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed", **timed_updates)
+    assert proc.returncode == 1, log + proc.stderr
+    assert not nightly_workloads(calls[len(before) :])
+    assert not status.startswith("PASSED")
+
+
+@pytest.mark.parametrize("part", ["", "checks", "timed"])
+def test_nightly_interrupted_run_leaves_no_earlier_pass(nightly_shell, tmp_path, part):
+    nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
+    _, _, _, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
+    assert status.startswith("PASSED ")
+    # the run is killed at its first call to git after the result was invalidated
+    (tmp_path / "bin" / "git").write_text(
+        '#!/bin/bash\n[[ "$*" == *rev-parse* ]] && { echo 01234567; exit 0; }\nkill -KILL "$PPID"\n'
+    )
+    proc, _, _, status = nightly_shell(0, FALCATA_NIGHTLY_PART=part)
+    assert proc.returncode != 0
+    assert status == f"RUNNING {part or 'all'} 01234567\n"
+
+
+def test_nightly_checks_without_a_build_are_not_timed(nightly_shell, tmp_path):
+    (tmp_path / "repo" / "tests" / "gates" / "ci_build.sh").write_text("exit 1\n")
+    nightly_shell(0, FALCATA_NIGHTLY_PART="checks")
+    proc, calls, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
+    assert proc.returncode == 1, log + proc.stderr
+    assert not nightly_workloads(calls)
+    assert not status.startswith("PASSED")
 
 
 @pytest.mark.parametrize(("part", "passes"), [("checks", True), ("timed", False), ("", False)])
@@ -944,15 +1016,14 @@ def test_nightly_needs_a_contention_log_only_where_it_times(nightly_shell, part,
     assert bool(nightly_workloads(calls)) is passes
 
 
-@pytest.mark.parametrize("lattice_status", [0, 1])
-def test_nightly_green_timing_keeps_the_result_of_the_checks(nightly_shell, tmp_path, lattice_status):
-    nightly_shell(0, lattice_status, FALCATA_NIGHTLY_PART="checks")
+def test_nightly_green_timing_keeps_red_checks(nightly_shell, tmp_path):
+    nightly_shell(0, 1, FALCATA_NIGHTLY_PART="checks")
     proc, _, log, status = nightly_shell(0, FALCATA_NIGHTLY_PART="timed")
     assert proc.returncode == 0, log + proc.stderr
     logs = tmp_path / "home" / ".cache" / "falcata-gates"
     assert (logs / "last-status-timed").read_text().startswith("PASSED ")
-    assert status == (logs / "last-status-checks").read_text() if lattice_status else status.startswith("PASSED ")
-    assert ("lattice" in status) is bool(lattice_status)
+    assert status == (logs / "last-status-checks").read_text()
+    assert "lattice" in status
 
 
 @pytest.mark.parametrize(("part", "returncode"), [("checks", 0), ("timed", 1)])
