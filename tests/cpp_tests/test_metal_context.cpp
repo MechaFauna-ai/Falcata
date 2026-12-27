@@ -103,11 +103,18 @@ TEST(MetalContext, ChoosePredictDeviceAndValidation) {
             0);
   EXPECT_EQ(use_metal, 0);
 
-  // Unsupported prediction types (contrib) must stay on CPU even for large shapes.
+  // Unsupported prediction types (interactions) must stay on CPU even for large shapes.
+  use_metal = -1;
+  ASSERT_EQ(FLC_BoosterChoosePredictDeviceMetal(booster.handle, 50000, 4, 4, C_API_PREDICT_INTERACTIONS, 0, -1,
+                                                &use_metal),
+            0);
+  EXPECT_EQ(use_metal, 0);
+
+  // TreeSHAP contrib is natively supported on Metal for large shapes.
   use_metal = -1;
   ASSERT_EQ(FLC_BoosterChoosePredictDeviceMetal(booster.handle, 50000, 4, 4, C_API_PREDICT_CONTRIB, 0, -1, &use_metal),
             0);
-  EXPECT_EQ(use_metal, 0);
+  EXPECT_EQ(use_metal, avail);
 
   // Large shape chooses Metal iff a Metal GPU is actually available in this build and host.
   use_metal = -1;

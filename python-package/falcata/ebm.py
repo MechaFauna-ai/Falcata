@@ -14,7 +14,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import _LIB, _cuda_predictor_usable, _safe_call
+from .basic import _LIB, _safe_call
 
 __all__ = [
     "EBMRegressor",
@@ -150,9 +150,11 @@ def _resolve_device(device: str) -> int:
         return 0
     if d in ("cuda", "gpu"):
         return 1
+    if d == "metal":
+        return 2
     if d == "auto":
-        return 1 if _cuda_predictor_usable() else 0
-    raise ValueError(f"device must be one of 'cpu', 'cuda', 'gpu', or 'auto'; got {device!r}")
+        return 3
+    raise ValueError(f"device must be one of 'cpu', 'cuda', 'gpu', 'metal', or 'auto'; got {device!r}")
 
 
 def _encode_classes_for_native(classes: np.ndarray) -> Tuple[int, List[str]]:
