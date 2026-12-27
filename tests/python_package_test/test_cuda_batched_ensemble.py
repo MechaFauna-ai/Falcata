@@ -1879,3 +1879,46 @@ def test_ensemble_breiman_leaves_match_a_cpu_reference(case):
     expected = np.log(share / (1 - share))
     got = [booster.get_leaf_output(0, leaf) for leaf in range(len(total))]
     np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)
+
+
+def test_ensemble_rf_iteration_slice_and_non_scalar_guards():
+    """RF iteration slices match CPU/CUDA parity via native scales and reject non-scalar recalibration/slices."""
+    rng = np.random.default_rng(123)
+    X = rng.standard_normal((160, 6)).astype(np.float32)
+    y = ((X[:, 0] - 0.5 * X[:, 1]) > 0).astype(np.float32)
+    ens = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "boosting": "rf",
+            "bagging_fraction": 0.75,
+            "bagging_freq": 1,
+            "feature_fraction": 0.8,
+            "num_leaves": 7,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        members=flc.Bags(3, rows=flc.BalancedRUS(1.0)),
+    ).fit(X, y, num_boost_round=10)
+
+    # Non-scalar prediction modes reject recalibrate_prior=True and iteration slices cleanly.
+    with pytest.raises(ValueError, match="recalibrate_prior"):
+        ens.predict(X[:8], pred_contrib=True, recalibrate_prior=True)
+    with pytest.raises(ValueError, match="pred_interactions"):
+        ens.predict(X[:8], num_iteration=4, pred_interactions=True)
+    with pytest.raises(ValueError, match="pred_interactions"):
+        ens.predict(X[:8], pred_interactions=True, recalibrate_prior=True)
+
+    # RF iteration slice parity against manual per-member predictions across agg modes.
+    for agg in ("margin_mean", "prob_mean", "rank_mean"):
+        cpu_slice = ens.predict(X[:40], aggregate=agg, start_iteration=1, num_iteration=4, device="cpu")
+        if flc.basic._cuda_predictor_usable():
+            gpu_slice = ens.predict(
+                X[:40], aggregate=agg, start_iteration=1, num_iteration=4, device="cuda", deterministic=True
+            )
+            np.testing.assert_allclose(gpu_slice, cpu_slice, rtol=1e-11, atol=1e-11)
+        if agg == "prob_mean":
+            manual = np.mean(
+                [b.predict(X[:40], start_iteration=1, num_iteration=4, device="cpu") for b in ens.boosters_],
+                axis=0,
+            )
+            np.testing.assert_allclose(cpu_slice, manual, rtol=1e-11, atol=1e-11)

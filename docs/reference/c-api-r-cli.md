@@ -42,10 +42,10 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Native CUDA Predictor & Auto Routing (Falcata)**:
   - `FLC_HasCUDAPredictor` — Check whether the loaded library was built with CUDA predictor support.
   - `FLC_BoosterCUDAPredictCostInputs` — Query tree/split statistics for host-side CPU vs GPU routing.
-  - `FLC_BoosterChoosePredictDevice`, `FLC_BoosterPredictForMatAuto` — C-ABI cost-model CPU-vs-CUDA predict device router and unified auto-dispatched dense predictor.
+  - `FLC_BoosterChoosePredictDevice`, `FLC_EvaluateAutoCudaCost`, `FLC_BoosterPredictForMatAuto` — C-ABI cost-model CPU-vs-CUDA predict device router, direct cost evaluator, and unified auto-dispatched dense predictor.
   - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise, native `pred_early_stop`, fused embedded pools).
   - `FLC_BoostersPredictForMatCUDA` — Batched multi-booster GPU prediction powering `falcata.predict_many`.
-  - `FLC_BoosterPredictEnsembleAggCUDA` — Fused GPU prediction and aggregation for strided multi-member ensemble Boosters.
+  - `FLC_BoosterPredictEnsembleAggCUDA`, `FLC_BoosterPredictEnsembleAggCUDAEx` — Fused GPU prediction and aggregation (with optional per-member scaling) for strided multi-member ensemble Boosters.
 - **Native Metal Predictor (Apple Silicon)**:
   - `FLC_HasMetalPredictor` — Check whether the loaded library was built with Metal support and an Apple Silicon GPU (Apple7+) is available.
   - `FLC_BoosterChoosePredictDeviceMetal` — Choose CPU vs Metal predictor for a host dense matrix using Falcata's native Metal cost model.
@@ -58,7 +58,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 - **Uncertainty, PGBM & Distributional Prediction**:
   - `FLC_BoosterPredictVirtualEnsembleForMat`, `FLC_BoosterVirtualEnsembleOutputWidth` — Single-pass virtual-ensemble mean & uncertainty scoring.
-  - `FLC_BoosterPredictPGBMForMat`, `FLC_BoosterCalibratePGBM` — PGBM leaf variance propagation and NLL `tree_correlation` calibration.
+  - `FLC_BoosterPredictPGBMForMat`, `FLC_BoosterCalibratePGBM`, `FLC_BoosterPGBMIntervals` — PGBM leaf variance propagation, NLL `tree_correlation` calibration, and two-sided Normal prediction intervals.
   - `FLC_BoosterDistributionalIntervals` — Analytical prediction intervals for `distributional` boosters.
 
 ### Model Serialization, Native Export & Inspection
@@ -73,7 +73,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 - **Batched training**: `FLC_EnsembleTrainCUDA`, `FLC_EnsembleTrainCUDAEx`, `FLC_EnsembleTrainCUDAEx2`, `FLC_EnsembleTrainCUDAEx3`, `FLC_EnsembleTrainCPU`, `FLC_EnsembleTrainCPUEx`, `FLC_EnsembleTrainCPUEx2`, `FLC_EnsembleTrainCPUEx3`, `FLC_EnsembleTrainFoldMembers`, `FLC_EnsembleTrainFoldMembersEx`, `FLC_EnsembleTrainFoldMembersEx2`, `FLC_EnsembleClassifyOverride`, `FLC_EnsembleClassifyOverrides`
 - **Family catalogs, adaptive defaults & successive halving**: `FLC_EnsembleDiverseFamilies`, `FLC_EnsembleDiverseFamiliesEx`, `FLC_EnsembleDiverseFamiliesAdaptive`, `FLC_EnsembleDiverseFamiliesAdaptiveEx`, `FLC_EnsembleImbalancedFamilies`, `FLC_EnsembleLinearFamilies`, `FLC_EnsembleNoInteractionFamilies`, `FLC_EnsembleSparseObliqueFamilies`, `FLC_EnsembleNeuralConfigs`, `FLC_EnsembleSparseFeatureMask`, `FLC_EnsembleSparseFeatureMaskEx`, `FLC_EnsembleSparsePrunedFamilies`, `FLC_EnsembleAutoMaxBin`, `FLC_EnsembleAutoNFold`, `FLC_EnsembleAutoNRepeats`, `FLC_EnsembleRepeatedFoldIds`, `FLC_EnsembleScoreStage1OOF`, `FLC_EnsembleSelectDiverseTopK`, `FLC_RegressionTargetProfile`, `FLC_EnsembleSkewedRegressionFamilies`, `FLC_ComputeDuanSmearing`
-- **Merging, composite models & aggregation**: `FLC_EnsembleMergeBoosters`, `FLC_EnsembleMergeBoostersWithIntercept`, `FLC_EnsembleMergeBoostersWithClassIntercepts`, `FLC_EnsembleSelectAndMerge`, `FLC_BoosterCreateCompositeAdditive`, `FLC_BoosterCreateCompositeL2Stack`, `FLC_BoosterIsComposite`, `FLC_EnsembleAggregatePredictions`
+- **Merging, composite models & aggregation**: `FLC_EnsembleMergeBoosters`, `FLC_EnsembleMergeBoostersWithIntercept`, `FLC_EnsembleMergeBoostersWithClassIntercepts`, `FLC_EnsembleSelectAndMerge`, `FLC_BoosterCreateCompositeAdditive`, `FLC_BoosterCreateCompositeL2Stack`, `FLC_BoosterIsComposite`, `FLC_EnsembleAggregatePredictions`, `FLC_EnsembleAggregatePredictionsEx`, `FLC_EnsembleComputeRFSliceScales`
 - **Convex, greedy, multiclass, kernel & neural learners**: `FLC_FitNonNegativeRidge`, `FLC_FitNonNegativeLogistic`, `FLC_FitCaruanaGreedy`, `FLC_SelectEnsembleWeightsCV`, `FLC_SelectMulticlassEnsembleWeightsCV`, `FLC_FitMulticlassTemperatureCV`, `FLC_SelectMulticlassEnsembleWeightsCVCalibrated`, `FLC_OptimizeBinaryThreshold`, `FLC_RFFKernelFitCV`, `FLC_RFFKernelFitCVMulticlass`, `FLC_RFFKernelPredict`, `FLC_RFFKernelPredictMulticlass`, `FLC_NeuralTabularFitCV`, `FLC_NeuralTabularFitCVEx`, `FLC_NeuralTabularPredict`, `FLC_NeuralTabularPredictEx`, `FLC_NeuralTabularGetInfo`, `FLC_NeuralTabularToBytes`, `FLC_NeuralTabularFromBytes`, `FLC_NeuralTabularFree`
 - **Imbalanced learning & `row_mult`**: `FLC_EnsembleImbalanceProfile`, `FLC_BuildRowMult`, `FLC_ComposeRowMult`, `FLC_FindTomekLinks`, `FLC_FindTomekLinksCV`, `FLC_RecalibratePrior`
 

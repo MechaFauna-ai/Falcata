@@ -194,6 +194,7 @@ class CUDADenseBinnerCtx {
   cudaStream_t d2h_stream_ = nullptr;
   cudaStream_t h2d_stream_ = nullptr;
   bool h2d_overlap_ = false;  // uploads on h2d_stream_ instead of stream_
+  bool construct_staging_pool_ = true;
   cudaEvent_t kernel_done_[2] = {nullptr, nullptr};
   cudaEvent_t d2h_done_[2] = {nullptr, nullptr};
   cudaEvent_t h2d_done_[2] = {nullptr, nullptr};
