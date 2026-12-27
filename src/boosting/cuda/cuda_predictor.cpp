@@ -1561,11 +1561,11 @@ void RunRows(const CUDAPackedForest& forest, const Boosting::TreeRangeView& view
       part.num_row = std::min<int64_t>(ctx.contrib_rows, rows.num_row - r0);
       if (is_inter) {
         LaunchPredictInteractionsKernel<T, T>(fv, part, tree_begin, num_iteration, view.num_tree_per_iteration,
-                                              ctx.num_feature, ctx.contrib_plan, ctx.scalar_conv.avg_div,
+                                              ctx.num_feature, ctx.contrib_plan,
                                               reinterpret_cast<double*>(out) + r0 * width, ctx.contrib_scratch, stream);
       } else {
         LaunchPredictContribKernel<T, T>(fv, part, tree_begin, num_iteration, view.num_tree_per_iteration,
-                                         ctx.num_feature, ctx.contrib_plan, ctx.scalar_conv.avg_div,
+                                         ctx.num_feature, ctx.contrib_plan,
                                          reinterpret_cast<double*>(out) + r0 * width, ctx.contrib_scratch, stream);
       }
     }
@@ -1702,8 +1702,6 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   conv.kind = Boosting::OutputConversion::kNone;
   if (req.predict_type == C_API_PREDICT_NORMAL) {
     conv = boosting->DescribeOutputConversion(range);
-  } else if (shap_mode) {
-    conv.average_divisor = boosting->DescribeOutputConversion(range).average_divisor;
   }
   const bool need_convert = req.predict_type == C_API_PREDICT_NORMAL && !conv.is_noop();
   const bool device_convert = need_convert && CanConvertOnDevice(conv, req.deterministic);
@@ -1786,7 +1784,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     }
     ctx.early_stop = req.early_stop;
   }
-  if (fuse_convert || shap_mode) {
+  if (fuse_convert) {
     ctx.scalar_conv = MakeScalarOutputConversion(conv);
   }
   // released (with the scratch's lock) when the call returns, after its streams are synchronized
@@ -1949,7 +1947,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
     size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
     budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
   }
   int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, budget / row_bytes));
@@ -2209,7 +2207,7 @@ void CUDAPredictor::PredictVirtualEnsemble(const Boosting* boosting,
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
     size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
     budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
   }
   int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
@@ -2505,7 +2503,7 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
     size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
     budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
   }
   int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
@@ -2664,12 +2662,12 @@ struct PinnedHostBuffer {
   char* Reserve(size_t n) {
     if (n > bytes) {
       if (data != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(data));   // no copy of this call reads it yet (reserved first)
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(data));   // no copy of this call reads it yet (reserved first)
         data = nullptr;
       }
       const size_t grown = std::max(n, 2 * bytes);
       bytes = 0;
-      CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&data), grown));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&data), grown));
       bytes = grown;
     }
     return data;

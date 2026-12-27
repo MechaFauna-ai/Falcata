@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Parity tests for Feature 13: RF TreeSHAP averaging, 1D/2D Partial Dependence, and gbm_step (CPU & CUDA)."""
+"""Parity tests for Feature 13: RF TreeSHAP, 1D/2D Partial Dependence, and gbm_step (CPU & CUDA)."""
 
 from __future__ import annotations
 
@@ -71,11 +71,11 @@ def _manual_recursion_pdp_single_tree(tree_node, feat_map):
 
 
 # ---------------------------------------------------------------------------
-# 1. Random Forest TreeSHAP & SHAP Interaction Averaging Parity (CPU & CUDA)
+# 1. Random Forest TreeSHAP & SHAP Interaction Parity (CPU & CUDA)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
 @pytest.mark.parametrize("device", DEVICES)
-def test_rf_treeshap_and_interactions_averaged(objective, device):
+def test_rf_treeshap_and_interactions_sum_to_raw_score(objective, device):
     if objective == "regression":
         X, y = make_regression(n_samples=300, n_features=10, n_informative=6, noise=2.0, random_state=42)
     elif objective == "binary":
@@ -103,8 +103,8 @@ def test_rf_treeshap_and_interactions_averaged(objective, device):
     bst = flc.train(params, flc.Dataset(X[:240], label=y[:240]), num_boost_round=n_trees)
     X_te = X[240:265]
 
-    raw_sum = bst.predict(X_te, raw_score=True, device=device)
-    expected_margin = raw_sum / float(n_trees)
+    # contributions add up to raw_score, which for a random forest is the sum over its trees
+    expected_margin = bst.predict(X_te, raw_score=True, device=device)
     shap_vals = bst.predict(X_te, pred_contrib=True, device=device)
     inter_vals = bst.predict(X_te[:10], pred_interactions=True, device=device)
 
@@ -119,9 +119,9 @@ def test_rf_treeshap_and_interactions_averaged(objective, device):
         np.testing.assert_allclose(inter_vals.sum(axis=2), shap_vals[:10], rtol=1e-11, atol=1e-11)
         if objective == "regression":
             pred_normal = bst.predict(X_te, device=device)
-            np.testing.assert_allclose(shap_vals.sum(axis=1), pred_normal, rtol=1e-11, atol=1e-11)
+            np.testing.assert_allclose(shap_vals.sum(axis=1) / n_trees, pred_normal, rtol=1e-11, atol=1e-11)
 
-    # Sparse CSR pred_contrib on CPU must also be averaged identically (returned in float32)
+    # Sparse CSR pred_contrib on CPU must match too (returned in float32)
     if device == "cpu":
         shap_csr = bst.predict(sp.csr_matrix(X_te), pred_contrib=True, device="cpu")
         if isinstance(shap_csr, list):

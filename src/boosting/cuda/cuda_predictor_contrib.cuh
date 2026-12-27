@@ -115,7 +115,6 @@ __global__ void PredictQuadShapKernel(const DeviceForestView<TThr> forest,
                                       int num_iteration,
                                       int num_tree_per_iteration,
                                       int num_feature,
-                                      double avg_div,
                                       double* __restrict__ out,
                                       void* __restrict__ scratch,
                                       int stack_len,
@@ -380,26 +379,15 @@ __global__ void PredictQuadShapKernel(const DeviceForestView<TThr> forest,
       if (!INTERACTIONS) {
         if (STAGE_PHI) {
           for (int f = lane; f < num_feature; f += SUBWARP) {
-            out_dst[f] = avg_div > 1.0 ? __ddiv_rn(s_phi[f], avg_div) : s_phi[f];
-          }
-        } else if (avg_div > 1.0) {
-          for (int f = lane; f < num_feature; f += SUBWARP) {
-            out_dst[f] = __ddiv_rn(out_dst[f], avg_div);
+            out_dst[f] = s_phi[f];
           }
         }
         if (lane == 0) {
-          out_dst[num_feature] = avg_div > 1.0 ? __ddiv_rn(bias, avg_div) : bias;
+          out_dst[num_feature] = bias;
         }
       } else {
         if (lane == 0) {
           out_dst[static_cast<int64_t>(num_feature) * f1 + static_cast<int64_t>(num_feature)] = bias;
-        }
-        if (avg_div > 1.0) {
-          __syncwarp(sub_mask);
-          const int64_t mat_elems = f1 * f1;
-          for (int64_t idx = lane; idx < mat_elems; idx += SUBWARP) {
-            out_dst[idx] = __ddiv_rn(out_dst[idx], avg_div);
-          }
         }
       }
       __syncwarp(sub_mask);
@@ -415,7 +403,6 @@ static void LaunchQuadShapTyped(const DeviceForestView<TThr>& forest,
                                 int num_tree_per_iteration,
                                 int num_feature,
                                 const ContribPlan& plan,
-                                double avg_div,
                                 double* out,
                                 void* scratch,
                                 int stack_len,
@@ -434,7 +421,7 @@ static void LaunchQuadShapTyped(const DeviceForestView<TThr>& forest,
   const dim3 grid(grid_x, grid_y);
   kernel<<<grid, 32, plan.shared_bytes, stream>>>(
       forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-      avg_div, out, scratch, stack_len, per_row_bytes);
+      out, scratch, stack_len, per_row_bytes);
 }
 
 template <typename TIn, typename TThr, bool HAS_CAT, int SUBWARP, bool INTERACTIONS>
@@ -445,7 +432,6 @@ static void DispatchQuadShapMem(const DeviceForestView<TThr>& forest,
                                 int num_tree_per_iteration,
                                 int num_feature,
                                 const ContribPlan& plan,
-                                double avg_div,
                                 double* out,
                                 void* scratch,
                                 int stack_len,
@@ -455,16 +441,16 @@ static void DispatchQuadShapMem(const DeviceForestView<TThr>& forest,
     if (plan.stage_phi && !INTERACTIONS) {
       LaunchQuadShapTyped<TIn, TThr, HAS_CAT, SUBWARP, true, true, INTERACTIONS>(
           forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-          plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+          plan, out, scratch, stack_len, per_row_bytes, stream);
     } else {
       LaunchQuadShapTyped<TIn, TThr, HAS_CAT, SUBWARP, true, false, INTERACTIONS>(
           forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-          plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+          plan, out, scratch, stack_len, per_row_bytes, stream);
     }
   } else {
     LaunchQuadShapTyped<TIn, TThr, HAS_CAT, SUBWARP, false, false, INTERACTIONS>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+        plan, out, scratch, stack_len, per_row_bytes, stream);
   }
 }
 
@@ -476,7 +462,6 @@ static void DispatchQuadShapSubwarp(const DeviceForestView<TThr>& forest,
                                     int num_tree_per_iteration,
                                     int num_feature,
                                     const ContribPlan& plan,
-                                    double avg_div,
                                     double* out,
                                     void* scratch,
                                     cudaStream_t stream) {
@@ -488,19 +473,19 @@ static void DispatchQuadShapSubwarp(const DeviceForestView<TThr>& forest,
   if (subwarp == 4) {
     DispatchQuadShapMem<TIn, TThr, HAS_CAT, 4, INTERACTIONS>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+        plan, out, scratch, stack_len, per_row_bytes, stream);
   } else if (subwarp == 8) {
     DispatchQuadShapMem<TIn, TThr, HAS_CAT, 8, INTERACTIONS>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+        plan, out, scratch, stack_len, per_row_bytes, stream);
   } else if (subwarp == 16) {
     DispatchQuadShapMem<TIn, TThr, HAS_CAT, 16, INTERACTIONS>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+        plan, out, scratch, stack_len, per_row_bytes, stream);
   } else {
     DispatchQuadShapMem<TIn, TThr, HAS_CAT, 32, INTERACTIONS>(
         forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stack_len, per_row_bytes, stream);
+        plan, out, scratch, stack_len, per_row_bytes, stream);
   }
 }
 
@@ -509,19 +494,16 @@ static void DispatchQuadShapSubwarp(const DeviceForestView<TThr>& forest,
 template <typename TIn, typename TThr>
 void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                 int num_iteration, int num_tree_per_iteration, int num_feature,
-                                const ContribPlan& plan, double avg_div, double* out, void* scratch,
-                                cudaStream_t stream) {
+                                const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream) {
   if (rows.num_row == 0 || num_tree_per_iteration <= 0) {
     return;
   }
   if (forest.has_categorical) {
     cuda_predictor_detail::DispatchQuadShapSubwarp<TIn, TThr, true, false>(
-        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stream);
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature, plan, out, scratch, stream);
   } else {
     cuda_predictor_detail::DispatchQuadShapSubwarp<TIn, TThr, false, false>(
-        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stream);
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature, plan, out, scratch, stream);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
@@ -529,19 +511,16 @@ void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const Devi
 template <typename TIn, typename TThr>
 void LaunchPredictInteractionsKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                      int num_iteration, int num_tree_per_iteration, int num_feature,
-                                     const ContribPlan& plan, double avg_div, double* out, void* scratch,
-                                     cudaStream_t stream) {
+                                     const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream) {
   if (rows.num_row == 0 || num_tree_per_iteration <= 0) {
     return;
   }
   if (forest.has_categorical) {
     cuda_predictor_detail::DispatchQuadShapSubwarp<TIn, TThr, true, true>(
-        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stream);
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature, plan, out, scratch, stream);
   } else {
     cuda_predictor_detail::DispatchQuadShapSubwarp<TIn, TThr, false, true>(
-        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature,
-        plan, avg_div, out, scratch, stream);
+        forest, rows, tree_begin, num_iteration, num_tree_per_iteration, num_feature, plan, out, scratch, stream);
   }
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }

@@ -380,8 +380,7 @@ struct ContribPlan {
 template <typename TIn, typename TThr>
 void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                 int num_iteration, int num_tree_per_iteration, int num_feature,
-                                const ContribPlan& plan, double avg_div, double* out, void* scratch,
-                                cudaStream_t stream);
+                                const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
 
 /*!
  * \brief Pairwise SHAP interaction values (Quadrature-TreeSHAP, Tree::PredictInteractions) of rows [0, rows.num_row):
@@ -391,8 +390,7 @@ void LaunchPredictContribKernel(const DeviceForestView<TThr>& forest, const Devi
 template <typename TIn, typename TThr>
 void LaunchPredictInteractionsKernel(const DeviceForestView<TThr>& forest, const DeviceRows<TIn>& rows, int tree_begin,
                                      int num_iteration, int num_tree_per_iteration, int num_feature,
-                                     const ContribPlan& plan, double avg_div, double* out, void* scratch,
-                                     cudaStream_t stream);
+                                     const ContribPlan& plan, double* out, void* scratch, cudaStream_t stream);
 
 /*! \brief Friedman (2001) exact tree-based partial dependence (recursion method) on GPU. */
 void LaunchPredictPDPRecursionKernel(const DeviceForestView<double>& forest, int tree_begin, int num_iteration,

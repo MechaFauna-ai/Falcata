@@ -91,7 +91,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                     double label_w_pos,
                                     data_size_t total_num_data,
                                     const data_size_t* bag_indices,
-                                    data_size_t bag_cnt) const override;
+                                    data_size_t bag_cnt,
+                                    const uint8_t* cuda_row_mult = nullptr) const override;
 
   void ComputePGBMLeafVariance(Tree* tree) const override;
 
@@ -627,6 +628,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  std::thread and terminates the process instead of raising. A no-op for single-GPU training. */
   void CheckMultiGPUFlowUsable(int num_splits_done) const;
 
+  void SetGlobalNumEras(int global_num_eras) { global_num_eras_ = global_num_eras; }
+
  protected:
   bool IsCUDATreeLearner() const override { return true; }
 
@@ -672,8 +675,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     const double* cuda_leaf_coeff, const int* cuda_leaf_coeff_offset, const int* cuda_leaf_coeff_col,
     const int* leaf_num_coeff, const double* cuda_leaf_output, double* score) const;
 
-  /*! \brief refit: sums the refit rows' gradients and hessians per leaf (by the partition's row -> leaf map) into the
-   *  first num_leaves entries of cuda_leaf_gradient_stat_buffer_ / cuda_leaf_hessian_stat_buffer_ */
+  /*! \brief refit: sums the refit rows' gradients, hessians, and row counts per leaf (by the partition's row -> leaf
+   *  map) into the first num_leaves entries of cuda_leaf_gradient_stat_buffer_ / cuda_leaf_hessian_stat_buffer_ /
+   *  cuda_leaf_count_stat_buffer_ */
   void LaunchReduceLeafStatKernel(const score_t* gradients, const score_t* hessians, const int num_leaves,
                                   const data_size_t num_data) const;
 
@@ -1093,7 +1097,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Apply forcedsplits_filename before the main split loop, mirroring
   // SerialTreeLearner::ForceSplits (numerical features, single-GPU, non-quantized).
   // Returns the number of forced splits applied.
-  int ForceSplitsCUDA(CUDATree* tree, int* num_splits_done);
+  int ForceSplitsCUDA(CUDATree* tree, int* num_splits_done, bool* pair_search_cached);
 
   #ifdef DEBUG
   void CheckSplitValid(
@@ -1108,7 +1112,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  Zero-cost no-op when config_->post_prune_gamma <= 0.0. */
   void ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t stream, bool force_merge_windows);
 
-  void NCCLReduceHistogram(const int pipeline);
+  void NCCLReduceHistogram(const int pipeline, const int smaller_leaf_index);
 
   /*! \brief (re)build the compacted list of histogram bins this tree can read,
    *  from the histogram constructor's per-tree feature sample. Returns true
@@ -1129,7 +1133,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  smaller_struct->hist_in_leaf -- the pointer the construct kernel itself
    *  wrote through -- because the level flow does not maintain the host-side
    *  leaf_to_hist_index_map_. */
-  void NCCLReduceLevelHistograms(const int num_pairs);
+  void NCCLReduceLevelHistograms(const int num_pairs,
+                                 const CUDAHybridPairDescriptor* custom_descs = nullptr,
+                                 const bool wait_construct_event = true);
+
+  void NCCLReduceVectorPairHistograms(const int smaller_leaf_index,
+                                      const int num_targets,
+                                      const uint8_t smaller_num_bits);
 
   /*! \brief Device-driven multi-GPU level histogram reduction (ReduceScatter or AllReduce)
    *  on nccl_stream_, handed off from/to caller_stream via events with zero host sync. */
@@ -1323,6 +1333,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   CUDAVector<score_t> cuda_vec_sketch_gradients_;
   CUDAVector<score_t> cuda_vec_sketch_hessians_;
   CUDAVector<double> cuda_vec_target_energy_;
+  CUDAVector<double> cuda_vec_refit_gh_;
+  CUDAVector<data_size_t> cuda_vec_refit_global_cnt_;
   CUDAVector<int> cuda_vec_selected_targets_;
   CUDAVector<float> cuda_vec_proj_matrix_;
   std::vector<int> vec_sketch_host_selected_;
@@ -1376,6 +1388,18 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                              double lambda_l1, double lambda_l2, double max_delta_step,
                                              double min_sum_hessian_in_leaf,
                                              double* out_leaf_values_vec, double* out_leaf_value_scalar);
+  void LaunchVectorRefitFullLeafSumsKernel(const score_t* full_gradients, const score_t* full_hessians,
+                                           const data_size_t* data_indices,
+                                           const data_size_t* leaf_data_start,
+                                           const data_size_t* leaf_num_data,
+                                           data_size_t num_data, int num_leaves, int num_targets,
+                                           double* out_gh_sums);
+  void LaunchVectorRefitApplyLeafValuesKernel(const double* gh_sums,
+                                              const data_size_t* global_leaf_num_data,
+                                              int num_leaves, int num_targets,
+                                              double lambda_l1, double lambda_l2, double max_delta_step,
+                                              double min_sum_hessian_in_leaf,
+                                              double* out_leaf_values_vec, double* out_leaf_value_scalar);
 
   /*! \brief resolve effective_quant_bins_ and fixedpoint_robust_scale_ for quantized training: both depend on
    *  whether the hessians are constant (Init, ResetIsConstantHessian) */
@@ -1448,7 +1472,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off).
   bool fixedpoint_robust_scale_ = false;
 
-  /*! \brief quantized training: the batched construct's saturation floor for this device (160 x SM count / 170,
+  /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,
    *  clamped to [10, 5120]; 0 = the plan's value), see Init */
   int construct_saturation_floor_ = 0;
   int effective_quant_bins_ = 0;
@@ -1801,7 +1825,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   mutable CUDAVector<double> cuda_leaf_gradient_stat_buffer_;
   mutable CUDAVector<double> cuda_leaf_hessian_stat_buffer_;
-  mutable data_size_t refit_num_data_;
+  mutable CUDAVector<data_size_t> cuda_leaf_count_stat_buffer_;
+  mutable data_size_t refit_num_data_ = 0;
   uint32_t* cuda_bitset_;
   size_t cuda_bitset_len_;
   /*! \brief level-batched categorical bitset construction: per-split slab
@@ -1841,6 +1866,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief rank of this learner's feature stripe; -1 = feature parallel off */
   int fp_rank_ = -1;
   int fp_num_ranks_ = 0;
+  int global_num_eras_ = 0;
   FeatureParallelMergeState* fp_merge_state_ = nullptr;
   /*! \brief per-tree feature mask: col_sampler sample intersected with the
    *  rank stripe (inner feature %% fp_num_ranks_ == fp_rank_) */
@@ -1852,6 +1878,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<std::vector<int>> fp_cat_real_local_;
   std::vector<std::vector<uint32_t>> fp_cat_inner_tmp_;
   std::vector<std::vector<int>> fp_cat_real_tmp_;
+  std::vector<double> fp_vec_payload_local_;
+  std::vector<double> fp_vec_payload_tmp_;
   /*! \brief scatter-complete marker of the level all-reduce: the deferred
    *  fix/subtract on the histogram stream waits on this instead of a
    *  host-blocking stream sync (one host round trip per level saved) */
@@ -1943,6 +1971,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   data_size_t cuda_honest_orig_num_used_ = 0;
   uint64_t cuda_honest_tree_counter_ = 0;
   bool cuda_honest_est_active_ = false;
+  bool cuda_honest_struct_active_ = false;
 };
 
 }  // namespace Falcata

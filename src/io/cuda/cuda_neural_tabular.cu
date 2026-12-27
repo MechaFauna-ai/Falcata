@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "../../boosting/predict_device_router.hpp"
+
 namespace Falcata {
 
 namespace {
@@ -809,6 +811,12 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
   }
   StreamGuard sg;
   cudaStream_t stream = sg.stream;
+  {
+    int dev = -1;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(dev);
+    }
+  }
 
   const int32_t n_num = fold->n_num;
   const int32_t n_na = static_cast<int32_t>(fold->na_cols.size());
@@ -1179,6 +1187,12 @@ bool PredictNeuralTabularFoldCUDA(const NeuralTabularFoldModel& fold,
 
   StreamGuard sg;
   cudaStream_t stream = sg.stream;
+  {
+    int dev = -1;
+    if (cudaGetDevice(&dev) == cudaSuccess) {
+      CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(dev);
+    }
+  }
 
   const int32_t n_num = fold.n_num;
   const int32_t n_na = static_cast<int32_t>(fold.na_cols.size());

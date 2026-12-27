@@ -215,15 +215,52 @@ def test_stump_trees_bit_identical():
     assert md5_on == md5_off
 
 
-def test_skipped_class_bit_identical():
-    """Empty class (class_need_train_[c] == false) with fixedpoint + shared quant_ef residuals."""
+def _empty_classes(y, empty, num_class=7):
+    """y with the rows of the empty classes moved to the next class that keeps its rows."""
+    y = y.copy()
+    for c in empty:
+        target = next(t % num_class for t in range(c + 1, c + num_class) if t % num_class not in empty)
+        y[y == c] = target
+    return y
+
+
+@pytest.mark.parametrize("empty", [(0,), (3,), (6,), (0, 3)])
+def test_skipped_class_bit_identical(empty):
+    """Empty class (class_need_train_[c] == false) with fixedpoint + shared quant_ef residuals.
+
+    Every tree must use its own class's residuals: the discretizer counter skips the empty class, so counter %
+    num_class names another class from the second round on."""
     X, y7, _ = _make_multiclass_data()
-    # Remap class 3 to class 0 so class 3 has zero training samples (skipped by multiclass objective).
-    y_skip = np.where(y7 == 3, 0.0, y7).astype(np.float32)
+    y_skip = _empty_classes(y7, empty)
     params = {**BASE7, "quant_mode": "fixedpoint"}
     md5_off, _ = _train_arm(X, y_skip, params, _plan(False), rounds=10)
     md5_on, _ = _train_arm(X, y_skip, params, _plan(True), rounds=10)
     assert md5_on == md5_off
+
+
+@pytest.mark.parametrize("empty", [(0,), (3,), (0, 3)])
+@pytest.mark.parametrize(
+    "extra", [{}, {"tree_growth": "oblivious"}, {"boosting": "rf", "bagging_fraction": 0.7, "bagging_freq": 1}]
+)
+@pytest.mark.parametrize("batched", [True, False])
+def test_empty_class_leaves_other_classes_unchanged(empty, extra, batched):
+    """One-vs-all classes train independently, so a model with empty classes must hold the trees of the model that
+    does not know those classes. On/off comparisons miss a fault that both paths share; this one does not."""
+    X, y7, _ = _make_multiclass_data()
+    y = _empty_classes(y7, empty)
+    kept = [c for c in range(7) if c not in empty]
+    plan = _plan(batched, extra=() if batched else ("forest_batched:off",))
+    params = {**BASE7, "objective": "multiclassova", "quant_mode": "fixedpoint", "device_type": "cuda"}
+    params.update(extra, verbose=-1, cuda_plan=plan)
+
+    def trees(label, num_class):
+        booster = flc.train({**params, "num_class": num_class}, flc.Dataset(X, label=label), num_boost_round=10)
+        blocks = _strip_parameters(booster.model_to_string()).split("end of trees")[0].split("\nTree=")[1:]
+        return [block.split("\n", 1)[1].strip() for block in blocks]
+
+    full = trees(y, 7)
+    compact = trees(np.searchsorted(kept, y).astype(np.float32), len(kept))
+    assert [full[r * 7 + c] for r in range(10) for c in kept] == compact
 
 
 def test_categorical_multiclass_bit_identical():

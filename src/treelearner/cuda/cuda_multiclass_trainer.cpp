@@ -82,8 +82,8 @@ int CUDAMulticlassTrainer::EnsureSlots(const int wanted, const size_t extra_per_
   SetCUDADevice(slots_[0]->gpu_device_id(), __FILE__, __LINE__);
   const size_t est_slot_bytes = slots_[0]->EstimateMulticlassSlotBytes();
   while (num_slots() < capped && !memory_bound_) {
-    size_t free_before = 0, total = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
+    size_t avail_before = 0, free_before = 0, total = 0;
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail_before, &total, &free_before));
     const size_t reserve = Reserve(total);
     const size_t init_est = slot_init_bytes_ > 0 ? slot_init_bytes_ : est_slot_bytes;
     const size_t tree_bytes = slot_tree_bytes_ > 0 ? slot_tree_bytes_ : init_est;
@@ -92,7 +92,7 @@ int CUDAMulticlassTrainer::EnsureSlots(const int wanted, const size_t extra_per_
       pending += trained ? 0 : tree_bytes;
     }
     const size_t next_slot_total = init_est + tree_bytes + extra_per_slot_bytes;
-    if (free_before < reserve + pending + next_slot_total) {
+    if (avail_before < reserve + pending + next_slot_total) {
       memory_bound_ = true;
       break;
     }
@@ -146,9 +146,9 @@ int CUDAMulticlassTrainer::EnsureDecoupledGradBuffers(const int needed_slots) {
       ready = w + 1;
       continue;
     }
-    size_t free_before = 0, total = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_before, &total));
-    if (free_before < Reserve(total) + pair_bytes) {
+    size_t avail_before = 0, total = 0;
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail_before, &total));
+    if (avail_before < Reserve(total) + pair_bytes) {
       memory_bound_ = true;
       break;
     }
@@ -326,6 +326,9 @@ void CUDAMulticlassTrainer::TrainRound(
       }
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(slot->multiclass_exec_stream(), grad_ready_event_, 0));
       const size_t offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data);
+      // The class's own quant_ef residuals, as sequential training: the discretizer counter skips empty classes, so
+      // counter % num_class would hand this class the residuals of another one.
+      slot->SetNextQuantEfSlot(class_id);
       slot->StartTrainAsync(gradients + offset, hessians + offset, is_first_iter, nullptr, 0, &states[w]);
       active_step[w] = (states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&
                         states[w].phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceOblivious &&
@@ -591,6 +594,7 @@ void CUDAMulticlassTrainer::TrainDecoupledRounds(
       slot_const_hess_inited_[static_cast<size_t>(w)] = true;
     }
     const bool is_first_tree = is_first_iter_overall && (r == 0);
+    slot->SetNextQuantEfSlot(c);
     slot->StartTrainAsync(g_buf, h_buf, is_first_tree, nullptr, 0, &job.state);
     job.stepping =
         (job.state.phase != CUDASingleGPUTreeLearner::AsyncTrainState::Phase::kWholeDeviceTree &&

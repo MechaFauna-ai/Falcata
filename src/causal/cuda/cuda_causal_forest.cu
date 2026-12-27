@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "../causal_split_math.hpp"
+#include "../../boosting/predict_device_router.hpp"
 
 namespace Falcata {
 
@@ -74,6 +75,7 @@ struct ScopedCFDeviceGuard {
       CUDASUCCESS_OR_FATAL(cudaSetDevice(target_dev));
       switched = true;
     }
+    CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(target_dev);
   }
   ~ScopedCFDeviceGuard() noexcept {
     if (switched && prev_dev >= 0) {

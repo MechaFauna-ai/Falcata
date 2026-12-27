@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "catset_internal.hpp"
+#include "../metal/specialized_device.hpp"
 
 namespace Falcata {
 
@@ -763,14 +764,21 @@ void FitCatSetForest(const float* num_data_row_major,
   model->col_is_string.assign(static_cast<size_t>(num_set_features), 0u);
   model->vocab_tokens.resize(static_cast<size_t>(num_set_features));
 
-  if (cfg.use_cuda != 0) {
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitCatSetForest");
+
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     FitCatSetForestCUDA(num_data_row_major, nrow, num_num_features,
                         dedup_offsets, dedup_tokens, vocab_sizes,
                         num_bin_edges, num_binned_col_major, num_bins_per_col,
                         label, weights, cfg, model.get());
-#else
-    Log::Fatal("FitCatSetForest: use_cuda=1 requested, but Falcata was built without USE_CUDA.");
+#endif
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    FitCatSetForestMetal(num_data_row_major, nrow, num_num_features,
+                         dedup_offsets, dedup_tokens, vocab_sizes,
+                         num_bin_edges, num_binned_col_major, num_bins_per_col,
+                         label, weights, cfg, model.get());
 #endif
   } else {
     FitCatSetForestCPU(num_data_row_major, nrow, num_num_features,
@@ -801,6 +809,7 @@ void PredictCatSetForest(const CatSetForestModel& model,
     Log::Fatal("PredictCatSetForest: expected %d categorical-set features, got %d.",
                model.num_set_features, num_set_features);
   }
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictCatSetForest");
   if (nrow == 0) return;
   if (out_preds == nullptr) Log::Fatal("PredictCatSetForest: out_preds is null.");
   if (num_num_features > 0 && num_data_row_major == nullptr) {
@@ -808,12 +817,15 @@ void PredictCatSetForest(const CatSetForestModel& model,
   }
   ValidateSetColumns(set_columns, num_set_features, nrow, /*strict_vocab=*/false);
 
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
     PredictCatSetForestCUDA(model, num_data_row_major, nrow, set_columns, raw_score, out_preds);
     return;
-#else
-    Log::Fatal("PredictCatSetForest: use_cuda=1 requested, but Falcata was built without USE_CUDA.");
+#endif
+  } else if (resolved_dev == SpecializedDevice::kMetal) {
+#ifdef USE_METAL
+    PredictCatSetForestMetal(model, num_data_row_major, nrow, set_columns, raw_score, out_preds);
+    return;
 #endif
   }
 

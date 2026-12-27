@@ -99,8 +99,8 @@ def test_cuda_bagging_rf_forest_trainer_bit_identical(bagging_fraction):
 
 
 @_REQUIRES_CUDA
-def test_cuda_balanced_bagging_host_fallback_no_regression():
-    """Balanced bagging keeps the host sampling path on CUDA; verify it stays bit-identical across plan flags."""
+def test_cuda_balanced_bagging_device_path_bit_identical():
+    """Balanced bagging runs on the device sampler on CUDA; verify bit-identity across plan flags and OOB score parity."""
     rng = np.random.default_rng(77)
     n, f = 8000, 10
     X = rng.standard_normal((n, f)).astype(np.float32)
@@ -119,3 +119,78 @@ def test_cuda_balanced_bagging_host_fallback_no_regression():
     ref = _model_md5({**params, "cuda_plan": "auto,bagging_fused_scan:off"}, X, y, rounds=10)
     assert _model_md5({**params, "cuda_plan": "auto"}, X, y, rounds=10) == ref
     assert _model_md5({**params, "cuda_plan": "auto,readback_kernel:off"}, X, y, rounds=10) == ref
+
+    # Verify CUDA training score (including OOB rows) matches predict() with and without row_mult.
+    for use_rm in (False, True):
+        ds = flc.Dataset(X, label=y, params={**params, "cuda_plan": "auto,nonquant_deterministic:on"})
+        rm = flc.build_row_mult(num_data=n, rows=flc.Subsample(0.75), seed=13) if use_rm else None
+        bst = flc.train(
+            {**params, "cuda_plan": "auto,nonquant_deterministic:on"},
+            ds,
+            num_boost_round=6,
+            row_mult=rm,
+            keep_training_booster=True,
+        )
+        np.testing.assert_allclose(bst._Booster__inner_predict(data_idx=0), bst.predict(X), rtol=1e-5, atol=1e-5)
+
+
+@_REQUIRES_CUDA
+def test_cuda_query_bagging_set_group_and_rf_device_parity():
+    """Query bagging handles set_group() changes safely and stays bit-identical across rf_device_objective modes."""
+    rng = np.random.default_rng(91)
+    n, f = 600, 8
+    X = rng.standard_normal((n, f)).astype(np.float32)
+    y = rng.integers(0, 5, size=n).astype(np.float32)
+    groups_12 = [50] * 12
+    groups_3 = [200] * 3
+
+    # set_group() shrinking from 12 queries to 3 queries must refresh query metadata without OOB device reads.
+    params = {
+        "device_type": "cuda",
+        "objective": "lambdarank",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "bagging_by_query": True,
+        "bagging_fraction": 0.7,
+        "bagging_freq": 1,
+        "bagging_seed": 3,
+        "verbosity": -1,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+    }
+    ds = flc.Dataset(X, label=y, group=groups_12, params=params).construct()
+    bst = flc.Booster(params, ds)
+    bst.update()
+    ds.set_group(groups_3)
+    bst.reset_parameter(params)
+    bst.update()
+    bst.update()
+    assert np.all(np.isfinite(bst.predict(X)))
+
+    # rf_device_objective:off vs on must draw the exact same query bags on CUDA.
+    rf_params = {
+        "device_type": "cuda",
+        "boosting_type": "rf",
+        "objective": "regression",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "bagging_by_query": True,
+        "bagging_fraction": 0.5,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "bagging_seed": 3,
+        "feature_fraction_seed": 11,
+        "deterministic": True,
+        "verbosity": -1,
+    }
+    d_on = flc.Dataset(X, label=y, group=groups_12, params={**rf_params, "cuda_plan": "auto,nonquant_deterministic:on"})
+    d_off = flc.Dataset(
+        X,
+        label=y,
+        group=groups_12,
+        params={**rf_params, "cuda_plan": "auto,nonquant_deterministic:on,rf_device_objective:off"},
+    )
+    b_on = flc.train({**rf_params, "cuda_plan": "auto,nonquant_deterministic:on"}, d_on, num_boost_round=5)
+    b_off = flc.train(
+        {**rf_params, "cuda_plan": "auto,nonquant_deterministic:on,rf_device_objective:off"}, d_off, num_boost_round=5
+    )
+    np.testing.assert_array_equal(b_on.predict(X), b_off.predict(X))
