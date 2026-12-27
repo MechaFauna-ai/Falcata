@@ -43,6 +43,7 @@
 #ifdef USE_METAL
 #include "boosting/gbdt.h"
 #include "boosting/metal/metal_predictor.hpp"
+#include "boosting/metal/metal_vector_predictor.hpp"
 #endif  // USE_METAL
 
 #include "application/predictor.hpp"
@@ -2337,6 +2338,10 @@ void CUDAPredictorDeleter::operator()(CUDAPredictor* ptr) const {
 void MetalPredictorDeleter::operator()(MetalPredictor* ptr) const {
   delete ptr;
 }
+
+void MetalVectorPredictorDeleter::operator()(MetalVectorPredictor* ptr) const {
+  delete ptr;
+}
 #endif  // USE_METAL
 
 Booster::~Booster() {
@@ -4106,7 +4111,7 @@ void Booster::ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsi
     return;
   }
   const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
-  if (gbdt == nullptr || gbdt->IsLinear() || gbdt->LeafValueDim() != 1 ||
+  if (gbdt == nullptr || gbdt->IsLinear() || gbdt->LeafValueDim() < 1 ||
       gbdt->GetCatCTRPool() != nullptr || gbdt->GetFeaturePool() != nullptr ||
       gbdt->GetObliquePool() != nullptr) {
     return;
@@ -4153,6 +4158,25 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
                             nrow, ncol, is_row_major, config, out_result, out_len);
     return;
   }
+  if (gbdt->LeafValueDim() > 1) {
+    {
+      std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
+      if (metal_vector_predictor_ == nullptr) {
+        metal_vector_predictor_.reset(new MetalVectorPredictor(gbdt));
+      }
+    }
+    if (!metal_vector_predictor_->CanPredict(predict_type, num_iteration)) {
+      PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
+                              nrow, ncol, is_row_major, config, out_result, out_len);
+      return;
+    }
+    const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
+    const int64_t per_row = boosting_->NumPredictOneRow(start_iteration, num_iteration, is_leaf, false);
+    metal_vector_predictor_->Predict(data, data_type, nrow, ncol, predict_type, start_iteration, num_iteration,
+                                     config.deterministic, out_result);
+    *out_len = per_row * static_cast<int64_t>(nrow);
+    return;
+  }
   {
     std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
     if (metal_predictor_ == nullptr) {
@@ -4195,6 +4219,7 @@ void Booster::InvalidateDevicePredictor() {
   {
     std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
     metal_predictor_.reset();
+    metal_vector_predictor_.reset();
   }
 #endif  // USE_METAL
   for (int i = 0; i < PREDICTOR_TYPES; ++i) {

@@ -980,7 +980,9 @@ set(
     FLC_METAL_SOURCES
       src/metal/metal_context.mm
       src/treelearner/metal/metal_tree_learner.mm
+      src/treelearner/metal/metal_vector_tree_learner.mm
       src/boosting/metal/metal_predictor.mm
+      src/boosting/metal/metal_vector_predictor.mm
 )
 
 if(USE_METAL)

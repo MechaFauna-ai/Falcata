@@ -1033,9 +1033,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
           "or objective=regression with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
           "for the round-robin baseline.");
     }
-    if (device_type != std::string("cpu") && device_type != std::string("cuda")) {
+    if (device_type != std::string("cpu") && device_type != std::string("cuda") &&
+        device_type != std::string("metal")) {
       Log::Fatal(
-          "tree_mode=vector_leaf supports device_type=cpu and device_type=cuda; "
+          "tree_mode=vector_leaf supports device_type=cpu, device_type=cuda, and device_type=metal; "
           "device_type=%s is not supported.",
           device_type.c_str());
     }
