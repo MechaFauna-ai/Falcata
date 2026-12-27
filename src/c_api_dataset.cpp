@@ -3805,12 +3805,13 @@ RowFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_
   return nullptr;
 }
 
+#if defined(__aarch64__)
 // Bin-mapper sampler for dense matrices: per column, the sampled values that `keep` accepts (as `convert` makes them)
 // and their sample positions, in sample order, exactly what the row-function sampling loop collects.
 //
 // Two passes. The first transposes the sampled rows into one column-major block, in tiles that stay in the L1/L2 cache,
 // so that the source is read once. The second compacts each column on its own. Scattering row by row into the per-column
-// vectors instead walks 2 * ncol output streams at once.
+// vectors instead walks 2 * ncol output streams at once. Measured on ARM64 only, so other CPUs keep the samplers below.
 template <typename T, typename Convert, typename Keep>
 static void SampleDenseMatrix(const void** data, const std::vector<int32_t>& sample_indices,
                               const int32_t* nrow, int32_t ncol, const int* is_row_major,
@@ -3938,6 +3939,341 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
       [](T x) { return std::fabs(static_cast<double>(x)) > kZeroThreshold || std::isnan(x); }, sample_values,
       sample_idx);
 }
+
+#else  // !__aarch64__
+
+// Column-parallel bin-mapper sampler for dense small-int matrices. Produces exactly
+// what the row-function sampling loop would: ints are never NaN and pass the
+// kZeroThreshold check iff nonzero, and per-column appends stay in sample order.
+// For halves every value except +-0 passes: NaNs via isnan and the rest via the
+// kZeroThreshold check (the smallest half subnormal is ~6e-8 >> kZeroThreshold).
+template <typename T, bool IS_FLOAT16>
+void SampleDenseSmallInt(const void** data, const std::vector<int32_t>& sample_indices,
+                         const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                         std::vector<std::vector<double>>* sample_values,
+                         std::vector<std::vector<int>>* sample_idx) {
+  const size_t n = sample_indices.size();
+  if (n == 0 || ncol == 0) {
+    return;
+  }
+  std::vector<int> mat_of(n);
+  std::vector<int32_t> row_of(n);
+  int offset = 0;
+  int j = 0;
+  bool contiguous_single_row_major = true;
+  bool all_row_major = true;
+  bool all_col_major = true;
+  for (size_t i = 0; i < n; ++i) {
+    auto idx = sample_indices[i];
+    while ((idx - offset) >= nrow[j]) {
+      offset += nrow[j];
+      ++j;
+    }
+    mat_of[i] = j;
+    row_of[i] = idx - offset;
+    if (is_row_major[j]) {
+      all_col_major = false;
+    } else {
+      all_row_major = false;
+    }
+    if (j != mat_of[0] || row_of[i] != static_cast<int32_t>(i)) {
+      contiguous_single_row_major = false;
+    }
+  }
+  contiguous_single_row_major = contiguous_single_row_major && all_row_major;
+  std::unique_ptr<T[]> gathered;
+  const T* row_major_src = nullptr;
+  if (all_row_major) {
+    if (contiguous_single_row_major) {
+      row_major_src = reinterpret_cast<const T*>(data[mat_of[0]]);
+    } else {
+      gathered.reset(new T[n * static_cast<size_t>(ncol)]);
+      const int64_t n_signed = static_cast<int64_t>(n);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (int64_t i = 0; i < n_signed; ++i) {
+        const T* mat = reinterpret_cast<const T*>(data[mat_of[i]]);
+        std::memcpy(gathered.get() + static_cast<size_t>(i) * ncol,
+                    mat + static_cast<size_t>(row_of[i]) * ncol,
+                    sizeof(T) * ncol);
+      }
+      row_major_src = gathered.get();
+    }
+  }
+  const int num_col_blocks = OMP_NUM_THREADS();
+  constexpr int kColTile = 128;
+  #pragma omp parallel for num_threads(num_col_blocks) schedule(static, 1)
+  for (int block = 0; block < num_col_blocks; ++block) {
+    const int col_lo = static_cast<int>(static_cast<int64_t>(ncol) * block / num_col_blocks);
+    const int col_hi = static_cast<int>(static_cast<int64_t>(ncol) * (block + 1) / num_col_blocks);
+    if (all_row_major) {
+      for (int c0 = col_lo; c0 < col_hi; c0 += kColTile) {
+        const int tile_w = std::min(kColTile, col_hi - c0);
+        int counts[kColTile] = {0};
+        for (size_t i = 0; i < n; ++i) {
+          const T* row_ptr = row_major_src + i * static_cast<size_t>(ncol) + c0;
+          for (int t = 0; t < tile_w; ++t) {
+            const T value = row_ptr[t];
+            if (IS_FLOAT16 ? ((static_cast<uint16_t>(value) & 0x7FFF) != 0) : (value != 0)) {
+              ++counts[t];
+            }
+          }
+        }
+        double* vptr[kColTile];
+        int* iptr[kColTile];
+        for (int t = 0; t < tile_w; ++t) {
+          (*sample_values)[c0 + t].resize(counts[t]);
+          (*sample_idx)[c0 + t].resize(counts[t]);
+          vptr[t] = (*sample_values)[c0 + t].data();
+          iptr[t] = (*sample_idx)[c0 + t].data();
+        }
+        for (size_t i = 0; i < n; ++i) {
+          const T* row_ptr = row_major_src + i * static_cast<size_t>(ncol) + c0;
+          const int ii = static_cast<int>(i);
+          for (int t = 0; t < tile_w; ++t) {
+            const T value = row_ptr[t];
+            if (IS_FLOAT16) {
+              if ((static_cast<uint16_t>(value) & 0x7FFF) != 0) {
+                *vptr[t]++ = static_cast<double>(HalfBitsToFloat(static_cast<uint16_t>(value)));
+                *iptr[t]++ = ii;
+              }
+            } else if (value != 0) {
+              *vptr[t]++ = static_cast<double>(value);
+              *iptr[t]++ = ii;
+            }
+          }
+        }
+      }
+    } else if (all_col_major) {
+      // Column-outer loop gives sequential reads along each column.
+      for (int col = col_lo; col < col_hi; ++col) {
+        int cnt = 0;
+        for (size_t i = 0; i < n; ++i) {
+          const int m = mat_of[i];
+          const T* col_ptr = reinterpret_cast<const T*>(data[m]) +
+                             static_cast<size_t>(nrow[m]) * col;
+          const T value = col_ptr[row_of[i]];
+          if (IS_FLOAT16 ? ((static_cast<uint16_t>(value) & 0x7FFF) != 0) : (value != 0)) {
+            ++cnt;
+          }
+        }
+        (*sample_values)[col].resize(cnt);
+        (*sample_idx)[col].resize(cnt);
+        double* vp = (*sample_values)[col].data();
+        int* ip = (*sample_idx)[col].data();
+        for (size_t i = 0; i < n; ++i) {
+          const int m = mat_of[i];
+          const T* col_ptr = reinterpret_cast<const T*>(data[m]) +
+                             static_cast<size_t>(nrow[m]) * col;
+          const T value = col_ptr[row_of[i]];
+          if (IS_FLOAT16) {
+            if ((static_cast<uint16_t>(value) & 0x7FFF) != 0) {
+              *vp++ = static_cast<double>(HalfBitsToFloat(static_cast<uint16_t>(value)));
+              *ip++ = static_cast<int>(i);
+            }
+          } else if (value != 0) {
+            *vp++ = static_cast<double>(value);
+            *ip++ = static_cast<int>(i);
+          }
+        }
+      }
+    } else {
+      // Mixed row-major and column-major matrices across chunks.
+      std::vector<int> counts(col_hi - col_lo, 0);
+      for (size_t i = 0; i < n; ++i) {
+        const T* mat = reinterpret_cast<const T*>(data[mat_of[i]]);
+        const size_t r = static_cast<size_t>(row_of[i]);
+        const bool rm = is_row_major[mat_of[i]] != 0;
+        const size_t nr = static_cast<size_t>(nrow[mat_of[i]]);
+        for (int col = col_lo; col < col_hi; ++col) {
+          const T value = rm ? mat[r * ncol + col] : mat[nr * col + r];
+          if (IS_FLOAT16 ? ((static_cast<uint16_t>(value) & 0x7FFF) != 0) : (value != 0)) {
+            ++counts[col - col_lo];
+          }
+        }
+      }
+      for (int col = col_lo; col < col_hi; ++col) {
+        (*sample_values)[col].reserve(counts[col - col_lo]);
+        (*sample_idx)[col].reserve(counts[col - col_lo]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const T* mat = reinterpret_cast<const T*>(data[mat_of[i]]);
+        const size_t r = static_cast<size_t>(row_of[i]);
+        const bool rm = is_row_major[mat_of[i]] != 0;
+        const size_t nr = static_cast<size_t>(nrow[mat_of[i]]);
+        for (int col = col_lo; col < col_hi; ++col) {
+          const T value = rm ? mat[r * ncol + col] : mat[nr * col + r];
+          if (IS_FLOAT16) {
+            if ((static_cast<uint16_t>(value) & 0x7FFF) != 0) {
+              (*sample_values)[col].emplace_back(
+                  static_cast<double>(HalfBitsToFloat(static_cast<uint16_t>(value))));
+              (*sample_idx)[col].emplace_back(static_cast<int>(i));
+            }
+          } else if (value != 0) {
+            (*sample_values)[col].emplace_back(static_cast<double>(value));
+            (*sample_idx)[col].emplace_back(static_cast<int>(i));
+          }
+        }
+      }
+    }
+  }
+}
+
+// column-block parallel float/double sampling; produces exactly the
+// per-column value/index sequences of the sequential per-row loop
+template <typename T>
+void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indices,
+                      const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                      std::vector<std::vector<double>>* sample_values,
+                      std::vector<std::vector<int>>* sample_idx) {
+  const size_t n = sample_indices.size();
+  if (n == 0 || ncol == 0) {
+    return;
+  }
+  std::vector<int> mat_of(n);
+  std::vector<int32_t> row_of(n);
+  int offset = 0;
+  int j = 0;
+  bool contiguous_single_row_major = true;
+  bool all_row_major = true;
+  bool all_col_major = true;
+  for (size_t i = 0; i < n; ++i) {
+    auto idx = sample_indices[i];
+    while ((idx - offset) >= nrow[j]) {
+      offset += nrow[j];
+      ++j;
+    }
+    mat_of[i] = j;
+    row_of[i] = idx - offset;
+    if (is_row_major[j]) {
+      all_col_major = false;
+    } else {
+      all_row_major = false;
+    }
+    if (j != mat_of[0] || row_of[i] != static_cast<int32_t>(i)) {
+      contiguous_single_row_major = false;
+    }
+  }
+  contiguous_single_row_major = contiguous_single_row_major && all_row_major;
+  std::unique_ptr<T[]> gathered;
+  const T* row_major_src = nullptr;
+  if (all_row_major) {
+    if (contiguous_single_row_major) {
+      row_major_src = reinterpret_cast<const T*>(data[mat_of[0]]);
+    } else {
+      gathered.reset(new T[n * static_cast<size_t>(ncol)]);
+      const int64_t n_signed = static_cast<int64_t>(n);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (int64_t i = 0; i < n_signed; ++i) {
+        const T* mat = reinterpret_cast<const T*>(data[mat_of[i]]);
+        std::memcpy(gathered.get() + static_cast<size_t>(i) * ncol,
+                    mat + static_cast<size_t>(row_of[i]) * ncol,
+                    sizeof(T) * ncol);
+      }
+      row_major_src = gathered.get();
+    }
+  }
+  const int num_col_blocks = OMP_NUM_THREADS();
+  constexpr int kColTile = 128;
+  #pragma omp parallel for num_threads(num_col_blocks) schedule(static, 1)
+  for (int block = 0; block < num_col_blocks; ++block) {
+    const int col_lo = static_cast<int>(static_cast<int64_t>(ncol) * block / num_col_blocks);
+    const int col_hi = static_cast<int>(static_cast<int64_t>(ncol) * (block + 1) / num_col_blocks);
+    if (all_row_major) {
+      for (int c0 = col_lo; c0 < col_hi; c0 += kColTile) {
+        const int tile_w = std::min(kColTile, col_hi - c0);
+        int counts[kColTile] = {0};
+        for (size_t i = 0; i < n; ++i) {
+          const T* row_ptr = row_major_src + i * static_cast<size_t>(ncol) + c0;
+          for (int t = 0; t < tile_w; ++t) {
+            const double value = static_cast<double>(row_ptr[t]);
+            if (std::fabs(value) > kZeroThreshold || std::isnan(value)) {
+              ++counts[t];
+            }
+          }
+        }
+        double* vptr[kColTile];
+        int* iptr[kColTile];
+        for (int t = 0; t < tile_w; ++t) {
+          (*sample_values)[c0 + t].resize(counts[t]);
+          (*sample_idx)[c0 + t].resize(counts[t]);
+          vptr[t] = (*sample_values)[c0 + t].data();
+          iptr[t] = (*sample_idx)[c0 + t].data();
+        }
+        for (size_t i = 0; i < n; ++i) {
+          const T* row_ptr = row_major_src + i * static_cast<size_t>(ncol) + c0;
+          const int ii = static_cast<int>(i);
+          for (int t = 0; t < tile_w; ++t) {
+            const double value = static_cast<double>(row_ptr[t]);
+            if (std::fabs(value) > kZeroThreshold || std::isnan(value)) {
+              *vptr[t]++ = value;
+              *iptr[t]++ = ii;
+            }
+          }
+        }
+      }
+    } else if (all_col_major) {
+      for (int col = col_lo; col < col_hi; ++col) {
+        int cnt = 0;
+        for (size_t i = 0; i < n; ++i) {
+          const int m = mat_of[i];
+          const T* col_ptr = reinterpret_cast<const T*>(data[m]) +
+                             static_cast<size_t>(nrow[m]) * col;
+          const double value = static_cast<double>(col_ptr[row_of[i]]);
+          if (std::fabs(value) > kZeroThreshold || std::isnan(value)) {
+            ++cnt;
+          }
+        }
+        (*sample_values)[col].resize(cnt);
+        (*sample_idx)[col].resize(cnt);
+        double* vp = (*sample_values)[col].data();
+        int* ip = (*sample_idx)[col].data();
+        for (size_t i = 0; i < n; ++i) {
+          const int m = mat_of[i];
+          const T* col_ptr = reinterpret_cast<const T*>(data[m]) +
+                             static_cast<size_t>(nrow[m]) * col;
+          const double value = static_cast<double>(col_ptr[row_of[i]]);
+          if (std::fabs(value) > kZeroThreshold || std::isnan(value)) {
+            *vp++ = value;
+            *ip++ = static_cast<int>(i);
+          }
+        }
+      }
+    } else {
+      std::vector<int> counts(col_hi - col_lo, 0);
+      for (size_t i = 0; i < n; ++i) {
+        const T* mat = reinterpret_cast<const T*>(data[mat_of[i]]);
+        const size_t r = static_cast<size_t>(row_of[i]);
+        const bool rm = is_row_major[mat_of[i]] != 0;
+        const size_t nr = static_cast<size_t>(nrow[mat_of[i]]);
+        for (int col = col_lo; col < col_hi; ++col) {
+          const double value = static_cast<double>(rm ? mat[r * ncol + col] : mat[nr * col + r]);
+          if (std::fabs(value) > kZeroThreshold || std::isnan(value)) {
+            ++counts[col - col_lo];
+          }
+        }
+      }
+      for (int col = col_lo; col < col_hi; ++col) {
+        (*sample_values)[col].reserve(counts[col - col_lo]);
+        (*sample_idx)[col].reserve(counts[col - col_lo]);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        const T* mat = reinterpret_cast<const T*>(data[mat_of[i]]);
+        const size_t r = static_cast<size_t>(row_of[i]);
+        const bool rm = is_row_major[mat_of[i]] != 0;
+        const size_t nr = static_cast<size_t>(nrow[mat_of[i]]);
+        for (int col = col_lo; col < col_hi; ++col) {
+          const double value = static_cast<double>(rm ? mat[r * ncol + col] : mat[nr * col + r]);
+          if (std::fabs(value) > kZeroThreshold || std::isnan(value)) {
+            (*sample_values)[col].emplace_back(value);
+            (*sample_idx)[col].emplace_back(static_cast<int>(i));
+          }
+        }
+      }
+    }
+  }
+}
+
+#endif  // __aarch64__
 
 template <typename T1, typename T2>
 std::function<std::pair<int, double>(int idx)> IterateFunctionFromCSC_helper(const void* col_ptr, const int32_t* indices, const void* data, int col_idx) {
