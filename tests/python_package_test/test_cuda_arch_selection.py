@@ -65,7 +65,8 @@ def test_explicit_cuda_architecture_matching_nvcc_default_is_honoured(tmp_path):
 
 @pytest.mark.skipif(platform.machine() != "aarch64", reason="sm_110 (Jetson Thor) is an ARM64 architecture")
 def test_portable_arm64_build_covers_jetson_thor(tmp_path):
-    codes = subprocess.run([NVCC, "--list-gpu-code"], capture_output=True, text=True, check=True).stdout.split()
+    # an nvcc too old for --list-gpu-code fails here and prints no codes
+    codes = subprocess.run([NVCC, "--list-gpu-code"], capture_output=True, text=True, check=False).stdout.split()
     if "sm_110" not in codes:
         pytest.skip("this CUDA toolkit cannot compile for sm_110")
     # an nvidia-smi that fails: the build sees no GPU, as in a container build stage
