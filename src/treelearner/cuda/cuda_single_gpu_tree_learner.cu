@@ -141,25 +141,32 @@ __global__ void ReduceLeafStatKernel_SharedMemory(
   const data_size_t num_data,
   const int* data_index_to_leaf_index,
   double* leaf_grad_stat_buffer,
-  double* leaf_hess_stat_buffer) {
+  double* leaf_hess_stat_buffer,
+  data_size_t* leaf_count_stat_buffer) {
   extern __shared__ double shared_mem[];
   double* shared_grad_sum = shared_mem;
   double* shared_hess_sum = shared_mem + num_leaves;
+  data_size_t* shared_cnt_sum = reinterpret_cast<data_size_t*>(shared_hess_sum + num_leaves);
   const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    shared_grad_sum[leaf_index] = 0.0f;
-    shared_hess_sum[leaf_index] = 0.0f;
+    shared_grad_sum[leaf_index] = 0.0;
+    shared_hess_sum[leaf_index] = 0.0;
+    shared_cnt_sum[leaf_index] = 0;
   }
   __syncthreads();
   if (data_index < num_data) {
     const int leaf_index = data_index_to_leaf_index[data_index];
-    atomicAdd_block(shared_grad_sum + leaf_index, gradients[data_index]);
-    atomicAdd_block(shared_hess_sum + leaf_index, hessians[data_index]);
+    if (leaf_index >= 0 && leaf_index < num_leaves) {
+      atomicAdd_block(shared_grad_sum + leaf_index, gradients[data_index]);
+      atomicAdd_block(shared_hess_sum + leaf_index, hessians[data_index]);
+      atomicAdd_block(shared_cnt_sum + leaf_index, static_cast<data_size_t>(1));
+    }
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
     atomicAdd(leaf_grad_stat_buffer + leaf_index, shared_grad_sum[leaf_index]);
     atomicAdd(leaf_hess_stat_buffer + leaf_index, shared_hess_sum[leaf_index]);
+    atomicAdd(leaf_count_stat_buffer + leaf_index, shared_cnt_sum[leaf_index]);
   }
 }
 
@@ -170,20 +177,24 @@ __global__ void ReduceLeafStatKernel_GlobalMemory(
   const data_size_t num_data,
   const int* data_index_to_leaf_index,
   double* leaf_grad_stat_buffer,
-  double* leaf_hess_stat_buffer) {
+  double* leaf_hess_stat_buffer,
+  data_size_t* leaf_count_stat_buffer) {
   const size_t offset = static_cast<size_t>(num_leaves) * (blockIdx.x + 1);
   double* grad_sum = leaf_grad_stat_buffer + offset;
   double* hess_sum = leaf_hess_stat_buffer + offset;
   const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
-    grad_sum[leaf_index] = 0.0f;
-    hess_sum[leaf_index] = 0.0f;
+    grad_sum[leaf_index] = 0.0;
+    hess_sum[leaf_index] = 0.0;
   }
   __syncthreads();
   if (data_index < num_data) {
     const int leaf_index = data_index_to_leaf_index[data_index];
-    atomicAdd_block(grad_sum + leaf_index, gradients[data_index]);
-    atomicAdd_block(hess_sum + leaf_index, hessians[data_index]);
+    if (leaf_index >= 0 && leaf_index < num_leaves) {
+      atomicAdd_block(grad_sum + leaf_index, gradients[data_index]);
+      atomicAdd_block(hess_sum + leaf_index, hessians[data_index]);
+      atomicAdd(leaf_count_stat_buffer + leaf_index, static_cast<data_size_t>(1));
+    }
   }
   __syncthreads();
   for (int leaf_index = static_cast<int>(threadIdx.x); leaf_index < num_leaves; leaf_index += static_cast<int>(blockDim.x)) {
@@ -244,19 +255,23 @@ __global__ void CalcRefitLeafOutputKernel(
 
 void CUDASingleGPUTreeLearner::LaunchReduceLeafStatKernel(
   const score_t* gradients, const score_t* hessians, const int num_leaves, const data_size_t num_data) const {
-  if (num_data <= 0) {
-    return;  // no refit rows: every leaf sum stays 0
+  if (num_data <= 0 || num_leaves <= 0) {
+    return;  // no refit rows: every leaf sum and count stays 0
   }
   const cudaStream_t stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const int num_block = (num_data + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
   if (num_leaves <= 2048) {
-    ReduceLeafStatKernel_SharedMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 2 * num_leaves * sizeof(double), stream>>>(
+    const size_t smem_bytes =
+        static_cast<size_t>(num_leaves) * (2 * sizeof(double) + sizeof(data_size_t));
+    ReduceLeafStatKernel_SharedMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, smem_bytes, stream>>>(
       gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
-      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
+      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData(),
+      cuda_leaf_count_stat_buffer_.RawData());
   } else {
     ReduceLeafStatKernel_GlobalMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
       gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
-      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
+      cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData(),
+      cuda_leaf_count_stat_buffer_.RawData());
   }
 }
 
