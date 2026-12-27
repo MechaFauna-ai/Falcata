@@ -88,7 +88,8 @@ than all previous releases, and "older" than all future releases.
 
 .. _nightly-builds:
 
-To download such artifacts, run the following from the root of this repository.
+To download the source archive and SWIG artifacts that CI built for a commit, run the following from the root of this repository.
+CI builds no Python or R packages, and keeps these artifacts for 3 days.
 
 .. code:: sh
 
@@ -96,9 +97,6 @@ To download such artifacts, run the following from the root of this repository.
 
 Where ``COMMIT_ID`` is the full commit SHA pointing to a commit on ``master``.
 The artifacts can then be found in the ``release-artifacts/`` directory.
-
-For the Python package, nightly packages are also available via installers like ``pip``.
-See `the python-package documentation`_ for details.
 
 General Installation Notes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~

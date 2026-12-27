@@ -1,7 +1,12 @@
 #!/bin/bash
 
 # [description]
-#     Collect and download artifacts from all workflow runs for a commit.
+#     Download the artifacts that CI built for one commit on 'master': the source
+#     archive (build.yml) and the SWIG artifacts (swig.yml). These are not the
+#     release files; see MAINTAINING.md for those.
+#
+#     Fails without downloading anything unless each workflow has a successful push
+#     run for exactly that commit and the output directory is empty.
 #
 # [usage]
 #     ./download-artifacts.sh <COMMIT_ID>
@@ -11,50 +16,51 @@ set -e -u -E -o pipefail
 
 COMMIT_ID="${1}"
 OUTPUT_DIR="./release-artifacts"
+REPO="MechaFauna-ai/Falcata"
 
-get-latest-run-id() {
-     gh run list                      \
-        --repo "MechaFauna-ai/Falcata"   \
-        --commit "${1}"               \
-        --workflow "${2}"             \
-        --json 'createdAt,databaseId' \
-        --jq 'sort_by(.createdAt) | reverse | .[0] | .databaseId'
+if [[ ! "${COMMIT_ID}" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "ERROR: '${COMMIT_ID}' is not a full 40-character commit hash" >&2
+    exit 1
+fi
+if [[ -n "$(ls -A "${OUTPUT_DIR}" 2>/dev/null)" ]]; then
+    echo "ERROR: '${OUTPUT_DIR}' is not empty; remove it first" >&2
+    exit 1
+fi
+
+# prints the ID of the newest successful push run of workflow $1 for the commit
+get-run-id() {
+    local run_id
+    run_id="$(
+        gh run list                 \
+            --repo "${REPO}"        \
+            --commit "${COMMIT_ID}" \
+            --workflow "${1}"       \
+            --event push            \
+            --status success        \
+            --limit 1               \
+            --json 'databaseId'     \
+            --jq '.[].databaseId'
+    )"
+    if [[ -z "${run_id}" ]]; then
+        echo "ERROR: no successful '${1}' push run for commit '${COMMIT_ID}'" >&2
+        return 1
+    fi
+    echo "${run_id}"
 }
 
-# ensure directory for storing artifacts exists
+# resolve every run before downloading from any of them
+core_run_id="$(get-run-id 'build.yml')"
+swig_run_id="$(get-run-id 'swig.yml')"
+
 echo "preparing to download artifacts for commit '${COMMIT_ID}' to '${OUTPUT_DIR}'"
 mkdir -p "${OUTPUT_DIR}"
 
-# get core artifacts
 echo "downloading core artifacts"
-gh run download \
-    --repo "MechaFauna-ai/Falcata" \
-    --dir "${OUTPUT_DIR}" \
-    "$(get-latest-run-id "${COMMIT_ID}" 'build.yml')"
+gh run download --repo "${REPO}" --dir "${OUTPUT_DIR}" "${core_run_id}"
 echo "done downloading core artifacts"
 
-# get python-package artifacts
-echo "downloading python-package artifacts and NuGet package"
-gh run download \
-    --repo "MechaFauna-ai/Falcata" \
-    --dir "${OUTPUT_DIR}" \
-    "$(get-latest-run-id "${COMMIT_ID}" 'python_package.yml')"
-echo "done downloading python-package artifacts and NuGet package"
-
-# get R-package artifacts
-echo "downloading R-package artifacts"
-gh run download \
-    --repo "MechaFauna-ai/Falcata" \
-    --dir "${OUTPUT_DIR}" \
-    "$(get-latest-run-id "${COMMIT_ID}" 'r_package.yml')"
-echo "done downloading R-package artifacts"
-
-# get SWIG artifacts
 echo "downloading SWIG artifacts"
-gh run download \
-    --repo "MechaFauna-ai/Falcata" \
-    --dir "${OUTPUT_DIR}" \
-    "$(get-latest-run-id "${COMMIT_ID}" 'swig.yml')"
+gh run download --repo "${REPO}" --dir "${OUTPUT_DIR}" "${swig_run_id}"
 echo "done downloading SWIG artifacts"
 
 # 'gh run download' unpackages into nested directories like {artifact-name}/{file}.
