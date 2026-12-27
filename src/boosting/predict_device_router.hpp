@@ -199,6 +199,20 @@ class CudaPredictorLoadedTracker {
     }
   }
 
+  // Best-effort, non-throwing helper safe to invoke from RAII device-guard constructors.
+  void MarkLoadedIfTegra(int device_id) noexcept {
+    if (device_id < 0) {
+      return;
+    }
+    try {
+      if (HostIsTegra()) {
+        MarkLoaded(device_id, /*active_device_id=*/0);
+      }
+    } catch (...) {
+      // Best-effort warm tracking must never unwind a device guard constructor.
+    }
+  }
+
  private:
   std::mutex mu_;
   std::unordered_set<int> loaded_;

@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "../../boosting/predict_device_router.hpp"
+
 namespace Falcata {
 
 namespace {
@@ -58,6 +60,9 @@ class ScopedCUDADevice {
           switched_ = true;
         }
       }
+    }
+    if (strict) {
+      CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(target_device);
     }
   }
 

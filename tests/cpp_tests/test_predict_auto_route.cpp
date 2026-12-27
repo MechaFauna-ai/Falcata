@@ -32,6 +32,43 @@ TEST(PredictHostFamily, ReadsSysfsWithoutCUDA) {
   EXPECT_FALSE(Falcata::IsTegraFamily(partial));
 }
 
+TEST(PredictHostFamily, LoadedTrackerDeviceMapping) {
+  Falcata::CudaPredictorLoadedTracker tracker;
+  EXPECT_FALSE(tracker.IsLoaded(-1));
+  EXPECT_FALSE(tracker.IsLoaded(0));
+  EXPECT_FALSE(tracker.IsLoaded(1));
+
+  // Training on non-default device 1 marks device 1 only, not default device (-1) or 0.
+  tracker.MarkLoaded(1, /*active_device_id=*/0);
+  EXPECT_TRUE(tracker.IsLoaded(1));
+  EXPECT_FALSE(tracker.IsLoaded(0));
+  EXPECT_FALSE(tracker.IsLoaded(-1));
+
+  // Negative device ID is ignored by MarkLoadedIfTegra.
+  tracker.MarkLoadedIfTegra(-1);
+  EXPECT_FALSE(tracker.IsLoaded(-1));
+
+  // Training on device 0 warms both device 0 and default (-1).
+  tracker.MarkLoaded(0, /*active_device_id=*/0);
+  EXPECT_TRUE(tracker.IsLoaded(0));
+  EXPECT_TRUE(tracker.IsLoaded(-1));
+
+  // Separate tracker: default raw_device_id (-1) with active_device_id 2 warms both -1 and 2.
+  Falcata::CudaPredictorLoadedTracker tracker2;
+  tracker2.MarkLoaded(-1, /*active_device_id=*/2);
+  EXPECT_TRUE(tracker2.IsLoaded(-1));
+  EXPECT_TRUE(tracker2.IsLoaded(2));
+  EXPECT_FALSE(tracker2.IsLoaded(0));
+
+  // MarkLoadedIfTegra warms device 0 and default (-1) iff HostIsTegra() is true.
+  Falcata::CudaPredictorLoadedTracker tracker3;
+  tracker3.MarkLoadedIfTegra(0);
+  EXPECT_EQ(tracker3.IsLoaded(0), Falcata::HostIsTegra());
+  EXPECT_EQ(tracker3.IsLoaded(-1), Falcata::HostIsTegra());
+  tracker3.MarkLoadedIfTegra(1);
+  EXPECT_EQ(tracker3.IsLoaded(1), Falcata::HostIsTegra());
+}
+
 BoosterHandle TrainSmallRegressionBooster(int32_t nrow, int32_t ncol, int n_rounds) {
   std::vector<float> X(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));
   std::vector<float> y(static_cast<size_t>(nrow));

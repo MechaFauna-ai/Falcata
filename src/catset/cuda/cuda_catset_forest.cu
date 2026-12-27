@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "../catset_internal.hpp"
+#include "../../boosting/predict_device_router.hpp"
 
 namespace Falcata {
 
@@ -1028,6 +1029,7 @@ void FitCatSetForestCUDA(const float* num_data_row_major,
                          const CatSetConfig& cfg,
                          CatSetForestModel* model) {
   SetCUDADevice(cfg.gpu_device_id, __FILE__, __LINE__);
+  CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(cfg.gpu_device_id);
   cudaStream_t stream = nullptr;
   CUDASUCCESS_OR_FATAL(cudaStreamCreate(&stream));
   struct StreamGuard {
@@ -1816,6 +1818,7 @@ void PredictCatSetForestCUDA(const CatSetForestModel& model,
                              int32_t raw_score,
                              double* out_preds) {
   SetCUDADevice(model.config.gpu_device_id, __FILE__, __LINE__);
+  CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(model.config.gpu_device_id);
   cudaStream_t stream = nullptr;
   CUDASUCCESS_OR_FATAL(cudaStreamCreate(&stream));
   struct StreamGuard {
