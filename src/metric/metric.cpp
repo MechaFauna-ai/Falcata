@@ -38,9 +38,9 @@ namespace Falcata {
 
 Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
   #ifdef USE_CUDA
-  // the CUDA metrics convert the score only through a CUDA objective (ConvertOutputCUDA): gbdt and rf get them
-  // exactly when the objective factory builds a CUDA objective for them (its own predicate). GOSS, the objectives
-  // without a CUDA kernel and custom objectives keep the host objective, and with it the host metrics.
+  // the CUDA metrics convert the score only through a CUDA objective (ConvertOutputCUDA): gbdt, dart, and rf get them
+  // exactly when the objective factory builds a CUDA objective for them (its own predicate). RF+GOSS, objectives
+  // without a CUDA kernel, and custom objectives keep the host objective, and with it the host metrics.
   if (ObjectiveFunction::BoostsOnDevice(config)) {
     if (type == std::string("l2")) {
       return new CUDAL2Metric(config);

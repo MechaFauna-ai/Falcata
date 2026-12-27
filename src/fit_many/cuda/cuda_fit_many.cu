@@ -197,6 +197,97 @@ __global__ void FitManyInitTreeAndGradsKernel(
   }
 }
 
+// One block per (local_n, slot s): exact Efraimidis-Spirakis top-mtry weighted feature selection matching CPU.
+__global__ void FitManySelectWeightedFeatsKernel(
+    const SlotMetaDev* slots,
+    const int32_t* d_mask_indices,
+    int32_t use_csr_mask,
+    const double* d_feature_weights,
+    int32_t n_feat_out,
+    int32_t lvl_start,
+    int32_t n_lvl_nodes,
+    int32_t max_mtry,
+    int32_t heap_size,
+    int32_t min_child_samples,
+    const double* d_node_h,
+    const int32_t* d_node_cnt,
+    int32_t* d_sampled_feats) {
+  const int32_t local_n = static_cast<int32_t>(blockIdx.x);
+  const int32_t s = static_cast<int32_t>(blockIdx.y);
+  const int32_t base_out = (s * n_lvl_nodes + local_n) * max_mtry;
+  const SlotMetaDev meta = slots[s];
+  const int32_t nid = lvl_start + local_n;
+  const size_t h_off = static_cast<size_t>(s) * static_cast<size_t>(heap_size) + static_cast<size_t>(nid);
+
+  if (meta.done != 0 || d_node_cnt[h_off] < 2 * min_child_samples || !(d_node_h[h_off] > 1e-12)) {
+    for (int32_t k = static_cast<int32_t>(threadIdx.x); k < max_mtry; k += static_cast<int32_t>(blockDim.x)) {
+      d_sampled_feats[base_out + k] = -1;
+    }
+    return;
+  }
+
+  __shared__ double s_min_k[256];
+  __shared__ int32_t s_min_f[256];
+  __shared__ double s_prev_k;
+  __shared__ int32_t s_prev_f;
+  if (threadIdx.x == 0) {
+    s_prev_k = -1.0;
+    s_prev_f = -1;
+  }
+  __syncthreads();
+
+  for (int32_t k = 0; k < max_mtry; ++k) {
+    if (k >= meta.mtry) {
+      if (threadIdx.x == 0) d_sampled_feats[base_out + k] = -1;
+      continue;
+    }
+    const double prev_k = s_prev_k;
+    const int32_t prev_f = s_prev_f;
+    double best_k = 1e300;
+    int32_t best_f = -1;
+    for (int32_t ai = static_cast<int32_t>(threadIdx.x); ai < meta.n_avail; ai += static_cast<int32_t>(blockDim.x)) {
+      const int32_t feat_idx = (use_csr_mask != 0)
+                                   ? d_mask_indices[meta.mask_start + ai]
+                                   : ((meta.exclude_feat >= 0 && ai >= meta.exclude_feat) ? (ai + 1) : ai);
+      const double w = (feat_idx >= 0 && feat_idx < n_feat_out) ? d_feature_weights[feat_idx] : 0.0;
+      if (!(w > 0.0)) continue;
+      const double key = FMWeightedFeatKey(feat_idx, w, meta.seed, meta.tree_id, nid);
+      if (prev_f >= 0 && (key < prev_k || (key == prev_k && feat_idx <= prev_f))) continue;
+      if (key < best_k || (key == best_k && (best_f < 0 || feat_idx < best_f))) {
+        best_k = key;
+        best_f = feat_idx;
+      }
+    }
+    s_min_k[threadIdx.x] = best_k;
+    s_min_f[threadIdx.x] = best_f;
+    __syncthreads();
+    for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
+      if (threadIdx.x < stride) {
+        const double ok = s_min_k[threadIdx.x + stride];
+        const int32_t of = s_min_f[threadIdx.x + stride];
+        const double ck_v = s_min_k[threadIdx.x];
+        const int32_t cf_v = s_min_f[threadIdx.x];
+        if (of >= 0 && (cf_v < 0 || ok < ck_v || (ok == ck_v && of < cf_v))) {
+          s_min_k[threadIdx.x] = ok;
+          s_min_f[threadIdx.x] = of;
+        }
+      }
+      __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+      d_sampled_feats[base_out + k] = s_min_f[0];
+      if (s_min_f[0] >= 0) {
+        s_prev_k = s_min_k[0];
+        s_prev_f = s_min_f[0];
+      } else {
+        s_prev_k = 1e300;
+        s_prev_f = 2147483647;
+      }
+    }
+    __syncthreads();
+  }
+}
+
 // One block per (slot s, level-relative node local_n, candidate feature ck).
 __global__ void FitManyBuildHistAndSplitKernel(
     const SlotMetaDev* slots,
@@ -204,6 +295,7 @@ __global__ void FitManyBuildHistAndSplitKernel(
     const int32_t* d_num_bins,
     const int32_t* d_mask_indices,
     int32_t use_csr_mask,
+    const int32_t* d_sampled_feats,
     int32_t n_rows,
     int32_t n_features,
     int32_t feistel_bits,
@@ -251,12 +343,23 @@ __global__ void FitManyBuildHistAndSplitKernel(
     return;
   }
 
-  const int32_t slot_idx = FMSampleNodeFeatureSlot(ck, meta.n_avail, meta.mtry, meta.seed, meta.tree_id, nid);
   int32_t feat_out = 0;
-  if (use_csr_mask != 0) {
-    feat_out = d_mask_indices[meta.mask_start + slot_idx];
+  if (d_sampled_feats != nullptr) {
+    feat_out = d_sampled_feats[out_idx];
+    if (feat_out < 0) {
+      if (threadIdx.x == 0) {
+        d_cand_splits[out_idx].gain = -1.0;
+        d_cand_splits[out_idx].feat_out = -1;
+      }
+      return;
+    }
   } else {
-    feat_out = (meta.exclude_feat >= 0 && slot_idx >= meta.exclude_feat) ? (slot_idx + 1) : slot_idx;
+    const int32_t slot_idx = FMSampleNodeFeatureSlot(ck, meta.n_avail, meta.mtry, meta.seed, meta.tree_id, nid);
+    if (use_csr_mask != 0) {
+      feat_out = d_mask_indices[meta.mask_start + slot_idx];
+    } else {
+      feat_out = (meta.exclude_feat >= 0 && slot_idx >= meta.exclude_feat) ? (slot_idx + 1) : slot_idx;
+    }
   }
   const bool is_perm = (feat_out >= n_features);
   const int32_t real_f = is_perm ? (feat_out - n_features) : feat_out;
@@ -693,6 +796,17 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
     }
   }
 
+  const int32_t has_feat_weights = (input.feature_weights != nullptr) ? 1 : 0;
+  CUDAVector<double> d_feature_weights;
+  CUDAVector<int32_t> d_sampled_feats;
+  if (has_feat_weights != 0) {
+    d_feature_weights.Resize(static_cast<size_t>(n_feat_out));
+    CopyFromHostToCUDADevice<double>(d_feature_weights.RawData(), input.feature_weights,
+                                     static_cast<size_t>(n_feat_out), __FILE__, __LINE__);
+    d_sampled_feats.Resize(static_cast<size_t>(B) * static_cast<size_t>(max_lvl_nodes) *
+                           static_cast<size_t>(max_mtry));
+  }
+
   // Optional binned test matrix uploaded ONCE.
   CUDAVector<uint8_t> d_test_bins;
   if (n_test > 0) {
@@ -771,6 +885,7 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
   std::vector<uint8_t> h_tree_thr;
   std::vector<uint8_t> h_tree_def;
   std::vector<double> h_tree_val;
+  std::vector<int32_t> h_tree_cnt;
   if (params.keep_models != 0) {
     kept_per_model.resize(static_cast<size_t>(n_models));
     kept_base_scores.assign(static_cast<size_t>(n_models), 0.0);
@@ -779,6 +894,7 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
     h_tree_thr.resize(bh);
     h_tree_def.resize(bh);
     h_tree_val.resize(bh);
+    h_tree_cnt.resize(bh);
   }
 
   auto load_model_into_slot = [&](int32_t s, int32_t t) {
@@ -982,10 +1098,19 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
     for (int32_t d = 0; d < max_depth; ++d) {
       const int32_t lvl_start = (1 << d) - 1;
       const int32_t n_lvl_nodes = 1 << d;
+      if (has_feat_weights != 0) {
+        dim3 sel_grid(static_cast<uint32_t>(n_lvl_nodes), static_cast<uint32_t>(B), 1u);
+        FitManySelectWeightedFeatsKernel<<<sel_grid, 256>>>(
+            d_slots.RawData(), use_csr != 0 ? d_mask_indices.RawData() : nullptr, use_csr,
+            d_feature_weights.RawData(), n_feat_out, lvl_start, n_lvl_nodes, max_mtry,
+            heap_size, params.min_child_samples, d_node_h.RawData(), d_node_cnt.RawData(),
+            d_sampled_feats.RawData());
+      }
       dim3 hist_grid(static_cast<uint32_t>(max_mtry), static_cast<uint32_t>(n_lvl_nodes), static_cast<uint32_t>(B));
       FitManyBuildHistAndSplitKernel<<<hist_grid, 256>>>(
           d_slots.RawData(), d_bins.RawData(), d_num_bins.RawData(),
           use_csr != 0 ? d_mask_indices.RawData() : nullptr, use_csr,
+          has_feat_weights != 0 ? d_sampled_feats.RawData() : nullptr,
           n_rows, n_features, feistel_bits, lvl_start, n_lvl_nodes, max_mtry, heap_size,
           params.min_child_samples, params.reg_lambda, params.min_split_gain, params.learner_type,
           d_grad.RawData(), d_hess.RawData(), d_slot_scale_g.RawData(), d_slot_scale_h.RawData(),
@@ -1029,6 +1154,7 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
       CopyFromCUDADeviceToHost<uint8_t>(h_tree_thr.data(), d_node_thr.RawData(), bh, __FILE__, __LINE__);
       CopyFromCUDADeviceToHost<uint8_t>(h_tree_def.data(), d_node_def_left.RawData(), bh, __FILE__, __LINE__);
       CopyFromCUDADeviceToHost<double>(h_tree_val.data(), d_node_val.RawData(), bh, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<int32_t>(h_tree_cnt.data(), d_node_cnt.RawData(), bh, __FILE__, __LINE__);
       for (int32_t s = 0; s < B; ++s) {
         if (h_slots[static_cast<size_t>(s)].done == 0 && h_slots[static_cast<size_t>(s)].model_idx >= 0) {
           const int32_t t = h_slots[static_cast<size_t>(s)].model_idx;
@@ -1039,6 +1165,7 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
           tree.bin_thr.assign(h_tree_thr.begin() + h_off, h_tree_thr.begin() + h_off + heap_size);
           tree.default_left.assign(h_tree_def.begin() + h_off, h_tree_def.begin() + h_off + heap_size);
           tree.value.assign(h_tree_val.begin() + h_off, h_tree_val.begin() + h_off + heap_size);
+          tree.leaf_count.assign(h_tree_cnt.begin() + h_off, h_tree_cnt.begin() + h_off + heap_size);
           tree.split_threshold.assign(static_cast<size_t>(heap_size), 0.0);
           for (int32_t nid = 0; nid < heap_size; ++nid) {
             const int32_t f_out = tree.feature[static_cast<size_t>(nid)];

@@ -210,6 +210,68 @@ __global__ void RowMultBagBlockCountKernel(const data_size_t num_data,
   }
 }
 
+// Pass 1b2 (fused): compose base row_mult with per-iter class-balanced Philox bagging.
+__global__ void RowMultBalancedBagBlockCountKernel(const data_size_t num_data,
+                                                   const uint8_t* __restrict__ base_row_mult,
+                                                   const label_t* __restrict__ labels,
+                                                   const float pos_bagging_fraction,
+                                                   const float neg_bagging_fraction,
+                                                   const int iter,
+                                                   const uint32_t seed,
+                                                   uint8_t* __restrict__ effective_row_mult,
+                                                   uint32_t* __restrict__ keep_mask,
+                                                   data_size_t* __restrict__ block_counts) {
+  __shared__ uint32_t s_masks[kRowMultWarpsPerTile];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * kRowMultTile + static_cast<int64_t>(threadIdx.x);
+
+  bool keeps[kRowMultItemsPerThread];
+#pragma unroll
+  for (int item = 0; item < kRowMultItemsPerThread; ++item) {
+    const int64_t i64 = base + static_cast<int64_t>(item) * kRowMultThreads;
+    if (i64 < num_data) {
+      const uint8_t bm = (base_row_mult != nullptr) ? base_row_mult[i64] : 1u;
+      uint8_t eff = 0u;
+      if (bm > 0u) {
+        const float frac = (labels[i64] > 0) ? pos_bagging_fraction : neg_bagging_fraction;
+        // Distinct domain tag (0x42414C42u) so balanced bagging draws remain independent of
+        // GenerateRowMultSubsampleKernel (domain 0u) even when seeds and stream_id/iter coincide.
+        const uint4 r = RowMultPhilox10Dev(
+            make_uint4(static_cast<uint32_t>(i64), static_cast<uint32_t>(iter), 0u, 0x42414C42u),
+            make_uint2(seed, 0x9E3779B9u));
+        if (RowMultUniformDev(r.x) < frac) {
+          eff = bm;
+        }
+      }
+      effective_row_mult[i64] = eff;
+      keeps[item] = (eff > 0u);
+    } else {
+      keeps[item] = false;
+    }
+  }
+#pragma unroll
+  for (int item = 0; item < kRowMultItemsPerThread; ++item) {
+    const uint32_t mask = __ballot_sync(0xffffffffu, keeps[item]);
+    if (lane == 0) {
+      s_masks[item * kRowMultWarpsPerBlock + warp] = mask;
+    }
+  }
+  __syncthreads();
+  if (warp == 0) {
+    const uint32_t m = s_masks[lane];
+    keep_mask[static_cast<size_t>(blockIdx.x) * kRowMultWarpsPerTile + static_cast<size_t>(lane)] = m;
+    int sum = __popc(m);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      sum += __shfl_down_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0) {
+      block_counts[blockIdx.x] = static_cast<data_size_t>(sum);
+    }
+  }
+}
+
 // Pass 1c (fused): per-iteration dynamic BalancedRUS (+ optional bagging_fraction) + count tile.
 __global__ void RowMultDynamicRUSBagBlockCountKernel(const data_size_t num_data,
                                                      const uint8_t* __restrict__ base_row_mult,
@@ -767,6 +829,39 @@ data_size_t CUDACompactRowMultWithBagging(const uint8_t* d_base_row_mult,
   RowMultBagBlockCountKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
       num_data, d_base_row_mult, static_cast<float>(bagging_fraction), iter,
       static_cast<uint32_t>(seed), d_effective_row_mult, keep_mask, block_counts);
+  return FinishRowMultCompaction(num_data, fused_blocks, keep_mask, block_counts, d_out_indices,
+                                 pinned_meta, mapped_meta_device, out_first_active, stream);
+}
+
+data_size_t CUDACompactRowMultWithBalancedBagging(const uint8_t* d_base_row_mult,
+                                                  const label_t* d_labels,
+                                                  const data_size_t num_data,
+                                                  const double pos_bagging_fraction,
+                                                  const double neg_bagging_fraction,
+                                                  const int iter,
+                                                  const int seed,
+                                                  uint8_t* d_effective_row_mult,
+                                                  CUDAVector<data_size_t>* scratch,
+                                                  CUDAVector<data_size_t>* block_buffer,
+                                                  data_size_t* d_out_indices,
+                                                  data_size_t* pinned_meta,
+                                                  data_size_t* mapped_meta_device,
+                                                  data_size_t* out_first_active,
+                                                  cudaStream_t stream) {
+  if (num_data <= 0) {
+    if (out_first_active != nullptr) *out_first_active = 0;
+    return 0;
+  }
+  CHECK_NOTNULL(d_labels);
+  CUDAPresizeRowMultScratch(num_data, scratch, block_buffer);
+  const int fused_blocks = CUDABlockCount(num_data, kRowMultTile);
+  uint32_t* keep_mask = reinterpret_cast<uint32_t*>(scratch->RawData());
+  data_size_t* block_counts = block_buffer->RawData();
+
+  RowMultBalancedBagBlockCountKernel<<<fused_blocks, kRowMultThreads, 0, stream>>>(
+      num_data, d_base_row_mult, d_labels, static_cast<float>(pos_bagging_fraction),
+      static_cast<float>(neg_bagging_fraction), iter, static_cast<uint32_t>(seed),
+      d_effective_row_mult, keep_mask, block_counts);
   return FinishRowMultCompaction(num_data, fused_blocks, keep_mask, block_counts, d_out_indices,
                                  pinned_meta, mapped_meta_device, out_first_active, stream);
 }

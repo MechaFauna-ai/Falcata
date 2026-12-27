@@ -22,7 +22,7 @@ compact view has no token (a compact view exists for 8-bit rows only). nonquant_
 partition (one column over a shared partition's bin budget) or a categorical feature of more than 256 stored histogram
 bins; no route cell has either. The device tree has no
 root tail (test_cuda_device_tree_root_tail.py); a tree without a searchable feature never reaches the learner
-(test_cuda_device_tree.py, empty task list).
+(tests/cpp_tests/test_cuda_device_tree.cpp, empty task list).
 """
 
 import importlib

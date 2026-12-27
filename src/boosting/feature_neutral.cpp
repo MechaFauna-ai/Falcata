@@ -481,6 +481,129 @@ void FeatureNeutralizer::Init(const Dataset* train_data, const Config& config, b
 #endif  // USE_CUDA
 }
 
+#ifdef USE_CUDA
+void FeatureNeutralizer::InitShardFromGlobal(const FeatureNeutralizer& global_fn,
+                                             const Dataset* local_dataset,
+                                             const data_size_t local_start,
+#ifdef USE_NCCL
+                                             const data_size_t local_num_data,
+                                             ncclComm_t nccl_comm) {
+#else
+                                             const data_size_t local_num_data) {
+#endif  // USE_NCCL
+  active_ = false;
+  cuda_ready_ = false;
+  built_for_cuda_ = true;
+  deterministic_ = global_fn.deterministic_;
+  per_era_ = global_fn.per_era_;
+  lambda_ = global_fn.lambda_;
+  hess_lambda_ = global_fn.hess_lambda_;
+  max_features_ = global_fn.max_features_;
+  dataset_ptr_ = local_dataset;
+  field_version_ = (local_dataset != nullptr) ? local_dataset->field_version() : 0;
+  num_data_ = local_num_data;
+  num_features_ = global_fn.num_features_;
+  total_weight_ = global_fn.total_weight_;
+  global_gamma_ = global_fn.global_gamma_;
+  num_eras_ = global_fn.num_eras_;
+  era_wsum_ = global_fn.era_wsum_;
+  era_gamma_ = global_fn.era_gamma_;
+  era_valid_ = global_fn.era_valid_;
+#ifdef USE_NCCL
+  nccl_comm_ = nccl_comm;
+#endif  // USE_NCCL
+  x_hat_.clear();
+  era_offsets_.clear();
+  era_rows_.clear();
+  pos_era_.clear();
+  block_starts_.clear();
+  block_ends_.clear();
+  block_era_.clear();
+  era_block_offsets_.clear();
+  num_global_chunks_ = 0;
+  total_era_blocks_ = 0;
+
+  if (!global_fn.active_ || num_features_ <= 0 || local_dataset == nullptr) {
+    return;
+  }
+  const Metadata& local_meta = local_dataset->metadata();
+  weights_ = local_meta.weights();
+  const data_size_t global_n = global_fn.num_data_;
+  CHECK_GE(local_start, 0);
+  CHECK_GE(local_num_data, 0);
+  CHECK_LE(local_start + local_num_data, global_n);
+
+  if (!per_era_) {
+    x_hat_.assign(static_cast<size_t>(num_features_) * static_cast<size_t>(num_data_), 0.0f);
+    for (int32_t j = 0; j < num_features_; ++j) {
+      const float* src = global_fn.x_hat_.data() + static_cast<size_t>(j) * static_cast<size_t>(global_n) +
+                         static_cast<size_t>(local_start);
+      float* dst = x_hat_.data() + static_cast<size_t>(j) * static_cast<size_t>(num_data_);
+      if (num_data_ > 0) {
+        std::copy(src, src + static_cast<size_t>(num_data_), dst);
+      }
+    }
+    num_global_chunks_ =
+        (num_data_ > 0) ? static_cast<int32_t>((static_cast<int64_t>(num_data_) + kChunkElems - 1) / kChunkElems) : 0;
+  } else {
+    // Map global row -> global CSR position in global_fn.era_rows_, then build local CSR schedule.
+    std::vector<data_size_t> global_row_to_pos(static_cast<size_t>(global_n), -1);
+    for (data_size_t pos = 0; pos < global_n; ++pos) {
+      global_row_to_pos[static_cast<size_t>(global_fn.era_rows_[static_cast<size_t>(pos)])] = pos;
+    }
+    const data_size_t* local_eras = local_meta.eras();
+    std::vector<data_size_t> counts(static_cast<size_t>(num_eras_), 0);
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const int32_t e = local_eras[i];
+      if (e >= 0 && e < num_eras_) {
+        ++counts[static_cast<size_t>(e)];
+      }
+    }
+    era_offsets_.assign(static_cast<size_t>(num_eras_) + 1, 0);
+    for (int32_t e = 0; e < num_eras_; ++e) {
+      era_offsets_[static_cast<size_t>(e) + 1] = era_offsets_[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
+    }
+    era_rows_.resize(static_cast<size_t>(num_data_));
+    pos_era_.resize(static_cast<size_t>(num_data_));
+    std::vector<data_size_t> cursor = era_offsets_;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const int32_t e = local_eras[i];
+      if (e >= 0 && e < num_eras_) {
+        const data_size_t pos = cursor[static_cast<size_t>(e)]++;
+        era_rows_[static_cast<size_t>(pos)] = i;
+        pos_era_[static_cast<size_t>(pos)] = e;
+      }
+    }
+    x_hat_.assign(static_cast<size_t>(num_features_) * static_cast<size_t>(num_data_), 0.0f);
+    for (int32_t j = 0; j < num_features_; ++j) {
+      const float* src_col = global_fn.x_hat_.data() + static_cast<size_t>(j) * static_cast<size_t>(global_n);
+      float* dst_col = x_hat_.data() + static_cast<size_t>(j) * static_cast<size_t>(num_data_);
+      for (data_size_t pos = 0; pos < num_data_; ++pos) {
+        const data_size_t g_row = local_start + era_rows_[static_cast<size_t>(pos)];
+        const data_size_t g_pos = global_row_to_pos[static_cast<size_t>(g_row)];
+        dst_col[static_cast<size_t>(pos)] = (g_pos >= 0) ? src_col[static_cast<size_t>(g_pos)] : 0.0f;
+      }
+    }
+    era_block_offsets_.assign(static_cast<size_t>(num_eras_) + 1, 0);
+    for (int32_t e = 0; e < num_eras_; ++e) {
+      const data_size_t beg = era_offsets_[static_cast<size_t>(e)];
+      const data_size_t end = era_offsets_[static_cast<size_t>(e) + 1];
+      era_block_offsets_[static_cast<size_t>(e)] = static_cast<int32_t>(block_starts_.size());
+      for (int64_t pos = static_cast<int64_t>(beg); pos < static_cast<int64_t>(end); pos += kChunkElems) {
+        block_starts_.push_back(static_cast<data_size_t>(pos));
+        block_ends_.push_back(static_cast<data_size_t>(std::min<int64_t>(pos + kChunkElems, end)));
+        block_era_.push_back(e);
+      }
+    }
+    era_block_offsets_[static_cast<size_t>(num_eras_)] = static_cast<int32_t>(block_starts_.size());
+    total_era_blocks_ = static_cast<int32_t>(block_starts_.size());
+  }
+
+  active_ = true;
+  UploadToCUDA(local_dataset);
+}
+#endif  // USE_CUDA
+
 void FeatureNeutralizer::ApplyCPU(const double* scores, score_t* gradients, score_t* hessians) const {
   if (!active_ || !(lambda_ > 0.0) || scores == nullptr || gradients == nullptr || hessians == nullptr) {
     return;

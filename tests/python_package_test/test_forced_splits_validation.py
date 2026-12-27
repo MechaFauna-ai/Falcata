@@ -7,6 +7,7 @@ without a numeric "threshold" was dropped without a word.
 """
 
 import json
+import os
 import re
 
 import numpy as np
@@ -86,3 +87,21 @@ def test_valid_forced_bins_still_apply(tmp_path):
         if node.get("split_feature") == 1
     }
     assert thresholds <= {0.25, 0.75}
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="CUDA only"))],
+)
+def test_forced_split_applies_when_feature_fraction_leaves_its_feature_out(tmp_path, device):
+    # CUDA skipped the forced split in every tree whose feature sample left the feature out
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(4000, 10))
+    y = 2 * X[:, 2] + X[:, 3] + rng.normal(size=4000)
+    path = tmp_path / "forced.json"
+    path.write_text(json.dumps({"feature": 0, "threshold": 0.0}))
+    params = {"objective": "regression", "feature_fraction": 0.3, "max_depth": 4, "num_leaves": 15, "verbose": -1}
+    params.update({"forcedsplits_filename": str(path), "device_type": device, "num_threads": 2})
+    booster = flc.train(params, flc.Dataset(X, label=y), num_boost_round=20)
+    roots = [tree["tree_structure"]["split_feature"] for tree in booster.dump_model()["tree_info"]]
+    assert roots == [0] * 20

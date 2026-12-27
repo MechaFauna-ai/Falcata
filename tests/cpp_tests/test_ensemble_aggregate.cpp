@@ -113,4 +113,85 @@ TEST(ImbalanceNativeOps, ComposeRowMultAndRecalibratePrior) {
   }
 }
 
+TEST(EnsembleAggregate, MemberScalesAndRFSliceScalesAndNativeHelpers) {
+  // Member scales with Ex API (including zero, negative, and NaN rejection).
+  std::vector<double> raw = {1.0, 2.0, -3.0, 4.0};
+  std::vector<double> scales = {2.5, -0.5};
+  std::vector<double> deltas = {0.1, -0.2};
+  std::vector<double> w = {0.4, 0.6};
+  std::vector<double> out(2, 0.0);
+  ASSERT_EQ(FLC_EnsembleAggregatePredictionsEx(
+                raw.data(), 2, 2, 0, 0, 1, w.data(), deltas.data(), nullptr, scales.data(),
+                0, -1, nullptr, 0, out.data()),
+            0);
+  EXPECT_NEAR(out[0], (1.0 * 2.5 + 0.1) * 0.4 + (2.0 * -0.5 - 0.2) * 0.6, 1e-12);
+  EXPECT_NEAR(out[1], (-3.0 * 2.5 + 0.1) * 0.4 + (4.0 * -0.5 - 0.2) * 0.6, 1e-12);
+
+  std::vector<double> bad_scales = {1.0, std::numeric_limits<double>::quiet_NaN()};
+  EXPECT_NE(FLC_EnsembleAggregatePredictionsEx(
+                raw.data(), 2, 2, 0, 0, 1, w.data(), nullptr, nullptr, bad_scales.data(),
+                0, -1, nullptr, 0, out.data()),
+            0);
+
+  // FLC_EnsembleComputeRFSliceScales: mixed GBDT/RF members.
+  std::vector<int32_t> trees = {10, 20, 8};
+  std::vector<int32_t> is_rf = {0, 1, 1};
+  std::vector<double> rf_scales(3, 0.0);
+  int any_scaled = -1;
+  ASSERT_EQ(FLC_EnsembleComputeRFSliceScales(trees.data(), is_rf.data(), 3, 2, 5, rf_scales.data(), &any_scaled), 0);
+  EXPECT_EQ(any_scaled, 1);
+  EXPECT_DOUBLE_EQ(rf_scales[0], 1.0);
+  EXPECT_DOUBLE_EQ(rf_scales[1], 20.0 / 5.0);
+  EXPECT_DOUBLE_EQ(rf_scales[2], 8.0 / 5.0);
+
+  // Full range: no scaling needed.
+  ASSERT_EQ(FLC_EnsembleComputeRFSliceScales(trees.data(), is_rf.data(), 3, 0, 0, rf_scales.data(), &any_scaled), 0);
+  EXPECT_EQ(any_scaled, 0);
+  for (double s : rf_scales) {
+    EXPECT_DOUBLE_EQ(s, 1.0);
+  }
+
+  // FLC_BoosterPGBMIntervals: normal values, negative variance clamp, NaN propagation, subnormal alpha rejection.
+  std::vector<double> mean = {10.0, 2.0, 5.0};
+  std::vector<double> var = {4.0, -1.0, std::numeric_limits<double>::quiet_NaN()};
+  std::vector<double> lo(3, 0.0), hi(3, 0.0);
+  ASSERT_EQ(FLC_BoosterPGBMIntervals(mean.data(), var.data(), 3, 0.05, lo.data(), hi.data()), 0);
+  EXPECT_NEAR(lo[0], 10.0 - 1.959963984540054 * 2.0, 1e-6);
+  EXPECT_NEAR(hi[0], 10.0 + 1.959963984540054 * 2.0, 1e-6);
+  EXPECT_DOUBLE_EQ(lo[1], 2.0);
+  EXPECT_DOUBLE_EQ(hi[1], 2.0);
+  EXPECT_TRUE(std::isnan(lo[2]));
+  EXPECT_TRUE(std::isnan(hi[2]));
+  // Subnormal alpha where 0.5 * alpha underflows to 0 must fail cleanly.
+  EXPECT_NE(FLC_BoosterPGBMIntervals(mean.data(), var.data(), 3, std::numeric_limits<double>::denorm_min(),
+                                     lo.data(), hi.data()),
+            0);
+
+  // FLC_GetAutoCudaCostDefaults: what a NULL cost_overrides means.
+  double costs[10] = {};
+  ASSERT_EQ(FLC_GetAutoCudaCostDefaults(costs), 0);
+  EXPECT_NE(FLC_GetAutoCudaCostDefaults(nullptr), 0);
+  int by_default = -1, by_array = -1;
+  double diag_default[5] = {}, diag_array[5] = {};
+  ASSERT_EQ(FLC_EvaluateAutoCudaCost(3000, 30, 4, 8, 900.0, 1e9, 100, 0, 0, 8, nullptr, &by_default, diag_default), 0);
+  ASSERT_EQ(FLC_EvaluateAutoCudaCost(3000, 30, 4, 8, 900.0, 1e9, 100, 0, 0, 8, costs, &by_array, diag_array), 0);
+  EXPECT_EQ(by_default, by_array);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_DOUBLE_EQ(diag_default[i], diag_array[i]);
+  }
+
+  // FLC_EvaluateAutoCudaCost: small batch chooses CPU, large batch chooses CUDA when memory fits.
+  int use_cuda = -1;
+  double diag[5] = {};
+  ASSERT_EQ(FLC_EvaluateAutoCudaCost(10, 10, 4, 8, 50.0, 1e9, 10, 1, 1, 8, nullptr, &use_cuda, diag), 0);
+  EXPECT_EQ(use_cuda, 0);
+  EXPECT_GT(diag[0], 0.0);
+  EXPECT_GT(diag[1], 0.0);
+  EXPECT_DOUBLE_EQ(diag[4], 1.0);
+
+  ASSERT_EQ(FLC_EvaluateAutoCudaCost(200000, 64, 4, 8, 2000.0, 8e9, 500, 1, 1, 8, nullptr, &use_cuda, diag), 0);
+  EXPECT_EQ(use_cuda, 1);
+  EXPECT_DOUBLE_EQ(diag[4], 1.0);
+}
+
 }  // namespace

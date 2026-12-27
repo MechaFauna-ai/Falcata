@@ -142,6 +142,37 @@ TEST(CUDAEnsembleAggregate, NaNCanonicalizationLargeNAndEdgeCases) {
   ASSERT_EQ(cudaFree(d_raw), cudaSuccess);
 }
 
+TEST(CUDAEnsembleAggregate, ScaledRankParityNonFMA) {
+  if (!HasCudaDevice()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  // Regression test for non-FMA tie parity: on CPU (-ffp-contract=off),
+  // 0.8 * 1.5 + (-1.0) == 0.8000000000000002 * 1.5 + (-1.0), so both tie at rank 0.5.
+  std::vector<double> raw = {0.8, 0.8000000000000002};
+  std::vector<double> scales = {1.5};
+  std::vector<double> deltas = {-1.0};
+  std::vector<double> cpu_out(2, 0.0), gpu_out(2, 0.0);
+  ASSERT_EQ(FLC_EnsembleAggregatePredictionsEx(
+                raw.data(), 2, 1, 2, 0, 1, nullptr, deltas.data(), nullptr, scales.data(),
+                0, -1, nullptr, 0, cpu_out.data()),
+            0);
+  double *d_raw = nullptr, *d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_raw, raw.size() * sizeof(double)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_out, 2 * sizeof(double)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_raw, raw.data(), raw.size() * sizeof(double), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(FLC_EnsembleAggregatePredictionsEx(
+                d_raw, 2, 1, 2, 0, 1, nullptr, deltas.data(), nullptr, scales.data(),
+                1, -1, nullptr, 0, d_out),
+            0);
+  ASSERT_EQ(cudaMemcpy(gpu_out.data(), d_out, 2 * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_DOUBLE_EQ(cpu_out[0], 0.5);
+  EXPECT_DOUBLE_EQ(cpu_out[1], 0.5);
+  EXPECT_DOUBLE_EQ(gpu_out[0], cpu_out[0]);
+  EXPECT_DOUBLE_EQ(gpu_out[1], cpu_out[1]);
+  ASSERT_EQ(cudaFree(d_out), cudaSuccess);
+  ASSERT_EQ(cudaFree(d_raw), cudaSuccess);
+}
+
 }  // namespace
 
 #endif  // USE_CUDA

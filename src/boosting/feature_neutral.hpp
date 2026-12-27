@@ -49,6 +49,18 @@ class FeatureNeutralizer {
 
   void Init(const Dataset* train_data, const Config& config, bool use_cuda);
 
+#ifdef USE_CUDA
+  void InitShardFromGlobal(const FeatureNeutralizer& global_fn,
+                           const Dataset* local_dataset,
+                           data_size_t local_start,
+#ifdef USE_NCCL
+                           data_size_t local_num_data,
+                           ncclComm_t nccl_comm = nullptr);
+#else
+                           data_size_t local_num_data);
+#endif  // USE_NCCL
+#endif  // USE_CUDA
+
   void ApplyCPU(const double* scores, score_t* gradients, score_t* hessians) const;
 
 #ifdef USE_CUDA
@@ -142,6 +154,9 @@ class FeatureNeutralizer {
   mutable CUDAVector<double> cuda_smean_;          // [1 or num_eras_]
   mutable CUDAVector<double> cuda_dot_partials_;   // [num_features_ * (num_global_chunks_ or total_era_blocks_)]
   mutable CUDAVector<double> cuda_alpha_;          // [num_features_ or num_eras_ * num_features_]
+#ifdef USE_NCCL
+  ncclComm_t nccl_comm_ = nullptr;
+#endif  // USE_NCCL
 #endif  // USE_CUDA
 };
 
