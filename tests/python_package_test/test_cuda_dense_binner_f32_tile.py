@@ -264,7 +264,8 @@ def test_construct_tile_bin_f32_key_parses():
 @pytest.mark.parametrize("dtype", [np.float32, np.int16])
 def test_tile_bin_f32_serves_device_input_and_host_only_on_request_cuda(dtype, tmp_path, captured_log):
     """The tiled float32 / 16-bit kernels run for device-resident input by default, for host-resident input only
-    under construct_tile_bin_f32_host, and never under construct_tile_bin_f32:off; the Dataset is the same."""
+    under construct_tile_bin_f32_host, and never under construct_tile_bin_f32:off; the Dataset is the same. (An
+    integrated GPU that reads host memory in place treats host input as device input: unified_memory:off here.)"""
     rng = np.random.default_rng(11)
     if dtype == np.float32:
         X = rng.standard_normal((999, 40)).astype(np.float32)
@@ -273,7 +274,7 @@ def test_tile_bin_f32_serves_device_input_and_host_only_on_request_cuda(dtype, t
     y = rng.standard_normal(999).astype(np.float32)
     dev = [_CudaDeviceArray(X)]
     cases = [
-        ("host", X, "auto", False),
+        ("host", X, "auto,unified_memory:off", False),
         ("host_on", X, HOST_ON, True),
         ("host_off", X, HOST_ON + ",construct_tile_bin_f32:off", False),
         ("dev", dev, "auto", True),

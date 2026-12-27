@@ -51,6 +51,10 @@ struct CUDADenseBinnerTables {
   const uint32_t* cat_bins = nullptr;   // float mode: flattened category->bin tables
   const CUDADenseBinnerColMeta* col_meta = nullptr;  // float mode
   const int* col_group = nullptr;       // tile mode: the group of each column, -1 if none
+  // direct mode (CUDADeviceSharesHostMemory): the host bin storage of each group, written in place of `out`; this
+  // chunk's first row pair is direct_first_pair, and parity is 0
+  uint8_t* const* group_direct = nullptr;
+  int64_t direct_first_pair = 0;
   uint32_t* group_collided = nullptr;   // optional [num_groups]: set to 1 if any row has >=2 active sub-features in the group
 };
 
@@ -104,7 +108,8 @@ class CUDADenseBinnerCtx {
    * \brief Bin dataset rows [start_row, start_row + nrow) from one dense
    *        matrix (host or device resident). Internally sub-chunks to the
    *        session's device budget and overlaps H2D, kernel, D2H and the
-   *        host scatter; fully drained before returning.
+   *        host scatter (none of the copies where the device shares the
+   *        host's memory); fully drained before returning.
    */
   void BinChunk(const void* data, data_size_t nrow, bool is_row_major,
                 bool data_is_device, data_size_t start_row);
@@ -140,6 +145,7 @@ class CUDADenseBinnerCtx {
   };
 
   void EnsureInputStaging();
+  void EnsureOutputStaging();
   void Scatter(const ChunkDesc& desc, const uint8_t* src_buf);
 
   // dataset-shape state captured at Begin
@@ -164,6 +170,7 @@ class CUDADenseBinnerCtx {
   uint8_t* d_group_width_ = nullptr;
   int64_t* d_group_pair_off_ = nullptr;
   uint32_t* d_group_collided_ = nullptr;
+  uint8_t** d_group_direct_ = nullptr;
   std::vector<uint32_t> collided_groups_;
   bool has_efb_collision_ = false;
   uint32_t* d_lut_ = nullptr;
@@ -181,6 +188,9 @@ class CUDADenseBinnerCtx {
   int tile_rows_ = 64;
   int tile_threads_ = 256;
   CUDADenseBinnerTables tables_;
+  // the device reads and writes ordinary host memory in place (CUDADeviceSharesHostMemory): host input is binned
+  // where it lies and every chunk that starts at an even row is written straight into the bin storage
+  bool zero_copy_ = false;
   // staging ring
   data_size_t chunk_rows_ = 0;
   int64_t chunk_in_bytes_ = 0;
