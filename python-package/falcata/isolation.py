@@ -21,6 +21,14 @@ _SPLIT_AXIS_MAP = {
     "oblique": 1,
 }
 
+_DEVICE_MODE_MAP = {
+    "cpu": 0,
+    "cuda": 1,
+    "gpu": 1,
+    "metal": 2,
+    "auto": 3,
+}
+
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 
@@ -131,9 +139,11 @@ class IsolationForest:
 
         if not isinstance(device_type, str):
             raise ValueError(f"device_type must be a string, got {type(device_type).__name__}")
-        dev_key = device_type.lower()
-        if dev_key not in ("cuda", "cpu"):
-            raise ValueError(f"Unknown device_type={device_type!r}; expected 'cuda' or 'cpu'")
+        dev_key = device_type.strip().lower()
+        if dev_key not in _DEVICE_MODE_MAP:
+            raise ValueError(f"Unknown device_type={device_type!r}; expected 'cpu', 'cuda', 'metal', or 'auto'")
+        if dev_key == "gpu":
+            dev_key = "cuda"
 
         if contamination != "auto":
             c_val = float(contamination)
@@ -387,9 +397,11 @@ class IsolationForest:
             None if raw_obl is None else _validate_int32("oblique_num_features", raw_obl, min_val=1, max_val=8)
         )
         contamination = state["contamination"]
-        dev_key = str(state["device_type"]).lower()
-        if dev_key not in ("cuda", "cpu"):
+        dev_key = str(state["device_type"]).strip().lower()
+        if dev_key not in _DEVICE_MODE_MAP:
             raise ValueError(f"Unknown device_type={state['device_type']!r}")
+        if dev_key == "gpu":
+            dev_key = "cuda"
         gpu_device_id = _validate_int32("gpu_device_id", state["gpu_device_id"], min_val=0)
         seed = int(state["seed"])
         num_threads = _validate_int32("num_threads", state["num_threads"], min_val=0)
@@ -508,7 +520,7 @@ class IsolationForest:
                 data_ptr,
                 ctypes.c_int64(nrow),
                 ctypes.c_int32(ncol),
-                ctypes.c_int32(1 if dev == "cuda" else 0),
+                ctypes.c_int32(_DEVICE_MODE_MAP[dev]),
                 ctypes.c_int32(self.num_threads),
                 out_ptr,
             )
@@ -532,7 +544,7 @@ class IsolationForest:
                 ctypes.c_int32(self.min_samples_leaf),
                 ctypes.c_int32(_SPLIT_AXIS_MAP[self.split_axis]),
                 ctypes.c_int32(0 if self.oblique_num_features is None else self.oblique_num_features),
-                ctypes.c_int32(1 if self.device_type == "cuda" else 0),
+                ctypes.c_int32(_DEVICE_MODE_MAP[self.device_type]),
                 ctypes.c_int32(self.gpu_device_id),
                 ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
                 ctypes.c_int32(self.num_threads),
@@ -571,9 +583,11 @@ class IsolationForest:
         else:
             if not isinstance(device_type, str):
                 raise ValueError(f"device_type must be a string, got {type(device_type).__name__}")
-            dev = device_type.lower()
-            if dev not in ("cuda", "cpu"):
-                raise ValueError(f"Unknown device_type={device_type!r}; expected 'cuda' or 'cpu'")
+            dev = device_type.strip().lower()
+            if dev not in _DEVICE_MODE_MAP:
+                raise ValueError(f"Unknown device_type={device_type!r}; expected 'cpu', 'cuda', 'metal', or 'auto'")
+            if dev == "gpu":
+                dev = "cuda"
         with self._borrow_handle() as handle:
             return self._score_with_handle(handle, arr, dev)
 

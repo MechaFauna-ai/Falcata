@@ -38,6 +38,7 @@ namespace Falcata {
 class DatasetLoader;
 #ifdef USE_CUDA
 class CUDADenseBinnerCtx;
+struct FalcataPlan;
 #endif  // USE_CUDA
 
 /*!
@@ -191,7 +192,12 @@ class Metadata {
 
   void SetEra(const data_size_t* era, data_size_t len);
 
+  void SetEraPreservingGlobalIds(const data_size_t* era, data_size_t len, int32_t global_num_eras);
+
   void SetConstraintGroup(const data_size_t* constraint_group, data_size_t len);
+
+  void SetConstraintGroupPreservingGlobalIds(const data_size_t* constraint_group, data_size_t len,
+                                             int32_t global_num_groups);
 
   /*!
   * \brief Set initial scores
@@ -907,7 +913,8 @@ class Dataset {
                        data_size_t nrow, int ncol, bool is_row_major,
                        bool data_is_device,
                        double missing_sentinel =
-                           std::numeric_limits<double>::quiet_NaN());
+                           std::numeric_limits<double>::quiet_NaN(),
+                       const FalcataPlan* plan_override = nullptr);
 
   /*!
    * \brief Begin a chunked device binning session for this dataset (bin
@@ -930,7 +937,8 @@ class Dataset {
   CUDADenseBinnerCtx* GPUDenseBinnerBegin(DenseBinnerDType dtype, int ncol,
                                           bool host_input_possible,
                                           bool input_is_device,
-                                          double missing_sentinel);
+                                          double missing_sentinel,
+                                          const FalcataPlan* plan_override = nullptr);
 
   /*!
    * \brief Materialize any optimistically GPU-verified EFB bundles into
@@ -1198,12 +1206,13 @@ class Dataset {
   MultiValBin* GetMultiBinFromAllFeatures(const std::vector<uint32_t>& offsets,
                                           double sparse_threshold = MultiValBin::multi_val_bin_sparse_threshold) const;
 
-  /*! \brief the average sparse rate from which the row-wise bin is sparse: MultiValBin::multi_val_bin_sparse_threshold,
-   *  or +infinity (always dense) for quantized training on the CUDA learner when the dense bin is small enough
-   *  (cuda_plan key dense_rowdata). A pure function of the features' bin layout, the arguments and the size rule's
-   *  outcome, so the sites that lay out the row-wise offsets and fill the bin always agree. The size rule is
-   *  DenseRowDataFits(DenseRowWiseBytes(num_data_), DeviceTotalMemory(this Dataset's gpu_device_id_)) unless a
-   *  caller set it for the whole training with SetDenseRowDataFits (the multi-GPU ranks). */
+  /*! \brief the average sparse_rate (share of rows in each feature's most frequent bin) from which the row-wise bin is
+   *  sparse: MultiValBin::multi_val_bin_sparse_threshold, or on the CUDA learner when the dense bin is small enough
+   *  (cuda_plan key dense_rowdata): +infinity (always dense) for quantized training, or 0.65 (max with host_threshold)
+   *  for non-quantized training. A pure function of the features' bin layout, the arguments and the size rule's outcome,
+   *  so the sites that lay out the row-wise offsets and fill the bin always agree. The size rule is
+   *  DenseRowDataFits(DenseRowWiseBytes(num_data_), DeviceTotalMemory(this Dataset's gpu_device_id_)) unless a caller
+   *  set it for the whole training with SetDenseRowDataFits (the multi-GPU ranks). */
   double RowWiseSparseThreshold(bool use_quantized_grad, bool is_cuda_tree_learner) const;
 
   /*! \brief bytes of the dense row-wise bin of this Dataset's features over num_rows rows: rows x columns (one per
@@ -1270,7 +1279,7 @@ class Dataset {
 
   FALCATA_EXPORT void CopyFeatureMapperFrom(const Dataset* dataset);
 
-  FALCATA_EXPORT void CreateValid(const Dataset* dataset);
+  FALCATA_EXPORT void CreateValid(const Dataset* dataset, bool force_dense = false);
 
   void InitTrain(const std::vector<int8_t>& is_feature_used,
                  TrainingShareStates* share_state) const;
@@ -1419,6 +1428,8 @@ class Dataset {
   * \return Pointer of meta data
   */
   inline const Metadata& metadata() const { return metadata_; }
+
+  inline Metadata* mutable_metadata() { return &metadata_; }
 
   /*! \brief Get Number of used features */
   inline int num_features() const { return num_features_; }

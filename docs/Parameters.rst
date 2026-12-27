@@ -220,7 +220,7 @@ Core Parameters
 
    -  ``goss``, Gradient-based One-Side Sampling
 
-   -  ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA; requires ``bagging_fraction < 1.0`` and single GPU on CUDA)
+   -  ``mvs``, Minimal Variance Sampling (gradient-norm importance sampling with unbiased ``1 / p`` reweighting, CPU and CUDA including ``num_gpu > 1``; requires ``bagging_fraction < 1.0``)
 
    -  *New in version 4.0.0*
 
@@ -260,9 +260,9 @@ Core Parameters
 
    -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
 
-   -  only with ``boosting=gbdt``; not with a custom objective, GOSS, ``bagging_by_query``, ``row_mult``, ``tree_mode=vector_leaf`` or ``num_gpu>1``
+   -  only with ``boosting=gbdt``; not with a custom objective, GOSS, MVS, ``langevin``, ``model_shrink_rate > 0``, ``bagging_by_query``, ``row_mult``, or ``tree_mode=vector_leaf``
 
-   -  a parameter reset keeps the current batch unless it changes the objective or ``trees_per_gradient``; the value is written to model files only when above ``1``
+   -  a parameter reset keeps the current batch on single-GPU/CPU unless it changes the objective or ``trees_per_gradient`` (multi-GPU NCCL resets always invalidate the current batch); the value is written to model files only when above ``1``
 
 -  ``num_leaves`` :raw-html:`<a id="num_leaves" title="Permalink to this parameter" href="#num_leaves">&#x1F517;&#xFE0E;</a>`, default = ``31``, type = int, aliases: ``num_leaf``, ``max_leaves``, ``max_leaf``, ``max_leaf_nodes``, constraints: ``1 < num_leaves <= 131072``
 
@@ -390,11 +390,13 @@ Core Parameters
 
    -  **Note**: please **don't** change this during training, especially when running multiple jobs simultaneously by external packages, otherwise it may cause undesirable errors
 
--  ``device_type`` :raw-html:`<a id="device_type" title="Permalink to this parameter" href="#device_type">&#x1F517;&#xFE0E;</a>`, default = ``cpu``, type = enum, options: ``cpu``, ``cuda``, aliases: ``device``
+-  ``device_type`` :raw-html:`<a id="device_type" title="Permalink to this parameter" href="#device_type">&#x1F517;&#xFE0E;</a>`, default = ``cpu``, type = enum, options: ``cpu``, ``cuda``, ``metal``, aliases: ``device``
 
    -  device for the tree learning
 
    -  ``cuda`` is Falcata's primary backend: the CUDA-native tree learner. This is where Falcata's speed lives -- see `Features <./Features.rst#the-cuda-native-training-pipeline>`__ and the related parameters ``quant_mode``, ``cuda_precision``, ``cuda_plan``
+
+   -  ``metal`` is Falcata's native Apple Silicon Metal GPU backend (requires macOS build with ``USE_METAL=ON``)
 
    -  ``cpu`` is the portable backend supporting the widest range of operating systems and hardware (both full-precision and quantized training)
 
@@ -416,7 +418,7 @@ Core Parameters
 
 -  ``deterministic`` :raw-html:`<a id="deterministic" title="Permalink to this parameter" href="#deterministic">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
-   -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request the quantized mode does not serve (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or multi-GPU data-parallel configurations outside the hybrid level flow), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, multi-GPU training
+   -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request where automatic deterministic promotion skips quantization (forced splits, monotone or interaction constraints, or single-target vector-leaf trees — though explicit ``quant_mode=fixedpoint``/``stochastic`` supports forced splits and monotone/interaction constraints), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, and non-quantized or variable-Hessian multi-GPU reductions
 
    -  on ``cpu``, setting this to ``true`` should ensure the stable results when using the same data and the same parameters (and different ``num_threads``)
 
@@ -749,7 +751,7 @@ Learning Control Parameters
 
 -  ``langevin`` :raw-html:`<a id="langevin" title="Permalink to this parameter" href="#langevin">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
-   -  enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and single-GPU CUDA, ``boosting=gbdt`` only)
+   -  enable Stochastic Gradient Langevin Boosting (SGLB), injecting calibrated zero-mean Gaussian noise ``sqrt(2 / (learning_rate * diffusion_temperature)) * N(0, 1)`` into per-row gradients each iteration (CPU and CUDA including ``num_gpu > 1``, ``boosting=gbdt`` only)
 
 -  ``diffusion_temperature`` :raw-html:`<a id="diffusion_temperature" title="Permalink to this parameter" href="#diffusion_temperature">&#x1F517;&#xFE0E;</a>`, default = ``10000.0``, type = double, constraints: ``diffusion_temperature > 0.0``
 
@@ -757,7 +759,7 @@ Learning Control Parameters
 
 -  ``model_shrink_rate`` :raw-html:`<a id="model_shrink_rate" title="Permalink to this parameter" href="#model_shrink_rate">&#x1F517;&#xFE0E;</a>`, default = ``0.0``, type = double, constraints: ``model_shrink_rate >= 0.0``
 
-   -  per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (single-GPU on CUDA; incompatible with custom objectives, ``init_model``, and ``init_score``)
+   -  per-iteration model shrinkage (weight decay) rate ``gamma`` for SGLB / regularized boosting; ``0.0`` disables shrinkage (CPU and CUDA including ``num_gpu > 1``; incompatible with custom objectives, ``init_model``, and ``init_score``)
 
 -  ``model_shrink_mode`` :raw-html:`<a id="model_shrink_mode" title="Permalink to this parameter" href="#model_shrink_mode">&#x1F517;&#xFE0E;</a>`, default = ``constant``, type = string, options: ``constant``, ``decreasing``
 
@@ -765,7 +767,7 @@ Learning Control Parameters
 
 -  ``nesterov`` :raw-html:`<a id="nesterov" title="Permalink to this parameter" href="#nesterov">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool, aliases: ``nesterov_boosting``
 
-   -  if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine / single-GPU ``boosting=gbdt`` only)
+   -  if ``true``, enables Nesterov-accelerated gradient boosting (AGB; Biau et al. 2019 / Lu & Mazumder 2020) with exact lazy tree-weight materialization so inference uses a standard tree forest with zero overhead (opt-in; single-machine CPU or CUDA including ``num_gpu > 1``, ``boosting=gbdt`` only)
 
 -  ``nesterov_max_momentum`` :raw-html:`<a id="nesterov_max_momentum" title="Permalink to this parameter" href="#nesterov_max_momentum">&#x1F517;&#xFE0E;</a>`, default = ``0.5``, type = double, aliases: ``nesterov_momentum``, constraints: ``0.0 < nesterov_max_momentum < 1.0``
 
@@ -909,7 +911,7 @@ Learning Control Parameters
 
    -  cost-effective gradient boosting penalty for using a feature (CatBoost-compatible alias: ``per_object_feature_penalties``)
 
-   -  applied per data point (supported on CPU and single-GPU CUDA for both leaf-wise and oblivious trees)
+   -  applied per data point (supported on CPU and CUDA including ``num_gpu > 1`` for both leaf-wise and oblivious trees)
 
 -  ``cegb_penalty_feature_coupled`` :raw-html:`<a id="cegb_penalty_feature_coupled" title="Permalink to this parameter" href="#cegb_penalty_feature_coupled">&#x1F517;&#xFE0E;</a>`, default = ``0,0,...,0``, type = multi-double, aliases: ``first_feature_use_penalties``
 
@@ -1001,7 +1003,7 @@ Learning Control Parameters
 
    -  gradient quantization can accelerate training, with little accuracy drop in most cases
 
-   -  **Note**: supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
+   -  **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -1017,7 +1019,7 @@ Learning Control Parameters
 
    -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
 
-   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on both ``cuda`` and ``cpu`` device types (CPU support added in Falcata 1.5.0)
+   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types
 
 -  ``num_grad_quant_bins`` :raw-html:`<a id="num_grad_quant_bins" title="Permalink to this parameter" href="#num_grad_quant_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``quant_bins``, constraints: ``num_grad_quant_bins >= 0``
 
@@ -1029,7 +1031,7 @@ Learning Control Parameters
 
    -  ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
 
-   -  **Note**: supported on both ``cuda`` and ``cpu`` device types
+   -  **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
 
    -  *New in version 4.0.0*
 
@@ -1911,27 +1913,19 @@ GPU Parameters
 
 -  ``num_gpu`` :raw-html:`<a id="num_gpu" title="Permalink to this parameter" href="#num_gpu">&#x1F517;&#xFE0E;</a>`, default = ``1``, type = int, constraints: ``num_gpu > 0``
 
-   -  number of GPUs used for training in this node
+   -  number of GPUs used for training on this node (must be ``>= 1``)
 
-   -  **Note**: can be used only in CUDA implementation (``device_type="cuda"``)
+   -  **Note**: can be used only in single-machine CUDA implementation (``device_type="cuda"``; multi-machine CUDA distributed training is not supported, and ``num_threads`` must be unset or ``>= num_gpu``)
 
-   -  if ``0``, only 1 GPU will be used
-
-   -  used in both single-machine and distributed learning applications
-
-   -  in distributed learning application, each machine can use different number of GPUs
-
-   -  **Note**: with ``device_type="cuda"``, ``num_gpu>1`` supports ``boosting=gbdt``, ``rf``, and ``dart`` (with GPU-native Philox row bagging), and does not support ``data_sample_strategy=goss``, ``data_sample_strategy=mvs``, ``rf_breiman_leaves=true``, or row-partitioned ``bagging_by_query=true`` (set ``num_gpu=1``, or ``tree_learner=feature`` for ``bagging_by_query``)
+   -  **Note**: with ``device_type="cuda"``, ``num_gpu>1`` has full single-GPU CUDA feature parity across both row-partitioned data-parallel NCCL (``tree_learner="serial"``) and single-node feature-parallel (``tree_learner="feature"``): ``boosting=gbdt``, ``rf`` (including ``rf_breiman_leaves=true`` and CLI continuation), and ``dart``; all sampling strategies (Philox row bagging, balanced bagging, ``bagging_by_query=true`` when each row-partitioned rank has at least one nonempty query, ``goss``, ``mvs``, ``row_mult``); quantized and non-quantized gradients everywhere single-GPU supports quantization (hybrid level flow and classic leaf-wise per-split flow, ``feature_fraction_bynode``, ``forcedsplits_filename``, CEGB including ``cegb_penalty_feature_lazy``); all tree structures (``tree_growth="oblivious"``, ``split_axis="sparse_oblique"``, ``linear_tree=true`` / ``linear_split_gain=true``, ``honest=true``, ``tree_mode="vector_leaf"`` with SketchBoost); all built-in CUDA objectives (including ``regression_l1``, ``quantile``, ``mape``, ``multi_quantile``, ``survival_cox``, ``distributional``, ``fairgbm``, ``era_corr``, ``era_sharpe``), custom ``fobj``, ``langevin``, ``model_shrink_rate``, ``nesterov``, ``trees_per_gradient > 1``, ``pgbm_leaf_variance=true``, ``era_split_mode``, ``feature_neutral_lambda``, and rotating ``feature_views``
 
    -  **Note**: ``num_gpu>1`` loads ``libnccl.so.2`` at runtime; install it with the ``multigpu`` extra (``pip install "falcata[multigpu]"``, which pins ``nvidia-nccl-cu12``), or an NCCL 2.x wheel that installs into ``nvidia/nccl/lib`` (e.g. ``nvidia-nccl-cu13``), or a system ``libnccl.so.2`` on the loader path; both wheels verified on the CUDA 13 wheel
 
    -  **Note**: for supported ``boosting=gbdt``, ``rf``, and ``dart`` configurations, if ``libnccl.so.2`` is not found, training logs a warning and continues on one GPU; it does not stop
 
-   -  **Note**: with explicit quantized gradients (``quant_mode`` other than ``none`` or ``use_quantized_grad=true``), multi-GPU data-parallel training needs a depth-limited configuration (a positive ``max_depth`` with ``2^max_depth <= num_leaves + 1``, or ``num_leaves=2`` with any ``max_depth``), no forced splits, no per-node feature sampling, and no CEGB; otherwise training stops with the Fatal "multi-GPU + quantized gradients requires the hybrid level flow". With ``deterministic=true`` and ``quant_mode=auto``, unsupported multi-GPU data-parallel shapes stay non-quantized with a warning instead of failing. Example: ``num_leaves=127`` needs ``max_depth<=7``
+   -  **Note**: in row-partitioned data-parallel training (``tree_learner="serial"``), ranks exchange histograms via NCCL (ReduceScatter plus split AllGather when eligible, falling back to AllReduce) using NCCL's default transport unless you explicitly export ``NCCL_P2P_DISABLE=1``; in single-node feature-parallel training (``tree_learner="feature"``), each GPU holds all rows for its feature stripe and merges split winners on the host. Multi-GPU scaling is strongest on very large datasets (e.g., 50M–200M rows) or batched multi-model ensembles/CV; on small datasets or very fast single-GPU workloads, collective launch overhead dominates
 
-   -  **Note**: ranks exchange histograms over host-staged NCCL transport (the trainer sets ``NCCL_P2P_DISABLE=1`` and logs a warning); multi-GPU is for data that does not fit one card, not for speed: on small data it is several times slower than one GPU
-
-   -  **Note**: models from ``num_gpu>1`` differ from single-GPU models (histogram reduction order) and are not guaranteed run-to-run deterministic (see ``deterministic``)
+   -  **Note**: with quantized gradients (``quant_mode="fixedpoint"``) and constant-Hessian objectives (e.g., L2 regression), ``num_gpu>1`` matched ``num_gpu=1`` closely or bit-for-bit on measured runs because integer histogram sums are order-invariant; per-chunk root-sum FP64 reduction, ``quant_train_renew_leaf=true`` (supported under multi-GPU via cross-rank leaf-stat all-reduce), and non-quantized floating-point reductions can differ slightly across rank counts due to cross-rank summation order (see ``deterministic``)
 
 -  ``cuda_precision`` :raw-html:`<a id="cuda_precision" title="Permalink to this parameter" href="#cuda_precision">&#x1F517;&#xFE0E;</a>`, default = ``fp64``, type = string
 

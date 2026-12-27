@@ -1648,6 +1648,19 @@ class FalcataModel(_FalcataModelBase):
             raise FalcataNotFittedError("No feature_importances found. Need to call fit beforehand.")
         return self._Booster.feature_importance(importance_type=self.importance_type)  # type: ignore[union-attr]
 
+    def partial_dependence(
+        self,
+        features: Any,
+        X: Optional[Any] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Compute 1D, 2D, or k-D partial dependence using Falcata's native C++/CUDA engine."""
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Model must be fitted before calling partial_dependence.")
+        from .explain import partial_dependence as _partial_dependence  # noqa: PLC0415
+
+        return _partial_dependence(self, features, X=X, **kwargs)
+
     @property
     def feature_name_(self) -> List[str]:
         """:obj:`list` of shape = [n_features]: The names of features.

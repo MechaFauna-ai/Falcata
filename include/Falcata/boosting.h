@@ -1096,6 +1096,38 @@ class FALCATA_EXPORT Boosting {
                                           const PredictRange& /*range*/) const {
     Log::Fatal("PredictInteractionsInRange is not implemented for this boosting type");
   }
+
+  /*!
+  * \brief Compute exact tree-based partial dependence (Friedman 2001 recursion method) on CPU.
+  */
+  virtual void PartialDependenceRecursion(const int32_t* /*target_features*/,
+                                          int /*num_target_features*/,
+                                          const double* /*grid_values*/,
+                                          int /*num_grid_points*/,
+                                          const PredictRange& /*range*/,
+                                          double* /*out*/) const {
+    Log::Fatal("PartialDependenceRecursion is not implemented for this boosting type");
+  }
+
+  /*!
+  * \brief Compute exact empirical partial dependence (brute-force average over background data) on CPU.
+  */
+  virtual void PartialDependenceBrute(const int32_t* /*target_features*/,
+                                      int /*num_target_features*/,
+                                      const double* /*grid_values*/,
+                                      int /*num_grid_points*/,
+                                      const void* /*data*/,
+                                      int /*data_type*/,
+                                      int64_t /*nrow*/,
+                                      int32_t /*ncol*/,
+                                      int64_t /*row_stride*/,
+                                      int64_t /*col_stride*/,
+                                      const double* /*sample_weight*/,
+                                      bool /*raw_score*/,
+                                      const PredictRange& /*range*/,
+                                      double* /*out*/) const {
+    Log::Fatal("PartialDependenceBrute is not implemented for this boosting type");
+  }
 };
 
 class GBDTBase : public Boosting {

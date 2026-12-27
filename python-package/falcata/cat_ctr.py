@@ -403,60 +403,6 @@ class CatCTRPool:
         """Synthetic column names for the appended CTR columns."""
         return [f"__cat_ctr_{i}" for i in range(self.num_ctr_features_)]
 
-    def _fit_transform_cuda_ots(
-        self,
-        X: Any,
-        y: Any,
-        *,
-        categorical_cols: Optional[Sequence[Union[int, str]]],
-        sample_weight: Optional[Any],
-        copy_orig: bool,
-        dtype: Any,
-        num_classes: int,
-        gpu_device_id: int,
-    ) -> Any:
-        if self.n_perms == 1:
-            return self.fit_ordered_perms(
-                X,
-                y,
-                n_perms=1,
-                categorical_cols=categorical_cols,
-                sample_weight=sample_weight,
-                copy_orig=copy_orig,
-                dtype=dtype,
-                num_classes=num_classes,
-                device="cuda",
-                gpu_device_id=gpu_device_id,
-            )[0]
-        perms = self.fit_ordered_perms(
-            X,
-            y,
-            n_perms=self.n_perms,
-            categorical_cols=categorical_cols,
-            sample_weight=sample_weight,
-            copy_orig=False,
-            dtype=np.float64,
-            num_classes=num_classes,
-            device="cuda",
-            gpu_device_id=gpu_device_id,
-        )
-        np_out_dtype = np.dtype(dtype)
-        if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-            ctr_avg = np.mean([p.to_numpy(dtype=np.float64, copy=False) for p in perms], axis=0).astype(
-                np_out_dtype, copy=False
-            )
-            ctr_df = pd_DataFrame(ctr_avg, index=X.index, columns=self.ctr_feature_names_)
-            if not copy_orig:
-                return ctr_df
-            import pandas as pd  # noqa: PLC0415
-
-            return pd.concat([X, ctr_df], axis=1)
-        ctr_avg = np.mean(perms, axis=0).astype(np_out_dtype, copy=False)
-        if not copy_orig:
-            return np.ascontiguousarray(ctr_avg)
-        raw_arr = np.asarray(X, dtype=np_out_dtype)
-        return np.ascontiguousarray(np.concatenate([raw_arr, ctr_avg], axis=1), dtype=np_out_dtype)
-
     def fit_transform(
         self,
         X: Any,
@@ -523,17 +469,7 @@ class CatCTRPool:
                         "(fold_ids=None, max_rsfc_specs=0, max_order in {'auto', 1, 2}); use device='cpu' for "
                         "fold-OOF or RSFC."
                     )
-            else:
-                return self._fit_transform_cuda_ots(
-                    X,
-                    y,
-                    categorical_cols=categorical_cols,
-                    sample_weight=sample_weight,
-                    copy_orig=copy_orig,
-                    dtype=dtype,
-                    num_classes=num_classes_int,
-                    gpu_device_id=resolved_gpu_id,
-                )
+                use_cuda = 0
         is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if is_df:
             X_mat, detected_cats, recorded_cats = _encode_dataframe_for_ctr(X)
@@ -547,8 +483,8 @@ class CatCTRPool:
                 num_idx = [col_pos[c] if isinstance(c, str) else int(c) for c in numeric_cols]
             else:
                 num_idx = [j for j in range(X.shape[1]) if j not in cat_set]
-            self._pandas_categorical = recorded_cats
-            self._input_columns = list(X.columns)
+            new_pandas_categorical: Optional[List[Tuple[int, List[Any]]]] = recorded_cats
+            new_input_columns: Optional[List[Any]] = list(X.columns)
         else:
             raw_arr = np.asarray(X)
             if raw_arr.ndim != 2:
@@ -569,8 +505,8 @@ class CatCTRPool:
                 num_idx = [int(c) for c in numeric_cols]
             else:
                 num_idx = [j for j in range(X_mat.shape[1]) if j not in cat_set]
-            self._pandas_categorical = None
-            self._input_columns = None
+            new_pandas_categorical = None
+            new_input_columns = None
 
         if not cat_idx and self.max_rsfc_specs <= 0:
             raise ValueError("CatCTRPool requires at least one categorical column when max_rsfc_specs == 0.")
@@ -649,7 +585,6 @@ class CatCTRPool:
         out_cols = (ncol + n_ctr) if c_copy_orig else n_ctr
         out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
 
-        self._free_handle()
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
         _safe_call(
@@ -677,8 +612,8 @@ class CatCTRPool:
                 ctypes.c_int(self.n_perms),
                 ctypes.c_uint64(self.seed),
                 ctypes.c_int(self.num_threads),
-                ctypes.c_int(0),
-                ctypes.c_int(0),
+                ctypes.c_int(use_cuda),
+                ctypes.c_int(resolved_gpu_id),
                 ctypes.c_int(c_out_dtype),
                 ctypes.c_int(c_copy_orig),
                 ctypes.c_void_p(int(out_buf.ctypes.data)) if out_buf.size > 0 else ctypes.c_void_p(0),
@@ -687,7 +622,10 @@ class CatCTRPool:
                 ctypes.byref(new_handle),
             )
         )
+        self._free_handle()
         self._handle = new_handle if new_handle.value else None
+        self._pandas_categorical = new_pandas_categorical
+        self._input_columns = new_input_columns
         self._refresh_info()
 
         actual_out_cols = int(out_num_cols.value)

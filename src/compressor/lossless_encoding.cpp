@@ -8,8 +8,6 @@
 #include <Falcata/tree.h>
 #include <Falcata/utils/log.h>
 
-#include <zlib.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
@@ -22,6 +20,8 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include <Falcata/utils/zlib_codec.hpp>
 
 #include "../boosting/gbdt.h"
 #include "embedded_transform.hpp"
@@ -323,13 +323,16 @@ inline bool ReadVarUint(const char* p, size_t len, size_t* pos, uint64_t* out) {
 
 std::string ZlibCompress(const std::string& in) {
   if (in.empty()) return std::string();
-  uLongf dst_len = compressBound(static_cast<uLong>(in.size()));
+  size_t dst_len = ZlibCodec::CompressBound(in.size());
+  if (dst_len == 0) {
+    Log::Fatal("LosslessEncoding: input size (%zu) exceeds zlib compress bound.", in.size());
+  }
   std::string out(dst_len, '\0');
-  const int rc = compress2(reinterpret_cast<Bytef*>(&out[0]), &dst_len,
-                           reinterpret_cast<const Bytef*>(in.data()),
-                           static_cast<uLong>(in.size()), Z_BEST_COMPRESSION);
-  if (rc != Z_OK) {
-    Log::Fatal("LosslessEncoding: zlib compress2 failed (%d).", rc);
+  const ZlibCodec::Status rc = ZlibCodec::Compress(
+      reinterpret_cast<uint8_t*>(&out[0]), &dst_len,
+      reinterpret_cast<const uint8_t*>(in.data()), in.size(), 9);
+  if (rc != ZlibCodec::Status::kOk) {
+    Log::Fatal("LosslessEncoding: zlib compress failed (%s).", ZlibCodec::StatusString(rc));
   }
   out.resize(dst_len);
   return out;
@@ -338,7 +341,7 @@ std::string ZlibCompress(const std::string& in) {
 std::string ZlibDecompress(const char* data, size_t compressed_len, size_t raw_len) {
   if (raw_len == 0) return std::string();
   // Cap declared uncompressed size against zlib's ~1032x theoretical max ratio (and 512 MiB hard cap)
-  // so a tiny crafted header cannot trigger an OOM allocation before uncompress() runs.
+  // so a tiny crafted header cannot trigger an OOM allocation before decompression runs.
   constexpr size_t kMaxRawBytes = 512ULL * 1024ULL * 1024ULL;
   const size_t max_ratio_bytes =
       (compressed_len > kMaxRawBytes / 1032ULL) ? kMaxRawBytes : std::max<size_t>(65536ULL, compressed_len * 1032ULL);
@@ -347,12 +350,12 @@ std::string ZlibDecompress(const char* data, size_t compressed_len, size_t raw_l
                raw_len, compressed_len);
   }
   std::string out(raw_len, '\0');
-  uLongf dst_len = static_cast<uLongf>(raw_len);
-  const int rc = uncompress(reinterpret_cast<Bytef*>(&out[0]), &dst_len,
-                            reinterpret_cast<const Bytef*>(data),
-                            static_cast<uLong>(compressed_len));
-  if (rc != Z_OK || dst_len != raw_len) {
-    Log::Fatal("LosslessEncoding: zlib uncompress failed (%d).", rc);
+  size_t dst_len = raw_len;
+  const ZlibCodec::Status rc = ZlibCodec::Decompress(
+      reinterpret_cast<uint8_t*>(&out[0]), &dst_len,
+      reinterpret_cast<const uint8_t*>(data), compressed_len);
+  if (rc != ZlibCodec::Status::kOk || dst_len != raw_len) {
+    Log::Fatal("LosslessEncoding: zlib uncompress failed (%s).", ZlibCodec::StatusString(rc));
   }
   return out;
 }

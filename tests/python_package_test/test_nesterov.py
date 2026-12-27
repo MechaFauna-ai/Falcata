@@ -426,19 +426,21 @@ def test_nesterov_lifecycle_regressions(device):
     )
     np.testing.assert_allclose(bst_m.predict(X_va), ref_6, rtol=1e-9, atol=1e-9)
 
-    # 6. GOSS & MVS with adaptive restart + mid-training add_valid
+    # 6. GOSS & MVS with adaptive restart + mid-training add_valid (12 iters > floor(1/0.12)=8 warmup)
     for strategy in ("goss", "mvs"):
-        if device == "cuda" and strategy == "goss":
-            continue  # GOSS + nonquant deterministic test on CPU; MVS on both
         p_samp = {**nes, "data_sample_strategy": strategy}
         dtr_g = flc.Dataset(X_tr, label=y_tr, params={"device_type": device}).construct()
         dva_g = flc.Dataset(X_va, label=y_va, reference=dtr_g, params={"device_type": device}).construct()
         bst_g = flc.Booster(p_samp, dtr_g)
-        for _ in range(4):
+        for _ in range(6):
             bst_g.update()
         bst_g.add_valid(dva_g, "late_val")
-        for _ in range(4):
+        for _ in range(6):
             bst_g.update()
+        if strategy == "goss":
+            last_root = bst_g.dump_model()["tree_info"][-1]["tree_structure"]
+            last_cnt = last_root.get("internal_count", last_root.get("leaf_count"))
+            assert last_cnt < len(X_tr), f"Expected GOSS subsampling after warmup, got {last_cnt}/{len(X_tr)}"
         mse_g_pred = float(np.mean((bst_g.predict(X_va) - y_va.astype(np.float64)) ** 2))
         mse_g_eval = float(bst_g.eval_valid()[0][2])
         np.testing.assert_allclose(mse_g_pred, mse_g_eval, rtol=1e-8, atol=1e-8)

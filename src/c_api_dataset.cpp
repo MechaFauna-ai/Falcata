@@ -10,6 +10,7 @@
 #include <Falcata/config.h>
 #include <Falcata/dataset.h>
 #include <Falcata/dataset_loader.h>
+#include <Falcata/falcata_plan.h>
 #include <Falcata/network.h>
 #include <Falcata/utils/byte_buffer.h>
 #include <Falcata/utils/common.h>
@@ -1440,6 +1441,95 @@ int FLC_DatasetCreateFromMat(const void* data,
                                     out);
 }
 
+#ifdef USE_CUDA
+namespace {
+
+// Resolves the CUDA device ID CUDADenseBinnerCtx will execute on (`dataset_gpu_id`,
+// or the current CUDA device when < 0). Returns -1 if no device can be resolved.
+int ResolveBinnerDevice(int dataset_gpu_id) {
+  if (dataset_gpu_id >= 0) {
+    return dataset_gpu_id;
+  }
+  int current_gpu = -1;
+  if (cudaGetDevice(&current_gpu) != cudaSuccess) {
+    cudaGetLastError();
+    return -1;
+  }
+  return current_gpu;
+}
+
+// Temporarily switches to the CUDA device that owns `data` (when it is a
+// device pointer on a different GPU) and restores the previous device on exit.
+// Ensures device syncs and sampling gather kernels execute on the pointer's
+// owning device without requiring P2P access.
+struct ScopedPointerDevice {
+  int prev_gpu_ = -1;
+  bool switched_ = false;
+  explicit ScopedPointerDevice(const void* data) {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, data) != cudaSuccess) {
+      cudaGetLastError();
+      return;
+    }
+    if (attr.type != cudaMemoryTypeDevice || attr.device < 0) {
+      return;
+    }
+    if (cudaGetDevice(&prev_gpu_) != cudaSuccess) {
+      cudaGetLastError();
+      prev_gpu_ = -1;
+      return;
+    }
+    if (attr.device != prev_gpu_) {
+      Falcata::SetCUDADevice(attr.device, __FILE__, __LINE__);
+      switched_ = true;
+    }
+  }
+  ~ScopedPointerDevice() {
+    if (switched_ && prev_gpu_ >= 0) {
+      (void)cudaSetDevice(prev_gpu_);
+    }
+  }
+};
+
+// Returns true only when `data` is directly readable by kernels running on
+// `binner_gpu`. Peer access is never enabled in Falcata, so foreign-GPU
+// pointers and failed attribute queries fail closed to host staging.
+bool DevicePointerMatchesDevice(const void* data, int binner_gpu) {
+  if (binner_gpu < 0) {
+    return false;
+  }
+  cudaPointerAttributes attr{};
+  if (cudaPointerGetAttributes(&attr, data) != cudaSuccess) {
+    cudaGetLastError();
+    return false;
+  }
+  if (attr.type == cudaMemoryTypeDevice) {
+    return attr.device == binner_gpu;
+  }
+  return attr.type == cudaMemoryTypeManaged;
+}
+
+bool IsDenseValidBinnerEligible(const Dataset* ref_dataset, int data_type,
+                                double missing_sentinel,
+                                const Falcata::FalcataPlan& plan) {
+  if (ref_dataset == nullptr ||
+      ref_dataset->device_type() != std::string("cuda") ||
+      ref_dataset->has_raw() || ref_dataset->num_features() > 65535 ||
+      !plan.gpu_construct) {
+    return false;
+  }
+  const bool dtype_is_lut =
+      data_type == C_API_DTYPE_INT8 || data_type == C_API_DTYPE_INT16 ||
+      data_type == C_API_DTYPE_UINT8 || data_type == C_API_DTYPE_UINT16 ||
+      data_type == C_API_DTYPE_FLOAT16;
+  const bool dtype_is_float =
+      data_type == C_API_DTYPE_FLOAT32 || data_type == C_API_DTYPE_FLOAT64;
+  return dtype_is_lut || (dtype_is_float && std::isnan(missing_sentinel));
+}
+
+}  // namespace
+#endif  // USE_CUDA
+
 int FLC_DatasetCreateFromMats(int32_t nmat,
                                const void** data,
                                int data_type,
@@ -1521,10 +1611,19 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
                                              total_nrow,
                                              /*optimistic_gpu_efb=*/true));
   } else {
-    CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The matrix");
+    const Dataset* ref_dataset = reinterpret_cast<const Dataset*>(reference);
+    CheckReferenceColumns(ref_dataset, ncol, "The matrix");
     ret.reset(new Dataset(total_nrow));
-    ret->CreateValid(
-      reinterpret_cast<const Dataset*>(reference));
+    bool force_dense_valid = false;
+#ifdef USE_CUDA
+    const bool has_plan_override = param.find("cuda_plan") != param.end();
+    const Falcata::FalcataPlan local_plan =
+        has_plan_override ? Falcata::FalcataPlan::FromConfig(config) : Falcata::FalcataPlan::Get();
+    if (nmat >= 1 && total_nrow > 0) {
+      force_dense_valid = IsDenseValidBinnerEligible(ref_dataset, data_type, missing_sentinel, local_plan);
+    }
+#endif  // USE_CUDA
+    ret->CreateValid(ref_dataset, force_dense_valid);
     if (ret->has_raw()) {
       ret->ResizeRaw(total_nrow);
     }
@@ -1533,6 +1632,10 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
   bool gpu_binned = false;
 #ifdef USE_CUDA
   if (nmat >= 1 && total_nrow > 0) {
+    const bool has_plan_override = reference != nullptr && param.find("cuda_plan") != param.end();
+    const Falcata::FalcataPlan local_plan =
+        has_plan_override ? Falcata::FalcataPlan::FromConfig(config) : Falcata::FalcataPlan::Get();
+    const Falcata::FalcataPlan* plan_override = has_plan_override ? &local_plan : nullptr;
     // bin the dense matrix (or list of matrices) on the CUDA device when
     // possible; the packed bins are copied back into the host storage, so this
     // is byte-identical to the host push loops below (FALCATA_GPU_CONSTRUCT=0
@@ -1562,7 +1665,7 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
       // CUDASUCCESS_OR_FATAL) during stack unwinding on a sticky CUDA error.
       Falcata::CUDADenseBinnerCtx* binner = ret->GPUDenseBinnerBegin(
           binner_dtype, ncol, /*host_input_possible=*/true,
-          /*input_is_device=*/false, missing_sentinel);
+          /*input_is_device=*/false, missing_sentinel, plan_override);
       if (binner != nullptr) {
         data_size_t chunk_start = 0;
         for (int j = 0; j < nmat; ++j) {
@@ -1722,8 +1825,8 @@ void PushDeviceMatrixViaHost(Dataset* ret, const void* data, int data_type,
   bool overlap = nrow > chunk_rows;
   if (overlap) {
     overlap = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
-              cudaHostAlloc(&pinned[0], chunk_bytes, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc(&pinned[1], chunk_bytes, cudaHostAllocDefault) == cudaSuccess &&
+              Falcata::AllocatePinnedHost(&pinned[0], chunk_bytes) == cudaSuccess &&
+              Falcata::AllocatePinnedHost(&pinned[1], chunk_bytes) == cudaSuccess &&
               cudaEventCreateWithFlags(&copied[0], cudaEventDisableTiming) == cudaSuccess &&
               cudaEventCreateWithFlags(&copied[1], cudaEventDisableTiming) == cudaSuccess;
     if (!overlap) {
@@ -1739,7 +1842,7 @@ void PushDeviceMatrixViaHost(Dataset* ret, const void* data, int data_type,
         cudaEventDestroy(copied[b]);
       }
       if (pinned[b] != nullptr) {
-        cudaFreeHost(pinned[b]);
+        Falcata::FreePinnedHost(pinned[b]);
       }
     }
     if (stream != nullptr) {
@@ -1818,9 +1921,17 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
     Log::Fatal("FLC_DatasetCreateFromMatDevice needs a non-empty matrix");
   }
   // the array interface producer may have pending work on another stream;
-  // a one-off device-wide sync is cheap at dataset construction scale
-  CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+  // synchronize on the device that owns `data`
+  {
+    const ScopedPointerDevice ptr_dev(data);
+    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+  }
   std::unique_ptr<Dataset> ret;
+  bool device_ptr_accessible = true;
+  const bool has_plan_override = reference != nullptr && param.find("cuda_plan") != param.end();
+  const Falcata::FalcataPlan local_plan =
+      has_plan_override ? Falcata::FalcataPlan::FromConfig(config) : Falcata::FalcataPlan::Get();
+  const Falcata::FalcataPlan* plan_override = has_plan_override ? &local_plan : nullptr;
   if (reference == nullptr) {
     // sample on device, copy only the sampled rows to the host, and feed
     // them through the regular samplers with identity indices: this yields
@@ -1829,9 +1940,12 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
     const int sample_cnt = static_cast<int>(sample_indices.size());
     std::vector<uint8_t> sample_block(
         static_cast<size_t>(sample_cnt) * ncol * elem_size);
-    CUDAGatherSampleRowsToHost(data, elem_size, is_row_major != 0, nrow, ncol,
-                               sample_indices.data(), sample_cnt,
-                               sample_block.data());
+    {
+      const ScopedPointerDevice ptr_dev(data);
+      CUDAGatherSampleRowsToHost(data, elem_size, is_row_major != 0, nrow, ncol,
+                                 sample_indices.data(), sample_cnt,
+                                 sample_block.data());
+    }
     std::vector<std::vector<double>> sample_values(ncol);
     std::vector<std::vector<int>> sample_idx(ncol);
     const void* block = sample_block.data();
@@ -1866,10 +1980,20 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
                                              nrow,
                                              nrow,
                                              /*optimistic_gpu_efb=*/true));
+    device_ptr_accessible =
+        DevicePointerMatchesDevice(data, ResolveBinnerDevice(ret->gpu_device_id()));
   } else {
-    CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The matrix");
+    const Dataset* ref_dataset = reinterpret_cast<const Dataset*>(reference);
+    CheckReferenceColumns(ref_dataset, ncol, "The matrix");
     ret.reset(new Dataset(nrow));
-    ret->CreateValid(reinterpret_cast<const Dataset*>(reference));
+    bool force_dense_valid = false;
+    if (ref_dataset->device_type() == std::string("cuda")) {
+      device_ptr_accessible =
+          DevicePointerMatchesDevice(data, ResolveBinnerDevice(ref_dataset->gpu_device_id()));
+      force_dense_valid = device_ptr_accessible &&
+                          IsDenseValidBinnerEligible(ref_dataset, data_type, missing_sentinel, local_plan);
+    }
+    ret->CreateValid(ref_dataset, force_dense_valid);
     if (ret->has_raw()) {
       ret->ResizeRaw(nrow);
     }
@@ -1890,8 +2014,12 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
   } else {
     binner_dtype = Dataset::DenseBinnerDType::kFloat16Bits;
   }
-  if (!ret->GPUBinDenseRows(data, binner_dtype, nrow, ncol, is_row_major != 0,
-                            /*data_is_device=*/true, missing_sentinel)) {
+  if (!device_ptr_accessible) {
+    ret->MaterializeStagedEFBForHostPush(nullptr, false);
+    PushDeviceMatrixViaHost(ret.get(), data, data_type, elem_size, nrow, ncol,
+                            is_row_major, /*base_row=*/0, missing_sentinel);
+  } else if (!ret->GPUBinDenseRows(data, binner_dtype, nrow, ncol, is_row_major != 0,
+                                   /*data_is_device=*/true, missing_sentinel, plan_override)) {
     PushDeviceMatrixViaHost(ret.get(), data, data_type, elem_size, nrow, ncol,
                             is_row_major, /*base_row=*/0, missing_sentinel);
   }
@@ -2110,6 +2238,7 @@ class DeviceDatasetBuilder {
       : total_nrow_(total_nrow), ncol_(ncol), data_type_(data_type),
         reference_(reference) {
     auto param = Config::Str2Map(parameters);
+    has_cuda_plan_override_ = param.find("cuda_plan") != param.end();
     config_.Set(param);
     OMP_SET_NUM_THREADS(config_.num_threads);
     if (config_.device_type != std::string("cuda")) {
@@ -2161,7 +2290,9 @@ class DeviceDatasetBuilder {
     }
     if (!local_rows.empty()) {
       if (is_device) {
-        // the producer of the chunk may still have work in flight
+        // the producer of the chunk may still have work in flight; sync and
+        // gather on the device that owns `data`
+        const ScopedPointerDevice ptr_dev(data);
         CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
         // gather row-major in bounded row batches (at most about 64 MB of
         // staging), then scatter into the column-major block
@@ -2196,16 +2327,52 @@ class DeviceDatasetBuilder {
                  total_nrow_);
     }
     if (dataset_ == nullptr) {
-      InitDataset(is_device);
+      InitDataset(is_device, data);
     }
     if (is_device) {
-      // the producer of the chunk may still have work in flight
+      // the producer of the chunk may still have work in flight; synchronize
+      // on the device that owns `data`
+      const ScopedPointerDevice ptr_dev(data);
       CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
     }
+    const bool chunk_gpu_accessible =
+        !is_device || DevicePointerMatchesDevice(data, binner_gpu_device_);
     if (binner_ != nullptr) {
-      binner_->BinChunk(data, nrow, is_row_major, is_device, push_cursor_);
-    }
-    if (binner_ == nullptr || binner_->verify()) {
+      if (chunk_gpu_accessible) {
+        binner_->BinChunk(data, nrow, is_row_major, is_device, push_cursor_);
+        if (binner_->verify()) {
+          HostPush(data, nrow, is_row_major, is_device, push_cursor_);
+        }
+      } else {
+        // Foreign-GPU chunk while binner_ is active: stage D2H in bounded row
+        // batches and push through binner_->BinChunk(..., data_is_device=false)
+        // so 4-bit odd rows, Finalize(), and verify mode stay exact.
+        const int64_t row_bytes = static_cast<int64_t>(ncol_) * elem_size_;
+        const int32_t batch_rows = static_cast<int32_t>(std::min<int64_t>(
+            nrow, std::max<int64_t>(1, (static_cast<int64_t>(64) << 20) / std::max<int64_t>(row_bytes, 1))));
+        std::vector<uint8_t> host_batch(static_cast<size_t>(batch_rows) * static_cast<size_t>(row_bytes));
+        const uint8_t* src_base = static_cast<const uint8_t*>(data);
+        for (int32_t start = 0; start < nrow; start += batch_rows) {
+          const int32_t rows = std::min(batch_rows, nrow - start);
+          if (is_row_major) {
+            CUDASUCCESS_OR_FATAL(cudaMemcpy(
+                host_batch.data(), src_base + static_cast<int64_t>(start) * row_bytes,
+                static_cast<size_t>(rows) * static_cast<size_t>(row_bytes), cudaMemcpyDeviceToHost));
+          } else {
+            const size_t dpitch = static_cast<size_t>(rows) * static_cast<size_t>(elem_size_);
+            const size_t spitch = static_cast<size_t>(nrow) * static_cast<size_t>(elem_size_);
+            CUDASUCCESS_OR_FATAL(cudaMemcpy2D(
+                host_batch.data(), dpitch, src_base + static_cast<int64_t>(start) * elem_size_, spitch,
+                dpitch, static_cast<size_t>(ncol_), cudaMemcpyDeviceToHost));
+          }
+          binner_->BinChunk(host_batch.data(), rows, is_row_major, /*data_is_device=*/false,
+                            push_cursor_ + start);
+          if (binner_->verify()) {
+            HostPush(host_batch.data(), rows, is_row_major, /*is_device=*/false, push_cursor_ + start);
+          }
+        }
+      }
+    } else {
       HostPush(data, nrow, is_row_major, is_device, push_cursor_);
     }
     push_cursor_ += nrow;
@@ -2225,7 +2392,7 @@ class DeviceDatasetBuilder {
   }
 
  private:
-  void InitDataset(bool first_chunk_is_device) {
+  void InitDataset(bool first_chunk_is_device, const void* first_chunk_data) {
     if (reference_ == nullptr) {
       if (sample_cursor_ != total_nrow_) {
         Log::Fatal("the sampling phase covered %d of the declared %d rows; "
@@ -2246,18 +2413,37 @@ class DeviceDatasetBuilder {
       dataset_.reset(loader.ConstructFromSampleSource(
           source, static_cast<size_t>(sample_cnt), total_nrow_, total_nrow_));
       std::vector<uint8_t>().swap(sample_block_);
+      binner_gpu_device_ = ResolveBinnerDevice(dataset_->gpu_device_id());
+      const bool first_chunk_device_direct =
+          first_chunk_is_device && DevicePointerMatchesDevice(first_chunk_data, binner_gpu_device_);
+      binner_.reset(dataset_->GPUDenseBinnerBegin(
+          DenseBinnerDTypeFromCApi(data_type_), ncol_,
+          /*host_input_possible=*/true,
+          /*input_is_device=*/first_chunk_device_direct, missing_sentinel_));
     } else {
       CheckReferenceColumns(reference_, ncol_, "The matrix");
       dataset_.reset(new Dataset(total_nrow_));
-      dataset_->CreateValid(reference_);
+      const Falcata::FalcataPlan local_plan =
+          has_cuda_plan_override_ ? Falcata::FalcataPlan::FromConfig(config_) : Falcata::FalcataPlan::Get();
+      const Falcata::FalcataPlan* plan_override = has_cuda_plan_override_ ? &local_plan : nullptr;
+      binner_gpu_device_ = ResolveBinnerDevice(reference_->gpu_device_id());
+      const bool ptr_accessible =
+          !first_chunk_is_device ||
+          DevicePointerMatchesDevice(first_chunk_data, binner_gpu_device_);
+      const bool force_dense_valid =
+          ptr_accessible &&
+          IsDenseValidBinnerEligible(reference_, data_type_, missing_sentinel_, local_plan);
+      dataset_->CreateValid(reference_, force_dense_valid);
       if (dataset_->has_raw()) {
         dataset_->ResizeRaw(total_nrow_);
       }
+      if (ptr_accessible) {
+        binner_.reset(dataset_->GPUDenseBinnerBegin(
+            DenseBinnerDTypeFromCApi(data_type_), ncol_,
+            /*host_input_possible=*/true,
+            /*input_is_device=*/first_chunk_is_device, missing_sentinel_, plan_override));
+      }
     }
-    binner_.reset(dataset_->GPUDenseBinnerBegin(
-        DenseBinnerDTypeFromCApi(data_type_), ncol_,
-        /*host_input_possible=*/true,
-        /*input_is_device=*/first_chunk_is_device, missing_sentinel_));
   }
 
   // bitwise copies of the given chunk-local rows of a host chunk into the
@@ -2354,6 +2540,8 @@ class DeviceDatasetBuilder {
   const int data_type_;
   const Dataset* reference_;
   Config config_;
+  bool has_cuda_plan_override_ = false;
+  int binner_gpu_device_ = -1;
   double missing_sentinel_ = std::numeric_limits<double>::quiet_NaN();
   int64_t elem_size_ = 0;
   std::vector<int32_t> sample_indices_;
@@ -3617,6 +3805,150 @@ RowFunctionFromDenseMatrix(const void* data, int num_row, int num_col, int data_
   return nullptr;
 }
 
+#if defined(__aarch64__)
+// Bin-mapper sampler for dense matrices: per column, the sampled values that `keep` accepts (as `convert` makes them)
+// and their sample positions, in sample order, exactly what the row-function sampling loop collects.
+//
+// Two passes over each batch of columns. The first transposes the sampled rows into one column-major block, in tiles
+// that stay in the L1/L2 cache, so that the source is read once. The second compacts each column on its own. Scattering
+// row by row into the per-column vectors instead walks 2 * ncol output streams at once. A batch's block takes at most
+// kMaxBlockBytes (or one column tile). Measured on ARM64 only, so other CPUs keep the samplers below.
+template <typename T, typename Convert, typename Keep>
+static void SampleDenseMatrix(const void** data, const std::vector<int32_t>& sample_indices,
+                              const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                              const Convert& convert, const Keep& keep,
+                              std::vector<std::vector<double>>* sample_values,
+                              std::vector<std::vector<int>>* sample_idx) {
+  const int64_t n = static_cast<int64_t>(sample_indices.size());
+  if (n == 0 || ncol == 0) {
+    return;
+  }
+  std::vector<int> mat_of(n);
+  std::vector<int32_t> row_of(n);
+  int offset = 0;
+  int j = 0;
+  for (int64_t i = 0; i < n; ++i) {
+    const auto idx = sample_indices[i];
+    while ((idx - offset) >= nrow[j]) {
+      offset += nrow[j];
+      ++j;
+    }
+    mat_of[i] = j;
+    row_of[i] = idx - offset;
+  }
+  constexpr int64_t kRowTile = 256;
+  constexpr int kColTile = 64;
+  constexpr int64_t kMaxBlockBytes = int64_t{256} << 20;
+  const int64_t fitting = kMaxBlockBytes / (n * static_cast<int64_t>(sizeof(T)) * kColTile) * kColTile;
+  const int batch = static_cast<int>(std::min<int64_t>(ncol, std::max<int64_t>(fitting, kColTile)));
+  // [column of the batch][sample]
+  std::unique_ptr<T[]> columns(new T[static_cast<size_t>(n) * static_cast<size_t>(batch)]);
+  const int64_t num_row_tiles = (n + kRowTile - 1) / kRowTile;
+  for (int batch_begin = 0; batch_begin < ncol; batch_begin += batch) {
+    const int batch_end = std::min(batch_begin + batch, ncol);
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int64_t tile = 0; tile < num_row_tiles; ++tile) {
+      const int64_t row_begin = tile * kRowTile;
+      const int row_cnt = static_cast<int>(std::min(kRowTile, n - row_begin));
+      // value of (row k of the tile, column c): base[k][c * step[k]]
+      const T* base[kRowTile];
+      size_t step[kRowTile];
+      bool unit_step = true;
+      for (int k = 0; k < row_cnt; ++k) {
+        const int m = mat_of[row_begin + k];
+        const T* mat = reinterpret_cast<const T*>(data[m]);
+        const size_t row = static_cast<size_t>(row_of[row_begin + k]);
+        base[k] = is_row_major[m] ? mat + row * static_cast<size_t>(ncol) : mat + row;
+        step[k] = is_row_major[m] ? 1 : static_cast<size_t>(nrow[m]);
+        unit_step = unit_step && step[k] == 1;
+      }
+      for (int c0 = batch_begin; c0 < batch_end; c0 += kColTile) {
+        const int c1 = std::min(c0 + kColTile, batch_end);
+        for (int c = c0; c < c1; ++c) {
+          T* out = columns.get() + static_cast<size_t>(c - batch_begin) * static_cast<size_t>(n) + row_begin;
+          if (unit_step) {
+            for (int k = 0; k < row_cnt; ++k) {
+              out[k] = base[k][c];
+            }
+          } else {
+            for (int k = 0; k < row_cnt; ++k) {
+              out[k] = base[k][static_cast<size_t>(c) * step[k]];
+            }
+          }
+        }
+      }
+    }
+    OMP_INIT_EX();
+    #pragma omp parallel num_threads(OMP_NUM_THREADS())
+    {
+      std::vector<double> values;
+      std::vector<int> positions;
+      #pragma omp for schedule(static)
+      for (int col = batch_begin; col < batch_end; ++col) {
+        OMP_LOOP_EX_BEGIN();
+        values.resize(n);
+        positions.resize(n);
+        const T* in = columns.get() + static_cast<size_t>(col - batch_begin) * static_cast<size_t>(n);
+        double* v = values.data();
+        int* p = positions.data();
+        int64_t cnt = 0;
+        for (int64_t i = 0; i < n; ++i) {
+          cnt += keep(in[i]) ? 1 : 0;
+        }
+        if (cnt == n) {
+          for (int64_t i = 0; i < n; ++i) {
+            v[i] = convert(in[i]);
+            p[i] = static_cast<int>(i);
+          }
+        } else {
+          cnt = 0;
+          for (int64_t i = 0; i < n; ++i) {
+            v[cnt] = convert(in[i]);
+            p[cnt] = static_cast<int>(i);
+            cnt += keep(in[i]) ? 1 : 0;
+          }
+        }
+        (*sample_values)[col].assign(v, v + cnt);
+        (*sample_idx)[col].assign(p, p + cnt);
+        OMP_LOOP_EX_END();
+      }
+    }
+    OMP_THROW_EX();
+  }
+}
+
+// Ints are never NaN and pass the kZeroThreshold check iff nonzero. For halves every value except +-0 passes: NaNs via
+// isnan and the rest via the kZeroThreshold check (the smallest half subnormal is ~6e-8 >> kZeroThreshold).
+template <typename T, bool IS_FLOAT16>
+void SampleDenseSmallInt(const void** data, const std::vector<int32_t>& sample_indices,
+                         const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                         std::vector<std::vector<double>>* sample_values,
+                         std::vector<std::vector<int>>* sample_idx) {
+  if (IS_FLOAT16) {
+    SampleDenseMatrix<T>(
+        data, sample_indices, nrow, ncol, is_row_major,
+        [](T x) { return static_cast<double>(HalfBitsToFloat(static_cast<uint16_t>(x))); },
+        [](T x) { return (static_cast<uint16_t>(x) & 0x7FFF) != 0; }, sample_values, sample_idx);
+  } else {
+    SampleDenseMatrix<T>(
+        data, sample_indices, nrow, ncol, is_row_major, [](T x) { return static_cast<double>(x); },
+        [](T x) { return x != 0; }, sample_values, sample_idx);
+  }
+}
+
+template <typename T>
+void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indices,
+                      const int32_t* nrow, int32_t ncol, const int* is_row_major,
+                      std::vector<std::vector<double>>* sample_values,
+                      std::vector<std::vector<int>>* sample_idx) {
+  SampleDenseMatrix<T>(
+      data, sample_indices, nrow, ncol, is_row_major, [](T x) { return static_cast<double>(x); },
+      [](T x) { return std::fabs(static_cast<double>(x)) > kZeroThreshold || std::isnan(x); }, sample_values,
+      sample_idx);
+}
+
+#else  // !__aarch64__
+
 // Column-parallel bin-mapper sampler for dense small-int matrices. Produces exactly
 // what the row-function sampling loop would: ints are never NaN and pass the
 // kZeroThreshold check iff nonzero, and per-column appends stay in sample order.
@@ -3947,6 +4279,8 @@ void SampleDenseFloat(const void** data, const std::vector<int32_t>& sample_indi
     }
   }
 }
+
+#endif  // __aarch64__
 
 template <typename T1, typename T2>
 std::function<std::pair<int, double>(int idx)> IterateFunctionFromCSC_helper(const void* col_ptr, const int32_t* indices, const void* data, int col_idx) {

@@ -1065,6 +1065,8 @@ predict.lgb.Booster <- function(object,
     predleaf <- TRUE
   } else if (type == "contrib") {
     predcontrib <- TRUE
+  } else if (type == "interactions") {
+    predcontrib <- 2L
   }
 
   pred <- object$predict(
@@ -1193,6 +1195,8 @@ lgb.configure_fast_predict <- function(model,
     predleaf <- TRUE
   } else if (type == "contrib") {
     predcontrib <- TRUE
+  } else if (type == "interactions") {
+    predcontrib <- 2L
   }
 
   if (csr && predcontrib) {

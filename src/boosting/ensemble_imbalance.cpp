@@ -5,11 +5,14 @@
 #include "ensemble_imbalance.hpp"
 
 #include <Falcata/bin.h>
+#include <Falcata/config.h>
 #include <Falcata/dataset.h>
+#include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cinttypes>
 #include <cmath>
 #include <limits>
@@ -1032,6 +1035,47 @@ bool SelectorPrefersASL(const std::string& selector) {
          selector == "caruana_pr_auc_calibrated";
 }
 
+std::string LowerTrimCopy(const std::string& s) {
+  size_t b = 0;
+  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
+    ++b;
+  }
+  size_t e = s.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
+    --e;
+  }
+  std::string out = s.substr(b, e - b);
+  for (char& ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+bool IsTruthyParamString(const std::string& v) {
+  const std::string low = LowerTrimCopy(v);
+  return low == "true" || low == "1" || low == "yes" || low == "on";
+}
+
+void FilterFamiliesForDevice(std::vector<Family>* fams, const std::string& device_type) {
+  const std::string dev = LowerTrimCopy(device_type);
+  if (dev != "metal") {
+    return;
+  }
+  fams->erase(
+      std::remove_if(fams->begin(), fams->end(), [](const Family& fam) {
+        for (const auto& p : fam.params) {
+          const std::string k = LowerTrimCopy(p.key);
+          const std::string v = LowerTrimCopy(p.value);
+          if (k == "tree_growth" && !v.empty() && v != "leaf_wise" &&
+              v != "oblivious" && v != "symmetric" && v != "oblivious_trees") {
+            return true;
+          }
+        }
+        return false;
+      }),
+      fams->end());
+}
+
 std::string ImbalancedEnsembleFamiliesJSON(const std::string& preset) {
   return SerializeFamiliesJSON(ImbalancedFamilies(preset));
 }
@@ -1048,7 +1092,8 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
                                                 int default_early_stopping_rounds,
                                                 double na_rate,
                                                 bool enable_regression_convergence,
-                                                const std::string& selector) {
+                                                const std::string& selector,
+                                                const std::string& device_type) {
   std::vector<Family> fams = StandardFamilies(task, preset, has_categoricals, include_oblique, na_rate);
   if (include_imbalanced) {
     if (task != "binary") {
@@ -1063,6 +1108,7 @@ std::string DiverseEnsembleFamiliesAdaptiveJSON(const std::string& task,
   if (enable_regression_convergence) {
     ApplyRegressionConvergence(&fams, task, preset, default_num_boost_round, default_early_stopping_rounds);
   }
+  FilterFamiliesForDevice(&fams, device_type);
   return SerializeFamiliesJSON(fams);
 }
 
@@ -1092,6 +1138,65 @@ int ComputeEnsembleAutoMaxBin(int64_t n_rows, int n_features, bool is_cuda) {
     return 511;
   }
   return 255;
+}
+
+int ComputeEnsembleAutoMaxBinForDevice(int64_t n_rows, int n_features, const std::string& device_type) {
+  if (n_rows < 0) {
+    Log::Fatal("ComputeEnsembleAutoMaxBinForDevice: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  if (n_features < 0) {
+    Log::Fatal("ComputeEnsembleAutoMaxBinForDevice: n_features must be >= 0, got %d", n_features);
+  }
+  const std::string dev = LowerTrimCopy(device_type);
+  if (dev == "metal") {
+    // MetalTreeLearner uses 8-bit GPU histogram kernels for num_bin <= 256 and falls back to CPU
+    // wide-feature histograms above 256 bins; keep auto max_bin <= 255 on Metal.
+    return 255;
+  }
+  if (dev == "cuda" || dev == "gpu") {
+    return ComputeEnsembleAutoMaxBin(n_rows, n_features, /*is_cuda=*/true);
+  }
+  if (dev.empty() || dev == "cpu") {
+    return ComputeEnsembleAutoMaxBin(n_rows, n_features, /*is_cuda=*/false);
+  }
+  Log::Fatal("ComputeEnsembleAutoMaxBinForDevice: unknown device_type '%s' (expected cpu, cuda, gpu or metal)",
+             device_type.c_str());
+  return 255;
+}
+
+std::string ResolveSpecDeviceType(const std::string& effective_device, const std::string& spec_params) {
+  const std::string dev = LowerTrimCopy(effective_device);
+  if (dev != "metal" || spec_params.empty()) {
+    return dev.empty() ? std::string("cpu") : dev;
+  }
+  auto pmap = Config::Str2Map(spec_params.c_str());
+  ParameterAlias::KeyAliasTransform(&pmap);
+  auto get_low = [&](const char* key) -> std::string {
+    auto it = pmap.find(key);
+    return (it == pmap.end()) ? std::string() : LowerTrimCopy(it->second);
+  };
+  const std::string tg = get_low("tree_growth");
+  if (!tg.empty() && tg != "leaf_wise" && tg != "leafwise" &&
+      tg != "best_first" && tg != "best_first_global" &&
+      tg != "oblivious" && tg != "symmetric" && tg != "oblivious_trees") {
+    return "cpu";
+  }
+  const std::string tm = get_low("tree_mode");
+  if (!tm.empty() && tm == "vector_leaf") {
+    return "cpu";
+  }
+  const std::string mcm = get_low("monotone_constraints_method");
+  if (!mcm.empty() && mcm != "basic") {
+    return "cpu";
+  }
+  const std::string mp = get_low("monotone_penalty");
+  if (!mp.empty()) {
+    double mp_val = 0.0;
+    if (Common::AtofAndCheck(mp.c_str(), &mp_val) && mp_val > 0.0) {
+      return "cpu";
+    }
+  }
+  return "metal";
 }
 
 int ComputeEnsembleAutoNFold(const std::string& preset, int64_t n_rows, int64_t min_class_count) {
@@ -1623,7 +1728,8 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
                                      int nfold,
                                      int64_t min_class_count,
                                      int default_num_boost_round,
-                                     int default_early_stopping_rounds) {
+                                     int default_early_stopping_rounds,
+                                     const std::string& device_type) {
   if (task != "binary" && task != "regression" && task != "multiclass") {
     Log::Fatal("SparsePrunedFamiliesJSON: unknown task '%s' (expected binary, regression or multiclass)", task.c_str());
   }
@@ -1672,6 +1778,7 @@ std::string SparsePrunedFamiliesJSON(const std::string& task,
       f.resize(n_before);
     }
   }
+  FilterFamiliesForDevice(&f, device_type);
   return SerializeFamiliesJSON(f);
 }
 
@@ -1681,7 +1788,8 @@ std::string NoInteractionFamiliesJSON(const std::string& task,
                                       int nfold,
                                       int64_t min_class_count,
                                       int default_num_boost_round,
-                                      int default_early_stopping_rounds) {
+                                      int default_early_stopping_rounds,
+                                      const std::string& device_type) {
   if (task != "binary" && task != "regression" && task != "multiclass") {
     Log::Fatal("NoInteractionFamiliesJSON: unknown task '%s' (expected binary, regression or multiclass)",
                task.c_str());
@@ -1727,6 +1835,7 @@ std::string NoInteractionFamiliesJSON(const std::string& task,
       f.resize(n_before);
     }
   }
+  FilterFamiliesForDevice(&f, device_type);
   return SerializeFamiliesJSON(f);
 }
 

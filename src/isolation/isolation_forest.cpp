@@ -21,6 +21,8 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "../metal/specialized_device.hpp"
+
 namespace Falcata {
 
 IsolationForestModel::~IsolationForestModel() = default;
@@ -652,12 +654,14 @@ void FitIsolationForest(const float* data_row_major,
     (void)CheckedMulSize(total_nodes, static_cast<size_t>(model->oblique_num_features), "total_proj");
   }
 
-  // Exact deterministic without-replacement row samples shared by CPU and CUDA.
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "FitIsolationForest");
+
+  // Exact deterministic without-replacement row samples shared by CPU, CUDA, and Metal.
   std::vector<int32_t> sample_rows;
   SampleAllTreesRows(nrow, num_trees, model->effective_samples, seed, num_threads, &sample_rows);
 
 #ifdef USE_CUDA
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
     if (model->effective_samples > kIsolationMaxSharedSamples) {
       Log::Fatal("CUDA IsolationForest supports max_samples <= %d (got %d); set max_samples <= %d or device_type=cpu.",
                  kIsolationMaxSharedSamples, model->effective_samples, kIsolationMaxSharedSamples);
@@ -666,10 +670,6 @@ void FitIsolationForest(const float* data_row_major,
     model->trained_on_cuda = true;
     *out_model = std::move(model);
     return;
-  }
-#else
-  if (use_cuda != 0) {
-    Log::Fatal("CUDA IsolationForest requested, but Falcata was built without USE_CUDA.");
   }
 #endif  // USE_CUDA
 
@@ -699,6 +699,11 @@ void FitIsolationForest(const float* data_row_major,
 
   model->host_synced = true;
   model->trained_on_cuda = false;
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal) {
+    UploadIsolationForestMetal(*model);
+  }
+#endif  // USE_METAL
   *out_model = std::move(model);
 }
 
@@ -715,11 +720,7 @@ void ScoreIsolationForest(const IsolationForestModel& model,
   if (nrow < 0) {
     Log::Fatal("IsolationForest score requires nrow >= 0 (got %" PRId64 ").", nrow);
   }
-#ifndef USE_CUDA
-  if (use_cuda != 0) {
-    Log::Fatal("CUDA IsolationForest scoring requested, but Falcata was built without USE_CUDA.");
-  }
-#endif
+  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "ScoreIsolationForest");
   if (nrow == 0) {
     return;
   }
@@ -728,12 +729,18 @@ void ScoreIsolationForest(const IsolationForestModel& model,
   (void)CheckedMulSize(static_cast<size_t>(nrow), static_cast<size_t>(ncol), "score nrow * ncol");
 
 #ifdef USE_CUDA
-  if (use_cuda != 0) {
+  if (resolved_dev == SpecializedDevice::kCUDA) {
     ScoreIsolationForestCUDA(model, data_row_major, nrow, out_scores);
     return;
   }
   SyncIsolationForestToHostCUDA(model);
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal) {
+    ScoreIsolationForestMetal(model, data_row_major, nrow, out_scores);
+    return;
+  }
+#endif  // USE_METAL
 
   const int32_t num_trees = model.num_trees;
   const int32_t stride = model.stride_nodes;

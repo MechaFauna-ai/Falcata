@@ -68,7 +68,9 @@ from .ensemble import (
     merge_boosters,
     optimize_binary_threshold,
 )
+from .explain import GbmStepResult, gbm_step, partial_dependence
 from .feature_pool import FeaturePool
+from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 from .fpga import export_fpga
 from .ibug import IBUGRegressor
 from .imbalance import (
@@ -89,6 +91,7 @@ from .imbalance import (
 from .importers import from_catboost, from_xgboost
 from .isolation import IsolationForest
 from .libpath import _LIB_PATH
+from .many_target import many_target_importance
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
@@ -113,6 +116,9 @@ _LAZY_ATTRS = {
     "FalcataRegressor": ("sklearn", "FalcataRegressor"),
     "FalcataClassifier": ("sklearn", "FalcataClassifier"),
     "FalcataRanker": ("sklearn", "FalcataRanker"),
+    "FalcataRandomForestRegressor": ("ranger", "FalcataRandomForestRegressor"),
+    "FalcataRandomForestClassifier": ("ranger", "FalcataRandomForestClassifier"),
+    "ranger": ("ranger", "ranger"),
     "LGBMModel": ("sklearn", "FalcataModel"),
     "LGBMRegressor": ("sklearn", "FalcataRegressor"),
     "LGBMClassifier": ("sklearn", "FalcataClassifier"),
@@ -124,10 +130,11 @@ _LAZY_ATTRS = {
     "DaskLGBMClassifier": ("dask", "DaskFalcataClassifier"),
     "DaskLGBMRanker": ("dask", "DaskFalcataRanker"),
 }
-_LAZY_SUBMODULES = frozenset({"sklearn", "dask"})
+_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "impute", "multilabel", "irf", "grn", "select"})
 
 if _TYPE_CHECKING:
     # let type checkers see the real classes
+    from . import irf
     from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
     from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
 
@@ -193,6 +200,7 @@ def get_version_info() -> _Dict[str, _Optional[str]]:
 
 __all__ = [
     "get_version_info",
+    "many_target_importance",
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",
@@ -209,6 +217,13 @@ __all__ = [
     "conformal_classification_metrics",
     "conformal_group_coverage",
     "FeaturePool",
+    "FitManyBinnedMatrix",
+    "FitManyResult",
+    "fit_many",
+    "impute",
+    "multilabel",
+    "grn",
+    "select",
     "EBMRegressor",
     "EBMClassifier",
     "IBUGRegressor",
@@ -245,6 +260,9 @@ __all__ = [
     "register_logger",
     "train",
     "cv",
+    "gbm_step",
+    "GbmStepResult",
+    "partial_dependence",
     "Bags",
     "LogUniform",
     "GroupKFold",
@@ -282,6 +300,9 @@ __all__ = [
     "FalcataClassifier",
     "LGBMClassifier",
     "FalcataRanker",
+    "FalcataRandomForestRegressor",
+    "FalcataRandomForestClassifier",
+    "ranger",
     "LGBMRanker",
     "DaskFalcataRegressor",
     "DaskLGBMRegressor",
@@ -299,4 +320,5 @@ __all__ = [
     "plot_metric",
     "plot_tree",
     "create_tree_digraph",
+    "irf",
 ]

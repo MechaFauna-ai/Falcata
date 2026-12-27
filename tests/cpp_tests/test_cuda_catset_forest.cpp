@@ -152,4 +152,130 @@ TEST(CUDACatSetForest, ExactCpuCudaParityAndDeterminismAcrossModes) {
   }
 }
 
+TEST(CUDACatSetForest, ExactCpuCudaParityLargeVocabItemSamplingAndRegularization) {
+  const int64_t nrow = 512;
+  const int32_t vocab_small = 64;
+  const int32_t vocab_xl = 1536;  // > 1024 -> exercises CUB DeviceSelect + DeviceRadixSort ranking path
+  std::vector<float> Xnum;
+  std::vector<int64_t> offs0, offs1;
+  std::vector<int32_t> toks0, toks1;
+  std::vector<double> y_reg, y_bin, y_multi;
+  MakeMixedData(nrow, vocab_small, vocab_xl, 20261141ULL,
+                &Xnum, &offs0, &toks0, &offs1, &toks1, &y_reg, &y_bin, &y_multi);
+  // Make column 0 a single finite value + NaNs AND inject strong signal on both missingness of col 0
+  // and frequent tokens of the large-vocab col 1 so both code paths are guaranteed to win splits.
+  offs1.assign(static_cast<size_t>(nrow + 1), 0);
+  toks1.clear();
+  for (int64_t i = 0; i < nrow; ++i) {
+    const bool is_nan = (i % 4 == 0);
+    Xnum[static_cast<size_t>(i) * 3 + 0] = is_nan ? std::numeric_limits<float>::quiet_NaN() : 1.0f;
+    const bool has_hot = (i % 3 == 0);
+    if (has_hot) {
+      toks1.push_back(1400);
+      toks1.push_back(1500);
+    }
+    toks1.push_back(static_cast<int32_t>((i * 17) % vocab_xl));
+    offs1[static_cast<size_t>(i + 1)] = static_cast<int64_t>(toks1.size());
+    y_reg[static_cast<size_t>(i)] += (is_nan ? 4.0 : 0.0) + (has_hot ? -3.5 : 0.0);
+  }
+  Falcata::CatSetColumnView cols[2] = {
+      {offs0.data(), toks0.data(), vocab_small},
+      {offs1.data(), toks1.data(), vocab_xl},
+  };
+
+  for (const double item_ratio : {1.0, 0.75}) {
+    Falcata::CatSetConfig cfg;
+    cfg.objective = 0;
+    cfg.boosting_type = 0;
+    cfg.num_trees = 6;
+    cfg.max_depth = 4;
+    cfg.max_leaves = 12;
+    cfg.min_samples_leaf = 4;
+    cfg.lambda_l1 = 0.25;
+    cfg.lambda_l2 = 1.5;
+    cfg.min_token_count = 1;
+    cfg.min_item_frequency = 0.005;
+    cfg.item_sampling_ratio = item_ratio;
+    cfg.max_selected_items = 5;
+    cfg.colsample_fraction = 1.0;
+    cfg.subsample_fraction = 0.9;
+    cfg.seed = (item_ratio < 1.0) ? 909ULL : 808ULL;
+
+    cfg.use_cuda = 0;
+    std::unique_ptr<Falcata::CatSetForestModel> m_cpu;
+    Falcata::FitCatSetForest(Xnum.data(), nrow, 3, cols, 2, y_reg.data(), nullptr, cfg, &m_cpu);
+
+    cfg.use_cuda = 1;
+    std::unique_ptr<Falcata::CatSetForestModel> m_gpu;
+    Falcata::FitCatSetForest(Xnum.data(), nrow, 3, cols, 2, y_reg.data(), nullptr, cfg, &m_gpu);
+
+    int num0_splits = 0;
+    int set1_splits = 0;
+    for (const auto& tr : m_cpu->trees) {
+      for (const auto& node : tr.nodes) {
+        if (node.split_type == 1u && node.feature_idx == 0) ++num0_splits;
+        if (node.split_type == 2u && node.feature_idx == 1) ++set1_splits;
+      }
+    }
+    EXPECT_GT(num0_splits, 0) << "missing-only numerical split must win at item_ratio=" << item_ratio;
+    EXPECT_GT(set1_splits, 0) << "large-vocab CUB split must win at item_ratio=" << item_ratio;
+
+    std::vector<char> bytes_cpu, bytes_gpu;
+    Falcata::SerializeCatSetForest(*m_cpu, &bytes_cpu);
+    Falcata::SerializeCatSetForest(*m_gpu, &bytes_gpu);
+    EXPECT_EQ(bytes_cpu, bytes_gpu) << "item_ratio=" << item_ratio;
+  }
+}
+
+TEST(CUDACatSetForest, ExactCpuCudaParityBoundaryVocabsAndZeroOneCandidates) {
+  // Cover V boundaries (1, 256, 257, 1024, 1025, 70000) and forced K=0 / K=1 on both small & CUB paths.
+  const int64_t nrow = 128;
+  const std::vector<int32_t> vocabs = {1, 256, 257, 1024, 1025, 70000};
+  for (const int32_t V : vocabs) {
+    for (const int mode : {0, 1, 2}) {  // 0=normal, 1=forced K=0, 2=forced K=1
+      std::vector<int64_t> offs(static_cast<size_t>(nrow + 1), 0);
+      std::vector<int32_t> toks;
+      std::vector<double> y(static_cast<size_t>(nrow), 0.0);
+      for (int64_t i = 0; i < nrow; ++i) {
+        if (mode == 2) {
+          // Only token V-1 meets min_token_count=20 -> forces K=1.
+          if (i % 2 == 0) toks.push_back(V - 1);
+          if (V > 1) toks.push_back(static_cast<int32_t>(i % (V - 1)));
+          y[static_cast<size_t>(i)] = (i % 2 == 0) ? 2.0 : -1.0;
+        } else {
+          if (i % 3 == 0) toks.push_back(0);
+          if (V > 1 && i % 4 == 0) toks.push_back(V - 1);
+          toks.push_back(static_cast<int32_t>((i * 13) % V));
+          y[static_cast<size_t>(i)] = (i % 3 == 0 ? 1.5 : 0.0) - (i % 4 == 0 ? 1.2 : 0.0);
+        }
+        offs[static_cast<size_t>(i + 1)] = static_cast<int64_t>(toks.size());
+      }
+      Falcata::CatSetColumnView col{offs.data(), toks.data(), V};
+      Falcata::CatSetConfig cfg;
+      cfg.objective = 0;
+      cfg.boosting_type = 0;
+      cfg.num_trees = 3;
+      cfg.max_depth = 3;
+      cfg.max_leaves = 8;
+      cfg.min_samples_leaf = 4;
+      cfg.min_token_count = (mode == 1) ? 1000 : ((mode == 2) ? 20 : 2);
+      cfg.item_sampling_ratio = (mode == 0 && V >= 1024) ? 0.8 : 1.0;
+      cfg.seed = static_cast<uint64_t>(300 + V + mode);
+
+      cfg.use_cuda = 0;
+      std::unique_ptr<Falcata::CatSetForestModel> m_cpu;
+      Falcata::FitCatSetForest(nullptr, nrow, 0, &col, 1, y.data(), nullptr, cfg, &m_cpu);
+
+      cfg.use_cuda = 1;
+      std::unique_ptr<Falcata::CatSetForestModel> m_gpu;
+      Falcata::FitCatSetForest(nullptr, nrow, 0, &col, 1, y.data(), nullptr, cfg, &m_gpu);
+
+      std::vector<char> b_cpu, b_gpu;
+      Falcata::SerializeCatSetForest(*m_cpu, &b_cpu);
+      Falcata::SerializeCatSetForest(*m_gpu, &b_gpu);
+      EXPECT_EQ(b_cpu, b_gpu) << "V=" << V << " mode=" << mode;
+    }
+  }
+}
+
 #endif  // USE_CUDA

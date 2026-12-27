@@ -18,7 +18,7 @@ namespace Falcata {
 
 /*! \brief The CUDA tree learner's launch-shape decisions that read the device's multiprocessor count. */
 enum FalcataSMSite : unsigned {
-  kSMSiteSaturationFloor = 1u << 0,    // batched quantized construct's saturation floor (tree learner Init)
+  kSMSiteSaturationFloor = 1u << 0,    // batched construct's saturation floor (tree learner Init)
   kSMSiteFusedRootFill = 1u << 1,      // fused root fill: tiles per block from the resident block count
   kSMSiteLevelTargetBlocks = 1u << 2,  // device-level construct target blocks
   kSMSiteCountTiles = 1u << 3,         // count-histogram tiling (forest_count_hist)

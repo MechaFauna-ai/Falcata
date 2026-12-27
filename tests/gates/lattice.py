@@ -884,6 +884,7 @@ def build_cells():
             ("pin_bins_always", "auto,pin_bins:always"),
             ("construct_staging_pool", "auto,construct_staging_pool:off"),
             ("construct_h2d_overlap", "auto,construct_h2d_overlap:off"),
+            ("unified_memory", "auto,unified_memory:off"),
             ("construct_buffers", construct_off),
         ]:
             cell(f"{profile}/flip-{name}", profile, {"cuda_plan": plan}, equal_to=f"{profile}/quant")
@@ -1341,7 +1342,7 @@ def build_cells():
     # paths; each must keep every md5 below unless it is marked as a model change (CEGB: level-wise on the device, a
     # documented change; re-baseline with --update route/r18-cegb). Not here: multi-GPU (rows 10-11, the vast.ai
     # 2-GPU check), low shared memory (row 16, not reproducible on this GPU), the empty task list (row 23: the learner
-    # never sees one; test_cuda_device_tree.py pins the booster's one-leaf tree), debug hooks and routing keys (rows
+    # never sees one; tests/cpp_tests/test_cuda_device_tree.cpp pins the booster's one-leaf tree), debug hooks and routing keys (rows
     # 25-26, deleted). Bagging by query (r27c) needs a ranking profile; the lattice has none.
     route_ic = {"interaction_constraints": [[0, 1, 2, 3, 4], [5, 6, 7, 8, 9], list(range(10, 20))]}
     # monotone constraints are refused with quantized gradients on CUDA (Fatal): non-quantized, the classic loop

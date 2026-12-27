@@ -37,6 +37,7 @@ bool* FalcataPlan::KeySlot(const std::string& key) {
   if (key == "dense_rowdata") return &dense_rowdata;
   if (key == "rowdata_4bit") return &rowdata_4bit;
   if (key == "gpu_construct") return &gpu_construct;
+  if (key == "unified_memory") return &unified_memory;
   if (key == "construct_staging_pool") return &construct_staging_pool;
   if (key == "construct_h2d_overlap") return &construct_h2d_overlap;
   if (key == "construct_tile_bin") return &construct_tile_bin;
