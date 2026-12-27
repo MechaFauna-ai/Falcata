@@ -1,6 +1,6 @@
 # Falcata on Jetson AGX Thor: unified memory and ARM
 
-> **Dated report, 27 December 2026.** Baseline: master at `7ea7ec1fc`. Result: the nine branches below merged onto it.
+> **Dated report, 27 December 2026.** Baseline: master at `7ea7ec1fc`. Result: the nine branches below merged onto it, as they were on that day.
 > One machine: Jetson AGX Thor developer kit (14 ARM cores, integrated GPU with 20 SMs, 122 GB shared memory, 120 W
 > mode), CUDA 13.2, driver 595.78. Nothing here was measured on a discrete GPU.
 
@@ -59,7 +59,8 @@ thread the NEON loops gain 1.0x to 1.15x.
 
 ## Limits
 
-- `cuda/hist-bank-spread` changes the histogram layout on discrete GPUs too. Benchmark it on one before merging.
+- The CUDA changes are used on integrated GPUs only, and the sampler tiles and NEON loops on ARM64 only. The hardware is
+  detected once, when the GPU is first selected. The gating was added after these measurements, which were not repeated.
 - The router's Tegra constants also apply to other Jetsons, which were not measured.
 - Batches of up to about 3,000 rows can still go to the CPU when the GPU would be faster, at a cost of about 1 ms or less
   per call. The first GPU prediction of a process that has not trained takes about 0.2 s.
