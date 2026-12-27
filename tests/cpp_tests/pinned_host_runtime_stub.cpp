@@ -2,6 +2,8 @@
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
 
+#include <unistd.h>
+
 #include <cassert>
 #include <cstdlib>
 #include <random>
@@ -25,15 +27,20 @@ Falcata::FalcataPlan& Falcata::FalcataPlan::Mutable() {
 
 extern "C" {
 cudaError_t cudaGetDevice(int* device) {
-  *device = 16;  // bypass the per-device attribute cache
+  *device = missing + 2;  // Each capability fixture needs a distinct cached device.
   return cudaSuccess;
 }
 cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int) {
+  if (missing == -2 && attr == cudaDevAttrIntegrated) {
+    return cudaErrorInvalidValue;
+  }
   *value = attr != missing;
   return cudaSuccess;
 }
 cudaError_t cudaHostRegister(void* ptr, size_t size, unsigned int flags) {
-  assert(!registered && size >= requested);
+  const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+  assert(!registered && size == (requested + page - 1) / page * page);
+  assert(reinterpret_cast<uintptr_t>(ptr) % page == 0);
   assert(flags == (cudaHostRegisterMapped | cudaHostRegisterPortable));
   if (!fail_registration) {
     registered = ptr;
@@ -66,7 +73,7 @@ cudaError_t cudaHostUnregister(void* ptr) {
 
 int main() {
   std::mt19937 rng(1197);
-  for (int attr : {-1, int(cudaDevAttrIntegrated), int(cudaDevAttrPageableMemoryAccess),
+  for (int attr : {-2, -1, int(cudaDevAttrIntegrated), int(cudaDevAttrPageableMemoryAccess),
                    int(cudaDevAttrPageableMemoryAccessUsesHostPageTables), int(cudaDevAttrHostRegisterSupported)}) {
     missing = attr;
     for (int i = 0; i < 128; ++i) {
@@ -84,8 +91,8 @@ int main() {
       assert(Falcata::FreePinnedHost(block) == cudaSuccess);
       Falcata::FalcataPlan::Mutable().unified_memory = true;
       assert(releases == fallbacks);
-      assert(unregistered + clears == attempts);
+      assert(unregistered + clears == attempts + 1);
     }
   }
-  assert(clears == 64 && unregistered == 64);
+  assert(clears == 65 && unregistered == 64);
 }
