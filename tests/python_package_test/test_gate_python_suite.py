@@ -3,8 +3,11 @@
 
 import collections
 import importlib.util
+import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -91,3 +94,92 @@ def test_a_group_that_ends_early_fails_the_run(tmp_path):
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
     assert "did not run: test_b.py::test_first" in output, output
+
+
+def test_a_finished_test_without_an_outcome_is_an_error():
+    records = [{"ran": "a"}, {"test": "a", "outcome": "passed"}, {"ran": "b"}]
+    assert runner.missing_outcomes(records) == ["finished without an outcome: b"]
+
+
+def test_a_test_skipped_beside_others_counts_by_its_run_alone(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "test_a.py": "import os\n\nimport pytest\n\n\ndef test_needs_room():\n"
+            "    if os.environ.get('PYTHON_SUITE_BESIDE'):\n        pytest.skip('no room')\n\n\n"
+            "def test_never_runs():\n    pytest.skip('not here')\n\n\n"
+            "@pytest.mark.xfail\ndef test_known():\n    assert False\n",
+            "test_b.py": "def test_passes():\n    pass\n",
+        },
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "2 tests skipped beside others ran again alone: 1 passed, 1 skipped" in output, output
+    assert "4 tests collected; 2 passed, 1 skipped, 1 xfailed" in output, output
+
+
+def test_a_failure_in_the_run_alone_fails_the_run(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "test_a.py": "import os\n\nimport pytest\n\n\ndef test_broken_with_room():\n"
+            "    if os.environ.get('PYTHON_SUITE_BESIDE'):\n        pytest.skip('no room')\n"
+            "    assert False\n",
+        },
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "FAILED test_a.py::test_broken_with_room" in result.stdout, result.stdout
+
+
+# a forked test that records its process id and stays
+_STAYS = (
+    "import os\nimport signal\nimport time\nfrom pathlib import Path\n\n\ndef test_stays():\n"
+    "    Path('pid.part').write_text(str(os.getpid()))\n    Path('pid.part').rename('pid')\n"
+)
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def test_a_test_that_outlives_its_killed_group_is_ended_before_the_run_alone(tmp_path):
+    result = _run(
+        tmp_path,
+        {
+            "test_a.py": _STAYS + "    os.kill(os.getppid(), signal.SIGKILL)\n    time.sleep(120)\n",
+            "test_time_limit.py": "import os\nfrom pathlib import Path\n\nimport pytest\n\n\n"
+            "def test_nobody_beside():\n    with pytest.raises(ProcessLookupError):\n"
+            "        os.kill(int(Path('pid').read_text()), 0)\n",
+        },
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "did not run: test_a.py::test_stays" in output, output
+    assert "FAILED test_time_limit.py" not in output, output
+    assert "1 passed" in output, output
+    assert _gone(int((tmp_path / "pid").read_text()))
+
+
+def test_ending_the_runner_ends_the_forked_tests(tmp_path):
+    (tmp_path / "test_a.py").write_text(_STAYS + "    time.sleep(120)\n")
+    process = subprocess.Popen(
+        [sys.executable, str(_RUNNER), "--processes", "1", ".", "--", "-q", "--forked", "-p", "no:cacheprovider"],
+        cwd=tmp_path,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 120
+        while not (tmp_path / "pid").exists():
+            assert process.poll() is None, "the runner ended early"
+            assert time.monotonic() < deadline, "the test never started"
+            time.sleep(0.1)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=90) == 128 + signal.SIGTERM
+    finally:
+        process.kill()
+    assert _gone(int((tmp_path / "pid").read_text()))

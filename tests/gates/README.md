@@ -87,8 +87,11 @@ The Python suite runs in several pytest processes side by side
 files are split by the seconds in `python_suite_times.json`; a new file without a
 record lands in the lightest group by itself. Files that measure wall time or card
 memory are listed in `ALONE` there and run afterwards, one process with nothing
-beside it. The step fails unless every collected test ran exactly once. A group's
-output is printed when all have ended.
+beside it. A test can skip itself because the others left too little card memory,
+so every test skipped in a group runs again in that last process and its result
+there counts. Each group is a session of its own, and what is left of it is killed
+before anything else starts. The step fails unless every collected test ran
+exactly once. A group's output is printed when all have ended.
 
 The nightly speed gate checks construction, training, prediction where raw rows
 are available, and the combined construction-plus-training time for each bench

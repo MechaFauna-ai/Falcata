@@ -5,10 +5,13 @@
 
 The test files under the paths are split into N groups of about equal time, by the seconds recorded in
 python_suite_times.json; a file without a record goes into the lightest group. The groups run side by side,
-each in one pytest process with T OpenMP threads. The files in ALONE measure wall time, card memory or
-process state, so they run afterwards in a process of their own, with the machine to themselves and the
-environment unchanged. The groups' output is printed one after the other, then a summary. The exit status
-is 1 if a group failed or a collected test did not run exactly once.
+each in one pytest process with T OpenMP threads and a session of their own, whose remaining processes are
+killed before anything else starts. The files in ALONE measure wall time, card memory or process state,
+so they run afterwards in a process of their own, with the machine to themselves and the environment
+unchanged. A test can skip itself because the others left too little card memory, so every test that was
+skipped in a group runs once more in that last process, and its result there counts. The groups' output
+is printed one after the other, then a summary. The exit status is 1 if a group failed, a collected test
+did not run exactly once, or a finished test left no outcome.
 """
 
 import argparse
@@ -24,6 +27,10 @@ from pathlib import Path
 
 TIMES = Path(__file__).with_name("python_suite_times.json")
 DEFAULT_SECONDS = 1.0
+# set in the groups that run beside each other, absent in the process that runs alone
+BESIDE = "PYTHON_SUITE_BESIDE"
+# how long a killed group's processes may take to disappear
+END_SECONDS = 60
 
 # why each of them runs alone
 ALONE = {
@@ -61,14 +68,22 @@ def test_files(paths):
 
 
 class Record:
-    """Writes the collected test ids and each test's outcome, from the pytest process itself."""
+    """Writes the collected test ids and each test's outcome, from the pytest process itself.
 
-    def __init__(self, path):
+    With `only`, the files in ALONE run whole, and of the other files just the listed tests.
+    """
+
+    def __init__(self, path, only=None):
         self.path = path
+        self.only = only
 
     def _write(self, **record):
         with open(self.path, "a") as out:
             out.write(json.dumps(record) + "\n")
+
+    def pytest_collection_modifyitems(self, items):
+        if self.only is not None:
+            items[:] = [i for i in items if i.nodeid in self.only or i.path.name in ALONE]
 
     def pytest_collection_finish(self, session):
         for item in session.items:
@@ -85,12 +100,14 @@ class Record:
             self._write(test=report.nodeid, outcome=outcome)
 
 
-def run_pytest(record, args):
+def run_pytest(record, only, args):
     """One group, as `python -m pytest` would run it."""
     import pytest
 
     sys.path[0] = os.getcwd()
-    return pytest.main(args, plugins=[Record(record)])
+    if only:
+        only = set(json.loads(Path(only).read_text()))
+    return pytest.main(args, plugins=[Record(record, only or None)])
 
 
 def read(path):
@@ -108,6 +125,23 @@ def outcomes(records):
     return worst
 
 
+def missing_outcomes(records):
+    """Tests that a process finished without writing how they ended."""
+    with_outcome = {r["test"] for r in records if "test" in r}
+    return [f"finished without an outcome: {r['ran']}" for r in records if "ran" in r and r["ran"] not in with_outcome]
+
+
+def same_file(test, path):
+    """Whether the test id, which is relative to pytest's root directory, names a test of this file."""
+    name = test.split("::", 1)[0]
+    full = Path(path).resolve().as_posix()
+    return full == name or full.endswith("/" + name)
+
+
+def counted(worst):
+    return ", ".join(f"{n} {o}" for o, n in sorted(collections.Counter(worst.values()).items()))
+
+
 def coverage_errors(collected, ran):
     errors = [f"did not run: {t}" for t in sorted(set(collected) - set(ran))]
     errors += [f"ran {n} times: {t}" for t, n in sorted(ran.items()) if n > 1]
@@ -115,8 +149,21 @@ def coverage_errors(collected, ran):
     return errors
 
 
+def end_session(pgid):
+    """Kill whatever is left of a group's session and wait until it is gone. False if something stays."""
+    deadline = time.monotonic() + END_SECONDS
+    while True:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+
+
 class Group:
-    def __init__(self, name, files, options, env, work):
+    def __init__(self, name, files, options, env, work, only=None):
         self.name = name
         self.files = files
         self.record = work / f"{name}.jsonl"
@@ -124,13 +171,25 @@ class Group:
         self.record.touch()
         self.started = time.monotonic()
         self.seconds = None
+        self.ended = True
+        selection = []
+        if only is not None:
+            (work / f"{name}.only").write_text(json.dumps(sorted(only)))
+            selection = ["--only", str(work / f"{name}.only")]
         with open(self.log, "w") as log:
             self.process = subprocess.Popen(
-                [sys.executable, __file__, "--record", str(self.record), "--", *files, *options],
+                [sys.executable, __file__, "--record", str(self.record), *selection, "--", *files, *options],
                 env=env,
                 stdout=log,
                 stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
+
+    def end(self):
+        """The group's pytest process and every test it forked; a fork can outlive a killed parent."""
+        self.process.kill()
+        self.process.wait()
+        self.ended = end_session(self.process.pid)
 
     def show(self):
         print(
@@ -145,13 +204,16 @@ def wait(groups):
     while any(g.seconds is None for g in groups):
         for g in groups:
             if g.seconds is None and g.process.poll() is not None:
+                g.end()
                 g.seconds = time.monotonic() - g.started
         time.sleep(0.2)
 
 
 def main(argv):
     if argv[:1] == ["--record"]:
-        return run_pytest(argv[1], argv[3:])
+        rest = argv[2:]
+        only = rest[1] if rest[0] == "--only" else None
+        return run_pytest(argv[1], only, rest[rest.index("--") + 1 :])
     split_at = argv.index("--") if "--" in argv else len(argv)
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("paths", nargs="+")
@@ -177,13 +239,15 @@ def main(argv):
     groups = []
 
     def stop(signum, frame):
-        # a step's time limit ends this process: show what the groups had written, then end them
+        # a step's time limit ends this process: end the groups, then show what they had written
         for g in groups:
-            g.process.kill()
+            g.end()
+        for g in groups:
             g.show()
         sys.exit(128 + signum)
 
-    signal.signal(signal.SIGTERM, stop)
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop)
 
     # what one run of everything would collect
     record = work / "collect.jsonl"
@@ -202,29 +266,44 @@ def main(argv):
         print(f"FAILED: collection exit {collect.returncode}, {len(collected)} tests")
         return 1
 
-    shared = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_WAIT_POLICY="PASSIVE")
+    shared = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_WAIT_POLICY="PASSIVE", **{BESIDE: "1"})
     for i, part in enumerate(parts):
         groups.append(Group(f"{i + 1}", part, options, shared, work))
     wait(groups)
-    if alone:
-        groups.append(Group("alone", alone, options, dict(os.environ), work))
-        wait(groups)
+
+    beside = [r for g in groups for r in read(g.record)]
+    again = {test for test, outcome in outcomes(beside).items() if outcome == "skipped"}
+    retried = []
+    if alone or again:
+        environment = {k: v for k, v in os.environ.items() if k != BESIDE}
+        files_again = [f for f in files if f not in alone and any(same_file(test, f) for test in again)]
+        # the listed tests of the other files, and the ALONE files whole
+        groups.append(Group("alone", alone + files_again, options, environment, work, only=again))
+        wait(groups[-1:])
+        retried = read(groups[-1].record)
 
     for g in groups:
         g.show()
-    records = [r for g in groups for r in read(g.record)]
-    ran = collections.Counter(r["ran"] for r in records if "ran" in r)
-    worst = outcomes(records)
+    first = beside + [r for r in retried if r.get("ran", r.get("test")) not in again]
+    second = [r for r in retried if r.get("ran", r.get("test")) in again]
+    ran = collections.Counter(r["ran"] for r in first if "ran" in r)
+    worst = outcomes(first)
+    alone_again = outcomes(second)
+    worst.update(alone_again)
     errors = coverage_errors(collected, ran)
+    rerun = collections.Counter(r["ran"] for r in second if "ran" in r)
+    errors += [f"skipped beside others and not run again exactly once: {t}" for t in sorted(again) if rerun[t] != 1]
+    errors += [e for g in groups for e in missing_outcomes(read(g.record))]
     # exit 5: a group of files whose tests are all skipped at import
     errors += [
         f"group {g.name} ended with exit {g.process.returncode}" for g in groups if g.process.returncode not in (0, 5)
     ]
+    errors += [f"group {g.name} left processes that did not end" for g in groups if not g.ended]
     print("===== all groups =====")
+    if again:
+        print(f"{len(again)} tests skipped beside others ran again alone: " + counted(alone_again))
     print(
-        f"{len(collected)} tests collected; "
-        + ", ".join(f"{n} {o}" for o, n in sorted(collections.Counter(worst.values()).items()))
-        + f"; {time.monotonic() - started:.0f}s ("
+        f"{len(collected)} tests collected; {counted(worst)}; {time.monotonic() - started:.0f}s ("
         + ", ".join(f"group {g.name} {g.seconds:.0f}s" for g in groups)
         + ")"
     )
