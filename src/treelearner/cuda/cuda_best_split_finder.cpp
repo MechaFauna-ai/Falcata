@@ -199,6 +199,18 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+namespace {
+constexpr int ThreadSplitThreshold(int sm_count, bool integrated) {
+  return std::max(1, sm_count * (integrated ? 2 : 1));
+}
+
+// Compare identical SM counts to isolate the device property from the host architecture.
+static_assert(ThreadSplitThreshold(20, false) == 20);
+static_assert(ThreadSplitThreshold(20, true) == 40);
+static_assert(ThreadSplitThreshold(0, true) == 1);
+static_assert(ThreadSplitThreshold(8, true) == 16);
+}  // namespace
+
 int CUDABestSplitFinder::NonquantThreadMinBlocks() {
   if (nonquant_thread_min_blocks_ < 0) {
     int device = 0;
@@ -207,7 +219,7 @@ int CUDABestSplitFinder::NonquantThreadMinBlocks() {
     // what the SMs hold at once, while the block kernel's time grows with the launch. On an integrated GPU (Jetson
     // Thor: 20 SMs) the two meet near two blocks per SM, not one.
     nonquant_thread_min_blocks_ =
-        std::max(1, FalcataDeviceSMCount(device, kSMSiteFindSplitCap) * (GetCUDAHardware(device).integrated ? 2 : 1));
+        ThreadSplitThreshold(FalcataDeviceSMCount(device, kSMSiteFindSplitCap), GetCUDAHardware(device).integrated);
   }
   return nonquant_thread_min_blocks_;
 }
