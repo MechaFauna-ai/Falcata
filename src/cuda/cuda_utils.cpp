@@ -119,11 +119,11 @@ const CUDAHardware& GetCUDAHardware(int device_id) {
 }
 
 bool CUDADeviceSharesHostMemory(int device_id) {
-  return FalcataPlan::Get().unified_memory && GetCUDAHardware(device_id).shares_host_memory;
+  return FalcataPlan::ReadUnifiedMemory() && GetCUDAHardware(device_id).shares_host_memory;
 }
 
 cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags) {
-  return AllocatePinnedHost(host_ptr, size_in_bytes, flags, FalcataPlan::Get().unified_memory);
+  return AllocatePinnedHost(host_ptr, size_in_bytes, flags, FalcataPlan::ReadUnifiedMemory());
 }
 
 cudaError_t AllocatePinnedHost(void** host_ptr, size_t size_in_bytes, unsigned int flags, bool unified_memory) {
