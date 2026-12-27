@@ -55,7 +55,7 @@ training loop was built for it (see `Features
   the histogram construct expected to be faster for its shape (``cuda_plan``
   key ``nonquant_hist_cost``), so its models can differ in the last bits from
   run to run; ask for run-to-run identity only where you need it
-  (``deterministic=true`` with ``quant_mode=none``, or
+  (``deterministic=true`` with ``quant_mode=none`` or ``use_quantized_grad=false``, or
   ``cuda_plan=auto,nonquant_deterministic:on``), which is slower wherever the
   default takes the float atomics (see
   `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__,

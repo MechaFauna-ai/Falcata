@@ -74,7 +74,8 @@ What makes it fast
   With `quant_mode=none`, the `nonquant_hist_cost` planner rule selects float
   atomics or fixed point from the training shape and histogram precision.
   Float atomics can give different model bits on repeated runs.
-  Set `deterministic=true` with `quant_mode=none` to request repeatable models.
+  Set `deterministic=true` with `quant_mode=none` (or
+  `use_quantized_grad=false`) to request repeatable models.
 - **An execution planner.** Shape-conditional kernel choices are resolved once
   from the data and parameters (`cuda_plan=auto`) instead of from a pile of
   environment variables — every decision bit-identical except where the

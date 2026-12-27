@@ -90,6 +90,85 @@ std::string ParseOutcome(const std::string& parameters, std::vector<std::string>
   return outcome;
 }
 
+#ifdef USE_CUDA
+// deterministic=true maps to quant_mode=fixedpoint only when the user chose no mode: use_quantized_grad is such a
+// choice as much as quant_mode is. Config only: no device is touched.
+TEST(HostQuantization, DeterministicKeepsExplicitUseQuantizedGrad) {
+  const std::string base = "device_type=cuda deterministic=true ";
+  const auto expect_mode = [&base](const std::string& extra, const std::string& mode, int contradictions) {
+    SCOPED_TRACE(extra);
+    std::vector<std::string> warnings;
+    const std::string outcome = ParseOutcome(base + extra, &warnings);
+    EXPECT_NE(std::string::npos, outcome.find("[quant_mode: " + mode + "]")) << outcome.substr(0, 200);
+    EXPECT_NE(std::string::npos,
+              outcome.find(std::string("[use_quantized_grad: ") + (mode == "none" ? "0]" : "1]")));
+    int found = 0;
+    for (const std::string& line : warnings) {
+      if (line.find("contradicts quant_mode") != std::string::npos) ++found;
+    }
+    EXPECT_EQ(contradictions, found);
+  };
+  expect_mode("", "fixedpoint", 0);
+  expect_mode("use_quantized_grad=false", "none", 0);
+  expect_mode("use_quantized_grad=false quant_mode=auto", "none", 0);
+  expect_mode("use_quantized_grad=true", "stochastic", 0);
+  expect_mode("use_quantized_grad=false quant_mode=fixedpoint", "fixedpoint", 1);
+  expect_mode("use_quantized_grad=true quant_mode=none", "none", 1);
+  expect_mode("use_quantized_grad=false quant_mode=none", "none", 0);
+}
+#endif  // USE_CUDA
+
+// LightGBM model files hold use_quantized_grad but no quant_mode. Their written-out default must not reach
+// Booster.params, where passing it to a new training would count as the user's choice of a mode.
+TEST(HostQuantization, LoadedDefaultUseQuantizedGradIsNotAParameter) {
+  const std::vector<double> values = {0, 1, 2, 3, 4, 5, 6, 7};
+  const std::string params = "device_type=cpu min_data_in_leaf=1 min_data_in_bin=1 num_leaves=4 verbosity=-1";
+  DatasetHandle dataset = nullptr;
+  ASSERT_EQ(0, FLC_DatasetCreateFromMat(values.data(), C_API_DTYPE_FLOAT64, 8, 1, 1, params.c_str(), nullptr,
+                                        &dataset));
+  const std::vector<float> labels = {0, 1, 2, 3, 4, 5, 6, 7};
+  ASSERT_EQ(0, FLC_DatasetSetField(dataset, "label", labels.data(), 8, C_API_DTYPE_FLOAT32));
+  BoosterHandle booster = nullptr;
+  ASSERT_EQ(0, FLC_BoosterCreate(dataset, params.c_str(), &booster));
+  int finished = 0;
+  ASSERT_EQ(0, FLC_BoosterUpdateOneIter(booster, &finished));
+  std::string model(1 << 16, '\0');
+  int64_t len = 0;
+  ASSERT_EQ(0, FLC_BoosterSaveModelToString(booster, 0, -1, 0, model.size(), &len, &model[0]));
+  model.resize(len - 1);
+
+  const auto loaded_params = [](const std::string& text) {
+    BoosterHandle loaded = nullptr;
+    int iterations = 0;
+    EXPECT_EQ(0, FLC_BoosterLoadModelFromString(text.c_str(), &iterations, &loaded));
+    std::string json(1 << 16, '\0');
+    int64_t json_len = 0;
+    EXPECT_EQ(0, FLC_BoosterGetLoadedParam(loaded, json.size(), &json_len, &json[0]));
+    EXPECT_EQ(0, FLC_BoosterFree(loaded));
+    json.resize(json_len - 1);
+    return json;
+  };
+
+  // a Falcata model names its mode, which decides; both stay
+  const std::string falcata_params = loaded_params(model);
+  EXPECT_NE(std::string::npos, falcata_params.find("\"quant_mode\": \"none\""));
+  EXPECT_NE(std::string::npos, falcata_params.find("\"use_quantized_grad\""));
+
+  const std::string mode_line = "[quant_mode: none]\n";
+  const size_t at = model.find(mode_line);
+  ASSERT_NE(std::string::npos, at);
+  model.erase(at, mode_line.size());
+  EXPECT_EQ(std::string::npos, loaded_params(model).find("use_quantized_grad"));
+
+  // a model trained quantized keeps saying so
+  const std::string off = "[use_quantized_grad: 0]";
+  model.replace(model.find(off), off.size(), "[use_quantized_grad: 1]");
+  EXPECT_NE(std::string::npos, loaded_params(model).find("\"use_quantized_grad\": true"));
+
+  EXPECT_EQ(0, FLC_BoosterFree(booster));
+  EXPECT_EQ(0, FLC_DatasetFree(dataset));
+}
+
 // device_type=gpu selected the OpenCL backend, which was removed: it now warns once per parse and then behaves
 // exactly as device_type=cuda (the same Config on a CUDA build, the same error wherever cuda itself is refused),
 // under either spelling of the parameter.

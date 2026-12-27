@@ -1996,12 +1996,12 @@ def run_cells(cells):
 
 
 def _nonquant(params):
-    """Whether a cell trains non-quantized: quant_mode=none, or auto without use_quantized_grad (every profile's
-    base params set use_quantized_grad=True) and without deterministic=true (which maps auto to fixedpoint)."""
+    """Whether a cell trains non-quantized: quant_mode=none, or auto with use_quantized_grad=False (every profile's
+    base params set use_quantized_grad=True, so False is a cell's own choice, which deterministic=true keeps)."""
     mode = str(params.get("quant_mode", "auto")).strip().lower()
     if mode == "none":
         return True
-    return mode == "auto" and not params.get("use_quantized_grad", True) and not params.get("deterministic", False)
+    return mode == "auto" and not params.get("use_quantized_grad", True)
 
 
 def _pin_nonquant_deterministic(cells):

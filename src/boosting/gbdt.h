@@ -380,6 +380,12 @@ class GBDT : public GBDTBase {
       if (value_str.empty()) {
         continue;
       }
+      // A model without quant_mode (LightGBM's) writes use_quantized_grad's default. Booster.params is passed on to
+      // new trainings, where naming the key is a choice of mode (Config::CheckParamConflict): leave the default out.
+      if (param == "use_quantized_grad" && value_str == "0" &&
+          loaded_parameter_.find("[quant_mode: ") == std::string::npos) {
+        continue;
+      }
       auto iter = param_types.find(param);
       if (iter == param_types.end()) {
         Log::Warning("Ignoring unrecognized parameter '%s' found in model string.", param.c_str());

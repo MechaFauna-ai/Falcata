@@ -13,6 +13,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   each as large as the widest member using it needs (a wide member with few
   leaves beside a narrow one with many can need more than either alone). Models
   are unchanged.
+- Fixed: with `device_type=cuda` and `deterministic=true`, an explicit
+  `use_quantized_grad=false` was ignored and the model was trained with
+  `quant_mode=fixedpoint`. It now trains without quantization, on the deterministic
+  histograms. Models of runs that set both change; leave `use_quantized_grad` unset
+  to keep the fixed-point model. Such a run with `tree_growth=oblivious` now stops
+  with an error, as with `quant_mode=none`. A warning is logged when
+  `use_quantized_grad` contradicts `quant_mode`, which still wins.
 
 ## [1.5.0] - 2026-12-24
 
