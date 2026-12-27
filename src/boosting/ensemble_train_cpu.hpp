@@ -12,6 +12,7 @@
 #include <Falcata/metric.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -512,7 +513,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
     Log::Fatal("%s: time_limit_sec must be finite and >= 0, got %g", api_name, time_limit_sec);
   }
-  const auto t_deadline_start = std::chrono::steady_clock::now();
+  const auto t_deadline_start = DeadlineNow();
   const bool has_deadline = (time_limit_sec > 0.0);
   const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
   const auto train_deadline =
@@ -2097,7 +2098,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     const auto t_train_start = t_init_end;
 
     for (int iter = 1; iter <= max_overall_iters; ++iter) {
-      if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
+      if (has_deadline && DeadlineNow() >= train_deadline) {
         bool any_left = false;
         for (int m = 0; m < num_members; ++m) {
           if (!members[static_cast<size_t>(m)].stopped && iter <= members[static_cast<size_t>(m)].max_iters) {
@@ -2141,7 +2142,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
           }
           continue;
         }
-        if (has_deadline && std::chrono::steady_clock::now() >= train_deadline) {
+        if (has_deadline && DeadlineNow() >= train_deadline) {
           time_limit_hit = true;
           mid_iter_timeout = true;
           timeout_break_m = m;

@@ -4,6 +4,7 @@
  */
 #include "neural_tabular.hpp"
 
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -770,7 +771,7 @@ void FitFoldCPU(const float* x_rg_tr,
                 bool* out_time_limit_reached = nullptr) {
   const bool has_deadline = (cfg.time_limit_sec > 0.0);
   const auto fold_deadline =
-      std::chrono::steady_clock::now() +
+      DeadlineNow() +
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(std::min(std::max(0.0, cfg.time_limit_sec), 1e9)));
   const int32_t n_num = fold->n_num;
@@ -844,7 +845,7 @@ void FitFoldCPU(const float* x_rg_tr,
   bool tl_hit_mid_epoch = false;
 
   for (int32_t ep = 0; ep < cfg.max_epochs; ++ep) {
-    if (has_deadline && std::chrono::steady_clock::now() >= fold_deadline) {
+    if (has_deadline && DeadlineNow() >= fold_deadline) {
       if (out_time_limit_reached != nullptr) *out_time_limit_reached = true;
       break;
     }
@@ -864,7 +865,7 @@ void FitFoldCPU(const float* x_rg_tr,
 
     int64_t batch_idx = 0;
     for (int64_t b0_idx = 0; b0_idx < n_tr; b0_idx += batch_size, ++batch_idx) {
-      if (has_deadline && (batch_idx & 15) == 0 && std::chrono::steady_clock::now() >= fold_deadline) {
+      if (has_deadline && (batch_idx & 15) == 0 && DeadlineNow() >= fold_deadline) {
         if (out_time_limit_reached != nullptr) *out_time_limit_reached = true;
         tl_hit_mid_epoch = true;
         break;
@@ -1584,7 +1585,7 @@ void FitNeuralTabularCV(const float* X_num,
   if (!std::isfinite(cfg.time_limit_sec) || cfg.time_limit_sec < 0.0) {
     Log::Fatal("FLC_NeuralTabularFitCV: time_limit_sec must be finite and >= 0, got %g", cfg.time_limit_sec);
   }
-  const auto t_cv_start = std::chrono::steady_clock::now();
+  const auto t_cv_start = DeadlineNow();
   const bool has_cv_deadline = (cfg.time_limit_sec > 0.0);
   const double clamped_cv_limit = std::min(cfg.time_limit_sec, 1e9);
   const auto cv_deadline =
@@ -1751,7 +1752,7 @@ void FitNeuralTabularCV(const float* X_num,
     NeuralTabularTrainConfig fold_cfg = cfg;
     bool fold_already_expired = false;
     if (has_cv_deadline) {
-      const auto now = std::chrono::steady_clock::now();
+      const auto now = DeadlineNow();
       const double rem_s = std::chrono::duration<double>(cv_deadline - now).count();
       if (rem_s <= 0.0) {
         fold_already_expired = true;
@@ -1799,7 +1800,7 @@ void FitNeuralTabularCV(const float* X_num,
 #endif
       if (!ran_gpu) {
         if (has_cv_deadline) {
-          const double rem_cpu = std::chrono::duration<double>(cv_deadline - std::chrono::steady_clock::now()).count();
+          const double rem_cpu = std::chrono::duration<double>(cv_deadline - DeadlineNow()).count();
           if (rem_cpu <= 0.0) {
             any_tl_hit = true;
             PredictFoldCPU(fm, x_rg_va.data(), x_na_va.data(), x_cat_va.data(), n_va, fold_cfg.task, nthreads, &va_prob);

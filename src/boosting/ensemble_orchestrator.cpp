@@ -8,6 +8,7 @@
 #include <Falcata/config.h>
 #include <Falcata/tree.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -557,7 +558,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
   const int num_class = std::max(1, cfg.num_class);
   const int num_total_features = train_data->num_total_features();
   const bool has_tl = (rep_time_limit_sec > 0.0);
-  const auto t_rep_start = std::chrono::steady_clock::now();
+  const auto t_rep_start = DeadlineNow();
   const auto rep_deadline =
       t_rep_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(std::min(rep_time_limit_sec, 1e9)));
@@ -660,7 +661,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
         for (int f = 0; f < nfold; ++f) {
           double rem_f = 0.0;
           if (has_tl) {
-            const double rem_left = std::chrono::duration<double>(rep_deadline - std::chrono::steady_clock::now()).count();
+            const double rem_left = std::chrono::duration<double>(rep_deadline - DeadlineNow()).count();
             if (rem_left <= 0.0) {
               out.time_limit_reached = true;
               break;
@@ -720,7 +721,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
     for (int f = 0; f < nfold; ++f) {
       double rem_f = 0.0;
       if (has_tl) {
-        const double rem_left = std::chrono::duration<double>(rep_deadline - std::chrono::steady_clock::now()).count();
+        const double rem_left = std::chrono::duration<double>(rep_deadline - DeadlineNow()).count();
         if (rem_left <= 0.0) {
           out.time_limit_reached = true;
           break;
@@ -816,7 +817,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
     for (int pos = 0; pos < n_grp; ++pos) {
       double rem_fam = 0.0;
       if (has_tl) {
-        rem_fam = std::chrono::duration<double>(rep_deadline - std::chrono::steady_clock::now()).count();
+        rem_fam = std::chrono::duration<double>(rep_deadline - DeadlineNow()).count();
         if (rem_fam <= 0.0) {
           out.time_limit_reached = true;
           break;
@@ -991,7 +992,7 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
   const int num_class = std::max(1, cfg.num_class);
   const int num_total_features = train_data->num_total_features();
   const bool has_tl = (rep_time_limit_sec > 0.0);
-  const auto t_rep_start = std::chrono::steady_clock::now();
+  const auto t_rep_start = DeadlineNow();
   const auto rep_deadline =
       t_rep_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(std::min(rep_time_limit_sec, 1e9)));
@@ -1022,7 +1023,7 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
     for (int f = 0; f < nfold; ++f) {
       double rem_f = 0.0;
       if (has_tl) {
-        const double rem_left = std::chrono::duration<double>(rep_deadline - std::chrono::steady_clock::now()).count();
+        const double rem_left = std::chrono::duration<double>(rep_deadline - DeadlineNow()).count();
         if (rem_left <= 0.0) {
           out.time_limit_reached = true;
           break;
@@ -1375,7 +1376,7 @@ GroupTrainResult TrainEnsembleGroup(
   result.oof_predictions.assign(oof_elems, 0.0);
 
   const bool has_group_deadline = (cfg.time_limit_sec > 0.0);
-  const auto t_grp_start = std::chrono::steady_clock::now();
+  const auto t_grp_start = DeadlineNow();
   const auto grp_deadline =
       t_grp_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::duration<double>(std::min(cfg.time_limit_sec, 1e9)));
@@ -1399,7 +1400,7 @@ GroupTrainResult TrainEnsembleGroup(
 
   for (int rep_idx = 0; rep_idx < cfg.n_repeats; ++rep_idx) {
     if (has_group_deadline) {
-      const double rem = std::chrono::duration<double>(grp_deadline - std::chrono::steady_clock::now()).count();
+      const double rem = std::chrono::duration<double>(grp_deadline - DeadlineNow()).count();
       if (rep_idx > 0 && rem < cfg.min_repeat_remaining_sec) {
         result.time_limit_reached = true;
         break;
@@ -1451,7 +1452,7 @@ GroupTrainResult TrainEnsembleGroup(
 
     double rep_tl = 0.0;
     if (has_group_deadline) {
-      const double rem = std::chrono::duration<double>(grp_deadline - std::chrono::steady_clock::now()).count();
+      const double rem = std::chrono::duration<double>(grp_deadline - DeadlineNow()).count();
       if (rep_idx > 0 && rem <= 0.0) {
         result.time_limit_reached = true;
         break;

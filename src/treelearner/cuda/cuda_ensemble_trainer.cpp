@@ -12,6 +12,7 @@
 #include <Falcata/falcata_plan.h>
 #include <Falcata/metric.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
@@ -2076,7 +2077,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
     Log::Fatal("CUDAEnsembleTrainer::Train requires finite time_limit_sec >= 0, got %g.", time_limit_sec);
   }
-  const auto t_deadline_start = std::chrono::steady_clock::now();
+  const auto t_deadline_start = DeadlineNow();
   const bool has_deadline = has_external_deadline || (time_limit_sec > 0.0);
   const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
   const auto train_deadline =
@@ -2088,7 +2089,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
   // Pure clock predicate: never short-circuits on time_limit_hit so Phase-1's 85% soft cutoff
   // never starves Phase-2 oblivious workers.
   const auto is_global_deadline_hit = [&]() -> bool {
-    return has_deadline && (std::chrono::steady_clock::now() >= train_deadline);
+    return has_deadline && (DeadlineNow() >= train_deadline);
   };
   const auto check_and_mark_deadline = [&]() -> bool {
     if (is_global_deadline_hit()) {
@@ -3902,7 +3903,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
               : train_deadline;
       auto is_phase1_deadline_hit = [&]() -> bool {
         if (!has_deadline) return false;
-        if (std::chrono::steady_clock::now() >= phase1_deadline) {
+        if (DeadlineNow() >= phase1_deadline) {
           time_limit_hit.store(true, std::memory_order_relaxed);
           return true;
         }
@@ -3912,7 +3913,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       const auto start_next_iter_on_slot = [&](const int w) {
         int k = slot_member[static_cast<size_t>(w)];
         cudaStream_t exec_stream = slots_[w]->multiclass_exec_stream();
-        if (has_deadline && std::chrono::steady_clock::now() >= phase1_deadline) {
+        if (has_deadline && DeadlineNow() >= phase1_deadline) {
           bool any_remaining = (k >= 0 && !members_[k]->finished && members_[k]->trained_iters < members_[k]->max_iters);
           if (!any_remaining) {
             for (int j = 0; j < K; ++j) {
@@ -5305,7 +5306,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   }
 
   ScopedCUDADeviceRestore caller_dev_guard;
-  const auto t_wall_start = std::chrono::steady_clock::now();
+  const auto t_wall_start = DeadlineNow();
   const bool has_deadline = (time_limit_sec > 0.0);
   const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
   const auto shared_deadline =

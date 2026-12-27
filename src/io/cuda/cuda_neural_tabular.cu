@@ -7,6 +7,7 @@
 #include "cuda_neural_tabular.hpp"
 
 #include <Falcata/cuda/cuda_utils.hu>
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
@@ -799,7 +800,7 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
                               bool* out_time_limit_reached) {
   const bool has_deadline = (cfg.time_limit_sec > 0.0);
   const auto fold_deadline =
-      std::chrono::steady_clock::now() +
+      DeadlineNow() +
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(std::min(std::max(0.0, cfg.time_limit_sec), 1e9)));
   if (!HasUsableCUDADevice()) return false;
@@ -993,7 +994,7 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
   bool tl_hit_mid_epoch = false;
 
   for (int32_t ep = 0; ep < cfg.max_epochs; ++ep) {
-    if (has_deadline && std::chrono::steady_clock::now() >= fold_deadline) {
+    if (has_deadline && DeadlineNow() >= fold_deadline) {
       if (out_time_limit_reached != nullptr) *out_time_limit_reached = true;
       break;
     }
@@ -1013,7 +1014,7 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
 
     int64_t batch_idx = 0;
     for (int64_t b0_idx = 0; b0_idx < n_tr; b0_idx += batch_size, ++batch_idx) {
-      if (has_deadline && (batch_idx & 15) == 0 && std::chrono::steady_clock::now() >= fold_deadline) {
+      if (has_deadline && (batch_idx & 15) == 0 && DeadlineNow() >= fold_deadline) {
         if (out_time_limit_reached != nullptr) *out_time_limit_reached = true;
         tl_hit_mid_epoch = true;
         break;
