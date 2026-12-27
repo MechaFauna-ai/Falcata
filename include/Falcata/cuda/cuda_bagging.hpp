@@ -107,7 +107,13 @@ data_size_t CUDAMVSSample(data_size_t num_data,
                           CUDAVector<double>* mvs_hist_sum,
                           data_size_t* out_indices,
                           data_size_t* pinned_bag_cnt = nullptr,
-                          data_size_t* mapped_bag_cnt_device = nullptr);
+                          data_size_t* mapped_bag_cnt_device = nullptr,
+                          data_size_t global_num_data = -1,
+                          data_size_t row_offset = 0
+#ifdef USE_NCCL
+                          , ncclComm_t nccl_comm = nullptr
+#endif
+);
 
 /*!
  * \brief Draw a Gradient-based One-Side Sampling (GOSS) sample on the device and
@@ -136,7 +142,13 @@ data_size_t CUDAGOSSSample(data_size_t num_data,
                            CUDAVector<data_size_t>* block_buffer,
                            data_size_t* out_indices,
                            data_size_t* pinned_bag_cnt = nullptr,
-                           data_size_t* mapped_bag_cnt_device = nullptr);
+                           data_size_t* mapped_bag_cnt_device = nullptr,
+                           data_size_t global_num_data = -1,
+                           data_size_t row_offset = 0
+#ifdef USE_NCCL
+                           , ncclComm_t nccl_comm = nullptr
+#endif
+);
 
 /*!
  * \brief Inject calibrated zero-mean Gaussian Langevin noise directly into

@@ -3206,6 +3206,10 @@ __global__ void AddPredictionToScoreMappedKernel(
 void CUDADataPartition::LaunchAddPredictionToScoreKernel(const double* leaf_value, double* cuda_scores) {
   global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
   const data_size_t num_data_in_root = root_num_data();
+  if (num_data_in_root <= 0) {
+    global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+    return;
+  }
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   if (!post_prune_leaf_map_active_) {
     // cuda_plan key pdl_level_chain: a programmatic dependent of the kernel before it (the leaf value shrinkage)
@@ -3242,6 +3246,10 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
   const double* leaf_values_vec, const int leaf_value_dim, double* cuda_scores) {
   global_timer.Start("CUDADataPartition::AddPredictionToScoreKernel");
   const data_size_t num_data_in_root = root_num_data();
+  if (num_data_in_root <= 0) {
+    global_timer.Stop("CUDADataPartition::AddPredictionToScoreKernel");
+    return;
+  }
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   if (use_bagging_) {
     AddPredictionToScoreVectorKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(

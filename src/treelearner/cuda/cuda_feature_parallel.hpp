@@ -36,7 +36,8 @@ class FeatureParallelMergeState {
       : num_ranks_(num_ranks),
         rank_bufs_(num_ranks, nullptr),
         rank_cat_inner_(num_ranks, nullptr),
-        rank_cat_real_(num_ranks, nullptr) {}
+        rank_cat_real_(num_ranks, nullptr),
+        oblivious_cands_(static_cast<size_t>(num_ranks)) {}
 
   int num_ranks() const { return num_ranks_; }
 
@@ -157,11 +158,45 @@ class FeatureParallelMergeState {
     Arrive(/*phase=*/5, leaf_index, 0);
   }
 
+  struct ObliviousCandidate {
+    double gain = kMinScore;
+    int inner_feature = -1;
+    int real_feature = -1;
+    uint32_t threshold = 0;
+    bool is_cat = false;
+    bool use_cat_l2 = false;
+    bool default_left = true;
+    std::vector<uint32_t> cat_bins;
+  };
+
+  void MergeObliviousSplit(const int rank, const int depth, ObliviousCandidate* cand) {
+    CHECK_GE(rank, 0);
+    CHECK_LT(rank, num_ranks_);
+    if (oblivious_cands_.size() != static_cast<size_t>(num_ranks_)) {
+      // Safe before barrier: initialized in constructor below.
+    }
+    oblivious_cands_[static_cast<size_t>(rank)] = *cand;
+    Arrive(/*phase=*/6, depth, 0);
+    const ObliviousCandidate* best = &oblivious_cands_[0];
+    for (int r = 1; r < num_ranks_; ++r) {
+      const ObliviousCandidate& c = oblivious_cands_[static_cast<size_t>(r)];
+      if (c.inner_feature < 0) continue;
+      if (best->inner_feature < 0 ||
+          c.gain > best->gain ||
+          (c.gain == best->gain && c.real_feature < best->real_feature)) {
+        best = &c;
+      }
+    }
+    *cand = *best;
+    Arrive(/*phase=*/7, depth, 0);
+  }
+
  private:
   const int num_ranks_;
   std::vector<const std::vector<CUDASplitInfo>*> rank_bufs_;
   std::vector<const std::vector<std::vector<uint32_t>>*> rank_cat_inner_;
   std::vector<const std::vector<std::vector<int>>*> rank_cat_real_;
+  std::vector<ObliviousCandidate> oblivious_cands_;
   CUDASplitInfo forced_split_info_;
   bool forced_split_valid_ = false;
   std::mutex mutex_;

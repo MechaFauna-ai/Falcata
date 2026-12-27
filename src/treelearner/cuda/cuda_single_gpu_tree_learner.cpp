@@ -1088,8 +1088,12 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   if (nccl_communicator_ != nullptr) {
     leaf_to_hist_index_map_.resize(config_->num_leaves, -1);
     leaf_to_hist_index_map_[0] = 0;
-    global_num_data_in_leaf_[0] =
-        (cuda_data_partition_->use_bagging() && nccl_global_bag_cnt_ >= 0) ? nccl_global_bag_cnt_ : global_num_data_;
+    if (cuda_honest_struct_active_ && cuda_honest_helper_ != nullptr) {
+      global_num_data_in_leaf_[0] = cuda_honest_helper_->global_num_structure();
+    } else {
+      global_num_data_in_leaf_[0] =
+          (cuda_data_partition_->use_bagging() && nccl_global_bag_cnt_ >= 0) ? nccl_global_bag_cnt_ : global_num_data_;
+    }
   }
 
   // Legacy compact_prefill (without compact_prefill_dt): launch prefill here at BeforeTrain end.
@@ -7933,11 +7937,9 @@ void CUDASingleGPUTreeLearner::TrainSelective(CUDATree* tree) {
 
 bool CUDASingleGPUTreeLearner::PrepareHonestSplitCUDA(cudaStream_t stream) {
   cuda_honest_est_active_ = false;
+  cuda_honest_struct_active_ = false;
   if (!config_->honest) {
     return false;
-  }
-  if (nccl_communicator_ != nullptr) {
-    Log::Fatal("honest=true is not yet supported with multi-GPU NCCL training.");
   }
   if (cuda_honest_helper_ == nullptr) {
     cuda_honest_helper_.reset(new CUDAHonestTreeHelper());
@@ -7946,9 +7948,16 @@ bool CUDASingleGPUTreeLearner::PrepareHonestSplitCUDA(cudaStream_t stream) {
       (cuda_honest_orig_used_indices_ != nullptr) ? cuda_honest_orig_num_used_ : num_data_;
   const uint64_t sep_id = config_->honest_fixed_separation ? 0ULL : cuda_honest_tree_counter_;
   ++cuda_honest_tree_counter_;
+  const data_size_t row_offset = (nccl_communicator_ != nullptr) ? global_data_start_index_ : 0;
   if (cuda_honest_helper_->SplitActiveIndices(
           cuda_honest_orig_used_indices_, active_cnt, config_->honest_seed, sep_id,
-          config_->honest_ratio_leaf_examples, config_->honest_fixed_separation, stream)) {
+          config_->honest_ratio_leaf_examples, config_->honest_fixed_separation, stream,
+#ifdef USE_NCCL
+          row_offset, nccl_communicator_)) {
+#else
+          row_offset)) {
+#endif
+    cuda_honest_struct_active_ = true;
     cuda_data_partition_->SetUsedDataIndices(
         cuda_honest_helper_->structure_indices(), cuda_honest_helper_->num_structure());
     return true;
@@ -7967,7 +7976,11 @@ void CUDASingleGPUTreeLearner::ApplyHonestReestimateCUDA(CUDATree* tree, cudaStr
   }
   cuda_honest_helper_->ReestimateLeaves(
       tree, train_data_, col_data, config_, gradients_, hessians_,
+#ifdef USE_NCCL
+      /*is_constant_hessian=*/(hessians_ == nullptr), stream, nccl_communicator_);
+#else
       /*is_constant_hessian=*/(hessians_ == nullptr), stream);
+#endif
   cuda_honest_est_active_ = true;
 }
 
@@ -8115,7 +8128,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         train_data_, col_data, config_, &col_sampler_,
         gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
         used_idx, num_used, cuda_oblivious_tree_counter_++,
-        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream, quant_ptr);
+        tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream, quant_ptr,
+        /*allow_whole_device=*/(nccl_communicator_ == nullptr && fp_merge_state_ == nullptr),
+#ifdef USE_NCCL
+        fp_merge_state_, fp_rank_, fp_num_ranks_, nccl_communicator_);
+#else
+        fp_merge_state_, fp_rank_, fp_num_ranks_);
+#endif
     if (honest_for_this_tree) {
       cuda_data_partition_->PartitionFromLeafMap(
           tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
@@ -11206,7 +11225,8 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
   CUDATree* cuda_tree = reinterpret_cast<CUDATree*>(tree);
   if (obj != nullptr && obj->IsRenewTreeOutput()) {
     CHECK_LE(cuda_tree->num_leaves(), data_partition_->num_leaves());
-    if (cuda_honest_est_active_ && cuda_honest_helper_ != nullptr && cuda_honest_helper_->num_estimation() > 0) {
+    if (cuda_honest_est_active_ && cuda_honest_helper_ != nullptr &&
+        cuda_honest_helper_->global_num_estimation() > 0) {
       const int n_leaves = cuda_tree->num_leaves();
       std::vector<data_size_t> est_sorted;
       std::vector<data_size_t> bucket_starts;
@@ -11214,7 +11234,12 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
       std::vector<int> leaf_to_bucket;
       std::vector<std::vector<int>> disjoint_batches;
       cuda_honest_helper_->BuildEstimationRenewalWindows(
-          cuda_tree, nullptr, &est_sorted, &bucket_starts, &bucket_counts, &leaf_to_bucket, &disjoint_batches);
+          cuda_tree, nullptr, &est_sorted, &bucket_starts, &bucket_counts, &leaf_to_bucket,
+#ifdef USE_NCCL
+          &disjoint_batches, nccl_communicator_);
+#else
+          &disjoint_batches);
+#endif
       const int n_buckets = static_cast<int>(bucket_starts.size());
       if (boosting_on_cuda_) {
         if (n_buckets > 0) {
@@ -11405,6 +11430,7 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
   if (d_labels != nullptr && weights_ready && row_mult_ready &&
       total_num_data == num_data_ && Network::num_machines() <= 1 &&
+      nccl_communicator_ == nullptr &&
       cuda_tree->cuda_leaf_value_ref() != nullptr) {
     const cudaStream_t stream = multiclass_exec_stream();
     LaunchRenewTreeOutputBreimanBinaryCUDA(
@@ -11484,6 +11510,23 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
     sum_wy[static_cast<size_t>(l)] = l_wy;
     sum_w[static_cast<size_t>(l)] = l_w;
   }
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    std::vector<double> packed(static_cast<size_t>(2 * n_leaves), 0.0);
+    for (int l = 0; l < n_leaves; ++l) {
+      packed[static_cast<size_t>(l)] = sum_wy[static_cast<size_t>(l)];
+      packed[static_cast<size_t>(n_leaves + l)] = sum_w[static_cast<size_t>(l)];
+    }
+    CUDAVector<double> d_packed(packed.size());
+    CopyFromHostToCUDADevice<double>(d_packed.RawData(), packed.data(), packed.size(), __FILE__, __LINE__);
+    NCCLAllReduce<double>(d_packed.RawDataReadOnly(), d_packed.RawData(), packed.size(), ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+    CopyFromCUDADeviceToHost<double>(packed.data(), d_packed.RawDataReadOnly(), packed.size(), __FILE__, __LINE__);
+    for (int l = 0; l < n_leaves; ++l) {
+      sum_wy[static_cast<size_t>(l)] = packed[static_cast<size_t>(l)];
+      sum_w[static_cast<size_t>(l)] = packed[static_cast<size_t>(n_leaves + l)];
+    }
+  }
+#endif  // USE_NCCL
   if (Network::num_machines() > 1) {
     sum_wy = Network::GlobalSum(&sum_wy);
     sum_w = Network::GlobalSum(&sum_w);

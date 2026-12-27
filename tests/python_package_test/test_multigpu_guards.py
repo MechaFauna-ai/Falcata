@@ -24,31 +24,9 @@ def _train_expect_multigpu_error(params, ds, match):
 @pytest.mark.parametrize(
     ("extra_params", "match"),
     [
-        ({"boosting": "goss"}, "not supported with data_sample_strategy=goss"),
-        ({"boosting": "gbdt", "data_sample_strategy": "goss"}, "not supported with data_sample_strategy=goss"),
-        (
-            {
-                "boosting": "rf",
-                "objective": "binary",
-                "rf_breiman_leaves": True,
-                "bagging_fraction": 0.8,
-                "bagging_freq": 1,
-            },
-            "rf_breiman_leaves=true is not supported with multi-GPU",
-        ),
-        (
-            {"boosting": "gbdt", "data_sample_strategy": "mvs", "bagging_fraction": 0.8, "bagging_freq": 1},
-            "data_sample_strategy=mvs is not supported with multi-GPU",
-        ),
-        (
-            {
-                "boosting": "gbdt",
-                "bagging_by_query": True,
-                "bagging_fraction": 0.8,
-                "bagging_freq": 1,
-            },
-            "bagging_by_query=true is not supported with row-partitioned multi-GPU",
-        ),
+        ({"objective": "distributional"}, "not supported with objective=distributional"),
+        ({"linear_tree": True}, "linear_tree=true is not supported with multi-GPU"),
+        ({"pgbm_leaf_variance": True}, "pgbm_leaf_variance=true currently requires"),
     ],
 )
 def test_multigpu_ineligible_configs_raise_loudly(extra_params, match):
