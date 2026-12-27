@@ -69,6 +69,7 @@ from .ensemble import (
     optimize_binary_threshold,
 )
 from .feature_pool import FeaturePool
+from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 from .fpga import export_fpga
 from .ibug import IBUGRegressor
 from .imbalance import (
@@ -127,10 +128,11 @@ _LAZY_ATTRS = {
     "DaskLGBMClassifier": ("dask", "DaskFalcataClassifier"),
     "DaskLGBMRanker": ("dask", "DaskFalcataRanker"),
 }
-_LAZY_SUBMODULES = frozenset({"sklearn", "dask"})
+_LAZY_SUBMODULES = frozenset({"sklearn", "dask", "impute", "multilabel", "irf", "grn", "select"})
 
 if _TYPE_CHECKING:
     # let type checkers see the real classes
+    from . import irf
     from .dask import DaskFalcataClassifier, DaskFalcataRanker, DaskFalcataRegressor
     from .sklearn import FalcataClassifier, FalcataModel, FalcataRanker, FalcataRegressor
 
@@ -212,6 +214,13 @@ __all__ = [
     "conformal_classification_metrics",
     "conformal_group_coverage",
     "FeaturePool",
+    "FitManyBinnedMatrix",
+    "FitManyResult",
+    "fit_many",
+    "impute",
+    "multilabel",
+    "grn",
+    "select",
     "EBMRegressor",
     "EBMClassifier",
     "IBUGRegressor",
@@ -305,4 +314,5 @@ __all__ = [
     "plot_metric",
     "plot_tree",
     "create_tree_digraph",
+    "irf",
 ]

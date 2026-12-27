@@ -168,10 +168,14 @@ def test_diverse_ensemble_neural_and_rff_v2_integration(device_type):
     ens_pkl = pickle.loads(pickle.dumps(ens_reg))
     np.testing.assert_allclose(ens_pkl.predict(df_te), pred_reg, rtol=1e-5, atol=1e-5)
 
-    # If neural or rff survived selection, to_booster() raises informative FalcataError
+    # If neural or rff survived selection, to_booster() exports a native FLCC v2 CompositeBoosting Booster.
     if ens_reg.neural_weight_ > 0.0 or ens_reg.rff_weight_ > 0.0:
-        with pytest.raises(FalcataError, match="cannot be collapsed"):
-            ens_reg.to_booster()
+        bst_reg = ens_reg.to_booster()
+        assert bst_reg.is_composite is True
+        assert bst_reg.composite_kind == "hybrid_additive"
+        np.testing.assert_allclose(bst_reg.predict(df_te), pred_reg, rtol=1e-6, atol=1e-6)
+        rt_bin = flc.Booster(model_bin=bst_reg.model_to_binary())
+        np.testing.assert_allclose(rt_bin.predict(df_te), pred_reg, rtol=1e-6, atol=1e-6)
 
     # 2) Multiclass with BOTH neural_tabular=True AND rff_kernel=True
     ens_mc = DiverseEnsemble(

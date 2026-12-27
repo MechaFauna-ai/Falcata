@@ -309,27 +309,41 @@ void CopyGroupToHostOut(const OUT_T* host_group,
   }
 }
 
-template <typename OUT_T>
-void RestoreUnscaledFreqCols(const OUT_T* host_group,
-                             int64_t nrow,
-                             int32_t group_width,
-                             int32_t group_specs,
-                             int32_t feats_per_spec,
-                             int32_t out_width,
-                             int32_t col_dst_off,
-                             int nthreads,
-                             void* dst_void) {
-  OUT_T* dst = reinterpret_cast<OUT_T*>(dst_void);
-  const int cp_threads = (nrow >= 2048) ? nthreads : 1;
-  (void)cp_threads;
-  #pragma omp parallel for num_threads(cp_threads) schedule(static)
-  for (int64_t r = 0; r < nrow; ++r) {
-    const OUT_T* src_r = host_group + static_cast<size_t>(r) * static_cast<size_t>(group_width);
-    OUT_T* dst_r = dst + static_cast<size_t>(r) * static_cast<size_t>(out_width) + static_cast<size_t>(col_dst_off);
-    for (int32_t gs = 0; gs < group_specs; ++gs) {
-      const size_t f0 = static_cast<size_t>(gs) * static_cast<size_t>(feats_per_spec);
-      dst_r[f0] = src_r[f0];
+__global__ void AccumulatePermAvgKernel(const double* __restrict__ src,
+                                        size_t n_elems,
+                                        int32_t g_width,
+                                        int32_t feats_per_spec,
+                                        int is_first_perm,
+                                        double* __restrict__ acc) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                     static_cast<size_t>(threadIdx.x);
+  const size_t step = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t i = idx; i < n_elems; i += step) {
+    if (is_first_perm != 0) {
+      acc[i] = src[i];
+    } else {
+      const int32_t col = static_cast<int32_t>(i % static_cast<size_t>(g_width));
+      if (col % feats_per_spec != 0) {
+        acc[i] += src[i];
+      }
     }
+  }
+}
+
+template <typename OUT_T>
+__global__ void FinalizePermAvgKernel(const double* __restrict__ acc,
+                                      size_t n_elems,
+                                      int32_t g_width,
+                                      int32_t feats_per_spec,
+                                      double inv_perms,
+                                      OUT_T* __restrict__ dst) {
+  const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                     static_cast<size_t>(threadIdx.x);
+  const size_t step = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t i = idx; i < n_elems; i += step) {
+    const int32_t col = static_cast<int32_t>(i % static_cast<size_t>(g_width));
+    const double val = (col % feats_per_spec == 0) ? acc[i] : (acc[i] * inv_perms);
+    dst[i] = static_cast<OUT_T>(val);
   }
 }
 
@@ -559,12 +573,15 @@ void FitCatCTROrderedPermsCUDA(
   // Phase 2: Compute strictly causal Ordered Target Statistics for every permutation p via
   // GPU radix sort on (uid << 32 | perm_rank) + CUB segmented exclusive prefix scan.
   const size_t elem_bytes = (out_dtype == C_API_DTYPE_FLOAT32) ? sizeof(float) : sizeof(double);
-  constexpr size_t kMaxGroupBytes = size_t(256) << 20;
-  const size_t spec_bytes = static_cast<size_t>(nrow) * static_cast<size_t>(feats_per_spec) * elem_bytes;
+  const bool gpu_avg_f64 = (average_into_first && n_perms > 1);
+  // Keep total GPU group scratch (d_group_out + optional d_group_avg) within 256 MiB.
+  const size_t work_elem_bytes = gpu_avg_f64 ? sizeof(double) : elem_bytes;
+  const size_t max_group_bytes = gpu_avg_f64 ? (size_t(128) << 20) : (size_t(256) << 20);
+  const size_t spec_bytes = static_cast<size_t>(nrow) * static_cast<size_t>(feats_per_spec) * work_elem_bytes;
   const int32_t max_specs_per_group =
       std::max<int32_t>(1, static_cast<int32_t>(std::min<size_t>(
                                static_cast<size_t>(num_specs),
-                               std::max<size_t>(1u, kMaxGroupBytes / std::max<size_t>(spec_bytes, 1u)))));
+                               std::max<size_t>(1u, max_group_bytes / std::max<size_t>(spec_bytes, 1u)))));
   const size_t max_group_elems = static_cast<size_t>(nrow) *
                                  static_cast<size_t>(max_specs_per_group) *
                                  static_cast<size_t>(feats_per_spec);
@@ -581,13 +598,17 @@ void FitCatCTROrderedPermsCUDA(
     d_causal_gp_by_row.Resize(static_cast<size_t>(nrow) * static_cast<size_t>(nt));
   }
 
-  CUDAVector<uint8_t> d_group_out(max_group_elems * elem_bytes);
+  CUDAVector<uint8_t> d_group_out(max_group_elems * work_elem_bytes);
   std::vector<uint8_t> h_group_out(max_group_elems * elem_bytes);
+  CUDAVector<double> d_group_avg;
+  if (gpu_avg_f64) {
+    d_group_avg.ResizeDiscard(max_group_elems);
+  }
   std::vector<uint32_t> h_inv_perm(static_cast<size_t>(nrow));
   std::vector<int32_t> h_perm_i32(is_multiclass ? static_cast<size_t>(nrow) : 0u);
   const double inv_perms = 1.0 / static_cast<double>(n_perms);
 
-  for (int32_t p = 0; p < n_perms; ++p) {
+  auto prepare_perm = [&](int32_t p) {
     const auto& perm = perms[static_cast<size_t>(p)];
     for (int32_t pos = 0; pos < nrow; ++pos) {
       const int32_t r = static_cast<int32_t>(perm[static_cast<size_t>(pos)]);
@@ -598,7 +619,6 @@ void FitCatCTROrderedPermsCUDA(
     }
     CopyFromHostToCUDADevice<uint32_t>(d_inv_perm.RawData(), h_inv_perm.data(),
                                        static_cast<size_t>(nrow), __FILE__, __LINE__);
-
     if (is_multiclass) {
       CopyFromHostToCUDADevice<int32_t>(d_perm_order.RawData(), h_perm_i32.data(),
                                         static_cast<size_t>(nrow), __FILE__, __LINE__);
@@ -625,130 +645,169 @@ void FitCatCTROrderedPermsCUDA(
             nt, nrow, d_causal_gp_by_row.RawData() + static_cast<size_t>(t) * static_cast<size_t>(nrow));
       }
     }
+  };
 
+  auto compute_group_for_current_perm = [&](int32_t g0, int32_t g_specs, bool write_f64) {
+    const int32_t g_width = g_specs * feats_per_spec;
+    for (int32_t gs = 0; gs < g_specs; ++gs) {
+      const int32_t s = g0 + gs;
+      const int32_t spec_off = gs * feats_per_spec;
+
+      PackCompositeKeyKernel<<<blocks_n, kCTRBlock>>>(
+          d_spec_row_uid[static_cast<size_t>(s)].RawDataReadOnly(),
+          d_inv_perm.RawDataReadOnly(), nrow, d_keys_in.RawData(), d_rows_in.RawData());
+
+      size_t temp_bytes = 0;
+      CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+          nullptr, temp_bytes, d_keys_in.RawDataReadOnly(), d_keys_sorted.RawData(),
+          d_rows_in.RawDataReadOnly(), d_rows_sorted.RawData(), nrow));
+      EnsureTempStorage(&d_cub_temp, temp_bytes);
+      CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+          d_cub_temp.RawData(), temp_bytes, d_keys_in.RawDataReadOnly(), d_keys_sorted.RawData(),
+          d_rows_in.RawDataReadOnly(), d_rows_sorted.RawData(), nrow));
+
+      UnpackSegUIDKernel<<<blocks_n, kCTRBlock>>>(d_keys_sorted.RawDataReadOnly(), nrow, d_sorted_uid.RawData());
+
+      if (!is_multiclass) {
+        GatherScalarWAndWYKernel<<<blocks_n, kCTRBlock>>>(
+            d_rows_sorted.RawDataReadOnly(), d_y.RawDataReadOnly(),
+            (sample_weight != nullptr) ? d_w.RawDataReadOnly() : nullptr,
+            nrow, d_pair_in.RawData());
+        temp_bytes = 0;
+        CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveScanByKey(
+            nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(), d_pair_in.RawDataReadOnly(),
+            d_pair_out.RawData(), Double2Add{}, make_double2(0.0, 0.0), nrow));
+        EnsureTempStorage(&d_cub_temp, temp_bytes);
+        CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveScanByKey(
+            d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(), d_pair_in.RawDataReadOnly(),
+            d_pair_out.RawData(), Double2Add{}, make_double2(0.0, 0.0), nrow));
+
+        if (!write_f64) {
+          WriteScalarOTSKernel<float><<<blocks_n, kCTRBlock>>>(
+              d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
+              d_pair_out.RawDataReadOnly(), d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
+              d_priors.RawDataReadOnly(), n_priors, global_priors[0],
+              nrow, g_width, spec_off, reinterpret_cast<float*>(d_group_out.RawData()));
+        } else {
+          WriteScalarOTSKernel<double><<<blocks_n, kCTRBlock>>>(
+              d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
+              d_pair_out.RawDataReadOnly(), d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
+              d_priors.RawDataReadOnly(), n_priors, global_priors[0],
+              nrow, g_width, spec_off, reinterpret_cast<double*>(d_group_out.RawData()));
+        }
+      } else {
+        GatherWeightsKernel<<<blocks_n, kCTRBlock>>>(
+            d_rows_sorted.RawDataReadOnly(),
+            (sample_weight != nullptr) ? d_w.RawDataReadOnly() : nullptr,
+            nrow, d_dbl_in.RawData());
+        temp_bytes = 0;
+        CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveSumByKey(
+            nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(),
+            d_dbl_in.RawDataReadOnly(), d_prior_cnt.RawData(), nrow));
+        EnsureTempStorage(&d_cub_temp, temp_bytes);
+        CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveSumByKey(
+            d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(),
+            d_dbl_in.RawDataReadOnly(), d_prior_cnt.RawData(), nrow));
+
+        if (!write_f64) {
+          WriteMulticlassFreqKernel<float><<<blocks_n, kCTRBlock>>>(
+              d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
+              d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
+              nrow, g_width, spec_off, reinterpret_cast<float*>(d_group_out.RawData()));
+        } else {
+          WriteMulticlassFreqKernel<double><<<blocks_n, kCTRBlock>>>(
+              d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
+              d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
+              nrow, g_width, spec_off, reinterpret_cast<double*>(d_group_out.RawData()));
+        }
+
+        for (int32_t t = 0; t < nt; ++t) {
+          GatherClassWeightKernel<<<blocks_n, kCTRBlock>>>(
+              d_rows_sorted.RawDataReadOnly(), d_y_cls.RawDataReadOnly(),
+              (sample_weight != nullptr) ? d_w.RawDataReadOnly() : nullptr,
+              t, nrow, d_dbl_in.RawData());
+          CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveSumByKey(
+              d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(),
+              d_dbl_in.RawDataReadOnly(), d_dbl_out.RawData(), nrow));
+          const double* gp_t = d_causal_gp_by_row.RawDataReadOnly() +
+                               static_cast<size_t>(t) * static_cast<size_t>(nrow);
+          if (!write_f64) {
+            WriteMulticlassChannelOTSKernel<float><<<blocks_n, kCTRBlock>>>(
+                d_rows_sorted.RawDataReadOnly(), d_prior_cnt.RawDataReadOnly(),
+                d_dbl_out.RawDataReadOnly(), gp_t, d_priors.RawDataReadOnly(),
+                n_priors, t, nrow, g_width, spec_off, reinterpret_cast<float*>(d_group_out.RawData()));
+          } else {
+            WriteMulticlassChannelOTSKernel<double><<<blocks_n, kCTRBlock>>>(
+                d_rows_sorted.RawDataReadOnly(), d_prior_cnt.RawDataReadOnly(),
+                d_dbl_out.RawDataReadOnly(), gp_t, d_priors.RawDataReadOnly(),
+                n_priors, t, nrow, g_width, spec_off, reinterpret_cast<double*>(d_group_out.RawData()));
+          }
+        }
+      }
+    }
+  };
+
+  if (gpu_avg_f64) {
+    // Group-outer, perm-inner: accumulates every permutation in full float64 on GPU inside bounded
+    // workspace (<= 256 MiB GPU, <= 128 MiB host) and casts to OUT_T once before a single D2H copy per group.
     for (int32_t g0 = 0; g0 < num_specs; g0 += max_specs_per_group) {
       const int32_t g_specs = std::min<int32_t>(max_specs_per_group, num_specs - g0);
       const int32_t g_width = g_specs * feats_per_spec;
       const size_t g_elems = static_cast<size_t>(nrow) * static_cast<size_t>(g_width);
+      const unsigned int avg_blocks = static_cast<unsigned int>(
+          std::min<size_t>((g_elems + kCTRBlock - 1) / kCTRBlock, 65535u));
 
-      for (int32_t gs = 0; gs < g_specs; ++gs) {
-        const int32_t s = g0 + gs;
-        const int32_t spec_off = gs * feats_per_spec;
-
-        PackCompositeKeyKernel<<<blocks_n, kCTRBlock>>>(
-            d_spec_row_uid[static_cast<size_t>(s)].RawDataReadOnly(),
-            d_inv_perm.RawDataReadOnly(), nrow, d_keys_in.RawData(), d_rows_in.RawData());
-
-        size_t temp_bytes = 0;
-        CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
-            nullptr, temp_bytes, d_keys_in.RawDataReadOnly(), d_keys_sorted.RawData(),
-            d_rows_in.RawDataReadOnly(), d_rows_sorted.RawData(), nrow));
-        EnsureTempStorage(&d_cub_temp, temp_bytes);
-        CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
-            d_cub_temp.RawData(), temp_bytes, d_keys_in.RawDataReadOnly(), d_keys_sorted.RawData(),
-            d_rows_in.RawDataReadOnly(), d_rows_sorted.RawData(), nrow));
-
-        UnpackSegUIDKernel<<<blocks_n, kCTRBlock>>>(d_keys_sorted.RawDataReadOnly(), nrow, d_sorted_uid.RawData());
-
-        if (!is_multiclass) {
-          GatherScalarWAndWYKernel<<<blocks_n, kCTRBlock>>>(
-              d_rows_sorted.RawDataReadOnly(), d_y.RawDataReadOnly(),
-              (sample_weight != nullptr) ? d_w.RawDataReadOnly() : nullptr,
-              nrow, d_pair_in.RawData());
-          temp_bytes = 0;
-          CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveScanByKey(
-              nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(), d_pair_in.RawDataReadOnly(),
-              d_pair_out.RawData(), Double2Add{}, make_double2(0.0, 0.0), nrow));
-          EnsureTempStorage(&d_cub_temp, temp_bytes);
-          CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveScanByKey(
-              d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(), d_pair_in.RawDataReadOnly(),
-              d_pair_out.RawData(), Double2Add{}, make_double2(0.0, 0.0), nrow));
-
-          if (out_dtype == C_API_DTYPE_FLOAT32) {
-            WriteScalarOTSKernel<float><<<blocks_n, kCTRBlock>>>(
-                d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
-                d_pair_out.RawDataReadOnly(), d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
-                d_priors.RawDataReadOnly(), n_priors, global_priors[0],
-                nrow, g_width, spec_off, reinterpret_cast<float*>(d_group_out.RawData()));
-          } else {
-            WriteScalarOTSKernel<double><<<blocks_n, kCTRBlock>>>(
-                d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
-                d_pair_out.RawDataReadOnly(), d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
-                d_priors.RawDataReadOnly(), n_priors, global_priors[0],
-                nrow, g_width, spec_off, reinterpret_cast<double*>(d_group_out.RawData()));
-          }
-        } else {
-          GatherWeightsKernel<<<blocks_n, kCTRBlock>>>(
-              d_rows_sorted.RawDataReadOnly(),
-              (sample_weight != nullptr) ? d_w.RawDataReadOnly() : nullptr,
-              nrow, d_dbl_in.RawData());
-          temp_bytes = 0;
-          CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveSumByKey(
-              nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(),
-              d_dbl_in.RawDataReadOnly(), d_prior_cnt.RawData(), nrow));
-          EnsureTempStorage(&d_cub_temp, temp_bytes);
-          CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveSumByKey(
-              d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(),
-              d_dbl_in.RawDataReadOnly(), d_prior_cnt.RawData(), nrow));
-
-          if (out_dtype == C_API_DTYPE_FLOAT32) {
-            WriteMulticlassFreqKernel<float><<<blocks_n, kCTRBlock>>>(
-                d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
-                d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
-                nrow, g_width, spec_off, reinterpret_cast<float*>(d_group_out.RawData()));
-          } else {
-            WriteMulticlassFreqKernel<double><<<blocks_n, kCTRBlock>>>(
-                d_sorted_uid.RawDataReadOnly(), d_rows_sorted.RawDataReadOnly(),
-                d_spec_uniq_counts[static_cast<size_t>(s)].RawDataReadOnly(),
-                nrow, g_width, spec_off, reinterpret_cast<double*>(d_group_out.RawData()));
-          }
-
-          for (int32_t t = 0; t < nt; ++t) {
-            GatherClassWeightKernel<<<blocks_n, kCTRBlock>>>(
-                d_rows_sorted.RawDataReadOnly(), d_y_cls.RawDataReadOnly(),
-                (sample_weight != nullptr) ? d_w.RawDataReadOnly() : nullptr,
-                t, nrow, d_dbl_in.RawData());
-            CUDASUCCESS_OR_FATAL(cub::DeviceScan::ExclusiveSumByKey(
-                d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(),
-                d_dbl_in.RawDataReadOnly(), d_dbl_out.RawData(), nrow));
-            const double* gp_t = d_causal_gp_by_row.RawDataReadOnly() +
-                                 static_cast<size_t>(t) * static_cast<size_t>(nrow);
-            if (out_dtype == C_API_DTYPE_FLOAT32) {
-              WriteMulticlassChannelOTSKernel<float><<<blocks_n, kCTRBlock>>>(
-                  d_rows_sorted.RawDataReadOnly(), d_prior_cnt.RawDataReadOnly(),
-                  d_dbl_out.RawDataReadOnly(), gp_t, d_priors.RawDataReadOnly(),
-                  n_priors, t, nrow, g_width, spec_off, reinterpret_cast<float*>(d_group_out.RawData()));
-            } else {
-              WriteMulticlassChannelOTSKernel<double><<<blocks_n, kCTRBlock>>>(
-                  d_rows_sorted.RawDataReadOnly(), d_prior_cnt.RawDataReadOnly(),
-                  d_dbl_out.RawDataReadOnly(), gp_t, d_priors.RawDataReadOnly(),
-                  n_priors, t, nrow, g_width, spec_off, reinterpret_cast<double*>(d_group_out.RawData()));
-            }
-          }
-        }
+      for (int32_t p = 0; p < n_perms; ++p) {
+        prepare_perm(p);
+        compute_group_for_current_perm(g0, g_specs, /*write_f64=*/true);
+        AccumulatePermAvgKernel<<<avg_blocks, kCTRBlock>>>(
+            reinterpret_cast<const double*>(d_group_out.RawDataReadOnly()),
+            g_elems, g_width, feats_per_spec, (p == 0) ? 1 : 0, d_group_avg.RawData());
       }
 
+      if (out_dtype == C_API_DTYPE_FLOAT32) {
+        FinalizePermAvgKernel<float><<<avg_blocks, kCTRBlock>>>(
+            d_group_avg.RawDataReadOnly(), g_elems, g_width, feats_per_spec, inv_perms,
+            reinterpret_cast<float*>(d_group_out.RawData()));
+      } else {
+        FinalizePermAvgKernel<double><<<avg_blocks, kCTRBlock>>>(
+            d_group_avg.RawDataReadOnly(), g_elems, g_width, feats_per_spec, inv_perms,
+            reinterpret_cast<double*>(d_group_out.RawData()));
+      }
       CopyFromCUDADeviceToHost<uint8_t>(h_group_out.data(), d_group_out.RawDataReadOnly(),
                                         g_elems * elem_bytes, __FILE__, __LINE__);
-      void* dst_buf = average_into_first ? out_perms[0] : out_perms[p];
       const int32_t col_dst_off = ctr_col_offset + g0 * feats_per_spec;
       if (out_dtype == C_API_DTYPE_FLOAT32) {
         CopyGroupToHostOut<float>(reinterpret_cast<const float*>(h_group_out.data()),
                                   nrow_i64, g_width, out_width, col_dst_off,
-                                  average_into_first, p, inv_perms, num_threads, dst_buf);
-        if (average_into_first && p == n_perms - 1) {
-          RestoreUnscaledFreqCols<float>(reinterpret_cast<const float*>(h_group_out.data()),
-                                         nrow_i64, g_width, g_specs, feats_per_spec,
-                                         out_width, col_dst_off, num_threads, dst_buf);
-        }
+                                  false, 0, 1.0, num_threads, out_perms[0]);
       } else {
         CopyGroupToHostOut<double>(reinterpret_cast<const double*>(h_group_out.data()),
                                    nrow_i64, g_width, out_width, col_dst_off,
-                                   average_into_first, p, inv_perms, num_threads, dst_buf);
-        if (average_into_first && p == n_perms - 1) {
-          RestoreUnscaledFreqCols<double>(reinterpret_cast<const double*>(h_group_out.data()),
-                                          nrow_i64, g_width, g_specs, feats_per_spec,
-                                          out_width, col_dst_off, num_threads, dst_buf);
+                                   false, 0, 1.0, num_threads, out_perms[0]);
+      }
+    }
+  } else {
+    const bool write_f64 = (out_dtype == C_API_DTYPE_FLOAT64);
+    for (int32_t p = 0; p < n_perms; ++p) {
+      prepare_perm(p);
+      void* dst_buf = average_into_first ? out_perms[0] : out_perms[p];
+      for (int32_t g0 = 0; g0 < num_specs; g0 += max_specs_per_group) {
+        const int32_t g_specs = std::min<int32_t>(max_specs_per_group, num_specs - g0);
+        const int32_t g_width = g_specs * feats_per_spec;
+        const size_t g_elems = static_cast<size_t>(nrow) * static_cast<size_t>(g_width);
+        compute_group_for_current_perm(g0, g_specs, write_f64);
+        CopyFromCUDADeviceToHost<uint8_t>(h_group_out.data(), d_group_out.RawDataReadOnly(),
+                                          g_elems * elem_bytes, __FILE__, __LINE__);
+        const int32_t col_dst_off = ctr_col_offset + g0 * feats_per_spec;
+        if (!write_f64) {
+          CopyGroupToHostOut<float>(reinterpret_cast<const float*>(h_group_out.data()),
+                                    nrow_i64, g_width, out_width, col_dst_off,
+                                    false, 0, 1.0, num_threads, dst_buf);
+        } else {
+          CopyGroupToHostOut<double>(reinterpret_cast<const double*>(h_group_out.data()),
+                                     nrow_i64, g_width, out_width, col_dst_off,
+                                     false, 0, 1.0, num_threads, dst_buf);
         }
       }
     }

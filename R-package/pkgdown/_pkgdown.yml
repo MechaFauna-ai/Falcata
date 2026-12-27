@@ -82,6 +82,8 @@ reference:
       - '`predict.lgb.Booster`'
       - '`lgb.cv`'
       - '`lgb.configure_fast_predict`'
+      - '`falcata.xgbtrain`'
+      - '`falcata.use_in_scDblFinder`'
       - '`falcata.ranger`'
       - '`predict.falcata.ranger`'
       - '`falcata.treeInfo`'

@@ -729,3 +729,29 @@ def test_ordered_ts_review_regressions():
         pool.fit_ordered_perms(df_rev, [1.0], device="cpu")
     after = pool.transform(df_fwd)
     np.testing.assert_allclose(after["__cat_ctr_1"].to_numpy(), before["__cat_ctr_1"].to_numpy(), rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_cat_ctr_fit_transform_multi_perm_precision_and_refit_safety(device):
+    """Multi-perm averaging stays in float64 before float32 cast and failed refits keep prior state."""
+    # Canceling large targets that lose precision if rounded to float32 before averaging across perms.
+    X = np.array([[0.0], [0.0]], dtype=np.float64)
+    y = np.array([499999996.0, -299999996.0], dtype=np.float64)
+    pool_cpu = flc.CatCTRPool(max_order=1, priors=(1.0,), n_perms=2, seed=0)
+    out_cpu = pool_cpu.fit_transform(X, y, categorical_cols=[0], copy_orig=False, dtype=np.float32, device="cpu")
+    pool_dev = flc.CatCTRPool(max_order=1, priors=(1.0,), n_perms=2, seed=0)
+    out_dev = pool_dev.fit_transform(X, y, categorical_cols=[0], copy_orig=False, dtype=np.float32, device=device)
+    np.testing.assert_allclose(out_dev, out_cpu, rtol=1e-6, atol=1e-6)
+    assert float(out_dev[0, 1]) == pytest.approx(1.0, abs=1e-5)
+
+    # Strong exception safety on failed fit_transform refit (handle + pandas categories preserved).
+    pd = pytest.importorskip("pandas")
+    df_fwd = pd.DataFrame({"a": pd.Categorical(["a", "a", "b", "b"], categories=["a", "b"])})
+    df_rev = pd.DataFrame({"a": pd.Categorical(["a", "a", "b", "b"], categories=["b", "a"])})
+    pool_safe = flc.CatCTRPool(max_order=1, priors=(1.0,), n_perms=2, seed=0)
+    pool_safe.fit_transform(df_fwd, [1.0, 1.0, 0.0, 0.0], device=device)
+    before = pool_safe.transform(df_fwd)
+    with pytest.raises(ValueError, match="y length"):
+        pool_safe.fit_transform(df_rev, [1.0], device=device)
+    after = pool_safe.transform(df_fwd)
+    np.testing.assert_allclose(after["__cat_ctr_1"].to_numpy(), before["__cat_ctr_1"].to_numpy(), rtol=0.0, atol=0.0)

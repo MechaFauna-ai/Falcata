@@ -1766,3 +1766,159 @@ def test_cuda_ensemble_wide_numerical_bins_and_high_card_cat():
     mc_preds = ens_mc.predict(X[:64], device="cpu")
     assert mc_preds.shape == (64, 3)
     assert np.all(np.isfinite(mc_preds))
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["binary", "regression", "multiclass"])
+def test_ensemble_early_stopping_sees_an_unchanged_loss_as_unchanged(objective):
+    """Members that cannot split stop after exactly the patience, the same way in every fit.
+
+    Their validation loss never changes, so a sum that rounds differently from one
+    iteration to the next would count as an improvement and restart the patience.
+    The rows are enough for the loss to be reduced over many blocks.
+    """
+    make = _make_binary_data if objective == "binary" else _make_regression_data
+    X, y = make(n=100_000, f=8)
+    num_class = 3 if objective == "multiclass" else 1
+    if num_class > 1:
+        y = np.digitize(y, np.quantile(y, [0.5, 0.8])).astype(np.float32)
+    params = {"objective": objective, "device_type": "cuda", "min_gain_to_split": 1e12, "verbose": -1}
+    if num_class > 1:
+        params["num_class"] = num_class
+    patience = 5
+
+    def fit():
+        members = [{"num_leaves": n} for n in (7, 15, 31, 63) for _ in range(5)]
+        ens = flc.Ensemble(params, members=members, num_boost_round=60)
+        ens.fit(
+            flc.Dataset(X, label=y, params=params),
+            fold_ids=np.arange(len(y)) % 5,
+            member_fold_ids=list(range(5)) * 4,
+            early_stopping_rounds=patience,
+        )
+        return ens.boosters_
+
+    first, second = fit(), fit()
+    assert [b.num_trees() for b in first] == [(1 + patience) * num_class] * len(first)
+    assert [_tree_md5(b) for b in first] == [_tree_md5(b) for b in second]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["binary", "multiclass", "rf_breiman"])
+def test_ensemble_weighted_fits_are_identical(case):
+    """Non-integer row weights: init score, class weights and forest leaf sums do not depend on addition order."""
+    X, z = _make_regression_data(n=200_000, f=8)
+    y = (z > 0).astype(np.float32)
+    weight = np.random.default_rng(3).uniform(0.001, 1000.0, len(y)).astype(np.float32)
+    params = {"objective": "binary", "device_type": "cuda", "deterministic": True, "num_leaves": 15, "verbose": -1}
+    params["cuda_plan"] = "auto,nonquant_deterministic:on"
+    if case == "multiclass":
+        y = np.digitize(z, np.quantile(z, [0.5, 0.8])).astype(np.float32)
+        params.update(objective="multiclass", num_class=3)
+    elif case == "rf_breiman":
+        params.update(boosting="rf", rf_breiman_leaves=True, bagging_freq=1, bagging_fraction=0.7)
+
+    def fit():
+        ens = flc.Ensemble(params, members=5, num_boost_round=5)
+        ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+        return [_tree_md5(b) for b in ens.boosters_]
+
+    first = fit()
+    for _ in range(9):
+        assert fit() == first
+
+
+def _weight_range_case(case, num_class):
+    """Rows and weights whose sums no common fixed-point scale can hold; folds are row index modulo 5."""
+    n = 199_998
+    X = np.random.default_rng(5).standard_normal((n, 4)).astype(np.float32)
+    y = (np.random.default_rng(6).permutation(n) % num_class).astype(np.float32)
+    if case == "tiny":
+        weight = np.full(n, 1e-25, dtype=np.float32)
+    else:
+        weight = np.ones(n, dtype=np.float32)
+        weight[0] = 1e30  # held out of member 0
+    return X, y, weight
+
+
+def _first_member_trees(params, X, y, weight):
+    ens = flc.Ensemble(params, members=5, num_boost_round=1)
+    ens.fit(flc.Dataset(X, label=y, weight=weight, params=params), fold_ids=np.arange(len(y)) % 5)
+    return ens.boosters_[0]
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["tiny", "huge_held_out"])
+def test_ensemble_class_weights_match_a_cpu_reference(case):
+    """A member that cannot split starts each class at the log of its share of the training weight."""
+    X, y, weight = _weight_range_case(case, 3)
+    params = {"objective": "multiclass", "num_class": 3, "device_type": "cuda", "min_gain_to_split": 1e12}
+    params["verbose"] = -1
+    booster = _first_member_trees(params, X, y, weight)
+    train = np.arange(len(y)) % 5 != 0
+    sums = np.bincount(y[train].astype(int), weights=weight[train].astype(np.float64), minlength=3)
+    values = [t["tree_structure"]["leaf_value"] for t in booster.dump_model()["tree_info"]]
+    np.testing.assert_allclose(values, np.log(sums / sums.sum()), rtol=1e-12)
+
+
+@cuda_only
+@pytest.mark.parametrize("case", ["tiny", "huge_held_out"])
+def test_ensemble_breiman_leaves_match_a_cpu_reference(case):
+    """An unsmoothed Breiman leaf is the log-odds of the weighted positive share of its training rows."""
+    X, y, weight = _weight_range_case(case, 2)
+    y = ((X[:, 0] + X[:, 1] * y) > 0).astype(np.float32)
+    params = {"objective": "binary", "boosting": "rf", "rf_breiman_leaves": True, "rf_leaf_smoothing": 0.0}
+    params.update(device_type="cuda", feature_fraction=0.75, num_leaves=7, min_sum_hessian_in_leaf=0.0, verbose=-1)
+    booster = _first_member_trees(params, X, y, weight)
+    train = np.arange(len(y)) % 5 != 0
+    leaves = booster.predict(X[train], pred_leaf=True).reshape(-1)
+    w = weight[train].astype(np.float64)
+    total = np.bincount(leaves, weights=w)
+    share = np.bincount(leaves, weights=w * y[train]) / total
+    share = np.clip(share, 1e-6, 1 - 1e-6)
+    expected = np.log(share / (1 - share))
+    got = [booster.get_leaf_output(0, leaf) for leaf in range(len(total))]
+    np.testing.assert_allclose(got, expected, rtol=1e-9, atol=1e-12)
+
+
+def test_ensemble_rf_iteration_slice_and_non_scalar_guards():
+    """RF iteration slices match CPU/CUDA parity via native scales and reject non-scalar recalibration/slices."""
+    rng = np.random.default_rng(123)
+    X = rng.standard_normal((160, 6)).astype(np.float32)
+    y = ((X[:, 0] - 0.5 * X[:, 1]) > 0).astype(np.float32)
+    ens = flc.Ensemble(
+        params={
+            "objective": "binary",
+            "boosting": "rf",
+            "bagging_fraction": 0.75,
+            "bagging_freq": 1,
+            "feature_fraction": 0.8,
+            "num_leaves": 7,
+            "device_type": "cpu",
+            "verbose": -1,
+        },
+        members=flc.Bags(3, rows=flc.BalancedRUS(1.0)),
+    ).fit(X, y, num_boost_round=10)
+
+    # Non-scalar prediction modes reject recalibrate_prior=True and iteration slices cleanly.
+    with pytest.raises(ValueError, match="recalibrate_prior"):
+        ens.predict(X[:8], pred_contrib=True, recalibrate_prior=True)
+    with pytest.raises(ValueError, match="pred_interactions"):
+        ens.predict(X[:8], num_iteration=4, pred_interactions=True)
+    with pytest.raises(ValueError, match="pred_interactions"):
+        ens.predict(X[:8], pred_interactions=True, recalibrate_prior=True)
+
+    # RF iteration slice parity against manual per-member predictions across agg modes.
+    for agg in ("margin_mean", "prob_mean", "rank_mean"):
+        cpu_slice = ens.predict(X[:40], aggregate=agg, start_iteration=1, num_iteration=4, device="cpu")
+        if flc.basic._cuda_predictor_usable():
+            gpu_slice = ens.predict(
+                X[:40], aggregate=agg, start_iteration=1, num_iteration=4, device="cuda", deterministic=True
+            )
+            np.testing.assert_allclose(gpu_slice, cpu_slice, rtol=1e-11, atol=1e-11)
+        if agg == "prob_mean":
+            manual = np.mean(
+                [b.predict(X[:40], start_iteration=1, num_iteration=4, device="cpu") for b in ens.boosters_],
+                axis=0,
+            )
+            np.testing.assert_allclose(cpu_slice, manual, rtol=1e-11, atol=1e-11)

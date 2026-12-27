@@ -18,6 +18,7 @@
 #include "Falcata/cuda/cuda_column_data.hpp"
 #include "Falcata/cuda/cuda_tree.hpp"
 #include "Falcata/cuda/cuda_utils.hu"
+#include "cuda_feature_parallel.hpp"
 #include "../col_sampler.hpp"
 
 namespace Falcata {
@@ -78,7 +79,15 @@ class CUDAPiecewiseLinearTreeTrainer {
              data_size_t* out_cuda_leaf_counts,
              std::vector<data_size_t>* out_leaf_starts,
              std::vector<data_size_t>* out_leaf_counts,
-             cudaStream_t stream);
+             cudaStream_t stream,
+             FeatureParallelMergeState* fp_merge_state = nullptr,
+             int fp_rank = 0,
+#ifdef USE_NCCL
+             int fp_num_ranks = 1,
+             ncclComm_t nccl_comm = nullptr);
+#else
+             int fp_num_ranks = 1);
+#endif
 
   void InvalidateCache() {
     cached_ds_ = nullptr;
@@ -86,21 +95,30 @@ class CUDAPiecewiseLinearTreeTrainer {
     cached_num_data_ = -1;
     cached_num_features_ = -1;
     cached_num_numeric_ = 0;
+    cached_nccl_active_ = false;
   }
 
  private:
   void EnsureFeatureStats(const Dataset* train_data,
-                          const std::vector<int>& inner_to_numeric_col);
+                          const std::vector<int>& inner_to_numeric_col,
+#ifdef USE_NCCL
+                          cudaStream_t stream,
+                          ncclComm_t nccl_comm);
+#else
+                          cudaStream_t stream);
+#endif
 
   const Dataset* cached_ds_ = nullptr;
   uint64_t cached_version_ = 0;
   data_size_t cached_num_data_ = -1;
   int cached_num_features_ = -1;
   int cached_num_numeric_ = 0;
+  bool cached_nccl_active_ = false;
   std::vector<double> host_num_mean_;
   std::vector<double> host_num_inv_std_;
   CUDAVector<double> d_num_mean_;
   CUDAVector<double> d_num_inv_std_;
+  CUDAVector<double> d_nccl_stats_buf_;
 
   CUDAVector<data_size_t> d_indices_;
   CUDAVector<data_size_t> d_indices_tmp_;

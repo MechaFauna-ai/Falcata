@@ -1947,7 +1947,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
     size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
     budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
   }
   int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, budget / row_bytes));
@@ -2207,7 +2207,7 @@ void CUDAPredictor::PredictVirtualEnsemble(const Boosting* boosting,
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
     size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
     budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
   }
   int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
@@ -2503,7 +2503,7 @@ void CUDAPredictor::PredictPGBM(const Boosting* boosting,
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
     size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
     budget = std::min<size_t>(std::max<size_t>(free_bytes / 8, size_t(32) << 20), size_t(512) << 20);
   }
   int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(req.num_row, static_cast<int64_t>(budget / row_bytes)));
@@ -2662,12 +2662,12 @@ struct PinnedHostBuffer {
   char* Reserve(size_t n) {
     if (n > bytes) {
       if (data != nullptr) {
-        CUDASUCCESS_OR_FATAL(cudaFreeHost(data));   // no copy of this call reads it yet (reserved first)
+        CUDASUCCESS_OR_FATAL(FreePinnedHost(data));   // no copy of this call reads it yet (reserved first)
         data = nullptr;
       }
       const size_t grown = std::max(n, 2 * bytes);
       bytes = 0;
-      CUDASUCCESS_OR_FATAL(cudaMallocHost(reinterpret_cast<void**>(&data), grown));
+      CUDASUCCESS_OR_FATAL(AllocatePinnedHost(reinterpret_cast<void**>(&data), grown));
       bytes = grown;
     }
     return data;

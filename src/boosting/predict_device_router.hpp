@@ -12,12 +12,36 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <unordered_set>
 
 namespace Falcata {
 
+inline bool IsTegraFamily(std::istream& family) {
+  std::string name;
+  return static_cast<bool>(family >> name) && name == "Tegra";
+}
+
+/*!
+ * \brief Whether this host is an NVIDIA Tegra SoC (Jetson): its GPU shares the CPU's memory. Read from sysfs, because
+ *  the router must not initialize CUDA for a request the CPU wins
+ */
+inline bool HostIsTegra() {
+  static const bool is_tegra = []() {
+#if defined(__linux__) && defined(__aarch64__)
+    std::ifstream family("/sys/devices/soc0/family");
+    return IsTegraFamily(family);
+#else
+    return false;
+#endif
+  }();
+  return is_tegra;
+}
+
+/*! \brief The cost constants; the initializers were measured on an RTX 5090 with a Ryzen 9 9950X3D */
 struct AutoCudaCostParams {
   double cpu_s_per_split = 11e-9;
   double cpu_s_per_value = 3e-9;
@@ -30,8 +54,32 @@ struct AutoCudaCostParams {
   double max_buffer_bytes = static_cast<double>(256 << 20);
   double max_free_fraction = 0.1;
 
-  static AutoCudaCostParams FromArrayOrDefault(const double* overrides) {
+  /*!
+   * \brief The constants for a Tegra SoC, measured on a Jetson AGX Thor. A call takes 0.08 ms while the GPU is busy and
+   *  about 1 ms when its clock has dropped between calls, so gpu_call_s lies between; rows are copied within one memory
+   */
+  static AutoCudaCostParams Tegra() {
     AutoCudaCostParams p;
+    p.cpu_s_per_split = 8e-9;
+    p.cpu_s_per_value = 0.5e-9;
+    p.gpu_load_s = 0.2;
+    p.gpu_call_s = 0.0003;
+    p.gpu_copy_bytes_per_s = 50e9;
+    p.gpu_splits_per_s = 1e10;
+    return p;
+  }
+
+  static AutoCudaCostParams ForHost() { return HostIsTegra() ? Tegra() : AutoCudaCostParams(); }
+
+  /*! \brief Write the ten constants in the order of the C API's cost_overrides */
+  void ToArray(double* out) const {
+    const double values[10] = {cpu_s_per_split, cpu_s_per_value, gpu_load_s, gpu_pack_s_per_tree, gpu_call_s,
+                               gpu_copy_bytes_per_s, gpu_splits_per_s, margin, max_buffer_bytes, max_free_fraction};
+    std::copy(values, values + 10, out);
+  }
+
+  static AutoCudaCostParams FromArrayOrDefault(const double* overrides) {
+    AutoCudaCostParams p = ForHost();
     if (overrides != nullptr) {
       for (int i = 0; i < 10; ++i) {
         if (std::isnan(overrides[i])) {
@@ -148,6 +196,20 @@ class CudaPredictorLoadedTracker {
       } else if (raw_device_id == active_device_id) {
         loaded_.insert(-1);
       }
+    }
+  }
+
+  // Best-effort, non-throwing helper safe to invoke from RAII device-guard constructors.
+  void MarkLoadedIfTegra(int device_id) noexcept {
+    if (device_id < 0) {
+      return;
+    }
+    try {
+      if (HostIsTegra()) {
+        MarkLoaded(device_id, /*active_device_id=*/0);
+      }
+    } catch (...) {
+      // Best-effort warm tracking must never unwind a device guard constructor.
     }
   }
 
