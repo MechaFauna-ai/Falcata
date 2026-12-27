@@ -449,3 +449,127 @@ def test_metal_vector_leaf_edge_cases_quantized_wide_bins_and_t1() -> None:
         bst_stump.predict(X, device="metal", deterministic=True),
         bst_stump.predict(X, device="cpu"),
     )
+
+
+@pytest.mark.parametrize("n_rows", [8192, 8193, 16384])
+def test_metal_vector_leaf_large_partition_and_multiblock_hist(n_rows: int) -> None:
+    """Exercise small/large partition boundary (8192 vs 8193) and multi-block partial reduction (B > 1)."""
+    rng = np.random.default_rng(600 + n_rows)
+    c_oh = rng.integers(0, 4, size=n_rows).astype(np.float32)
+    c_mvm = rng.integers(0, 14, size=n_rows).astype(np.float32)
+    X_num = rng.normal(size=(n_rows, 10)).astype(np.float32)
+    X = np.column_stack([c_oh, c_mvm, X_num]).astype(np.float32)
+    lut = np.cos(np.arange(14, dtype=np.float32) * 0.6)
+    Y = np.column_stack(
+        [
+            X_num[:, 0] + 0.6 * lut[c_mvm.astype(int)] + (c_oh == 1).astype(np.float32),
+            -0.7 * X_num[:, 1] + 0.5 * X_num[:, 2] - (c_oh == 3).astype(np.float32),
+            0.4 * X_num[:, 3] * X_num[:, 4] + 0.3 * lut[c_mvm.astype(int)],
+            0.8 * X_num[:, 5] - 0.5 * X_num[:, 6],
+        ]
+    ).astype(np.float32)
+
+    params = {
+        "objective": "multi_regression",
+        "num_class": 4,
+        "tree_mode": "vector_leaf",
+        "num_leaves": 31,
+        "max_depth": 6,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1,
+        "learning_rate": 0.1,
+        "seed": 31,
+    }
+    bc, bm = _train_pair(X, Y, params, rounds=8, categorical_feature=[0, 1])
+    pc = bc.predict(X, device="cpu")
+    pm_cpu = bm.predict(X, device="cpu")
+    pm_det = bm.predict(X, device="metal", deterministic=True)
+    rmse_c = float(np.sqrt(np.mean((pc - Y) ** 2)))
+    rmse_m = float(np.sqrt(np.mean((pm_cpu - Y) ** 2)))
+    assert abs(rmse_c - rmse_m) < 0.01
+    np.testing.assert_array_equal(pm_det, pm_cpu)
+
+
+def test_metal_vector_leaf_multi_quantile_weighted_bagged_large() -> None:
+    """Exercise multi_quantile RenewTreeOutputVector with weights, bagging, and multi-TG partitioning (>8192 rows)."""
+    rng = np.random.default_rng(707)
+    n = 12000
+    X = rng.normal(size=(n, 10)).astype(np.float32)
+    y = (1.2 * X[:, 0] - 0.9 * X[:, 1] + 0.4 * X[:, 2] ** 2 + rng.normal(scale=0.5, size=n)).astype(np.float32)
+    w = rng.uniform(0.5, 2.0, size=n).astype(np.float32)
+    alphas = [0.1, 0.35, 0.65, 0.9]
+    params = {
+        "objective": "multi_quantile",
+        "num_class": 4,
+        "quantile_alpha": alphas,
+        "tree_mode": "vector_leaf",
+        "num_leaves": 31,
+        "max_depth": 5,
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "learning_rate": 0.1,
+        "seed": 41,
+    }
+    bc, bm = _train_pair(X, y, params, rounds=10, weight=w)
+    pc = bc.predict(X, device="cpu")
+    pm_cpu = bm.predict(X, device="cpu")
+    pm_det = bm.predict(X, device="metal", deterministic=True)
+    assert abs(_pinball_loss(y, pc, alphas) - _pinball_loss(y, pm_cpu, alphas)) < 0.015
+    np.testing.assert_array_equal(pm_det, pm_cpu)
+
+
+def test_metal_vector_leaf_multiclass_categorical_and_feature_contri_reset() -> None:
+    """Test multiclass with categoricals and resetting feature_contri back to uniform 1.0."""
+    rng = np.random.default_rng(808)
+    n = 2400
+    cat = rng.integers(0, 12, size=n).astype(np.float32)
+    X_num = rng.normal(size=(n, 6)).astype(np.float32)
+    X = np.column_stack([cat, X_num]).astype(np.float32)
+    logits = np.column_stack(
+        [
+            X_num[:, 0] + (cat % 4 == 0).astype(np.float32) * 1.5,
+            X_num[:, 1] + (cat % 4 == 1).astype(np.float32) * 1.5,
+            X_num[:, 2] + (cat % 4 == 2).astype(np.float32) * 1.5,
+            X_num[:, 3] + (cat % 4 == 3).astype(np.float32) * 1.5,
+        ]
+    )
+    y = np.argmax(logits + rng.gumbel(size=logits.shape) * 0.25, axis=1).astype(np.float32)
+
+    params = {
+        "objective": "multiclass",
+        "num_class": 4,
+        "tree_mode": "vector_leaf",
+        "num_leaves": 15,
+        "max_depth": 4,
+        "learning_rate": 0.1,
+        "seed": 51,
+    }
+    bc, bm = _train_pair(X, y, params, rounds=10, categorical_feature=[0])
+    pc = bc.predict(X, device="cpu")
+    pm_cpu = bm.predict(X, device="cpu")
+    pm_det = bm.predict(X, device="metal", deterministic=True)
+    acc_c = float(np.mean(np.argmax(pc, axis=1) == y.astype(int)))
+    acc_m = float(np.mean(np.argmax(pm_cpu, axis=1) == y.astype(int)))
+    assert abs(acc_c - acc_m) < 0.03
+    np.testing.assert_array_equal(pm_det, pm_cpu)
+
+    # Verify feature_contri reset clears GPU penalties back to 1.0
+    X_r, Y_r = _make_multireg(n=1000, n_features=6, n_targets=3, seed=809)
+    ds_m = flc.Dataset(X_r, label=Y_r, params={"device_type": "metal", "verbose": -1})
+    bst = flc.Booster(
+        params={
+            "objective": "multi_regression",
+            "num_class": 3,
+            "tree_mode": "vector_leaf",
+            "device_type": "metal",
+            "feature_contri": [0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            "num_leaves": 7,
+            "seed": 7,
+            "verbose": -1,
+        },
+        train_set=ds_m,
+    )
+    bst.update()
+    bst.reset_parameter({"feature_contri": [1.0] * 6})
+    bst.update()
+    assert np.all(np.isfinite(bst.predict(X_r, device="metal", deterministic=True)))

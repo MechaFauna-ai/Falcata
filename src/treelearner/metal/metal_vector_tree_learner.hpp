@@ -75,6 +75,7 @@ class MetalVectorTreeLearner : public SerialTreeLearner {
   mutable std::vector<data_size_t> leaf_count_;
   mutable bool root_implicit_iota_ = false;
   bool last_tree_used_cpu_fallback_ = false;
+  bool warned_cpu_fallback_ = false;
 
   void ExtractDatasetToMetal();
   void EnsureRootIndicesMaterialized() const;

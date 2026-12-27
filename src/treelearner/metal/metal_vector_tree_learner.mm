@@ -1075,7 +1075,7 @@ kernel void vec_reduce_sub_and_split_num(
       hist_buf[parent_off + i] -= hist_buf[small_off + i];
     }
   }
-  threadgroup_barrier(mem_flags::mem_device);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   threadgroup int tg_sg_sums[8];
   threadgroup int tg_prefix_c[256];
@@ -1309,15 +1309,16 @@ kernel void vec_split_find_cat(
   float key = 0.0f;
   if (tid >= 1u && tid < num_bin) {
     const long h_q = (long)hist_buf[hist_off + tid * P + 0u];
-    const float hess = dd_val(dd_mul(dd_from_i64(h_q), inv_sh));
+    const float2 hess_dd = dd_mul(dd_from_i64(h_q), inv_sh);
+    const float hess = dd_val(hess_dd);
     if ((float)round_int_nonneg(hess * cnt_factor) >= cfg.cat_smooth && (hess + cfg.cat_smooth) > 0.0f) {
-      float gsum = 0.0f;
+      float2 gsum = float2(0.0f, 0.0f);
       for (uint k = 0u; k < K; ++k) {
         const long g_q = (long)hist_buf[hist_off + tid * P + (1u + k)];
         const float2 inv_sg = float2(cfg.inv_scale_g_hi[k], cfg.inv_scale_g_lo[k]);
-        gsum += dd_val(dd_mul(dd_from_i64(g_q), inv_sg));
+        gsum = dd_add(gsum, dd_mul(dd_from_i64(g_q), inv_sg));
       }
-      key = gsum / (hess + cfg.cat_smooth);
+      key = dd_val(gsum) / dd_val(dd_add(hess_dd, float2(cfg.cat_smooth, 0.0f)));
       is_used = 1u;
     }
   }
@@ -1599,7 +1600,7 @@ kernel void vec_lw_reduce_pick_and_part(
         leaf_best[leaf_id].gain_lo = 0.0f;
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   }
 
   // Phase B: Thread 0 clears indirect args, picks best leaf, decides small-in-TG vs large-multi-TG
@@ -1673,13 +1674,13 @@ kernel void vec_lw_reduce_pick_and_part(
       }
     }
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
   if (tg_small_mode == 0u) {
     return;
   }
 
-  // Phase C: Single-TG fast partition (count + scatter + commit) for count <= 4096!
+  // Phase C: Single-TG fast partition (count + scatter + commit) for count <= kVecSmallPartLimit (8192)!
   const uint bl = (uint)tg_best_leaf;
   const uint rl = ctrl->num_leaves;
   const MetalVecLeafState lst = leaf_states[bl];
@@ -2231,7 +2232,7 @@ void MetalVectorTreeLearner::SetBaggingData(const Dataset* subset,
                                             data_size_t num_data) {
   SerialTreeLearner::SetBaggingData(subset, used_indices, num_data);
   if (subset != nullptr) {
-    ExtractDatasetToMetal();
+    // Base SetBaggingData already calls virtual ResetTrainingDataInner -> ExtractDatasetToMetal().
     used_data_indices_ = nullptr;
     used_data_count_ = num_data_;
   } else {
@@ -2410,11 +2411,18 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
 
   const data_size_t n_used = (used_data_indices_ != nullptr) ? used_data_count_ : num_data_;
   const int max_leaves = config_->num_leaves;
+  const uint32_t root_blocks =
+      (n_used > 0)
+          ? std::min(kMaxVecHistBlocks, std::max<uint32_t>(1u, static_cast<uint32_t>(n_used) / 4096u))
+          : 1u;
 
+  const size_t per_slot_feat_bytes = 256ULL * static_cast<size_t>(K + 1) * sizeof(int32_t);
   const size_t est_hist_bytes =
       static_cast<size_t>(std::max(1, max_leaves)) *
+      static_cast<size_t>(std::max<uint32_t>(1u, gpu_num_features_)) * per_slot_feat_bytes;
+  const size_t est_partial_bytes =
       static_cast<size_t>(std::max<uint32_t>(1u, gpu_num_features_)) *
-      256ULL * static_cast<size_t>(K + 1) * sizeof(int32_t);
+      static_cast<size_t>(root_blocks) * per_slot_feat_bytes;
   const bool can_use_gpu =
       !has_wide_features_ &&
       gpu_num_features_ > 0 &&
@@ -2422,9 +2430,22 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
       n_used <= kMaxVecI32Rows &&
       max_leaves >= 2 &&
       max_leaves <= kMaxVecDeviceLeaves &&
-      est_hist_bytes <= kMaxVecHistBytes;
+      (est_hist_bytes + est_partial_bytes) <= kMaxVecHistBytes;
 
   if (!can_use_gpu) {
+    if (!warned_cpu_fallback_ && n_used > 0 && gpu_num_features_ > 0) {
+      warned_cpu_fallback_ = true;
+      const char* reason = has_wide_features_
+                               ? "features with >256 bins"
+                               : (n_used > kMaxVecI32Rows
+                                      ? "row count > 2M"
+                                      : (max_leaves > kMaxVecDeviceLeaves
+                                             ? "num_leaves > 256"
+                                             : (max_leaves < 2
+                                                    ? "num_leaves < 2"
+                                                    : "histogram + partial buffer exceeds 256 MiB")));
+      Log::Warning("MetalVectorTreeLearner: falling back to CPU vector-leaf learner (%s).", reason);
+    }
     last_tree_used_cpu_fallback_ = true;
     return SerialTreeLearner::TrainVectorLeaf(gradients, hessians);
   }
@@ -2479,11 +2500,12 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     return tree.release();
   }
 
-  if (!config_->feature_contri.empty()) {
+  {
     auto* fm = reinterpret_cast<MetalVecFeatMeta*>(metal_->feat_meta.contents);
+    const bool has_contri = !config_->feature_contri.empty();
     for (uint32_t gf = 0; gf < gpu_num_features_; ++gf) {
       const int real_f = static_cast<int>(fm[gf].real_feat);
-      fm[gf].penalty = (static_cast<size_t>(real_f) < config_->feature_contri.size())
+      fm[gf].penalty = (has_contri && static_cast<size_t>(real_f) < config_->feature_contri.size())
                            ? static_cast<float>(config_->feature_contri[static_cast<size_t>(real_f)])
                            : 1.0f;
     }
@@ -2623,7 +2645,6 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
   int64_t root_sum_h_q = 0;
   int64_t root_sum_g_q[kMaxVecK] = {};
   const uint32_t max_tiles = static_cast<uint32_t>((static_cast<size_t>(n_used) + kVecPartTileSize - 1ULL) / kVecPartTileSize);
-  const uint32_t root_blocks = std::min(kMaxVecHistBlocks, std::max<uint32_t>(1u, static_cast<uint32_t>(n_used) / 4096u));
   const uint32_t num_active_num = static_cast<uint32_t>(num_act_indices.size());
   const uint32_t num_active_cat = static_cast<uint32_t>(cat_act_indices.size());
   const double eff_lambda_l2 = config_->lambda_l2 + quant_hessian_ridge_;
@@ -2653,7 +2674,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     const size_t hist_bytes =
         static_cast<size_t>(max_leaves) * static_cast<size_t>(num_active) * 256ULL * static_cast<size_t>(P) * sizeof(int32_t);
     const size_t partial_bytes =
-        static_cast<size_t>(num_active) * static_cast<size_t>(kMaxVecHistBlocks) * 256ULL * static_cast<size_t>(P) * sizeof(int32_t);
+        static_cast<size_t>(num_active) * static_cast<size_t>(root_blocks) * 256ULL * static_cast<size_t>(P) * sizeof(int32_t);
     EnsureSharedBuffer(metal_->dev, metal_->hist_buf, hist_bytes);
     EnsureSharedBuffer(metal_->dev, metal_->partial_buf, partial_bytes);
     EnsureSharedBuffer(metal_->dev, metal_->feat_splits, 2ULL * static_cast<size_t>(num_active) * sizeof(MetalVecFeatSplit));
@@ -2746,7 +2767,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     vcfg.max_cat_to_onehot = static_cast<uint32_t>(std::max(0, config_->max_cat_to_onehot));
     vcfg.max_cat_threshold = static_cast<uint32_t>(std::max(1, config_->max_cat_threshold));
     vcfg.min_data_per_group = static_cast<uint32_t>(std::max(1, config_->min_data_per_group));
-    vcfg.max_hist_blocks = kMaxVecHistBlocks;
+    vcfg.max_hist_blocks = root_blocks;
     DoubleToDD(inv_scale_h, &vcfg.inv_scale_h_hi, &vcfg.inv_scale_h_lo);
     vcfg.lambda_l2 = static_cast<float>(eff_lambda_l2);
     vcfg.cat_l2 = static_cast<float>(config_->cat_l2);
@@ -2838,7 +2859,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
       // --- Selective Leaf-Wise Split Loop (fused reduce+pick+small-part & fused reduce+sub+split) ---
       const int num_steps = (max_leaves - 1) + 2;
       for (int step = 0; step < num_steps; ++step) {
-        // 1. Fused reduce feat_splits -> leaf_best, pick best leaf, and partition in-TG if count <= 4096!
+        // 1. Fused reduce feat_splits -> leaf_best, pick best leaf, and partition in-TG if count <= 8192!
         [enc setComputePipelineState:metal_->pso_reduce_pick_part];
         [enc setBuffer:metal_->col_bins offset:0 atIndex:0];
         [enc setBuffer:metal_->indices_a offset:0 atIndex:1];
@@ -2857,7 +2878,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
         [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-        // 2-4. Large-leaf multi-TG partition (skipped via 0-TG indirect dispatch when count <= 4096!)
+        // 2-4. Large-leaf multi-TG partition (skipped via 0-TG indirect dispatch when count <= 8192!)
         if (n_used > static_cast<data_size_t>(kVecSmallPartLimit)) {
           [enc setComputePipelineState:metal_->pso_part_count];
           [enc setBuffer:metal_->col_bins offset:0 atIndex:0];
