@@ -87,6 +87,8 @@ struct CpuEnsembleStats {
 struct CpuEnsembleTrainResult {
   std::vector<std::unique_ptr<Boosting>> models;
   std::vector<int> best_iterations;
+  // trees each member trained; its model can have fewer (GBDT::FoldModelIterations)
+  std::vector<int64_t> member_trees_trained;
   std::vector<double> member_train_priors;
   int global_best_iteration = 0;
   std::vector<double> valid_metrics;
@@ -1224,6 +1226,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   CpuEnsembleTrainResult result;
   result.models.resize(static_cast<size_t>(num_members));
   result.best_iterations.assign(static_cast<size_t>(num_members), 0);
+  result.member_trees_trained.assign(static_cast<size_t>(num_members), 0);
   result.member_train_priors.resize(static_cast<size_t>(num_members), 0.0);
   for (int m = 0; m < num_members; ++m) {
     result.member_train_priors[static_cast<size_t>(m)] = members[static_cast<size_t>(m)].train_prior;
@@ -1470,7 +1473,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
 
     // Clone into a self-contained Boosting instance owning its own Config/Objective so no
     // raw pointers dangle after temporary MemberState objects are destroyed.
-    result.models[static_cast<size_t>(m)] = st.boosting->Clone(0, -1);
+    result.member_trees_trained[static_cast<size_t>(m)] = st.boosting->NumberOfTotalModel();
+    result.models[static_cast<size_t>(m)] = st.boosting->Clone(0, GBDT::FoldModelIterations(st.config, bi));
     st.finalized = true;
     if (release_state) {
       st.boosting.reset();
@@ -1662,7 +1666,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
           const double* raw_preds = st.gbdt_ptr->GetValidRawScore(0, &pred_len);
           st.best_valid_preds.assign(raw_preds, raw_preds + pred_len);
         }
-        result.models[static_cast<size_t>(m)] = st.boosting->Clone(0, -1);
+        const int best = (use_es_per_fold && st.has_valid && st.eff_es_rounds > 0) ? st.best_iter : 0;
+        result.member_trees_trained[static_cast<size_t>(m)] = st.boosting->NumberOfTotalModel();
+        result.models[static_cast<size_t>(m)] = st.boosting->Clone(0, GBDT::FoldModelIterations(st.config, best));
         if (release_after) {
           st.boosting.reset();
           st.gbdt_ptr = nullptr;

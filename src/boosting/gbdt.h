@@ -868,6 +868,19 @@ class GBDT : public GBDTBase {
   std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const override;
 
   /*!
+  * \brief Number of iterations to clone (-1: all) when a fold model of an ensemble stopped early.
+  *
+  * With ``model_shrink_rate`` or ``nesterov`` each iteration rescales the earlier trees, so the first iterations of
+  * the full model are not the model of the best iteration. Cloning only these restores their scales.
+  *
+  * \param config Parameters of the fold model
+  * \param best_iteration Best iteration of the fold model, or 0 if there is none
+  */
+  static int FoldModelIterations(const Config& config, int best_iteration) {
+    return (best_iteration > 0 && (config.model_shrink_rate > 0.0 || config.nesterov)) ? best_iteration : -1;
+  }
+
+  /*!
   * \brief Build a detached model-only GBDT from a trained sequence of trees (used by CUDAEnsembleTrainer).
   */
   static std::unique_ptr<GBDT> BuildFromTrainedTrees(

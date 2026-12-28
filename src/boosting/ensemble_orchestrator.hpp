@@ -88,6 +88,7 @@ struct DuanSmearingEntry {
 struct GroupTrainResult {
   std::vector<std::vector<std::unique_ptr<Boosting>>> family_models;
   std::vector<std::vector<int>> family_best_iterations;
+  std::vector<std::vector<int>> family_member_trees_trained;
   std::vector<double> oof_predictions;  // row-major [num_data, num_families, num_class]
   std::vector<GroupFamilyStats> family_stats;
   std::vector<std::vector<DuanSmearingEntry>> duan_params;

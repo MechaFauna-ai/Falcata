@@ -189,6 +189,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
+- Fixed: with `model_shrink_rate` or `nesterov` and early stopping, the fold models of
+  `DiverseEnsemble` and `Ensemble` did not match their out-of-fold predictions.
 - Fixed: on CPU, a booster reset to a smaller `num_leaves` together with a change of
   `extra_trees` or a regularization parameter, and then to a larger `num_leaves`,
   searched some leaves with the old setting.

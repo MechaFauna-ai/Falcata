@@ -225,6 +225,7 @@ params = {
 
 - Zero-weight rows (`weight == 0`) receive zero Langevin noise.
 - `model_shrink_rate > 0` preserves the `boost_from_average` intercept, restores exact historical checkpoints on `rollback_one_iter()` and early stopping, and requires `boosting="gbdt"` without external `init_score`, custom objectives, or `init_model`.
+- With `model_shrink_rate > 0` or `nesterov=True`, the fold models of `DiverseEnsemble` and `Ensemble` that stopped early have no trees after their best iteration. Each round rescales the earlier trees, so later rounds cannot be cut off with `num_iteration`.
 
 ---
 

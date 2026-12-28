@@ -327,6 +327,7 @@ struct BatchedMemberInput {
 struct BatchedWaveOutput {
   std::vector<std::unique_ptr<Boosting>> models;
   std::vector<int> best_iterations;
+  std::vector<int64_t> trees_trained;  // per member
   std::vector<double> oof_predictions;  // group-major [num_oof_groups, num_data, num_class]
   int64_t total_trees_trained = 0;
   double peak_vram_mb = 0.0;
@@ -378,6 +379,7 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
   BatchedWaveOutput out;
   out.models.resize(static_cast<size_t>(k));
   out.best_iterations.resize(static_cast<size_t>(k), 0);
+  out.trees_trained.resize(static_cast<size_t>(k), 0);
 
 #ifdef USE_CUDA
   if (use_cuda) {
@@ -407,6 +409,8 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
         num_oof_groups, /*need_valid_metrics=*/false, time_limit_sec);
     for (int i = 0; i < k; ++i) {
       const size_t src_pos = static_cast<size_t>(inv_order[static_cast<size_t>(i)]);
+      out.trees_trained[static_cast<size_t>(i)] =
+          (res.models[src_pos] != nullptr) ? res.models[src_pos]->NumberOfTotalModel() : 0;
       out.models[static_cast<size_t>(i)] = std::move(res.models[src_pos]);
       out.best_iterations[static_cast<size_t>(i)] = res.best_iterations[src_pos];
     }
@@ -451,6 +455,7 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
                 /*need_valid_metrics=*/false, time_limit_sec, /*shared_feature_sampling=*/false);
   for (int i = 0; i < k; ++i) {
     const size_t src_pos = static_cast<size_t>(inv_order[static_cast<size_t>(i)]);
+    out.trees_trained[static_cast<size_t>(i)] = res.member_trees_trained[src_pos];
     out.models[static_cast<size_t>(i)] = std::move(res.models[src_pos]);
     out.best_iterations[static_cast<size_t>(i)] = res.best_iterations[src_pos];
   }
@@ -472,6 +477,7 @@ int64_t ComputeEffectiveTrees(const Boosting* model, int best_iter, int num_clas
 struct SingleRepeatOutput {
   std::vector<std::vector<std::unique_ptr<Boosting>>> family_models;
   std::vector<std::vector<int>> family_best_iterations;
+  std::vector<std::vector<int>> family_member_trees_trained;
   std::vector<double> oof_predictions;  // row-major [num_data, num_families, num_class]
   std::vector<GroupFamilyStats> family_stats;
   double batch_wall_s = 0.0;
@@ -586,6 +592,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
   SingleRepeatOutput out;
   out.family_models.resize(M);
   out.family_best_iterations.resize(M);
+  out.family_member_trees_trained.resize(M);
   out.oof_predictions.assign(oof_elems, kNaN);
   out.family_stats.resize(M);
 
@@ -709,6 +716,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
           copy_group_oof_row_subset(wave.oof_predictions, 0, p, f);
           out.family_models[p].push_back(std::move(wave.models[0]));
           out.family_best_iterations[p].push_back(wave.best_iterations[0]);
+          out.family_member_trees_trained[p].push_back(static_cast<int>(wave.trees_trained[0]));
           trees_trained_fam += wave.total_trees_trained;
           peak_vram_fam = std::max(peak_vram_fam, wave.peak_vram_mb);
         }
@@ -801,25 +809,24 @@ SingleRepeatOutput RunSingleRepeatBatched(
       peak_vram_acc = std::max(peak_vram_acc, wave.peak_vram_mb);
       for (int exec_idx = 0; exec_idx < n_grp; ++exec_idx) {
         const size_t pos = static_cast<size_t>(exec_order[static_cast<size_t>(exec_idx)]);
+        out.family_stats[pos].trees_trained += wave.trees_trained[static_cast<size_t>(exec_idx)];
         out.family_models[pos].push_back(std::move(wave.models[static_cast<size_t>(exec_idx)]));
         out.family_best_iterations[pos].push_back(wave.best_iterations[static_cast<size_t>(exec_idx)]);
+        out.family_member_trees_trained[pos].push_back(static_cast<int>(wave.trees_trained[static_cast<size_t>(exec_idx)]));
         copy_group_oof_row_subset(wave.oof_predictions, pos, pos, f);
       }
     }
     out.batch_wall_s = total_wall_s;
     for (int pos = 0; pos < n_grp; ++pos) {
       const size_t p = static_cast<size_t>(pos);
-      int64_t n_all = 0;
       int64_t n_eff = 0;
       const auto& fms = out.family_models[p];
       const auto& fbs = out.family_best_iterations[p];
       for (size_t idx = 0; idx < fms.size(); ++idx) {
-        n_all += (fms[idx] != nullptr) ? static_cast<int64_t>(fms[idx]->NumberOfTotalModel()) : 0;
         n_eff += ComputeEffectiveTrees(fms[idx].get(), fbs[idx], num_class);
       }
       auto& st = out.family_stats[p];
       st.train_s = total_wall_s / static_cast<double>(std::max(1, n_grp));
-      st.trees_trained = n_all;
       st.effective_trees = n_eff;
       st.peak_vram_mb = peak_vram_acc;
     }
@@ -888,6 +895,10 @@ SingleRepeatOutput RunSingleRepeatBatched(
       copy_group_oof_row_subset(wave.oof_predictions, 0, p, /*filter_fold=*/-1);
       out.family_models[p] = std::move(wave.models);
       out.family_best_iterations[p] = std::move(wave.best_iterations);
+      out.family_member_trees_trained[p].reserve(wave.trees_trained.size());
+      for (const int64_t tc : wave.trees_trained) {
+        out.family_member_trees_trained[p].push_back(static_cast<int>(tc));
+      }
       int64_t n_eff = 0;
       const auto& fms = out.family_models[p];
       const auto& fbs = out.family_best_iterations[p];
@@ -969,16 +980,18 @@ SingleRepeatOutput RunSingleRepeatBatched(
     const size_t pos = static_cast<size_t>(exec_order[static_cast<size_t>(exec_idx)]);
     out.family_models[pos].reserve(static_cast<size_t>(nfold));
     out.family_best_iterations[pos].reserve(static_cast<size_t>(nfold));
+    out.family_member_trees_trained[pos].reserve(static_cast<size_t>(nfold));
     int64_t n_all = 0;
     int64_t n_eff = 0;
     for (int f = 0; f < nfold; ++f) {
       const size_t m_idx = static_cast<size_t>(exec_idx) * static_cast<size_t>(nfold) + static_cast<size_t>(f);
       auto& mod = wave.models[m_idx];
       const int bi = wave.best_iterations[m_idx];
-      n_all += (mod != nullptr) ? static_cast<int64_t>(mod->NumberOfTotalModel()) : 0;
+      n_all += wave.trees_trained[m_idx];
       n_eff += ComputeEffectiveTrees(mod.get(), bi, num_class);
       out.family_models[pos].push_back(std::move(mod));
       out.family_best_iterations[pos].push_back(bi);
+      out.family_member_trees_trained[pos].push_back(static_cast<int>(wave.trees_trained[m_idx]));
     }
     copy_group_oof_row_subset(wave.oof_predictions, pos, pos, /*filter_fold=*/-1);
     auto& st = out.family_stats[pos];
@@ -1018,6 +1031,7 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
   SingleRepeatOutput out;
   out.family_models.resize(static_cast<size_t>(n_grp));
   out.family_best_iterations.resize(static_cast<size_t>(n_grp));
+  out.family_member_trees_trained.resize(static_cast<size_t>(n_grp));
   out.oof_predictions.assign(oof_elems, kNaN);
   out.family_stats.resize(static_cast<size_t>(n_grp));
 
@@ -1082,8 +1096,10 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
       const bool has_res_oof = res_f.oof_predictions.size() >= oof_elems;
       for (int exec_i = 0; exec_i < n_grp; ++exec_i) {
         const size_t pos = static_cast<size_t>(exec_order[static_cast<size_t>(exec_i)]);
+        out.family_stats[pos].trees_trained += res_f.member_trees_trained[static_cast<size_t>(exec_i)];
         out.family_models[pos].push_back(std::move(res_f.models[static_cast<size_t>(exec_i)]));
         out.family_best_iterations[pos].push_back(res_f.best_iterations[static_cast<size_t>(exec_i)]);
+        out.family_member_trees_trained[pos].push_back(static_cast<int>(res_f.member_trees_trained[static_cast<size_t>(exec_i)]));
         if (has_res_oof) {
           for (int64_t i = 0; i < num_data; ++i) {
             if (static_cast<int>(fids_r[i]) == f) {
@@ -1096,17 +1112,14 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
     }
     out.batch_wall_s = total_wall_s;
     for (int pos = 0; pos < n_grp; ++pos) {
-      int64_t n_all = 0;
       int64_t n_eff = 0;
       const auto& fms = out.family_models[static_cast<size_t>(pos)];
       const auto& fbs = out.family_best_iterations[static_cast<size_t>(pos)];
       for (size_t idx = 0; idx < fms.size(); ++idx) {
-        n_all += (fms[idx] != nullptr) ? static_cast<int64_t>(fms[idx]->NumberOfTotalModel()) : 0;
         n_eff += ComputeEffectiveTrees(fms[idx].get(), fbs[idx], num_class);
       }
       auto& st = out.family_stats[static_cast<size_t>(pos)];
       st.train_s = total_wall_s / static_cast<double>(std::max(1, n_grp));
-      st.trees_trained = n_all;
       st.effective_trees = n_eff;
       st.peak_vram_mb = 0.0;
     }
@@ -1156,16 +1169,19 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
     const size_t pos = static_cast<size_t>(pos_i);
     out.family_models[pos].reserve(static_cast<size_t>(nfold));
     out.family_best_iterations[pos].reserve(static_cast<size_t>(nfold));
+    out.family_member_trees_trained[pos].reserve(static_cast<size_t>(nfold));
     int64_t n_all = 0;
     int64_t n_eff = 0;
     for (int f = 0; f < nfold; ++f) {
       auto& mod = res.models[k_off];
       const int bi = res.best_iterations[k_off];
+      const int64_t mt = res.member_trees_trained[k_off];
+      n_all += mt;
       ++k_off;
-      n_all += (mod != nullptr) ? static_cast<int64_t>(mod->NumberOfTotalModel()) : 0;
       n_eff += ComputeEffectiveTrees(mod.get(), bi, num_class);
       out.family_models[pos].push_back(std::move(mod));
       out.family_best_iterations[pos].push_back(bi);
+      out.family_member_trees_trained[pos].push_back(static_cast<int>(mt));
     }
     auto& st = out.family_stats[pos];
     st.train_s = dt_train / static_cast<double>(std::max(1, n_grp));
@@ -1385,6 +1401,7 @@ GroupTrainResult TrainEnsembleGroup(
   GroupTrainResult result;
   result.family_models.resize(M);
   result.family_best_iterations.resize(M);
+  result.family_member_trees_trained.resize(M);
   result.family_stats.resize(M);
   result.duan_params.resize(M);
   result.target_calibrations.resize(M);
@@ -1543,6 +1560,7 @@ GroupTrainResult TrainEnsembleGroup(
         for (size_t k = 0; k < rep.family_models[p].size(); ++k) {
           result.family_models[p].push_back(std::move(rep.family_models[p][k]));
           result.family_best_iterations[p].push_back(rep.family_best_iterations[p][k]);
+          result.family_member_trees_trained[p].push_back(rep.family_member_trees_trained[p][k]);
         }
         for (int64_t i = 0; i < num_data; ++i) {
           result.oof_predictions[static_cast<size_t>(i) * M + p] += col_inv_buf[static_cast<size_t>(i)] * inv_n_repeats;
@@ -1572,6 +1590,7 @@ GroupTrainResult TrainEnsembleGroup(
         for (size_t k = 0; k < rep.family_models[p].size(); ++k) {
           result.family_models[p].push_back(std::move(rep.family_models[p][k]));
           result.family_best_iterations[p].push_back(rep.family_best_iterations[p][k]);
+          result.family_member_trees_trained[p].push_back(rep.family_member_trees_trained[p][k]);
         }
         auto& dst_st = result.family_stats[p];
         const auto& src_st = rep.family_stats[p];
@@ -1738,6 +1757,7 @@ GroupTrainResult TrainClipExcessGroup(
   GroupTrainResult result;
   result.family_models.resize(M);
   result.family_best_iterations.resize(M);
+  result.family_member_trees_trained.resize(M);
   result.family_stats.resize(M);
   result.duan_params.resize(M);
   result.target_calibrations.resize(M);
@@ -1824,6 +1844,8 @@ GroupTrainResult TrainClipExcessGroup(
         sum->RotateIterations(best[0], used[0], used[0] + best[1]);
         result.family_stats[p].effective_trees += best[0] + best[1];
         result.family_best_iterations[p].push_back(best[0] + best[1]);
+        result.family_member_trees_trained[p].push_back(
+            parts[0].family_member_trees_trained[p][f] + parts[1].family_member_trees_trained[p][f]);
         result.family_models[p].push_back(std::move(sum));
       }
       result.target_calibrations[p].push_back(TargetCalibration{1.0, 0.0});
@@ -1914,6 +1936,7 @@ GroupTrainResult TrainTransformedEnsembleGroup(
   GroupTrainResult result;
   result.family_models.resize(M);
   result.family_best_iterations.resize(M);
+  result.family_member_trees_trained.resize(M);
   result.family_stats.resize(M);
   result.duan_params.resize(M);
   result.target_calibrations.resize(M);
@@ -1979,6 +2002,7 @@ GroupTrainResult TrainTransformedEnsembleGroup(
       const size_t p = part[k];
       result.family_models[p] = std::move(sub.family_models[k]);
       result.family_best_iterations[p] = std::move(sub.family_best_iterations[k]);
+      result.family_member_trees_trained[p] = std::move(sub.family_member_trees_trained[k]);
       result.family_stats[p] = sub.family_stats[k];
       result.target_calibrations[p] = std::move(sub.target_calibrations[k]);
       for (size_t i = 0; i < static_cast<size_t>(num_data); ++i) {
