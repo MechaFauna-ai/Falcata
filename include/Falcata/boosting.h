@@ -727,6 +727,9 @@ class FALCATA_EXPORT Boosting {
     return conv;
   }
 
+  /*! \brief Like DescribeOutputConversion, resolving the objective's link independently of OutputTemperature(). */
+  OutputConversion DescribeObjectiveOutputConversion(const PredictRange& range) const;
+
   /*! \brief Add an offset to host scores with num_output values per row and convert them (FLC_BoosterApplyOffset) */
   void ApplyOffsetOnHost(const PredictRange& range, int num_output, const OffsetRequest& request) const;
 

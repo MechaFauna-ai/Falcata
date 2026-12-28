@@ -31,6 +31,7 @@ from .basic import (
     _FALCATA_WeightType,
     _label_matrix_to_numpy,
     _log_warning,
+    _offset_argument,
     _validate_params_if_strict,
 )
 from .callback import _EvalResultDict, record_evaluation
@@ -1557,8 +1558,6 @@ class FalcataModel(_FalcataModelBase):
             and not pred_leaf
             and not pred_contrib
             and not pred_interactions
-            and offset is None
-            and exposure is None
             and not validate_features
             and start_iteration == 0
             and num_iteration is None
@@ -1568,13 +1567,32 @@ class FalcataModel(_FalcataModelBase):
 
             has_early_stop = any(bool(predict_params.get(a)) for a in _ConfigAliases.get("pred_early_stop"))
             if not scipy.sparse.issparse(X) and not has_early_stop:
-                comp_pred_kw: Dict[str, Any] = {"raw_score": raw_score}
+                comp_pred_kw: Dict[str, Any] = {}
                 n_thr = predict_params.get("num_threads", 0)
                 if isinstance(n_thr, int) and n_thr > 0:
                     comp_pred_kw["num_threads"] = n_thr
                 if "device" in kwargs:
                     comp_pred_kw["device"] = kwargs["device"]
-                result = self._compressed_model.predict(X, **comp_pred_kw)
+                if offset is not None or exposure is not None:
+                    values, is_exposure = _offset_argument(offset, exposure)
+                    raw = self._compressed_model.predict(X, raw_score=True, **comp_pred_kw)
+                    comp_booster = (
+                        self._compressed_model.booster
+                        if isinstance(getattr(self._compressed_model, "booster", None), Booster)
+                        else self._Booster
+                    )
+                    assert comp_booster is not None
+                    result = comp_booster._apply_offset(
+                        raw,
+                        values,
+                        is_exposure,
+                        raw_score,
+                        start_iteration=0,
+                        num_iteration=None,
+                        deterministic=bool(predict_params.get("deterministic")),
+                    )
+                else:
+                    result = self._compressed_model.predict(X, raw_score=raw_score, **comp_pred_kw)
                 return result if raw_score else self._ordinal_mean_for_regressor(result)
         result = self._Booster.predict(  # type: ignore[union-attr]
             X,

@@ -9527,10 +9527,19 @@ class Booster:
         kwargs: Dict[str, Any],
     ) -> Any:
         values, is_exposure = _offset_argument(offset, exposure)
+        # Resolve an open-ended iteration range once so raw prediction and random-forest averaging use the same trees.
+        eff_num_iter = num_iteration
+        if eff_num_iter is None:
+            eff_num_iter = self.best_iteration if start_iteration <= 0 else -1
+        if eff_num_iter <= 0:
+            total_iter = self.current_iteration()
+            start = max(0, start_iteration)
+            if total_iter > start:
+                eff_num_iter = total_iter - start
         raw_pred = self.predict(
             data=data,
             start_iteration=start_iteration,
-            num_iteration=num_iteration,
+            num_iteration=eff_num_iter,
             raw_score=True,
             pred_leaf=False,
             pred_contrib=False,
@@ -9541,7 +9550,7 @@ class Booster:
             **kwargs,
         )
         return self._apply_offset(
-            raw_pred, values, is_exposure, raw_score, start_iteration, num_iteration, deterministic=deterministic
+            raw_pred, values, is_exposure, raw_score, start_iteration, eff_num_iter, deterministic=deterministic
         )
 
     def _apply_offset(

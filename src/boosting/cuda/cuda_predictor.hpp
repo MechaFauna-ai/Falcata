@@ -260,14 +260,18 @@ struct EarlyStopPlan {
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
 
+/*! \brief Set *invalid to 1 if any offset is non-finite or any exposure is non-positive (cuda_predictor.cu) */
+void LaunchValidateOffsetKernel(const double* offset, int64_t num_offset, bool is_exposure, int* invalid,
+                                cudaStream_t stream);
+
 /*!
  * \brief out = score / divisor + offset (or the logarithm of an exposure), with one offset or one per row. With
  *        from_prediction the scores are predictions that `conv` converts to a margin first, and back afterwards if
- *        convert_back is set. Sets *invalid to 1 for a non-finite offset or a non-positive exposure (cuda_predictor.cu)
+ *        convert_back is set (cuda_predictor.cu)
  */
 void LaunchApplyOffsetKernel(const double* scores, int64_t num_row, int num_output, double divisor,
                              const double* offset, bool offset_per_row, bool is_exposure, bool from_prediction,
-                             bool convert_back, const ScalarOutputConversion& conv, double* out, int* invalid,
+                             bool convert_back, const ScalarOutputConversion& conv, double* out,
                              cudaStream_t stream);
 
 /*! \brief composite-boosting device helper kernels (cuda_predictor.cu) */

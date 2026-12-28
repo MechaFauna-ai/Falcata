@@ -263,6 +263,11 @@ def test_temperature_does_not_scale_the_offset(objective):
     want = {"regression": bst.predict(X) + np.log(4.0), "poisson": 4.0 * bst.predict(X), "multiclass": bst.predict(X)}
     np.testing.assert_allclose(bst.predict(X, exposure=4.0), want[objective], rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(bst.predict(X, offset=np.zeros(len(X))), bst.predict(X), rtol=1e-12)
+    if objective in ("regression", "poisson"):
+        pred = bst.predict(X)
+        np.testing.assert_allclose(
+            bst._apply_offset(pred, 4.0, True, False, from_prediction=True), want[objective], rtol=1e-12, atol=1e-12
+        )
     if objective == "regression":
         assert np.all(np.isfinite(bst.predict(X, offset=1e308)))
 
@@ -360,12 +365,12 @@ def test_device_arrays_keep_their_library(objective, library):
 
 @pytest.mark.skipif(os.getenv("TASK", "") != "cuda", reason="requires TASK=cuda")
 @pytest.mark.parametrize("library", ["cupy", "torch"])
-@pytest.mark.parametrize("task", ["binary", "signed"])
+@pytest.mark.parametrize("task", ["binary", "multiclass", "signed"])
 def test_blends_without_a_whole_booster_take_device_arrays(task, library):
     lib = pytest.importorskip(library)
-    if task == "binary":
-        ens, X = _fit([GBDT, LINEAR], "binary", device="cuda")
-        ens.select("mean")
+    if task in ("binary", "multiclass"):
+        ens, X = _fit([GBDT, LINEAR], task, device="cuda")
+        ens.select("nn_logistic" if task == "multiclass" else "mean")
     else:
         ens, X = _fit([ModelSpec("signed", TREE, signed_magnitude=True), LINEAR], device="cuda")
         ens.select("best")
@@ -375,6 +380,54 @@ def test_blends_without_a_whole_booster_take_device_arrays(task, library):
     got = ens.predict(data, offset=offset)
     got = got if isinstance(got, np.ndarray) else (got.get() if library == "cupy" else got.cpu().numpy())
     np.testing.assert_allclose(got, ens.predict(X, offset=offset), rtol=1e-9, atol=1e-9)
+    if task == "binary":
+        got_det = ens.predict(data, offset=offset, deterministic=True)
+        got_det = (
+            got_det
+            if isinstance(got_det, np.ndarray)
+            else (got_det.get() if library == "cupy" else got_det.cpu().numpy())
+        )
+        np.testing.assert_array_equal(got_det, ens.predict(X, offset=offset, deterministic=True))
+
+
+def test_compressed_classifier_preserves_margins_with_offset():
+    X, y = _data("binary")
+    clf = flc.FalcataClassifier(n_estimators=12, max_depth=3, num_leaves=7, n_jobs=2, verbose=-1).fit(X, y)
+    clf.compress("add", mode="sign")
+    base_proba = clf.predict_proba(X)
+    base_raw = clf.predict(X, raw_score=True)
+    np.testing.assert_allclose(clf.predict_proba(X, offset=0.0), base_proba, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(clf.predict(X, raw_score=True, offset=0.5), base_raw + 0.5, rtol=1e-12, atol=1e-12)
+    shifted = 1.0 / (1.0 + np.exp(-(base_raw + 0.5)))
+    np.testing.assert_allclose(clf.predict_proba(X, offset=0.5)[:, 1], shifted, rtol=1e-12, atol=1e-12)
+
+
+def test_random_forest_start_iteration_slice_and_open_range():
+    X, y = _data("regression")
+    bst = flc.train(
+        {"boosting_type": "rf", "bagging_fraction": 0.7, "bagging_freq": 1, "verbose": -1, "num_threads": 2},
+        flc.Dataset(X, y),
+        8,
+    )
+    for start, num in [(2, 4), (3, 10), (5, None)]:
+        base = bst.predict(X, start_iteration=start, num_iteration=num)
+        np.testing.assert_allclose(
+            bst.predict(X, start_iteration=start, num_iteration=num, offset=1.25), base + 1.25, rtol=1e-12
+        )
+
+
+@pytest.mark.skipif(os.getenv("TASK", "") != "cuda", reason="requires TASK=cuda")
+def test_cuda_invalid_offset_leaves_inplace_scores_intact():
+    cupy = pytest.importorskip("cupy")
+    X, y = _data("regression")
+    bst = flc.train({"objective": "regression", "verbose": -1, "num_threads": 2}, flc.Dataset(X, y), 6)
+    scores = cupy.asarray(bst.predict(X, raw_score=True), dtype=cupy.float64)
+    snapshot = scores.copy()
+    bad_offset = cupy.zeros(len(X), dtype=cupy.float64)
+    bad_offset[-1] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        bst._apply_offset(scores, bad_offset, False, False)
+    np.testing.assert_array_equal(cupy.asnumpy(scores), cupy.asnumpy(snapshot))
 
 
 @pytest.mark.skipif(os.getenv("TASK", "") != "cuda", reason="requires TASK=cuda")

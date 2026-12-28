@@ -21,9 +21,11 @@ from .basic import (
     _add_link_offset,
     _c_str,
     _ConfigAliases,
+    _device_values_to_numpy,
     _has_metal_predictor,
     _link_scale_offset,
     _log_info,
+    _numpy_to_device_of,
     _offset_argument,
     _param_dict_to_str,
     _resolve_device_type,
@@ -1032,7 +1034,19 @@ def _predict_neural_models(
     return acc
 
 
-def _softmax_rows_stable(logits: np.ndarray) -> np.ndarray:
+def _softmax_rows_stable(logits: Any) -> Any:
+    mod = type(logits).__module__
+    if mod.startswith("torch"):
+        import torch  # noqa: PLC0415
+
+        return torch.softmax(logits.to(dtype=torch.float64), dim=1)
+    if mod.startswith("cupy"):
+        import cupy  # noqa: PLC0415
+
+        z = cupy.asarray(logits, dtype=cupy.float64)
+        z_shift = z - cupy.max(z, axis=1, keepdims=True)
+        ez = cupy.exp(z_shift)
+        return ez / cupy.sum(ez, axis=1, keepdims=True)
     z = np.asarray(logits, dtype=np.float64)
     z_shift = z - np.max(z, axis=1, keepdims=True)
     ez = np.exp(z_shift)
@@ -8179,8 +8193,17 @@ class DiverseEnsemble:
         if raw_score or self.task == "regression":
             return shifted
         if self.task == "multiclass":
-            return _softmax_rows_stable(margin)  # an offset common to all classes cancels; a large one would round
-        return _stable_sigmoid(float(self.base_params.get("sigmoid", 1.0)) * shifted)
+            return (
+                _numpy_to_device_of(_softmax_rows_stable(_device_values_to_numpy(margin)), margin)
+                if deterministic and hasattr(margin, "__cuda_array_interface__")
+                else _softmax_rows_stable(margin)
+            )
+        sig_scale = float(self.base_params.get("sigmoid", 1.0))
+        return (
+            _numpy_to_device_of(_stable_sigmoid(sig_scale * _device_values_to_numpy(shifted)), shifted)
+            if deterministic and hasattr(shifted, "__cuda_array_interface__")
+            else _stable_sigmoid(sig_scale * shifted)
+        )
 
     def _is_tree_only_raw(self) -> bool:
         """Whether ``unified_booster_`` alone makes the prediction."""
