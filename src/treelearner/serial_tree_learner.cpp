@@ -594,6 +594,9 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
   }
 
   Log::Debug("Trained a tree with leaves = %d and depth = %d", tree->num_leaves(), cur_depth);
+  if (small_node_num_searched_ > 0) {
+    Log::Debug("Searched %d leaves from their rows instead of histograms", small_node_num_searched_);
+  }
   return tree.release();
 }
 
@@ -894,6 +897,7 @@ bool SerialTreeLearner::SmallNodeSearchHandlesBins() {
 void SerialTreeLearner::PrepareSmallNodeSearch() {
   small_nodes_enabled_ = false;
   in_small_nodes_ = false;
+  small_node_num_searched_ = 0;
   if (!SmallNodeSearchEligible()) {
     return;
   }
@@ -1016,6 +1020,7 @@ void SerialTreeLearner::FindBestSplitsInSmallNodes(const Tree* tree) {
                                                 leaf_splits->sum_gradients(), leaf_splits->sum_hessians(),
                                                 GetParentOutput(tree, leaf_splits));
     smaller_node = node;
+    ++small_node_num_searched_;
     const int num_features = static_cast<int>(features.size());
     // below this many visits of rows, waking the threads costs more than the search; categorical features also scan
     // and sort all their bins

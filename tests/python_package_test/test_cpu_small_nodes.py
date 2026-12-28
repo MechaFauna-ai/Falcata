@@ -1,5 +1,7 @@
 """CPU nodes with fewer rows than bins are searched from their rows; the models must equal the histogram path's."""
 
+import re
+
 import numpy as np
 import pytest
 from scipy import sparse
@@ -27,6 +29,14 @@ def _assert_same_as_histograms(X, y, params, **kwargs):
     return model
 
 
+def _leaves_searched_from_rows(capsys, X, y, params, **kwargs):
+    capsys.readouterr()
+    _trees(X, y, {**params, "verbose": 2}, **kwargs)
+    log = capsys.readouterr().out
+    assert "Trained a tree" in log  # debug lines are captured
+    return sum(int(count) for count in re.findall(r"Searched (\d+) leaves from their rows", log))
+
+
 FOREST = {
     "boosting": "rf",
     "bagging_fraction": 0.632,
@@ -41,16 +51,20 @@ FOREST = {
 @pytest.mark.parametrize("num_threads", [1, 4])
 # 0.4 with fewer than 100 features trains on a copied subset, refilled for every tree
 @pytest.mark.parametrize(("bagging_fraction", "num_features"), [(0.632, 200), (0.4, 40)])
-def test_deep_forest_matches_histogram_path(num_threads, bagging_fraction, num_features):
+def test_deep_forest_matches_histogram_path(capsys, num_threads, bagging_fraction, num_features):
     rng = np.random.default_rng(0)
     X = rng.normal(size=(800, num_features))
     y = X[:, :5].sum(axis=1) + rng.normal(size=800)
     params = {**FOREST, "objective": "regression", "num_threads": num_threads, "bagging_fraction": bagging_fraction}
     model = _assert_same_as_histograms(X, y, params)
-    assert model.dump_model()["tree_info"][0]["num_leaves"] > 200
+    num_leaves = sum(tree["num_leaves"] for tree in model.dump_model()["tree_info"])
+    assert num_leaves > 5 * 200
+    # a tree with n leaves searches up to 2 n - 1 nodes; most of them are small
+    assert _leaves_searched_from_rows(capsys, X, y, params) > num_leaves
+    assert _leaves_searched_from_rows(capsys, X, y, {**params, **HISTOGRAM_PATH}) == 0
 
 
-def test_inexact_gradient_sums_fall_back():
+def test_inexact_gradient_sums_fall_back(capsys):
     # 1e-12 next to values around 1 makes sums depend on their order, so the histogram path must keep the tree
     rng = np.random.default_rng(1)
     X = rng.normal(size=(600, 20))
@@ -58,14 +72,18 @@ def test_inexact_gradient_sums_fall_back():
     y[::7] = 1e-12 * rng.normal(size=y[::7].size)
     params = {**FOREST, "objective": "regression", "feature_fraction_bynode": 0.3, "boost_from_average": False}
     _assert_same_as_histograms(X, y, params)
+    assert _leaves_searched_from_rows(capsys, X, y, params) == 0
 
 
-def test_wide_data_builds_sampled_features_only():
+def test_wide_data_builds_sampled_features_only(capsys):
     rng = np.random.default_rng(2)
     X = rng.normal(size=(300, 1500))
     y = X[:, 0] + rng.normal(size=300)
     params = {"objective": "regression", "feature_fraction_bynode": 0.02, "wide_bynode_histograms": True}
-    _assert_same_as_histograms(X, y, {**FOREST, **params, "num_leaves": 200})
+    params = {**FOREST, **params, "num_leaves": 200}
+    model = _assert_same_as_histograms(X, y, params)
+    num_leaves = sum(tree["num_leaves"] for tree in model.dump_model()["tree_info"])
+    assert _leaves_searched_from_rows(capsys, X, y, params) > num_leaves
 
 
 def test_random_categorical_search_keeps_its_draws():

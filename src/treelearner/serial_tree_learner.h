@@ -529,7 +529,9 @@ class SerialTreeLearner: public TreeLearner {
   data_size_t small_node_tree_rows_ = 0;
   /*! \brief The current leaves are searched by SmallNodeSearch */
   bool in_small_nodes_ = false;
-  /*! \brief Rows in the current leaves up to which SmallNodeSearch is used */
+  /*! \brief Leaves of this tree searched by SmallNodeSearch, for the debug log */
+  int small_node_num_searched_ = 0;
+  /*! \brief Rows of two sibling leaves together, or of the root, up to which SmallNodeSearch is used */
   data_size_t small_node_max_rows_ = 0;
   /*! \brief Node of the leaves' parent in small_node_search_, -1 at the root or if the parent does not matter */
   int small_node_parent_ = -1;
