@@ -154,20 +154,17 @@ FALCATA_HURDLE_HD HurdleRow HurdleReconcileRow(const T* p_pos, const T* p_neg, c
     r.p_neg /= total;
     r.signed_mean = HurdleMul(r.p_pos, r.mean_pos) - HurdleMul(r.p_neg, r.mean_neg);
   } else {
-    // The signed mean is preserved, so the pooled value above is returned as it is, without new rounding.
-    // Take e * b / (a + b) from the positive and e * a / (a + b) from the negative mass. Scaling by the larger
-    // magnitude keeps a + b finite; e never exceeds either probability except by rounding.
-    const double e = HurdleMin(excess, HurdleMin(r.p_pos, r.p_neg));
+    // Taking e * b / (a + b) from the positive and e * a / (a + b) from the negative mass gives
+    //   (p_pos * a + (1 - p_neg) * b) / (a + b)  and  (p_neg * b + (1 - p_pos) * a) / (a + b).
+    // These sums have no negative term, so small masses keep their precision. Dividing by the larger magnitude keeps
+    // a + b finite. The signed mean is preserved, so the pooled value above is returned without new rounding.
     const double hi = HurdleMax(r.mean_pos, r.mean_neg);
-    double share_pos = 0.5, share_neg = 0.5;
-    if (hi > 0.0) {
-      const double a = r.mean_pos / hi;
-      const double b = r.mean_neg / hi;
-      share_pos = b / (a + b);
-      share_neg = a / (a + b);
-    }
-    r.p_pos = HurdleMax(r.p_pos - HurdleMul(e, share_pos), 0.0);
-    r.p_neg = HurdleMax(r.p_neg - HurdleMul(e, share_neg), 0.0);
+    const double a = hi > 0.0 ? r.mean_pos / hi : 1.0;
+    const double b = hi > 0.0 ? r.mean_neg / hi : 1.0;
+    const double pos = (HurdleMul(r.p_pos, a) + HurdleMul(1.0 - r.p_neg, b)) / (a + b);
+    const double neg = (HurdleMul(r.p_neg, b) + HurdleMul(1.0 - r.p_pos, a)) / (a + b);
+    r.p_pos = pos;
+    r.p_neg = neg;
   }
   return r;
 }
