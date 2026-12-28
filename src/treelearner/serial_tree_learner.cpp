@@ -4224,6 +4224,11 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   for (auto& hbuf : leaf_hists) {
     hist_builder->Release(&hbuf);
   }
+  // buffers for the next tree: enough to skip the allocations of small models without holding much between trees
+  constexpr double kMaxIdleHistogramMB = 64.0;
+  const double idle_mb = config_->histogram_pool_size > 0.0 ? std::min(config_->histogram_pool_size, kMaxIdleHistogramMB)
+                                                            : kMaxIdleHistogramMB;
+  hist_builder->Trim(static_cast<size_t>(idle_mb * 1024.0 * 1024.0));
 
   if (plan.needs_full_refit ||
       (!IsCUDATreeLearner() && config_->use_quantized_grad && config_->quant_train_renew_leaf)) {

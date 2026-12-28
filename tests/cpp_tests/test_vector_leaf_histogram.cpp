@@ -8,8 +8,10 @@
 #include <Falcata/dataset.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -61,12 +63,38 @@ std::vector<double> ReferenceHistogram(const Dataset* dataset, const std::vector
   return hist;
 }
 
+/*! \brief Lets datasets built from ordinary data use 1-bit and 2-bit columns while in scope */
+class ScopedSubByteBins {
+ public:
+  ScopedSubByteBins() {
+    const char* old = std::getenv(kName);
+    had_value_ = old != nullptr;
+    value_ = had_value_ ? old : "";
+    Set("1");
+  }
+  ~ScopedSubByteBins() { Set(had_value_ ? value_.c_str() : ""); }
+
+ private:
+  static void Set(const char* value) {
+#ifdef _WIN32
+    _putenv_s(kName, value);
+#else
+    setenv(kName, value, 1);
+#endif
+  }
+  static constexpr const char* kName = "FALCATA_MIN_DENSE_BIN_BITS";
+  bool had_value_ = false;
+  std::string value_;
+};
+
 }  // namespace
 
 TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
   const int num_rows = 20000;  // more than two blocks
   const int num_cols = 12;
+  const ScopedSubByteBins sub_byte_bins;
   std::mt19937 rng(7);
+  std::set<int> bit_widths;  // 0: read through the iterator
   const std::vector<double> data = MakeData(num_rows, num_cols, &rng);
   for (const std::string max_bin : {"15", "255", "1000"}) {
     const std::string params = "device_type=cpu verbosity=-1 min_data_in_bin=1 max_bin=" + max_bin;
@@ -79,6 +107,10 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
     for (int f = 0; f < dataset->num_features(); ++f) {
       features.push_back(f);
       offsets.push_back(offsets.back() + static_cast<size_t>(dataset->FeatureNumBin(f)));
+      uint8_t bit_type = 0;
+      uint32_t min_bin = 0, max_bin = 0, most_freq_bin = 0;
+      const void* dense = dataset->GetDenseFeatureData(f, &bit_type, &min_bin, &max_bin, &most_freq_bin);
+      bit_widths.insert(dense == nullptr ? 0 : bit_type);
     }
     ASSERT_GT(features.size(), 6u);
     for (const int num_planes : {2, 3, 4, 7, 12, 16}) {
@@ -115,6 +147,7 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
     }
     ASSERT_EQ(0, FLC_DatasetFree(handle));
   }
+  EXPECT_EQ(bit_widths, (std::set<int>{0, 1, 2, 4, 8, 16}));
 }
 
 }  // namespace Falcata

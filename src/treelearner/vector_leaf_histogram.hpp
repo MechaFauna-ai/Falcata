@@ -132,9 +132,11 @@ class VectorHistogramBuilder {
     if (gathered_.size() < block_rows * static_cast<size_t>(width_)) {
       gathered_.resize(block_rows * static_cast<size_t>(width_));
     }
-    const bool parallel = num_threads_ > 1 &&
-                          static_cast<int64_t>(cnt) * num_features * width_ >= kMinParallelWork;
-#pragma omp parallel num_threads(num_threads_) if (parallel)
+    // features are the unit of work: threads beyond their number would only wait at the end of every block
+    const int team = static_cast<int64_t>(cnt) * num_features * width_ >= kMinParallelWork
+                         ? std::max(1, std::min(num_threads_, num_features))
+                         : 1;
+#pragma omp parallel num_threads(team) if (team > 1)
     {
       uint32_t bins[kBlockRows];
 #pragma omp for schedule(static)
@@ -145,8 +147,8 @@ class VectorHistogramBuilder {
           columns_[static_cast<size_t>(fi)].iterator->Reset(0);
         }
       }
-      for (data_size_t begin = 0; begin < cnt; begin += kBlockRows) {
-        const data_size_t rows = std::min(kBlockRows, cnt - begin);
+      for (int64_t begin = 0; begin < cnt; begin += kBlockRows) {
+        const data_size_t rows = static_cast<data_size_t>(std::min<int64_t>(kBlockRows, cnt - begin));
         const data_size_t* block_idx = idx + begin;
 #pragma omp for schedule(static)
         for (data_size_t j = 0; j < rows; ++j) {
@@ -184,6 +186,17 @@ class VectorHistogramBuilder {
       pool_.push_back(std::move(*buffer));
     }
     buffer->clear();
+  }
+
+  /*! \brief Free released buffers until at most max_bytes stay */
+  void Trim(size_t max_bytes) {
+    size_t bytes = 0;
+    size_t keep = 0;
+    while (keep < pool_.size() && bytes + pool_[keep].capacity() * sizeof(double) <= max_bytes) {
+      bytes += pool_[keep].capacity() * sizeof(double);
+      ++keep;
+    }
+    pool_.resize(keep);
   }
 
  private:
