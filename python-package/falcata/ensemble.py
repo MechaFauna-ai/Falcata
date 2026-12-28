@@ -144,8 +144,10 @@ _VALID_METRIC_MULTI_ERROR = 7
 _VALID_METRIC_NDCG = 8
 _VALID_METRIC_BINARY_AP = 9
 _VALID_METRIC_BINARY_AUC = 10
+_VALID_METRIC_CROSS_ENTROPY = 11
 
 _BINARY_OBJECTIVES = frozenset({"binary", "binary_logloss", "focal", "binary_focal", "focal_loss"})
+_SOFT_LABEL_OBJECTIVES = frozenset({"cross_entropy", "xentropy"})
 _FOCAL_OBJECTIVES = frozenset({"focal", "binary_focal", "focal_loss"})
 _MULTICLASS_OBJECTIVES = frozenset({"multiclass", "softmax"})
 _RANKING_OBJECTIVES = frozenset(
@@ -1857,6 +1859,7 @@ _EVAL_OOF_METRIC_MAP = {
     "neg_pr_auc": 3,
     "multiclass_logloss": 4,
     "multi_logloss": 4,
+    "cross_entropy": 5,
 }
 
 
@@ -1869,7 +1872,11 @@ def eval_oof_loss(
     metric: Optional[str] = None,
     sample_weight: Optional[Any] = None,
 ) -> float:
-    """Evaluate an OOF prediction vector/matrix loss natively in C++ via ``FLC_EnsembleEvalOOFLoss``."""
+    """Evaluate an OOF prediction vector/matrix loss natively in C++ via ``FLC_EnsembleEvalOOFLoss``.
+
+    ``metric="cross_entropy"`` is the binary log loss against soft labels in ``[0, 1]``; every other
+    binary metric treats a label ``> 0`` as positive.
+    """
     if task not in _EVAL_OOF_TASK_MAP:
         raise ValueError(f"task must be 'regression', 'binary', or 'multiclass', got {task!r}")
     if space not in ("raw", "prob"):
@@ -1996,8 +2003,14 @@ def select_and_merge_ensemble(
     member_family_ids: Optional[Sequence[int]] = None,
     use_best_iteration: bool = True,
     num_threads: int = 0,
+    soft_labels: bool = False,
 ) -> Dict[str, Any]:
-    """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation."""
+    """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation.
+
+    With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``.
+    """
+    if soft_labels and task != "binary":
+        raise ValueError(f"soft_labels=True requires task='binary', got {task!r}")
     if task not in ("binary", "regression"):
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
     if method not in _SELECT_MERGE_METHOD_MAP:
@@ -2080,7 +2093,7 @@ def select_and_merge_ensemble(
             fid_ptr,
             ctypes.c_int64(X_arr.shape[0]),
             ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_int(1 if task == "binary" else 0),
+            ctypes.c_int(2 if soft_labels else (1 if task == "binary" else 0)),
             ctypes.c_double(float(sigmoid)),
             ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
             alpha_ptr,
@@ -2413,6 +2426,7 @@ class Ensemble:
         obj_raw = _get_param_by_aliases(self.params, "objective", "regression")
         obj_str = str(obj_raw).lower()
         self._is_binary: bool = obj_str in _BINARY_OBJECTIVES
+        self._is_soft: bool = obj_str in _SOFT_LABEL_OBJECTIVES  # probabilities in [0, 1] as labels
         self._is_focal: bool = obj_str in _FOCAL_OBJECTIVES or float(self.params.get("focal_gamma", 0.0)) > 0.0
         self._is_multiclass: bool = obj_str in _MULTICLASS_OBJECTIVES
         self._num_class: int = int(_get_param_by_aliases(self.params, "num_class", 1)) if self._is_multiclass else 1
@@ -2487,6 +2501,14 @@ class Ensemble:
     def _resolve_valid_metric_kind(self, require_supported: bool = False) -> int:
         metric_param = _get_param_by_aliases(self.params, "metric", None)
         kind: Optional[int] = None
+        if self._is_soft:
+            m_soft = [metric_param] if isinstance(metric_param, str) else list(metric_param or [])
+            if require_supported and any(str(m).lower() not in ("", *_SOFT_LABEL_OBJECTIVES) for m in m_soft):
+                raise ValueError(
+                    f"Ensemble fold validation supports only metric='cross_entropy' for objective='cross_entropy', "
+                    f"got {m_soft!r}"
+                )
+            return _VALID_METRIC_CROSS_ENTROPY
         if metric_param is not None:
             m_list = [metric_param] if isinstance(metric_param, str) else list(metric_param)
             if len(m_list) > 1:
@@ -3061,7 +3083,7 @@ class Ensemble:
                 return _aggregate_predictions_cpu(
                     raw_margin.reshape(-1, 1),
                     agg_mode=_AGG_MARGIN_MEAN,
-                    is_binary=self._is_binary,
+                    is_binary=self._is_binary or self._is_soft,
                     raw_score=raw_score,
                     weights=np.ones(1, dtype=np.float64),
                     prior_deltas=np.array([float(np.dot(w_arr, deltas))], dtype=np.float64),
@@ -3134,7 +3156,7 @@ class Ensemble:
         return _aggregate_predictions_cpu(
             raw_mat,
             agg_mode=agg_mode,
-            is_binary=self._is_binary,
+            is_binary=self._is_binary or self._is_soft,
             raw_score=raw_score,
             weights=w_arr,
             prior_deltas=deltas,
@@ -3248,7 +3270,7 @@ class Ensemble:
                     _c_str(param_str),
                     ctypes.c_int(deterministic),
                     ctypes.c_int(agg_mode),
-                    ctypes.c_int(1 if self._is_binary else 0),
+                    ctypes.c_int(1 if (self._is_binary or self._is_soft) else 0),
                     ctypes.c_int(1 if raw_score else 0),
                     w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,
@@ -3289,7 +3311,7 @@ class Ensemble:
                 _c_str(param_str),
                 ctypes.c_int(deterministic),
                 ctypes.c_int(agg_mode),
-                ctypes.c_int(1 if self._is_binary else 0),
+                ctypes.c_int(1 if (self._is_binary or self._is_soft) else 0),
                 ctypes.c_int(1 if raw_score else 0),
                 w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 d_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if d_c is not None else None,

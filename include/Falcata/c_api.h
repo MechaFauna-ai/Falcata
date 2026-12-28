@@ -1300,7 +1300,8 @@ FALCATA_C_EXPORT int FLC_CVBoostersUpdateManyItersWithEval(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc,
+ *                          11=cross_entropy (soft labels in [0, 1]; objective=cross_entropy only)
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1385,7 +1386,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDA(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc,
+ *                          11=cross_entropy (soft labels in [0, 1]; objective=cross_entropy only)
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1474,7 +1476,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc,
+ *                          11=cross_entropy (soft labels in [0, 1]; objective=cross_entropy only)
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
  * \param[out] out_global_best_iteration Optional output receiving 1-based global best iteration
@@ -1565,7 +1568,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCUDAEx2(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities into out_oof_preds
  * \param valid_metric_kind 0=L2 (MSE), 1=RMSE, 2=binary_logloss, 3=binary_focal,
  *                          4=binary_logloss_calibrated, 5=binary_focal_calibrated,
- *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc
+ *                          6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_average_precision, 10=binary_auc,
+ *                          11=cross_entropy (soft labels in [0, 1]; objective=cross_entropy only)
  * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param[out] out_boosters Pre-allocated array of K BoosterHandles (caller must free with ``FLC_BoosterFree``)
  * \param[out] out_best_iterations Optional array of K ints receiving 1-based best iteration per member
@@ -1763,7 +1767,8 @@ FALCATA_C_EXPORT int FLC_EnsembleClassifyOverrides(int num_keys,
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
  * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
  *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
- *                          9 = binary average precision (PR-AUC)
+ *                          9 = binary average precision (PR-AUC), 11 = cross_entropy (soft labels in
+ *                          [0, 1]; objective=cross_entropy only)
  * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
  * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
  * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
@@ -1845,7 +1850,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPU(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
  * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
  *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
- *                          9 = binary average precision (PR-AUC)
+ *                          9 = binary average precision (PR-AUC), 11 = cross_entropy (soft labels in
+ *                          [0, 1]; objective=cross_entropy only)
  * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles
  * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
  * \param[out] out_global_best_iteration Optional 1-based best iteration when ``early_stopping_mode == 1``
@@ -1924,7 +1930,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx(
  * \param oof_raw_score Non-zero to write raw margins instead of probabilities for binary/focal
  * \param valid_metric_kind 0 = L2, 1 = RMSE, 2 = binary logloss, 3 = binary focal,
  *                          4 = calibrated binary logloss, 5 = calibrated binary focal,
- *                          9 = binary average precision (PR-AUC)
+ *                          9 = binary average precision (PR-AUC), 11 = cross_entropy (soft labels in
+ *                          [0, 1]; objective=cross_entropy only)
  * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param[out] out_boosters Pre-allocated length-K array receiving trained Booster handles (caller frees with ``FLC_BoosterFree``)
  * \param[out] out_best_iterations Optional length-K array receiving 1-based best iterations (0 if no ES)
@@ -2010,7 +2017,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx2(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
- * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_ap, 10=binary_auc).
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 8=ndcg, 9=binary_ap, 10=binary_auc, 11=cross_entropy for soft labels in [0, 1] with objective=cross_entropy).
  * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
@@ -2091,7 +2098,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainCPUEx3(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
- * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc, 11=cross_entropy for soft labels in [0, 1] with objective=cross_entropy).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
  * \param out_global_best_iteration Optional output global best iteration.
@@ -2168,7 +2175,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainMetal(
  * \param early_stopping_mode 0=none, 1=mean across folds, 2=per fold.
  * \param return_oof Non-zero to write out-of-fold predictions to ``out_oof_preds``.
  * \param oof_raw_score Non-zero to return raw margins instead of probabilities/transformed predictions.
- * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc).
+ * \param valid_metric_kind Validation metric kind (0=l2, 1=rmse, 2=binary_logloss, 3=binary_focal, 6=multi_logloss, 7=multi_error, 9=binary_ap, 10=binary_auc, 11=cross_entropy for soft labels in [0, 1] with objective=cross_entropy).
  * \param time_limit_sec Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
  * \param out_boosters Output array of ``K`` newly allocated ``BoosterHandle``s.
  * \param out_best_iterations Optional length-``K`` output best iteration per member.
@@ -2580,7 +2587,9 @@ FALCATA_C_EXPORT int FLC_OptimizeBinaryThreshold(
  *                 with both classes in each complement, falling back to full-OOF otherwise; nullable)
  * \param n_rows Number of rows (> 0)
  * \param n_families Number of candidate families (> 0)
- * \param is_binary Non-zero for binary classification, 0 for regression
+ * \param is_binary 0 for regression, 1 for binary classification, 2 for soft labels: ``y`` holds probabilities in
+ *                  [0, 1] and is used as is. 2 refuses the methods that need classes (5, 6, 11..16) and
+ *                  ``threshold_metric >= 0``
  * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
  * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
  *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex,
@@ -9680,7 +9689,8 @@ FALCATA_C_EXPORT int FLC_EnsembleFitGroupBalancedBlend(
  * \param n_rows         Number of rows (>= 1)
  * \param n_models       Number of candidate families (>= 1)
  * \param n_classes      Number of classes (>= 2 when ``metric_kind == 4``, ignored otherwise)
- * \param metric_kind    0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss
+ * \param metric_kind    0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss,
+ *                       5 = binary logloss against soft labels in [0, 1]
  * \param sigmoid        Positive logit scale factor for binary tasks (1.0 default)
  * \param num_threads    Number of OpenMP threads (<= 0 uses default)
  * \param[out] out_losses Output Stage-1 OOF losses of length ``n_models`` (non-finite columns receive ``+inf``)
@@ -9739,7 +9749,8 @@ FALCATA_C_EXPORT int FLC_RankNormalizeCols(
  * \param num_classes   Number of classes (>= 2 when ``task_kind == 2``, ignored for scalar tasks)
  * \param task_kind     0 = regression, 1 = binary, 2 = multiclass
  * \param is_prob       0 = raw margin / regression value, 1 = probability (binary ``task_kind == 1`` only)
- * \param metric_kind   0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss
+ * \param metric_kind   0 = RMSE, 1 = binary logloss, 2 = ``1 - ROC-AUC``, 3 = ``1 - PR-AUC``, 4 = multiclass logloss,
+ *                       5 = binary logloss against soft labels in [0, 1]
  * \param[out] out_loss Output scalar loss value
  * \return 0 when succeed, -1 when failure happens
  */
@@ -9949,7 +9960,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroup(
  * \param seed_offset                   Stage-1 seed offset (typically 20011)
  * \param seed_mode                     Seed formula selector: 0=batched, 1=multiclass, 2=fold_members, 3=sparse_oblique
  * \param time_limit_sec                Stage-1 wall-clock time budget in seconds (0.0 = unlimited)
- * \param stage1_metric_kind            OOF metric kind matching ``FLC_EnsembleScoreStage1OOF`` (0..4)
+ * \param stage1_metric_kind            OOF metric kind matching ``FLC_EnsembleScoreStage1OOF`` (0..5)
  * \param sigmoid                       Sigmoid scale for binary scoring (> 0)
  * \param top_k                         Maximum number of families to promote (>= 1)
  * \param min_per_archetype             Minimum guaranteed promoted families per archetype (>= 0)

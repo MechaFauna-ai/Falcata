@@ -178,6 +178,7 @@ ens = flc.DiverseEnsemble(task="binary", specs=specs, nfold=5).fit(X_train, y_tr
 | `rows` | `None` | Optional training-row policy (`BalancedRUS`, `BalancedROS`, `Subsample`, or `Bootstrap`) composed natively with each CV fold mask (binary only for RUS/ROS). |
 | `tomek` | `False` | When `True`, removes majority-class Tomek-link endpoints from this family's training rows via CV-clean `find_tomek_links_cv` (binary only). |
 | `sparse_pruned` | `False` | When `True`, applies the native C++ `FLC_EnsembleSparseFeatureMaskEx` to mask out constant, ultra-sparse (`>= sparse_missing_threshold` missing), and zero-gain sparse raw columns for this family only. |
+| `soft_labels` | `None` | Train on probability labels with `objective="cross_entropy"`; `None` follows `DiverseEnsemble(soft_labels=...)`. All families must agree. See [Soft Labels](#soft-labels-soft_labelstrue). |
 | `mask_interactions` | `False` | When `True`, masks out synthetic `FeaturePool` pairwise interaction columns for this family on the shared `Dataset` while retaining raw, CTR, group-by, frequency, row-summary, and Sparse SVD columns. |
 
 All families across all $K$ folds execute together in a single shared-`Dataset` native `Ensemble.fit()` call (`batch_mode="all_at_once"`, default; set `batch_mode="by_family"` to train one family at a time), using per-member feature masks so raw/CTR and oblique families share one binned GPU matrix without duplication.
@@ -230,6 +231,44 @@ For `task="binary"`, setting `imbalance="auto"` (default) profiles the training 
 - Automatic Tomek-link cleaning is guarded by `tomek_max_pairs=500_000_000` (`n_min * n_rows`); if exceeded, Tomek cleaning is skipped with a warning (`ens.tomek_skipped_ = True`).
 
 See [Imbalanced Learning & Unified Row Multiplicities](imbalanced-learning.md) for full details on `row_mult`, Tomek Links, Focal Loss, and `tail_bin_fraction`.
+
+---
+
+## Soft Labels (`soft_labels=True`)
+
+`objective="binary"` trains on hard labels: every label above 0 is a positive, so a label of 0.1 counts as much as 1.0. Falcata warns when it sees labels strictly between 0 and 1. If your labels are probabilities, such as teacher predictions or averaged annotator votes, pass `soft_labels=True` to train `objective="cross_entropy"` on them instead:
+
+```python
+clf = flc.FalcataClassifier(soft_labels=True).fit(X_train, p_train, sample_weight=confidence)
+p_test = clf.predict_proba(X_test)[:, 1]
+
+ens = flc.DiverseEnsemble(task="binary", soft_labels=True, nfold=5).fit(X_train, p_train)
+p_test = ens.predict(X_test)
+```
+
+Labels must be in `[0, 1]`; hard 0/1 labels may be mixed in. The option is off by default, and `objective="binary"` trains the same models as before.
+
+| Part | With `soft_labels=True` |
+| --- | --- |
+| Objective, early stopping, stage-1 screening, selector, L2 stacker | Cross-entropy against the soft labels |
+| CV folds | Not stratified (there are no classes); pass `fold_ids` or `groups` for your own folds |
+| Selectors | `best`, `mean`, `prob_mean`, `top_k`, `caruana`, `nn_ridge`, `nn_ridge_simplex`, `nn_logistic`, `nn_logistic_simplex`. The AUC, PR-AUC and rank selectors are refused |
+| Class weights, `is_unbalance`, `scale_pos_weight`, focal, `asl_gamma_neg`, `binary_pos_margin`, `rf_breiman_leaves`, class-wise bagging, `sigmoid` | Refused. Use sample weights where a method takes them |
+| `BalancedRUS`, `BalancedROS`, Tomek links, `imbalance=True` | Refused; `imbalance="auto"` is off. `Subsample` and `Bootstrap` work |
+| Linear trees, RFF and neural members | Off under `"auto"`. `include_linear_trees=True` works, `rff_kernel=True` and `neural_tabular=True` are refused |
+| Decision threshold | `predict` / `predict_classes` use 0.5; `optimize_threshold()` is refused. Use `flc.optimize_binary_threshold` on hard-labelled data |
+| `FalcataClassifier` metrics | `cross_entropy` by default. `auc`, `binary_error` and other class metrics, and `score()`, need evaluation data with hard 0/1 labels |
+
+scikit-learn's `cross_val_score` and `GridSearchCV` use unstratified `KFold` for continuous labels, and need a scorer that accepts them, for example one built on the cross-entropy or the Brier score.
+
+### Leaf size limits with weighted soft labels
+
+A row adds `weight * p * (1 - p)` to the Hessian of its leaf, where `p` is the current prediction, so at most a quarter of its weight. The two leaf limits use this differently:
+
+- `min_data_in_leaf` is not a row count when weights differ. Split search estimates a child's rows as `rows in node * child Hessian / node Hessian`. With `min_data_in_leaf=100`, a 40-row leaf is allowed in a 1,000-row node once its rows weigh 10 times as much as the others, and refused at equal weights. Multiplying all weights by a constant changes nothing.
+- `min_sum_hessian_in_leaf` is an absolute limit on the weighted Hessian, so it does move with the scale of the weights. Its default of 1e-3 restricts almost nothing when weights average 1. When weights are normalized to sum to 1, the Hessian of the whole dataset is at most 0.25, so the default already asks for at least 0.4% of the total weight in every leaf.
+
+For confidence weights, scale them to average 1 and use `min_sum_hessian_in_leaf` to demand evidence. Near `p = 0.5`, `min_sum_hessian_in_leaf=5` asks for a total weight of about 20 per leaf. Confident predictions have smaller Hessians, so the same limit then asks for more weight.
 
 ---
 

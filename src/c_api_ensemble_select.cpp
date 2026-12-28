@@ -776,6 +776,17 @@ int FLC_EnsembleSelectAndMerge(
     Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..16)", method_kind);
   }
   const bool bin = (is_binary != 0);
+  const bool soft = (is_binary == 2);
+  if (soft) {
+    // Class rankings, rank averages and Platt calibration need hard classes.
+    if (method_kind == 5 || method_kind == 6 || method_kind >= 11) {
+      Log::Fatal("FLC_EnsembleSelectAndMerge: method_kind %d needs hard labels, not soft labels (is_binary=2)",
+                 method_kind);
+    }
+    if (threshold_metric >= 0) {
+      Log::Fatal("FLC_EnsembleSelectAndMerge: threshold_metric needs hard labels, not soft labels (is_binary=2)");
+    }
+  }
   if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
     Log::Fatal("FLC_EnsembleSelectAndMerge: method_kind %d requires is_binary != 0", method_kind);
   }
@@ -785,6 +796,13 @@ int FLC_EnsembleSelectAndMerge(
   const int nthreads = Falcata::detail::EffectiveSelectorThreads(num_threads);
   // Validate finite OOF/labels and finite non-negative sample weights across ALL selector methods.
   Falcata::detail::ValidateSelectorInputs(oof_raw, y, sample_weight, n_rows, M, nthreads, "FLC_EnsembleSelectAndMerge");
+  if (soft) {
+    for (int64_t i = 0; i < n_rows; ++i) {
+      if (y[i] < 0.0 || y[i] > 1.0) {
+        Log::Fatal("FLC_EnsembleSelectAndMerge: soft label y[%" PRId64 "]=%g must be in [0, 1]", i, y[i]);
+      }
+    }
+  }
 
   // Scale raw OOF margins by sigmoid if sigmoid != 1.0 (zero-copy when sig_scale == 1.0 or rank_mean).
   std::vector<double> scaled_buf;
@@ -873,7 +891,7 @@ int FLC_EnsembleSelectAndMerge(
         const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
         const double s = X_sel[static_cast<size_t>(i) * Ms + static_cast<size_t>(j)];
         if (bin) {
-          const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+          const double yi = Falcata::detail::BinaryLoglossTarget(y[i], soft);
           const double sp = (s > 0.0) ? (s + std::log1p(std::exp(-s))) : std::log1p(std::exp(s));
           sum_l += wi * (sp - yi * s);
         } else {
@@ -926,7 +944,7 @@ int FLC_EnsembleSelectAndMerge(
     double best_c = 0.0;
     Falcata::FitCaruanaGreedy(X_sel, y, sample_weight, n_rows, n_sel, c_metric,
                               caruana_steps > 0 ? caruana_steps : 50, /*init_top_k=*/0,
-                              num_threads, w_sel.data(), &best_c);
+                              num_threads, w_sel.data(), &best_c, /*allow_large_n_approx=*/false, soft);
   } else if (method_kind == 7 || method_kind == 8) {
     // nn_ridge / nn_ridge_simplex
     const bool simplex = (method_kind == 8);
@@ -945,7 +963,7 @@ int FLC_EnsembleSelectAndMerge(
       const int p_threads = (n_rows >= 4096) ? nthreads : 1;
       #pragma omp parallel for num_threads(p_threads) schedule(static)
       for (int64_t i = 0; i < n_rows; ++i) {
-        y_bin[static_cast<size_t>(i)] = (y[i] > 0.0) ? 1.0 : 0.0;
+        y_bin[static_cast<size_t>(i)] = Falcata::detail::BinaryLoglossTarget(y[i], soft);
         const double* src = X_sel + static_cast<size_t>(i) * Ms;
         double* dst = X_prob.data() + static_cast<size_t>(i) * Ms;
         for (size_t j = 0; j < Ms; ++j) {
@@ -961,7 +979,7 @@ int FLC_EnsembleSelectAndMerge(
         X_fit, y_fit, sample_weight, fold_ids, n_rows, n_sel,
         simplex ? 1 : 0, eval_space, a_ptr, a_cnt, use_intercept,
         /*max_iter=*/2000, /*tol=*/1e-10, num_threads,
-        w_sel.data(), &intercept, &best_alpha, &cv_loss);
+        w_sel.data(), &intercept, &best_alpha, &cv_loss, soft);
   } else if (method_kind == 9 || method_kind == 10) {
     // nn_logistic (9) / nn_logistic_simplex (10)
     const bool simplex = (method_kind == 10);
@@ -972,7 +990,7 @@ int FLC_EnsembleSelectAndMerge(
         X_sel, y, sample_weight, fold_ids, n_rows, n_sel,
         simplex ? 3 : 2, /*eval_space=*/2, a_ptr, a_cnt, fit_intercept != 0,
         /*max_iter=*/500, /*tol=*/1e-8, num_threads,
-        w_sel.data(), &intercept, &best_alpha, &cv_loss);
+        w_sel.data(), &intercept, &best_alpha, &cv_loss, soft);
   } else if (method_kind == 11 || method_kind == 12) {
     // caruana_pr_auc_calibrated (11) / caruana_auc_calibrated (12):
     // Caruana greedy ranking optimization + monotonic 2-D Platt calibration folded directly into (w, intercept),
@@ -1071,7 +1089,7 @@ int FLC_EnsembleSelectAndMerge(
             oof_comb[static_cast<size_t>(i)] = p;
             if (need_probs) oof_probs[static_cast<size_t>(i)] = p;
             const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-            const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+            const double yi = Falcata::detail::BinaryLoglossTarget(y[i], soft);
             ll += wi * (-(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p)));
             lw += wi;
           } else {
@@ -1081,7 +1099,7 @@ int FLC_EnsembleSelectAndMerge(
             oof_comb[static_cast<size_t>(i)] = acc;
             const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
             if (bin) {
-              const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+              const double yi = Falcata::detail::BinaryLoglossTarget(y[i], soft);
               const double sp = (acc >= 0.0) ? (acc + std::log1p(std::exp(-acc))) : std::log1p(std::exp(acc));
               ll += wi * (sp - yi * acc);
               if (need_probs) {

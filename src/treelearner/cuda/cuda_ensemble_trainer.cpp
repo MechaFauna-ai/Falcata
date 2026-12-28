@@ -80,6 +80,10 @@ bool IsBinaryObjective(const std::string& obj) {
   return obj == "binary" || obj == "binary_logloss";
 }
 
+bool IsSoftLabelObjective(const std::string& obj) {
+  return obj == "cross_entropy" || obj == "xentropy";
+}
+
 bool IsMulticlassObjective(const std::string& obj) {
   return obj == "multiclass" || obj == "softmax";
 }
@@ -127,7 +131,10 @@ bool MemberNeedsSerialMulticlass(const Config& cfg) {
   return has_cegb || has_nonquant_oblivious_bynode || has_sparse_oblique_bynode || has_unkeyed_leafwise_bynode;
 }
 
-bool IsValidMetricKindForObjective(const int vmk, const int obj_kind_int) {
+bool IsValidMetricKindForObjective(const int vmk, const int obj_kind_int, const bool soft_labels) {
+  if (soft_labels) {
+    return vmk == static_cast<int>(EnsembleValidMetricKind::kCrossEntropy);
+  }
   if (obj_kind_int == 0) {  // kRegressionL2
     return vmk == static_cast<int>(EnsembleValidMetricKind::kL2) ||
            vmk == static_cast<int>(EnsembleValidMetricKind::kRMSE);
@@ -384,6 +391,10 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   } else if (IsBinaryObjective(base_config_.objective)) {
     obj_kind_ = ObjKind::kBinary;
     num_class_ = 1;
+  } else if (IsSoftLabelObjective(base_config_.objective)) {
+    obj_kind_ = ObjKind::kBinary;
+    soft_labels_ = true;
+    num_class_ = 1;
   } else if (IsMulticlassObjective(base_config_.objective)) {
     obj_kind_ = ObjKind::kMulticlass;
     num_class_ = base_config_.num_class;
@@ -401,8 +412,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       Log::Fatal("CUDAEnsembleTrainer: ranking objective with position debiasing is not supported in batched CUDA CV.");
     }
   } else {
-    Log::Fatal("CUDAEnsembleTrainer currently supports regression (L2), binary, focal, multiclass, and ranking "
-               "objectives; got '%s'.",
+    Log::Fatal("CUDAEnsembleTrainer currently supports regression (L2), binary, focal, cross_entropy, multiclass, "
+               "and ranking objectives; got '%s'.",
                base_config_.objective.c_str());
   }
 
@@ -525,7 +536,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                  "(linear_tree/vector_leaf/era_split/nesterov/pgbm_leaf_variance/bagging_by_query/num_gpu>1/goss/mvs/langevin/model_shrink_rate/reg_sqrt/pos_or_neg_bagging_fraction/forcedsplits).",
                  k);
     }
-    if (obj_kind_ == ObjKind::kBinary) {
+    if (soft_labels_) {
+      CheckSoftLabelMemberConfig(ms.config, "CUDAEnsembleTrainer", static_cast<int>(k));
+    } else if (obj_kind_ == ObjKind::kBinary) {
       if (!(ms.config.sigmoid > 0.0)) {
         Log::Fatal("CUDAEnsembleTrainer: member %zu sigmoid %g must be > 0.", k, ms.config.sigmoid);
       }
@@ -587,7 +600,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       case RowMultPolicy::kBalancedRUS:
       case RowMultPolicy::kBalancedROS:
       case RowMultPolicy::kBalancedRUSDynamic:
-        if (obj_kind_ != ObjKind::kBinary) {
+        if (obj_kind_ != ObjKind::kBinary || soft_labels_) {
           Log::Fatal("CUDAEnsembleTrainer: BalancedRUS / BalancedROS require binary or focal objective.");
         }
         if (!std::isfinite(members[k].row_param)) {
@@ -601,10 +614,10 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     }
     if (members[k].valid_metric_kind >= 0) {
       if (members[k].valid_metric_kind < static_cast<int>(EnsembleValidMetricKind::kL2) ||
-          members[k].valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kBinaryAUC)) {
+          members[k].valid_metric_kind > static_cast<int>(EnsembleValidMetricKind::kCrossEntropy)) {
         Log::Fatal("CUDAEnsembleTrainer: member %zu invalid valid_metric_kind %d.", k, members[k].valid_metric_kind);
       }
-      if (!IsValidMetricKindForObjective(members[k].valid_metric_kind, static_cast<int>(obj_kind_))) {
+      if (!IsValidMetricKindForObjective(members[k].valid_metric_kind, static_cast<int>(obj_kind_), soft_labels_)) {
         Log::Fatal("CUDAEnsembleTrainer: member %zu valid_metric_kind %d incompatible with ensemble objective.",
                    k, members[k].valid_metric_kind);
       }
@@ -734,6 +747,18 @@ CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
 void CUDAEnsembleTrainer::FinalizeMemberStatsAndInitScore(MemberState* m,
                                                           const EnsembleMemberInitStats& st) const {
   m->has_mult_gt1 = (st.has_gt1 != 0u);
+
+  if (soft_labels_) {
+    // CrossEntropy::BoostFromScore on the member's rows; no classes, so no label weights and no prior shift.
+    m->need_train = (st.sum_w > 0.0);
+    double pavg = (st.sum_w > 0.0) ? (st.sum_l / st.sum_w) : 0.5;
+    pavg = std::min(pavg, 1.0 - static_cast<double>(kEpsilon));
+    pavg = std::max(pavg, static_cast<double>(kEpsilon));
+    m->train_prior = pavg;
+    m->val_score_offset = 0.0;
+    m->init_score = m->config.boost_from_average ? std::log(pavg / (1.0 - pavg)) : 0.0;
+    return;
+  }
 
   if (obj_kind_ == ObjKind::kBinary) {
     const data_size_t cnt_pos = static_cast<data_size_t>(st.cnt_pos);
@@ -1126,7 +1151,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
   // 2. Per-fold binary class counts in ONE OpenMP O(N) pass (both unmasked and base_row_mult-masked,
   //    respecting CV-clean base_exempt_fold). Used for RUS/ROS/DynamicRUS rates and calibrated ES offsets.
   bool need_class_counts = false;
-  if (obj_kind_ == ObjKind::kBinary) {
+  if (obj_kind_ == ObjKind::kBinary && !soft_labels_) {
     for (size_t k = 0; k < members_.size(); ++k) {
       const auto pol = members_[k]->spec.row_policy;
       if (pol == RowMultPolicy::kBalancedRUS || pol == RowMultPolicy::kBalancedROS ||
@@ -1240,7 +1265,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
   if (all_plain_slot >= 0) {
     EnsembleLaunchMemberRowMultStats(
         cuda_labels_.RawDataReadOnly(), d_weights_ptr, nullptr,
-        num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+        num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
           d_init_stats.RawData() + all_plain_slot, nullptr);
     if (obj_kind_ == ObjKind::kMulticlass) {
       EnsembleLaunchMulticlassClassWeights(
@@ -1256,7 +1281,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
         base_all_static_indices_.RawData(), d_compact_meta.RawData() + 2 * all_base_slot, nullptr);
     EnsembleLaunchMemberRowMultStats(
         cuda_labels_.RawDataReadOnly(), d_weights_ptr, cuda_base_row_mult_.RawDataReadOnly(),
-        num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+        num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
           d_init_stats.RawData() + all_base_slot, nullptr);
     if (obj_kind_ == ObjKind::kMulticlass) {
       EnsembleLaunchMulticlassClassWeights(
@@ -1277,7 +1302,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           fold_static_indices_[fid].RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_row_mult_[fid].RawDataReadOnly(),
-          num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
           d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
@@ -1302,7 +1327,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           fold_base_static_indices_[fid].RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_base_row_mult_[fid].RawDataReadOnly(),
-          num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
           d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
@@ -1462,7 +1487,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           m.static_indices.RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, m.row_mult_ptr,
-          num_data_, obj_kind_ == ObjKind::kBinary, d_block_sums.RawData(),
+          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
           d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
@@ -2070,7 +2095,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       es_int > static_cast<int>(EnsembleEarlyStoppingMode::kPerFold)) {
     Log::Fatal("CUDAEnsembleTrainer::Train invalid early_stopping_mode %d.", es_int);
   }
-  if (!IsValidMetricKindForObjective(static_cast<int>(valid_metric_kind), static_cast<int>(obj_kind_))) {
+  if (!IsValidMetricKindForObjective(static_cast<int>(valid_metric_kind), static_cast<int>(obj_kind_), soft_labels_)) {
     Log::Fatal("CUDAEnsembleTrainer::Train valid_metric_kind=%d is incompatible with objective '%s'.",
                static_cast<int>(valid_metric_kind), base_config_.objective.c_str());
   }
@@ -2411,6 +2436,10 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
           first_active, num_data_, grads.RawData(), hess.RawData(),
           !is_constant_hessian_, exec_stream, m.init_score);
+    } else if (soft_labels_) {
+      EnsembleLaunchCrossEntropyGradients(
+          grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,
+          first_active, num_data_, grads.RawData(), hess.RawData(), exec_stream, m.init_score);
     } else if (obj_kind_ == ObjKind::kBinary) {
       EnsembleLaunchBinaryGradients(
           grad_scores, cuda_labels_.RawDataReadOnly(), d_w, d_rm,

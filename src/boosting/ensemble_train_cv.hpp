@@ -658,6 +658,8 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     } else if (cfg.objective == std::string("binary") || cfg.objective == std::string("binary_logloss") ||
                cfg.objective == std::string("focal") || cfg.objective == std::string("binary_focal")) {
       metric_name = "binary_logloss";
+    } else if (cfg.objective == std::string("cross_entropy")) {
+      metric_name = "cross_entropy";
     }
 
     std::unique_ptr<Boosting> bst(

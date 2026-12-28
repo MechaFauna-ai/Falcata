@@ -876,6 +876,9 @@ EnsembleAutoGatingPlan PlanEnsembleAutoGating(const EnsembleAutoGatingRequest& r
                                       ? "binary"
                                       : ((task == PlannerTask::kMulticlass) ? "multiclass" : "regression");
   const std::string base_obj = GetLowerStr(base_canon, "objective", default_obj);
+  if (base_obj == "cross_entropy" || base_obj == "xentropy") {
+    plan.strip_rf_breiman_leaves = true;  // Breiman leaves are fitted for hard classes
+  }
   const bool base_reg_sqrt = GetBoolParam(base_canon, "reg_sqrt", false);
   const bool base_zero_as_missing = GetBoolParam(base_canon, "zero_as_missing", false);
 

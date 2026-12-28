@@ -83,6 +83,7 @@ enum class EnsembleValidMetricKind : int {
   kNDCG = 8,
   kBinaryAveragePrecision = 9,   // exact tie-aware weighted Average Precision (PR-AUC), higher is better
   kBinaryAUC = 10,               // exact tie-aware weighted ROC-AUC on GPU, higher is better
+  kCrossEntropy = 11,            // cross-entropy against soft labels in [0, 1] (objective=cross_entropy only)
 };
 
 /*! \brief Device-reduced per-member row_mult summary stats (avoids K x N D2H copies in InitMembers). */
@@ -441,6 +442,7 @@ class MultiGPUValidMeanBarrier {
                                                     const std::vector<int>& gpu_ids);
 
  private:
+  // kBinary also serves objective=cross_entropy (soft_labels_), whose labels are probabilities, not classes.
   enum class ObjKind { kRegressionL2, kBinary, kMulticlass, kRanking };
 
   struct MemberState {
@@ -566,6 +568,7 @@ class MultiGPUValidMeanBarrier {
   std::string base_params_;
   Config base_config_;
   ObjKind obj_kind_ = ObjKind::kRegressionL2;
+  bool soft_labels_ = false;
   int num_class_ = 1;
   bool is_constant_hessian_ = false;
   bool shared_feature_sampling_ = false;
@@ -690,6 +693,13 @@ void EnsembleLaunchBinaryGradients(
     const uint8_t* row_mult, data_size_t first_active_row,
     double sigmoid, double label_w_neg, double label_w_pos, double focal_gamma,
     double asl_gamma_neg, double binary_pos_margin,
+    data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
+    double const_score = 0.0);
+
+// Gradients of CrossEntropy (soft labels in [0, 1]), the formulas of CUDACrossEntropy.
+void EnsembleLaunchCrossEntropyGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, data_size_t first_active_row,
     data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
     double const_score = 0.0);
 

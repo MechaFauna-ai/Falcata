@@ -69,15 +69,21 @@ inline void ProjectSimplex(std::vector<double>* w) {
   }
 }
 
+/*! \brief Target of a binary log loss: the class of a hard label, or the label itself when it is a probability. */
+inline double BinaryLoglossTarget(double y, bool soft_labels) {
+  return soft_labels ? y : ((y > 0.0) ? 1.0 : 0.0);
+}
+
 inline double ComputeBinaryLoglossRaw(const double* scores,
                                       const double* y,
                                       const double* sample_weight,
-                                      int64_t n) {
+                                      int64_t n,
+                                      bool soft_labels = false) {
   double sum_loss = 0.0;
   double sum_w = 0.0;
   for (int64_t i = 0; i < n; ++i) {
     const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-    const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+    const double yi = BinaryLoglossTarget(y[i], soft_labels);
     const double z = scores[i];
     const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
     sum_loss += wi * (softplus - yi * z);
@@ -1056,7 +1062,8 @@ inline void FitNonNegativeLogisticCore(const double* X,
                                        const double* init_w,
                                        double init_b,
                                        double* out_weights,
-                                       double* out_intercept) {
+                                       double* out_intercept,
+                                       bool soft_labels = false) {
   const size_t M = static_cast<size_t>(n_models);
   const double inv_w = 1.0 / sum_w;
   const int64_t eff_rows = n_rows - (skip_end - skip_start);
@@ -1091,7 +1098,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
           const double* row = X + static_cast<size_t>(i) * M;
           double z = cur_b;
           for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
-          const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+          const double yi = BinaryLoglossTarget(y[i], soft_labels);
           const double sp = (z >= 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
           loss += wi * (sp - yi * z);
         }
@@ -1110,7 +1117,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
           const double* row = X + static_cast<size_t>(i) * M;
           double z = cur_b;
           for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
-          const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+          const double yi = BinaryLoglossTarget(y[i], soft_labels);
           const double sp = (z >= 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
           lloss += wi * (sp - yi * z);
         }
@@ -1135,7 +1142,7 @@ inline void FitNonNegativeLogisticCore(const double* X,
       const double* row = X + static_cast<size_t>(i) * M;
       double z = cur_b;
       for (size_t j = 0; j < M; ++j) z += row[j] * cw[j];
-      const double yi = (y[i] > 0.0) ? 1.0 : 0.0;
+      const double yi = BinaryLoglossTarget(y[i], soft_labels);
       double p = 0.0, sp = 0.0;
       if (z >= 0.0) {
         const double emz = std::exp(-z);
@@ -1823,7 +1830,8 @@ inline void FitCaruanaGreedy(const double* X,
                              int num_threads,
                              double* out_weights,
                              double* out_best_loss,
-                             bool allow_large_n_approx = false) {
+                             bool allow_large_n_approx = false,
+                             bool soft_labels = false) {
   CHECK_NOTNULL(X);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(out_weights);
@@ -1889,7 +1897,7 @@ inline void FitCaruanaGreedy(const double* X,
       return detail::ComputeMSEScore(scores, y, sample_weight, n_rows);
     }
     if (metric_kind == 1) {
-      return detail::ComputeBinaryLoglossRaw(scores, y, sample_weight, n_rows);
+      return detail::ComputeBinaryLoglossRaw(scores, y, sample_weight, n_rows, soft_labels);
     }
     if (metric_kind == 2) {
       return detail::ComputeNegROCAUC(scores, y, sample_weight, n_rows, order_buf, ws);
@@ -2134,7 +2142,8 @@ inline void SelectEnsembleWeightsCV(const double* X,
                                     double* out_weights,
                                     double* out_intercept,
                                     double* out_best_alpha,
-                                    double* out_cv_loss) {
+                                    double* out_cv_loss,
+                                    bool soft_labels = false) {
   CHECK_NOTNULL(X);
   CHECK_NOTNULL(y);
   CHECK_NOTNULL(alphas);
@@ -2200,7 +2209,7 @@ inline void SelectEnsembleWeightsCV(const double* X,
         if (eval_space == 2) {
           for (int64_t i = 0; i < n_blk; ++i) {
             const double wi = (sw_blk != nullptr) ? sw_blk[i] : 1.0;
-            const double yi = (y_blk[i] > 0.0) ? 1.0 : 0.0;
+            const double yi = detail::BinaryLoglossTarget(y_blk[i], soft_labels);
             const double z = preds[i];
             const double sp = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
             sl += wi * (sp - yi * z);
@@ -2210,7 +2219,7 @@ inline void SelectEnsembleWeightsCV(const double* X,
           for (int64_t i = 0; i < n_blk; ++i) {
             const double wi = (sw_blk != nullptr) ? sw_blk[i] : 1.0;
             const double p = std::min(1.0 - 1e-15, std::max(1e-15, preds[i]));
-            const double yi = (y_blk[i] > 0.0) ? 1.0 : 0.0;
+            const double yi = detail::BinaryLoglossTarget(y_blk[i], soft_labels);
             sl += wi * (-(yi * std::log(p) + (1.0 - yi) * std::log(1.0 - p)));
             sw += wi;
           }
@@ -2519,7 +2528,7 @@ inline void SelectEnsembleWeightsCV(const double* X,
                 n_rows, v_start, v_end, tr_w, n_models, alphas[ai], fit_intercept, simplex,
                 eff_max_iter, eff_tol, inner_threads,
                 use_warm ? w_cur.data() : nullptr, use_warm ? b_cur : 0.0,
-                w_cur.data(), &b_cur);
+                w_cur.data(), &b_cur, soft_labels);
             has_warm = true;
             double* sw_dst = saved_w.data() + (fi * static_cast<size_t>(num_alphas) + static_cast<size_t>(ai)) * M;
             for (size_t j = 0; j < M; ++j) sw_dst[j] = w_cur[j];
@@ -2576,7 +2585,7 @@ inline void SelectEnsembleWeightsCV(const double* X,
             X_grp.data(), y_grp.data(), sample_weight != nullptr ? sw_grp.data() : nullptr,
             n_rows, 0, 0, total_w, n_models, chosen_alpha, fit_intercept, simplex,
             eff_max_iter, eff_tol, nthreads, warm_w.data(), warm_b,
-            out_weights, out_intercept);
+            out_weights, out_intercept, soft_labels);
         final_solved = true;
       }
     }
@@ -2586,7 +2595,7 @@ inline void SelectEnsembleWeightsCV(const double* X,
     if (is_logistic) {
       detail::FitNonNegativeLogisticCore(
           X, y, sample_weight, n_rows, 0, 0, total_w, n_models, chosen_alpha, fit_intercept, simplex,
-          eff_max_iter, eff_tol, nthreads, nullptr, 0.0, out_weights, out_intercept);
+          eff_max_iter, eff_tol, nthreads, nullptr, 0.0, out_weights, out_intercept, soft_labels);
     } else {
       FitNonNegativeRidge(X, y, sample_weight, n_rows, n_models, chosen_alpha, fit_intercept, simplex,
                           eff_max_iter, eff_tol, num_threads, out_weights, out_intercept);
@@ -3787,8 +3796,8 @@ inline void ScoreStage1OOF(const double* oof,
   if (n_rows <= 0 || n_models <= 0) {
     Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid dims n_rows=%" PRId64 ", n_models=%d", n_rows, n_models);
   }
-  if (metric_kind < 0 || metric_kind > 4) {
-    Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid metric_kind=%d (expected 0..4)", metric_kind);
+  if (metric_kind < 0 || metric_kind > 5) {
+    Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid metric_kind=%d (expected 0..5)", metric_kind);
   }
   if (metric_kind == 4 && n_classes < 2) {
     Log::Fatal("FLC_EnsembleScoreStage1OOF: multiclass metric_kind=4 requires n_classes >= 2, got %d", n_classes);
@@ -3808,6 +3817,9 @@ inline void ScoreStage1OOF(const double* oof,
       Log::Fatal("FLC_EnsembleScoreStage1OOF: invalid sample_weight[%" PRId64 "]", i);
     }
     total_w += wi;
+    if (metric_kind == 5 && (y[i] < 0.0 || y[i] > 1.0)) {
+      Log::Fatal("FLC_EnsembleScoreStage1OOF: soft label y[%" PRId64 "]=%g must be in [0, 1]", i, y[i]);
+    }
     if (metric_kind == 4) {
       const double yv = y[i];
       if (yv < -1e-6 || yv > static_cast<double>(n_classes - 1) + 1e-6 || std::fabs(yv - std::round(yv)) > 1e-6) {
@@ -3877,7 +3889,7 @@ inline void ScoreStage1OOF(const double* oof,
       }
       out_losses[m] = (ok && std::isfinite(se)) ? std::sqrt(std::max(0.0, se / total_w))
                                                 : std::numeric_limits<double>::infinity();
-    } else if (metric_kind == 1) {
+    } else if (metric_kind == 1 || metric_kind == 5) {
       double ll = 0.0;
       bool ok = true;
       for (int64_t i = 0; i < n_rows; ++i) {
@@ -3887,7 +3899,7 @@ inline void ScoreStage1OOF(const double* oof,
           break;
         }
         const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-        const double yb = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double yb = detail::BinaryLoglossTarget(y[i], metric_kind == 5);
         const double av = std::fabs(v);
         const double sp = (v >= 0.0) ? (v + std::log1p(std::exp(-av))) : std::log1p(std::exp(-av));
         ll += wi * (sp - yb * v);
@@ -4123,7 +4135,7 @@ inline void RankNormalizeCols(const double* X,
  *
  * task_kind:
  *   0 = regression (requires metric_kind == 0, is_prob == 0)
- *   1 = binary     (requires metric_kind in {1, 2, 3})
+ *   1 = binary     (requires metric_kind in {1, 2, 3, 5})
  *   2 = multiclass (requires metric_kind == 4, num_classes >= 2, is_prob == 0)
  *
  * metric_kind:
@@ -4132,6 +4144,7 @@ inline void RankNormalizeCols(const double* X,
  *   2 = binary 1.0 - ROC-AUC (exact tie-aware)
  *   3 = binary 1.0 - PR-AUC / Average Precision (exact tie-aware)
  *   4 = multiclass raw-logit logloss (row-wise log-sum-exp over (n_rows, num_classes))
+ *   5 = binary logloss against soft labels in [0, 1] (raw logit or probability, as for 1)
  *
  * Any non-finite element in ``preds`` (including on zero-weight rows) yields ``+inf`` in ``*out_loss``.
  */
@@ -4166,8 +4179,8 @@ inline void EvalOOFLoss(const double* preds,
       Log::Fatal("FLC_EnsembleEvalOOFLoss: is_prob=1 is only valid for binary task_kind=1");
     }
   } else if (task_kind == 1) {
-    if (metric_kind < 1 || metric_kind > 3) {
-      Log::Fatal("FLC_EnsembleEvalOOFLoss: binary task_kind=1 requires metric_kind in {1, 2, 3}, got %d",
+    if ((metric_kind < 1 || metric_kind > 3) && metric_kind != 5) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: binary task_kind=1 requires metric_kind in {1, 2, 3, 5}, got %d",
                  metric_kind);
     }
   } else {
@@ -4200,6 +4213,9 @@ inline void EvalOOFLoss(const double* preds,
       Log::Fatal("FLC_EnsembleEvalOOFLoss: invalid sample_weight[%" PRId64 "]", i);
     }
     total_w += wi;
+    if (metric_kind == 5 && (y[i] < 0.0 || y[i] > 1.0)) {
+      Log::Fatal("FLC_EnsembleEvalOOFLoss: soft label y[%" PRId64 "]=%g must be in [0, 1]", i, y[i]);
+    }
     if (metric_kind == 4) {
       const double yv = y[i];
       if (yv < -1e-6 || yv > static_cast<double>(num_classes - 1) + 1e-6 ||
@@ -4232,7 +4248,7 @@ inline void EvalOOFLoss(const double* preds,
     return;
   }
 
-  if (metric_kind == 1) {
+  if (metric_kind == 1 || metric_kind == 5) {
     double ll = 0.0;
     if (is_prob != 0) {
       constexpr double kEps = 1e-15;
@@ -4246,7 +4262,7 @@ inline void EvalOOFLoss(const double* preds,
         const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
         if (wi == 0.0) continue;
         const double p = std::min(kOneMinusEps, std::max(kEps, raw_p));
-        const double yb = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double yb = detail::BinaryLoglossTarget(y[i], metric_kind == 5);
         ll += wi * (-(yb * std::log(p) + (1.0 - yb) * std::log(1.0 - p)));
       }
     } else {
@@ -4258,7 +4274,7 @@ inline void EvalOOFLoss(const double* preds,
         }
         const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
         if (wi == 0.0) continue;
-        const double yb = (y[i] > 0.0) ? 1.0 : 0.0;
+        const double yb = detail::BinaryLoglossTarget(y[i], metric_kind == 5);
         const double sp = (z >= 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
         ll += wi * (sp - yb * z);
       }

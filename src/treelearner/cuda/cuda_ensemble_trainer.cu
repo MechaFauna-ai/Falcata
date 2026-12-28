@@ -210,6 +210,52 @@ __global__ void EnsembleBinaryGradKernel(
   out_hess[idx] = h_val;
 }
 
+__global__ void EnsembleCrossEntropyGradKernel(
+    const double* __restrict__ scores,
+    const double const_score,
+    const label_t* __restrict__ labels,
+    const label_t* __restrict__ data_weights,
+    const uint8_t* __restrict__ row_mult,
+    const data_size_t first_active_row,
+    const data_size_t num_data,
+    score_t* __restrict__ out_grads,
+    score_t* __restrict__ out_hess) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_data) {
+    return;
+  }
+  const bool excluded = (row_mult != nullptr && row_mult[idx] == 0u);
+  const data_size_t src = excluded ? first_active_row : idx;
+  const uint8_t mult = (row_mult != nullptr) ? row_mult[src] : 1u;
+  const double s = (scores != nullptr) ? scores[src] : const_score;
+  const double y = static_cast<double>(labels[src]);
+  double g, h;
+  if (s > -37.0) {
+    const double exp_tmp = exp(-s);
+    const double denom = 1.0 + exp_tmp;
+    g = ((1.0 - y) - y * exp_tmp) / denom;
+    h = exp_tmp / (denom * denom);
+  } else {
+    const double exp_tmp = exp(s);
+    g = exp_tmp - y;
+    h = exp_tmp;
+  }
+  if (data_weights != nullptr) {
+    const double w = static_cast<double>(data_weights[src]);
+    g *= w;
+    h *= w;
+  }
+  score_t g_val = static_cast<score_t>(g);
+  score_t h_val = static_cast<score_t>(h);
+  if (mult > 1u) {
+    const float mf = static_cast<float>(mult);
+    g_val = static_cast<score_t>(g_val * mf);
+    h_val = static_cast<score_t>(h_val * mf);
+  }
+  out_grads[idx] = g_val;
+  out_hess[idx] = h_val;
+}
+
 __global__ void EnsembleDeterministicSumDoubleKernel(
     const double* __restrict__ in_vals, const data_size_t n, double* __restrict__ out_sum);
 
@@ -255,6 +301,10 @@ __global__ void EnsembleValidLossSumKernel(
                          (focal_gamma == 1.0 ? qt : (focal_gamma == 2.0 ? qt * qt : pow(qt, focal_gamma)));
       const double alpha_w = (focal_alpha >= 0.0) ? (is_pos ? focal_alpha : (1.0 - focal_alpha)) : 1.0;
       acc += w * (-alpha_w * mod * log(pt_safe));
+    } else if (metric_kind == static_cast<int>(EnsembleValidMetricKind::kCrossEntropy)) {
+      // -(y log p + (1 - y) log(1 - p)) = softplus(s) - y s
+      const double softplus = (s > 0.0) ? (s + log1p(exp(-s))) : log1p(exp(s));
+      acc += w * (softplus - static_cast<double>(labels[row]) * s);
     } else {
       const double diff = s - static_cast<double>(labels[row]);
       acc += w * diff * diff;
@@ -397,6 +447,20 @@ void EnsembleLaunchBinaryGradients(
         sigmoid, label_w_neg, label_w_pos, 0.0, 0.0, 0.0,
         num_data, out_grads, out_hess);
   }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void EnsembleLaunchCrossEntropyGradients(
+    const double* scores, const label_t* labels, const label_t* data_weights,
+    const uint8_t* row_mult, const data_size_t first_active_row,
+    const data_size_t num_data, score_t* out_grads, score_t* out_hess, cudaStream_t stream,
+    const double const_score) {
+  if (num_data <= 0) {
+    return;
+  }
+  const int blocks = CUDABlockCount(num_data, kEnsembleBlock);
+  EnsembleCrossEntropyGradKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
+      scores, const_score, labels, data_weights, row_mult, first_active_row, num_data, out_grads, out_hess);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

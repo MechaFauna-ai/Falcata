@@ -71,6 +71,10 @@ bool IsBinaryObjectiveStr(const std::string& obj) {
          obj == "binary_focal" || obj == "focal_loss";
 }
 
+bool IsSoftLabelObjectiveStr(const std::string& obj) {
+  return obj == "cross_entropy" || obj == "xentropy";
+}
+
 bool IsMulticlassObjectiveStr(const std::string& obj) {
   return obj == "multiclass" || obj == "softmax";
 }
@@ -149,6 +153,7 @@ int ResolveDefaultValidMetricKind(const Config& cfg, const ParamMap& merged_map,
   const bool is_binary = IsBinaryObjectiveStr(obj);
   const bool is_focal = (obj == "focal" || obj == "binary_focal" || obj == "focal_loss" || cfg.focal_gamma > 0.0);
   const bool is_multi = IsMulticlassObjectiveStr(obj);
+  const bool is_soft = IsSoftLabelObjectiveStr(obj);
 
   auto it_m = merged_map.find("metric");
   if (it_m != merged_map.end() && !it_m->second.empty()) {
@@ -174,6 +179,8 @@ int ResolveDefaultValidMetricKind(const Config& cfg, const ParamMap& merged_map,
         if (m0 == "average_precision" || m0 == "pr_auc" || m0 == "prauc" || m0 == "ap") return 9;
         if (m0 == "auc" || m0 == "roc_auc") return 10;
         if (m0 == "binary_logloss" || m0 == "binary") return 2;
+      } else if (is_soft) {
+        if (IsSoftLabelObjectiveStr(m0)) return 11;
       } else {
         if (m0 == "rmse" || m0 == "l2_root" || m0 == "root_mean_squared_error") return 1;
         if (m0 == "l2" || m0 == "regression" || m0 == "regression_l2" || m0 == "mse" ||
@@ -184,7 +191,7 @@ int ResolveDefaultValidMetricKind(const Config& cfg, const ParamMap& merged_map,
       if (require_supported) {
         const char* supported = is_multi ? "multi_logloss, multi_error"
                                          : (is_binary ? "binary_logloss, binary_focal, average_precision, auc"
-                                                      : "l2, rmse");
+                                                      : (is_soft ? "cross_entropy" : "l2, rmse"));
         Log::Fatal("FLC_EnsembleTrainGroup: fold validation does not support metric='%s' "
                    "(supported for objective '%s': %s)",
                    m0.c_str(), obj.c_str(), supported);
@@ -192,6 +199,7 @@ int ResolveDefaultValidMetricKind(const Config& cfg, const ParamMap& merged_map,
     }
   }
   if (is_multi) return 6;
+  if (is_soft) return 11;
   if (is_focal) return 3;
   if (is_binary) return 2;
   return 0;

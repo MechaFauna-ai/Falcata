@@ -5,6 +5,7 @@
 #ifndef FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 #define FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 
+#include <Falcata/config.h>
 #include <Falcata/meta.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -53,6 +54,37 @@ inline void ComputeBinaryLabelWeights(bool is_unbalance, double scale_pos_weight
   }
   *out_lw_pos = lw_pos;
   *out_lw_neg = lw_neg;
+}
+
+/*! \brief Refuse the options of an ensemble member that need hard classes, or that cross_entropy ignores.
+ *
+ * Shared by the CPU and CUDA ensemble trainers for objective=cross_entropy (soft labels in [0, 1]).
+ */
+inline void CheckSoftLabelMemberConfig(const Config& config, const char* api_name, int member) {
+  const char* option = nullptr;
+  if (config.is_unbalance) {
+    option = "is_unbalance";
+  } else if (std::fabs(config.scale_pos_weight - 1.0) > 1e-6) {
+    option = "scale_pos_weight";
+  } else if (config.focal_gamma > 0.0) {
+    option = "focal_gamma";
+  } else if (config.focal_alpha >= 0.0) {
+    option = "focal_alpha";
+  } else if (config.asl_gamma_neg > 0.0) {
+    option = "asl_gamma_neg";
+  } else if (config.binary_pos_margin > 0.0) {
+    option = "binary_pos_margin";
+  } else if (config.rf_breiman_leaves) {
+    option = "rf_breiman_leaves";
+  } else if (config.sigmoid != 1.0) {
+    option = "sigmoid";
+  } else if (config.pos_bagging_fraction != 1.0 || config.neg_bagging_fraction != 1.0) {
+    option = "pos_bagging_fraction / neg_bagging_fraction";
+  }
+  if (option != nullptr) {
+    Log::Fatal("%s: member %d sets %s, which objective=cross_entropy (soft labels) does not support",
+               api_name, member, option);
+  }
 }
 
 /*! \brief Exact analytical Bayes log-odds shift to map a model trained at ``eff_prior`` back to ``true_prior``.
