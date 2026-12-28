@@ -177,10 +177,15 @@ class MetalTreeLearner : public SerialTreeLearner {
   int allocated_hist_leaves_ = 0;
   bool allocated_hist_i32_ = true;
   uint32_t gpu_num_features_ = 0;
+  uint32_t num_dense_gpu_features_ = 0;
+  uint32_t num_sparse_gpu_features_ = 0;
+  bool has_sparse_cols_ = false;
   uint32_t f_pad_ = 0;
   uint32_t fg_count_ = 0;
   uint32_t n_pad_ = 0;
   bool has_col_bins_ = false;
+  std::vector<uint8_t> sparse_flip_mask_;
+  std::vector<uint32_t> sparse_col_nnz_;
 
   // Per-tree compact column view state (active when feature_fraction < 0.65)
   bool compact_active_ = false;
@@ -210,6 +215,8 @@ class MetalTreeLearner : public SerialTreeLearner {
   struct LeafState {
     double sum_grad = 0.0;
     double sum_hess = 0.0;
+    int64_t sum_grad_q = 0;
+    int64_t sum_hess_q = 0;
     double output = 0.0;
     double parent_output = 0.0;
     int hist_slot = 0;

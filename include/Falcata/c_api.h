@@ -5002,6 +5002,68 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
                                                   double* out_result);
 
 /*!
+ * \brief Extended auto-routed dense matrix prediction reporting actual execution telemetry.
+ *
+ * ABI-compatible superset of ``FLC_BoosterPredictForMatAuto`` that additionally reports the
+ * selected backend (``1`` = CPU, ``2`` = CUDA, ``3`` = Metal), the exact number of rows executed
+ * on CPU, CUDA, and Metal (capturing internal fallbacks and mixed GPU/CPU page-alignment tails),
+ * and a concise fallback reason string whenever any rows executed on CPU after a GPU backend was
+ * selected.
+ *
+ * \param handle Handle of booster
+ * \param data Pointer to dense input matrix (``float`` or ``double``)
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (>= 0)
+ * \param is_row_major Non-zero for row-major (C-contiguous), 0 for column-major (Fortran-contiguous)
+ * \param predict_type ``C_API_PREDICT_NORMAL``, ``C_API_PREDICT_RAW_SCORE``,
+ *                     ``C_API_PREDICT_LEAF_INDEX``, or ``C_API_PREDICT_CONTRIB``
+ * \param start_iteration Start iteration index (>= 0)
+ * \param num_iteration Number of iterations (<= 0 means all)
+ * \param parameter Optional prediction parameter string
+ * \param device_mode 0 = auto, 1 = force CPU, 2 = force CUDA, 3 = force Metal
+ * \param deterministic Non-zero for bit-exact CPU parity on CUDA or Metal
+ * \param cost_overrides Optional 10-double cost override array for CUDA routing (NULL uses canonical defaults)
+ * \param[out] out_selected_backend Optional output receiving 1 (CPU), 2 (CUDA), or 3 (Metal)
+ * \param[out] out_cpu_rows Optional output receiving number of rows actually executed on CPU
+ * \param[out] out_cuda_rows Optional output receiving number of rows actually executed on CUDA
+ * \param[out] out_metal_rows Optional output receiving number of rows actually executed on Metal
+ * \param fallback_reason_buf_len Byte capacity of ``out_fallback_reason`` (may be 0)
+ * \param[out] out_fallback_reason_len Optional output receiving required byte length of the fallback reason
+ *                                     string (including NUL terminator when non-empty; 1 for empty string)
+ * \param[out] out_fallback_reason Optional char buffer receiving NUL-terminated fallback reason string
+ *                                 (empty string ``""`` when no fallback occurred)
+ * \param[out] out_diagnostics Optional 6-double CUDA-router diagnostic array (same semantics as
+ *                             ``FLC_BoosterPredictForMatAuto``)
+ * \param[out] out_len Required non-null output receiving number of output elements written
+ * \param[out] out_result Pre-allocated output buffer of ``double`` (required non-null when ``nrow > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictForMatAutoEx(BoosterHandle handle,
+                                                    const void* data,
+                                                    int data_type,
+                                                    int64_t nrow,
+                                                    int32_t ncol,
+                                                    int is_row_major,
+                                                    int predict_type,
+                                                    int start_iteration,
+                                                    int num_iteration,
+                                                    const char* parameter,
+                                                    int device_mode,
+                                                    int deterministic,
+                                                    const double* cost_overrides,
+                                                    int* out_selected_backend,
+                                                    int64_t* out_cpu_rows,
+                                                    int64_t* out_cuda_rows,
+                                                    int64_t* out_metal_rows,
+                                                    size_t fallback_reason_buf_len,
+                                                    int64_t* out_fallback_reason_len,
+                                                    char* out_fallback_reason,
+                                                    double* out_diagnostics,
+                                                    int64_t* out_len,
+                                                    double* out_result);
+
+/*!
  * \brief Make prediction for a new dataset.
  * \note
  * You should pre-allocate memory for ``out_result``:

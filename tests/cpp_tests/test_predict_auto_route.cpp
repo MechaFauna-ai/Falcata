@@ -637,3 +637,122 @@ TEST(PredictAutoRoute, MetalAutoPredictManyAndEnsembleTrain) {
 
   EXPECT_EQ(FLC_BoosterFree(booster), 0);
 }
+
+TEST(PredictAutoRoute, PredictForMatAutoExObservability) {
+  constexpr int32_t kTrainRows = 256;
+  constexpr int32_t kPredRows = 2048;
+  constexpr int32_t kCols = 6;
+  std::vector<float> X_train(static_cast<size_t>(kTrainRows) * kCols);
+  std::vector<float> y_train(kTrainRows);
+  for (int32_t r = 0; r < kTrainRows; ++r) {
+    float s = 0.0f;
+    for (int32_t c = 0; c < kCols; ++c) {
+      float v = std::sin(static_cast<float>(r * (c + 1)) * 0.07f);
+      X_train[static_cast<size_t>(r) * kCols + c] = v;
+      s += v * static_cast<float>(c + 1);
+    }
+    y_train[r] = s;
+  }
+
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(X_train.data(), C_API_DTYPE_FLOAT32, kTrainRows, kCols, 1,
+                                     "max_bin=63 verbose=-1", nullptr, &ds),
+            0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y_train.data(), kTrainRows, C_API_DTYPE_FLOAT32), 0);
+  BoosterHandle booster = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds, "objective=regression num_leaves=15 learning_rate=0.1 verbose=-1", &booster), 0);
+  int is_finished = 0;
+  for (int it = 0; it < 20; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &is_finished), 0);
+  }
+
+  std::vector<double> X_pred_rm(static_cast<size_t>(kPredRows) * kCols);
+  std::vector<double> X_pred_cm(static_cast<size_t>(kPredRows) * kCols);
+  for (int32_t r = 0; r < kPredRows; ++r) {
+    for (int32_t c = 0; c < kCols; ++c) {
+      double v = std::cos(static_cast<double>(r * (c + 2)) * 0.03);
+      X_pred_rm[static_cast<size_t>(r) * kCols + c] = v;
+      X_pred_cm[static_cast<size_t>(c) * kPredRows + r] = v;
+    }
+  }
+
+  std::vector<double> cpu_out(kPredRows, 0.0);
+  int selected = 0;
+  int64_t cpu_rows = -1, cuda_rows = -1, metal_rows = -1, reason_len = -1, out_len = -1;
+  char reason_buf[128] = {};
+  ASSERT_EQ(FLC_BoosterPredictForMatAutoEx(
+                booster, X_pred_rm.data(), C_API_DTYPE_FLOAT64, kPredRows, kCols, 1,
+                C_API_PREDICT_RAW_SCORE, 0, -1, "", /*device_mode=*/1, /*deterministic=*/1,
+                nullptr, &selected, &cpu_rows, &cuda_rows, &metal_rows,
+                sizeof(reason_buf), &reason_len, reason_buf, nullptr, &out_len, cpu_out.data()),
+            0);
+  EXPECT_EQ(selected, 1);
+  EXPECT_EQ(cpu_rows, kPredRows);
+  EXPECT_EQ(cuda_rows, 0);
+  EXPECT_EQ(metal_rows, 0);
+  EXPECT_EQ(reason_len, 1);
+  EXPECT_STREQ(reason_buf, "");
+  EXPECT_EQ(out_len, kPredRows);
+
+  int has_metal = 0;
+  ASSERT_EQ(FLC_HasMetalPredictor(&has_metal), 0);
+  if (has_metal != 0) {
+    std::vector<double> metal_rm(kPredRows, 0.0);
+    ASSERT_EQ(FLC_BoosterPredictForMatAutoEx(
+                  booster, X_pred_rm.data(), C_API_DTYPE_FLOAT64, kPredRows, kCols, 1,
+                  C_API_PREDICT_RAW_SCORE, 0, -1, "", /*device_mode=*/3, /*deterministic=*/1,
+                  nullptr, &selected, &cpu_rows, &cuda_rows, &metal_rows,
+                  sizeof(reason_buf), &reason_len, reason_buf, nullptr, &out_len, metal_rm.data()),
+              0);
+    EXPECT_EQ(selected, 3);
+    EXPECT_EQ(metal_rows, kPredRows);
+    EXPECT_EQ(cpu_rows, 0);
+    EXPECT_EQ(cuda_rows, 0);
+    EXPECT_STREQ(reason_buf, "");
+    for (int32_t i = 0; i < kPredRows; ++i) {
+      EXPECT_DOUBLE_EQ(metal_rm[i], cpu_out[i]);
+    }
+
+    std::vector<double> metal_cm(kPredRows, 0.0);
+    ASSERT_EQ(FLC_BoosterPredictForMatAutoEx(
+                  booster, X_pred_cm.data(), C_API_DTYPE_FLOAT64, kPredRows, kCols, 0,
+                  C_API_PREDICT_RAW_SCORE, 0, -1, "", /*device_mode=*/3, /*deterministic=*/1,
+                  nullptr, &selected, &cpu_rows, &cuda_rows, &metal_rows,
+                  sizeof(reason_buf), &reason_len, reason_buf, nullptr, &out_len, metal_cm.data()),
+              0);
+    EXPECT_EQ(selected, 3);
+    EXPECT_EQ(metal_rows, kPredRows);
+    EXPECT_EQ(cpu_rows, 0);
+    EXPECT_STREQ(reason_buf, "");
+    for (int32_t i = 0; i < kPredRows; ++i) {
+      EXPECT_DOUBLE_EQ(metal_cm[i], cpu_out[i]);
+    }
+
+    std::vector<double> tiny_out(4, 0.0);
+    ASSERT_EQ(FLC_BoosterPredictForMatAutoEx(
+                  booster, X_pred_rm.data(), C_API_DTYPE_FLOAT64, 4, kCols, 1,
+                  C_API_PREDICT_RAW_SCORE, 0, -1, "", /*device_mode=*/3, /*deterministic=*/1,
+                  nullptr, &selected, &cpu_rows, &cuda_rows, &metal_rows,
+                  sizeof(reason_buf), &reason_len, reason_buf, nullptr, &out_len, tiny_out.data()),
+              0);
+    EXPECT_EQ(selected, 3);
+    EXPECT_EQ(metal_rows, 0);
+    EXPECT_EQ(cpu_rows, 4);
+    EXPECT_GT(reason_len, 1);
+    EXPECT_STREQ(reason_buf, "work_below_metal_threshold");
+
+    char small_buf[5] = {};
+    ASSERT_EQ(FLC_BoosterPredictForMatAutoEx(
+                  booster, X_pred_rm.data(), C_API_DTYPE_FLOAT64, 4, kCols, 1,
+                  C_API_PREDICT_RAW_SCORE, 0, -1, "", /*device_mode=*/3, /*deterministic=*/1,
+                  nullptr, nullptr, nullptr, nullptr, nullptr,
+                  sizeof(small_buf), &reason_len, small_buf, nullptr, &out_len, tiny_out.data()),
+              0);
+    EXPECT_EQ(small_buf[4], '\0');
+    EXPECT_STREQ(small_buf, "work");
+    EXPECT_GT(reason_len, static_cast<int64_t>(sizeof(small_buf)));
+  }
+
+  EXPECT_EQ(FLC_BoosterFree(booster), 0);
+  EXPECT_EQ(FLC_DatasetFree(ds), 0);
+}

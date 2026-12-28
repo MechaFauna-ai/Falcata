@@ -96,6 +96,33 @@ struct MetalHistDispatchParams {
   uint32_t pad2;
 };
 
+struct MetalSparseColMeta {
+  uint32_t begin;
+  uint32_t end;
+  uint32_t omitted_bin;
+  uint32_t pad0;
+};
+
+struct MetalSparseHistLeafDesc {
+  uint32_t leaf_id;
+  uint32_t hist_slot;
+  uint32_t pad0;
+  uint32_t pad1;
+  int64_t sum_g_q;
+  int64_t sum_h_q;
+};
+
+struct MetalSparseHistParams {
+  uint32_t num_sparse_active;
+  uint32_t num_leaves;
+  uint32_t num_dense_gpu;
+  uint32_t hist_stride;
+  uint32_t const_hess;
+  uint32_t use_packed16;
+  uint32_t is_unbagged_root;
+  uint32_t pad0;
+};
+
 struct MetalSplitDispatchParams {
   uint32_t num_leaves;
   uint32_t num_active;
@@ -5636,6 +5663,205 @@ kernel void dev_lw_pick_part_and_advance(
   indirect[4] = {next_comp * cfg.num_active, 1u, 1u, 0u};
   indirect[5] = {next_eval, 1u, 1u, 0u};
   indirect[6] = {next_eval * cfg.num_active_cat, 1u, 1u, 0u};
+}
+
+// ============================================================================
+// SPARSE COMPRESSED-COLUMN HISTOGRAM KERNELS (non-default entries + derived omitted bin)
+// ============================================================================
+struct MetalSparseColMeta {
+  uint begin;
+  uint end;
+  uint omitted_bin;
+  uint pad0;
+};
+
+struct MetalSparseHistLeafDesc {
+  uint leaf_id;
+  uint hist_slot;
+  uint pad0;
+  uint pad1;
+  long sum_g_q;
+  long sum_h_q;
+};
+
+struct MetalSparseHistParams {
+  uint num_sparse_active;
+  uint num_leaves;
+  uint num_dense_gpu;
+  uint hist_stride;
+  uint const_hess;
+  uint use_packed16;
+  uint is_unbagged_root;
+  uint pad0;
+};
+
+inline void tg_atomic_add_i64_sparse(threadgroup atomic_uint* lo,
+                                     threadgroup atomic_uint* hi,
+                                     long v) {
+  ulong u = as_type<ulong>(v);
+  uint u_lo = (uint)(u & 0xFFFFFFFFUL);
+  uint u_hi = (uint)(u >> 32);
+  uint old_lo = atomic_fetch_add_explicit(lo, u_lo, memory_order_relaxed);
+  uint carry = ((old_lo + u_lo) < old_lo) ? 1u : 0u;
+  atomic_fetch_add_explicit(hi, u_hi + carry, memory_order_relaxed);
+}
+
+kernel void hist_sparse_cols_i32(
+    device const MetalSparseColMeta* col_meta [[buffer(0)]],
+    device const uint* sparse_rows [[buffer(1)]],
+    device const uchar* sparse_bins [[buffer(2)]],
+    device const int* row_leaf_id [[buffer(3)]],
+    device const int2* gh [[buffer(4)]],
+    device const uint* packed_gh [[buffer(5)]],
+    device const uint* sparse_active_feats [[buffer(6)]],
+    device const MetalSparseHistLeafDesc* leaves [[buffer(7)]],
+    device int* hist_g [[buffer(8)]],
+    device int* hist_h [[buffer(9)]],
+    constant MetalSparseHistParams& sp [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+  const uint act_i = tgid.x;
+  const uint leaf_k = tgid.y;
+  if (act_i >= sp.num_sparse_active || leaf_k >= sp.num_leaves) return;
+
+  const uint g = sparse_active_feats[act_i];
+  const MetalSparseColMeta cm = col_meta[g - sp.num_dense_gpu];
+  const MetalSparseHistLeafDesc ld = leaves[leaf_k];
+
+  threadgroup atomic_int tg_g[256];
+  threadgroup atomic_int tg_h[256];
+  atomic_store_explicit(&tg_g[tid], 0, memory_order_relaxed);
+  atomic_store_explicit(&tg_h[tid], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int target_leaf = (int)ld.leaf_id;
+  for (uint p = cm.begin + tid; p < cm.end; p += 256u) {
+    const uint row = sparse_rows[p];
+    if (sp.is_unbagged_root != 0u || row_leaf_id[row] == target_leaf) {
+      const uint b = (uint)sparse_bins[p];
+      int gv = 0;
+      int hv = 0;
+      if (sp.use_packed16 != 0u) {
+        const uint pk = packed_gh[row];
+        gv = (int)(short)(pk & 0xFFFFu);
+        hv = (int)(pk - (uint)gv) >> 16;
+      } else {
+        const int2 ghv = gh[row];
+        gv = ghv.x;
+        hv = (sp.const_hess != 0u) ? 1 : ghv.y;
+      }
+      atomic_fetch_add_explicit(&tg_g[b], gv, memory_order_relaxed);
+      atomic_fetch_add_explicit(&tg_h[b], hv, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  int my_g = atomic_load_explicit(&tg_g[tid], memory_order_relaxed);
+  int my_h = atomic_load_explicit(&tg_h[tid], memory_order_relaxed);
+
+  // Reduce non-default totals across all 256 bins (omitted_bin slot is 0).
+  const uint sg = tid >> 5;
+  const uint lane = tid & 31u;
+  int sg_g = simd_sum(my_g);
+  int sg_h = simd_sum(my_h);
+  threadgroup int tg_sg_g[8];
+  threadgroup int tg_sg_h[8];
+  if (lane == 0u) {
+    tg_sg_g[sg] = sg_g;
+    tg_sg_h[sg] = sg_h;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == cm.omitted_bin) {
+    long nondef_g = 0;
+    long nondef_h = 0;
+    for (uint s = 0u; s < 8u; ++s) {
+      nondef_g += (long)tg_sg_g[s];
+      nondef_h += (long)tg_sg_h[s];
+    }
+    my_g = (int)(ld.sum_g_q - nondef_g);
+    my_h = (int)(ld.sum_h_q - nondef_h);
+  }
+
+  const ulong out_base = ((ulong)ld.hist_slot * (ulong)sp.hist_stride + (ulong)g) * 256ul;
+  hist_g[out_base + tid] = my_g;
+  hist_h[out_base + tid] = my_h;
+}
+
+kernel void hist_sparse_cols_long(
+    device const MetalSparseColMeta* col_meta [[buffer(0)]],
+    device const uint* sparse_rows [[buffer(1)]],
+    device const uchar* sparse_bins [[buffer(2)]],
+    device const int* row_leaf_id [[buffer(3)]],
+    device const int2* gh [[buffer(4)]],
+    device const uint* sparse_active_feats [[buffer(5)]],
+    device const MetalSparseHistLeafDesc* leaves [[buffer(6)]],
+    device long* hist_g [[buffer(7)]],
+    device long* hist_h [[buffer(8)]],
+    constant MetalSparseHistParams& sp [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+  const uint act_i = tgid.x;
+  const uint leaf_k = tgid.y;
+  if (act_i >= sp.num_sparse_active || leaf_k >= sp.num_leaves) return;
+
+  const uint g = sparse_active_feats[act_i];
+  const MetalSparseColMeta cm = col_meta[g - sp.num_dense_gpu];
+  const MetalSparseHistLeafDesc ld = leaves[leaf_k];
+
+  threadgroup atomic_uint tg_g_lo[256];
+  threadgroup atomic_uint tg_g_hi[256];
+  threadgroup atomic_uint tg_h_lo[256];
+  threadgroup atomic_uint tg_h_hi[256];
+  atomic_store_explicit(&tg_g_lo[tid], 0u, memory_order_relaxed);
+  atomic_store_explicit(&tg_g_hi[tid], 0u, memory_order_relaxed);
+  atomic_store_explicit(&tg_h_lo[tid], 0u, memory_order_relaxed);
+  atomic_store_explicit(&tg_h_hi[tid], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const int target_leaf = (int)ld.leaf_id;
+  for (uint p = cm.begin + tid; p < cm.end; p += 256u) {
+    const uint row = sparse_rows[p];
+    if (sp.is_unbagged_root != 0u || row_leaf_id[row] == target_leaf) {
+      const uint b = (uint)sparse_bins[p];
+      const int2 ghv = gh[row];
+      const long gv = (long)ghv.x;
+      const long hv = (sp.const_hess != 0u) ? 1l : (long)ghv.y;
+      tg_atomic_add_i64_sparse(&tg_g_lo[b], &tg_g_hi[b], gv);
+      tg_atomic_add_i64_sparse(&tg_h_lo[b], &tg_h_hi[b], hv);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const ulong g_bits = (ulong)atomic_load_explicit(&tg_g_lo[tid], memory_order_relaxed) |
+                       ((ulong)atomic_load_explicit(&tg_g_hi[tid], memory_order_relaxed) << 32);
+  const ulong h_bits = (ulong)atomic_load_explicit(&tg_h_lo[tid], memory_order_relaxed) |
+                       ((ulong)atomic_load_explicit(&tg_h_hi[tid], memory_order_relaxed) << 32);
+  long my_g = as_type<long>(g_bits);
+  long my_h = as_type<long>(h_bits);
+
+  threadgroup long tg_red_g[256];
+  threadgroup long tg_red_h[256];
+  tg_red_g[tid] = my_g;
+  tg_red_h[tid] = my_h;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint off = 128u; off > 0u; off >>= 1) {
+    if (tid < off) {
+      tg_red_g[tid] += tg_red_g[tid + off];
+      tg_red_h[tid] += tg_red_h[tid + off];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (tid == cm.omitted_bin) {
+    my_g = ld.sum_g_q - tg_red_g[0];
+    my_h = ld.sum_h_q - tg_red_h[0];
+  }
+
+  const ulong out_base = ((ulong)ld.hist_slot * (ulong)sp.hist_stride + (ulong)g) * 256ul;
+  hist_g[out_base + tid] = my_g;
+  hist_h[out_base + tid] = my_h;
 }
 )MSL";
 }

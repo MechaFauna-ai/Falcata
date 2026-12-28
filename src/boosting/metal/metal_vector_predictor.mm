@@ -54,7 +54,7 @@ struct TreeDevicePacker {
 
 namespace {
 
-constexpr const char* kMetalVecPredLibKey = "falcata_vector_predictor_v1";
+constexpr const char* kMetalVecPredLibKey = "falcata_vector_predictor_v2";
 
 struct alignas(8) VecTreeNode8 {
   uint16_t left;
@@ -94,8 +94,8 @@ struct alignas(16) VecInferParams {
   float avg_inv_lo;
   float param_hi;
   float param_lo;
-  uint32_t pad0;
-  uint32_t pad1;
+  uint32_t group_sz;
+  uint32_t super_tiles;
 };
 static_assert(sizeof(VecInferParams) == 64, "VecInferParams must be 64 bytes");
 
@@ -248,8 +248,8 @@ struct VecInferParams {
   float avg_inv_lo;
   float param_hi;
   float param_lo;
-  uint pad0;
-  uint pad1;
+  uint group_sz;
+  uint super_tiles;
 };
 
 constant uint kVN16FlagLeaf        = (1u << 31);
@@ -968,6 +968,352 @@ kernel void vec_infer_n16_f64_det(
 }
 
 // ============================================================================
+// SHARED-TRAVERSAL SIMD-SHUFFLE KERNELS (d_tiles > 1: D > 8 outputs)
+// Groups of group_sz in {2, 4, 8, 16, 32} lanes share tree walks via
+// simd_shuffle in exact ascending tree order (zero wasted traversal lanes).
+// ============================================================================
+
+kernel void vec_infer_n8_fast_shared(
+    device const float* X [[buffer(0)]],
+    device const VecTreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const float2* leaf_dd [[buffer(3)]],
+    device uint2* out [[buffer(4)]],
+    constant VecInferParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  const uint lane = tid & 31u;
+  const uint sub_lane = lane & (p.group_sz - 1u);
+  const uint row_base = lane - sub_lane;
+  const uint group_id = gid / p.group_sz;
+  const ulong total_groups = (ulong)p.N * (ulong)p.super_tiles;
+  if ((ulong)group_id >= total_groups) return;
+
+  const uint row_idx = group_id / p.super_tiles;
+  const uint super_tile = group_id % p.super_tiles;
+  const uint d_tile = super_tile * p.group_sz + sub_lane;
+  const bool active_tile = (d_tile < p.d_tiles);
+  const uint d_base = d_tile * 8u;
+  const uint d_cnt = active_tile ? min(8u, p.D - d_base) : 0u;
+  device const float* row = X + (ulong)row_idx * (ulong)p.ncol;
+
+  float2 acc[8];
+  for (uint j = 0u; j < d_cnt; ++j) acc[j] = float2(0.0f, 0.0f);
+
+  const uint end_iter = p.start_iter + p.num_iter;
+  for (uint t_base = p.start_iter; t_base < end_iter; t_base += p.group_sz) {
+    const uint t_my = t_base + sub_lane;
+    uint my_g_leaf = 0u;
+    if (t_my < end_iter) {
+      uint local_leaf = 0u;
+      my_g_leaf = eval_vec_tree_n8(nodes + tree_offsets[t_my], row, local_leaf);
+    }
+    const uint batch_cnt = min(p.group_sz, end_iter - t_base);
+    for (uint k = 0u; k < batch_cnt; ++k) {
+      const uint g_leaf = simd_shuffle(my_g_leaf, (ushort)(row_base + k));
+      if (active_tile) {
+        device const float2* lv = leaf_dd + (ulong)g_leaf * (ulong)p.D + d_base;
+        for (uint j = 0u; j < d_cnt; ++j) {
+          acc[j] = dd_add(acc[j], lv[j]);
+        }
+      }
+    }
+  }
+
+  if (active_tile) {
+    device uint2* dst = out + (ulong)row_idx * (ulong)p.D + d_base;
+    for (uint j = 0u; j < d_cnt; ++j) {
+      dst[j] = finalize_output(acc[j], p);
+    }
+  }
+}
+
+kernel void vec_infer_n16_f32_fast_shared(
+    device const float* X [[buffer(0)]],
+    device const VecTreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const float2* leaf_dd [[buffer(3)]],
+    device const uint* cat_words [[buffer(4)]],
+    device uint2* out [[buffer(5)]],
+    constant VecInferParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  const uint lane = tid & 31u;
+  const uint sub_lane = lane & (p.group_sz - 1u);
+  const uint row_base = lane - sub_lane;
+  const uint group_id = gid / p.group_sz;
+  const ulong total_groups = (ulong)p.N * (ulong)p.super_tiles;
+  if ((ulong)group_id >= total_groups) return;
+
+  const uint row_idx = group_id / p.super_tiles;
+  const uint super_tile = group_id % p.super_tiles;
+  const uint d_tile = super_tile * p.group_sz + sub_lane;
+  const bool active_tile = (d_tile < p.d_tiles);
+  const uint d_base = d_tile * 8u;
+  const uint d_cnt = active_tile ? min(8u, p.D - d_base) : 0u;
+  device const float* row = X + (ulong)row_idx * (ulong)p.ncol;
+
+  float2 acc[8];
+  for (uint j = 0u; j < d_cnt; ++j) acc[j] = float2(0.0f, 0.0f);
+
+  const uint end_iter = p.start_iter + p.num_iter;
+  for (uint t_base = p.start_iter; t_base < end_iter; t_base += p.group_sz) {
+    const uint t_my = t_base + sub_lane;
+    uint my_g_leaf = 0u;
+    if (t_my < end_iter) {
+      uint local_leaf = 0u;
+      my_g_leaf = eval_vec_tree_n16_f32(nodes + tree_offsets[t_my], cat_words, row, local_leaf);
+    }
+    const uint batch_cnt = min(p.group_sz, end_iter - t_base);
+    for (uint k = 0u; k < batch_cnt; ++k) {
+      const uint g_leaf = simd_shuffle(my_g_leaf, (ushort)(row_base + k));
+      if (active_tile) {
+        device const float2* lv = leaf_dd + (ulong)g_leaf * (ulong)p.D + d_base;
+        for (uint j = 0u; j < d_cnt; ++j) {
+          acc[j] = dd_add(acc[j], lv[j]);
+        }
+      }
+    }
+  }
+
+  if (active_tile) {
+    device uint2* dst = out + (ulong)row_idx * (ulong)p.D + d_base;
+    for (uint j = 0u; j < d_cnt; ++j) {
+      dst[j] = finalize_output(acc[j], p);
+    }
+  }
+}
+
+kernel void vec_infer_n16_f64_fast_shared(
+    device const uint2* X [[buffer(0)]],
+    device const VecTreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const float2* leaf_dd [[buffer(3)]],
+    device const uint* cat_words [[buffer(4)]],
+    device uint2* out [[buffer(5)]],
+    constant VecInferParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  const uint lane = tid & 31u;
+  const uint sub_lane = lane & (p.group_sz - 1u);
+  const uint row_base = lane - sub_lane;
+  const uint group_id = gid / p.group_sz;
+  const ulong total_groups = (ulong)p.N * (ulong)p.super_tiles;
+  if ((ulong)group_id >= total_groups) return;
+
+  const uint row_idx = group_id / p.super_tiles;
+  const uint super_tile = group_id % p.super_tiles;
+  const uint d_tile = super_tile * p.group_sz + sub_lane;
+  const bool active_tile = (d_tile < p.d_tiles);
+  const uint d_base = d_tile * 8u;
+  const uint d_cnt = active_tile ? min(8u, p.D - d_base) : 0u;
+  device const uint2* row = X + (ulong)row_idx * (ulong)p.ncol;
+
+  float2 acc[8];
+  for (uint j = 0u; j < d_cnt; ++j) acc[j] = float2(0.0f, 0.0f);
+
+  const uint end_iter = p.start_iter + p.num_iter;
+  for (uint t_base = p.start_iter; t_base < end_iter; t_base += p.group_sz) {
+    const uint t_my = t_base + sub_lane;
+    uint my_g_leaf = 0u;
+    if (t_my < end_iter) {
+      uint local_leaf = 0u;
+      my_g_leaf = eval_vec_tree_n16_f64(nodes + tree_offsets[t_my], cat_words, row, p.zero_lo, p.zero_hi, local_leaf);
+    }
+    const uint batch_cnt = min(p.group_sz, end_iter - t_base);
+    for (uint k = 0u; k < batch_cnt; ++k) {
+      const uint g_leaf = simd_shuffle(my_g_leaf, (ushort)(row_base + k));
+      if (active_tile) {
+        device const float2* lv = leaf_dd + (ulong)g_leaf * (ulong)p.D + d_base;
+        for (uint j = 0u; j < d_cnt; ++j) {
+          acc[j] = dd_add(acc[j], lv[j]);
+        }
+      }
+    }
+  }
+
+  if (active_tile) {
+    device uint2* dst = out + (ulong)row_idx * (ulong)p.D + d_base;
+    for (uint j = 0u; j < d_cnt; ++j) {
+      dst[j] = finalize_output(acc[j], p);
+    }
+  }
+}
+
+kernel void vec_infer_n8_det_shared(
+    device const float* X [[buffer(0)]],
+    device const VecTreeNode8* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device ulong* out [[buffer(4)]],
+    constant VecInferParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  const uint lane = tid & 31u;
+  const uint sub_lane = lane & (p.group_sz - 1u);
+  const uint row_base = lane - sub_lane;
+  const uint group_id = gid / p.group_sz;
+  const ulong total_groups = (ulong)p.N * (ulong)p.super_tiles;
+  if ((ulong)group_id >= total_groups) return;
+
+  const uint row_idx = group_id / p.super_tiles;
+  const uint super_tile = group_id % p.super_tiles;
+  const uint d_tile = super_tile * p.group_sz + sub_lane;
+  const bool active_tile = (d_tile < p.d_tiles);
+  const uint d_base = d_tile * 8u;
+  const uint d_cnt = active_tile ? min(8u, p.D - d_base) : 0u;
+  device const float* row = X + (ulong)row_idx * (ulong)p.ncol;
+
+  ulong acc[8];
+  for (uint j = 0u; j < d_cnt; ++j) acc[j] = 0ul;
+
+  const uint end_iter = p.start_iter + p.num_iter;
+  for (uint t_base = p.start_iter; t_base < end_iter; t_base += p.group_sz) {
+    const uint t_my = t_base + sub_lane;
+    uint my_g_leaf = 0u;
+    if (t_my < end_iter) {
+      uint local_leaf = 0u;
+      my_g_leaf = eval_vec_tree_n8(nodes + tree_offsets[t_my], row, local_leaf);
+    }
+    const uint batch_cnt = min(p.group_sz, end_iter - t_base);
+    for (uint k = 0u; k < batch_cnt; ++k) {
+      const uint g_leaf = simd_shuffle(my_g_leaf, (ushort)(row_base + k));
+      if (active_tile) {
+        device const ulong* lv = leaf_f64 + (ulong)g_leaf * (ulong)p.D + d_base;
+        for (uint j = 0u; j < d_cnt; ++j) {
+          acc[j] = f64_add_bits(acc[j], lv[j]);
+        }
+      }
+    }
+  }
+
+  if (active_tile) {
+    device ulong* dst = out + (ulong)row_idx * (ulong)p.D + d_base;
+    for (uint j = 0u; j < d_cnt; ++j) {
+      dst[j] = acc[j];
+    }
+  }
+}
+
+kernel void vec_infer_n16_f32_det_shared(
+    device const float* X [[buffer(0)]],
+    device const VecTreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device const uint* cat_words [[buffer(4)]],
+    device ulong* out [[buffer(5)]],
+    constant VecInferParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  const uint lane = tid & 31u;
+  const uint sub_lane = lane & (p.group_sz - 1u);
+  const uint row_base = lane - sub_lane;
+  const uint group_id = gid / p.group_sz;
+  const ulong total_groups = (ulong)p.N * (ulong)p.super_tiles;
+  if ((ulong)group_id >= total_groups) return;
+
+  const uint row_idx = group_id / p.super_tiles;
+  const uint super_tile = group_id % p.super_tiles;
+  const uint d_tile = super_tile * p.group_sz + sub_lane;
+  const bool active_tile = (d_tile < p.d_tiles);
+  const uint d_base = d_tile * 8u;
+  const uint d_cnt = active_tile ? min(8u, p.D - d_base) : 0u;
+  device const float* row = X + (ulong)row_idx * (ulong)p.ncol;
+
+  ulong acc[8];
+  for (uint j = 0u; j < d_cnt; ++j) acc[j] = 0ul;
+
+  const uint end_iter = p.start_iter + p.num_iter;
+  for (uint t_base = p.start_iter; t_base < end_iter; t_base += p.group_sz) {
+    const uint t_my = t_base + sub_lane;
+    uint my_g_leaf = 0u;
+    if (t_my < end_iter) {
+      uint local_leaf = 0u;
+      my_g_leaf = eval_vec_tree_n16_f32(nodes + tree_offsets[t_my], cat_words, row, local_leaf);
+    }
+    const uint batch_cnt = min(p.group_sz, end_iter - t_base);
+    for (uint k = 0u; k < batch_cnt; ++k) {
+      const uint g_leaf = simd_shuffle(my_g_leaf, (ushort)(row_base + k));
+      if (active_tile) {
+        device const ulong* lv = leaf_f64 + (ulong)g_leaf * (ulong)p.D + d_base;
+        for (uint j = 0u; j < d_cnt; ++j) {
+          acc[j] = f64_add_bits(acc[j], lv[j]);
+        }
+      }
+    }
+  }
+
+  if (active_tile) {
+    device ulong* dst = out + (ulong)row_idx * (ulong)p.D + d_base;
+    for (uint j = 0u; j < d_cnt; ++j) {
+      dst[j] = acc[j];
+    }
+  }
+}
+
+kernel void vec_infer_n16_f64_det_shared(
+    device const uint2* X [[buffer(0)]],
+    device const VecTreeNode16* nodes [[buffer(1)]],
+    device const uint* tree_offsets [[buffer(2)]],
+    device const ulong* leaf_f64 [[buffer(3)]],
+    device const uint* cat_words [[buffer(4)]],
+    device ulong* out [[buffer(5)]],
+    constant VecInferParams& p [[buffer(6)]],
+    uint gid [[thread_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+  const uint lane = tid & 31u;
+  const uint sub_lane = lane & (p.group_sz - 1u);
+  const uint row_base = lane - sub_lane;
+  const uint group_id = gid / p.group_sz;
+  const ulong total_groups = (ulong)p.N * (ulong)p.super_tiles;
+  if ((ulong)group_id >= total_groups) return;
+
+  const uint row_idx = group_id / p.super_tiles;
+  const uint super_tile = group_id % p.super_tiles;
+  const uint d_tile = super_tile * p.group_sz + sub_lane;
+  const bool active_tile = (d_tile < p.d_tiles);
+  const uint d_base = d_tile * 8u;
+  const uint d_cnt = active_tile ? min(8u, p.D - d_base) : 0u;
+  device const uint2* row = X + (ulong)row_idx * (ulong)p.ncol;
+
+  ulong acc[8];
+  for (uint j = 0u; j < d_cnt; ++j) acc[j] = 0ul;
+
+  const uint end_iter = p.start_iter + p.num_iter;
+  for (uint t_base = p.start_iter; t_base < end_iter; t_base += p.group_sz) {
+    const uint t_my = t_base + sub_lane;
+    uint my_g_leaf = 0u;
+    if (t_my < end_iter) {
+      uint local_leaf = 0u;
+      my_g_leaf = eval_vec_tree_n16_f64(nodes + tree_offsets[t_my], cat_words, row, p.zero_lo, p.zero_hi, local_leaf);
+    }
+    const uint batch_cnt = min(p.group_sz, end_iter - t_base);
+    for (uint k = 0u; k < batch_cnt; ++k) {
+      const uint g_leaf = simd_shuffle(my_g_leaf, (ushort)(row_base + k));
+      if (active_tile) {
+        device const ulong* lv = leaf_f64 + (ulong)g_leaf * (ulong)p.D + d_base;
+        for (uint j = 0u; j < d_cnt; ++j) {
+          acc[j] = f64_add_bits(acc[j], lv[j]);
+        }
+      }
+    }
+  }
+
+  if (active_tile) {
+    device ulong* dst = out + (ulong)row_idx * (ulong)p.D + d_base;
+    for (uint j = 0u; j < d_cnt; ++j) {
+      dst[j] = acc[j];
+    }
+  }
+}
+
+// ============================================================================
 // LEAF INDEX KERNELS (1 tree per iteration -> [N, num_iter] fp64 leaf IDs)
 // ============================================================================
 
@@ -1043,6 +1389,24 @@ class MetalVecPredRuntime {
   id<MTLComputePipelineState> pso_n8_det() const { return GetPSO(kN8Det, "vec_infer_n8_det"); }
   id<MTLComputePipelineState> pso_n16_f32_det() const { return GetPSO(kN16F32Det, "vec_infer_n16_f32_det"); }
   id<MTLComputePipelineState> pso_n16_f64_det() const { return GetPSO(kN16F64Det, "vec_infer_n16_f64_det"); }
+  id<MTLComputePipelineState> pso_n8_fast_shared() const {
+    return GetPSO(kN8FastShared, "vec_infer_n8_fast_shared");
+  }
+  id<MTLComputePipelineState> pso_n16_f32_fast_shared() const {
+    return GetPSO(kN16F32FastShared, "vec_infer_n16_f32_fast_shared");
+  }
+  id<MTLComputePipelineState> pso_n16_f64_fast_shared() const {
+    return GetPSO(kN16F64FastShared, "vec_infer_n16_f64_fast_shared");
+  }
+  id<MTLComputePipelineState> pso_n8_det_shared() const {
+    return GetPSO(kN8DetShared, "vec_infer_n8_det_shared");
+  }
+  id<MTLComputePipelineState> pso_n16_f32_det_shared() const {
+    return GetPSO(kN16F32DetShared, "vec_infer_n16_f32_det_shared");
+  }
+  id<MTLComputePipelineState> pso_n16_f64_det_shared() const {
+    return GetPSO(kN16F64DetShared, "vec_infer_n16_f64_det_shared");
+  }
   id<MTLComputePipelineState> pso_leaf_n8() const { return GetPSO(kLeafN8, "vec_infer_leaf_n8"); }
   id<MTLComputePipelineState> pso_leaf_n16_f32() const { return GetPSO(kLeafN16F32, "vec_infer_leaf_n16_f32"); }
   id<MTLComputePipelineState> pso_leaf_n16_f64() const { return GetPSO(kLeafN16F64, "vec_infer_leaf_n16_f64"); }
@@ -1050,6 +1414,9 @@ class MetalVecPredRuntime {
   bool ValidateAllPipelines() const {
     return pso_n8_fast() != nil && pso_n16_f32_fast() != nil && pso_n16_f64_fast() != nil &&
            pso_n8_det() != nil && pso_n16_f32_det() != nil && pso_n16_f64_det() != nil &&
+           pso_n8_fast_shared() != nil && pso_n16_f32_fast_shared() != nil &&
+           pso_n16_f64_fast_shared() != nil && pso_n8_det_shared() != nil &&
+           pso_n16_f32_det_shared() != nil && pso_n16_f64_det_shared() != nil &&
            pso_leaf_n8() != nil && pso_leaf_n16_f32() != nil && pso_leaf_n16_f64() != nil;
   }
 
@@ -1061,6 +1428,12 @@ class MetalVecPredRuntime {
     kN8Det,
     kN16F32Det,
     kN16F64Det,
+    kN8FastShared,
+    kN16F32FastShared,
+    kN16F64FastShared,
+    kN8DetShared,
+    kN16F32DetShared,
+    kN16F64DetShared,
     kLeafN8,
     kLeafN16F32,
     kLeafN16F64,
@@ -1242,7 +1615,7 @@ struct MetalVectorPredictor::Impl {
       return false;
     }
     if (packed_common_valid_ && view.trees == packed_trees_) {
-      return all_leaves_safe_;
+      return topology_safe_;
     }
 
     buf_nodes8_ = nil;
@@ -1252,56 +1625,44 @@ struct MetalVectorPredictor::Impl {
     buf_leaf_dd_ = nil;
     buf_leaf_f64_ = nil;
     buf_cat_words_ = nil;
+    leaf_dd_checked_ = false;
+    leaf_dd_safe_ = false;
+    leaf_f64_checked_ = false;
+    leaf_f64_safe_ = false;
 
     packed_trees_ = view.trees;
     leaf_dim_ = gbdt_->LeafValueDim();
     num_feature_ = view.num_feature;
     can_use_n8_ = (num_feature_ <= 16384);
-    all_leaves_safe_ = true;
+    topology_safe_ = true;
     total_slots_ = 0;
+    total_leaves_ = 0;
 
     using P = TreeDevicePacker;
     std::vector<uint32_t> tree_offsets;
     tree_offsets.reserve(view.trees.size());
-    std::vector<VecFloat2> leaf_dd;
-    std::vector<uint64_t> leaf_f64;
 
     int64_t leaf_total = 0;
     for (const Tree* tree : view.trees) {
       if (tree == nullptr || P::IsLinear(*tree) || P::LeafDim(*tree) != leaf_dim_ || P::NumOblique(*tree) > 0) {
-        all_leaves_safe_ = false;
+        topology_safe_ = false;
         packed_common_valid_ = true;
         return false;
       }
       const int n_leaves = P::NumLeaves(*tree);
       if (n_leaves <= 0 || leaf_total + n_leaves > std::numeric_limits<int32_t>::max()) {
-        all_leaves_safe_ = false;
+        topology_safe_ = false;
         packed_common_valid_ = true;
         return false;
       }
       const uint32_t tree_slots = (n_leaves == 1) ? 1u : static_cast<uint32_t>(2 * n_leaves - 1);
       if (total_slots_ + tree_slots > std::numeric_limits<uint32_t>::max()) {
-        all_leaves_safe_ = false;
+        topology_safe_ = false;
         packed_common_valid_ = true;
         return false;
       }
       tree_offsets.push_back(total_slots_);
       total_slots_ += tree_slots;
-
-      for (int l = 0; l < n_leaves; ++l) {
-        for (int d = 0; d < leaf_dim_; ++d) {
-          const double lv = P::LeafValue(*tree, l, d);
-          if (!std::isfinite(lv) || std::fabs(lv) > 1e34) {
-            all_leaves_safe_ = false;
-            packed_common_valid_ = true;
-            return false;
-          }
-          leaf_dd.push_back(SplitDouble(lv));
-          uint64_t lv_bits = 0;
-          std::memcpy(&lv_bits, &lv, sizeof(lv_bits));
-          leaf_f64.push_back(lv_bits);
-        }
-      }
       leaf_total += n_leaves;
 
       if (can_use_n8_) {
@@ -1329,23 +1690,78 @@ struct MetalVectorPredictor::Impl {
       }
     }
 
+    total_leaves_ = leaf_total;
     id<MTLDevice> dev = MetalVecPredRuntime::Instance().device();
     buf_tree_offsets_ = [dev newBufferWithBytes:tree_offsets.data()
                                          length:tree_offsets.size() * sizeof(uint32_t)
                                         options:MTLResourceStorageModeShared];
-    buf_leaf_dd_ = [dev newBufferWithBytes:leaf_dd.data()
-                                    length:leaf_dd.size() * sizeof(VecFloat2)
-                                   options:MTLResourceStorageModeShared];
-    buf_leaf_f64_ = [dev newBufferWithBytes:leaf_f64.data()
-                                     length:leaf_f64.size() * sizeof(uint64_t)
-                                    options:MTLResourceStorageModeShared];
-    if (buf_tree_offsets_ == nil || buf_leaf_dd_ == nil || buf_leaf_f64_ == nil) {
-      all_leaves_safe_ = false;
+    if (buf_tree_offsets_ == nil) {
+      topology_safe_ = false;
       packed_common_valid_ = true;
       return false;
     }
     packed_common_valid_ = true;
     return true;
+  }
+
+  bool EnsureLeafDD() {
+    if (leaf_dd_checked_) {
+      return leaf_dd_safe_ && buf_leaf_dd_ != nil;
+    }
+    leaf_dd_checked_ = true;
+    leaf_dd_safe_ = false;
+    using P = TreeDevicePacker;
+    std::vector<VecFloat2> leaf_dd;
+    leaf_dd.reserve(static_cast<size_t>(total_leaves_) * static_cast<size_t>(leaf_dim_));
+    for (const Tree* tree : packed_trees_) {
+      const int n_leaves = P::NumLeaves(*tree);
+      for (int l = 0; l < n_leaves; ++l) {
+        for (int d = 0; d < leaf_dim_; ++d) {
+          const double lv = P::LeafValue(*tree, l, d);
+          if (!std::isfinite(lv) || std::fabs(lv) > 1e34) {
+            return false;
+          }
+          leaf_dd.push_back(SplitDouble(lv));
+        }
+      }
+    }
+    id<MTLDevice> dev = MetalVecPredRuntime::Instance().device();
+    buf_leaf_dd_ = [dev newBufferWithBytes:leaf_dd.data()
+                                    length:leaf_dd.size() * sizeof(VecFloat2)
+                                   options:MTLResourceStorageModeShared];
+    leaf_dd_safe_ = (buf_leaf_dd_ != nil);
+    return leaf_dd_safe_;
+  }
+
+  bool EnsureLeafF64() {
+    if (leaf_f64_checked_) {
+      return leaf_f64_safe_ && buf_leaf_f64_ != nil;
+    }
+    leaf_f64_checked_ = true;
+    leaf_f64_safe_ = false;
+    using P = TreeDevicePacker;
+    std::vector<uint64_t> leaf_f64;
+    leaf_f64.reserve(static_cast<size_t>(total_leaves_) * static_cast<size_t>(leaf_dim_));
+    for (const Tree* tree : packed_trees_) {
+      const int n_leaves = P::NumLeaves(*tree);
+      for (int l = 0; l < n_leaves; ++l) {
+        for (int d = 0; d < leaf_dim_; ++d) {
+          const double lv = P::LeafValue(*tree, l, d);
+          if (!std::isfinite(lv)) {
+            return false;
+          }
+          uint64_t lv_bits = 0;
+          std::memcpy(&lv_bits, &lv, sizeof(lv_bits));
+          leaf_f64.push_back(lv_bits);
+        }
+      }
+    }
+    id<MTLDevice> dev = MetalVecPredRuntime::Instance().device();
+    buf_leaf_f64_ = [dev newBufferWithBytes:leaf_f64.data()
+                                     length:leaf_f64.size() * sizeof(uint64_t)
+                                    options:MTLResourceStorageModeShared];
+    leaf_f64_safe_ = (buf_leaf_f64_ != nil);
+    return leaf_f64_safe_;
   }
 
   bool EnsureNodes8() {
@@ -1577,7 +1993,16 @@ struct MetalVectorPredictor::Impl {
 
   void Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                int predict_type, int start_iteration, int num_iteration,
-               bool deterministic, double* out_result) {
+               bool deterministic, double* out_result,
+               MetalPredictStats* out_stats = nullptr) {
+    auto record_fallback = [&](int64_t rows, const char* reason) {
+      if (out_stats != nullptr) {
+        out_stats->cpu_rows += rows;
+        if (out_stats->fallback_reason.empty() && reason != nullptr) {
+          out_stats->fallback_reason = reason;
+        }
+      }
+    };
     if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
       Log::Fatal("MetalVectorPredictor: data_type must be float32 or float64 (got %d)", data_type);
     }
@@ -1615,33 +2040,55 @@ struct MetalVectorPredictor::Impl {
           ConvertOnHost(gbdt_, range, out_result, nrow, num_out);
         }
       }
+      record_fallback(nrow, "zero_iterations");
       return;
     }
 
     if (!MetalVecPredRuntime::Instance().available() ||
         !view.vector_leaf || gbdt_->IsLinear() || D <= 1 ||
         ncol < view.num_feature) {
+      const char* reason = !MetalVecPredRuntime::Instance().available()
+                               ? "metal_unavailable"
+                               : (ncol < view.num_feature ? "ncol_less_than_num_feature" : "unsupported_vector_model");
+      Log::Warning("MetalVectorPredictor: falling back to CPU (%s).", reason);
       PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+      record_fallback(nrow, reason);
       return;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!EnsureForestCommon()) {
+      Log::Warning("MetalVectorPredictor: falling back to CPU (topology_pack_failed).");
       PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+      record_fallback(nrow, "topology_pack_failed");
       return;
     }
 
     const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
     const bool is_f64 = (data_type == C_API_DTYPE_FLOAT64);
     const bool use_n8 = (!is_f64 && can_use_n8_);
+    if (!is_leaf) {
+      const bool leaf_ok = deterministic ? EnsureLeafF64() : EnsureLeafDD();
+      if (!leaf_ok) {
+        const char* reason = deterministic ? "leaf_f64_pack_failed" : "leaf_dd_pack_failed";
+        Log::Warning("MetalVectorPredictor: falling back to CPU (%s).", reason);
+        PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+        record_fallback(nrow, reason);
+        return;
+      }
+    }
     if (use_n8) {
       if (!EnsureNodes8()) {
+        Log::Warning("MetalVectorPredictor: falling back to CPU (nodes8_pack_failed).");
         PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+        record_fallback(nrow, "nodes8_pack_failed");
         return;
       }
     } else {
       if (!EnsureNodes16(is_f64)) {
+        Log::Warning("MetalVectorPredictor: falling back to CPU (nodes16_pack_failed).");
         PredictOnCPU(gbdt_, data, data_type, nrow, ncol, predict_type, range, view, out_result);
+        record_fallback(nrow, "nodes16_pack_failed");
         return;
       }
     }
@@ -1735,6 +2182,17 @@ struct MetalVectorPredictor::Impl {
       const uint32_t zero_lo = static_cast<uint32_t>(zero_bits & 0xFFFFFFFFULL);
       const uint32_t zero_hi = static_cast<uint32_t>(zero_bits >> 32);
       const uint32_t d_tiles = static_cast<uint32_t>((D + 7) / 8);
+      const bool use_shared_tiles =
+          !is_leaf && d_tiles > 1u &&
+          (!deterministic || (d_tiles & (d_tiles - 1u)) == 0u || d_tiles >= 8u);
+      uint32_t group_sz = 1u;
+      if (use_shared_tiles) {
+        group_sz = 2u;
+        while (group_sz < d_tiles && group_sz < 32u) {
+          group_sz <<= 1;
+        }
+      }
+      const uint32_t super_tiles = use_shared_tiles ? ((d_tiles + group_sz - 1u) / group_sz) : 1u;
       const int32_t tail_rows = nrow - gpu_rows;
       bool tail_computed = false;
 
@@ -1785,10 +2243,20 @@ struct MetalVectorPredictor::Impl {
         params.avg_inv_lo = avg_inv_dd.y;
         params.param_hi = param_dd.x;
         params.param_lo = param_dd.y;
+        params.group_sz = group_sz;
+        params.super_tiles = super_tiles;
 
         id<MTLComputePipelineState> pso = nil;
         if (is_leaf) {
           pso = use_n8 ? rt.pso_leaf_n8() : (is_f64 ? rt.pso_leaf_n16_f64() : rt.pso_leaf_n16_f32());
+        } else if (use_shared_tiles) {
+          if (deterministic) {
+            pso = use_n8 ? rt.pso_n8_det_shared()
+                         : (is_f64 ? rt.pso_n16_f64_det_shared() : rt.pso_n16_f32_det_shared());
+          } else {
+            pso = use_n8 ? rt.pso_n8_fast_shared()
+                         : (is_f64 ? rt.pso_n16_f64_fast_shared() : rt.pso_n16_f32_fast_shared());
+          }
         } else if (deterministic) {
           pso = use_n8 ? rt.pso_n8_det() : (is_f64 ? rt.pso_n16_f64_det() : rt.pso_n16_f32_det());
         } else {
@@ -1803,6 +2271,7 @@ struct MetalVectorPredictor::Impl {
                        data_type, nr, ncol,
                        need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view,
                        out_result + static_cast<size_t>(r0) * num_out);
+          record_fallback(nr, "metal_pipeline_unavailable");
           continue;
         }
         struct ScopedComputeEncoder {
@@ -1861,7 +2330,11 @@ struct MetalVectorPredictor::Impl {
             [enc setBuffer:buf_out offset:out_offset atIndex:5];
             [enc setBytes:&params length:sizeof(params) atIndex:6];
           }
-          const uint64_t total_threads = static_cast<uint64_t>(nr) * static_cast<uint64_t>(d_tiles);
+          const uint64_t total_threads =
+              use_shared_tiles
+                  ? (static_cast<uint64_t>(nr) * static_cast<uint64_t>(super_tiles) *
+                     static_cast<uint64_t>(group_sz))
+                  : (static_cast<uint64_t>(nr) * static_cast<uint64_t>(d_tiles));
           const NSUInteger ntg = static_cast<NSUInteger>((total_threads + 255ull) / 256ull);
           [enc dispatchThreadgroups:MTLSizeMake(ntg, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
@@ -1877,6 +2350,7 @@ struct MetalVectorPredictor::Impl {
                        data_type, tail_rows, ncol, predict_type, range, view,
                        out_result + static_cast<size_t>(gpu_rows) * num_out,
                        /*allow_omp=*/false);
+          record_fallback(tail_rows, "nocopy_page_tail");
         }
 
         [cb waitUntilCompleted];
@@ -1884,6 +2358,9 @@ struct MetalVectorPredictor::Impl {
           NSError* cberr = [cb error];
           Log::Fatal("MetalVectorPredictor: GPU command buffer failed: %s",
                      cberr ? [[cberr localizedDescription] UTF8String] : "unknown error");
+        }
+        if (out_stats != nullptr) {
+          out_stats->metal_rows += nr;
         }
 
         if (nocopy_out == nil) {
@@ -1898,6 +2375,7 @@ struct MetalVectorPredictor::Impl {
                      static_cast<const uint8_t*>(data) + static_cast<size_t>(gpu_rows) * row_in_bytes,
                      data_type, tail_rows, ncol, predict_type, range, view,
                      out_result + static_cast<size_t>(gpu_rows) * num_out);
+        record_fallback(tail_rows, "nocopy_page_tail");
       }
     }
 
@@ -1911,8 +2389,13 @@ struct MetalVectorPredictor::Impl {
 
   bool packed_common_valid_ = false;
   bool can_use_n8_ = false;
-  bool all_leaves_safe_ = true;
+  bool topology_safe_ = true;
+  bool leaf_dd_checked_ = false;
+  bool leaf_dd_safe_ = false;
+  bool leaf_f64_checked_ = false;
+  bool leaf_f64_safe_ = false;
   uint32_t total_slots_ = 0;
+  int64_t total_leaves_ = 0;
   int leaf_dim_ = 0;
   int num_feature_ = 0;
   std::vector<const Tree*> packed_trees_;
@@ -1950,9 +2433,10 @@ bool MetalVectorPredictor::CanPredict(int predict_type, int num_iteration) const
 
 void MetalVectorPredictor::Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                                    int predict_type, int start_iteration, int num_iteration,
-                                   bool deterministic, double* out_result) {
+                                   bool deterministic, double* out_result,
+                                   MetalPredictStats* out_stats) {
   impl_->Predict(data, data_type, nrow, ncol, predict_type, start_iteration, num_iteration,
-                 deterministic, out_result);
+                 deterministic, out_result, out_stats);
 }
 
 }  // namespace Falcata

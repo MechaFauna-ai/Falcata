@@ -1640,6 +1640,16 @@ class Dataset {
         sub_feature_index, bit_type, min_bin, max_bin, most_freq_bin);
   }
 
+  inline bool ForEachFeatureNonDefault(
+      const int inner_feature_index,
+      uint32_t* out_most_freq_bin,
+      const std::function<bool(data_size_t, uint32_t)>& fn) const {
+    const int feature_group_index = Feature2Group(inner_feature_index);
+    const int sub_feature_index = feature2subfeature_[inner_feature_index];
+    return feature_groups_[feature_group_index]->ForEachSubFeatureNonDefault(
+        sub_feature_index, num_data_, out_most_freq_bin, fn);
+  }
+
   /*!
   * \brief Construct a finalized Dataset directly from pre-populated dense sub-byte (1-bit/2-bit)
   *        BinMappers and Bins without ever expanding values to bytes or floats on the host.

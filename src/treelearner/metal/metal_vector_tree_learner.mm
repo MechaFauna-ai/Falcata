@@ -15,6 +15,8 @@
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -34,7 +36,7 @@ namespace Falcata {
 
 namespace {
 
-constexpr const char* kMetalVecLibKey = "falcata_vector_treelearner_v2";
+constexpr const char* kMetalVecLibKey = "falcata_vector_treelearner_v4";
 constexpr uint32_t kMaxVecK = 16u;
 constexpr uint32_t kVecPartTileSize = 2048u;
 constexpr uint32_t kVecSmallPartLimit = 8192u;
@@ -2128,6 +2130,79 @@ kernel void vec_sync_terminal_indices(
     indices_a[begin + i] = indices_b[begin + i];
   }
 }
+
+// ============================================================================
+// 11. SEGMENTED FULL-TARGET LEAF REFIT REDUCTION (dd precision, deterministic)
+// ============================================================================
+struct MetalVecRefitParams {
+  uint num_leaves;
+  uint full_targets;
+  uint stride;
+  uint single_implicit;
+  uint g_base_elem;
+  uint h_base_elem;
+  uint pad0;
+  uint pad1;
+};
+
+kernel void vec_refit_full_leaves(
+    device const float* full_g [[buffer(0)]],
+    device const float* full_h [[buffer(1)]],
+    device const int* indices_a [[buffer(2)]],
+    device const uint2* leaf_ranges [[buffer(3)]],
+    device float4* out_sums [[buffer(4)]],
+    constant MetalVecRefitParams& rp [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+  const uint t = tgid.x;
+  const uint leaf = tgid.y;
+  const uint num_leaves = rp.num_leaves;
+  const uint full_targets = rp.full_targets;
+  const uint stride = rp.stride;
+  const uint single_implicit = rp.single_implicit;
+  if (t >= full_targets || leaf >= num_leaves) return;
+
+  const uint begin = leaf_ranges[leaf].x;
+  const uint cnt = leaf_ranges[leaf].y;
+  device const float* g_plane = full_g + (ulong)rp.g_base_elem + (ulong)t * (ulong)stride;
+  device const float* h_plane = full_h + (ulong)rp.h_base_elem + (ulong)t * (ulong)stride;
+
+  float2 sg = float2(0.0f, 0.0f);
+  float2 sh = float2(0.0f, 0.0f);
+  if (single_implicit != 0u) {
+    for (uint j = tid; j < cnt; j += 256u) {
+      sg = dd_add(sg, float2(g_plane[j], 0.0f));
+      sh = dd_add(sh, float2(h_plane[j], 0.0f));
+    }
+  } else {
+    device const int* idx = indices_a + begin;
+    for (uint j = tid; j < cnt; j += 256u) {
+      const uint row = (uint)idx[j];
+      sg = dd_add(sg, float2(g_plane[row], 0.0f));
+      sh = dd_add(sh, float2(h_plane[row], 0.0f));
+    }
+  }
+
+  threadgroup float2 tg_g[256];
+  threadgroup float2 tg_h[256];
+  tg_g[tid] = sg;
+  tg_h[tid] = sh;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint off = 128u; off > 0u; off >>= 1) {
+    if (tid < off) {
+      tg_g[tid] = dd_add(tg_g[tid], tg_g[tid + off]);
+      tg_h[tid] = dd_add(tg_h[tid], tg_h[tid + off]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (tid == 0u) {
+    out_sums[(ulong)leaf * (ulong)full_targets + (ulong)t] =
+        float4(tg_g[0].x, tg_g[0].y, tg_h[0].x, tg_h[0].y);
+  }
+}
 )MSL";
 
 }  // namespace
@@ -2147,6 +2222,7 @@ struct MetalVectorTreeLearner::MetalBuffers {
   id<MTLComputePipelineState> pso_part_scan = nil;
   id<MTLComputePipelineState> pso_part_scatter = nil;
   id<MTLComputePipelineState> pso_sync_indices = nil;
+  id<MTLComputePipelineState> pso_refit_full_leaves = nil;
 
   id<MTLBuffer> col_bins = nil;
   id<MTLBuffer> feat_meta = nil;
@@ -2168,6 +2244,9 @@ struct MetalVectorTreeLearner::MetalBuffers {
   id<MTLBuffer> part_bitmask = nil;
   id<MTLBuffer> split_records = nil;
   id<MTLBuffer> indirect_args = nil;
+  id<MTLBuffer> refit_g = nil;
+  id<MTLBuffer> refit_h = nil;
+  id<MTLBuffer> refit_sums = nil;
 
   data_size_t* indices_a_ptr = nullptr;
   int32_t* gh_a_ptr = nullptr;
@@ -2194,6 +2273,7 @@ struct MetalVectorTreeLearner::MetalBuffers {
     pso_part_scan = get_pso("vec_part_scan_and_commit");
     pso_part_scatter = get_pso("vec_part_scatter");
     pso_sync_indices = get_pso("vec_sync_terminal_indices");
+    pso_refit_full_leaves = get_pso("vec_refit_full_leaves");
   }
 };
 
@@ -2353,29 +2433,7 @@ void MetalVectorTreeLearner::RefitFullVectorLeavesMetal(
   const bool single_implicit = (num_leaves == 1 && root_implicit_iota_);
   const data_size_t* indices = metal_->indices_a_ptr;
 
-  std::vector<double> out_vals(total_jobs, 0.0);
-#pragma omp parallel for num_threads(num_threads) schedule(static) if (total_jobs >= 4 && num_data_ >= 256)
-  for (int64_t job = 0; job < static_cast<int64_t>(total_jobs); ++job) {
-    const int leaf = static_cast<int>(job / static_cast<int64_t>(full_targets));
-    const int t = static_cast<int>(job % static_cast<int64_t>(full_targets));
-    const data_size_t cnt = leaf_count_[static_cast<size_t>(leaf)];
-    const score_t* g_plane = full_gradients + static_cast<size_t>(t) * stride;
-    const score_t* h_plane = full_hessians + static_cast<size_t>(t) * stride;
-    double sum_g = 0.0;
-    double sum_h = 0.0;
-    if (single_implicit) {
-      for (data_size_t row = 0; row < cnt; ++row) {
-        sum_g += static_cast<double>(g_plane[row]);
-        sum_h += static_cast<double>(h_plane[row]);
-      }
-    } else {
-      const data_size_t* idx = indices + leaf_begin_[static_cast<size_t>(leaf)];
-      for (data_size_t j = 0; j < cnt; ++j) {
-        const data_size_t row = idx[j];
-        sum_g += static_cast<double>(g_plane[row]);
-        sum_h += static_cast<double>(h_plane[row]);
-      }
-    }
+  auto finalize_leaf_output = [&](data_size_t cnt, double sum_g, double sum_h) -> double {
     double out = 0.0;
     if (cnt > 0 && sum_h > 0.0) {
       double reg_g = sum_g;
@@ -2398,7 +2456,270 @@ void MetalVectorTreeLearner::RefitFullVectorLeavesMetal(
         }
       }
     }
-    out_vals[static_cast<size_t>(job)] = out;
+    return out;
+  };
+
+  auto compute_cpu_pair = [&](int leaf, int t, double* out_sg, double* out_sh) {
+    const data_size_t cnt = leaf_count_[static_cast<size_t>(leaf)];
+    const score_t* g_plane = full_gradients + static_cast<size_t>(t) * stride;
+    const score_t* h_plane = full_hessians + static_cast<size_t>(t) * stride;
+    double sum_g = 0.0;
+    double sum_h = 0.0;
+    if (single_implicit) {
+      for (data_size_t row = 0; row < cnt; ++row) {
+        sum_g += static_cast<double>(g_plane[row]);
+        sum_h += static_cast<double>(h_plane[row]);
+      }
+    } else {
+      const data_size_t* idx = indices + leaf_begin_[static_cast<size_t>(leaf)];
+      for (data_size_t j = 0; j < cnt; ++j) {
+        const data_size_t row = idx[j];
+        sum_g += static_cast<double>(g_plane[row]);
+        sum_h += static_cast<double>(h_plane[row]);
+      }
+    }
+    *out_sg = sum_g;
+    *out_sh = sum_h;
+  };
+
+  size_t total_rows = 0;
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    total_rows += static_cast<size_t>(std::max<data_size_t>(0, leaf_count_[static_cast<size_t>(leaf)]));
+  }
+
+  const bool use_metal_refit =
+      (sizeof(score_t) == sizeof(float)) &&
+      num_leaves > 0 && num_leaves <= kMaxVecDeviceLeaves &&
+      full_targets > 0 && total_rows > 0 && stride > 0 &&
+      (total_rows * static_cast<size_t>(full_targets) >= 65536ULL) &&
+      (metal_->pso_refit_full_leaves != nil) &&
+      (single_implicit || metal_->indices_a != nil);
+
+  if (use_metal_refit) {
+    bool gpu_ok = true;
+    std::vector<double> out_vals(total_jobs, 0.0);
+    struct LeafRangeU32 {
+      uint32_t begin;
+      uint32_t count;
+    };
+    std::vector<LeafRangeU32> ranges(static_cast<size_t>(num_leaves));
+    for (int leaf = 0; leaf < num_leaves; ++leaf) {
+      ranges[static_cast<size_t>(leaf)].begin = static_cast<uint32_t>(leaf_begin_[static_cast<size_t>(leaf)]);
+      ranges[static_cast<size_t>(leaf)].count = static_cast<uint32_t>(leaf_count_[static_cast<size_t>(leaf)]);
+    }
+
+    struct RefitParamsHost {
+      uint32_t num_leaves;
+      uint32_t full_targets;
+      uint32_t stride;
+      uint32_t single_implicit;
+      uint32_t g_base_elem;
+      uint32_t h_base_elem;
+      uint32_t pad0;
+      uint32_t pad1;
+    };
+
+    const size_t plane_bytes = stride * sizeof(float);
+    const size_t total_plane_bytes = static_cast<size_t>(full_targets) * plane_bytes;
+    const long raw_page = sysconf(_SC_PAGESIZE);
+    const size_t page_size = (raw_page > 0) ? static_cast<size_t>(raw_page) : 16384ULL;
+    const bool page_pow2 = (page_size >= sizeof(float)) && ((page_size & (page_size - 1ULL)) == 0ULL);
+
+    // Determine interior target range [t_first_nc, t_last_nc) whose gradient and Hessian planes lie
+    // strictly inside page-aligned slices of the caller's buffers, enabling zero-copy UMA access.
+    int t_first_nc = full_targets;
+    int t_last_nc = 0;
+    const uintptr_t g_addr = reinterpret_cast<uintptr_t>(full_gradients);
+    const uintptr_t h_addr = reinterpret_cast<uintptr_t>(full_hessians);
+    uintptr_t g_aligned_start = 0, g_aligned_end = 0;
+    uintptr_t h_aligned_start = 0, h_aligned_end = 0;
+    if (page_pow2 && total_plane_bytes >= 2ULL * page_size) {
+      g_aligned_start = (g_addr + page_size - 1ULL) & ~(page_size - 1ULL);
+      g_aligned_end = (g_addr + total_plane_bytes) & ~(page_size - 1ULL);
+      h_aligned_start = (h_addr + page_size - 1ULL) & ~(page_size - 1ULL);
+      h_aligned_end = (h_addr + total_plane_bytes) & ~(page_size - 1ULL);
+      if (g_aligned_end > g_aligned_start && h_aligned_end > h_aligned_start) {
+        int lo = 0;
+        while (lo < full_targets) {
+          const uintptr_t gp = g_addr + static_cast<size_t>(lo) * plane_bytes;
+          const uintptr_t hp = h_addr + static_cast<size_t>(lo) * plane_bytes;
+          if (gp >= g_aligned_start && hp >= h_aligned_start) break;
+          ++lo;
+        }
+        int hi = full_targets;
+        while (hi > lo) {
+          const uintptr_t gp_end = g_addr + static_cast<size_t>(hi) * plane_bytes;
+          const uintptr_t hp_end = h_addr + static_cast<size_t>(hi) * plane_bytes;
+          if (gp_end <= g_aligned_end && hp_end <= h_aligned_end) break;
+          --hi;
+        }
+        if (hi > lo) {
+          t_first_nc = lo;
+          t_last_nc = hi;
+        }
+      }
+    }
+
+    auto dispatch_refit_chunk = [&](id<MTLBuffer> g_buf, id<MTLBuffer> h_buf,
+                                    int t0, int ct, uint32_t g_base_elem, uint32_t h_base_elem) -> bool {
+      const size_t sums_bytes = static_cast<size_t>(num_leaves) * static_cast<size_t>(ct) * 4ULL * sizeof(float);
+      EnsureSharedBuffer(metal_->dev, metal_->refit_sums, sums_bytes);
+      const RefitParamsHost rp{
+          static_cast<uint32_t>(num_leaves),
+          static_cast<uint32_t>(ct),
+          static_cast<uint32_t>(stride),
+          single_implicit ? 1u : 0u,
+          g_base_elem,
+          h_base_elem,
+          0u,
+          0u};
+      id<MTLCommandBuffer> cb = [metal_->queue commandBuffer];
+      id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+      if (cb == nil || enc == nil) return false;
+      [enc setComputePipelineState:metal_->pso_refit_full_leaves];
+      [enc setBuffer:g_buf offset:0 atIndex:0];
+      [enc setBuffer:h_buf offset:0 atIndex:1];
+      [enc setBuffer:(metal_->indices_a != nil ? metal_->indices_a : metal_->refit_sums) offset:0 atIndex:2];
+      [enc setBytes:ranges.data() length:ranges.size() * sizeof(LeafRangeU32) atIndex:3];
+      [enc setBuffer:metal_->refit_sums offset:0 atIndex:4];
+      [enc setBytes:&rp length:sizeof(rp) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(ct),
+                                            static_cast<NSUInteger>(num_leaves), 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      [enc endEncoding];
+      [cb commit];
+      [cb waitUntilCompleted];
+      if ([cb status] != MTLCommandBufferStatusCompleted) return false;
+
+      const float* sums_ptr = reinterpret_cast<const float*>(metal_->refit_sums.contents);
+      for (int leaf = 0; leaf < num_leaves; ++leaf) {
+        const data_size_t cnt = leaf_count_[static_cast<size_t>(leaf)];
+        for (int dt = 0; dt < ct; ++dt) {
+          const size_t s_off = (static_cast<size_t>(leaf) * static_cast<size_t>(ct) +
+                                static_cast<size_t>(dt)) * 4ULL;
+          double sum_g = static_cast<double>(sums_ptr[s_off + 0]) + static_cast<double>(sums_ptr[s_off + 1]);
+          double sum_h = static_cast<double>(sums_ptr[s_off + 2]) + static_cast<double>(sums_ptr[s_off + 3]);
+          if (!std::isfinite(sum_g) || !std::isfinite(sum_h)) {
+            compute_cpu_pair(leaf, t0 + dt, &sum_g, &sum_h);
+          }
+          out_vals[static_cast<size_t>(leaf) * static_cast<size_t>(full_targets) +
+                   static_cast<size_t>(t0 + dt)] = finalize_leaf_output(cnt, sum_g, sum_h);
+        }
+      }
+      return true;
+    };
+
+    auto run_staged_range = [&](int t_begin, int t_end) -> bool {
+      constexpr size_t kMaxStageBytes = 32ULL << 20;
+      const int max_chunk_t = std::max(1, static_cast<int>(kMaxStageBytes / std::max<size_t>(1, plane_bytes)));
+      for (int t0 = t_begin; t0 < t_end; t0 += max_chunk_t) {
+        const int ct = std::min(max_chunk_t, t_end - t0);
+        const size_t chunk_bytes = static_cast<size_t>(ct) * plane_bytes;
+        EnsureSharedBuffer(metal_->dev, metal_->refit_g, chunk_bytes);
+        EnsureSharedBuffer(metal_->dev, metal_->refit_h, chunk_bytes);
+        std::memcpy(metal_->refit_g.contents,
+                    full_gradients + static_cast<size_t>(t0) * stride,
+                    chunk_bytes);
+        std::memcpy(metal_->refit_h.contents,
+                    full_hessians + static_cast<size_t>(t0) * stride,
+                    chunk_bytes);
+        if (!dispatch_refit_chunk(metal_->refit_g, metal_->refit_h, t0, ct, 0u, 0u)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    @autoreleasepool {
+      if (t_last_nc > t_first_nc) {
+        // Compute the 0..2 page-straddling head/tail targets directly on CPU (zero memcpy).
+        for (int t = 0; t < t_first_nc; ++t) {
+          for (int leaf = 0; leaf < num_leaves; ++leaf) {
+            double sg = 0.0, sh = 0.0;
+            compute_cpu_pair(leaf, t, &sg, &sh);
+            out_vals[static_cast<size_t>(leaf) * static_cast<size_t>(full_targets) +
+                     static_cast<size_t>(t)] = finalize_leaf_output(leaf_count_[static_cast<size_t>(leaf)], sg, sh);
+          }
+        }
+        for (int t = t_last_nc; t < full_targets; ++t) {
+          for (int leaf = 0; leaf < num_leaves; ++leaf) {
+            double sg = 0.0, sh = 0.0;
+            compute_cpu_pair(leaf, t, &sg, &sh);
+            out_vals[static_cast<size_t>(leaf) * static_cast<size_t>(full_targets) +
+                     static_cast<size_t>(t)] = finalize_leaf_output(leaf_count_[static_cast<size_t>(leaf)], sg, sh);
+          }
+        }
+
+        const size_t dev_max_buf = static_cast<size_t>([metal_->dev maxBufferLength]);
+        const size_t nc_cap = (dev_max_buf > 2ULL * page_size) ? (dev_max_buf - 2ULL * page_size) : (32ULL << 20);
+        const int max_nc_t = std::max(1, static_cast<int>(nc_cap / std::max<size_t>(1, plane_bytes)));
+        for (int t0 = t_first_nc; t0 < t_last_nc; t0 += max_nc_t) {
+          const int ct = std::min(max_nc_t, t_last_nc - t0);
+          const uintptr_t g_sub_lo = g_addr + static_cast<size_t>(t0) * plane_bytes;
+          const uintptr_t g_sub_hi = g_addr + static_cast<size_t>(t0 + ct) * plane_bytes;
+          const uintptr_t g_page_lo = g_sub_lo & ~(page_size - 1ULL);
+          const uintptr_t g_page_hi = (g_sub_hi + page_size - 1ULL) & ~(page_size - 1ULL);
+
+          const uintptr_t h_sub_lo = h_addr + static_cast<size_t>(t0) * plane_bytes;
+          const uintptr_t h_sub_hi = h_addr + static_cast<size_t>(t0 + ct) * plane_bytes;
+          const uintptr_t h_page_lo = h_sub_lo & ~(page_size - 1ULL);
+          const uintptr_t h_page_hi = (h_sub_hi + page_size - 1ULL) & ~(page_size - 1ULL);
+
+          id<MTLBuffer> g_nc = nil;
+          id<MTLBuffer> h_nc = nil;
+          if (g_page_lo >= g_aligned_start && g_page_hi <= g_aligned_end &&
+              h_page_lo >= h_aligned_start && h_page_hi <= h_aligned_end &&
+              g_page_hi > g_page_lo && h_page_hi > h_page_lo) {
+            g_nc = [metal_->dev newBufferWithBytesNoCopy:reinterpret_cast<void*>(g_page_lo)
+                                                  length:static_cast<NSUInteger>(g_page_hi - g_page_lo)
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+            h_nc = [metal_->dev newBufferWithBytesNoCopy:reinterpret_cast<void*>(h_page_lo)
+                                                  length:static_cast<NSUInteger>(h_page_hi - h_page_lo)
+                                                 options:MTLResourceStorageModeShared
+                                             deallocator:nil];
+          }
+          if (g_nc != nil && h_nc != nil) {
+            const uint32_t g_off = static_cast<uint32_t>((g_sub_lo - g_page_lo) / sizeof(float));
+            const uint32_t h_off = static_cast<uint32_t>((h_sub_lo - h_page_lo) / sizeof(float));
+            if (!dispatch_refit_chunk(g_nc, h_nc, t0, ct, g_off, h_off)) {
+              gpu_ok = false;
+              break;
+            }
+          } else {
+            if (!run_staged_range(t0, t0 + ct)) {
+              gpu_ok = false;
+              break;
+            }
+          }
+        }
+      } else {
+        gpu_ok = run_staged_range(0, full_targets);
+      }
+    }
+
+    if (gpu_ok) {
+      for (int leaf = 0; leaf < num_leaves; ++leaf) {
+        for (int t = 0; t < full_targets; ++t) {
+          tree->SetLeafOutput(leaf, t,
+                              out_vals[static_cast<size_t>(leaf) * static_cast<size_t>(full_targets) +
+                                       static_cast<size_t>(t)]);
+        }
+      }
+      return;
+    }
+    Log::Warning("MetalVectorTreeLearner: GPU full-target leaf refit failed; falling back to CPU.");
+  }
+
+  std::vector<double> out_vals(total_jobs, 0.0);
+#pragma omp parallel for num_threads(num_threads) schedule(static) if (total_jobs >= 4 && num_data_ >= 256)
+  for (int64_t job = 0; job < static_cast<int64_t>(total_jobs); ++job) {
+    const int leaf = static_cast<int>(job / static_cast<int64_t>(full_targets));
+    const int t = static_cast<int>(job % static_cast<int64_t>(full_targets));
+    double sum_g = 0.0;
+    double sum_h = 0.0;
+    compute_cpu_pair(leaf, t, &sum_g, &sum_h);
+    out_vals[static_cast<size_t>(job)] = finalize_leaf_output(leaf_count_[static_cast<size_t>(leaf)], sum_g, sum_h);
   }
 
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
@@ -2427,23 +2748,15 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
           ? std::min(kMaxVecHistBlocks, std::max<uint32_t>(1u, static_cast<uint32_t>(n_used) / 4096u))
           : 1u;
 
-  const size_t per_slot_feat_bytes = 256ULL * static_cast<size_t>(K + 1) * sizeof(int32_t);
-  const size_t est_hist_bytes =
-      static_cast<size_t>(std::max(1, max_leaves)) *
-      static_cast<size_t>(std::max<uint32_t>(1u, gpu_num_features_)) * per_slot_feat_bytes;
-  const size_t est_partial_bytes =
-      static_cast<size_t>(std::max<uint32_t>(1u, gpu_num_features_)) *
-      static_cast<size_t>(root_blocks) * per_slot_feat_bytes;
-  const bool can_use_gpu =
+  const bool can_use_gpu_static =
       !has_wide_features_ &&
       gpu_num_features_ > 0 &&
       n_used > 0 &&
       n_used <= kMaxVecI32Rows &&
       max_leaves >= 2 &&
-      max_leaves <= kMaxVecDeviceLeaves &&
-      (est_hist_bytes + est_partial_bytes) <= kMaxVecHistBytes;
+      max_leaves <= kMaxVecDeviceLeaves;
 
-  if (!can_use_gpu) {
+  if (!can_use_gpu_static) {
     if (!warned_cpu_fallback_ && n_used > 0 && gpu_num_features_ > 0) {
       warned_cpu_fallback_ = true;
       const char* reason = has_wide_features_
@@ -2452,15 +2765,12 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
                                       ? "row count > 2M"
                                       : (max_leaves > kMaxVecDeviceLeaves
                                              ? "num_leaves > 256"
-                                             : (max_leaves < 2
-                                                    ? "num_leaves < 2"
-                                                    : "histogram + partial buffer exceeds 256 MiB")));
+                                             : "num_leaves < 2"));
       Log::Warning("MetalVectorTreeLearner: falling back to CPU vector-leaf learner (%s).", reason);
     }
     last_tree_used_cpu_fallback_ = true;
     return SerialTreeLearner::TrainVectorLeaf(gradients, hessians);
   }
-  last_tree_used_cpu_fallback_ = false;
 
   if (has_next_tree_feature_sample_) {
     col_sampler_.SetByTreeSample(next_tree_feature_sample_);
@@ -2469,7 +2779,6 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     col_sampler_.ResetByTree();
   }
 
-  std::unique_ptr<Tree> tree(new Tree(max_leaves, false, false, T));
   const auto& feat_used = col_sampler_.is_feature_used_bytree();
   std::vector<uint32_t> active_gpu_feats;
   std::vector<uint32_t> num_act_indices;
@@ -2490,6 +2799,31 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     }
   }
 
+  const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats.size());
+  const size_t per_slot_feat_bytes = 256ULL * static_cast<size_t>(K + 1) * sizeof(int32_t);
+  const size_t est_hist_bytes =
+      static_cast<size_t>(std::max(1, max_leaves)) *
+      static_cast<size_t>(num_active) * per_slot_feat_bytes;
+  const size_t est_partial_bytes =
+      static_cast<size_t>(num_active) *
+      static_cast<size_t>(root_blocks) * per_slot_feat_bytes;
+  if (est_hist_bytes + est_partial_bytes > kMaxVecHistBytes) {
+    if (!warned_cpu_fallback_) {
+      warned_cpu_fallback_ = true;
+      Log::Warning("MetalVectorTreeLearner: falling back to CPU vector-leaf learner "
+                   "(histogram + partial buffer exceeds 256 MiB for %u sampled features).",
+                   num_active);
+    }
+    // Preserve already-sampled ColSampler positions so CPU fallback does not consume an extra RNG draw
+    // and maps identically through valid_feature_indices_ even under EFB bundling or feature masks.
+    SetNextTreeFeatureSample(col_sampler_.used_feature_indices());
+    last_tree_used_cpu_fallback_ = true;
+    return SerialTreeLearner::TrainVectorLeaf(gradients, hessians);
+  }
+  last_tree_used_cpu_fallback_ = false;
+
+  std::unique_ptr<Tree> tree(new Tree(max_leaves, false, false, T));
+
   const bool has_bag = (used_data_indices_ != nullptr);
   leaf_begin_.assign(static_cast<size_t>(max_leaves), 0);
   leaf_count_.assign(static_cast<size_t>(max_leaves), 0);
@@ -2501,7 +2835,6 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
                 static_cast<size_t>(n_used) * sizeof(data_size_t));
   }
 
-  const uint32_t num_active = static_cast<uint32_t>(active_gpu_feats.size());
   if (num_active == 0) {
     if (plan.needs_full_refit ||
         (config_->use_quantized_grad && config_->quant_train_renew_leaf)) {
@@ -2717,12 +3050,7 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
     }
     // Preserve already-sampled features and sketch iteration counter so CPU fallback does not
     // consume an extra RNG draw.
-    std::vector<int> sampled_inner_feats;
-    sampled_inner_feats.reserve(num_active);
-    for (uint32_t gf : active_gpu_feats) {
-      sampled_inner_feats.push_back(gpu_to_feat_[gf]);
-    }
-    SetNextTreeFeatureSample(sampled_inner_feats);
+    SetNextTreeFeatureSample(col_sampler_.used_feature_indices());
     vec_sketch_iter_ = saved_sketch_iter;
     last_tree_used_cpu_fallback_ = true;
     return SerialTreeLearner::TrainVectorLeaf(gradients, hessians);

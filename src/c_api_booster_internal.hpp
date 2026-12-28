@@ -65,6 +65,7 @@ struct CUDAPredictorDeleter {
 class GBDT;
 class MetalPredictor;
 class MetalVectorPredictor;
+struct MetalPredictStats;
 
 struct MetalPredictorDeleter {
   void operator()(MetalPredictor* ptr) const;
@@ -468,12 +469,12 @@ class Booster {
   void PredictMetal(int start_iteration, int num_iteration, int predict_type,
                     const void* data, int data_type, int32_t nrow, int32_t ncol,
                     int is_row_major, const Config& config, double* out_result,
-                    int64_t* out_len) const;
+                    int64_t* out_len, MetalPredictStats* out_stats = nullptr) const;
 
   void PredictMetalUnlocked(int start_iteration, int num_iteration, int predict_type,
                             const void* data, int data_type, int32_t nrow, int32_t ncol,
                             int is_row_major, const Config& config, double* out_result,
-                            int64_t* out_len) const;
+                            int64_t* out_len, MetalPredictStats* out_stats = nullptr) const;
 
   void PredictLeafMetal(int start_iteration, int num_iteration,
                         const void* data, int data_type, int32_t nrow, int32_t ncol,
