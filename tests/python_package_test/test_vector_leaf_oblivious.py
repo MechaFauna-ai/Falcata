@@ -269,6 +269,122 @@ def _split_level(nodes, X, grad, hess, level, params):
     return children, gain, size
 
 
+def _candidate_levels(nodes, X, grad, hess, categories, params):
+    """Every level split the search may choose, as in _splits_by_level, with the fewest rows a side must have."""
+    rows = np.concatenate([node[0] for node in nodes])
+    min_data = params["min_data_in_leaf"]
+    for feature in range(X.shape[1]):
+        column = X[rows, feature]
+        values = np.unique(column[~np.isnan(column)])
+        if feature not in categories:
+            has_nan = bool(np.isnan(X[:, feature]).any())
+            for threshold in values[: None if has_nan else -1]:
+                for default_left in (True, False) if has_nan else (True,):
+                    yield (feature, str(threshold), "<=", default_left, "NaN" if has_nan else "None"), min_data
+            continue
+        if len(values) < 2:
+            continue
+        if len(values) <= params["max_cat_to_onehot"]:
+            for value in values:
+                yield (feature, str(int(value)), "==", False, "NaN"), min_data
+            continue
+        member = column[:, None] == values
+        target_scale = np.sqrt(params.get("target_weights", np.ones(grad.shape[1])))
+        ratio = (member.T @ grad[rows] @ target_scale) / (member.T @ hess[rows] + params["cat_smooth"])
+        order = np.lexsort((values, ratio))
+        for direction in (order, order[::-1]):
+            group = 0
+            for size in range(1, min(len(values) - 1, 32) + 1):
+                group += member[:, direction[size - 1]].sum()
+                if group >= params["min_data_per_group"]:
+                    group = 0
+                    chosen = "||".join(str(int(v)) for v in values[direction[:size]])
+                    yield (feature, chosen, "==", False, "NaN"), max(min_data, params["min_data_per_group"])
+
+
+def _is_allowed(nodes, X, hess, level, min_side, params):
+    """Whether some node is split, and no side of a node that is split falls below the minimums. With true row counts."""
+    split = False
+    for rows, _, _ in nodes:
+        left = _goes_left(X[rows, level[0]], level)
+        if left.any() and not left.all():
+            split = True
+            for side in (rows[left], rows[~left]):
+                if len(side) < min_side or hess[side].sum() < params["min_sum_hessian_in_leaf"]:
+                    return False
+    return split
+
+
+def _true_count_case(seed):
+    rng = np.random.default_rng(seed)
+    n, num_targets = int(rng.integers(200, 700)), int(rng.choice([2, 3, 5, 18]))
+    X = rng.integers(0, rng.integers(3, 30), size=(n, 3)).astype(float)
+    if rng.random() < 0.4:
+        X[rng.random(n) < 0.2, 1] = np.nan
+    categories = [0] if rng.random() < 0.5 else []
+    if categories:
+        X[:, 0] = rng.permutation(np.arange(n) % int(rng.choice([3, 8])))
+    Y = np.sin(np.nan_to_num(X) @ rng.normal(size=(3, num_targets))) + 0.5 * rng.normal(size=(n, num_targets))
+    objective = str(rng.choice(["multi_regression", "multiclass", "multi_label"]))
+    weight = rng.uniform(0.2, 3, n) if objective == "multi_regression" or rng.random() < 0.5 else None
+    if weight is not None and rng.random() < 0.4:
+        weight[rng.random(n) < 0.15] = 0
+    params = _params("cpu", num_targets, objective=objective, seed=seed, learning_rate=0.3)
+    params.update(
+        min_data_in_leaf=int(rng.choice([1, 5, 20])),
+        min_sum_hessian_in_leaf=float(rng.choice([1e-3, 1e-3, 3.0])),
+        lambda_l2=float(rng.choice([0, 1.0])),
+        min_data_per_group=int(rng.choice([1, 20])),
+        max_cat_to_onehot=4,
+        cat_smooth=1.0,
+        cat_l2=2.0,
+        min_data_in_bin=1,
+    )
+    if rng.random() < 0.3:
+        params.update(path_smooth=5.0, min_data_in_leaf=max(params["min_data_in_leaf"], 2))
+    # softmax gradients sum to zero over the classes: with equal target weights the order of the categories is rounding noise
+    if num_targets <= 16 and (rng.random() < 0.3 or (categories and objective == "multiclass")):
+        params["target_weights"] = [1.0, 3.0, *rng.choice([0.2, 3.0], size=num_targets - 2)]
+    return X, _labels(objective, Y), weight, categories, params
+
+
+@DEVICES
+@pytest.mark.parametrize("seed", range(24))
+def test_no_level_has_a_better_split_by_true_row_counts(seed, device):
+    """Weights and hessians that differ between rows: the rows of a side cannot be told from its hessian sum. An empty
+    side that seems to have rows would rule out the split for the whole level."""
+    X, y, weight, categories, params = _true_count_case(seed)
+    data = lgb.Dataset(X, y, weight=weight, categorical_feature=categories, params={"min_data_in_bin": 1})
+    booster = lgb.train({**params, "device_type": device}, data, 3)
+    searched = 0
+    for i, tree in enumerate(booster.dump_model()["tree_info"]):
+        raw = booster.predict(X, raw_score=True, num_iteration=i) if i else _average_scores(y, weight, params)
+        grad, hess = _search_gradients(raw, y, weight, i, params)
+        nodes = [(np.arange(len(X)), None, 0.0)]
+        chosen_levels = _splits_by_level(tree)
+        for depth in range(params["max_depth"]):
+            if max(len(rows) for rows, _, _ in nodes) < 2 * params["min_data_in_leaf"]:
+                break
+            best, best_size, best_level = 0.0, 1e-9, None
+            for level, min_side in _candidate_levels(nodes, X, grad, hess, categories, params):
+                if _is_allowed(nodes, X, hess, level, min_side, params):
+                    _, gain, size = _split_level(nodes, X, grad, hess, level, params)
+                    if gain > best:
+                        best, best_size, best_level = gain, size, level
+            chosen = chosen_levels[depth] if depth < len(chosen_levels) else None
+            gain = 0.0
+            if chosen is not None:
+                assert _is_allowed(nodes, X, hess, chosen, params["min_data_in_leaf"], params)
+                nodes, gain, _ = _split_level(nodes, X, grad, hess, chosen, params)
+            searched += 1
+            assert gain >= best - 1e-5 * best_size, (
+                f"tree {i}, level {depth}: {chosen} {gain}, best {best_level} {best}"
+            )
+            if chosen is None:
+                break
+    assert searched >= 3
+
+
 @DEVICES
 @pytest.mark.parametrize("seed", range(12))
 def test_trees_match_a_brute_force_level_search(seed, device):
@@ -403,37 +519,37 @@ def test_other_options_train_a_useful_model(options, device):
 
 
 @DEVICES
-def test_weights_and_zero_as_missing(device):
+def test_integer_weights_equal_repeated_rows(device):
     X, Y = _data()
+    X = X.round(1)
     X[np.random.default_rng(1).random(X.shape) < 0.3] = 0
-    weight = np.random.default_rng(2).uniform(0.5, 2, len(X))
-    params = _params(device, 2, zero_as_missing=True)
-    vector = lgb.train(params, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1), weight=weight), 6)
+    weight = np.random.default_rng(2).integers(1, 5, len(X))
+    # without minimums the numbers of rows, which differ, decide nothing
+    params = _params(device, 2, zero_as_missing=True, min_data_in_leaf=0, min_sum_hessian_in_leaf=0, min_data_in_bin=1)
+    y = np.stack([Y[:, 0]] * 2, axis=1)
+    weighted = lgb.train(params, lgb.Dataset(X, y, weight=weight), 6)
     scalar_params = {**params, "objective": "regression", "tree_mode": "scalar", "num_class": 1}
-    # Oblivious vector leaves count bin rows exactly on both CPU and CUDA, matching scalar oblivious CUDA.
-    if device == "cuda" or os.environ.get("TASK", "") == "cuda":
-        scalar_params.update(device_type="cuda")
-        scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0], weight=weight), 6)
-        np.testing.assert_allclose(vector.predict(X)[:, 1], scalar.predict(X), rtol=1e-4, atol=1e-4)
-    else:
-        # Scalar CPU oblivious still estimates bin counts from Hessians, which can round a 1-row
-        # w < avg_w leaf to 0 at deeper levels; check exact parity unweighted at full depth and
-        # weighted at max_depth=2 where every leaf has ample rows.
-        v_unw = lgb.train(params, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1)), 6)
-        s_unw = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0]), 6)
-        np.testing.assert_allclose(v_unw.predict(X)[:, 1], s_unw.predict(X), rtol=1e-4, atol=1e-4)
+    repeated = lgb.train(scalar_params, lgb.Dataset(np.repeat(X, weight, axis=0), np.repeat(Y[:, 0], weight)), 6)
+    np.testing.assert_allclose(weighted.predict(X)[:, 1], repeated.predict(X), rtol=1e-4, atol=1e-4)
 
-        p2 = {**params, "max_depth": 2, "min_data_in_leaf": 1}
-        v2 = lgb.train(p2, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1), weight=weight), 6)
-        s2 = lgb.train(
-            {**p2, "objective": "regression", "tree_mode": "scalar", "num_class": 1},
-            lgb.Dataset(X, Y[:, 0], weight=weight),
-            6,
-        )
-        np.testing.assert_allclose(v2.predict(X)[:, 1], s2.predict(X), rtol=1e-4, atol=1e-4)
-        vec_pred = vector.predict(X)
-        assert np.all(np.isfinite(vec_pred))
-        np.testing.assert_allclose(vec_pred[:, 0], vec_pred[:, 1], rtol=1e-6, atol=1e-6)
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+@pytest.mark.parametrize("min_data", [1, 20])
+@pytest.mark.parametrize("seed", range(4))
+def test_weighted_equal_targets_match_the_scalar_learner_on_cuda(seed, min_data):
+    """On CUDA, scalar oblivious trees count the rows of a bin; on the CPU they estimate them from the hessians."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(2000, 4))
+    X[:, :2] = rng.integers(0, 25, (2000, 2))
+    y = np.sin(2 * X[:, 0]) + X @ rng.normal(size=4) + 0.3 * rng.normal(size=2000)
+    weight = rng.uniform(0.2, 3, 2000)
+    params = _params("cuda", 2, max_depth=5, min_data_in_leaf=min_data)
+    scalar_params = {**params, "objective": "regression", "tree_mode": "scalar", "num_class": 1}
+    scalar = lgb.train(scalar_params, lgb.Dataset(X, y, weight=weight), 5).predict(X)
+    for device in ("cpu", "cuda"):
+        data = lgb.Dataset(X, np.stack([y, y], axis=1), weight=weight)
+        vector = lgb.train({**params, "device_type": device}, data, 5).predict(X)
+        np.testing.assert_allclose(vector[:, 1], scalar, rtol=1e-4, atol=1e-4, err_msg=device)
 
 
 @pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
