@@ -307,9 +307,9 @@ __global__ void ReduceLeafStatKernel_ExactSharedMemory(
   unsigned int* nonfin_grad_buffer,
   unsigned int* nonfin_hess_buffer,
   data_size_t* leaf_count_stat_buffer) {
-  extern __shared__ unsigned char smem_raw[];
+  extern __shared__ ExactSumDigit s_exact_raw[];
   const size_t digits_total = static_cast<size_t>(num_leaves) * kRefitExactDigits;
-  ExactSumDigit* s_grad = reinterpret_cast<ExactSumDigit*>(smem_raw);
+  ExactSumDigit* s_grad = s_exact_raw;
   ExactSumDigit* s_hess = s_grad + digits_total;
   unsigned int* s_nf_grad = reinterpret_cast<unsigned int*>(s_hess + digits_total);
   unsigned int* s_nf_hess = s_nf_grad + num_leaves;
