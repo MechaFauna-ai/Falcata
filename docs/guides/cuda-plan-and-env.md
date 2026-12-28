@@ -257,6 +257,7 @@ Old plan strings containing keys removed in 1.2 or 2026-10-15 still parse withou
 | `FALCATA_NCCL_STATS` | unset *(off)* \| `1` | Prints instrumented tree-learner NCCL collective counts, payload totals, and estimated per-GPU ring wire traffic at the end of multi-GPU training (`MB`/`KB` labels denote MiB/KiB). |
 | `NCCL_P2P_DISABLE` | unset *(NCCL default: P2P enabled)* | Standard NCCL variable. Falcata leaves NCCL's default P2P/NVLink transport enabled (verified 20/20 on NVLink and cross-NUMA PCIe topologies with persistent non-blocking NCCL streams and explicit cross-stream events); export `NCCL_P2P_DISABLE=1` to force host-staged transport if debugging a broken PCIe fabric (`cuda_nccl_topology.hpp`). |
 | `OMP_NUM_THREADS` | system default | Controls OpenMP CPU thread count and feeds the CPU thread estimate used by `Booster.predict(device=None)` auto-routing. |
+| `FALCATA_METAL_*` | see [Apple Silicon & Metal Backend](apple-silicon-metal.md#environment-variables-and-diagnostics) | Metal-specific runtime controls (`FALCATA_METAL_BINARY_ARCHIVE`, `FALCATA_METAL_CACHE_DIR`, `FALCATA_METAL_PROFILE`, `FALCATA_METAL_PREDICT_PROFILE`, `FALCATA_WIDE_GPU_COL_BUDGET_MB`, `FALCATA_MIN_DENSE_BIN_BITS`). |
 | `FALCATA_WHEEL_ARCHS` | semicolon list (e.g. `80;89;90;120`) | Overrides target CUDA architectures in `tools/build-release-wheel.sh`. |
 | `CUDAARCHS` | semicolon list (e.g. `89`) | Target GPU architecture(s) when building via `build-python.sh`. |
 

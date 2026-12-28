@@ -42,15 +42,18 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Native CUDA Predictor & Auto Routing (Falcata)**:
   - `FLC_HasCUDAPredictor` — Check whether the loaded library was built with CUDA predictor support.
   - `FLC_BoosterCUDAPredictCostInputs` — Query tree/split statistics for host-side CPU vs GPU routing.
-  - `FLC_BoosterChoosePredictDevice`, `FLC_EvaluateAutoCudaCost`, `FLC_GetAutoCudaCostDefaults`, `FLC_BoosterPredictForMatAuto` — C-ABI cost-model CPU-vs-CUDA/Metal predict device router, direct cost evaluator, and unified auto-dispatched dense predictor (`device_mode`: `0=auto`, `1=cpu`, `2=cuda`, `3=metal`).
+  - `FLC_BoosterChoosePredictDevice`, `FLC_EvaluateAutoCudaCost`, `FLC_GetAutoCudaCostDefaults`, `FLC_BoosterPredictForMatAuto`, `FLC_BoosterPredictForMatAutoEx` — C-ABI cost-model CPU-vs-CUDA/Metal predict device router, direct cost evaluator, and unified auto-dispatched dense predictor (`device_mode`: `0=auto`, `1=cpu`, `2=cuda`, `3=metal`; `...Ex` also writes `out_selected_backend`, per-device executed row counts `out_cpu_rows` / `out_cuda_rows` / `out_metal_rows`, and `out_fallback_reason`).
   - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise, native `pred_early_stop`, fused embedded pools, sparse-oblique trees, composite models).
   - `FLC_BoosterPredictForCSRCUDA`, `FLC_BoosterPredictForCSCCUDA`, `FLC_BoosterPredictSparseOutputCUDA`, `FLC_BoosterPredictForArrowStreamCUDA` — Native GPU prediction for CSR/CSC sparse matrices (chunked GPU scatter + O(nnz) ultra-wide binary-search path + sparse TreeSHAP contribution compaction) and Arrow C Stream inputs (direct column-major GPU upload & null-bitmap unpacking).
   - `FLC_BoostersPredictForMatCUDA` — Batched multi-booster GPU prediction powering `falcata.predict_many`.
   - `FLC_BoosterPredictEnsembleAggCUDA`, `FLC_BoosterPredictEnsembleAggCUDAEx` — Fused GPU prediction and aggregation (with optional per-member scaling) for strided multi-member ensemble Boosters.
 - **Native Metal Predictor (Apple Silicon)**:
-  - `FLC_HasMetalPredictor` — Check whether the loaded library was built with Metal support and an Apple Silicon GPU (Apple7+) is available.
+  - `FLC_HasMetalPredictor` — Fast availability probe checking whether the loaded library was built with `USE_METAL=ON` and an Apple Silicon GPU (Apple7+) is available (zero JIT compilation).
   - `FLC_BoosterChoosePredictDeviceMetal` — Choose CPU vs Metal predictor for a host dense matrix using Falcata's native Metal cost model.
-  - `FLC_BoosterPredictForMatMetal` — Single-booster Apple Silicon Metal GPU prediction for dense float32/float64 host matrices (raw/normal/leaf; `deterministic=true` uses exact IEEE-754 double summation in tree order for CPU bit-identity).
+  - `FLC_BoosterPredictForMatMetal` — Single-booster Apple Silicon Metal GPU prediction for dense float32/float64 host matrices (raw/normal/leaf/TreeSHAP, native `pred_early_stop`, composite models, and hybrid CPU-expanded embedded pools; `deterministic=true` uses exact IEEE-754 double summation in tree order for CPU bit-identity; linear-tree models and unsupported vector-leaf modes fall back to CPU).
+  - `FLC_BoosterPredictLeafForMatMetal` — Native `int32` leaf-index Metal GPU prediction without float64 widening.
+  - `FLC_BoosterPredictForCSRMetal`, `FLC_BoosterPredictForCSCMetal`, `FLC_BoosterPredictForArrowStreamMetal` — Native Metal GPU prediction for SciPy CSR/CSC sparse matrices and Arrow C Stream columnar batches.
+  - `FLC_BoosterPredictForMTLBuffer` — Zero-copy prediction directly on caller-owned `id<MTLBuffer>` input/output buffers with element-aligned, non-overlapping byte offsets (scalar-leaf models without embedded pools).
   - `FLC_BoostersPredictForMatMetal` — Batched multi-booster Apple Silicon Metal prediction powering `falcata.predict_many(..., device="metal")`.
   - `FLC_BoosterPredictEnsembleAggMetal` — Fused Apple Silicon Metal prediction and aggregation (with optional per-member scaling) for strided multi-member ensemble Boosters.
 - **CPU Dense / Sparse / Columnar / File**:
@@ -83,13 +86,13 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Embedded Feature Pools (`ObliquePool`, `CatCTRPool` & `FeaturePool`)
 
-- **Oblique projections, RankGauss & missingness summaries**: `FLC_ObliquePoolFit`, `FLC_ObliquePoolFitSupervised`, `FLC_ObliquePoolFitFree`, `FLC_ObliquePoolFitRankGauss`, `FLC_ObliquePoolFitRankGaussFree`, `FLC_ObliqueTransform`, `FLC_ObliqueTransformRankGauss`, `FLC_ObliqueTransformCUDA`, `FLC_ObliqueTransformCUDARankGauss`, `FLC_ComputeMissingSummary`, `FLC_BoosterSetObliquePool`, `FLC_BoosterSetObliquePoolEx`, `FLC_BoosterSetObliquePoolV2`, `FLC_BoosterClearObliquePool`, `FLC_BoosterHasObliquePool`
+- **Oblique projections, RankGauss & missingness summaries**: `FLC_ObliquePoolFit`, `FLC_ObliquePoolFitSupervised`, `FLC_ObliquePoolFitFree`, `FLC_ObliquePoolFitRankGauss`, `FLC_ObliquePoolFitRankGaussFree`, `FLC_ObliqueTransform`, `FLC_ObliqueTransformRankGauss`, `FLC_ObliqueTransformCUDA`, `FLC_ObliqueTransformCUDARankGauss`, `FLC_ObliqueTransformMetal`, `FLC_ObliqueTransformMetalRankGauss`, `FLC_ObliqueShouldUseMetal`, `FLC_ComputeMissingSummary`, `FLC_BoosterSetObliquePool`, `FLC_BoosterSetObliquePoolEx`, `FLC_BoosterSetObliquePoolV2`, `FLC_BoosterClearObliquePool`, `FLC_BoosterHasObliquePool`
 - **CatBoost-style CTR pools (binary, regression, multiclass, nested & v3 RSFC)**: `FLC_CatCTRFitTransform`, `FLC_CatCTRFitTransformMulticlass`, `FLC_CatCTRFitTransformV3`, `FLC_CatCTRFitTransformEx`, `FLC_CatCTRFitNestedFold`, `FLC_CatCTRFitOrderedPerms`, `FLC_CatCTRFitOrderedPermsEx`, `FLC_CatCTRTransform`, `FLC_CatCTRPoolGetInfo`, `FLC_CatCTRPoolGetNumTargets`, `FLC_CatCTRPoolGetNumRSFCSpecs`, `FLC_CatCTRPoolFree`, `FLC_CatCTRPoolToString`, `FLC_CatCTRPoolFromString`, `FLC_BoosterSetCatCTRPool`, `FLC_BoosterHasCatCTRPool`
 - **Native Feature Engineering Pool (`FeaturePool` v2/v3/v4 & datetime parsing)**: `FLC_FeaturePoolFitTransform`, `FLC_FeaturePoolFitTransformV3`, `FLC_FeaturePoolFitTransformV4`, `FLC_FeaturePoolFitTransformEx`, `FLC_ParseDatetimeStrings`, `FLC_FeaturePoolTransform`, `FLC_FeaturePoolGetInfo`, `FLC_FeaturePoolGetInfoV3`, `FLC_FeaturePoolGetInfoV4`, `FLC_FeaturePoolFree`, `FLC_FeaturePoolToString`, `FLC_FeaturePoolFromString`, `FLC_BoosterSetFeaturePool`, `FLC_BoosterHasFeaturePool`
 
 ### Isolation Forest
 
-- **Native CPU/CUDA Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestSaveToFile`, `FLC_IsolationForestSaveToBuffer`, `FLC_IsolationForestLoadFromFile`, `FLC_IsolationForestLoadFromBuffer`, `FLC_IsolationForestGetMetadata`, `FLC_IsolationForestFree`
+- **Native CPU/CUDA/Metal Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestSaveToFile`, `FLC_IsolationForestSaveToBuffer`, `FLC_IsolationForestLoadFromFile`, `FLC_IsolationForestLoadFromBuffer`, `FLC_IsolationForestGetMetadata`, `FLC_IsolationForestFree`
 
 ### Specialized Native Models & Conformal Uncertainty
 

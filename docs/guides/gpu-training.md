@@ -1,6 +1,9 @@
 # GPU Training Engine
 
-Falcata's primary backend is its CUDA-native tree learner (`device_type="cuda"`). Rather than porting LightGBM's one-split-at-a-time CPU loop to the GPU, Falcata runs whole trees on the device with minimal host-GPU synchronization.
+Falcata's primary backend on NVIDIA GPUs is its CUDA-native tree learner (`device_type="cuda"`). Rather than porting LightGBM's one-split-at-a-time CPU loop to the GPU, Falcata runs whole trees on the device with minimal host-GPU synchronization.
+
+!!! tip "Apple Silicon macOS (`device_type='metal'`)"
+    Running on an M1–M5+ Mac? Falcata also provides a native Unified Memory Metal GPU backend with single-command-buffer device trees, quantized/full-precision histograms, concurrent multiclass/RF, vector-leaf, sparse, 1/2-bit packed, and ultra-wide $p \gg n$ training. See the [Apple Silicon (Metal) Guide](apple-silicon-metal.md).
 
 ---
 

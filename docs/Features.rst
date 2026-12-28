@@ -111,12 +111,32 @@ feature's contribution measurable by leave-one-out ablation.
 GPU Inference
 ~~~~~~~~~~~~~
 
-``Booster.predict()`` scores dense rows with Falcata's own CUDA predictor;
-device arrays stay on the device end to end, with fast pairwise summation by
-default on CUDA (within ~1e-13 rounding of CPU) and ``deterministic=True``
-tree-order summation for bit-identical CPU parity (the default when host NumPy
-arrays auto-route to GPU). See the README's `GPU inference section
-<https://github.com/MechaFauna-ai/Falcata#gpu-inference>`__.
+``Booster.predict()`` scores dense rows with Falcata's own CUDA or Apple Silicon
+Metal GPU predictor; device arrays (and ``MTLBuffer`` objects on macOS) stay on
+the device end to end, with fast pairwise/SIMD summation by default (within
+~1e-13 rounding of CPU on CUDA) and ``deterministic=True`` tree-order summation
+for bit-identical CPU parity (the default when host NumPy arrays auto-route to
+GPU). See the README's `GPU inference section
+<https://github.com/MechaFauna-ai/Falcata#gpu-inference>`__ and
+``docs/guides/apple-silicon-metal.md``.
+
+Apple Silicon Metal Backend
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On Apple Silicon Macs (M1 or newer, ``USE_METAL=ON`` by default with Apple Clang),
+``device_type=metal`` and ``device=metal`` run native Unified Memory (UMA) Metal
+training and inference with shared-memory buffers and zero offline shader
+toolchain dependencies. Supported capabilities include single-command-buffer
+complete and selective device trees, ``quant_mode`` (``none``, ``fixedpoint``,
+``stochastic``), concurrent multiclass and Random Forest trainers, oblivious and
+vector-leaf/SketchBoost trees, sparse CSR and 1-bit/2-bit packed columns,
+ultra-wide ``p >> n`` omics trees (``MetalWideTreeLearner``), batched ensembles,
+native Metal TreeSHAP, PyTorch MPS and zero-copy ``MTLBuffer`` inference, exact
+Tomek Links, and standalone Metal estimators (``FalcataRandomForestRegressor`` /
+``FalcataRandomForestClassifier``, ``RandomSurvivalForest``, ``IsolationForest``,
+``CausalForest``, EBM, ``CatSetForest``, ``many_target_importance``, and
+``partial_dependence``). Set ``FALCATA_METAL_BINARY_ARCHIVE=1`` (or
+``FALCATA_METAL_CACHE_DIR``) for persistent on-disk pipeline caching.
 
 The legacy OpenCL backend inherited from upstream LightGBM\ `[11] <#references>`__
 has been removed; ``device_type=gpu`` now warns and runs as ``device_type=cuda``.

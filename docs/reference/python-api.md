@@ -120,7 +120,7 @@ booster.predict(
     pred_interactions=False,  # pairwise TreeSHAP interaction tensor (N, F+1, F+1)
     data_has_header=False,
     validate_features=False,
-    device=None,              # None (auto) | "cuda" | "cpu"
+    device=None,              # None (auto) | "cuda" | "metal" | "cpu"
     deterministic=None,       # None | True (tree order) | False (pairwise GPU)
     **kwargs,
 )
@@ -136,7 +136,7 @@ Additional uncertainty prediction methods on `Booster`:
 | `calibrate_pgbm(data, label, *, sample_weight=None, ..., update_booster=True, ...)` | Optimize PGBM `tree_correlation` on a validation set by minimizing NLL. |
 | `predict_dist_interval(data, *, alpha=0.1, family=None, ...)` | Return `(point, lower, upper)` analytical prediction intervals for `objective="distributional"` models. |
 
-See [GPU Inference & `predict_many`](../guides/gpu-inference.md) for full details on `device`, `deterministic`, device arrays, and `Booster.cuda_predict_stats`.
+See [GPU Inference & `predict_many`](../guides/gpu-inference.md) and [Apple Silicon & Metal Backend](../guides/apple-silicon-metal.md) for full details on `device`, `deterministic`, device arrays, zero-copy `MTLBuffer` inference, and `Booster.cuda_predict_stats`.
 
 #### Serialization & Native Export Methods
 
@@ -638,7 +638,7 @@ clf = falcata.IsolationForest(
     split_axis="axis_aligned",  # "axis_aligned" | "sparse_oblique"
     oblique_num_features=None,
     contamination="auto",       # "auto" | float in (0, 0.5]
-    device_type="cuda",         # "cuda" | "cpu"
+    device_type="cuda",         # "cuda" | "metal" | "cpu" | "auto"
     gpu_device_id=0,
     seed=42,
     num_threads=0,
@@ -685,7 +685,7 @@ ebm = falcata.EBMRegressor(  # or falcata.EBMClassifier(...)
     purify=True,
     categorical_features=None,
     monotone_constraints=None,
-    device="auto",            # "auto" | "cuda" | "cpu"
+    device="auto",            # "auto" | "cuda" | "metal" | "cpu"
     gpu_device_id=0,
     random_state=42,
     n_jobs=0,
@@ -712,7 +712,7 @@ rsf = falcata.RandomSurvivalForest(
     honest=False,
     honest_fraction=0.5,
     oob_score=False,
-    device="cpu",             # "cpu" | "cuda"
+    device="cpu",             # "cpu" | "cuda" | "metal" | "auto"
     gpu_device_id=0,
     random_state=42,
     n_jobs=0,
@@ -745,7 +745,7 @@ cf = falcata.CausalForest(
     orthogonalize=True,
     nuisance_folds=5,
     nuisance_params=None,
-    device_type="auto",
+    device_type="auto",       # "auto" | "cuda" | "metal" | "cpu"
     gpu_device_id=0,
     seed=42,
     num_threads=0,
@@ -778,7 +778,7 @@ csf = falcata.CatSetForest(
     max_selected_items=0,
     item_sampling_ratio=1.0,
     min_item_frequency=0.0,
-    device="auto",
+    device="auto",            # "auto" | "cuda" | "metal" | "cpu"
     gpu_device_id=0,
     random_state=42,
     n_jobs=0,

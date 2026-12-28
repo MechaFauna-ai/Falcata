@@ -81,6 +81,21 @@ pip install falcata \
 
 Multiple architectures can be semicolon-separated (e.g., `80;89;90;120`).
 
+### Apple Silicon (macOS Metal)
+
+On macOS, Falcata requires Apple Silicon (M1 or newer; Intel Macs are not supported). With AppleClang, CMake enables the native Metal GPU backend (`USE_METAL=ON`) by default — only macOS Command Line Tools and Homebrew `cmake`/`libomp`/`ninja` are needed (no Xcode IDE or offline `xcrun metal` toolchain):
+
+```bash
+brew install cmake libomp ninja
+
+# Build and install the Python package with Metal enabled (default on Apple Silicon)
+sh build-python.sh install --metal
+# For a CPU-only macOS build instead:
+# sh build-python.sh install --nometal
+```
+
+See the [Apple Silicon (Metal) Guide](../guides/apple-silicon-metal.md) for complete usage, feature coverage, `FALCATA_METAL_*` environment variables, and benchmarks.
+
 ### CPU-Only Build
 
 Falcata defaults to `USE_CUDA=ON` in source builds. To compile a portable CPU-only build without a CUDA toolkit:
@@ -126,6 +141,7 @@ This produces the shared library (`lib_falcata.so` / `lib_falcata.dylib` / `lib_
 | Option | Default | Description |
 | --- | --- | --- |
 | `USE_CUDA` | `OFF` (CMake) / `ON` (Python `pyproject.toml`) | Enable CUDA-accelerated training and prediction. |
+| `USE_METAL` | `ON` (AppleClang on macOS `arm64`) / `OFF` (other compilers/platforms) | Enable native Apple Silicon Metal GPU training and prediction. |
 | `USE_OPENMP` | `ON` | Enable OpenMP CPU multithreading. |
 | `USE_MPI` | `OFF` | Enable MPI-based distributed training. |
 | `USE_NCCL` | `ON` (Linux) / `OFF` (Windows) | Enable multi-GPU CUDA support (`num_gpu > 1`, dynamically loads `libnccl.so.2` at runtime when `USE_CUDA=ON`). Setting `OFF` builds single-GPU only. |
