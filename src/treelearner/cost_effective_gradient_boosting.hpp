@@ -71,21 +71,32 @@ class CostEfficientGradientBoosting {
     num_features_ = 0;
     feature_used_in_data_.clear();
     is_feature_used_in_split_.clear();
+    cached_features_per_leaf_.clear();
+    leaf_has_full_cache_.clear();
     Init();
   }
 
   void Init() {
     auto train_data = tree_learner_->train_data_;
-    const size_t num_splits = static_cast<size_t>(tree_learner_->config_->num_leaves) * train_data->num_features();
+    const size_t num_leaves = static_cast<size_t>(tree_learner_->config_->num_leaves);
+    const size_t num_splits = num_leaves * train_data->num_features();
     const bool data_shape_changed =
         !init_ || num_data_ != tree_learner_->num_data_ || num_features_ != train_data->num_features();
     if (data_shape_changed) {
       splits_per_leaf_.resize(num_splits);
       is_feature_used_in_split_.assign(train_data->num_features(), false);
+      cached_features_per_leaf_.assign(num_leaves, std::vector<int>());
+      leaf_has_full_cache_.assign(num_leaves, 0);
     } else if (splits_per_leaf_.size() < num_splits) {
       // a reset_parameter that raised num_leaves calls Init() again: the per-leaf split cache must cover the new
       // leaves, which DeltaGain indexes by leaf (heap-buffer-overflow)
       splits_per_leaf_.resize(num_splits);
+      if (cached_features_per_leaf_.size() < num_leaves) {
+        cached_features_per_leaf_.resize(num_leaves);
+      }
+      if (leaf_has_full_cache_.size() < num_leaves) {
+        leaf_has_full_cache_.resize(num_leaves, 0);
+      }
     }
 
     if (!tree_learner_->config_->cegb_penalty_feature_coupled.empty() &&
@@ -120,6 +131,44 @@ class CostEfficientGradientBoosting {
         splits_per_leaf_[i].Reset();
       }
     });
+    for (auto& feats : cached_features_per_leaf_) {
+      feats.clear();
+    }
+    std::fill(leaf_has_full_cache_.begin(), leaf_has_full_cache_.end(), 0);
+  }
+
+  void ClearLeafSplits(int leaf_index) {
+    if (leaf_index < 0 || static_cast<size_t>(leaf_index) >= cached_features_per_leaf_.size()) {
+      return;
+    }
+    const size_t leaf = static_cast<size_t>(leaf_index);
+    const size_t base = leaf * static_cast<size_t>(num_features_);
+    if (leaf_has_full_cache_[leaf] != 0) {
+      for (int f = 0; f < num_features_; ++f) {
+        splits_per_leaf_[base + static_cast<size_t>(f)].Reset();
+      }
+      leaf_has_full_cache_[leaf] = 0;
+      cached_features_per_leaf_[leaf].clear();
+    } else if (!cached_features_per_leaf_[leaf].empty()) {
+      for (int f : cached_features_per_leaf_[leaf]) {
+        splits_per_leaf_[base + static_cast<size_t>(f)].Reset();
+      }
+      cached_features_per_leaf_[leaf].clear();
+    }
+  }
+
+  void PrepareLeafFeatureList(int leaf_index, const std::vector<int>& features) {
+    ClearLeafSplits(leaf_index);
+    if (leaf_index >= 0 && static_cast<size_t>(leaf_index) < cached_features_per_leaf_.size()) {
+      cached_features_per_leaf_[static_cast<size_t>(leaf_index)] = features;
+    }
+  }
+
+  void MarkLeafFullCache(int leaf_index) {
+    if (leaf_index >= 0 && static_cast<size_t>(leaf_index) < leaf_has_full_cache_.size()) {
+      leaf_has_full_cache_[static_cast<size_t>(leaf_index)] = 1;
+      cached_features_per_leaf_[static_cast<size_t>(leaf_index)].clear();
+    }
   }
 
   double DeltaGain(int feature_index, int real_fidx, int leaf_index,
@@ -188,6 +237,14 @@ class CostEfficientGradientBoosting {
         }
       }
     }
+    if (best_leaf >= 0 &&
+        static_cast<size_t>(best_leaf) < leaf_has_full_cache_.size() &&
+        leaf_has_full_cache_[static_cast<size_t>(best_leaf)] == 0) {
+      // By-node-only histogram search caches only the leaf's sampled mtry features; drop the
+      // split parent's entries in O(mtry) so the reused left-child leaf index never retains
+      // stale ancestor candidates if a coupled feature is later unlocked.
+      ClearLeafSplits(best_leaf);
+    }
     if (!config->cegb_penalty_feature_lazy.empty()) {
       // The proposed split has already partitioned the parent. Charge the
       // feature to both children, covering exactly the original parent rows.
@@ -236,6 +293,8 @@ class CostEfficientGradientBoosting {
   int num_features_;
   const SerialTreeLearner* tree_learner_;
   std::vector<SplitInfo> splits_per_leaf_;
+  std::vector<std::vector<int>> cached_features_per_leaf_;
+  std::vector<uint8_t> leaf_has_full_cache_;
   std::vector<bool> is_feature_used_in_split_;
   std::vector<uint32_t> feature_used_in_data_;
 };

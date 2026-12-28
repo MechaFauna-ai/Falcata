@@ -360,3 +360,330 @@ def test_custom_node_sampling_feature_fraction_semantics(device):
         bst_g = flc.train(p_grp, flc.Dataset(X, label=y, params=p_grp), num_boost_round=15)
         imp_g = bst_g.feature_importance(importance_type="split")
         assert int(np.sum(imp_g[:3])) >= 12
+
+
+def _count_wrong_stored_leaf_counts(booster, X):
+    leaf_idx = booster.predict(X, pred_leaf=True)
+    wrong = 0
+    for i, info in enumerate(booster.dump_model()["tree_info"]):
+        stack = [info["tree_structure"]]
+        while stack:
+            node = stack.pop()
+            if "leaf_index" in node:
+                wrong += int((leaf_idx[:, i] == node["leaf_index"]).sum() != node["leaf_count"])
+            elif "split_index" in node:
+                stack.extend([node["left_child"], node["right_child"]])
+    return wrong
+
+
+@pytest.mark.parametrize(
+    ("pen_kind", "extra"),
+    [
+        ("none", {}),
+        ("tiny", {}),
+        ("moderate", {}),
+        ("strong", {}),
+        ("asymmetric", {}),
+        ("strong_bylevel", {"feature_fraction_bylevel": 0.5}),
+        ("coupled_and_lazy", {}),
+    ],
+)
+@pytest.mark.parametrize("seed", [0, 1])
+def test_cpu_wide_bynode_histograms_with_cegb_coupled_parity(pen_kind, extra, seed):
+    """Issue #1396: CPU wide_bynode_histograms=True with cegb_penalty_feature_coupled must match default."""
+    rng = np.random.default_rng(0)
+    n, f = 600, 1500
+    X = rng.normal(size=(n, f)).astype("f4")
+    y = X[:, :8] @ np.linspace(2.0, 0.5, 8) + rng.normal(size=n)
+
+    base = {
+        "objective": "regression",
+        "num_leaves": 31,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.1,
+        "verbose": -1,
+        "num_threads": 2,
+        "device_type": "cpu",
+        "seed": seed,
+        "deterministic": True,
+        **extra,
+    }
+    if pen_kind == "tiny":
+        base["cegb_penalty_feature_coupled"] = [1e-12] * f
+    elif pen_kind == "moderate":
+        base["cegb_penalty_feature_coupled"] = [0.5] * f
+    elif pen_kind == "strong" or pen_kind == "strong_bylevel":
+        base["cegb_penalty_feature_coupled"] = [5.0] * f
+    elif pen_kind == "asymmetric":
+        base["cegb_penalty_feature_coupled"] = [0.0 if i % 3 == 0 else (0.2 if i % 3 == 1 else 3.0) for i in range(f)]
+    elif pen_kind == "coupled_and_lazy":
+        base["cegb_penalty_feature_coupled"] = [1.0] * f
+        base["cegb_penalty_feature_lazy"] = [0.01] * f
+
+    b_wide = flc.train({**base, "wide_bynode_histograms": True}, flc.Dataset(X, y), 15)
+    b_def = flc.train({**base, "wide_bynode_histograms": False}, flc.Dataset(X, y), 15)
+    p_wide = b_wide.predict(X)
+    p_def = b_def.predict(X)
+    np.testing.assert_allclose(p_wide, p_def, rtol=1e-12, atol=1e-12)
+    assert _count_wrong_stored_leaf_counts(b_wide, X) == 0
+    assert _count_wrong_stored_leaf_counts(b_def, X) == 0
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA not available")
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"quant_mode": "none", "deterministic": True},
+        {"quant_mode": "none", "cuda_plan": "auto,nonquant_deterministic:on"},
+        {"quant_mode": "none", "cuda_plan": "auto,level_bynode_masks:off,nonquant_deterministic:on"},
+        {"quant_mode": "none", "feature_fraction_bylevel": 0.5, "cuda_plan": "auto,nonquant_deterministic:on"},
+        {"quant_mode": "none", "path_smooth": 5.0, "cuda_plan": "auto,nonquant_deterministic:on"},
+        {"quant_mode": "none", "lambda_l1": 0.5, "lambda_l2": 2.0, "cuda_plan": "auto,nonquant_deterministic:on"},
+        {"quant_mode": "none", "max_delta_step": 0.5, "cuda_plan": "auto,nonquant_deterministic:on"},
+        {"quant_mode": "none", "feature_fraction": 0.6, "max_depth": 5, "cuda_plan": "auto,nonquant_deterministic:on"},
+        {
+            "quant_mode": "none",
+            "bagging_fraction": 0.7,
+            "bagging_freq": 1,
+            "num_leaves": 15,
+            "min_data_in_leaf": 10,
+            "cuda_plan": "auto,nonquant_deterministic:on",
+        },
+    ],
+)
+@pytest.mark.parametrize("seed", [0, 1])
+def test_cuda_wide_bynode_histograms_matches_standard_cuda(extra, seed):
+    """Issue #1398: CUDA wide_bynode_histograms=True must match standard CUDA training."""
+    rng = np.random.default_rng(0)
+    n, f = 600, 1500
+    X = rng.normal(size=(n, f)).astype("f4")
+    y = X[:, :8] @ np.linspace(2.0, 0.5, 8) + rng.normal(size=n)
+
+    base = {
+        "objective": "regression",
+        "num_leaves": 31,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.1,
+        "verbose": -1,
+        "num_threads": 2,
+        "device_type": "cuda",
+        "seed": seed,
+        **extra,
+    }
+    b_wide = flc.train({**base, "wide_bynode_histograms": True}, flc.Dataset(X, y), 15)
+    b_std = flc.train({**base, "wide_bynode_histograms": False}, flc.Dataset(X, y), 15)
+    p_wide = b_wide.predict(X)
+    p_std = b_std.predict(X)
+    np.testing.assert_allclose(p_wide, p_std, rtol=1e-12, atol=1e-12)
+    if base.get("bagging_fraction", 1.0) >= 1.0:
+        assert _count_wrong_stored_leaf_counts(b_wide, X) == 0
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA not available")
+def test_cuda_wide_bynode_default_plan_and_edge_cases():
+    """Verify default plan, weighted NaN counts, min_gain_to_split/feature_contri, constant leaf,
+    and ResetConfig isolation on CUDAWideTreeLearner."""
+    rng = np.random.default_rng(0)
+    n, f = 600, 1500
+    X = rng.normal(size=(n, f)).astype("f4")
+    y = X[:, :8] @ np.linspace(2.0, 0.5, 8) + rng.normal(size=n)
+
+    # 1. Default non-deterministic plan: RMSE and predictions agree closely (no 1.9 drift).
+    base_def = {
+        "objective": "regression",
+        "num_leaves": 31,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.1,
+        "verbose": -1,
+        "device_type": "cuda",
+        "seed": 0,
+    }
+    b_wide = flc.train({**base_def, "wide_bynode_histograms": True}, flc.Dataset(X, y), 15)
+    b_std = flc.train({**base_def, "wide_bynode_histograms": False}, flc.Dataset(X, y), 15)
+    rmse_w = float(np.sqrt(np.mean((b_wide.predict(X) - y) ** 2)))
+    rmse_s = float(np.sqrt(np.mean((b_std.predict(X) - y) ** 2)))
+    assert abs(rmse_w - rmse_s) < 1e-3
+    np.testing.assert_allclose(b_wide.predict(X), b_std.predict(X), rtol=1e-2, atol=1e-2)
+
+    # 2. Weighted finite-vs-NaN split: Hessian-based effective counts must reject split when NaN weight is tiny.
+    X_w = np.ones((20, 1024), dtype="f4")
+    X_w[10:, :] = np.nan
+    y_w = np.array([0.0] * 10 + [1.0] * 10, dtype="f4")
+    w_w = np.array([1.0] * 10 + [0.01] * 10, dtype="f4")
+    p_w = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "min_data_in_leaf": 5,
+        "min_data_in_bin": 1,
+        "min_sum_hessian_in_leaf": 0.0,
+        "feature_fraction_bynode": 0.4,
+        "num_leaves": 4,
+        "seed": 0,
+        "verbose": -1,
+    }
+    bw_w = flc.train({**p_w, "wide_bynode_histograms": True}, flc.Dataset(X_w, y_w, weight=w_w), 2)
+    bs_w = flc.train({**p_w, "wide_bynode_histograms": False}, flc.Dataset(X_w, y_w, weight=w_w), 2)
+    np.testing.assert_allclose(bw_w.predict(X_w), bs_w.predict(X_w), rtol=1e-12, atol=1e-12)
+    assert all(t["num_leaves"] == 1 for t in bw_w.dump_model()["tree_info"])
+
+    # 3. min_gain_to_split is checked BEFORE feature_contri weighting.
+    p_g = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "min_data_in_leaf": 5,
+        "min_data_in_bin": 1,
+        "min_gain_to_split": 6.0,
+        "feature_contri": [2.0] * 1024,
+        "feature_fraction_bynode": 0.4,
+        "num_leaves": 4,
+        "seed": 0,
+        "verbose": -1,
+    }
+    bw_g = flc.train({**p_g, "wide_bynode_histograms": True}, flc.Dataset(X_w, y_w), 2)
+    bs_g = flc.train({**p_g, "wide_bynode_histograms": False}, flc.Dataset(X_w, y_w), 2)
+    np.testing.assert_allclose(bw_g.predict(X_w), bs_g.predict(X_w), rtol=1e-12, atol=1e-12)
+    assert all(t["num_leaves"] == 1 for t in bw_g.dump_model()["tree_info"])
+
+    # 4. Constant-gradient leaf matches standard CUDA (and CPU) on kEpsilon arithmetic.
+    X_c = np.tile(np.arange(24, dtype="f4")[:, None], (1, 1024))
+    y_c = np.full(24, 0.1, dtype="f4")
+    p_c = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "boost_from_average": False,
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "feature_fraction_bynode": 0.4,
+        "num_leaves": 4,
+        "seed": 0,
+        "verbose": -1,
+    }
+    bw_c = flc.train({**p_c, "wide_bynode_histograms": True}, flc.Dataset(X_c, y_c), 1)
+    bs_c = flc.train({**p_c, "wide_bynode_histograms": False}, flc.Dataset(X_c, y_c), 1)
+    assert bw_c.dump_model()["tree_info"][0]["num_leaves"] == bs_c.dump_model()["tree_info"][0]["num_leaves"]
+    np.testing.assert_allclose(bw_c.predict(X_c), bs_c.predict(X_c), rtol=1e-12, atol=1e-12)
+
+    # 5. ResetConfig on wide booster must not inherit another booster's level_bynode_masks:off plan.
+    p_iso = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.1,
+        "wide_bynode_histograms": True,
+        "seed": 0,
+        "verbose": -1,
+    }
+    b_ref = flc.Booster(p_iso, flc.Dataset(X, y))
+    b_iso = flc.Booster(p_iso, flc.Dataset(X, y))
+    for _ in range(3):
+        b_ref.update()
+        b_iso.update()
+    # Create an unrelated booster with level_bynode_masks:off to mutate process-global FalcataPlan.
+    _other = flc.train(
+        {**p_iso, "wide_bynode_histograms": False, "cuda_plan": "auto,level_bynode_masks:off"},
+        flc.Dataset(X[:100, :20], y[:100]),
+        1,
+    )
+    b_ref.reset_parameter({"learning_rate": 0.05})
+    b_iso.reset_parameter({"learning_rate": 0.05})
+    for _ in range(3):
+        b_ref.update()
+        b_iso.update()
+    np.testing.assert_allclose(b_iso.predict(X), b_ref.predict(X), rtol=1e-12, atol=1e-12)
+
+    # 6. Custom bio sampling CPU vs CUDA parity with max_depth (unkeyed skip-pair gate).
+    p_bio = {
+        "objective": "regression",
+        "quant_mode": "none",
+        "num_leaves": 31,
+        "max_depth": 3,
+        "min_data_in_leaf": 10,
+        "feature_fraction_bynode": 0.05,
+        "split_select_weights": [2.0 if i < 16 else 1.0 for i in range(f)],
+        "always_split_variables": [0],
+        "seed": 11,
+        "verbose": -1,
+    }
+    b_cpu_bio = flc.train({**p_bio, "device_type": "cpu", "num_threads": 2}, flc.Dataset(X, y), 10)
+    b_gpu_bio = flc.train(
+        {**p_bio, "device_type": "cuda", "cuda_plan": "auto,nonquant_deterministic:on"},
+        flc.Dataset(X, y),
+        10,
+    )
+    np.testing.assert_allclose(b_gpu_bio.predict(X), b_cpu_bio.predict(X), rtol=1e-12, atol=1e-12)
+
+
+def test_cpu_wide_cegb_reset_num_leaves_and_monotone():
+    """CPU wide_bynode_histograms + coupled CEGB across reset_parameter(num_leaves) and monotone constraints."""
+    rng = np.random.default_rng(13)
+    n, f = 300, 1050
+    X = rng.normal(size=(n, f)).astype("f4")
+    y = X[:, :6] @ np.linspace(2.0, 0.5, 6) + rng.normal(size=n)
+
+    base = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "num_leaves": 7,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.1,
+        "cegb_penalty_feature_coupled": [0.5] * f,
+        "deterministic": True,
+        "num_threads": 2,
+        "seed": 3,
+        "verbose": -1,
+    }
+    b_wide = flc.Booster({**base, "wide_bynode_histograms": True}, flc.Dataset(X, y))
+    b_def = flc.Booster({**base, "wide_bynode_histograms": False}, flc.Dataset(X, y))
+    for _ in range(4):
+        b_wide.update()
+        b_def.update()
+    b_wide.reset_parameter({"num_leaves": 15})
+    b_def.reset_parameter({"num_leaves": 15})
+    for _ in range(4):
+        b_wide.update()
+        b_def.update()
+    np.testing.assert_allclose(b_wide.predict(X), b_def.predict(X), rtol=1e-12, atol=1e-12)
+
+    # Monotone intermediate + coupled CEGB
+    mc = [1 if i < 6 else 0 for i in range(f)]
+    p_mc = {**base, "num_leaves": 15, "monotone_constraints": mc, "monotone_constraints_method": "intermediate"}
+    bm_wide = flc.train({**p_mc, "wide_bynode_histograms": True}, flc.Dataset(X, y), 8)
+    bm_def = flc.train({**p_mc, "wide_bynode_histograms": False}, flc.Dataset(X, y), 8)
+    np.testing.assert_allclose(bm_wide.predict(X), bm_def.predict(X), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA not available")
+def test_cuda_wide_bynode_histograms_nan_vs_finite_split_parity():
+    """CUDA wide_bynode_histograms must evaluate finite-vs-NaN splits (threshold == max_num_bin - 1)."""
+    rng = np.random.default_rng(7)
+    n, f = 350, 1100
+    X = rng.normal(size=(n, f)).astype("f4")
+    # Make missingness on feature 0 the strongest signal so finite-vs-NaN is the winning split.
+    is_na = rng.random(n) < 0.35
+    X[is_na, 0] = np.nan
+    X[rng.random(X.shape) < 0.05] = np.nan
+    y = (3.5 * is_na.astype("f4") + 0.2 * np.nan_to_num(X[:, 1]) + 0.2 * rng.normal(size=n)).astype("f4")
+
+    base = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "feature_fraction_bynode": 0.2,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "seed": 0,
+        "verbose": -1,
+    }
+    b_wide = flc.train({**base, "wide_bynode_histograms": True}, flc.Dataset(X, y), 10)
+    b_std = flc.train({**base, "wide_bynode_histograms": False}, flc.Dataset(X, y), 10)
+    np.testing.assert_allclose(b_wide.predict(X), b_std.predict(X), rtol=1e-12, atol=1e-12)

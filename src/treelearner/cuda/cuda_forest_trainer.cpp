@@ -129,37 +129,40 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   const uint64_t oblivious_step = (config_->tree_growth == std::string("oblivious")) ? 1ULL : 0ULL;
   const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
   const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
+  const bool has_features = train_data_->num_features() > 0;
+  const auto job_grows = [has_features](const Job& job) { return job.bag_cnt > 0 && has_features; };
   uint64_t grown = 0;  // jobs so far whose bag has rows: sequential training grows no tree on an empty bag
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
     CHECK(job.slot >= 0 && job.slot < num_slots());
     CHECK(!slot_taken[job.slot]);
     slot_taken[job.slot] = true;
-    CUDASingleGPUTreeLearner* const slot = slots_[job.slot];
     CUDASingleGPUTreeLearner::TreeCounters counters;
     counters.trees = base.trees + grown;
-    grown += job.bag_cnt > 0 ? 1 : 0;
-    counters.bynode = base.bynode + static_cast<uint64_t>(k);
-    counters.discretizer = base.discretizer + k;
-    counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
-    counters.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(k);
-    counters.honest = base.honest + honest_step * static_cast<uint64_t>(k);
-    counters.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(k);
+    counters.bynode = base.bynode + grown;
+    counters.discretizer = base.discretizer + static_cast<int>(grown);
+    counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(grown);
+    counters.oblivious = base.oblivious + oblivious_step * grown;
+    counters.honest = base.honest + honest_step * grown;
+    counters.sparse_oblique = base.sparse_oblique + oblique_step * grown;
     job_counters_[k] = counters;
-    slot->SetTreeCounters(counters);
     if (sampler->need_reset_bytree()) {
       job_samplers_[k].reset(new ColSampler(*sampler));
-      // with by-level sampling the tree's sample stays with its level key: an empty bag uses up neither
-      if (job.bag_cnt > 0 || config_->feature_fraction_bylevel >= 1.0) {
+    }
+    if (job_grows(job)) {
+      CUDASingleGPUTreeLearner* const slot = slots_[job.slot];
+      slot->SetTreeCounters(counters);
+      if (sampler->need_reset_bytree()) {
         sampler->ResetByTree();
+        slot->SetNextTreeSample(sampler->used_feature_indices());
       }
-      slot->SetNextTreeSample(sampler->used_feature_indices());
+      ++grown;
     }
   }
   // device memory the slots' first trees allocate (EnsureSlots' footprint estimate)
   int first_trees = 0;
   for (const Job& job : jobs) {
-    first_trees += (job.slot > 0 && !slot_trained_[job.slot]) ? 1 : 0;
+    first_trees += (job_grows(job) && job.slot > 0 && !slot_trained_[job.slot]) ? 1 : 0;
   }
   size_t free_before = 0, total = 0;
   if (first_trees > 0) {
@@ -183,6 +186,10 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     Log::ResetCallBack(log_callback);
     try {
       const Job& job = jobs[k];
+      if (!job_grows(job)) {
+        (*trees)[k].reset(new Tree(2, false, false));
+        return;
+      }
       CUDASingleGPUTreeLearner* const slot = slots_[job.slot];
       SetCUDADevice(slot->gpu_device_id(), __FILE__, __LINE__);
       if (job.bag != nullptr) {
@@ -220,12 +227,12 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   // the booster learner continues the count where the group ended (a later sequential tree gets what it would)
   CUDASingleGPUTreeLearner::TreeCounters next;
   next.trees = base.trees + grown;
-  next.bynode = base.bynode + static_cast<uint64_t>(num_jobs);
-  next.discretizer = base.discretizer + num_jobs;
-  next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);
-  next.oblivious = base.oblivious + oblivious_step * static_cast<uint64_t>(num_jobs);
-  next.honest = base.honest + honest_step * static_cast<uint64_t>(num_jobs);
-  next.sparse_oblique = base.sparse_oblique + oblique_step * static_cast<uint64_t>(num_jobs);
+  next.bynode = base.bynode + grown;
+  next.discretizer = base.discretizer + static_cast<int>(grown);
+  next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(grown);
+  next.oblivious = base.oblivious + oblivious_step * grown;
+  next.honest = base.honest + honest_step * grown;
+  next.sparse_oblique = base.sparse_oblique + oblique_step * grown;
   main->SetTreeCounters(next);
   SetCUDADevice(main->gpu_device_id(), __FILE__, __LINE__);
   last_first_trees_ = first_trees;
@@ -242,7 +249,9 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     const size_t per_tree = free_before > free_after ? (free_before - free_after) / first_trees : size_t{0};
     slot_tree_bytes_ = std::max(slot_tree_bytes_, per_tree);
     for (const Job& job : jobs) {
-      slot_trained_[job.slot] = true;
+      if (job_grows(job)) {
+        slot_trained_[job.slot] = true;
+      }
     }
   }
   for (const std::exception_ptr& error : errors) {

@@ -644,3 +644,134 @@ TEST(ColSamplerTest, ExtremeWeightsDoNotOverflowOrUnderflowCdf) {
 
   EXPECT_EQ(0, FLC_DatasetFree(ds_handle));
 }
+
+TEST(ColSamplerTest, GetByNodeKeyedNullMaskMatchesMaskOutput) {
+  DatasetHandle ds_handle = MakeNumericDataset(80, 64, /*with_constant_cols=*/true, /*sparse_zeros=*/false, 31);
+  ASSERT_NE(nullptr, ds_handle);
+  const Dataset* ds = static_cast<const Dataset*>(ds_handle);
+  const int n_inner = ds->num_features();
+
+  for (double bytree : {1.0, 0.5}) {
+    for (double bylevel : {1.0, 0.5}) {
+      Config cfg;
+      cfg.feature_fraction = bytree;
+      cfg.feature_fraction_bylevel = bylevel;
+      cfg.feature_fraction_bynode = 0.25;
+      cfg.feature_fraction_seed = 17;
+
+      ColSampler sampler(&cfg);
+      sampler.SetTrainingData(ds);
+      for (int t = 0; t < 4; ++t) {
+        sampler.ResetByTree();
+        uint64_t key = ColSampler::MixKey(static_cast<uint64_t>(t) ^ 0x3C6EF372FE94F82BULL);
+        for (int depth = 0; depth < 3; ++depth) {
+          std::vector<int8_t> mask(static_cast<size_t>(n_inner), 0);
+          std::vector<int> list_with_mask;
+          std::vector<int> list_null_mask;
+          sampler.GetByNodeKeyed(key, mask.data(), &list_with_mask, depth);
+          sampler.GetByNodeKeyed(key, nullptr, &list_null_mask, depth);
+          EXPECT_EQ(list_with_mask, list_null_mask);
+          std::vector<int> from_mask;
+          for (int f = 0; f < n_inner; ++f) {
+            if (mask[static_cast<size_t>(f)]) {
+              from_mask.push_back(f);
+            }
+          }
+          std::vector<int> sorted_list = list_null_mask;
+          std::sort(sorted_list.begin(), sorted_list.end());
+          EXPECT_EQ(from_mask, sorted_list);
+          key = (depth % 2 == 0) ? ColSampler::LeftChildKey(key) : ColSampler::RightChildKey(key);
+        }
+      }
+    }
+  }
+
+  EXPECT_EQ(0, FLC_DatasetFree(ds_handle));
+}
+
+TEST(ColSamplerTest, WideByNodeHistogramsWithCoupledCEGBMatchesDefault) {
+  // Regression for #1396: CPU wide_bynode_histograms=true with cegb_penalty_feature_coupled
+  // must clear stale cached parent splits on reused leaf indices and match wide=false.
+  constexpr int kRows = 240;
+  constexpr int kCols = 1050;
+  std::mt19937 rng(0);
+  std::normal_distribution<double> normal(0.0, 1.0);
+  std::vector<float> X(static_cast<size_t>(kRows) * static_cast<size_t>(kCols));
+  std::vector<float> y(kRows, 0.0f);
+  for (int r = 0; r < kRows; ++r) {
+    double acc = normal(rng);
+    for (int c = 0; c < kCols; ++c) {
+      const float v = static_cast<float>(normal(rng));
+      X[static_cast<size_t>(r) * kCols + c] = v;
+      if (c < 6) {
+        acc += (2.0 - 0.25 * c) * static_cast<double>(v);
+      }
+    }
+    y[r] = static_cast<float>(acc);
+  }
+
+  auto make_pen_str = [](double scale, bool asym) {
+    std::string s;
+    s.reserve(kCols * 6);
+    for (int c = 0; c < kCols; ++c) {
+      if (c > 0) s.push_back(',');
+      if (asym && (c % 3 == 0)) {
+        s += "0";
+      } else {
+        s += std::to_string(scale);
+      }
+    }
+    return s;
+  };
+
+  auto train_preds = [&](const std::string& params) {
+    DatasetHandle ds = nullptr;
+    EXPECT_EQ(0, FLC_DatasetCreateFromMat(
+        X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1, params.c_str(), nullptr, &ds));
+    EXPECT_EQ(0, FLC_DatasetSetField(ds, "label", y.data(), kRows, C_API_DTYPE_FLOAT32));
+    BoosterHandle bst = nullptr;
+    EXPECT_EQ(0, FLC_BoosterCreate(ds, params.c_str(), &bst));
+    for (int it = 0; it < 10; ++it) {
+      int finished = 0;
+      EXPECT_EQ(0, FLC_BoosterUpdateOneIter(bst, &finished));
+      if (finished) break;
+    }
+    std::vector<double> preds(kRows, 0.0);
+    int64_t out_len = 0;
+    EXPECT_EQ(0, FLC_BoosterPredictForMat(
+        bst, X.data(), C_API_DTYPE_FLOAT32, kRows, kCols, 1,
+        C_API_PREDICT_NORMAL, 0, -1, "num_threads=2", &out_len, preds.data()));
+    EXPECT_EQ(kRows, out_len);
+    EXPECT_EQ(0, FLC_BoosterFree(bst));
+    EXPECT_EQ(0, FLC_DatasetFree(ds));
+    return preds;
+  };
+
+  struct Case {
+    const char* name;
+    double pen;
+    bool asym;
+    double bylevel;
+  };
+  const Case cases[] = {
+      {"negligible", 1e-12, false, 1.0},
+      {"moderate", 0.5, false, 1.0},
+      {"strong", 5.0, false, 1.0},
+      {"asymmetric", 1.5, true, 1.0},
+      {"with_bylevel", 5.0, false, 0.5},
+  };
+  for (const auto& tc : cases) {
+    const std::string common =
+        "objective=regression device_type=cpu num_leaves=15 min_data_in_leaf=5 "
+        "feature_fraction_bynode=0.1 deterministic=true seed=0 num_threads=2 verbose=-1 "
+        "feature_fraction_bylevel=" + std::to_string(tc.bylevel) +
+        " cegb_penalty_feature_coupled=" + make_pen_str(tc.pen, tc.asym);
+    const std::vector<double> p_wide = train_preds(common + " wide_bynode_histograms=true");
+    const std::vector<double> p_def = train_preds(common + " wide_bynode_histograms=false");
+    double max_diff = 0.0;
+    for (int r = 0; r < kRows; ++r) {
+      max_diff = std::max(max_diff, std::abs(p_wide[r] - p_def[r]));
+    }
+    EXPECT_LT(max_diff, 1e-12) << "Case " << tc.name << " diverged: max_diff=" << max_diff;
+  }
+}

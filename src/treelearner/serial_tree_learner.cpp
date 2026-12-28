@@ -1196,6 +1196,10 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
         share_state_.get(), ptr_smaller_hist);
 
     const int n_sm = static_cast<int>(smaller_node_feature_list_scratch_.size());
+    if (cegb_ != nullptr) {
+      cegb_->PrepareLeafFeatureList(smaller_leaf_splits_->leaf_index(),
+                                    smaller_node_feature_list_scratch_);
+    }
     OMP_INIT_EX();
     #pragma omp parallel for schedule(static) num_threads(num_threads) if (n_sm >= 8)
     for (int idx = 0; idx < n_sm; ++idx) {
@@ -1229,6 +1233,10 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
           share_state_.get(), ptr_larger_hist);
 
       const int n_lg = static_cast<int>(larger_node_feature_list_scratch_.size());
+      if (cegb_ != nullptr) {
+        cegb_->PrepareLeafFeatureList(larger_leaf_splits_->leaf_index(),
+                                      larger_node_feature_list_scratch_);
+      }
       #pragma omp parallel for schedule(static) num_threads(num_threads) if (n_lg >= 8)
       for (int idx = 0; idx < n_lg; ++idx) {
         OMP_LOOP_EX_BEGIN();
@@ -1354,6 +1362,12 @@ void SerialTreeLearner::FindBestSplitsFromHistograms(
   const int8_t* smaller_used_ptr = smaller_node_used_features.data();
   const int8_t* larger_used_ptr =
       has_larger_leaf ? larger_node_used_features->data() : nullptr;
+  if (cegb_ != nullptr) {
+    cegb_->MarkLeafFullCache(smaller_leaf_splits_->leaf_index());
+    if (has_larger_leaf) {
+      cegb_->MarkLeafFullCache(larger_leaf_splits_->leaf_index());
+    }
+  }
 
   OMP_INIT_EX();
 // find splits
@@ -2235,6 +2249,9 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
       col_sampler_.GetByNode(tree, leaf, &smaller_node_used_features_scratch_);
   const int8_t* node_used_ptr = node_used_features.data();
   const bool allow_relax = config_->monotone_constraints_method == std::string("advanced");
+  if (cegb_ != nullptr) {
+    cegb_->MarkLeafFullCache(leaf);
+  }
 #pragma omp parallel for schedule(static) num_threads(num_threads)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     OMP_LOOP_EX_BEGIN();
