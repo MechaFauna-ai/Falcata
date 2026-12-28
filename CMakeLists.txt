@@ -941,6 +941,7 @@ set(
       src/metric/cuda/cuda_survival_metric.cu
       src/metric/cuda/cuda_fairness_metric.cu
       src/metric/cuda/cuda_era_metric.cu
+      src/metric/cuda/cuda_pearson_metric.cu
       src/objective/cuda/cuda_binary_objective.cpp
       src/objective/cuda/cuda_era_objective.cpp
       src/objective/cuda/cuda_fairgbm_objective.cpp
@@ -1161,6 +1162,7 @@ set(
     src/c_api_ensemble_orchestrator.cpp
     src/c_api_ensemble_planner.cpp
     src/c_api_ensemble_select.cpp
+    src/c_api_ensemble_pearson.cpp
     src/c_api_compressor.cpp
     src/compressor/auto_compressor.cpp
 )

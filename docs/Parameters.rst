@@ -1885,6 +1885,8 @@ Metric Parameters
 
       -  ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
 
+      -  ``pearson``, weighted Pearson correlation between predictions and labels over all rows pooled (higher is better; aliases: ``pearsonr``, ``pearson_corr``). ``0`` for constant predictions. Only for single-output objectives, and not with ``num_machines > 1``
+
       -  ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
 
       -  ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better); with several targets (``multi_regression``, ``era_corr`` or ``era_sharpe`` with ``num_class > 1``) ``era_corr`` and ``era_sharpe`` are the mean over the targets

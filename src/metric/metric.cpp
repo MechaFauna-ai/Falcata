@@ -15,6 +15,7 @@
 #include "multi_quantile_metric.hpp"
 #include "multiclass_metric.hpp"
 #include "ordinal_cdf_metric.hpp"
+#include "pearson_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
 #include "distributional_metric.hpp"
@@ -28,6 +29,7 @@
 #include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
 #include "cuda/cuda_ordinal_cdf_metric.hpp"
+#include "cuda/cuda_pearson_metric.hpp"
 #include "cuda/cuda_rank_metric.hpp"
 #include "cuda/cuda_ranking_binary_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
@@ -122,6 +124,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDANegBinDevianceMetric(config);
     } else if (type == std::string("r2")) {
       return new CUDAR2Metric(config);
+    } else if (type == std::string("pearson")) {
+      return new CUDAPearsonMetric(config);
     } else if (type == std::string("aft_nll")) {
       return new CUDAAFTNLLMetric(config);
     } else if (type == std::string("cox_nll")) {
@@ -219,6 +223,8 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new NegBinDevianceMetric(config);
     } else if (type == std::string("r2")) {
       return new R2Metric(config);
+    } else if (type == std::string("pearson")) {
+      return new PearsonMetric(config);
     } else if (type == std::string("aft_nll")) {
       return new AFTNLLMetric(config);
     } else if (type == std::string("cox_nll")) {

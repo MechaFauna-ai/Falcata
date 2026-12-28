@@ -12304,7 +12304,7 @@ class Booster:
                     )
                 self.__name_inner_eval = [string_buffers[i].value.decode("utf-8") for i in range(self.__num_inner_eval)]
                 self.__higher_better_inner_eval = [
-                    name == "r2"
+                    name in ("r2", "pearson")
                     or name.startswith(
                         ("auc", "ndcg@", "map@", "average_precision", "c_index", "era_corr", "era_sharpe")
                     )

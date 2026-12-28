@@ -896,42 +896,10 @@ int FLC_EnsembleSelectAndMergeEx(
   std::vector<uint8_t> fam_has_link(M, 0u);
   bool any_link_family = false;
   if (!bin && num_members > 0 && member_handles != nullptr && member_family_ids != nullptr) {
-    std::vector<const Booster*> fam_rep(M, nullptr);
-    for (int m = 0; m < num_members; ++m) {
-      const int fid = member_family_ids[m];
-      if (fid < 0 || fid >= n_families) {
-        Log::Fatal("FLC_EnsembleSelectAndMerge: member_family_ids[%d]=%d out of range [0, %d)",
-                   m, fid, n_families);
-      }
-      if (fam_rep[static_cast<size_t>(fid)] == nullptr && member_handles[m] != nullptr) {
-        fam_rep[static_cast<size_t>(fid)] = reinterpret_cast<const Booster*>(member_handles[m]);
-      }
-    }
-    for (size_t j = 0; j < M; ++j) {
-      if (fam_rep[j] != nullptr && fam_rep[j]->HasNonIdentityOutputTransform()) {
-        fam_has_link[j] = 1u;
-        any_link_family = true;
-      }
-    }
+    any_link_family = Falcata::ConvertLinkFamilies("FLC_EnsembleSelectAndMerge", oof_raw, n_rows, n_families,
+                                                   member_handles, member_family_ids, num_members, &scaled_buf,
+                                                   &fam_has_link);
     if (any_link_family) {
-      scaled_buf.assign(oof_raw, oof_raw + N * M);
-      std::vector<double> col_in(N);
-      std::vector<double> col_out(N);
-      for (size_t j = 0; j < M; ++j) {
-        if (fam_has_link[j] == 0u) continue;
-        for (int64_t i = 0; i < n_rows; ++i) {
-          col_in[static_cast<size_t>(i)] = oof_raw[static_cast<size_t>(i) * M + j];
-        }
-        fam_rep[j]->ConvertOutputScores(n_rows, col_in.data(), col_out.data());
-        for (int64_t i = 0; i < n_rows; ++i) {
-          const double v = col_out[static_cast<size_t>(i)];
-          if (!std::isfinite(v)) {
-            Log::Fatal("FLC_EnsembleSelectAndMerge: converted response OOF at row %" PRId64
-                       ", family %zu is non-finite (%g)", i, j, v);
-          }
-          scaled_buf[static_cast<size_t>(i) * M + j] = v;
-        }
-      }
       X_raw = scaled_buf.data();
     }
   } else if (bin && sig_scale != 1.0 && method_kind != 16) {

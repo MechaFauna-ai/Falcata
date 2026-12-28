@@ -1817,6 +1817,8 @@ _SELECT_MERGE_METHOD_MAP = {
     "rank_mean": 16,
 }
 
+_PEARSON_METHOD_MAP = {"pearson_best": 0, "pearson_top_k": 1, "pearson_blend": 2}
+
 _SELECT_MERGE_PRED_SPACE_MAP = {
     0: "raw",
     1: "prob",
@@ -2016,13 +2018,21 @@ def select_and_merge_ensemble(
     """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation.
 
     With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``.
+
+    The regression methods ``"pearson_best"``, ``"pearson_top_k"`` and ``"pearson_blend"`` maximize the weighted Pearson
+    correlation (see :func:`falcata.select_ensemble_weights`). Their ``oof_metric`` is a correlation, so higher is
+    better, and the result also holds ``correlation``, ``heldout_correlation`` and ``model_correlations``.
     """
+    if soft_labels and method in _PEARSON_METHOD_MAP:
+        raise ValueError(f"method={method!r} is for regression and does not support soft labels")
     if soft_labels and task != "binary":
         raise ValueError(f"soft_labels=True requires task='binary', got {task!r}")
     if task not in ("binary", "regression"):
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
-    if method not in _SELECT_MERGE_METHOD_MAP:
+    if method not in _SELECT_MERGE_METHOD_MAP and method not in _PEARSON_METHOD_MAP:
         raise ValueError(f"Unknown selector method={method!r}")
+    if method in _PEARSON_METHOD_MAP and task != "regression":
+        raise ValueError(f"method={method!r} is only valid for regression")
     X_arr = np.ascontiguousarray(oof_raw, dtype=np.float64)
     y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
     if X_arr.ndim != 2 or X_arr.shape[0] != y_arr.shape[0] or X_arr.shape[1] <= 0:
@@ -2087,46 +2097,78 @@ def select_and_merge_ensemble(
             out_booster_ptr = ctypes.byref(out_booster_handle)
 
     out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_r = np.empty(X_arr.shape[1], dtype=np.float64)
     out_b = ctypes.c_double(0.0)
+    out_train, out_heldout = ctypes.c_double(float("nan")), ctypes.c_double(float("nan"))
     out_alpha = ctypes.c_double(float("nan"))
     out_loss = ctypes.c_double(0.0)
     out_space = ctypes.c_int(0)
 
     top_k_int = int(top_k)
     top_k_c = min(top_k_int, int(X_arr.shape[1])) if top_k_int > 0 else 0
-    _safe_call(
-        _LIB.FLC_EnsembleSelectAndMergeEx(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            fid_ptr,
-            ctypes.c_int64(X_arr.shape[0]),
-            ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_int(1 if task == "binary" else 0),
-            ctypes.c_double(float(sigmoid)),
-            ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
-            alpha_ptr,
-            ctypes.c_int(num_alphas),
-            ctypes.c_int(top_k_c),
-            ctypes.c_int(int(caruana_steps)),
-            ctypes.c_int(1 if fit_intercept else 0),
-            ctypes.c_int(thr_code),
-            ctypes.c_double(float(threshold_beta)),
-            handles_ptr,
-            fids_mem_ptr,
-            niters_ptr,
-            ctypes.c_int(num_members),
-            ctypes.c_int(int(num_threads)),
-            ctypes.c_int(1 if soft_labels else 0),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_b),
-            ctypes.byref(out_alpha),
-            ctypes.byref(out_loss),
-            ctypes.byref(out_space),
-            thr_ptr,
-            out_booster_ptr,
+    if method in _PEARSON_METHOD_MAP:
+        _safe_call(
+            _LIB.FLC_EnsembleSelectPearson(
+                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(X_arr.shape[0]),
+                ctypes.c_int(X_arr.shape[1]),
+                ctypes.c_int(_PEARSON_METHOD_MAP[method]),
+                ctypes.c_int(top_k_c),
+                alpha_ptr,
+                ctypes.c_int(num_alphas),
+                ctypes.c_int(1 if fit_intercept else 0),
+                handles_ptr,
+                fids_mem_ptr,
+                niters_ptr,
+                ctypes.c_int(num_members),
+                ctypes.c_int(int(num_threads)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+                ctypes.byref(out_alpha) if method == "pearson_blend" else None,
+                ctypes.byref(out_train),
+                ctypes.byref(out_heldout),
+                out_r.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_booster_ptr,
+            )
         )
-    )
+        out_loss = out_train if fid_ptr is None else out_heldout
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleSelectAndMergeEx(
+                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(X_arr.shape[0]),
+                ctypes.c_int(X_arr.shape[1]),
+                ctypes.c_int(1 if task == "binary" else 0),
+                ctypes.c_double(float(sigmoid)),
+                ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
+                alpha_ptr,
+                ctypes.c_int(num_alphas),
+                ctypes.c_int(top_k_c),
+                ctypes.c_int(int(caruana_steps)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(thr_code),
+                ctypes.c_double(float(threshold_beta)),
+                handles_ptr,
+                fids_mem_ptr,
+                niters_ptr,
+                ctypes.c_int(num_members),
+                ctypes.c_int(int(num_threads)),
+                ctypes.c_int(1 if soft_labels else 0),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_loss),
+                ctypes.byref(out_space),
+                thr_ptr,
+                out_booster_ptr,
+            )
+        )
 
     merged_bst: Optional[Booster] = None
     if out_booster_handle.value:
@@ -2147,7 +2189,7 @@ def select_and_merge_ensemble(
         }
 
     alpha_val: Optional[float] = None if np.isnan(out_alpha.value) else float(out_alpha.value)
-    return {
+    result = {
         "weights": out_w,
         "intercept": float(out_b.value),
         "alpha": alpha_val,
@@ -2156,6 +2198,9 @@ def select_and_merge_ensemble(
         "threshold_stats": thr_dict,
         "merged_booster": merged_bst,
     }
+    if method in _PEARSON_METHOD_MAP:
+        result.update(correlation=out_train.value, heldout_correlation=out_heldout.value, model_correlations=out_r)
+    return result
 
 
 @dataclass

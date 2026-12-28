@@ -287,6 +287,8 @@
     <ClInclude Include="..\src\metric\binary_metric.hpp" />
     <ClInclude Include="..\src\metric\map_metric.hpp" />
     <ClInclude Include="..\src\metric\rank_metric.hpp" />
+    <ClInclude Include="..\src\metric\pearson_metric.hpp" />
+    <ClInclude Include="..\src\boosting\ensemble_pearson_selector.hpp" />
     <ClInclude Include="..\src\metric\regression_metric.hpp" />
     <ClInclude Include="..\src\c_api_booster_internal.hpp" />
     <ClInclude Include="..\src\c_api_csc_row_iterator.hpp" />
@@ -356,6 +358,7 @@
     <ClCompile Include="..\src\c_api_catset.cpp" />
     <ClCompile Include="..\src\c_api_fpga.cpp" />
     <ClCompile Include="..\src\c_api_ensemble_planner.cpp" />
+    <ClCompile Include="..\src\c_api_ensemble_pearson.cpp" />
     <ClCompile Include="..\src\fpga\fpga_export.cpp" />
     <ClCompile Include="..\src\fpga\fpga_ir.cpp" />
     <ClCompile Include="..\src\io\bin.cpp" />

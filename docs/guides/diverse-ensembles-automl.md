@@ -386,6 +386,8 @@ You can also switch selectors after `fit()` without retraining by calling `ens.s
 | `"roc_auc_optimal"` | Binary | Raw margin | Yes | Nested-CV, fold-bagged blend of `nn_logistic` with raw and Platt-aligned `caruana_auc` maximizing nested-CV ROC-AUC directly (no LogLoss veto), with final Platt probability calibration folded into one flat native `Booster`. |
 | `"best"` | Binary, Regression | Raw margin | Yes | Keeps only the single best family by OOF loss. |
 | `"top_k"` | Binary, Regression | Raw margin | Yes | Uniform margin average of the top `top_k` families. |
+| `"pearson_best"`, `"pearson_top_k"` | Regression | Raw | Yes | The best family, or equal weights for the `top_k` best, by weighted Pearson correlation over all rows. |
+| `"pearson_blend"` | Regression | Raw | Yes | Non-negative blend with the highest weighted Pearson correlation. `alphas` holds optional shrinkage values towards equal weights, chosen by held-out correlation. |
 | `"mean"` | Binary, Regression | Raw margin | Yes | Uniform margin average of all families. |
 | `"prob_mean"` | Binary | Probability | No | Uniform average in probability space. |
 | `"rank_mean"` | Binary | Batch rank | No | Tie-aware batch-normalized rank average (ranking diagnostic only; not calibrated for single-row inference). |
@@ -414,6 +416,26 @@ model = flc.merge_boosters(boosters, weights=blend.weights, intercept=blend.inte
 - An empty group, or a candidate that is missing, listed twice or unknown, is an error. Leave a candidate out with `exclude=[...]`. `group_weights` and `member_weights` replace the equal masses.
 - For a single train/validation split, such as a time split, give the validation rows a `sample_weight` of 0: they do not affect the moments.
 - The C function is `FLC_EnsembleFitGroupBalancedBlend`. Like the other selectors, it fits on the CPU from a matrix in host memory. The merged `Booster` predicts on the CPU or CUDA.
+
+### Selecting by Pearson Correlation
+
+Use the `"pearson_*"` methods when the goal is correlation with the target and not squared error. They compare and average families as standardized columns, so a family on a different scale is neither preferred nor penalized. The result is then put on the target's scale by least squares and stored as ordinary weights and an intercept: the merged `Booster` standardizes nothing at prediction time, and one row gets the same prediction alone as in a batch. Families with a link function (such as `poisson`, or `reg_sqrt`) are compared by their converted predictions and blended on the target's scale, which keeps them as separate boosters.
+
+```python
+res = flc.select_ensemble_weights(
+    oof, y, task="regression", method="pearson_blend",
+    sample_weight=w, fold_ids=folds,
+    alphas=[0.0, 0.25, 0.5, 1.0],   # shrinkage towards equal weights; 0 is the plain blend
+)
+res.alpha        # the shrinkage with the highest held-out correlation
+res.oof_metric   # that correlation; higher is better
+```
+
+- With `fold_ids`, selection, scaling and calibration are repeated without each fold, and `oof_metric` is the correlation of the pooled held-out predictions. Without them it is the correlation on the rows used for the fit, which is optimistic.
+- The rows are read twice, for the covariance matrix of the families in each fold. Shrinkage and cross-validation then work on those matrices.
+- A constant family gets weight 0. A constant target is an error. If no family correlates positively with the target, the blend is the best single family, with a warning.
+- An L2 residual stacker, if enabled, is still accepted by squared error.
+- Selection runs on the CPU for every `device_type`, like the other selectors ([#1277](https://github.com/MechaFauna-ai/Falcata/issues/1277) tracks the CUDA version).
 
 ### Binary Decision Threshold Optimization
 

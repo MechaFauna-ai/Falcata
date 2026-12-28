@@ -377,9 +377,9 @@ def _check_soft_label_params(params: Dict[str, Any], where: str) -> None:
 
 def _check_soft_label_selector(method: str) -> None:
     if method not in _SOFT_LABEL_SELECTORS:
+        reason = "is for regression" if method.startswith("pearson_") else "ranks hard 0/1 classes"
         raise ValueError(
-            f"selector {method!r} ranks hard 0/1 classes and does not support soft labels; "
-            f"use one of {list(_SOFT_LABEL_SELECTORS)}."
+            f"selector {method!r} {reason} and does not support soft labels; use one of {list(_SOFT_LABEL_SELECTORS)}."
         )
 
 
@@ -1955,7 +1955,8 @@ def select_ensemble_weights(
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
-    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMerge``. For regression
+    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMerge`` (``FLC_EnsembleSelectPearson`` for
+    ``"pearson_*"``). For regression
     selectors other than ``"mean"``, candidate columns whose positive-weight OOF predictions
     extrapolate beyond ``[y_min - 1.5 * span, y_max + 1.5 * span]`` are excluded whenever at least
     one well-behaved candidate remains (matching :meth:`DiverseEnsemble.select`).
@@ -1976,6 +1977,12 @@ def select_ensemble_weights(
     - ``"nn_logistic_simplex"``: native C++ simplex-constrained Non-Negative L2 Logistic (binary)
     - ``"caruana_pr_auc_calibrated"``, ``"caruana_auc_calibrated"``, ``"pr_auc_blend"``,
       ``"auc_blend"``, ``"roc_auc_optimal"``: binary ranking + Platt calibration selectors
+    - ``"pearson_best"``, ``"pearson_top_k"``, ``"pearson_blend"`` (regression only): the best candidate, equal weights
+      for the ``top_k`` best, or the nonnegative blend with the highest weighted Pearson correlation over all rows.
+      Candidates are compared and averaged as standardized columns, so their scales do not matter, and the range check
+      above does not apply. For ``"pearson_blend"``, ``alphas`` holds values in ``[0, 1]`` that shrink the standardized
+      weights towards equal weights (default: no shrinkage); several values need ``fold_ids``. ``alpha`` is the value
+      used. ``oof_metric`` is a correlation, so higher is better: held out by fold if ``fold_ids`` are given
 
     With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``, the loss
     is the cross-entropy against them, and the ranking and AUC selectors are refused.
@@ -6827,7 +6834,10 @@ class DiverseEnsemble:
             raise FalcataError("DiverseEnsemble must be fitted before calling select().")
         if self._soft_labels:
             _check_soft_label_selector(method)
+        if method.startswith("pearson_") and self.task != "regression":
+            raise ValueError(f"method={method!r} is only valid for regression")
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
+        fitted_state = dict(self.__dict__)
 
         self.compressed_model_ = None
         self._compression_spec = None
@@ -7030,31 +7040,38 @@ class DiverseEnsemble:
                 if fold_bsts:
                     flat_bsts.append(fold_bsts[0])
                     flat_fids.append(fam_idx)
-        native = select_and_merge_ensemble(
-            self.oof_raw_,
-            self.y_train_,
-            task=self.task,
-            method=method,
-            sigmoid=sig_scale,
-            fold_ids=self.fold_ids_,
-            alphas=alphas,
-            top_k=top_k,
-            caruana_steps=caruana_steps,
-            fit_intercept=True,
-            threshold_metric=(
-                self.threshold_metric
-                if (
-                    self.task == "binary" and not self._soft_labels and self.y_train_.size > 0 and method != "rank_mean"
-                )
-                else None
-            ),
-            threshold_beta=self.threshold_beta,
-            member_boosters=flat_bsts,
-            member_family_ids=flat_fids,
-            use_best_iteration=True,
-            merge=merge_in_native,
-            soft_labels=self._soft_labels,
-        )
+        try:
+            native = select_and_merge_ensemble(
+                self.oof_raw_,
+                self.y_train_,
+                task=self.task,
+                method=method,
+                sigmoid=sig_scale,
+                fold_ids=self.fold_ids_,
+                alphas=alphas,
+                top_k=top_k,
+                caruana_steps=caruana_steps,
+                fit_intercept=True,
+                threshold_metric=(
+                    self.threshold_metric
+                    if (
+                        self.task == "binary"
+                        and not self._soft_labels
+                        and self.y_train_.size > 0
+                        and method != "rank_mean"
+                    )
+                    else None
+                ),
+                threshold_beta=self.threshold_beta,
+                member_boosters=flat_bsts,
+                member_family_ids=flat_fids,
+                use_best_iteration=True,
+                merge=merge_in_native,
+                soft_labels=self._soft_labels,
+            )
+        except Exception:
+            self.__dict__ = fitted_state  # keep predicting with the previous selection
+            raise
         dt_all = float(time.perf_counter() - t0)
         res = SelectionResult(
             method=method,

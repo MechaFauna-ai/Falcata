@@ -2751,6 +2751,79 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectAndMergeEx(
     BoosterHandle* out_merged_booster);
 
 /*!
+ * \brief Regression ensemble weights chosen by the weighted Pearson correlation over all rows pooled.
+ *
+ * Unlike the squared-error selectors of ``FLC_EnsembleSelectAndMerge``, this does not depend on the units of the
+ * candidates: they are compared and averaged as standardized columns. The result is flattened to one weight per raw
+ * column and an intercept. A least-squares fit puts it on the label's scale, which leaves the correlation unchanged, so
+ * ``oof * weights + intercept`` predicts the label and can be returned as one merged Booster. All weights are
+ * nonnegative.
+ *
+ * Two passes over the rows build the covariance matrix of the candidates and the label in every fold; selection and
+ * cross-validation work on those matrices. With ``fold_ids``, the whole procedure (choice of candidates, scaling,
+ * weights, calibration) is also repeated on the training side of each fold, and the correlation of the pooled held-out
+ * predictions is reported and picks the shrinkage.
+ *
+ * Rows with weight zero are ignored, but must be finite. A constant candidate gets weight zero. The call fails if the
+ * label is constant, every candidate is constant, or all weights are zero. If no candidate correlates positively with
+ * the label, the blend is the best single candidate, and a warning is logged.
+ *
+ * \param oof             Row-major ``(n_rows, n_models)`` matrix of finite out-of-fold predictions. For a random forest
+ *                        that is to be merged, the average over its trees and not the raw sum
+ * \param y               Label ``[n_rows]``
+ * \param sample_weight   Finite nonnegative row weights ``[n_rows]``, or NULL for 1
+ * \param fold_ids        Fold of each row ``[n_rows]``, or NULL
+ * \param n_rows          Number of rows
+ * \param n_models        Number of candidates
+ * \param method_kind     0 = best single candidate, 1 = equal weights (as standardized columns) for the ``top_k`` best,
+ *                        2 = nonnegative blend with the highest correlation
+ * \param top_k           Number of candidates for ``method_kind == 1``
+ * \param shrinkages      For ``method_kind == 2``: values in [0, 1] that move the standardized weights from the best
+ *                        blend (0) towards equal weights (1). Several values need ``fold_ids``. NULL for 0
+ * \param num_shrinkages  Length of ``shrinkages``; must be 0 for the other methods
+ * \param fit_intercept   Zero to leave the intercept at 0
+ * \param member_handles        Optional Boosters to merge, for example one per candidate and fold ``[num_members]``.
+ *                              If a candidate's objective has a link function (or ``reg_sqrt``), its column of ``oof``
+ *                              holds raw scores and is converted first; its weight applies to the converted scores
+ * \param member_family_ids     Candidate each member belongs to ``[num_members]``; its weight is split evenly
+ * \param member_num_iterations Optional iterations to use per member (<= 0 for all) ``[num_members]``
+ * \param num_members           Number of members, 0 for no merge
+ * \param num_threads     CPU threads (<= 0 for the default). The result does not depend on it
+ * \param[out] out_weights             Weight of each raw column ``[n_models]``
+ * \param[out] out_intercept           Optional intercept
+ * \param[out] out_shrinkage           Optional shrinkage used
+ * \param[out] out_correlation         Optional correlation of the combination on the rows it was fitted on
+ * \param[out] out_heldout_correlation Optional held-out correlation; NaN with fewer than two folds
+ * \param[out] out_model_correlations  Optional correlation of each candidate ``[n_models]``; NaN if constant
+ * \param[out] out_merged_booster      Optional merged Booster. NULL if there are no members, or if a selected candidate
+ *                                    has a link function, because one Booster cannot represent that combination
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectPearson(const double* oof,
+                                               const double* y,
+                                               const double* sample_weight,
+                                               const uint8_t* fold_ids,
+                                               int64_t n_rows,
+                                               int n_models,
+                                               int method_kind,
+                                               int top_k,
+                                               const double* shrinkages,
+                                               int num_shrinkages,
+                                               int fit_intercept,
+                                               const BoosterHandle* member_handles,
+                                               const int* member_family_ids,
+                                               const int* member_num_iterations,
+                                               int num_members,
+                                               int num_threads,
+                                               double* out_weights,
+                                               double* out_intercept,
+                                               double* out_shrinkage,
+                                               double* out_correlation,
+                                               double* out_heldout_correlation,
+                                               double* out_model_correlations,
+                                               BoosterHandle* out_merged_booster);
+
+/*!
  * \brief Refit the tree model using the new data (online learning).
  * \param handle Handle of booster
  * \param leaf_preds Pointer to predicted leaf indices
