@@ -1370,8 +1370,17 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
     staged_dispersion_ = dispersion_;
   }
 
+  bool HasStatefulIterHistory() const override { return true; }
+
   void TransferStateFrom(const ObjectiveFunction* prev) const override {
     if (prev == nullptr) {
+      return;
+    }
+    if (const auto* prev_nb = dynamic_cast<const RegressionNegBinLoss*>(prev)) {
+      dispersion_ = prev_nb->dispersion_;
+      staged_dispersion_ = prev_nb->staged_dispersion_;
+      dispersion_history_ = prev_nb->dispersion_history_;
+      iter_count_ = prev_nb->iter_count_;
       return;
     }
     const double prev_r = prev->GetNegBinDispersion();

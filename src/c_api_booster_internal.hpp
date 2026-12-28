@@ -238,6 +238,10 @@ class Booster {
 
   void RollbackOneIter();
 
+  void RollbackToIteration(int target_iteration);
+
+  bool NeedsPrefixRollback(int target_iteration) const;
+
   void SetSingleRowPredictorInner(int start_iteration, int num_iteration, int predict_type, const Config& config);
 
   std::unique_ptr<SingleRowPredictor> InitSingleRowPredictor(int predict_type, int start_iteration, int num_iteration,

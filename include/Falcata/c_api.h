@@ -3093,6 +3093,34 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateOneIterCustom(BoosterHandle handle,
 FALCATA_C_EXPORT int FLC_BoosterRollbackOneIter(BoosterHandle handle);
 
 /*!
+ * \brief Rollback a booster to a specific total iteration count in one step, restoring exact
+ *        historical tree scales (``model_shrink_rate``, ``nesterov``) and rebuilding cached
+ *        training and validation scores once.
+ * \param handle Handle of booster
+ * \param target_iteration Total iteration count to keep (must be >= 0 and >= ``num_init_iteration``;
+ *                         values >= current iteration are a no-op)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterRollbackToIteration(BoosterHandle handle,
+                                                    int target_iteration);
+
+/*!
+ * \brief Query whether keeping iterations past ``target_iteration`` would alter predictions or
+ *        stateful objective history at ``target_iteration`` (for example under ``model_shrink_rate``,
+ *        ``nesterov``, ``dart`` tree normalization, or stateful objectives such as ``fairgbm`` and
+ *        ``negbin``). Returns 0 in ``out_needed`` for targets that are negative, before
+ *        ``num_init_iteration``, or at/above the current iteration.
+ * \param handle Handle of booster
+ * \param target_iteration Target total iteration count
+ * \param[out] out_needed Non-zero if ``FLC_BoosterRollbackToIteration`` is required to reproduce
+ *                        the exact checkpoint at ``target_iteration``, 0 otherwise
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterNeedsPrefixRollback(BoosterHandle handle,
+                                                    int target_iteration,
+                                                    int* out_needed);
+
+/*!
  * \brief Get index of the current boosting iteration.
  * \param handle Handle of booster
  * \param[out] out_iteration Index of the current boosting iteration

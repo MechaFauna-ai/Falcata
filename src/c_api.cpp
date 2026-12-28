@@ -1416,6 +1416,18 @@ void Booster::RollbackOneIter() {
   ordinal_old_means_num_models_ = std::min(ordinal_old_means_num_models_, boosting_->NumberOfTotalModel());
 }
 
+void Booster::RollbackToIteration(int target_iteration) {
+  UNIQUE_LOCK(mutex_)
+  InvalidateDevicePredictor();
+  boosting_->RollbackToIteration(target_iteration);
+  ordinal_old_means_num_models_ = std::min(ordinal_old_means_num_models_, boosting_->NumberOfTotalModel());
+}
+
+bool Booster::NeedsPrefixRollback(int target_iteration) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->NeedsPrefixRollback(target_iteration);
+}
+
 void Booster::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) const {
   if (data_idx == 0) {
     RequireTrainData("get the training scores");
@@ -2213,6 +2225,23 @@ int FLC_BoosterRollbackOneIter(BoosterHandle handle) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->RollbackOneIter();
+  API_END();
+}
+
+int FLC_BoosterRollbackToIteration(BoosterHandle handle, int target_iteration) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->RollbackToIteration(target_iteration);
+  API_END();
+}
+
+int FLC_BoosterNeedsPrefixRollback(BoosterHandle handle, int target_iteration, int* out_needed) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_needed);
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  *out_needed = ref_booster->NeedsPrefixRollback(target_iteration) ? 1 : 0;
   API_END();
 }
 

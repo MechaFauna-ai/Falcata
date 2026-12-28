@@ -182,6 +182,7 @@ class ObjectiveFunction {
   virtual void OnDiscardIter() const {}
   virtual void OnRollbackIter() const {}
   virtual void OnResetState() const {}
+  virtual bool HasStatefulIterHistory() const { return false; }
   virtual void TransferStateFrom(const ObjectiveFunction* /*prev*/) const {}
 
   virtual bool ClassNeedTrain(int /*class_id*/) const { return true; }

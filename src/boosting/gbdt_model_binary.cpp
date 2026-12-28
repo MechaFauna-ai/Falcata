@@ -543,8 +543,8 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
                                     int compress_level) const {
   const int total_iters =
       (num_tree_per_iteration_ > 0) ? static_cast<int>(models_.size()) / num_tree_per_iteration_ : 0;
-  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
-      start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters) {
+  if (start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters &&
+      HasPrefixTreeRescaling(num_iteration)) {
     auto prefix_clone = Clone(0, num_iteration);
     return prefix_clone->SaveModelToBinary(0, -1, feature_importance_type, with_stats,
                                            with_diagnostics, f32_leaves, compress_level);

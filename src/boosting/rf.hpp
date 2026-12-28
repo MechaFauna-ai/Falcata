@@ -490,6 +490,49 @@ class RF : public GBDT {
       iter_birth_views_.resize(static_cast<size_t>(iter_));
     }
     SyncQuantRidgeAfterShrink();
+    ClampPredictRangeToTotalIters(GetCurrentIteration());
+  }
+
+  void RollbackToIteration(int target_iteration) override {
+    ValidateRollbackPrerequisites(target_iteration);
+    const int cur_total_iter = GetCurrentIteration();
+    if (target_iteration >= cur_total_iter) {
+      return;
+    }
+    const int pop_iters = cur_total_iter - target_iteration;
+    if (train_data_ == nullptr) {
+      for (int i = 0; i < pop_iters * num_tree_per_iteration_; ++i) {
+        PopModelTree();
+      }
+      iter_ = std::max(0, iter_ - pop_iters);
+      ClampPredictRangeToTotalIters(target_iteration);
+      oob_early_stopping_.Truncate(target_iteration);
+      InvalidateFlatForest();
+      return;
+    }
+    SyncTrainScore();
+    ResetForest(true);
+    for (int i = 0; i < pop_iters * num_tree_per_iteration_; ++i) {
+      PopModelTree();
+    }
+    iter_ = target_iteration - num_init_iteration_;
+    if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
+      iter_birth_views_.resize(static_cast<size_t>(iter_));
+    }
+    ClampPredictRangeToTotalIters(target_iteration);
+    // Rebuild averaged train and validation scores ONCE in double precision instead of
+    // accumulating single-precision reciprocal errors across repeated RollbackOneIter() calls.
+    RebuildScoresFromScratch();
+    if (target_iteration > 0) {
+      const double inv_total = 1.0 / static_cast<double>(target_iteration);
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        MultiplyScore(cur_tree_id, inv_total);
+      }
+    }
+    SyncQuantRidgeAfterShrink();
+    RollbackOOBEarlyStopping();
+    SyncCEGBUsedFeaturesFromModels(true);
+    InvalidateFlatForest();
   }
 
   /*!

@@ -7139,6 +7139,41 @@ class Booster:
         self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
         return self
 
+    @staticmethod
+    def _validate_c_int_iteration(target_iteration: int) -> ctypes.c_int:
+        if isinstance(target_iteration, bool) or not isinstance(target_iteration, (int, np.integer)):
+            raise TypeError(f"target_iteration must be an int, got {type(target_iteration).__name__}")
+        val = int(target_iteration)
+        if val < -(1 << 31) or val > (1 << 31) - 1:
+            raise OverflowError(f"target_iteration out of 32-bit signed integer range: {val}")
+        return ctypes.c_int(val)
+
+    def rollback_to_iteration(self, target_iteration: int) -> "Booster":
+        """Rollback to a specific total iteration count, restoring exact tree scales and rebuilding scores once.
+
+        Parameters
+        ----------
+        target_iteration : int
+            Target total iteration count to keep (must be >= 0 and >= initial ``init_model`` iterations).
+
+        Returns
+        -------
+        self : Booster
+            Booster rolled back to ``target_iteration``.
+        """
+        c_target = self._validate_c_int_iteration(target_iteration)
+        _safe_call(_LIB.FLC_BoosterRollbackToIteration(self._handle, c_target))
+        self._clear_fast_predict_cache()
+        self.__is_predicted_cur_iter = [False for _ in range(self.__num_dataset)]
+        return self
+
+    def _needs_prefix_rollback(self, target_iteration: int) -> bool:
+        """Return True if keeping iterations past ``target_iteration`` alters predictions or objective state."""
+        c_target = self._validate_c_int_iteration(target_iteration)
+        needed = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterNeedsPrefixRollback(self._handle, c_target, ctypes.byref(needed)))
+        return needed.value != 0
+
     def current_iteration(self) -> int:
         """Get the index of the current iteration.
 

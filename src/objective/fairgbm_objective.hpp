@@ -51,7 +51,7 @@ namespace Falcata {
 class FairGBMLoss : public ObjectiveFunction {
  public:
   static constexpr int32_t kMaxConstraintGroups = 4096;
-  static constexpr size_t kMaxDualHistory = 512;
+  // Retain full per-iteration dual history so RollbackToIteration stays exact at any depth.
 
   enum class ConstraintKind : int {
     kEqualizedOdds = 0,
@@ -310,9 +310,6 @@ class FairGBMLoss : public ObjectiveFunction {
     if (!has_staged_dual_) {
       return;
     }
-    if (dual_history_.size() >= kMaxDualHistory) {
-      dual_history_.pop_front();
-    }
     dual_history_.push_back(std::move(dual_state_));
     dual_state_ = std::move(staged_dual_state_);
     has_staged_dual_ = false;
@@ -338,6 +335,8 @@ class FairGBMLoss : public ObjectiveFunction {
     ResetDualBuffers();
     SyncPrimalCoeffsToDevice();
   }
+
+  bool HasStatefulIterHistory() const override { return true; }
 
   void TransferStateFrom(const ObjectiveFunction* prev) const override {
     const auto* prev_fair = dynamic_cast<const FairGBMLoss*>(prev);

@@ -641,8 +641,8 @@ bool GBDT::SaveModelToIfElse(int num_iteration, const char* filename) const {
 std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int feature_importance_type) const {
   const int total_iters =
       (num_tree_per_iteration_ > 0) ? static_cast<int>(models_.size()) / num_tree_per_iteration_ : 0;
-  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
-      start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters) {
+  if (start_iteration <= 0 && num_iteration > 0 && num_iteration < total_iters &&
+      HasPrefixTreeRescaling(num_iteration)) {
     auto prefix_clone = Clone(0, num_iteration);
     return prefix_clone->SaveModelToString(0, -1, feature_importance_type);
   }
@@ -1621,10 +1621,11 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   double target_log_scale = lazy_log_scale_;
   if (start_model == 0 && !shrink_factors_.empty() && num_trees > 0 && num_tree_per_iteration_ > 0) {
     const int end_iter = end_model / num_tree_per_iteration_;
+    const int end_new_iter = std::max(0, end_iter - num_init_iteration_);
     const int total_recorded = static_cast<int>(shrink_factors_.size());
-    if (end_iter > 0 && end_iter < total_recorded) {
+    if (end_new_iter < total_recorded) {
       double tail_log_shrink = 0.0;
-      for (int it = end_iter; it < total_recorded; ++it) {
+      for (int it = end_new_iter; it < total_recorded; ++it) {
         const double f = shrink_factors_[static_cast<size_t>(it)];
         if (f > 0.0 && f != 1.0) {
           tail_log_shrink += std::log(f);
@@ -1633,37 +1634,15 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
       target_log_scale -= tail_log_shrink;
     }
   }
-  // Compute exact historical Nesterov tree weights for the cloned prefix [0, end_iter)
-  // (e.g. Python early stopping restoring best_iteration), or current weights otherwise.
+  // Compute exact total desired Nesterov weights for the cloned prefix [0, end_iter)
+  // (including archived phases from prior reset_parameter toggles), or current weights otherwise.
   std::vector<double> target_nesterov_w;
-  if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
-    RecomputeNesterovTreeWeights();
-  }
-  const bool has_nesterov_weights =
-      !nesterov_tree_applied_w_.empty() && nesterov_tree_applied_w_.size() == models_.size() &&
-      nesterov_tree_w_.size() == models_.size();
-  if (has_nesterov_weights) {
-    target_nesterov_w = nesterov_tree_w_;
-    const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
-    if (start_model == 0 && per_iter > 0 && static_cast<size_t>(end_model) < models_.size()) {
-      const size_t end_m = static_cast<size_t>(end_model);
-      if (end_m <= nesterov_start_model_idx_) {
-        std::fill(target_nesterov_w.begin(), target_nesterov_w.begin() + end_m, 1.0);
-      } else {
-        const size_t end_nesterov_iters = (end_m - nesterov_start_model_idx_) / per_iter;
-        double w_next = 1.0;
-        for (size_t step = end_nesterov_iters; step-- > 0;) {
-          const double w_cur =
-              (step == end_nesterov_iters - 1) ? 1.0 : (1.0 + nesterov_iter_betas_[step] * w_next);
-          w_next = w_cur;
-          const size_t base = nesterov_start_model_idx_ + step * per_iter;
-          for (size_t c = 0; c < per_iter && base + c < end_m; ++c) {
-            target_nesterov_w[base + c] = w_cur;
-          }
-        }
-      }
-    }
-  }
+  const bool has_nesterov_weights = (start_model == 0 && static_cast<size_t>(end_model) <= models_.size())
+      ? ComputeDesiredNesterovWeights(static_cast<size_t>(end_model), &target_nesterov_w)
+      : ComputeDesiredNesterovWeights(models_.size(), &target_nesterov_w);
+  std::vector<double> extra_prefix_scales;
+  const bool has_extra_prefix_scales =
+      ComputeExtraPrefixScale(static_cast<size_t>(start_model), static_cast<size_t>(end_model), &extra_prefix_scales);
   const int num_outputs = NumOutputPerIteration();
 
   OMP_INIT_EX();
@@ -1672,32 +1651,41 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
     OMP_LOOP_EX_BEGIN();
     const size_t src_idx = static_cast<size_t>(start_model + i);
     auto copy = models_[src_idx]->Clone();
-    double ratio = 1.0;
+    double desired_scale = 1.0;
     const double birth = (src_idx < tree_birth_log_scale_.size()) ? tree_birth_log_scale_[src_idx] : 0.0;
     const double log_ratio = target_log_scale - birth;
     if (log_ratio != 0.0) {
       if (log_ratio > 709.0) {
-        Log::Fatal("Clone prefix restoration overflow: model was already materialized and tail shrinkage "
-                   "cannot be inverted (log_ratio=%g).", log_ratio);
+        Log::Fatal("Clone prefix restoration overflow (log_ratio=%g).", log_ratio);
       }
-      ratio *= std::exp(log_ratio);
+      desired_scale *= std::exp(log_ratio);
     }
-    if (has_nesterov_weights && target_nesterov_w[src_idx] != nesterov_tree_applied_w_[src_idx]) {
-      CHECK_GT(nesterov_tree_applied_w_[src_idx], 0.0);
-      ratio *= (target_nesterov_w[src_idx] / nesterov_tree_applied_w_[src_idx]);
+    if (has_nesterov_weights && src_idx < target_nesterov_w.size()) {
+      desired_scale *= target_nesterov_w[src_idx];
     }
-    if (std::fabs(ratio - 1.0) > 1e-15) {
-      copy->Shrinkage(ratio);
-      if (vector_leaf_mode_) {
-        if (src_idx == 0) {
-          RestoreVectorLeafLazyBias(copy.get(), ratio);
-        }
-      } else if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
-        const double bias = boost_from_average_bias_[src_idx];
-        if (std::fabs(bias) > kEpsilon) {
-          copy->AddBias(bias * (1.0 - ratio));
+    const double cur_scale =
+        (src_idx < tree_materialized_scale_.size()) ? tree_materialized_scale_[src_idx] : 1.0;
+    if (std::fabs(desired_scale - cur_scale) > 1e-15 * std::max(1.0, std::fabs(desired_scale))) {
+      if (src_idx < tree_unscaled_snapshots_.size() && tree_unscaled_snapshots_[src_idx] != nullptr) {
+        copy->RestoreScaleSnapshot(*tree_unscaled_snapshots_[src_idx]);
+      }
+      if (std::fabs(desired_scale - 1.0) > 1e-15) {
+        copy->Shrinkage(desired_scale);
+        if (vector_leaf_mode_) {
+          if (src_idx == 0) {
+            RestoreVectorLeafLazyBias(copy.get(), desired_scale);
+          }
+        } else if (src_idx < static_cast<size_t>(num_outputs) && src_idx < boost_from_average_bias_.size()) {
+          const double bias = boost_from_average_bias_[src_idx];
+          if (std::fabs(bias) > kEpsilon) {
+            copy->AddBias(bias * (1.0 - desired_scale));
+          }
         }
       }
+    }
+    if (has_extra_prefix_scales && src_idx < extra_prefix_scales.size() &&
+        std::fabs(extra_prefix_scales[src_idx] - 1.0) > 1e-15) {
+      copy->Shrinkage(extra_prefix_scales[src_idx]);
     }
     cloned->models_[static_cast<size_t>(i)] = std::move(copy);
     OMP_LOOP_EX_END();
