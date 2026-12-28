@@ -1381,6 +1381,31 @@ void GBDT::ScaleExistingModel(const double factor) {
   InvalidateFlatForest();
 }
 
+void GBDT::ApplyAffineToOutput(double scale, double bias) {
+  if (!std::isfinite(scale) || !std::isfinite(bias)) {
+    Log::Fatal("ApplyAffineToOutput needs a finite scale and bias, got %g and %g", scale, bias);
+  }
+  FlushLazyShrinkage();
+  #ifdef USE_CUDA
+  std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+  for (const auto& tree : models_) {
+    if (tree->is_cuda_tree()) {
+      cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+      break;
+    }
+  }
+  #endif  // USE_CUDA
+  const size_t trees_per_iter = static_cast<size_t>(num_tree_per_iteration_);
+  for (size_t i = 0; i < models_.size(); ++i) {
+    models_[i]->Shrinkage(scale);
+    // An averaged forest needs the bias in every tree, a sum only in the first iteration.
+    if (bias != 0.0 && (average_output_ || i < trees_per_iter)) {
+      models_[i]->AddBias(bias);
+    }
+  }
+  InvalidateFlatForest();
+}
+
 double GBDT::ApplyModelShrinkage() {
   if (config_ == nullptr || config_->model_shrink_rate <= 0.0 || iter_ <= 0 || models_.empty()) {
     return 1.0;

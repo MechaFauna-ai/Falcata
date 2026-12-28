@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +32,7 @@
 
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_imbalance.hpp"
+#include "boosting/ensemble_target_transform.hpp"
 #include "boosting/ensemble_override_policy.hpp"
 #include "boosting/ensemble_train_cpu.hpp"
 #include "boosting/ensemble_train_cv.hpp"
@@ -1025,6 +1027,41 @@ int FLC_ComputeDuanSmearing(const double* y_log,
   API_BEGIN();
   Falcata::ComputeDuanSmearingCV(y_log, z_log_oof, fold_ids, n_rows, nfold, out_global_smearing, out_oof_inverted,
                                  out_z_min_clamp, out_z_max_clamp);
+  API_END();
+}
+
+int FLC_EnsembleTransformTarget(const char* transform,
+                                const double* params,
+                                int num_params,
+                                const double* y,
+                                int64_t n_rows,
+                                double* out_transformed) {
+  API_BEGIN();
+  CHECK_NOTNULL(transform);
+  if (n_rows < 0) {
+    Log::Fatal("FLC_EnsembleTransformTarget: n_rows must be >= 0, got %" PRId64, n_rows);
+  }
+  const auto t = Falcata::EnsembleTargetTransform::Parse(transform, params, num_params);
+  Falcata::TransformEnsembleTarget(t, y, n_rows, out_transformed);
+  API_END();
+}
+
+int FLC_EnsembleCalibrateTransformedOOF(const double* y,
+                                        const double* z_oof,
+                                        const float* weights,
+                                        const uint8_t* fold_ids,
+                                        int64_t n_rows,
+                                        int nfold,
+                                        double* out_slope,
+                                        double* out_intercept,
+                                        double* out_oof_calibrated) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_slope);
+  CHECK_NOTNULL(out_intercept);
+  const Falcata::TargetCalibration c =
+      Falcata::CalibrateTransformedOOF(y, z_oof, weights, fold_ids, n_rows, nfold, out_oof_calibrated);
+  *out_slope = c.slope;
+  *out_intercept = c.intercept;
   API_END();
 }
 

@@ -131,6 +131,7 @@
 %ignore FLC_BuildNestedInnerFolds;
 %ignore FLC_BuildL2InnerEarlyStopSplit;
 %ignore FLC_EnsembleTrainGroup;
+%ignore FLC_EnsembleTrainGroupEx;
 %ignore FLC_EnsembleRunStage1Halving;
 %ignore FLC_EnsemblePruneIncompleteFamilies;
 %ignore FLC_EnsemblePlanAutoGating;
