@@ -718,6 +718,7 @@ def test_compressed_l2_model_predict_scipy_sparse(task: str) -> None:
     X_csr = sp.csr_matrix(X_dense)
     X_csc = sp.csc_matrix(X_dense)
     X_coo_sub = sp.coo_matrix(X_dense[:40])
+    X_bsr_sub = sp.bsr_matrix(X_dense[:40])
 
     ens = flc.DiverseEnsemble(
         task=task,
@@ -744,10 +745,37 @@ def test_compressed_l2_model_predict_scipy_sparse(task: str) -> None:
 
     ref = ens.predict(X_dense[:40])
     ref_raw = ens.predict(X_dense[:40], raw_score=True)
-    for label, X_sub in (("csr", X_csr[:40]), ("csc", X_csc[:40]), ("coo", X_coo_sub)):
+    for label, X_sub in (("csr", X_csr[:40]), ("csc", X_csc[:40]), ("coo", X_coo_sub), ("bsr", X_bsr_sub)):
         np.testing.assert_allclose(ens.predict(X_sub), ref, rtol=1e-6, atol=1e-6, err_msg=f"{task}/{label}")
         np.testing.assert_allclose(
             ens.predict(X_sub, raw_score=True), ref_raw, rtol=1e-6, atol=1e-6, err_msg=f"{task}/{label}/raw"
         )
     restored = pickle.loads(pickle.dumps(ens))
     np.testing.assert_allclose(restored.predict(X_coo_sub), ref, rtol=1e-6, atol=1e-6)
+
+    # Empty l2_top_col_indices must derive row count from L1 predictions, not len(X) (e.g. Path/file inputs).
+    if task == "regression":
+
+        class _DummyL1:
+            def predict(self, _X: object, raw_score: bool = True, **_kw: object) -> np.ndarray:
+                assert raw_score is True
+                return np.zeros((5, cm.n_surviving), dtype=np.float64)
+
+        class _DummyL2:
+            def predict(self, M: np.ndarray, raw_score: bool = True, **_kw: object) -> np.ndarray:
+                assert raw_score is True
+                assert M.shape[0] == 5
+                return np.ones(5, dtype=np.float64)
+
+        cm_empty = _CompressedL2Model(
+            task="regression",
+            sig_scale=1.0,
+            l2_compressed=_DummyL2(),
+            l1_strided_booster=_DummyL1(),  # type: ignore[arg-type]
+            l2_surviving_weights=np.zeros(cm.n_surviving, dtype=np.float64),
+            l2_intercept=0.0,
+            l2_top_col_indices=[],
+            n_surviving=cm.n_surviving,
+        )
+        np.testing.assert_allclose(cm_empty.predict(Path("/tmp/nonexistent.csv")), np.ones(5), rtol=0.0, atol=0.0)
+        np.testing.assert_allclose(cm_empty.predict("/tmp/nonexistent.csv"), np.ones(5), rtol=0.0, atol=0.0)

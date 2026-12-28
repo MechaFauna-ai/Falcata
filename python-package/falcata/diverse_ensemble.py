@@ -297,7 +297,11 @@ class _CompressedL2Model:
         )
         fam_scaled = fam_raw * self.sig_scale if self.sig_scale != 1.0 else fam_raw
         z_l1 = fam_scaled @ self.l2_surviving_weights + self.l2_intercept
-        x_top = DiverseEnsemble._extract_l2_raw_cols(X, self.l2_top_col_indices)
+        x_top = (
+            DiverseEnsemble._extract_l2_raw_cols(X, self.l2_top_col_indices)
+            if self.l2_top_col_indices
+            else np.empty((fam_scaled.shape[0], 0), dtype=np.float32)
+        )
         m_test = DiverseEnsemble._assemble_l2_matrix(z_l1, fam_scaled, x_top)
         l2_kw = {k: v for k, v in kwargs.items() if k not in ("validate_features", "predict_disable_shape_check")}
         delta = np.asarray(self.l2_compressed.predict(m_test, raw_score=True, **l2_kw), dtype=np.float64).ravel()
@@ -6000,10 +6004,10 @@ class DiverseEnsemble:
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             return np.ascontiguousarray(X.iloc[:, list(col_indices)].to_numpy(dtype=np.float32, na_value=np.nan))
         if _is_scipy_spmatrix(X):
-            X_sub = X.tocsc() if getattr(X, "format", None) == "coo" else X
+            X_sub = X.tocsc() if getattr(X, "format", None) not in ("csr", "csc") else X
             try:
                 return np.ascontiguousarray(X_sub[:, list(col_indices)].toarray(), dtype=np.float32)
-            except TypeError:
+            except (TypeError, NotImplementedError):
                 return np.ascontiguousarray(X.tocsc()[:, list(col_indices)].toarray(), dtype=np.float32)
         return np.ascontiguousarray(np.asarray(X)[:, list(col_indices)], dtype=np.float32)
 
@@ -7815,6 +7819,12 @@ class DiverseEnsemble:
                 "in response space and cannot be compressed into a single additive Booster; "
                 "use DiverseEnsemble.predict(X) or selector='best'."
             )
+        if "X_sample" in kwargs and kwargs["X_sample"] is not None:
+            x_sample = self._apply_parse_datetimes(kwargs["X_sample"])
+            if _is_scipy_spmatrix(x_sample):
+                x_sparse = x_sample.tocsr()
+                x_sample = x_sparse[: min(x_sparse.shape[0], 4096)].toarray()
+            kwargs = {**kwargs, "X_sample": x_sample}
         lin_bst = getattr(self, "linear_booster_", None)
         log_bsts = list(getattr(self, "log_target_boosters_", ()))
         rff_m = getattr(self, "rff_model_", None)
