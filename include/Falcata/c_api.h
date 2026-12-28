@@ -5407,6 +5407,47 @@ FALCATA_C_EXPORT int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handl
                                                               double* out_result);
 
 /*!
+ * \brief Extended variant of ``FLC_BoosterPredictVirtualEnsembleForMat`` with explicit device selection.
+ * \param handle Handle of booster
+ * \param data Pointer to dense host matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA/Metal); CPU also accepts small integer/float16 types
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param virtual_ensembles_count Number of virtual ensemble prefix models (>= 2)
+ * \param predict_type ``C_API_VIRTUAL_ENSEMBLE_MEMBERS`` (0) or ``C_API_VIRTUAL_ENSEMBLE_TOTAL_UNCERTAINTY`` (1)
+ * \param start_iteration First virtual endpoint (<= 0 for automatic ``max(1, end_iter / 2)``)
+ * \param num_iteration Effective total iterations ``end_iter`` (<= 0 for all iterations)
+ * \param raw_score Non-zero to skip objective output transform
+ * \param device_mode 0 = CPU, 1 = CUDA via ``CUDAPredictor``, 2 = Apple Metal via ``MetalPredictor``
+ * \param deterministic Non-zero for tree-order summation on GPU (ignored on CPU)
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (``<= 0`` skips capacity check; ``> 0`` fails if ``< nrow * out_width``)
+ * \param[out] out_len Number of doubles written (``nrow * out_width``)
+ * \param[out] out_width Number of doubles per row (optional, may be nullptr)
+ * \param[out] out_result Caller-allocated output buffer of length at least ``nrow * out_width``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictVirtualEnsembleForMatEx(BoosterHandle handle,
+                                                                const void* data,
+                                                                int data_type,
+                                                                int32_t nrow,
+                                                                int32_t ncol,
+                                                                int is_row_major,
+                                                                int virtual_ensembles_count,
+                                                                int predict_type,
+                                                                int start_iteration,
+                                                                int num_iteration,
+                                                                int raw_score,
+                                                                int device_mode,
+                                                                int deterministic,
+                                                                const char* parameter,
+                                                                int64_t out_capacity,
+                                                                int64_t* out_len,
+                                                                int32_t* out_width,
+                                                                double* out_result);
+
+/*!
  * \brief Query output width per row for ``FLC_BoosterPredictVirtualEnsembleForMat``.
  * \param handle Handle of booster
  * \param virtual_ensembles_count Number of virtual ensemble prefix models (>= 2)
@@ -5467,6 +5508,43 @@ FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
                                                   int64_t out_capacity,
                                                   int64_t* out_len,
                                                   double* out_result);
+
+/*!
+ * \brief Extended variant of ``FLC_BoosterPredictPGBMForMat`` with explicit device selection.
+ * \param handle Handle of booster
+ * \param data Pointer to dense host matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA/Metal); CPU also accepts small integer/float16 types
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param tree_correlation Optional pointer to cross-tree correlation in ``[-1.0, 0.5]`` (nullptr uses model default)
+ * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
+ * \param raw_score Non-zero to skip objective output transform and return raw-space ``(mean, variance)``
+ * \param device_mode 0 = CPU, 1 = CUDA via ``CUDAPredictor``, 2 = Apple Metal via ``MetalPredictor``
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param out_capacity Capacity of ``out_result`` in doubles (``<= 0`` skips capacity check; ``> 0`` fails if ``< nrow * 2``)
+ * \param[out] out_len Number of doubles written (``nrow * 2``)
+ * \param[out] out_result Caller-allocated output buffer of length at least ``nrow * 2``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMatEx(BoosterHandle handle,
+                                                    const void* data,
+                                                    int data_type,
+                                                    int32_t nrow,
+                                                    int32_t ncol,
+                                                    int is_row_major,
+                                                    int start_iteration,
+                                                    int num_iteration,
+                                                    const double* tree_correlation,
+                                                    const double* init_var,
+                                                    int raw_score,
+                                                    int device_mode,
+                                                    const char* parameter,
+                                                    int64_t out_capacity,
+                                                    int64_t* out_len,
+                                                    double* out_result);
 
 /*!
  * \brief Compute 1D, 2D, or k-D partial dependence for a fitted booster on CPU or CUDA.
@@ -5559,6 +5637,45 @@ FALCATA_C_EXPORT int FLC_BoosterCalibratePGBM(BoosterHandle handle,
                                               const char* parameter,
                                               double* out_tree_correlation,
                                               double* out_best_nll);
+
+/*!
+ * \brief Extended variant of ``FLC_BoosterCalibratePGBM`` with explicit device selection.
+ * \param handle Handle of booster trained with ``pgbm_leaf_variance=true``
+ * \param data Pointer to dense host validation matrix
+ * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64`` (CUDA/Metal); CPU also accepts small integer/float16 types
+ * \param nrow Number of validation rows (must be > 0)
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major (C-contiguous), 0 for column-major (F-contiguous)
+ * \param label Pointer to ``nrow`` finite target labels
+ * \param weight Optional pointer to ``nrow`` non-negative finite sample weights (may be nullptr)
+ * \param start_iteration First iteration (0-based)
+ * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
+ * \param init_var Optional pointer to initial variance override ``>= 0.0`` (nullptr uses model baseline variance, default 0.0)
+ * \param raw_score Non-zero to calibrate against raw-space ``(mean, variance)``
+ * \param device_mode 0 = CPU, 1 = CUDA via ``CUDAPredictor``, 2 = Apple Metal via ``MetalPredictor``
+ * \param update_booster Non-zero to persist the calibrated correlation on the booster without altering other config parameters
+ * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
+ * \param[out] out_tree_correlation Optimal calibrated ``tree_correlation`` in ``[-1.0, 0.5]`` (must be non-null)
+ * \param[out] out_best_nll Achieved validation Gaussian NLL at the calibrated correlation (optional, may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCalibratePGBMEx(BoosterHandle handle,
+                                                const void* data,
+                                                int data_type,
+                                                int32_t nrow,
+                                                int32_t ncol,
+                                                int is_row_major,
+                                                const double* label,
+                                                const double* weight,
+                                                int start_iteration,
+                                                int num_iteration,
+                                                const double* init_var,
+                                                int raw_score,
+                                                int device_mode,
+                                                int update_booster,
+                                                const char* parameter,
+                                                double* out_tree_correlation,
+                                                double* out_best_nll);
 
 /*!
  * \brief Compute exact symmetric ``(1 - alpha)`` predictive quantile intervals from predicted
@@ -8658,7 +8775,7 @@ FALCATA_C_EXPORT int FLC_FindTomekLinksCV(const float* X,
  * \param stochastic Non-zero for stochastic Poisson ROS (policy 5), 0 for deterministic floor/ceil
  * \param seed RNG seed
  * \param stream_id Stream/member index for independent draws
- * \param device_type 0 = auto (CPU), 1 = CPU, 2 = CUDA
+ * \param device_type 0 = auto (CPU), 1 = CPU, 2 = CUDA, 3 = Apple Metal
  * \param[out] out_row_mult Output uint8_t buffer of length ``num_data``
  * \return 0 when succeed, -1 when failure happens
  */

@@ -1036,7 +1036,7 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   allocated_num_leaves_ = config_->num_leaves;
   last_config_oblivious_ = (config_->tree_growth == std::string("oblivious"));
   if (cegb_ != nullptr) {
-    cegb_->Init();
+    cegb_->ResetForNewData();
   }
   if (config_->linear_tree) {
     InitLinear(train_data_, config_->num_leaves);
@@ -1760,6 +1760,12 @@ void MetalTreeLearner::EnsureRootIndicesMaterialized() const {
     metal_->indices_ptr[i] = i;
   }
   root_implicit_iota_ = false;
+}
+
+const data_size_t* MetalTreeLearner::GetLeafDataIndices(int leaf, data_size_t* out_cnt) const {
+  EnsureRootIndicesMaterialized();
+  *out_cnt = leaf_count_[leaf];
+  return metal_->indices_ptr + leaf_begin_[leaf];
 }
 
 void MetalTreeLearner::EnsureObliviousIndicesMaterialized(int num_leaves) const {
@@ -4732,7 +4738,13 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           uint32_t g = active_gpu_feats[a];
           int inner_f = gpu_to_feat_[g];
           if (!gpu_cat_split_valid && host_feat_metas_[inner_f].bin_type == BinType::CategoricalBin) continue;
-          if (!node_used[inner_f]) continue;
+          if (!node_used[inner_f]) {
+            if (cegb_ != nullptr) {
+              SplitInfo empty_split;
+              cegb_->CacheSplitForLeaf(inner_f, leaf, empty_split, false);
+            }
+            continue;
+          }
           double cand_gain = static_cast<double>(so.gain_hi) + static_cast<double>(so.gain_lo);
           if (std::isnan(cand_gain) || cand_gain <= 0.0) continue;
           int real_f = train_data_->RealFeatureIndex(inner_f);
@@ -4940,7 +4952,13 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           uint32_t a = cpu_eval_gpu_indices[ci];
           uint32_t g = active_gpu_feats[a];
           int inner_f = gpu_to_feat_[g];
-          if (!node_used[inner_f]) continue;
+          if (!node_used[inner_f]) {
+            if (cegb_ != nullptr) {
+              SplitInfo empty_split;
+              cegb_->CacheSplitForLeaf(inner_f, leaf, empty_split, false);
+            }
+            continue;
+          }
           uint32_t hist_f = dense_hist ? a : g;
           int real_f = train_data_->RealFeatureIndex(inner_f);
           int nb = host_feat_metas_[inner_f].num_bin;
@@ -5022,7 +5040,13 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           uint32_t a = cpu_eval_gpu_indices[ci];
           uint32_t g = active_gpu_feats[a];
           int inner_f = gpu_to_feat_[g];
-          if (!node_used[inner_f]) continue;
+          if (!node_used[inner_f]) {
+            if (cegb_ != nullptr) {
+              SplitInfo empty_split;
+              cegb_->CacheSplitForLeaf(inner_f, leaf, empty_split, false);
+            }
+            continue;
+          }
           uint32_t hist_f = dense_hist ? a : g;
           int real_f = train_data_->RealFeatureIndex(inner_f);
           int nb = host_feat_metas_[inner_f].num_bin;
@@ -5082,11 +5106,13 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           scratch.feature = real_f;
           if (cegb_ != nullptr) {
             scratch.gain -= cegb_->DeltaGain(inner_f, real_f, leaf, leaf_cnt);
-            cegb_->CacheSplitForLeaf(inner_f, leaf, scratch, true);
           }
           if (scratch.monotone_type != 0) {
             scratch.gain *= constraints_->ComputeMonotoneSplitGainPenalty(
                 leaf, config_->monotone_penalty);
+          }
+          if (cegb_ != nullptr) {
+            cegb_->CacheSplitForLeaf(inner_f, leaf, scratch, true);
           }
           if (scratch > leaf_bests[li]) {
             leaf_bests[li] = scratch;
@@ -5159,11 +5185,13 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
         scratch.feature = real_f_wide;
         if (cegb_ != nullptr) {
           scratch.gain -= cegb_->DeltaGain(inner_f, scratch.feature, leaf, leaf_cnt);
-          cegb_->CacheSplitForLeaf(inner_f, leaf, scratch, node_used[inner_f] != 0);
         }
         if (scratch.monotone_type != 0) {
           scratch.gain *= constraints_->ComputeMonotoneSplitGainPenalty(
               leaf, config_->monotone_penalty);
+        }
+        if (cegb_ != nullptr) {
+          cegb_->CacheSplitForLeaf(inner_f, leaf, scratch, node_used[inner_f] != 0);
         }
         if (scratch > best && node_used[inner_f]) {
           best = scratch;
@@ -5691,6 +5719,9 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
     leaf_states_[i] = LeafState{};
   }
   if (cegb_ != nullptr) {
+    if (!config_->cegb_penalty_feature_lazy.empty()) {
+      EnsureRootIndicesMaterialized();
+    }
     cegb_->BeforeTrain();
   }
 }
@@ -5920,12 +5951,20 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
       sum_g_hist = lst.sum_grad;
       sum_h_hist = lst.sum_hess;
     }
+    const FeatureConstraint* feat_constraint = nullptr;
+    if (!config_->monotone_constraints.empty() && constraints_ != nullptr) {
+      if (host_feat_metas_[inner_f].bin_type == BinType::NumericalBin) {
+        constraints_->RecomputeConstraintsIfNeeded(
+            constraints_.get(), inner_f, ~leaf, static_cast<uint32_t>(nb));
+      }
+      feat_constraint = constraints_->GetFeatureConstraint(leaf, inner_f);
+    }
     FeatureHistogram fh;
     fh.Init(local_hist.data(), &host_feat_metas_[inner_f]);
     out_si->ResetAll();
     const double sg_use = is_stoch ? sum_g_hist : lst.sum_grad;
     const double sh_use = is_stoch ? sum_h_hist : lst.sum_hess;
-    fh.GatherInfoForThreshold(sg_use, sh_use, bin_thr, leaf_cnt, lst.parent_output, out_si);
+    fh.GatherInfoForThreshold(sg_use, sh_use, bin_thr, leaf_cnt, lst.parent_output, out_si, feat_constraint);
     out_si->feature = real_f;
     return out_si->gain >= 0.0;
   };
@@ -6994,7 +7033,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       mc_leaves.reserve(leaves_need_update.size());
       for (int l : leaves_need_update) {
         if (l >= 0 && l < tree_ptr->num_leaves() && l != left_leaf && l != right_leaf &&
-            best_split_per_leaf_[l].gain > 0.0) {
+            best_split_per_leaf_[l].gain > kMinScore) {
           mc_leaves.push_back(l);
         }
       }

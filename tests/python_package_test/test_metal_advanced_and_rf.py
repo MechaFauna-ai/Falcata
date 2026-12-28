@@ -432,7 +432,14 @@ def test_metal_diverse_ensemble_spec_routing_and_fit() -> None:
     ):
         assert _resolve_spec_device_native("metal", spec_params) == "metal"
     assert _resolve_spec_device_native("metal", {"tree_growth": "oblivious", "max_depth": 6}) == "metal"
-    assert _resolve_spec_device_native("metal", {"tree_mode": "vector_leaf", "num_leaves": 15}) == "cpu"
+    assert _resolve_spec_device_native("metal", {"tree_mode": "vector_leaf", "num_leaves": 15}) == "metal"
+    assert (
+        _resolve_spec_device_native(
+            "metal",
+            {"monotone_constraints": [1, 0], "monotone_constraints_method": "intermediate", "monotone_penalty": 1.0},
+        )
+        == "metal"
+    )
 
     rng = np.random.default_rng(801)
     X = rng.normal(size=(400, 8)).astype(np.float32)

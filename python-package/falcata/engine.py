@@ -1836,10 +1836,6 @@ def _try_batched_cuda_cv(
             _reject("return_cvbooster=True uses legacy Metal CV to preserve attached validation datasets")
         if not (is_reg or is_bin or is_mc or is_rank):
             _reject(f"objective={obj!r} (only regression L2, binary, focal, multiclass, and ranking are supported)")
-        if use_metal_cv and is_rank:
-            _reject("ranking is not supported in batched Metal CV")
-        if use_metal_cv and train_set.get_group() is not None:
-            _reject("grouped datasets are not supported in batched Metal CV")
 
         num_class = 1
         if is_mc:

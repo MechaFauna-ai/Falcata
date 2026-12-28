@@ -1007,7 +1007,8 @@ inline void split_find_local_imputation_body(
       }
     }
     if (wt >= 0) {
-      dd net = dd_mul(dd_sub(wg, min_gain_shift), dd_make(fm.penalty));
+      float gain_scale = fm.penalty * ((fm.monotone_type != 0) ? ld.mono_penalty : 1.0f);
+      dd net = dd_mul(dd_sub(wg, min_gain_shift), dd_make(gain_scale));
       dst->gain_hi = net.hi;
       dst->gain_lo = net.lo;
       dst->bin_and_flag = ((uint)wt & 0xFFFFu) | (wdl << 16) | (1u << 17);

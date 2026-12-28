@@ -258,14 +258,14 @@ class Booster {
   void PredictVirtualEnsembleMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
                                  int is_row_major, int virtual_ensembles_count, int predict_type,
                                  int start_iteration, int num_iteration, bool raw_score,
-                                 bool use_cuda, bool deterministic, const Config& config,
+                                 int use_cuda, bool deterministic, const Config& config,
                                  int64_t out_capacity, int64_t* out_len, int32_t* out_width,
                                  double* out_result) const;
 
   void PredictPGBMMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
                       int is_row_major, int start_iteration, int num_iteration,
                       const double* tree_correlation, const double* init_var, bool raw_score,
-                      bool use_cuda, const Config& config,
+                      int use_cuda, const Config& config,
                       int64_t out_capacity, int64_t* out_len, double* out_result) const;
 
   void PartialDependenceMat(const int32_t* target_features, int32_t num_target_features,
@@ -279,7 +279,7 @@ class Booster {
   void CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
                      int is_row_major, const double* label, const double* weight,
                      int start_iteration, int num_iteration, const double* init_var,
-                     bool raw_score, bool use_cuda, bool update_booster, const Config& config,
+                     bool raw_score, int use_cuda, bool update_booster, const Config& config,
                      double* out_tree_correlation, double* out_best_nll);
 
   void DistributionalIntervals(const double* params, int64_t nrow, int32_t ncol,
@@ -523,6 +523,11 @@ class Booster {
                             const void* data, int data_type, int32_t nrow, int32_t ncol,
                             int is_row_major, const Config& config, double* out_result,
                             int64_t* out_len, MetalPredictStats* out_stats = nullptr) const;
+
+  void PredictLeafMetalUnlocked(int start_iteration, int num_iteration,
+                                const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                int is_row_major, const Config& config, int32_t* out_result,
+                                int64_t* out_len) const;
 
   void PredictLeafMetal(int start_iteration, int num_iteration,
                         const void* data, int data_type, int32_t nrow, int32_t ncol,

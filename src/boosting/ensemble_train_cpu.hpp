@@ -542,9 +542,6 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   }
   const data_size_t* query_boundaries = train_data->metadata().query_boundaries();
   const data_size_t num_queries = train_data->metadata().num_queries();
-  if (use_metal && query_boundaries != nullptr) {
-    Log::Fatal("%s: ranking/query datasets are not supported", api_name);
-  }
 
   const auto t_init_start = std::chrono::steady_clock::now();
 
@@ -557,11 +554,11 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   const bool base_is_bin = detail::IsBinaryObjectiveName(base_config.objective);
   const bool base_is_soft = detail::IsSoftLabelObjectiveName(base_config.objective);
   const bool base_is_multi = detail::IsMulticlassObjectiveName(base_config.objective);
-  const bool base_is_rank = !use_metal && detail::IsRankingObjectiveName(base_config.objective);
+  const bool base_is_rank = detail::IsRankingObjectiveName(base_config.objective);
   if (!base_is_reg && !base_is_bin && !base_is_soft && !base_is_multi && !base_is_rank) {
     Log::Fatal(
-        "%s: only regression (L2), binary, focal, cross_entropy, %s objectives are supported; got '%s'",
-        api_name, use_metal ? "and multiclass" : "multiclass, and ranking", base_config.objective.c_str());
+        "%s: only regression (L2), binary, focal, cross_entropy, multiclass, and ranking objectives are supported; got '%s'",
+        api_name, base_config.objective.c_str());
   }
   if (base_is_rank) {
     if (query_boundaries == nullptr || num_queries <= 0) {
@@ -1616,14 +1613,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
             const int64_t expected_len =
                 static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
             CHECK_EQ(pred_len, expected_len);
-            const double score =
-                st.is_multiclass
-                    ? detail::ComputeMulticlassValidMetricCpu(
-                          raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
-                    : detail::ComputeValidMetricCpu(
-                          raw_preds, labels, orig_weights, *st.valid_rows_ptr,
-                          st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                          st.val_score_offset, &local_ap_scratch, /*clamp_binary_eps=*/true);
+            const double score = valid_metric(st, raw_preds, &local_ap_scratch);
             st.last_metric = score;
             if (need_valid_metrics) {
               result.valid_metrics[static_cast<size_t>(iter - 1) * static_cast<size_t>(num_members) +
@@ -1985,14 +1975,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
             const int64_t expected_len =
                 static_cast<int64_t>(st.valid_rows_ptr->size()) * static_cast<int64_t>(num_class);
             CHECK_EQ(pred_len, expected_len);
-            iter_scores[static_cast<size_t>(m)] =
-                st.is_multiclass
-                    ? detail::ComputeMulticlassValidMetricCpu(
-                          raw_preds, labels, orig_weights, *st.valid_rows_ptr, num_class, st.eff_valid_metric_kind)
-                    : detail::ComputeValidMetricCpu(
-                          raw_preds, labels, orig_weights, *st.valid_rows_ptr,
-                          st.eff_valid_metric_kind, st.config.sigmoid, st.config.focal_gamma, st.config.focal_alpha,
-                          st.val_score_offset, &local_ap, /*clamp_binary_eps=*/true);
+            iter_scores[static_cast<size_t>(m)] = valid_metric(st, raw_preds, &local_ap);
           }
         });
 

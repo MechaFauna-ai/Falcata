@@ -40,6 +40,7 @@
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
 #include "io/cv_folds.hpp"
+#include "io/metal/metal_row_mult.hpp"
 #ifdef USE_CUDA
 #include "treelearner/cuda/cuda_ensemble_trainer.hpp"
 
@@ -104,8 +105,8 @@ int FLC_BuildRowMult(int32_t policy,
   if (num_data < 0) {
     Log::Fatal("FLC_BuildRowMult requires num_data >= 0, got %d", num_data);
   }
-  if (device_type != 0 && device_type != 1 && device_type != 2) {
-    Log::Fatal("FLC_BuildRowMult invalid device_type %d (expected 0=auto, 1=cpu, 2=cuda)", device_type);
+  if (device_type != 0 && device_type != 1 && device_type != 2 && device_type != 3) {
+    Log::Fatal("FLC_BuildRowMult invalid device_type %d (expected 0=auto, 1=cpu, 2=cuda, 3=metal)", device_type);
   }
   if (num_data == 0) {
     return 0;
@@ -125,6 +126,15 @@ int FLC_BuildRowMult(int32_t policy,
     if (param <= 0.0) {
       param = Falcata::ComputeImbalanceProfile(labels, nullptr, num_data, 0.5).auto_ratio;
     }
+  }
+  if (device_type == 3) {
+#ifdef USE_METAL
+    Falcata::BuildRowMultMetal(p, num_data, labels, fold_ids, holdout_fold, param,
+                               stochastic != 0, seed, stream_id, out_row_mult);
+    return 0;
+#else
+    Log::Fatal("FLC_BuildRowMult requested device='metal', but Falcata was built without Metal support.");
+#endif  // USE_METAL
   }
   const bool use_cuda = (device_type == 2);
   if (use_cuda) {

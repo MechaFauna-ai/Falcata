@@ -663,7 +663,7 @@ Learning Control Parameters
 
    -  needs ``boosting=gbdt``, ``data_sample_strategy=bagging``, ``bagging_freq > 0`` and a bagging fraction below ``1.0`` (with ``pos_bagging_fraction`` / ``neg_bagging_fraction``: both), and one of the objectives ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``negative_binomial``, ``binary``, ``cross_entropy``, ``cross_entropy_lambda``, ``multi_regression`` or ``multi_label``
 
-   -  not supported with custom objectives, ``tree_mode=vector_leaf``, ``nesterov``, ``model_shrink_rate > 0``, ``row_mult``, ``num_gpu > 1`` or ``device_type=metal``
+   -  not supported with custom objectives, ``tree_mode=vector_leaf``, ``nesterov``, ``model_shrink_rate > 0``, ``row_mult`` or ``num_gpu > 1``
 
    -  can be combined with ``early_stopping_round``: whichever fires first ends the training. The value is written to model files only when above ``0``
 

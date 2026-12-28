@@ -53,12 +53,10 @@ _DEVICE_MAP = {
     "cpu": 1,
     "cuda": 2,
     "gpu": 2,
-}
-
-_TOMEK_DEVICE_MAP = {
-    **_DEVICE_MAP,
     "metal": 3,
 }
+
+_TOMEK_DEVICE_MAP = _DEVICE_MAP
 
 
 @dataclass(frozen=True)
@@ -305,7 +303,7 @@ def _call_build_row_mult(
         raise ValueError(f"holdout_fold must be in [0, 255], got {holdout_fold}")
     dev_key = str(device).lower()
     if dev_key not in _DEVICE_MAP:
-        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
+        raise ValueError(f"device must be 'auto', 'cpu', 'cuda', or 'metal', got {device!r}")
     device_code = _DEVICE_MAP[dev_key]
 
     out = np.empty(num_data, dtype=np.uint8)
