@@ -92,7 +92,8 @@ inline void FindBestSplitForFeatureReg(
     double parent_hess_raw,
     data_size_t num_data,
     VectorSplitCandidate* out,
-    double extra_l2) {
+    double extra_l2,
+    double quant_hess_scale = 0.0) {
   out->gain = kMinScore;
   out->inner_feature = inner_fidx;
   out->real_feature = train_data->RealFeatureIndex(inner_fidx);
@@ -107,9 +108,17 @@ inline void FindBestSplitForFeatureReg(
   }
   const int num_planes = K + node.num_hessian_planes;
   const double eps = static_cast<double>(kEpsilon);
-  const double sum_hessians = parent_hess_raw + 2.0 * eps;
+  const bool quantized_int_hess = quant_hess_scale > 0.0;
+  const double hess_scale = quantized_int_hess ? quant_hess_scale : 1.0;
+  const double parent_hess_scaled = parent_hess_raw * hess_scale;
+  const double sum_hessians = parent_hess_scaled + 2.0 * eps;
   const double floor = VectorLeafReg::UnlabelledHessian(sum_hessians);
-  const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
+  // With quantized gradients, feat_hist[][0] and parent_hess_raw hold exact integer quantized
+  // Hessian sums (matching CUDA), so bin counts are computed from exact integer ratios without
+  // float32 dequantization rounding noise at .5 tie-breaking boundaries.
+  const double cnt_factor_units = quantized_int_hess
+      ? (parent_hess_raw > 0.0 ? static_cast<double>(num_data) / parent_hess_raw : 0.0)
+      : (static_cast<double>(num_data) / sum_hessians);
   const data_size_t min_data_in_leaf = config->min_data_in_leaf;
   const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
   const double lambda_l2 = config->lambda_l2 + extra_l2;
@@ -124,8 +133,8 @@ inline void FindBestSplitForFeatureReg(
   const auto bin_row = [feat_hist, num_planes](int b) {
     return feat_hist + static_cast<size_t>(b) * static_cast<size_t>(num_planes + 1);
   };
-  const auto bin_count = [cnt_factor](double hess) {
-    return static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
+  const auto bin_count = [cnt_factor_units](double h_units) {
+    return static_cast<data_size_t>(Common::RoundInt(h_units * cnt_factor_units));
   };
   const auto draw = [&node, out](int n) {
     return vector_leaf_key::Draw(node.extra_seed_key, node.node_key, out->real_feature, n);
@@ -185,16 +194,18 @@ inline void FindBestSplitForFeatureReg(
   double winner_l2 = lambda_l2;
   double best_side_hess = 0.0;   // with eps
   double best_other_hess = 0.0;  // with eps
+  double best_side_units = 0.0;
   data_size_t best_side_count = 0;
   std::vector<double> best_grad(static_cast<size_t>(num_planes), 0.0);
   std::vector<double> side_grad(static_cast<size_t>(num_planes), 0.0);
-  const auto take = [&](double gain, const double* grad, double side_hess, double other_hess, data_size_t count,
-                        bool is_left) {
+  const auto take = [&](double gain, const double* grad, double side_hess, double other_hess, double side_units,
+                        data_size_t count, bool is_left) {
     best_gain = gain;
     found = true;
     scanned_left = is_left;
     best_side_hess = side_hess;
     best_other_hess = other_hess;
+    best_side_units = side_units;
     best_side_count = count;
     std::copy(grad, grad + num_planes, best_grad.begin());
   };
@@ -207,8 +218,9 @@ inline void FindBestSplitForFeatureReg(
         continue;
       }
       const double* row = bin_row(b);
-      const double hess = row[0];
-      const data_size_t cnt = bin_count(hess);
+      const double hess_units = row[0];
+      const double hess = hess_units * hess_scale;
+      const data_size_t cnt = bin_count(hess_units);
       const double other_hess = sum_hessians - hess - eps;
       if (cnt < min_data_in_leaf || hess < min_sum_hessian_in_leaf || num_data - cnt < min_data_in_leaf ||
           other_hess < min_sum_hessian_in_leaf) {
@@ -216,7 +228,7 @@ inline void FindBestSplitForFeatureReg(
       }
       const double gain = split_gain(row + 1, hess + eps, cnt, other_hess, lambda_l2, true);
       if (gain > best_gain) {
-        take(gain, row + 1, hess + eps, other_hess, cnt, true);
+        take(gain, row + 1, hess + eps, other_hess, hess_units, cnt, true);
         best_bin = b;
       }
     }
@@ -229,8 +241,9 @@ inline void FindBestSplitForFeatureReg(
     winner_l2 = l2;
     std::vector<int> candidates;
     for (int b = 1; b < num_bin; ++b) {
-      const double hess = bin_row(b)[0];
-      if (bin_count(hess) >= config->cat_smooth && hess + config->cat_smooth > 0.0) {
+      const double hess_units = bin_row(b)[0];
+      const double hess = hess_units * hess_scale;
+      if (bin_count(hess_units) >= config->cat_smooth && hess + config->cat_smooth > 0.0) {
         candidates.push_back(b);
       }
     }
@@ -245,6 +258,7 @@ inline void FindBestSplitForFeatureReg(
     for (int trial = 0; trial < config->cat_random_search && max_size > 0; ++trial) {
       auto subset = subset_of(trial);
       double sum_lh = eps;
+      double sum_lh_units = 0.0;
       data_size_t lc = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       for (int i = 0; !subset.Done(); ++i) {
@@ -252,7 +266,8 @@ inline void FindBestSplitForFeatureReg(
           continue;
         }
         const double* row = bin_row(candidates[static_cast<size_t>(i)]);
-        sum_lh += row[0];
+        sum_lh_units += row[0];
+        sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + row[0]);
         lc += bin_count(row[0]);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
@@ -265,7 +280,7 @@ inline void FindBestSplitForFeatureReg(
       }
       const double gain = split_gain(side_grad.data(), sum_lh, lc, sum_rh, l2, true);
       if (gain > best_gain) {
-        take(gain, side_grad.data(), sum_lh, sum_rh, lc, true);
+        take(gain, side_grad.data(), sum_lh, sum_rh, sum_lh_units, lc, true);
         best_trial = trial;
       }
     }
@@ -288,8 +303,9 @@ inline void FindBestSplitForFeatureReg(
     sorted_bins.reserve(static_cast<size_t>(num_bin));
     for (int b = 1; b < num_bin; ++b) {
       const double* row = bin_row(b);
-      const double hess = row[0];
-      if (Common::RoundInt(hess * cnt_factor) >= cat_smooth && (hess + cat_smooth) > 0.0) {
+      const double hess_units = row[0];
+      const double hess = hess_units * hess_scale;
+      if (bin_count(hess_units) >= cat_smooth && (hess + cat_smooth) > 0.0) {
         double grad_sum = 0.0;
         double own_ratios = 0.0;
         for (int k = 0; k < K; ++k) {
@@ -322,12 +338,14 @@ inline void FindBestSplitForFeatureReg(
     int best_idx = -1;
     for (int dir = 0; dir < 2; ++dir) {
       double sum_lh = eps;
+      double sum_lh_units = 0.0;
       data_size_t lc = 0;
       data_size_t last_accepted_lc = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       for (int j = 0; j < num_thresholds; ++j) {
         const double* row = bin_row(sorted_bin(dir, j));
-        sum_lh += row[0];
+        sum_lh_units += row[0];
+        sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + row[0]);
         lc += bin_count(row[0]);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
@@ -349,7 +367,7 @@ inline void FindBestSplitForFeatureReg(
         }
         const double gain = split_gain(side_grad.data(), sum_lh, lc, sum_rh, l2, true);
         if (gain > best_gain) {
-          take(gain, side_grad.data(), sum_lh, sum_rh, lc, true);
+          take(gain, side_grad.data(), sum_lh, sum_rh, sum_lh_units, lc, true);
           best_dir = dir;
           best_idx = j;
         }
@@ -370,7 +388,7 @@ inline void FindBestSplitForFeatureReg(
     const int missing_bin = nan_missing ? num_bin - 1 : static_cast<int>(mapper->GetDefaultBin());
     double imputed_bin = 0.0;
     double observed_hess = 0.0;
-    const auto bin_hess = [&bin_row](int b) { return bin_row(b)[0]; };
+    const auto bin_hess = [&bin_row, hess_scale](int b) { return bin_row(b)[0] * hess_scale; };
     if (!ImputedBin(bin_hess, num_bin, missing_bin, missing_policy, config->missing_imputation_seed, node.tree_id,
                     num_data, out->real_feature, config->use_quantized_grad, &imputed_bin, &observed_hess)) {
       return;
@@ -379,23 +397,25 @@ inline void FindBestSplitForFeatureReg(
     const int rand_threshold = node.extra_trees ? draw(num_thresholds) : -1;
     const double* missing_row = bin_row(missing_bin);
     std::vector<double> observed(static_cast<size_t>(num_planes), 0.0);
-    double left_observed = 0.0;
+    double left_observed_units = 0.0;
     for (int t = 0; t < num_thresholds; ++t) {
       if (t != missing_bin) {
         const double* row = bin_row(t);
-        left_observed += row[0];
+        left_observed_units += row[0];
         for (int p = 0; p < num_planes; ++p) {
           observed[static_cast<size_t>(p)] += row[1 + p];
         }
       }
+      const double left_observed = left_observed_units * hess_scale;
       if ((node.extra_trees && t != rand_threshold) || !(left_observed > eps) ||
           !(observed_hess - left_observed > eps)) {
         continue;
       }
       const bool missing_left = static_cast<double>(t) >= imputed_bin;
-      const double left_hess = (missing_left ? left_observed + missing_row[0] : left_observed) + eps;
+      const double left_units = missing_left ? (left_observed_units + missing_row[0]) : left_observed_units;
+      const double left_hess = left_units * hess_scale + eps;
       const double right_hess = sum_hessians - left_hess;
-      const data_size_t left_count = bin_count(left_hess);
+      const data_size_t left_count = quantized_int_hess ? bin_count(left_units) : bin_count(left_hess);
       if (left_count < min_data_in_leaf || num_data - left_count < min_data_in_leaf ||
           left_hess < min_sum_hessian_in_leaf || right_hess < min_sum_hessian_in_leaf) {
         continue;
@@ -406,7 +426,7 @@ inline void FindBestSplitForFeatureReg(
       }
       const double gain = split_gain(side_grad.data(), left_hess, left_count, right_hess, lambda_l2, true);
       if (gain > best_gain) {
-        take(gain, side_grad.data(), left_hess, right_hess, left_count, true);
+        take(gain, side_grad.data(), left_hess, right_hess, left_units, left_count, true);
         out->threshold = static_cast<uint32_t>(t);
         out->default_left = missing_left;
       }
@@ -418,6 +438,7 @@ inline void FindBestSplitForFeatureReg(
     // reverse: accumulate the right child from the last bin down (missing values go left); forward: the left child
     const auto scan = [&](bool reverse, bool skip_default_bin, bool skip_nan_bin) {
       double side_hess = eps;
+      double side_units = 0.0;
       data_size_t count = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       const int begin = reverse ? num_bin - 1 - (skip_nan_bin ? 1 : 0) : 0;
@@ -428,7 +449,8 @@ inline void FindBestSplitForFeatureReg(
           continue;
         }
         const double* row = bin_row(b);
-        side_hess += row[0];
+        side_units += row[0];
+        side_hess = quantized_int_hess ? (side_units * hess_scale + eps) : (side_hess + row[0]);
         count += bin_count(row[0]);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
@@ -446,7 +468,7 @@ inline void FindBestSplitForFeatureReg(
         }
         const double gain = split_gain(side_grad.data(), side_hess, count, other_hess, lambda_l2, !reverse);
         if (gain > best_gain) {
-          take(gain, side_grad.data(), side_hess, other_hess, count, !reverse);
+          take(gain, side_grad.data(), side_hess, other_hess, side_units, count, !reverse);
           out->threshold = static_cast<uint32_t>(threshold);
           out->default_left = reverse;
         }
@@ -507,9 +529,12 @@ inline void FindBestSplitForFeatureReg(
   }
   const double side_hess = std::max(0.0, best_side_hess - eps);
   const double other_hess = std::max(0.0, best_other_hess - eps);
+  const double other_units = std::max(0.0, parent_hess_raw - best_side_units);
   const data_size_t other_count = num_data - best_side_count;
   out->left_sum_hessian = scanned_left ? side_hess : other_hess;
   out->right_sum_hessian = scanned_left ? other_hess : side_hess;
+  out->left_sum_hessian_int = scanned_left ? best_side_units : other_units;
+  out->right_sum_hessian_int = scanned_left ? other_units : best_side_units;
   out->left_count = scanned_left ? best_side_count : other_count;
   out->right_count = scanned_left ? other_count : best_side_count;
   out->left_sum_grad = scanned_left ? best_grad : other_grad;

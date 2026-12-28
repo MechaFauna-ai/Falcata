@@ -78,6 +78,8 @@ class SerialTreeLearner: public TreeLearner {
 
   void ResetConfig(const Config* config) override;
 
+  void ResetAfterFailedFirstIter() override;
+
   void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
     col_sampler_.SetAllowedFeatures(allowed_raw_mask);
   }
@@ -578,6 +580,7 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<score_t> cpu_quant_hessians_;
   int next_quant_ef_slot_ = -1;
   double quant_hessian_ridge_ = 0.0;
+  double cpu_scalar_quant_hess_scale_ = 0.0;
 
   /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
   int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;

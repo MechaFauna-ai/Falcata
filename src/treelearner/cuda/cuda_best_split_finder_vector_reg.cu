@@ -282,7 +282,10 @@ __device__ void FindCategorical(
   __shared__ data_size_t best_side_count;
   const int tid = static_cast<int>(threadIdx.x);
   const int T = args.num_planes;
-  const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
+  constexpr bool kQuantized = HIST != kHistFP64;
+  const double cnt_factor = kQuantized
+      ? (total_hess_units > 0.0 ? static_cast<double>(num_data) / total_hess_units : 0.0)
+      : (static_cast<double>(num_data) / sum_hessians);
   const double min_gain_shift = node.min_gain_shift;
   const int bin_start = 1 - task->mfb_offset;
   const int bin_end = task->num_bin - task->mfb_offset;
@@ -300,8 +303,9 @@ __device__ void FindCategorical(
       1 + vector_leaf_key::Draw(args.extra_seed_key, node_key, real_feature, static_cast<int>(task->num_bin) - 1) : -1;
     if (tid >= bin_start && tid < bin_end && (!args.extra_trees || tid + task->mfb_offset == rand_bin)) {
       const unsigned int bin = hist_base + static_cast<unsigned int>(tid);
-      const double hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
-      const data_size_t cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
+      const double hess_units = BinHess<HIST>(node.hist[0], bin);
+      const double hess = hess_units * hess_scale;
+      const data_size_t cnt = static_cast<data_size_t>(CUDARoundInt((kQuantized ? hess_units : hess) * cnt_factor));
       c = Children{hess + kEpsilon, sum_hessians - hess - kEpsilon, cnt, num_data - cnt};
       #pragma unroll 1
       for (int t = 0; t < T; ++t) {
@@ -356,8 +360,9 @@ __device__ void FindCategorical(
   uint64_t sort_key = kOrderedUint64Invalid;
   if (tid >= bin_start && tid < bin_end) {
     const unsigned int bin = hist_base + static_cast<unsigned int>(tid);
-    const double hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
-    if (CUDARoundInt(hess * cnt_factor) >= args.cat_smooth && hess + args.cat_smooth > 0.0) {
+    const double hess_units = BinHess<HIST>(node.hist[0], bin);
+    const double hess = hess_units * hess_scale;
+    if (CUDARoundInt((kQuantized ? hess_units : hess) * cnt_factor) >= args.cat_smooth && hess + args.cat_smooth > 0.0) {
       double grad_sum = 0.0;
       double own_ratios = 0.0;
       #pragma unroll 1
@@ -420,9 +425,10 @@ __device__ void FindCategorical(
           continue;
         }
         const unsigned int bin = hist_base + static_cast<unsigned int>(sorted_bins[i]);
-        const double bin_hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
+        const double bin_hess_units = BinHess<HIST>(node.hist[0], bin);
+        const double bin_hess = bin_hess_units * hess_scale;
         hess += bin_hess;
-        cnt += static_cast<data_size_t>(CUDARoundInt(bin_hess * cnt_factor));
+        cnt += static_cast<data_size_t>(CUDARoundInt((kQuantized ? bin_hess_units : bin_hess) * cnt_factor));
         #pragma unroll 1
         for (int t = 0; t < T; ++t) {
           rows[(1 + t) * kRowStride + tid] += BinGrad<HIST>(node.hist[t], bin);
@@ -510,8 +516,9 @@ __device__ void FindCategorical(
     unsigned int bin = 0;
     if (in_scan) {
       bin = hist_base + static_cast<unsigned int>(sorted_bins[dir == 0 ? tid : used_bin - 1 - tid]);
-      hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
-      cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
+      const double hess_units = BinHess<HIST>(node.hist[0], bin);
+      hess = hess_units * hess_scale;
+      cnt = static_cast<data_size_t>(CUDARoundInt((kQuantized ? hess_units : hess) * cnt_factor));
     }
     #pragma unroll 1
     for (int t = 0; t < T; ++t) {
@@ -660,8 +667,11 @@ __device__ void FindLocalImputation(
   if (!any_observed) {
     return;
   }
+  constexpr bool kQuantized = HIST != kHistFP64;
   const int num_thresholds = num_bin - (zero_missing ? 1 : 2);
-  const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
+  const double cnt_factor = kQuantized
+      ? (total_hess_units > 0.0 ? static_cast<double>(num_data) / total_hess_units : 0.0)
+      : (static_cast<double>(num_data) / sum_hessians);
   const bool missing_left = static_cast<double>(tid) >= imputed_bin;
   bool found = false;
   double gain = node.min_gain_shift;
@@ -682,7 +692,7 @@ __device__ void FindLocalImputation(
         }
       }
       Children c = children(rows[tid], 0);
-      left_count = static_cast<data_size_t>(CUDARoundInt(c.side_hess * cnt_factor));
+      left_count = static_cast<data_size_t>(CUDARoundInt((kQuantized ? rows[tid] : c.side_hess) * cnt_factor));
       c = children(rows[tid], left_count);
       if (left_count >= args.min_data_in_leaf && c.other_count >= args.min_data_in_leaf &&
           c.side_hess >= args.min_sum_hessian_in_leaf && c.other_hess >= args.min_sum_hessian_in_leaf) {
@@ -751,7 +761,9 @@ __device__ void FindBestSplitVectorReg(
     static_cast<double>(static_cast<int32_t>(leaf_planes[0].sum_of_gradients_hessians & 0xffffffffLL)) :
     leaf_planes[0].sum_of_hessians + 2 * kEpsilon;
   const double sum_hessians = total_hess * hess_scale;
-  const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
+  const double cnt_factor = kQuantized
+      ? (total_hess > 0.0 ? static_cast<double>(num_data) / total_hess : 0.0)
+      : (static_cast<double>(num_data) / sum_hessians);
 
   if (tid < static_cast<unsigned int>(T)) {
     const CUDALeafSplitsStruct& plane = leaf_planes[tid];
@@ -852,7 +864,7 @@ __device__ void FindBestSplitVectorReg(
   const bool has_tail = restore_head && num_bin > blockDim.x;
   const unsigned int tail_bin = task->hist_offset + num_bin - 2u;
   // a side's count is the sum of its bins' rounded counts, as in the CPU search
-  data_size_t bin_count = static_cast<data_size_t>(CUDARoundInt(bin_hess * hess_scale * cnt_factor));
+  data_size_t bin_count = static_cast<data_size_t>(CUDARoundInt(bin_hess * (kQuantized ? 1.0 : hess_scale) * cnt_factor));
   if (restore_head) {
     __syncthreads();
     if (tid == 0) {
@@ -863,7 +875,7 @@ __device__ void FindBestSplitVectorReg(
       if (has_tail) {
         head_hess -= BinHess<HIST>(node.hist[0], tail_bin);
       }
-      bin_count = static_cast<data_size_t>(CUDARoundInt(head_hess * hess_scale * cnt_factor));
+      bin_count = static_cast<data_size_t>(CUDARoundInt(head_hess * (kQuantized ? 1.0 : hess_scale) * cnt_factor));
     } else if (skip_sum) {
       bin_count = 0;
     }

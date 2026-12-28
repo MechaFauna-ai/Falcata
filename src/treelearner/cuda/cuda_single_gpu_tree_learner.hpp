@@ -319,6 +319,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       cuda_gradient_discretizer_->SetRandomSeed(seed);
     }
   }
+  void ResetAfterFailedFirstIter() override;
   /*! \brief Lightweight member-switch rebind when two members share an identical tree-learner config key:
    *  clears per-chain prefill/leaf hints, rebinds config_ and col_sampler_ (refreshing feature_fraction_seed),
    *  and keeps histogram/partition allocations and captured CUDA graphs hot across same-family folds. */
@@ -522,6 +523,15 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     CUDALeafSplitsStruct* larger_slot;
   };
 
+  struct TreeCounters {
+    uint64_t trees = 0;
+    uint64_t bynode = 0;
+    int discretizer = 0;
+    uint32_t extra_trees = 0;
+    uint64_t oblivious = 0;
+    uint64_t honest = 0;
+    uint64_t sparse_oblique = 0;
+  };
   struct AsyncTrainState {
     enum class Phase {
       kNone,
@@ -567,6 +577,14 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     HybridPendingPair sel_root_pair{};
     ObliviousWholeState oblivious_state{};
     bool honest_for_this_tree = false;
+    // Saved per-tree entry state for classic retry if an async batched/selective/device-level
+    // tree commits an empty-side split (row weights + permissive leaf limits).
+    TreeCounters saved_counters{};
+    const score_t* saved_gradients = nullptr;
+    const score_t* saved_hessians = nullptr;
+    int saved_quant_ef_slot = -1;
+    bool saved_has_tree_sample = false;
+    std::vector<int> saved_tree_sample;
   };
 
   /*! \brief Pre-ensure chunked leaf-value arena slab capacity before launching a concurrent wave
@@ -608,15 +626,6 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  the feature_fraction_bylevel draws), the tree part of the bynode node keys (bynode) and the
    *  quantized discretizer's tree counter (stochastic rounding noise, error-feedback slot). Sequential training
    *  advances each by one per tree; the forest trainer gives every tree the values sequential training would. */
-  struct TreeCounters {
-    uint64_t trees = 0;
-    uint64_t bynode = 0;
-    int discretizer = 0;
-    uint32_t extra_trees = 0;
-    uint64_t oblivious = 0;
-    uint64_t honest = 0;
-    uint64_t sparse_oblique = 0;
-  };
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);
   bool bynode_keyed() const { return bynode_keyed_; }
@@ -748,8 +757,21 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   // Apply a split (device CUDASplitInfo + host-known feature/threshold) to the tree
   // and the data partition. Shared by the main loop and the forced-split pre-pass.
-  // Returns the new (right) leaf index.
-  int ApplySplit(CUDATree* tree, const CUDASplitInfo* best_split_info, const int leaf_index);
+  // Partitions first and undoes any split that leaves an empty child, returning -1
+  // without mutating the tree, constraints, or CEGB state. Returns the new (right)
+  // leaf index on commit.
+  int ApplySplit(CUDATree* tree, const CUDASplitInfo* best_split_info, const int leaf_index,
+                 const CUDASplitInfo* host_monotone_split = nullptr);
+  // Check whether any leaf in a grown tree has 0 real rows (when the root is non-empty).
+  bool HasEmptyLeafInTree(const CUDATree* tree, data_size_t root_count) const;
+  // Reset per-tree partition, histogram, leaf-split, and tree state so a tree whose
+  // batched/selective/device-level path hit an empty split can be re-grown via the
+  // classic per-split loop with UndoEmptySplit, preserving the same by-tree feature
+  // sample and quantized gradients.
+  void ResetTreeStateForClassicRetry(CUDATree* tree);
+  // Rebuild an async (multiclass concurrent) tree on the classic per-split loop when a
+  // batched/selective/device-level growth produced an empty child leaf.
+  Tree* RetryAsyncTreeClassic(AsyncTrainState* state, bool needs_to_host);
   // cuda_plan key split_counts_early: when the previous level's readback returned before its partition kernels and
   // tree record finished (ApplyInFlight), order the histogram stream after the partition and the finder's stream
   // after the record, and clear the flag; nothing otherwise
@@ -1819,6 +1841,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool count_hist_logged_ = false;
   // a tree started and not completed (Train threw): the next Train resets what it would take from it
   bool tree_in_progress_ = false;
+  // One-shot override forcing Train() to bypass hybrid/selective/device-level paths and run the
+  // classic per-split loop (used when an async tree retries after detecting an empty leaf).
+  bool force_classic_growth_once_ = false;
+  // One-shot flag instructing BeforeTrain() to reuse the already-discretized gradient/hessian
+  // buffer on classic retry so quant_ef residuals are not applied twice.
+  bool reuse_discretized_gradients_once_ = false;
   // FALCATA_TEST_FOREST_ABORT_TREE: trees the booster learner started in forest mode, and whether the hook fired
   int forest_main_trees_started_ = 0;
   bool injected_tree_failure_ = false;

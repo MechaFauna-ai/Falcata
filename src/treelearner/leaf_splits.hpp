@@ -243,6 +243,9 @@ class LeafSplits {
   /*! \brief Get sum of Hessians of current leaf */
   double sum_hessians() const { return sum_hessians_; }
 
+  /*! \brief Scale sum of Hessians in place (e.g. dequantize exact integer quantized sums) */
+  void ScaleSumHessians(double factor) { sum_hessians_ *= factor; }
+
   /*! \brief Get sum of discretized gradients and Hessians of current leaf */
   int64_t int_sum_gradients_and_hessians() const { return int_sum_gradients_and_hessians_; }
 

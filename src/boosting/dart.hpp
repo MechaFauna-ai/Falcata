@@ -169,6 +169,16 @@ class DART: public GBDT {
   }
 
  protected:
+  void OnFirstIterRollback() override {
+    if (config_ != nullptr) {
+      random_for_drop_ = Random(config_->drop_seed);
+    }
+    sum_weight_ = 0.0f;
+    tree_weight_.clear();
+    drop_index_.clear();
+    is_update_score_cur_iter_ = false;
+  }
+
   /*!
   * \brief select dropped tree indices and compute shrinkage_rate_ for this iteration
   */

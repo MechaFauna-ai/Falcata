@@ -140,6 +140,14 @@ class CUDAGradientDiscretizer: public GradientDiscretizer, public NCCLInfo {
    *  follow, as the error-feedback residuals are in units of the old bins */
   void SetNumGradQuantBins(const int num_grad_quant_bins) { num_grad_quant_bins_ = num_grad_quant_bins; }
   void SetIteration(const int iter) { iter_ = iter; }
+
+  /*! \brief Reset quantization iteration counter and error-feedback residuals after a failed first iteration. */
+  void ResetState() {
+    iter_ = 0;
+    if (error_feedback_ && ef_residuals_.Size() > 0) {
+      SetCUDAMemory<int8_t>(ef_residuals_.RawData(), 0, ef_residuals_.Size(), __FILE__, __LINE__);
+    }
+  }
   void SetRandomSeed(const int random_seed) { random_seed_ = random_seed; }
 
   // Error-feedback accumulation (fixed-point only). num_slots = trees per
