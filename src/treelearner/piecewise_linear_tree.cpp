@@ -264,7 +264,7 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
     // winning split's sc_l / sc_r computed over the exact same capped recent ancestor basis).
     // 1. Determine per-node sampled candidate features.
     std::vector<int> eval_feats;
-    if (config->feature_fraction_bynode < 1.0) {
+    if (col_sampler->node_sampling()) {
       const auto node_mask = col_sampler->GetByNode(tree, leaf_id);
       eval_feats.reserve(bytree_feats.size());
       for (int f : bytree_feats) {
@@ -554,6 +554,7 @@ void PiecewiseLinearTreeCPU::Train(const Dataset* train_data,
                             bitset_inner.data(), static_cast<int>(bitset_inner.size()),
                             false, right_leaf);
     }
+    col_sampler->SplitNode(best_leaf, right_leaf);
 
     std::vector<int> child_ancestor;
     BuildBasisForFeature(parent.ancestors, inner_f, !win.is_categorical, max_basis, &child_ancestor);

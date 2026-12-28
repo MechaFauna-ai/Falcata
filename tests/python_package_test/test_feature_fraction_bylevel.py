@@ -1,0 +1,543 @@
+"""feature_fraction_bylevel (alias colsample_bylevel): one feature sample per tree depth.
+
+The reference is an independent Python port of the sampler's definition: which features a node may split on follows
+from the seed, the tree's index, the depth and the node's path from the root. Every split of a trained model is held
+against it, so a training route that ignored the option, or counted depths or trees in another way, fails here. The
+samples nest as in XGBoost: tree sample > level sample > node sample.
+"""
+
+import multiprocessing as mp
+import os
+import socket
+
+import numpy as np
+import pytest
+
+import falcata as flc
+
+CUDA = os.environ.get("TASK", "") == "cuda"
+needs_cuda = pytest.mark.skipif(not CUDA, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
+DEVICES = ["cpu", pytest.param("cuda", marks=needs_cuda)]
+NUM_FEATURES = 40
+M64 = (1 << 64) - 1
+
+
+# ---- the reference sampler ----
+def _mix(z):
+    z = (z + 0x9E3779B97F4A7C15) & M64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M64
+    return z ^ (z >> 31)
+
+
+class _Random:
+    def __init__(self, seed):
+        self.x = seed & 0xFFFFFFFF
+
+    def _next(self):
+        self.x = (214013 * self.x + 2531011) & 0xFFFFFFFF
+        return self.x
+
+    def sample(self, n, k):
+        if k > n or k <= 0:
+            return []
+        if k == n:
+            return list(range(n))
+        if k > 1 and k > n / np.log2(k):
+            out = []
+            for i in range(n):
+                if ((self._next() >> 16) & 0x7FFF) / 32768.0 < (k - len(out)) / (n - i):
+                    out.append(i)
+            return out
+        chosen = set()
+        for r in range(n - k, n):
+            v = (self._next() & 0x7FFFFFFF) % (r + 1)
+            chosen.add(r if v in chosen else v)
+        return sorted(chosen)
+
+
+def _count(n, fraction):
+    return max(int(n * fraction + 0.5), min(1, n))
+
+
+class Reference:
+    """The samples of a run: feature_fraction_seed, the three fractions and the number of features."""
+
+    def __init__(self, seed, num_features, bytree=1.0, bylevel=1.0, bynode=1.0, num_trees=100):
+        self.seed, self.bylevel, self.bynode = seed, bylevel, bynode
+        stream = _Random(seed)
+        count = _count(num_features, bytree)
+        if bytree >= 1.0:
+            self.trees = [list(range(num_features))] * num_trees
+        else:
+            stream.sample(num_features, count)  # drawn when the learner takes its data
+            self.trees = [stream.sample(num_features, count) for _ in range(num_trees)]
+
+    def _draw(self, key, pool, fraction):
+        rng = _Random(_mix(_mix(self.seed) ^ key) >> 32)
+        return [pool[i] for i in rng.sample(len(pool), _count(len(pool), fraction))]
+
+    def level(self, tree, depth):
+        return self._draw(
+            _mix(_mix(tree ^ 0xA54FF53A5F1D36F1) ^ depth),
+            self.trees[tree],
+            self.bylevel,
+        )
+
+    def node(self, tree, path):
+        key = _mix(tree ^ 0x3C6EF372FE94F82B)
+        for side in path:
+            key = _mix(key ^ (0x6A09E667F3BCC908 if side == "L" else 0xBB67AE8584CAA73B))
+        return self._draw(key, self.level(tree, len(path)), self.bynode)
+
+
+def _splits(tree):
+    """(path from the root, features the node splits on) of every internal node of a dumped tree."""
+    stack = [("", tree["tree_structure"])]
+    while stack:
+        path, node = stack.pop()
+        if "split_feature" not in node:
+            continue
+        features = node.get("oblique_features") or [node["split_feature"]]
+        yield (
+            path,
+            [int(f) for f in (features if isinstance(features, list) else [features])],
+        )
+        stack += [(path + "L", node["left_child"]), (path + "R", node["right_child"])]
+
+
+def _check_model(booster, reference, oblivious=False, tree_index=lambda i: i):
+    count = 0
+    for i, tree in enumerate(booster.dump_model()["tree_info"]):
+        t = tree_index(i)
+        for path, features in _splits(tree):
+            allowed = set(reference.node(t, "L" * len(path) if oblivious else path))
+            assert allowed <= set(reference.level(t, len(path))) <= set(reference.trees[t])
+            assert set(features) <= allowed, f"tree {t}, node '{path}': {features} not in {sorted(allowed)}"
+            count += 1
+    return count
+
+
+def _data(rows=3000, num_features=NUM_FEATURES, seed=5):
+    # every feature carries the same weight, so what a node splits on depends on what it may search
+    rng = np.random.default_rng(seed)
+    X = rng.standard_normal((rows, num_features))
+    y = X.sum(axis=1) + 0.3 * rng.standard_normal(rows)
+    return X, y
+
+
+def _strip(booster):
+    return booster.model_to_string().split("\nparameters:")[0]
+
+
+BASE = {
+    "objective": "regression",
+    "min_data_in_leaf": 5,
+    "verbose": -1,
+    "feature_fraction_seed": 11,
+    "num_threads": 4,
+}
+LEVELS = {"num_leaves": 31, "max_depth": 5}
+FRACTIONS = [(1.0, 0.3, 1.0), (0.6, 0.5, 0.5), (1.0, 0.25, 0.1)]
+# name: (devices, params, oblivious)
+ROUTES = {
+    "leafwise": ("cpu cuda", {"num_leaves": 31}, False),
+    "depth_limited": ("cpu cuda", LEVELS, False),
+    "quantized": ("cpu cuda", {"num_leaves": 31, "use_quantized_grad": True}, False),
+    "quantized_depth_limited": (
+        "cpu cuda",
+        {**LEVELS, "use_quantized_grad": True},
+        False,
+    ),
+    "fixedpoint": ("cuda", {**LEVELS, "quant_mode": "fixedpoint"}, False),
+    "deep": ("cuda", {"num_leaves": 511, "max_depth": 9, "min_data_in_leaf": 1}, False),
+    "row_wise": ("cpu", {"num_leaves": 31, "force_row_wise": True}, False),
+    "col_wise": ("cpu", {"num_leaves": 31, "force_col_wise": True}, False),
+    "small_pool": ("cpu", {"num_leaves": 31, "histogram_pool_size": 0.05}, False),
+    "host_masks": (
+        "cuda",
+        {**LEVELS, "cuda_plan": "auto,device_bynode_masks:off"},
+        False,
+    ),
+    "unkeyed_plan": (
+        "cuda",
+        {**LEVELS, "cuda_plan": "auto,level_bynode_masks:off"},
+        False,
+    ),
+    "no_device_tree": ("cuda", {**LEVELS, "cuda_plan": "auto,device_tree:off"}, False),
+    "no_hybrid": ("cuda", {"num_leaves": 31, "cuda_plan": "auto,hybrid:off"}, False),
+    "oblivious": ("cpu cuda", {"tree_growth": "oblivious", "max_depth": 5}, True),
+    "oblivious_quantized": (
+        "cpu cuda",
+        {"tree_growth": "oblivious", "max_depth": 5, "use_quantized_grad": True},
+        True,
+    ),
+    "sparse_oblique": (
+        "cpu cuda",
+        {"split_axis": "sparse_oblique", "num_leaves": 15},
+        False,
+    ),
+    "linear": ("cpu cuda", {"linear_tree": True, "num_leaves": 15}, False),
+    "piecewise_linear": (
+        "cpu cuda",
+        {"linear_tree": True, "linear_split_gain": True, "num_leaves": 15},
+        False,
+    ),
+    "monotone": (
+        "cpu cuda",
+        {"num_leaves": 31, "monotone_constraints": [1] * NUM_FEATURES},
+        False,
+    ),
+    "extra_trees": ("cpu cuda", {"num_leaves": 31, "extra_trees": True}, False),
+    "cegb": ("cpu cuda", {"num_leaves": 31, "cegb_penalty_split": 1e-6}, False),
+    "honest": ("cpu cuda", {"num_leaves": 15, "honest": True}, False),
+    "goss": ("cpu cuda", {"num_leaves": 31, "data_sample_strategy": "goss"}, False),
+    "bagging": (
+        "cpu cuda",
+        {"num_leaves": 31, "bagging_fraction": 0.3, "bagging_freq": 1},
+        False,
+    ),
+    "dart": ("cpu cuda", {"num_leaves": 31, "boosting": "dart"}, False),
+    "rf": (
+        "cpu cuda",
+        {**LEVELS, "boosting": "rf", "bagging_fraction": 0.6, "bagging_freq": 1},
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("fractions", FRACTIONS, ids=lambda f: "-".join(map(str, f)))
+@pytest.mark.parametrize(
+    ("device", "route"),
+    [
+        pytest.param(d, name, marks=[needs_cuda] if d == "cuda" else [])
+        for name, (devices, _, _) in ROUTES.items()
+        for d in devices.split()
+    ],
+)
+def test_every_route_searches_only_the_nodes_sample(device, route, fractions):
+    bytree, bylevel, bynode = fractions
+    _, extra, oblivious = ROUTES[route]
+    X, y = _data()
+    params = {
+        **BASE,
+        **extra,
+        "device_type": device,
+        "feature_fraction": bytree,
+        "colsample_bylevel": bylevel,
+        "feature_fraction_bynode": bynode,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 6)
+    reference = Reference(11, NUM_FEATURES, bytree, bylevel, bynode)
+    assert _check_model(booster, reference, oblivious) >= 12
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("quantized", [False, True])
+@pytest.mark.parametrize("shape", [{"num_leaves": 31}, LEVELS, {"num_leaves": 63, "max_depth": 8}])
+def test_cpu_and_cuda_draw_the_same_features(device, quantized, shape):
+    # one feature per node: the split names the draw, so matching the reference on both devices is equality of the draws
+    X, y = _data(seed=9)
+    params = {
+        **BASE,
+        **shape,
+        "device_type": device,
+        "use_quantized_grad": quantized,
+        "feature_fraction_bylevel": 0.2,
+        "feature_fraction_bynode": 0.1,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 8)
+    reference = Reference(11, NUM_FEATURES, 1.0, 0.2, 0.1)
+    assert len(reference.node(0, "")) == 1
+    assert _check_model(booster, reference) > 100
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("quantized", [False, True])
+def test_multiclass_counts_every_class_tree(device, quantized):
+    X, y = _data()
+    label = np.digitize(y, np.quantile(y, [0.33, 0.66]))
+    params = {
+        **BASE,
+        **LEVELS,
+        "objective": "multiclass",
+        "num_class": 3,
+        "device_type": device,
+        "use_quantized_grad": quantized,
+        "feature_fraction": 0.7,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.3,
+    }
+    booster = flc.train(params, flc.Dataset(X, label, params=params), 5)
+    assert _check_model(booster, Reference(11, NUM_FEATURES, 0.7, 0.3, 0.3)) > 100
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("growth", [LEVELS, {"num_leaves": 31}, {"tree_growth": "oblivious", "max_depth": 5}])
+def test_batched_ensemble_members_draw_as_their_own_boosters(device, growth):
+    X, y = _data()
+    params = {
+        **BASE,
+        **growth,
+        "device_type": device,
+        "feature_fraction": 0.7,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.3,
+    }
+    seeds = [3, 11, 12345]
+    ensemble = flc.Ensemble(
+        params=params,
+        members=[{"feature_fraction_seed": s} for s in seeds],
+        num_boost_round=5,
+    ).fit(flc.Dataset(X, y, params=params))
+    for seed, booster in zip(seeds, ensemble.boosters_, strict=True):
+        reference = Reference(seed, NUM_FEATURES, 0.7, 0.3, 0.3)
+        assert _check_model(booster, reference, "tree_growth" in growth) >= 20
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("bynode", [0.1, 1.0])
+def test_wide_node_histograms(device, bynode):
+    X, y = _data(rows=400, num_features=1500)
+    params = {
+        **BASE,
+        "num_leaves": 15,
+        "device_type": device,
+        "wide_bynode_histograms": True,
+        "feature_fraction_bylevel": 0.2,
+        "feature_fraction_bynode": bynode,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 4)
+    assert _check_model(booster, Reference(11, 1500, 1.0, 0.2, bynode)) > 20
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("bynode", [0.4, 1.0])
+def test_interaction_constraints_filter_the_level_sample(device, bynode):
+    X, y = _data()
+    groups = [list(range(20)), list(range(15, 40))]
+    params = {
+        **BASE,
+        "num_leaves": 31,
+        "device_type": device,
+        "interaction_constraints": groups,
+        "feature_fraction_bylevel": 0.5,
+        "feature_fraction_bynode": bynode,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 5)
+    reference = Reference(11, NUM_FEATURES, 1.0, 0.5, bynode)
+    count = 0
+    for t, tree in enumerate(booster.dump_model()["tree_info"]):
+        used = dict(_splits(tree))
+        for path, (feature,) in used.items():
+            branch = {used[path[:d]][0] for d in range(len(path))}
+            allowed = branch.union(*(g for g in groups if branch <= set(g)))
+            pool = [f for f in reference.level(t, len(path)) if f in allowed]
+            # the node's draw: as many as without constraints, out of what they leave of the level's sample
+            key = _mix(t ^ 0x3C6EF372FE94F82B)
+            for side in path:
+                key = _mix(key ^ (0x6A09E667F3BCC908 if side == "L" else 0xBB67AE8584CAA73B))
+            cnt = min(len(pool), _count(len(reference.level(t, len(path))), bynode))
+            rng = _Random(_mix(_mix(11) ^ key) >> 32)
+            assert feature in [pool[i] for i in rng.sample(len(pool), cnt)]
+            count += 1
+    assert count > 50
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_categorical_features(device):
+    rng = np.random.default_rng(1)
+    X, y = _data()
+    X[:, ::2] = rng.integers(0, 12, size=X[:, ::2].shape)
+    y = y + X[:, ::2].sum(axis=1) % 3
+    params = {
+        **BASE,
+        **LEVELS,
+        "device_type": device,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.4,
+    }
+    data = flc.Dataset(X, y, params=params, categorical_feature=list(range(0, NUM_FEATURES, 2)))
+    assert _check_model(flc.train(params, data, 6), Reference(11, NUM_FEATURES, 1.0, 0.3, 0.4)) > 50
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_era_splitting(device):
+    X, y = _data()
+    params = {
+        **BASE,
+        "num_leaves": 15,
+        "device_type": device,
+        "era_split_mode": "mean",
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.4,
+    }
+    data = flc.Dataset(X, y, params=params, era=np.repeat(np.arange(4), len(y) // 4))
+    assert _check_model(flc.train(params, data, 5), Reference(11, NUM_FEATURES, 1.0, 0.3, 0.4)) > 30
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_reset_parameter_turns_it_on(device):
+    X, y = _data()
+    params = {**BASE, **LEVELS, "device_type": device}
+    schedule = flc.reset_parameter(feature_fraction_bylevel=[1.0] * 3 + [0.2] * 4)
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 7, callbacks=[schedule])
+    trees = booster.dump_model()["tree_info"]
+    reference = Reference(11, NUM_FEATURES, 1.0, 0.2)
+    used = [{f for _, (f,) in _splits(tree)} for tree in trees]
+    assert max(map(len, used[:3])) > 12
+    for t in range(3, 7):
+        for path, (feature,) in _splits(trees[t]):
+            assert feature in reference.level(t, len(path))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("quantized", [False, True])
+def test_default_changes_nothing(device, quantized):
+    X, y = _data()
+    for extra in ({}, {"feature_fraction": 0.5, "feature_fraction_bynode": 0.5}):
+        params = {
+            **BASE,
+            **LEVELS,
+            **extra,
+            "device_type": device,
+            "use_quantized_grad": quantized,
+        }
+        plain = flc.train(params, flc.Dataset(X, y, params=params), 5)
+        params["feature_fraction_bylevel"] = 1.0
+        assert _strip(flc.train(params, flc.Dataset(X, y, params=params), 5)) == _strip(plain)
+
+
+@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("device", DEVICES)
+def test_fuzz_against_the_reference(device, seed):
+    check_random_case(device, seed)
+
+
+def check_random_case(device, seed):
+    """One random configuration held against the reference (also run with other seeds outside the test suite)."""
+    rng = np.random.default_rng(1000 + seed)
+    p = int(rng.integers(1, 90))
+    n = int(rng.integers(300, 3000))
+    X = rng.standard_normal((n, p)).astype(rng.choice([np.float32, np.float64]))
+    y = X.sum(axis=1) + 0.3 * rng.standard_normal(n)
+    if rng.random() < 0.3:
+        X[rng.random(X.shape) < 0.2] = np.nan
+    if rng.random() < 0.3:
+        X[rng.random(X.shape) < 0.7] = 0.0
+    categorical = [int(f) for f in range(p) if rng.random() < 0.2] if rng.random() < 0.3 else []
+    for f in categorical:
+        X[:, f] = rng.integers(0, 9, n)
+    fractions = [float(rng.choice([1.0, rng.uniform(0.05, 1.0)])) for _ in range(3)]
+    if fractions[1] == 1.0:
+        fractions[1] = float(rng.uniform(0.05, 0.99))
+    ff_seed = int(rng.integers(0, 2**31 - 1))
+    params = {
+        "objective": "regression",
+        "device_type": device,
+        "feature_fraction_seed": ff_seed,
+        "feature_fraction": fractions[0],
+        "feature_fraction_bylevel": fractions[1],
+        "feature_fraction_bynode": fractions[2],
+        "min_data_in_leaf": int(rng.integers(1, 30)),
+        "max_bin": int(rng.choice([15, 63, 255])),
+        "num_threads": 4,
+        "verbose": -1,
+    }
+    growth = rng.choice(["leafwise", "levels", "oblivious"])
+    if growth == "leafwise":
+        params["num_leaves"] = int(rng.integers(2, 80))
+    else:
+        depth = int(rng.integers(1, 8))
+        params.update(max_depth=depth, num_leaves=2**depth)
+    if growth == "oblivious":
+        params["tree_growth"] = "oblivious"
+    if rng.random() < 0.5:
+        params["use_quantized_grad"] = True
+    if rng.random() < 0.3:
+        params.update(bagging_fraction=0.6, bagging_freq=1)
+    classes = 1
+    if rng.random() < 0.25:
+        classes = 3
+        y = np.digitize(y, np.quantile(y, [0.3, 0.7]))
+        params.update(objective="multiclass", num_class=classes)
+    weight = rng.uniform(0.1, 3.0, n) if rng.random() < 0.3 else None
+    data = flc.Dataset(X, y, weight=weight, params=params, categorical_feature=categorical).construct()
+    # the sampler draws among the features the dataset kept
+    kept = [f for f in range(p) if data.feature_num_bin(f) > 1]
+    booster = flc.train(params, data, int(rng.integers(1, 8)))
+    if len(kept) == p:
+        _check_model(booster, Reference(ff_seed, p, *fractions), growth == "oblivious")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"split_select_weights": [1.0] * NUM_FEATURES},
+        {"always_split_variables": [0]},
+        {"feature_groups": [0] * NUM_FEATURES},
+        {"tree_mode": "vector_leaf", "objective": "multiclass", "num_class": 3},
+    ],
+    ids=lambda e: next(iter(e)),
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_refused_combinations(device, extra):
+    X, y = _data(rows=500)
+    params = {**BASE, "device_type": device, "feature_fraction_bylevel": 0.5, **extra}
+    label = np.arange(len(y)) % 3 if "num_class" in extra else y
+    with pytest.raises(flc.basic.FalcataError, match="feature_fraction_bylevel"):
+        flc.train(params, flc.Dataset(X, label, params=params), 2)
+
+
+@pytest.mark.parametrize("value", [0.0, -0.1, 1.5])
+def test_range_is_checked(value):
+    X, y = _data(rows=200)
+    params = {**BASE, "colsample_bylevel": value}
+    with pytest.raises(flc.basic.FalcataError, match="feature_fraction_bylevel"):
+        flc.train(params, flc.Dataset(X, y, params=params), 1)
+
+
+def _parallel_worker(rank, ports, tree_learner, queue):
+    X, y = _data(rows=1200)
+    part = slice(rank * 600, (rank + 1) * 600)
+    params = {
+        **BASE,
+        "device_type": "cpu",
+        "num_leaves": 15,
+        "num_threads": 1,
+        "tree_learner": tree_learner,
+        "num_machines": 2,
+        "machines": ",".join(f"127.0.0.1:{p}" for p in ports),
+        "local_listen_port": ports[rank],
+        "feature_fraction": 0.7,
+        "feature_fraction_bylevel": 0.4,
+        "feature_fraction_bynode": 0.5,
+    }
+    # feature-parallel machines all hold every row
+    rows = slice(None) if tree_learner == "feature" else part
+    booster = flc.train(params, flc.Dataset(X[rows], y[rows], params=params), 4)
+    queue.put(_check_model(booster, Reference(11, NUM_FEATURES, 0.7, 0.4, 0.5)))
+
+
+@pytest.mark.parametrize("tree_learner", ["data", "voting", "feature"])
+def test_parallel_learners(tree_learner):
+    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(2)]
+    for s in socks:
+        s.bind(("127.0.0.1", 0))
+    ports = [s.getsockname()[1] for s in socks]
+    for s in socks:
+        s.close()
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    procs = [ctx.Process(target=_parallel_worker, args=(r, ports, tree_learner, queue)) for r in range(2)]
+    for proc in procs:
+        proc.start()
+    try:
+        counts = [queue.get(timeout=120) for _ in procs]
+    finally:
+        for proc in procs:
+            proc.join(timeout=30)
+            if proc.is_alive():  # this test's own hung worker
+                proc.terminate()
+                proc.join()
+    assert counts[0] == counts[1] > 20

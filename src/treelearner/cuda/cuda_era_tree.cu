@@ -1489,7 +1489,7 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
 
       // Resolve by-node feature subsample if configured (always advance col_sampler identically on every rank!).
       h_eval_slots.clear();
-      if (config->feature_fraction_bynode < 1.0) {
+      if (col_sampler->node_sampling()) {
         const auto bynode = col_sampler->GetByNode(tree, leaf_idx);
         for (int inner_f = 0; inner_f < num_features; ++inner_f) {
           if (inner_f < static_cast<int>(bynode.size()) && bynode[static_cast<size_t>(inner_f)] != 0 &&
@@ -1645,6 +1645,7 @@ void CUDAEraTreeTrainer::Train(const Dataset* train_data,
       host_splits.push_back(std::move(s));
 
       const int right_leaf = static_cast<int>(leaves.size());
+      col_sampler->SplitNode(best_leaf, right_leaf);
       const int parent_slot = cur.hist_slot;
       int left_slot = 0;
       int right_slot = 0;

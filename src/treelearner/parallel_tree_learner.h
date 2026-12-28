@@ -39,11 +39,13 @@ inline void CheckParallelConfigAgrees(const Config& config, bool voting) {
     return out;
   };
   static const char* const kNames[] = {"tree_learner", "num_leaves", "max_depth", "max_cat_threshold", "top_k",
-                                       "feature_fraction", "feature_fraction_bynode", "feature_fraction_seed",
+                                       "feature_fraction", "feature_fraction_bylevel", "feature_fraction_bynode",
+                                       "feature_fraction_seed",
                                        "min_data_in_leaf"};
   const int64_t values[] = {voting ? 2 : 1, config.num_leaves, config.max_depth, config.max_cat_threshold,
                             voting ? config.top_k : 0, bits(config.feature_fraction),
-                            bits(config.feature_fraction_bynode), config.feature_fraction_seed,
+                            bits(config.feature_fraction_bylevel), bits(config.feature_fraction_bynode),
+                            config.feature_fraction_seed,
                             config.min_data_in_leaf};
   constexpr int kNum = sizeof(values) / sizeof(values[0]);
   std::vector<int64_t> local(2 * kNum), global(2 * kNum);

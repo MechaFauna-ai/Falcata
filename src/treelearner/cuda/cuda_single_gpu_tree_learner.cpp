@@ -320,7 +320,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   }
   cuda_data_partition_->Init();
 
-  select_features_by_node_ = !config_->interaction_constraints_vector.empty() || config_->feature_fraction_bynode < 1.0;
+  select_features_by_node_ = !config_->interaction_constraints_vector.empty() || SamplesNodeFeatures(*config_);
   // hybrid level-batched growth is on by default; cuda_plan=auto,hybrid:off
   // falls back to the classic one-split-at-a-time leaf-wise loop everywhere
   use_hybrid_growth_ = FalcataPlan::Get().hybrid;
@@ -366,11 +366,12 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   // cuda_plan key level_bynode_masks: feature_fraction_bynode < 1 without interaction constraints draws keyed
   // per-node masks in every flow, and the level flows take them (LevelFlowsTakeNodeMasks); interaction constraints
   // keep the shared-stream draws and the per-split loop
-  bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && config_->feature_fraction_bynode < 1.0 &&
+  bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && SamplesNodeFeatures(*config_) &&
     config_->interaction_constraints_vector.empty();
   bynode_level_masks_ = bynode_keyed_ && vec_num_targets_ <= 1;
   cuda_best_split_finder_->EnableLevelNodeMasks(bynode_level_masks_);
   bynode_tree_count_ = 0;
+  tree_count_ = 0;
   // Wire the histogram subtraction completion events into the best split finder so
   // per-leaf FindBestSplits kernels are ordered after histogram subtraction
   // via cudaStreamWaitEvent instead of per-split device syncs.
@@ -2556,7 +2557,7 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
   }
   if (select_features_by_node_) {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "interaction constraints or feature_fraction_bynode.");
+               "interaction constraints, feature_fraction_bynode or feature_fraction_bylevel.");
   }
   if (!config_->forcedsplits_filename.empty() ||
       (forced_split_json_ != nullptr && !forced_split_json_->is_null())) {
@@ -4522,7 +4523,7 @@ DeviceTreeReason CUDASingleGPUTreeLearner::DeviceTreeRefusal() const {
   if (debug.debug || debug.dump || (debug.bynode && select_features_by_node_)) {
     return R::kDebugHook;
   }
-  const bool bynode_unkeyed_by_key = config_->feature_fraction_bynode < 1.0 &&
+  const bool bynode_unkeyed_by_key = SamplesNodeFeatures(*config_) &&
     config_->interaction_constraints_vector.empty() && !plan.level_bynode_masks;
   if (!plan.hybrid || !plan.device_levels || !plan.device_tree || bynode_unkeyed_by_key ||
       (bynode_keyed_ && !plan.device_bynode_masks) || (!config_->use_quantized_grad && !use_hybrid_one_sync_)) {
@@ -4657,6 +4658,8 @@ void CUDASingleGPUTreeLearner::BeginDeviceBynode() {
   CHECK_GE(GrowthMaxDepth(), 1);
   CHECK_LE(GrowthMaxDepth(), 30);
   const int slots = static_cast<int>(std::min<int64_t>(config_->num_leaves, int64_t{1} << GrowthMaxDepth())) + 2;
+  // feature_fraction_bylevel: every depth a node of the tree can have brings its own candidates, as many each
+  const int num_depths = col_sampler_.level_sampling() ? GrowthMaxDepth() + 1 : 1;
   const ColSampler::KeyedNodeSample shape = col_sampler_.GetByNodeKeyedShape(&bynode_candidates_scratch_);
   CHECK_LE(shape.num_candidates, num_features);
   std::vector<int>& sample = bynode_sample_scratch_;
@@ -4664,6 +4667,11 @@ void CUDASingleGPUTreeLearner::BeginDeviceBynode() {
                  static_cast<int>(static_cast<uint32_t>(shape.seed_mix)),
                  static_cast<int>(static_cast<uint32_t>(shape.seed_mix >> 32))});
   sample.insert(sample.end(), bynode_candidates_scratch_.begin(), bynode_candidates_scratch_.end());
+  for (int depth = 1; depth < num_depths; ++depth) {
+    CHECK_EQ(col_sampler_.GetByNodeKeyedShape(&bynode_candidates_scratch_, depth).num_candidates, shape.num_candidates);
+    sample.insert(sample.end(), bynode_candidates_scratch_.begin(), bynode_candidates_scratch_.end());
+  }
+  const int depth_stride = num_depths > 1 ? shape.num_candidates : 0;
   cudaStream_t find_stream = cuda_best_split_finder_->find_stream();
   CUDADeviceBynodeConfig& cfg = device_bynode_cfg_;
   const int num_tasks = cuda_best_split_finder_->num_tasks();
@@ -4674,6 +4682,7 @@ void CUDASingleGPUTreeLearner::BeginDeviceBynode() {
   // host_bynode_sample_ holds the sample size the static tables were built for (its [1]) until a rebuild clears it
   const bool rebuild = cfg.rows == nullptr || cfg.num_slots != slots || cfg.num_features != num_features ||
     cfg.num_tasks != num_tasks || host_bynode_sample_.size() < 5 || host_bynode_sample_[1] != shape.num_sampled ||
+    cfg.depth_stride != depth_stride || cuda_bynode_sample_.Size() < sample.size() ||
     bynode_row_slots_ != row_slots || (cfg.table != nullptr) != chunked;
   if (rebuild) {
     std::vector<int> task_inner;
@@ -4720,7 +4729,8 @@ void CUDASingleGPUTreeLearner::BeginDeviceBynode() {
     } else {
       SetCUDAMemory<uint64_t>(cuda_bynode_keys_.RawData(), 0, 2 * static_cast<size_t>(slots), __FILE__, __LINE__);
     }
-    cuda_bynode_sample_.Resize(5 + static_cast<size_t>(num_features));
+    cuda_bynode_sample_.Resize(std::max(sample.size(), 5 + static_cast<size_t>(num_features)));
+    cfg.depth_stride = depth_stride;
     cuda_bynode_task_inner_.Resize(static_cast<size_t>(std::max(1, num_tasks)));
     if (num_tasks > 0) {
       if (multiclass_stream_active_) {
@@ -4985,10 +4995,13 @@ void CUDASingleGPUTreeLearner::PlanDeviceTreeChunks(const CUDATree* tree) {
     std::vector<int> candidates;
     std::vector<int> task_inner;
     int max_tasks = 0;
-    cuda_best_split_finder_->NodeTaskTables(col_sampler_.GetByNodeKeyedShape(&candidates).num_sampled, &task_inner,
-                                            &max_tasks);
+    const ColSampler::KeyedNodeSample shape = col_sampler_.GetByNodeKeyedShape(&candidates);
+    cuda_best_split_finder_->NodeTaskTables(shape.num_sampled, &task_inner, &max_tasks);
+    // feature_fraction_bylevel: one candidate list per depth
+    const size_t num_candidates = !col_sampler_.level_sampling() ? num_features :
+      std::max(num_features, static_cast<size_t>(num_levels + 1) * static_cast<size_t>(shape.num_candidates));
     bynode_fixed = (slots * sizeof(int8_t*) + 255) / 256 * 256 + 2 * slots * sizeof(int) +
-      2 * slots * sizeof(uint64_t) + (5 + num_features + task_inner.size()) * sizeof(int);
+      2 * slots * sizeof(uint64_t) + (5 + num_candidates + task_inner.size()) * sizeof(int);
     bynode_per_slot = num_features + static_cast<size_t>(std::max(1, max_tasks)) * sizeof(int);
     bynode_cap = DeviceTreeBynodeChunkCap(static_cast<int64_t>(slots), max_tasks, pairs);
   }
@@ -8237,6 +8250,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     } else {
       col_sampler_.ResetByTree();
     }
+    col_sampler_.BeginTree(tree_count_++);
     return cuda_wide_tree_learner_->Train(gradients, hessians, &col_sampler_, boosting_on_cuda_);
   }
   // a forest slot sharing the booster learner's views follows a regime it chose anew since (a parameter reset)
@@ -8280,13 +8294,15 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   global_timer.Start("CUDASingleGPUTreeLearner::BeforeTrain");
   BeforeTrain();
   global_timer.Stop("CUDASingleGPUTreeLearner::BeforeTrain");
+  col_sampler_.BeginTree(tree_count_++);
   if (bynode_keyed_) {
     // cuda_plan key level_bynode_masks: the root's node key names the tree (this learner's tree count); every
     // other node's key follows from its path (BynodeKeySplit)
     if (bynode_node_key_.size() < static_cast<size_t>(config_->num_leaves) + 2) {
       bynode_node_key_.resize(static_cast<size_t>(config_->num_leaves) + 2, 0);
     }
-    bynode_node_key_[0] = ColSampler::MixKey(bynode_tree_count_ ^ 0x3C6EF372FE94F82BULL);
+    bynode_node_key_[0] = col_sampler_.level_sampling() ? col_sampler_.node_key(0) :
+      ColSampler::MixKey(bynode_tree_count_ ^ 0x3C6EF372FE94F82BULL);
     ++bynode_tree_count_;
   }
   hybrid_map_final_written_ = false;
@@ -10123,7 +10139,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   }
   // per-node feature selection was decided once in Init: a reset that adds or removes interaction constraints or
   // changes feature_fraction_bynode was ignored (the CPU learner's ColSampler takes it, #522)
-  select_features_by_node_ = !config_->interaction_constraints_vector.empty() || config_->feature_fraction_bynode < 1.0;
+  select_features_by_node_ = !config_->interaction_constraints_vector.empty() || SamplesNodeFeatures(*config_);
   use_monotone_constraints_ = !config_->monotone_constraints.empty();
   use_monotone_intermediate_ = use_monotone_constraints_ &&
     (config_->monotone_constraints_method == std::string("intermediate"));
@@ -10155,7 +10171,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   if (!config_->monotone_constraints.empty() || CostEfficientGradientBoosting::IsEnable(config_)) {
     use_hybrid_growth_ = false;
   }
-  bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && config_->feature_fraction_bynode < 1.0 &&
+  bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && SamplesNodeFeatures(*config_) &&
     config_->interaction_constraints_vector.empty();
   bynode_level_masks_ = bynode_keyed_ && vec_num_targets_ <= 1;
   if (vec_num_targets_ > 1) {
@@ -10215,6 +10231,7 @@ void CUDASingleGPUTreeLearner::PresizeLevelBuffers() {
 
 CUDASingleGPUTreeLearner::TreeCounters CUDASingleGPUTreeLearner::tree_counters() const {
   TreeCounters counters;
+  counters.trees = tree_count_;
   counters.bynode = bynode_tree_count_;
   counters.discretizer = cuda_gradient_discretizer_ ? cuda_gradient_discretizer_->iteration() : 0;
   counters.extra_trees = cuda_best_split_finder_ ? cuda_best_split_finder_->extra_tree_counter() : 0u;
@@ -10225,6 +10242,7 @@ CUDASingleGPUTreeLearner::TreeCounters CUDASingleGPUTreeLearner::tree_counters()
 }
 
 void CUDASingleGPUTreeLearner::SetTreeCounters(const TreeCounters& counters) {
+  tree_count_ = counters.trees;
   bynode_tree_count_ = counters.bynode;
   if (cuda_gradient_discretizer_) {
     cuda_gradient_discretizer_->SetIteration(counters.discretizer);
@@ -10302,7 +10320,8 @@ bool CUDASingleGPUTreeLearner::MulticlassConcurrentSupported() const {
       return false;
     }
     // Non-quantized oblivious with feature_fraction_bynode < 1 uses stateful ColSampler::GetByNode.
-    if (!config_->use_quantized_grad && config_->feature_fraction_bynode < 1.0 - kEpsilon) {
+    if (!config_->use_quantized_grad && config_->feature_fraction_bynode < 1.0 - kEpsilon &&
+        !col_sampler_.level_sampling()) {
       return false;
     }
     return train_data_->num_features() > 0;
@@ -10757,11 +10776,13 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
   }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
   BeforeTrain();
+  col_sampler_.BeginTree(tree_count_++);
   if (bynode_keyed_) {
     if (bynode_node_key_.size() < static_cast<size_t>(config_->num_leaves) + 2) {
       bynode_node_key_.resize(static_cast<size_t>(config_->num_leaves) + 2, 0);
     }
-    bynode_node_key_[0] = ColSampler::MixKey(bynode_tree_count_ ^ 0x3C6EF372FE94F82BULL);
+    bynode_node_key_[0] = col_sampler_.level_sampling() ? col_sampler_.node_key(0) :
+      ColSampler::MixKey(bynode_tree_count_ ^ 0x3C6EF372FE94F82BULL);
     ++bynode_tree_count_;
   }
   hybrid_map_final_written_ = false;
@@ -12440,7 +12461,8 @@ void CUDASingleGPUTreeLearner::ResetBoostingOnGPU(const bool boosting_on_cuda) {
 }
 
 void CUDASingleGPUTreeLearner::DrawKeyedNodeMask(const int leaf, int8_t* out, std::vector<int>* inner_features) {
-  col_sampler_.GetByNodeKeyed(bynode_node_key_[leaf], out, inner_features);
+  col_sampler_.GetByNodeKeyed(bynode_node_key_[leaf], out, inner_features,
+                              col_sampler_.level_sampling() ? col_sampler_.node_depth(leaf) : 0);
   if (FalcataDebug().bynode) {
     if (static_cast<int>(debug_bynode_masks_.size()) < config_->num_leaves + 2) {
       debug_bynode_masks_.resize(static_cast<size_t>(config_->num_leaves) + 2);

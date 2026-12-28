@@ -773,8 +773,9 @@ struct FalcataPlan {
   // per-column view was not kept (the walk of an older tree needs it), multi-GPU, linear trees and for stumps
   // (added at once).
   bool rf_lazy_train_score = true;  // key: rf_lazy_train_score
-  // per-node feature sampling (feature_fraction_bynode < 1, without interaction constraints) in the level-batched
-  // flows (hybrid prefix two-sync and one-sync, selective grow-then-prune) instead of the per-split loop. A node's
+  // per-node feature sampling (feature_fraction_bynode or feature_fraction_bylevel < 1, without interaction
+  // constraints) in the level-batched flows (hybrid prefix two-sync and one-sync, selective grow-then-prune) instead
+  // of the per-split loop (with feature_fraction_bylevel < 1 that loop draws the same keyed masks). A node's
   // mask is drawn on the host by ColSampler::GetByNodeKeyed from its own generator, seeded by (feature_fraction_seed,
   // the learner's tree count, the node's path from the root), so it does not depend on how many masks were drawn
   // before it, on the flow or on the level batch. Each level uploads one mask row per searched leaf plus a per-leaf

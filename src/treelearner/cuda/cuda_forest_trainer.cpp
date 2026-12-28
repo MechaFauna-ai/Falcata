@@ -136,6 +136,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     slot_taken[job.slot] = true;
     CUDASingleGPUTreeLearner* const slot = slots_[job.slot];
     CUDASingleGPUTreeLearner::TreeCounters counters;
+    counters.trees = base.trees + static_cast<uint64_t>(k);
     counters.bynode = base.bynode + static_cast<uint64_t>(k);
     counters.discretizer = base.discretizer + k;
     counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
@@ -213,6 +214,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   }
   // the booster learner continues the count where the group ended (a later sequential tree gets what it would)
   CUDASingleGPUTreeLearner::TreeCounters next;
+  next.trees = base.trees + static_cast<uint64_t>(num_jobs);
   next.bynode = base.bynode + static_cast<uint64_t>(num_jobs);
   next.discretizer = base.discretizer + num_jobs;
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);

@@ -1316,7 +1316,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       // 2. Determine per-node candidate feature slots (every rank draws the identical by-node sample;
       // feature-parallel ranks keep only their inner_feature % fp_num_ranks == fp_rank stripe).
       std::vector<int> eval_slots;
-      if (config->feature_fraction_bynode < 1.0) {
+      if (col_sampler->node_sampling()) {
         const auto node_mask = col_sampler->GetByNode(tree, leaf_id);
         eval_slots.reserve(all_slots.size());
         for (int s_idx = 0; s_idx < num_all_slots; ++s_idx) {
@@ -1612,6 +1612,7 @@ void CUDAPiecewiseLinearTreeTrainer::Train(
       }
 
       const int right_leaf = static_cast<int>(leaves.size());
+      col_sampler->SplitNode(best_leaf, right_leaf);
       leaves[static_cast<size_t>(best_leaf)] = GPULeafState{
           cur.begin, local_lc, global_lc, cur.depth + 1, win.left_g, win.left_h, win.left_score, child_ancestor, PLSplitCandidate{}, {}};
       leaves.push_back(GPULeafState{

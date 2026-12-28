@@ -2126,9 +2126,11 @@ bool CUDAObliviousTreeTrainer::LaunchWholeDeviceAsync(
   }
 
   const bool use_quant = (quant != nullptr && quant->packed_gh != nullptr);
-  const bool has_bynode = (config->feature_fraction_bynode < 1.0 - kEpsilon);
-  // Non-quantized bynode uses stateful tree-dependent ColSampler::GetByNode; keep on host path.
-  if (has_bynode && !use_quant) {
+  const bool by_level = col_sampler->level_sampling();
+  const bool has_bynode = by_level || (config->feature_fraction_bynode < 1.0 - kEpsilon);
+  // Non-quantized bynode uses stateful tree-dependent ColSampler::GetByNode; keep on host path. The draws of
+  // feature_fraction_bylevel < 1 are keyed on either path.
+  if (has_bynode && !use_quant && !by_level) {
     return false;
   }
   if (use_quant) {
@@ -2253,8 +2255,12 @@ bool CUDAObliviousTreeTrainer::LaunchWholeDeviceAsync(
           1ULL, max_hist_chunk_bytes / (static_cast<uint64_t>(num_level_leaves) * bytes_per_bin_per_leaf));
       const size_t l_off = packed_descs.size();
       if (has_bynode) {
-        const uint64_t node_key = ColSampler::MixKey((tree_counter << 8) ^ static_cast<uint64_t>(d));
-        col_sampler->GetByNodeKeyed(node_key, bynode_scratch.data());
+        if (by_level) {
+          col_sampler->GetByObliviousLevel(d, &bynode_scratch);
+        } else {
+          const uint64_t node_key = ColSampler::MixKey((tree_counter << 8) ^ static_cast<uint64_t>(d));
+          col_sampler->GetByNodeKeyed(node_key, bynode_scratch.data());
+        }
         for (const auto& fd : all_descs) {
           if (bynode_scratch[static_cast<size_t>(fd.inner_feature)]) {
             packed_descs.push_back(fd);
@@ -3119,13 +3125,16 @@ void CUDAObliviousTreeTrainer::Train(
     CopyFromHostToCUDADeviceAsync<double>(
         d_leaf_gain_.RawData(), h_leaf_gain.data(), static_cast<size_t>(num_level_leaves), stream, __FILE__, __LINE__);
 
-    // Filter bynode features for this level if feature_fraction_bynode < 1.0.
+    // Filter bynode features for this level if feature_fraction_bynode or feature_fraction_bylevel < 1.0.
     // On the quantized path, use ColSampler::GetByNodeKeyed keyed by (tree_counter, depth)
     // so feature sampling is independent of slot history / forest_group scheduling.
     std::vector<ObliviousFeatureDesc> level_descs;
-    if (config->feature_fraction_bynode < 1.0 - kEpsilon) {
+    if (col_sampler->level_sampling() || config->feature_fraction_bynode < 1.0 - kEpsilon) {
       const int8_t* mask_ptr = nullptr;
-      if (use_quant) {
+      if (col_sampler->level_sampling()) {
+        col_sampler->GetByObliviousLevel(d, &bynode_scratch);
+        mask_ptr = bynode_scratch.data();
+      } else if (use_quant) {
         bynode_scratch.resize(static_cast<size_t>(num_features));
         const uint64_t node_key = ColSampler::MixKey((tree_counter << 8) ^ static_cast<uint64_t>(d));
         col_sampler->GetByNodeKeyed(node_key, bynode_scratch.data());

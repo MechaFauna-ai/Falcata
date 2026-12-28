@@ -2476,6 +2476,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
     }
 
     CUDASingleGPUTreeLearner::TreeCounters tc;
+    tc.trees = static_cast<uint64_t>(m.trained_iters);
     tc.bynode = static_cast<uint64_t>(m.trained_iters);
     tc.discretizer = m.trained_iters;
     tc.extra_trees = static_cast<uint32_t>(m.trained_iters);
@@ -3402,6 +3403,12 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
 
             const int tree_idx = m.trained_iters * num_class_ + c;
             CUDASingleGPUTreeLearner::TreeCounters tc;
+            // the trees a booster of this member alone would have grown before: a class without rows of its own or of
+            // the others grows none
+            const auto grown = m.class_need_train.begin();
+            tc.trees = static_cast<uint64_t>(m.trained_iters) *
+                static_cast<uint64_t>(std::count_if(grown, m.class_need_train.end(), [](auto v) { return v != 0u; })) +
+                static_cast<uint64_t>(std::count_if(grown, grown + c, [](auto v) { return v != 0u; }));
             tc.bynode = static_cast<uint64_t>(tree_idx);
             tc.discretizer = tree_idx;
             tc.extra_trees = static_cast<uint32_t>(tree_idx);

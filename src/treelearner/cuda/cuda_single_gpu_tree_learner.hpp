@@ -601,10 +601,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  capture, the device_levels prefix and the complete device tree) are open to it. The forest trainer sets it around
    *  one Train; the learner stays a forest slot otherwise (the test hooks keep counting its trees). */
   void SetForestSoloTree(bool solo) { forest_solo_ = solo; }
-  /*! \brief The per-tree counters the next Train runs under: the tree part of the bynode node keys (bynode) and the
+  /*! \brief The per-tree counters the next Train runs under: the tree's index in training (trees, which names it to
+   *  the feature_fraction_bylevel draws), the tree part of the bynode node keys (bynode) and the
    *  quantized discretizer's tree counter (stochastic rounding noise, error-feedback slot). Sequential training
    *  advances each by one per tree; the forest trainer gives every tree the values sequential training would. */
   struct TreeCounters {
+    uint64_t trees = 0;
     uint64_t bynode = 0;
     int discretizer = 0;
     uint32_t extra_trees = 0;
@@ -615,6 +617,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   TreeCounters tree_counters() const;
   void SetTreeCounters(const TreeCounters& counters);
   bool bynode_keyed() const { return bynode_keyed_; }
+  /*! \brief whether a node may search fewer features than its tree has, by sampling */
+  static bool SamplesNodeFeatures(const Config& config) {
+    return config.feature_fraction_bynode < 1.0 || config.feature_fraction_bylevel < 1.0;
+  }
   /*! \brief The next Train's feature_fraction sample (ColSampler::SetByTreeSample), drawn in tree order by the
    *  forest trainer from the booster learner's sampler, instead of this learner's own draw */
   void SetNextTreeSample(const std::vector<int>& used_feature_indices) {
@@ -720,6 +726,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // node keys: the left child keeps the parent's leaf index, the right child takes right_leaf; a child's key is the
   // parent's mixed with its side, so a node's key is a function of its path from the root (no-op unless keyed)
   void BynodeKeySplit(const int leaf, const int right_leaf) {
+    col_sampler_.SplitNode(leaf, right_leaf);  // feature_fraction_bylevel: the same keys, for every flow
     if (!bynode_keyed_) {
       return;
     }
@@ -1823,7 +1830,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // whether need to select features by node
   bool select_features_by_node_;
   // cuda_plan key level_bynode_masks: per-node masks keyed by (feature_fraction_seed, tree count, node path) in
-  // every flow (feature_fraction_bynode < 1, no interaction constraints)
+  // every flow (feature_fraction_bynode or feature_fraction_bylevel < 1, no interaction constraints)
   bool bynode_keyed_ = false;
   // ... and the level flows run with them (the batched level kernels and apply are available)
   bool bynode_level_masks_ = false;
@@ -1831,6 +1838,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   bool device_bynode_active_ = false;
   // trees this learner has trained (the tree part of the node keys)
   uint64_t bynode_tree_count_ = 0;
+  // trees trained since Init, whatever the parameters were (the CPU learner's ColSampler counts the same)
+  uint64_t tree_count_ = 0;
   // per leaf index: the key of the node the leaf currently is
   std::vector<uint64_t> bynode_node_key_;
   // per-split loop: host rows of the keyed masks of the pair's two leaves

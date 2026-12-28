@@ -12,6 +12,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `Ensemble` and the batched ensemble C API now accept `objective="cross_entropy"`.
   `objective="binary"` trains as before, without using such labels as probabilities,
   but now warns when labels lie strictly between 0 and 1.
+- `feature_fraction_bylevel` (alias `colsample_bylevel`) samples features once per
+  tree depth on CPU and CUDA. The samples nest as in XGBoost: by tree, by level, by
+  node. The default of 1.0 leaves the trees of a model unchanged.
 - Fixed: two identical CUDA ensemble fits could give different models. The
   validation loss was summed in varying order, so an unchanged model could count
   as improved and restart the early-stopping patience. Folds with rounds that

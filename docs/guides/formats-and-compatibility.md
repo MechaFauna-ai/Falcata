@@ -204,6 +204,6 @@ Falcata preserves intentional compatibility layers so LightGBM pipelines can ado
 - **Default device on CUDA builds**: Leaving `device_type` unset auto-selects `cuda` when a GPU is available (LightGBM defaults to `cpu`).
 - **Default pickle format**: `falb` binary instead of text (revert with `set_pickle_format("text")`).
 - **Vector-leaf, per-node sparse oblique, and embedded-pool models**: Use Falcata-specific tree fields (`leaf_value_dim=T`, `oblique_boundaries`/`oblique_features`/`oblique_weights`/`oblique_imputes`) or trailing pool sections (`cat_ctr_pool:`, `oblique_pool:`), unreadable by stock LightGBM (note: scalar oblivious trees without embedded pools *are* exported as standard binary trees readable by stock LightGBM).
-- **CUDA `feature_fraction_bynode < 1.0`**: Uses keyed per-node RNG (`level_bynode_masks`) by default; disable with `cuda_plan="auto,level_bynode_masks:off"` for legacy shared-stream draws.
+- **CUDA `feature_fraction_bynode < 1.0`**: Uses keyed per-node RNG (`level_bynode_masks`) by default; disable with `cuda_plan="auto,level_bynode_masks:off"` for legacy shared-stream draws. With `feature_fraction_bylevel < 1.0` CPU and CUDA draw the same keyed samples, whatever the plan.
 - **Multiclass Random Forests (1.3.0+)**: Store unit-hessian `class_share` leaf values and normalize predictions to sum to 1 instead of softmax.
 - **Removed backends**: OpenCL and HIP/ROCm are removed.
