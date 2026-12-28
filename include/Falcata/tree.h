@@ -394,12 +394,24 @@ class Tree {
 
   inline int right_child(int node_idx) const { return right_child_[node_idx]; }
 
+  inline double threshold(int node_idx) const {
+    return threshold_[node_idx];
+  }
+
   inline uint32_t threshold_in_bin(int node_idx) const {
     return threshold_in_bin_[node_idx];
   }
 
   inline int8_t decision_type(int node_idx) const {
     return decision_type_[node_idx];
+  }
+
+  inline int cat_boundaries(int cat_idx) const {
+    return cat_boundaries_[cat_idx];
+  }
+
+  inline uint32_t cat_threshold(int idx) const {
+    return cat_threshold_[idx];
   }
 
   inline int cat_boundaries_inner(int cat_idx) const {

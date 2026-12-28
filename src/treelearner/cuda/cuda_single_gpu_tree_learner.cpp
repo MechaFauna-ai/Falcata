@@ -10656,6 +10656,11 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
 
 void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   if (cuda_wide_tree_learner_ != nullptr) {
+    if (!CUDAWideTreeLearner::CanUse(train_data_, config, col_sampler_)) {
+      Log::Fatal("Cannot reset parameters on the wide CUDA learner to a configuration it does not support "
+                 "(such as monotone_constraints, zero_as_missing, pgbm_leaf_variance, or specialized tree modes); "
+                 "use device_type=cpu or construct a new Booster.");
+    }
     SerialTreeLearner::ResetConfig(config);
     cuda_wide_tree_learner_->ResetConfig(config, col_sampler_);
     return;
