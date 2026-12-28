@@ -76,6 +76,7 @@ inline int LGBM_DatasetAddFeaturesFrom(DatasetHandle target, DatasetHandle sourc
 inline int LGBM_BoosterGetLinear(BoosterHandle handle, int* out) { return FLC_BoosterGetLinear(handle, out); }
 inline int LGBM_BoosterGetLeafValueDim(BoosterHandle handle, int* out) { return FLC_BoosterGetLeafValueDim(handle, out); }
 inline int LGBM_BoosterConvertOutput(BoosterHandle handle, int64_t num_rows, const double* raw_scores, double* out_scores) { return FLC_BoosterConvertOutput(handle, num_rows, raw_scores, out_scores); }
+inline int LGBM_BoosterHasOutputTransform(BoosterHandle handle, int* out_has_transform) { return FLC_BoosterHasOutputTransform(handle, out_has_transform); }
 inline int LGBM_BoosterCreate(const DatasetHandle train_data, const char* parameters, BoosterHandle* out) { return FLC_BoosterCreate(train_data, parameters, out); }
 inline int LGBM_BoosterCreateContinued(const DatasetHandle train_data, const BoosterHandle init_model, const char* parameters, BoosterHandle* out) { return FLC_BoosterCreateContinued(train_data, init_model, parameters, out); }
 inline int LGBM_BoosterCreateFromModelfile(const char* filename, int* out_num_iterations, BoosterHandle* out) { return FLC_BoosterCreateFromModelfile(filename, out_num_iterations, out); }

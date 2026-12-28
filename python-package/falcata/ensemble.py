@@ -2009,6 +2009,7 @@ def select_and_merge_ensemble(
     member_boosters: Optional[Sequence[Booster]] = None,
     member_family_ids: Optional[Sequence[int]] = None,
     use_best_iteration: bool = True,
+    merge: bool = True,
     num_threads: int = 0,
     soft_labels: bool = False,
 ) -> Dict[str, Any]:
@@ -2077,12 +2078,13 @@ def select_and_merge_ensemble(
         fids_mem_arr = (ctypes.c_int * num_members)(*[int(f) for f in member_family_ids])
         handles_ptr = handles_arr
         fids_mem_ptr = fids_mem_arr
-        if use_best_iteration:
+        if use_best_iteration and merge:
             niters = [b.best_iteration if b.best_iteration > 0 else -1 for b in member_boosters]
             if any(n > 0 for n in niters):
                 niters_arr = (ctypes.c_int * num_members)(*niters)
                 niters_ptr = niters_arr
-        out_booster_ptr = ctypes.byref(out_booster_handle)
+        if merge:
+            out_booster_ptr = ctypes.byref(out_booster_handle)
 
     out_w = np.empty(X_arr.shape[1], dtype=np.float64)
     out_b = ctypes.c_double(0.0)

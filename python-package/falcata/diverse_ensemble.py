@@ -6,6 +6,7 @@ import ctypes
 import dataclasses
 import json
 import operator
+import os
 import time
 import warnings
 from dataclasses import dataclass, field
@@ -230,7 +231,7 @@ def _build_fold_ids_native(
 def _validate_l2_predict_kwargs(kwargs: Dict[str, Any]) -> None:
     unsupported = [
         k
-        for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
+        for k in ("pred_leaf", "pred_contrib", "pred_interactions", "num_iteration", "start_iteration")
         if kwargs.get(k) not in (None, False, 0)
     ]
     if unsupported:
@@ -785,7 +786,7 @@ def _has_alt_regression_objective(sp: "ModelSpec", base_params: Dict[str, Any], 
 def _validate_hybrid_predict_kwargs(kwargs: Dict[str, Any], *, context: str) -> None:
     unsupported = [
         k
-        for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
+        for k in ("pred_leaf", "pred_contrib", "pred_interactions", "num_iteration", "start_iteration")
         if kwargs.get(k) not in (None, False, 0)
     ]
     if unsupported:
@@ -2389,6 +2390,7 @@ class DiverseEnsemble:
         self.compression_kwargs = dict(compression_kwargs) if compression_kwargs is not None else None
         self.compressed_model_: Optional[Any] = None
         self._compression_spec: Optional[Tuple[str, Dict[str, Any]]] = None
+        self._compression_cleared_by_select_: bool = False
         self.imbalance = imbalance
         self.imbalance_threshold = float(imbalance_threshold)
         self.tomek_max_pairs = int(tomek_max_pairs)
@@ -2494,6 +2496,9 @@ class DiverseEnsemble:
         self.datetime_cols_parsed_: List[Any] = []
         self.log_target_boosters_: List[Tuple[Booster, float, float, float, float]] = []
         self._log_target_params: Dict[int, Any] = {}
+        self.link_target_boosters_: List[Tuple[Booster, float, Optional[Tuple[float, float]]]] = []
+        self._link_target_only_intercept: float = 0.0
+        self._is_intercept_only_link_: bool = False
         self._hybrid_booster_: Optional[Booster] = None
         self._train_pandas_categorical_: Optional[List[List[Any]]] = None
         self.feature_names_: Optional[List[str]] = None
@@ -2543,6 +2548,7 @@ class DiverseEnsemble:
         self._l2_tree_positions: List[int] = []
         self._l2_linear_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
         self._l2_log_entries: List[Tuple[int, List[Tuple[Booster, float, float, float]]]] = []
+        self._l2_link_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
         self._l2_rff_pos: Optional[int] = None
         self._l2_neural_pos: Optional[int] = None
         self.timings_: Dict[str, Any] = {}
@@ -4338,7 +4344,10 @@ class DiverseEnsemble:
                         new_idx = len(self.specs_)
                         self.specs_.append(sp_s)
                         raw_indices.append(new_idx)
-                        non_linear_indices.append(new_idx)
+                        if self.task == "regression" and not plan["reg_l2_ok"]:
+                            alt_obj_indices.append(new_idx)
+                        else:
+                            non_linear_indices.append(new_idx)
                 if any(sp.sparse_pruned for sp in self.specs_) and n_pruned > 0:
                     self.sparse_pruning_applied_ = True
 
@@ -4365,7 +4374,10 @@ class DiverseEnsemble:
                     new_idx = len(self.specs_)
                     self.specs_.append(sp_ni)
                     raw_indices.append(new_idx)
-                    non_linear_indices.append(new_idx)
+                    if self.task == "regression" and not plan["reg_l2_ok"]:
+                        alt_obj_indices.append(new_idx)
+                    else:
+                        non_linear_indices.append(new_idx)
 
             # Build unified per-spec feature mask matrix natively in C++ only when at least one exclusion applies.
             want_raw_template = self.oblique_pool_ is not None and bool(raw_indices)
@@ -4538,6 +4550,13 @@ class DiverseEnsemble:
         want_sh = self.successive_halving is True or (
             self.successive_halving == "auto" and self.preset in ("max", "tabarena") and self.specs_input is None
         )
+        if self.successive_halving is True and not non_linear_indices and alt_obj_indices:
+            warnings.warn(
+                "DiverseEnsemble: successive_halving=True only screens batched standard-objective families "
+                "and is skipped for non-L2 / reg_sqrt regression ensembles.",
+                UserWarning,
+                stacklevel=2,
+            )
         rem_before_s1 = _rem_budget(tail_reserve_s)
         if (
             want_sh
@@ -4889,6 +4908,13 @@ class DiverseEnsemble:
                 self.time_limit_reached_ = True
 
         if alt_obj_indices:
+            for si in alt_obj_indices:
+                sp_alt = self.specs_[si]
+                if sp_alt.rows is not None or sp_alt.tomek:
+                    raise ValueError(
+                        f"Alternative-objective regression spec {sp_alt.name!r} does not support "
+                        "tomek or custom row policies (rows=...)."
+                    )
             alt_budget = _resolve_group_budget(tail_reserve_s, 0.5, skip_if_has_any=True)
             if alt_budget is None:
                 alt_obj_indices = []
@@ -5691,8 +5717,9 @@ class DiverseEnsemble:
                 m_total = n_kept
 
         self.oof_raw_ = oof_raw
+        oof_eval = self._regression_selection_oof() if self.task == "regression" else oof_raw
         for si in range(m_total):
-            fam_oof = oof_raw[:, si, :] if self.task == "multiclass" else (oof_raw[:, si] * sig_scale)
+            fam_oof = oof_eval[:, si, :] if self.task == "multiclass" else (oof_eval[:, si] * sig_scale)
             self.family_stats_[si]["oof_metric"] = _eval_oof_loss(
                 fam_oof, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels
             )
@@ -5722,6 +5749,7 @@ class DiverseEnsemble:
             if self.task == "binary"
             else (
                 canon_obj in ("regression", "regression_l2", "l2", "rmse", "l2_root")
+                and not _parse_bool_param(base_params.get("reg_sqrt", False))
                 if self.task == "regression"
                 else False
             )
@@ -5735,6 +5763,8 @@ class DiverseEnsemble:
         has_hybrid_l1 = (
             self.linear_booster_ is not None
             or bool(self.log_target_boosters_)
+            or bool(self.link_target_boosters_)
+            or bool(self._is_intercept_only_link_)
             or self.rff_weight_ != 0.0
             or self.neural_weight_ != 0.0
         )
@@ -6102,7 +6132,8 @@ class DiverseEnsemble:
                 self.time_limit_reached_ = True
                 return
 
-            m_l1_va = np.asarray(inner.predict(X_va, raw_score=True), dtype=np.float64).ravel()
+            pred_raw_nested = self.task != "regression"
+            m_l1_va = np.asarray(inner.predict(X_va, raw_score=pred_raw_nested), dtype=np.float64).ravel()
             z_l1_va = m_l1_va * sig_scale if (self.task == "binary" and sig_scale != 1.0) else m_l1_va
             z_l1_nested[va_idx] = z_l1_va
 
@@ -6134,7 +6165,7 @@ class DiverseEnsemble:
                     )
                     return
                 if inner.l2_applied_:
-                    m_l2_va = np.asarray(inner.predict(X_va, raw_score=True), dtype=np.float64).ravel()
+                    m_l2_va = np.asarray(inner.predict(X_va, raw_score=pred_raw_nested), dtype=np.float64).ravel()
                     z_l2_va = m_l2_va * sig_scale if (self.task == "binary" and sig_scale != 1.0) else m_l2_va
                     z_l2_nested[va_idx] = z_l2_va
                 else:
@@ -6210,7 +6241,8 @@ class DiverseEnsemble:
                 if y_span > 0.0:
                     lin_clip_single = (y_lo - 0.5 * y_span, y_hi + 0.5 * y_span)
 
-        oof_scaled = self.oof_raw_ * sig_scale if sig_scale != 1.0 else self.oof_raw_
+        oof_base = self._regression_selection_oof() if self.task == "regression" else self.oof_raw_
+        oof_scaled = oof_base * sig_scale if sig_scale != 1.0 else oof_base
         w_surv = np.asarray([float(res.weights[i]) for i in surv], dtype=np.float64)
         fam_oof = np.array(oof_scaled[:, surv], dtype=np.float64, copy=True)
         # Apply the exact same per-family regression linear-tree clip envelope to OOF as to inference.
@@ -6226,6 +6258,8 @@ class DiverseEnsemble:
             gain_bst = self.linear_booster_
         if gain_bst is None and self.log_target_boosters_:
             gain_bst = self.log_target_boosters_[0][0]
+        if gain_bst is None and self.link_target_boosters_:
+            gain_bst = self.link_target_boosters_[0][0]
         if gain_bst is not None and self._n_raw_features is not None and self._n_raw_features > 0:
             cat_set = {int(c) for c in cat_indices if int(c) >= 0}
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
@@ -6434,6 +6468,7 @@ class DiverseEnsemble:
         tree_positions: List[int] = []
         linear_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
         log_entries: List[Tuple[int, List[Tuple[Booster, float, float, float]]]] = []
+        link_l2_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
         rff_pos: Optional[int] = None
         neural_pos: Optional[int] = None
         neural_l2_entries: List[Tuple[int, List[NeuralTabularModel]]] = []
@@ -6487,6 +6522,23 @@ class DiverseEnsemble:
                     rep_b_list.append((lm, smear_g, z_lo, z_hi))
                 log_entries.append((pos, rep_b_list))
                 continue
+            if self._is_link_regression_family(idx):
+                link_m = merge_boosters(
+                    folds_b,
+                    weights=[1.0 / len(folds_b)] * len(folds_b),
+                    use_best_iteration=True,
+                    strided_members=False,
+                    intercept=0.0,
+                )
+                _attach_l2_pools(link_m)
+                total_l1_trees += link_m.num_trees()
+                link_clip = (
+                    lin_clip_single
+                    if (lin_clip_single is not None and _is_linear_spec(sp_i, self.base_params))
+                    else None
+                )
+                link_l2_entries.append((pos, link_m, link_clip))
+                continue
             # Only separate linear_tree families when regression clipping is active; unclipped binary
             # linear trees stay inside l1_strided_booster_ so single-booster export/compression works.
             if lin_clip_single is not None and _is_linear_spec(sp_i, self.base_params):
@@ -6526,7 +6578,9 @@ class DiverseEnsemble:
             use_best_iteration=True,
             strided_members=False,
         )
-        is_hybrid_l2 = bool(linear_entries or log_entries or rff_pos is not None or neural_l2_entries)
+        is_hybrid_l2 = bool(
+            linear_entries or log_entries or link_l2_entries or rff_pos is not None or neural_l2_entries
+        )
         self.l1_strided_booster_ = l1_strided
         self.l2_booster_ = l2_merged
         self._l2_surviving_indices = surv
@@ -6537,6 +6591,7 @@ class DiverseEnsemble:
         self._l2_tree_positions = tree_positions
         self._l2_linear_entries = linear_entries
         self._l2_log_entries = log_entries
+        self._l2_link_entries = link_l2_entries
         self._l2_rff_pos = rff_pos
         self._l2_neural_pos = neural_pos
         self._l2_neural_entries = neural_l2_entries
@@ -6584,6 +6639,32 @@ class DiverseEnsemble:
             self.neural_models_ = list(best_ms)
             self.neural_model_ = best_ms[0]
 
+    def _is_link_regression_family(self, idx: int) -> bool:
+        """Return True if regression family ``idx`` uses a non-identity objective link (e.g. poisson/gamma/tweedie/reg_sqrt)."""
+        if self.task != "regression":
+            return False
+        if idx < 0 or idx >= len(self.specs_) or idx >= len(self.family_boosters_):
+            return False
+        if self.specs_[idx].target_transform is not None:
+            return False
+        fold_bsts = self.family_boosters_[idx]
+        if not fold_bsts:
+            return False
+        return fold_bsts[0]._has_output_transform()
+
+    def _regression_selection_oof(self) -> np.ndarray:
+        """Return response-scale OOF matrix for regression selection (zero-copy when all families are identity-link)."""
+        assert self.oof_raw_ is not None
+        if self.task != "regression" or self.oof_raw_.ndim != 2:
+            return self.oof_raw_
+        link_indices = [idx for idx in range(self.oof_raw_.shape[1]) if self._is_link_regression_family(idx)]
+        if not link_indices:
+            return self.oof_raw_
+        oof_resp = np.array(self.oof_raw_, dtype=np.float64, copy=True)
+        for idx in link_indices:
+            oof_resp[:, idx] = self.family_boosters_[idx][0]._convert_output_scores(oof_resp[:, idx])
+        return oof_resp
+
     def select(
         self,
         method: str = "nn_ridge",
@@ -6601,6 +6682,7 @@ class DiverseEnsemble:
 
         self.compressed_model_ = None
         self._compression_spec = None
+        self._compression_cleared_by_select_ = True
         self.unified_booster_ = None
         self.linear_booster_ = None
         self._linear_clip_bounds_: Optional[Tuple[float, float]] = None
@@ -6628,12 +6710,16 @@ class DiverseEnsemble:
         self._l2_tree_positions = []
         self._l2_linear_entries = []
         self._l2_log_entries = []
+        self._l2_link_entries = []
         self._l2_rff_pos = None
         self._l2_neural_pos = None
         self._l2_neural_entries = []
         self.class_intercepts_ = None
         self.log_target_boosters_ = []
         self._log_target_only_intercept = 0.0
+        self.link_target_boosters_ = []
+        self._link_target_only_intercept = 0.0
+        self._is_intercept_only_link_ = False
         self.rff_weight_ = 0.0
         self._rff_only_intercept_ = 0.0
         self.neural_weight_ = 0.0
@@ -6750,31 +6836,46 @@ class DiverseEnsemble:
         has_linear_spec = any(_is_linear_spec(sp, self.base_params) for sp in self.specs_)
         has_mixed_linear = has_linear_spec and any(not _is_linear_spec(sp, self.base_params) for sp in self.specs_)
         has_log_target = any(sp.target_transform == "log1p" for sp in self.specs_)
+        has_link_spec = (self.task == "regression") and any(
+            self._is_link_regression_family(i) for i in range(len(self.specs_))
+        )
         rff_idx = getattr(self, "_rff_spec_idx_", None)
         has_rff_candidate = self.rff_model_ is not None and rff_idx is not None
         nt_zoo_map = self._get_neural_zoo_map()
         has_neural_candidate = bool(nt_zoo_map)
-        # On regression, always split-merge when any linear_tree spec exists so linear-only
-        # selections also receive the regression clip envelope and hybrid compress() path.
+        # On regression, always split-merge when any linear_tree spec or non-identity link family exists
+        # so linear-only selections receive the regression clip envelope and link families blend in response space.
         needs_split_merge = (
             has_mixed_linear
             or has_log_target
+            or has_link_spec
             or (self.task == "regression" and has_linear_spec)
             or has_rff_candidate
             or has_neural_candidate
         )
 
         # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge
-        # (covers all 17 scalar/binary selectors including rank_mean).
+        # (covers all 17 scalar/binary selectors including rank_mean, plus C++ response-scale conversion
+        # for regression families with non-identity objective links).
         t0 = time.perf_counter()
         flat_bsts: Optional[List[Booster]] = None
         flat_fids: Optional[List[int]] = None
-        if not needs_split_merge and method != "rank_mean":
+        merge_in_native = not needs_split_merge and method != "rank_mean"
+        if merge_in_native:
             flat_bsts = []
             flat_fids = []
             for fam_idx, fold_bsts in enumerate(self.family_boosters_):
                 for b in fold_bsts:
                     flat_bsts.append(b)
+                    flat_fids.append(fam_idx)
+        elif has_link_spec:
+            # Pass one representative Booster per tree family so C++ FLC_EnsembleSelectAndMergeEx
+            # converts non-identity link columns natively on response scale before selection.
+            flat_bsts = []
+            flat_fids = []
+            for fam_idx, fold_bsts in enumerate(self.family_boosters_):
+                if fold_bsts:
+                    flat_bsts.append(fold_bsts[0])
                     flat_fids.append(fam_idx)
         native = select_and_merge_ensemble(
             self.oof_raw_,
@@ -6798,6 +6899,7 @@ class DiverseEnsemble:
             member_boosters=flat_bsts,
             member_family_ids=flat_fids,
             use_best_iteration=True,
+            merge=merge_in_native,
             soft_labels=self._soft_labels,
         )
         dt_all = float(time.perf_counter() - t0)
@@ -6852,6 +6954,16 @@ class DiverseEnsemble:
                 lin_bsts: List[Booster] = []
                 lin_ws: List[float] = []
                 log_entries: List[Tuple[Booster, float, float, float, float]] = []
+                link_entries: List[Tuple[Booster, float, Optional[Tuple[float, float]]]] = []
+                link_lin_clip_single: Optional[Tuple[float, float]] = None
+                if has_link_spec and self.y_train_ is not None and self.y_train_.size > 0:
+                    y_fin_l = self.y_train_[np.isfinite(self.y_train_)]
+                    if y_fin_l.size > 0:
+                        y_lo_l = float(np.min(y_fin_l))
+                        y_hi_l = float(np.max(y_fin_l))
+                        y_span_l = y_hi_l - y_lo_l
+                        if y_span_l > 0.0:
+                            link_lin_clip_single = (y_lo_l - 0.5 * y_span_l, y_hi_l + 0.5 * y_span_l)
                 raw_nt_entries: List[Tuple[int, List[NeuralTabularModel], float]] = []
                 for idx, sp in enumerate(self.specs_):
                     wf = float(res.weights[idx])
@@ -6902,6 +7014,20 @@ class DiverseEnsemble:
                             smear_g, z_lo, z_hi = rep_params[0]
                             log_entries.append((log_merged, wf, smear_g, z_lo, z_hi))
                         continue
+                    if has_link_spec and self._is_link_regression_family(idx):
+                        fold_bsts = self.family_boosters_[idx]
+                        link_merged = merge_boosters(
+                            fold_bsts,
+                            weights=[1.0 / len(fold_bsts)] * len(fold_bsts),
+                            use_best_iteration=True,
+                            strided_members=False,
+                            intercept=0.0,
+                        )
+                        _attach_pools(link_merged)
+                        selected_trees += link_merged.num_trees()
+                        clip_k = link_lin_clip_single if _is_linear_spec(sp, self.base_params) else None
+                        link_entries.append((link_merged, wf, clip_k))
+                        continue
                     is_lin_sp = _is_linear_spec(sp, self.base_params)
                     per_f = wf / len(self.family_boosters_[idx])
                     if is_lin_sp:
@@ -6914,6 +7040,7 @@ class DiverseEnsemble:
                             nl_ws.append(per_f)
                 self._finalize_selected_neural_entries(raw_nt_entries)
                 self.log_target_boosters_ = log_entries
+                self.link_target_boosters_ = link_entries
                 self._linear_clip_bounds_ = None
 
                 def _compute_lin_clip(w_sum: float, bias: float) -> Optional[Tuple[float, float]]:
@@ -6944,8 +7071,8 @@ class DiverseEnsemble:
                         self._linear_clip_bounds_ = _compute_lin_clip(lin_weight_sum, 0.0)
                         selected_trees += self.linear_booster_.num_trees()
                 elif lin_bsts:
-                    if log_entries or self.task == "regression":
-                        # Keep linear trees in linear_booster_ on regression or alongside log1p
+                    if log_entries or link_entries or self.task == "regression":
+                        # Keep linear trees in linear_booster_ on regression or alongside log1p/link
                         # so the regression clip envelope and hybrid compress() path always apply.
                         self.linear_booster_ = merge_boosters(
                             lin_bsts,
@@ -6969,13 +7096,35 @@ class DiverseEnsemble:
                         selected_trees += self.unified_booster_.num_trees()
                 elif log_entries:
                     self._log_target_only_intercept = folded_b
+                elif link_entries:
+                    if (
+                        len(link_entries) == 1
+                        and link_entries[0][1] == 1.0
+                        and link_entries[0][2] is None
+                        and folded_b == 0.0
+                        and self.rff_weight_ == 0.0
+                        and self.neural_weight_ == 0.0
+                    ):
+                        # Exact single-family non-linear link Booster (e.g. selector='best'):
+                        # keep single-Booster fast path.
+                        self.unified_booster_ = link_entries[0][0]
+                        self.link_target_boosters_ = []
+                    else:
+                        self._link_target_only_intercept = folded_b
                 elif self.rff_weight_ != 0.0:
                     self._rff_only_intercept_ = folded_b
                 elif self.neural_weight_ != 0.0:
                     self._neural_only_intercept_ = folded_b
                 else:
                     # Intercept-only constant Booster (e.g., constant labels with split-merge families).
-                    tmpl_bst = next((fb[0] for fb in self.family_boosters_ if fb), None)
+                    tmpl_bst = next(
+                        (
+                            fb[0]
+                            for i_fb, fb in enumerate(self.family_boosters_)
+                            if fb and not (has_link_spec and self._is_link_regression_family(i_fb))
+                        ),
+                        None,
+                    )
                     if tmpl_bst is not None:
                         self.unified_booster_ = merge_boosters(
                             [tmpl_bst],
@@ -6986,6 +7135,10 @@ class DiverseEnsemble:
                         )
                         _attach_pools(self.unified_booster_)
                         selected_trees += self.unified_booster_.num_trees()
+                    elif has_link_spec:
+                        # Never fold a response-scale constant intercept into a non-identity link Booster.
+                        self._link_target_only_intercept = folded_b
+                        self._is_intercept_only_link_ = True
             if self.selected_uses_oblique_:
                 self.oblique_booster_ = self.unified_booster_
             else:
@@ -7093,6 +7246,8 @@ class DiverseEnsemble:
         if self.selection_ is None or self.selection_.prediction_space != "raw":
             return None
         if getattr(self, "l2_applied_", False):
+            return None
+        if getattr(self, "link_target_boosters_", ()) or getattr(self, "_is_intercept_only_link_", False):
             return None
         unified = getattr(self, "unified_booster_", None)
         lin_bst = getattr(self, "linear_booster_", None)
@@ -7360,6 +7515,12 @@ class DiverseEnsemble:
                 self._hybrid_booster_ = hybrid_bst
         if hybrid_bst is not None:
             return hybrid_bst
+        if getattr(self, "link_target_boosters_", None) or getattr(self, "_is_intercept_only_link_", False):
+            raise FalcataError(
+                "DiverseEnsemble blends regression families with non-identity link functions (e.g. poisson/gamma/tweedie) "
+                "in response space and cannot be collapsed into a single additive Booster; "
+                "use DiverseEnsemble.predict(X) or selector='best'."
+            )
         if getattr(self, "log_target_boosters_", None):
             raise FalcataError(
                 "DiverseEnsemble selected log1p-target Boosters (log_target_boosters_) that could not be compiled "
@@ -7437,6 +7598,12 @@ class DiverseEnsemble:
             raise FalcataError(
                 f"Selection method {self.selection_.method!r} operates in {self.selection_.prediction_space!r} "
                 "space and cannot be compressed into a single additive Booster."
+            )
+        if getattr(self, "link_target_boosters_", None) or getattr(self, "_is_intercept_only_link_", False):
+            raise FalcataError(
+                "DiverseEnsemble blends regression families with non-identity link functions (e.g. poisson/gamma/tweedie) "
+                "in response space and cannot be compressed into a single additive Booster; "
+                "use DiverseEnsemble.predict(X) or selector='best'."
             )
         lin_bst = getattr(self, "linear_booster_", None)
         log_bsts = list(getattr(self, "log_target_boosters_", ()))
@@ -7537,6 +7704,7 @@ class DiverseEnsemble:
             self.compressed_model_ = _compress(self, method=method, **kwargs)
         saved_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
         self._compression_spec = (method, saved_kw)
+        self._compression_cleared_by_select_ = False
         return self.compressed_model_
 
     def __getstate__(self) -> Dict[str, Any]:
@@ -7607,6 +7775,9 @@ class DiverseEnsemble:
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
         state.setdefault("_log_target_only_intercept", 0.0)
+        state.setdefault("link_target_boosters_", [])
+        state.setdefault("_link_target_only_intercept", 0.0)
+        state.setdefault("_is_intercept_only_link_", False)
         state.setdefault("rff_kernel", False)
         state.setdefault("rff_n_features", 256)
         state.setdefault("rff_model_", None)
@@ -7667,9 +7838,11 @@ class DiverseEnsemble:
         state.setdefault("_l2_tree_positions", [])
         state.setdefault("_l2_linear_entries", [])
         state.setdefault("_l2_log_entries", [])
+        state.setdefault("_l2_link_entries", [])
         state.setdefault("_l2_rff_pos", None)
         state.setdefault("_l2_neural_pos", None)
         state.setdefault("_hybrid_booster_", None)
+        state.setdefault("_compression_cleared_by_select_", False)
         state.setdefault("_train_pandas_categorical_", None)
         state.setdefault("feature_names_", None)
         self.__dict__.update(state)
@@ -7680,7 +7853,12 @@ class DiverseEnsemble:
             if spec is not None:
                 method, comp_kw = spec
                 self.compress(method, **dict(comp_kw))
-            elif self.compression is not None:
+            elif (
+                self.compression is not None
+                and not getattr(self, "_compression_cleared_by_select_", False)
+                and not getattr(self, "link_target_boosters_", None)
+                and not getattr(self, "_is_intercept_only_link_", False)
+            ):
                 comp_kw = {k: v for k, v in (self.compression_kwargs or {}).items() if k != "X_sample"}
                 self.compress(self.compression, **comp_kw)
 
@@ -7743,15 +7921,7 @@ class DiverseEnsemble:
         if res.prediction_space == "raw":
             l2_bst = getattr(self, "l2_booster_", None)
             if getattr(self, "l2_applied_", False) and l2_bst is not None:
-                unsupported = [
-                    k
-                    for k in ("pred_leaf", "pred_contrib", "num_iteration", "start_iteration")
-                    if kwargs.get(k) not in (None, False, 0)
-                ]
-                if unsupported:
-                    raise ValueError(
-                        f"predict() options {unsupported} are not supported when L2 residual stacking is active."
-                    )
+                _validate_l2_predict_kwargs(kwargs)
                 assert self._l2_surviving_weights is not None
                 n_surv = len(self._l2_surviving_indices)
                 n_pred = int(X.shape[0]) if hasattr(X, "shape") else len(X)
@@ -7784,6 +7954,16 @@ class DiverseEnsemble:
                             z_hat = np.asarray(lm.predict(X, raw_score=True, **kwargs), dtype=np.float64).ravel()
                             acc_log += (np.exp(np.clip(z_hat, zlo_r, zhi_r)) * smear_r - 1.0) * inv_n_rep
                         fam_scaled[:, col_pos] = acc_log
+                    for entry_link in getattr(self, "_l2_link_entries", ()):
+                        if len(entry_link) == 3:
+                            col_pos, link_m, clip_l = entry_link
+                        else:
+                            col_pos, link_m = entry_link  # type: ignore[misc]
+                            clip_l = None
+                        m_link = np.asarray(link_m.predict(X, raw_score=False, **kwargs), dtype=np.float64).ravel()
+                        if clip_l is not None:
+                            m_link = np.clip(m_link, clip_l[0], clip_l[1])
+                        fam_scaled[:, col_pos] = m_link
                     rff_pos_l2 = getattr(self, "_l2_rff_pos", None)
                     if rff_pos_l2 is not None:
                         self._validate_raw_input_width(X)
@@ -7836,24 +8016,48 @@ class DiverseEnsemble:
                 delta = np.asarray(l2_bst.predict(m_test, raw_score=True, **l2_kw), dtype=np.float64).ravel()
                 margin = (z_l1 / sig_scale if sig_scale != 1.0 else z_l1) + delta
                 return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
+            if getattr(self, "_is_intercept_only_link_", False):
+                _validate_hybrid_predict_kwargs(kwargs, context="intercept-only link-regression models")
+                if isinstance(X, (str, os.PathLike)):
+                    raise ValueError(
+                        "Intercept-only link-regression prediction does not support file paths; "
+                        "load the dataset into a NumPy array, DataFrame, or sparse matrix."
+                    )
+                self._validate_raw_input_width(X)
+                if kwargs.get("validate_features") and PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
+                    expected_names = getattr(self, "feature_names_", None)
+                    if expected_names is not None:
+                        got_names = [str(c) for c in X.columns]
+                        if got_names != list(expected_names):
+                            raise FalcataError(
+                                "The feature names in data do not match training feature names: "
+                                f"expected {list(expected_names)!r}, got {got_names!r}."
+                            )
+                n_pred = int(X.shape[0]) if hasattr(X, "shape") else len(X)
+                return np.full(n_pred, float(getattr(self, "_link_target_only_intercept", 0.0)), dtype=np.float64)
             unified = getattr(self, "unified_booster_", None)
             lin_bst = getattr(self, "linear_booster_", None)
             log_bsts = list(getattr(self, "log_target_boosters_", ()))
+            link_bsts = list(getattr(self, "link_target_boosters_", ()))
             rff_m = getattr(self, "rff_model_", None)
             rff_w = float(getattr(self, "rff_weight_", 0.0))
             has_rff = rff_m is not None and rff_w != 0.0
             nt_entries_raw = self._get_selected_neural_entries()
             has_nt = bool(nt_entries_raw)
-            if unified is None and lin_bst is None and not log_bsts and not has_rff and not has_nt:
+            if unified is None and lin_bst is None and not log_bsts and not link_bsts and not has_rff and not has_nt:
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
-            if lin_bst is not None or log_bsts or has_rff or has_nt:
+            if lin_bst is not None or log_bsts or link_bsts or has_rff or has_nt:
                 ctx = (
                     "RFF/Neural hybrid models"
-                    if (has_rff or has_nt) and lin_bst is None and not log_bsts
+                    if (has_rff or has_nt) and lin_bst is None and not log_bsts and not link_bsts
                     else (
-                        "log1p-target regression models"
-                        if log_bsts and lin_bst is None and not has_rff and not has_nt
-                        else "hybrid linear_tree/log1p/RFF/Neural models"
+                        "response-space link-regression models"
+                        if link_bsts and lin_bst is None and not log_bsts and not has_rff and not has_nt
+                        else (
+                            "log1p-target regression models"
+                            if log_bsts and lin_bst is None and not link_bsts and not has_rff and not has_nt
+                            else "hybrid linear_tree/log1p/link/RFF/Neural models"
+                        )
                     )
                 )
                 _validate_hybrid_predict_kwargs(kwargs, context=ctx)
@@ -7870,19 +8074,41 @@ class DiverseEnsemble:
                                 )
                     h_kw = {k: v for k, v in kwargs.items() if k != "validate_features"}
                     return np.asarray(hybrid_bst.predict(X, raw_score=raw_score, **h_kw), dtype=np.float64)
-                margin_acc: Optional[np.ndarray] = None
+                margin_acc: Any = None
+
+                def _to_acc_array(arr: Any) -> Any:
+                    if hasattr(arr, "__cuda_array_interface__"):
+                        return arr
+                    return np.asarray(arr, dtype=np.float64)
+
+                def _clip_acc_array(arr: Any, lo: float, hi: float) -> Any:
+                    if hasattr(arr, "__cuda_array_interface__"):
+                        return arr.clip(lo, hi) if hasattr(arr, "clip") else arr.clamp(lo, hi)
+                    return np.clip(arr, lo, hi)
+
                 if unified is not None:
-                    margin_acc = np.asarray(unified.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+                    margin_acc = _to_acc_array(unified.predict(X, raw_score=True, **kwargs))
                 if lin_bst is not None:
-                    m2 = np.asarray(lin_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
+                    m2 = _to_acc_array(lin_bst.predict(X, raw_score=True, **kwargs))
                     clip_b = getattr(self, "_linear_clip_bounds_", None)
                     if clip_b is not None:
-                        m2 = np.clip(m2, clip_b[0], clip_b[1])
+                        m2 = _clip_acc_array(m2, clip_b[0], clip_b[1])
                     margin_acc = m2 if margin_acc is None else (margin_acc + m2)
                 for log_bst, w_l, smear_l, zlo_l, zhi_l in log_bsts:
                     z_hat = np.asarray(log_bst.predict(X, raw_score=True, **kwargs), dtype=np.float64)
                     y_inv = w_l * (np.exp(np.clip(z_hat, zlo_l, zhi_l)) * smear_l - 1.0)
                     margin_acc = y_inv if margin_acc is None else (margin_acc + y_inv)
+                for link_entry in link_bsts:
+                    if len(link_entry) == 3:
+                        link_bst, w_k, clip_k = link_entry
+                    else:
+                        link_bst, w_k = link_entry  # type: ignore[misc]
+                        clip_k = None
+                    p_k = _to_acc_array(link_bst.predict(X, raw_score=False, **kwargs))
+                    if clip_k is not None:
+                        p_k = _clip_acc_array(p_k, clip_k[0], clip_k[1])
+                    y_k = w_k * p_k
+                    margin_acc = y_k if margin_acc is None else (margin_acc + y_k)
                 if has_rff:
                     self._validate_raw_input_width(X)
                     rff_cols = getattr(self, "_rff_num_cols", None)
@@ -7916,9 +8142,13 @@ class DiverseEnsemble:
                     float(getattr(self, "_log_target_only_intercept", 0.0))
                     if log_bsts
                     else (
-                        float(getattr(self, "_rff_only_intercept_", 0.0))
-                        if has_rff
-                        else float(getattr(self, "_neural_only_intercept_", 0.0))
+                        float(getattr(self, "_link_target_only_intercept", 0.0))
+                        if link_bsts
+                        else (
+                            float(getattr(self, "_rff_only_intercept_", 0.0))
+                            if has_rff
+                            else float(getattr(self, "_neural_only_intercept_", 0.0))
+                        )
                     )
                 )
                 if margin_acc is None:

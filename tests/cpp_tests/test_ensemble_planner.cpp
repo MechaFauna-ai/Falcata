@@ -523,3 +523,86 @@ TEST(EnsemblePlanner, EngineParamPrecedenceGpuAliasGbrtAndAtomicErrors) {
   EXPECT_TRUE(plan["is_cuda_dev"].bool_value());
   EXPECT_TRUE(plan["apply_oblique"].bool_value());
 }
+
+TEST(EnsemblePlanner, NonL2BaseAndRegSqrtRouteToAltObjAndBoosterHasOutputTransform) {
+  // Base objective=poisson and spec reg_sqrt=true must route to kSpecOutGroupAltObj (fold members),
+  // whereas standard L2 regression stays in kSpecOutGroupNonLinear.
+  const char* specs_plain[] = {"num_leaves=7", "reg_sqrt=true num_leaves=7", "objective=poisson num_leaves=7"};
+  uint32_t sflags[3] = {};
+  ASSERT_EQ(FLC_EnsembleClassifySpecs(
+      "regression", "cpu", "objective=regression", 3, nullptr, specs_plain, nullptr, nullptr,
+      nullptr, nullptr, sflags, nullptr), 0);
+  EXPECT_NE(sflags[0] & Falcata::kSpecOutGroupNonLinear, 0u);
+  EXPECT_EQ(sflags[0] & Falcata::kSpecOutGroupAltObj, 0u);
+  EXPECT_NE(sflags[1] & Falcata::kSpecOutGroupAltObj, 0u);
+  EXPECT_NE(sflags[2] & Falcata::kSpecOutGroupAltObj, 0u);
+
+  uint32_t sflags_pois[3] = {};
+  ASSERT_EQ(FLC_EnsembleClassifySpecs(
+      "regression", "cpu", "objective=poisson", 3, nullptr, specs_plain, nullptr, nullptr,
+      nullptr, nullptr, sflags_pois, nullptr), 0);
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_NE(sflags_pois[i] & Falcata::kSpecOutGroupAltObj, 0u);
+    EXPECT_EQ(sflags_pois[i] & Falcata::kSpecOutGroupNonLinear, 0u);
+  }
+
+  // Verify FLC_BoosterHasOutputTransform across identity and non-identity objectives.
+  int out_flag = -1;
+  EXPECT_EQ(FLC_BoosterHasOutputTransform(nullptr, &out_flag), -1);
+
+  std::vector<float> X(64 * 2, 0.0f);
+  std::vector<float> y_pos(64, 1.0f);
+  std::vector<float> y_bin(64, 0.0f);
+  for (int i = 0; i < 64; ++i) {
+    X[i * 2 + 0] = static_cast<float>(i % 7) * 0.25f;
+    X[i * 2 + 1] = static_cast<float>(i % 5) * 0.3f;
+    y_pos[i] = 1.0f + static_cast<float>(i % 4);
+    y_bin[i] = static_cast<float>(i % 2);
+  }
+
+  auto check_obj = [&](const char* params, const std::vector<float>& y, int expected) {
+    DatasetHandle ds = nullptr;
+    ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, 64, 2, 1, "verbose=-1", nullptr, &ds), 0);
+    ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), 64, C_API_DTYPE_FLOAT32), 0);
+    BoosterHandle bst = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, params, &bst), 0);
+    int finished = 0;
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(bst, &finished), 0);
+    EXPECT_EQ(FLC_BoosterHasOutputTransform(bst, nullptr), -1);
+    int has_tf = -1;
+    ASSERT_EQ(FLC_BoosterHasOutputTransform(bst, &has_tf), 0);
+    EXPECT_EQ(has_tf, expected) << "params=" << params;
+    FLC_BoosterFree(bst);
+    FLC_DatasetFree(ds);
+  };
+
+  check_obj("objective=regression num_leaves=4 verbose=-1", y_pos, 0);
+  check_obj("objective=huber num_leaves=4 verbose=-1", y_pos, 0);
+  check_obj("objective=regression_l1 num_leaves=4 verbose=-1", y_pos, 0);
+  check_obj("objective=regression reg_sqrt=true num_leaves=4 verbose=-1", y_pos, 1);
+  check_obj("objective=poisson num_leaves=4 verbose=-1", y_pos, 1);
+  check_obj("objective=gamma num_leaves=4 verbose=-1", y_pos, 1);
+  check_obj("objective=tweedie num_leaves=4 verbose=-1", y_pos, 1);
+  check_obj("objective=negative_binomial num_leaves=4 verbose=-1", y_pos, 1);
+  check_obj("objective=binary num_leaves=4 verbose=-1", y_bin, 1);
+
+  // era_corr and era_sharpe use identity ConvertOutput and must report 0 (not kHostOnly -> 1).
+  std::vector<int32_t> eras(64, 0);
+  for (int i = 0; i < 64; ++i) eras[i] = i / 16;
+  for (const char* era_obj : {"objective=era_corr num_leaves=4 verbose=-1",
+                              "objective=era_sharpe num_leaves=4 verbose=-1"}) {
+    DatasetHandle ds = nullptr;
+    ASSERT_EQ(FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT32, 64, 2, 1, "verbose=-1", nullptr, &ds), 0);
+    ASSERT_EQ(FLC_DatasetSetField(ds, "label", y_pos.data(), 64, C_API_DTYPE_FLOAT32), 0);
+    ASSERT_EQ(FLC_DatasetSetField(ds, "era", eras.data(), 64, C_API_DTYPE_INT32), 0);
+    BoosterHandle bst = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, era_obj, &bst), 0);
+    int finished = 0;
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(bst, &finished), 0);
+    int has_tf = -1;
+    ASSERT_EQ(FLC_BoosterHasOutputTransform(bst, &has_tf), 0);
+    EXPECT_EQ(has_tf, 0) << "era_obj=" << era_obj;
+    FLC_BoosterFree(bst);
+    FLC_DatasetFree(ds);
+  }
+}

@@ -8966,3 +8966,16 @@ int FLC_BoosterConvertOutput(BoosterHandle handle,
   ref_booster->ConvertOutputScores(num_rows, raw_scores, out_scores);
   API_END();
 }
+
+int FLC_BoosterHasOutputTransform(BoosterHandle handle, int* out_has_transform) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("Booster handle cannot be null.");
+  }
+  if (out_has_transform == nullptr) {
+    Log::Fatal("FLC_BoosterHasOutputTransform: out_has_transform must not be null.");
+  }
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  *out_has_transform = ref_booster->HasNonIdentityOutputTransform() ? 1 : 0;
+  API_END();
+}

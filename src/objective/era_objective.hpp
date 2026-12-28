@@ -80,6 +80,10 @@ class EraObjective : public ObjectiveFunction {
 
   ~EraObjective() override {}
 
+  OutputTransform DescribeOutputTransform() const override {
+    return OutputTransform{OutputTransformKind::kNone, 1.0};
+  }
+
   void Init(const Metadata& metadata, data_size_t num_data) override {
     num_data_ = num_data;
     label_ = metadata.label();

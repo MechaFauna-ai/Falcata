@@ -163,6 +163,7 @@
 %ignore FLC_BoosterOrdinalExpectedValue;
 %ignore FLC_BoosterGetOrdinalInfo;
 %ignore FLC_BoosterConvertOutput;
+%ignore FLC_BoosterHasOutputTransform;
 %ignore FLC_IBUGCreate;
 %ignore FLC_IBUGFree;
 %ignore FLC_IBUGPredict;

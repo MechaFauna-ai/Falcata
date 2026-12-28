@@ -1331,6 +1331,8 @@ void ClassifyEnsembleSpecs(
     return it->second.AsDouble(1.0, /*or_default_if_falsy=*/false, "sigmoid", kCaller);
   }();
   const bool base_reg_sqrt = GetBoolParam(base_canon, "reg_sqrt", false);
+  const std::string base_reg_obj = CanonicalRegObj(GetLowerStr(base_canon, "objective", "regression"));
+  const bool base_non_l2_reg = (task == PlannerTask::kRegression) && (base_reg_obj != "regression" || base_reg_sqrt);
 
   // Parse and evaluate all specs into temporary buffers before committing to caller outputs
   // so an error on a later spec never leaves earlier output slots partially mutated.
@@ -1373,6 +1375,16 @@ void ClassifyEnsembleSpecs(
         sigmoid_mismatch = (sp_sig != base_sigmoid);
       }
 
+      const bool sp_reg_sqrt = [&]() {
+        const auto it = sp_canon.find("reg_sqrt");
+        if (it != sp_canon.end() && !it->second.IsNull()) {
+          return it->second.ParseBool();
+        }
+        return base_reg_sqrt;
+      }();
+      const bool needs_alt_reg_group =
+          has_alt_reg || (task == PlannerTask::kRegression && (base_non_l2_reg || sp_reg_sqrt));
+
       const bool log1p_invalid_reg_sqrt = GetBoolParam(sp_canon, "reg_sqrt", false) || base_reg_sqrt;
       bool log1p_invalid_obj = false;
       if (const auto it_obj = sp_canon.find("objective"); it_obj != sp_canon.end()) {
@@ -1399,7 +1411,7 @@ void ClassifyEnsembleSpecs(
           sf |= kSpecOutGroupLinear;
         } else if (is_so) {
           sf |= kSpecOutGroupSparseOblique;
-        } else if (has_alt_reg) {
+        } else if (needs_alt_reg_group) {
           sf |= kSpecOutGroupAltObj;
         } else {
           sf |= kSpecOutGroupNonLinear;
