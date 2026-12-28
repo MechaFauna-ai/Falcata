@@ -1,0 +1,159 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for
+ * license information.
+ */
+
+#ifndef FALCATA_INCLUDE_FALCATA_CUDA_CUDA_EXACT_SUM_HU_
+#define FALCATA_INCLUDE_FALCATA_CUDA_CUDA_EXACT_SUM_HU_
+
+#ifdef USE_CUDA
+
+#include <cuda_runtime.h>
+#ifdef __CUDACC__
+#include <math_constants.h>
+#endif  // __CUDACC__
+
+#include <cmath>
+#include <type_traits>
+
+namespace Falcata {
+
+/*!
+ * \brief A sum of floating-point values stored as base-2^32 digits in 64-bit signed integers:
+ *        exact for every finite addend in ScalarT and independent of addition order. Each addend
+ *        contributes less than 2^32 to any single digit, so up to 2^31 rows cannot overflow one.
+ */
+using ExactSumDigit = long long;  // NOLINT(runtime/int)
+
+template <typename ScalarT>
+struct ExactSumTraits;
+
+template <>
+struct ExactSumTraits<float> {
+  /*! \brief Binary exponent of the lowest bit a finite float can have. */
+  static constexpr int kMinExponent = -149;
+  /*! \brief Base-2^32 digits from 2^-149 through FLT_MAX * 255 plus carry headroom for 2^31 rows. */
+  static constexpr int kDigits = 10;
+};
+
+template <>
+struct ExactSumTraits<double> {
+  /*! \brief Binary exponent of the lowest bit a finite double can have. */
+  static constexpr int kMinExponent = -1074;
+  /*! \brief Base-2^32 digits from 2^-1074 through DBL_MAX plus carry headroom for 2^31 rows. */
+  static constexpr int kDigits = 67;
+};
+
+constexpr unsigned int kExactNonFinPosInf = 1u;
+constexpr unsigned int kExactNonFinNegInf = 2u;
+constexpr unsigned int kExactNonFinNaN = 4u;
+
+#ifdef __CUDACC__
+
+/*! \brief Atomically adds a finite value (exact in ScalarT, or float * uint8_t) into kDigits digits. */
+template <typename ScalarT, bool BLOCK_SCOPE = false>
+__device__ __forceinline__ void AtomicAddExact(ExactSumDigit* digits, const double value) {
+  if (value == 0.0) {
+    return;
+  }
+  constexpr int kMinExponent = ExactSumTraits<ScalarT>::kMinExponent;
+  int exponent = 0;
+  unsigned long long mantissa =  // NOLINT(runtime/int)
+      static_cast<unsigned long long>(ldexp(frexp(fabs(value), &exponent), 53));  // NOLINT(runtime/int)
+  const int zeros = __ffsll(static_cast<long long>(mantissa)) - 1;  // NOLINT(runtime/int)
+  mantissa >>= zeros;
+  const int position = exponent - 53 + zeros - kMinExponent;
+  const int shift = position & 31;
+  // value = mantissa * 2^position in three digits below 2^32; a float addend fills at most two.
+  const unsigned long long low = (mantissa & 0xffffffffULL) << shift;  // NOLINT(runtime/int)
+  const unsigned long long high = (mantissa >> 32) << shift;  // NOLINT(runtime/int)
+  const unsigned long long middle = (low >> 32) + (high & 0xffffffffULL);  // NOLINT(runtime/int)
+  const unsigned long long parts[3] = {  // NOLINT(runtime/int)
+      low & 0xffffffffULL, middle & 0xffffffffULL, (high >> 32) + (middle >> 32)};
+  // atomicAdd has no signed 64-bit form; two's complement addition yields the same bits.
+  unsigned long long* bits = reinterpret_cast<unsigned long long*>(digits + (position >> 5));  // NOLINT(runtime/int)
+#pragma unroll
+  for (int i = 0; i < 3; ++i) {
+    if (parts[i] != 0ULL) {
+      const unsigned long long delta = value < 0.0 ? 0ULL - parts[i] : parts[i];  // NOLINT(runtime/int)
+      if constexpr (BLOCK_SCOPE) {
+        atomicAdd_block(bits + i, delta);
+      } else {
+        atomicAdd(bits + i, delta);
+      }
+    }
+  }
+}
+
+/*! \brief Atomically adds a finite or non-finite value, tracking Inf/NaN in an order-free bitmask. */
+template <typename ScalarT, bool BLOCK_SCOPE = false>
+__device__ __forceinline__ void AtomicAddExactOrNonFinite(
+    ExactSumDigit* digits, unsigned int* nonfin_mask, const double value) {
+  if (isfinite(value)) {
+    AtomicAddExact<ScalarT, BLOCK_SCOPE>(digits, value);
+    return;
+  }
+  const unsigned int flag = isnan(value) ? kExactNonFinNaN
+                          : (value > 0.0 ? kExactNonFinPosInf : kExactNonFinNegInf);
+  if constexpr (BLOCK_SCOPE) {
+    atomicOr_block(nonfin_mask, flag);
+  } else {
+    atomicOr(nonfin_mask, flag);
+  }
+}
+
+/*! \brief Carries digits into [0, 2^32) for all digits except the top digit, which keeps the sign. */
+template <int K_DIGITS>
+__device__ __forceinline__ void CarryExactSum(ExactSumDigit* digits) {
+  for (int i = 0; i + 1 < K_DIGITS; ++i) {
+    const ExactSumDigit carry = digits[i] >> 32;
+    digits[i] &= 0xffffffffLL;
+    digits[i + 1] += carry;
+  }
+}
+
+/*! \brief Reconstructs the exact-sum accumulator into a double in fixed descending digit order. */
+template <typename ScalarT>
+__device__ __forceinline__ double ExactSumValue(const ExactSumDigit* sum) {
+  constexpr int kDigits = ExactSumTraits<ScalarT>::kDigits;
+  constexpr int kMinExponent = ExactSumTraits<ScalarT>::kMinExponent;
+  ExactSumDigit digits[kDigits];
+  for (int i = 0; i < kDigits; ++i) {
+    digits[i] = sum[i];
+  }
+  CarryExactSum<kDigits>(digits);
+  const bool negative = digits[kDigits - 1] < 0;
+  if (negative) {
+    for (int i = 0; i < kDigits; ++i) {
+      digits[i] = -digits[i];
+    }
+    CarryExactSum<kDigits>(digits);
+  }
+  double value = 0.0;
+  for (int i = kDigits - 1; i >= 0; --i) {
+    value += ldexp(static_cast<double>(digits[i]), 32 * i + kMinExponent);
+  }
+  return negative ? -value : value;
+}
+
+/*! \brief Reconstructs the exact-sum accumulator, honoring any recorded Inf/NaN bitmask. */
+template <typename ScalarT>
+__device__ __forceinline__ double ExactSumValueOrNonFinite(
+    const ExactSumDigit* sum, const unsigned int nonfin_mask) {
+  if (nonfin_mask != 0u) {
+    if ((nonfin_mask & kExactNonFinNaN) != 0u ||
+        ((nonfin_mask & kExactNonFinPosInf) != 0u && (nonfin_mask & kExactNonFinNegInf) != 0u)) {
+      return CUDART_NAN;
+    }
+    return (nonfin_mask & kExactNonFinPosInf) != 0u ? CUDART_INF : -CUDART_INF;
+  }
+  return ExactSumValue<ScalarT>(sum);
+}
+
+#endif  // __CUDACC__
+
+}  // namespace Falcata
+
+#endif  // USE_CUDA
+#endif  // FALCATA_INCLUDE_FALCATA_CUDA_CUDA_EXACT_SUM_HU_

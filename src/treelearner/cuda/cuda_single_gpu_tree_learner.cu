@@ -292,6 +292,127 @@ __global__ void CalcRefitLeafOutputKernel(
   }
 }
 
+constexpr int kRefitExactDigits = ExactSumTraits<score_t>::kDigits;
+// Fits within the default 48 KiB shared-memory limit per block for both float and double score_t.
+constexpr int kRefitExactSmemLeaves = (sizeof(score_t) == sizeof(float)) ? 256 : 32;
+
+__global__ void ReduceLeafStatKernel_ExactSharedMemory(
+  const score_t* gradients,
+  const score_t* hessians,
+  const int num_leaves,
+  const data_size_t num_data,
+  const int* data_index_to_leaf_index,
+  ExactSumDigit* exact_grad_buffer,
+  ExactSumDigit* exact_hess_buffer,
+  unsigned int* nonfin_grad_buffer,
+  unsigned int* nonfin_hess_buffer,
+  data_size_t* leaf_count_stat_buffer) {
+  extern __shared__ unsigned char smem_raw[];
+  const size_t digits_total = static_cast<size_t>(num_leaves) * kRefitExactDigits;
+  ExactSumDigit* s_grad = reinterpret_cast<ExactSumDigit*>(smem_raw);
+  ExactSumDigit* s_hess = s_grad + digits_total;
+  unsigned int* s_nf_grad = reinterpret_cast<unsigned int*>(s_hess + digits_total);
+  unsigned int* s_nf_hess = s_nf_grad + num_leaves;
+  data_size_t* s_cnt = reinterpret_cast<data_size_t*>(s_nf_hess + num_leaves);
+
+  for (size_t i = threadIdx.x; i < digits_total; i += blockDim.x) {
+    s_grad[i] = 0;
+    s_hess[i] = 0;
+  }
+  for (int l = static_cast<int>(threadIdx.x); l < num_leaves; l += static_cast<int>(blockDim.x)) {
+    s_nf_grad[l] = 0u;
+    s_nf_hess[l] = 0u;
+    s_cnt[l] = 0;
+  }
+  __syncthreads();
+
+  const data_size_t stride = static_cast<data_size_t>(gridDim.x) * static_cast<data_size_t>(blockDim.x);
+  for (data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+       data_index < num_data;
+       data_index += stride) {
+    const int leaf_index = data_index_to_leaf_index[data_index];
+    if (leaf_index >= 0 && leaf_index < num_leaves) {
+      const size_t off = static_cast<size_t>(leaf_index) * kRefitExactDigits;
+      AtomicAddExactOrNonFinite<score_t, true>(
+          s_grad + off, s_nf_grad + leaf_index, static_cast<double>(gradients[data_index]));
+      AtomicAddExactOrNonFinite<score_t, true>(
+          s_hess + off, s_nf_hess + leaf_index, static_cast<double>(hessians[data_index]));
+      atomicAdd_block(s_cnt + leaf_index, static_cast<data_size_t>(1));
+    }
+  }
+  __syncthreads();
+
+  unsigned long long* g_grad = reinterpret_cast<unsigned long long*>(exact_grad_buffer);  // NOLINT(runtime/int)
+  unsigned long long* g_hess = reinterpret_cast<unsigned long long*>(exact_hess_buffer);  // NOLINT(runtime/int)
+  for (size_t i = threadIdx.x; i < digits_total; i += blockDim.x) {
+    const ExactSumDigit dg = s_grad[i];
+    const ExactSumDigit dh = s_hess[i];
+    if (dg != 0) {
+      atomicAdd(g_grad + i, static_cast<unsigned long long>(dg));  // NOLINT(runtime/int)
+    }
+    if (dh != 0) {
+      atomicAdd(g_hess + i, static_cast<unsigned long long>(dh));  // NOLINT(runtime/int)
+    }
+  }
+  for (int l = static_cast<int>(threadIdx.x); l < num_leaves; l += static_cast<int>(blockDim.x)) {
+    const unsigned int nfg = s_nf_grad[l];
+    const unsigned int nfh = s_nf_hess[l];
+    const data_size_t cnt = s_cnt[l];
+    if (nfg != 0u) {
+      atomicOr(nonfin_grad_buffer + l, nfg);
+    }
+    if (nfh != 0u) {
+      atomicOr(nonfin_hess_buffer + l, nfh);
+    }
+    if (cnt != 0) {
+      atomicAdd(leaf_count_stat_buffer + l, cnt);
+    }
+  }
+}
+
+__global__ void ReduceLeafStatKernel_ExactGlobalMemory(
+  const score_t* gradients,
+  const score_t* hessians,
+  const int num_leaves,
+  const data_size_t num_data,
+  const int* data_index_to_leaf_index,
+  ExactSumDigit* exact_grad_buffer,
+  ExactSumDigit* exact_hess_buffer,
+  unsigned int* nonfin_grad_buffer,
+  unsigned int* nonfin_hess_buffer,
+  data_size_t* leaf_count_stat_buffer) {
+  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (data_index < num_data) {
+    const int leaf_index = data_index_to_leaf_index[data_index];
+    if (leaf_index >= 0 && leaf_index < num_leaves) {
+      const size_t off = static_cast<size_t>(leaf_index) * kRefitExactDigits;
+      AtomicAddExactOrNonFinite<score_t, false>(
+          exact_grad_buffer + off, nonfin_grad_buffer + leaf_index, static_cast<double>(gradients[data_index]));
+      AtomicAddExactOrNonFinite<score_t, false>(
+          exact_hess_buffer + off, nonfin_hess_buffer + leaf_index, static_cast<double>(hessians[data_index]));
+      atomicAdd(leaf_count_stat_buffer + leaf_index, static_cast<data_size_t>(1));
+    }
+  }
+}
+
+__global__ void FinalizeExactLeafStatKernel(
+  const int num_leaves,
+  const ExactSumDigit* exact_grad_buffer,
+  const ExactSumDigit* exact_hess_buffer,
+  const unsigned int* nonfin_grad_buffer,
+  const unsigned int* nonfin_hess_buffer,
+  double* leaf_grad_stat_buffer,
+  double* leaf_hess_stat_buffer) {
+  const int leaf_index = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (leaf_index < num_leaves) {
+    const size_t off = static_cast<size_t>(leaf_index) * kRefitExactDigits;
+    leaf_grad_stat_buffer[leaf_index] =
+        ExactSumValueOrNonFinite<score_t>(exact_grad_buffer + off, nonfin_grad_buffer[leaf_index]);
+    leaf_hess_stat_buffer[leaf_index] =
+        ExactSumValueOrNonFinite<score_t>(exact_hess_buffer + off, nonfin_hess_buffer[leaf_index]);
+  }
+}
+
 void CUDASingleGPUTreeLearner::LaunchReduceLeafStatKernel(
   const score_t* gradients, const score_t* hessians, const int num_leaves, const data_size_t num_data) const {
   if (num_data <= 0 || num_leaves <= 0) {
@@ -299,6 +420,32 @@ void CUDASingleGPUTreeLearner::LaunchReduceLeafStatKernel(
   }
   const cudaStream_t stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const int num_block = (num_data + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
+  if (config_->deterministic) {
+    const size_t digits_total = static_cast<size_t>(num_leaves) * kRefitExactDigits;
+    ExactSumDigit* exact_grad = cuda_refit_exact_buffer_.RawData();
+    ExactSumDigit* exact_hess = exact_grad + digits_total;
+    unsigned int* nonfin_grad = cuda_refit_nonfin_buffer_.RawData();
+    unsigned int* nonfin_hess = nonfin_grad + num_leaves;
+    if (num_leaves <= kRefitExactSmemLeaves) {
+      const int grid_blocks = std::min(num_block, 256);
+      const size_t smem_bytes =
+          static_cast<size_t>(num_leaves) * (2 * kRefitExactDigits * sizeof(ExactSumDigit) +
+                                             2 * sizeof(unsigned int) + sizeof(data_size_t));
+      ReduceLeafStatKernel_ExactSharedMemory<<<grid_blocks, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, smem_bytes, stream>>>(
+          gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
+          exact_grad, exact_hess, nonfin_grad, nonfin_hess, cuda_leaf_count_stat_buffer_.RawData());
+    } else {
+      ReduceLeafStatKernel_ExactGlobalMemory<<<num_block, CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE, 0, stream>>>(
+          gradients, hessians, num_leaves, num_data, cuda_data_partition_->cuda_data_index_to_leaf_index(),
+          exact_grad, exact_hess, nonfin_grad, nonfin_hess, cuda_leaf_count_stat_buffer_.RawData());
+    }
+    constexpr int kFinalizeBlock = 256;
+    const int finalize_blocks = (num_leaves + kFinalizeBlock - 1) / kFinalizeBlock;
+    FinalizeExactLeafStatKernel<<<finalize_blocks, kFinalizeBlock, 0, stream>>>(
+        num_leaves, exact_grad, exact_hess, nonfin_grad, nonfin_hess,
+        cuda_leaf_gradient_stat_buffer_.RawData(), cuda_leaf_hessian_stat_buffer_.RawData());
+    return;
+  }
   if (num_leaves <= 2048) {
     const size_t smem_bytes =
         static_cast<size_t>(num_leaves) * (2 * sizeof(double) + sizeof(data_size_t));

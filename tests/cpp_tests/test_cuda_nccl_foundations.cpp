@@ -1854,6 +1854,100 @@ TEST(CUDANCCLFoundations, SingleRankNCCLRadixQuantileRenewParity) {
       EXPECT_NEAR(h_out[l], ref_weighted(l, alpha, true), 1e-12)
           << "weighted(skip0) alpha=" << alpha << " leaf=" << l;
     }
+
+    // Deterministic weighted path matches the same reference
+    CopyFromHostToCUDADevice<double>(d_out.RawData(), init_out.data(), init_out.size(), __FILE__, __LINE__);
+    Falcata::NCCLRenewTreeOutputQuantileCUDA(
+        comm, d_score.RawDataReadOnly(), d_label.RawDataReadOnly(), d_weight.RawDataReadOnly(),
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/true,
+        d_indices.RawDataReadOnly(), d_counts.RawDataReadOnly(), d_starts.RawDataReadOnly(),
+        num_leaves, alpha, d_out.RawData(), 1, 0, nullptr, /*deterministic=*/true);
+    CopyFromCUDADeviceToHost<double>(h_out.data(), d_out.RawDataReadOnly(), h_out.size(), __FILE__, __LINE__);
+    EXPECT_DOUBLE_EQ(h_out[0], 0.0);
+    for (int l = 1; l < num_leaves; ++l) {
+      EXPECT_NEAR(h_out[l], ref_weighted(l, alpha, true), 1e-12)
+          << "weighted_det(skip0) alpha=" << alpha << " leaf=" << l;
+    }
+  }
+}
+
+TEST(CUDANCCLFoundations, WeightedQuantileRenewDeterministicIdenticalAcrossRuns) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count < 1) {
+    GTEST_SKIP() << "Requires at least 1 CUDA GPU";
+  }
+  if (!Falcata::NcclShim::Available()) {
+    GTEST_SKIP() << "libnccl.so.2 not loadable";
+  }
+
+  Falcata::NCCLTopology topo(0, 1, "", 16);
+  topo.InitNCCL();
+  ncclComm_t comm = topo.nccl_communicator(0);
+  ASSERT_NE(comm, nullptr);
+
+  constexpr int kNumLeaves = 64;
+  constexpr int kRowsPerLeaf = 16384;
+  constexpr data_size_t kTotal = kNumLeaves * kRowsPerLeaf;
+  std::mt19937 rng(42);
+  std::normal_distribution<double> norm_dist(0.0, 2.0);
+  std::uniform_real_distribution<double> ud(std::log(1e-3), std::log(1e5));
+
+  std::vector<double> scores(static_cast<size_t>(kTotal), 0.0);
+  std::vector<Falcata::label_t> labels(static_cast<size_t>(kTotal));
+  std::vector<Falcata::label_t> weights(static_cast<size_t>(kTotal));
+  std::vector<data_size_t> indices(static_cast<size_t>(kTotal));
+  std::vector<data_size_t> starts(kNumLeaves);
+  std::vector<data_size_t> counts(kNumLeaves);
+  for (int l = 0; l < kNumLeaves; ++l) {
+    starts[l] = l * kRowsPerLeaf;
+    counts[l] = kRowsPerLeaf;
+    for (int i = 0; i < kRowsPerLeaf; ++i) {
+      const size_t idx = static_cast<size_t>(l * kRowsPerLeaf + i);
+      indices[idx] = static_cast<data_size_t>(idx);
+      labels[idx] = static_cast<Falcata::label_t>(norm_dist(rng));
+      weights[idx] = static_cast<Falcata::label_t>(std::exp(ud(rng)));
+    }
+    std::shuffle(indices.begin() + starts[l], indices.begin() + starts[l] + counts[l], rng);
+  }
+
+  CUDAVector<double> d_score(scores.size());
+  CUDAVector<Falcata::label_t> d_label(labels.size());
+  CUDAVector<Falcata::label_t> d_weight(weights.size());
+  CUDAVector<data_size_t> d_indices(indices.size());
+  CUDAVector<data_size_t> d_starts(starts.size());
+  CUDAVector<data_size_t> d_counts(counts.size());
+  CUDAVector<double> d_out(kNumLeaves);
+  CopyFromHostToCUDADevice<double>(d_score.RawData(), scores.data(), scores.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<Falcata::label_t>(d_label.RawData(), labels.data(), labels.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<Falcata::label_t>(d_weight.RawData(), weights.data(), weights.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<data_size_t>(d_indices.RawData(), indices.data(), indices.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<data_size_t>(d_starts.RawData(), starts.data(), starts.size(), __FILE__, __LINE__);
+  CopyFromHostToCUDADevice<data_size_t>(d_counts.RawData(), counts.data(), counts.size(), __FILE__, __LINE__);
+
+  const std::vector<double> alphas = {0.1, 0.25, 0.5, 0.75, 0.9};
+  std::vector<double> h_out(kNumLeaves);
+  std::vector<uint64_t> ref_bits;
+  for (int r = 0; r < 10; ++r) {
+    std::vector<uint64_t> cur_bits;
+    cur_bits.reserve(alphas.size() * kNumLeaves);
+    for (const double alpha : alphas) {
+      Falcata::NCCLRenewTreeOutputQuantileCUDA(
+          comm, d_score.RawDataReadOnly(), d_label.RawDataReadOnly(), d_weight.RawDataReadOnly(),
+          /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+          d_indices.RawDataReadOnly(), d_counts.RawDataReadOnly(), d_starts.RawDataReadOnly(),
+          kNumLeaves, alpha, d_out.RawData(), 1, 0, nullptr, /*deterministic=*/true);
+      CopyFromCUDADeviceToHost<double>(h_out.data(), d_out.RawDataReadOnly(), h_out.size(), __FILE__, __LINE__);
+      for (const double v : h_out) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        cur_bits.push_back(bits);
+      }
+    }
+    if (r == 0) {
+      ref_bits = std::move(cur_bits);
+    } else {
+      EXPECT_EQ(cur_bits, ref_bits) << "run " << r << " differed under deterministic=true";
+    }
   }
 }
 

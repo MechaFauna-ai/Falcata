@@ -12926,7 +12926,7 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const sc
   const cudaStream_t exec_stream = multiclass_exec_stream();
   const size_t num_leaves_sz = static_cast<size_t>(std::max(0, num_leaves));
   size_t required_buffer_size = num_leaves_sz;
-  if (num_leaves > 2048 && refit_num_data_ > 0) {
+  if (!config_->deterministic && num_leaves > 2048 && refit_num_data_ > 0) {
     const int num_block =
         (refit_num_data_ + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
     required_buffer_size *= static_cast<size_t>(num_block + 1);
@@ -12940,7 +12940,38 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const sc
   if (num_leaves_sz > cuda_leaf_count_stat_buffer_.Size()) {
     cuda_leaf_count_stat_buffer_.ResizeDiscard(num_leaves_sz);
   }
-  if (num_leaves > 0) {
+  if (config_->deterministic && num_leaves > 0) {
+    const size_t exact_needed = 2 * num_leaves_sz * static_cast<size_t>(ExactSumTraits<score_t>::kDigits);
+    const size_t nonfin_needed = 2 * num_leaves_sz;
+    if (exact_needed > cuda_refit_exact_buffer_.Size()) {
+      cuda_refit_exact_buffer_.ResizeDiscard(exact_needed);
+    }
+    if (nonfin_needed > cuda_refit_nonfin_buffer_.Size()) {
+      cuda_refit_nonfin_buffer_.ResizeDiscard(nonfin_needed);
+    }
+    if (exec_stream != nullptr) {
+      SetCUDAMemoryAsync<ExactSumDigit>(cuda_refit_exact_buffer_.RawData(), 0, exact_needed,
+                                        exec_stream, __FILE__, __LINE__);
+      SetCUDAMemoryAsync<unsigned int>(cuda_refit_nonfin_buffer_.RawData(), 0, nonfin_needed,
+                                       exec_stream, __FILE__, __LINE__);
+      SetCUDAMemoryAsync<data_size_t>(cuda_leaf_count_stat_buffer_.RawData(), 0, num_leaves_sz,
+                                      exec_stream, __FILE__, __LINE__);
+      if (refit_num_data_ <= 0) {
+        SetCUDAMemoryAsync<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0, num_leaves_sz,
+                                   exec_stream, __FILE__, __LINE__);
+        SetCUDAMemoryAsync<double>(cuda_leaf_hessian_stat_buffer_.RawData(), 0, num_leaves_sz,
+                                   exec_stream, __FILE__, __LINE__);
+      }
+    } else {
+      SetCUDAMemory<ExactSumDigit>(cuda_refit_exact_buffer_.RawData(), 0, exact_needed, __FILE__, __LINE__);
+      SetCUDAMemory<unsigned int>(cuda_refit_nonfin_buffer_.RawData(), 0, nonfin_needed, __FILE__, __LINE__);
+      SetCUDAMemory<data_size_t>(cuda_leaf_count_stat_buffer_.RawData(), 0, num_leaves_sz, __FILE__, __LINE__);
+      if (refit_num_data_ <= 0) {
+        SetCUDAMemory<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0, num_leaves_sz, __FILE__, __LINE__);
+        SetCUDAMemory<double>(cuda_leaf_hessian_stat_buffer_.RawData(), 0, num_leaves_sz, __FILE__, __LINE__);
+      }
+    }
+  } else if (num_leaves > 0) {
     if (exec_stream != nullptr) {
       SetCUDAMemoryAsync<double>(cuda_leaf_gradient_stat_buffer_.RawData(), 0,
                                  static_cast<size_t>(num_leaves), exec_stream, __FILE__, __LINE__);

@@ -64,7 +64,7 @@ template <typename HOST_OBJECTIVE>
 class CUDAPercentileRegressionObjective : public CUDARegressionObjectiveInterface<HOST_OBJECTIVE> {
  public:
   explicit CUDAPercentileRegressionObjective(const Config& config)
-      : CUDARegressionObjectiveInterface<HOST_OBJECTIVE>(config) {}
+      : CUDARegressionObjectiveInterface<HOST_OBJECTIVE>(config), deterministic_(config.deterministic) {}
 
   explicit CUDAPercentileRegressionObjective(const std::vector<std::string>& strs)
       : CUDARegressionObjectiveInterface<HOST_OBJECTIVE>(strs) {}
@@ -90,6 +90,7 @@ class CUDAPercentileRegressionObjective : public CUDARegressionObjectiveInterfac
   CUDAVector<double> cuda_residual_buffer_;
   CUDAVector<label_t> cuda_weight_by_leaf_buffer_;
   CUDAVector<label_t> cuda_percentile_result_;
+  bool deterministic_ = false;
 };
 
 class CUDARegressionL2loss : public CUDARegressionObjectiveInterface<RegressionL2loss> {

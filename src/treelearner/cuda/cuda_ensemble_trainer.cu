@@ -636,63 +636,6 @@ void EnsembleLaunchMemberRowMultStats(
 
 namespace {
 
-// Adds a finite value to a sum of kExactSumDigits digits (see ExactSumDigit).
-__device__ __forceinline__ void AtomicAddExact(ExactSumDigit* digits, const double value) {
-  if (value == 0.0) {
-    return;
-  }
-  int exponent = 0;
-  unsigned long long mantissa =  // NOLINT(runtime/int)
-      static_cast<unsigned long long>(ldexp(frexp(fabs(value), &exponent), 53));  // NOLINT(runtime/int)
-  const int zeros = __ffsll(static_cast<long long>(mantissa)) - 1;  // NOLINT(runtime/int)
-  mantissa >>= zeros;
-  const int position = exponent - 53 + zeros - kExactSumMinExponent;
-  const int shift = position & 31;
-  // value = mantissa * 2^position in three digits below 2^32; a float weight fills only the first two.
-  const unsigned long long low = (mantissa & 0xffffffffULL) << shift;  // NOLINT(runtime/int)
-  const unsigned long long high = (mantissa >> 32) << shift;  // NOLINT(runtime/int)
-  const unsigned long long middle = (low >> 32) + (high & 0xffffffffULL);  // NOLINT(runtime/int)
-  const unsigned long long parts[3] = {  // NOLINT(runtime/int)
-      low & 0xffffffffULL, middle & 0xffffffffULL, (high >> 32) + (middle >> 32)};
-  // atomicAdd has no signed 64-bit form; two's complement addition is the same bits.
-  unsigned long long* bits = reinterpret_cast<unsigned long long*>(digits + (position >> 5));  // NOLINT(runtime/int)
-#pragma unroll
-  for (int i = 0; i < 3; ++i) {
-    if (parts[i] != 0ULL) {
-      atomicAdd(bits + i, value < 0.0 ? 0ULL - parts[i] : parts[i]);
-    }
-  }
-}
-
-// Carries the digits into [0, 2^32), all but the last, which keeps the sign.
-__device__ __forceinline__ void CarryExactSum(ExactSumDigit* digits) {
-  for (int i = 0; i + 1 < kExactSumDigits; ++i) {
-    const ExactSumDigit carry = digits[i] >> 32;
-    digits[i] &= 0xffffffffLL;
-    digits[i + 1] += carry;
-  }
-}
-
-__device__ __forceinline__ double ExactSumValue(const ExactSumDigit* sum) {
-  ExactSumDigit digits[kExactSumDigits];
-  for (int i = 0; i < kExactSumDigits; ++i) {
-    digits[i] = sum[i];
-  }
-  CarryExactSum(digits);
-  const bool negative = digits[kExactSumDigits - 1] < 0;
-  if (negative) {
-    for (int i = 0; i < kExactSumDigits; ++i) {
-      digits[i] = -digits[i];
-    }
-    CarryExactSum(digits);
-  }
-  double value = 0.0;
-  for (int i = kExactSumDigits - 1; i >= 0; --i) {
-    value += ldexp(static_cast<double>(digits[i]), 32 * i + kExactSumMinExponent);
-  }
-  return negative ? -value : value;
-}
-
 __global__ void EnsembleBreimanAccumLeafKernel(
     const int* __restrict__ row_to_leaf,
     const data_size_t* __restrict__ bag_indices,
@@ -724,7 +667,7 @@ __global__ void EnsembleBreimanAccumLeafKernel(
     return;
   }
   // Per leaf: the negative rows' weight, then the positive rows'.
-  AtomicAddExact(sums + (2 * static_cast<size_t>(leaf) + cls) * kExactSumDigits, w);
+  AtomicAddExact<label_t>(sums + (2 * static_cast<size_t>(leaf) + cls) * kExactSumDigits, w);
 }
 
 __global__ void EnsembleBreimanFinalizeLeafKernel(
@@ -742,8 +685,8 @@ __global__ void EnsembleBreimanFinalizeLeafKernel(
   }
   const ExactSumDigit* leaf_sums = sums + 2 * static_cast<size_t>(leaf) * kExactSumDigits;
   // A class whose label factor is not positive does not count.
-  const double sum_neg = fmax(label_w_neg, 0.0) * ExactSumValue(leaf_sums);
-  const double sum_pos = fmax(label_w_pos, 0.0) * ExactSumValue(leaf_sums + kExactSumDigits);
+  const double sum_neg = fmax(label_w_neg, 0.0) * ExactSumValue<label_t>(leaf_sums);
+  const double sum_pos = fmax(label_w_pos, 0.0) * ExactSumValue<label_t>(leaf_sums + kExactSumDigits);
   const double denom = sum_neg + sum_pos + safe_alpha;
   const double p_hat = (denom > 0.0) ? ((sum_pos + safe_alpha * safe_prior) / denom) : safe_prior;
   const double pc = fmin(1.0 - 1e-6, fmax(1e-6, p_hat));
@@ -1027,7 +970,7 @@ __global__ void EnsembleMulticlassClassWeightsKernel(
       if (rm > 1u) {
         w *= static_cast<double>(rm);
       }
-      AtomicAddExact(sums + static_cast<size_t>(lbl) * kExactSumDigits, w);
+      AtomicAddExact<label_t>(sums + static_cast<size_t>(lbl) * kExactSumDigits, w);
     }
   }
 }
@@ -1037,7 +980,7 @@ __global__ void EnsembleMulticlassClassWeightsFinalizeKernel(
     double* __restrict__ out_class_weights) {
   const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (c < num_class) {
-    out_class_weights[c] = ExactSumValue(sums + static_cast<size_t>(c) * kExactSumDigits);
+    out_class_weights[c] = ExactSumValue<label_t>(sums + static_cast<size_t>(c) * kExactSumDigits);
   }
 }
 

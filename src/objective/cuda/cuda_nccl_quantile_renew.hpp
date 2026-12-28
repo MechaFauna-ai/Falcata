@@ -36,7 +36,8 @@ void NCCLRenewTreeOutputQuantileCUDA(
     double* leaf_out,
     int leaf_stride = 1,
     int leaf_offset = 0,
-    double* leaf_scalar_out = nullptr);
+    double* leaf_scalar_out = nullptr,
+    bool deterministic = false);
 
 }  // namespace Falcata
 

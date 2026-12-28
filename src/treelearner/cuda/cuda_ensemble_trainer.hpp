@@ -8,6 +8,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/config.h>
+#include <Falcata/cuda/cuda_exact_sum.hu>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/dataset.h>
 #include <Falcata/objective_function.h>
@@ -132,17 +133,11 @@ struct EnsembleTrainResult {
   EnsembleRunStats stats;
 };
 
-/*!
- * \brief A sum of row weights as digits of 32 bits each, held in 64-bit integers: exact for every finite weight
- *        and in every order of addition. A row adds less than 2^32 to a digit, so 2^31 rows cannot overflow one.
- */
-using ExactSumDigit = long long;  // NOLINT(runtime/int)
-
 /*! \brief Binary exponent of the lowest bit a weight can have. */
-constexpr int kExactSumMinExponent = sizeof(label_t) == sizeof(float) ? -149 : -1074;
+constexpr int kExactSumMinExponent = ExactSumTraits<label_t>::kMinExponent;
 
 /*! \brief Digits from there to the largest weight times 255, and the carries of 2^31 rows. */
-constexpr int kExactSumDigits = sizeof(label_t) == sizeof(float) ? 10 : 67;
+constexpr int kExactSumDigits = ExactSumTraits<label_t>::kDigits;
 
 /*! \brief Most blocks an order-fixed reduction uses, and so the partial sums one launch writes. */
 constexpr int kEnsembleSumBlocks = 512;

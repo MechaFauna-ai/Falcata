@@ -1014,7 +1014,7 @@ void CUDARegressionL1loss::LaunchRenewTreeOutputCUDAKernel(
         nccl_communicator_, score, cuda_labels_, cuda_weights_,
         /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, 0.5, leaf_value);
+        num_leaves, 0.5, leaf_value, 1, 0, nullptr, deterministic_);
     return;
   }
 #endif  // USE_NCCL
@@ -1688,7 +1688,7 @@ void CUDARegressionQuantileloss::LaunchRenewTreeOutputCUDAKernel(
         nccl_communicator_, score, cuda_labels_, cuda_weights_,
         /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, alpha_, leaf_value);
+        num_leaves, alpha_, leaf_value, 1, 0, nullptr, deterministic_);
     return;
   }
 #endif  // USE_NCCL
@@ -1936,7 +1936,7 @@ void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
         nccl_communicator_, score, cuda_labels_, cuda_label_weight_.RawDataReadOnly(),
         /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, 0.5, leaf_value);
+        num_leaves, 0.5, leaf_value, 1, 0, nullptr, deterministic_);
     return;
   }
 #endif  // USE_NCCL

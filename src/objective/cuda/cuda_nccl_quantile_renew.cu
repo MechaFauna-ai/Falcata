@@ -9,6 +9,7 @@
 #include "cuda_nccl_quantile_renew.hpp"
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
+#include <Falcata/cuda/cuda_exact_sum.hu>
 
 #include <cmath>
 #include <cstdint>
@@ -331,6 +332,7 @@ __global__ void WeightedInitStateKernel(
   states[leaf] = st;
 }
 
+template <bool DETERMINISTIC>
 __global__ void WeightedRadixHistKernel(
     const double* __restrict__ score,
     const label_t* __restrict__ label,
@@ -342,17 +344,38 @@ __global__ void WeightedRadixHistKernel(
     const WeightedLeafState* __restrict__ states,
     const int shift,
     const uint64_t prefix_mask,
+    ExactSumDigit* __restrict__ global_w_exact,
+    unsigned int* __restrict__ global_w_nonfin,
     double* __restrict__ out_w_hist,
     uint64_t* __restrict__ out_cnt_hist) {
   const int leaf = static_cast<int>(blockIdx.x);
   const WeightedLeafState st = states[leaf];
-  __shared__ double s_w_pos[kRadixBins];
+  constexpr int kExactDigits = ExactSumTraits<label_t>::kDigits;
+  constexpr bool kUseSmemExact = (sizeof(label_t) == sizeof(float));
   __shared__ unsigned long long s_cnt_pos[kRadixBins];   // NOLINT(runtime/int)
   __shared__ unsigned long long s_cnt_prev[kRadixBins];  // NOLINT(runtime/int)
-  s_w_pos[threadIdx.x] = 0.0;
+  __shared__ double s_w_pos[DETERMINISTIC ? 1 : kRadixBins];
+  __shared__ ExactSumDigit s_w_exact[(DETERMINISTIC && kUseSmemExact) ? (kRadixBins * kExactDigits) : 1];
+  __shared__ unsigned int s_w_nonfin[(DETERMINISTIC && kUseSmemExact) ? kRadixBins : 1];
+  if constexpr (!DETERMINISTIC) {
+    s_w_pos[threadIdx.x] = 0.0;
+  } else if constexpr (kUseSmemExact) {
+    #pragma unroll
+    for (int d = 0; d < kExactDigits; ++d) {
+      s_w_exact[static_cast<int>(threadIdx.x) * kExactDigits + d] = 0;
+    }
+    s_w_nonfin[threadIdx.x] = 0u;
+  }
   s_cnt_pos[threadIdx.x] = 0ULL;
   s_cnt_prev[threadIdx.x] = 0ULL;
   __syncthreads();
+
+  ExactSumDigit* leaf_w_exact = (DETERMINISTIC && !kUseSmemExact)
+      ? (global_w_exact + static_cast<size_t>(leaf) * kRadixBins * kExactDigits)
+      : nullptr;
+  unsigned int* leaf_w_nonfin = (DETERMINISTIC && !kUseSmemExact)
+      ? (global_w_nonfin + static_cast<size_t>(leaf) * kRadixBins)
+      : nullptr;
 
   if (st.active != 0u) {
     const data_size_t start = data_start_in_leaf[leaf];
@@ -372,7 +395,15 @@ __global__ void WeightedRadixHistKernel(
       const uint64_t masked = k & prefix_mask;
       if (masked == st.prefix_pos) {
         const unsigned int bucket = static_cast<unsigned int>((k >> shift) & 0xFFULL);
-        atomicAdd(&s_w_pos[bucket], w);
+        if constexpr (!DETERMINISTIC) {
+          atomicAdd(&s_w_pos[bucket], w);
+        } else if constexpr (kUseSmemExact) {
+          AtomicAddExactOrNonFinite<label_t, true>(
+              s_w_exact + static_cast<size_t>(bucket) * kExactDigits, s_w_nonfin + bucket, w);
+        } else {
+          AtomicAddExactOrNonFinite<label_t, false>(
+              leaf_w_exact + static_cast<size_t>(bucket) * kExactDigits, leaf_w_nonfin + bucket, w);
+        }
         atomicAdd(&s_cnt_pos[bucket], 1ULL);
       }
       if (st.has_prev != 0u && masked == st.prefix_prev) {
@@ -384,7 +415,15 @@ __global__ void WeightedRadixHistKernel(
   __syncthreads();
   double* w_dst = out_w_hist + static_cast<size_t>(leaf) * kRadixBins;
   uint64_t* c_dst = out_cnt_hist + static_cast<size_t>(leaf) * (2 * kRadixBins);
-  w_dst[threadIdx.x] = s_w_pos[threadIdx.x];
+  if constexpr (!DETERMINISTIC) {
+    w_dst[threadIdx.x] = s_w_pos[threadIdx.x];
+  } else if constexpr (kUseSmemExact) {
+    w_dst[threadIdx.x] = ExactSumValueOrNonFinite<label_t>(
+        s_w_exact + static_cast<size_t>(threadIdx.x) * kExactDigits, s_w_nonfin[threadIdx.x]);
+  } else {
+    w_dst[threadIdx.x] = ExactSumValueOrNonFinite<label_t>(
+        leaf_w_exact + static_cast<size_t>(threadIdx.x) * kExactDigits, leaf_w_nonfin[threadIdx.x]);
+  }
   c_dst[threadIdx.x] = static_cast<uint64_t>(s_cnt_pos[threadIdx.x]);
   c_dst[kRadixBins + threadIdx.x] = static_cast<uint64_t>(s_cnt_prev[threadIdx.x]);
 }
@@ -537,7 +576,8 @@ void NCCLRenewTreeOutputQuantileCUDA(
     double* leaf_out,
     const int leaf_stride,
     const int leaf_offset,
-    double* leaf_scalar_out) {
+    double* leaf_scalar_out,
+    const bool deterministic) {
   if (num_leaves <= 0) {
     return;
   }
@@ -577,6 +617,14 @@ void NCCLRenewTreeOutputQuantileCUDA(
     CUDAVector<WeightedLeafState> states(static_cast<size_t>(num_leaves));
     CUDAVector<double> w_hist(static_cast<size_t>(num_leaves) * kRadixBins);
     CUDAVector<uint64_t> cnt_hist(static_cast<size_t>(num_leaves) * (2 * kRadixBins));
+    CUDAVector<ExactSumDigit> w_exact_global;
+    CUDAVector<unsigned int> w_nonfin_global;
+    constexpr int kExactDigits = ExactSumTraits<label_t>::kDigits;
+    const bool use_global_exact = deterministic && (sizeof(label_t) != sizeof(float));
+    if (use_global_exact) {
+      w_exact_global.Resize(static_cast<size_t>(num_leaves) * kRadixBins * kExactDigits);
+      w_nonfin_global.Resize(static_cast<size_t>(num_leaves) * kRadixBins);
+    }
 
     WeightedInitTotalsKernel<<<num_leaves, kQuantileBlockThreads>>>(
         score, label, weight, skip_nonpositive_weights,
@@ -594,10 +642,25 @@ void NCCLRenewTreeOutputQuantileCUDA(
     for (int pass = 0; pass < 8; ++pass) {
       const int shift = 56 - 8 * pass;
       const uint64_t prefix_mask = (pass == 0) ? 0ULL : (~0ULL << (shift + 8));
-      WeightedRadixHistKernel<<<num_leaves, kQuantileBlockThreads>>>(
-          score, label, weight, skip_nonpositive_weights,
-          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-          states.RawDataReadOnly(), shift, prefix_mask, w_hist.RawData(), cnt_hist.RawData());
+      if (deterministic) {
+        if (use_global_exact) {
+          SetCUDAMemoryAsync<ExactSumDigit>(w_exact_global.RawData(), 0, w_exact_global.Size(), nullptr, __FILE__, __LINE__);
+          SetCUDAMemoryAsync<unsigned int>(w_nonfin_global.RawData(), 0, w_nonfin_global.Size(), nullptr, __FILE__, __LINE__);
+        }
+        WeightedRadixHistKernel<true><<<num_leaves, kQuantileBlockThreads>>>(
+            score, label, weight, skip_nonpositive_weights,
+            data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+            states.RawDataReadOnly(), shift, prefix_mask,
+            w_exact_global.RawData(), w_nonfin_global.RawData(),
+            w_hist.RawData(), cnt_hist.RawData());
+      } else {
+        WeightedRadixHistKernel<false><<<num_leaves, kQuantileBlockThreads>>>(
+            score, label, weight, skip_nonpositive_weights,
+            data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+            states.RawDataReadOnly(), shift, prefix_mask,
+            nullptr, nullptr,
+            w_hist.RawData(), cnt_hist.RawData());
+      }
       NCCLGroupStart();
       NCCLAllReduce<double>(w_hist.RawDataReadOnly(), w_hist.RawData(),
                             static_cast<size_t>(num_leaves) * kRadixBins,
