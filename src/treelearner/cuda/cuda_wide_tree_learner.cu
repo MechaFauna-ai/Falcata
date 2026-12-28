@@ -6,6 +6,7 @@
 
 #include "cuda_wide_tree_learner.hpp"
 
+#include <Falcata/falcata_plan.h>
 #include <Falcata/tree_split_math.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -23,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "cuda_nonquant_fixed.cuh"
 #include "cuda_round_int.cuh"
 
 namespace Falcata {
@@ -80,6 +82,22 @@ __device__ __forceinline__ uint32_t WideHashU32(uint32_t a, uint32_t b, uint32_t
   return h;
 }
 
+#ifndef SCORE_T_USE_DOUBLE
+inline int WideComputeFixedExp(double absmax, data_size_t num_rows) {
+  if (!(absmax > 0.0) || !std::isfinite(absmax)) {
+    return 0;
+  }
+  int e = 0;
+  std::frexp(absmax, &e);
+  int lg_n = 0;
+  while (lg_n < 62 && (static_cast<int64_t>(1) << lg_n) < static_cast<int64_t>(std::max<data_size_t>(num_rows, 1))) {
+    ++lg_n;
+  }
+  return 62 - e - lg_n;
+}
+#endif
+
+template <bool DETERMINISTIC>
 __global__ void WideHistAndSplitKernel(
     const uint8_t* __restrict__ col_slab,
     const uint64_t* __restrict__ pair_col_offsets,
@@ -104,6 +122,10 @@ __global__ void WideHistAndSplitKernel(
     double path_smooth,
     int32_t extra_trees,
     uint32_t extra_seed,
+    int nq_exp_g,
+    int nq_exp_h,
+    double nq_inv_g,
+    double nq_inv_h,
     WideSplitCand* __restrict__ out_cands) {
   const int32_t pair_idx = static_cast<int32_t>(blockIdx.x);
   if (pair_idx >= total_pairs) return;
@@ -123,28 +145,64 @@ __global__ void WideHistAndSplitKernel(
     return;
   }
 
+  __shared__ int32_t s_cnt[256];
   __shared__ double s_g[256];
   __shared__ double s_h[256];
-  __shared__ int32_t s_cnt[256];
+  if constexpr (DETERMINISTIC) {
+#ifdef SCORE_T_USE_DOUBLE
+    static_assert(!DETERMINISTIC, "WideHistAndSplitKernel<true> expects float score_t");
+#else
+    using cuda_ull_t = unsigned long long;  // NOLINT(runtime/int)
+    cuda_ull_t* s_gq = reinterpret_cast<cuda_ull_t*>(s_g);
+    cuda_ull_t* s_hq = reinterpret_cast<cuda_ull_t*>(s_h);
+    s_gq[tid] = 0ULL;
+    s_hq[tid] = 0ULL;
+    s_cnt[tid] = 0;
+    __syncthreads();
 
-  s_g[tid] = 0.0;
-  s_h[tid] = 0.0;
-  s_cnt[tid] = 0;
-  __syncthreads();
+    const uint64_t col_off = (pair_col_offsets != nullptr)
+                                 ? pair_col_offsets[pair_idx]
+                                 : meta.col_byte_offset;
+    const uint8_t* col_ptr = col_slab + col_off;
 
-  const uint64_t col_off = (pair_col_offsets != nullptr)
-                               ? pair_col_offsets[pair_idx]
-                               : meta.col_byte_offset;
-  const uint8_t* col_ptr = col_slab + col_off;
+    for (data_size_t i = tid; i < n_rows; i += kWideBlock) {
+      const data_size_t r = data_indices[start + i];
+      const uint32_t b = WideDecodeBin(col_ptr, meta, r);
+      const int64_t gq = NonquantFixedAddend(static_cast<float>(gradients[r]), nq_exp_g);
+      const int64_t hq = NonquantFixedAddend(static_cast<float>(hessians[r]), nq_exp_h);
+      atomicAdd(&s_gq[b], static_cast<cuda_ull_t>(gq));
+      atomicAdd(&s_hq[b], static_cast<cuda_ull_t>(hq));
+      atomicAdd(&s_cnt[b], 1);
+    }
+    __syncthreads();
 
-  for (data_size_t i = tid; i < n_rows; i += kWideBlock) {
-    const data_size_t r = data_indices[start + i];
-    const uint32_t b = WideDecodeBin(col_ptr, meta, r);
-    atomicAdd(&s_g[b], static_cast<double>(gradients[r]));
-    atomicAdd(&s_h[b], static_cast<double>(hessians[r]));
-    atomicAdd(&s_cnt[b], 1);
+    const double g_val = static_cast<double>(static_cast<int64_t>(s_gq[tid])) * nq_inv_g;
+    const double h_val = static_cast<double>(static_cast<int64_t>(s_hq[tid])) * nq_inv_h;
+    __syncthreads();
+    s_g[tid] = g_val;
+    s_h[tid] = h_val;
+    __syncthreads();
+#endif  // SCORE_T_USE_DOUBLE
+  } else {
+    s_g[tid] = 0.0;
+    s_h[tid] = 0.0;
+    s_cnt[tid] = 0;
+    __syncthreads();
+
+    const uint64_t col_off = (pair_col_offsets != nullptr)
+                                 ? pair_col_offsets[pair_idx]
+                                 : meta.col_byte_offset;
+    const uint8_t* col_ptr = col_slab + col_off;
+
+    for (data_size_t i = tid; i < n_rows; i += kWideBlock) {
+      const data_size_t r = data_indices[start + i];
+      const uint32_t b = WideDecodeBin(col_ptr, meta, r);
+      atomicAdd(&s_g[b], static_cast<double>(gradients[r]));
+      atomicAdd(&s_h[b], static_cast<double>(hessians[r]));
+      atomicAdd(&s_cnt[b], 1);
+    }
+    __syncthreads();
   }
-  __syncthreads();
 
   if (tid != 0) return;
 
@@ -553,6 +611,11 @@ bool CUDAWideTreeLearner::CanUse(const Dataset* train_data, const Config* config
     return false;
   }
   (void)col_sampler;
+#ifdef SCORE_T_USE_DOUBLE
+  if (FalcataPlan::FromConfig(*config).nonquant_deterministic) {
+    return false;
+  }
+#endif
   // Require numerical features with <= 256 bins (4-bit / 8-bit / 16-bit) and no zero-as-missing bin.
   for (int f = 0; f < nf; ++f) {
     const BinMapper* bm = train_data->FeatureBinMapper(f);
@@ -815,11 +878,47 @@ Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessia
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 
   double root_g = 0.0, root_h = 0.0;
+#ifndef SCORE_T_USE_DOUBLE
+  const bool want_nq_fixed = FalcataPlan::Get().nonquant_deterministic;
+  double absmax_g = 0.0, absmax_h = 0.0;
+  bool any_nonfin = false;
+  if (want_nq_fixed) {
+    for (data_size_t i = 0; i < n_used; ++i) {
+      const data_size_t r = init_idx[static_cast<size_t>(i)];
+      const double g = static_cast<double>(h_g[static_cast<size_t>(r)]);
+      const double h = static_cast<double>(h_h[static_cast<size_t>(r)]);
+      root_g += g;
+      root_h += h;
+      if (!std::isfinite(g) || !std::isfinite(h)) {
+        any_nonfin = true;
+      } else {
+        absmax_g = std::max(absmax_g, std::fabs(g));
+        absmax_h = std::max(absmax_h, std::fabs(h));
+      }
+    }
+  } else {
+    for (data_size_t i = 0; i < n_used; ++i) {
+      const data_size_t r = init_idx[static_cast<size_t>(i)];
+      root_g += static_cast<double>(h_g[static_cast<size_t>(r)]);
+      root_h += static_cast<double>(h_h[static_cast<size_t>(r)]);
+    }
+  }
+  const bool use_nq_fixed = want_nq_fixed && !any_nonfin;
+  if (want_nq_fixed && any_nonfin) {
+    Log::Warning("CUDAWideTreeLearner encountered non-finite gradients/hessians under "
+                 "nonquant_deterministic; falling back to FP64 histogram accumulation.");
+  }
+  const int nq_exp_g = use_nq_fixed ? WideComputeFixedExp(absmax_g, n_used) : 0;
+  const int nq_exp_h = use_nq_fixed ? WideComputeFixedExp(absmax_h, n_used) : 0;
+  const double nq_inv_g = use_nq_fixed ? std::ldexp(1.0, -nq_exp_g) : 1.0;
+  const double nq_inv_h = use_nq_fixed ? std::ldexp(1.0, -nq_exp_h) : 1.0;
+#else
   for (data_size_t i = 0; i < n_used; ++i) {
     const data_size_t r = init_idx[static_cast<size_t>(i)];
     root_g += static_cast<double>(h_g[static_cast<size_t>(r)]);
     root_h += static_cast<double>(h_h[static_cast<size_t>(r)]);
   }
+#endif
 
   auto calc_leaf_out = [&](double sg, double sh, int32_t cnt, double parent_out, bool use_smoothing) -> double {
     const double denom = sh + config_->lambda_l2;
@@ -988,7 +1087,36 @@ Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessia
                                                     : d_resident_cols_.RawData();
           const uint64_t* pair_off_ptr = streaming_mode_ ? d_pair_col_offsets_.RawData() : nullptr;
 
-          WideHistAndSplitKernel<<<static_cast<unsigned>(total_pairs), kWideBlock>>>(
+#ifndef SCORE_T_USE_DOUBLE
+          if (use_nq_fixed) {
+            WideHistAndSplitKernel<true><<<static_cast<unsigned>(total_pairs), kWideBlock>>>(
+                slab_ptr, pair_off_ptr, d_feat_meta_.RawData(),
+                d_gradients_.RawData(), d_hessians_.RawData(), d_data_indices_.RawData(),
+                d_pair_leaf_slot_.RawData(), d_pair_feat_.RawData(),
+                d_active_starts_.RawData(), d_active_counts_.RawData(),
+                d_active_sum_g_.RawData(), d_active_sum_h_.RawData(), d_active_parent_out_.RawData(),
+                total_pairs, config_->min_data_in_leaf, config_->min_sum_hessian_in_leaf,
+                config_->min_gain_to_split, config_->lambda_l1, config_->lambda_l2,
+                config_->max_delta_step, config_->path_smooth,
+                config_->extra_trees ? 1 : 0, tree_et_seed ^ static_cast<uint32_t>(split_idx),
+                nq_exp_g, nq_exp_h, nq_inv_g, nq_inv_h,
+                d_cands_.RawData());
+          } else {
+            WideHistAndSplitKernel<false><<<static_cast<unsigned>(total_pairs), kWideBlock>>>(
+                slab_ptr, pair_off_ptr, d_feat_meta_.RawData(),
+                d_gradients_.RawData(), d_hessians_.RawData(), d_data_indices_.RawData(),
+                d_pair_leaf_slot_.RawData(), d_pair_feat_.RawData(),
+                d_active_starts_.RawData(), d_active_counts_.RawData(),
+                d_active_sum_g_.RawData(), d_active_sum_h_.RawData(), d_active_parent_out_.RawData(),
+                total_pairs, config_->min_data_in_leaf, config_->min_sum_hessian_in_leaf,
+                config_->min_gain_to_split, config_->lambda_l1, config_->lambda_l2,
+                config_->max_delta_step, config_->path_smooth,
+                config_->extra_trees ? 1 : 0, tree_et_seed ^ static_cast<uint32_t>(split_idx),
+                0, 0, 1.0, 1.0,
+                d_cands_.RawData());
+          }
+#else
+          WideHistAndSplitKernel<false><<<static_cast<unsigned>(total_pairs), kWideBlock>>>(
               slab_ptr, pair_off_ptr, d_feat_meta_.RawData(),
               d_gradients_.RawData(), d_hessians_.RawData(), d_data_indices_.RawData(),
               d_pair_leaf_slot_.RawData(), d_pair_feat_.RawData(),
@@ -998,7 +1126,9 @@ Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessia
               config_->min_gain_to_split, config_->lambda_l1, config_->lambda_l2,
               config_->max_delta_step, config_->path_smooth,
               config_->extra_trees ? 1 : 0, tree_et_seed ^ static_cast<uint32_t>(split_idx),
+              0, 0, 1.0, 1.0,
               d_cands_.RawData());
+#endif
           WideReduceBestSplitKernel<<<static_cast<unsigned>(n_act), kWideBlock>>>(
               d_cands_.RawData(), d_leaf_pair_offsets_.RawData(), n_act, d_best_.RawData());
           CUDASUCCESS_OR_FATAL(cudaGetLastError());

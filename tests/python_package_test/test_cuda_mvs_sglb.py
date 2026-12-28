@@ -289,6 +289,37 @@ def test_cuda_mvs_run_to_run_deterministic_and_early_stopping():
     np.testing.assert_allclose(m_es.predict(X_va), m_1.predict(X_va), atol=1e-5)
 
 
+def test_cuda_mvs_deterministic_wide_weights():
+    """CUDA MVS with deterministic=True uses exact bin sums and stays bit-identical across runs."""
+    rng = np.random.default_rng(12345)
+    n, p = 65536, 16
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (1.5 * X[:, 0] - 0.8 * X[:, 1] + 0.3 * X[:, 2] + rng.normal(0, 0.5, size=n)).astype(np.float32)
+    w = (10.0 ** rng.uniform(-3.0, 5.0, size=n)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "deterministic": True,
+        "data_sample_strategy": "mvs",
+        "bagging_fraction": 0.5,
+        "bagging_freq": 1,
+        "bagging_seed": 13,
+        "num_leaves": 31,
+        "learning_rate": 0.1,
+        "seed": 42,
+        "verbose": -1,
+    }
+    models = set()
+    last_bst = None
+    for _ in range(5):
+        dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda"})
+        last_bst = flc.train(params, dtr, num_boost_round=25)
+        models.add(last_bst.model_to_string())
+    assert len(models) == 1, f"Expected 1 distinct model across 5 runs, got {len(models)}"
+    preds = last_bst.predict(X)
+    assert float(np.mean((preds - y) ** 2)) < 0.5 * float(np.var(y))
+
+
 def test_model_shrink_preserves_boost_from_average_intercept():
     """Verify model_shrink_rate shrinks tree deviations, not a large target mean (e.g., YearPredictionMSD ~2000)."""
     rng = np.random.default_rng(2026)

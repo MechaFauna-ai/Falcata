@@ -7,6 +7,7 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_exact_sum.hu>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/meta.h>
 
@@ -109,10 +110,12 @@ data_size_t CUDAMVSSample(data_size_t num_data,
                           data_size_t* pinned_bag_cnt = nullptr,
                           data_size_t* mapped_bag_cnt_device = nullptr,
                           data_size_t global_num_data = -1,
-                          data_size_t row_offset = 0
+                          data_size_t row_offset = 0,
 #ifdef USE_NCCL
-                          , ncclComm_t nccl_comm = nullptr
+                          ncclComm_t nccl_comm = nullptr,
 #endif
+                          bool deterministic = false,
+                          CUDAVector<ExactSumDigit>* mvs_hist_exact_sum = nullptr
 );
 
 /*!

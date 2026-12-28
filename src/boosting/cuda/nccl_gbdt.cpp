@@ -1952,9 +1952,10 @@ data_size_t NCCLGBDT<GBDT_T>::ApplyNCCLBagging(const int iter) {
     const int seed = this->config_->bagging_seed;
     const data_size_t global_n = this->num_data_;
     const bool fp = feature_parallel_;
-    auto run_mvs = [&rank_cnts, frac, mvs_reg, iter, seed, global_n, fp](NCCLGBDTComponent* thread_data) {
+    const bool det = this->config_->deterministic || FalcataPlan::Get().nonquant_deterministic;
+    auto run_mvs = [&rank_cnts, frac, mvs_reg, iter, seed, global_n, fp, det](NCCLGBDTComponent* thread_data) {
       rank_cnts[static_cast<size_t>(thread_data->local_gpu_rank())] =
-          thread_data->DrawMVSBag(frac, mvs_reg, iter, seed, global_n, fp);
+          thread_data->DrawMVSBag(frac, mvs_reg, iter, seed, global_n, fp, det);
     };
     if (fp) {
       nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(nccl_gbdt_components_, run_mvs);

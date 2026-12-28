@@ -7,6 +7,7 @@
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/cuda/cuda_bagging.hpp>
+#include <Falcata/cuda/cuda_exact_sum.hu>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
 
@@ -943,7 +944,7 @@ __global__ void MVSFinalizeBoundsKernel(const int num_blocks,
   stats[6] = w_max;
 }
 
-// Stage 2a: deterministic per-block log-spaced histogram (no global float atomics).
+// Stage 2a: per-block log-spaced histogram (fast shared FP64 atomics; non-deterministic order).
 __global__ void MVSLogHistPartialsKernel(const data_size_t num_data,
                                          const int num_planes,
                                          const score_t* __restrict__ gradients,
@@ -990,6 +991,76 @@ __global__ void MVSLogHistPartialsKernel(const data_size_t num_data,
   for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
     block_cnt[base + static_cast<size_t>(b)] = s_cnt[b];
     block_sum[base + static_cast<size_t>(b)] = s_sum[b];
+  }
+}
+
+// Stage 2a (deterministic): per-block integer counts with order-independent exact double bin sums.
+__global__ void MVSLogHistPartialsDetKernel(const data_size_t num_data,
+                                            const int num_planes,
+                                            const score_t* __restrict__ gradients,
+                                            const score_t* __restrict__ hessians,
+                                            const double* __restrict__ stats,
+                                            uint32_t* __restrict__ block_cnt,
+                                            ExactSumDigit* __restrict__ exact_sum) {
+  const double w_max = stats[6];
+  if (w_max <= 0.0 || stats[7] > 0.5) {
+    return;
+  }
+  const double lambda = stats[2];
+  const double log_min = stats[4];
+  const double log_max = stats[5];
+  const double inv_log_w = static_cast<double>(kMvsHistBins - 1) / (log_max - log_min);
+  const double exp_log_min = exp(log_min);
+
+  __shared__ uint32_t s_cnt[kMvsHistBins + 1];
+  for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+    s_cnt[b] = 0u;
+  }
+  __syncthreads();
+
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_data; i += stride) {
+    const double w = MVSRowWeight(static_cast<data_size_t>(i), num_data, num_planes, lambda, gradients, hessians);
+    int b = 0;
+    if (w > exp_log_min) {
+      b = 1 + static_cast<int>((log(w) - log_min) * inv_log_w);
+      if (b < 1) {
+        b = 1;
+      } else if (b > kMvsHistBins) {
+        b = kMvsHistBins;
+      }
+    }
+    atomicAdd(&s_cnt[b], 1u);
+    AtomicAddExact<double>(exact_sum + static_cast<size_t>(b) * ExactSumTraits<double>::kDigits, w);
+  }
+  __syncthreads();
+
+  const size_t base = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(kMvsHistBins + 1);
+  for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+    block_cnt[base + static_cast<size_t>(b)] = s_cnt[b];
+  }
+}
+
+__global__ void MVSFinalizeExactLogHistKernel(const int num_hist_blocks,
+                                              const double* __restrict__ stats,
+                                              const ExactSumDigit* __restrict__ exact_sum,
+                                              uint32_t* __restrict__ block_cnt,
+                                              double* __restrict__ block_sum) {
+  if (stats[6] <= 0.0 || stats[7] > 0.5) {
+    for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+      block_cnt[b] = 0u;
+      block_sum[b] = 0.0;
+    }
+    return;
+  }
+  for (int b = static_cast<int>(threadIdx.x); b <= kMvsHistBins; b += static_cast<int>(blockDim.x)) {
+    uint32_t c = 0u;
+    for (int blk = 0; blk < num_hist_blocks; ++blk) {
+      const size_t off = static_cast<size_t>(blk) * static_cast<size_t>(kMvsHistBins + 1) + static_cast<size_t>(b);
+      c += block_cnt[off];
+    }
+    block_cnt[b] = c;
+    block_sum[b] = ExactSumValue<double>(exact_sum + static_cast<size_t>(b) * ExactSumTraits<double>::kDigits);
   }
 }
 
@@ -1216,10 +1287,12 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
                           data_size_t* pinned_bag_cnt,
                           data_size_t* mapped_bag_cnt_device,
                           const data_size_t global_num_data,
-                          const data_size_t row_offset
+                          const data_size_t row_offset,
 #ifdef USE_NCCL
-                          , ncclComm_t nccl_comm
+                          ncclComm_t nccl_comm,
 #endif
+                          const bool deterministic,
+                          CUDAVector<ExactSumDigit>* mvs_hist_exact_sum
 ) {
   if (num_data <= 0) {
     return 0;
@@ -1269,25 +1342,49 @@ data_size_t CUDAMVSSample(const data_size_t num_data,
   MVSFinalizeBoundsKernel<<<1, 1>>>(reduce_blocks, d_partials, d_stats);
 #endif  // USE_NCCL
 
-  MVSLogHistPartialsKernel<<<hist_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
-                                                 mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
+  if (deterministic) {
+    CUDAVector<ExactSumDigit> local_exact_sum;
+    CUDAVector<ExactSumDigit>* exact_buf = (mvs_hist_exact_sum != nullptr) ? mvs_hist_exact_sum : &local_exact_sum;
+    const size_t exact_words = static_cast<size_t>(kMvsHistBins + 1) * static_cast<size_t>(ExactSumTraits<double>::kDigits);
+    if (exact_buf->Size() < exact_words) {
+      exact_buf->ResizeDiscard(exact_words);
+    }
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(exact_buf->RawData(), 0, exact_words * sizeof(ExactSumDigit), nullptr));
+    MVSLogHistPartialsDetKernel<<<hist_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
+                                                      mvs_hist_cnt->RawData(), exact_buf->RawData());
+    MVSFinalizeExactLogHistKernel<<<1, 256>>>(hist_blocks, d_stats, exact_buf->RawDataReadOnly(),
+                                              mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
 #ifdef USE_NCCL
-  if (nccl_comm != nullptr) {
-    MVSCollapseLogHistPartialsKernel<<<1, 256>>>(hist_blocks, d_stats, mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
-    NCCLAllReduce<uint32_t>(mvs_hist_cnt->RawData(), mvs_hist_cnt->RawData(),
-                            static_cast<size_t>(kMvsHistBins + 1), ncclUint32, ncclSum, nccl_comm, nullptr);
-    NCCLAllReduce<double>(mvs_hist_sum->RawData(), mvs_hist_sum->RawData(),
-                          static_cast<size_t>(kMvsHistBins + 1), ncclFloat64, ncclSum, nccl_comm, nullptr);
+    if (nccl_comm != nullptr) {
+      NCCLAllReduce<uint32_t>(mvs_hist_cnt->RawData(), mvs_hist_cnt->RawData(),
+                              static_cast<size_t>(kMvsHistBins + 1), ncclUint32, ncclSum, nccl_comm, nullptr);
+      NCCLAllReduce<double>(mvs_hist_sum->RawData(), mvs_hist_sum->RawData(),
+                            static_cast<size_t>(kMvsHistBins + 1), ncclFloat64, ncclSum, nccl_comm, nullptr);
+    }
+#endif  // USE_NCCL
     MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, 1, bagging_fraction, mvs_hist_cnt->RawData(),
                                            mvs_hist_sum->RawData(), d_stats);
   } else {
+    MVSLogHistPartialsKernel<<<hist_blocks, 256>>>(num_data, num_planes, cuda_gradients, cuda_hessians, d_stats,
+                                                   mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
+#ifdef USE_NCCL
+    if (nccl_comm != nullptr) {
+      MVSCollapseLogHistPartialsKernel<<<1, 256>>>(hist_blocks, d_stats, mvs_hist_cnt->RawData(), mvs_hist_sum->RawData());
+      NCCLAllReduce<uint32_t>(mvs_hist_cnt->RawData(), mvs_hist_cnt->RawData(),
+                              static_cast<size_t>(kMvsHistBins + 1), ncclUint32, ncclSum, nccl_comm, nullptr);
+      NCCLAllReduce<double>(mvs_hist_sum->RawData(), mvs_hist_sum->RawData(),
+                            static_cast<size_t>(kMvsHistBins + 1), ncclFloat64, ncclSum, nccl_comm, nullptr);
+      MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, 1, bagging_fraction, mvs_hist_cnt->RawData(),
+                                             mvs_hist_sum->RawData(), d_stats);
+    } else {
+      MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
+                                             mvs_hist_sum->RawData(), d_stats);
+    }
+#else
     MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
                                            mvs_hist_sum->RawData(), d_stats);
-  }
-#else
-  MVSSolveLogThresholdKernel<<<1, 256>>>(eff_global_n, hist_blocks, bagging_fraction, mvs_hist_cnt->RawData(),
-                                         mvs_hist_sum->RawData(), d_stats);
 #endif  // USE_NCCL
+  }
 
   const int fused_blocks = CUDABlockCount(num_data, kBagTile);
   const size_t mask_words = static_cast<size_t>(fused_blocks) * kBagWarpsPerTile;
