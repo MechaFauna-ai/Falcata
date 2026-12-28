@@ -61,21 +61,24 @@ def test_cuda_renewed_leaves_are_the_full_precision_outputs(quant_mode, lambda_l
         np.testing.assert_allclose(value, 0.1 * output, rtol=1e-6, atol=1e-9)
 
 
-def _gpu_load_loop_code() -> str:
+def _gpu_load_loop_code(ready_path: str) -> str:
     return (
+        "from pathlib import Path\n"
         "import numpy as np, falcata as flc\n"
         "rng = np.random.default_rng(999)\n"
         "X = rng.standard_normal((40000, 12)).astype(np.float32)\n"
         "y = rng.standard_normal(40000).astype(np.float32)\n"
         "p = {'objective': 'regression', 'device_type': 'cuda', 'num_leaves': 31, "
         "'verbose': -1, 'deterministic': False}\n"
+        "flc.train(p, flc.Dataset(X, y, params=p), num_boost_round=20)\n"
+        f"Path({ready_path!r}).write_text('ready', encoding='utf-8')\n"
         "while True:\n"
         "    flc.train(p, flc.Dataset(X, y, params=p), num_boost_round=20)\n"
     )
 
 
 @pytest.mark.parametrize("objective", ["lambdarank", "regression"])
-def test_cuda_renew_leaf_deterministic_identical_across_runs(objective):
+def test_cuda_renew_leaf_deterministic_identical_across_runs(objective, tmp_path):
     n_rows = 60000
     rng = np.random.default_rng(42)
     X = rng.standard_normal((n_rows, 16)).astype(np.float32)
@@ -117,22 +120,39 @@ def test_cuda_renew_leaf_deterministic_identical_across_runs(objective):
         return flc.train(params, ds, num_boost_round=60).model_to_string()
 
     models = [fit_model_text() for _ in range(5)]
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _gpu_load_loop_code()],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=environ.copy(),
-    )
-    try:
-        time.sleep(0.5)
-        models.extend(fit_model_text() for _ in range(5))
-    finally:
-        proc.terminate()
+    ready_file = tmp_path / "gpu_load.ready"
+    log_file = tmp_path / "gpu_load.log"
+    with log_file.open("w", encoding="utf-8") as log_fp:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _gpu_load_loop_code(str(ready_file))],
+            stdout=log_fp,
+            stderr=subprocess.STDOUT,
+            env=environ.copy(),
+        )
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+            deadline = time.monotonic() + 30.0
+            while not ready_file.exists():
+                rc = proc.poll()
+                if rc is not None:
+                    detail = log_file.read_text(encoding="utf-8", errors="replace")
+                    raise AssertionError(f"GPU load child exited early (rc={rc}):\n{detail}")
+                if time.monotonic() >= deadline:
+                    detail = log_file.read_text(encoding="utf-8", errors="replace")
+                    raise AssertionError(f"GPU load child did not finish its first fit within 30s:\n{detail}")
+                time.sleep(0.05)
+            for _ in range(5):
+                models.append(fit_model_text())
+                rc = proc.poll()
+                if rc is not None:
+                    detail = log_file.read_text(encoding="utf-8", errors="replace")
+                    raise AssertionError(f"GPU load child exited during loaded runs (rc={rc}):\n{detail}")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
     ref = models[0]
     for i, text in enumerate(models[1:], 1):
