@@ -1979,6 +1979,7 @@ def test_all_expected_params_are_written_out_to_model_text(tmp_path):
         "[bagging_seed: 15415]",
         "[feature_fraction: 1]",
         "[feature_fraction_bynode: 1]",
+        "[feature_fraction_bylevel: 1]",
         "[feature_fraction_seed: 32671]",
         "[extra_trees: 0]",
         "[extra_seed: 6642]",
