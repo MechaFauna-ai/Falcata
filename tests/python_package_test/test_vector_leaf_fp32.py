@@ -22,6 +22,25 @@ def test_fp32_matches_brute_force_reference(name, growth):
     check_against_reference("cuda", 17, {**OPTIONS[name], **growth, "cuda_precision": "fp32", "cuda_plan": "auto"})
 
 
+@pytest.mark.parametrize("scalar", [False, True], ids=["vector", "scalar"])
+def test_fp32_warns_where_it_has_no_effect(scalar, capfd):
+    X, Y = make_data(5, n=1500)
+    cases = [{"tree_growth": "oblivious", "max_depth": 3, "quant_mode": "fixedpoint"}]
+    if scalar:
+        Y = Y[:, 0]
+    else:
+        cases.append({"quant_mode": "fixedpoint"})
+    objective = {"objective": "regression", "tree_mode": "scalar"} if scalar else {}
+    for case in cases:
+        models = {}
+        for precision in ("fp64", "fp32"):
+            params = {**objective, **case, "cuda_precision": precision, "verbosity": 0}
+            models[precision] = train("cuda", X, Y, params).predict(X)
+            out, err = capfd.readouterr()
+            assert ("cuda_precision=fp32 has no effect" in out + err) == (precision == "fp32")
+        np.testing.assert_array_equal(models["fp64"], models["fp32"])
+
+
 @pytest.mark.parametrize("objective", ["multi_regression", "multiclass"])
 @pytest.mark.parametrize("extra", [{}, {"max_depth": 6}, {"quant_mode": "fixedpoint"}, {"max_bin": 63}], ids=str)
 def test_fp32_model_is_as_good_as_fp64(extra, objective):

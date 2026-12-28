@@ -2069,7 +2069,7 @@ GPU Parameters
 
    -  ``fp64``: double-precision accumulation (bit-stable reference)
 
-   -  ``fp32``: single-precision split-gain math. During non-quantized training on supported dense numeric data, the float-atomic construct also uses single-precision histogram storage and atomics. The ``nonquant_hist_cost`` planner rule counts that smaller histogram layout when selecting the construct. The fixed-point construct uses fp64 histograms and fp32 gain math.
+   -  ``fp32``: single-precision split-gain math. During non-quantized training on supported dense numeric data, the float-atomic construct also uses single-precision histogram storage and atomics. The ``nonquant_hist_cost`` planner rule counts that smaller histogram layout when selecting the construct. The fixed-point construct uses fp64 histograms and fp32 gain math. Multi-target vector leaves (``tree_mode=vector_leaf``) keep double-precision gain math, and ``tree_growth=oblivious`` ignores ``fp32`` with a warning
 
    -  **Note**: can be used only in CUDA implementation (``device_type="cuda"``)
 
