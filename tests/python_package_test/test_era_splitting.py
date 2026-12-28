@@ -305,6 +305,27 @@ def test_cuda_era_splitting_objectives_bagging_buckets_and_cv():
     assert len(res["valid l2-mean"]) == 3
 
 
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=skip_unless_cuda)])
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"split_select_weights": [0.0, 1.0, 1.0, 1.0]},
+        {"always_split_variables": [1]},
+        {"feature_groups": [0, 0, 1, 1]},
+        {"feature_group_weights": [0.5, 1.0]},
+    ],
+    ids=lambda option: next(iter(option)),
+)
+def test_era_splitting_refuses_custom_node_sampling(device, option):
+    """The era split search samples no features by these options, so training must not ignore them."""
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((120, 4)).astype(np.float32)
+    params = {"objective": "regression", "device_type": device, "era_split_mode": "mean", "verbosity": -1, **option}
+    data = flc.Dataset(X, label=X[:, 0], era=np.repeat(np.arange(4, dtype=np.int32), 30), params=params)
+    with pytest.raises(flc.basic.FalcataError, match=f"era_split_mode=mean does not support .*{next(iter(option))}"):
+        flc.train(params, data, num_boost_round=2)
+
+
 def test_era_splitting_strict_validation_and_binary_roundtrip(tmp_path):
     """Verify strict Python set_era typing, config rejections, and Dataset binary save/load era preservation."""
     rng = np.random.default_rng(77)
