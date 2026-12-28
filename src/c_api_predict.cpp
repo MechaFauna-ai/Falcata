@@ -2438,6 +2438,54 @@ void Booster::PredictDenseMat(int start_iteration, int num_iteration, int predic
                           nrow, ncol, is_row_major, config, out_result, out_len);
 }
 
+std::vector<int32_t> Booster::PredictLeafIndices(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                                 int is_row_major, const Config& config, bool use_cuda,
+                                                 int32_t* out_num_trees) const {
+  if (nrow <= 0) {
+    Log::Fatal("Predicting leaf indices needs at least one row, got %d", nrow);
+  }
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("Predicting leaf indices for a refit needs float32 or float64 data, got data type %d", data_type);
+  }
+  int num_trees = 0;
+  {
+    SHARED_LOCK(mutex_);
+    num_trees = boosting_->NumPredictOneRow(0, -1, true, false);
+  }
+  *out_num_trees = num_trees;
+  std::vector<int32_t> leaves(static_cast<size_t>(nrow) * static_cast<size_t>(num_trees));
+  if (leaves.empty()) {
+    return leaves;
+  }
+  int64_t out_len = 0;
+#ifdef USE_CUDA
+  if (use_cuda) {
+    Falcata::CUDAPredictRequest request;
+    request.data = data;
+    request.data_type = data_type;
+    request.num_row = nrow;
+    request.num_col = ncol;
+    request.row_stride = is_row_major ? ncol : 1;
+    request.col_stride = is_row_major ? 1 : nrow;
+    request.predict_type = C_API_PREDICT_LEAF_INDEX;
+    request.out = leaves.data();
+    Falcata::CUDAPredictStats stats;
+    PredictCUDA(0, -1, config, request, &out_len, &stats);
+    CHECK_EQ(out_len, static_cast<int64_t>(leaves.size()));
+    return leaves;
+  }
+#else
+  (void)use_cuda;
+#endif  // USE_CUDA
+  std::vector<double> predictions(leaves.size());
+  PredictDenseMat(0, -1, C_API_PREDICT_LEAF_INDEX, data, data_type, nrow, ncol, is_row_major, config,
+                  predictions.data(), &out_len);
+  CHECK_EQ(out_len, static_cast<int64_t>(leaves.size()));
+  std::transform(predictions.begin(), predictions.end(), leaves.begin(),
+                 [](double leaf) { return static_cast<int32_t>(leaf); });
+  return leaves;
+}
+
 int32_t Booster::VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
                                             int start_iteration, int num_iteration, bool raw_score) const {
   if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&

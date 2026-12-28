@@ -10138,6 +10138,101 @@ class Booster:
         )
         return out_point, out_lower, out_upper
 
+    def _check_refit_supported(self) -> None:
+        """Raise an error for models that refit() and refit_many() do not support."""
+        if self._leaf_value_dim() > 1:
+            # fence here, before any work: the merge into the scratch booster
+            # below would otherwise fail with an opaque metadata-inconsistency
+            # error
+            raise FalcataError("refit() is unsupported for vector-leaf models.")
+        if self.has_cat_ctr_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded CatCTR pool; "
+                "call clear_cat_ctr_pool(), refit on the transformed features, and re-attach with set_cat_ctr_pool()."
+            )
+        if self.has_feature_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded FeaturePool; "
+                "call clear_feature_pool(), refit on the transformed features, and re-attach with set_feature_pool()."
+            )
+        if self.has_oblique_pool:
+            raise FalcataError(
+                "refit() is not supported directly on a Booster with an embedded oblique pool; "
+                "call clear_oblique_pool(), refit on the transformed features, and re-attach with set_oblique_pool()."
+            )
+        if self.__set_objective_to_none:
+            raise FalcataError("Cannot refit due to null objective function.")
+
+    def _refit_dataset(
+        self,
+        *,
+        data: _FALCATA_TrainDataType,
+        label: _FALCATA_LabelType,
+        reference: Optional[Dataset],
+        weight: Optional[_FALCATA_WeightType],
+        group: Optional[_FALCATA_GroupType],
+        init_score: Optional[_FALCATA_InitScoreType],
+        feature_name: _FALCATA_FeatureNameConfiguration,
+        categorical_feature: _FALCATA_CategoricalFeatureConfiguration,
+        dataset_params: Optional[Dict[str, Any]],
+        free_raw_data: bool,
+        constraint_group: Optional[_FALCATA_PositionType],
+    ) -> Tuple[Dataset, Dict[str, Any]]:
+        """Create the Dataset of a refit and the parameters of the refit Booster."""
+        out_is_linear = ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_BoosterGetLinear(
+                self._handle,
+                ctypes.byref(out_is_linear),
+            )
+        )
+        new_params = _choose_param_value(
+            main_param_name="linear_tree",
+            params=self.params,
+            default_value=None,
+        )
+        new_params["linear_tree"] = bool(out_is_linear.value)
+        new_params.update(dataset_params or {})
+
+        # 'categorical_feature' can end up in self.params when a Booster
+        # is created from a model string or file... pre-process to ensure it's passed
+        # via a keyword argument to the Dataset constructor instead of 'params'.
+        new_params = _choose_param_value(
+            main_param_name="categorical_feature",
+            params=new_params,
+            default_value=None,
+        )
+        cat_features_from_params = new_params.pop("categorical_feature")
+
+        # reconcile params and keyword argument
+        if cat_features_from_params:
+            if categorical_feature == "auto":
+                categorical_feature = cat_features_from_params
+            elif cat_features_from_params != categorical_feature:
+                error_msg = (
+                    "'categorical_feature' value passed to Booster.refit() is different from  "
+                    "'categorical_feature' value found in Booster.params. "
+                    "Preferring the value passed via keyword argument. "
+                    "Using refit() to change which columns are treated as categorical is not supported. "
+                    "If you have a valid use case for this, please open an issue at https://github.com/MechaFauna-ai/Falcata/issues."
+                )
+                raise FalcataError(error_msg)
+
+        train_set = Dataset(
+            data=data,
+            label=label,
+            reference=reference,
+            weight=weight,
+            group=group,
+            init_score=init_score,
+            feature_name=feature_name,
+            categorical_feature=categorical_feature,
+            params=new_params,
+            free_raw_data=free_raw_data,
+            constraint_group=constraint_group,
+        )
+        return train_set, new_params
+
     def refit(
         self,
         data: _FALCATA_TrainDataType,
@@ -10217,30 +10312,7 @@ class Booster:
         result : Booster
             Refitted Booster.
         """
-        if self._leaf_value_dim() > 1:
-            # fence here, before any work: the merge into the scratch booster
-            # below would otherwise fail with an opaque metadata-inconsistency
-            # error
-            raise FalcataError("refit() is unsupported for vector-leaf models.")
-        if self.has_cat_ctr_pool:
-            raise FalcataError(
-                "refit() is not supported directly on a Booster with an embedded CatCTR pool; "
-                "call clear_cat_ctr_pool(), refit on the transformed features, and re-attach with set_cat_ctr_pool()."
-            )
-        if self.has_feature_pool:
-            raise FalcataError(
-                "refit() is not supported directly on a Booster with an embedded FeaturePool; "
-                "call clear_feature_pool(), refit on the transformed features, and re-attach with set_feature_pool()."
-            )
-        if self.has_oblique_pool:
-            raise FalcataError(
-                "refit() is not supported directly on a Booster with an embedded oblique pool; "
-                "call clear_oblique_pool(), refit on the transformed features, and re-attach with set_oblique_pool()."
-            )
-        if self.__set_objective_to_none:
-            raise FalcataError("Cannot refit due to null objective function.")
-        if dataset_params is None:
-            dataset_params = {}
+        self._check_refit_supported()
         predictor = _InnerPredictor.from_booster(booster=self, pred_parameter=deepcopy(kwargs))
         leaf_preds: np.ndarray = predictor.predict(  # type: ignore[assignment]
             data=data,
@@ -10249,46 +10321,7 @@ class Booster:
             validate_features=validate_features,
         )
         nrow, ncol = leaf_preds.shape
-        out_is_linear = ctypes.c_int(0)
-        _safe_call(
-            _LIB.FLC_BoosterGetLinear(
-                self._handle,
-                ctypes.byref(out_is_linear),
-            )
-        )
-        new_params = _choose_param_value(
-            main_param_name="linear_tree",
-            params=self.params,
-            default_value=None,
-        )
-        new_params["linear_tree"] = bool(out_is_linear.value)
-        new_params.update(dataset_params)
-
-        # 'categorical_feature' can end up in self.params when a Booster
-        # is created from a model string or file... pre-process to ensure it's passed
-        # via a keyword argument to the Dataset constructor instead of 'params'.
-        new_params = _choose_param_value(
-            main_param_name="categorical_feature",
-            params=new_params,
-            default_value=None,
-        )
-        cat_features_from_params = new_params.pop("categorical_feature")
-
-        # reconcile params and keyword argument
-        if cat_features_from_params:
-            if categorical_feature == "auto":
-                categorical_feature = cat_features_from_params
-            elif cat_features_from_params != categorical_feature:
-                error_msg = (
-                    "'categorical_feature' value passed to Booster.refit() is different from  "
-                    "'categorical_feature' value found in Booster.params. "
-                    "Preferring the value passed via keyword argument. "
-                    "Using refit() to change which columns are treated as categorical is not supported. "
-                    "If you have a valid use case for this, please open an issue at https://github.com/MechaFauna-ai/Falcata/issues."
-                )
-                raise FalcataError(error_msg)
-
-        train_set = Dataset(
+        train_set, new_params = self._refit_dataset(
             data=data,
             label=label,
             reference=reference,
@@ -10297,7 +10330,7 @@ class Booster:
             init_score=init_score,
             feature_name=feature_name,
             categorical_feature=categorical_feature,
-            params=new_params,
+            dataset_params=dataset_params,
             free_raw_data=free_raw_data,
             constraint_group=constraint_group,
         )
@@ -10327,6 +10360,146 @@ class Booster:
             )
         )
         return new_booster
+
+    def refit_many(
+        self,
+        data: _FALCATA_TrainDataType,
+        targets: Union[List[_FALCATA_LabelType], np.ndarray, pd_DataFrame],
+        decay_rate: float = 0.9,
+        reference: Optional[Dataset] = None,
+        weight: Optional[_FALCATA_WeightType] = None,
+        group: Optional[_FALCATA_GroupType] = None,
+        init_score: Optional[_FALCATA_InitScoreType] = None,
+        feature_name: _FALCATA_FeatureNameConfiguration = "auto",
+        categorical_feature: _FALCATA_CategoricalFeatureConfiguration = "auto",
+        dataset_params: Optional[Dict[str, Any]] = None,
+        validate_features: bool = False,
+        constraint_group: Optional[_FALCATA_PositionType] = None,
+        **kwargs: Any,
+    ) -> List["Booster"]:
+        """Refit this Booster to several targets on the same data.
+
+        Gives the same models as one ``refit`` call per target, each starting from this Booster, but bins the data
+        and computes the leaf of every row once.
+
+        Parameters
+        ----------
+        data : str, pathlib.Path, numpy array, pandas DataFrame, scipy.sparse, list of numpy array, pyarrow Table or polars DataFrame
+            Data source for refit.
+        targets : list of label vectors, or 2-D numpy array or pandas DataFrame with one target per column
+            Labels for refit, each with one value per row of ``data``.
+        decay_rate : float, optional (default=0.9)
+            Decay rate of refit, see ``refit``.
+        reference, weight, group, init_score, feature_name, categorical_feature, dataset_params, validate_features, constraint_group
+            As in ``refit``. They apply to every target.
+        **kwargs
+            Other parameters for refit.
+            These parameters will be passed to ``predict`` method.
+
+        Returns
+        -------
+        result : list of Booster
+            One refitted Booster per target. Unlike the result of ``refit`` they hold no training data;
+            to train one further, pass it to ``train`` as ``init_model``.
+        """
+        self._check_refit_supported()
+        if self._network or self.params.get("machines"):
+            raise FalcataError("refit_many() does not support distributed learning; call refit() for each target.")
+        if isinstance(targets, pd_DataFrame):
+            targets = [targets.iloc[:, i] for i in range(targets.shape[1])]
+        elif isinstance(targets, np.ndarray):
+            if targets.ndim != 2:
+                raise ValueError(
+                    f"targets must be a list of label vectors or a 2-D array, got {targets.ndim} dimensions"
+                )
+            targets = list(targets.T)
+        labels = [_list_to_1d_numpy(data=target, dtype=np.float32, name="target") for target in targets]
+        if not labels:
+            raise ValueError("targets must hold at least one label vector")
+        if any(len(label) != len(labels[0]) for label in labels):
+            raise ValueError("All targets must have the same length")
+        label_matrix = np.stack(labels)
+
+        # a dense matrix is traversed by the native refit; the other inputs by the native predictor for their format
+        mat: Optional[np.ndarray] = data if isinstance(data, np.ndarray) and data.ndim == 2 else None
+        if mat is None:
+            leaf_preds: np.ndarray = _InnerPredictor.from_booster(
+                booster=self, pred_parameter=deepcopy(kwargs)
+            ).predict(  # type: ignore[assignment]
+                data=data,
+                start_iteration=-1,
+                pred_leaf=True,
+                validate_features=validate_features,
+            )
+        train_set, params = self._refit_dataset(
+            data=data,
+            label=labels[0],
+            reference=reference,
+            weight=weight,
+            group=group,
+            init_score=init_score,
+            feature_name=feature_name,
+            categorical_feature=categorical_feature,
+            dataset_params=dataset_params,
+            free_raw_data=True,
+            constraint_group=constraint_group,
+        )
+        params["refit_decay_rate"] = decay_rate
+        # as Booster(params, train_set) does
+        _validate_params_if_strict({**(train_set.params or {}), **params})
+        train_set.construct()
+        params.update(_strip_strict_keys(train_set.get_params()))
+        if label_matrix.shape[1] != train_set.num_data():
+            raise ValueError(f"Targets have {label_matrix.shape[1]} values, but data has {train_set.num_data()} rows")
+
+        handles = (ctypes.c_void_p * len(labels))()
+        params_str = _c_str(_param_dict_to_str(params))
+        ptr_targets = label_matrix.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        if mat is not None:
+            if mat.dtype not in (np.float32, np.float64):
+                mat = mat.astype(np.float32)  # as the predictor reads the other types
+            flat, layout = _np2d_to_np1d(mat)
+            ptr_data, type_ptr_data, _ = _c_float_array(flat)
+            _safe_call(
+                _LIB.FLC_BoosterRefitManyForMat(
+                    self._handle,
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int32(mat.shape[0]),
+                    ctypes.c_int32(mat.shape[1]),
+                    ctypes.c_int(layout),
+                    _c_str(_param_dict_to_str(kwargs)),
+                    train_set._handle,
+                    params_str,
+                    ptr_targets,
+                    ctypes.c_int32(len(labels)),
+                    handles,
+                )
+            )
+        else:
+            nrow, ncol = leaf_preds.shape
+            leaf_preds = leaf_preds.reshape(-1)
+            ptr_leaves, _, _ = _c_int_array(leaf_preds)
+            _safe_call(
+                _LIB.FLC_BoosterRefitMany(
+                    self._handle,
+                    ptr_leaves,
+                    ctypes.c_int32(nrow),
+                    ctypes.c_int32(ncol),
+                    train_set._handle,
+                    params_str,
+                    ptr_targets,
+                    ctypes.c_int32(len(labels)),
+                    handles,
+                )
+            )
+        result = []
+        for handle in handles:
+            booster = Booster._from_handle(ctypes.c_void_p(handle))
+            booster.pandas_categorical = train_set.pandas_categorical
+            booster.params = deepcopy(params)
+            result.append(booster)
+        return result
 
     def get_leaf_output(self, tree_id: int, leaf_id: int) -> float:
         """Get the output of a leaf.

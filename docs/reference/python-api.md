@@ -95,6 +95,7 @@ Booster(
 | `set_feature_views(datasets)` | Attach rotating per-tree `Dataset` feature views (for CatBoost-style ordered/per-tree views). |
 | `eval(data, name, feval=None)` / `eval_train(feval=None)` / `eval_valid(feval=None)` | Evaluate built-in and/or custom metrics. |
 | `refit(data, label, decay_rate=0.9, ...)` | Update leaf values of existing tree structures on new data. |
+| `refit_many(data, targets, decay_rate=0.9, ...)` | `refit` to several targets on the same data, binning it and computing the leaves once. Returns one `Booster` per target, without training data. |
 | `shuffle_models(start_iteration=0, end_iteration=-1)` | Shuffle tree order within the specified iteration range. |
 | `current_iteration()` / `num_trees()` / `num_model_per_iteration()` | Query iteration count, total trees, and trees per iteration. |
 | `num_feature()` / `feature_name()` | Query feature count and names. |

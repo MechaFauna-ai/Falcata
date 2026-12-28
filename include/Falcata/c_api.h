@@ -2651,6 +2651,65 @@ FALCATA_C_EXPORT int FLC_BoosterRefit(BoosterHandle handle,
                                         int32_t ncol);
 
 /*!
+ * \brief Refit a model to several targets that share the rows and features, reusing one set of leaf predictions.
+ *
+ * Every target gives the model that ``FLC_BoosterCreate`` (on ``train_data`` with that label), ``FLC_BoosterMerge``
+ * and ``FLC_BoosterRefit`` give, starting from ``handle`` each time. ``handle`` is not changed.
+ * \param handle Handle of the booster to refit
+ * \param leaf_preds Row-major leaf indices of the rows (``C_API_PREDICT_LEAF_INDEX``), one column per tree
+ * \param nrow Number of rows of ``leaf_preds``, equal to the number of rows of ``train_data``
+ * \param ncol Number of columns of ``leaf_preds``, equal to the number of trees of the model
+ * \param train_data The rows to refit on, with their weights, init scores and groups. Its label is replaced during
+ *                   the call and restored at the end, so no other thread may use the Dataset meanwhile
+ * \param parameters Parameters of the refit boosters, among them ``refit_decay_rate``
+ * \param targets ``num_targets`` labels of ``nrow`` values each, one target after the other
+ * \param num_targets Number of targets
+ * \param[out] out_handles Array of ``num_targets`` handles, one refit booster per target; free each with
+ *                         ``FLC_BoosterFree``. They hold no training data: to train one further, merge it into a new
+ *                         booster. On failure nothing is written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterRefitMany(BoosterHandle handle,
+                                          const int32_t* leaf_preds,
+                                          int32_t nrow,
+                                          int32_t ncol,
+                                          DatasetHandle train_data,
+                                          const char* parameters,
+                                          const float* targets,
+                                          int32_t num_targets,
+                                          BoosterHandle* out_handles);
+
+/*!
+ * \brief ``FLC_BoosterRefitMany`` for a dense matrix: predicts the leaf indices of the rows itself, once.
+ * \note With ``device_type=cuda`` in ``parameters`` the trees are traversed on the GPU.
+ * \param handle Handle of the booster to refit
+ * \param data Pointer to the raw feature values of the rows of ``train_data``
+ * \param data_type Type of ``data`` pointer, can be ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param is_row_major 1 for row-major, 0 for column-major
+ * \param predict_parameters Parameters of the leaf prediction, may be empty
+ * \param train_data See ``FLC_BoosterRefitMany``
+ * \param parameters See ``FLC_BoosterRefitMany``
+ * \param targets See ``FLC_BoosterRefitMany``
+ * \param num_targets See ``FLC_BoosterRefitMany``
+ * \param[out] out_handles See ``FLC_BoosterRefitMany``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterRefitManyForMat(BoosterHandle handle,
+                                                const void* data,
+                                                int data_type,
+                                                int32_t nrow,
+                                                int32_t ncol,
+                                                int is_row_major,
+                                                const char* predict_parameters,
+                                                DatasetHandle train_data,
+                                                const char* parameters,
+                                                const float* targets,
+                                                int32_t num_targets,
+                                                BoosterHandle* out_handles);
+
+/*!
  * \brief Update the model by specifying gradient and Hessian directly
  *        (this can be used to support customized loss functions).
  * \note

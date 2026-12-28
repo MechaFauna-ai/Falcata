@@ -185,6 +185,25 @@ class Booster {
 
   void Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol);
 
+  /*!
+  * \brief Refit this model to several targets, each time starting from this model, which is not changed
+  * \param train_data The rows of leaf_preds; its label is replaced during the call and restored at the end
+  * \param leaf_preds Row-major nrow x ncol leaf indices of the rows, one column per tree
+  * \param targets num_targets labels of length nrow, one after the other
+  * \return One prediction-only Booster per target
+  */
+  std::vector<std::unique_ptr<Booster>> RefitMany(Dataset* train_data, const char* parameters,
+                                                  const int32_t* leaf_preds, int32_t nrow, int32_t ncol,
+                                                  const float* targets, int32_t num_targets) const;
+
+  /*!
+  * \brief Leaf index of every tree for the rows of a dense matrix (row-major, one column per tree)
+  * \param use_cuda Traverse the trees on the GPU (CUDA builds)
+  */
+  std::vector<int32_t> PredictLeafIndices(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                          int is_row_major, const Config& config, bool use_cuda,
+                                          int32_t* out_num_trees) const;
+
   bool TrainOneIter(const score_t* gradients, const score_t* hessians);
 
   void CheckTrainDataUnchanged() const;

@@ -260,6 +260,9 @@ class Metadata {
   /*! \brief True if any ingested label was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_label() const { return has_non_finite_label_.load(std::memory_order_relaxed) != 0; }
 
+  /*! \brief Record that the label had NaN or inf (stored as 0 or clamped), when a stored label is set again */
+  inline void MarkNonFiniteLabel() { has_non_finite_label_.store(1, std::memory_order_relaxed); }
+
   /*! \brief True if any ingested sample weight was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_weight() const { return has_non_finite_weight_.load(std::memory_order_relaxed) != 0; }
 

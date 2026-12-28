@@ -60,6 +60,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   Quadrature-TreeSHAP + GPU pairwise SHAP interactions.
 - `Booster.feature_importance(per_output=True)` returns the importances of every
   target or class separately, vector-leaf models included (gain only).
+- `Booster.refit_many` refits one model to several targets on the same data and
+  computes the bins and the leaf assignments once.
 - Whole-device zero-sync execution for eligible CUDA oblivious trees, 16-bit
   multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
   RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch
