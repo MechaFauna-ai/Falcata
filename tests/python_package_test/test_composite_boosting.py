@@ -176,8 +176,8 @@ def test_composite_additive_with_embedded_pools_and_clip(tmp_path):
     cm_rt = flc.AutoCompressedModel.from_bytes(cm.to_bytes())
     np.testing.assert_allclose(cm_rt.predict(X_te), ref_prob, rtol=1e-5, atol=1e-5)
 
-    # Native CUDA prediction works on CompositeBoosting when a CUDA predictor is available;
-    # Metal still rejects CompositeBoosting cleanly.
+    # Native CUDA prediction works on CompositeBoosting when a CUDA predictor is available.
+    # Builds without Metal say so (test_metal_predictor_features.py covers composites on Metal).
     if flc.basic._cuda_predictor_usable():
         np.testing.assert_allclose(
             comp.predict(X_te, device="cuda", deterministic=True), ref_prob, rtol=1e-11, atol=1e-11
@@ -186,8 +186,9 @@ def test_composite_additive_with_embedded_pools_and_clip(tmp_path):
     else:
         with pytest.raises(flc.basic.FalcataError, match="CUDA"):
             comp.predict(X_te, device="cuda")
-    with pytest.raises(flc.basic.FalcataError, match="CompositeBoosting"):
-        comp.predict(X_te, device="metal")
+    if not flc.basic._has_metal_predictor():
+        with pytest.raises(flc.basic.FalcataError, match="requires a Metal build"):
+            comp.predict(X_te, device="metal")
 
 
 def test_diverse_ensemble_linear_and_l2_compile_to_native_booster(tmp_path):

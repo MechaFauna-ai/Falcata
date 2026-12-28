@@ -48,7 +48,6 @@
 #include <cstdlib>
 #include <exception>
 #include <thread>
-#include "boosting/composite_boosting.hpp"
 #include "boosting/gbdt.h"
 #include "boosting/metal/metal_ensemble_aggregate.hpp"
 #include "boosting/metal/metal_predictor.hpp"

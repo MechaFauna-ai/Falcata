@@ -245,8 +245,8 @@ def test_composite_models_cuda_vs_cpu_parity():
                 np.testing.assert_array_equal(gpu_det, cpu)
                 np.testing.assert_allclose(gpu_pw, cpu, rtol=1e-10, atol=1e-10)
                 np.testing.assert_array_equal(auto_p, cpu)
-        # Metal still rejects CompositeBoosting
-        with pytest.raises(flc.basic.FalcataError, match="CompositeBoosting"):
+        # A CUDA build has no Metal predictor, for composites like any other model
+        with pytest.raises(flc.basic.FalcataError, match="requires a Metal build"):
             comp.predict(X_te, device="metal")
 
 
