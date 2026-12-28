@@ -54,6 +54,8 @@ class CUDAMetadata {
 
   void SetQuery(const data_size_t* query_boundaries, const label_t* query_weights, data_size_t num_queries);
 
+  void SetQueryWeights(const label_t* query_weights, data_size_t num_queries);
+
   void SetPosition(const data_size_t* positions, data_size_t len);
 
   void SetEra(const data_size_t* eras, data_size_t len);

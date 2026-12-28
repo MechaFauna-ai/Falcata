@@ -135,6 +135,11 @@ void CUDAMetadata::SetQuery(const data_size_t* query_boundaries, const label_t* 
   } else {
     cuda_query_boundaries_.InitFromHostMemory(query_boundaries, static_cast<size_t>(num_queries) + 1);
   }
+  SetQueryWeights(query_weights, num_queries);
+}
+
+void CUDAMetadata::SetQueryWeights(const label_t* query_weights, data_size_t num_queries) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
   // A null weight pointer clears a previous weighted ranking snapshot.
   cuda_query_weights_.Set(query_weights, query_weights != nullptr ? static_cast<size_t>(num_queries) : 0,
                           gpu_device_id_);

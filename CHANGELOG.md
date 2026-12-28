@@ -75,6 +75,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   the sum of two L2 models, one of the target clipped to `[-c, c]` and one of the
   excess (`FLC_EnsembleTrainGroupEx`). No preset adds it, and the merged model is an
   ordinary booster.
+- Fixed: `Dataset.set_weight(None)`, and weights that are all 1, had no effect on a
+  Dataset that was already constructed: training kept the old weights. Removing the
+  weights now also removes the query weights that ranking metrics use.
+- Fixed: `FalcataClassifier.fit` did not encode the labels in `eval_y` as it encodes `y`.
+  With labels other than `0..K-1` the validation metrics were wrong, or `fit` failed.
 - New: `metric="pearson"`, the weighted Pearson correlation over all rows, on CPU,
   CUDA, and Metal (evaluated on the CPU on Metal), and the regression ensemble
   selectors `"pearson_best"`, `"pearson_top_k"` and `"pearson_blend"`

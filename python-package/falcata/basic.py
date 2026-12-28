@@ -2897,6 +2897,7 @@ class Dataset:
         self.label_upper_bound = label_upper_bound
         self._label_upper_bound_cleared = False
         self.era = era
+        self._weight_cleared = False
         self._era_cleared = False
         self.constraint_group = constraint_group
         self._constraint_group_cleared = False
@@ -3350,6 +3351,8 @@ class Dataset:
             raise ValueError("Label should not be None")
         if weight is not None:
             self.set_weight(weight)
+        elif self._weight_cleared:
+            self.set_field("weight", None)
         if group is not None:
             self.set_group(group)
         if position is not None:
@@ -3858,6 +3861,7 @@ class Dataset:
             self._label_upper_bound_cleared,
             self.era,
             self._era_cleared,
+            self._weight_cleared,
             self.constraint_group,
             self._constraint_group_cleared,
             self.init_score,
@@ -3897,6 +3901,7 @@ class Dataset:
                     self._label_upper_bound_cleared,
                     self.era,
                     self._era_cleared,
+                    self._weight_cleared,
                     self.constraint_group,
                     self._constraint_group_cleared,
                     self.init_score,
@@ -3998,6 +4003,8 @@ class Dataset:
                     # the CUDA quantized path, 2026-08-08.
                     if self.weight is not None:
                         self.set_weight(self.weight)
+                    elif self._weight_cleared:
+                        self.set_field("weight", None)
                     if self.get_label() is None:
                         raise ValueError("Label should not be None.")
                     if (
@@ -4553,6 +4560,16 @@ class Dataset:
             self._raw_label = label
         return self
 
+    def _field_length(self, field_name: str) -> int:
+        """Return the number of values in a field of the constructed Dataset, without copying them."""
+        length, data, field_type = ctypes.c_int(0), ctypes.POINTER(ctypes.c_void_p)(), ctypes.c_int(0)
+        _safe_call(
+            _LIB.FLC_DatasetGetField(
+                self._handle, _c_str(field_name), ctypes.byref(length), ctypes.byref(data), ctypes.byref(field_type)
+            )
+        )
+        return length.value
+
     def set_weight(
         self,
         weight: Optional[_FALCATA_WeightType],
@@ -4563,28 +4580,36 @@ class Dataset:
         ----------
         weight : list, numpy 1-D array, pandas Series, pyarrow ChunkedArray, polars Series or None
             Weight to be set for each data point. Weights should be non-negative.
+            ``None`` removes the weights, also from a Dataset that is already constructed.
 
         Returns
         -------
         self : Dataset
             Dataset with set weight.
         """
-        # Check if the weight contains values other than one
+        if self._handle is None:
+            # checked when the Dataset is constructed, which sets them again
+            self.weight = weight
+            self._weight_cleared = weight is None
+            return self
         if weight is not None:
-            if _is_arrow_series(weight):
-                if _arrow_series_all_ones(weight):
-                    weight = None
-            elif np.all(weight == 1):
-                weight = None
-
-        # Set field
-        if self._handle is not None and weight is not None:
-            if not _is_arrow_series(weight):
+            is_arrow = _is_arrow_series(weight)
+            if not is_arrow:
                 weight = _list_to_1d_numpy(data=weight, dtype=np.float32, name="weight")
+            if len(weight) == 0 and self.num_data() > 0:
+                raise ValueError("weight is empty; use None to remove the weights")
+            # weights that are all one are no weights; the wrong number of them is an error of set_field
+            if len(weight) == self.num_data() and (_arrow_series_all_ones(weight) if is_arrow else np.all(weight == 1)):
+                weight = None
+        if weight is not None:
             self.set_field("weight", weight)
             self.weight = self.get_field("weight")  # original values can be modified at cpp side
         else:
-            self.weight = weight
+            # without weights there is nothing to remove, and a Booster on this Dataset need not start over
+            if self._field_length("weight") > 0:
+                self.set_field("weight", None)
+            self.weight = None
+        self._weight_cleared = weight is None
         return self
 
     def set_init_score(
