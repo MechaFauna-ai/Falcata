@@ -9,6 +9,7 @@
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/exact_sum.h>
 #include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/threading.h>
 
@@ -112,8 +113,8 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
     if (weights_ == nullptr) {
       sum_weights = static_cast<double>(num_data_);
     } else {
-      sum_weights = Threading::ParallelSum<data_size_t>(
-          num_data_, deterministic_, [this](data_size_t i) {
+      sum_weights = ParallelExactDoubleSum<data_size_t>(
+          num_data_, [this](data_size_t i) {
             return static_cast<double>(weights_[i]);
           });
     }
@@ -124,13 +125,13 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
       const label_t* target_label = label_ + static_cast<size_t>(k) * static_cast<size_t>(num_data_);
       double sum_y = 0.0;
       if (weights_ == nullptr) {
-        sum_y = Threading::ParallelSum<data_size_t>(
-            num_data_, deterministic_, [target_label](data_size_t i) {
+        sum_y = ParallelExactDoubleSum<data_size_t>(
+            num_data_, [target_label](data_size_t i) {
               return static_cast<double>(target_label[i]);
             });
       } else {
-        sum_y = Threading::ParallelSum<data_size_t>(
-            num_data_, deterministic_, [this, target_label](data_size_t i) {
+        sum_y = ParallelExactDoubleSum<data_size_t>(
+            num_data_, [this, target_label](data_size_t i) {
               return static_cast<double>(target_label[i]) * static_cast<double>(weights_[i]);
             });
       }
@@ -266,14 +267,14 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
     }
     const size_t label_offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data_);
     const label_t* target_label = label_ + label_offset;
-    auto sums = Threading::ParallelSum2<data_size_t>(
-        num_data_, deterministic_, [this, target_label, label_offset, row_mult](data_size_t i, double* sl, double* sw) {
+    auto sums = ParallelExactDoubleSum2<data_size_t>(
+        num_data_, [this, target_label, label_offset, row_mult](data_size_t i, double* sl, double* sw) {
           const uint8_t m = row_mult[i];
           if (m == 0u || IsLabelMissing(missing_, label_offset + static_cast<size_t>(i))) return;
           const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
                                                  : static_cast<double>(m);
-          *sl += static_cast<double>(target_label[i]) * w;
-          *sw += w;
+          *sl = static_cast<double>(target_label[i]) * w;
+          *sw = w;
         });
     double suml = sums.first;
     double sumw = sums.second;

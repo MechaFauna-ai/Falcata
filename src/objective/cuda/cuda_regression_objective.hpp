@@ -13,6 +13,7 @@
 #define GET_GRADIENTS_BLOCK_SIZE_REGRESSION (1024)
 
 #include <Falcata/cuda/cuda_objective_function.hpp>
+#include <Falcata/utils/exact_sum.h>
 
 #include <string>
 #include <vector>
@@ -52,6 +53,8 @@ class CUDARegressionObjectiveInterface: public CUDAObjectiveInterface<HOST_OBJEC
   bool NeedConvertOutputCUDA() const override { return this->sqrt_; }
 
   CUDAVector<double> cuda_block_buffer_;
+  CUDAVector<ExactDoubleAccum> cuda_init_exact_sums_;
+  CUDAVector<double> cuda_init_exact_out_;
   CUDAVector<label_t> cuda_trans_label_;
 };
 

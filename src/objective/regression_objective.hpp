@@ -10,6 +10,7 @@
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/array_args.h>
+#include <Falcata/utils/exact_sum.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
@@ -199,17 +200,18 @@ class RegressionL2loss: public ObjectiveFunction {
     double suml = 0.0;
     double sumw = 0.0;
     if (weights_ != nullptr) {
-      auto sums = Threading::ParallelSum2<data_size_t>(
-          num_data_, deterministic_, [this](data_size_t i, double* sl, double* sw) {
-            *sl += static_cast<double>(label_[i]) * weights_[i];
-            *sw += weights_[i];
+      auto sums = ParallelExactDoubleSum2<data_size_t>(
+          num_data_, [this](data_size_t i, double* sl, double* sw) {
+            const double w = static_cast<double>(weights_[i]);
+            *sl = static_cast<double>(label_[i]) * w;
+            *sw = w;
           });
       suml = sums.first;
       sumw = sums.second;
     } else {
       sumw = static_cast<double>(num_data_);
-      suml = Threading::ParallelSum<data_size_t>(
-          num_data_, deterministic_, [this](data_size_t i) {
+      suml = ParallelExactDoubleSum<data_size_t>(
+          num_data_, [this](data_size_t i) {
             return static_cast<double>(label_[i]);
           });
     }
@@ -226,14 +228,14 @@ class RegressionL2loss: public ObjectiveFunction {
     if (row_mult == nullptr) {
       return BoostFromScore(class_id);
     }
-    auto sums = Threading::ParallelSum2<data_size_t>(
-        num_data_, deterministic_, [this, row_mult](data_size_t i, double* sl, double* sw) {
+    auto sums = ParallelExactDoubleSum2<data_size_t>(
+        num_data_, [this, row_mult](data_size_t i, double* sl, double* sw) {
           const uint8_t m = row_mult[i];
           if (m == 0u) return;
           const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
                                                  : static_cast<double>(m);
-          *sl += static_cast<double>(label_[i]) * w;
-          *sw += w;
+          *sl = static_cast<double>(label_[i]) * w;
+          *sw = w;
         });
     double suml = sums.first;
     double sumw = sums.second;

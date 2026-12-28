@@ -168,6 +168,8 @@ void CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::Init(const Metadata& meta
   CUDAObjectiveInterface<HOST_OBJECTIVE>::Init(metadata, num_data);
   const data_size_t num_get_gradients_blocks = CUDABlockCount(this->num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
   cuda_block_buffer_.Resize(static_cast<size_t>(num_get_gradients_blocks));
+  cuda_init_exact_sums_.Resize(2);
+  cuda_init_exact_out_.Resize(2);
   if (this->sqrt_) {
     cuda_trans_label_.Resize(this->trans_label_.size());
     CopyFromHostToCUDADevice<label_t>(cuda_trans_label_.RawData(), this->trans_label_.data(), this->trans_label_.size(), __FILE__, __LINE__);
@@ -186,22 +188,114 @@ template void CUDARegressionObjectiveInterface<RegressionGammaLoss>::Init(const 
 template void CUDARegressionObjectiveInterface<RegressionTweedieLoss>::Init(const Metadata& metadata, data_size_t num_data);
 template void CUDARegressionObjectiveInterface<RegressionNegBinLoss>::Init(const Metadata& metadata, data_size_t num_data);
 
+template <bool USE_WEIGHT>
+__global__ void CalcInitScoreExactKernel_Regression(
+    const label_t* __restrict__ cuda_labels,
+    const label_t* __restrict__ cuda_weights,
+    const data_size_t num_data,
+    ExactDoubleAccum* __restrict__ exact_sums) {
+  constexpr int kBlock = 256;
+  static_assert(kBlock >= kExactDoubleDigits, "Block size must cover ExactDoubleAccum limbs.");
+  __shared__ ExactDoubleAccum s_l;
+  __shared__ ExactDoubleAccum s_w;
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    s_l.digits[threadIdx.x] = 0LL;
+    if (USE_WEIGHT) {
+      s_w.digits[threadIdx.x] = 0LL;
+    }
+  }
+  if (threadIdx.x == 0u) {
+    s_l.flags = 0u;
+    s_l.pad = 0u;
+    if (USE_WEIGHT) {
+      s_w.flags = 0u;
+      s_w.pad = 0u;
+    }
+  }
+  __syncthreads();
+
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    const data_size_t i = static_cast<data_size_t>(idx);
+    if (USE_WEIGHT) {
+      const double w = static_cast<double>(cuda_weights[i]);
+      const double lw = static_cast<double>(cuda_labels[i]) * w;
+      if (lw != 0.0) {
+        ExactDoubleAtomicAdd(&s_l, lw);
+      }
+      if (w != 0.0) {
+        ExactDoubleAtomicAdd(&s_w, w);
+      }
+    } else {
+      const double l = static_cast<double>(cuda_labels[i]);
+      if (l != 0.0) {
+        ExactDoubleAtomicAdd(&s_l, l);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    const unsigned long long dl = static_cast<unsigned long long>(s_l.digits[threadIdx.x]);  // NOLINT(runtime/int)
+    if (dl != 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[0].digits + threadIdx.x), dl);  // NOLINT(runtime/int)
+    }
+    if (USE_WEIGHT) {
+      const unsigned long long dw = static_cast<unsigned long long>(s_w.digits[threadIdx.x]);  // NOLINT(runtime/int)
+      if (dw != 0ULL) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[1].digits + threadIdx.x), dw);  // NOLINT(runtime/int)
+      }
+    }
+  }
+  if (threadIdx.x == 0u) {
+    if (s_l.flags != 0u) atomicOr(&exact_sums[0].flags, s_l.flags);
+    if (USE_WEIGHT && s_w.flags != 0u) atomicOr(&exact_sums[1].flags, s_w.flags);
+  }
+}
+
+__global__ void FinalizeInitScoreExactKernel_Regression(
+    const ExactDoubleAccum* __restrict__ exact_sums,
+    const int num_acc,
+    double* __restrict__ out_sums) {
+  const int idx = static_cast<int>(threadIdx.x);
+  if (blockIdx.x == 0u && idx < num_acc) {
+    out_sums[idx] = ExactDoubleToDouble(exact_sums[idx]);
+  }
+}
+
 template <typename HOST_OBJECTIVE>
 double CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
-  double label_sum = 0.0f, weight_sum = 0.0f;
-  if (this->cuda_weights_ == nullptr) {
-    ShuffleReduceSumGlobal<label_t, double>(this->cuda_labels_,
-      static_cast<size_t>(this->num_data_), cuda_block_buffer_.RawData());
-    CopyFromCUDADeviceToHost<double>(&label_sum, cuda_block_buffer_.RawData(), 1, __FILE__, __LINE__);
-    weight_sum = static_cast<double>(this->num_data_);
-  } else {
-    ShuffleReduceDotProdGlobal<label_t, double>(this->cuda_labels_,
-      this->cuda_weights_, static_cast<size_t>(this->num_data_), cuda_block_buffer_.RawData());
-    CopyFromCUDADeviceToHost<double>(&label_sum, cuda_block_buffer_.RawData(), 1, __FILE__, __LINE__);
-    ShuffleReduceSumGlobal<label_t, double>(this->cuda_weights_,
-      static_cast<size_t>(this->num_data_), cuda_block_buffer_.RawData());
-    CopyFromCUDADeviceToHost<double>(&weight_sum, cuda_block_buffer_.RawData(), 1, __FILE__, __LINE__);
+  if (this->num_data_ <= 0) {
+    return 0.0 / 0.0;
   }
+  constexpr int kBlock = 256;
+  constexpr int kMaxBlocks = 512;
+  const int num_blocks = std::min(kMaxBlocks, CUDABlockCount(this->num_data_, kBlock));
+  const int num_acc = (this->cuda_weights_ != nullptr) ? 2 : 1;
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_init_exact_sums_.RawData(), 0,
+                                       static_cast<size_t>(num_acc) * sizeof(ExactDoubleAccum), 0));
+  if (this->cuda_weights_ == nullptr) {
+    CalcInitScoreExactKernel_Regression<false><<<num_blocks, kBlock>>>(
+        this->cuda_labels_, nullptr, this->num_data_, cuda_init_exact_sums_.RawData());
+  } else {
+    CalcInitScoreExactKernel_Regression<true><<<num_blocks, kBlock>>>(
+        this->cuda_labels_, this->cuda_weights_, this->num_data_, cuda_init_exact_sums_.RawData());
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  FinalizeInitScoreExactKernel_Regression<<<1, num_acc>>>(
+      cuda_init_exact_sums_.RawDataReadOnly(), num_acc, cuda_init_exact_out_.RawData());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  double h_out[2] = {0.0, 0.0};
+  CopyFromCUDADeviceToHost<double>(h_out, cuda_init_exact_out_.RawDataReadOnly(),
+                                   static_cast<size_t>(num_acc), __FILE__, __LINE__);
+  const double label_sum = h_out[0];
+  const double weight_sum = (this->cuda_weights_ != nullptr)
+                                ? h_out[1]
+                                : static_cast<double>(this->num_data_);
   return label_sum / weight_sum;
 }
 

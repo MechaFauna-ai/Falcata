@@ -46,9 +46,9 @@ void CUDABinaryLogloss::Init(const Metadata& metadata, data_size_t num_data) {
   SetCUDAMemory<double>(cuda_boost_from_score_.RawData(), 0, 1, __FILE__, __LINE__);
   cuda_sum_weights_.Resize(1);
   SetCUDAMemory<double>(cuda_sum_weights_.RawData(), 0, 1, __FILE__, __LINE__);
-  // the init score's per-block partial sums (labels, then weights; LaunchCalcInitScoreKernel)
-  cuda_init_block_sums_.Resize(
-    2 * static_cast<size_t>((num_data + CALC_INIT_SCORE_BLOCK_SIZE_BINARY - 1) / CALC_INIT_SCORE_BLOCK_SIZE_BINARY));
+  // order-free exact accumulators for the init score's label and weight sums
+  cuda_init_exact_sums_.Resize(2);
+  cuda_init_pos_count_.Resize(1);
   if (label_weights_[0] != 1.0f || label_weights_[1] != 1.0f) {
     cuda_label_weights_.Resize(2);
     CopyFromHostToCUDADevice<double>(cuda_label_weights_.RawData(), label_weights_, 2, __FILE__, __LINE__);
@@ -63,6 +63,12 @@ CUDACrossEntropy::CUDACrossEntropy(const std::vector<std::string>& strs) : CUDAO
 
 CUDACrossEntropy::~CUDACrossEntropy() {}
 
+void CUDACrossEntropy::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAObjectiveInterface<CrossEntropy>::Init(metadata, num_data);
+  cuda_init_exact_sums_.Resize(2);
+  cuda_init_exact_out_.Resize(2);
+}
+
 CUDACrossEntropyLambda::CUDACrossEntropyLambda(const Config& config)
     : CUDAObjectiveInterface<CrossEntropyLambda>(config) {}
 
@@ -70,6 +76,12 @@ CUDACrossEntropyLambda::CUDACrossEntropyLambda(const std::vector<std::string>& s
     : CUDAObjectiveInterface<CrossEntropyLambda>(strs) {}
 
 CUDACrossEntropyLambda::~CUDACrossEntropyLambda() {}
+
+void CUDACrossEntropyLambda::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAObjectiveInterface<CrossEntropyLambda>::Init(metadata, num_data);
+  cuda_init_exact_sums_.Resize(2);
+  cuda_init_exact_out_.Resize(2);
+}
 
 }  // namespace Falcata
 

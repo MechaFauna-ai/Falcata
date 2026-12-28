@@ -24,6 +24,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   bits of the initial score, the multiclass class weights and Breiman forest leaves.
   Weighted ensemble fits can change in the last digits, and so can Breiman forest
   leaves with unit weights when the class weight factors are fractional.
+- Fixed: weighted initial scores (`boost_from_average=true`) now use an exact,
+  order-independent sum across batched CUDA ensembles, standalone CUDA and CPU
+  `regression`, `binary`, `cross_entropy`, `multi_regression`, and `multi_label`
+  objectives (including folds), so batched ensembles match `falcata.train` to the
+  last bit. Weighted initial scores can change in the last digits.
 - Fixed: batched CUDA ensembles and `DiverseEnsemble` rounded the L2 gradients of
   weighted rows differently from `falcata.train` and the CPU, so near-equal splits
   could be chosen differently. Weighted L2 ensembles on CUDA can change; others do not.

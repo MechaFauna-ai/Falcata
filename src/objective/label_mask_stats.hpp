@@ -8,6 +8,7 @@
 
 #include <Falcata/meta.h>
 #include <Falcata/network.h>
+#include <Falcata/utils/exact_sum.h>
 #include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/threading.h>
@@ -20,11 +21,16 @@ namespace Falcata {
 inline double LabelledWeight(const uint32_t* missing, const label_t* weights, int target,
                              data_size_t num_data, bool deterministic) {
   const size_t offset = static_cast<size_t>(target) * static_cast<size_t>(num_data);
-  return Threading::ParallelSum<data_size_t>(num_data, deterministic, [=](data_size_t i) {
+  if (weights == nullptr) {
+    return Threading::ParallelSum<data_size_t>(num_data, deterministic, [=](data_size_t i) {
+      return IsLabelMissing(missing, offset + static_cast<size_t>(i)) ? 0.0 : 1.0;
+    });
+  }
+  return ParallelExactDoubleSum<data_size_t>(num_data, [=](data_size_t i) {
     if (IsLabelMissing(missing, offset + static_cast<size_t>(i))) {
       return 0.0;
     }
-    return (weights != nullptr) ? static_cast<double>(weights[i]) : 1.0;
+    return static_cast<double>(weights[i]);
   });
 }
 
