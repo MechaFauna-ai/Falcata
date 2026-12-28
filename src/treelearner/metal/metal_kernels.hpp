@@ -123,6 +123,26 @@ struct MetalSparseHistParams {
   uint32_t pad0;
 };
 
+struct MetalSubByteColMeta {
+  uint64_t byte_offset;
+  uint8_t bit_type;        // 1 or 2
+  uint8_t raw_to_bin[4];   // precomputed raw code -> inner bin index
+  uint8_t num_bin;
+  uint16_t pad0;
+};
+static_assert(sizeof(MetalSubByteColMeta) == 16, "MetalSubByteColMeta must be 16 bytes");
+
+struct MetalSubByteHistParams {
+  uint32_t num_subbyte_active;
+  uint32_t num_leaves;
+  uint32_t subbyte_gpu_base;
+  uint32_t hist_stride;
+  uint32_t const_hess;
+  uint32_t use_packed16;
+  uint32_t implicit_iota;
+  uint32_t blocks_per_task;
+};
+
 struct MetalSplitDispatchParams {
   uint32_t num_leaves;
   uint32_t num_active;
@@ -5862,6 +5882,335 @@ kernel void hist_sparse_cols_long(
   const ulong out_base = ((ulong)ld.hist_slot * (ulong)sp.hist_stride + (ulong)g) * 256ul;
   hist_g[out_base + tid] = my_g;
   hist_h[out_base + tid] = my_h;
+}
+
+// ============================================================================
+// PACKED 1-BIT & 2-BIT SUB-BYTE HISTOGRAM KERNELS (register-only, ZERO atomics!)
+// ============================================================================
+struct MetalSubByteColMeta {
+  ulong byte_offset;
+  uchar bit_type;
+  uchar raw_to_bin[4];
+  uchar num_bin;
+  ushort pad0;
+};
+
+struct MetalSubByteHistParams {
+  uint num_subbyte_active;
+  uint num_leaves;
+  uint subbyte_gpu_base;
+  uint hist_stride;
+  uint const_hess;
+  uint use_packed16;
+  uint implicit_iota;
+  uint blocks_per_task;
+};
+
+inline void sb_load_gh_i32(device const int2* gh,
+                           device const uint* packed_gh,
+                           uint row,
+                           uint use_packed16,
+                           uint const_hess,
+                           thread int& gv,
+                           thread int& hv) {
+  if (use_packed16 != 0u) {
+    const uint pk = packed_gh[row];
+    gv = (int)(short)(pk & 0xFFFFu);
+    hv = (const_hess != 0u) ? 1 : ((int)(pk - (uint)gv) >> 16);
+  } else {
+    const int2 v = gh[row];
+    gv = v.x;
+    hv = (const_hess != 0u) ? 1 : v.y;
+  }
+}
+
+kernel void hist_subbyte_cols_i32(
+    device const MetalSubByteColMeta* col_meta [[buffer(0)]],
+    device const uchar* subbyte_data [[buffer(1)]],
+    device const int* data_indices [[buffer(2)]],
+    device const int2* gh [[buffer(3)]],
+    device const uint* packed_gh [[buffer(4)]],
+    device const uint* subbyte_active_feats [[buffer(5)]],
+    device const MetalHistLeafDesc* leaves [[buffer(6)]],
+    device int* dst_g [[buffer(7)]],
+    device int* dst_h [[buffer(8)]],
+    constant MetalSubByteHistParams& sp [[buffer(9)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]])
+{
+  const uint B = max(1u, sp.blocks_per_task);
+  const uint act_i = tgid.x / B;
+  const uint blk = tgid.x % B;
+  const uint leaf_k = tgid.y;
+  if (act_i >= sp.num_subbyte_active || leaf_k >= sp.num_leaves) return;
+
+  const uint g = subbyte_active_feats[act_i];
+  const MetalSubByteColMeta cm = col_meta[g - sp.subbyte_gpu_base];
+  const MetalHistLeafDesc ld = leaves[leaf_k];
+  device const uchar* col_ptr = subbyte_data + cm.byte_offset;
+
+  int g_acc[4] = {0, 0, 0, 0};
+  int h_acc[4] = {0, 0, 0, 0};
+
+  const uint cnt = ld.count;
+  const uint chunk = (cnt + B - 1u) / B;
+  const uint i_begin = min(cnt, blk * chunk);
+  const uint i_end = min(cnt, i_begin + chunk);
+
+  if (cm.bit_type == 1u) {
+    if (sp.implicit_iota != 0u && ld.begin == 0u) {
+      const uint w_begin = (i_begin + 31u) >> 5;
+      const uint w_end = i_end >> 5;
+      const uint head_end = min(i_end, w_begin << 5);
+      for (uint r = i_begin + tid; r < head_end; r += 256u) {
+        int gv, hv;
+        sb_load_gh_i32(gh, packed_gh, r, sp.use_packed16, sp.const_hess, gv, hv);
+        const uint raw = ((uint)col_ptr[r >> 3] >> (r & 7u)) & 1u;
+        if (raw == 0u) { g_acc[0] += gv; h_acc[0] += hv; }
+        else { g_acc[1] += gv; h_acc[1] += hv; }
+      }
+      device const uint* words = reinterpret_cast<device const uint*>(col_ptr);
+      for (uint wi = w_begin + tid; wi < w_end; wi += 256u) {
+        const uint w = words[wi];
+        const uint base = wi << 5;
+        if (w == 0u) {
+          for (uint bit = 0u; bit < 32u; ++bit) {
+            int gv, hv;
+            sb_load_gh_i32(gh, packed_gh, base + bit, sp.use_packed16, sp.const_hess, gv, hv);
+            g_acc[0] += gv;
+            h_acc[0] += hv;
+          }
+        } else if (w == 0xFFFFFFFFu) {
+          for (uint bit = 0u; bit < 32u; ++bit) {
+            int gv, hv;
+            sb_load_gh_i32(gh, packed_gh, base + bit, sp.use_packed16, sp.const_hess, gv, hv);
+            g_acc[1] += gv;
+            h_acc[1] += hv;
+          }
+        } else {
+          for (uint bit = 0u; bit < 32u; ++bit) {
+            int gv, hv;
+            sb_load_gh_i32(gh, packed_gh, base + bit, sp.use_packed16, sp.const_hess, gv, hv);
+            const int m1 = -((int)((w >> bit) & 1u));
+            const int m0 = ~m1;
+            g_acc[1] += gv & m1;
+            h_acc[1] += hv & m1;
+            g_acc[0] += gv & m0;
+            h_acc[0] += hv & m0;
+          }
+        }
+      }
+      const uint tail_start = max(head_end, w_end << 5);
+      for (uint r = tail_start + tid; r < i_end; r += 256u) {
+        int gv, hv;
+        sb_load_gh_i32(gh, packed_gh, r, sp.use_packed16, sp.const_hess, gv, hv);
+        const uint raw = ((uint)col_ptr[r >> 3] >> (r & 7u)) & 1u;
+        if (raw == 0u) { g_acc[0] += gv; h_acc[0] += hv; }
+        else { g_acc[1] += gv; h_acc[1] += hv; }
+      }
+    } else {
+      for (uint i = i_begin + tid; i < i_end; i += 256u) {
+        const uint row = (uint)data_indices[ld.begin + i];
+        int gv, hv;
+        sb_load_gh_i32(gh, packed_gh, row, sp.use_packed16, sp.const_hess, gv, hv);
+        const uint raw = ((uint)col_ptr[row >> 3] >> (row & 7u)) & 1u;
+        if (raw == 0u) { g_acc[0] += gv; h_acc[0] += hv; }
+        else { g_acc[1] += gv; h_acc[1] += hv; }
+      }
+    }
+  } else {
+    // 2-bit packed column: 4 register bins, zero atomics.
+    if (sp.implicit_iota != 0u && ld.begin == 0u) {
+      for (uint r = i_begin + tid; r < i_end; r += 256u) {
+        int gv, hv;
+        sb_load_gh_i32(gh, packed_gh, r, sp.use_packed16, sp.const_hess, gv, hv);
+        const uint raw = ((uint)col_ptr[r >> 2] >> ((r & 3u) << 1)) & 3u;
+        g_acc[raw] += gv;
+        h_acc[raw] += hv;
+      }
+    } else {
+      for (uint i = i_begin + tid; i < i_end; i += 256u) {
+        const uint row = (uint)data_indices[ld.begin + i];
+        int gv, hv;
+        sb_load_gh_i32(gh, packed_gh, row, sp.use_packed16, sp.const_hess, gv, hv);
+        const uint raw = ((uint)col_ptr[row >> 2] >> ((row & 3u) << 1)) & 3u;
+        g_acc[raw] += gv;
+        h_acc[raw] += hv;
+      }
+    }
+  }
+
+  const uint n_raw = (cm.bit_type == 1u) ? 2u : 4u;
+  threadgroup int tg_g[4][8];
+  threadgroup int tg_h[4][8];
+  for (uint k = 0u; k < n_raw; ++k) {
+    const int sg = simd_sum(g_acc[k]);
+    const int sh = simd_sum(h_acc[k]);
+    if (simd_lane == 0u) {
+      tg_g[k][simd_id] = sg;
+      tg_h[k][simd_id] = sh;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (tid == 0u) {
+    if (B == 1u) {
+      const ulong out_base = ((ulong)ld.hist_slot * (ulong)sp.hist_stride + (ulong)g) * 256ul;
+      for (uint b = 0u; b < (uint)cm.num_bin; ++b) {
+        dst_g[out_base + b] = 0;
+        dst_h[out_base + b] = 0;
+      }
+      for (uint k = 0u; k < n_raw; ++k) {
+        int tot_g = 0;
+        int tot_h = 0;
+        for (uint w = 0u; w < 8u; ++w) {
+          tot_g += tg_g[k][w];
+          tot_h += tg_h[k][w];
+        }
+        const uint b = (uint)cm.raw_to_bin[k];
+        if (b < (uint)cm.num_bin) {
+          dst_g[out_base + b] += tot_g;
+          dst_h[out_base + b] += tot_h;
+        }
+      }
+    } else {
+      const ulong pbase = (((ulong)leaf_k * (ulong)sp.num_subbyte_active + (ulong)act_i) * (ulong)B + (ulong)blk) * 4ul;
+      for (uint k = 0u; k < 4u; ++k) {
+        int tot_g = 0;
+        int tot_h = 0;
+        if (k < n_raw) {
+          for (uint w = 0u; w < 8u; ++w) {
+            tot_g += tg_g[k][w];
+            tot_h += tg_h[k][w];
+          }
+        }
+        dst_g[pbase + k] = tot_g;
+        dst_h[pbase + k] = tot_h;
+      }
+    }
+  }
+}
+
+kernel void reduce_subbyte_partials_i32(
+    device const MetalSubByteColMeta* col_meta [[buffer(0)]],
+    device const int* partial_g [[buffer(1)]],
+    device const int* partial_h [[buffer(2)]],
+    device const uint* subbyte_active_feats [[buffer(3)]],
+    device const MetalHistLeafDesc* leaves [[buffer(4)]],
+    device int* hist_g [[buffer(5)]],
+    device int* hist_h [[buffer(6)]],
+    constant MetalSubByteHistParams& sp [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+  const uint act_i = gid.x;
+  const uint leaf_k = gid.y;
+  if (act_i >= sp.num_subbyte_active || leaf_k >= sp.num_leaves) return;
+
+  const uint g = subbyte_active_feats[act_i];
+  const MetalSubByteColMeta cm = col_meta[g - sp.subbyte_gpu_base];
+  const MetalHistLeafDesc ld = leaves[leaf_k];
+  const uint B = max(1u, sp.blocks_per_task);
+  const uint n_raw = (cm.bit_type == 1u) ? 2u : 4u;
+  const ulong out_base = ((ulong)ld.hist_slot * (ulong)sp.hist_stride + (ulong)g) * 256ul;
+  for (uint b = 0u; b < (uint)cm.num_bin; ++b) {
+    hist_g[out_base + b] = 0;
+    hist_h[out_base + b] = 0;
+  }
+  const ulong ptask = ((ulong)leaf_k * (ulong)sp.num_subbyte_active + (ulong)act_i) * (ulong)B * 4ul;
+  for (uint k = 0u; k < n_raw; ++k) {
+    int tot_g = 0;
+    int tot_h = 0;
+    for (uint blk = 0u; blk < B; ++blk) {
+      tot_g += partial_g[ptask + (ulong)blk * 4ul + k];
+      tot_h += partial_h[ptask + (ulong)blk * 4ul + k];
+    }
+    const uint b = (uint)cm.raw_to_bin[k];
+    if (b < (uint)cm.num_bin) {
+      hist_g[out_base + b] += tot_g;
+      hist_h[out_base + b] += tot_h;
+    }
+  }
+}
+
+kernel void hist_subbyte_cols_long(
+    device const MetalSubByteColMeta* col_meta [[buffer(0)]],
+    device const uchar* subbyte_data [[buffer(1)]],
+    device const int* data_indices [[buffer(2)]],
+    device const int2* gh [[buffer(3)]],
+    device const uint* subbyte_active_feats [[buffer(4)]],
+    device const MetalHistLeafDesc* leaves [[buffer(5)]],
+    device long* hist_g [[buffer(6)]],
+    device long* hist_h [[buffer(7)]],
+    constant MetalSubByteHistParams& sp [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+  const uint act_i = tgid.x;
+  const uint leaf_k = tgid.y;
+  if (act_i >= sp.num_subbyte_active || leaf_k >= sp.num_leaves) return;
+
+  const uint g = subbyte_active_feats[act_i];
+  const MetalSubByteColMeta cm = col_meta[g - sp.subbyte_gpu_base];
+  const MetalHistLeafDesc ld = leaves[leaf_k];
+  device const uchar* col_ptr = subbyte_data + cm.byte_offset;
+
+  long g_acc[4] = {0l, 0l, 0l, 0l};
+  long h_acc[4] = {0l, 0l, 0l, 0l};
+
+  if (cm.bit_type == 1u) {
+    for (uint i = tid; i < ld.count; i += 256u) {
+      const uint row = (sp.implicit_iota != 0u && ld.begin == 0u) ? i : (uint)data_indices[ld.begin + i];
+      const int2 v = gh[row];
+      const long gv = (long)v.x;
+      const long hv = (sp.const_hess != 0u) ? 1l : (long)v.y;
+      const uint raw = ((uint)col_ptr[row >> 3] >> (row & 7u)) & 1u;
+      if (raw == 0u) { g_acc[0] += gv; h_acc[0] += hv; }
+      else { g_acc[1] += gv; h_acc[1] += hv; }
+    }
+  } else {
+    for (uint i = tid; i < ld.count; i += 256u) {
+      const uint row = (sp.implicit_iota != 0u && ld.begin == 0u) ? i : (uint)data_indices[ld.begin + i];
+      const int2 v = gh[row];
+      const long gv = (long)v.x;
+      const long hv = (sp.const_hess != 0u) ? 1l : (long)v.y;
+      const uint raw = ((uint)col_ptr[row >> 2] >> ((row & 3u) << 1)) & 3u;
+      g_acc[raw] += gv;
+      h_acc[raw] += hv;
+    }
+  }
+
+  const uint n_raw = (cm.bit_type == 1u) ? 2u : 4u;
+  threadgroup long s_g[256];
+  threadgroup long s_h[256];
+  const ulong out_base = ((ulong)ld.hist_slot * (ulong)sp.hist_stride + (ulong)g) * 256ul;
+  if (tid == 0u) {
+    for (uint b = 0u; b < (uint)cm.num_bin; ++b) {
+      hist_g[out_base + b] = 0l;
+      hist_h[out_base + b] = 0l;
+    }
+  }
+  for (uint k = 0u; k < n_raw; ++k) {
+    s_g[tid] = g_acc[k];
+    s_h[tid] = h_acc[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 128u; off > 0u; off >>= 1) {
+      if (tid < off) {
+        s_g[tid] += s_g[tid + off];
+        s_h[tid] += s_h[tid + off];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+      const uint b = (uint)cm.raw_to_bin[k];
+      if (b < (uint)cm.num_bin) {
+        hist_g[out_base + b] += s_g[0];
+        hist_h[out_base + b] += s_h[0];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 }
 )MSL";
 }

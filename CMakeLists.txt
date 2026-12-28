@@ -1043,6 +1043,7 @@ set(
       src/treelearner/metal/metal_leaf_ops.mm
       src/treelearner/metal/metal_tree_learner.mm
       src/treelearner/metal/metal_vector_tree_learner.mm
+      src/treelearner/metal/metal_wide_tree_learner.mm
       src/treelearner/metal/metal_oblivious_tree.mm
       src/boosting/metal/metal_boosting_ops.mm
       src/boosting/metal/metal_predictor.mm
@@ -1055,6 +1056,7 @@ set(
       src/causal/metal/metal_causal_forest.mm
       src/catset/metal/metal_catset_forest.mm
       src/io/metal/metal_oblique_transform.mm
+      src/io/metal/metal_tomek_links.mm
       src/fit_many/metal/metal_fit_many.mm
       src/many_target/metal/metal_many_target.mm
       src/ranger/metal/metal_ranger_forest.mm

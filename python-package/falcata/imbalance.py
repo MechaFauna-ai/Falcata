@@ -55,6 +55,11 @@ _DEVICE_MAP = {
     "gpu": 2,
 }
 
+_TOMEK_DEVICE_MAP = {
+    **_DEVICE_MAP,
+    "metal": 3,
+}
+
 
 @dataclass(frozen=True)
 class Subsample:
@@ -487,9 +492,9 @@ def find_tomek_links(
         before computing Euclidean distances.
     remove : ``"majority"`` or ``"both"``, optional (default=``"majority"``)
         Whether to mark only the majority-class endpoint or both endpoints for removal.
-    device : ``"auto"``, ``"cpu"``, or ``"cuda"``, optional (default=``"auto"``)
-        Execution backend. ``"auto"`` uses CUDA if compiled with CUDA and a GPU is
-        present, else OpenMP CPU.
+    device : ``"auto"``, ``"cpu"``, ``"cuda"``, or ``"metal"``, optional (default=``"auto"``)
+        Execution backend. ``"auto"`` uses CUDA when available, Apple Silicon Metal for
+        large matrices (``N >= 2,000``) when built with Metal, else OpenMP CPU.
 
     Returns
     -------
@@ -520,9 +525,9 @@ def find_tomek_links(
     else:
         raise ValueError(f"remove must be 'majority' or 'both', got {remove!r}")
     dev_key = str(device).lower()
-    if dev_key not in _DEVICE_MAP:
-        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
-    device_code = _DEVICE_MAP[dev_key]
+    if dev_key not in _TOMEK_DEVICE_MAP:
+        raise ValueError(f"device must be 'auto', 'cpu', 'cuda', or 'metal', got {device!r}")
+    device_code = _TOMEK_DEVICE_MAP[dev_key]
 
     keep_mult = np.ones(n_rows, dtype=np.uint8)
     num_links = ctypes.c_int32(0)
@@ -580,9 +585,9 @@ def find_tomek_links_cv(
     else:
         raise ValueError(f"remove must be 'majority' or 'both', got {remove!r}")
     dev_key = str(device).lower()
-    if dev_key not in _DEVICE_MAP:
-        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
-    device_code = _DEVICE_MAP[dev_key]
+    if dev_key not in _TOMEK_DEVICE_MAP:
+        raise ValueError(f"device must be 'auto', 'cpu', 'cuda', or 'metal', got {device!r}")
+    device_code = _TOMEK_DEVICE_MAP[dev_key]
 
     keep_mult = np.ones(n_rows, dtype=np.uint8)
     exempt_fold = np.full(n_rows, 255, dtype=np.uint8)

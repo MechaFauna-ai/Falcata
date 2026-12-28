@@ -59,11 +59,31 @@ void FindTomekLinksCUDA(const float* X,
                         uint8_t* out_exempt_fold = nullptr);
 #endif  // USE_CUDA
 
+#ifdef USE_METAL
+/*!
+ * \brief Exact 2-pass minority-seeded Tomek Links detector on Apple Metal GPU.
+ *
+ * Same interface and semantics as FindTomekLinksCPU (outputs uint8_t keep_mult: 1=keep, 0=remove).
+ */
+void FindTomekLinksMetal(const float* X,
+                         const float* y,
+                         int32_t num_rows,
+                         int32_t num_features,
+                         int standardize,
+                         int remove_mode,
+                         uint8_t* out_keep_mult,
+                         int32_t* out_num_links,
+                         double* out_elapsed_ms,
+                         const uint8_t* fold_ids = nullptr,
+                         uint8_t* out_exempt_fold = nullptr);
+#endif  // USE_METAL
+
 /*!
  * \brief Dispatch Tomek Links detection to GPU or CPU.
  *
- * \param device_type      0 = auto (CUDA if available and GPU present, else CPU),
- *                         1 = CPU, 2 = CUDA (fatal if built without CUDA).
+ * \param device_type      0 = auto (CUDA or Metal if available, else CPU),
+ *                         1 = CPU, 2 = CUDA (fatal if built without CUDA),
+ *                         3 = Metal (fatal if built without Metal).
  * \param fold_ids         optional uint8_t CV fold assignments; when provided with ``out_exempt_fold``,
  *                         records the partner's fold for cross-fold removed rows (255 = no exemption) so
  *                         CV members do not drop training rows solely due to a held-out fold partner.
