@@ -1005,6 +1005,7 @@ set(
       src/io/cuda/cuda_cat_ctr_transform.cu
       src/io/cuda/cuda_cat_ctr_fit.cu
       src/io/cuda/cuda_feature_pool_transform.cu
+      src/io/cuda/cuda_feature_pool_fit.cu
       src/io/cuda/cuda_neural_tabular.cu
       src/isolation/cuda/cuda_isolation_forest.cu
       src/fit_many/cuda/cuda_fit_many.cu
@@ -1043,12 +1044,14 @@ set(
       src/treelearner/metal/metal_oblivious_tree.mm
       src/boosting/metal/metal_predictor.mm
       src/boosting/metal/metal_vector_predictor.mm
+      src/boosting/metal/metal_ensemble_aggregate.mm
       src/isolation/metal/metal_isolation_forest.mm
       src/ebm/metal/metal_ebm.mm
       src/survival/metal/metal_survival_forest.mm
       src/causal/metal/metal_causal_forest.mm
       src/catset/metal/metal_catset_forest.mm
       src/io/metal/metal_oblique_transform.mm
+      src/fit_many/metal/metal_fit_many.mm
 )
 
 if(USE_METAL)
@@ -1076,7 +1079,7 @@ if(USE_CUDA)
     "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_ensemble_trainer)"
     "|objective/cuda/(cuda_regression_objective|cuda_survival_objective)"
     "|metric/cuda/cuda_survival_metric"
-    "|io/cuda/(cuda_tree|cuda_dense_binner|cuda_cat_ctr_fit)"
+    "|io/cuda/(cuda_tree|cuda_dense_binner|cuda_cat_ctr_fit|cuda_feature_pool_fit)"
     "|cuda/cuda_algorithms)\\.cu"
     "|treelearner/cuda/(cuda_single_gpu_tree_learner|cuda_ensemble_trainer)\\.cpp"
     ")$"
@@ -1610,6 +1613,8 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_catset_forest.cpp
         tests/cpp_tests/test_cuda_era_objectives.cpp
         tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp
+        tests/cpp_tests/test_cuda_monotone_forced_cat.cpp
+        tests/cpp_tests/test_cuda_iforest_catctr_fp.cpp
     )
     set_target_properties(
       testfalcata

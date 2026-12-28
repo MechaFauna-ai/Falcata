@@ -1029,11 +1029,9 @@ union CatReduceScratch {
   float prune[WARPSIZE];
 };
 
-// Exact shared-memory replica of GlobalMemoryPrefixSum<T>(buf, orig_len) restricted to
-// the first `len` elements (0 < len <= blockDim.x <= orig_len). Uses the identical
-// chunk size K = ceil(orig_len / blockDim.x) and ShufflePrefixSumExclusive tree so every
-// element in [0, len) has the exact bit-for-bit FP64 summation order of
-// GlobalMemoryPrefixSum over orig_len elements, with zero global memory traffic.
+// Shared-memory chunked prefix scan restricted to the first `len` elements
+// (0 < len <= blockDim.x <= orig_len). Uses chunk size K = ceil(orig_len / blockDim.x)
+// and ShufflePrefixSumExclusive to eliminate global memory traffic.
 template <typename T>
 __device__ __forceinline__ void SharedChunkedPrefixSumMatchGlobal(
     T* s_array, const int len, const size_t orig_len, T* warp_scratch) {
@@ -1076,6 +1074,22 @@ __device__ __forceinline__ void SharedChunkedPrefixSumMatchGlobal(
   }
 }
 
+__device__ __forceinline__ CUDAAdvancedMonotoneBounds GetMonotoneBoundsForThreshold(
+    const CUDAAdvancedMonotoneBoundsView& adv,
+    const uint32_t task_index,
+    const uint32_t threshold,
+    const double leaf_min,
+    const double leaf_max) {
+  if (adv.task_const_bounds == nullptr) {
+    return CUDAAdvancedMonotoneBounds{leaf_min, leaf_max, leaf_min, leaf_max};
+  }
+  const int off = adv.task_bin_offset[task_index];
+  if (off >= 0) {
+    return adv.bin_bounds[static_cast<size_t>(off) + static_cast<size_t>(threshold)];
+  }
+  return adv.task_const_bounds[task_index];
+}
+
 template <bool USE_SPECIAL, bool REVERSE, typename GAIN_T, bool USE_MC>
 __device__ void FindBestSplitsForLeafKernelInner(
   // input feature information
@@ -1103,7 +1117,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
   const double leaf_constraint_min,
   const double leaf_constraint_max,
   // output parameters
-  CUDASplitInfo* cuda_best_split_info) {
+  CUDASplitInfo* cuda_best_split_info,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{},
+  const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   // leaf-level inputs stay double; GAIN_T = float (FALCATA_FP32_GAIN) converts
   // them ONCE per task here, so all per-bin arithmetic below runs in fp32
@@ -1388,16 +1404,21 @@ __device__ void FindBestSplitsForLeafKernelInner(
         }
       }
       if (candidate) {
-        const GAIN_T current_gain = USE_MC ?
-          static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+        GAIN_T current_gain;
+        if constexpr (USE_MC) {
+          const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+              adv_bounds, task_index, candidate_threshold, leaf_constraint_min, leaf_constraint_max);
+          current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
             cand_sum_left_gradient, cand_sum_left_hessian, cand_sum_right_gradient,
             cand_sum_right_hessian, lambda_l1_acc,
             lambda_l2_acc, path_smooth_acc, static_cast<double>(max_delta_step), cand_left_count, cand_right_count, parent_output_acc,
-            leaf_constraint_min, leaf_constraint_max, monotone_constraint)) :
-          CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
+            b.left_min, b.left_max, b.right_min, b.right_max, monotone_constraint));
+        } else {
+          current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
             cand_sum_left_gradient, cand_sum_left_hessian, cand_sum_right_gradient,
             cand_sum_right_hessian, lambda_l1_acc,
             lambda_l2_acc, path_smooth_acc, static_cast<GAIN_T>(max_delta_step), cand_left_count, cand_right_count, parent_output_acc);
+        }
         if (current_gain > min_gain_shift) {
           const GAIN_T cand_gain = current_gain - min_gain_shift;
           if (!threshold_found || OtherIsBetterWithTieBreak(cand_gain, local_gain, pos, winner_key)) {
@@ -1596,16 +1617,21 @@ __device__ void FindBestSplitsForLeafKernelInner(
     }
   }
   if (candidate) {
-    GAIN_T current_gain = USE_MC ?
-      static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+    GAIN_T current_gain;
+    if constexpr (USE_MC) {
+      const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+          adv_bounds, task_index, candidate_threshold, leaf_constraint_min, leaf_constraint_max);
+      current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
         cand_sum_left_gradient, cand_sum_left_hessian, cand_sum_right_gradient,
         cand_sum_right_hessian, lambda_l1_acc,
         lambda_l2_acc, path_smooth_acc, static_cast<double>(max_delta_step), cand_left_count, cand_right_count, parent_output_acc,
-        leaf_constraint_min, leaf_constraint_max, monotone_constraint)) :
-      CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
+        b.left_min, b.left_max, b.right_min, b.right_max, monotone_constraint));
+    } else {
+      current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
         cand_sum_left_gradient, cand_sum_left_hessian, cand_sum_right_gradient,
         cand_sum_right_hessian, lambda_l1_acc,
         lambda_l2_acc, path_smooth_acc, static_cast<GAIN_T>(max_delta_step), cand_left_count, cand_right_count, parent_output_acc);
+    }
     // gain with split is worse than without split
     if (current_gain > min_gain_shift) {
       local_gain = current_gain - min_gain_shift;
@@ -1656,13 +1682,16 @@ __device__ void FindBestSplitsForLeafKernelInner(
       const double right_output_unconstrained =
         CUDALeafSplits::CalculateSplittedLeafOutputReg<USE_SPECIAL>(sum_right_gradient,
           sum_right_hessian, lambda_l1, lambda_l2, path_smooth, max_delta_step, right_count, parent_output);
+      const CUDAAdvancedMonotoneBounds out_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, threshold_value, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
       const double left_output = USE_MC ?
-        (left_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (left_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : left_output_unconstrained)) :
+        (left_output_unconstrained < out_b.left_min ? out_b.left_min :
+          (left_output_unconstrained > out_b.left_max ? out_b.left_max : left_output_unconstrained)) :
         left_output_unconstrained;
       const double right_output = USE_MC ?
-        (right_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (right_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : right_output_unconstrained)) :
+        (right_output_unconstrained < out_b.right_min ? out_b.right_min :
+          (right_output_unconstrained > out_b.right_max ? out_b.right_max : right_output_unconstrained)) :
         right_output_unconstrained;
       cuda_best_split_info->left_sum_gradients = sum_left_gradient;
       cuda_best_split_info->left_sum_hessians = sum_left_hessian - kEpsilon;
@@ -1702,13 +1731,16 @@ __device__ void FindBestSplitsForLeafKernelInner(
       const double right_output_unconstrained =
         CUDALeafSplits::CalculateSplittedLeafOutputReg<USE_SPECIAL>(sum_right_gradient,
           sum_right_hessian, lambda_l1, lambda_l2, path_smooth, max_delta_step, right_count, parent_output);
+      const CUDAAdvancedMonotoneBounds out_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, threshold_value, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
       const double left_output = USE_MC ?
-        (left_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (left_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : left_output_unconstrained)) :
+        (left_output_unconstrained < out_b.left_min ? out_b.left_min :
+          (left_output_unconstrained > out_b.left_max ? out_b.left_max : left_output_unconstrained)) :
         left_output_unconstrained;
       const double right_output = USE_MC ?
-        (right_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (right_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : right_output_unconstrained)) :
+        (right_output_unconstrained < out_b.right_min ? out_b.right_min :
+          (right_output_unconstrained > out_b.right_max ? out_b.right_max : right_output_unconstrained)) :
         right_output_unconstrained;
       cuda_best_split_info->left_sum_gradients = sum_left_gradient;
       cuda_best_split_info->left_sum_hessians = sum_left_hessian - kEpsilon;
@@ -1767,7 +1799,9 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   CUDASplitInfo* cuda_best_split_info,
   // monotone constraint bounds
   const double leaf_constraint_min = -DBL_MAX,
-  const double leaf_constraint_max = DBL_MAX) {
+  const double leaf_constraint_max = DBL_MAX,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{},
+  const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const double sum_hessians = static_cast<double>(sum_gradients_hessians & 0x00000000ffffffff) * hess_scale;
   // leaf-level inputs converted once per task; per-bin math below runs in
@@ -1924,11 +1958,13 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
               (!use_rand || static_cast<int>(cand_thr) == rand_threshold)) {
             GAIN_T current_gain;
             if constexpr (USE_MC) {
-              current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+              const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+                  adv_bounds, task_index, cand_thr, leaf_constraint_min, leaf_constraint_max);
+              current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
                 static_cast<double>(c_sl_g), static_cast<double>(c_sl_h) + kEpsilon,
                 static_cast<double>(c_sr_g), static_cast<double>(c_sr_h) + kEpsilon,
                 lambda_l1, lambda_l2, path_smooth, max_delta_step, c_lc, c_rc, parent_output,
-                leaf_constraint_min, leaf_constraint_max, task->monotone_type));
+                b.left_min, b.left_max, b.right_min, b.right_max, task->monotone_type));
             } else {
               current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
                 c_sl_g, c_sl_h + kEpsilon, c_sr_g,
@@ -1973,11 +2009,13 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
               (!use_rand || static_cast<int>(cand_thr) == rand_threshold)) {
             GAIN_T current_gain;
             if constexpr (USE_MC) {
-              current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+              const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+                  adv_bounds, task_index, cand_thr, leaf_constraint_min, leaf_constraint_max);
+              current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
                 static_cast<double>(c_sl_g), static_cast<double>(c_sl_h) + kEpsilon,
                 static_cast<double>(c_sr_g), static_cast<double>(c_sr_h) + kEpsilon,
                 lambda_l1, lambda_l2, path_smooth, max_delta_step, c_lc, c_rc, parent_output,
-                leaf_constraint_min, leaf_constraint_max, task->monotone_type));
+                b.left_min, b.left_max, b.right_min, b.right_max, task->monotone_type));
             } else {
               current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
                 c_sl_g, c_sl_h + kEpsilon, c_sr_g,
@@ -2088,11 +2126,14 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
         (!use_rand || static_cast<int>(task->num_bin - 2 - threadIdx_x) == rand_threshold)) {
         GAIN_T current_gain;
         if constexpr (USE_MC) {
-          current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+          const uint32_t cand_thr = static_cast<uint32_t>(task->num_bin - 2 - threadIdx_x);
+          const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+              adv_bounds, task_index, cand_thr, leaf_constraint_min, leaf_constraint_max);
+          current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
             static_cast<double>(sum_left_gradient), static_cast<double>(sum_left_hessian) + kEpsilon,
             static_cast<double>(sum_right_gradient), static_cast<double>(sum_right_hessian) + kEpsilon,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, left_count, right_count, parent_output,
-            leaf_constraint_min, leaf_constraint_max, task->monotone_type));
+            b.left_min, b.left_max, b.right_min, b.right_max, task->monotone_type));
         } else {
           current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
             sum_left_gradient, sum_left_hessian + kEpsilon, sum_right_gradient,
@@ -2129,11 +2170,13 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
         (!use_rand || static_cast<int>(candidate_threshold) == rand_threshold)) {
         GAIN_T current_gain;
         if constexpr (USE_MC) {
-          current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+          const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+              adv_bounds, task_index, candidate_threshold, leaf_constraint_min, leaf_constraint_max);
+          current_gain = static_cast<GAIN_T>(CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
             static_cast<double>(sum_left_gradient), static_cast<double>(sum_left_hessian) + kEpsilon,
             static_cast<double>(sum_right_gradient), static_cast<double>(sum_right_hessian) + kEpsilon,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, left_count, right_count, parent_output,
-            leaf_constraint_min, leaf_constraint_max, task->monotone_type));
+            b.left_min, b.left_max, b.right_min, b.right_max, task->monotone_type));
         } else {
           current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL, GAIN_T>(
             sum_left_gradient, sum_left_hessian + kEpsilon, sum_right_gradient,
@@ -2166,18 +2209,23 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
     const double sum_left_hessian_dbl = static_cast<double>(sum_left_hessian);
     const double sum_right_gradient_dbl = static_cast<double>(sum_right_gradient);
     const double sum_right_hessian_dbl = static_cast<double>(sum_right_hessian);
-    const double left_output = USE_MC ?
-      CUDALeafSplits::CalculateSplittedLeafOutputMCReg<USE_SPECIAL>(sum_left_gradient_dbl,
-        sum_left_hessian_dbl, lambda_l1, lambda_l2, path_smooth, max_delta_step, left_count, parent_output,
-        leaf_constraint_min, leaf_constraint_max) :
+    const double left_output_unconstrained =
       CUDALeafSplits::CalculateSplittedLeafOutputReg<USE_SPECIAL>(sum_left_gradient_dbl,
         sum_left_hessian_dbl, lambda_l1, lambda_l2, path_smooth, max_delta_step, left_count, parent_output);
-    const double right_output = USE_MC ?
-      CUDALeafSplits::CalculateSplittedLeafOutputMCReg<USE_SPECIAL>(sum_right_gradient_dbl,
-        sum_right_hessian_dbl, lambda_l1, lambda_l2, path_smooth, max_delta_step, right_count, parent_output,
-        leaf_constraint_min, leaf_constraint_max) :
+    const double right_output_unconstrained =
       CUDALeafSplits::CalculateSplittedLeafOutputReg<USE_SPECIAL>(sum_right_gradient_dbl,
         sum_right_hessian_dbl, lambda_l1, lambda_l2, path_smooth, max_delta_step, right_count, parent_output);
+    const CUDAAdvancedMonotoneBounds out_b = USE_MC ?
+      GetMonotoneBoundsForThreshold(adv_bounds, task_index, threshold_value, leaf_constraint_min, leaf_constraint_max) :
+      CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
+    const double left_output = USE_MC ?
+      (left_output_unconstrained < out_b.left_min ? out_b.left_min :
+        (left_output_unconstrained > out_b.left_max ? out_b.left_max : left_output_unconstrained)) :
+      left_output_unconstrained;
+    const double right_output = USE_MC ?
+      (right_output_unconstrained < out_b.right_min ? out_b.right_min :
+        (right_output_unconstrained > out_b.right_max ? out_b.right_max : right_output_unconstrained)) :
+      right_output_unconstrained;
     cuda_best_split_info->left_sum_gradients = sum_left_gradient_dbl;
     cuda_best_split_info->left_sum_hessians = sum_left_hessian_dbl;
     cuda_best_split_info->left_sum_of_gradients_hessians = sum_left_gradient_hessian;
@@ -2188,10 +2236,10 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
     cuda_best_split_info->right_count = right_count;
     cuda_best_split_info->left_value = left_output;
     cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_left_gradient_dbl,
-      sum_left_hessian_dbl, lambda_l1, lambda_l2, left_output);
+      sum_left_hessian_dbl, lambda_l1, lambda_l2, left_output_unconstrained);
     cuda_best_split_info->right_value = right_output;
     cuda_best_split_info->right_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_right_gradient_dbl,
-      sum_right_hessian_dbl, lambda_l1, lambda_l2, right_output);
+      sum_right_hessian_dbl, lambda_l1, lambda_l2, right_output_unconstrained);
   }
 }
 
@@ -2280,7 +2328,9 @@ __device__ void FindBestSplitsNumericalLocalImputation(
     const int64_t sum_gradients_hessians_total,
     const double leaf_constraint_min,
     const double leaf_constraint_max,
-    CUDASplitInfo* out) {
+    CUDASplitInfo* out,
+    const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{},
+    const uint32_t task_index = 0) {
   if (threadIdx.x != 0) {
     return;
   }
@@ -2426,15 +2476,17 @@ __device__ void FindBestSplitsNumericalLocalImputation(
     double lout = 0.0;
     double rout = 0.0;
     if constexpr (USE_MC) {
-      gain = CUDALeafSplits::GetSplitGainsMCReg<USE_REG>(
+      const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+          adv_bounds, task_index, static_cast<uint32_t>(t), leaf_constraint_min, leaf_constraint_max);
+      gain = CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_REG>(
           lg, lh, rg, rh, lambda_l1, lambda_l2, path_smooth, max_delta_step,
-          lc, rc, parent_output, leaf_constraint_min, leaf_constraint_max, task->monotone_type);
+          lc, rc, parent_output, b.left_min, b.left_max, b.right_min, b.right_max, task->monotone_type);
       lout = CUDALeafSplits::CalculateSplittedLeafOutputMCReg<USE_REG>(
           lg, lh, lambda_l1, lambda_l2, path_smooth, max_delta_step, lc, parent_output,
-          leaf_constraint_min, leaf_constraint_max);
+          b.left_min, b.left_max);
       rout = CUDALeafSplits::CalculateSplittedLeafOutputMCReg<USE_REG>(
           rg, rh, lambda_l1, lambda_l2, path_smooth, max_delta_step, rc, parent_output,
-          leaf_constraint_min, leaf_constraint_max);
+          b.right_min, b.right_max);
     } else {
       gain = CUDALeafSplits::GetSplitGainsReg<USE_REG>(
           lg, lh, rg, rh, lambda_l1, lambda_l2, path_smooth, max_delta_step, lc, rc, parent_output);
@@ -2949,15 +3001,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
     if (used_bin == 0) {
       return;
     }
-    // The shared sort buffers hold one slot per thread; a categorical feature
-    // with more bins than the block has threads (cardinality > 256 -- bin
-    // counts for categoricals are NOT capped by max_bin) previously made this
-    // sort index past the buffers, corrupting adjacent shared state and
-    // exploding training. Bins beyond the block are excluded from the
-    // many-vs-many candidate set instead (categorical bins are ordered by
-    // descending category frequency, so these are the rarest categories;
-    // their mass routes to the right child). Exact full-cardinality support
-    // is a tracked follow-up; the Init-time warning names affected features.
+    // Precondition: !use_global_memory_ guarantees every categorical feature has
+    // bin_end <= blockDim.x (features with >256 stored categorical bins route to
+    // FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory).
     const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
     // Order-preserving uint64_t bit-key sort in warp-shuffle + coalesced SMEM:
     // strict total order across all IEEE-754 doubles (including +-0.0, +-inf, NaN)
@@ -3419,7 +3465,8 @@ __global__ void FindBestSplitsForLeafKernel(
   const int node_leaf = 0,
   const int pair_split_id = 0,
   const int missing_value_policy = 0,
-  const uint32_t missing_imputation_seed = 29) {
+  const uint32_t missing_imputation_seed = 29,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{}) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const unsigned int task_index = task_indices == nullptr ?
     blockIdx.x : static_cast<unsigned int>(task_indices[blockIdx.x]);
@@ -3465,6 +3512,9 @@ __global__ void FindBestSplitsForLeafKernel(
     if (task->is_categorical) {
       // fp32_hist is globally disabled for datasets with categorical features
       const CatHistReaderF64 hist_reader{hist_ptr};
+      const CUDAAdvancedMonotoneBounds cat_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, 0u, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
       FindBestSplitsForLeafKernelCategoricalInner<USE_SPECIAL, CatHistReaderF64, USE_MC>(
         // input feature information
         hist_reader,
@@ -3494,7 +3544,7 @@ __global__ void FindBestSplitsForLeafKernel(
         /*sum_gradients_hessians_total=*/0,
         // output parameters
         out,
-        CatMonotoneBounds{leaf_constraint_min, leaf_constraint_max},
+        CatMonotoneBounds{cat_b.left_min, cat_b.left_max},
         cat_prefix_fast);
     } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
       if (task->reverse) {
@@ -3506,7 +3556,8 @@ __global__ void FindBestSplitsForLeafKernel(
             use_rand, cuda_random,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
             min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
-            /*sum_gradients_hessians_total=*/0, leaf_constraint_min, leaf_constraint_max, out);
+            /*sum_gradients_hessians_total=*/0, leaf_constraint_min, leaf_constraint_max, out,
+            adv_bounds, task_index);
       }
     } else {
       if (!task->reverse) {
@@ -3536,7 +3587,9 @@ __global__ void FindBestSplitsForLeafKernel(
           leaf_constraint_min,
           leaf_constraint_max,
           // output parameters
-          out);
+          out,
+          adv_bounds,
+          task_index);
       } else {
         FindBestSplitsForLeafKernelInner<USE_SPECIAL, true, GAIN_T, USE_MC>(
           // input feature information
@@ -3564,7 +3617,9 @@ __global__ void FindBestSplitsForLeafKernel(
           leaf_constraint_min,
           leaf_constraint_max,
           // output parameters
-          out);
+          out,
+          adv_bounds,
+          task_index);
       }
     }
     // CEGB: subtract the cost penalty from this task's gain (block-leader only).
@@ -3718,7 +3773,8 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
   const int node_leaf = 0,
   const int pair_split_id = 0,
   const int missing_value_policy = 0,
-  const uint32_t missing_imputation_seed = 29) {
+  const uint32_t missing_imputation_seed = 29,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{}) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   // Hessian-quantum ridge. A child's integer hessian sum is known only to O(1)
   // quanta: a row whose hessian is a fraction of one quantum contributes it as
@@ -3774,6 +3830,9 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
       const double sum_hessians = static_cast<double>(
         static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
       const int8_t* hist_base = reinterpret_cast<const int8_t*>(leaf_splits->hist_in_leaf);
+      const CUDAAdvancedMonotoneBounds cat_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, 0u, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
       if (use_16bit_bin) {
         const CatHistReaderQuant16 hist_reader{
           reinterpret_cast<const int32_t*>(hist_base) + task->hist_offset,
@@ -3785,7 +3844,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
           cat_smooth, cat_l2, max_cat_threshold, min_data_per_group, cat_random_search,
           parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
           sum_gradients_hessians, out,
-          CatMonotoneBounds{USE_MC ? leaf_constraint_min : -DBL_MAX, USE_MC ? leaf_constraint_max : DBL_MAX},
+          CatMonotoneBounds{cat_b.left_min, cat_b.left_max},
           cat_prefix_fast);
       } else {
         const CatHistReaderQuant32 hist_reader{
@@ -3798,7 +3857,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
           cat_smooth, cat_l2, max_cat_threshold, min_data_per_group, cat_random_search,
           parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
           sum_gradients_hessians, out,
-          CatMonotoneBounds{USE_MC ? leaf_constraint_min : -DBL_MAX, USE_MC ? leaf_constraint_max : DBL_MAX},
+          CatMonotoneBounds{cat_b.left_min, cat_b.left_max},
           cat_prefix_fast);
       }
     } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
@@ -3819,7 +3878,8 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
               use_rand, cuda_random,
               lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
               min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
-              sum_gradients_hessians, leaf_constraint_min, leaf_constraint_max, out);
+              sum_gradients_hessians, leaf_constraint_min, leaf_constraint_max, out,
+              adv_bounds, task_index);
         } else {
           const CatHistReaderQuant32 hist_reader{
               reinterpret_cast<const int64_t*>(hist_base) + task->hist_offset,
@@ -3829,7 +3889,8 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
               use_rand, cuda_random,
               lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
               min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
-              sum_gradients_hessians, leaf_constraint_min, leaf_constraint_max, out);
+              sum_gradients_hessians, leaf_constraint_min, leaf_constraint_max, out,
+              adv_bounds, task_index);
         }
       }
     } else {
@@ -3864,7 +3925,9 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
             out,
             // monotone constraint bounds
             leaf_constraint_min,
-            leaf_constraint_max);
+            leaf_constraint_max,
+            adv_bounds,
+            task_index);
         } else {
           // 32-bit histogram: each bin is an int64 (grad32 << 32 | hess32), written by
           // the construct kernel via int64 atomics. It must be read as int64 (offset in
@@ -3899,7 +3962,9 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
             out,
             // monotone constraint bounds
             leaf_constraint_min,
-            leaf_constraint_max);
+            leaf_constraint_max,
+            adv_bounds,
+            task_index);
         }
       } else {
         if (use_16bit_bin) {
@@ -3932,7 +3997,9 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
             out,
             // monotone constraint bounds
             leaf_constraint_min,
-            leaf_constraint_max);
+            leaf_constraint_max,
+            adv_bounds,
+            task_index);
         } else {
           // 32-bit histogram is int64-per-bin; read as int64 (see forward branch above).
           const int64_t* hist_ptr =
@@ -3964,7 +4031,9 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
             out,
             // monotone constraint bounds
             leaf_constraint_min,
-            leaf_constraint_max);
+            leaf_constraint_max,
+            adv_bounds,
+            task_index);
         }
       }
     }
@@ -4020,7 +4089,9 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
   // buffer
   hist_t* hist_grad_buffer_ptr,
   hist_t* hist_hess_buffer_ptr,
-  data_size_t* hist_cnt_buffer_ptr) {
+  data_size_t* hist_cnt_buffer_ptr,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{},
+  const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const int8_t monotone_constraint = task->monotone_type;
   const double cnt_factor = num_data / sum_hessians;
@@ -4180,16 +4251,22 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
         if (sum_left_hessian >= min_sum_hessian_in_leaf && left_count >= min_data_in_leaf &&
           sum_right_hessian >= min_sum_hessian_in_leaf && right_count >= min_data_in_leaf &&
           (!use_rand || static_cast<int>(task->num_bin - 2 - bin) == rand_threshold)) {
-          double current_gain = USE_MC ?
-            CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+          const uint32_t candidate_threshold = static_cast<uint32_t>(task->num_bin - 2 - bin);
+          double current_gain;
+          if constexpr (USE_MC) {
+            const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+                adv_bounds, task_index, candidate_threshold, leaf_constraint_min, leaf_constraint_max);
+            current_gain = CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
               sum_left_gradient, sum_left_hessian, sum_right_gradient,
               sum_right_hessian, lambda_l1,
               lambda_l2, path_smooth, max_delta_step, left_count, right_count, parent_output,
-              leaf_constraint_min, leaf_constraint_max, monotone_constraint) :
-            CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL>(
+              b.left_min, b.left_max, b.right_min, b.right_max, monotone_constraint);
+          } else {
+            current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL>(
               sum_left_gradient, sum_left_hessian, sum_right_gradient,
               sum_right_hessian, lambda_l1,
               lambda_l2, path_smooth, max_delta_step, left_count, right_count, parent_output);
+          }
           // gain with split is worse than without split. Running MAXIMUM over
           // the grid-stride bins this thread owns (strict '>' keeps the
           // earliest scan position on an exact tie, like CPU's sequential
@@ -4223,16 +4300,21 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
         if (sum_left_hessian >= min_sum_hessian_in_leaf && left_count >= min_data_in_leaf &&
           sum_right_hessian >= min_sum_hessian_in_leaf && right_count >= min_data_in_leaf &&
           (!use_rand || static_cast<int>(candidate_threshold) == rand_threshold)) {
-          double current_gain = USE_MC ?
-            CUDALeafSplits::GetSplitGainsMCReg<USE_SPECIAL>(
+          double current_gain;
+          if constexpr (USE_MC) {
+            const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
+                adv_bounds, task_index, candidate_threshold, leaf_constraint_min, leaf_constraint_max);
+            current_gain = CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_SPECIAL>(
               sum_left_gradient, sum_left_hessian, sum_right_gradient,
               sum_right_hessian, lambda_l1,
               lambda_l2, path_smooth, max_delta_step, left_count, right_count, parent_output,
-              leaf_constraint_min, leaf_constraint_max, monotone_constraint) :
-            CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL>(
+              b.left_min, b.left_max, b.right_min, b.right_max, monotone_constraint);
+          } else {
+            current_gain = CUDALeafSplits::GetSplitGainsReg<USE_SPECIAL>(
               sum_left_gradient, sum_left_hessian, sum_right_gradient,
               sum_right_hessian, lambda_l1,
               lambda_l2, path_smooth, max_delta_step, left_count, right_count, parent_output);
+          }
           // gain with split is worse than without split. Running MAXIMUM over
           // the thread's grid-stride bins; see the REVERSE branch.
           if (current_gain > min_gain_shift &&
@@ -4288,13 +4370,16 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
       const double right_output_unconstrained =
         CUDALeafSplits::CalculateSplittedLeafOutputReg<USE_SPECIAL>(sum_right_gradient,
           sum_right_hessian, lambda_l1, lambda_l2, path_smooth, max_delta_step, right_count, parent_output);
+      const CUDAAdvancedMonotoneBounds out_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, threshold_value, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
       const double left_output = USE_MC ?
-        (left_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (left_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : left_output_unconstrained)) :
+        (left_output_unconstrained < out_b.left_min ? out_b.left_min :
+          (left_output_unconstrained > out_b.left_max ? out_b.left_max : left_output_unconstrained)) :
         left_output_unconstrained;
       const double right_output = USE_MC ?
-        (right_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (right_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : right_output_unconstrained)) :
+        (right_output_unconstrained < out_b.right_min ? out_b.right_min :
+          (right_output_unconstrained > out_b.right_max ? out_b.right_max : right_output_unconstrained)) :
         right_output_unconstrained;
       cuda_best_split_info->left_sum_gradients = sum_left_gradient;
       cuda_best_split_info->left_sum_hessians = sum_left_hessian - kEpsilon;
@@ -4331,13 +4416,16 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
       const double right_output_unconstrained =
         CUDALeafSplits::CalculateSplittedLeafOutputReg<USE_SPECIAL>(sum_right_gradient,
           sum_right_hessian, lambda_l1, lambda_l2, path_smooth, max_delta_step, right_count, parent_output);
+      const CUDAAdvancedMonotoneBounds out_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, threshold_value, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
       const double left_output = USE_MC ?
-        (left_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (left_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : left_output_unconstrained)) :
+        (left_output_unconstrained < out_b.left_min ? out_b.left_min :
+          (left_output_unconstrained > out_b.left_max ? out_b.left_max : left_output_unconstrained)) :
         left_output_unconstrained;
       const double right_output = USE_MC ?
-        (right_output_unconstrained < leaf_constraint_min ? leaf_constraint_min :
-          (right_output_unconstrained > leaf_constraint_max ? leaf_constraint_max : right_output_unconstrained)) :
+        (right_output_unconstrained < out_b.right_min ? out_b.right_min :
+          (right_output_unconstrained > out_b.right_max ? out_b.right_max : right_output_unconstrained)) :
         right_output_unconstrained;
       cuda_best_split_info->left_sum_gradients = sum_left_gradient;
       cuda_best_split_info->left_sum_hessians = sum_left_hessian;
@@ -4355,10 +4443,10 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
   }
 }
 
-template <bool USE_SPECIAL, bool USE_MC = false>
+template <bool USE_SPECIAL, typename HIST_READER, bool USE_MC = false>
 __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
   // input feature information
-  const hist_t* feature_hist_ptr,
+  const HIST_READER hist_reader,
   // input task information
   const SplitFindTask* task,
   CUDARandom* cuda_random,
@@ -4382,6 +4470,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
   const double sum_hessians,
   const data_size_t num_data,
   const double parent_output,
+  const int64_t sum_gradients_hessians_total,
   // buffer
   hist_t* hist_grad_buffer_ptr,
   hist_t* hist_hess_buffer_ptr,
@@ -4429,9 +4518,8 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     __syncthreads();
     float thread_best_lo = -INFINITY;
     for (int bin = bin_start + threadIdx_x; bin < bin_end; bin += static_cast<int>(blockDim.x)) {
-      const int bin_offset = (bin << 1);
-      const hist_t grad = feature_hist_ptr[bin_offset];
-      const hist_t hess = feature_hist_ptr[bin_offset + 1];
+      const double grad = hist_reader.Grad(bin);
+      const double hess = hist_reader.Hess(bin);
       data_size_t cnt =
             static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
       if (cnt >= min_data_in_leaf && hess >= min_sum_hessian_in_leaf) {
@@ -4481,9 +4569,14 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       // lifetime the host controls)
       *(cuda_best_split_info->cat_threshold) = static_cast<uint32_t>(best_threshold + task->mfb_offset);
       cuda_best_split_info->default_left = false;
-      const int bin_offset = (best_threshold << 1);
-      const hist_t sum_left_gradient = feature_hist_ptr[bin_offset];
-      const hist_t sum_left_hessian = feature_hist_ptr[bin_offset + 1];
+      if (HIST_READER::kQuant) {
+        const int64_t left_packed = hist_reader.Packed(best_threshold);
+        cuda_best_split_info->left_sum_of_gradients_hessians = left_packed;
+        cuda_best_split_info->right_sum_of_gradients_hessians =
+          sum_gradients_hessians_total - left_packed;
+      }
+      const double sum_left_gradient = hist_reader.Grad(best_threshold);
+      const double sum_left_hessian = hist_reader.Hess(best_threshold);
       const data_size_t left_count = static_cast<data_size_t>(CUDARoundInt(sum_left_hessian * cnt_factor));
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
@@ -4537,7 +4630,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       for (int bin = threadIdx_x; bin < bin_end; bin += static_cast<int>(blockDim.x)) {
         data_size_t is_candidate = 0;
         if (bin >= bin_start &&
-            CUDARoundInt(feature_hist_ptr[(bin << 1) + 1] * cnt_factor) >= cat_smooth) {
+            CUDARoundInt(hist_reader.Hess(bin) * cnt_factor) >= cat_smooth) {
           is_candidate = 1;
         }
         hist_cnt_buffer_ptr[bin] = is_candidate;
@@ -4553,13 +4646,12 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         }
       }
       __syncthreads();
-      const CatHistReaderF64 hist_reader{feature_hist_ptr};
-      FindBestSplitsForLeafKernelCategoricalRandom<USE_SPECIAL, CatHistReaderF64, data_size_t, USE_MC>(
+      FindBestSplitsForLeafKernelCategoricalRandom<USE_SPECIAL, HIST_READER, data_size_t, USE_MC>(
         hist_reader, task, cuda_random, hist_index_buffer_ptr, num_cand,
         cat_random_search, lambda_l1, l2, path_smooth, max_delta_step,
         min_data_in_leaf, min_sum_hessian_in_leaf, max_cat_threshold, min_data_per_group,
         min_gain_shift, cnt_factor, sum_gradients, sum_hessians, num_data, parent_output,
-        /*sum_gradients_hessians_total=*/0, cuda_best_split_info, bounds);
+        sum_gradients_hessians_total, cuda_best_split_info, bounds);
       return;
     }
     // Single-pass chunked scan over all bins: writes uint64_t order-preserving keys
@@ -4579,10 +4671,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       uint64_t key = kOrderedUint64Invalid;
       if (bin < bin_end) {
         if (bin >= bin_start) {
-          const int bin_offset = (bin << 1);
-          const double hess = feature_hist_ptr[bin_offset + 1];
+          const double hess = hist_reader.Hess(bin);
           if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
-            const double grad = feature_hist_ptr[bin_offset];
+            const double grad = hist_reader.Grad(bin);
             const double sort_val = grad / (hess + cat_smooth);
             const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
             key = DoubleBitsToOrderedUint64WithNaN(raw_bits);
@@ -4656,8 +4747,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       if (num_cat_thresholds > 0) {
         // Fast shared-memory prefix scan for num_cat_thresholds <= 256 (default
         // max_cat_threshold = 32): eliminates 6 GlobalMemoryPrefixSum passes over
-        // thousands of global bins while matching GlobalMemoryPrefixSum's exact
-        // FP64 chunking/tree summation order bit-for-bit.
+        // global memory while keeping deterministic chunked FP64 reduction order.
         double* s_grad = gcat_shared.scan.grad;
         double* s_hess = gcat_shared.scan.hess;
         data_size_t* s_cnt = gcat_shared.scan.cnt;
@@ -4669,9 +4759,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
 
         // left to right
         if (threadIdx_x < num_cat_thresholds) {
-          const int bin_offset = (hist_index_buffer_ptr[threadIdx_x] << 1);
-          const double g = feature_hist_ptr[bin_offset];
-          const double h = feature_hist_ptr[bin_offset + 1];
+          const int sorted_bin = hist_index_buffer_ptr[threadIdx_x];
+          const double g = hist_reader.Grad(sorted_bin);
+          const double h = hist_reader.Hess(sorted_bin);
           s_grad[threadIdx_x] = g;
           s_hess[threadIdx_x] = threadIdx_x == 0 ? (h + kEpsilon) : h;
           s_cnt[threadIdx_x] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
@@ -4741,9 +4831,9 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
 
         // right to left
         if (threadIdx_x < num_cat_thresholds) {
-          const int bin_offset = (hist_index_buffer_ptr[used_bin - 1 - threadIdx_x] << 1);
-          const double g = feature_hist_ptr[bin_offset];
-          const double h = feature_hist_ptr[bin_offset + 1];
+          const int sorted_bin = hist_index_buffer_ptr[used_bin - 1 - threadIdx_x];
+          const double g = hist_reader.Grad(sorted_bin);
+          const double h = hist_reader.Hess(sorted_bin);
           s_grad[threadIdx_x] = g;
           s_hess[threadIdx_x] = threadIdx_x == 0 ? (h + kEpsilon) : h;
           s_cnt[threadIdx_x] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
@@ -4815,23 +4905,24 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
     } else {
       float thread_best_lo = -INFINITY;
       // left to right
-      for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
-        const int bin_offset = (hist_index_buffer_ptr[bin] << 1);
-        hist_grad_buffer_ptr[bin] = feature_hist_ptr[bin_offset];
-        hist_hess_buffer_ptr[bin] = feature_hist_ptr[bin_offset + 1];
+      for (int bin = static_cast<int>(threadIdx_x); bin < num_cat_thresholds; bin += static_cast<int>(blockDim.x)) {
+        const int sorted_bin = hist_index_buffer_ptr[bin];
+        const double g = hist_reader.Grad(sorted_bin);
+        const double h = hist_reader.Hess(sorted_bin);
+        hist_grad_buffer_ptr[bin] = g;
+        hist_hess_buffer_ptr[bin] = h;
         // CPU rounds each category's count separately and sums the roundings.
-        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
-          CUDARoundInt(feature_hist_ptr[bin_offset + 1] * cnt_factor));
+        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
       }
       if (threadIdx_x == 0) {
         hist_hess_buffer_ptr[0] += kEpsilon;
       }
       __syncthreads();
-      GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(bin_end));
+      GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
-      GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(bin_end));
+      GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
-      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(bin_end));
+      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
         const double sum_left_gradient = hist_grad_buffer_ptr[bin];
         const double sum_left_hessian = hist_hess_buffer_ptr[bin];
@@ -4880,22 +4971,23 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       __syncthreads();
 
       // right to left
-      for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
-        const int bin_offset = (hist_index_buffer_ptr[used_bin - 1 - bin] << 1);
-        hist_grad_buffer_ptr[bin] = feature_hist_ptr[bin_offset];
-        hist_hess_buffer_ptr[bin] = feature_hist_ptr[bin_offset + 1];
-        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
-          CUDARoundInt(feature_hist_ptr[bin_offset + 1] * cnt_factor));
+      for (int bin = static_cast<int>(threadIdx_x); bin < num_cat_thresholds; bin += static_cast<int>(blockDim.x)) {
+        const int sorted_bin = hist_index_buffer_ptr[used_bin - 1 - bin];
+        const double g = hist_reader.Grad(sorted_bin);
+        const double h = hist_reader.Hess(sorted_bin);
+        hist_grad_buffer_ptr[bin] = g;
+        hist_hess_buffer_ptr[bin] = h;
+        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
       }
       if (threadIdx_x == 0) {
         hist_hess_buffer_ptr[0] += kEpsilon;
       }
       __syncthreads();
-      GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(bin_end));
+      GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
-      GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(bin_end));
+      GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
-      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(bin_end));
+      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
         const double sum_left_gradient = hist_grad_buffer_ptr[bin];
         const double sum_left_hessian = hist_hess_buffer_ptr[bin];
@@ -4964,6 +5056,21 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         for (int i = 0; i < best_threshold + 1; ++i) {
           (cuda_best_split_info->cat_threshold)[i] = hist_index_buffer_ptr[used_bin - 1 - i] + task->mfb_offset;
         }
+      }
+      if (HIST_READER::kQuant) {
+        int64_t left_packed = 0;
+        if (best_dir == 1) {
+          for (int i = 0; i < best_threshold + 1; ++i) {
+            left_packed += hist_reader.Packed(hist_index_buffer_ptr[i]);
+          }
+        } else {
+          for (int i = 0; i < best_threshold + 1; ++i) {
+            left_packed += hist_reader.Packed(hist_index_buffer_ptr[used_bin - 1 - i]);
+          }
+        }
+        cuda_best_split_info->left_sum_of_gradients_hessians = left_packed;
+        cuda_best_split_info->right_sum_of_gradients_hessians =
+          sum_gradients_hessians_total - left_packed;
       }
       cuda_best_split_info->default_left = false;
       const hist_t sum_left_gradient = best_sum_left_gradient;
@@ -5043,7 +5150,8 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
   const int node_leaf = 0,
   const int pair_split_id = 0,
   const int missing_value_policy = 0,
-  const uint32_t missing_imputation_seed = 29) {
+  const uint32_t missing_imputation_seed = 29,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{}) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const unsigned int task_index = blockIdx.x;
   const SplitFindTask* task = tasks + task_index;
@@ -5101,9 +5209,13 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
     data_size_t* hist_index_buffer_ptr = feature_hist_index_buffer + hist_offset;
     data_size_t* hist_cnt_buffer_ptr = feature_hist_cnt_buffer + dir_offset + hist_offset;
     if (task->is_categorical) {
-      FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory<USE_SPECIAL, USE_MC>(
+      const CatHistReaderF64 hist_reader{hist_ptr};
+      const CUDAAdvancedMonotoneBounds cat_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, 0u, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
+      FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory<USE_SPECIAL, CatHistReaderF64, USE_MC>(
         // input feature information
-        hist_ptr,
+        hist_reader,
         // input task information
         task,
         cuda_random,
@@ -5127,6 +5239,7 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
         sum_hessians,
         num_data,
         parent_output,
+        /*sum_gradients_hessians_total=*/0,
         // buffer
         hist_grad_buffer_ptr,
         hist_hess_buffer_ptr,
@@ -5135,7 +5248,7 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
         hist_cnt_buffer_ptr,
         // output parameters
         out,
-        CatMonotoneBounds{leaf_constraint_min, leaf_constraint_max});
+        CatMonotoneBounds{cat_b.left_min, cat_b.left_max});
     } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
       if (task->reverse) {
         if (threadIdx.x == 0) out->is_valid = false;
@@ -5146,7 +5259,8 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
             use_rand, cuda_random,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
             min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
-            /*sum_gradients_hessians_total=*/0, leaf_constraint_min, leaf_constraint_max, out);
+            /*sum_gradients_hessians_total=*/0, leaf_constraint_min, leaf_constraint_max, out,
+            adv_bounds, task_index);
       }
     } else {
       if (!task->reverse) {
@@ -5179,7 +5293,9 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
           // buffer
           hist_grad_buffer_ptr,
           hist_hess_buffer_ptr,
-          hist_cnt_buffer_ptr);
+          hist_cnt_buffer_ptr,
+          adv_bounds,
+          task_index);
       } else {
         FindBestSplitsForLeafKernelInner_GlobalMemory<USE_SPECIAL, true, USE_MC>(
           // input feature information
@@ -5210,7 +5326,9 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
           // buffer
           hist_grad_buffer_ptr,
           hist_hess_buffer_ptr,
-          hist_cnt_buffer_ptr);
+          hist_cnt_buffer_ptr,
+          adv_bounds,
+          task_index);
       }
     }
     // CEGB: subtract cost penalty (see numerical kernel for rationale).
@@ -5300,7 +5418,7 @@ __global__ void FindBestSplitsForLeafKernel_GlobalMemory(
   cuda_feature_hist_stat_buffer_.RawData(), \
   cuda_feature_hist_index_buffer_.RawData(), \
   cuda_feature_hist_cnt_buffer_.RawData(), \
-  static_cast<uint32_t>(num_total_bin_)
+  static_cast<uint32_t>(feature_hist_offsets_.empty() ? num_total_bin_ : static_cast<int>(feature_hist_offsets_.back()))
 
 template <bool USE_SPECIAL, typename GAIN_T>
 void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestSplitsForLeafKernel_PARAMS) {
@@ -5402,6 +5520,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
     }
     const double* smaller_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_smaller_.RawDataReadOnly() : nullptr;
     const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
+    const CUDAAdvancedMonotoneBoundsView smaller_adv_bounds = GetAdvancedMonotoneBoundsView(0);
+    const CUDAAdvancedMonotoneBoundsView larger_adv_bounds = GetAdvancedMonotoneBoundsView(1);
     if (is_smaller_leaf_valid) {
       if constexpr (USE_SPECIAL) {
         if (use_monotone_constraints_) {
@@ -5412,7 +5532,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
                                               0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
                                               smaller_monotone_penalty_factor),
              cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-             smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+             smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_),
+             smaller_adv_bounds);
         } else {
           FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, false>
             <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
@@ -5447,7 +5568,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
                                               1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
                                               larger_monotone_penalty_factor),
              cat_prefix_fast, nullptr, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-             larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+             larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_),
+             larger_adv_bounds);
         } else {
           FindBestSplitsForLeafKernel<USE_SPECIAL, GAIN_T, false>
             <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
@@ -5481,6 +5603,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
       const int pair_split_id = std::max(smaller_leaf_index, larger_leaf_index);
       const double* smaller_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_smaller_.RawDataReadOnly() : nullptr;
       const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
+      const CUDAAdvancedMonotoneBoundsView smaller_adv_bounds = GetAdvancedMonotoneBoundsView(0);
+      const CUDAAdvancedMonotoneBoundsView larger_adv_bounds = GetAdvancedMonotoneBoundsView(1);
       if (is_smaller_leaf_valid) {
         if constexpr (USE_SPECIAL) {
           if (use_monotone_constraints_) {
@@ -5491,7 +5615,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
                                                 0, use_rand, smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
                                                 smaller_monotone_penalty_factor),
                GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-               smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+               smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_),
+               smaller_adv_bounds);
           } else {
             FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, false>
               <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
@@ -5525,7 +5650,8 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
                                                 1, use_rand, larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
                                                 larger_monotone_penalty_factor),
                GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
-               larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+               larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_),
+               larger_adv_bounds);
           } else {
             FindBestSplitsForLeafKernel_GlobalMemory<USE_SPECIAL, false>
               <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
@@ -5551,6 +5677,240 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
     } else {
       CHECK(!use_global_memory_);
     }
+  }
+}
+
+template <bool USE_SPECIAL, bool USE_MC>
+__global__ void FindBestSplitsDiscretizedForLeafKernel_GlobalMemory(
+  // input feature information
+  const int8_t* is_feature_used_bytree,
+  // input task information
+  const SplitFindTask* tasks,
+  CUDARandom* cuda_randoms,
+  const int random_slot_offset,
+  const bool use_rand_arg,
+  // input leaf information
+  const CUDALeafSplitsStruct* leaf_splits,
+  const uint8_t leaf_num_bits_in_histogram_bin,
+  // input config parameter values
+  const data_size_t min_data_in_leaf,
+  const double min_sum_hessian_in_leaf,
+  const double min_gain_to_split,
+  const double lambda_l1,
+  const double lambda_l2_in,
+  const double path_smooth,
+  const double max_delta_step,
+  const double cat_smooth,
+  const double cat_l2,
+  const int max_cat_threshold,
+  const int min_data_per_group,
+  const int cat_random_search,
+  const int max_cat_to_onehot,
+  // gradient scale
+  const score_t* grad_scale,
+  const score_t* hess_scale,
+  const double hessian_ridge_quanta,
+  // output (already offset to this leaf's task region)
+  CUDASplitInfo* cuda_best_split_info,
+  // global num data in leaf
+  const data_size_t global_num_data_in_leaf,
+  // CEGB
+  const double* cuda_task_cegb_penalty,
+  const double* cuda_feature_cegb_lazy_cost,
+  const double cegb_tradeoff_times_penalty_split,
+  // monotone leaf constraints
+  const double leaf_constraint_min,
+  const double leaf_constraint_max,
+  const double monotone_penalty_factor,
+  const bool /*cat_prefix_fast*/,
+  // global staging buffers (for >256-bin categorical sort / prefix scan)
+  hist_t* feature_hist_grad_buffer,
+  hist_t* feature_hist_hess_buffer,
+  hist_t* feature_hist_stat_buffer,
+  data_size_t* feature_hist_index_buffer,
+  data_size_t* feature_hist_cnt_buffer,
+  const uint32_t hist_buffer_stride,
+  const uint32_t extra_seed = 0,
+  const uint32_t extra_tree_counter = 0,
+  const int node_leaf = 0,
+  const int pair_split_id = 0,
+  const int missing_value_policy = 0,
+  const uint32_t missing_imputation_seed = 29,
+  const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{}) {
+  (void)max_cat_to_onehot;
+  const bool use_rand = USE_SPECIAL && use_rand_arg;
+  const double lambda_l2 = hessian_ridge_quanta > 0.0 ?
+    lambda_l2_in + hessian_ridge_quanta * static_cast<double>(*hess_scale) : lambda_l2_in;
+  const unsigned int task_index = blockIdx.x;
+  const SplitFindTask* task = tasks + task_index;
+  const int inner_feature_index = task->inner_feature_index;
+  const double parent_gain = leaf_splits->gain;
+  const int64_t sum_gradients_hessians = leaf_splits->sum_of_gradients_hessians;
+  const data_size_t num_data = global_num_data_in_leaf;
+  const double parent_output = leaf_splits->leaf_value;
+  CUDASplitInfo* out = cuda_best_split_info + task_index;
+  const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
+  CUDARandom local_random;
+  if constexpr (USE_SPECIAL) {
+    if (use_stateless_rand && threadIdx.x == 0) {
+      const uint32_t seed = ExtraTreesPhiloxHash(
+        extra_seed, extra_tree_counter, node_leaf, pair_split_id, task_index);
+      local_random.SetSeed(static_cast<int>(seed));
+    }
+  } else {
+    (void)extra_seed;
+    (void)extra_tree_counter;
+    (void)node_leaf;
+    (void)pair_split_id;
+  }
+  CUDARandom* cuda_random = use_stateless_rand ? &local_random :
+    ((use_rand || cat_random_search > 0) ?
+      (cuda_randoms + task_index * 2 + random_slot_offset) : nullptr);
+  const bool use_16bit_bin = (leaf_num_bits_in_histogram_bin <= 16);
+  if (is_feature_used_bytree[inner_feature_index]) {
+    if (task->is_categorical) {
+      const uint32_t hist_offset = task->hist_offset;
+      const uint32_t dir_offset = task->reverse ? hist_buffer_stride : 0;
+      hist_t* hist_grad_buffer_ptr = feature_hist_grad_buffer + dir_offset + hist_offset;
+      hist_t* hist_hess_buffer_ptr = feature_hist_hess_buffer + dir_offset + hist_offset;
+      hist_t* hist_stat_buffer_ptr = feature_hist_stat_buffer + hist_offset;
+      data_size_t* hist_index_buffer_ptr = feature_hist_index_buffer + hist_offset;
+      data_size_t* hist_cnt_buffer_ptr = feature_hist_cnt_buffer + dir_offset + hist_offset;
+      const double sum_gradients = static_cast<double>(
+        static_cast<int32_t>((sum_gradients_hessians & 0xffffffff00000000) >> 32)) * (*grad_scale);
+      const double sum_hessians = static_cast<double>(
+        static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
+      const int8_t* hist_base = reinterpret_cast<const int8_t*>(leaf_splits->hist_in_leaf);
+      const CUDAAdvancedMonotoneBounds cat_b = USE_MC ?
+        GetMonotoneBoundsForThreshold(adv_bounds, task_index, 0u, leaf_constraint_min, leaf_constraint_max) :
+        CUDAAdvancedMonotoneBounds{-DBL_MAX, DBL_MAX, -DBL_MAX, DBL_MAX};
+      if (use_16bit_bin) {
+        const CatHistReaderQuant16 hist_reader{
+          reinterpret_cast<const int32_t*>(hist_base) + task->hist_offset,
+          static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
+        FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory<USE_SPECIAL, CatHistReaderQuant16, USE_MC>(
+          hist_reader, task, cuda_random, use_rand,
+          lambda_l1, lambda_l2, path_smooth, max_delta_step,
+          min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
+          cat_smooth, cat_l2, max_cat_threshold, min_data_per_group, cat_random_search,
+          parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+          sum_gradients_hessians,
+          hist_grad_buffer_ptr, hist_hess_buffer_ptr, hist_stat_buffer_ptr,
+          hist_index_buffer_ptr, hist_cnt_buffer_ptr,
+          out, CatMonotoneBounds{cat_b.left_min, cat_b.left_max});
+      } else {
+        const CatHistReaderQuant32 hist_reader{
+          reinterpret_cast<const int64_t*>(hist_base) + task->hist_offset,
+          static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
+        FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory<USE_SPECIAL, CatHistReaderQuant32, USE_MC>(
+          hist_reader, task, cuda_random, use_rand,
+          lambda_l1, lambda_l2, path_smooth, max_delta_step,
+          min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
+          cat_smooth, cat_l2, max_cat_threshold, min_data_per_group, cat_random_search,
+          parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+          sum_gradients_hessians,
+          hist_grad_buffer_ptr, hist_hess_buffer_ptr, hist_stat_buffer_ptr,
+          hist_index_buffer_ptr, hist_cnt_buffer_ptr,
+          out, CatMonotoneBounds{cat_b.left_min, cat_b.left_max});
+      }
+    } else if (USE_SPECIAL && missing_value_policy > 0 && (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
+      if (task->reverse) {
+        if (threadIdx.x == 0) out->is_valid = false;
+      } else {
+        const double sum_gradients = static_cast<double>(
+            static_cast<int32_t>((sum_gradients_hessians & 0xffffffff00000000) >> 32)) * (*grad_scale);
+        const double sum_hessians = static_cast<double>(
+            static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
+        const int8_t* hist_base = reinterpret_cast<const int8_t*>(leaf_splits->hist_in_leaf);
+        if (use_16bit_bin) {
+          const CatHistReaderQuant16 hist_reader{
+              reinterpret_cast<const int32_t*>(hist_base) + task->hist_offset,
+              static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
+          FindBestSplitsNumericalLocalImputation<USE_SPECIAL, CatHistReaderQuant16, USE_MC>(
+              hist_reader, task, missing_value_policy, missing_imputation_seed, extra_tree_counter, node_leaf,
+              use_rand, cuda_random,
+              lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+              sum_gradients_hessians, leaf_constraint_min, leaf_constraint_max, out,
+              adv_bounds, task_index);
+        } else {
+          const CatHistReaderQuant32 hist_reader{
+              reinterpret_cast<const int64_t*>(hist_base) + task->hist_offset,
+              static_cast<double>(*grad_scale), static_cast<double>(*hess_scale)};
+          FindBestSplitsNumericalLocalImputation<USE_SPECIAL, CatHistReaderQuant32, USE_MC>(
+              hist_reader, task, missing_value_policy, missing_imputation_seed, extra_tree_counter, node_leaf,
+              use_rand, cuda_random,
+              lambda_l1, lambda_l2, path_smooth, max_delta_step, min_data_in_leaf, min_sum_hessian_in_leaf,
+              min_gain_to_split, parent_gain, sum_gradients, sum_hessians, num_data, parent_output,
+              sum_gradients_hessians, leaf_constraint_min, leaf_constraint_max, out,
+              adv_bounds, task_index);
+        }
+      }
+    } else {
+      if (!task->reverse) {
+        if (use_16bit_bin) {
+          const int32_t* hist_ptr =
+            reinterpret_cast<const int32_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
+          FindBestSplitsDiscretizedForLeafKernelInner<USE_SPECIAL, false, int32_t, int32_t, true, true, double, USE_MC>(
+            hist_ptr, task, cuda_random, use_rand,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step,
+            min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
+            parent_gain, sum_gradients_hessians, num_data, parent_output,
+            *grad_scale, *hess_scale, out,
+            leaf_constraint_min, leaf_constraint_max, adv_bounds, task_index);
+        } else {
+          const int64_t* hist_ptr =
+            reinterpret_cast<const int64_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
+          FindBestSplitsDiscretizedForLeafKernelInner<USE_SPECIAL, false, int64_t, int64_t, false, false, double, USE_MC>(
+            hist_ptr, task, cuda_random, use_rand,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step,
+            min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
+            parent_gain, sum_gradients_hessians, num_data, parent_output,
+            *grad_scale, *hess_scale, out,
+            leaf_constraint_min, leaf_constraint_max, adv_bounds, task_index);
+        }
+      } else {
+        if (use_16bit_bin) {
+          const int32_t* hist_ptr =
+            reinterpret_cast<const int32_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
+          FindBestSplitsDiscretizedForLeafKernelInner<USE_SPECIAL, true, int32_t, int32_t, true, true, double, USE_MC>(
+            hist_ptr, task, cuda_random, use_rand,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step,
+            min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
+            parent_gain, sum_gradients_hessians, num_data, parent_output,
+            *grad_scale, *hess_scale, out,
+            leaf_constraint_min, leaf_constraint_max, adv_bounds, task_index);
+        } else {
+          const int64_t* hist_ptr =
+            reinterpret_cast<const int64_t*>(leaf_splits->hist_in_leaf) + task->hist_offset;
+          FindBestSplitsDiscretizedForLeafKernelInner<USE_SPECIAL, true, int64_t, int64_t, false, false, double, USE_MC>(
+            hist_ptr, task, cuda_random, use_rand,
+            lambda_l1, lambda_l2, path_smooth, max_delta_step,
+            min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split,
+            parent_gain, sum_gradients_hessians, num_data, parent_output,
+            *grad_scale, *hess_scale, out,
+            leaf_constraint_min, leaf_constraint_max, adv_bounds, task_index);
+        }
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && out->is_valid) {
+      double delta = cegb_tradeoff_times_penalty_split * static_cast<double>(num_data);
+      if (cuda_task_cegb_penalty != nullptr) {
+        delta += cuda_task_cegb_penalty[task_index];
+      }
+      if (cuda_feature_cegb_lazy_cost != nullptr) {
+        delta += cuda_feature_cegb_lazy_cost[inner_feature_index];
+      }
+      out->gain -= delta;
+      if constexpr (USE_MC) {
+        if (task->monotone_type != 0 && monotone_penalty_factor != 1.0) {
+          out->gain *= monotone_penalty_factor;
+        }
+      }
+    }
+  } else {
+    out->is_valid = false;
   }
 }
 
@@ -5629,7 +5989,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelInner(LaunchFindBestS
 
 template <bool USE_SPECIAL>
 void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS) {
-  if (FalcataFP32GainEnabled()) {
+  if (!use_global_memory_ && FalcataFP32GainEnabled()) {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner2<USE_SPECIAL, float>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);
   } else {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner2<USE_SPECIAL, double>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);
@@ -5650,14 +6010,16 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner2(Lau
   }
   CUDASplitInfo* smaller_out = cuda_best_split_info_.RawData();
   CUDASplitInfo* larger_out = cuda_best_split_info_.RawData() + num_tasks_;
+  const int pair_split_id = std::max(smaller_leaf_index, larger_leaf_index);
+  const double* smaller_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_smaller_.RawDataReadOnly() : nullptr;
+  const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
+  const CUDAAdvancedMonotoneBoundsView smaller_adv_bounds = GetAdvancedMonotoneBoundsView(0);
+  const CUDAAdvancedMonotoneBoundsView larger_adv_bounds = GetAdvancedMonotoneBoundsView(1);
   if (!use_global_memory_) {
     // Order each leaf after the histogram it reads via its own stream (see the
     // non-discretized path for the rationale — both leaves wait on subtract_done,
     // which is recorded after the fix kernel completes the smaller histogram);
     // no device sync between the two leaves.
-    const int pair_split_id = std::max(smaller_leaf_index, larger_leaf_index);
-    const double* smaller_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_smaller_.RawDataReadOnly() : nullptr;
-    const double* larger_lazy_cost = cegb_has_lazy_ ? cuda_cegb_lazy_cost_larger_.RawDataReadOnly() : nullptr;
     if (is_smaller_leaf_valid) {
       CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[active_hist_pipeline_], 0));
       if constexpr (USE_SPECIAL) {
@@ -5670,7 +6032,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner2(Lau
                                                          smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
                                                          smaller_monotone_penalty_factor),
              static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, smaller_leaf_index, pair_split_id,
-             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_), smaller_adv_bounds);
         } else {
           FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, false>
             <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
@@ -5707,7 +6069,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner2(Lau
                                                          larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
                                                          larger_monotone_penalty_factor),
              static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_, larger_leaf_index, pair_split_id,
-             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+             missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_), larger_adv_bounds);
         } else {
           FindBestSplitsDiscretizedForLeafKernel<USE_SPECIAL, GAIN_T, false>
             <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
@@ -5733,7 +6095,88 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner2(Lau
       }
     }
   } else {
-    // TODO(shiyu1994)
+    if constexpr (std::is_same<GAIN_T, double>::value) {
+      // Global-memory staging buffers are shared between smaller and larger launches, so serialize them.
+      if (is_smaller_leaf_valid) {
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[active_hist_pipeline_], 0));
+        if constexpr (USE_SPECIAL) {
+          if (use_monotone_constraints_) {
+            FindBestSplitsDiscretizedForLeafKernel_GlobalMemory<USE_SPECIAL, true>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+              (is_feature_used_by_smaller_node,
+               FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
+                                                           smaller_out, global_num_data_in_smaller_leaf, 0, use_rand,
+                                                           smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                           smaller_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_),
+               smaller_adv_bounds);
+          } else {
+            FindBestSplitsDiscretizedForLeafKernel_GlobalMemory<USE_SPECIAL, false>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+              (is_feature_used_by_smaller_node,
+               FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
+                                                           smaller_out, global_num_data_in_smaller_leaf, 0, use_rand,
+                                                           smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                           smaller_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+          }
+        } else {
+          CHECK(!use_monotone_constraints_);
+          FindBestSplitsDiscretizedForLeafKernel_GlobalMemory<false, false>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>
+            (is_feature_used_by_smaller_node,
+             FindBestSplitsDiscretizedForLeafKernel_ARGS(smaller_leaf_splits, smaller_num_bits_in_histogram_bins,
+                                                         smaller_out, global_num_data_in_smaller_leaf, 0, use_rand,
+                                                         smaller_lazy_cost, smaller_leaf_constraint_min, smaller_leaf_constraint_max,
+                                                         smaller_monotone_penalty_factor),
+             GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+             smaller_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        }
+      }
+      SynchronizeCUDADevice(__FILE__, __LINE__);
+      if (is_larger_leaf_valid) {
+        CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[1], hist_subtract_done_events_[active_hist_pipeline_], 0));
+        if constexpr (USE_SPECIAL) {
+          if (use_monotone_constraints_) {
+            FindBestSplitsDiscretizedForLeafKernel_GlobalMemory<USE_SPECIAL, true>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+              (is_feature_used_by_larger_node,
+               FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,
+                                                           larger_out, global_num_data_in_larger_leaf, 1, use_rand,
+                                                           larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                           larger_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_),
+               larger_adv_bounds);
+          } else {
+            FindBestSplitsDiscretizedForLeafKernel_GlobalMemory<USE_SPECIAL, false>
+              <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+              (is_feature_used_by_larger_node,
+               FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,
+                                                           larger_out, global_num_data_in_larger_leaf, 1, use_rand,
+                                                           larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                           larger_monotone_penalty_factor),
+               GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+               larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+          }
+        } else {
+          CHECK(!use_monotone_constraints_);
+          FindBestSplitsDiscretizedForLeafKernel_GlobalMemory<false, false>
+            <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[1]>>>
+            (is_feature_used_by_larger_node,
+             FindBestSplitsDiscretizedForLeafKernel_ARGS(larger_leaf_splits, larger_num_bits_in_histogram_bins,
+                                                         larger_out, global_num_data_in_larger_leaf, 1, use_rand,
+                                                         larger_lazy_cost, larger_leaf_constraint_min, larger_leaf_constraint_max,
+                                                         larger_monotone_penalty_factor),
+             GlobalMemory_Buffer_ARGS, static_cast<uint32_t>(extra_seed_), active_extra_tree_counter_,
+             larger_leaf_index, pair_split_id, missing_value_policy_, static_cast<uint32_t>(missing_imputation_seed_));
+        }
+      }
+    } else {
+      CHECK(!use_global_memory_);
+    }
   }
 }
 

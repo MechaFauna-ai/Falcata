@@ -116,13 +116,13 @@ Enforce monotonic relationships between specific features and model predictions 
 params = {
     "objective": "regression",
     "monotone_constraints": [1, -1, 0, 0],
-    "monotone_constraints_method": "basic",  # CUDA supports "basic" & "intermediate"; CPU also supports "advanced"
+    "monotone_constraints_method": "basic",  # "basic", "intermediate", or "advanced" (CPU & CUDA)
     "monotone_penalty": 0.0,                 # Supported on both CPU and CUDA (quantized & non-quantized)
 }
 ```
 
-!!! note "CUDA constraint limits"
-    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"` and `"intermediate"` (with both quantized and non-quantized gradients, plus `monotone_penalty`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on both single- and multi-GPU training. Use `device_type="cpu"` if you need `monotone_constraints_method="advanced"` or `forcedsplits_filename` combined with `"intermediate"`. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"` or `"basic"` with `post_prune_gamma > 0`.
+!!! note "CUDA constraint support"
+    On `device_type="cuda"`, `monotone_constraints_method` supports `"basic"`, `"intermediate"`, and `"advanced"` (with both quantized and non-quantized gradients, `monotone_penalty`, and `forcedsplits_filename`), and all CEGB options including `cegb_penalty_feature_lazy` are GPU-native on both single- and multi-GPU training. Note that `quant_train_renew_leaf=True` logs a warning and retains quantized leaf values under `"intermediate"`/`"advanced"` or `"basic"` with `post_prune_gamma > 0`.
 
 ### Interaction Constraints
 

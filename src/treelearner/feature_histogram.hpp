@@ -500,35 +500,38 @@ class FeatureHistogram {
 
   void GatherInfoForThreshold(double sum_gradient, double sum_hessian,
                               uint32_t threshold, data_size_t num_data,
-                              double parent_output, SplitInfo* output) {
+                              double parent_output, SplitInfo* output,
+                              const FeatureConstraint* constraints = nullptr) {
     if (meta_->bin_type == BinType::NumericalBin) {
       GatherInfoForThresholdNumerical(sum_gradient, sum_hessian, threshold,
-                                      num_data, parent_output, output);
+                                      num_data, parent_output, output, constraints);
     } else {
       GatherInfoForThresholdCategorical(sum_gradient, sum_hessian, threshold,
-                                        num_data, parent_output, output);
+                                        num_data, parent_output, output, constraints);
     }
   }
 
   void GatherInfoForThresholdNumerical(double sum_gradient, double sum_hessian,
                                        uint32_t threshold, data_size_t num_data,
-                                       double parent_output, SplitInfo* output) {
+                                       double parent_output, SplitInfo* output,
+                                       const FeatureConstraint* constraints = nullptr) {
     bool use_smoothing = meta_->config->path_smooth > kEpsilon;
     if (use_smoothing) {
       GatherInfoForThresholdNumericalInner<true>(sum_gradient, sum_hessian,
                                                  threshold, num_data,
-                                                 parent_output, output);
+                                                 parent_output, output, constraints);
     } else {
       GatherInfoForThresholdNumericalInner<false>(sum_gradient, sum_hessian,
                                                   threshold, num_data,
-                                                  parent_output, output);
+                                                  parent_output, output, constraints);
     }
   }
 
   template<bool USE_SMOOTHING>
   void GatherInfoForThresholdNumericalInner(double sum_gradient, double sum_hessian,
                                             uint32_t threshold, data_size_t num_data,
-                                            double parent_output, SplitInfo* output) {
+                                            double parent_output, SplitInfo* output,
+                                            const FeatureConstraint* constraints = nullptr) {
     double gain_shift = GetLeafGainGivenOutput<true>(
         sum_gradient, sum_hessian, meta_->config->lambda_l1,
         meta_->effective_l2(), parent_output);
@@ -575,15 +578,56 @@ class FeatureHistogram {
     double sum_left_gradient = sum_gradient - sum_right_gradient;
     double sum_left_hessian = sum_hessian - sum_right_hessian;
     data_size_t left_count = SaturatingCount(num_data, -static_cast<int64_t>(right_count));
+    double left_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
+        sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
+        meta_->effective_l2(), meta_->config->max_delta_step,
+        meta_->config->path_smooth, left_count, parent_output);
+    double right_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
+        sum_right_gradient, sum_right_hessian, meta_->config->lambda_l1,
+        meta_->effective_l2(), meta_->config->max_delta_step,
+        meta_->config->path_smooth, right_count, parent_output);
+    int8_t monotone_type = 0;
+    if (constraints != nullptr) {
+      constraints->InitCumulativeConstraints(true);
+      if (constraints->ConstraintDifferentDependingOnThreshold() && meta_->num_bin >= 2) {
+        const uint32_t clamped_thr =
+            std::min<uint32_t>(threshold, static_cast<uint32_t>(meta_->num_bin - 2));
+        constraints->Update(static_cast<int>(clamped_thr) + 1);
+      }
+      const BasicConstraint left_b = constraints->LeftToBasicConstraint();
+      const BasicConstraint right_b = constraints->RightToBasicConstraint();
+      if (left_b.min > left_b.max || right_b.min > right_b.max) {
+        output->gain = kMinScore;
+        Log::Warning(
+            "'Forced Split' will be ignored due to infeasible monotone bounds.");
+        return;
+      }
+      if (left_output < left_b.min) {
+        left_output = left_b.min;
+      } else if (left_output > left_b.max) {
+        left_output = left_b.max;
+      }
+      if (right_output < right_b.min) {
+        right_output = right_b.min;
+      } else if (right_output > right_b.max) {
+        right_output = right_b.max;
+      }
+      monotone_type = meta_->monotone_type;
+      if ((monotone_type > 0 && left_output > right_output) ||
+          (monotone_type < 0 && left_output < right_output)) {
+        output->gain = kMinScore;
+        Log::Warning(
+            "'Forced Split' will be ignored since it violates monotone constraints.");
+        return;
+      }
+    }
     double current_gain =
-        GetLeafGain<true, true, USE_SMOOTHING>(
+        GetLeafGainGivenOutput<true>(
             sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
-            meta_->effective_l2(), meta_->config->max_delta_step,
-            meta_->config->path_smooth, left_count, parent_output) +
-        GetLeafGain<true, true, USE_SMOOTHING>(
+            meta_->effective_l2(), left_output) +
+        GetLeafGainGivenOutput<true>(
             sum_right_gradient, sum_right_hessian, meta_->config->lambda_l1,
-            meta_->effective_l2(), meta_->config->max_delta_step,
-            meta_->config->path_smooth, right_count, parent_output);
+            meta_->effective_l2(), right_output);
 
     // gain with split is worse than without split
     if (std::isnan(current_gain) || current_gain <= min_gain_shift) {
@@ -595,18 +639,12 @@ class FeatureHistogram {
 
     // update split information
     output->threshold = threshold;
-    output->left_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
-        sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1,
-        meta_->effective_l2(), meta_->config->max_delta_step,
-        meta_->config->path_smooth, left_count, parent_output);
+    output->monotone_type = monotone_type;
+    output->left_output = left_output;
     output->left_count = left_count;
     output->left_sum_gradient = sum_left_gradient;
     output->left_sum_hessian = sum_left_hessian - kEpsilon;
-    output->right_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
-        sum_gradient - sum_left_gradient, sum_hessian - sum_left_hessian,
-        meta_->config->lambda_l1, meta_->effective_l2(),
-        meta_->config->max_delta_step, meta_->config->path_smooth,
-        right_count, parent_output);
+    output->right_output = right_output;
     output->right_count = SaturatingCount(num_data, -static_cast<int64_t>(left_count));
     output->right_sum_gradient = sum_gradient - sum_left_gradient;
     output->right_sum_hessian = sum_hessian - sum_left_hessian - kEpsilon;
@@ -616,14 +654,15 @@ class FeatureHistogram {
 
   void GatherInfoForThresholdCategorical(double sum_gradient,  double sum_hessian,
                                          uint32_t threshold, data_size_t num_data,
-                                         double parent_output, SplitInfo* output) {
+                                         double parent_output, SplitInfo* output,
+                                         const FeatureConstraint* constraints = nullptr) {
     bool use_smoothing = meta_->config->path_smooth > kEpsilon;
     if (use_smoothing) {
       GatherInfoForThresholdCategoricalInner<true>(sum_gradient, sum_hessian, threshold,
-                                                   num_data, parent_output, output);
+                                                   num_data, parent_output, output, constraints);
     } else {
       GatherInfoForThresholdCategoricalInner<false>(sum_gradient, sum_hessian, threshold,
-                                                    num_data, parent_output, output);
+                                                    num_data, parent_output, output, constraints);
     }
   }
 
@@ -631,7 +670,8 @@ class FeatureHistogram {
   void GatherInfoForThresholdCategoricalInner(double sum_gradient,
                                               double sum_hessian, uint32_t threshold,
                                               data_size_t num_data, double parent_output,
-                                              SplitInfo* output) {
+                                              SplitInfo* output,
+                                              const FeatureConstraint* constraints = nullptr) {
     // get SplitInfo for a given one-hot categorical split.
     output->default_left = false;
     double gain_shift = GetLeafGainGivenOutput<true>(
@@ -655,35 +695,53 @@ class FeatureHistogram {
     double sum_right_hessian = sum_hessian - sum_left_hessian;
     double sum_left_gradient = grad;
     double sum_right_gradient = sum_gradient - sum_left_gradient;
+    double left_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
+        sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1, l2,
+        meta_->config->max_delta_step, meta_->config->path_smooth, left_count,
+        parent_output);
+    double right_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
+        sum_right_gradient, sum_right_hessian, meta_->config->lambda_l1, l2,
+        meta_->config->max_delta_step, meta_->config->path_smooth, right_count,
+        parent_output);
+    if (constraints != nullptr) {
+      constraints->InitCumulativeConstraints(true);
+      const BasicConstraint left_b = constraints->LeftToBasicConstraint();
+      const BasicConstraint right_b = constraints->RightToBasicConstraint();
+      if (left_b.min > left_b.max || right_b.min > right_b.max) {
+        output->gain = kMinScore;
+        Log::Warning(
+            "'Forced Split' will be ignored due to infeasible monotone bounds.");
+        return;
+      }
+      if (left_output < left_b.min) {
+        left_output = left_b.min;
+      } else if (left_output > left_b.max) {
+        left_output = left_b.max;
+      }
+      if (right_output < right_b.min) {
+        right_output = right_b.min;
+      } else if (right_output > right_b.max) {
+        right_output = right_b.max;
+      }
+    }
     // current split gain
     double current_gain =
-        GetLeafGain<true, true, USE_SMOOTHING>(sum_right_gradient, sum_right_hessian,
-                                      meta_->config->lambda_l1, l2,
-                                      meta_->config->max_delta_step,
-                                      meta_->config->path_smooth, right_count,
-                                      parent_output) +
-        GetLeafGain<true, true, USE_SMOOTHING>(sum_left_gradient, sum_left_hessian,
-                                      meta_->config->lambda_l1, l2,
-                                      meta_->config->max_delta_step,
-                                      meta_->config->path_smooth, left_count,
-                                      parent_output);
+        GetLeafGainGivenOutput<true>(sum_right_gradient, sum_right_hessian,
+                                     meta_->config->lambda_l1, l2, right_output) +
+        GetLeafGainGivenOutput<true>(sum_left_gradient, sum_left_hessian,
+                                     meta_->config->lambda_l1, l2, left_output);
     if (std::isnan(current_gain) || current_gain <= min_gain_shift) {
       output->gain = kMinScore;
       Log::Warning(
           "'Forced Split' will be ignored since the gain getting worse.");
       return;
     }
-    output->left_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
-        sum_left_gradient, sum_left_hessian, meta_->config->lambda_l1, l2,
-        meta_->config->max_delta_step, meta_->config->path_smooth, left_count,
-        parent_output);
+    output->monotone_type = 0;
+    output->left_output = left_output;
     output->left_count = left_count;
     output->left_sum_gradient = sum_left_gradient;
     output->left_sum_hessian = sum_left_hessian - kEpsilon;
-    output->right_output = CalculateSplittedLeafOutput<true, true, USE_SMOOTHING>(
-        sum_right_gradient, sum_right_hessian, meta_->config->lambda_l1, l2,
-        meta_->config->max_delta_step, meta_->config->path_smooth, right_count,
-        parent_output);
+    output->right_output = right_output;
     output->right_count = right_count;
     output->right_sum_gradient = sum_gradient - sum_left_gradient;
     output->right_sum_hessian = sum_right_hessian - kEpsilon;
@@ -1001,6 +1059,9 @@ class FeatureHistogram {
           if (t + offset != rand_threshold) {
             continue;
           }
+        }
+        if (USE_MC && constraint_update_necessary) {
+          constraints->Update(t + offset + 1);
         }
         // current split gain
         double current_gain = GetSplitGains<USE_MC, USE_L1, USE_MAX_OUTPUT, USE_SMOOTHING>(

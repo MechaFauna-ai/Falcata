@@ -30,6 +30,7 @@ _DEVICE_MAP = {
     "auto": 0,
     "cpu": 1,
     "cuda": 2,
+    "metal": 3,
 }
 
 
@@ -222,7 +223,7 @@ def fit_many(
 
     dev_key = str(device).lower()
     if dev_key not in _DEVICE_MAP:
-        raise ValueError(f"Unknown device={device!r}; expected 'auto', 'cpu', or 'cuda'.")
+        raise ValueError(f"Unknown device={device!r}; expected 'auto', 'cpu', 'cuda', or 'metal'.")
     device_code = _DEVICE_MAP[dev_key]
 
     owned_binned = not isinstance(X, FitManyBinnedMatrix)

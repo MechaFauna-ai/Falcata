@@ -21,7 +21,7 @@ from .basic import (
     FalcataError,
     _safe_call,
 )
-from .cat_ctr import _encode_dataframe_for_ctr
+from .cat_ctr import _encode_dataframe_for_ctr, _resolve_ctr_device
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
@@ -32,6 +32,7 @@ _PANDAS_CAT_TRAILER_PREFIX = "# falcata_pandas_categorical="
 _FLC_FP_FIT_TRANSFORM: Any = None
 _FLC_FP_FIT_TRANSFORM_V3: Any = None
 _FLC_FP_FIT_TRANSFORM_V4: Any = None
+_FLC_FP_FIT_TRANSFORM_EX: Any = None
 _FLC_FP_TRANSFORM: Any = None
 _FLC_FP_GET_INFO: Any = None
 _FLC_FP_GET_INFO_V3: Any = None
@@ -130,6 +131,41 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_int32),  # out_num_cols
         ctypes.POINTER(ctypes.c_void_p),  # out_pool
     )(("FLC_FeaturePoolFitTransformV4", _LIB))
+    _FLC_FP_FIT_TRANSFORM_EX = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_void_p,  # num_cols
+        ctypes.c_int32,  # num_num_cols
+        ctypes.c_void_p,  # cat_cols
+        ctypes.c_int32,  # num_cat_cols
+        ctypes.c_void_p,  # y
+        ctypes.c_int32,  # num_classes
+        ctypes.c_void_p,  # fold_ids
+        ctypes.c_int32,  # max_interactions
+        ctypes.c_int32,  # max_groupby_pairs
+        ctypes.c_double,  # groupby_prior
+        ctypes.c_double,  # min_interaction_gain
+        ctypes.c_int32,  # max_freq_cols
+        ctypes.c_int32,  # min_freq_cardinality
+        ctypes.c_int,  # enable_row_stats
+        ctypes.c_int,  # enable_low_card_int_groupby
+        ctypes.c_int32,  # svd_rank
+        ctypes.c_int32,  # svd_max_terms
+        ctypes.c_uint64,  # svd_seed
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # use_cuda
+        ctypes.c_int,  # gpu_device_id
+        ctypes.c_int,  # out_dtype
+        ctypes.c_int,  # copy_orig
+        ctypes.c_void_p,  # out_buf
+        ctypes.c_int64,  # out_buf_len
+        ctypes.POINTER(ctypes.c_int32),  # out_num_cols
+        ctypes.POINTER(ctypes.c_void_p),  # out_pool
+    )(("FLC_FeaturePoolFitTransformEx", _LIB))
     _FLC_FP_TRANSFORM = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # pool_handle
@@ -313,6 +349,8 @@ class FeaturePool:
         svd_max_terms: int = 4096,
         svd_seed: int = 42,
         num_threads: int = 0,
+        device: str = "cpu",
+        gpu_device_id: int = 0,
     ) -> None:
         if isinstance(max_interactions, bool):
             raise ValueError(f"max_interactions must be an int >= 0, got {max_interactions!r}")
@@ -404,6 +442,9 @@ class FeaturePool:
         self.svd_max_terms = svd_max_terms_i
         self.svd_seed = svd_seed_i
         self.num_threads = int(num_threads)
+        _resolve_ctr_device(device, gpu_device_id)
+        self.device = device.strip().lower()
+        self.gpu_device_id = int(gpu_device_id)
 
         self._handle: Optional[ctypes.c_void_p] = None
         self.num_input_features_: int = 0
@@ -482,12 +523,17 @@ class FeaturePool:
         fold_ids: Optional[Any] = None,
         copy_orig: bool = True,
         dtype: Any = np.float32,
+        device: Optional[str] = None,
+        gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Fit the native C++ FeaturePool and return transformed training features.
+        """Fit the native C++/CUDA FeaturePool and return transformed training features.
 
         If no candidate interaction or group-by pair exceeds the signal threshold, ``self.is_fitted_``
         is ``False`` and ``X`` (when ``copy_orig=True``) or an empty ``(nrow, 0)`` array is returned.
         """
+        eff_device = self.device if device is None else device
+        eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
+        use_cuda, resolved_gpu_id = _resolve_ctr_device(eff_device, eff_gpu_id)
         is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if is_df:
             X_mat, detected_cats, recorded_cats = _encode_dataframe_for_ctr(X)
@@ -579,7 +625,7 @@ class FeaturePool:
         new_handle = ctypes.c_void_p(0)
         out_num_cols = ctypes.c_int32(0)
         _safe_call(
-            _FLC_FP_FIT_TRANSFORM_V4(
+            _FLC_FP_FIT_TRANSFORM_EX(
                 ctypes.c_void_p(int(X_mat.ctypes.data)),
                 ctypes.c_int(in_dtype),
                 ctypes.c_int64(nrow),
@@ -604,6 +650,8 @@ class FeaturePool:
                 ctypes.c_int32(self.svd_max_terms),
                 ctypes.c_uint64(self.svd_seed),
                 ctypes.c_int(self.num_threads),
+                ctypes.c_int(use_cuda),
+                ctypes.c_int(resolved_gpu_id),
                 ctypes.c_int(c_out_dtype),
                 ctypes.c_int(c_copy_orig),
                 ctypes.c_void_p(int(out_buf.ctypes.data)) if out_buf.size > 0 else ctypes.c_void_p(0),
@@ -762,6 +810,8 @@ class FeaturePool:
         self.__dict__.setdefault("num_freq_", 0)
         self.__dict__.setdefault("num_row_stats_", 0)
         self.__dict__.setdefault("svd_rank_", 0)
+        self.__dict__.setdefault("device", "cpu")
+        self.__dict__.setdefault("gpu_device_id", 0)
         self._handle = None
         if serialized is not None:
             restored = type(self).from_string(serialized)

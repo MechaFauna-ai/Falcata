@@ -990,6 +990,14 @@ class GBDT : public GBDTBase {
     oblique_pool_ = std::move(pool);
   }
 
+  #ifdef USE_METAL
+  /*! \brief Share immutable Metal dataset GPU buffers from donor GBDT (must be called before Init). */
+  void SetSharedMetalDatasetFrom(const GBDT* donor) {
+    shared_metal_dataset_donor_ = (donor != nullptr) ? donor->GetMetalTreeLearner() : nullptr;
+  }
+  const TreeLearner* GetMetalTreeLearner() const { return tree_learner_.get(); }
+  #endif  // USE_METAL
+
  protected:
   /*! \brief Stop training on a non-finite leaf output (a diverged or degenerate tree), as TrainOneIter does */
   static void CheckTreeOutputsAreFinite(const Tree* tree, int iter, int tree_id);
@@ -1256,6 +1264,8 @@ class GBDT : public GBDTBase {
   /*! \brief Concurrent Metal multiclass body of TrainOneIter. */
   bool TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const score_t* hessians,
                                              std::vector<double>* init_scores);
+  /*! \brief Optional non-owning donor TreeLearner whose immutable Metal dataset buffers are shared. */
+  const TreeLearner* shared_metal_dataset_donor_ = nullptr;
   #endif  // USE_METAL
 
   /*! \brief Subclasses (e.g. NCCLGBDT) that own per-GPU learners/buffers skip allocating the

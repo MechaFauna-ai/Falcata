@@ -390,6 +390,45 @@ class CUDALeafSplits: public NCCLInfo {
            GetLeafGainGivenOutputReg<USE_REG, double>(sum_right_gradients, sum_right_hessians, l1, l2, right_output);
   }
 
+  template <bool USE_REG>
+  __device__ static double GetSplitGainsMCBoundsReg(double sum_left_gradients,
+                                                    double sum_left_hessians,
+                                                    double sum_right_gradients,
+                                                    double sum_right_hessians,
+                                                    double l1, double l2,
+                                                    double path_smooth,
+                                                    double max_delta_step,
+                                                    data_size_t left_count,
+                                                    data_size_t right_count,
+                                                    double parent_output,
+                                                    double left_min, double left_max,
+                                                    double right_min, double right_max,
+                                                    int8_t monotone_constraint) {
+    if (left_min > left_max || right_min > right_max) {
+      return -INFINITY;
+    }
+    if constexpr (USE_REG) {
+      if (!(l1 > 0.0) && !(path_smooth > 0.0)) {
+        return GetSplitGainsMCBoundsReg<false>(
+            sum_left_gradients, sum_left_hessians, sum_right_gradients, sum_right_hessians,
+            l1, l2, path_smooth, max_delta_step, left_count, right_count, parent_output,
+            left_min, left_max, right_min, right_max, monotone_constraint);
+      }
+    }
+    const double left_output = CalculateSplittedLeafOutputMCReg<USE_REG>(
+        sum_left_gradients, sum_left_hessians, l1, l2, path_smooth, max_delta_step, left_count,
+        parent_output, left_min, left_max);
+    const double right_output = CalculateSplittedLeafOutputMCReg<USE_REG>(
+        sum_right_gradients, sum_right_hessians, l1, l2, path_smooth, max_delta_step, right_count,
+        parent_output, right_min, right_max);
+    if (((monotone_constraint > 0) && (left_output > right_output)) ||
+        ((monotone_constraint < 0) && (left_output < right_output))) {
+      return -INFINITY;
+    }
+    return GetLeafGainGivenOutputReg<USE_REG, double>(sum_left_gradients, sum_left_hessians, l1, l2, left_output) +
+           GetLeafGainGivenOutputReg<USE_REG, double>(sum_right_gradients, sum_right_hessians, l1, l2, right_output);
+  }
+
  private:
   void LaunchInitValuesEmptyKernel();
 

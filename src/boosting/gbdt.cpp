@@ -338,6 +338,15 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   if (!DeferTreeLearnerInit()) {
     tree_learner_ = std::unique_ptr<TreeLearner>(TreeLearner::CreateTreeLearner(config_->tree_learner, config_->device_type,
                                                                                 config_.get(), boosting_on_gpu_));
+    #ifdef USE_METAL
+    if (shared_metal_dataset_donor_ != nullptr) {
+      if (auto* metal_tl = dynamic_cast<MetalTreeLearner*>(tree_learner_.get())) {
+        if (const auto* donor_tl = dynamic_cast<const MetalTreeLearner*>(shared_metal_dataset_donor_)) {
+          metal_tl->EnableSharedDatasetFrom(donor_tl);
+        }
+      }
+    }
+    #endif  // USE_METAL
 
     // init tree learner
     tree_learner_->Init(train_data_, is_constant_hessian_);

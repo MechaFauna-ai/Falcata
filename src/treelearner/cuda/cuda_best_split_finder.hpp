@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -71,6 +72,19 @@ struct SplitFindTask {
   double penalty;
 };
 
+
+struct CUDAAdvancedMonotoneBounds {
+  double left_min;
+  double left_max;
+  double right_min;
+  double right_max;
+};
+
+struct CUDAAdvancedMonotoneBoundsView {
+  const CUDAAdvancedMonotoneBounds* task_const_bounds = nullptr;
+  const int* task_bin_offset = nullptr;
+  const CUDAAdvancedMonotoneBounds* bin_bounds = nullptr;
+};
 
 struct CUDADeviceLevelState;
 struct CUDADeviceLevelConfig;
@@ -500,8 +514,8 @@ class CUDABestSplitFinder {
 
   // ---- forced-split support (forcedsplits_filename) ----
   // Compute split information for a FORCED split of the given leaf at the given
-  // (numerical) feature and bin threshold, mirroring the CPU
-  // FeatureHistogram::GatherInfoForThresholdNumerical. The result is written to the
+  // (numerical or categorical) feature and bin threshold, mirroring the CPU
+  // FeatureHistogram::GatherInfoForThreshold. The result is written to the
   // given leaf's slot of an internal device buffer (so it survives later searches);
   // *out_host receives a host copy for gain/validity checks.
   const CUDASplitInfo* ComputeForcedSplit(
@@ -513,10 +527,40 @@ class CUDABestSplitFinder {
     CUDASplitInfo* out_host,
     const score_t* grad_scale = nullptr,
     const score_t* hess_scale = nullptr,
-    const uint8_t num_bits_in_histogram_bins = 0);
+    const uint8_t num_bits_in_histogram_bins = 0,
+    const double left_constraint_min = -std::numeric_limits<double>::max(),
+    const double left_constraint_max = std::numeric_limits<double>::max(),
+    const double right_constraint_min = -std::numeric_limits<double>::max(),
+    const double right_constraint_max = std::numeric_limits<double>::max(),
+    const int8_t monotone_type = 0);
 
   /*! \brief feature-parallel: upload a host-broadcasted forced split to this rank's device slot */
   const CUDASplitInfo* UploadForcedSplit(const int leaf_slot, const CUDASplitInfo& host_info);
+
+  // ---- advanced monotone constraints support ----
+  const std::vector<SplitFindTask>& split_find_tasks() const { return split_find_tasks_; }
+  int missing_value_policy() const { return missing_value_policy_; }
+  void SetAdvancedMonotoneBounds(
+      const int slot,
+      const std::vector<CUDAAdvancedMonotoneBounds>& task_const_bounds,
+      const std::vector<int>& task_bin_offset,
+      const std::vector<CUDAAdvancedMonotoneBounds>& bin_bounds);
+  void ClearAdvancedMonotoneBounds();
+  void ClearAdvancedMonotoneBounds(const int slot) {
+    if (slot >= 0 && slot < 2) {
+      has_adv_monotone_bounds_[slot] = false;
+    }
+  }
+  CUDAAdvancedMonotoneBoundsView GetAdvancedMonotoneBoundsView(const int slot) const {
+    if (slot < 0 || slot >= 2 || !has_adv_monotone_bounds_[slot]) {
+      return CUDAAdvancedMonotoneBoundsView{};
+    }
+    return CUDAAdvancedMonotoneBoundsView{
+      cuda_adv_task_const_bounds_[slot].RawDataReadOnly(),
+      cuda_adv_task_bin_offset_[slot].RawDataReadOnly(),
+      cuda_adv_bin_bounds_[slot].Size() > 0 ? cuda_adv_bin_bounds_[slot].RawDataReadOnly() : nullptr
+    };
+  }
 
   // Invalidate the cached per-leaf best-split entries of the given leaves (after a
   // forced split is applied, the parent's cached entry describes the pre-split leaf).
@@ -1056,6 +1100,11 @@ class CUDABestSplitFinder {
     const score_t* grad_scale,
     const score_t* hess_scale,
     const uint8_t num_bits_in_histogram_bins,
+    const double left_constraint_min,
+    const double left_constraint_max,
+    const double right_constraint_min,
+    const double right_constraint_max,
+    const int8_t monotone_type,
     CUDASplitInfo* out);
 
   void LaunchInvalidateLeafBestSplitKernel(const int left_leaf_index, const int right_leaf_index);
@@ -1220,6 +1269,8 @@ class CUDABestSplitFinder {
   void AllocateCatVectors(CUDASplitInfo* cuda_split_infos, uint32_t* cat_threshold_vec, int* cat_threshold_real_vec, size_t len);
 
   void LaunchAllocateCatVectorsKernel(CUDASplitInfo* cuda_split_infos, uint32_t* cat_threshold_vec, int* cat_threshold_real_vec, size_t len);
+
+  void LaunchAllocateForcedCatVectorsKernel(CUDASplitInfo* cuda_split_infos, uint32_t* cat_threshold_vec, int* cat_threshold_real_vec, size_t len);
 
   void LaunchInitCUDARandomKernel();
 
@@ -1396,6 +1447,16 @@ class CUDABestSplitFinder {
   CUDAVector<SplitFindTask> cuda_split_find_tasks_;
   // per-leaf device buffer for forced-split info
   CUDAVector<CUDASplitInfo> cuda_forced_split_info_;
+  CUDAVector<uint32_t> cuda_cat_threshold_forced_;
+  CUDAVector<int> cuda_cat_threshold_real_forced_;
+  // per-slot (0 = smaller, 1 = larger) advanced monotone bounds on device + async H2D staging
+  CUDAVector<CUDAAdvancedMonotoneBounds> cuda_adv_task_const_bounds_[2];
+  CUDAVector<int> cuda_adv_task_bin_offset_[2];
+  CUDAVector<CUDAAdvancedMonotoneBounds> cuda_adv_bin_bounds_[2];
+  std::vector<CUDAAdvancedMonotoneBounds> host_adv_task_const_bounds_[2];
+  std::vector<int> host_adv_task_bin_offset_[2];
+  std::vector<CUDAAdvancedMonotoneBounds> host_adv_bin_bounds_[2];
+  bool has_adv_monotone_bounds_[2] = {false, false};
   // maps inner feature index -> index of its first task in split_find_tasks_
   std::vector<int> feature_to_task_index_;
   CUDAVector<int8_t> cuda_is_feature_used_bytree_;

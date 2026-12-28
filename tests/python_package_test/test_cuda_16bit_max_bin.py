@@ -207,22 +207,23 @@ def test_cuda_16bit_special_modes_and_refusals():
         rmse = float(np.sqrt(np.mean((y - pred) ** 2)))
         assert rmse < y_std * 0.75, f"Special mode {extra} failed to learn: rmse={rmse} vs std={y_std}"
 
-    # High-cardinality categorical (> 256 stored bins) still cleanly refuses quantized training on CUDA,
-    # while succeeding in non-quantized global-memory mode even alongside max_bin=511 numericals.
+    # High-cardinality categorical (> 256 stored bins) is supported natively on CUDA in both
+    # quantized (fixedpoint) and non-quantized global-memory modes alongside max_bin=511 numericals.
     X_hc = np.column_stack([rng.standard_normal((n, 6)), rng.integers(0, 320, size=(n, 1))]).astype(np.float32)
-    with pytest.raises(flc.basic.FalcataError, match="categorical feature has more than 256"):
-        flc.train(
-            {
-                "objective": "regression",
-                "device_type": "cuda",
-                "max_bin": 511,
-                "quant_mode": "fixedpoint",
-                "use_quantized_grad": True,
-                "verbose": -1,
-            },
-            _make_dataset(X_hc, y, 511, cat_cols=[6]),
-            num_boost_round=5,
-        )
+    bst_hc_q = flc.train(
+        {
+            "objective": "regression",
+            "device_type": "cuda",
+            "max_bin": 511,
+            "quant_mode": "fixedpoint",
+            "use_quantized_grad": True,
+            "verbose": -1,
+        },
+        _make_dataset(X_hc, y, 511, cat_cols=[6]),
+        num_boost_round=5,
+    )
+    pred_hc_q = bst_hc_q.predict(X_hc)
+    assert np.all(np.isfinite(pred_hc_q))
     bst_hc = flc.train(
         {
             "objective": "regression",

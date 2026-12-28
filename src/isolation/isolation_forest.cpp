@@ -735,7 +735,21 @@ void FitIsolationForestEx(const float* data_row_major,
     (void)CheckedMulSize(total_nodes, static_cast<size_t>(model->oblique_num_features), "total_proj");
   }
 
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "FitIsolationForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "FitIsolationForest");
+#ifdef USE_METAL
+  // In device="auto" mode on Apple Silicon, route IsolationForest.fit to multi-core CPU
+  // (<= 1024 samples/tree stays in L1 cache and fits in sub-ms, with lazy GPU upload on first Metal score),
+  // unless num_trees is very large (>= 2000) with large subsamples where Metal GPU fit wins.
+  // Explicit device="metal" runs native GPU-resident FitIsolationForestMetal for max_samples <= 1024
+  // (falling back to CPU with an explicit warning when effective_samples > 1024).
+  if (resolved_dev == SpecializedDevice::kMetal && use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto)) {
+    if (model->effective_samples > kIsolationMaxSharedSamples ||
+        model->split_axis == kIsolationSplitSparseOblique ||
+        static_cast<int64_t>(num_trees) * static_cast<int64_t>(model->effective_samples) < 2000000LL) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif  // USE_METAL
 
   // Exact deterministic row samples & optional per-tree feature subsets shared by CPU, CUDA, and Metal.
   std::vector<int32_t> sample_rows;
@@ -746,16 +760,28 @@ void FitIsolationForestEx(const float* data_row_major,
 
 #ifdef USE_CUDA
   if (resolved_dev == SpecializedDevice::kCUDA) {
-    if (model->effective_samples > kIsolationMaxSharedSamples) {
-      Log::Fatal("CUDA IsolationForest supports max_samples <= %d (got %d); set max_samples <= %d or device_type=cpu.",
-                 kIsolationMaxSharedSamples, model->effective_samples, kIsolationMaxSharedSamples);
-    }
     FitIsolationForestCUDA(data_row_major, nrow, sample_rows.data(), tree_feat_ptr, eff_max_features, model.get());
     model->trained_on_cuda = true;
     *out_model = std::move(model);
     return;
   }
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal) {
+    if (model->effective_samples <= kIsolationMaxSharedSamples) {
+      FitIsolationForestMetal(data_row_major, nrow, sample_rows.data(), tree_feat_ptr,
+                              eff_max_features, EffectiveIFThreads(num_threads), model.get());
+      model->trained_on_cuda = false;
+      model->trained_on_metal = true;
+      model->host_synced = false;
+      *out_model = std::move(model);
+      return;
+    }
+    Log::Warning("Metal IsolationForest GPU fit supports max_samples <= %d (got %d); "
+                 "falling back to CPU fit (Metal scoring remains enabled).",
+                 kIsolationMaxSharedSamples, model->effective_samples);
+  }
+#endif  // USE_METAL
 
   model->left_child.assign(total_nodes, -1);
   model->right_child.assign(total_nodes, -1);
@@ -786,11 +812,6 @@ void FitIsolationForestEx(const float* data_row_major,
 
   model->host_synced = true;
   model->trained_on_cuda = false;
-#ifdef USE_METAL
-  if (resolved_dev == SpecializedDevice::kMetal) {
-    UploadIsolationForestMetal(*model);
-  }
-#endif  // USE_METAL
   *out_model = std::move(model);
 }
 
@@ -807,7 +828,7 @@ void ScoreIsolationForest(const IsolationForestModel& model,
   if (nrow < 0) {
     Log::Fatal("IsolationForest score requires nrow >= 0 (got %" PRId64 ").", nrow);
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "ScoreIsolationForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "ScoreIsolationForest");
   if (nrow == 0) {
     return;
   }
@@ -823,10 +844,17 @@ void ScoreIsolationForest(const IsolationForestModel& model,
   SyncIsolationForestToHostCUDA(model);
 #endif  // USE_CUDA
 #ifdef USE_METAL
+  if (resolved_dev == SpecializedDevice::kMetal && use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto)) {
+    const int64_t score_work = static_cast<int64_t>(nrow) * static_cast<int64_t>(model.num_trees);
+    if (!model.trained_on_metal && score_work < 400000LL) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
   if (resolved_dev == SpecializedDevice::kMetal) {
     ScoreIsolationForestMetal(model, data_row_major, nrow, out_scores);
     return;
   }
+  SyncIsolationForestToHostMetal(model);
 #endif  // USE_METAL
 
   const int32_t num_trees = model.num_trees;
@@ -1120,6 +1148,9 @@ void SerializeIsolationForest(const IsolationForestModel& model,
 #ifdef USE_CUDA
   SyncIsolationForestToHostCUDA(model);
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  SyncIsolationForestToHostMetal(model);
+#endif  // USE_METAL
 
   const size_t total_nodes = static_cast<size_t>(model.num_trees) * static_cast<size_t>(model.stride_nodes);
   CHECK_EQ(model.left_child.size(), total_nodes);

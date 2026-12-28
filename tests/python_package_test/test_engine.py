@@ -2578,7 +2578,6 @@ def generate_trainset_for_monotone_constraints_tests(x3_to_category=True):
     return lgb.Dataset(x, label=y, categorical_feature=categorical_features, free_raw_data=False)
 
 
-@pytest.mark.skipif(BuildInfo.has_cuda, reason="Monotone constraints are not yet supported by CUDA version")
 @pytest.mark.parametrize("test_with_categorical_variable", [True, False])
 def test_monotone_constraints(test_with_categorical_variable):
     def is_increasing(y):
@@ -2663,7 +2662,6 @@ def test_monotone_constraints(test_with_categorical_variable):
                 assert are_interactions_enforced(constrained_model, feature_sets)
 
 
-@pytest.mark.skipif(BuildInfo.has_cuda, reason="Monotone constraints are not yet supported by CUDA version")
 def test_monotone_penalty():
     def are_first_splits_non_monotone(tree, n, monotone_constraints):
         if n <= 0:
@@ -2706,7 +2704,6 @@ def test_monotone_penalty():
 
 
 # test if a penalty as high as the depth indeed prohibits all monotone splits
-@pytest.mark.skipif(BuildInfo.has_cuda, reason="Monotone constraints are not yet supported by CUDA version")
 def test_monotone_penalty_max():
     max_depth = 5
     monotone_constraints = [1, -1, 0]
@@ -2721,10 +2718,12 @@ def test_monotone_penalty_max():
         "monotone_penalty": penalization_parameter,
         "max_depth": max_depth,
         "gpu_use_dp": True,
+        "cuda_plan": "auto,nonquant_deterministic:on",
     }
     params_unconstrained_model = {
         "max_depth": max_depth,
         "gpu_use_dp": True,
+        "cuda_plan": "auto,nonquant_deterministic:on",
     }
 
     unconstrained_model = lgb.train(params_unconstrained_model, trainset_unconstrained_model, 10)

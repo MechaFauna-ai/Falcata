@@ -19,6 +19,8 @@ namespace Falcata {
 constexpr int32_t kIsolationSplitAxisAligned = 0;
 constexpr int32_t kIsolationSplitSparseOblique = 1;
 constexpr int32_t kIsolationMaxObliqueFeatures = 8;
+// Threshold below which CUDA IsolationForest uses the on-chip shared-memory cooperative fit kernel;
+// larger effective_samples transparently use a batched global-memory workspace kernel.
 constexpr int32_t kIsolationMaxSharedSamples = 1024;
 constexpr int32_t kIsolationMaxDepth = 30;
 
@@ -59,6 +61,9 @@ struct IsolationForestModel {
   int32_t stride_nodes = 0;
   int32_t device_id = 0;
   bool trained_on_cuda = false;
+#ifdef USE_METAL
+  bool trained_on_metal = false;
+#endif  // USE_METAL
   uint64_t seed = 42;
   double avg_path_length_psi = 1.0;
 
@@ -189,6 +194,16 @@ void ScoreIsolationForestCUDA(const IsolationForestModel& model,
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
+void FitIsolationForestMetal(const float* data_row_major,
+                             int64_t nrow,
+                             const int32_t* sample_rows,
+                             const int32_t* tree_features,
+                             int32_t eff_max_features,
+                             int32_t num_threads,
+                             IsolationForestModel* model);
+
+void SyncIsolationForestToHostMetal(const IsolationForestModel& model);
+
 void UploadIsolationForestMetal(const IsolationForestModel& model);
 
 void ScoreIsolationForestMetal(const IsolationForestModel& model,

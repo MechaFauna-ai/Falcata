@@ -34,7 +34,7 @@ struct FitManyParams {
   int bootstrap = 0;            // 1 = with-replacement bootstrap multiplicities per tree
   double max_features = 1.0;    // <=0: sqrt(F_avail); (0, 1]: fraction; >1: exact integer count
   int early_stopping_window = 0;  // >0: stop GBDT when rolling mean OOB improvement over W rounds <= 0
-  int device_type = 0;          // 0=auto, 1=cpu, 2=cuda
+  int device_type = 0;          // 0=auto, 1=cpu, 2=cuda, 3=metal
   int gpu_device_id = 0;
   int num_threads = 0;
   int keep_models = 0;
@@ -146,6 +146,14 @@ void RunFitManyCUDA(const FitManyBinnedMatrix& binned,
                     const FitManyParams& params,
                     FitManyOutput* output);
 #endif  // USE_CUDA
+
+#ifdef USE_METAL
+/*! \brief Run fit_many on Apple Silicon Metal with dynamic multi-slot batching and single-upload binned matrix. */
+void RunFitManyMetal(const FitManyBinnedMatrix& binned,
+                     const FitManyBatchInput& input,
+                     const FitManyParams& params,
+                     FitManyOutput* output);
+#endif  // USE_METAL
 
 /*! \brief Predict with a retained FitManyModelSet on a row-major float32 matrix X[n_rows, n_features]. */
 void PredictFitManyModelSet(const FitManyModelSet& model_set,

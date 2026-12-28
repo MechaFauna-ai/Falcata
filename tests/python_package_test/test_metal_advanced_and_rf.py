@@ -694,3 +694,153 @@ def test_metal_sparse_oblique_float64_large_offset_preserves_variation() -> None
     cpu_rmse = _rmse(y, pc)
     assert metal_rmse < 0.25 * const_rmse
     assert abs(metal_rmse - cpu_rmse) < 0.25
+
+
+@pytest.mark.parametrize("num_buckets", [12, 48, 64, 80])
+@pytest.mark.parametrize("mode", ["mean", "boltzmann", "directional", "directional_gain"])
+def test_metal_era_split_gpu_scoring_modes_and_fallback(num_buckets: int, mode: str) -> None:
+    """GPU era-split scoring (<=64 buckets) and >64 bucket CPU fallback must match CPU with exact determinism."""
+    rng = np.random.default_rng(1007 + num_buckets)
+    n, p = 2400, 10
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    X[::19, 0] = np.nan
+    X[::23, 1] = 0.0
+    era = (np.arange(n) * num_buckets // n).astype(np.int32)
+    y = (1.5 * np.nan_to_num(X[:, 0]) - X[:, 1] + 0.5 * X[:, 2] + rng.normal(scale=0.3, size=n)).astype(np.float32)
+
+    extra = {
+        "objective": "regression",
+        "era_split_mode": mode,
+        "era_split_buckets": num_buckets,
+        "era_split_min_eras": 2,
+        "era_split_beta": 1.5,
+        "era_split_directional_power": 2.0,
+        "monotone_constraints": [1, -1, 0, 0, 0, 0, 0, 0, 0, 0],
+        "feature_fraction_bynode": 0.8,
+        "zero_as_missing": num_buckets == 64,
+        "lambda_l1": 0.25,
+        "max_delta_step": 1.5,
+        "path_smooth": 1.0,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.12,
+    }
+    bm1 = _train(X, y, "metal", rounds=8, era=era, **extra)
+    bm2 = _train(X, y, "metal", rounds=8, era=era, **extra)
+    bc = _train(X, y, "cpu", rounds=8, era=era, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    root_m = bm1.dump_model()["tree_info"][0]["tree_structure"]
+    root_c = bc.dump_model()["tree_info"][0]["tree_structure"]
+    assert root_m["split_feature"] == root_c["split_feature"]
+    assert root_m["default_left"] == root_c["default_left"]
+    assert np.isclose(root_m["threshold"], root_c["threshold"], rtol=1e-6, atol=1e-6)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.03
+
+
+def test_metal_era_and_oblique_precision_and_range_edge_cases() -> None:
+    """Verify exact min_sum_hessian/min_gain boundaries, extreme gradient scales, and zero-beta Boltzmann parity."""
+    # 1. Exact double min_sum_hessian_in_leaf=1e-3 boundary (float32 1e-3 rounds up to 0.0010000000475)
+    n_h = 520
+    X_h = np.concatenate([np.zeros((n_h // 2, 2)), np.ones((n_h // 2, 2))]).astype(np.float32)
+    y_h = np.concatenate([-np.ones(n_h // 2), np.ones(n_h // 2)]).astype(np.float32)
+    w_h = np.full(n_h, np.float32(1.0 / 260000.0), dtype=np.float32)
+    era_h = np.tile(np.array([0, 1], dtype=np.int32), n_h // 2)
+    for extra in (
+        {"era_split_mode": "mean", "era_split_buckets": 2},
+        {"split_axis": "sparse_oblique", "sparse_oblique_split_mode": "histogram"},
+    ):
+        bm = _train(
+            X_h,
+            y_h,
+            "metal",
+            rounds=1,
+            weight=w_h,
+            era=era_h if "era_split_mode" in extra else None,
+            min_data_in_leaf=1,
+            min_sum_hessian_in_leaf=1e-3,
+            **extra,
+        )
+        assert bm.dump_model()["tree_info"][0]["num_leaves"] == 2
+
+    # 2. Extreme gradient scale (±1e16 targets -> |sum_g| > 2e19 would overflow fp32 g^2 without fallback guard)
+    n_big = 1024
+    X_big = np.concatenate([np.zeros((n_big // 2, 2)), np.ones((n_big // 2, 2))]).astype(np.float32)
+    y_big = np.concatenate([-np.full(n_big // 2, 1e16), np.full(n_big // 2, 1e16)]).astype(np.float64)
+    era_big = np.tile(np.array([0, 1], dtype=np.int32), n_big // 2)
+    for extra in (
+        {"era_split_mode": "mean", "era_split_buckets": 2},
+        {"split_axis": "sparse_oblique", "sparse_oblique_split_mode": "histogram"},
+    ):
+        bm = _train(
+            X_big,
+            y_big,
+            "metal",
+            rounds=1,
+            era=era_big if "era_split_mode" in extra else None,
+            min_data_in_leaf=1,
+            **extra,
+        )
+        assert bm.dump_model()["tree_info"][0]["num_leaves"] == 2
+
+    # 3. Exact min_gain_to_split boundary must never accept negative reconstructed net gain
+    X_g = np.concatenate([np.zeros((20, 1)), np.ones((20, 1))]).astype(np.float32)
+    y_g = np.concatenate([-np.full(20, 1.9, dtype=np.float32), np.full(20, 1.9, dtype=np.float32)])
+    era_g = np.tile(np.array([0, 1], dtype=np.int32), 20)
+    bm_g = _train(
+        X_g,
+        y_g,
+        "metal",
+        rounds=1,
+        era=era_g,
+        era_split_mode="mean",
+        era_split_buckets=2,
+        min_data_in_leaf=1,
+        min_gain_to_split=144.4,
+    )
+    assert bm_g.dump_model()["tree_info"][0]["num_leaves"] == 1
+
+    # 4. Boltzmann with era_split_beta=0 must match mean mode bit-for-bit
+    rng = np.random.default_rng(1009)
+    X_b = rng.normal(size=(800, 6)).astype(np.float32)
+    y_b = (X_b[:, 0] - 0.5 * X_b[:, 1] + rng.normal(scale=0.3, size=800)).astype(np.float32)
+    era_b = (np.arange(800) * 8 // 800).astype(np.int32)
+    bm_mean = _train(X_b, y_b, "metal", rounds=5, era=era_b, era_split_mode="mean", era_split_buckets=8)
+    bm_b0 = _train(
+        X_b, y_b, "metal", rounds=5, era=era_b, era_split_mode="boltzmann", era_split_buckets=8, era_split_beta=0.0
+    )
+    assert _md5_trees(bm_mean) == _md5_trees(bm_b0)
+
+
+def test_metal_sparse_oblique_large_mhld_parallel_and_gpu_score() -> None:
+    """Multi-block oblique minmax, GPU 128-bin scorer, and parallel MHLD (>4096 rows) must be deterministic and match CPU."""
+    rng = np.random.default_rng(1008)
+    n, p = 5000, 14
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    X[::37, 2] = np.nan
+    y = (X[:, 0] - 0.8 * X[:, 1] + 0.6 * np.nan_to_num(X[:, 2]) + rng.normal(scale=0.3, size=n)).astype(np.float32)
+
+    extra = {
+        "objective": "regression",
+        "split_axis": "sparse_oblique",
+        "sparse_oblique_weights": "mhld",
+        "sparse_oblique_split_mode": "histogram",
+        "sparse_oblique_mhld_max_features": 12,
+        "num_leaves": 15,
+        "max_depth": 5,
+        "min_data_in_leaf": 25,
+        "learning_rate": 0.12,
+    }
+    bm1 = _train(X, y, "metal", rounds=8, **extra)
+    bm2 = _train(X, y, "metal", rounds=8, **extra)
+    bc = _train(X, y, "cpu", rounds=8, **extra)
+
+    assert _md5_trees(bm1) == _md5_trees(bm2)
+    pm = bm1.predict(X, device="cpu")
+    pc = bc.predict(X, device="cpu")
+    assert np.all(np.isfinite(pm))
+    assert abs(_rmse(y, pm) - _rmse(y, pc)) < 0.03

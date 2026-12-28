@@ -397,7 +397,7 @@ import falcata as flc
 
 clf = flc.IsolationForest(
     n_estimators=300,
-    max_samples=256,              # exact without-replacement Floyd sampling (<= 1024 on CUDA)
+    max_samples=256,              # exact without-replacement Floyd sampling (arbitrary size on CPU & CUDA)
     max_depth=None,               # defaults to ceil(log2(effective_samples)), up to 30
     min_samples_leaf=1,           # enforced on both children
     split_axis="sparse_oblique",  # "axis_aligned" or "sparse_oblique"

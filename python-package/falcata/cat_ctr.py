@@ -461,15 +461,6 @@ class CatCTRPool:
         eff_device = self.device if device is None else device
         eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
         use_cuda, resolved_gpu_id = _resolve_ctr_device(eff_device, eff_gpu_id)
-        if use_cuda == 1:
-            if fold_ids is not None or self.max_rsfc_specs > 0 or self.max_order == 0:
-                if eff_device.strip().lower() in ("cuda", "gpu"):
-                    raise FalcataError(
-                        "CatCTRPool GPU segmented prefix scan currently supports Ordered Target Statistics "
-                        "(fold_ids=None, max_rsfc_specs=0, max_order in {'auto', 1, 2}); use device='cpu' for "
-                        "fold-OOF or RSFC."
-                    )
-                use_cuda = 0
         is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if is_df:
             X_mat, detected_cats, recorded_cats = _encode_dataframe_for_ctr(X)

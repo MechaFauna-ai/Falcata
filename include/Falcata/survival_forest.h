@@ -367,6 +367,7 @@ void PredictSurvivalForestCurveMetal(const SurvivalForestModel& model,
                                      int64_t nrow,
                                      int32_t ncol,
                                      bool survival_mode,
+                                     int32_t num_threads,
                                      double* out_curve);
 #endif  // USE_METAL
 
