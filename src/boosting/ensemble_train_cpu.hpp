@@ -16,8 +16,8 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
-#include <cctype>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
