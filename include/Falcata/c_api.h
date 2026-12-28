@@ -6114,6 +6114,34 @@ FALCATA_C_EXPORT int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
                                                 char** out_buf);
 
 /*!
+ * \brief Export a booster as a text model for stock LightGBM (4.x) in a library-owned buffer.
+ *
+ * Succeeds only when LightGBM predicts the model as Falcata does. Fails, with the reason in ``FLC_GetLastError``,
+ * for sparse oblique splits, vector or linear leaves, embedded CatCTR / Feature / Oblique pools, composite models, and
+ * objectives LightGBM does not have or whose output it converts differently (``class_share`` forests).
+ * Parameters LightGBM does not know are left out, and ``device_type`` is written as ``cpu``.
+ * The buffer is NUL-terminated. Free ``*out_buf`` with ``FLC_FreeOwnedBuffer``.
+ *
+ * \param handle Handle of booster
+ * \param start_iteration Start index of the iteration that should be exported
+ * \param num_iteration Number of iterations to export (``<= 0`` exports all iterations)
+ * \param feature_importance_type Type of feature importance to write (``C_API_FEATURE_IMPORTANCE_SPLIT`` or ``_GAIN``)
+ * \param[out] out_len Length of the text in bytes, without the NUL terminator
+ * \param[out] out_buf Newly allocated text model (free with ``FLC_FreeOwnedBuffer``)
+ * \param[out] out_warnings Newly allocated text, one line for each thing other than the predictions that LightGBM gets
+ *                          wrong for this model, such as NaN feature contributions; empty if there is none (free with
+ *                          ``FLC_FreeOwnedBuffer``). NULL logs them as warnings instead, which ``verbosity=-1`` hides
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterExportLightGBMOwned(BoosterHandle handle,
+                                                    int start_iteration,
+                                                    int num_iteration,
+                                                    int feature_importance_type,
+                                                    int64_t* out_len,
+                                                    char** out_buf,
+                                                    char** out_warnings);
+
+/*!
  * \brief Turn the feature contributions of a prediction into contributions of the columns the caller passes in, on the
  *        scale the model's output transform is applied to.
  *

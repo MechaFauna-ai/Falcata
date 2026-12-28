@@ -1633,6 +1633,26 @@ class FalcataModel(_FalcataModelBase):
             raise FalcataNotFittedError("No booster found. Need to call fit beforehand.")
         return self._Booster  # type: ignore[return-value]
 
+    def to_lightgbm(self) -> Any:
+        """Convert the fitted model to a stock ``lightgbm.Booster``. See ``Booster.to_lightgbm``.
+
+        Returns
+        -------
+        booster : lightgbm.Booster
+            The converted model. For a classifier its ``predict()`` returns probabilities.
+        """
+        booster = self.booster_
+        params = self.get_params()
+        early_stop = (params.get(name) for name in _ConfigAliases.get("pred_early_stop"))
+        if self._compressed_model is not None or any(
+            str(v).strip(" \"'").lower() not in ("", "none", "false", "-") for v in early_stop
+        ):
+            raise FalcataError(
+                "This estimator predicts with a compressed model or with pred_early_stop, a converted model does not. "
+                "Use estimator.booster_.to_lightgbm() to convert the full model."
+            )
+        return booster.to_lightgbm()
+
     @property
     def evals_result_(self) -> _EvalResultDict:
         """:obj:`dict`: The evaluation results if validation sets have been specified."""
@@ -2654,3 +2674,12 @@ class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
     def predict(self, X: Any) -> np.ndarray:
         X_val = self._validate_score_input(X)
         return self._impl_.predict(X_val)
+
+
+# LightGBM's names, for code written as 'from lightgbm.sklearn import LGBMClassifier'
+LGBMModel = FalcataModel
+LGBMRegressor = FalcataRegressor
+LGBMClassifier = FalcataClassifier
+LGBMRanker = FalcataRanker
+LGBMNotFittedError = FalcataNotFittedError
+_LGBMModelBase = _FalcataModelBase  # MLflow's autolog reads it

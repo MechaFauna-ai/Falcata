@@ -377,6 +377,10 @@ class Booster {
                          const std::string& model_name,
                          bool raw_score) const;
 
+  std::string ExportLightGBMModel(int start_iteration, int num_iteration,
+                                  int feature_importance_type,
+                                  std::vector<std::string>* warnings) const;
+
   void LoadModelFromBinary(const char* buffer, size_t len);
 
   void LoadModelFromXGBoostJson(const char* buffer, size_t len,

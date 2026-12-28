@@ -1344,6 +1344,13 @@ std::string Booster::ExportPmml(int start_iteration, int num_iteration,
   return boosting_->ExportPmml(start_iteration, num_iteration, model_name, raw_score);
 }
 
+std::string Booster::ExportLightGBMModel(int start_iteration, int num_iteration,
+                                         int feature_importance_type,
+                                         std::vector<std::string>* warnings) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->ExportLightGBMModel(start_iteration, num_iteration, feature_importance_type, warnings);
+}
+
 void Booster::LoadModelFromBinary(const char* buffer, size_t len) {
   InvalidateDevicePredictor();
   if (len >= 4 && std::memcmp(buffer, CompositeBoosting::kBinaryMagic, 4) == 0) {
@@ -2353,6 +2360,41 @@ int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
   std::unique_ptr<char[]> owned(new char[payload.size()]);
   if (!payload.empty()) {
     std::memcpy(owned.get(), payload.data(), payload.size());
+  }
+  *out_len = static_cast<int64_t>(payload.size());
+  *out_buf = owned.release();
+  API_END();
+}
+
+int FLC_BoosterExportLightGBMOwned(BoosterHandle handle,
+                                   int start_iteration,
+                                   int num_iteration,
+                                   int feature_importance_type,
+                                   int64_t* out_len,
+                                   char** out_buf,
+                                   char** out_warnings) {
+  API_BEGIN();
+  if (out_warnings != nullptr) *out_warnings = nullptr;
+  if (out_len != nullptr) *out_len = 0;
+  if (out_buf != nullptr) *out_buf = nullptr;
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_buf);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  std::vector<std::string> warnings;
+  const std::string payload =
+      ref_booster->ExportLightGBMModel(start_iteration, num_iteration, feature_importance_type, &warnings);
+  std::unique_ptr<char[]> owned(new char[payload.size() + 1]);
+  std::memcpy(owned.get(), payload.c_str(), payload.size() + 1);
+  if (out_warnings != nullptr) {
+    const std::string joined = Falcata::Common::Join(warnings, "\n");
+    std::unique_ptr<char[]> owned_warnings(new char[joined.size() + 1]);
+    std::memcpy(owned_warnings.get(), joined.c_str(), joined.size() + 1);
+    *out_warnings = owned_warnings.release();
+  } else {
+    for (const auto& warning : warnings) {
+      Log::Warning("%s", warning.c_str());
+    }
   }
   *out_len = static_cast<int64_t>(payload.size());
   *out_buf = owned.release();

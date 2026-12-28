@@ -5,7 +5,11 @@ Contributors: https://github.com/MechaFauna-ai/Falcata/graphs/contributors.
 """
 
 import importlib as _importlib
+import sys as _sys
+from importlib.machinery import ModuleSpec as _ModuleSpec
+from importlib.util import find_spec as _find_spec
 from pathlib import Path
+from types import ModuleType as _ModuleType
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any as _Any
 from typing import Dict as _Dict
@@ -174,6 +178,8 @@ def __getattr__(name: str) -> _Any:
     except ImportError as err:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from err
     value = module if attr is None else getattr(module, attr)
+    if module_name in _LAZY_ATTRS:  # the import has just put the module in the place of the function ranger()
+        globals()[module_name] = getattr(module, _LAZY_ATTRS[module_name][1] or module_name)
     globals()[name] = value
     return value
 
@@ -181,6 +187,58 @@ def __getattr__(name: str) -> _Any:
 def __dir__() -> _List[str]:
     return sorted(set(globals()) | _LAZY_SUBMODULES | set(_LAZY_ATTRS))
 
+
+class _FalcataModule(_ModuleType):
+    """Module type that lets ``sys.modules["lightgbm"] = falcata`` stand in for LightGBM.
+
+    Some tools read ``lightgbm.__dict__[name]`` for each name in ``__all__``, which skips the module
+    ``__getattr__`` above. Only while falcata stands in for LightGBM, ``__dict__`` loads the lazy names first.
+    """
+
+    @property
+    def __dict__(self) -> _Dict[str, _Any]:  # type: ignore[override]
+        names = _ModuleType.__dict__["__dict__"].__get__(self)  # type: ignore[index]
+        if _sys.modules.get("lightgbm") is self:
+            for name in names.get("__all__", ()):
+                if name not in names:
+                    getattr(self, name, None)
+        return names
+
+    def __reduce__(self) -> _Any:
+        # cloudpickle and joblib pickle a plain module by name, but not a subclass of the module type
+        return _importlib.import_module, (self.__name__,)
+
+
+class _LightGBMSubmoduleFinder:
+    """Resolve ``lightgbm.<submodule>`` to ``falcata.<submodule>`` while falcata stands in for LightGBM.
+
+    Python would otherwise load a second copy of the submodule, whose classes are not falcata's.
+    """
+
+    @staticmethod
+    def find_spec(fullname: str, path: _Any = None, target: _Any = None) -> _Any:
+        if not fullname.startswith("lightgbm.") or "lightgbm" not in _sys.modules:
+            return None
+        if _sys.modules["lightgbm"] is not _sys.modules.get(__name__):
+            return None
+        if _find_spec(__name__ + fullname[len("lightgbm") :]) is None:
+            return None
+        return _ModuleSpec(fullname, _LightGBMSubmoduleFinder)  # type: ignore[arg-type]
+
+    @staticmethod
+    def create_module(spec: _Any) -> _Any:
+        module = _importlib.import_module(__name__ + spec.name[len("lightgbm") :])
+        spec.loader_state = module.__spec__
+        return module
+
+    @staticmethod
+    def exec_module(module: _Any) -> None:
+        # the submodule has run already; only give it back its own spec, which the import system replaced
+        module.__spec__ = module.__spec__.loader_state
+
+
+_sys.modules[__name__].__class__ = _FalcataModule
+_sys.meta_path.insert(0, _LightGBMSubmoduleFinder)  # type: ignore[arg-type]
 
 __version__, _VERSION_SOURCE, _VERSION_FILE = _resolve_version_info(Path(__file__).resolve().parent)
 

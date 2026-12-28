@@ -18,6 +18,7 @@
 #include <string>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -645,6 +646,10 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
     auto prefix_clone = Clone(0, num_iteration);
     return prefix_clone->SaveModelToString(0, -1, feature_importance_type);
   }
+  return CurrentModelToString(start_iteration, num_iteration, feature_importance_type);
+}
+
+std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, int feature_importance_type) const {
   FlushLazyShrinkage();
   auto append_joined_strings = [](const std::vector<std::string>& strs, std::string* out) {
     for (size_t i = 0; i < strs.size(); ++i) {
@@ -837,6 +842,172 @@ std::string GBDT::SaveModelToString(int start_iteration, int num_iteration, int 
   }
   result.append(footer);
   return result;
+}
+
+namespace {
+
+// Parameters stock LightGBM 4.x reads from a model file. It warns about every other one. The parameters that list
+// columns (label_column, categorical_feature, interaction_constraints, ...) are left out: they matter for training only,
+// and LightGBM writes broken JSON for some of their forms. For the same reason FilterLightGBMParameters drops values
+// with a backslash or a quote, such as Windows paths.
+const std::unordered_set<std::string>& LightGBMParameters() {
+  static const std::unordered_set<std::string> kNames = {
+    "alpha", "auc_mu_weights", "bagging_by_query", "bagging_fraction", "bagging_freq", "bagging_seed",
+    "bin_construct_sample_cnt", "boost_from_average", "boosting", "cat_l2", "cat_smooth",
+    "cegb_penalty_feature_coupled", "cegb_penalty_feature_lazy", "cegb_penalty_split", "cegb_tradeoff", "data",
+    "data_random_seed", "data_sample_strategy", "deterministic", "device_type", "drop_rate", "drop_seed",
+    "early_stopping_min_delta", "early_stopping_round", "enable_bundle", "eval_at", "extra_seed", "extra_trees",
+    "fair_c", "feature_contri", "feature_fraction", "feature_fraction_bynode", "feature_fraction_seed",
+    "feature_pre_filter", "first_metric_only", "force_col_wise", "force_row_wise", "forcedbins_filename",
+    "forcedsplits_filename", "gpu_device_id", "gpu_device_id_list", "gpu_platform_id", "gpu_use_dp",
+    "header", "histogram_pool_size", "is_enable_sparse", "is_unbalance",
+    "label_gain", "lambda_l1", "lambda_l2", "lambdarank_norm",
+    "lambdarank_position_bias_regularization", "lambdarank_truncation_level", "learning_rate", "linear_lambda",
+    "linear_tree", "local_listen_port", "machine_list_filename", "machines", "max_bin", "max_bin_by_feature",
+    "max_cat_threshold", "max_cat_to_onehot", "max_delta_step", "max_depth", "max_drop", "metric", "min_data_in_bin",
+    "min_data_in_leaf", "min_data_per_group", "min_gain_to_split", "min_sum_hessian_in_leaf", "monotone_constraints",
+    "monotone_constraints_method", "monotone_penalty", "multi_error_top_k", "neg_bagging_fraction", "num_class",
+    "num_gpu", "num_grad_quant_bins", "num_iterations", "num_leaves", "num_machines", "num_threads", "objective",
+    "objective_seed", "other_rate", "parser_config_file", "path_smooth", "poisson_max_delta_step",
+    "pos_bagging_fraction", "pre_partition", "precise_float_parser", "quant_train_renew_leaf", "refit_decay_rate",
+    "reg_sqrt", "saved_feature_importance_type", "scale_pos_weight", "seed", "sigmoid", "skip_drop",
+    "stochastic_rounding", "time_out", "top_k", "top_rate", "tree_learner", "tweedie_variance_power", "two_round",
+    "uniform_drop", "use_missing", "use_quantized_grad", "valid", "verbosity", "xgboost_dart_mode",
+    "zero_as_missing",
+  };
+  return kNames;
+}
+
+// Objectives whose model line stock LightGBM parses and whose output it converts as Falcata does.
+bool IsLightGBMObjective(const std::string& name) {
+  static const std::unordered_set<std::string> kNames = {
+    "regression", "regression_l1", "quantile", "huber", "fair", "poisson", "mape", "gamma", "tweedie", "binary",
+    "multiclass", "multiclassova", "cross_entropy", "cross_entropy_lambda", "lambdarank", "rank_xendcg",
+  };
+  return kNames.count(name) > 0;
+}
+
+// Keep the "[name: value]" lines LightGBM knows, make the model loadable on a CPU-only LightGBM build, and name the
+// objective as the model does (focal loss is a parameter of Falcata's binary objective).
+std::string FilterLightGBMParameters(const std::string& section, const std::string& objective) {
+  std::string out;
+  for (const auto& line : Common::Split(section.c_str(), '\n')) {
+    const size_t colon = line.find(": ");
+    if (line.empty() || line.front() != '[' || colon == std::string::npos) {
+      continue;
+    }
+    const std::string name = line.substr(1, colon - 1);
+    if (name == "device_type") {
+      out += "[device_type: cpu]\n";
+    } else if (name == "objective" && !objective.empty()) {
+      out += "[objective: " + objective + "]\n";
+    } else if (name == "data_sample_strategy" && line.find("bagging") == std::string::npos &&
+               line.find("goss") == std::string::npos) {
+      continue;
+    } else if (LightGBMParameters().count(name) > 0 && line.find_first_of("\\\"") == std::string::npos) {
+      out += line + "\n";
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string GBDT::ExportLightGBMModel(int start_iteration, int num_iteration, int feature_importance_type,
+                                      std::vector<std::string>* warnings) const {
+  const char* kPrefix = "Stock LightGBM cannot represent this model:";
+  if (cat_ctr_pool_ != nullptr || feature_pool_ != nullptr || oblique_pool_ != nullptr) {
+    Log::Fatal("%s it computes extra features inside the model (CatCTRPool, FeaturePool or ObliquePool), as "
+               "DiverseEnsemble does. export_onnx() and export_pmml() support some of these models.", kPrefix);
+  }
+  if (vector_leaf_mode_ || leaf_value_dim_ > 1) {
+    Log::Fatal("%s its leaves hold one value per output (vector_leaf).", kPrefix);
+  }
+  std::string objective;
+  if (objective_function_ != nullptr) {
+    objective = objective_function_->GetName();
+    if (!IsLightGBMObjective(objective)) {
+      Log::Fatal("%s LightGBM has no objective '%s'.", kPrefix, objective.c_str());
+    }
+    if (objective_function_->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kNormalize) {
+      Log::Fatal("%s its leaves hold class shares, to which LightGBM would apply a softmax.", kPrefix);
+    }
+  }
+  const auto model_range = ClampModelIterationRange(
+      models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  if (model_range.first >= model_range.second) {
+    Log::Fatal("%s it has no trees in the requested iteration range.", kPrefix);
+  }
+  FlushLazyShrinkage();
+  bool has_empty_leaf = false;
+  double max_margin = 0.0;
+  for (int i = model_range.first; i < model_range.second; ++i) {
+    double max_leaf = -std::numeric_limits<double>::infinity();
+    for (int leaf = 0; leaf < models_[i]->num_leaves(); ++leaf) {
+      has_empty_leaf |= models_[i]->num_leaves() > 1 && models_[i]->data_count(~leaf) <= 0;
+      max_leaf = std::max(max_leaf, models_[i]->LeafOutput(leaf));
+      if (models_[i]->is_linear() && !models_[i]->LeafFeatures(leaf).empty()) {
+        Log::Fatal("%s it has linear leaves. LightGBM predicts them differently for infinite feature values and "
+                   "values beyond the float32 range, where Falcata uses the leaf's constant.", kPrefix);
+      }
+    }
+    max_margin += max_leaf;
+    if (models_[i]->num_oblique() > 0) {
+      Log::Fatal("%s it has sparse oblique splits.", kPrefix);
+    }
+    if (models_[i]->leaf_value_dim() > 1) {
+      Log::Fatal("%s its leaves hold one value per output (vector_leaf).", kPrefix);
+    }
+  }
+  if (average_output_) {
+    max_margin /= static_cast<double>(model_range.second - model_range.first) / num_tree_per_iteration_;
+  }
+  // LightGBM computes log(1 + exp(margin)), which is infinite from a margin of about 709
+  if (objective == "cross_entropy_lambda" && !(max_margin < 700.0)) {
+    Log::Fatal("%s its cross_entropy_lambda margins can be large enough for LightGBM to predict infinity.", kPrefix);
+  }
+  const auto needs_escape = [](char c) { return c == '\\' || static_cast<unsigned char>(c) < 0x20; };
+  for (const auto& name : feature_names_) {
+    if (name.find_first_not_of('=') == std::string::npos) {
+      Log::Fatal("%s LightGBM cannot read a feature name made of '=' only.", kPrefix);
+    }
+  }
+  for (const auto& name : feature_names_) {
+    if (std::any_of(name.begin(), name.end(), needs_escape) ||
+        (!name.empty() && (name.front() == '=' || name.back() == '='))) {
+      warnings->push_back(
+          "A feature name has a backslash or a control character, or starts or ends with '=': LightGBM's model text "
+          "and its dump_model(), which SHAP and dtreeviz read, do not keep such names. Rename the feature.");
+      break;
+    }
+  }
+  if (falb_without_diagnostics_) {
+    warnings->push_back(
+        "The model was loaded from a FALB file without split gains: LightGBM predicts it correctly, but reports a "
+        "feature importance of 0 for every feature. Save it with with_diagnostics=true.");
+  }
+  if (falb_without_stats_) {
+    warnings->push_back(
+        "The model was loaded from a FALB file without tree statistics: LightGBM predicts it correctly, but feature "
+        "contributions (SHAP values) need them. Save it with with_stats=true.");
+  } else if (has_empty_leaf) {
+    warnings->push_back(
+        "The model has leaves that no training row reached, as oblivious trees often do: LightGBM predicts it "
+        "correctly, but returns NaN feature contributions (SHAP values). Falcata's pred_contrib handles them.");
+  }
+
+  // the trees as predict() uses them: SaveModelToString gives a prefix of a Nesterov booster in training other weights
+  std::string text = CurrentModelToString(start_iteration, num_iteration, feature_importance_type);
+  const std::string begin_mark = "\nparameters:\n";
+  const size_t begin = text.find(begin_mark, text.find("\nend of trees\n"));
+  if (begin != std::string::npos) {
+    const size_t body = begin + begin_mark.size();
+    const size_t end = text.find("\nend of parameters\n", body);
+    if (end != std::string::npos) {
+      text.replace(body, end - body, FilterLightGBMParameters(text.substr(body, end - body), objective));
+    }
+  }
+  return text;
 }
 
 bool GBDT::SaveModelToFile(int start_iteration, int num_iteration, int feature_importance_type, const char* filename) const {
