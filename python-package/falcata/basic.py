@@ -5291,10 +5291,10 @@ def _refit_target_to_numpy(target: _FALCATA_LabelType) -> np.ndarray:
         return np.ravel(_pandas_to_numpy(target, target_dtype=np.float32))
     if isinstance(target, (np.ndarray, pd_Series, list)):
         return _list_to_1d_numpy(data=target, dtype=np.float32, name="target")
-    if not hasattr(target, "to_numpy") and hasattr(target, "__arrow_c_stream__"):
+    if not hasattr(target, "to_numpy") and _is_arrow_object(target):
         import pyarrow as pa  # noqa: PLC0415
 
-        target = pa.chunked_array(target)
+        target = pa.chunked_array(target) if hasattr(target, "__arrow_c_stream__") else pa.array(target)
     if _is_arrow_object(target) and hasattr(target, "to_numpy"):
         try:
             target = target.to_numpy(zero_copy_only=False)  # booleans and nulls need a copy
@@ -10256,7 +10256,7 @@ class Booster:
     @staticmethod
     def _refits_on_cuda(params: Dict[str, Any]) -> bool:
         device = _choose_param_value(main_param_name="device_type", params=params, default_value=None)["device_type"]
-        return _resolve_device_type(device) == "cuda"
+        return _resolve_device_type(device) in ("cuda", "gpu")
 
     def _refit_leaf_preds(
         self,
@@ -10458,7 +10458,10 @@ class Booster:
             to train one further, pass it to ``train`` as ``init_model``.
         """
         self._check_refit_supported()
-        if self._network or self.params.get("machines"):
+        network = {**self.params, **(dataset_params or {})}
+        machines = _choose_param_value("machines", network, None)["machines"]
+        num_machines = _choose_param_value("num_machines", network, 1)["num_machines"]
+        if self._network or machines or int(num_machines) > 1:
             raise FalcataError("refit_many() does not support distributed learning; call refit() for each target.")
         if isinstance(targets, pd_DataFrame):
             targets = [targets.iloc[:, i] for i in range(targets.shape[1])]
@@ -10533,13 +10536,15 @@ class Booster:
                 )
             )
         else:
-            leaf_preds = self._refit_leaf_preds(data, params, validate_features, kwargs)
+            # a snapshot, as the native call takes one: another thread may change this Booster between the two steps
+            source = deepcopy(self)
+            leaf_preds = source._refit_leaf_preds(data, params, validate_features, kwargs)
             nrow, ncol = leaf_preds.shape
             leaf_preds = leaf_preds.reshape(-1)
             ptr_leaves, _, _ = _c_int_array(leaf_preds)
             _safe_call(
                 _LIB.FLC_BoosterRefitMany(
-                    self._handle,
+                    source._handle,
                     ptr_leaves,
                     ctypes.c_int32(nrow),
                     ctypes.c_int32(ncol),

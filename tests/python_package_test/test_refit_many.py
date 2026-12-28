@@ -166,7 +166,17 @@ def test_target_containers():
             def __arrow_c_stream__(self, requested_schema=None):
                 return self.array.__arrow_c_stream__(requested_schema)
 
-        for arrow in (flags, nulls, [Stream(t) for t in nulls]):
+        class Array:  # the same for one array
+            def __init__(self, array):
+                self.array = array
+
+            def __len__(self):
+                return len(self.array)
+
+            def __arrow_c_array__(self, requested_schema=None):
+                return self.array.__arrow_c_array__(requested_schema)
+
+        for arrow in (flags, nulls, [Stream(t) for t in nulls], [Array(t) for t in nulls]):
             for a, b in zip(model.refit_many(X, arrow), [model.refit(X, t) for t in arrow], strict=True):
                 np.testing.assert_array_equal(a.predict(X), b.predict(X))
     except ImportError:
@@ -310,6 +320,9 @@ def test_validation():
         model.refit_many(X, y)
     with pytest.raises(FalcataError, match="number of features"):
         model.refit_many(X[:, :-1], [y])
+    for network in ({"machines": "localhost:12400"}, {"workers": "localhost:12400"}, {"num_machines": 2}):
+        with pytest.raises(FalcataError, match="distributed"):
+            model.refit_many(X, [y], dataset_params=network)
     frame = pd.DataFrame(X, columns=list("abcdef"))
     named = flc.train(_params("cpu"), flc.Dataset(frame, y), 2)
     with pytest.raises(FalcataError, match="at position 0"):
