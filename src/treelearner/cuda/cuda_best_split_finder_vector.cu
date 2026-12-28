@@ -172,12 +172,25 @@ __device__ __forceinline__ uint32_t VecWarpSlotIdx(const uint32_t pos) {
   }
 }
 
+// Bin 0 is not stored when it is the most frequent one (mfb_offset 1). A forward scan restores it from the totals, and
+// position i then stands for bin i, unless bin 0 holds the missing values (zero_as_missing), which the scan leaves out.
+__device__ __forceinline__ bool VecRestoresHead(const SplitFindTask* task) {
+  return !task->reverse && task->mfb_offset == 1 &&
+    (task->na_as_missing || (task->skip_default_bin && task->default_bin != 0u));
+}
+
+// The missing bin a restoring scan skips, as an index into the stored bins (bin b is stored at b - 1), or -1. Its sums
+// belong to neither the prefixes nor bin 0. scan_cap: the scan's positions; a later bin is the scan's separate tail.
+__device__ __forceinline__ int VecSkippedStoredBin(const SplitFindTask* task, const uint32_t scan_cap) {
+  return task->skip_default_bin && task->default_bin < scan_cap ? static_cast<int>(task->default_bin) - 1 : -1;
+}
+
 __device__ __forceinline__ uint32_t VecThresholdFromPos(
-    const SplitFindTask* task, const bool reverse, const bool na_missing_head,
+    const SplitFindTask* task, const bool reverse, const bool restore_head,
     const uint32_t pos) {
   return reverse ?
     static_cast<uint32_t>(task->num_bin - 2u - pos) :
-    (na_missing_head ? pos : static_cast<uint32_t>(pos + task->mfb_offset));
+    (restore_head ? pos : static_cast<uint32_t>(pos + task->mfb_offset));
 }
 
 // Warp-wide best-(gain, pos) reduction for numerical threshold scans.
@@ -657,15 +670,16 @@ __device__ void FindBestSplitsVectorInner(
   bool threshold_found = false;
   uint32_t threshold_value = 0;
   const bool reverse = task->reverse;
+  const bool restore_head = VecRestoresHead(task);
   const bool skip_sum = reverse ?
     (task->skip_default_bin && (task->num_bin - 1 - threadIdx_x) == static_cast<int>(task->default_bin)) :
-    (task->skip_default_bin && (threadIdx_x + task->mfb_offset) == static_cast<int>(task->default_bin));
+    (task->skip_default_bin &&
+     (threadIdx_x + (restore_head ? 0 : task->mfb_offset)) == static_cast<int>(task->default_bin));
   const uint32_t feature_num_bin_minus_offset = task->num_bin - task->mfb_offset;
-  const bool na_missing_head = (!reverse && task->na_as_missing && task->mfb_offset == 1);
   int read_bin = -1;
   if (!reverse) {
-    if (na_missing_head) {
-      if (threadIdx_x < static_cast<uint32_t>(task->num_bin) && threadIdx_x > 0) {
+    if (restore_head) {
+      if (threadIdx_x < static_cast<uint32_t>(task->num_bin) && threadIdx_x > 0 && !skip_sum) {
         read_bin = static_cast<int>(threadIdx_x) - 1;
       }
     } else if (threadIdx_x < feature_num_bin_minus_offset && !skip_sum) {
@@ -699,7 +713,7 @@ __device__ void FindBestSplitsVectorInner(
   // parallel across lanes 0..T of warp 0.
   data_size_t local_bin_cnt = static_cast<data_size_t>(
     CUDARoundInt(local_hess * cnt_factor));
-  if (na_missing_head) {
+  if (restore_head) {
     data_size_t cnt_non_default = ShuffleReduceSum<data_size_t>(
       local_bin_cnt, reinterpret_cast<data_size_t*>(shared_gain_buffer), blockDim.x);
     if (threadIdx_x == 0) {
@@ -708,6 +722,11 @@ __device__ void FindBestSplitsVectorInner(
           (task->hist_offset << 1) + ((static_cast<unsigned int>(task->num_bin) - 2u) << 1);
         cnt_non_default += static_cast<data_size_t>(
           CUDARoundInt(shared_plane_hist[0][tail_off + 1u] * cnt_factor));
+      }
+      const int skipped = VecSkippedStoredBin(task, blockDim.x);
+      if (skipped >= 0) {
+        cnt_non_default += static_cast<data_size_t>(CUDARoundInt(
+          shared_plane_hist[0][((task->hist_offset + static_cast<unsigned int>(skipped)) << 1) + 1u] * cnt_factor));
       }
       local_bin_cnt = num_data - cnt_non_default;
     }
@@ -720,7 +739,7 @@ __device__ void FindBestSplitsVectorInner(
     double* row_buffer = vec_prefix_rows + row * kVecPrefixStride;
     const unsigned int len = static_cast<unsigned int>(task->num_bin);
     const unsigned int bound = len < blockDim.x ? len : blockDim.x;
-    if (na_missing_head) {
+    if (restore_head) {
       // the lane-0 "missing" mass: totals with every bin SUBTRACTED in scan
       // order (gradient seeded from the plane total, hessian from
       // total - kEpsilon), matching the scalar kernel's chain per stream
@@ -732,6 +751,11 @@ __device__ void FindBestSplitsVectorInner(
         const unsigned int tail_off = (task->hist_offset << 1) + ((len - 2u) << 1);
         acc0 -= (row == 0) ? shared_plane_hist[0][tail_off + 1u]
                            : shared_plane_hist[row - 1][tail_off];
+      }
+      const int skipped = VecSkippedStoredBin(task, blockDim.x);
+      if (skipped >= 0) {
+        const unsigned int skipped_off = (task->hist_offset + static_cast<unsigned int>(skipped)) << 1;
+        acc0 -= (row == 0) ? shared_plane_hist[0][skipped_off + 1u] : shared_plane_hist[row - 1][skipped_off];
       }
       row_buffer[0] = acc0;
     } else if (row == 0) {
@@ -749,7 +773,7 @@ __device__ void FindBestSplitsVectorInner(
   const bool in_range = reverse ?
     (threadIdx_x >= static_cast<unsigned int>(task->na_as_missing) &&
      threadIdx_x + 2u <= static_cast<uint32_t>(task->num_bin) && !skip_sum) :
-    (threadIdx_x + 2u <= (na_missing_head ? static_cast<uint32_t>(task->num_bin)
+    (threadIdx_x + 2u <= (restore_head ? static_cast<uint32_t>(task->num_bin)
                                           : feature_num_bin_minus_offset) && !skip_sum);
   bool candidate = false;
   double cand_sl_h = 0.0;
@@ -907,7 +931,7 @@ __device__ void FindBestSplitsVectorInner(
     const data_size_t right_count = num_data - left_count;
     if (lane == 0u) {
       out->is_valid = true;
-      out->threshold = VecThresholdFromPos(task, reverse, na_missing_head, win_tid);
+      out->threshold = VecThresholdFromPos(task, reverse, restore_head, win_tid);
       out->gain = win_gain * task->penalty;
       out->default_left = task->assume_out_default_left;
       out->num_vec_targets = num_targets;
@@ -966,7 +990,7 @@ __device__ void FindBestSplitsVectorInner(
     }
     if (current_gain > min_gain_shift) {
       local_gain = current_gain - min_gain_shift;
-      threshold_value = VecThresholdFromPos(task, reverse, na_missing_head, threadIdx_x);
+      threshold_value = VecThresholdFromPos(task, reverse, restore_head, threadIdx_x);
       threshold_found = true;
     }
   }
@@ -1150,7 +1174,7 @@ __device__ void FindBestSplitsDiscretizedVectorWarpInner(
   const uint32_t mfb_offset = static_cast<uint32_t>(task->mfb_offset);
   const uint32_t fnb = num_bin - mfb_offset;
   const uint32_t na = static_cast<uint32_t>(task->na_as_missing);
-  const bool na_missing_head = (!reverse && task->na_as_missing && mfb_offset == 1u);
+  const bool restore_head = VecRestoresHead(task);
   const bool skip_default = task->skip_default_bin;
   const int default_bin = static_cast<int>(task->default_bin);
   const uint32_t base_pos = lane * static_cast<uint32_t>(PPL);
@@ -1164,11 +1188,11 @@ __device__ void FindBestSplitsDiscretizedVectorWarpInner(
       const uint32_t pos = base_pos + static_cast<uint32_t>(i);
       const bool skip_sum = skip_default && (reverse
         ? (static_cast<int>(num_bin) - 1 - static_cast<int>(pos) == default_bin)
-        : (static_cast<int>(pos + mfb_offset) == default_bin));
+        : (static_cast<int>(restore_head ? pos : pos + mfb_offset) == default_bin));
       int read_bin = -1;
       if (!reverse) {
-        if (na_missing_head) {
-          if (pos < num_bin && pos > 0u) {
+        if (restore_head) {
+          if (pos < num_bin && pos > 0u && !skip_sum) {
             read_bin = static_cast<int>(pos) - 1;
           }
         } else if (pos < fnb && !skip_sum) {
@@ -1192,10 +1216,14 @@ __device__ void FindBestSplitsDiscretizedVectorWarpInner(
       }
     }
     UT excl = incl - run;
-    if (na_missing_head) {
+    if (restore_head) {
       UT sum_non_default = __shfl_sync(0xffffffffu, incl, 31);
       if (num_bin > static_cast<uint32_t>(32 * PPL)) {
         sum_non_default += static_cast<UT>(hist_ptr[hist_offset + (num_bin - 2u)]);
+      }
+      const int skipped = VecSkippedStoredBin(task, static_cast<uint32_t>(32 * PPL));
+      if (skipped >= 0) {
+        sum_non_default += static_cast<UT>(hist_ptr[hist_offset + static_cast<uint32_t>(skipped)]);
       }
       const int64_t default_bin_packed = pgh_t -
         VectorUnpackAcc<USE_16BIT_ACC_HIST, ACC_HIST_TYPE>(static_cast<ACC_HIST_TYPE>(sum_non_default));
@@ -1238,10 +1266,10 @@ __device__ void FindBestSplitsDiscretizedVectorWarpInner(
     const uint32_t pos = base_pos + static_cast<uint32_t>(i);
     const bool skip_sum = skip_default && (reverse
       ? (static_cast<int>(num_bin) - 1 - static_cast<int>(pos) == default_bin)
-      : (static_cast<int>(pos + mfb_offset) == default_bin));
+      : (static_cast<int>(restore_head ? pos : pos + mfb_offset) == default_bin));
     const bool in_range = reverse
       ? (pos >= na && pos + 2u <= num_bin && !skip_sum)
-      : (pos + 2u <= (na_missing_head ? num_bin : fnb) && !skip_sum);
+      : (pos + 2u <= (restore_head ? num_bin : fnb) && !skip_sum);
     if (in_range) {
       const int64_t scan_gh0 = VecPackGradHess64(scan_grad_0, scan_hess_u32);
       const int64_t other_gh0 = parent_gh_hess - scan_gh0;
@@ -1569,7 +1597,7 @@ __device__ void FindBestSplitsDiscretizedVectorWarpInner(
     payload[kVecRightGradInt * num_targets + t] = static_cast<double>(right_grad_int);
     if (t == 0) {
       out->is_valid = true;
-      out->threshold = VecThresholdFromPos(task, reverse, na_missing_head, best_pos);
+      out->threshold = VecThresholdFromPos(task, reverse, restore_head, best_pos);
       out->gain = best_gain * task->penalty;
       out->default_left = task->assume_out_default_left;
       out->num_vec_targets = num_targets;
@@ -1763,7 +1791,7 @@ __device__ void FindBestSplitsVectorWarpInner(
   const uint32_t mfb_offset = static_cast<uint32_t>(task->mfb_offset);
   const uint32_t fnb = num_bin - mfb_offset;
   const uint32_t na = static_cast<uint32_t>(task->na_as_missing);
-  const bool na_missing_head = (!reverse && task->na_as_missing && mfb_offset == 1u);
+  const bool restore_head = VecRestoresHead(task);
   const bool skip_default = task->skip_default_bin;
   const int default_bin = static_cast<int>(task->default_bin);
   const uint32_t base_pos = lane * static_cast<uint32_t>(PPL);
@@ -1776,11 +1804,11 @@ __device__ void FindBestSplitsVectorWarpInner(
     const uint32_t pos = base_pos + static_cast<uint32_t>(i);
     const bool skip_sum = skip_default && (reverse
       ? (static_cast<int>(num_bin) - 1 - static_cast<int>(pos) == default_bin)
-      : (static_cast<int>(pos + mfb_offset) == default_bin));
+      : (static_cast<int>(restore_head ? pos : pos + mfb_offset) == default_bin));
     int read_bin = -1;
     if (!reverse) {
-      if (na_missing_head) {
-        if (pos < num_bin && pos > 0u) {
+      if (restore_head) {
+        if (pos < num_bin && pos > 0u && !skip_sum) {
           read_bin = static_cast<int>(pos) - 1;
         }
       } else if (pos < fnb && !skip_sum) {
@@ -1820,11 +1848,16 @@ __device__ void FindBestSplitsVectorWarpInner(
     }
   }
   data_size_t excl_c = incl_c - run_c;
-  if (na_missing_head) {
+  if (restore_head) {
     data_size_t cnt_non_default = __shfl_sync(0xffffffffu, incl_c, 31);
     if (num_bin > kScanCap) {
       cnt_non_default += static_cast<data_size_t>(
         CUDARoundInt(s_hist[0][feat_base + ((num_bin - 2u) << 1) + 1u] * cnt_factor));
+    }
+    const int skipped = VecSkippedStoredBin(task, kScanCap);
+    if (skipped >= 0) {
+      cnt_non_default += static_cast<data_size_t>(
+        CUDARoundInt(s_hist[0][feat_base + (static_cast<uint32_t>(skipped) << 1) + 1u] * cnt_factor));
     }
     excl_c += (num_data - cnt_non_default);
   }
@@ -1840,7 +1873,7 @@ __device__ void FindBestSplitsVectorWarpInner(
     const int row = static_cast<int>(lane);
     double* row_buffer = warp_rows + static_cast<uint32_t>(row) * kRowStride;
     const uint32_t bound = num_bin < kScanCap ? num_bin : kScanCap;
-    if (na_missing_head) {
+    if (restore_head) {
       double acc0 = (row == 0) ? (sum_hessians - kEpsilon) : s_parent_grad[row - 1];
       for (uint32_t i = 1u; i < bound; ++i) {
         acc0 -= row_buffer[i];
@@ -1848,6 +1881,11 @@ __device__ void FindBestSplitsVectorWarpInner(
       if (num_bin > kScanCap) {
         const uint32_t tail_off = feat_base + ((num_bin - 2u) << 1);
         acc0 -= (row == 0) ? s_hist[0][tail_off + 1u] : s_hist[row - 1][tail_off];
+      }
+      const int skipped = VecSkippedStoredBin(task, kScanCap);
+      if (skipped >= 0) {
+        const uint32_t skipped_off = feat_base + (static_cast<uint32_t>(skipped) << 1);
+        acc0 -= (row == 0) ? s_hist[0][skipped_off + 1u] : s_hist[row - 1][skipped_off];
       }
       row_buffer[0] = acc0;
     } else if (row == 0) {
@@ -1873,10 +1911,10 @@ __device__ void FindBestSplitsVectorWarpInner(
     const uint32_t pos = base_pos + static_cast<uint32_t>(i);
     const bool skip_sum = skip_default && (reverse
       ? (static_cast<int>(num_bin) - 1 - static_cast<int>(pos) == default_bin)
-      : (static_cast<int>(pos + mfb_offset) == default_bin));
+      : (static_cast<int>(restore_head ? pos : pos + mfb_offset) == default_bin));
     const bool in_range = reverse
       ? (pos >= na && pos + 2u <= num_bin && !skip_sum)
-      : (pos + 2u <= (na_missing_head ? num_bin : fnb) && !skip_sum);
+      : (pos + 2u <= (restore_head ? num_bin : fnb) && !skip_sum);
     if (in_range) {
       const double lh = warp_rows[pos];
       const double sl_h = reverse ? (sum_hessians - lh) : lh;
@@ -2098,7 +2136,7 @@ __device__ void FindBestSplitsVectorWarpInner(
     payload[kVecRightValue * num_targets + t] = right_output;
     if (t == 0) {
       out->is_valid = true;
-      out->threshold = VecThresholdFromPos(task, reverse, na_missing_head, best_pos);
+      out->threshold = VecThresholdFromPos(task, reverse, restore_head, best_pos);
       out->gain = best_gain * task->penalty;
       out->default_left = task->assume_out_default_left;
       out->num_vec_targets = num_targets;

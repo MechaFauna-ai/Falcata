@@ -29,6 +29,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   can change.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
+- Fixed: CUDA `tree_mode="vector_leaf"` training with `zero_as_missing=true` could
+  miss the best split of a feature whose most frequent bin is its lowest, negative
+  one. It now finds the CPU's split, so such models can change (#1290).
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.

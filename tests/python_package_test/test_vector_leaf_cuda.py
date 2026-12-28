@@ -1525,3 +1525,62 @@ def test_vector_leaf_cuda_predict_exact_parity_slicing_empty_and_shape_check():
     )
     _assert_cuda_matches_cpu_exact(stump_booster, X_test)
     _assert_cuda_matches_cpu_exact(stump_booster, X_test[:11])
+
+
+def _zero_missing_data(rng, n=1200, num_targets=3):
+    """zero_as_missing features whose most frequent bin is the lowest, negative one, which the histogram leaves out."""
+    lows = rng.choice([-3.0, -2.0, -1.0], size=(n, 4), p=[0.8, 0.12, 0.08])
+    highs = rng.choice([0.0, 1.0, 2.0, 5.0], size=(n, 4))
+    X = np.where(rng.random((n, 4)) < 0.85, lows, highs)
+    steps = np.stack([X[:, 0] >= 0, X[:, 1] > -3, X[:, 2] > 0, X[:, 3] >= 0], axis=1).astype(np.float64)
+    Y = steps @ rng.normal(size=(4, num_targets)) + rng.normal(scale=0.05, size=(n, num_targets))
+    return X, Y
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("growth", [{"num_leaves": 8}, {"num_leaves": 8, "max_depth": 3}])
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+@pytest.mark.parametrize("seed", range(4))
+def test_zero_as_missing_finds_the_cpu_split_with_a_frequent_negative_bin(seed, quant_mode, growth):
+    """#1290: the forward scan left the unstored lowest bin out of the left child, and so missed the best split."""
+    X, Y = _zero_missing_data(np.random.default_rng(seed))
+    gains = {}
+    for device in ("cpu", "cuda"):
+        params = {
+            **_base_params(),
+            **growth,
+            "objective": "multi_regression",
+            "tree_mode": "vector_leaf",
+            "num_class": Y.shape[1],
+            "device_type": device,
+            "quant_mode": quant_mode,
+            "cuda_plan": "auto,nonquant_deterministic:on",
+            "zero_as_missing": True,
+            "min_data_in_bin": 1,
+        }
+        data = lgb.Dataset(X, Y, params={"zero_as_missing": True, "min_data_in_bin": 1})
+        booster = lgb.train(params, data, num_boost_round=1)
+        gains[device] = booster.dump_model()["tree_info"][0]["tree_structure"]["split_gain"]
+    np.testing.assert_allclose(gains["cuda"], gains["cpu"], rtol=1e-2 if quant_mode != "none" else 1e-5)
+
+
+@_REQUIRES_CUDA
+def test_zero_as_missing_root_split_is_the_best_one():
+    """The reproduction of #1290, against the best gain computed from the data."""
+    x = np.repeat([-2.0, -1.0, 0.0, 1.0], [800, 100, 100, 100])
+    Y = np.stack([(x >= 0) * 2.0, (x >= 0) * -1.0], axis=1)
+    params = {
+        **_base_params(),
+        "objective": "multi_regression",
+        "tree_mode": "vector_leaf",
+        "num_class": 2,
+        "num_leaves": 2,
+        "lambda_l2": 0.0,
+        "zero_as_missing": True,
+        "min_data_in_bin": 1,
+    }
+    data = lgb.Dataset(x[:, None], Y, params={"zero_as_missing": True, "min_data_in_bin": 1})
+    root = lgb.train(params, data, num_boost_round=1).dump_model()["tree_info"][0]["tree_structure"]
+    best = 200 * (Y[x >= 0].mean(0) ** 2).sum() - 1100 * (Y.mean(0) ** 2).sum()  # the other child's targets are zero
+    np.testing.assert_allclose(root["split_gain"], best, rtol=1e-5)
+    assert not root["default_left"]
