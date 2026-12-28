@@ -9523,7 +9523,8 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectDiverseTopK(
  * mass is not given to the others; a warning is logged if this happens in the fit on all rows. Members and groups
  * with weight 0 get weight 0. The call fails if a candidate is missing from ``member_candidates`` or listed twice, if
  * an index is out of range, if a group has no members, if all members of a group with positive mass have weight 0,
- * if an input is not finite, if the squares of values to standardize overflow or underflow, or if a fold leaves no training rows with positive weight.
+ * if an input is not finite, if the squares of values to standardize overflow or underflow, or if a fold leaves no
+ * training rows with positive weight.
  *
  * The matrix is in host memory and the fit runs on the CPU (OpenMP), like the other ensemble selectors. The result
  * does not depend on ``num_threads``.
