@@ -19,6 +19,7 @@
 #include "cuda_best_split_finder.hpp"
 #include "cuda_best_split_finder_common.cuh"
 #include "cuda_best_split_finder_kernels.cuh"
+#include "../vector_leaf_cat_sort.hpp"
 #include "cuda_histogram_constructor.hpp"
 #include "../vector_leaf_reg.hpp"
 
@@ -348,36 +349,32 @@ __device__ void FindCategorical(
     return;
   }
 
-  // Row 0 holds the sort keys, then the hessian prefix; rows 1..T the gradient prefixes.
+  // Row 0 holds the sort keys, then the hessian prefix; rows 1..T hold regularized
+  // mean gradients during sort-key computation, then the gradient prefixes.
   uint64_t* key_buffer = reinterpret_cast<uint64_t*>(rows);
   __shared__ int16_t sorted_bins[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
-  __shared__ data_size_t count_prefix[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+  __shared__ union {
+    data_size_t count[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+    double cov[kVectorCatSortMaxTargets * kVectorCatSortMaxTargets];
+  } count_cov_union;
+  data_size_t* count_prefix = count_cov_union.count;
+  __shared__ double cat_u[kVectorCatSortMaxTargets];
+  __shared__ double cat_max_abs[kVectorCatSortMaxTargets];
+  __shared__ double cat_global_max_abs;
   __shared__ uint16_t used_buffer[WARPSIZE];
   __shared__ data_size_t count_buffer[WARPSIZE];
   __shared__ int used_bin;
+  __shared__ int finite_used_bin;
   const double l2 = args.lambda_l2 + args.cat_l2;
   uint16_t is_used = 0;
+  uint16_t is_finite = 0;
   uint64_t sort_key = kOrderedUint64Invalid;
-  if (tid >= bin_start && tid < bin_end) {
+  const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
+  if (tid >= bin_start && tid < sortable_bin_end) {
     const unsigned int bin = hist_base + static_cast<unsigned int>(tid);
     const double hess_units = BinHess<HIST>(node.hist[0], bin);
     const double hess = hess_units * hess_scale;
     if (CUDARoundInt((kQuantized ? hess_units : hess) * cnt_factor) >= args.cat_smooth && hess + args.cat_smooth > 0.0) {
-      double grad_sum = 0.0;
-      double own_ratios = 0.0;
-      #pragma unroll 1
-      for (int t = 0; t < args.num_targets; ++t) {
-        const double grad = BinGrad<HIST>(node.hist[t], bin) * node.grad_scale[t];
-        const int h = args.plane_hessian[t];
-        if (h >= 0) {
-          const double own_hess = BinGrad<HIST>(node.hist[h], bin) * node.grad_scale[h];
-          own_ratios += grad / (fmax(own_hess, 0.0) + args.cat_smooth + kEpsilon);
-        } else {
-          grad_sum += grad;
-        }
-      }
-      sort_key = DoubleBitsToOrderedUint64WithNaN(
-        static_cast<uint64_t>(__double_as_longlong(grad_sum / (hess + args.cat_smooth) + own_ratios)));
       is_used = 1;
     }
   }
@@ -498,7 +495,130 @@ __device__ void FindCategorical(
     DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
     return;
   }
-  const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
+  if (is_used) {
+    const unsigned int bin = hist_base + static_cast<unsigned int>(tid);
+    const double hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
+    const double shared_denom = hess + args.cat_smooth;
+    if (args.num_targets <= 1) {
+      const double grad = BinGrad<HIST>(node.hist[0], bin) * node.grad_scale[0];
+      const int h = args.plane_hessian[0];
+      double sort_val = 0.0;
+      if (h >= 0) {
+        const double own_hess = BinGrad<HIST>(node.hist[h], bin) * node.grad_scale[h];
+        sort_val = grad / (fmax(own_hess, 0.0) + args.cat_smooth + kEpsilon);
+      } else {
+        sort_val = grad / shared_denom;
+      }
+      sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+    } else {
+      bool all_finite = true;
+      #pragma unroll 1
+      for (int t = 0; t < args.num_targets; ++t) {
+        const double grad = BinGrad<HIST>(node.hist[t], bin) * node.grad_scale[t];
+        const int h = args.plane_hessian[t];
+        double v = 0.0;
+        if (h >= 0) {
+          const double own_hess = BinGrad<HIST>(node.hist[h], bin) * node.grad_scale[h];
+          v = grad / (fmax(own_hess, 0.0) + args.cat_smooth + kEpsilon);
+        } else {
+          v = grad / shared_denom;
+        }
+        rows[(1 + t) * kRowStride + tid] = v;
+        if (!isfinite(v)) {
+          all_finite = false;
+        }
+      }
+      is_finite = all_finite ? 1 : 0;
+    }
+  }
+  if (args.num_targets > 1) {
+    sorted_bins[tid] = static_cast<int16_t>(is_finite);
+    const int local_finite = ShuffleReduceSum<uint16_t>(is_finite, used_buffer, blockDim.x);
+    if (tid == 0) {
+      finite_used_bin = local_finite;
+    }
+    __syncthreads();
+    if (finite_used_bin <= 1) {
+      if (is_used) {
+        const double sort_val = is_finite ? 0.0 : nan("");
+        sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+      }
+    } else {
+      if (tid < args.num_targets) {
+        double* row_t = rows + (1 + tid) * kRowStride;
+        double sum = 0.0;
+        for (int b = bin_start; b < sortable_bin_end; ++b) {
+          if (sorted_bins[b] != 0) {
+            sum += row_t[b];
+          }
+        }
+        const double mk = sum / static_cast<double>(finite_used_bin);
+        double local_max = 0.0;
+        for (int b = bin_start; b < sortable_bin_end; ++b) {
+          if (sorted_bins[b] != 0) {
+            const double d = row_t[b] - mk;
+            row_t[b] = d;
+            const double a = fabs(d);
+            if (a > local_max) {
+              local_max = a;
+            }
+          }
+        }
+        cat_max_abs[tid] = local_max;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        double gmax = 0.0;
+        for (int t = 0; t < args.num_targets; ++t) {
+          if (cat_max_abs[t] > gmax) {
+            gmax = cat_max_abs[t];
+          }
+        }
+        cat_global_max_abs = gmax;
+      }
+      __syncthreads();
+      if (!(cat_global_max_abs > 0.0) || !isfinite(cat_global_max_abs)) {
+        if (is_used) {
+          const double sort_val = is_finite ? 0.0 : nan("");
+          sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+        }
+      } else {
+        if (tid < args.num_targets) {
+          const double inv_max = 1.0 / cat_global_max_abs;
+          const int a = tid;
+          const double* row_a = rows + (1 + a) * kRowStride;
+          for (int col = a; col < args.num_targets; ++col) {
+            const double* row_col = rows + (1 + col) * kRowStride;
+            double acc = 0.0;
+            for (int b = bin_start; b < sortable_bin_end; ++b) {
+              if (sorted_bins[b] != 0) {
+                acc += VecCatMul(VecCatMul(row_a[b], inv_max), VecCatMul(row_col[b], inv_max));
+              }
+            }
+            count_cov_union.cov[a * args.num_targets + col] = acc;
+            count_cov_union.cov[col * args.num_targets + a] = acc;
+          }
+        }
+        __syncthreads();
+        if (tid == 0) {
+          ComputeVectorCatSortDirection(count_cov_union.cov, args.num_targets, cat_u);
+        }
+        __syncthreads();
+        if (is_used) {
+          double sort_val = nan("");
+          if (is_finite) {
+            sort_val = 0.0;
+            #pragma unroll 1
+            for (int t = 0; t < args.num_targets; ++t) {
+              sort_val += VecCatMul(rows[(1 + t) * kRowStride + tid], cat_u[t]);
+            }
+          }
+          sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+        }
+      }
+    }
+    __syncthreads();
+  }
   // stable, as the CPU search: equal keys do not mean equal gradients per target
   BitonicArgSortKeyVal_1024<uint64_t, int16_t, true, true>(
     sort_key, static_cast<int16_t>(tid), key_buffer, sorted_bins, static_cast<int16_t>(sortable_bin_end));

@@ -178,6 +178,50 @@ def _imputed_bin(position, hess, num_values, tree_index, feature, p):
     return int(np.argmax(share >= (z >> 11) / 2.0**53 * share[-1]))
 
 
+def _vector_cat_sort_keys(vals):
+    """Exact reference for ComputeVectorCatSortKeysCPU (first principal direction of per-category mean gradients)."""
+    vals = np.asarray(vals, dtype=np.float64)
+    n_cats, k = vals.shape
+    if k <= 1:
+        return vals[:, 0]
+    finite = np.all(np.isfinite(vals), axis=1)
+    if finite.sum() <= 1:
+        return np.where(finite, 0.0, np.nan)
+    centered = vals[finite] - vals[finite].mean(axis=0, keepdims=True)
+    max_abs = float(np.max(np.abs(centered)))
+    if not (max_abs > 0.0) or not np.isfinite(max_abs):
+        return np.where(finite, 0.0, np.nan)
+    scaled = centered / max_abs
+    cov = scaled.T @ scaled
+    diag = np.diag(cov)
+    max_diag = float(np.max(diag))
+    if not (max_diag > 0.0):
+        u = np.zeros(k, dtype=np.float64)
+        u[0] = 1.0
+    else:
+        k_max = int(np.flatnonzero(diag >= (1.0 - 1e-3) * max_diag)[0])
+        zero_tol = 1e-6 * max_diag
+        signs = np.where(cov[:, k_max] < -zero_tol, -1.0, 1.0)
+        u = signs * (1.0 + 1e-3 * np.arange(k, dtype=np.float64))
+        u /= np.linalg.norm(u)
+        for _ in range(12):
+            w = cov @ u
+            wn = float(np.linalg.norm(w))
+            if not (wn > 0.0):
+                break
+            u = w / wn
+        max_u = float(np.max(np.abs(u)))
+        if max_u > 0.0:
+            for idx in range(k):
+                if abs(u[idx]) >= (1.0 - 1e-3) * max_u:
+                    if u[idx] < 0.0:
+                        u = -u
+                    break
+    out = np.full(n_cats, np.nan, dtype=np.float64)
+    out[finite] = centered @ u
+    return out
+
+
 def _candidates(x, bins, is_cat, grad, hess, feature, key, tree_index, p):
     """Yield (left mask, l2) of every partition of the node the learner may choose for one feature."""
     n = len(x)
@@ -212,20 +256,27 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, tree_index, p):
             if drawn is None or i == drawn:
                 yield x == c, p["lambda_l2"]
         return
-    stats = []
+    valid_cats = []
+    cat_vecs = []
     planes = grad if p.get("target_weights") is None else grad * np.sqrt(p["target_weights"])  # as they are searched
     for c in cats:
         rows = x == c
-        if rows.sum() >= p["cat_smooth"]:
-            stats.append((planes[rows].sum() / (hess[rows].sum() + p["cat_smooth"]), c, int(rows.sum())))
+        denom = hess[rows].sum() + p["cat_smooth"]
+        if rows.sum() >= p["cat_smooth"] and denom > 0.0:
+            valid_cats.append((c, int(rows.sum())))
+            cat_vecs.append(planes[rows].sum(axis=0) / denom)
     if p["cat_random_search"] > 0:
-        max_size = min(p["max_cat_threshold"], (len(stats) + 1) // 2)
-        for trial in range(p["cat_random_search"] if stats else 0):
-            subset = _Subset(p["extra_seed"], key, feature, trial).pick([s[1] for s in stats], max_size)
+        max_size = min(p["max_cat_threshold"], (len(valid_cats) + 1) // 2)
+        for trial in range(p["cat_random_search"] if valid_cats else 0):
+            subset = _Subset(p["extra_seed"], key, feature, trial).pick([c for c, _ in valid_cats], max_size)
             left = np.isin(x, subset)
             if min(left.sum(), n - left.sum()) >= p["min_data_per_group"]:
                 yield left, p["lambda_l2"] + p["cat_l2"]
         return
+    if not valid_cats:
+        return
+    keys = _vector_cat_sort_keys(cat_vecs)
+    stats = [(float(k), c, cnt) for k, (c, cnt) in zip(keys, valid_cats, strict=True)]
     stats.sort(key=lambda s: s[0])
     limit = min(len(stats), p["max_cat_threshold"], (len(stats) + 1) // 2)
     drawn = _extra_draw(p["extra_seed"], key, feature, limit - 1) if p["extra_trees"] else None

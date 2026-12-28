@@ -4,17 +4,18 @@
  */
 #ifdef USE_CUDA
 
+#include <algorithm>
+#include <cfloat>
+#include <type_traits>
+
+#include <Falcata/cuda/cuda_algorithms.hpp>
+
+#include "../vector_leaf_cat_sort.hpp"
 #include "cuda_best_split_finder.hpp"
 #include "cuda_best_split_finder_common.cuh"
 // the vector-leaf FP32 pruning (#731) shares kSplitGainCutMargin, BlockMaxF32 and ReduceBestThresholdGain with
 // the scalar finders
 #include "cuda_best_split_finder_kernels.cuh"
-
-#include <Falcata/cuda/cuda_algorithms.hpp>
-
-#include <algorithm>
-#include <cfloat>
-#include <type_traits>
 
 namespace Falcata {
 
@@ -241,11 +242,10 @@ __device__ __forceinline__ void VecWarpReduceBestThreshold(
 // Vector-leaf categorical split search: the scalar categorical inner
 // (one-hot + max_cat_threshold-sorted many-vs-many) over T gradient streams
 // with the shared plane-0 hessian stream. Gains sum the per-target gains.
-// The many-vs-many sort key is the summed-over-targets gradient over the
-// shared smoothed hessian, (sum_t g_t) / (h + cat_smooth) -- the 1-D
-// output-ordering heuristic applied to the summed objective; for duplicated
-// targets it is a positive multiple of the scalar key, so the sorted order
-// (and hence the greedy structure) matches scalar training exactly.
+// The many-vs-many sort key projects each category's regularized mean gradient
+// vector v_c[t] = g_c[t] / (h_c + cat_smooth) onto its deterministic first
+// principal direction (ComputeVectorCatSortDirection), avoiding softmax
+// gradient cancellation while matching scalar order for duplicated targets.
 // extra_trees and cat_random_search take the search of cuda_best_split_finder_vector_reg.cu instead.
 // Reuses the caller's dynamic vec_prefix_rows and shared plane metadata so
 // zero per-thread target arrays spill to local memory.
@@ -385,34 +385,54 @@ __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
 
   // many-vs-many over the sorted categories, mirroring the scalar inner.
   // Row 0 of vec_prefix_rows serves as shared sort key scratch (as uint64_t,
-  // then as double hessian prefix); rows 1..T hold the per-target gradient prefixes.
+  // then as double hessian prefix); rows 1..T hold per-category regularized
+  // mean gradients during sort-key computation, then per-target gradient prefixes.
   static_assert(sizeof(double) == sizeof(uint64_t), "vec_prefix_rows must hold 64-bit sort keys");
   double* shared_value_buffer = vec_prefix_rows;
   uint64_t* shared_key_buffer = reinterpret_cast<uint64_t*>(vec_prefix_rows);
   __shared__ int16_t shared_index_buffer[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
   __shared__ uint16_t shared_mem_buffer_uint16[WARPSIZE];
   __shared__ data_size_t shared_mem_buffer_cnt[WARPSIZE];
-  __shared__ data_size_t shared_count_buffer[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+  __shared__ union {
+    data_size_t count[NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER];
+    double cov[kMaxVectorTargets * kMaxVectorTargets];
+  } shared_count_cov;
+  data_size_t* shared_count_buffer = shared_count_cov.count;
+  __shared__ double cat_u[kMaxVectorTargets];
+  __shared__ double cat_max_abs[kMaxVectorTargets];
+  __shared__ double cat_global_max_abs;
   __shared__ int used_bin;
+  __shared__ int finite_used_bin;
   const double l2 = lambda_l2 + cat_l2;
   uint16_t is_valid_bin = 0;
+  uint16_t is_finite_bin = 0;
   int best_dir = 0;
   double best_sum_left_hessian = 0.0;
   data_size_t best_left_count = 0;
   uint64_t sort_key = kOrderedUint64Invalid;
-  if (threadIdx_x >= bin_start && threadIdx_x < bin_end) {
+  const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
+  if (threadIdx_x >= bin_start && threadIdx_x < sortable_bin_end) {
     const unsigned int bin_elem = feat_base + (static_cast<unsigned int>(threadIdx_x) << 1);
     const double hess = shared_plane_hist[0][bin_elem + 1];
-    if (CUDARoundInt(hess * cnt_factor) >= cat_smooth) {
-      double grad_sum = 0.0;
-      #pragma unroll 1
-      for (int t = 0; t < num_targets; ++t) {
-        grad_sum += shared_plane_hist[t][bin_elem];
-      }
-      const double sort_val = grad_sum / (hess + cat_smooth);
-      const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
-      sort_key = DoubleBitsToOrderedUint64WithNaN(raw_bits);
+    if (CUDARoundInt(hess * cnt_factor) >= cat_smooth && (hess + cat_smooth) > 0.0) {
       is_valid_bin = 1;
+      const double denom = hess + cat_smooth;
+      if (num_targets <= 1) {
+        const double sort_val = shared_plane_hist[0][bin_elem] / denom;
+        const uint64_t raw_bits = static_cast<uint64_t>(__double_as_longlong(sort_val));
+        sort_key = DoubleBitsToOrderedUint64WithNaN(raw_bits);
+      } else {
+        bool all_finite = true;
+        #pragma unroll 1
+        for (int t = 0; t < num_targets; ++t) {
+          const double v = shared_plane_hist[t][bin_elem] / denom;
+          vec_prefix_rows[(1 + t) * kVecPrefixStride + threadIdx_x] = v;
+          if (!isfinite(v)) {
+            all_finite = false;
+          }
+        }
+        is_finite_bin = all_finite ? 1 : 0;
+      }
     }
   }
   const int local_used_bin = ShuffleReduceSum<uint16_t>(is_valid_bin, shared_mem_buffer_uint16, blockDim.x);
@@ -423,10 +443,97 @@ __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
   if (used_bin == 0) {
     return;
   }
+  if (num_targets > 1) {
+    shared_index_buffer[threadIdx_x] = static_cast<int16_t>(is_finite_bin);
+    const int local_finite = ShuffleReduceSum<uint16_t>(is_finite_bin, shared_mem_buffer_uint16, blockDim.x);
+    if (threadIdx_x == 0) {
+      finite_used_bin = local_finite;
+    }
+    __syncthreads();
+    if (finite_used_bin <= 1) {
+      if (is_valid_bin) {
+        const double sort_val = is_finite_bin ? 0.0 : nan("");
+        sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+      }
+    } else {
+      if (threadIdx_x < num_targets) {
+        double* row_t = vec_prefix_rows + (1 + threadIdx_x) * kVecPrefixStride;
+        double sum = 0.0;
+        for (int b = bin_start; b < sortable_bin_end; ++b) {
+          if (shared_index_buffer[b] != 0) {
+            sum += row_t[b];
+          }
+        }
+        const double mk = sum / static_cast<double>(finite_used_bin);
+        double local_max = 0.0;
+        for (int b = bin_start; b < sortable_bin_end; ++b) {
+          if (shared_index_buffer[b] != 0) {
+            const double d = row_t[b] - mk;
+            row_t[b] = d;
+            const double a = fabs(d);
+            if (a > local_max) {
+              local_max = a;
+            }
+          }
+        }
+        cat_max_abs[threadIdx_x] = local_max;
+      }
+      __syncthreads();
+      if (threadIdx_x == 0) {
+        double gmax = 0.0;
+        for (int t = 0; t < num_targets; ++t) {
+          if (cat_max_abs[t] > gmax) {
+            gmax = cat_max_abs[t];
+          }
+        }
+        cat_global_max_abs = gmax;
+      }
+      __syncthreads();
+      if (!(cat_global_max_abs > 0.0) || !isfinite(cat_global_max_abs)) {
+        if (is_valid_bin) {
+          const double sort_val = is_finite_bin ? 0.0 : nan("");
+          sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+        }
+      } else {
+        if (threadIdx_x < num_targets) {
+          const double inv_max = 1.0 / cat_global_max_abs;
+          const int a = threadIdx_x;
+          const double* row_a = vec_prefix_rows + (1 + a) * kVecPrefixStride;
+          for (int col = a; col < num_targets; ++col) {
+            const double* row_col = vec_prefix_rows + (1 + col) * kVecPrefixStride;
+            double acc = 0.0;
+            for (int b = bin_start; b < sortable_bin_end; ++b) {
+              if (shared_index_buffer[b] != 0) {
+                acc += VecCatMul(VecCatMul(row_a[b], inv_max), VecCatMul(row_col[b], inv_max));
+              }
+            }
+            shared_count_cov.cov[a * num_targets + col] = acc;
+            shared_count_cov.cov[col * num_targets + a] = acc;
+          }
+        }
+        __syncthreads();
+        if (threadIdx_x == 0) {
+          ComputeVectorCatSortDirection(shared_count_cov.cov, num_targets, cat_u);
+        }
+        __syncthreads();
+        if (is_valid_bin) {
+          double sort_val = nan("");
+          if (is_finite_bin) {
+            sort_val = 0.0;
+            #pragma unroll 1
+            for (int t = 0; t < num_targets; ++t) {
+              sort_val += VecCatMul(vec_prefix_rows[(1 + t) * kVecPrefixStride + threadIdx_x], cat_u[t]);
+            }
+          }
+          sort_key = DoubleBitsToOrderedUint64WithNaN(static_cast<uint64_t>(__double_as_longlong(sort_val)));
+        }
+      }
+    }
+    __syncthreads();
+  }
   // bins beyond the block are excluded, as in the scalar inner (rarest
   // categories; their mass routes to the right child)
-  const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
-  BitonicArgSortKeyVal_1024<uint64_t, int16_t, true>(
+  BitonicArgSortKeyVal_1024<uint64_t, int16_t, true, true>(
     sort_key, static_cast<int16_t>(threadIdx_x),
     shared_key_buffer, shared_index_buffer, static_cast<int16_t>(sortable_bin_end));
   const int max_num_cat = min(max_cat_threshold, (used_bin + 1) / 2);
