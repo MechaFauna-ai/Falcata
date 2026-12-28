@@ -3443,8 +3443,8 @@ class DiverseEnsemble:
             n_soft = int(np.count_nonzero((y_arr > 0.0) & (y_arr < 1.0)))
             if n_soft > 0:
                 warnings.warn(
-                    f"{n_soft} of {n_rows} labels lie strictly between 0 and 1, and task='binary' treats every "
-                    "label > 0 as positive. Pass soft_labels=True to train on them as probabilities.",
+                    f"{n_soft} of {n_rows} labels lie strictly between 0 and 1, and task='binary' does not use them "
+                    "as probabilities. Pass soft_labels=True to train on them as probabilities.",
                     UserWarning,
                     stacklevel=2,
                 )

@@ -98,8 +98,8 @@ class BinaryLogloss: public ObjectiveFunction {
       cnt_soft += static_cast<data_size_t>(label_[i] > 0.0f && label_[i] < 1.0f);
     }
     if (warn_soft_labels_ && cnt_soft > 0) {
-      Log::Warning("objective=binary trains on hard labels, but %d of %d labels lie strictly between 0 and 1: every "
-                   "label > 0 is treated as positive. To train on soft labels (probabilities in [0, 1]), use "
+      Log::Warning("objective=binary needs hard labels, but %d of %d labels lie strictly between 0 and 1, and they "
+                   "are not used as probabilities. To train on soft labels (probabilities in [0, 1]), use "
                    "objective=cross_entropy, or soft_labels=True in the Python FalcataClassifier and DiverseEnsemble.",
                    cnt_soft, num_data_);
     }

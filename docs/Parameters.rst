@@ -158,7 +158,7 @@ Core Parameters
 
       -  ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
 
-      -  requires labels in {0, 1}; every label ``> 0`` is treated as positive, with a warning when labels lie strictly between 0 and 1. See ``cross-entropy`` application for general probability labels in [0, 1]
+      -  requires labels in {0, 1}; labels strictly between 0 and 1 are not used as probabilities, and give a warning. See ``cross-entropy`` application for general probability labels in [0, 1]
 
       -  ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
 

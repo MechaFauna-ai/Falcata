@@ -1952,7 +1952,7 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         _before_kwargs
         + """soft_labels : bool, optional (default=False)
             Train on labels that are probabilities in ``[0, 1]`` with ``objective="cross_entropy"``
-            instead of ``"binary"``, which treats every label above 0 as positive.
+            instead of ``"binary"``, which needs hard 0/1 classes.
             ``classes_`` is ``[0, 1]`` and ``predict_proba`` returns the probability of class 1.
             Class weights, focal and asymmetric losses, class-wise bagging and ``sigmoid`` are refused.
             Early stopping uses the cross-entropy; metrics that need classes (``auc``, ``binary_error``, ...)

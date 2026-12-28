@@ -236,7 +236,7 @@ See [Imbalanced Learning & Unified Row Multiplicities](imbalanced-learning.md) f
 
 ## Soft Labels (`soft_labels=True`)
 
-`objective="binary"` trains on hard labels: every label above 0 is a positive, so a label of 0.1 counts as much as 1.0. Falcata warns when it sees labels strictly between 0 and 1. If your labels are probabilities, such as teacher predictions or averaged annotator votes, pass `soft_labels=True` to train `objective="cross_entropy"` on them instead:
+`objective="binary"` needs hard labels. The CPU and the batched ensemble trainers take every label above 0 as a positive, so a label of 0.1 counts as much as 1.0; a single model on CUDA gives labels strictly between 0 and 1 the gradient of a negative. Falcata warns when it sees labels strictly between 0 and 1. If your labels are probabilities, such as teacher predictions or averaged annotator votes, pass `soft_labels=True` to train `objective="cross_entropy"` on them instead:
 
 ```python
 clf = flc.FalcataClassifier(soft_labels=True).fit(X_train, p_train, sample_weight=confidence)

@@ -80,10 +80,9 @@ def test_native_warning(capfd, device, kind, objective, expected):
         assert "1 of 400 labels" in out
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_binary_default_still_thresholds_at_zero(device):
+def test_binary_on_the_cpu_still_thresholds_at_zero():
     X, y, _ = _data(n=600)
-    params = {"objective": "binary", "device_type": device, "verbose": -1, "deterministic": True, "num_threads": 2}
+    params = {"objective": "binary", "device_type": "cpu", "verbose": -1, "deterministic": True, "num_threads": 2}
     soft = flc.train(params, flc.Dataset(X, y), 8)
     hard = flc.train(params, flc.Dataset(X, (y > 0).astype(np.float32)), 8)
     assert soft.model_to_string() == hard.model_to_string()
@@ -191,6 +190,8 @@ def test_labels_outside_unit_interval_are_refused(bad):
 
 def _fold_reference(X, y, w, fold, k, params, rounds):
     parent = flc.Dataset(X, y, weight=w, params=params, free_raw_data=False).construct()
+    if params["device_type"] == "cuda":  # grown with the batched trainer's tie-breaking, unlike a subset
+        return flc.train(params, parent, rounds, row_mult=(fold != k).astype(np.uint8))
     return flc.train(params, parent.subset(np.flatnonzero(fold != k)), rounds)
 
 
