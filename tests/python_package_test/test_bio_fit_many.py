@@ -237,5 +237,23 @@ def test_fit_many_window_counts_trees_without_left_out_rows() -> None:
         device="cpu",
         num_threads=2,
     )
-    # the fifth model had 22 trees when such a tree left the window unchanged
-    assert res.n_iters.tolist() == [5, 5, 8, 5, 19, 6, 5, 14]
+    # Updated after #1373 switched fit_many row/feature permutation from 4-round Feistel
+    # to exact Fisher-Yates (n <= 32) / 12-round rotated Feistel (n > 32).
+    assert res.n_iters.tolist() == [6, 5, 5, 10, 6, 5, 5, 11]
+    # Extreme case where ~80% of trees hold the sole weighted row in-bag (0 left-out weighted
+    # rows): every model still stops promptly via early_stopping_window=5 instead of stalling.
+    weights_single = np.zeros((100, 8), np.float32)
+    weights_single[0] = 1
+    res_single = flc.fit_many(
+        X,
+        Y,
+        n_estimators=60,
+        subsample=0.8,
+        learning_rate=0.05,
+        early_stopping_window=5,
+        row_weights=weights_single,
+        min_child_samples=1,
+        device="cpu",
+        num_threads=2,
+    )
+    assert np.all(res_single.n_iters < 20), res_single.n_iters.tolist()

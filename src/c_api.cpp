@@ -468,6 +468,12 @@ void Booster::ResetConfig(const char* parameters) {
   const OOBEarlyStopping prev_oob_early_stopping = gbdt != nullptr ? gbdt->oob_early_stopping() : OOBEarlyStopping();
 
   try {
+    // A loaded or cloned booster has no training data and starts with a default config_;
+    // preserve its header monotone_constraints unless this reset explicitly specifies them.
+    if (train_data_ == nullptr && gbdt != nullptr && param.count("monotone_constraints") == 0 &&
+        config_.monotone_constraints.empty() && !gbdt->monotone_constraints().empty()) {
+      config_.monotone_constraints = gbdt->monotone_constraints();
+    }
     config_.Set(param);
     OMP_SET_NUM_THREADS(config_.num_threads);
 

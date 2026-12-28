@@ -121,6 +121,18 @@ class GBDT : public GBDTBase {
   /*! \brief Parse a forced splits file, failing on malformed JSON or a non-object root */
   static Json ParseForcedSplits(const std::string& content, const std::string& filename);
 
+  /*! \brief Return the model's current monotone_constraints vector. */
+  const std::vector<int8_t>& monotone_constraints() const { return monotone_constraints_; }
+
+  /*! \brief Check per-feature config parameters (lengths, categorical monotone constraints, interaction indices). */
+  static void CheckPerFeatureParameters(const Config& config, const Dataset& train_data);
+
+  /*! \brief Verify existing trees do not conflict with new monotone_constraints before merging, continuing, or resetting. */
+  static void CheckMonotoneConstraintsForExistingTrees(
+      const std::vector<std::unique_ptr<Tree>>& trees,
+      const std::vector<int8_t>& existing_constraints,
+      const std::vector<int8_t>& new_constraints);
+
   /*!
   * \brief Merge model from other boosting object. Will insert to the front of current boosting object
   * \param other
@@ -136,6 +148,8 @@ class GBDT : public GBDTBase {
       merged_models.push_back(tree.get());
     }
     CheckLeafValueDimensions(merged_models);
+    CheckMonotoneConstraintsForExistingTrees(
+        other_gbdt->models_, other_gbdt->monotone_constraints_, monotone_constraints_);
     // the merged trees are scored as this model's iterations and over this model's feature vector: a model
     // with another number of trees per iteration would be summed into the wrong outputs, and one with more
     // features would read past the prediction buffer (heap-buffer-overflow)

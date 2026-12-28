@@ -27,6 +27,7 @@
 
 #include "col_sampler.hpp"
 #include "data_partition.hpp"
+#include "vector_leaf_cat_sort.hpp"
 
 namespace Falcata {
 
@@ -625,7 +626,8 @@ inline void FindBestSplitForFeature(
       return;
     }
 
-    // Many-vs-many sorted by (sum_k g_k) / (h + cat_smooth).
+    // Many-vs-many sorted by the first principal direction of per-category
+    // regularized mean gradients v_c[k] = g_c[k] / (h_c + cat_smooth).
     const double cat_smooth = config->cat_smooth;
     const double l2 = lambda_l2 + config->cat_l2;
     const int max_cat_threshold = config->max_cat_threshold;
@@ -633,22 +635,25 @@ inline void FindBestSplitForFeature(
 
     std::vector<std::pair<double, int>> sorted_bins;
     sorted_bins.reserve(static_cast<size_t>(num_bin));
+    std::vector<double> bin_vals;
+    bin_vals.reserve(static_cast<size_t>(num_bin) * static_cast<size_t>(K));
     for (int b = 1; b < num_bin; ++b) {
       const double* row = feat_hist + static_cast<size_t>(b) * static_cast<size_t>(stride);
       const double hess_units = row[0];
       const double hess = hess_units * hess_scale;
       if (bin_count(hess_units) >= cat_smooth && (hess + cat_smooth) > 0.0) {
-        double grad_sum = 0.0;
+        const double denom = hess + cat_smooth;
         for (int k = 0; k < K; ++k) {
-          grad_sum += row[1 + k];
+          bin_vals.push_back(row[1 + k] / denom);
         }
-        sorted_bins.emplace_back(grad_sum / (hess + cat_smooth), b);
+        sorted_bins.emplace_back(0.0, b);
       }
     }
     const int used_bin = static_cast<int>(sorted_bins.size());
     if (used_bin == 0) {
       return;
     }
+    ComputeVectorCatSortKeysCPU(bin_vals.data(), used_bin, K, &sorted_bins);
     std::stable_sort(sorted_bins.begin(), sorted_bins.end(),
                      [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
                        const bool an = std::isnan(a.first);

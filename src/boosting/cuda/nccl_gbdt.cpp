@@ -1204,7 +1204,7 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
   // (matching GBDT::ResetTrainingData at src/boosting/gbdt.cpp:3486-3525).
   if (objective_function != nullptr) {
     CHECK_EQ(this->NumOutputPerIteration(), objective_function->NumModelPerIteration());
-    if (objective_function->IsRenewTreeOutput() && !this->config_->monotone_constraints.empty()) {
+    if (objective_function->IsRenewTreeOutput() && this->config_->HasMonotoneConstraint()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.",
                  objective_function->GetName());
     }
@@ -1477,6 +1477,20 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
                "the T=1 plumbing milestone requires 1.",
                this->num_tree_per_iteration_);
   }
+  if (this->train_data_ != nullptr) {
+    GBDT::CheckPerFeatureParameters(*new_config, *this->train_data_);
+  } else if (!new_config->monotone_constraints.empty() && this->max_feature_idx_ >= 0 &&
+             new_config->monotone_constraints.size() != static_cast<size_t>(this->max_feature_idx_ + 1)) {
+    Log::Fatal("monotone_constraints has %zu values, but the model has %d features; give one per feature",
+               new_config->monotone_constraints.size(), this->max_feature_idx_ + 1);
+  }
+  if (this->objective_function_ != nullptr && this->objective_function_->IsRenewTreeOutput() &&
+      new_config->HasMonotoneConstraint()) {
+    Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.",
+               this->objective_function_->GetName());
+  }
+  GBDT::CheckMonotoneConstraintsForExistingTrees(
+      this->models_, this->monotone_constraints_, new_config->monotone_constraints);
   this->ValidateModelShrinkPreconditions(*new_config);
   this->CheckTreesPerGradientForTraining(*new_config);
   const int old_drop_seed = this->config_->drop_seed;
@@ -1544,6 +1558,7 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
     }
   }
   this->shrinkage_rate_ = this->config_->learning_rate;
+  this->monotone_constraints_ = this->config_->monotone_constraints;
   this->is_constant_hessian_ = is_const_hess;
   this->pgbm_tree_correlation_ = this->config_->pgbm_tree_correlation;
   InitNCCLFeatureNeutralizers();

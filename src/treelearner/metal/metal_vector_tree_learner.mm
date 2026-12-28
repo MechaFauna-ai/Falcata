@@ -1318,22 +1318,217 @@ kernel void vec_split_find_cat(
   threadgroup float tg_keys[256];
   threadgroup uint tg_bins[256];
   threadgroup uint tg_used[256];
+  threadgroup uint tg_finite[256];
+  threadgroup float tg_cov[256];
+  threadgroup float tg_u[16];
+  threadgroup float tg_max_abs_k[16];
+  threadgroup float tg_global_max_abs;
+  threadgroup uint tg_finite_cnt;
 
   uint is_used = 0u;
+  uint is_fin = 0u;
   float key = 0.0f;
+  float my_v[16];
+  for (uint k = 0u; k < 16u; ++k) {
+    my_v[k] = 0.0f;
+  }
   if (tid >= 1u && tid < num_bin) {
     const long h_q = (long)hist_buf[hist_off + tid * P + 0u];
     const float2 hess_dd = dd_mul(dd_from_i64(h_q), inv_sh);
     const float hess = dd_val(hess_dd);
     if ((float)round_int_nonneg(hess * cnt_factor) >= cfg.cat_smooth && (hess + cfg.cat_smooth) > 0.0f) {
-      float2 gsum = float2(0.0f, 0.0f);
-      for (uint k = 0u; k < K; ++k) {
-        const long g_q = (long)hist_buf[hist_off + tid * P + (1u + k)];
-        const float2 inv_sg = float2(cfg.inv_scale_g_hi[k], cfg.inv_scale_g_lo[k]);
-        gsum = dd_add(gsum, dd_mul(dd_from_i64(g_q), inv_sg));
-      }
-      key = dd_val(gsum) / dd_val(dd_add(hess_dd, float2(cfg.cat_smooth, 0.0f)));
       is_used = 1u;
+      const float denom = dd_val(dd_add(hess_dd, float2(cfg.cat_smooth, 0.0f)));
+      if (K <= 1u) {
+        const long g_q = (long)hist_buf[hist_off + tid * P + 1u];
+        const float2 inv_sg = float2(cfg.inv_scale_g_hi[0], cfg.inv_scale_g_lo[0]);
+        key = dd_val(dd_mul(dd_from_i64(g_q), inv_sg)) / denom;
+        is_fin = isfinite(key) ? 1u : 0u;
+      } else {
+        bool all_fin = true;
+        for (uint k = 0u; k < K; ++k) {
+          const long g_q = (long)hist_buf[hist_off + tid * P + (1u + k)];
+          const float2 inv_sg = float2(cfg.inv_scale_g_hi[k], cfg.inv_scale_g_lo[k]);
+          const float v = dd_val(dd_mul(dd_from_i64(g_q), inv_sg)) / denom;
+          my_v[k] = v;
+          if (!isfinite(v)) {
+            all_fin = false;
+          }
+        }
+        is_fin = all_fin ? 1u : 0u;
+      }
+    }
+  }
+  tg_finite[tid] = is_fin;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (K > 1u) {
+    if (tid == 0u) {
+      uint fcnt = 0u;
+      for (uint b = 1u; b < num_bin; ++b) {
+        fcnt += tg_finite[b];
+      }
+      tg_finite_cnt = fcnt;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tg_finite_cnt <= 1u) {
+      if (is_used != 0u) {
+        key = (is_fin != 0u) ? 0.0f : NAN;
+      }
+    } else {
+      for (uint k = 0u; k < K; ++k) {
+        tg_keys[tid] = (is_fin != 0u) ? my_v[k] : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+          float sum = 0.0f;
+          for (uint b = 1u; b < num_bin; ++b) {
+            if (tg_finite[b] != 0u) {
+              sum += tg_keys[b];
+            }
+          }
+          tg_u[k] = sum / (float)tg_finite_cnt;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_fin != 0u) {
+          my_v[k] -= tg_u[k];
+        }
+        tg_keys[tid] = (is_fin != 0u) ? fabs(my_v[k]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+          float mx = 0.0f;
+          for (uint b = 1u; b < num_bin; ++b) {
+            if (tg_finite[b] != 0u && tg_keys[b] > mx) {
+              mx = tg_keys[b];
+            }
+          }
+          tg_max_abs_k[k] = mx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      if (tid == 0u) {
+        float gmax = 0.0f;
+        for (uint k = 0u; k < K; ++k) {
+          if (tg_max_abs_k[k] > gmax) {
+            gmax = tg_max_abs_k[k];
+          }
+        }
+        tg_global_max_abs = gmax;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (!(tg_global_max_abs > 0.0f) || !isfinite(tg_global_max_abs)) {
+        if (is_used != 0u) {
+          key = (is_fin != 0u) ? 0.0f : NAN;
+        }
+      } else {
+        const float inv_max = 1.0f / tg_global_max_abs;
+        for (uint a = 0u; a < K; ++a) {
+          for (uint col = a; col < K; ++col) {
+            tg_keys[tid] = (is_fin != 0u) ? ((my_v[a] * inv_max) * (my_v[col] * inv_max)) : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+              float acc = 0.0f;
+              for (uint b = 1u; b < num_bin; ++b) {
+                if (tg_finite[b] != 0u) {
+                  acc += tg_keys[b];
+                }
+              }
+              tg_cov[a * K + col] = acc;
+              tg_cov[col * K + a] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+          }
+        }
+        if (tid == 0u) {
+          float max_diag = tg_cov[0];
+          for (uint k = 1u; k < K; ++k) {
+            if (tg_cov[k * K + k] > max_diag) {
+              max_diag = tg_cov[k * K + k];
+            }
+          }
+          if (!(max_diag > 0.0f)) {
+            tg_u[0] = 1.0f;
+            for (uint k = 1u; k < K; ++k) {
+              tg_u[k] = 0.0f;
+            }
+          } else {
+            uint k_max = 0u;
+            const float diag_thresh = (1.0f - 1e-3f) * max_diag;
+            for (uint k = 0u; k < K; ++k) {
+              if (tg_cov[k * K + k] >= diag_thresh) {
+                k_max = k;
+                break;
+              }
+            }
+            float u_loc[16];
+            float w_loc[16];
+            float norm2 = 0.0f;
+            const float zero_tol = 1e-6f * max_diag;
+            for (uint k = 0u; k < K; ++k) {
+              const float sgn = (tg_cov[k * K + k_max] < -zero_tol) ? -1.0f : 1.0f;
+              const float vv = sgn * (1.0f + 1e-3f * (float)k);
+              u_loc[k] = vv;
+              norm2 += vv * vv;
+            }
+            float inv_n = 1.0f / sqrt(norm2);
+            for (uint k = 0u; k < K; ++k) {
+              u_loc[k] *= inv_n;
+            }
+            for (uint it = 0u; it < 12u; ++it) {
+              float wn2 = 0.0f;
+              for (uint a = 0u; a < K; ++a) {
+                float acc = 0.0f;
+                for (uint b = 0u; b < K; ++b) {
+                  acc += tg_cov[a * K + b] * u_loc[b];
+                }
+                w_loc[a] = acc;
+                wn2 += acc * acc;
+              }
+              if (!(wn2 > 0.0f)) {
+                break;
+              }
+              inv_n = 1.0f / sqrt(wn2);
+              for (uint a = 0u; a < K; ++a) {
+                u_loc[a] = w_loc[a] * inv_n;
+              }
+            }
+            float max_abs_u = 0.0f;
+            for (uint k = 0u; k < K; ++k) {
+              const float av = fabs(u_loc[k]);
+              if (av > max_abs_u) {
+                max_abs_u = av;
+              }
+            }
+            if (max_abs_u > 0.0f) {
+              const float uthr = (1.0f - 1e-3f) * max_abs_u;
+              for (uint k = 0u; k < K; ++k) {
+                if (fabs(u_loc[k]) >= uthr) {
+                  if (u_loc[k] < 0.0f) {
+                    for (uint j = 0u; j < K; ++j) {
+                      u_loc[j] = -u_loc[j];
+                    }
+                  }
+                  break;
+                }
+              }
+            }
+            for (uint k = 0u; k < K; ++k) {
+              tg_u[k] = u_loc[k];
+            }
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_used != 0u) {
+          if (is_fin != 0u) {
+            float proj = 0.0f;
+            for (uint k = 0u; k < K; ++k) {
+              proj += my_v[k] * tg_u[k];
+            }
+            key = proj;
+          } else {
+            key = NAN;
+          }
+        }
+      }
     }
   }
   tg_keys[tid] = key;

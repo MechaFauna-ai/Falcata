@@ -88,17 +88,25 @@ void CheckSingleTargetLabels(const ObjectiveFunction* objective_function, const 
 
 Common::Timer global_timer;
 
-namespace {
-
 // The per-feature parameters are indexed by the raw feature index of the training data. A wrong size used to be a
 // bare CHECK, and an interaction_constraints index outside the features was read as a feature
 // (Dataset::InnerFeatureIndex out of bounds in ColSampler::GetByNode).
-void CheckPerFeatureParameters(const Config& config, const Dataset& train_data) {
+void GBDT::CheckPerFeatureParameters(const Config& config, const Dataset& train_data) {
   const int num_features = train_data.num_total_features();
   if (!config.monotone_constraints.empty() &&
       config.monotone_constraints.size() != static_cast<size_t>(num_features)) {
     Log::Fatal("monotone_constraints has %zu values, but the training data has %d features; give one per feature",
                config.monotone_constraints.size(), num_features);
+  }
+  if (config.HasMonotoneConstraint()) {
+    for (int inner = 0; inner < train_data.num_features(); ++inner) {
+      const int real = train_data.RealFeatureIndex(inner);
+      if (real >= 0 && static_cast<size_t>(real) < config.monotone_constraints.size() &&
+          config.monotone_constraints[static_cast<size_t>(real)] != 0 &&
+          train_data.FeatureBinMapper(inner)->bin_type() == BinType::CategoricalBin) {
+        Log::Fatal("The output cannot be monotone with respect to categorical features");
+      }
+    }
   }
   if (!config.feature_contri.empty() && config.feature_contri.size() != static_cast<size_t>(num_features)) {
     Log::Fatal("feature_contri has %zu values, but the training data has %d features; give one per feature",
@@ -114,7 +122,342 @@ void CheckPerFeatureParameters(const Config& config, const Dataset& train_data) 
   }
 }
 
+namespace {
+
+struct MonotoneBoxConstraint {
+  bool has_lo = false;
+  bool has_hi = false;
+  double lo = -std::numeric_limits<double>::infinity();
+  double hi = std::numeric_limits<double>::infinity();
+  bool allows_nan = true;
+  bool allows_zero = true;
+};
+
+struct MonotoneCatConstraint {
+  bool has_included = false;
+  std::vector<uint32_t> included;
+  std::vector<uint32_t> excluded;
+};
+
+struct MonotoneLeafRegion {
+  int leaf = 0;
+  std::unordered_map<int, MonotoneBoxConstraint> num_boxes;
+  std::unordered_map<int, MonotoneCatConstraint> cat_boxes;
+};
+
+bool NumericBoxesOverlap(const MonotoneBoxConstraint& a, const MonotoneBoxConstraint& b) {
+  if (a.allows_nan && b.allows_nan) {
+    return true;
+  }
+  if (a.allows_zero && b.allows_zero) {
+    return true;
+  }
+  // Finite intervals (lo_a, hi_a] and (lo_b, hi_b] overlap iff max(lo) < min(hi).
+  if (a.has_lo && b.has_hi && !(a.lo < b.hi)) {
+    return false;
+  }
+  if (b.has_lo && a.has_hi && !(b.lo < a.hi)) {
+    return false;
+  }
+  return true;
+}
+
+bool CatBoxesOverlap(const MonotoneCatConstraint& a, const MonotoneCatConstraint& b) {
+  const auto has_val = [](const std::vector<uint32_t>& v, uint32_t x) {
+    return std::find(v.begin(), v.end(), x) != v.end();
+  };
+  if (a.has_included && b.has_included) {
+    for (uint32_t x : a.included) {
+      if (has_val(b.included, x) && !has_val(a.excluded, x) && !has_val(b.excluded, x)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (a.has_included) {
+    for (uint32_t x : a.included) {
+      if (!has_val(a.excluded, x) && !has_val(b.excluded, x)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (b.has_included) {
+    for (uint32_t x : b.included) {
+      if (!has_val(a.excluded, x) && !has_val(b.excluded, x)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Both only exclude finite sets -> domain of unseen categories still overlaps.
+  return true;
+}
+
+bool LeafRegionsOverlap(const MonotoneLeafRegion& a, const MonotoneLeafRegion& b) {
+  for (const auto& kv : a.num_boxes) {
+    auto it = b.num_boxes.find(kv.first);
+    if (it != b.num_boxes.end() && !NumericBoxesOverlap(kv.second, it->second)) {
+      return false;
+    }
+  }
+  for (const auto& kv : a.cat_boxes) {
+    auto it = b.cat_boxes.find(kv.first);
+    if (it != b.cat_boxes.end() && !CatBoxesOverlap(kv.second, it->second)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void CollectSubtreeLeafRegions(
+    const Tree* tree, int node, int ignore_feature,
+    std::unordered_map<int, MonotoneBoxConstraint>* num_boxes,
+    std::unordered_map<int, MonotoneCatConstraint>* cat_boxes,
+    std::vector<MonotoneLeafRegion>* out) {
+  if (node < 0) {
+    MonotoneLeafRegion reg;
+    reg.leaf = ~node;
+    reg.num_boxes = *num_boxes;
+    reg.cat_boxes = *cat_boxes;
+    out->push_back(std::move(reg));
+    return;
+  }
+  const int f = tree->split_feature(node);
+  const int left = tree->left_child(node);
+  const int right = tree->right_child(node);
+  if (f == ignore_feature) {
+    CollectSubtreeLeafRegions(tree, left, ignore_feature, num_boxes, cat_boxes, out);
+    CollectSubtreeLeafRegions(tree, right, ignore_feature, num_boxes, cat_boxes, out);
+    return;
+  }
+  if (tree->IsNumericalSplit(node)) {
+    const double thr = tree->threshold(node);
+    const int8_t dt = tree->decision_type(node);
+    const uint8_t mtype = Tree::GetMissingType(dt);
+    const bool def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+    const bool zero_goes_left = (mtype == 1) ? def_left : (0.0 <= thr);
+    const bool nan_goes_left = (mtype == 2) ? def_left : zero_goes_left;
+
+    const auto prev_it = num_boxes->find(f);
+    const bool had_prev = (prev_it != num_boxes->end());
+    const MonotoneBoxConstraint prev = had_prev ? prev_it->second : MonotoneBoxConstraint{};
+
+    // Left child: x <= thr (or default_left for missing/zero)
+    {
+      MonotoneBoxConstraint lb = prev;
+      if (!lb.has_hi || thr < lb.hi) {
+        lb.hi = thr;
+        lb.has_hi = true;
+      }
+      lb.allows_nan = lb.allows_nan && nan_goes_left;
+      lb.allows_zero = lb.allows_zero && zero_goes_left;
+      (*num_boxes)[f] = lb;
+      CollectSubtreeLeafRegions(tree, left, ignore_feature, num_boxes, cat_boxes, out);
+    }
+    // Right child: x > thr (or !default_left for missing/zero)
+    {
+      MonotoneBoxConstraint rb = prev;
+      if (!rb.has_lo || thr > rb.lo) {
+        rb.lo = thr;
+        rb.has_lo = true;
+      }
+      rb.allows_nan = rb.allows_nan && !nan_goes_left;
+      rb.allows_zero = rb.allows_zero && !zero_goes_left;
+      (*num_boxes)[f] = rb;
+      CollectSubtreeLeafRegions(tree, right, ignore_feature, num_boxes, cat_boxes, out);
+    }
+    if (had_prev) {
+      (*num_boxes)[f] = prev;
+    } else {
+      num_boxes->erase(f);
+    }
+  } else {
+    const int cat_idx = static_cast<int>(tree->threshold(node));
+    std::vector<uint32_t> cats;
+    if (cat_idx >= 0) {
+      const int start = tree->cat_boundaries(cat_idx);
+      const int end = tree->cat_boundaries(cat_idx + 1);
+      for (int w = start; w < end; ++w) {
+        uint32_t bits = tree->cat_threshold(w);
+        const uint32_t base = static_cast<uint32_t>(w - start) * 32u;
+        while (bits != 0u) {
+          const uint32_t bit = bits & (~bits + 1u);
+          uint32_t off = 0u;
+          uint32_t tmp = bit;
+          while ((tmp >>= 1u) != 0u) ++off;
+          cats.push_back(base + off);
+          bits ^= bit;
+        }
+      }
+    }
+    const auto prev_it = cat_boxes->find(f);
+    const bool had_prev = (prev_it != cat_boxes->end());
+    const MonotoneCatConstraint prev = had_prev ? prev_it->second : MonotoneCatConstraint{};
+
+    // Left child: category in `cats`
+    {
+      MonotoneCatConstraint lc = prev;
+      if (!lc.has_included) {
+        lc.has_included = true;
+        lc.included = cats;
+      } else {
+        std::vector<uint32_t> inter;
+        for (uint32_t x : lc.included) {
+          if (std::find(cats.begin(), cats.end(), x) != cats.end()) {
+            inter.push_back(x);
+          }
+        }
+        lc.included = std::move(inter);
+      }
+      (*cat_boxes)[f] = std::move(lc);
+      CollectSubtreeLeafRegions(tree, left, ignore_feature, num_boxes, cat_boxes, out);
+    }
+    // Right child: category not in `cats`
+    {
+      MonotoneCatConstraint rc = prev;
+      rc.excluded.insert(rc.excluded.end(), cats.begin(), cats.end());
+      (*cat_boxes)[f] = std::move(rc);
+      CollectSubtreeLeafRegions(tree, right, ignore_feature, num_boxes, cat_boxes, out);
+    }
+    if (had_prev) {
+      (*cat_boxes)[f] = prev;
+    } else {
+      cat_boxes->erase(f);
+    }
+  }
+}
+
+bool FeatureInfoIsCategorical(const std::string& info) {
+  if (info.empty() || info == "none" || info[0] == '[') {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+void GBDT::CheckMonotoneConstraintsForExistingTrees(
+    const std::vector<std::unique_ptr<Tree>>& trees,
+    const std::vector<int8_t>& existing_constraints,
+    const std::vector<int8_t>& new_constraints) {
+  if (trees.empty() || new_constraints.empty()) {
+    return;
+  }
+  bool any_nonzero = false;
+  for (int8_t c : new_constraints) {
+    if (c != 0) {
+      any_nonzero = true;
+      break;
+    }
+  }
+  if (!any_nonzero) {
+    return;
+  }
+  for (size_t tree_idx = 0; tree_idx < trees.size(); ++tree_idx) {
+    const Tree* tree = trees[tree_idx].get();
+    if (tree == nullptr) {
+      continue;
+    }
+    if (tree->is_linear() || tree->num_oblique() > 0) {
+      for (size_t f = 0; f < new_constraints.size(); ++f) {
+        if (new_constraints[f] != 0 &&
+            !(f < existing_constraints.size() && existing_constraints[f] == new_constraints[f])) {
+          Log::Fatal("Existing tree %zu has linear leaves or oblique splits and was not trained under the requested "
+                     "monotone_constraints; cannot continue or reset training with conflicting monotone_constraints",
+                     tree_idx);
+        }
+      }
+      continue;
+    }
+    const int num_leaves = tree->num_leaves();
+    if (num_leaves <= 1) {
+      continue;
+    }
+    const int num_nodes = num_leaves - 1;
+    const int dim = tree->leaf_value_dim();
+    std::vector<int> order(static_cast<size_t>(num_nodes), 0);
+    int order_size = 1;
+    order[0] = 0;
+    for (int i = 0; i < order_size; ++i) {
+      const int u = order[static_cast<size_t>(i)];
+      const int l = tree->left_child(u);
+      const int r = tree->right_child(u);
+      if (l >= 0 && order_size < num_nodes) {
+        order[static_cast<size_t>(order_size++)] = l;
+      }
+      if (r >= 0 && order_size < num_nodes) {
+        order[static_cast<size_t>(order_size++)] = r;
+      }
+    }
+    std::vector<double> node_min(static_cast<size_t>(num_nodes) * static_cast<size_t>(dim), 0.0);
+    std::vector<double> node_max(static_cast<size_t>(num_nodes) * static_cast<size_t>(dim), 0.0);
+    for (int i = order_size - 1; i >= 0; --i) {
+      const int u = order[static_cast<size_t>(i)];
+      const int l = tree->left_child(u);
+      const int r = tree->right_child(u);
+      const int f = tree->split_feature(u);
+      const int8_t dir = (f >= 0 && static_cast<size_t>(f) < new_constraints.size())
+                             ? new_constraints[static_cast<size_t>(f)]
+                             : static_cast<int8_t>(0);
+      if (dir != 0 && !tree->IsNumericalSplit(u)) {
+        Log::Fatal("Existing tree %zu has a categorical split on feature %d, which cannot have "
+                   "monotone_constraints[%d] = %d",
+                   tree_idx, f, f, static_cast<int>(dir));
+      }
+      bool need_exact_overlap = false;
+      for (int d = 0; d < dim; ++d) {
+        const double l_min = (l < 0) ? tree->LeafOutput(~l, d)
+                                     : node_min[static_cast<size_t>(l) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        const double l_max = (l < 0) ? l_min
+                                     : node_max[static_cast<size_t>(l) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        const double r_min = (r < 0) ? tree->LeafOutput(~r, d)
+                                     : node_min[static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        const double r_max = (r < 0) ? r_min
+                                     : node_max[static_cast<size_t>(r) * static_cast<size_t>(dim) + static_cast<size_t>(d)];
+        node_min[static_cast<size_t>(u) * static_cast<size_t>(dim) + static_cast<size_t>(d)] = std::min(l_min, r_min);
+        node_max[static_cast<size_t>(u) * static_cast<size_t>(dim) + static_cast<size_t>(d)] = std::max(l_max, r_max);
+        if (dir != 0) {
+          const double va = (dir > 0) ? l_max : l_min;
+          const double vb = (dir > 0) ? r_min : r_max;
+          const double tol = 1e-12 * std::max(std::fabs(va), std::fabs(vb));
+          if ((dir > 0 && l_max > r_min + tol) || (dir < 0 && l_min < r_max - tol)) {
+            need_exact_overlap = true;
+          }
+        }
+      }
+      if (need_exact_overlap) {
+        std::vector<MonotoneLeafRegion> left_leaves;
+        std::vector<MonotoneLeafRegion> right_leaves;
+        std::unordered_map<int, MonotoneBoxConstraint> num_boxes;
+        std::unordered_map<int, MonotoneCatConstraint> cat_boxes;
+        CollectSubtreeLeafRegions(tree, l, f, &num_boxes, &cat_boxes, &left_leaves);
+        num_boxes.clear();
+        cat_boxes.clear();
+        CollectSubtreeLeafRegions(tree, r, f, &num_boxes, &cat_boxes, &right_leaves);
+        for (const auto& lr : left_leaves) {
+          for (const auto& rr : right_leaves) {
+            bool pair_violates = false;
+            for (int d = 0; d < dim; ++d) {
+              const double va = tree->LeafOutput(lr.leaf, d);
+              const double vb = tree->LeafOutput(rr.leaf, d);
+              const double tol = 1e-12 * std::max(std::fabs(va), std::fabs(vb));
+              if ((dir > 0 && va > vb + tol) || (dir < 0 && va < vb - tol)) {
+                pair_violates = true;
+                break;
+              }
+            }
+            if (pair_violates && LeafRegionsOverlap(lr, rr)) {
+              Log::Fatal("Existing tree %zu violates monotone_constraints[%d] = %d; cannot continue or reset training "
+                         "with conflicting monotone_constraints",
+                         tree_idx, f, static_cast<int>(dir));
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 namespace {
 
@@ -343,11 +686,14 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
                "or another model with objective=ordinal_cdf. If the thresholds were chosen automatically, pass those of "
                "the first model as ordinal_thresholds");
   }
+  if (!models_.empty()) {
+    CheckMonotoneConstraintsForExistingTrees(models_, monotone_constraints_, config->monotone_constraints);
+  }
   objective_function_ = objective_function;
   num_tree_per_iteration_ = num_class_;
   if (objective_function_ != nullptr) {
     num_tree_per_iteration_ = objective_function_->NumModelPerIteration();
-    if (objective_function_->IsRenewTreeOutput() && !config->monotone_constraints.empty()) {
+    if (objective_function_->IsRenewTreeOutput() && config->HasMonotoneConstraint()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());
     }
   }
@@ -4036,7 +4382,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   // caller still owns that one, and frees the rejected one while unwinding)
   if (objective_function != nullptr) {
     CHECK_EQ(NumOutputPerIteration(), objective_function->NumModelPerIteration());
-    if (objective_function->IsRenewTreeOutput() && !config_->monotone_constraints.empty()) {
+    if (objective_function->IsRenewTreeOutput() && config_->HasMonotoneConstraint()) {
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function->GetName());
     }
     if (train_data == train_data_ &&
@@ -4364,12 +4710,27 @@ void GBDT::ResetConfig(const Config* config) {
   // data and no tree learner; per-feature checks and learner resets only
   // apply when they exist.
   if (train_data_ != nullptr) {
-    CheckPerFeatureParameters(*config, *train_data_);
-    vector_leaf_cpu::CheckObliviousHessians(config, train_data_->metadata());
+    CheckPerFeatureParameters(*new_config, *train_data_);
+    vector_leaf_cpu::CheckObliviousHessians(new_config.get(), train_data_->metadata());
+  } else if (!new_config->monotone_constraints.empty()) {
+    if (max_feature_idx_ >= 0 &&
+        new_config->monotone_constraints.size() != static_cast<size_t>(max_feature_idx_ + 1)) {
+      Log::Fatal("monotone_constraints has %zu values, but the model has %d features; give one per feature",
+                 new_config->monotone_constraints.size(), max_feature_idx_ + 1);
+    }
+    if (new_config->HasMonotoneConstraint()) {
+      const size_t limit = std::min(new_config->monotone_constraints.size(), feature_infos_.size());
+      for (size_t f = 0; f < limit; ++f) {
+        if (new_config->monotone_constraints[f] != 0 && FeatureInfoIsCategorical(feature_infos_[f])) {
+          Log::Fatal("The output cannot be monotone with respect to categorical features");
+        }
+      }
+    }
   }
-  if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() && !config->monotone_constraints.empty()) {
+  if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() && new_config->HasMonotoneConstraint()) {
     Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());
   }
+  CheckMonotoneConstraintsForExistingTrees(models_, monotone_constraints_, new_config->monotone_constraints);
   ValidateModelShrinkPreconditions(*new_config);
   CheckTreesPerGradientForTraining(*new_config);
   if (train_data_ != nullptr) {
@@ -4520,6 +4881,7 @@ void GBDT::ResetConfig(const Config* config) {
   // the growth slots read the old config until they take the new one
   const std::unique_ptr<Config> previous_config(config_.release());
   config_.reset(new_config.release());
+  monotone_constraints_ = config_->monotone_constraints;
   if (!config_->cegb_penalty_feature_coupled.empty() && !models_.empty()) {
     SyncCEGBUsedFeaturesFromModels(false);
   }
