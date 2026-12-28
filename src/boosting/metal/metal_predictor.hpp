@@ -49,7 +49,7 @@ class MetalPredictor {
                         int predict_type, int start_iteration, int num_iteration,
                         bool deterministic, const MetalEarlyStopConfig& early_stop,
                         void* out_mtl_buffer, int64_t out_byte_offset, int out_data_type,
-                        void* out_host_result);
+                        void* out_host_result, MetalPredictStats* out_stats = nullptr);
 
   bool CanPredict(int predict_type, int num_iteration) const;
 

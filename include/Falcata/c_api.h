@@ -7657,6 +7657,35 @@ FALCATA_C_EXPORT int FLC_CatCTRTransform(CatCTRPoolHandle pool_handle,
                                          int num_threads);
 
 /*!
+ * \brief Extended variant of ``FLC_CatCTRTransform`` with explicit execution backend selection.
+ * \param pool_handle Fitted pool handle returned by ``FLC_CatCTRFitTransform`` or ``FLC_CatCTRFitTransformEx``
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (must be >= pool's ``num_raw_features``)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param copy_orig Non-zero to write ``[raw | ctr]``; 0 to write CTR columns only
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Pre-allocated row-major output buffer
+ * \param num_threads Number of OpenMP threads (<= 0 uses default; used when CPU backend runs)
+ * \param device_mode Backend selector: -1 = auto (Apple Metal when available and beneficial, else CPU), 0 = CPU, 2 = Apple Metal (1 is reserved)
+ * \param gpu_device_id Reserved GPU device ordinal (must be >= 0; unused by CPU/Metal)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CatCTRTransformEx(CatCTRPoolHandle pool_handle,
+                                           const void* data,
+                                           int data_type,
+                                           int64_t nrow,
+                                           int32_t ncol,
+                                           int is_row_major,
+                                           int copy_orig,
+                                           int out_dtype,
+                                           void* out,
+                                           int num_threads,
+                                           int device_mode,
+                                           int gpu_device_id);
+
+/*!
  * \brief Compute strictly nested fold-clean CatCTR features for a single outer CV fold
  *        using the exact fixed 1-way/2-way/RSFC spec schema and priors of ``pool_handle``.
  *
@@ -8372,6 +8401,37 @@ FALCATA_C_EXPORT int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
                                               void* out,
                                               int64_t out_len,
                                               int num_threads);
+
+/*!
+ * \brief Extended variant of ``FLC_FeaturePoolTransform`` with explicit execution backend selection.
+ * \param pool_handle Fitted pool handle returned by ``FLC_FeaturePoolFitTransform`` or ``FLC_FeaturePoolFitTransformEx``
+ * \param data Pointer to dense input matrix (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param data_type Data type of ``data`` (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (>= 0)
+ * \param ncol Number of columns (must be >= pool's ``num_input_features``)
+ * \param is_row_major 1 if ``data`` is row-major, 0 if column-major
+ * \param copy_orig Non-zero to write ``[input | generated]``; 0 to write generated columns only
+ * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param out Pre-allocated row-major output buffer
+ * \param out_len Capacity of ``out`` in elements (must be >= ``nrow * ((copy_orig ? num_in : 0) + num_gen)``)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default; used when CPU backend runs)
+ * \param device_mode Backend selector: -1 = auto (Apple Metal when available and beneficial, else CPU), 0 = CPU, 2 = Apple Metal (1 is reserved)
+ * \param gpu_device_id Reserved GPU device ordinal (must be >= 0; unused by CPU/Metal)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolTransformEx(FeaturePoolHandle pool_handle,
+                                                const void* data,
+                                                int data_type,
+                                                int64_t nrow,
+                                                int32_t ncol,
+                                                int is_row_major,
+                                                int copy_orig,
+                                                int out_dtype,
+                                                void* out,
+                                                int64_t out_len,
+                                                int num_threads,
+                                                int device_mode,
+                                                int gpu_device_id);
 
 /*!
  * \brief Query metadata of a ``FeaturePoolHandle``.

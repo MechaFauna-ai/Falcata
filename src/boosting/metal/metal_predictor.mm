@@ -8335,6 +8335,10 @@ struct MetalPredictor::Impl {
           pipeline_failed = true;
         }
         if (pipeline_failed) {
+          if (use_ext_in || use_ext_out) {
+            fallback_to_cpu("metal_pipeline_unavailable");
+            return;
+          }
           PredictOnCPU(gbdt_, data, data_type, nrow, r0, nr, ncol, is_row_major,
                        need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view, early_stop,
                        out_result + static_cast<size_t>(r0) * num_out);
@@ -8486,7 +8490,7 @@ struct MetalPredictor::Impl {
                         int predict_type, int start_iteration, int num_iteration,
                         bool deterministic, const MetalEarlyStopConfig& early_stop,
                         void* out_mtl_buffer, int64_t out_byte_offset, int out_data_type,
-                        void* out_host_result) {
+                        void* out_host_result, MetalPredictStats* out_stats = nullptr) {
     if (in_mtl_buffer == nullptr) {
       Log::Fatal("MetalPredictor::PredictMTLBuffer: in_mtl_buffer cannot be null");
     }
@@ -8505,7 +8509,7 @@ struct MetalPredictor::Impl {
     PredictCore(nullptr, data_type, nrow, ncol, is_row_major, predict_type, start_iteration,
                 num_iteration, deterministic, early_stop, host_f64, host_i32,
                 in_buf, static_cast<size_t>(in_byte_offset),
-                out_buf, safe_out_offset, out_data_type);
+                out_buf, safe_out_offset, out_data_type, out_stats);
   }
 
   bool CanPredict(int predict_type, int num_iteration) const {
@@ -8602,10 +8606,10 @@ void MetalPredictor::PredictMTLBuffer(void* in_mtl_buffer, int64_t in_byte_offse
                                       int predict_type, int start_iteration, int num_iteration,
                                       bool deterministic, const MetalEarlyStopConfig& early_stop,
                                       void* out_mtl_buffer, int64_t out_byte_offset, int out_data_type,
-                                      void* out_host_result) {
+                                      void* out_host_result, MetalPredictStats* out_stats) {
   impl_->PredictMTLBuffer(in_mtl_buffer, in_byte_offset, data_type, nrow, ncol, is_row_major,
                           predict_type, start_iteration, num_iteration, deterministic, early_stop,
-                          out_mtl_buffer, out_byte_offset, out_data_type, out_host_result);
+                          out_mtl_buffer, out_byte_offset, out_data_type, out_host_result, out_stats);
 }
 
 bool MetalPredictor::CanPredict(int predict_type, int num_iteration) const {

@@ -63,6 +63,8 @@ struct CUDAPredictorDeleter {
 
 #ifdef USE_METAL
 class GBDT;
+class MetalDeviceCatCTRPool;
+class MetalDeviceFeaturePool;
 class MetalPredictor;
 class MetalVectorPredictor;
 struct MetalPredictStats;
@@ -73,6 +75,14 @@ struct MetalPredictorDeleter {
 
 struct MetalVectorPredictorDeleter {
   void operator()(MetalVectorPredictor* ptr) const;
+};
+
+struct MetalDeviceCatCTRPoolDeleter {
+  void operator()(MetalDeviceCatCTRPool* ptr) const;
+};
+
+struct MetalDeviceFeaturePoolDeleter {
+  void operator()(MetalDeviceFeaturePool* ptr) const;
 };
 #endif  // USE_METAL
 
@@ -591,6 +601,8 @@ class Booster {
   mutable std::mutex metal_predictor_mutex_;
   mutable std::unique_ptr<MetalPredictor, MetalPredictorDeleter> metal_predictor_;
   mutable std::unique_ptr<MetalVectorPredictor, MetalVectorPredictorDeleter> metal_vector_predictor_;
+  mutable std::unique_ptr<MetalDeviceCatCTRPool, MetalDeviceCatCTRPoolDeleter> metal_ctr_pool_;
+  mutable std::unique_ptr<MetalDeviceFeaturePool, MetalDeviceFeaturePoolDeleter> metal_fp_pool_;
   mutable std::unordered_map<const GBDT*, std::unique_ptr<MetalPredictor, MetalPredictorDeleter>> metal_sub_predictors_;
 #endif  // USE_METAL
 

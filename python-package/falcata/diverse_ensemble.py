@@ -20,6 +20,7 @@ from .basic import (
     FalcataError,
     _c_str,
     _ConfigAliases,
+    _has_metal_predictor,
     _log_info,
     _param_dict_to_str,
     _resolve_device_type,
@@ -3012,15 +3013,23 @@ class DiverseEnsemble:
             parsed_map[col] = feats
         return self._expand_datetime_frame(X, fitted_cols, parsed_map)
 
-    def transform_features(self, X: Any) -> Any:
+    def transform_features(self, X: Any, *, device: Optional[str] = None) -> Any:
         """Transform raw input ``X`` into the unified feature space expected by :meth:`to_booster`."""
         X = self._apply_parse_datetimes(X)
+        if device is not None:
+            pool_dev: Optional[str] = "metal" if str(device).strip().lower() == "metal" else "cpu"
+        elif getattr(self, "effective_device_type_", "cpu") == "metal" and _has_metal_predictor():
+            pool_dev = "metal"
+        else:
+            pool_dev = "cpu"
         X_cur = (
-            self.cat_ctr_pool_.transform(X, copy_orig=True, dtype=np.float32) if self.cat_ctr_pool_ is not None else X
+            self.cat_ctr_pool_.transform(X, copy_orig=True, dtype=np.float32, device=pool_dev)
+            if self.cat_ctr_pool_ is not None
+            else X
         )
         fp_pool = getattr(self, "feature_pool_", None)
         if fp_pool is not None:
-            X_cur = fp_pool.transform(X_cur, copy_orig=True, dtype=np.float32)
+            X_cur = fp_pool.transform(X_cur, copy_orig=True, dtype=np.float32, device=pool_dev)
         if self.oblique_pool_ is not None:
             X_cur = self._transform_oblique(X_cur)
         na_blocks = int(getattr(self, "na_summary_blocks_", 0))
