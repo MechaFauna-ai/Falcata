@@ -2136,6 +2136,78 @@ __global__ void CollapseLeafWindowsKernel(
   }
 }
 
+__global__ void UndoEmptySplitMetaKernel(
+  const int left_leaf_index,
+  const int right_leaf_index,
+  const data_size_t orig_num_data,
+  const data_size_t orig_data_start,
+  const bool restore_hist_from_right,
+  data_size_t* cuda_leaf_num_data,
+  data_size_t* cuda_leaf_data_start,
+  data_size_t* cuda_leaf_data_end,
+  hist_t** cuda_hist_pool) {
+  cuda_leaf_num_data[left_leaf_index] = orig_num_data;
+  cuda_leaf_data_start[left_leaf_index] = orig_data_start;
+  cuda_leaf_data_end[left_leaf_index] = orig_data_start + orig_num_data;
+  cuda_leaf_num_data[right_leaf_index] = 0;
+  cuda_leaf_data_start[right_leaf_index] = orig_data_start;
+  cuda_leaf_data_end[right_leaf_index] = orig_data_start;
+  if (restore_hist_from_right) {
+    cuda_hist_pool[left_leaf_index] = cuda_hist_pool[right_leaf_index];
+  }
+}
+
+void CUDADataPartition::UndoEmptySplit(
+    const int left_leaf_index,
+    const int right_leaf_index,
+    const data_size_t orig_num_data,
+    const data_size_t orig_data_start,
+    const bool restore_hist_from_right) {
+  if (indices_copy_done_event_ != nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], indices_copy_done_event_, 0));
+  }
+  UndoEmptySplitMetaKernel<<<1, 1, 0, cuda_streams_[0]>>>(
+      left_leaf_index,
+      right_leaf_index,
+      orig_num_data,
+      orig_data_start,
+      restore_hist_from_right,
+      cuda_leaf_num_data_.RawData(),
+      cuda_leaf_data_start_.RawData(),
+      cuda_leaf_data_end_.RawData(),
+      cuda_hist_pool_.RawData());
+  if (orig_num_data > 0) {
+    CollapseLeafWindows({{orig_data_start, orig_num_data, left_leaf_index}});
+  }
+  SynchronizeCUDAStream(cuda_streams_[0], __FILE__, __LINE__);
+  if (cur_num_leaves_ > 1) {
+    --cur_num_leaves_;
+  }
+}
+
+void CUDADataPartition::ResetForClassicRetry() {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
+  pending_gap_block_dim_ = 0;
+  pending_device_level_role_undo_ = false;
+  level_partition_pending_ = false;
+  level_shared_gaps_valid_ = false;
+  leaf_gh_valid_ = false;
+  cur_num_leaves_ = 1;
+  if (use_bagging_) {
+    RestoreBagOrder();
+    if (!leaf_map_zero_dead_) {
+      LaunchFillDataIndexToLeafIndex();
+    }
+  }
+  BeforeTrain();
+  if (exec_stream_ != nullptr) {
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
+}
+
 void CUDADataPartition::CollapseLeafWindows(const std::vector<CUDACollapseWindow>& windows) {
   EnsureLevelPartitioned();  // cuda_plan key final_map_only
   level_shared_gaps_valid_ = false;  // cuda_plan key gap_copy_once: writes outside the batched level apply

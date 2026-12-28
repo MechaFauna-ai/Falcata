@@ -2160,6 +2160,62 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
   if (custom_objective) {
     CheckCustomQuantizedHessians(hessians);
   }
+  struct ScopedNCCLFirstIterRollback {
+    NCCLGBDT<GBDT_T>* owner = nullptr;
+    bool armed = false;
+    bool nesterov_was_uninit = false;
+    explicit ScopedNCCLFirstIterRollback(NCCLGBDT<GBDT_T>* o) : owner(o) {}
+    void Arm() {
+      if (!armed && owner != nullptr && owner->models_.empty()) {
+        armed = true;
+        nesterov_was_uninit = !owner->nesterov_initialized_;
+      }
+    }
+    void Dismiss() { armed = false; }
+    ~ScopedNCCLFirstIterRollback() {
+      if (!armed || owner == nullptr) return;
+      try {
+        while (!owner->models_.empty()) {
+          owner->PopModelTree();
+        }
+        owner->InvalidateFlatForest();
+        owner->nccl_topology_->template RunPerDevice<NCCLGBDTComponent, void>(
+            owner->nccl_gbdt_components_,
+            [](NCCLGBDTComponent* td) {
+              if (td->train_score_updater() != nullptr) {
+                td->train_score_updater()->ResetToInitScore();
+              }
+              if (td->objective_function() != nullptr) {
+                td->objective_function()->OnDiscardIter();
+              }
+              if (td->tree_learner() != nullptr) {
+                td->tree_learner()->ResetAfterFailedFirstIter();
+              }
+            });
+        for (auto& score_updater : owner->valid_score_updater_) {
+          if (score_updater != nullptr) {
+            score_updater->ResetToInitScore();
+          }
+        }
+        owner->boost_from_average_bias_.clear();
+        owner->nccl_grad_batch_remaining_ = 0;
+        if (owner->data_sample_strategy_ != nullptr) {
+          owner->data_sample_strategy_->ResetAfterFailedFirstIter();
+        }
+        owner->OnFirstIterRollback();
+        if (nesterov_was_uninit && owner->nesterov_initialized_) {
+          owner->ResetNesterovState();
+          owner->nccl_topology_->template RunPerDevice<NCCLGBDTComponent, void>(
+              owner->nccl_gbdt_components_,
+              [](NCCLGBDTComponent* td) { td->ResetNesterovBuffers(); });
+        }
+      } catch (const std::exception& e) {
+        Log::Warning("Failed to complete NCCL first-iteration rollback cleanly: %s", e.what());
+      } catch (...) {
+        Log::Warning("Failed to complete NCCL first-iteration rollback cleanly (unknown exception).");
+      }
+    }
+  } nccl_first_iter_guard(this);
   ScopedNCCLFeatureViewGuard view_guard(this, this->iter_);
   const Dataset* birth_view = this->train_data_;
   const double applied_shrink_factor = this->ApplyModelShrinkage();
@@ -2182,7 +2238,9 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
       }
     });
     nccl_grad_batch_remaining_ = 0;
+    nccl_first_iter_guard.Arm();
   } else {
+    nccl_first_iter_guard.Arm();
     for (int cur_out_id = 0; cur_out_id < num_outputs; ++cur_out_id) {
       init_scores[static_cast<size_t>(cur_out_id)] = BoostFromAverage(cur_out_id, true);
     }
@@ -2409,6 +2467,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
             thread_data->objective_function()->OnDiscardIter();
           }
         });
+    nccl_first_iter_guard.Dismiss();
     return true;
   }
 
@@ -2477,6 +2536,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
         }
       });
   ++this->iter_;
+  nccl_first_iter_guard.Dismiss();
   return false;
 }
 
@@ -2756,6 +2816,55 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
   if (custom_objective) {
     CheckCustomQuantizedHessians(hessians);
   }
+  struct ScopedNCCLFirstIterRollback {
+    NCCLGBDT<DART>* owner = nullptr;
+    bool armed = false;
+    explicit ScopedNCCLFirstIterRollback(NCCLGBDT<DART>* o) : owner(o) {}
+    void Arm() {
+      if (!armed && owner != nullptr && owner->models_.empty()) {
+        armed = true;
+      }
+    }
+    void Dismiss() { armed = false; }
+    ~ScopedNCCLFirstIterRollback() {
+      if (!armed || owner == nullptr) return;
+      try {
+        while (!owner->models_.empty()) {
+          owner->PopModelTree();
+        }
+        owner->InvalidateFlatForest();
+        const auto& empty_models = owner->models_;
+        owner->nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+            owner->nccl_gbdt_components_,
+            [&empty_models](NCCLGBDTComponent* td) {
+              td->ResetRankModelsFromMaster(empty_models, 0);
+              if (td->train_score_updater() != nullptr) {
+                td->train_score_updater()->ResetToInitScore();
+              }
+              if (td->objective_function() != nullptr) {
+                td->objective_function()->OnDiscardIter();
+              }
+              if (td->tree_learner() != nullptr) {
+                td->tree_learner()->ResetAfterFailedFirstIter();
+              }
+            });
+        for (auto& score_updater : owner->valid_score_updater_) {
+          if (score_updater != nullptr) {
+            score_updater->ResetToInitScore();
+          }
+        }
+        owner->boost_from_average_bias_.clear();
+        if (owner->data_sample_strategy_ != nullptr) {
+          owner->data_sample_strategy_->ResetAfterFailedFirstIter();
+        }
+        owner->OnFirstIterRollback();
+      } catch (const std::exception& e) {
+        Log::Warning("Failed to complete NCCL DART first-iteration rollback cleanly: %s", e.what());
+      } catch (...) {
+        Log::Warning("Failed to complete NCCL DART first-iteration rollback cleanly (unknown exception).");
+      }
+    }
+  } nccl_first_iter_guard(this);
   ScopedNCCLFeatureViewGuard view_guard(this, this->iter_);
   const Dataset* birth_view = this->train_data_;
   const bool vec_mode = (this->leaf_value_dim_ > 1);
@@ -2764,6 +2873,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
   // Step 1: drop selected trees from every rank's training score before computing gradients.
   // If GetTrainingScore() already dropped trees for this iteration (e.g. custom fobj in
   // Booster.update(fobj=...)), reuse that drop instead of double-dropping.
+  nccl_first_iter_guard.Arm();
   if (!this->is_update_score_cur_iter_) {
     this->SelectDroppedTrees();
     ShrinkAndAddDroppedDART(-1.0, true);
@@ -2790,6 +2900,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
           }
         });
   } else {
+    nccl_first_iter_guard.Arm();
     for (int cur_out_id = 0; cur_out_id < num_outputs; ++cur_out_id) {
       init_scores[static_cast<size_t>(cur_out_id)] = BoostFromAverage(cur_out_id, true);
     }
@@ -2934,6 +3045,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
       }
     }
     this->is_update_score_cur_iter_ = false;
+    nccl_first_iter_guard.Dismiss();
     return true;
   }
 
@@ -2974,6 +3086,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
   this->iter_birth_views_.push_back(birth_view);
   ++this->iter_;
   this->is_update_score_cur_iter_ = false;
+  nccl_first_iter_guard.Dismiss();
   return false;
 }
 

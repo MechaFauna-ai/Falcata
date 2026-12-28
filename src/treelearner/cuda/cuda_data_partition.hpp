@@ -579,6 +579,19 @@ class CUDADataPartition: public NCCLInfo {
   void ReadPrefetchedSplitBatch(const int num_splits, std::vector<int>* out) const;
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 
+  /*! \brief Undo a classic per-split partition whose left or right child has 0 real rows.
+   *  Restores leaf_num_data / leaf_data_start / leaf_data_end, histogram pool slot, leaf map,
+   *  and decrements cur_num_leaves_ so the parent leaf remains intact without committing a split. */
+  void UndoEmptySplit(int left_leaf_index,
+                      int right_leaf_index,
+                      data_size_t orig_num_data,
+                      data_size_t orig_data_start,
+                      bool restore_hist_from_right);
+
+  /*! \brief Reset data partition back to the root leaf for a classic per-split retry
+   *  (restoring bag order if bagging is active, and clearing any pending map-only state). */
+  void ResetForClassicRetry();
+
   /*! \brief the stream the batched apply kernels run on */
   cudaStream_t apply_stream() const { return cuda_streams_[0]; }
   /*! \brief cuda_plan key device_levels: run the apply stream's launches on \p stream (the device levels' one

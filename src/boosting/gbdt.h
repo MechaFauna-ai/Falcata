@@ -1542,6 +1542,24 @@ class GBDT : public GBDTBase {
   #ifdef USE_CUDA
   CUDAVector<score_t> nesterov_raw_grad_cuda_;
   #endif  // USE_CUDA
+  /*! \brief Subclass hook invoked when the first iteration rolls back before any tree is committed. */
+  virtual void OnFirstIterRollback() {}
+
+  /*! \brief RAII helper that rolls back first-iteration state (BoostFromAverage score additions,
+   *  partial trees, Nesterov init, gradient batch) if TrainOneIter / VectorTrainOneIter throws before commit. */
+  struct ScopedFirstIterRollbackGuard {
+    GBDT* owner = nullptr;
+    bool armed = false;
+    bool nesterov_was_uninitialized = false;
+
+    explicit ScopedFirstIterRollbackGuard(GBDT* gbdt) : owner(gbdt) {}
+    ~ScopedFirstIterRollbackGuard();
+    void Arm();
+    void Dismiss() { armed = false; }
+    ScopedFirstIterRollbackGuard(const ScopedFirstIterRollbackGuard&) = delete;
+    ScopedFirstIterRollbackGuard& operator=(const ScopedFirstIterRollbackGuard&) = delete;
+  };
+
   /*! \brief RAII helper that activates feature_view_datasets_[iter % M] and its warm TreeLearner
    *  for the current boosting iteration without resetting or re-scoring train/valid scores. */
   struct ScopedFeatureViewGuard {

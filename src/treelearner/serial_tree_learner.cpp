@@ -257,6 +257,24 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   }
 }
 
+void SerialTreeLearner::ResetAfterFailedFirstIter() {
+  if (cpu_quantizer_ != nullptr && share_state_ != nullptr) {
+    ConfigureCpuQuantizer(share_state_->is_constant_hessian, /*preserve_state=*/false);
+  }
+  if (config_ != nullptr) {
+    col_sampler_.SetConfig(config_);
+    col_sampler_.SetRandom(Random(config_->feature_fraction_seed));
+    col_sampler_.ResetTreeIndex();
+    if (train_data_ != nullptr) {
+      col_sampler_.SetTrainingData(train_data_);
+    }
+  }
+  vec_tree_count_ = 0;
+  vec_sketch_iter_ = 0;
+  honest_tree_counter_ = 0;
+  missing_policy_tree_counter_ = 0;
+}
+
 void SerialTreeLearner::ResetConfig(const Config* config) {
   if (config_->num_leaves != config->num_leaves) {
     config_ = config;
@@ -328,6 +346,7 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
   Common::FunctionTimer fun_timer("SerialTreeLearner::Train", global_timer);
   gradients_ = gradients;
   hessians_ = hessians;
+  cpu_scalar_quant_hess_scale_ = 0.0;
   int num_threads = OMP_NUM_THREADS();
   if (share_state_->num_threads != num_threads && share_state_->num_threads > 0) {
     Log::Warning(
@@ -499,6 +518,7 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
   }
   gradients_ = gradients;
   hessians_ = hessians;
+  cpu_scalar_quant_hess_scale_ = 0.0;
 
   if (honest_for_this_tree) {
     const data_size_t n_est = static_cast<data_size_t>(honest_est_indices_.size());
@@ -767,6 +787,7 @@ void SerialTreeLearner::BeforeTrain() {
   data_partition_->Init();
 
   quant_hessian_ridge_ = 0.0;
+  cpu_scalar_quant_hess_scale_ = 0.0;
   const int cur_ef_slot = next_quant_ef_slot_;
   next_quant_ef_slot_ = -1;
   if (!IsCUDATreeLearner() && config_->use_quantized_grad && num_data_ > 0) {
@@ -778,6 +799,18 @@ void SerialTreeLearner::BeforeTrain() {
     const bool is_bagged = (bag_cnt < num_data_);
     const bool const_hess =
         share_state_->is_constant_hessian && train_data_->metadata().weights() == nullptr;
+    // Keep exact integer quantized Hessians in cpu_quant_hessians_ and dequantize the double
+    // bin sums after histogram construction when path_smooth > 0, eliminating float32 per-row
+    // rounding noise that flips .5 tie-breaking boundaries while preserving SmallNodeSearch
+    // on non-path_smooth CPU quantized workloads.
+    const bool keep_int_hess =
+        config_->path_smooth > 0.0 &&
+        !share_state_->is_constant_hessian &&
+        Network::num_machines() == 1 &&
+        !config_->linear_tree &&
+        config_->tree_growth != std::string("oblivious") &&
+        config_->split_axis != std::string("sparse_oblique") &&
+        config_->era_split_mode == std::string("none");
     cpu_quant_gradients_.resize(static_cast<size_t>(num_data_));
     cpu_quant_hessians_.resize(static_cast<size_t>(num_data_));
     cpu_quantizer_->DiscretizePlane(
@@ -785,9 +818,12 @@ void SerialTreeLearner::BeforeTrain() {
         is_bagged ? bag_idx : nullptr, is_bagged ? bag_cnt : 0,
         const_hess, /*copy_hess=*/false,
         cpu_quant_gradients_.data(), cpu_quant_hessians_.data(),
-        cur_ef_slot);
+        cur_ef_slot, /*dequantize_hess=*/!keep_int_hess);
     gradients_ = cpu_quant_gradients_.data();
     hessians_ = cpu_quant_hessians_.data();
+    if (keep_int_hess) {
+      cpu_scalar_quant_hess_scale_ = cpu_quantizer_->last_hess_dequant();
+    }
     quant_hessian_ridge_ = ComputeCpuQuantHessianRidge(is_bagged, const_hess);
   }
   histogram_pool_.SetExtraL2(quant_hessian_ridge_);
@@ -806,6 +842,9 @@ void SerialTreeLearner::BeforeTrain() {
   } else {
     // use bagging, only use part of data
     smaller_leaf_splits_->Init(0, data_partition_.get(), gradients_, hessians_);
+  }
+  if (cpu_scalar_quant_hess_scale_ > 0.0) {
+    smaller_leaf_splits_->ScaleSumHessians(cpu_scalar_quant_hess_scale_);
   }
 
   larger_leaf_splits_->Init();
@@ -827,6 +866,7 @@ bool SerialTreeLearner::UseByNodeOnlyHistograms() const {
 bool SerialTreeLearner::SmallNodeSearchEligible() {
   const data_size_t num_data = full_train_data_->num_data();
   if (IsCUDATreeLearner() || Network::num_machines() > 1 || num_features_ <= 0 ||
+      cpu_scalar_quant_hess_scale_ > 0.0 ||
       num_data > SmallNodeSearch::kMaxData ||
       static_cast<size_t>(num_data) * num_features_ * sizeof(uint16_t) > SmallNodeSearch::kMaxColumnBytes) {
     return false;
@@ -1248,6 +1288,24 @@ void SerialTreeLearner::ConstructHistograms(
       smaller_leaf_splits_->num_data_in_leaf(), gradients_, hessians_,
       ordered_gradients_.data(), ordered_hessians_.data(), share_state_.get(),
       ptr_smaller_leaf_hist_data);
+  auto scale_hist_hessians = [&](FeatureHistogram* hist_array) {
+    if (!(cpu_scalar_quant_hess_scale_ > 0.0)) {
+      return;
+    }
+    const double hscale = cpu_scalar_quant_hess_scale_;
+    for (int f = 0; f < num_features_; ++f) {
+      if (is_feature_used[f] == 0) {
+        continue;
+      }
+      const FeatureMetainfo* meta = hist_array[f].meta();
+      const int n_bins = meta->num_bin - meta->offset;
+      hist_t* data = hist_array[f].RawData();
+      for (int i = 0; i < n_bins; ++i) {
+        GET_HESS(data, i) *= hscale;
+      }
+    }
+  };
+  scale_hist_hessians(smaller_leaf_histogram_array_);
   if (larger_leaf_histogram_array_ != nullptr && !use_subtract) {
     // construct larger leaf
     hist_t* ptr_larger_leaf_hist_data =
@@ -1257,6 +1315,7 @@ void SerialTreeLearner::ConstructHistograms(
         larger_leaf_splits_->num_data_in_leaf(), gradients_, hessians_,
         ordered_gradients_.data(), ordered_hessians_.data(), share_state_.get(),
         ptr_larger_leaf_hist_data);
+    scale_hist_hessians(larger_leaf_histogram_array_);
   }
 }
 
@@ -4257,6 +4316,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
         !plan.varying_hessian && share_state_->is_constant_hessian &&
         train_data_->metadata().weights() == nullptr;
     const size_t stride = static_cast<size_t>(num_data_);
+    const bool keep_int_hess = (config_->era_split_mode == std::string("none"));
     cpu_quant_gradients_.resize(static_cast<size_t>(num_planes) * stride);
     cpu_quant_hessians_.resize(stride);
     for (int k = 0; k < num_planes; ++k) {
@@ -4270,7 +4330,8 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
           /*copy_hess=*/(k > 0),
           cpu_quant_gradients_.data() + static_cast<size_t>(k) * stride,
           (k == 0) ? cpu_quant_hessians_.data() : nullptr,
-          /*ef_slot_id=*/k);
+          /*ef_slot_id=*/k,
+          /*dequantize_hess=*/!keep_int_hess);
     }
     sketch_grad = cpu_quant_gradients_.data();
     shared_hess = cpu_quant_hessians_.data();
@@ -4333,11 +4394,16 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   const int num_threads = OMP_NUM_THREADS();
   const double eff_lambda_l2 = config_->lambda_l2 + quant_hessian_ridge_;
   const double eps = static_cast<double>(kEpsilon);
+  const double quant_hess_scale =
+      (!IsCUDATreeLearner() && config_->use_quantized_grad && num_data_ > 0 && cpu_quantizer_ != nullptr)
+          ? cpu_quantizer_->last_hess_dequant()
+          : 0.0;
 
   // Per-leaf state and histogram pool (one slab per splittable leaf, freed once unsplittable).
   std::vector<std::vector<double>> leaf_hists(static_cast<size_t>(max_leaves));
   std::vector<std::vector<double>> leaf_sum_g(static_cast<size_t>(max_leaves));
   std::vector<double> leaf_sum_h(static_cast<size_t>(max_leaves), 0.0);
+  std::vector<double> leaf_sum_h_int(static_cast<size_t>(max_leaves), 0.0);
   std::vector<data_size_t> leaf_cnt(static_cast<size_t>(max_leaves), 0);
   std::vector<VectorSplitCandidate> best_split(static_cast<size_t>(max_leaves));
   // per-node keys, and each leaf's K searched outputs (its children's parent outputs)
@@ -4364,6 +4430,10 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       sum += static_cast<double>(values[root_idx[j]]);
     }
     (plane == 0 ? root_h : leaf_sum_g[0][static_cast<size_t>(plane - 1)]) = sum;
+  }
+  leaf_sum_h_int[0] = root_h;
+  if (quant_hess_scale > 0.0) {
+    root_h *= quant_hess_scale;
   }
   leaf_sum_h[0] = root_h;
   leaf_cnt[0] = root_cnt;
@@ -4431,6 +4501,8 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       return;
     }
     const double parent_h = leaf_sum_h[static_cast<size_t>(leaf)];
+    const double parent_h_search =
+        quant_hess_scale > 0.0 ? leaf_sum_h_int[static_cast<size_t>(leaf)] : parent_h;
     const double sum_h_eps = parent_h + 2.0 * eps;
     double parent_gain = 0.0;
     const double inv_parent_denom = 1.0 / (sum_h_eps + eff_lambda_l2);
@@ -4481,11 +4553,12 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       }
       if (use_reg) {
         vector_leaf_cpu::FindBestSplitForFeatureReg(
-            train_data_, config_, reg_node, f, K, f_hist, p_grad, parent_h,
-            leaf_labelled[static_cast<size_t>(leaf)], cand, quant_hessian_ridge_);
+            train_data_, config_, reg_node, f, K, f_hist, p_grad, parent_h_search,
+            leaf_labelled[static_cast<size_t>(leaf)], cand, quant_hessian_ridge_, quant_hess_scale);
       } else {
-        FindBestSplitForFeature(train_data_, config_, f, K, f_hist, p_grad, parent_h,
-                                leaf_labelled[static_cast<size_t>(leaf)], min_gain_shift, cand, quant_hessian_ridge_);
+        FindBestSplitForFeature(train_data_, config_, f, K, f_hist, p_grad, parent_h_search,
+                                leaf_labelled[static_cast<size_t>(leaf)], min_gain_shift, cand,
+                                quant_hessian_ridge_, quant_hess_scale);
       }
       if (custom_bynode && cand->gain > 0.0) {
         cand->gain *= col_sampler_.feature_group_gain_weight(f);  // feature_group_weights
@@ -4631,10 +4704,12 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
 
       leaf_sum_g[static_cast<size_t>(best_leaf)] = chosen.left_sum_grad;
       leaf_sum_h[static_cast<size_t>(best_leaf)] = chosen.left_sum_hessian;
+      leaf_sum_h_int[static_cast<size_t>(best_leaf)] = chosen.left_sum_hessian_int;
       leaf_cnt[static_cast<size_t>(best_leaf)] = actual_lc;
 
       leaf_sum_g[static_cast<size_t>(right_leaf)] = chosen.right_sum_grad;
       leaf_sum_h[static_cast<size_t>(right_leaf)] = chosen.right_sum_hessian;
+      leaf_sum_h_int[static_cast<size_t>(right_leaf)] = chosen.right_sum_hessian_int;
       leaf_cnt[static_cast<size_t>(right_leaf)] = actual_rc;
       data_size_t left_labelled = actual_lc;
       data_size_t right_labelled = actual_rc;
