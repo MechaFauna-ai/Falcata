@@ -36,6 +36,8 @@ what makes this gate a regression test for THIS bug rather than a smoke test;
 Usage:
   python tests/gates/sparse_column_view.py
   python tests/gates/sparse_column_view.py --dataset /path/to/x.dataset
+  python tests/gates/sparse_column_view.py --only results   # leaf checks only
+  python tests/gates/sparse_column_view.py --only speed     # speed ratio only, needs a quiet machine
   FALCATA_SPARSE_GATE_DATA=/a.dataset:/b.dataset python tests/gates/sparse_column_view.py
 """
 
@@ -117,7 +119,7 @@ def check(name, booster, min_data_in_leaf):
     return ok
 
 
-def run_dataset(path, lgb):
+def run_dataset(path, lgb, only=None):
     """Train on an existing binary dataset. Its label may be a placeholder, so
     a target is supplied here; the invariants do not depend on which one."""
     saved_params = binary_dataset_params(path)
@@ -128,10 +130,14 @@ def run_dataset(path, lgb):
     num_data = ds.num_data()
     params["min_data_in_leaf"] = max(1000, num_data // 170)
     ds.set_label(GAUSS_LEVELS[np.random.default_rng(0).integers(0, 5, size=num_data)])
-    booster = lgb.train(params, ds, num_boost_round=ROUNDS)
-    ok = check(f"{Path(path).name} ({num_data:,} rows)", booster, params["min_data_in_leaf"])
-    del booster
-    return ok and check_packed_read_speedup(path, ds, lgb)
+    ok = True
+    if only != "speed":
+        booster = lgb.train(params, ds, num_boost_round=ROUNDS)
+        ok = check(f"{Path(path).name} ({num_data:,} rows)", booster, params["min_data_in_leaf"])
+        del booster
+    if only != "results":
+        ok = ok and check_packed_read_speedup(path, ds, lgb)
+    return ok
 
 
 # The packed split read's win must survive sparse columns: a per-TREE fallback
@@ -201,6 +207,11 @@ def main():
         action="store_true",
         help="fail instead of skipping when no real dataset is available",
     )
+    parser.add_argument(
+        "--only",
+        choices=("results", "speed"),
+        help="run only the leaf checks (safe beside other work) or only the speed ratio; default both",
+    )
     args = parser.parse_args()
 
     import falcata as lgb
@@ -222,8 +233,9 @@ def main():
             return 1
         print(f"SKIP {message}")
 
-    results = [run_dataset(p, lgb) for p in present]
-    results.append(run_synthetic(lgb))
+    results = [run_dataset(p, lgb, args.only) for p in present]
+    if args.only != "speed":
+        results.append(run_synthetic(lgb))
     return 0 if all(results) else 1
 
 

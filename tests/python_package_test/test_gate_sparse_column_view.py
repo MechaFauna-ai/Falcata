@@ -65,6 +65,41 @@ def test_binary_params_reach_correctness_and_throughput(tmp_path, monkeypatch, b
     assert gate.PARAMS["max_bin"] == 5  # synthetic inputs keep their original construction
 
 
+@pytest.mark.parametrize(("only", "calls"), [("results", ["train"]), ("speed", ["timed", "timed"])])
+def test_each_half_runs_alone(monkeypatch, only, calls):
+    seen = []
+    ds = SimpleNamespace(construct=lambda: None, num_data=lambda: 4000, set_label=lambda _: None, get_params=lambda: {})
+
+    def train(params, ds, num_boost_round):
+        seen.append("train")
+        return SimpleNamespace(model_to_string=lambda: "\nTree=0\nleaf_count=2000 2000\nleaf_weight=2000 2000\n")
+
+    def timed(params, *_):
+        seen.append("timed")
+        return 1.0 if "cuda_plan" in params else 1.06
+
+    monkeypatch.setattr(gate, "binary_dataset_params", lambda _: {})
+    monkeypatch.setattr(gate, "timed_train", timed)
+    lgb_stub = SimpleNamespace(Dataset=lambda *_, **__: ds, train=train)
+    assert gate.run_dataset(Path("x.data"), lgb_stub, only)
+    assert seen == calls
+
+
+@pytest.mark.parametrize(("only", "synthetic"), [(None, True), ("results", True), ("speed", False)])
+def test_main_passes_the_half_to_every_case(tmp_path, monkeypatch, only, synthetic):
+    path = tmp_path / "x.dataset"
+    path.write_bytes(b"")
+    seen = []
+    monkeypatch.delenv("FALCATA_SPARSE_GATE_DATA", raising=False)
+    monkeypatch.setattr(gate, "latest_numerai_dataset", lambda: None)
+    monkeypatch.setattr(gate, "run_dataset", lambda p, _lgb, half: seen.append((p, half)) or True)
+    monkeypatch.setattr(gate, "run_synthetic", lambda _lgb: seen.append("synthetic") or True)
+    option = [] if only is None else ["--only", only]
+    monkeypatch.setattr(sys, "argv", ["gate", "--dataset", str(path), "--require-sparse-dataset", *option])
+    assert gate.main() == 0
+    assert seen == [(path, only), *(["synthetic"] if synthetic else [])]
+
+
 def test_saved_params_do_not_relax_leaf_invariants(tmp_path, monkeypatch):
     booster = SimpleNamespace(model_to_string=lambda: "\nTree=0\nleaf_count=999 2000\nleaf_weight=999 2001\n")
     assert not gate.check("bad leaves", booster, min_data_in_leaf=1000)
