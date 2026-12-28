@@ -44,6 +44,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `rmse_with_uncertainty` + virtual ensembles, and native C++ Conformal
   Prediction (`ConformalRegressor`, `ConformalClassifier`: Split, CQR, CV+,
   NexCP, LAC/APS/RAPS).
+- `flc.reconcile_hurdle` (`FLC_HurdleReconcile`, CPU & CUDA): combines separate
+  models for the sign and size of a target into three coherent probabilities,
+  optionally without changing the predicted mean. Opt-in.
 - New interpretable, domain, and advanced tree families on CPU & CUDA:
   Explainable Boosting Machines (`EBMRegressor` / `EBMClassifier`), FairGBM
   fairness-constrained boosting, GPU Survival (`survival_aft`, `survival_cox`,

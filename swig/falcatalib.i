@@ -153,6 +153,7 @@
 %ignore FLC_ConformalClassifyPredict;
 %ignore FLC_ConformalRegressionMetrics;
 %ignore FLC_ConformalClassificationMetrics;
+%ignore FLC_HurdleReconcile;
 %ignore FLC_BoosterPredictPGBMForMat;
 %ignore FLC_BoosterPartialDependence;
 %ignore FLC_BoosterCalibratePGBM;

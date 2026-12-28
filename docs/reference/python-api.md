@@ -787,7 +787,7 @@ csf = falcata.CatSetForest(
 
 Key methods: `fit(X_sets, y, *, X_num=None, sample_weight=None, vocab_sizes=None)`, `predict(X_sets, *, X_num=None, raw_score=False, device=None)`, `predict_proba(X_sets, *, X_num=None, device=None)`, `save_model()`, `load_model()`, `to_bytes()`, `from_bytes()`.
 
-### Conformal Prediction (`ConformalRegressor`, `ConformalClassifier`) & IBUG (`IBUGRegressor`)
+### Conformal Prediction (`ConformalRegressor`, `ConformalClassifier`), IBUG (`IBUGRegressor`) & Hurdle Reconciliation (`reconcile_hurdle`)
 
 | Symbol | Signature | Description |
 | --- | --- | --- |
@@ -797,6 +797,7 @@ Key methods: `fit(X_sets, y, *, X_num=None, sample_weight=None, vocab_sizes=None
 | `conformal_regression_metrics` | `conformal_regression_metrics(y_true, intervals, alpha=0.1)` | Empirical coverage, mean/median width, and Winkler interval score. |
 | `conformal_classification_metrics` | `conformal_classification_metrics(y_true, pred_sets)` | Empirical coverage, average set size, empty-set rate, and singleton rate. |
 | `conformal_group_coverage` | `conformal_group_coverage(y_true, intervals_or_sets, groups, *, alpha=0.1, task="auto")` | Per-group coverage diagnostics for regression intervals or classification sets. |
+| `reconcile_hurdle` | `reconcile_hurdle(p_pos, p_neg, mag_pos, mag_neg, *, policy="report", num_threads=0)` | Pool the heads of a signed hurdle model over seeds and make the sign probabilities coherent (`policy`: `"report"`, `"mean_preserving"`, `"proportional"`). Returns `HurdleReconciliation(masses, cond_means, signed_mean, excess_count, max_excess)`; CuPy / PyTorch CUDA inputs are processed on the GPU and give device outputs (`FLC_HurdleReconcile`). |
 | `IBUGRegressor` | `IBUGRegressor(booster, *, k=11, affinity="count", weighted=False, use_point_preds=True, gamma=1.0, delta=0.0, device=None, gpu_device_id=0, start_iteration=0, num_iteration=None)` | Instance-Based Uncertainty for GBDTs (`fit`, `calibrate`, `predict`, `predict_interval`, `close`). |
 
 See [Random Forests, Advanced Trees & Feature Pools](../guides/advanced-features.md).

@@ -267,6 +267,9 @@
     <ClInclude Include="..\src\boosting\diverse_ensemble_planner.hpp">
       <Filter>src\boosting</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\boosting\hurdle_reconcile.hpp">
+      <Filter>src\boosting</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\boosting\ibug.hpp">
       <Filter>src\boosting</Filter>
     </ClInclude>
@@ -367,6 +370,12 @@
     </ClCompile>
     <ClCompile Include="..\src\c_api_predict.cpp">
       <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\c_api_hurdle.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\hurdle_reconcile.cpp">
+      <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\c_api_ibug.cpp">
       <Filter>src</Filter>
