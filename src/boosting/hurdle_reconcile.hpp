@@ -136,20 +136,22 @@ FALCATA_HURDLE_HD HurdleRow HurdleReconcileRow(const T* p_pos, const T* p_neg, c
   r.mean_neg = sum_p_neg > 0.0 ? HurdleMin(HurdleMax(sum_m_neg / sum_p_neg, min_neg), max_neg) : 0.0;
   r.signed_mean = sum_m_pos / seeds - sum_m_neg / seeds;
 
-  const double total = r.p_pos + r.p_neg;
-  const double excess = total - 1.0;
+  // Subtracting the larger probability first keeps a zero mass that would vanish if their sum rounded to one.
+  const double rest = (1.0 - HurdleMax(r.p_pos, r.p_neg)) - HurdleMin(r.p_pos, r.p_neg);
+  const double excess = -rest;
   if (!(excess > (seeds + 2.0) * DBL_EPSILON)) {
     r.excess = 0.0;
-    r.p_zero = HurdleMax(1.0 - total, 0.0);
+    r.p_zero = HurdleMax(rest, 0.0);
     return r;
   }
   r.excess = excess;
   if (policy == C_API_HURDLE_REPORT_ONLY) {
-    r.p_zero = 1.0 - total;  // negative: the caller asked to see the incoherent heads as they are
+    r.p_zero = rest;  // negative: the caller asked to see the incoherent heads as they are
     return r;
   }
   r.p_zero = 0.0;
   if (policy == C_API_HURDLE_PROPORTIONAL) {
+    const double total = r.p_pos + r.p_neg;
     r.p_pos /= total;
     r.p_neg /= total;
     r.signed_mean = HurdleMul(r.p_pos, r.mean_pos) - HurdleMul(r.p_neg, r.mean_neg);

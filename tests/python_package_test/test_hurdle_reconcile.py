@@ -109,10 +109,12 @@ def test_million_random_pairs_and_edge_cases():
     np.testing.assert_array_equal(res.masses[valid][:, [2, 0]], np.stack(heads[:2], axis=1)[valid])
 
 
-def test_small_corrected_masses_keep_their_precision():
+def test_small_masses_keep_their_precision():
     """A tiny magnitude leaves its sign a tiny mass, not zero: a zero would give that class an infinite log loss."""
     res = flc.reconcile_hurdle([1.0], [1.0], [1.0], [1e-17], policy="mean_preserving")
     np.testing.assert_allclose(res.masses, [[1e-17, 0.0, 1.0]], rtol=1e-15, atol=0)
+    res = flc.reconcile_hurdle([0.5], [np.nextafter(0.5, 0)], [1.0], [1.0])
+    assert res.masses[0, 1] == 2.0**-54
 
 
 def test_swapping_the_signs_mirrors_the_result():

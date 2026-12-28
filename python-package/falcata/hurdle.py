@@ -54,7 +54,7 @@ def _device_heads(heads: List[Any]) -> List[Any]:
         if _is_torch_tensor(h):
             import torch  # noqa: PLC0415
 
-            out.append(h.to(torch.float32 if dtype == np.float32 else torch.float64).contiguous())
+            out.append(h.to(torch.float32 if dtype == np.float32 else torch.float64).resolve_neg().contiguous())
         else:
             import cupy  # noqa: PLC0415
 
