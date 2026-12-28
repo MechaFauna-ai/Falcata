@@ -1153,8 +1153,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         }
       }
       if (boosting != std::string("gbdt")) {
-        Log::Fatal("tree_mode=vector_leaf multi-target training requires "
-                   "boosting=gbdt.");
+        if (boosting != std::string("dart") && boosting != std::string("rf")) {
+          Log::Fatal("tree_mode=vector_leaf multi-target training supports boosting=gbdt, dart and rf, not %s.",
+                     boosting.c_str());
+        }
+        if (device_type == std::string("metal") || (device_type == std::string("cuda") && num_gpu > 1)) {
+          Log::Fatal("tree_mode=vector_leaf multi-target training with boosting=%s supports device_type=cpu and "
+                     "device_type=cuda with num_gpu=1.", boosting.c_str());
+        }
       }
       // plain per-row bagging is supported: the CUDA bagging path is
       // index-based (one shared row subset feeds every target's histogram

@@ -131,6 +131,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `split_select_weights`, `always_split_variables` and `feature_groups`; these
   were ignored without a message. With `lambda_l1` or `max_delta_step` set,
   `sketch_method=auto` uses `top_k` and `sketch_method=random_proj` is an error.
+- `tree_mode=vector_leaf` multi-target training supports `boosting=dart` and
+  `boosting=rf` on the CPU and CUDA (one GPU).
 - **Models that change & upgrade notes:** existing `DiverseEnsemble` calls can
   select different candidates, transforms, and weights due to new on-by-default
   AutoML policies; explicit `quant_mode="auto", deterministic=True` on eligible
