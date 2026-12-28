@@ -193,6 +193,7 @@ void PredictCatSetForestMetal(const CatSetForestModel& model,
                               int64_t nrow,
                               const CatSetColumnView* set_columns,
                               int32_t raw_score,
+                              int32_t num_threads,
                               double* out_preds);
 #endif  // USE_METAL
 

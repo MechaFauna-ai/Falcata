@@ -247,6 +247,25 @@ int FLC_ObliqueTransformMetalRankGauss(const void* data,
   API_END();
 }
 
+int FLC_ObliqueShouldUseMetal(int64_t nrow,
+                              int32_t ncol,
+                              int64_t total_terms,
+                              int has_rank_gauss,
+                              int data_type,
+                              int out_dtype,
+                              int is_c_contiguous,
+                              int* out_use_metal) {
+  API_BEGIN();
+  if (out_use_metal == nullptr) {
+    Falcata::Log::Fatal("FLC_ObliqueShouldUseMetal: out_use_metal must be non-null.");
+  }
+  *out_use_metal = Falcata::ObliqueShouldUseMetal(
+      nrow, ncol, total_terms, has_rank_gauss, data_type, out_dtype, is_c_contiguous)
+                       ? 1
+                       : 0;
+  API_END();
+}
+
 int FLC_ObliquePoolFitRankGauss(const void* data,
                                 int data_type,
                                 int64_t nrow,
