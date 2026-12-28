@@ -1,6 +1,7 @@
 # coding: utf-8
 """Two-model signed magnitude candidate of ``ModelSpec`` (L2 size times cross-entropy direction)."""
 
+import ctypes
 import os
 import pickle
 
@@ -14,10 +15,12 @@ from falcata import (
     SignedMagnitude,
     build_signed_magnitude_targets,
 )
+from falcata.basic import _has_metal_predictor
 from falcata.signed_magnitude import train_signed_magnitude
 
 HAS_CUDA = os.environ.get("TASK", "") == "cuda"
-DEVICES = ["cpu", "cuda"] if HAS_CUDA else ["cpu"]
+HAS_METAL = _has_metal_predictor()
+DEVICES = ["cpu"] + (["cuda"] if HAS_CUDA else []) + (["metal"] if HAS_METAL else [])
 TREE = {"num_leaves": 7, "learning_rate": 0.1, "min_data_in_leaf": 10}
 
 
@@ -98,8 +101,10 @@ def test_three_group_check(device):
     )
     groups = np.arange(3.0).reshape(-1, 1)
     model = flc.Booster.create_signed_magnitude(size, direction)
-    np.testing.assert_allclose(model.predict(groups), [-0.199999988, 0.199999988, 1.35e-11], atol=1e-7)
-    np.testing.assert_allclose(model.predict(groups), [-0.2, 0.2, 0.0], atol=1e-7)
+    # Metal accumulates training gradients/histograms in single precision (~4.1e-6 diff vs FP64).
+    tol = 1e-5 if device == "metal" else 1e-7
+    np.testing.assert_allclose(model.predict(groups), [-0.199999988, 0.199999988, 1.35e-11], atol=tol)
+    np.testing.assert_allclose(model.predict(groups), [-0.2, 0.2, 0.0], atol=tol)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -152,13 +157,60 @@ def test_ensemble_predictions_agree_everywhere(device, extra, tmp_path):
         bst.save_model(str(tmp_path / name))
         np.testing.assert_array_equal(flc.Booster(model_file=str(tmp_path / name)).predict(X), pred)
     np.testing.assert_allclose(ens.compress("auto").predict(X), pred, rtol=1e-6, atol=1e-6)
-    if device == "cuda":
-        assert bst._trained_on_cuda()
-        for name in ("model.txt", "model.falb"):
-            assert flc.Booster(model_file=str(tmp_path / name))._trained_on_cuda()
-        np.testing.assert_allclose(bst.predict(X, device="cuda"), pred, rtol=1e-6, atol=1e-9)
-        np.testing.assert_array_equal(bst.predict(X, device="cuda", deterministic=True), pred)
-        np.testing.assert_array_equal(ens.predict(X, device="cuda", deterministic=True), pred)
+    if device in ("cuda", "metal"):
+        if device == "cuda":
+            assert bst._trained_on_cuda()
+            for name in ("model.txt", "model.falb"):
+                assert flc.Booster(model_file=str(tmp_path / name))._trained_on_cuda()
+        else:
+            assert bst._trained_on_metal()
+            for name in ("model.txt", "model.falb"):
+                assert flc.Booster(model_file=str(tmp_path / name))._trained_on_metal()
+            # Verify via C API telemetry that Metal actually executed all rows without CPU fallback.
+            x_f32 = np.ascontiguousarray(X, dtype=np.float32)
+            out_buf = np.empty(len(x_f32), dtype=np.float64)
+            out_len = ctypes.c_int64(0)
+            sel_backend = ctypes.c_int(0)
+            cpu_rows = ctypes.c_int64(0)
+            cuda_rows = ctypes.c_int64(0)
+            metal_rows = ctypes.c_int64(0)
+            fb_len = ctypes.c_int64(0)
+            fb_buf = ctypes.create_string_buffer(256)
+            rc = flc.basic._LIB.FLC_BoosterPredictForMatAutoEx(
+                bst._handle,
+                x_f32.ctypes.data_as(ctypes.c_void_p),
+                ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+                ctypes.c_int64(x_f32.shape[0]),
+                ctypes.c_int32(x_f32.shape[1]),
+                ctypes.c_int(1),  # row-major
+                ctypes.c_int(0),  # C_API_PREDICT_NORMAL
+                ctypes.c_int(0),
+                ctypes.c_int(-1),
+                ctypes.c_char_p(b""),
+                ctypes.c_int(3),  # device_mode=metal
+                ctypes.c_int(1),  # deterministic=true
+                None,  # cost_overrides
+                ctypes.byref(sel_backend),
+                ctypes.byref(cpu_rows),
+                ctypes.byref(cuda_rows),
+                ctypes.byref(metal_rows),
+                ctypes.c_size_t(256),
+                ctypes.byref(fb_len),
+                fb_buf,
+                None,  # out_diagnostics
+                ctypes.byref(out_len),
+                out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+            assert rc == 0
+            assert sel_backend.value == 3
+            assert metal_rows.value == len(x_f32)
+            assert cpu_rows.value == 0
+            np.testing.assert_array_equal(out_buf, pred)
+        np.testing.assert_allclose(
+            bst.predict(X, device=device), pred, rtol=1e-6, atol=1e-5 if device == "metal" else 1e-9
+        )
+        np.testing.assert_array_equal(bst.predict(X, device=device, deterministic=True), pred)
+        np.testing.assert_array_equal(ens.predict(X, device=device, deterministic=True), pred)
 
 
 @pytest.mark.parametrize("device", DEVICES)
