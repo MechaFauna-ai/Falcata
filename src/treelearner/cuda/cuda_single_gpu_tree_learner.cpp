@@ -12223,6 +12223,10 @@ Tree* CUDASingleGPUTreeLearner::FitBySharedLeaves(const Tree* old_tree, RefitLea
 }
 
 void CUDASingleGPUTreeLearner::PrepareResetByLeafPred() const {
+  if (cuda_data_partition_ == nullptr) {
+    Log::Fatal("The wide CUDA learner (split_select_weights, always_split_variables, feature_groups or "
+               "wide_bynode_histograms) does not support refitting; refit without these parameters or use device_type=cpu");
+  }
   // ResetByLeafPred replaces only the map; smoothed refit can still read the prior index bytes.
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;

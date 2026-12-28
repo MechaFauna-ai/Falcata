@@ -5289,7 +5289,13 @@ def _refit_target_to_numpy(target: _FALCATA_LabelType) -> np.ndarray:
         if len(target.columns) > 1:
             raise ValueError("DataFrame for label cannot have multiple columns")
         return np.ravel(_pandas_to_numpy(target, target_dtype=np.float32))
-    if _is_arrow_object(target) and not isinstance(target, pd_Series) and hasattr(target, "to_numpy"):
+    if isinstance(target, (np.ndarray, pd_Series, list)):
+        return _list_to_1d_numpy(data=target, dtype=np.float32, name="target")
+    if not hasattr(target, "to_numpy") and hasattr(target, "__arrow_c_stream__"):
+        import pyarrow as pa  # noqa: PLC0415
+
+        target = pa.chunked_array(target)
+    if _is_arrow_object(target) and hasattr(target, "to_numpy"):
         try:
             target = target.to_numpy(zero_copy_only=False)  # booleans and nulls need a copy
         except (TypeError, ValueError):  # a ChunkedArray of older pyarrow, or another Arrow library
@@ -10247,6 +10253,11 @@ class Booster:
         )
         return train_set, new_params
 
+    @staticmethod
+    def _refits_on_cuda(params: Dict[str, Any]) -> bool:
+        device = _choose_param_value(main_param_name="device_type", params=params, default_value=None)["device_type"]
+        return _resolve_device_type(device) == "cuda"
+
     def _refit_leaf_preds(
         self,
         data: _FALCATA_TrainDataType,
@@ -10255,11 +10266,12 @@ class Booster:
         kwargs: Dict[str, Any],
     ) -> np.ndarray:
         """Leaf index of every row in every tree, computed on the device the refit runs on."""
-        device = _choose_param_value(main_param_name="device_type", params=params, default_value=None)["device_type"]
-        if _resolve_device_type(device) == "cuda":
+        if self._refits_on_cuda(params):
             if isinstance(data, (str, Path)):
                 _log_warning("Computing the leaves of a data file on the CPU: the CUDA predictor does not read files.")
             else:
+                if _is_scipy_spmatrix(data) and not (_is_scipy_csr(data) or _is_scipy_csc(data)):
+                    data = data.tocsr()  # as the CPU predictor converts the other formats
                 leaves = self.predict(
                     data,
                     num_iteration=-1,
@@ -10487,7 +10499,17 @@ class Booster:
         handles = (ctypes.c_void_p * len(labels))()
         params_str = _c_str(_param_dict_to_str(params))
         # a dense matrix is traversed by the native refit; the other inputs by the native predictor for their format
-        mat: Optional[np.ndarray] = data if isinstance(data, np.ndarray) and data.ndim == 2 else None
+        dense = data
+        if isinstance(data, pd_DataFrame) and self._refits_on_cuda(params):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            dense = _data_from_pandas(
+                data=data,
+                feature_name=[],
+                categorical_feature=[],
+                pandas_categorical=self.pandas_categorical,
+            )[0]
+        mat: Optional[np.ndarray] = dense if isinstance(dense, np.ndarray) and dense.ndim == 2 else None
         ptr_targets = label_matrix.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         if mat is not None:
             if mat.dtype not in (np.float32, np.float64):

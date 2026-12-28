@@ -2503,6 +2503,8 @@ RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t
     CHECK_EQ(out_len, static_cast<int64_t>(num_values));
     return RefitLeaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
   }
+#else
+  (void)refit_config;
 #endif  // USE_CUDA
   std::vector<double> predictions(num_values);
   PredictDenseMat(0, -1, C_API_PREDICT_LEAF_INDEX, data, data_type, nrow, ncol, is_row_major, config,

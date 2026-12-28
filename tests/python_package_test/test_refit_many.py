@@ -106,13 +106,15 @@ def test_dense_data_is_traversed_once_in_the_core():
     assert refit.call_count == 1
 
 
-@pytest.mark.parametrize("kind", ["csr", "csc", "pandas", "fortran", "int", "list"])
-def test_input_formats(kind):
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("kind", ["csr", "csc", "coo", "pandas", "fortran", "int", "list"])
+def test_input_formats(kind, device):
     X, y = _data()
     X = np.round(np.where(np.abs(X) < 0.5, 0, X) * 4)
     data = {
         "csr": scipy.sparse.csr_matrix,
         "csc": scipy.sparse.csc_matrix,
+        "coo": scipy.sparse.coo_matrix,
         "pandas": pd.DataFrame,
         "fortran": np.asfortranarray,
         "int": lambda a: a.astype(np.int64),
@@ -120,7 +122,8 @@ def test_input_formats(kind):
     }[kind](X)
     if kind == "list":
         data = [np.asarray(X[:1000]), np.asarray(X[1000:])]
-    model = flc.train(_params("cpu"), flc.Dataset(X, y), 5)
+    params = _params(device)
+    model = flc.train(params, flc.Dataset(X, y, params=params), 5)
     if kind == "list":  # as refit: a list of matrices is Dataset data, but not prediction data
         with pytest.raises(ValueError, match="Cannot convert data list|must be 2 dimensional"):
             model.refit_many(data, _targets(y))
@@ -133,9 +136,10 @@ def test_input_formats(kind):
 
     with patch.object(_InnerPredictor, "predict", count):
         refitted = model.refit_many(data, _targets(y))
-    assert calls == ([] if kind in ("fortran", "int") else [True])
+    # on CUDA no format is traversed by the CPU predictor
+    assert calls == ([] if kind in ("fortran", "int") or device == "cuda" else [True])
     for target, got in zip(_targets(y), refitted, strict=True):
-        _assert_same_model(got, model.refit(data, target), "cpu")
+        _assert_same_model(got, model.refit(data, target), device)
 
 
 def test_target_containers():
@@ -151,7 +155,18 @@ def test_target_containers():
         containers.append([pa.chunked_array([t[:100], t[100:]]) for t in _targets(y)])
         flags = [pa.array(t > 0) for t in _targets(y)]
         nulls = [pa.array(np.where(t > 0, t, 0), mask=t < 0, type=pa.float32()) for t in _targets(y)]
-        for arrow in (flags, nulls):
+
+        class Stream:  # an exporter that has the Arrow protocol only
+            def __init__(self, array):
+                self.array = pa.chunked_array([array])
+
+            def __len__(self):
+                return len(self.array)
+
+            def __arrow_c_stream__(self, requested_schema=None):
+                return self.array.__arrow_c_stream__(requested_schema)
+
+        for arrow in (flags, nulls, [Stream(t) for t in nulls]):
             for a, b in zip(model.refit_many(X, arrow), [model.refit(X, t) for t in arrow], strict=True):
                 np.testing.assert_array_equal(a.predict(X), b.predict(X))
     except ImportError:
@@ -248,6 +263,10 @@ def test_refitting_on_the_training_dataset_leaves_the_source_unchanged(fail, mul
 
     X, y = _data(800)
     params = _params(device, trees_per_gradient=3, feature_fraction=0.5)
+    model = flc.train(_params(device), flc.Dataset(X, y), 3)
+    leaves = model.predict(X, pred_leaf=True).astype(np.int32)
+    if fail:
+        leaves[0, 0] = -1
     if multi_target:
         params.update(objective="multi_regression", num_class=2)
     label = np.column_stack([y, -y]) if multi_target else y
@@ -257,12 +276,9 @@ def test_refitting_on_the_training_dataset_leaves_the_source_unchanged(fail, mul
         booster = flc.Booster(params, dataset)
         for i in range(8):
             if refit and i == 4:
-                leaves = booster.predict(X, pred_leaf=True, num_iteration=-1).astype(np.int32)
-                if fail:
-                    leaves[0, 0] = -1
                 handles = (ctypes.c_void_p * 1)()
                 status = _LIB.FLC_BoosterRefitMany(
-                    booster._handle,
+                    model._handle,
                     leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                     ctypes.c_int32(len(X)),
                     ctypes.c_int32(leaves.shape[1]),
@@ -298,6 +314,9 @@ def test_validation():
     named = flc.train(_params("cpu"), flc.Dataset(frame, y), 2)
     with pytest.raises(FalcataError, match="at position 0"):
         named.refit_many(frame.rename(columns={"a": "z"}), [y], validate_features=True)
+    multi = flc.train(_params("cpu", objective="multi_regression", num_class=2), flc.Dataset(X, np.c_[y, -y]), 2)
+    with pytest.raises(FalcataError, match="label"):
+        multi.refit_many(X, [y])
     vector = flc.train(
         _params("cpu", objective="multi_regression", num_class=2, tree_mode="vector_leaf"),
         flc.Dataset(X, np.column_stack([y, -y])),
@@ -305,6 +324,17 @@ def test_validation():
     )
     with pytest.raises(FalcataError, match="vector-leaf"):
         vector.refit_many(X, [y])
+
+
+@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+def test_the_wide_cuda_learner_is_refused():
+    X, y = _data(500)
+    params = _params("cuda", split_select_weights=[1.0] * 6)
+    model = flc.train(params, flc.Dataset(X, y, params=params), 2)
+    with pytest.raises(FalcataError, match="does not support refitting"):
+        model.refit_many(X, [y])
+    with pytest.raises(FalcataError, match="does not support refitting"):
+        model.refit(X, y)
 
 
 def check_random_case(seed, device):
