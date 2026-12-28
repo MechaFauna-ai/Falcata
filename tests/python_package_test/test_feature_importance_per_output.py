@@ -262,6 +262,7 @@ def test_iteration_limits_past_the_end(importance_type):
     expected = booster.feature_importance(importance_type, iteration=3)
     limit = np.iinfo(np.int32).max
     np.testing.assert_array_equal(booster.feature_importance(importance_type, iteration=limit), expected)
+    assert booster.dump_model(num_iteration=limit)["tree_info"] == booster.dump_model()["tree_info"]
     per_output = booster.feature_importance(importance_type, iteration=limit, per_output=True)
     np.testing.assert_allclose(per_output.sum(axis=0), expected, rtol=1e-6)
 

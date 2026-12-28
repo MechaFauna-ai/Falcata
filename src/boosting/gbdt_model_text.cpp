@@ -162,15 +162,9 @@ std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_
   str_buf << "}," << '\n';
 
   str_buf << "\"tree_info\":[";
-  int num_used_model = static_cast<int>(models_.size());
-  int total_iteration = num_used_model / num_tree_per_iteration_;
-  start_iteration = std::max(start_iteration, 0);
-  start_iteration = std::min(start_iteration, total_iteration);
-  if (num_iteration > 0) {
-    int end_iteration = start_iteration + num_iteration;
-    num_used_model = std::min(end_iteration * num_tree_per_iteration_ , num_used_model);
-  }
-  int start_model = start_iteration * num_tree_per_iteration_;
+  const auto model_range = ClampModelIterationRange(models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int num_used_model = model_range.second;
   for (int i = start_model; i < num_used_model; ++i) {
     if (i > start_model) {
       str_buf << ",";
