@@ -1655,6 +1655,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_interleave_grad_hess.cpp
         tests/cpp_tests/test_cuda_split_packed_read8_cost.cpp
         tests/cpp_tests/test_cuda_bagging_parity.cpp
+        tests/cpp_tests/test_cuda_wide_and_forest_empty_bag.cpp
         tests/cpp_tests/test_cuda_ensemble_aggregate.cpp
         tests/cpp_tests/test_cuda_linear_gram_ozaki2.cu
         tests/cpp_tests/test_cuda_cat_ctr_transform.cpp

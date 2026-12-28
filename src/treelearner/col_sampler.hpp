@@ -219,8 +219,8 @@ class ColSampler {
   bool use_node_feature_histograms(int num_features) const {
     return has_custom_bynode_sampling() ||
            (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024 &&
-            // coupled CEGB penalties revisit a leaf's cached candidates, and this path would leave the parent's there:
-            // features outside the leaf's level
+            // Keep level_sampling() + coupled CEGB on the full histogram path so parent unsplittable
+            // feature pruning and extra_trees RNG progression stay identical to the default path.
             !(level_sampling() && coupled_cegb_));
   }
 
@@ -440,12 +440,16 @@ class ColSampler {
    *        With level_sampling() the candidates are the sample of the node's level, depth.
    */
   void GetByNodeKeyed(uint64_t key, int8_t* out, std::vector<int>* inner_features = nullptr, int depth = 0) const {
-    std::memset(out, 0, sizeof(int8_t) * static_cast<size_t>(train_data_->num_features()));
+    if (out != nullptr) {
+      std::memset(out, 0, sizeof(int8_t) * static_cast<size_t>(train_data_->num_features()));
+    }
     if (level_sampling()) {
       std::vector<int> sampled;
       SampleKeyed(key, LevelSample(depth), LevelNodeCnt(depth), &sampled);
-      for (const int inner_feature : sampled) {
-        out[inner_feature] = 1;
+      if (out != nullptr) {
+        for (const int inner_feature : sampled) {
+          out[inner_feature] = 1;
+        }
       }
       if (inner_features != nullptr) {
         inner_features->swap(sampled);
@@ -458,11 +462,14 @@ class ColSampler {
     const std::vector<int> sampled = random.Sample(static_cast<int>(candidates.size()), used_feature_cnt);
     if (inner_features != nullptr) {
       inner_features->clear();
+      inner_features->reserve(sampled.size());
     }
     for (const int i : sampled) {
       const int used_feature = need_reset_bytree_ ? valid_feature_indices_[candidates[i]] : candidates[i];
       const int inner_feature = train_data_->InnerFeatureIndex(used_feature);
-      out[inner_feature] = 1;
+      if (out != nullptr) {
+        out[inner_feature] = 1;
+      }
       if (inner_features != nullptr) {
         inner_features->push_back(inner_feature);
       }

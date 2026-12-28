@@ -418,3 +418,115 @@ def test_forest_batched_update_past_num_iterations_keeps_slots_cuda():
         models[name] = (_md5(booster), booster.predict(X[:3000]))
     assert models["auto"][0] == models["off"][0]
     np.testing.assert_array_equal(models["auto"][1], models["off"][1])
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"feature_fraction": 0.5},
+        {"feature_fraction_bynode": 0.5},
+        {"extra_trees": True},
+        {"feature_fraction": 0.5, "feature_fraction_bylevel": 0.5},
+        {"feature_fraction": 0.5, "feature_fraction_bynode": 0.5, "extra_trees": True},
+        {"tree_growth": "oblivious", "max_depth": 3, "feature_fraction": 0.5},
+        {"honest": True, "feature_fraction": 0.5},
+    ],
+)
+@pytest.mark.parametrize(
+    ("quant_extra", "plan_off", "plan_on"),
+    [
+        # Original #1397 repro (deterministic=True)
+        ({"deterministic": True}, "auto,forest_batched:off", "auto,forest_batched:on"),
+        # Multi-job forest groups (rounds > 1 with interleaved empty and non-empty bags)
+        ({"quant_mode": "stochastic"}, "auto,forest_batched:off", "auto,forest_group:4"),
+        ({"quant_mode": "stochastic"}, "auto,forest_batched:off", "auto,forest_group:8"),
+        (
+            {"quant_mode": "fixedpoint", "deterministic": True},
+            "auto,quant_ef:off,device_tree:off,forest_batched:off",
+            "auto,quant_ef:off,device_tree:off,forest_group:4",
+        ),
+    ],
+)
+def test_forest_batched_empty_bag_exact_parity_cuda(extra, quant_extra, plan_off, plan_on):
+    """Issue #1397: batched CUDA RF must match one-tree-at-a-time exactly even when bags are empty."""
+    rng = np.random.default_rng(0)
+    n = 12
+    X = rng.normal(size=(n, 8)).astype("f4")
+    y = X[:, 0] + 0.2 * rng.normal(size=n)
+
+    def _run(plan):
+        params = {
+            "objective": "regression",
+            "boosting": "rf",
+            "bagging_freq": 1,
+            "bagging_fraction": 0.12,
+            "min_data_in_leaf": 1,
+            "min_data_in_bin": 1,
+            "min_sum_hessian_in_leaf": 0,
+            "num_leaves": 8,
+            "verbose": -1,
+            "device_type": "cuda",
+            "seed": 3,
+            "cuda_plan": plan,
+            **quant_extra,
+            **extra,
+        }
+        return flc.train(params, flc.Dataset(X, y), 60)
+
+    b_off = _run(plan_off)
+    b_on = _run(plan_on)
+    one_leaf = sum(t["num_leaves"] <= 1 for t in b_off.dump_model()["tree_info"])
+    assert one_leaf >= 10, "Expected empty-bag one-leaf trees to exercise the bug path"
+    assert _md5(b_on) == _md5(b_off)
+    np.testing.assert_array_equal(b_on.predict(X), b_off.predict(X))
+
+
+def test_forest_batched_empty_bag_multiclass_and_rollback_cuda():
+    """Multi-job multiclass groups and rollback with empty bags match sequential RF bit-for-bit."""
+    rng = np.random.default_rng(0)
+    n = 12
+    X = rng.normal(size=(n, 8)).astype("f4")
+    y = (np.arange(n) % 3).astype("f4")
+
+    base = {
+        "objective": "multiclass",
+        "num_class": 3,
+        "boosting": "rf",
+        "bagging_freq": 1,
+        "bagging_fraction": 0.12,
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "min_sum_hessian_in_leaf": 0,
+        "num_leaves": 8,
+        "feature_fraction": 0.5,
+        "feature_fraction_bynode": 0.5,
+        "quant_mode": "stochastic",
+        "verbose": -1,
+        "device_type": "cuda",
+        "seed": 3,
+    }
+    b_off = flc.train({**base, "cuda_plan": "auto,forest_batched:off"}, flc.Dataset(X, y), 40)
+    b_on = flc.train({**base, "cuda_plan": "auto,forest_group:6"}, flc.Dataset(X, y), 40)
+    assert _md5(b_on) == _md5(b_off)
+    np.testing.assert_array_equal(b_on.predict(X), b_off.predict(X))
+
+    # Rollback across a multi-job group containing empty bags restores exact pre-round state.
+    b_rb_off = flc.Booster(
+        {**base, "num_iterations": 25, "cuda_plan": "auto,forest_batched:off"},
+        flc.Dataset(X, y),
+    )
+    b_rb_on = flc.Booster(
+        {**base, "num_iterations": 25, "cuda_plan": "auto,forest_group:6"},
+        flc.Dataset(X, y),
+    )
+    for _ in range(15):
+        b_rb_off.update()
+        b_rb_on.update()
+    b_rb_off.rollback_one_iter()
+    b_rb_on.rollback_one_iter()
+    for _ in range(5):
+        b_rb_off.update()
+        b_rb_on.update()
+    assert _md5(b_rb_on) == _md5(b_rb_off)
+    np.testing.assert_array_equal(b_rb_on.predict(X), b_rb_off.predict(X))

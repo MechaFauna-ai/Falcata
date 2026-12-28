@@ -198,6 +198,11 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   // counts it). Requests without a device run on device 0 unless the caller chose another.
   CudaPredictorLoadedTracker::Instance().MarkLoadedIfTegra(gpu_device_id_);
   if (wide_mode_requested_) {
+    bynode_keyed_ = FalcataPlan::FromConfig(*config_).level_bynode_masks &&
+      SamplesNodeFeatures(*config_) && config_->interaction_constraints_vector.empty();
+    bynode_level_masks_ = bynode_keyed_;
+    bynode_tree_count_ = 0;
+    tree_count_ = 0;
     cuda_wide_tree_learner_.reset(new CUDAWideTreeLearner(config_, gpu_device_id_));
     cuda_wide_tree_learner_->Init(train_data_, config_, col_sampler_, is_constant_hessian);
     return;
@@ -8573,7 +8578,10 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       col_sampler_.ResetByTree();
     }
     col_sampler_.BeginTree(tree_count_++);
-    return cuda_wide_tree_learner_->Train(gradients, hessians, &col_sampler_, boosting_on_cuda_);
+    const bool use_keyed_bynode = bynode_keyed_ && !col_sampler_.has_custom_bynode_sampling();
+    const uint64_t bynode_tree_id = use_keyed_bynode ? bynode_tree_count_++ : 0ULL;
+    return cuda_wide_tree_learner_->Train(gradients, hessians, &col_sampler_, boosting_on_cuda_,
+                                          use_keyed_bynode, bynode_tree_id);
   }
   // a forest slot sharing the booster learner's views follows a regime it chose anew since (a parameter reset)
   cuda_histogram_constructor_->FollowSourceViews();
@@ -10759,6 +10767,9 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
                  "use device_type=cpu or construct a new Booster.");
     }
     SerialTreeLearner::ResetConfig(config);
+    bynode_keyed_ = FalcataPlan::FromConfig(*config).level_bynode_masks &&
+      SamplesNodeFeatures(*config) && config->interaction_constraints_vector.empty();
+    bynode_level_masks_ = bynode_keyed_;
     cuda_wide_tree_learner_->ResetConfig(config, col_sampler_);
     return;
   }

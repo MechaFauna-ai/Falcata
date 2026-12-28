@@ -44,6 +44,8 @@ struct WideSplitCand {
   double right_sum_h;
   int32_t left_cnt;
   int32_t right_cnt;
+  int32_t left_phys_cnt;
+  int32_t right_phys_cnt;
   int32_t inner_feat;
   uint32_t threshold;
   uint8_t default_left;
@@ -74,7 +76,8 @@ class CUDAWideTreeLearner {
   void SetBaggingData(const data_size_t* used_indices, data_size_t num_used);
 
   Tree* Train(const score_t* gradients, const score_t* hessians,
-              ColSampler* col_sampler, bool boosting_on_gpu);
+              ColSampler* col_sampler, bool boosting_on_gpu,
+              bool use_keyed_bynode = false, uint64_t bynode_tree_id = 0);
 
   void AddPredictionToScore(const Tree* tree, double* out_score, bool score_on_gpu) const;
 
