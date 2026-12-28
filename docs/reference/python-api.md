@@ -98,7 +98,7 @@ Booster(
 | `shuffle_models(start_iteration=0, end_iteration=-1)` | Shuffle tree order within the specified iteration range. |
 | `current_iteration()` / `num_trees()` / `num_model_per_iteration()` | Query iteration count, total trees, and trees per iteration. |
 | `num_feature()` / `feature_name()` | Query feature count and names. |
-| `feature_importance(importance_type="split", iteration=None)` | Return `"split"` or `"gain"` feature importance array. |
+| `feature_importance(importance_type="split", iteration=None, per_output=False)` | Return `"split"` or `"gain"` feature importance array; with `per_output=True`, one row per target or class (`"gain"` only for `tree_mode="vector_leaf"`). |
 | `get_split_value_histogram(feature, bins=None, xgboost_style=False)` | Histogram of split thresholds used for a feature. |
 | `get_leaf_output(tree_id, leaf_id)` / `set_leaf_output(tree_id, leaf_id, value)` | Inspect or modify a leaf value. |
 | `upper_bound()` / `lower_bound()` | Maximum and minimum prediction bounds across trees. |

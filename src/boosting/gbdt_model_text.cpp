@@ -162,15 +162,9 @@ std::string GBDT::DumpModel(int start_iteration, int num_iteration, int feature_
   str_buf << "}," << '\n';
 
   str_buf << "\"tree_info\":[";
-  int num_used_model = static_cast<int>(models_.size());
-  int total_iteration = num_used_model / num_tree_per_iteration_;
-  start_iteration = std::max(start_iteration, 0);
-  start_iteration = std::min(start_iteration, total_iteration);
-  if (num_iteration > 0) {
-    int end_iteration = start_iteration + num_iteration;
-    num_used_model = std::min(end_iteration * num_tree_per_iteration_ , num_used_model);
-  }
-  int start_model = start_iteration * num_tree_per_iteration_;
+  const auto model_range = ClampModelIterationRange(models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
+  const int start_model = model_range.first;
+  const int num_used_model = model_range.second;
   for (int i = start_model; i < num_used_model; ++i) {
     if (i > start_model) {
       str_buf << ",";
@@ -1900,8 +1894,8 @@ std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_ty
   if (num_iteration > 0) {
     // no start_iteration: importance always counts from iteration 0, as in LightGBM,
     // even when DumpModel/SaveModelToString start later
-    num_iteration += 0;
-    num_used_model = std::min(num_iteration * num_tree_per_iteration_, num_used_model);
+    num_used_model = static_cast<int>(
+        std::min<int64_t>(static_cast<int64_t>(num_iteration) * num_tree_per_iteration_, num_used_model));
   }
 
   std::vector<double> feature_importances(max_feature_idx_ + 1, 0.0);
@@ -1933,6 +1927,44 @@ std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_ty
     Log::Fatal("Unknown importance type: only support split=0 and gain=1");
   }
   return feature_importances;
+}
+
+std::vector<double> GBDT::FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                     int* out_num_outputs) const {
+  CheckImportancePerOutput(importance_type);
+  const bool vector_leaf = leaf_value_dim_ > 1;
+  // Pending shrinkage scales all leaves of a tree alike and so does not matter here. It is not applied: a query must not
+  // change the model, and early stopping restores its best iteration from the unscaled trees.
+  // The lock keeps a concurrent FlushLazyShrinkage from rescaling the leaves meanwhile.
+  std::lock_guard<std::mutex> lock(instance_mutex_);
+  int64_t num_used_model = static_cast<int64_t>(models_.size());
+  if (num_iteration > 0) {
+    num_used_model = std::min(static_cast<int64_t>(num_iteration) * num_tree_per_iteration_, num_used_model);
+  }
+  const int num_outputs = vector_leaf ? leaf_value_dim_ : num_tree_per_iteration_;
+  const size_t num_features = static_cast<size_t>(max_feature_idx_ + 1);
+  std::vector<double> importances(static_cast<size_t>(num_outputs) * num_features, 0.0);
+  for (int64_t i = 0; i < num_used_model; ++i) {
+    const Tree* tree = models_[i].get();
+    if (vector_leaf) {
+      tree->AddSplitGainPerTarget(num_features, importances.data());
+      continue;
+    }
+    // the trees of one iteration are stored in output order
+    double* row = importances.data() + static_cast<size_t>(i % num_tree_per_iteration_) * num_features;
+    for (int split_idx = 0; split_idx < tree->num_leaves() - 1; ++split_idx) {
+      const double gain = tree->split_gain(split_idx);
+      if (importance_type == 1) {
+        if (gain > 0) {
+          row[tree->split_feature(split_idx)] += gain;
+        }
+      } else if (falb_without_diagnostics_ || gain > 0) {  // as in FeatureImportance
+        row[tree->split_feature(split_idx)] += 1.0;
+      }
+    }
+  }
+  *out_num_outputs = num_outputs;
+  return importances;
 }
 
 }  // namespace Falcata

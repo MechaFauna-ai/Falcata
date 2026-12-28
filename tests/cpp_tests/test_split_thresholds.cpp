@@ -333,3 +333,68 @@ TEST(SplitThresholdsCApi, InfiniteThresholdAvoidInfParity) {
   EXPECT_EQ(GetThresholds(booster, 0, -1, 0), (std::vector<double>{1e300, -1e300}));
   EXPECT_EQ(0, FLC_BoosterFree(booster));
 }
+
+TEST(FeatureImportancePerOutputCApi, DividesVectorLeafGainsBetweenTheOutputs) {
+  const std::string model =
+      "tree\n"
+      "version=v4\n"
+      "num_class=2\n"
+      "num_tree_per_iteration=1\n"
+      "label_index=0\n"
+      "max_feature_idx=2\n"
+      "objective=multi_regression num_class:2\n"
+      "feature_names=f0 f1 f2\n"
+      "feature_infos=[0:10] [0:10] [0:10]\n"
+      "\n"
+      "Tree=0\n"
+      "num_leaves=3\n"
+      "num_cat=0\n"
+      "split_feature=0 1\n"
+      "split_gain=12.5 10\n"
+      "threshold=5.5 2.0\n"
+      "decision_type=2 2\n"
+      "left_child=-1 -2\n"
+      "right_child=1 -3\n"
+      "leaf_value_dim=2\n"
+      "leaf_value=0 0 1 3 2 1\n"
+      "leaf_weight=2 1 1\n"
+      "leaf_count=2 1 1\n"
+      "internal_value=0 1.5\n"
+      "internal_weight=4 2\n"
+      "internal_count=4 2\n"
+      "is_linear=0\n"
+      "shrinkage=1\n"
+      "\n"
+      "end of trees\n";
+  BoosterHandle booster = LoadModelFromText(model);
+
+  int64_t out_len = 0;
+  int num_outputs = 0;
+  // the size alone
+  ASSERT_EQ(0, FLC_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_GAIN, 0, &out_len,
+                                                     &num_outputs, nullptr));
+  EXPECT_EQ(out_len, 6);
+  EXPECT_EQ(num_outputs, 2);
+  std::vector<double> result(6, -1.0);
+  ASSERT_EQ(0, LGBM_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_GAIN, 5, &out_len,
+                                                      &num_outputs, result.data()));
+  EXPECT_EQ(result, std::vector<double>(6, -1.0));  // the buffer is too small
+
+  ASSERT_EQ(0, LGBM_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_GAIN, out_len, &out_len,
+                                                      &num_outputs, result.data()));
+  // f1: leaves (1, 3) and (2, 1) differ by (-1, 2), so the gain of 10 divides 1:4.
+  // f0: leaf (0, 0) and the mean (1.5, 2) of the other two differ by (1.5, 2): 12.5 divides 2.25:4.
+  const std::vector<double> expected = {4.5, 2.0, 0.0, 8.0, 8.0, 0.0};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_NEAR(result[i], expected[i], 1e-12) << i;
+  }
+
+  EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 6, &out_len,
+                                                      &num_outputs, result.data()));
+  EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &out_len,
+                                                      &num_outputs, nullptr));
+  EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(booster, -1, 7, 6, &out_len, &num_outputs, result.data()));
+  EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(nullptr, -1, C_API_FEATURE_IMPORTANCE_GAIN, 6, &out_len,
+                                                      &num_outputs, result.data()));
+  EXPECT_EQ(0, FLC_BoosterFree(booster));
+}

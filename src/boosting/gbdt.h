@@ -774,6 +774,9 @@ class GBDT : public GBDTBase {
   */
   std::vector<double> FeatureImportance(int num_iteration, int importance_type) const override;
 
+  std::vector<double> FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                 int* out_num_outputs) const override;
+
   /*!
   * \brief Calculate upper bound value
   * \return upper bound value

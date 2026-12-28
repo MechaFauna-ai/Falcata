@@ -386,6 +386,10 @@ class Booster {
 
   std::vector<double> FeatureImportance(int num_iteration, int importance_type) const;
 
+  /*! \brief See FLC_BoosterFeatureImportancePerOutput */
+  void FeatureImportancePerOutput(int num_iteration, int importance_type, int64_t buffer_len, int64_t* out_len,
+                                  int* out_num_outputs, double* out_results) const;
+
   int GetCurrentIteration() const;
 
   int64_t CalcNumPredict(int num_row, int predict_type, int start_iteration, int num_iteration) const;

@@ -1361,6 +1361,21 @@ std::vector<double> Booster::FeatureImportance(int num_iteration, int importance
   return boosting_->FeatureImportance(num_iteration, importance_type);
 }
 
+void Booster::FeatureImportancePerOutput(int num_iteration, int importance_type, int64_t buffer_len, int64_t* out_len,
+                                         int* out_num_outputs, double* out_results) const {
+  SHARED_LOCK(mutex_)
+  boosting_->CheckImportancePerOutput(importance_type);
+  *out_num_outputs = std::max(boosting_->LeafValueDim(), boosting_->NumModelPerIteration());
+  *out_len = static_cast<int64_t>(*out_num_outputs) * (boosting_->MaxFeatureIdx() + 1);
+  if (*out_len > 0 && *out_len <= buffer_len) {
+    CHECK_NOTNULL(out_results);
+    const std::vector<double> importances =
+        boosting_->FeatureImportancePerOutput(num_iteration, importance_type, out_num_outputs);
+    CHECK_EQ(static_cast<int64_t>(importances.size()), *out_len);
+    std::copy(importances.begin(), importances.end(), out_results);
+  }
+}
+
 // Read under the shared lock: another thread training this Booster appends to the model vector meanwhile.
 int Booster::GetCurrentIteration() const {
   SHARED_LOCK(mutex_)
@@ -2673,6 +2688,22 @@ int FLC_BoosterFeatureImportance(BoosterHandle handle,
   for (size_t i = 0; i < feature_importances.size(); ++i) {
     (out_results)[i] = feature_importances[i];
   }
+  API_END();
+}
+
+int FLC_BoosterFeatureImportancePerOutput(BoosterHandle handle,
+                                          int num_iteration,
+                                          int importance_type,
+                                          int64_t buffer_len,
+                                          int64_t* out_len,
+                                          int* out_num_outputs,
+                                          double* out_results) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_num_outputs);
+  reinterpret_cast<const Booster*>(handle)->FeatureImportancePerOutput(
+      num_iteration, importance_type, buffer_len, out_len, out_num_outputs, out_results);
   API_END();
 }
 

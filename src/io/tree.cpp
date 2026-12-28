@@ -3757,6 +3757,79 @@ double Tree::ExpectedValue() const {
   return exp_value;
 }
 
+void Tree::AddSplitGainPerTarget(size_t num_features, double* out) const {
+  const int num_nodes = num_leaves_ - 1;
+  if (num_nodes <= 0 ||
+      std::none_of(split_gain_.begin(), split_gain_.begin() + num_nodes, [](float gain) { return gain > 0; })) {
+    return;
+  }
+  const size_t dim = static_cast<size_t>(leaf_value_dim_);
+  // Hessian sums as the node weights, or row counts for a model without them
+  const auto all_positive = [this](const auto& values) {
+    return values.size() >= static_cast<size_t>(num_leaves_) &&
+           std::all_of(values.begin(), values.begin() + num_leaves_, [](auto v) { return v > 0; });
+  };
+  const bool use_weight = all_positive(leaf_weight_);
+  if (!use_weight && !all_positive(leaf_count_)) {
+    Log::Fatal("Gain importance per output of a vector-leaf model needs its leaf weights or counts, which this model was "
+               "saved without (a FALB file needs with_stats=True and with_diagnostics=True)");
+  }
+
+  // parents before children, whatever the numbering of the nodes
+  std::vector<int> order;
+  order.reserve(static_cast<size_t>(num_nodes));
+  order.push_back(0);
+  for (size_t i = 0; i < order.size(); ++i) {
+    for (const int child : {left_child_[order[i]], right_child_[order[i]]}) {
+      if (child >= 0) {
+        order.push_back(child);
+      }
+    }
+  }
+
+  std::vector<double> node_weight(static_cast<size_t>(num_nodes), 0.0);
+  std::vector<double> node_value(static_cast<size_t>(num_nodes) * dim, 0.0);
+  std::vector<double> share(dim, 0.0);
+  const auto weight_of = [&](int child) -> double {
+    if (child >= 0) {
+      return node_weight[static_cast<size_t>(child)];
+    }
+    return use_weight ? leaf_weight_[~child] : static_cast<double>(leaf_count_[~child]);
+  };
+  const auto value_of = [&](int child) -> const double* {
+    return child >= 0 ? node_value.data() + static_cast<size_t>(child) * dim : LeafOutputVector(~child);
+  };
+  for (auto it = order.rbegin(); it != order.rend(); ++it) {
+    const int node = *it;
+    const int left = left_child_[node];
+    const int right = right_child_[node];
+    const double left_fraction = weight_of(left) / (weight_of(left) + weight_of(right));
+    const double* left_value = value_of(left);
+    const double* right_value = value_of(right);
+    double* value = node_value.data() + static_cast<size_t>(node) * dim;
+    node_weight[static_cast<size_t>(node)] = weight_of(left) + weight_of(right);
+    double total = 0.0;
+    for (size_t t = 0; t < dim; ++t) {
+      const double diff = left_value[t] - right_value[t];
+      value[t] = right_value[t] + left_fraction * diff;
+      share[t] = diff * diff;  // the factor w_l * w_r / (w_l + w_r) is common to all targets
+      total += share[t];
+    }
+    const double gain = split_gain_[node];
+    if (!(gain > 0)) {
+      continue;
+    }
+    const size_t feature = static_cast<size_t>(split_feature_[node]);
+    const bool has_shares = total > 0.0 && std::isfinite(total);
+    for (size_t t = 0; t < dim; ++t) {
+      const double part = has_shares ? share[t] / total : 1.0 / static_cast<double>(dim);
+      if (part > 0.0) {
+        out[t * num_features + feature] += gain * part;
+      }
+    }
+  }
+}
+
 double Tree::MeanSplitsPerRow() const {
   const int num_split = num_leaves_ - 1;
   if (num_split <= 0) {
