@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "../geurts_math.hpp"
 #include "../ranger_internal.hpp"
 #include "../ranger_math.hpp"
 #include "cuda_ranger_buffer.hpp"
@@ -35,6 +37,7 @@ struct ActiveNodeDev {
   int32_t nid;
   int32_t start;
   int32_t end;
+  uint64_t key;  // see SampleCandidateFeatures
 };
 
 struct NodeStatDev {
@@ -60,7 +63,9 @@ struct CandSplitDev {
   uint8_t bin_thr;
   uint8_t default_left;
   uint8_t is_cat;
-  uint8_t pad;
+  uint8_t varies;    // the feature is not constant in the node
+  uint8_t next_bin;  // next occupied bin of the node, or missing
+  uint8_t has_missing;  // the feature has missing values in the node
   uint64_t cat_mask[4];
 };
 
@@ -92,6 +97,8 @@ __global__ void RangerComputeNodeStatsKernel(
     int32_t is_reg,
     int32_t split_rule,
     int32_t min_node_size,
+    int32_t min_bucket,
+    int32_t sklearn_rules,
     int32_t depth,
     int32_t max_depth,
     const int32_t* d_row_idx,
@@ -111,14 +118,23 @@ __global__ void RangerComputeNodeStatsKernel(
   const int32_t* rows_b = d_row_idx + b_off;
   const uint16_t* inbag_b = d_inbag + b_off;
 
+  const auto large_enough = [=](int32_t total_cnt) {
+    const int32_t rows = en - st;
+    return rows >= 2 && (sklearn_rules != 0 ? (rows >= min_node_size && rows / 2 >= min_bucket) : total_cnt > min_node_size);
+  };
+
   __shared__ double s_buf0[256];
   __shared__ double s_buf1[256];
   __shared__ double s_buf2[256];
   __shared__ double s_buf3[256];
   __shared__ double s_buf4[256];
   __shared__ int32_t s_cnt[256];
+  __shared__ float s_lo[256];
+  __shared__ float s_hi[256];
 
   if (is_reg != 0) {
+    float lo = FLT_MAX;
+    float hi = -FLT_MAX;
     double tw = 0.0, tsy = 0.0, tsy2 = 0.0, tslogy = 0.0, tslog1my = 0.0;
     int32_t tcnt = 0;
     for (int32_t i = st + static_cast<int32_t>(threadIdx.x); i < en; i += static_cast<int32_t>(blockDim.x)) {
@@ -127,6 +143,8 @@ __global__ void RangerComputeNodeStatsKernel(
       tcnt += mult;
       const double w = static_cast<double>(mult);
       const double yv = static_cast<double>(d_y[r]);
+      lo = fminf(lo, d_y[r]);
+      hi = fmaxf(hi, d_y[r]);
       tw += w;
       tsy += w * yv;
       tsy2 += w * yv * yv;
@@ -141,9 +159,13 @@ __global__ void RangerComputeNodeStatsKernel(
     s_buf3[threadIdx.x] = tslogy;
     s_buf4[threadIdx.x] = tslog1my;
     s_cnt[threadIdx.x] = tcnt;
+    s_lo[threadIdx.x] = lo;
+    s_hi[threadIdx.x] = hi;
     __syncthreads();
     for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
       if (threadIdx.x < stride) {
+        s_lo[threadIdx.x] = fminf(s_lo[threadIdx.x], s_lo[threadIdx.x + stride]);
+        s_hi[threadIdx.x] = fmaxf(s_hi[threadIdx.x], s_hi[threadIdx.x + stride]);
         s_buf0[threadIdx.x] += s_buf0[threadIdx.x + stride];
         s_buf1[threadIdx.x] += s_buf1[threadIdx.x + stride];
         s_buf2[threadIdx.x] += s_buf2[threadIdx.x + stride];
@@ -163,7 +185,8 @@ __global__ void RangerComputeNodeStatsKernel(
       const int32_t total_cnt = s_cnt[0];
       const double mean_y = (pw > 0.0) ? (psy / pw) : 0.0;
       const double var = (pw > 0.0) ? (psy2 / pw - mean_y * mean_y) : 0.0;
-      const bool pure = (var <= 1e-12);
+      // Rounding leaves some variance in a constant node, which would then be split without a gain.
+      const bool pure = sklearn_rules != 0 ? (s_lo[0] >= s_hi[0]) : (var <= 1e-12);
       st_out.total_inbag_cnt = total_cnt;
       st_out.parent_w = pw;
       st_out.parent_sy = psy;
@@ -177,8 +200,8 @@ __global__ void RangerComputeNodeStatsKernel(
                                   : 0.0;
       st_out.parent_pois = (split_rule == kRangerSplitPoisson) ? RFPoissonNodeTerm(pw, psy) : 0.0;
       st_out.parent_gini_s = 0.0;
-      st_out.parent_sigma2 = (pw > 1.0) ? ((psy2 - psy * psy / pw) / (pw - 1.0)) : 0.0;
-      st_out.can_split = (!pure && depth < max_depth && total_cnt > min_node_size && (en - st) >= 2) ? 1 : 0;
+      st_out.parent_sigma2 = (pw > 1.0) ? fmax(1e-12, (psy2 - psy * psy / pw) / (pw - 1.0)) : 0.0;
+      st_out.can_split = (!pure && depth < max_depth && large_enough(total_cnt)) ? 1 : 0;
       d_stats[s] = st_out;
     }
   } else {
@@ -246,7 +269,7 @@ __global__ void RangerComputeNodeStatsKernel(
       st_out.total_inbag_cnt = total_cnt;
       st_out.parent_w = pw;
       st_out.parent_gini_s = (pw > 0.0) ? (sq / pw) : 0.0;
-      st_out.can_split = (!pure && depth < max_depth && total_cnt > min_node_size && (en - st) >= 2) ? 1 : 0;
+      st_out.can_split = (!pure && depth < max_depth && large_enough(total_cnt)) ? 1 : 0;
       d_stats[s] = st_out;
     }
   }
@@ -266,6 +289,9 @@ __global__ void RangerHistAndSplitKernel(
     int32_t n_features,
     int32_t num_classes,
     int32_t split_rule,
+    int32_t sklearn_rules,
+    int32_t min_bucket,
+    const double* d_min_weight,  // smallest weight of a child, per tree of the batch
     int32_t num_random_splits,
     double alpha,
     double minprop,
@@ -298,6 +324,7 @@ __global__ void RangerHistAndSplitKernel(
       d_cand_out[out_idx].score = -1e300;
       d_cand_out[out_idx].imp_gain = 0.0;
       d_cand_out[out_idx].feat_id = -1;
+      d_cand_out[out_idx].varies = 0u;
     }
     return;
   }
@@ -305,11 +332,12 @@ __global__ void RangerHistAndSplitKernel(
   const bool is_shadow = (feat_id >= n_features);
   const int32_t real_f = is_shadow ? (feat_id - n_features) : feat_id;
   const int32_t nbins = d_num_bins[real_f];
-  if (nbins <= 1) {
+  if (nbins <= 1 && sklearn_rules == 0) {
     if (threadIdx.x == 0) {
       d_cand_out[out_idx].score = -1e300;
       d_cand_out[out_idx].imp_gain = 0.0;
       d_cand_out[out_idx].feat_id = -1;
+      d_cand_out[out_idx].varies = 0u;
     }
     return;
   }
@@ -328,6 +356,28 @@ __global__ void RangerHistAndSplitKernel(
   // 256 * 16 * 8 = 32 KiB max when classification C <= 16; tiled in chunks of 16 for C > 16!
   __shared__ cuda_ull_t s_w_u[256];
   __shared__ double s_w[256];
+  __shared__ int32_t s_rows[256];  // training rows per bin, for min_bucket > 1
+  const int32_t node_rows = node.end - node.start;
+  if (min_bucket > 1) {
+    s_rows[threadIdx.x] = 0;
+    __syncthreads();
+    for (int32_t i = node.start + static_cast<int32_t>(threadIdx.x); i < node.end;
+         i += static_cast<int32_t>(blockDim.x)) {
+      const int32_t r = rows_b[i];
+      const int32_t src_r = is_shadow
+                                ? RFFeistelPermute(r, n_rows, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f))
+                                : r;
+      atomicAdd(&s_rows[col_bins[src_r]], 1);
+    }
+    __syncthreads();
+  }
+  const double min_score = RFMinSplitScore(split_rule, sklearn_rules != 0);
+  // Whether a split with these weights and this many rows on the left is allowed.
+  const double min_weight = d_min_weight[node.b];
+  const auto sizes_ok = [=](double lw, double rw, int32_t l_rows) {
+    if (sklearn_rules == 0) return lw >= 1.0 && rw >= 1.0;
+    return lw > 0.0 && rw > 0.0 && lw >= min_weight && rw >= min_weight && (min_bucket <= 1 || (l_rows >= min_bucket && node_rows - l_rows >= min_bucket));
+  };
 
   if constexpr (IS_REG) {
     __shared__ cuda_ull_t s_sy_u[256];
@@ -411,21 +461,25 @@ __global__ void RangerHistAndSplitKernel(
           order_bins[j + 1] = bi;
         }
       }
-      if (n_act <= 1) {
+      // scikit-learn also separates the rows with a value from those without one.
+      const bool split_missing =
+          sklearn_rules != 0 && n_act >= 1 && s_w[kRangerMissingBin] > 0.0 && split_rule != kRangerSplitMaxstat;
+      if (n_act <= 1 && !split_missing) {
         d_cand_out[out_idx] = best;
         return;
       }
+      best.varies = 1u;
+      best.has_missing = (s_w[kRangerMissingBin] > 0.0) ? 1u : 0u;
 
       // Extra-trees random cutpoint selection matching CPU Philox draws.
       uint8_t et_mask[255];
       if (split_rule == kRangerSplitExtraTrees) {
-        for (int32_t i = 0; i < n_act - 1; ++i) et_mask[i] = 0u;
-        const int32_t n_rs = (num_random_splits > 1) ? num_random_splits : 1;
+        for (int32_t i = 0; i < n_act; ++i) et_mask[i] = 0u;
+        if (n_act == 1) et_mask[0] = 1u;
+        const int32_t n_rs = (n_act == 1) ? 0 : ((num_random_splits > 1) ? num_random_splits : 1);
         for (int32_t k = 0; k < n_rs; ++k) {
-          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(node.nid),
-                                            static_cast<uint32_t>(node.tree_id * 131 + k), 0xE77A7EE5u,
-                                            seed, 0x9E3779B9u);
-          et_mask[static_cast<int32_t>(u.x % static_cast<uint32_t>(n_act - 1))] = 1u;
+          const uint32_t u = RFCutBits(sklearn_rules, node.key, node.tree_id, feat_id, k, seed);
+          et_mask[static_cast<int32_t>(u % static_cast<uint32_t>(n_act - 1))] = 1u;
         }
       }
 
@@ -467,10 +521,12 @@ __global__ void RangerHistAndSplitKernel(
       int32_t feat_best_pos = -1;
       uint8_t feat_best_def_left = 1u;
       double feat_best_imp = 0.0;
+      int32_t acc_rows = 0;
 
-      for (int32_t pos = 0; pos < n_act - 1; ++pos) {
+      for (int32_t pos = 0; pos < n_act - 1 + (split_missing ? 1 : 0); ++pos) {
         const int32_t b = order_bins[pos];
         acc_w += s_w[b];
+        if (min_bucket > 1) acc_rows += s_rows[b];
         acc_sy += s_sy[b];
         if (split_rule == kRangerSplitBeta) {
           acc_sy2 += s_sy2[b];
@@ -479,11 +535,11 @@ __global__ void RangerHistAndSplitKernel(
         }
         if (split_rule == kRangerSplitExtraTrees && et_mask[pos] == 0u) continue;
 
-        for (int32_t md = 0; md < n_miss_dirs; ++md) {
+        for (int32_t md = 0; md < (pos == n_act - 1 ? 1 : n_miss_dirs); ++md) {
           const bool m_left = (md == 1);
           const double lw = acc_w + (m_left ? miss_w : 0.0);
-          const double rw = pw_eff - lw;
-          if (!(lw >= 1.0 && rw >= 1.0)) continue;
+          const double rw = pos == n_act - 1 ? miss_w : pw_eff - lw;
+          if (!sizes_ok(lw, rw, acc_rows + ((m_left && min_bucket > 1) ? s_rows[kRangerMissingBin] : 0))) continue;
 
           if (split_rule == kRangerSplitMaxstat) {
             const double prop = lw / pw_eff;
@@ -529,13 +585,14 @@ __global__ void RangerHistAndSplitKernel(
             cand_imp = (var_gain > 0.0) ? var_gain : 0.0;
           }
 
-          if (cand_score > 1e-12 && cand_score > best.score) {
+          if (cand_score > min_score && cand_score > best.score) {
             best.score = cand_score;
             best.imp_gain = cand_imp;
             best.feat_id = feat_id;
             best.default_left = m_left ? 1u : 0u;
             best.is_cat = is_cat_order ? 1u : 0u;
             best.bin_thr = static_cast<uint8_t>(order_bins[pos]);
+            best.next_bin = (pos + 1 < n_act) ? static_cast<uint8_t>(order_bins[pos + 1]) : kRangerMissingBin;
             if (is_cat_order) {
               for (int k = 0; k < 4; ++k) best.cat_mask[k] = 0ULL;
               for (int32_t k = 0; k <= pos; ++k) {
@@ -555,6 +612,8 @@ __global__ void RangerHistAndSplitKernel(
           best.default_left = feat_best_def_left;
           best.is_cat = is_cat_order ? 1u : 0u;
           best.bin_thr = static_cast<uint8_t>(order_bins[feat_best_pos]);
+          best.next_bin =
+              (feat_best_pos + 1 < n_act) ? static_cast<uint8_t>(order_bins[feat_best_pos + 1]) : kRangerMissingBin;
           if (is_cat_order) {
             for (int k = 0; k < 4; ++k) best.cat_mask[k] = 0ULL;
             for (int32_t k = 0; k <= feat_best_pos; ++k) {
@@ -668,11 +727,13 @@ __global__ void RangerHistAndSplitKernel(
     __syncthreads();
 
     const int32_t n_act = s_n_act;
-    if (n_act <= 1) {
+    const bool split_missing = sklearn_rules != 0 && n_act >= 1 && s_w[kRangerMissingBin] > 0.0;
+    if (n_act <= 1 && !split_missing) {
       if (threadIdx.x == 0) {
         d_cand_out[out_idx].score = -1e300;
         d_cand_out[out_idx].imp_gain = 0.0;
         d_cand_out[out_idx].feat_id = -1;
+        d_cand_out[out_idx].varies = 0u;
       }
       return;
     }
@@ -715,7 +776,7 @@ __global__ void RangerHistAndSplitKernel(
             pc += static_cast<double>(static_cast<int64_t>(s_cls_u[s_order_bins[pos] * tile_n + lc])) / scale_cw;
           }
           double acc_c = 0.0;
-          for (int32_t pos = 0; pos < n_act - 1; ++pos) {
+          for (int32_t pos = 0; pos < n_act - 1 + (split_missing ? 1 : 0); ++pos) {
             acc_c += static_cast<double>(static_cast<int64_t>(s_cls_u[s_order_bins[pos] * tile_n + lc])) / scale_cw;
             const double rc0 = pc - acc_c;
             s_l_sq_m0[pos] += acc_c * acc_c;
@@ -736,16 +797,17 @@ __global__ void RangerHistAndSplitKernel(
       best.score = -1e300;
       best.imp_gain = 0.0;
       best.feat_id = -1;
+      best.varies = 1u;
+      best.has_missing = (s_w[kRangerMissingBin] > 0.0) ? 1u : 0u;
 
       uint8_t et_mask[255];
       if (split_rule == kRangerSplitExtraTrees) {
-        for (int32_t i = 0; i < n_act - 1; ++i) et_mask[i] = 0u;
-        const int32_t n_rs = (num_random_splits > 1) ? num_random_splits : 1;
+        for (int32_t i = 0; i < n_act; ++i) et_mask[i] = 0u;
+        if (n_act == 1) et_mask[0] = 1u;
+        const int32_t n_rs = (n_act == 1) ? 0 : ((num_random_splits > 1) ? num_random_splits : 1);
         for (int32_t k = 0; k < n_rs; ++k) {
-          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(node.nid),
-                                            static_cast<uint32_t>(node.tree_id * 131 + k), 0xE77A7EE5u,
-                                            seed, 0x9E3779B9u);
-          et_mask[static_cast<int32_t>(u.x % static_cast<uint32_t>(n_act - 1))] = 1u;
+          const uint32_t u = RFCutBits(sklearn_rules, node.key, node.tree_id, feat_id, k, seed);
+          et_mask[static_cast<int32_t>(u % static_cast<uint32_t>(n_act - 1))] = 1u;
         }
       }
 
@@ -758,20 +820,22 @@ __global__ void RangerHistAndSplitKernel(
       double acc_w = 0.0;
       double acc_c0 = 0.0;
       double acc_c1 = 0.0;
-      for (int32_t pos = 0; pos < n_act - 1; ++pos) {
+      int32_t acc_rows = 0;
+      for (int32_t pos = 0; pos < n_act - 1 + (split_missing ? 1 : 0); ++pos) {
         const int32_t b = s_order_bins[pos];
         acc_w += s_w[b];
+        if (min_bucket > 1) acc_rows += s_rows[b];
         if (num_classes == 2 && split_rule == kRangerSplitHellinger) {
           acc_c0 += s_c0[b];
           acc_c1 += s_c1[b];
         }
         if (split_rule == kRangerSplitExtraTrees && et_mask[pos] == 0u) continue;
 
-        for (int32_t md = 0; md < n_miss_dirs; ++md) {
+        for (int32_t md = 0; md < (pos == n_act - 1 ? 1 : n_miss_dirs); ++md) {
           const bool m_left = (md == 1);
           const double lw = acc_w + (m_left ? miss_w : 0.0);
-          const double rw = pw_eff - lw;
-          if (!(lw >= 1.0 && rw >= 1.0)) continue;
+          const double rw = pos == n_act - 1 ? miss_w : pw_eff - lw;
+          if (!sizes_ok(lw, rw, acc_rows + ((m_left && min_bucket > 1) ? s_rows[kRangerMissingBin] : 0))) continue;
 
           const double l_sq = m_left ? s_l_sq_m1[pos] : s_l_sq_m0[pos];
           const double r_sq = m_left ? s_r_sq_m1[pos] : s_r_sq_m0[pos];
@@ -785,13 +849,14 @@ __global__ void RangerHistAndSplitKernel(
             cand_score = RFHellingerScore(l0, l1, parent_cls[0], parent_cls[1]);
           }
 
-          if (cand_score > 1e-12 && cand_score > best.score) {
+          if (cand_score > min_score && cand_score > best.score) {
             best.score = cand_score;
             best.imp_gain = cand_imp;
             best.feat_id = feat_id;
             best.default_left = m_left ? 1u : 0u;
             best.is_cat = is_cat_order ? 1u : 0u;
             best.bin_thr = static_cast<uint8_t>(b);
+            best.next_bin = (pos + 1 < n_act) ? static_cast<uint8_t>(s_order_bins[pos + 1]) : kRangerMissingBin;
             if (is_cat_order) {
               for (int k = 0; k < 4; ++k) best.cat_mask[k] = 0ULL;
               for (int32_t k = 0; k <= pos; ++k) {
@@ -811,6 +876,7 @@ __global__ void RangerReduceBestSplitKernel(
     const CandSplitDev* d_cand_out,
     int32_t n_spl,
     int32_t max_cands,
+    int32_t first_only,  // take the first candidate that varies in the node instead of the best one
     CandSplitDev* d_best_split) {
   const int32_t s_idx = static_cast<int32_t>(blockIdx.x);
   if (s_idx >= n_spl || threadIdx.x != 0) return;
@@ -821,10 +887,18 @@ __global__ void RangerReduceBestSplitKernel(
   best.feat_id = -1;
   for (int32_t ck = 0; ck < max_cands; ++ck) {
     const CandSplitDev c = d_cand_out[base + ck];
+    if (first_only != 0) {
+      if (c.varies == 0u) continue;
+      best = c;
+      break;
+    }
+    const uint8_t varies = best.varies | c.varies;
+    best.varies = varies;
     if (c.feat_id >= 0 &&
         (c.score > best.score ||
          (c.score == best.score && (best.feat_id < 0 || c.feat_id < best.feat_id)))) {
       best = c;
+      best.varies = varies;
     }
   }
   d_best_split[s_idx] = best;
@@ -939,17 +1013,14 @@ __global__ void RangerPartitionNodeKernel(
 }  // namespace
 
 std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& input,
-                                                       const RangerParams& params) {
+                                                       const RangerParams& given_params) {
   if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
     Log::Fatal("FitRangerForestCUDA: x, y must be non-null and n_rows, n_features > 0.");
   }
-  if (params.split_rule == kRangerSplitGeurts) {
-    return ranger_detail::FitGeurtsForestCUDA(input, params);
+  if (given_params.split_rule == kRangerSplitGeurts) {
+    return ranger_detail::FitGeurtsForestCUDA(input, given_params);
   }
-  if (params.min_bucket > 1 || params.min_weight_fraction != 0.0 || params.num_draws != 0 ||
-      input.sample_weights != nullptr) {
-    Log::Fatal("FitRangerForest: min_bucket, min_weight_fraction, num_draws and sample_weights need split_rule=geurts.");
-  }
+  const RangerParams params = ranger_detail::ResolveRangerParams(input, given_params);
 
   int dev_count = 0;
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
@@ -967,12 +1038,14 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   const int32_t mtry = (params.mtry > 0) ? params.mtry
                                          : std::max<int32_t>(1, static_cast<int32_t>(std::sqrt(static_cast<double>(P))));
   const bool air_mode = (params.importance_mode == kRangerImpImpurityCorrected);
-  const int32_t max_depth =
-      (params.max_depth > 0) ? std::min(params.max_depth, ranger_detail::kMaxDepthCap) : ranger_detail::kMaxDepthCap;
+  const bool sklearn_rules = params.sklearn_rules != 0;
+  const int32_t depth_cap = sklearn_rules ? std::numeric_limits<int32_t>::max() - 1 : ranger_detail::kMaxDepthCap;
+  const int32_t max_depth = (params.max_depth > 0) ? std::min(params.max_depth, depth_cap) : depth_cap;
+  const int32_t min_bucket = std::max(1, params.min_bucket);
   const int32_t min_node_size = std::max(1, params.min_node_size);
   const int32_t feistel_bits = RFComputeFeistelBits(n);
 
-  ranger_detail::BinnedRangerData binned = ranger_detail::BinRangerFeatures(input, params.max_bin, n_threads);
+  ranger_detail::BinnedRangerData binned = ranger_detail::BinForForest(input, params, n_threads);
 
   std::vector<double> class_w(static_cast<size_t>(C), 1.0);
   double max_cw = 1.0;
@@ -990,7 +1063,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   double max_abs_log1my = 1.0;
   if (is_reg) {
     for (int32_t r = 0; r < n; ++r) {
-      if (std::isfinite(input.y[r])) {
+      if (std::isfinite(input.y[r]) && (!sklearn_rules || ranger_detail::CanDraw(input, params, r))) {
         const double ay = std::fabs(static_cast<double>(input.y[r]));
         if (ay > max_abs_y) max_abs_y = ay;
       }
@@ -1064,6 +1137,8 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   std::vector<uint16_t> inbag_all(static_cast<size_t>(n) * static_cast<size_t>(T), 0u);
   std::vector<double> imp_real(static_cast<size_t>(P), 0.0);
   std::vector<double> imp_shadow(static_cast<size_t>(P), 0.0);
+  std::vector<std::vector<double>> tree_imp;  // the normalized importances of scikit-learn need them per tree
+  if (sklearn_rules) tree_imp.assign(static_cast<size_t>(T), std::vector<double>(static_cast<size_t>(P), 0.0));
 
   // Batch trees to maximize SM occupancy while bounding per-batch row buffers to <= 256 MiB.
   const int32_t max_b_by_mem = std::max<int32_t>(1, static_cast<int32_t>((32 * 1024 * 1024) / std::max<int32_t>(1, n)));
@@ -1081,6 +1156,10 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   CudaBuf<CandSplitDev> d_cand_out;
   CudaBuf<CandSplitDev> d_best_split;
   CudaBuf<int32_t> d_mid;
+  CudaBuf<ActiveNodeDev> d_open_nodes;
+  CudaBuf<int32_t> d_open_orig;
+  CudaBuf<CandSplitDev> d_open_best;
+  CudaBuf<double> d_min_weight;
 
   const int32_t max_cands =
       std::max<int32_t>(1, (air_mode ? 2 : 1) * static_cast<int32_t>(always_list.size()) +
@@ -1136,7 +1215,8 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
     active.reserve(static_cast<size_t>(B));
     for (int32_t b = 0; b < B; ++b) {
       const int32_t root_id = add_node(&model->trees[static_cast<size_t>(t0 + b)]);
-      active.push_back(ActiveNodeDev{b, t0 + b, root_id, 0, root_len[static_cast<size_t>(b)]});
+      active.push_back(ActiveNodeDev{b, t0 + b, root_id, 0, root_len[static_cast<size_t>(b)],
+                                    sklearn_rules ? GeurtsRootKey(params.seed, t0 + b) : 0u});
     }
 
     std::vector<std::vector<std::pair<int32_t, std::pair<int32_t, int32_t>>>> quant_leaf_ranges(static_cast<size_t>(B));
@@ -1151,12 +1231,19 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
 
       RangerComputeNodeStatsKernel<<<n_act, 256>>>(
           d_active.ptr, n_act, n, C, is_reg ? 1 : 0, params.split_rule, min_node_size,
-          depth, max_depth, d_row_idx.ptr, d_inbag.ptr, d_y.ptr, d_y_log.ptr, d_y_log1m.ptr,
+          min_bucket, params.sklearn_rules, depth, max_depth, d_row_idx.ptr, d_inbag.ptr, d_y.ptr, d_y_log.ptr, d_y_log1m.ptr,
           d_class_w.ptr, d_stats.ptr, d_node_cls.ptr);
       RF_CUDA_CHECK(cudaGetLastError());
 
       std::vector<NodeStatDev> h_stats(active.size());
       RF_CUDA_CHECK(cudaMemcpy(h_stats.data(), d_stats.ptr, active.size() * sizeof(NodeStatDev), cudaMemcpyDeviceToHost));
+      if (depth == 0) {  // the roots, in the order of the batch
+        std::vector<double> min_weight(h_stats.size());
+        for (size_t b = 0; b < h_stats.size(); ++b) {
+          min_weight[b] = RFMinChildWeight(params.min_weight_fraction, h_stats[b].parent_w);
+        }
+        d_min_weight.Upload(min_weight.data(), min_weight.size());
+      }
       std::vector<double> h_node_cls;
       if (!is_reg) {
         h_node_cls.resize(active.size() * static_cast<size_t>(C));
@@ -1178,10 +1265,10 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
         } else {
           const double inv_w = (st.parent_w > 0.0) ? (1.0 / st.parent_w) : (1.0 / static_cast<double>(C));
           for (int32_t c = 0; c < C; ++c) {
-            tree.node_values[static_cast<size_t>(node.nid) * static_cast<size_t>(C) + static_cast<size_t>(c)] =
-                (st.parent_w > 0.0)
-                    ? (h_node_cls[static_cast<size_t>(s) * static_cast<size_t>(C) + static_cast<size_t>(c)] * inv_w)
-                    : inv_w;
+            const double sum = h_node_cls[static_cast<size_t>(s) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+            double share = (st.parent_w > 0.0) ? sum * inv_w : inv_w;
+            if (sklearn_rules && st.parent_w > 0.0) share = sum / st.parent_w;  // rounded as on the CPU
+            tree.node_values[static_cast<size_t>(node.nid) * static_cast<size_t>(C) + static_cast<size_t>(c)] = share;
           }
         }
         if (st.can_split != 0) {
@@ -1210,7 +1297,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
           #pragma omp for schedule(static)
           for (int32_t i = 0; i < n_spl; ++i) {
             const ActiveNodeDev& node = spl_nodes[static_cast<size_t>(c0 + i)];
-            ranger_detail::SampleCandidateFeatures(input, params, node.tree_id, node.nid, mtry, air_mode,
+            ranger_detail::SampleCandidateFeatures(input, params, node.tree_id, node.key, mtry, air_mode,
                                                    always_mask, always_list, non_always_pool, &local_cands);
             const int32_t cnt = std::min<int32_t>(max_cands, static_cast<int32_t>(local_cands.size()));
             for (int32_t k = 0; k < cnt; ++k) {
@@ -1227,37 +1314,85 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
         d_best_split.Alloc(static_cast<size_t>(n_spl));
         d_mid.Alloc(static_cast<size_t>(n_spl));
 
-        const dim3 grid_hist(static_cast<uint32_t>(max_cands), static_cast<uint32_t>(n_spl), 1u);
-        if (is_reg) {
-          RangerHistAndSplitKernel<true><<<grid_hist, 256>>>(
-              d_spl_nodes.ptr, d_spl_orig_idx.ptr, d_stats.ptr, d_node_cls.ptr, d_cands.ptr,
-              n_spl, max_cands, n, P, C, params.split_rule, params.num_random_splits,
+        const auto search = [&](const ActiveNodeDev* nodes, const int32_t* orig_idx, int32_t n_nodes, int32_t n_cands,
+                                bool first_only, CandSplitDev* out) {
+          const dim3 grid_hist(static_cast<uint32_t>(n_cands), static_cast<uint32_t>(n_nodes), 1u);
+          const auto kernel = is_reg ? RangerHistAndSplitKernel<true> : RangerHistAndSplitKernel<false>;
+          kernel<<<grid_hist, 256>>>(
+              nodes, orig_idx, d_stats.ptr, d_node_cls.ptr, d_cands.ptr,
+              n_nodes, n_cands, n, P, C, params.split_rule, params.sklearn_rules, min_bucket, d_min_weight.ptr,
+              params.num_random_splits,
               params.alpha, params.minprop, params.respect_unordered_factors, params.seed, feistel_bits,
               scale_y, scale_y2, scale_logy, scale_log1my, scale_cw,
               d_bins.ptr, d_num_bins.ptr, d_is_cat.ptr, d_row_idx.ptr, d_inbag.ptr,
               d_y.ptr, d_y_log.ptr, d_y_log1m.ptr, d_class_w.ptr, d_cand_out.ptr);
-        } else {
-          RangerHistAndSplitKernel<false><<<grid_hist, 256>>>(
-              d_spl_nodes.ptr, d_spl_orig_idx.ptr, d_stats.ptr, d_node_cls.ptr, d_cands.ptr,
-              n_spl, max_cands, n, P, C, params.split_rule, params.num_random_splits,
-              params.alpha, params.minprop, params.respect_unordered_factors, params.seed, feistel_bits,
-              scale_y, scale_y2, scale_logy, scale_log1my, scale_cw,
-              d_bins.ptr, d_num_bins.ptr, d_is_cat.ptr, d_row_idx.ptr, d_inbag.ptr,
-              d_y.ptr, d_y_log.ptr, d_y_log1m.ptr, d_class_w.ptr, d_cand_out.ptr);
-        }
-        RF_CUDA_CHECK(cudaGetLastError());
+          RF_CUDA_CHECK(cudaGetLastError());
+          RangerReduceBestSplitKernel<<<n_nodes, 1>>>(d_cand_out.ptr, n_nodes, n_cands, first_only ? 1 : 0, out);
+          RF_CUDA_CHECK(cudaGetLastError());
+        };
+        search(d_spl_nodes.ptr, d_spl_orig_idx.ptr, n_spl, max_cands, false, d_best_split.ptr);
+        std::vector<CandSplitDev> h_best(static_cast<size_t>(n_spl));
+        RF_CUDA_CHECK(cudaMemcpy(h_best.data(), d_best_split.ptr, h_best.size() * sizeof(CandSplitDev), cudaMemcpyDeviceToHost));
 
-        RangerReduceBestSplitKernel<<<n_spl, 1>>>(d_cand_out.ptr, n_spl, max_cands, d_best_split.ptr);
-        RF_CUDA_CHECK(cudaGetLastError());
+        if (sklearn_rules && mtry < static_cast<int32_t>(non_always_pool.size()) * (air_mode ? 2 : 1)) {
+          // Nodes in which every candidate is constant try the next features of their random order until one varies.
+          // Each round tries twice as many as the last; the result does not depend on that.
+          std::vector<int32_t> open;
+          for (int32_t i = 0; i < n_spl; ++i) {
+            if (h_best[static_cast<size_t>(i)].varies == 0u) open.push_back(i);
+          }
+          const bool any_open = !open.empty();
+          const int32_t n_pool = static_cast<int32_t>(non_always_pool.size()) * (air_mode ? 2 : 1);
+          for (int32_t skip = mtry, width = mtry; !open.empty() && skip < n_pool; skip += width, width *= 2) {
+            const int32_t n_open = static_cast<int32_t>(open.size());
+            // at most 2^22 candidates at a time
+            width = std::max(1, std::min({width, n_pool - skip, (1 << 22) / n_open}));
+            std::vector<int32_t> more(static_cast<size_t>(n_open) * static_cast<size_t>(width), -1);
+            std::vector<ActiveNodeDev> open_nodes(static_cast<size_t>(n_open));
+            std::vector<int32_t> open_orig(static_cast<size_t>(n_open));
+            #pragma omp parallel num_threads(n_threads)
+            {
+              std::vector<int32_t> local_cands;
+              #pragma omp for schedule(static)
+              for (int32_t i = 0; i < n_open; ++i) {
+                const size_t src = static_cast<size_t>(c0 + open[static_cast<size_t>(i)]);
+                open_nodes[static_cast<size_t>(i)] = spl_nodes[src];
+                open_orig[static_cast<size_t>(i)] = spl_orig_idx[src];
+                ranger_detail::SampleCandidateFeatures(input, params, spl_nodes[src].tree_id, spl_nodes[src].key, width,
+                                                       air_mode, always_mask, always_list, non_always_pool, &local_cands,
+                                                       skip);
+                std::copy(local_cands.begin(), local_cands.end(),
+                          more.begin() + static_cast<size_t>(i) * static_cast<size_t>(width));
+              }
+            }
+            d_open_nodes.Upload(open_nodes.data(), open_nodes.size());
+            d_open_orig.Upload(open_orig.data(), open_orig.size());
+            d_cands.Upload(more.data(), more.size());
+            d_cand_out.Alloc(more.size());
+            d_open_best.Alloc(open.size());
+            search(d_open_nodes.ptr, d_open_orig.ptr, n_open, width, true, d_open_best.ptr);
+            std::vector<CandSplitDev> h_open(open.size());
+            RF_CUDA_CHECK(cudaMemcpy(h_open.data(), d_open_best.ptr, h_open.size() * sizeof(CandSplitDev), cudaMemcpyDeviceToHost));
+            std::vector<int32_t> still_open;
+            for (int32_t i = 0; i < n_open; ++i) {
+              const int32_t node_i = open[static_cast<size_t>(i)];
+              if (h_open[static_cast<size_t>(i)].varies != 0u) {
+                h_best[static_cast<size_t>(node_i)] = h_open[static_cast<size_t>(i)];
+              } else {
+                still_open.push_back(node_i);
+              }
+            }
+            open.swap(still_open);
+          }
+          if (any_open) d_best_split.Upload(h_best.data(), h_best.size());
+        }
 
         RangerPartitionNodeKernel<<<n_spl, 256>>>(
             d_spl_nodes.ptr, d_best_split.ptr, n_spl, n, P, params.seed, feistel_bits,
             d_bins.ptr, d_row_idx.ptr, d_row_tmp.ptr, d_mid.ptr);
         RF_CUDA_CHECK(cudaGetLastError());
 
-        std::vector<CandSplitDev> h_best(static_cast<size_t>(n_spl));
         std::vector<int32_t> h_mid(static_cast<size_t>(n_spl));
-        RF_CUDA_CHECK(cudaMemcpy(h_best.data(), d_best_split.ptr, h_best.size() * sizeof(CandSplitDev), cudaMemcpyDeviceToHost));
         RF_CUDA_CHECK(cudaMemcpy(h_mid.data(), d_mid.ptr, h_mid.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
         for (int32_t i = 0; i < n_spl; ++i) {
@@ -1277,6 +1412,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
             imp_shadow[static_cast<size_t>(best_real_f)] += best.imp_gain;
           } else {
             imp_real[static_cast<size_t>(best_real_f)] += best.imp_gain;
+            if (sklearn_rules) tree_imp[static_cast<size_t>(node.tree_id)][static_cast<size_t>(best_real_f)] += best.imp_gain;
           }
 
           RangerTree& tree = model->trees[static_cast<size_t>(node.tree_id)];
@@ -1286,7 +1422,8 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
           tree.right_child[static_cast<size_t>(node.nid)] = right_id;
           tree.split_feature[static_cast<size_t>(node.nid)] = best_real_f;
           tree.split_bin[static_cast<size_t>(node.nid)] = best.bin_thr;
-          tree.default_left[static_cast<size_t>(node.nid)] = best.default_left;
+          tree.default_left[static_cast<size_t>(node.nid)] = ranger_detail::MissingSide(
+              params, best.has_missing != 0u, best.default_left, mid - node.start, node.end - mid);
           tree.is_cat_split[static_cast<size_t>(node.nid)] = best.is_cat;
           if (best.is_cat != 0u) {
             const int32_t m_off = static_cast<int32_t>(tree.cat_bitsets.size());
@@ -1294,16 +1431,16 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
             for (int k = 0; k < 4; ++k) tree.cat_bitsets.push_back(best.cat_mask[k]);
             tree.split_threshold[static_cast<size_t>(node.nid)] = 0.0;
           } else {
-            const int32_t boff = binned.bin_offsets[static_cast<size_t>(best_real_f)];
-            const int32_t nb = binned.bin_offsets[static_cast<size_t>(best_real_f) + 1] - boff;
-            tree.split_threshold[static_cast<size_t>(node.nid)] =
-                (static_cast<int32_t>(best.bin_thr) < nb)
-                    ? binned.bin_bounds[static_cast<size_t>(boff + best.bin_thr)]
-                    : std::numeric_limits<double>::infinity();
+            binned.SetNumericSplit(best_real_f, best.bin_thr, best.next_bin, node.nid, &tree);
           }
 
-          next_active.push_back(ActiveNodeDev{node.b, node.tree_id, left_id, node.start, mid});
-          next_active.push_back(ActiveNodeDev{node.b, node.tree_id, right_id, mid, node.end});
+          const auto child_key = [&](int32_t id, bool right) {
+            return sklearn_rules ? GeurtsChildKey(node.key, right) : static_cast<uint64_t>(id);
+          };
+          next_active.push_back(ActiveNodeDev{node.b, node.tree_id, left_id, node.start, mid,
+                                              child_key(left_id, false)});
+          next_active.push_back(ActiveNodeDev{node.b, node.tree_id, right_id, mid, node.end,
+                                              child_key(right_id, true)});
         }
       }
 
@@ -1352,6 +1489,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
       model->importance_normalized[static_cast<size_t>(f)] =
           (total > 0.0) ? (model->importance_raw[static_cast<size_t>(f)] / total) : 0.0;
     }
+    if (sklearn_rules && !air_mode) ranger_detail::AverageTreeImportances(tree_imp, &model->importance_normalized);
   }
 
   ranger_detail::ComputeOOBAndPermImportance(input, params, binned, inbag_all, model.get());

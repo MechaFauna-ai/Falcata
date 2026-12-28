@@ -61,7 +61,7 @@ struct RangerParams {
   int32_t num_trees = 500;
   int32_t mtry = 0;  // 0 => floor(sqrt(p))
   int32_t min_node_size = 5;
-  int32_t max_depth = 0;  // 0 => unlimited (capped internally at 32)
+  int32_t max_depth = 0;  // 0 => unlimited (capped at 32 with ranger's rules)
   int32_t max_bin = 254;
   int32_t replace = 1;
   double sample_fraction = 1.0;  // scalar default when per_class_sample_fraction empty
@@ -79,10 +79,16 @@ struct RangerParams {
   int32_t num_threads = 0;
   int32_t device_type = kRangerDeviceAuto;
   int32_t gpu_device_id = 0;
-  // kRangerSplitGeurts only:
+  // 1: scikit-learn's rules. Draw more features while all drawn ones are constant in the node, accept splits without a
+  // gain (variance, gini, extratrees, hellinger), compare min_node_size with the distinct rows of the node, do not cap
+  // the depth, put a threshold halfway to the next bin with rows of the node, send a missing value to the child with
+  // more rows if the node had none in training, leave rows of classes with weight 0 out, round a fraction of the rows
+  // down, and average the normalized importances of the trees. kRangerSplitGeurts always does.
+  int32_t sklearn_rules = 0;
+  // kRangerSplitGeurts, or any rule with sklearn_rules:
   int32_t min_bucket = 1;            // smallest number of training rows in a child
-  double min_weight_fraction = 0.0;  // smallest share of the tree's total weight in a child
   int32_t num_draws = 0;             // rows drawn per tree with replacement; 0: sample_fraction of the drawable rows
+  double min_weight_fraction = 0.0;  // smallest share of the tree's total weight in a child
 };
 
 struct RangerFitInput {

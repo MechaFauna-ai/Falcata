@@ -71,19 +71,34 @@ Differences from scikit-learn's extra-trees:
 - **Not available:** `criterion` (Gini and squared error only), `max_leaf_nodes`, `min_impurity_decrease`, `ccp_alpha`, `monotonic_cst`, `oob_score`, `warm_start`, `class_weight="balanced_subsample"` and targets with several outputs. With `bootstrap=True`, `oob_predictions_` and `oob_prediction_error_` are always set.
 - Prediction, the bootstrap draw and out-of-bag results run on the CPU for all devices ([#1289](https://github.com/MechaFauna-ai/Falcata/issues/1289)). On Apple Silicon, `device="metal"` trains `geurts` extra-trees natively on the GPU (up to 512 classes), and `device="auto"` routes to Metal above the GPU crossover (`n_classes <= 8` and `n * n_trees >= 15M` for `n >= 65536` or `>= 20M`).
 
-`FalcataRandomForestClassifier` and `FalcataRandomForestRegressor` follow R's `ranger`. Several parameters share a name with scikit-learn's but do not mean the same:
+`FalcataRandomForestClassifier` and `FalcataRandomForestRegressor` replace `sklearn.ensemble.RandomForest*` in the same way. They differ from scikit-learn's in this:
 
-| | `FalcataRandomForest*` (as in ranger) | `sklearn.ensemble.RandomForest*` |
+- **Bins** and **missing values**, as above. A threshold lies halfway between the neighbouring bins that hold rows of the node. Values closer than 1e-7 are separated; scikit-learn treats them as equal.
+- **Sample weights** set the probability of drawing a row into a tree, as in scikit-learn since 1.9. They do nothing with `bootstrap=False`, except that 0 leaves a row out.
+- **Class weights** weight the split score and the leaves, and 0 leaves a class out. With `bootstrap=True`, scikit-learn 1.9 and later multiply them into the drawing probabilities instead.
+- **`max_samples`** is at most the number of rows; scikit-learn accepts a larger integer. A fraction is one of the rows with a positive weight; with weights, scikit-learn takes it of their sum.
+- **CPU and CUDA** draw the same rows and features. With the default split rules or `extratrees` they grow the same trees, if both compute every sum that decides a split exactly, as in classification without class weights or with whole-number ones. In regression and with fractional class weights, CUDA adds in fixed point, and rounding can decide between splits that are equally good; from there on, that part of the tree differs.
+- **Speed.** Trees grow until their leaves are pure, which leaves many small nodes. There the CPU can be faster than CUDA ([#1355](https://github.com/MechaFauna-ai/Falcata/issues/1355)). For 100 trees on an RTX 5090 and 12 CPU threads, covtype (100,000 rows) took 5.4 s on CUDA and 1.3 s on the CPU. Try `device="cpu"` first for deep trees on up to about 100,000 rows and for one-hot columns; with `max_depth=10`, CUDA took 0.6 s. On 8,000 rows with 1,000 and 5,000 one-hot columns, scikit-learn was faster than both.
+- **Extra options** of `falcata.ranger`: other split rules, permutation and corrected impurity importances, quantile forests, standard errors and categorical splits.
+- **Not available:** `criterion` (see `split_rule`), `max_leaf_nodes`, `min_impurity_decrease`, `ccp_alpha`, `monotonic_cst`, `oob_score`, `warm_start`, `class_weight="balanced_subsample"` and targets with several outputs. `oob_predictions_` and `oob_prediction_error_` are always set.
+
+`falcata.ranger(...)` keeps the parameters, defaults and rules of R's `ranger`. It returns the same classes with `rules="ranger"`, which changes the following:
+
+| | `rules="sklearn"` (default) | `rules="ranger"` |
 | --- | --- | --- |
-| `n_estimators` | 500 | 100 |
-| `max_features` (regressor default) | `"sqrt"` | `1.0` |
-| `max_features=None` | `"sqrt"` | all features |
-| `min_samples_leaf` | smaller nodes are not split; a leaf can be smaller. Default 1 (classifier), 5 (regressor) | smallest leaf. Default 1 |
-| `max_samples` | a fraction; also used without a bootstrap | a count or a fraction, bootstrap only |
-| `sample_weight` | probability of drawing a row; no effect with `bootstrap=False` | with a bootstrap the same since 1.9; otherwise a weight in the split score and the leaves |
-| every drawn feature is constant in the node | leaf | draws more features |
+| `min_samples_split` | smallest number of distinct rows that is split | ranger's `min.node.size`, counting repeated draws |
+| `min_samples_leaf`, `min_weight_fraction_leaf` | smallest leaf | not available; a leaf can hold one row |
+| every drawn feature is constant in the node | draws more features | leaf |
+| no split has a gain | splits anyway (not for `beta`, `poisson` and `maxstat`) | leaf |
+| threshold | halfway to the next bin with rows of the node | at the edge of the lower bin |
+| a missing value or new category, where the node had no missing values in training | goes to the child with more rows | goes right |
+| class weight of 0 | leaves the class out | the rows are drawn, but weigh nothing |
+| `max_depth=None` | no limit | 32 |
+| `max_samples` | needs `bootstrap=True` | also used without a bootstrap; can be one fraction per class |
+| `feature_importances_` | averaged over the trees | from the sum over all trees |
+| Metal | not available ([#1300](https://github.com/MechaFauna-ai/Falcata/issues/1300)); `auto` uses the CPU and logs a warning | available |
 
-The last row matters on data with many sparse or one-hot columns: trees stop early and accuracy can be clearly lower than scikit-learn's. Raise `max_features` there. To follow scikit-learn's regressor defaults, set `n_estimators=100, max_features=1.0, min_samples_leaf=2` (ranger's name for `min_samples_split=2`).
+On data with many sparse or one-hot columns, ranger's trees stop early and can be clearly less accurate; a larger `mtry` helps.
 
 ---
 

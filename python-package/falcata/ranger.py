@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Native CPU/CUDA forests: ranger-parity random forests and scikit-learn-style extra-trees."""
+"""Native CPU/CUDA forests: scikit-learn-style random forests and extra-trees, and R's ranger."""
 
 import ctypes
 import math
@@ -102,17 +102,15 @@ def _frame_to_float32(X: Any, categories: Dict[int, Any], *, fit: bool) -> Tuple
     return np.ascontiguousarray(arr, dtype=np.float32), cat_cols
 
 
-def _resolve_max_features(max_features: Optional[Union[int, float, str]], n_features: int, *, default: str) -> int:
+def _resolve_max_features(max_features: Optional[Union[int, float, str]], n_features: int) -> int:
     """Resolve the number of candidate features per split: the one mapping behind ``max_features`` and ranger's ``mtry``.
 
-    ``None`` means ``default``: ``"sqrt"`` in ranger, ``"all"`` in scikit-learn. The core receives the resulting
-    count, so the CPU and CUDA engines cannot resolve it differently.
+    ``None`` means all features, as in scikit-learn. The core receives the resulting count, so the CPU and CUDA engines
+    cannot resolve it differently.
     """
     if max_features is None:
-        max_features = default
+        return n_features
     if isinstance(max_features, str):
-        if max_features == "all":
-            return n_features
         if max_features == "sqrt":
             return max(1, int(math.sqrt(n_features)))
         if max_features == "log2":
@@ -120,8 +118,6 @@ def _resolve_max_features(max_features: Optional[Union[int, float, str]], n_feat
     elif isinstance(max_features, numbers.Integral) and not isinstance(max_features, (bool, np.bool_)):
         if max_features >= 1:
             return min(n_features, int(max_features))
-        if default == "sqrt":  # ranger's mtry=0: the default
-            return max(1, int(math.sqrt(n_features)))
     elif isinstance(max_features, numbers.Real) and not isinstance(max_features, (bool, np.bool_)):
         if 0.0 < max_features <= 1.0:
             return max(1, int(max_features * n_features))
@@ -171,8 +167,6 @@ def _resolve_n_jobs(n_jobs: Optional[int]) -> int:
 class _RangerBase(_FalcataModelBase):
     """Shared wrapper around the native CPU/CUDA forest: conversion, validation, prediction and pickling."""
 
-    # what ``max_features=None`` means
-    _default_max_features = "sqrt"
     # scikit-learn estimator checks that cannot pass, with the reason
     _xfail_checks: Dict[str, str] = {}
 
@@ -374,6 +368,7 @@ class _RangerBase(_FalcataModelBase):
         min_bucket: int = 1,
         min_weight_fraction: float = 0.0,
         num_draws: int = 0,
+        sklearn_rules: bool = False,
         sample_weights: Optional[np.ndarray] = None,
     ) -> "_RangerBase":
         self._close_handle()
@@ -399,7 +394,7 @@ class _RangerBase(_FalcataModelBase):
         fac_code = _FACTOR_MAP[respect_unordered_factors]
         dev_code = _DEVICE_MAP[device]
 
-        eff_mtry = _resolve_max_features(mtry, n_features, default=self._default_max_features)
+        eff_mtry = _resolve_max_features(mtry, n_features)
         eff_max_depth = 0 if (max_depth is None or int(max_depth) <= 0) else int(max_depth)
 
         # Case weights are drawing probabilities, sample weights enter the split score and the leaves.
@@ -512,6 +507,7 @@ class _RangerBase(_FalcataModelBase):
                 ctypes.c_int32(int(min_bucket)),
                 ctypes.c_double(float(min_weight_fraction)),
                 ctypes.c_int32(int(num_draws)),
+                ctypes.c_int32(1 if sklearn_rules else 0),
                 ctypes.c_int32(eff_max_depth),
                 ctypes.c_int32(int(max_bin)),
                 ctypes.c_int32(1 if replace else 0),
@@ -705,54 +701,143 @@ class _RangerBase(_FalcataModelBase):
 
 
 class _RandomForestBase(_RangerBase):
-    """What the two ranger-style random forests share."""
+    """What the two random forests share."""
 
     _xfail_checks = dict.fromkeys(
         ("check_sample_weight_equivalence_on_dense_data", "check_sample_weight_equivalence_on_sparse_data"),
-        "as in ranger, a sample weight is the probability of drawing the row, not a repeat count",
+        "a sample weight is the probability of drawing the row, not a repeat count",
     )
+
+    def _tree_rules(self, n_rows: int) -> Dict[str, Any]:
+        """Turn the parameters whose meaning depends on ``rules`` into arguments of the core."""
+        if self.rules == "ranger":
+            if self.min_samples_leaf != 1 or self.min_weight_fraction_leaf != 0:
+                raise ValueError(
+                    "rules='ranger' has no min_samples_leaf and min_weight_fraction_leaf; use min_samples_split, "
+                    "ranger's min.node.size."
+                )
+            return {
+                "min_node_size": max(1, int(self.min_samples_split)),
+                "sample_fraction": 1.0 if self.max_samples is None else self.max_samples,
+            }
+        if self.rules != "sklearn":
+            raise ValueError(f"rules must be 'sklearn' or 'ranger', got {self.rules!r}.")
+        if not isinstance(self.n_estimators, numbers.Integral) or self.n_estimators < 1:
+            raise ValueError(f"n_estimators must be an int >= 1, got {self.n_estimators!r}.")
+        if self.max_depth is not None and self.max_depth < 1:
+            raise ValueError(f"max_depth must be None or an int >= 1, got {self.max_depth!r}.")
+        if self.max_samples is not None and not self.bootstrap:
+            raise ValueError("max_samples needs bootstrap=True: without a bootstrap every tree sees every row.")
+        if not 0.0 <= self.min_weight_fraction_leaf <= 0.5:
+            raise ValueError(f"min_weight_fraction_leaf must be in [0, 0.5], got {self.min_weight_fraction_leaf!r}.")
+        num_draws, fraction = _resolve_max_samples(self.max_samples, n_rows) if self.bootstrap else (0, 1.0)
+        return {
+            "sklearn_rules": True,
+            "min_node_size": _resolve_min_samples(self.min_samples_split, n_rows, name="min_samples_split", minimum=2),
+            "min_bucket": _resolve_min_samples(self.min_samples_leaf, n_rows, name="min_samples_leaf", minimum=1),
+            "min_weight_fraction": self.min_weight_fraction_leaf,
+            "num_draws": num_draws,
+            "sample_fraction": fraction,
+        }
 
     def _warn_if_weights_unused(self, sample_weight: Optional[np.ndarray]) -> None:
         # the weights are drawing probabilities: without a draw they do nothing, except that 0 leaves a row out
-        full_sample = isinstance(self.max_samples, (int, float)) and self.max_samples == 1.0
+        full_sample = self.max_samples is None or (
+            isinstance(self.max_samples, (int, float)) and self.max_samples == 1.0
+        )
         if sample_weight is not None and not self.bootstrap and full_sample:
             positive = np.asarray(sample_weight, dtype=np.float64)
             positive = positive[positive > 0]
             if len(positive) > 0 and positive.min() != positive.max():
                 _log_warning(
                     f"{type(self).__name__} uses sample_weight as drawing probabilities, so it has no effect with "
-                    "bootstrap=False and max_samples=1.0."
+                    "bootstrap=False."
                 )
 
 
-class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
-    """Random forest regressor with the parameters and rules of R's ``ranger`` (CPU & CUDA).
+_RANDOM_FOREST_DOC = """Random forest {kind} with scikit-learn's parameters and defaults (CPU & CUDA).
 
-    The parameters follow R's ``ranger``, not scikit-learn, where the two differ:
+    A replacement for ``sklearn.ensemble.RandomForest{cls}``. ``falcata.ranger()`` returns the same class with
+    ``rules="ranger"`` and the parameters and defaults of R's ``ranger``.
 
-    - Defaults are ranger's: 500 trees, ``max_features="sqrt"`` and ``min_samples_leaf=5``.
-    - ``min_samples_leaf`` is ranger's ``min.node.size``: nodes smaller than this are not split. A leaf can be smaller.
-      scikit-learn calls this ``min_samples_split``.
-    - ``max_features=None`` means ``"sqrt"``; pass ``1.0`` for all features.
-    - ``max_samples`` is a fraction of the rows, and ``1.0`` (the default) draws as many rows as there are.
+    Parameters
+    ----------
+    n_estimators : int, optional (default=100)
+        Number of trees.
+{probability}    split_rule : str, optional (default="{split_rule}")
+        How splits are scored: {split_rules}. ``"extratrees"`` is ranger's variant; see ``FalcataExtraTrees{cls}`` for
+        scikit-learn's.
+    max_features : "sqrt", "log2", int, float or None, optional (default={max_features})
+        Number of features tried at each split, resolved in ``fit()`` against the number of columns. A float is a
+        fraction of the columns, ``None`` means all of them. If every tried feature is constant in the node, more are
+        drawn until one is not.
+    max_depth : int or None, optional (default=None)
+        Maximum depth of a tree. ``None``: no limit.
+    min_samples_split : int or float, optional (default=2)
+        Smallest number of rows a node needs to be split. A float is a fraction of the training rows.
+    min_samples_leaf : int or float, optional (default=1)
+        Smallest number of rows in a leaf. A float is a fraction of the training rows.
+    min_weight_fraction_leaf : float, optional (default=0.0)
+        Smallest share of the tree's total row weight in a leaf, at most 0.5.
+    max_bin : int, optional (default=254)
+        Number of histogram bins per feature, at most 254.
+    bootstrap : bool, optional (default=True)
+        Draw the rows of each tree with replacement.
+    max_samples : int, float or None, optional (default=None)
+        With ``bootstrap=True``, the number of rows drawn for each tree, at most as many as ``X`` has; a float is a
+        fraction of the rows with a positive weight. ``None``: as many as ``X`` has.
+    importance : str or None, optional (default="impurity")
+        ``"impurity"``, ``"impurity_corrected"``, ``"permutation"`` or ``"none"``.
+{class_weight}    random_state : int, RandomState, Generator or None, optional (default=None)
+        Seed. ``None`` is a fixed seed, as in the other Falcata estimators; scikit-learn draws a new one.
+    n_jobs : int or None, optional (default=None)
+        Number of CPU threads. ``None`` and values below 1 use all of them.
+    device : str, optional (default="auto")
+        ``"cpu"``, ``"cuda"``, or ``"auto"`` for CUDA when it is available. ``"metal"`` needs ``rules="ranger"``.
+        Prediction runs on the CPU.
+    gpu_device_id : int, optional (default=0)
+        CUDA device to train on.
+    rules : str, optional (default="sklearn")
+        ``"ranger"`` decides as R's ``ranger`` which nodes are split: ``min_samples_split`` is its ``min.node.size`` and
+        counts repeated draws, ``min_samples_leaf`` and ``min_weight_fraction_leaf`` are not available, a node becomes a leaf when every tried feature is
+        constant in it or no split has a gain, and trees are at most 32 levels deep. ``max_samples`` then also applies
+        without a bootstrap, and can hold one fraction per class.
+
+    The other parameters are those of ``falcata.ranger()``.
+
+    Note
+    ----
+    Differences from scikit-learn:
+
+    - Features are binned first, and a threshold lies halfway between two bins that hold rows of the node. A feature with at most ``max_bin`` distinct
+      values loses nothing.
+    - Values closer than 1e-7 are separated, while scikit-learn treats them as equal.
     - ``sample_weight`` in ``fit()`` sets the probability of drawing a row into a tree, as in scikit-learn since 1.9. It
-      does not weight the split score or the leaf values, so it does nothing with ``bootstrap=False``.
-    - When every feature drawn at a node is constant there, the node becomes a leaf; scikit-learn draws again.
-
-    ``FalcataExtraTreesRegressor`` follows scikit-learn on all of these.
+      does nothing with ``bootstrap=False``, except that 0 leaves a row out. A float ``max_samples`` is a fraction of
+      the rows, not of the sum of the weights.
+    - Missing values are supported; at each split both directions are tried and the better one is kept.
+    - ``criterion`` (see ``split_rule``), ``max_leaf_nodes``, ``min_impurity_decrease``,
+      ``ccp_alpha``, ``monotonic_cst``, ``oob_score``, ``warm_start`` and ``class_weight="balanced_subsample"`` are not
+      available. ``oob_predictions_`` and ``oob_prediction_error_`` are always set.
     """
+
+
+class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
+    """Random forest regressor."""
 
     def __init__(
         self,
-        n_estimators: int = 500,
+        n_estimators: int = 100,
         *,
         split_rule: str = "variance",
-        max_features: Optional[Union[int, float, str]] = "sqrt",
-        min_samples_leaf: int = 5,
+        max_features: Optional[Union[int, float, str]] = 1.0,
         max_depth: Optional[int] = None,
+        min_samples_split: Union[int, float] = 2,
+        min_samples_leaf: Union[int, float] = 1,
+        min_weight_fraction_leaf: float = 0.0,
         max_bin: int = 254,
         bootstrap: bool = True,
-        max_samples: float = 1.0,
+        max_samples: Optional[Union[int, float]] = None,
         num_random_splits: int = 1,
         alpha: float = 0.5,
         minprop: float = 0.1,
@@ -766,15 +851,18 @@ class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
         split_select_weights: Optional[np.ndarray] = None,
         always_split_variables: Optional[Sequence[Union[int, str]]] = None,
         categorical_features: Optional[Sequence[Union[int, str]]] = None,
-        random_state: Optional[int] = 42,
-        n_jobs: int = 0,
+        random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
+        n_jobs: Optional[int] = None,
         device: str = "auto",
         gpu_device_id: int = 0,
+        rules: str = "sklearn",
     ) -> None:
         self.n_estimators = n_estimators
         self.split_rule = split_rule
         self.max_features = max_features
+        self.min_samples_split = min_samples_split
         self.min_samples_leaf = min_samples_leaf
+        self.min_weight_fraction_leaf = min_weight_fraction_leaf
         self.max_depth = max_depth
         self.max_bin = max_bin
         self.bootstrap = bootstrap
@@ -796,6 +884,7 @@ class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
         self.n_jobs = n_jobs
         self.device = device
         self.gpu_device_id = gpu_device_id
+        self.rules = rules
 
     def fit(
         self,
@@ -814,11 +903,10 @@ class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
             split_rule=self.split_rule,
             num_trees=self.n_estimators,
             mtry=self.max_features,
-            min_node_size=self.min_samples_leaf,
             max_depth=self.max_depth,
             max_bin=self.max_bin,
             replace=self.bootstrap,
-            sample_fraction=self.max_samples,
+            **self._tree_rules(len(X_f32)),
             num_random_splits=self.num_random_splits,
             alpha=self.alpha,
             minprop=self.minprop,
@@ -871,35 +959,34 @@ class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
         return out
 
 
+FalcataRandomForestRegressor.__doc__ = _RANDOM_FOREST_DOC.format(
+    kind="regressor",
+    cls="Regressor",
+    probability="",
+    split_rule="variance",
+    split_rules='``"variance"`` (squared error), ``"extratrees"``, ``"maxstat"``, ``"beta"`` or ``"poisson"``',
+    max_features="1.0",
+    class_weight="",
+)
+
+
 class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
-    """Random forest or probability forest classifier with the parameters and rules of R's ``ranger`` (CPU & CUDA).
-
-    The parameters follow R's ``ranger``, not scikit-learn, where the two differ:
-
-    - Defaults are ranger's: 500 trees.
-    - ``min_samples_leaf`` is ranger's ``min.node.size``: nodes smaller than this are not split. A leaf can be smaller.
-      scikit-learn calls this ``min_samples_split``.
-    - ``max_features=None`` means ``"sqrt"``; pass ``1.0`` for all features.
-    - ``max_samples`` is a fraction of the rows, and ``1.0`` (the default) draws as many rows as there are.
-    - ``sample_weight`` in ``fit()`` sets the probability of drawing a row into a tree, as in scikit-learn since 1.9. It
-      does not weight the split score or the leaf values, so it does nothing with ``bootstrap=False``.
-    - When every feature drawn at a node is constant there, the node becomes a leaf; scikit-learn draws again.
-
-    ``FalcataExtraTreesClassifier`` follows scikit-learn on all of these.
-    """
+    """Random forest classifier."""
 
     def __init__(
         self,
-        n_estimators: int = 500,
+        n_estimators: int = 100,
         *,
         probability: bool = True,
         split_rule: str = "gini",
         max_features: Optional[Union[int, float, str]] = "sqrt",
-        min_samples_leaf: int = 1,
         max_depth: Optional[int] = None,
+        min_samples_split: Union[int, float] = 2,
+        min_samples_leaf: Union[int, float] = 1,
+        min_weight_fraction_leaf: float = 0.0,
         max_bin: int = 254,
         bootstrap: bool = True,
-        max_samples: Union[float, Sequence[float]] = 1.0,
+        max_samples: Optional[Union[int, float, Sequence[float]]] = None,
         num_random_splits: int = 1,
         importance: Optional[str] = "impurity",
         scale_permutation_importance: bool = False,
@@ -911,16 +998,19 @@ class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
         split_select_weights: Optional[np.ndarray] = None,
         always_split_variables: Optional[Sequence[Union[int, str]]] = None,
         categorical_features: Optional[Sequence[Union[int, str]]] = None,
-        random_state: Optional[int] = 42,
-        n_jobs: int = 0,
+        random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
+        n_jobs: Optional[int] = None,
         device: str = "auto",
         gpu_device_id: int = 0,
+        rules: str = "sklearn",
     ) -> None:
         self.n_estimators = n_estimators
         self.probability = probability
         self.split_rule = split_rule
         self.max_features = max_features
+        self.min_samples_split = min_samples_split
         self.min_samples_leaf = min_samples_leaf
+        self.min_weight_fraction_leaf = min_weight_fraction_leaf
         self.max_depth = max_depth
         self.max_bin = max_bin
         self.bootstrap = bootstrap
@@ -940,6 +1030,7 @@ class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
         self.n_jobs = n_jobs
         self.device = device
         self.gpu_device_id = gpu_device_id
+        self.rules = rules
 
     def fit(
         self,
@@ -951,7 +1042,11 @@ class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
         X_f32, cat_cols, y_1d = self._prepare_fit(X, y)
         y_idx = self._encode_classes(y_1d)
         self._warn_if_weights_unused(sample_weight)
-        eff_min_leaf = max(1, int(self.min_samples_leaf))
+        balance = None  # row weights for class_weight="balanced"
+        if sample_weight is not None and self.rules == "sklearn":
+            balance = self._check_row_weights(sample_weight, len(y_idx))
+            if not self.bootstrap:  # the weights then only leave rows out
+                balance = balance > 0
         self._fit_core(
             X_f32,
             cat_cols,
@@ -960,11 +1055,10 @@ class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
             split_rule=self.split_rule,
             num_trees=self.n_estimators,
             mtry=self.max_features,
-            min_node_size=eff_min_leaf,
             max_depth=self.max_depth,
             max_bin=self.max_bin,
             replace=self.bootstrap,
-            sample_fraction=self.max_samples,
+            **self._tree_rules(len(X_f32)),
             num_random_splits=self.num_random_splits,
             alpha=0.5,
             minprop=0.1,
@@ -980,7 +1074,7 @@ class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
             device=self.device,
             gpu_device_id=self.gpu_device_id,
             case_weights=sample_weight,
-            class_weights=self._resolve_class_weight(self.class_weight, y_idx),
+            class_weights=self._resolve_class_weight(self.class_weight, y_idx, balance),
             split_select_weights=self.split_select_weights,
             always_split_variables=self.always_split_variables,
             categorical_features=self.categorical_features,
@@ -1004,10 +1098,23 @@ class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
         return self.classes_[np.argmax(probs, axis=1)]
 
 
+FalcataRandomForestClassifier.__doc__ = _RANDOM_FOREST_DOC.format(
+    kind="classifier",
+    cls="Classifier",
+    probability="""    probability : bool, optional (default=True)
+        Average the class shares of the leaves, as scikit-learn does. ``False``: every tree votes for one class.
+""",
+    split_rule="gini",
+    split_rules='``"gini"``, ``"extratrees"`` or ``"hellinger"``',
+    max_features='"sqrt"',
+    class_weight="""    class_weight : dict, list, "balanced" or None, optional (default=None)
+        Weights of the classes in the split score and the leaves.
+""",
+)
+
+
 class _ExtraTreesBase(_RangerBase):
     """Extra-trees as in scikit-learn, on the core's ``geurts`` split rule."""
-
-    _default_max_features = "all"
 
     def _fit_extra_trees(self, X: Any, y: Any, sample_weight: Any, *, classifier: bool) -> None:
         X_f32, _, y_1d = self._prepare_fit(X, y)
@@ -1099,8 +1206,8 @@ _EXTRA_TREES_DOC = """Extremely randomized trees {kind} with scikit-learn's para
         Draw the rows of each tree with replacement. ``oob_predictions_`` and ``oob_prediction_error_`` are NaN without
         it.
     max_samples : int, float or None, optional (default=None)
-        With ``bootstrap=True``, the number of rows drawn for each tree; a float is a fraction of the rows with a
-        positive weight. ``None``: as many as ``X`` has.
+        With ``bootstrap=True``, the number of rows drawn for each tree, at most as many as ``X`` has; a float is a
+        fraction of the rows with a positive weight. ``None``: as many as ``X`` has.
 {class_weight}    max_bin : int, optional (default=254)
         Number of histogram bins per feature, at most 254.
     random_state : int, RandomState, Generator or None, optional (default=None)
@@ -1282,6 +1389,11 @@ def ranger(
     else:
         is_cls = bool(classification) or probability
 
+    # mtry=0 is ranger's default too
+    eff_mtry: Optional[Union[int, float, str]]
+    eff_mtry = "sqrt" if mtry is None or (isinstance(mtry, numbers.Integral) and mtry < 1) else mtry
+    if isinstance(eff_mtry, str) and eff_mtry == "all":
+        eff_mtry = None
     if is_cls:
         eff_sr = splitrule if splitrule is not None else "gini"
         eff_min = (10 if probability else 1) if min_node_size is None else int(min_node_size)
@@ -1289,8 +1401,9 @@ def ranger(
             n_estimators=num_trees,
             probability=probability,
             split_rule=eff_sr,
-            max_features=mtry if mtry is not None else "sqrt",
-            min_samples_leaf=eff_min,
+            max_features=eff_mtry,
+            min_samples_split=eff_min,
+            rules="ranger",
             max_depth=max_depth,
             bootstrap=replace,
             max_samples=sample_fraction,
@@ -1316,8 +1429,9 @@ def ranger(
     est_r = FalcataRandomForestRegressor(
         n_estimators=num_trees,
         split_rule=eff_sr,
-        max_features=mtry if mtry is not None else "sqrt",
-        min_samples_leaf=eff_min,
+        max_features=eff_mtry,
+        min_samples_split=eff_min,
+        rules="ranger",
         max_depth=max_depth,
         bootstrap=replace,
         max_samples=float(sample_fraction) if isinstance(sample_fraction, (int, float)) else 1.0,

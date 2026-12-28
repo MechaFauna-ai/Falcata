@@ -62,10 +62,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   per input column. `pred_contrib` also works for composites of plain tree models.
 - `FalcataExtraTreesClassifier` and `FalcataExtraTreesRegressor`: extra-trees with
   scikit-learn's parameters and defaults on CPU and CUDA. The random forest
-  estimators can now be pickled and keep category codes between `fit` and `predict`.
+  estimators now follow scikit-learn too (`falcata.ranger` keeps ranger's rules), can
+  be pickled and keep category codes between `fit` and `predict`.
 - Changed: a feature with one value in many rows, such as a mostly-zero column, keeps
   more bins in `falcata.ranger` and `FalcataRandomForest*`. That value gets its own
   bin; before, most bins of such a feature were lost. Models on such data change.
+- Changed: `falcata.ranger` with `splitrule="maxstat"` on CUDA uses the CPU's lower
+  bound for the variance of a node. Only nodes with almost constant targets change.
 - `boosting=rf` accepts `extra_trees=true` or `feature_fraction_bynode < 1` as the
   only source of randomness.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in

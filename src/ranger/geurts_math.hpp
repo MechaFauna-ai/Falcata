@@ -43,6 +43,17 @@ RF_HD uint64_t GeurtsChildKey(uint64_t key, bool right) {
   return GeurtsMix(key ^ (right ? 0xA0761D6478BD642Full : 0xE7037ED1A0B428DBull));
 }
 
+// Random bits for cut point k of one feature with split_rule=extratrees. ``key`` is that of SampleCandidateFeatures.
+RF_HD uint32_t RFCutBits(bool sklearn_rules, uint64_t key, int32_t tree_id, int32_t feature, int32_t k, uint32_t seed) {
+  const uint32_t low = static_cast<uint32_t>(key);
+  if (sklearn_rules) {
+    return RFPhilox4x32_10(static_cast<uint32_t>(feature), low, static_cast<uint32_t>(key >> 32),
+                           static_cast<uint32_t>(k), seed, 0x9E3779B9u).x;
+  }
+  return RFPhilox4x32_10(static_cast<uint32_t>(feature), low, static_cast<uint32_t>(tree_id * 131 + k), 0xE77A7EE5u,
+                         seed, 0x9E3779B9u).x;
+}
+
 // Uniform in [0, 1) for one feature of one node.
 RF_HD double GeurtsUniform(uint64_t key, int32_t feature) {
   const uint64_t h = GeurtsMix(key + static_cast<uint64_t>(feature) * 0xD6E8FEB86659FD93ull);

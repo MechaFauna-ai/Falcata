@@ -11,10 +11,16 @@ import sys
 
 import numpy as np
 import pytest
+import sklearn
 from scipy import sparse, stats
 from sklearn.base import clone
 from sklearn.datasets import load_breast_cancer, load_diabetes, load_digits, load_iris
-from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    ExtraTreesRegressor,
+    RandomForestClassifier,
+    RandomForestRegressor,
+)
 from sklearn.model_selection import GridSearchCV, cross_val_score, train_test_split
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
@@ -36,16 +42,34 @@ FORESTS = [
     flc.FalcataRandomForestRegressor,
 ]
 EXTRA_TREES = FORESTS[:2]
+RANDOM_FORESTS = FORESTS[2:]
+RANDOM_FOREST_DEVICES = [device for device in DEVICES if device != "metal"]
+
+
+def supported_rules(cls, device):
+    """Metal trains random forests only with ranger's rules."""
+    return {"rules": "ranger"} if device == "metal" and cls in RANDOM_FORESTS else {}
+
+
+def _expected_failures(estimator):
+    if getattr(estimator, "rules", None) != "ranger":
+        return estimator._xfail_checks
+    return {
+        **estimator._xfail_checks,
+        "check_class_weight_classifiers": "sets min_weight_fraction_leaf, which ranger's rules do not have",
+    }
 
 
 def _parametrize_with_checks(estimators):
     # scikit-learn < 1.6 has no expected_failed_checks
     if "expected_failed_checks" in inspect.signature(parametrize_with_checks).parameters:
-        return parametrize_with_checks(estimators, expected_failed_checks=lambda est: est._xfail_checks)
-    return parametrize_with_checks([est for est in estimators if not est._xfail_checks])
+        return parametrize_with_checks(estimators, expected_failed_checks=_expected_failures)
+    return parametrize_with_checks([est for est in estimators if not _expected_failures(est)])
 
 
-@_parametrize_with_checks([cls(n_estimators=20, device=device) for cls in FORESTS for device in DEVICES])
+@_parametrize_with_checks(
+    [cls(n_estimators=20, device=device, **supported_rules(cls, device)) for cls in FORESTS for device in DEVICES]
+)
 def test_sklearn_integration(estimator, check):
     check(estimator)
 
@@ -62,8 +86,25 @@ def _impurity_term(y, w, n_classes):
     return np.sum(np.bincount(y, weights=w, minlength=n_classes) ** 2) / np.sum(w)
 
 
-def audit_tree(info, X, y, draws, weight, n_classes, *, mtry, min_split, min_leaf, min_weight, max_depth):
-    """Route the training rows through one tree and check each node. Returns the gain per feature."""
+def audit_tree(
+    info,
+    X,
+    y,
+    draws,
+    weight,
+    n_classes,
+    *,
+    mtry,
+    min_split,
+    min_leaf,
+    min_weight,
+    max_depth,
+    best=False,
+):
+    """Route the training rows through one tree and check each node. Returns the gain per feature.
+
+    ``best``: a random forest, which takes the best threshold of a feature instead of a random one.
+    """
     # with more distinct values than bins, rows of one bin cannot be separated
     trains = X[weight > 0]
     lossless = [len(np.unique(x[~np.isnan(x)])) <= 254 for x in trains.T]
@@ -84,7 +125,10 @@ def audit_tree(info, X, y, draws, weight, n_classes, *, mtry, min_split, min_lea
             assert abs(value - np.average(y[rows], weights=w)) <= 1e-6 * (y_scale + abs(y.mean()))
         else:
             np.testing.assert_allclose(
-                value, np.bincount(y[rows], weights=w, minlength=n_classes) / w.sum(), rtol=0, atol=1e-6
+                value,
+                np.bincount(y[rows], weights=w, minlength=n_classes) / w.sum(),
+                rtol=0,
+                atol=1e-6,
             )
         may_split = (
             len(np.unique(y[rows])) > 1
@@ -111,16 +155,25 @@ def audit_tree(info, X, y, draws, weight, n_classes, *, mtry, min_split, min_lea
         present = x[~missing]
         if threshold < np.inf:
             assert present.min() <= threshold < present.max()
-        else:  # present against missing, when the present values are equal or share a bin
+            if best and lossless[f]:  # halfway between two neighbouring values of the node
+                below, above = (
+                    present[present <= threshold].max(),
+                    present[present > threshold].min(),
+                )
+                assert threshold == (float(below) + float(above)) / 2
+        else:  # present against missing
             assert missing.any()
-            assert not lossless[f] or present.min() == present.max()
+            if best:
+                assert not info["default_left"][node]
+            else:  # when the present values are equal or share a bin
+                assert not lossless[f] or present.min() == present.max()
 
         def gain(mask, rows=rows, w=w):
             children = sum(_impurity_term(y0[rows][m], w[m], n_classes) for m in (mask, ~mask))
             return children - _impurity_term(y0[rows], w, n_classes)
 
         chosen = gain(goes_left)
-        tol = 1e-6 * max(1.0, w.sum())
+        tol = (1e-5 if best else 1e-6) * max(1.0, w.sum())
         if missing.any() and len(np.unique(present)) > 1:
             other = np.where(missing, not info["default_left"][node], x <= threshold)
             valid = min(other.sum(), (~other).sum()) >= min_leaf
@@ -136,11 +189,39 @@ def audit_tree(info, X, y, draws, weight, n_classes, *, mtry, min_split, min_lea
                 valid = len(np.unique(xg)) == 2 and min_leaf <= mask.sum() <= len(rows) - min_leaf
                 if valid and min(w[mask].sum(), w[~mask].sum()) > min_weight * slack:
                     assert chosen >= gain(mask) - tol
+        if best and mtry == X.shape[1] and all(lossless) and X.shape[1] <= 7 and len(rows) <= 200:
+            for g in range(X.shape[1]):
+                xg = X[rows, g]
+                for cut in np.unique(xg[~np.isnan(xg)]):
+                    for mask in (xg <= cut, (xg <= cut) | np.isnan(xg)):
+                        valid = min_leaf <= mask.sum() <= len(rows) - min_leaf
+                        if valid and min(w[mask].sum(), w[~mask].sum()) > min_weight * slack:
+                            assert chosen >= gain(mask) - tol
         gains[f] += max(0.0, chosen)
         stack.append((left, rows[goes_left], depth + 1))
         stack.append((right, rows[~goes_left], depth + 1))
     assert visited == len(info["left_child"])
     return gains
+
+
+def assert_same_trees(a, b):
+    """The same splits and leaf counts, whatever the order in which the nodes were grown."""
+    for t in range(a._num_trees_fit):
+        ta, tb = a.tree_info(t), b.tree_info(t)
+        assert len(ta["left_child"]) == len(tb["left_child"])
+        stack = [(0, 0)]
+        while stack:
+            i, j = stack.pop()
+            for key in (
+                "split_feature",
+                "split_threshold",
+                "default_left",
+                "leaf_count",
+            ):
+                assert ta[key][i] == tb[key][j], f"tree {t}, {key}"
+            assert (ta["left_child"][i] < 0) == (tb["left_child"][j] < 0)
+            if ta["left_child"][i] >= 0:
+                stack += [(ta[c][i], tb[c][j]) for c in ("left_child", "right_child")]
 
 
 def assert_same_model(a, b, X):
@@ -150,7 +231,13 @@ def assert_same_model(a, b, X):
         stack = [(0, 0)]
         while stack:
             i, j = stack.pop()
-            for key in ("split_feature", "split_threshold", "default_left", "leaf_count", "prediction"):
+            for key in (
+                "split_feature",
+                "split_threshold",
+                "default_left",
+                "leaf_count",
+                "prediction",
+            ):
                 np.testing.assert_array_equal(ta[key][i], tb[key][j], err_msg=f"tree {t}, {key}")
             children = [(ta[c][i], tb[c][j]) for c in ("left_child", "right_child")]
             assert all((x < 0) == (y < 0) for x, y in children)
@@ -160,8 +247,9 @@ def assert_same_model(a, b, X):
     np.testing.assert_array_equal(a.oob_predictions_, b.oob_predictions_)
 
 
-def run_fuzz_case(seed, devices):
-    """One random problem: audit the trees of every device and compare the devices."""
+def run_fuzz_case(seed, devices, forest="extra_trees"):
+    """One random problem: audit the trees. The extra-trees of all devices must be the same."""
+    best = forest == "random_forest"
     rng = np.random.default_rng(seed)
     n = int(rng.choice([2, 5, 30, 200, 700, 3000, 12000], p=[0.05, 0.1, 0.2, 0.3, 0.2, 0.1, 0.05]))
     p = int(rng.choice([1, 2, 3, 7, 20, 70]))
@@ -191,7 +279,13 @@ def run_fuzz_case(seed, devices):
         y[: min(n, 2)] = [0, 1][: min(n, 2)]
     weight = None
     if rng.random() < 0.5:
-        weight = rng.choice([rng.random(n), rng.integers(0, 4, n).astype(float), 10.0 ** rng.uniform(-3, 3, n)])
+        weight = rng.choice(
+            [
+                rng.random(n),
+                rng.integers(0, 4, n).astype(float),
+                10.0 ** rng.uniform(-3, 3, n),
+            ]
+        )
         weight[: min(n, 2)] = 1.0
     bootstrap = bool(rng.random() < 0.4)
     params = {
@@ -206,18 +300,27 @@ def run_fuzz_case(seed, devices):
         "random_state": int(rng.integers(2**31)),
         "n_jobs": int(rng.choice([1, 3])),
     }
+    if best:
+        if bootstrap and rng.random() < 0.3:
+            params["max_samples"] = int(rng.integers(1, n + 1))
     class_weight = None
     if n_classes is not None and rng.random() < 0.3:
         class_weight = {c: float(rng.uniform(0.1, 5.0)) for c in range(n_classes)}
+        if rng.random() < 0.4:  # class 0 has a row with a positive weight
+            class_weight.update({c: 0.0 for c in range(1, n_classes) if rng.random() < 0.5})
     data = sparse.csr_matrix(np.nan_to_num(X)) if rng.random() < 0.15 else X
     if data is not X:
         X = np.nan_to_num(X)
     models = []
     for device in devices:
         if n_classes is None:
-            model = flc.FalcataExtraTreesRegressor(**params, device=device)
+            model = (flc.FalcataRandomForestRegressor if best else flc.FalcataExtraTreesRegressor)(
+                **params, device=device
+            )
         else:
-            model = flc.FalcataExtraTreesClassifier(**params, class_weight=class_weight, device=device)
+            model = (flc.FalcataRandomForestClassifier if best else flc.FalcataExtraTreesClassifier)(
+                **params, class_weight=class_weight, device=device
+            )
         # inbag counts are needed by the audit but are not an estimator parameter
         original = model._fit_core
         model._fit_core = lambda *a, original=original, **k: original(*a, **{**k, "keep_inbag": True})
@@ -225,37 +328,47 @@ def run_fuzz_case(seed, devices):
         del model._fit_core
         assert model.used_cuda_ == (device == "cuda")
         models.append(model)
-    model = models[0]
     if n_classes is not None:
-        y = np.searchsorted(model.classes_, y)
-        n_classes = len(model.classes_)
-    w = np.ones(n) if weight is None else weight / weight.max()
+        y = np.searchsorted(models[0].classes_, y)
+        n_classes = len(models[0].classes_)
+    # the weights of a random forest only decide which rows are drawn
+    w = np.ones(n) if weight is None or best else weight / weight.max()
     if class_weight is not None:
-        w = w * np.array([class_weight[c] for c in model.classes_])[y]
-    gains = np.zeros(p)
-    check_importances = True
-    for t in range(params["n_estimators"]):
-        tree_gains = audit_tree(
-            model.tree_info(t),
-            X,
-            y.astype(float) if n_classes is None else y,
-            model.inbag_counts_[:, t].astype(np.int64),
-            w,
-            n_classes,
-            mtry=_resolve_max_features(params["max_features"], p, default="all"),
-            min_split=params["min_samples_split"],
-            min_leaf=params["min_samples_leaf"],
-            min_weight=params["min_weight_fraction_leaf"],
-            max_depth=params["max_depth"],
-        )
-        noise = 0 < tree_gains.sum() <= 1e-6 * w.sum()
-        check_importances &= not noise
-        gains += tree_gains / tree_gains.sum() if tree_gains.sum() > 0 else 0.0
-    if check_importances and gains.sum() > 0:
-        np.testing.assert_allclose(model.feature_importances_, gains / gains.sum(), rtol=0, atol=1e-4)
+        w = w * np.array([class_weight[c] for c in models[0].classes_])[y]
+    for model in models if best else models[:1]:
+        gains = np.zeros(p)
+        check_importances = True
+        for t in range(params["n_estimators"]):
+            tree_gains = audit_tree(
+                model.tree_info(t),
+                X,
+                y.astype(float) if n_classes is None else y,
+                model.inbag_counts_[:, t].astype(np.int64),
+                w,
+                n_classes,
+                mtry=_resolve_max_features(params["max_features"], p),
+                min_split=params["min_samples_split"],
+                min_leaf=params["min_samples_leaf"],
+                min_weight=params["min_weight_fraction_leaf"],
+                max_depth=params["max_depth"],
+                best=best,
+            )
+            noise = 0 < tree_gains.sum() <= 1e-6 * w.sum()
+            check_importances &= not noise
+            gains += tree_gains / tree_gains.sum() if tree_gains.sum() > 0 else 0.0
+        if check_importances and gains.sum() > 0:
+            np.testing.assert_allclose(
+                model.feature_importances_,
+                gains / gains.sum(),
+                rtol=0,
+                atol=1e-3 if best else 1e-4,
+            )
+        assert_same_model(model, pickle.loads(pickle.dumps(model)), X)
     for other in models[1:]:
-        assert_same_model(model, other, X)
-    assert_same_model(model, pickle.loads(pickle.dumps(model)), X)
+        if not best:
+            assert_same_model(models[0], other, X)
+        elif n_classes is not None and class_weight is None:  # otherwise rounding can decide between equal gains
+            assert_same_trees(models[0], other)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -267,7 +380,7 @@ def test_mostly_zero_features_keep_their_resolution(share, device):
     X[nonzero, 0] = rng.random(nonzero.sum())
     grid = np.linspace(0.01, 0.99, 500, dtype=np.float32)[:, None]
     for cls in (flc.FalcataExtraTreesRegressor, flc.FalcataRandomForestRegressor):
-        model = cls(50, max_features=1.0, device=device).fit(X, np.sin(12 * X[:, 0]))
+        model = cls(50, max_features=1.0, device=device, **supported_rules(cls, device)).fit(X, np.sin(12 * X[:, 0]))
         assert np.sqrt(np.mean((model.predict(grid) - np.sin(12 * grid[:, 0])) ** 2)) < 0.03
         # zero is not mixed with other values
         np.testing.assert_allclose(model.predict(np.zeros((1, 1))), 0.0, atol=1e-3)
@@ -276,7 +389,12 @@ def test_mostly_zero_features_keep_their_resolution(share, device):
 @pytest.mark.parametrize("device", DEVICES)
 def test_importances_are_averaged_over_trees_as_in_sklearn(device):
     X, y = load_diabetes(return_X_y=True)
-    params = {"n_estimators": 300, "max_depth": 3, "max_features": 0.3, "random_state": 0}
+    params = {
+        "n_estimators": 300,
+        "max_depth": 3,
+        "max_features": 0.3,
+        "random_state": 0,
+    }
     ours = flc.FalcataExtraTreesRegressor(**params, device=device).fit(X, y).feature_importances_
     np.testing.assert_allclose(ours, ExtraTreesRegressor(**params).fit(X, y).feature_importances_, atol=0.03)
     np.testing.assert_allclose(ours.sum(), 1.0)
@@ -287,7 +405,7 @@ def test_importances_are_averaged_over_trees_as_in_sklearn(device):
 @pytest.mark.parametrize("cls", [flc.FalcataExtraTreesClassifier, flc.FalcataRandomForestClassifier])
 def test_a_single_class_is_accepted(cls, params, device):
     X = np.random.default_rng(0).normal(size=(30, 3))
-    model = cls(5, bootstrap=True, device=device, **params).fit(X, ["a"] * 30)
+    model = cls(5, bootstrap=True, device=device, **params, **supported_rules(cls, device)).fit(X, ["a"] * 30)
     for m in (model, pickle.loads(pickle.dumps(model))):
         assert list(m.predict(X)) == ["a"] * 30
         np.testing.assert_array_equal(m.predict_proba(X), np.ones((30, 1)))
@@ -298,6 +416,11 @@ def test_a_single_class_is_accepted(cls, params, device):
 @pytest.mark.parametrize("seed", range(60))
 def test_extra_trees_fuzz(seed):
     run_fuzz_case(seed, DEVICES)
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_random_forest_fuzz(seed):
+    run_fuzz_case(seed, RANDOM_FOREST_DEVICES, "random_forest")
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -338,12 +461,85 @@ def test_thresholds_and_features_are_uniform(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_constant_candidates_are_drawn_again(device):
+@pytest.mark.parametrize("cls", [flc.FalcataExtraTreesRegressor, flc.FalcataRandomForestRegressor])
+def test_constant_candidates_are_drawn_again(cls, device):
+    if supported_rules(cls, device):
+        pytest.skip("ranger's rules do not draw again")
     X = np.zeros((40, 30), dtype=np.float32)
     X[:, 17] = np.arange(40)
     y = np.arange(40.0)
-    model = flc.FalcataExtraTreesRegressor(5, max_features=1, device=device).fit(X, y)
+    model = cls(5, max_features=1, bootstrap=False, device=device).fit(X, y)
     np.testing.assert_allclose(model.predict(X), y, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_splits_as_sklearn(device):
+    # a chain as deep as there are rows: no depth cap
+    X, y = np.arange(60.0)[:, None], 2.0 ** np.arange(60)
+    model = flc.FalcataRandomForestRegressor(1, bootstrap=False, device=device).fit(X, y)
+    np.testing.assert_allclose(model.predict(X), y, rtol=1e-6)
+    # XOR: the first split has no gain
+    X = np.array([[0, 0], [0, 1], [1, 0], [1, 1]] * 5, dtype=float)
+    y = (X[:, 0] != X[:, 1]).astype(int)
+    model = flc.FalcataRandomForestClassifier(5, bootstrap=False, device=device).fit(X, y)
+    np.testing.assert_array_equal(model.predict_proba(X)[:, 1], y)
+    # missing against present
+    X = np.array([[1.0], [1.0], [np.nan], [np.nan]])
+    model = flc.FalcataRandomForestRegressor(1, bootstrap=False, device=device).fit(X, [0, 0, 1, 1])
+    np.testing.assert_array_equal(model.predict(X), [0, 0, 1, 1])
+    # rounding must not split constant nodes
+    y = np.repeat([1e6 + 0.1, 1e6 + 0.7], 50)
+    model = flc.FalcataRandomForestRegressor(3, device=device).fit(np.arange(100.0)[:, None], y)
+    assert max(len(model.tree_info(t)["left_child"]) for t in range(3)) == 3
+    # min_samples_leaf is the size of a leaf
+    X, y = load_diabetes(return_X_y=True)
+    model = flc.FalcataRandomForestRegressor(5, bootstrap=False, min_samples_leaf=50, device=device).fit(X, y)
+    assert min(np.unique(leaves, return_counts=True)[1].min() for leaves in model.apply(X).T) >= 50
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_matches_sklearn_accuracy(device):
+    # one-hot columns: most drawn features are constant in a small node
+    rng = np.random.default_rng(0)
+    codes = rng.integers(0, 40, (6000, 2))
+    X = np.concatenate([np.eye(40)[codes[:, 0]], np.eye(40)[codes[:, 1]]], axis=1)
+    y = (rng.permutation(40)[codes[:, 0]] + rng.permutation(40)[codes[:, 1]]) % 3
+    cases = [(X, y)] + [data(return_X_y=True) for data in (load_iris, load_breast_cancer, load_digits)]
+    for ours, theirs, problems, slack in (
+        (flc.FalcataRandomForestClassifier, RandomForestClassifier, cases, 0.02),
+        (
+            flc.FalcataRandomForestRegressor,
+            RandomForestRegressor,
+            [load_diabetes(return_X_y=True)],
+            0.02,
+        ),
+    ):
+        for X, y in problems:
+            Xt, Xv, yt, yv = train_test_split(X, y, random_state=0)
+            score = [
+                np.mean([cls(100, random_state=s, **kw).fit(Xt, yt).score(Xv, yv) for s in range(3)])
+                for cls, kw in ((ours, {"device": device}), (theirs, {"n_jobs": 4}))
+            ]
+            assert score[0] > score[1] - slack
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ranger_keeps_its_own_rules(device):
+    X, y = load_diabetes(return_X_y=True)
+    model = flc.ranger(X, y, num_trees=4, device=device)
+    expected = {
+        "rules": "ranger",
+        "max_features": "sqrt",
+        "min_samples_split": 5,
+        "min_samples_leaf": 1,
+    }
+    assert {k: model.get_params()[k] for k in expected} == expected
+    assert_same_model(model, clone(model).fit(X, y), X)
+    assert_same_model(model, flc.ranger(X, y, num_trees=4, mtry=0, device=device), X)
+    with pytest.raises(ValueError, match="min_samples_split"):
+        flc.FalcataRandomForestRegressor(rules="ranger", min_samples_leaf=2, device=device).fit(X, y)
+    with pytest.raises(ValueError, match="rules must be"):
+        flc.FalcataRandomForestRegressor(rules="R", device=device).fit(X, y)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -357,15 +553,23 @@ def test_extra_trees_match_sklearn_accuracy(device, bootstrap):
         return [np.mean([m.score(Xv, yv) for m in models]) for models in (ours, theirs)]
 
     for data in (load_iris, load_breast_cancer, load_digits):
-        ours, theirs = average_score(flc.FalcataExtraTreesClassifier, ExtraTreesClassifier, *data(return_X_y=True))
+        ours, theirs = average_score(
+            flc.FalcataExtraTreesClassifier,
+            ExtraTreesClassifier,
+            *data(return_X_y=True),
+        )
         assert ours > theirs - 0.015
-    ours, theirs = average_score(flc.FalcataExtraTreesRegressor, ExtraTreesRegressor, *load_diabetes(return_X_y=True))
+    ours, theirs = average_score(
+        flc.FalcataExtraTreesRegressor,
+        ExtraTreesRegressor,
+        *load_diabetes(return_X_y=True),
+    )
     assert ours > theirs - 0.02
 
 
 def test_max_features_mapping():
     def ours(value, p):
-        return _resolve_max_features(value, p, default="all")
+        return _resolve_max_features(value, p)
 
     X = np.random.default_rng(0).normal(size=(12, 64))
     for p in (1, 2, 3, 10, 50, 64):
@@ -374,8 +578,6 @@ def test_max_features_mapping():
             assert ours(value, p) == reference.estimators_[0].max_features_, (value, p)
         assert ours(p + 5, p) == p
         assert ours(np.float32(0.3), p) == ours(0.3, p)
-        assert _resolve_max_features(None, p, default="sqrt") == max(1, math.isqrt(p))
-        assert _resolve_max_features(0, p, default="sqrt") == max(1, math.isqrt(p))
     for value in ("auto", 0, -1, 0.0, 1.5, True, np.nan, [1]):
         with pytest.raises(ValueError, match="max_features"):
             ours(value, 10)
@@ -385,7 +587,7 @@ def test_max_features_mapping():
 @pytest.mark.parametrize("cls", FORESTS)
 def test_max_features_is_resolved_at_fit_time(cls, device):
     rng = np.random.default_rng(0)
-    model = cls(10, max_features="sqrt", random_state=1, device=device)
+    model = cls(10, max_features="sqrt", random_state=1, device=device, **supported_rules(cls, device))
     for p in (4, 25):
         X = rng.normal(size=(150, p))
         y = (X[:, 0] > 0).astype(int)
@@ -399,11 +601,13 @@ def test_max_features_is_resolved_at_fit_time(cls, device):
 @pytest.mark.parametrize("cls", FORESTS)
 def test_sklearn_tools(cls, device):
     X, y = load_iris(return_X_y=True)
-    est = cls(15, random_state=0, device=device)
+    rules = supported_rules(cls, device)
+    est = cls(15, random_state=0, device=device, **rules)
     assert clone(est).get_params() == est.get_params()
     pipe = make_pipeline(StandardScaler(), est)
     assert cross_val_score(pipe, X, y, cv=3).min() > (0.85 if "Classifier" in cls.__name__ else -1.0)
-    grid = GridSearchCV(est, {"max_features": ["sqrt", 1.0], "min_samples_leaf": [1, 3]}, cv=3).fit(X, y)
+    sizes = {"min_samples_split": [2, 6]} if rules else {"min_samples_leaf": [1, 3]}
+    grid = GridSearchCV(est, {"max_features": ["sqrt", 1.0], **sizes}, cv=3).fit(X, y)
     assert grid.best_estimator_.get_params()["max_features"] in ("sqrt", 1.0)
 
 
@@ -505,7 +709,7 @@ def test_random_state_types():
     assert not np.array_equal(fit(state).apply(X), fit(state).apply(X))
 
 
-@pytest.mark.parametrize("cls", EXTRA_TREES)
+@pytest.mark.parametrize("cls", FORESTS)
 @pytest.mark.parametrize(
     "params",
     [
@@ -516,13 +720,15 @@ def test_random_state_types():
         {"min_samples_leaf": 1.5},
         {"min_weight_fraction_leaf": 0.6},
         {"max_features": "auto"},
-        {"max_samples": 0.5},
+        {"bootstrap": False, "max_samples": 0.5},
         {"bootstrap": True, "max_samples": 0},
         {"bootstrap": True, "max_samples": 1000},
     ],
 )
 def test_bad_parameters_are_refused(cls, params):
     X, y = load_iris(return_X_y=True)
+    if not set(params) <= set(cls().get_params()):
+        pytest.skip("not a parameter of this class")
     with pytest.raises(ValueError, match=list(params)[-1]):
         cls(device="cpu", **params).fit(X, y)
 
@@ -562,6 +768,13 @@ def test_metal_large_node_path_bit_exact(bootstrap, is_cls):
     assert_same_model(cpu, metal, X)
 
 
+@pytest.mark.parametrize("cls", RANDOM_FORESTS)
+def test_metal_is_refused_for_random_forests(cls):
+    X, y = load_iris(return_X_y=True)
+    with pytest.raises(flc.basic.FalcataError, match="cannot be trained on Metal.*rules='ranger'"):
+        cls(device="metal").fit(X, y)
+
+
 def chain_problem():
     """Data on which a fully grown tree is a deep chain."""
     # the classes alternate along each column, so every split cuts off the end of a run
@@ -588,13 +801,357 @@ def test_deep_extra_trees(device):
     assert_same_model(model, pickle.loads(pickle.dumps(model)), X)
 
 
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_deep_random_forest(device):
+    X, y = chain_problem()
+    model = flc.FalcataRandomForestClassifier(2, max_features=None, bootstrap=False, device=device).fit(X, y)
+    assert depth_of(model.tree_info()) > 2000
+    np.testing.assert_array_equal(model.predict_proba(X)[:, 1], y)
+    assert_same_model(model, pickle.loads(pickle.dumps(model)), X)
+    assert model.apply(X).max() > 2000
+    # the parts that visit the tree in other ways
+    model = flc.FalcataRandomForestRegressor(
+        8,
+        max_features=None,
+        importance="permutation",
+        quantreg=True,
+        keep_inbag=True,
+        device=device,
+    ).fit(X, y)
+    assert depth_of(model.tree_info()) > 100
+    assert np.isfinite(model.predict_quantiles(X[:50])).all()
+    assert np.isfinite(model.predict(X[:50], se="infjack")[1]).all()
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"min_samples_leaf": 4},
+        {"min_samples_split": 12},
+        {"min_samples_leaf": 3, "max_depth": 5},
+    ],
+)
+def test_random_forest_grows_the_trees_of_sklearn(params, device):
+    # with every feature and every row, only ties between equally good splits are free
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(200, 4)).astype(np.float32)
+    signal = X[:, 0] + X[:, 1] ** 2 + rng.normal(size=200)
+    # Repeated targets make pure nodes of several rows, which must not be split further. They are
+    # multiples of 1/8, whose sums are exact: scikit-learn's rounding splits some pure nodes of others.
+    repeated = np.round(np.repeat(np.sort(signal)[::20], 20)[stats.rankdata(signal).astype(int) - 1] * 8) / 8
+    fully_grown = not params
+    params = {**params, "max_features": None, "bootstrap": False}
+    for y in (signal, repeated) if fully_grown else (signal,):
+        ours = flc.FalcataRandomForestRegressor(1, **params, device=device).fit(X, y)
+        theirs = RandomForestRegressor(1, **params, random_state=0).fit(X, y)
+        tree = theirs.estimators_[0].tree_
+        assert len(ours.tree_info()["left_child"]) == tree.node_count
+        np.testing.assert_allclose(ours.predict(X), theirs.predict(X), rtol=1e-5, atol=1e-5)
+        if y is signal:
+            assert depth_of(ours.tree_info()) == tree.max_depth
+            # features that split a small node equally well are ties, which can go to different features
+            np.testing.assert_allclose(ours.feature_importances_, theirs.feature_importances_, atol=0.05)
+    for y in (np.zeros(200, dtype=int), (signal > 0).astype(int)):
+        ours = flc.FalcataRandomForestClassifier(1, **params, device=device).fit(X, y)
+        info = ours.tree_info()
+        pure = info["prediction"].max(axis=1) == 1
+        assert (info["left_child"][pure] < 0).all()
+        if y.max() == 0:
+            assert len(pure) == 1
+        elif params.get("min_samples_leaf", 1) == 1 and "min_samples_split" not in params:
+            assert pure[info["left_child"] < 0].all()
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_thresholds_as_sklearn(device):
+    # The root sees the values 0, 1, 2 and 10, its children only some of them: thresholds lie in the middle of the
+    # neighbouring values of the node, not next to the lower one.
+    X = np.array([[0, 0], [2, 0], [10, 0], [1, 1], [1, 1]], dtype=np.float32)
+    y = np.array([0.0, 1.0, 1.0, 9.0, 9.0])
+    params = {"max_features": None, "bootstrap": False}
+    ours = flc.FalcataRandomForestRegressor(1, **params, device=device).fit(X, y)
+    theirs = RandomForestRegressor(1, **params, random_state=0).fit(X, y)
+    grid = np.array([[a, b] for a in np.arange(-1, 12, 0.5) for b in (0, 1)], dtype=np.float32)
+    np.testing.assert_array_equal(ours.predict(grid), theirs.predict(grid))
+    # present against missing: any value goes with the present ones, also one above those of the training data
+    X = np.array([[1.0], [2.0], [3.0], [np.nan], [np.nan]])
+    y = np.array([5.0, 5.0, 5.0, 0.0, 0.0])
+    ours = flc.FalcataRandomForestRegressor(1, **params, device=device).fit(X, y)
+    np.testing.assert_array_equal(ours.predict([[-9.0], [2.5], [99.0], [np.nan]]), [5, 5, 5, 0])
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_sends_missing_values_as_sklearn(device):
+    # without missing values in fit, one met later follows the child with more rows
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(250, 3)).astype(np.float32)
+    y = X[:, 0] + X[:, 1] ** 2 + rng.normal(size=250)
+    params = {"max_features": None, "bootstrap": False, "min_samples_leaf": 5}
+    ours = flc.FalcataRandomForestRegressor(1, **params, device=device).fit(X, y)
+    theirs = RandomForestRegressor(1, **params, random_state=0).fit(X, y)
+    np.testing.assert_allclose(ours.predict(X), theirs.predict(X), rtol=1e-5)
+    if tuple(int(v) for v in sklearn.__version__.split(".")[:2]) >= (
+        1,
+        4,
+    ):  # older ones refuse missing values
+        X[rng.random(X.shape) < 0.3] = np.nan
+        np.testing.assert_allclose(ours.predict(X), theirs.predict(X), rtol=1e-5)
+    # so does a category that was not seen in fit
+    X = np.repeat([[0.0], [1.0], [2.0]], [60, 20, 5], axis=0)
+    model = flc.FalcataRandomForestRegressor(
+        5, categorical_features=[0], respect_unordered_factors="order", device=device
+    )
+    model.fit(X, np.repeat([0.0, 5.0, 10.0], [60, 20, 5]))
+    np.testing.assert_array_equal(model.predict([[9.0]]), [0.0])
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+@pytest.mark.parametrize("bootstrap", [False, True])
+def test_random_forest_weight_of_zero_leaves_rows_out(device, bootstrap):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(2000, 3)).astype(np.float32)
+    y = rng.integers(0, 3, 2000)
+    X[y == 0] *= 100  # these rows would take most of the bins
+    params = {
+        "n_estimators": 4,
+        "min_samples_leaf": 5,
+        "bootstrap": bootstrap,
+        "device": device,
+    }
+    params["max_samples"] = 1000 if bootstrap else None  # by default, as many draws as X has rows
+    by_class = flc.FalcataRandomForestClassifier(**params, class_weight={0: 0.0}).fit(X, y)
+    by_row = flc.FalcataRandomForestClassifier(**params).fit(X, y, sample_weight=(y > 0).astype(float))
+    without = flc.FalcataRandomForestClassifier(**params).fit(X[y > 0], y[y > 0])
+    assert (by_class.predict_proba(X)[:, 0] == 0).all()
+    np.testing.assert_array_equal(by_class.predict_proba(X), by_row.predict_proba(X))
+    np.testing.assert_array_equal(by_class.predict_proba(X)[:, 1:], without.predict_proba(X))
+    for t in range(4):
+        info = by_class.tree_info(t)
+        assert info["leaf_count"][info["left_child"] < 0].min() >= 5
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_rows_left_out_have_no_other_effect(device):
+    params = {
+        "n_estimators": 1,
+        "bootstrap": False,
+        "max_features": None,
+        "device": device,
+    }
+    # a huge target must not cost the others their precision
+    X = np.arange(4.0).reshape(-1, 1)
+    model = flc.FalcataRandomForestRegressor(**params, max_depth=1).fit(X, [0, 0, 1, 1e20], sample_weight=[1, 1, 1, 0])
+    np.testing.assert_array_equal(model.predict(X), [0, 0, 1, 1])
+    # balanced classes count only the rows that take part
+    model = flc.FalcataRandomForestClassifier(**params, class_weight="balanced")
+    model.fit(np.zeros((3, 1)), [0, 0, 1], sample_weight=[1, 0, 1])
+    np.testing.assert_allclose(model.predict_proba([[0.0]]), [[0.5, 0.5]])
+
+
+@pytest.mark.parametrize("split_rule", ["variance", "geurts"])
+def test_scale_of_drawing_weights_does_not_matter(split_rule):
+    X, y = load_diabetes(return_X_y=True)
+    weight = np.random.default_rng(0).integers(1, 9, len(y)).astype(float)
+    a, b = (
+        flc.FalcataRandomForestRegressor(3, split_rule=split_rule, device="cpu").fit(X, y, sample_weight=w).predict(X)
+        for w in (weight, weight * 2.0**-50)
+    )
+    np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_categories_used_as_numbers(device):
+    # with respect_unordered_factors="ignore", category codes are split like numbers, also by nodes without some of them
+    rng = np.random.default_rng(0)
+    X = np.c_[rng.integers(0, 40, 800) * 3 - 20, rng.normal(size=800)]
+    y = X[:, 0] % 7 + X[:, 1]
+    X[rng.random(800) < 0.1, 0] = np.nan
+    numbers, categories = (
+        flc.FalcataRandomForestRegressor(
+            20, max_features=1, categorical_features=features, respect_unordered_factors="ignore", device=device
+        ).fit(X, y)
+        for features in (None, [0])
+    )
+    np.testing.assert_array_equal(numbers.apply(X), categories.apply(X))
+    np.testing.assert_array_equal(numbers.oob_predictions_, categories.oob_predictions_)
+    np.testing.assert_array_equal(pickle.loads(pickle.dumps(categories)).predict(X), categories.predict(X))
+
+
+def test_random_forest_has_no_limit_on_leaves():
+    # a node is split or not whatever the others do, so the order of growth does not matter
+    for cls in (flc.FalcataRandomForestClassifier, flc.FalcataRandomForestRegressor):
+        assert not {"max_leaf_nodes", "num_leaves"} & set(cls().get_params())
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="compares CUDA with the CPU")
+@pytest.mark.parametrize("max_features", [None, "sqrt", 1])
+@pytest.mark.parametrize("n_classes", [0, 2, 5, 40])
+@pytest.mark.parametrize("kwargs", [{}, {"split_rule": "extratrees"}])
+def test_random_forest_grows_the_same_trees_on_cpu_and_cuda(kwargs, n_classes, max_features):
+    rng = np.random.default_rng(n_classes)
+    X = rng.normal(size=(3000, 12)).astype(np.float32)
+    X[:, :5] = np.round(X[:, :5])
+    X[:, 5:8] *= rng.random((3000, 3)) < 0.02  # constant in most nodes
+    X[rng.random(3000) < 0.1, 8] = np.nan
+    y = X[:, 0] + X[:, -1] + rng.normal(size=3000)
+    cls = flc.FalcataRandomForestRegressor
+    if n_classes:
+        cls = flc.FalcataRandomForestClassifier
+        y = (stats.rankdata(y) - 1).astype(int) * n_classes // 3000
+    cpu, cuda = (cls(5, max_features=max_features, **kwargs, device=device).fit(X, y) for device in ("cpu", "cuda"))
+    assert cuda.used_cuda_
+    assert_same_trees(cpu, cuda)
+    if n_classes:  # whole numbers of rows, so there is no rounding
+        np.testing.assert_array_equal(cpu._predict_raw(X)[0], cuda._predict_raw(X)[0])
+    np.testing.assert_allclose(cpu._predict_raw(X)[0], cuda._predict_raw(X)[0], rtol=1e-6, atol=1e-9)
+
+
+def deep_random_forest(p, device, n_trees=100):
+    """Trees whose nodes split on the feature they draw: the columns are equal, so every feature splits as well."""
+    X = np.repeat(np.arange(200.0)[:, None], p, axis=1)
+    params = {
+        "max_features": 1,
+        "bootstrap": False,
+        "random_state": 7,
+        "device": device,
+    }
+    return flc.FalcataRandomForestClassifier(n_trees, **params).fit(X, np.arange(200) % 2)
+
+
+def split_features_by_path(info):
+    features, nodes = {}, [(0, ())]
+    while nodes:
+        node, path = nodes.pop()
+        if info["left_child"][node] >= 0:
+            features[path] = info["split_feature"][node]
+            nodes += [
+                (info["left_child"][node], (*path, 0)),
+                (info["right_child"][node], (*path, 1)),
+            ]
+    return features
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+@pytest.mark.parametrize("p", [2, 3, 5, 16, 17, 33])
+def test_random_forest_draws_are_uniform_and_independent(p, device):
+    model = deep_random_forest(p, device)
+    trees = [split_features_by_path(model.tree_info(t)) for t in range(100)]
+    X = np.repeat(np.arange(128.0)[:, None], p, axis=1)  # for a tree in which siblings split
+    params = {
+        "max_features": 1,
+        "bootstrap": False,
+        "random_state": 7,
+        "device": device,
+    }
+    model = flc.FalcataRandomForestRegressor(100, **params).fit(X, X[:, 0])
+    balanced = [split_features_by_path(model.tree_info(t)) for t in range(100)]
+    # no node is in two pairs of one kind, so the pairs are independent if the draws are
+    drawn = {
+        "all": [(f,) for tree in trees for f in tree.values()],
+        "deep": [(f,) for tree in trees for path, f in tree.items() if len(path) > 64],
+        "parent": [(tree[k[:-1]], f) for tree in trees for k, f in tree.items() if len(k) % 2 == 1],
+        "grandparent": [(tree[k[:-2]], f) for tree in trees for k, f in tree.items() if len(k) % 4 > 1],
+        "sibling": [
+            (f, t[(*k[:-1], 1)]) for t in balanced for k, f in t.items() if k[-1:] == (0,) and (*k[:-1], 1) in t
+        ],
+        "next tree": [(a[k], b[k]) for a, b in zip(trees[::2], trees[1::2], strict=True) for k in a.keys() & b.keys()],
+    }
+    for name, draws in drawn.items():
+        counts = np.zeros((p,) * len(draws[0]))
+        assert len(draws) >= 4 * counts.size, name
+        np.add.at(counts, tuple(np.transpose(draws)), 1)
+        assert stats.chisquare(counts.ravel()).pvalue > 1e-4, name
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_cut_points_are_uniform_and_independent(device):
+    params = {
+        "split_rule": "extratrees",
+        "bootstrap": False,
+        "random_state": 7,
+        "device": device,
+    }
+    # one feature with ten values: the nine cuts are equally likely
+    x = np.arange(10.0)
+    model = flc.FalcataRandomForestRegressor(5000, max_depth=1, **params).fit(x[:, None], x)
+    cuts = [int(model.tree_info(t)["split_threshold"][0]) for t in range(5000)]
+    assert stats.chisquare(np.bincount(cuts, minlength=9)).pvalue > 1e-4
+    # with two draws per feature, the cut nearer to the middle wins
+    model = flc.FalcataRandomForestRegressor(5000, max_depth=1, num_random_splits=2, **params).fit(x[:, None], x)
+    off = [abs(int(model.tree_info(t)["split_threshold"][0]) - 4) for t in range(5000)]
+    farther = np.array([9, 8, 6, 4, 2, 0]) / 9  # probability that a cut is at least 0, 1, ... off the middle
+    assert stats.chisquare(np.bincount(off, minlength=5), 5000 * -np.diff(farther**2)).pvalue > 1e-4
+    # the cut of a child does not depend on that of its parent
+    x = np.arange(200.0)
+    model = flc.FalcataRandomForestRegressor(3000, max_depth=2, **params).fit(x[:, None], x)
+    parent, left, right = [], [], []
+    for t in range(3000):
+        info = model.tree_info(t)
+        root, a, b = (np.floor(info["split_threshold"][n]) for n in (0, info["left_child"][0], info["right_child"][0]))
+        if 20 <= root < 180:
+            parent.append(root)
+            left.append(a / root)
+            right.append((b - root) / (199 - root))
+    for u, v in ((parent, left), (parent, right), (left, right)):
+        assert stats.spearmanr(u, v).pvalue > 1e-4
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="compares CUDA with the CPU")
+def test_random_forest_draws_the_same_on_cpu_and_cuda_in_deep_trees():
+    cpu, cuda = (deep_random_forest(5, device) for device in ("cpu", "cuda"))
+    assert max(depth_of(cpu.tree_info(t)) for t in range(100)) > 64
+    assert_same_trees(cpu, cuda)
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_draws_on_only_until_a_feature_varies(device):
+    # One of 30 features separates the classes, one is noise and the others are constant. Drawing one feature at a time,
+    # the first of the two that comes up is used, not the better one.
+    rng = np.random.default_rng(0)
+    y = rng.integers(0, 2, 200)
+    X = np.zeros((200, 30), dtype=np.float32)
+    X[:, 7] = y
+    X[:, 19] = rng.integers(0, 2, 200)
+    model = flc.FalcataRandomForestClassifier(600, max_features=1, max_depth=1, device=device).fit(X, y)
+    roots = np.array([model.tree_info(t)["split_feature"][0] for t in range(600)])
+    assert set(roots) == {7, 19}
+    assert 0.4 < np.mean(roots == 7) < 0.6
+
+
+@pytest.mark.parametrize("device", RANDOM_FOREST_DEVICES)
+def test_random_forest_out_of_bag_results_use_the_thresholds(device):
+    # small nodes leave wide gaps between bins, in which out-of-bag rows fall on either side of the threshold
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(150, 2)).astype(np.float32)
+    y = X[:, 0] + rng.normal(size=150)
+    model = flc.FalcataRandomForestRegressor(30, keep_inbag=True, device=device).fit(X, y)
+    leaves = model.apply(X)
+    values = np.stack([model.tree_info(t)["prediction"][leaves[:, t]] for t in range(30)], axis=1)
+    out = model.inbag_counts_ == 0
+    assert out.any(axis=1).all()
+    np.testing.assert_allclose(model.oob_predictions_, (values * out).sum(axis=1) / out.sum(axis=1), rtol=1e-6)
+
+
 def test_ranger_rules_refuse_extra_trees_options():
     X, y = load_iris(return_X_y=True)
-    forest = flc.FalcataRandomForestClassifier(2, device="cpu")
+    forest = flc.FalcataRandomForestClassifier(2, rules="ranger", device="cpu")
     original = forest._fit_core
     forest._fit_core = lambda *a, **k: original(*a, **{**k, "min_bucket": 5})
-    with pytest.raises(flc.basic.FalcataError, match="need split_rule=geurts"):
+    with pytest.raises(flc.basic.FalcataError, match="need sklearn_rules or split_rule=geurts"):
         forest.fit(X, y)
+    for split_rule in ("gini", "geurts"):
+        forest = flc.FalcataRandomForestClassifier(2, device="cpu")
+        original = forest._fit_core
+        changed = {
+            "split_rule": split_rule,
+            "num_draws": 0,
+            "sample_fraction": [0.5, 0.5, 0.5],
+        }
+        forest._fit_core = lambda *a, original=original, changed=changed, **k: original(*a, **{**k, **changed})
+        with pytest.raises(flc.basic.FalcataError, match="sample fraction per class"):
+            forest.fit(X, y)
 
 
 def test_ranger_is_callable_after_the_estimators_were_imported():
@@ -602,6 +1159,8 @@ def test_ranger_is_callable_after_the_estimators_were_imported():
     assert flc.FalcataRandomForestRegressor is not None
     model = flc.ranger(X, y, num_trees=2, device="cpu")
     assert isinstance(model, flc.FalcataRandomForestRegressor)
+    every = [flc.ranger(X, y, num_trees=2, mtry=m, device="cpu").predict(X) for m in ("all", X.shape[1])]
+    np.testing.assert_array_equal(*every)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -624,10 +1183,20 @@ def test_weights_at_the_edges(device):
     assert len(full.tree_info()["left_child"]) > 1
     np.testing.assert_allclose(full.predict(X), tree(X[:3], y[:3], None, max_bin=2, random_state=1).predict(X))
     # balanced class weights count the sample weights
-    model = tree(np.zeros(4), [0, 0, 1, 1], [1, 1, 3, 3], cls=flc.FalcataExtraTreesClassifier, class_weight="balanced")
+    model = tree(
+        np.zeros(4),
+        [0, 0, 1, 1],
+        [1, 1, 3, 3],
+        cls=flc.FalcataExtraTreesClassifier,
+        class_weight="balanced",
+    )
     np.testing.assert_allclose(model.predict_proba([[0.0]]), [[0.5, 0.5]], atol=1e-6)
     model = tree(
-        np.zeros(4), [0, 0, 1, 1], [1e-50, 1e-50, 1, 1], cls=flc.FalcataExtraTreesClassifier, class_weight="balanced"
+        np.zeros(4),
+        [0, 0, 1, 1],
+        [1e-50, 1e-50, 1, 1],
+        cls=flc.FalcataExtraTreesClassifier,
+        class_weight="balanced",
     )
     np.testing.assert_allclose(model.predict_proba([[0.0]]), [[0.5, 0.5]], atol=1e-6)
     # huge weights
@@ -637,7 +1206,13 @@ def test_weights_at_the_edges(device):
     model = tree([0, 1], [1, 2], [1, 1e-50])
     np.testing.assert_allclose(model.predict([[0.0], [1.0]]), [1, 2])
     with pytest.raises(flc.basic.FalcataError, match="class weights must be finite"):
-        tree([0, 1], [0, 1], None, cls=flc.FalcataExtraTreesClassifier, class_weight={0: np.nan})
+        tree(
+            [0, 1],
+            [0, 1],
+            None,
+            cls=flc.FalcataExtraTreesClassifier,
+            class_weight={0: np.nan},
+        )
     # a leaf of small weights far from the global mean
     n = 20000
     X = np.repeat([0.0, 1.0], [n, 2])
@@ -667,9 +1242,11 @@ def test_max_samples_counts_draws(device):
         (4, None, 4),
         (None, None, 10),
     ):
-        model = flc.FalcataExtraTreesRegressor(3, bootstrap=True, max_samples=max_samples, device=device)
-        model.fit(X, y, sample_weight=weight)
-        assert [model.tree_info(t)["leaf_count"][0] for t in range(3)] == [expected] * 3
+        for cls in (flc.FalcataExtraTreesRegressor, flc.FalcataRandomForestRegressor):
+            if supported_rules(cls, device):  # ranger's rules count max_samples differently
+                continue
+            model = cls(3, bootstrap=True, max_samples=max_samples, device=device).fit(X, y, sample_weight=weight)
+            assert [model.tree_info(t)["leaf_count"][0] for t in range(3)] == [expected] * 3
     # a class of weight 0 cannot be drawn either
     model = flc.FalcataExtraTreesClassifier(3, bootstrap=True, max_samples=4, class_weight={1: 0.0}, device=device).fit(
         X, (y >= 5).astype(int)
@@ -738,7 +1315,6 @@ def test_geurts_rule_in_ranger(device):
         bootstrap=False,
         max_bin=2,
         categorical_features=[0],
-        min_samples_leaf=2,
         device=device,
     ).fit(codes, codes.ravel())
     info = model.tree_info()

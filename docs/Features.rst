@@ -132,8 +132,8 @@ complete and selective device trees, ``quant_mode`` (``none``, ``fixedpoint``,
 vector-leaf/SketchBoost trees, sparse CSR and 1-bit/2-bit packed columns,
 ultra-wide ``p >> n`` omics trees (``MetalWideTreeLearner``), batched ensembles,
 native Metal TreeSHAP, PyTorch MPS and zero-copy ``MTLBuffer`` inference, exact
-Tomek Links, and standalone Metal estimators (``FalcataRandomForestRegressor`` /
-``FalcataRandomForestClassifier``, ``RandomSurvivalForest``, ``IsolationForest``,
+Tomek Links, and standalone Metal estimators (``falcata.ranger``,
+``RandomSurvivalForest``, ``IsolationForest``,
 ``CausalForest``, EBM, ``CatSetForest``, ``many_target_importance``, and
 ``partial_dependence``). Set ``FALCATA_METAL_BINARY_ARCHIVE=1`` (or
 ``FALCATA_METAL_CACHE_DIR``) for persistent on-disk pipeline caching.

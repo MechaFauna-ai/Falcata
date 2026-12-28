@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "geurts_math.hpp"
 #include "ranger_internal.hpp"
 #include "ranger_math.hpp"
 #ifdef USE_METAL
@@ -243,6 +244,49 @@ BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin,
   return out;
 }
 
+void ComputeBinValueRanges(const RangerFitInput& input, int32_t n_threads, const uint8_t* fit_rows,
+                           BinnedRangerData* binned) {
+  const size_t n = static_cast<size_t>(input.n_rows);
+  const size_t p = static_cast<size_t>(input.n_features);
+  std::vector<int32_t>& offsets = binned->value_offsets;
+  offsets.assign(p + 1, 0);
+  for (size_t f = 0; f < p; ++f) offsets[f + 1] = offsets[f] + binned->num_bins[f];
+  binned->value_lo.assign(static_cast<size_t>(offsets[p]), std::numeric_limits<float>::infinity());
+  binned->value_hi.assign(static_cast<size_t>(offsets[p]), -std::numeric_limits<float>::infinity());
+  #pragma omp parallel for num_threads(n_threads) schedule(static)
+  for (int32_t f = 0; f < input.n_features; ++f) {
+    const size_t sf = static_cast<size_t>(f);
+    float* lo = binned->value_lo.data() + offsets[sf];
+    float* hi = binned->value_hi.data() + offsets[sf];
+    for (size_t r = 0; r < n; ++r) {
+      const uint8_t b = binned->bins[sf * n + r];
+      if (b == kRangerMissingBin || (fit_rows != nullptr && fit_rows[r] == 0u)) continue;
+      const float v = input.x[r * p + sf];
+      lo[b] = std::min(lo[b], v);
+      hi[b] = std::max(hi[b], v);
+    }
+  }
+}
+
+bool CanDraw(const RangerFitInput& input, const RangerParams& params, int32_t row) {
+  if (input.case_weights != nullptr && !(input.case_weights[row] > 0.0f)) return false;
+  if (!std::isfinite(input.y[row])) return false;
+  if (params.sklearn_rules == 0 || input.class_weights == nullptr || params.task_type == kRangerTaskRegression) {
+    return true;
+  }
+  const int32_t c = static_cast<int32_t>(input.y[row]);
+  return c >= 0 && c < input.num_classes && input.class_weights[c] > 0.0;
+}
+
+BinnedRangerData BinForForest(const RangerFitInput& input, const RangerParams& params, int32_t n_threads) {
+  if (params.sklearn_rules == 0) return BinRangerFeatures(input, params.max_bin, n_threads);
+  std::vector<uint8_t> fit_rows(static_cast<size_t>(input.n_rows));
+  for (int32_t r = 0; r < input.n_rows; ++r) fit_rows[static_cast<size_t>(r)] = CanDraw(input, params, r) ? 1u : 0u;
+  BinnedRangerData binned = BinRangerFeatures(input, params.max_bin, n_threads, fit_rows.data());
+  ComputeBinValueRanges(input, n_threads, fit_rows.data(), &binned);
+  return binned;
+}
+
 // Deterministic per-tree row sampling supporting replace=True/False, case_weights,
 // per_class_sample_frac, and holdout mode (case_weights == 0 held out as OOB).
 void SampleTreeRows(const RangerFitInput& input,
@@ -268,8 +312,10 @@ void SampleTreeRows(const RangerFitInput& input,
     if (!uniform_w) {
       double first = pool_w[0];
       uniform_w = true;
+      const bool relative = params.sklearn_rules != 0 || params.split_rule == kRangerSplitGeurts;
+      const double tolerance = relative ? 1e-12 * first : 1e-12;
       for (double v : pool_w) {
-        if (std::fabs(v - first) > 1e-12) {
+        if (std::fabs(v - first) > tolerance) {
           uniform_w = false;
           break;
         }
@@ -340,7 +386,7 @@ void SampleTreeRows(const RangerFitInput& input,
     std::vector<std::vector<double>> cls_w(static_cast<size_t>(n_cls));
     for (int32_t r = 0; r < n; ++r) {
       const double w = (input.case_weights != nullptr) ? static_cast<double>(input.case_weights[r]) : 1.0;
-      if (!(w > 0.0) || !std::isfinite(input.y[r])) continue;
+      if (!CanDraw(input, params, r)) continue;
       const int32_t c = static_cast<int32_t>(input.y[r]);
       if (c >= 0 && c < n_cls) {
         cls_pool[static_cast<size_t>(c)].push_back(r);
@@ -360,7 +406,7 @@ void SampleTreeRows(const RangerFitInput& input,
     if (input.case_weights != nullptr) pool_w.reserve(static_cast<size_t>(n));
     for (int32_t r = 0; r < n; ++r) {
       const double w = (input.case_weights != nullptr) ? static_cast<double>(input.case_weights[r]) : 1.0;
-      if (!(w > 0.0) || !std::isfinite(input.y[r])) continue;
+      if (!CanDraw(input, params, r)) continue;
       pool.push_back(r);
       if (input.case_weights != nullptr) pool_w.push_back(w);
     }
@@ -380,19 +426,22 @@ void SampleTreeRows(const RangerFitInput& input,
 void SampleCandidateFeatures(const RangerFitInput& input,
                              const RangerParams& params,
                              int32_t tree_id,
-                             int32_t node_id,
+                             uint64_t node_key,
                              int32_t mtry,
                              bool air_mode,
                              const std::vector<uint8_t>& always_mask,
                              const std::vector<int32_t>& always_list,
                              const std::vector<int32_t>& non_always_pool,
-                             std::vector<int32_t>* out_cands) {
+                             std::vector<int32_t>* out_cands,
+                             int32_t skip) {
   out_cands->clear();
   const int32_t P = input.n_features;
   // Always include always_split_variables (and their shadow copies in AIR mode).
-  for (int32_t f : always_list) {
-    out_cands->push_back(f);
-    if (air_mode) out_cands->push_back(f + P);
+  if (skip == 0) {
+    for (int32_t f : always_list) {
+      out_cands->push_back(f);
+      if (air_mode) out_cands->push_back(f + P);
+    }
   }
   const int32_t pool_n = static_cast<int32_t>(non_always_pool.size());
   if (pool_n <= 0 || mtry <= 0) return;
@@ -405,7 +454,8 @@ void SampleCandidateFeatures(const RangerFitInput& input,
   }
 
   const int32_t total_pool = air_mode ? (2 * pool_n) : pool_n;
-  const int32_t k_draw = std::min(mtry, total_pool);
+  if (skip >= total_pool) return;
+  const int32_t k_draw = std::min(mtry, total_pool - skip);
 
   if (sw == nullptr) {
     if (k_draw >= total_pool) {
@@ -417,9 +467,10 @@ void SampleCandidateFeatures(const RangerFitInput& input,
       // O(mtry) zero-allocation cycle-walking Feistel selection without replacement!
       const int32_t bits = RFComputeFeistelBits(total_pool);
       const uint32_t tag = (static_cast<uint32_t>(tree_id) * 0x9E3779B1u) ^
-                           (static_cast<uint32_t>(node_id) * 0x85EBCA77u) ^ 0xF3A71234u;
-      for (int32_t k = 0; k < k_draw; ++k) {
-        const int32_t slot = RFFeistelPermute(k, total_pool, bits, params.seed, tag);
+                           (static_cast<uint32_t>(node_key) * 0x85EBCA77u) ^ 0xF3A71234u;
+      for (int32_t k = skip; k < skip + k_draw; ++k) {
+        const int32_t slot = params.sklearn_rules != 0 ? GeurtsFeature(node_key, k, total_pool, bits)
+                                                       : RFFeistelPermute(k, total_pool, bits, params.seed, tag);
         if (slot < pool_n) {
           out_cands->push_back(non_always_pool[static_cast<size_t>(slot)]);
         } else {
@@ -437,10 +488,22 @@ void SampleCandidateFeatures(const RangerFitInput& input,
       const int32_t real_f = (feat_id >= P) ? (feat_id - P) : feat_id;
       const double w = sw[real_f];
       if (!(w > 0.0)) continue;
-      const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(node_id),
-                                        static_cast<uint32_t>(tree_id), 0x71E1D5u, params.seed, 0xC2B2AE35u);
-      const double key = std::log(RFUint32ToUniform01(u.x)) / w;
-      keys.emplace_back(key, feat_id);
+      double u;
+      if (params.sklearn_rules != 0) {
+        u = GeurtsUniform(node_key, feat_id);
+      } else {
+        u = RFUint32ToUniform01(RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(node_key),
+                                                static_cast<uint32_t>(tree_id), 0x71E1D5u, params.seed, 0xC2B2AE35u).x);
+      }
+      keys.emplace_back(std::log(u) / w, feat_id);
+    }
+    if (params.sklearn_rules != 0) {
+      std::sort(keys.begin(), keys.end(),
+                [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+      for (int32_t k = skip; k < std::min<int32_t>(skip + k_draw, static_cast<int32_t>(keys.size())); ++k) {
+        out_cands->push_back(keys[static_cast<size_t>(k)].second);
+      }
+      return;
     }
     const int32_t k_eff = std::min<int32_t>(k_draw, static_cast<int32_t>(keys.size()));
     if (k_eff > 0) {
@@ -454,14 +517,75 @@ void SampleCandidateFeatures(const RangerFitInput& input,
   (void)always_mask;
 }
 
+RangerParams ResolveRangerParams(const RangerFitInput& input, const RangerParams& params) {
+  if (input.sample_weights != nullptr) {
+    Log::Fatal("FitRangerForest: sample_weights need split_rule=geurts.");
+  }
+  if (params.sklearn_rules == 0) {
+    if (params.min_bucket > 1 || params.min_weight_fraction != 0.0 || params.num_draws != 0) {
+      Log::Fatal("FitRangerForest: min_bucket, min_weight_fraction and num_draws need sklearn_rules or split_rule=geurts.");
+    }
+    return params;
+  }
+  if (params.sklearn_rules != 0 && input.per_class_sample_frac != nullptr) {
+    Log::Fatal("FitRangerForest: a sample fraction per class cannot be combined with sklearn_rules.");
+  }
+  if (!(params.min_weight_fraction >= 0.0 && params.min_weight_fraction <= 0.5)) {
+    Log::Fatal("min_weight_fraction must be in [0, 0.5], got %g.", params.min_weight_fraction);
+  }
+  if (params.num_draws > 0 && params.replace == 0) Log::Fatal("num_draws needs sampling with replacement.");
+  RangerParams out = params;
+  double pool = 0.0;
+  for (int32_t r = 0; r < input.n_rows; ++r) {
+    pool += CanDraw(input, params, r) ? 1.0 : 0.0;
+  }
+  if (pool == 0.0) Log::Fatal("FitRangerForest: no training row has a positive weight and a finite target.");
+  if (params.replace != 0) {
+    const double draws = params.num_draws > 0 ? static_cast<double>(params.num_draws)
+                                              : std::max(1.0, std::floor(params.sample_fraction * pool + 1e-9));
+    out.sample_fraction = draws / pool;
+    // The in-bag count of a row has 16 bits.
+    double sum = 0.0;
+    double largest = 0.0;
+    for (int32_t r = 0; r < input.n_rows; ++r) {
+      if (!CanDraw(input, params, r)) continue;
+      const double w = input.case_weights == nullptr ? 1.0 : static_cast<double>(input.case_weights[r]);
+      sum += w;
+      largest = std::max(largest, w);
+    }
+    if (draws * (largest / sum) > 60000.0) {
+      Log::Fatal("FitRangerForest: a single row would be drawn about %.0f times per tree; the limit is 60000.",
+                 draws * (largest / sum));
+    }
+  }
+  return out;
+}
+
+void AverageTreeImportances(const std::vector<std::vector<double>>& tree_importance, std::vector<double>* normalized) {
+  std::fill(normalized->begin(), normalized->end(), 0.0);
+  double total = 0.0;
+  for (const auto& tree : tree_importance) {
+    double tree_total = 0.0;
+    for (const double v : tree) tree_total += v;
+    if (!(tree_total > 0.0)) continue;
+    for (size_t f = 0; f < tree.size(); ++f) (*normalized)[f] += tree[f] / tree_total;
+  }
+  for (const double v : *normalized) total += v;
+  if (total > 0.0) {
+    for (double& v : *normalized) v /= total;
+  }
+}
+
 }  // namespace ranger_detail
 
 namespace {
 
+using ranger_detail::AverageTreeImportances;
 using ranger_detail::BinnedRangerData;
-using ranger_detail::BinRangerFeatures;
+using ranger_detail::BinForForest;
 using ranger_detail::ComputeOOBAndPermImportance;
 using ranger_detail::kMaxDepthCap;
+using ranger_detail::ResolveRangerParams;
 using ranger_detail::SampleCandidateFeatures;
 using ranger_detail::SampleTreeRows;
 
@@ -470,6 +594,7 @@ struct NodeSplitResult {
   double imp_gain = 0.0;
   int32_t feat_id = -1;     // in [0, 2P) when AIR enabled
   uint8_t bin_thr = 0u;
+  uint8_t next_bin = kRangerMissingBin;  // next occupied bin of the node, or missing
   uint8_t default_left = 1u;
   uint8_t is_cat = 0u;
   uint64_t cat_mask[4] = {0, 0, 0, 0};
@@ -596,9 +721,11 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
   const int32_t out_dim = is_reg ? 1 : C;
   const int32_t n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
 
-  // A geurts threshold can lie in the gap between two bins, where rows that did not train may fall: use raw values.
+  // The thresholds of geurts and sklearn_rules can lie in the gap between two bins, where rows that did not train may fall: use raw values.
   const auto find_leaf = [&](const RangerTree& tree, int32_t row, int32_t perm_feat, int32_t perm_src_row) {
-    if (params.split_rule != kRangerSplitGeurts) return TraverseTreeBinned(tree, binned, row, perm_feat, perm_src_row);
+    if (params.split_rule != kRangerSplitGeurts && params.sklearn_rules == 0) {
+      return TraverseTreeBinned(tree, binned, row, perm_feat, perm_src_row);
+    }
     const auto raw_row = [&](int32_t r) { return input.x + static_cast<size_t>(r) * static_cast<size_t>(P); };
     return TraverseTreeRaw(tree, *model, raw_row(row), perm_feat, raw_row(perm_src_row));
   };
@@ -847,7 +974,12 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
   const int32_t P = input.n_features;
   const int32_t C = (params.task_type == kRangerTaskRegression) ? 1 : input.num_classes;
   const bool is_reg = (params.task_type == kRangerTaskRegression);
-  const int32_t max_depth = (params.max_depth > 0) ? std::min(params.max_depth, kMaxDepthCap) : kMaxDepthCap;
+  const bool sklearn_rules = params.sklearn_rules != 0;
+  const int32_t depth_cap = sklearn_rules ? std::numeric_limits<int32_t>::max() : kMaxDepthCap;
+  const int32_t max_depth = (params.max_depth > 0) ? std::min(params.max_depth, depth_cap) : depth_cap;
+  const int32_t min_bucket = std::max(1, params.min_bucket);
+  double min_weight = 0.0;  // of a child, set at the root
+  const double min_score = RFMinSplitScore(params.split_rule, sklearn_rules);
   const int32_t min_node_size = std::max(1, params.min_node_size);
   const int32_t feistel_bits = RFComputeFeistelBits(n);
   const uint32_t air_perm_seed = params.seed ^ (static_cast<uint32_t>(tree_id + 1) * 0x9E3779B9u);
@@ -860,6 +992,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
     int32_t start;
     int32_t end;
     int32_t depth;
+    uint64_t key;  // see SampleCandidateFeatures
   };
 
   auto add_node = [&]() -> int32_t {
@@ -882,13 +1015,15 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
   std::vector<NodeTask> stack;
   stack.reserve(256);
   const int32_t root_id = add_node();
-  stack.push_back(NodeTask{root_id, 0, static_cast<int32_t>(row_idx.size()), 0});
+  stack.push_back(NodeTask{root_id, 0, static_cast<int32_t>(row_idx.size()), 0,
+                           sklearn_rules ? GeurtsRootKey(params.seed, tree_id) : 0u});
 
   std::vector<int32_t> cands;
   cands.reserve(static_cast<size_t>(mtry + input.n_always_split + 8));
 
   // Reusable per-node histograms (256 bins max, bin 255 = missing).
   double h_w[256];
+  int32_t h_rows[256];
   double h_sy[256];
   double h_sy2[256];
   double h_slogy[256];
@@ -943,13 +1078,20 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
       }
     }
 
+    if (nid == root_id) min_weight = RFMinChildWeight(params.min_weight_fraction, parent_w);
     tree->leaf_count[static_cast<size_t>(nid)] = total_inbag_cnt;
     bool pure = false;
     if (is_reg) {
       const double mean_y = (parent_w > 0.0) ? (parent_sy / parent_w) : 0.0;
       tree->node_values[static_cast<size_t>(nid)] = mean_y;
       const double var = (parent_w > 0.0) ? (parent_sy2 / parent_w - mean_y * mean_y) : 0.0;
-      pure = !(var > 1e-12);
+      if (sklearn_rules) {
+        // Rounding leaves some variance in a constant node, which would then be split without a gain.
+        pure = std::all_of(row_idx.begin() + st, row_idx.begin() + en,
+                           [&](int32_t r) { return input.y[r] == input.y[row_idx[static_cast<size_t>(st)]]; });
+      } else {
+        pure = !(var > 1e-12);
+      }
     } else {
       int32_t non_empty_cls = 0;
       for (int32_t c = 0; c < C; ++c) {
@@ -962,7 +1104,9 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
 
     // Check stopping criteria (matches ranger: min.node.size is minimum node size to attempt splitting,
     // or minimum leaf size >= 1 for children; ranger splits if n >= min_node_size and children >= 1).
-    if (task.depth >= max_depth || total_inbag_cnt < std::max(2, min_node_size) || n_unique_rows < 2 || pure) {
+    const bool too_small = sklearn_rules ? (n_unique_rows < min_node_size || n_unique_rows / 2 < min_bucket)
+                                         : total_inbag_cnt < std::max(2, min_node_size);
+    if (task.depth >= max_depth || too_small || n_unique_rows < 2 || pure) {
       if (params.quantreg != 0 && is_reg) {
         quant_leaf_ranges.push_back({nid, {st, en}});
       }
@@ -983,19 +1127,34 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
     const double parent_sigma2 =
         (is_reg && parent_w > 1.0) ? std::max(1e-12, (parent_sy2 - parent_sy * parent_sy / parent_w) / (parent_w - 1.0)) : 1.0;
 
-    SampleCandidateFeatures(input, params, tree_id, nid, mtry, air_mode, always_mask, always_list,
+    SampleCandidateFeatures(input, params, tree_id, task.key, mtry, air_mode, always_mask, always_list,
                             non_always_pool, &cands);
 
     NodeSplitResult best;
     const double maxstat_thresh = (params.split_rule == kRangerSplitMaxstat) ? -std::log(std::max(params.alpha, 1e-12)) : 0.0;
 
-    for (int32_t feat_id : cands) {
+    bool varies = false;  // whether a tried feature could be split at all
+    int32_t drawn = mtry;
+    for (size_t ci = 0;; ++ci) {
+      if (ci == cands.size()) {
+        if (!sklearn_rules || varies) break;
+        // Ask for twice as many features each time; the result does not depend on that.
+        SampleCandidateFeatures(input, params, tree_id, task.key, drawn, air_mode, always_mask, always_list, non_always_pool,
+                                &cands, drawn);
+        drawn *= 2;
+        ci = 0;
+        if (cands.empty()) break;
+      } else if (varies && drawn > mtry) {
+        break;  // of the features beyond mtry, only the first that varies counts
+      }
+      const int32_t feat_id = cands[ci];
       const bool is_shadow = (feat_id >= P);
       const int32_t real_f = is_shadow ? (feat_id - P) : feat_id;
       const int32_t nbins = binned.num_bins[static_cast<size_t>(real_f)];
-      if (nbins <= 1) continue;
+      if (nbins <= 1 && !sklearn_rules) continue;
 
       // Clear bins 0..nbins-1 and 255 (missing).
+      if (min_bucket > 1) std::memset(h_rows, 0, sizeof(h_rows));
       std::memset(h_w, 0, static_cast<size_t>(nbins) * sizeof(double));
       h_w[kRangerMissingBin] = 0.0;
       if (is_reg) {
@@ -1023,6 +1182,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
                                   : r;
         const uint8_t b = col_bins[src_r];
         const int32_t mult = static_cast<int32_t>((*tree_inbag)[static_cast<size_t>(r)]);
+        if (min_bucket > 1) ++h_rows[b];
         if (is_reg) {
           const double w = static_cast<double>(mult);
           const double yv = static_cast<double>(input.y[r]);
@@ -1075,18 +1235,25 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
         }
       }
       const int32_t n_act = static_cast<int32_t>(order_bins.size());
-      if (n_act <= 1) continue;
+      // scikit-learn also separates the rows with a value from those without one.
+      const bool split_missing = sklearn_rules && n_act >= 1 && h_w[kRangerMissingBin] > 0.0 &&
+                                 params.split_rule != kRangerSplitMaxstat;
+      if (n_act <= 1 && !split_missing) continue;
+      varies = true;
+      const auto next_bin = [&](int32_t pos) {
+        return pos + 1 < n_act ? static_cast<uint8_t>(order_bins[static_cast<size_t>(pos) + 1]) : kRangerMissingBin;
+      };
 
       // Determine candidate cut positions in [0, n_act - 2].
       std::vector<int32_t> cut_positions;
-      if (params.split_rule == kRangerSplitExtraTrees) {
+      if (params.split_rule == kRangerSplitExtraTrees && n_act == 1) {
+        cut_positions.push_back(0);
+      } else if (params.split_rule == kRangerSplitExtraTrees) {
         const int32_t n_rs = std::max(1, params.num_random_splits);
         cut_positions.reserve(static_cast<size_t>(n_rs));
         for (int32_t k = 0; k < n_rs; ++k) {
-          const RFUint4 u = RFPhilox4x32_10(static_cast<uint32_t>(feat_id), static_cast<uint32_t>(nid),
-                                            static_cast<uint32_t>(tree_id * 131 + k), 0xE77A7EE5u,
-                                            params.seed, 0x9E3779B9u);
-          cut_positions.push_back(static_cast<int32_t>(u.x % static_cast<uint32_t>(n_act - 1)));
+          const uint32_t u = RFCutBits(sklearn_rules, task.key, tree_id, feat_id, k, params.seed);
+          cut_positions.push_back(static_cast<int32_t>(u % static_cast<uint32_t>(n_act - 1)));
         }
         std::sort(cut_positions.begin(), cut_positions.end());
         cut_positions.erase(std::unique(cut_positions.begin(), cut_positions.end()), cut_positions.end());
@@ -1115,9 +1282,11 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
       double feat_best_imp = 0.0;
 
       size_t et_cursor = 0;
-      for (int32_t pos = 0; pos < n_act - 1; ++pos) {
+      int32_t acc_rows = 0;
+      for (int32_t pos = 0; pos < n_act - 1 + (split_missing ? 1 : 0); ++pos) {
         const int32_t b = order_bins[static_cast<size_t>(pos)];
         acc_w += h_w[b];
+        if (min_bucket > 1) acc_rows += h_rows[b];
         if (is_reg) {
           acc_sy += h_sy[b];
           if (params.split_rule == kRangerSplitBeta) {
@@ -1136,11 +1305,19 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
           ++et_cursor;
         }
 
-        for (int32_t md = 0; md < n_miss_dirs; ++md) {
+        for (int32_t md = 0; md < (pos == n_act - 1 ? 1 : n_miss_dirs); ++md) {
           const bool m_left = (md == 1);
           const double lw = acc_w + (m_left ? miss_w : 0.0);
-          const double rw = parent_w - lw;
-          if (!(lw >= 1.0 && rw >= 1.0)) continue;
+          const double rw = pos == n_act - 1 ? miss_w : parent_w - lw;
+          if (sklearn_rules) {
+            if (!(lw > 0.0 && rw > 0.0 && lw >= min_weight && rw >= min_weight)) continue;
+            if (min_bucket > 1) {
+              const int32_t l_rows = acc_rows + (m_left ? h_rows[kRangerMissingBin] : 0);
+              if (l_rows < min_bucket || n_unique_rows - l_rows < min_bucket) continue;
+            }
+          } else if (!(lw >= 1.0 && rw >= 1.0)) {
+            continue;
+          }
 
           if (params.split_rule == kRangerSplitMaxstat && is_reg) {
             const double prop = lw / parent_w;
@@ -1209,7 +1386,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
             }
           }
 
-          if (cand_score > 1e-12 &&
+          if (cand_score > min_score &&
               (cand_score > best.score || (cand_score == best.score && (best.feat_id < 0 || feat_id < best.feat_id)))) {
             best.score = cand_score;
             best.imp_gain = cand_imp;
@@ -1217,6 +1394,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
             best.default_left = m_left ? 1u : 0u;
             best.is_cat = is_cat_order ? 1u : 0u;
             best.bin_thr = static_cast<uint8_t>(order_bins[static_cast<size_t>(pos)]);
+            best.next_bin = next_bin(pos);
             if (is_cat_order) {
               std::memset(best.cat_mask, 0, sizeof(best.cat_mask));
               for (int32_t k = 0; k <= pos; ++k) {
@@ -1237,6 +1415,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
           best.default_left = feat_best_def_left;
           best.is_cat = is_cat_order ? 1u : 0u;
           best.bin_thr = static_cast<uint8_t>(order_bins[static_cast<size_t>(feat_best_pos)]);
+          best.next_bin = next_bin(feat_best_pos);
           if (is_cat_order) {
             std::memset(best.cat_mask, 0, sizeof(best.cat_mask));
             for (int32_t k = 0; k <= feat_best_pos; ++k) {
@@ -1260,6 +1439,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
     const uint8_t* best_col = binned.bins.data() + static_cast<size_t>(best_real_f) * static_cast<size_t>(n);
 
     int32_t mid = st;
+    bool has_missing = false;
     for (int32_t i = st; i < en; ++i) {
       const int32_t r = row_idx[static_cast<size_t>(i)];
       const int32_t src_r = best_shadow
@@ -1269,6 +1449,7 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
       bool go_left = false;
       if (b == kRangerMissingBin) {
         go_left = (best.default_left != 0u);
+        has_missing = true;
       } else if (best.is_cat != 0u) {
         go_left = CatBitsetTest(best.cat_mask, b);
       } else {
@@ -1303,7 +1484,8 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
     tree->right_child[static_cast<size_t>(nid)] = right_id;
     tree->split_feature[static_cast<size_t>(nid)] = best_real_f;
     tree->split_bin[static_cast<size_t>(nid)] = best.bin_thr;
-    tree->default_left[static_cast<size_t>(nid)] = best.default_left;
+    tree->default_left[static_cast<size_t>(nid)] =
+        ranger_detail::MissingSide(params, has_missing, best.default_left, mid - st, en - mid);
     tree->is_cat_split[static_cast<size_t>(nid)] = best.is_cat;
     if (best.is_cat != 0u) {
       const int32_t m_off = static_cast<int32_t>(tree->cat_bitsets.size());
@@ -1311,16 +1493,14 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
       for (int k = 0; k < 4; ++k) tree->cat_bitsets.push_back(best.cat_mask[k]);
       tree->split_threshold[static_cast<size_t>(nid)] = 0.0;
     } else {
-      const int32_t boff = binned.bin_offsets[static_cast<size_t>(best_real_f)];
-      const int32_t nb = binned.bin_offsets[static_cast<size_t>(best_real_f) + 1] - boff;
-      tree->split_threshold[static_cast<size_t>(nid)] =
-          (static_cast<int32_t>(best.bin_thr) < nb)
-              ? binned.bin_bounds[static_cast<size_t>(boff + best.bin_thr)]
-              : std::numeric_limits<double>::infinity();
+      binned.SetNumericSplit(best_real_f, best.bin_thr, best.next_bin, nid, tree);
     }
 
-    stack.push_back(NodeTask{right_id, mid, en, task.depth + 1});
-    stack.push_back(NodeTask{left_id, st, mid, task.depth + 1});
+    const auto child_key = [&](int32_t id, bool right) {
+      return sklearn_rules ? GeurtsChildKey(task.key, right) : static_cast<uint64_t>(id);
+    };
+    stack.push_back(NodeTask{right_id, mid, en, task.depth + 1, child_key(right_id, true)});
+    stack.push_back(NodeTask{left_id, st, mid, task.depth + 1, child_key(left_id, false)});
   }
 
   // Finalize compact CSR leaf value store for quantile regression forests (Meinshausen 2006).
@@ -1346,17 +1526,14 @@ void GrowSingleTreeCPU(const RangerFitInput& input,
 }  // namespace
 
 std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& input,
-                                                      const RangerParams& params) {
+                                                      const RangerParams& given_params) {
   if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
     Log::Fatal("FitRangerForestCPU: x, y must be non-null and n_rows, n_features > 0.");
   }
-  if (params.split_rule == kRangerSplitGeurts) {
-    return ranger_detail::FitGeurtsForestCPU(input, params);
+  if (given_params.split_rule == kRangerSplitGeurts) {
+    return ranger_detail::FitGeurtsForestCPU(input, given_params);
   }
-  if (params.min_bucket > 1 || params.min_weight_fraction != 0.0 || params.num_draws != 0 ||
-      input.sample_weights != nullptr) {
-    Log::Fatal("FitRangerForest: min_bucket, min_weight_fraction, num_draws and sample_weights need split_rule=geurts.");
-  }
+  const RangerParams params = ResolveRangerParams(input, given_params);
   const int32_t n = input.n_rows;
   const int32_t P = input.n_features;
   const int32_t T = std::max(1, params.num_trees);
@@ -1365,7 +1542,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& inpu
   const int32_t mtry = (params.mtry > 0) ? params.mtry : std::max<int32_t>(1, static_cast<int32_t>(std::sqrt(static_cast<double>(P))));
   const bool air_mode = (params.importance_mode == kRangerImpImpurityCorrected);
 
-  BinnedRangerData binned = BinRangerFeatures(input, params.max_bin, n_threads);
+  BinnedRangerData binned = BinForForest(input, params, n_threads);
 
   std::vector<double> class_w(static_cast<size_t>(C), 1.0);
   if (input.class_weights != nullptr && params.task_type != kRangerTaskRegression) {
@@ -1453,6 +1630,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& inpu
       model->importance_normalized[static_cast<size_t>(f)] =
           (total > 0.0) ? (model->importance_raw[static_cast<size_t>(f)] / total) : 0.0;
     }
+    if (params.sklearn_rules != 0 && !air_mode) AverageTreeImportances(tree_imp_real, &model->importance_normalized);
   }
 
   ComputeOOBAndPermImportance(input, params, binned, inbag_all, model.get());
@@ -1703,8 +1881,8 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
       if (params.device_type == kRangerDeviceCUDA) {
         throw;
       }
-      if (params.split_rule == kRangerSplitGeurts) {
-        Log::Warning("split_rule=geurts: training on CUDA failed (%s); using the CPU.", e.what());
+      if (params.split_rule == kRangerSplitGeurts || params.sklearn_rules != 0) {
+        Log::Warning("FitRangerForest: training on CUDA failed (%s); using the CPU.", e.what());
       }
     }
   }
@@ -1713,6 +1891,10 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
     Log::Fatal("FitRangerForest: device='cuda' requested but Falcata was built without USE_CUDA.");
   }
 #endif
+  if (params.device_type == kRangerDeviceMetal && params.sklearn_rules != 0 && params.split_rule != kRangerSplitGeurts) {
+    Log::Fatal("Random forests with scikit-learn's rules cannot be trained on Metal yet; use device='cpu' or rules='ranger' "
+               "(https://github.com/MechaFauna-ai/Falcata/issues/1300).");
+  }
 #ifdef USE_METAL
   if (params.split_rule == kRangerSplitGeurts) {
     if (params.device_type == kRangerDeviceMetal ||
@@ -1727,8 +1909,16 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
       }
     }
   } else {
-    const bool metal_can_train = params.min_bucket <= 1 && params.min_weight_fraction == 0.0 &&
-                                 params.num_draws == 0 && input.sample_weights == nullptr;
+    const bool metal_can_train = params.sklearn_rules == 0 && params.min_bucket <= 1 &&
+                                 params.min_weight_fraction == 0.0 && params.num_draws == 0 &&
+                                 input.sample_weights == nullptr;
+    if (params.device_type == kRangerDeviceAuto && !metal_can_train && metal::HasMetalDevice()) {
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true)) {
+        Log::Warning("Random forests with scikit-learn's rules cannot be trained on Metal yet; using the CPU. With "
+                     "rules='ranger' they can use Metal (https://github.com/MechaFauna-ai/Falcata/issues/1300).");
+      }
+    }
     if (metal_can_train &&
         (params.device_type == kRangerDeviceMetal || params.device_type == kRangerDeviceAuto)) {
       const int32_t eff_classes =
