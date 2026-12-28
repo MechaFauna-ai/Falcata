@@ -39,6 +39,8 @@ inline constexpr uint32_t kSpecOutGroupNonLinear = C_API_ENSEMBLE_SPEC_OUT_GROUP
 inline constexpr uint32_t kSpecOutSigmoidMismatch = C_API_ENSEMBLE_SPEC_OUT_SIGMOID_MISMATCH;
 inline constexpr uint32_t kSpecOutLog1pInvalidRegSqrt = C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_REG_SQRT;
 inline constexpr uint32_t kSpecOutLog1pInvalidObj = C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_OBJ;
+inline constexpr uint32_t kSpecOutUnsupportedParam = C_API_ENSEMBLE_SPEC_OUT_UNSUPPORTED_PARAM;
+inline constexpr uint32_t kSpecOutGroupTransformed = C_API_ENSEMBLE_SPEC_OUT_GROUP_TRANSFORMED;
 
 // Base-params compatibility flag bits for FLC_EnsembleClassifySpecs.
 inline constexpr uint32_t kCompatDisallowGbdtPl = C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL;

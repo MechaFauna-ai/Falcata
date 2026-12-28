@@ -1161,6 +1161,26 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
 
 }  // namespace
 
+namespace {
+
+/*! \brief Whether every row with a positive weight has the same label. */
+bool HasConstantWeightedLabel(const Metadata& meta, int64_t num_data) {
+  const label_t* label = meta.label();
+  const label_t* weights = meta.weights();
+  int64_t first = -1;
+  for (int64_t i = 0; i < num_data; ++i) {
+    if (weights != nullptr && !(weights[i] > 0.0f)) continue;
+    if (first < 0) {
+      first = i;
+    } else if (label[i] != label[first]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 GroupTrainResult TrainEnsembleGroup(
     const Dataset* train_data,
     const std::vector<const Dataset*>& nested_fold_datasets,
@@ -1221,6 +1241,12 @@ GroupTrainResult TrainEnsembleGroup(
       Log::Fatal("FLC_EnsembleTrainGroup: apply_duan_smearing requires non-null y_log");
     }
   }
+  const bool calibrate_target = (cfg.calibration_target != nullptr);
+  if (calibrate_target && (cfg.apply_duan_smearing || cfg.num_class != 1)) {
+    Log::Fatal("FLC_EnsembleTrainGroupEx: a target transform needs num_class == 1 and no Duan smearing");
+  }
+  // Models of a constant target differ only by rounding, which must not be scaled up by a fitted slope.
+  const bool constant_target = calibrate_target && HasConstantWeightedLabel(train_data->metadata(), num_data);
   if (!nested_fold_datasets.empty()) {
     if (static_cast<int>(nested_fold_datasets.size()) != cfg.nfold) {
       Log::Fatal("FLC_EnsembleTrainGroup: num_nested_fold_datasets (%zu) != nfold (%d)",
@@ -1344,6 +1370,7 @@ GroupTrainResult TrainEnsembleGroup(
   result.family_best_iterations.resize(M);
   result.family_stats.resize(M);
   result.duan_params.resize(M);
+  result.target_calibrations.resize(M);
   result.oof_predictions.assign(oof_elems, 0.0);
 
   const bool has_group_deadline = (cfg.time_limit_sec > 0.0);
@@ -1354,7 +1381,10 @@ GroupTrainResult TrainEnsembleGroup(
 
   std::vector<double> col_z_buf;
   std::vector<double> col_inv_buf;
-  if (cfg.apply_duan_smearing) {
+  // Both map each family's OOF column back to original target units, one repeat at a time.
+  const bool invert_oof = cfg.apply_duan_smearing || calibrate_target;
+  std::vector<int> valid_reps(M, 0);
+  if (invert_oof) {
     col_z_buf.resize(static_cast<size_t>(num_data));
     col_inv_buf.resize(static_cast<size_t>(num_data));
   }
@@ -1457,7 +1487,7 @@ GroupTrainResult TrainEnsembleGroup(
       }
     }
 
-    if (cfg.apply_duan_smearing) {
+    if (invert_oof) {
       bool any_valid = false;
       for (int pos = 0; pos < n_grp; ++pos) {
         const size_t p = static_cast<size_t>(pos);
@@ -1470,10 +1500,29 @@ GroupTrainResult TrainEnsembleGroup(
         for (int64_t i = 0; i < num_data; ++i) {
           col_z_buf[static_cast<size_t>(i)] = rep.oof_predictions[static_cast<size_t>(i) * M + p];
         }
-        DuanSmearingEntry duan;
-        ComputeDuanSmearingCV(y_log, col_z_buf.data(), fids_r, num_data, cfg.nfold,
-                              &duan.global_smearing, col_inv_buf.data(),
-                              &duan.z_min_clamp, &duan.z_max_clamp);
+        if (calibrate_target) {
+          if (constant_target) {
+            std::fill(col_z_buf.begin(), col_z_buf.end(), 0.0);
+          }
+          const TargetCalibration calib =
+              CalibrateTransformedOOF(cfg.calibration_target, col_z_buf.data(), train_data->metadata().weights(),
+                                      fids_r, num_data, cfg.nfold, col_inv_buf.data());
+          for (auto& model : rep.family_models[p]) {
+            auto* gbdt = dynamic_cast<GBDT*>(model.get());
+            if (gbdt == nullptr) {
+              Log::Fatal("FLC_EnsembleTrainGroupEx: a target transform needs GBDT models");
+            }
+            gbdt->ApplyAffineToOutput(calib.slope, calib.intercept);
+          }
+          result.target_calibrations[p].push_back(calib);
+        } else {
+          DuanSmearingEntry duan;
+          ComputeDuanSmearingCV(y_log, col_z_buf.data(), fids_r, num_data, cfg.nfold,
+                                &duan.global_smearing, col_inv_buf.data(),
+                                &duan.z_min_clamp, &duan.z_max_clamp);
+          result.duan_params[p].push_back(duan);
+        }
+        ++valid_reps[p];
         for (size_t k = 0; k < rep.family_models[p].size(); ++k) {
           result.family_models[p].push_back(std::move(rep.family_models[p][k]));
           result.family_best_iterations[p].push_back(rep.family_best_iterations[p][k]);
@@ -1481,7 +1530,6 @@ GroupTrainResult TrainEnsembleGroup(
         for (int64_t i = 0; i < num_data; ++i) {
           result.oof_predictions[static_cast<size_t>(i) * M + p] += col_inv_buf[static_cast<size_t>(i)] * inv_n_repeats;
         }
-        result.duan_params[p].push_back(duan);
         auto& dst_st = result.family_stats[p];
         const auto& src_st = rep.family_stats[p];
         dst_st.train_s += src_st.train_s;
@@ -1526,10 +1574,10 @@ GroupTrainResult TrainEnsembleGroup(
   }
 
   // Rescale OOF exactly when repeats were truncated early (matching Python bit-for-bit).
-  if (cfg.apply_duan_smearing) {
+  if (invert_oof) {
     for (int pos = 0; pos < n_grp; ++pos) {
       const size_t p = static_cast<size_t>(pos);
-      const size_t cnt = result.duan_params[p].size();
+      const size_t cnt = static_cast<size_t>(valid_reps[p]);
       if (cnt == 0) {
         for (int64_t i = 0; i < num_data; ++i) {
           result.oof_predictions[static_cast<size_t>(i) * M + p] = kNaN;
@@ -1549,6 +1597,229 @@ GroupTrainResult TrainEnsembleGroup(
       result.oof_predictions[idx] *= rescale;
     }
   }
+  return result;
+}
+
+namespace {
+
+/*! \brief Holds transformed labels in a set of Datasets and puts the original labels back. */
+class ScopedTransformedLabels {
+ public:
+  explicit ScopedTransformedLabels(std::vector<Dataset*> datasets) : datasets_(std::move(datasets)) {
+    for (const Dataset* ds : datasets_) {
+      const Metadata& meta = ds->metadata();
+      if (meta.label_size() != static_cast<size_t>(ds->num_data())) {
+        Log::Fatal("A target transform needs one label per row, got %zu labels for %d rows",
+                   meta.label_size(), ds->num_data());
+      }
+      if (meta.has_non_finite_label()) {
+        Log::Fatal("A target transform needs finite labels");
+      }
+      if (meta.has_non_finite_weight()) {
+        Log::Fatal("A target transform needs finite weights");
+      }
+      original_.emplace_back(meta.label(), meta.label() + meta.label_size());
+    }
+  }
+
+  ScopedTransformedLabels(const ScopedTransformedLabels&) = delete;
+  ScopedTransformedLabels& operator=(const ScopedTransformedLabels&) = delete;
+
+  ~ScopedTransformedLabels() {
+    try {
+      Restore();
+    } catch (const std::exception& ex) {
+      Log::Warning("Could not restore the labels after training on a transformed target: %s", ex.what());
+    }
+  }
+
+  void Apply(const EnsembleTargetTransform& transform) {
+    std::vector<label_t> transformed;
+    for (size_t k = 0; k < datasets_.size(); ++k) {
+      const std::vector<double> y(original_[k].begin(), original_[k].end());
+      transformed.resize(y.size());
+      TransformEnsembleTarget(transform, y.data(), static_cast<int64_t>(y.size()), transformed.data());
+      double largest_y = 0.0;
+      for (const double v : y) largest_y = std::max(largest_y, std::fabs(v));
+      const double largest = std::fabs(transform.Apply(largest_y));  // asinh is odd and increasing
+      if (transform.kind == EnsembleTargetTransform::Kind::kAsinh && largest_y > 0.0 && largest < 1e-10) {
+        // trainers drop values this close to zero, and the fitted slope would scale the loss up
+        Log::Fatal("Target transform 'asinh': scale %g is too large for these targets, the largest transformed value is %g",
+                   transform.scale, largest);
+      }
+      changed_ = true;
+      datasets_[k]->mutable_metadata()->SetLabel(transformed.data(), datasets_[k]->num_data());
+    }
+  }
+
+  void Restore() {
+    if (!changed_) return;
+    for (size_t k = 0; k < datasets_.size(); ++k) {
+      datasets_[k]->mutable_metadata()->SetLabel(original_[k].data(), datasets_[k]->num_data());
+    }
+    changed_ = false;
+  }
+
+  const std::vector<label_t>& original() const { return original_.front(); }
+
+ private:
+  std::vector<Dataset*> datasets_;
+  std::vector<std::vector<label_t>> original_;
+  bool changed_ = false;
+};
+
+}  // namespace
+
+GroupTrainResult TrainTransformedEnsembleGroup(
+    Dataset* train_data,
+    const std::vector<Dataset*>& nested_fold_datasets,
+    const std::vector<uint8_t>& repeat_use_nested,
+    const std::vector<GroupFamilySpec>& families,
+    const std::vector<EnsembleTargetTransform>& transforms,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const GroupTrainConfig& cfg) {
+  // The time limit covers the whole call, including the copies and transforms of the labels.
+  const auto t_start = std::chrono::steady_clock::now();
+  CHECK_NOTNULL(train_data);
+  CHECK_EQ(families.size(), transforms.size());
+  const size_t M = families.size();
+  if (M == 0) {
+    Log::Fatal("FLC_EnsembleTrainGroupEx: num_families must be > 0, got 0");
+  }
+  if (num_data != static_cast<int64_t>(train_data->num_data())) {
+    Log::Fatal("FLC_EnsembleTrainGroupEx: num_data (%" PRId64 ") != train_data num_data (%d)",
+               num_data, train_data->num_data());
+  }
+  const ParamMap base_map = ParseCanonicalParamMap(cfg.base_parameters);
+  std::vector<std::vector<size_t>> parts;
+  bool any_transform = false;
+  for (size_t p = 0; p < M; ++p) {
+    if (transforms[p].kind != EnsembleTargetTransform::Kind::kNone) {
+      ParamMap merged = base_map;
+      for (const auto& kv : ParseCanonicalParamMap(families[p].param_override)) {
+        merged[kv.first] = kv.second;
+      }
+      Config fam_cfg;
+      fam_cfg.Set(merged);
+      if (fam_cfg.objective != "regression" || fam_cfg.reg_sqrt || fam_cfg.linear_tree) {
+        Log::Fatal("FLC_EnsembleTrainGroupEx: family %zu has a target transform, which needs objective=regression "
+                   "without reg_sqrt or linear_tree (got objective=%s)", p, fam_cfg.objective.c_str());
+      }
+      if (fam_cfg.model_shrink_rate > 0.0 || fam_cfg.nesterov) {
+        // These rescale earlier trees after their out-of-fold scores were taken, so a line fitted to the scores
+        // would not fit the model.
+        Log::Fatal("FLC_EnsembleTrainGroupEx: family %zu has a target transform, which does not support "
+                   "model_shrink_rate or nesterov", p);
+      }
+      any_transform = true;
+    }
+    auto it = std::find_if(parts.begin(), parts.end(), [&](const std::vector<size_t>& part) {
+      return transforms[part.front()] == transforms[p];
+    });
+    if (it == parts.end()) {
+      parts.push_back({p});
+    } else {
+      it->push_back(p);
+    }
+  }
+
+  std::vector<Dataset*> all_datasets{train_data};
+  for (Dataset* ds : nested_fold_datasets) {
+    CHECK_NOTNULL(ds);
+    all_datasets.push_back(ds);
+  }
+  for (const Dataset* ds : all_datasets) {
+    if (any_transform && ds->metadata().init_score() != nullptr) {
+      Log::Fatal("FLC_EnsembleTrainGroupEx: target transforms do not support init_score");
+    }
+  }
+  ScopedTransformedLabels labels(std::move(all_datasets));
+  const std::vector<double> y_original(labels.original().begin(), labels.original().end());
+  const std::vector<const Dataset*> nested(nested_fold_datasets.begin(), nested_fold_datasets.end());
+
+  GroupTrainResult result;
+  result.family_models.resize(M);
+  result.family_best_iterations.resize(M);
+  result.family_stats.resize(M);
+  result.duan_params.resize(M);
+  result.target_calibrations.resize(M);
+  result.oof_predictions.assign(
+      CheckedEnsembleOOFElements(static_cast<data_size_t>(num_data), static_cast<int>(M), cfg.num_class,
+                                 "FLC_EnsembleTrainGroupEx"),
+      std::numeric_limits<double>::quiet_NaN());
+  result.completed_reps = cfg.n_repeats;
+  double single_family_wall_s = 0.0;
+  auto remaining = [&]() {
+    return cfg.time_limit_sec - std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+  };
+  auto stop = [&]() {
+    // Families that were not started stay without models.
+    result.completed_reps = 0;
+    result.time_limit_reached = true;
+  };
+
+  for (size_t g = 0; g < parts.size(); ++g) {
+    if (cfg.time_limit_sec > 0.0 && g > 0 && remaining() <= 0.0) {
+      stop();
+      break;
+    }
+    const std::vector<size_t>& part = parts[g];
+    const EnsembleTargetTransform& transform = transforms[part.front()];
+    std::vector<GroupFamilySpec> part_families;
+    for (size_t p : part) part_families.push_back(families[p]);
+    GroupTrainConfig part_cfg = cfg;
+    if (transform.kind == EnsembleTargetTransform::Kind::kNone) {
+      labels.Restore();
+    } else {
+      labels.Apply(transform);
+      part_cfg.calibration_target = y_original.data();
+      // All of these families use L2; one spelling keeps the trainer from seeing a changed objective.
+      ParamMap part_base = base_map;
+      part_base["objective"] = "regression";
+      part_cfg.base_parameters = SerializeParamMap(part_base);
+      for (GroupFamilySpec& fam : part_families) {
+        ParamMap override_map = ParseCanonicalParamMap(fam.param_override);
+        override_map.erase("objective");
+        fam.param_override = SerializeParamMap(override_map);
+      }
+    }
+    if (cfg.time_limit_sec > 0.0) {
+      if (g > 0 && remaining() <= 0.0) {
+        stop();
+        break;
+      }
+      part_cfg.time_limit_sec = std::max(1e-3, remaining() / static_cast<double>(parts.size() - g));
+    }
+    GroupTrainResult sub = TrainEnsembleGroup(
+        train_data, nested, repeat_use_nested, part_families, repeated_fold_ids, num_data,
+        /*tomek_keep=*/nullptr, /*tomek_exempt=*/nullptr, /*num_tomek_masks=*/0, /*tomek_x=*/nullptr,
+        /*tomek_num_features=*/0, /*tomek_device_type=*/0, /*y_log=*/nullptr, part_cfg);
+    const size_t C = static_cast<size_t>(std::max(1, cfg.num_class));
+    for (size_t k = 0; k < part.size(); ++k) {
+      const size_t p = part[k];
+      result.family_models[p] = std::move(sub.family_models[k]);
+      result.family_best_iterations[p] = std::move(sub.family_best_iterations[k]);
+      result.family_stats[p] = sub.family_stats[k];
+      result.target_calibrations[p] = std::move(sub.target_calibrations[k]);
+      for (size_t i = 0; i < static_cast<size_t>(num_data); ++i) {
+        for (size_t c = 0; c < C; ++c) {
+          result.oof_predictions[(i * M + p) * C + c] = sub.oof_predictions[(i * part.size() + k) * C + c];
+        }
+      }
+    }
+    result.completed_reps = std::min(result.completed_reps, sub.completed_reps);
+    result.time_limit_reached = result.time_limit_reached || sub.time_limit_reached;
+    if (part.size() == 1 && sub.batch_wall_s <= 0.0) {
+      single_family_wall_s += sub.family_stats.front().train_s;
+    }
+    result.batch_wall_s += sub.batch_wall_s;
+  }
+  if (result.batch_wall_s > 0.0) {
+    // Throughput is reported per call: trees of all partitions over the time of all partitions.
+    result.batch_wall_s += single_family_wall_s;
+  }
+  labels.Restore();
   return result;
 }
 

@@ -32,6 +32,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.
+- `ModelSpec(target_transform="asinh")` and `"clip"` add regression candidates
+  trained on a compressed copy of a signed heavy-tailed target and calibrated
+  back to target units (`FLC_EnsembleTrainGroupEx`). No preset adds them.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.

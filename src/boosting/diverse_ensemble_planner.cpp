@@ -1377,6 +1377,8 @@ void ClassifyEnsembleSpecs(
       bool log1p_invalid_obj = false;
       if (const auto it_obj = sp_canon.find("objective"); it_obj != sp_canon.end()) {
         log1p_invalid_obj = (CanonicalRegObj(it_obj->second.AsLowerString()) != "regression");
+      } else if (has_tt && !is_log1p) {
+        log1p_invalid_obj = (CanonicalRegObj(GetLowerStr(base_canon, "objective", "regression")) != "regression");
       }
 
       uint32_t sf = 0u;
@@ -1390,7 +1392,9 @@ void ClassifyEnsembleSpecs(
       if (disallow_obliv && is_obliv) sf |= kSpecOutFilterOblivious;
       if (is_log1p) {
         sf |= kSpecOutGroupLog1p;
-      } else if (!has_tt) {
+      } else if (has_tt) {
+        sf |= kSpecOutGroupTransformed;
+      } else {
         if (is_lin) {
           sf |= kSpecOutGroupLinear;
         } else if (is_so) {
@@ -1404,6 +1408,18 @@ void ClassifyEnsembleSpecs(
       if (sigmoid_mismatch) sf |= kSpecOutSigmoidMismatch;
       if (log1p_invalid_reg_sqrt) sf |= kSpecOutLog1pInvalidRegSqrt;
       if (log1p_invalid_obj) sf |= kSpecOutLog1pInvalidObj;
+      if (has_tt && !is_log1p) {
+        // the trainer refuses these too; checking here keeps the answer independent of a time limit
+        ParamMap merged = base_canon;
+        for (const auto& kv : sp_canon) merged[kv.first] = kv.second;
+        const auto it_shrink = merged.find("model_shrink_rate");
+        const double shrink = (it_shrink == merged.end())
+                                  ? 0.0
+                                  : it_shrink->second.AsDouble(0.0, /*or_default_if_falsy=*/true, "model_shrink_rate", kCaller);
+        if (shrink > 0.0 || GetBoolParam(merged, "nesterov", false)) {
+          sf |= kSpecOutUnsupportedParam;
+        }
+      }
       tmp_sflags[static_cast<size_t>(i)] = sf;
     }
   }

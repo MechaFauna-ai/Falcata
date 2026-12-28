@@ -15,6 +15,8 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#include "ensemble_target_transform.hpp"
+
 namespace Falcata {
 
 /*! \brief Seed derivation strategy matching DiverseEnsemble's family group callers. */
@@ -58,6 +60,9 @@ struct GroupTrainConfig {
   double time_limit_sec = 0.0;
   double min_repeat_remaining_sec = 1.0;
   bool apply_duan_smearing = false;
+  // Original-scale targets [num_data]. When set, the Dataset holds a transformed target: OOF
+  // predictions are calibrated against these values and the calibration is folded into the trees.
+  const double* calibration_target = nullptr;
 };
 
 /*! \brief Accumulated per-family training diagnostics across completed repeats. */
@@ -82,6 +87,7 @@ struct GroupTrainResult {
   std::vector<double> oof_predictions;  // row-major [num_data, num_families, num_class]
   std::vector<GroupFamilyStats> family_stats;
   std::vector<std::vector<DuanSmearingEntry>> duan_params;
+  std::vector<std::vector<TargetCalibration>> target_calibrations;  // [family][valid repeat]
   int completed_reps = 0;
   bool time_limit_reached = false;
   double batch_wall_s = 0.0;
@@ -130,6 +136,25 @@ GroupTrainResult TrainEnsembleGroup(
     int32_t tomek_num_features,
     int tomek_device_type,
     const double* y_log,
+    const GroupTrainConfig& cfg);
+
+/*!
+ * \brief TrainEnsembleGroup for families that each may fit a transformed regression target.
+ *
+ * Families are trained together when they share a transform. For each distinct transform the labels
+ * of the Datasets are replaced for the duration of the call and always restored, so the Datasets
+ * must not be used by another thread meanwhile. OOF predictions and the returned models are in
+ * original target units: see GroupTrainConfig::calibration_target. The remaining time budget is
+ * split evenly over the transforms that are still to be trained.
+ */
+GroupTrainResult TrainTransformedEnsembleGroup(
+    Dataset* train_data,
+    const std::vector<Dataset*>& nested_fold_datasets,
+    const std::vector<uint8_t>& repeat_use_nested,
+    const std::vector<GroupFamilySpec>& families,
+    const std::vector<EnsembleTargetTransform>& transforms,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
     const GroupTrainConfig& cfg);
 
 /*!

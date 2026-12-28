@@ -929,6 +929,13 @@ class GBDT : public GBDTBase {
     return models_[tree_idx]->LeafOutput(leaf_idx);
   }
 
+  /*!
+  * \brief Rewrite the trees so that the raw prediction becomes scale * prediction + bias.
+  *
+  * Holds for every iteration range that starts at 0, so best_iteration stays valid.
+  */
+  void ApplyAffineToOutput(double scale, double bias);
+
   inline void SetLeafValue(int tree_idx, int leaf_idx, double val) override {
     FlushLazyShrinkage();
     CHECK(tree_idx >= 0 && static_cast<size_t>(tree_idx) < models_.size());

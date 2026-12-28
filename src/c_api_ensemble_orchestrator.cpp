@@ -141,6 +141,83 @@ int FLC_EnsembleTrainGroup(
     double* out_batch_wall_s,
     double* out_duan_params,
     int* out_duan_counts) {
+  return FLC_EnsembleTrainGroupEx(
+      train_data, nested_fold_datasets, num_nested_fold_datasets, repeat_use_nested, base_parameters,
+      num_families, family_param_overrides, family_spec_indices, family_num_iterations,
+      family_early_stopping_rounds, family_archetype_ids, family_is_deferred, family_row_policies,
+      family_row_params, family_row_stochastic, family_apply_base_row_mult, family_valid_metric_kinds,
+      family_feature_masks, mask_cols, nfold, n_repeats, repeated_fold_ids, num_data, tomek_keep,
+      tomek_exempt, num_tomek_masks, tomek_x, tomek_num_features, tomek_device_type, batch_mode, is_cuda,
+      use_fold_members, num_class, default_num_iterations, default_early_stopping_rounds, seed,
+      base_seed_offset, seed_mode, time_limit_sec, min_repeat_remaining_sec, apply_duan_smearing, y_log,
+      out_boosters, out_best_iterations, out_family_num_boosters, out_oof_preds, out_oof_preds_cap,
+      out_completed_reps, out_time_limit_reached, out_family_train_s, out_family_trees_trained,
+      out_family_effective_trees, out_family_peak_vram_mb, out_batch_wall_s, out_duan_params,
+      out_duan_counts,
+      /*family_target_transforms=*/nullptr, /*family_target_transform_params=*/nullptr,
+      /*out_target_calibrations=*/nullptr);
+}
+
+int FLC_EnsembleTrainGroupEx(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    int num_families,
+    const char* const* family_param_overrides,
+    const int* family_spec_indices,
+    const int* family_num_iterations,
+    const int* family_early_stopping_rounds,
+    const int32_t* family_archetype_ids,
+    const uint8_t* family_is_deferred,
+    const int* family_row_policies,
+    const double* family_row_params,
+    const int* family_row_stochastic,
+    const uint8_t* family_apply_base_row_mult,
+    const int* family_valid_metric_kinds,
+    const uint8_t* family_feature_masks,
+    int mask_cols,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const uint8_t* tomek_keep,
+    const uint8_t* tomek_exempt,
+    int num_tomek_masks,
+    const float* tomek_x,
+    int32_t tomek_num_features,
+    int tomek_device_type,
+    int batch_mode,
+    int is_cuda,
+    int use_fold_members,
+    int num_class,
+    int default_num_iterations,
+    int default_early_stopping_rounds,
+    int seed,
+    int base_seed_offset,
+    int seed_mode,
+    double time_limit_sec,
+    double min_repeat_remaining_sec,
+    int apply_duan_smearing,
+    const double* y_log,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_family_num_boosters,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_family_train_s,
+    int64_t* out_family_trees_trained,
+    int64_t* out_family_effective_trees,
+    double* out_family_peak_vram_mb,
+    double* out_batch_wall_s,
+    double* out_duan_params,
+    int* out_duan_counts,
+    const char* const* family_target_transforms,
+    const double* family_target_transform_params,
+    double* out_target_calibrations) {
   API_BEGIN();
   CHECK_NOTNULL(train_data);
   CHECK_NOTNULL(out_boosters);
@@ -164,7 +241,7 @@ int FLC_EnsembleTrainGroup(
                num_nested_fold_datasets);
   }
 
-  const Dataset* ds = reinterpret_cast<const Dataset*>(train_data);
+  Dataset* ds = reinterpret_cast<Dataset*>(train_data);
   // Pre-validate output buffer capacities and overflow before training.
   const size_t max_slots_limit = std::numeric_limits<size_t>::max() / sizeof(BoosterHandle);
   const size_t nfam_s = static_cast<size_t>(num_families);
@@ -186,12 +263,12 @@ int FLC_EnsembleTrainGroup(
     }
   }
 
-  std::vector<const Dataset*> nested_ds;
+  std::vector<Dataset*> nested_ds;
   if (num_nested_fold_datasets > 0) {
     nested_ds.reserve(static_cast<size_t>(num_nested_fold_datasets));
     for (int f = 0; f < num_nested_fold_datasets; ++f) {
       CHECK_NOTNULL(nested_fold_datasets[f]);
-      nested_ds.push_back(reinterpret_cast<const Dataset*>(nested_fold_datasets[f]));
+      nested_ds.push_back(reinterpret_cast<Dataset*>(nested_fold_datasets[f]));
     }
   }
   std::vector<uint8_t> rep_nested_vec;
@@ -223,10 +300,27 @@ int FLC_EnsembleTrainGroup(
   cfg.min_repeat_remaining_sec = min_repeat_remaining_sec;
   cfg.apply_duan_smearing = (apply_duan_smearing != 0);
 
-  Falcata::GroupTrainResult res = Falcata::TrainEnsembleGroup(
-      ds, nested_ds, rep_nested_vec, families, repeated_fold_ids, num_data,
-      tomek_keep, tomek_exempt, num_tomek_masks, tomek_x, tomek_num_features,
-      tomek_device_type, y_log, cfg);
+  std::vector<Falcata::EnsembleTargetTransform> transforms(nfam_s);
+  bool any_transform = false;
+  for (size_t p = 0; p < nfam_s && family_target_transforms != nullptr; ++p) {
+    const char* name = family_target_transforms[p];
+    if (name == nullptr || name[0] == '\0') continue;
+    const double* params = (family_target_transform_params != nullptr) ? family_target_transform_params + 2 * p : nullptr;
+    transforms[p] = Falcata::EnsembleTargetTransform::Parse(name, params, Falcata::EnsembleTargetTransform::NumParams(name));
+    any_transform = any_transform || transforms[p].kind != Falcata::EnsembleTargetTransform::Kind::kNone;
+  }
+  if (any_transform && (cfg.apply_duan_smearing || tomek_keep != nullptr || tomek_x != nullptr)) {
+    Log::Fatal("FLC_EnsembleTrainGroupEx: target transforms do not support Duan smearing or Tomek masks");
+  }
+
+  Falcata::GroupTrainResult res =
+      any_transform
+          ? Falcata::TrainTransformedEnsembleGroup(ds, nested_ds, rep_nested_vec, families, transforms,
+                                                   repeated_fold_ids, num_data, cfg)
+          : Falcata::TrainEnsembleGroup(
+                ds, std::vector<const Dataset*>(nested_ds.begin(), nested_ds.end()), rep_nested_vec, families,
+                repeated_fold_ids, num_data, tomek_keep, tomek_exempt, num_tomek_masks, tomek_x, tomek_num_features,
+                tomek_device_type, y_log, cfg);
 
   // Wrap every Boosting into a Booster under RAII BEFORE releasing any handle to caller.
   std::vector<std::unique_ptr<Booster>> wrapped(total_slots);
@@ -271,6 +365,13 @@ int FLC_EnsembleTrainGroup(
         out_duan_params[off + 0] = res.duan_params[p][k].global_smearing;
         out_duan_params[off + 1] = res.duan_params[p][k].z_min_clamp;
         out_duan_params[off + 2] = res.duan_params[p][k].z_max_clamp;
+      }
+    }
+    if (out_target_calibrations != nullptr) {
+      for (size_t k = 0; k < res.target_calibrations[p].size() && k < nrep_s; ++k) {
+        const size_t off = (p * nrep_s + k) * size_t{2};
+        out_target_calibrations[off + 0] = res.target_calibrations[p][k].slope;
+        out_target_calibrations[off + 1] = res.target_calibrations[p][k].intercept;
       }
     }
   }

@@ -1744,6 +1744,8 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
   model->balanced_bagging_ = false;
 
   model->config_.reset(new Config(config));
+  // CUDA trees keep their leaf values on the device they were trained on
+  model->cuda_device_id_ = config.gpu_device_id >= 0 ? config.gpu_device_id : 0;
   model->num_class_ = num_tree_per_iteration;
   model->num_tree_per_iteration_ = num_tree_per_iteration;
   model->label_idx_ = train_data.label_idx();

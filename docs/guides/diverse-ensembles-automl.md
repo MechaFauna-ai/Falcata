@@ -126,6 +126,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
   - Controlled by `skewed_target="auto"` (default for `task="regression"`), `True`, or `False`. C++ (`FLC_RegressionTargetProfile`) profiles target skewness and non-negativity in one pass (`ens.target_skewness_`).
   - When `|skewness| > 1.5` (`n_rows >= 30`), C++ (`FLC_EnsembleSkewedRegressionFamilies`) appends a robust `gbdt_huber` (`objective="huber"`) family trained on the shared `Dataset` via `FLC_EnsembleTrainFoldMembers` and merged directly into the single flat `Booster`.
   - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` exports one flat native `Booster`; if any `log1p` family survives selection, `to_booster()`, `predict()`, and `compress("auto")` compile and evaluate the hybrid natively in C++ `CompositeBoosting` (`FLCC` v2; set `skewed_target=False` to force a flat single-GBDT export).
+- **Robust target transforms (`ModelSpec.target_transform="asinh"` / `"clip"`)**: opt-in regression candidates for signed heavy-tailed targets; no preset adds them. See [Robust Target Transforms](#robust-target-transforms).
 - **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
@@ -184,6 +185,46 @@ ens = flc.DiverseEnsemble(task="binary", specs=specs, nfold=5).fit(X_train, y_tr
 All families across all $K$ folds execute together in a single shared-`Dataset` native `Ensemble.fit()` call (`batch_mode="all_at_once"`, default; set `batch_mode="by_family"` to train one family at a time), using per-member feature masks so raw/CTR and oblique families share one binned GPU matrix without duplication.
 
 ---
+
+### Robust Target Transforms
+
+On a signed target with heavy tails, a few rows can dominate squared error. Two transforms train ordinary L2 trees on a
+compressed copy of the target, next to the raw-target families:
+
+| `target_transform` | `target_transform_params` | Trees are fitted to |
+| --- | --- | --- |
+| `"asinh"` | `{"scale": s}`, finite and `> 0` | `asinh(y / s)` |
+| `"clip"` | `{"lo": a, "hi": b}`, finite and `a < b` | `min(max(y, a), b)` |
+
+```python
+specs = flc.default_diverse_specs(task="regression", preset="fast") + [
+    flc.ModelSpec("gbdt_asinh", {"num_leaves": 31}, target_transform="asinh", target_transform_params={"scale": 2.0}),
+    flc.ModelSpec("gbdt_clip", {"num_leaves": 31}, target_transform="clip", target_transform_params={"lo": -5.0, "hi": 5.0}),
+]
+ens = flc.DiverseEnsemble(task="regression", specs=specs).fit(X, y)
+```
+
+You choose the parameters; they are never estimated from the data. Choose them from domain knowledge or from training rows
+only.
+
+**Prediction space.** The trees predict the transformed target. That prediction is not inverted: `sinh` of a mean is not the
+mean of `y`, and clipping has no inverse. It is used as a signal, and a line `slope * z + intercept`, fitted by weighted
+least squares to the original `y`, maps it back to target units. The slope is never negative: a signal that does not rise with
+`y` becomes the mean of `y`.
+
+- The out-of-fold prediction of fold *f* uses a line fitted on the out-of-fold rows of the other folds, so no row's own target
+  enters its calibration. As with `log1p` smearing, the models that scored those other rows did train on fold *f*.
+- The final model uses one line per CV repeat, fitted on all of that repeat's out-of-fold rows and written into the leaf
+  values of its fold boosters. These are ordinary regression boosters in target units, so merging, `to_booster()`, saving,
+  `compress()`, export and single-row prediction need nothing extra, and nothing is estimated from the rows being predicted.
+
+Read the fitted lines from `ens.family_stats_[i]["target_calibration"]` (one `(slope, intercept)` pair per repeat, for
+family `ens.specs_[i]`). The transforms need the plain `regression`
+objective and cannot be combined with `linear_tree`, sparse-oblique trees, `reg_sqrt`, `model_shrink_rate`, `nesterov`, or
+row policies (`rows=`, `tomek=`);
+`fit()` raises an error if they are.
+
+**Backends**: CPU and CUDA. On Metal the transforms use the same backend-neutral code, but they have not been run there yet.
 
 ## Automatic Feature Engineering & Embedded Pools
 

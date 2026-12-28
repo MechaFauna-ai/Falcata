@@ -4771,6 +4771,59 @@ FALCATA_C_EXPORT int FLC_ComputeDuanSmearing(const double* y_log,
                                              double* out_z_max_clamp);
 
 /*!
+ * \brief Apply a fixed target transform for a robust regression candidate.
+ *
+ * ``"asinh"`` with ``params = {scale}`` gives ``asinh(y / scale)``; ``"clip"`` with
+ * ``params = {lo, hi}`` gives ``min(max(y, lo), hi)``. Both accept targets of any sign.
+ *
+ * \param transform            ``"asinh"`` or ``"clip"`` (``"none"`` copies ``y``)
+ * \param params               Transform parameters: a finite scale > 0, or finite bounds with ``lo < hi``
+ * \param num_params           Length of ``params`` (1 for asinh, 2 for clip, 0 for none)
+ * \param y                    Finite targets, length ``n_rows``
+ * \param n_rows               Number of rows; 0 only checks ``transform`` and ``params``
+ * \param[out] out_transformed Transformed targets, length ``n_rows`` (may alias ``y``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTransformTarget(const char* transform,
+                                                 const double* params,
+                                                 int num_params,
+                                                 const double* y,
+                                                 int64_t n_rows,
+                                                 double* out_transformed);
+
+/*!
+ * \brief Calibrate out-of-fold predictions of a transformed target against the original target.
+ *
+ * Fits the weighted least-squares line ``y ~ slope * z + intercept``. A transformed prediction is not
+ * inverted: ``sinh`` of a predicted mean of ``asinh(y)`` is not the mean of ``y``, and clipping has no
+ * inverse. Row ``i`` of ``out_oof_calibrated`` uses a line fitted only on rows of the other folds.
+ * ``out_slope`` and ``out_intercept`` are fitted on all rows and are the values to use on new data.
+ * The slope is never negative: a constant or anti-correlated prediction calibrates to the mean of ``y``.
+ * A standard deviation below ``1e-12`` times the mean counts as constant. Values too large to fit a line
+ * in double precision are an error.
+ *
+ * \param y                       Original targets, length ``n_rows``
+ * \param z_oof                   Out-of-fold predictions on the transformed scale, length ``n_rows``
+ * \param weights                 Optional row weights >= 0 (may be nullptr)
+ * \param fold_ids                Fold of each row in ``[0, nfold)``; every fold needs at least one row
+ * \param n_rows                  Number of rows
+ * \param nfold                   Number of folds in ``[2, min(256, n_rows)]``
+ * \param[out] out_slope          Slope fitted on all rows
+ * \param[out] out_intercept      Intercept fitted on all rows
+ * \param[out] out_oof_calibrated Cross-fitted predictions in original target units, length ``n_rows``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleCalibrateTransformedOOF(const double* y,
+                                                         const double* z_oof,
+                                                         const float* weights,
+                                                         const uint8_t* fold_ids,
+                                                         int64_t n_rows,
+                                                         int nfold,
+                                                         double* out_slope,
+                                                         double* out_intercept,
+                                                         double* out_oof_calibrated);
+
+/*!
  * \brief Compose ``num_arrays`` uint8 row-multiplicity vectors via saturating multiplication.
  *
  * Computes ``out[i] = min(255, prod_k arrays[k][i])`` in a single OpenMP pass.
@@ -10317,6 +10370,149 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroup(
     int* out_duan_counts);
 
 /*!
+ * \brief ``FLC_EnsembleTrainGroup`` with an optional target transform per regression family.
+ *
+ * A family with a transform is fitted with L2 on the transformed ``Dataset`` label. Its out-of-fold
+ * predictions are then calibrated against the original label, separately for every repeat, as in
+ * ``FLC_EnsembleCalibrateTransformedOOF`` (using the ``Dataset`` weights), and the calibration fitted on
+ * all out-of-fold rows is folded into the leaf values. ``out_oof_preds`` and ``out_boosters`` are
+ * therefore in original target units, and the boosters can be merged, saved and exported like any
+ * other regression model.
+ *
+ * Families with a transform need ``objective=regression`` without ``reg_sqrt`` or ``linear_tree``,
+ * ``num_class == 1``, no Duan smearing and no Tomek masks. The labels of ``train_data`` and of the
+ * nested Datasets are replaced during the call and restored before it returns, also on failure:
+ * do not use these Datasets from another thread meanwhile. ``time_limit_sec`` covers the whole call
+ * and is shared by the distinct transforms.
+ *
+ * \param train_data                    Constructed parent DatasetHandle (length ``num_data``)
+ * \param nested_fold_datasets          Optional array of ``nfold`` per-fold DatasetHandles (may be nullptr)
+ * \param num_nested_fold_datasets      Length of ``nested_fold_datasets`` (0 or ``nfold``)
+ * \param repeat_use_nested             Optional length-``n_repeats`` byte mask selecting which repeats use nested datasets
+ * \param base_parameters               Shared base parameter string (may be nullptr)
+ * \param num_families                  Number of candidate families (> 0)
+ * \param family_param_overrides        Optional length-``num_families`` array of per-family parameter override strings
+ * \param family_spec_indices           Optional length-``num_families`` original spec indices used in RNG seed derivation
+ * \param family_num_iterations         Optional length-``num_families`` per-family max iterations (<= 0 inherits default)
+ * \param family_early_stopping_rounds  Optional length-``num_families`` per-family ES rounds (< 0 inherits default)
+ * \param family_archetype_ids          Optional length-``num_families`` archetype IDs for time-limit interleaving
+ * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families (e.g. DART)
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (batched mode only)
+ * \param family_row_params             Optional length-``num_families`` row policy parameters (batched mode only)
+ * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
+ * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling ``tomek_keep`` per family
+ * \param family_valid_metric_kinds     Optional length-``num_families`` per-family validation metric kinds (< 0 inherits)
+ * \param family_feature_masks          Optional row-major ``[num_families, mask_cols]`` uint8 feature mask matrix
+ * \param mask_cols                     Number of columns in ``family_feature_masks`` (must equal ``num_total_features``)
+ * \param nfold                         Number of CV folds in ``[2, 256]`` (``<= 255`` when CV-clean Tomek exemption is used)
+ * \param n_repeats                     Number of CV repeats (>= 1)
+ * \param repeated_fold_ids             Row-major ``[n_repeats, num_data]`` uint8 CV fold assignments in ``[0, nfold)``
+ * \param num_data                      Number of rows (must equal ``train_data`` rows)
+ * \param tomek_keep                    Optional ``[num_tomek_masks, num_data]`` uint8 Tomek keep mask(s)
+ * \param tomek_exempt                  Optional ``[num_tomek_masks, num_data]`` uint8 CV-clean Tomek partner-fold masks
+ * \param num_tomek_masks               Number of Tomek masks: 0 (none), 1 (shared / rep-0 cache), or ``n_repeats`` (per-repeat)
+ * \param tomek_x                       Optional row-major ``[num_data, tomek_num_features]`` float32 numeric matrix for lazy
+ *                                      deadline-aware per-repeat CV-clean Tomek mask computation (may be nullptr)
+ * \param tomek_num_features            Number of columns in ``tomek_x`` (0 when ``tomek_x == nullptr``)
+ * \param tomek_device_type             Device selector for lazy Tomek computation: 0=auto, 1=cpu, 2=cuda
+ * \param batch_mode                    ``0`` = ``all_at_once`` (packed), ``1`` = ``by_family``
+ * \param is_cuda                       ``1`` = CUDA (an error if unavailable), ``0`` = CPU
+ * \param use_fold_members              ``0`` = batched Ensemble trainer, ``1`` = ``TrainEnsembleFoldMembers``
+ * \param num_class                     Number of output classes (>= 1; 1 for regression/binary)
+ * \param default_num_iterations        Default boosting iterations (> 0)
+ * \param default_early_stopping_rounds Default early-stopping rounds (>= 0)
+ * \param seed                          Base RNG seed
+ * \param base_seed_offset              Additional seed offset (e.g. 0 for main training, 20011 for Stage-1)
+ * \param seed_mode                     Seed formula selector: 0=batched, 1=multiclass, 2=fold_members, 3=sparse_oblique
+ * \param time_limit_sec                Wall-clock time budget in seconds (0.0 = unlimited)
+ * \param min_repeat_remaining_sec      Minimum remaining seconds required to start repeat ``rep_idx > 0``
+ * \param apply_duan_smearing           Non-zero to apply CV-clean Duan smearing to ``log1p`` OOF predictions
+ * \param y_log                         Required when ``apply_duan_smearing != 0``: length-``num_data`` ``log1p(y)`` labels
+ * \param[out] out_boosters             Pre-allocated ``num_families * n_repeats * nfold`` BoosterHandle array;
+ *                                      family ``p`` occupies ``[p * n_repeats * nfold, +out_family_num_boosters[p])``
+ * \param[out] out_best_iterations      Optional ``num_families * n_repeats * nfold`` int array of best iterations
+ * \param[out] out_family_num_boosters  Optional length-``num_families`` int array of produced booster counts per family
+ * \param[out] out_oof_preds            Optional row-major ``[num_data, num_families, num_class]`` float64 OOF buffer
+ * \param out_oof_preds_cap             Element capacity of ``out_oof_preds`` (>= ``num_data * num_families * num_class``)
+ * \param[out] out_completed_reps       Optional int receiving count of completed CV repeats
+ * \param[out] out_time_limit_reached   Optional int set to 1 if any wall-clock deadline triggered, else 0
+ * \param[out] out_family_train_s       Optional length-``num_families`` double array of per-family training seconds
+ * \param[out] out_family_trees_trained Optional length-``num_families`` int64 array of total trees trained
+ * \param[out] out_family_effective_trees Optional length-``num_families`` int64 array of effective (early-stopped) trees
+ * \param[out] out_family_peak_vram_mb  Optional length-``num_families`` double array of peak GPU VRAM in MiB
+ * \param[out] out_batch_wall_s         Optional double receiving accumulated batched wall time in seconds
+ * \param[out] out_duan_params          Optional ``[num_families, n_repeats, 3]`` double array of ``(smear, z_lo, z_hi)``
+ * \param[out] out_duan_counts          Optional length-``num_families`` int array of valid Duan repeat counts
+ * \param family_target_transforms       Optional length-``num_families`` array of ``"asinh"``, ``"clip"``, or
+ *                                       ``""`` / nullptr for no transform (may be nullptr)
+ * \param family_target_transform_params Row-major ``[num_families, 2]`` parameters: ``{scale, unused}`` or
+ *                                       ``{lo, hi}`` (may be nullptr when no family has a transform)
+ * \param[out] out_target_calibrations   Optional ``[num_families, n_repeats, 2]`` array of ``(slope, intercept)``;
+ *                                       entries of repeats or families without a calibration are not written
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    int num_families,
+    const char* const* family_param_overrides,
+    const int* family_spec_indices,
+    const int* family_num_iterations,
+    const int* family_early_stopping_rounds,
+    const int32_t* family_archetype_ids,
+    const uint8_t* family_is_deferred,
+    const int* family_row_policies,
+    const double* family_row_params,
+    const int* family_row_stochastic,
+    const uint8_t* family_apply_base_row_mult,
+    const int* family_valid_metric_kinds,
+    const uint8_t* family_feature_masks,
+    int mask_cols,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const uint8_t* tomek_keep,
+    const uint8_t* tomek_exempt,
+    int num_tomek_masks,
+    const float* tomek_x,
+    int32_t tomek_num_features,
+    int tomek_device_type,
+    int batch_mode,
+    int is_cuda,
+    int use_fold_members,
+    int num_class,
+    int default_num_iterations,
+    int default_early_stopping_rounds,
+    int seed,
+    int base_seed_offset,
+    int seed_mode,
+    double time_limit_sec,
+    double min_repeat_remaining_sec,
+    int apply_duan_smearing,
+    const double* y_log,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_family_num_boosters,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_family_train_s,
+    int64_t* out_family_trees_trained,
+    int64_t* out_family_effective_trees,
+    double* out_family_peak_vram_mb,
+    double* out_batch_wall_s,
+    double* out_duan_params,
+    int* out_duan_counts,
+    const char* const* family_target_transforms,
+    const double* family_target_transform_params,
+    double* out_target_calibrations);
+
+/*!
  * \brief Run Stage-1 successive-halving pilot training, OOF scoring, and diverse top-K family promotion natively.
  *
  * Applies per-family Stage-1 iteration/early-stopping caps (including RF/DART half-budget and ASL
@@ -10487,8 +10683,10 @@ FALCATA_C_EXPORT int FLC_EnsemblePruneIncompleteFamilies(
 #define C_API_ENSEMBLE_SPEC_OUT_GROUP_ALT_OBJ         (1u << 11)  /*!< Assigned to alt-objective regression training group */
 #define C_API_ENSEMBLE_SPEC_OUT_GROUP_NON_LINEAR      (1u << 12)  /*!< Assigned to standard non-linear training group */
 #define C_API_ENSEMBLE_SPEC_OUT_SIGMOID_MISMATCH      (1u << 13)  /*!< Spec sigmoid differs from base_params sigmoid */
-#define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_REG_SQRT (1u << 14) /*!< Spec or base enables reg_sqrt with log1p */
-#define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_OBJ     (1u << 15)  /*!< Spec sets non-L2 regression objective with log1p */
+#define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_REG_SQRT (1u << 14) /*!< Spec or base enables reg_sqrt with a target transform */
+#define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_OBJ     (1u << 15)  /*!< Spec sets non-L2 regression objective with a target transform */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_TRANSFORMED     (1u << 16)  /*!< Assigned to the calibrated target-transform (asinh, clip) group */
+#define C_API_ENSEMBLE_SPEC_OUT_UNSUPPORTED_PARAM   (1u << 18)  /*!< Spec or base sets a parameter that its target transform refuses */
 
 /*! \brief Base-params compatibility flag bits returned in ``*out_compat_flags`` of ``FLC_EnsembleClassifySpecs``. */
 #define C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL        (1u << 0)  /*!< base_params disallow linear_split_gain=true */

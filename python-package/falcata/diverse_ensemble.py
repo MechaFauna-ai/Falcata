@@ -103,7 +103,13 @@ class ModelSpec:
         Drop majority-class Tomek-link endpoints from this family's training rows
         (see :func:`falcata.find_tomek_links`).
     target_transform : str, optional
-        Optional target transform for regression (``"log1p"``).
+        Optional target transform for regression: ``"log1p"``, ``"asinh"`` or ``"clip"``.
+        ``"asinh"`` fits ``asinh(y / scale)`` and ``"clip"`` fits ``min(max(y, lo), hi)``, both with
+        L2 trees and for targets of any sign. Their predictions are not inverted. They are calibrated
+        linearly against the original target on the out-of-fold rows of the other folds, so the
+        selector, the merged model and :meth:`DiverseEnsemble.predict` all work in original units.
+    target_transform_params : dict, optional
+        Required parameters: ``{"scale": s}`` for ``"asinh"`` and ``{"lo": a, "hi": b}`` for ``"clip"``.
     sparse_pruned : bool
         Mask out constant/trivial and ultra-sparse features (missing rate >=
         ``sparse_missing_threshold``) for this family only via native C++
@@ -130,6 +136,7 @@ class ModelSpec:
     archetype: Optional[int] = None
     mask_interactions: bool = False
     soft_labels: Optional[bool] = None
+    target_transform_params: Optional[Dict[str, float]] = None
 
     def __post_init__(self) -> None:
         if self.rows is not None and not isinstance(self.rows, (BalancedRUS, BalancedROS, Subsample, Bootstrap)):
@@ -137,10 +144,44 @@ class ModelSpec:
                 f"ModelSpec.rows must be BalancedRUS, BalancedROS, Subsample, Bootstrap or None, "
                 f"got {type(self.rows).__name__}"
             )
-        if self.target_transform is not None and self.target_transform not in ("log1p",):
-            raise ValueError(f"ModelSpec.target_transform must be None or 'log1p', got {self.target_transform!r}")
         if self.soft_labels is not None and not isinstance(self.soft_labels, (bool, np.bool_)):
             raise TypeError(f"ModelSpec.soft_labels must be True, False or None, got {self.soft_labels!r}")
+        _target_transform_values(self)
+
+
+# Parameters of the calibrated target transforms, in the order the C API expects them.
+_TARGET_TRANSFORM_PARAM_NAMES: Dict[str, Tuple[str, ...]] = {"asinh": ("scale",), "clip": ("lo", "hi")}
+
+
+def _target_transform_values(spec: ModelSpec) -> List[float]:
+    """Return the transform parameters of ``spec`` in C API order, checked by ``FLC_EnsembleTransformTarget``."""
+    if spec.target_transform not in (None, "log1p", *_TARGET_TRANSFORM_PARAM_NAMES):
+        raise ValueError(
+            f"ModelSpec.target_transform must be None or 'log1p', 'asinh' or 'clip', got {spec.target_transform!r}"
+        )
+    names = _TARGET_TRANSFORM_PARAM_NAMES.get(spec.target_transform or "", ())
+    given = dict(spec.target_transform_params or {})
+    if set(given) != set(names):
+        raise ValueError(
+            f"ModelSpec.target_transform={spec.target_transform!r} takes target_transform_params {list(names)}, "
+            f"got {sorted(given)}"
+        )
+    values = [float(given[k]) for k in names]
+    if values:
+        try:
+            _safe_call(
+                _LIB.FLC_EnsembleTransformTarget(
+                    _c_str(str(spec.target_transform)),
+                    (ctypes.c_double * len(values))(*values),
+                    ctypes.c_int(len(values)),
+                    None,
+                    ctypes.c_int64(0),
+                    None,
+                )
+            )
+        except FalcataError as err:
+            raise ValueError(str(err)) from err
+    return values
 
 
 @dataclass
@@ -373,6 +414,8 @@ _SPEC_OUT_GROUP_NON_LINEAR = 1 << 12
 _SPEC_OUT_SIGMOID_MISMATCH = 1 << 13
 _SPEC_OUT_LOG1P_INVALID_REG_SQRT = 1 << 14
 _SPEC_OUT_LOG1P_INVALID_OBJ = 1 << 15
+_SPEC_OUT_GROUP_TRANSFORMED = 1 << 16
+_SPEC_OUT_UNSUPPORTED_PARAM = 1 << 18
 
 _COMPAT_DISALLOW_GBDT_PL = 1 << 0
 _COMPAT_DISALLOW_SPARSE_OBLIQUE = 1 << 1
@@ -3156,6 +3199,22 @@ class DiverseEnsemble:
             "batch_mode": 1 if self.batch_mode == "by_family" else 0,
         }
 
+    def _target_transform_c_args(self, group_indices: List[int], n_repeats: int) -> Tuple[Tuple[Any, ...], np.ndarray]:
+        """Pack the trailing ``FLC_EnsembleTrainGroupEx`` arguments; ``log1p`` groups use Duan smearing instead."""
+        out_calib = np.zeros((len(group_indices), n_repeats, 2), dtype=np.float64)
+        names = [self.specs_[si].target_transform for si in group_indices]
+        if not any(nm in _TARGET_TRANSFORM_PARAM_NAMES for nm in names):
+            return (None, None, None), out_calib
+        params = np.zeros((len(group_indices), 2), dtype=np.float64)
+        for pos, si in enumerate(group_indices):
+            values = _target_transform_values(self.specs_[si])
+            params[pos, : len(values)] = values
+        return (
+            (ctypes.c_char_p * len(names))(*[(nm or "").encode("utf-8") for nm in names]),
+            params.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            out_calib.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ), out_calib
+
     def _train_group_repeated_native(
         self,
         group_indices: List[int],
@@ -3260,8 +3319,9 @@ class DiverseEnsemble:
         out_duan = np.zeros((n_grp, n_rep, 3), dtype=np.float64) if apply_duan_smearing else None
         out_duan_cnt = np.zeros(n_grp, dtype=np.int32) if apply_duan_smearing else None
 
+        transform_args, out_calib = self._target_transform_c_args(group_indices, n_rep)
         _safe_call(
-            _LIB.FLC_EnsembleTrainGroup(
+            _LIB.FLC_EnsembleTrainGroupEx(
                 ds._handle,
                 nested_arr,
                 ctypes.c_int(nested_cnt),
@@ -3330,6 +3390,7 @@ class DiverseEnsemble:
                 ctypes.byref(out_batch_wall),
                 out_duan.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if out_duan is not None else None,
                 out_duan_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if out_duan_cnt is not None else None,
+                *transform_args,
             )
         )
 
@@ -3425,6 +3486,11 @@ class DiverseEnsemble:
                     ]
                     duan_map[si] = entries
                     st["duan_smearing"] = float(np.mean([e[0] for e in entries]))
+            elif sp.target_transform is not None:
+                st["target_transform"] = sp.target_transform
+                st["target_transform_params"] = dict(sp.target_transform_params or {})
+                n_calib = int(out_fam_nb[pos]) // nfold
+                st["target_calibration"] = [(float(a), float(b)) for a, b in out_calib[pos, :n_calib]]
             stats_grp.append(st)
 
         return boosters_grp, out_oof, stats_grp, duan_map
@@ -3859,6 +3925,7 @@ class DiverseEnsemble:
             self.specs_, base_params, task=self.task, default_device_type=self.effective_device_type_
         )
         for sp, sf in zip(self.specs_, spec_flags_all, strict=True):
+            _target_transform_values(sp)  # specs are mutable, so check again what __post_init__ checked
             if sp.target_transform is not None:
                 sfi = int(sf)
                 if self.task != "regression":
@@ -3874,13 +3941,20 @@ class DiverseEnsemble:
                         f"Spec {sp.name!r} with target_transform={sp.target_transform!r} does not support "
                         "linear_tree, split_axis='sparse_oblique', tomek, or custom row policies."
                     )
+                if sfi & _SPEC_OUT_UNSUPPORTED_PARAM:
+                    raise ValueError(
+                        f"Spec {sp.name!r} with target_transform={sp.target_transform!r} does not support "
+                        "model_shrink_rate or nesterov."
+                    )
                 if sfi & _SPEC_OUT_LOG1P_INVALID_REG_SQRT:
-                    raise ValueError(f"Spec {sp.name!r} with target_transform='log1p' does not support reg_sqrt=True.")
+                    raise ValueError(
+                        f"Spec {sp.name!r} with target_transform={sp.target_transform!r} does not support reg_sqrt=True."
+                    )
                 if sfi & _SPEC_OUT_LOG1P_INVALID_OBJ:
                     sp_canon = _canonicalize_params(sp.params)
                     raise ValueError(
-                        f"Spec {sp.name!r} with target_transform='log1p' requires an L2 regression objective, "
-                        f"got {sp_canon.get('objective')!r}."
+                        f"Spec {sp.name!r} with target_transform={sp.target_transform!r} requires an L2 regression objective, "
+                        f"got {sp_canon.get('objective', base_params.get('objective'))!r}."
                     )
 
         # Build deterministic GroupKFold (when groups is given), stratified (binary/multiclass),
@@ -4143,6 +4217,7 @@ class DiverseEnsemble:
         sparse_oblique_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_SPARSE_OBLIQUE]
         alt_obj_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_ALT_OBJ]
         non_linear_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_NON_LINEAR]
+        transformed_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_TRANSFORMED]
 
         ds_params = dict(base_params)
         ds_cat_feature: Any = "auto"
@@ -4205,7 +4280,7 @@ class DiverseEnsemble:
         ds_unified: Optional[Dataset] = None
         sparse_mask: Optional[np.ndarray] = None
 
-        if non_linear_indices or alt_obj_indices:
+        if non_linear_indices or alt_obj_indices or transformed_indices:
             t_ds = time.perf_counter()
             ds_unified = Dataset(
                 X_train_unified,
@@ -4369,7 +4444,7 @@ class DiverseEnsemble:
             and self._n_after_ctr_features > self._n_raw_features
             and self.nfold_ >= 2
             and min_tr_n_nc >= 2
-            and (non_linear_indices or alt_obj_indices or log1p_indices or linear_indices)
+            and (non_linear_indices or alt_obj_indices or transformed_indices or log1p_indices or linear_indices)
         )
         want_nested_ctr = nested_ctr_eligible and (
             self.cat_ctr_nested is True
@@ -4389,7 +4464,7 @@ class DiverseEnsemble:
             n_ctr_end = int(self._n_after_ctr_features)
             eff_inner_k = min(8, max(2, min_tr_n_nc // 2))
             need_fold_X_for_extra = bool(log1p_indices or linear_indices)
-            need_fold_ds_unified = bool(non_linear_indices or alt_obj_indices)
+            need_fold_ds_unified = bool(non_linear_indices or alt_obj_indices or transformed_indices)
             nested_fold_datasets = [] if need_fold_ds_unified else None
             nested_fold_X = [] if need_fold_X_for_extra else None
             ctr_cols_names = self.cat_ctr_pool_.ctr_feature_names_
@@ -4631,6 +4706,7 @@ class DiverseEnsemble:
                 non_linear_indices = [old_to_new[i] for i in non_linear_indices if i in old_to_new]
                 alt_obj_indices = [old_to_new[i] for i in alt_obj_indices if i in old_to_new]
                 sparse_oblique_indices = [old_to_new[i] for i in sparse_oblique_indices if i in old_to_new]
+                transformed_indices = [old_to_new[i] for i in transformed_indices if i in old_to_new]
                 log1p_indices = [old_to_new[i] for i in log1p_indices if i in old_to_new]
                 linear_indices = [old_to_new[i] for i in linear_indices if i in old_to_new]
                 if spec_feature_masks is not None:
@@ -4705,7 +4781,7 @@ class DiverseEnsemble:
                 nt_reserve_s = min(nt_res_cap, nt_res_frac * eff_time_limit)
         downstream_reserve_s = tail_reserve_s
         if fit_deadline is not None and eff_time_limit is not None:
-            if alt_obj_indices or log1p_indices or linear_indices or sparse_oblique_indices:
+            if alt_obj_indices or transformed_indices or log1p_indices or linear_indices or sparse_oblique_indices:
                 downstream_reserve_s += min(15.0, 0.08 * eff_time_limit)
             downstream_reserve_s += nt_reserve_s
             downstream_reserve_s = min(downstream_reserve_s, 0.40 * eff_time_limit)
@@ -4837,6 +4913,28 @@ class DiverseEnsemble:
                 )
                 _store_group_result(alt_obj_indices, bst_alt, oof_alt, st_alt, multiclass_out=False)
                 if alt_truncated:
+                    self.time_limit_reached_ = True
+
+        if transformed_indices:
+            tt_budget = _resolve_group_budget(tail_reserve_s, 0.5, skip_if_has_any=True)
+            if tt_budget is not None:
+                assert ds_unified is not None
+                tt_tl, tt_fids_list, tt_truncated = tt_budget
+                bst_tt, oof_tt, st_tt, _ = self._train_group_repeated_native(
+                    transformed_indices,
+                    ds_unified,
+                    tt_fids_list,
+                    base_params,
+                    spec_feature_masks=spec_feature_masks,
+                    time_limit=tt_tl,
+                    min_repeat_remaining_s=0.5,
+                    fold_datasets=nested_fold_datasets,
+                    repeat_use_nested=(
+                        [f_r is fids for f_r in tt_fids_list] if nested_fold_datasets is not None else None
+                    ),
+                )
+                _store_group_result(transformed_indices, bst_tt, oof_tt, st_tt)
+                if tt_truncated:
                     self.time_limit_reached_ = True
 
         if log1p_indices:

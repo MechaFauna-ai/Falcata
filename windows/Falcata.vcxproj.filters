@@ -273,6 +273,12 @@
     <ClInclude Include="..\src\boosting\hurdle_reconcile.hpp">
       <Filter>src\boosting</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\boosting\ensemble_orchestrator.hpp">
+      <Filter>src\boosting</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\boosting\ensemble_target_transform.hpp">
+      <Filter>src\boosting</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\evaluation\group_bootstrap.hpp">
       <Filter>src\evaluation</Filter>
     </ClInclude>
@@ -387,6 +393,12 @@
       <Filter>src</Filter>
     </ClCompile>
     <ClCompile Include="..\src\boosting\hurdle_reconcile.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\ensemble_orchestrator.cpp">
+      <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\boosting\ensemble_target_transform.cpp">
       <Filter>src\boosting</Filter>
     </ClCompile>
     <ClCompile Include="..\src\evaluation\group_bootstrap.cpp">
