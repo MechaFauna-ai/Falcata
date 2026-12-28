@@ -100,6 +100,10 @@ class SampleStrategy {
                                    : nullptr;
       const data_size_t cnt = (ptr != nullptr) ? bag_data_cnt_ : num_data_;
       tree_learner->SetBaggingData(nullptr, ptr, cnt);
+    } else if (tmp_subset_ != nullptr && bag_data_cnt_ > 0 && bag_data_cnt_ < num_data_ &&
+               tmp_subset_->num_data() == bag_data_cnt_ &&
+               bag_data_indices_.size() >= static_cast<size_t>(bag_data_cnt_)) {
+      tree_learner->SetBaggingData(tmp_subset_.get(), bag_data_indices_.data(), bag_data_cnt_);
     }
   }
 
@@ -155,6 +159,12 @@ class SampleStrategy {
   const uint8_t* host_row_mult() const {
     return row_mult_active_ ? host_row_mult_.data() : nullptr;
   }
+
+  #ifdef USE_CUDA
+  const uint8_t* cuda_row_mult() const {
+    return row_mult_active_ ? cuda_row_mult_.RawDataReadOnly() : nullptr;
+  }
+  #endif  // USE_CUDA
 
   const uint8_t* effective_host_row_mult() const {
     if (!row_mult_active_) {

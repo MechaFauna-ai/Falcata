@@ -2390,6 +2390,190 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
   const std::vector<int8_t>& used_bytree = col_sampler_.is_feature_used_bytree();
   std::vector<int8_t> all_used_bytree(used_bytree.begin(), used_bytree.end());
 
+  const int num_threads = std::max(1, share_state_->num_threads);
+
+  // Fast path when every active row has the exact same positive Hessian (e.g. unweighted L2
+  // regression): per-bin row counts are exact from histogram Hessians (`h / h0`), avoiding any
+  // separate counting pass (critical for very sparse datasets). Otherwise maintain exact per-bin
+  // row counts with dense bit-unpacking, sparse O(nnz) non-default scans, and sibling subtraction.
+  bool uniform_positive_hess = (root_cnt > 0);
+  double uniform_hess_val = 0.0;
+  {
+    data_size_t check_cnt = 0;
+    const data_size_t* root_idx = data_partition_->GetIndexOnLeaf(0, &check_cnt);
+    if (check_cnt > 0) {
+      const score_t h0 = hessians_[root_idx[0]];
+      if (!(h0 > static_cast<score_t>(0)) || !std::isfinite(static_cast<double>(h0))) {
+        uniform_positive_hess = false;
+      } else {
+        uniform_hess_val = static_cast<double>(h0);
+        for (data_size_t j = 1; j < check_cnt; ++j) {
+          if (hessians_[root_idx[j]] != h0) {
+            uniform_positive_hess = false;
+            break;
+          }
+        }
+      }
+    } else {
+      uniform_positive_hess = false;
+    }
+  }
+
+  struct ObliviousCountCol {
+    const void* dense = nullptr;
+    uint8_t bit_type = 0;
+    uint32_t min_bin = 0;
+    uint32_t max_bin = 0;
+    uint32_t most_freq_bin = 0;
+    int num_bin = 0;
+    bool has_sparse_entries = false;
+    std::vector<data_size_t> sparse_rows;
+    std::vector<uint32_t> sparse_bins;
+    std::unique_ptr<BinIterator> iterator;
+  };
+  std::vector<ObliviousCountCol> count_cols;
+  std::vector<size_t> feat_cnt_offsets;
+  size_t total_cnt_bins = 0;
+  bool any_sparse_count_col = false;
+  if (!uniform_positive_hess) {
+    count_cols.resize(static_cast<size_t>(num_features_));
+    feat_cnt_offsets.assign(static_cast<size_t>(num_features_ + 1), 0);
+    for (int f = 0; f < num_features_; ++f) {
+      feat_cnt_offsets[static_cast<size_t>(f)] = total_cnt_bins;
+      if (!all_used_bytree[static_cast<size_t>(f)]) {
+        continue;
+      }
+      const int nbin = train_data_->FeatureNumBin(f);
+      if (nbin <= 1) {
+        continue;
+      }
+      ObliviousCountCol& col = count_cols[static_cast<size_t>(f)];
+      col.num_bin = nbin;
+      col.dense = train_data_->GetDenseFeatureData(f, &col.bit_type, &col.min_bin, &col.max_bin, &col.most_freq_bin);
+      if (col.dense != nullptr && col.bit_type != 1 && col.bit_type != 2 && col.bit_type != 4 && col.bit_type != 8 &&
+          col.bit_type != 16 && col.bit_type != 32) {
+        col.dense = nullptr;
+      }
+      if (col.dense == nullptr) {
+        col.iterator.reset(train_data_->FeatureIterator(f));
+        col.has_sparse_entries = train_data_->ForEachFeatureNonDefault(
+            f, &col.most_freq_bin,
+            [&col](data_size_t row, uint32_t decoded_bin) -> bool {
+              col.sparse_rows.push_back(row);
+              col.sparse_bins.push_back(decoded_bin);
+              return true;
+            });
+        if (col.has_sparse_entries) {
+          any_sparse_count_col = true;
+        }
+      }
+      total_cnt_bins += static_cast<size_t>(nbin);
+    }
+    feat_cnt_offsets[static_cast<size_t>(num_features_)] = total_cnt_bins;
+  }
+
+  auto count_dense_col = [](const ObliviousCountCol& col, const data_size_t* idx, data_size_t cnt, data_size_t* dst) {
+    const uint32_t min_bin = col.min_bin;
+    const uint32_t max_bin = col.max_bin;
+    const uint32_t most_freq_bin = col.most_freq_bin;
+    const uint32_t bin_off = (most_freq_bin == 0u) ? 1u : 0u;
+    const auto accumulate = [&](auto&& read_raw) {
+      for (data_size_t j = 0; j < cnt; ++j) {
+        const uint32_t raw = read_raw(idx[j]);
+        const uint32_t b = (raw >= min_bin && raw <= max_bin) ? (raw - min_bin + bin_off) : most_freq_bin;
+        ++dst[b];
+      }
+    };
+    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(col.dense);
+    switch (col.bit_type) {
+      case 1:
+        accumulate([bytes](data_size_t r) { return static_cast<uint32_t>((bytes[r >> 3] >> (r & 7)) & 0x1u); });
+        break;
+      case 2:
+        accumulate([bytes](data_size_t r) { return static_cast<uint32_t>((bytes[r >> 2] >> ((r & 3) << 1)) & 0x3u); });
+        break;
+      case 4:
+        accumulate([bytes](data_size_t r) { return static_cast<uint32_t>((bytes[r >> 1] >> ((r & 1) << 2)) & 0xfu); });
+        break;
+      case 8:
+        accumulate([bytes](data_size_t r) { return static_cast<uint32_t>(bytes[r]); });
+        break;
+      case 16: {
+        const uint16_t* vals = reinterpret_cast<const uint16_t*>(col.dense);
+        accumulate([vals](data_size_t r) { return static_cast<uint32_t>(vals[r]); });
+        break;
+      }
+      default: {
+        const uint32_t* vals = reinterpret_cast<const uint32_t*>(col.dense);
+        accumulate([vals](data_size_t r) { return vals[r]; });
+        break;
+      }
+    }
+  };
+
+  std::vector<std::vector<data_size_t>> leaf_bin_counts(uniform_positive_hess ? 0 : static_cast<size_t>(max_leaves));
+  std::vector<uint8_t> count_valid(uniform_positive_hess ? 0 : static_cast<size_t>(max_leaves), 0);
+  std::vector<uint32_t> sparse_row_stamp(any_sparse_count_col ? static_cast<size_t>(train_data_->num_data()) : 0, 0u);
+  uint32_t cur_sparse_stamp = 0u;
+
+  auto build_leaf_counts = [&](int leaf_id) {
+    if (uniform_positive_hess) {
+      return;
+    }
+    data_size_t cnt = 0;
+    const data_size_t* indices = data_partition_->GetIndexOnLeaf(leaf_id, &cnt);
+    auto& buf = leaf_bin_counts[static_cast<size_t>(leaf_id)];
+    if (cnt <= 0 || total_cnt_bins == 0) {
+      buf.clear();
+      return;
+    }
+    buf.assign(total_cnt_bins, 0);
+    if (any_sparse_count_col) {
+      ++cur_sparse_stamp;
+      if (cur_sparse_stamp == 0u) {
+        std::fill(sparse_row_stamp.begin(), sparse_row_stamp.end(), 0u);
+        cur_sparse_stamp = 1u;
+      }
+      for (data_size_t j = 0; j < cnt; ++j) {
+        sparse_row_stamp[static_cast<size_t>(indices[j])] = cur_sparse_stamp;
+      }
+    }
+    const uint32_t stamp = cur_sparse_stamp;
+    const bool parallel_cnt = (num_threads > 1 && num_features_ > 1 &&
+                               (any_sparse_count_col ||
+                                static_cast<int64_t>(cnt) * static_cast<int64_t>(num_features_) >= 16384));
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 1) if (parallel_cnt)
+    for (int f = 0; f < num_features_; ++f) {
+      OMP_LOOP_EX_BEGIN();
+      const ObliviousCountCol& col = count_cols[static_cast<size_t>(f)];
+      if (col.num_bin <= 1) {
+        continue;
+      }
+      data_size_t* dst = buf.data() + feat_cnt_offsets[static_cast<size_t>(f)];
+      if (col.dense != nullptr) {
+        count_dense_col(col, indices, cnt, dst);
+      } else if (col.has_sparse_entries && col.sparse_rows.size() < static_cast<size_t>(cnt)) {
+        data_size_t non_def = 0;
+        const size_t nnz = col.sparse_rows.size();
+        for (size_t k = 0; k < nnz; ++k) {
+          if (sparse_row_stamp[static_cast<size_t>(col.sparse_rows[k])] == stamp) {
+            ++dst[col.sparse_bins[k]];
+            ++non_def;
+          }
+        }
+        dst[col.most_freq_bin] += (cnt - non_def);
+      } else {
+        col.iterator->Reset(0);
+        for (data_size_t j = 0; j < cnt; ++j) {
+          ++dst[col.iterator->Get(indices[j])];
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+  };
+
   auto build_leaf_hist = [&](int leaf_id, const std::vector<int8_t>& feat_mask) -> FeatureHistogram* {
     FeatureHistogram* hist_arr = nullptr;
     histogram_pool_.Get(leaf_id, &hist_arr);
@@ -2421,13 +2605,16 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
     return hist_arr;
   };
 
-  // Build root histogram once.
+  // Build root histogram and exact bin counts once.
   std::vector<int> level_leaves = {0};
   std::vector<uint8_t> hist_valid(static_cast<size_t>(max_leaves), 0);
   build_leaf_hist(0, all_used_bytree);
   hist_valid[0] = 1;
+  if (!uniform_positive_hess) {
+    build_leaf_counts(0);
+    count_valid[0] = 1;
+  }
 
-  const int num_threads = std::max(1, share_state_->num_threads);
   const data_size_t min_data_in_leaf = config_->min_data_in_leaf;
   const double min_sum_hess = config_->min_sum_hessian_in_leaf;
 
@@ -2453,6 +2640,10 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
       if (!hit || !hist_valid[static_cast<size_t>(lid)]) {
         h_ptr = build_leaf_hist(lid, all_used_bytree);
         hist_valid[static_cast<size_t>(lid)] = 1;
+      }
+      if (!uniform_positive_hess && !count_valid[static_cast<size_t>(lid)] && leaf_cnt[static_cast<size_t>(lid)] > 0) {
+        build_leaf_counts(lid);
+        count_valid[static_cast<size_t>(lid)] = 1;
       }
       if (u == 0) {
         for (int f = 0; f < num_features_; ++f) {
@@ -2528,12 +2719,18 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
         }
         const double sg = leaf_sum_g[static_cast<size_t>(lid)];
         const double sh = leaf_sum_h[static_cast<size_t>(lid)];
-        const double cnt_factor = (sh > kEpsilon) ? (static_cast<double>(lcnt) / sh) : 0.0;
         const hist_t* hdata = pool_bounded
                                   ? (level_hist_buf.data() + static_cast<size_t>(u) * per_leaf_hist_len +
                                      feat_hist_offsets[static_cast<size_t>(f)])
                                   : level_hists[static_cast<size_t>(u)][f].RawData();
         const size_t base = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
+        if (!uniform_positive_hess) {
+          const data_size_t* cdata =
+              leaf_bin_counts[static_cast<size_t>(lid)].data() + feat_cnt_offsets[static_cast<size_t>(f)];
+          for (int b = 0; b < num_bin; ++b) {
+            bin_c[base + static_cast<size_t>(b)] = cdata[b];
+          }
+        }
         double rest_g = sg;
         double rest_h = sh;
         data_size_t rest_c = lcnt;
@@ -2541,20 +2738,26 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           const int b = i + offset;
           const double g = static_cast<double>(GET_GRAD(hdata, i));
           const double h = static_cast<double>(GET_HESS(hdata, i));
-          const data_size_t c = static_cast<data_size_t>(std::max<int64_t>(0, Common::RoundInt(h * cnt_factor)));
           bin_g[base + static_cast<size_t>(b)] = g;
           bin_h[base + static_cast<size_t>(b)] = h;
-          bin_c[base + static_cast<size_t>(b)] = c;
+          if (uniform_positive_hess) {
+            const data_size_t c = static_cast<data_size_t>(std::max<int64_t>(0, Common::RoundInt(h / uniform_hess_val)));
+            bin_c[base + static_cast<size_t>(b)] = c;
+            if (offset == 1) {
+              rest_c = std::max<data_size_t>(0, rest_c - c);
+            }
+          }
           if (offset == 1) {
             rest_g -= g;
             rest_h -= h;
-            rest_c = std::max<data_size_t>(0, rest_c - c);
           }
         }
         if (offset == 1) {
           bin_g[base] = rest_g;
           bin_h[base] = std::max(0.0, rest_h);
-          bin_c[base] = rest_c;
+          if (uniform_positive_hess) {
+            bin_c[base] = rest_c;
+          }
         }
       }
 
@@ -3012,6 +3215,56 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
           build_leaf_hist(right_leaf, all_used_bytree);
           hist_valid[static_cast<size_t>(left_leaf)] = 1;
           hist_valid[static_cast<size_t>(right_leaf)] = 1;
+        }
+
+        // Maintain exact per-bin row counts via sibling subtraction (when not on uniform-Hessian fast path).
+        if (!uniform_positive_hess) {
+          const bool parent_cnt_hit =
+              count_valid[static_cast<size_t>(left_leaf)] &&
+              leaf_bin_counts[static_cast<size_t>(left_leaf)].size() == total_cnt_bins;
+          if (lc == 0 && rc == 0) {
+            leaf_bin_counts[static_cast<size_t>(left_leaf)].clear();
+            leaf_bin_counts[static_cast<size_t>(right_leaf)].clear();
+            count_valid[static_cast<size_t>(left_leaf)] = 0;
+            count_valid[static_cast<size_t>(right_leaf)] = 0;
+          } else if (lc == 0) {
+            if (parent_cnt_hit) {
+              leaf_bin_counts[static_cast<size_t>(right_leaf)] =
+                  std::move(leaf_bin_counts[static_cast<size_t>(left_leaf)]);
+            } else {
+              build_leaf_counts(right_leaf);
+            }
+            leaf_bin_counts[static_cast<size_t>(left_leaf)].clear();
+            count_valid[static_cast<size_t>(left_leaf)] = 0;
+            count_valid[static_cast<size_t>(right_leaf)] = 1;
+          } else if (rc == 0) {
+            if (!parent_cnt_hit) {
+              build_leaf_counts(left_leaf);
+            }
+            leaf_bin_counts[static_cast<size_t>(right_leaf)].clear();
+            count_valid[static_cast<size_t>(left_leaf)] = 1;
+            count_valid[static_cast<size_t>(right_leaf)] = 0;
+          } else if (parent_cnt_hit) {
+            const int smaller_leaf = (lc < rc) ? left_leaf : right_leaf;
+            const int larger_leaf = (lc < rc) ? right_leaf : left_leaf;
+            if (smaller_leaf == left_leaf) {
+              leaf_bin_counts[static_cast<size_t>(right_leaf)] =
+                  std::move(leaf_bin_counts[static_cast<size_t>(left_leaf)]);
+            }
+            build_leaf_counts(smaller_leaf);
+            data_size_t* larger_ptr = leaf_bin_counts[static_cast<size_t>(larger_leaf)].data();
+            const data_size_t* smaller_ptr = leaf_bin_counts[static_cast<size_t>(smaller_leaf)].data();
+            for (size_t i = 0; i < total_cnt_bins; ++i) {
+              larger_ptr[i] -= smaller_ptr[i];
+            }
+            count_valid[static_cast<size_t>(smaller_leaf)] = 1;
+            count_valid[static_cast<size_t>(larger_leaf)] = 1;
+          } else {
+            build_leaf_counts(left_leaf);
+            build_leaf_counts(right_leaf);
+            count_valid[static_cast<size_t>(left_leaf)] = 1;
+            count_valid[static_cast<size_t>(right_leaf)] = 1;
+          }
         }
       }
     }

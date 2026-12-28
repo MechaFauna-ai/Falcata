@@ -2227,6 +2227,34 @@ void GBDT::RefitTrees(
     tree_learner_->InitLinear(train_data_, max_leaves);
   }
 
+  // If CPU subset bagging had swapped the learner to a smaller subset dataset, restore the full
+  // training dataset/partition before refitting so ResetByLeafPred sees all num_data_ rows.
+  // Restore the active bag (both CUDA index-bagging and CPU subset-bagging) on exit so mid-window
+  // continued training after an in-place refit keeps using the sampler's active bag.
+  if (data_sample_strategy_ != nullptr && data_sample_strategy_->is_use_subset()) {
+    tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
+  }
+  struct RefitBagRestoreGuard {
+    GBDT* self;
+    ~RefitBagRestoreGuard() noexcept {
+      try {
+        if (self->data_sample_strategy_ == nullptr || self->tree_learner_ == nullptr) {
+          return;
+        }
+        if (self->data_sample_strategy_->is_use_subset()) {
+          self->data_sample_strategy_->SyncLearnerBag(self->tree_learner_.get());
+        } else if (self->config_ != nullptr && self->config_->device_type == std::string("cuda")) {
+          self->HandBagToTreeLearner();
+        }
+      } catch (...) {
+        // Never throw during stack unwinding.
+      }
+    }
+  } bag_restore_guard{this};
+
+  // Reset training score cleanly to init_score (or 0) so in-place refits do not accumulate on top of prior scores.
+  train_score_updater_->ResetToInitScore();
+
   // Training starts from the average (BoostFromAverage) and adds that score to the first iteration's trees
   // (Tree::AddBias, which also sets their shrinkage to 1). Refit started from score 0 instead, so those trees got a
   // full, unshrunk Newton step from 0 in place of "average + learning_rate * step": far off for log-link objectives
@@ -2290,9 +2318,11 @@ void GBDT::RefitTrees(
           train_score_updater_->AddScore(-init_score, tree_id);
         }
       }
-      const double rf_bias = RefitTreeBias(tree_id);
-      if (std::fabs(rf_bias) > kEpsilon) {
-        new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
+      if (!ApplyRefitTreePostProcess(old_tree, new_tree, tree_id)) {
+        const double rf_bias = RefitTreeBias(tree_id);
+        if (std::fabs(rf_bias) > kEpsilon) {
+          new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
+        }
       }
       if (new_tree->num_leaves() <= 1 && !new_tree->is_linear()) {
         // the CPU learner skips single-leaf trees, and without their score every later tree repeats the same step
@@ -2306,6 +2336,7 @@ void GBDT::RefitTrees(
       objective_function_->OnCommitIter();
     }
   }
+  FinalizeRefitTrees(num_iterations);
   InvalidateFlatForest();
   SyncCEGBUsedFeaturesFromModels(false);
 }

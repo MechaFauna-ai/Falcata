@@ -598,6 +598,13 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
   }
 
+  const uint8_t* host_row_mult() const {
+    if (!has_row_mult_ || host_row_mult_.empty()) {
+      return nullptr;
+    }
+    return host_row_mult_.data();
+  }
+
   const uint8_t* host_effective_row_mult() const {
     if (!has_row_mult_) {
       return nullptr;
