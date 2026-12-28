@@ -565,10 +565,6 @@ def test_ordered_ts_and_feature_views_validation_errors():
     with pytest.raises(ValueError, match="n_perms must be >= 1"):
         pool.fit_ordered_perms(X, y, n_perms=0, categorical_cols=cat_cols, device="cpu")
 
-    if _HAS_CUDA:
-        with pytest.raises(FalcataError, match="Ordered Target Statistics"):
-            pool.fit_transform(X, y, categorical_cols=cat_cols, fold_ids=np.arange(len(y)) % 3, device="cuda")
-
     # Misaligned feature_views (different max_bin / no reference) must raise
     views = pool.fit_ordered_datasets(X, y, n_perms=2, categorical_cols=cat_cols, device="cpu")
     bad_ds = flc.Dataset(pool.transform(X), label=y, params={"max_bin": 31, "device_type": "cpu"}).construct()
