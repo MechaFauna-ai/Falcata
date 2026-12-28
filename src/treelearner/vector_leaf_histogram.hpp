@@ -202,6 +202,9 @@ class VectorHistogramBuilder {
       buffer->resize(size);
       return false;
     }
+    if (!pool_.empty()) {
+      pool_.pop_back();  // too small: the new buffer takes its place, now that trees need more bins
+    }
     *buffer = std::vector<double>(size);
     return true;
   }
