@@ -1093,10 +1093,13 @@ void Metadata::SetWeightsFromIterator(It first, It last) {
     weights_.clear();
     num_weights_ = 0;
     has_non_finite_weight_ = 0;
+    // the ranking metrics averaged the queries with the cleared weights
+    query_weights_.clear();
     #ifdef USE_CUDA
     if (cuda_metadata_ != nullptr) {
       // the device copy too: CUDA objectives and metrics kept training with the cleared weights
       cuda_metadata_->SetWeights(nullptr, 0);
+      cuda_metadata_->SetQueryWeights(nullptr, 0);
     }
     #endif  // USE_CUDA
     return;
@@ -1125,6 +1128,7 @@ void Metadata::SetWeightsFromIterator(It first, It last) {
   #ifdef USE_CUDA
   if (cuda_metadata_ != nullptr) {
     cuda_metadata_->SetWeights(weights_.data(), weights_.size());
+    cuda_metadata_->SetQueryWeights(query_weights_.data(), static_cast<data_size_t>(query_weights_.size()));
   }
   #endif  // USE_CUDA
 }

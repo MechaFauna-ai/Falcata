@@ -485,13 +485,20 @@ class CUDADataPartition: public NCCLInfo {
   // Materialize contiguous per-leaf row index windows (cuda_data_indices_, cuda_leaf_num_data_,
   // cuda_leaf_data_start_, cuda_leaf_data_end_) from cuda_data_index_to_leaf_index_ on GPU,
   // and populate the host leaf_num_data / leaf_data_start vectors (for RenewTreeOutput / oblivious trees).
+  // Without keep_row_order the order of a leaf's rows changes from run to run, and so does the last bit of a
+  // floating-point sum over them; with it the rows keep the order they have in the data or in the bag.
   void PartitionFromLeafMap(int num_leaves, cudaStream_t stream,
                             std::vector<data_size_t>* host_leaf_num_data,
-                            std::vector<data_size_t>* host_leaf_data_start);
+                            std::vector<data_size_t>* host_leaf_data_start,
+                            bool keep_row_order = false);
+
+  /*! \brief Sort `count` device row indices in ascending order in place (used for deterministic ancestor renewal). */
+  void SortRowIndicesInPlace(data_size_t* device_indices, data_size_t count, cudaStream_t stream);
 
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
-    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;
+    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+    bool deterministic) const;
 
   data_size_t root_num_data() const {
     if (use_bagging_) {
@@ -572,6 +579,19 @@ class CUDADataPartition: public NCCLInfo {
    *  FinishSplitBatch(num_splits) bit-for-bit */
   void ReadPrefetchedSplitBatch(const int num_splits, std::vector<int>* out) const;
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
+
+  /*! \brief Undo a classic per-split partition whose left or right child has 0 real rows.
+   *  Restores leaf_num_data / leaf_data_start / leaf_data_end, histogram pool slot, leaf map,
+   *  and decrements cur_num_leaves_ so the parent leaf remains intact without committing a split. */
+  void UndoEmptySplit(int left_leaf_index,
+                      int right_leaf_index,
+                      data_size_t orig_num_data,
+                      data_size_t orig_data_start,
+                      bool restore_hist_from_right);
+
+  /*! \brief Reset data partition back to the root leaf for a classic per-split retry
+   *  (restoring bag order if bagging is active, and clearing any pending map-only state). */
+  void ResetForClassicRetry();
 
   /*! \brief the stream the batched apply kernels run on */
   cudaStream_t apply_stream() const { return cuda_streams_[0]; }
@@ -782,7 +802,8 @@ class CUDADataPartition: public NCCLInfo {
 
   void LaunchReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
-    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;
+    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+    bool deterministic) const;
 
   // Host memory
 
@@ -880,6 +901,9 @@ class CUDADataPartition: public NCCLInfo {
   CUDAVector<data_size_t> cuda_block_data_to_right_offset_;
   /*! \brief buffer for splitting data indices, will be copied back to cuda_data_indices_ after split */
   CUDAVector<data_size_t> cuda_out_data_indices_in_leaf_;
+  /*! \brief PartitionFromLeafMap with keep_row_order: the leaf of each row, twice, and the sort's scratch */
+  CUDAVector<uint16_t> cuda_leaf_sort_keys_;
+  CUDAVector<char> cuda_leaf_sort_scratch_;
   /*! \brief cuda_plan key partition_pack_gh: parallel ping-pong partition-ordered quantized (grad, hess) buffers
    *  (lazily allocated only when quantized partition_pack_gh is active), swapped in lockstep with cuda_data_indices_ */
   CUDAVector<int32_t> cuda_leaf_gh_;
@@ -964,6 +988,9 @@ class CUDADataPartition: public NCCLInfo {
   /*! \brief per-split smaller-child size of the current level's batched apply
    *  (see level_smaller_leaf_counts()) */
   CUDAVector<data_size_t> cuda_level_smaller_counts_;
+
+  /*! \brief per-leaf partial gradient and hessian sums for deterministic leaf renewal (lazily sized) */
+  mutable CUDAVector<double> cuda_renew_leaf_partials_;
 
   // dataset information
   /*! \brief number of data in training set, for initialization of cuda_leaf_num_data_ and cuda_leaf_data_end_ */

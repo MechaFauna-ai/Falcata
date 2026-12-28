@@ -16,6 +16,8 @@
 #include <Falcata/falcata_plan.h>
 #include <Falcata/tree.h>
 
+#include <cub/device/device_radix_sort.cuh>
+
 #include <algorithm>
 #include <vector>
 
@@ -2134,6 +2136,78 @@ __global__ void CollapseLeafWindowsKernel(
   }
 }
 
+__global__ void UndoEmptySplitMetaKernel(
+  const int left_leaf_index,
+  const int right_leaf_index,
+  const data_size_t orig_num_data,
+  const data_size_t orig_data_start,
+  const bool restore_hist_from_right,
+  data_size_t* cuda_leaf_num_data,
+  data_size_t* cuda_leaf_data_start,
+  data_size_t* cuda_leaf_data_end,
+  hist_t** cuda_hist_pool) {
+  cuda_leaf_num_data[left_leaf_index] = orig_num_data;
+  cuda_leaf_data_start[left_leaf_index] = orig_data_start;
+  cuda_leaf_data_end[left_leaf_index] = orig_data_start + orig_num_data;
+  cuda_leaf_num_data[right_leaf_index] = 0;
+  cuda_leaf_data_start[right_leaf_index] = orig_data_start;
+  cuda_leaf_data_end[right_leaf_index] = orig_data_start;
+  if (restore_hist_from_right) {
+    cuda_hist_pool[left_leaf_index] = cuda_hist_pool[right_leaf_index];
+  }
+}
+
+void CUDADataPartition::UndoEmptySplit(
+    const int left_leaf_index,
+    const int right_leaf_index,
+    const data_size_t orig_num_data,
+    const data_size_t orig_data_start,
+    const bool restore_hist_from_right) {
+  if (indices_copy_done_event_ != nullptr) {
+    CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], indices_copy_done_event_, 0));
+  }
+  UndoEmptySplitMetaKernel<<<1, 1, 0, cuda_streams_[0]>>>(
+      left_leaf_index,
+      right_leaf_index,
+      orig_num_data,
+      orig_data_start,
+      restore_hist_from_right,
+      cuda_leaf_num_data_.RawData(),
+      cuda_leaf_data_start_.RawData(),
+      cuda_leaf_data_end_.RawData(),
+      cuda_hist_pool_.RawData());
+  if (orig_num_data > 0) {
+    CollapseLeafWindows({{orig_data_start, orig_num_data, left_leaf_index}});
+  }
+  SynchronizeCUDAStream(cuda_streams_[0], __FILE__, __LINE__);
+  if (cur_num_leaves_ > 1) {
+    --cur_num_leaves_;
+  }
+}
+
+void CUDADataPartition::ResetForClassicRetry() {
+  pending_post_prune_new_leaves_ = 0;
+  post_prune_leaf_map_active_ = false;
+  pending_gap_block_dim_ = 0;
+  pending_device_level_role_undo_ = false;
+  level_partition_pending_ = false;
+  level_shared_gaps_valid_ = false;
+  leaf_gh_valid_ = false;
+  cur_num_leaves_ = 1;
+  if (use_bagging_) {
+    RestoreBagOrder();
+    if (!leaf_map_zero_dead_) {
+      LaunchFillDataIndexToLeafIndex();
+    }
+  }
+  BeforeTrain();
+  if (exec_stream_ != nullptr) {
+    SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+  } else {
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+  }
+}
+
 void CUDADataPartition::CollapseLeafWindows(const std::vector<CUDACollapseWindow>& windows) {
   EnsureLevelPartitioned();  // cuda_plan key final_map_only
   level_shared_gaps_valid_ = false;  // cuda_plan key gap_copy_once: writes outside the batched level apply
@@ -3676,10 +3750,12 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
 
 // Multi-block-per-leaf reduction: each leaf is covered by RENEW_BLOCKS_PER_LEAF
 // blocks so that shallow trees (few leaves) still saturate the GPU. Blocks
-// grid-stride over their leaf's data slice and atomicAdd their partial sum
-// into the (pre-zeroed) leaf buffers. Double summation is not associative, so
-// the reduced value can differ in the last ULPs from the single-block version;
-// this only affects quant_train_renew_leaf runs, which carry no md5 lock.
+// grid-stride over their leaf's data slice in a fixed order and reduce with
+// ShuffleReduceSum. When DETERMINISTIC is true, each block writes its partial
+// sum to a dedicated slot and SumRenewLeafPartialsKernel sums the slots in
+// ascending block index order so results are bit-identical across runs. When
+// DETERMINISTIC is false, blocks atomicAdd directly into the zeroed leaf buffers.
+template <bool DETERMINISTIC>
 __global__ void RenewDiscretizedTreeLeavesKernel(
   const score_t* gradients,
   const score_t* hessians,
@@ -3708,9 +3784,37 @@ __global__ void RenewDiscretizedTreeLeavesKernel(
   __syncthreads();
   sum_hessians = ShuffleReduceSum<double>(sum_hessians, shared_mem_buffer, blockDim.x);
   if (threadIdx.x == 0) {
-    atomicAdd(leaf_grad_stat_buffer + leaf_index, sum_gradients);
-    atomicAdd(leaf_hess_stat_buffer + leaf_index, sum_hessians);
+    if constexpr (DETERMINISTIC) {
+      const size_t slot = static_cast<size_t>(leaf_index) * RENEW_BLOCKS_PER_LEAF + static_cast<size_t>(block_in_leaf);
+      leaf_grad_stat_buffer[slot] = sum_gradients;
+      leaf_hess_stat_buffer[slot] = sum_hessians;
+    } else {
+      atomicAdd(leaf_grad_stat_buffer + leaf_index, sum_gradients);
+      atomicAdd(leaf_hess_stat_buffer + leaf_index, sum_hessians);
+    }
   }
+}
+
+__global__ void SumRenewLeafPartialsKernel(
+  const int num_leaves,
+  const double* __restrict__ partial_grad,
+  const double* __restrict__ partial_hess,
+  double* __restrict__ leaf_grad_stat_buffer,
+  double* __restrict__ leaf_hess_stat_buffer) {
+  const int leaf_index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (leaf_index >= num_leaves) {
+    return;
+  }
+  const size_t base = static_cast<size_t>(leaf_index) * RENEW_BLOCKS_PER_LEAF;
+  double sum_gradients = 0.0;
+  double sum_hessians = 0.0;
+  #pragma unroll
+  for (int block_in_leaf = 0; block_in_leaf < RENEW_BLOCKS_PER_LEAF; ++block_in_leaf) {
+    sum_gradients += partial_grad[base + static_cast<size_t>(block_in_leaf)];
+    sum_hessians += partial_hess[base + static_cast<size_t>(block_in_leaf)];
+  }
+  leaf_grad_stat_buffer[leaf_index] = sum_gradients;
+  leaf_hess_stat_buffer[leaf_index] = sum_hessians;
 }
 
 __global__ void GatherLeafPredKernel(const int* leaf_pred, const size_t stride, const data_size_t num_data, int* out) {
@@ -3730,13 +3834,44 @@ void CUDADataPartition::LaunchGatherLeafPred(const int* cuda_leaf_pred, size_t s
 
 void CUDADataPartition::LaunchReduceLeafGradStat(
   const score_t* gradients, const score_t* hessians,
-  CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const {
+  CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+  bool deterministic) const {
   const int num_leaves = tree->num_leaves();
+  if (num_leaves <= 0) {
+    return;
+  }
+  const int num_blocks = num_leaves * RENEW_BLOCKS_PER_LEAF;
+  if (deterministic) {
+    const size_t stride = static_cast<size_t>(num_leaves) * RENEW_BLOCKS_PER_LEAF;
+    const size_t needed = 2 * stride;
+    if (cuda_renew_leaf_partials_.Size() < needed) {
+      if (cuda_renew_leaf_partials_.Size() > 0) {
+        SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+      }
+      const size_t alloc_elems = std::max(needed, 2 * static_cast<size_t>(num_leaves_) * RENEW_BLOCKS_PER_LEAF);
+      cuda_renew_leaf_partials_.ResizeDiscard(alloc_elems);
+    }
+    double* partial_grad = cuda_renew_leaf_partials_.RawData();
+    double* partial_hess = partial_grad + stride;
+    RenewDiscretizedTreeLeavesKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
+      gradients,
+      hessians,
+      cuda_data_indices_.RawData(),
+      cuda_leaf_data_start_.RawData(),
+      cuda_leaf_num_data_.RawData(),
+      partial_grad,
+      partial_hess,
+      tree->cuda_leaf_value_ref());
+    constexpr int kSumPartialsBlockSize = 256;
+    const int sum_blocks = (num_leaves + kSumPartialsBlockSize - 1) / kSumPartialsBlockSize;
+    SumRenewLeafPartialsKernel<<<sum_blocks, kSumPartialsBlockSize, 0, exec_stream_>>>(
+      num_leaves, partial_grad, partial_hess, leaf_grad_stat_buffer, leaf_hess_state_buffer);
+    return;
+  }
   // atomicAdd accumulation requires zeroed buffers
   SetCUDAMemoryAsync<double>(leaf_grad_stat_buffer, 0, static_cast<size_t>(num_leaves), exec_stream_, __FILE__, __LINE__);
   SetCUDAMemoryAsync<double>(leaf_hess_state_buffer, 0, static_cast<size_t>(num_leaves), exec_stream_, __FILE__, __LINE__);
-  const int num_blocks = num_leaves * RENEW_BLOCKS_PER_LEAF;
-  RenewDiscretizedTreeLeavesKernel<<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
+  RenewDiscretizedTreeLeavesKernel<false><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
     gradients,
     hessians,
     cuda_data_indices_.RawData(),
@@ -3785,13 +3920,29 @@ __global__ void ScatterRowsPerLeafFromMapKernel(
   }
 }
 
+__global__ void GatherRowsAndLeavesKernel(
+    const data_size_t* used_indices,
+    const int* row_to_leaf,
+    const data_size_t num_used,
+    uint16_t* out_leaves,
+    data_size_t* out_indices) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_used) {
+    return;
+  }
+  const data_size_t row = (used_indices != nullptr) ? used_indices[idx] : idx;
+  out_leaves[idx] = static_cast<uint16_t>(row_to_leaf[row]);
+  out_indices[idx] = row;
+}
+
 }  // namespace
 
 void CUDADataPartition::PartitionFromLeafMap(
     const int num_leaves,
     cudaStream_t stream,
     std::vector<data_size_t>* host_leaf_num_data,
-    std::vector<data_size_t>* host_leaf_data_start) {
+    std::vector<data_size_t>* host_leaf_data_start,
+    const bool keep_row_order) {
   CHECK_GT(num_leaves, 0);
   CHECK(!post_prune_leaf_map_active_);
   const data_size_t num_used = use_bagging_ ? num_used_indices_ : num_data_;
@@ -3838,7 +3989,44 @@ void CUDADataPartition::PartitionFromLeafMap(
   // Initialize cuda_leaf_data_end_ to starts; scatter increments each entry to starts[l] + counts[l].
   CopyFromHostToCUDADeviceAsync<data_size_t>(
       cuda_leaf_data_end_.RawData(), starts.data(), n_leaves, stream, __FILE__, __LINE__);
-  if (num_used > 0) {
+  std::vector<data_size_t> ends;
+  if (num_used > 0 && keep_row_order) {
+    // a stable sort of the rows by leaf (the count above checked that every row has one)
+    CHECK_LE(num_leaves, 1 << 16);
+    int key_bits = 1;
+    while ((1 << key_bits) < num_leaves) {
+      ++key_bits;
+    }
+    const size_t n = static_cast<size_t>(num_used);
+    if (cuda_leaf_sort_keys_.Size() < 2 * n) {
+      cuda_leaf_sort_keys_.ResizeDiscard(2 * n);
+    }
+    const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
+    GatherRowsAndLeavesKernel<<<blocks, kBlock, 0, stream>>>(
+        used_ptr, cuda_data_index_to_leaf_index_.RawDataReadOnly(), num_used,
+        cuda_leaf_sort_keys_.RawData(), cuda_out_data_indices_in_leaf_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    cub::DoubleBuffer<uint16_t> keys(cuda_leaf_sort_keys_.RawData(), cuda_leaf_sort_keys_.RawData() + n);
+    cub::DoubleBuffer<data_size_t> rows(cuda_out_data_indices_in_leaf_.RawData(), cuda_data_indices_.RawData());
+    size_t scratch_bytes = 0;
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        nullptr, scratch_bytes, keys, rows, num_used, 0, key_bits, stream));
+    if (cuda_leaf_sort_scratch_.Size() < scratch_bytes) {
+      cuda_leaf_sort_scratch_.ResizeDiscard(scratch_bytes);
+    }
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        cuda_leaf_sort_scratch_.RawData(), scratch_bytes, keys, rows, num_used, 0, key_bits, stream));
+    if (rows.Current() != cuda_data_indices_.RawData()) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          cuda_data_indices_.RawData(), rows.Current(), n * sizeof(data_size_t), cudaMemcpyDeviceToDevice, stream));
+    }
+    ends.resize(n_leaves);
+    for (size_t l = 0; l < n_leaves; ++l) {
+      ends[l] = starts[l] + counts[l];
+    }
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        cuda_leaf_data_end_.RawData(), ends.data(), n_leaves, stream, __FILE__, __LINE__);
+  } else if (num_used > 0) {
     const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
     ScatterRowsPerLeafFromMapKernel<<<blocks, kBlock, 0, stream>>>(
         used_ptr, cuda_data_index_to_leaf_index_.RawDataReadOnly(),
@@ -3868,6 +4056,30 @@ void CUDADataPartition::PartitionFromLeafMap(
     }
     std::fill(host_leaf_data_start->begin(), host_leaf_data_start->end(), 0);
     std::copy(starts.begin(), starts.end(), host_leaf_data_start->begin());
+  }
+}
+
+void CUDADataPartition::SortRowIndicesInPlace(data_size_t* device_indices, const data_size_t count,
+                                              cudaStream_t stream) {
+  if (count <= 1) {
+    return;
+  }
+  const size_t n = static_cast<size_t>(count);
+  if (cuda_out_data_indices_in_leaf_.Size() < n) {
+    cuda_out_data_indices_in_leaf_.ResizeDiscard(n);
+  }
+  cub::DoubleBuffer<data_size_t> keys(device_indices, cuda_out_data_indices_in_leaf_.RawData());
+  size_t scratch_bytes = 0;
+  CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortKeys(nullptr, scratch_bytes, keys, count, 0,
+                                                      sizeof(data_size_t) * 8, stream));
+  if (cuda_leaf_sort_scratch_.Size() < scratch_bytes) {
+    cuda_leaf_sort_scratch_.ResizeDiscard(scratch_bytes);
+  }
+  CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortKeys(cuda_leaf_sort_scratch_.RawData(), scratch_bytes, keys, count, 0,
+                                                      sizeof(data_size_t) * 8, stream));
+  if (keys.Current() != device_indices) {
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(device_indices, keys.Current(), n * sizeof(data_size_t),
+                                         cudaMemcpyDeviceToDevice, stream));
   }
 }
 

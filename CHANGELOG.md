@@ -5,6 +5,15 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## Unreleased
+
+- Fixed: an ensemble fit on the CPU kept every member's histograms at the same
+  time and could need tens of GiB (`DiverseEnsemble` on 12,000 rows: over
+  48 GiB). The members now share one set of buffers, one per histogram slot,
+  each as large as the widest member using it needs (a wide member with few
+  leaves beside a narrow one with many can need more than either alone). Models
+  are unchanged.
+
 ## [1.5.0] - 2026-12-24
 
 - Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,
@@ -51,6 +60,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - New objective `ordinal_cdf` for zero-inflated, heavy-tailed or censored
   targets: one binary loss per label threshold, monotone tail probabilities and
   an expected value (`Booster.predict_ordinal_mean`), on CPU, CUDA, and Metal.
+- Fixed: CUDA fits with `quant_train_renew_leaf=True` and `deterministic=True`
+  could produce different models across identical runs because the leaf-renewal
+  block partial sums were added with floating-point `atomicAdd`. With
+  `deterministic=True`, the partial sums are now added in a fixed order, so
+  those models can change once in their last bits; runs without
+  `deterministic=True` are unchanged.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
 - Fixed: random forests with ranger's rules (`falcata.ranger`, `rules="ranger"`)
@@ -61,6 +76,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   with ranger's rules when `mtry` is below the number of features (without
   `split_select_weights`), and otherwise (`FalcataRandomForest*`,
   `FalcataExtraTrees*`) when there are more than 16 features.
+- Fixed: on the CPU, `deterministic=True` still ran a timing test to choose between
+  column-wise and row-wise histograms unless `force_col_wise` or `force_row_wise` was
+  set, so identical runs (and ensemble members) could pick different layouts and
+  produce different models. With `deterministic=True` and neither setting given, CPU
+  training now selects column-wise histograms directly without timing (an explicit
+  choice still wins, and runs without `deterministic=True` keep the timing test).
+  CPU models trained with `deterministic=True` and no explicit layout can change once.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.
@@ -75,6 +97,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   the sum of two L2 models, one of the target clipped to `[-c, c]` and one of the
   excess (`FLC_EnsembleTrainGroupEx`). No preset adds it, and the merged model is an
   ordinary booster.
+- Fixed: `Dataset.set_weight(None)`, and weights that are all 1, had no effect on a
+  Dataset that was already constructed: training kept the old weights. Removing the
+  weights now also removes the query weights that ranking metrics use.
+- Fixed: `FalcataClassifier.fit` did not encode the labels in `eval_y` as it encodes `y`.
+  With labels other than `0..K-1` the validation metrics were wrong, or `fit` failed.
 - New: `metric="pearson"`, the weighted Pearson correlation over all rows, on CPU,
   CUDA, and Metal (evaluated on the CPU on Metal), and the regression ensemble
   selectors `"pearson_best"`, `"pearson_top_k"` and `"pearson_blend"`
@@ -84,6 +111,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   alone or with `batch_mode="by_family"` than next to other families. It now gets the
   seeds of the latter, so DART families trained alone give different models, unless
   `drop_seed` is set.
+- Fixed: `bagging_seed`, `feature_fraction_seed` and `extra_seed` of a `ModelSpec` had
+  no effect when its family was trained alone or with `batch_mode="by_family"`.
+- Fixed: `early_stopping_min_delta` was ignored for `DiverseEnsemble` families that are
+  trained one fold at a time, such as `linear_tree`, and for multiclass.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
@@ -189,6 +220,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   objective, CUDA training computed metrics from scores that were not converted
   back. Reported values were wrong and early stopping could pick another iteration
   (#1342). `predict()` was correct for a given number of trees.
+- Faster `FeaturePool` fits with the sparse SVD (`svd_rank > 0`), on every device:
+  its CPU orthonormalization reads contiguous columns. Pools and models are
+  byte-identical.
 - Whole-device zero-sync execution for eligible CUDA oblivious trees, 16-bit
   multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
   RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch
@@ -212,6 +246,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - `tree_mode=vector_leaf` multi-target training supports `monotone_constraints`
   (method `basic`, with `monotone_penalty`) and `interaction_constraints` on
   CPU and CUDA (part of #1075). A constraint holds for every target.
+- `tree_mode=vector_leaf` multi-target training supports `tree_growth=oblivious` on
+  the CPU and CUDA (one GPU).
 - **Models that change & upgrade notes:** existing `DiverseEnsemble` calls can
   select different candidates, transforms, and weights due to new on-by-default
   AutoML policies; explicit `quant_mode="auto", deterministic=True` on eligible

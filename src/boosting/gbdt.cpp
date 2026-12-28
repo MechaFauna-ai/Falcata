@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "../treelearner/serial_vector_leaf.hpp"
 #include "../treelearner/vector_leaf_reg.hpp"
 #if defined(USE_CUDA) || defined(USE_METAL)
 #include "../treelearner/cost_effective_gradient_boosting.hpp"
@@ -279,6 +280,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   CHECK_NOTNULL(train_data);
   config->CheckMultiGPUBoostingSupport();
   CheckSingleTargetLabels(objective_function, train_data, "training");
+  vector_leaf_cpu::CheckObliviousHessians(config, train_data->metadata());
   if (config->pgbm_leaf_variance && objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
     Log::Fatal("pgbm_leaf_variance=true is not supported for renewed-leaf objective '%s' "
                "(leaf outputs replace Newton steps with residual quantiles).",
@@ -381,6 +383,9 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     #endif  // USE_METAL
 
     // init tree learner
+    if (histogram_store_ != nullptr) {
+      tree_learner_->ShareHistogramStore(histogram_store_);
+    }
     tree_learner_->Init(train_data_, is_constant_hessian_);
     tree_learner_->SetForcedSplit(&forced_splits_json_);
   }
@@ -1141,6 +1146,64 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
     data_sample_strategy_->SetDisableSubsetBagging(true);
   }
   SyncCEGBUsedFeaturesFromModels(false);
+}
+
+GBDT::ScopedFirstIterRollbackGuard::~ScopedFirstIterRollbackGuard() {
+  if (!armed || owner == nullptr) {
+    return;
+  }
+  try {
+#ifdef USE_CUDA
+    if (owner->multiclass_trainer_ != nullptr) {
+      owner->multiclass_trainer_.reset();
+    }
+#endif  // USE_CUDA
+    while (!owner->models_.empty()) {
+      owner->PopModelTree();
+    }
+    owner->InvalidateFlatForest();
+    if (owner->train_score_updater_ != nullptr) {
+      owner->train_score_updater_->ResetToInitScore();
+    }
+    for (auto& score_updater : owner->valid_score_updater_) {
+      if (score_updater != nullptr) {
+        score_updater->ResetToInitScore();
+      }
+    }
+    owner->boost_from_average_bias_.clear();
+    owner->InvalidateGradientBatch();
+    owner->pgbm_init_var_ = 0.0;
+    if (nesterov_was_uninitialized && owner->nesterov_initialized_) {
+      owner->ResetNesterovState();
+    }
+    if (owner->objective_function_ != nullptr) {
+      owner->objective_function_->OnDiscardIter();
+    }
+    if (owner->data_sample_strategy_ != nullptr) {
+      owner->data_sample_strategy_->ResetAfterFailedFirstIter();
+    }
+    if (owner->tree_learner_ != nullptr) {
+      owner->tree_learner_->ResetAfterFailedFirstIter();
+    }
+    for (auto& vl : owner->feature_view_learners_) {
+      if (vl != nullptr) {
+        vl->ResetAfterFailedFirstIter();
+      }
+    }
+    owner->OnFirstIterRollback();
+  } catch (const std::exception& e) {
+    // Destructor may run during stack unwinding; never propagate from cleanup.
+    Log::Warning("Failed to complete first-iteration rollback cleanly: %s", e.what());
+  } catch (...) {
+    Log::Warning("Failed to complete first-iteration rollback cleanly (unknown exception).");
+  }
+}
+
+void GBDT::ScopedFirstIterRollbackGuard::Arm() {
+  if (!armed && owner != nullptr && owner->models_.empty()) {
+    armed = true;
+    nesterov_was_uninitialized = !owner->nesterov_initialized_;
+  }
 }
 
 GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : owner(gbdt) {
@@ -2005,6 +2068,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       return true;
     }
   }
+  // Declared before ScopedFeatureViewGuard so feature-view teardown restores train_data_
+  // and train_score_updater_->data() before first-iter rollback runs.
+  ScopedFirstIterRollbackGuard first_iter_guard(this);
   ScopedFeatureViewGuard feature_view_guard(this, iter_);
   const bool custom_objective = (gradients != nullptr && hessians != nullptr);
   if (custom_objective && config_->trees_per_gradient > 1) {
@@ -2035,6 +2101,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     // under trees_per_gradient > 1 the iterations of a batch share the gradients of its first
     if (gradient_batch_left_ == 0 || config_->trees_per_gradient == 1) {
       if (models_.empty()) {
+        first_iter_guard.Arm();
         boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
       }
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -2095,6 +2162,9 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     // use customized objective function
     // the check below fails unless objective=custom is provided in the parameters on Booster creation
     CHECK(objective_function_ == nullptr);
+    if (models_.empty()) {
+      first_iter_guard.Arm();
+    }
     if (config_->use_quantized_grad) {
       // Quantized training packs each hessian into an unsigned bit field (the 16-bit packed histograms and the
       // (grad << 32) | hess root sums), so a negative one silently corrupts the sums: a contiguous run of them gave
@@ -2221,6 +2291,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       OOBLossAfter();
       shrink_factors_.push_back(applied_shrink_factor);
     }
+    first_iter_guard.Dismiss();
     return done;
   }
   if (multiclass_trainer_ != nullptr) {
@@ -2239,6 +2310,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     } else {
       shrink_factors_.push_back(applied_shrink_factor);
     }
+    first_iter_guard.Dismiss();
     return done;
   }
   if (metal_multiclass_trainer_ != nullptr) {
@@ -2408,6 +2480,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       ++iter_;
       OOBLossAfter();
     }
+    first_iter_guard.Dismiss();
     return true;
   }
 
@@ -2492,6 +2565,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   iter_birth_views_.push_back(train_data_);
   ++iter_;
   OOBLossAfter();
+  first_iter_guard.Dismiss();
   return false;
 }
 
@@ -2981,16 +3055,15 @@ bool GBDT::TryTrainManyItersDecoupled(int num_iters, bool stop_on_empty_tree,
 
     std::vector<double> init_scores(static_cast<size_t>(num_tree_per_iteration_), 0.0);
     const bool is_first_iter_overall = models_.empty();
-    if (is_first_iter_overall) {
-      boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
-      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        init_scores[static_cast<size_t>(cur_tree_id)] = BoostFromAverage(cur_tree_id, true);
-        boost_from_average_bias_[static_cast<size_t>(cur_tree_id)] = init_scores[static_cast<size_t>(cur_tree_id)];
-      }
-    }
-
     std::vector<std::vector<std::unique_ptr<Tree>>> trees_by_iter;
     try {
+      if (is_first_iter_overall) {
+        boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);
+        for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+          init_scores[static_cast<size_t>(cur_tree_id)] = BoostFromAverage(cur_tree_id, true);
+          boost_from_average_bias_[static_cast<size_t>(cur_tree_id)] = init_scores[static_cast<size_t>(cur_tree_id)];
+        }
+      }
       multiclass_trainer_->TrainDecoupledRounds(
           sub_chunk, num_tree_per_iteration_, objective_function_, is_first_iter_overall,
           TreeShrinkage(), init_scores, train_score_updater_.get(),
@@ -3056,6 +3129,20 @@ bool GBDT::TryTrainManyItersDecoupled(int num_iters, bool stop_on_empty_tree,
       multiclass_trainer_.reset();
       if (models_.empty()) {
         boost_from_average_bias_.clear();
+        InvalidateGradientBatch();
+        pgbm_init_var_ = 0.0;
+        if (data_sample_strategy_ != nullptr) {
+          data_sample_strategy_->ResetAfterFailedFirstIter();
+        }
+        if (tree_learner_ != nullptr) {
+          tree_learner_->ResetAfterFailedFirstIter();
+        }
+        for (auto& vl : feature_view_learners_) {
+          if (vl != nullptr) {
+            vl->ResetAfterFailedFirstIter();
+          }
+        }
+        OnFirstIterRollback();
       }
       rebuild_scores_from_models();
       publish_progress();
@@ -3207,6 +3294,9 @@ bool GBDT::TrainOneIterMetalMulticlassConcurrent(const score_t* gradients, const
 
 bool GBDT::VectorTrainOneIter() {
   Common::FunctionTimer fun_timer("GBDT::TrainOneIter", global_timer);
+  // Declared before ScopedFeatureViewGuard so feature-view teardown restores train_data_
+  // and train_score_updater_->data() before first-iter rollback runs.
+  ScopedFirstIterRollbackGuard first_iter_guard(this);
   ScopedFeatureViewGuard feature_view_guard(this, iter_);
   CHECK_NOTNULL(objective_function_);
   CHECK_EQ(num_tree_per_iteration_, 1);
@@ -3217,6 +3307,7 @@ bool GBDT::VectorTrainOneIter() {
   const double applied_shrink_factor = ApplyModelShrinkage();
   std::vector<double> init_scores(static_cast<size_t>(leaf_value_dim_), 0.0);
   if (models_.empty()) {
+    first_iter_guard.Arm();
     boost_from_average_bias_.assign(static_cast<size_t>(leaf_value_dim_), 0.0);
     for (int k = 0; k < leaf_value_dim_; ++k) {
       init_scores[static_cast<size_t>(k)] = BoostFromAverage(k, true);
@@ -3343,11 +3434,13 @@ bool GBDT::VectorTrainOneIter() {
       iter_birth_views_.push_back(train_data_);
       ++iter_;  // the kept first iteration counts, as in TrainOneIter
     }
+    first_iter_guard.Dismiss();
     return true;
   }
   shrink_factors_.push_back(applied_shrink_factor);
   iter_birth_views_.push_back(train_data_);
   ++iter_;
+  first_iter_guard.Dismiss();
   return false;
 }
 
@@ -3902,6 +3995,12 @@ double GBDT::GetLowerBoundValue() const {
 
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
+  ResetTrainingDataForConfig(train_data, objective_function, training_metrics, config_.get());
+}
+
+void GBDT::ResetTrainingDataForConfig(const Dataset* train_data, const ObjectiveFunction* objective_function,
+                                      const std::vector<const Metric*>& training_metrics,
+                                      const Config* target_config) {
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
   ReleaseGrowthSlots();
@@ -3923,6 +4022,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
   }
   CheckSingleTargetLabels(objective_function, train_data, "training");
+  // here, before the new objective is taken and before its averages are added to the scores
+  vector_leaf_cpu::CheckObliviousHessians(target_config != nullptr ? target_config : config_.get(),
+                                          train_data->metadata());
   if (train_data != train_data_) {
     // the new training data is scored with every trained tree below, after GBDT has already taken the new
     // objective and data: check up front that every such tree can score a Dataset (trees merged in from a loaded
@@ -4271,6 +4373,7 @@ void GBDT::ResetConfig(const Config* config) {
   // apply when they exist.
   if (train_data_ != nullptr) {
     CheckPerFeatureParameters(*config, *train_data_);
+    vector_leaf_cpu::CheckObliviousHessians(config, train_data_->metadata());
   }
   if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() && !config->monotone_constraints.empty()) {
     Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());

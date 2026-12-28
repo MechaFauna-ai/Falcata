@@ -1902,12 +1902,14 @@ __global__ void PrepareLeafBestSplitInfo(const int smaller_leaf_index, const int
   int* cuda_best_split_info_buffer,
   const CUDASplitInfo* cuda_leaf_best_split_info) {
   const unsigned int threadIdx_x = blockIdx.x;
-  if (threadIdx_x == 0) {
-    cuda_best_split_info_buffer[0] = cuda_leaf_best_split_info[smaller_leaf_index].inner_feature_index;
-  } else if (threadIdx_x == 1) {
-    cuda_best_split_info_buffer[1] = cuda_leaf_best_split_info[smaller_leaf_index].threshold;
-  } else if (threadIdx_x == 2) {
-    cuda_best_split_info_buffer[2] = cuda_leaf_best_split_info[smaller_leaf_index].default_left;
+  if (smaller_leaf_index >= 0) {
+    if (threadIdx_x == 0) {
+      cuda_best_split_info_buffer[0] = cuda_leaf_best_split_info[smaller_leaf_index].inner_feature_index;
+    } else if (threadIdx_x == 1) {
+      cuda_best_split_info_buffer[1] = cuda_leaf_best_split_info[smaller_leaf_index].threshold;
+    } else if (threadIdx_x == 2) {
+      cuda_best_split_info_buffer[2] = cuda_leaf_best_split_info[smaller_leaf_index].default_left;
+    }
   }
   if (larger_leaf_index >= 0) {
     if (threadIdx_x == 3) {
@@ -1935,9 +1937,11 @@ void CUDABestSplitFinder::SyncLeafBestSplitToHost(
   std::vector<int> host_leaf_best_split_info_buffer(8, 0);
   SynchronizeCUDADevice(__FILE__, __LINE__);
   CopyFromCUDADeviceToHost<int>(host_leaf_best_split_info_buffer.data(), cuda_best_split_info_buffer_.RawData(), 8, __FILE__, __LINE__);
-  *smaller_leaf_best_split_feature = host_leaf_best_split_info_buffer[0];
-  *smaller_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[1]);
-  *smaller_leaf_best_split_default_left = static_cast<uint8_t>(host_leaf_best_split_info_buffer[2]);
+  if (smaller_leaf_index >= 0) {
+    *smaller_leaf_best_split_feature = host_leaf_best_split_info_buffer[0];
+    *smaller_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[1]);
+    *smaller_leaf_best_split_default_left = static_cast<uint8_t>(host_leaf_best_split_info_buffer[2]);
+  }
   if (larger_leaf_index >= 0) {
     *larger_leaf_best_split_feature = host_leaf_best_split_info_buffer[3];
     *larger_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[4]);
@@ -2054,9 +2058,11 @@ void CUDABestSplitFinder::LaunchFindBestFromAllSplitsKernel(
     CopyFromCUDADeviceToHost<int>(host_leaf_best_split_info_buffer.data(),
                                   cuda_best_split_info_buffer_.RawData(), 8, __FILE__, __LINE__);
   }
-  *smaller_leaf_best_split_feature = host_leaf_best_split_info_buffer[0];
-  *smaller_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[1]);
-  *smaller_leaf_best_split_default_left = static_cast<uint8_t>(host_leaf_best_split_info_buffer[2]);
+  if (smaller_leaf_index >= 0) {
+    *smaller_leaf_best_split_feature = host_leaf_best_split_info_buffer[0];
+    *smaller_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[1]);
+    *smaller_leaf_best_split_default_left = static_cast<uint8_t>(host_leaf_best_split_info_buffer[2]);
+  }
   if (larger_leaf_index >= 0) {
     *larger_leaf_best_split_feature = host_leaf_best_split_info_buffer[3];
     *larger_leaf_best_split_threshold = static_cast<uint32_t>(host_leaf_best_split_info_buffer[4]);

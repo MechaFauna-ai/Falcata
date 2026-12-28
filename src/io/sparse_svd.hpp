@@ -13,6 +13,19 @@
 namespace Falcata {
 
 /*!
+ * \brief Orthonormalize the columns of a row-major matrix in place (modified Gram-Schmidt, two passes).
+ *
+ * A column whose remaining squared norm is not finite or at most 1e-24 becomes all zeros.
+ * Allocates one temporary copy of the matrix.
+ *
+ * \param[in,out] mat Row-major matrix with ``rows * cols`` elements
+ * \param rows Number of rows
+ * \param cols Number of columns
+ * \return ``cols``
+ */
+int32_t OrthonormalizeRowMajor(std::vector<double>* mat, int64_t rows, int32_t cols);
+
+/*!
  * \brief Fit a strictly unsupervised, deterministic randomized Truncated SVD over the
  *        TF-IDF row-L2-normalized sparse indicator matrix of raw missingness flags,
  *        binary 0/1 indicators, and top-frequency categorical one-hot levels.

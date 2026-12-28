@@ -58,6 +58,17 @@ class SampleStrategy {
 
   virtual void ResetSampleConfig(const Config* config, bool is_change_dataset) = 0;
 
+  /*! \brief Restore row-sampling RNG streams after a failed first iteration before any trees are committed. */
+  virtual void ResetAfterFailedFirstIter() {
+    if (config_ != nullptr && !bagging_rands_.empty()) {
+      const data_size_t sample_count =
+          (config_->bagging_by_query && train_data_ != nullptr && train_data_->metadata().num_queries() > 0)
+              ? train_data_->metadata().num_queries()
+              : num_data_;
+      ResetBaggingRands(/*force=*/true, sample_count);
+    }
+  }
+
   struct BaggingStateSnapshot {
     std::vector<Random> bagging_rands;
     int bagging_rands_seed = 0;

@@ -334,3 +334,127 @@ def test_diverse_ensemble_v3_datetime_schema_order_and_max_defaults(device):
     # Pickle round-trip preserves datetime specs + FeaturePool v3 identically
     restored = pickle.loads(pickle.dumps(ens))
     np.testing.assert_allclose(restored.predict(df_sub[reordered_cols]), p1, rtol=1e-6, atol=1e-6)
+
+
+def test_diverse_ensemble_compression_auto_parses_raw_date_strings():
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(123)
+    n = 160
+    days = rng.integers(0, 500, size=n)
+    dates = [f"2024-{((int(d) // 28) % 12) + 1:02d}-{(int(d) % 28) + 1:02d}" for d in days]
+    base_df = pd.DataFrame(
+        {
+            "num0": rng.standard_normal(n).astype(np.float32),
+            "num1": rng.standard_normal(n).astype(np.float32),
+            "num2": rng.standard_normal(n).astype(np.float32),
+            "cat0": pd.Categorical([f"c_{k}" for k in rng.integers(0, 5, size=n)]),
+            "when": dates,
+        }
+    )
+    y = ((days > 250).astype(np.float32) + 0.8 * base_df["num0"].to_numpy() > 0.5).astype(np.float32)
+    bp = {"num_threads": 2, "deterministic": True, "force_col_wise": True}
+
+    # Raw object date strings (with and without categoricals), StringDtype, and explicit X_sample must parse & fit.
+    df_nocat = base_df.drop(columns=["cat0"])
+    df_strdtype = base_df.copy()
+    df_strdtype["when"] = pd.Series(dates, dtype="string")
+    for df_case, comp, comp_kw in (
+        (base_df, "auto", None),
+        (base_df, "lossless-encoding", None),
+        (df_nocat, "auto", None),
+        (df_strdtype, "auto", None),
+        (base_df, "auto", {"X_sample": base_df.iloc[:40]}),
+        (base_df, "dynamic", {"X_sample": base_df.iloc[:40], "device": "cpu"}),
+    ):
+        ens = flc.DiverseEnsemble(
+            task="binary",
+            preset="standard",
+            nfold=3,
+            num_boost_round=8,
+            early_stopping_rounds=4,
+            include_oblique=False,
+            include_linear_trees=False,
+            compression=comp,
+            compression_kwargs=comp_kw,
+            parse_datetimes="auto",
+            device_type="cpu",
+            base_params=bp,
+            seed=0,
+        ).fit(df_case, y)
+        assert ens.datetime_cols_parsed_ == ["when"]
+        preds = ens.predict(df_case.iloc[:20])
+        assert preds.shape == (20,)
+        assert np.all(np.isfinite(preds))
+        restored = pickle.loads(pickle.dumps(ens))
+        np.testing.assert_allclose(restored.predict(df_case.iloc[:20]), preds, rtol=1e-6, atol=1e-6)
+
+    # Categorical date strings stay unparsed under compression="auto" + parse_datetimes="auto".
+    df_cat_dt = base_df.copy()
+    df_cat_dt["when"] = pd.Categorical(dates)
+    ens_cat = flc.DiverseEnsemble(
+        task="binary",
+        preset="fast",
+        nfold=3,
+        num_boost_round=8,
+        early_stopping_rounds=4,
+        include_oblique=False,
+        include_linear_trees=False,
+        compression="auto",
+        parse_datetimes="auto",
+        device_type="cpu",
+        base_params=bp,
+        seed=0,
+    ).fit(df_cat_dt, y)
+    assert ens_cat.datetime_cols_parsed_ == []
+    assert np.all(np.isfinite(ens_cat.predict(df_cat_dt.iloc[:20])))
+
+    # Nested L2 evaluation must actually run and apply the same string-only datetime policy as outer fit.
+    n_nested = 320
+    days_n = rng.integers(0, 500, size=n_nested)
+    dates_n = [f"2024-{((int(d) // 28) % 12) + 1:02d}-{(int(d) % 28) + 1:02d}" for d in days_n]
+    df_mixed_dt = pd.DataFrame(
+        {
+            "num0": rng.standard_normal(n_nested).astype(np.float32),
+            "num1": rng.standard_normal(n_nested).astype(np.float32),
+            "num2": rng.standard_normal(n_nested).astype(np.float32),
+            "cat0": pd.Categorical([f"c_{k}" for k in rng.integers(0, 5, size=n_nested)]),
+            "when": dates_n,
+            "cat_when": pd.Categorical(dates_n),
+        }
+    )
+    y_nested = ((days_n > 250).astype(np.float32) + 0.8 * df_mixed_dt["num0"].to_numpy() > 0.5).astype(np.float32)
+    inner_clones: list[flc.DiverseEnsemble] = []
+    ens_nested = flc.DiverseEnsemble(
+        task="binary",
+        specs=[
+            flc.ModelSpec("d1a", {"max_depth": 1, "num_leaves": 2, "learning_rate": 0.1}),
+            flc.ModelSpec("d1b", {"max_depth": 2, "num_leaves": 4, "learning_rate": 0.08}),
+        ],
+        nfold=3,
+        num_boost_round=10,
+        early_stopping_rounds=4,
+        include_oblique=False,
+        include_linear_trees=False,
+        meta_learner="gbdt_residual",
+        l2_eval_mode="nested",
+        compression="auto",
+        parse_datetimes="auto",
+        device_type="cpu",
+        base_params=bp,
+        seed=0,
+    )
+    orig_clone = ens_nested._clone_for_nested_l2
+
+    def _spy_clone(*, inner_nfold: int, tr_idx: np.ndarray) -> flc.DiverseEnsemble:
+        inner = orig_clone(inner_nfold=inner_nfold, tr_idx=tr_idx)
+        inner_clones.append(inner)
+        return inner
+
+    ens_nested._clone_for_nested_l2 = _spy_clone  # type: ignore[method-assign]
+    ens_nested.fit(df_mixed_dt, y_nested)
+    assert ens_nested.l2_eval_mode_ == "nested"
+    assert len(inner_clones) == 3
+    for inner in inner_clones:
+        assert inner.datetime_cols_parsed_ == ["when"]
+    assert ens_nested.datetime_cols_parsed_ == ["when"]
+    assert np.all(np.isfinite(ens_nested.predict(df_mixed_dt.iloc[:20])))

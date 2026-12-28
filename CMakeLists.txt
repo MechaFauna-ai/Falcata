@@ -811,6 +811,7 @@ set(
       src/io/dataset.cpp
       src/metric/metric.cpp
       src/treelearner/feature_histogram_numerical.cpp
+      src/treelearner/serial_vector_leaf_oblivious.cpp
       src/io/tree.cpp
       src/objective/objective_function.cpp
       src/io/dataset_loader.cpp
@@ -977,6 +978,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_oblivious_tree.cu
+      src/treelearner/cuda/cuda_oblivious_vector_tree.cu
       src/treelearner/cuda/cuda_sparse_oblique.cu
       src/treelearner/cuda/cuda_era_tree.cu
       src/treelearner/cuda/cuda_piecewise_linear_tree.cu
@@ -1105,7 +1107,7 @@ if(USE_CUDA)
     "^src/("
     "(treelearner/cuda/(cuda_selective_r3|cuda_device_levels|cuda_single_gpu_tree_learner"
     "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2|cuda_sparse_oblique"
-    "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_ensemble_trainer)"
+    "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_oblivious_vector_tree|cuda_ensemble_trainer)"
     "|objective/cuda/(cuda_regression_objective|cuda_survival_objective)"
     "|metric/cuda/cuda_survival_metric"
     "|io/cuda/(cuda_tree|cuda_dense_binner|cuda_cat_ctr_fit|cuda_feature_pool_fit)"
@@ -1472,6 +1474,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_csc_row_iterator.cpp
       tests/cpp_tests/test_csr_csc_bounds_and_empty.cpp
       tests/cpp_tests/test_dataset_constructor_init.cpp
+      tests/cpp_tests/test_dataset_share_states.cpp
       tests/cpp_tests/test_dataset_subset.cpp
       tests/cpp_tests/test_ensemble_aggregate.cpp
       tests/cpp_tests/test_dense_bin.cpp
@@ -1534,6 +1537,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ensemble_planner.cpp
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_cuda_binary_vec_composite_fixes.cpp
+      tests/cpp_tests/test_gbdt_rollback_empty_split_pathsmooth.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_cross_fit_teacher.cpp
@@ -1560,6 +1564,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_serialize.cpp
       tests/cpp_tests/test_single_row.cpp
       tests/cpp_tests/test_small_node_search.cpp
+      tests/cpp_tests/test_sparse_svd.cpp
       tests/cpp_tests/test_sparse_text_construct.cpp
       tests/cpp_tests/test_split_info.cpp
       tests/cpp_tests/test_split_thresholds.cpp

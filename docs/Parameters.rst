@@ -436,9 +436,9 @@ Core Parameters
 
 -  ``deterministic`` :raw-html:`<a id="deterministic" title="Permalink to this parameter" href="#deterministic">&#x1F517;&#xFE0E;</a>`, default = ``false``, type = bool
 
-   -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request where automatic deterministic promotion skips quantization (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or sparse oblique splits — though explicit ``quant_mode=fixedpoint``/``stochastic`` supports forced splits, monotone/interaction constraints, and era splitting), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, and non-quantized or variable-Hessian multi-GPU reductions
+   -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says (except leaf-wise ``quant_train_renew_leaf=true``, ``lambdarank``, or ``honest=true`` with ``deterministic=false``, where ``deterministic=true`` enables fixed-order reductions): it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request where automatic deterministic promotion skips quantization (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or sparse oblique splits — though explicit ``quant_mode=fixedpoint``/``stochastic`` supports forced splits, monotone/interaction constraints, and era splitting), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, and non-quantized or variable-Hessian multi-GPU reductions
 
-   -  on ``cpu``, setting this to ``true`` should ensure the stable results when using the same data and the same parameters (and different ``num_threads``)
+   -  on ``cpu``, when neither ``force_col_wise`` nor ``force_row_wise`` is set, ``deterministic=true`` skips the timing test and selects column-wise histograms, removing layout-dependent run-to-run variation (an explicit ``force_col_wise=true`` or ``force_row_wise=true`` wins). For histogram accumulation, column-wise feature groups also avoid thread-count-dependent block splitting, whereas ``force_row_wise=true`` or sparse conflicting features bundled into a multi-value group partition rows by ``num_threads`` so results are repeatable for a fixed ``num_threads`` and can differ across thread counts. CPU objectives or samplers with unordered parallel reductions (such as ``survival_aft``, ``negbin_estimate_dispersion=true``, and ``data_sample_strategy=mvs``) can still vary across runs or thread counts
 
    -  when you use the different seeds, different Falcata versions, the binaries compiled by different compilers, or in different systems, the results are expected to be different
 
@@ -446,7 +446,7 @@ Core Parameters
 
    -  **Note**: setting this to ``true`` may slow down the training
 
-   -  **Note**: to avoid potential instability due to numerical issues, please set ``force_col_wise=true`` or ``force_row_wise=true`` when setting ``deterministic=true``
+   -  **Note**: on ``cpu``, ``deterministic=true`` fixes the histogram layout without setting ``force_col_wise=true`` or ``force_row_wise=true``; pass ``force_row_wise=true`` only if you explicitly want row-wise histograms
 
 Learning Control Parameters
 ---------------------------
@@ -465,7 +465,7 @@ Learning Control Parameters
 
       -  you want to reduce memory cost
 
-   -  **Note**: when both ``force_col_wise`` and ``force_row_wise`` are ``false``, Falcata will firstly try them both, and then use the faster one. To remove the overhead of testing set the faster one to ``true`` manually
+   -  **Note**: when both ``force_col_wise`` and ``force_row_wise`` are ``false`` (and ``deterministic`` is ``false``), Falcata will firstly try them both, and then use the faster one. To remove the overhead of testing set the faster one to ``true`` manually
 
    -  **Note**: this parameter cannot be used at the same time with ``force_row_wise``, choose only one of them
 
@@ -485,7 +485,7 @@ Learning Control Parameters
 
    -  **Note**: setting this to ``true`` will double the memory cost for Dataset object. If you have not enough memory, you can try setting ``force_col_wise=true``
 
-   -  **Note**: when both ``force_col_wise`` and ``force_row_wise`` are ``false``, Falcata will firstly try them both, and then use the faster one. To remove the overhead of testing set the faster one to ``true`` manually
+   -  **Note**: when both ``force_col_wise`` and ``force_row_wise`` are ``false`` (and ``deterministic`` is ``false``), Falcata will firstly try them both, and then use the faster one. To remove the overhead of testing set the faster one to ``true`` manually
 
    -  **Note**: this parameter cannot be used at the same time with ``force_col_wise``, choose only one of them
 
@@ -494,6 +494,10 @@ Learning Control Parameters
    -  max cache size in MB for historical histogram
 
    -  ``< 0`` means no limit
+
+   -  **Note**: a limit that holds fewer histograms than ``num_leaves`` can change the model: a histogram that left the cache is built again from the data instead of being subtracted from its parent's, which rounds differently
+
+   -  the limit is per model. The members of an ensemble on the CPU share one set of histogram buffers, one per cache slot, each as large as the widest member using that slot needs. A wide member with few leaves beside a narrow member with many can so need more than either alone
 
 -  ``max_depth`` :raw-html:`<a id="max_depth" title="Permalink to this parameter" href="#max_depth">&#x1F517;&#xFE0E;</a>`, default = ``-1``, type = int
 

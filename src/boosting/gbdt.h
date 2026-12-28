@@ -282,6 +282,10 @@ class GBDT : public GBDTBase {
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                          const std::vector<const Metric*>& training_metrics) override;
 
+  /*! \brief ResetTrainingData validated against an incoming config (used by Booster::ResetConfig before ResetConfig commits). */
+  void ResetTrainingDataForConfig(const Dataset* train_data, const ObjectiveFunction* objective_function,
+                                  const std::vector<const Metric*>& training_metrics, const Config* target_config);
+
   /*!
   * \brief Reset Boosting Config
   * \param gbdt_config Config for boosting
@@ -488,6 +492,9 @@ class GBDT : public GBDTBase {
 
   /*! \brief Restrict the underlying tree learner to a subset of raw features (empty clears restriction). */
   virtual void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask);
+
+  /*! \brief TreeLearner::ShareHistogramStore for the learner that Init creates. Call before Init. */
+  void ShareHistogramStore(std::shared_ptr<HistogramStore> store) { histogram_store_ = std::move(store); }
 
   /*! \brief Provide per-tree ColSampler samples for the next TrainOneIter (used by shared_feature_sampling on CPU). */
   void SetNextIterSharedFeatureSamples(const std::vector<std::vector<int>>& per_tree_samples) {
@@ -1378,6 +1385,8 @@ class GBDT : public GBDTBase {
   std::unique_ptr<Config> config_;
   /*! \brief Tree learner, will use this class to learn trees */
   std::unique_ptr<TreeLearner> tree_learner_;
+  /*! \brief Set by ShareHistogramStore, handed to the tree learner */
+  std::shared_ptr<HistogramStore> histogram_store_;
   /*! \brief Objective function */
   const ObjectiveFunction* objective_function_;
   /*! \brief Store and update training data's score */
@@ -1533,6 +1542,24 @@ class GBDT : public GBDTBase {
   #ifdef USE_CUDA
   CUDAVector<score_t> nesterov_raw_grad_cuda_;
   #endif  // USE_CUDA
+  /*! \brief Subclass hook invoked when the first iteration rolls back before any tree is committed. */
+  virtual void OnFirstIterRollback() {}
+
+  /*! \brief RAII helper that rolls back first-iteration state (BoostFromAverage score additions,
+   *  partial trees, Nesterov init, gradient batch) if TrainOneIter / VectorTrainOneIter throws before commit. */
+  struct ScopedFirstIterRollbackGuard {
+    GBDT* owner = nullptr;
+    bool armed = false;
+    bool nesterov_was_uninitialized = false;
+
+    explicit ScopedFirstIterRollbackGuard(GBDT* gbdt) : owner(gbdt) {}
+    ~ScopedFirstIterRollbackGuard();
+    void Arm();
+    void Dismiss() { armed = false; }
+    ScopedFirstIterRollbackGuard(const ScopedFirstIterRollbackGuard&) = delete;
+    ScopedFirstIterRollbackGuard& operator=(const ScopedFirstIterRollbackGuard&) = delete;
+  };
+
   /*! \brief RAII helper that activates feature_view_datasets_[iter % M] and its warm TreeLearner
    *  for the current boosting iteration without resetting or re-scoring train/valid scores. */
   struct ScopedFeatureViewGuard {

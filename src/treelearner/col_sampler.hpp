@@ -90,6 +90,11 @@ class ColSampler {
     random_ = rng;
   }
 
+  void ResetTreeIndex() {
+    tree_index_ = ~uint64_t{0};
+    ClearLevelSamples();
+  }
+
   void SetConfig(const Config* config) {
     InvalidatePeek();
     fraction_bytree_ = config->feature_fraction;

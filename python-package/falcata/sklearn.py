@@ -2186,6 +2186,24 @@ soft_labels : bool, optional (default=False)
 """,
     )
 
+    _encodes_eval_labels = True  # False for the part of a Dask model that knows the classes of one worker only
+
+    def _encode_eval_labels(self, labels: Any) -> Any:
+        """Encode evaluation labels like the training labels and refuse labels that training did not have."""
+        if not self._encodes_eval_labels:
+            return labels
+        encoded = self._le.transform(labels)
+        # LabelEncoder converts to the type of the classes first, which cuts "apple" to "a" and 1.5 to 1
+        given = np.asarray(labels).ravel()
+        classes = self._le.classes_
+        if classes.dtype.kind != "O" and given.dtype.kind == "O":
+            given = given.astype(str if classes.dtype.kind == "U" else np.float64)
+        if (given.dtype.kind in "biuf") != (classes.dtype.kind in "biuf"):
+            given, classes = given.astype(str), classes.astype(str)
+        if np.any(classes[encoded] != given):
+            raise ValueError("The evaluation labels contain previously unseen labels.")
+        return encoded
+
     def _fit_soft_labels(
         self,
         X: Any,
@@ -2396,7 +2414,12 @@ soft_labels : bool, optional (default=False)
                 if valid_x is X and valid_y is y:
                     valid_sets.append((valid_x, _y))
                 else:
-                    valid_sets.append((valid_x, self._le.transform(valid_y)))
+                    valid_sets.append((valid_x, self._encode_eval_labels(valid_y)))
+        if eval_X is not None and eval_y is not None:
+            if isinstance(eval_y, tuple):
+                eval_y = tuple(self._encode_eval_labels(valid_y) for valid_y in eval_y)
+            else:
+                eval_y = self._encode_eval_labels(eval_y)
 
         super().fit(
             X,

@@ -209,7 +209,8 @@ class CpuGradientDiscretizer {
                        bool copy_hess,
                        score_t* out_grad,
                        score_t* out_hess,
-                       int ef_slot_id = -1) {
+                       int ef_slot_id = -1,
+                       bool dequantize_hess = true) {
     last_hess_dequant_ = 0.0;
     if (num_data <= 0) {
       ++iter_;
@@ -547,7 +548,9 @@ class CpuGradientDiscretizer {
       }
       out_grad[ui] = static_cast<score_t>(static_cast<double>(q) * static_cast<double>(grad_dequant));
       if (!copy_hess && out_hess != nullptr) {
-        out_hess[ui] = static_cast<score_t>(static_cast<double>(qh) * static_cast<double>(hess_dequant));
+        out_hess[ui] = dequantize_hess
+            ? static_cast<score_t>(static_cast<double>(qh) * static_cast<double>(hess_dequant))
+            : static_cast<score_t>(qh);
       }
     }
 

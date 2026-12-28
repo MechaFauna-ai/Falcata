@@ -997,6 +997,11 @@ class CUDAHistogramConstructor {
     num_hist_planes_ = planes;
   }
 
+  /*! \brief false for a grower that keeps its own histograms (oblivious vector-leaf trees): the per-leaf slab, which
+   *  grows with leaves times planes, is then not allocated. Takes effect at the next Init(), ResetTrainingData() or
+   *  ResetConfig(). */
+  void SetKeepsLeafHistograms(const bool keeps) { keeps_leaf_histograms_ = keeps; }
+
   /*! \brief the training's max_depth, for nonquant_hist_cost's rule (levels per tree). Called before Init(); a
    *  later ResetConfig updates it without deciding again (like the fp32 layout, the choice is made at Init and at
    *  ResetTrainingData) */
@@ -1492,6 +1497,7 @@ class CUDAHistogramConstructor {
    *  the leaf-splits struct's hist_in_leaf), only the pool sizing and the
    *  per-slot zeroing scale by this. */
   int num_hist_planes_ = 1;
+  bool keeps_leaf_histograms_ = true;
   /*! \brief vector-leaf mode: the selected gradient plane carries no readable
    *  hessian (see SelectGradientPlane). Always false in scalar training, so the
    *  scalar construct instantiations are untouched. */
@@ -1572,6 +1578,7 @@ class CUDAHistogramConstructor {
   CUDAVector<uint32_t> cuda_feature_most_freq_bins_;
   /*! \brief CUDA histograms */
   CUDAVector<hist_t> cuda_hist_;
+  void ResizeLeafHistograms();
   /*! \brief the gradient buffer and size of the L2 access-policy window the construct streams hold (BeforeTrain) */
   const void* l2_window_base_ = nullptr;
   size_t l2_window_bytes_ = 0;

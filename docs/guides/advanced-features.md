@@ -344,7 +344,8 @@ booster = flc.train(params, dtrain, num_boost_round=500)
 - **CEGB & CatBoost penalty aliases**: Oblivious trees support CPU and CUDA Cost-Effective Gradient Boosting (`first_feature_use_penalties`, `per_object_feature_penalties`, `penalties_coefficient`; see Section 25 below).
 - **Quantized gradients & determinism on CUDA**: Fully supports `quant_mode="stochastic"` (`use_quantized_grad=True`), `quant_mode="fixedpoint"`, `quant_train_renew_leaf=True`, and `deterministic=True` (which automatically promotes unset or `"auto"` `quant_mode` to `quant_mode="fixedpoint"` for exact integer histograms, keyed per-level `feature_fraction_bynode`, deterministic exact leaf renewal, and bit-identical run-to-run reproducibility; with `honest=True`, `deterministic=True` selects ordered leaf reduction instead of FP64 atomics on CUDA). Setting `deterministic=True` with explicit `quant_mode="none"` is rejected because the non-quantized oblivious histogram kernel uses floating-point atomics.
 - Saved oblivious trees use standard binary tree representation so they load cleanly in `.txt` and `.falb` (as well as stock LightGBM for standard scalar oblivious trees).
-- **Current constraints**: Not compatible with `linear_tree=True`, `tree_mode="vector_leaf"`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, or `post_prune_gamma > 0`.
+- **Multi-target vector leaves**: with `tree_mode="vector_leaf"` one symmetric tree per round serves all targets, on the CPU and CUDA with one GPU. A level's split has the largest gain summed over its nodes and the searched targets. Regularization, `extra_trees`, `feature_fraction_bynode`, sketching, `target_weights`, bagging, `dart` and `rf` work as in leaf-wise vector-leaf trees. As in scalar oblivious trees, `extra_trees` draws the thresholds of numerical features only. CEGB penalties, `cat_random_search`, missing labels (`NaN`), `era_corr` and `era_sharpe` raise an error. On CUDA the sums are 64-bit fixed point, so models repeat exactly, also with `quant_mode="none"`.
+- **Current constraints**: Not compatible with `linear_tree=True`, `monotone_constraints`, `interaction_constraints`, `feature_contri`, or `post_prune_gamma > 0`.
 
 ---
 
@@ -431,7 +432,7 @@ preds = loaded.predict(X_test)
 - **Pairwise numeric interactions (v2/v3)**: diff, sum, product, safe/signed ratios, normalized diff, and `signed_log1p` diff scored via 2-fold out-of-sample histogram split gain (top-48 screening, nested K-fold consensus).
 - **Empirical-Bayes relative group-by aggregations (v2/v3)**: `mean`, `std`, `z_score`, `x - mean`, `x / (|mean| + std + 1e-3)` over categorical keys, low-cardinality integer dual-view keys (`enable_low_card_int_groupby=True`), or automatically synthesized 8-bin quantile pseudo-categoricals on compact all-numeric tables.
 - **Frequency encoding & row-wise statistics (v3)**: fold-clean frequency encoding (`max_freq_cols`, `min_freq_cardinality`) and row-wise numeric summaries (`enable_row_stats`).
-- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`.
+- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`. The decomposition is computed on the CPU for every `device`; `fit_transform` with `device="cuda"` projects the training rows on the GPU.
 
 ```python
 import falcata as flc

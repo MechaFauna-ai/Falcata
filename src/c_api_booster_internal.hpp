@@ -109,6 +109,9 @@ class Booster {
 
   void ResetTrainingData(const Dataset* train_data);
 
+  /*! \brief Keep the objective and metrics of a failed reset alive: GBDT may still point at them */
+  void KeepRejected(std::unique_ptr<ObjectiveFunction> objective, std::vector<std::unique_ptr<Metric>> metrics);
+
   static void CheckDatasetResetConfig(
       const Config& old_config,
       const std::unordered_map<std::string, std::string>& new_param);
