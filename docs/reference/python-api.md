@@ -382,6 +382,33 @@ Key methods on `DiverseEnsemble`: `fit(X, y, *, fold_ids=None, alphas=None)`, `s
 
 See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
 
+### `falcata.cross_fit_teacher` & `CrossFitTeacherResult`
+
+```python
+falcata.cross_fit_teacher(
+    X, y, Z,
+    *,
+    alpha,                          # share of the teacher in the targets, 0 to 1 (no default)
+    student_params=None,
+    teacher_params=None,
+    num_boost_round=100,
+    teacher_num_boost_round=100,
+    z_available=None,               # rows where Z was measured; None: all
+    weight=None,
+    groups=None,
+    fold_ids=None,                  # at least three folds
+    nfold=None,                     # None: 5
+    seed=0,
+    final_student=True,
+) -> CrossFitTeacherResult
+```
+
+Trains squared-loss students on `X` from labels mixed with a cross-fitted teacher on `[X, Z]`, where `Z` exists for
+training rows only (`FLC_CrossFitTeacherTrain`). The result holds `student` (trained on all rows), `fold_students`,
+`oof_predictions` in input row order, `fold_ids`, `outer_targets`, `final_targets` and `stats`. Early stopping, sparse
+matrices and other objectives are refused. See
+[Cross-fitted teachers](../guides/diverse-ensembles-automl.md#cross-fitted-teachers-with-training-only-features).
+
 ### `falcata.Ensemble`, `Bags`, `LogUniform`, `GroupKFold`, `TimeSeriesSplit` & Selection Helpers
 
 | Symbol | Signature | Description |

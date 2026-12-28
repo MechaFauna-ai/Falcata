@@ -25,6 +25,7 @@ Training API
     many_target_importance
     paired_group_bootstrap
     PairedBootstrapResult
+    cross_fit_teacher
 
 Scikit-learn API
 ----------------

@@ -428,6 +428,70 @@ For `task="multiclass"`, `DiverseEnsemble` defaults to `multiclass_temperature="
 
 ---
 
+## Cross-fitted teachers with training-only features
+
+Some training rows have measurements that will never exist at prediction time. `flc.cross_fit_teacher` trains a teacher
+on `[X, Z]`, where `Z` holds those measurements, and a student on `X` whose targets are
+`(1 - alpha) * y + alpha * teacher`. Rows without `Z` keep their label. The teacher is thrown away, so the student is an
+ordinary `Booster` that needs `X` only.
+
+```python
+params = {"objective": "regression", "num_leaves": 31, "learning_rate": 0.05}
+common = {"student_params": params, "teacher_params": params, "num_boost_round": 300, "groups": groups}
+
+plain = flc.cross_fit_teacher(X, y, Z, alpha=0.0, **common)    # no teacher: ordinary labels, the baseline
+taught = flc.cross_fit_teacher(X, y, Z, alpha=0.7, z_available=measured, **common)
+
+for name, result in {"plain": plain, "taught": taught}.items():
+    print(name, np.mean((result.oof_predictions - y) ** 2))
+
+taught.student.save_model("student.txt")                       # predicts from X alone
+```
+
+A biased teacher makes the student worse, so always compare with `alpha=0` on the same folds.
+
+**What the folds guarantee.** The student of outer fold F never sees teacher labels that depend on F. For every other
+fold K, the teacher that labels K is trained without F and without K. This takes `nfold * (nfold - 1) / 2` teachers,
+since the one without F and K also serves K as the outer fold. The final student has `nfold` teachers of its own, each
+without one fold. Their labels do depend on every fold, so they are used for nothing else.
+
+Every model is trained on a dataset built from its own training rows, so its bin boundaries come from those rows as well.
+Changing the labels, `Z` or `z_available` of fold F leaves the predictions for F bit-identical once training itself is
+repeatable: on the CPU with `force_col_wise=true` (or `force_row_wise=true`; otherwise timing chooses between them), on
+CUDA with `cuda_plan="auto,nonquant_deterministic:on"`. This says nothing about leaks that are already in the inputs, such as a
+column of `X` computed from the labels of all rows, or related rows in different folds. Pass `groups` for the latter.
+
+**Limits.** Squared loss only, dense input, one teacher, and a fixed number of rounds: early stopping is refused, because
+stopping on F would let its labels choose the model. At least three folds are needed, and each teacher needs twice its
+`min_data_in_leaf` rows with `Z`.
+
+**Blending.** `DiverseEnsemble.fit` does not take training-only features. It profiles the labels and fits supervised
+transforms before it splits the rows, and it stops early on the held-out fold, so it could not keep the guarantee above.
+Its final model is also a blend of fold models rather than one student. To blend, pass the out-of-fold predictions as a
+candidate column to the ensemble selector:
+
+```python
+candidates = np.column_stack([plain.oof_predictions, taught.oof_predictions])
+chosen = flc.select_ensemble_weights(candidates, y, task="regression", method="nn_ridge", fold_ids=taught.fold_ids)
+prediction = (
+    chosen.weights[0] * plain.student.predict(X_new) + chosen.weights[1] * taught.student.predict(X_new) + chosen.intercept
+)
+```
+
+**Cost and benefit.** 200,000 training rows, 5 folds, 200 rounds, 31 leaves, RTX 5090; median of 5 seeds, range in
+brackets. The machine was busy with other CPU work, so read the times as rough.
+
+| Data | Teacher | Time | Teacher fits | Held-out MSE, change from `alpha=0` |
+|---|---|---:|---:|---:|
+| Synthetic, `Z` contains the signal with little noise | none | 2.3 s (2.1 to 3.1) | 0 | |
+| | `alpha=0.7` | 7.8 s (7.2 to 13.0) | 15 | -1.1% (-1.2 to -0.9) |
+| YearPredictionMSD, `Z` is a random half of the columns | none | 3.2 s (2.9 to 4.7) | 0 | |
+| | `alpha=0.7` | 12.5 s (9.3 to 21.3) | 15 | +1.6% (+1.1 to +1.8) |
+
+The teacher helped where `Z` removes noise from the label and hurt where it is just more columns.
+
+---
+
 ## Exporting & Lossless Compression Handoff
 
 Any raw-space `DiverseEnsemble` (including mixed `linear_tree`, pure-tree L2-stacked ensembles, and `log1p` / `rff_kernel` / `neural_tabular` hybrids via native C++ `CompositeBoosting` / `FLCC` v2, excluding hybrid L2 stackers) exports directly to a single native `Booster` via `to_booster()` and plugs straight into `falcata.compress(..., "auto")` (a *flat* single `GBDT` `Booster` requires `meta_learner="linear"` and no clipped `linear_tree`, `log1p`, RFF, or neural components):

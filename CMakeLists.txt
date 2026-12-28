@@ -1126,6 +1126,7 @@ set(
     src/c_api_isolation.cpp
     src/c_api_fit_many.cpp
     src/c_api_many_target.cpp
+    src/c_api_cross_fit_teacher.cpp
     src/c_api_causal.cpp
     src/c_api_bio_io.cpp
     src/c_api_survival_forest.cpp
@@ -1140,6 +1141,7 @@ set(
     src/c_api_oblique.cpp
     src/c_api.cpp
     src/c_api_ensemble.cpp
+    src/boosting/cross_fit_teacher.cpp
     src/boosting/ensemble_orchestrator.cpp
     src/c_api_ensemble_orchestrator.cpp
     src/c_api_ensemble_planner.cpp
@@ -1509,6 +1511,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_composite_boosting.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
+      tests/cpp_tests/test_cross_fit_teacher.cpp
       tests/cpp_tests/test_ensemble_orchestrator.cpp
       tests/cpp_tests/test_cat_ctr_pool.cpp
       tests/cpp_tests/test_cuda_feature_pool_transform.cpp
