@@ -50,6 +50,7 @@ from .conformal import (
     conformal_quantile,
     conformal_regression_metrics,
 )
+from .cross_fit_teacher import CrossFitTeacherResult, cross_fit_teacher
 from .diverse_ensemble import (
     DiverseEnsemble,
     ModelSpec,
@@ -275,6 +276,8 @@ __all__ = [
     "many_target_importance",
     "PairedBootstrapResult",
     "paired_group_bootstrap",
+    "CrossFitTeacherResult",
+    "cross_fit_teacher",
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",

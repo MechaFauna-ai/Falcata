@@ -60,6 +60,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   modifiers on `binary`/focal/multiclass-OVA objectives, exact CPU/CUDA PR-AUC
   early stopping, exact 11-bit LSD radix ranking selectors, hybrid L2 residual
   stacking, and soft native C++/CUDA wall-clock `time_limit` budgeting.
+- Added `cross_fit_teacher` (`FLC_CrossFitTeacherTrain`), on CPU and CUDA: regression students on `X` from labels mixed
+  with a teacher that also sees features measured for training rows only. The teachers are cross-fitted inside each outer
+  fold, so the out-of-fold predictions of a fold do not depend on its own labels or training-only features.
 - First-class FPGA Verilog exporter (`export_fpga`: pipelined `II=1` zero-BRAM
   / zero-DSP RTL for axis-aligned scalar-leaf trees, AXI4-Stream wrapper,
   self-checking testbench, and Vivado / Quartus / Yosys scripts) and native
