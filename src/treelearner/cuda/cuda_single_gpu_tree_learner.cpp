@@ -724,8 +724,10 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       const bool hessians_exact = share_state_->is_constant_hessian &&
                                   train_data_->metadata().weights() == nullptr;
       oblivious_hessian_ridge_quanta_ =
+          fixedpoint_quant_ && quant_hessian_ridge_off_ ? 0.0 :
           fixedpoint_quant_ && !hessians_exact ? kFixedpointHessianRidgeQuanta :
           cuda_data_partition_->use_bagging() ? kBaggedHessianRidgeQuanta : 0.0;
+      quant_hessian_ridge_active_ = fixedpoint_quant_ && oblivious_hessian_ridge_quanta_ > 0.0;
       if (cuda_data_partition_->use_bagging()) {
         cuda_gradient_discretizer_->SetBagForThisTree(
             cuda_data_partition_->cuda_data_indices(), cuda_data_partition_->root_num_data());
@@ -795,8 +797,10 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     const bool hessians_exact = share_state_->is_constant_hessian &&
                                 train_data_->metadata().weights() == nullptr;
     const double hessian_ridge_quanta =
+        fixedpoint_quant_ && quant_hessian_ridge_off_ ? 0.0 :
         fixedpoint_quant_ && !hessians_exact ? kFixedpointHessianRidgeQuanta :
         cuda_data_partition_->use_bagging() ? kBaggedHessianRidgeQuanta : 0.0;
+    quant_hessian_ridge_active_ = fixedpoint_quant_ && hessian_ridge_quanta > 0.0;
     oblivious_hessian_ridge_quanta_ = hessian_ridge_quanta;
     cuda_best_split_finder_->SetHessianRidgeQuanta(hessian_ridge_quanta);
     if (cuda_data_partition_->use_bagging()) {
@@ -10999,6 +11003,39 @@ void CUDASingleGPUTreeLearner::SetTreeCounters(const TreeCounters& counters) {
   cuda_oblivious_tree_counter_ = counters.oblivious;
   cuda_honest_tree_counter_ = counters.honest;
   cuda_sparse_oblique_tree_counter_ = counters.sparse_oblique;
+}
+
+std::unique_ptr<TreeLearner::DrawState> CUDASingleGPUTreeLearner::SaveDrawState() {
+  std::unique_ptr<CUDADrawState> state(new CUDADrawState(col_sampler_));
+  FillDrawState(state.get());
+  state->counters = tree_counters();
+  SaveDiscretizerErrorFeedbackDevice(&state->error_feedback);
+  if (cuda_best_split_finder_ != nullptr) {
+    cuda_best_split_finder_->SaveRandoms(&state->randoms);
+  }
+  if (HasCEGBState()) {
+    SaveCEGBHistory(&state->cegb_history);
+    state->has_cegb_history = true;
+  }
+  state->forest_sample = forest_next_sample_;
+  state->forest_sample_ready = forest_next_sample_ready_;
+  return state;
+}
+
+void CUDASingleGPUTreeLearner::RestoreDrawState(const DrawState* state) {
+  const auto* saved = static_cast<const CUDADrawState*>(state);
+  InvalidatePrefillMeta();  // a prefill for the next tree's sample is of the dropped draws
+  SerialTreeLearner::RestoreDrawState(state);
+  SetTreeCounters(saved->counters);
+  RestoreDiscretizerErrorFeedbackDevice(saved->error_feedback);
+  if (cuda_best_split_finder_ != nullptr) {
+    cuda_best_split_finder_->RestoreRandoms(saved->randoms);
+  }
+  if (saved->has_cegb_history) {
+    RestoreCEGBHistory(saved->cegb_history);
+  }
+  forest_next_sample_ = saved->forest_sample;
+  forest_next_sample_ready_ = saved->forest_sample_ready;
 }
 
 void CUDASingleGPUTreeLearner::EnableMulticlassStream() {

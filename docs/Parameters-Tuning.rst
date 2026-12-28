@@ -48,7 +48,9 @@ training loop was built for it (see `Features
   quantizing gradients into 4 bins (raised automatically to 16 or 64 on large
   data with small leaves); on suitable data it reaches quality
   parity with full precision. ``quant_mode=fixedpoint`` is the near-lossless
-  alternative. Both are bit-reproducible.
+  alternative. Both are bit-reproducible. Under very unequal class weights see
+  the safety term of ``fixedpoint`` under `quant_mode
+  <./Parameters.rst#quant_mode>`__.
 - ``cuda_precision=fp32`` halves global-histogram bandwidth for
   *non-quantized* training where its histograms take the float-atomic kernels
   (quality-gated, not bit-identical). By default non-quantized training picks

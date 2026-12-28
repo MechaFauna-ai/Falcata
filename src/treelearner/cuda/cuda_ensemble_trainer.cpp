@@ -4867,6 +4867,16 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
       m.trees.resize(n_restore);
     }
+    // no retry without the ridge here (GBDT::TrainTreeRidgeFallback): say why such a binary member has no split
+    if (obj_kind_ == ObjKind::kBinary && m.config.ResolvedQuantMode() == QuantMode::kFixedPoint &&
+        std::none_of(m.trees.begin(), m.trees.end(),
+                     [](const std::unique_ptr<Tree>& tree) { return tree->num_leaves() > 1; })) {
+      Log::Warning("Ensemble member %d has no split. Fixed-point quantized training (quant_mode=fixedpoint, also "
+                   "chosen by deterministic=true) charges every split a safety term, which under very unequal class "
+                   "weights can be more than any split gains; batched ensemble training does not train without it. "
+                   "quant_mode=none does",
+                   k);
+    }
     result.models[static_cast<size_t>(k)] = GBDT::BuildFromTrainedTrees(
         m.config, *train_data_, member_obj, std::move(m.trees), /*num_tree_per_iteration=*/num_class_);
   }

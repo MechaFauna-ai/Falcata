@@ -891,6 +891,13 @@ class NCCLGBDTComponent: public NCCLInfo {
 
   CUDASingleGPUTreeLearner* tree_learner() { return tree_learner_.get(); }
 
+  const Config* ActiveTreeConfig(const Config* fallback) const {
+    if (view_swapped_ && active_view_idx_ < view_configs_.size() && view_configs_[active_view_idx_] != nullptr) {
+      return view_configs_[active_view_idx_].get();
+    }
+    return fallback;
+  }
+
   void SetTree(Tree* tree) {
     new_tree_.reset(tree);
   }

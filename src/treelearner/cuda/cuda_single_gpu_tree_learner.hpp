@@ -231,6 +231,36 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
           cuda_gradient_discretizer_->ef_residuals_size() * sizeof(int8_t), stream));
     }
   }
+  /*! \brief Copy private error-feedback residuals device-to-device for retry snapshots (zero host transfer). */
+  void SaveDiscretizerErrorFeedbackDevice(CUDAVector<int8_t>* out, cudaStream_t stream = nullptr) const {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0 &&
+        (tree_count_ > 0 || cuda_gradient_discretizer_->iteration() > 0)) {
+      const size_t n = cuda_gradient_discretizer_->ef_residuals_size();
+      out->Resize(n);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          out->RawData(), cuda_gradient_discretizer_->ef_residuals_data(),
+          n * sizeof(int8_t), cudaMemcpyDeviceToDevice, stream));
+    } else {
+      out->Clear();
+    }
+  }
+  /*! \brief Restore private error-feedback residuals device-to-device (or zero if snapshot is empty). */
+  void RestoreDiscretizerErrorFeedbackDevice(const CUDAVector<int8_t>& in, cudaStream_t stream = nullptr) {
+    if (cuda_gradient_discretizer_ != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_data() != nullptr &&
+        cuda_gradient_discretizer_->ef_residuals_size() > 0) {
+      const size_t n = cuda_gradient_discretizer_->ef_residuals_size();
+      if (in.Size() == n) {
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+            cuda_gradient_discretizer_->ef_residuals_data(), in.RawDataReadOnly(),
+            n * sizeof(int8_t), cudaMemcpyDeviceToDevice, stream));
+      } else {
+        ResetDiscretizerErrorFeedback(stream);
+      }
+    }
+  }
   /*! \brief Copy private error-feedback residuals from device to host before switching an ensemble slot's owner. */
   void SaveDiscretizerErrorFeedback(std::vector<int8_t>* out, cudaStream_t stream = nullptr) const {
     if (cuda_gradient_discretizer_ != nullptr &&
@@ -636,6 +666,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  quantized discretizer's tree counter (stochastic rounding noise, error-feedback slot). Sequential training
    *  advances each by one per tree; the forest trainer gives every tree the values sequential training would. */
   TreeCounters tree_counters() const;
+  std::unique_ptr<DrawState> SaveDrawState() override;
+  void RestoreDrawState(const DrawState* state) override;
   void SetTreeCounters(const TreeCounters& counters);
   bool bynode_keyed() const { return bynode_keyed_; }
   /*! \brief whether a node may search fewer features than its tree has, by sampling */
@@ -1553,6 +1585,16 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDAColumnData> private_column_view_;
   std::vector<int> forest_next_sample_;
   bool forest_next_sample_ready_ = false;
+  struct CUDADrawState : SerialDrawState {
+    using SerialDrawState::SerialDrawState;
+    TreeCounters counters;
+    CUDAVector<int8_t> error_feedback;
+    CUDAVector<CUDARandom> randoms;
+    CEGBHistorySnapshot cegb_history;
+    bool has_cegb_history = false;
+    std::vector<int> forest_sample;
+    bool forest_sample_ready = false;
+  };
   // cuda_plan key multiclass_concurrent: per-slot non-blocking streams & async state
   CUDASingleGPUTreeLearner* multiclass_ef_source_ = nullptr;
   cudaStream_t multiclass_exec_stream_ = nullptr;

@@ -321,6 +321,7 @@ void NCCLGBDT<GBDT_T>::SetFeatureViews(const std::vector<const Dataset*>& views)
     this->feature_view_datasets_.clear();
     this->feature_view_learners_.clear();
     this->feature_view_configs_.clear();
+    this->ridge_free_configs_.clear();
     nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
         nccl_gbdt_components_,
         [](NCCLGBDTComponent* thread_data) { thread_data->ClearFeatureViews(); });
@@ -389,6 +390,7 @@ void NCCLGBDT<GBDT_T>::SetFeatureViews(const std::vector<const Dataset*>& views)
   this->feature_view_datasets_ = views;
   this->feature_view_learners_.clear();
   this->feature_view_configs_.clear();
+  this->ridge_free_configs_.clear();
   if (this->data_sample_strategy_ != nullptr) {
     this->data_sample_strategy_->SetDisableSubsetBagging(true);
   }
@@ -1000,6 +1002,7 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
           thread_data->objective_function()->OnRollbackIter();
         }
       });
+  this->SyncQuantRidgeAfterShrink();
   this->InvalidateFlatForest();
 }
 
@@ -1362,6 +1365,7 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
     if (!this->config_->cegb_penalty_feature_coupled.empty() && !this->models_.empty()) {
       SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/false);
     }
+    this->ridge_free_configs_.clear();
     this->InvalidateFlatForest();
     return;
   }
@@ -1554,10 +1558,12 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
             thread_data->ResetIsConstantHessian(prev_const_hess);
           });
     } catch (...) {}
+    this->ridge_free_configs_.clear();
     this->config_ = std::move(old_config);
     this->RefreshFeatureNeutralizer();
     throw;
   }
+  this->ridge_free_configs_.clear();
   if (this->leaf_value_dim_ <= 1) {
     this->vector_leaf_mode_ = (this->config_->tree_mode == std::string("vector_leaf"));
   }
@@ -2180,6 +2186,191 @@ void NCCLGBDT<GBDT_T>::TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, co
 }
 
 template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::SetRidgeFreeNCCL(const bool ridge_free) {
+  const size_t n_comp = nccl_gbdt_components_.size();
+  std::vector<const Config*> target_cfgs(n_comp, nullptr);
+  bool any_reset = false;
+  for (size_t i = 0; i < n_comp; ++i) {
+    CUDASingleGPUTreeLearner* tl = nccl_gbdt_components_[i]->tree_learner();
+    const Config* base = nccl_gbdt_components_[i]->ActiveTreeConfig(this->config_.get());
+    const double limit = ridge_free && base->max_delta_step_from_auto ? base->AutoStepLimit() : 0.0;
+    const auto on = this->ridge_free_configs_.find(tl);
+    if (limit > 0.0) {
+      if (on == this->ridge_free_configs_.end() || on->second->max_delta_step != limit) {
+        std::unique_ptr<Config> limited(new Config(*base));
+        limited->max_delta_step = limit;
+        target_cfgs[i] = limited.get();
+        this->ridge_free_configs_[tl] = std::move(limited);
+        any_reset = true;
+      } else {
+        target_cfgs[i] = on->second.get();
+      }
+    } else {
+      target_cfgs[i] = base;
+      if (on != this->ridge_free_configs_.end()) {
+        any_reset = true;
+      }
+    }
+  }
+  nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+      &nccl_gbdt_components_,
+      [&](NCCLGBDTComponent* thread_data) {
+        for (size_t i = 0; i < n_comp; ++i) {
+          if (nccl_gbdt_components_[i].get() == thread_data) {
+            if (any_reset) {
+              thread_data->tree_learner()->ResetConfig(target_cfgs[i]);
+            }
+            thread_data->tree_learner()->SetQuantHessianRidgeOff(ridge_free);
+            break;
+          }
+        }
+      });
+  if (any_reset) {
+    for (size_t i = 0; i < n_comp; ++i) {
+      if (target_cfgs[i] == nccl_gbdt_components_[i]->ActiveTreeConfig(this->config_.get())) {
+        this->ridge_free_configs_.erase(nccl_gbdt_components_[i]->tree_learner());
+      }
+    }
+  }
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::TrainTreeRidgeFallbackNCCL(const int cur_tree_id, const bool is_first_tree) {
+  if (this->quant_ridge_off_from_tree_ >= static_cast<int>(this->models_.size())) {
+    this->quant_ridge_off_from_tree_ = -1;
+  }
+  if (this->models_.empty()) {
+    this->no_split_ridge_warned_ = false;
+  }
+  SetRidgeFreeNCCL(this->QuantRidgeOff());
+  const int retries = this->RidgeRetryBudget();
+  const int used_before = this->RidgeRetriesUsed();
+  const bool retry_left = used_before < retries;
+  if (this->QuantRidgeOff() || this->config_->ResolvedQuantMode() != QuantMode::kFixedPoint ||
+      this->NumOutputPerIteration() != 1 || (!retry_left && this->no_split_ridge_warned_) || this->ModelHasSplit()) {
+    nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+        &nccl_gbdt_components_,
+        [is_first_tree, cur_tree_id](NCCLGBDTComponent* thread_data) {
+          TrainTreeLearnerThread(thread_data, cur_tree_id, is_first_tree);
+        });
+    bool any_active = false;
+    for (const auto& comp : nccl_gbdt_components_) {
+      if (comp->tree_learner()->QuantHessianRidgeActive()) {
+        any_active = true;
+        break;
+      }
+    }
+    this->last_tree_ridge_active_ = any_active;
+    return;
+  }
+  const size_t n_comp = nccl_gbdt_components_.size();
+  std::vector<std::unique_ptr<TreeLearner::DrawState>> before(n_comp);
+  if (retry_left) {
+    nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+        &nccl_gbdt_components_,
+        [&](NCCLGBDTComponent* thread_data) {
+          for (size_t i = 0; i < n_comp; ++i) {
+            if (nccl_gbdt_components_[i].get() == thread_data) {
+              before[i] = thread_data->tree_learner()->SaveDrawState();
+              break;
+            }
+          }
+        });
+  }
+  nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+      &nccl_gbdt_components_,
+      [is_first_tree, cur_tree_id](NCCLGBDTComponent* thread_data) {
+        TrainTreeLearnerThread(thread_data, cur_tree_id, is_first_tree);
+      });
+  int master_leaves = 0;
+  nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [&master_leaves](NCCLGBDTComponent* thread_data) {
+        master_leaves = (thread_data->new_tree() != nullptr) ? thread_data->new_tree()->num_leaves() : 0;
+      });
+  bool any_ridge_active = false;
+  for (size_t i = 0; i < n_comp; ++i) {
+    if (nccl_gbdt_components_[i]->tree_learner()->QuantHessianRidgeActive()) {
+      any_ridge_active = true;
+      break;
+    }
+  }
+  this->last_tree_ridge_active_ = any_ridge_active;
+  if (master_leaves > 1 || !any_ridge_active) {
+    return;
+  }
+  if (retry_left) {
+    std::vector<std::unique_ptr<TreeLearner::DrawState>> after(n_comp);
+    std::vector<std::unique_ptr<Tree>> first_trees(n_comp);
+    nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+        &nccl_gbdt_components_,
+        [&](NCCLGBDTComponent* thread_data) {
+          for (size_t i = 0; i < n_comp; ++i) {
+            if (nccl_gbdt_components_[i].get() == thread_data) {
+              after[i] = thread_data->tree_learner()->SaveDrawState();
+              first_trees[i].reset(thread_data->release_new_tree());
+              break;
+            }
+          }
+        });
+    SetRidgeFreeNCCL(true);
+    nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+        &nccl_gbdt_components_,
+        [&](NCCLGBDTComponent* thread_data) {
+          for (size_t i = 0; i < n_comp; ++i) {
+            if (nccl_gbdt_components_[i].get() == thread_data) {
+              thread_data->tree_learner()->RestoreDrawState(before[i].get());
+              break;
+            }
+          }
+        });
+    nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+        &nccl_gbdt_components_,
+        [is_first_tree, cur_tree_id](NCCLGBDTComponent* thread_data) {
+          TrainTreeLearnerThread(thread_data, cur_tree_id, is_first_tree);
+        });
+    int retry_leaves = 0;
+    nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [&retry_leaves](NCCLGBDTComponent* thread_data) {
+          retry_leaves = (thread_data->new_tree() != nullptr) ? thread_data->new_tree()->num_leaves() : 0;
+        });
+    if (retry_leaves > 1) {
+      this->quant_ridge_off_from_tree_ = static_cast<int>(this->models_.size());
+      const TreeLearner* master_tl = nccl_gbdt_components_[0]->tree_learner();
+      const auto on = this->ridge_free_configs_.find(master_tl);
+      Log::Info("No split was worth more than the safety term of fixed-point quantized training; "
+                "this model is grown without the term, with max_delta_step=%g",
+                on != this->ridge_free_configs_.end()
+                    ? on->second->max_delta_step
+                    : nccl_gbdt_components_[0]->ActiveTreeConfig(this->config_.get())->max_delta_step);
+      return;
+    }
+    this->quant_ridge_retry_attempts_ = used_before + 1;
+    SetRidgeFreeNCCL(false);
+    nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
+        &nccl_gbdt_components_,
+        [&](NCCLGBDTComponent* thread_data) {
+          for (size_t i = 0; i < n_comp; ++i) {
+            if (nccl_gbdt_components_[i].get() == thread_data) {
+              thread_data->tree_learner()->RestoreDrawState(after[i].get());
+              thread_data->SetTree(first_trees[i].release());
+              break;
+            }
+          }
+        });
+  }
+  const int used_now = this->RidgeRetriesUsed();
+  if (!this->no_split_ridge_warned_ && retries > 0 && used_now >= retries) {
+    this->no_split_ridge_warned_ = true;
+    Log::Warning("No split in %d trees. Fixed-point quantized training (quant_mode=fixedpoint, also chosen by "
+                 "deterministic=true on cuda) charges every split a safety term; only the first %d trees of a model "
+                 "without a split are also tried without it. quant_mode=none trains without it",
+                 used_now, retries);
+  }
+}
+
+template <typename GBDT_T>
 bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   Common::FunctionTimer fun_timer("NCCLGBDT::TrainOneIter", global_timer);
   for (auto& component : nccl_gbdt_components_) {
@@ -2353,10 +2544,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
     const bool is_first_tree = this->models_.size() < static_cast<size_t>(this->num_tree_per_iteration_);
     const bool grown = this->class_need_train_[cur_tree_id] && this->train_data_->num_features() > 0 && global_bag_cnt > 0;
     if (grown) {
-      nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(&nccl_gbdt_components_,
-        [is_first_tree, cur_tree_id] (NCCLGBDTComponent* thread_data) -> void {
-          TrainTreeLearnerThread(thread_data, cur_tree_id, is_first_tree);
-      });
+      TrainTreeRidgeFallbackNCCL(cur_tree_id, is_first_tree);
     } else {
       const int leaf_dim = this->leaf_value_dim_;
       nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
@@ -2470,7 +2658,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
 
   if (!should_continue) {
     nccl_grad_batch_remaining_ = 0;
-    Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+    this->WarnNoSplit();
     if (this->models_.size() > static_cast<size_t>(this->num_tree_per_iteration_)) {
       for (int cur_tree_id = 0; cur_tree_id < this->num_tree_per_iteration_; ++cur_tree_id) {
         this->PopModelTree();
@@ -2613,11 +2801,7 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
     const bool grown = this->class_need_train_[cur_tree_id] && this->train_data_->num_features() > 0 && global_bag_cnt > 0;
     if (this->class_need_train_[cur_tree_id]) {
       if (grown) {
-        nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
-            &nccl_gbdt_components_,
-            [cur_tree_id](NCCLGBDTComponent* thread_data) {
-              TrainTreeLearnerThread(thread_data, cur_tree_id, false);
-            });
+        TrainTreeRidgeFallbackNCCL(cur_tree_id, false);
       } else {
         const int leaf_dim = this->leaf_value_dim_;
         nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
@@ -2774,6 +2958,11 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
   this->iter_birth_views_.push_back(birth_view);
   this->InvalidateFlatForest();
   ++this->iter_;
+  if (this->NumOutputPerIteration() > 1 && this->config_->ResolvedQuantMode() == QuantMode::kFixedPoint &&
+      !this->no_split_ridge_warned_ && this->last_tree_ridge_active_ && !this->ModelHasSplit()) {
+    this->no_split_ridge_warned_ = true;
+    this->WarnNoSplitRidge();
+  }
   return false;
 }
 
@@ -2959,11 +3148,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
     const bool is_first_tree = this->models_.size() < static_cast<size_t>(this->num_tree_per_iteration_);
     const bool grown = this->class_need_train_[cur_tree_id] && this->train_data_->num_features() > 0 && global_bag_cnt > 0;
     if (grown) {
-      nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
-          &nccl_gbdt_components_,
-          [is_first_tree, cur_tree_id](NCCLGBDTComponent* thread_data) {
-            TrainTreeLearnerThread(thread_data, cur_tree_id, is_first_tree);
-          });
+      TrainTreeRidgeFallbackNCCL(cur_tree_id, is_first_tree);
     } else {
       const int leaf_dim = this->leaf_value_dim_;
       nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
@@ -3058,7 +3243,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
   this->InvalidateFlatForest();
 
   if (!should_continue) {
-    Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+    this->WarnNoSplit();
     // Undo drop so previously dropped trees keep their positive weights & scores.
     ShrinkAndAddDroppedDART(-1.0, true);
     this->drop_index_.clear();

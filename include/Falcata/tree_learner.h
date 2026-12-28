@@ -113,6 +113,22 @@ class TreeLearner {
   */
   virtual Tree* Train(const score_t* gradients, const score_t* hessians, bool is_first_tree) = 0;
 
+  /*! \brief whether the last Train charged splits the hessian ridge of fixed-point quantized training */
+  virtual bool QuantHessianRidgeActive() const { return false; }
+
+  /*! \brief whether the following Train calls grow without that ridge */
+  virtual void SetQuantHessianRidgeOff(bool /*off*/) {}
+
+  /*! \brief what Train draws from and carries to the next tree: random streams, tree counters, rounding residuals */
+  struct DrawState {
+    virtual ~DrawState() = default;
+  };
+
+  /*! \brief the draw state now; RestoreDrawState with it makes the next Train draw what a Train after this call draws */
+  virtual std::unique_ptr<DrawState> SaveDrawState() { return nullptr; }
+
+  virtual void RestoreDrawState(const DrawState* /*state*/) {}
+
   /*!
   * \brief use an existing tree to fit the new gradients and hessians.
   */

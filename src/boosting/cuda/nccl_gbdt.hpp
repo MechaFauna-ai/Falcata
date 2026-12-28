@@ -170,6 +170,10 @@ class NCCLGBDT: public GBDT_T {
 
   static void TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, const int class_id, const bool is_first_tree);
 
+  void SetRidgeFreeNCCL(bool ridge_free);
+
+  void TrainTreeRidgeFallbackNCCL(int cur_tree_id, bool is_first_tree);
+
   static void UpdateScoreThread(NCCLGBDTComponent* thread_data, const int cur_tree_id,
                                 const double shrinkage_rate, const bool pgbm_leaf_variance);
 

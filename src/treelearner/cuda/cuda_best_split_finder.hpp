@@ -155,6 +155,24 @@ class CUDABestSplitFinder {
   /*! \brief Per-tree counter for stateless Philox extra_trees draws on the level-batched / device_tree paths. */
   uint32_t extra_tree_counter() const { return extra_tree_counter_; }
   void SetExtraTreeCounter(const uint32_t counter) { extra_tree_counter_ = counter; }
+  /*! \brief the per-task generators of extra_trees and cat_random_search, kept on device (see TreeLearner::SaveDrawState) */
+  void SaveRandoms(CUDAVector<CUDARandom>* out, cudaStream_t stream = nullptr) const {
+    const size_t n = cuda_randoms_.Size();
+    if (n > 0) {
+      out->Resize(n);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          out->RawData(), cuda_randoms_.RawDataReadOnly(), n * sizeof(CUDARandom), cudaMemcpyDeviceToDevice, stream));
+    } else {
+      out->Clear();
+    }
+  }
+  void RestoreRandoms(const CUDAVector<CUDARandom>& in, cudaStream_t stream = nullptr) {
+    const size_t n = cuda_randoms_.Size();
+    if (n > 0 && in.Size() == n) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          cuda_randoms_.RawData(), in.RawDataReadOnly(), n * sizeof(CUDARandom), cudaMemcpyDeviceToDevice, stream));
+    }
+  }
 
   void UpdateWarpFindEligibility();
 
