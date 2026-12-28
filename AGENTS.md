@@ -31,8 +31,7 @@ second-class citizen: a thin convenience layer over that ABI.
   evaluation: compute on the device and read back only the final scalars.
 - **No silent CPU fallback.** If something still has to run on the CPU while
   `device_type=cuda`, log a warning and file an issue for the CUDA version.
-  Existing cases, such as the CPU-only metrics (#1078) and GOSS (#1079), are
-  debt, not precedent.
+  Existing cases are debt, not precedent.
 - **Existing Python-side logic is debt, not precedent.** Some features
   (for example the `DiverseEnsemble` orchestration in
   `python-package/falcata/diverse_ensemble.py`) still do real work in Python.
