@@ -806,6 +806,7 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
     return false;
   }
   if (config_->feature_fraction_bynode < 1.0 - 1e-9 ||
+      config_->feature_fraction_bylevel < 1.0 - 1e-9 ||
       !config_->interaction_constraints_vector.empty()) {
     return false;
   }
@@ -853,6 +854,7 @@ bool MetalTreeLearner::ForestConcurrentSupported() const {
     return false;
   }
   if (config_->feature_fraction_bynode < 1.0 - 1e-9 ||
+      config_->feature_fraction_bylevel < 1.0 - 1e-9 ||
       !config_->interaction_constraints_vector.empty()) {
     return false;
   }
@@ -5556,6 +5558,7 @@ void MetalTreeLearner::ApplySingleLeafSplit(Tree* tree, int best_leaf,
         static_cast<float>(si.gain + config_->min_gain_to_split),
         train_data_->FeatureBinMapper(inner_f)->missing_type());
   }
+  col_sampler_.SplitNode(best_leaf, rleaf);
 
   const int parent_slot = leaf_states_[best_leaf].hist_slot;
   const int parent_depth = leaf_states_[best_leaf].depth;
@@ -6638,6 +6641,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     root_implicit_iota_ = false;
     indices_sorted_per_leaf_ = false;
     metal_->indices_ptr = metal_->indices_a_ptr;
+    const ColSampler pl_col_sampler_backup = col_sampler_;
     const bool metal_pl_ok =
         (leaf_ops_ != nullptr) &&
         leaf_ops_->TrainPiecewiseLinearMetal(
@@ -6648,6 +6652,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
             (__bridge void*)metal_->indices_a);
     if (!metal_pl_ok) {
       Log::Warning("MetalTreeLearner: linear_split_gain falling back to CPU (wide >256-bin feature or memory limit).");
+      col_sampler_ = pl_col_sampler_backup;
       tree.reset(new Tree(config_->num_leaves, true, true));
       tree_ptr = tree.get();
       if (pl_trainer_ == nullptr) {
@@ -6748,7 +6753,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   const bool use_mc_advanced = use_mc && (config_->monotone_constraints_method == std::string("advanced"));
   const bool use_cegb = (cegb_ != nullptr);
   const bool use_local_imp = (config_->missing_value_policy != std::string("default_direction"));
-  const bool has_per_node_col = (config_->feature_fraction_bynode < 1.0 - 1e-9) ||
+  const bool has_per_node_col = col_sampler_.node_sampling() ||
                                 !config_->interaction_constraints_vector.empty();
   const bool is_complete_depth_budget =
       config_->max_depth > 0 && config_->max_depth <= 20 &&
@@ -6931,6 +6936,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
             static_cast<float>(si.gain + config_->min_gain_to_split),
             train_data_->FeatureBinMapper(inner_f)->missing_type());
       }
+      col_sampler_.SplitNode(best_leaf, actual_right);
       leaf_begin_[actual_right] = r_begin;
       leaf_count_[actual_right] = rc;
       if (has_sparse_cols_ && actual_right != temp_right) {

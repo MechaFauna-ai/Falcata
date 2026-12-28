@@ -3713,9 +3713,13 @@ struct MetalObliviousTreeTrainer::Impl {
       }
       if (!any_splittable) break;
 
-      // Per-level feature subsampling (feature_fraction_bynode).
+      // Per-level feature subsampling (feature_fraction_bylevel and feature_fraction_bynode).
+      if (ctx.col_sampler->level_sampling()) {
+        ctx.col_sampler->GetByObliviousLevel(d, &bynode_feat_scratch);
+      }
       const std::vector<int8_t>& level_mask =
-          (ctx.config->feature_fraction_bynode < 1.0 - kEpsilon)
+          ctx.col_sampler->level_sampling() ? bynode_feat_scratch
+          : (ctx.config->feature_fraction_bynode < 1.0 - kEpsilon)
               ? ctx.col_sampler->GetByNode(tree, bit_to_tree_leaf[0], &bynode_feat_scratch)
               : *ctx.is_feat_used;
 
@@ -4461,7 +4465,7 @@ void MetalObliviousTreeTrainer::Train(const MetalObliviousContext& ctx, Tree* tr
       ctx.cat_act_indices->empty() &&
       ctx.active_wide_feats->empty() &&
       !cegb_on &&
-      (ctx.config->feature_fraction_bynode >= 1.0 - kEpsilon) &&
+      !ctx.col_sampler->node_sampling() &&
       (single_cb_hist_bytes <= kMaxSingleCBHistBytes);
 
   if (use_single_cb) {

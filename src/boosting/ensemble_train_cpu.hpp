@@ -1214,7 +1214,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   }
   const bool use_shared_col =
       eff_shared_feature_sampling && shared_col_sampler != nullptr && shared_col_sampler->need_reset_bytree() &&
-      !(use_metal && base_config.feature_fraction_bynode < 1.0);
+      !(use_metal && base_config.feature_fraction_bynode < 1.0 && base_config.feature_fraction_bylevel >= 1.0);
 
   CpuEnsembleTrainResult result;
   result.models.resize(static_cast<size_t>(num_members));

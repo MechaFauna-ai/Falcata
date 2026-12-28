@@ -468,9 +468,9 @@ default = `1.0`, type = double, aliases: `sub_feature_bylevel`, `colsample_bylev
 - Falcata will randomly select a subset of the tree's features for each depth of the tree if `feature_fraction_bylevel` is smaller than `1.0`; all nodes at that depth search the same subset. For example, if you set it to `0.8`, Falcata will select 80% of the tree's features at each depth
 - can be used to deal with over-fitting
 - the samples nest, as in XGBoost: the tree's sample (`feature_fraction`) contains each level's, which contains the samples of that level's nodes (`feature_fraction_bynode`). The final fraction of a node is `feature_fraction * feature_fraction_bylevel * feature_fraction_bynode`. In leaf-wise growth the nodes of one depth share the level's sample whenever they are grown; a `tree_growth=oblivious` level has one split, so there its node sample is one draw too
-- a level's sample depends only on `feature_fraction_seed`, the tree's index and the depth, and with a value below `1.0` a node's sample depends only on its path from the root besides, so `device_type=cpu` and `device_type=cuda` search the same features
+- a level's sample depends only on `feature_fraction_seed`, the tree's index and the depth, and with a value below `1.0` a node's sample depends only on its path from the root besides, so `device_type=cpu`, `device_type=cuda` and `device_type=metal` search the same features
 - **Note**: like `feature_fraction_bynode`, and unlike `feature_fraction`, this does not speed up training
-- **Note**: not supported with `device_type=metal`, multi-target `tree_mode=vector_leaf`, `split_select_weights`, `always_split_variables`, `feature_groups` or `feature_group_weights`, which are refused with an error
+- **Note**: not supported with multi-target `tree_mode=vector_leaf`, `split_select_weights`, `always_split_variables`, `feature_groups` or `feature_group_weights`, which are refused with an error
 - **Note**: expected to work with `num_gpu > 1`, but has not been run there yet
 
 #### feature_fraction_bynode

@@ -6,6 +6,7 @@ against it, so a training route that ignored the option, or counted depths or tr
 samples nest as in XGBoost: tree sample > level sample > node sample.
 """
 
+import json
 import multiprocessing as mp
 import os
 import re
@@ -15,10 +16,13 @@ import numpy as np
 import pytest
 
 import falcata as flc
+from falcata.basic import _has_metal_predictor
 
 CUDA = os.environ.get("TASK", "") == "cuda"
+METAL = _has_metal_predictor()
 needs_cuda = pytest.mark.skipif(not CUDA, reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
-DEVICES = ["cpu", pytest.param("cuda", marks=needs_cuda)]
+needs_metal = pytest.mark.skipif(not METAL, reason="requires Apple Silicon Metal-enabled Falcata build")
+DEVICES = ["cpu", pytest.param("cuda", marks=needs_cuda), pytest.param("metal", marks=needs_metal)]
 NUM_FEATURES = 40
 M64 = (1 << 64) - 1
 
@@ -142,15 +146,15 @@ LEVELS = {"num_leaves": 31, "max_depth": 5}
 FRACTIONS = [(1.0, 0.3, 1.0), (0.6, 0.5, 0.5), (1.0, 0.25, 0.1)]
 # name: (devices, params, oblivious)
 ROUTES = {
-    "leafwise": ("cpu cuda", {"num_leaves": 31}, False),
-    "depth_limited": ("cpu cuda", LEVELS, False),
-    "quantized": ("cpu cuda", {"num_leaves": 31, "use_quantized_grad": True}, False),
+    "leafwise": ("cpu cuda metal", {"num_leaves": 31}, False),
+    "depth_limited": ("cpu cuda metal", LEVELS, False),
+    "quantized": ("cpu cuda metal", {"num_leaves": 31, "use_quantized_grad": True}, False),
     "quantized_depth_limited": (
-        "cpu cuda",
+        "cpu cuda metal",
         {**LEVELS, "use_quantized_grad": True},
         False,
     ),
-    "fixedpoint": ("cuda", {**LEVELS, "quant_mode": "fixedpoint"}, False),
+    "fixedpoint": ("cuda metal", {**LEVELS, "quant_mode": "fixedpoint"}, False),
     "deep": ("cuda", {"num_leaves": 511, "max_depth": 9, "min_data_in_leaf": 1}, False),
     "row_wise": ("cpu", {"num_leaves": 31, "force_row_wise": True}, False),
     "col_wise": ("cpu", {"num_leaves": 31, "force_col_wise": True}, False),
@@ -167,40 +171,40 @@ ROUTES = {
     ),
     "no_device_tree": ("cuda", {**LEVELS, "cuda_plan": "auto,device_tree:off"}, False),
     "no_hybrid": ("cuda", {"num_leaves": 31, "cuda_plan": "auto,hybrid:off"}, False),
-    "oblivious": ("cpu cuda", {"tree_growth": "oblivious", "max_depth": 5}, True),
+    "oblivious": ("cpu cuda metal", {"tree_growth": "oblivious", "max_depth": 5}, True),
     "oblivious_quantized": (
-        "cpu cuda",
+        "cpu cuda metal",
         {"tree_growth": "oblivious", "max_depth": 5, "use_quantized_grad": True},
         True,
     ),
     "sparse_oblique": (
-        "cpu cuda",
+        "cpu cuda metal",
         {"split_axis": "sparse_oblique", "num_leaves": 15},
         False,
     ),
-    "linear": ("cpu cuda", {"linear_tree": True, "num_leaves": 15}, False),
+    "linear": ("cpu cuda metal", {"linear_tree": True, "num_leaves": 15}, False),
     "piecewise_linear": (
-        "cpu cuda",
+        "cpu cuda metal",
         {"linear_tree": True, "linear_split_gain": True, "num_leaves": 15},
         False,
     ),
     "monotone": (
-        "cpu cuda",
+        "cpu cuda metal",
         {"num_leaves": 31, "monotone_constraints": [1] * NUM_FEATURES},
         False,
     ),
-    "extra_trees": ("cpu cuda", {"num_leaves": 31, "extra_trees": True}, False),
-    "cegb": ("cpu cuda", {"num_leaves": 31, "cegb_penalty_split": 1e-6}, False),
-    "honest": ("cpu cuda", {"num_leaves": 15, "honest": True}, False),
-    "goss": ("cpu cuda", {"num_leaves": 31, "data_sample_strategy": "goss"}, False),
+    "extra_trees": ("cpu cuda metal", {"num_leaves": 31, "extra_trees": True}, False),
+    "cegb": ("cpu cuda metal", {"num_leaves": 31, "cegb_penalty_split": 1e-6}, False),
+    "honest": ("cpu cuda metal", {"num_leaves": 15, "honest": True}, False),
+    "goss": ("cpu cuda metal", {"num_leaves": 31, "data_sample_strategy": "goss"}, False),
     "bagging": (
-        "cpu cuda",
+        "cpu cuda metal",
         {"num_leaves": 31, "bagging_fraction": 0.3, "bagging_freq": 1},
         False,
     ),
-    "dart": ("cpu cuda", {"num_leaves": 31, "boosting": "dart"}, False),
+    "dart": ("cpu cuda metal", {"num_leaves": 31, "boosting": "dart"}, False),
     "rf": (
-        "cpu cuda",
+        "cpu cuda metal",
         {**LEVELS, "boosting": "rf", "bagging_fraction": 0.6, "bagging_freq": 1},
         False,
     ),
@@ -211,7 +215,11 @@ ROUTES = {
 @pytest.mark.parametrize(
     ("device", "route"),
     [
-        pytest.param(d, name, marks=[needs_cuda] if d == "cuda" else [])
+        pytest.param(
+            d,
+            name,
+            marks=[needs_cuda] if d == "cuda" else ([needs_metal] if d == "metal" else []),
+        )
         for name, (devices, _, _) in ROUTES.items()
         for d in devices.split()
     ],
@@ -236,7 +244,7 @@ def test_every_route_searches_only_the_nodes_sample(device, route, fractions):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("quantized", [False, True])
 @pytest.mark.parametrize("shape", [{"num_leaves": 31}, LEVELS, {"num_leaves": 63, "max_depth": 8}])
-def test_cpu_and_cuda_draw_the_same_features(device, quantized, shape):
+def test_all_devices_draw_the_same_features(device, quantized, shape):
     # one feature per node: the split names the draw, so matching the reference on both devices is equality of the draws
     X, y = _data(seed=9)
     params = {
@@ -647,13 +655,14 @@ def test_refused_combinations(device, extra):
         flc.train(params, flc.Dataset(X, label, params=params), 2)
 
 
-def test_coupled_penalties_with_wide_node_histograms():
+@pytest.mark.parametrize("device", ["cpu", pytest.param("metal", marks=needs_metal)])
+def test_coupled_penalties_with_wide_node_histograms(device):
     rng = np.random.default_rng(3)
     X = rng.standard_normal((600, 1024))
     y = X[:, :60].sum(axis=1)
     params = {
         **BASE,
-        "device_type": "cpu",
+        "device_type": device,
         "num_leaves": 31,
         "min_data_in_leaf": 5,
         "wide_bynode_histograms": True,
@@ -717,3 +726,101 @@ def test_parallel_learners(tree_learner):  # the C API refuses tree_learner=feat
                 proc.terminate()
                 proc.join()
     assert counts[0] == counts[1] > 20
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_forced_splits_keep_level_keys(device, tmp_path):
+    X, y = _data(rows=1000, seed=17)
+    forced_path = tmp_path / "forced.json"
+    forced_path.write_text(json.dumps({"feature": 0, "threshold": 0.0, "left": {"feature": 1, "threshold": 0.0}}))
+    params = {
+        **BASE,
+        "device_type": device,
+        "num_leaves": 15,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.5,
+        "forcedsplits_filename": str(forced_path),
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 5)
+    reference = Reference(11, NUM_FEATURES, 1.0, 0.3, 0.5)
+    checked = 0
+    for t, tree in enumerate(booster.dump_model()["tree_info"]):
+        for path, feats in _splits(tree):
+            if path in ("", "L"):
+                continue
+            assert set(feats) <= set(reference.node(t, path))
+            checked += 1
+    assert checked >= 20
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("metal", marks=needs_metal)])
+def test_wide_bins_over_256(device):
+    X, y = _data(rows=2000, seed=23)
+    params = {
+        **BASE,
+        **LEVELS,
+        "device_type": device,
+        "max_bin": 511,
+        "feature_fraction": 0.7,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.4,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 5)
+    assert _check_model(booster, Reference(11, NUM_FEATURES, 0.7, 0.3, 0.4)) > 30
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("metal", marks=needs_metal)])
+@pytest.mark.parametrize("mode", ["multiclass", "rf"])
+def test_reset_parameter_turns_it_on_concurrent_handover(device, mode):
+    X, y = _data(rows=1500, seed=21)
+    if mode == "multiclass":
+        label = np.digitize(y, np.quantile(y, [0.33, 0.66]))
+        params = {**BASE, **LEVELS, "objective": "multiclass", "num_class": 3, "device_type": device}
+        trees_per_iter = 3
+    else:
+        label = y
+        params = {
+            **BASE,
+            **LEVELS,
+            "boosting": "rf",
+            "bagging_fraction": 0.6,
+            "bagging_freq": 1,
+            "device_type": device,
+        }
+        trees_per_iter = 1
+    schedule = flc.reset_parameter(feature_fraction_bylevel=[1.0] * 3 + [0.25] * 4)
+    booster = flc.train(params, flc.Dataset(X, label, params=params), 7, callbacks=[schedule])
+    trees = booster.dump_model()["tree_info"]
+    reference = Reference(11, NUM_FEATURES, 1.0, 0.25)
+    checked = 0
+    for t in range(3 * trees_per_iter, len(trees)):
+        for path, feats in _splits(trees[t]):
+            assert set(feats) <= set(reference.level(t, len(path)))
+            checked += 1
+    assert checked > 20
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("metal", marks=needs_metal)])
+def test_shared_ensemble_feature_sampling_with_bylevel(device):
+    X, y = _data(rows=1200, seed=29)
+    params = {
+        **BASE,
+        **LEVELS,
+        "device_type": device,
+        "feature_fraction": 0.6,
+        "feature_fraction_bylevel": 0.4,
+        "feature_fraction_bynode": 0.5,
+    }
+    seeds = [3, 11, 12345]
+    ensemble = flc.Ensemble(
+        params=params,
+        members=[{"feature_fraction_seed": s} for s in seeds],
+        num_boost_round=5,
+        feature_sampling="shared_per_iter",
+    ).fit(flc.Dataset(X, y, params=params))
+    # Shared tree sample uses base_config's seed (11); each member draws its own level/node samples from that pool.
+    shared_trees = Reference(11, NUM_FEATURES, 0.6, 0.4, 0.5).trees
+    for seed, booster in zip(seeds, ensemble.boosters_, strict=True):
+        ref = Reference(seed, NUM_FEATURES, 0.6, 0.4, 0.5)
+        ref.trees = shared_trees
+        assert _check_model(booster, ref) >= 20
