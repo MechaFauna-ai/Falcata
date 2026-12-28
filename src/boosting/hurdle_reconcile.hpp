@@ -197,6 +197,9 @@ HurdleExcessStats HurdleReconcile(const HurdleInputs& in, int policy, int is_dev
 HurdleExcessStats HurdleReconcileCUDA(const HurdleInputs& in, int policy, int device_id, void* cuda_stream,
                                       const HurdleOutputs& out);
 #endif
+#ifdef USE_METAL
+HurdleExcessStats HurdleReconcileMetal(const HurdleInputs& in, int policy, const HurdleOutputs& out);
+#endif
 
 }  // namespace Falcata
 

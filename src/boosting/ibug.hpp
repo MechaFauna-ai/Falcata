@@ -19,6 +19,11 @@
 #include <utility>
 #include <vector>
 
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#include <Falcata/cuda/cuda_driver_shim.hpp>
+#endif  // USE_CUDA
+
 #include "../objective/distributional_math.hpp"
 
 namespace Falcata {
@@ -36,6 +41,9 @@ enum class IBUGIntervalMode : int32_t {
 #ifdef USE_CUDA
 class CUDABufferIBUG;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+class MetalBufferIBUG;
+#endif  // USE_METAL
 
 inline uint32_t IBUGFloatToOrderedKey(float x) {
   // Normalized affinity scores are finite and >= +0.0f, so normalizing -0.0f to +0.0f
@@ -601,6 +609,45 @@ class IBUGIndex {
     return off + static_cast<int64_t>(it - begin_ptr);
   }
 
+  // Resolve and validate device_mode (-1=auto, 0=CPU, 1=CUDA, 2=Metal) using native availability checks.
+  static int32_t ResolveDeviceMode(int32_t device_mode, int32_t gpu_device_id) {
+    if (device_mode < -1 || device_mode > 2) {
+      Log::Fatal("IBUGIndex: invalid device_mode %d (expected -1=auto, 0=CPU, 1=CUDA, 2=Metal).", device_mode);
+    }
+    int32_t eff_mode = device_mode;
+    if (eff_mode == -1) {
+#ifdef USE_METAL
+      if (HasMetalIBUGDevice()) {
+        return 2;
+      }
+#endif  // USE_METAL
+#ifdef USE_CUDA
+      if (CudaDriverShim::MissingDriverMessage() == nullptr) {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) == cudaSuccess && gpu_device_id >= 0 && gpu_device_id < count) {
+          return 1;
+        }
+        (void)cudaGetLastError();
+      }
+#else
+      (void)gpu_device_id;
+#endif  // USE_CUDA
+      return 0;
+    }
+    if (eff_mode == 2) {
+#ifndef USE_METAL
+      (void)gpu_device_id;
+      Log::Fatal("IBUGIndex: Metal execution requested in a non-Metal build.");
+#endif  // USE_METAL
+    } else if (eff_mode == 1) {
+#ifndef USE_CUDA
+      (void)gpu_device_id;
+      Log::Fatal("IBUGIndex: CUDA execution requested in a non-CUDA build.");
+#endif  // USE_CUDA
+    }
+    return eff_mode;
+  }
+
   // Extract exact top-k neighbors sorted by (key DESC, row_idx ASC) for every query row.
   // Keys are exact uint32_t counts in kCount mode (preserving exact ordering even above 2^24 trees)
   // and order-preserving IEEE-754 float bits in kNormalized mode.
@@ -608,21 +655,25 @@ class IBUGIndex {
                        int32_t num_query,
                        int32_t k,
                        IBUGAffinityMode affinity_mode,
-                       bool use_cuda,
+                       int32_t device_mode,
                        int32_t gpu_device_id,
                        int32_t* out_rows,
                        uint32_t* out_keys) const {
     ValidateQueryInputs(query_leaves, num_query, k);
+    const int32_t eff_mode = ResolveDeviceMode(device_mode, gpu_device_id);
     if (num_query == 0) {
       return;
     }
-    if (use_cuda) {
+    if (eff_mode == 2) {
+#ifdef USE_METAL
+      ComputeTopKMetal(query_leaves, num_query, k, affinity_mode, out_rows, out_keys);
+      return;
+#endif  // USE_METAL
+    }
+    if (eff_mode == 1) {
 #ifdef USE_CUDA
       ComputeTopKCUDA(query_leaves, num_query, k, affinity_mode, gpu_device_id, out_rows, out_keys);
       return;
-#else
-      (void)gpu_device_id;
-      Log::Fatal("IBUGIndex: CUDA execution requested in a non-CUDA build.");
 #endif  // USE_CUDA
     }
     ComputeTopKCPU(query_leaves, num_query, k, affinity_mode, out_rows, out_keys);
@@ -633,7 +684,7 @@ class IBUGIndex {
                    int32_t num_query,
                    int32_t k,
                    IBUGAffinityMode affinity_mode,
-                   bool use_cuda,
+                   int32_t device_mode,
                    int32_t gpu_device_id,
                    int32_t* out_rows,
                    float* out_affs) const {
@@ -643,7 +694,7 @@ class IBUGIndex {
     }
     const size_t total = static_cast<size_t>(num_query) * static_cast<size_t>(k);
     std::vector<uint32_t> keys(total);
-    ComputeTopKKeys(query_leaves, num_query, k, affinity_mode, use_cuda, gpu_device_id, out_rows, keys.data());
+    ComputeTopKKeys(query_leaves, num_query, k, affinity_mode, device_mode, gpu_device_id, out_rows, keys.data());
     if (affinity_mode == IBUGAffinityMode::kNormalized) {
       for (size_t i = 0; i < total; ++i) {
         out_affs[i] = IBUGOrderedKeyToFloat(keys[i]);
@@ -669,7 +720,7 @@ class IBUGIndex {
                double delta,
                double alpha,
                IBUGIntervalMode interval_mode,
-               bool use_cuda,
+               int32_t device_mode,
                int32_t gpu_device_id,
                double* out_mean,
                double* out_var,
@@ -697,6 +748,7 @@ class IBUGIndex {
       }
     }
     ValidateQueryInputs(query_leaves, num_query, k);
+    const int32_t eff_mode = ResolveDeviceMode(device_mode, gpu_device_id);
     if (num_query == 0) {
       return;
     }
@@ -711,6 +763,14 @@ class IBUGIndex {
     const double z_gauss =
         (want_intervals && interval_mode == IBUGIntervalMode::kGaussian) ? DistNormalInvSF(0.5 * alpha) : 0.0;
 
+#ifdef USE_METAL
+    if (eff_mode == 2) {
+      PredictMetal(query_leaves, point_preds, num_query, k, affinity_mode, weighted, gamma, delta, alpha,
+                   interval_mode, z_gauss, out_mean, out_var, out_knn_mean, out_knn_var, out_lower, out_upper);
+      return;
+    }
+#endif  // USE_METAL
+
     // Bound top-k buffer to ~64 MiB per chunk (at least 1 row).
     constexpr size_t kMaxChunkBytes = 64ULL * 1024ULL * 1024ULL;
     const size_t bytes_per_row = static_cast<size_t>(k) * (sizeof(int32_t) + sizeof(uint32_t));
@@ -724,7 +784,7 @@ class IBUGIndex {
     for (int64_t q0 = 0; q0 < static_cast<int64_t>(num_query); q0 += chunk_size) {
       const int32_t b = static_cast<int32_t>(std::min<int64_t>(chunk_size, static_cast<int64_t>(num_query) - q0));
       ComputeTopKKeys(query_leaves + q0 * static_cast<int64_t>(num_trees_), b, k, affinity_mode,
-                      use_cuda, gpu_device_id, topk_rows.data(), topk_keys.data());
+                      eff_mode, gpu_device_id, topk_rows.data(), topk_keys.data());
 
       const int n_threads = std::min(OMP_NUM_THREADS(), std::max(1, b));
       (void)n_threads;
@@ -800,7 +860,7 @@ class IBUGIndex {
                  IBUGAffinityMode affinity_mode,
                  bool weighted,
                  bool use_point_preds,
-                 bool use_cuda,
+                 int32_t device_mode,
                  int32_t gpu_device_id,
                  int32_t* out_best_k,
                  double* out_best_gamma,
@@ -845,9 +905,19 @@ class IBUGIndex {
       if (kc > k_max) k_max = kc;
     }
 
+    const int32_t eff_mode = ResolveDeviceMode(device_mode, gpu_device_id);
+    ValidateQueryInputs(val_leaves, num_val, k_max);
+#ifdef USE_METAL
+    if (eff_mode == 2) {
+      CalibrateMetal(val_leaves, val_labels, val_point_preds, num_val, ks, k_max, affinity_mode, weighted,
+                     use_point_preds, out_best_k, out_best_gamma, out_best_delta, out_best_nll);
+      return;
+    }
+#endif  // USE_METAL
+
     std::vector<int32_t> topk_rows(static_cast<size_t>(num_val) * static_cast<size_t>(k_max));
     std::vector<uint32_t> topk_keys(static_cast<size_t>(num_val) * static_cast<size_t>(k_max));
-    ComputeTopKKeys(val_leaves, num_val, k_max, affinity_mode, use_cuda, gpu_device_id,
+    ComputeTopKKeys(val_leaves, num_val, k_max, affinity_mode, eff_mode, gpu_device_id,
                     topk_rows.data(), topk_keys.data());
 
     bool found_valid = false;
@@ -1116,6 +1186,47 @@ class IBUGIndex {
   mutable std::mutex cuda_cache_mutex_;
   mutable std::shared_ptr<const CUDABufferIBUG> cuda_cache_;
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  static bool HasMetalIBUGDevice();
+  void ComputeTopKMetal(const int32_t* query_leaves,
+                        int32_t num_query,
+                        int32_t k,
+                        IBUGAffinityMode affinity_mode,
+                        int32_t* out_rows,
+                        uint32_t* out_keys) const;
+  void PredictMetal(const int32_t* query_leaves,
+                    const double* point_preds,
+                    int32_t num_query,
+                    int32_t k,
+                    IBUGAffinityMode affinity_mode,
+                    bool weighted,
+                    double gamma,
+                    double delta,
+                    double alpha,
+                    IBUGIntervalMode interval_mode,
+                    double z_gauss,
+                    double* out_mean,
+                    double* out_var,
+                    double* out_knn_mean,
+                    double* out_knn_var,
+                    double* out_lower,
+                    double* out_upper) const;
+  void CalibrateMetal(const int32_t* val_leaves,
+                      const double* val_labels,
+                      const double* val_point_preds,
+                      int32_t num_val,
+                      const std::vector<int32_t>& ks,
+                      int32_t k_max,
+                      IBUGAffinityMode affinity_mode,
+                      bool weighted,
+                      bool use_point_preds,
+                      int32_t* out_best_k,
+                      double* out_best_gamma,
+                      double* out_best_delta,
+                      double* out_best_nll) const;
+  mutable std::mutex metal_cache_mutex_;
+  mutable std::shared_ptr<const MetalBufferIBUG> metal_cache_;
+#endif  // USE_METAL
 
   int32_t num_train_ = 0;
   int32_t num_trees_ = 0;

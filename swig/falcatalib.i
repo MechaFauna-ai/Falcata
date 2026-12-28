@@ -155,6 +155,7 @@
 %ignore FLC_ConformalRegressionMetrics;
 %ignore FLC_ConformalClassificationMetrics;
 %ignore FLC_HurdleReconcile;
+%ignore FLC_HurdleReconcileEx;
 %ignore FLC_BoosterPredictPGBMForMat;
 %ignore FLC_BoosterPartialDependence;
 %ignore FLC_BoosterCalibratePGBM;
@@ -167,7 +168,9 @@
 %ignore FLC_IBUGCreate;
 %ignore FLC_IBUGFree;
 %ignore FLC_IBUGPredict;
+%ignore FLC_IBUGPredictEx;
 %ignore FLC_IBUGCalibrate;
+%ignore FLC_IBUGCalibrateEx;
 %ignore FLC_EBMFit;
 %ignore FLC_EBMFree;
 %ignore FLC_EBMPredict;

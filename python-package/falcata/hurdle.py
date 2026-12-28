@@ -71,6 +71,7 @@ def reconcile_hurdle(
     *,
     policy: str = "report",
     num_threads: int = 0,
+    device: str = "cpu",
 ) -> HurdleReconciliation:
     """Pool the heads of a signed hurdle model over seeds and make the sign probabilities coherent.
 
@@ -93,7 +94,10 @@ def reconcile_hurdle(
           the signed mean ``p_pos*a - p_neg*b``. The event probabilities and unsigned moments can change.
         - ``"proportional"``: divide both by their sum, which changes the signed mean.
     num_threads : int, optional (default=0)
-        CPU threads, 0 for the default. Not used for device arrays.
+        CPU threads, 0 for the default. Not used for CUDA or Metal execution.
+    device : {"cpu", "metal", "auto"}, optional (default="cpu")
+        Backend for host arrays: ``"cpu"`` (default), ``"metal"`` (Apple Silicon GPU, 0-ULP bit-exact),
+        or ``"auto"``. Must not be ``"metal"`` when inputs are CUDA device arrays.
 
     Returns
     -------
@@ -101,17 +105,29 @@ def reconcile_hurdle(
 
     Notes
     -----
-    Host inputs are processed on the CPU. When the four inputs are CuPy arrays, or PyTorch CUDA tensors, the work runs
-    on their GPU and the row outputs stay there. Values that are not finite, probabilities outside [0, 1] and negative
-    magnitudes raise ``FalcataError`` before anything is reconciled.
+    Host inputs run on CPU by default or on Apple Silicon Metal when ``device="metal"``. When the four inputs are CuPy
+    arrays, or PyTorch CUDA tensors, the work runs on their GPU and the row outputs stay there. Values that are not
+    finite, probabilities outside [0, 1] and negative magnitudes raise ``FalcataError`` before anything is reconciled.
     """
     if policy not in _POLICIES:
         raise ValueError(f"policy must be one of {sorted(_POLICIES)}, got {policy!r}")
+    dev_str = str(device).strip().lower()
+    if dev_str not in ("cpu", "metal", "auto"):
+        raise ValueError(f"device must be 'cpu', 'metal', or 'auto', got {device!r}")
     heads = [p_pos, p_neg, mag_pos, mag_neg]
     on_device = [_is_cuda_array(h) for h in heads]
     if any(on_device) and not all(on_device):
         raise TypeError("p_pos, p_neg, mag_pos and mag_neg must all be host arrays or all be CUDA arrays")
     is_device = on_device[0]
+    if is_device and dev_str == "metal":
+        raise ValueError("device='metal' cannot be used with CUDA device arrays")
+    if is_device:
+        device_mode = 1
+    elif dev_str == "metal":
+        device_mode = 2
+    else:
+        # "cpu" or "auto" on host arrays: hardware-FP64 multi-core CPU is faster for host memory
+        device_mode = 0
     arrays: List[Any] = _device_heads(heads) if is_device else _host_heads(heads)
     shape = tuple(arrays[0].shape)
     if any(tuple(a.shape) != shape for a in arrays):
@@ -141,7 +157,7 @@ def reconcile_hurdle(
     count = ctypes.c_int64(0)
     max_excess = ctypes.c_double(0.0)
     _safe_call(
-        _LIB.FLC_HurdleReconcile(
+        _LIB.FLC_HurdleReconcileEx(
             *(ctypes.c_void_p(p) for p in in_ptrs),
             ctypes.c_int(_DTYPE_CODES[dtype]),
             ctypes.c_int64(n_rows),
@@ -149,7 +165,7 @@ def reconcile_hurdle(
             ctypes.c_int64(n_seeds),
             ctypes.c_int64(1),
             ctypes.c_int(_POLICIES[policy]),
-            ctypes.c_int(int(is_device)),
+            ctypes.c_int(device_mode),
             ctypes.c_int(device_id),
             ctypes.c_void_p(stream),
             ctypes.c_int(num_threads),

@@ -1072,6 +1072,8 @@ set(
       src/many_target/metal/metal_many_target.mm
       src/evaluation/metal/metal_group_bootstrap.mm
       src/ranger/metal/metal_geurts_forest.mm
+      src/boosting/metal/metal_ibug.mm
+      src/boosting/metal/metal_hurdle_reconcile.mm
       src/ranger/metal/metal_ranger_forest.mm
 )
 
