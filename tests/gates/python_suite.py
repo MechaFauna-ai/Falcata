@@ -3,21 +3,23 @@
 
     python_suite.py [--processes N] [--threads T] PATH... -- PYTEST_OPTION...
 
-The test files under the paths are split into N groups of about equal time, by the seconds recorded in
+The test files collected under the paths are split into N groups of about equal time, by the seconds recorded in
 python_suite_times.json; a file without a record goes into the lightest group. The groups run side by side,
 each in one pytest process with T OpenMP threads and a session of their own, whose remaining processes are
-killed before anything else starts; if they do not end, nothing else is started and the run fails. The files in ALONE measure wall time, card memory or process state,
-so they run afterwards in a process of their own, with the machine to themselves and the environment
-unchanged. A test can skip itself because the others left too little card memory, so every test that was
-skipped in a group runs once more in that last process, and its result there counts. The groups' output
-is printed one after the other, then a summary. The exit status is 1 if a group failed, a collected test
-did not run exactly once, or a finished test left no outcome.
+killed before anything else starts; if they do not end, nothing else is started and the run exits 125. The files
+in ALONE measure wall time, card memory, quiet-vs-loaded GPU behavior or process state, so they run afterwards
+in a process of their own, with the machine to themselves and the environment unchanged. A test can skip itself
+because the others left too little card memory, so every test that was skipped in a group runs once more in that
+last process, and its result there counts. The groups' output is printed one after the other, then a summary.
+The exit status is 125 if any group left live processes behind, 1 if a group failed, a collected test did not
+run exactly once, or a finished test left no outcome.
 """
 
 import argparse
 import collections
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -29,18 +31,26 @@ TIMES = Path(__file__).with_name("python_suite_times.json")
 DEFAULT_SECONDS = 1.0
 # set in the groups that run beside each other, absent in the process that runs alone
 BESIDE = "PYTHON_SUITE_BESIDE"
-# how long a killed group's processes may take to disappear
+# how long a killed group's processes may take to disappear during normal cleanup
 END_SECONDS = 60
+# shared cleanup deadline on termination signal (must stay under nightly_local.sh timeout --kill-after=30)
+STOP_SECONDS = 20
+# reserved nightly exit status for unresolved CUDA/process cleanup so later GPU gates do not start
+UNRESOLVED_EXIT = 125
 
 # why each of them runs alone
 ALONE = {
     "test_benchmark_stderr.py": "expects a child to exceed a wall-clock timeout",
+    "test_clip_excess.py": "trains against wall-clock time limits of 0.6 to 2.5 s",
+    "test_cuda_quant_renew_leaf.py": "compares quiet and GPU-loaded fits",
+    "test_cuda_refit_leaf_counts.py": "compares quiet and GPU-loaded fits",
     "test_device_memory.py": "reads this process's card memory",
     "test_gpu_guard_timeout.py": "wall-clock timeout of the card query",
     "test_hang_guard.py": "3 s per-test timeout",
     "test_lattice_worker_timeouts.py": "worker timeouts in seconds",
     "test_network_machine_address.py": "waits on a network address",
     "test_perf_remeasure_timeout.py": "wall-clock deadlines in seconds",
+    "test_signed_magnitude.py": "trains against a 1.0 s wall-clock time limit",
     "test_time_limit.py": "trains against time limits of fractions of a second",
     "test_wave6_pr34_tabm_zoo.py": "trains against a time limit",
 }
@@ -57,14 +67,16 @@ def split(files, times, processes):
     return [sorted(g) for g in groups if g], [s for s, g in zip(load, groups) if g]
 
 
-def test_files(paths):
-    found = set()
-    for path in map(Path, paths):
-        if path.is_file():
-            found.add(path.as_posix())
-        for pattern in ("test_*.py", "*_test.py"):
-            found.update(p.as_posix() for p in path.rglob(pattern))
-    return sorted(found)
+def _display_path(path, cwd):
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(cwd).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def _has_rootdir_option(options):
+    return any(opt == "--rootdir" or opt.startswith("--rootdir=") for opt in options)
 
 
 class Record:
@@ -86,8 +98,9 @@ class Record:
             items[:] = [i for i in items if i.nodeid in self.only or i.path.name in ALONE]
 
     def pytest_collection_finish(self, session):
+        self._write(rootdir=str(session.config.rootpath))
         for item in session.items:
-            self._write(collected=item.nodeid)
+            self._write(collected=item.nodeid, file=str(item.path))
 
     def pytest_runtest_logfinish(self, nodeid, location):
         self._write(ran=nodeid)
@@ -131,13 +144,6 @@ def missing_outcomes(records):
     return [f"finished without an outcome: {r['ran']}" for r in records if "ran" in r and r["ran"] not in with_outcome]
 
 
-def same_file(test, path):
-    """Whether the test id, which is relative to pytest's root directory, names a test of this file."""
-    name = test.split("::", 1)[0]
-    full = Path(path).resolve().as_posix()
-    return full == name or full.endswith("/" + name)
-
-
 def counted(worst):
     return ", ".join(f"{n} {o}" for o, n in sorted(collections.Counter(worst.values()).items()))
 
@@ -149,19 +155,89 @@ def coverage_errors(collected, ran):
     return errors
 
 
-def end_session(process):
-    """Kill a group's whole session and wait until it is gone. False if something stays past END_SECONDS."""
-    deadline = time.monotonic() + END_SECONDS
-    while True:
+def _session_live_pids(sid):
+    """Return live (non-zombie) PIDs belonging to session `sid` via Linux /proc, or None if /proc is unavailable."""
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return None
+    live = set()
+    for entry in proc.iterdir():
+        name = entry.name
+        if not name.isdigit():
+            continue
         try:
-            os.killpg(process.pid, signal.SIGKILL)
+            stat = (entry / "stat").read_text()
+            rparen = stat.rfind(")")
+            if rparen == -1:
+                continue
+            fields = stat[rparen + 2 :].split()
+            if len(fields) < 4:
+                continue
+            state = fields[0]
+            session = int(fields[3])
+            if session == sid and state not in ("Z", "X", "x"):
+                live.add(int(name))
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+            continue
+    return live
+
+
+def _kill_session_once(process):
+    """Send SIGKILL to the leader's process group and any live members of its session, and reap the leader."""
+    sid = process.pid
+    # Reap leader first if already exited so it stops keeping its session/pgrp occupied.
+    process.poll()
+    live = _session_live_pids(sid)
+    if live is not None:
+        try:
+            os.killpg(sid, signal.SIGKILL)
         except ProcessLookupError:
-            return True
-        # reaps the leader without blocking: unreaped, it would keep the process group alive
+            pass
+        for pid in live:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
         process.poll()
+        return not _session_live_pids(sid) and process.poll() is not None
+    # Non-Linux fallback without /proc: signal the leader's process group.
+    try:
+        os.killpg(sid, signal.SIGKILL)
+    except ProcessLookupError:
+        process.poll()
+        return True
+    process.poll()
+    return False
+
+
+def end_session(process, timeout=END_SECONDS):
+    """Kill a group's whole session and wait until no live member remains. False if something stays past timeout."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if _kill_session_once(process):
+            return True
         if time.monotonic() > deadline:
             return False
         time.sleep(0.05)
+
+
+def end_sessions(groups, timeout=STOP_SECONDS):
+    """Signal every group's session first, then wait against one shared deadline."""
+    pending = list(groups)
+    deadline = time.monotonic() + timeout
+    while pending:
+        still = []
+        for g in pending:
+            if _kill_session_once(g.process):
+                g.ended = True
+            else:
+                still.append(g)
+        pending = still
+        if not pending or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
+    for g in pending:
+        g.ended = False
 
 
 class Group:
@@ -188,7 +264,7 @@ class Group:
             )
 
     def end(self):
-        """The group's pytest process and every test it forked; a fork can outlive a killed parent."""
+        """End the group's pytest process and every live process in its session."""
         self.ended = end_session(self.process)
 
     def show(self):
@@ -216,6 +292,7 @@ class Groups(list):
         super().__init__()
         self.starting = False
         self.held = None
+        self.stopping = False
         for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(signum, self.stop)
 
@@ -230,12 +307,16 @@ class Groups(list):
                 self.stop(self.held)
 
     def stop(self, signum, frame=None):
-        # a step's time limit ends this process: end the groups, then show what they had written
+        # a step's time limit ends this process: kill every group first, wait on one shared deadline, then print
         if self.starting:
             self.held = signum
             return
-        for g in self:
-            g.end()
+        if self.stopping:
+            return
+        self.stopping = True
+        for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(s, signal.SIG_IGN)
+        end_sessions(self, timeout=STOP_SECONDS)
         for g in self:
             g.show()
         sys.exit(128 + signum)
@@ -258,19 +339,10 @@ def main(argv):
 
     started = time.monotonic()
     times = json.loads(TIMES.read_text()) if TIMES.exists() else {}
-    files = test_files(args.paths)
-    alone = [f for f in files if Path(f).name in ALONE]
-    parts, loads = split([f for f in files if f not in alone], times, args.processes)
     work = Path(tempfile.mkdtemp(prefix="python-suite-"))
-    print(
-        f"{len(files)} files, {len(parts)} processes of {threads} threads each, then {len(alone)} alone; "
-        f"recorded seconds per group: {[round(s) for s in loads]}; records in {work}",
-        flush=True,
-    )
-
     groups = Groups()
 
-    # what one run of everything would collect
+    # what one run of everything would collect (respects --ignore, -k, module skips, and fixes one rootdir)
     record = work / "collect.jsonl"
     record.touch()
     collect = subprocess.run(
@@ -281,29 +353,53 @@ def main(argv):
         errors="replace",
         check=False,
     )
-    collected = [r["collected"] for r in read(record)]
+    collect_records = read(record)
+    rootdir = next((r["rootdir"] for r in collect_records if "rootdir" in r), None)
+    collected = [r["collected"] for r in collect_records if "collected" in r]
     if collect.returncode != 0 or not collected:
         sys.stdout.write(collect.stdout)
         print(f"FAILED: collection exit {collect.returncode}, {len(collected)} tests")
         return 1
 
-    shared = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_WAIT_POLICY="PASSIVE", **{BESIDE: "1"})
-    for i, part in enumerate(parts):
-        groups.start(f"{i + 1}", part, options, shared, work)
-    wait(groups)
+    cwd = Path.cwd().resolve()
+    file_by_nodeid = {r["collected"]: _display_path(r["file"], cwd) for r in collect_records if "collected" in r}
+    files = sorted(set(file_by_nodeid.values()))
+    alone = [f for f in files if Path(f).name in ALONE]
+    parts, loads = split([f for f in files if f not in alone], times, args.processes)
+    worker_options = list(options)
+    if rootdir is not None and not _has_rootdir_option(worker_options):
+        worker_options = [f"--rootdir={rootdir}", *worker_options]
+    print(
+        f"{len(files)} files, {len(parts)} processes of {threads} threads each, then {len(alone)} alone; "
+        f"recorded seconds per group: {[round(s) for s in loads]}; records in {work}",
+        flush=True,
+    )
 
-    beside = [r for g in groups for r in read(g.record)]
-    again = {test for test, outcome in outcomes(beside).items() if outcome == "skipped"}
+    shared = dict(os.environ, OMP_NUM_THREADS=str(threads), OMP_WAIT_POLICY="PASSIVE", **{BESIDE: "1"})
     retried = []
-    # a process that did not end would run beside the files that need the machine to themselves
-    stuck = not all(g.ended for g in groups)
-    if (alone or again) and not stuck:
-        environment = {k: v for k, v in os.environ.items() if k != BESIDE}
-        files_again = [f for f in files if f not in alone and any(same_file(test, f) for test in again)]
-        # the listed tests of the other files, and the ALONE files whole
-        groups.start("alone", alone + files_again, options, environment, work, only=again)
-        wait(groups[-1:])
-        retried = read(groups[-1].record)
+    beside = []
+    again = set()
+    stuck_beside = False
+    try:
+        for i, part in enumerate(parts):
+            groups.start(f"{i + 1}", part, worker_options, shared, work)
+        wait(groups)
+
+        beside = [r for g in groups for r in read(g.record)]
+        again = {test for test, outcome in outcomes(beside).items() if outcome == "skipped"}
+        # a process that did not end would run beside the files that need the machine to themselves
+        stuck_beside = not all(g.ended for g in groups)
+        if (alone or again) and not stuck_beside:
+            environment = {k: v for k, v in os.environ.items() if k != BESIDE}
+            files_again = sorted({file_by_nodeid[test] for test in again if file_by_nodeid[test] not in alone})
+            # the listed tests of the other files, and the ALONE files whole
+            groups.start("alone", alone + files_again, worker_options, environment, work, only=again)
+            wait(groups[-1:])
+            retried = read(groups[-1].record)
+    except BaseException as exc:
+        if not isinstance(exc, SystemExit):
+            end_sessions(groups, timeout=STOP_SECONDS)
+        raise
 
     for g in groups:
         g.show()
@@ -321,8 +417,9 @@ def main(argv):
     errors += [
         f"group {g.name} ended with exit {g.process.returncode}" for g in groups if g.process.returncode not in (0, 5)
     ]
+    stuck_any = any(not g.ended for g in groups)
     errors += [f"group {g.name} left processes that did not end" for g in groups if not g.ended]
-    if (alone or again) and stuck:
+    if (alone or again) and stuck_beside:
         errors.append("the run alone was not started, because a group did not end")
     print("===== all groups =====")
     if again:
@@ -336,7 +433,12 @@ def main(argv):
         print(f"FAILED {test}")
     for error in errors:
         print(f"FAILED {error}")
-    return 1 if errors or "failed" in worst.values() else 0
+    if stuck_any:
+        return UNRESOLVED_EXIT
+    if errors or "failed" in worst.values():
+        return 1
+    shutil.rmtree(work, ignore_errors=True)
+    return 0
 
 
 if __name__ == "__main__":

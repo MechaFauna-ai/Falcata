@@ -139,6 +139,17 @@ _STAYS = (
 
 
 def _gone(pid):
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.exists():
+        try:
+            stat = stat_path.read_text()
+            rparen = stat.rfind(")")
+            if rparen != -1:
+                state = stat[rparen + 2 :].split()[0]
+                if state in ("Z", "X", "x"):
+                    return True
+        except (FileNotFoundError, ProcessLookupError, IndexError):
+            return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -260,8 +271,188 @@ def test_a_group_that_cannot_be_ended_keeps_the_run_alone_from_starting(tmp_path
             "test_time_limit.py": "from pathlib import Path\n\n\ndef test_alone():\n    Path('ran').touch()\n",
         },
     )
-    assert status == 1, output
+    assert status == 125, output
     assert "group 1 left processes that did not end" in output, output
     assert "the run alone was not started" in output, output
     assert not (tmp_path / "ran").exists(), output
     assert "===== group alone" not in output, output
+
+
+def test_a_stuck_alone_group_exits_125(tmp_path):
+    patch = (
+        "end = runner.end_session\n"
+        "calls = [0]\n"
+        "def fake_end(process):\n"
+        "    calls[0] += 1\n"
+        "    ok = end(process)\n"
+        "    return ok if calls[0] == 1 else False\n"
+        "runner.end_session = fake_end\n"
+    )
+    status, output = _run_patched(
+        tmp_path,
+        patch,
+        {
+            "test_a.py": "def test_passes():\n    pass\n",
+            "test_time_limit.py": "def test_alone():\n    pass\n",
+        },
+    )
+    assert status == 125, output
+    assert "group alone left processes that did not end" in output, output
+
+
+def test_a_child_in_a_new_process_group_inside_the_session_is_ended(tmp_path):
+    child_spawner = (
+        "import os, signal, subprocess, sys, time\n"
+        "from pathlib import Path\n\n\n"
+        "def test_spawns_new_pgrp():\n"
+        "    p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], process_group=0)\n"
+        "    Path('child.pid.part').write_text(str(p.pid))\n"
+        "    Path('child.pid.part').rename('child.pid')\n"
+        "    os.kill(os.getppid(), signal.SIGKILL)\n"
+        "    time.sleep(120)\n"
+    )
+    result = _run(
+        tmp_path,
+        {
+            "test_a.py": child_spawner,
+            "test_time_limit.py": "def test_alone():\n    pass\n",
+        },
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert _gone(int((tmp_path / "child.pid").read_text()))
+
+
+def test_launch_error_terminates_earlier_groups(tmp_path):
+    patch = (
+        "real_popen = runner.subprocess.Popen\n"
+        "started = [0]\n"
+        "class FailSecondPopen(real_popen):\n"
+        "    def __init__(self, *args, **kwargs):\n"
+        "        if kwargs.get('start_new_session'):\n"
+        "            started[0] += 1\n"
+        "            if started[0] == 2:\n"
+        "                raise OSError('simulated spawn failure')\n"
+        "        super().__init__(*args, **kwargs)\n"
+        "        if kwargs.get('start_new_session') and started[0] == 1:\n"
+        "            Path('first.pid').write_text(str(self.pid))\n"
+        "runner.subprocess.Popen = FailSecondPopen\n"
+    )
+    (tmp_path / "test_a.py").write_text("import time\n\ndef test_a():\n    time.sleep(120)\n")
+    (tmp_path / "test_b.py").write_text("def test_b():\n    pass\n")
+    (tmp_path / "patched.py").write_text(_PATCHED.format(patch=patch))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "patched.py",
+            str(_RUNNER),
+            "--processes",
+            "2",
+            ".",
+            "--",
+            "-q",
+            "--forked",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode != 0
+    pid = int((tmp_path / "first.pid").read_text())
+    assert _gone(pid)
+
+
+def test_ignore_option_and_external_rootdir_preserve_coverage(tmp_path):
+    suite = tmp_path / "suite"
+    (suite / "one").mkdir(parents=True)
+    (suite / "two").mkdir(parents=True)
+    (suite / "one" / "test_a.py").write_text("def test_a():\n    pass\n")
+    (suite / "two" / "test_b.py").write_text("def test_b():\n    pass\n")
+    (suite / "two" / "test_ignored.py").write_text("def test_ignored():\n    assert False\n")
+    work_cwd = tmp_path / "elsewhere"
+    work_cwd.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(_RUNNER),
+            "--processes",
+            "2",
+            str(suite),
+            "--",
+            "--ignore",
+            str(suite / "two" / "test_ignored.py"),
+            "-q",
+            "--forked",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=work_cwd,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "2 tests collected; 2 passed" in output, output
+
+
+def test_stop_signals_all_groups_within_shared_deadline(tmp_path):
+    patch = (
+        "runner.STOP_SECONDS = 1.0\n"
+        "killed = []\n"
+        "real_kill = runner._kill_session_once\n"
+        "def track_kill(process):\n"
+        "    if process.pid not in killed:\n"
+        "        killed.append(process.pid)\n"
+        "        Path('killed.txt').write_text(str(len(killed)))\n"
+        "    real_kill(process)\n"
+        "    return False\n"
+        "runner._kill_session_once = track_kill\n"
+    )
+    (tmp_path / "test_a.py").write_text(
+        "import time\nfrom pathlib import Path\n\ndef test_a():\n    Path('a.ready').touch()\n    time.sleep(120)\n"
+    )
+    (tmp_path / "test_b.py").write_text(
+        "import time\nfrom pathlib import Path\n\ndef test_b():\n    Path('b.ready').touch()\n    time.sleep(120)\n"
+    )
+    (tmp_path / "patched.py").write_text(_PATCHED.format(patch=patch))
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "patched.py",
+            str(_RUNNER),
+            "--processes",
+            "2",
+            ".",
+            "--",
+            "-q",
+            "--forked",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=tmp_path,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 60
+        while not ((tmp_path / "a.ready").exists() and (tmp_path / "b.ready").exists()):
+            assert proc.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=30)
+        elapsed = time.monotonic() - t0
+    finally:
+        proc.kill()
+    assert rc == 128 + signal.SIGTERM
+    assert elapsed < 10.0
+    assert int((tmp_path / "killed.txt").read_text()) == 2
