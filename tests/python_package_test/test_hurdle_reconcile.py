@@ -175,6 +175,10 @@ def test_arguments():
         flc.reconcile_hurdle([0.5, 0.5], [0.5], [1.0], [1.0])
     with pytest.raises(ValueError, match="n_seeds"):
         flc.reconcile_hurdle(*(np.ones((2, 2, 2)),) * 4)
+    with pytest.raises(ValueError, match="masked"):
+        flc.reconcile_hurdle(np.ma.array([0.5, 0.5], mask=[0, 1]), *(np.full(2, 0.5),) * 3)
+    with pytest.raises(TypeError, match="real numbers"):
+        flc.reconcile_hurdle(np.array([0.5 + 1j]), [0.5], [1.0], [1.0])
     empty = flc.reconcile_hurdle(*(np.empty((0, 3)),) * 4)
     assert empty.masses.shape == (0, 3)
     assert (empty.excess_count, empty.max_excess) == (0, 0.0)

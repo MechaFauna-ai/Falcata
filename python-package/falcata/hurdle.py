@@ -31,7 +31,11 @@ class HurdleReconciliation(NamedTuple):
 
 
 def _host_heads(heads: List[Any]) -> List[np.ndarray]:
+    if any(np.ma.is_masked(h) for h in heads):
+        raise ValueError("masked values are missing predictions and cannot be pooled")
     arrays = [np.asarray(h) for h in heads]
+    if any(np.iscomplexobj(a) for a in arrays):
+        raise TypeError("probabilities and magnitudes must be real numbers")
     dtype = np.float32 if all(a.dtype == np.float32 for a in arrays) else np.float64
     return [np.require(a, dtype=dtype, requirements=["C", "A"]) for a in arrays]
 
@@ -42,6 +46,8 @@ def _device_heads(heads: List[Any]) -> List[Any]:
     if not (all(_is_cupy_array(h) for h in heads) or all(_is_torch_tensor(h) for h in heads)):
         raise TypeError("device inputs must be four CuPy arrays or four PyTorch CUDA tensors")
     dtypes = {np.dtype(h.__cuda_array_interface__["typestr"]) for h in heads}
+    if any(d.kind == "c" for d in dtypes):
+        raise TypeError("probabilities and magnitudes must be real numbers")
     dtype = np.dtype(np.float32) if dtypes == {np.dtype(np.float32)} else np.dtype(np.float64)
     out = []
     for h in heads:

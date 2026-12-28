@@ -10788,8 +10788,8 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
  *
  * Inputs are validated first, as a separate step: a probability that is not finite or outside ``[0, 1]``, or a
  * magnitude that is not finite, negative or above ``DBL_MAX / (2 * num_seeds)``, is an error that reports the number of
- * values of each kind, and no output is written. CPU and CUDA run the same IEEE double operations. Magnitudes below
- * about 1e-300 can underflow when they are weighted, which makes their conditional means and shares imprecise.
+ * values of each kind, and no output is written. CPU and CUDA run the same IEEE double operations. A product of
+ * a probability and a magnitude below about 1e-300 can underflow, which makes the pooled conditional mean imprecise.
  *
  * \param p_pos Probabilities of a positive target; element (row, seed) of each input is at
  *        ``row * row_stride + seed * seed_stride``
