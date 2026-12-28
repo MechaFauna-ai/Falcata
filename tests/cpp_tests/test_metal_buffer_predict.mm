@@ -13,6 +13,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../../src/boosting/metal/metal_boosting_ops.hpp"
 #include "../../src/metal/metal_context.hpp"
 
 namespace {
@@ -295,6 +296,80 @@ TEST(MetalBufferPredict, ZeroCopySharedPrivateAndOffsets) {
                   C_API_DTYPE_FLOAT64, &out_len, nullptr),
               -1);
   }
+}
+
+TEST(MetalBoostingOps, ZeroCopyLangevinAndCoxCacheIsolation) {
+  if (!Falcata::metal::HasMetalDevice()) {
+    GTEST_SKIP() << "No Apple Silicon Metal GPU attached to this host";
+  }
+
+  // 1. Verify MetalSharedScoreBuffer hits zero-copy in-place Langevin for non-page-multiple size.
+  constexpr int32_t kLangRows = 70003;  // 280,012 bytes (not a multiple of 16 KiB)
+  Falcata::metal::MetalSharedScoreBuffer shared_grad;
+  ASSERT_TRUE(shared_grad.Resize(kLangRows));
+  std::vector<float> staged_grad(kLangRows, 1.25f);
+  for (int32_t i = 0; i < kLangRows; ++i) {
+    shared_grad.data()[i] = 1.25f;
+  }
+  const uint64_t zc_before = Falcata::metal::MetalBoostingOpsGetZeroCopyLangevinCount();
+  ASSERT_TRUE(Falcata::metal::MetalLangevinAddNoise(kLangRows, 1, 0.2, 3, 42u, nullptr, shared_grad.data()));
+  const uint64_t zc_after_shared = Falcata::metal::MetalBoostingOpsGetZeroCopyLangevinCount();
+  EXPECT_EQ(zc_after_shared, zc_before + 1);
+
+  // Staged (non-shared, non-page-multiple) caller produces identical noise without incrementing zero-copy count.
+  ASSERT_TRUE(Falcata::metal::MetalLangevinAddNoise(kLangRows, 1, 0.2, 3, 42u, nullptr, staged_grad.data()));
+  EXPECT_EQ(Falcata::metal::MetalBoostingOpsGetZeroCopyLangevinCount(), zc_after_shared);
+  for (int32_t i = 0; i < kLangRows; i += 97) {
+    EXPECT_FLOAT_EQ(shared_grad.data()[i], staged_grad[i]);
+  }
+
+  // 2. Verify Cox table cache uploads once per unique cache_id with zero eviction across alternating calls.
+  constexpr int32_t kCoxRows = 16384;
+  std::vector<double> scores(kCoxRows, 0.0);
+  std::vector<int32_t> sort_order(kCoxRows);
+  std::vector<int32_t> tie_first(kCoxRows);
+  std::vector<int32_t> tie_last(kCoxRows);
+  std::vector<double> sorted_w(kCoxRows, 1.0);
+  std::vector<double> sorted_ev_w(kCoxRows, 1.0);
+  for (int32_t i = 0; i < kCoxRows; ++i) {
+    scores[i] = 0.01 * std::sin(static_cast<double>(i));
+    sort_order[i] = i;
+    tie_first[i] = i;
+    tie_last[i] = i;
+    sorted_ev_w[i] = (i % 3 == 0) ? 1.0 : 0.0;
+  }
+  Falcata::metal::MetalSharedScoreBuffer g_buf, h_buf;
+  ASSERT_TRUE(g_buf.Resize(kCoxRows));
+  ASSERT_TRUE(h_buf.Resize(kCoxRows));
+
+  const uint64_t id_obj = Falcata::metal::MetalCoxAllocateCacheId();
+  const uint64_t id_val = Falcata::metal::MetalCoxAllocateCacheId();
+  const uint64_t up_before = Falcata::metal::MetalBoostingOpsGetCoxUploadCount();
+  bool has_nf = false;
+  double nll = 0.0;
+  ASSERT_TRUE(Falcata::metal::MetalSurvivalCoxGetGradients(
+      id_obj, kCoxRows, scores.data(), nullptr, sort_order.data(), tie_first.data(), tie_last.data(),
+      sorted_w.data(), sorted_ev_w.data(), g_buf.data(), h_buf.data(), &has_nf));
+  EXPECT_FALSE(has_nf);
+  ASSERT_TRUE(Falcata::metal::MetalSurvivalCoxNLL(
+      id_val, kCoxRows, scores.data(), nullptr, sort_order.data(), tie_first.data(),
+      sorted_w.data(), sorted_ev_w.data(), &nll, &has_nf));
+  EXPECT_FALSE(has_nf);
+  EXPECT_EQ(Falcata::metal::MetalBoostingOpsGetCoxUploadCount(), up_before + 2);
+
+  // Alternating calls on id_obj and id_val must incur zero additional table uploads.
+  for (int it = 0; it < 3; ++it) {
+    ASSERT_TRUE(Falcata::metal::MetalSurvivalCoxGetGradients(
+        id_obj, kCoxRows, scores.data(), nullptr, sort_order.data(), tie_first.data(), tie_last.data(),
+        sorted_w.data(), sorted_ev_w.data(), g_buf.data(), h_buf.data(), &has_nf));
+    ASSERT_TRUE(Falcata::metal::MetalSurvivalCoxNLL(
+        id_val, kCoxRows, scores.data(), nullptr, sort_order.data(), tie_first.data(),
+        sorted_w.data(), sorted_ev_w.data(), &nll, &has_nf));
+  }
+  EXPECT_EQ(Falcata::metal::MetalBoostingOpsGetCoxUploadCount(), up_before + 2);
+
+  Falcata::metal::MetalCoxReleaseCache(id_obj);
+  Falcata::metal::MetalCoxReleaseCache(id_val);
 }
 
 #endif  // USE_METAL

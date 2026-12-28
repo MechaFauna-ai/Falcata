@@ -14,11 +14,17 @@ import numpy as np
 import pytest
 
 import falcata as flc
+from falcata.basic import _has_metal_predictor
 from falcata.diverse_ensemble import _plan_auto_gating_native
 from falcata.ensemble import eval_oof_loss, select_and_merge_ensemble
 
 HAS_CUDA = os.environ.get("TASK", "") == "cuda"
-DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not HAS_CUDA, reason="requires TASK=cuda"))]
+HAS_METAL = _has_metal_predictor()
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not HAS_CUDA, reason="requires TASK=cuda")),
+    pytest.param("metal", marks=pytest.mark.skipif(not HAS_METAL, reason="requires Metal backend")),
+]
 WARNING = "lie strictly between 0 and 1"
 
 

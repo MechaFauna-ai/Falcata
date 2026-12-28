@@ -15,12 +15,14 @@
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "../../metal/metal_context.hpp"
 
@@ -375,18 +377,15 @@ inline uint4 philox4x32_10(uint4 c, uint k0, uint k1) {
 }
 
 kernel void langevin_add_noise(
-    device const float* gradients_in [[buffer(0)]],
-    device float* gradients_out [[buffer(1)]],
-    device const float* weights [[buffer(2)]],
-    constant LangevinParams& p [[buffer(3)]],
+    device float* gradients [[buffer(0)]],
+    device const float* weights [[buffer(1)]],
+    constant LangevinParams& p [[buffer(2)]],
     uint gid [[thread_position_in_grid]]) {
   ulong total = ulong(p.num_data) * ulong(p.num_planes);
   if (ulong(gid) >= total) return;
   uint plane = gid / p.num_data;
   uint row = gid - plane * p.num_data;
-  float g0 = gradients_in[gid];
   if (p.has_weights != 0u && weights[row] == 0.0f) {
-    gradients_out[gid] = g0;
     return;
   }
   uint4 r = philox4x32_10(uint4(row, p.iter, plane, 0x4C414E47u), p.seed, 0x9E3779B9u);
@@ -395,7 +394,7 @@ kernel void langevin_add_noise(
   float mag = sqrt(-2.0f * log(u1));
   float z = mag * cospi(2.0f * u2);
   dd std_dd = dd(p.noise_std_hi, p.noise_std_lo);
-  gradients_out[gid] = g0 + dd_to_f32(dd_mul_f(std_dd, z));
+  gradients[gid] += dd_to_f32(dd_mul_f(std_dd, z));
 }
 
 // ============================================================================
@@ -1908,18 +1907,29 @@ struct BoostingOpsState {
   // Persistent shared staging pool (eliminates per-iteration MTLBuffer allocations).
   id<MTLBuffer> stage_pool[8] = {nil, nil, nil, nil, nil, nil, nil, nil};
 
-  // Cached immutable Cox per-dataset tables (avoid re-copying on every iter/eval).
-  const data_size_t* cox_cached_so = nullptr;
-  const data_size_t* cox_cached_tf = nullptr;
-  const data_size_t* cox_cached_tl = nullptr;
-  const double* cox_cached_sw = nullptr;
-  const double* cox_cached_sew = nullptr;
-  data_size_t cox_cached_n = 0;
-  id<MTLBuffer> cox_buf_so = nil;
-  id<MTLBuffer> cox_buf_tf = nil;
-  id<MTLBuffer> cox_buf_tl = nil;
-  id<MTLBuffer> cox_buf_sw = nil;
-  id<MTLBuffer> cox_buf_sew = nil;
+  // Short-lived resource-lifecycle mutex for shared_buf_registry and cox_tables.
+  // NEVER held across Log::Warning or waitUntilCompleted, preventing any re-entrant
+  // teardown deadlock from Python GC/logging callbacks and avoiding contention with GPU work.
+  std::mutex registry_mu;
+
+  // Registry of active MetalSharedScoreBuffer allocations so MappedBuffer::Bind
+  // operates zero-copy for any row count (even when byte_len % vm_page_size != 0).
+  std::unordered_map<const void*, id<MTLBuffer>> shared_buf_registry;
+
+  // Per-instance cached immutable Cox tables keyed by unique monotonic cache_id
+  // (released on objective/metric destruction or re-Init; zero eviction between
+  // objective and multiple validation metrics, zero stale pointer reuse).
+  struct CoxTableEntry {
+    data_size_t n = 0;
+    id<MTLBuffer> buf_so = nil;
+    id<MTLBuffer> buf_tf = nil;
+    id<MTLBuffer> buf_tl = nil;
+    id<MTLBuffer> buf_sw = nil;
+    id<MTLBuffer> buf_sew = nil;
+  };
+  std::unordered_map<uint64_t, CoxTableEntry> cox_tables;
+  std::atomic<uint64_t> zero_copy_langevin_count{0};
+  std::atomic<uint64_t> cox_upload_count{0};
 
   bool EnsureInit() {
     if (initialized) return available;
@@ -1992,39 +2002,61 @@ struct BoostingOpsState {
     return b;
   }
 
-  bool EnsureCoxTables(data_size_t num_data,
+  bool EnsureCoxTables(uint64_t cache_id,
+                       data_size_t num_data,
                        const data_size_t* sort_order,
                        const data_size_t* tie_first,
                        const data_size_t* tie_last,
                        const double* sorted_w,
-                       const double* sorted_event_w) {
-    const bool same_base = (cox_cached_n == num_data && cox_cached_so == sort_order &&
-                            cox_cached_tf == tie_first && cox_cached_sw == sorted_w &&
-                            cox_cached_sew == sorted_event_w && cox_buf_so != nil &&
-                            cox_buf_tf != nil && cox_buf_sw != nil && cox_buf_sew != nil);
+                       const double* sorted_event_w,
+                       CoxTableEntry* out_entry) {
+    if (cache_id == 0 || out_entry == nullptr) return false;
+    {
+      std::lock_guard<std::mutex> lock(registry_mu);
+      auto it = cox_tables.find(cache_id);
+      if (it != cox_tables.end() && it->second.n == num_data &&
+          it->second.buf_so != nil && it->second.buf_tf != nil &&
+          it->second.buf_sw != nil && it->second.buf_sew != nil &&
+          (tie_last == nullptr || it->second.buf_tl != nil)) {
+        *out_entry = it->second;
+        return true;
+      }
+    }
     const size_t n = static_cast<size_t>(num_data);
-    if (!same_base) {
-      cox_cached_so = nullptr;
-      cox_buf_so = [device newBufferWithBytes:sort_order length:n * sizeof(data_size_t) options:MTLResourceStorageModeShared];
-      cox_buf_tf = [device newBufferWithBytes:tie_first length:n * sizeof(data_size_t) options:MTLResourceStorageModeShared];
-      cox_buf_sw = [device newBufferWithBytes:sorted_w length:n * sizeof(double) options:MTLResourceStorageModeShared];
-      cox_buf_sew = [device newBufferWithBytes:sorted_event_w length:n * sizeof(double) options:MTLResourceStorageModeShared];
-      cox_buf_tl = nil;
-      cox_cached_tl = nullptr;
-      if (cox_buf_so == nil || cox_buf_tf == nil || cox_buf_sw == nil || cox_buf_sew == nil) {
+    CoxTableEntry entry{};
+    bool need_base = true;
+    {
+      std::lock_guard<std::mutex> lock(registry_mu);
+      auto it = cox_tables.find(cache_id);
+      if (it != cox_tables.end() && it->second.n == num_data &&
+          it->second.buf_so != nil && it->second.buf_tf != nil &&
+          it->second.buf_sw != nil && it->second.buf_sew != nil) {
+        entry = it->second;
+        need_base = false;
+      }
+    }
+    if (need_base) {
+      entry.buf_so = [device newBufferWithBytes:sort_order length:n * sizeof(data_size_t) options:MTLResourceStorageModeShared];
+      entry.buf_tf = [device newBufferWithBytes:tie_first length:n * sizeof(data_size_t) options:MTLResourceStorageModeShared];
+      entry.buf_sw = [device newBufferWithBytes:sorted_w length:n * sizeof(double) options:MTLResourceStorageModeShared];
+      entry.buf_sew = [device newBufferWithBytes:sorted_event_w length:n * sizeof(double) options:MTLResourceStorageModeShared];
+      if (entry.buf_so == nil || entry.buf_tf == nil || entry.buf_sw == nil || entry.buf_sew == nil) {
         return false;
       }
-      cox_cached_n = num_data;
-      cox_cached_so = sort_order;
-      cox_cached_tf = tie_first;
-      cox_cached_sw = sorted_w;
-      cox_cached_sew = sorted_event_w;
+      entry.n = num_data;
+      cox_upload_count.fetch_add(1, std::memory_order_relaxed);
     }
-    if (tie_last != nullptr && (cox_cached_tl != tie_last || cox_buf_tl == nil)) {
-      cox_buf_tl = [device newBufferWithBytes:tie_last length:n * sizeof(data_size_t) options:MTLResourceStorageModeShared];
-      if (cox_buf_tl == nil) return false;
-      cox_cached_tl = tie_last;
+    if (tie_last != nullptr && entry.buf_tl == nil) {
+      entry.buf_tl = [device newBufferWithBytes:tie_last length:n * sizeof(data_size_t) options:MTLResourceStorageModeShared];
+      if (entry.buf_tl == nil) {
+        return false;
+      }
     }
+    {
+      std::lock_guard<std::mutex> lock(registry_mu);
+      cox_tables[cache_id] = entry;
+    }
+    *out_entry = entry;
     return true;
   }
 
@@ -2062,12 +2094,14 @@ struct BoostingOpsState {
 };
 
 BoostingOpsState& GetState() {
-  static BoostingOpsState s;
-  return s;
+  // Immortal singleton: avoids static destruction order races with MetalSharedScoreBuffer
+  // and SurvivalCoxLoss/CoxNLLMetric destructors at process exit.
+  static BoostingOpsState* s = new BoostingOpsState();
+  return *s;
 }
 
-// Wrap a host pointer as a Metal buffer: zero-copy when page-aligned & page-multiple,
-// otherwise reuse a persistent shared staging slot (avoiding per-iteration allocations).
+// Wrap a host pointer as a Metal buffer: zero-copy when backed by MetalSharedScoreBuffer
+// or when page-aligned & page-multiple; otherwise reuse a persistent shared staging slot.
 struct MappedBuffer {
   id<MTLBuffer> buf = nil;
   size_t offset = 0;
@@ -2081,6 +2115,15 @@ struct MappedBuffer {
     offset = 0;
     needs_writeback = false;
     if (len == 0 || ptr == nullptr) return false;
+    {
+      std::lock_guard<std::mutex> lock(st.registry_mu);
+      auto reg_it = st.shared_buf_registry.find(ptr);
+      if (reg_it != st.shared_buf_registry.end() && reg_it->second != nil &&
+          [reg_it->second length] >= len) {
+        buf = reg_it->second;
+        return true;
+      }
+    }
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     const size_t page = static_cast<size_t>(vm_page_size);
     if (page > 0 && (addr % page) == 0 && (len % page) == 0) {
@@ -2119,6 +2162,97 @@ inline double SumDDPartials(id<MTLBuffer> buf, uint32_t count) {
 
 }  // namespace
 
+MetalSharedScoreBuffer::~MetalSharedScoreBuffer() { Clear(); }
+
+void MetalSharedScoreBuffer::Clear() {
+  if (mtl_buf_ == nullptr) {
+    data_ = nullptr;
+    size_ = 0;
+    capacity_ = 0;
+    return;
+  }
+  @autoreleasepool {
+    auto& st = GetState();
+    {
+      std::lock_guard<std::mutex> lock(st.registry_mu);
+      if (data_ != nullptr) {
+        st.shared_buf_registry.erase(data_);
+      }
+    }
+    id<MTLBuffer> released = (__bridge_transfer id<MTLBuffer>)mtl_buf_;
+    (void)released;
+  }
+  mtl_buf_ = nullptr;
+  data_ = nullptr;
+  size_ = 0;
+  capacity_ = 0;
+}
+
+bool MetalSharedScoreBuffer::Resize(size_t count) {
+  if (count <= capacity_ && mtl_buf_ != nullptr) {
+    size_ = count;
+    return true;
+  }
+  auto& ctx = MetalContext::Instance();
+  if (!ctx.IsAvailable()) return false;
+  @autoreleasepool {
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.device();
+    if (dev == nil) return false;
+    const size_t max_elems = static_cast<size_t>([dev maxBufferLength]) / sizeof(score_t);
+    if (count > max_elems) {
+      return false;
+    }
+    const size_t grown_cap = std::max<size_t>(count, std::max<size_t>(16, capacity_ * 2));
+    const size_t new_cap = std::min<size_t>(grown_cap, max_elems);
+    const size_t bytes = new_cap * sizeof(score_t);
+    id<MTLBuffer> new_buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (new_buf == nil) return false;
+    score_t* new_ptr = static_cast<score_t*>([new_buf contents]);
+    if (data_ != nullptr && size_ > 0) {
+      std::memcpy(new_ptr, data_, std::min(size_, count) * sizeof(score_t));
+    }
+    auto& st = GetState();
+    {
+      std::lock_guard<std::mutex> lock(st.registry_mu);
+      if (data_ != nullptr) {
+        st.shared_buf_registry.erase(data_);
+      }
+      st.shared_buf_registry[new_ptr] = new_buf;
+    }
+    if (mtl_buf_ != nullptr) {
+      id<MTLBuffer> old_buf = (__bridge_transfer id<MTLBuffer>)mtl_buf_;
+      (void)old_buf;
+    }
+    mtl_buf_ = (__bridge_retained void*)new_buf;
+    data_ = new_ptr;
+    size_ = count;
+    capacity_ = new_cap;
+    return true;
+  }
+}
+
+uint64_t MetalCoxAllocateCacheId() {
+  static std::atomic<uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+void MetalCoxReleaseCache(uint64_t cache_id) {
+  if (cache_id == 0) return;
+  @autoreleasepool {
+    auto& st = GetState();
+    std::lock_guard<std::mutex> lock(st.registry_mu);
+    st.cox_tables.erase(cache_id);
+  }
+}
+
+uint64_t MetalBoostingOpsGetZeroCopyLangevinCount() {
+  return GetState().zero_copy_langevin_count.load(std::memory_order_relaxed);
+}
+
+uint64_t MetalBoostingOpsGetCoxUploadCount() {
+  return GetState().cox_upload_count.load(std::memory_order_relaxed);
+}
+
 bool MetalLangevinAddNoise(data_size_t num_data,
                            int num_planes,
                            double noise_std,
@@ -2137,20 +2271,18 @@ bool MetalLangevinAddNoise(data_size_t num_data,
     if (!st.EnsureInit()) return false;
 
     const size_t gbytes = static_cast<size_t>(total) * sizeof(score_t);
-    MappedBuffer g_in_buf, w_buf;
-    if (!g_in_buf.Bind(st, 0, gradients, gbytes, true)) {
+    MappedBuffer g_buf, w_buf;
+    if (!g_buf.Bind(st, 0, gradients, gbytes, true)) {
       Log::Warning("MetalLangevinAddNoise: failed to stage gradients; falling back to CPU.");
       return false;
     }
-    // Always write to a dedicated output buffer so gradients is never mutated if CB fails.
-    id<MTLBuffer> g_out_mtl = st.EnsureStageSlot(1, gbytes);
-    if (g_out_mtl == nil) {
-      Log::Warning("MetalLangevinAddNoise: output buffer allocation failed; falling back to CPU.");
-      return false;
-    }
+    // Single writable buffer argument avoids MSL buffer aliasing UB:
+    // - zero-copy path (!needs_writeback): mutates shared UMA buffer directly (0 bytes copied).
+    // - staged path (needs_writeback): mutates stage_pool[0] and writes back only on success.
+    const bool zero_copy_inplace = !g_buf.needs_writeback;
     id<MTLBuffer> w_mtl = st.dummy_buf;
     if (weights != nullptr) {
-      if (!w_buf.Bind(st, 2, weights, static_cast<size_t>(num_data) * sizeof(label_t), true)) {
+      if (!w_buf.Bind(st, 1, weights, static_cast<size_t>(num_data) * sizeof(label_t), true)) {
         Log::Warning("MetalLangevinAddNoise: failed to stage weights; falling back to CPU.");
         return false;
       }
@@ -2172,10 +2304,9 @@ bool MetalLangevinAddNoise(data_size_t num_data,
       return false;
     }
     [enc setComputePipelineState:st.pso_langevin];
-    [enc setBuffer:g_in_buf.buf offset:0 atIndex:0];
-    [enc setBuffer:g_out_mtl offset:0 atIndex:1];
-    [enc setBuffer:w_mtl offset:0 atIndex:2];
-    [enc setBytes:&params length:sizeof(params) atIndex:3];
+    [enc setBuffer:g_buf.buf offset:0 atIndex:0];
+    [enc setBuffer:w_mtl offset:0 atIndex:1];
+    [enc setBytes:&params length:sizeof(params) atIndex:2];
     const uint32_t tg = 256u;
     const uint32_t grid = (static_cast<uint32_t>(total) + tg - 1u) / tg;
     [enc dispatchThreadgroups:MTLSizeMake(grid, 1, 1) threadsPerThreadgroup:MTLSizeMake(tg, 1, 1)];
@@ -2183,10 +2314,18 @@ bool MetalLangevinAddNoise(data_size_t num_data,
     [cb commit];
     [cb waitUntilCompleted];
     if ([cb status] != MTLCommandBufferStatusCompleted) {
+      if (zero_copy_inplace) {
+        Log::Fatal("MetalLangevinAddNoise: in-place Metal command buffer failed (status=%ld)",
+                   static_cast<long>([cb status]));  // NOLINT(runtime/int)
+      }
       Log::Warning("MetalLangevinAddNoise: Metal command buffer failed; falling back to CPU.");
       return false;
     }
-    std::memcpy(gradients, [g_out_mtl contents], gbytes);
+    if (zero_copy_inplace) {
+      st.zero_copy_langevin_count.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_buf.WriteBackIfNeeded();
+    }
     return true;
   }
 }
@@ -2750,7 +2889,8 @@ bool MetalSurvivalAFTNLL(data_size_t num_data,
   }
 }
 
-bool MetalSurvivalCoxGetGradients(data_size_t num_data,
+bool MetalSurvivalCoxGetGradients(uint64_t cache_id,
+                                  data_size_t num_data,
                                   const double* score,
                                   const label_t* weights,
                                   const data_size_t* sort_order,
@@ -2761,7 +2901,7 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
                                   score_t* gradients,
                                   score_t* hessians,
                                   bool* out_has_nonfinite) {
-  if (num_data < 16384 || score == nullptr || sort_order == nullptr ||
+  if (cache_id == 0 || num_data < 16384 || score == nullptr || sort_order == nullptr ||
       tie_first == nullptr || tie_last == nullptr || sorted_w == nullptr ||
       sorted_event_w == nullptr || gradients == nullptr || hessians == nullptr ||
       out_has_nonfinite == nullptr) {
@@ -2776,8 +2916,10 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
     const uint32_t tg = 256u;
     const uint32_t n_blocks = (static_cast<uint32_t>(num_data) + tg - 1u) / tg;
     const uint32_t max_blocks = std::min<uint32_t>(512u, n_blocks);
+    BoostingOpsState::CoxTableEntry cox_tbl{};
     if (!st.EnsureCoxScratch(n, n_blocks, true) ||
-        !st.EnsureCoxTables(num_data, sort_order, tie_first, tie_last, sorted_w, sorted_event_w)) {
+        !st.EnsureCoxTables(cache_id, num_data, sort_order, tie_first, tie_last,
+                            sorted_w, sorted_event_w, &cox_tbl)) {
       Log::Warning("MetalSurvivalCoxGetGradients: scratch/table allocation failed; falling back to CPU.");
       return false;
     }
@@ -2836,8 +2978,8 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
     // Pass 2: exp_s + intra-block suffix risk_sum
     [enc setComputePipelineState:st.pso_cox_exp_suffix];
     [enc setBuffer:sc_buf.buf offset:0 atIndex:0];
-    [enc setBuffer:st.cox_buf_so offset:0 atIndex:1];
-    [enc setBuffer:st.cox_buf_sw offset:0 atIndex:2];
+    [enc setBuffer:cox_tbl.buf_so offset:0 atIndex:1];
+    [enc setBuffer:cox_tbl.buf_sw offset:0 atIndex:2];
     [enc setBuffer:st.cox_state_buf offset:0 atIndex:3];
     [enc setBuffer:st.cox_exp_s offset:0 atIndex:4];
     [enc setBuffer:st.cox_risk_sum offset:0 atIndex:5];
@@ -2861,8 +3003,8 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
 
     // Pass 5: intra-block prefix scan of cum_h1 & cum_h2
     [enc setComputePipelineState:st.pso_cox_prefix_h12];
-    [enc setBuffer:st.cox_buf_sew offset:0 atIndex:0];
-    [enc setBuffer:st.cox_buf_tf offset:0 atIndex:1];
+    [enc setBuffer:cox_tbl.buf_sew offset:0 atIndex:0];
+    [enc setBuffer:cox_tbl.buf_tf offset:0 atIndex:1];
     [enc setBuffer:st.cox_risk_sum offset:0 atIndex:2];
     [enc setBuffer:st.cox_state_buf offset:0 atIndex:3];
     [enc setBuffer:st.cox_cum_h1 offset:0 atIndex:4];
@@ -2884,10 +3026,10 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
 
     // Pass 7: scatter gradients & hessians
     [enc setComputePipelineState:st.pso_cox_scatter];
-    [enc setBuffer:st.cox_buf_so offset:0 atIndex:0];
-    [enc setBuffer:st.cox_buf_tl offset:0 atIndex:1];
-    [enc setBuffer:st.cox_buf_sw offset:0 atIndex:2];
-    [enc setBuffer:st.cox_buf_sew offset:0 atIndex:3];
+    [enc setBuffer:cox_tbl.buf_so offset:0 atIndex:0];
+    [enc setBuffer:cox_tbl.buf_tl offset:0 atIndex:1];
+    [enc setBuffer:cox_tbl.buf_sw offset:0 atIndex:2];
+    [enc setBuffer:cox_tbl.buf_sew offset:0 atIndex:3];
     [enc setBuffer:st.cox_exp_s offset:0 atIndex:4];
     [enc setBuffer:st.cox_cum_h1 offset:0 atIndex:5];
     [enc setBuffer:st.cox_cum_h2 offset:0 atIndex:6];
@@ -2923,7 +3065,8 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
   }
 }
 
-bool MetalSurvivalCoxNLL(data_size_t num_data,
+bool MetalSurvivalCoxNLL(uint64_t cache_id,
+                         data_size_t num_data,
                          const double* score,
                          const label_t* weights,
                          const data_size_t* sort_order,
@@ -2932,7 +3075,7 @@ bool MetalSurvivalCoxNLL(data_size_t num_data,
                          const double* sorted_event_w,
                          double* out_nll,
                          bool* out_has_nonfinite) {
-  if (num_data < 16384 || score == nullptr || sort_order == nullptr ||
+  if (cache_id == 0 || num_data < 16384 || score == nullptr || sort_order == nullptr ||
       tie_first == nullptr || sorted_w == nullptr || sorted_event_w == nullptr ||
       out_nll == nullptr || out_has_nonfinite == nullptr) {
     return false;
@@ -2946,8 +3089,10 @@ bool MetalSurvivalCoxNLL(data_size_t num_data,
     const uint32_t tg = 256u;
     const uint32_t n_blocks = (static_cast<uint32_t>(num_data) + tg - 1u) / tg;
     const uint32_t max_blocks = std::min<uint32_t>(512u, n_blocks);
+    BoostingOpsState::CoxTableEntry cox_tbl{};
     if (!st.EnsureCoxScratch(n, n_blocks, false) ||
-        !st.EnsureCoxTables(num_data, sort_order, tie_first, nullptr, sorted_w, sorted_event_w)) {
+        !st.EnsureCoxTables(cache_id, num_data, sort_order, tie_first, nullptr,
+                            sorted_w, sorted_event_w, &cox_tbl)) {
       Log::Warning("MetalSurvivalCoxNLL: scratch/table allocation failed; falling back to CPU.");
       return false;
     }
@@ -3001,8 +3146,8 @@ bool MetalSurvivalCoxNLL(data_size_t num_data,
 
     [enc setComputePipelineState:st.pso_cox_exp_suffix];
     [enc setBuffer:sc_buf.buf offset:0 atIndex:0];
-    [enc setBuffer:st.cox_buf_so offset:0 atIndex:1];
-    [enc setBuffer:st.cox_buf_sw offset:0 atIndex:2];
+    [enc setBuffer:cox_tbl.buf_so offset:0 atIndex:1];
+    [enc setBuffer:cox_tbl.buf_sw offset:0 atIndex:2];
     [enc setBuffer:st.cox_state_buf offset:0 atIndex:3];
     [enc setBuffer:st.cox_exp_s offset:0 atIndex:4];
     [enc setBuffer:st.cox_risk_sum offset:0 atIndex:5];
@@ -3024,9 +3169,9 @@ bool MetalSurvivalCoxNLL(data_size_t num_data,
 
     [enc setComputePipelineState:st.pso_cox_nll];
     [enc setBuffer:sc_buf.buf offset:0 atIndex:0];
-    [enc setBuffer:st.cox_buf_so offset:0 atIndex:1];
-    [enc setBuffer:st.cox_buf_tf offset:0 atIndex:2];
-    [enc setBuffer:st.cox_buf_sew offset:0 atIndex:3];
+    [enc setBuffer:cox_tbl.buf_so offset:0 atIndex:1];
+    [enc setBuffer:cox_tbl.buf_tf offset:0 atIndex:2];
+    [enc setBuffer:cox_tbl.buf_sew offset:0 atIndex:3];
     [enc setBuffer:st.cox_risk_sum offset:0 atIndex:4];
     [enc setBuffer:st.cox_state_buf offset:0 atIndex:5];
     [enc setBuffer:st.partial_a offset:0 atIndex:6];

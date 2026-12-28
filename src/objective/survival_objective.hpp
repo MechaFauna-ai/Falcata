@@ -299,10 +299,28 @@ class SurvivalCoxLoss : public ObjectiveFunction {
 
   explicit SurvivalCoxLoss(const std::vector<std::string>&) {}
 
-  ~SurvivalCoxLoss() override {}
+  ~SurvivalCoxLoss() override {
+    #ifdef USE_METAL
+    if (metal_cox_cache_id_ != 0) {
+      metal::MetalCoxReleaseCache(metal_cox_cache_id_);
+      metal_cox_cache_id_ = 0;
+    }
+    #endif  // USE_METAL
+  }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    #ifdef USE_METAL
+    if (metal_cox_cache_id_ != 0) {
+      metal::MetalCoxReleaseCache(metal_cox_cache_id_);
+      metal_cox_cache_id_ = 0;
+    }
+    #endif  // USE_METAL
     InitCoxTables(metadata, num_data);
+    #ifdef USE_METAL
+    if (use_metal_) {
+      metal_cox_cache_id_ = metal::MetalCoxAllocateCacheId();
+    }
+    #endif  // USE_METAL
     exp_s_.resize(static_cast<size_t>(num_data_));
     risk_sum_.resize(static_cast<size_t>(num_data_));
     cum_h1_.resize(static_cast<size_t>(num_data_));
@@ -316,8 +334,8 @@ class SurvivalCoxLoss : public ObjectiveFunction {
     #ifdef USE_METAL
     if (use_metal_) {
       bool has_nf = false;
-      if (metal::MetalSurvivalCoxGetGradients(num_data_, score, weights_, sort_order_.data(),
-                                              tie_first_.data(), tie_last_.data(),
+      if (metal::MetalSurvivalCoxGetGradients(metal_cox_cache_id_, num_data_, score, weights_,
+                                              sort_order_.data(), tie_first_.data(), tie_last_.data(),
                                               sorted_w_.data(), sorted_event_w_.data(),
                                               gradients, hessians, &has_nf)) {
         if (has_nf) {
@@ -485,6 +503,7 @@ class SurvivalCoxLoss : public ObjectiveFunction {
   mutable std::vector<double> cum_h2_;
   #ifdef USE_METAL
   bool use_metal_ = false;
+  uint64_t metal_cox_cache_id_ = 0;
   #endif  // USE_METAL
 };
 

@@ -874,7 +874,10 @@ void GBDT::Boosting() {
           ? nesterov_g_train_->score()
           : GetTrainingScore(&num_score);
   if (config_->bagging_by_query) {
-    data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    data_sample_strategy_->Bagging(
+        iter_, tree_learner_.get(),
+        gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
+        hessians_pointer_ != nullptr ? hessians_pointer_ : hessians_.data());
     SyncBaggingToActiveFeatureView();
     objective_function_->
       GetGradientsWithSampledQueries(score_for_grad, data_sample_strategy_->num_sampled_queries(), data_sample_strategy_->sampled_query_indices(), gradients_pointer_, hessians_pointer_);
@@ -2090,8 +2093,8 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   if (!config_->bagging_by_query) {
     data_sample_strategy_->Bagging(
         iter_, tree_learner_.get(),
-        boosting_on_gpu_ ? gradients_pointer_ : gradients_.data(),
-        boosting_on_gpu_ ? hessians_pointer_ : hessians_.data());
+        (boosting_on_gpu_ || gradients_pointer_ != nullptr) ? gradients_pointer_ : gradients_.data(),
+        (boosting_on_gpu_ || hessians_pointer_ != nullptr) ? hessians_pointer_ : hessians_.data());
   }
   SyncBaggingToActiveFeatureView();
   const bool is_use_subset = data_sample_strategy_->is_use_subset();
@@ -3163,7 +3166,10 @@ bool GBDT::VectorTrainOneIter() {
   // bagging: draw this iteration's row subset and hand it to the tree
   // learner's data partition (every target's histogram plane reads the same
   // subset through the partition's index list)
-  data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+  data_sample_strategy_->Bagging(
+      iter_, tree_learner_.get(),
+      gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
+      hessians_pointer_ != nullptr ? hessians_pointer_ : hessians_.data());
   SyncBaggingToActiveFeatureView();
 
   std::unique_ptr<Tree> new_tree;
@@ -4411,12 +4417,24 @@ void GBDT::ResetGradientBuffers() {
       hessians_pointer_ = cuda_hessians_.RawData();
     } else {
     #endif  // USE_CUDA
-      if (gradients_.size() < total_size) {
-        gradients_.resize(total_size);
-        hessians_.resize(total_size);
+      #ifdef USE_METAL
+      if (config_->device_type == std::string("metal") &&
+          metal_gradients_.Resize(total_size) && metal_hessians_.Resize(total_size)) {
+        gradients_pointer_ = metal_gradients_.data();
+        hessians_pointer_ = metal_hessians_.data();
+      } else {
+        metal_gradients_.Clear();
+        metal_hessians_.Clear();
+      #endif  // USE_METAL
+        if (gradients_.size() < total_size) {
+          gradients_.resize(total_size);
+          hessians_.resize(total_size);
+        }
+        gradients_pointer_ = gradients_.data();
+        hessians_pointer_ = hessians_.data();
+      #ifdef USE_METAL
       }
-      gradients_pointer_ = gradients_.data();
-      hessians_pointer_ = hessians_.data();
+      #endif  // USE_METAL
     #ifdef USE_CUDA
     }
     #endif  // USE_CUDA
