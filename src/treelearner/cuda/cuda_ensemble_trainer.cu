@@ -496,24 +496,39 @@ __global__ void EnsembleMemberRowMultStatsKernel(
     const uint8_t* __restrict__ row_mult,
     const data_size_t num_data,
     const int is_binary,
-    double* __restrict__ block_sums,
+    ExactDoubleAccum* __restrict__ exact_sums,
     EnsembleMemberInitStats* __restrict__ out_stats) {
   static_assert(kEnsembleBlock == 256, "Second-stage warp reduction assumes 8 warps (kEnsembleBlock == 256).");
-  __shared__ double s_sum_l[kEnsembleBlock / 32];
-  __shared__ double s_sum_w[kEnsembleBlock / 32];
+  static_assert(kEnsembleBlock >= kExactDoubleDigits, "Block size must cover ExactDoubleAccum limbs.");
+  __shared__ ExactDoubleAccum s_l;
+  __shared__ ExactDoubleAccum s_w;
   __shared__ uint32_t s_pos[kEnsembleBlock / 32];
   __shared__ uint32_t s_neg[kEnsembleBlock / 32];
   __shared__ uint32_t s_gt1[kEnsembleBlock / 32];
 
-  double loc_l = 0.0;
-  double loc_w = 0.0;
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    s_l.digits[threadIdx.x] = 0LL;
+    s_w.digits[threadIdx.x] = 0LL;
+  }
+  if (threadIdx.x == 0u) {
+    s_l.flags = 0u;
+    s_l.pad = 0u;
+    s_w.flags = 0u;
+    s_w.pad = 0u;
+  }
+  __syncthreads();
+
   uint32_t loc_pos = 0u;
   uint32_t loc_neg = 0u;
   uint32_t loc_gt1 = 0u;
 
-  for (data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < num_data;
-       i += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    const data_size_t i = static_cast<data_size_t>(idx);
     const uint8_t rm = (row_mult != nullptr) ? row_mult[i] : 1u;
     if (rm == 0u) {
       continue;
@@ -528,56 +543,75 @@ __global__ void EnsembleMemberRowMultStatsKernel(
     if (is_binary != 0) {
       if (labels[i] > 0) {
         ++loc_pos;
-        loc_l += w;
+        if (w != 0.0) {
+          ExactDoubleAtomicAdd(&s_l, w);
+        }
       } else {
         ++loc_neg;
       }
     } else {
-      loc_l += static_cast<double>(labels[i]) * w;
+      const double lw = static_cast<double>(labels[i]) * w;
+      if (lw != 0.0) {
+        ExactDoubleAtomicAdd(&s_l, lw);
+      }
     }
-    loc_w += w;
+    if (w != 0.0) {
+      ExactDoubleAtomicAdd(&s_w, w);
+    }
   }
 
   const int lane = static_cast<int>(threadIdx.x & 31u);
   const int warp = static_cast<int>(threadIdx.x >> 5);
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    loc_l += __shfl_down_sync(0xffffffffu, loc_l, off);
-    loc_w += __shfl_down_sync(0xffffffffu, loc_w, off);
     loc_pos += __shfl_down_sync(0xffffffffu, loc_pos, off);
     loc_neg += __shfl_down_sync(0xffffffffu, loc_neg, off);
     loc_gt1 |= __shfl_down_sync(0xffffffffu, loc_gt1, off);
   }
   if (lane == 0) {
-    s_sum_l[warp] = loc_l;
-    s_sum_w[warp] = loc_w;
     s_pos[warp] = loc_pos;
     s_neg[warp] = loc_neg;
     s_gt1[warp] = loc_gt1;
   }
   __syncthreads();
+
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    const unsigned long long dl = static_cast<unsigned long long>(s_l.digits[threadIdx.x]);  // NOLINT(runtime/int)
+    const unsigned long long dw = static_cast<unsigned long long>(s_w.digits[threadIdx.x]);  // NOLINT(runtime/int)
+    if (dl != 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[0].digits + threadIdx.x), dl);  // NOLINT(runtime/int)
+    }
+    if (dw != 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[1].digits + threadIdx.x), dw);  // NOLINT(runtime/int)
+    }
+  }
   if (warp == 0) {
     constexpr int kWarps = kEnsembleBlock / 32;
-    double vl = (lane < kWarps) ? s_sum_l[lane] : 0.0;
-    double vw = (lane < kWarps) ? s_sum_w[lane] : 0.0;
     uint32_t vp = (lane < kWarps) ? s_pos[lane] : 0u;
     uint32_t vn = (lane < kWarps) ? s_neg[lane] : 0u;
     uint32_t vg = (lane < kWarps) ? s_gt1[lane] : 0u;
     #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
-      vl += __shfl_down_sync(0xffffffffu, vl, off);
-      vw += __shfl_down_sync(0xffffffffu, vw, off);
       vp += __shfl_down_sync(0xffffffffu, vp, off);
       vn += __shfl_down_sync(0xffffffffu, vn, off);
       vg |= __shfl_down_sync(0xffffffffu, vg, off);
     }
     if (lane == 0) {
-      block_sums[blockIdx.x] = vl;
-      block_sums[gridDim.x + blockIdx.x] = vw;
+      if (s_l.flags != 0u) atomicOr(&exact_sums[0].flags, s_l.flags);
+      if (s_w.flags != 0u) atomicOr(&exact_sums[1].flags, s_w.flags);
       if (vp > 0u) atomicAdd(&out_stats->cnt_pos, vp);
       if (vn > 0u) atomicAdd(&out_stats->cnt_neg, vn);
       if (vg != 0u) atomicOr(&out_stats->has_gt1, 1u);
     }
+  }
+}
+
+__global__ void EnsembleFinalizeMemberRowMultStatsKernel(
+    const ExactDoubleAccum* __restrict__ exact_sums,
+    EnsembleMemberInitStats* __restrict__ out_stats) {
+  if (threadIdx.x == 0u && blockIdx.x == 0u) {
+    out_stats->sum_l = ExactDoubleToDouble(exact_sums[0]);
+    out_stats->sum_w = ExactDoubleToDouble(exact_sums[1]);
   }
 }
 
@@ -586,17 +620,17 @@ __global__ void EnsembleMemberRowMultStatsKernel(
 void EnsembleLaunchMemberRowMultStats(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
     const data_size_t num_data, const bool is_binary,
-    double* block_sums, EnsembleMemberInitStats* out_stats, cudaStream_t stream) {
+    ExactDoubleAccum* exact_sums, EnsembleMemberInitStats* out_stats, cudaStream_t stream) {
   CUDASUCCESS_OR_FATAL(cudaMemsetAsync(out_stats, 0, sizeof(EnsembleMemberInitStats), stream));
   if (num_data <= 0) {
     return;
   }
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(exact_sums, 0, 2 * sizeof(ExactDoubleAccum), stream));
   const int blocks = std::min(kEnsembleSumBlocks, CUDABlockCount(num_data, kEnsembleBlock));
   EnsembleMemberRowMultStatsKernel<<<blocks, kEnsembleBlock, 0, stream>>>(
-      labels, data_weights, row_mult, num_data, is_binary ? 1 : 0, block_sums, out_stats);
+      labels, data_weights, row_mult, num_data, is_binary ? 1 : 0, exact_sums, out_stats);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
-  EnsembleDeterministicSumDoubleKernel<<<1, kEnsembleBlock, 0, stream>>>(block_sums, blocks, &out_stats->sum_l);
-  EnsembleDeterministicSumDoubleKernel<<<1, kEnsembleBlock, 0, stream>>>(block_sums + blocks, blocks, &out_stats->sum_w);
+  EnsembleFinalizeMemberRowMultStatsKernel<<<1, 1, 0, stream>>>(exact_sums, out_stats);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
@@ -976,9 +1010,13 @@ __global__ void EnsembleMulticlassClassWeightsKernel(
     const data_size_t num_data,
     const int num_class,
     ExactSumDigit* __restrict__ sums) {
-  for (data_size_t i = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       i < num_data;
-       i += static_cast<data_size_t>(gridDim.x) * blockDim.x) {
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    const data_size_t i = static_cast<data_size_t>(idx);
     const uint8_t rm = (row_mult != nullptr) ? row_mult[i] : 1u;
     if (rm == 0u) {
       continue;

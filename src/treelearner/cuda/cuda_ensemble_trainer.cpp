@@ -1263,9 +1263,9 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
     d_class_weights.Resize(static_cast<size_t>(num_stat_slots) * static_cast<size_t>(num_class_));
   }
   const label_t* d_weights_ptr = has_dataset_weights_ ? cuda_weights_.RawDataReadOnly() : nullptr;
-  // Partial sums of one launch at a time: the launches below all run on the default stream.
-  CUDAVector<double> d_block_sums;
-  d_block_sums.Resize(static_cast<size_t>(2 * kEnsembleSumBlocks));
+  // Order-free exact accumulators reused across the sequential default-stream launches below.
+  CUDAVector<ExactDoubleAccum> d_exact_sums;
+  d_exact_sums.Resize(2);
   CUDAVector<ExactSumDigit> d_class_digits;
   if (obj_kind_ == ObjKind::kMulticlass) {
     d_class_digits.Resize(static_cast<size_t>(num_class_) * kExactSumDigits);
@@ -1275,7 +1275,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
   if (all_plain_slot >= 0) {
     EnsembleLaunchMemberRowMultStats(
         cuda_labels_.RawDataReadOnly(), d_weights_ptr, nullptr,
-        num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
+        num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_exact_sums.RawData(),
           d_init_stats.RawData() + all_plain_slot, nullptr);
     if (obj_kind_ == ObjKind::kMulticlass) {
       EnsembleLaunchMulticlassClassWeights(
@@ -1291,7 +1291,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
         base_all_static_indices_.RawData(), d_compact_meta.RawData() + 2 * all_base_slot, nullptr);
     EnsembleLaunchMemberRowMultStats(
         cuda_labels_.RawDataReadOnly(), d_weights_ptr, cuda_base_row_mult_.RawDataReadOnly(),
-        num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
+        num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_exact_sums.RawData(),
           d_init_stats.RawData() + all_base_slot, nullptr);
     if (obj_kind_ == ObjKind::kMulticlass) {
       EnsembleLaunchMulticlassClassWeights(
@@ -1312,7 +1312,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           fold_static_indices_[fid].RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_row_mult_[fid].RawDataReadOnly(),
-          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
+          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_exact_sums.RawData(),
           d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
@@ -1337,7 +1337,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           fold_base_static_indices_[fid].RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, fold_base_row_mult_[fid].RawDataReadOnly(),
-          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
+          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_exact_sums.RawData(),
           d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(
@@ -1497,7 +1497,7 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           m.static_indices.RawData(), d_compact_meta.RawData() + 2 * s_id, nullptr);
       EnsembleLaunchMemberRowMultStats(
           cuda_labels_.RawDataReadOnly(), d_weights_ptr, m.row_mult_ptr,
-          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_block_sums.RawData(),
+          num_data_, obj_kind_ == ObjKind::kBinary && !soft_labels_, d_exact_sums.RawData(),
           d_init_stats.RawData() + s_id, nullptr);
       if (obj_kind_ == ObjKind::kMulticlass) {
         EnsembleLaunchMulticlassClassWeights(

@@ -12,6 +12,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/tree.h>
+#include <Falcata/utils/exact_sum.h>
 
 #include <algorithm>
 #include <chrono>
@@ -714,7 +715,7 @@ void EnsembleLaunchValidLossSum(
 
 void EnsembleLaunchMemberRowMultStats(
     const label_t* labels, const label_t* data_weights, const uint8_t* row_mult,
-    data_size_t num_data, bool is_binary, double* block_sums, EnsembleMemberInitStats* out_stats,
+    data_size_t num_data, bool is_binary, ExactDoubleAccum* exact_sums, EnsembleMemberInitStats* out_stats,
     cudaStream_t stream);
 
 void EnsembleLaunchMulticlassClassWeights(

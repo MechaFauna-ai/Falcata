@@ -11,9 +11,9 @@
 #ifdef USE_CUDA
 
 #define GET_GRADIENTS_BLOCK_SIZE_BINARY (1024)
-#define CALC_INIT_SCORE_BLOCK_SIZE_BINARY (1024)
 
 #include <Falcata/cuda/cuda_objective_function.hpp>
+#include <Falcata/utils/exact_sum.h>
 
 #include <string>
 #include <vector>
@@ -61,8 +61,9 @@ class CUDABinaryLogloss : public CUDAObjectiveInterface<BinaryLogloss> {
   // CUDA memory, held by this object
   CUDAVector<double> cuda_boost_from_score_;
   CUDAVector<double> cuda_sum_weights_;
-  // the init score's per-block label and weight sums (BoostFromScoreKernel_1_BinaryLogloss), added in block order
-  CUDAVector<double> cuda_init_block_sums_;
+  // order-free exact accumulators for the init score's label and weight sums
+  CUDAVector<ExactDoubleAccum> cuda_init_exact_sums_;
+  CUDAVector<unsigned long long> cuda_init_pos_count_;  // NOLINT(runtime/int)
   CUDAVector<double> cuda_label_weights_;
   const int ova_class_id_ = -1;
 };
@@ -74,6 +75,8 @@ class CUDACrossEntropy : public CUDAObjectiveInterface<CrossEntropy> {
   explicit CUDACrossEntropy(const std::vector<std::string>& strs);
 
   ~CUDACrossEntropy();
+
+  void Init(const Metadata& metadata, data_size_t num_data) override;
 
   bool NeedConvertOutputCUDA() const override { return true; }
 
@@ -87,7 +90,12 @@ class CUDACrossEntropy : public CUDAObjectiveInterface<CrossEntropy> {
  private:
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
 
+  double LaunchCalcInitScoreKernel(const int class_id) const override;
+
   const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  CUDAVector<ExactDoubleAccum> cuda_init_exact_sums_;
+  CUDAVector<double> cuda_init_exact_out_;
 };
 
 class CUDACrossEntropyLambda : public CUDAObjectiveInterface<CrossEntropyLambda> {
@@ -98,12 +106,19 @@ class CUDACrossEntropyLambda : public CUDAObjectiveInterface<CrossEntropyLambda>
 
   ~CUDACrossEntropyLambda();
 
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
   bool NeedConvertOutputCUDA() const override { return true; }
 
  private:
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
 
+  double LaunchCalcInitScoreKernel(const int class_id) const override;
+
   const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  CUDAVector<ExactDoubleAccum> cuda_init_exact_sums_;
+  CUDAVector<double> cuda_init_exact_out_;
 };
 
 }  // namespace Falcata

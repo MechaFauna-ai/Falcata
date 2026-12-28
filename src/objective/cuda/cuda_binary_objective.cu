@@ -25,170 +25,184 @@ namespace Falcata {
 static_assert(GET_GRADIENTS_BLOCK_SIZE_BINARY == ObjectiveFunction::CUDAPrecomputedGradMinMax::kBlockSize,
               "grad_minmax_fuse requires 1024-row blocks");
 
-// The label (and weight) sums of the init score: each block's partial sum goes to its own slot of block_sums
-// (labels in [0, num_blocks), weights in [num_blocks, 2 * num_blocks)), and BoostFromScoreKernel_Sum_BinaryLogloss
-// adds the slots in block order. (The blocks used to atomicAdd their partials into one double, in whatever order they
-// finished: with weights whose sums are not exact in double, e.g. exp(U(-20, 20)), the init score, and with it the
-// whole model, changed from run to run. Block order is one of the orders the atomics could take, so every exact sum
-// -- labels, unweighted counts, weights of a few binades -- is unchanged.)
-template <bool USE_WEIGHT>
-__global__ void BoostFromScoreKernel_1_BinaryLogloss(const label_t* cuda_labels, const data_size_t num_data,
-                                                     double* block_sums, const label_t* cuda_weights) {
-  __shared__ double shared_buffer[WARPSIZE];
-  const uint32_t mask = 0xffffffff;
-  const uint32_t warpLane = threadIdx.x % warpSize;
-  const uint32_t warpID = threadIdx.x / warpSize;
-  const uint32_t num_warp = blockDim.x / warpSize;
-  const data_size_t index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-  double label_value = 0.0;
-  double weight_value = 0.0;
-  if (index < num_data) {
-    if (USE_WEIGHT) {
-      const label_t cuda_label = cuda_labels[index];
-      const double sample_weight = cuda_weights[index];
-      const label_t label = cuda_label > 0 ? 1 : 0;
-      label_value = label * sample_weight;
-      weight_value = sample_weight;
-    } else {
-      const label_t cuda_label = cuda_labels[index];
-      label_value = cuda_label > 0 ? 1 : 0;
+// Exact integer positive count for unweighted binary init score (no superaccumulator needed).
+__global__ void BoostFromScorePosCountKernel_BinaryLogloss(
+    const label_t* __restrict__ cuda_labels,
+    const data_size_t num_data,
+    unsigned long long* __restrict__ out_pos_count) {  // NOLINT(runtime/int)
+  constexpr int kBlock = 256;
+  __shared__ unsigned long long s_warp[kBlock / 32];  // NOLINT(runtime/int)
+  unsigned long long loc = 0ULL;  // NOLINT(runtime/int)
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    if (cuda_labels[static_cast<data_size_t>(idx)] > 0) {
+      ++loc;
     }
   }
-  for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
-    label_value += __shfl_down_sync(mask, label_value, offset);
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    loc += __shfl_down_sync(0xffffffffu, loc, off);
   }
-  if (warpLane == 0) {
-    shared_buffer[warpID] = label_value;
+  if (lane == 0) {
+    s_warp[warp] = loc;
   }
   __syncthreads();
-  if (warpID == 0) {
-    label_value = (warpLane < num_warp ? shared_buffer[warpLane] : 0);
-    for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
-      label_value += __shfl_down_sync(mask, label_value, offset);
+  if (warp == 0) {
+    constexpr int kWarps = kBlock / 32;
+    unsigned long long v = (lane < kWarps) ? s_warp[lane] : 0ULL;  // NOLINT(runtime/int)
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0 && v != 0ULL) {
+      atomicAdd(out_pos_count, v);
     }
   }
+}
+
+__global__ void PosCountToDoubleKernel_BinaryLogloss(
+    const unsigned long long* __restrict__ pos_count,  // NOLINT(runtime/int)
+    double* __restrict__ out_suml) {
+  if (blockIdx.x == 0u && threadIdx.x == 0u) {
+    *out_suml = static_cast<double>(*pos_count);
+  }
+}
+
+// Order-free exact superaccumulator reduction for weighted binary init score's label and weight sums,
+// matching BinaryLogloss (CPU) and CUDAEnsembleTrainer bit-for-bit across any weight distribution and fold subset.
+__global__ void BoostFromScoreExactWeightedKernel_BinaryLogloss(
+    const label_t* __restrict__ cuda_labels,
+    const data_size_t num_data,
+    const label_t* __restrict__ cuda_weights,
+    ExactDoubleAccum* __restrict__ exact_sums) {
+  constexpr int kBlock = 256;
+  static_assert(kBlock >= kExactDoubleDigits, "Block size must cover ExactDoubleAccum limbs.");
+  __shared__ ExactDoubleAccum s_l;
+  __shared__ ExactDoubleAccum s_w;
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    s_l.digits[threadIdx.x] = 0LL;
+    s_w.digits[threadIdx.x] = 0LL;
+  }
+  if (threadIdx.x == 0u) {
+    s_l.flags = 0u;
+    s_l.pad = 0u;
+    s_w.flags = 0u;
+    s_w.pad = 0u;
+  }
   __syncthreads();
-  if (USE_WEIGHT) {
-    for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
-      weight_value += __shfl_down_sync(mask, weight_value, offset);
-    }
-    if (warpLane == 0) {
-      shared_buffer[warpID] = weight_value;
-    }
-    __syncthreads();
-    if (warpID == 0) {
-      weight_value = (warpLane < num_warp ? shared_buffer[warpLane] : 0);
-      for (uint32_t offset = warpSize / 2; offset >= 1; offset >>= 1) {
-        weight_value += __shfl_down_sync(mask, weight_value, offset);
+
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    const data_size_t i = static_cast<data_size_t>(idx);
+    const double w = static_cast<double>(cuda_weights[i]);
+    if (w != 0.0) {
+      if (cuda_labels[i] > 0) {
+        ExactDoubleAtomicAdd(&s_l, w);
       }
+      ExactDoubleAtomicAdd(&s_w, w);
     }
-    __syncthreads();
   }
-  if (threadIdx.x == 0) {
-    block_sums[blockIdx.x] = label_value;
-    if (USE_WEIGHT) {
-      block_sums[gridDim.x + blockIdx.x] = weight_value;
+  __syncthreads();
+
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    const unsigned long long dl = static_cast<unsigned long long>(s_l.digits[threadIdx.x]);  // NOLINT(runtime/int)
+    const unsigned long long dw = static_cast<unsigned long long>(s_w.digits[threadIdx.x]);  // NOLINT(runtime/int)
+    if (dl != 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[0].digits + threadIdx.x), dl);  // NOLINT(runtime/int)
     }
+    if (dw != 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[1].digits + threadIdx.x), dw);  // NOLINT(runtime/int)
+    }
+  }
+  if (threadIdx.x == 0u) {
+    if (s_l.flags != 0u) atomicOr(&exact_sums[0].flags, s_l.flags);
+    if (s_w.flags != 0u) atomicOr(&exact_sums[1].flags, s_w.flags);
   }
 }
 
-// one thread: the block partials added in block order, from 0.0 like the atomics they replace
-template <bool USE_WEIGHT>
-__global__ void BoostFromScoreKernel_Sum_BinaryLogloss(const double* block_sums, const int num_blocks,
-                                                       double* out_cuda_sum_labels, double* out_cuda_sum_weights) {
-  double suml = 0.0;
-  double sumw = 0.0;
-  for (int b = 0; b < num_blocks; ++b) {
-    suml += block_sums[b];
-    if (USE_WEIGHT) {
-      sumw += block_sums[num_blocks + b];
+__global__ void FinalizeInitScoreExactKernel_Binary(
+    const ExactDoubleAccum* __restrict__ exact_sums,
+    double* __restrict__ out_suml,
+    double* __restrict__ out_sumw) {
+  if (blockIdx.x == 0u) {
+    if (threadIdx.x == 0u) {
+      *out_suml = ExactDoubleToDouble(exact_sums[0]);
+    } else if (threadIdx.x == 1u && out_sumw != nullptr) {
+      *out_sumw = ExactDoubleToDouble(exact_sums[1]);
     }
   }
-  *out_cuda_sum_labels = suml;
-  if (USE_WEIGHT) {
-    *out_cuda_sum_weights = sumw;
-  }
-}
-
-template <bool USE_WEIGHT>
-__global__ void BoostFromScoreKernel_2_BinaryLogloss(double* out_cuda_sum_labels, double* out_cuda_sum_weights,
-                                                     const data_size_t num_data, const double sigmoid) {
-  const double suml = *out_cuda_sum_labels;
-  const double sumw = USE_WEIGHT ? *out_cuda_sum_weights : static_cast<double>(num_data);
-  double pavg = suml / sumw;
-  pavg = min(pavg, 1.0 - kEpsilon);
-  pavg = max(pavg, kEpsilon);
-  const double init_score = log(pavg / (1.0f - pavg)) / sigmoid;
-  *out_cuda_sum_weights = pavg;
-  *out_cuda_sum_labels = init_score;
 }
 
 double CUDABinaryLogloss::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
-  const int num_blocks = (num_data_ + CALC_INIT_SCORE_BLOCK_SIZE_BINARY - 1) / CALC_INIT_SCORE_BLOCK_SIZE_BINARY;
-  CHECK_GE(cuda_init_block_sums_.Size(), 2 * static_cast<size_t>(num_blocks));
-  if (cuda_weights_ == nullptr) {
-    BoostFromScoreKernel_1_BinaryLogloss<false><<<num_blocks, CALC_INIT_SCORE_BLOCK_SIZE_BINARY>>>
-      (cuda_label_, num_data_, cuda_init_block_sums_.RawData(), cuda_weights_);
-    BoostFromScoreKernel_Sum_BinaryLogloss<false><<<1, 1>>>(cuda_init_block_sums_.RawData(), num_blocks,
-                                                            cuda_boost_from_score_.RawData(),
-                                                            cuda_sum_weights_.RawData());
-  } else {
-    BoostFromScoreKernel_1_BinaryLogloss<true><<<num_blocks, CALC_INIT_SCORE_BLOCK_SIZE_BINARY>>>
-      (cuda_label_, num_data_, cuda_init_block_sums_.RawData(), cuda_weights_);
-    BoostFromScoreKernel_Sum_BinaryLogloss<true><<<1, 1>>>(cuda_init_block_sums_.RawData(), num_blocks,
-                                                           cuda_boost_from_score_.RawData(),
-                                                           cuda_sum_weights_.RawData());
-  }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
-  if (focal_gamma_ > 0.0 || focal_alpha_ >= 0.0 || asl_gamma_neg_ > 0.0 || binary_pos_margin_ > 0.0) {
-    double suml = 0.0;
-    double sumw = static_cast<double>(num_data_);
-    if (nccl_communicator_ != nullptr) {
-      NCCLAllReduce<double>(cuda_boost_from_score_.RawData(), cuda_boost_from_score_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
-      if (cuda_weights_ == nullptr) {
-        sumw = static_cast<double>(NCCLAllReduce<data_size_t>(num_data_, ncclInt32, ncclSum, nccl_communicator_));
-      } else {
-        NCCLAllReduce<double>(cuda_sum_weights_.RawData(), cuda_sum_weights_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
-      }
+  double suml = 0.0;
+  double sumw = static_cast<double>(num_data_);
+  if (num_data_ > 0) {
+    constexpr int kBlock = 256;
+    constexpr int kMaxBlocks = 512;
+    const int num_blocks = std::min(kMaxBlocks, CUDABlockCount(num_data_, kBlock));
+    if (cuda_weights_ == nullptr) {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_init_pos_count_.RawData(), 0,
+                                           sizeof(unsigned long long), 0));  // NOLINT(runtime/int)
+      BoostFromScorePosCountKernel_BinaryLogloss<<<num_blocks, kBlock>>>(
+          cuda_label_, num_data_, cuda_init_pos_count_.RawData());
+      PosCountToDoubleKernel_BinaryLogloss<<<1, 1>>>(
+          cuda_init_pos_count_.RawDataReadOnly(), cuda_boost_from_score_.RawData());
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemsetAsync(cuda_init_exact_sums_.RawData(), 0,
+                                           2 * sizeof(ExactDoubleAccum), 0));
+      BoostFromScoreExactWeightedKernel_BinaryLogloss<<<num_blocks, kBlock>>>(
+          cuda_label_, num_data_, cuda_weights_, cuda_init_exact_sums_.RawData());
+      FinalizeInitScoreExactKernel_Binary<<<1, 2>>>(
+          cuda_init_exact_sums_.RawDataReadOnly(),
+          cuda_boost_from_score_.RawData(),
+          cuda_sum_weights_.RawData());
     }
-    CopyFromCUDADeviceToHost<double>(&suml, cuda_boost_from_score_.RawData(), 1, __FILE__, __LINE__);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else {
+    SetCUDAMemory<double>(cuda_boost_from_score_.RawData(), 0, 1, __FILE__, __LINE__);
     if (cuda_weights_ != nullptr) {
-      CopyFromCUDADeviceToHost<double>(&sumw, cuda_sum_weights_.RawData(), 1, __FILE__, __LINE__);
-    }
-    double pavg = suml / sumw;
-    pavg = std::min(pavg, 1.0 - kEpsilon);
-    pavg = std::max<double>(pavg, kEpsilon);
-    const double init_score = SolveAsymmetricInitScore(
-        pavg, 1.0 - pavg, label_weights_[1], label_weights_[0], sigmoid_,
-        focal_gamma_, asl_gamma_neg_, binary_pos_margin_);
-    Log::Info("[%s:%s]: pavg=%f -> initscore=%f", GetName(), "BoostFromScore", pavg, init_score);
-    return init_score;
-  }
-  if (cuda_weights_ == nullptr) {
-    if (nccl_communicator_ == nullptr) {
-      BoostFromScoreKernel_2_BinaryLogloss<false><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), num_data_, sigmoid_);
-    } else {
-      NCCLAllReduce<double>(cuda_boost_from_score_.RawData(), cuda_boost_from_score_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
-      const data_size_t global_num_data = NCCLAllReduce<data_size_t>(num_data_, ncclInt32, ncclSum, nccl_communicator_);
-      BoostFromScoreKernel_2_BinaryLogloss<false><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), global_num_data, sigmoid_);
-    }
-  } else {
-    if (nccl_communicator_ == nullptr) {
-      BoostFromScoreKernel_2_BinaryLogloss<true><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), num_data_, sigmoid_);
-    } else {
-      NCCLAllReduce<double>(cuda_boost_from_score_.RawData(), cuda_boost_from_score_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
-      NCCLAllReduce<double>(cuda_sum_weights_.RawData(), cuda_sum_weights_.RawData(), 1, ncclFloat64, ncclSum, nccl_communicator_);
-      BoostFromScoreKernel_2_BinaryLogloss<true><<<1, 1>>>(cuda_boost_from_score_.RawData(), cuda_sum_weights_.RawData(), num_data_, sigmoid_);
+      SetCUDAMemory<double>(cuda_sum_weights_.RawData(), 0, 1, __FILE__, __LINE__);
     }
   }
-  SynchronizeCUDADevice(__FILE__, __LINE__);
-  double boost_from_score = 0.0f;
-  CopyFromCUDADeviceToHost<double>(&boost_from_score, cuda_boost_from_score_.RawData(), 1, __FILE__, __LINE__);
-  double pavg = 0.0f;
-  CopyFromCUDADeviceToHost<double>(&pavg, cuda_sum_weights_.RawData(), 1, __FILE__, __LINE__);
+  if (nccl_communicator_ != nullptr) {
+    NCCLAllReduce<double>(cuda_boost_from_score_.RawData(), cuda_boost_from_score_.RawData(),
+                          1, ncclFloat64, ncclSum, nccl_communicator_);
+    if (cuda_weights_ == nullptr) {
+      sumw = static_cast<double>(NCCLAllReduce<data_size_t>(num_data_, ncclInt32, ncclSum, nccl_communicator_));
+    } else {
+      NCCLAllReduce<double>(cuda_sum_weights_.RawData(), cuda_sum_weights_.RawData(),
+                            1, ncclFloat64, ncclSum, nccl_communicator_);
+    }
+  }
+  CopyFromCUDADeviceToHost<double>(&suml, cuda_boost_from_score_.RawDataReadOnly(), 1, __FILE__, __LINE__);
+  if (cuda_weights_ != nullptr) {
+    CopyFromCUDADeviceToHost<double>(&sumw, cuda_sum_weights_.RawDataReadOnly(), 1, __FILE__, __LINE__);
+  }
+  if (!(sumw > 0.0)) {
+    return 0.0;
+  }
+  double pavg = suml / sumw;
+  pavg = std::min(pavg, 1.0 - kEpsilon);
+  pavg = std::max<double>(pavg, kEpsilon);
+  const double init_score =
+      (focal_gamma_ > 0.0 || focal_alpha_ >= 0.0 || asl_gamma_neg_ > 0.0 || binary_pos_margin_ > 0.0)
+          ? SolveAsymmetricInitScore(
+                pavg, 1.0 - pavg, label_weights_[1], label_weights_[0], sigmoid_,
+                focal_gamma_, asl_gamma_neg_, binary_pos_margin_)
+          : std::log(pavg / (1.0 - pavg)) / sigmoid_;
   // for some test cases in test_utilities.py which check the log output
-  Log::Info("[%s:%s]: pavg=%f -> initscore=%f",  GetName(), "BoostFromScore", pavg, boost_from_score);
-  return boost_from_score;
+  Log::Info("[%s:%s]: pavg=%f -> initscore=%f", GetName(), "BoostFromScore", pavg, init_score);
+  return init_score;
 }
 
 // cuda_plan key gradient_fp64_lean: zero-FP64 double-float (hi + lo, ~48 bits via strict round-to-nearest FP32 FMA)
@@ -810,6 +824,156 @@ void CUDACrossEntropy::LaunchGetGradientsKernel(const double* scores, score_t* g
     GetGradientsKernel_CrossEntropy<true><<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_BINARY>>>(
         scores, cuda_labels_, cuda_weights_, num_data_, gradients, hessians);
   }
+}
+
+template <bool USE_WEIGHT>
+__global__ void CalcInitScoreExactKernel_CrossEntropy(
+    const label_t* __restrict__ cuda_labels,
+    const label_t* __restrict__ cuda_weights,
+    const data_size_t num_data,
+    ExactDoubleAccum* __restrict__ exact_sums) {
+  constexpr int kBlock = 256;
+  static_assert(kBlock >= kExactDoubleDigits, "Block size must cover ExactDoubleAccum limbs.");
+  __shared__ ExactDoubleAccum s_l;
+  __shared__ ExactDoubleAccum s_w;
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    s_l.digits[threadIdx.x] = 0LL;
+    if (USE_WEIGHT) {
+      s_w.digits[threadIdx.x] = 0LL;
+    }
+  }
+  if (threadIdx.x == 0u) {
+    s_l.flags = 0u;
+    s_l.pad = 0u;
+    if (USE_WEIGHT) {
+      s_w.flags = 0u;
+      s_w.pad = 0u;
+    }
+  }
+  __syncthreads();
+
+  const int64_t n64 = static_cast<int64_t>(num_data);
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * static_cast<int64_t>(blockDim.x);
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) +
+                     static_cast<int64_t>(threadIdx.x);
+       idx < n64;
+       idx += stride) {
+    const data_size_t i = static_cast<data_size_t>(idx);
+    if (USE_WEIGHT) {
+      const double w = static_cast<double>(cuda_weights[i]);
+      const double lw = static_cast<double>(cuda_labels[i]) * w;
+      if (lw != 0.0) {
+        ExactDoubleAtomicAdd(&s_l, lw);
+      }
+      if (w != 0.0) {
+        ExactDoubleAtomicAdd(&s_w, w);
+      }
+    } else {
+      const double l = static_cast<double>(cuda_labels[i]);
+      if (l != 0.0) {
+        ExactDoubleAtomicAdd(&s_l, l);
+      }
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
+    const unsigned long long dl = static_cast<unsigned long long>(s_l.digits[threadIdx.x]);  // NOLINT(runtime/int)
+    if (dl != 0ULL) {
+      atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[0].digits + threadIdx.x), dl);  // NOLINT(runtime/int)
+    }
+    if (USE_WEIGHT) {
+      const unsigned long long dw = static_cast<unsigned long long>(s_w.digits[threadIdx.x]);  // NOLINT(runtime/int)
+      if (dw != 0ULL) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(exact_sums[1].digits + threadIdx.x), dw);  // NOLINT(runtime/int)
+      }
+    }
+  }
+  if (threadIdx.x == 0u) {
+    if (s_l.flags != 0u) atomicOr(&exact_sums[0].flags, s_l.flags);
+    if (USE_WEIGHT && s_w.flags != 0u) atomicOr(&exact_sums[1].flags, s_w.flags);
+  }
+}
+
+namespace {
+
+void LaunchExactWeightedLabelSumsCUDA(
+    const label_t* cuda_labels,
+    const label_t* cuda_weights,
+    const data_size_t num_data,
+    ExactDoubleAccum* d_exact_sums,
+    double* d_exact_out,
+    double* out_suml,
+    double* out_sumw) {
+  if (num_data <= 0) {
+    *out_suml = 0.0;
+    *out_sumw = 0.0;
+    return;
+  }
+  constexpr int kBlock = 256;
+  constexpr int kMaxBlocks = 512;
+  const int num_blocks = std::min(kMaxBlocks, CUDABlockCount(num_data, kBlock));
+  const int num_acc = (cuda_weights != nullptr) ? 2 : 1;
+  CUDASUCCESS_OR_FATAL(cudaMemsetAsync(d_exact_sums, 0,
+                                       static_cast<size_t>(num_acc) * sizeof(ExactDoubleAccum), 0));
+  if (cuda_weights == nullptr) {
+    CalcInitScoreExactKernel_CrossEntropy<false><<<num_blocks, kBlock>>>(
+        cuda_labels, nullptr, num_data, d_exact_sums);
+    FinalizeInitScoreExactKernel_Binary<<<1, 1>>>(d_exact_sums, d_exact_out, nullptr);
+  } else {
+    CalcInitScoreExactKernel_CrossEntropy<true><<<num_blocks, kBlock>>>(
+        cuda_labels, cuda_weights, num_data, d_exact_sums);
+    FinalizeInitScoreExactKernel_Binary<<<1, 2>>>(d_exact_sums, d_exact_out, d_exact_out + 1);
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  double h_out[2] = {0.0, 0.0};
+  CopyFromCUDADeviceToHost<double>(h_out, d_exact_out, static_cast<size_t>(num_acc), __FILE__, __LINE__);
+  *out_suml = h_out[0];
+  *out_sumw = (cuda_weights != nullptr) ? h_out[1] : static_cast<double>(num_data);
+}
+
+}  // namespace
+
+double CUDACrossEntropy::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
+  double suml = 0.0;
+  double sumw = 0.0;
+  LaunchExactWeightedLabelSumsCUDA(
+      cuda_labels_, cuda_weights_, num_data_,
+      cuda_init_exact_sums_.RawData(), cuda_init_exact_out_.RawData(),
+      &suml, &sumw);
+  if (Network::num_machines() > 1) {
+    suml = Network::GlobalSyncUpBySum(suml);
+    sumw = Network::GlobalSyncUpBySum(sumw);
+  }
+  if (!(sumw > 0.0)) {
+    return 0.0;
+  }
+  double pavg = suml / sumw;
+  pavg = std::min(pavg, 1.0 - kEpsilon);
+  pavg = std::max<double>(pavg, kEpsilon);
+  const double initscore = std::log(pavg / (1.0 - pavg));
+  Log::Info("[%s:%s]: pavg = %f -> initscore = %f", GetName(), "BoostFromScore", pavg, initscore);
+  return initscore;
+}
+
+double CUDACrossEntropyLambda::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
+  double suml = 0.0;
+  double sumw = 0.0;
+  LaunchExactWeightedLabelSumsCUDA(
+      cuda_labels_, cuda_weights_, num_data_,
+      cuda_init_exact_sums_.RawData(), cuda_init_exact_out_.RawData(),
+      &suml, &sumw);
+  if (Network::num_machines() > 1) {
+    suml = Network::GlobalSyncUpBySum(suml);
+    sumw = Network::GlobalSyncUpBySum(sumw);
+  }
+  if (!(sumw > 0.0)) {
+    return 0.0;
+  }
+  const double havg = suml / sumw;
+  const double initscore = std::log(std::expm1(havg));
+  Log::Info("[%s:%s]: havg = %f -> initscore = %f", GetName(), "BoostFromScore", havg, initscore);
+  return initscore;
 }
 
 const double* CUDACrossEntropy::LaunchConvertOutputCUDAKernel(

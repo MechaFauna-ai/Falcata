@@ -2214,3 +2214,74 @@ print(json.dumps({
         "mc_so_md5",
     ):
         assert r20[key] == r64[key], f"parity mismatch for {key}: {r20[key]} != {r64[key]}"
+
+
+@cuda_only
+@pytest.mark.parametrize("objective", ["regression", "cross_entropy", "binary"])
+@pytest.mark.parametrize("weight_case", ["discrete", "wide_exp"])
+def test_ensemble_weighted_init_score_matches_train_bit_identical(objective, weight_case):
+    """Issue #1344: weighted boost_from_average init scores match falcata.train bit-for-bit, including CV folds."""
+    rng = np.random.default_rng(1344)
+    n = 3000
+    X = rng.standard_normal((n, 6)).astype(np.float32)
+    if objective == "regression":
+        y = (X[:, 0] + 0.5 * rng.standard_normal(n) + 1.5).astype(np.float32)
+    elif objective == "cross_entropy":
+        y = (1.0 / (1.0 + np.exp(-(X[:, 0] + 0.3 * rng.standard_normal(n))))).astype(np.float32)
+    else:
+        y = (X[:, 0] + 0.3 * rng.standard_normal(n) > 0.0).astype(np.float32)
+
+    if weight_case == "discrete":
+        w = rng.choice(np.array([0.0, 0.3, 1.0, 3.0], dtype=np.float32), size=n)
+    else:
+        w = np.exp(rng.uniform(-12.0, 12.0, size=n)).astype(np.float32)
+
+    params = {
+        "objective": objective,
+        "device_type": "cuda",
+        "num_leaves": 8,
+        "learning_rate": 0.1,
+        "boost_from_average": True,
+        "quant_mode": "none",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "verbosity": -1,
+    }
+    ds = flc.Dataset(X, label=y, weight=w, params=params).construct()
+
+    # 1. Single member without row sampling vs standalone falcata.train: bit-identical trees & raw predictions.
+    b_single = flc.train(params, ds, num_boost_round=10)
+    ens = flc.Ensemble(params, members=1, num_boost_round=10).fit(ds)
+    b_ens = ens.boosters_[0]
+    np.testing.assert_array_equal(b_single.predict(X, raw_score=True), b_ens.predict(X, raw_score=True))
+    assert _tree_md5(b_single) == _tree_md5(b_ens)
+
+    # 2. Fold 0 of a 5-fold CV batched ensemble vs standalone falcata.train on the fold-0 training subset:
+    # initial scores (num_boost_round=1 with min_gain_to_split=1e12, so tree 0 is an init-only root) match bit-for-bit.
+    fold_ids = np.arange(n) % 5
+    p_init = {**params, "min_gain_to_split": 1e12}
+    ens_cv = flc.Ensemble(p_init, members=5, num_boost_round=1).fit(ds, fold_ids=fold_ids)
+    train_mask = fold_ids != 0
+    ds_f0 = flc.Dataset(X[train_mask], label=y[train_mask], weight=w[train_mask], params=p_init).construct()
+    b_f0 = flc.train(p_init, ds_f0, num_boost_round=1)
+    np.testing.assert_array_equal(
+        ens_cv.boosters_[0].predict(X[:16], raw_score=True),
+        b_f0.predict(X[:16], raw_score=True),
+    )
+
+
+@cuda_only
+def test_cuda_binary_all_zero_weights_init_score_finite():
+    """All-zero sample weights on CUDA binary with boost_from_average=False must not propagate NaN."""
+    rng = np.random.default_rng(7)
+    X = np.zeros((128, 4), dtype=np.float32)
+    y = (rng.random(128) > 0.5).astype(np.float32)
+    w = np.zeros(128, dtype=np.float32)
+    params = {
+        "objective": "binary",
+        "device_type": "cuda",
+        "boost_from_average": False,
+        "verbosity": -1,
+    }
+    bst = flc.train(params, flc.Dataset(X, label=y, weight=w, params=params), num_boost_round=1)
+    preds = bst.predict(X, raw_score=True)
+    assert np.all(np.isfinite(preds))
