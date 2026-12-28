@@ -18,11 +18,13 @@ from .basic import (
     Booster,
     Dataset,
     FalcataError,
+    _add_link_offset,
     _c_str,
     _ConfigAliases,
     _has_metal_predictor,
     _link_scale_offset,
     _log_info,
+    _offset_argument,
     _param_dict_to_str,
     _resolve_device_type,
     _safe_call,
@@ -7997,6 +7999,9 @@ class DiverseEnsemble:
         state.setdefault("feature_pool_applied_", False)
         state.setdefault("_linear_clip_bounds_", None)
         state.setdefault("_n_after_fp_features", state.get("_n_after_ctr_features"))
+        for name in ("raw_booster_", "oblique_booster_", "linear_booster_"):
+            state.setdefault(name, None)
+        state.setdefault("l2_applied_", False)
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
         state.setdefault("_signed_models_", {})
@@ -8107,28 +8112,109 @@ class DiverseEnsemble:
             margin = np.full(len(X), self.selection_.intercept / sig_scale, dtype=np.float64)
         return _stable_sigmoid(sig_scale * margin) if (self.task == "binary" and not raw_score) else margin
 
+    def _one_link_member(self) -> Optional[Booster]:
+        """Return a member whose link all members share if they are blended on the target scale, None if they are not."""
+        members = [entry[0] for entry in self.link_target_boosters_]
+        members += [entry[1] for entry in self._l2_link_entries]
+        if self._is_intercept_only_link_:
+            members = [fb[0] for i, fb in enumerate(self.family_boosters_) if self._is_link_regression_family(i)]
+        if not members:
+            return None
+        probe = np.array([-1.0, 0.0, 0.5, 2.0])
+        links = {tuple(bst._convert_output_scores(probe)) for bst in members}
+        alone = (
+            getattr(self, "unified_booster_", None) is None
+            and not self.l2_applied_
+            and not self._has_non_tree_members()
+        )
+        if not alone or len(links) != 1:
+            raise ValueError(
+                "offset/exposure is not supported for a blend of families with different link functions "
+                "(e.g. poisson next to reg_sqrt or plain L2 regression): the members have different link scales."
+            )
+        return members[0]
+
+    def _predict_with_offset(
+        self, X: Any, offset: Any, is_exposure: bool, raw_score: bool, kwargs: Dict[str, Any]
+    ) -> np.ndarray:
+        """Predict without the offset, then add it once on the link scale of the ensemble."""
+        if any(kwargs.get(k) for k in ("pred_leaf", "pred_contrib", "pred_interactions")):
+            raise ValueError("offset/exposure cannot be combined with pred_leaf, pred_contrib, or pred_interactions.")
+        assert self.selection_ is not None
+        space = self.selection_.prediction_space
+        if space == "rank":
+            raise ValueError("offset/exposure is not supported for a blend of ranks, which has no link scale.")
+        deterministic = bool(kwargs.get("deterministic"))
+        link_member = self._one_link_member() if space == "raw" else None
+        if link_member is not None:
+            return link_member._apply_offset(
+                self.predict(X, **kwargs), offset, is_exposure, False, from_prediction=True, deterministic=deterministic
+            )
+        margin = self.predict(X, raw_score=True, **kwargs)
+        # The Booster that makes the whole prediction also converts it.
+        whole = self._hybrid_booster_ if space == "raw" else None
+        if whole is None and self._is_tree_only_raw():
+            whole = self.unified_booster_
+        if (
+            whole is None
+            and space == "raw"
+            and getattr(self, "unified_booster_", None) is None
+            and self.oblique_booster_ is None
+            and not self.l2_applied_
+            and not self._has_non_tree_members()
+        ):
+            whole = self.raw_booster_  # ensembles pickled by old versions
+        if whole is not None:
+            iterations = {k: kwargs[k] for k in ("start_iteration", "num_iteration") if kwargs.get(k) is not None}
+            return whole._apply_offset(
+                margin, offset, is_exposure, raw_score, **iterations, deterministic=deterministic
+            )
+        # signed magnitude families have no boosters here
+        member = next((boosters[0] for boosters in self.family_boosters_ if boosters), None)
+        if hasattr(margin, "__cuda_array_interface__") and member is not None:
+            # any member adds the offset on the device; one iteration, because the margin is not a sum of trees
+            shifted = member._apply_offset(margin, offset, is_exposure, True, 0, 1, deterministic=deterministic)
+        else:
+            shifted = _add_link_offset(margin, _link_scale_offset(offset, is_exposure))
+        if raw_score or self.task == "regression":
+            return shifted
+        if self.task == "multiclass":
+            return _softmax_rows_stable(margin)  # an offset common to all classes cancels; a large one would round
+        return _stable_sigmoid(float(self.base_params.get("sigmoid", 1.0)) * shifted)
+
+    def _is_tree_only_raw(self) -> bool:
+        """Whether ``unified_booster_`` alone makes the prediction."""
+        return (
+            self.selection_ is not None
+            and self.selection_.prediction_space == "raw"
+            and getattr(self, "unified_booster_", None) is not None  # missing in ensembles pickled by old versions
+            and not self.l2_applied_
+            and not self.link_target_boosters_
+            and not self._has_non_tree_members()
+        )
+
+    def _has_non_tree_members(self) -> bool:
+        """Whether linear, log1p, signed magnitude, RFF or neural members are added to the trees' prediction."""
+        return (
+            self.linear_booster_ is not None
+            or bool(self.log_target_boosters_)
+            or bool(self.signed_magnitude_boosters_)
+            or (self.rff_model_ is not None and self.rff_weight_ != 0.0)
+            or bool(self._get_selected_neural_entries())
+        )
+
     def predict(self, X: Any, *, raw_score: bool = False, **kwargs: Any) -> np.ndarray:  # noqa: PLR0911
-        """Predict using the compiled, pruned native Booster(s)."""
+        """Predict using the compiled, pruned native Booster(s).
+
+        ``offset`` (one value or one per row) or ``exposure`` (``offset=log(exposure)``) is added once to the
+        prediction of the whole ensemble on its link scale: the margin of binary and multiclass tasks, the target of
+        L2 regression, the link scale that all members share otherwise (e.g. the logarithm for ``poisson``).
+        """
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
-        has_signed = bool(self.signed_magnitude_boosters_ or self._l2_signed_entries)
-        if has_signed and (kwargs.get("offset") is not None or kwargs.get("exposure") is not None):
-            # Added once to the final prediction (L2 regression: the link is the identity), not once per member.
-            offset, exposure = kwargs.pop("offset", None), kwargs.pop("exposure", None)
-            if offset is not None and exposure is not None:
-                raise ValueError("Specify at most one of offset or exposure.")
-            if self.link_target_boosters_ or self._l2_link_entries:
-                raise ValueError(
-                    "offset/exposure is not supported for a blend of signed magnitude members and families with a "
-                    "link function (e.g. poisson, reg_sqrt): the members have different link scales."
-                )
-            link_offset = _link_scale_offset(offset, exposure)
-            pred = np.asarray(self.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
-            if link_offset.size not in (1, pred.shape[0]):
-                raise ValueError(
-                    f"offset/exposure length ({link_offset.size}) must match number of rows ({pred.shape[0]})."
-                )
-            return pred + link_offset
+        offset, exposure = kwargs.pop("offset", None), kwargs.pop("exposure", None)
+        if offset is not None or exposure is not None:
+            return self._predict_with_offset(X, *_offset_argument(offset, exposure), raw_score, kwargs)
         X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
             has_comp_hybrid = bool(
@@ -8443,7 +8529,7 @@ class DiverseEnsemble:
                 )
             assert unified is not None
             if unified.has_cat_ctr_pool or unified.has_feature_pool or unified.has_oblique_pool:
-                return np.asarray(unified.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
+                return _host_or_device_f64(unified.predict(X, raw_score=raw_score, **kwargs))
             ctr_pool = getattr(self, "cat_ctr_pool_", None)
             X_base = ctr_pool.transform(X, copy_orig=True, dtype=np.float32) if ctr_pool is not None else X
             fp_pool = getattr(self, "feature_pool_", None)
@@ -8462,7 +8548,7 @@ class DiverseEnsemble:
                 if self.oblique_pool_ is not None:
                     self._validate_raw_input_width(X)
                     pred_kwargs.setdefault("predict_disable_shape_check", True)
-            return np.asarray(unified.predict(X_in, raw_score=raw_score, **pred_kwargs), dtype=np.float64)
+            return _host_or_device_f64(unified.predict(X_in, raw_score=raw_score, **pred_kwargs))
 
         # Probability or rank space
         rff_m_prob = getattr(self, "rff_model_", None)

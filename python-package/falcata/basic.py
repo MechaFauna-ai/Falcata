@@ -5259,17 +5259,75 @@ def _auto_cuda_cost_defaults() -> Dict[str, float]:
 _AUTO_CUDA_COST = _auto_cuda_cost_defaults()
 
 
-def _link_scale_offset(offset: Optional[Any], exposure: Optional[Any]) -> np.ndarray:
-    """Validate a prediction ``offset`` or ``exposure`` and return it on the link scale."""
-    if exposure is not None:
-        exp_arr = np.asarray(exposure, dtype=np.float64).ravel()
-        if not np.all(np.isfinite(exp_arr)) or np.any(exp_arr <= 0.0):
-            raise ValueError("exposure must contain finite strictly positive values.")
-        return np.log(exp_arr)
-    off_arr = np.asarray(offset, dtype=np.float64).ravel()
-    if not np.all(np.isfinite(off_arr)):
-        raise ValueError("offset must contain finite values.")
-    return off_arr
+def _device_values_to_numpy(values: Any) -> Any:
+    """Copy a CUDA or MPS device array to NumPy and return anything else unchanged."""
+    if _is_mps_tensor(values):
+        return values.detach().cpu().numpy()
+    if not hasattr(values, "__cuda_array_interface__"):
+        return values
+    if type(values).__module__.startswith("torch"):
+        return values.detach().cpu().numpy()
+    import cupy  # noqa: PLC0415
+
+    return cupy.asnumpy(cupy.asarray(values))
+
+
+def _numpy_to_device_of(values: np.ndarray, like: Any) -> Any:
+    """Return host ``values`` as an array of the library and on the device of the prediction ``like``."""
+    if isinstance(like, np.ndarray):
+        return values
+    if type(like).__module__.startswith("torch"):
+        import torch  # noqa: PLC0415
+
+        return torch.from_numpy(values).to(dtype=like.dtype, device=like.device)
+    import cupy  # noqa: PLC0415
+
+    with like.device:
+        return cupy.asarray(values)
+
+
+def _offset_argument(offset: Optional[Any], exposure: Optional[Any]) -> Tuple[Any, bool]:
+    """Return the one given of ``offset`` and ``exposure``, and whether it is the exposure."""
+    if offset is not None and exposure is not None:
+        raise ValueError("Specify at most one of offset or exposure.")
+    return (offset, False) if exposure is None else (exposure, True)
+
+
+def _link_scale_offset(offset: Any, is_exposure: bool) -> np.ndarray:
+    """Validate a prediction offset or exposure and return it on the link scale, in host memory."""
+    values = np.asarray(_device_values_to_numpy(offset), dtype=np.float64).ravel()
+    if not is_exposure:
+        if not np.all(np.isfinite(values)):
+            raise ValueError("offset must contain finite values.")
+        return values
+    if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
+        raise ValueError("exposure must contain finite strictly positive values.")
+    return np.log(values)
+
+
+def _add_link_offset(scores: Any, link_offset: np.ndarray) -> Any:
+    """Add a link-scale offset, one value or one per row, to every output of ``scores``, where ``scores`` are."""
+    n_rows = int(scores.shape[0])
+    if link_offset.size not in (1, n_rows):
+        raise ValueError(f"offset/exposure length ({link_offset.size}) must match number of rows ({n_rows}).")
+    if link_offset.size == 1:
+        return scores + float(link_offset[0])
+    column = link_offset[:, None] if scores.ndim == 2 else link_offset
+    return scores + _numpy_to_device_of(np.ascontiguousarray(column), scores)
+
+
+def _device_values_like(values: Any, like: Any) -> Any:
+    """Return ``values`` as a contiguous 1-D float64 array of the library and on the CUDA device of ``like``."""
+    if not hasattr(values, "__cuda_array_interface__") and not type(values).__module__.startswith("torch"):
+        values = np.ascontiguousarray(values, dtype=np.float64)  # torch takes no negative strides or foreign byte order
+    if type(like).__module__.startswith("torch"):
+        import torch  # noqa: PLC0415
+
+        return torch.as_tensor(values, dtype=torch.float64, device=like.device).reshape(-1).contiguous()
+    import cupy  # noqa: PLC0415
+
+    with like.device:
+        return cupy.ascontiguousarray(cupy.asarray(values, dtype=cupy.float64).ravel())
 
 
 def _cuda_predictor_usable() -> bool:
@@ -9467,44 +9525,81 @@ class Booster:
         offset: Optional[Any],
         exposure: Optional[Any],
         kwargs: Dict[str, Any],
-    ) -> np.ndarray:
-        off_arr = _link_scale_offset(offset, exposure)
-        raw_pred = np.asarray(
-            self.predict(
-                data=data,
-                start_iteration=start_iteration,
-                num_iteration=num_iteration,
-                raw_score=True,
-                pred_leaf=False,
-                pred_contrib=False,
-                data_has_header=data_has_header,
-                validate_features=validate_features,
-                device=device,
-                deterministic=deterministic,
-                **kwargs,
-            ),
-            dtype=np.float64,
+    ) -> Any:
+        values, is_exposure = _offset_argument(offset, exposure)
+        raw_pred = self.predict(
+            data=data,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            raw_score=True,
+            pred_leaf=False,
+            pred_contrib=False,
+            data_has_header=data_has_header,
+            validate_features=validate_features,
+            device=device,
+            deterministic=deterministic,
+            **kwargs,
         )
-        n_rows = raw_pred.shape[0]
-        if off_arr.shape[0] == 1:
-            off_arr = np.broadcast_to(off_arr, (n_rows,))
-        elif off_arr.shape[0] != n_rows:
-            raise ValueError(f"offset/exposure length ({off_arr.shape[0]}) must match number of rows ({n_rows}).")
-        combined = np.ascontiguousarray(
-            raw_pred + (off_arr[:, None] if raw_pred.ndim == 2 else off_arr), dtype=np.float64
+        return self._apply_offset(
+            raw_pred, values, is_exposure, raw_score, start_iteration, num_iteration, deterministic=deterministic
         )
-        if raw_score:
-            return combined
-        out_conv = np.empty_like(combined, dtype=np.float64)
-        _safe_call(
-            _LIB.FLC_BoosterConvertOutput(
-                self._handle,
-                ctypes.c_int64(n_rows),
-                combined.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_conv.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+
+    def _apply_offset(
+        self,
+        scores: Any,
+        offset: Any,
+        is_exposure: bool,
+        raw_score: bool,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        *,
+        from_prediction: bool = False,
+        deterministic: Optional[bool] = False,
+    ) -> Any:
+        """Add an offset to raw scores or predictions (``FLC_BoosterApplyOffset``) where ``scores`` are, and convert them."""
+        if num_iteration is None:
+            num_iteration = self.best_iteration if start_iteration <= 0 else -1
+        n_rows = int(scores.shape[0])
+        # empty device arrays have no address
+        on_device = hasattr(scores, "__cuda_array_interface__") and n_rows > 0
+        stream = 0
+        if on_device:
+            cai = scores.__cuda_array_interface__
+            values = _device_values_like(offset, scores)
+            stream = _cuda_array_stream(scores, cai)
+            out = scores
+            score_ptr, offset_ptr = (int(a.__cuda_array_interface__["data"][0]) for a in (scores, values))
+            n_offset = int(values.shape[0])
+        else:
+            values = np.asarray(_device_values_to_numpy(offset), dtype=np.float64).ravel()
+            out = np.array(_device_values_to_numpy(scores), dtype=np.float64, order="C")
+            score_ptr, offset_ptr, n_offset = out.ctypes.data, values.ctypes.data, values.size
+        if n_offset not in (1, n_rows):
+            raise ValueError(f"offset/exposure length ({n_offset}) must match number of rows ({n_rows}).")
+        try:
+            _safe_call(
+                _LIB.FLC_BoosterApplyOffset(
+                    self._handle,
+                    ctypes.c_void_p(score_ptr),
+                    ctypes.c_int64(n_rows),
+                    ctypes.c_int(1 if from_prediction else 0),
+                    ctypes.c_void_p(offset_ptr),
+                    ctypes.c_int64(n_offset),
+                    ctypes.c_int(1 if is_exposure else 0),
+                    ctypes.c_int(1 if raw_score else 0),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    ctypes.c_int(1 if on_device else 0),
+                    ctypes.c_void_p(stream),
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.c_void_p(score_ptr),
+                )
             )
-        )
-        return out_conv
+        except FalcataError as err:
+            if "must contain finite" in str(err):
+                raise ValueError(str(err)) from None
+            raise
+        return _numpy_to_device_of(out, scores) if isinstance(out, np.ndarray) else out
 
     def _has_output_transform(self) -> bool:
         """Return True if this Booster's objective applies a non-identity output conversion."""
@@ -9637,6 +9732,14 @@ class Booster:
               on small batches.
 
             Vector-leaf models always add in tree order.
+        offset : float, array-like or None, optional (default=None)
+            One value, or one per row, added once to the raw score of every output, before the objective converts
+            it. A log-link objective such as ``poisson`` multiplies its prediction by ``exp(offset)``. A random
+            forest converts the average of its trees plus the offset, while its raw scores are their sum.
+            NumPy and device arrays are accepted for any kind of ``data``; the result is where it is without
+            ``offset``. Not available for ``pred_leaf``, ``pred_contrib`` and ``pred_interactions``.
+        exposure : float, array-like or None, optional (default=None)
+            Positive values: the same as ``offset=log(exposure)``. Specify at most one of the two.
         **kwargs
             Other parameters for the prediction.
 

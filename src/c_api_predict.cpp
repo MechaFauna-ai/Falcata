@@ -9516,6 +9516,68 @@ int FLC_BoosterConvertOutput(BoosterHandle handle,
   API_END();
 }
 
+void Booster::ApplyOffset(int start_iteration, int num_iteration, const Falcata::OffsetRequest& request) const {
+  yamc::shared_lock<yamc::alternate::shared_mutex> lock(&mutex_);
+  Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, false);
+  const int num_output =
+      static_cast<int>(boosting_->NumPredictOneRow64(range.start_iteration, range.num_iteration, false, false, false));
+  if (request.from_prediction) {
+    range.num_iteration = 1;  // predictions are averaged already
+  }
+  if (!request.on_device) {
+    boosting_->ApplyOffsetOnHost(range, num_output, request);
+    return;
+  }
+#ifdef USE_CUDA
+  Falcata::CUDAPredictor::ApplyOffset(boosting_.get(), range, num_output, request);
+#else
+  Log::Fatal("FLC_BoosterApplyOffset: device arrays require a CUDA build of Falcata");
+#endif  // USE_CUDA
+}
+
+int FLC_BoosterApplyOffset(BoosterHandle handle,
+                           const double* scores,
+                           int64_t num_rows,
+                           int from_prediction,
+                           const double* offset,
+                           int64_t num_offset,
+                           int is_exposure,
+                           int raw_score,
+                           int start_iteration,
+                           int num_iteration,
+                           int data_on_device,
+                           void* stream,
+                           int deterministic,
+                           double* out_scores) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("Booster handle cannot be null.");
+  }
+  if (num_rows < 0) {
+    Log::Fatal("FLC_BoosterApplyOffset: num_rows (%" PRId64 ") must be non-negative", num_rows);
+  }
+  if (num_offset != 1 && num_offset != num_rows) {
+    Log::Fatal("offset/exposure length (%" PRId64 ") must match number of rows (%" PRId64 ").", num_offset, num_rows);
+  }
+  if ((offset == nullptr && num_offset > 0) || (num_rows > 0 && (scores == nullptr || out_scores == nullptr))) {
+    Log::Fatal("FLC_BoosterApplyOffset: scores, offset and out_scores must not be null.");
+  }
+  Falcata::OffsetRequest request;
+  request.scores = scores;
+  request.num_rows = num_rows;
+  request.from_prediction = from_prediction != 0;
+  request.offset = offset;
+  request.num_offset = num_offset;
+  request.is_exposure = is_exposure != 0;
+  request.raw_score = raw_score != 0;
+  request.on_device = data_on_device != 0;
+  request.stream = stream;
+  request.deterministic = deterministic != 0;
+  request.out = out_scores;
+  reinterpret_cast<const Booster*>(handle)->ApplyOffset(start_iteration, num_iteration, request);
+  API_END();
+}
+
 int FLC_BoosterHasOutputTransform(BoosterHandle handle, int* out_has_transform) {
   API_BEGIN();
   if (handle == nullptr) {

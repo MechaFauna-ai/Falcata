@@ -36,6 +36,34 @@ struct PredictionEarlyStopInstance;
 /*!
 * \brief The interface for Boosting
 */
+#ifndef FALCATA_OFFSET_HD
+#ifdef __CUDACC__
+#define FALCATA_OFFSET_HD __host__ __device__
+#else
+#define FALCATA_OFFSET_HD
+#endif
+#endif
+
+/*! \brief A prediction offset to add to raw scores (Boosting::ApplyOffset); all pointers in host or device memory */
+struct OffsetRequest {
+  const double* scores = nullptr;      // row-major
+  int64_t num_rows = 0;
+  bool from_prediction = false;        // scores are predictions: convert them back to the margin first
+  const double* offset = nullptr;
+  int64_t num_offset = 1;              // 1 or num_rows
+  bool is_exposure = false;            // offset holds exposures: add their logarithm
+  bool raw_score = false;              // return raw scores, not predictions
+  bool on_device = false;
+  void* stream = nullptr;              // the CUDA stream the device arrays were written on
+  bool deterministic = false;
+  double* out = nullptr;               // may alias scores
+
+  static const char* InvalidMessage(bool is_exposure) {
+    return is_exposure ? "exposure must contain finite strictly positive values."
+                       : "offset must contain finite values.";
+  }
+};
+
 class FALCATA_EXPORT Boosting {
  public:
   /*! \brief virtual destructor */
@@ -662,11 +690,45 @@ class FALCATA_EXPORT Boosting {
     }
   };
 
+  /*!
+  * \brief The inverse of the elementwise output conversions, on the host and in kernels. A blend can leave the range of
+  *        the conversion: probabilities are limited to [0, 1], and where only negative values are out of range, the
+  *        caller converts the magnitude of a negative prediction and restores its sign.
+  */
+  struct OutputToMargin {
+    static bool Supports(const OutputConversion& conv) {
+      return conv.kind == OutputConversion::kNone || conv.kind == OutputConversion::kSigmoid ||
+             conv.kind == OutputConversion::kExp || conv.kind == OutputConversion::kRegSqrt ||
+             conv.kind == OutputConversion::kSoftplus;
+    }
+    FALCATA_OFFSET_HD static bool Negate(int kind, double prediction) {
+      return prediction < 0.0 && (kind == OutputConversion::kExp || kind == OutputConversion::kSoftplus);
+    }
+    FALCATA_OFFSET_HD static double Convert(int kind, double param, double prediction) {
+      switch (kind) {
+        case OutputConversion::kSigmoid:
+          prediction = prediction < 0.0 ? 0.0 : (prediction > 1.0 ? 1.0 : prediction);
+          return (log(prediction) - log1p(-prediction)) / param;
+        case OutputConversion::kExp:
+          return log(prediction);
+        case OutputConversion::kRegSqrt:
+          return prediction < 0.0 ? -sqrt(-prediction) : sqrt(prediction);
+        case OutputConversion::kSoftplus:
+          return prediction + log(-expm1(-prediction));
+        default:
+          return prediction;
+      }
+    }
+  };
+
   virtual OutputConversion DescribeOutputConversion(const PredictRange& /*range*/) const {
     OutputConversion conv;
     conv.kind = HasOutputConversion() ? OutputConversion::kHostOnly : OutputConversion::kNone;
     return conv;
   }
+
+  /*! \brief Add an offset to host scores with num_output values per row and convert them (FLC_BoosterApplyOffset) */
+  void ApplyOffsetOnHost(const PredictRange& range, int num_output, const OffsetRequest& request) const;
 
   /*! \brief Stored PGBM initial variance V_0 (0.0 when unset). */
   virtual double PGBMInitVar() const { return 0.0; }
@@ -1181,6 +1243,10 @@ class FALCATA_EXPORT Boosting {
                                       double* /*out*/) const {
     Log::Fatal("PartialDependenceBrute is not implemented for this boosting type");
   }
+
+  /*! \brief What ConvertRawToPrediction divides raw scores by before the objective converts them, besides averaging.
+  *         Declared last, so that the other virtual methods keep their slots. */
+  virtual double OutputTemperature() const { return 1.0; }
 };
 
 class GBDTBase : public Boosting {

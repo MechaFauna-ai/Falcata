@@ -586,6 +586,8 @@ class Booster {
     boosting_->ConvertOutputScores(num_rows, raw_scores, out_scores);
   }
 
+  void ApplyOffset(int start_iteration, int num_iteration, const Falcata::OffsetRequest& request) const;
+
   bool HasNonIdentityOutputTransform() const {
     yamc::shared_lock<yamc::alternate::shared_mutex> lock(&mutex_);
     const auto full_range = boosting_->ResolvePredictRange(0, -1, false);

@@ -1689,3 +1689,15 @@ def test_distributed_cpu_quantized_training_is_rejected(cluster):
         quant_dask_regressor.fit(dX, dy, sample_weight=dw)
         preds = quant_dask_regressor.predict(dX).compute()
         assert np.all(np.isfinite(preds))
+
+
+@pytest.mark.parametrize("output", ["array", "dataframe"])
+def test_predict_offset_is_one_value_for_all_partitions(output, cluster):
+    with Client(cluster) as client:
+        X, y, _, _, dX, dy, _, _ = _create_data(objective="binary-classification", output=output)
+        clf = lgb.DaskFalcataClassifier(client=client, n_estimators=5, num_leaves=5, time_out=5, verbose=-1).fit(dX, dy)
+        assert np.all(clf.predict(dX, offset=30.0).compute() == max(clf.classes_))
+        proba = clf.to_local().predict_proba(X, exposure=2.0)
+        assert_eq(np.asarray(clf.predict_proba(dX, exposure=2.0).compute()), proba)
+        with pytest.raises(ValueError, match="one offset value"):
+            clf.predict(dX, offset=np.zeros(len(y)))

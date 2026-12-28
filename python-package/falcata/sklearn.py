@@ -554,6 +554,11 @@ _lgbmmodel_doc_predict = """
     validate_features : bool, optional (default=False)
         If True, ensure that the features used to predict match the ones used to train.
         Used only if data is pandas DataFrame.
+    offset : float, array-like or None, optional (default=None)
+        One value, or one per row, added once to the raw score before the objective converts it.
+        Dask estimators take one value only.
+    exposure : float, array-like or None, optional (default=None)
+        Positive values: the same as ``offset=log(exposure)``. Specify at most one of the two.
     **kwargs
         Other parameters for the prediction.
 
@@ -2473,6 +2478,8 @@ soft_labels : bool, optional (default=False)
             pred_contrib=pred_contrib,
             pred_interactions=pred_interactions,
             validate_features=validate_features,
+            offset=offset,
+            exposure=exposure,
             **kwargs,
         )
         if callable(self._objective) or raw_score or pred_leaf or pred_contrib or pred_interactions:
@@ -2515,6 +2522,8 @@ soft_labels : bool, optional (default=False)
             pred_contrib=pred_contrib,
             pred_interactions=pred_interactions,
             validate_features=validate_features,
+            offset=offset,
+            exposure=exposure,
             **kwargs,
         )
         if callable(self._objective) and not (raw_score or pred_leaf or pred_contrib or pred_interactions):

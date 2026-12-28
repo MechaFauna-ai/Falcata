@@ -211,6 +211,7 @@ class CompositeBoosting final : public Boosting {
   double hybrid_scalar_intercept() const { return hybrid_scalar_intercept_; }
   const std::vector<double>& hybrid_class_intercepts() const { return hybrid_class_intercepts_; }
   double temperature() const { return temperature_; }
+  double OutputTemperature() const override { return kind_ == CompositeKind::kHybridAdditive ? temperature_ : 1.0; }
   const std::string& objective_str() const { return objective_str_; }
   const ObjectiveFunction* objective_function() const { return objective_function_.get(); }
 

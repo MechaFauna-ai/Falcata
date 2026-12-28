@@ -83,6 +83,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   training now selects column-wise histograms directly without timing (an explicit
   choice still wins, and runs without `deterministic=True` keep the timing test).
   CPU models trained with `deterministic=True` and no explicit layout can change once.
+- Fixed: `DiverseEnsemble.predict` added `offset` or `exposure` once per member when linear
+  trees or other extra members were blended in. It now adds it once, on the link scale of
+  the ensemble, and refuses it for members with different links and for rank blends.
+- Fixed: `FalcataClassifier.predict` and `predict_proba` (and the Dask classifier) ignored
+  `offset` and `exposure`; `Booster.predict` failed with them on device arrays, and for
+  random forests it converted the sum of the trees instead of their average.
+- C API: `FLC_BoosterApplyOffset` adds an offset or exposure to raw scores and converts
+  them, in host or CUDA memory.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.
