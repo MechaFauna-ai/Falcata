@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <deque>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -265,6 +266,8 @@ class GBDT : public GBDTBase {
   void Train(int snapshot_freq, const std::string& model_output_path) override;
 
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override;
+
+  void RefitTreeShared(RefitLeaves* leaves) override;
 
   /*!
   * \brief Training logic
@@ -1329,6 +1332,15 @@ class GBDT : public GBDTBase {
   /*! \brief Are the models initialized (passed RecomputeMaxDepth phase) */
   mutable std::atomic<bool> models_initialized_{false};
   /*! \brief Mutex for exclusive models initialization */
+  /*! \brief Checks and state resets before a refit from nrow x ncol leaf predictions */
+  void PrepareRefit(size_t nrow, size_t ncol);
+
+  /*!
+  * \brief Refit all trees in boosting order
+  * \param fit_by_existing_tree The refit of tree model_index: (old_tree, model_index, gradients, hessians) -> new tree
+  */
+  void RefitTrees(const std::function<Tree*(const Tree*, int, const score_t*, const score_t*)>& fit_by_existing_tree);
+
   mutable std::mutex instance_mutex_;
   /*! \brief Compiled flat AoS tree arena for fast CPU prediction (invalidated on mutation) */
   mutable std::unique_ptr<FlatForest> flat_forest_;

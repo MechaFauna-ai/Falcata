@@ -12181,19 +12181,79 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const sc
 
 Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const std::vector<int>& leaf_pred,
                                                   const score_t* gradients, const score_t* hessians) const {
+  PrepareResetByLeafPred();
+  cuda_data_partition_->ResetByLeafPred(leaf_pred, old_tree->num_leaves());
+  refit_num_data_ = static_cast<data_size_t>(leaf_pred.size());
+  return FitByPartition(old_tree, &leaf_pred, gradients, hessians);
+}
+
+bool RefitLeavesFitOnDevice(size_t num_values) {
+  size_t free_bytes = 0, total_bytes = 0;
+  CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
+  const int64_t cap_mib = FalcataDebug().vramfree_mib;
+  if (cap_mib >= 0) {
+    free_bytes = std::min(free_bytes, static_cast<size_t>(cap_mib) << 20);
+  }
+  const bool fits = num_values * sizeof(int) <= free_bytes / 2;
+  Log::Debug("Refit leaves (%zu MiB, %zu MiB of device memory free): %s", (num_values * sizeof(int)) >> 20,
+             free_bytes >> 20, fits ? "kept on the device" : "read from the host");
+  return fits;
+}
+
+Tree* CUDASingleGPUTreeLearner::FitBySharedLeaves(const Tree* old_tree, RefitLeaves* leaves, int tree_index,
+                                                  const score_t* gradients, const score_t* hessians) const {
+  const std::vector<int>* column = leaves->columns.empty() ? nullptr : &leaves->columns[tree_index];
+  if (leaves->device_leaves == nullptr && !leaves->device_decided) {
+    // upload each tree's leaves once for all targets, if they fit well: the refit itself needs little more memory
+    leaves->device_decided = true;
+    const size_t num_values = leaves->num_data * leaves->num_trees;
+    if (RefitLeavesFitOnDevice(num_values)) {
+      auto device_leaves = std::make_shared<CUDAVector<int>>();
+      device_leaves->Resize(num_values);
+      leaves->device_leaves = device_leaves->RawData();
+      leaves->device_owner = device_leaves;
+      leaves->device_tree_stride = leaves->num_data;
+      leaves->device_row_stride = 1;
+      leaves->uploaded.assign(leaves->num_trees, 0);
+    }
+  }
+  if (leaves->device_leaves == nullptr) {
+    CHECK(column != nullptr);
+    return FitByExistingTree(old_tree, *column, gradients, hessians);
+  }
+  int* device_leaves = leaves->device_leaves + static_cast<size_t>(tree_index) * leaves->device_tree_stride;
+  if (!leaves->uploaded.empty() && !leaves->uploaded[tree_index]) {
+    CopyFromHostToCUDADevice<int>(device_leaves, column->data(), column->size(), __FILE__, __LINE__);
+    leaves->uploaded[tree_index] = 1;
+  }
+  PrepareResetByLeafPred();
+  cuda_data_partition_->ResetByDeviceLeafPred(device_leaves, leaves->device_row_stride,
+                                              static_cast<data_size_t>(leaves->num_data), old_tree->num_leaves());
+  refit_num_data_ = static_cast<data_size_t>(leaves->num_data);
+  return FitByPartition(old_tree, column, gradients, hessians);
+}
+
+void CUDASingleGPUTreeLearner::PrepareResetByLeafPred() const {
+  if (cuda_data_partition_ == nullptr) {
+    Log::Fatal("The wide CUDA learner (split_select_weights, always_split_variables, feature_groups or "
+               "wide_bynode_histograms) does not support refitting; refit without these parameters or use device_type=cpu");
+  }
   // ResetByLeafPred replaces only the map; smoothed refit can still read the prior index bytes.
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
   oblivious_partition_deferred_ = false;
   oblivious_partition_num_leaves_ = 0;
   cuda_data_partition_->EnsureLevelPartitioned();
-  cuda_data_partition_->ResetByLeafPred(leaf_pred, old_tree->num_leaves());
-  refit_num_data_ = static_cast<data_size_t>(leaf_pred.size());
+}
+
+Tree* CUDASingleGPUTreeLearner::FitByPartition(const Tree* old_tree, const std::vector<int>* leaf_pred,
+                                               const score_t* gradients, const score_t* hessians) const {
   Tree* tree = FitByExistingTree(old_tree, gradients, hessians);
   // a linear tree's prediction is its leaf model, so the refit replaces that too (as the CPU LinearTreeLearner)
   last_tree_is_linear_ = false;
   if (config_->linear_tree && old_tree->is_linear()) {
-    RefitLinearCUDA(static_cast<CUDATree*>(tree), leaf_pred, gradients, hessians);
+    CHECK(leaf_pred != nullptr);
+    RefitLinearCUDA(static_cast<CUDATree*>(tree), *leaf_pred, gradients, hessians);
     last_tree_is_linear_ = true;
   }
   return tree;

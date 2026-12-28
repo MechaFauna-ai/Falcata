@@ -3710,6 +3710,21 @@ __global__ void RenewDiscretizedTreeLeavesKernel(
   }
 }
 
+__global__ void GatherLeafPredKernel(const int* leaf_pred, const size_t stride, const data_size_t num_data, int* out) {
+  const data_size_t row = static_cast<data_size_t>(blockIdx.x) * static_cast<data_size_t>(blockDim.x) +
+                          static_cast<data_size_t>(threadIdx.x);
+  if (row < num_data) {
+    out[row] = leaf_pred[static_cast<size_t>(row) * stride];
+  }
+}
+
+void CUDADataPartition::LaunchGatherLeafPred(const int* cuda_leaf_pred, size_t stride, data_size_t num_data) {
+  const int num_blocks = (num_data + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
+  GatherLeafPredKernel<<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, nullptr>>>(
+    cuda_leaf_pred, stride, num_data, cuda_data_index_to_leaf_index_.RawData());
+  SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);  // the refit kernels can run on another, non-blocking stream
+}
+
 void CUDADataPartition::LaunchReduceLeafGradStat(
   const score_t* gradients, const score_t* hessians,
   CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const {

@@ -11,6 +11,7 @@
 #include <Falcata/cat_ctr_pool.h>
 #include <Falcata/feature_pool.h>
 #include <Falcata/oblique_pool.h>
+#include <Falcata/refit_leaves.h>
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
@@ -110,6 +111,11 @@ class FALCATA_EXPORT Boosting {
   * \brief Update the tree output by new training data
   */
   virtual void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) = 0;
+
+  /*!
+  * \brief RefitTree with leaf predictions that several refits of the same model share
+  */
+  virtual void RefitTreeShared(RefitLeaves* leaves);
 
   /*!
   * \brief Training logic

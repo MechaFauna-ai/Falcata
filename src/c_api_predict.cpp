@@ -2438,6 +2438,91 @@ void Booster::PredictDenseMat(int start_iteration, int num_iteration, int predic
                           nrow, ncol, is_row_major, config, out_result, out_len);
 }
 
+RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                                        const Config& config, const Config& refit_config) const {
+  if (nrow <= 0) {
+    Log::Fatal("Predicting leaf indices needs at least one row, got %d", nrow);
+  }
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Log::Fatal("Predicting leaf indices for a refit needs float32 or float64 data, got data type %d", data_type);
+  }
+  int num_trees = 0;
+  {
+    SHARED_LOCK(mutex_);
+    num_trees = boosting_->NumPredictOneRow(0, -1, true, false);
+  }
+  const size_t num_data = static_cast<size_t>(nrow);
+  const size_t num_values = num_data * static_cast<size_t>(num_trees);
+  if (num_values == 0) {
+    return RefitLeaves(num_data, 0);
+  }
+  int64_t out_len = 0;
+#ifdef USE_CUDA
+  if (refit_config.device_type == std::string("cuda")) {
+    Falcata::CUDAPredictRequest request;
+    request.data = data;
+    request.data_type = data_type;
+    request.num_row = nrow;
+    request.num_col = ncol;
+    request.row_stride = is_row_major ? ncol : 1;
+    request.col_stride = is_row_major ? 1 : nrow;
+    request.predict_type = C_API_PREDICT_LEAF_INDEX;
+    Falcata::CUDAPredictStats stats;
+    // The leaves stay on the device. The refits of linear trees and on several GPUs read them on the host, and leaves
+    // that would leave too little device memory for the refits go through the host as well.
+    request.device_id = std::max(refit_config.gpu_device_id, 0);  // as the CUDA tree learner
+    bool does_not_fit = false;
+    if (refit_config.num_gpu <= 1 && !boosting_->IsLinear()) {
+      int previous_device = 0;
+      CUDASUCCESS_OR_FATAL(cudaGetDevice(&previous_device));
+      Falcata::SetCUDADevice(request.device_id, __FILE__, __LINE__);
+      const bool fits = Falcata::RefitLeavesFitOnDevice(num_values);
+      auto device_leaves = std::make_shared<Falcata::CUDAVector<int>>();
+      if (fits) {
+        device_leaves->Resize(num_values);
+      }
+      Falcata::SetCUDADevice(previous_device, __FILE__, __LINE__);
+      if (fits) {
+        request.out_on_device = true;
+        request.out = device_leaves->RawData();
+        PredictCUDA(0, -1, config, request, &out_len, &stats);
+        cuda_predictor_.reset(Falcata::CreateCUDAPredictor());  // free its copy of the model and its buffers
+        CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+        RefitLeaves leaves(num_data, static_cast<size_t>(num_trees));
+        leaves.checked = true;
+        leaves.device_leaves = device_leaves->RawData();
+        leaves.device_owner = device_leaves;
+        leaves.device_tree_stride = 1;
+        leaves.device_row_stride = static_cast<size_t>(num_trees);
+        return leaves;
+      }
+      does_not_fit = true;
+    }
+    std::vector<int32_t> leaves(num_values);
+    request.out = leaves.data();
+    PredictCUDA(0, -1, config, request, &out_len, &stats);
+    cuda_predictor_.reset(Falcata::CreateCUDAPredictor());
+    CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+    RefitLeaves host_leaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
+    host_leaves.device_decided = does_not_fit;  // else the learner decides whether to upload them
+    return host_leaves;
+  }
+#else
+  (void)refit_config;
+#endif  // USE_CUDA
+  std::vector<double> predictions(num_values);
+  PredictDenseMat(0, -1, C_API_PREDICT_LEAF_INDEX, data, data_type, nrow, ncol, is_row_major, config,
+                  predictions.data(), &out_len);
+  CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+  std::vector<int32_t> leaves(num_values);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int64_t i = 0; i < static_cast<int64_t>(num_values); ++i) {
+    leaves[i] = static_cast<int32_t>(predictions[i]);
+  }
+  std::vector<double>().swap(predictions);
+  return RefitLeaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
+}
+
 int32_t Booster::VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,
                                             int start_iteration, int num_iteration, bool raw_score) const {
   if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS &&

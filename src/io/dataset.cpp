@@ -2895,6 +2895,11 @@ bool Dataset::SetFloatField(const char* field_name, const float* field_data,
   return true;
 }
 
+void Dataset::RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version) {
+  metadata_.RestoreLabel(stash);
+  field_version_ = field_version;
+}
+
 bool Dataset::SetDoubleField(const char* field_name, const double* field_data,
                              data_size_t num_element) {
   std::string name(field_name);

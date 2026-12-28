@@ -978,7 +978,7 @@ void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
   cuda_level_smaller_counts_.Resize(static_cast<size_t>(num_leaves_) + 1);
 }
 
-void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves) {
+void CUDADataPartition::PrepareLeafMapReplacement() {
   pending_post_prune_new_leaves_ = 0;
   post_prune_leaf_map_active_ = false;
   EnsureLevelPartitioned();  // map replacement does NOT reconstruct windows used by smoothed refit
@@ -986,6 +986,10 @@ void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int n
   level_partition_pending_ = false;  // the old assignment is now materialized before replacement
   level_shared_gaps_valid_ = false;  // cuda_plan key gap_copy_once: writes outside the batched level apply
   leaf_gh_valid_ = false;
+}
+
+void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves) {
+  PrepareLeafMapReplacement();
   if (leaf_pred.size() != static_cast<size_t>(num_data_)) {
     cuda_data_index_to_leaf_index_.Clear();
     cuda_data_index_to_leaf_index_.InitFromHostVector(leaf_pred);
@@ -993,6 +997,18 @@ void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int n
   } else {
     CopyFromHostToCUDADevice<int>(cuda_data_index_to_leaf_index_.RawData(), leaf_pred.data(), leaf_pred.size(), __FILE__, __LINE__);
   }
+  num_leaves_ = num_leaves;
+  cur_num_leaves_ = num_leaves;
+}
+
+void CUDADataPartition::ResetByDeviceLeafPred(const int* cuda_leaf_pred, size_t stride, data_size_t num_data, int num_leaves) {
+  PrepareLeafMapReplacement();
+  if (num_data != num_data_) {
+    cuda_data_index_to_leaf_index_.Clear();
+    cuda_data_index_to_leaf_index_.Resize(static_cast<size_t>(num_data));
+    num_data_ = num_data;
+  }
+  LaunchGatherLeafPred(cuda_leaf_pred, stride, num_data);
   num_leaves_ = num_leaves;
   cur_num_leaves_ = num_leaves;
 }

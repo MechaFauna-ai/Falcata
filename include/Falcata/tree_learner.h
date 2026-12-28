@@ -8,6 +8,7 @@
 
 #include <Falcata/config.h>
 #include <Falcata/meta.h>
+#include <Falcata/refit_leaves.h>
 #include <Falcata/utils/json11.h>
 
 #include <string>
@@ -103,6 +104,15 @@ class TreeLearner {
   * \param out_score output score
   */
   virtual void AddPredictionToScore(const Tree* tree, double* out_score) const = 0;
+
+  /*!
+  * \brief FitByExistingTree for tree tree_index of leaf predictions that several refits share
+  */
+  virtual Tree* FitBySharedLeaves(const Tree* old_tree, RefitLeaves* leaves, int tree_index,
+                                  const score_t* gradients, const score_t* hessians) const {
+    CHECK(!leaves->columns.empty());
+    return FitByExistingTree(old_tree, leaves->columns[tree_index], gradients, hessians);
+  }
 
   /*!
   * \brief Put the rows of the bag back in bag order, as AddPredictionToScore does on the CUDA learner (the next tree's

@@ -1134,6 +1134,67 @@ void Booster::Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol) {
   boosting_->RefitTree(leaf_preds, nrow, ncol);
 }
 
+namespace {
+
+/*! \brief Puts the label of a Dataset back at the end of a scope that replaces it */
+class LabelRestorer {
+ public:
+  explicit LabelRestorer(Dataset* data) : data_(data), field_version_(data->field_version()) {
+    data->StashLabel(&stash_);
+  }
+
+  ~LabelRestorer() {
+    try {
+      data_->RestoreLabel(&stash_, field_version_);
+    } catch (const std::exception& ex) {
+      Log::Warning("Could not restore the label of the Dataset: %s", ex.what());
+    }
+  }
+
+  LabelRestorer(const LabelRestorer&) = delete;
+  LabelRestorer& operator=(const LabelRestorer&) = delete;
+
+ private:
+  Dataset* data_;
+  uint64_t field_version_;
+  Falcata::Metadata::StashedLabel stash_;
+};
+
+}  // namespace
+
+std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, const char* parameters,
+                                                         const std::function<RefitLeaves()>& get_leaves,
+                                                         const float* targets, int32_t num_targets) const {
+  if (num_targets <= 0) {
+    Log::Fatal("Refitting to several targets needs at least one target, got %d", num_targets);
+  }
+  if (boosting_->IsComposite()) {  // MergeFrom takes GBDT models only
+    Log::Fatal("Refitting is not supported for composite models");
+  }
+  const data_size_t nrow = train_data->num_data();
+  // fewer features than the model: the trees would refer to features past the Dataset
+  if (train_data->num_total_features() < boosting_->MaxFeatureIdx() + 1) {
+    Log::Fatal("The refit data has %d features, but the model was trained on %d", train_data->num_total_features(),
+               boosting_->MaxFeatureIdx() + 1);
+  }
+  std::vector<std::unique_ptr<Booster>> refitted;
+  refitted.reserve(static_cast<size_t>(num_targets));
+  std::unique_ptr<RefitLeaves> leaves;
+  const LabelRestorer restore_label(train_data);
+  for (int32_t t = 0; t < num_targets; ++t) {
+    train_data->SetFloatField("label", targets + static_cast<size_t>(t) * static_cast<size_t>(nrow), nrow);
+    Booster booster(train_data, parameters);
+    booster.MergeFrom(this);
+    if (leaves == nullptr) {
+      leaves.reset(new RefitLeaves(get_leaves()));
+    }
+    booster.boosting_->RefitTreeShared(leaves.get());
+    // drop the training state: it refers to train_data, whose label belongs to one target only
+    refitted.push_back(booster.Clone(0, -1));
+  }
+  return refitted;
+}
+
 bool Booster::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
@@ -1715,6 +1776,84 @@ int FLC_BoosterRefit(BoosterHandle handle, const int32_t* leaf_preds, int32_t nr
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->Refit(leaf_preds, nrow, ncol);
+  API_END();
+}
+
+int FLC_BoosterRefitMany(BoosterHandle handle,
+                         const int32_t* leaf_preds,
+                         int32_t nrow,
+                         int32_t ncol,
+                         DatasetHandle train_data,
+                         const char* parameters,
+                         const float* targets,
+                         int32_t num_targets,
+                         BoosterHandle* out_handles) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(leaf_preds);
+  CHECK_NOTNULL(train_data);
+  CHECK_NOTNULL(parameters);
+  CHECK_NOTNULL(targets);
+  CHECK_NOTNULL(out_handles);
+  Dataset* p_train_data = reinterpret_cast<Dataset*>(train_data);
+  CheckDatasetFinished(p_train_data, "refit on the Dataset");
+  // a snapshot: another thread may train the source meanwhile
+  const auto source = reinterpret_cast<const Booster*>(handle)->Clone(0, -1);
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("Negative shape of the leaf predictions (%d rows, %d trees)", nrow, ncol);
+  }
+  if (nrow != p_train_data->num_data()) {
+    Log::Fatal("The leaf predictions have %d rows, but the refit data has %d", nrow, p_train_data->num_data());
+  }
+  auto refitted = source->RefitMany(
+      p_train_data, parameters,
+      [&]() { return Falcata::RefitLeaves(leaf_preds, static_cast<size_t>(nrow), static_cast<size_t>(ncol)); },
+      targets, num_targets);
+  for (size_t t = 0; t < refitted.size(); ++t) {
+    out_handles[t] = refitted[t].release();
+  }
+  API_END();
+}
+
+int FLC_BoosterRefitManyForMat(BoosterHandle handle,
+                               const void* data,
+                               int data_type,
+                               int32_t nrow,
+                               int32_t ncol,
+                               int is_row_major,
+                               const char* predict_parameters,
+                               DatasetHandle train_data,
+                               const char* parameters,
+                               const float* targets,
+                               int32_t num_targets,
+                               BoosterHandle* out_handles) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(data);
+  CHECK_NOTNULL(train_data);
+  CHECK_NOTNULL(parameters);
+  CHECK_NOTNULL(targets);
+  CHECK_NOTNULL(out_handles);
+  Dataset* p_train_data = reinterpret_cast<Dataset*>(train_data);
+  CheckDatasetFinished(p_train_data, "refit on the Dataset");
+  Config refit_config;
+  refit_config.Set(Config::Str2Map(parameters));
+  const Config predict_config = Config::ForPrediction(predict_parameters);
+  OMP_SET_NUM_THREADS(predict_config.num_threads);
+  // a snapshot: the leaves and the refits must see the same trees if another thread trains the source meanwhile
+  const auto source = reinterpret_cast<const Booster*>(handle)->Clone(0, -1);
+  if (nrow != p_train_data->num_data()) {
+    Log::Fatal("The matrix has %d rows, but the refit data has %d", nrow, p_train_data->num_data());
+  }
+  auto refitted = source->RefitMany(
+      p_train_data, parameters,
+      [&]() {
+        return source->PredictRefitLeaves(data, data_type, nrow, ncol, is_row_major, predict_config, refit_config);
+      },
+      targets, num_targets);
+  for (size_t t = 0; t < refitted.size(); ++t) {
+    out_handles[t] = refitted[t].release();
+  }
   API_END();
 }
 

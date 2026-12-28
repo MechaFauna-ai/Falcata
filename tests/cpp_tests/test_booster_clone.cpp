@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <Falcata/c_api.h>
+#include <Falcata/c_api_compat.h>
 
 #include <cmath>
 #include <cstdint>
@@ -591,4 +592,64 @@ TEST(BoosterClone, ConcurrentCloneAndPredContrib) {
 
   ASSERT_EQ(FLC_BoosterFree(src), 0);
   ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
+TEST(BoosterRefitMany, MatchesSeparateRefits) {
+  const int n_rows = 300;
+  const int n_cols = 4;
+  const auto x = MakeFeatureMatrix(n_rows, n_cols, 7, false);
+  std::vector<float> y(n_rows);
+  std::vector<float> targets(2 * n_rows);
+  for (int i = 0; i < n_rows; ++i) {
+    y[i] = static_cast<float>(x[i * n_cols] - x[i * n_cols + 1]);
+    targets[i] = 2.0f * y[i] + 1.0f;
+    targets[n_rows + i] = y[i] * y[i];
+  }
+  DatasetHandle ds = MakeDataset(x, n_rows, n_cols, y, "verbose=-1");
+  const char* params = "objective=regression num_leaves=7 min_data_in_leaf=5 verbose=-1 refit_decay_rate=0.3";
+  BoosterHandle src = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds, params, &src), 0) << FLC_GetLastError();
+  int finished = 0;
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(src, &finished), 0) << FLC_GetLastError();
+  }
+  const std::string src_text = SaveModelString(src);
+
+  const auto leaves = PredictMat(src, x, n_rows, n_cols, C_API_PREDICT_LEAF_INDEX);
+  const std::vector<int32_t> leaf_preds(leaves.begin(), leaves.end());
+  const int32_t num_trees = static_cast<int32_t>(leaf_preds.size()) / n_rows;
+
+  BoosterHandle from_leaves[2] = {nullptr, nullptr};
+  BoosterHandle from_matrix[2] = {nullptr, nullptr};
+  ASSERT_EQ(LGBM_BoosterRefitMany(src, leaf_preds.data(), n_rows, num_trees, ds, params, targets.data(), 2,
+                                  from_leaves), 0) << FLC_GetLastError();
+  ASSERT_EQ(LGBM_BoosterRefitManyForMat(src, x.data(), C_API_DTYPE_FLOAT64, n_rows, n_cols, 1, "", ds, params,
+                                        targets.data(), 2, from_matrix), 0) << FLC_GetLastError();
+  EXPECT_EQ(SaveModelString(src), src_text);
+
+  for (int t = 0; t < 2; ++t) {
+    const std::vector<float> target(targets.begin() + t * n_rows, targets.begin() + (t + 1) * n_rows);
+    DatasetHandle target_ds = MakeDataset(x, n_rows, n_cols, target, "verbose=-1");
+    BoosterHandle expected = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(target_ds, params, &expected), 0) << FLC_GetLastError();
+    ASSERT_EQ(FLC_BoosterMerge(expected, src), 0) << FLC_GetLastError();
+    ASSERT_EQ(FLC_BoosterRefit(expected, leaf_preds.data(), n_rows, num_trees), 0) << FLC_GetLastError();
+    EXPECT_EQ(SaveModelString(from_leaves[t]), SaveModelString(expected));
+    EXPECT_EQ(SaveModelString(from_matrix[t]), SaveModelString(expected));
+    FLC_BoosterFree(expected);
+    FLC_DatasetFree(target_ds);
+    FLC_BoosterFree(from_leaves[t]);
+    FLC_BoosterFree(from_matrix[t]);
+  }
+
+  // the Dataset has its own label again
+  int out_len = 0;
+  int out_type = 0;
+  const void* label = nullptr;
+  ASSERT_EQ(FLC_DatasetGetField(ds, "label", &out_len, &label, &out_type), 0);
+  ASSERT_EQ(out_len, n_rows);
+  EXPECT_EQ(std::memcmp(label, y.data(), sizeof(float) * n_rows), 0);
+
+  FLC_BoosterFree(src);
+  FLC_DatasetFree(ds);
 }

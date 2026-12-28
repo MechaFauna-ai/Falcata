@@ -260,6 +260,22 @@ class Metadata {
   /*! \brief True if any ingested label was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_label() const { return has_non_finite_label_.load(std::memory_order_relaxed) != 0; }
 
+  /*! \brief A label taken out of a Metadata: the storage itself, so that pointers into it stay valid */
+  struct StashedLabel {
+    std::vector<label_t> label;
+    int has_non_finite = 0;
+    #ifdef USE_CUDA
+    const CUDAMetadata* cuda_owner = nullptr;
+    CUDAVector<label_t> cuda_label;
+    #endif  // USE_CUDA
+  };
+
+  /*! \brief Take the label out, leaving none; it must be set or restored before the next use */
+  void StashLabel(StashedLabel* stash);
+
+  /*! \brief Put a stashed label back in place of the current one */
+  void RestoreLabel(StashedLabel* stash);
+
   /*! \brief True if any ingested sample weight was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_weight() const { return has_non_finite_weight_.load(std::memory_order_relaxed) != 0; }
 
@@ -1253,6 +1269,16 @@ class Dataset {
   *        holds pointers into it (labels, weights, query boundaries), so it must be rebuilt once this changes.
   */
   inline uint64_t field_version() const { return field_version_; }
+
+  /*!
+  * \brief Put a label stashed from metadata() back
+  * \param stash The label
+  * \param field_version field_version() when it was stashed: to Boosters on this Dataset nothing has changed
+  */
+  void RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version);
+
+  /*! \brief Take the label out of the Dataset, see Metadata::StashLabel */
+  void StashLabel(Metadata::StashedLabel* stash) { metadata_.StashLabel(stash); }
 
   FALCATA_EXPORT bool SetFloatField(const char* field_name, const float* field_data, data_size_t num_element);
 
