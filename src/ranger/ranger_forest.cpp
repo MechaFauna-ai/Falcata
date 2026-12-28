@@ -1891,10 +1891,6 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
     Log::Fatal("FitRangerForest: device='cuda' requested but Falcata was built without USE_CUDA.");
   }
 #endif
-  if (params.device_type == kRangerDeviceMetal && params.sklearn_rules != 0 && params.split_rule != kRangerSplitGeurts) {
-    Log::Fatal("Random forests with scikit-learn's rules cannot be trained on Metal yet; use device='cpu' or rules='ranger' "
-               "(https://github.com/MechaFauna-ai/Falcata/issues/1300).");
-  }
 #ifdef USE_METAL
   if (params.split_rule == kRangerSplitGeurts) {
     if (params.device_type == kRangerDeviceMetal ||
@@ -1908,36 +1904,26 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
         Log::Warning("split_rule=geurts: training on Metal failed (%s); using the CPU.", e.what());
       }
     }
-  } else {
-    const bool metal_can_train = params.sklearn_rules == 0 && params.min_bucket <= 1 &&
-                                 params.min_weight_fraction == 0.0 && params.num_draws == 0 &&
-                                 input.sample_weights == nullptr;
-    if (params.device_type == kRangerDeviceAuto && !metal_can_train && metal::HasMetalDevice()) {
-      static std::atomic<bool> warned{false};
-      if (!warned.exchange(true)) {
-        Log::Warning("Random forests with scikit-learn's rules cannot be trained on Metal yet; using the CPU. With "
-                     "rules='ranger' they can use Metal (https://github.com/MechaFauna-ai/Falcata/issues/1300).");
-      }
-    }
-    if (metal_can_train &&
-        (params.device_type == kRangerDeviceMetal || params.device_type == kRangerDeviceAuto)) {
-      const int32_t eff_classes =
-          (params.task_type == kRangerTaskRegression) ? 1 : std::max(2, input.num_classes);
-      const int64_t row_trees =
-          static_cast<int64_t>(input.n_rows) * static_cast<int64_t>(std::max(1, params.num_trees));
-      const bool large_enough =
-          (eff_classes <= 32) &&
-          ((input.n_rows >= 65536 && row_trees >= 6000000LL) || (row_trees >= 10000000LL));
-      if (params.device_type == kRangerDeviceMetal ||
-          (metal::HasMetalDevice() && large_enough)) {
-        try {
-          return FitRangerForestMetal(input, params);
-        } catch (const std::exception& e) {
-          if (params.device_type == kRangerDeviceMetal) {
-            throw;
-          }
-          Log::Warning("FitRangerForest: Metal backend failed (%s); falling back to CPU.", e.what());
+  } else if (params.device_type == kRangerDeviceMetal || params.device_type == kRangerDeviceAuto) {
+    const int32_t eff_classes =
+        (params.task_type == kRangerTaskRegression) ? 1 : std::max(2, input.num_classes);
+    const int64_t row_trees =
+        static_cast<int64_t>(input.n_rows) * static_cast<int64_t>(std::max(1, params.num_trees));
+    const bool large_enough =
+        (params.sklearn_rules != 0)
+            ? (eff_classes <= 4 && params.max_depth > 0 && params.max_depth <= 10 &&
+               input.n_rows >= 100000 && row_trees >= 10000000LL)
+            : (eff_classes <= 4 &&
+               ((input.n_rows >= 65536 && row_trees >= 6000000LL) || (row_trees >= 10000000LL)));
+    if (params.device_type == kRangerDeviceMetal ||
+        (metal::HasMetalDevice() && large_enough)) {
+      try {
+        return FitRangerForestMetal(input, params);
+      } catch (const std::exception& e) {
+        if (params.device_type == kRangerDeviceMetal) {
+          throw;
         }
+        Log::Warning("FitRangerForest: Metal backend failed (%s); falling back to CPU.", e.what());
       }
     }
   }
