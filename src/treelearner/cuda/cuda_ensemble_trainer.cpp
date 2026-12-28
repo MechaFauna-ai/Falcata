@@ -626,6 +626,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       }
     }
     GBDT::CheckTreesPerGradient(ms.config);
+    if (ms.config.oob_early_stopping_window > 0) {
+      Log::Fatal("CUDAEnsembleTrainer: member %zu: oob_early_stopping_window > 0 is not supported in ensemble training", k);
+    }
     ms.learning_rate = ms.is_rf ? 1.0 : BatchedShrinkage(ms.config.learning_rate, ms.config.trees_per_gradient);
     members_.push_back(std::move(m_ptr));
   }

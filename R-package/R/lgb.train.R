@@ -283,6 +283,13 @@ lgb.train <- function(params = list(),
     # Update one boosting iteration
     booster$update(fobj = fobj)
 
+    # oob_early_stopping_window stopped every output: this iteration is the last one
+    oob_stops <- booster$oob_stop_iterations()
+    oob_finished <- length(oob_stops) > 0L && all(oob_stops > 0L)
+    if (oob_finished) {
+      env$end_iteration <- i
+    }
+
     # Prepare collection of evaluation results
     eval_list <- list()
 
@@ -322,7 +329,7 @@ lgb.train <- function(params = list(),
     }
 
     # Check for early stopping and break if needed
-    if (env$met_early_stop) break
+    if (env$met_early_stop || oob_finished) break
 
   }
 

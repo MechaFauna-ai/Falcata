@@ -127,6 +127,7 @@ inline int LGBM_BoosterRefitManyForMat(BoosterHandle handle, const void* data, i
 inline int LGBM_BoosterUpdateOneIterCustom(BoosterHandle handle, const float* grad, const float* hess, int* produced_empty_tree) { return FLC_BoosterUpdateOneIterCustom(handle, grad, hess, produced_empty_tree); }
 inline int LGBM_BoosterRollbackOneIter(BoosterHandle handle) { return FLC_BoosterRollbackOneIter(handle); }
 inline int LGBM_BoosterGetCurrentIteration(BoosterHandle handle, int* out_iteration) { return FLC_BoosterGetCurrentIteration(handle, out_iteration); }
+inline int LGBM_BoosterGetOOBStopIterations(BoosterHandle handle, int capacity, int* out_len, int* out_iterations) { return FLC_BoosterGetOOBStopIterations(handle, capacity, out_len, out_iterations); }
 inline int LGBM_BoosterNumModelPerIteration(BoosterHandle handle, int* out_tree_per_iteration) { return FLC_BoosterNumModelPerIteration(handle, out_tree_per_iteration); }
 inline int LGBM_BoosterNumberOfTotalModel(BoosterHandle handle, int* out_models) { return FLC_BoosterNumberOfTotalModel(handle, out_models); }
 inline int LGBM_BoosterGetEvalCounts(BoosterHandle handle, int* out_len) { return FLC_BoosterGetEvalCounts(handle, out_len); }

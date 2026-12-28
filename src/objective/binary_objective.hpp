@@ -433,6 +433,18 @@ class BinaryLogloss: public ObjectiveFunction {
     return cnt_positive > 0 && cnt_negative > 0;
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kBinary;
+    out->param = sigmoid_;
+    out->param2 = focal_gamma_;
+    out->param3 = asl_gamma_neg_ > 0.0 ? asl_gamma_neg_ : focal_gamma_;
+    out->margin = binary_pos_margin_;
+    out->positive_weight = label_weights_[1];
+    out->negative_weight = label_weights_[0];
+    return true;
+  }
+
   const char* GetName() const override {
     return "binary";
   }

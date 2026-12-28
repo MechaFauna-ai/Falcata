@@ -291,6 +291,55 @@ def test_infinite_softplus_is_refused(tmp_path):
     np.testing.assert_allclose(booster.to_lightgbm(num_iteration=5).predict(X), booster.predict(X, num_iteration=5))
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+@pytest.mark.parametrize("objective", ["regression", "binary", "multi_regression"])
+def test_training_stopped_on_out_of_bag_rows(rng_fixed_seed, objective, device):
+    if device == "cuda" and os.environ.get("TASK", "") != "cuda":
+        pytest.skip("needs a CUDA build")
+    rng = rng_fixed_seed
+    X = rng.normal(size=(1500, 5))
+    signal = X[:, 0] + 0.5 * X[:, 1] * X[:, 2]
+    noise = rng.normal(size=(1500, 3))
+    y = signal + noise[:, 0]
+    params = {
+        "objective": objective,
+        "device_type": device,
+        "verbosity": -1,
+        "num_threads": 2,
+        "num_leaves": 7,
+        "learning_rate": 0.2,
+        "bagging_freq": 1,
+        "bagging_fraction": 0.7,
+        "oob_early_stopping_window": 5,
+    }
+    if objective == "binary":
+        y = (y > 0).astype(np.float64)
+    elif objective == "multi_regression":
+        params["num_class"] = 3
+        y = signal[:, None] * [0.0, 2.0, 0.5] + noise
+    booster = flc.train(params, flc.Dataset(X, y), 300)
+    stops = booster.oob_stop_iterations()
+    assert 0 < stops.max() == booster.current_iteration() < 300
+    if objective == "multi_regression":
+        # the targets that stopped first go on with one-leaf trees
+        assert stops.min() < stops.max()
+        assert sum(tree["num_leaves"] == 1 for tree in booster.dump_model()["tree_info"]) == (stops.max() - stops).sum()
+        with pytest.raises(flc.basic.FalcataError, match="multi_regression"):
+            booster.to_lightgbm()
+        # LightGBM lacks the objective, not the trees: without it, it must read them the same
+        text = "".join(
+            line
+            for line in booster.model_to_string().splitlines(True)
+            if not line.startswith(("objective=", "[objective:"))
+        )
+        booster = flc.Booster(model_str=text)
+    _check_equivalent(rng, booster, X, 0)
+    for stop in sorted(set(stops)):  # up to and after each target's stop
+        for part in ({"num_iteration": int(stop)}, {"start_iteration": int(stop) - 1}):
+            theirs = booster.to_lightgbm(**part).predict(X, raw_score=True)
+            np.testing.assert_allclose(theirs, booster.predict(X, raw_score=True, **part), rtol=1e-9, atol=1e-10)
+
+
 def test_estimator_that_stops_early_is_refused(rng_fixed_seed):
     X = rng_fixed_seed.normal(size=(300, 3))
     model = flc.FalcataClassifier(n_estimators=5, pred_early_stop=True, verbose=-1).fit(X, X[:, 0] > 0)

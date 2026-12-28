@@ -219,6 +219,77 @@ def test_other_objectives_and_boosting_types(device, extra):
         np.testing.assert_allclose(got.predict(X), expected.predict(X), rtol=1e-6, atol=1e-7)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("reloaded", [False, True])
+@pytest.mark.parametrize(
+    "dataset_params", [None, {"bagging_freq": 0}, {"bagging_freq": 0, "data_sample_strategy": "goss"}]
+)
+@pytest.mark.parametrize("objective", ["regression", "binary"])
+def test_source_stopped_on_out_of_bag_rows(objective, dataset_params, reloaded, device):
+    X, y = _data()
+    X_new, y_new = _data(seed=1)
+    targets = _targets(y_new)
+    if objective == "binary":
+        y, targets = (y > 0).astype(np.float32), [(t > 0.5).astype(np.float32) for t in targets]
+    params = _params(
+        device,
+        objective=objective,
+        bagging_freq=1,
+        bagging_fraction=0.7,
+        learning_rate=0.3,
+        oob_early_stopping_window=5,
+    )
+    model = flc.train(params, flc.Dataset(X, y), 300)
+    assert 0 < model.oob_stop_iterations()[0] == model.current_iteration() < 300
+    if reloaded:
+        model = flc.Booster(model_str=model.model_to_string())
+
+    refitted = model.refit_many(X_new, targets, dataset_params=dataset_params)
+
+    for target, got in zip(targets, refitted, strict=True):
+        expected = model.refit(X_new, target, dataset_params=dataset_params)
+        _assert_same_model(got, expected, device)
+        for booster in (got, expected):
+            assert booster.num_trees() == model.num_trees()
+            assert len(booster.oob_stop_iterations()) == 0  # refit grows no trees that could stop
+            assert "oob_early_stopping_window" not in booster.params
+            assert "oob_early_stopping_window" not in booster.model_to_string()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("window", [0, 5])
+def test_native_refits_with_an_out_of_bag_window_agree(window, device):
+    import ctypes  # noqa: PLC0415
+
+    X, y = _data(800)
+    target = (y * 2).astype(np.float32)
+    model = flc.train(_params(device), flc.Dataset(X, y), 8)
+    leaves = model.predict(X, pred_leaf=True).astype(np.int32)
+    ptr_leaves = leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    shape = ctypes.c_int32(leaves.shape[0]), ctypes.c_int32(leaves.shape[1])
+    dataset = flc.Dataset(X, target).construct()
+    params = _params(device, bagging_freq=1, bagging_fraction=0.7, oob_early_stopping_window=window)
+    text = " ".join(f"{key}={value}" for key, value in params.items()).encode()
+    one = ctypes.c_void_p()
+    assert _LIB.FLC_BoosterCreate(dataset._handle, text, ctypes.byref(one)) == 0
+    one_booster = flc.Booster._from_handle(one)
+    assert _LIB.FLC_BoosterMerge(one, model._handle) == 0
+    assert _LIB.FLC_BoosterRefit(one, ptr_leaves, *shape) == 0
+    many = (ctypes.c_void_p * 1)()
+    ptr_target = target.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    status = _LIB.FLC_BoosterRefitMany(
+        model._handle, ptr_leaves, *shape, dataset._handle, text, ptr_target, ctypes.c_int32(1), many
+    )
+    assert status == 0
+    many_booster = flc.Booster._from_handle(ctypes.c_void_p(many[0]))
+    _assert_same_model(many_booster, one_booster, device)
+    # both keep the parameters they were given; no target has stopped
+    expected = [0] if window else []
+    assert many_booster.oob_stop_iterations().tolist() == one_booster.oob_stop_iterations().tolist() == expected
+    kept = f"[oob_early_stopping_window: {window}]"
+    assert (kept in many_booster.model_to_string()) == (kept in one_booster.model_to_string()) == (window > 0)
+
+
 def test_results_are_independent_boosters():
     X, y = _data()
     model = flc.train(_params("cpu"), flc.Dataset(X, y), 4)

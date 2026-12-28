@@ -131,6 +131,12 @@ class CrossEntropy: public ObjectiveFunction {
     }
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kCrossEntropy;
+    return true;
+  }
+
   const char* GetName() const override {
     return "cross_entropy";
   }
@@ -298,6 +304,12 @@ class CrossEntropyLambda: public ObjectiveFunction {
         hessians[i] = static_cast<score_t>(a * (1.0f + y * b));
       }
     }
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kCrossEntropyLambda;
+    return true;
   }
 
   const char* GetName() const override {

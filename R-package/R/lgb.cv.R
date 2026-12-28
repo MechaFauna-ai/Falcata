@@ -356,6 +356,15 @@ lgb.cv <- function(params = list()
       return(out)
     })
 
+    # oob_early_stopping_window stopped every output of every fold: this iteration is the last one
+    oob_finished <- all(vapply(cv_booster$boosters, function(fd) {
+      oob_stops <- fd$booster$oob_stop_iterations()
+      return(length(oob_stops) > 0L && all(oob_stops > 0L))
+    }, logical(1L)))
+    if (oob_finished) {
+      env$end_iteration <- i
+    }
+
     # Prepare collection of evaluation results
     merged_msg <- .merge_cv_result(
       msg = msg
@@ -376,7 +385,7 @@ lgb.cv <- function(params = list()
     }
 
     # Check for early stopping and break if needed
-    if (env$met_early_stop) break
+    if (env$met_early_stop || oob_finished) break
 
   }
 

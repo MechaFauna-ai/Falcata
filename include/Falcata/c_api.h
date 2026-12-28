@@ -1135,8 +1135,9 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateOneIter(BoosterHandle handle,
  * \param stop_on_empty_tree If non-zero, stop immediately when an iteration produces an empty tree
  *                           (i.e. ``FLC_BoosterUpdateOneIter`` would set ``produced_empty_tree`` to 1).
  *                           If 0, run all ``num_iters`` iterations even when empty trees occur.
- * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
- * \param[out] out_produced_empty_tree 1 if the last executed iteration produced an empty tree, 0 otherwise (may be NULL; updated on failure)
+ *                           With ``oob_early_stopping_window`` > 0, training also ends once every output has stopped, whatever this is
+ * \param[out] out_completed_iters Number of iterations actually executed, 0 when every output had stopped before the call (see ``FLC_BoosterGetOOBStopIterations``) (may be NULL; updated with partial progress on failure)
+ * \param[out] out_produced_empty_tree 1 if the last executed iteration produced an empty tree, 0 otherwise, also when no iteration was executed (may be NULL; updated on failure)
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_BoosterUpdateManyIters(BoosterHandle handle,
@@ -1168,7 +1169,9 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateManyIters(BoosterHandle handle,
  * \param[in,out] es_best_score_rows Row-major ``num_slots x num_slots`` array storing the full eval vector at ``es_best_iter[slot]`` (may be NULL if ``stopping_rounds <= 0``)
  * \param[out] out_completed_iters Number of iterations actually executed (may be NULL; updated with partial progress on failure)
  * \param[out] out_num_evals Number of evaluations actually performed (may be NULL; updated with partial progress on failure)
- * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check (may be NULL)
+ *                           When ``oob_early_stopping_window`` ends training between two scheduled evaluations, the last
+ *                           iteration is evaluated too: into ``out_last_eval_results`` only, and not counted here
+ * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check, 3 = ``oob_early_stopping_window`` stopped every output (that iteration is the final one: 1 or 2 when early stopping is active too) (may be NULL)
  * \param[out] out_winning_slot Winning slot index when ``out_stop_reason`` is 1 or 2, else -1 (may be NULL)
  * \param[out] out_eval_results Optional row-major buffer receiving every evaluation (may be NULL). When non-NULL,
  *                              must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles,
@@ -1229,7 +1232,9 @@ FALCATA_C_EXPORT int FLC_BoosterUpdateManyItersWithEval(
  * \param[in,out] es_best_std_rows Optional row-major ``num_slots x num_slots`` array storing the full stdv eval vector at ``es_best_iter[slot]`` (may be NULL)
  * \param[out] out_completed_iters Number of full cross-fold iterations actually executed (may be NULL; updated with partial progress on failure)
  * \param[out] out_num_evals Number of cross-fold evaluations actually performed (may be NULL; updated with partial progress on failure)
- * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check (may be NULL)
+ *                           An iteration that ``oob_early_stopping_window`` makes the last one between two scheduled
+ *                           evaluations goes into ``out_last_eval_results`` only, and is not counted here
+ * \param[out] out_stop_reason 0 = completed ``num_iters``, 1 = early stopped, 2 = final iteration check, 3 = ``oob_early_stopping_window`` stopped every output (that iteration is the final one: 1 or 2 when early stopping is active too) (may be NULL)
  * \param[out] out_winning_slot Winning slot index when ``out_stop_reason`` is 1 or 2, else -1 (may be NULL)
  * \param[out] out_eval_means Optional row-major buffer receiving cross-fold mean metrics for every evaluation (may be NULL). When non-NULL,
  *                            must have capacity for at least ``E * num_eval_datasets * num_metrics`` doubles,
@@ -2826,6 +2831,21 @@ FALCATA_C_EXPORT int FLC_BoosterRollbackOneIter(BoosterHandle handle);
  */
 FALCATA_C_EXPORT int FLC_BoosterGetCurrentIteration(BoosterHandle handle,
                                                       int* out_iteration);
+
+/*!
+ * \brief Get when ``oob_early_stopping_window`` stopped each output (target) of the model.
+ * \note Not part of saved model files. A copy of a Booster made with ``FLC_BoosterClone`` keeps it.
+ * \param handle Handle of booster
+ * \param capacity Number of elements ``out_iterations`` can hold
+ * \param[out] out_len Number of outputs, or 0 when the window is off (at most ``capacity`` elements are written)
+ * \param[out] out_iterations Per output, the number of iterations of the model when it stopped, or 0 if it has not
+ * stopped; may be NULL when ``capacity`` is 0
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOOBStopIterations(BoosterHandle handle,
+                                                     int capacity,
+                                                     int* out_len,
+                                                     int* out_iterations);
 
 /*!
  * \brief Get number of trees per iteration.

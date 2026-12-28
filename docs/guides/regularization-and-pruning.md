@@ -71,6 +71,41 @@ Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** (`post_prune_gamma`
 | `bagging_by_query` | — | `false` | Sample entire query groups together rather than individual rows (for ranking tasks). |
 | `data_sample_strategy` | — | `"bagging"` | `"bagging"`, `"goss"` (Gradient-based One-Side Sampling with `top_rate`/`other_rate`), or `"mvs"` (GPU/CPU Minimal Variance Sampling, see below). |
 
+### Early Stopping on Out-of-Bag Rows
+
+`oob_early_stopping_window=N` ends training without a validation set, much like
+[GRNBoost2](https://github.com/aertslab/arboreto): after each tree, Falcata measures how much the tree improved the
+training loss on the rows bagging left out of it, and stops when the mean improvement of the last `N` trees is no
+longer positive. The loss before and after a tree is measured on the same rows, so a change of bag does not look like
+an improvement.
+
+```python
+params = {
+    "objective": "multi_regression",
+    "num_class": Y.shape[1],
+    "learning_rate": 0.01,
+    "bagging_freq": 1,
+    "bagging_fraction": 0.9,
+    "oob_early_stopping_window": 25,
+}
+booster = flc.train(params, flc.Dataset(X, Y), num_boost_round=5000)
+booster.oob_stop_iterations()  # per target: the iteration it stopped at, 0 if it never did
+```
+
+- `multi_regression` and `multi_label` stop each target on its own. A stopped target gets one-leaf trees with value 0
+  from there on, so the model keeps one tree per target and iteration and every reader accepts it; growing them costs
+  no training time. Training ends when every target has stopped.
+- The trees of the last window stay in the model, as in GRNBoost2.
+- A window whose mean improvement is exactly 0 stops too, for example when no split is left. GRNBoost2 and
+  `FLC_ManyTargetImportance` stop only below 0.
+- An iteration in which no target that still trains can split is not added to the model, but counts as an improvement
+  of 0. `oob_stop_iterations()` counts iterations of the model, so it can be smaller than the window.
+- It can be combined with a validation set and `early_stopping_round`; whichever fires first ends the training.
+- With `pos_bagging_fraction` / `neg_bagging_fraction`, the left-out rows of each class are weighted back to the class
+  mix the trees are grown on.
+- Training on from a saved model (`init_model`) starts the rule anew.
+- [Parameters](../reference/parameters.md#oob_early_stopping_window) lists the supported objectives and the refused combinations.
+
 ---
 
 ## Categorical Features

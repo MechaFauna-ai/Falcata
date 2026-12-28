@@ -1468,18 +1468,21 @@ kernel void fm_apply_leaves_and_oob(
     }
     if (tid == 0u) {
       int tree_id = meta.tree_id;
-      if (s_w[0].x > 0.0f) {
-        dd imp = dd_div(s_num[0], s_w[0]);
-        int ring_idx = tree_id % kp.es_win;
-        device dd* ring_s = d_oob_ring + ulong(s) * ulong(kp.es_win);
-        if (tree_id >= kp.es_win) {
-          meta.oob_imp_sum = dd_sub(meta.oob_imp_sum, ring_s[ring_idx]);
-        }
-        ring_s[ring_idx] = imp;
-        meta.oob_imp_sum = dd_add(meta.oob_imp_sum, imp);
-        if (tree_id + 1 >= kp.es_win && dd_le(meta.oob_imp_sum, dd(0.0f, 0.0f))) {
-          meta.done = 1;
-        }
+      // a tree that left no row out has no improvement to measure: it still takes its place in the window
+      const bool measured = s_w[0].x > 0.0f;
+      dd imp = dd(0.0f, 0.0f);
+      if (measured) {
+        imp = dd_div(s_num[0], s_w[0]);
+      }
+      int ring_idx = tree_id % kp.es_win;
+      device dd* ring_s = d_oob_ring + ulong(s) * ulong(kp.es_win);
+      if (tree_id >= kp.es_win) {
+        meta.oob_imp_sum = dd_sub(meta.oob_imp_sum, ring_s[ring_idx]);
+      }
+      ring_s[ring_idx] = imp;
+      meta.oob_imp_sum = dd_add(meta.oob_imp_sum, imp);
+      if (measured && tree_id + 1 >= kp.es_win && dd_le(meta.oob_imp_sum, dd(0.0f, 0.0f))) {
+        meta.done = 1;
       }
       meta.tree_id = tree_id + 1;
       meta.active_this_round = 1;

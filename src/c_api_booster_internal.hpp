@@ -421,6 +421,8 @@ class Booster {
 
   int GetCurrentIteration() const;
 
+  std::vector<int> GetOOBStopIterations() const;
+
   int64_t CalcNumPredict(int num_row, int predict_type, int start_iteration, int num_iteration) const;
 
   double UpperBoundValue() const;

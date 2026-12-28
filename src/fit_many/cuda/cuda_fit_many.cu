@@ -650,18 +650,17 @@ __global__ void FitManyApplyLeavesAndOOBKernel(
     }
     if (threadIdx.x == 0) {
       const int32_t tid = meta.tree_id;
-      if (s_w[0] > 0.0) {
-        const double imp = s_num[0] / s_w[0];
-        const int32_t ring_idx = tid % es_win;
-        double* ring_s = d_oob_ring + static_cast<size_t>(s) * static_cast<size_t>(es_win);
-        if (tid >= es_win) {
-          meta.oob_imp_sum -= ring_s[ring_idx];
-        }
-        ring_s[ring_idx] = imp;
-        meta.oob_imp_sum += imp;
-        if (tid + 1 >= es_win && (meta.oob_imp_sum / static_cast<double>(es_win)) <= 0.0) {
-          meta.done = 1;
-        }
+      // a tree that left no row out has no improvement to measure: it still takes its place in the window
+      const double imp = s_w[0] > 0.0 ? s_num[0] / s_w[0] : 0.0;
+      const int32_t ring_idx = tid % es_win;
+      double* ring_s = d_oob_ring + static_cast<size_t>(s) * static_cast<size_t>(es_win);
+      if (tid >= es_win) {
+        meta.oob_imp_sum -= ring_s[ring_idx];
+      }
+      ring_s[ring_idx] = imp;
+      meta.oob_imp_sum += imp;
+      if (s_w[0] > 0.0 && tid + 1 >= es_win && (meta.oob_imp_sum / static_cast<double>(es_win)) <= 0.0) {
+        meta.done = 1;
       }
       meta.tree_id = tid + 1;
       meta.active_this_round = 1;

@@ -410,6 +410,8 @@ void Booster::ResetConfig(const char* parameters) {
   std::vector<uint64_t> prev_valid_data_field_versions = valid_data_field_versions_;
   bool swapped_objective_or_metrics = false;
   bool swapped_objective = false;
+  GBDT* gbdt = dynamic_cast<GBDT*>(boosting_.get());
+  const OOBEarlyStopping prev_oob_early_stopping = gbdt != nullptr ? gbdt->oob_early_stopping() : OOBEarlyStopping();
 
   try {
     config_.Set(param);
@@ -457,7 +459,6 @@ void Booster::ResetConfig(const char* parameters) {
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
     if (train_data_ != nullptr) {
       // refuse before the new objective replaces the old one
-      const GBDT* gbdt = dynamic_cast<const GBDT*>(boosting_.get());
       if (gbdt != nullptr) {
         gbdt->CheckTreesPerGradientForTraining(config_);
       }
@@ -487,6 +488,9 @@ void Booster::ResetConfig(const char* parameters) {
       for (const Dataset* valid_data : valid_data_) {
         valid_metrics.push_back(CreateMetrics(valid_data));
       }
+      if (gbdt != nullptr) {
+        gbdt->CheckOOBEarlyStopping(config_, rebuild_objective ? objective.get() : objective_fun_.get());
+      }
       // then commit: retain previous owners until boosting_->ResetConfig(&config_) also succeeds so
       // any later exception rolls back both GBDT and Booster atomically
       boosting_->ResetTrainingData(train_data_, rebuild_objective ? objective.get() : objective_fun_.get(),
@@ -514,6 +518,10 @@ void Booster::ResetConfig(const char* parameters) {
     }
 
     boosting_->ResetConfig(&config_);
+    if (gbdt != nullptr && train_data_ == nullptr && param.count("oob_early_stopping_window") > 0 &&
+        config_.oob_early_stopping_window != gbdt->oob_early_stopping().window()) {
+      gbdt->RestoreOOBEarlyStopping(OOBEarlyStopping());  // a copy without training data only reports its stops
+    }
     if (param.count("pgbm_tree_correlation") > 0 || param.count("tree_correlation") > 0) {
       boosting_->SetPGBMTreeCorrelation(config_.pgbm_tree_correlation);
     }
@@ -532,6 +540,9 @@ void Booster::ResetConfig(const char* parameters) {
         }
         if (swapped_objective) {
           objective_fun_ = std::move(prev_objective);
+        }
+        if (gbdt != nullptr) {
+          gbdt->RestoreOOBEarlyStopping(prev_oob_early_stopping);
         }
         train_metric_ = std::move(prev_train_metric);
         valid_metrics_ = std::move(prev_valid_metrics);
@@ -603,7 +614,7 @@ void Booster::TrainManyIters(int num_iters,
     CheckTrainDataUnchanged();
     RebuildObjectiveIfTrainFieldsChanged();
     if (!boosting_->TryTrainManyItersDecoupled(num_iters, stop_on_empty_tree, &completed, &produced_empty)) {
-      for (int i = 0; i < num_iters; ++i) {
+      for (int i = 0; i < num_iters && !boosting_->IsTrainingFinished(); ++i) {
         produced_empty = boosting_->TrainOneIter(nullptr, nullptr);
         ++completed;
         if (stop_on_empty_tree && produced_empty) {
@@ -825,6 +836,11 @@ void Booster::TrainManyItersWithEval(
 
     std::vector<double> cur_eval(static_cast<size_t>(num_slots));
 
+    if (boosting_->IsTrainingFinished()) {
+      stop_reason = 3;
+      return;
+    }
+
     for (int local_iter = 0; local_iter < num_iters; ) {
       // Find the contiguous run of iterations up to and including the next evaluation point in O(1).
       const int remaining = num_iters - local_iter;
@@ -855,12 +871,18 @@ void Booster::TrainManyItersWithEval(
       const int step = start_step + local_iter - 1;
       const int global_iter = init_iteration + step;
 
-      const bool is_final_iter = (step == total_iters - 1);
-      const bool is_eval_iter =
-          (num_slots > 0) &&
-          (eval_freq == 1 || ((step + 1) % eval_freq == 0) || is_final_iter);
+      // oob_early_stopping_window stopped every output: this iteration is the last one
+      const bool training_finished = boosting_->IsTrainingFinished();
+      const bool is_scheduled_eval =
+          eval_freq == 1 || ((step + 1) % eval_freq == 0) || step == total_iters - 1;
+      const bool is_final_iter = (step == total_iters - 1) || training_finished;
+      const bool is_eval_iter = (num_slots > 0) && (is_scheduled_eval || is_final_iter);
 
       if (!is_eval_iter) {
+        if (training_finished) {
+          stop_reason = 3;
+          break;
+        }
         continue;
       }
 
@@ -874,24 +896,20 @@ void Booster::TrainManyItersWithEval(
         slot_offset += num_metrics;
       }
 
-      if (out_eval_results != nullptr) {
+      if (out_eval_results != nullptr && is_scheduled_eval) {
         double* dst = out_eval_results + static_cast<size_t>(num_evals) * static_cast<size_t>(num_slots);
         std::memcpy(dst, cur_eval.data(), static_cast<size_t>(num_slots) * sizeof(double));
       }
       if (out_last_eval_results != nullptr) {
         std::memcpy(out_last_eval_results, cur_eval.data(), static_cast<size_t>(num_slots) * sizeof(double));
       }
-      ++num_evals;
-
-      if (!use_early_stopping) {
-        continue;
+      if (is_scheduled_eval) {
+        ++num_evals;  // the caller sized out_eval_results for the scheduled ones
       }
 
-      if (global_iter + 1 < min_iterations) {
-        continue;
-      }
-
-      if (UpdateEarlyStoppingStep(
+      const bool check_early_stopping = use_early_stopping && global_iter + 1 >= min_iterations;
+      if (check_early_stopping &&
+          UpdateEarlyStoppingStep(
               global_iter,
               is_final_iter,
               num_slots,
@@ -909,6 +927,10 @@ void Booster::TrainManyItersWithEval(
               nullptr,
               &stop_reason,
               &winning_slot)) {
+        break;
+      }
+      if (training_finished) {
+        stop_reason = 3;
         break;
       }
     }
@@ -1036,6 +1058,15 @@ void Booster::TrainCVManyItersWithEval(
   std::vector<double> cur_stds(static_cast<size_t>(num_slots));
   const double num_folds_d = static_cast<double>(num_folds);
 
+  auto all_folds_finished = [&boosters]() {
+    return std::all_of(boosters.begin(), boosters.end(),
+                       [](const Booster* b) { return b->boosting_->IsTrainingFinished(); });
+  };
+  if (all_folds_finished()) {
+    stop_reason = 3;
+    return;
+  }
+
   for (int local_iter = 0; local_iter < num_iters; ++local_iter) {
     const int step = start_step + local_iter;
     const int global_iter = init_iteration + step;
@@ -1045,12 +1076,18 @@ void Booster::TrainCVManyItersWithEval(
     }
     ++completed_iters;
 
-    const bool is_final_iter = (step == total_iters - 1);
-    const bool is_eval_iter =
-        (num_slots > 0) &&
-        (eval_freq == 1 || ((step + 1) % eval_freq == 0) || is_final_iter);
+    // oob_early_stopping_window stopped every output of every fold: this iteration is the last one
+    const bool training_finished = all_folds_finished();
+    const bool is_scheduled_eval =
+        eval_freq == 1 || ((step + 1) % eval_freq == 0) || step == total_iters - 1;
+    const bool is_final_iter = (step == total_iters - 1) || training_finished;
+    const bool is_eval_iter = (num_slots > 0) && (is_scheduled_eval || is_final_iter);
 
     if (!is_eval_iter) {
+      if (training_finished) {
+        stop_reason = 3;
+        break;
+      }
       continue;
     }
 
@@ -1080,11 +1117,11 @@ void Booster::TrainCVManyItersWithEval(
       cur_stds[static_cast<size_t>(slot)] = std::sqrt(PairwiseSumDouble(sq_diffs.data(), num_folds) / num_folds_d);
     }
 
-    if (out_eval_means != nullptr) {
+    if (out_eval_means != nullptr && is_scheduled_eval) {
       double* dst = out_eval_means + static_cast<size_t>(num_evals) * static_cast<size_t>(num_slots);
       std::memcpy(dst, cur_means.data(), static_cast<size_t>(num_slots) * sizeof(double));
     }
-    if (out_eval_stds != nullptr) {
+    if (out_eval_stds != nullptr && is_scheduled_eval) {
       double* dst = out_eval_stds + static_cast<size_t>(num_evals) * static_cast<size_t>(num_slots);
       std::memcpy(dst, cur_stds.data(), static_cast<size_t>(num_slots) * sizeof(double));
     }
@@ -1094,17 +1131,13 @@ void Booster::TrainCVManyItersWithEval(
     if (out_last_eval_stds != nullptr) {
       std::memcpy(out_last_eval_stds, cur_stds.data(), static_cast<size_t>(num_slots) * sizeof(double));
     }
-    ++num_evals;
-
-    if (!use_early_stopping) {
-      continue;
+    if (is_scheduled_eval) {
+      ++num_evals;  // the caller sized out_eval_means and out_eval_stds for the scheduled ones
     }
 
-    if (global_iter + 1 < min_iterations) {
-      continue;
-    }
-
-    if (UpdateEarlyStoppingStep(
+    const bool check_early_stopping = use_early_stopping && global_iter + 1 >= min_iterations;
+    if (check_early_stopping &&
+        UpdateEarlyStoppingStep(
             global_iter,
             is_final_iter,
             num_slots,
@@ -1122,6 +1155,10 @@ void Booster::TrainCVManyItersWithEval(
             es_best_std_rows,
             &stop_reason,
             &winning_slot)) {
+      break;
+    }
+    if (training_finished) {
+      stop_reason = 3;
       break;
     }
   }
@@ -1448,6 +1485,11 @@ void Booster::FeatureImportancePerOutput(int num_iteration, int importance_type,
 int Booster::GetCurrentIteration() const {
   SHARED_LOCK(mutex_)
   return boosting_->GetCurrentIteration();
+}
+
+std::vector<int> Booster::GetOOBStopIterations() const {
+  SHARED_LOCK(mutex_)
+  return boosting_->GetOOBStopIterations();
 }
 
 double Booster::UpperBoundValue() const {
@@ -2038,6 +2080,20 @@ int FLC_BoosterGetCurrentIteration(BoosterHandle handle, int* out_iteration) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   *out_iteration = ref_booster->GetCurrentIteration();
+  API_END();
+}
+
+int FLC_BoosterGetOOBStopIterations(BoosterHandle handle, int capacity, int* out_len, int* out_iterations) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_len);
+  CHECK_GE(capacity, 0);
+  const std::vector<int> iterations = reinterpret_cast<Booster*>(handle)->GetOOBStopIterations();
+  const size_t count = std::min(iterations.size(), static_cast<size_t>(capacity));
+  if (count > 0) {
+    CHECK_NOTNULL(out_iterations);
+    std::copy(iterations.begin(), iterations.begin() + count, out_iterations);
+  }
+  *out_len = static_cast<int>(iterations.size());
   API_END();
 }
 

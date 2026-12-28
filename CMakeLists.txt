@@ -894,6 +894,7 @@ set(
       src/boosting/cuda/cuda_bagging.cu
       src/boosting/cuda/cuda_row_mult.cu
       src/boosting/cuda/cuda_dart.cu
+      src/boosting/cuda/cuda_oob_loss.cu
       src/boosting/cuda/cuda_score_updater.cu
       src/boosting/cuda/cuda_feature_neutral.cu
       src/boosting/cuda/cuda_ensemble_aggregate.cu
@@ -1504,6 +1505,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_colmajor_direct.cpp
       tests/cpp_tests/test_cuda_device_tree.cpp
       tests/cpp_tests/test_oblique_transform.cpp
+      tests/cpp_tests/test_oob_early_stopping.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
       tests/cpp_tests/test_ensemble_imbalance.cpp
       tests/cpp_tests/test_ensemble_l2_stacker.cpp

@@ -207,6 +207,7 @@ class RF : public GBDT {
       init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
     }
     size_t total_size = static_cast<size_t>(num_data_) * num_tree_per_iteration_;
+    objective_function_->SetActiveTargets({});  // a gbdt that used the objective before may have stopped targets
     #ifdef USE_CUDA
     // cuda_plan key rf_device_objective: the objective's kernel computes the gradients into device memory, where
     // they stay for every tree; the init score column is kept on the device only for the objectives that renew leaf

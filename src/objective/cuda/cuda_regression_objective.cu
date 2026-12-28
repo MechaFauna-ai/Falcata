@@ -577,41 +577,46 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
     return;
   }
   const int num_blocks = MultiTargetRowBlocks(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
-  const dim3 grid(static_cast<unsigned int>(num_blocks), static_cast<unsigned int>(std::min(num_target_, 65535)));
   const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training;
   score_t* mm = fuse_minmax ? PreparePrecomputedGradMinMax(gradients, hessians, num_data_, num_blocks, num_target_)
                             : nullptr;
-  if (fuse_minmax) {
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(
-        hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_));
-      if (skip_hess) {
+  // unweighted: the hessians are constant, and need writing once
+  const bool skip_hess = cuda_weights_ == nullptr && SkipConstantHessianWrite(
+      hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_));
+  // one launch over all targets, or one per run of targets that still train (SetActiveTargets)
+  active_targets_.ForEachRun(num_target_, [&](const int first, const int num_target) {
+    const size_t offset = MultiTargetElementIndex(first, num_data_, 0);
+    const double* run_score = score + offset;
+    const label_t* run_labels = cuda_labels_ + offset;
+    score_t* run_gradients = gradients + offset;
+    score_t* run_hessians = hessians + offset;
+    score_t* run_mm = mm == nullptr ? nullptr : mm + static_cast<size_t>(first) * 4 * static_cast<size_t>(num_blocks);
+    const int mm_blocks = fuse_minmax ? num_blocks : 0;
+    const dim3 grid(static_cast<unsigned int>(num_blocks), static_cast<unsigned int>(std::min(num_target, 65535)));
+    if (fuse_minmax) {
+      if (cuda_weights_ != nullptr) {
+        GetGradientsChunk256Kernel_MultiRegressionL2<true, true, true><<<grid, kChunk256Threads>>>(
+          run_score, run_labels, cuda_weights_, num_data_, num_target, run_gradients, run_hessians, run_mm, mm_blocks);
+      } else if (skip_hess) {
         GetGradientsChunk256Kernel_MultiRegressionL2<false, false, true><<<grid, kChunk256Threads>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians, mm, num_blocks);
+          run_score, run_labels, cuda_weights_, num_data_, num_target, run_gradients, run_hessians, run_mm, mm_blocks);
       } else {
         GetGradientsChunk256Kernel_MultiRegressionL2<false, true, true><<<grid, kChunk256Threads>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians, mm, num_blocks);
+          run_score, run_labels, cuda_weights_, num_data_, num_target, run_gradients, run_hessians, run_mm, mm_blocks);
       }
     } else {
-      GetGradientsChunk256Kernel_MultiRegressionL2<true, true, true><<<grid, kChunk256Threads>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, num_target_, gradients, hessians, mm, num_blocks);
-    }
-  } else {
-    if (cuda_weights_ == nullptr) {
-      const bool skip_hess = SkipConstantHessianWrite(
-        hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_));
-      if (skip_hess) {
+      if (cuda_weights_ != nullptr) {
+        GetGradientsChunk256Kernel_MultiRegressionL2<true, true, false><<<grid, kChunk256Threads>>>(
+          run_score, run_labels, cuda_weights_, num_data_, num_target, run_gradients, run_hessians, run_mm, mm_blocks);
+      } else if (skip_hess) {
         GetGradientsChunk256Kernel_MultiRegressionL2<false, false, false><<<grid, kChunk256Threads>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians, nullptr, 0);
+          run_score, run_labels, cuda_weights_, num_data_, num_target, run_gradients, run_hessians, run_mm, mm_blocks);
       } else {
         GetGradientsChunk256Kernel_MultiRegressionL2<false, true, false><<<grid, kChunk256Threads>>>(
-          score, cuda_labels_, nullptr, num_data_, num_target_, gradients, hessians, nullptr, 0);
+          run_score, run_labels, cuda_weights_, num_data_, num_target, run_gradients, run_hessians, run_mm, mm_blocks);
       }
-    } else {
-      GetGradientsChunk256Kernel_MultiRegressionL2<true, true, false><<<grid, kChunk256Threads>>>(
-        score, cuda_labels_, cuda_weights_, num_data_, num_target_, gradients, hessians, nullptr, 0);
     }
-  }
+  });
 }
 
 template <bool USE_WEIGHT, bool WRITE_HESS>

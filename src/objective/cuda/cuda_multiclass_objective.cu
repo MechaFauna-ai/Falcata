@@ -682,15 +682,20 @@ void CUDAMultiLabelBinaryLogloss::LaunchGetGradientsKernel(
   }
   constexpr int kBlockSize = 256;
   const int grid_x = CUDABlockCount(num_data_, kBlockSize);
-  const int grid_y = std::min(num_target_, 65535);
-  const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y));
-  if (cuda_weights_ != nullptr) {
-    GetGradientsKernel_MultiLabelBinaryLogloss<true><<<grid, kBlockSize>>>(
-        scores, cuda_labels_, cuda_weights_, num_data_, num_target_, sigmoid_, gradients, hessians);
-  } else {
-    GetGradientsKernel_MultiLabelBinaryLogloss<false><<<grid, kBlockSize>>>(
-        scores, cuda_labels_, nullptr, num_data_, num_target_, sigmoid_, gradients, hessians);
-  }
+  // one launch over all targets, or one per run of targets that still train (SetActiveTargets)
+  active_targets_.ForEachRun(num_target_, [&](const int first, const int num_target) {
+    const size_t offset = static_cast<size_t>(first) * static_cast<size_t>(num_data_);
+    const dim3 grid(static_cast<unsigned int>(grid_x), static_cast<unsigned int>(std::min(num_target, 65535)));
+    if (cuda_weights_ != nullptr) {
+      GetGradientsKernel_MultiLabelBinaryLogloss<true><<<grid, kBlockSize>>>(
+          scores + offset, cuda_labels_ + offset, cuda_weights_, num_data_, num_target, sigmoid_,
+          gradients + offset, hessians + offset);
+    } else {
+      GetGradientsKernel_MultiLabelBinaryLogloss<false><<<grid, kBlockSize>>>(
+          scores + offset, cuda_labels_ + offset, nullptr, num_data_, num_target, sigmoid_,
+          gradients + offset, hessians + offset);
+    }
+  });
 }
 
 template <bool USE_WEIGHTS>

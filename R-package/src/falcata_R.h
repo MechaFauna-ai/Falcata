@@ -392,6 +392,15 @@ FALCATA_C_EXPORT SEXP FLC_BoosterGetCurrentIteration_R(
 );
 
 /*!
+* \brief Get when oob_early_stopping_window stopped each output of the model
+* \param handle Booster handle
+* \return Integer vector: per output, the number of iterations when it stopped, 0 if it has not; empty when it is off
+*/
+FALCATA_C_EXPORT SEXP FLC_BoosterGetOOBStopIterations_R(
+  SEXP handle
+);
+
+/*!
  * \brief Get number of trees per iteration
  * \param handle Booster handle
  * \param out Number of trees per iteration
