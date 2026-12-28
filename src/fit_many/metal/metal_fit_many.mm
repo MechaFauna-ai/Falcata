@@ -365,14 +365,16 @@ inline uint4 fm_philox4x32_10(uint c0, uint c1, uint c2, uint c3, uint k0, uint 
   return uint4(c0, c1, c2, c3);
 }
 
-inline uint fm_feistel_hash(uint val, uint seed, uint tag, uint round) {
-  uint h = val ^ (seed * 0x9E3779B9u) ^ (tag * 0x85EBCA6Bu) ^ (round * 0xC2B2AE35u);
-  h ^= h >> 16;
-  h *= 0x7FEB352Du;
-  h ^= h >> 15;
-  h *= 0x846CA68Bu;
-  h ^= h >> 16;
-  return h;
+inline ulong fm_splitmix64(ulong x) {
+  x += 0x9E3779B97F4A7C15UL;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9UL;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBUL;
+  return x ^ (x >> 31);
+}
+
+inline int fm_below(ulong key, int salt, int n) {
+  ulong h = fm_splitmix64(key ^ (ulong(salt + 1) * 0x9FB21C651E98DF25UL));
+  return int(((h >> 32) * ulong(n)) >> 32);
 }
 
 inline int fm_compute_feistel_bits(int n) {
@@ -388,32 +390,30 @@ inline int fm_compute_feistel_bits(int n) {
 
 inline int fm_feistel_permute(int idx, int n, int total_bits, uint seed, uint tag) {
   if (n <= 1) return 0;
+  ulong key = fm_splitmix64((ulong(seed) << 32) | ulong(tag));
+  if (n <= 32) {
+    int pos = idx + fm_below(key, idx, n - idx);
+    for (int i = idx - 1; i >= 0; --i) {
+      int j = i + fm_below(key, i, n - i);
+      pos = (pos == i) ? j : ((pos == j) ? i : pos);
+    }
+    return pos;
+  }
   int half_l = total_bits / 2;
   int half_r = total_bits - half_l;
-  uint mask_l = (1u << half_l) - 1u;
-  uint mask_r = (1u << half_r) - 1u;
-  uint x = uint(idx);
+  ulong mask_l = (1UL << half_l) - 1UL;
+  ulong mask_r = (1UL << half_r) - 1UL;
+  ulong x = ulong(idx);
   do {
-    uint l = (x >> half_r) & mask_l;
-    uint r = x & mask_r;
-    for (uint rd = 0u; rd < 4u; ++rd) {
-      if (half_l == half_r) {
-        uint f = fm_feistel_hash(r, seed, tag, rd);
-        uint nl = r & mask_l;
-        uint nr = (l ^ f) & mask_r;
-        l = nl;
-        r = nr;
-      } else {
-        if ((rd & 1u) == 0u) {
-          l = (l ^ fm_feistel_hash(r, seed, tag, rd)) & mask_l;
-        } else {
-          r = (r ^ fm_feistel_hash(l, seed, tag, rd)) & mask_r;
-        }
-      }
+    ulong l = x >> half_r;
+    ulong r = x & mask_r;
+    for (ulong round = 0UL; round < 12UL; round += 2UL) {
+      l = (l ^ (fm_splitmix64(key + ((r << 4) | round)) >> 40)) & mask_l;
+      r = (r ^ (fm_splitmix64(key + ((l << 4) | (round + 1UL))) >> 40)) & mask_r;
     }
     x = (l << half_r) | r;
-  } while (x >= uint(n));
-  return int(x);
+  } while (x >= ulong(n));
+  return int((x + ulong(fm_below(key, 0, n))) % ulong(n));
 }
 
 inline uchar fm_sample_row_mult(int row, int n_rows, int feistel_bits,

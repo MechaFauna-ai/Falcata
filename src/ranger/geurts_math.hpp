@@ -10,6 +10,8 @@
 #include <memory>
 #include <vector>
 
+#include <Falcata/utils/feistel_permute.hpp>
+
 #include "ranger_internal.hpp"
 #include "ranger_math.hpp"
 
@@ -29,10 +31,7 @@ RF_HD double GeurtsMul(double a, double b) {
 }
 
 RF_HD uint64_t GeurtsMix(uint64_t x) {  // SplitMix64
-  x += 0x9E3779B97F4A7C15ull;
-  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
-  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
-  return x ^ (x >> 31);
+  return SplitMix64Mix(x);
 }
 
 RF_HD uint64_t GeurtsRootKey(uint32_t seed, int32_t tree_id) {
@@ -62,36 +61,7 @@ RF_HD double GeurtsUniform(uint64_t key, int32_t feature) {
 
 // The k-th feature of the node's random order over all features.
 RF_HD int32_t GeurtsFeature(uint64_t key, int32_t k, int32_t n_features, int32_t feistel_bits) {
-  const auto below = [key](int32_t salt, int32_t n) {  // uniform in [0, n)
-    const uint64_t h = GeurtsMix(key ^ (static_cast<uint64_t>(salt + 1) * 0x9FB21C651E98DF25ull));
-    return static_cast<int32_t>(((h >> 32) * static_cast<uint64_t>(n)) >> 32);
-  };
-  if (n_features <= 32) {
-    // Element k of a Fisher-Yates shuffle, whose step i swaps positions i and i + below(i, n - i), traced backwards.
-    // Exact for all k-tuples (singletons, pairs, etc.) and cheaper for typical sqrt(p) draws on small p.
-    int32_t pos = k + below(k, n_features - k);
-    for (int32_t i = k - 1; i >= 0; --i) {
-      const int32_t j = i + below(i, n_features - i);
-      pos = (pos == i) ? j : ((pos == j) ? i : pos);
-    }
-    return pos;
-  }
-  // A 12-round Feistel network on feistel_bits bits, repeated until the result is a feature, then rotated.
-  const int32_t half_l = feistel_bits / 2;
-  const int32_t half_r = feistel_bits - half_l;
-  const uint64_t mask_l = (uint64_t{1} << half_l) - 1;
-  const uint64_t mask_r = (uint64_t{1} << half_r) - 1;
-  uint64_t x = static_cast<uint64_t>(k);
-  do {
-    uint64_t l = x >> half_r;
-    uint64_t r = x & mask_r;
-    for (uint64_t round = 0; round < 12; round += 2) {
-      l = (l ^ (GeurtsMix(key + ((r << 4) | round)) >> 40)) & mask_l;
-      r = (r ^ (GeurtsMix(key + ((l << 4) | (round + 1))) >> 40)) & mask_r;
-    }
-    x = (l << half_r) | r;
-  } while (x >= static_cast<uint64_t>(n_features));
-  return static_cast<int32_t>((x + static_cast<uint64_t>(below(0, n_features))) % static_cast<uint64_t>(n_features));
+  return UniformBijectionPermute(key, k, n_features, feistel_bits);
 }
 
 RF_HD double GeurtsBinCenter(const float* bin_lo, const float* bin_hi, int32_t b) {

@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include <Falcata/utils/feistel_permute.hpp>
+
 namespace Falcata {
 
 #ifdef __CUDACC__
@@ -59,60 +61,50 @@ FM_HD double FMUint32ToUniform01(uint32_t u) {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-copy cycle-walking 4-round Feistel bijection over [0, n)
-// Exact 1-to-1 permutation, O(1) registers, zero extra memory, CPU == CUDA.
+// Uniform bijection over [0, n): exact Fisher-Yates for n <= 32, 12-round
+// rotated cycle-walking Feistel for n > 32 (shared with GeurtsFeature, CPU == CUDA).
 // ---------------------------------------------------------------------------
-FM_HD uint32_t FMFeistelHash(uint32_t val, uint32_t seed, uint32_t tag, uint32_t round) {
-  uint32_t h = val ^ (seed * 0x9E3779B9u) ^ (tag * 0x85EBCA6Bu) ^ (round * 0xC2B2AE35u);
-  h ^= h >> 16;
-  h *= 0x7FEB352Du;
-  h ^= h >> 15;
-  h *= 0x846CA68Bu;
-  h ^= h >> 16;
-  return h;
-}
-
 FM_HD int32_t FMComputeFeistelBits(int32_t n) {
-  if (n <= 1) return 1;
-  uint32_t v = static_cast<uint32_t>(n - 1);
-  int32_t bits = 0;
-  while (v > 0u) {
-    v >>= 1;
-    ++bits;
-  }
-  return bits < 2 ? 2 : bits;
+  return ComputeUniformFeistelBits(n);
 }
 
 FM_HD int32_t FMFeistelPermute(int32_t idx, int32_t n, int32_t total_bits,
                                uint32_t seed, uint32_t tag) {
   if (n <= 1) return 0;
-  const int32_t half_l = total_bits / 2;
-  const int32_t half_r = total_bits - half_l;
-  const uint32_t mask_l = (1u << half_l) - 1u;
-  const uint32_t mask_r = (1u << half_r) - 1u;
-  uint32_t x = static_cast<uint32_t>(idx);
-  do {
-    uint32_t l = (x >> half_r) & mask_l;
-    uint32_t r = x & mask_r;
-    for (uint32_t rd = 0u; rd < 4u; ++rd) {
-      if (half_l == half_r) {
-        const uint32_t f = FMFeistelHash(r, seed, tag, rd);
-        const uint32_t nl = r & mask_l;
-        const uint32_t nr = (l ^ f) & mask_r;
-        l = nl;
-        r = nr;
-      } else {
-        // Odd total_bits: alternate updating l from hash(r) and r from hash(l) — exact bijection on 2^(half_l + half_r).
-        if ((rd & 1u) == 0u) {
-          l = (l ^ FMFeistelHash(r, seed, tag, rd)) & mask_l;
-        } else {
-          r = (r ^ FMFeistelHash(l, seed, tag, rd)) & mask_r;
-        }
-      }
-    }
-    x = (l << half_r) | r;
-  } while (x >= static_cast<uint32_t>(n));
-  return static_cast<int32_t>(x);
+  const uint64_t key = SplitMix64Mix((static_cast<uint64_t>(seed) << 32) | static_cast<uint64_t>(tag));
+  return UniformBijectionPermute(key, idx, n, total_bits);
+}
+
+struct FMRowSubsamplePlan {
+  int32_t k_sub;
+  uint64_t key;
+  int32_t rot;
+};
+
+FM_HD FMRowSubsamplePlan FMPrepareRowSubsample(int32_t n_rows, double subsample,
+                                               uint32_t model_seed, int32_t tree_id) {
+  FMRowSubsamplePlan plan;
+  plan.k_sub = static_cast<int32_t>(std::floor(subsample * static_cast<double>(n_rows) + 1e-9));
+  if (plan.k_sub < 1) plan.k_sub = 1;
+  if (plan.k_sub >= n_rows) {
+    plan.k_sub = n_rows;
+    plan.key = 0ull;
+    plan.rot = 0;
+    return plan;
+  }
+  const uint32_t tag = static_cast<uint32_t>(tree_id) * 2654435761u + 0x50B5A11u;
+  plan.key = SplitMix64Mix((static_cast<uint64_t>(model_seed) << 32) | static_cast<uint64_t>(tag));
+  plan.rot = (n_rows <= 32) ? 0 : UniformBijectionRotation(plan.key, n_rows);
+  return plan;
+}
+
+FM_HD uint8_t FMSampleRowMultWithPlan(int32_t row, int32_t n_rows, int32_t feistel_bits,
+                                      const FMRowSubsamplePlan& plan) {
+  if (plan.k_sub >= n_rows) {
+    return 1u;
+  }
+  const int32_t p = UniformBijectionPermuteWithRot(plan.key, row, n_rows, feistel_bits, plan.rot);
+  return (p < plan.k_sub) ? 1u : 0u;
 }
 
 // ---------------------------------------------------------------------------
@@ -149,13 +141,8 @@ FM_HD uint8_t FMSampleRowMult(int32_t row, int32_t n_rows, int32_t feistel_bits,
   if (subsample >= 1.0) {
     return 1u;
   }
-  // Exact without-replacement subsample of size floor(subsample * n_rows) (at least 1) via Feistel permutation!
-  int32_t k_sub = static_cast<int32_t>(std::floor(subsample * static_cast<double>(n_rows) + 1e-9));
-  if (k_sub < 1) k_sub = 1;
-  if (k_sub >= n_rows) return 1u;
-  const int32_t p = FMFeistelPermute(row, n_rows, feistel_bits, model_seed,
-                                     static_cast<uint32_t>(tree_id) * 2654435761u + 0x50B5A11u);
-  return (p < k_sub) ? 1u : 0u;
+  const FMRowSubsamplePlan plan = FMPrepareRowSubsample(n_rows, subsample, model_seed, tree_id);
+  return FMSampleRowMultWithPlan(row, n_rows, feistel_bits, plan);
 }
 
 // ---------------------------------------------------------------------------

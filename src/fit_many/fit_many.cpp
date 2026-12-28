@@ -329,13 +329,23 @@ void RunFitManyCPU(const FitManyBinnedMatrix& binned,
       double root_h = 0.0;
       int32_t root_cnt = 0;
 
+      const bool subsample_wo_replace = (params.bootstrap == 0 && params.subsample < 1.0);
+      const FMRowSubsamplePlan row_sub_plan =
+          subsample_wo_replace ? FMPrepareRowSubsample(n_rows, params.subsample, seed, tree_id)
+                               : FMRowSubsamplePlan{n_rows, 0ull, 0};
+
       for (int32_t r = 0; r < n_rows; ++r) {
         const double bw = (w_t != nullptr) ? static_cast<double>(w_t[r]) : 1.0;
         const bool valid_row = (bw > 0.0) && std::isfinite(y_t[r]);
-        const uint8_t mult = valid_row
-                                 ? FMSampleRowMult(r, n_rows, feistel_bits, params.subsample,
-                                                   params.bootstrap, seed, tree_id)
-                                 : 0u;
+        uint8_t mult = 0u;
+        if (valid_row) {
+          if (subsample_wo_replace) {
+            mult = FMSampleRowMultWithPlan(r, n_rows, feistel_bits, row_sub_plan);
+          } else {
+            mult = FMSampleRowMult(r, n_rows, feistel_bits, params.subsample,
+                                   params.bootstrap, seed, tree_id);
+          }
+        }
         inbag[static_cast<size_t>(r)] = mult;
         node_id[static_cast<size_t>(r)] = 0;
         if (mult > 0u) {
