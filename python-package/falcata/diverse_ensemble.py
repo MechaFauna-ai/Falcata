@@ -8119,9 +8119,9 @@ class DiverseEnsemble:
             from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
 
             if isinstance(self.compressed_model_, AutoCompressedModel):
-                wants_cuda = str(kwargs.get("device") or kwargs.get("device_type")).lower() in ("cuda", "gpu")
-                wants_cuda = wants_cuda or hasattr(X, "__cuda_array_interface__")
-                if self.signed_magnitude_boosters_ and wants_cuda:
+                wants_gpu = str(kwargs.get("device") or kwargs.get("device_type")).lower() in ("cuda", "gpu", "metal")
+                wants_gpu = wants_gpu or hasattr(X, "__cuda_array_interface__")
+                if self.signed_magnitude_boosters_ and wants_gpu:
                     # A compressed composite runs on the CPU only.
                     X = self._prepare_df_for_compressed_hybrid(X)
                     return _host_or_device_f64(self.to_booster().predict(X, raw_score=raw_score, **kwargs))

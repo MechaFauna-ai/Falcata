@@ -263,7 +263,7 @@ ens = flc.DiverseEnsemble(task="regression", specs=specs).fit(X, y)
   held-out fold has only zeros, its direction model trains without early stopping.
 
 The winning ensemble, unless it also contains a family with a link function such as `poisson` or `reg_sqrt`, compiles into one
-`Booster` with an `FLCC` v3 or `composite` text v3 file, predicts on CPU and CUDA, and
+`Booster` with an `FLCC` v3 or `composite` text v3 file, predicts on CPU, CUDA, and Metal, and
 supports `compress("auto")` but no other compression method. A signed candidate needs the plain `regression` objective. `fit()`
 raises an error for `linear_tree`, sparse-oblique trees, vector-leaf trees, `reg_sqrt`, `boosting="rf"`,
 `monotone_constraints`, `model_shrink_rate`, `nesterov`, `target_transform`, and row policies (`rows=`, `tomek=`).
@@ -273,7 +273,7 @@ Outside `DiverseEnsemble`, `flc.build_signed_magnitude_targets(y)` returns the t
 
 Next to a family with a link function, `predict()` blends all members on the target scale and refuses `offset` and `exposure`.
 
-**Backends**: CPU and CUDA. On Metal the two models use the same backend-neutral code, but they have not been run there yet.
+**Backends**: CPU, CUDA, and Metal.
 
 ## Automatic Feature Engineering & Embedded Pools
 
