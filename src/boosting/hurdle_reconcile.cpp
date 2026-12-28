@@ -123,8 +123,8 @@ HurdleExcessStats HurdleReconcile(const HurdleInputs& in, int policy, int is_dev
     Log::Fatal("FLC_HurdleReconcile: unknown policy %d (expected 0=report only, 1=mean preserving, 2=proportional)",
                policy);
   }
-  if (is_device != 0 && is_device != 1) {
-    Log::Fatal("FLC_HurdleReconcile: is_device (%d) must be 0 or 1", is_device);
+  if (is_device != 0 && is_device != 1 && is_device != 2) {
+    Log::Fatal("FLC_HurdleReconcile: device_mode (%d) must be 0 (CPU), 1 (CUDA), or 2 (Metal)", is_device);
   }
   if (in.nrow == 0) {
     return HurdleExcessStats();
@@ -139,6 +139,13 @@ HurdleExcessStats HurdleReconcile(const HurdleInputs& in, int policy, int is_dev
     (void)device_id;
     (void)cuda_stream;
     Log::Fatal("FLC_HurdleReconcile: device inputs require Falcata to be built with CUDA support");
+#endif
+  }
+  if (is_device == 2) {
+#ifdef USE_METAL
+    return HurdleReconcileMetal(in, policy, out);
+#else
+    Log::Fatal("FLC_HurdleReconcileEx: Metal execution requires Falcata to be built with USE_METAL=ON");
 #endif
   }
   int threads = num_threads > 0 ? num_threads : OMP_NUM_THREADS();

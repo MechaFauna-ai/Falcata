@@ -30,6 +30,14 @@ namespace Falcata {
 
 namespace {
 
+struct alignas(16) MetalIFScoreAccum {
+  float hi;
+  float lo;
+  uint32_t unsplit_hits;
+  uint32_t pad0;
+};
+static_assert(sizeof(MetalIFScoreAccum) == 16, "MetalIFScoreAccum layout mismatch");
+
 struct alignas(16) MetalIFNode {
   int32_t left;
   int32_t right;
@@ -166,6 +174,13 @@ constant int kIFMaxSharedSamples = 1024;
 constant int kIFMaxStackDepth = 36;
 constant int kIFFitBlock = 128;
 constant int kIFNumWarps = 4;
+
+struct MetalIFScoreAccum {
+  float hi;
+  float lo;
+  uint unsplit_hits;
+  uint pad0;
+};
 
 struct MetalIFNode {
   int left;
@@ -406,10 +421,14 @@ inline int sparse_fy_get_local(thread const int* sw_pos, thread const int* sw_va
   return cur;
 }
 
-inline float2 oblique_centered_delta(float v, float2 imp) {
+inline float2 oblique_weighted_delta(float2 w, float v, float2 imp) {
   if (isnan(v)) return float2(0.0f, 0.0f);
-  if (isinf(v)) return float2(v > 0.0f ? 1e30f : -1e30f, 0.0f);
-  return df_sub(float2(v, 0.0f), imp);
+  if (isinf(v)) return df_mul(w, float2(v > 0.0f ? 1e30f : -1e30f, 0.0f));
+  if (fabs(v) > 1e37f || fabs(imp.x) > 1e37f) {
+    // Scale both operands down before subtraction to prevent float32 overflow on opposite-sign ~FLT_MAX values.
+    return df_mul(df_ldexp(w, 2), df_sub(df_ldexp(float2(v, 0.0f), -2), df_ldexp(imp, -2)));
+  }
+  return df_mul(w, df_sub(float2(v, 0.0f), imp));
 }
 
 struct IFDevFrame {
@@ -444,13 +463,15 @@ struct IFCoopShared {
   float2 min_z;
   float2 max_z;
   float2 feat_var[kIFMaxObliqueFeatures];
+  float feat_span[kIFMaxObliqueFeatures];
   int feat_valid[kIFMaxObliqueFeatures];
 };
 
+template <typename RowsPtr>
 inline bool try_axis_feature_coop(
     device const float* data,
     int ncol,
-    threadgroup const int* s_rows,
+    RowsPtr s_rows,
     int start,
     int count,
     int min_leaf,
@@ -614,15 +635,28 @@ inline bool try_axis_feature_coop(
   return false;
 }
 
-kernel void fit_if_axis_metal(
-    device const float* data [[buffer(0)]],
-    device const int* sample_rows [[buffer(1)]],
-    device const int* tree_features [[buffer(2)]],
-    device MetalIFNode* nodes [[buffer(3)]],
-    device const float2* avg_path_lut [[buffer(4)]],
-    constant MetalIFFitParams& p [[buffer(5)]],
-    uint tg_id [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]]) {
+template <typename RowsPtr>
+inline void fit_if_axis_impl(
+    device const float* data,
+    device const int* sample_rows,
+    device const int* tree_features,
+    device MetalIFNode* nodes,
+    device const float2* avg_path_lut,
+    constant MetalIFFitParams& p,
+    uint tg_id,
+    uint tid,
+    RowsPtr s_rows,
+    RowsPtr s_rows_tmp,
+    threadgroup IFDevFrame* s_stack,
+    threadgroup int& s_sp,
+    threadgroup int& s_next_node,
+    threadgroup uint& s_split_step,
+    threadgroup IFDevFrame& s_cur,
+    threadgroup int& s_split_ok,
+    threadgroup int* s_picked,
+    threadgroup int* s_sw_a,
+    threadgroup int* s_sw_b,
+    threadgroup IFCoopShared& s_coop) {
   const uint tree_id = tg_id + p.tree_offset;
   const uint warp_id = tid >> 5;
   const uint lane_id = tid & 31u;
@@ -648,19 +682,6 @@ kernel void fit_if_axis_metal(
     z.leaf_lo = 0.0f;
     nodes[base_node + ulong(i)] = z;
   }
-
-  threadgroup int s_rows[kIFMaxSharedSamples];
-  threadgroup int s_rows_tmp[kIFMaxSharedSamples];
-  threadgroup IFDevFrame s_stack[kIFMaxStackDepth];
-  threadgroup int s_sp;
-  threadgroup int s_next_node;
-  threadgroup uint s_split_step;
-  threadgroup IFDevFrame s_cur;
-  threadgroup int s_split_ok;
-  threadgroup int s_picked[kIFMaxAxisRandomTries];
-  threadgroup int s_sw_a[kIFMaxAxisRandomTries];
-  threadgroup int s_sw_b[kIFMaxAxisRandomTries];
-  threadgroup IFCoopShared s_coop;
 
   const ulong sample_base = ulong(tree_id) * ulong(psi);
   for (int i = int(tid); i < psi; i += kIFFitBlock) {
@@ -696,6 +717,7 @@ kernel void fit_if_axis_metal(
         float2 ld = df_add(float2(float(depth), 0.0f), avg_path_lut[cnt]);
         nodes[gn].left = -1;
         nodes[gn].right = -1;
+        nodes[gn].miss_go_left = (node_id == 0) ? 2u : 0u;
         nodes[gn].leaf_hi = ld.x;
         nodes[gn].leaf_lo = ld.y;
       }
@@ -810,7 +832,7 @@ kernel void fit_if_axis_metal(
           l_base += s_coop.warp_i0[w];
           r_base += s_coop.warp_i1[w];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
       }
       for (int i = int(tid); i < cnt; i += kIFFitBlock) {
         s_rows[start + i] = s_rows_tmp[i];
@@ -832,26 +854,95 @@ kernel void fit_if_axis_metal(
         float2 ld = df_add(float2(float(depth), 0.0f), avg_path_lut[cnt]);
         nodes[gn].left = -1;
         nodes[gn].right = -1;
+        nodes[gn].miss_go_left = (node_id == 0) ? 2u : 0u;
         nodes[gn].leaf_hi = ld.x;
         nodes[gn].leaf_lo = ld.y;
       }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
   }
 }
 
-kernel void fit_if_oblique_metal(
+kernel void fit_if_axis_metal(
     device const float* data [[buffer(0)]],
     device const int* sample_rows [[buffer(1)]],
     device const int* tree_features [[buffer(2)]],
     device MetalIFNode* nodes [[buffer(3)]],
-    device int* proj_cols [[buffer(4)]],
-    device float2* proj_weights [[buffer(5)]],
-    device float2* proj_impute [[buffer(6)]],
-    device const float2* avg_path_lut [[buffer(7)]],
-    constant MetalIFFitParams& p [[buffer(8)]],
+    device const float2* avg_path_lut [[buffer(4)]],
+    constant MetalIFFitParams& p [[buffer(5)]],
     uint tg_id [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]) {
+  threadgroup int s_rows[kIFMaxSharedSamples];
+  threadgroup int s_rows_tmp[kIFMaxSharedSamples];
+  threadgroup IFDevFrame s_stack[kIFMaxStackDepth];
+  threadgroup int s_sp;
+  threadgroup int s_next_node;
+  threadgroup uint s_split_step;
+  threadgroup IFDevFrame s_cur;
+  threadgroup int s_split_ok;
+  threadgroup int s_picked[kIFMaxAxisRandomTries];
+  threadgroup int s_sw_a[kIFMaxAxisRandomTries];
+  threadgroup int s_sw_b[kIFMaxAxisRandomTries];
+  threadgroup IFCoopShared s_coop;
+  fit_if_axis_impl(data, sample_rows, tree_features, nodes, avg_path_lut, p, tg_id, tid,
+                   s_rows, s_rows_tmp, s_stack, s_sp, s_next_node, s_split_step, s_cur,
+                   s_split_ok, s_picked, s_sw_a, s_sw_b, s_coop);
+}
+
+kernel void fit_if_axis_global_metal(
+    device const float* data [[buffer(0)]],
+    device const int* sample_rows [[buffer(1)]],
+    device const int* tree_features [[buffer(2)]],
+    device MetalIFNode* nodes [[buffer(3)]],
+    device const float2* avg_path_lut [[buffer(4)]],
+    constant MetalIFFitParams& p [[buffer(5)]],
+    device int* ws_rows [[buffer(6)]],
+    device int* ws_rows_tmp [[buffer(7)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+  threadgroup IFDevFrame s_stack[kIFMaxStackDepth];
+  threadgroup int s_sp;
+  threadgroup int s_next_node;
+  threadgroup uint s_split_step;
+  threadgroup IFDevFrame s_cur;
+  threadgroup int s_split_ok;
+  threadgroup int s_picked[kIFMaxAxisRandomTries];
+  threadgroup int s_sw_a[kIFMaxAxisRandomTries];
+  threadgroup int s_sw_b[kIFMaxAxisRandomTries];
+  threadgroup IFCoopShared s_coop;
+  const ulong ws_off = ulong(tg_id) * ulong(p.psi);
+  fit_if_axis_impl(data, sample_rows, tree_features, nodes, avg_path_lut, p, tg_id, tid,
+                   ws_rows + ws_off, ws_rows_tmp + ws_off, s_stack, s_sp, s_next_node,
+                   s_split_step, s_cur, s_split_ok, s_picked, s_sw_a, s_sw_b, s_coop);
+}
+
+template <typename RowsPtr, typename ValsPtr>
+inline void fit_if_oblique_impl(
+    device const float* data,
+    device const int* sample_rows,
+    device const int* tree_features,
+    device MetalIFNode* nodes,
+    device int* proj_cols,
+    device float2* proj_weights,
+    device float2* proj_impute,
+    device const float2* avg_path_lut,
+    constant MetalIFFitParams& p,
+    uint tg_id,
+    uint tid,
+    RowsPtr s_rows,
+    RowsPtr s_rows_tmp,
+    ValsPtr s_vals,
+    threadgroup IFDevFrame* s_stack,
+    threadgroup int& s_sp,
+    threadgroup int& s_next_node,
+    threadgroup uint& s_split_step,
+    threadgroup IFDevFrame& s_cur,
+    threadgroup int* s_cols,
+    threadgroup float2* s_w,
+    threadgroup float2* s_imp,
+    threadgroup int& s_active_feats,
+    threadgroup int& s_split_ok,
+    threadgroup IFCoopShared& s_coop) {
   const uint tree_id = tg_id + p.tree_offset;
   const uint warp_id = tid >> 5;
   const uint lane_id = tid & 31u;
@@ -885,21 +976,6 @@ kernel void fit_if_oblique_metal(
       proj_impute[pbase + ulong(j)] = float2(0.0f, 0.0f);
     }
   }
-
-  threadgroup int s_rows[kIFMaxSharedSamples];
-  threadgroup int s_rows_tmp[kIFMaxSharedSamples];
-  threadgroup float2 s_vals[kIFMaxSharedSamples];
-  threadgroup IFDevFrame s_stack[kIFMaxStackDepth];
-  threadgroup int s_sp;
-  threadgroup int s_next_node;
-  threadgroup uint s_split_step;
-  threadgroup IFDevFrame s_cur;
-  threadgroup int s_cols[kIFMaxObliqueFeatures];
-  threadgroup float2 s_w[kIFMaxObliqueFeatures];
-  threadgroup float2 s_imp[kIFMaxObliqueFeatures];
-  threadgroup int s_active_feats;
-  threadgroup int s_split_ok;
-  threadgroup IFCoopShared s_coop;
 
   const ulong sample_base = ulong(tree_id) * ulong(psi);
   for (int i = int(tid); i < psi; i += kIFFitBlock) {
@@ -935,6 +1011,7 @@ kernel void fit_if_oblique_metal(
         float2 ld = df_add(float2(float(depth), 0.0f), avg_path_lut[cnt]);
         nodes[gn].left = -1;
         nodes[gn].right = -1;
+        nodes[gn].miss_go_left = (node_id == 0) ? 2u : 0u;
         nodes[gn].leaf_hi = ld.x;
         nodes[gn].leaf_lo = ld.y;
       }
@@ -993,17 +1070,17 @@ kernel void fit_if_oblique_metal(
           }
         }
         s_imp[tid] = (isfinite(mean.x) && isfinite(mean.y)) ? mean : float2(0.0f, 0.0f);
+        s_coop.feat_span[tid] = (fcnt > 0) ? max(fabs(fmax), fabs(fmin)) : 0.0f;
         float2 std_out = float2(0.0f, 0.0f);
         int valid = 0;
         if (fcnt >= 2 && fmax > fmin) {
-          // Scale deviations by power-of-two exponent of range before squaring so features
-          // across 1e-30..1e+30 never underflow or overflow float32 when squared.
+          float2 mean_s = df_ldexp(mean, -scale_e);
           float2 sse_s = float2(0.0f, 0.0f);
           for (int i = 0; i < cnt; ++i) {
             int row = s_rows[start + i];
             float v = data[ulong(row) * ulong(ncol) + ulong(f)];
             if (isfinite(v)) {
-              float2 d = df_ldexp(df_sub(float2(v, 0.0f), mean), -scale_e);
+              float2 d = df_sub(df_ldexp(float2(v, 0.0f), -scale_e), mean_s);
               sse_s = df_add(sse_s, df_mul(d, d));
             }
           }
@@ -1040,8 +1117,19 @@ kernel void fit_if_oblique_metal(
         }
         if (active_feats > 0 && max_abs_w.x > 0.0f && isfinite(max_abs_w.x)) {
           float2 inv_scale = df_div(float2(1.0f, 0.0f), max_abs_w);
+          float max_proj_term = 0.0f;
           for (int j = 0; j < k_obl; ++j) {
             s_w[j] = df_mul(s_w[j], inv_scale);
+            float term = fabs(s_w[j].x) * s_coop.feat_span[j];
+            if (term > max_proj_term) max_proj_term = term;
+          }
+          if (max_proj_term > 1e25f) {
+            int pe = 0;
+            (void)frexp(max_proj_term, pe);
+            int shift = pe - 64;
+            for (int j = 0; j < k_obl; ++j) {
+              s_w[j] = df_ldexp(s_w[j], -shift);
+            }
           }
           s_active_feats = active_feats;
         } else {
@@ -1060,15 +1148,13 @@ kernel void fit_if_oblique_metal(
         for (int j = 0; j < k_obl; ++j) {
           float2 w = s_w[j];
           if (w.x != 0.0f || w.y != 0.0f) {
-            float2 dx = oblique_centered_delta(row_ptr[s_cols[j]], s_imp[j]);
-            z = df_add(z, df_mul(w, dx));
+            z = df_add(z, oblique_weighted_delta(w, row_ptr[s_cols[j]], s_imp[j]));
           }
         }
         s_vals[i] = z;
         if (df_lt(z, local_min_z)) local_min_z = z;
         if (df_gt(z, local_max_z)) local_max_z = z;
       }
-      // SIMD min/max on float2
       for (uint off = 16u; off > 0u; off >>= 1) {
         float2 om = float2(simd_shuffle_down(local_min_z.x, off), simd_shuffle_down(local_min_z.y, off));
         float2 ox = float2(simd_shuffle_down(local_max_z.x, off), simd_shuffle_down(local_max_z.y, off));
@@ -1079,7 +1165,7 @@ kernel void fit_if_oblique_metal(
         s_coop.warp_dmin[warp_id] = local_min_z;
         s_coop.warp_dmax[warp_id] = local_max_z;
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
       if (tid == 0u) {
         float2 min_z = float2(INFINITY, 0.0f);
@@ -1165,7 +1251,7 @@ kernel void fit_if_oblique_metal(
                 l_base += s_coop.warp_i0[w];
                 r_base += s_coop.warp_i1[w];
               }
-              threadgroup_barrier(mem_flags::mem_threadgroup);
+              threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             }
             for (int i = int(tid); i < cnt; i += kIFFitBlock) {
               s_rows[start + i] = s_rows_tmp[i];
@@ -1191,7 +1277,7 @@ kernel void fit_if_oblique_metal(
               s_stack[s_sp++] = {lc, start, l_base, depth + 1};
               s_split_ok = 1;
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             break;
           }
         }
@@ -1204,6 +1290,7 @@ kernel void fit_if_oblique_metal(
         float2 ld = df_add(float2(float(depth), 0.0f), avg_path_lut[cnt]);
         nodes[gn].left = -1;
         nodes[gn].right = -1;
+        nodes[gn].miss_go_left = (node_id == 0) ? 2u : 0u;
         nodes[gn].leaf_hi = ld.x;
         nodes[gn].leaf_lo = ld.y;
       }
@@ -1212,15 +1299,81 @@ kernel void fit_if_oblique_metal(
   }
 }
 
+kernel void fit_if_oblique_metal(
+    device const float* data [[buffer(0)]],
+    device const int* sample_rows [[buffer(1)]],
+    device const int* tree_features [[buffer(2)]],
+    device MetalIFNode* nodes [[buffer(3)]],
+    device int* proj_cols [[buffer(4)]],
+    device float2* proj_weights [[buffer(5)]],
+    device float2* proj_impute [[buffer(6)]],
+    device const float2* avg_path_lut [[buffer(7)]],
+    constant MetalIFFitParams& p [[buffer(8)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+  threadgroup int s_rows[kIFMaxSharedSamples];
+  threadgroup int s_rows_tmp[kIFMaxSharedSamples];
+  threadgroup float2 s_vals[kIFMaxSharedSamples];
+  threadgroup IFDevFrame s_stack[kIFMaxStackDepth];
+  threadgroup int s_sp;
+  threadgroup int s_next_node;
+  threadgroup uint s_split_step;
+  threadgroup IFDevFrame s_cur;
+  threadgroup int s_cols[kIFMaxObliqueFeatures];
+  threadgroup float2 s_w[kIFMaxObliqueFeatures];
+  threadgroup float2 s_imp[kIFMaxObliqueFeatures];
+  threadgroup int s_active_feats;
+  threadgroup int s_split_ok;
+  threadgroup IFCoopShared s_coop;
+  fit_if_oblique_impl(data, sample_rows, tree_features, nodes, proj_cols, proj_weights, proj_impute,
+                      avg_path_lut, p, tg_id, tid, s_rows, s_rows_tmp, s_vals, s_stack, s_sp,
+                      s_next_node, s_split_step, s_cur, s_cols, s_w, s_imp, s_active_feats,
+                      s_split_ok, s_coop);
+}
+
+kernel void fit_if_oblique_global_metal(
+    device const float* data [[buffer(0)]],
+    device const int* sample_rows [[buffer(1)]],
+    device const int* tree_features [[buffer(2)]],
+    device MetalIFNode* nodes [[buffer(3)]],
+    device int* proj_cols [[buffer(4)]],
+    device float2* proj_weights [[buffer(5)]],
+    device float2* proj_impute [[buffer(6)]],
+    device const float2* avg_path_lut [[buffer(7)]],
+    constant MetalIFFitParams& p [[buffer(8)]],
+    device int* ws_rows [[buffer(9)]],
+    device int* ws_rows_tmp [[buffer(10)]],
+    device float2* ws_vals [[buffer(11)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]]) {
+  threadgroup IFDevFrame s_stack[kIFMaxStackDepth];
+  threadgroup int s_sp;
+  threadgroup int s_next_node;
+  threadgroup uint s_split_step;
+  threadgroup IFDevFrame s_cur;
+  threadgroup int s_cols[kIFMaxObliqueFeatures];
+  threadgroup float2 s_w[kIFMaxObliqueFeatures];
+  threadgroup float2 s_imp[kIFMaxObliqueFeatures];
+  threadgroup int s_active_feats;
+  threadgroup int s_split_ok;
+  threadgroup IFCoopShared s_coop;
+  const ulong ws_off = ulong(tg_id) * ulong(p.psi);
+  fit_if_oblique_impl(data, sample_rows, tree_features, nodes, proj_cols, proj_weights, proj_impute,
+                      avg_path_lut, p, tg_id, tid, ws_rows + ws_off, ws_rows_tmp + ws_off,
+                      ws_vals + ws_off, s_stack, s_sp, s_next_node, s_split_step, s_cur,
+                      s_cols, s_w, s_imp, s_active_feats, s_split_ok, s_coop);
+}
+
 kernel void score_if_axis_aligned(
     device const float* data [[buffer(0)]],
     device const MetalIFNode* nodes [[buffer(1)]],
-    device float2* out_sum_depth [[buffer(2)]],
+    device MetalIFScoreAccum* out_accum [[buffer(2)]],
     constant MetalIFParams& params [[buffer(3)]],
     uint gid [[thread_position_in_grid]]) {
   if (gid >= params.nrow) return;
   device const float* row = data + ulong(gid) * ulong(params.ncol);
   float2 sum_depth = float2(0.0f, 0.0f);
+  uint unsplit_hits = 0u;
   const ulong stride = ulong(params.stride_nodes);
 
   for (uint t = 0; t < params.num_trees; ++t) {
@@ -1229,7 +1382,11 @@ kernel void score_if_axis_aligned(
     while (true) {
       MetalIFNode cur = nodes[base + ulong(node)];
       if (cur.left < 0) {
-        sum_depth = df_add(sum_depth, float2(cur.leaf_hi, cur.leaf_lo));
+        if (cur.miss_go_left == 2u) {
+          ++unsplit_hits;
+        } else {
+          sum_depth = df_add(sum_depth, float2(cur.leaf_hi, cur.leaf_lo));
+        }
         break;
       }
       float v = row[cur.feat];
@@ -1238,7 +1395,7 @@ kernel void score_if_axis_aligned(
       node = go_left ? cur.left : cur.right;
     }
   }
-  out_sum_depth[gid] = sum_depth;
+  out_accum[gid] = {sum_depth.x, sum_depth.y, unsplit_hits, 0u};
 }
 
 kernel void score_if_oblique(
@@ -1247,12 +1404,13 @@ kernel void score_if_oblique(
     device const int* proj_cols [[buffer(2)]],
     device const float2* proj_weights [[buffer(3)]],
     device const float2* proj_impute [[buffer(4)]],
-    device float2* out_sum_depth [[buffer(5)]],
+    device MetalIFScoreAccum* out_accum [[buffer(5)]],
     constant MetalIFParams& params [[buffer(6)]],
     uint gid [[thread_position_in_grid]]) {
   if (gid >= params.nrow) return;
   device const float* row = data + ulong(gid) * ulong(params.ncol);
   float2 sum_depth = float2(0.0f, 0.0f);
+  uint unsplit_hits = 0u;
   const ulong stride = ulong(params.stride_nodes);
   const ulong k_obl = ulong(params.k_obl);
 
@@ -1263,7 +1421,11 @@ kernel void score_if_oblique(
       const ulong gn = base + ulong(node);
       MetalIFNode cur = nodes[gn];
       if (cur.left < 0) {
-        sum_depth = df_add(sum_depth, float2(cur.leaf_hi, cur.leaf_lo));
+        if (cur.miss_go_left == 2u) {
+          ++unsplit_hits;
+        } else {
+          sum_depth = df_add(sum_depth, float2(cur.leaf_hi, cur.leaf_lo));
+        }
         break;
       }
       const ulong pbase = gn * k_obl;
@@ -1272,22 +1434,14 @@ kernel void score_if_oblique(
         float2 w = proj_weights[pbase + ulong(j)];
         if (w.x != 0.0f || w.y != 0.0f) {
           float v = row[proj_cols[pbase + ulong(j)]];
-          float2 delta;
-          if (isnan(v)) {
-            delta = float2(0.0f, 0.0f);
-          } else if (isinf(v)) {
-            delta = float2(v > 0.0f ? 1e30f : -1e30f, 0.0f);
-          } else {
-            delta = df_sub(float2(v, 0.0f), proj_impute[pbase + ulong(j)]);
-          }
-          z = df_add(z, df_mul(w, delta));
+          z = df_add(z, oblique_weighted_delta(w, v, proj_impute[pbase + ulong(j)]));
         }
       }
       bool go_left = df_le(z, float2(cur.thr_hi, cur.thr_lo));
       node = go_left ? cur.left : cur.right;
     }
   }
-  out_sum_depth[gid] = sum_depth;
+  out_accum[gid] = {sum_depth.x, sum_depth.y, unsplit_hits, 0u};
 }
 )MSL";
 
@@ -1311,6 +1465,51 @@ void MetalDeviceIsolationForestDeleter::operator()(MetalDeviceIsolationForest* p
   delete ptr;
 }
 
+bool CanFitIsolationForestMetal(int64_t nrow,
+                                int32_t ncol,
+                                int32_t num_trees,
+                                int32_t stride_nodes,
+                                int32_t effective_samples,
+                                int32_t max_depth,
+                                int32_t split_axis,
+                                int32_t oblique_num_features) {
+  auto& ctx = metal::MetalContext::Instance();
+  if (!ctx.IsAvailable()) {
+    return false;
+  }
+  const size_t max_buf = ctx.MaxBufferLength();
+  const size_t total_nodes = static_cast<size_t>(num_trees) * static_cast<size_t>(stride_nodes);
+  const size_t nodes_bytes = total_nodes * sizeof(MetalIFNode);
+  if (nodes_bytes == 0 || nodes_bytes > max_buf) {
+    return false;
+  }
+  const bool is_axis = (split_axis == kIsolationSplitAxisAligned);
+  if (!is_axis && oblique_num_features > 0) {
+    const size_t total_proj = total_nodes * static_cast<size_t>(oblique_num_features);
+    if (total_proj * sizeof(int32_t) > max_buf || total_proj * 2 * sizeof(float) > max_buf) {
+      return false;
+    }
+  }
+  const size_t ncol_u = static_cast<size_t>(ncol);
+  const size_t total_samples = static_cast<size_t>(num_trees) * static_cast<size_t>(effective_samples);
+  const bool compact_ok =
+      (static_cast<size_t>(nrow) > total_samples) &&
+      (total_samples <= max_buf / std::max<size_t>(1u, ncol_u * sizeof(float)));
+  const bool full_ok =
+      (static_cast<size_t>(nrow) <= max_buf / std::max<size_t>(1u, ncol_u * sizeof(float)));
+  if (!compact_ok && !full_ok) {
+    return false;
+  }
+  if (effective_samples > kIsolationMaxSharedSamples) {
+    const size_t psi_u = static_cast<size_t>(effective_samples);
+    if (psi_u * sizeof(int32_t) > max_buf || (!is_axis && psi_u * 2ULL * sizeof(float) > max_buf)) {
+      return false;
+    }
+  }
+  (void)max_depth;
+  return true;
+}
+
 void FitIsolationForestMetal(const float* data_row_major,
                              int64_t nrow,
                              const int32_t* sample_rows,
@@ -1327,7 +1526,10 @@ void FitIsolationForestMetal(const float* data_row_major,
     id<MTLDevice> dev = (__bridge id<MTLDevice>)ctx.device();
     id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)ctx.command_queue();
     const bool is_axis = (model->split_axis == kIsolationSplitAxisAligned);
-    const char* fn_name = is_axis ? "fit_if_axis_metal" : "fit_if_oblique_metal";
+    const bool use_global_ws = (model->effective_samples > kIsolationMaxSharedSamples);
+    const char* fn_name = is_axis
+                              ? (use_global_ws ? "fit_if_axis_global_metal" : "fit_if_axis_metal")
+                              : (use_global_ws ? "fit_if_oblique_global_metal" : "fit_if_oblique_metal");
     id<MTLComputePipelineState> pso = (__bridge id<MTLComputePipelineState>)
         ctx.GetOrCreatePipeline("isolation_forest", kIFMetalShaderSource, fn_name);
 
@@ -1442,9 +1644,42 @@ void FitIsolationForestMetal(const float* data_row_major,
     fp.key_lo = static_cast<uint32_t>(model->seed & 0xFFFFFFFFULL);
     fp.key_hi = static_cast<uint32_t>(model->seed >> 32);
 
-    // Chunk tree dispatches so very wide or very large forests stay well under macOS GPU timeout.
-    const int32_t max_trees_per_cb = std::max<int32_t>(
+    // Chunk tree dispatches so very wide or very large forests stay well under macOS GPU timeout
+    // and bound global workspace memory for effective_samples > kIsolationMaxSharedSamples.
+    int32_t max_trees_per_cb = std::max<int32_t>(
         64, std::min<int32_t>(1024, 262144 / std::max<int32_t>(1, model->num_features)));
+    id<MTLBuffer> ws_rows_buf = nil;
+    id<MTLBuffer> ws_rows_tmp_buf = nil;
+    id<MTLBuffer> ws_vals_buf = nil;
+    if (use_global_ws) {
+      constexpr size_t kIFMaxGlobalWorkspaceBytes = 128ULL << 20;
+      const size_t psi_u = static_cast<size_t>(model->effective_samples);
+      const size_t per_tree_ws_bytes = psi_u * (2ULL * sizeof(int32_t) + (is_axis ? 0ULL : 2ULL * sizeof(float)));
+      const int32_t ws_trees = static_cast<int32_t>(
+          std::max<size_t>(1u, std::min<size_t>(
+                                   static_cast<size_t>(model->num_trees),
+                                   kIFMaxGlobalWorkspaceBytes / std::max<size_t>(per_tree_ws_bytes, 1u))));
+      // Also cap trees per command buffer by estimated per-tree work so huge max_samples
+      // (especially sparse oblique) stay well below macOS GPU command buffer watchdog limits.
+      const size_t work_budget = is_axis ? 20000000ULL : 2000000ULL;
+      const size_t est_tree_work = std::max<size_t>(
+          1u, psi_u * static_cast<size_t>(std::max<int32_t>(1, model->max_depth)));
+      const int32_t work_trees = static_cast<int32_t>(std::max<size_t>(1u, work_budget / est_tree_work));
+      max_trees_per_cb = std::min<int32_t>(max_trees_per_cb, std::min<int32_t>(ws_trees, work_trees));
+      const size_t ws_int_bytes = static_cast<size_t>(max_trees_per_cb) * psi_u * sizeof(int32_t);
+      const size_t ws_val_bytes = static_cast<size_t>(max_trees_per_cb) * psi_u * 2ULL * sizeof(float);
+      if (ws_int_bytes > ctx.MaxBufferLength() || (!is_axis && ws_val_bytes > ctx.MaxBufferLength())) {
+        Log::Fatal("FitIsolationForestMetal: global workspace exceeds device maxBufferLength.");
+      }
+      ws_rows_buf = [dev newBufferWithLength:ws_int_bytes options:MTLResourceStorageModePrivate];
+      ws_rows_tmp_buf = [dev newBufferWithLength:ws_int_bytes options:MTLResourceStorageModePrivate];
+      if (!is_axis) {
+        ws_vals_buf = [dev newBufferWithLength:ws_val_bytes options:MTLResourceStorageModePrivate];
+      }
+      if (ws_rows_buf == nil || ws_rows_tmp_buf == nil || (!is_axis && ws_vals_buf == nil)) {
+        Log::Fatal("FitIsolationForestMetal: failed to allocate Private global workspace buffers.");
+      }
+    }
     for (int32_t t0 = 0; t0 < model->num_trees; t0 += max_trees_per_cb) {
       const int32_t t_cnt = std::min<int32_t>(max_trees_per_cb, model->num_trees - t0);
       fp.tree_offset = static_cast<uint32_t>(t0);
@@ -1459,12 +1694,21 @@ void FitIsolationForestMetal(const float* data_row_major,
         if (is_axis) {
           [enc setBuffer:avg_lut_buf offset:0 atIndex:4];
           [enc setBytes:&fp length:sizeof(fp) atIndex:5];
+          if (use_global_ws) {
+            [enc setBuffer:ws_rows_buf offset:0 atIndex:6];
+            [enc setBuffer:ws_rows_tmp_buf offset:0 atIndex:7];
+          }
         } else {
           [enc setBuffer:dev_forest->proj_cols_buf offset:0 atIndex:4];
           [enc setBuffer:dev_forest->proj_weights_buf offset:0 atIndex:5];
           [enc setBuffer:dev_forest->proj_impute_buf offset:0 atIndex:6];
           [enc setBuffer:avg_lut_buf offset:0 atIndex:7];
           [enc setBytes:&fp length:sizeof(fp) atIndex:8];
+          if (use_global_ws) {
+            [enc setBuffer:ws_rows_buf offset:0 atIndex:9];
+            [enc setBuffer:ws_rows_tmp_buf offset:0 atIndex:10];
+            [enc setBuffer:ws_vals_buf offset:0 atIndex:11];
+          }
         }
         [enc dispatchThreadgroups:MTLSizeMake(static_cast<NSUInteger>(t_cnt), 1, 1)
             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
@@ -1538,13 +1782,16 @@ void SyncIsolationForestToHostMetal(const IsolationForestModel& model) {
       model.left_child[i] = src[i].left;
       model.right_child[i] = src[i].right;
       model.split_feature[i] = src[i].feat;
-      model.missing_go_left[i] = static_cast<uint8_t>(src[i].miss_go_left);
+      const bool exact_unsplit_root = (src[i].left < 0 && src[i].miss_go_left == 2u);
+      model.missing_go_left[i] = exact_unsplit_root ? 0u : static_cast<uint8_t>(src[i].miss_go_left);
       double thr = static_cast<double>(src[i].thr_hi) + static_cast<double>(src[i].thr_lo);
       if (src[i].thr_lo < 0.0f && thr == static_cast<double>(src[i].thr_hi)) {
         thr = std::nextafter(static_cast<double>(src[i].thr_hi), -std::numeric_limits<double>::infinity());
       }
       model.threshold[i] = thr;
-      model.leaf_depth[i] = static_cast<double>(src[i].leaf_hi) + static_cast<double>(src[i].leaf_lo);
+      model.leaf_depth[i] = exact_unsplit_root
+                                ? model.avg_path_length_psi
+                                : (static_cast<double>(src[i].leaf_hi) + static_cast<double>(src[i].leaf_lo));
     }
     if (is_oblique) {
       model.proj_cols.resize(total_proj);
@@ -1583,12 +1830,15 @@ void UploadIsolationForestMetal(const IsolationForestModel& model) {
     }
     std::vector<MetalIFNode> host_nodes(total_nodes);
     const bool is_axis = (model.split_axis == kIsolationSplitAxisAligned);
+    const size_t stride_u = static_cast<size_t>(model.stride_nodes);
     for (size_t i = 0; i < total_nodes; ++i) {
       MetalIFNode cur{};
       cur.left = model.left_child[i];
       cur.right = model.right_child[i];
       cur.feat = model.split_feature[i];
-      cur.miss_go_left = static_cast<uint32_t>(model.missing_go_left[i]);
+      const bool exact_unsplit_root =
+          ((i % stride_u) == 0 && cur.left < 0 && model.leaf_depth[i] == model.avg_path_length_psi);
+      cur.miss_go_left = exact_unsplit_root ? 2u : static_cast<uint32_t>(model.missing_go_left[i]);
       SplitDoubleToFloat2(model.threshold[i], &cur.thr_hi, &cur.thr_lo);
       SplitDoubleToFloat2(model.leaf_depth[i], &cur.leaf_hi, &cur.leaf_lo);
       host_nodes[i] = cur;
@@ -1666,7 +1916,7 @@ void ScoreIsolationForestMetal(const IsolationForestModel& model,
     for (int64_t start = 0; start < nrow; start += max_chunk_rows) {
       const int64_t chunk = std::min<int64_t>(max_chunk_rows, nrow - start);
       const size_t in_bytes = static_cast<size_t>(chunk) * row_bytes;
-      const size_t out_bytes = static_cast<size_t>(chunk) * 2 * sizeof(float);
+      const size_t out_bytes = static_cast<size_t>(chunk) * sizeof(MetalIFScoreAccum);
       const float* chunk_in = data_row_major + static_cast<size_t>(start) * ncol;
 
       id<MTLBuffer> in_buf = TryWrapPageAlignedNoCopyIF(dev, chunk_in, in_bytes, ctx.MaxBufferLength());
@@ -1726,9 +1976,10 @@ void ScoreIsolationForestMetal(const IsolationForestModel& model,
       [cmd waitUntilCompleted];
       CheckIFCmd(cmd, "ScoreIsolationForestMetal");
 
-      const auto* sums = reinterpret_cast<const float*>([out_buf contents]);
+      const auto* acc = reinterpret_cast<const MetalIFScoreAccum*>([out_buf contents]);
       for (int64_t i = 0; i < chunk; ++i) {
-        const double sum_depth = static_cast<double>(sums[2 * i]) + static_cast<double>(sums[2 * i + 1]);
+        const double sum_depth = (static_cast<double>(acc[i].hi) + static_cast<double>(acc[i].lo)) +
+                                 static_cast<double>(acc[i].unsplit_hits) * c_psi;
         const double mean_depth = sum_depth * inv_num_trees;
         out_scores[start + i] = std::exp2(-(mean_depth / c_psi));
       }

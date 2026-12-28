@@ -90,15 +90,19 @@ def _validate_int(val: Any, name: str, min_val: int, max_val: int = _INT32_MAX) 
     return iv
 
 
-def _resolve_device(device: Optional[str]) -> Tuple[bool, Optional[str]]:
+def _resolve_device(device: Optional[str]) -> Tuple[int, Optional[str], str]:
     if device is None:
-        return False, None
+        return 0, None, "cpu"
     dev = str(device).strip().lower()
     if dev in ("cuda", "gpu"):
-        return True, "cuda"
+        return 1, "cuda", "cuda"
+    if dev == "metal":
+        return 2, "metal", "metal"
     if dev == "cpu":
-        return False, "cpu"
-    raise ValueError(f"Unsupported device {device!r}; expected 'cpu', 'cuda', or None.")
+        return 0, "cpu", "cpu"
+    if dev == "auto":
+        return -1, None, "auto"
+    raise ValueError(f"Unsupported device {device!r}; expected 'cpu', 'cuda', 'metal', 'auto', or None.")
 
 
 def _parse_affinity(affinity: str) -> int:
@@ -210,7 +214,8 @@ class IBUGRegressor:
         Additive variance calibration floor (``>= 0``).
     device : str or None, optional (default=None)
         Execution backend for leaf prediction and affinity queries: ``"cpu"``, ``"cuda"``,
-        or ``None`` (CPU affinity, automatic booster prediction device).
+        ``"metal"``, ``"auto"`` (prefers Metal/CUDA when available, else CPU), or ``None``
+        (CPU affinity, automatic booster prediction device).
     gpu_device_id : int, optional (default=0)
         CUDA device ordinal when ``device="cuda"``.
     start_iteration : int, optional (default=0)
@@ -260,8 +265,7 @@ class IBUGRegressor:
         self.use_point_preds = use_pt_b
         self.gamma = gamma_f
         self.delta = delta_f
-        self._use_cuda, self._pred_device = _resolve_device(device)
-        self.device = self._pred_device or "cpu"
+        self._device_mode, self._pred_device, self.device = _resolve_device(device)
         self.gpu_device_id = gpu_dev_int
         self.start_iteration = start_iter_int
         self.num_iteration = num_iter_int
@@ -308,10 +312,11 @@ class IBUGRegressor:
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         self.close()
 
-    def _resolve_call_devices(self, device: Optional[str]) -> Tuple[bool, Optional[str]]:
+    def _resolve_call_devices(self, device: Optional[str]) -> Tuple[int, Optional[str]]:
         if device is None:
-            return self._use_cuda, self._pred_device
-        return _resolve_device(device)
+            return self._device_mode, self._pred_device
+        dev_mode, pred_dev, _ = _resolve_device(device)
+        return dev_mode, pred_dev
 
     def _extract_leaves(
         self,
@@ -474,7 +479,7 @@ class IBUGRegressor:
         k_grid: Optional[Sequence[int]],
         device: Optional[str],
     ) -> Tuple[int, float, float, float]:
-        use_cuda, pred_device = self._resolve_call_devices(device)
+        device_mode, pred_device = self._resolve_call_devices(device)
         y_arr = _validate_target_1d(y_val, "y_val")
         val_leaves = self._extract_leaves(
             X_val,
@@ -523,7 +528,7 @@ class IBUGRegressor:
         handle = owner.acquire()
         try:
             _safe_call(
-                _LIB.FLC_IBUGCalibrate(
+                _LIB.FLC_IBUGCalibrateEx(
                     handle,
                     val_leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                     y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -535,7 +540,7 @@ class IBUGRegressor:
                     ctypes.c_int32(self._affinity_mode),
                     ctypes.c_int32(1 if self.weighted else 0),
                     ctypes.c_int32(1 if self.use_point_preds else 0),
-                    ctypes.c_int32(1 if use_cuda else 0),
+                    ctypes.c_int32(device_mode),
                     ctypes.c_int32(self.gpu_device_id),
                     ctypes.byref(best_k),
                     ctypes.byref(best_gamma),
@@ -620,7 +625,7 @@ class IBUGRegressor:
         if ret_std and ret_var:
             raise ValueError("Specify at most one of return_std=True or return_var=True.")
         owner, _n_train, n_trees, start_iter, num_iter, k_use, gamma, delta = self._snapshot_for_predict(k)
-        use_cuda, pred_device = self._resolve_call_devices(device)
+        device_mode, pred_device = self._resolve_call_devices(device)
 
         leaves = self._extract_leaves(
             X,
@@ -652,7 +657,7 @@ class IBUGRegressor:
         handle = owner.acquire()
         try:
             _safe_call(
-                _LIB.FLC_IBUGPredict(
+                _LIB.FLC_IBUGPredictEx(
                     handle,
                     leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if nrow > 0 else None,
                     pts_ptr,
@@ -665,7 +670,7 @@ class IBUGRegressor:
                     ctypes.c_double(delta),
                     ctypes.c_double(0.1),
                     ctypes.c_int32(0),
-                    ctypes.c_int32(1 if use_cuda else 0),
+                    ctypes.c_int32(device_mode),
                     ctypes.c_int32(self.gpu_device_id),
                     out_mean.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
                     out_var.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
@@ -715,7 +720,7 @@ class IBUGRegressor:
             raise ValueError(f"alpha must be finite and strictly in (0, 1) with positive alpha/2, got {alpha!r}")
         interval_mode = _parse_interval_method(method)
         owner, _n_train, n_trees, start_iter, num_iter, k_use, gamma, delta = self._snapshot_for_predict(k)
-        use_cuda, pred_device = self._resolve_call_devices(device)
+        device_mode, pred_device = self._resolve_call_devices(device)
 
         leaves = self._extract_leaves(
             X,
@@ -748,7 +753,7 @@ class IBUGRegressor:
         handle = owner.acquire()
         try:
             _safe_call(
-                _LIB.FLC_IBUGPredict(
+                _LIB.FLC_IBUGPredictEx(
                     handle,
                     leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if nrow > 0 else None,
                     pts_ptr,
@@ -761,7 +766,7 @@ class IBUGRegressor:
                     ctypes.c_double(delta),
                     ctypes.c_double(alpha_f),
                     ctypes.c_int32(interval_mode),
-                    ctypes.c_int32(1 if use_cuda else 0),
+                    ctypes.c_int32(device_mode),
                     ctypes.c_int32(self.gpu_device_id),
                     out_mean.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if nrow > 0 else None,
                     None,

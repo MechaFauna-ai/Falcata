@@ -194,6 +194,15 @@ void ScoreIsolationForestCUDA(const IsolationForestModel& model,
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
+bool CanFitIsolationForestMetal(int64_t nrow,
+                                int32_t ncol,
+                                int32_t num_trees,
+                                int32_t stride_nodes,
+                                int32_t effective_samples,
+                                int32_t max_depth,
+                                int32_t split_axis,
+                                int32_t oblique_num_features);
+
 void FitIsolationForestMetal(const float* data_row_major,
                              int64_t nrow,
                              const int32_t* sample_rows,

@@ -83,7 +83,40 @@ int FLC_IBUGPredict(IBUGHandle handle,
   idx->Predict(test_leaves, point_preds, num_test, num_trees, k,
                ParseIBUGAffinityMode(affinity_mode), weighted != 0,
                gamma, delta, alpha, ParseIBUGIntervalMode(interval_mode),
-               use_cuda != 0, gpu_device_id,
+               use_cuda != 0 ? 1 : 0, gpu_device_id,
+               out_mean, out_var, out_knn_mean, out_knn_var, out_lower, out_upper);
+  API_END();
+}
+
+int FLC_IBUGPredictEx(IBUGHandle handle,
+                      const int32_t* test_leaves,
+                      const double* point_preds,
+                      int32_t num_test,
+                      int32_t num_trees,
+                      int32_t k,
+                      int32_t affinity_mode,
+                      int32_t weighted,
+                      double gamma,
+                      double delta,
+                      double alpha,
+                      int32_t interval_mode,
+                      int32_t device_mode,
+                      int32_t gpu_device_id,
+                      double* out_mean,
+                      double* out_var,
+                      double* out_knn_mean,
+                      double* out_knn_var,
+                      double* out_lower,
+                      double* out_upper) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_IBUGPredictEx: handle must be non-null.");
+  }
+  const auto* idx = reinterpret_cast<const IBUGIndex*>(handle);
+  idx->Predict(test_leaves, point_preds, num_test, num_trees, k,
+               ParseIBUGAffinityMode(affinity_mode), weighted != 0,
+               gamma, delta, alpha, ParseIBUGIntervalMode(interval_mode),
+               device_mode, gpu_device_id,
                out_mean, out_var, out_knn_mean, out_knn_var, out_lower, out_upper);
   API_END();
 }
@@ -113,7 +146,37 @@ int FLC_IBUGCalibrate(IBUGHandle handle,
   idx->Calibrate(val_leaves, val_labels, val_point_preds, num_val, num_trees,
                  k_grid, num_k, ParseIBUGAffinityMode(affinity_mode),
                  weighted != 0, use_point_preds != 0,
-                 use_cuda != 0, gpu_device_id,
+                 use_cuda != 0 ? 1 : 0, gpu_device_id,
+                 out_best_k, out_best_gamma, out_best_delta, out_best_nll);
+  API_END();
+}
+
+int FLC_IBUGCalibrateEx(IBUGHandle handle,
+                        const int32_t* val_leaves,
+                        const double* val_labels,
+                        const double* val_point_preds,
+                        int32_t num_val,
+                        int32_t num_trees,
+                        const int32_t* k_grid,
+                        int32_t num_k,
+                        int32_t affinity_mode,
+                        int32_t weighted,
+                        int32_t use_point_preds,
+                        int32_t device_mode,
+                        int32_t gpu_device_id,
+                        int32_t* out_best_k,
+                        double* out_best_gamma,
+                        double* out_best_delta,
+                        double* out_best_nll) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_IBUGCalibrateEx: handle must be non-null.");
+  }
+  const auto* idx = reinterpret_cast<const IBUGIndex*>(handle);
+  idx->Calibrate(val_leaves, val_labels, val_point_preds, num_val, num_trees,
+                 k_grid, num_k, ParseIBUGAffinityMode(affinity_mode),
+                 weighted != 0, use_point_preds != 0,
+                 device_mode, gpu_device_id,
                  out_best_k, out_best_gamma, out_best_delta, out_best_nll);
   API_END();
 }

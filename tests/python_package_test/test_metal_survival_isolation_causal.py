@@ -69,7 +69,7 @@ def test_metal_isolation_forest_edge_cases_and_auto() -> None:
     s_cpu = m_auto.score_samples(X_slice, device_type="cpu")
     np.testing.assert_allclose(s_auto, s_cpu, rtol=1e-10, atol=1e-10)
 
-    # max_samples > 1024 falls back safely on Metal fit and still scores on Metal
+    # max_samples > 1024 uses the native Metal global-workspace fit path and scores on Metal
     m_big = flc.IsolationForest(n_estimators=8, max_samples=1200, device_type="metal", seed=9).fit(X)
     s_big_m = m_big.score_samples(X[:200], device_type="metal")
     s_big_c = m_big.score_samples(X[:200], device_type="cpu")
