@@ -2152,7 +2152,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   const data_size_t* cuda_honest_orig_used_indices_ = nullptr;
   data_size_t cuda_honest_orig_num_used_ = 0;
   uint64_t cuda_honest_tree_counter_ = 0;
-  bool cuda_honest_est_active_ = false;
+  mutable bool cuda_honest_est_active_ = false;
   bool cuda_honest_struct_active_ = false;
 };
 

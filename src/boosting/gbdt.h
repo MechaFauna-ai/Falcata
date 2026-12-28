@@ -1736,6 +1736,13 @@ class GBDT : public GBDTBase {
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   virtual double RefitTreeBias(int /*tree_id*/) const { return 0.0; }
+  /*! \brief Optional per-tree leaf post-processing during RefitTrees (e.g. RF Breiman binary leaves).
+   *  Returns true when it owns the final leaf outputs and bias (skipping RefitTreeBias). */
+  virtual bool ApplyRefitTreePostProcess(const Tree* /*old_tree*/, Tree* /*new_tree*/, int /*tree_id*/) {
+    return false;
+  }
+  /*! \brief Optional post-refit score adjustment once all iterations have been refitted (e.g. RF score averaging). */
+  virtual void FinalizeRefitTrees(int /*num_iterations*/) {}
   double ComputeAutomaticInitialScore(int class_id) const;
   void CheckResetObliviousHessians(const Dataset* train_data) const;
   static void ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,

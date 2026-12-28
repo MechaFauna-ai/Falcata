@@ -8738,8 +8738,12 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         fp_merge_state_, fp_rank_, fp_num_ranks_);
 #endif
     if (honest_for_this_tree) {
+      const bool det_order =
+          (config_->deterministic || FalcataPlan::Get().nonquant_deterministic) &&
+          tree->num_leaves() <= (1 << 16);
       cuda_data_partition_->PartitionFromLeafMap(
-          tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
+          tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_,
+          /*keep_row_order=*/det_order);
       oblivious_partition_deferred_ = false;
       ApplyHonestReestimateCUDA(tree.get(), exec_stream);
     } else {
@@ -11487,8 +11491,12 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
         state->tree.get(), cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(), exec_stream, quant_ptr,
         /*allow_whole_device=*/false);
     if (honest_for_this_tree) {
+      const bool det_order =
+          (config_->deterministic || FalcataPlan::Get().nonquant_deterministic) &&
+          state->tree->num_leaves() <= (1 << 16);
       cuda_data_partition_->PartitionFromLeafMap(
-          state->tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
+          state->tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_,
+          /*keep_row_order=*/det_order);
       oblivious_partition_deferred_ = false;
       ApplyHonestReestimateCUDA(state->tree.get(), exec_stream);
     } else {
@@ -12266,8 +12274,12 @@ Tree* CUDASingleGPUTreeLearner::FinalizeTrainAsync(AsyncTrainState* state) {
     CUDASUCCESS_OR_FATAL(cudaEventSynchronize(multiclass_done_event_));
     cuda_oblivious_trainer_->FinalizeWholeDevice(state->oblivious_state, state->tree.get(), exec_stream);
     if (state->honest_for_this_tree) {
+      const bool det_order =
+          (config_->deterministic || FalcataPlan::Get().nonquant_deterministic) &&
+          state->tree->num_leaves() <= (1 << 16);
       cuda_data_partition_->PartitionFromLeafMap(
-          state->tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_);
+          state->tree->num_leaves(), exec_stream, &leaf_num_data_, &leaf_data_start_,
+          /*keep_row_order=*/det_order);
       oblivious_partition_deferred_ = false;
       ApplyHonestReestimateCUDA(state->tree.get(), exec_stream);
     } else {
@@ -12614,9 +12626,13 @@ void CUDASingleGPUTreeLearner::EnsureObliviousPartitionMaterialized() const {
     return;
   }
   cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
+  const bool keep_row_order =
+      GrowsObliviousVectorTrees() ||
+      ((config_->deterministic || FalcataPlan::Get().nonquant_deterministic) &&
+       oblivious_partition_num_leaves_ <= (1 << 16));
   cuda_data_partition_->PartitionFromLeafMap(
       oblivious_partition_num_leaves_, exec_stream, &leaf_num_data_, &leaf_data_start_,
-      /*keep_row_order=*/GrowsObliviousVectorTrees());
+      /*keep_row_order=*/keep_row_order);
   oblivious_partition_deferred_ = false;
 }
 
@@ -12885,6 +12901,26 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const Objective
   }
 }
 
+void LaunchAccumulateBreimanBinaryStatsCUDA(const data_size_t* data_indices,
+                                            const data_size_t* leaf_data_start,
+                                            const data_size_t* leaf_num_data,
+                                            const label_t* labels,
+                                            const label_t* weights,
+                                            const uint8_t* row_mult,
+                                            int num_leaves,
+                                            double label_w_neg,
+                                            double label_w_pos,
+                                            cudaStream_t stream,
+                                            double* out_stats);
+
+void LaunchFinalizeBreimanBinaryLeavesCUDA(const double* stats,
+                                           int num_leaves,
+                                           double safe_prior,
+                                           double safe_alpha,
+                                           double inv_sig,
+                                           cudaStream_t stream,
+                                           double* out_leaf_values);
+
 void LaunchRenewTreeOutputBreimanBinaryCUDA(const data_size_t* data_indices,
                                             const data_size_t* leaf_data_start,
                                             const data_size_t* leaf_num_data,
@@ -12940,23 +12976,48 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputBreimanBinary(Tree* tree,
   const bool row_mult_ready = (row_mult == nullptr || cuda_row_mult != nullptr);
   if (d_labels != nullptr && weights_ready && row_mult_ready &&
       total_num_data == num_data_ && Network::num_machines() <= 1 &&
-      nccl_communicator_ == nullptr &&
       cuda_tree->cuda_leaf_value_ref() != nullptr) {
     const cudaStream_t stream = multiclass_exec_stream();
-    LaunchRenewTreeOutputBreimanBinaryCUDA(
-        cuda_data_partition_->cuda_data_indices(),
-        cuda_data_partition_->cuda_leaf_data_start(),
-        cuda_data_partition_->cuda_leaf_num_data(),
-        d_labels, d_weights, cuda_row_mult, n_leaves,
-        safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos,
-        stream, cuda_tree->cuda_leaf_value_ref());
-    if (stream != nullptr) {
-      cuda_tree->SyncLeafValuesToHostOnStream(stream);
-      SynchronizeCUDAStream(stream, __FILE__, __LINE__);
-    } else {
-      cuda_tree->SyncLeafOutputFromCUDAToHost();
+#ifdef USE_NCCL
+    if (nccl_communicator_ != nullptr) {
+      CUDAVector<double> d_stats(static_cast<size_t>(2 * n_leaves));
+      LaunchAccumulateBreimanBinaryStatsCUDA(
+          cuda_data_partition_->cuda_data_indices(),
+          cuda_data_partition_->cuda_leaf_data_start(),
+          cuda_data_partition_->cuda_leaf_num_data(),
+          d_labels, d_weights, cuda_row_mult, n_leaves,
+          label_w_neg, label_w_pos, stream, d_stats.RawData());
+      NCCLAllReduce<double>(d_stats.RawDataReadOnly(), d_stats.RawData(),
+                            static_cast<size_t>(2 * n_leaves), ncclFloat64, ncclSum,
+                            nccl_communicator_, stream);
+      LaunchFinalizeBreimanBinaryLeavesCUDA(
+          d_stats.RawDataReadOnly(), n_leaves, safe_prior, safe_alpha, inv_sig,
+          stream, cuda_tree->cuda_leaf_value_ref());
+      if (stream != nullptr) {
+        cuda_tree->SyncLeafValuesToHostOnStream(stream);
+        SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+      } else {
+        cuda_tree->SyncLeafOutputFromCUDAToHost();
+      }
+      return;
     }
-    return;
+#endif  // USE_NCCL
+    if (nccl_communicator_ == nullptr) {
+      LaunchRenewTreeOutputBreimanBinaryCUDA(
+          cuda_data_partition_->cuda_data_indices(),
+          cuda_data_partition_->cuda_leaf_data_start(),
+          cuda_data_partition_->cuda_leaf_num_data(),
+          d_labels, d_weights, cuda_row_mult, n_leaves,
+          safe_prior, safe_alpha, inv_sig, label_w_neg, label_w_pos,
+          stream, cuda_tree->cuda_leaf_value_ref());
+      if (stream != nullptr) {
+        cuda_tree->SyncLeafValuesToHostOnStream(stream);
+        SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+      } else {
+        cuda_tree->SyncLeafOutputFromCUDAToHost();
+      }
+      return;
+    }
   }
 
   std::vector<uint8_t> h_row_mult_fallback;
@@ -13274,6 +13335,7 @@ void CUDASingleGPUTreeLearner::PrepareResetByLeafPred() const {
                "wide_bynode_histograms) does not support refitting; refit without these parameters or use device_type=cpu");
   }
   // ResetByLeafPred replaces only the map; smoothed refit can still read the prior index bytes.
+  cuda_honest_est_active_ = false;
   seq_eval_deferred_leaf_map_ = false;
   seq_eval_deferred_num_leaves_ = 0;
   oblivious_partition_deferred_ = false;
@@ -13291,6 +13353,11 @@ Tree* CUDASingleGPUTreeLearner::FitByPartition(const Tree* old_tree, const std::
     RefitLinearCUDA(static_cast<CUDATree*>(tree), *leaf_pred, gradients, hessians);
     last_tree_is_linear_ = true;
   }
+  // ResetByLeafPred / ResetByDeviceLeafPred only populated the row -> leaf map; defer per-leaf index window
+  // materialization so post-refit consumers (e.g. RenewTreeOutputBreimanBinary) get exact leaf windows on demand
+  // while ordinary refits pay zero PartitionFromLeafMap overhead.
+  oblivious_partition_deferred_ = true;
+  oblivious_partition_num_leaves_ = tree->num_leaves();
   return tree;
 }
 

@@ -570,11 +570,15 @@ class RF : public GBDT {
 
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override {
     SyncTrainScore();
+    ResetForest(true);
+    breiman_stats_cached_ = false;
     GBDT::RefitTree(tree_leaf_prediction, nrow, ncol);
   }
 
   void RefitTreeShared(RefitLeaves* leaves) override {
     SyncTrainScore();
+    ResetForest(true);
+    breiman_stats_cached_ = false;
     GBDT::RefitTreeShared(leaves);
   }
 
@@ -1410,9 +1414,12 @@ class RF : public GBDT {
     const label_t* labels = train_data_->metadata().label();
     const label_t* weights = train_data_->metadata().weights();
     const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
-    // Cache class weights and weighted training positive rate once per (train_data_, base_rm, is_unbalance, scale_pos_weight)
+    const uint64_t field_version = train_data_->field_version();
+    // Cache class weights and weighted training positive rate once per
+    // (train_data_, field_version, base_rm, is_unbalance, scale_pos_weight)
     // so we neither recount all n rows per tree nor depend on boost_from_average / init_scores_.
     if (!breiman_stats_cached_ || breiman_stats_rm_ptr_ != base_rm || breiman_stats_data_ != train_data_ ||
+        breiman_stats_field_version_ != field_version ||
         breiman_stats_unbal_ != config_->is_unbalance || breiman_stats_spw_ != config_->scale_pos_weight) {
       double w_neg = 1.0;
       double w_pos = 1.0;
@@ -1456,8 +1463,10 @@ class RF : public GBDT {
       breiman_w_neg_ = w_neg;
       breiman_w_pos_ = w_pos;
       breiman_prior_ = (wp_den > 0.0) ? (wp_num / wp_den) : 0.5;
+      breiman_const_class_ = (cnt_pos <= 0.0 || cnt_neg <= 0.0);
       breiman_stats_rm_ptr_ = base_rm;
       breiman_stats_data_ = train_data_;
+      breiman_stats_field_version_ = field_version;
       breiman_stats_unbal_ = config_->is_unbalance;
       breiman_stats_spw_ = config_->scale_pos_weight;
       breiman_stats_cached_ = true;
@@ -1504,15 +1513,82 @@ class RF : public GBDT {
   mutable bool breiman_stats_cached_ = false;
   mutable const uint8_t* breiman_stats_rm_ptr_ = nullptr;
   mutable const Dataset* breiman_stats_data_ = nullptr;
+  mutable uint64_t breiman_stats_field_version_ = 0;
   mutable bool breiman_stats_unbal_ = false;
   mutable double breiman_stats_spw_ = 1.0;
   mutable double breiman_w_neg_ = 1.0;
   mutable double breiman_w_pos_ = 1.0;
   mutable double breiman_prior_ = 0.5;
+  mutable bool breiman_const_class_ = false;
 
  protected:
   double RefitTreeBias(int tree_id) const override {
+    if (IsBreimanBinaryRF()) {
+      return 0.0;
+    }
     return (tree_id >= 0 && static_cast<size_t>(tree_id) < init_scores_.size()) ? init_scores_[tree_id] : 0.0;
+  }
+
+  bool ApplyRefitTreePostProcess(const Tree* old_tree, Tree* new_tree, int tree_id) override {
+    if (!IsBreimanBinaryRF() || new_tree == nullptr || new_tree->num_leaves() <= 0) {
+      return false;
+    }
+    EnsureBreimanStats();
+    const double d = config_->refit_decay_rate;
+    const bool const_class =
+        breiman_const_class_ ||
+        (tree_id >= 0 && static_cast<size_t>(tree_id) < class_need_train_.size() && !class_need_train_[tree_id]);
+    if (const_class) {
+      // Mirror RF::TrainOneIter constant-class handling: a single-class dataset carries BoostFromScore
+      // rather than the Breiman probability clamp.
+      const double const_val =
+          (objective_function_ != nullptr) ? objective_function_->BoostFromScore(tree_id) : 0.0;
+      for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
+        new_tree->SetLeafOutput(leaf, d * old_tree->LeafOutput(leaf) + (1.0 - d) * const_val);
+      }
+      #ifdef USE_CUDA
+      if (new_tree->is_cuda_tree()) {
+        static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
+      }
+      #endif  // USE_CUDA
+      return true;
+    }
+    const label_t* labels = train_data_->metadata().label();
+    const label_t* weights = train_data_->metadata().weights();
+    const uint8_t* base_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+    const uint8_t* cuda_base_rm = nullptr;
+    #ifdef USE_CUDA
+    if (new_tree->is_cuda_tree() && data_sample_strategy_ != nullptr) {
+      cuda_base_rm = data_sample_strategy_->cuda_row_mult();
+    }
+    #endif  // USE_CUDA
+    const double sig = static_cast<double>(config_->sigmoid);
+    tree_learner_->RenewTreeOutputBreimanBinary(
+        new_tree, labels, weights, (cuda_base_rm != nullptr) ? nullptr : base_rm,
+        breiman_prior_, config_->rf_leaf_smoothing, sig, breiman_w_neg_, breiman_w_pos_,
+        num_data_, nullptr, num_data_, cuda_base_rm);
+    if (d != 0.0) {
+      for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
+        const double old_out = old_tree->LeafOutput(leaf);
+        const double breiman_out = new_tree->LeafOutput(leaf);
+        new_tree->SetLeafOutput(leaf, d * old_out + (1.0 - d) * breiman_out);
+      }
+      #ifdef USE_CUDA
+      if (new_tree->is_cuda_tree()) {
+        static_cast<CUDATree*>(new_tree)->SyncLeafOutputFromHostToCUDA();
+      }
+      #endif  // USE_CUDA
+    }
+    return true;
+  }
+
+  void FinalizeRefitTrees(int num_iterations) override {
+    if (num_iterations > 1) {
+      const double scale = 1.0 / static_cast<double>(num_iterations);
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        ScaleTreeScore(train_score_updater_.get(), cur_tree_id, scale);
+      }
+    }
   }
 
   double RFInitScore(int class_id) const {

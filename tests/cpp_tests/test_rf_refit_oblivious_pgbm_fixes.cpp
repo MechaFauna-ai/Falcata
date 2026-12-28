@@ -1,0 +1,482 @@
+/*!
+ * Copyright (c) 2026 The Falcata developers. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for
+ * license information.
+ */
+
+#include <gtest/gtest.h>
+
+#include <Falcata/c_api.h>
+
+#ifdef USE_CUDA
+#include <cuda_runtime_api.h>
+#endif  // USE_CUDA
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+std::vector<double> PredictVector(BoosterHandle booster, const std::vector<double>& x,
+                                  int32_t nrow, int32_t ncol, int predict_type) {
+  int64_t out_len = 0;
+  std::vector<double> out(static_cast<size_t>(nrow), 0.0);
+  EXPECT_EQ(FLC_BoosterPredictForMat(booster, x.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
+                                     predict_type, 0, -1, "", &out_len, out.data()),
+            0);
+  out.resize(static_cast<size_t>(out_len));
+  return out;
+}
+
+std::vector<int32_t> PredictLeafMatrix(BoosterHandle booster, const std::vector<double>& x,
+                                       int32_t nrow, int32_t ncol, int32_t* out_ntrees) {
+  int n_trees = 0;
+  EXPECT_EQ(FLC_BoosterNumberOfTotalModel(booster, &n_trees), 0);
+  *out_ntrees = n_trees;
+  std::vector<double> raw_leaf(static_cast<size_t>(nrow) * static_cast<size_t>(n_trees), 0.0);
+  int64_t out_len = 0;
+  EXPECT_EQ(FLC_BoosterPredictForMat(booster, x.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
+                                     C_API_PREDICT_LEAF_INDEX, 0, -1, "", &out_len, raw_leaf.data()),
+            0);
+  EXPECT_EQ(out_len, static_cast<int64_t>(nrow) * static_cast<int64_t>(n_trees));
+  std::vector<int32_t> leaves(static_cast<size_t>(out_len), 0);
+  for (size_t i = 0; i < leaves.size(); ++i) {
+    leaves[i] = static_cast<int32_t>(raw_leaf[i]);
+  }
+  return leaves;
+}
+
+#ifdef USE_CUDA
+bool HasCUDADevice() {
+  int count = 0;
+  return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+std::string SaveModelString(BoosterHandle booster) {
+  int64_t out_len = 0;
+  EXPECT_EQ(FLC_BoosterSaveModelToString(booster, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &out_len, nullptr), 0);
+  std::string buf(static_cast<size_t>(out_len), '\0');
+  EXPECT_EQ(FLC_BoosterSaveModelToString(booster, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT,
+                                         out_len, &out_len, &buf[0]),
+            0);
+  auto pos = buf.find("parameters:");
+  if (pos != std::string::npos) {
+    buf.resize(pos);
+  }
+  return buf;
+}
+#endif  // USE_CUDA
+
+void RunRFRefitAveragedTrainScore(const char* device_type) {
+  constexpr int32_t kN = 600;
+  constexpr int32_t kP = 6;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  uint64_t state = 0x1419ABCDEF012345ULL;
+  auto next_normal = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 4.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = next_normal();
+    }
+    const double x0 = x[static_cast<size_t>(i) * kP + 0];
+    const double x1 = x[static_cast<size_t>(i) * kP + 1];
+    const double x2 = x[static_cast<size_t>(i) * kP + 2];
+    y[i] = static_cast<float>(x0 + x1 * x2 + 10.0);
+  }
+
+  const std::string params = std::string(
+      "boosting=rf objective=regression metric=l2 feature_fraction=0.6 verbosity=-1 seed=1 num_threads=2 device_type=")
+      + device_type;
+  DatasetHandle dtrain = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, params.c_str(), nullptr, &dtrain), 0);
+  ASSERT_EQ(FLC_DatasetSetField(dtrain, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  BoosterHandle booster = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(dtrain, params.c_str(), &booster), 0);
+  int is_finished = 0;
+  for (int it = 0; it < 6; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &is_finished), 0);
+  }
+
+  int32_t n_trees = 0;
+  std::vector<int32_t> leaves = PredictLeafMatrix(booster, x, kN, kP, &n_trees);
+  ASSERT_EQ(n_trees, 6);
+
+  // Refit in-place on the trained RF booster (tests both ResetToInitScore and RF score averaging).
+  ASSERT_EQ(FLC_BoosterResetParameter(booster, (params + " refit_decay_rate=0.0").c_str()), 0);
+  ASSERT_EQ(FLC_BoosterRefit(booster, leaves.data(), kN, n_trees), 0);
+
+  double eval_res = 0.0;
+  int eval_len = 0;
+  ASSERT_EQ(FLC_BoosterGetEval(booster, 0, &eval_len, &eval_res), 0);
+  ASSERT_EQ(eval_len, 1);
+
+  std::vector<double> pred = PredictVector(booster, x, kN, kP, C_API_PREDICT_NORMAL);
+  double l2 = 0.0;
+  for (int32_t i = 0; i < kN; ++i) {
+    const double diff = pred[i] - static_cast<double>(y[i]);
+    l2 += diff * diff;
+  }
+  l2 /= static_cast<double>(kN);
+  EXPECT_NEAR(eval_res, l2, 1e-6);
+
+  // One additional boosting round after refit must continue averaging cleanly.
+  ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &is_finished), 0);
+  ASSERT_EQ(FLC_BoosterGetEval(booster, 0, &eval_len, &eval_res), 0);
+  pred = PredictVector(booster, x, kN, kP, C_API_PREDICT_NORMAL);
+  l2 = 0.0;
+  for (int32_t i = 0; i < kN; ++i) {
+    const double diff = pred[i] - static_cast<double>(y[i]);
+    l2 += diff * diff;
+  }
+  l2 /= static_cast<double>(kN);
+  EXPECT_NEAR(eval_res, l2, 1e-6);
+
+  ASSERT_EQ(FLC_BoosterFree(booster), 0);
+  ASSERT_EQ(FLC_DatasetFree(dtrain), 0);
+}
+
+void RunRFBreimanRefit(const char* device_type, bool boost_from_average) {
+  constexpr int32_t kN = 800;
+  constexpr int32_t kP = 6;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  std::vector<float> y2(kN);
+  uint64_t state = 0x1420FEDCBA987654ULL;
+  auto next_normal = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 4.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = next_normal();
+    }
+    const double x0 = x[static_cast<size_t>(i) * kP + 0];
+    const double x1 = x[static_cast<size_t>(i) * kP + 1];
+    const double x2 = x[static_cast<size_t>(i) * kP + 2];
+    y[i] = (x0 + x1 * x2 > 0.6) ? 1.0f : 0.0f;
+    y2[i] = (x0 - x2 > 0.0) ? 1.0f : 0.0f;
+  }
+
+  const std::string base_params =
+      std::string("boosting=rf objective=binary metric=binary_logloss feature_fraction=0.6 ") +
+      "rf_breiman_leaves=true rf_leaf_smoothing=1.5 deterministic=true verbosity=-1 seed=1 num_threads=2 " +
+      "boost_from_average=" + (boost_from_average ? "true" : "false") + " device_type=" + device_type;
+
+  DatasetHandle dtrain = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, base_params.c_str(), nullptr, &dtrain), 0);
+  ASSERT_EQ(FLC_DatasetSetField(dtrain, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  BoosterHandle forest = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(dtrain, base_params.c_str(), &forest), 0);
+  int is_finished = 0;
+  for (int it = 0; it < 10; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(forest, &is_finished), 0);
+  }
+  const std::vector<double> orig_raw = PredictVector(forest, x, kN, kP, C_API_PREDICT_RAW_SCORE);
+  int32_t n_trees = 0;
+  const std::vector<int32_t> leaves = PredictLeafMatrix(forest, x, kN, kP, &n_trees);
+
+  // RefitMany with decay_rate=0.0 on [y, y2]: target 0 reproduces exact trained Breiman leaves!
+  std::vector<float> targets(static_cast<size_t>(kN) * 2);
+  std::copy(y.begin(), y.end(), targets.begin());
+  std::copy(y2.begin(), y2.end(), targets.begin() + kN);
+  std::vector<BoosterHandle> many0(2, nullptr);
+  ASSERT_EQ(FLC_BoosterRefitMany(forest, leaves.data(), kN, n_trees, dtrain,
+                                 (base_params + " refit_decay_rate=0.0").c_str(),
+                                 targets.data(), 2, many0.data()),
+            0);
+  const std::vector<double> ref0_y = PredictVector(many0[0], x, kN, kP, C_API_PREDICT_RAW_SCORE);
+  const std::vector<double> ref0_y2 = PredictVector(many0[1], x, kN, kP, C_API_PREDICT_RAW_SCORE);
+  for (int32_t i = 0; i < kN; ++i) {
+    EXPECT_NEAR(ref0_y[i], orig_raw[i], 1e-11);
+  }
+
+  // RefitMany with decay_rate=0.4 on y2 must match linear blend 0.4 * orig + 0.6 * ref0_y2.
+  std::vector<BoosterHandle> many_blend(1, nullptr);
+  ASSERT_EQ(FLC_BoosterRefitMany(forest, leaves.data(), kN, n_trees, dtrain,
+                                 (base_params + " refit_decay_rate=0.4").c_str(),
+                                 y2.data(), 1, many_blend.data()),
+            0);
+  const std::vector<double> blend_raw = PredictVector(many_blend[0], x, kN, kP, C_API_PREDICT_RAW_SCORE);
+  for (int32_t i = 0; i < kN; ++i) {
+    EXPECT_NEAR(blend_raw[i], 0.4 * orig_raw[i] + 0.6 * ref0_y2[i], 1e-11);
+  }
+
+  // RefitMany with decay_rate=1.0 on y2 preserves old leaves identically.
+  std::vector<BoosterHandle> many1(1, nullptr);
+  ASSERT_EQ(FLC_BoosterRefitMany(forest, leaves.data(), kN, n_trees, dtrain,
+                                 (base_params + " refit_decay_rate=1.0").c_str(),
+                                 y2.data(), 1, many1.data()),
+            0);
+  const std::vector<double> ref1_raw = PredictVector(many1[0], x, kN, kP, C_API_PREDICT_RAW_SCORE);
+  for (int32_t i = 0; i < kN; ++i) {
+    EXPECT_DOUBLE_EQ(ref1_raw[i], orig_raw[i]);
+  }
+
+  for (BoosterHandle h : many0) {
+    ASSERT_EQ(FLC_BoosterFree(h), 0);
+  }
+  ASSERT_EQ(FLC_BoosterFree(many_blend[0]), 0);
+  ASSERT_EQ(FLC_BoosterFree(many1[0]), 0);
+  ASSERT_EQ(FLC_BoosterFree(forest), 0);
+  ASSERT_EQ(FLC_DatasetFree(dtrain), 0);
+}
+
+void RunRFInPlaceRefitMidBagWindow(const char* device_type) {
+  constexpr int32_t kN = 500;
+  constexpr int32_t kP = 5;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  uint64_t state = 0x51A7B3C9D1E2F3A4ULL;
+  auto next_normal = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 4.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = next_normal();
+    }
+    y[i] = static_cast<float>(x[static_cast<size_t>(i) * kP + 0] - 0.5 * x[static_cast<size_t>(i) * kP + 1] + 5.0);
+  }
+  const std::string params = std::string(
+      "boosting=rf objective=regression metric=l2 bagging_fraction=0.5 bagging_freq=5 "
+      "verbosity=-1 seed=3 num_threads=2 device_type=") + device_type;
+  DatasetHandle dtrain = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, params.c_str(), nullptr, &dtrain), 0);
+  ASSERT_EQ(FLC_DatasetSetField(dtrain, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  BoosterHandle booster = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(dtrain, params.c_str(), &booster), 0);
+  int is_finished = 0;
+  // Train 2 iterations (mid-window for bagging_freq=5).
+  for (int it = 0; it < 2; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &is_finished), 0);
+  }
+  int32_t n_trees = 0;
+  std::vector<int32_t> leaves = PredictLeafMatrix(booster, x, kN, kP, &n_trees);
+  ASSERT_EQ(FLC_BoosterResetParameter(booster, (params + " refit_decay_rate=0.0").c_str()), 0);
+  ASSERT_EQ(FLC_BoosterRefit(booster, leaves.data(), kN, n_trees), 0);
+
+  // Mid-window continued update must preserve the active bag and keep eval_train == predict L2.
+  ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &is_finished), 0);
+  double eval_res = 0.0;
+  int eval_len = 0;
+  ASSERT_EQ(FLC_BoosterGetEval(booster, 0, &eval_len, &eval_res), 0);
+  const std::vector<double> pred = PredictVector(booster, x, kN, kP, C_API_PREDICT_NORMAL);
+  double l2 = 0.0;
+  for (int32_t i = 0; i < kN; ++i) {
+    const double diff = pred[i] - static_cast<double>(y[i]);
+    l2 += diff * diff;
+  }
+  l2 /= static_cast<double>(kN);
+  EXPECT_NEAR(eval_res, l2, 1e-6);
+
+  ASSERT_EQ(FLC_BoosterFree(booster), 0);
+  ASSERT_EQ(FLC_DatasetFree(dtrain), 0);
+}
+
+TEST(RFRefitFixes, AveragedTrainScoreAfterRefitAndUpdateCPU) {
+  RunRFRefitAveragedTrainScore("cpu");
+  RunRFInPlaceRefitMidBagWindow("cpu");
+}
+
+TEST(RFRefitFixes, BreimanBinaryLeavesPreservedOnRefitCPU) {
+  RunRFBreimanRefit("cpu", false);
+  RunRFBreimanRefit("cpu", true);
+}
+
+TEST(ObliviousWeightedExactCounts, CPUScalarObliviousMatchesNoMinimumsAccuracy) {
+  constexpr int32_t kN = 1000;
+  constexpr int32_t kP = 4;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  std::vector<float> w(kN);
+  uint64_t state = 0x1403123456789ABCULL;
+  auto next_u01 = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    x[static_cast<size_t>(i) * kP + 0] = static_cast<double>(static_cast<int>(next_u01() * 25.0));
+    x[static_cast<size_t>(i) * kP + 1] = static_cast<double>(static_cast<int>(next_u01() * 25.0));
+    x[static_cast<size_t>(i) * kP + 2] = (next_u01() - 0.5) * 4.0;
+    x[static_cast<size_t>(i) * kP + 3] = (next_u01() - 0.5) * 4.0;
+    y[i] = static_cast<float>(std::sin(2.0 * x[static_cast<size_t>(i) * kP + 0]) +
+                              1.5 * x[static_cast<size_t>(i) * kP + 2] -
+                              0.8 * x[static_cast<size_t>(i) * kP + 3]);
+    w[i] = static_cast<float>(0.1 + 3.0 * next_u01());
+  }
+
+  auto fit_and_eval = [&](const std::string& extra) -> std::vector<double> {
+    const std::string p =
+        "objective=regression tree_growth=oblivious max_depth=5 learning_rate=1.0 "
+        "min_data_in_bin=1 quant_mode=none num_threads=2 verbosity=-1 " + extra;
+    DatasetHandle ds = nullptr;
+    EXPECT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, p.c_str(), nullptr, &ds), 0);
+    EXPECT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+    EXPECT_EQ(FLC_DatasetSetField(ds, "weight", w.data(), kN, C_API_DTYPE_FLOAT32), 0);
+    BoosterHandle b = nullptr;
+    EXPECT_EQ(FLC_BoosterCreate(ds, p.c_str(), &b), 0);
+    int fin = 0;
+    EXPECT_EQ(FLC_BoosterUpdateOneIter(b, &fin), 0);
+    auto pred = PredictVector(b, x, kN, kP, C_API_PREDICT_NORMAL);
+    EXPECT_EQ(FLC_BoosterFree(b), 0);
+    EXPECT_EQ(FLC_DatasetFree(ds), 0);
+    return pred;
+  };
+
+  const std::vector<double> cpu_pred = fit_and_eval("device_type=cpu");
+  const std::vector<double> cpu_nomin = fit_and_eval("device_type=cpu min_data_in_leaf=0 min_sum_hessian_in_leaf=0");
+  auto weighted_mse = [&](const std::vector<double>& pred) -> double {
+    double num = 0.0;
+    double den = 0.0;
+    for (int32_t i = 0; i < kN; ++i) {
+      const double d = pred[i] - static_cast<double>(y[i]);
+      num += static_cast<double>(w[i]) * d * d;
+      den += static_cast<double>(w[i]);
+    }
+    return num / den;
+  };
+  // Exact bin counts prevent false min_data_in_leaf rejection on weighted one-sided splits.
+  EXPECT_LT(weighted_mse(cpu_pred), weighted_mse(cpu_nomin) * 1.05);
+
+#ifdef USE_CUDA
+  if (HasCUDADevice()) {
+    const std::vector<double> cuda_pred =
+        fit_and_eval("device_type=cuda cuda_plan=auto,nonquant_deterministic:on");
+    for (int32_t i = 0; i < kN; ++i) {
+      EXPECT_NEAR(cpu_pred[i], cuda_pred[i], 1e-5);
+    }
+  }
+#endif  // USE_CUDA
+}
+
+#ifdef USE_CUDA
+TEST(RFRefitFixes, AveragedTrainScoreAfterRefitAndUpdateCUDA) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  RunRFRefitAveragedTrainScore("cuda");
+  RunRFInPlaceRefitMidBagWindow("cuda");
+}
+
+TEST(RFRefitFixes, BreimanBinaryLeavesPreservedOnRefitCUDA) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  RunRFBreimanRefit("cuda", false);
+  RunRFBreimanRefit("cuda", true);
+}
+
+TEST(RFRefitFixes, InPlaceRefitAfterHonestTrainingCUDA) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  constexpr int32_t kN = 400;
+  constexpr int32_t kP = 4;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  uint64_t state = 0x778899AABBCCDDEEULL;
+  auto next_v = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 4.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = next_v();
+    }
+    y[i] = static_cast<float>(x[static_cast<size_t>(i) * kP + 0] + 0.5 * x[static_cast<size_t>(i) * kP + 1]);
+  }
+  const char* params =
+      "boosting=gbdt objective=regression metric=l2 honest=true honest_fraction=0.5 "
+      "device_type=cuda verbosity=-1 seed=1";
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, params, nullptr, &ds), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+  BoosterHandle booster = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds, params, &booster), 0);
+  int fin = 0;
+  for (int it = 0; it < 3; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &fin), 0);
+  }
+  int32_t n_trees = 0;
+  const std::vector<int32_t> leaves = PredictLeafMatrix(booster, x, kN, kP, &n_trees);
+  ASSERT_EQ(FLC_BoosterRefit(booster, leaves.data(), kN, n_trees), 0);
+
+  double eval_res = 0.0;
+  int eval_len = 0;
+  ASSERT_EQ(FLC_BoosterGetEval(booster, 0, &eval_len, &eval_res), 0);
+  const std::vector<double> pred = PredictVector(booster, x, kN, kP, C_API_PREDICT_NORMAL);
+  double l2 = 0.0;
+  for (int32_t i = 0; i < kN; ++i) {
+    const double d = pred[i] - static_cast<double>(y[i]);
+    l2 += d * d;
+  }
+  l2 /= static_cast<double>(kN);
+  EXPECT_NEAR(eval_res, l2, 1e-6);
+
+  ASSERT_EQ(FLC_BoosterFree(booster), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
+TEST(CUDAObliviousPGBMDet, DeterministicLeafVarianceRepeatsBitIdentically) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  constexpr int32_t kN = 40000;
+  constexpr int32_t kP = 6;
+  std::vector<float> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  uint64_t state = 0x1404DEADBEEF0001ULL;
+  auto next_val = [&]() -> float {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return static_cast<float>(static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 4.0f;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    float s = 0.0f;
+    for (int32_t j = 0; j < kP; ++j) {
+      const float v = next_val();
+      x[static_cast<size_t>(i) * kP + j] = v;
+      s += (static_cast<float>(j + 1) * 0.25f) * v;
+    }
+    y[i] = s + 0.5f * next_val();
+  }
+
+  const char* params =
+      "objective=regression device_type=cuda tree_growth=oblivious max_depth=6 num_leaves=64 "
+      "pgbm_leaf_variance=true deterministic=true verbosity=-1 seed=1";
+  std::set<std::string> unique_models;
+  for (int run = 0; run < 5; ++run) {
+    DatasetHandle ds = nullptr;
+    ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT32, kN, kP, 1, params, nullptr, &ds), 0);
+    ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+    BoosterHandle booster = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, params, &booster), 0);
+    int fin = 0;
+    for (int it = 0; it < 4; ++it) {
+      ASSERT_EQ(FLC_BoosterUpdateOneIter(booster, &fin), 0);
+    }
+    std::string model_str = SaveModelString(booster);
+    ASSERT_NE(model_str.find("leaf_var="), std::string::npos);
+    unique_models.insert(std::move(model_str));
+    ASSERT_EQ(FLC_BoosterFree(booster), 0);
+    ASSERT_EQ(FLC_DatasetFree(ds), 0);
+  }
+  EXPECT_EQ(unique_models.size(), 1u);
+}
+#endif  // USE_CUDA
+
+}  // namespace

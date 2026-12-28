@@ -997,6 +997,8 @@ void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int n
   } else {
     CopyFromHostToCUDADevice<int>(cuda_data_index_to_leaf_index_.RawData(), leaf_pred.data(), leaf_pred.size(), __FILE__, __LINE__);
   }
+  use_bagging_ = false;
+  num_used_indices_ = num_data_;
   num_leaves_ = num_leaves;
   cur_num_leaves_ = num_leaves;
 }
@@ -1009,6 +1011,8 @@ void CUDADataPartition::ResetByDeviceLeafPred(const int* cuda_leaf_pred, size_t 
     num_data_ = num_data;
   }
   LaunchGatherLeafPred(cuda_leaf_pred, stride, num_data);
+  use_bagging_ = false;
+  num_used_indices_ = num_data_;
   num_leaves_ = num_leaves;
   cur_num_leaves_ = num_leaves;
 }
