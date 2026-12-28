@@ -6,6 +6,7 @@
 #include <Falcata/ranger_forest.h>
 #include <Falcata/utils/log.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -173,7 +174,20 @@ void Validate(const RangerForestModel& m) {
   Check(m.num_bins.size() == p && m.is_categorical.size() == p && m.bin_offsets.size() == p + 1, "bad bin metadata");
   Check(m.bin_offsets.front() == 0 && static_cast<size_t>(m.bin_offsets.back()) == m.bin_bounds.size(),
         "bad bin offsets");
+  // Validate the complete offset sequence first so every bin_bounds[off + k] read below is in bounds.
   for (size_t f = 0; f < p; ++f) Check(m.bin_offsets[f] <= m.bin_offsets[f + 1], "bad bin offsets");
+  for (size_t f = 0; f < p; ++f) {
+    if (m.is_categorical[f] != 0u) {
+      const int32_t off = m.bin_offsets[f];
+      const int32_t n_cats = m.bin_offsets[f + 1] - off;
+      Check(n_cats < static_cast<int32_t>(kRangerMissingBin), "too many categories");
+      for (int32_t k = 0; k < n_cats; ++k) {
+        const double v = m.bin_bounds[static_cast<size_t>(off + k)];
+        Check(std::isfinite(v), "non-finite category bound");
+        if (k > 0) Check(m.bin_bounds[static_cast<size_t>(off + k - 1)] < v, "unsorted category bounds");
+      }
+    }
+  }
   Check(m.importance_raw.size() == p && m.importance_normalized.size() == p, "bad importances");
   Check(m.local_importance.empty() || m.local_importance.size() == n * p, "bad local importances");
   Check(m.oob_predictions.size() == n * dim, "bad out-of-bag predictions");
@@ -190,8 +204,16 @@ void Validate(const RangerForestModel& m) {
       Check(valid_child(t.left_child[i]) && valid_child(t.right_child[i]), "bad child");
       Check(t.split_feature[i] >= 0 && t.split_feature[i] < m.n_features, "bad split feature");
       if (t.is_cat_split[i] != 0u) {
+        Check(m.is_categorical[static_cast<size_t>(t.split_feature[i])] != 0u, "categorical split on numeric feature");
         Check(t.cat_mask_offset[i] >= 0 && static_cast<size_t>(t.cat_mask_offset[i]) + 4 <= t.cat_bitsets.size(),
               "bad category set");
+      } else if (m.is_categorical[static_cast<size_t>(t.split_feature[i])] != 0u) {
+        const size_t f = static_cast<size_t>(t.split_feature[i]);
+        const int32_t off = m.bin_offsets[f];
+        const int32_t n_cats = m.bin_offsets[f + 1] - off;
+        Check(static_cast<int32_t>(t.split_bin[i]) < n_cats, "bad categorical split bin");
+        Check(t.split_threshold[i] == m.bin_bounds[static_cast<size_t>(off + t.split_bin[i])],
+              "categorical split threshold mismatch");
       }
     }
     if (m.params.quantreg != 0 && is_reg) {

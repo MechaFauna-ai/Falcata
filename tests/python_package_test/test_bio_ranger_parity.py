@@ -2,6 +2,7 @@
 """Tests for Feature 2: ranger parity for Random Forests (CPU & CUDA)."""
 
 import os
+import pickle
 import shutil
 import subprocess
 
@@ -383,3 +384,139 @@ def test_ranger_r_reference_parity(tmp_path) -> None:
     )
     rho = float(spearmanr(f_imp, r_imp).statistic)
     assert rho > 0.95, f"Importance Spearman vs R ranger too low: {rho:.4f}"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("mode", ["ignore", "order"])
+def test_ranger_highcard_categorical_leaf_routing_and_serialization(device: str, mode: str) -> None:
+    """Issue #1323: >254 categories with ignore/order must route identically in training and prediction."""
+    rng = np.random.default_rng(0)
+    n = 3000
+    X = np.c_[rng.integers(0, 300, n), rng.normal(size=n)].astype(np.float32)
+    y = ((X[:, 0] % 7) + 0.1 * rng.normal(size=n)).astype(np.float32)
+
+    m = flc.ranger(
+        X,
+        y,
+        num_trees=1,
+        replace=False,
+        sample_fraction=1.0,
+        min_node_size=1,
+        mtry=2,
+        categorical_features=[0],
+        respect_unordered_factors=mode,
+        seed=42,
+        device=device,
+    )
+    tree = m.tree_info(0)
+    leaves = m.apply(X)[:, 0]
+    routed = np.bincount(leaves, minlength=len(tree["left_child"]))
+    leaf_mask = tree["left_child"] < 0
+    misrouted = int(np.abs(routed[leaf_mask] - tree["leaf_count"][leaf_mask]).sum() // 2)
+    assert misrouted == 0, f"device={device} mode={mode}: {misrouted} rows misrouted"
+
+    # Per-leaf means must match stored predictions exactly.
+    preds = m.predict(X)
+    for lid in np.flatnonzero(leaf_mask):
+        rows_in_leaf = leaves == lid
+        assert int(rows_in_leaf.sum()) == int(tree["leaf_count"][lid])
+        if rows_in_leaf.any():
+            np.testing.assert_allclose(float(y[rows_in_leaf].mean()), float(tree["prediction"][lid]), atol=1e-5)
+            np.testing.assert_allclose(preds[rows_in_leaf], float(tree["prediction"][lid]), atol=1e-12)
+
+    # Pickle round-trip preserves apply() and predict() bit-for-bit.
+    restored = pickle.loads(pickle.dumps(m))
+    np.testing.assert_array_equal(restored.apply(X), m.apply(X))
+    np.testing.assert_array_equal(restored.predict(X), preds)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ranger_ignore_highcard_sklearn_wrappers_unseen_nan_and_holdout(device: str) -> None:
+    """Sklearn RF wrappers: >254 cats, sparse/unseen/NaN categories, and holdout OOB vs predict parity."""
+    rng = np.random.default_rng(1323)
+    n = 1500
+    # Sparse codes (step 3, shifted by -50) with 310 distinct categories (> 254).
+    cats = (rng.integers(0, 310, n) * 3 - 50).astype(np.float32)
+    cats[rng.random(n) < 0.03] = np.nan
+    x_num = rng.normal(size=n).astype(np.float32)
+    X = np.c_[cats, x_num].astype(np.float32)
+    y_reg = ((np.nan_to_num(cats, nan=0.0) % 5) + 0.3 * x_num).astype(np.float32)
+    y_cls = (np.nan_to_num(cats, nan=0.0).astype(np.int64) % 3).astype(np.int32)
+
+    # 1. FalcataRandomForestRegressor: holdout OOB must match predict() bit-for-bit.
+    cw = np.ones(n, dtype=np.float32)
+    cw[:300] = 0.0
+    reg = flc.FalcataRandomForestRegressor(
+        n_estimators=12,
+        max_features=2,
+        min_samples_leaf=2,
+        bootstrap=False,
+        holdout=True,
+        categorical_features=[0],
+        respect_unordered_factors="ignore",
+        random_state=19,
+        device=device,
+    ).fit(X, y_reg, sample_weight=cw)
+    np.testing.assert_allclose(reg.predict(X[:300]), reg.oob_predictions_[:300], rtol=0.0, atol=1e-12)
+
+    # Unseen (below min, between sparse codes, far above max) and dropped (>254th kept category)
+    # must all route identically to NaN.
+    probes = np.array(
+        [
+            [np.nan, 0.1],
+            [-999.0, 0.1],  # below min kept category (-50)
+            [-49.0, 0.1],  # unseen gap between -50 and -47
+            [799.0, 0.1],  # dropped training category (3 * 283 - 50 = 799, beyond 254th bin)
+            [800.0, 0.1],  # unseen gap above 254th bin
+            [99999.0, 0.1],  # far above max
+        ],
+        dtype=np.float32,
+    )
+    probe_leaves = reg.apply(probes)
+    for i in range(1, len(probes)):
+        np.testing.assert_array_equal(probe_leaves[i], probe_leaves[0])
+    probe_preds = reg.predict(probes)
+    np.testing.assert_array_equal(probe_preds, np.full(len(probes), probe_preds[0]))
+
+    # 2. FalcataRandomForestClassifier (probability=True and probability=False) with custom max_bin=24 < 310 cats.
+    for prob in (True, False):
+        clf = flc.FalcataRandomForestClassifier(
+            n_estimators=2,
+            probability=prob,
+            max_features=2,
+            min_samples_leaf=1,
+            max_bin=24,
+            bootstrap=False,
+            categorical_features=[0],
+            respect_unordered_factors="ignore",
+            random_state=31,
+            device=device,
+        ).fit(X, y_cls)
+        leaves = clf.apply(X)
+        for t in range(2):
+            tree = clf.tree_info(t)
+            routed = np.bincount(leaves[:, t], minlength=len(tree["left_child"]))
+            leaf_mask = tree["left_child"] < 0
+            assert np.array_equal(routed[leaf_mask], tree["leaf_count"][leaf_mask])
+        restored = pickle.loads(pickle.dumps(clf))
+        np.testing.assert_array_equal(restored.predict_proba(X[:50]), clf.predict_proba(X[:50]))
+        np.testing.assert_array_equal(restored.predict(X[:50]), clf.predict(X[:50]))
+
+    # 3. Geurts split_rule bins categorical_features numerically and remains unaffected by categorical lookup.
+    et = flc.FalcataRandomForestRegressor(
+        n_estimators=2,
+        split_rule="geurts",
+        max_features=2,
+        min_samples_leaf=2,
+        bootstrap=False,
+        categorical_features=[0],
+        respect_unordered_factors="ignore",
+        random_state=41,
+        device=device,
+    ).fit(X, y_reg)
+    et_leaves = et.apply(X)
+    for t in range(2):
+        tree = et.tree_info(t)
+        routed = np.bincount(et_leaves[:, t], minlength=len(tree["left_child"]))
+        leaf_mask = tree["left_child"] < 0
+        assert np.array_equal(routed[leaf_mask], tree["leaf_count"][leaf_mask])

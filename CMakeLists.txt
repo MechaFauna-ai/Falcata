@@ -1543,6 +1543,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ebm.cpp
       tests/cpp_tests/test_survival_forest.cpp
       tests/cpp_tests/test_catset_forest.cpp
+      tests/cpp_tests/test_ranger_ignore_highcard.cpp
       tests/cpp_tests/test_cuda_oblivious_cegb.cpp
       tests/cpp_tests/test_model_export.cpp
       tests/cpp_tests/test_distributional_math.cpp
