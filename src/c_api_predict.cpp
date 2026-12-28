@@ -3965,6 +3965,60 @@ int64_t Booster::CalcNumPredict(int num_row, int predict_type, int start_iterati
   return CheckedMulI64(static_cast<int64_t>(num_row), per_row, "FLC_BoosterCalcNumPredict");
 }
 
+int64_t Booster::ContribToInput(const double* contrib, int64_t contrib_len, int64_t nrow, int start_iteration,
+                                int num_iteration, const int32_t* column_sources, int32_t num_source_columns,
+                                int64_t out_capacity, double* out) const {
+  SHARED_LOCK(mutex_)
+  if (nrow < 0) {
+    Log::Fatal("FLC_BoosterContribToInput: nrow (%" PRId64 ") must not be negative", nrow);
+  }
+  const Boosting* boosting = boosting_.get();
+  const auto* comp = dynamic_cast<const CompositeBoosting*>(boosting);
+  const Boosting::PredictRange range = boosting->ResolvePredictRange(start_iteration, num_iteration, true);
+  const int64_t num_outputs = boosting->NumModelPerIteration();
+  const int64_t in_stride = static_cast<int64_t>(boosting->MaxFeatureIdx()) + 2;
+  const int64_t out_stride = int64_t{1} + (column_sources == nullptr ? boosting->ExpectedInputNumFeatures() : num_source_columns);
+  const int64_t in_len = CheckedMulI64(CheckedMulI64(num_outputs, in_stride, "FLC_BoosterContribToInput"), nrow,
+                                       "FLC_BoosterContribToInput");
+  const int64_t out_len = CheckedMulI64(CheckedMulI64(num_outputs, out_stride, "FLC_BoosterContribToInput"), nrow,
+                                        "FLC_BoosterContribToInput");
+  if (out == nullptr || nrow == 0) {
+    return out_len;
+  }
+  CHECK_NOTNULL(contrib);
+  if (out_capacity < out_len) {
+    Log::Fatal("FLC_BoosterContribToInput: the result has %" PRId64 " values, out has room for %" PRId64, out_len,
+               out_capacity);
+  }
+  if (contrib < out + out_len && out < contrib + in_len) {
+    Log::Fatal("FLC_BoosterContribToInput: contrib and out must not overlap");
+  }
+  if (contrib_len != in_len) {
+    Log::Fatal("FLC_BoosterContribToInput: got %" PRId64 " contributions, expected %" PRId64
+               " (%" PRId64 " rows x %" PRId64 " outputs x %" PRId64 " values)",
+               contrib_len, in_len, nrow, num_outputs, in_stride);
+  }
+  const InputContribMap to_input(boosting, column_sources, num_source_columns);
+  double scale = 1.0;
+  if (comp != nullptr) {
+    if (comp->kind() == CompositeKind::kHybridAdditive) {
+      scale = 1.0 / comp->temperature();
+    }
+  } else {
+    const int divisor = boosting->DescribeOutputConversion(range).average_divisor;
+    if (divisor > 1) {
+      scale = 1.0 / static_cast<double>(divisor);
+    }
+  }
+  std::fill(out, out + out_len, 0.0);
+  const int64_t num_vectors = nrow * num_outputs;
+  #pragma omp parallel for schedule(static) num_threads(OMP_NUM_THREADS())
+  for (int64_t i = 0; i < num_vectors; ++i) {
+    to_input.AddFolded(contrib + i * in_stride, scale, out + i * out_stride);
+  }
+  return out_len;
+}
+
 namespace {
 double SumSubBoostingMeanSplits(const Boosting* boosting, int start_iteration, int num_iteration) {
   const Boosting::PredictRange range = boosting->ResolvePredictRange(start_iteration, num_iteration, false);

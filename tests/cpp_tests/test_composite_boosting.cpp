@@ -1307,3 +1307,81 @@ TEST(CompositeBoosting, HybridReviewRegressionsBoundsTinyInputsGroupsCorruptPayl
   FLC_BoosterFree(b_mc);
   FLC_DatasetFree(ds_mc);
 }
+
+TEST(CompositeBoosting, ContributionsAddUpAndForestIsScaledToItsAverage) {
+  const int32_t nrow = 300, ncol = 5, rounds = 4;
+  std::vector<float> x, y_reg, y_bin, y_pois;
+  MakeSyntheticData(nrow, ncol, 11, &x, &y_reg, &y_bin, &y_pois);
+  const char* gbdt = "objective=regression device_type=cpu num_leaves=8 min_data_in_leaf=5 verbosity=-1";
+  const char* forest =
+      "objective=regression boosting=rf bagging_freq=1 bagging_fraction=0.6 device_type=cpu num_leaves=8 verbosity=-1";
+  DatasetHandle ds = MakeDenseDataset(x, nrow, ncol, y_reg, gbdt);
+  BoosterHandle first = TrainBooster(ds, gbdt, rounds);
+  BoosterHandle second = TrainBooster(ds, forest, rounds);
+
+  const size_t stride = static_cast<size_t>(ncol) + 1;
+  auto row_sum = [&](const std::vector<double>& contrib, int32_t row) {
+    double sum = 0.0;
+    for (size_t j = 0; j < stride; ++j) sum += contrib[static_cast<size_t>(row) * stride + j];
+    return sum;
+  };
+
+  // a random forest's contributions are divided by its number of trees
+  const std::vector<double> contrib = PredictDense(second, x, nrow, ncol, C_API_PREDICT_CONTRIB);
+  const std::vector<double> averaged = PredictDense(second, x, nrow, ncol, C_API_PREDICT_NORMAL);
+  int64_t out_len = 0;
+  ASSERT_EQ(0, FLC_BoosterContribToInput(second, contrib.data(), static_cast<int64_t>(contrib.size()), nrow, 0, -1,
+                                         nullptr, 0, 0, &out_len, nullptr)) << FLC_GetLastError();
+  ASSERT_EQ(out_len, static_cast<int64_t>(contrib.size()));
+  std::vector<double> scaled(static_cast<size_t>(out_len));
+  ASSERT_EQ(0, FLC_BoosterContribToInput(second, contrib.data(), static_cast<int64_t>(contrib.size()), nrow, 0, -1,
+                                         nullptr, 0, out_len, &out_len, scaled.data())) << FLC_GetLastError();
+  for (int32_t r = 0; r < nrow; ++r) {
+    EXPECT_NEAR(row_sum(scaled, r), averaged[static_cast<size_t>(r)], 1e-10);
+  }
+  EXPECT_EQ(-1, FLC_BoosterContribToInput(second, contrib.data(), 7, nrow, 0, -1, nullptr, 0, out_len, &out_len,
+                                          scaled.data()));
+  EXPECT_EQ(-1, FLC_BoosterContribToInput(second, contrib.data(), static_cast<int64_t>(contrib.size()), nrow, 0, -1,
+                                          nullptr, 0, out_len - 1, &out_len, scaled.data()));
+  std::vector<double> in_place = contrib;
+  EXPECT_EQ(-1, FLC_BoosterContribToInput(second, in_place.data(), static_cast<int64_t>(contrib.size()), nrow, 0, -1,
+                                          nullptr, 0, out_len, &out_len, in_place.data()));
+
+  // input columns the caller computed: 0 and 1 from its column 0, 2 from both, 3 and 4 from its column 1
+  const int32_t sources[] = {0, 0, 0, 0, 0, 1, 1, 1, 1, 1};
+  std::vector<double> own(static_cast<size_t>(nrow) * 3);
+  ASSERT_EQ(0, FLC_BoosterContribToInput(second, contrib.data(), static_cast<int64_t>(contrib.size()), nrow, 0, -1,
+                                         sources, 2, static_cast<int64_t>(own.size()), &out_len, own.data()))
+      << FLC_GetLastError();
+  for (int32_t r = 0; r < nrow; ++r) {
+    const double* all = scaled.data() + static_cast<size_t>(r) * stride;
+    EXPECT_NEAR(own[r * 3], all[0] + all[1] + 0.5 * all[2], 1e-12);
+    EXPECT_NEAR(own[r * 3 + 1], 0.5 * all[2] + all[3] + all[4], 1e-12);
+    EXPECT_EQ(own[r * 3 + 2], all[5]);
+  }
+  const int32_t outside[] = {0, 0, 0, 0, 0, 2, 1, 1, 1, 1};
+  EXPECT_EQ(-1, FLC_BoosterContribToInput(second, contrib.data(), static_cast<int64_t>(contrib.size()), nrow, 0, -1,
+                                          outside, 2, static_cast<int64_t>(own.size()), &out_len, own.data()));
+
+  // a composite of plain tree models has the sum of their contributions
+  BoosterHandle comp = nullptr;
+  ASSERT_EQ(0, FLC_BoosterCreateCompositeAdditive(first, second, 0, 0.0, 0.0, 0.0, "regression", &comp))
+      << FLC_GetLastError();
+  const std::vector<double> comp_contrib = PredictDense(comp, x, nrow, ncol, C_API_PREDICT_CONTRIB);
+  const std::vector<double> comp_raw = PredictDense(comp, x, nrow, ncol, C_API_PREDICT_RAW_SCORE);
+  ASSERT_EQ(comp_contrib.size(), static_cast<size_t>(nrow) * stride);
+  for (int32_t r = 0; r < nrow; ++r) {
+    EXPECT_NEAR(row_sum(comp_contrib, r), comp_raw[static_cast<size_t>(r)], 1e-9);
+  }
+
+  // clipping one part leaves no exact contributions
+  BoosterHandle clipped = nullptr;
+  ASSERT_EQ(0, FLC_BoosterCreateCompositeAdditive(first, second, 1, -1.0, 1.0, 0.0, "regression", &clipped));
+  EXPECT_EQ(-1, FLC_BoosterCalcNumPredict(clipped, nrow, C_API_PREDICT_CONTRIB, 0, -1, &out_len));
+  EXPECT_NE(std::string(FLC_GetLastError()).find("clipped submodel"), std::string::npos);
+
+  for (BoosterHandle b : {first, second, comp, clipped}) {
+    EXPECT_EQ(0, FLC_BoosterFree(b));
+  }
+  EXPECT_EQ(0, FLC_DatasetFree(ds));
+}

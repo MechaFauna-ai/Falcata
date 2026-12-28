@@ -148,6 +148,7 @@ See [GPU Inference & `predict_many`](../guides/gpu-inference.md) and [Apple Sili
 | `model_from_binary(model_bin)` | Load booster in-place from FALB or `FLCC` `bytes`. |
 | `model_to_string(num_iteration=None, start_iteration=0, importance_type="split")` | Serialize to LightGBM `version=v4` (or `composite`) text string. |
 | `model_from_string(model_str)` | Load booster in-place from a LightGBM or `composite` text string. |
+| `shap_explanation(data, start_iteration=0, num_iteration=None, *, output_names=None, **predict_kwargs)` | TreeSHAP contributions as a `shap.Explanation` over the input columns (requires optional `shap`). Exact, except that a model with embedded pools has the exact values of its computed features divided over their source columns by a fixed rule. Also on the scikit-learn estimators and `DiverseEnsemble`. |
 | `export_onnx(filename=None, start_iteration=0, num_iteration=None, model_name="falcata_model", raw_score=False)` | Zero-dependency native C++ ONNX-ML `TreeEnsemble` export (returns `bytes` and optionally writes `filename`). |
 | `export_treelite_json(filename=None, start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)` | Zero-dependency native C++ Treelite v4/v5 JSON export (returns `str` and optionally writes `filename`). |
 | `to_treelite(start_iteration=0, num_iteration=None, expand_pools=True, raw_score=False)` | Return a live `treelite.Model` constructed from `export_treelite_json()` (requires optional `treelite` package). |

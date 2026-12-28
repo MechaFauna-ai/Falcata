@@ -9,15 +9,18 @@
 #include <Falcata/objective_function.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 #include "gbdt.h"
+#include "input_contrib.hpp"
 #include "../io/neural_tabular.hpp"
 #include "../io/rff_kernel.hpp"
 
@@ -142,6 +145,21 @@ class CompositeBoosting final : public Boosting {
       const std::vector<std::string>& feature_names = {});
 
   bool IsComposite() const override { return true; }
+  /*! \brief one submodel whose feature contributions enter the composite's, times weight */
+  struct ContribTerm {
+    const GBDT* booster = nullptr;
+    double weight = 1.0;
+    PredictRange range;  // all of the submodel's trees
+    std::unique_ptr<InputContribMap> to_input;
+  };
+  /*!
+   * \brief The submodels pred_contrib sums, or a fatal error naming the part of this composite that has no exact
+   *        contributions. Built once per model; safe to call from many threads.
+   */
+  const std::vector<ContribTerm>& ContribTerms() const;
+  /*! \brief add the intercepts to the expected values of one row of contributions */
+  void AddContribIntercepts(double* output) const;
+
   CompositeKind kind() const { return kind_; }
   int num_raw_features() const { return num_raw_features_; }
   const GBDT* primary_gbdt() const { return primary_.get(); }
@@ -389,6 +407,11 @@ class CompositeBoosting final : public Boosting {
 
   std::unique_ptr<GBDT> primary_;
   std::unique_ptr<GBDT> secondary_;
+
+  // what ContribTerms() built, valid once contrib_ready_ is set
+  mutable std::mutex contrib_mutex_;
+  mutable std::atomic<bool> contrib_ready_{false};
+  mutable std::vector<ContribTerm> contrib_terms_;
 
   // kAdditiveResidual & kHybridAdditive linear-tree clip/weight fields
   bool has_clip_bounds_ = false;

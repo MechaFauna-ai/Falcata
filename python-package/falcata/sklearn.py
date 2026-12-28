@@ -1666,6 +1666,40 @@ class FalcataModel(_FalcataModelBase):
 
         return _partial_dependence(self, features, X=X, **kwargs)
 
+    def shap_explanation(
+        self,
+        X: Any,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Explain predictions as a ``shap.Explanation``, ready for shap's plots (needs the ``shap`` package).
+
+        See :meth:`falcata.Booster.shap_explanation`. ``kwargs`` are passed to ``predict()``. The outputs of a
+        multiclass classifier are named after ``classes_`` unless ``output_names`` is given.
+        """
+        booster = self.booster_
+        kwargs.setdefault("output_names", getattr(self, "classes_", None))
+        params = self.get_params()
+        early_stop = (params.get(name) for name in _ConfigAliases.get("pred_early_stop"))
+        if self._compressed_model is not None or any(
+            str(v).strip(" \"'").lower() not in ("", "none", "false", "-") for v in early_stop
+        ):
+            raise FalcataError(
+                "This estimator predicts with a compressed model or with pred_early_stop, for which there are no feature "
+                "contributions. Use estimator.booster_.shap_explanation(X) to explain the full model."
+            )
+        from .explain import _shap_explanation  # noqa: PLC0415
+
+        return _shap_explanation(
+            booster,
+            X,
+            predict=self.predict,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            **kwargs,
+        )
+
     @property
     def feature_name_(self) -> List[str]:
         """:obj:`list` of shape = [n_features]: The names of features.

@@ -2359,6 +2359,26 @@ int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterContribToInput(BoosterHandle handle,
+                              const double* contrib,
+                              int64_t contrib_len,
+                              int64_t nrow,
+                              int start_iteration,
+                              int num_iteration,
+                              const int32_t* column_sources,
+                              int32_t num_source_columns,
+                              int64_t out_capacity,
+                              int64_t* out_len,
+                              double* out) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  *out_len = reinterpret_cast<const Booster*>(handle)->ContribToInput(contrib, contrib_len, nrow, start_iteration,
+                                                                      num_iteration, column_sources, num_source_columns,
+                                                                      out_capacity, out);
+  API_END();
+}
+
 void FLC_FreeOwnedDoubleBuffer(double* buffer) {
   delete[] buffer;
 }

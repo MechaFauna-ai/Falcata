@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Model explanation & ecological boosting helpers: Partial Dependence and gbm.step.
+"""Model explanation & ecological boosting helpers: Partial Dependence, SHAP explanations and gbm.step.
 
 Partial dependence computation lives in the C++/CUDA core (``FLC_BoosterPartialDependence``);
 this module provides thin Python bindings returning scikit-learn-compatible dictionaries,
@@ -8,10 +8,11 @@ plus ``gbm_step`` (Elith, Leathwick & Hastie 2008) built on native ``falcata.cv`
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 from dataclasses import dataclass
 from itertools import product
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -21,11 +22,15 @@ from .basic import (
     _EMPTY_C_STR,
     Booster,
     Dataset,
+    FalcataError,
     _c_str,
+    _canonical_sparse,
+    _data_from_pandas,
     _param_dict_to_str,
     _safe_call,
 )
 from .callback import early_stopping as _early_stopping_cb
+from .compat import _is_scipy_spmatrix, pd_DataFrame
 from .engine import cv as _cv
 from .engine import train as _train
 from .libpath import _LIB
@@ -329,6 +334,140 @@ def partial_dependence(
         "feature_indices": feat_indices,
         "feature_names": feat_names,
     }
+
+
+def _explanation_data(booster: Booster, X: Any) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[List[str]]]:
+    """Return the matrix the model reads, the values to display when they differ from it, and the column names."""
+    if isinstance(X, pd_DataFrame):
+        names = [str(col) for col in X.columns]
+        numeric = _data_from_pandas(
+            data=X, feature_name="auto", categorical_feature="auto", pandas_categorical=booster.pandas_categorical
+        )[0]
+        has_labels = any(getattr(dtype, "kind", "O") not in "biuf" for dtype in X.dtypes)
+        return numeric, (X.to_numpy(dtype=object) if has_labels else None), names
+    labels = getattr(X, "column_names", None) or getattr(X, "columns", None)  # pyarrow, polars
+    if labels is not None:
+        values = _to_host(X)
+        if values.dtype == object:  # Arrow booleans and integers with nulls
+            with contextlib.suppress(TypeError, ValueError):
+                values = values.astype(np.float64)
+        return values, None, [str(name) for name in labels]
+    return _to_host(X), None, None
+
+
+def _to_host(values: Any) -> np.ndarray:
+    if _is_scipy_spmatrix(values) or hasattr(values, "tocsr"):
+        return values.toarray()
+    if hasattr(values, "detach"):  # torch
+        return values.detach().cpu().numpy()
+    if hasattr(values, "__cuda_array_interface__"):  # predict() needs CuPy for these too
+        import cupy  # noqa: PLC0415
+
+        return cupy.asnumpy(cupy.asarray(values))
+    return np.asarray(values)
+
+
+def _shap_explanation(
+    booster: Booster,
+    X: Any,
+    *,
+    predict: Callable[..., Any],
+    start_iteration: int = 0,
+    num_iteration: Optional[int] = None,
+    output_names: Optional[Iterable[Any]] = None,
+    derived_from: Optional[np.ndarray] = None,
+    display_X: Optional[Any] = None,
+    **kwargs: Any,
+) -> Any:
+    """Build the ``shap.Explanation`` of ``predict(X, pred_contrib=True)``, a prediction of ``booster``.
+
+    ``derived_from`` (int32, model input columns x 2) has the two columns of ``display_X`` each column the booster reads was
+    derived from; both get half of its contribution, and they are the same column when there is only one.
+    """
+    try:
+        import shap  # noqa: PLC0415
+    except ImportError as err:
+        raise ImportError("You must install shap to use shap_explanation().") from err
+
+    # besides the other kinds of prediction: options that pred_contrib ignores or that change the number of columns
+    for name in (
+        "raw_score",
+        "pred_leaf",
+        "pred_contrib",
+        "pred_interactions",
+        "offset",
+        "exposure",
+        "pred_early_stop",
+        "predict_disable_shape_check",
+    ):
+        if name in kwargs:
+            raise TypeError(f"shap_explanation() does not take {name}")
+    if num_iteration is None:
+        num_iteration = booster.best_iteration if start_iteration <= 0 else -1
+    if _is_scipy_spmatrix(X) or hasattr(X, "tocsr"):
+        X = X if getattr(X, "format", "") in ("csr", "csc") else X.tocsr()
+        X = _canonical_sparse(X).astype(np.float64)  # sparse contributions have the type of the input
+    try:
+        contrib = predict(X, start_iteration=start_iteration, num_iteration=num_iteration, pred_contrib=True, **kwargs)
+    except FalcataError as err:
+        message = str(err)
+        if "SHAP" not in message and "pred_contrib" not in message:
+            raise
+        raise FalcataError(
+            f"{message} For numeric input, a model-agnostic explainer works instead, for example "
+            "shap.PermutationExplainer(model.predict, background)(X), or predict_proba for a classifier."
+        ) from err
+    if isinstance(contrib, list):  # one sparse matrix per output
+        contrib = np.stack([_to_host(matrix) for matrix in contrib], axis=1)
+    contrib = np.ascontiguousarray(_to_host(contrib), dtype=np.float64)
+
+    nrow = contrib.shape[0]
+    out_len = ctypes.c_int64(0)
+    args: Tuple[Any, ...] = (
+        booster._handle,
+        contrib.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctypes.c_int64(contrib.size),
+        ctypes.c_int64(nrow),
+        ctypes.c_int(start_iteration),
+        ctypes.c_int(num_iteration),
+        None if derived_from is None else derived_from.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        ctypes.c_int32(0 if display_X is None else display_X.shape[1]),
+    )
+    _safe_call(_LIB.FLC_BoosterContribToInput(*args, ctypes.c_int64(0), ctypes.byref(out_len), None))
+    buffer = np.empty(out_len.value, dtype=np.float64)
+    out_ptr = buffer.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+    _safe_call(_LIB.FLC_BoosterContribToInput(*args, ctypes.c_int64(buffer.size), ctypes.byref(out_len), out_ptr))
+    num_outputs = booster.num_model_per_iteration()
+    data, display_data, feature_names = _explanation_data(booster, X)
+    folded = buffer.reshape(nrow, num_outputs, (data if display_X is None else display_X).shape[1] + 1)
+    values, base_values = folded[:, :, :-1], folded[:, :, -1]
+    if num_outputs == 1:
+        values, base_values, output_names = values[:, 0], base_values[:, 0], None
+    else:
+        values = values.transpose(0, 2, 1)
+    if output_names is not None:
+        output_names = [str(name) for name in output_names]
+        if len(output_names) != num_outputs:
+            raise ValueError(f"output_names has {len(output_names)} names, the model has {num_outputs} outputs")
+
+    if display_X is not None:
+        # the first model column of each input column: a date as its day number, anything else unchanged
+        numeric = np.full((nrow, display_X.shape[1]), np.nan)
+        for column, sources in reversed(list(enumerate(derived_from))):  # type: ignore[arg-type]
+            if sources[0] == sources[1]:
+                numeric[:, sources[0]] = data[:, column]
+        data, display_data = numeric, display_X.to_numpy(dtype=object)
+        feature_names = [str(col) for col in display_X.columns]
+    if feature_names is None:
+        feature_names = booster.feature_name()[: values.shape[1]]
+    return shap.Explanation(
+        values=values,
+        base_values=base_values,
+        data=data,
+        display_data=display_data,
+        feature_names=feature_names,
+        output_names=output_names,
+    )
 
 
 @dataclass

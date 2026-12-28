@@ -280,6 +280,10 @@ void LaunchAddScalarInterceptKernel(double* acc, int64_t n, double intercept, bo
                                     cudaStream_t stream);
 void LaunchAddClassInterceptsKernel(double* acc, const double* class_intercepts, int64_t num_row,
                                     int num_class, bool has_acc, cudaStream_t stream);
+/*! \brief InputContribMap::AddFolded for every row and output: out += weight * (contrib, folded onto the inputs) */
+void LaunchFoldContribKernel(const double* contrib, int32_t num_model_features, int32_t num_input_features,
+                             const int64_t* offsets, const int32_t* cols, const double* shares, double weight,
+                             int64_t num_row, int num_class, double* out, cudaStream_t stream);
 void LaunchDivDoubleKernel(double* out, int64_t n, double denom, cudaStream_t stream);
 template <typename TIn>
 void LaunchGatherFloatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
@@ -634,6 +638,12 @@ class CUDAPredictor {
   class Scratch;
 
  private:
+  /*!
+   * \brief Feature contributions of a composite: the submodels' contributions, folded onto the input columns and added
+   *        on the GPU as CompositeBoosting::PredictContribInRange does on the CPU
+   */
+  void PredictCompositeContrib(const Boosting* boosting, const CUDAPredictRequest& request, int device_id,
+                               CUDAPredictStats* stats);
   void PredictComposite(const Boosting* boosting, const Boosting::PredictRange& range,
                         const CUDAPredictRequest& request, CUDAPredictStats* stats);
   CUDAPredictor* GetSubPredictor(const Boosting* sub);

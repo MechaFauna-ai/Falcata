@@ -6113,6 +6113,49 @@ FALCATA_C_EXPORT int FLC_BoosterExportPmmlOwned(BoosterHandle handle,
                                                 int64_t* out_len,
                                                 char** out_buf);
 
+/*!
+ * \brief Turn the feature contributions of a prediction into contributions of the columns the caller passes in, on the
+ *        scale the model's output transform is applied to.
+ *
+ * ``C_API_PREDICT_CONTRIB`` returns one value per feature the trees split on, adding up to the raw score. This
+ * function changes two things:
+ *  - a model with embedded pools (CatCTR, FeaturePool, oblique projections) also splits on features computed from the
+ *    input columns. Each computed feature's contribution is divided over the columns it is computed from: an oblique
+ *    projection by absolute weight, an SVD component by absolute loading, everything else equally;
+ *  - the values are divided by the number of iterations in the range for a random forest, whose output is the average
+ *    of its trees, and by the temperature of a calibrated composite.
+ * Every row's values still add up to one number per output: the margin that the output transform is applied to.
+ * ``contrib`` and ``out`` are in host memory, and the function runs on the CPU for every device type.
+ *
+ * \param handle Handle of booster
+ * \param contrib Contributions, ``nrow`` x outputs x (model features + 1), as the dense prediction functions return
+ *                them; the last value of each output is the expected value
+ * \param contrib_len Number of values in ``contrib``
+ * \param nrow Number of rows
+ * \param start_iteration Start index of the iteration ``contrib`` was predicted with
+ * \param num_iteration Number of iterations ``contrib`` was predicted with (``<= 0`` means no limit)
+ * \param column_sources Optional (NULL: none): when the caller computed the model's input columns itself, the two columns
+ *                       of its own that input column c comes from, at ``2 * c`` and ``2 * c + 1``. Each gets half of the
+ *                       column's contribution; pass the same one twice for a single source. The result is then over
+ *                       those columns
+ * \param num_source_columns Number of columns ``column_sources`` refers to
+ * \param out_capacity Number of values ``out`` has room for; fails when the result has more
+ * \param[out] out_len Number of values of the result, ``nrow`` x outputs x (columns + 1)
+ * \param[out] out Pre-allocated result, which must not overlap ``contrib``; NULL to only get ``out_len``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterContribToInput(BoosterHandle handle,
+                                               const double* contrib,
+                                               int64_t contrib_len,
+                                               int64_t nrow,
+                                               int start_iteration,
+                                               int num_iteration,
+                                               const int32_t* column_sources,
+                                               int32_t num_source_columns,
+                                               int64_t out_capacity,
+                                               int64_t* out_len,
+                                               double* out);
+
 /*! \brief Release a double buffer returned by an owned-buffer API. */
 FALCATA_C_EXPORT void FLC_FreeOwnedDoubleBuffer(double* buffer);
 

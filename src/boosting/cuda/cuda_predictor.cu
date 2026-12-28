@@ -829,6 +829,27 @@ __global__ void AddClassInterceptsKernel(double* acc, const double* class_interc
   acc[i] = has_acc ? __dadd_rn(acc[i], b) : b;
 }
 
+__global__ void FoldContribKernel(const double* contrib, int32_t num_model_features, int32_t num_input_features,
+                                  const int64_t* offsets, const int32_t* cols, const double* shares, double weight,
+                                  int64_t num_output_row, double* out) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= num_output_row) {
+    return;
+  }
+  const double* src = contrib + i * (static_cast<int64_t>(num_model_features) + 1);
+  double* dst = out + i * (static_cast<int64_t>(num_input_features) + 1);
+  for (int32_t f = 0; f < num_model_features; ++f) {
+    const double v = src[f];
+    if (v == 0.0) {
+      continue;
+    }
+    for (int64_t t = offsets[f]; t < offsets[f + 1]; ++t) {
+      dst[cols[t]] = __dadd_rn(dst[cols[t]], __dmul_rn(weight, __dmul_rn(v, shares[t])));
+    }
+  }
+  dst[num_input_features] = __dadd_rn(dst[num_input_features], __dmul_rn(weight, src[num_model_features]));
+}
+
 __global__ void DivDoubleKernel(double* out, int64_t n, double denom) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -1002,6 +1023,16 @@ void LaunchAddClassInterceptsKernel(double* acc, const double* class_intercepts,
   if (total <= 0) return;
   AddClassInterceptsKernel<<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
       acc, class_intercepts, num_row, num_class, has_acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchFoldContribKernel(const double* contrib, int32_t num_model_features, int32_t num_input_features,
+                             const int64_t* offsets, const int32_t* cols, const double* shares, double weight,
+                             int64_t num_row, int num_class, double* out, cudaStream_t stream) {
+  const int64_t total = num_row * static_cast<int64_t>(num_class);
+  if (total <= 0) return;
+  FoldContribKernel<<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      contrib, num_model_features, num_input_features, offsets, cols, shares, weight, total, out);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
