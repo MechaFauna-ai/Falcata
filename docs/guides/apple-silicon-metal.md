@@ -135,7 +135,7 @@ preds_exact = booster.predict(X_test, device="metal", deterministic=True)
 
 ---
 
-## Environment Variables & Diagnostics
+## Environment Variables and Diagnostics
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
