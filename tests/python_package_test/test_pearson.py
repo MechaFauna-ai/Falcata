@@ -582,6 +582,78 @@ def test_diverse_ensemble_converts_link_functions(method, device):
     np.testing.assert_allclose(ensemble.predict(x), predict(expected, converted), rtol=1e-6)
 
 
+def fit_with_signed_magnitude(device, y_of, *extra):
+    rng = np.random.default_rng(19)
+    x = rng.normal(size=(1500, 4))
+    y = y_of(x, rng)
+    specs = [
+        flc.ModelSpec("l2", {"objective": "regression", "num_leaves": 2}),  # weak, so that "best" is the next one
+        flc.ModelSpec("signed", {"num_leaves": 7}, signed_magnitude=True),
+        *extra,
+    ]
+    ensemble = flc.DiverseEnsemble(
+        task="regression",
+        specs=specs,
+        nfold=3,
+        num_boost_round=20,
+        base_params={"device_type": device, "verbose": -1},
+        include_oblique=False,
+    ).fit(x, y)
+    return ensemble, x
+
+
+def family_predictions(ensemble, x):
+    """Predictions of every family by itself: a signed candidate, or the mean raw score of the folds, converted."""
+    columns = []
+    for i, (spec, folds) in enumerate(zip(ensemble.specs_, ensemble.family_boosters_, strict=True)):
+        if spec.signed_magnitude is not None:
+            assert not folds
+            columns.append(ensemble._signed_models_[i].predict(x))
+        else:
+            score = np.mean([b.predict(x, raw_score=True) for b in folds], axis=0)
+            columns.append(np.exp(score) if spec.name == "poisson" else score)
+    return np.column_stack(columns)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_signed_magnitude_with_a_link_family(device):
+    poisson = flc.ModelSpec("poisson", {"objective": "poisson", "num_leaves": 7})
+    ensemble, x = fit_with_signed_magnitude(
+        device, lambda x, rng: rng.poisson(np.exp(1 + 0.6 * x[:, 0])).astype(float), poisson
+    )
+    oof = ensemble.oof_raw_.copy()
+    oof[:, 2] = np.exp(oof[:, 2])
+    columns = family_predictions(ensemble, x)
+    for method, count in [("pearson_best", 1), ("pearson_top_k", 3), ("pearson_blend", None)]:
+        selection = ensemble.select(method, top_k=3)
+        expected = select(oof, ensemble.y_train_, method=method, fold_ids=ensemble.fold_ids_, top_k=3)
+        np.testing.assert_allclose(selection.weights, expected["weights"], rtol=1e-9)
+        assert count is None or np.count_nonzero(selection.weights) == count
+        np.testing.assert_allclose(ensemble.predict(x), predict(expected, columns), rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_signed_magnitude_selection_exports_and_survives_a_failure(device, tmp_path):
+    ensemble, x = fit_with_signed_magnitude(
+        device, lambda x, rng: x[:, 0] * np.exp(x[:, 1]) + 0.3 * rng.normal(size=len(x))
+    )
+    columns = family_predictions(ensemble, x)
+    for method in ["pearson_best", "pearson_top_k", "pearson_blend"]:
+        ensemble.select(method, top_k=2)
+        expected = select(ensemble.oof_raw_, ensemble.y_train_, method=method, fold_ids=ensemble.fold_ids_, top_k=2)
+        assert expected["weights"][1] > 0
+        by_hand = predict(expected, columns)
+        np.testing.assert_allclose(ensemble.predict(x), by_hand, rtol=1e-6, atol=1e-9)
+        path = tmp_path / f"{method}.txt"
+        ensemble.to_booster().save_model(path)
+        np.testing.assert_allclose(flc.Booster(model_file=path).predict(x), by_hand, rtol=1e-6, atol=1e-9)
+
+        before = ensemble.predict(x)
+        with pytest.raises(flc.basic.FalcataError, match="shrinkage"):
+            ensemble.select("pearson_blend", alphas=[2.0])
+        np.testing.assert_array_equal(ensemble.predict(x), before)
+
+
 def test_link_functions_change_the_choice():
     """The better log-scale scores belong to the worse predictions."""
     rng = np.random.default_rng(17)
