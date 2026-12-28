@@ -72,6 +72,10 @@ typedef void* DatasetBuilderHandle; /*!< \brief Handle of a chunked device datas
 #define C_API_MATRIX_TYPE_CSR (0)  /*!< \brief CSR sparse matrix type. */
 #define C_API_MATRIX_TYPE_CSC (1)  /*!< \brief CSC sparse matrix type. */
 
+#define C_API_HURDLE_REPORT_ONLY     (0)  /*!< \brief Report excess sign mass, change nothing. */
+#define C_API_HURDLE_MEAN_PRESERVING (1)  /*!< \brief Remove excess sign mass and keep the signed mean. */
+#define C_API_HURDLE_PROPORTIONAL    (2)  /*!< \brief Divide both sign probabilities by their sum; the signed mean changes. */
+
 #define C_API_FEATURE_IMPORTANCE_SPLIT (0)  /*!< \brief Split type of feature importance. */
 #define C_API_FEATURE_IMPORTANCE_GAIN  (1)  /*!< \brief Gain type of feature importance. */
 
@@ -10764,6 +10768,72 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
                                                         double* out_mean_set_size,
                                                         double* out_singleton_rate,
                                                         double* out_empty_rate);
+
+/*!
+ * \brief Pool the heads of a signed hurdle model over seeds and make the sign probabilities coherent.
+ *
+ * Two binary models for ``P(y > 0)`` and ``P(y < 0)`` that are trained independently can sum to more than one, which
+ * implies a negative ``P(y = 0)``. For each row this function averages the probabilities and the probability-weighted
+ * magnitudes over the seeds, derives the conditional magnitudes ``a`` (given positive) and ``b`` (given negative) from
+ * those averages, and applies ``policy`` once to the pooled row. With excess ``e = p_pos + p_neg - 1 > 0``:
+ *   - ``C_API_HURDLE_REPORT_ONLY``: nothing is changed; the implied zero mass ``-e`` is returned as it is;
+ *   - ``C_API_HURDLE_MEAN_PRESERVING``: ``p_pos`` loses ``e*b/(a+b)`` and ``p_neg`` loses ``e*a/(a+b)`` (half each when
+ *     ``a = b = 0``), which keeps ``p_pos*a - p_neg*b``. Only the signed mean is preserved: the event probabilities and
+ *     the unsigned moments change;
+ *   - ``C_API_HURDLE_PROPORTIONAL``: both are divided by ``p_pos + p_neg``, which changes the signed mean.
+ *
+ * Rows without excess are the same under every policy. Excess of at most ``(num_seeds + 2) * DBL_EPSILON`` is rounding
+ * of the pooling and counts as none. Heads stored as ``float`` can exceed one by about 1e-7 through their own rounding;
+ * ``out_max_excess`` tells such rows from real excess.
+ *
+ * Inputs are validated first, as a separate step: a probability that is not finite or outside ``[0, 1]``, or a
+ * magnitude that is not finite, negative or above ``DBL_MAX / (2 * num_seeds)``, is an error that reports the number of
+ * values of each kind, and no output is written. CPU and CUDA run the same IEEE double operations.
+ *
+ * \param p_pos Probabilities of a positive target; element (row, seed) of each input is at
+ *        ``row * row_stride + seed * seed_stride``
+ * \param p_neg Probabilities of a negative target
+ * \param mag_pos Conditional means of ``y`` given ``y > 0`` (>= 0)
+ * \param mag_neg Conditional means of ``-y`` given ``y < 0`` (>= 0)
+ * \param data_type Type of the four inputs, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows
+ * \param num_seeds Number of seeds to pool (>= 1), the same for every head
+ * \param row_stride Distance in elements between consecutive rows
+ * \param seed_stride Distance in elements between consecutive seeds
+ * \param policy One of the ``C_API_HURDLE_*`` policies
+ * \param is_device 1 when all inputs and row outputs are CUDA device (or managed) pointers, 0 for host memory. Device
+ *        data stays on the device; only the counts and the maximum are copied to the host
+ * \param device_id CUDA device of the pointers, or -1 to infer it; ignored for host memory
+ * \param cuda_stream ``cudaStream_t`` to run on (nullptr for the default stream), synchronized before returning;
+ *        ignored for host memory
+ * \param num_threads Number of CPU threads (<= 0 for the default); ignored for device memory
+ * \param[out] out_masses Row-major ``[nrow, 3]`` probabilities of a negative, zero and positive target (may be nullptr)
+ * \param[out] out_cond_means Row-major ``[nrow, 2]`` pooled magnitudes given a negative and given a positive target, 0
+ *        where that sign has no mass; the policy does not change them (may be nullptr)
+ * \param[out] out_signed_mean ``nrow`` signed means implied by the returned masses (may be nullptr)
+ * \param[out] out_excess_count Host pointer: number of pooled rows with excess mass, before correction (may be nullptr)
+ * \param[out] out_max_excess Host pointer: largest excess mass, before correction (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_HurdleReconcile(const void* p_pos,
+                                         const void* p_neg,
+                                         const void* mag_pos,
+                                         const void* mag_neg,
+                                         int data_type,
+                                         int64_t nrow,
+                                         int32_t num_seeds,
+                                         int64_t row_stride,
+                                         int64_t seed_stride,
+                                         int policy,
+                                         int is_device,
+                                         int device_id,
+                                         void* cuda_stream,
+                                         int num_threads,
+                                         double* out_masses,
+                                         double* out_cond_means,
+                                         double* out_signed_mean,
+                                         int64_t* out_excess_count,
+                                         double* out_max_excess);
 
 /*! \brief Handle of a native CPU/CUDA IBUG (Instance-Based Uncertainty for GBDT) inverted leaf index. */
 typedef void* IBUGHandle;

@@ -845,6 +845,7 @@ set(
       src/survival/survival_forest.cpp
       src/ranger/ranger_forest.cpp
       src/catset/catset_forest.cpp
+      src/boosting/hurdle_reconcile.cpp
       src/conformal/conformal.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
@@ -898,6 +899,7 @@ set(
       src/boosting/cuda/cuda_predictor_leaf.cu
       src/boosting/cuda/cuda_predictor_pgbm.cu
       src/boosting/cuda/cuda_predictor_sparse.cu
+      src/boosting/cuda/cuda_hurdle_reconcile.cu
       src/boosting/cuda/cuda_ibug.cu
       src/boosting/cuda/cuda_ebm.cu
       src/boosting/cuda/cuda_predictor_contrib_float.cu
@@ -1120,6 +1122,7 @@ set(
     src/c_api_ranger.cpp
     src/c_api_catset.cpp
     src/c_api_conformal.cpp
+    src/c_api_hurdle.cpp
     src/c_api_ibug.cpp
     src/c_api_ebm.cpp
     src/c_api_fpga.cpp
@@ -1521,6 +1524,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_tcp_socket.cpp
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_conformal.cpp
+      tests/cpp_tests/test_hurdle_reconcile.cpp
       tests/cpp_tests/test_ibug.cpp
       tests/cpp_tests/test_ebm.cpp
       tests/cpp_tests/test_survival_forest.cpp
@@ -1609,6 +1613,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_fairgbm.cpp
         tests/cpp_tests/test_cuda_pgbm.cpp
         tests/cpp_tests/test_cuda_distributional.cpp
+        tests/cpp_tests/test_cuda_hurdle_reconcile.cpp
         tests/cpp_tests/test_cuda_ibug.cpp
         tests/cpp_tests/test_cuda_ebm.cpp
         tests/cpp_tests/test_cuda_survival_forest.cpp

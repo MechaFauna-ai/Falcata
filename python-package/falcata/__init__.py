@@ -73,6 +73,7 @@ from .explain import GbmStepResult, gbm_step, partial_dependence
 from .feature_pool import FeaturePool
 from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 from .fpga import export_fpga
+from .hurdle import HurdleReconciliation, reconcile_hurdle
 from .ibug import IBUGRegressor
 from .imbalance import (
     BalancedROS,
@@ -224,6 +225,8 @@ __all__ = [
     "conformal_regression_metrics",
     "conformal_classification_metrics",
     "conformal_group_coverage",
+    "HurdleReconciliation",
+    "reconcile_hurdle",
     "FeaturePool",
     "FitManyBinnedMatrix",
     "FitManyResult",
