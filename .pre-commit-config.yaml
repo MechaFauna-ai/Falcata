@@ -117,6 +117,8 @@ repos:
         verbose: true
         additional_dependencies:
           - matplotlib>=3.9.1
+          # mypy crashes on the type stubs of numpy 2.6.0
+          - numpy<2.6
           - pandas>=2.0
           - scikit-learn>=1.5.2
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
