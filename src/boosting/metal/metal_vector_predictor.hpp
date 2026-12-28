@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "metal_predictor.hpp"
+
 namespace Falcata {
 class GBDT;
 
@@ -34,7 +36,8 @@ class MetalVectorPredictor {
 
   void Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                int predict_type, int start_iteration, int num_iteration,
-               bool deterministic, double* out_result);
+               bool deterministic, double* out_result,
+               MetalPredictStats* out_stats = nullptr);
 
  private:
   struct Impl;

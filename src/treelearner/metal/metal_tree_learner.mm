@@ -47,7 +47,7 @@ namespace Falcata {
 
 namespace {
 
-constexpr const char* kMetalTreeLibKey = "falcata_treelearner_v10";
+constexpr const char* kMetalTreeLibKey = "falcata_treelearner_v11";
 constexpr size_t kMaxColBinsBytes = 256ULL * 1024ULL * 1024ULL;
 constexpr data_size_t kMaxI32HistRows = 2000000;
 constexpr int kMaxSelectiveDeviceTreeLeaves = 1024;
@@ -421,10 +421,19 @@ struct MetalTreeLearner::MetalBuffers {
   LazyMetalPSO pso_dev_part_scatter_lw{"dev_part_scatter_lw"};
   LazyMetalPSO pso_hist_build_sub_and_split_lw_i32{"hist_build_sub_and_split_lw_i32"};
   LazyMetalPSO pso_dev_lw_pick_part_advance{"dev_lw_pick_part_and_advance"};
+  LazyMetalPSO pso_hist_sparse_i32{"hist_sparse_cols_i32"};
+  LazyMetalPSO pso_hist_sparse_long{"hist_sparse_cols_long"};
 
   id<MTLBuffer> tiled_bins = nil;
   id<MTLBuffer> col_bins = nil;
   id<MTLBuffer> compact_tiled_bins = nil;
+  id<MTLBuffer> sparse_col_meta = nil;
+  id<MTLBuffer> sparse_rows = nil;
+  id<MTLBuffer> sparse_bins = nil;
+  id<MTLBuffer> sparse_active_feats = nil;
+  id<MTLBuffer> sparse_hist_leaves = nil;
+  id<MTLBuffer> dense_active_feats = nil;
+  id<MTLBuffer> row_leaf_id = nil;
   id<MTLBuffer> feat_meta = nil;
   id<MTLBuffer> indices_a = nil;
   id<MTLBuffer> indices_b = nil;
@@ -467,6 +476,10 @@ struct MetalTreeLearner::MetalBuffers {
   uint32_t* packed_a_ptr = nullptr;
   uint8_t* tiled_bins_ptr = nullptr;
   uint8_t* col_bins_ptr = nullptr;
+  metal::MetalSparseColMeta* sparse_col_meta_ptr = nullptr;
+  uint32_t* sparse_rows_ptr = nullptr;
+  uint8_t* sparse_bins_ptr = nullptr;
+  int32_t* row_leaf_id_ptr = nullptr;
   int32_t* hist_g32_ptr = nullptr;
   int32_t* hist_h32_ptr = nullptr;
   int64_t* hist_g64_ptr = nullptr;
@@ -533,7 +546,9 @@ bool MetalTreeLearner::ValidateAllPipelines() {
            bufs.pso_dev_lw_scan.get() != nil &&
            bufs.pso_dev_part_scatter_lw.get() != nil &&
            bufs.pso_hist_build_sub_and_split_lw_i32.get() != nil &&
-           bufs.pso_dev_lw_pick_part_advance.get() != nil;
+           bufs.pso_dev_lw_pick_part_advance.get() != nil &&
+           bufs.pso_hist_sparse_i32.get() != nil &&
+           bufs.pso_hist_sparse_long.get() != nil;
   } catch (const std::exception&) {
     return false;
   }
@@ -611,7 +626,12 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
     InitLinear(train_data_, config_->num_leaves);
   }
 
-  if (shared_dataset_src_ != nullptr) {
+  const bool donor_sparse_ok =
+      (shared_dataset_src_ != nullptr) &&
+      (!shared_dataset_src_->has_sparse_cols_ ||
+       (config_->tree_growth != std::string("oblivious") &&
+        config_->era_split_mode == std::string("none")));
+  if (donor_sparse_ok) {
     AttachSharedDatasetFrom(shared_dataset_src_);
   } else {
     ExtractDatasetToMetal();
@@ -638,6 +658,9 @@ void MetalTreeLearner::EnableSharedDatasetFrom(const MetalTreeLearner* src) {
 void MetalTreeLearner::AttachSharedDatasetFrom(const MetalTreeLearner* src) {
   CHECK_NOTNULL(src);
   gpu_num_features_ = src->gpu_num_features_;
+  num_dense_gpu_features_ = src->num_dense_gpu_features_;
+  num_sparse_gpu_features_ = src->num_sparse_gpu_features_;
+  has_sparse_cols_ = src->has_sparse_cols_;
   f_pad_ = src->f_pad_;
   fg_count_ = src->fg_count_;
   n_pad_ = src->n_pad_;
@@ -653,7 +676,25 @@ void MetalTreeLearner::AttachSharedDatasetFrom(const MetalTreeLearner* src) {
   metal_->tiled_bins_ptr = src->metal_->tiled_bins_ptr;
   metal_->col_bins = src->metal_->col_bins;
   metal_->col_bins_ptr = src->metal_->col_bins_ptr;
+  metal_->sparse_col_meta = src->metal_->sparse_col_meta;
+  metal_->sparse_col_meta_ptr = src->metal_->sparse_col_meta_ptr;
+  metal_->sparse_rows = src->metal_->sparse_rows;
+  metal_->sparse_rows_ptr = src->metal_->sparse_rows_ptr;
+  metal_->sparse_bins = src->metal_->sparse_bins;
+  metal_->sparse_bins_ptr = src->metal_->sparse_bins_ptr;
   metal_->feat_meta = src->metal_->feat_meta;
+  if (has_sparse_cols_ && num_data_ > 0) {
+    EnsureSharedBuffer(metal_->dev, metal_->row_leaf_id,
+                       static_cast<size_t>(num_data_) * sizeof(int32_t));
+    metal_->row_leaf_id_ptr = reinterpret_cast<int32_t*>(metal_->row_leaf_id.contents);
+    sparse_flip_mask_.assign(static_cast<size_t>(num_data_), 0u);
+    sparse_col_nnz_ = src->sparse_col_nnz_;
+  } else {
+    metal_->row_leaf_id = nil;
+    metal_->row_leaf_id_ptr = nullptr;
+    sparse_flip_mask_.clear();
+    sparse_col_nnz_.clear();
+  }
   metal_->slot_queue = [metal_->dev newCommandQueue];
   if (metal_->slot_queue == nil) {
     metal_->slot_queue = metal_->queue;
@@ -685,7 +726,7 @@ void MetalTreeLearner::PresizeDeviceTreeBuffers() {
 }
 
 bool MetalTreeLearner::MulticlassConcurrentSupported() const {
-  if (num_data_ > kMaxI32HistRows || gpu_num_features_ == 0u || !wide_feats_.empty()) {
+  if (num_data_ > kMaxI32HistRows || gpu_num_features_ == 0u || !wide_feats_.empty() || has_sparse_cols_) {
     return false;
   }
   if (config_ == nullptr || config_->tree_growth != std::string("leaf_wise") ||
@@ -730,7 +771,7 @@ bool MetalTreeLearner::MulticlassConcurrentSupported() const {
 }
 
 bool MetalTreeLearner::ForestConcurrentSupported() const {
-  if (num_data_ > kMaxI32HistRows || gpu_num_features_ == 0u || !wide_feats_.empty()) {
+  if (num_data_ > kMaxI32HistRows || gpu_num_features_ == 0u || !wide_feats_.empty() || has_sparse_cols_) {
     return false;
   }
   if (config_ == nullptr || cegb_ != nullptr || forced_split_json_ != nullptr ||
@@ -894,7 +935,12 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   if (reset_multi_val_bin) {
     col_sampler_.SetTrainingData(train_data_);
   }
-  if (shared_dataset_src_ != nullptr) {
+  const bool donor_sparse_ok =
+      (shared_dataset_src_ != nullptr) &&
+      (!shared_dataset_src_->has_sparse_cols_ ||
+       (config_->tree_growth != std::string("oblivious") &&
+        config_->era_split_mode == std::string("none")));
+  if (donor_sparse_ok) {
     AttachSharedDatasetFrom(shared_dataset_src_);
   } else {
     ExtractDatasetToMetal();
@@ -938,6 +984,11 @@ void MetalTreeLearner::ResetConfig(const Config* config) {
   if (prev_oblivious && !now_oblivious) {
     last_tree_oblivious_ = false;
     oblivious_indices_materialized_ = false;
+  }
+  if (has_sparse_cols_ && train_data_ != nullptr &&
+      (now_oblivious || config_->era_split_mode != std::string("none"))) {
+    shared_dataset_src_ = nullptr;
+    ExtractDatasetToMetal();
   }
   if (leaves_changed) {
     best_split_per_leaf_.resize(config_->num_leaves);
@@ -1004,17 +1055,143 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
   wide_feats_.clear();
   wide_cols_.clear();
 
-  for (int f = 0; f < num_features_; ++f) {
-    if (train_data_->FeatureNumBin(f) <= 256) {
-      feat_to_gpu_[f] = static_cast<int32_t>(gpu_to_feat_.size());
-      gpu_to_feat_.push_back(f);
-    } else {
-      wide_feats_.push_back(f);
+  const bool allow_sparse_cols =
+      (num_data_ >= 1024) &&
+      (config_ == nullptr ||
+       (config_->tree_growth != std::string("oblivious") &&
+        config_->era_split_mode == std::string("none")));
+  const size_t max_sparse_nnz_per_col =
+      (num_data_ > 0) ? (static_cast<size_t>(num_data_) * 3ULL) / 20ULL : 0ULL;
+
+  struct SparseColExtract {
+    int inner_feat = -1;
+    uint32_t omitted_bin = 0u;
+    std::vector<uint32_t> rows;
+    std::vector<uint8_t> bins;
+  };
+  std::vector<int> dense_feats;
+  std::vector<SparseColExtract> sparse_extracts;
+  dense_feats.reserve(num_features_);
+
+  if (allow_sparse_cols) {
+    // Check sparse candidates in parallel without scanning omitted entries on SparseBin columns.
+    std::vector<int> cand_feats;
+    cand_feats.reserve(num_features_);
+    for (int f = 0; f < num_features_; ++f) {
+      if (train_data_->FeatureNumBin(f) > 256) {
+        wide_feats_.push_back(f);
+        continue;
+      }
+      uint8_t bt = 0;
+      uint32_t mb = 0, xb = 0, mfb = 0;
+      const bool is_sparse_backing =
+          (train_data_->GetDenseFeatureData(f, &bt, &mb, &xb, &mfb) == nullptr);
+      const BinMapper* bm = train_data_->FeatureBinMapper(f);
+      if (is_sparse_backing || bm->sparse_rate() >= 0.85) {
+        cand_feats.push_back(f);
+      } else {
+        dense_feats.push_back(f);
+      }
+    }
+
+    if (!cand_feats.empty()) {
+      std::vector<SparseColExtract> cand_res(cand_feats.size());
+      std::vector<uint8_t> cand_ok(cand_feats.size(), 0u);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 4) if (cand_feats.size() >= 4)
+      for (size_t ci = 0; ci < cand_feats.size(); ++ci) {
+        const int f = cand_feats[ci];
+        SparseColExtract ext;
+        ext.inner_feat = f;
+        bool exceeded = false;
+        const bool visited = train_data_->ForEachFeatureNonDefault(
+            f, &ext.omitted_bin, [&](data_size_t row, uint32_t bin) -> bool {
+              if (ext.rows.size() >= max_sparse_nnz_per_col) {
+                exceeded = true;
+                return false;
+              }
+              ext.rows.push_back(static_cast<uint32_t>(row));
+              ext.bins.push_back(static_cast<uint8_t>(bin));
+              return true;
+            });
+        if (visited && !exceeded) {
+          cand_res[ci] = std::move(ext);
+          cand_ok[ci] = 1u;
+        }
+      }
+      for (size_t ci = 0; ci < cand_feats.size(); ++ci) {
+        if (cand_ok[ci] != 0u) {
+          sparse_extracts.push_back(std::move(cand_res[ci]));
+        } else {
+          dense_feats.push_back(cand_feats[ci]);
+        }
+      }
+      if (!sparse_extracts.empty()) {
+        size_t total_sparse_nnz = 0;
+        for (const auto& se : sparse_extracts) {
+          total_sparse_nnz += se.rows.size();
+        }
+        const size_t max_u32_nnz = static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 256ULL;
+        const size_t total_gpu_feats = dense_feats.size() + sparse_extracts.size();
+        const size_t n_pad_est = (static_cast<size_t>(num_data_) + 3ULL) & ~3ULL;
+        const size_t full_dense_f_pad = (total_gpu_feats + 7ULL) & ~7ULL;
+        const size_t full_dense_col_bytes = total_gpu_feats * n_pad_est;
+        const size_t full_dense_tiled_bytes = full_dense_f_pad * n_pad_est;
+        const size_t sparse_bytes =
+            total_sparse_nnz * (sizeof(uint32_t) + sizeof(uint8_t)) +
+            static_cast<size_t>(num_data_) * sizeof(int32_t);
+        const size_t dense_rem_f_pad = (dense_feats.size() + 7ULL) & ~7ULL;
+        const size_t hybrid_bytes =
+            dense_feats.size() * n_pad_est + dense_rem_f_pad * n_pad_est + sparse_bytes;
+        const bool majority_sparse = (sparse_extracts.size() * 2ULL >= total_gpu_feats);
+        const bool saves_large_mem =
+            (full_dense_col_bytes + full_dense_tiled_bytes > kMaxColBinsBytes) &&
+            (hybrid_bytes * 4ULL <= (full_dense_col_bytes + full_dense_tiled_bytes) * 3ULL);
+        bool demote_sparse = false;
+        if (total_sparse_nnz > max_u32_nnz) {
+          Log::Warning("MetalTreeLearner: aggregate sparse non-default count (%zu) exceeds 32-bit "
+                       "offset limit; demoting sparse columns to dense storage.",
+                       total_sparse_nnz);
+          demote_sparse = true;
+        } else if (!majority_sparse && !saves_large_mem) {
+          // Keep full dense device-tree / packed16 / concurrent-multiclass fast path when only a
+          // minority of features are sparse and dense buffers fit comfortably in memory.
+          demote_sparse = true;
+        }
+        if (demote_sparse) {
+          for (const auto& se : sparse_extracts) {
+            dense_feats.push_back(se.inner_feat);
+          }
+          sparse_extracts.clear();
+        }
+      }
+    }
+  } else {
+    for (int f = 0; f < num_features_; ++f) {
+      if (train_data_->FeatureNumBin(f) <= 256) {
+        dense_feats.push_back(f);
+      } else {
+        wide_feats_.push_back(f);
+      }
     }
   }
+  // Always keep dense_feats sorted in ascending inner-feature order so gpu_to_feat_ stays
+  // strictly aligned with active_gpu_feats even when sparse candidates were rejected or demoted.
+  std::sort(dense_feats.begin(), dense_feats.end());
+
+  for (int f : dense_feats) {
+    feat_to_gpu_[f] = static_cast<int32_t>(gpu_to_feat_.size());
+    gpu_to_feat_.push_back(f);
+  }
+  num_dense_gpu_features_ = static_cast<uint32_t>(gpu_to_feat_.size());
+  for (const auto& se : sparse_extracts) {
+    feat_to_gpu_[se.inner_feat] = static_cast<int32_t>(gpu_to_feat_.size());
+    gpu_to_feat_.push_back(se.inner_feat);
+  }
+  num_sparse_gpu_features_ = static_cast<uint32_t>(sparse_extracts.size());
+  has_sparse_cols_ = (num_sparse_gpu_features_ > 0u);
   gpu_num_features_ = static_cast<uint32_t>(gpu_to_feat_.size());
-  f_pad_ = (gpu_num_features_ + 7u) & ~7u;
-  if (f_pad_ == 0 && num_data_ > 0) f_pad_ = 8u;
+  f_pad_ = (num_dense_gpu_features_ + 7u) & ~7u;
+  if (f_pad_ == 0 && num_dense_gpu_features_ == 0 && !has_sparse_cols_ && num_data_ > 0) f_pad_ = 8u;
   fg_count_ = f_pad_ / 8u;
   n_pad_ = (static_cast<uint32_t>(num_data_) + 3u) & ~3u;
   if (n_pad_ == 0) n_pad_ = 4u;
@@ -1041,21 +1218,6 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
                      static_cast<size_t>(std::max<uint32_t>(1u, gpu_num_features_)) * sizeof(uint32_t));
 
   if (gpu_num_features_ > 0 && num_data_ > 0) {
-    size_t tiled_bytes = static_cast<size_t>(fg_count_) * n_pad_ * 8ULL;
-    size_t col_bytes = static_cast<size_t>(gpu_num_features_) * n_pad_;
-    has_col_bins_ = (col_bytes <= kMaxColBinsBytes);
-
-    EnsureSharedBuffer(metal_->dev, metal_->tiled_bins, tiled_bytes);
-    metal_->tiled_bins_ptr = reinterpret_cast<uint8_t*>(metal_->tiled_bins.contents);
-
-    if (has_col_bins_) {
-      EnsureSharedBuffer(metal_->dev, metal_->col_bins, col_bytes);
-      metal_->col_bins_ptr = reinterpret_cast<uint8_t*>(metal_->col_bins.contents);
-    } else {
-      metal_->col_bins = nil;
-      metal_->col_bins_ptr = nullptr;
-    }
-
     EnsureSharedBuffer(metal_->dev, metal_->feat_meta,
                        static_cast<size_t>(gpu_num_features_) * sizeof(metal::MetalFeatMeta));
     auto* metas = reinterpret_cast<metal::MetalFeatMeta*>(metal_->feat_meta.contents);
@@ -1083,89 +1245,162 @@ void MetalTreeLearner::ExtractDatasetToMetal() {
     EnsureSharedBuffer(metal_->dev, metal_->active_feats,
                        static_cast<size_t>(gpu_num_features_) * sizeof(uint32_t));
 
-    auto* tiled64 = reinterpret_cast<uint64_t*>(metal_->tiled_bins_ptr);
-    if (has_col_bins_) {
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
-      for (uint32_t g = 0; g < gpu_num_features_; ++g) {
-        uint8_t* col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
-        ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g], num_data_, col);
-        for (uint32_t k = static_cast<uint32_t>(num_data_); k < n_pad_; ++k) {
-          col[k] = 0u;
-        }
+    if (num_dense_gpu_features_ > 0u) {
+      size_t tiled_bytes = static_cast<size_t>(fg_count_) * n_pad_ * 8ULL;
+      size_t col_bytes = static_cast<size_t>(num_dense_gpu_features_) * n_pad_;
+      has_col_bins_ = (col_bytes <= kMaxColBinsBytes);
+
+      EnsureSharedBuffer(metal_->dev, metal_->tiled_bins, tiled_bytes);
+      metal_->tiled_bins_ptr = reinterpret_cast<uint8_t*>(metal_->tiled_bins.contents);
+
+      if (has_col_bins_) {
+        EnsureSharedBuffer(metal_->dev, metal_->col_bins, col_bytes);
+        metal_->col_bins_ptr = reinterpret_cast<uint8_t*>(metal_->col_bins.contents);
+      } else {
+        metal_->col_bins = nil;
+        metal_->col_bins_ptr = nullptr;
       }
-      constexpr data_size_t kRowTile = 4096;
-      const uint32_t n_tiles = static_cast<uint32_t>((num_data_ + kRowTile - 1) / kRowTile);
-      const uint32_t total_work = fg_count_ * n_tiles;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (uint32_t wt = 0; wt < total_work; ++wt) {
-        const uint32_t fg = wt / n_tiles;
-        const uint32_t rt = wt % n_tiles;
-        const data_size_t r0 = static_cast<data_size_t>(rt) * kRowTile;
-        const data_size_t r1 = std::min(r0 + kRowTile, num_data_);
-        const uint32_t g0 = fg * 8u;
-        const uint32_t nfeat = std::min(8u, gpu_num_features_ - g0);
-        uint64_t* dst64 = tiled64 + static_cast<size_t>(fg) * n_pad_;
-        if (nfeat == 8u) {
-          const uint8_t* c0 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 0u) * n_pad_;
-          const uint8_t* c1 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 1u) * n_pad_;
-          const uint8_t* c2 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 2u) * n_pad_;
-          const uint8_t* c3 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 3u) * n_pad_;
-          const uint8_t* c4 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 4u) * n_pad_;
-          const uint8_t* c5 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 5u) * n_pad_;
-          const uint8_t* c6 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 6u) * n_pad_;
-          const uint8_t* c7 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 7u) * n_pad_;
-          for (data_size_t r = r0; r < r1; ++r) {
-            dst64[r] = static_cast<uint64_t>(c0[r]) |
-                       (static_cast<uint64_t>(c1[r]) << 8) |
-                       (static_cast<uint64_t>(c2[r]) << 16) |
-                       (static_cast<uint64_t>(c3[r]) << 24) |
-                       (static_cast<uint64_t>(c4[r]) << 32) |
-                       (static_cast<uint64_t>(c5[r]) << 40) |
-                       (static_cast<uint64_t>(c6[r]) << 48) |
-                       (static_cast<uint64_t>(c7[r]) << 56);
-          }
-        } else {
-          const uint8_t* cols[8]{};
-          for (uint32_t df = 0u; df < nfeat; ++df) {
-            cols[df] = metal_->col_bins_ptr + static_cast<size_t>(g0 + df) * n_pad_;
-          }
-          for (data_size_t r = r0; r < r1; ++r) {
-            uint64_t val = 0ULL;
-            for (uint32_t df = 0u; df < nfeat; ++df) {
-              val |= static_cast<uint64_t>(cols[df][r]) << (df * 8u);
-            }
-            dst64[r] = val;
+
+      auto* tiled64 = reinterpret_cast<uint64_t*>(metal_->tiled_bins_ptr);
+      if (has_col_bins_) {
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1)
+        for (uint32_t g = 0; g < num_dense_gpu_features_; ++g) {
+          uint8_t* col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
+          ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g], num_data_, col);
+          for (uint32_t k = static_cast<uint32_t>(num_data_); k < n_pad_; ++k) {
+            col[k] = 0u;
           }
         }
-        if (rt + 1u == n_tiles) {
-          for (uint32_t r = static_cast<uint32_t>(num_data_); r < n_pad_; ++r) {
-            dst64[r] = 0ULL;
+        constexpr data_size_t kRowTile = 4096;
+        const uint32_t n_tiles = static_cast<uint32_t>((num_data_ + kRowTile - 1) / kRowTile);
+        const uint32_t total_work = fg_count_ * n_tiles;
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+        for (uint32_t wt = 0; wt < total_work; ++wt) {
+          const uint32_t fg = wt / n_tiles;
+          const uint32_t rt = wt % n_tiles;
+          const data_size_t r0 = static_cast<data_size_t>(rt) * kRowTile;
+          const data_size_t r1 = std::min(r0 + kRowTile, num_data_);
+          const uint32_t g0 = fg * 8u;
+          const uint32_t nfeat = std::min(8u, num_dense_gpu_features_ - g0);
+          uint64_t* dst64 = tiled64 + static_cast<size_t>(fg) * n_pad_;
+          if (nfeat == 8u) {
+            const uint8_t* c0 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 0u) * n_pad_;
+            const uint8_t* c1 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 1u) * n_pad_;
+            const uint8_t* c2 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 2u) * n_pad_;
+            const uint8_t* c3 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 3u) * n_pad_;
+            const uint8_t* c4 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 4u) * n_pad_;
+            const uint8_t* c5 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 5u) * n_pad_;
+            const uint8_t* c6 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 6u) * n_pad_;
+            const uint8_t* c7 = metal_->col_bins_ptr + static_cast<size_t>(g0 + 7u) * n_pad_;
+            for (data_size_t r = r0; r < r1; ++r) {
+              dst64[r] = static_cast<uint64_t>(c0[r]) |
+                         (static_cast<uint64_t>(c1[r]) << 8) |
+                         (static_cast<uint64_t>(c2[r]) << 16) |
+                         (static_cast<uint64_t>(c3[r]) << 24) |
+                         (static_cast<uint64_t>(c4[r]) << 32) |
+                         (static_cast<uint64_t>(c5[r]) << 40) |
+                         (static_cast<uint64_t>(c6[r]) << 48) |
+                         (static_cast<uint64_t>(c7[r]) << 56);
+            }
+          } else {
+            const uint8_t* cols[8]{};
+            for (uint32_t df = 0u; df < nfeat; ++df) {
+              cols[df] = metal_->col_bins_ptr + static_cast<size_t>(g0 + df) * n_pad_;
+            }
+            for (data_size_t r = r0; r < r1; ++r) {
+              uint64_t val = 0ULL;
+              for (uint32_t df = 0u; df < nfeat; ++df) {
+                val |= static_cast<uint64_t>(cols[df][r]) << (df * 8u);
+              }
+              dst64[r] = val;
+            }
+          }
+          if (rt + 1u == n_tiles) {
+            for (uint32_t r = static_cast<uint32_t>(num_data_); r < n_pad_; ++r) {
+              dst64[r] = 0ULL;
+            }
+          }
+        }
+      } else {
+        std::memset(metal_->tiled_bins_ptr, 0, tiled_bytes);
+        #pragma omp parallel num_threads(OMP_NUM_THREADS())
+        {
+          std::vector<uint8_t> tmp(static_cast<size_t>(num_data_) * 8ULL);
+          #pragma omp for schedule(dynamic, 1)
+          for (uint32_t fg = 0; fg < fg_count_; ++fg) {
+            const uint32_t g0 = fg * 8u;
+            const uint32_t nfeat = std::min(8u, num_dense_gpu_features_ - g0);
+            for (uint32_t df = 0u; df < nfeat; ++df) {
+              ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g0 + df], num_data_,
+                                     tmp.data() + static_cast<size_t>(df) * num_data_);
+            }
+            uint64_t* dst64 = tiled64 + static_cast<size_t>(fg) * n_pad_;
+            for (data_size_t r = 0; r < num_data_; ++r) {
+              uint64_t val = 0ULL;
+              for (uint32_t df = 0u; df < nfeat; ++df) {
+                val |= static_cast<uint64_t>(tmp[static_cast<size_t>(df) * num_data_ + r]) << (df * 8u);
+              }
+              dst64[r] = val;
+            }
           }
         }
       }
     } else {
-      std::memset(metal_->tiled_bins_ptr, 0, tiled_bytes);
-      #pragma omp parallel num_threads(OMP_NUM_THREADS())
-      {
-        std::vector<uint8_t> tmp(static_cast<size_t>(num_data_) * 8ULL);
-        #pragma omp for schedule(dynamic, 1)
-        for (uint32_t fg = 0; fg < fg_count_; ++fg) {
-          const uint32_t g0 = fg * 8u;
-          const uint32_t nfeat = std::min(8u, gpu_num_features_ - g0);
-          for (uint32_t df = 0u; df < nfeat; ++df) {
-            ExtractSingleFeatureU8(train_data_, gpu_to_feat_[g0 + df], num_data_,
-                                   tmp.data() + static_cast<size_t>(df) * num_data_);
-          }
-          uint64_t* dst64 = tiled64 + static_cast<size_t>(fg) * n_pad_;
-          for (data_size_t r = 0; r < num_data_; ++r) {
-            uint64_t val = 0ULL;
-            for (uint32_t df = 0u; df < nfeat; ++df) {
-              val |= static_cast<uint64_t>(tmp[static_cast<size_t>(df) * num_data_ + r]) << (df * 8u);
-            }
-            dst64[r] = val;
-          }
+      // All GPU features are sparse-compressed: skip allocating dense tiled_bins / col_bins!
+      has_col_bins_ = false;
+      metal_->col_bins = nil;
+      metal_->col_bins_ptr = nullptr;
+      EnsureSharedBuffer(metal_->dev, metal_->tiled_bins, 64u);
+      metal_->tiled_bins_ptr = reinterpret_cast<uint8_t*>(metal_->tiled_bins.contents);
+    }
+
+    if (has_sparse_cols_) {
+      size_t total_nnz = 0;
+      for (const auto& se : sparse_extracts) {
+        total_nnz += se.rows.size();
+      }
+      EnsureSharedBuffer(metal_->dev, metal_->sparse_col_meta,
+                         static_cast<size_t>(num_sparse_gpu_features_) * sizeof(metal::MetalSparseColMeta));
+      EnsureSharedBuffer(metal_->dev, metal_->sparse_rows,
+                         std::max<size_t>(1u, total_nnz) * sizeof(uint32_t));
+      EnsureSharedBuffer(metal_->dev, metal_->sparse_bins,
+                         std::max<size_t>(1u, total_nnz) * sizeof(uint8_t));
+      EnsureSharedBuffer(metal_->dev, metal_->row_leaf_id,
+                         static_cast<size_t>(num_data_) * sizeof(int32_t));
+      metal_->sparse_col_meta_ptr =
+          reinterpret_cast<metal::MetalSparseColMeta*>(metal_->sparse_col_meta.contents);
+      metal_->sparse_rows_ptr = reinterpret_cast<uint32_t*>(metal_->sparse_rows.contents);
+      metal_->sparse_bins_ptr = reinterpret_cast<uint8_t*>(metal_->sparse_bins.contents);
+      metal_->row_leaf_id_ptr = reinterpret_cast<int32_t*>(metal_->row_leaf_id.contents);
+      sparse_flip_mask_.assign(static_cast<size_t>(num_data_), 0u);
+      sparse_col_nnz_.resize(num_sparse_gpu_features_, 0u);
+
+      uint32_t cursor = 0u;
+      for (uint32_t sg = 0; sg < num_sparse_gpu_features_; ++sg) {
+        const auto& se = sparse_extracts[sg];
+        const uint32_t cnt = static_cast<uint32_t>(se.rows.size());
+        sparse_col_nnz_[sg] = cnt;
+        metal_->sparse_col_meta_ptr[sg].begin = cursor;
+        metal_->sparse_col_meta_ptr[sg].end = cursor + cnt;
+        metal_->sparse_col_meta_ptr[sg].omitted_bin = se.omitted_bin;
+        metal_->sparse_col_meta_ptr[sg].pad0 = 0u;
+        if (cnt > 0u) {
+          std::memcpy(metal_->sparse_rows_ptr + cursor, se.rows.data(), cnt * sizeof(uint32_t));
+          std::memcpy(metal_->sparse_bins_ptr + cursor, se.bins.data(), cnt * sizeof(uint8_t));
+          cursor += cnt;
         }
       }
+    } else {
+      metal_->sparse_col_meta = nil;
+      metal_->sparse_rows = nil;
+      metal_->sparse_bins = nil;
+      metal_->row_leaf_id = nil;
+      metal_->sparse_col_meta_ptr = nullptr;
+      metal_->sparse_rows_ptr = nullptr;
+      metal_->sparse_bins_ptr = nullptr;
+      metal_->row_leaf_id_ptr = nullptr;
+      sparse_flip_mask_.clear();
+      sparse_col_nnz_.clear();
     }
   }
 
@@ -1602,7 +1837,7 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     *out_use_device_tree = gh_by_pos;
   }
 
-  use_packed16_ = ((is_stoch || is_fixed) && qbins_ <= 128 && use_i32_hist_);
+  use_packed16_ = ((is_stoch || is_fixed) && qbins_ <= 128 && use_i32_hist_ && !has_sparse_cols_);
 
   int32_t* dst_gh = metal_->gh_a_ptr;
   uint32_t* dst_pk = metal_->packed_a_ptr;
@@ -1975,6 +2210,25 @@ void MetalTreeLearner::PrepareTreeGradients(const score_t* gradients, const scor
     dst_gh[2 * k + 1] = 0;
     dst_pk[k] = 0u;
   }
+  if (has_sparse_cols_) {
+    int64_t root_gq = 0;
+    int64_t root_hq = 0;
+    if (!has_bag) {
+      for (data_size_t i = 0; i < n_used; ++i) {
+        root_gq += static_cast<int64_t>(dst_gh[2 * i]);
+        root_hq += static_cast<int64_t>(dst_gh[2 * i + 1]);
+      }
+    } else {
+      for (data_size_t i = 0; i < n_used; ++i) {
+        const data_size_t row = used_data_indices_[i];
+        const data_size_t src_i = gh_by_pos ? i : row;
+        root_gq += static_cast<int64_t>(dst_gh[2 * src_i]);
+        root_hq += static_cast<int64_t>(dst_gh[2 * src_i + 1]);
+      }
+    }
+    leaf_states_[0].sum_grad_q = root_gq;
+    leaf_states_[0].sum_hess_q = root_hq;
+  }
   if (prof_.enabled) {
     prof_.prep_grad_us += ElapsedUs(t0);
   }
@@ -2002,6 +2256,90 @@ void MetalTreeLearner::RunGpuHistAndSplit(
                         static_cast<size_t>(compact_fg_count_) * n_pad_ * 8ULL);
   }
   id<MTLBuffer> tiled_bins_use = compact_active_ ? metal_->compact_tiled_bins : metal_->tiled_bins;
+
+  bool sparse_pre_dispatched = false;
+  if (has_sparse_cols_ && !compute_leaves.empty()) {
+    std::vector<uint32_t> sp_act;
+    sp_act.reserve(num_sparse_gpu_features_);
+    uint64_t total_sp_nnz = 0ULL;
+    for (uint32_t g : active_gpu_feats) {
+      if (g >= num_dense_gpu_features_) {
+        sp_act.push_back(g);
+        total_sp_nnz += sparse_col_nnz_[g - num_dense_gpu_features_];
+      }
+    }
+    const uint32_t K_sp = static_cast<uint32_t>(compute_leaves.size());
+    constexpr uint64_t kMaxSparseVisitsPerCB = 16000000ULL;
+    if (!sp_act.empty() && K_sp > 1u &&
+        static_cast<uint64_t>(K_sp) * total_sp_nnz > kMaxSparseVisitsPerCB) {
+      const uint32_t num_sp_act = static_cast<uint32_t>(sp_act.size());
+      EnsureSharedBuffer(metal_->dev, metal_->sparse_active_feats,
+                         static_cast<size_t>(num_sp_act) * sizeof(uint32_t));
+      std::memcpy(metal_->sparse_active_feats.contents, sp_act.data(),
+                  static_cast<size_t>(num_sp_act) * sizeof(uint32_t));
+      const uint32_t leaf_batch = std::max<uint32_t>(
+          1u, static_cast<uint32_t>(kMaxSparseVisitsPerCB / std::max<uint64_t>(1ULL, total_sp_nnz)));
+      EnsureSharedBuffer(metal_->dev, metal_->sparse_hist_leaves,
+                         static_cast<size_t>(leaf_batch) * sizeof(metal::MetalSparseHistLeafDesc));
+      for (uint32_t k0 = 0; k0 < K_sp; k0 += leaf_batch) {
+        const uint32_t kc = std::min(leaf_batch, K_sp - k0);
+        auto* sld = reinterpret_cast<metal::MetalSparseHistLeafDesc*>(metal_->sparse_hist_leaves.contents);
+        for (uint32_t k = 0; k < kc; ++k) {
+          const int lid = compute_leaves[k0 + k];
+          sld[k].leaf_id = static_cast<uint32_t>(lid);
+          sld[k].hist_slot = static_cast<uint32_t>(leaf_states_[lid].hist_slot);
+          sld[k].pad0 = 0u;
+          sld[k].pad1 = 0u;
+          sld[k].sum_g_q = leaf_states_[lid].sum_grad_q;
+          sld[k].sum_h_q = leaf_states_[lid].sum_hess_q;
+        }
+        metal::MetalSparseHistParams sp_hp{
+            num_sp_act, kc, num_dense_gpu_features_, hist_feat_stride_,
+            const_hess_u, use_packed16_ ? 1u : 0u, 0u, 0u};
+        @autoreleasepool {
+          id<MTLCommandBuffer> sp_cb = [metal_->queue commandBuffer];
+          id<MTLComputeCommandEncoder> sp_enc = [sp_cb computeCommandEncoder];
+          ScopedComputeEncoder sp_guard(sp_enc);
+          if (use_i32_hist_) {
+            [sp_enc setComputePipelineState:metal_->pso_hist_sparse_i32];
+            [sp_enc setBuffer:metal_->sparse_col_meta offset:0 atIndex:0];
+            [sp_enc setBuffer:metal_->sparse_rows offset:0 atIndex:1];
+            [sp_enc setBuffer:metal_->sparse_bins offset:0 atIndex:2];
+            [sp_enc setBuffer:metal_->row_leaf_id offset:0 atIndex:3];
+            [sp_enc setBuffer:metal_->gh_a offset:0 atIndex:4];
+            [sp_enc setBuffer:metal_->packed_gh_a offset:0 atIndex:5];
+            [sp_enc setBuffer:metal_->sparse_active_feats offset:0 atIndex:6];
+            [sp_enc setBuffer:metal_->sparse_hist_leaves offset:0 atIndex:7];
+            [sp_enc setBuffer:metal_->hist_g offset:0 atIndex:8];
+            [sp_enc setBuffer:metal_->hist_h offset:0 atIndex:9];
+            [sp_enc setBytes:&sp_hp length:sizeof(sp_hp) atIndex:10];
+          } else {
+            [sp_enc setComputePipelineState:metal_->pso_hist_sparse_long];
+            [sp_enc setBuffer:metal_->sparse_col_meta offset:0 atIndex:0];
+            [sp_enc setBuffer:metal_->sparse_rows offset:0 atIndex:1];
+            [sp_enc setBuffer:metal_->sparse_bins offset:0 atIndex:2];
+            [sp_enc setBuffer:metal_->row_leaf_id offset:0 atIndex:3];
+            [sp_enc setBuffer:metal_->gh_a offset:0 atIndex:4];
+            [sp_enc setBuffer:metal_->sparse_active_feats offset:0 atIndex:5];
+            [sp_enc setBuffer:metal_->sparse_hist_leaves offset:0 atIndex:6];
+            [sp_enc setBuffer:metal_->hist_g offset:0 atIndex:7];
+            [sp_enc setBuffer:metal_->hist_h offset:0 atIndex:8];
+            [sp_enc setBytes:&sp_hp length:sizeof(sp_hp) atIndex:9];
+          }
+          [sp_enc dispatchThreadgroups:MTLSizeMake(num_sp_act, kc, 1)
+                 threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+          sp_guard.end();
+          [sp_cb commit];
+          [sp_cb waitUntilCompleted];
+          if ([sp_cb status] != MTLCommandBufferStatusCompleted) {
+            Log::Fatal("Metal sparse histogram command buffer failed (status=%ld)",
+                       static_cast<long>([sp_cb status]));
+          }
+        }
+      }
+      sparse_pre_dispatched = true;
+    }
+  }
 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [metal_->queue commandBuffer];
@@ -2053,18 +2391,45 @@ void MetalTreeLearner::RunGpuHistAndSplit(
         total_rows += leaf_count_[lid];
       }
 
+      uint32_t dense_num_active = num_active;
+      id<MTLBuffer> dense_act_buf = metal_->active_feats;
+      bool dense_is_contig = is_contig_active;
+      std::vector<uint32_t> dense_act_vec;
+      std::vector<uint32_t> sparse_act_vec;
+      if (has_sparse_cols_) {
+        dense_act_vec.reserve(num_dense_gpu_features_);
+        sparse_act_vec.reserve(num_sparse_gpu_features_);
+        for (uint32_t g : active_gpu_feats) {
+          if (g < num_dense_gpu_features_) {
+            dense_act_vec.push_back(g);
+          } else {
+            sparse_act_vec.push_back(g);
+          }
+        }
+        dense_num_active = static_cast<uint32_t>(dense_act_vec.size());
+        dense_is_contig = false;
+        if (dense_num_active > 0u) {
+          EnsureSharedBuffer(metal_->dev, metal_->dense_active_feats,
+                             static_cast<size_t>(dense_num_active) * sizeof(uint32_t));
+          std::memcpy(metal_->dense_active_feats.contents, dense_act_vec.data(),
+                      static_cast<size_t>(dense_num_active) * sizeof(uint32_t));
+          dense_act_buf = metal_->dense_active_feats;
+        }
+      }
+
       const bool is_contiguous_root =
           (K == 1u && compute_leaves[0] == 0 && used_data_indices_ == nullptr &&
            leaf_count_[0] == num_data_ && has_col_bins_);
 
+      if (dense_num_active > 0u) {
       if (is_contiguous_root) {
-        uint32_t B = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 200u / std::max(1u, num_active)));
+        uint32_t B = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 200u / std::max(1u, dense_num_active)));
         if (num_data_ < 32768) B = 1u;
         metal::MetalHistDispatchParams hp{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, 1u, B, 1u, flush_iters, const_hess_u, 0u, 0u, 0u};
+            dense_num_active, 1u, B, 1u, flush_iters, const_hess_u, 0u, 0u, 0u};
         if (B > 1u) {
-          size_t pbytes = static_cast<size_t>(num_active) * B * 256ULL * elem_size;
+          size_t pbytes = static_cast<size_t>(dense_num_active) * B * 256ULL * elem_size;
           EnsurePrivateBuffer(metal_->dev, metal_->partial_g, pbytes);
           EnsurePrivateBuffer(metal_->dev, metal_->partial_h, pbytes);
         }
@@ -2075,7 +2440,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           [enc setComputePipelineState:metal_->pso_hist_col_packed16_i32];
           [enc setBuffer:metal_->col_bins offset:0 atIndex:0];
           [enc setBuffer:metal_->packed_gh_a offset:0 atIndex:1];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:2];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:2];
           [enc setBuffer:dst_g offset:0 atIndex:3];
           [enc setBuffer:dst_h offset:0 atIndex:4];
           [enc setBytes:&hp length:sizeof(hp) atIndex:5];
@@ -2084,12 +2449,12 @@ void MetalTreeLearner::RunGpuHistAndSplit(
                                                       : metal_->pso_hist_col_vec4_long)];
           [enc setBuffer:metal_->col_bins offset:0 atIndex:0];
           [enc setBuffer:metal_->gh_a offset:0 atIndex:1];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:2];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:2];
           [enc setBuffer:dst_g offset:0 atIndex:3];
           [enc setBuffer:dst_h offset:0 atIndex:4];
           [enc setBytes:&hp length:sizeof(hp) atIndex:5];
         }
-        [enc dispatchThreadgroups:MTLSizeMake(num_active * B, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(dense_num_active * B, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
         if (B > 1u) {
@@ -2097,7 +2462,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
                                                       : metal_->pso_reduce_partials_long)];
           [enc setBuffer:metal_->partial_g offset:0 atIndex:0];
           [enc setBuffer:metal_->partial_h offset:0 atIndex:1];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:2];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:2];
           [enc setBuffer:metal_->hist_leaves offset:0 atIndex:3];
           [enc setBuffer:metal_->hist_g offset:0 atIndex:4];
           [enc setBuffer:metal_->hist_h offset:0 atIndex:5];
@@ -2107,16 +2472,16 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           } else {
             [enc setBytes:&hp length:sizeof(hp) atIndex:6];
           }
-          [enc dispatchThreadgroups:MTLSizeMake(num_active, 1, 1)
+          [enc dispatchThreadgroups:MTLSizeMake(dense_num_active, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
       } else if (use_i32_hist_ && !use_packed16_ && K == 1u && has_col_bins_ && total_rows >= 32768ULL && !root_implicit_iota_) {
-        uint32_t B = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 160u / std::max(1u, num_active)));
+        uint32_t B = std::max<uint32_t>(1u, std::min<uint32_t>(16u, 160u / std::max(1u, dense_num_active)));
         metal::MetalHistDispatchParams hp{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, 1u, B, 0u, flush_iters, const_hess_u, 0u, 0u, 0u};
+            dense_num_active, 1u, B, 0u, flush_iters, const_hess_u, 0u, 0u, 0u};
         if (B > 1u) {
-          size_t pbytes = static_cast<size_t>(num_active) * B * 256ULL * elem_size;
+          size_t pbytes = static_cast<size_t>(dense_num_active) * B * 256ULL * elem_size;
           EnsurePrivateBuffer(metal_->dev, metal_->partial_g, pbytes);
           EnsurePrivateBuffer(metal_->dev, metal_->partial_h, pbytes);
         }
@@ -2126,29 +2491,29 @@ void MetalTreeLearner::RunGpuHistAndSplit(
         [enc setBuffer:metal_->col_bins offset:0 atIndex:0];
         [enc setBuffer:metal_->gh_a offset:0 atIndex:1];
         [enc setBuffer:metal_->indices_a offset:0 atIndex:2];
-        [enc setBuffer:metal_->active_feats offset:0 atIndex:3];
+        [enc setBuffer:dense_act_buf offset:0 atIndex:3];
         [enc setBuffer:metal_->hist_leaves offset:0 atIndex:4];
         [enc setBuffer:dst_g offset:0 atIndex:5];
         [enc setBuffer:dst_h offset:0 atIndex:6];
         [enc setBytes:&hp length:sizeof(hp) atIndex:7];
-        [enc dispatchThreadgroups:MTLSizeMake(num_active * B, 1, 1)
+        [enc dispatchThreadgroups:MTLSizeMake(dense_num_active * B, 1, 1)
             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         if (B > 1u) {
           [enc setComputePipelineState:metal_->pso_reduce_partials_i32];
           [enc setBuffer:metal_->partial_g offset:0 atIndex:0];
           [enc setBuffer:metal_->partial_h offset:0 atIndex:1];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:2];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:2];
           [enc setBuffer:metal_->hist_leaves offset:0 atIndex:3];
           [enc setBuffer:metal_->hist_g offset:0 atIndex:4];
           [enc setBuffer:metal_->hist_h offset:0 atIndex:5];
           [enc setBuffer:metal_->dev_level_state offset:0 atIndex:6];
           [enc setBytes:&hp length:sizeof(hp) atIndex:7];
-          [enc dispatchThreadgroups:MTLSizeMake(num_active, 1, 1)
+          [enc dispatchThreadgroups:MTLSizeMake(dense_num_active, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
       } else {
         // Level-batched 8-features-per-TG (striped-tile layout, fg outer / leaf inner for SLC!)
-        const uint32_t fgroups = (num_active + 7u) / 8u;
+        const uint32_t fgroups = (dense_num_active + 7u) / 8u;
         const uint32_t tasks = K * fgroups;
         uint32_t B = 1u;
         if (tasks < 64u && total_rows >= 32768ULL) {
@@ -2157,9 +2522,9 @@ void MetalTreeLearner::RunGpuHistAndSplit(
         const uint32_t impl_iota = (root_implicit_iota_ && K == 1u && compute_leaves[0] == 0) ? 1u : 0u;
         metal::MetalHistDispatchParams hp{
             static_cast<uint32_t>(num_data_), n_pad_, hist_feat_stride_,
-            num_active, K, B, impl_iota, flush_iters, const_hess_u, 0u, 0u, 0u};
+            dense_num_active, K, B, impl_iota, flush_iters, const_hess_u, 0u, 0u, 0u};
         if (B > 1u) {
-          size_t pbytes = static_cast<size_t>(K) * num_active * B * 256ULL * elem_size;
+          size_t pbytes = static_cast<size_t>(K) * dense_num_active * B * 256ULL * elem_size;
           EnsurePrivateBuffer(metal_->dev, metal_->partial_g, pbytes);
           EnsurePrivateBuffer(metal_->dev, metal_->partial_h, pbytes);
         }
@@ -2168,7 +2533,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           EnsurePrivateBuffer(metal_->dev, metal_->partial_h, 256ULL * elem_size);
         }
 
-        if (use_i32_hist_ && is_contig_active && use_packed16_) {
+        if (use_i32_hist_ && dense_is_contig && use_packed16_) {
           [enc setComputePipelineState:metal_->pso_hist_tiled_8feat_p16_i32];
           [enc setBuffer:tiled_bins_use offset:0 atIndex:0];
           [enc setBuffer:metal_->packed_gh_a offset:0 atIndex:1];
@@ -2180,7 +2545,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           [enc setBuffer:metal_->partial_h offset:0 atIndex:7];
           [enc setBuffer:metal_->dev_level_state offset:0 atIndex:8];
           [enc setBytes:&hp length:sizeof(hp) atIndex:9];
-        } else if (use_i32_hist_ && is_contig_active) {
+        } else if (use_i32_hist_ && dense_is_contig) {
           [enc setComputePipelineState:metal_->pso_hist_tiled_8feat_i32];
           [enc setBuffer:tiled_bins_use offset:0 atIndex:0];
           [enc setBuffer:metal_->gh_a offset:0 atIndex:1];
@@ -2197,7 +2562,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           [enc setBuffer:metal_->tiled_bins offset:0 atIndex:0];
           [enc setBuffer:metal_->gh_a offset:0 atIndex:1];
           [enc setBuffer:metal_->indices_a offset:0 atIndex:2];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:3];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:3];
           [enc setBuffer:metal_->hist_leaves offset:0 atIndex:4];
           [enc setBuffer:metal_->hist_g offset:0 atIndex:5];
           [enc setBuffer:metal_->hist_h offset:0 atIndex:6];
@@ -2212,7 +2577,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           [enc setBuffer:tiled_bins_use offset:0 atIndex:0];
           [enc setBuffer:metal_->gh_a offset:0 atIndex:1];
           [enc setBuffer:metal_->indices_a offset:0 atIndex:2];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:3];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:3];
           [enc setBuffer:metal_->hist_leaves offset:0 atIndex:4];
           [enc setBuffer:dst_g offset:0 atIndex:5];
           [enc setBuffer:dst_h offset:0 atIndex:6];
@@ -2225,7 +2590,7 @@ void MetalTreeLearner::RunGpuHistAndSplit(
                                                       : metal_->pso_reduce_partials_long)];
           [enc setBuffer:metal_->partial_g offset:0 atIndex:0];
           [enc setBuffer:metal_->partial_h offset:0 atIndex:1];
-          [enc setBuffer:metal_->active_feats offset:0 atIndex:2];
+          [enc setBuffer:dense_act_buf offset:0 atIndex:2];
           [enc setBuffer:metal_->hist_leaves offset:0 atIndex:3];
           [enc setBuffer:metal_->hist_g offset:0 atIndex:4];
           [enc setBuffer:metal_->hist_h offset:0 atIndex:5];
@@ -2235,9 +2600,64 @@ void MetalTreeLearner::RunGpuHistAndSplit(
           } else {
             [enc setBytes:&hp length:sizeof(hp) atIndex:6];
           }
-          [enc dispatchThreadgroups:MTLSizeMake(K * num_active, 1, 1)
+          [enc dispatchThreadgroups:MTLSizeMake(K * dense_num_active, 1, 1)
               threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         }
+      }
+      }
+
+      if (has_sparse_cols_ && !sparse_pre_dispatched && !sparse_act_vec.empty()) {
+        const uint32_t num_sp_act = static_cast<uint32_t>(sparse_act_vec.size());
+        EnsureSharedBuffer(metal_->dev, metal_->sparse_active_feats,
+                           static_cast<size_t>(num_sp_act) * sizeof(uint32_t));
+        std::memcpy(metal_->sparse_active_feats.contents, sparse_act_vec.data(),
+                    static_cast<size_t>(num_sp_act) * sizeof(uint32_t));
+        EnsureSharedBuffer(metal_->dev, metal_->sparse_hist_leaves,
+                           static_cast<size_t>(K) * sizeof(metal::MetalSparseHistLeafDesc));
+        auto* sld = reinterpret_cast<metal::MetalSparseHistLeafDesc*>(metal_->sparse_hist_leaves.contents);
+        for (uint32_t k = 0; k < K; ++k) {
+          const int lid = compute_leaves[k];
+          sld[k].leaf_id = static_cast<uint32_t>(lid);
+          sld[k].hist_slot = static_cast<uint32_t>(leaf_states_[lid].hist_slot);
+          sld[k].pad0 = 0u;
+          sld[k].pad1 = 0u;
+          sld[k].sum_g_q = leaf_states_[lid].sum_grad_q;
+          sld[k].sum_h_q = leaf_states_[lid].sum_hess_q;
+        }
+        const uint32_t is_unbagged_root_u =
+            (K == 1u && compute_leaves[0] == 0 && used_data_indices_ == nullptr &&
+             leaf_count_[0] == num_data_) ? 1u : 0u;
+        metal::MetalSparseHistParams sp_hp{
+            num_sp_act, K, num_dense_gpu_features_, hist_feat_stride_,
+            const_hess_u, use_packed16_ ? 1u : 0u, is_unbagged_root_u, 0u};
+        if (use_i32_hist_) {
+          [enc setComputePipelineState:metal_->pso_hist_sparse_i32];
+          [enc setBuffer:metal_->sparse_col_meta offset:0 atIndex:0];
+          [enc setBuffer:metal_->sparse_rows offset:0 atIndex:1];
+          [enc setBuffer:metal_->sparse_bins offset:0 atIndex:2];
+          [enc setBuffer:metal_->row_leaf_id offset:0 atIndex:3];
+          [enc setBuffer:metal_->gh_a offset:0 atIndex:4];
+          [enc setBuffer:metal_->packed_gh_a offset:0 atIndex:5];
+          [enc setBuffer:metal_->sparse_active_feats offset:0 atIndex:6];
+          [enc setBuffer:metal_->sparse_hist_leaves offset:0 atIndex:7];
+          [enc setBuffer:metal_->hist_g offset:0 atIndex:8];
+          [enc setBuffer:metal_->hist_h offset:0 atIndex:9];
+          [enc setBytes:&sp_hp length:sizeof(sp_hp) atIndex:10];
+        } else {
+          [enc setComputePipelineState:metal_->pso_hist_sparse_long];
+          [enc setBuffer:metal_->sparse_col_meta offset:0 atIndex:0];
+          [enc setBuffer:metal_->sparse_rows offset:0 atIndex:1];
+          [enc setBuffer:metal_->sparse_bins offset:0 atIndex:2];
+          [enc setBuffer:metal_->row_leaf_id offset:0 atIndex:3];
+          [enc setBuffer:metal_->gh_a offset:0 atIndex:4];
+          [enc setBuffer:metal_->sparse_active_feats offset:0 atIndex:5];
+          [enc setBuffer:metal_->sparse_hist_leaves offset:0 atIndex:6];
+          [enc setBuffer:metal_->hist_g offset:0 atIndex:7];
+          [enc setBuffer:metal_->hist_h offset:0 atIndex:8];
+          [enc setBytes:&sp_hp length:sizeof(sp_hp) atIndex:9];
+        }
+        [enc dispatchThreadgroups:MTLSizeMake(num_sp_act, K, 1)
+            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       }
     }
 
@@ -3629,7 +4049,22 @@ void MetalTreeLearner::RunCpuHistAndSub(
   const bool up16 = use_packed16_;
   const bool dense_hist = (hist_feat_stride_ == num_active);
 
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1) if (static_cast<uint64_t>(cnt) * num_active >= 16384ULL)
+  uint64_t est_work = 0ULL;
+  if (has_sparse_cols_) {
+    const uint64_t bsearch_cap = static_cast<uint64_t>(cnt) * 16ULL;
+    for (uint32_t a = 0; a < num_active; ++a) {
+      const uint32_t g = active_gpu_feats[a];
+      if (g >= num_dense_gpu_features_) {
+        est_work += std::min<uint64_t>(sparse_col_nnz_[g - num_dense_gpu_features_], bsearch_cap);
+      } else {
+        est_work += static_cast<uint64_t>(cnt);
+      }
+    }
+  } else {
+    est_work = static_cast<uint64_t>(cnt) * num_active;
+  }
+
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1) if (est_work >= 16384ULL)
   for (uint32_t a = 0; a < num_active; ++a) {
     const uint32_t g = active_gpu_feats[a];
     const uint32_t hist_f = dense_hist ? a : g;
@@ -3640,7 +4075,48 @@ void MetalTreeLearner::RunCpuHistAndSub(
       int32_t* sh = metal_->hist_h32_ptr + (static_cast<size_t>(small_slot) * hist_feat_stride_ + hist_f) * 256ULL;
       std::memset(sg, 0, static_cast<size_t>(nb) * sizeof(int32_t));
       std::memset(sh, 0, static_cast<size_t>(nb) * sizeof(int32_t));
-      if (has_col_bins_) {
+      if (has_sparse_cols_ && g >= num_dense_gpu_features_) {
+        const auto& cm = metal_->sparse_col_meta_ptr[g - num_dense_gpu_features_];
+        const uint32_t* srows = metal_->sparse_rows_ptr;
+        const uint8_t* sbins = metal_->sparse_bins_ptr;
+        const int32_t* rlid = metal_->row_leaf_id_ptr;
+        const uint32_t col_nnz = cm.end - cm.begin;
+        int64_t nondef_g = 0;
+        int64_t nondef_h = 0;
+        if (static_cast<uint64_t>(cnt) * 16ULL < static_cast<uint64_t>(col_nnz)) {
+          const uint32_t* sr_begin = srows + cm.begin;
+          const uint32_t* sr_end = srows + cm.end;
+          for (data_size_t i = 0; i < cnt; ++i) {
+            const uint32_t r = static_cast<uint32_t>(idx[i]);
+            const uint32_t* it = std::lower_bound(sr_begin, sr_end, r);
+            if (it != sr_end && *it == r) {
+              const uint32_t p = cm.begin + static_cast<uint32_t>(it - sr_begin);
+              const uint8_t b = sbins[p];
+              const int32_t gv = gh[2 * r];
+              const int32_t hv = is_constant_hessian_ ? 1 : gh[2 * r + 1];
+              sg[b] += gv;
+              sh[b] += hv;
+              nondef_g += static_cast<int64_t>(gv);
+              nondef_h += static_cast<int64_t>(hv);
+            }
+          }
+        } else {
+          for (uint32_t p = cm.begin; p < cm.end; ++p) {
+            const uint32_t r = srows[p];
+            if (rlid[r] == smaller_leaf) {
+              const uint8_t b = sbins[p];
+              const int32_t gv = gh[2 * r];
+              const int32_t hv = is_constant_hessian_ ? 1 : gh[2 * r + 1];
+              sg[b] += gv;
+              sh[b] += hv;
+              nondef_g += static_cast<int64_t>(gv);
+              nondef_h += static_cast<int64_t>(hv);
+            }
+          }
+        }
+        sg[cm.omitted_bin] = static_cast<int32_t>(leaf_states_[smaller_leaf].sum_grad_q - nondef_g);
+        sh[cm.omitted_bin] = static_cast<int32_t>(leaf_states_[smaller_leaf].sum_hess_q - nondef_h);
+      } else if (has_col_bins_) {
         const uint8_t* col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
         if (up16) {
           for (data_size_t i = 0; i < cnt; ++i) {
@@ -3696,7 +4172,48 @@ void MetalTreeLearner::RunCpuHistAndSub(
       int64_t* sh = metal_->hist_h64_ptr + (static_cast<size_t>(small_slot) * hist_feat_stride_ + hist_f) * 256ULL;
       std::memset(sg, 0, static_cast<size_t>(nb) * sizeof(int64_t));
       std::memset(sh, 0, static_cast<size_t>(nb) * sizeof(int64_t));
-      if (has_col_bins_) {
+      if (has_sparse_cols_ && g >= num_dense_gpu_features_) {
+        const auto& cm = metal_->sparse_col_meta_ptr[g - num_dense_gpu_features_];
+        const uint32_t* srows = metal_->sparse_rows_ptr;
+        const uint8_t* sbins = metal_->sparse_bins_ptr;
+        const int32_t* rlid = metal_->row_leaf_id_ptr;
+        const uint32_t col_nnz = cm.end - cm.begin;
+        int64_t nondef_g = 0;
+        int64_t nondef_h = 0;
+        if (static_cast<uint64_t>(cnt) * 16ULL < static_cast<uint64_t>(col_nnz)) {
+          const uint32_t* sr_begin = srows + cm.begin;
+          const uint32_t* sr_end = srows + cm.end;
+          for (data_size_t i = 0; i < cnt; ++i) {
+            const uint32_t r = static_cast<uint32_t>(idx[i]);
+            const uint32_t* it = std::lower_bound(sr_begin, sr_end, r);
+            if (it != sr_end && *it == r) {
+              const uint32_t p = cm.begin + static_cast<uint32_t>(it - sr_begin);
+              const uint8_t b = sbins[p];
+              const int64_t gv = static_cast<int64_t>(gh[2 * r]);
+              const int64_t hv = is_constant_hessian_ ? 1 : static_cast<int64_t>(gh[2 * r + 1]);
+              sg[b] += gv;
+              sh[b] += hv;
+              nondef_g += gv;
+              nondef_h += hv;
+            }
+          }
+        } else {
+          for (uint32_t p = cm.begin; p < cm.end; ++p) {
+            const uint32_t r = srows[p];
+            if (rlid[r] == smaller_leaf) {
+              const uint8_t b = sbins[p];
+              const int64_t gv = static_cast<int64_t>(gh[2 * r]);
+              const int64_t hv = is_constant_hessian_ ? 1 : static_cast<int64_t>(gh[2 * r + 1]);
+              sg[b] += gv;
+              sh[b] += hv;
+              nondef_g += gv;
+              nondef_h += hv;
+            }
+          }
+        }
+        sg[cm.omitted_bin] = leaf_states_[smaller_leaf].sum_grad_q - nondef_g;
+        sh[cm.omitted_bin] = leaf_states_[smaller_leaf].sum_hess_q - nondef_h;
+      } else if (has_col_bins_) {
         const uint8_t* col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
         for (data_size_t i = 0; i < cnt; ++i) {
           const data_size_t r = idx[i];
@@ -4284,7 +4801,31 @@ bool MetalTreeLearner::PartitionLeaf(int leaf, int inner_feat, uint32_t threshol
     uint8_t lut[256];
     BuildGoLeftLUT(train_data_->FeatureBinMapper(inner_feat), threshold,
                    cat_bitset_inner, is_numerical, default_left, lut);
-    if (has_col_bins_) {
+    if (has_sparse_cols_ && static_cast<uint32_t>(g) >= num_dense_gpu_features_) {
+      const auto& cm = metal_->sparse_col_meta_ptr[static_cast<uint32_t>(g) - num_dense_gpu_features_];
+      const uint32_t* srows = metal_->sparse_rows_ptr;
+      const uint8_t* sbins = metal_->sparse_bins_ptr;
+      const uint8_t def_go = lut[cm.omitted_bin];
+      uint8_t* flip = sparse_flip_mask_.data();
+      for (uint32_t p = cm.begin; p < cm.end; ++p) {
+        if (lut[sbins[p]] != def_go) {
+          flip[srows[p]] = 1u;
+        }
+      }
+      if (root_implicit_iota_ && leaf == 0) {
+        left_cnt = ParallelOmpPartitionImplicitRoot(cnt, metal_->indices_ptr, [&](data_size_t row) {
+          return (flip[row] ^ def_go) != 0u;
+        });
+        root_implicit_iota_ = false;
+      } else {
+        left_cnt = ParallelOmpPartition(idx, cnt, scratch_indices_.data(), [&](data_size_t row) {
+          return (flip[row] ^ def_go) != 0u;
+        });
+      }
+      for (uint32_t p = cm.begin; p < cm.end; ++p) {
+        flip[srows[p]] = 0u;
+      }
+    } else if (has_col_bins_) {
       const uint8_t* bins_col = metal_->col_bins_ptr + static_cast<size_t>(g) * n_pad_;
       if (root_implicit_iota_ && leaf == 0) {
         left_cnt = ParallelOmpPartitionImplicitRoot(cnt, metal_->indices_ptr, [&](data_size_t row) {
@@ -4345,6 +4886,23 @@ bool MetalTreeLearner::PartitionLeaf(int leaf, int inner_feat, uint32_t threshol
   if (left_cnt == 0 || right_cnt == 0) {
     return false;
   }
+  if (has_sparse_cols_) {
+    int32_t* rlid = metal_->row_leaf_id_ptr;
+    const int32_t* gh = metal_->gh_a_ptr;
+    const data_size_t* r_idx = metal_->indices_ptr + begin + left_cnt;
+    int64_t right_gq = 0;
+    int64_t right_hq = 0;
+    for (data_size_t i = 0; i < right_cnt; ++i) {
+      const data_size_t row = r_idx[i];
+      rlid[row] = right_leaf;
+      right_gq += static_cast<int64_t>(gh[2 * row]);
+      right_hq += is_constant_hessian_ ? 1 : static_cast<int64_t>(gh[2 * row + 1]);
+    }
+    leaf_states_[right_leaf].sum_grad_q = right_gq;
+    leaf_states_[right_leaf].sum_hess_q = right_hq;
+    leaf_states_[leaf].sum_grad_q -= right_gq;
+    leaf_states_[leaf].sum_hess_q -= right_hq;
+  }
   leaf_count_[leaf] = left_cnt;
   leaf_begin_[right_leaf] = begin + left_cnt;
   leaf_count_[right_leaf] = right_cnt;
@@ -4376,7 +4934,7 @@ void MetalTreeLearner::PartitionLevelBatch(const std::vector<int>& leaves_to_spl
     if (!is_num[i]) {
       cat_bitsets[i] = Common::ConstructBitset(si.cat_threshold.data(), si.num_cat_threshold);
     }
-    if (leaf_count_[leaf] >= 48000 || (root_implicit_iota_ && leaf == 0)) {
+    if (has_sparse_cols_ || leaf_count_[leaf] >= 48000 || (root_implicit_iota_ && leaf == 0)) {
       large_idx.push_back(i);
     } else {
       small_idx.push_back(i);
@@ -4611,6 +5169,9 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
       active_wide_feats->push_back(f);
     }
   }
+  if (has_sparse_cols_) {
+    std::sort(active_gpu_feats->begin(), active_gpu_feats->end());
+  }
 
   for (uint32_t a = 0; a < static_cast<uint32_t>(active_gpu_feats->size()); ++a) {
     int inner_f = gpu_to_feat_[(*active_gpu_feats)[a]];
@@ -4630,7 +5191,7 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
               (static_cast<uint64_t>(qbins_root) + 2ULL) <
           kMaxI32SumRoot;
   const bool will_pack16 = is_quant_mode && qbins_root <= 128 && will_use_i32_quant;
-  compact_active_ = (num_active > 0u && gpu_num_features_ > 0u &&
+  compact_active_ = (!has_sparse_cols_ && num_active > 0u && gpu_num_features_ > 0u &&
                      num_active < gpu_num_features_ && num_data_ > 0 &&
                      (num_active * 100u < gpu_num_features_ * 95u || will_pack16));
   if (compact_active_) {
@@ -4657,11 +5218,20 @@ void MetalTreeLearner::PrepareTreeFeatureAndRootState(
   if (used_data_indices_ == nullptr) {
     leaf_count_[0] = num_data_;
     root_implicit_iota_ = true;
+    if (has_sparse_cols_ && num_data_ > 0) {
+      std::memset(metal_->row_leaf_id_ptr, 0, static_cast<size_t>(num_data_) * sizeof(int32_t));
+    }
   } else {
     leaf_count_[0] = used_data_count_;
     root_implicit_iota_ = false;
     std::memcpy(metal_->indices_ptr, used_data_indices_,
                 static_cast<size_t>(used_data_count_) * sizeof(data_size_t));
+    if (has_sparse_cols_ && num_data_ > 0) {
+      std::fill_n(metal_->row_leaf_id_ptr, static_cast<size_t>(num_data_), -1);
+      for (data_size_t i = 0; i < used_data_count_; ++i) {
+        metal_->row_leaf_id_ptr[used_data_indices_[i]] = 0;
+      }
+    }
   }
 
   constraints_->Reset();
@@ -4966,8 +5536,21 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
     if (rc_ok) eval_leaves.push_back(right_leaf);
     else best_split_per_leaf_[right_leaf].gain = kMinScore;
 
-    const uint64_t work = static_cast<uint64_t>(leaf_count_[smaller_leaf]) *
-                          static_cast<uint64_t>(active_gpu_feats.size());
+    uint64_t work = 0ULL;
+    if (has_sparse_cols_) {
+      const uint64_t scnt = static_cast<uint64_t>(leaf_count_[smaller_leaf]);
+      const uint64_t bsearch_cap = scnt * 16ULL;
+      for (uint32_t g : active_gpu_feats) {
+        if (g >= num_dense_gpu_features_) {
+          work += std::min<uint64_t>(sparse_col_nnz_[g - num_dense_gpu_features_], bsearch_cap);
+        } else {
+          work += scnt;
+        }
+      }
+    } else {
+      work = static_cast<uint64_t>(leaf_count_[smaller_leaf]) *
+             static_cast<uint64_t>(active_gpu_feats.size());
+    }
     if (work < 200000ULL) {
       RunCpuHistAndSub(smaller_leaf, leaf_states_[larger_leaf].hist_slot, need_sub, active_gpu_feats);
       EvaluateCpuAndReduceSplits(eval_leaves, active_gpu_feats, active_wide_feats,
@@ -5673,6 +6256,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
   const bool has_cat_active = !cat_act_indices.empty();
 
   const bool allow_complete_device_tree =
+      !has_sparse_cols_ &&
       !use_local_imp &&
       (!use_mc || use_mc_basic) &&
       !use_cegb &&
@@ -5698,6 +6282,7 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       (selective_max_splits <= kMaxSelectiveDeviceTreeWork / selective_per_split_work);
 
   const bool allow_selective_device_tree =
+      !has_sparse_cols_ &&
       !use_local_imp &&
       !allow_complete_device_tree &&
       (!use_mc || use_mc_basic) &&
@@ -5842,6 +6427,15 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
       }
       leaf_begin_[actual_right] = r_begin;
       leaf_count_[actual_right] = rc;
+      if (has_sparse_cols_ && actual_right != temp_right) {
+        const data_size_t* ridx = metal_->indices_ptr + r_begin;
+        int32_t* rlid = metal_->row_leaf_id_ptr;
+        for (data_size_t ri = 0; ri < rc; ++ri) {
+          rlid[ridx[ri]] = actual_right;
+        }
+        leaf_states_[actual_right].sum_grad_q = leaf_states_[temp_right].sum_grad_q;
+        leaf_states_[actual_right].sum_hess_q = leaf_states_[temp_right].sum_hess_q;
+      }
 
       cur_depth = std::max(cur_depth, tree_ptr->leaf_depth(best_leaf));
       const int parent_slot = leaf_states_[best_leaf].hist_slot;
@@ -5982,8 +6576,21 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     if (rc_ok) eval_leaves.push_back(right_leaf);
     else best_split_per_leaf_[right_leaf].gain = kMinScore;
 
-    const uint64_t work = static_cast<uint64_t>(leaf_count_[smaller_leaf]) *
-                          static_cast<uint64_t>(active_gpu_feats.size());
+    uint64_t work = 0ULL;
+    if (has_sparse_cols_) {
+      const uint64_t scnt = static_cast<uint64_t>(leaf_count_[smaller_leaf]);
+      const uint64_t bsearch_cap = scnt * 16ULL;
+      for (uint32_t g : active_gpu_feats) {
+        if (g >= num_dense_gpu_features_) {
+          work += std::min<uint64_t>(sparse_col_nnz_[g - num_dense_gpu_features_], bsearch_cap);
+        } else {
+          work += scnt;
+        }
+      }
+    } else {
+      work = static_cast<uint64_t>(leaf_count_[smaller_leaf]) *
+             static_cast<uint64_t>(active_gpu_feats.size());
+    }
     if (work < 200000ULL) {
       RunCpuHistAndSub(smaller_leaf, leaf_states_[larger_leaf].hist_slot, need_sub, active_gpu_feats);
       EvaluateCpuAndReduceSplits(eval_leaves, active_gpu_feats, active_wide_feats,

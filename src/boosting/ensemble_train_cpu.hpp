@@ -302,6 +302,7 @@ inline bool AreMetalSharedDatasetConfigsCompatible(const Config& a, const Config
          a.cegb_penalty_feature_coupled == b.cegb_penalty_feature_coupled &&
          a.linear_tree == b.linear_tree &&
          a.tree_growth == b.tree_growth &&
+         a.era_split_mode == b.era_split_mode &&
          a.path_smooth == b.path_smooth;
 }
 

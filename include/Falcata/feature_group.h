@@ -589,6 +589,78 @@ class FeatureGroup {
     }
   }
 
+  /*!
+   * \brief Visit every (row, bin) entry of sub_feature where bin != most_freq_bin
+   *        in ascending row order without scanning omitted entries on sparse bins.
+   */
+  inline bool ForEachSubFeatureNonDefault(
+      int sub_feature,
+      data_size_t num_data,
+      uint32_t* out_most_freq_bin,
+      const std::function<bool(data_size_t, uint32_t)>& fn) const {
+    const uint32_t most_freq_bin = bin_mappers_[sub_feature]->GetMostFreqBin();
+    if (out_most_freq_bin != nullptr) {
+      *out_most_freq_bin = most_freq_bin;
+    }
+    const uint32_t offset = (most_freq_bin == 0) ? 1u : 0u;
+    const uint32_t min_bin = feature_min_bin(sub_feature);
+    const uint32_t max_bin = feature_max_bin(sub_feature);
+    const Bin* bin = is_multi_val_ ? multi_bin_data_[sub_feature].get() : bin_data_.get();
+    if (bin == nullptr) {
+      return false;
+    }
+    auto emit = [&](data_size_t row, uint32_t raw) -> bool {
+      if (raw >= min_bin && raw <= max_bin) {
+        const uint32_t decoded = raw - min_bin + offset;
+        if (decoded != most_freq_bin) {
+          return fn(row, decoded);
+        }
+      }
+      return true;
+    };
+    uint8_t bit_type = 0;
+    if (const void* raw_ptr = bin->DenseData(&bit_type); raw_ptr != nullptr) {
+      if (bit_type == 1) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw_ptr);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (!emit(r, (ptr[r >> 3] >> (r & 7)) & 0x1u)) return false;
+        }
+        return true;
+      } else if (bit_type == 2) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw_ptr);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (!emit(r, (ptr[r >> 2] >> ((r & 3) << 1)) & 0x3u)) return false;
+        }
+        return true;
+      } else if (bit_type == 4) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw_ptr);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (!emit(r, (ptr[r >> 1] >> ((r & 1) << 2)) & 0xfu)) return false;
+        }
+        return true;
+      } else if (bit_type == 8) {
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(raw_ptr);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (!emit(r, ptr[r])) return false;
+        }
+        return true;
+      } else if (bit_type == 16) {
+        const uint16_t* ptr = reinterpret_cast<const uint16_t*>(raw_ptr);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (!emit(r, ptr[r])) return false;
+        }
+        return true;
+      } else if (bit_type == 32) {
+        const uint32_t* ptr = reinterpret_cast<const uint32_t*>(raw_ptr);
+        for (data_size_t r = 0; r < num_data; ++r) {
+          if (!emit(r, ptr[r])) return false;
+        }
+        return true;
+      }
+    }
+    return bin->ForEachNonZero(num_data, emit);
+  }
+
   inline void FinishLoad() {
     if (UseMultiBinForPush()) {
       OMP_INIT_EX();

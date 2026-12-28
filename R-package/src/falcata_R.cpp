@@ -6,6 +6,7 @@
 
 #include "falcata_R.h"
 
+#include <Falcata/config.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -24,6 +25,7 @@
 
 #include <R_ext/Error.h>
 
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <cstdio>
@@ -1158,9 +1160,64 @@ SEXP FLC_BoosterPredictForMat_R(SEXP handle,
   double* ptr_ret = REAL(out_result);
   const char* parameter_ptr = CHAR(Rf_protect(Rf_asChar(parameter)));
   int64_t out_len;
+#ifdef USE_METAL
+  int device_mode = 1;  // Preserve CPU default unless caller opts into Metal or auto.
+  int deterministic = 0;
+  std::string forwarded_params;
+  if (parameter_ptr != nullptr && parameter_ptr[0] != '\0') {
+    auto param_map = Falcata::Config::Str2Map(parameter_ptr);
+    Falcata::ParameterAlias::KeyAliasTransform(&param_map);
+    std::string req_dev;
+    Falcata::Config::GetString(param_map, "device_type", &req_dev);
+    std::transform(req_dev.begin(), req_dev.end(), req_dev.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (req_dev == "metal") {
+      device_mode = 3;
+    } else if (req_dev == "auto") {
+      device_mode = 0;
+    }
+    bool det_flag = false;
+    if (Falcata::Config::GetBool(param_map, "deterministic", &det_flag) && det_flag) {
+      deterministic = 1;
+    }
+    if (device_mode != 1) {
+      // Strip device/device_type routing tokens before forwarding so Config::SetForPrediction
+      // does not reject device_type=auto (even under strict_params=true).
+      for (const auto& token : Falcata::Common::Split(parameter_ptr, " \t\n\r")) {
+        if (token.empty()) continue;
+        const size_t eq = token.find('=');
+        if (eq != std::string::npos) {
+          std::string key = token.substr(0, eq);
+          std::transform(key.begin(), key.end(), key.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+          if (key == "device" || key == "device_type") {
+            continue;
+          }
+        }
+        if (!forwarded_params.empty()) {
+          forwarded_params.push_back(' ');
+        }
+        forwarded_params.append(token);
+      }
+    }
+  }
+  if (device_mode != 1) {
+    CHECK_CALL(FLC_BoosterPredictForMatAutoEx(R_ExternalPtrAddr(handle),
+      p_mat, C_API_DTYPE_FLOAT64, static_cast<int64_t>(nrow), ncol, COL_MAJOR,
+      pred_type, Rf_asInteger(start_iteration), Rf_asInteger(num_iteration),
+      forwarded_params.c_str(), device_mode, deterministic, nullptr,
+      nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+      &out_len, ptr_ret));
+  } else {
+    CHECK_CALL(FLC_BoosterPredictForMat(R_ExternalPtrAddr(handle),
+      p_mat, C_API_DTYPE_FLOAT64, nrow, ncol, COL_MAJOR,
+      pred_type, Rf_asInteger(start_iteration), Rf_asInteger(num_iteration), parameter_ptr, &out_len, ptr_ret));
+  }
+#else
   CHECK_CALL(FLC_BoosterPredictForMat(R_ExternalPtrAddr(handle),
     p_mat, C_API_DTYPE_FLOAT64, nrow, ncol, COL_MAJOR,
     pred_type, Rf_asInteger(start_iteration), Rf_asInteger(num_iteration), parameter_ptr, &out_len, ptr_ret));
+#endif
   Rf_unprotect(1);
   return R_NilValue;
   R_API_END();

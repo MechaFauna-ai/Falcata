@@ -4583,7 +4583,15 @@ MetalEarlyStopConfig BuildMetalEarlyStopConfig(const Boosting* boosting, const C
 void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int predict_type,
                                    const void* data, int data_type, int32_t nrow, int32_t ncol,
                                    int is_row_major, const Config& config, double* out_result,
-                                   int64_t* out_len) const {
+                                   int64_t* out_len, MetalPredictStats* out_stats) const {
+  auto record_cpu = [&](int64_t rows, const char* reason) {
+    if (out_stats != nullptr) {
+      out_stats->cpu_rows += rows;
+      if (out_stats->fallback_reason.empty() && reason != nullptr) {
+        out_stats->fallback_reason = reason;
+      }
+    }
+  };
   CheckDensePredictInput(data_type, ncol);
   CheckPredictType(predict_type);
   CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
@@ -4596,6 +4604,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64)) {
       PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                               nrow, ncol, is_row_major, config, out_result, out_len);
+      record_cpu(nrow, "composite_unsupported_predict_type_or_dtype");
       return;
     }
     if (out_result == nullptr) {
@@ -4607,6 +4616,14 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
     const int num_raw_feat = comp->MaxFeatureIdx() + 1;
     const MetalEarlyStopConfig no_es;
     const size_t elem_bytes = (data_type == C_API_DTYPE_FLOAT32) ? sizeof(float) : sizeof(double);
+    int64_t comp_metal_rows = 0;
+    int64_t comp_cpu_rows = 0;
+    std::string comp_fallback_reason;
+
+    int32_t chunk_sub_gbdt_calls = 0;
+    int64_t chunk_min_metal = 0;
+    bool chunk_any_cpu_sub = false;
+    std::string chunk_fallback_reason;
 
     auto eval_sub_gbdt = [&](const GBDT* sub, const void* in_data, int in_dtype, int32_t in_nrow,
                              int32_t in_ncol, int in_rm, int sub_n_feat, bool det_flag, double* dst) {
@@ -4623,10 +4640,24 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
           mp = slot.get();
         }
         if (mp != nullptr && mp->CanPredict(C_API_PREDICT_RAW_SCORE, -1)) {
+          MetalPredictStats sub_stats;
           mp->Predict(in_data, in_dtype, in_nrow, in_ncol, in_rm, C_API_PREDICT_RAW_SCORE, 0, -1,
-                      det_flag, no_es, dst);
+                      det_flag, no_es, dst, &sub_stats);
+          if (chunk_sub_gbdt_calls == 0) {
+            chunk_min_metal = sub_stats.metal_rows;
+          } else {
+            chunk_min_metal = std::min(chunk_min_metal, sub_stats.metal_rows);
+          }
+          ++chunk_sub_gbdt_calls;
+          if (sub_stats.cpu_rows > 0) {
+            if (chunk_fallback_reason.empty()) chunk_fallback_reason = sub_stats.fallback_reason;
+          }
           return;
         }
+      }
+      chunk_any_cpu_sub = true;
+      if (chunk_fallback_reason.empty()) {
+        chunk_fallback_reason = "composite_sub_gbdt_cpu_fallback";
       }
       const int sub_c = sub->NumModelPerIteration();
       const int copy_cols = std::min(in_ncol, sub_n_feat);
@@ -4691,6 +4722,10 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
 
     for (int64_t r0 = 0; r0 < static_cast<int64_t>(nrow); r0 += kCompChunk) {
       const int32_t nr = static_cast<int32_t>(std::min<int64_t>(kCompChunk, static_cast<int64_t>(nrow) - r0));
+      chunk_sub_gbdt_calls = 0;
+      chunk_min_metal = 0;
+      chunk_any_cpu_sub = false;
+      chunk_fallback_reason.clear();
       const size_t chunk_elems = static_cast<size_t>(nr) * static_cast<size_t>(C);
       double* out_chunk = out_result + static_cast<size_t>(r0) * static_cast<size_t>(C);
       const void* chunk_data = nullptr;
@@ -4857,6 +4892,10 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         }
         const int inner_threads = (nr >= 64) ? 0 : 1;
         if (comp->hybrid_rff_term() != nullptr && comp->hybrid_rff_term()->weight != 0.0) {
+          chunk_any_cpu_sub = true;
+          if (chunk_fallback_reason.empty()) {
+            chunk_fallback_reason = "composite_cpu_rff_submodel";
+          }
           const auto& rff = *comp->hybrid_rff_term();
           const int32_t d_rff = rff.model->n_cols;
           std::vector<float> f32_x(static_cast<size_t>(nr) * static_cast<size_t>(d_rff));
@@ -4876,6 +4915,10 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         }
         for (const auto& nt : comp->hybrid_neural_terms()) {
           if (nt.weight == 0.0) continue;
+          chunk_any_cpu_sub = true;
+          if (chunk_fallback_reason.empty()) {
+            chunk_fallback_reason = "composite_cpu_neural_submodel";
+          }
           const int32_t n_num = nt.model->n_num;
           const int32_t n_cat = nt.model->n_cat;
           std::vector<float> f32_x;
@@ -4957,6 +5000,22 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         }
         OMP_THROW_EX();
       }
+      int64_t chunk_pure_metal = 0;
+      if (!chunk_any_cpu_sub && chunk_sub_gbdt_calls > 0) {
+        chunk_pure_metal = std::max<int64_t>(0, std::min<int64_t>(nr, chunk_min_metal));
+      }
+      const int64_t chunk_cpu = static_cast<int64_t>(nr) - chunk_pure_metal;
+      comp_metal_rows += chunk_pure_metal;
+      comp_cpu_rows += chunk_cpu;
+      if (chunk_cpu > 0 && comp_fallback_reason.empty()) {
+        comp_fallback_reason = chunk_fallback_reason.empty() ? "composite_cpu_only" : chunk_fallback_reason;
+      }
+    }
+    if (out_stats != nullptr) {
+      out_stats->metal_rows += comp_metal_rows;
+      if (comp_cpu_rows > 0) {
+        record_cpu(comp_cpu_rows, comp_fallback_reason.empty() ? "composite_cpu_only" : comp_fallback_reason.c_str());
+      }
     }
     *out_len = CheckedMulI64(static_cast<int64_t>(C), nrow, "FLC_BoosterPredictForMatMetal");
     return;
@@ -4966,6 +5025,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
   if (gbdt == nullptr) {
     PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                             nrow, ncol, is_row_major, config, out_result, out_len);
+    record_cpu(nrow, "non_gbdt_boosting");
     return;
   }
   const EmbeddedCatCTRPool* ctr_pool = gbdt->GetCatCTRPool();
@@ -4977,6 +5037,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64)) {
       PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                               nrow, ncol, is_row_major, config, out_result, out_len);
+      record_cpu(nrow, "embedded_pool_unsupported_model_or_dtype");
       return;
     }
     const MetalEarlyStopConfig early_stop = BuildMetalEarlyStopConfig(boosting_.get(), config, predict_type);
@@ -4993,6 +5054,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
     if (total_features <= 0 || ncol < p_raw || !metal_predictor_->CanPredict(predict_type, num_iteration)) {
       PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                               nrow, ncol, is_row_major, config, out_result, out_len);
+      record_cpu(nrow, "embedded_pool_metal_cannot_predict");
       return;
     }
     const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
@@ -5032,7 +5094,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         metal_predictor_->Predict(
             aug_f32.data(), C_API_DTYPE_FLOAT32, nr, total_features, /*is_row_major=*/1,
             predict_type, start_iteration, num_iteration, config.deterministic, early_stop,
-            out_result + static_cast<size_t>(r0) * static_cast<size_t>(per_row));
+            out_result + static_cast<size_t>(r0) * static_cast<size_t>(per_row), out_stats);
       }
     } else {
       std::vector<double> aug_f64(static_cast<size_t>(chunk_rows) * static_cast<size_t>(total_features));
@@ -5052,7 +5114,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
         metal_predictor_->Predict(
             aug_f64.data(), C_API_DTYPE_FLOAT64, nr, total_features, /*is_row_major=*/1,
             predict_type, start_iteration, num_iteration, config.deterministic, early_stop,
-            out_result + static_cast<size_t>(r0) * static_cast<size_t>(per_row));
+            out_result + static_cast<size_t>(r0) * static_cast<size_t>(per_row), out_stats);
       }
     }
     *out_len = total_out;
@@ -5061,8 +5123,13 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
   if (gbdt->LeafValueDim() > 1) {
     if (is_row_major == 0 || config.pred_early_stop ||
         (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64)) {
+      const char* reason = (is_row_major == 0)
+                               ? "vector_leaf_column_major"
+                               : (config.pred_early_stop ? "vector_leaf_early_stop" : "vector_leaf_unsupported_dtype");
+      Log::Warning("Metal vector-leaf predictor falling back to CPU (%s).", reason);
       PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                               nrow, ncol, is_row_major, config, out_result, out_len);
+      record_cpu(nrow, reason);
       return;
     }
     {
@@ -5072,15 +5139,17 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
       }
     }
     if (!metal_vector_predictor_->CanPredict(predict_type, num_iteration)) {
+      Log::Warning("Metal vector-leaf predictor falling back to CPU (vector_leaf_unsupported_predict_type).");
       PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                               nrow, ncol, is_row_major, config, out_result, out_len);
+      record_cpu(nrow, "vector_leaf_unsupported_predict_type");
       return;
     }
     const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
     const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, false, false);
     const int64_t total_out = CheckedMulI64(per_row, nrow, "FLC_BoosterPredictForMatMetal");
     metal_vector_predictor_->Predict(data, data_type, nrow, ncol, predict_type, start_iteration, num_iteration,
-                                     config.deterministic, out_result);
+                                     config.deterministic, out_result, out_stats);
     *out_len = total_out;
     return;
   }
@@ -5094,6 +5163,7 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
   if (!metal_predictor_->CanPredict(predict_type, num_iteration)) {
     PredictDenseMatUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
                             nrow, ncol, is_row_major, config, out_result, out_len);
+    record_cpu(nrow, gbdt->IsLinear() ? "linear_trees_unsupported" : "metal_predictor_cannot_predict");
     return;
   }
   const bool is_leaf = (predict_type == C_API_PREDICT_LEAF_INDEX);
@@ -5104,17 +5174,18 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
   const int64_t per_row = boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, false);
   const int64_t total_out = CheckedMulI64(per_row, nrow, "FLC_BoosterPredictForMatMetal");
   metal_predictor_->Predict(data, data_type, nrow, ncol, is_row_major, predict_type,
-                            start_iteration, num_iteration, config.deterministic, early_stop, out_result);
+                            start_iteration, num_iteration, config.deterministic, early_stop,
+                            out_result, out_stats);
   *out_len = total_out;
 }
 
 void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_type,
                            const void* data, int data_type, int32_t nrow, int32_t ncol,
                            int is_row_major, const Config& config, double* out_result,
-                           int64_t* out_len) const {
+                           int64_t* out_len, MetalPredictStats* out_stats) const {
   SHARED_LOCK(mutex_);
   PredictMetalUnlocked(start_iteration, num_iteration, predict_type, data, data_type,
-                       nrow, ncol, is_row_major, config, out_result, out_len);
+                       nrow, ncol, is_row_major, config, out_result, out_len, out_stats);
 }
 
 void Booster::PredictLeafMetal(int start_iteration, int num_iteration,
@@ -8022,36 +8093,42 @@ int FLC_EvaluateAutoCudaCost(int64_t nrow,
   API_END();
 }
 
-int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
-                                 const void* data,
-                                 int data_type,
-                                 int64_t nrow,
-                                 int32_t ncol,
-                                 int is_row_major,
-                                 int predict_type,
-                                 int start_iteration,
-                                 int num_iteration,
-                                 const char* parameter,
-                                 int device_mode,
-                                 int deterministic,
-                                 const double* cost_overrides,
-                                 int* out_used_cuda,
-                                 double* out_diagnostics,
-                                 int64_t* out_len,
-                                 double* out_result) {
+int FLC_BoosterPredictForMatAutoEx(BoosterHandle handle,
+                                   const void* data,
+                                   int data_type,
+                                   int64_t nrow,
+                                   int32_t ncol,
+                                   int is_row_major,
+                                   int predict_type,
+                                   int start_iteration,
+                                   int num_iteration,
+                                   const char* parameter,
+                                   int device_mode,
+                                   int deterministic,
+                                   const double* cost_overrides,
+                                   int* out_selected_backend,
+                                   int64_t* out_cpu_rows,
+                                   int64_t* out_cuda_rows,
+                                   int64_t* out_metal_rows,
+                                   size_t fallback_reason_buf_len,
+                                   int64_t* out_fallback_reason_len,
+                                   char* out_fallback_reason,
+                                   double* out_diagnostics,
+                                   int64_t* out_len,
+                                   double* out_result) {
   API_BEGIN();
   if (handle == nullptr) {
-    Log::Fatal("FLC_BoosterPredictForMatAuto: booster handle is null");
+    Log::Fatal("FLC_BoosterPredictForMatAutoEx: booster handle is null");
   }
   if (device_mode < 0 || device_mode > 3) {
-    Log::Fatal("FLC_BoosterPredictForMatAuto: invalid device_mode %d (expected 0=auto, 1=cpu, 2=cuda, 3=metal)",
+    Log::Fatal("FLC_BoosterPredictForMatAutoEx: invalid device_mode %d (expected 0=auto, 1=cpu, 2=cuda, 3=metal)",
                device_mode);
   }
   if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
-    Log::Fatal("FLC_BoosterPredictForMatAuto: data_type must be C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64");
+    Log::Fatal("FLC_BoosterPredictForMatAutoEx: data_type must be C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64");
   }
   if (nrow < 0 || ncol < 0) {
-    Log::Fatal("FLC_BoosterPredictForMatAuto: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
+    Log::Fatal("FLC_BoosterPredictForMatAutoEx: negative shape (%" PRId64 " rows, %d columns)", nrow, ncol);
   }
   CHECK_NOTNULL(out_len);
   if (nrow > 0) {
@@ -8088,14 +8165,20 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
     }
     out_diagnostics[5] = -1.0;
   }
-  if (out_used_cuda != nullptr) {
-    *out_used_cuda = use_cuda;
+  const int selected_backend = (use_cuda != 0) ? 2 : ((use_metal != 0) ? 3 : 1);
+  if (out_selected_backend != nullptr) {
+    *out_selected_backend = selected_backend;
   }
+  int64_t cpu_rows = 0;
+  int64_t cuda_rows = 0;
+  int64_t metal_rows = 0;
+  std::string fallback_reason;
+
   int ret = 0;
   if (use_cuda != 0) {
 #ifndef USE_CUDA
     (void)deterministic;
-    Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA prediction requested, but Falcata was not built with CUDA support");
+    Log::Fatal("FLC_BoosterPredictForMatAutoEx: CUDA prediction requested, but Falcata was not built with CUDA support");
 #else
     const int64_t row_stride = (is_row_major != 0) ? static_cast<int64_t>(ncol) : 1;
     const int64_t col_stride = (is_row_major != 0) ? 1 : nrow;
@@ -8104,7 +8187,7 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
       ret = FLC_BoosterCalcNumPredict(handle, 1, predict_type, start_iteration, num_iteration, &per_row);
       if (ret == 0) {
         if (per_row > 0 && nrow > std::numeric_limits<int64_t>::max() / per_row) {
-          Log::Fatal("FLC_BoosterPredictForMatAuto: leaf output size overflows int64");
+          Log::Fatal("FLC_BoosterPredictForMatAutoEx: leaf output size overflows int64");
         }
         const int64_t expected_len = per_row * nrow;
         std::vector<int32_t> leaf_i32(static_cast<size_t>(expected_len));
@@ -8115,7 +8198,7 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
             &written, leaf_i32.data(), nullptr);
         if (ret == 0) {
           if (written != expected_len) {
-            Log::Fatal("FLC_BoosterPredictForMatAuto: CUDA leaf predictor wrote %" PRId64 " values, expected %" PRId64,
+            Log::Fatal("FLC_BoosterPredictForMatAutoEx: CUDA leaf predictor wrote %" PRId64 " values, expected %" PRId64,
                        written, expected_len);
           }
           *out_len = written;
@@ -8130,17 +8213,20 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
           predict_type, start_iteration, num_iteration, parameter, deterministic,
           out_len, out_result, nullptr);
     }
+    if (ret == 0) {
+      cuda_rows = nrow;
+    }
 #endif  // USE_CUDA
   } else if (use_metal != 0) {
 #ifndef USE_METAL
     (void)deterministic;
-    Log::Fatal("FLC_BoosterPredictForMatAuto: Metal prediction requested, but Falcata was not built with Metal support");
+    Log::Fatal("FLC_BoosterPredictForMatAutoEx: Metal prediction requested, but Falcata was not built with Metal support");
 #else
     if (!Falcata::MetalPredictor::IsAvailable()) {
-      Log::Fatal("FLC_BoosterPredictForMatAuto: Metal prediction requested, but no Metal GPU device is available");
+      Log::Fatal("FLC_BoosterPredictForMatAutoEx: Metal prediction requested, but no Metal GPU device is available");
     }
     if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-      Log::Fatal("FLC_BoosterPredictForMatAuto: Metal prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
+      Log::Fatal("FLC_BoosterPredictForMatAutoEx: Metal prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
     }
     if (nrow > 0 && ncol > 0) {
       CHECK_NOTNULL(data);
@@ -8153,20 +8239,75 @@ int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
     }
     metal_cfg.deterministic = metal_cfg.deterministic || (deterministic != 0);
     OMP_SET_NUM_THREADS(metal_cfg.num_threads);
+    Falcata::MetalPredictStats stats;
     reinterpret_cast<Booster*>(handle)->PredictMetal(
         start_iteration, num_iteration, predict_type, data, data_type,
-        static_cast<int32_t>(nrow), ncol, is_row_major, metal_cfg, out_result, out_len);
+        static_cast<int32_t>(nrow), ncol, is_row_major, metal_cfg, out_result, out_len, &stats);
+    metal_rows = stats.metal_rows;
+    cpu_rows = stats.cpu_rows;
+    fallback_reason = std::move(stats.fallback_reason);
 #endif  // USE_METAL
   } else {
     if (nrow > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
-      Log::Fatal("FLC_BoosterPredictForMatAuto: CPU prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
+      Log::Fatal("FLC_BoosterPredictForMatAutoEx: CPU prediction nrow (%" PRId64 ") exceeds int32 maximum", nrow);
     }
     ret = FLC_BoosterPredictForMat(
         handle, data, data_type, static_cast<int32_t>(nrow), ncol, is_row_major,
         predict_type, start_iteration, num_iteration, parameter, out_len, out_result);
+    if (ret == 0) {
+      cpu_rows = nrow;
+    }
+  }
+  if (out_cpu_rows != nullptr) {
+    *out_cpu_rows = cpu_rows;
+  }
+  if (out_cuda_rows != nullptr) {
+    *out_cuda_rows = cuda_rows;
+  }
+  if (out_metal_rows != nullptr) {
+    *out_metal_rows = metal_rows;
+  }
+  if (out_fallback_reason_len != nullptr) {
+    *out_fallback_reason_len = static_cast<int64_t>(fallback_reason.size() + 1);
+  }
+  if (out_fallback_reason != nullptr && fallback_reason_buf_len > 0) {
+    const size_t copy_len = std::min(fallback_reason.size(), fallback_reason_buf_len - 1);
+    if (copy_len > 0) {
+      std::memcpy(out_fallback_reason, fallback_reason.data(), copy_len);
+    }
+    out_fallback_reason[copy_len] = '\0';
   }
   return ret;
   API_END();
+}
+
+int FLC_BoosterPredictForMatAuto(BoosterHandle handle,
+                                 const void* data,
+                                 int data_type,
+                                 int64_t nrow,
+                                 int32_t ncol,
+                                 int is_row_major,
+                                 int predict_type,
+                                 int start_iteration,
+                                 int num_iteration,
+                                 const char* parameter,
+                                 int device_mode,
+                                 int deterministic,
+                                 const double* cost_overrides,
+                                 int* out_used_cuda,
+                                 double* out_diagnostics,
+                                 int64_t* out_len,
+                                 double* out_result) {
+  int selected_backend = 0;
+  int ret = FLC_BoosterPredictForMatAutoEx(
+      handle, data, data_type, nrow, ncol, is_row_major, predict_type,
+      start_iteration, num_iteration, parameter, device_mode, deterministic,
+      cost_overrides, &selected_backend, nullptr, nullptr, nullptr,
+      0, nullptr, nullptr, out_diagnostics, out_len, out_result);
+  if (selected_backend != 0 && out_used_cuda != nullptr) {
+    *out_used_cuda = (selected_backend == 2) ? 1 : 0;
+  }
+  return ret;
 }
 
 int FLC_BoosterPredictForMatSingleRow(BoosterHandle handle,

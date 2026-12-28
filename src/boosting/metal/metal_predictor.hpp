@@ -9,11 +9,18 @@
 #include <Falcata/config.h>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace Falcata {
 class GBDT;
 
 #ifdef USE_METAL
+struct MetalPredictStats {
+  int64_t metal_rows = 0;
+  int64_t cpu_rows = 0;
+  std::string fallback_reason;
+};
+
 struct MetalEarlyStopConfig {
   int mode = 0;  // 0 = none, 1 = binary, 2 = multiclass
   int round_period = 0;
@@ -31,11 +38,11 @@ class MetalPredictor {
   void Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                int is_row_major, int predict_type, int start_iteration, int num_iteration,
                bool deterministic, const MetalEarlyStopConfig& early_stop,
-               double* out_result);
+               double* out_result, MetalPredictStats* out_stats = nullptr);
 
   void PredictLeaf(const void* data, int data_type, int32_t nrow, int32_t ncol,
                    int is_row_major, int start_iteration, int num_iteration,
-                   int32_t* out_result);
+                   int32_t* out_result, MetalPredictStats* out_stats = nullptr);
 
   void PredictMTLBuffer(void* in_mtl_buffer, int64_t in_byte_offset, int data_type,
                         int32_t nrow, int32_t ncol, int is_row_major,

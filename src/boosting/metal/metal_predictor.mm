@@ -7108,7 +7108,15 @@ struct MetalPredictor::Impl {
                    double* out_result, int32_t* leaf_out_i32,
                    id<MTLBuffer> ext_in_buf, size_t ext_in_offset,
                    id<MTLBuffer> ext_out_buf, size_t ext_out_offset,
-                   int out_data_type) {
+                   int out_data_type, MetalPredictStats* out_stats = nullptr) {
+    auto record_cpu = [&](int64_t rows, const char* reason) {
+      if (out_stats != nullptr) {
+        out_stats->cpu_rows += rows;
+        if (out_stats->fallback_reason.empty() && reason != nullptr) {
+          out_stats->fallback_reason = reason;
+        }
+      }
+    };
     if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
       Log::Fatal("MetalPredictor: data_type must be float32 or float64 (got %d)", data_type);
     }
@@ -7204,7 +7212,8 @@ struct MetalPredictor::Impl {
       }
     }
 
-    auto fallback_to_cpu = [&]() {
+    auto fallback_to_cpu = [&](const char* reason) {
+      record_cpu(nrow, reason);
       std::vector<uint8_t> host_in;
       const void* cpu_in = data;
       if (use_ext_in && total_in_bytes > 0) {
@@ -7286,6 +7295,7 @@ struct MetalPredictor::Impl {
           }
         }
       }
+      record_cpu(nrow, "zero_iterations");
       return;
     }
 
@@ -7299,7 +7309,20 @@ struct MetalPredictor::Impl {
         (is_contrib && !MetalPredRuntime::Instance().shap_available()) || es_invalid_k ||
         view.vector_leaf || gbdt_->IsLinear() || gbdt_->LeafValueDim() != 1 ||
         ncol < view.num_feature || work < min_work) {
-      fallback_to_cpu();
+      const char* reason =
+          !MetalPredRuntime::Instance().available()
+              ? "metal_unavailable"
+              : ((is_contrib && !MetalPredRuntime::Instance().shap_available())
+                     ? "shap_pipeline_unavailable"
+                     : (es_invalid_k
+                            ? "early_stop_invalid_k"
+                            : ((view.vector_leaf || gbdt_->LeafValueDim() != 1)
+                                   ? "vector_leaf_unsupported_in_scalar_predictor"
+                                   : (gbdt_->IsLinear()
+                                          ? "linear_trees_unsupported"
+                                          : (ncol < view.num_feature ? "ncol_less_than_num_feature"
+                                                                     : "work_below_metal_threshold")))));
+      fallback_to_cpu(reason);
       return;
     }
 
@@ -7308,7 +7331,7 @@ struct MetalPredictor::Impl {
 
     std::lock_guard<std::mutex> lock(mutex_);
     if (!EnsureForestCommon()) {
-      fallback_to_cpu();
+      fallback_to_cpu("forest_pack_failed");
       return;
     }
 
@@ -7322,7 +7345,7 @@ struct MetalPredictor::Impl {
         }
       }
       if (range_max_depth > 64 || !EnsureShapData()) {
-        fallback_to_cpu();
+        fallback_to_cpu(range_max_depth > 64 ? "shap_depth_exceeds_64" : "shap_pack_failed");
         return;
       }
     }
@@ -7337,11 +7360,11 @@ struct MetalPredictor::Impl {
     if (is_contrib) {
       if (use_n8) {
         if (!EnsureNodes8()) {
-          fallback_to_cpu();
+          fallback_to_cpu("nodes8_pack_failed");
           return;
         }
       } else if (!EnsureNodes16(is_f64)) {
-        fallback_to_cpu();
+        fallback_to_cpu("nodes16_pack_failed");
         return;
       }
     } else if (es_active) {
@@ -7350,11 +7373,11 @@ struct MetalPredictor::Impl {
         use_eytz_es = true;
       } else if (use_n8) {
         if (!EnsureNodes8()) {
-          fallback_to_cpu();
+          fallback_to_cpu("nodes8_pack_failed");
           return;
         }
       } else if (!EnsureNodes16(is_f64)) {
-        fallback_to_cpu();
+        fallback_to_cpu("nodes16_pack_failed");
         return;
       }
     } else if (use_n8) {
@@ -7366,7 +7389,7 @@ struct MetalPredictor::Impl {
         if (!use_eytz && !EnsureNodes8Fast()) {
           use_fast_n8 = false;
           if (!EnsureNodes8()) {
-            fallback_to_cpu();
+            fallback_to_cpu("nodes8_pack_failed");
             return;
           }
         }
@@ -7377,20 +7400,20 @@ struct MetalPredictor::Impl {
         if (want_eytz_det && EnsureEytzinger8Det()) {
           use_eytz_det = true;
         } else if (!EnsureNodes8()) {
-          fallback_to_cpu();
+          fallback_to_cpu("nodes8_pack_failed");
           return;
         }
       } else {
         if (leaf_i32 && num_feature_ > 0 && num_feature_ <= 128 && ncol > 0 && EnsureEytzinger8LeafIdx()) {
           use_eytz_leaf = true;
         } else if (!EnsureNodes8()) {
-          fallback_to_cpu();
+          fallback_to_cpu("nodes8_pack_failed");
           return;
         }
       }
     } else {
       if (!EnsureNodes16(is_f64)) {
-        fallback_to_cpu();
+        fallback_to_cpu("nodes16_pack_failed");
         return;
       }
     }
@@ -7654,6 +7677,7 @@ struct MetalPredictor::Impl {
                          need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view, early_stop,
                          out_result + static_cast<size_t>(r0) * num_out);
           }
+          record_cpu(nr, "metal_command_buffer_unavailable");
           continue;
         }
         bool pipeline_failed = false;
@@ -8339,6 +8363,7 @@ struct MetalPredictor::Impl {
           PredictOnCPU(gbdt_, data, data_type, nrow, r0, nr, ncol, is_row_major,
                        need_host_convert ? C_API_PREDICT_RAW_SCORE : predict_type, range, view, early_stop,
                        out_result + static_cast<size_t>(r0) * num_out);
+          record_cpu(nr, "metal_pipeline_unavailable");
           continue;
         }
         [cb commit];
@@ -8365,6 +8390,7 @@ struct MetalPredictor::Impl {
                          out_result + static_cast<size_t>(gpu_rows) * num_out,
                          /*allow_omp=*/false);
           }
+          record_cpu(tail_rows, "nocopy_page_tail");
         }
 
         [cb waitUntilCompleted];
@@ -8375,6 +8401,9 @@ struct MetalPredictor::Impl {
           NSError* cberr = [cb error];
           Log::Fatal("MetalPredictor: GPU command buffer failed: %s",
                      cberr ? [[cberr localizedDescription] UTF8String] : "unknown error");
+        }
+        if (out_stats != nullptr) {
+          out_stats->metal_rows += nr;
         }
 
         if (out_is_f32) {
@@ -8428,6 +8457,7 @@ struct MetalPredictor::Impl {
                        predict_type, range, view, early_stop,
                        out_result + static_cast<size_t>(gpu_rows) * num_out);
         }
+        record_cpu(tail_rows, "nocopy_page_tail");
       }
     }
 
@@ -8461,19 +8491,19 @@ struct MetalPredictor::Impl {
   void Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                int is_row_major, int predict_type, int start_iteration, int num_iteration,
                bool deterministic, const MetalEarlyStopConfig& early_stop,
-               double* out_result) {
+               double* out_result, MetalPredictStats* out_stats = nullptr) {
     PredictCore(data, data_type, nrow, ncol, is_row_major, predict_type, start_iteration,
                 num_iteration, deterministic, early_stop, out_result, nullptr,
-                nil, 0u, nil, 0u, C_API_DTYPE_FLOAT64);
+                nil, 0u, nil, 0u, C_API_DTYPE_FLOAT64, out_stats);
   }
 
   void PredictLeaf(const void* data, int data_type, int32_t nrow, int32_t ncol,
                    int is_row_major, int start_iteration, int num_iteration,
-                   int32_t* out_result) {
+                   int32_t* out_result, MetalPredictStats* out_stats = nullptr) {
     MetalEarlyStopConfig no_es;
     PredictCore(data, data_type, nrow, ncol, is_row_major, C_API_PREDICT_LEAF_INDEX,
                 start_iteration, num_iteration, /*deterministic=*/true, no_es,
-                nullptr, out_result, nil, 0u, nil, 0u, C_API_DTYPE_INT32);
+                nullptr, out_result, nil, 0u, nil, 0u, C_API_DTYPE_INT32, out_stats);
   }
 
   void PredictMTLBuffer(void* in_mtl_buffer, int64_t in_byte_offset, int data_type,
@@ -8580,16 +8610,16 @@ bool MetalPredictor::ValidateAllPipelines() {
 void MetalPredictor::Predict(const void* data, int data_type, int32_t nrow, int32_t ncol,
                              int is_row_major, int predict_type, int start_iteration, int num_iteration,
                              bool deterministic, const MetalEarlyStopConfig& early_stop,
-                             double* out_result) {
+                             double* out_result, MetalPredictStats* out_stats) {
   impl_->Predict(data, data_type, nrow, ncol, is_row_major, predict_type, start_iteration,
-                 num_iteration, deterministic, early_stop, out_result);
+                 num_iteration, deterministic, early_stop, out_result, out_stats);
 }
 
 void MetalPredictor::PredictLeaf(const void* data, int data_type, int32_t nrow, int32_t ncol,
                                  int is_row_major, int start_iteration, int num_iteration,
-                                 int32_t* out_result) {
+                                 int32_t* out_result, MetalPredictStats* out_stats) {
   impl_->PredictLeaf(data, data_type, nrow, ncol, is_row_major, start_iteration, num_iteration,
-                     out_result);
+                     out_result, out_stats);
 }
 
 void MetalPredictor::PredictMTLBuffer(void* in_mtl_buffer, int64_t in_byte_offset, int data_type,

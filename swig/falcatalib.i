@@ -58,6 +58,7 @@
 %ignore FLC_EvaluateAutoCudaCost;
 %ignore FLC_GetAutoCudaCostDefaults;
 %ignore FLC_BoosterPredictForMatAuto;
+%ignore FLC_BoosterPredictForMatAutoEx;
 %ignore FLC_BuildFoldIds;
 %ignore FLC_BuildFoldIdsFromDataset;
 %ignore FLC_EnsembleAutoNRepeats;
