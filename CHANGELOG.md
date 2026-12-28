@@ -70,7 +70,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `cross_entropy`, `poisson` and others) that had no split, and random forests whose
   first tree had none while a later tree did (they can now be grown without the term
   from the first tree on). With a constant label and `boost_from_average=false`, such a
-  model could return the exact average before; it now behaves as without quantization.
+  model returned the exact average before; it can now split and predict less exactly, as
+  non-quantized training can.
   Not repaired: multiclass, where a warning names the cause and `quant_mode=none`;
   binary members of batched ensemble training on CUDA (`Ensemble`, batched `cv`),
   which warn the same way; multiclass members of batched ensemble training, which
