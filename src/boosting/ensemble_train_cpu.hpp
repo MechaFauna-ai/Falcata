@@ -791,9 +791,12 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
 
     // Merge base parameters + member override, rejecting immutable keys (allowing binary<->focal).
     auto merged_map = base_map;
+    bool overrides_bagging_seed = false;
     if (!sp.param_override.empty()) {
       auto ov_map = Config::Str2Map(sp.param_override.c_str());
       ParameterAlias::KeyAliasTransform(&ov_map);
+      const auto bs_it = ov_map.find("bagging_seed");
+      overrides_bagging_seed = (bs_it != ov_map.end() && !Common::Trim(bs_it->second).empty());
       for (const auto& kv : ov_map) {
         if (ClassifyEnsembleOverrideKey(kv.first) == C_API_ENSEMBLE_OVERRIDE_IMMUTABLE) {
           const bool compat_binary_focal =
@@ -980,6 +983,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         const double ratio = ResolveBalanceRatio(sp.row_param, cc);
         if (rus_dyn) {
           is_dynamic_rus = true;
+          // Match CUDAEnsembleTrainer: member's own bagging_seed override wins, else non-zero member_seed, else config.
+          if (!overrides_bagging_seed && sp.member_seed != 0u) {
+            st.config.bagging_seed = static_cast<int>(sp.member_seed);
+          }
           const double p_maj = std::min(1.0, (cc.minority() / ratio) / cc.majority());
           const double exp_min = cc.minority();
           const double exp_maj = cc.majority() * p_maj;

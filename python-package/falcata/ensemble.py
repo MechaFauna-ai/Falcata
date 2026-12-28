@@ -2512,7 +2512,14 @@ class Ensemble:
         self._member_sigmoids: List[float] = []
         self._member_is_rf: List[bool] = []
 
-    def _resolve_overrides(self) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+    def _resolve_overrides(
+        self, dynamic_rus_seeds: Optional[Mapping[int, int]] = None
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
+        """Return the parameters of every member and the class of every overridden key.
+
+        ``dynamic_rus_seeds`` maps a member to its seed for ``BalancedRUS(dynamic=True)``, which draws its rows from
+        ``bagging_seed``. The member's own ``bagging_seed`` has precedence.
+        """
         k = self.members_spec.k
         rng = np.random.default_rng(self.members_spec.base_seed)
         per_member: List[Dict[str, Any]] = [{} for _ in range(k)]
@@ -2569,12 +2576,22 @@ class Ensemble:
         base_seed = self.members_spec.base_seed
         for i in range(k):
             s = base_seed if self.members_spec.seeds == "shared" else (base_seed + i)
-            per_member[i].setdefault("bagging_seed", s)
-            per_member[i].setdefault("extra_seed", s)
-            if self.feature_sampling == "per_member":
-                per_member[i].setdefault("feature_fraction_seed", s)
-            else:
-                per_member[i].setdefault("feature_fraction_seed", base_seed)
+            seeds = {
+                "bagging_seed": (dynamic_rus_seeds or {}).get(i, s),
+                "extra_seed": s,
+                "feature_fraction_seed": s if self.feature_sampling == "per_member" else base_seed,
+            }
+            for key, seed in seeds.items():
+                # a seed that is set under an alias must not be replaced by the default; empty strings count as unset
+                cur_val = _get_param_by_aliases(per_member[i], key)
+                if cur_val is None or (isinstance(cur_val, str) and not cur_val.strip()):
+                    for alias in _ConfigAliases.get(key):
+                        if alias in per_member[i] and (
+                            per_member[i][alias] is None
+                            or (isinstance(per_member[i][alias], str) and not per_member[i][alias].strip())
+                        ):
+                            per_member[i].pop(alias, None)
+                    per_member[i][key] = seed
         return per_member, classes
 
     def _resolve_valid_metric_kind(self, require_supported: bool = False) -> int:
@@ -2722,7 +2739,14 @@ class Ensemble:
         rounds = self.num_boost_round if num_boost_round is None else int(num_boost_round)
         if rounds <= 0:
             raise ValueError(f"num_boost_round must be > 0, got {rounds}")
-        per_member_ov, override_classes = self._resolve_overrides()
+        dynamic_rus_seeds: Dict[int, int] = {}
+        if member_seeds is not None:
+            for i, seed in enumerate(member_seeds):
+                rows_i = member_rows[i] if member_rows is not None else self.members_spec.rows
+                if isinstance(rows_i, BalancedRUS) and rows_i.dynamic:
+                    # the C API takes 32-bit unsigned seeds and bagging_seed is a 32-bit signed parameter
+                    dynamic_rus_seeds[i] = ((int(seed) + 2**31) & 0xFFFFFFFF) - 2**31
+        per_member_ov, override_classes = self._resolve_overrides(dynamic_rus_seeds)
         # an unset device_type means auto, as in train()
         requested_dev = _get_param_by_aliases(self.params, "device_type")
         raw_dev = "auto" if requested_dev is None else str(requested_dev).strip().lower()

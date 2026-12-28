@@ -483,6 +483,7 @@ class MultiGPUValidMeanBarrier {
 
     // Dynamic per-iteration BalancedRUS state (when row_policy == kBalancedRUSDynamic).
     bool is_dynamic_rus = false;
+    int dynamic_rus_seed = 0;  // the member's own bagging_seed if its overrides have one, else its member_seed
     bool rus_pos_is_minority = true;
     float rus_p_maj = 1.0f;
     double rus_expected_prior = 0.5;

@@ -189,6 +189,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   alone or with `batch_mode="by_family"` than next to other families. It now gets the
   seeds of the latter, so DART families trained alone give different models, unless
   `drop_seed` is set.
+- Fixed: on CUDA, a family's or member's own `bagging_seed` had no effect with
+  `BalancedRUS(dynamic=True)`. On the CPU, `Ensemble.fit(member_seeds=...)` had no effect
+  there, and on both devices an `Ensemble` ignored a member's seeds under an alias such as
+  `bagging_fraction_seed`. For direct callers of the C API, `member_seeds` now select these
+  rows on the CPU and Metal too, unless the member's overrides set `bagging_seed`.
 - Fixed: `bagging_seed`, `feature_fraction_seed` and `extra_seed` of a `ModelSpec` had
   no effect when its family was trained alone or with `batch_mode="by_family"`.
 - Fixed: `early_stopping_min_delta` was ignored for `DiverseEnsemble` families that are
