@@ -8,6 +8,7 @@
 #ifndef FALCATA_INCLUDE_FALCATA_CUDA_VECTOR_CUDAHOST_H_
 #define FALCATA_INCLUDE_FALCATA_CUDA_VECTOR_CUDAHOST_H_
 
+#include <Falcata/meta.h>
 #include <Falcata/utils/common.h>
 
 #ifdef USE_CUDA

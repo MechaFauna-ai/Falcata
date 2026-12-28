@@ -457,8 +457,10 @@ class MultiValSparseBin : public MultiValBin {
                                       num_data_, 1024, &n_block, &block_size);
     std::vector<INDEX_T> sizes(t_data_.size() + 1, 0);
     const int pre_alloc_size = 50;
+    OMP_INIT_EX();
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1)
     for (int tid = 0; tid < n_block; ++tid) {
+      OMP_LOOP_EX_BEGIN();
       data_size_t start = tid * block_size;
       data_size_t end = std::min(num_data_, start + block_size);
       auto& buf = (tid == 0) ? data_ : t_data_[tid - 1];
@@ -495,7 +497,9 @@ class MultiValSparseBin : public MultiValBin {
         }
       }
       sizes[tid] = size;
+      OMP_LOOP_EX_END();
     }
+    OMP_THROW_EX();
     MergeData(sizes.data());
   }
 

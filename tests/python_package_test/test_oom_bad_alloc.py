@@ -32,17 +32,23 @@ _CHILD = textwrap.dedent(
         "num_leaves": 31,
         "verbose": -1,
     }
-    dataset = flc.Dataset(x, label=y)
+    dataset = flc.Dataset(x, label=y, params=params)
     dataset.construct()
     vm = int(open("/proc/self/statm").read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+    _, hard_as = resource.getrlimit(resource.RLIMIT_AS)
     # ScoreUpdater allocates num_rows * num_class * 8 = 3.2 MiB via AlignmentAllocator
     # and gradients_/hessians_ allocate 1.6 MiB each; sweeping headroom from 1 MiB
     # upward forces an aligned allocation failure right at the start of training.
     for headroom_mb in range(1, 17):
-        resource.setrlimit(resource.RLIMIT_AS, (vm + (headroom_mb << 20), resource.RLIM_INFINITY))
+        soft_as = vm + (headroom_mb << 20)
+        if hard_as != resource.RLIM_INFINITY:
+            soft_as = min(soft_as, hard_as)
+        resource.setrlimit(resource.RLIMIT_AS, (soft_as, hard_as))
         try:
             flc.train(params, dataset, num_boost_round=1)
         except flc.basic.FalcataError as err:
+            if "bad_alloc" not in str(err):
+                raise
             print("CLEAN", headroom_mb, err)
         except MemoryError:
             print("MEMERR", headroom_mb)
@@ -60,4 +66,4 @@ def test_train_oom_is_a_clean_error():
         [sys.executable, "-c", _CHILD], capture_output=True, text=True, timeout=300, check=False, env=env
     )
     assert proc.returncode == 0, f"returncode={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr[-2000:]}"
-    assert "CLEAN" in proc.stdout or "MEMERR" in proc.stdout, proc.stdout + proc.stderr[-2000:]
+    assert "CLEAN" in proc.stdout, proc.stdout + proc.stderr[-2000:]
