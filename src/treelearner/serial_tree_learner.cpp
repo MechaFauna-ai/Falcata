@@ -28,6 +28,7 @@
 #include "cost_effective_gradient_boosting.hpp"
 #include "oblique_mhld_math.hpp"
 #include "serial_vector_leaf.hpp"
+#include "vector_leaf_histogram.hpp"
 
 namespace Falcata {
 
@@ -4010,13 +4011,15 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   // Root sums.
   leaf_sum_g[0].assign(static_cast<size_t>(K), 0.0);
   double root_h = 0.0;
-  for (data_size_t j = 0; j < root_cnt; ++j) {
-    const data_size_t row = root_idx[j];
-    root_h += static_cast<double>(shared_hess[row]);
-    for (int k = 0; k < K; ++k) {
-      leaf_sum_g[0][static_cast<size_t>(k)] +=
-          static_cast<double>(sketch_grad[static_cast<size_t>(k) * data_stride + static_cast<size_t>(row)]);
+#pragma omp parallel for num_threads(num_threads) schedule(static) if (root_cnt >= 1024)
+  for (int plane = 0; plane <= K; ++plane) {
+    // each plane is summed by one thread in row order, so the sums do not depend on the number of threads
+    const score_t* values = plane == 0 ? shared_hess : sketch_grad + static_cast<size_t>(plane - 1) * data_stride;
+    double sum = 0.0;
+    for (data_size_t j = 0; j < root_cnt; ++j) {
+      sum += static_cast<double>(values[root_idx[j]]);
     }
+    (plane == 0 ? root_h : leaf_sum_g[0][static_cast<size_t>(plane - 1)]) = sum;
   }
   leaf_sum_h[0] = root_h;
   leaf_cnt[0] = root_cnt;
@@ -4027,33 +4030,18 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     }
   }
 
+  if (vec_hist_builder_ == nullptr) {
+    vec_hist_builder_.reset(new vector_leaf_cpu::VectorHistogramBuilder());
+  }
+  vector_leaf_cpu::VectorHistogramBuilder* hist_builder = vec_hist_builder_.get();
+  hist_builder->Init(train_data_, active_features, feat_bin_offsets, K, num_threads);
   auto build_hist_for_leaf = [&](int leaf) {
     auto& hbuf = leaf_hists[static_cast<size_t>(leaf)];
-    hbuf.assign(leaf_hist_doubles, 0.0);
+    hist_builder->Release(&hbuf);
+    hbuf = hist_builder->Acquire(leaf_hist_doubles);
     data_size_t cnt = 0;
     const data_size_t* idx = data_partition_->GetIndexOnLeaf(leaf, &cnt);
-    if (cnt <= 0) {
-      return;
-    }
-    const int omp_threads = num_threads;
-    const int n_feats = num_active_feats;
-#pragma omp parallel for num_threads(omp_threads) schedule(guided) if (n_feats > 1 && cnt >= 64)
-    for (int fi = 0; fi < n_feats; ++fi) {
-      const int f = active_features[static_cast<size_t>(fi)];
-      double* f_hist = hbuf.data() + feat_bin_offsets[static_cast<size_t>(fi)] * static_cast<size_t>(hist_entry_stride);
-      std::unique_ptr<BinIterator> it(train_data_->FeatureIterator(f));
-      it->Reset(0);
-      for (data_size_t j = 0; j < cnt; ++j) {
-        const data_size_t row = idx[j];
-        const uint32_t b = it->Get(row);
-        double* entry = f_hist + static_cast<size_t>(b) * static_cast<size_t>(hist_entry_stride);
-        entry[0] += static_cast<double>(shared_hess[row]);
-        for (int k = 0; k < K; ++k) {
-          entry[1 + k] +=
-              static_cast<double>(sketch_grad[static_cast<size_t>(k) * data_stride + static_cast<size_t>(row)]);
-        }
-      }
-    }
+    hist_builder->Build(idx, cnt, shared_hess, sketch_grad, data_stride, hbuf.data());
   };
 
   auto subtract_hist_inplace = [&](int parent_leaf, int smaller_leaf) {
@@ -4073,7 +4061,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     if (static_cast<int64_t>(leaf_cnt[static_cast<size_t>(leaf)]) <
             2LL * static_cast<int64_t>(config_->min_data_in_leaf) ||
         (max_depth > 0 && tree->leaf_depth(leaf) >= max_depth)) {
-      std::vector<double>().swap(leaf_hists[static_cast<size_t>(leaf)]);
+      hist_builder->Release(&leaf_hists[static_cast<size_t>(leaf)]);
       return;
     }
     const double parent_h = leaf_sum_h[static_cast<size_t>(leaf)];
@@ -4106,7 +4094,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       }
     }
     if (!(winner.gain > 0.0)) {
-      std::vector<double>().swap(leaf_hists[static_cast<size_t>(leaf)]);
+      hist_builder->Release(&leaf_hists[static_cast<size_t>(leaf)]);
     }
     best_split[static_cast<size_t>(leaf)] = std::move(winner);
   };
@@ -4149,7 +4137,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       if (actual_lc == 0 || actual_rc == 0) {
         data_partition_->UndoEmptySplit(best_leaf, next_leaf_id);
         best_split[static_cast<size_t>(best_leaf)].gain = kMinScore;
-        std::vector<double>().swap(leaf_hists[static_cast<size_t>(best_leaf)]);
+        hist_builder->Release(&leaf_hists[static_cast<size_t>(best_leaf)]);
         continue;
       }
 
@@ -4231,6 +4219,10 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     }
     find_best_split_for_leaf(split_left_leaf);
     find_best_split_for_leaf(split_right_leaf);
+  }
+
+  for (auto& hbuf : leaf_hists) {
+    hist_builder->Release(&hbuf);
   }
 
   if (plan.needs_full_refit ||
