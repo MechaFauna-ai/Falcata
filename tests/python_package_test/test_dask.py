@@ -4,6 +4,8 @@
 import inspect
 import re
 import socket
+import time
+from contextlib import nullcontext
 from itertools import groupby
 from sys import platform
 from urllib.parse import urlparse
@@ -1627,6 +1629,98 @@ def test_classifier_refuses_unknown_labels_before_training(cluster):
         )
         with pytest.raises(ValueError, match="no training rows"):
             model.fit(dX_empty, dy_empty)
+
+
+@pytest.mark.parametrize("estimator", [lgb.DaskFalcataRegressor, lgb.DaskFalcataRanker])
+def test_training_data_without_rows_is_refused_before_training(estimator, cluster):
+    X = da.from_array(np.empty((0, 2)))
+    y = da.from_array(np.empty(0))
+    group = {"group": da.from_array(np.empty(0, dtype=np.int64))} if estimator is lgb.DaskFalcataRanker else {}
+    with Client(cluster):
+        with pytest.raises(ValueError, match="must not be empty"):
+            estimator(n_estimators=2, time_out=1, verbose=-1).fit(X, y, **group)
+
+
+@pytest.mark.parametrize(
+    ("rows", "labels", "message"),
+    [((3, 2), (3, 2), None), ((3, 0), (3, 0), "no training rows"), ((3, 0), (3, 2), "0 rows of training data, but 2")],
+)
+def test_rows_of_every_worker_are_checked_before_training(rows, labels, message, cluster):
+    with Client(cluster) as client:
+        worker_map = {}
+        for worker, num_data, num_label in zip(
+            client.scheduler_info(n_workers=-1)["workers"], rows, labels, strict=True
+        ):
+            part = {"data": np.zeros((num_data, 2)), "label": np.zeros(num_label)}
+            worker_map[worker] = client.scatter([part], workers=[worker])
+        with pytest.raises(ValueError, match=message) if message else nullcontext():
+            lgb.dask._check_workers_have_rows(client=client, worker_map=worker_map)
+
+
+def test_failed_fit_without_an_own_network_keeps_the_network_of_another_booster(monkeypatch):
+    from falcata import basic  # noqa: PLC0415
+
+    monkeypatch.setattr(basic._NETWORK_LOCAL, "state", basic._NetworkState(), raising=False)
+    state = basic._get_network_state()
+    state.refcount = state.num_inits = 1
+    before = state.num_inits
+    # a fit on one worker takes ownership, but does not set up a network
+    booster = lgb.Booster({"verbose": -1}, lgb.Dataset(np.arange(100.0).reshape(-1, 1), np.arange(100.0)))
+    booster.set_network("127.0.0.1:12400", num_machines=1)
+    assert state.refcount == 2
+    basic._reset_network_after_error(before)
+    assert basic._get_network_state() is state
+    booster.free_network()
+    # the failed fit replaced the network
+    state.num_inits += 1
+    basic._reset_network_after_error(before)
+    assert basic._get_network_state() is not state
+
+
+def _raises_after(seconds, error):
+    time.sleep(seconds)
+    raise error
+
+
+def test_first_cause_of_a_failed_fit_is_found_with_another_default_client(cluster, cluster2):
+    lost = lgb.basic.FalcataError("Socket recv error: rank 1 closed the connection")
+    with Client(cluster) as client, Client(cluster2):
+        futures = [
+            client.submit(_raises_after, 0, lost, pure=False),
+            client.submit(_raises_after, 2, KeyError("the real cause"), pure=False),
+        ]
+        with pytest.raises(KeyError, match="the real cause"):
+            lgb.dask._raise_first_cause(client, futures)
+
+
+def _fails_on_one_worker(y_true, y_pred):
+    if (y_true == 1000).any():
+        raise RuntimeError("only this worker fails")
+    return y_pred - y_true, np.ones_like(y_true)
+
+
+def _fit_without_dask():
+    X = np.arange(200.0).reshape(-1, 1)
+    return lgb.FalcataRegressor(n_estimators=3, verbose=-1).fit(X, X[:, 0]).predict(X)
+
+
+def test_failed_fit_reports_its_cause_and_does_not_break_the_next_fit(cluster_three_workers, rng):
+    X = rng.normal(size=(900, 3))
+    y = X[:, 0].copy()
+    y_fails = y.copy()
+    y_fails[0] = 1000
+    dX, dy, dy_fails = (da.from_array(a, chunks=(300, *a.shape[1:])) for a in (X, y, y_fails))
+    params = {"n_estimators": 3, "time_out": 1, "verbose": -1}
+    expected = _fit_without_dask()
+    with Client(cluster_three_workers) as client:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="only this worker fails"):
+                lgb.DaskFalcataRegressor(objective=_fails_on_one_worker, **params).fit(dX, dy_fails)
+            # neither the failed worker nor the others may keep the network of the failed fit
+            for worker in client.scheduler_info(n_workers=-1)["workers"]:
+                result = client.submit(_fit_without_dask, workers=[worker], pure=False).result()
+                np.testing.assert_allclose(result, expected)
+            assert lgb.DaskFalcataRegressor(**params).fit(dX, dy).booster_.num_trees() == 3
 
 
 @pytest.mark.parametrize("task", tasks)

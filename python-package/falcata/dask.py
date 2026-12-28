@@ -18,7 +18,15 @@ from urllib.parse import urlparse
 
 import numpy as np
 
-from .basic import FalcataError, _choose_param_value, _ConfigAliases, _log_info, _log_warning
+from .basic import (
+    FalcataError,
+    _choose_param_value,
+    _ConfigAliases,
+    _get_network_state,
+    _log_info,
+    _log_warning,
+    _reset_network_after_error,
+)
 from .compat import (
     PANDAS_INSTALLED,
     SKLEARN_INSTALLED,
@@ -220,14 +228,56 @@ def _merge_worker_classes(class_arrays: List[np.ndarray]) -> np.ndarray:
     return np.concatenate(class_arrays)
 
 
+def _raise_first_cause(client: "distributed.Client", futures: List["distributed.Future"]) -> None:
+    """Raise the error of the worker that failed first, if the others only report their lost connection to it."""
+    from dask.distributed import TimeoutError as DaskTimeoutError  # noqa: PLC0415
+    from dask.distributed import wait  # noqa: PLC0415
+
+    try:
+        # wait() uses the default client, which may be another one
+        with client.as_current():
+            wait(futures, timeout=10)
+    except DaskTimeoutError:
+        # a worker that still waits for a connection has no error to report yet
+        pass
+    for future in futures:
+        if future.status == "error":
+            err = future.exception()
+            if not (isinstance(err, FalcataError) and str(err).startswith("Socket ")):
+                future.result()
+
+
+def _count_rows_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[int, int]:
+    """Count the rows of the features and of the labels of one worker."""
+    return sum(part["data"].shape[0] for part in list_of_parts), sum(part["label"].shape[0] for part in list_of_parts)
+
+
+def _check_workers_have_rows(*, client: "distributed.Client", worker_map: Dict[str, List[Any]]) -> None:
+    """Refuse a worker that cannot train on its rows here, before the other workers start to wait for it."""
+    counts = client.gather(
+        [
+            client.submit(_count_rows_part, parts, workers=[worker], allow_other_workers=False, pure=False)
+            for worker, parts in worker_map.items()
+        ]
+    )
+    for worker, (num_data, num_label) in zip(worker_map, counts, strict=True):
+        if num_data != num_label:
+            raise ValueError(f"Worker {worker} received {num_data} rows of training data, but {num_label} labels.")
+    if not any(num_data for num_data, _ in counts):
+        raise ValueError("Input data must not be empty.")
+    empty_workers = [worker for worker, (num_data, _) in zip(worker_map, counts, strict=True) if num_data == 0]
+    if empty_workers:
+        raise ValueError(
+            f"Worker(s) {empty_workers} received no training rows; repartition the training data before fitting."
+        )
+
+
 def _find_classes_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[np.ndarray, List[np.ndarray]]:
     """Find the distinct training labels of one worker, and those of each of its evaluation sets."""
     label = _concat([part["label"] for part in list_of_parts])
-    classes = np.empty(0)
-    if label.shape[0] > 0:
-        _FalcataAssertAllFinite(label)
-        _FalcataCheckClassificationTargets(label)
-        classes = _FalcataLabelEncoder().fit(np.ravel(label) if isinstance(label, np.ndarray) else label).classes_
+    _FalcataAssertAllFinite(label)
+    _FalcataCheckClassificationTargets(label)
+    classes = _FalcataLabelEncoder().fit(np.ravel(label) if isinstance(label, np.ndarray) else label).classes_
     eval_chunks: Dict[int, List[_DaskPart]] = defaultdict(list)
     for part in list_of_parts:
         for i, eval_set in enumerate(part.get("eval_set", [])):
@@ -264,16 +314,8 @@ def _find_classes(
             for worker in workers
         ]
     )
-    non_empty = [classes for classes, _ in found if classes.size]
-    if not non_empty:
-        raise ValueError("Input data must not be empty.")
-    empty_workers = [worker for worker, (classes, _) in zip(workers, found, strict=True) if not classes.size]
-    if empty_workers:
-        raise ValueError(
-            f"Worker(s) {empty_workers} received no training rows; repartition the training data before fitting."
-        )
     model = FalcataClassifier()
-    model._le = _FalcataLabelEncoder().fit(_merge_worker_classes(non_empty))
+    model._le = _FalcataLabelEncoder().fit(_merge_worker_classes([classes for classes, _ in found]))
     for _, eval_labels in found:
         for labels in eval_labels:
             model._encode_eval_labels(labels)
@@ -450,6 +492,7 @@ def _train_part(
         model._all_classes = all_classes  # type: ignore[attr-defined]
     if remote_socket is not None:
         remote_socket.release()
+    network_inits = _get_network_state().num_inits
     try:
         if is_ranker:
             model.fit(
@@ -480,6 +523,10 @@ def _train_part(
                 **kwargs,
             )
 
+    except Exception:
+        # the failed booster may live as long as the traceback, and a later fit on this thread must not use its network
+        _reset_network_after_error(network_inits)
+        raise
     finally:
         model.__dict__.pop("_all_classes", None)
         if getattr(model, "fitted_", False):
@@ -851,6 +898,7 @@ def _train(
     worker_map = defaultdict(list)
     for key, workers in who_has.items():
         worker_map[next(iter(workers))].append(key_to_part_dict[key])
+    _check_workers_have_rows(client=client, worker_map=worker_map)
 
     # Check that all workers were provided some of eval_set. Otherwise warn user that validation
     # data artifacts may not be populated depending on worker returning final estimator.
@@ -967,7 +1015,12 @@ def _train(
         for worker, list_of_parts in worker_map.items()
     ]
 
-    results = client.gather(futures_classifiers)
+    try:
+        results = client.gather(futures_classifiers)
+    except FalcataError as err:
+        if str(err).startswith("Socket "):
+            _raise_first_cause(client, futures_classifiers)
+        raise
     results = [v for v in results if v]
     model = results[0]
 
