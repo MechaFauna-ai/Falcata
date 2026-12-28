@@ -50,6 +50,18 @@ inline bool CheckedMulU64(uint64_t a, uint64_t b, uint64_t *out) {
   return true;
 }
 
+inline bool CheckedSliceInBounds(uint64_t offset, uint64_t count,
+                                 uint64_t total) {
+  return offset <= total && count <= total - offset;
+}
+
+inline bool CheckedByteOffset(uint64_t base, uint64_t index, size_t elem_size,
+                              uint64_t *out) {
+  uint64_t bytes = 0;
+  return CheckedMulU64(index, static_cast<uint64_t>(elem_size), &bytes) &&
+         CheckedAddU64(base, bytes, out);
+}
+
 inline size_t ThresholdFeatureIndex(int feature, size_t num_features) {
   if (feature < 0 || static_cast<size_t>(feature) >= num_features) {
     Log::Fatal("FALB: threshold feature %d outside dictionary range", feature);
@@ -229,6 +241,25 @@ class ByteReader {
           static_cast<unsigned long long>(offset),  // NOLINT(runtime/int): %llu format
           static_cast<unsigned long long>(len_));  // NOLINT(runtime/int): %llu format
     }
+  }
+
+  /*! \brief Validate slice [offset, offset + count) inside a logical sub-array
+   *  of `total` elements starting at byte `base`, returning its byte offset. */
+  uint64_t RequireSliceOffset(uint64_t base, uint64_t offset, uint64_t count,
+                              uint64_t total, size_t elem_size,
+                              const char* where) const {
+    uint64_t byte_offset = 0;
+    if (!CheckedSliceInBounds(offset, count, total) ||
+        !CheckedByteOffset(base, offset, elem_size, &byte_offset)) {
+      Log::Fatal(
+          "FALB: corrupt model -- %s slice [%llu, +%llu) overflows or lies "
+          "outside its %llu-element array",
+          where, static_cast<unsigned long long>(offset),  // NOLINT(runtime/int): %llu format
+          static_cast<unsigned long long>(count),  // NOLINT(runtime/int): %llu format
+          static_cast<unsigned long long>(total));  // NOLINT(runtime/int): %llu format
+    }
+    Require(byte_offset, count, elem_size, where);
+    return byte_offset;
   }
 
   template <typename T>
