@@ -431,7 +431,7 @@ preds = loaded.predict(X_test)
 - **Pairwise numeric interactions (v2/v3)**: diff, sum, product, safe/signed ratios, normalized diff, and `signed_log1p` diff scored via 2-fold out-of-sample histogram split gain (top-48 screening, nested K-fold consensus).
 - **Empirical-Bayes relative group-by aggregations (v2/v3)**: `mean`, `std`, `z_score`, `x - mean`, `x / (|mean| + std + 1e-3)` over categorical keys, low-cardinality integer dual-view keys (`enable_low_card_int_groupby=True`), or automatically synthesized 8-bin quantile pseudo-categoricals on compact all-numeric tables.
 - **Frequency encoding & row-wise statistics (v3)**: fold-clean frequency encoding (`max_freq_cols`, `min_freq_cardinality`) and row-wise numeric summaries (`enable_row_stats`).
-- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`.
+- **Embedded Sparse Truncated SVD (v4)**: `svd_rank > 0` (`svd_max_terms`, `svd_seed`) projects high-dimensional sparse numeric blocks into dense components embedded natively inside the pool and serialized in `.txt`/`.falb`. The decomposition is computed on the CPU for every `device`; `fit_transform` with `device="cuda"` projects the training rows on the GPU.
 
 ```python
 import falcata as flc

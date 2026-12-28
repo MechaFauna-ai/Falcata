@@ -196,6 +196,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   objective, CUDA training computed metrics from scores that were not converted
   back. Reported values were wrong and early stopping could pick another iteration
   (#1342). `predict()` was correct for a given number of trees.
+- Faster `FeaturePool` fits with the sparse SVD (`svd_rank > 0`), on every device:
+  its CPU orthonormalization reads contiguous columns. Pools and models are
+  byte-identical.
 - Whole-device zero-sync execution for eligible CUDA oblivious trees, 16-bit
   multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
   RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch

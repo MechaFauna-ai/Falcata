@@ -1018,8 +1018,8 @@ void FitCatCTRInternal(const void* data,
   if (max_rsfc_specs > 0 && nrow >= 128 && (C + static_cast<int32_t>(clean_nums.size())) >= 3) {
 #ifdef USE_CUDA
     if (use_cuda != 0) {
-      Log::Warning("GPU CatCTRPool fit: RSFC subset screening runs on CPU subsample; full table building and "
-                   "OOF/OTS encoding run on CUDA.");
+      Log::Warning("GPU CatCTRPool fit: RSFC subset screening (on a subsample) and the full-data numeric bin edges "
+                   "are computed on CPU; full table building and OOF/OTS encoding run on CUDA.");
     }
 #endif  // USE_CUDA
     constexpr int64_t kMaxRSFCRows = 16384;

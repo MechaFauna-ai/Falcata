@@ -7916,7 +7916,8 @@ FALCATA_C_EXPORT int FLC_CatCTRFitTransformV3(const void* data,
  * \param n_perms Number of random permutations for Ordered Target Statistics when ``fold_ids`` is NULL or has < 2 folds (>= 1)
  * \param seed Deterministic RNG seed for OTS permutations, pair subsampling, and RSFC subset sampling
  * \param num_threads Number of OpenMP threads (<= 0 uses default)
- * \param use_cuda 1 to run GPU segmented prefix scan for causal OTS on CUDA builds, 0 for CPU
+ * \param use_cuda 1 to build the CTR tables and the OOF/OTS encodings on CUDA (pair ranking, RSFC subset screening and
+ *        the full-data RSFC bin edges are computed on CPU), 0 for CPU
  * \param gpu_device_id CUDA device ordinal (used when ``use_cuda != 0``)
  * \param out_dtype Output data type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
  * \param copy_orig Non-zero to write ``[raw | ctr]`` into ``out_ctr``; 0 to write CTR columns only

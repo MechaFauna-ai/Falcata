@@ -69,43 +69,56 @@ inline int32_t LookupCatTermSVD(const std::vector<int64_t>& svd_cat_offsets,
   return (l < hi && svd_cat_keys[static_cast<size_t>(l)] == key) ? svd_cat_term_ids[static_cast<size_t>(l)] : -1;
 }
 
-// Modified Gram-Schmidt with one re-orthogonalization pass on column-major [rows x cols] matrix
-// stored row-major as [rows * cols]. Returns number of linearly independent columns.
+}  // namespace
+
 int32_t OrthonormalizeRowMajor(std::vector<double>* mat, int64_t rows, int32_t cols) {
   double* a = mat->data();
   const size_t stride = static_cast<size_t>(cols);
-  for (int32_t j = 0; j < cols; ++j) {
+  const size_t n = static_cast<size_t>(rows);
+  // Work on contiguous columns: striding through the row-major matrix misses the cache on almost every read.
+  // The operations and their order are those of the row-major loops, so the result has the same bits.
+  std::vector<double> columns(n * stride);
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t c = 0; c < stride; ++c) {
+      columns[c * n + i] = a[i * stride + c];
+    }
+  }
+  for (size_t j = 0; j < stride; ++j) {
+    double* col_j = columns.data() + j * n;
     for (int pass = 0; pass < 2; ++pass) {
-      for (int32_t k = 0; k < j; ++k) {
+      for (size_t k = 0; k < j; ++k) {
+        const double* col_k = columns.data() + k * n;
         double dot = 0.0;
-        for (int64_t i = 0; i < rows; ++i) {
-          dot += a[static_cast<size_t>(i) * stride + static_cast<size_t>(k)] *
-                 a[static_cast<size_t>(i) * stride + static_cast<size_t>(j)];
+        for (size_t i = 0; i < n; ++i) {
+          dot += col_k[i] * col_j[i];
         }
-        for (int64_t i = 0; i < rows; ++i) {
-          a[static_cast<size_t>(i) * stride + static_cast<size_t>(j)] -=
-              dot * a[static_cast<size_t>(i) * stride + static_cast<size_t>(k)];
+        for (size_t i = 0; i < n; ++i) {
+          col_j[i] -= dot * col_k[i];
         }
       }
     }
     double norm_sq = 0.0;
-    for (int64_t i = 0; i < rows; ++i) {
-      const double v = a[static_cast<size_t>(i) * stride + static_cast<size_t>(j)];
-      norm_sq += v * v;
+    for (size_t i = 0; i < n; ++i) {
+      norm_sq += col_j[i] * col_j[i];
     }
     if (norm_sq > 1e-24 && std::isfinite(norm_sq)) {
       const double inv_n = 1.0 / std::sqrt(norm_sq);
-      for (int64_t i = 0; i < rows; ++i) {
-        a[static_cast<size_t>(i) * stride + static_cast<size_t>(j)] *= inv_n;
+      for (size_t i = 0; i < n; ++i) {
+        col_j[i] *= inv_n;
       }
     } else {
-      for (int64_t i = 0; i < rows; ++i) {
-        a[static_cast<size_t>(i) * stride + static_cast<size_t>(j)] = 0.0;
-      }
+      std::fill(col_j, col_j + n, 0.0);
+    }
+  }
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t c = 0; c < stride; ++c) {
+      a[i * stride + c] = columns[c * n + i];
     }
   }
   return cols;
 }
+
+namespace {
 
 // Cyclic Jacobi symmetric eigendecomposition for small symmetric s x s matrix G (s <= 40).
 // Outputs eigenvalues in descending order and eigenvectors as columns of U (row-major s x s).
