@@ -1065,6 +1065,8 @@ set(
       src/survival/metal/metal_survival_forest.mm
       src/causal/metal/metal_causal_forest.mm
       src/catset/metal/metal_catset_forest.mm
+      src/io/metal/metal_cat_ctr.mm
+      src/io/metal/metal_feature_pool.mm
       src/io/metal/metal_oblique_transform.mm
       src/io/metal/metal_row_mult.mm
       src/io/metal/metal_tomek_links.mm

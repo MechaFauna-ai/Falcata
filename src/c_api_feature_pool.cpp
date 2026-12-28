@@ -5,7 +5,9 @@
 #include <Falcata/c_api.h>
 #include <Falcata/feature_pool.h>
 
+#include <cinttypes>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -15,6 +17,10 @@
 #include "c_api_internal.hpp"
 #include "io/datetime_parser.hpp"
 #include "io/feature_pool_transform.hpp"
+#ifdef USE_METAL
+#include "io/metal/metal_feature_pool.hpp"
+#include "metal/metal_context.hpp"
+#endif  // USE_METAL
 
 using Falcata::FLC_APIHandleException;
 
@@ -67,6 +73,77 @@ int FLC_FeaturePoolTransform(FeaturePoolHandle pool_handle,
   API_BEGIN();
   CHECK_NOTNULL(pool_handle);
   const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+  Falcata::TransformFeaturePoolCPU(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
+                                   out_len, num_threads);
+  API_END();
+}
+
+int FLC_FeaturePoolTransformEx(FeaturePoolHandle pool_handle,
+                               const void* data,
+                               int data_type,
+                               int64_t nrow,
+                               int32_t ncol,
+                               int is_row_major,
+                               int copy_orig,
+                               int out_dtype,
+                               void* out,
+                               int64_t out_len,
+                               int num_threads,
+                               int device_mode,
+                               int gpu_device_id) {
+  API_BEGIN();
+  CHECK_NOTNULL(pool_handle);
+  if (device_mode < -1 || device_mode > 2) {
+    Falcata::Log::Fatal(
+        "FLC_FeaturePoolTransformEx: device_mode (%d) must be -1 (auto), 0 (CPU), 1 (CUDA), or 2 (Metal)", device_mode);
+  }
+  if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+    Falcata::Log::Fatal("FLC_FeaturePoolTransformEx: data_type must be float32 or float64, got %d", data_type);
+  }
+  if (out_dtype != C_API_DTYPE_FLOAT32 && out_dtype != C_API_DTYPE_FLOAT64) {
+    Falcata::Log::Fatal("FLC_FeaturePoolTransformEx: out_dtype must be float32 or float64, got %d", out_dtype);
+  }
+  if (nrow < 0) {
+    Falcata::Log::Fatal("FLC_FeaturePoolTransformEx: nrow (%" PRId64 ") must be >= 0", nrow);
+  }
+  const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
+  if (device_mode == 1) {
+    (void)gpu_device_id;
+    Falcata::Log::Fatal(
+        "FLC_FeaturePoolTransformEx: standalone CUDA transform is not supported; use device_mode=0 (CPU), 2 (Metal), or -1 (auto).");
+  }
+  if (device_mode == 2) {
+#ifdef USE_METAL
+    if (!Falcata::metal::HasMetalDevice()) {
+      Falcata::Log::Fatal("FLC_FeaturePoolTransformEx: Apple Metal GPU is not available.");
+    }
+    if (nrow == 0) {
+      return 0;
+    }
+    Falcata::TransformFeaturePoolMetal(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
+                                       out_len);
+    return 0;
+#else
+    Falcata::Log::Fatal("FLC_FeaturePoolTransformEx: Apple Metal backend requires a Metal-enabled Falcata build.");
+#endif  // USE_METAL
+  }
+  if (nrow == 0) {
+    return 0;
+  }
+#ifdef USE_METAL
+  const int64_t total_gb_entries = pool->TotalGroupbyEntries();
+  const int64_t work_gen =
+      (pool->num_generated_features > 0 &&
+       nrow <= std::numeric_limits<int64_t>::max() / static_cast<int64_t>(pool->num_generated_features))
+          ? (nrow * static_cast<int64_t>(pool->num_generated_features))
+          : std::numeric_limits<int64_t>::max();
+  if (device_mode == -1 && nrow >= 4096 && work_gen >= total_gb_entries &&
+      Falcata::CanTransformFeaturePoolMetal(*pool, nrow, ncol, data_type, copy_orig, out_dtype)) {
+    Falcata::TransformFeaturePoolMetal(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
+                                       out_len);
+    return 0;
+  }
+#endif  // USE_METAL
   Falcata::TransformFeaturePoolCPU(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
                                    out_len, num_threads);
   API_END();

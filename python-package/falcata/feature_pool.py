@@ -21,7 +21,12 @@ from .basic import (
     FalcataError,
     _safe_call,
 )
-from .cat_ctr import _encode_dataframe_for_ctr, _resolve_ctr_device
+from .cat_ctr import (
+    _encode_dataframe_for_ctr,
+    _resolve_ctr_device,
+    _resolve_ctr_transform_device,
+    _validate_ctr_device,
+)
 from .compat import PANDAS_INSTALLED, pd_DataFrame
 from .libpath import _LIB
 
@@ -34,6 +39,7 @@ _FLC_FP_FIT_TRANSFORM_V3: Any = None
 _FLC_FP_FIT_TRANSFORM_V4: Any = None
 _FLC_FP_FIT_TRANSFORM_EX: Any = None
 _FLC_FP_TRANSFORM: Any = None
+_FLC_FP_TRANSFORM_EX: Any = None
 _FLC_FP_GET_INFO: Any = None
 _FLC_FP_GET_INFO_V3: Any = None
 _FLC_FP_GET_INFO_V4: Any = None
@@ -180,6 +186,22 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int64,  # out_len
         ctypes.c_int,  # num_threads
     )(("FLC_FeaturePoolTransform", _LIB))
+    _FLC_FP_TRANSFORM_EX = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # pool_handle
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_int,  # copy_orig
+        ctypes.c_int,  # out_dtype
+        ctypes.c_void_p,  # out
+        ctypes.c_int64,  # out_len
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # device_mode
+        ctypes.c_int,  # gpu_device_id
+    )(("FLC_FeaturePoolTransformEx", _LIB))
     _FLC_FP_GET_INFO = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -442,7 +464,7 @@ class FeaturePool:
         self.svd_max_terms = svd_max_terms_i
         self.svd_seed = svd_seed_i
         self.num_threads = int(num_threads)
-        _resolve_ctr_device(device, gpu_device_id)
+        _validate_ctr_device(device, gpu_device_id)
         self.device = device.strip().lower()
         self.gpu_device_id = int(gpu_device_id)
 
@@ -691,10 +713,14 @@ class FeaturePool:
         *,
         copy_orig: bool = True,
         dtype: Any = np.float32,
+        device: Optional[str] = None,
+        gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Transform rows natively in C++ using this fitted FeaturePool."""
+        """Transform rows natively in C++/Metal using this fitted FeaturePool."""
         if self._handle is None:
             raise FalcataError("FeaturePool must be fitted before calling transform().")
+        eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
+        device_mode, resolved_gpu_id = _resolve_ctr_transform_device(device, self.device, eff_gpu_id)
         is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if is_df:
             X_mat, _, _ = _encode_dataframe_for_ctr(X, pandas_categorical=self._pandas_categorical)
@@ -721,22 +747,23 @@ class FeaturePool:
             (self.num_input_features_ + self.num_generated_features_) if c_copy_orig else self.num_generated_features_
         )
         out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
-        if nrow > 0:
-            _safe_call(
-                _FLC_FP_TRANSFORM(
-                    self._handle,
-                    ctypes.c_void_p(int(X_mat.ctypes.data)),
-                    ctypes.c_int(in_dtype),
-                    ctypes.c_int64(nrow),
-                    ctypes.c_int32(ncol),
-                    ctypes.c_int(1),
-                    ctypes.c_int(c_copy_orig),
-                    ctypes.c_int(c_out_dtype),
-                    ctypes.c_void_p(int(out_buf.ctypes.data)),
-                    ctypes.c_int64(out_buf.size),
-                    ctypes.c_int(self.num_threads),
-                )
+        _safe_call(
+            _FLC_FP_TRANSFORM_EX(
+                self._handle,
+                ctypes.c_void_p(int(X_mat.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
+                ctypes.c_int(in_dtype),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(1),
+                ctypes.c_int(c_copy_orig),
+                ctypes.c_int(c_out_dtype),
+                ctypes.c_void_p(int(out_buf.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
+                ctypes.c_int64(out_buf.size),
+                ctypes.c_int(self.num_threads),
+                ctypes.c_int(device_mode),
+                ctypes.c_int(resolved_gpu_id),
             )
+        )
         if is_df:
             fp_df = pd_DataFrame(out_buf, index=X.index, columns=self.feature_names_)
             if not copy_orig:

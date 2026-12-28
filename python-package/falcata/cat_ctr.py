@@ -13,6 +13,7 @@ out-of-fold (when ``fold_ids`` is given) or multi-permutation Ordered Target Sta
 """
 
 import ctypes
+import warnings
 from os import environ
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -25,6 +26,7 @@ from .basic import (
     Dataset,
     FalcataError,
     _cuda_predictor_usable,
+    _has_metal_predictor,
     _safe_call,
 )
 from .compat import PANDAS_INSTALLED, pd_DataFrame
@@ -35,6 +37,7 @@ __all__ = ["CatCTRPool"]
 _FLC_CAT_CTR_FIT_TRANSFORM_EX: Any = None
 _FLC_CAT_CTR_FIT_ORDERED_PERMS_EX: Any = None
 _FLC_CAT_CTR_TRANSFORM: Any = None
+_FLC_CAT_CTR_TRANSFORM_EX: Any = None
 _FLC_CAT_CTR_POOL_GET_INFO: Any = None
 _FLC_CAT_CTR_POOL_GET_NUM_TARGETS: Any = None
 _FLC_CAT_CTR_POOL_GET_NUM_RSFC_SPECS: Any = None
@@ -119,6 +122,21 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,  # out
         ctypes.c_int,  # num_threads
     )(("FLC_CatCTRTransform", _LIB))
+    _FLC_CAT_CTR_TRANSFORM_EX = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # pool_handle
+        ctypes.c_void_p,  # data
+        ctypes.c_int,  # data_type
+        ctypes.c_int64,  # nrow
+        ctypes.c_int32,  # ncol
+        ctypes.c_int,  # is_row_major
+        ctypes.c_int,  # copy_orig
+        ctypes.c_int,  # out_dtype
+        ctypes.c_void_p,  # out
+        ctypes.c_int,  # num_threads
+        ctypes.c_int,  # device_mode
+        ctypes.c_int,  # gpu_device_id
+    )(("FLC_CatCTRTransformEx", _LIB))
     _FLC_CAT_CTR_FIT_NESTED_FOLD = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # pool_handle
@@ -213,26 +231,69 @@ def _encode_dataframe_for_ctr(
     )
 
 
-def _resolve_ctr_device(device: str, gpu_device_id: int) -> Tuple[int, int]:
-    """Validate and resolve CTR execution device into ``(use_cuda, gpu_device_id)``."""
+def _validate_ctr_device(device: str, gpu_device_id: int) -> Tuple[str, int]:
+    """Validate CTR/FeaturePool execution device string and GPU device ordinal."""
     if not isinstance(device, str):
-        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
+        raise ValueError(f"device must be 'auto', 'cpu', 'cuda', or 'metal', got {device!r}")
     dev = device.strip().lower()
     if dev == "gpu":
         dev = "cuda"
-    if dev not in ("auto", "cpu", "cuda"):
-        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}")
+    if dev not in ("auto", "cpu", "cuda", "metal"):
+        raise ValueError(f"device must be 'auto', 'cpu', 'cuda', or 'metal', got {device!r}")
     if isinstance(gpu_device_id, bool) or not isinstance(gpu_device_id, (int, np.integer)):
         raise ValueError(f"gpu_device_id must be a non-negative integer, got {gpu_device_id!r}")
     dev_id = int(gpu_device_id)
     if dev_id < 0:
         raise ValueError(f"gpu_device_id must be >= 0, got {dev_id}")
+    return dev, dev_id
+
+
+def _resolve_ctr_device(device: str, gpu_device_id: int, *, warn_metal_fit: bool = True) -> Tuple[int, int]:
+    """Validate and resolve CTR/FeaturePool fit device into ``(use_cuda, gpu_device_id)``."""
+    dev, dev_id = _validate_ctr_device(device, gpu_device_id)
     if dev == "cpu":
         return 0, 0
     if dev == "cuda":
         return 1, dev_id
+    if dev == "metal":
+        if not _has_metal_predictor():
+            raise FalcataError(
+                "Apple Metal backend requires a Metal-enabled Falcata build with an available Metal GPU."
+            )
+        if warn_metal_fit:
+            warnings.warn(
+                "CatCTRPool/FeaturePool fit runs on CPU when device='metal'; transform() and embedded Booster "
+                "prediction execute natively on Apple Metal GPU.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        return 0, 0
     # "auto": use GPU when built with CUDA and a CUDA GPU is available
     return (1, dev_id) if _cuda_predictor_usable() else (0, 0)
+
+
+def _resolve_ctr_transform_device(
+    device: Optional[str],
+    default_device: str,
+    gpu_device_id: int,
+) -> Tuple[int, int]:
+    """Validate and resolve CTR/FeaturePool transform device into ``(device_mode, gpu_device_id)``.
+
+    When ``device is None`` (inherited from the fitted pool's ``self.device``), treats GPU settings
+    as portable preferences so pickled pools fitted on CUDA or Metal remain usable on CPU-only hosts.
+    When ``device`` is passed explicitly, honors it strictly.
+    """
+    if device is None:
+        dev, dev_id = _validate_ctr_device(default_device, gpu_device_id)
+        if dev == "metal":
+            return (2, 0) if _has_metal_predictor() else (0, 0)
+        if dev == "auto":
+            return -1, dev_id
+        # "cpu" or inherited "cuda": preserve historical CPU transform portability across hosts.
+        return 0, 0
+    dev, dev_id = _validate_ctr_device(device, gpu_device_id)
+    mode_map = {"cpu": (0, 0), "cuda": (1, dev_id), "metal": (2, 0), "auto": (-1, dev_id)}
+    return mode_map[dev]
 
 
 class CatCTRPool:
@@ -321,7 +382,7 @@ class CatCTRPool:
         self.num_threads = int(num_threads)
         self.max_rsfc_specs = int(max_rsfc_specs)
         self.rsfc_min_gain = float(rsfc_min_gain)
-        _resolve_ctr_device(device, gpu_device_id)
+        _validate_ctr_device(device, gpu_device_id)
         self.device = device.strip().lower()
         self.gpu_device_id = int(gpu_device_id)
 
@@ -946,6 +1007,8 @@ class CatCTRPool:
                 eff_ds_params["device_type"] = "cpu"
             elif dev_lower in ("cuda", "gpu"):
                 eff_ds_params["device_type"] = "cuda"
+            elif dev_lower == "metal":
+                eff_ds_params["device_type"] = "metal"
         views: List[Dataset] = []
         ref_ds: Optional[Dataset] = None
         for mat in perm_mats:
@@ -969,10 +1032,14 @@ class CatCTRPool:
         *,
         copy_orig: bool = True,
         dtype: Any = np.float32,
+        device: Optional[str] = None,
+        gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++."""
+        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++/Metal."""
         if self._handle is None:
             raise FalcataError("CatCTRPool must be fitted before calling transform().")
+        eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
+        device_mode, resolved_gpu_id = _resolve_ctr_transform_device(device, self.device, eff_gpu_id)
         is_df = PANDAS_INSTALLED and isinstance(X, pd_DataFrame)
         if is_df:
             X_mat, _, _ = _encode_dataframe_for_ctr(X, pandas_categorical=self._pandas_categorical)
@@ -999,21 +1066,22 @@ class CatCTRPool:
         c_copy_orig = 0 if is_df else (1 if copy_orig else 0)
         out_cols = (self.num_raw_features_ + self.num_ctr_features_) if c_copy_orig else self.num_ctr_features_
         out_buf = np.empty((nrow, out_cols), dtype=np_out_dtype)
-        if nrow > 0:
-            _safe_call(
-                _FLC_CAT_CTR_TRANSFORM(
-                    self._handle,
-                    ctypes.c_void_p(int(X_mat.ctypes.data)),
-                    ctypes.c_int(in_dtype),
-                    ctypes.c_int64(nrow),
-                    ctypes.c_int32(ncol),
-                    ctypes.c_int(1),
-                    ctypes.c_int(c_copy_orig),
-                    ctypes.c_int(c_out_dtype),
-                    ctypes.c_void_p(int(out_buf.ctypes.data)),
-                    ctypes.c_int(self.num_threads),
-                )
+        _safe_call(
+            _FLC_CAT_CTR_TRANSFORM_EX(
+                self._handle,
+                ctypes.c_void_p(int(X_mat.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
+                ctypes.c_int(in_dtype),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(1),
+                ctypes.c_int(c_copy_orig),
+                ctypes.c_int(c_out_dtype),
+                ctypes.c_void_p(int(out_buf.ctypes.data)) if nrow > 0 else ctypes.c_void_p(0),
+                ctypes.c_int(self.num_threads),
+                ctypes.c_int(device_mode),
+                ctypes.c_int(resolved_gpu_id),
             )
+        )
         if is_df:
             ctr_df = pd_DataFrame(out_buf, index=X.index, columns=self.ctr_feature_names_)
             if not copy_orig:

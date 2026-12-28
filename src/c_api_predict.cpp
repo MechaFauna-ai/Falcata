@@ -53,6 +53,8 @@
 #include "boosting/metal/metal_predictor.hpp"
 #include "boosting/metal/metal_predictor_pdp.hpp"
 #include "boosting/metal/metal_vector_predictor.hpp"
+#include "io/metal/metal_cat_ctr.hpp"
+#include "io/metal/metal_feature_pool.hpp"
 #include "metal/metal_context.hpp"
 #endif  // USE_METAL
 
@@ -2357,6 +2359,14 @@ void MetalPredictorDeleter::operator()(MetalPredictor* ptr) const {
 }
 
 void MetalVectorPredictorDeleter::operator()(MetalVectorPredictor* ptr) const {
+  delete ptr;
+}
+
+void MetalDeviceCatCTRPoolDeleter::operator()(MetalDeviceCatCTRPool* ptr) const {
+  delete ptr;
+}
+
+void MetalDeviceFeaturePoolDeleter::operator()(MetalDeviceFeaturePool* ptr) const {
   delete ptr;
 }
 #endif  // USE_METAL
@@ -5579,6 +5589,42 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
     const bool need_sanitize =
         (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
         boosting_->NeedsZeroThresholdSanitize();
+    if (oblique_pool == nullptr && !need_sanitize && (ctr_pool != nullptr || fp_pool != nullptr)) {
+      const int aug_dtype = use_f32_embed ? C_API_DTYPE_FLOAT32 : C_API_DTYPE_FLOAT64;
+      const bool ctr_ok = (ctr_pool == nullptr) ||
+                          CanTransformCatCTRMetal(*ctr_pool, nrow, ncol, data_type, /*copy_orig=*/1, aug_dtype);
+      const bool fp_ok =
+          (fp_pool == nullptr) ||
+          CanTransformFeaturePoolMetal(*fp_pool, nrow,
+                                       (ctr_pool != nullptr) ? total_features : ncol,
+                                       (ctr_pool != nullptr) ? aug_dtype : data_type,
+                                       (ctr_pool != nullptr) ? 0 : 1, aug_dtype);
+      if (ctr_ok && fp_ok) {
+        const MetalDeviceCatCTRPool* dev_ctr = nullptr;
+        const MetalDeviceFeaturePool* dev_fp = nullptr;
+        {
+          std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
+          if (ctr_pool != nullptr) {
+            if (metal_ctr_pool_ == nullptr) {
+              metal_ctr_pool_.reset(new MetalDeviceCatCTRPool(*ctr_pool));
+            }
+            dev_ctr = metal_ctr_pool_.get();
+          }
+          if (fp_pool != nullptr) {
+            if (metal_fp_pool_ == nullptr) {
+              metal_fp_pool_.reset(new MetalDeviceFeaturePool(*fp_pool));
+            }
+            dev_fp = metal_fp_pool_.get();
+          }
+        }
+        PredictWithEmbeddedPoolsMetal(dev_ctr, dev_fp, metal_predictor_.get(), data, data_type,
+                                      nrow, ncol, is_row_major, total_features, use_f32_embed,
+                                      predict_type, start_iteration, num_iteration, config.deterministic,
+                                      early_stop, per_row, out_result, out_stats);
+        *out_len = total_out;
+        return;
+      }
+    }
     const int n_omp_threads = OMP_NUM_THREADS();
     const size_t elem_bytes = use_f32_embed ? sizeof(float) : sizeof(double);
     constexpr int64_t kMaxAugChunkBytes = 64LL << 20;
@@ -6185,6 +6231,8 @@ void Booster::InvalidateDevicePredictor() {
     std::lock_guard<std::mutex> guard(metal_predictor_mutex_);
     metal_predictor_.reset();
     metal_vector_predictor_.reset();
+    metal_ctr_pool_.reset();
+    metal_fp_pool_.reset();
     metal_sub_predictors_.clear();
   }
 #endif  // USE_METAL
