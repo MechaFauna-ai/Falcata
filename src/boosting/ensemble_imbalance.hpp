@@ -88,14 +88,23 @@ inline void CheckSoftLabelMemberConfig(const Config& config, const char* api_nam
   }
 }
 
-/*! \brief Refuse labels that are not probabilities, on every row: held-out folds are scored on theirs. */
+/*! \brief Refuse labels that are not probabilities, and negative weights, on every row: held-out folds are scored on theirs. */
 inline void CheckSoftLabels(const Metadata& metadata, data_size_t num_data, const char* api_name) {
   if (metadata.has_non_finite_label()) {
     Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], but the Dataset had a NaN or infinite label",
                api_name);
   }
+  if (metadata.label_size() != static_cast<size_t>(num_data)) {
+    Log::Fatal("%s: objective=cross_entropy needs one label per row, got %zu labels for %d rows", api_name,
+               metadata.label_size(), static_cast<int>(num_data));
+  }
   const label_t* label = metadata.label();
+  const label_t* weight = metadata.weights();
   for (data_size_t i = 0; i < num_data; ++i) {
+    if (weight != nullptr && !(weight[i] >= 0.0f)) {
+      Log::Fatal("%s: objective=cross_entropy needs non-negative weights, got %g at row %d", api_name,
+                 static_cast<double>(weight[i]), static_cast<int>(i));
+    }
     if (!(label[i] >= 0.0f && label[i] <= 1.0f)) {
       Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], got %g at row %d", api_name,
                  static_cast<double>(label[i]), static_cast<int>(i));

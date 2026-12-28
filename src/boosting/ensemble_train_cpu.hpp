@@ -16,6 +16,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -267,7 +268,8 @@ inline bool IsBinaryObjectiveName(const std::string& obj) {
          obj == "binary_focal" || obj == "focal_loss";
 }
 
-inline bool IsSoftLabelObjectiveName(const std::string& obj) {
+inline bool IsSoftLabelObjectiveName(std::string obj) {
+  std::transform(obj.begin(), obj.end(), obj.begin(), [](unsigned char c) { return std::tolower(c); });
   return obj == "cross_entropy" || obj == "xentropy";
 }
 

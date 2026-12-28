@@ -1172,6 +1172,10 @@ int FLC_EnsembleSelectAndMergeEx(
         const Booster* b = reinterpret_cast<const Booster*>(member_handles[m]);
         const Falcata::GBDT* g = dynamic_cast<const Falcata::GBDT*>(b->GetBoosting());
         CHECK_NOTNULL(g);
+        if (soft && g->ObjectiveString().compare(0, 13, "cross_entropy") != 0) {
+          Log::Fatal("FLC_EnsembleSelectAndMergeEx: soft_labels merges objective=cross_entropy boosters only, but member "
+                     "%d has '%s'", m, g->ObjectiveString().c_str());
+        }
         kept_gbdts.push_back(g);
         kept_weights.push_back(wf / static_cast<double>(fam_counts[static_cast<size_t>(fid)]));
         if (member_num_iterations != nullptr) {

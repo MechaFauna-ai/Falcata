@@ -1311,6 +1311,9 @@ GroupTrainResult TrainEnsembleGroup(
   Config base_cfg;
   base_cfg.Set(effective_base_map);
   const std::string base_obj = ToLowerCopy(base_cfg.objective);
+  if (tomek_x != nullptr && IsSoftLabelObjectiveStr(base_obj)) {
+    Log::Fatal("FLC_EnsembleTrainGroup: Tomek links need hard 0/1 labels, not objective=%s", base_obj.c_str());
+  }
   const int expected_num_class =
       (cfg.use_fold_members || IsMulticlassObjectiveStr(base_obj)) ? std::max(1, base_cfg.num_class) : 1;
   if (cfg.num_class != expected_num_class) {

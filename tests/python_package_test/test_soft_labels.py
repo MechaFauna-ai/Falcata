@@ -517,6 +517,21 @@ def test_ensemble_checks_the_labels_of_held_out_rows(device, bad):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_ensemble_refuses_two_label_columns_and_negative_weights(device):
+    X, y, _ = _data(n=300)
+    params = {"objective": "cross_entropy", "device_type": device, "verbose": -1}
+    w = np.ones(300, dtype=np.float32)
+    w[0] = -1.0
+    data = flc.Dataset(X, np.column_stack([1 - y, y]), params=params)
+    with pytest.raises((flc.basic.FalcataError, ValueError)):
+        flc.Ensemble(params, members=2, num_boost_round=2).fit(data)
+    with pytest.raises(flc.basic.FalcataError, match="weight"):
+        flc.Ensemble(params, members=3, num_boost_round=2).fit(
+            flc.Dataset(X, y, weight=w, params=params), fold_ids=np.arange(300) % 3
+        )
+
+
+@pytest.mark.parametrize("device", DEVICES)
 def test_ensemble_refuses_a_member_without_weight(device):
     X, y, _ = _data(n=300)
     fold = np.arange(300) % 3
@@ -567,7 +582,10 @@ def test_spec_metric_and_objective_alias():
             flc.DiverseEnsemble(soft_labels=True, specs=[flc.ModelSpec("a", params)])
     ens = flc.DiverseEnsemble(
         soft_labels=True,
-        specs=[flc.ModelSpec("a", {"objective": "xentropy", "num_leaves": 7})],
+        specs=[
+            flc.ModelSpec("a", {"objective": "xentropy", "num_leaves": 7}),
+            flc.ModelSpec("b", {"objective": "CROSS_ENTROPY", "num_leaves": 15}),
+        ],
         base_params={"objective": None, "device_type": "cpu", "verbose": -1},
         num_boost_round=5,
     ).fit(X, y)
@@ -578,6 +596,17 @@ def test_selector_needs_the_plain_sigmoid():
     _, y, p = _data(n=300)
     with pytest.raises(flc.basic.FalcataError, match="sigmoid"):
         select_and_merge_ensemble(np.column_stack([p, -p]), y, method="mean", sigmoid=2.0, soft_labels=True)
+
+
+def test_selector_merges_cross_entropy_boosters_only():
+    X, y, _ = _data(n=300)
+    params = {"objective": "binary", "sigmoid": 2.0, "device_type": "cpu", "verbose": -1}
+    booster = flc.train(params, flc.Dataset(X, (y > 0.5).astype(int), params=params), 3)
+    oof = booster.predict(X, raw_score=True).reshape(-1, 1)
+    with pytest.raises(flc.basic.FalcataError, match="cross_entropy boosters only"):
+        select_and_merge_ensemble(
+            oof, y, method="mean", soft_labels=True, member_boosters=[booster], member_family_ids=[0]
+        )
 
 
 def test_native_planner_has_no_minority_class():
