@@ -520,6 +520,50 @@ TEST(EnsembleSelector, EvalOOFLossAllMetricsWeightsAndEdgeCases) {
   EXPECT_NE(FLC_EnsembleEvalOOFLoss(pred_r, y_r, sw_neg, 4, 1, 0, 0, 0, &loss), 0);
 }
 
+TEST(EnsembleSelector, GroupBalancedBlendOrderHeldOutMomentsAndMapping) {
+  const std::vector<double> P = {0, 2, 1, 1, 2, 0, 2, 6, 1, 3, 2, 4};
+  const std::vector<int> cand = {2, 0, 1}, group = {1, 0, 0};
+  double w[3], b = -1.0;
+  std::vector<double> pred(4);
+  const auto fit = [&](const std::vector<int>& c, const std::vector<int>& g, int n_groups, const uint8_t* folds,
+                       int z_members, int z_groups) {
+    return FLC_EnsembleFitGroupBalancedBlend(P.data(), nullptr, nullptr, folds, 4, 3, c.data(), g.data(), nullptr,
+                                             static_cast<int>(c.size()), nullptr, n_groups, z_members, z_groups, 2,
+                                             w, &b, pred.data(), nullptr);
+  };
+  ASSERT_EQ(fit(cand, group, 2, nullptr, 0, 0), 0);
+  EXPECT_EQ(w[0], 0.25);
+  EXPECT_EQ(w[1], 0.25);
+  EXPECT_EQ(w[2], 0.5);
+  EXPECT_EQ(b, 0.0);
+
+  // Standardize the group means {1, 1.5, 4, 2.5} and {1, 0, 1, 4} (both have mean and variance of simple form).
+  ASSERT_EQ(fit(cand, group, 2, nullptr, 0, 1), 0);
+  const double sd_u = std::sqrt(1.3125), sd_c = 1.5;
+  EXPECT_NEAR(w[0], 0.25 / sd_u, 1e-14);
+  EXPECT_NEAR(w[1], 0.25 / sd_u, 1e-14);
+  EXPECT_NEAR(w[2], 0.5 / sd_c, 1e-14);
+  EXPECT_NEAR(b, -(0.5 * 2.25 / sd_u + 0.5 * 1.5 / sd_c), 1e-14);
+  const std::vector<double> after = pred;
+  ASSERT_EQ(fit(cand, group, 2, nullptr, 1, 1), 0);
+  EXPECT_GT(std::fabs(pred[2] - after[2]), 1e-3);
+
+  // Rows 0 and 1 are predicted with the moments of rows 2 and 3: u = {4, 2.5}, c = {1, 4}.
+  const std::vector<uint8_t> folds = {7, 7, 9, 9};
+  ASSERT_EQ(fit(cand, group, 2, folds.data(), 0, 1), 0);
+  EXPECT_NEAR(pred[0], 0.5 * (1.0 - 3.25) / 0.75 + 0.5 * (1.0 - 2.5) / 1.5, 1e-14);
+  EXPECT_NEAR(w[2], 0.5 / sd_c, 1e-14);
+
+  EXPECT_NE(fit({0, 1}, {0, 0}, 1, nullptr, 0, 0), 0);           // candidate 2 is missing
+  EXPECT_NE(fit({0, 1, 1, 2}, {0, 0, 1, 1}, 2, nullptr, 0, 0), 0);  // duplicate
+  EXPECT_NE(fit({0, 1, 3}, {0, 0, 1}, 2, nullptr, 0, 0), 0);        // unknown candidate
+  EXPECT_NE(fit(cand, group, 3, nullptr, 0, 0), 0);                 // group 2 is empty
+  ASSERT_EQ(fit(cand, {0, 0, -1}, 1, nullptr, 0, 0), 0);            // candidate 1 is excluded
+  EXPECT_EQ(w[0], 0.5);
+  EXPECT_EQ(w[1], 0.0);
+  EXPECT_EQ(w[2], 0.5);
+}
+
 TEST(EnsembleSelector, SelectAndMergeRankMeanMethod16AndInterleaveByArchetype) {
   // 1. Test method_kind = 16 (rank_mean) in FLC_EnsembleSelectAndMerge.
   constexpr int64_t kN = 120;

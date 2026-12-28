@@ -8,7 +8,7 @@ import math
 from copy import deepcopy
 from dataclasses import dataclass
 from os import environ
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -123,6 +123,8 @@ __all__ = [
     "TimeSeriesSplit",
     "Ensemble",
     "merge_boosters",
+    "GroupBlendResult",
+    "fit_group_balanced_blend",
 ]
 
 # Early stopping mode constants matching C++ Falcata::EnsembleEarlyStoppingMode
@@ -2131,6 +2133,159 @@ def select_and_merge_ensemble(
         "threshold_stats": thr_dict,
         "merged_booster": merged_bst,
     }
+
+
+@dataclass
+class GroupBlendResult:
+    """Result returned by :func:`fit_group_balanced_blend`."""
+
+    weights: np.ndarray
+    """One weight per candidate column. ``oof_raw @ weights + intercept`` is the blend."""
+    intercept: float
+    oof_prediction: np.ndarray
+    """Blend of each row; with ``fold_ids``, uses moments fitted on the other folds only."""
+    oof_metric: Optional[float]
+    """Weighted RMSE of ``oof_prediction``, or None without ``y``."""
+
+
+def fit_group_balanced_blend(
+    oof_raw: Any,
+    groups: Mapping[Any, Sequence[Any]],
+    *,
+    candidate_ids: Optional[Sequence[Any]] = None,
+    exclude: Sequence[Any] = (),
+    standardize_members: bool = False,
+    standardize_groups: bool = False,
+    group_weights: Optional[Mapping[Any, float]] = None,
+    member_weights: Optional[Mapping[Any, float]] = None,
+    y: Optional[Any] = None,
+    fold_ids: Optional[Any] = None,
+    sample_weight: Optional[Any] = None,
+    num_threads: int = 0,
+) -> GroupBlendResult:
+    """Average regression candidates within groups, then average the groups (``FLC_EnsembleFitGroupBalancedBlend``).
+
+    This is a fixed rule: the target never affects the weights. Every group has the same mass, however many
+    members it has, and the members of a group share it equally. With both switches off this is a plain mean of
+    group means. The switches set where predictions are standardized to ``(x - mean) / std``: each member before the
+    average within its group, and each group mean before the average over groups. A standardized blend is in units
+    of standard deviations, not in units of the target.
+
+    Pass ``weights`` and ``intercept`` to :func:`merge_boosters` as they are. The weights of a standardized blend do
+    not sum to 1 and must not be normalized again.
+
+    Parameters
+    ----------
+    oof_raw : array-like of shape (n_rows, n_candidates)
+        Raw predictions of each candidate.
+    groups : dict
+        Maps each group to the list of its candidate IDs. Every candidate must be in exactly one group or in
+        ``exclude``, and no group may be empty.
+    candidate_ids : sequence, optional
+        ID of each column. Defaults to the column names of a DataFrame, else to ``0 .. n_candidates - 1``.
+    exclude : sequence
+        Candidate IDs to leave out on purpose. They get weight 0.
+    standardize_members : bool, default=False
+        Standardize each member before averaging within its group.
+    standardize_groups : bool, default=False
+        Standardize each group mean before averaging over groups.
+    group_weights, member_weights : dict, optional
+        Non-negative relative mass of each group, and of each candidate within its group. Entries that are not
+        given are 1.
+    y : array-like, optional
+        Target. Only used to report ``oof_metric``.
+    fold_ids : array-like, optional
+        Fold of each row. ``oof_prediction`` then uses, for each fold, moments fitted on the other folds.
+        ``weights`` and ``intercept`` always use all rows.
+    sample_weight : array-like, optional
+        Non-negative row weights, used in every mean and standard deviation. Rows with weight 0 do not affect them.
+    num_threads : int, default=0
+        Number of threads; the result does not depend on it.
+
+    Notes
+    -----
+    A constant column or group mean contributes 0 where it would be standardized. Its mass is not given to the
+    others, and a warning is logged.
+    """
+    if candidate_ids is None:
+        columns = getattr(oof_raw, "columns", None)
+        candidate_ids = list(columns) if columns is not None else None
+    X_arr = np.ascontiguousarray(oof_raw, dtype=np.float64)
+    if X_arr.ndim != 2:
+        raise ValueError(f"oof_raw must be 2-D, got shape {X_arr.shape}")
+    n_rows, n_candidates = X_arr.shape
+    ids = list(range(n_candidates)) if candidate_ids is None else list(candidate_ids)
+    index = {cid: j for j, cid in enumerate(ids)}
+    if len(ids) != n_candidates or len(index) != n_candidates:
+        raise ValueError(f"candidate_ids must hold {n_candidates} unique IDs, one per column of oof_raw")
+
+    group_index = {g: k for k, g in enumerate(groups)}
+    pairs = [(cid, k) for g, k in group_index.items() for cid in groups[g]] + [(cid, -1) for cid in exclude]
+    for what, given, known in (
+        ("groups or exclude", [cid for cid, _ in pairs], index),
+        ("member_weights", member_weights or (), index),
+        ("group_weights", group_weights or (), group_index),
+    ):
+        unknown = [key for key in given if key not in known]
+        if unknown:
+            raise ValueError(f"Unknown IDs in {what}: {unknown}")
+
+    def _row_array(values: Optional[Any], name: str) -> Optional[np.ndarray]:
+        if values is None:
+            return None
+        arr = np.ascontiguousarray(values, dtype=np.float64).ravel()
+        if arr.shape[0] != n_rows:
+            raise ValueError(f"{name} length ({arr.shape[0]}) != n_rows ({n_rows})")
+        return arr
+
+    def _ptr(arr: Optional[np.ndarray], ctype: Any) -> Any:
+        return None if arr is None else arr.ctypes.data_as(ctypes.POINTER(ctype))
+
+    y_arr = _row_array(y, "y")
+    sw_arr = _row_array(sample_weight, "sample_weight")
+    fid_arr = None if fold_ids is None else _validate_fold_ids_uint8(fold_ids, n_rows)
+    member_arr = np.array([index[cid] for cid, _ in pairs], dtype=np.intc)
+    member_group_arr = np.array([k for _, k in pairs], dtype=np.intc)
+    mw_arr = None
+    if member_weights is not None:
+        mw_arr = np.array([member_weights.get(cid, 1.0) for cid, _ in pairs], dtype=np.float64)
+    gw_arr = None
+    if group_weights is not None:
+        gw_arr = np.array([group_weights.get(g, 1.0) for g in group_index], dtype=np.float64)
+
+    out_w = np.empty(n_candidates, dtype=np.float64)
+    out_pred = np.empty(n_rows, dtype=np.float64)
+    out_b = ctypes.c_double(0.0)
+    out_loss = ctypes.c_double(float("nan"))
+    _safe_call(
+        _LIB.FLC_EnsembleFitGroupBalancedBlend(
+            _ptr(X_arr, ctypes.c_double),
+            _ptr(y_arr, ctypes.c_double),
+            _ptr(sw_arr, ctypes.c_double),
+            _ptr(fid_arr, ctypes.c_uint8),
+            ctypes.c_int64(n_rows),
+            ctypes.c_int(n_candidates),
+            _ptr(member_arr, ctypes.c_int),
+            _ptr(member_group_arr, ctypes.c_int),
+            _ptr(mw_arr, ctypes.c_double),
+            ctypes.c_int(len(pairs)),
+            _ptr(gw_arr, ctypes.c_double),
+            ctypes.c_int(len(group_index)),
+            ctypes.c_int(1 if standardize_members else 0),
+            ctypes.c_int(1 if standardize_groups else 0),
+            ctypes.c_int(int(num_threads)),
+            _ptr(out_w, ctypes.c_double),
+            ctypes.byref(out_b),
+            _ptr(out_pred, ctypes.c_double),
+            ctypes.byref(out_loss),
+        )
+    )
+    return GroupBlendResult(
+        weights=out_w,
+        intercept=float(out_b.value),
+        oof_prediction=out_pred,
+        oof_metric=None if y_arr is None else float(out_loss.value),
+    )
 
 
 def optimize_binary_threshold(

@@ -22,6 +22,7 @@
 
 #include "boosting/composite_boosting.hpp"
 #include "boosting/ensemble_aggregate.hpp"
+#include "boosting/ensemble_group_blend.hpp"
 #include "boosting/ensemble_imbalance.hpp"
 #include "boosting/ensemble_l2_stacker.hpp"
 #include "boosting/ensemble_selector.hpp"
@@ -625,6 +626,39 @@ int FLC_EnsembleSelectDiverseTopK(
   Falcata::SelectDiverseTopKFamilies(
       n_families, oof_losses, archetype_ids, top_k, min_per_archetype,
       out_selected_indices, out_num_selected);
+  API_END();
+}
+
+int FLC_EnsembleFitGroupBalancedBlend(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_candidates,
+    const int* member_candidates,
+    const int* member_groups,
+    const double* member_weights,
+    int num_members,
+    const double* group_weights,
+    int num_groups,
+    int standardize_members,
+    int standardize_groups,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_oof_pred,
+    double* out_oof_loss) {
+  API_BEGIN();
+  CHECK_NOTNULL(oof_raw);
+  CHECK_NOTNULL(member_candidates);
+  CHECK_NOTNULL(member_groups);
+  CHECK_NOTNULL(out_weights);
+  CHECK_NOTNULL(out_intercept);
+  Falcata::FitGroupBalancedBlend(
+      oof_raw, y, sample_weight, fold_ids, n_rows, n_candidates, member_candidates, member_groups, member_weights,
+      num_members, group_weights, num_groups, standardize_members != 0, standardize_groups != 0, num_threads,
+      out_weights, out_intercept, out_oof_pred, out_oof_loss);
   API_END();
 }
 
