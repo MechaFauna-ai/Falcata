@@ -656,8 +656,8 @@ inline double ValidateSelectorInputs(const double* X,
       if (y != nullptr && l_bad_y < 0 && !std::isfinite(y[i])) {
         l_bad_y = i;
       }
-      const double* row = X + static_cast<size_t>(i) * M;
-      if (l_bad_x < 0) {
+      if (X != nullptr && l_bad_x < 0) {
+        const double* row = X + static_cast<size_t>(i) * M;
         for (size_t j = 0; j < M; ++j) {
           if (!std::isfinite(row[j])) {
             l_bad_x = i;

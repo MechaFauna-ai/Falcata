@@ -2020,6 +2020,11 @@ def select_and_merge_ensemble(
     """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation.
 
     With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``.
+    ``regression_guard=True`` drops regression candidates whose positive-weight OOF predictions leave
+    ``[y_min - 1.5 * span, y_max + 1.5 * span]`` (or are non-finite) whenever at least one safe candidate remains
+    (skipped for ``"mean"``). ``allow_non_finite=True`` permits non-finite OOF predictions for methods that can
+    handle them (``mean``, ``prob_mean``, ``rank_mean``, ``best``, ``top_k``, and binary ``nn_ridge`` /
+    ``nn_ridge_simplex`` with infinite margins).
 
     The regression methods ``"pearson_best"``, ``"pearson_top_k"`` and ``"pearson_blend"`` maximize the weighted Pearson
     correlation (see :func:`falcata.select_ensemble_weights`). Their ``oof_metric`` is a correlation, so higher is
@@ -2139,7 +2144,7 @@ def select_and_merge_ensemble(
         out_loss = out_train if fid_ptr is None else out_heldout
     else:
         _safe_call(
-            _LIB.FLC_EnsembleSelectAndMergeEx(
+            _LIB.FLC_EnsembleSelectAndMergeEx2(
                 X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 sw_ptr,
