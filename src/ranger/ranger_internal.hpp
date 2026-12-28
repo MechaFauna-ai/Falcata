@@ -55,10 +55,20 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
                                  const std::vector<uint16_t>& inbag_all,
                                  RangerForestModel* model);
 
-// kRangerSplitGeurts (geurts_forest.cpp, cuda/cuda_geurts_forest.cu)
+// kRangerSplitGeurts (geurts_forest.cpp, cuda/cuda_geurts_forest.cu, metal/metal_geurts_forest.mm)
 std::unique_ptr<RangerForestModel> FitGeurtsForestCPU(const RangerFitInput& input, const RangerParams& params);
 #ifdef USE_CUDA
 std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& input, const RangerParams& params);
+#endif
+#ifdef USE_METAL
+bool ShouldUseMetalGeurts(const RangerFitInput& input, const RangerParams& params);
+std::unique_ptr<RangerForestModel> FitGeurtsForestMetal(const RangerFitInput& input, const RangerParams& params);
+bool MetalGeurtsVerifySoftFP64(const std::vector<double>& a,
+                               const std::vector<double>& b,
+                               const std::vector<float>& f,
+                               const std::vector<int64_t>& iv,
+                               size_t* out_first_bad_idx,
+                               int* out_first_bad_op);
 #endif
 
 }  // namespace ranger_detail
