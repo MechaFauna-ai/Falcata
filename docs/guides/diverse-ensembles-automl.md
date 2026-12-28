@@ -261,6 +261,31 @@ You can also switch selectors after `fit()` without retraining by calling `ens.s
 | `"prob_mean"` | Binary | Probability | No | Uniform average in probability space. |
 | `"rank_mean"` | Binary | Batch rank | No | Tie-aware batch-normalized rank average (ranking diagnostic only; not calibrated for single-row inference). |
 
+### Fixed Blends With Equal Mass per Group
+
+`"mean"` gives every column the same weight, so a model with five replicate fits counts five times. `flc.fit_group_balanced_blend` averages within each group of candidates first and then over the groups. The target never affects the weights.
+
+```python
+groups = {"gbdt": ["gbdt_s0", "gbdt_s1", "gbdt_s2"], "linear": ["linear"]}
+blend = flc.fit_group_balanced_blend(
+    P_calib, groups, candidate_ids=["gbdt_s0", "gbdt_s1", "gbdt_s2", "linear"],
+    standardize_members=False,  # average raw predictions within a group
+    standardize_groups=True,    # then standardize each group mean
+    fold_ids=folds, sample_weight=w,
+)
+blend.oof_prediction                       # each fold uses moments of the other folds only
+P_new @ blend.weights + blend.intercept    # moments frozen on all calibration rows
+model = flc.merge_boosters(boosters, weights=blend.weights, intercept=blend.intercept)
+```
+
+- The two switches are independent. Standardizing members before or after the average within a group gives different blends when members differ in scale.
+- A standardized blend is in units of standard deviations, not in units of the target. Its weights do not sum to 1; do not normalize them again.
+- `merge_boosters` combines raw scores, so the merged model matches the blend only for objectives whose prediction is the raw score (`regression`, `huber`, `quantile`, ...), not for log-link ones such as `poisson`. For random forests, fit the blend on `predict(X)`, not on `raw_score=True`, which is the sum over trees.
+- A constant column or group mean contributes 0 where it would be standardized. Its mass is not given to the others, and a warning is logged.
+- An empty group, or a candidate that is missing, listed twice or unknown, is an error. Leave a candidate out with `exclude=[...]`. `group_weights` and `member_weights` replace the equal masses.
+- For a single train/validation split, such as a time split, give the validation rows a `sample_weight` of 0: they do not affect the moments.
+- The C function is `FLC_EnsembleFitGroupBalancedBlend`. Like the other selectors, it fits on the CPU from a matrix in host memory. The merged `Booster` predicts on the CPU or CUDA.
+
 ### Binary Decision Threshold Optimization
 
 For binary classification, `DiverseEnsemble` automatically optimizes `optimal_threshold_` on calibrated OOF predictions via `FLC_OptimizeBinaryThreshold` (configured with `threshold_metric="f1"` and `threshold_beta=1.0`; supported metrics: `"f1"`, `"fbeta"`, `"youden"`, `"mcc"`):

@@ -9560,6 +9560,81 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectDiverseTopK(
     int* out_num_selected);
 
 /*!
+ * \brief Fit a fixed two-level regression blend: average the members of each group, then average the groups.
+ *
+ * Here a "group" is a set of candidate columns that share their mass, such as replicate fits of one model. (In
+ * ``FLC_EnsembleSelectAndMerge`` a "family" is a single candidate column.) The labels do not affect the weights.
+ * By default every group has equal mass and every member has an equal share of its group. The order of the steps is:
+ *
+ * 1. with ``standardize_members != 0``, turn each member into ``(x - mean) / std``;
+ * 2. take the weighted mean of the members of each group;
+ * 3. with ``standardize_groups != 0``, turn each group mean into ``(u - mean) / std``;
+ * 4. take the weighted mean of the groups.
+ *
+ * The result is flattened to one weight per candidate and one intercept, so ``sum_j x[j] * out_weights[j] +
+ * *out_intercept`` is the blend. Pass both to ``FLC_EnsembleMergeBoostersWithIntercept`` as they are: the weights of
+ * a standardized blend do not sum to 1 and must not be normalized again. The merge combines raw scores, so it matches
+ * the blend only for objectives whose prediction is the raw score (not for log-link ones such as ``poisson``). A standardized blend is in units of
+ * standard deviations, not in units of the target.
+ *
+ * Moments are weighted population moments (divisor ``sum(sample_weight)``). Rows with zero weight do not affect
+ * them. ``out_weights`` and ``out_intercept`` use all rows. With ``fold_ids``, ``out_oof_pred`` and ``out_oof_loss``
+ * use, for the rows of each fold, moments of the other folds only.
+ *
+ * A column or group mean that is constant (up to rounding) contributes 0 where it would be standardized, and its
+ * mass is not given to the others; a warning is logged if this happens in the fit on all rows. Members and groups
+ * with weight 0 get weight 0. The call fails if a candidate is missing from ``member_candidates`` or listed twice, if
+ * an index is out of range, if a group has no members, if all members of a group with positive mass have weight 0,
+ * if an input is not finite, if the squares of values to standardize overflow or underflow, or if a fold leaves no
+ * training rows with positive weight.
+ *
+ * The matrix is in host memory and the fit runs on the CPU (OpenMP), like the other ensemble selectors. The result
+ * does not depend on ``num_threads``.
+ *
+ * \param oof_raw Row-major ``(n_rows, n_candidates)`` matrix of predictions. For a merge, random forests must be on the
+ *                scale of their averaged output, not the raw sum over trees
+ * \param y Optional length-``n_rows`` target, used only for ``out_oof_loss`` (nullable)
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` fold IDs for held-out predictions (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_candidates Number of candidate columns (> 0)
+ * \param member_candidates Length-``num_members`` candidate index of each member; lists every candidate once
+ * \param member_groups Length-``num_members`` group index ``[0, num_groups)`` of each member, or -1 to exclude it
+ * \param member_weights Optional length-``num_members`` non-negative weights within the group (nullable for equal)
+ * \param num_members Number of entries in the mapping
+ * \param group_weights Optional length-``num_groups`` non-negative group masses (nullable for equal)
+ * \param num_groups Number of groups (> 0)
+ * \param standardize_members Non-zero to standardize members before averaging them within a group
+ * \param standardize_groups Non-zero to standardize the group means before averaging them
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param[out] out_weights Length-``n_candidates`` flattened weights
+ * \param[out] out_intercept Flattened intercept
+ * \param[out] out_oof_pred Optional length-``n_rows`` blend predictions, held out if ``fold_ids`` is given (nullable)
+ * \param[out] out_oof_loss Optional weighted RMSE of those predictions, NaN without ``y`` (nullable)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleFitGroupBalancedBlend(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_candidates,
+    const int* member_candidates,
+    const int* member_groups,
+    const double* member_weights,
+    int num_members,
+    const double* group_weights,
+    int num_groups,
+    int standardize_members,
+    int standardize_groups,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_oof_pred,
+    double* out_oof_loss);
+
+/*!
  * \brief Evaluate Stage-1 screening OOF losses across ``n_models`` candidate families natively in OpenMP C++.
  *
  * \param oof            Row-major float64 OOF predictions: shape ``(n_rows, n_models)`` for scalar tasks

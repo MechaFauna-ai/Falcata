@@ -121,6 +121,7 @@
 %ignore FLC_NeuralTabularFromBytes;
 %ignore FLC_NeuralTabularFree;
 %ignore FLC_EnsembleSelectDiverseTopK;
+%ignore FLC_EnsembleFitGroupBalancedBlend;
 %ignore FLC_EnsembleScoreStage1OOF;
 %ignore FLC_RankNormalizeCols;
 %ignore FLC_EnsembleEvalOOFLoss;
