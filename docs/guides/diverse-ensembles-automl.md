@@ -66,6 +66,12 @@ labels = mc.predict_classes(X_test)  # argmax class indices
 booster = mc.to_booster()            # single native multiclass Booster
 ```
 
+**Random forests in a multiclass ensemble** (`boosting="rf"`) output class shares, the other families output softmax margins:
+
+- With both kinds as candidates, the selector fits `softmax(intercepts + sum(weight * raw output))` to the out-of-fold outputs, with the shares as raw outputs of the forests. `predict`, `to_booster()`, `compress()` and saved models use the same formula. It depends on the candidates: if the selection keeps only the forests, the softmax stays.
+- With `selector="nn_logistic_simplex"` forests get little weight. Their shares lie between 0 and 1, and weights that sum to 1 cannot scale them up to softmax margins. Use `"nn_logistic"` if the forests should count.
+- With forests as the only candidates, `predict_proba` normalizes the blended shares and does not use a softmax, while the selection metric is that of a softmax (https://github.com/MechaFauna-ai/Falcata/issues/1413).
+
 !!! note "Supported tasks & backends"
     `DiverseEnsemble` supports `task="binary"`, `task="regression"`, and `task="multiclass"` on CUDA, Apple Silicon Metal (`device_type="metal"` — note that Tomek cleaning inside `DiverseEnsemble` runs on CPU on Metal; see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md)), and CPU, exporting a single compiled native `Booster` via `to_booster()`.
 

@@ -1176,6 +1176,7 @@ def merge_boosters(
     strided_members: bool = False,
     intercept: float = 0.0,
     class_intercepts: Optional[Union[Sequence[float], np.ndarray]] = None,
+    forest_shares_as_margins: bool = False,
 ) -> Booster:
     """Merge K single-output or multiclass boosters (GBDT, DART, RF/ERT) into one Booster.
 
@@ -1187,6 +1188,11 @@ def merge_boosters(
     When ``num_iterations`` is omitted and ``use_best_iteration=True`` (the default), any member with
     ``best_iteration > 0`` is truncated to its ``best_iteration`` iterations so merged predictions
     match each early-stopped booster's default ``predict()`` output.
+
+    Multiclass random forests predict normalized class shares, not a softmax, so by default they only merge with each
+    other. ``forest_shares_as_margins=True`` adds their shares to the raw scores of the other members, and the merged
+    model applies the softmax to the sum, also if all members are forests. Fit ``weights`` and ``class_intercepts``
+    for that formula. It needs ``strided_members=False``.
     """
     k = len(boosters)
     if k == 0:
@@ -1195,6 +1201,8 @@ def merge_boosters(
         raise ValueError("Non-zero intercept / class_intercepts is only supported when strided_members=False")
     if intercept != 0.0 and class_intercepts is not None:
         raise ValueError("Cannot specify both non-zero scalar intercept and class_intercepts")
+    if forest_shares_as_margins and (strided_members or intercept != 0.0):
+        raise ValueError("forest_shares_as_margins=True needs strided_members=False and takes class_intercepts only")
     non_empty_cats = [b.pandas_categorical for b in boosters if b.pandas_categorical]
     merged_pandas_categorical: Optional[List[List[Any]]] = None
     if non_empty_cats:
@@ -1227,10 +1235,10 @@ def merge_boosters(
         niters_ptr = niters_arr
 
     out_handle = ctypes.c_void_p()
-    if class_intercepts is not None:
-        cb_arr = np.ascontiguousarray(np.asarray(list(class_intercepts), dtype=np.float64))
+    if class_intercepts is not None or forest_shares_as_margins:
+        cb_arr = np.asarray([] if class_intercepts is None else list(class_intercepts), dtype=np.float64)
         _safe_call(
-            _LIB.FLC_EnsembleMergeBoostersWithClassIntercepts(
+            _LIB.FLC_EnsembleMergeBoostersWithClassInterceptsEx(
                 handles,
                 ctypes.c_int(k),
                 w_arr,
@@ -1238,6 +1246,7 @@ def merge_boosters(
                 ctypes.c_int(0),
                 cb_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 ctypes.c_int(int(cb_arr.size)),
+                ctypes.c_int(int(forest_shares_as_margins)),
                 ctypes.byref(out_handle),
             )
         )

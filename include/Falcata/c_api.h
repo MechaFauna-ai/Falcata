@@ -968,6 +968,15 @@ FALCATA_C_EXPORT int FLC_BoosterGetLinear(BoosterHandle handle, int* out);
 FALCATA_C_EXPORT int FLC_BoosterGetLeafValueDim(BoosterHandle handle, int* out);
 
 /*!
+* \brief Get whether the raw outputs are class shares, as in a random forest with ``objective=multiclass``.
+*        Its prediction normalizes them. Other multiclass models have margins and use the softmax.
+* \param handle Handle of booster
+* \param[out] out The address to hold 1 for class shares, else 0
+* \return 0 when succeed, -1 when failure happens
+*/
+FALCATA_C_EXPORT int FLC_BoosterOutputsClassShares(BoosterHandle handle, int* out);
+
+/*!
 * \brief Apply the booster's objective inverse-link output conversion to raw margin scores.
 * \param handle Handle of booster
 * \param num_rows Number of rows in raw_scores
@@ -2614,6 +2623,39 @@ FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassIntercepts(
     int strided_members,
     const double* class_intercepts,
     int num_class_intercepts,
+    BoosterHandle* out_booster);
+
+/*!
+ * \brief ``FLC_EnsembleMergeBoostersWithClassIntercepts`` that can combine multiclass forests with other members.
+ *
+ * The leaves of a multiclass random forest hold class shares, and its prediction normalizes them instead of using a
+ * softmax. By default such a member can only be merged with other forests. With ``forest_shares_as_margins != 0`` the
+ * averaged shares are inputs of the softmax like the raw scores of the other members, so the merged model predicts
+ * ``softmax(class_intercepts + sum_k weights[k] * raw_k)``. This also holds if all members are forests.
+ *
+ * \param member_handles       ``[num_members]`` Boosters with the same features and classes, and with
+ *                             ``objective=multiclass`` if ``forest_shares_as_margins != 0``
+ * \param num_members          Number of members, at least 1
+ * \param weights              ``[num_members]`` finite weights, or NULL for ``1 / num_members``. Members with weight 0
+ *                             add no trees
+ * \param num_iterations       ``[num_members]`` iterations to use of each member (``<= 0``: all), or NULL for all
+ * \param strided_members      0: add the raw scores. 1: one output per member, without intercepts and only with
+ *                             ``forest_shares_as_margins == 0``
+ * \param class_intercepts     ``[num_class_intercepts]`` finite values to add to the raw score of each class, or NULL
+ * \param num_class_intercepts Number of classes, or 0 without intercepts
+ * \param forest_shares_as_margins 0: refuse to merge forests with other members. 1: see above
+ * \param[out] out_booster     New Booster, to be freed with ``FLC_BoosterFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassInterceptsEx(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    const double* class_intercepts,
+    int num_class_intercepts,
+    int forest_shares_as_margins,
     BoosterHandle* out_booster);
 
 /*!

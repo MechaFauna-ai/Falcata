@@ -1429,6 +1429,21 @@ int FLC_EnsembleMergeBoostersWithClassIntercepts(
     const double* class_intercepts,
     int num_class_intercepts,
     BoosterHandle* out_booster) {
+  return FLC_EnsembleMergeBoostersWithClassInterceptsEx(
+      member_handles, num_members, weights, num_iterations, strided_members, class_intercepts, num_class_intercepts,
+      /*forest_shares_as_margins=*/0, out_booster);
+}
+
+int FLC_EnsembleMergeBoostersWithClassInterceptsEx(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    const double* class_intercepts,
+    int num_class_intercepts,
+    int forest_shares_as_margins,
+    BoosterHandle* out_booster) {
   API_BEGIN();
   using Falcata::GBDT;
   CHECK_NOTNULL(member_handles);
@@ -1459,7 +1474,7 @@ int FLC_EnsembleMergeBoostersWithClassIntercepts(
     }
   }
   std::unique_ptr<GBDT> merged =
-      GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters, 0.0, cb);
+      GBDT::BuildMergedEnsemble(gbdts, w, strided_members != 0, niters, 0.0, cb, forest_shares_as_margins != 0);
   auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
   *out_booster = out.release();
   API_END();

@@ -6642,6 +6642,12 @@ class Booster:
         self.__is_predicted_cur_iter.append(False)
         return self
 
+    def _outputs_class_shares(self) -> bool:
+        """Whether the raw outputs are class shares, as in a multiclass random forest."""
+        out = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterOutputsClassShares(self._handle, ctypes.byref(out)))
+        return bool(out.value)
+
     def _leaf_value_dim(self) -> int:
         """Get the number of values stored per leaf; > 1 marks a vector-leaf model."""
         out = ctypes.c_int(0)
