@@ -366,6 +366,23 @@ void VotingParallelTreeLearner<TREELEARNER_T>::FindBestSplits(const Tree* tree) 
   }
   OMP_THROW_EX();
 
+  if (this->col_sampler_.level_sampling()) {
+    // only features the node may split on stand for election: the others could take every vote, and the leaf would
+    // find no split. (feature_fraction_bynode alone draws from the shared stream, once per node, after the vote.)
+    const auto drop_unsampled = [&](const int leaf, std::vector<SplitInfo>* splits) {
+      const std::vector<int8_t> sampled = this->col_sampler_.GetByNode(tree, leaf);
+      for (int f = 0; f < this->num_features_; ++f) {
+        if (!sampled[f]) {
+          (*splits)[f].Reset();
+        }
+      }
+    };
+    drop_unsampled(this->smaller_leaf_splits_->leaf_index(), &smaller_bestsplit_per_features);
+    if (this->larger_leaf_splits_ != nullptr && this->larger_leaf_splits_->leaf_index() >= 0) {
+      drop_unsampled(this->larger_leaf_splits_->leaf_index(), &larger_bestsplit_per_features);
+    }
+  }
+
   std::vector<SplitInfo> smaller_top_k_splits, larger_top_k_splits;
   // local voting
   ArrayArgs<SplitInfo>::MaxK(smaller_bestsplit_per_features, top_k_, &smaller_top_k_splits);

@@ -455,6 +455,7 @@ class MultiGPUValidMeanBarrier {
     std::vector<double> init_scores;        // length num_class_ for kMulticlass (0 when boost_from_average=false)
     std::vector<double> auto_init_scores;   // length num_class_ for kMulticlass (always log(max(eps, prob)))
     std::vector<uint8_t> class_need_train;  // length num_class_ for kMulticlass
+    std::vector<uint64_t> trained_classes_before;  // per class, the classes before it that grow trees; last: all
     std::unique_ptr<ObjectiveFunction> member_rank_obj;  // per-member ranking objective (stream-safe RNG & scratch)
     double train_prior = 0.0;
     double unresampled_train_prior = 0.0;

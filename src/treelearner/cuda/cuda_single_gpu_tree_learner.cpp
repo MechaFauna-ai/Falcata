@@ -10635,6 +10635,7 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
     }
     tree_in_progress_ = true;
     BeforeTrain();
+    col_sampler_.BeginTree(tree_count_++);
     const bool track_branch_features = !(config_->interaction_constraints_vector.empty()) || config_->linear_tree;
     const size_t tree_pool_bytes = CUDATree::PooledDeviceBufferSize(config_->num_leaves);
     if (cuda_tree_pool_buffer_.Size() < tree_pool_bytes) {

@@ -1557,10 +1557,13 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
       m.init_scores.assign(static_cast<size_t>(num_class_), 0.0);
       m.auto_init_scores.assign(static_cast<size_t>(num_class_), 0.0);
       m.class_need_train.assign(static_cast<size_t>(num_class_), 1u);
+      m.trained_classes_before.assign(static_cast<size_t>(num_class_) + 1, 0);
       for (int c = 0; c < num_class_; ++c) {
         const double prob = (sum_w > 0.0) ? (cw[c] / sum_w) : 0.0;
         m.class_need_train[static_cast<size_t>(c)] =
             (std::fabs(prob) <= kEpsilon || std::fabs(prob) >= 1.0 - kEpsilon) ? 0u : 1u;
+        m.trained_classes_before[static_cast<size_t>(c) + 1] =
+            m.trained_classes_before[static_cast<size_t>(c)] + m.class_need_train[static_cast<size_t>(c)];
         const double auto_init = std::log(std::max<double>(kEpsilon, prob));
         m.auto_init_scores[static_cast<size_t>(c)] = auto_init;
         m.init_scores[static_cast<size_t>(c)] = m.config.boost_from_average ? auto_init : 0.0;
@@ -3405,10 +3408,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             CUDASingleGPUTreeLearner::TreeCounters tc;
             // the trees a booster of this member alone would have grown before: a class without rows of its own or of
             // the others grows none
-            const auto grown = m.class_need_train.begin();
-            tc.trees = static_cast<uint64_t>(m.trained_iters) *
-                static_cast<uint64_t>(std::count_if(grown, m.class_need_train.end(), [](auto v) { return v != 0u; })) +
-                static_cast<uint64_t>(std::count_if(grown, grown + c, [](auto v) { return v != 0u; }));
+            tc.trees = static_cast<uint64_t>(m.trained_iters) * m.trained_classes_before.back() +
+                m.trained_classes_before[static_cast<size_t>(c)];
             tc.bynode = static_cast<uint64_t>(tree_idx);
             tc.discretizer = tree_idx;
             tc.extra_trees = static_cast<uint32_t>(tree_idx);
