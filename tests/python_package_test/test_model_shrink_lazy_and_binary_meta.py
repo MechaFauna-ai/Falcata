@@ -523,9 +523,9 @@ def test_dataset_save_binary_backwards_compat_and_corrupt_extension(tmp_path):
     idx = raw.find(magic)
     assert idx != -1
 
-    # Unknown flag bit 0x80 -> FalcataError
+    # Unknown flag bit 0x100 -> FalcataError (0x80 is kMetadataExtFlagNaNLabelMask)
     bad_flags = bytearray(raw)
-    bad_flags[idx + 8 : idx + 12] = struct.pack("<I", 0x80)
+    bad_flags[idx + 8 : idx + 12] = struct.pack("<I", 0x100)
     bad_flags_path = str(tmp_path / "bad_flags.bin")
     open(bad_flags_path, "wb").write(bad_flags)
     with pytest.raises(flc.basic.FalcataError, match="unknown extension flags"):

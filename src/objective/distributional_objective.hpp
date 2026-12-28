@@ -112,6 +112,10 @@ class DistributionalLoss : public ObjectiveFunction {
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
+    if (metadata.has_nan_label() && metadata.first_nan_label_row() >= 0) {
+      Log::Fatal("distributional objective requires finite labels (NaN at row %d).",
+                 metadata.first_nan_label_row());
+    }
     if (metadata.has_non_finite_label()) {
       Log::Fatal("distributional objective requires finite labels (NaN or +/-inf detected).");
     }

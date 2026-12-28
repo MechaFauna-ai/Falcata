@@ -73,6 +73,7 @@ class MulticlassSoftmax: public ObjectiveFunction {
   }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
@@ -499,6 +500,7 @@ class MulticlassOVA: public ObjectiveFunction {
   }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
     for (int i = 0; i < num_class_; ++i) {
       binary_loss_[i]->Init(metadata, num_data);

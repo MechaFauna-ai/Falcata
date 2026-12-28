@@ -48,6 +48,7 @@ class AFTNLLMetric : public Metric {
   double factor_to_bigger_better() const override { return -1.0; }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("metric", "aft_nll");
     num_data_ = num_data;
     label_ = metadata.label();
     label_upper_bound_ = metadata.label_upper_bound();
@@ -155,6 +156,7 @@ class CoxNLLMetric : public Metric {
       metal_cox_cache_id_ = 0;
     }
     #endif  // USE_METAL
+    metadata.CheckNoNaNLabels("metric", "cox_nll");
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
@@ -306,6 +308,7 @@ class CIndexMetric : public Metric {
   double factor_to_bigger_better() const override { return 1.0; }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("metric", "c_index");
     num_data_ = num_data;
     label_ = metadata.label();
     label_upper_bound_ = metadata.label_upper_bound();

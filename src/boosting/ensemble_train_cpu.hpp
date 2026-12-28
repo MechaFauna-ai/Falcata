@@ -596,6 +596,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   if (base_is_soft) {
     CheckSoftLabels(train_data->metadata(), num_data, fold_ids, specs, api_name);
   }
+  // Validate all dataset labels up front (including held-out rows), matching CUDAEnsembleTrainer.
+  train_data->metadata().CheckNoNaNLabels("objective", base_config.objective.c_str());
   const int num_class = base_is_multi ? base_config.num_class : 1;
   if (base_is_multi) {
     if (num_class < 2) {

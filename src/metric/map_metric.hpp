@@ -33,6 +33,7 @@ class MapMetric:public Metric {
     for (auto k : eval_at_) {
       name_.emplace_back(std::string("map@") + std::to_string(k));
     }
+    metadata.CheckNoNaNLabels("metric", name_.empty() ? "map" : name_[0].c_str());
     num_data_ = num_data;
     // get label
     label_ = metadata.label();

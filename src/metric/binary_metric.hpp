@@ -565,6 +565,7 @@ class BinaryMetric: public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back(PointWiseLossCalculator::Name());
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
 
     num_data_ = num_data;
     // get label
@@ -685,6 +686,7 @@ class BinaryFocalMetric: public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back("binary_focal");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
@@ -797,6 +799,7 @@ class AUCMetric: public Metric {
   void Init(const Metadata& metadata, data_size_t num_data) override {
     CHECK_GT(num_data, 0);
     name_.emplace_back("auc");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
 
     num_data_ = num_data;
     // get label
@@ -859,6 +862,7 @@ class AveragePrecisionMetric: public Metric {
   void Init(const Metadata& metadata, data_size_t num_data) override {
     CHECK_GT(num_data, 0);
     name_.emplace_back("average_precision");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
 
     num_data_ = num_data;
     // get label

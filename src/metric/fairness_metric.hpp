@@ -44,6 +44,7 @@ class FairnessDisparityMetric : public Metric {
   double factor_to_bigger_better() const override { return -1.0; }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("metric", name_[0].c_str());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();

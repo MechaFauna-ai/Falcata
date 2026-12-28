@@ -50,6 +50,7 @@ class MulticlassMetric: public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back(PointWiseLossCalculator::Name(config_));
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     // get label
     label_ = metadata.label();
@@ -609,6 +610,7 @@ class AucMuMetric : public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back("auc_mu");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
 
     num_data_ = num_data;
     label_ = metadata.label();

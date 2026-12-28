@@ -36,6 +36,7 @@ class NDCGMetric:public Metric {
     for (auto k : eval_at_) {
       name_.emplace_back(std::string("ndcg@") + std::to_string(k));
     }
+    metadata.CheckNoNaNLabels("metric", name_.empty() ? "ndcg" : name_[0].c_str());
     num_data_ = num_data;
     // get label
     label_ = metadata.label();

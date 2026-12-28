@@ -4,10 +4,11 @@ import pytest
 import falcata as flc
 
 # Labels and weights set through the API go through Common::AvoidInf (NaN -> 0,
-# +-inf clamped), but the text-file loaders set them row by row with
-# Metadata::SetLabelAt / SetWeightAt, which stored NaN as is: the same data
-# trained differently from a file, and a NaN label gave NaN gradients (an RF
-# model predicting NaN, or an out-of-bounds index in multiclass metrics).
+# +-inf clamped), and the text-file loaders apply the same sanitization and NaN
+# tracking via Metadata::SetLabelAt / SetWeightAt. Single-target objectives
+# reject NaN labels from both text files and NumPy arrays with the same error
+# naming the first NaN row, while custom objectives (objective="none") and NaN
+# weights remain consistent between file and NumPy inputs.
 
 
 def _write(tmp_path, a, name):
@@ -17,7 +18,7 @@ def _write(tmp_path, a, name):
 
 
 @pytest.mark.parametrize("boosting", ["gbdt", "rf"])
-def test_nan_label_from_file_matches_numpy(tmp_path, boosting):
+def test_nan_label_from_file_matches_numpy_rejection(tmp_path, boosting):
     rng = np.random.default_rng(0)
     X = rng.standard_normal((200, 4))
     y = X[:, 0] + 0.1 * rng.standard_normal(200)
@@ -33,11 +34,23 @@ def test_nan_label_from_file_matches_numpy(tmp_path, boosting):
         "device_type": "cpu",
         "verbose": -1,
     }
-    from_file = flc.train(params, flc.Dataset(str(path), params={"label_column": 0}), 5)
-    from_numpy = flc.train(params, flc.Dataset(X, y), 5)
-    p_file, p_numpy = from_file.predict(X), from_numpy.predict(X)
-    assert np.all(np.isfinite(p_file))
-    np.testing.assert_allclose(p_file, p_numpy, rtol=1e-6, atol=1e-6)
+    with pytest.raises(flc.basic.FalcataError, match=r"NaN at row 3"):
+        flc.train(params, flc.Dataset(str(path), params={"label_column": 0}), 5)
+    with pytest.raises(flc.basic.FalcataError, match=r"NaN at row 3"):
+        flc.train(params, flc.Dataset(X, y), 5)
+
+    if boosting == "gbdt":
+        # Custom objectives still see identical AvoidInf-sanitized labels from file and NumPy.
+        def custom_l2(preds, train_data):
+            label = train_data.get_label()
+            return preds - label, np.ones_like(preds)
+
+        custom_params = {**params, "objective": custom_l2, "metric": "None"}
+        from_file = flc.train(custom_params, flc.Dataset(str(path), params={"label_column": 0}), 5)
+        from_numpy = flc.train(custom_params, flc.Dataset(X, y), 5)
+        p_file, p_numpy = from_file.predict(X), from_numpy.predict(X)
+        assert np.all(np.isfinite(p_file))
+        np.testing.assert_allclose(p_file, p_numpy, rtol=1e-6, atol=1e-6)
 
 
 def test_nan_weight_column_from_file_matches_numpy(tmp_path):
@@ -55,12 +68,12 @@ def test_nan_weight_column_from_file_matches_numpy(tmp_path):
     np.testing.assert_allclose(from_file.predict(file_input), from_numpy.predict(X), rtol=1e-6, atol=1e-6)
 
 
-def test_nan_label_from_file_with_auc_mu(tmp_path):
+def test_nan_label_from_file_with_auc_mu_rejected(tmp_path):
     rng = np.random.default_rng(2)
     X = rng.standard_normal((150, 3))
     y = rng.integers(0, 3, 150).astype(float)
     y[0] = np.nan
     path = _write(tmp_path, np.column_stack([y, X]), "train.csv")
     params = {"objective": "multiclass", "num_class": 3, "metric": "auc_mu", "device_type": "cpu", "verbose": -1}
-    bst = flc.train(params, flc.Dataset(str(path), params={"label_column": 0}), 3)
-    assert np.all(np.isfinite(bst.predict(X)))
+    with pytest.raises(flc.basic.FalcataError, match=r"NaN at row 0"):
+        flc.train(params, flc.Dataset(str(path), params={"label_column": 0}), 3)

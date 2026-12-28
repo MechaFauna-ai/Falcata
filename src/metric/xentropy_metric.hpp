@@ -77,6 +77,7 @@ class CrossEntropyMetric : public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back("cross_entropy");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
@@ -172,6 +173,7 @@ class CrossEntropyLambdaMetric : public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back("cross_entropy_lambda");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
@@ -255,6 +257,7 @@ class KullbackLeiblerDivergence : public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back("kullback_leibler");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();

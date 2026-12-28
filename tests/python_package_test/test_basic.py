@@ -2110,3 +2110,157 @@ def test_dataset_can_be_used_after_a_failed_construction(rng, reuse, subset):
     if reuse == "train":
         assert lgb.train(good_params, data, num_boost_round=2).num_trees() == 2
     assert data.construct().num_data() == (200 if subset else 300)
+
+
+@pytest.mark.parametrize("free_raw_data", [False, True])
+@pytest.mark.parametrize(
+    "bad_field",
+    [
+        "label",
+        "weight",
+        "init_score",
+        "offset",
+        "exposure",
+        "group",
+        "position",
+        "era",
+        "label_upper_bound",
+        "constraint_group",
+        "feature_name",
+    ],
+)
+def test_dataset_failed_field_construct_retries_and_recovers(rng, free_raw_data, bad_field):
+    n = 200
+    X = rng.random((n, 3))
+    y = 10.0 + X[:, 0]
+    params = {"objective": "regression", "device_type": "cpu", "verbosity": -1}
+
+    good_values = {
+        "label": y,
+        "weight": np.linspace(0.5, 2.5, n),
+        "init_score": np.full(n, 0.25),
+        "offset": np.full(n, 0.1),
+        "exposure": np.full(n, 2.0),
+        "group": [100, 100],
+        "position": np.arange(n, dtype=np.int32) % 5,
+        "era": np.arange(n, dtype=np.int32) % 4,
+        "label_upper_bound": y + 5.0,
+        "constraint_group": np.arange(n, dtype=np.int32) % 2,
+        "feature_name": ["a", "b", "c"],
+    }
+    bad_values = {
+        "label": y[: n - 1],
+        "weight": np.full(n - 1, 2.0),
+        "init_score": np.ones(n - 1),
+        "offset": np.ones(n - 1),
+        "exposure": np.full(n - 1, 2.0),
+        "group": [100, n - 101],
+        "position": np.arange(n - 1, dtype=np.int32),
+        "era": np.arange(n - 1, dtype=np.int32),
+        "label_upper_bound": np.full(n - 1, 20.0),
+        "constraint_group": np.arange(n - 1, dtype=np.int32) % 2,
+        "feature_name": ["a", "b"],
+    }
+
+    kwargs = {"label": y, "params": params, "free_raw_data": free_raw_data}
+    kwargs[bad_field] = bad_values[bad_field]
+    expected_exc = ValueError if bad_field == "feature_name" else lgb.basic.FalcataError
+
+    data = lgb.Dataset(X, **kwargs)
+    for _ in range(2):
+        with pytest.raises(expected_exc):
+            lgb.train(params, data, num_boost_round=5)
+        assert data._handle is None
+        assert data.data is not None
+
+    # Original label must still be intact even when a later field failed.
+    if bad_field != "label":
+        assert data.label is y
+
+    # Fixing the bad field allows construction and training to match a fresh Dataset bit-for-bit.
+    getattr(data, f"set_{bad_field}")(good_values[bad_field])
+    recovered = lgb.train(params, data, num_boost_round=5)
+    fresh_kwargs = {"label": y, "params": params, "free_raw_data": free_raw_data}
+    fresh_kwargs[bad_field] = good_values[bad_field]
+    fresh = lgb.train(params, lgb.Dataset(X, **fresh_kwargs), num_boost_round=5)
+    np.testing.assert_array_equal(recovered.predict(X), fresh.predict(X))
+    if free_raw_data:
+        assert data.data is None
+
+
+@pytest.mark.parametrize("free_raw_data", [False, True])
+@pytest.mark.parametrize(
+    "bad_field",
+    ["weight", "group", "position", "era", "label_upper_bound", "constraint_group"],
+)
+def test_dataset_subset_failed_field_retries_and_recovers(rng, free_raw_data, bad_field):
+    n = 200
+    m = 100
+    X = rng.random((n, 3))
+    y = 10.0 + X[:, 0]
+    params = {"objective": "regression", "device_type": "cpu", "verbosity": -1}
+    parent = lgb.Dataset(X, label=y, params=params, free_raw_data=free_raw_data).construct()
+
+    good_values = {
+        "weight": np.linspace(0.5, 2.5, m),
+        "group": [50, 50],
+        "position": np.arange(m, dtype=np.int32) % 4,
+        "era": np.arange(m, dtype=np.int32) % 3,
+        "label_upper_bound": y[:m] + 5.0,
+        "constraint_group": np.arange(m, dtype=np.int32) % 2,
+    }
+    bad_values = {
+        "weight": np.full(m - 1, 2.0),
+        "group": [50, m - 51],
+        "position": np.arange(m - 1, dtype=np.int32),
+        "era": np.arange(m - 1, dtype=np.int32),
+        "label_upper_bound": np.full(m - 1, 20.0),
+        "constraint_group": np.arange(m - 1, dtype=np.int32) % 2,
+    }
+
+    sub = parent.subset(list(range(m)))
+    getattr(sub, f"set_{bad_field}")(bad_values[bad_field])
+    for _ in range(2):
+        with pytest.raises(lgb.basic.FalcataError, match=r"differs|doesn't match"):
+            lgb.train(params, sub, num_boost_round=5)
+        assert sub._handle is None
+
+    getattr(sub, f"set_{bad_field}")(good_values[bad_field])
+    recovered = lgb.train(params, sub, num_boost_round=5)
+
+    fresh_sub = parent.subset(list(range(m)))
+    getattr(fresh_sub, f"set_{bad_field}")(good_values[bad_field])
+    fresh = lgb.train(params, fresh_sub, num_boost_round=5)
+    np.testing.assert_array_equal(recovered.predict(X), fresh.predict(X))
+
+
+def test_dataset_create_valid_and_post_construct_setters_exception_safety(rng):
+    n = 120
+    X = rng.random((n, 3))
+    y = 5.0 + X[:, 0]
+    w = np.linspace(0.5, 2.0, n, dtype=np.float32)
+    params = {"objective": "regression", "device_type": "cpu", "verbosity": -1}
+
+    train_ds = lgb.Dataset(X, label=y, weight=w, params=params, free_raw_data=False).construct()
+    valid_ds = train_ds.create_valid(X, label=y[: n - 1])
+    for _ in range(2):
+        with pytest.raises(lgb.basic.FalcataError, match="Length of labels"):
+            valid_ds.construct()
+        assert valid_ds._handle is None
+    assert train_ds._handle is not None
+    valid_ds.set_label(y)
+    assert valid_ds.construct().num_data() == n
+
+    # Failing set_* on an already-constructed Dataset must preserve previous Python & native fields.
+    orig_label = train_ds.get_label().copy()
+    orig_weight = train_ds.get_weight().copy()
+    orig_names = list(train_ds.get_feature_name())
+    with pytest.raises(lgb.basic.FalcataError, match="Length of labels"):
+        train_ds.set_label(y[: n - 1])
+    np.testing.assert_array_equal(train_ds.get_label(), orig_label)
+    with pytest.raises(lgb.basic.FalcataError, match="Length of weights"):
+        train_ds.set_weight(w[: n - 1])
+    np.testing.assert_array_equal(train_ds.get_weight(), orig_weight)
+    with pytest.raises(ValueError, match="Length of feature_name"):
+        train_ds.set_feature_name(["only_one"])
+    assert train_ds.get_feature_name() == orig_names

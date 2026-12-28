@@ -43,6 +43,7 @@ class RMSEWithUncertaintyLoss : public ObjectiveFunction {
   ~RMSEWithUncertaintyLoss() override {}
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();

@@ -2855,6 +2855,7 @@ class Dataset:
         self._handle: Optional[_DatasetHandle] = None
         self.data = data
         self.label = label
+        self._raw_label: Optional[_FALCATA_LabelType] = label
         self.reference = reference
         self.weight = weight
         self.group = group
@@ -3809,13 +3810,72 @@ class Dataset:
         self : Dataset
             Constructed Dataset object.
         """
+        if self._handle is not None:
+            return self
+        saved_state = (
+            self.data,
+            self.label,
+            self._raw_label,
+            self.weight,
+            self.group,
+            self.position,
+            self.label_upper_bound,
+            self._label_upper_bound_cleared,
+            self.era,
+            self._era_cleared,
+            self.constraint_group,
+            self._constraint_group_cleared,
+            self.init_score,
+            self.offset,
+            self.exposure,
+            self.feature_name,
+            self._has_non_default_feature_names,
+            deepcopy(self.params),
+            deepcopy(self._params_back_up),
+            deepcopy(self.pandas_categorical),
+            self._need_slice,
+            self.version,
+            self._start_row,
+        )
         try:
             return self._construct()
-        except Exception:
-            # The core refused (a bad parameter, for example) before it made a Dataset. A NULL handle would pass every
-            # "is not None" check, and the next use of this Dataset would crash.
-            if self._handle is not None and not self._handle.value:
+        except BaseException:
+            # Free any incomplete native handle created before a later step (such as a wrong-length
+            # field) failed, and restore Python-side state so retries fail consistently or succeed
+            # cleanly once the bad field/parameter is fixed.
+            try:
+                if self._handle is not None:
+                    if self._handle.value:
+                        self._free_handle()
+                    else:
+                        self._handle = None
+            finally:
                 self._handle = None
+                (
+                    self.data,
+                    self.label,
+                    self._raw_label,
+                    self.weight,
+                    self.group,
+                    self.position,
+                    self.label_upper_bound,
+                    self._label_upper_bound_cleared,
+                    self.era,
+                    self._era_cleared,
+                    self.constraint_group,
+                    self._constraint_group_cleared,
+                    self.init_score,
+                    self.offset,
+                    self.exposure,
+                    self.feature_name,
+                    self._has_non_default_feature_names,
+                    self.params,
+                    self._params_back_up,
+                    self.pandas_categorical,
+                    self._need_slice,
+                    self.version,
+                    self._start_row,
+                ) = saved_state
             raise
 
     def _construct(self) -> "Dataset":
@@ -3835,7 +3895,7 @@ class Dataset:
                     # create valid
                     self._lazy_init(
                         data=self.data,
-                        label=self.label,
+                        label=self._raw_label if self._raw_label is not None else self.label,
                         reference=self.reference,
                         weight=self.weight,
                         group=self.group,
@@ -3877,6 +3937,8 @@ class Dataset:
                     )
                     if not self.free_raw_data:
                         self.get_data()
+                    if self._raw_label is not None:
+                        self.set_label(self._raw_label)
                     if self.group is not None:
                         self.set_group(self.group)
                     if self.position is not None:
@@ -3915,7 +3977,7 @@ class Dataset:
                 # create train
                 self._lazy_init(
                     data=self.data,
-                    label=self.label,
+                    label=self._raw_label if self._raw_label is not None else self.label,
                     reference=None,
                     weight=self.weight,
                     group=self.group,
@@ -3931,6 +3993,7 @@ class Dataset:
                 )
             if self.free_raw_data:
                 self.data = None
+                self._raw_label = None
             self.feature_name = self.get_feature_name()
         return self
 
@@ -4376,9 +4439,6 @@ class Dataset:
         self : Dataset
             Dataset with set feature name.
         """
-        if feature_name != "auto":
-            self.feature_name = feature_name
-            self._has_non_default_feature_names = True
         if self._handle is not None and feature_name is not None and feature_name != "auto":
             if len(feature_name) != self.num_feature():
                 raise ValueError(
@@ -4392,6 +4452,9 @@ class Dataset:
                     ctypes.c_int(len(feature_name)),
                 )
             )
+        if feature_name != "auto":
+            self.feature_name = feature_name
+            self._has_non_default_feature_names = True
         return self
 
     def set_label(self, label: Optional[_FALCATA_LabelType]) -> "Dataset":
@@ -4407,7 +4470,6 @@ class Dataset:
         self : Dataset
             Dataset with set label.
         """
-        self.label = label
         if self._handle is not None:
             label_array: Union[np.ndarray, _ArrowLike]
             if isinstance(label, np.ndarray) and label.ndim == 2 and label.shape[1] > 1:
@@ -4425,6 +4487,10 @@ class Dataset:
                 label_array = _list_to_1d_numpy(data=label, dtype=np.float32, name="label")
             self.set_field("label", label_array)
             self.label = self.get_field("label")  # original values can be modified at cpp side
+            self._raw_label = None if self.free_raw_data else label
+        else:
+            self.label = label
+            self._raw_label = label
         return self
 
     def set_weight(
@@ -4450,7 +4516,6 @@ class Dataset:
                     weight = None
             elif np.all(weight == 1):
                 weight = None
-        self.weight = weight
 
         # Set field
         if self._handle is not None and weight is not None:
@@ -4458,6 +4523,8 @@ class Dataset:
                 weight = _list_to_1d_numpy(data=weight, dtype=np.float32, name="weight")
             self.set_field("weight", weight)
             self.weight = self.get_field("weight")  # original values can be modified at cpp side
+        else:
+            self.weight = weight
         return self
 
     def set_init_score(
@@ -4476,10 +4543,11 @@ class Dataset:
         self : Dataset
             Dataset with set init score.
         """
-        self.init_score = init_score
         if self._handle is not None and init_score is not None:
             self.set_field("init_score", init_score)
             self.init_score = self.get_field("init_score")  # original values can be modified at cpp side
+        else:
+            self.init_score = init_score
         return self
 
     def set_offset(
@@ -4491,12 +4559,14 @@ class Dataset:
         Unlike ``init_score``, setting an offset preserves automatic intercept estimation
         (``boost_from_average``) on log-link count objectives.
         """
-        self.offset = offset
-        self.exposure = None
         if self._handle is not None and offset is not None:
             self.set_field("offset", offset)
             self.offset = self.get_field("offset")
             self.init_score = self.offset
+            self.exposure = None
+        else:
+            self.offset = offset
+            self.exposure = None
         return self
 
     def set_exposure(
@@ -4507,12 +4577,14 @@ class Dataset:
 
         Stored internally on the link scale as ``offset = log(exposure)``.
         """
-        self.exposure = exposure
-        self.offset = None
         if self._handle is not None and exposure is not None:
             self.set_field("exposure", exposure)
             self.offset = self.get_field("offset")
             self.init_score = self.offset
+            self.exposure = exposure
+        else:
+            self.exposure = exposure
+            self.offset = None
         return self
 
     def get_offset(self) -> Optional[_FALCATA_InitScoreType]:
@@ -4541,7 +4613,6 @@ class Dataset:
         self : Dataset
             Dataset with set group.
         """
-        self.group = group
         if self._handle is not None and group is not None:
             if not _is_arrow_series(group):
                 group = _list_to_1d_numpy(data=group, dtype=np.int32, name="group")
@@ -4550,6 +4621,10 @@ class Dataset:
             constructed_group = self.get_field("group")
             if constructed_group is not None:
                 self.group = np.diff(constructed_group)
+            else:
+                self.group = group
+        else:
+            self.group = group
         return self
 
     def set_position(
@@ -4568,7 +4643,6 @@ class Dataset:
         self : Dataset
             Dataset with set position.
         """
-        self.position = position
         if self._handle is not None:
             if position is not None:
                 position = _list_to_1d_numpy(data=position, dtype=np.int32, name="position")
@@ -4576,6 +4650,9 @@ class Dataset:
                 self.position = self.get_field("position")  # original values can be modified at cpp side
             else:
                 self.set_field("position", None)
+                self.position = None
+        else:
+            self.position = position
         return self
 
     def set_label_upper_bound(
@@ -4583,15 +4660,19 @@ class Dataset:
         label_upper_bound: Optional[_FALCATA_LabelType],
     ) -> "Dataset":
         """Set upper label bounds of Dataset (used for censored survival_aft)."""
-        self.label_upper_bound = label_upper_bound
-        self._label_upper_bound_cleared = label_upper_bound is None
         if self._handle is not None:
             if label_upper_bound is None:
                 self.set_field("label_upper_bound", None)
+                self.label_upper_bound = None
+                self._label_upper_bound_cleared = True
             else:
                 arr = _list_to_1d_numpy(data=label_upper_bound, dtype=np.float32, name="label_upper_bound")
                 self.set_field("label_upper_bound", arr)
                 self.label_upper_bound = self.get_field("label_upper_bound")
+                self._label_upper_bound_cleared = False
+        else:
+            self.label_upper_bound = label_upper_bound
+            self._label_upper_bound_cleared = label_upper_bound is None
         return self
 
     def get_label_upper_bound(self) -> Optional[np.ndarray]:
@@ -4632,15 +4713,19 @@ class Dataset:
                         f"era values must fit in int32 [{i32.min}, {i32.max}]; "
                         f"got [{int(raw_arr.min())}, {int(raw_arr.max())}]"
                     )
-        self.era = era
-        self._era_cleared = era is None
         if self._handle is not None:
             if era is None:
                 self.set_field("era", None)
+                self.era = None
+                self._era_cleared = True
             else:
                 arr = _list_to_1d_numpy(data=era, dtype=np.int32, name="era")
                 self.set_field("era", arr)
                 self.era = self.get_field("era")
+                self._era_cleared = False
+        else:
+            self.era = era
+            self._era_cleared = era is None
         return self
 
     def get_era(self) -> Optional[np.ndarray]:
@@ -4666,15 +4751,19 @@ class Dataset:
         """
         if constraint_group is not None:
             _validate_int32_id_array(constraint_group, "constraint_group")
-        self.constraint_group = constraint_group
-        self._constraint_group_cleared = constraint_group is None
         if self._handle is not None:
             if constraint_group is None:
                 self.set_field("constraint_group", None)
+                self.constraint_group = None
+                self._constraint_group_cleared = True
             else:
                 arr = _list_to_1d_numpy(data=constraint_group, dtype=np.int32, name="constraint_group")
                 self.set_field("constraint_group", arr)
                 self.constraint_group = self.get_field("constraint_group")
+                self._constraint_group_cleared = False
+        else:
+            self.constraint_group = constraint_group
+            self._constraint_group_cleared = constraint_group is None
         return self
 
     def get_constraint_group(self) -> Optional[np.ndarray]:

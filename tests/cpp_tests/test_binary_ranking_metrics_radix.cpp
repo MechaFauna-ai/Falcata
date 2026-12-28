@@ -361,7 +361,18 @@ TEST(BinaryRankingMetricsRadix, AllPositiveAllNegativeFractionalAndNaNLabels) {
   VerifyBothMetricsBitIdentical(scores, all_pos, nullptr);
   VerifyBothMetricsBitIdentical(scores, all_neg, nullptr);
   VerifyBothMetricsBitIdentical(scores, fractional, nullptr);
-  VerifyBothMetricsBitIdentical(scores, with_nan_label, nullptr);
+
+  // Single-target binary ranking metrics reject NaN labels during Init (row 0 is NaN here).
+  {
+    Metadata nan_meta;
+    nan_meta.Init(n, -1, -1);
+    nan_meta.SetLabel(with_nan_label.data(), n);
+    Config cfg;
+    AUCMetric auc_metric(cfg);
+    EXPECT_THROW(auc_metric.Init(nan_meta, n), std::runtime_error);
+    AveragePrecisionMetric ap_metric(cfg);
+    EXPECT_THROW(ap_metric.Init(nan_meta, n), std::runtime_error);
+  }
 
   // Directly exercise raw NaN labels (bypassing Metadata::SetLabel's AvoidInf sanitization)
   EXPECT_EQ(Falcata::binary_metric_detail::EncodeBinaryLabelFlags(
