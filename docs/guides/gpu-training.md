@@ -92,7 +92,7 @@ The following configurations compute gradients on the CPU and transfer them to t
 - Custom Python/C objectives (`objective="custom"` / `objective="none"`).
 - `boosting="rf"` combined with `data_sample_strategy="goss"`. (`boosting="gbdt"` and `boosting="dart"` with `data_sample_strategy="goss"` run gradients, GOSS top-k/random sampling, and CUDA evaluation metrics natively on the GPU.)
 
-Evaluation metrics including `rmse`/`l2`, `l1`, `huber`, `fair`, `quantile`, `multi_quantile`, `mape`, `gamma`, `gamma_deviance`, `tweedie`, `poisson`, `binary_logloss`, `binary_focal`, `binary_error`, `multi_logloss`, `multi_error`, `multi_binary_logloss`, `multi_rmse`, `aft_nll`, `cox_nll`, `c_index`, `rmse_with_uncertainty`, `dist_nll`, `dist_crps`, `fpr_diff`, `fnr_diff`, `equalized_odds_diff`, `demographic_parity_diff`, `era_corr`, and `era_sharpe` evaluate directly on device memory without copying prediction arrays back to the host.
+Evaluation metrics including `rmse`/`l2`, `l1`, `huber`, `fair`, `pearson`, `quantile`, `multi_quantile`, `mape`, `gamma`, `gamma_deviance`, `tweedie`, `poisson`, `binary_logloss`, `binary_focal`, `binary_error`, `multi_logloss`, `multi_error`, `multi_binary_logloss`, `multi_rmse`, `aft_nll`, `cox_nll`, `c_index`, `rmse_with_uncertainty`, `dist_nll`, `dist_crps`, `fpr_diff`, `fnr_diff`, `equalized_odds_diff`, `demographic_parity_diff`, `era_corr`, and `era_sharpe` evaluate directly on device memory without copying prediction arrays back to the host.
 
 ---
 

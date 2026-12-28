@@ -58,7 +58,7 @@ TEST(CUDAMetricsAll, AllBuiltinMetricsAreCUDAMetrics) {
       "multi_logloss", "multi_error", "multi_rmse", "multi_binary_logloss",
       "cross_entropy", "cross_entropy_lambda", "kullback_leibler",
       "mape", "gamma", "gamma_deviance", "mean_gamma_deviance", "poisson_deviance", "tweedie", "tweedie_deviance", "r2",
-      "negbin", "negbin_deviance", "multi_regression",
+      "negbin", "negbin_deviance", "multi_regression", "pearson",
       "aft_nll", "cox_nll", "c_index", "rmse_with_uncertainty",
       "dist_nll", "dist_crps", "era_corr", "era_sharpe", "ordinal_cdf", "ordinal_rmse",
   };

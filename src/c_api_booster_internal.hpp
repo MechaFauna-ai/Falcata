@@ -641,6 +641,19 @@ class Booster {
   mutable yamc::alternate::shared_mutex mutex_;
 };
 
+/*!
+ * \brief Puts the out-of-fold raw scores of regression families with a link function (e.g. poisson, reg_sqrt) on the
+ *  scale of the label, through any member of the family.
+ * \param oof row-major [n_rows, n_families]
+ * \param member_handles Boosters; null entries are skipped
+ * \param[out] converted copy of oof with those columns converted; untouched if there are none
+ * \param[out] has_link 1 for each family with a link function
+ * \return whether there is such a family
+ */
+bool ConvertLinkFamilies(const char* caller, const double* oof, int64_t n_rows, int n_families,
+                         void* const* member_handles, const int* member_family_ids, int num_members,
+                         std::vector<double>* converted, std::vector<uint8_t>* has_link);
+
 }  // namespace Falcata
 
 #endif  // FALCATA_SRC_C_API_BOOSTER_INTERNAL_HPP_

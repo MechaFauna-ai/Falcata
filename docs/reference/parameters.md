@@ -1786,6 +1786,7 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `rmse_with_uncertainty`, Gaussian negative log-likelihood for `rmse_with_uncertainty` regression (aliases: `rmsewithuncertainty`, `gaussian_nll`)
     - `dist_nll`, negative log-likelihood for `distributional` regression (aliases: `distributional`, `dist`, `ngboost`, `lss`)
     - `dist_crps`, closed-form Continuous Ranked Probability Score for `distributional` regression with `normal` or `laplace` family (alias: `crps`)
+    - `pearson`, weighted Pearson correlation between predictions and labels over all rows pooled (higher is better; aliases: `pearsonr`, `pearson_corr`). `0` for constant predictions. Only for single-output objectives, and not with `num_machines > 1`
     - `era_corr`, mean per-era Pearson correlation across `Dataset.era` strata (higher is better, alias: `era_correlation`)
     - `era_sharpe`, per-era Pearson correlation Sharpe ratio `mean(r_e) / std(r_e)` across `Dataset.era` strata (higher is better); with several targets (`multi_regression`, `era_corr` or `era_sharpe` with `num_class > 1`) `era_corr` and `era_sharpe` are the mean over the targets
     - `ndcg`, [NDCG](https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG), aliases: `lambdarank`, `rank_xendcg`, `xendcg`, `xe_ndcg`, `xe_ndcg_mart`, `xendcg_mart`, `query_softmax`, `querysmax`, `query_smax`, `listnet`, `yetirank`, `yeti_rank`

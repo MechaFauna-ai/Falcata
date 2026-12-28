@@ -2081,6 +2081,19 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    m.c_str(), objective.c_str(), num_class);
       }
     }
+    if (m == std::string("pearson") && num_machines > 1) {
+      // machines evaluate the rows they hold, and the pooled correlation is no average of theirs
+      Log::Fatal("metric=pearson currently requires single-machine training.");
+    }
+    if (m == std::string("pearson")) {
+      if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
+          objective == std::string("multi_label") || objective == std::string("multi_regression") ||
+          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
+          objective == std::string("ordinal_cdf") || objective == std::string("distributional")) {
+        Log::Fatal("metric=%s is only supported for single-output objectives (got objective=%s, num_class=%d).",
+                   m.c_str(), objective.c_str(), num_class);
+      }
+    }
     if (IsEraCorrelation(m) && !IsEraCorrelation(objective) && objective != std::string("multi_regression") &&
         (num_class > 1 || objective == std::string("ordinal_cdf") || objective == std::string("distributional"))) {
       Log::Fatal("metric=%s with num_class > 1 needs one label column per output: objective=multi_regression, "
