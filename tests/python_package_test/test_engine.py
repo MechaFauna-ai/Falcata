@@ -5541,6 +5541,36 @@ def test_cpu_quantized_training_succeeds_and_is_deterministic(quantized_params):
     np.testing.assert_array_equal(p1, p2)
 
 
+def test_cpu_deterministic_skips_layout_timing_test(capfd):
+    X, y = make_synthetic_regression()
+    base = {"device_type": "cpu", "objective": "regression", "num_threads": 2, "seed": 42, "verbose": 1}
+
+    det_params = {**base, "deterministic": True}
+    ds_det = lgb.Dataset(X, label=y, params=det_params)
+    bst_det = lgb.train(det_params, ds_det, num_boost_round=5)
+    out_det = capfd.readouterr().out
+    assert "Auto-choosing" not in out_det
+    assert "the overhead of testing was" not in out_det
+
+    col_params = {**base, "deterministic": True, "force_col_wise": True}
+    ds_col = lgb.Dataset(X, label=y, params=col_params)
+    bst_col = lgb.train(col_params, ds_col, num_boost_round=5)
+    np.testing.assert_array_equal(bst_det.predict(X), bst_col.predict(X))
+    assert bst_det.model_to_string().split("\nend of trees")[0] == bst_col.model_to_string().split("\nend of trees")[0]
+
+    row_params = {**base, "deterministic": True, "force_row_wise": True}
+    ds_row = lgb.Dataset(X, label=y, params=row_params)
+    lgb.train(row_params, ds_row, num_boost_round=5)
+    out_row = capfd.readouterr().out
+    assert "Auto-choosing" not in out_row
+
+    nondet_params = {**base, "deterministic": False}
+    ds_nondet = lgb.Dataset(X, label=y, params=nondet_params)
+    lgb.train(nondet_params, ds_nondet, num_boost_round=5)
+    out_nondet = capfd.readouterr().out
+    assert "Auto-choosing" in out_nondet
+
+
 @pytest.mark.parametrize(
     "full_precision_params",
     [
