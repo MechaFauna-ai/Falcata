@@ -46,6 +46,10 @@ class NCCLGBDT: public GBDT_T {
 
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override;
 
+  void RefitTreeShared(RefitLeaves* leaves) override {
+    Boosting::RefitTreeShared(leaves);  // through RefitTree, which shards the rows over the GPUs
+  }
+
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
 
   const double* GetTrainingScore(int64_t* out_len) override;

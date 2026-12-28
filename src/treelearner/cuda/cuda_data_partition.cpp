@@ -978,7 +978,7 @@ void CUDADataPartition::ResetConfig(const Config* config, hist_t* cuda_hist) {
   cuda_level_smaller_counts_.Resize(static_cast<size_t>(num_leaves_) + 1);
 }
 
-void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves) {
+void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves, const int* cuda_leaf_pred) {
   pending_post_prune_new_leaves_ = 0;
   post_prune_leaf_map_active_ = false;
   EnsureLevelPartitioned();  // map replacement does NOT reconstruct windows used by smoothed refit
@@ -990,6 +990,9 @@ void CUDADataPartition::ResetByLeafPred(const std::vector<int>& leaf_pred, int n
     cuda_data_index_to_leaf_index_.Clear();
     cuda_data_index_to_leaf_index_.InitFromHostVector(leaf_pred);
     num_data_ = static_cast<data_size_t>(leaf_pred.size());
+  } else if (cuda_leaf_pred != nullptr) {
+    CopyFromCUDADeviceToCUDADevice<int>(cuda_data_index_to_leaf_index_.RawData(), cuda_leaf_pred, leaf_pred.size(), __FILE__, __LINE__);
+    SynchronizeCUDAStream(nullptr, __FILE__, __LINE__);  // the refit kernels can run on another, non-blocking stream
   } else {
     CopyFromHostToCUDADevice<int>(cuda_data_index_to_leaf_index_.RawData(), leaf_pred.data(), leaf_pred.size(), __FILE__, __LINE__);
   }

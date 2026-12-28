@@ -187,13 +187,13 @@ class Booster {
 
   /*!
   * \brief Refit this model to several targets, each time starting from this model, which is not changed
-  * \param train_data The rows of leaf_preds; its label is replaced during the call and restored at the end
-  * \param leaf_preds Row-major nrow x ncol leaf indices of the rows, one column per tree
-  * \param targets num_targets labels of length nrow, one after the other
+  * \param train_data The rows of leaves; its label is replaced during the call and restored at the end
+  * \param leaves Leaf of every row in every tree of this model
+  * \param targets num_targets labels, one after the other
   * \return One prediction-only Booster per target
   */
   std::vector<std::unique_ptr<Booster>> RefitMany(Dataset* train_data, const char* parameters,
-                                                  const int32_t* leaf_preds, int32_t nrow, int32_t ncol,
+                                                  RefitLeaves* leaves,
                                                   const float* targets, int32_t num_targets) const;
 
   /*!

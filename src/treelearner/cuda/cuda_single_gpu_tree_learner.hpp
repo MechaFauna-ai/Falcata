@@ -110,6 +110,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   Tree* FitByExistingTree(const Tree* old_tree, const std::vector<int>& leaf_pred,
                           const score_t* gradients, const score_t* hessians) const override;
 
+  Tree* FitBySharedLeaves(const Tree* old_tree, RefitLeaves* leaves, int tree_index,
+                          const score_t* gradients, const score_t* hessians) const override;
+
   void ResetBoostingOnGPU(const bool boosting_on_gpu) override;
 
   void SetNCCLInfo(
@@ -657,6 +660,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // tree's linear leaf models on the refit rows, which leaf_pred assigns to leaves.
   // whether a split feature of the tree holds a NaN: its leaves are then fitted on complete rows only
   bool LinearSplitsContainNan(const Tree* tree) const;
+  // FitByExistingTree from leaf predictions on the host and, unless null, the same ones on the device
+  Tree* FitByLeafPred(const Tree* old_tree, const std::vector<int>& leaf_pred, const int* cuda_leaf_pred,
+                      const score_t* gradients, const score_t* hessians) const;
+
   void RefitLinearCUDA(CUDATree* tree, const std::vector<int>& leaf_pred, const score_t* gradients,
                        const score_t* hessians) const;
   // Leaf windows for the gram reduction in place of the data partition's: device row indices grouped by leaf,

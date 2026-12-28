@@ -1420,7 +1420,7 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
 double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
                                    const uint8_t* row_mult = nullptr);
 
-void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) {
+void GBDT::PrepareRefit(size_t nrow, size_t ncol) {
   FlushLazyShrinkage();
   if (nesterov_initialized_) {
     ResetNesterovState();
@@ -1456,6 +1456,10 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
   CHECK_GT(nrow * ncol, 0);
   CHECK_EQ(static_cast<size_t>(num_data_), nrow);
   CHECK_EQ(models_.size(), ncol);
+}
+
+void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) {
+  PrepareRefit(nrow, ncol);
   // validate every leaf index before refitting any tree: the check used to sit inside the OpenMP loop below, where a
   // failing CHECK terminated the process, and it let negative indices through to the data partition
   for (size_t i = 0; i < nrow; ++i) {
@@ -1468,8 +1472,38 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
     }
   }
 
-  int num_iterations = static_cast<int>(models_.size() / num_tree_per_iteration_);
   std::vector<int> leaf_pred(num_data_);
+  RefitTrees([&](const Tree* old_tree, int model_index, const score_t* grad, const score_t* hess) {
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int i = 0; i < num_data_; ++i) {
+      leaf_pred[i] = tree_leaf_prediction[i * ncol + model_index];
+    }
+    return tree_learner_->FitByExistingTree(old_tree, leaf_pred, grad, hess);
+  });
+}
+
+void GBDT::RefitTreeShared(RefitLeaves* leaves) {
+  PrepareRefit(leaves->num_data, leaves->columns.size());
+  if (!leaves->checked) {
+    for (size_t model_index = 0; model_index < leaves->columns.size(); ++model_index) {
+      const std::vector<int>& column = leaves->columns[model_index];
+      const auto range = std::minmax_element(column.begin(), column.end());
+      const int bad = *range.first < 0 ? *range.first : *range.second;
+      if (bad < 0 || bad >= models_[model_index]->num_leaves()) {
+        Log::Fatal("Leaf prediction %d (tree %zu) is outside the tree's %d leaves", bad, model_index,
+                   models_[model_index]->num_leaves());
+      }
+    }
+    leaves->checked = true;
+  }
+  RefitTrees([&](const Tree* old_tree, int model_index, const score_t* grad, const score_t* hess) {
+    return tree_learner_->FitBySharedLeaves(old_tree, leaves, model_index, grad, hess);
+  });
+}
+
+void GBDT::RefitTrees(
+    const std::function<Tree*(const Tree*, int, const score_t*, const score_t*)>& fit_by_existing_tree) {
+  int num_iterations = static_cast<int>(models_.size() / num_tree_per_iteration_);
   if (linear_tree_) {
     // Refit visits every model leaf, even leaves reached by no refit rows.
     // The current training limit and largest predicted leaf can both be smaller.
@@ -1513,15 +1547,11 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
     Boosting();
     for (int tree_id = 0; tree_id < num_tree_per_iteration_; ++tree_id) {
       int model_index = iter * num_tree_per_iteration_ + tree_id;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int i = 0; i < num_data_; ++i) {
-        leaf_pred[i] = tree_leaf_prediction[i * ncol + model_index];
-      }
       size_t offset = static_cast<size_t>(tree_id) * num_data_;
       auto grad = gradients_pointer_ + offset;
       auto hess = hessians_pointer_ + offset;
       const Tree* old_tree = models_[model_index].get();
-      auto new_tree = tree_learner_->FitByExistingTree(old_tree, leaf_pred, grad, hess);
+      auto new_tree = fit_by_existing_tree(old_tree, model_index, grad, hess);
       if (iter == 0 && rebuild_first_tree[tree_id]) {
         const double init_score = init_scores[tree_id];
         // The learner blended new = d * old + (1 - d) * step with the tree's shrinkage of 1. Training built the leaf

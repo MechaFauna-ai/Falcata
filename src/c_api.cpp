@@ -1169,7 +1169,7 @@ class LabelRestorer {
 }  // namespace
 
 std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, const char* parameters,
-                                                         const int32_t* leaf_preds, int32_t nrow, int32_t ncol,
+                                                         RefitLeaves* leaves,
                                                          const float* targets, int32_t num_targets) const {
   if (num_targets <= 0) {
     Log::Fatal("Refitting to several targets needs at least one target, got %d", num_targets);
@@ -1177,8 +1177,9 @@ std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, co
   if (boosting_->IsComposite()) {  // MergeFrom takes GBDT models only
     Log::Fatal("Refitting is not supported for composite models");
   }
-  if (nrow != train_data->num_data()) {
-    Log::Fatal("The leaf predictions have %d rows, but the refit data has %d", nrow, train_data->num_data());
+  const data_size_t nrow = train_data->num_data();
+  if (leaves->num_data != static_cast<size_t>(nrow)) {
+    Log::Fatal("The leaf predictions have %zu rows, but the refit data has %d", leaves->num_data, nrow);
   }
   // fewer features than the model: the trees would refer to features past the Dataset
   if (train_data->num_total_features() < boosting_->MaxFeatureIdx() + 1) {
@@ -1192,7 +1193,7 @@ std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, co
     train_data->SetFloatField("label", targets + static_cast<size_t>(t) * static_cast<size_t>(nrow), nrow);
     Booster booster(train_data, parameters);
     booster.MergeFrom(this);
-    booster.Refit(leaf_preds, nrow, ncol);
+    booster.boosting_->RefitTreeShared(leaves);
     // drop the training state: it refers to train_data, whose label belongs to one target only
     refitted.push_back(booster.Clone(0, -1));
   }
@@ -1803,7 +1804,11 @@ int FLC_BoosterRefitMany(BoosterHandle handle,
   CheckDatasetFinished(p_train_data, "refit on the Dataset");
   // a snapshot: another thread may train the source meanwhile
   const auto source = reinterpret_cast<const Booster*>(handle)->Clone(0, -1);
-  auto refitted = source->RefitMany(p_train_data, parameters, leaf_preds, nrow, ncol, targets, num_targets);
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("Negative shape of the leaf predictions (%d rows, %d trees)", nrow, ncol);
+  }
+  Falcata::RefitLeaves leaves(leaf_preds, static_cast<size_t>(nrow), static_cast<size_t>(ncol));
+  auto refitted = source->RefitMany(p_train_data, parameters, &leaves, targets, num_targets);
   for (size_t t = 0; t < refitted.size(); ++t) {
     out_handles[t] = refitted[t].release();
   }
@@ -1838,11 +1843,12 @@ int FLC_BoosterRefitManyForMat(BoosterHandle handle,
   // a snapshot: the leaves and the refits must see the same trees if another thread trains the source meanwhile
   const auto source = reinterpret_cast<const Booster*>(handle)->Clone(0, -1);
   int32_t num_trees = 0;
-  const std::vector<int32_t> leaf_preds =
+  std::vector<int32_t> leaf_preds =
       source->PredictLeafIndices(data, data_type, nrow, ncol, is_row_major, predict_config,
                                  refit_config.device_type == std::string("cuda"), &num_trees);
-  auto refitted =
-      source->RefitMany(p_train_data, parameters, leaf_preds.data(), nrow, num_trees, targets, num_targets);
+  Falcata::RefitLeaves leaves(leaf_preds.data(), static_cast<size_t>(nrow), static_cast<size_t>(num_trees));
+  std::vector<int32_t>().swap(leaf_preds);
+  auto refitted = source->RefitMany(p_train_data, parameters, &leaves, targets, num_targets);
   for (size_t t = 0; t < refitted.size(); ++t) {
     out_handles[t] = refitted[t].release();
   }

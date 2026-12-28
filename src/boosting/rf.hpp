@@ -500,6 +500,11 @@ class RF : public GBDT {
     GBDT::RefitTree(tree_leaf_prediction, nrow, ncol);
   }
 
+  void RefitTreeShared(RefitLeaves* leaves) override {
+    SyncTrainScore();
+    GBDT::RefitTreeShared(leaves);
+  }
+
   // these replace the trees a deferred addition points to
 
   void MergeFrom(const Falcata::Boosting* other) override {
