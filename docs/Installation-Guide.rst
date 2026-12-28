@@ -297,6 +297,15 @@ Apple Clang
      cmake -B build -S .
      cmake --build build -j4
 
+   On Apple Silicon Macs (M1/M2/M3/M4/M5) with Apple Clang, CMake enables the native Apple Metal GPU backend (``USE_METAL=ON``) by default and compiles embedded Metal shaders at runtime via Apple's Metal framework (no Xcode IDE or offline shader compiler required). Pass ``-DUSE_METAL=OFF`` to build a CPU-only library:
+
+   .. code:: sh
+
+     cmake -B build -S . -DUSE_METAL=ON
+     cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+   See `docs/guides/apple-silicon-metal.md <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/guides/apple-silicon-metal.md>`__ for runtime parameters, environment variables, and Apple Silicon benchmarks.
+
 gcc
 ***
 

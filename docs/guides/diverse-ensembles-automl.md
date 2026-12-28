@@ -17,7 +17,7 @@ ens = flc.DiverseEnsemble(
     num_boost_round=500,
     early_stopping_rounds=50,
     selector="nn_logistic", # default; auto-switches to "nn_ridge" when task="regression"
-    device_type="cuda",     # or "cpu"; unset uses a usable GPU, otherwise the CPU
+    device_type="cuda",     # "cuda", "metal", or "cpu"; unset uses a usable GPU, otherwise the CPU
     seed=42,
 )
 ens.fit(X_train, y_train)
@@ -66,8 +66,8 @@ labels = mc.predict_classes(X_test)  # argmax class indices
 booster = mc.to_booster()            # single native multiclass Booster
 ```
 
-!!! note "Supported tasks"
-    `DiverseEnsemble` supports `task="binary"`, `task="regression"`, and `task="multiclass"` on both CUDA and CPU, exporting a single compiled native `Booster` via `to_booster()`.
+!!! note "Supported tasks & backends"
+    `DiverseEnsemble` supports `task="binary"`, `task="regression"`, and `task="multiclass"` on CUDA, Apple Silicon Metal (`device_type="metal"` — note that Tomek cleaning inside `DiverseEnsemble` runs on CPU on Metal; see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md)), and CPU, exporting a single compiled native `Booster` via `to_booster()`.
 
 ---
 

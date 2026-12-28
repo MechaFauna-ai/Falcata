@@ -1,6 +1,6 @@
 # Imbalanced Learning & Unified Row Multiplicities
 
-Falcata provides a cohesive CPU and CUDA toolkit for imbalanced binary classification and zero-copy resampling:
+Falcata provides a cohesive CPU, CUDA, and Apple Silicon Metal toolkit for imbalanced binary classification and zero-copy resampling:
 
 1. **Unified 1-byte-per-row `uint8` sample multiplicities (`row_mult`)** — one shared representation for Random Undersampling (RUS), Random Oversampling (ROS), Tomek Links cleaning, CV fold masking, subsampling, and bootstrap bagging with zero data copying or re-binning.
 2. **Exact GPU & CPU Tomek Links (`find_tomek_links`)** — a 2-pass minority-seeded exact 1-NN detector ($O(2 N_{\min} N F)$ instead of $O(N^2 F)$) that directly outputs a `uint8` `row_mult` mask.
@@ -95,7 +95,7 @@ Instead of $O(N^2 F)$ all-pairs search, `find_tomek_links` uses an exact **2-pas
 1. **Pass 1**: Find exact 1-NN across all $N$ rows for the $N_{\min}$ minority rows only.
 2. **Pass 2**: Verify exact 1-NN only for the unique majority rows that appeared as a minority row's 1-NN (at most $N_{\min}$ candidates).
 
-On a 1% minority dataset this cuts FLOPs by **~50×–500×** while remaining an exact mutual 1-NN detector on both CPU and CUDA (near-tied floating-point distances may differ by 1 ULP between CPU sequential summation and GPU tiled FMA summation).
+On a 1% minority dataset this cuts FLOPs by **~50×–500×** while remaining an exact mutual 1-NN detector on CPU, CUDA, and Apple Silicon Metal (`device="metal"` compiles with `#pragma METAL fp contract(off)` and deterministic lowest-index tie-breaking to match CPU bit-for-bit; on CUDA, near-tied floating-point distances may differ by 1 ULP between CPU sequential summation and GPU tiled FMA summation).
 
 ```python
 keep_mult, num_links, elapsed_ms = flc.find_tomek_links(
@@ -103,7 +103,7 @@ keep_mult, num_links, elapsed_ms = flc.find_tomek_links(
     y_train,
     standardize=True,    # z-score features before Euclidean distance (ignores NaN/Inf)
     remove="majority",   # "majority" (default) or "both"
-    device="auto",       # "auto" (CUDA if available, else OpenMP CPU), "cuda", or "cpu"
+    device="auto",       # "auto" (CUDA, or Metal for N >= 2,000, else CPU), "cuda", "metal", or "cpu"
 )
 ```
 

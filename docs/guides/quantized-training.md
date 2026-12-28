@@ -6,7 +6,7 @@ Gradient quantization is one of the largest drivers of Falcata's GPU training sp
 
 ## `quant_mode` Options
 
-Control gradient and hessian quantization with `quant_mode` (supported on both `device_type="cuda"` and `device_type="cpu"`):
+Control gradient and hessian quantization with `quant_mode` (supported on `device_type="cuda"`, `device_type="metal"`, and `device_type="cpu"`):
 
 | `quant_mode` | Default `quant_bins` | Behavior | Speed vs Accuracy | Deterministic? |
 | --- | --- | --- | --- | --- |
@@ -15,8 +15,8 @@ Control gradient and hessian quantization with `quant_mode` (supported on both `
 | `"stochastic"` | `4` | Stochastic rounding of gradients and hessians into `quant_bins` integer bins (equivalent to `use_quantized_grad=True`). | Fastest; slight regularization noise at 4 bins (often neutral or helpful on noisy tabular data). | **Yes** — run-to-run and cross-GPU bit-identical (same seed & dataset) |
 | `"fixedpoint"` | `64` | Deterministic fixed-point quantization with **gap-gated outlier-robust scaling** (`robust_scale`) and **per-row error feedback** (`quant_ef`). | Near-lossless (matches full precision on standard benchmarks) while keeping quantized histogram speed. | **Yes** — run-to-run and cross-GPU bit-identical |
 
-!!! note "CPU quantized training"
-    Quantized training (`quant_mode="stochastic"` or `"fixedpoint"`, or `use_quantized_grad=True`) is supported on both **`device_type="cuda"`** and **`device_type="cpu"`**. On CPU, `CpuGradientDiscretizer` mirrors the CUDA discretizer (Philox4x32-10 stochastic rounding, gap-gated outlier-robust scale, and per-slot error feedback with subtractive Philox dither) and feeds dequantized buffers through `SerialTreeLearner`'s FP64 histogram pipeline — preserving exact row counts, avoiding packed-integer overflow, and supporting `quant_train_renew_leaf=True` alongside full CPU feature compatibility (categoricals, missing values, oblivious trees, `vector_leaf`, monotone constraints, and CEGB). Note that automatic `"auto"` → `"fixedpoint"` promotion under `deterministic=True` applies on CUDA only; on CPU, pass `quant_mode="stochastic"` or `"fixedpoint"` explicitly.
+!!! note "CPU and Apple Silicon Metal quantized training"
+    Quantized training (`quant_mode="stochastic"` or `"fixedpoint"`, or `use_quantized_grad=True`) is supported on **`device_type="cuda"`**, **`device_type="metal"`**, and **`device_type="cpu"`**. On Apple Silicon Metal, `MetalTreeLearner` supports `"none"`, `"fixedpoint"` (with per-row sigma-delta error feedback and subtractive dither), and `"stochastic"`, packing 16-bit `(grad, hess)` pairs into unified memory for deterministic integer histograms (see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md)). On CPU, `CpuGradientDiscretizer` mirrors the CUDA discretizer (Philox4x32-10 stochastic rounding, gap-gated outlier-robust scale, and per-slot error feedback with subtractive Philox dither) and feeds dequantized buffers through `SerialTreeLearner`'s FP64 histogram pipeline — preserving exact row counts, avoiding packed-integer overflow, and supporting `quant_train_renew_leaf=True` alongside full CPU feature compatibility (categoricals, missing values, oblivious trees, `vector_leaf`, monotone constraints, and CEGB). Note that automatic `"auto"` → `"fixedpoint"` promotion under `deterministic=True` applies on CUDA only; on CPU and Metal, pass `quant_mode="stochastic"` or `"fixedpoint"` explicitly.
 
 ---
 

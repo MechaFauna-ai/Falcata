@@ -1,6 +1,6 @@
 # GPU Inference & `predict_many`
 
-Falcata includes a native CUDA predictor alongside an optimized flat-tree CPU predictor. You can let Falcata choose CPU vs GPU automatically, pin either device explicitly, run zero-copy inference on CuPy/PyTorch tensors, compute GPU TreeSHAP values, or score ensembles of models in batched launches with `falcata.predict_many`.
+Falcata includes native **CUDA** (`device="cuda"`) and **Apple Silicon Metal** (`device="metal"`) GPU predictors alongside an optimized flat-tree CPU predictor. You can let Falcata choose CPU vs GPU automatically, pin any device explicitly, run zero-copy inference on CuPy/PyTorch CUDA tensors, PyTorch MPS tensors, or `MTLBuffer` objects, compute GPU TreeSHAP values, or score ensembles of models in batched launches with `falcata.predict_many`.
 
 ---
 
@@ -9,38 +9,40 @@ Falcata includes a native CUDA predictor alongside an optimized flat-tree CPU pr
 `Booster.predict()` (and scikit-learn `predict` / `predict_proba` / `decision_function`) accepts `device`:
 
 ```python
-# Automatic routing (default)
+# Automatic routing (default: CUDA or Metal cost-model routing vs CPU)
 preds = booster.predict(X)
 
-# Force native CUDA predictor
-preds_gpu = booster.predict(X, device="cuda")
+# Force native CUDA predictor (NVIDIA GPUs)
+preds_cuda = booster.predict(X, device="cuda")
 
-# Force CPU predictor (never initializes CUDA)
+# Force native Metal predictor (Apple Silicon Macs)
+preds_metal = booster.predict(X, device="metal")
+
+# Force CPU predictor (never initializes CUDA or Metal)
 preds_cpu = booster.predict(X, device="cpu")
 ```
 
 ### Automatic Routing Rules (`device=None`)
 
-When `device=None`, Falcata decides on the host before initializing CUDA via the C-ABI router (`FLC_BoosterChoosePredictDevice` / `FLC_BoosterPredictForMatAuto`):
+When `device=None`, Falcata decides on the host before initializing CUDA or Metal via the C-ABI router (`FLC_BoosterChoosePredictDevice` / `FLC_BoosterChoosePredictDeviceMetal` / `FLC_BoosterPredictForMatAuto` / `FLC_BoosterPredictForMatAutoEx`):
 
-1. **GPU device array input** (CuPy, PyTorch CUDA tensor, or any 2-D `__cuda_array_interface__` array):
-   - Always predicted on that array's GPU.
-   - Returns a device array of the same library (PyTorch tensor for PyTorch input; CuPy array for CuPy or generic `__cuda_array_interface__` inputs).
-2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` (without `pred_contrib` or `pred_interactions`):
-   - Evaluated by a host-side cost model weighing row count, average split depth, column count, PCIe H2D/D2H copy cost, CPU thread count (respecting `num_threads` / `OMP_NUM_THREADS`), whether the CUDA predictor is already loaded, and whether this model is already packed on the GPU.
-   - Routes to the GPU only when:
-     - the GPU is predicted to finish faster by a clear margin, **and**
-     - the call's input+output buffers fit within `256 MiB` and `10%` of free device VRAM.
+1. **GPU device array input** (CuPy, PyTorch CUDA/MPS tensor, or any 2-D `__cuda_array_interface__` array):
+   - Always predicted on that array's GPU (CUDA for CUDA arrays, Metal for PyTorch MPS tensors).
+   - Returns a device array of the same library (PyTorch CUDA/MPS tensor for PyTorch input; CuPy array for CuPy or generic `__cuda_array_interface__` inputs).
+2. **Host 2-D NumPy array or eligible pandas DataFrame** on a model configured with `device_type="cuda"` or `device_type="metal"` (without `pred_contrib` or `pred_interactions`):
+   - **On CUDA**, evaluated by a host-side cost model weighing row count, average split depth, column count, PCIe transfer cost, CPU thread count (respecting `num_threads` / `OMP_NUM_THREADS`), whether the CUDA predictor is already loaded, and whether this model is already packed on the GPU. Routes to CUDA only when CUDA is predicted to finish faster by a clear margin **and** the call's input+output buffers fit within `256 MiB` and `10%` of free device VRAM.
+   - **On Apple Silicon Metal**, evaluated by `FLC_BoosterChoosePredictDeviceMetal` using row count, tree count, input bytes, and fixed timing constants (excluding linear-tree models, embedded-pool models, and Python `pred_early_stop` requests).
    - Returns a NumPy array that is **bit-identical** to `device="cpu"` (because auto-routed host calls default to `deterministic=True`).
-   - If the cost model picks CPU, **CUDA is never initialized**.
+   - If the router picks CPU, **neither CUDA nor Metal is initialized** (C API callers of `FLC_BoosterPredictForMatAutoEx` also receive `out_selected_backend`, per-device executed row counts `out_cpu_rows` / `out_cuda_rows` / `out_metal_rows`, and `out_fallback_reason`).
+   - For Apple Silicon Metal specifics (PyTorch MPS and `MTLBuffer` prediction via `FLC_BoosterPredictForMTLBuffer`, Metal TreeSHAP, native `int32` `pred_leaf`, CSR/CSC/Arrow inputs, and paired M5 Max benchmarks), see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md).
 3. **Everything else** (sparse matrices, Arrow/Polars tables, text files, CPU-trained models, or `pred_contrib=True` / `pred_interactions=True` on a host array):
    - Uses the CPU predictor.
 
 !!! warning "Forking processes after GPU prediction"
     A call that runs on the GPU initializes a CUDA context in the current process. If your application forks child processes that use CUDA, pass `device="cpu"` for any predictions executed before `fork()`.
 
-!!! note "Errors never silently fall back"
-    If `device="cuda"` or a GPU device array encounters a CUDA failure, Falcata raises an error immediately rather than silently falling back to CPU.
+!!! note "Errors never silently fall back on CUDA"
+    If `device="cuda"` or a CUDA device array encounters a CUDA failure, Falcata raises an error immediately rather than silently falling back to CPU. On `device="metal"`, linear-tree models predict on CPU and unsupported vector-leaf modes (TreeSHAP, early stopping, column-major input) fall back to CPU with a logged warning (see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md#explicit-metal-prediction-devicemetal)).
 
 ---
 

@@ -46,8 +46,8 @@ booster = flc.train(
 preds = booster.predict(X_valid, num_iteration=booster.best_iteration)
 ```
 
-!!! tip "Automatic GPU selection"
-    On CUDA builds, leaving `device_type` unset automatically selects `device_type="cuda"` when an NVIDIA GPU is detected (logged once at startup). To run the example above on CPU instead, set `"device_type": "cpu"` (both `"quant_mode": "none"` and quantized modes are supported on CPU starting in Falcata 1.5.0).
+!!! tip "Automatic GPU selection (CUDA & Apple Silicon Metal)"
+    On CUDA builds, leaving `device_type` unset automatically selects `device_type="cuda"` when an NVIDIA GPU is detected (logged once at startup). On Apple Silicon macOS builds (`USE_METAL=ON`), pass `"device_type": "metal"` for Metal GPU training and `device="metal"` (or omit `device=` for automatic cost-model CPU/Metal routing) for inference — see the [Apple Silicon (Metal) Guide](../guides/apple-silicon-metal.md). To force CPU on any platform, set `"device_type": "cpu"` (both `"quant_mode": "none"` and quantized modes are supported on CPU starting in Falcata 1.5.0).
 
 ### Supported Input Data Types
 

@@ -5,8 +5,9 @@
 Falcata
 =======
 
-CUDA-native gradient boosted decision trees, random forests, diverse-tree
-AutoML ensembles, and lossless forest compression for NVIDIA GPUs.
+GPU-native gradient boosted decision trees, random forests, and diverse-tree
+AutoML ensembles for NVIDIA CUDA and Apple Silicon Metal GPUs, plus lossless
+forest compression for CPU and CUDA.
 
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.
@@ -411,27 +412,54 @@ Line Tools are required, with zero Xcode IDE or offline `xcrun metal` toolchain
 needed.
 
 ```bash
-# Build and install the Python package with Metal enabled (or --nometal for CPU-only)
+# Build and install the Python package with Metal enabled (default on Apple Silicon)
 sh build-python.sh install --metal
-sh build-python.sh install --nometal
+# For a CPU-only macOS build instead:
+# sh build-python.sh install --nometal
 ```
 
-Or build the shared library directly with CMake and install against it:
+Or build the standalone shared library (`lib_falcata.dylib`) and CLI (`./falcata`) directly with CMake:
 
 ```bash
 cmake -B build -S . -G Ninja -DUSE_METAL=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-sh ./build-python.sh install --precompile
+# Optional: install the Python package against lib_falcata.dylib (note: removes ./falcata)
+# sh ./build-python.sh install --precompile
 ```
 
-Select Metal with `device_type="metal"` for training (supporting `quant_mode`
-`"none"`, `"fixedpoint"`, and `"stochastic"`, numerical and categorical
-features, regression, binary, multiclass, `boosting="rf"`, forced splits,
-`quant_train_renew_leaf`, and `post_prune_gamma`; `tree_learner=serial` only,
-and `linear_tree=true` falls back to CPU) and `device="metal"` for dense
-prediction (or `device=None` to auto-dispatch Metal-trained models; pass
-`deterministic=True` for exact IEEE-754 double tree-order summation that is
-bit-identical to `device="cpu"`):
+Select Metal with `device_type="metal"` for training and `device="metal"` (or
+`device=None` for automatic cost-model CPU/Metal routing) for inference:
+
+- **Training modes**: scalar leaf-wise GBDT (single-CB complete & selective
+  device trees, `quant_mode` `"none"` / `"fixedpoint"` / `"stochastic"`,
+  numerical & categorical features, sparse CSR columns, native 1-bit & 2-bit
+  packed columns, ultra-wide $p \gg n$ `MetalWideTreeLearner` with scalar-leaf
+  `split_select_weights` / `always_split_variables` / `feature_groups`,
+  concurrent multiclass, `quant_train_renew_leaf`, `post_prune_gamma`, forced
+  splits, `extra_trees`, `basic` monotone constraints), concurrent Random
+  Forests (`boosting="rf"`, Breiman leaves, `class_share`), oblivious trees
+  (`tree_growth="oblivious"`), vector-leaf & SketchBoost
+  (`tree_mode="vector_leaf"`), era splitting, sparse-oblique splits, honest
+  trees, piecewise-linear trees (`linear_tree=True`, `linear_split_gain=True`),
+  PGBM leaf variance, Langevin/Nesterov, Metal-native survival/count gradients
+  (`survival_aft`, `survival_cox`, `negbin`), plus CPU-gradient / Metal-tree
+  support for standard regression, binary, focal, multiclass, ranking,
+  `poisson`, `tweedie`, and `gamma` objectives.
+- **Standalone estimators & ensembles**: batched Metal ensembles & CV
+  (`Ensemble`, `DiverseEnsemble`, `FLC_EnsembleTrainMetalEx3`), `fit_many`,
+  `many_target_importance` (GRNBoost2 & GENIE3), `FalcataRandomForestRegressor`
+  / `FalcataRandomForestClassifier`, `RandomSurvivalForest`, `IsolationForest`,
+  `CausalForest` / `UpliftForest`, `EBMRegressor` / `EBMClassifier`,
+  `CatSetForest`, `ObliquePool`, `partial_dependence`, and exact bit-identical
+  `find_tomek_links` (`device="metal"` / `"auto"`).
+- **Inference**: dense `float32`/`float64`, PyTorch MPS tensors, `pred_leaf`
+  (native `int32`), Metal TreeSHAP (`pred_contrib`, with double-double mode
+  under `deterministic=True`), `pred_early_stop`, sparse CSR/CSC, Arrow C
+  Stream, zero-copy `MTLBuffer` (`FLC_BoosterPredictForMTLBuffer`), batched
+  `predict_many`, fused ensemble aggregation, and
+  `FLC_BoosterPredictForMatAutoEx` routing telemetry (pass `deterministic=True`
+  for exact IEEE-754 double tree-order summation that is bit-identical to
+  `device="cpu"`).
 
 ```python
 import falcata as flc
@@ -451,8 +479,11 @@ model = flc.train(
 preds = model.predict(X_test, device="metal")
 ```
 
-See `benchmarks/apple_silicon_bench.py` for Apple Silicon training and
-inference benchmarks comparing Metal against multi-threaded CPU.
+Set `FALCATA_METAL_BINARY_ARCHIVE=1` to cache compiled Metal pipelines on disk
+across runs, or `FALCATA_METAL_PROFILE=1` to inspect per-phase training times.
+See the full [Apple Silicon (Metal) Guide](docs/guides/apple-silicon-metal.md)
+and run `benchmarks/apple_silicon_bench.py` for Apple Silicon telemetry and
+interleaved paired CPU vs. Metal benchmarks.
 
 Falcata installs under its own name only, so it coexists with stock LightGBM in
 one environment; `import lightgbm` keeps resolving to LightGBM.
