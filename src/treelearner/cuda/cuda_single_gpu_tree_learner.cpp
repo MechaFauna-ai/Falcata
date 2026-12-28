@@ -2354,8 +2354,10 @@ void CUDASingleGPUTreeLearner::ResolveVectorHessianMode() {
                           obj == std::string("era_sharpe") ||
                           (obj == std::string("multi_regression") &&
                            LabelMetadata().label_missing() != nullptr));
+  // quant_train_renew_leaf: the refit takes the leaves from the full-precision gradients, as on the CPU
   vec_needs_full_refit_ = (vec_sketch_method_ != VecSketchMethod::kNone) || vec_varying_hessian_ ||
-                          !vec_target_weights_.empty() || config_->era_split_mode != std::string("none");
+                          !vec_target_weights_.empty() || config_->era_split_mode != std::string("none") ||
+                          (config_->use_quantized_grad && config_->quant_train_renew_leaf);
   vec_single_plane_hess_ = vec_varying_hessian_;
 }
 
@@ -2720,18 +2722,6 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
   if (vec_sketch_targets_ > 16) {
     Log::Fatal("tree_mode=vector_leaf supports at most 16 split-finding planes "
                "(got %d).", vec_sketch_targets_);
-  }
-  if (has_categorical_feature_ && config_->use_quantized_grad) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "categorical features under quantized training yet (the "
-               "quantized vector search covers numerical tasks only). Set "
-               "quant_mode=none.");
-  }
-  if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
-    // the renewal reduces ONE exact gradient stream per leaf and overwrites a
-    // scalar leaf value; a vector leaf carries T of them
-    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "quant_train_renew_leaf yet.");
   }
   if (cuda_best_split_finder_->use_global_memory() ||
       cuda_best_split_finder_->max_num_bin_in_feature() > NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) {
@@ -9308,7 +9298,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   bool node_counts_synced = early_to_host;
   bool gain_offset_done = false;
   bool post_prune_done = false;
-  if (config_->use_quantized_grad && config_->quant_train_renew_leaf) {
+  if (config_->use_quantized_grad && config_->quant_train_renew_leaf && vec_full_targets_ <= 1) {
     if (config_->post_prune_gamma > 0.0) {
       if (!to_host_done) {
         tree_to_host(std::function<void()>(), false);
