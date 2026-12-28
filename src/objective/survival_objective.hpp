@@ -22,6 +22,10 @@
 
 #include "survival_aft_math.hpp"
 
+#ifdef USE_METAL
+#include "../boosting/metal/metal_boosting_ops.hpp"
+#endif  // USE_METAL
+
 namespace Falcata {
 
 inline AFTDistType ParseAFTDist(const std::string& name) {
@@ -126,6 +130,9 @@ class SurvivalAFTLoss : public ObjectiveFunction {
   explicit SurvivalAFTLoss(const Config& config)
       : dist_(ParseAFTDist(config.aft_loss_distribution)),
         scale_(config.aft_loss_distribution_scale) {
+    #ifdef USE_METAL
+    use_metal_ = (config.device_type == std::string("metal"));
+    #endif  // USE_METAL
     ValidateAFTScale(scale_);
   }
 
@@ -159,6 +166,13 @@ class SurvivalAFTLoss : public ObjectiveFunction {
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
+    #ifdef USE_METAL
+    if (use_metal_ &&
+        metal::MetalSurvivalAFTGetGradients(num_data_, static_cast<int>(dist_), scale_, score,
+                                            label_, label_upper_bound_, weights_, gradients, hessians)) {
+      return;
+    }
+    #endif  // USE_METAL
     if (weights_ == nullptr) {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
@@ -257,6 +271,9 @@ class SurvivalAFTLoss : public ObjectiveFunction {
   const label_t* weights_ = nullptr;
   AFTDistType dist_;
   double scale_;
+  #ifdef USE_METAL
+  bool use_metal_ = false;
+  #endif  // USE_METAL
 };
 
 /*!
@@ -272,7 +289,13 @@ class SurvivalAFTLoss : public ObjectiveFunction {
  */
 class SurvivalCoxLoss : public ObjectiveFunction {
  public:
-  explicit SurvivalCoxLoss(const Config&) {}
+  explicit SurvivalCoxLoss(const Config& config) {
+    #ifdef USE_METAL
+    use_metal_ = (config.device_type == std::string("metal"));
+    #else
+    (void)config;
+    #endif  // USE_METAL
+  }
 
   explicit SurvivalCoxLoss(const std::vector<std::string>&) {}
 
@@ -290,6 +313,20 @@ class SurvivalCoxLoss : public ObjectiveFunction {
     if (num_data_ <= 0) {
       return;
     }
+    #ifdef USE_METAL
+    if (use_metal_) {
+      bool has_nf = false;
+      if (metal::MetalSurvivalCoxGetGradients(num_data_, score, weights_, sort_order_.data(),
+                                              tie_first_.data(), tie_last_.data(),
+                                              sorted_w_.data(), sorted_event_w_.data(),
+                                              gradients, hessians, &has_nf)) {
+        if (has_nf) {
+          Log::Fatal("Non-finite prediction score encountered in survival_cox");
+        }
+        return;
+      }
+    }
+    #endif  // USE_METAL
     // Shift-invariant stabilization: subtract global max finite score over positive-weight rows
     // so exp(s - s_max) <= 1 and zero-weight rows cannot distort risk-set scaling.
     double s_max = -std::numeric_limits<double>::infinity();
@@ -446,6 +483,9 @@ class SurvivalCoxLoss : public ObjectiveFunction {
   mutable std::vector<double> risk_sum_;
   mutable std::vector<double> cum_h1_;
   mutable std::vector<double> cum_h2_;
+  #ifdef USE_METAL
+  bool use_metal_ = false;
+  #endif  // USE_METAL
 };
 
 }  // namespace Falcata

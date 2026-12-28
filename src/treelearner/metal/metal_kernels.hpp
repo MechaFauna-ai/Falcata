@@ -122,7 +122,7 @@ struct MetalSplitDispatchParams {
   uint32_t extra_seed;
   uint32_t tree_ctr_lo;
   uint32_t tree_ctr_hi;
-  uint32_t pad_sp0;
+  uint32_t cat_random_search;
   uint32_t pad_sp1;
   uint32_t pad_sp2;
 };
@@ -183,7 +183,7 @@ struct MetalDevTreeConfig {
   uint32_t max_cat_to_onehot;
   uint32_t max_cat_threshold;
   uint32_t min_data_per_group;
-  uint32_t pad_cfg0;
+  uint32_t cat_random_search;
   float inv_scale_g_hi;
   float inv_scale_g_lo;
   float inv_scale_h_hi;
@@ -391,7 +391,7 @@ struct MetalSplitDispatchParams {
   uint extra_seed;
   uint tree_ctr_lo;
   uint tree_ctr_hi;
-  uint pad_sp0;
+  uint cat_random_search;
   uint pad_sp1;
   uint pad_sp2;
 };
@@ -451,7 +451,7 @@ struct MetalDevTreeConfig {
   uint max_cat_to_onehot;
   uint max_cat_threshold;
   uint min_data_per_group;
-  uint pad_cfg0;
+  uint cat_random_search;
   float inv_scale_g_hi;
   float inv_scale_g_lo;
   float inv_scale_h_hi;
@@ -2678,8 +2678,236 @@ kernel void split_find_categorical_i32(
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   uint used_bin = tg_sg_cnt[0];
-  if (used_bin <= 1u) {
+  if (used_bin == 0u || (used_bin == 1u && p.cat_random_search == 0u)) {
     if (tid == 0u) {
+      out_splits[lf] = {-INFINITY, 0.0f, 0u, 0u, 0L, 0L, tot_g_i, tot_h_i};
+    }
+    return;
+  }
+
+  // Random categorical search (cat_random_search > 0, #1239): 256-thread parallel SplitMix64 + Knuth Algorithm S.
+  if (p.cat_random_search > 0u) {
+    uint max_num_cat = min(p.max_cat_threshold, (used_bin + 1u) >> 1);
+    if (max_num_cat == 0u) {
+      if (tid == 0u) {
+        out_splits[lf] = {-INFINITY, 0.0f, 0u, 0u, 0L, 0L, tot_g_i, tot_h_i};
+      }
+      return;
+    }
+    // Compact active bin indices in ascending order into tg_act_bin[0..used_bin-1].
+    if (tid == 0u) {
+      uint cpos = 0u;
+      for (uint b = 1u; b < fm.num_bin; ++b) {
+        if ((tg_act_bin[b] >> 8) != 0u) {
+          tg_act_bin[cpos++] = b;
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong node_seed = (ulong(p.extra_seed) << 32) ^
+                      (ulong(p.tree_ctr_hi) << 32 | ulong(p.tree_ctr_lo)) ^
+                      (ulong(ld.leaf_id) * 0x9E3779B97F4A7C15ul) ^
+                      (ulong(fm.inner_feat) * 0xBF58476D1CE4E5B9ul) ^
+                      0x6C62272E07BB0142ul;
+    // Mix node_seed once via SplitMix64.
+    {
+      node_seed += 0x9E3779B97F4A7C15ul;
+      ulong z = (node_seed ^ (node_seed >> 30)) * 0xBF58476D1CE4E5B9ul;
+      z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+      node_seed = z ^ (z >> 31);
+    }
+
+    float l2_cat = p.lambda_l2 + p.cat_l2;
+    float best_g = -1e30f;
+    uint best_trial = 0xFFFFFFFFu;
+    uint best_lcnt = 0u;
+    long best_lg = 0L;
+    long best_lh = 0L;
+    bool any = false;
+
+    for (uint trial = tid; trial < p.cat_random_search; trial += 256u) {
+      ulong st = node_seed ^ ((ulong(trial) + 1ul) * 0x9E3779B97F4A7C15ul);
+      st += 0x9E3779B97F4A7C15ul;
+      ulong z0 = (st ^ (st >> 30)) * 0xBF58476D1CE4E5B9ul;
+      z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBul;
+      uint subset_size = 1u + uint((z0 ^ (z0 >> 31)) % ulong(max_num_cat));
+
+      long run_g = 0L;
+      long run_h = 0L;
+      uint run_cnt = 0u;
+      uint rem = subset_size;
+      for (uint k = 0u; k < used_bin && rem > 0u; ++k) {
+        st += 0x9E3779B97F4A7C15ul;
+        ulong zk = (st ^ (st >> 30)) * 0xBF58476D1CE4E5B9ul;
+        zk = (zk ^ (zk >> 27)) * 0x94D049BB133111EBul;
+        if (((zk ^ (zk >> 31)) % ulong(used_bin - k)) < ulong(rem)) {
+          uint b = tg_act_bin[k];
+          run_g += (long)tg_orig_g[b];
+          run_h += (long)tg_orig_h[b];
+          run_cnt += tg_orig_cnt[b];
+          --rem;
+        }
+      }
+      if (run_cnt < p.min_data_in_leaf || run_cnt < p.min_data_per_group || run_cnt >= ld.num_data) {
+        continue;
+      }
+      uint rcnt = ld.num_data - run_cnt;
+      if (rcnt < p.min_data_in_leaf || rcnt < p.min_data_per_group) {
+        continue;
+      }
+      float lh_f = (float)run_h * inv_h_f + 1e-15f;
+      if (lh_f < p.min_sum_hessian) continue;
+      float rh_f = tot_h_eff_f - lh_f;
+      if (rh_f < p.min_sum_hessian) continue;
+
+      float lg_f = (float)run_g * inv_g_f;
+      float rg_f = tot_g_f - lg_f;
+      float raw_gain;
+      if (use_mc) {
+        float lout_f = clamp(f32_leaf_output(lg_f, lh_f, p.lambda_l1, l2_cat,
+                                             p.max_delta_step, p.path_smooth, run_cnt, par_out_f),
+                             min_f, max_f);
+        float rout_f = clamp(f32_leaf_output(rg_f, rh_f, p.lambda_l1, l2_cat,
+                                             p.max_delta_step, p.path_smooth, rcnt, par_out_f),
+                             min_f, max_f);
+        raw_gain = f32_leaf_gain_given_output(lg_f, lh_f, p.lambda_l1, l2_cat, lout_f) +
+                   f32_leaf_gain_given_output(rg_f, rh_f, p.lambda_l1, l2_cat, rout_f);
+      } else if (l2_only) {
+        raw_gain = (lg_f * lg_f) / max(lh_f + l2_cat, 1e-15f) +
+                   (rg_f * rg_f) / max(rh_f + l2_cat, 1e-15f);
+      } else {
+        raw_gain = f32_leaf_gain(lg_f, lh_f, p.lambda_l1, l2_cat,
+                                 p.max_delta_step, p.path_smooth, run_cnt, par_out_f) +
+                   f32_leaf_gain(rg_f, rh_f, p.lambda_l1, l2_cat,
+                                 p.max_delta_step, p.path_smooth, rcnt, par_out_f);
+      }
+      if (!isnan(raw_gain) && (!any || raw_gain > best_g || (raw_gain == best_g && trial < best_trial))) {
+        any = true;
+        best_g = raw_gain;
+        best_trial = trial;
+        best_lcnt = run_cnt;
+        best_lg = run_g;
+        best_lh = run_h;
+      }
+    }
+
+    // Reduce across 256 threads reusing tg_oh_* (8-entry per-simdgroup + final lane 0).
+    uint win_lane = lane;
+    float win_g = best_g;
+    uint win_tr = best_trial;
+    bool win_any = any;
+    for (uint off = 16u; off > 0u; off >>= 1) {
+      float og = simd_shuffle_down(win_g, off);
+      uint otr = simd_shuffle_down(win_tr, off);
+      uint oany = simd_shuffle_down(win_any ? 1u : 0u, off);
+      uint ol = simd_shuffle_down(win_lane, off);
+      if (oany != 0u && (!win_any || og > win_g || (og == win_g && otr < win_tr))) {
+        win_any = true;
+        win_g = og;
+        win_tr = otr;
+        win_lane = ol;
+      }
+    }
+    uint sg_win_lane = simd_broadcast_first(win_lane);
+    if (lane == sg_win_lane) {
+      tg_oh_gain[sg] = best_g;
+      tg_oh_bin[sg] = best_trial;
+      tg_oh_cnt[sg] = best_lcnt;
+      tg_oh_lg[sg] = best_lg;
+      tg_oh_lh[sg] = best_lh;
+      tg_oh_any[sg] = any ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+      bool gany = false;
+      float gg = -1e30f;
+      uint gtr = 0xFFFFFFFFu;
+      uint gc = 0u;
+      long glg = 0L;
+      long glh = 0L;
+      for (uint s = 0u; s < nsg; ++s) {
+        if (tg_oh_any[s] == 0u) continue;
+        float og = tg_oh_gain[s];
+        uint otr = tg_oh_bin[s];
+        if (!gany || og > gg || (og == gg && otr < gtr)) {
+          gany = true;
+          gg = og;
+          gtr = otr;
+          gc = tg_oh_cnt[s];
+          glg = tg_oh_lg[s];
+          glh = tg_oh_lh[s];
+        }
+      }
+      if (gany) {
+        dd inv_g = {p.inv_scale_g_hi, p.inv_scale_g_lo};
+        dd inv_h = {p.inv_scale_h_hi, p.inv_scale_h_lo};
+        dd tot_g_d = dd_mul(dd_from_long(tot_g_i), inv_g);
+        dd tot_h_eff = dd_add(dd_mul(dd_from_long(tot_h_i), inv_h), {0.0f, 2e-15f});
+        dd parent_out = {ld.parent_out_hi, ld.parent_out_lo};
+        dd gain_shift;
+        if (p.path_smooth > 1e-15f) {
+          gain_shift = dd_leaf_gain_given_output(tot_g_d, tot_h_eff, p.lambda_l1, p.lambda_l2, parent_out);
+        } else {
+          gain_shift = dd_leaf_gain(tot_g_d, tot_h_eff, p.lambda_l1, p.lambda_l2,
+                                    p.max_delta_step, 0.0f, ld.num_data, {0.0f, 0.0f});
+        }
+        dd min_gain_shift = dd_add(gain_shift, dd_make(p.min_gain_to_split));
+
+        dd lg_d = dd_mul(dd_from_long(glg), inv_g);
+        dd lh_d = dd_add(dd_mul(dd_from_long(glh), inv_h), {0.0f, 1e-15f});
+        dd rg_d = dd_mul(dd_from_long(tot_g_i - glg), inv_g);
+        dd rh_d = dd_add(dd_mul(dd_from_long(tot_h_i - glh), inv_h), {0.0f, 1e-15f});
+        uint rcnt = ld.num_data - gc;
+        dd gain_raw;
+        if (use_mc) {
+          dd lout_d = dd_clamp(
+              dd_leaf_output(lg_d, lh_d, p.lambda_l1, l2_cat,
+                             p.max_delta_step, p.path_smooth, gc, parent_out),
+              min_out, max_out);
+          dd rout_d = dd_clamp(
+              dd_leaf_output(rg_d, rh_d, p.lambda_l1, l2_cat,
+                             p.max_delta_step, p.path_smooth, rcnt, parent_out),
+              min_out, max_out);
+          gain_raw = dd_add(
+              dd_leaf_gain_given_output(lg_d, lh_d, p.lambda_l1, l2_cat, lout_d),
+              dd_leaf_gain_given_output(rg_d, rh_d, p.lambda_l1, l2_cat, rout_d));
+        } else {
+          gain_raw = dd_add(
+              dd_leaf_gain(lg_d, lh_d, p.lambda_l1, l2_cat,
+                           p.max_delta_step, p.path_smooth, gc, parent_out),
+              dd_leaf_gain(rg_d, rh_d, p.lambda_l1, l2_cat,
+                           p.max_delta_step, p.path_smooth, rcnt, parent_out));
+        }
+        dd net_gain = dd_sub(gain_raw, min_gain_shift);
+        if (!isnan(net_gain.hi) && (net_gain.hi > 0.0f || (net_gain.hi == 0.0f && net_gain.lo > 0.0f))) {
+          dd pen = dd_mul(net_gain, dd_make(fm.penalty));
+          uint bs[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+          ulong st = node_seed ^ ((ulong(gtr) + 1ul) * 0x9E3779B97F4A7C15ul);
+          st += 0x9E3779B97F4A7C15ul;
+          ulong z0 = (st ^ (st >> 30)) * 0xBF58476D1CE4E5B9ul;
+          z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBul;
+          uint rem = 1u + uint((z0 ^ (z0 >> 31)) % ulong(max_num_cat));
+          for (uint k = 0u; k < used_bin && rem > 0u; ++k) {
+            st += 0x9E3779B97F4A7C15ul;
+            ulong zk = (st ^ (st >> 30)) * 0xBF58476D1CE4E5B9ul;
+            zk = (zk ^ (zk >> 27)) * 0x94D049BB133111EBul;
+            if (((zk ^ (zk >> 31)) % ulong(used_bin - k)) < ulong(rem)) {
+              uint b = tg_act_bin[k];
+              bs[b >> 5] |= (1u << (b & 31u));
+              --rem;
+            }
+          }
+          ulong bs_base = (ulong)tgid * 8ul;
+          for (uint w = 0u; w < 8u; ++w) {
+            out_cat_bitsets[bs_base + w] = bs[w];
+          }
+          uint bf = (cat_idx & 0xFFFFu) | (1u << 17);
+          out_splits[lf] = {pen.hi, pen.lo, bf, gc, glg, glh, tot_g_i, tot_h_i};
+          return;
+        }
+      }
       out_splits[lf] = {-INFINITY, 0.0f, 0u, 0u, 0L, 0L, tot_g_i, tot_h_i};
     }
     return;

@@ -17,7 +17,39 @@
 
 #include "../objective/distributional_math.hpp"
 
+#ifdef USE_METAL
+#include "../boosting/metal/metal_boosting_ops.hpp"
+#endif  // USE_METAL
+
 namespace Falcata {
+
+#ifdef USE_METAL
+inline bool TryMetalCountDevianceEval(metal::MetalCountMetricKind kind,
+                                      const Config& config,
+                                      data_size_t num_data,
+                                      const double* score,
+                                      const label_t* label,
+                                      const label_t* weights,
+                                      const ObjectiveFunction* objective,
+                                      double param,
+                                      double* out_sum_loss) {
+  if (config.device_type != std::string("metal")) {
+    return false;
+  }
+  metal::MetalScoreTransformKind tx = metal::MetalScoreTransformKind::kIdentity;
+  if (objective != nullptr) {
+    const auto desc = objective->DescribeOutputTransform();
+    if (desc.kind == ObjectiveFunction::OutputTransformKind::kNone) {
+      tx = metal::MetalScoreTransformKind::kIdentity;
+    } else if (desc.kind == ObjectiveFunction::OutputTransformKind::kExp) {
+      tx = metal::MetalScoreTransformKind::kExp;
+    } else {
+      return false;
+    }
+  }
+  return metal::MetalCountDevianceReduce(kind, num_data, score, label, weights, tx, param, out_sum_loss);
+}
+#endif  // USE_METAL
 /*!
 * \brief Metric for regression task.
 * Use static class "PointWiseLossCalculator" to calculate loss point-wise
@@ -295,6 +327,16 @@ class GammaDevianceMetric : public RegressionMetric<GammaDevianceMetric> {
   inline static double AverageLoss(double sum_loss, double) {
     return sum_loss * 2;
   }
+  #ifdef USE_METAL
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    double sum_loss = 0.0;
+    if (TryMetalCountDevianceEval(metal::MetalCountMetricKind::kGammaDeviance, config_, num_data_,
+                                  score, label_, weights_, objective, 0.0, &sum_loss)) {
+      return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+    }
+    return RegressionMetric<GammaDevianceMetric>::Eval(score, objective);
+  }
+  #endif  // USE_METAL
   inline static void CheckLabel(label_t label) {
     if (!(label > 0)) {
       Log::Fatal("Metric %s requires positive labels, but found %g", Name(), static_cast<double>(label));
@@ -341,6 +383,17 @@ class PoissonDevianceMetric : public RegressionMetric<PoissonDevianceMetric> {
     return "poisson_deviance";
   }
 
+  #ifdef USE_METAL
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    double sum_loss = 0.0;
+    if (TryMetalCountDevianceEval(metal::MetalCountMetricKind::kPoissonDeviance, config_, num_data_,
+                                  score, label_, weights_, objective, 0.0, &sum_loss)) {
+      return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+    }
+    return RegressionMetric<PoissonDevianceMetric>::Eval(score, objective);
+  }
+  #endif  // USE_METAL
+
   inline static void CheckLabel(label_t label) {
     if (label < 0) {
       Log::Fatal("Metric %s requires non-negative labels, but found %g", Name(), static_cast<double>(label));
@@ -366,6 +419,17 @@ class MeanGammaDevianceMetric : public RegressionMetric<MeanGammaDevianceMetric>
   inline static const char* Name() {
     return "mean_gamma_deviance";
   }
+
+  #ifdef USE_METAL
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    double sum_loss = 0.0;
+    if (TryMetalCountDevianceEval(metal::MetalCountMetricKind::kMeanGammaDeviance, config_, num_data_,
+                                  score, label_, weights_, objective, 0.0, &sum_loss)) {
+      return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+    }
+    return RegressionMetric<MeanGammaDevianceMetric>::Eval(score, objective);
+  }
+  #endif  // USE_METAL
 
   inline static void CheckLabel(label_t label) {
     if (!(label > 0)) {
@@ -401,6 +465,17 @@ class TweedieDevianceMetric : public RegressionMetric<TweedieDevianceMetric> {
     return "tweedie_deviance";
   }
 
+  #ifdef USE_METAL
+  std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
+    double sum_loss = 0.0;
+    if (TryMetalCountDevianceEval(metal::MetalCountMetricKind::kTweedieDeviance, config_, num_data_,
+                                  score, label_, weights_, objective, config_.tweedie_variance_power, &sum_loss)) {
+      return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+    }
+    return RegressionMetric<TweedieDevianceMetric>::Eval(score, objective);
+  }
+  #endif  // USE_METAL
+
   inline static void CheckLabel(label_t label) {
     if (label < 0) {
       Log::Fatal("Metric %s requires non-negative labels, but found %g", Name(), static_cast<double>(label));
@@ -435,6 +510,12 @@ class NegBinMetric : public RegressionMetric<NegBinMetric> {
                          ? objective->GetNegBinDispersion()
                          : config_.negbin_dispersion;
     double sum_loss = 0.0;
+    #ifdef USE_METAL
+    if (TryMetalCountDevianceEval(metal::MetalCountMetricKind::kNegBinNLL, config_, num_data_,
+                                  score, label_, weights_, objective, r, &sum_loss)) {
+      return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+    }
+    #endif  // USE_METAL
     if (objective == nullptr) {
       if (weights_ == nullptr) {
         sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(
@@ -503,6 +584,12 @@ class NegBinDevianceMetric : public RegressionMetric<NegBinDevianceMetric> {
                          ? objective->GetNegBinDispersion()
                          : config_.negbin_dispersion;
     double sum_loss = 0.0;
+    #ifdef USE_METAL
+    if (TryMetalCountDevianceEval(metal::MetalCountMetricKind::kNegBinDeviance, config_, num_data_,
+                                  score, label_, weights_, objective, r, &sum_loss)) {
+      return std::vector<double>(1, AverageLoss(sum_loss, sum_weights_));
+    }
+    #endif  // USE_METAL
     if (objective == nullptr) {
       if (weights_ == nullptr) {
         sum_loss = Threading::ParallelSumFixedChunks<data_size_t>(

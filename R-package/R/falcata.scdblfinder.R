@@ -1,7 +1,7 @@
 #' @name falcata.xgbtrain
 #' @title Drop-in Falcata replacement for scDblFinder's internal .xgbtrain()
 #' @description Mirrors \code{scDblFinder:::.xgbtrain} using Falcata's \code{lgb.cv} and
-#'   \code{lgb.train} (CPU or CUDA), matching objective (\code{binary}), early stopping on
+#'   \code{lgb.train} (CPU, CUDA, or Metal), matching objective (\code{binary}), early stopping on
 #'   cross-validated \code{binary_logloss}, and probability prediction outputs in \code{[0, 1]}.
 #' @param d2 Numeric feature matrix (or data.frame) of neighborhood/doublet features.
 #' @param ctype Factor or integer/logical vector of doublet labels (\code{0}/\code{1} or 2-level factor).
@@ -14,7 +14,7 @@
 #' @param subsample Row subsampling fraction (default \code{0.75}).
 #' @param nthreads Number of threads (default \code{1}).
 #' @param metric Evaluation metric: \code{"logloss"} (default) or \code{"auc"}.
-#' @param device Execution backend: \code{"cpu"} (default) or \code{"cuda"}.
+#' @param device Execution backend: \code{"cpu"} (default), \code{"cuda"}, or \code{"metal"}.
 #' @param ... Additional ignored compatibility arguments.
 #' @return A fitted \code{lgb.Booster} object whose \code{predict(fit, as.matrix(preds))}
 #'   returns predicted doublet probabilities in \code{[0, 1]}.
@@ -100,7 +100,7 @@ falcata.xgbtrain <- function(
 #' @title Swap scDblFinder's internal xgboost engine with Falcata
 #' @description Patches \code{scDblFinder:::.xgbtrain} in the loaded \code{scDblFinder}
 #'   namespace to route gradient boosting through \code{\link{falcata.xgbtrain}}.
-#' @param device Execution backend: \code{"cpu"} or \code{"cuda"}.
+#' @param device Execution backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}.
 #' @return Invisibly returns the original \code{scDblFinder:::.xgbtrain} function so
 #'   callers can restore it if desired.
 #' @export

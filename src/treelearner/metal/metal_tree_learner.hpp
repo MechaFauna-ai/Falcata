@@ -26,6 +26,7 @@ class MetalObliviousTreeTrainer;
 
 namespace metal {
 class MetalAdvancedModes;
+class MetalLeafOps;
 }  // namespace metal
 
 /*!
@@ -157,7 +158,13 @@ class MetalTreeLearner : public SerialTreeLearner {
   struct MetalBuffers;
   std::unique_ptr<MetalBuffers> metal_;
   std::unique_ptr<metal::MetalAdvancedModes> adv_;
+  std::unique_ptr<metal::MetalLeafOps> leaf_ops_;
   std::unique_ptr<PiecewiseLinearTreeCPU> pl_trainer_;
+  bool honest_fixed_cache_valid_ = false;
+  int honest_fixed_cache_seed_ = 0;
+  double honest_fixed_cache_ratio_ = -1.0;
+  std::vector<data_size_t> honest_fixed_struct_;
+  std::vector<data_size_t> honest_fixed_est_;
   std::unique_ptr<MetalObliviousTreeTrainer> oblivious_trainer_;
   const MetalTreeLearner* shared_dataset_src_ = nullptr;
   mutable bool last_tree_oblivious_ = false;

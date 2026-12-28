@@ -177,6 +177,10 @@ class ScoreUpdater {
   /*! \brief Pointer of score */
   virtual inline const double* score() const { return score_.data(); }
 
+  inline double* mutable_score() { return score_.data(); }
+
+  inline size_t score_size() const { return score_.size(); }
+
   inline data_size_t num_data() const { return num_data_; }
 
   /*! \brief Disable copy */

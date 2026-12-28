@@ -35,6 +35,10 @@
 #include "../treelearner/cost_effective_gradient_boosting.hpp"
 #endif  // USE_CUDA || USE_METAL
 
+#ifdef USE_METAL
+#include "metal/metal_boosting_ops.hpp"
+#endif  // USE_METAL
+
 #include <Falcata/utils/row_mult.hpp>
 
 #ifdef USE_CUDA
@@ -1027,6 +1031,12 @@ void GBDT::ApplyLangevinNoise(score_t* gradients) {
   const uint32_t u_seed = static_cast<uint32_t>(config_->seed);
   const uint32_t u_iter = static_cast<uint32_t>(iter_);
   const int64_t total = static_cast<int64_t>(num_data_) * static_cast<int64_t>(num_planes);
+  #ifdef USE_METAL
+  if (config_->device_type == std::string("metal") &&
+      metal::MetalLangevinAddNoise(num_data_, num_planes, noise_std, iter_, u_seed, host_w, gradients)) {
+    return;
+  }
+  #endif  // USE_METAL
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (int64_t idx = 0; idx < total; ++idx) {
     const int plane = static_cast<int>(idx / num_data_);
@@ -2057,7 +2067,21 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         raw_grad_ptr = nesterov_raw_grad_host_.data();
         #endif  // USE_CUDA
       }
-      const double grad_dot = train_score_updater_->NesterovGradDot(*nesterov_f_prev_train_, raw_grad_ptr);
+      double grad_dot = 0.0;
+      bool metal_dot_done = false;
+      #ifdef USE_METAL
+      if (config_->device_type == std::string("metal")) {
+        metal_dot_done = metal::MetalNesterovGradDot(
+            static_cast<int64_t>(train_score_updater_->score_size()),
+            train_score_updater_->score(),
+            nesterov_f_prev_train_->score(),
+            raw_grad_ptr,
+            &grad_dot);
+      }
+      #endif  // USE_METAL
+      if (!metal_dot_done) {
+        grad_dot = train_score_updater_->NesterovGradDot(*nesterov_f_prev_train_, raw_grad_ptr);
+      }
       if (!std::isfinite(grad_dot) || grad_dot > 0.0) {
         nesterov_k_ = 0;
       }
@@ -2072,9 +2096,23 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         beta_t = std::min(config_->nesterov_max_momentum, sched);
       }
     }
-    nesterov_g_train_->NesterovUpdateLookahead(*train_score_updater_, *nesterov_f_prev_train_, beta_t);
+    auto update_lookahead = [&](ScoreUpdater* g_upd, const ScoreUpdater& cur_f, const ScoreUpdater& prev_f) {
+      #ifdef USE_METAL
+      if (config_->device_type == std::string("metal") &&
+          metal::MetalNesterovUpdateLookahead(
+              static_cast<int64_t>(g_upd->score_size()),
+              cur_f.score(),
+              prev_f.score(),
+              beta_t,
+              g_upd->mutable_score())) {
+        return;
+      }
+      #endif  // USE_METAL
+      g_upd->NesterovUpdateLookahead(cur_f, prev_f, beta_t);
+    };
+    update_lookahead(nesterov_g_train_.get(), *train_score_updater_, *nesterov_f_prev_train_);
     for (size_t v = 0; v < valid_score_updater_.size(); ++v) {
-      nesterov_g_valid_[v]->NesterovUpdateLookahead(*valid_score_updater_[v], *nesterov_f_prev_valid_[v], beta_t);
+      update_lookahead(nesterov_g_valid_[v].get(), *valid_score_updater_[v], *nesterov_f_prev_valid_[v]);
     }
     const bool prev_had_momentum = !nesterov_iter_betas_.empty() && nesterov_iter_betas_.back() > 0.0;
     nesterov_iter_betas_.push_back(beta_t);

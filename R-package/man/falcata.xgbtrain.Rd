@@ -41,7 +41,7 @@ CV (0 = minimum CV loss; \code{(0, 1]} = \code{nrounds}-SE rule matching \code{s
 
 \item{metric}{Evaluation metric: \code{"logloss"} (default) or \code{"auc"}.}
 
-\item{device}{Execution backend: \code{"cpu"} (default) or \code{"cuda"}.}
+\item{device}{Execution backend: \code{"cpu"} (default), \code{"cuda"}, or \code{"metal"}.}
 
 \item{...}{Additional ignored compatibility arguments.}
 }
@@ -51,6 +51,6 @@ A fitted \code{lgb.Booster} object whose \code{predict(fit, as.matrix(preds))}
 }
 \description{
 Mirrors \code{scDblFinder:::.xgbtrain} using Falcata's \code{lgb.cv} and
-  \code{lgb.train} (CPU or CUDA), matching objective (\code{binary}), early stopping on
+  \code{lgb.train} (CPU, CUDA, or Metal), matching objective (\code{binary}), early stopping on
   cross-validated \code{binary_logloss}, and probability prediction outputs in \code{[0, 1]}.
 }
