@@ -503,7 +503,7 @@ class ColSampler {
   /*!
    * \brief A node's sample with split_select_weights, always_split_variables or feature_groups under interaction
    *        constraints: drawn from the features that may join the node's branch, as many of them as without
-   *        constraints, or all if there are fewer. (GetByNode does not apply the constraints with these options.)
+   *        constraints, or all if there are fewer.
    * \param branch_features raw indices of the features on the node's branch (Tree::branch_features)
    */
   void GetCustomByNodeAllowed(const std::vector<int>& branch_features, std::vector<int8_t>* out) {
@@ -1192,8 +1192,11 @@ class ColSampler {
           list_out->push_back(train_data_->InnerFeatureIndex((*pool)[static_cast<size_t>(i)]));
         }
       }
-    } else {
+    } else if (interaction_constraints_.empty()) {
       DrawCustomByNode(nullptr, list_out);
+    } else {
+      const std::unordered_set<int> allowed = AllowedByInteractions(tree->branch_features(leaf));
+      DrawCustomByNode(&allowed, list_out);
     }
     std::sort(list_out->begin(), list_out->end());
     list_out->erase(std::unique(list_out->begin(), list_out->end()), list_out->end());

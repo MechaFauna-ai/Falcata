@@ -485,9 +485,12 @@ bool CUDAWideTreeLearner::CanUse(const Dataset* train_data, const Config* config
       config->tree_mode == std::string("vector_leaf") ||
       config->linear_tree ||
       config->split_axis == std::string("sparse_oblique") ||
-      !config->monotone_constraints.empty() ||
+      config->HasMonotoneConstraint() ||
       !config->forcedsplits_filename.empty() ||
-      !config->interaction_constraints_vector.empty() ||
+      (!custom_bio_sampling && !config->interaction_constraints_vector.empty()) ||
+      config->zero_as_missing ||
+      config->pgbm_leaf_variance ||
+      (!custom_bio_sampling && config->use_quantized_grad) ||
       config->honest ||
       config->post_prune_gamma > 0.0 ||
       config->missing_value_policy != std::string("default_direction") ||
@@ -504,10 +507,11 @@ bool CUDAWideTreeLearner::CanUse(const Dataset* train_data, const Config* config
     return false;
   }
   (void)col_sampler;
-  // Require numerical features with <= 256 bins (4-bit / 8-bit / 16-bit).
+  // Require numerical features with <= 256 bins (4-bit / 8-bit / 16-bit) and no zero-as-missing bin.
   for (int f = 0; f < nf; ++f) {
     const BinMapper* bm = train_data->FeatureBinMapper(f);
-    if (bm == nullptr || bm->bin_type() != BinType::NumericalBin || bm->num_bin() > 256) {
+    if (bm == nullptr || bm->bin_type() != BinType::NumericalBin || bm->num_bin() > 256 ||
+        bm->missing_type() == MissingType::Zero) {
       return false;
     }
   }
@@ -710,7 +714,7 @@ void CUDAWideTreeLearner::PrepareStreamingBatch(const std::vector<int32_t>& samp
 Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessians,
                                  ColSampler* col_sampler, bool boosting_on_gpu) {
   SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
-  auto tree = std::make_unique<Tree>(config_->num_leaves, false, false);
+  auto tree = std::make_unique<Tree>(config_->num_leaves, !config_->interaction_constraints_vector.empty(), false);
 
   const data_size_t n_used = has_bag_ ? bag_num_data_ : num_data_;
   if (n_used <= 0) {
@@ -1022,7 +1026,18 @@ void CUDAWideTreeLearner::AddPredictionToScore(const Tree* tree, double* out_sco
     lv[static_cast<size_t>(l)] = static_cast<double>(tree->LeafOutput(l));
   }
   const data_size_t n_used = has_bag_ ? bag_num_data_ : num_data_;
-  if (score_on_gpu) {
+  bool out_is_device = score_on_gpu;
+  if (!out_is_device && out_score != nullptr) {
+    cudaPointerAttributes attr{};
+    const cudaError_t qerr = cudaPointerGetAttributes(&attr, out_score);
+    if (qerr == cudaSuccess &&
+        (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged)) {
+      out_is_device = true;
+    } else if (qerr != cudaSuccess) {
+      cudaGetLastError();
+    }
+  }
+  if (out_is_device) {
     SetCUDADevice(gpu_device_id_, __FILE__, __LINE__);
     CUDAVector<double> d_lv;
     d_lv.InitFromHostVector(lv);
