@@ -582,7 +582,7 @@ class RF : public GBDT {
   /*! \brief One round of a vector-leaf forest: a single tree with every target's outputs, averaged into every score */
   bool TrainOneIterVector() {
     ScopedFeatureViewGuard feature_view_guard(this, iter_);
-    data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_pointer_, hessians_pointer_);
     SyncBaggingToActiveFeatureView();
     // rows are sampled by index: the gradient planes are never packed
     CHECK(!data_sample_strategy_->is_use_subset());

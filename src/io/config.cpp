@@ -1215,7 +1215,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-machine only.");
       }
-      if (boost_from_average && objective == std::string("multi_regression")) {
+      if (boosting == std::string("rf") && sketch_method == std::string("top_k") &&
+          ResolvedSketchOutputs() < num_class) {
+        Log::Warning("sketch_method=top_k with boosting=rf picks nearly the same targets for every tree, because a "
+                     "forest's gradients do not change between trees: the other targets do not shape any split. Use "
+                     "sketch_method=random_proj or random_sample.");
+      }
+      // The trees of a forest are independent: they cannot make up for a start at zero.
+      if (boost_from_average && objective == std::string("multi_regression") && boosting != std::string("rf")) {
         // Keep historical multi_regression vector-leaf default (trees fit means directly).
         Log::Warning("boost_from_average is disabled for vector-leaf "
                      "multi_regression training.");

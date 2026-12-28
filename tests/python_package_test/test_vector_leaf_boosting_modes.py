@@ -62,6 +62,10 @@ def _params(device, num_targets, **extra):
     }
 
 
+def _scalar_params(device, objective, num_class=1, **extra):
+    return {**_params(device, num_class, **extra), "objective": objective, "tree_mode": "scalar"}
+
+
 def _labels(objective, Y):
     if objective == "multiclass":
         return np.argmax(Y, axis=1)
@@ -77,8 +81,9 @@ def test_one_active_target_matches_scalar_training(mode, device):
     if device == "cpu" and mode.get("bagging_fraction", 1.0) <= 0.5:
         mode = {**mode, "bagging_fraction": 0.55}  # scalar CPU training copies smaller bags, and adds in another order
     vector = lgb.train(_params(device, 2, **mode), lgb.Dataset(X, Y), 12)
-    scalar_params = {**_params(device, 1, **mode), "objective": "regression", "tree_mode": "scalar"}
-    scalar = lgb.train({**scalar_params, "boost_from_average": False}, lgb.Dataset(X, Y[:, 0]), 12)
+    # a vector-leaf forest starts from the averages; dart starts from zero
+    scalar_params = _scalar_params(device, "regression", boost_from_average=mode["boosting"] == "rf", **mode)
+    scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0]), 12)
     prediction = vector.predict(X)
     np.testing.assert_allclose(prediction[:, 0], scalar.predict(X), rtol=1e-6, atol=1e-6)
     np.testing.assert_array_equal(prediction[:, 1], 0.0)
@@ -122,17 +127,75 @@ def test_forest_leaves_are_the_means_of_their_rows(device):
 
 
 @DEVICES
-@pytest.mark.parametrize("objective", ["multi_regression", "multiclass"])
+@pytest.mark.parametrize("objective", ["multi_regression", "multiclass", "multi_quantile"])
 def test_forest_keeps_trees_without_a_split(objective, device):
-    """A round without a split is still a member of the forest: its bag's Newton step from the starting scores."""
+    """A round without a split is still a member of the forest: the leaf of its bag, as in scalar forests."""
     X, Y = _data()
-    params = _params(device, 3, objective=objective, **{**FOREST, "min_data_in_leaf": 5000})
-    booster = lgb.train(params, lgb.Dataset(X, _labels(objective, Y)), 8)
-    assert booster.num_trees() == 8
-    prediction = booster.predict(X)
-    np.testing.assert_allclose(prediction, np.tile(prediction[:1], (len(X), 1)), rtol=1e-12)
-    expected = Y.mean(axis=0) if objective == "multi_regression" else np.bincount(np.argmax(Y, axis=1)) / len(Y)
-    np.testing.assert_allclose(prediction[0], expected, atol=0.15)
+    extra = {**FOREST, "min_data_in_leaf": 5000, "feature_pre_filter": False, "lambda_l2": 3.0}
+    alphas = [0.2, 0.5, 0.8]
+    quantile = objective == "multi_quantile"
+    y = Y[:, 0] if quantile else _labels(objective, Y)
+    params = _params(device, 3, objective=objective, **extra, **({"quantile_alphas": alphas} if quantile else {}))
+    booster = lgb.train(params, lgb.Dataset(X, y), 8)
+    assert [tree["num_leaves"] for tree in booster.dump_model()["tree_info"]] == [1] * 8
+
+    def rounds(model):
+        return np.vstack([model.predict(X[:1], start_iteration=i, num_iteration=1).reshape(1, -1) for i in range(8)])
+
+    outputs = rounds(booster)
+    assert np.all(np.ptp(outputs, axis=0) > 1e-4)  # every round has its own bag
+    if objective == "multiclass":
+        np.testing.assert_allclose(outputs, np.tile(np.bincount(y) / len(y), (8, 1)), atol=0.05)  # class shares
+    else:
+        scalar = [
+            lgb.train(
+                _scalar_params(device, "quantile" if quantile else "regression", alpha=alphas[k], **extra),
+                lgb.Dataset(X, y if quantile else Y[:, k]),
+                8,
+            )
+            for k in range(3)
+        ]
+        np.testing.assert_allclose(outputs, np.hstack([rounds(model) for model in scalar]), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(booster.predict(X), np.tile(outputs.mean(axis=0), (len(X), 1)), rtol=1e-6, atol=1e-6)
+
+
+@DEVICES
+@pytest.mark.parametrize("limit", [{"lambda_l2": 20.0}, {"max_delta_step": 0.5}, {"lambda_l1": 30.0}], ids=str)
+def test_forest_starts_from_the_averages(limit, device):
+    """Independent trees cannot make up for a start at zero, so a shift of the targets only shifts the forest."""
+    X, Y = _data()
+    shift = np.array([20.0, -30.0, 5.0])
+    params = _params(device, 3, **FOREST, **limit)
+    centered = lgb.train(params, lgb.Dataset(X, Y), 20).predict(X)
+    shifted = lgb.train(params, lgb.Dataset(X, Y + shift), 20).predict(X)
+    np.testing.assert_allclose(shifted - shift, centered, atol=0.02 * Y.std())
+    copied = lgb.train(params, lgb.Dataset(X, np.tile(Y[:, :1] + 20.0, 3)), 20).predict(X)
+    scalar_params = _scalar_params(device, "regression", **FOREST, **limit)
+    scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0] + 20.0), 20).predict(X)
+    np.testing.assert_allclose(copied, np.tile(scalar[:, None], 3), rtol=1e-3)
+
+
+@DEVICES
+@pytest.mark.parametrize("limit", [{}, {"lambda_l1": 0.5}, {"max_delta_step": 5.0}], ids=str)
+def test_automatic_sketch_lets_every_target_shape_a_forest(limit, device):
+    """A forest's gradients do not change between trees, so top_k would pick the same targets for each of them."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(2000, 20))
+    Y = X * (1 + 0.02 * np.arange(20))  # target k depends on feature k alone
+    params = _params(device, 20, sketch_outputs=4, num_leaves=31, **FOREST, **limit)
+    booster = lgb.train(params, lgb.Dataset(X, Y), 60)
+    assert np.count_nonzero(booster.feature_importance("split") >= 10) >= 18  # top_k: 6
+    if limit:
+        chosen = lgb.train({**params, "sketch_method": "random_sample"}, lgb.Dataset(X, Y), 60)
+        np.testing.assert_array_equal(booster.predict(X), chosen.predict(X))
+
+
+def test_top_k_sketch_of_a_forest_warns(capfd):
+    X, Y = _data(300, num_targets=6)
+    params = {**_params("cpu", 6, sketch_method="top_k", sketch_outputs=2, **FOREST), "verbosity": 0}
+    lgb.train(params, lgb.Dataset(X, Y), 1)
+    captured = capfd.readouterr()
+    assert "sketch_method=top_k with boosting=rf" in captured.out + captured.err
 
 
 @DEVICES

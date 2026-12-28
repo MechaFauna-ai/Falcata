@@ -10189,10 +10189,11 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
       SerialTreeLearner::ResetConfig(old_config);
       Log::Fatal("Changing vector-leaf target count (%d -> %d), split-finding sketch planes (%d -> %d), "
                  "or sketch_method (%s -> %s) via reset_parameter is not supported on an initialized CUDA tree learner. "
-                 "sketch_method=auto depends on lambda_l1 and max_delta_step: to change those, set sketch_method=top_k "
+                 "sketch_method=auto depends on lambda_l1 and max_delta_step: to change those, set sketch_method=%s "
                  "from the start.",
                  old_vec_full_targets, new_full, old_vec_num_targets, new_planes,
-                 old_config->ResolvedSketchMethod().c_str(), new_method.c_str());
+                 old_config->ResolvedSketchMethod().c_str(), new_method.c_str(),
+                 config->boosting == std::string("rf") ? "random_sample" : "top_k");
     }
   }
   // cuda_plan key leaf_map_no_zero: the verdict is re-derived by the next Train; a bagged subset set before it zeroes
