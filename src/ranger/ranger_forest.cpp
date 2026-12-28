@@ -111,8 +111,19 @@ std::vector<double> BoundsAroundHeavyValues(const std::vector<double>& vals, con
 }
 
 inline uint8_t LookupCatBin(double val, const double* cats, int32_t n_cats) {
-  if (!std::isfinite(val)) return kRangerMissingBin;
+  if (!std::isfinite(val) || n_cats <= 0) return kRangerMissingBin;
   const double rounded = std::floor(val + 0.5);
+  // Fast O(1) bounds and dense-index path for strictly sorted category codes:
+  // rejects out-of-range / dropped (>max_bin) categories immediately and resolves
+  // contiguous codes (e.g. 0..K-1) in a single lookup before falling back to binary search.
+  if (rounded < cats[0] || rounded > cats[n_cats - 1]) return kRangerMissingBin;
+  const double idx_d = rounded - cats[0];
+  if (idx_d >= 0.0 && idx_d < static_cast<double>(n_cats)) {
+    const int32_t idx = static_cast<int32_t>(idx_d);
+    if (idx < static_cast<int32_t>(kRangerMissingBin) && cats[idx] == rounded) {
+      return static_cast<uint8_t>(idx);
+    }
+  }
   int32_t lo = 0;
   int32_t hi = n_cats;
   while (lo < hi) {
@@ -123,7 +134,7 @@ inline uint8_t LookupCatBin(double val, const double* cats, int32_t n_cats) {
       hi = mid;
     }
   }
-  if (lo < n_cats && cats[lo] == rounded) {
+  if (lo < n_cats && lo < static_cast<int32_t>(kRangerMissingBin) && cats[lo] == rounded) {
     return static_cast<uint8_t>(lo);
   }
   return kRangerMissingBin;
@@ -493,30 +504,77 @@ inline int32_t TraverseTreeRaw(const RangerTree& tree,
                                const RangerForestModel& model,
                                const float* x_row,
                                int32_t perm_feat = -1,
-                               const float* perm_row = nullptr) {
+                               const float* perm_row = nullptr,
+                               const uint8_t* row_cat_bins = nullptr) {
+  const int32_t* left_child = tree.left_child.data();
+  const int32_t* right_child = tree.right_child.data();
+  const int32_t* split_feature = tree.split_feature.data();
+  const double* split_threshold = tree.split_threshold.data();
+  const uint8_t* split_bin = tree.split_bin.data();
+  const uint8_t* default_left = tree.default_left.data();
+  const uint8_t* is_cat_split = tree.is_cat_split.data();
+  const uint8_t* feat_is_cat = model.is_categorical.data();
+  const int32_t* bin_offsets = model.bin_offsets.data();
+  const double* bin_bounds = model.bin_bounds.data();
   int32_t nid = 0;
-  while (tree.left_child[static_cast<size_t>(nid)] >= 0) {
-    const int32_t f = tree.split_feature[static_cast<size_t>(nid)];
-    const float val = (f == perm_feat) ? perm_row[f] : x_row[f];
+  while (left_child[nid] >= 0) {
+    const int32_t f = split_feature[nid];
     bool go_left = false;
-    if (!std::isfinite(val)) {
-      go_left = (tree.default_left[static_cast<size_t>(nid)] != 0u);
-    } else if (tree.is_cat_split[static_cast<size_t>(nid)] != 0u) {
-      const int32_t off = model.bin_offsets[static_cast<size_t>(f)];
-      const int32_t n_cats = model.bin_offsets[static_cast<size_t>(f) + 1] - off;
-      const uint8_t b = LookupCatBin(static_cast<double>(val), model.bin_bounds.data() + off, n_cats);
-      if (b == kRangerMissingBin) {
-        go_left = (tree.default_left[static_cast<size_t>(nid)] != 0u);
+    if (is_cat_split[nid] != 0u || feat_is_cat[f] != 0u) {
+      uint8_t b;
+      if (row_cat_bins != nullptr && feat_is_cat[f] != 0u && f != perm_feat) {
+        b = row_cat_bins[f];
       } else {
+        const float val = (f == perm_feat) ? perm_row[f] : x_row[f];
+        const int32_t off = bin_offsets[f];
+        const int32_t n_cats = bin_offsets[f + 1] - off;
+        b = LookupCatBin(static_cast<double>(val), bin_bounds + off, n_cats);
+      }
+      if (b == kRangerMissingBin) {
+        go_left = (default_left[nid] != 0u);
+      } else if (is_cat_split[nid] != 0u) {
         const uint64_t* mask = tree.cat_bitsets.data() + tree.cat_mask_offset[static_cast<size_t>(nid)];
         go_left = CatBitsetTest(mask, b);
+      } else {
+        go_left = (b <= split_bin[nid]);
       }
     } else {
-      go_left = (static_cast<double>(val) <= tree.split_threshold[static_cast<size_t>(nid)]);
+      const float val = (f == perm_feat) ? perm_row[f] : x_row[f];
+      if (!std::isfinite(val)) {
+        go_left = (default_left[nid] != 0u);
+      } else {
+        go_left = (static_cast<double>(val) <= split_threshold[nid]);
+      }
     }
-    nid = go_left ? tree.left_child[static_cast<size_t>(nid)] : tree.right_child[static_cast<size_t>(nid)];
+    nid = go_left ? left_child[nid] : right_child[nid];
   }
   return nid;
+}
+
+inline std::vector<int32_t> CollectPrecomputeCatFeats(const RangerForestModel& model, int32_t n_trees) {
+  std::vector<int32_t> cat_feats;
+  for (int32_t f = 0; f < model.n_features; ++f) {
+    if (model.is_categorical[static_cast<size_t>(f)] != 0u) {
+      cat_feats.push_back(f);
+    }
+  }
+  // Precompute per-row category bins only when amortized across trees (avoid scanning huge feature sets for 1 tree).
+  if (cat_feats.size() > static_cast<size_t>(n_trees) * 2u) {
+    cat_feats.clear();
+  }
+  return cat_feats;
+}
+
+inline void FillRowCatBins(const RangerForestModel& model,
+                           const std::vector<int32_t>& cat_feats,
+                           const float* x_row,
+                           uint8_t* row_cat_bins) {
+  const int32_t* bin_offsets = model.bin_offsets.data();
+  const double* bin_bounds = model.bin_bounds.data();
+  for (int32_t f : cat_feats) {
+    const int32_t off = bin_offsets[f];
+    row_cat_bins[f] = LookupCatBin(static_cast<double>(x_row[f]), bin_bounds + off, bin_offsets[f + 1] - off);
+  }
 }
 
 }  // namespace
@@ -1419,106 +1477,121 @@ void RangerForestModel::Predict(const float* x, int32_t n_test, int32_t se_mode,
     Log::Fatal("RangerForestModel::Predict: standard errors (jack/infjack) require keep_inbag=True during fit.");
   }
 
-  #pragma omp parallel for num_threads(n_thr) schedule(static)
-  for (int32_t r = 0; r < n_test; ++r) {
-    const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+  const std::vector<int32_t> cat_feats = CollectPrecomputeCatFeats(*this, T);
+  const bool precompute_cats = !cat_feats.empty();
+
+  #pragma omp parallel num_threads(n_thr)
+  {
     std::vector<double> per_tree;
     if (want_se) per_tree.resize(static_cast<size_t>(T) * static_cast<size_t>(out_dim), 0.0);
     std::vector<double> acc(static_cast<size_t>(out_dim), 0.0);
+    std::vector<uint8_t> row_cat_bins;
+    if (precompute_cats) row_cat_bins.resize(static_cast<size_t>(n_features), kRangerMissingBin);
+    const uint8_t* cat_bins_ptr = precompute_cats ? row_cat_bins.data() : nullptr;
 
-    for (int32_t t = 0; t < T; ++t) {
-      const RangerTree& tree = trees[static_cast<size_t>(t)];
-      const int32_t leaf = TraverseTreeRaw(tree, *this, x_row);
-      if (is_reg) {
-        const double v = tree.node_values[static_cast<size_t>(leaf)];
-        acc[0] += v;
-        if (want_se) per_tree[static_cast<size_t>(t)] = v;
-      } else if (is_prob) {
-        for (int32_t c = 0; c < C; ++c) {
-          const double v = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
-          acc[static_cast<size_t>(c)] += v;
-          if (want_se) per_tree[static_cast<size_t>(t) * static_cast<size_t>(C) + static_cast<size_t>(c)] = v;
-        }
-      } else {
-        int32_t best_c = 0;
-        double best_p = -1.0;
-        for (int32_t c = 0; c < C; ++c) {
-          const double p = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
-          if (p > best_p) {
-            best_p = p;
-            best_c = c;
-          }
-        }
-        acc[static_cast<size_t>(best_c)] += 1.0;
-        if (want_se) per_tree[static_cast<size_t>(t) * static_cast<size_t>(C) + static_cast<size_t>(best_c)] = 1.0;
+    #pragma omp for schedule(static)
+    for (int32_t r = 0; r < n_test; ++r) {
+      const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+      if (precompute_cats) FillRowCatBins(*this, cat_feats, x_row, row_cat_bins.data());
+      std::fill(acc.begin(), acc.end(), 0.0);
+      if (want_se && !is_reg && !is_prob) {
+        std::fill(per_tree.begin(), per_tree.end(), 0.0);
       }
-    }
 
-    const double inv_t = 1.0 / static_cast<double>(T);
-    for (int32_t d = 0; d < out_dim; ++d) {
-      out_preds[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] =
-          acc[static_cast<size_t>(d)] * inv_t;
-    }
-
-    if (want_se) {
-      for (int32_t d = 0; d < out_dim; ++d) {
-        const double y_bar = acc[static_cast<size_t>(d)] * inv_t;
-        double tree_var = 0.0;
-        for (int32_t t = 0; t < T; ++t) {
-          const double diff = per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] - y_bar;
-          tree_var += diff * diff;
-        }
-        tree_var *= inv_t;
-
-        double var_est = 0.0;
-        if (se_mode == kRangerSEInfJack) {
-          // Wager, Hastie & Efron (2014) Eq. 7 bias-corrected Infinitesimal Jackknife:
-          //   V_IJ-U = sum_i Cov_*(N_{b,i}, y_b)^2 - (n / B) * Var_*(y_b)
-          double cov2_sum = 0.0;
-          for (int32_t i = 0; i < n_rows; ++i) {
-            const uint16_t* ib_i = inbag_counts.data() + static_cast<size_t>(i) * static_cast<size_t>(T);
-            double sum_n = 0.0;
-            double sum_ny = 0.0;
-            for (int32_t t = 0; t < T; ++t) {
-              const double nib = static_cast<double>(ib_i[t]);
-              if (nib > 0.0) {
-                sum_n += nib;
-                sum_ny += nib * per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)];
-              }
-            }
-            const double cov = (sum_ny - sum_n * y_bar) * inv_t;
-            cov2_sum += cov * cov;
+      for (int32_t t = 0; t < T; ++t) {
+        const RangerTree& tree = trees[static_cast<size_t>(t)];
+        const int32_t leaf = TraverseTreeRaw(tree, *this, x_row, -1, nullptr, cat_bins_ptr);
+        if (is_reg) {
+          const double v = tree.node_values[static_cast<size_t>(leaf)];
+          acc[0] += v;
+          if (want_se) per_tree[static_cast<size_t>(t)] = v;
+        } else if (is_prob) {
+          for (int32_t c = 0; c < C; ++c) {
+            const double v = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+            acc[static_cast<size_t>(c)] += v;
+            if (want_se) per_tree[static_cast<size_t>(t) * static_cast<size_t>(C) + static_cast<size_t>(c)] = v;
           }
-          const double bias = (static_cast<double>(n_rows) * inv_t) * tree_var;
-          var_est = std::max(0.0, cov2_sum - bias);
         } else {
-          // Bias-corrected Jackknife-after-bootstrap (Efron 1992 / Wager et al. 2014 / ranger se="jack").
-          double jack_sum = 0.0;
-          int32_t valid_i = 0;
-          for (int32_t i = 0; i < n_rows; ++i) {
-            const uint16_t* ib_i = inbag_counts.data() + static_cast<size_t>(i) * static_cast<size_t>(T);
-            double oob_y_sum = 0.0;
-            int32_t oob_c = 0;
-            for (int32_t t = 0; t < T; ++t) {
-              if (ib_i[t] == 0u) {
-                oob_y_sum += per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)];
-                ++oob_c;
+          int32_t best_c = 0;
+          double best_p = -1.0;
+          for (int32_t c = 0; c < C; ++c) {
+            const double p = tree.node_values[static_cast<size_t>(leaf) * static_cast<size_t>(C) + static_cast<size_t>(c)];
+            if (p > best_p) {
+              best_p = p;
+              best_c = c;
+            }
+          }
+          acc[static_cast<size_t>(best_c)] += 1.0;
+          if (want_se) per_tree[static_cast<size_t>(t) * static_cast<size_t>(C) + static_cast<size_t>(best_c)] = 1.0;
+        }
+      }
+
+      const double inv_t = 1.0 / static_cast<double>(T);
+      for (int32_t d = 0; d < out_dim; ++d) {
+        out_preds[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] =
+            acc[static_cast<size_t>(d)] * inv_t;
+      }
+
+      if (want_se) {
+        for (int32_t d = 0; d < out_dim; ++d) {
+          const double y_bar = acc[static_cast<size_t>(d)] * inv_t;
+          double tree_var = 0.0;
+          for (int32_t t = 0; t < T; ++t) {
+            const double diff = per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] - y_bar;
+            tree_var += diff * diff;
+          }
+          tree_var *= inv_t;
+
+          double var_est = 0.0;
+          if (se_mode == kRangerSEInfJack) {
+            // Wager, Hastie & Efron (2014) Eq. 7 bias-corrected Infinitesimal Jackknife:
+            //   V_IJ-U = sum_i Cov_*(N_{b,i}, y_b)^2 - (n / B) * Var_*(y_b)
+            double cov2_sum = 0.0;
+            for (int32_t i = 0; i < n_rows; ++i) {
+              const uint16_t* ib_i = inbag_counts.data() + static_cast<size_t>(i) * static_cast<size_t>(T);
+              double sum_n = 0.0;
+              double sum_ny = 0.0;
+              for (int32_t t = 0; t < T; ++t) {
+                const double nib = static_cast<double>(ib_i[t]);
+                if (nib > 0.0) {
+                  sum_n += nib;
+                  sum_ny += nib * per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)];
+                }
+              }
+              const double cov = (sum_ny - sum_n * y_bar) * inv_t;
+              cov2_sum += cov * cov;
+            }
+            const double bias = (static_cast<double>(n_rows) * inv_t) * tree_var;
+            var_est = std::max(0.0, cov2_sum - bias);
+          } else {
+            // Bias-corrected Jackknife-after-bootstrap (Efron 1992 / Wager et al. 2014 / ranger se="jack").
+            double jack_sum = 0.0;
+            int32_t valid_i = 0;
+            for (int32_t i = 0; i < n_rows; ++i) {
+              const uint16_t* ib_i = inbag_counts.data() + static_cast<size_t>(i) * static_cast<size_t>(T);
+              double oob_y_sum = 0.0;
+              int32_t oob_c = 0;
+              for (int32_t t = 0; t < T; ++t) {
+                if (ib_i[t] == 0u) {
+                  oob_y_sum += per_tree[static_cast<size_t>(t) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)];
+                  ++oob_c;
+                }
+              }
+              if (oob_c > 0) {
+                const double y_minus_i = oob_y_sum / static_cast<double>(oob_c);
+                const double diff = y_minus_i - y_bar;
+                jack_sum += diff * diff;
+                ++valid_i;
               }
             }
-            if (oob_c > 0) {
-              const double y_minus_i = oob_y_sum / static_cast<double>(oob_c);
-              const double diff = y_minus_i - y_bar;
-              jack_sum += diff * diff;
-              ++valid_i;
+            if (valid_i > 1) {
+              const double scale = static_cast<double>(valid_i - 1) / static_cast<double>(valid_i);
+              const double bias = (std::exp(1.0) - 1.0) * (static_cast<double>(valid_i) * inv_t) * tree_var;
+              var_est = std::max(0.0, scale * jack_sum - bias);
             }
           }
-          if (valid_i > 1) {
-            const double scale = static_cast<double>(valid_i - 1) / static_cast<double>(valid_i);
-            const double bias = (std::exp(1.0) - 1.0) * (static_cast<double>(valid_i) * inv_t) * tree_var;
-            var_est = std::max(0.0, scale * jack_sum - bias);
-          }
+          out_se[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] = std::sqrt(var_est);
         }
-        out_se[static_cast<size_t>(r) * static_cast<size_t>(out_dim) + static_cast<size_t>(d)] = std::sqrt(var_est);
       }
     }
   }
@@ -1529,12 +1602,21 @@ void RangerForestModel::PredictTerminalNodes(const float* x, int32_t n_test, int
   if (x == nullptr || out_nodes == nullptr || n_test <= 0) return;
   const int32_t T = static_cast<int32_t>(trees.size());
   const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  #pragma omp parallel for num_threads(n_thr) schedule(static)
-  for (int32_t r = 0; r < n_test; ++r) {
-    const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
-    int32_t* dst = out_nodes + static_cast<size_t>(r) * static_cast<size_t>(T);
-    for (int32_t t = 0; t < T; ++t) {
-      dst[t] = TraverseTreeRaw(trees[static_cast<size_t>(t)], *this, x_row);
+  const std::vector<int32_t> cat_feats = CollectPrecomputeCatFeats(*this, T);
+  const bool precompute_cats = !cat_feats.empty();
+  #pragma omp parallel num_threads(n_thr)
+  {
+    std::vector<uint8_t> row_cat_bins;
+    if (precompute_cats) row_cat_bins.resize(static_cast<size_t>(n_features), kRangerMissingBin);
+    const uint8_t* cat_bins_ptr = precompute_cats ? row_cat_bins.data() : nullptr;
+    #pragma omp for schedule(static)
+    for (int32_t r = 0; r < n_test; ++r) {
+      const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+      if (precompute_cats) FillRowCatBins(*this, cat_feats, x_row, row_cat_bins.data());
+      int32_t* dst = out_nodes + static_cast<size_t>(r) * static_cast<size_t>(T);
+      for (int32_t t = 0; t < T; ++t) {
+        dst[t] = TraverseTreeRaw(trees[static_cast<size_t>(t)], *this, x_row, -1, nullptr, cat_bins_ptr);
+      }
     }
   }
 }
@@ -1551,18 +1633,24 @@ void RangerForestModel::PredictQuantiles(const float* x, int32_t n_test,
   const int32_t T = static_cast<int32_t>(trees.size());
   const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
   const double inv_t = 1.0 / static_cast<double>(T);
+  const std::vector<int32_t> cat_feats = CollectPrecomputeCatFeats(*this, T);
+  const bool precompute_cats = !cat_feats.empty();
 
   #pragma omp parallel num_threads(n_thr)
   {
     std::vector<std::pair<float, double>> obs;
     obs.reserve(1024);
+    std::vector<uint8_t> row_cat_bins;
+    if (precompute_cats) row_cat_bins.resize(static_cast<size_t>(n_features), kRangerMissingBin);
+    const uint8_t* cat_bins_ptr = precompute_cats ? row_cat_bins.data() : nullptr;
     #pragma omp for schedule(static)
     for (int32_t r = 0; r < n_test; ++r) {
       obs.clear();
       const float* x_row = x + static_cast<size_t>(r) * static_cast<size_t>(n_features);
+      if (precompute_cats) FillRowCatBins(*this, cat_feats, x_row, row_cat_bins.data());
       for (int32_t t = 0; t < T; ++t) {
         const RangerTree& tree = trees[static_cast<size_t>(t)];
-        const int32_t leaf = TraverseTreeRaw(tree, *this, x_row);
+        const int32_t leaf = TraverseTreeRaw(tree, *this, x_row, -1, nullptr, cat_bins_ptr);
         const int32_t off0 = tree.leaf_y_offsets[static_cast<size_t>(leaf)];
         const int32_t off1 = tree.leaf_y_offsets[static_cast<size_t>(leaf) + 1];
         double leaf_w = 0.0;
