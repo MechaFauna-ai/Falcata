@@ -1287,7 +1287,7 @@ result.excess_count, result.max_excess  # measured before the correction
 
 ---
 
-## 27. Comparing Two Sets of Predictions (`paired_group_bootstrap`)
+## 28. Comparing Two Sets of Predictions (`paired_group_bootstrap`)
 
 `flc.paired_group_bootstrap(y, pred_a, pred_b, groups)` (`FLC_PairedGroupBootstrap`) estimates how certain the difference between two models' scores is when rows are not independent, for example several rows per user, device or trajectory. It takes plain arrays, so it works on Falcata out-of-fold predictions and on saved predictions of any other model.
 

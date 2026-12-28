@@ -292,6 +292,8 @@
     <ClInclude Include="..\src\c_api_csc_row_iterator.hpp" />
     <ClInclude Include="..\src\c_api_internal.hpp" />
     <ClInclude Include="..\src\boosting\hurdle_reconcile.hpp" />
+    <ClInclude Include="..\src\evaluation\group_bootstrap.hpp" />
+    <ClInclude Include="..\src\metric\pooled_pearson.hpp" />
     <ClInclude Include="..\src\boosting\ibug.hpp" />
     <ClInclude Include="..\src\metric\multiclass_metric.hpp" />
     <ClInclude Include="..\src\metric\xentropy_metric.hpp" />
@@ -339,7 +341,9 @@
     <ClCompile Include="..\src\c_api_oblique.cpp" />
     <ClCompile Include="..\src\c_api_predict.cpp" />
     <ClCompile Include="..\src\c_api_hurdle.cpp" />
+    <ClCompile Include="..\src\c_api_evaluation.cpp" />
     <ClCompile Include="..\src\boosting\hurdle_reconcile.cpp" />
+    <ClCompile Include="..\src\evaluation\group_bootstrap.cpp" />
     <ClCompile Include="..\src\c_api_ibug.cpp" />
     <ClCompile Include="..\src\c_api_ebm.cpp" />
     <ClCompile Include="..\src\c_api_survival_forest.cpp" />

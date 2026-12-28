@@ -19,6 +19,9 @@
     <Filter Include="src\catset">
       <UniqueIdentifier>{3b5f8e1a-7c4d-4f9b-8e62-1a2c3d4e5f81}</UniqueIdentifier>
     </Filter>
+    <Filter Include="src\evaluation">
+      <UniqueIdentifier>{9b0c8e0e-6a53-4a1d-8f0b-2d1f6c1e5a77}</UniqueIdentifier>
+    </Filter>
     <Filter Include="src\io">
       <UniqueIdentifier>{6fcdaf19-880a-45b0-80db-344be9498017}</UniqueIdentifier>
     </Filter>
@@ -270,6 +273,12 @@
     <ClInclude Include="..\src\boosting\hurdle_reconcile.hpp">
       <Filter>src\boosting</Filter>
     </ClInclude>
+    <ClInclude Include="..\src\evaluation\group_bootstrap.hpp">
+      <Filter>src\evaluation</Filter>
+    </ClInclude>
+    <ClInclude Include="..\src\metric\pooled_pearson.hpp">
+      <Filter>src\metric</Filter>
+    </ClInclude>
     <ClInclude Include="..\src\boosting\ibug.hpp">
       <Filter>src\boosting</Filter>
     </ClInclude>
@@ -374,8 +383,14 @@
     <ClCompile Include="..\src\c_api_hurdle.cpp">
       <Filter>src</Filter>
     </ClCompile>
+    <ClCompile Include="..\src\c_api_evaluation.cpp">
+      <Filter>src</Filter>
+    </ClCompile>
     <ClCompile Include="..\src\boosting\hurdle_reconcile.cpp">
       <Filter>src\boosting</Filter>
+    </ClCompile>
+    <ClCompile Include="..\src\evaluation\group_bootstrap.cpp">
+      <Filter>src\evaluation</Filter>
     </ClCompile>
     <ClCompile Include="..\src\c_api_ibug.cpp">
       <Filter>src</Filter>
