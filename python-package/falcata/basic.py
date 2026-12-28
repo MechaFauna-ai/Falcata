@@ -5290,7 +5290,10 @@ def _refit_target_to_numpy(target: _FALCATA_LabelType) -> np.ndarray:
             raise ValueError("DataFrame for label cannot have multiple columns")
         return np.ravel(_pandas_to_numpy(target, target_dtype=np.float32))
     if _is_arrow_object(target) and not isinstance(target, pd_Series) and hasattr(target, "to_numpy"):
-        target = target.to_numpy()
+        try:
+            target = target.to_numpy(zero_copy_only=False)  # booleans and nulls need a copy
+        except (TypeError, ValueError):  # a ChunkedArray of older pyarrow, or another Arrow library
+            target = target.to_numpy()
     return _list_to_1d_numpy(data=target, dtype=np.float32, name="target")
 
 
@@ -10252,8 +10255,8 @@ class Booster:
         kwargs: Dict[str, Any],
     ) -> np.ndarray:
         """Leaf index of every row in every tree, computed on the device the refit runs on."""
-        device = _choose_param_value(main_param_name="device_type", params=params, default_value="cpu")["device_type"]
-        if device in ("cuda", "gpu"):
+        device = _choose_param_value(main_param_name="device_type", params=params, default_value=None)["device_type"]
+        if _resolve_device_type(device) == "cuda":
             if isinstance(data, (str, Path)):
                 _log_warning("Computing the leaves of a data file on the CPU: the CUDA predictor does not read files.")
             else:
@@ -10262,8 +10265,7 @@ class Booster:
                     num_iteration=-1,
                     pred_leaf=True,
                     validate_features=validate_features,
-                    device="cuda",
-                    **kwargs,
+                    **{"device": "cuda", **kwargs},
                 )
                 return np.ascontiguousarray(leaves, dtype=np.int32).reshape(len(leaves), -1)
         predictor = _InnerPredictor.from_booster(booster=self, pred_parameter=deepcopy(kwargs))
@@ -10531,7 +10533,7 @@ class Booster:
         try:
             while pending:
                 booster = Booster._from_handle(pending.pop(0))  # owns the handle, also when it fails
-                booster.pandas_categorical = train_set.pandas_categorical
+                booster.pandas_categorical = deepcopy(train_set.pandas_categorical)
                 booster.params = deepcopy(params)
                 result.append(booster)
         finally:

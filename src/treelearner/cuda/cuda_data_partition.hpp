@@ -473,8 +473,14 @@ class CUDADataPartition: public NCCLInfo {
 
   void ResetConfig(const Config* config, hist_t* cuda_hist);
 
-  // cuda_leaf_pred: leaf_pred in device memory, or null to upload it
-  void ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves, const int* cuda_leaf_pred = nullptr);
+  void ResetByLeafPred(const std::vector<int>& leaf_pred, int num_leaves);
+
+  // the same with row r's leaf at cuda_leaf_pred[r * stride] in device memory
+  void ResetByDeviceLeafPred(const int* cuda_leaf_pred, size_t stride, data_size_t num_data, int num_leaves);
+
+  void LaunchGatherLeafPred(const int* cuda_leaf_pred, size_t stride, data_size_t num_data);
+
+  void PrepareLeafMapReplacement();
 
   // Materialize contiguous per-leaf row index windows (cuda_data_indices_, cuda_leaf_num_data_,
   // cuda_leaf_data_start_, cuda_leaf_data_end_) from cuda_data_index_to_leaf_index_ on GPU,

@@ -16,14 +16,17 @@
 namespace Falcata {
 
 /*!
- * \brief The leaf of every refit row in every tree, stored by tree and shared by the refits of one model to several
- *        targets
+ * \brief The leaf of every refit row in every tree, shared by the refits of one model to several targets
  *
- * A refit reads the leaves of one tree at a time. In the row-major matrix that leaf prediction returns, that is one
- * cache miss per row and tree.
+ * On the host the leaves are stored by tree: a refit reads the leaves of one tree at a time, and in the row-major
+ * matrix that leaf prediction returns, that is one cache miss per row and tree. Leaves that the CUDA predictor
+ * wrote for a CUDA refit exist in device memory only.
  */
 struct RefitLeaves {
-  RefitLeaves(const int32_t* row_major, size_t nrow, size_t ncol) : num_data(nrow), columns(ncol) {
+  /*! \brief Leaves without storage: set device_leaves */
+  RefitLeaves(size_t nrow, size_t ncol) : num_data(nrow), num_trees(ncol) {}
+
+  RefitLeaves(const int32_t* row_major, size_t nrow, size_t ncol) : num_data(nrow), num_trees(ncol), columns(ncol) {
     const int64_t kBlock = 32;  // trees written at once
     const int64_t num_blocks = (static_cast<int64_t>(ncol) + kBlock - 1) / kBlock;
     OMP_INIT_EX();
@@ -47,14 +50,19 @@ struct RefitLeaves {
   }
 
   size_t num_data;
-  /*! \brief [tree][row] */
+  size_t num_trees;
+  /*! \brief Leaves on the host, [tree][row]; empty if they are on the device only */
   std::vector<std::vector<int>> columns;
-  /*! \brief Whether the leaves were checked against the trees; every refit starts from the same trees */
+  /*! \brief Whether the leaves are known to be leaves of the trees; every refit starts from the same trees */
   bool checked = false;
 
-  /*! \brief Device copy of the columns, one after the other, filled as the CUDA learner reads them (null: none) */
-  std::shared_ptr<void> device_columns;
-  std::vector<char> on_device;
+  /*! \brief Leaves on the device (null: none): row r of tree t is at t * device_tree_stride + r * device_row_stride */
+  std::shared_ptr<void> device_owner;
+  int* device_leaves = nullptr;
+  size_t device_tree_stride = 0;
+  size_t device_row_stride = 0;
+  /*! \brief Per tree, whether its host column was uploaded; empty if all leaves are on the device */
+  std::vector<char> uploaded;
   bool device_decided = false;
 };
 

@@ -1483,7 +1483,7 @@ void GBDT::RefitTree(const int* tree_leaf_prediction, const size_t nrow, const s
 }
 
 void GBDT::RefitTreeShared(RefitLeaves* leaves) {
-  PrepareRefit(leaves->num_data, leaves->columns.size());
+  PrepareRefit(leaves->num_data, leaves->num_trees);
   if (!leaves->checked) {
     for (size_t model_index = 0; model_index < leaves->columns.size(); ++model_index) {
       const std::vector<int>& column = leaves->columns[model_index];

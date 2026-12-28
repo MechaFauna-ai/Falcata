@@ -2063,11 +2063,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   cudaStream_t streams[2] = {};
   const bool out_on_device = req.out_on_device;
   if (out_on_device) {
-    if (req.predict_type != C_API_PREDICT_RAW_SCORE) {
-      Log::Fatal("CUDA predictor: out_on_device with host input only supports C_API_PREDICT_RAW_SCORE");
-    }
-    if (out_elem != sizeof(double)) {
-      Log::Fatal("CUDA predictor: out_on_device requires double output elements");
+    if (req.predict_type != C_API_PREDICT_RAW_SCORE && req.predict_type != C_API_PREDICT_LEAF_INDEX) {
+      Log::Fatal("CUDA predictor: out_on_device with host input only supports C_API_PREDICT_RAW_SCORE and "
+                 "C_API_PREDICT_LEAF_INDEX");
     }
   }
   for (int l = 0; l < lanes; ++l) {

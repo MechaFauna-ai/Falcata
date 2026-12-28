@@ -733,6 +733,34 @@ void Metadata::SetLabelsFromIterator(It first, It last) {
   #endif  // USE_CUDA
 }
 
+void Metadata::StashLabel(StashedLabel* stash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  stash->label.clear();
+  stash->label.swap(label_);
+  stash->has_non_finite = has_non_finite_label_.exchange(0);
+  #ifdef USE_CUDA
+  stash->cuda_owner = cuda_metadata_.get();
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SwapLabel(&stash->cuda_label);
+  }
+  #endif  // USE_CUDA
+}
+
+void Metadata::RestoreLabel(StashedLabel* stash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  label_.swap(stash->label);
+  has_non_finite_label_ = stash->has_non_finite;
+  #ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    if (cuda_metadata_.get() == stash->cuda_owner) {
+      cuda_metadata_->SwapLabel(&stash->cuda_label);
+    } else if (!label_.empty()) {  // the device metadata was created meanwhile
+      cuda_metadata_->SetLabel(label_.data(), label_.size());
+    }
+  }
+  #endif  // USE_CUDA
+}
+
 void Metadata::SetLabel(const label_t* label, data_size_t len) {
   if (label == nullptr) {
     Log::Fatal("label cannot be nullptr");

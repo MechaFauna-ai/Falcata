@@ -660,9 +660,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // tree's linear leaf models on the refit rows, which leaf_pred assigns to leaves.
   // whether a split feature of the tree holds a NaN: its leaves are then fitted on complete rows only
   bool LinearSplitsContainNan(const Tree* tree) const;
-  // FitByExistingTree from leaf predictions on the host and, unless null, the same ones on the device
-  Tree* FitByLeafPred(const Tree* old_tree, const std::vector<int>& leaf_pred, const int* cuda_leaf_pred,
-                      const score_t* gradients, const score_t* hessians) const;
+  // FitByExistingTree after the data partition took over the tree's leaf predictions; leaf_pred: the same ones on the
+  // host, needed for linear trees only (else may be null)
+  Tree* FitByPartition(const Tree* old_tree, const std::vector<int>* leaf_pred,
+                       const score_t* gradients, const score_t* hessians) const;
+
+  void PrepareResetByLeafPred() const;
 
   void RefitLinearCUDA(CUDATree* tree, const std::vector<int>& leaf_pred, const score_t* gradients,
                        const score_t* hessians) const;

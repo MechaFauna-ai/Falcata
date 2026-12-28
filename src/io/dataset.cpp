@@ -2895,11 +2895,9 @@ bool Dataset::SetFloatField(const char* field_name, const float* field_data,
   return true;
 }
 
-void Dataset::RestoreLabel(const std::vector<label_t>& label, bool has_non_finite, uint64_t field_version) {
-  const bool same_storage = metadata_.label_size() == label.size();
-  metadata_.SetLabel(label.data(), static_cast<data_size_t>(label.size()));
-  metadata_.SetHasNonFiniteLabel(has_non_finite);
-  field_version_ = same_storage ? field_version : field_version_ + 1;
+void Dataset::RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version) {
+  metadata_.RestoreLabel(stash);
+  field_version_ = field_version;
 }
 
 bool Dataset::SetDoubleField(const char* field_name, const double* field_data,

@@ -199,6 +199,7 @@ Boosting* Boosting::CreateBoosting(const std::string& type, const char* filename
 void Boosting::RefitTreeShared(RefitLeaves* leaves) {
   const size_t nrow = leaves->num_data;
   const size_t ncol = leaves->columns.size();
+  CHECK_EQ(ncol, leaves->num_trees);  // on the host
   std::vector<int> row_major(nrow * ncol);
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (int64_t row = 0; row < static_cast<int64_t>(nrow); ++row) {

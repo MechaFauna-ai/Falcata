@@ -2438,9 +2438,8 @@ void Booster::PredictDenseMat(int start_iteration, int num_iteration, int predic
                           nrow, ncol, is_row_major, config, out_result, out_len);
 }
 
-std::vector<int32_t> Booster::PredictLeafIndices(const void* data, int data_type, int32_t nrow, int32_t ncol,
-                                                 int is_row_major, const Config& config, bool use_cuda,
-                                                 int32_t* out_num_trees) const {
+RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                                        const Config& config, const Config& refit_config) const {
   if (nrow <= 0) {
     Log::Fatal("Predicting leaf indices needs at least one row, got %d", nrow);
   }
@@ -2452,14 +2451,14 @@ std::vector<int32_t> Booster::PredictLeafIndices(const void* data, int data_type
     SHARED_LOCK(mutex_);
     num_trees = boosting_->NumPredictOneRow(0, -1, true, false);
   }
-  *out_num_trees = num_trees;
-  std::vector<int32_t> leaves(static_cast<size_t>(nrow) * static_cast<size_t>(num_trees));
-  if (leaves.empty()) {
-    return leaves;
+  const size_t num_data = static_cast<size_t>(nrow);
+  const size_t num_values = num_data * static_cast<size_t>(num_trees);
+  if (num_values == 0) {
+    return RefitLeaves(num_data, 0);
   }
   int64_t out_len = 0;
 #ifdef USE_CUDA
-  if (use_cuda) {
+  if (refit_config.device_type == std::string("cuda")) {
     Falcata::CUDAPredictRequest request;
     request.data = data;
     request.data_type = data_type;
@@ -2468,22 +2467,54 @@ std::vector<int32_t> Booster::PredictLeafIndices(const void* data, int data_type
     request.row_stride = is_row_major ? ncol : 1;
     request.col_stride = is_row_major ? 1 : nrow;
     request.predict_type = C_API_PREDICT_LEAF_INDEX;
-    request.out = leaves.data();
     Falcata::CUDAPredictStats stats;
+    // The leaves stay on the device. The refits of linear trees and on several GPUs read them on the host, and leaves
+    // that would leave too little device memory for the refits go through the host as well.
+    request.device_id = std::max(refit_config.gpu_device_id, 0);  // as the CUDA tree learner
+    if (refit_config.num_gpu <= 1 && !boosting_->IsLinear()) {
+      int previous_device = 0;
+      CUDASUCCESS_OR_FATAL(cudaGetDevice(&previous_device));
+      Falcata::SetCUDADevice(request.device_id, __FILE__, __LINE__);
+      size_t free_bytes = 0, total_bytes = 0;
+      CUDASUCCESS_OR_FATAL(Falcata::QueryAvailableGPUMemory(&free_bytes, &total_bytes));
+      const bool fits = num_values * sizeof(int32_t) <= free_bytes / 2;
+      auto device_leaves = std::make_shared<Falcata::CUDAVector<int>>();
+      if (fits) {
+        device_leaves->Resize(num_values);
+      }
+      Falcata::SetCUDADevice(previous_device, __FILE__, __LINE__);
+      if (fits) {
+        request.out_on_device = true;
+        request.out = device_leaves->RawData();
+        PredictCUDA(0, -1, config, request, &out_len, &stats);
+        CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+        RefitLeaves leaves(num_data, static_cast<size_t>(num_trees));
+        leaves.checked = true;
+        leaves.device_leaves = device_leaves->RawData();
+        leaves.device_owner = device_leaves;
+        leaves.device_tree_stride = 1;
+        leaves.device_row_stride = static_cast<size_t>(num_trees);
+        return leaves;
+      }
+    }
+    std::vector<int32_t> leaves(num_values);
+    request.out = leaves.data();
     PredictCUDA(0, -1, config, request, &out_len, &stats);
-    CHECK_EQ(out_len, static_cast<int64_t>(leaves.size()));
-    return leaves;
+    CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+    return RefitLeaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
   }
-#else
-  (void)use_cuda;
 #endif  // USE_CUDA
-  std::vector<double> predictions(leaves.size());
+  std::vector<double> predictions(num_values);
   PredictDenseMat(0, -1, C_API_PREDICT_LEAF_INDEX, data, data_type, nrow, ncol, is_row_major, config,
                   predictions.data(), &out_len);
-  CHECK_EQ(out_len, static_cast<int64_t>(leaves.size()));
-  std::transform(predictions.begin(), predictions.end(), leaves.begin(),
-                 [](double leaf) { return static_cast<int32_t>(leaf); });
-  return leaves;
+  CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+  std::vector<int32_t> leaves(num_values);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+  for (int64_t i = 0; i < static_cast<int64_t>(num_values); ++i) {
+    leaves[i] = static_cast<int32_t>(predictions[i]);
+  }
+  std::vector<double>().swap(predictions);
+  return RefitLeaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
 }
 
 int32_t Booster::VirtualEnsembleOutputWidth(int virtual_ensembles_count, int predict_type,

@@ -39,6 +39,9 @@ class CUDAMetadata {
 
   void SetLabel(const label_t* label, data_size_t len);
 
+  /*! \brief Exchange the label's device storage with another vector */
+  void SwapLabel(CUDAVector<label_t>* other) { cuda_label_.Swap(other); }
+
   void SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len);
 
   void SetWeights(const label_t* weights, data_size_t len);

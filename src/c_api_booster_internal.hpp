@@ -197,12 +197,12 @@ class Booster {
                                                   const float* targets, int32_t num_targets) const;
 
   /*!
-  * \brief Leaf index of every tree for the rows of a dense matrix (row-major, one column per tree)
-  * \param use_cuda Traverse the trees on the GPU (CUDA builds)
+  * \brief Leaves of the rows of a dense matrix, for RefitMany
+  * \param config Prediction parameters
+  * \param refit_config Refit parameters: a refit on the GPU gets its leaves from the CUDA predictor
   */
-  std::vector<int32_t> PredictLeafIndices(const void* data, int data_type, int32_t nrow, int32_t ncol,
-                                          int is_row_major, const Config& config, bool use_cuda,
-                                          int32_t* out_num_trees) const;
+  RefitLeaves PredictRefitLeaves(const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major,
+                                 const Config& config, const Config& refit_config) const;
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians);
 

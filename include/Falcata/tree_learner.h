@@ -110,6 +110,7 @@ class TreeLearner {
   */
   virtual Tree* FitBySharedLeaves(const Tree* old_tree, RefitLeaves* leaves, int tree_index,
                                   const score_t* gradients, const score_t* hessians) const {
+    CHECK(!leaves->columns.empty());
     return FitByExistingTree(old_tree, leaves->columns[tree_index], gradients, hessians);
   }
 

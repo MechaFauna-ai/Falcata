@@ -149,6 +149,11 @@ def test_target_containers():
         import pyarrow as pa  # noqa: PLC0415
 
         containers.append([pa.chunked_array([t[:100], t[100:]]) for t in _targets(y)])
+        flags = [pa.array(t > 0) for t in _targets(y)]
+        nulls = [pa.array(np.where(t > 0, t, 0), mask=t < 0, type=pa.float32()) for t in _targets(y)]
+        for arrow in (flags, nulls):
+            for a, b in zip(model.refit_many(X, arrow), [model.refit(X, t) for t in arrow], strict=True):
+                np.testing.assert_array_equal(a.predict(X), b.predict(X))
     except ImportError:
         pass
     for targets in containers:
@@ -234,16 +239,21 @@ def test_the_native_call_restores_the_label():
     np.testing.assert_array_equal(dataset.get_field("label"), y)
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("multi_target", [False, True])
 @pytest.mark.parametrize("fail", [False, True])
-def test_refitting_on_the_training_dataset_leaves_the_source_unchanged(fail):
+def test_refitting_on_the_training_dataset_leaves_the_source_unchanged(fail, multi_target, device):
     # the label is replaced on the Dataset the source trains on: its pending gradients must survive
     import ctypes  # noqa: PLC0415
 
     X, y = _data(800)
-    params = _params("cpu", trees_per_gradient=3)
+    params = _params(device, trees_per_gradient=3, feature_fraction=0.5)
+    if multi_target:
+        params.update(objective="multi_regression", num_class=2)
+    label = np.column_stack([y, -y]) if multi_target else y
 
     def train(refit):
-        dataset = flc.Dataset(X, y, params=params)
+        dataset = flc.Dataset(X, label, params=params)
         booster = flc.Booster(params, dataset)
         for i in range(8):
             if refit and i == 4:
@@ -257,7 +267,7 @@ def test_refitting_on_the_training_dataset_leaves_the_source_unchanged(fail):
                     ctypes.c_int32(len(X)),
                     ctypes.c_int32(leaves.shape[1]),
                     dataset._handle,
-                    b"objective=regression verbose=-1",
+                    f"objective=regression verbose=-1 device_type={device}".encode(),
                     (y * 2).ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                     ctypes.c_int32(1),
                     handles,

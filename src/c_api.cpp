@@ -1139,18 +1139,13 @@ namespace {
 /*! \brief Puts the label of a Dataset back at the end of a scope that replaces it */
 class LabelRestorer {
  public:
-  explicit LabelRestorer(Dataset* data)
-      : data_(data),
-        label_(data->metadata().label(), data->metadata().label() + data->metadata().label_size()),
-        has_non_finite_(data->metadata().has_non_finite_label()),
-        field_version_(data->field_version()) {}
+  explicit LabelRestorer(Dataset* data) : data_(data), field_version_(data->field_version()) {
+    data->StashLabel(&stash_);
+  }
 
   ~LabelRestorer() {
-    if (label_.empty()) {
-      return;
-    }
     try {
-      data_->RestoreLabel(label_, has_non_finite_, field_version_);
+      data_->RestoreLabel(&stash_, field_version_);
     } catch (const std::exception& ex) {
       Log::Warning("Could not restore the label of the Dataset: %s", ex.what());
     }
@@ -1161,9 +1156,8 @@ class LabelRestorer {
 
  private:
   Dataset* data_;
-  std::vector<label_t> label_;
-  bool has_non_finite_;
   uint64_t field_version_;
+  Falcata::Metadata::StashedLabel stash_;
 };
 
 }  // namespace
@@ -1842,12 +1836,8 @@ int FLC_BoosterRefitManyForMat(BoosterHandle handle,
   OMP_SET_NUM_THREADS(predict_config.num_threads);
   // a snapshot: the leaves and the refits must see the same trees if another thread trains the source meanwhile
   const auto source = reinterpret_cast<const Booster*>(handle)->Clone(0, -1);
-  int32_t num_trees = 0;
-  std::vector<int32_t> leaf_preds =
-      source->PredictLeafIndices(data, data_type, nrow, ncol, is_row_major, predict_config,
-                                 refit_config.device_type == std::string("cuda"), &num_trees);
-  Falcata::RefitLeaves leaves(leaf_preds.data(), static_cast<size_t>(nrow), static_cast<size_t>(num_trees));
-  std::vector<int32_t>().swap(leaf_preds);
+  Falcata::RefitLeaves leaves =
+      source->PredictRefitLeaves(data, data_type, nrow, ncol, is_row_major, predict_config, refit_config);
   auto refitted = source->RefitMany(p_train_data, parameters, &leaves, targets, num_targets);
   for (size_t t = 0; t < refitted.size(); ++t) {
     out_handles[t] = refitted[t].release();
