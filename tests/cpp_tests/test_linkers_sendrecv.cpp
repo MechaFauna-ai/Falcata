@@ -17,12 +17,20 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
 #include <future>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -30,27 +38,160 @@
 
 namespace {
 
-// a port nothing listens on right now
-int FreePort() {
-  const int fd = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in addr{};
-  addr.sin_family = AF_INET;
-  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  addr.sin_port = 0;
-  bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
-  socklen_t len = sizeof(addr);
-  getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
-  close(fd);
-  return ntohs(addr.sin_port);
+struct PortRange {
+  int begin;  // inclusive
+  int end;    // inclusive
+};
+
+struct ScopedFds {
+  std::vector<int> fds;
+  ~ScopedFds() {
+    for (const int fd : fds) {
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  }
+};
+
+int ReadUnprivilegedPortStart() {
+  std::ifstream file("/proc/sys/net/ipv4/ip_unprivileged_port_start");
+  int start = 1024;
+  if (file >> start) {
+    return std::max(1024, std::min(start, 65535));
+  }
+  return 1024;
+}
+
+std::vector<PortRange> NonEphemeralPortRanges() {
+  const int min_port = ReadUnprivilegedPortStart();
+  constexpr int kMaxPort = 65535;
+  std::ifstream file("/proc/sys/net/ipv4/ip_local_port_range");
+  int ephem_lo = 0;
+  int ephem_hi = 0;
+  if (!(file >> ephem_lo >> ephem_hi) || ephem_lo < 1 || ephem_hi > kMaxPort || ephem_lo > ephem_hi) {
+    return {};
+  }
+  std::vector<PortRange> ranges;
+  if (min_port < ephem_lo) {
+    ranges.push_back({min_port, ephem_lo - 1});
+  }
+  const int high_begin = std::max(min_port, ephem_hi + 1);
+  if (high_begin <= kMaxPort) {
+    ranges.push_back({high_begin, kMaxPort});
+  }
+  return ranges;
+}
+
+size_t TotalPorts(const std::vector<PortRange>& ranges) {
+  size_t total = 0;
+  for (const auto& r : ranges) {
+    total += static_cast<size_t>(r.end - r.begin + 1);
+  }
+  return total;
+}
+
+int PortAtIndex(const std::vector<PortRange>& ranges, size_t index) {
+  for (const auto& r : ranges) {
+    const size_t span = static_cast<size_t>(r.end - r.begin + 1);
+    if (index < span) {
+      return r.begin + static_cast<int>(index);
+    }
+    index -= span;
+  }
+  throw std::logic_error("Port index out of range");
+}
+
+size_t InitialCursor(size_t total) {
+  if (total == 0) {
+    return 0;
+  }
+  std::random_device rd;
+  const uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^
+                        static_cast<uint64_t>(getpid()) ^
+                        static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+  return static_cast<size_t>(seed % total);
+}
+
+int BindFreePort(const std::vector<PortRange>& ranges, size_t total, size_t* cursor, int* out_port) {
+  if (total == 0) {
+    // No ports lie outside ip_local_port_range; ask the kernel on INADDR_ANY to match TcpSocket::Bind.
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      throw std::runtime_error("socket() failed while choosing a test port: " + std::string(std::strerror(errno)));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = 0;
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      const int err = errno;
+      close(fd);
+      throw std::runtime_error("bind(0) failed while choosing a test port: " + std::string(std::strerror(err)));
+    }
+    socklen_t len = sizeof(addr);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+      const int err = errno;
+      close(fd);
+      throw std::runtime_error("getsockname() failed while choosing a test port: " + std::string(std::strerror(err)));
+    }
+    *out_port = ntohs(addr.sin_port);
+    return fd;
+  }
+  for (size_t tried = 0; tried < total; ++tried) {
+    const int port = PortAtIndex(ranges, *cursor);
+    *cursor = (*cursor + 1) % total;
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+      throw std::runtime_error("socket() failed while choosing a test port: " + std::string(std::strerror(errno)));
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+      *out_port = port;
+      return fd;
+    }
+    const int err = errno;
+    close(fd);
+    if (err != EADDRINUSE && err != EACCES) {
+      throw std::runtime_error("bind(" + std::to_string(port) + ") failed while choosing a test port: " +
+                               std::string(std::strerror(err)));
+    }
+  }
+  throw std::runtime_error("No free TCP port found outside ip_local_port_range");
+}
+
+// Unprivileged ports outside the kernel's ephemeral range that are all free on
+// 0.0.0.0 at once (matching TcpSocket::Bind, without SO_REUSEADDR). Holding
+// every probe socket until all ports are chosen keeps them distinct, and the
+// randomized monotonic cursor avoids stepping back into TIME_WAIT ports.
+std::vector<int> FreePorts(int count) {
+  static const std::vector<PortRange> kRanges = NonEphemeralPortRanges();
+  static const size_t kTotal = TotalPorts(kRanges);
+  static std::mutex kMutex;
+  static size_t kCursor = InitialCursor(kTotal);
+
+  std::lock_guard<std::mutex> lock(kMutex);
+  ScopedFds held;
+  std::vector<int> ports;
+  held.fds.reserve(count);
+  ports.reserve(count);
+  for (int i = 0; i < count; ++i) {
+    int port = 0;
+    held.fds.push_back(BindFreePort(kRanges, kTotal, &kCursor, &port));
+    ports.push_back(port);
+  }
+  return ports;
 }
 
 // n ranks of one job in this process, connected over loopback
 std::vector<std::unique_ptr<Falcata::Linkers>> MakeRanks(int n) {
-  std::vector<int> ports;
+  const std::vector<int> ports = FreePorts(n);
   std::string machines;
   for (int i = 0; i < n; ++i) {
-    ports.push_back(FreePort());
-    machines += (i ? ",127.0.0.1 " : "127.0.0.1 ") + std::to_string(ports.back());
+    machines += (i ? ",127.0.0.1 " : "127.0.0.1 ") + std::to_string(ports[i]);
   }
   auto make = [&machines, n](int port) {
     Falcata::Config config;
@@ -184,7 +325,8 @@ TEST(LinkersSendRecv, ExchangesBothWays) {
 // bad handshake (here: a connection announcing rank 99), so std::terminate
 // ended the process; the failure now reaches the Linkers constructor.
 TEST(LinkersSendRecv, BadHandshakeFailsTheSetup) {
-  const int p0 = FreePort(), p1 = FreePort();
+  const std::vector<int> ports = FreePorts(2);
+  const int p0 = ports[0], p1 = ports[1];
   Falcata::Config config;
   config.num_machines = 2;
   config.machines = "127.0.0.1 " + std::to_string(p0) + ",127.0.0.1 " + std::to_string(p1);
@@ -237,8 +379,9 @@ TEST(LinkersSendRecv, BadHandshakeFailsTheSetup) {
 // 125 s; run it with --gtest_also_run_disabled_tests --gtest_filter='*UnreachableHigherRank*'.
 TEST(LinkersSendRecv, DISABLED_UnreachableHigherRankIsAnError) {
   Falcata::Config config;
-  const int port = FreePort();
-  const int peer_port = FreePort();  // nothing listens there
+  const std::vector<int> ports = FreePorts(2);
+  const int port = ports[0];
+  const int peer_port = ports[1];  // nothing listens there
   config.num_machines = 2;
   config.machines = "127.0.0.1 " + std::to_string(port) + ",127.0.0.1 " + std::to_string(peer_port);
   config.local_listen_port = port;
@@ -257,11 +400,10 @@ TEST(LinkersSendRecv, DISABLED_UnreachableHigherRankIsAnError) {
 TEST(NetworkAllgather, EmptyBlockWithNullBuffer) {
   for (const int n : {2, 3, 4}) {  // recursive doubling (2, 4) and Bruck (3)
     SCOPED_TRACE(n);
-    std::vector<int> ports;
+    const std::vector<int> ports = FreePorts(n);
     std::string machines;
     for (int i = 0; i < n; ++i) {
-      ports.push_back(FreePort());
-      machines += (i ? ",127.0.0.1 " : "127.0.0.1 ") + std::to_string(ports.back());
+      machines += (i ? ",127.0.0.1 " : "127.0.0.1 ") + std::to_string(ports[i]);
     }
     // rank r sends r + 1 bytes of value r, except the last rank, which sends nothing from NULL
     std::vector<Falcata::comm_size_t> block_len(n), block_start(n, 0);
@@ -292,6 +434,38 @@ TEST(NetworkAllgather, EmptyBlockWithNullBuffer) {
     for (auto& rank : ranks) {
       EXPECT_EQ(rank.get(), expected);
     }
+  }
+}
+
+TEST(LinkersSendRecv, FreePortsAvoidEphemeralRangeAndBusyPorts) {
+  const std::vector<PortRange> ranges = NonEphemeralPortRanges();
+  const std::vector<int> ports = FreePorts(4);
+  ASSERT_EQ(ports.size(), 4u);
+  const std::unordered_set<int> seen(ports.begin(), ports.end());
+  EXPECT_EQ(seen.size(), 4u);
+  const int min_port = ReadUnprivilegedPortStart();
+  for (const int port : ports) {
+    EXPECT_GE(port, min_port);
+    EXPECT_LE(port, 65535);
+    if (!ranges.empty()) {
+      const bool outside_ephemeral = std::any_of(ranges.begin(), ranges.end(), [port](const PortRange& r) {
+        return port >= r.begin && port <= r.end;
+      });
+      EXPECT_TRUE(outside_ephemeral) << "port " << port << " is inside ip_local_port_range";
+    }
+  }
+  if (!ranges.empty()) {
+    const size_t total = TotalPorts(ranges);
+    size_t cursor = 0;
+    int busy_port = 0;
+    ScopedFds busy;
+    busy.fds.push_back(BindFreePort(ranges, total, &cursor, &busy_port));
+    // Point a fresh cursor back at busy_port's slot: BindFreePort must skip it.
+    size_t retry_cursor = (cursor + total - 1) % total;
+    int next_port = 0;
+    ScopedFds next;
+    next.fds.push_back(BindFreePort(ranges, total, &retry_cursor, &next_port));
+    EXPECT_NE(next_port, busy_port);
   }
 }
 
