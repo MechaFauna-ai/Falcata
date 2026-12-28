@@ -21,6 +21,7 @@ inline constexpr uint32_t kSpecInSparsePruned = C_API_ENSEMBLE_SPEC_IN_SPARSE_PR
 inline constexpr uint32_t kSpecInMaskInteractions = C_API_ENSEMBLE_SPEC_IN_MASK_INTERACTIONS;
 inline constexpr uint32_t kSpecInHasTargetTransform = C_API_ENSEMBLE_SPEC_IN_HAS_TARGET_TRANSFORM;
 inline constexpr uint32_t kSpecInLog1p = C_API_ENSEMBLE_SPEC_IN_LOG1P;
+inline constexpr uint32_t kSpecInSignedMagnitude = C_API_ENSEMBLE_SPEC_IN_SIGNED_MAGNITUDE;
 
 // Per-spec output classification flag bits for FLC_EnsembleClassifySpecs.
 inline constexpr uint32_t kSpecOutIsLinear = C_API_ENSEMBLE_SPEC_OUT_IS_LINEAR;
@@ -41,6 +42,7 @@ inline constexpr uint32_t kSpecOutLog1pInvalidRegSqrt = C_API_ENSEMBLE_SPEC_OUT_
 inline constexpr uint32_t kSpecOutLog1pInvalidObj = C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_OBJ;
 inline constexpr uint32_t kSpecOutUnsupportedParam = C_API_ENSEMBLE_SPEC_OUT_UNSUPPORTED_PARAM;
 inline constexpr uint32_t kSpecOutGroupTransformed = C_API_ENSEMBLE_SPEC_OUT_GROUP_TRANSFORMED;
+inline constexpr uint32_t kSpecOutGroupSignedMagnitude = C_API_ENSEMBLE_SPEC_OUT_GROUP_SIGNED_MAGNITUDE;
 
 // Base-params compatibility flag bits for FLC_EnsembleClassifySpecs.
 inline constexpr uint32_t kCompatDisallowGbdtPl = C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL;

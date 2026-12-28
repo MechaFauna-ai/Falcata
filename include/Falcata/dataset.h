@@ -1357,6 +1357,12 @@ class Dataset {
   /*! \brief Number of times the labels or weights were set (a subset of the changes field_version() counts) */
   inline uint64_t target_version() const { return target_version_; }
 
+  /*!
+  * \brief Undo the target_version() count of temporary labels and weights, once the original values are set again.
+  *        field_version() keeps counting: the values may be stored elsewhere now.
+  */
+  inline void RestoreTargetVersion(uint64_t target_version) { target_version_ = target_version; }
+
   FALCATA_EXPORT bool SetFloatField(const char* field_name, const float* field_data, data_size_t num_element);
 
   FALCATA_EXPORT bool SetDoubleField(const char* field_name, const double* field_data, data_size_t num_element);

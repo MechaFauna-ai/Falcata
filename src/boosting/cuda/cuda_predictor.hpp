@@ -265,6 +265,10 @@ void LaunchFillDoubleKernel(double* out, int64_t n, double value, cudaStream_t s
 void LaunchAddClippedScaledKernel(double* acc, const double* term, int64_t n, bool has_clip,
                                   double clip_lo, double clip_hi, double weight, bool has_acc,
                                   cudaStream_t stream);
+/*! \brief Add ``weight`` times the mean combined prediction of the ``num_pairs`` model pairs of each row. */
+void LaunchAddSignedMagnitudeKernel(double* acc, const double* size_raw, const double* direction_raw, int64_t n_rows,
+                                    int num_pairs, double weight, double cap, bool has_acc, cudaStream_t stream);
+
 void LaunchAddLog1pTermKernel(double* acc, const double* z_in, int64_t n_rows, double weight,
                               double smearing, double z_lo, double z_hi, bool has_acc,
                               cudaStream_t stream);

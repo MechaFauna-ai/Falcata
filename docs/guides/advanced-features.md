@@ -834,7 +834,7 @@ matrix for two kinds of models:
   sharing exact values, not the Shapley values of the input columns themselves, which TreeSHAP cannot compute.
 
 Composite models work when they are a weighted sum of tree models. There are no exact contributions for linear trees,
-sparse oblique splits, vector leaves, or composites with a clipped, log1p-target, RFF, neural or stacked part. Those
+sparse oblique splits, vector leaves, or composites with a clipped, log1p-target, signed-magnitude, RFF, neural or stacked part. Those
 raise `FalcataError`. For numeric input, a model-agnostic explainer works for all of them (SHAP's own code raises an
 error for string categories):
 

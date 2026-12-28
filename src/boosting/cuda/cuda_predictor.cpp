@@ -4,6 +4,7 @@
  */
 #include "cuda_predictor.hpp"
 #include "../composite_boosting.hpp"
+#include "../signed_magnitude.hpp"
 #include "../../io/cuda/cuda_cat_ctr_device.hpp"
 #include "../../io/cuda/cuda_feature_pool_device.hpp"
 #include "../../io/cuda/cuda_oblique_device.hpp"
@@ -3800,12 +3801,18 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
   const bool need_in_buf = (!req.on_device || need_pad);
   const size_t in_row_bytes = need_in_buf ? (std::max<size_t>(1, static_cast<size_t>(effective_in_cols)) * elem) : size_t(0);
   const size_t out_row_bytes = (req.on_device || req.out_on_device) ? size_t(0) : (static_cast<size_t>(C) * sizeof(double));
-  const size_t tmp_width = static_cast<size_t>(std::max(C, K_l2));
+  // widest signed magnitude term: its two heads each write one value per model pair
+  int signed_pairs = 0;
+  for (const auto& st : comp->hybrid_signed_terms()) {
+    if (st.weight != 0.0) signed_pairs = std::max(signed_pairs, st.size->NumberOfClasses());
+  }
+  const size_t tmp_width = static_cast<size_t>(std::max({C, K_l2, signed_pairs}));
   const size_t tmp_row_bytes = tmp_width * sizeof(double);
   const size_t l2_row_bytes = (kind == CompositeKind::kL2ResidualStack)
                                   ? (sizeof(double) + static_cast<size_t>(l2_width) * sizeof(float) + sizeof(double))
                                   : size_t(0);
-  const size_t row_bytes = std::max<size_t>(1, in_row_bytes + out_row_bytes + tmp_row_bytes + l2_row_bytes);
+  const size_t row_bytes = std::max<size_t>(1, in_row_bytes + out_row_bytes + tmp_row_bytes + l2_row_bytes +
+                                                        static_cast<size_t>(signed_pairs) * sizeof(double));
 
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
@@ -3841,6 +3848,11 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
     d_out_buf.ResizeDiscard(out_elems_chunk);
   }
   CUDAVector<double> d_tmp_buf(std::max<size_t>(1, static_cast<size_t>(chunk_rows) * tmp_width));
+
+  CUDAVector<double> d_direction_buf;
+  if (signed_pairs > 0) {
+    d_direction_buf.ResizeDiscard(static_cast<size_t>(chunk_rows) * static_cast<size_t>(signed_pairs));
+  }
 
   // L2 metadata buffers (allocated only for kL2ResidualStack).
   CUDAVector<double> d_l2_weights;
@@ -4076,6 +4088,37 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
         has_acc = true;
       }
 
+      for (const auto& st : comp->hybrid_signed_terms()) {
+        if (st.weight == 0.0) continue;
+        const int pairs = st.size->NumberOfClasses();
+        eval_sub_gbdt(st.size.get(), chunk_d_in, req.data_type, nr, chunk_cols, chunk_rs, chunk_cs,
+                      d_tmp_buf.RawData(), count_forest);
+        eval_sub_gbdt(st.direction.get(), chunk_d_in, req.data_type, nr, chunk_cols, chunk_rs, chunk_cs,
+                      d_direction_buf.RawData(), count_forest);
+        if (req.deterministic) {
+          // as for log1p: device tanh can differ from the host's in the last bit
+          const size_t n_vals = static_cast<size_t>(nr) * static_cast<size_t>(pairs);
+          std::vector<double> h_heads(2 * n_vals);
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_heads.data(), d_tmp_buf.RawData(), n_vals * sizeof(double),
+                                               cudaMemcpyDeviceToHost, stream));
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_heads.data() + n_vals, d_direction_buf.RawData(),
+                                               n_vals * sizeof(double), cudaMemcpyDeviceToHost, stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          h_term_out.resize(static_cast<size_t>(nr));
+          AddSignedMagnitudeTerm(h_heads.data(), h_heads.data() + n_vals, nr, pairs, st.weight, st.magnitude_cap,
+                                 /*has_acc=*/false, h_term_out.data());
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(d_tmp_buf.RawData(), h_term_out.data(),
+                                               static_cast<size_t>(nr) * sizeof(double),
+                                               cudaMemcpyHostToDevice, stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          LaunchAddClippedScaledKernel(chunk_d_out, d_tmp_buf.RawData(), nr, false, 0.0, 0.0, 1.0, has_acc, stream);
+        } else {
+          LaunchAddSignedMagnitudeKernel(chunk_d_out, d_tmp_buf.RawData(), d_direction_buf.RawData(), nr, pairs,
+                                         st.weight, st.magnitude_cap, has_acc, stream);
+        }
+        has_acc = true;
+      }
+
       auto gather_f32_to_host = [&](const std::vector<int32_t>& cols) {
         const int32_t d = static_cast<int32_t>(cols.size());
         h_f32_x.resize(static_cast<size_t>(nr) * static_cast<size_t>(d));
@@ -4238,7 +4281,7 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
     }
   }
   const int64_t parent_scratch_bytes =
-      VectorBytes(d_in_buf) + VectorBytes(d_out_buf) + VectorBytes(d_tmp_buf) +
+      VectorBytes(d_in_buf) + VectorBytes(d_out_buf) + VectorBytes(d_tmp_buf) + VectorBytes(d_direction_buf) +
       VectorBytes(d_l2_weights) + VectorBytes(d_l2_top_cols) + VectorBytes(d_l2_z_l1) +
       VectorBytes(d_l2_meta) + VectorBytes(d_l2_delta) + VectorBytes(d_class_intercepts) +
       VectorBytes(d_rff_cols) + VectorBytes(d_rff_mu) + VectorBytes(d_rff_inv_sd) +

@@ -970,6 +970,9 @@ class GBDT : public GBDTBase {
 
   bool IsLinear() const override { return linear_tree_; }
 
+  /*! \brief Objectives of the members of a strided merge, which drops them; kept in memory only, not saved */
+  const std::vector<std::string>& StridedMemberObjectives() const { return strided_member_objectives_; }
+
   std::string ObjectiveString() const {
     return (objective_function_ != nullptr) ? objective_function_->ToString() : std::string();
   }
@@ -1581,6 +1584,7 @@ class GBDT : public GBDTBase {
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;
+  std::vector<std::string> strided_member_objectives_;
   /*! \brief loaded from FALB without the structural-stats section */
   bool falb_without_stats_ = false;
   /*! \brief loaded from FALB without the diagnostics section: every split_gain reads 0 */

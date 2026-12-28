@@ -21,6 +21,7 @@ from .basic import (
     _c_str,
     _ConfigAliases,
     _has_metal_predictor,
+    _link_scale_offset,
     _log_info,
     _param_dict_to_str,
     _resolve_device_type,
@@ -69,6 +70,7 @@ from .libpath import _LIB
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool, compute_missing_summary
 from .rff_kernel import RFFKernelModel
+from .signed_magnitude import SignedMagnitude, train_signed_magnitude
 
 __all__ = [
     "ModelSpec",
@@ -124,6 +126,9 @@ class ModelSpec:
         Train this family with ``objective="cross_entropy"`` on labels that are probabilities in
         ``[0, 1]``. ``None`` (the default) follows ``DiverseEnsemble(soft_labels=...)``. The families
         of an ensemble share one target, so all of them must agree.
+    signed_magnitude : SignedMagnitude or bool, optional
+        Train a two-model signed regression candidate: an L2 model of ``|y|`` times a ``cross_entropy``
+        model of the direction weighted by ``|y|``. ``True`` uses the default options.
     """
 
     name: str
@@ -139,8 +144,21 @@ class ModelSpec:
     mask_interactions: bool = False
     soft_labels: Optional[bool] = None
     target_transform_params: Optional[Dict[str, float]] = None
+    signed_magnitude: Union[SignedMagnitude, bool, None] = None
 
     def __post_init__(self) -> None:
+        if self.signed_magnitude is True:
+            self.signed_magnitude = SignedMagnitude()
+        elif self.signed_magnitude is False:
+            self.signed_magnitude = None
+        if self.signed_magnitude is not None:
+            if not isinstance(self.signed_magnitude, SignedMagnitude):
+                raise TypeError(
+                    "ModelSpec.signed_magnitude must be a SignedMagnitude, a bool or None, "
+                    f"got {type(self.signed_magnitude).__name__}"
+                )
+            if self.rows is not None or self.tomek or self.target_transform is not None:
+                raise ValueError("ModelSpec.signed_magnitude does not support rows, tomek or target_transform")
         if self.rows is not None and not isinstance(self.rows, (BalancedRUS, BalancedROS, Subsample, Bootstrap)):
             raise TypeError(
                 f"ModelSpec.rows must be BalancedRUS, BalancedROS, Subsample, Bootstrap or None, "
@@ -399,6 +417,7 @@ _SPEC_IN_SPARSE_PRUNED = 1 << 3
 _SPEC_IN_MASK_INTERACTIONS = 1 << 4
 _SPEC_IN_HAS_TARGET_TRANSFORM = 1 << 5
 _SPEC_IN_LOG1P = 1 << 6
+_SPEC_IN_SIGNED_MAGNITUDE = 1 << 7
 
 _SPEC_OUT_IS_LINEAR = 1 << 0
 _SPEC_OUT_IS_SPARSE_OBLIQUE = 1 << 1
@@ -417,6 +436,7 @@ _SPEC_OUT_SIGMOID_MISMATCH = 1 << 13
 _SPEC_OUT_LOG1P_INVALID_REG_SQRT = 1 << 14
 _SPEC_OUT_LOG1P_INVALID_OBJ = 1 << 15
 _SPEC_OUT_GROUP_TRANSFORMED = 1 << 16
+_SPEC_OUT_GROUP_SIGNED_MAGNITUDE = 1 << 17
 _SPEC_OUT_UNSUPPORTED_PARAM = 1 << 18
 
 _COMPAT_DISALLOW_GBDT_PL = 1 << 0
@@ -533,6 +553,7 @@ def _classify_specs_native(
                 | (_SPEC_IN_MASK_INTERACTIONS if sp.mask_interactions else 0)
                 | (_SPEC_IN_HAS_TARGET_TRANSFORM if sp.target_transform is not None else 0)
                 | (_SPEC_IN_LOG1P if sp.target_transform == "log1p" else 0)
+                | (_SPEC_IN_SIGNED_MAGNITUDE if getattr(sp, "signed_magnitude", None) is not None else 0)
                 for sp in specs
             ],
             dtype=np.uint32,
@@ -782,6 +803,11 @@ def _has_alt_regression_objective(sp: "ModelSpec", base_params: Dict[str, Any], 
     """Return True if a regression ModelSpec overrides ``objective`` away from ``base_params`` (via C++)."""
     _, _, sflags, _ = _classify_specs_native([sp], base_params, task=task)
     return bool(int(sflags[0]) & _SPEC_OUT_HAS_ALT_REG_OBJ)
+
+
+def _host_or_device_f64(pred: Any) -> Any:
+    """Return a device array (the answer to a device input) as it is, anything else as float64 NumPy."""
+    return pred if hasattr(pred, "__cuda_array_interface__") else np.asarray(pred, dtype=np.float64)
 
 
 def _validate_hybrid_predict_kwargs(kwargs: Dict[str, Any], *, context: str) -> None:
@@ -2500,6 +2526,11 @@ class DiverseEnsemble:
         self.link_target_boosters_: List[Tuple[Booster, float, Optional[Tuple[float, float]]]] = []
         self._link_target_only_intercept: float = 0.0
         self._is_intercept_only_link_: bool = False
+        # Signed magnitude candidates: one two-model composite Booster per spec index.
+        self._signed_models_: Dict[int, Booster] = {}
+        self.signed_magnitude_boosters_: List[Tuple[Booster, float]] = []
+        self._signed_only_intercept_ = 0.0
+        self._l2_signed_entries: List[Tuple[int, Booster]] = []
         self._hybrid_booster_: Optional[Booster] = None
         self._train_pandas_categorical_: Optional[List[List[Any]]] = None
         self.feature_names_: Optional[List[str]] = None
@@ -3133,6 +3164,23 @@ class DiverseEnsemble:
         self.tomek_rows_removed_ = int(np.sum(keep == 0))
         return keep, exempt
 
+    def _attach_feature_pools(self, bst: Booster, *, zero_oblique: bool) -> None:
+        """Embed the fitted feature pools, so that ``bst`` accepts raw input columns."""
+        na_blocks = int(self.na_summary_blocks_)
+        if self.oblique_pool_ is not None or na_blocks > 0:
+            bst.set_oblique_pool(
+                self.oblique_pool_,
+                num_raw_features=self._n_after_fp_features,
+                raw_col_indices=self._oblique_raw_col_indices,
+                zero_terms=(self.oblique_pool_ is not None and zero_oblique),
+                na_summary_blocks=na_blocks,
+                na_raw_limit=int(self._n_raw_features or 0) if na_blocks > 0 else 0,
+            )
+        if self.feature_pool_ is not None:
+            bst.set_feature_pool(self.feature_pool_)
+        if self.cat_ctr_pool_ is not None:
+            bst.set_cat_ctr_pool(self.cat_ctr_pool_)
+
     def _prepare_group_c_arrays(
         self,
         group_indices: List[int],
@@ -3746,6 +3794,7 @@ class DiverseEnsemble:
         self.target_skewness_ = None
         self.skewed_target_applied_ = False
         self._log_target_params = {}
+        self._signed_models_ = {}
         reg_y_min = 0.0
         reg_huber_alpha = 1.0
         reg_rec_log1p = False
@@ -3936,11 +3985,25 @@ class DiverseEnsemble:
             isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek for sp in self.specs_
         ):
             raise ValueError("BalancedRUS / BalancedROS / tomek specs require task='binary'")
+        for sp in self.specs_:
+            sp.__post_init__()  # specs are mutable, so check them again
         _, _, spec_flags_all, _ = _classify_specs_native(
             self.specs_, base_params, task=self.task, default_device_type=self.effective_device_type_
         )
         for sp, sf in zip(self.specs_, spec_flags_all, strict=True):
-            _target_transform_values(sp)  # specs are mutable, so check again what __post_init__ checked
+            if sp.signed_magnitude is not None:
+                if self.task != "regression":
+                    raise ValueError(f"Spec {sp.name!r} with signed_magnitude requires task='regression'")
+                if int(sf) & (_SPEC_OUT_IS_LINEAR | _SPEC_OUT_IS_SPARSE_OBLIQUE | _SPEC_OUT_LOG1P_INVALID_OBJ):
+                    raise ValueError(
+                        f"Spec {sp.name!r} with signed_magnitude needs the L2 regression objective and does not "
+                        "support linear_tree or split_axis='sparse_oblique'."
+                    )
+                if int(sf) & _SPEC_OUT_UNSUPPORTED_PARAM:
+                    raise ValueError(
+                        f"Spec {sp.name!r} with signed_magnitude does not support model_shrink_rate, nesterov, reg_sqrt, "
+                        "monotone_constraints, boosting='rf' or tree_mode='vector_leaf'."
+                    )
             if sp.target_transform is not None:
                 sfi = int(sf)
                 if self.task != "regression":
@@ -4233,6 +4296,7 @@ class DiverseEnsemble:
         alt_obj_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_ALT_OBJ]
         non_linear_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_NON_LINEAR]
         transformed_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_TRANSFORMED]
+        signed_indices = [i for i, sf in enumerate(spec_flags_all) if int(sf) & _SPEC_OUT_GROUP_SIGNED_MAGNITUDE]
 
         ds_params = dict(base_params)
         ds_cat_feature: Any = "auto"
@@ -4295,7 +4359,7 @@ class DiverseEnsemble:
         ds_unified: Optional[Dataset] = None
         sparse_mask: Optional[np.ndarray] = None
 
-        if non_linear_indices or alt_obj_indices or transformed_indices:
+        if non_linear_indices or alt_obj_indices or transformed_indices or signed_indices:
             t_ds = time.perf_counter()
             ds_unified = Dataset(
                 X_train_unified,
@@ -4465,7 +4529,14 @@ class DiverseEnsemble:
             and self._n_after_ctr_features > self._n_raw_features
             and self.nfold_ >= 2
             and min_tr_n_nc >= 2
-            and (non_linear_indices or alt_obj_indices or transformed_indices or log1p_indices or linear_indices)
+            and (
+                non_linear_indices
+                or alt_obj_indices
+                or transformed_indices
+                or signed_indices
+                or log1p_indices
+                or linear_indices
+            )
         )
         want_nested_ctr = nested_ctr_eligible and (
             self.cat_ctr_nested is True
@@ -4485,7 +4556,7 @@ class DiverseEnsemble:
             n_ctr_end = int(self._n_after_ctr_features)
             eff_inner_k = min(8, max(2, min_tr_n_nc // 2))
             need_fold_X_for_extra = bool(log1p_indices or linear_indices)
-            need_fold_ds_unified = bool(non_linear_indices or alt_obj_indices or transformed_indices)
+            need_fold_ds_unified = bool(non_linear_indices or alt_obj_indices or transformed_indices or signed_indices)
             nested_fold_datasets = [] if need_fold_ds_unified else None
             nested_fold_X = [] if need_fold_X_for_extra else None
             ctr_cols_names = self.cat_ctr_pool_.ctr_feature_names_
@@ -4737,6 +4808,7 @@ class DiverseEnsemble:
                 transformed_indices = [old_to_new[i] for i in transformed_indices if i in old_to_new]
                 log1p_indices = [old_to_new[i] for i in log1p_indices if i in old_to_new]
                 linear_indices = [old_to_new[i] for i in linear_indices if i in old_to_new]
+                signed_indices = [old_to_new[i] for i in signed_indices if i in old_to_new]
                 if spec_feature_masks is not None:
                     spec_feature_masks = {
                         old_to_new[old_i]: mask for old_i, mask in spec_feature_masks.items() if old_i in old_to_new
@@ -4809,13 +4881,20 @@ class DiverseEnsemble:
                 nt_reserve_s = min(nt_res_cap, nt_res_frac * eff_time_limit)
         downstream_reserve_s = tail_reserve_s
         if fit_deadline is not None and eff_time_limit is not None:
-            if alt_obj_indices or transformed_indices or log1p_indices or linear_indices or sparse_oblique_indices:
+            if (
+                alt_obj_indices
+                or transformed_indices
+                or signed_indices
+                or log1p_indices
+                or linear_indices
+                or sparse_oblique_indices
+            ):
                 downstream_reserve_s += min(15.0, 0.08 * eff_time_limit)
             downstream_reserve_s += nt_reserve_s
             downstream_reserve_s = min(downstream_reserve_s, 0.40 * eff_time_limit)
 
         def _has_any_trained_family() -> bool:
-            return any(
+            return bool(self._signed_models_) or any(
                 len(bsts) >= self.nfold_ and all(b.num_trees() > 0 for b in bsts) for bsts in self.family_boosters_
             )
 
@@ -5083,6 +5162,42 @@ class DiverseEnsemble:
                 self._log_target_params.update(duan_map)
                 if log_truncated:
                     self.time_limit_reached_ = True
+
+        for pos_sm, si in enumerate(signed_indices):
+            sm_budget = _resolve_group_budget(tail_reserve_s, 0.5, skip_if_has_any=True)
+            if sm_budget is None:
+                break
+            assert ds_unified is not None
+            sm_opts = self.specs_[si].signed_magnitude
+            assert isinstance(sm_opts, SignedMagnitude)
+            sm_tl, sm_fids_list, sm_truncated = sm_budget
+            sm_heads, sm_oof, sm_stats = train_signed_magnitude(
+                ds_unified,
+                sm_fids_list,
+                sm_opts,
+                self._prepare_group_c_arrays([si], ds_unified, base_params, spec_feature_masks=spec_feature_masks),
+                nfold=int(self.nfold_),
+                num_boost_round=self.num_boost_round,
+                early_stopping_rounds=self.early_stopping_rounds,
+                seed=self.seed,
+                time_limit=(sm_tl / (len(signed_indices) - pos_sm)) if sm_tl is not None else None,
+                fold_datasets=nested_fold_datasets,
+                repeat_use_nested=[f_r is fids for f_r in sm_fids_list] if nested_fold_datasets is not None else None,
+            )
+            if sm_truncated or sm_stats.pop("time_limit_reached"):
+                self.time_limit_reached_ = True
+            sm_stats.pop("time_limit_reached", None)
+            oof_raw[:, si] = sm_oof
+            self.family_stats_[si] = {
+                "name": self.specs_[si].name,
+                "signed_magnitude": True,
+                "oblique": bool(self.specs_[si].oblique),
+                **sm_stats,
+            }
+            if sm_heads is not None:
+                for head in sm_heads:
+                    self._attach_feature_pools(head, zero_oblique=not self.specs_[si].oblique)
+                self._signed_models_[si] = Booster.create_signed_magnitude(*sm_heads, magnitude_cap=sm_opts.cap)
 
         if sparse_oblique_indices:
             if has_cats:
@@ -5644,7 +5759,10 @@ class DiverseEnsemble:
         if eff_time_limit is not None and m_total > 0:
             nt_idx_set = set(self._neural_spec_indices_)
             is_non_tree_arr = np.ascontiguousarray(
-                [1 if (si == self._rff_spec_idx_ or si in nt_idx_set) else 0 for si in range(m_total)],
+                [
+                    1 if (si == self._rff_spec_idx_ or si in nt_idx_set or si in self._signed_models_) else 0
+                    for si in range(m_total)
+                ],
                 dtype=np.uint8,
             )
             offsets_list = [0]
@@ -5702,6 +5820,9 @@ class DiverseEnsemble:
                 )
                 self._log_target_params = {
                     old_to_compact[k]: v for k, v in self._log_target_params.items() if k in old_to_compact
+                }
+                self._signed_models_ = {
+                    old_to_compact[k]: v for k, v in self._signed_models_.items() if k in old_to_compact
                 }
                 self._rff_spec_idx_ = (
                     old_to_compact[self._rff_spec_idx_]
@@ -5776,6 +5897,7 @@ class DiverseEnsemble:
             or bool(self.log_target_boosters_)
             or bool(self.link_target_boosters_)
             or bool(self._is_intercept_only_link_)
+            or bool(self.signed_magnitude_boosters_)
             or self.rff_weight_ != 0.0
             or self.neural_weight_ != 0.0
         )
@@ -5993,7 +6115,7 @@ class DiverseEnsemble:
             return None
         return out_inner, int(out_nfold.value)
 
-    def _clone_for_nested_l2(self, *, inner_nfold: int) -> "DiverseEnsemble":
+    def _clone_for_nested_l2(self, *, inner_nfold: int, tr_idx: np.ndarray) -> "DiverseEnsemble":
         """Build an unfitted inner DiverseEnsemble for one outer fold of nested L2 evaluation.
 
         Intentionally uses ``time_limit=None`` so inner fold F's pipeline (including
@@ -6001,6 +6123,9 @@ class DiverseEnsemble:
         outer training or earlier folds took under fold F's labels.
         """
         specs_copy = copy.deepcopy(self.specs_input) if self.specs_input is not None else None
+        for sp in specs_copy or ():
+            if isinstance(sp.signed_magnitude, SignedMagnitude):
+                sp.signed_magnitude = sp.signed_magnitude.take(tr_idx)
         inner_parse_dt: Union[str, bool] = (
             False if (self.parse_datetimes == "auto" and self.compression is not None) else self.parse_datetimes
         )
@@ -6129,7 +6254,7 @@ class DiverseEnsemble:
                 )
                 return
             inner_fids, inner_nfold = inner_split
-            inner = self._clone_for_nested_l2(inner_nfold=inner_nfold)
+            inner = self._clone_for_nested_l2(inner_nfold=inner_nfold, tr_idx=tr_idx)
             try:
                 inner.fit(X_tr, y_tr, fold_ids=inner_fids, alphas=alphas, groups=groups_tr)
             except (FalcataError, ValueError) as exc:
@@ -6271,6 +6396,8 @@ class DiverseEnsemble:
             gain_bst = self.log_target_boosters_[0][0]
         if gain_bst is None and self.link_target_boosters_:
             gain_bst = self.link_target_boosters_[0][0]
+        if gain_bst is None and self.signed_magnitude_boosters_:
+            gain_bst = self.signed_magnitude_boosters_[0][0]
         if gain_bst is not None and self._n_raw_features is not None and self._n_raw_features > 0:
             cat_set = {int(c) for c in cat_indices if int(c) >= 0}
             if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
@@ -6480,6 +6607,7 @@ class DiverseEnsemble:
         linear_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
         log_entries: List[Tuple[int, List[Tuple[Booster, float, float, float]]]] = []
         link_l2_entries: List[Tuple[int, Booster, Optional[Tuple[float, float]]]] = []
+        signed_l2_entries: List[Tuple[int, Booster]] = []
         rff_pos: Optional[int] = None
         neural_pos: Optional[int] = None
         neural_l2_entries: List[Tuple[int, List[NeuralTabularModel]]] = []
@@ -6493,6 +6621,10 @@ class DiverseEnsemble:
                 if neural_pos is None:
                     neural_pos = pos
                 neural_l2_entries.append((pos, nt_zoo_map[idx]))
+                continue
+            if idx in self._signed_models_:
+                signed_l2_entries.append((pos, self._signed_models_[idx]))
+                total_l1_trees += int(self.family_stats_[idx]["effective_trees"])
                 continue
             sp_i = self.specs_[idx]
             folds_b = self.family_boosters_[idx]
@@ -6590,7 +6722,12 @@ class DiverseEnsemble:
             strided_members=False,
         )
         is_hybrid_l2 = bool(
-            linear_entries or log_entries or link_l2_entries or rff_pos is not None or neural_l2_entries
+            linear_entries
+            or log_entries
+            or link_l2_entries
+            or rff_pos is not None
+            or neural_l2_entries
+            or signed_l2_entries
         )
         self.l1_strided_booster_ = l1_strided
         self.l2_booster_ = l2_merged
@@ -6603,6 +6740,7 @@ class DiverseEnsemble:
         self._l2_linear_entries = linear_entries
         self._l2_log_entries = log_entries
         self._l2_link_entries = link_l2_entries
+        self._l2_signed_entries = signed_l2_entries
         self._l2_rff_pos = rff_pos
         self._l2_neural_pos = neural_pos
         self._l2_neural_entries = neural_l2_entries
@@ -6722,6 +6860,7 @@ class DiverseEnsemble:
         self._l2_linear_entries = []
         self._l2_log_entries = []
         self._l2_link_entries = []
+        self._l2_signed_entries = []
         self._l2_rff_pos = None
         self._l2_neural_pos = None
         self._l2_neural_entries = []
@@ -6731,6 +6870,8 @@ class DiverseEnsemble:
         self.link_target_boosters_ = []
         self._link_target_only_intercept = 0.0
         self._is_intercept_only_link_ = False
+        self.signed_magnitude_boosters_ = []
+        self._signed_only_intercept_ = 0.0
         self.rff_weight_ = 0.0
         self._rff_only_intercept_ = 0.0
         self.neural_weight_ = 0.0
@@ -6863,6 +7004,7 @@ class DiverseEnsemble:
             or (self.task == "regression" and has_linear_spec)
             or has_rff_candidate
             or has_neural_candidate
+            or bool(self._signed_models_)
         )
 
         # Single-launch native C++ selection + binary threshold optimization + pruned Booster merge
@@ -6986,6 +7128,11 @@ class DiverseEnsemble:
                         if wf != 0.0:
                             w_nt = (wf / sig_scale) if (self.task == "binary" and sig_scale != 1.0) else wf
                             raw_nt_entries.append((idx, nt_zoo_map[idx], w_nt))
+                        continue
+                    if idx in self._signed_models_:
+                        if wf != 0.0:
+                            self.signed_magnitude_boosters_.append((self._signed_models_[idx], wf))
+                            selected_trees += int(self.family_stats_[idx]["effective_trees"])
                         continue
                     if wf == 0.0 or not self.family_boosters_[idx]:
                         continue
@@ -7115,6 +7262,7 @@ class DiverseEnsemble:
                         and folded_b == 0.0
                         and self.rff_weight_ == 0.0
                         and self.neural_weight_ == 0.0
+                        and not self.signed_magnitude_boosters_
                     ):
                         # Exact single-family non-linear link Booster (e.g. selector='best'):
                         # keep single-Booster fast path.
@@ -7126,6 +7274,8 @@ class DiverseEnsemble:
                     self._rff_only_intercept_ = folded_b
                 elif self.neural_weight_ != 0.0:
                     self._neural_only_intercept_ = folded_b
+                elif self.signed_magnitude_boosters_:
+                    self._signed_only_intercept_ = folded_b
                 else:
                     # Intercept-only constant Booster (e.g., constant labels with split-merge families).
                     tmpl_bst = next(
@@ -7150,6 +7300,12 @@ class DiverseEnsemble:
                         # Never fold a response-scale constant intercept into a non-identity link Booster.
                         self._link_target_only_intercept = folded_b
                         self._is_intercept_only_link_ = True
+                    elif self._signed_models_:
+                        # Only signed members exist: keep one at weight 0 for its feature schema.
+                        tmpl = next(iter(self._signed_models_.values()))
+                        constant = Booster._add_signed_magnitude_terms(None, [(tmpl, 0.0)], 0.0, None)
+                        self.signed_magnitude_boosters_ = [(constant, 0.0)]
+                        self._signed_only_intercept_ = folded_b
             if self.selected_uses_oblique_:
                 self.oblique_booster_ = self.unified_booster_
             else:
@@ -7170,6 +7326,11 @@ class DiverseEnsemble:
             if idx in nt_zoo_map:
                 if w != 0.0:
                     nonraw_nt_entries.append((idx, nt_zoo_map[idx], w))
+                continue
+            if idx in self._signed_models_:
+                if w != 0.0:
+                    self.signed_magnitude_boosters_.append((self._signed_models_[idx], w))
+                    selected_trees += int(self.family_stats_[idx]["effective_trees"])
                 continue
             if w == 0.0 or not self.family_boosters_[idx]:
                 continue
@@ -7268,7 +7429,8 @@ class DiverseEnsemble:
         has_rff = rff_m is not None and rff_w != 0.0
         nt_entries = self._get_selected_neural_entries()
         has_nt = bool(nt_entries)
-        if not log_bsts and not has_rff and not has_nt:
+        signed_bsts = self.signed_magnitude_boosters_
+        if not log_bsts and not has_rff and not has_nt and not signed_bsts:
             return None
 
         n_raw = getattr(self, "_n_raw_features", None)
@@ -7279,6 +7441,8 @@ class DiverseEnsemble:
                 n_raw = int(lin_bst.num_feature())
             elif log_bsts:
                 n_raw = int(log_bsts[0][0].num_feature())
+            elif signed_bsts:
+                n_raw = int(signed_bsts[0][0].num_feature())
             else:
                 return None
 
@@ -7329,7 +7493,7 @@ class DiverseEnsemble:
         # Do not fail fit()/select() when term/class counts exceed the FLCC v2 export caps;
         # leave _hybrid_booster_ = None so Python fallback remains usable.
         nc_eff = int(getattr(self, "num_class_", 1)) if self.task == "multiclass" else 1
-        if len(log_bsts) > 256 or len(neural_terms) > 256 or nc_eff > 64:
+        if len(log_bsts) > 256 or len(neural_terms) > 256 or len(signed_bsts) > 256 or nc_eff > 64:
             return None
 
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
@@ -7338,6 +7502,8 @@ class DiverseEnsemble:
         if unified is None and lin_bst is None:
             if self.task == "multiclass":
                 class_intercepts = self.class_intercepts_
+            elif not log_bsts and not has_rff and not has_nt:
+                scalar_intercept = float(self._signed_only_intercept_)
             else:
                 scalar_intercept = (
                     float(getattr(self, "_log_target_only_intercept", 0.0))
@@ -7363,7 +7529,7 @@ class DiverseEnsemble:
             is_bin = False
 
         pcat_fallback = getattr(self, "_train_pandas_categorical_", None)
-        if unified is not None or lin_bst is not None or log_bsts:
+        if unified is not None or lin_bst is not None or log_bsts or signed_bsts:
             pcat_arg = None
         else:
             if pcat_fallback is None:
@@ -7410,6 +7576,7 @@ class DiverseEnsemble:
             rff_col_indices=rff_pos if has_rff else None,
             neural_terms=neural_terms,
             neural_group_ids=neural_group_ids if neural_terms else None,
+            signed_magnitude_terms=signed_bsts,
             scalar_intercept=scalar_intercept,
             class_intercepts=class_intercepts,
             temperature=1.0,
@@ -7434,9 +7601,11 @@ class DiverseEnsemble:
     def _can_use_native_hybrid_predict(self, X: Any, kwargs: Optional[Dict[str, Any]] = None) -> bool:
         """Check whether X can be passed directly to the native C++ CompositeBoosting hybrid Booster."""
         if _is_scipy_spmatrix(X):
-            return False
+            # Tree terms take sparse rows; RFF and neural terms do not.
+            return bool(self.signed_magnitude_boosters_) and self.rff_weight_ == 0.0 and self.neural_weight_ == 0.0
         kw = kwargs or {}
-        if self._has_cuda_hybrid_preference(X, kw):
+        # The composite runs on CUDA too; older kinds of hybrids keep the path they had.
+        if self._has_cuda_hybrid_preference(X, kw) and not self.signed_magnitude_boosters_:
             return False
         if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
             # If DataFrame columns are reordered relative to training (and validate_features is False),
@@ -7503,7 +7672,7 @@ class DiverseEnsemble:
         if getattr(self, "l2_applied_", False) and l2_bst is not None:
             if getattr(self, "_l2_is_hybrid_", False):
                 raise FalcataError(
-                    "Hybrid L2 residual stacker includes linear_tree, log1p, RFF, or TabM neural members "
+                    "Hybrid L2 residual stacker includes linear_tree, log1p, signed_magnitude, RFF, or TabM neural members "
                     "and cannot be collapsed into a single pure-tree Booster; use DiverseEnsemble.predict(X)."
                 )
             assert self.l1_strided_booster_ is not None
@@ -7547,6 +7716,11 @@ class DiverseEnsemble:
                 "DiverseEnsemble selected native TabM neural candidates without column positions "
                 "needed for native CompositeBoosting export."
             )
+        if self.signed_magnitude_boosters_:
+            raise FalcataError(
+                "DiverseEnsemble selected signed_magnitude members that could not be compiled into a native "
+                "CompositeBoosting Booster (at most 256 are supported)."
+            )
         lin_bst = getattr(self, "linear_booster_", None)
         if lin_bst is not None:
             sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
@@ -7582,7 +7756,7 @@ class DiverseEnsemble:
         of the columns derived from it, and half of its differences with other datetime columns.
 
         Raises ``FalcataError`` when the ensemble has no exact contributions: it selected linear-tree, log1p-target,
-        RFF or neural members, applied L2 stacking, or averages probabilities or ranks.
+        signed-magnitude, RFF or neural members, applied L2 stacking, or averages probabilities or ranks.
         """
         if getattr(self, "compressed_model_", None) is not None:
             raise FalcataError(
@@ -7621,6 +7795,7 @@ class DiverseEnsemble:
         rff_m = getattr(self, "rff_model_", None)
         rff_w = float(getattr(self, "rff_weight_", 0.0))
         has_rff = rff_m is not None and rff_w != 0.0
+        has_signed = bool(self.signed_magnitude_boosters_)
         nt_entries_comp = self._get_selected_neural_entries()
         nt_m = getattr(self, "neural_model_", None)
         nt_w = float(getattr(self, "neural_weight_", 0.0))
@@ -7628,7 +7803,7 @@ class DiverseEnsemble:
         if getattr(self, "l2_applied_", False) and getattr(self, "l2_booster_", None) is not None:
             if getattr(self, "_l2_is_hybrid_", False):
                 raise FalcataError(
-                    "Hybrid L2 residual stacker includes linear_tree, log1p, RFF, or TabM neural members "
+                    "Hybrid L2 residual stacker includes linear_tree, log1p, signed_magnitude, RFF, or TabM neural members "
                     "and does not support Booster compression; use DiverseEnsemble.predict(X) or meta_learner='linear'."
                 )
             assert self.l1_strided_booster_ is not None
@@ -7650,18 +7825,22 @@ class DiverseEnsemble:
                     n_surviving=len(self._l2_surviving_indices),
                 )
         elif (
-            (lin_bst is not None or log_bsts or has_rff or has_nt)
+            (lin_bst is not None or log_bsts or has_rff or has_nt or has_signed)
             and method == "auto"
             and self.selection_ is not None
             and self.selection_.prediction_space == "raw"
             and (
-                (lin_bst is not None and not log_bsts and not has_rff and not has_nt)
+                (lin_bst is not None and not log_bsts and not has_rff and not has_nt and not has_signed)
                 or getattr(self, "_hybrid_booster_", None) is not None
                 or self._build_hybrid_booster() is not None
             )
         ):
             auto_kw = {k: v for k, v in kwargs.items() if k != "X_sample"}
             self.compressed_model_ = _compress(self.to_booster(), method="auto", **auto_kw)
+        elif has_signed:
+            raise FalcataError(
+                f"Models with signed_magnitude members can only be compressed with method='auto', got {method!r}."
+            )
         elif (
             lin_bst is not None
             or log_bsts
@@ -7785,6 +7964,10 @@ class DiverseEnsemble:
         state.setdefault("_n_after_fp_features", state.get("_n_after_ctr_features"))
         state.setdefault("log_target_boosters_", [])
         state.setdefault("_log_target_params", {})
+        state.setdefault("_signed_models_", {})
+        state.setdefault("signed_magnitude_boosters_", [])
+        state.setdefault("_signed_only_intercept_", 0.0)
+        state.setdefault("_l2_signed_entries", [])
         state.setdefault("_log_target_only_intercept", 0.0)
         state.setdefault("link_target_boosters_", [])
         state.setdefault("_link_target_only_intercept", 0.0)
@@ -7893,11 +8076,30 @@ class DiverseEnsemble:
         """Predict using the compiled, pruned native Booster(s)."""
         if self.selection_ is None:
             raise FalcataError("DiverseEnsemble has not been fitted yet.")
+        has_signed = bool(self.signed_magnitude_boosters_ or self._l2_signed_entries)
+        if has_signed and (kwargs.get("offset") is not None or kwargs.get("exposure") is not None):
+            # Added once to the final prediction (L2 regression: the link is the identity), not once per member.
+            offset, exposure = kwargs.pop("offset", None), kwargs.pop("exposure", None)
+            if offset is not None and exposure is not None:
+                raise ValueError("Specify at most one of offset or exposure.")
+            if self.link_target_boosters_ or self._l2_link_entries:
+                raise ValueError(
+                    "offset/exposure is not supported for a blend of signed magnitude members and families with a "
+                    "link function (e.g. poisson, reg_sqrt): the members have different link scales."
+                )
+            link_offset = _link_scale_offset(offset, exposure)
+            pred = np.asarray(self.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
+            if link_offset.size not in (1, pred.shape[0]):
+                raise ValueError(
+                    f"offset/exposure length ({link_offset.size}) must match number of rows ({pred.shape[0]})."
+                )
+            return pred + link_offset
         X = self._apply_parse_datetimes(X)
         if self.compressed_model_ is not None:
             has_comp_hybrid = bool(
                 getattr(self, "linear_booster_", None) is not None
                 or getattr(self, "log_target_boosters_", ())
+                or self.signed_magnitude_boosters_
                 or (getattr(self, "rff_model_", None) is not None and float(getattr(self, "rff_weight_", 0.0)) != 0.0)
                 or self._get_selected_neural_entries()
             )
@@ -7917,6 +8119,12 @@ class DiverseEnsemble:
             from .compressor.auto import AutoCompressedModel  # noqa: PLC0415
 
             if isinstance(self.compressed_model_, AutoCompressedModel):
+                wants_cuda = str(kwargs.get("device") or kwargs.get("device_type")).lower() in ("cuda", "gpu")
+                wants_cuda = wants_cuda or hasattr(X, "__cuda_array_interface__")
+                if self.signed_magnitude_boosters_ and wants_cuda:
+                    # A compressed composite runs on the CPU only.
+                    X = self._prepare_df_for_compressed_hybrid(X)
+                    return _host_or_device_f64(self.to_booster().predict(X, raw_score=raw_score, **kwargs))
                 if _is_scipy_spmatrix(X):
                     return np.asarray(
                         self.to_booster().predict(X, raw_score=raw_score, **kwargs),
@@ -7927,6 +8135,9 @@ class DiverseEnsemble:
                         X, validate_features=bool(kwargs.get("validate_features", False))
                     )
             return np.asarray(self.compressed_model_.predict(X, raw_score=raw_score, **kwargs), dtype=np.float64)
+        if self.signed_magnitude_boosters_ or self._l2_signed_entries:
+            # Boosters read columns by position, so put them in training order first.
+            X = self._prepare_df_for_compressed_hybrid(X, validate_features=bool(kwargs.get("validate_features")))
         res = self.selection_
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
         if res.prediction_space == "raw":
@@ -7975,6 +8186,8 @@ class DiverseEnsemble:
                         if clip_l is not None:
                             m_link = np.clip(m_link, clip_l[0], clip_l[1])
                         fam_scaled[:, col_pos] = m_link
+                    for col_pos, signed_b in self._l2_signed_entries:
+                        fam_scaled[:, col_pos] = signed_b.predict(X, raw_score=True, **kwargs)
                     rff_pos_l2 = getattr(self, "_l2_rff_pos", None)
                     if rff_pos_l2 is not None:
                         self._validate_raw_input_width(X)
@@ -8055,9 +8268,18 @@ class DiverseEnsemble:
             has_rff = rff_m is not None and rff_w != 0.0
             nt_entries_raw = self._get_selected_neural_entries()
             has_nt = bool(nt_entries_raw)
-            if unified is None and lin_bst is None and not log_bsts and not link_bsts and not has_rff and not has_nt:
+            signed_bsts = self.signed_magnitude_boosters_
+            if (
+                unified is None
+                and lin_bst is None
+                and not log_bsts
+                and not link_bsts
+                and not has_rff
+                and not has_nt
+                and not signed_bsts
+            ):
                 return self._predict_legacy_raw(X, raw_score=raw_score, sig_scale=sig_scale, **kwargs)
-            if lin_bst is not None or log_bsts or link_bsts or has_rff or has_nt:
+            if lin_bst is not None or log_bsts or link_bsts or has_rff or has_nt or signed_bsts:
                 ctx = (
                     "RFF/Neural hybrid models"
                     if (has_rff or has_nt) and lin_bst is None and not log_bsts and not link_bsts
@@ -8084,7 +8306,7 @@ class DiverseEnsemble:
                                     f"expected {list(expected_names)!r}, got {got_names!r}."
                                 )
                     h_kw = {k: v for k, v in kwargs.items() if k != "validate_features"}
-                    return np.asarray(hybrid_bst.predict(X, raw_score=raw_score, **h_kw), dtype=np.float64)
+                    return _host_or_device_f64(hybrid_bst.predict(X, raw_score=raw_score, **h_kw))
                 margin_acc: Any = None
 
                 def _to_acc_array(arr: Any) -> Any:
@@ -8120,6 +8342,9 @@ class DiverseEnsemble:
                         p_k = _clip_acc_array(p_k, clip_k[0], clip_k[1])
                     y_k = w_k * p_k
                     margin_acc = y_k if margin_acc is None else (margin_acc + y_k)
+                for signed_b, w_s in signed_bsts:
+                    signed_p = w_s * _to_acc_array(signed_b.predict(X, raw_score=True, **kwargs))
+                    margin_acc = signed_p if margin_acc is None else (margin_acc + signed_p)
                 if has_rff:
                     self._validate_raw_input_width(X)
                     rff_cols = getattr(self, "_rff_num_cols", None)
@@ -8158,7 +8383,7 @@ class DiverseEnsemble:
                         else (
                             float(getattr(self, "_rff_only_intercept_", 0.0))
                             if has_rff
-                            else float(getattr(self, "_neural_only_intercept_", 0.0))
+                            else float(self._neural_only_intercept_ if has_nt else self._signed_only_intercept_)
                         )
                     )
                 )
@@ -8267,6 +8492,9 @@ class DiverseEnsemble:
                         )
                     )
                     ws.append(w)
+        for signed_b, w_s in self.signed_magnitude_boosters_:
+            cols.append(np.asarray(signed_b.predict(X, raw_score=True, **kwargs), dtype=np.float64))
+            ws.append(w_s)
         if rff_m_prob is not None and rff_w_prob != 0.0:
             self._validate_raw_input_width(X)
             rff_cols_prob = getattr(self, "_rff_num_cols", None)

@@ -20,6 +20,7 @@
 
 #include "boosting/ensemble_orchestrator.hpp"
 #include "boosting/ensemble_train_cv.hpp"
+#include "boosting/signed_magnitude.hpp"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
 
@@ -381,6 +382,130 @@ int FLC_EnsembleTrainGroupEx(
   if (out_completed_reps != nullptr) *out_completed_reps = res.completed_reps;
   if (out_time_limit_reached != nullptr) *out_time_limit_reached = res.time_limit_reached ? 1 : 0;
   if (out_batch_wall_s != nullptr) *out_batch_wall_s = res.batch_wall_s;
+  API_END();
+}
+
+int FLC_BuildSignedMagnitudeTargets(const float* y, const double* positive, const double* negative,
+                                    const float* weights, int64_t num_data, double magnitude_cap, float* out_size,
+                                    float* out_direction, float* out_direction_weight) {
+  API_BEGIN();
+  if (num_data < 0) {
+    Log::Fatal("FLC_BuildSignedMagnitudeTargets: num_data must be >= 0, got %" PRId64, num_data);
+  }
+  CHECK_NOTNULL(out_size);
+  CHECK_NOTNULL(out_direction);
+  CHECK_NOTNULL(out_direction_weight);
+  const Falcata::SignedMagnitudeTargets targets =
+      Falcata::BuildSignedMagnitudeTargets(y, positive, negative, weights, num_data, magnitude_cap);
+  std::copy(targets.size.begin(), targets.size.end(), out_size);
+  std::copy(targets.direction.begin(), targets.direction.end(), out_direction);
+  std::copy(targets.direction_weight.begin(), targets.direction_weight.end(), out_direction_weight);
+  API_END();
+}
+
+int FLC_EnsembleTrainSignedMagnitude(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    const char* param_override,
+    int spec_index,
+    int num_iterations,
+    int early_stopping_rounds,
+    const uint8_t* feature_mask,
+    int num_mask_features,
+    const double* positive,
+    const double* negative,
+    double magnitude_cap,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    int is_cuda,
+    int seed,
+    int base_seed_offset,
+    double time_limit_sec,
+    BoosterHandle* out_size_booster,
+    BoosterHandle* out_direction_booster,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_train_s,
+    int64_t* out_trees_trained,
+    int64_t* out_effective_trees,
+    double* out_peak_vram_mb) {
+  API_BEGIN();
+  CHECK_NOTNULL(train_data);
+  CHECK_NOTNULL(out_size_booster);
+  CHECK_NOTNULL(out_direction_booster);
+  *out_size_booster = nullptr;
+  *out_direction_booster = nullptr;
+  if (num_nested_fold_datasets < 0) {
+    Log::Fatal("FLC_EnsembleTrainSignedMagnitude: num_nested_fold_datasets must be >= 0, got %d",
+               num_nested_fold_datasets);
+  }
+  if (n_repeats < 1) {
+    Log::Fatal("FLC_EnsembleTrainSignedMagnitude: n_repeats must be >= 1, got %d", n_repeats);
+  }
+  std::vector<Dataset*> nested;
+  for (int f = 0; f < num_nested_fold_datasets; ++f) {
+    CHECK_NOTNULL(nested_fold_datasets);
+    CHECK_NOTNULL(nested_fold_datasets[f]);
+    nested.push_back(reinterpret_cast<Dataset*>(nested_fold_datasets[f]));
+  }
+  std::vector<uint8_t> use_nested;
+  if (repeat_use_nested != nullptr && !nested.empty()) {
+    use_nested.assign(repeat_use_nested, repeat_use_nested + n_repeats);
+  }
+  Falcata::SignedMagnitudeConfig cfg;
+  cfg.base_parameters = (base_parameters != nullptr) ? base_parameters : "";
+  cfg.param_override = (param_override != nullptr) ? param_override : "";
+  cfg.spec_index = spec_index;
+  cfg.num_iterations = num_iterations;
+  cfg.early_stopping_rounds = early_stopping_rounds;
+  if (feature_mask != nullptr) {
+    if (num_mask_features < 0) {
+      Log::Fatal("FLC_EnsembleTrainSignedMagnitude: num_mask_features must be >= 0, got %d", num_mask_features);
+    }
+    cfg.allowed_features.assign(feature_mask, feature_mask + num_mask_features);
+  }
+  cfg.magnitude_cap = magnitude_cap;
+  cfg.nfold = nfold;
+  cfg.n_repeats = n_repeats;
+  cfg.is_cuda = (is_cuda != 0);
+  cfg.seed = seed;
+  cfg.base_seed_offset = base_seed_offset;
+  cfg.time_limit_sec = time_limit_sec;
+
+  Falcata::SignedMagnitudeResult res =
+      Falcata::TrainSignedMagnitude(reinterpret_cast<Dataset*>(train_data), nested, use_nested, positive, negative,
+                                    repeated_fold_ids, num_data, cfg);
+
+  std::unique_ptr<Booster> size_booster;
+  std::unique_ptr<Booster> direction_booster;
+  if (res.completed_reps > 0) {
+    size_booster.reset(new Booster(std::unique_ptr<Falcata::Boosting>(std::move(res.size_model))));
+    direction_booster.reset(new Booster(std::unique_ptr<Falcata::Boosting>(std::move(res.direction_model))));
+  }
+  if (out_best_iterations != nullptr) {
+    const size_t stride = static_cast<size_t>(n_repeats) * static_cast<size_t>(nfold);
+    std::fill(out_best_iterations, out_best_iterations + 2 * stride, 0);
+    std::copy(res.size_best_iterations.begin(), res.size_best_iterations.end(), out_best_iterations);
+    std::copy(res.direction_best_iterations.begin(), res.direction_best_iterations.end(), out_best_iterations + stride);
+  }
+  if (out_oof_preds != nullptr) {
+    std::copy(res.oof_predictions.begin(), res.oof_predictions.end(), out_oof_preds);
+  }
+  if (out_completed_reps != nullptr) *out_completed_reps = res.completed_reps;
+  if (out_time_limit_reached != nullptr) *out_time_limit_reached = res.time_limit_reached ? 1 : 0;
+  if (out_train_s != nullptr) *out_train_s = res.train_s;
+  if (out_trees_trained != nullptr) *out_trees_trained = res.trees_trained;
+  if (out_effective_trees != nullptr) *out_effective_trees = res.effective_trees;
+  if (out_peak_vram_mb != nullptr) *out_peak_vram_mb = res.peak_vram_mb;
+  *out_size_booster = size_booster.release();
+  *out_direction_booster = direction_booster.release();
   API_END();
 }
 

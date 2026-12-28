@@ -1381,6 +1381,7 @@ void ClassifyEnsembleSpecs(
       const bool has_rf_breiman = GetBoolParam(sp_canon, "rf_breiman_leaves", false);
       const bool has_tt = (in_flags & kSpecInHasTargetTransform) != 0u;
       const bool is_log1p = (in_flags & kSpecInLog1p) != 0u;
+      const bool is_signed = (in_flags & kSpecInSignedMagnitude) != 0u;
 
       bool sigmoid_mismatch = false;
       if (const auto it_sig = sp_canon.find("sigmoid"); it_sig != sp_canon.end() && !it_sig->second.IsNull()) {
@@ -1403,7 +1404,7 @@ void ClassifyEnsembleSpecs(
       bool log1p_invalid_obj = false;
       if (const auto it_obj = sp_canon.find("objective"); it_obj != sp_canon.end()) {
         log1p_invalid_obj = (CanonicalRegObj(it_obj->second.AsLowerString()) != "regression");
-      } else if (has_tt && !is_log1p) {
+      } else if ((has_tt && !is_log1p) || is_signed) {
         log1p_invalid_obj = (CanonicalRegObj(GetLowerStr(base_canon, "objective", "regression")) != "regression");
       }
 
@@ -1416,7 +1417,9 @@ void ClassifyEnsembleSpecs(
       if (has_rf_breiman) sf |= kSpecOutHasRfBreimanLeaves;
       if (disallow_gbdt_pl && lin_split_gain) sf |= kSpecOutFilterGbdtPl;
       if (disallow_obliv && is_obliv) sf |= kSpecOutFilterOblivious;
-      if (is_log1p) {
+      if (is_signed) {
+        sf |= kSpecOutGroupSignedMagnitude;
+      } else if (is_log1p) {
         sf |= kSpecOutGroupLog1p;
       } else if (has_tt) {
         sf |= kSpecOutGroupTransformed;
@@ -1434,7 +1437,7 @@ void ClassifyEnsembleSpecs(
       if (sigmoid_mismatch) sf |= kSpecOutSigmoidMismatch;
       if (log1p_invalid_reg_sqrt) sf |= kSpecOutLog1pInvalidRegSqrt;
       if (log1p_invalid_obj) sf |= kSpecOutLog1pInvalidObj;
-      if (has_tt && !is_log1p) {
+      if ((has_tt && !is_log1p) || is_signed) {
         // the trainer refuses these too; checking here keeps the answer independent of a time limit
         ParamMap merged = base_canon;
         for (const auto& kv : sp_canon) merged[kv.first] = kv.second;
@@ -1442,7 +1445,11 @@ void ClassifyEnsembleSpecs(
         const double shrink = (it_shrink == merged.end())
                                   ? 0.0
                                   : it_shrink->second.AsDouble(0.0, /*or_default_if_falsy=*/true, "model_shrink_rate", kCaller);
-        if (shrink > 0.0 || GetBoolParam(merged, "nesterov", false)) {
+        const bool refused_by_signed =
+            is_signed && (GetBoolParam(merged, "reg_sqrt", false) || ResolveBoostingKind(merged) == kBoostingKindRf ||
+                          GetTruthy(merged, "monotone_constraints") ||
+                          GetLowerStr(merged, "tree_mode", "") == "vector_leaf");
+        if (shrink > 0.0 || GetBoolParam(merged, "nesterov", false) || refused_by_signed) {
           sf |= kSpecOutUnsupportedParam;
         }
       }

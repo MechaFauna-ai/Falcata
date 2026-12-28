@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "falb.h"
+#include "signed_magnitude.hpp"
 
 namespace Falcata {
 
@@ -259,6 +260,7 @@ bool Base64Decode(const char* data, size_t len, std::vector<uint8_t>* out) {
 constexpr char CompositeBoosting::kBinaryMagic[4];
 constexpr uint32_t CompositeBoosting::kBinaryVersionV1;
 constexpr uint32_t CompositeBoosting::kBinaryVersion;
+constexpr uint32_t CompositeBoosting::kBinaryVersionV3;
 
 void CompositeBoosting::ResetAllFields() {
   contrib_ready_.store(false);
@@ -284,9 +286,35 @@ void CompositeBoosting::ResetAllFields() {
   log1p_terms_.clear();
   rff_term_.reset();
   neural_terms_.clear();
+  signed_terms_.clear();
   hybrid_scalar_intercept_ = 0.0;
   hybrid_class_intercepts_.clear();
   temperature_ = 1.0;
+}
+
+const GBDT* CompositeBoosting::SchemaReference() const {
+  if (primary_ != nullptr) return primary_.get();
+  if (secondary_ != nullptr) return secondary_.get();
+  if (!log1p_terms_.empty()) return log1p_terms_[0].booster.get();
+  if (!signed_terms_.empty()) return signed_terms_[0].size.get();
+  return nullptr;
+}
+
+std::string CompositeBoosting::EmbeddedDeviceParam() const {
+  std::vector<const GBDT*> members{primary_.get(), secondary_.get()};
+  for (const auto& term : log1p_terms_) members.push_back(term.booster.get());
+  for (const auto& term : signed_terms_) {
+    members.push_back(term.size.get());
+    members.push_back(term.direction.get());
+  }
+  bool any_cuda = false;
+  for (const GBDT* member : members) {
+    if (member == nullptr) continue;
+    const std::string params = member->GetLoadedParam();
+    if (params.find("\"device_type\": \"metal\"") != std::string::npos) return "{\"device_type\": \"metal\"}";
+    any_cuda |= params.find("\"device_type\": \"cuda\"") != std::string::npos;
+  }
+  return any_cuda ? "{\"device_type\": \"cuda\"}" : "{}";
 }
 
 void CompositeBoosting::InitObjectiveFromString() {
@@ -468,6 +496,26 @@ void CompositeBoosting::ValidateState() const {
           !std::isfinite(t.z_lo) || !std::isfinite(t.z_hi) || t.z_lo > t.z_hi) {
         Log::Fatal("CompositeBoosting (hybrid): invalid log1p_terms[%zu] parameters (w=%g, smear=%g, z=[%g, %g])",
                    i, t.weight, t.smearing, t.z_lo, t.z_hi);
+      }
+    }
+    if (signed_terms_.size() > kMaxHybridTerms) {
+      Log::Fatal("CompositeBoosting (hybrid): too many signed magnitude terms (%zu > %u)", signed_terms_.size(),
+                 kMaxHybridTerms);
+    }
+    if (!signed_terms_.empty() && num_class_ != 1) {
+      Log::Fatal("CompositeBoosting (hybrid): signed magnitude terms need num_class=1, got %d", num_class_);
+    }
+    for (size_t i = 0; i < signed_terms_.size(); ++i) {
+      const auto& t = signed_terms_[i];
+      if (t.size == nullptr || t.direction == nullptr) {
+        Log::Fatal("CompositeBoosting (hybrid): signed magnitude term %zu needs a size and a direction model", i);
+      }
+      const int pairs = t.size->NumberOfClasses();
+      check_gbdt(t.size.get(), pairs, "signed magnitude size model");
+      check_gbdt(t.direction.get(), pairs, "signed magnitude direction model");
+      if (!std::isfinite(t.weight) || !std::isfinite(t.magnitude_cap) || t.magnitude_cap < 0.0) {
+        Log::Fatal("CompositeBoosting (hybrid): invalid signed magnitude term %zu (weight=%g, magnitude_cap=%g)", i,
+                   t.weight, t.magnitude_cap);
       }
     }
     if (rff_term_ != nullptr) {
@@ -749,7 +797,133 @@ void AugmentRawRow(const GBDT& sub, const double* src, int num_raw_features, int
     }
   }
 }
+
+bool AveragesTrees(const GBDT& model) {
+  return model.DescribeOutputConversion(model.ResolvePredictRange(0, -1, false)).average_divisor > 1;
+}
+
+/*! \brief Refuse heads whose raw score is not the magnitude, or not the log-odds of a positive sign. */
+void CheckSignedMagnitudeHeads(const GBDT& size, const GBDT& direction) {
+  for (const GBDT* head : {&size, &direction}) {
+    if (AveragesTrees(*head)) {
+      Log::Fatal("Signed magnitude heads that average their trees (boosting=rf) must be merged first");
+    }
+  }
+  const auto size_out = size.DescribeOutputConversion(size.ResolvePredictRange(0, -1, false));
+  if (size_out.kind != Boosting::OutputConversion::kNone) {
+    Log::Fatal("The size model of a signed magnitude term needs an identity output, got objective '%s'",
+               size.ObjectiveString().c_str());
+  }
+  for (const std::string& member : size.StridedMemberObjectives()) {
+    const std::string name = member.substr(0, member.find(' '));
+    static const std::unordered_set<std::string> kNotIdentity{"binary", "cross_entropy", "cross_entropy_lambda",
+                                                              "multiclass", "multiclassova", "poisson", "gamma",
+                                                              "tweedie", "negative_binomial"};
+    if (kNotIdentity.count(name) > 0 || member.find("sqrt") != std::string::npos) {
+      Log::Fatal("The size model of a signed magnitude term needs an identity output, got a merge of objective '%s'",
+                 member.c_str());
+    }
+  }
+  // strided merges carry several log-odds and no objective
+  const std::string objective = direction.ObjectiveString();
+  const auto direction_out = direction.DescribeOutputConversion(direction.ResolvePredictRange(0, -1, false));
+  const bool is_logit = direction_out.kind == Boosting::OutputConversion::kSigmoid && direction_out.param == 1.0;
+  if (!is_logit && !objective.empty()) {
+    Log::Fatal("The direction model of a signed magnitude term needs objective=cross_entropy, got '%s'",
+               objective.c_str());
+  }
+  for (const std::string& member : direction.StridedMemberObjectives()) {
+    if (!member.empty() && member != "cross_entropy") {
+      Log::Fatal("The direction model of a signed magnitude term needs objective=cross_entropy, got a merge of '%s'",
+                 member.c_str());
+    }
+  }
+}
+
 }  // namespace
+
+std::unique_ptr<CompositeBoosting> CompositeBoosting::CreateWithSignedMagnitude(
+    const Boosting* base, const std::vector<HybridSignedMagnitudeSpec>& terms, double intercept) {
+  if (terms.empty()) {
+    Log::Fatal("A signed magnitude model needs at least one term");
+  }
+  std::unique_ptr<CompositeBoosting> comp;
+  if (base != nullptr && base->IsComposite()) {
+    const auto* hybrid = dynamic_cast<const CompositeBoosting*>(base);
+    if (hybrid == nullptr || hybrid->kind_ != CompositeKind::kHybridAdditive) {
+      Log::Fatal("Signed magnitude terms can only be added to a GBDT or a hybrid composite Booster");
+    }
+    std::unique_ptr<Boosting> copy = hybrid->Clone(0, -1);
+    comp.reset(dynamic_cast<CompositeBoosting*>(copy.release()));
+  } else {
+    comp.reset(new CompositeBoosting());
+    comp->kind_ = CompositeKind::kHybridAdditive;
+    comp->objective_str_ = "regression";
+    if (base != nullptr) {
+      const auto* gbdt = dynamic_cast<const GBDT*>(base);
+      if (gbdt == nullptr) {
+        Log::Fatal("Signed magnitude terms can only be added to a GBDT or a hybrid composite Booster");
+      }
+      comp->primary_ = CloneGBDT(gbdt);
+      if (!gbdt->ObjectiveString().empty()) comp->objective_str_ = gbdt->ObjectiveString();
+      comp->num_class_ = gbdt->NumberOfClasses();
+    }
+  }
+  CHECK_NOTNULL(comp.get());
+  std::vector<const GBDT*> base_models = {comp->primary_.get(), comp->secondary_.get()};
+  for (const auto& t : comp->log1p_terms_) base_models.push_back(t.booster.get());
+  for (const GBDT* model : base_models) {
+    // a composite adds up raw scores, which for such a model are the sum of its trees
+    if (model != nullptr && AveragesTrees(*model)) {
+      Log::Fatal("Signed magnitude terms cannot be added to a model that averages its trees (boosting=rf); merge it first");
+    }
+  }
+  const bool base_has_names = comp->SchemaReference() != nullptr;
+  comp->signed_terms_.reserve(comp->signed_terms_.size() + terms.size());
+  for (const auto& sp : terms) {
+    CHECK_NOTNULL(sp.size);
+    CHECK_NOTNULL(sp.direction);
+    CheckSignedMagnitudeHeads(*sp.size, *sp.direction);
+    HybridSignedMagnitudeTerm term;
+    term.size = CloneGBDT(sp.size);
+    term.direction = CloneGBDT(sp.direction);
+    term.weight = sp.weight;
+    term.magnitude_cap = sp.magnitude_cap;
+    comp->signed_terms_.push_back(std::move(term));
+  }
+  // a base may keep its intercept in either place, and prediction reads only one of them
+  if (comp->hybrid_class_intercepts_.empty()) {
+    comp->hybrid_scalar_intercept_ += intercept;
+  } else {
+    comp->hybrid_class_intercepts_[0] += intercept;
+  }
+  if (comp->num_raw_features_ <= 0) {
+    comp->num_raw_features_ = comp->SchemaReference()->ExpectedInputNumFeatures();
+    comp->feature_names_ = ExtractRawFeatureNames(comp->SchemaReference(), comp->num_raw_features_);
+  } else if (!base_has_names) {
+    comp->feature_names_ = ExtractRawFeatureNames(comp->SchemaReference(), comp->num_raw_features_);
+  }
+  comp->ValidateState();
+  for (size_t i = 0; i < comp->signed_terms_.size(); ++i) {
+    const auto& t = comp->signed_terms_[i];
+    for (const GBDT* head : {t.size.get(), t.direction.get()}) {
+      if (ExtractRawFeatureNames(head, comp->num_raw_features_) != comp->feature_names_) {
+        Log::Fatal("Signed magnitude term %zu was trained on other feature names, or the same ones in another order", i);
+      }
+    }
+  }
+  if (comp->temperature_ != 1.0) {
+    Log::Fatal("Signed magnitude terms need a model with temperature 1, got %g", comp->temperature_);
+  }
+  comp->InitObjectiveFromString();
+  // the terms are in units of the target, so they can only be added to an output that is not transformed afterwards
+  if (comp->objective_function_ != nullptr && comp->objective_function_->DescribeOutputTransform().kind !=
+                                                  ObjectiveFunction::OutputTransformKind::kNone) {
+    Log::Fatal("Signed magnitude terms need a model with an identity output, got objective '%s'",
+               comp->objective_str_.c_str());
+  }
+  return comp;
+}
 
 void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
                                            const double* const* raw_rows,
@@ -846,6 +1020,9 @@ int CompositeBoosting::NumberOfTotalModel() const {
   for (const auto& t : log1p_terms_) {
     if (t.booster != nullptr) total += t.booster->NumberOfTotalModel();
   }
+  for (const auto& t : signed_terms_) {
+    total += t.size->NumberOfTotalModel() + t.direction->NumberOfTotalModel();
+  }
   return total;
 }
 
@@ -855,6 +1032,9 @@ bool CompositeBoosting::IsLinear() const {
   }
   for (const auto& t : log1p_terms_) {
     if (t.booster != nullptr && t.booster->IsLinear()) return true;
+  }
+  for (const auto& t : signed_terms_) {
+    if (t.size->IsLinear() || t.direction->IsLinear()) return true;
   }
   return false;
 }
@@ -1031,6 +1211,20 @@ void CompositeBoosting::PredictDenseBatchInRange(const double* const* rows,
           const double y_inv = lt.weight * (std::exp(z) * lt.smearing - 1.0);
           out_chunk[r] = has_acc ? (out_chunk[r] + y_inv) : y_inv;
         }
+        has_acc = true;
+      }
+      for (const auto& st : signed_terms_) {
+        if (st.weight == 0.0) continue;
+        thread_local std::vector<double> size_buf;
+        thread_local std::vector<double> direction_buf;
+        const int pairs = st.size->NumberOfClasses();
+        const size_t row_width = static_cast<size_t>(pairs);
+        size_buf.resize(static_cast<size_t>(nr) * row_width);
+        direction_buf.resize(static_cast<size_t>(nr) * row_width);
+        EvalGBDTOnRawBatch(*st.size, rows + base, nr, num_raw_features_, size_buf.data());
+        EvalGBDTOnRawBatch(*st.direction, rows + base, nr, num_raw_features_, direction_buf.data());
+        AddSignedMagnitudeTerm(size_buf.data(), direction_buf.data(), nr, pairs, st.weight, st.magnitude_cap, has_acc,
+                               out_chunk);
         has_acc = true;
       }
       if (rff_term_ != nullptr && rff_term_->weight != 0.0) {
@@ -1217,6 +1411,11 @@ const std::vector<CompositeBoosting::ContribTerm>& CompositeBoosting::ContribTer
     for (const auto& term : log1p_terms_) {
       if (term.weight != 0.0) {
         reason = "log1p-target submodels";
+      }
+    }
+    for (const auto& term : signed_terms_) {
+      if (term.weight != 0.0) {
+        reason = "signed magnitude submodels (a product of two models)";
       }
     }
     if (rff_term_ != nullptr && rff_term_->weight != 0.0) {
@@ -1440,6 +1639,13 @@ std::vector<double> CompositeBoosting::FeatureImportance(int num_iteration, int 
       for (size_t i = 0; i < n; ++i) out[i] += imp[i];
     }
   }
+  for (const auto& st : signed_terms_) {
+    for (const GBDT* head : {st.size.get(), st.direction.get()}) {
+      const auto imp = head->FeatureImportance(-1, importance_type);
+      const size_t n = std::min(out.size(), imp.size());
+      for (size_t i = 0; i < n; ++i) out[i] += imp[i];
+    }
+  }
   return out;
 }
 
@@ -1473,6 +1679,49 @@ std::vector<double> CompositeBoosting::FeatureImportancePerOutput(int num_iterat
   }
   return out;
 }
+
+namespace {
+
+/*! \brief Bounds of a signed magnitude term over all inputs, from the leaf bounds of its trees. */
+std::pair<double, double> SignedTermBounds(const HybridSignedMagnitudeTerm& term) {
+  const double kInf = std::numeric_limits<double>::infinity();
+  if (term.size->IsLinear() || term.direction->IsLinear()) {
+    const double b = term.magnitude_cap > 0.0 ? std::fabs(term.weight) * term.magnitude_cap : kInf;
+    return {-b, b};
+  }
+  const size_t pairs = static_cast<size_t>(term.size->NumberOfClasses());
+  auto output_bounds = [pairs](const GBDT& model) {
+    std::vector<std::pair<double, double>> b(pairs, {0.0, 0.0});
+    const auto view = model.TreesInRange(model.ResolvePredictRange(0, -1, false));
+    for (size_t t = 0; t < view.trees.size(); ++t) {
+      b[t % pairs].first += view.trees[t]->GetLowerBoundValue();
+      b[t % pairs].second += view.trees[t]->GetUpperBoundValue();
+    }
+    return b;
+  };
+  const auto size_b = output_bounds(*term.size);
+  const auto direction_b = output_bounds(*term.direction);
+  double lo = 0.0;
+  double hi = 0.0;
+  for (size_t k = 0; k < pairs; ++k) {
+    // the product is monotone in each head, so its extremes are at the corners
+    double pair_lo = kInf;
+    double pair_hi = -kInf;
+    for (const double m : {size_b[k].first, size_b[k].second}) {
+      for (const double d : {direction_b[k].first, direction_b[k].second}) {
+        const double v = CombineSignedMagnitude(m, d, term.magnitude_cap);
+        pair_lo = std::min(pair_lo, v);
+        pair_hi = std::max(pair_hi, v);
+      }
+    }
+    lo += pair_lo;
+    hi += pair_hi;
+  }
+  const double scale = term.weight / static_cast<double>(pairs);
+  return scale >= 0.0 ? std::make_pair(scale * lo, scale * hi) : std::make_pair(scale * hi, scale * lo);
+}
+
+}  // namespace
 
 double CompositeBoosting::GetUpperBoundValue() const {
   const double kInf = std::numeric_limits<double>::infinity();
@@ -1521,6 +1770,7 @@ double CompositeBoosting::GetUpperBoundValue() const {
       const double add = (lt.weight >= 0.0) ? (lt.weight * y_hi) : (lt.weight * y_lo);
       for (size_t c = 0; c < C; ++c) hi[c] += add;
     }
+    for (const auto& st : signed_terms_) hi[0] += SignedTermBounds(st).second;
     return *std::max_element(hi.begin(), hi.end());
   }
   if (kind_ == CompositeKind::kAdditiveResidual) {
@@ -1609,6 +1859,7 @@ double CompositeBoosting::GetLowerBoundValue() const {
       const double add = (lt.weight >= 0.0) ? (lt.weight * y_lo) : (lt.weight * y_hi);
       for (size_t c = 0; c < C; ++c) lo[c] += add;
     }
+    for (const auto& st : signed_terms_) lo[0] += SignedTermBounds(st).first;
     return *std::min_element(lo.begin(), lo.end());
   }
   if (kind_ == CompositeKind::kAdditiveResidual) {
@@ -1711,6 +1962,17 @@ std::string CompositeBoosting::DumpModel(int start_iteration, int num_iteration,
          << ",\"rff_n_rff\":" << rff_term_->model->n_rff;
     }
     ss << ",\"num_neural_terms\":" << neural_terms_.size();
+    if (!signed_terms_.empty()) {
+      ss << ",\"signed_magnitude_terms\":[";
+      for (size_t i = 0; i < signed_terms_.size(); ++i) {
+        const auto& st = signed_terms_[i];
+        ss << (i > 0 ? "," : "") << "{\"weight\":" << st.weight << ",\"magnitude_cap\":" << st.magnitude_cap
+           << ",\"num_pairs\":" << st.size->NumberOfClasses()
+           << ",\"size\":" << st.size->DumpModel(0, -1, feature_importance_type)
+           << ",\"direction\":" << st.direction->DumpModel(0, -1, feature_importance_type) << "}";
+      }
+      ss << "]";
+    }
   }
   ss << ",\"primary\":"
      << (primary_ != nullptr ? primary_->DumpModel(0, -1, feature_importance_type) : "null")
@@ -1806,7 +2068,7 @@ std::string CompositeBoosting::SaveModelToStringV2(int feature_importance_type) 
   std::ostringstream ss;
   ss << std::setprecision(17);
   ss << "composite\n";
-  ss << "version=2\n";
+  ss << "version=" << (signed_terms_.empty() ? 2 : 3) << "\n";
   ss << "kind=hybrid_additive\n";
   ss << "num_raw_features=" << num_raw_features_ << "\n";
   ss << "num_class=" << num_class_ << "\n";
@@ -1826,6 +2088,9 @@ std::string CompositeBoosting::SaveModelToStringV2(int feature_importance_type) 
   ss << "num_log1p_terms=" << log1p_terms_.size() << "\n";
   ss << "has_rff=" << (rff_term_ != nullptr ? 1 : 0) << "\n";
   ss << "num_neural_terms=" << neural_terms_.size() << "\n";
+  if (!signed_terms_.empty()) {
+    ss << "num_signed_magnitude_terms=" << signed_terms_.size() << "\n";
+  }
   const bool emit_fnames = (static_cast<int>(feature_names_.size()) == num_raw_features_);
   ss << "num_feature_names=" << (emit_fnames ? feature_names_.size() : 0u) << "\n";
   std::string out = ss.str();
@@ -1898,6 +2163,19 @@ std::string CompositeBoosting::SaveModelToStringV2(int feature_importance_type) 
     out.push_back('\n');
   }
 
+  for (const auto& st : signed_terms_) {
+    const std::string size_str = st.size->SaveModelToString(0, -1, feature_importance_type);
+    const std::string direction_str = st.direction->SaveModelToString(0, -1, feature_importance_type);
+    std::ostringstream sss;
+    sss << std::setprecision(17) << "signed_magnitude_meta=" << st.weight << ' ' << st.magnitude_cap << ' '
+        << size_str.size() << ' ' << direction_str.size() << "\n";
+    out.append(sss.str());
+    for (const std::string& head : {size_str, direction_str}) {
+      out.append(head);
+      if (!head.empty() && head.back() != '\n') out.push_back('\n');
+    }
+  }
+
   out.append("end of composite\n");
   return out;
 }
@@ -1924,7 +2202,7 @@ bool CompositeBoosting::LoadModelFromString(const char* buffer, size_t len) {
   }
   const char* after_header = p;
   std::string ver_line;
-  if (next_line(&ver_line) && ver_line == "version=2") {
+  if (next_line(&ver_line) && (ver_line == "version=2" || ver_line == "version=3")) {
     return LoadModelFromStringV2(after_header, static_cast<size_t>(end - after_header));
   }
   p = after_header;
@@ -2078,7 +2356,7 @@ bool CompositeBoosting::LoadModelFromStringV2(const char* buffer, size_t len) {
       "version", "kind", "num_raw_features", "num_class", "objective",
       "has_clip_bounds", "clip_lo", "clip_hi", "linear_weight",
       "scalar_intercept", "temperature", "class_intercepts",
-      "num_log1p_terms", "has_rff", "num_neural_terms", "num_feature_names"};
+      "num_log1p_terms", "has_rff", "num_neural_terms", "num_signed_magnitude_terms", "num_feature_names"};
   std::unordered_map<std::string, std::string> kv;
   std::string line;
   bool saw_num_fnames = false;
@@ -2110,8 +2388,18 @@ bool CompositeBoosting::LoadModelFromStringV2(const char* buffer, size_t len) {
     }
     return it->second;
   };
-  if (require_key("version") != "2") {
-    Log::Fatal("CompositeBoosting (v2): expected version=2");
+  const bool is_v3 = (require_key("version") == "3");
+  if (!is_v3 && require_key("version") != "2") {
+    Log::Fatal("CompositeBoosting (v2): expected version=2 or version=3");
+  }
+  uint64_t n_signed = 0;
+  if (is_v3) {
+    if (!ParseStrictUint64(require_key("num_signed_magnitude_terms"), &n_signed) || n_signed == 0 ||
+        n_signed > kMaxHybridTerms) {
+      Log::Fatal("CompositeBoosting (v3): num_signed_magnitude_terms must be in [1, %u]", kMaxHybridTerms);
+    }
+  } else if (kv.count("num_signed_magnitude_terms")) {
+    Log::Fatal("CompositeBoosting (v2): num_signed_magnitude_terms needs version=3");
   }
   if (require_key("kind") != "hybrid_additive") {
     Log::Fatal("CompositeBoosting (v2): unknown kind '%s'", kv["kind"].c_str());
@@ -2314,6 +2602,37 @@ bool CompositeBoosting::LoadModelFromStringV2(const char* buffer, size_t len) {
     neural_terms_.push_back(std::move(nt));
   }
 
+  signed_terms_.clear();
+  signed_terms_.reserve(static_cast<size_t>(n_signed));
+  for (uint64_t i = 0; i < n_signed; ++i) {
+    static const std::string kPrefix = "signed_magnitude_meta=";
+    if (!next_line(&line) || !Common::StartsWith(line, kPrefix)) {
+      Log::Fatal("CompositeBoosting (v3): missing signed_magnitude_meta header");
+    }
+    const auto toks = Common::Split(line.substr(kPrefix.size()).c_str(), ' ');
+    HybridSignedMagnitudeTerm term;
+    uint64_t lens[2] = {0, 0};
+    if (toks.size() != 4 || !ParseStrictDouble(toks[0], &term.weight) ||
+        !ParseStrictDouble(toks[1], &term.magnitude_cap) || !ParseStrictUint64(toks[2], &lens[0]) ||
+        !ParseStrictUint64(toks[3], &lens[1])) {
+      Log::Fatal("CompositeBoosting (v3): malformed signed_magnitude_meta line");
+    }
+    std::unique_ptr<GBDT>* heads[2] = {&term.size, &term.direction};
+    for (int h = 0; h < 2; ++h) {
+      if (lens[h] == 0 || static_cast<uint64_t>(end - p) < lens[h]) {
+        Log::Fatal("CompositeBoosting (v3): invalid or truncated signed magnitude term");
+      }
+      heads[h]->reset(new GBDT());
+      if (!(*heads[h])->LoadModelFromString(p, static_cast<size_t>(lens[h]))) {
+        Log::Fatal("CompositeBoosting (v3): failed loading a signed magnitude GBDT");
+      }
+      p += static_cast<size_t>(lens[h]);
+      if (p < end && *p == '\r') ++p;
+      if (p < end && *p == '\n') ++p;
+    }
+    signed_terms_.push_back(std::move(term));
+  }
+
   if (!next_line(&line) || line != "end of composite") {
     Log::Fatal("CompositeBoosting (v2): missing 'end of composite' footer");
   }
@@ -2323,10 +2642,7 @@ bool CompositeBoosting::LoadModelFromStringV2(const char* buffer, size_t len) {
   if (!parsed_fnames.empty()) {
     feature_names_ = std::move(parsed_fnames);
   } else {
-    const GBDT* schema_ref = primary_.get();
-    if (schema_ref == nullptr) schema_ref = secondary_.get();
-    if (schema_ref == nullptr && !log1p_terms_.empty()) schema_ref = log1p_terms_[0].booster.get();
-    feature_names_ = ExtractRawFeatureNames(schema_ref, num_raw_features_);
+    feature_names_ = ExtractRawFeatureNames(SchemaReference(), num_raw_features_);
   }
   return true;
 }
@@ -2423,7 +2739,7 @@ std::string CompositeBoosting::SaveModelToBinaryV2(int feature_importance_type,
   w.Reserve(256 + objective_str_.size() + p_bin.size() + s_bin.size() + rff_bin.size());
   // 112-byte fixed v2 header
   w.WriteBytes(kBinaryMagic, 4);                                       // [0..4)
-  w.Write(static_cast<uint32_t>(kBinaryVersion));                      // [4..8)
+  w.Write(static_cast<uint32_t>(signed_terms_.empty() ? kBinaryVersion : kBinaryVersionV3));  // [4..8)
   w.Write(static_cast<uint64_t>(0u));                                  // [8..16) patched with total_payload_bytes
   w.Write(static_cast<uint32_t>(kind_));                               // [16..20)
   w.Write(static_cast<int32_t>(num_raw_features_));                    // [20..24)
@@ -2441,7 +2757,7 @@ std::string CompositeBoosting::SaveModelToBinaryV2(int feature_importance_type,
   w.Write(static_cast<uint32_t>(log1p_terms_.size()));                 // [80..84)
   w.Write(static_cast<uint32_t>(neural_terms_.size()));                // [84..88)
   w.Write(static_cast<uint32_t>(emit_fnames ? feature_names_.size() : 0u));  // [88..92)
-  w.Write(static_cast<uint32_t>(0u));                                  // [92..96)
+  w.Write(static_cast<uint32_t>(signed_terms_.size()));                // [92..96) 0 in v2, > 0 in v3
   w.Write(static_cast<uint64_t>(p_bin.size()));                        // [96..104)
   w.Write(static_cast<uint64_t>(s_bin.size()));                        // [104..112)
 
@@ -2501,6 +2817,16 @@ std::string CompositeBoosting::SaveModelToBinaryV2(int feature_importance_type,
       w.WriteBytes(reinterpret_cast<const char*>(nb.data()), nb.size());
     }
   }
+  for (const auto& st : signed_terms_) {
+    w.Write(st.weight);
+    w.Write(st.magnitude_cap);
+    for (const GBDT* head : {st.size.get(), st.direction.get()}) {
+      const std::string bin = head->SaveModelToBinary(0, -1, feature_importance_type, with_stats, with_diagnostics,
+                                                      f32_leaves, compress_level);
+      w.Write(static_cast<uint64_t>(bin.size()));
+      w.WriteBytes(bin.data(), bin.size());
+    }
+  }
 
   const auto& buf = w.buffer();
   std::string out(buf.data(), buf.size());
@@ -2516,12 +2842,12 @@ bool CompositeBoosting::LoadModelFromBinary(const char* buffer, size_t len) {
   }
   uint32_t version = 0;
   std::memcpy(&version, buffer + 4, sizeof(uint32_t));
-  if (version == kBinaryVersion) {
+  if (version == kBinaryVersion || version == kBinaryVersionV3) {
     return LoadModelFromBinaryV2(buffer, len);
   }
   if (version != kBinaryVersionV1) {
-    Log::Fatal("CompositeBoosting: unsupported FLCC binary version %u (expected 1 or %u)",
-               version, kBinaryVersion);
+    Log::Fatal("CompositeBoosting: unsupported FLCC binary version %u (expected 1 to %u)",
+               version, kBinaryVersionV3);
   }
 
   FALB::ByteReader r(buffer, len);
@@ -2625,7 +2951,8 @@ bool CompositeBoosting::LoadModelFromBinaryV2(const char* buffer, size_t len) {
   uint32_t kind_u32 = 0;
   uint8_t clip_u8 = 0, rff_u8 = 0;
   uint16_t reserved = 0;
-  uint32_t obj_len = 0, ci_len = 0, n_log1p = 0, n_neural = 0, n_fnames = 0, reserved2 = 0;
+  uint32_t obj_len = 0, ci_len = 0, n_log1p = 0, n_neural = 0, n_fnames = 0, n_signed = 0, version = 0;
+  std::memcpy(&version, buffer + 4, sizeof(uint32_t));
   uint64_t p_len = 0, s_len = 0;
 
   read_pod(&kind_u32, "kind");
@@ -2652,12 +2979,12 @@ bool CompositeBoosting::LoadModelFromBinaryV2(const char* buffer, size_t len) {
   read_pod(&n_log1p, "num_log1p_terms");
   read_pod(&n_neural, "num_neural_terms");
   read_pod(&n_fnames, "num_feature_names");
-  read_pod(&reserved2, "reserved2");
+  read_pod(&n_signed, "num_signed_magnitude_terms");
   read_pod(&p_len, "primary_len");
   read_pod(&s_len, "secondary_len");
 
-  if (reserved2 != 0) {
-    Log::Fatal("CompositeBoosting (v2): non-zero reserved2 field %u", reserved2);
+  if ((version == kBinaryVersionV3) != (n_signed != 0) || n_signed > kMaxHybridTerms) {
+    Log::Fatal("CompositeBoosting (v%u): invalid number of signed magnitude terms (%u)", version, n_signed);
   }
   if (num_raw_features_ <= 0 || num_raw_features_ > kMaxRawFeatures) {
     Log::Fatal("CompositeBoosting (v2): num_raw_features (%d) out of range", num_raw_features_);
@@ -2797,6 +3124,27 @@ bool CompositeBoosting::LoadModelFromBinaryV2(const char* buffer, size_t len) {
     neural_terms_.push_back(std::move(nt));
   }
 
+  signed_terms_.reserve(n_signed);
+  for (uint32_t i = 0; i < n_signed; ++i) {
+    HybridSignedMagnitudeTerm term;
+    read_pod(&term.weight, "signed_magnitude_weight");
+    read_pod(&term.magnitude_cap, "signed_magnitude_cap");
+    for (std::unique_ptr<GBDT>* head : {&term.size, &term.direction}) {
+      uint64_t head_len = 0;
+      read_pod(&head_len, "signed_magnitude_falb_len");
+      if (head_len == 0) {
+        Log::Fatal("CompositeBoosting (v3): empty signed magnitude FALB payload");
+      }
+      const char* head_bytes = r.Bytes(off, head_len, "signed_magnitude_falb");
+      off += static_cast<size_t>(head_len);
+      head->reset(new GBDT());
+      if (!(*head)->LoadModelFromBinary(head_bytes, static_cast<size_t>(head_len))) {
+        Log::Fatal("CompositeBoosting (v3): failed loading a signed magnitude FALB payload");
+      }
+    }
+    signed_terms_.push_back(std::move(term));
+  }
+
   if (off != static_cast<size_t>(total_payload_bytes)) {
     Log::Fatal("CompositeBoosting (v2): unconsumed bytes inside FLCC v2 payload (consumed %zu, expected %" PRIu64 ")",
                off, total_payload_bytes);
@@ -2807,10 +3155,7 @@ bool CompositeBoosting::LoadModelFromBinaryV2(const char* buffer, size_t len) {
   if (!parsed_fnames.empty()) {
     feature_names_ = std::move(parsed_fnames);
   } else {
-    const GBDT* schema_ref = primary_.get();
-    if (schema_ref == nullptr) schema_ref = secondary_.get();
-    if (schema_ref == nullptr && !log1p_terms_.empty()) schema_ref = log1p_terms_[0].booster.get();
-    feature_names_ = ExtractRawFeatureNames(schema_ref, num_raw_features_);
+    feature_names_ = ExtractRawFeatureNames(SchemaReference(), num_raw_features_);
   }
   return true;
 }
@@ -2855,10 +3200,21 @@ std::unique_ptr<Boosting> CompositeBoosting::Clone(int start_iteration, int num_
     nt_specs.push_back(std::move(sp));
   }
   const bool is_bin = (num_class_ == 1 && Common::StartsWith(objective_str_, "binary"));
-  return CreateHybrid(num_raw_features_, primary_.get(), secondary_.get(), linear_weight_,
-                      has_clip_bounds_, clip_lo_, clip_hi_, log_specs, rff_ptr, nt_specs,
-                      hybrid_scalar_intercept_, hybrid_class_intercepts_, temperature_,
-                      is_bin, num_class_, objective_str_, feature_names_);
+  std::unique_ptr<CompositeBoosting> copy =
+      CreateHybrid(num_raw_features_, primary_.get(), secondary_.get(), linear_weight_,
+                   has_clip_bounds_, clip_lo_, clip_hi_, log_specs, rff_ptr, nt_specs,
+                   hybrid_scalar_intercept_, hybrid_class_intercepts_, temperature_,
+                   is_bin, num_class_, objective_str_, feature_names_);
+  copy->signed_terms_.reserve(signed_terms_.size());
+  for (const auto& st : signed_terms_) {
+    HybridSignedMagnitudeTerm term;
+    term.size = CloneGBDT(st.size.get());
+    term.direction = CloneGBDT(st.direction.get());
+    term.weight = st.weight;
+    term.magnitude_cap = st.magnitude_cap;
+    copy->signed_terms_.push_back(std::move(term));
+  }
+  return copy;
 }
 
 }  // namespace Falcata

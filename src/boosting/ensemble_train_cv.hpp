@@ -67,6 +67,17 @@ struct FoldMemberSpec {
   std::vector<uint8_t> allowed_features;
 };
 
+/*!
+ * \brief Rows and weights of a cross-entropy head that learns from part of the rows but is scored on all of them.
+ *
+ * A fold without any training row gets label 0.5 and unit weights, which fit a constant raw score of 0. A validation
+ * fold without any weighted row trains without early stopping, because there is nothing to score it on.
+ */
+struct FoldRowOptions {
+  const uint8_t* train_rows = nullptr;  // 1 = the row may be used for training; one entry per row
+  std::vector<double> weight_scale;     // factor on the training weights of each fold
+};
+
 struct FoldMemberTrainResult {
   std::vector<std::unique_ptr<Boosting>> models;
   std::vector<int> best_iterations;
@@ -119,7 +130,8 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     bool return_oof,
     int num_oof_groups,
     const NestedCatCTRConfig* nested_ctr = nullptr,
-    double time_limit_sec = 0.0) {
+    double time_limit_sec = 0.0,
+    const FoldRowOptions* row_options = nullptr) {
   CHECK_NOTNULL(train_data);
   if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
     Log::Fatal("FLC_EnsembleTrainFoldMembers: time_limit_sec must be finite and >= 0, got %g", time_limit_sec);
@@ -178,6 +190,12 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     if (train_data->metadata().query_boundaries() != nullptr) {
       Log::Fatal("FLC_EnsembleTrainFoldMembersEx: nested CatCTR does not support query/ranking Datasets");
     }
+  }
+
+  if (row_options != nullptr && (use_nested_ctr || fold_ids == nullptr || row_options->train_rows == nullptr ||
+                                 train_data->metadata().weights() == nullptr)) {
+    Log::Fatal("FLC_EnsembleTrainFoldMembers: training on part of the rows needs fold_ids and weights, "
+               "and does not support nested CatCTR");
   }
 
   const auto t_start = std::chrono::steady_clock::now();
@@ -258,6 +276,8 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   std::vector<std::unique_ptr<Dataset>> shared_train_ds(max_fid >= 0 ? static_cast<size_t>(max_fid + 1) : 0);
   std::vector<std::unique_ptr<Dataset>> shared_valid_ds(max_fid >= 0 ? static_cast<size_t>(max_fid + 1) : 0);
   std::vector<std::unique_ptr<EmbeddedCatCTRPool>> fold_ctr_pools(max_fid >= 0 ? static_cast<size_t>(max_fid + 1) : 0);
+  // folds whose validation rows all have zero weight have no metric value to stop on
+  std::vector<uint8_t> fold_scorable(max_fid >= 0 ? static_cast<size_t>(max_fid + 1) : 0, 1u);
 
   if (fold_ids != nullptr && max_fid >= 0) {
     const label_t* all_labels = train_data->metadata().label();
@@ -332,9 +352,19 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
       for (data_size_t i = 0; i < num_data; ++i) {
         if (fold_ids[i] == static_cast<uint8_t>(f)) {
           va.push_back(i);
-        } else {
+        } else if (row_options == nullptr || row_options->train_rows[i] != 0u) {
           tr.push_back(i);
         }
+      }
+      const bool neutral_fold = (row_options != nullptr && tr.empty());
+      if (neutral_fold) {
+        for (data_size_t i = 0; i < num_data; ++i) {
+          if (fold_ids[i] != static_cast<uint8_t>(f)) tr.push_back(i);
+        }
+      }
+      if (row_options != nullptr) {
+        fold_scorable[static_cast<size_t>(f)] =
+            std::any_of(va.begin(), va.end(), [&](data_size_t i) { return all_weights[i] > 0.0f; }) ? 1u : 0u;
       }
       if (tr.empty() || va.empty()) {
         Log::Fatal("FLC_EnsembleTrainFoldMembers: fold %d must have both training and validation rows", f);
@@ -595,6 +625,22 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
         shared_train_ds[static_cast<size_t>(f)]->CopyFeatureMapperFrom(train_data);
         shared_train_ds[static_cast<size_t>(f)]->CopySubrow(
             train_data, tr.data(), static_cast<data_size_t>(tr.size()), true);
+        if (neutral_fold) {
+          const std::vector<label_t> half(tr.size(), 0.5f);
+          const std::vector<label_t> ones(tr.size(), 1.0f);
+          shared_train_ds[static_cast<size_t>(f)]->SetFloatField("label", half.data(),
+                                                                 static_cast<data_size_t>(tr.size()));
+          shared_train_ds[static_cast<size_t>(f)]->SetFloatField("weight", ones.data(),
+                                                                 static_cast<data_size_t>(tr.size()));
+        } else if (row_options != nullptr) {
+          const double scale = row_options->weight_scale[static_cast<size_t>(f)];
+          std::vector<label_t> scaled(tr.size());
+          for (size_t j = 0; j < tr.size(); ++j) {
+            scaled[j] = static_cast<label_t>(static_cast<double>(all_weights[tr[j]]) * scale);
+          }
+          shared_train_ds[static_cast<size_t>(f)]->SetFloatField("weight", scaled.data(),
+                                                                 static_cast<data_size_t>(tr.size()));
+        }
 
         shared_valid_ds[static_cast<size_t>(f)].reset(new Dataset(static_cast<data_size_t>(va.size())));
         shared_valid_ds[static_cast<size_t>(f)]->CopyFeatureMapperFrom(train_data);
@@ -732,10 +778,12 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     std::unique_ptr<Metric> valid_metric;
     std::vector<const Metric*> valid_metric_ptrs;
     if (cv_member && ds_va != nullptr) {
-      valid_metric.reset(Metric::CreateMetric(metric_name, cfg));
-      CHECK_NOTNULL(valid_metric.get());
-      valid_metric->Init(ds_va->metadata(), ds_va->num_data());
-      valid_metric_ptrs.push_back(valid_metric.get());
+      if (fold_scorable[static_cast<size_t>(sp.fold_id)] != 0u) {
+        valid_metric.reset(Metric::CreateMetric(metric_name, cfg));
+        CHECK_NOTNULL(valid_metric.get());
+        valid_metric->Init(ds_va->metadata(), ds_va->num_data());
+        valid_metric_ptrs.push_back(valid_metric.get());
+      }
       bst->AddValidDataset(ds_va, valid_metric_ptrs);
     }
 
@@ -755,7 +803,9 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
         if (!evals.empty()) {
           // Convert to minimization loss regardless of metric sign.
           const double cur_loss = (factor < 0.0) ? evals[0] : -evals[0];
-          if (std::isfinite(cur_loss) && cur_loss < best_score) {
+          // the batched trainers ask for early_stopping_min_delta; other callers of this one never did
+          const double min_gain = (row_options != nullptr && best_iter > 0) ? cfg.early_stopping_min_delta : 0.0;
+          if (std::isfinite(cur_loss) && cur_loss < best_score - min_gain) {
             best_score = cur_loss;
             best_iter = iter;
             if (return_oof) {

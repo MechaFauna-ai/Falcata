@@ -27,6 +27,7 @@ OBJECTS = \
     boosting/ensemble_l2_stacker.o \
     boosting/ensemble_orchestrator.o \
     boosting/ensemble_target_transform.o \
+    boosting/signed_magnitude.o \
     boosting/feature_neutral.o \
     boosting/gbdt.o \
     boosting/gbdt_model_binary.o \

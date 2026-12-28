@@ -1055,7 +1055,7 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
       FoldMemberTrainResult res_f = TrainEnsembleFoldMembers(
           nested_fold_datasets[static_cast<size_t>(f)], effective_base_params, specs_f, fids_r,
           max_rounds_f, cfg.default_early_stopping_rounds, /*return_oof=*/true, n_grp,
-          /*nested_ctr=*/nullptr, rem_f);
+          /*nested_ctr=*/nullptr, rem_f, cfg.fold_row_options);
       total_wall_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_f).count();
       if (res_f.time_limit_reached) {
         out.time_limit_reached = true;
@@ -1126,7 +1126,7 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
   const auto t0 = std::chrono::steady_clock::now();
   FoldMemberTrainResult res = TrainEnsembleFoldMembers(
       train_data, effective_base_params, specs, fids_r, max_rounds, cfg.default_early_stopping_rounds,
-      /*return_oof=*/true, n_grp, /*nested_ctr=*/nullptr, rep_time_limit_sec);
+      /*return_oof=*/true, n_grp, /*nested_ctr=*/nullptr, rep_time_limit_sec, cfg.fold_row_options);
   const double dt_train = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   out.batch_wall_s = dt_train;
   out.time_limit_reached = res.time_limit_reached;

@@ -105,6 +105,7 @@ from .many_target import many_target_importance
 from .neural_tabular import NeuralTabularModel
 from .oblique import ObliquePool
 from .rff_kernel import RFFKernelModel
+from .signed_magnitude import SignedMagnitude, build_signed_magnitude_targets
 from .survival_forest import (
     RandomSurvivalForest,
     concordance_index,
@@ -362,6 +363,8 @@ __all__ = [
     "fit_multiclass_temperature_cv",
     "optimize_binary_threshold",
     "ModelSpec",
+    "SignedMagnitude",
+    "build_signed_magnitude_targets",
     "SelectionResult",
     "DiverseEnsemble",
     "default_diverse_specs",
