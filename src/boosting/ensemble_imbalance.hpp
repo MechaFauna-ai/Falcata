@@ -6,6 +6,7 @@
 #define FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 
 #include <Falcata/config.h>
+#include <Falcata/dataset.h>
 #include <Falcata/meta.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -84,6 +85,21 @@ inline void CheckSoftLabelMemberConfig(const Config& config, const char* api_nam
   if (option != nullptr) {
     Log::Fatal("%s: member %d sets %s, which objective=cross_entropy (soft labels) does not support",
                api_name, member, option);
+  }
+}
+
+/*! \brief Refuse labels that are not probabilities, on every row: held-out folds are scored on theirs. */
+inline void CheckSoftLabels(const Metadata& metadata, data_size_t num_data, const char* api_name) {
+  if (metadata.has_non_finite_label()) {
+    Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], but the Dataset had a NaN or infinite label",
+               api_name);
+  }
+  const label_t* label = metadata.label();
+  for (data_size_t i = 0; i < num_data; ++i) {
+    if (!(label[i] >= 0.0f && label[i] <= 1.0f)) {
+      Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], got %g at row %d", api_name,
+                 static_cast<double>(label[i]), static_cast<int>(i));
+    }
   }
 }
 

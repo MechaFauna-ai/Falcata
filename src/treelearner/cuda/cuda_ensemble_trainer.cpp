@@ -421,6 +421,9 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
   if (template_objective_ != nullptr) {
     template_objective_->Init(train_data_->metadata(), num_data_);
   }
+  if (soft_labels_) {
+    CheckSoftLabels(train_data_->metadata(), num_data_, "CUDAEnsembleTrainer");
+  }
 
   const label_t* host_labels = train_data_->metadata().label();
   CHECK_NOTNULL(host_labels);
@@ -750,13 +753,17 @@ void CUDAEnsembleTrainer::FinalizeMemberStatsAndInitScore(MemberState* m,
 
   if (soft_labels_) {
     // CrossEntropy::BoostFromScore on the member's rows; no classes, so no label weights and no prior shift.
-    m->need_train = (st.sum_w > 0.0);
-    double pavg = (st.sum_w > 0.0) ? (st.sum_l / st.sum_w) : 0.5;
+    if (!(st.sum_w > 0.0)) {
+      Log::Fatal("CUDAEnsembleTrainer: the training rows of a member have a zero sum of weights");
+    }
+    m->need_train = true;
+    double pavg = st.sum_l / st.sum_w;
     pavg = std::min(pavg, 1.0 - static_cast<double>(kEpsilon));
     pavg = std::max(pavg, static_cast<double>(kEpsilon));
     m->train_prior = pavg;
     m->val_score_offset = 0.0;
-    m->init_score = m->config.boost_from_average ? std::log(pavg / (1.0 - pavg)) : 0.0;
+    m->auto_init_score = std::log(pavg / (1.0 - pavg));
+    m->init_score = m->config.boost_from_average ? m->auto_init_score : 0.0;
     return;
   }
 
@@ -2623,6 +2630,11 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         }
       }
       double const_val = is_first_tree ? m.init_score : 0.0;
+      if (soft_labels_ && is_first_tree && !m.is_rf && !m.config.boost_from_average) {
+        // a first tree without a split predicts the mean label, as in GBDT::TrainOneIter
+        const_val = m.auto_init_score;
+        EnsembleLaunchAddScalarDouble(m.cuda_scores.RawData(), const_val, num_data_, exec_stream);
+      }
       if (m.is_rf) {
         if (use_breiman_rf) {
           const double wp_num = m.label_w_pos * m.train_prior;

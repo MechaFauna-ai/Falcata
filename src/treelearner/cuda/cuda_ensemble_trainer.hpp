@@ -451,6 +451,7 @@ class MultiGPUValidMeanBarrier {
     EnsembleMemberSpec spec;
     std::unique_ptr<ColSampler> col_sampler;
     double init_score = 0.0;
+    double auto_init_score = 0.0;  // soft labels: the logit of the mean label, also when boost_from_average=false
     std::vector<double> init_scores;        // length num_class_ for kMulticlass (0 when boost_from_average=false)
     std::vector<double> auto_init_scores;   // length num_class_ for kMulticlass (always log(max(eps, prob)))
     std::vector<uint8_t> class_need_train;  // length num_class_ for kMulticlass

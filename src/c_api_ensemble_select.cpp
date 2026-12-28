@@ -735,7 +735,7 @@ int FLC_OptimizeBinaryThreshold(
   API_END();
 }
 
-int FLC_EnsembleSelectAndMerge(
+int FLC_EnsembleSelectAndMergeEx(
     const double* oof_raw,
     const double* y,
     const double* sample_weight,
@@ -757,6 +757,7 @@ int FLC_EnsembleSelectAndMerge(
     const int* member_num_iterations,
     int num_members,
     int num_threads,
+    int soft_labels,
     double* out_weights,
     double* out_intercept,
     double* out_best_alpha,
@@ -776,15 +777,22 @@ int FLC_EnsembleSelectAndMerge(
     Log::Fatal("FLC_EnsembleSelectAndMerge: invalid method_kind %d (expected 0..16)", method_kind);
   }
   const bool bin = (is_binary != 0);
-  const bool soft = (is_binary == 2);
+  const bool soft = (soft_labels != 0);
   if (soft) {
+    if (!bin) {
+      Log::Fatal("FLC_EnsembleSelectAndMergeEx: soft_labels needs is_binary != 0");
+    }
+    if (sigmoid != 1.0) {
+      // a merged cross_entropy booster always applies the plain sigmoid
+      Log::Fatal("FLC_EnsembleSelectAndMergeEx: soft_labels needs sigmoid=1, got %g", sigmoid);
+    }
     // Class rankings, rank averages and Platt calibration need hard classes.
     if (method_kind == 5 || method_kind == 6 || method_kind >= 11) {
-      Log::Fatal("FLC_EnsembleSelectAndMerge: method_kind %d needs hard labels, not soft labels (is_binary=2)",
+      Log::Fatal("FLC_EnsembleSelectAndMerge: method_kind %d needs hard labels, not soft labels",
                  method_kind);
     }
     if (threshold_metric >= 0) {
-      Log::Fatal("FLC_EnsembleSelectAndMerge: threshold_metric needs hard labels, not soft labels (is_binary=2)");
+      Log::Fatal("FLC_EnsembleSelectAndMerge: threshold_metric needs hard labels, not soft labels");
     }
   }
   if (!bin && (method_kind == 2 || method_kind == 5 || method_kind == 6 || method_kind >= 9)) {
@@ -1197,6 +1205,42 @@ int FLC_EnsembleSelectAndMerge(
   if (out_oof_loss != nullptr) *out_oof_loss = oof_metric;
   if (out_pred_space != nullptr) *out_pred_space = pred_space;
   API_END();
+}
+
+int FLC_EnsembleSelectAndMerge(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int num_threads,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster) {
+  return FLC_EnsembleSelectAndMergeEx(
+      oof_raw, y, sample_weight, fold_ids, n_rows, n_families, is_binary, sigmoid, method_kind, alphas, num_alphas,
+      top_k, caruana_steps, fit_intercept, threshold_metric, threshold_beta, member_handles, member_family_ids,
+      member_num_iterations, num_members, num_threads, /*soft_labels=*/0, out_weights, out_intercept, out_best_alpha,
+      out_oof_loss, out_pred_space, out_threshold_stats, out_merged_booster);
 }
 
 int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,

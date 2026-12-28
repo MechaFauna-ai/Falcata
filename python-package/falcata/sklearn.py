@@ -956,6 +956,8 @@ class FalcataModel(_FalcataModelBase):
                 _log_warning(f"Found '{alias}' in params. Will use it instead of 'objective' argument")
                 if stage == "fit":
                     self._objective = obj
+        if stage == "fit" and getattr(self, "soft_labels", False) and self._objective is None:
+            self._objective = "cross_entropy"  # an objective alias set to None
         if stage == "fit":
             if self._objective is None:
                 if isinstance(self, FalcataRegressor):
@@ -1866,7 +1868,7 @@ _SOFT_LABEL_OBJECTIVES = ("cross_entropy", "xentropy")
 # Metrics that split the labels into two classes, so they need 0/1 evaluation labels.
 _HARD_LABEL_METRICS = frozenset(
     {"auc", "roc_auc", "average_precision", "pr_auc", "prauc", "ap", "error", "binary_error", "binary_focal", "focal"}
-    | {"focal_loss", "binary_logloss", "binary"}
+    | {"focal_loss", "binary_logloss", "binary", "fairgbm", "fair_binary"}
 )
 
 
@@ -1887,6 +1889,8 @@ def _as_soft_labels(y: Any, name: str) -> np.ndarray:
 
 class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
     """Falcata classifier."""
+
+    soft_labels: bool = False  # classifiers pickled before the parameter existed do not carry it
 
     # NOTE: all args from FalcataModel.__init__() are intentionally repeated here for
     #       docs, help(), and tab completion.
@@ -2003,18 +2007,20 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
                 for i, (vx, vy) in enumerate(pairs)
             )
 
-        metrics = list(eval_metric) if isinstance(eval_metric, (list, tuple)) else [eval_metric]
-        metrics = [
-            "cross_entropy" if isinstance(m, str) and m in ("logloss", "binary_logloss") else m
-            for m in metrics
-            if m is not None
-        ]
+        def split_names(value: Any) -> List[Any]:
+            """Split comma-separated names and lower them, as the native parser does; keep callables."""
+            items = [value] if isinstance(value, str) or callable(value) else list(value or ())
+            out: List[Any] = []
+            for item in items:
+                out.extend([m.strip().lower() for m in item.split(",")] if isinstance(item, str) else [item])
+            return [m for m in out if m is not None and m != ""]
+
+        metrics = ["cross_entropy" if m in ("logloss", "binary_logloss") else m for m in split_names(eval_metric)]
         named = [m for m in metrics if isinstance(m, str)]
         for alias in _ConfigAliases.get("metric"):
             value = params.get(alias)
-            if value is not None:
-                named.extend(value.split(",") if isinstance(value, str) else [m for m in value if isinstance(m, str)])
-        hard_metrics = sorted({m.strip() for m in named} & _HARD_LABEL_METRICS)
+            named.extend(m for m in split_names(value) if isinstance(m, str))
+        hard_metrics = sorted(set(named) & _HARD_LABEL_METRICS)
         # the metric is also evaluated on the training data when that is an evaluation set
         if hard_metrics and any(np.any((v > 0.0) & (v < 1.0)) for v in valid_y or ()):
             raise ValueError(

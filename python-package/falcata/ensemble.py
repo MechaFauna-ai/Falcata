@@ -2086,14 +2086,14 @@ def select_and_merge_ensemble(
     top_k_int = int(top_k)
     top_k_c = min(top_k_int, int(X_arr.shape[1])) if top_k_int > 0 else 0
     _safe_call(
-        _LIB.FLC_EnsembleSelectAndMerge(
+        _LIB.FLC_EnsembleSelectAndMergeEx(
             X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             sw_ptr,
             fid_ptr,
             ctypes.c_int64(X_arr.shape[0]),
             ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_int(2 if soft_labels else (1 if task == "binary" else 0)),
+            ctypes.c_int(1 if task == "binary" else 0),
             ctypes.c_double(float(sigmoid)),
             ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
             alpha_ptr,
@@ -2108,6 +2108,7 @@ def select_and_merge_ensemble(
             niters_ptr,
             ctypes.c_int(num_members),
             ctypes.c_int(int(num_threads)),
+            ctypes.c_int(1 if soft_labels else 0),
             out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             ctypes.byref(out_b),
             ctypes.byref(out_alpha),
@@ -2373,6 +2374,8 @@ def optimize_binary_threshold(
 
 class Ensemble:
     """Batched single-GPU GBDT ensemble trainer & predictor sharing one immutable Dataset."""
+
+    _is_soft: bool = False  # ensembles pickled before soft labels existed do not carry it
 
     def __init__(
         self,

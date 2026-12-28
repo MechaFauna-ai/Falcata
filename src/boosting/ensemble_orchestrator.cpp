@@ -215,7 +215,9 @@ void ValidateBatchedFamilyOverrides(const ParamMap& base_map,
       if (cls == C_API_ENSEMBLE_OVERRIDE_IMMUTABLE) {
         const bool compat_bin_focal =
             base_is_bin && kv.first == "objective" && IsBinaryObjectiveStr(ToLowerCopy(kv.second));
-        if (compat_bin_focal) {
+        const bool same_soft = kv.first == "objective" && IsSoftLabelObjectiveStr(ToLowerCopy(base_cfg.objective)) &&
+                               IsSoftLabelObjectiveStr(ToLowerCopy(kv.second));
+        if (compat_bin_focal || same_soft) {
           continue;
         }
         auto it_base = base_map.find(kv.first);

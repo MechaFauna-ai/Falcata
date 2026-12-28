@@ -594,6 +594,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     // Row policies may cut through queries, which drops the groups of a member's Dataset.
     Log::Fatal("%s: bagging_by_query=true requires a ranking objective", api_name);
   }
+  if (base_is_soft) {
+    CheckSoftLabels(train_data->metadata(), num_data, api_name);
+  }
   const int num_class = base_is_multi ? base_config.num_class : 1;
   if (base_is_multi) {
     if (num_class < 2) {

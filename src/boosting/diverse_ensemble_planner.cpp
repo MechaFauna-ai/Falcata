@@ -876,7 +876,11 @@ EnsembleAutoGatingPlan PlanEnsembleAutoGating(const EnsembleAutoGatingRequest& r
                                       ? "binary"
                                       : ((task == PlannerTask::kMulticlass) ? "multiclass" : "regression");
   const std::string base_obj = GetLowerStr(base_canon, "objective", default_obj);
-  if (base_obj == "cross_entropy" || base_obj == "xentropy") {
+  const bool soft_labels = base_obj == "cross_entropy" || base_obj == "xentropy";  // no classes, so no minority
+  if (soft_labels) {
+    if (req.imbalance == 1) {
+      Log::Fatal("%s: imbalance=1 needs hard 0/1 labels, not objective=%s", kCaller, base_obj.c_str());
+    }
     plan.strip_rf_breiman_leaves = true;  // Breiman leaves are fitted for hard classes
   }
   const bool base_reg_sqrt = GetBoolParam(base_canon, "reg_sqrt", false);
@@ -918,7 +922,7 @@ EnsembleAutoGatingPlan PlanEnsembleAutoGating(const EnsembleAutoGatingRequest& r
   // 3. Auto imbalance & tail_bin_fraction gating.
   const bool has_minority_rate = (req.minority_rate >= 0.0);
   const bool is_imbalanced = (req.minority_rate > 0.0 && req.minority_rate < req.imbalance_threshold);
-  plan.imbalance_applied = (task == PlannerTask::kBinary) &&
+  plan.imbalance_applied = (task == PlannerTask::kBinary) && !soft_labels &&
                            (req.imbalance == 1 || (req.imbalance == -1 && is_imbalanced));
   plan.effective_tail_bin_fraction =
       (plan.imbalance_applied && !plan.base_has_tail_bin_fraction) ? 0.2 : -1.0;

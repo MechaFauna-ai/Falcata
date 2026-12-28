@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import falcata as flc
+from falcata.diverse_ensemble import _plan_auto_gating_native
 from falcata.ensemble import eval_oof_loss, select_and_merge_ensemble
 
 HAS_CUDA = os.environ.get("TASK", "") == "cuda"
@@ -226,7 +227,7 @@ def _check_ensemble_case(device, seed):
     fold = rng.integers(0, 3, n).astype(np.int32)
     fold[:3] = [0, 1, 2]
     ens = flc.Ensemble(params, members=3, num_boost_round=rounds)
-    ens.fit(flc.Dataset(X, y, weight=w, params=params), fold_ids=fold)
+    ens.fit(flc.Dataset(X, y, weight=w, params=params), fold_ids=fold, return_oof=True)
     oof = np.asarray(ens.oof_predictions_, dtype=np.float64).ravel()
     ref = np.empty(n)
     for k in range(3):
@@ -325,7 +326,7 @@ def test_selector_refusals_and_eval_oof_loss():
         select_and_merge_ensemble(oof, y, method="best", threshold_metric="f1", soft_labels=True)
     with pytest.raises(flc.basic.FalcataError, match=r"\[0, 1\]"):
         select_and_merge_ensemble(oof, y + 1.0, method="best", soft_labels=True)
-    y64 = y.astype(np.float64)
+    y64, p = y.astype(np.float64), p.astype(np.float64)
     assert eval_oof_loss(p, y, space="prob", metric="cross_entropy") == pytest.approx(_cross_entropy(y64, p), rel=1e-9)
     raw = np.log(p / (1 - p))
     assert eval_oof_loss(raw, y, metric="cross_entropy") == pytest.approx(_cross_entropy(y64, p), rel=1e-9)
@@ -467,3 +468,98 @@ def test_diverse_ensemble_refuses_class_options(kwargs):
 def test_cross_entropy_without_soft_labels_is_refused():
     with pytest.raises(ValueError, match="soft_labels=True"):
         flc.DiverseEnsemble(base_params={"objective": "cross_entropy"})
+
+
+# ---------------------------------------------------------------- edge cases
+
+
+def test_objects_from_before_soft_labels_still_predict():
+    X, y, _ = _data(n=300)
+    hard = (y > 0.5).astype(int)
+    clf = flc.FalcataClassifier(n_estimators=2, verbose=-1).fit(X, hard)
+    old = pickle.loads(pickle.dumps(clf))
+    del old.__dict__["soft_labels"]
+    np.testing.assert_array_equal(old.predict_proba(X), clf.predict_proba(X))
+    params = {"objective": "regression", "device_type": "cpu", "verbose": -1}
+    ens = flc.Ensemble(params, members=2, num_boost_round=2).fit(flc.Dataset(X, y, params=params))
+    expected = ens.predict(X)
+    del ens.__dict__["_is_soft"]
+    np.testing.assert_array_equal(ens.predict(X), expected)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("boost_from_average", [True, False])
+def test_first_tree_without_a_split_predicts_the_mean_label(device, boost_from_average):
+    X, _, _ = _data(n=400)
+    params = {
+        "objective": "cross_entropy",
+        "device_type": device,
+        "boost_from_average": boost_from_average,
+        "verbose": -1,
+    }
+    ens = flc.Ensemble(params, members=2, num_boost_round=3)
+    ens.fit(flc.Dataset(X, np.full(400, 0.3), params=params), fold_ids=np.arange(400) % 2, return_oof=True)
+    np.testing.assert_allclose(ens.predict(X), 0.3, atol=1e-5)
+    np.testing.assert_allclose(np.ravel(ens.oof_predictions_), 0.3, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("bad", [2.0, np.nan])
+def test_ensemble_checks_the_labels_of_held_out_rows(device, bad):
+    X, y, _ = _data(n=300)
+    fold = np.arange(300) % 3
+    y[0] = bad  # fold 0 is held out by its member
+    params = {"objective": "cross_entropy", "device_type": device, "verbose": -1}
+    with pytest.raises(flc.basic.FalcataError, match=r"\[0"):
+        flc.Ensemble(params, members=3, num_boost_round=2).fit(flc.Dataset(X, y, params=params), fold_ids=fold)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ensemble_refuses_a_member_without_weight(device):
+    X, y, _ = _data(n=300)
+    fold = np.arange(300) % 3
+    params = {"objective": "cross_entropy", "device_type": device, "verbose": -1}
+    data = flc.Dataset(X, y, weight=(fold == 0).astype(np.float32), params=params)
+    with pytest.raises(flc.basic.FalcataError, match="weights"):
+        flc.Ensemble(params, members=3, num_boost_round=2).fit(data, fold_ids=fold)
+
+
+@pytest.mark.parametrize("metric", ["AUC", "auc,cross_entropy", ["cross_entropy", "Binary_Error"], "fairgbm"])
+def test_class_metrics_are_recognised_in_every_spelling(metric):
+    X, y, _ = _data(n=300)
+    with pytest.raises(ValueError, match="hard 0/1 labels"):
+        flc.FalcataClassifier(soft_labels=True, verbose=-1).fit(X, y, eval_set=[(X, y)], eval_metric=metric)
+
+
+def test_unset_objective_alias_keeps_cross_entropy():
+    X, y, _ = _data(n=300)
+    clf = flc.FalcataClassifier(soft_labels=True, application=None, n_estimators=3, verbose=-1).fit(X, y)
+    assert clf.booster_.dump_model()["objective"].startswith("cross_entropy")
+
+
+def test_spec_metric_and_objective_alias():
+    X, y, _ = _data(n=400)
+    for params in ({"metric": "auc"}, {"metric": "auc", "linear_tree": True}):
+        with pytest.raises(ValueError, match="metric"):
+            flc.DiverseEnsemble(soft_labels=True, specs=[flc.ModelSpec("a", params)])
+    ens = flc.DiverseEnsemble(
+        soft_labels=True,
+        specs=[flc.ModelSpec("a", {"objective": "xentropy", "num_leaves": 7})],
+        base_params={"device_type": "cpu", "verbose": -1},
+        num_boost_round=5,
+    ).fit(X, y)
+    assert ens.predict_proba(X).shape[0] == 400
+
+
+def test_selector_needs_the_plain_sigmoid():
+    _, y, p = _data(n=300)
+    with pytest.raises(flc.basic.FalcataError, match="sigmoid"):
+        select_and_merge_ensemble(np.column_stack([p, -p]), y, method="mean", sigmoid=2.0, soft_labels=True)
+
+
+def test_native_planner_has_no_minority_class():
+    request = {"task": "binary", "minority_rate": 0.01, "n_rows": 5000, "n_raw_features": 10}
+    assert _plan_auto_gating_native(request, {"objective": "binary"})["imbalance_applied"]
+    assert not _plan_auto_gating_native(request, {"objective": "cross_entropy"})["imbalance_applied"]
+    with pytest.raises(flc.basic.FalcataError, match="imbalance=1"):
+        _plan_auto_gating_native({**request, "imbalance": 1}, {"objective": "cross_entropy"})

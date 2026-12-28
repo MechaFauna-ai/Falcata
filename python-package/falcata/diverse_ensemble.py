@@ -289,6 +289,10 @@ def _check_soft_label_params(params: Dict[str, Any], where: str) -> None:
         raise ValueError(
             f"soft_labels=True trains objective='cross_entropy', but {where} sets objective={objective!r}; remove it."
         )
+    metric = canon.get("metric") or ()
+    names = metric.split(",") if isinstance(metric, str) else metric
+    if any(str(m).strip().lower() not in ("", "none", *_SOFT_LABEL_OBJECTIVES) for m in names):
+        raise ValueError(f"soft_labels=True validates with metric='cross_entropy', but {where} sets metric={metric!r}.")
     for name, neutral in _SOFT_LABEL_REFUSED_PARAMS.items():
         value = canon.get(name)
         if value is None:
@@ -3692,7 +3696,7 @@ class DiverseEnsemble:
                 "reg_rec_huber": bool(reg_rec_huber),
                 "reg_rec_log1p": bool(reg_rec_log1p),
                 "reg_y_min": float(reg_y_min),
-                "imbalance": 0 if self._soft_labels else _tri_state(self.imbalance),
+                "imbalance": _tri_state(self.imbalance),
                 "skewed_target": _tri_state(self.skewed_target),
                 "include_linear_trees": _tri_state(self.include_linear_trees),
                 "include_sparse_oblique": _tri_state(so_mode),
