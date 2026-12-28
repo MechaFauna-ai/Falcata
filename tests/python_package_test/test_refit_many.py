@@ -321,7 +321,7 @@ def test_validation():
         model.refit_many(X, [y[:-1], y[:-1]])
     with pytest.raises(ValueError, match="1 dimensions"):
         model.refit_many(X, y)
-    with pytest.raises(FalcataError, match="number of features"):
+    with pytest.raises(FalcataError, match="has 5 features, but the model was trained on 6"):
         model.refit_many(X[:, :-1], [y])
     for network in ({"machines": "localhost:12400"}, {"workers": "localhost:12400"}, {"num_machines": 2}):
         with pytest.raises(FalcataError, match="distributed"):
