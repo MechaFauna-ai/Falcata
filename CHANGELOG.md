@@ -7,6 +7,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## Unreleased
 
+- Fixed: on CUDA with `boosting=rf`, updating `Dataset` labels or weights mid-training
+  reused stale `forest_count_hist` gradient codes from the old labels, producing wrong
+  trees. The count-histogram cache is now invalidated whenever training fields or RF
+  gradients are recomputed.
 - Fixed: an ensemble fit on the CPU kept every member's histograms at the same
   time and could need tens of GiB (`DiverseEnsemble` on 12,000 rows: over
   48 GiB). The members now share one set of buffers, one per histogram slot,

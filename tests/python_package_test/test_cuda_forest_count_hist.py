@@ -498,3 +498,150 @@ def test_forest_group_out_of_memory_inside_a_tree(quant_mode):
     got, log = _oom_child(params, 5, hook="FALCATA_TEST_FOREST_ABORT_TREE")
     assert "ran out of device memory" in log, log[-3000:]
     assert got == want
+
+
+@pytest.mark.parametrize(
+    ("objective", "extra"),
+    [
+        ("binary", {}),
+        ("binary", {"max_depth": 6, "num_leaves": 63}),
+        ("binary", {"num_leaves": 255}),
+        ("binary", {"deterministic": True, "quant_mode": "none"}),
+        ("binary", {"_plan_extra": ",forest_group:4"}),
+        ("multiclass", {"num_class": 3}),
+        ("regression", {}),
+    ],
+    ids=[
+        "binary-default",
+        "binary-depth6",
+        "binary-leaves255",
+        "binary-det-none",
+        "binary-forest-group4",
+        "multiclass",
+        "regression-2val",
+    ],
+)
+def test_count_hist_set_label_mid_training_invalidates_cache(objective, extra):
+    # Regression test for #1431: updating Dataset labels mid-training during boosting=rf must invalidate
+    # CUDACountHistCache so later trees do not reuse the old labels' gradient codes (including when pre-grown
+    # forest_group rounds are queued and dropped).
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(3000, 6))
+    z = X[:, 0] + X[:, 1] * X[:, 2]
+    if objective == "multiclass":
+        y = np.digitize(z, [-0.5, 0.5]).astype(float)
+        new_y = (y + 1) % 3
+    else:
+        y = (z > 0.8).astype(float)
+        new_y = 1.0 - y
+
+    extra_params = dict(extra)
+    plan_extra = extra_params.pop("_plan_extra", "")
+
+    def _run(labels, updated_labels=None, plan="auto"):
+        params = {
+            "objective": objective,
+            "boosting": "rf",
+            "bagging_freq": 1,
+            "bagging_fraction": 0.7,
+            "device_type": "cuda",
+            "cuda_plan": plan,
+            "seed": 1,
+            "verbosity": -1,
+            **extra_params,
+        }
+        data = flc.Dataset(X, labels)
+        booster = flc.Booster(params, data)
+        for i in range(6):
+            if i == 3 and updated_labels is not None:
+                data.set_label(updated_labels)
+            booster.update()
+        return booster.predict(X, start_iteration=3)
+
+    det_on = "auto,nonquant_deterministic:on" + plan_extra
+    det_off = "auto,nonquant_deterministic:on,forest_count_hist:off" + plan_extra
+    got = _run(y, new_y, plan=det_on)
+    expected = _run(new_y, plan=det_on)
+    ref_off = _run(y, new_y, plan=det_off)
+    np.testing.assert_array_equal(got, expected)
+    np.testing.assert_array_equal(got, ref_off)
+
+
+def test_count_hist_set_label_rebuilds_codes_diag():
+    # Confirm forest_count_hist actually engages before and after set_label (rebuilding codes twice).
+    script = """
+import numpy as np
+import falcata as flc
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(3000, 6))
+y = (X[:, 0] + X[:, 1] * X[:, 2] > 0.8).astype(float)
+params = {
+    "objective": "binary",
+    "boosting": "rf",
+    "bagging_freq": 1,
+    "bagging_fraction": 0.7,
+    "device_type": "cuda",
+    "cuda_plan": "auto",
+    "seed": 1,
+    "verbosity": -1,
+}
+data = flc.Dataset(X, y)
+booster = flc.Booster(params, data)
+for i in range(6):
+    if i == 3:
+        data.set_label(1.0 - y)
+    booster.update()
+preds = booster.predict(X, start_iteration=3)
+acc = float(np.mean((preds > 0.5) == (1.0 - y)))
+assert acc > 0.90, f"expected accuracy > 0.90 on default plan after set_label, got {acc:.3f}"
+"""
+    env = dict(os.environ)
+    env["FALCATA_DEBUG"] = "diag"
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr[-3000:]
+    code_lines = [line for line in res.stderr.splitlines() if "codes for gradients" in line]
+    assert len(code_lines) == 2, code_lines
+
+
+def test_count_hist_set_weight_and_clear_mid_training():
+    rng = np.random.default_rng(4)
+    X = rng.normal(size=(2500, 6))
+    y = (X[:, 0] - 0.5 * X[:, 1] > 0.2).astype(float)
+    new_y = 1.0 - y
+    w = rng.uniform(0.5, 2.0, size=len(y))
+    params = {
+        "objective": "binary",
+        "boosting": "rf",
+        "bagging_freq": 1,
+        "bagging_fraction": 0.7,
+        "device_type": "cuda",
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "seed": 3,
+        "verbosity": -1,
+    }
+
+    ds = flc.Dataset(X, y)
+    booster = flc.Booster(params, ds)
+    for i in range(6):
+        if i == 2:
+            ds.set_weight(w)
+        elif i == 4:
+            ds.set_weight(None)
+            ds.set_label(new_y)
+        booster.update()
+    got = booster.predict(X, start_iteration=4)
+
+    ds_ref = flc.Dataset(X, new_y)
+    ref = flc.Booster(params, ds_ref)
+    for _ in range(6):
+        ref.update()
+    expected = ref.predict(X, start_iteration=4)
+    np.testing.assert_array_equal(got, expected)

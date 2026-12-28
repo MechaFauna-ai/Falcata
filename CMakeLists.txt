@@ -1682,6 +1682,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_goss_pl_era_oblique.cpp
         tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp
         tests/cpp_tests/test_cuda_monotone_forced_cat.cpp
+        tests/cpp_tests/test_cuda_rf_count_hist_invalidation.cpp
         tests/cpp_tests/test_cuda_iforest_catctr_fp.cpp
         tests/cpp_tests/test_cuda_predict_parity.cpp
     )
