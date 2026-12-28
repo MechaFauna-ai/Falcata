@@ -360,7 +360,8 @@ struct VectorLeafSmoothRefit {
       if (!fitted) {
         // increasing: the right child is not below the left one
         const bool take_high = (node_monotone[n] > 0) != left_unlabelled;
-        value = labelled >= 0 ? (take_high ? node_hess : node_grad)[At(labelled, t)] : leaf_output[At(~labelled, t)];
+        const double* range = take_high ? node_hess : node_grad;
+        value = labelled >= 0 ? range[At(labelled, t)] : leaf_output[At(~labelled, t)];
       }
       for (int side = 0; side < 2; ++side) {
         const int child = side == 0 ? left_child[n] : right_child[n];
