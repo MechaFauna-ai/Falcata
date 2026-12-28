@@ -18,6 +18,14 @@
 
 namespace Falcata {
 
+/*! \brief Whether a split's two outputs differ by more than rounding (smoothing a capped output can move it by that) */
+FLC_HOSTDEV inline bool OutputsDiffer(const double left, const double right) {
+  const double difference = left > right ? left - right : right - left;
+  const double left_size = left < 0.0 ? -left : left;
+  const double right_size = right < 0.0 ? -right : right;
+  return difference > 1e-12 * (left_size > right_size ? left_size : right_size);
+}
+
 /*! \brief monotone_constraints on a vector leaf ("basic" method): one target's output bounds in a node, and the rules
  *  that keep every target monotone. The children's outputs are clipped to the node's bounds. A target whose children
  *  would still break the order of a split keeps the node's own output on both sides, so the split neither helps nor
@@ -34,11 +42,12 @@ struct VectorLeafBounds {
   FLC_HOSTDEV double Clip(const double output) const { return output < min ? min : (output > max ? max : output); }
 
   /*! \brief one target's child outputs under the constraints; false if the target keeps the node's output
-   *  \param type monotone_constraints of the split's feature (0 for a categorical split) */
+   *  \param type monotone_constraints of the split's feature (0 for a categorical split). Equal outputs count as the
+   *  wrong order: with lambda_l1 or path_smooth they are worse than the node's, and rounding must not decide */
   FLC_HOSTDEV bool Constrain(const int type, const double node_output, double* left, double* right) const {
     *left = Clip(*left);
     *right = Clip(*right);
-    if ((type > 0 && *left > *right) || (type < 0 && *left < *right)) {
+    if ((type > 0 && *left > *right) || (type < 0 && *left < *right) || (type != 0 && !OutputsDiffer(*left, *right))) {
       *left = *right = Clip(node_output);
       return false;
     }
@@ -110,14 +119,6 @@ struct VectorLeafReg {
 
   FLC_HOSTDEV bool smoothing() const { return path_smooth > static_cast<double>(kEpsilon); }
 
-  /*! \brief Whether a split's two outputs differ by more than rounding (smoothing a capped output can move it by that) */
-  FLC_HOSTDEV static bool OutputsDiffer(const double left, const double right) {
-    const double difference = left > right ? left - right : right - left;
-    const double left_size = left < 0.0 ? -left : left;
-    const double right_size = right < 0.0 ? -right : right;
-    return difference > 1e-12 * (left_size > right_size ? left_size : right_size);
-  }
-
   FLC_HOSTDEV double Output(const double grad, const double hess, const double l2, const data_size_t count,
                             const double parent_output) const {
     return smoothing() ?
@@ -143,10 +144,10 @@ struct VectorLeafReg {
   }
 
   /*! \brief one target's gain from a split under monotone constraints. A target that keeps the node's output adds
-   *  node_gain, its share of what the split must beat, and so does a target that a bound makes lose; *any_free is set
-   *  for every other target. A target of which one child has no label (its Hessian is at most unlabelled_hess, see
-   *  UnlabelledHessian; negative if no label can be missing) has no order to keep: the refit gives that child an output
-   *  that fits the other one. */
+   *  node_gain, its share of what the split must beat, and so does a target that a bound makes lose or gives one output
+   *  on both sides (with lambda_l1 the formula can call that a gain); *any_free is set for every other target. A target
+   *  of which one child has no label (its Hessian is at most unlabelled_hess, see UnlabelledHessian; negative if no
+   *  label can be missing) has no order to keep: the refit gives that child an output that fits the other one. */
   FLC_HOSTDEV double ConstrainedGain(const double left_grad, const double left_hess, const data_size_t left_count,
                                      const double right_grad, const double right_hess, const data_size_t right_count,
                                      const double l2, const double node_output, const double node_gain,
@@ -165,7 +166,7 @@ struct VectorLeafReg {
       if (gain < node_gain && output != free) {
         return node_gain;
       }
-      *any_free = true;
+      *any_free |= type == 0;  // else both children end up with this output
       return gain;
     }
     const double free_left = Output(left_grad, left_hess, l2, left_count, node_output);
@@ -177,7 +178,7 @@ struct VectorLeafReg {
     }
     const double gain = SplitGainMath::LeafGainGivenOutput<true, double>(left_grad, left_hess, lambda_l1, l2, left) +
                         SplitGainMath::LeafGainGivenOutput<true, double>(right_grad, right_hess, lambda_l1, l2, right);
-    if (gain < node_gain && (left != free_left || right != free_right)) {
+    if ((left != free_left || right != free_right) && (gain < node_gain || !OutputsDiffer(left, right))) {
       return node_gain;
     }
     *any_free = true;

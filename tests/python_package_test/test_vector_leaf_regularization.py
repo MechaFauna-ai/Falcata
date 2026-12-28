@@ -189,6 +189,11 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
                 yield np.isin(x, [s[1] for s in order[: i + 1]]), p["lambda_l2"] + p["cat_l2"]
 
 
+def _wrong_order(left, right, direction):
+    """Equal outputs (up to rounding) are out of order too: they are never better than the node's one output."""
+    return direction != 0 and ((right - left) * direction < 0 or np.isclose(left, right, rtol=1e-12, atol=0))
+
+
 def _try_monotone_split(node, feature, direction, mask, l2, left, right, is_cat, p):
     """Score one split target by target: a target the split would put in the wrong order keeps the node's output.
 
@@ -207,7 +212,7 @@ def _try_monotone_split(node, feature, direction, mask, l2, left, right, is_cat,
         l_free = float(_output(left[0][t], left_hess[t], l2, left[2], parent, p))
         r_free = float(_output(right[0][t], right_hess[t], l2, right[2], parent, p))
         l_out, r_out = (min(max(out, low), high) for out in (l_free, r_free))
-        if ordered[t] and (r_out - l_out) * direction < 0:
+        if ordered[t] and _wrong_order(l_out, r_out, direction):
             outputs[t] = parent
             continue
         outputs[t] = l_out, r_out
@@ -222,8 +227,8 @@ def _try_monotone_split(node, feature, direction, mask, l2, left, right, is_cat,
             before = _gain(G, H, p["lambda_l2"], n, parent, p)
         after = _gain_at(left[0][t], left_hess[t], l2, l_out, p) + _gain_at(right[0][t], right_hess[t], l2, r_out, p)
         clipped = (left_hess[t] > 0 and l_out != l_free) or (right_hess[t] > 0 and r_out != r_free)
-        if after < before and clipped:
-            continue  # a target at a bound never counts against a split
+        if clipped and (after < before or np.isclose(l_out, r_out, rtol=1e-12, atol=0)):
+            continue  # a target at a bound never counts against a split, nor for one that gives it one output
         target_gains.append(weights[t] * (after - before))
     if not target_gains or not differ:
         return

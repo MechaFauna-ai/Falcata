@@ -385,7 +385,7 @@ inline void FindBestSplitForFeatureReg(
         node.bounds[k].Constrain(monotone_type, node.parent_output[k], scanned_left ? &side_output : &other_output,
                                  scanned_left ? &other_output : &side_output);
       }
-      found = VectorLeafReg::OutputsDiffer(side_output, other_output);
+      found = OutputsDiffer(side_output, other_output);
     }
   }
   if (!found) {

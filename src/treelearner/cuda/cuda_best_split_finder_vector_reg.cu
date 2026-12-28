@@ -219,7 +219,7 @@ __device__ void WriteWinner(
   }
   // under a constraint, a child without labels takes its output from the other one
   if (!(MONOTONE && one_unlabelled && monotone_type != 0) &&
-      VectorLeafReg::OutputsDiffer(left_output, right_output)) {
+      OutputsDiffer(left_output, right_output)) {
     node.outputs_differ = true;
   }
   double* payload = out->vec_payload;

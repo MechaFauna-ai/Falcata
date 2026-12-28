@@ -20,6 +20,7 @@ from .test_vector_leaf_regularization import (
     _rows_below,
     _split_node,
     _try_monotone_split,
+    _wrong_order,
     assert_same_structure,
     check_against_reference,
     leaves_per_tree,
@@ -179,7 +180,7 @@ def run_constrained_case(device, seed):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("seed", range(12))
+@pytest.mark.parametrize("seed", [*range(12), 101])  # 101: lambda_l1 at a bound looks like a gain that is none
 def test_random_cases_match_brute_force_reference(seed, device):
     run_constrained_case(device, seed)
 
@@ -397,6 +398,21 @@ def test_a_constraint_does_not_decide_exact_ties(device):
     assert len({(root["split_feature"], root["split_gain"]) for root in roots}) == 1
 
 
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("scale", [1.0, 0.1, 0.3, 1 / 7])
+def test_a_target_with_equal_outputs_keeps_the_output_of_the_node(scale, direction, device):
+    """The second target has the same mean on both sides. With lambda_l1 the children's outputs are worse than the
+    node's, so rounding must not decide whether the target counts as moving the right way."""
+    x = np.repeat([0.0, 1.0], 60)
+    noise = np.tile([0.1, 0.2, 0.3, 0.7, 1.1, 1.3], 10)
+    Y = np.column_stack([direction * 5.0 * x, np.concatenate([noise, noise[::-1]])]) * scale
+    params = {"monotone_constraints": [direction], "num_leaves": 2, "learning_rate": 1.0, "lambda_l1": 10.0 * scale}
+    bst = train(device, x[:, None], Y, params, rounds=1)
+    assert leaves_per_tree(bst) == [2]
+    np.testing.assert_allclose(bst.predict(x[:, None])[:, 1], (Y[:, 1].sum() - 10 * scale) / 120, rtol=1e-6)
+
+
 def test_the_method_may_be_written_in_capitals():
     X, Y = make_data(15)
     params = {"monotone_constraints": MONOTONE, "num_leaves": 9}
@@ -479,7 +495,7 @@ def _constrained_leaves(tree, leaf, grad, own, p):
             nearest = max if (direction > 0) == (n_left > 0) else min
             out[_rows_below(other, leaf), t] = nearest(out[_rows_below(known, leaf), t])
             return
-        if (right - left) * direction < 0:
+        if _wrong_order(left, right, direction):
             left = right = min(max(output, low), high)
         middle = (left + right) / 2
         left_high, right_low = (min(high, middle), max(low, middle)) if direction > 0 else (high, low)
