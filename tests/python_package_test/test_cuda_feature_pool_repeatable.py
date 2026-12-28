@@ -106,15 +106,14 @@ def test_equal_operators_go_to_the_first_one_on_cpu_and_cuda(n_classes, use_fold
 @pytest.mark.parametrize("n_classes", [1, 4, 40])
 @pytest.mark.parametrize("use_folds", [True, False])
 def test_wide_tables_select_the_same_pairs_on_cpu_and_cuda(n_classes, use_folds):
-    """Many equal pairs compete for the 80 places after the linear pre-screen."""
+    """More than 80 equal pairs compete at the 80-pair linear pre-screen cutoff."""
     X, y, folds = _data(n_classes, n=5000)
-    rng = np.random.default_rng(7)
-    base = np.column_stack([X[:, :2], rng.normal(size=(len(X), 6))])
-    X = np.column_stack([base, 2.0 * base, -3.0 * base])
+    # 12 copies of (a, b) produce > 80 tied qualifying (a_i, b_j) pairs across all six cases.
+    X = np.tile(X[:, :2], (1, 12))
     pools = []
     for device in ("cpu", "cuda", "cuda"):
         pool = FeaturePool(
-            max_interactions=24, max_groupby_pairs=0, max_freq_cols=0, enable_row_stats=0, svd_rank=0, device=device
+            max_interactions=80, max_groupby_pairs=0, max_freq_cols=0, enable_row_stats=0, svd_rank=0, device=device
         )
         pool.fit_transform(
             X,
@@ -125,7 +124,7 @@ def test_wide_tables_select_the_same_pairs_on_cpu_and_cuda(n_classes, use_folds)
             fold_ids=folds if use_folds else None,
         )
         pools.append(pool.to_string())
-    assert _field(pools[0], "inter_op")
+    assert len(_field(pools[0], "inter_op").split()) == 80
     assert pools[1] == pools[2]
     for name in ("inter_col0", "inter_col1", "inter_op"):
         assert _field(pools[1], name) == _field(pools[0], name)
@@ -191,3 +190,47 @@ def test_group_sums_over_three_tile_levels_match_numpy(use_folds):
     np.testing.assert_allclose(values("gb_global_std"), [float(np.sqrt(var0))], rtol=1e-13)
     np.testing.assert_allclose(values("gb_table_mean"), mu.astype(np.float64), rtol=1e-13)
     np.testing.assert_allclose(values("gb_table_std"), sd.astype(np.float64), rtol=1e-12)
+
+
+def test_pseudo_categorical_oof_many_folds_is_byte_identical():
+    """Pseudo-categorical OOF with >8 folds across multiple 4096-row tiles repeats byte for byte."""
+    rng = np.random.default_rng(99)
+    n = 30_000
+    x0 = rng.normal(size=n)
+    x1 = 2.0 * np.sin(x0) + 0.5 * rng.normal(size=n)
+    x2 = rng.uniform(1.0, 5.0, size=n)
+    y = x1 + 0.3 * x0 * x2 + 0.2 * rng.normal(size=n)
+    X = np.column_stack([x0, x1, x2]).astype(np.float64)
+    folds = (rng.permutation(n) % 11).astype(np.uint8)
+
+    def fit(device):
+        pool = FeaturePool(
+            max_interactions=3,
+            max_groupby_pairs=4,
+            max_freq_cols=0,
+            enable_row_stats=1,
+            svd_rank=0,
+            device=device,
+        )
+        Z = pool.fit_transform(
+            X,
+            y,
+            numeric_cols=[0, 1, 2],
+            categorical_cols=[],
+            num_classes=1,
+            fold_ids=folds,
+            copy_orig=False,
+            dtype=np.float64,
+        )
+        return pool.to_string(), Z
+
+    text, Z = fit("cuda")
+    assert _field(text, "gb_global_mean")
+    for _ in range(N_REPEATS - 1):
+        text_i, Z_i = fit("cuda")
+        assert text_i == text
+        assert Z_i.tobytes() == Z.tobytes()
+    text_cpu, Z_cpu = fit("cpu")
+    for name in ("gb_cat_col", "gb_num_col"):
+        assert _field(text, name) == _field(text_cpu, name)
+    np.testing.assert_allclose(Z, Z_cpu, rtol=1e-6, atol=1e-6)
