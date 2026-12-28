@@ -5,6 +5,7 @@
  */
 #include <gtest/gtest.h>
 #include <Falcata/bin.h>
+#include <Falcata/cuda/vector_cudahost.h>
 #include <Falcata/meta.h>
 #include <Falcata/utils/common.h>
 #include <Falcata/utils/json11.h>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -755,4 +757,26 @@ TEST(CommonAlignedMalloc, RespectsPowerOfTwoAlignmentsUpTo2MiB) {
     EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % align, 0u) << "align=" << align;
     _mm_free(ptr);
   }
+}
+
+TEST(AlignmentAllocator, ChecksZeroOverflowAndAlignment) {
+  Falcata::Common::AlignmentAllocator<double, 32> alloc;
+  EXPECT_EQ(alloc.allocate(0), nullptr);
+  EXPECT_THROW((void)alloc.allocate(alloc.max_size() + 1), std::bad_alloc);
+  EXPECT_THROW((void)alloc.allocate(std::numeric_limits<size_t>::max()), std::bad_alloc);
+  double* ptr = alloc.allocate(4);
+  ASSERT_NE(ptr, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(ptr) % 32u, 0u);
+  alloc.deallocate(ptr, 4);
+}
+
+TEST(CHAllocator, ChecksZeroAndOverflow) {
+  Falcata::CHAllocator<double> alloc;
+  EXPECT_EQ(alloc.allocate(0), nullptr);
+  const size_t max_sz = std::numeric_limits<size_t>::max();
+  EXPECT_THROW((void)alloc.allocate(max_sz), std::bad_alloc);
+  EXPECT_THROW((void)alloc.allocate(max_sz / sizeof(double) + 1), std::bad_alloc);
+  double* ptr = alloc.allocate(4);
+  ASSERT_NE(ptr, nullptr);
+  alloc.deallocate(ptr, 4);
 }

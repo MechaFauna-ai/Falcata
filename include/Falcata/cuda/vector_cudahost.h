@@ -8,6 +8,7 @@
 #ifndef FALCATA_INCLUDE_FALCATA_CUDA_VECTOR_CUDAHOST_H_
 #define FALCATA_INCLUDE_FALCATA_CUDA_VECTOR_CUDAHOST_H_
 
+#include <Falcata/meta.h>
 #include <Falcata/utils/common.h>
 
 #ifdef USE_CUDA
@@ -21,6 +22,8 @@
 #endif
 
 #include <cstddef>
+#include <limits>
+#include <new>
 
 enum FLC_Device {
   lgbm_device_cpu,
@@ -106,8 +109,14 @@ struct CHAllocator {
   template <class U> CHAllocator(const CHAllocator<U>& other);
   T* allocate(std::size_t n) {
     T* ptr;
-    if (n == 0) return NULL;
+    if (n == 0) return nullptr;
+    if (n > std::numeric_limits<std::size_t>::max() - static_cast<std::size_t>(kAlignedSize - 1)) {
+      throw std::bad_alloc();
+    }
     n = SIZE_ALIGNED(n);
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+      throw std::bad_alloc();
+    }
     #ifdef USE_CUDA
       if (FLC_config_::current_device == lgbm_device_cuda && FLC_config_::EffectivePinHostAllocs()) {
         cudaError_t ret = AllocatePinnedHost(reinterpret_cast<void**>(&ptr), n*sizeof(T), cudaHostAllocPortable);
@@ -131,6 +140,9 @@ struct CHAllocator {
     #else
       ptr = reinterpret_cast<T*>(_mm_malloc(n*sizeof(T), 16));
     #endif
+    if (ptr == nullptr) {
+      throw std::bad_alloc();
+    }
     return ptr;
   }
 

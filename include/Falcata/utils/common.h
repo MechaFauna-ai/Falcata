@@ -28,6 +28,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <type_traits>
 #include <unordered_map>
@@ -1078,7 +1079,17 @@ class AlignmentAllocator {
   }
 
   inline pointer allocate(size_type n) {
-    return (pointer)_mm_malloc(n * sizeof(value_type), N);
+    if (n == 0) {
+      return nullptr;
+    }
+    if (n > max_size()) {
+      throw std::bad_alloc();
+    }
+    void* ptr = _mm_malloc(n * sizeof(value_type), N);
+    if (ptr == nullptr) {
+      throw std::bad_alloc();
+    }
+    return static_cast<pointer>(ptr);
   }
 
   inline void deallocate(pointer p, size_type) {
