@@ -180,6 +180,12 @@ def test_random_forest_adds_the_offset_to_the_average_of_its_trees(task, device)
             np.testing.assert_allclose(got, pred + 0.7, rtol=1e-9)
         elif task == "binary":
             np.testing.assert_allclose(_logit(got), _logit(pred) + 0.7, rtol=1e-9, atol=1e-9)
+        else:
+            # class shares are normalized, not put through a softmax, so a common offset does not cancel
+            raw = bst.predict(X, num_iteration=num_iteration, raw_score=True, device=device)
+            shares = np.maximum(raw / (num_iteration or 10) + 0.7, 0.0)
+            np.testing.assert_allclose(got, shares / shares.sum(axis=1, keepdims=True), rtol=1e-9)
+            assert np.abs(got - pred).max() > 0.1
 
 
 @pytest.mark.parametrize("task", ["binary", "multiclass"])

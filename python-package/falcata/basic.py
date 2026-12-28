@@ -9736,6 +9736,8 @@ class Booster:
             One value, or one per row, added once to the raw score of every output, before the objective converts
             it. A log-link objective such as ``poisson`` multiplies its prediction by ``exp(offset)``. A random
             forest converts the average of its trees plus the offset, while its raw scores are their sum.
+            An offset common to all classes cancels in the softmax of ``multiclass``. A multiclass random forest
+            has no softmax: it normalizes its class shares plus the offset, so its probabilities do change.
             NumPy and device arrays are accepted for any kind of ``data``; the result is where it is without
             ``offset``. Not available for ``pred_leaf``, ``pred_contrib`` and ``pred_interactions``.
         exposure : float, array-like or None, optional (default=None)
