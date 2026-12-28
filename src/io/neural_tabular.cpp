@@ -1830,8 +1830,9 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
   const size_t F = model.folds.size();
   const double inv_F = 1.0 / static_cast<double>(F);
   std::vector<double> avg_prob(static_cast<size_t>(required_len), 0.0);
-  // Small batches (< 256 rows) are faster on CPU than paying per-fold GPU weight H2D upload latency.
-  const bool want_cuda_pred = (use_cuda != 0) && (n_rows >= 256);
+  // Small batches (< 256 rows) are faster on CPU for standalone calls (use_cuda == 1); use_cuda == 2 forces
+  // GPU execution regardless of batch size so chunked composite CUDA predictions are chunk-size independent.
+  const bool want_cuda_pred = (use_cuda == 2) || ((use_cuda != 0) && (n_rows >= 256));
   (void)want_cuda_pred;
 
   for (size_t f = 0; f < F; ++f) {
@@ -1844,6 +1845,11 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
 #ifdef USE_CUDA
     if (want_cuda_pred) {
       ran_cuda = PredictNeuralTabularFoldCUDA(fm, x_rg.data(), x_na.data(), x_cat_m.data(), n_rows, model.task, &fpred);
+      if (!ran_cuda && use_cuda == 2) {
+        Log::Warning("PredictNeuralTabular: CUDA fold forward pass unavailable (d_in=%d, n_rows=%" PRId64
+                     "); falling back to CPU.",
+                     fm.d_in, n_rows);
+      }
     }
 #endif
     if (!ran_cuda) {

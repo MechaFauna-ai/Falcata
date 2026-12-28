@@ -48,6 +48,8 @@ struct SingleRowPredictorInnerDeleter {
 
 #ifdef USE_CUDA
 class CUDAPredictor;
+struct CUDACSRPredictRequest;
+struct CUDAArrowPredictRequest;
 struct CUDAPredictJob;
 struct CUDAPredictRequest;
 struct CUDAPredictStats;
@@ -433,6 +435,29 @@ class Booster {
 #ifdef USE_CUDA
   void PredictCUDA(int start_iteration, int num_iteration, const Config& config, CUDAPredictRequest request,
                    int64_t* out_len, CUDAPredictStats* stats) const;
+
+  void PredictCSRCUDA(int start_iteration, int num_iteration, const Config& config, CUDACSRPredictRequest request,
+                      int64_t* out_len, CUDAPredictStats* stats) const;
+
+  void PredictCSCCUDA(int start_iteration, int num_iteration, int predict_type,
+                      int64_t nrow, int32_t ncol,
+                      const void* col_ptr, int col_ptr_type, const int32_t* indices,
+                      const void* data, int data_type, const Config& config,
+                      bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats) const;
+
+  void PredictSparseOutputCUDA(int start_iteration, int num_iteration, int predict_type,
+                               int matrix_type, int64_t nrow, int32_t ncol,
+                               const void* indptr, int indptr_type, const int32_t* indices,
+                               const void* data, int data_type, int64_t nelem,
+                               const Config& config, bool deterministic,
+                               int64_t* out_len, void** out_indptr, int32_t** out_indices, void** out_data,
+                               CUDAPredictStats* stats) const;
+
+#ifndef LGB_R_BUILD
+  void PredictArrowCUDA(int start_iteration, int num_iteration, int predict_type,
+                        const ArrowChunkedArray& chunked_array, const Config& config,
+                        bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats) const;
+#endif  // LGB_R_BUILD
 
   CUDAPredictJob CUDAJob(int start_iteration, int num_iteration, const Config& config, int predict_type,
                          const void* data, int64_t nrow, int32_t ncol, int64_t row_stride, int64_t col_stride,

@@ -39,7 +39,7 @@ __device__ __forceinline__ void StageVectorTileRows(const DeviceRows<TIn>& rows,
       const TIn* src = rows.data + (row0 + tr) * rows.row_stride;
       TIn* dst = xs + static_cast<size_t>(tr) * x_stride;
       for (int f = lane; f < load_cols; f += 32) {
-        dst[f] = SnapZero(__ldg(src + f));
+        dst[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
       }
       for (int f = load_cols + lane; f < stage_cols; f += 32) {
         dst[f] = TIn(0);
@@ -49,7 +49,7 @@ __device__ __forceinline__ void StageVectorTileRows(const DeviceRows<TIn>& rows,
     for (int f = warp_id; f < load_cols; f += num_warps) {
       const TIn* col_ptr = rows.data + static_cast<int64_t>(f) * rows.col_stride + row0;
       for (int tr = lane; tr < valid_rows; tr += 32) {
-        xs[static_cast<size_t>(tr) * x_stride + f] = SnapZero(__ldg(col_ptr + tr));
+        xs[static_cast<size_t>(tr) * x_stride + f] = MaybeSnapZero(__ldg(col_ptr + tr), rows.snap_zero);
       }
     }
     for (int f = load_cols + warp_id; f < stage_cols; f += num_warps) {
@@ -62,7 +62,7 @@ __device__ __forceinline__ void StageVectorTileRows(const DeviceRows<TIn>& rows,
       const TIn* src = rows.data + (row0 + tr) * rows.row_stride;
       TIn* dst = xs + static_cast<size_t>(tr) * x_stride;
       for (int f = lane; f < load_cols; f += 32) {
-        dst[f] = SnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride));
+        dst[f] = MaybeSnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride), rows.snap_zero);
       }
       for (int f = load_cols + lane; f < stage_cols; f += 32) {
         dst[f] = TIn(0);
@@ -192,7 +192,7 @@ __global__ void PredictVectorTile16Kernel(const DeviceForestView<TThr> forest, c
       return StagedRow<TIn>{walk_valid ? (xs + static_cast<size_t>(walk_r) * x_stride) : xs};
     } else {
       return GlobalRow<TIn>{walk_valid ? (rows.data + (row0 + walk_r) * rows.row_stride) : nullptr, rows.num_col,
-                            rows.col_stride};
+                            rows.col_stride, rows.snap_zero};
     }
   };
   const auto row = make_row();
@@ -259,7 +259,7 @@ __global__ void PredictVectorTile8Kernel(const DeviceForestView<TThr> forest, co
       return StagedRow<TIn>{walk_valid ? (xs + static_cast<size_t>(walk_r) * x_stride) : xs};
     } else {
       return GlobalRow<TIn>{walk_valid ? (rows.data + (row0 + walk_r) * rows.row_stride) : nullptr, rows.num_col,
-                            rows.col_stride};
+                            rows.col_stride, rows.snap_zero};
     }
   };
   const auto row = make_row();
@@ -392,11 +392,11 @@ __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> fores
     const TIn* src = rows.data + r * rows.row_stride;
     if (rows.col_stride == 1) {
       for (int f = tid; f < load_cols; f += bdim) {
-        s_x[f] = SnapZero(__ldg(src + f));
+        s_x[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
       }
     } else {
       for (int f = tid; f < load_cols; f += bdim) {
-        s_x[f] = SnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride));
+        s_x[f] = MaybeSnapZero(__ldg(src + static_cast<int64_t>(f) * rows.col_stride), rows.snap_zero);
       }
     }
     for (int f = load_cols + tid; f < stage_cols; f += bdim) {
@@ -408,7 +408,7 @@ __global__ void PredictVectorSmallBatchKernel(const DeviceForestView<TThr> fores
     if constexpr (STAGE) {
       return StagedRow<TIn>{s_x};
     } else {
-      return GlobalRow<TIn>{rows.data + r * rows.row_stride, rows.num_col, rows.col_stride};
+      return GlobalRow<TIn>{rows.data + r * rows.row_stride, rows.num_col, rows.col_stride, rows.snap_zero};
     }
   };
   const auto row = make_row();
@@ -564,7 +564,7 @@ __global__ void PredictVectorTileEarlyStopKernel(const DeviceForestView<TThr> fo
                 const StagedRow<TIn> row{xs + static_cast<size_t>(rr[u]) * x_stride};
                 node[u] = Step<TIn, TThr, HAS_CAT, FAST_NAN>(forest, row, node[u]);
               } else {
-                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride};
+                const GlobalRow<TIn> row{rows.data + (row0 + rr[u]) * rows.row_stride, num_col, rows.col_stride, rows.snap_zero};
                 node[u] = Step<TIn, TThr, HAS_CAT, FAST_NAN>(forest, row, node[u]);
               }
               active_walk |= (node[u] >= 0);

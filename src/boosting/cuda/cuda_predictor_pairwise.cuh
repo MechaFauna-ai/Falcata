@@ -216,23 +216,23 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
               const int lead = static_cast<int>((4u - ((addr >> 2) & 3u)) & 3u);
               const int pre = min(lead, num_col);
               if (threadIdx.x < pre) {
-                dst[threadIdx.x] = SnapZero(__ldg(src + threadIdx.x));
+                dst[threadIdx.x] = MaybeSnapZero(__ldg(src + threadIdx.x), rows.snap_zero);
               }
               const int vec_n = (num_col - pre) >> 2;
               const float4* src4 = reinterpret_cast<const float4*>(src + pre);
               for (int j = threadIdx.x; j < vec_n; j += blockDim.x) {
                 const float4 v = __ldg(src4 + j);
                 const int base = pre + j * 4;
-                dst[base] = SnapZero(v.x);
-                dst[base + 1] = SnapZero(v.y);
-                dst[base + 2] = SnapZero(v.z);
-                dst[base + 3] = SnapZero(v.w);
+                dst[base] = MaybeSnapZero(v.x, rows.snap_zero);
+                dst[base + 1] = MaybeSnapZero(v.y, rows.snap_zero);
+                dst[base + 2] = MaybeSnapZero(v.z, rows.snap_zero);
+                dst[base + 3] = MaybeSnapZero(v.w, rows.snap_zero);
               }
               f0 = pre + vec_n * 4;
             }
           }
           for (int f = f0 + threadIdx.x; f < num_col; f += blockDim.x) {
-            dst[f] = SnapZero(__ldg(src + f));
+            dst[f] = MaybeSnapZero(__ldg(src + f), rows.snap_zero);
           }
           for (int f = num_col + threadIdx.x; f < stage_cols; f += blockDim.x) {
             dst[f] = TIn(0);
@@ -252,7 +252,9 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
         const int f = column_major ? (i >> tile_rows_shift) : (i - rr * stage_cols);
         const int64_t r = row0 + rr;
         xs[static_cast<size_t>(rr) * x_stride + f] = r < rows.num_row && f < num_col
-            ? SnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride)) : TIn(0);
+            ? MaybeSnapZero(__ldg(rows.data + r * rows.row_stride + static_cast<int64_t>(f) * rows.col_stride),
+                            rows.snap_zero)
+            : TIn(0);
       }
     }
     __syncthreads();
@@ -299,7 +301,8 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
               const StagedRow<TIn> row{xs + static_cast<int64_t>(r) * x_stride};
               WalkValues4<TIn, TThr, HAS_CAT, ALLOW_LINEAR, COMPACT>(forest, row, tree0, K, count, v);
             } else {
-              const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride};
+              const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride,
+                                       rows.snap_zero};
               WalkValues4<TIn, TThr, HAS_CAT, ALLOW_LINEAR, COMPACT>(forest, row, tree0, K, count, v);
             }
           }
@@ -342,7 +345,8 @@ __device__ __forceinline__ void PairwiseBlock(const DeviceForestView<TThr>& fore
               const StagedRow<TIn> row{xs + static_cast<int64_t>(r) * x_stride};
               p = AnyGroupSum<TIn, TThr, HAS_CAT, ALLOW_LINEAR, COMPACT, ILP>(forest, row, tree0, K, count);
             } else {
-              const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride};
+              const GlobalRow<TIn> row{rows.data + (row0 + r) * rows.row_stride, num_col, rows.col_stride,
+                                       rows.snap_zero};
               p = AnyGroupSum<TIn, TThr, HAS_CAT, ALLOW_LINEAR, COMPACT, ILP>(forest, row, tree0, K, count);
             }
           }

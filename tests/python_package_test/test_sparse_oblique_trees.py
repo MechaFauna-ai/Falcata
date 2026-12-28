@@ -170,13 +170,13 @@ def test_sparse_oblique_text_and_falb_roundtrip_and_post_prune():
         np.testing.assert_allclose(m_txt.predict(X), preds_ref, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(m_falb.predict(X), preds_ref, rtol=1e-12, atol=1e-12)
 
-    # Large matrix triggers auto CUDA predictor cost check; oblique trees must stay on exact CPU path.
+    # Large matrix triggers auto CUDA predictor cost check; sparse oblique trees now run natively on CUDA.
     X_big = np.tile(X, (60, 1))
     preds_auto = booster.predict(X_big)
     preds_cpu = booster.predict(X_big, device="cpu")
     np.testing.assert_allclose(preds_auto, preds_cpu, rtol=1e-12, atol=1e-12)
-    with pytest.raises(flc.basic.FalcataError, match="sparse oblique"):
-        booster.predict(X[:16], device="cuda")
+    preds_cuda = booster.predict(X[:16], device="cuda", deterministic=True)
+    np.testing.assert_array_equal(preds_cuda, booster.predict(X[:16], device="cpu"))
 
 
 @_skip_if_no_cuda

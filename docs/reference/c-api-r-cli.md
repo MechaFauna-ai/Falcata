@@ -43,7 +43,8 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_HasCUDAPredictor` — Check whether the loaded library was built with CUDA predictor support.
   - `FLC_BoosterCUDAPredictCostInputs` — Query tree/split statistics for host-side CPU vs GPU routing.
   - `FLC_BoosterChoosePredictDevice`, `FLC_EvaluateAutoCudaCost`, `FLC_GetAutoCudaCostDefaults`, `FLC_BoosterPredictForMatAuto` — C-ABI cost-model CPU-vs-CUDA/Metal predict device router, direct cost evaluator, and unified auto-dispatched dense predictor (`device_mode`: `0=auto`, `1=cpu`, `2=cuda`, `3=metal`).
-  - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise, native `pred_early_stop`, fused embedded pools).
+  - `FLC_BoosterPredictForMatCUDA` — Single-booster GPU prediction (host or device pointers, raw/normal/leaf/TreeSHAP, deterministic or pairwise, native `pred_early_stop`, fused embedded pools, sparse-oblique trees, composite models).
+  - `FLC_BoosterPredictForCSRCUDA`, `FLC_BoosterPredictForCSCCUDA`, `FLC_BoosterPredictSparseOutputCUDA`, `FLC_BoosterPredictForArrowStreamCUDA` — Native GPU prediction for CSR/CSC sparse matrices (chunked GPU scatter + O(nnz) ultra-wide binary-search path + sparse TreeSHAP contribution compaction) and Arrow C Stream inputs (direct column-major GPU upload & null-bitmap unpacking).
   - `FLC_BoostersPredictForMatCUDA` — Batched multi-booster GPU prediction powering `falcata.predict_many`.
   - `FLC_BoosterPredictEnsembleAggCUDA`, `FLC_BoosterPredictEnsembleAggCUDAEx` — Fused GPU prediction and aggregation (with optional per-member scaling) for strided multi-member ensemble Boosters.
 - **Native Metal Predictor (Apple Silicon)**:

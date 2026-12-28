@@ -3047,6 +3047,8 @@ class Ensemble:
         }
         if kwargs.get("num_threads", None) is not None:
             pred_kwargs["num_threads"] = kwargs["num_threads"]
+        if device_arg == "auto":
+            device_arg = None
         chosen_device = strided_bst._predict_device(
             X,
             device_arg,
