@@ -13733,7 +13733,7 @@ FALCATA_C_EXPORT int FLC_RangerForestFit(
  * \param respect_unordered_factors    Unordered categorical handling mode (0=ignore, 1=order, 2=partition)
  * \param seed                         Deterministic RNG seed
  * \param num_threads                  CPU OpenMP thread count (``<= 0`` for default)
- * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda, 3=metal
  * \param gpu_device_id                CUDA device ordinal
  * \param case_weights                 Optional row probabilities of being drawn into a tree ``[n_rows]``
  * \param sample_weights               Optional weights in the split score and leaf values ``[n_rows]``; 0 leaves a row out (geurts only)

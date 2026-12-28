@@ -77,7 +77,7 @@ Differences from scikit-learn's extra-trees:
 - **Sample weights** set the probability of drawing a row into a tree, as in scikit-learn since 1.9. They do nothing with `bootstrap=False`, except that 0 leaves a row out.
 - **Class weights** weight the split score and the leaves, and 0 leaves a class out. With `bootstrap=True`, scikit-learn 1.9 and later multiply them into the drawing probabilities instead.
 - **`max_samples`** is at most the number of rows; scikit-learn accepts a larger integer. A fraction is one of the rows with a positive weight; with weights, scikit-learn takes it of their sum.
-- **CPU and CUDA** draw the same rows and features. With the default split rules or `extratrees` they grow the same trees, if both compute every sum that decides a split exactly, as in classification without class weights or with whole-number ones. In regression and with fractional class weights, CUDA adds in fixed point, and rounding can decide between splits that are equally good; from there on, that part of the tree differs.
+- **CPU, CUDA, and Metal** draw the same rows and features. With the default split rules or `extratrees` they grow the same trees, if both compute every sum that decides a split exactly, as in classification without class weights or with whole-number ones (Metal also accumulates exact integer class counts and multiplies by FP64 class weights). In regression (and on CUDA with fractional class weights), fixed-point accumulation can round and decide between splits that are equally good; from there on, that part of the tree differs.
 - **Speed.** Trees grow until their leaves are pure, which leaves many small nodes. There the CPU can be faster than CUDA ([#1355](https://github.com/MechaFauna-ai/Falcata/issues/1355)). For 100 trees on an RTX 5090 and 12 CPU threads, covtype (100,000 rows) took 5.4 s on CUDA and 1.3 s on the CPU. Try `device="cpu"` first for deep trees on up to about 100,000 rows and for one-hot columns; with `max_depth=10`, CUDA took 0.6 s. On 8,000 rows with 1,000 and 5,000 one-hot columns, scikit-learn was faster than both.
 - **Extra options** of `falcata.ranger`: other split rules, permutation and corrected impurity importances, quantile forests, standard errors and categorical splits.
 - **Not available:** `criterion` (see `split_rule`), `max_leaf_nodes`, `min_impurity_decrease`, `ccp_alpha`, `monotonic_cst`, `oob_score`, `warm_start`, `class_weight="balanced_subsample"` and targets with several outputs. `oob_predictions_` and `oob_prediction_error_` are always set.
@@ -96,7 +96,7 @@ Differences from scikit-learn's extra-trees:
 | `max_depth=None` | no limit | 32 |
 | `max_samples` | needs `bootstrap=True` | also used without a bootstrap; can be one fraction per class |
 | `feature_importances_` | averaged over the trees | from the sum over all trees |
-| Metal | not available ([#1300](https://github.com/MechaFauna-ai/Falcata/issues/1300)); `auto` uses the CPU and logs a warning | available |
+| Metal | available | available |
 
 On data with many sparse or one-hot columns, ranger's trees stop early and can be clearly less accurate; a larger `mtry` helps.
 

@@ -755,7 +755,7 @@ class _RandomForestBase(_RangerBase):
                 )
 
 
-_RANDOM_FOREST_DOC = """Random forest {kind} with scikit-learn's parameters and defaults (CPU & CUDA).
+_RANDOM_FOREST_DOC = """Random forest {kind} with scikit-learn's parameters and defaults (CPU, CUDA & Metal).
 
     A replacement for ``sklearn.ensemble.RandomForest{cls}``. ``falcata.ranger()`` returns the same class with
     ``rules="ranger"`` and the parameters and defaults of R's ``ranger``.
@@ -793,7 +793,7 @@ _RANDOM_FOREST_DOC = """Random forest {kind} with scikit-learn's parameters and 
     n_jobs : int or None, optional (default=None)
         Number of CPU threads. ``None`` and values below 1 use all of them.
     device : str, optional (default="auto")
-        ``"cpu"``, ``"cuda"``, or ``"auto"`` for CUDA when it is available. ``"metal"`` needs ``rules="ranger"``.
+        ``"cpu"``, ``"cuda"``, ``"metal"``, or ``"auto"`` for CUDA or Metal when available and above the GPU crossover.
         Prediction runs on the CPU.
     gpu_device_id : int, optional (default=0)
         CUDA device to train on.
