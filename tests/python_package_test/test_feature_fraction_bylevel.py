@@ -296,6 +296,48 @@ def test_batched_ensemble_members_draw_as_their_own_boosters(device, growth):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("batched", ["on", "off"])
+def test_empty_bags_use_up_no_samples(device, batched):
+    """A random forest round whose bag is empty grows no tree, so the next tree takes the samples it would have had."""
+    rng = np.random.default_rng(2)
+    X = rng.standard_normal((8, NUM_FEATURES))
+    y = X @ rng.standard_normal(NUM_FEATURES)
+    params = {
+        "objective": "regression",
+        "boosting": "rf",
+        "device_type": device,
+        "bagging_fraction": 0.3,
+        "bagging_freq": 1,
+        "min_data_in_leaf": 1,
+        "min_data_in_bin": 1,
+        "min_sum_hessian_in_leaf": 0,
+        "max_depth": 3,
+        "num_leaves": 8,
+        "feature_fraction": 0.5,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_seed": 11,
+        "verbose": -1,
+    }
+    if device == "cuda":
+        params["cuda_plan"] = f"auto,forest_batched:{batched}"
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 60)
+    trees = booster.dump_model()["tree_info"]
+    reference = Reference(11, NUM_FEATURES, 0.5, 0.3)
+    # a tree without splits had an empty bag, which uses up no index, or a bag of one row, which does: follow every
+    # index the next tree can have
+    possible = {0}
+    for tree in trees:
+        splits = list(_splits(tree))
+        if not splits:
+            possible |= {t + 1 for t in possible}
+            continue
+        possible = {t + 1 for t in possible if all(set(f) <= set(reference.node(t, path)) for path, f in splits)}
+        assert possible, f"tree {tree['tree_index']} fits no sample"
+    # some bag was empty: counting every round would have ended at 60
+    assert max(possible) < len(trees)
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("bynode", [0.1, 1.0])
 def test_wide_node_histograms(device, bynode):
     X, y = _data(rows=400, num_features=1500)

@@ -149,7 +149,10 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     slot->SetTreeCounters(counters);
     if (sampler->need_reset_bytree()) {
       job_samplers_[k].reset(new ColSampler(*sampler));
-      sampler->ResetByTree();
+      // with by-level sampling the tree's sample stays with its level key: an empty bag uses up neither
+      if (job.bag_cnt > 0 || config_->feature_fraction_bylevel >= 1.0) {
+        sampler->ResetByTree();
+      }
       slot->SetNextTreeSample(sampler->used_feature_indices());
     }
   }
