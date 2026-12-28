@@ -2853,10 +2853,6 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "forcedsplits_filename yet.");
   }
-  if (cuda_histogram_constructor_->hist_fp32()) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training requires "
-               "cuda_precision=fp64.");
-  }
 }
 
 VectorLeafReg CUDASingleGPUTreeLearner::RootReg(const int plane) const {

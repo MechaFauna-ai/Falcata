@@ -4,7 +4,7 @@
  *
  * The CUDA vector-leaf split search with lambda_l1, max_delta_step, path_smooth, extra_trees, monotone constraints or
  * missing labels (which give the targets Hessian planes of their own, see VectorLeafPlan::hessian_group): one block per
- * (leaf role, feature task), for the per-pair and the per-level flows, over fp64 or quantized histograms. The tuned
+ * (leaf role, feature task), for the per-pair and the per-level flows, over fp64, fp32 or quantized histograms. The tuned
  * kernels of cuda_best_split_finder_vector.cu, whose pruning bounds hold only for g^2 / (h + lambda_l2), stay the
  * search when none of these options is set. The scans, gates and numbering of candidates are theirs; the per-target
  * gain and output are VectorLeafReg's, which the CPU search uses too.
@@ -36,7 +36,11 @@ enum VectorRegHist : int {
   kHistFP64 = 0,     // two doubles
   kHistPacked16 = 1,  // int16 gradient, uint16 hessian in an int32
   kHistPacked32 = 2,  // int32 gradient, uint32 hessian in an int64
+  kHistFP32 = 3,      // two floats (cuda_precision=fp32)
 };
+
+template <int HIST>
+constexpr bool kIsQuantizedHist = HIST == kHistPacked16 || HIST == kHistPacked32;
 
 /*! \brief the search's block-uniform settings, passed to the kernels by value */
 struct VectorRegArgs {
@@ -74,6 +78,8 @@ template <int HIST>
 __device__ __forceinline__ double BinGrad(const hist_t* hist, const unsigned int bin) {
   if constexpr (HIST == kHistFP64) {
     return hist[bin << 1];
+  } else if constexpr (HIST == kHistFP32) {
+    return reinterpret_cast<const float*>(hist)[bin << 1];
   } else if constexpr (HIST == kHistPacked16) {
     return static_cast<double>(static_cast<int16_t>(
       static_cast<uint32_t>(reinterpret_cast<const int32_t*>(hist)[bin]) >> 16));
@@ -87,6 +93,8 @@ template <int HIST>
 __device__ __forceinline__ double BinHess(const hist_t* hist, const unsigned int bin) {
   if constexpr (HIST == kHistFP64) {
     return hist[(bin << 1) + 1];
+  } else if constexpr (HIST == kHistFP32) {
+    return reinterpret_cast<const float*>(hist)[(bin << 1) + 1];
   } else if constexpr (HIST == kHistPacked16) {
     return static_cast<double>(static_cast<uint32_t>(reinterpret_cast<const int32_t*>(hist)[bin]) & 0xffffu);
   } else {
@@ -232,7 +240,7 @@ __device__ void WriteWinner(
   payload[kVecRightSumGradients * T + t] = right_grad;
   payload[kVecLeftValue * T + t] = left_output;
   payload[kVecRightValue * T + t] = right_output;
-  if (HIST != kHistFP64) {
+  if (kIsQuantizedHist<HIST>) {
     payload[kVecLeftGradInt * T + t] = left_units;
     payload[kVecRightGradInt * T + t] = right_units;
   }
@@ -254,7 +262,7 @@ __device__ void WriteWinner(
     left_grad, left_hess, reg.lambda_l1, l2, left_output);
   out->right_gain = SplitGainMath::LeafGainGivenOutput<true, double>(
     right_grad, right_hess, reg.lambda_l1, l2, right_output);
-  if (HIST != kHistFP64) {
+  if (kIsQuantizedHist<HIST>) {
     const double left_hess_units = side_is_left ? side_hess_units : total_hess_units - side_hess_units;
     const double right_hess_units = total_hess_units - left_hess_units;
     const auto pack = [](const double g, const double h) {
@@ -760,7 +768,7 @@ __device__ void FindLocalImputation(
   if (tid <= T) {
     double* row = rows + tid * kRowStride;
     if (offset == 1) {
-      double rest = tid == 0 ? (HIST == kHistFP64 ? total_hess_units - 2 * kEpsilon : total_hess_units) :
+      double rest = tid == 0 ? (kIsQuantizedHist<HIST> ? total_hess_units : total_hess_units - 2 * kEpsilon) :
         node.parent_grad[tid - 1];
       for (int b = 1; b < num_bin; ++b) {
         rest -= row[b];
@@ -773,7 +781,7 @@ __device__ void FindLocalImputation(
       double observed = 0.0;
       any_observed = ImputedBin([row, hess_scale](const int b) { return row[b] * hess_scale; }, num_bin, missing_bin,
                                 args.missing_policy, args.missing_imputation_seed, args.tree_id, num_data,
-                                task->real_feature_index, HIST != kHistFP64, &bin, &observed);
+                                task->real_feature_index, kIsQuantizedHist<HIST>, &bin, &observed);
       imputed_bin = bin;
       observed_hess = observed;
     }
@@ -860,7 +868,7 @@ template <int HIST, bool HAS_CAT, bool MONOTONE>
 __device__ void FindBestSplitVectorReg(
     const VectorRegArgs& args_in, const CUDALeafSplitsStruct* leaf_planes, const SplitFindTask* task,
     const uint64_t node_key, const data_size_t num_data, CUDASplitInfo* out) {
-  constexpr bool kQuantized = HIST != kHistFP64;
+  constexpr bool kQuantized = kIsQuantizedHist<HIST>;
   extern __shared__ double rows[];  // row 0: hessian prefix, rows 1..T: gradient prefixes, in histogram units
   __shared__ NodeShared node;
   __shared__ double gain_buffer[WARPSIZE];
@@ -1104,7 +1112,7 @@ __device__ void FindBestSplitVectorReg(
 // blockIdx.x = task, .y = pair, .z = role (0 smaller, 1 larger leaf); the grid, gates and output slots of
 // FindBestSplitsForLevelKernelVector. node_keys: per pair and role (extra_trees, cat_random_search). Trees with monotone constraints grow
 // split by split, so they never get here.
-template <bool QUANTIZED, bool HAS_CAT>
+template <bool QUANTIZED, bool HAS_CAT, bool FP32>
 __global__ void FindBestSplitsForLevelKernelVectorReg(
     const VectorRegArgs args,
     const int8_t* is_feature_used_bytree,
@@ -1150,7 +1158,7 @@ __global__ void FindBestSplitsForLevelKernelVectorReg(
       FindBestSplitVectorReg<kHistPacked32, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
     }
   } else {
-    FindBestSplitVectorReg<kHistFP64, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
+    FindBestSplitVectorReg<FP32 ? kHistFP32 : kHistFP64, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
   }
 }
 
@@ -1201,6 +1209,8 @@ bool CUDABestSplitFinder::VectorUsesRegSearch() const {
          // search breaks such ties as the CPU search does.
          (select_features_by_node_ && has_categorical_feature_) ||
          (cat_random_search_ > 0 && has_categorical_feature_) || missing_value_policy_ != 0 ||
+         // the tuned kernels read fp64 or quantized histograms
+         hist_fp32_ ||
          // the tuned quantized kernels scan numerical features only
          (use_quantized_grad_ && has_categorical_feature_);
 }
@@ -1251,10 +1261,11 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVectorReg(
   std::copy(vec_plane_hessian_.begin(), vec_plane_hessian_.end(), args.plane_hessian);
   const dim3 grid(compact_tasks ? num_used_tasks_ : num_tasks_, num_pairs, 2);
   const size_t shared_bytes = VectorRegSharedBytes(vec_num_targets_);
-  const auto launch = [&](auto quantized, auto has_cat) {
+  const auto launch = [&](auto quantized, auto has_cat, auto fp32) {
     AllowVectorRegSharedMemory(
-      &FindBestSplitsForLevelKernelVectorReg<decltype(quantized)::value, decltype(has_cat)::value>, shared_bytes);
-    FindBestSplitsForLevelKernelVectorReg<decltype(quantized)::value, decltype(has_cat)::value>
+      &FindBestSplitsForLevelKernelVectorReg<decltype(quantized)::value, decltype(has_cat)::value,
+                                             decltype(fp32)::value>, shared_bytes);
+    FindBestSplitsForLevelKernelVectorReg<decltype(quantized)::value, decltype(has_cat)::value, decltype(fp32)::value>
       <<<grid, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, cuda_streams_[0]>>>(
         args, cuda_is_feature_used_bytree_.RawDataReadOnly(), LevelNodeMaskTable(),
         (extra_trees_ || cat_random_search_ > 0) ? cuda_vec_level_node_keys_.RawDataReadOnly() : nullptr, num_tasks_,
@@ -1264,13 +1275,15 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVectorReg(
   };
   const auto launch_hist = [&](auto quantized) {
     if (has_categorical_feature_) {
-      launch(quantized, std::true_type{});
+      launch(quantized, std::true_type{}, std::false_type{});
     } else {
-      launch(quantized, std::false_type{});
+      launch(quantized, std::false_type{}, std::false_type{});
     }
   };
   if (quant.active()) {
     launch_hist(std::true_type{});
+  } else if (hist_fp32_) {  // numerical data only
+    launch(std::false_type{}, std::false_type{}, std::true_type{});
   } else {
     launch_hist(std::false_type{});
   }
@@ -1313,7 +1326,9 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelVectorReg(
       launch_monotone(hist, std::false_type{});
     }
   };
-  if (!quant.active()) {
+  if (hist_fp32_ && !quant.active()) {  // numerical data only
+    launch_monotone(std::integral_constant<int, kHistFP32>{}, std::false_type{});
+  } else if (!quant.active()) {
     launch(std::integral_constant<int, kHistFP64>{});
   } else if ((is_larger ? quant.larger_num_bits : quant.smaller_num_bits) <= 16) {
     launch(std::integral_constant<int, kHistPacked16>{});

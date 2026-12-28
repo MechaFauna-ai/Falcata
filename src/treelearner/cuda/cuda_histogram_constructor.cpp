@@ -3660,9 +3660,8 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
     return;
   }
   const FalcataPlan& plan = FalcataPlan::Get();
-  // Float pairs are supported for dense, scalar, numerical shared-memory
-  // histograms. Vector leaves keep their fp64 histogram planes.
-  const bool fp32_layout = FalcataFP32HistRequested() && num_hist_planes_ == 1 && !gpu_use_dp_ &&
+  // Float pairs are supported for dense, numerical shared-memory histograms.
+  const bool fp32_layout = FalcataFP32HistRequested() && !gpu_use_dp_ &&
     !cuda_row_data_->is_sparse() && cuda_row_data_->NumLargeBinPartition() == 0 && !has_categorical_feature_;
   // On pre-Ampere GPUs (sm < 80, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than
   // 64-bit integer shared atomics (nq_fixed_t) even at full occupancy; pass cc_major into FalcataPlan's

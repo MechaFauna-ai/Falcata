@@ -1274,10 +1274,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support CEGB penalties yet.");
       }
-      if (device_type == std::string("cuda") && ResolvedCudaPrecision() != CudaPrecision::kFP64) {
-        Log::Fatal("tree_mode=vector_leaf multi-target training requires "
-                   "cuda_precision=fp64.");
-      }
       if (num_machines > 1) {
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-machine only.");
