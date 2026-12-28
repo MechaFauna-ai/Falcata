@@ -1,6 +1,7 @@
 # coding: utf-8
 """``ModelSpec(target_transform="clip_excess")``: the sum of a model of the clipped target and one of the excess."""
 
+import ctypes
 import os
 import pickle
 
@@ -142,6 +143,54 @@ def test_export_reload_rows_and_other_families(device, tmp_path):
         booster.save_model(tmp_path / name)
         reloaded = flc.Booster(model_file=tmp_path / name)
         np.testing.assert_allclose(reloaded.predict(X), pred, rtol=1e-6, atol=1e-9)
+        if device == "metal":
+            assert reloaded._trained_on_metal()
+    if device == "metal":
+        # Check the clip_excess fold booster directly as well as the merged booster.
+        assert all(b._trained_on_metal() for b in ens.family_boosters_[1])
+        assert booster._trained_on_metal()
+        np.testing.assert_allclose(booster.predict(X, device="metal"), pred, rtol=1e-5, atol=1e-5)
+        np.testing.assert_array_equal(booster.predict(X, device="metal", deterministic=True), pred)
+        # Verify via C API telemetry that Metal executed every row without CPU fallback.
+        x_f32 = np.ascontiguousarray(X, dtype=np.float32)
+        out_buf = np.empty(len(x_f32), dtype=np.float64)
+        out_len = ctypes.c_int64(0)
+        sel_backend = ctypes.c_int(0)
+        cpu_rows = ctypes.c_int64(0)
+        cuda_rows = ctypes.c_int64(0)
+        metal_rows = ctypes.c_int64(0)
+        fb_len = ctypes.c_int64(0)
+        fb_buf = ctypes.create_string_buffer(256)
+        rc = flc.basic._LIB.FLC_BoosterPredictForMatAutoEx(
+            booster._handle,
+            x_f32.ctypes.data_as(ctypes.c_void_p),
+            ctypes.c_int(0),  # C_API_DTYPE_FLOAT32
+            ctypes.c_int64(x_f32.shape[0]),
+            ctypes.c_int32(x_f32.shape[1]),
+            ctypes.c_int(1),  # row-major
+            ctypes.c_int(0),  # C_API_PREDICT_NORMAL
+            ctypes.c_int(0),
+            ctypes.c_int(-1),
+            ctypes.c_char_p(b""),
+            ctypes.c_int(3),  # device_mode=metal
+            ctypes.c_int(1),  # deterministic=true
+            None,  # cost_overrides
+            ctypes.byref(sel_backend),
+            ctypes.byref(cpu_rows),
+            ctypes.byref(cuda_rows),
+            ctypes.byref(metal_rows),
+            ctypes.c_size_t(256),
+            ctypes.byref(fb_len),
+            fb_buf,
+            None,  # out_diagnostics
+            ctypes.byref(out_len),
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        assert rc == 0
+        assert sel_backend.value == 3
+        assert metal_rows.value == len(x_f32)
+        assert cpu_rows.value == 0
+        np.testing.assert_array_equal(out_buf, pred)
     contrib = booster.predict(X[:50], pred_contrib=True)
     np.testing.assert_allclose(contrib.sum(axis=1), pred[:50], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(np.ravel(ens.compress("auto").predict(X)), pred, atol=0.05)
@@ -187,7 +236,13 @@ def test_pearson_selectors(device, selector):
     np.testing.assert_allclose(pickle.loads(pickle.dumps(ens)).predict(X), ens.predict(X), rtol=1e-9)
 
 
-@pytest.mark.parametrize("device", ["cpu"])
+@pytest.mark.parametrize(
+    "device",
+    [
+        "cpu",
+        pytest.param("metal", marks=pytest.mark.skipif(not _has_metal_predictor(), reason="needs Metal")),
+    ],
+)
 def test_next_to_a_poisson_family(device):
     X, y = _data(seed=6)
     y = np.abs(y)
