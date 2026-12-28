@@ -10018,6 +10018,61 @@ FALCATA_C_EXPORT int FLC_NeuralTabularFitCVEx(
     int* out_time_limit_reached);
 
 /*!
+ * \brief Extended ``FLC_NeuralTabularFitCVEx`` with explicit multi-backend device selection (CPU, CUDA, Apple Metal, or auto).
+ *
+ * \param X_num           Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable when ``n_num == 0``)
+ * \param n_rows          Number of training rows (>= 4)
+ * \param n_num           Number of numeric features (>= 0)
+ * \param X_cat           Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable when ``n_cat == 0``)
+ * \param n_cat           Number of categorical features (>= 0; require ``1 <= n_num + n_cat <= 65536``)
+ * \param y               Target values of length ``n_rows``
+ * \param fold_ids        Integer CV fold IDs of length ``n_rows`` (2..256 distinct folds)
+ * \param task            Task code: 0 = regression, 1 = binary, 2 = multiclass
+ * \param num_classes     Number of classes (1 for regression/binary, ``2..64`` for multiclass)
+ * \param k_members       Number of BatchEnsemble members in ``[1, 16]``
+ * \param hidden_dim      Hidden layer width (0 = auto 128/192, or ``[16, 512]``)
+ * \param max_epochs      Maximum training epochs per fold in ``[1, 1000]``
+ * \param patience        Early-stopping patience in epochs ``[1, 500]``
+ * \param learning_rate   Peak AdamW learning rate (> 0)
+ * \param weight_decay    AdamW weight decay (>= 0)
+ * \param dropout         Hidden dropout rate in ``[0.0, 0.5]``
+ * \param seed            64-bit deterministic RNG seed
+ * \param device_mode     Backend selector: -1 = auto (CUDA -> Metal -> CPU), 0 = CPU, 1 = CUDA, 2 = Apple Metal
+ * \param num_threads     OpenMP thread count (<= 0 uses default)
+ * \param time_limit_sec  Wall-clock budget in seconds (``0`` = unlimited; must be finite and ``>= 0``).
+ * \param[out] out_oof    Caller-allocated OOF raw predictions (length ``n_rows`` or ``n_rows * num_classes``)
+ * \param[out] out_cv_loss Optional mean CV validation loss (nullable)
+ * \param[out] out_handle Output ``NeuralTabularHandle``; free with ``FLC_NeuralTabularFree``
+ * \param[out] out_time_limit_reached Optional int receiving ``1`` if any fold stopped early due to the deadline, else ``0``.
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularFitCVEx2(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t device_mode,
+    int32_t num_threads,
+    double time_limit_sec,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle,
+    int* out_time_limit_reached);
+
+/*!
  * \brief Predict raw regression values, binary log-odds, or centered multiclass log-probs using a fitted NeuralTabularHandle.
  *
  * \param handle        Fitted ``NeuralTabularHandle``
@@ -10065,6 +10120,33 @@ FALCATA_C_EXPORT int FLC_NeuralTabularPredictEx(
     const int32_t* X_cat,
     int32_t n_cat,
     int32_t use_cuda,
+    int32_t num_threads,
+    int64_t out_preds_len,
+    double* out_preds);
+
+/*!
+ * \brief Extended ``FLC_NeuralTabularPredictEx`` with explicit multi-backend device selection (CPU, CUDA, Apple Metal, or auto).
+ *
+ * \param handle        Fitted ``NeuralTabularHandle``
+ * \param X_num         Optional float32 row-major numeric matrix ``(n_rows, n_num)`` (nullable if ``n_num == 0`` or ``n_rows == 0``)
+ * \param n_rows        Number of rows to predict (>= 0)
+ * \param n_num         Number of numeric features (must match fitted model)
+ * \param X_cat         Optional int32 row-major categorical codes ``(n_rows, n_cat)`` (nullable if ``n_cat == 0`` or ``n_rows == 0``)
+ * \param n_cat         Number of categorical features (must match fitted model)
+ * \param device_mode   Backend selector: -1 = auto (CUDA -> Metal -> CPU), 0 = CPU, 1 = CUDA, 2 = Apple Metal
+ * \param num_threads   OpenMP thread count (<= 0 uses default)
+ * \param out_preds_len Caller-allocated length of ``out_preds`` in doubles (must be >= ``n_rows * num_classes``)
+ * \param[out] out_preds Caller-allocated output predictions (length >= ``n_rows * num_classes``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_NeuralTabularPredictEx2(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t device_mode,
     int32_t num_threads,
     int64_t out_preds_len,
     double* out_preds);

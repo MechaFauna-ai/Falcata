@@ -479,6 +479,58 @@ int FLC_NeuralTabularFitCVEx(
   API_END();
 }
 
+int FLC_NeuralTabularFitCVEx2(
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    const double* y,
+    const int32_t* fold_ids,
+    int32_t task,
+    int32_t num_classes,
+    int32_t k_members,
+    int32_t hidden_dim,
+    int32_t max_epochs,
+    int32_t patience,
+    float learning_rate,
+    float weight_decay,
+    float dropout,
+    uint64_t seed,
+    int32_t device_mode,
+    int32_t num_threads,
+    double time_limit_sec,
+    double* out_oof,
+    double* out_cv_loss,
+    NeuralTabularHandle* out_handle,
+    int* out_time_limit_reached) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  Falcata::NeuralTabularTrainConfig cfg;
+  cfg.task = task;
+  cfg.num_classes = num_classes;
+  cfg.k_members = k_members;
+  cfg.hidden_dim = hidden_dim;
+  cfg.max_epochs = max_epochs;
+  cfg.patience = patience;
+  cfg.learning_rate = learning_rate;
+  cfg.weight_decay = weight_decay;
+  cfg.dropout = dropout;
+  cfg.seed = seed;
+  cfg.use_cuda = (device_mode == 1) ? 1 : 0;
+  cfg.device_mode = device_mode;
+  cfg.num_threads = num_threads;
+  cfg.time_limit_sec = time_limit_sec;
+  std::unique_ptr<Falcata::NeuralTabularModelData> model;
+  bool tl_reached = false;
+  Falcata::FitNeuralTabularCV(
+      X_num, n_rows, n_num, X_cat, n_cat, y, fold_ids, cfg, out_oof, out_cv_loss, &model, &tl_reached);
+  *out_handle = reinterpret_cast<NeuralTabularHandle>(model.release());
+  if (out_time_limit_reached != nullptr) *out_time_limit_reached = tl_reached ? 1 : 0;
+  API_END();
+}
+
 int FLC_NeuralTabularFitCV(
     const float* X_num,
     int64_t n_rows,
@@ -544,6 +596,28 @@ int FLC_NeuralTabularPredictEx(
   const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
   Falcata::PredictNeuralTabular(
       *model, X_num, n_rows, n_num, X_cat, n_cat, use_cuda, num_threads, out_preds_len, out_preds);
+  API_END();
+}
+
+int FLC_NeuralTabularPredictEx2(
+    NeuralTabularHandle handle,
+    const float* X_num,
+    int64_t n_rows,
+    int32_t n_num,
+    const int32_t* X_cat,
+    int32_t n_cat,
+    int32_t device_mode,
+    int32_t num_threads,
+    int64_t out_preds_len,
+    double* out_preds) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  if (out_preds_len < 0) {
+    Falcata::Log::Fatal("FLC_NeuralTabularPredictEx2: out_preds_len must be >= 0");
+  }
+  const auto* model = reinterpret_cast<const Falcata::NeuralTabularModelData*>(handle);
+  Falcata::PredictNeuralTabular(
+      *model, X_num, n_rows, n_num, X_cat, n_cat, /*use_cuda=*/0, num_threads, out_preds_len, out_preds, device_mode);
   API_END();
 }
 

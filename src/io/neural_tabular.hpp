@@ -108,12 +108,13 @@ struct NeuralTabularTrainConfig {
   float dropout = 0.10f;     // [0.0, 0.5]
   uint64_t seed = 42;
   int32_t use_cuda = 1;
+  int32_t device_mode = -2;  // -2 = legacy use_cuda semantics; -1 = auto, 0 = CPU, 1 = CUDA, 2 = Metal
   int32_t num_threads = 0;
   double time_limit_sec = 0.0;
 };
 
 /*!
- * \brief Fit a CV-bagged TabM-mini Periodic-Embedding BatchEnsemble MLP natively on CUDA or CPU.
+ * \brief Fit a CV-bagged TabM-mini Periodic-Embedding BatchEnsemble MLP natively on CUDA, Apple Metal, or CPU.
  *
  * \param X_num Optional float32 row-major numeric matrix [n_rows, n_num] (nullable when n_num == 0).
  * \param n_rows Number of rows (>= 4).
@@ -153,7 +154,8 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
                           int32_t use_cuda,
                           int32_t num_threads,
                           int64_t out_preds_len,
-                          double* out_preds);
+                          double* out_preds,
+                          int32_t device_mode = -2);
 
 }  // namespace Falcata
 

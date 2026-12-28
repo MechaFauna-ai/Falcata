@@ -246,6 +246,8 @@
 %ignore FLC_BoosterPredictForArrowStreamCUDA;
 %ignore FLC_PairedGroupBootstrap;
 %ignore FLC_GroupBootstrapDraw;
+%ignore FLC_NeuralTabularFitCVEx2;
+%ignore FLC_NeuralTabularPredictEx2;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

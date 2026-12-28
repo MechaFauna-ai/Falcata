@@ -21,6 +21,9 @@
 #ifdef USE_CUDA
 #include "cuda/cuda_neural_tabular.hpp"
 #endif
+#ifdef USE_METAL
+#include "metal/metal_neural_tabular.hpp"
+#endif
 
 namespace Falcata {
 
@@ -1588,6 +1591,25 @@ void FitNeuralTabularCV(const float* X_num,
       t_cv_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                        std::chrono::duration<double>(clamped_cv_limit));
   bool any_tl_hit = false;
+  const int32_t dm = cfg.device_mode;
+  if (dm != -2) {
+    if (dm < -1 || dm > 2) {
+      Log::Fatal("FLC_NeuralTabularFitCVEx2: invalid device_mode %d (expected -1=auto, 0=CPU, 1=CUDA, 2=Metal)", dm);
+    }
+    if (dm == 2) {
+#ifdef USE_METAL
+      if (!HasMetalNeuralTabularDevice()) {
+        Log::Fatal("FLC_NeuralTabularFitCVEx2: Metal execution requested, but no Apple Silicon Metal GPU device is available");
+      }
+#else
+      Log::Fatal("FLC_NeuralTabularFitCVEx2: Metal execution requested in a non-Metal build");
+#endif
+    } else if (dm == 1) {
+#ifndef USE_CUDA
+      Log::Fatal("FLC_NeuralTabularFitCVEx2: CUDA execution requested in a non-CUDA build");
+#endif
+    }
+  }
   if (n_rows < 4) Log::Fatal("FLC_NeuralTabularFitCV: n_rows (%" PRId64 ") must be >= 4", n_rows);
   const int64_t total_in_cols = static_cast<int64_t>(n_num) + static_cast<int64_t>(n_cat);
   if (n_num < 0 || n_cat < 0 || total_in_cols < 1 || total_in_cols > NeuralTabularModelData::kMaxDIn) {
@@ -1741,19 +1763,41 @@ void FitNeuralTabularCV(const float* X_num,
 
     std::vector<double> va_prob;
     bool fold_tl_hit = false;
-    bool ran_cuda = false;
+    bool ran_gpu = false;
+    const bool try_cuda = (dm == -2) ? (fold_cfg.use_cuda != 0) : (dm == 1 || dm == -1);
+    const bool try_metal = (dm == 2 || dm == -1);
+    (void)try_cuda;
+    (void)try_metal;
     if (fold_already_expired) {
       PredictFoldCPU(fm, x_rg_va.data(), x_na_va.data(), x_cat_va.data(), n_va, fold_cfg.task, nthreads, &va_prob);
     } else {
 #ifdef USE_CUDA
-      if (fold_cfg.use_cuda != 0) {
-        ran_cuda = FitNeuralTabularFoldCUDA(
+      if (try_cuda) {
+        ran_gpu = FitNeuralTabularFoldCUDA(
             x_rg_tr.data(), x_na_tr.data(), x_cat_tr.data(), y_tr_scaled.data(), n_tr,
             x_rg_va.data(), x_na_va.data(), x_cat_va.data(), y_va_raw.data(), n_va,
             fold_cfg.task, c_out, fold_cfg, fseed, &fm, &va_prob, &fold_tl_hit);
+        if (!ran_gpu && dm == 1) {
+          Log::Warning("FLC_NeuralTabularFitCVEx2: CUDA fold fit unavailable (d_in=%d, n_tr=%" PRId64
+                       "); falling back to CPU.",
+                       fm.d_in, n_tr);
+        }
       }
 #endif
-      if (!ran_cuda) {
+#ifdef USE_METAL
+      if (!ran_gpu && try_metal) {
+        ran_gpu = FitNeuralTabularFoldMetal(
+            x_rg_tr.data(), x_na_tr.data(), x_cat_tr.data(), y_tr_scaled.data(), n_tr,
+            x_rg_va.data(), x_na_va.data(), x_cat_va.data(), y_va_raw.data(), n_va,
+            fold_cfg.task, c_out, fold_cfg, fseed, &fm, &va_prob, &fold_tl_hit);
+        if (!ran_gpu && (dm == 2 || (dm == -1 && HasMetalNeuralTabularDevice()))) {
+          Log::Warning("FLC_NeuralTabularFitCVEx2: Metal fold fit unavailable (d_in=%d, n_tr=%" PRId64
+                       "); falling back to CPU.",
+                       fm.d_in, n_tr);
+        }
+      }
+#endif
+      if (!ran_gpu) {
         if (has_cv_deadline) {
           const double rem_cpu = std::chrono::duration<double>(cv_deadline - std::chrono::steady_clock::now()).count();
           if (rem_cpu <= 0.0) {
@@ -1804,9 +1848,29 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
                           int32_t use_cuda,
                           int32_t num_threads,
                           int64_t out_preds_len,
-                          double* out_preds) {
+                          double* out_preds,
+                          int32_t device_mode) {
   model.Validate();
   (void)use_cuda;
+  if (device_mode != -2) {
+    if (device_mode < -1 || device_mode > 2) {
+      Log::Fatal("FLC_NeuralTabularPredictEx2: invalid device_mode %d (expected -1=auto, 0=CPU, 1=CUDA, 2=Metal)",
+                 device_mode);
+    }
+    if (device_mode == 2) {
+#ifdef USE_METAL
+      if (!HasMetalNeuralTabularDevice()) {
+        Log::Fatal("FLC_NeuralTabularPredictEx2: Metal execution requested, but no Apple Silicon Metal GPU device is available");
+      }
+#else
+      Log::Fatal("FLC_NeuralTabularPredictEx2: Metal execution requested in a non-Metal build");
+#endif
+    } else if (device_mode == 1) {
+#ifndef USE_CUDA
+      Log::Fatal("FLC_NeuralTabularPredictEx2: CUDA execution requested in a non-CUDA build");
+#endif
+    }
+  }
   if (n_rows < 0) Log::Fatal("FLC_NeuralTabularPredict: n_rows must be >= 0");
   if (n_num != model.n_num || n_cat != model.n_cat) {
     Log::Fatal("FLC_NeuralTabularPredict: input shape mismatch (got n_num=%d, n_cat=%d; expected %d, %d)",
@@ -1830,10 +1894,14 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
   const size_t F = model.folds.size();
   const double inv_F = 1.0 / static_cast<double>(F);
   std::vector<double> avg_prob(static_cast<size_t>(required_len), 0.0);
-  // Small batches (< 256 rows) are faster on CPU for standalone calls (use_cuda == 1); use_cuda == 2 forces
-  // GPU execution regardless of batch size so chunked composite CUDA predictions are chunk-size independent.
-  const bool want_cuda_pred = (use_cuda == 2) || ((use_cuda != 0) && (n_rows >= 256));
+  // Legacy use_cuda contract (device_mode == -2): 0=CPU, 2=force CUDA, other nonzero=CUDA for n_rows>=256.
+  // Extended device_mode (-1..2): -1=auto (GPU for n_rows>=256), 0=CPU, 1=force CUDA, 2=force Metal.
+  const bool want_cuda_pred = (device_mode == -2)
+                                  ? ((use_cuda == 2) || ((use_cuda != 0) && (n_rows >= 256)))
+                                  : ((device_mode == 1) || ((device_mode == -1) && (n_rows >= 256)));
+  const bool want_metal_pred = (device_mode == 2) || ((device_mode == -1) && (n_rows >= 256));
   (void)want_cuda_pred;
+  (void)want_metal_pred;
 
   for (size_t f = 0; f < F; ++f) {
     const auto& fm = model.folds[f];
@@ -1841,18 +1909,28 @@ void PredictNeuralTabular(const NeuralTabularModelData& model,
     std::vector<int32_t> x_cat_m;
     PreprocessRowsForFold(fm, X_num, n_num, X_cat, n_cat, nullptr, n_rows, nthreads, &x_rg, &x_na, &x_cat_m);
     std::vector<double> fpred;
-    bool ran_cuda = false;
+    bool ran_gpu = false;
 #ifdef USE_CUDA
     if (want_cuda_pred) {
-      ran_cuda = PredictNeuralTabularFoldCUDA(fm, x_rg.data(), x_na.data(), x_cat_m.data(), n_rows, model.task, &fpred);
-      if (!ran_cuda && use_cuda == 2) {
+      ran_gpu = PredictNeuralTabularFoldCUDA(fm, x_rg.data(), x_na.data(), x_cat_m.data(), n_rows, model.task, &fpred);
+      if (!ran_gpu && (device_mode == 1 || (device_mode == -2 && use_cuda == 2))) {
         Log::Warning("PredictNeuralTabular: CUDA fold forward pass unavailable (d_in=%d, n_rows=%" PRId64
                      "); falling back to CPU.",
                      fm.d_in, n_rows);
       }
     }
 #endif
-    if (!ran_cuda) {
+#ifdef USE_METAL
+    if (!ran_gpu && want_metal_pred) {
+      ran_gpu = PredictNeuralTabularFoldMetal(fm, x_rg.data(), x_na.data(), x_cat_m.data(), n_rows, model.task, &fpred);
+      if (!ran_gpu && (device_mode == 2 || (device_mode == -1 && HasMetalNeuralTabularDevice()))) {
+        Log::Warning("PredictNeuralTabular: Metal fold forward pass unavailable (d_in=%d, n_rows=%" PRId64
+                     "); falling back to CPU.",
+                     fm.d_in, n_rows);
+      }
+    }
+#endif
+    if (!ran_gpu) {
       PredictFoldCPU(fm, x_rg.data(), x_na.data(), x_cat_m.data(), n_rows, model.task, nthreads, &fpred);
     }
     for (size_t i = 0; i < avg_prob.size(); ++i) {
