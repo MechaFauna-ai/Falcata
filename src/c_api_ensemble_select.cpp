@@ -813,9 +813,53 @@ int FLC_EnsembleSelectAndMergeEx(
   }
 
   // Scale raw OOF margins by sigmoid if sigmoid != 1.0 (zero-copy when sig_scale == 1.0 or rank_mean).
+  // For regression with member_handles provided, convert any non-identity-link family's raw scores
+  // (e.g. poisson/gamma/tweedie/negative_binomial/reg_sqrt) to response space natively in C++ so
+  // selection, extrapolation guarding, and OOF loss all operate consistently on the target scale.
   std::vector<double> scaled_buf;
   const double* X_raw = oof_raw;
-  if (bin && sig_scale != 1.0 && method_kind != 16) {
+  std::vector<uint8_t> fam_has_link(M, 0u);
+  bool any_link_family = false;
+  if (!bin && num_members > 0 && member_handles != nullptr && member_family_ids != nullptr) {
+    std::vector<const Booster*> fam_rep(M, nullptr);
+    for (int m = 0; m < num_members; ++m) {
+      const int fid = member_family_ids[m];
+      if (fid < 0 || fid >= n_families) {
+        Log::Fatal("FLC_EnsembleSelectAndMerge: member_family_ids[%d]=%d out of range [0, %d)",
+                   m, fid, n_families);
+      }
+      if (fam_rep[static_cast<size_t>(fid)] == nullptr && member_handles[m] != nullptr) {
+        fam_rep[static_cast<size_t>(fid)] = reinterpret_cast<const Booster*>(member_handles[m]);
+      }
+    }
+    for (size_t j = 0; j < M; ++j) {
+      if (fam_rep[j] != nullptr && fam_rep[j]->HasNonIdentityOutputTransform()) {
+        fam_has_link[j] = 1u;
+        any_link_family = true;
+      }
+    }
+    if (any_link_family) {
+      scaled_buf.assign(oof_raw, oof_raw + N * M);
+      std::vector<double> col_in(N);
+      std::vector<double> col_out(N);
+      for (size_t j = 0; j < M; ++j) {
+        if (fam_has_link[j] == 0u) continue;
+        for (int64_t i = 0; i < n_rows; ++i) {
+          col_in[static_cast<size_t>(i)] = oof_raw[static_cast<size_t>(i) * M + j];
+        }
+        fam_rep[j]->ConvertOutputScores(n_rows, col_in.data(), col_out.data());
+        for (int64_t i = 0; i < n_rows; ++i) {
+          const double v = col_out[static_cast<size_t>(i)];
+          if (!std::isfinite(v)) {
+            Log::Fatal("FLC_EnsembleSelectAndMerge: converted response OOF at row %" PRId64
+                       ", family %zu is non-finite (%g)", i, j, v);
+          }
+          scaled_buf[static_cast<size_t>(i) * M + j] = v;
+        }
+      }
+      X_raw = scaled_buf.data();
+    }
+  } else if (bin && sig_scale != 1.0 && method_kind != 16) {
     scaled_buf.resize(N * M);
     const int sc_threads = (n_rows >= 4096) ? nthreads : 1;
     #pragma omp parallel for num_threads(sc_threads) schedule(static)
@@ -1179,27 +1223,70 @@ int FLC_EnsembleSelectAndMergeEx(
         }
       }
       const double folded_intercept = (bin && sig_scale != 1.0) ? (intercept / sig_scale) : intercept;
-      if (kept_gbdts.empty()) {
-        // Intercept-only constant Booster using first member as schema template.
-        CHECK_NOTNULL(member_handles[0]);
-        const Booster* b0 = reinterpret_cast<const Booster*>(member_handles[0]);
-        const Falcata::GBDT* g0 = dynamic_cast<const Falcata::GBDT*>(b0->GetBoosting());
-        CHECK_NOTNULL(g0);
-        kept_gbdts.push_back(g0);
-        kept_weights.push_back(0.0);
-        kept_niters.clear();
-      }
-      for (const Falcata::GBDT* g : kept_gbdts) {
-        if (soft && g->ObjectiveString() != std::string("cross_entropy")) {
-          Log::Fatal("FLC_EnsembleSelectAndMergeEx: soft_labels merges objective=cross_entropy boosters only, but a "
-                     "member has '%s'", g->ObjectiveString().c_str());
+      bool can_merge_flat = true;
+      if (!bin && any_link_family) {
+        int n_surv_fams = 0;
+        int n_surv_link = 0;
+        size_t only_link_fid = 0;
+        for (size_t j = 0; j < M; ++j) {
+          if (w[j] != 0.0) {
+            ++n_surv_fams;
+            if (fam_has_link[j] != 0u) {
+              ++n_surv_link;
+              only_link_fid = j;
+            }
+          }
+        }
+        if (n_surv_link > 0) {
+          // A flat GBDT can only represent a single unscaled, unshifted, non-linear link family
+          // (e.g. selector='best'); response-space blends must be evaluated per family in response space.
+          bool any_kept_linear = false;
+          for (const Falcata::GBDT* g : kept_gbdts) {
+            if (g->IsLinear()) {
+              any_kept_linear = true;
+              break;
+            }
+          }
+          can_merge_flat =
+              (n_surv_fams == 1 && n_surv_link == 1 && w[only_link_fid] == 1.0 &&
+               folded_intercept == 0.0 && !any_kept_linear);
         }
       }
-      std::unique_ptr<Falcata::GBDT> merged =
-          Falcata::GBDT::BuildMergedEnsemble(kept_gbdts, kept_weights, /*strided_members=*/false, kept_niters,
-                                             folded_intercept);
-      auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
-      *out_merged_booster = out.release();
+      if (can_merge_flat && kept_gbdts.empty()) {
+        // Intercept-only constant Booster using first identity-link member as schema template.
+        const Falcata::GBDT* g_tmpl = nullptr;
+        for (int m = 0; m < num_members; ++m) {
+          const int fid = member_family_ids[m];
+          if (!bin && any_link_family && fam_has_link[static_cast<size_t>(fid)] != 0u) {
+            continue;
+          }
+          CHECK_NOTNULL(member_handles[m]);
+          const Booster* bm = reinterpret_cast<const Booster*>(member_handles[m]);
+          g_tmpl = dynamic_cast<const Falcata::GBDT*>(bm->GetBoosting());
+          if (g_tmpl != nullptr) break;
+        }
+        if (g_tmpl != nullptr) {
+          kept_gbdts.push_back(g_tmpl);
+          kept_weights.push_back(0.0);
+          kept_niters.clear();
+        } else {
+          // Never fold a response-scale intercept into a non-identity link template Booster.
+          can_merge_flat = false;
+        }
+      }
+      if (can_merge_flat) {
+        for (const Falcata::GBDT* g : kept_gbdts) {
+          if (soft && g->ObjectiveString() != std::string("cross_entropy")) {
+            Log::Fatal("FLC_EnsembleSelectAndMergeEx: soft_labels merges objective=cross_entropy boosters only, but a "
+                       "member has '%s'", g->ObjectiveString().c_str());
+          }
+        }
+        std::unique_ptr<Falcata::GBDT> merged =
+            Falcata::GBDT::BuildMergedEnsemble(kept_gbdts, kept_weights, /*strided_members=*/false, kept_niters,
+                                               folded_intercept);
+        auto out = std::unique_ptr<Booster>(new Booster(std::move(merged)));
+        *out_merged_booster = out.release();
+      }
     }
   }
 

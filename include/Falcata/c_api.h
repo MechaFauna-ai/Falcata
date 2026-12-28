@@ -980,6 +980,15 @@ FALCATA_C_EXPORT int FLC_BoosterConvertOutput(BoosterHandle handle,
                                               double* out_scores);
 
 /*!
+* \brief Check whether the booster's objective applies a non-identity output transform.
+* \param handle Handle of booster
+* \param[out] out_has_transform Set to 1 if ConvertOutput is non-identity (e.g. exp, sigmoid, reg_sqrt), 0 otherwise
+* \return 0 when succeed, -1 when failure happens
+*/
+FALCATA_C_EXPORT int FLC_BoosterHasOutputTransform(BoosterHandle handle,
+                                                   int* out_has_transform);
+
+/*!
  * \brief Create a new boosting learner.
  * \param train_data Training dataset
  * \param parameters Parameters in format 'key1=value1 key2=value2'

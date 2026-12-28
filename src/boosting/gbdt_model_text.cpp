@@ -1880,7 +1880,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
           (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
       const bool same_id_rank =
           ref_is_id_rank && obj_name == ref_obj_name && is_identity_rank_obj(members[k]->objective_function_);
-      if (obj_str != ref_obj_str && !both_id_reg && !same_id_rank) {
+      const bool same_negbin =
+          (obj_name == "negative_binomial" && ref_obj_name == "negative_binomial");
+      if (obj_str != ref_obj_str && !both_id_reg && !same_id_rank && !same_negbin) {
         Log::Fatal("BuildMergedEnsemble (margin_mean): member %d has objective '%s', expected '%s'.",
                    k, obj_str.c_str(), ref_obj_str.c_str());
       }

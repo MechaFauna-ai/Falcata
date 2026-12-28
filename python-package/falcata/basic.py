@@ -9301,6 +9301,29 @@ class Booster:
         )
         return out_conv
 
+    def _has_output_transform(self) -> bool:
+        """Return True if this Booster's objective applies a non-identity output conversion."""
+        out = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterHasOutputTransform(self._handle, ctypes.byref(out)))
+        return bool(out.value)
+
+    def _convert_output_scores(self, raw_scores: np.ndarray) -> np.ndarray:
+        """Apply the Booster's objective inverse-link output conversion to raw scores."""
+        arr = np.ascontiguousarray(raw_scores, dtype=np.float64)
+        out = np.empty_like(arr, dtype=np.float64)
+        n_rows = int(arr.shape[0]) if arr.ndim >= 1 else 0
+        if n_rows == 0:
+            return out
+        _safe_call(
+            _LIB.FLC_BoosterConvertOutput(
+                self._handle,
+                ctypes.c_int64(n_rows),
+                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        return out
+
     def predict(  # noqa: PLR0911
         self,
         data: _FALCATA_PredictDataType,
