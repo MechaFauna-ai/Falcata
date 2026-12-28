@@ -4197,7 +4197,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   }
   data_partition_->Init();
 
-  std::unique_ptr<Tree> tree(new Tree(config_->num_leaves, false, false, T));
+  std::unique_ptr<Tree> tree(new Tree(config_->num_leaves, !config_->interaction_constraints_vector.empty(), false, T));
   data_size_t root_cnt = 0;
   const data_size_t* root_idx = data_partition_->GetIndexOnLeaf(0, &root_cnt);
   if (root_cnt <= 0 || num_features_ <= 0) {
@@ -4283,7 +4283,9 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   const bool use_reg = vector_leaf_cpu::UsesRegSearch(config_) || plan.hessian_planes > 0;
   const VectorLeafReg reg{config_->lambda_l1, VectorSearchMaxDeltaStep(config_), config_->path_smooth};
   const bool custom_bynode = col_sampler_.has_custom_bynode_sampling();
-  const bool use_bynode = custom_bynode || config_->feature_fraction_bynode < 1.0;
+  const bool use_interactions = !config_->interaction_constraints_vector.empty();
+  const bool use_bynode = custom_bynode || config_->feature_fraction_bynode < 1.0 || use_interactions;
+  const bool use_monotone = config_->HasMonotoneConstraint();
   const bool record_node_values = config_->post_prune_gamma > 0.0;
 
   const int max_leaves = config_->num_leaves;
@@ -4305,6 +4307,11 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   std::vector<uint64_t> node_key(static_cast<size_t>(max_leaves), 0);
   node_key[0] = root_node_key;
   std::vector<std::vector<double>> leaf_search_out(use_reg ? static_cast<size_t>(max_leaves) : 0);
+  // with monotone constraints, each leaf's bounds on its K searched outputs
+  std::vector<std::vector<VectorLeafBounds>> leaf_bounds(use_monotone ? static_cast<size_t>(max_leaves) : 0);
+  if (use_monotone) {
+    leaf_bounds[0].assign(static_cast<size_t>(K), VectorLeafBounds::Unbounded());
+  }
   std::vector<double> node_values(
       record_node_values ? static_cast<size_t>(std::max(max_leaves - 1, 0)) * static_cast<size_t>(T) : 0, 0.0);
 
@@ -4401,16 +4408,28 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     if (use_bynode) {
       if (custom_bynode) {
         // split_select_weights, always_split_variables and feature_groups sample as they do for scalar trees
-        col_sampler_.GetByNode(tree.get(), leaf, &node_mask);
+        if (use_interactions) {
+          col_sampler_.GetCustomByNodeAllowed(tree->branch_features(leaf), &node_mask);
+        } else {
+          col_sampler_.GetByNode(tree.get(), leaf, &node_mask);
+        }
       } else {
         // keyed by the node's path, as the CUDA learner: both devices search the same features
         node_mask.resize(static_cast<size_t>(num_features_));
-        col_sampler_.GetByNodeKeyed(node_key[static_cast<size_t>(leaf)], node_mask.data());
+        if (use_interactions) {
+          col_sampler_.GetByNodeKeyed(node_key[static_cast<size_t>(leaf)], tree->branch_features(leaf), node_mask.data());
+        } else {
+          col_sampler_.GetByNodeKeyed(node_key[static_cast<size_t>(leaf)], node_mask.data());
+        }
       }
     }
     if (use_reg) {
       reg_node.node_key = node_key[static_cast<size_t>(leaf)];
       reg_node.parent_output = leaf_search_out[static_cast<size_t>(leaf)].data();
+      if (use_monotone) {
+        reg_node.bounds = leaf_bounds[static_cast<size_t>(leaf)].data();
+        reg_node.monotone_gain_factor = VectorMonotoneGainFactor(tree->leaf_depth(leaf), config_->monotone_penalty);
+      }
     }
 
 #pragma omp parallel for num_threads(omp_threads) schedule(guided) if (n_feats > 1)
@@ -4512,6 +4531,20 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
         } else {
           left_out[i] = -chosen.left_sum_grad[i] / (chosen.left_sum_hessian + leaf_l2);
           right_out[i] = -chosen.right_sum_grad[i] / (chosen.right_sum_hessian + leaf_l2);
+        }
+      }
+      if (use_monotone) {
+        const int split_type = vector_leaf_cpu::SplitMonotoneType(train_data_, config_, inner_f);
+        auto& left_bounds = leaf_bounds[static_cast<size_t>(best_leaf)];
+        auto& right_bounds = leaf_bounds[static_cast<size_t>(next_leaf_id)];
+        right_bounds.resize(static_cast<size_t>(K));
+        for (int k = 0; k < K; ++k) {
+          const size_t i = static_cast<size_t>(k);
+          // a target without labels in one child has no order to keep, and does not tighten the other child's bounds
+          const int type = reg_node.OneChildUnlabelled(chosen.left_sum_grad.data(), chosen.right_sum_grad.data(), K, k,
+                                                       unlabelled) ? 0 : split_type;
+          left_bounds[i].Constrain(type, leaf_search_out[static_cast<size_t>(best_leaf)][i], &left_out[i], &right_out[i]);
+          left_bounds[i].Split(type, left_out[i], right_out[i], &left_bounds[i], &right_bounds[i]);
         }
       }
       const double left_out0 = left_out[0];
@@ -4631,10 +4664,11 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
 
   if (plan.needs_full_refit ||
       (!IsCUDATreeLearner() && config_->use_quantized_grad && config_->quant_train_renew_leaf)) {
-    if (reg.smoothing()) {
+    if (vector_leaf_cpu::UsesRefitWalk(config_)) {
       const Metadata& labels = LabelMetadata();
       vector_leaf_cpu::RefitFullVectorLeavesSmoothCPU(
-          tree.get(), data_partition_.get(), config_, gradients, hessians, num_data_, T, plan.refit_min_sum_hessian,
+          tree.get(), train_data_, data_partition_.get(), config_, gradients, hessians, num_data_, T,
+          plan.refit_min_sum_hessian,
           vector_leaf_cpu::HasLabelMaskPerTarget(labels, T, num_data_) ? labels.label_missing() : nullptr);
     } else {
       RefitFullVectorLeavesCPU(tree.get(), data_partition_.get(), config_, gradients, hessians, num_data_, T,

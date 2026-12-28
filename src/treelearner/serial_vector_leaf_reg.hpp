@@ -2,7 +2,7 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  *
- * The CPU vector-leaf split search with lambda_l1, max_delta_step, path_smooth and extra_trees. It scans the same
+ * The CPU vector-leaf split search with lambda_l1, max_delta_step, path_smooth, extra_trees and monotone constraints. It scans the same
  * candidates under the same gates as vector_leaf_cpu::FindBestSplitForFeature, which stays the search when none of
  * these options is set.
  */
@@ -32,6 +32,11 @@ struct RegNode {
   uint64_t node_key = 0;
   /*! \brief the node's output for each of the K searched planes (the root's own unsmoothed output at the root) */
   const double* parent_output = nullptr;
+  /*! \brief monotone_constraints: the node's output bounds per plane (nullptr without constraints), and the factor of
+   *  monotone_penalty on the gain of a split on a constrained feature */
+  const VectorLeafBounds* bounds = nullptr;
+  double monotone_gain_factor = 1.0;
+
   /*! \brief target_weights: the factor on each plane's gradients (PrepareSketch), or nullptr for 1 */
   const double* plane_scale = nullptr;
 
@@ -42,6 +47,12 @@ struct RegNode {
 
   VectorLeafReg PlaneReg(int k) const { return plane_scale == nullptr ? reg : reg.ForPlane(plane_scale[k]); }
   bool HasOwnHessian(int k) const { return plane_hessian != nullptr && plane_hessian[k] >= 0; }
+  double PlaneHessian(const double* sums, int K, int k, double shared_hess) const {
+    return HasOwnHessian(k) ? sums[K + plane_hessian[k]] : shared_hess;
+  }
+  bool OneChildUnlabelled(const double* sums, const double* other_sums, int K, int k, double floor) const {
+    return HasOwnHessian(k) && (sums[K + plane_hessian[k]] <= floor) != (other_sums[K + plane_hessian[k]] <= floor);
+  }
   /*! \brief one target's gain and output in a child with these K + num_hessian_planes sums */
   double PlaneGain(const VectorLeafReg& plane_reg, const double* sums, int K, int k, double shared_hess, double floor,
                    double l2, data_size_t count) const {
@@ -59,9 +70,17 @@ struct RegNode {
   }
 };
 
+/*! \brief the direction the monotone constraints give a split on the feature; categorical splits have none */
+inline int SplitMonotoneType(const Dataset* train_data, const Config* config, int inner_fidx) {
+  const size_t real = static_cast<size_t>(train_data->RealFeatureIndex(inner_fidx));
+  return real < config->monotone_constraints.size() &&
+    train_data->FeatureBinMapper(inner_fidx)->bin_type() == BinType::NumericalBin ?
+      config->monotone_constraints[real] : 0;
+}
+
 inline bool UsesRegSearch(const Config* config) {
   return config->lambda_l1 > 0.0 || VectorSearchMaxDeltaStep(config) > 0.0 ||
-         config->path_smooth > static_cast<double>(kEpsilon) || config->extra_trees;
+         config->path_smooth > static_cast<double>(kEpsilon) || config->extra_trees || config->HasMonotoneConstraint();
 }
 
 /*! \brief The search over K targets; an entry of feat_hist is [hess, grad_0, ..., grad_{K-1}, own Hessians...] */
@@ -114,6 +133,8 @@ inline void FindBestSplitForFeatureReg(
     return vector_leaf_key::Draw(node.extra_seed_key, node.node_key, out->real_feature, n);
   };
 
+  const int monotone_type = node.bounds != nullptr ? SplitMonotoneType(train_data, config, inner_fidx) : 0;
+  std::vector<double> parent_gain(static_cast<size_t>(K));
   double min_gain_shift = config->min_gain_to_split;
   for (int k = 0; k < K; ++k) {
     const VectorLeafReg& reg = regs[static_cast<size_t>(k)];
@@ -121,17 +142,35 @@ inline void FindBestSplitForFeatureReg(
       continue;  // no labels in this node
     }
     const double hess = node.HasOwnHessian(k) ? parent_grad[K + node.plane_hessian[k]] : sum_hessians;
-    min_gain_shift += is_categorical ?
+    parent_gain[static_cast<size_t>(k)] = is_categorical ?
       reg.CategoricalParentGain(parent_grad[k], hess, lambda_l2, num_data, node.parent_output[k]) :
       reg.Gain(parent_grad[k], hess, lambda_l2, num_data, node.parent_output[k]);
+    min_gain_shift += parent_gain[static_cast<size_t>(k)];
   }
   std::vector<double> other_grad(static_cast<size_t>(num_planes));
   // the split's gain summed over the targets, from one side's gradient sums; (h, count) are that side's
   const auto split_gain = [&](const double* side_grad, double side_hess, data_size_t side_count, double other_hess,
-                              double l2) {
+                              double l2, bool side_is_left) {
     double gain = 0.0;
     for (int p = 0; p < num_planes; ++p) {
       other_grad[static_cast<size_t>(p)] = parent_grad[p] - side_grad[p];
+    }
+    if (node.bounds != nullptr) {
+      const data_size_t other_count = num_data - side_count;
+      const double* left_grad = side_is_left ? side_grad : other_grad.data();
+      const double* right_grad = side_is_left ? other_grad.data() : side_grad;
+      bool any_free = false;
+      for (int k = 0; k < K; ++k) {
+        const bool own = node.HasOwnHessian(k);
+        gain += regs[static_cast<size_t>(k)].ConstrainedGain(
+          left_grad[k], node.PlaneHessian(left_grad, K, k, side_is_left ? side_hess : other_hess),
+          side_is_left ? side_count : other_count,
+          right_grad[k], node.PlaneHessian(right_grad, K, k, side_is_left ? other_hess : side_hess),
+          side_is_left ? other_count : side_count,
+          l2, node.parent_output[k], parent_gain[static_cast<size_t>(k)], own ? floor : -1.0, node.bounds[k],
+          monotone_type, &any_free);
+      }
+      return any_free ? gain : kMinScore;
     }
     for (int k = 0; k < K; ++k) {
       const VectorLeafReg& reg = regs[static_cast<size_t>(k)];
@@ -177,7 +216,7 @@ inline void FindBestSplitForFeatureReg(
           other_hess < min_sum_hessian_in_leaf) {
         continue;
       }
-      const double gain = split_gain(row + 1, hess + eps, cnt, other_hess, lambda_l2);
+      const double gain = split_gain(row + 1, hess + eps, cnt, other_hess, lambda_l2, true);
       if (gain > best_gain) {
         take(gain, row + 1, hess + eps, other_hess, cnt, true);
         best_bin = b;
@@ -255,7 +294,7 @@ inline void FindBestSplitForFeatureReg(
         if (node.extra_trees && j != rand_index) {
           continue;
         }
-        const double gain = split_gain(side_grad.data(), sum_lh, lc, sum_rh, l2);
+        const double gain = split_gain(side_grad.data(), sum_lh, lc, sum_rh, l2, true);
         if (gain > best_gain) {
           take(gain, side_grad.data(), sum_lh, sum_rh, lc, true);
           best_dir = dir;
@@ -303,7 +342,7 @@ inline void FindBestSplitForFeatureReg(
         if (node.extra_trees && threshold != rand_threshold) {
           continue;
         }
-        const double gain = split_gain(side_grad.data(), side_hess, count, other_hess, lambda_l2);
+        const double gain = split_gain(side_grad.data(), side_hess, count, other_hess, lambda_l2, !reverse);
         if (gain > best_gain) {
           take(gain, side_grad.data(), side_hess, other_hess, count, !reverse);
           out->threshold = static_cast<uint32_t>(threshold);
@@ -326,19 +365,27 @@ inline void FindBestSplitForFeatureReg(
       scan(false, false, false);
     }
   }
-  if (found && node.reg.max_delta_step > 0.0) {
-    // with all outputs at the cap a split changes nothing, and only rounding made its gain positive
+  if (found && (node.reg.max_delta_step > 0.0 || node.bounds != nullptr)) {
+    // with all outputs at the cap or at a bound a split changes nothing, and only rounding made its gain positive
     found = false;
     for (int p = 0; p < num_planes; ++p) {
       other_grad[static_cast<size_t>(p)] = parent_grad[p] - best_grad[static_cast<size_t>(p)];
     }
     for (int k = 0; k < K && !found; ++k) {
       const VectorLeafReg& reg = regs[static_cast<size_t>(k)];
-      found = VectorLeafReg::OutputsDiffer(
-        node.PlaneOutput(reg, best_grad.data(), K, k, best_side_hess, floor, winner_l2, best_side_count,
-                         node.parent_output[k]),
-        node.PlaneOutput(reg, other_grad.data(), K, k, best_other_hess, floor, winner_l2, num_data - best_side_count,
-                         node.parent_output[k]));
+      double side_output = node.PlaneOutput(reg, best_grad.data(), K, k, best_side_hess, floor, winner_l2,
+                                            best_side_count, node.parent_output[k]);
+      double other_output = node.PlaneOutput(reg, other_grad.data(), K, k, best_other_hess, floor, winner_l2,
+                                             num_data - best_side_count, node.parent_output[k]);
+      if (node.bounds != nullptr) {
+        const bool one_unlabelled = node.OneChildUnlabelled(best_grad.data(), other_grad.data(), K, k, floor);
+        if (one_unlabelled && monotone_type != 0) {
+          continue;  // the child without labels takes its output from the other one
+        }
+        node.bounds[k].Constrain(monotone_type, node.parent_output[k], scanned_left ? &side_output : &other_output,
+                                 scanned_left ? &other_output : &side_output);
+      }
+      found = OutputsDiffer(side_output, other_output);
     }
   }
   if (!found) {
@@ -346,6 +393,9 @@ inline void FindBestSplitForFeatureReg(
   }
 
   out->gain = (best_gain - min_gain_shift) * feature_penalty;
+  if (monotone_type != 0) {
+    out->gain *= node.monotone_gain_factor;
+  }
   out->is_categorical = is_categorical;
   if (is_categorical) {
     out->default_left = false;
@@ -365,11 +415,14 @@ inline void FindBestSplitForFeatureReg(
 }
 
 /*! \brief The tree structure VectorLeafSmoothRefit walks, as one int array: order, left children, right children, node
- *  counts (num_leaves - 1 each), then the leaf counts (num_leaves). The tree may have been pruned. */
-inline std::vector<int> SmoothRefitStructure(const Tree& tree, const std::vector<data_size_t>& leaf_count) {
+ *  counts (num_leaves - 1 each), the leaf counts (num_leaves), then with monotone constraints the direction of each
+ *  node's split (num_leaves - 1). The tree may have been pruned. */
+inline std::vector<int> SmoothRefitStructure(const Tree& tree, const std::vector<data_size_t>& leaf_count,
+                                             const Dataset* train_data, const Config* config) {
   const int num_leaves = tree.num_leaves();
   const size_t num_nodes = static_cast<size_t>(num_leaves - 1);
-  std::vector<int> out(num_nodes * 4 + static_cast<size_t>(num_leaves), 0);
+  const bool monotone = config->HasMonotoneConstraint();
+  std::vector<int> out(num_nodes * (monotone ? 5 : 4) + static_cast<size_t>(num_leaves), 0);
   int* order = out.data();
   int* left = order + num_nodes;
   int* right = left + num_nodes;
@@ -387,6 +440,12 @@ inline std::vector<int> SmoothRefitStructure(const Tree& tree, const std::vector
       }
     }
   }
+  if (monotone) {
+    int* node_monotone = node_count + num_nodes + num_leaves;
+    for (size_t i = 0; i < num_nodes; ++i) {
+      node_monotone[order[i]] = SplitMonotoneType(train_data, config, tree.split_feature_inner(order[i]));
+    }
+  }
   const auto count_of = [&](int child) { return child >= 0 ? node_count[child] : leaf_count[static_cast<size_t>(~child)]; };
   for (size_t i = num_nodes; i-- > 0;) {
     node_count[order[i]] = count_of(left[order[i]]) + count_of(right[order[i]]);
@@ -394,18 +453,32 @@ inline std::vector<int> SmoothRefitStructure(const Tree& tree, const std::vector
   return out;
 }
 
-/*! \brief Fill in what the CPU and the CUDA smoothed refit share; `structure` is SmoothRefitStructure's array and
- *  `scratch` holds 4 * (num_leaves - 1) * num_targets values, both where the walk runs. min_sum_hessian is
- *  RefitMinSumHessian's floor; label_count holds the labelled rows [leaf][target], or is nullptr if none is missing. */
+/*! \brief Whether the refit has to walk the tree instead of treating every leaf on its own */
+inline bool UsesRefitWalk(const Config* config) {
+  return config->path_smooth > static_cast<double>(kEpsilon) || config->HasMonotoneConstraint();
+}
+
+/*! \brief the doubles of MakeSmoothRefit's scratch */
+inline size_t SmoothRefitScratchSize(const Config* config, int num_leaves, int num_targets) {
+  return static_cast<size_t>(num_leaves - 1) * static_cast<size_t>(num_targets) *
+    (config->HasMonotoneConstraint() ? 6 : 4);
+}
+
+/*! \brief Fill in what the CPU and the CUDA refit walk share; `structure` is SmoothRefitStructure's array and
+ *  `scratch` holds SmoothRefitScratchSize values, both where the walk runs. min_sum_hessian is RefitMinSumHessian's
+ *  floor; label_count holds the labelled rows [leaf][target], or is nullptr if none is missing. */
 inline VectorLeafSmoothRefit MakeSmoothRefit(const Config* config, int num_leaves, int num_targets, const int* structure,
                                              const double* leaf_sums, const data_size_t* label_count, double* scratch,
                                              double* leaf_output, double min_sum_hessian) {
   const size_t num_nodes = static_cast<size_t>(num_leaves - 1);
   const size_t plane = num_nodes * static_cast<size_t>(num_targets);
+  static_assert(sizeof(VectorLeafBounds) == 2 * sizeof(double), "the bounds take two doubles of the scratch");
+  const bool monotone = config->HasMonotoneConstraint();
   return VectorLeafSmoothRefit{
       num_leaves, num_targets, structure, structure + num_nodes, structure + 2 * num_nodes, structure + 3 * num_nodes,
-      structure + 4 * num_nodes, leaf_sums, label_count, scratch, scratch + plane, scratch + 2 * plane, scratch + 3 * plane,
-      leaf_output,
+      structure + 4 * num_nodes, monotone ? structure + 4 * num_nodes + num_leaves : nullptr, leaf_sums, label_count,
+      scratch, scratch + plane, scratch + 2 * plane, scratch + 3 * plane,
+      monotone ? reinterpret_cast<VectorLeafBounds*>(scratch + 4 * plane) : nullptr, leaf_output,
       config->lambda_l1, config->lambda_l2, config->max_delta_step, config->path_smooth,
       std::max(min_sum_hessian, static_cast<double>(kEpsilon))};
 }
@@ -417,9 +490,10 @@ inline bool HasLabelMaskPerTarget(const Metadata& labels, int num_targets, data_
          labels.label_size() == static_cast<size_t>(num_targets) * static_cast<size_t>(num_data);
 }
 
-/*! \brief RefitFullVectorLeavesCPU with path_smooth. label_missing: the missing-label mask of [target][row], or nullptr */
+/*! \brief RefitFullVectorLeavesCPU with path_smooth or monotone constraints. label_missing: the missing-label mask of [target][row], or nullptr */
 inline void RefitFullVectorLeavesSmoothCPU(
     Tree* tree,
+    const Dataset* train_data,
     const DataPartition* data_partition,
     const Config* config,
     const score_t* full_gradients,
@@ -458,8 +532,8 @@ inline void RefitFullVectorLeavesSmoothCPU(
       label_count[static_cast<size_t>(job)] = labelled;
     }
   }
-  const std::vector<int> structure = SmoothRefitStructure(*tree, leaf_count);
-  std::vector<double> scratch(static_cast<size_t>(num_leaves - 1) * T * 4, 0.0);
+  const std::vector<int> structure = SmoothRefitStructure(*tree, leaf_count, train_data, config);
+  std::vector<double> scratch(SmoothRefitScratchSize(config, num_leaves, full_targets), 0.0);
   std::vector<double> outputs(static_cast<size_t>(num_leaves) * T, 0.0);
   const VectorLeafSmoothRefit refit = MakeSmoothRefit(config, num_leaves, full_targets, structure.data(),
                                                       leaf_sums.data(), label_missing == nullptr ? nullptr : label_count.data(),

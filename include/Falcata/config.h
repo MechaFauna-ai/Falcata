@@ -283,8 +283,8 @@ struct Config {
   // type = enum
   // options = auto, none, top_k, random_proj, random_sample
   // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
-  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1`` or ``max_delta_step`` is set, or if targets have missing labels; with ``boosting=rf`` it is ``random_sample`` instead of ``top_k``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
-  // desc = ``random_proj`` cannot be combined with ``lambda_l1`` or ``max_delta_step``: they limit each target separately, and a projection mixes the targets
+  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1``, ``max_delta_step`` or ``monotone_constraints`` is set, or if targets have missing labels; with ``boosting=rf`` it is ``random_sample`` instead of ``top_k``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+  // desc = ``random_proj`` cannot be combined with ``lambda_l1``, ``max_delta_step`` or ``monotone_constraints``: they limit each target separately, and a projection mixes the targets
   // desc = with ``boosting=rf``, ``top_k`` picks nearly the same targets for every tree, because a forest's gradients do not change between trees; use ``random_proj`` or ``random_sample``
   std::string sketch_method = "auto";
 
@@ -827,6 +827,7 @@ struct Config {
   // desc = used for constraints of monotonic features
   // desc = ``1`` means increasing, ``-1`` means decreasing, ``0`` means non-constraint
   // desc = you need to specify all features in order. For example, ``mc=-1,0,1`` means decreasing for the 1st feature, non-constraint for the 2nd feature and increasing for the 3rd feature
+  // desc = with ``tree_mode=vector_leaf`` and several targets, a constraint holds for the raw score of every target, and only ``monotone_constraints_method=basic`` is supported
   std::vector<int8_t> monotone_constraints;
 
   // type = enum
@@ -837,7 +838,7 @@ struct Config {
   // descl2 = ``basic``, the most basic monotone constraints method. It does not slow down the training speed at all, but over-constrains the predictions
   // descl2 = ``intermediate``, a `more advanced method <https://hal.science/hal-02862802/document>`__, which may slow down the training speed very slightly. However, this method is much less constraining than the basic method and should significantly improve the results
   // descl2 = ``advanced``, an `even more advanced method <https://hal.science/hal-02862802/document>`__, which may slow down the training speed. However, this method is even less constraining than the intermediate method and should again significantly improve the results
-  // desc = **CUDA**: only ``basic`` is supported with ``device_type=cuda``; the other two raise an error
+  // desc = all three methods are supported on the CPU and CUDA; vector leaves with several targets support only ``basic``
   std::string monotone_constraints_method = "basic";
 
   // alias = monotone_splits_penalty, ms_penalty, mc_penalty
@@ -845,7 +846,6 @@ struct Config {
   // desc = used only if ``monotone_constraints`` is set
   // desc = `monotone penalty <https://hal.science/hal-02862802/document>`__: a penalization parameter X forbids any monotone splits on the first X (rounded down) level(s) of the tree. The penalty applied to monotone splits on a given depth is a continuous, increasing function the penalization parameter
   // desc = if ``0.0`` (the default), no penalization is applied
-  // desc = **CUDA**: not supported with ``device_type=cuda``; a non-zero value raises an error
   double monotone_penalty = 0.0;
 
   // type = multi-double
@@ -1782,9 +1782,15 @@ struct Config {
   }
   /*! \brief max_delta_step if the user set one, else 0: the automatic cap of classification objectives does not count */
   double UserMaxDeltaStep() const { return max_delta_step_from_auto ? 0.0 : max_delta_step; }
-  /*! \brief Whether an option limits each target of a vector leaf by an amount in that target's own units. A random
-   *         projection mixes the targets, so such a limit has no meaning on its planes. */
-  bool HasPerTargetLeafLimit() const { return lambda_l1 > 0.0 || UserMaxDeltaStep() > 0.0; }
+  /*! \brief Whether an option limits the outputs of each target of a vector leaf (a threshold or cap in that
+   *         target's own units, or a monotone constraint). A random projection mixes the targets, so such a limit has no meaning on its planes. */
+  bool HasPerTargetLeafLimit() const {
+    return lambda_l1 > 0.0 || UserMaxDeltaStep() > 0.0 || HasMonotoneConstraint();
+  }
+  /*! \brief Whether monotone_constraints constrains any feature */
+  bool HasMonotoneConstraint() const {
+    return std::any_of(monotone_constraints.begin(), monotone_constraints.end(), [](int8_t type) { return type != 0; });
+  }
   /*! \brief sketch_method of multi-target vector-leaf training with "auto" resolved: none, top_k, random_proj or
    *         random_sample (the one rule for every device). labels_differ: targets miss their labels in different rows,
    *         so each needs its own Hessians, which a projection cannot keep. Only the tree learner knows that. */

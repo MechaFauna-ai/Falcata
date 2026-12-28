@@ -2,8 +2,8 @@
  * Copyright (c) 2026 Falcata contributors. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  *
- * The CUDA vector-leaf split search with lambda_l1, max_delta_step, path_smooth, extra_trees or missing labels (which
- * give the targets Hessian planes of their own, see VectorLeafPlan::hessian_group): one block per
+ * The CUDA vector-leaf split search with lambda_l1, max_delta_step, path_smooth, extra_trees, monotone constraints or
+ * missing labels (which give the targets Hessian planes of their own, see VectorLeafPlan::hessian_group): one block per
  * (leaf role, feature task), for the per-pair and the per-level flows, over fp64 or quantized histograms. The tuned
  * kernels of cuda_best_split_finder_vector.cu, whose pruning bounds hold only for g^2 / (h + lambda_l2), stay the
  * search when none of these options is set. The scans, gates and numbering of candidates are theirs; the per-target
@@ -55,6 +55,8 @@ struct VectorRegArgs {
   const score_t* grad_scales;     // quantized only
   const score_t* hess_scale;
   double hessian_ridge_quanta;
+  const VectorLeafBounds* leaf_bounds;  // [leaf][plane], monotone constraints only
+  double monotone_gain_factor;          // the leaf's monotone_penalty
   double plane_scale[kMaxVectorTargets];  // target_weights' factor on each plane's gradients
   int8_t plane_hessian[kMaxVectorTargets];  // the plane with target t's own Hessian, or -1: the shared one
 
@@ -97,6 +99,7 @@ struct NodeShared {
   double parent_gain[kMaxVectorTargets];
   const hist_t* hist[kMaxVectorPlanes];
   double unlabelled;  // VectorLeafReg::UnlabelledHessian
+  VectorLeafBounds bounds[kMaxVectorTargets];  // monotone constraints only
   double min_gain_shift;
   bool outputs_differ;  // the winner's children, for any target
 };
@@ -109,48 +112,76 @@ struct Children {
   data_size_t other_count;
 };
 
+template <bool MONOTONE>
 __device__ __forceinline__ double CandidateGain(
     const VectorRegArgs& args, const NodeShared& node, const double* rows, const unsigned int pos,
-    const Children& c, const double l2) {
+    const Children& c, const double l2, const bool side_is_left, const int monotone_type) {
   double gain = 0.0;
-  #pragma unroll 1
-  for (int t = 0; t < args.num_targets; ++t) {
-    const double side = rows[(1 + t) * kRowStride + pos];
-    const VectorLeafReg reg = args.PlaneReg(t);
-    const int h = args.plane_hessian[t];
-    if (h >= 0) {
-      const double side_hess = rows[(1 + h) * kRowStride + pos];
-      gain += reg.GainOrUnlabelled(side * node.grad_scale[t], side_hess * node.grad_scale[h], node.unlabelled, l2,
-                                   c.side_count, node.parent_output[t]) +
-              reg.GainOrUnlabelled((node.parent_grad[t] - side) * node.grad_scale[t],
-                                   (node.parent_grad[h] - side_hess) * node.grad_scale[h], node.unlabelled, l2,
-                                   c.other_count, node.parent_output[t]);
-      continue;
+  if constexpr (MONOTONE) {
+    bool any_free = false;
+    #pragma unroll 1
+    for (int t = 0; t < args.num_targets; ++t) {
+      const double side_units = rows[(1 + t) * kRowStride + pos];
+      const double side = side_units * node.grad_scale[t];
+      const double other = (node.parent_grad[t] - side_units) * node.grad_scale[t];
+      const int h = args.plane_hessian[t];
+      double side_hess = c.side_hess;
+      double other_hess = c.other_hess;
+      if (h >= 0) {
+        const double units = rows[(1 + h) * kRowStride + pos];
+        side_hess = units * node.grad_scale[h];
+        other_hess = (node.parent_grad[h] - units) * node.grad_scale[h];
+      }
+      gain += args.PlaneReg(t).ConstrainedGain(
+        side_is_left ? side : other, side_is_left ? side_hess : other_hess,
+        side_is_left ? c.side_count : c.other_count,
+        side_is_left ? other : side, side_is_left ? other_hess : side_hess,
+        side_is_left ? c.other_count : c.side_count,
+        l2, node.parent_output[t], node.parent_gain[t], h >= 0 ? node.unlabelled : -1.0, node.bounds[t], monotone_type,
+        &any_free);
     }
-    gain += reg.Gain(side * node.grad_scale[t], c.side_hess, l2, c.side_count, node.parent_output[t]) +
-            reg.Gain((node.parent_grad[t] - side) * node.grad_scale[t], c.other_hess, l2, c.other_count,
-                          node.parent_output[t]);
+    return any_free ? gain : kMinScore;
+  } else {
+    #pragma unroll 1
+    for (int t = 0; t < args.num_targets; ++t) {
+      const double side = rows[(1 + t) * kRowStride + pos];
+      const VectorLeafReg reg = args.PlaneReg(t);
+      const int h = args.plane_hessian[t];
+      if (h >= 0) {
+        const double side_hess = rows[(1 + h) * kRowStride + pos];
+        gain += reg.GainOrUnlabelled(side * node.grad_scale[t], side_hess * node.grad_scale[h], node.unlabelled, l2,
+                                     c.side_count, node.parent_output[t]) +
+                reg.GainOrUnlabelled((node.parent_grad[t] - side) * node.grad_scale[t],
+                                     (node.parent_grad[h] - side_hess) * node.grad_scale[h], node.unlabelled, l2,
+                                     c.other_count, node.parent_output[t]);
+        continue;
+      }
+      gain += reg.Gain(side * node.grad_scale[t], c.side_hess, l2, c.side_count, node.parent_output[t]) +
+              reg.Gain((node.parent_grad[t] - side) * node.grad_scale[t], c.other_hess, l2, c.other_count,
+                       node.parent_output[t]);
+    }
+    return gain;
   }
-  return gain;
 }
 
-/*! \brief after WriteWinner, every lane: with all outputs at the max_delta_step cap a split changes nothing, and only
- *  rounding made its gain positive */
+/*! \brief after WriteWinner, every lane: with all outputs at the max_delta_step cap or at a monotone bound a split
+ *  changes nothing, and only rounding made its gain positive */
+template <bool MONOTONE>
 __device__ __forceinline__ void DropUnchangedWinner(
     const VectorRegArgs& args, const NodeShared& node, const bool any_found, CUDASplitInfo* out) {
   __syncthreads();
-  if (threadIdx.x == 0 && any_found && args.reg.max_delta_step > 0.0 && !node.outputs_differ) {
+  if (threadIdx.x == 0 && any_found && (MONOTONE || args.reg.max_delta_step > 0.0) && !node.outputs_differ) {
     out->is_valid = false;
   }
 }
 
 /*! \brief lane t < num_planes writes plane t of the winner, whose sums are in node.winner_side; lane 0 also the split's
  *  shared fields */
-template <int HIST>
+template <int HIST, bool MONOTONE>
 __device__ void WriteWinner(
     const VectorRegArgs& args, NodeShared& node, const double side_hess_units,
     const double total_hess_units, const Children& c, const bool side_is_left, const double l2, const double gain,
-    CUDASplitInfo* out) {
+    const int monotone_type, CUDASplitInfo* out) {
   const int t = static_cast<int>(threadIdx.x);
   const int T = args.num_planes;
   const bool is_target = t < args.num_targets;
@@ -168,9 +199,11 @@ __device__ void WriteWinner(
   double left_output = 0.0;
   double right_output = 0.0;
   const int own = is_target ? args.plane_hessian[t] : -1;
+  bool one_unlabelled = false;
   if (own >= 0) {
     const double side = node.winner_side[own] * node.grad_scale[own];
     const double other = (node.parent_grad[own] - node.winner_side[own]) * node.grad_scale[own];
+    one_unlabelled = (side <= node.unlabelled) != (other <= node.unlabelled);
     left_output = reg.OutputOrUnlabelled(left_grad, side_is_left ? side : other, node.unlabelled, l2, left_count,
                                          node.parent_output[t]);
     right_output = reg.OutputOrUnlabelled(right_grad, side_is_left ? other : side, node.unlabelled, l2, right_count,
@@ -179,7 +212,14 @@ __device__ void WriteWinner(
     left_output = reg.Output(left_grad, left_hess, l2, left_count, node.parent_output[t]);
     right_output = reg.Output(right_grad, right_hess, l2, right_count, node.parent_output[t]);
   }
-  if (VectorLeafReg::OutputsDiffer(left_output, right_output)) {
+  if constexpr (MONOTONE) {
+    if (is_target) {
+      node.bounds[t].Constrain(one_unlabelled ? 0 : monotone_type, node.parent_output[t], &left_output, &right_output);
+    }
+  }
+  // under a constraint, a child without labels takes its output from the other one
+  if (!(MONOTONE && one_unlabelled && monotone_type != 0) &&
+      OutputsDiffer(left_output, right_output)) {
     node.outputs_differ = true;
   }
   double* payload = out->vec_payload;
@@ -224,6 +264,7 @@ __device__ void WriteWinner(
 
 // Categorical tasks (fp64 histograms only): one-hot, or many-vs-many over the bins sorted by the summed gradient over
 // the smoothed hessian.
+template <bool MONOTONE>
 __device__ void FindCategorical(
     const VectorRegArgs& args, NodeShared& node, const SplitFindTask* task, const uint64_t node_key,
     const double sum_hessians, const data_size_t num_data, double* rows,
@@ -263,7 +304,7 @@ __device__ void FindCategorical(
       }
       if (cnt >= args.min_data_in_leaf && hess >= args.min_sum_hessian_in_leaf &&
           c.other_count >= args.min_data_in_leaf && c.other_hess >= args.min_sum_hessian_in_leaf) {
-        gain = CandidateGain(args, node, rows, static_cast<unsigned int>(tid), c, args.lambda_l2);
+        gain = CandidateGain<MONOTONE>(args, node, rows, static_cast<unsigned int>(tid), c, args.lambda_l2, true, 0);
         found = gain > min_gain_shift;
       }
     }
@@ -291,10 +332,10 @@ __device__ void FindCategorical(
     if (any_found && tid < T) {
       const Children best{best_side_hess, sum_hessians - best_side_hess, best_side_count,
                           num_data - best_side_count};
-      WriteWinner<kHistFP64>(args, node, 0.0, 0.0, best,
-                             /*side_is_left=*/true, args.lambda_l2, best_gain, out);
+      WriteWinner<kHistFP64, MONOTONE>(args, node, 0.0, 0.0, best,
+                                       /*side_is_left=*/true, args.lambda_l2, best_gain, 0, out);
     }
-    DropUnchangedWinner(args, node, any_found, out);
+    DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
     return;
   }
 
@@ -383,7 +424,7 @@ __device__ void FindCategorical(
                                            args.min_data_in_leaf, args.min_sum_hessian_in_leaf,
                                            args.min_data_per_group)) {
       const Children cand{rows[tid], sum_hessians - rows[tid], left_count, num_data - left_count};
-      const double cand_gain = CandidateGain(args, node, rows, static_cast<unsigned int>(tid), cand, l2);
+      const double cand_gain = CandidateGain<MONOTONE>(args, node, rows, static_cast<unsigned int>(tid), cand, l2, true, 0);
       if (cand_gain > gain) {
         gain = cand_gain;
         found = true;
@@ -426,14 +467,14 @@ __device__ void FindCategorical(
   __syncthreads();
   if (any_found && tid < T) {
     const Children best{best_side_hess, sum_hessians - best_side_hess, best_side_count, num_data - best_side_count};
-    WriteWinner<kHistFP64>(args, node, 0.0, 0.0, best, /*side_is_left=*/true, l2, best_gain, out);
+    WriteWinner<kHistFP64, MONOTONE>(args, node, 0.0, 0.0, best, /*side_is_left=*/true, l2, best_gain, 0, out);
   }
-  DropUnchangedWinner(args, node, any_found, out);
+  DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
 }
 
 // One (leaf, feature task). leaf_planes: the leaf's num_planes structs (target t's gradient sum, output and histogram
 // plane; plane 0's hessian is the shared one; the planes after the targets hold single targets' hessians as gradients).
-template <int HIST, bool HAS_CAT>
+template <int HIST, bool HAS_CAT, bool MONOTONE>
 __device__ void FindBestSplitVectorReg(
     const VectorRegArgs& args_in, const CUDALeafSplitsStruct* leaf_planes, const SplitFindTask* task,
     const uint64_t node_key, const data_size_t num_data, CUDASplitInfo* out) {
@@ -471,6 +512,9 @@ __device__ void FindBestSplitVectorReg(
     node.hist[tid] = plane.hist_in_leaf;
     if (tid < static_cast<unsigned int>(args.num_targets)) {
       node.parent_output[tid] = plane.leaf_value;
+      if constexpr (MONOTONE) {
+        node.bounds[tid] = args.leaf_bounds[static_cast<size_t>(leaf_planes[0].leaf_index) * T + tid];
+      }
     }
   }
   if (tid == 0) {
@@ -504,7 +548,7 @@ __device__ void FindBestSplitVectorReg(
   __syncthreads();
   if constexpr (HAS_CAT) {
     if (task->is_categorical) {
-      FindCategorical(args, node, task, node_key, sum_hessians, num_data, rows, gain_buffer, found_buffer,
+      FindCategorical<MONOTONE>(args, node, task, node_key, sum_hessians, num_data, rows, gain_buffer, found_buffer,
                       index_buffer, out);
       return;
     }
@@ -623,7 +667,8 @@ __device__ void FindBestSplitVectorReg(
         static_cast<int>(num_bin) - 2);
     }
     if (candidate) {
-      const double current = CandidateGain(args, node, rows, tid, with_epsilon(c), args.lambda_l2);
+      const double current = CandidateGain<MONOTONE>(args, node, rows, tid, with_epsilon(c), args.lambda_l2, !reverse,
+                                                    task->monotone_type);
       if (current > node.min_gain_shift) {
         found = true;
         gain = current - node.min_gain_shift;
@@ -641,6 +686,9 @@ __device__ void FindBestSplitVectorReg(
     out->default_left = task->assume_out_default_left;
     out->num_cat_threshold = 0;
     best_gain = gain * task->penalty;
+    if (MONOTONE && task->monotone_type != 0) {
+      best_gain *= args.monotone_gain_factor;
+    }
     best_count = count_prefix;
     any_found = true;
   }
@@ -651,15 +699,16 @@ __device__ void FindBestSplitVectorReg(
   __syncthreads();
   if (any_found && tid < static_cast<unsigned int>(T)) {
     const double side_units = rows[best_thread];
-    WriteWinner<HIST>(args, node, side_units, total_hess,
+    WriteWinner<HIST, MONOTONE>(args, node, side_units, total_hess,
                       with_epsilon(children(side_units, best_count)), /*side_is_left=*/!reverse, args.lambda_l2,
-                      best_gain, out);
+                      best_gain, task->monotone_type, out);
   }
-  DropUnchangedWinner(args, node, any_found, out);
+  DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
 }
 
 // blockIdx.x = task, .y = pair, .z = role (0 smaller, 1 larger leaf); the grid, gates and output slots of
-// FindBestSplitsForLevelKernelVector. node_keys: per pair and role (extra_trees).
+// FindBestSplitsForLevelKernelVector. node_keys: per pair and role (extra_trees). Trees with monotone constraints grow
+// split by split, so they never get here.
 template <bool QUANTIZED, bool HAS_CAT>
 __global__ void FindBestSplitsForLevelKernelVectorReg(
     const VectorRegArgs args,
@@ -701,16 +750,16 @@ __global__ void FindBestSplitsForLevelKernelVectorReg(
   const uint64_t node_key = node_keys == nullptr ? 0 : node_keys[slot];
   if constexpr (QUANTIZED) {
     if ((is_larger ? desc->larger_num_bits : desc->smaller_num_bits) <= 16) {
-      FindBestSplitVectorReg<kHistPacked16, false>(args, leaf_planes, task, node_key, num_data, out);
+      FindBestSplitVectorReg<kHistPacked16, false, false>(args, leaf_planes, task, node_key, num_data, out);
     } else {
-      FindBestSplitVectorReg<kHistPacked32, false>(args, leaf_planes, task, node_key, num_data, out);
+      FindBestSplitVectorReg<kHistPacked32, false, false>(args, leaf_planes, task, node_key, num_data, out);
     }
   } else {
-    FindBestSplitVectorReg<kHistFP64, HAS_CAT>(args, leaf_planes, task, node_key, num_data, out);
+    FindBestSplitVectorReg<kHistFP64, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
   }
 }
 
-template <int HIST, bool HAS_CAT>
+template <int HIST, bool HAS_CAT, bool MONOTONE>
 __global__ void FindBestSplitsForLeafKernelVectorReg(
     const VectorRegArgs args,
     const int8_t* is_feature_used,
@@ -730,7 +779,7 @@ __global__ void FindBestSplitsForLeafKernelVectorReg(
     }
     return;
   }
-  FindBestSplitVectorReg<HIST, HAS_CAT>(args, leaf_planes, task, node_key, num_data, out);
+  FindBestSplitVectorReg<HIST, HAS_CAT, MONOTONE>(args, leaf_planes, task, node_key, num_data, out);
 }
 
 }  // namespace
@@ -752,7 +801,7 @@ static void AllowVectorRegSharedMemory(KERNEL* kernel, const size_t shared_bytes
 
 bool CUDABestSplitFinder::VectorUsesRegSearch() const {
   return vec_num_targets_ > vec_search_targets_ || lambda_l1_ > 0.0 || vec_search_max_delta_step_ > 0.0 ||
-         path_smooth_ > static_cast<double>(kEpsilon) || extra_trees_ ||
+         path_smooth_ > static_cast<double>(kEpsilon) || extra_trees_ || vec_leaf_bounds_ != nullptr ||
          // Complementary category sets tie, and the per-node feature draws depend on which child is the left one: this
          // search breaks such ties as the CPU search does.
          (select_features_by_node_ && has_categorical_feature_);
@@ -791,13 +840,14 @@ void CUDABestSplitFinder::LaunchCountLabelledRowsKernel(CUDAHybridPairDescriptor
 void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVectorReg(
     const CUDAHybridPairDescriptor* pair_descs, const int num_pairs, const CUDALeafSplitsStruct* plane_slab,
     const VectorQuantArgs& quant) {
+  CHECK(vec_leaf_bounds_ == nullptr);
   const bool compact_tasks = num_used_tasks_ > 0 && num_used_tasks_ < num_tasks_;
   VectorRegArgs args{
     vec_search_targets_, vec_num_targets_, min_data_in_leaf_, min_sum_hessian_in_leaf_, min_gain_to_split_, lambda_l2_, cat_smooth_,
     cat_l2_, max_cat_threshold_, min_data_per_group_,
     VectorLeafReg{lambda_l1_, vec_search_max_delta_step_, path_smooth_},
     extra_trees_, vector_leaf_key::ExtraSeed(extra_seed_),
-    quant.grad_scales, quant.hess_scale, hessian_ridge_quanta_, {}, {}};
+    quant.grad_scales, quant.hess_scale, hessian_ridge_quanta_, nullptr, 1.0, {}, {}};
   std::copy(vec_plane_scales_.begin(), vec_plane_scales_.end(), args.plane_scale);
   std::copy(vec_plane_hessian_.begin(), vec_plane_hessian_.end(), args.plane_hessian);
   const dim3 grid(compact_tasks ? num_used_tasks_ : num_tasks_, num_pairs, 2);
@@ -830,17 +880,26 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelVectorReg(
     cat_l2_, max_cat_threshold_, min_data_per_group_,
     VectorLeafReg{lambda_l1_, vec_search_max_delta_step_, path_smooth_},
     extra_trees_, vector_leaf_key::ExtraSeed(extra_seed_),
-    quant.grad_scales, quant.hess_scale, hessian_ridge_quanta_, {}, {}};
+    quant.grad_scales, quant.hess_scale, hessian_ridge_quanta_,
+    vec_leaf_bounds_, vec_pair_monotone_factor_[is_larger ? 1 : 0], {}, {}};
   std::copy(vec_plane_scales_.begin(), vec_plane_scales_.end(), args.plane_scale);
   std::copy(vec_plane_hessian_.begin(), vec_plane_hessian_.end(), args.plane_hessian);
   const size_t shared_bytes = VectorRegSharedBytes(vec_num_targets_);
-  const auto launch = [&](auto hist, auto has_cat) {
+  const auto launch_as = [&](auto hist, auto has_cat, auto monotone) {
     AllowVectorRegSharedMemory(
-      &FindBestSplitsForLeafKernelVectorReg<decltype(hist)::value, decltype(has_cat)::value>, shared_bytes);
-    FindBestSplitsForLeafKernelVectorReg<decltype(hist)::value, decltype(has_cat)::value>
+      &FindBestSplitsForLeafKernelVectorReg<decltype(hist)::value, decltype(has_cat)::value,
+                                            decltype(monotone)::value>, shared_bytes);
+    FindBestSplitsForLeafKernelVectorReg<decltype(hist)::value, decltype(has_cat)::value, decltype(monotone)::value>
       <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, stream>>>(
         args, VectorLeafFeatureMask(is_larger), vec_pair_node_keys_[is_larger ? 1 : 0], num_tasks_,
         cuda_split_find_tasks_.RawDataReadOnly(), leaf_planes, is_larger, num_data, cuda_best_split_info_.RawData());
+  };
+  const auto launch = [&](auto hist, auto has_cat) {
+    if (vec_leaf_bounds_ != nullptr) {
+      launch_as(hist, has_cat, std::true_type{});
+    } else {
+      launch_as(hist, has_cat, std::false_type{});
+    }
   };
   if (quant.active()) {
     if ((is_larger ? quant.larger_num_bits : quant.smaller_num_bits) <= 16) {
