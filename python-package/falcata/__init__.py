@@ -71,6 +71,7 @@ from .ensemble import (
     merge_boosters,
     optimize_binary_threshold,
 )
+from .evaluation import PairedBootstrapResult, paired_group_bootstrap
 from .explain import GbmStepResult, gbm_step, partial_dependence
 from .feature_pool import FeaturePool
 from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
@@ -212,6 +213,8 @@ def get_version_info() -> _Dict[str, _Optional[str]]:
 __all__ = [
     "get_version_info",
     "many_target_importance",
+    "PairedBootstrapResult",
+    "paired_group_bootstrap",
     "from_catboost",
     "from_xgboost",
     "CatCTRPool",

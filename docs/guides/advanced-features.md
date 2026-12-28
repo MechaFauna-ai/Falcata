@@ -1284,3 +1284,26 @@ result.excess_count, result.max_excess  # measured before the correction
   So the correction gives coherent probabilities and a slightly better Brier score where excess is common, and makes no practical difference where zeros are frequent. The mean-preserving policy never changes the regression score. The joint classifier has the best Brier score on both sets and the lower $R^2$ on both.
 - **Validation** is a separate first step. A value that is not finite, a probability outside $[0, 1]$ or a negative magnitude raises an error that counts each kind; nothing is clipped or reconciled.
 - **Devices:** host arrays are processed on the CPU, on every build including Metal ones. CuPy arrays and PyTorch CUDA tensors are processed on their GPU and the row outputs stay there; the results have the same bits as on the CPU. There is no Metal kernel, and PyTorch MPS tensors are refused.
+
+---
+
+## 28. Comparing Two Sets of Predictions (`paired_group_bootstrap`)
+
+`flc.paired_group_bootstrap(y, pred_a, pred_b, groups)` (`FLC_PairedGroupBootstrap`) estimates how certain the difference between two models' scores is when rows are not independent, for example several rows per user, device or trajectory. It takes plain arrays, so it works on Falcata out-of-fold predictions and on saved predictions of any other model.
+
+```python
+import falcata as flc
+
+r = flc.paired_group_bootstrap(
+    y, oof_a, oof_b, groups=user_id, sample_weight=w, metric="pearson", num_replicates=2000
+)
+print(f"B - A = {r.difference:+.5f}, SE {r.standard_error:.5f}, {r.confidence_level:.0%} [{r.lower:+.5f}, {r.upper:+.5f}]")
+```
+
+- **What a replicate is**: as many groups as the data has, drawn with replacement. Both predictions are scored on the same draw, so what they have in common cancels. `groups=None` resamples single rows.
+- **Metrics**: `"rmse"` (lower is better, so a better B gives a negative difference) and `"pearson"`, the weighted correlation over all rows pooled (higher is better). The interval is the percentile interval, the standard error the standard deviation over the replicates.
+- **Cost**: rows are reduced once to a few sums per group on the CPU. Memory grows with rows and groups, not with replicates times rows. The replicates run on CUDA (`device="cuda"`, or `"auto"` when available) or the CPU. A seed draws the same groups on both and with any number of threads; CPU results do not depend on the number of threads, and CUDA scores can differ from them in the last digits. There is no Metal version: `device="metal"` raises an error, and `"auto"` uses the CPU there and logs a warning.
+- **Weights of zero**: such rows contribute nothing and may hold NaN. A group with only such rows can still be drawn (`num_zero_weight_groups`). Remove its rows to leave it out.
+- **Degenerate replicates**: a replicate without any weight, or for Pearson with a constant label or prediction, has no score. It is left out for both predictions, logged, and counted in `num_excluded_zero_weight`, `num_excluded_constant_label` or `num_excluded_constant_prediction`. The call fails when a score is undefined on the data itself.
+
+**What it does not tell you**: the groups must be independent of each other, and the result is conditional on the two given sets of predictions. It covers neither refitting nor a change of distribution, and it is no correction for picking the winner out of many candidates after looking at the results.

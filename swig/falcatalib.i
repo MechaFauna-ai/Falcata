@@ -234,6 +234,8 @@
 %ignore FLC_BoosterPredictForCSCCUDA;
 %ignore FLC_BoosterPredictSparseOutputCUDA;
 %ignore FLC_BoosterPredictForArrowStreamCUDA;
+%ignore FLC_PairedGroupBootstrap;
+%ignore FLC_GroupBootstrapDraw;
 %{
 /* Includes the header in the wrapper code */
 #include "../include/Falcata/export.h"

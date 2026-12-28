@@ -802,6 +802,15 @@ Key methods: `fit(X_sets, y, *, X_num=None, sample_weight=None, vocab_sizes=None
 
 See [Random Forests, Advanced Trees & Feature Pools](../guides/advanced-features.md).
 
+### Comparing Predictions (`paired_group_bootstrap`)
+
+| Symbol | Signature | Description |
+| --- | --- | --- |
+| `paired_group_bootstrap` | `paired_group_bootstrap(y, pred_a, pred_b, groups=None, *, sample_weight=None, metric="rmse", num_replicates=2000, confidence_level=0.95, seed=0, device="auto", gpu_device_id=0, num_threads=0, return_replicates=False)` | Paired bootstrap over whole groups for the difference in RMSE or pooled Pearson correlation between two fixed sets of predictions, on CPU or CUDA (`FLC_PairedGroupBootstrap`). |
+| `PairedBootstrapResult` | — | Frozen dataclass: `score_a`, `score_b`, `difference` (B - A), `standard_error`, `lower`, `upper`, group counts, and the numbers of valid and excluded replicates. |
+
+See [Comparing Two Sets of Predictions](../guides/advanced-features.md#28-comparing-two-sets-of-predictions-paired_group_bootstrap).
+
 ---
 
 ## Callbacks

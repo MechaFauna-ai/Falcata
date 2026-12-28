@@ -12680,4 +12680,82 @@ FALCATA_C_EXPORT int FLC_DatasetGetFeatureBitWidths(DatasetHandle handle,
                                                     int32_t* out_num_features,
                                                     uint64_t* out_host_bytes);
 
+/*!
+ * \brief Paired group bootstrap for the difference between two sets of predictions of the same rows.
+ *
+ * Rows that share a group id form one sampling unit. Each replicate draws as many groups as there are, with
+ * replacement, and scores both predictions on exactly the same draw. Rows are reduced once to sufficient statistics per
+ * group, so memory grows with the number of rows and groups, never with replicates times rows.
+ *
+ * The draws depend only on ``seed``, the replicate and the number of groups: every device and every number of threads
+ * resamples the same groups (see ``FLC_GroupBootstrapDraw``). CPU results are identical for every number of threads.
+ * CUDA adds in another order, so its scores can differ from the CPU's in the last digits.
+ *
+ * Rows with weight zero contribute nothing, and their label and predictions are never looked at (they may be NaN).
+ * A group whose rows all have weight zero is still a sampling unit that can be drawn; remove such rows beforehand to
+ * leave the group out. A replicate is degenerate when its drawn groups have no weight, or, for ``pearson``, when the
+ * label or a prediction is constant over the drawn rows with positive weight. Degenerate replicates are left out for
+ * both predictions, counted in ``out_counts`` and reported by a warning. The call fails if a score is undefined on the
+ * data itself.
+ *
+ * The sums are doubles. Rows that are smaller than others by a factor of about 1e150 (errors for ``rmse``, values for
+ * ``pearson``) underflow when squared, and differences between group means below their rounding error are lost.
+ *
+ * The result describes sampling uncertainty for two fixed predictions under independent groups. It does not account for
+ * refitting, or for having picked the predictions after looking at the results.
+ *
+ * \param label            Label of each row ``[num_rows]``
+ * \param pred_a           Predictions A ``[num_rows]``
+ * \param pred_b           Predictions B ``[num_rows]``
+ * \param weight           Finite nonnegative row weights ``[num_rows]``, or NULL for 1
+ * \param group            Group id of each row ``[num_rows]`` in any order, or NULL to resample single rows. At least two
+ *                         distinct ids are required
+ * \param num_rows         Number of rows
+ * \param metric           ``"rmse"`` or ``"pearson"`` (weighted correlation over all rows pooled)
+ * \param num_replicates   Number of bootstrap replicates (>= 1)
+ * \param confidence_level Coverage of the percentile interval, in (0, 1)
+ * \param seed             Random seed
+ * \param device_mode      0 = CPU, 1 = CUDA, 2 = Metal (not implemented: fails), 3 = auto (CUDA if available, else CPU).
+ *                         Grouping the rows always runs on the CPU, the replicates run on the device
+ * \param gpu_device_id    CUDA device ordinal
+ * \param num_threads      CPU threads (<= 0 for the default)
+ * \param[out] out_result  ``[6]``: score of A, score of B, difference B - A, its standard error (standard deviation over
+ *                         the valid replicates), and the lower and upper end of the percentile interval. The last three
+ *                         are NaN with fewer than two valid replicates
+ * \param[out] out_counts  ``[6]``: groups, groups without weight, valid replicates, and replicates left out because of
+ *                         zero weight, a constant label, a constant prediction (first reason that applies)
+ * \param[out] out_replicate_scores Optional ``[2 * num_replicates]``: scores of A and B per replicate, NaN if degenerate
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_PairedGroupBootstrap(const double* label,
+                                              const double* pred_a,
+                                              const double* pred_b,
+                                              const double* weight,
+                                              const int64_t* group,
+                                              int32_t num_rows,
+                                              const char* metric,
+                                              int32_t num_replicates,
+                                              double confidence_level,
+                                              uint64_t seed,
+                                              int32_t device_mode,
+                                              int32_t gpu_device_id,
+                                              int32_t num_threads,
+                                              double* out_result,
+                                              int64_t* out_counts,
+                                              double* out_replicate_scores);
+
+/*!
+ * \brief The groups that one replicate of ``FLC_PairedGroupBootstrap`` draws.
+ *
+ * \param num_groups      Number of distinct group ids
+ * \param seed            Random seed
+ * \param replicate       Replicate index, from 0
+ * \param[out] out_groups ``[num_groups]``: drawn groups, numbered from 0 by ascending group id, with repeats
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_GroupBootstrapDraw(int32_t num_groups,
+                                            uint64_t seed,
+                                            int32_t replicate,
+                                            int32_t* out_groups);
+
 #endif  /* FALCATA_INCLUDE_FALCATA_C_API_H_ */

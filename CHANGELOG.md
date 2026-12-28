@@ -22,6 +22,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.
 - Faster CPU training with `tree_mode="vector_leaf"`, with byte-identical models.
+- New: `paired_group_bootstrap()` (`FLC_PairedGroupBootstrap`) estimates the
+  uncertainty of the difference in RMSE or pooled Pearson correlation between two
+  sets of predictions, resampling whole groups of rows, on CPU and CUDA (#1058).
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo
