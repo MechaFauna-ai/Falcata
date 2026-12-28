@@ -1656,7 +1656,7 @@ def test_diverse_ensemble_imbalance_by_family_matches_all_at_once():
     assert b.imbalance_applied_
     names = [sp.name for sp in a.specs_]
     for i, name in enumerate(names):
-        if a.family_stats_[i].get("imbalance") and not name.startswith("dart"):
+        if a.family_stats_[i].get("imbalance"):
             np.testing.assert_allclose(a.oof_raw_[:, i], b.oof_raw_[:, i], rtol=1e-9, atol=1e-9, err_msg=name)
     labels = {a.family_stats_[i]["name"]: a.family_stats_[i]["imbalance"] for i in range(len(names))}
     assert labels["gbdt_rus"] == "rus(auto)"
@@ -1705,6 +1705,51 @@ def test_calibrated_early_stopping_prevents_is_unbalance_premature_stop():
     # Previously gbdt_is_unbalance froze at best_iter=1..2 (~3..6 effective trees across 3 folds).
     assert b.family_stats_[0]["effective_trees"] >= 45
     np.testing.assert_allclose(a.oof_raw_, b.oof_raw_, rtol=1e-9, atol=1e-9)
+
+
+def _seed_isolation_fit(specs, device, batch_mode="all_at_once"):
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(600, 6)).astype(np.float32)
+    y = (3.0 * np.sin(X[:, 0]) * X[:, 1] + X[:, 2] + rng.normal(size=600)).astype(np.float32)
+    base = {"num_threads": 2}
+    if device == "cuda":
+        base["cuda_plan"] = _DET_PLAN
+    return flc.DiverseEnsemble(
+        specs=specs,
+        task="regression",
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=0,
+        include_oblique=False,
+        feature_interactions=False,
+        base_params=base,
+        device_type=device,
+        batch_mode=batch_mode,
+        seed=431,
+    ).fit(X, y)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("boosting", ["gbdt", "rf", "dart"])
+def test_family_trains_the_same_models_alone_and_next_to_others(device, boosting):
+    params = {"boosting": boosting, "num_leaves": 15, "bagging_freq": 1, "bagging_fraction": 0.7}
+    spec = flc.ModelSpec("m", params)
+    other = flc.ModelSpec("other", {"num_leaves": 7})
+    alone = _seed_isolation_fit([spec], device).oof_raw_[:, 0]
+    for batch_mode in ("all_at_once", "by_family"):
+        both = _seed_isolation_fit([spec, other], device, batch_mode).oof_raw_[:, 0]
+        np.testing.assert_allclose(alone, both, rtol=1e-9, atol=1e-9, err_msg=batch_mode)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_explicit_drop_seed_is_used_alone_and_next_to_others(device):
+    params = {"boosting": "dart", "num_leaves": 15, "learning_rate": 0.1}
+    specs = [flc.ModelSpec(f"seed{s}", {**params, "drop_seed": s}) for s in (9, 10)]
+    alone = [_seed_isolation_fit([sp], device).oof_raw_[:, 0] for sp in specs]
+    both = _seed_isolation_fit(specs, device).oof_raw_
+    assert np.abs(alone[0] - alone[1]).max() > 1e-3
+    for i in range(2):
+        np.testing.assert_allclose(alone[i], both[:, i], rtol=1e-9, atol=1e-9)
 
 
 def test_cpu_by_family_matches_all_at_once_with_resampled_specs_and_tomek_guard():

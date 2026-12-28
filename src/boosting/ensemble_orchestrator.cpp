@@ -843,10 +843,11 @@ SingleRepeatOutput RunSingleRepeatBatched(
       for (int f = 0; f < nfold; ++f) {
         const int64_t raw_seed = ComputeMemberSeed(cfg, rep_idx, fam.spec_index, f);
         BatchedMemberInput mi;
-        // Match Bags(k=nfold, base_seed=...) in by_family non-nested: bagging/extra/feature_fraction seeds.
+        // The member seeds of the packed wave below, so that a family trains the same models alone and next to others.
+        // A user's own drop_seed stays: the override would replace it.
         mi.param_override = BuildMemberOverrideString(
-            ParamMap{}, EnsembleOrchestratorSeedMode::kBatched, raw_seed, /*include_drop_seed=*/false,
-            /*strip_num_iterations=*/true);
+            ParamMap{}, EnsembleOrchestratorSeedMode::kBatched, raw_seed,
+            /*include_drop_seed=*/fam_merged_maps[p].count("drop_seed") == 0, /*strip_num_iterations=*/true);
         mi.row_policy = (fam.row_policy == RowMultPolicy::kAll) ? RowMultPolicy::kFoldMask : fam.row_policy;
         mi.fold_id = f;
         mi.row_param = fam.row_param;
