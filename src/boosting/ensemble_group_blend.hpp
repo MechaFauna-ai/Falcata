@@ -86,7 +86,9 @@ struct BlendChunkSums {
     double* s1 = sd.data();
     double* s2 = sdd.data();
     double* mx = max_abs.data();
+#ifndef _MSC_VER  // MSVC accepts omp simd only with -openmp:experimental
     #pragma omp simd
+#endif
     for (size_t j = 0; j < n; ++j) {
       const double d = v[j] - r[j];
       const double wd = w * d;
