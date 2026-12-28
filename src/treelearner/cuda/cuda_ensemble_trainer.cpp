@@ -422,7 +422,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     template_objective_->Init(train_data_->metadata(), num_data_);
   }
   if (soft_labels_) {
-    CheckSoftLabels(train_data_->metadata(), num_data_, "CUDAEnsembleTrainer");
+    CheckSoftLabels(train_data_->metadata(), num_data_, fold_ids, members, "CUDAEnsembleTrainer");
   }
 
   const label_t* host_labels = train_data_->metadata().label();

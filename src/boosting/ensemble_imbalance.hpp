@@ -89,7 +89,12 @@ inline void CheckSoftLabelMemberConfig(const Config& config, const char* api_nam
 }
 
 /*! \brief Refuse labels that are not probabilities, and negative weights, on every row: held-out folds are scored on theirs. */
-inline void CheckSoftLabels(const Metadata& metadata, data_size_t num_data, const char* api_name) {
+template <typename MEMBER_SPEC>
+void CheckSoftLabels(const Metadata& metadata, data_size_t num_data, const uint8_t* fold_ids,
+                     const std::vector<MEMBER_SPEC>& members, const char* api_name) {
+  if (metadata.has_non_finite_weight()) {
+    Log::Fatal("%s: objective=cross_entropy needs finite weights, but the Dataset had a NaN or infinite one", api_name);
+  }
   if (metadata.has_non_finite_label()) {
     Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], but the Dataset had a NaN or infinite label",
                api_name);
@@ -108,6 +113,23 @@ inline void CheckSoftLabels(const Metadata& metadata, data_size_t num_data, cons
     if (!(label[i] >= 0.0f && label[i] <= 1.0f)) {
       Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], got %g at row %d", api_name,
                  static_cast<double>(label[i]), static_cast<int>(i));
+    }
+  }
+  if (weight != nullptr && fold_ids != nullptr) {
+    // the loss of a held-out fold without weight is undefined; as 0 it would stop its member after one round
+    std::array<double, 256> fold_weight{};
+    for (data_size_t i = 0; i < num_data; ++i) {
+      fold_weight[fold_ids[i]] += static_cast<double>(weight[i]);
+    }
+    std::array<bool, 256> has_rows{};
+    for (data_size_t i = 0; i < num_data; ++i) {
+      has_rows[fold_ids[i]] = true;
+    }
+    for (const auto& member : members) {
+      if (member.fold_id >= 0 && member.fold_id < 256 && has_rows[member.fold_id] &&
+          !(fold_weight[member.fold_id] > 0.0)) {
+        Log::Fatal("%s: the held-out rows of fold %d have a zero sum of weights", api_name, member.fold_id);
+      }
     }
   }
 }

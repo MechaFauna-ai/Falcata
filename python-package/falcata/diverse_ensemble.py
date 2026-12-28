@@ -289,6 +289,10 @@ def _check_soft_label_params(params: Dict[str, Any], where: str) -> None:
         raise ValueError(
             f"soft_labels=True trains objective='cross_entropy', but {where} sets objective={objective!r}; remove it."
         )
+    if params.get("class_weight") is not None:
+        raise ValueError(
+            f"soft_labels=True does not support class_weight (set in {where}). Use sample weights instead."
+        )
     metric = canon.get("metric") or ()
     names = metric.split(",") if isinstance(metric, str) else metric
     if any(str(m).strip().lower() not in ("", *_SOFT_LABEL_OBJECTIVES) for m in names):

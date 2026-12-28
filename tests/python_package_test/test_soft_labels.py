@@ -529,6 +529,19 @@ def test_ensemble_refuses_two_label_columns_and_negative_weights(device):
         flc.Ensemble(params, members=3, num_boost_round=2).fit(
             flc.Dataset(X, y, weight=w, params=params), fold_ids=np.arange(300) % 3
         )
+    w[0] = np.nan
+    with pytest.raises(flc.basic.FalcataError, match="finite"):
+        flc.Ensemble(params, members=2, num_boost_round=2).fit(flc.Dataset(X, y, weight=w, params=params))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ensemble_refuses_a_held_out_fold_without_weight(device):
+    X, y, _ = _data(n=300)
+    fold = np.arange(300) % 3
+    params = {"objective": "cross_entropy", "device_type": device, "verbose": -1}
+    data = flc.Dataset(X, y, weight=(fold != 0).astype(np.float32), params=params)
+    with pytest.raises(flc.basic.FalcataError, match="fold 0"):
+        flc.Ensemble(params, members=3, num_boost_round=2).fit(data, fold_ids=fold)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -607,6 +620,14 @@ def test_selector_merges_cross_entropy_boosters_only():
         select_and_merge_ensemble(
             oof, y, method="mean", soft_labels=True, member_boosters=[booster], member_family_ids=[0]
         )
+
+
+def test_class_weight_and_a_non_boolean_flag_are_refused():
+    X, y, _ = _data(n=300)
+    with pytest.raises(ValueError, match="class_weight"):
+        flc.DiverseEnsemble(soft_labels=True, base_params={"class_weight": "balanced"})
+    with pytest.raises(ValueError, match="True or False"):
+        flc.FalcataClassifier(soft_labels="False").fit(X, y)
 
 
 def test_native_planner_has_no_minority_class():

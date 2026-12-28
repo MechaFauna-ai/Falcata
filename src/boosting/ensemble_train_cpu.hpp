@@ -597,7 +597,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     Log::Fatal("%s: bagging_by_query=true requires a ranking objective", api_name);
   }
   if (base_is_soft) {
-    CheckSoftLabels(train_data->metadata(), num_data, api_name);
+    CheckSoftLabels(train_data->metadata(), num_data, fold_ids, specs, api_name);
   }
   const int num_class = base_is_multi ? base_config.num_class : 1;
   if (base_is_multi) {

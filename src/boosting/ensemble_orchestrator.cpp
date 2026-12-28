@@ -1311,7 +1311,9 @@ GroupTrainResult TrainEnsembleGroup(
   Config base_cfg;
   base_cfg.Set(effective_base_map);
   const std::string base_obj = ToLowerCopy(base_cfg.objective);
-  if (tomek_x != nullptr && IsSoftLabelObjectiveStr(base_obj)) {
+  const bool any_tomek_family = std::any_of(families.begin(), families.end(),
+                                            [](const auto& family) { return family.apply_base_row_mult; });
+  if (IsSoftLabelObjectiveStr(base_obj) && (tomek_x != nullptr || (tomek_keep != nullptr && any_tomek_family))) {
     Log::Fatal("FLC_EnsembleTrainGroup: Tomek links need hard 0/1 labels, not objective=%s", base_obj.c_str());
   }
   const int expected_num_class =

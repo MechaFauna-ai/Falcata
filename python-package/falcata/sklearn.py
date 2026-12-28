@@ -1976,6 +1976,8 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
     ) -> "FalcataClassifier":
         """Fit ``objective="cross_entropy"`` on labels in ``[0, 1]``, refusing what needs hard classes."""
         params = self.get_params()
+        if not isinstance(self.soft_labels, (bool, np.bool_)):
+            raise ValueError(f"soft_labels must be True or False, got {self.soft_labels!r}")
         for alias in _ConfigAliases.get("objective"):
             objective = params.get(alias)
             if objective is not None and not (isinstance(objective, str) and objective in _SOFT_LABEL_OBJECTIVES):
