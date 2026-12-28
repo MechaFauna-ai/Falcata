@@ -209,6 +209,12 @@ void CUDABestSplitFinder::SetTaskFeaturePenalties() {
   }
 }
 
+void CUDABestSplitFinder::SetTaskOneHot() {
+  for (SplitFindTask& task : split_find_tasks_) {
+    task.is_one_hot = task.is_categorical && static_cast<int>(task.num_bin) <= max_cat_to_onehot_;
+  }
+}
+
 namespace {
 constexpr int ThreadSplitThreshold(int sm_count, bool integrated) {
   return std::max(1, sm_count * (integrated ? 2 : 1));
@@ -687,6 +693,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   }
   feature_contri_ = config->feature_contri;
   SetTaskFeaturePenalties();
+  SetTaskOneHot();
   UpdateMonotoneConstraints(config);
   if (exec_stream_ != nullptr) {
     CopyFromHostToCUDADeviceAsync<SplitFindTask>(cuda_split_find_tasks_.RawData(),

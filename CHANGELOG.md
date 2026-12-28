@@ -62,6 +62,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: on CPU, a booster reset to a smaller `num_leaves` together with a change of
   `extra_trees` or a regularization parameter, and then to a larger `num_leaves`,
   searched some leaves with the old setting.
+- Fixed: on CUDA, resetting `max_cat_to_onehot` during training had no effect.
 - Faster CPU training with `tree_mode="vector_leaf"`, with byte-identical models.
 - New `oob_early_stopping_window`: stop training on the rows bagging leaves out,
   without a validation set; `multi_regression` and `multi_label` stop each target
