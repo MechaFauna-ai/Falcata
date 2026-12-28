@@ -217,6 +217,7 @@
 %ignore FLC_BoosterExportTreeliteJsonOwned;
 %ignore FLC_BoosterExportOnnxOwned;
 %ignore FLC_BoosterExportPmmlOwned;
+%ignore FLC_BoosterExportLightGBMOwned;
 %ignore FLC_CompileTensorModel;
 %ignore FLC_TensorModelFree;
 %ignore FLC_TensorModelPredictFloat32;

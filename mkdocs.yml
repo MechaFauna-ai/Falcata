@@ -152,6 +152,7 @@ nav:
       - Pruning, Regularization & Constraints: guides/regularization-and-pruning.md
       - Multi-GPU & Distributed Training: guides/multi-gpu-and-distributed.md
       - Model Formats, Importers & LightGBM Compatibility: guides/formats-and-compatibility.md
+      - Using Falcata with Other Tools: guides/other-tools.md
       - CUDA Execution Plan & Environment Variables: guides/cuda-plan-and-env.md
   - Reference:
       - Python API: reference/python-api.md

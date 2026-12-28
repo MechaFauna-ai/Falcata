@@ -1753,3 +1753,9 @@ class DaskFalcataRanker(FalcataRanker, _DaskFalcataModel):
             Local underlying model.
         """
         return self._lgb_dask_to_local(FalcataRanker)
+
+
+# LightGBM's names, for code written as 'from lightgbm.dask import DaskLGBMClassifier'
+DaskLGBMClassifier = DaskFalcataClassifier
+DaskLGBMRegressor = DaskFalcataRegressor
+DaskLGBMRanker = DaskFalcataRanker

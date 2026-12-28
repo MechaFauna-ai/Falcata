@@ -73,6 +73,21 @@ jobs:
         shell: bash
         run: |
           python -m pytest ./tests/python_package_test ./tests/c_api_test -ra --timeout=900
+      - name: Test Falcata with the tools that support LightGBM
+        # Runs the snippets of docs/guides/other-tools.md. The versions are pinned to
+        # the ones the page names; update both together.
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        env:
+          FALCATA_REQUIRE_TOOLS: '1'
+          INTEROP_FUZZ_CASES: '300'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends graphviz
+          python -m pip install \
+            dtreeviz==2.3.2 lightgbm==4.7.0 mlflow==3.19.0 onnxmltools==1.17.0 onnxruntime==1.32.0 \
+            optuna==5.1.0 optuna-integration==5.1.0 shap==0.54.1 treelite==5.0.0
+          python -m pytest ./tests/python_package_test/test_lightgbm_interop.py \
+            ./tests/python_package_test/test_docs_other_tools.py -ra --timeout=900
       - name: FALB writer-byte golden gate
         # Locked bytes are machine-independent by construction (committed
         # fixtures in, compress_level=0 out); a hosted runner proving that is

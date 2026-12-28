@@ -32,7 +32,9 @@ vector-leaf text model. Their parser expects exactly `num_leaves` values and
 fails on the wider array; some old parallel loaders terminate the process
 instead of returning a recoverable error. Do not pass these models to an old or
 stock reader. Deployments that require stock-LightGBM serving must continue to
-use scalar trees (including the round-robin multi-target baseline). There is no
+use scalar trees (including the round-robin multi-target baseline).
+`Booster.to_lightgbm()` (`FLC_BoosterExportLightGBMOwned`) refuses these and all
+other models that stock LightGBM would predict differently. There is no
 automatic downgrade because splitting a vector tree into scalar trees would
 change its structure and semantics. New Falcata versions read both the original
 scalar format and this extension.

@@ -74,6 +74,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 - **Text & FALB Binary**: `FLC_BoosterSaveModel`, `FLC_BoosterSaveModelToString`, `FLC_BoosterSaveModelToStringOwned`, `FLC_BoosterSaveModelToBinary`, `FLC_BoosterSaveModelToBinaryOwned`
 - **Zero-dependency native exporters (ONNX, Treelite, PMML & FPGA RTL)**: `FLC_BoosterExportOnnxOwned`, `FLC_BoosterExportTreeliteJsonOwned`, `FLC_BoosterExportPmmlOwned`, `FLC_BoosterExportFpga`
+- **Stock LightGBM model text**: `FLC_BoosterExportLightGBMOwned` — fails for every model LightGBM would predict differently
 - **Model inspection**: `FLC_BoosterDumpModel`, `FLC_BoosterDumpModelOwned`, `FLC_BoosterDumpSingleTreeOwned`, `FLC_BoosterGetTreesToDataFrameSizes`, `FLC_BoosterTreesToDataFrame`, `FLC_BoosterGetTreesToDataFrameVectorSizes`, `FLC_BoosterTreesToDataFrameVector`, `FLC_BoosterGetSplitThresholdsOwned`, `FLC_BoosterInspectStructure`, `FLC_BoosterExtractTreeSubset`
 
 *(Note: `*_Owned` functions allocate exact-sized buffers inside `lib_falcata` so callers avoid double-pass size queries; free them with `FLC_FreeOwnedBuffer` or `FLC_FreeOwnedDoubleBuffer`.)*

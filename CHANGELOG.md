@@ -52,6 +52,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   model export: zero-dependency ONNX, Treelite v4/v5 JSON
   (`export_treelite_json`), and PMML 4.4 (plus `to_treelite()` with optional
   `treelite>=4.0`).
+- `Booster.to_lightgbm()` returns a stock `lightgbm.Booster` for tools that accept
+  only those (SHAP, onnxmltools, dtreeviz, MLflow), and refuses every model that
+  LightGBM would predict differently. `sys.modules["lightgbm"] = falcata` now works
+  for tools that train models themselves, such as Optuna's `LightGBMTuner`.
 - Complete probabilistic & uncertainty suite: distributional gradient boosting
   (NGBoost / XGBoostLSS-style), PGBM leaf variance propagation, `IBUGRegressor`,
   GPU multi-quantile regression with non-crossing rearrangement,

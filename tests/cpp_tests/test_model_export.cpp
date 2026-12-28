@@ -46,6 +46,9 @@ BoosterHandle TrainSimpleModel(int n_rows, int n_feats, const std::string& param
   if (params.find("linear_tree=true") != std::string::npos) {
     ds_params += " linear_tree=true";
   }
+  if (params.find("split_axis=sparse_oblique") != std::string::npos) {
+    ds_params += " split_axis=sparse_oblique";
+  }
   EXPECT_EQ(FLC_DatasetCreateFromMat(
                 X.data(), C_API_DTYPE_FLOAT32, n_rows, n_feats, 1,
                 ds_params.c_str(), nullptr, &dset),
@@ -151,4 +154,45 @@ TEST(ModelExport, LinearTreeRejectedCleanly) {
   EXPECT_EQ(FLC_BoosterExportOnnxOwned(booster, 0, -1, "lin", 0, &out_len, &out_buf), -1);
   EXPECT_EQ(FLC_BoosterExportPmmlOwned(booster, 0, -1, "lin", 0, &out_len, &out_buf), -1);
   EXPECT_EQ(FLC_BoosterFree(booster), 0);
+}
+
+TEST(ModelExport, LightGBMTextKeepsPredictionsAndRefusesOtherModels) {
+  const std::string common = " device_type=cpu num_leaves=7 min_data_in_leaf=5 verbosity=-1 seed=7";
+  std::vector<float> X;
+  BoosterHandle booster = TrainSimpleModel(240, 4, "objective=binary" + common, 5, &X);
+  int64_t len = 0;
+  char* buf = nullptr;
+  char* warnings = nullptr;
+  ASSERT_EQ(FLC_BoosterExportLightGBMOwned(booster, 1, 3, C_API_FEATURE_IMPORTANCE_SPLIT, &len, &buf, &warnings), 0)
+      << FLC_GetLastError();
+  EXPECT_STREQ(warnings, "");
+  FLC_FreeOwnedBuffer(warnings);
+  const std::string text(buf, static_cast<size_t>(len));
+  EXPECT_EQ(buf[len], '\0');
+  FLC_FreeOwnedBuffer(buf);
+  EXPECT_EQ(text.compare(0, 16, "tree\nversion=v4\n"), 0);
+  EXPECT_NE(text.find("\n[device_type: cpu]\n"), std::string::npos);
+  EXPECT_NE(text.find("\n[num_leaves: 7]\n"), std::string::npos);
+  EXPECT_EQ(text.find("\n[tree_growth: "), std::string::npos);  // not a LightGBM parameter
+
+  BoosterHandle loaded = nullptr;
+  int iterations = 0;
+  ASSERT_EQ(FLC_BoosterLoadModelFromString(text.c_str(), &iterations, &loaded), 0) << FLC_GetLastError();
+  EXPECT_EQ(iterations, 3);
+  std::vector<double> expected(240), got(240);
+  ASSERT_EQ(FLC_BoosterPredictForMat(booster, X.data(), C_API_DTYPE_FLOAT32, 240, 4, 1, C_API_PREDICT_NORMAL, 1, 3,
+                                     "", &len, expected.data()), 0);
+  ASSERT_EQ(FLC_BoosterPredictForMat(loaded, X.data(), C_API_DTYPE_FLOAT32, 240, 4, 1, C_API_PREDICT_NORMAL, 0, -1,
+                                     "", &len, got.data()), 0);
+  EXPECT_EQ(expected, got);
+  EXPECT_EQ(FLC_BoosterFree(loaded), 0);
+  EXPECT_EQ(FLC_BoosterFree(booster), 0);
+
+  BoosterHandle oblique = TrainSimpleModel(240, 4, "objective=regression split_axis=sparse_oblique" + common, 3);
+  len = 99;
+  EXPECT_EQ(FLC_BoosterExportLightGBMOwned(oblique, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, &len, &buf, nullptr), -1);
+  EXPECT_NE(std::string(FLC_GetLastError()).find("sparse oblique"), std::string::npos);
+  EXPECT_EQ(len, 0);
+  EXPECT_EQ(buf, nullptr);
+  EXPECT_EQ(FLC_BoosterFree(oblique), 0);
 }

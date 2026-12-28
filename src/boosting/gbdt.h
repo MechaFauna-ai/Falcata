@@ -699,6 +699,8 @@ class GBDT : public GBDTBase {
   * \return Non-empty string if succeeded
   */
   std::string SaveModelToString(int start_iteration, int num_iterations, int feature_importance_type) const override;
+  /*! \brief SaveModelToString with the trees at their current weights, also for a prefix of a Nesterov booster */
+  std::string CurrentModelToString(int start_iteration, int num_iteration, int feature_importance_type) const;
 
   /*!
   * \brief Serialize the model in the FALB binary format (see
@@ -723,6 +725,10 @@ class GBDT : public GBDTBase {
   std::string ExportPmml(int start_iteration, int num_iterations,
                          const std::string& model_name,
                          bool raw_score) const override;
+
+  std::string ExportLightGBMModel(int start_iteration, int num_iterations,
+                                  int feature_importance_type,
+                                  std::vector<std::string>* warnings) const override;
 
   friend struct ModelExport::Exporter;
 

@@ -353,6 +353,17 @@ class FALCATA_EXPORT Boosting {
     return std::string();
   }
 
+  /*!
+   * \brief Text model that stock LightGBM predicts identically; fails for any model where it would not.
+   * What LightGBM gets wrong besides the predictions is added to the warnings, one sentence or two per entry.
+   */
+  virtual std::string ExportLightGBMModel(int /*start_iteration*/, int /*num_iterations*/,
+                                          int /*feature_importance_type*/,
+                                          std::vector<std::string>* /*warnings*/) const {
+    Log::Fatal("Stock LightGBM cannot represent this model: it is a composite of several models");
+    return std::string();
+  }
+
   /*! \brief Import an XGBoost JSON model directly into memory. */
   virtual bool LoadModelFromXGBoostJson(
       const char* /*buffer*/, size_t /*len*/,

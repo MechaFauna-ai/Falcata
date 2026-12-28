@@ -7553,6 +7553,80 @@ class Booster:
             Path(filename).write_text(text, encoding="utf-8")
         return text
 
+    def to_lightgbm(
+        self,
+        num_iteration: Optional[int] = None,
+        start_iteration: int = 0,
+        importance_type: str = "split",
+    ) -> Any:
+        """Convert the Booster to a stock ``lightgbm.Booster``, for tools that accept only LightGBM models.
+
+        Requires the optional ``lightgbm>=4.0`` package. The result predicts as this Booster does; a model
+        for which it would not raises ``FalcataError`` with the reason (sparse oblique splits, vector
+        or linear leaves, embedded feature pools as in ``DiverseEnsemble``, composite models, and objectives
+        LightGBM lacks). Parameters LightGBM does not know are left out.
+
+        Parameters
+        ----------
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to convert. If None, the iterations ``predict()`` uses: up to
+            ``best_iteration`` if it is set and ``start_iteration <= 0``, otherwise all. If <= 0, all.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration that should be converted.
+        importance_type : str, optional (default="split")
+            Feature importance written into the model, ``"split"`` or ``"gain"``.
+
+        Returns
+        -------
+        booster : lightgbm.Booster
+            The converted model.
+        """
+        if num_iteration is None:
+            num_iteration = self.best_iteration if start_iteration <= 0 else -1
+        out_len = ctypes.c_int64(0)
+        out_buf = ctypes.c_void_p()
+        out_warnings = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterExportLightGBMOwned(
+                self._handle,
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                ctypes.c_int(_FEATURE_IMPORTANCE_TYPE_MAPPER[importance_type]),
+                ctypes.byref(out_len),
+                ctypes.byref(out_buf),
+                ctypes.byref(out_warnings),
+            )
+        )
+        try:
+            model_str = ctypes.string_at(out_buf, out_len.value).decode("utf-8")
+            model_warnings = ctypes.string_at(out_warnings).decode("utf-8").splitlines()
+        finally:
+            _LIB.FLC_FreeOwnedBuffer(out_buf)
+            _LIB.FLC_FreeOwnedBuffer(out_warnings)
+        try:
+            import lightgbm  # noqa: PLC0415
+        except ImportError as exc:
+            raise ImportError(
+                "to_lightgbm() requires the optional 'lightgbm>=4.0' package. Install it with `pip install lightgbm`."
+            ) from exc
+        if lightgbm.Booster is Booster:
+            raise ImportError("to_lightgbm() needs the real lightgbm package, but sys.modules['lightgbm'] is falcata.")
+        converted = lightgbm.Booster(model_str=model_str)
+        for warning in model_warnings:  # whatever the verbosity: wrong SHAP values would go unnoticed
+            _log_warning(warning)
+        # not through the text, whose JSON has no tuples or intervals
+        converted.pandas_categorical = deepcopy(self.pandas_categorical)
+        try:
+            saved = _load_pandas_categorical(model_str=_dump_pandas_categorical(self.pandas_categorical))
+        except (TypeError, ValueError):
+            saved = None
+        if saved != self.pandas_categorical:
+            _log_warning(
+                "The pandas categories of this model cannot be saved as JSON, for example intervals or tuples. The "
+                "converted model predicts correctly, but it cannot be saved and loaded, and SHAP and MLflow can fail. Train on string categories to avoid this."
+            )
+        return converted
+
     def model_from_binary(self, model_bin: bytes) -> "Booster":
         """Load the Booster from a FALB binary payload.
 

@@ -495,10 +495,11 @@ Falcata began as a fork of LightGBM and deliberately stays interoperable at the
 data boundaries:
 
 - **Models** with scalar leaves (without Falcata-specific extensions such as
-  vector leaves, multiclass RF `class_share`, per-node sparse-oblique splits,
-  or embedded feature pools) written by Falcata load in stock LightGBM (and
-  vice versa) with bit-identical predictions — asserted by a production deploy
-  gate for scalar-leaf models, not by CI.
+  vector leaves, linear leaves, multiclass RF `class_share`, per-node
+  sparse-oblique splits, embedded feature pools, or objectives LightGBM lacks) written by Falcata load in stock LightGBM (and
+  vice versa) with bit-identical predictions. `Booster.to_lightgbm()` returns a
+  `lightgbm.Booster`, and refuses the models LightGBM would predict differently
+  (see [Using Falcata with Other Tools](docs/guides/other-tools.md)).
 - **Binary datasets** (`.dataset`) interchange in both directions.
 - **Parameter names** are unchanged; Falcata's additions (`quant_mode`,
   `cuda_precision`, `cuda_plan`) are new names that upstream simply ignores.
