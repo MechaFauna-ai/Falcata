@@ -80,8 +80,14 @@ def test_oblique_density_handles_infinity_and_nan():
 
 
 def test_compat_aliases_gpu_goss_and_device_none_fallback():
-    assert _base_params_disallow_gbdt_pl({"device": "gpu", "data_sample_strategy": "goss"}, "cpu") is True
+    # CUDA/GPU + GOSS supports GBDT-PL; CUDA/GPU + deterministic supports sparse_oblique.
+    assert _base_params_disallow_gbdt_pl({"device": "gpu", "data_sample_strategy": "goss"}, "cpu") is False
     assert _base_params_disallow_gbdt_pl({"reg_alpha": 0.25}, "cpu") is True
+    assert _base_params_disallow_sparse_oblique({"device": "gpu", "deterministic": True}, "cpu") is False
+    assert (
+        _base_params_disallow_sparse_oblique({"device": "cuda", "deterministic": True, "quant_mode": "auto"}, "cpu")
+        is False
+    )
     assert _base_params_disallow_sparse_oblique({"era_splitting": "temporal"}, "cpu") is True
 
     plan = _plan_auto_gating_native(
@@ -117,7 +123,7 @@ def test_classify_specs_aliases_archetypes_and_gbrt():
     assert bool(int(sflags[2]) & _SPEC_OUT_IS_LINEAR)
     assert bool(int(sflags[3]) & _SPEC_OUT_IS_SPARSE_OBLIQUE)
     assert bool(int(sflags[4]) & _SPEC_OUT_HAS_ALT_REG_OBJ)
-    assert bool(cflags & _COMPAT_DISALLOW_GBDT_PL)
+    assert not bool(cflags & _COMPAT_DISALLOW_GBDT_PL)
     assert bool(cflags & _COMPAT_DISALLOW_OBLIVIOUS)
     assert not bool(cflags & _COMPAT_DISALLOW_SPARSE_OBLIQUE)
 

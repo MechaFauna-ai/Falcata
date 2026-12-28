@@ -506,10 +506,8 @@ int32_t ResolveBoostingKind(const ParamMap& merged) {
   return kBoostingKindOther;
 }
 
-bool BaseParamsDisallowGbdtPl(const ParamMap& canon_base, const std::string& default_device_lower, const char* caller) {
-  const std::string dev = GetLowerStrNonNull(canon_base, "device_type", default_device_lower);
+bool BaseParamsDisallowGbdtPl(const ParamMap& canon_base, const char* caller) {
   const std::string mvp = GetLowerStr(canon_base, "missing_value_policy", "default_direction");
-  const std::string dss = GetLowerStr(canon_base, "data_sample_strategy", "bagging");
   return GetIntOrDefault(canon_base, "num_machines", 1, caller) > 1 ||
          GetTruthy(canon_base, "forcedsplits_filename") ||
          GetTruthy(canon_base, "monotone_constraints") ||
@@ -523,8 +521,7 @@ bool BaseParamsDisallowGbdtPl(const ParamMap& canon_base, const std::string& def
          GetTruthy(canon_base, "cegb_penalty_feature_lazy") ||
          GetTruthy(canon_base, "cegb_penalty_feature_coupled") ||
          GetTruthy(canon_base, "feature_contri") ||
-         (!mvp.empty() && mvp != "default_direction") ||
-         (IsCudaDeviceName(dev) && dss == "goss");
+         (!mvp.empty() && mvp != "default_direction");
 }
 
 bool BaseParamsDisallowSparseOblique(const ParamMap& canon_base,
@@ -551,9 +548,10 @@ bool BaseParamsDisallowSparseOblique(const ParamMap& canon_base,
          GetTruthy(canon_base, "cegb_penalty_feature_lazy") ||
          GetTruthy(canon_base, "cegb_penalty_feature_coupled") ||
          GetBoolParam(canon_base, "extra_trees", false) ||
-         (GetBoolParam(canon_base, "deterministic", false) && dev != "cpu" && dev != "metal") ||
+         (GetBoolParam(canon_base, "deterministic", false) && dev != "cpu" && dev != "metal" &&
+          !IsCudaDeviceName(dev)) ||
          GetBoolParam(canon_base, "use_quantized_grad", false) ||
-         (!qmode.empty() && qmode != "none") ||
+         (!qmode.empty() && qmode != "none" && qmode != "auto") ||
          (!mvp.empty() && mvp != "default_direction") ||
          GetBoolParam(canon_base, "honest", false);
 }
@@ -868,7 +866,7 @@ EnsembleAutoGatingPlan PlanEnsembleAutoGating(const EnsembleAutoGatingRequest& r
   plan.base_has_tail_bin_fraction = base_canon.count("tail_bin_fraction") > 0;
   plan.base_split_axis_is_sparse_oblique = IsSparseObliqueAxis(GetLowerStr(base_canon, "split_axis", ""));
   plan.use_small_n = req.small_n_scaling && !plan.base_linear_tree;
-  plan.disallow_gbdt_pl = BaseParamsDisallowGbdtPl(base_canon, default_dev, kCaller);
+  plan.disallow_gbdt_pl = BaseParamsDisallowGbdtPl(base_canon, kCaller);
   plan.disallow_sparse_oblique = BaseParamsDisallowSparseOblique(base_canon, default_dev, kCaller);
   plan.disallow_oblivious = BaseParamsDisallowOblivious(base_canon, default_dev, kCaller);
   plan.strip_rf_breiman_leaves = GetTruthy(base_canon, "monotone_constraints");
@@ -1305,7 +1303,7 @@ void ClassifyEnsembleSpecs(
       ToLowerTrimmed((default_device_type != nullptr && *default_device_type != '\0') ? default_device_type : "cpu");
   const ParamMap base_canon = ParseCanonicalParams(base_params_str, kCaller);
 
-  const bool disallow_gbdt_pl = BaseParamsDisallowGbdtPl(base_canon, default_dev, kCaller);
+  const bool disallow_gbdt_pl = BaseParamsDisallowGbdtPl(base_canon, kCaller);
   const bool disallow_so = BaseParamsDisallowSparseOblique(base_canon, default_dev, kCaller);
   const bool disallow_obliv = BaseParamsDisallowOblivious(base_canon, default_dev, kCaller);
   const bool has_monotone = GetTruthy(base_canon, "monotone_constraints");
