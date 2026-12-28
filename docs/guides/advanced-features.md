@@ -1280,6 +1280,6 @@ result.excess_count, result.max_excess  # measured before the correction
   | | mean preserving, proportional | 0.55189 | below 1e-7 | 0.00011 | 0, below 1e-7 |
   | | joint three-class | 0.55135 | -0.00054 [-0.00062, -0.00047] | -0.00016 | -0.00027 [-0.00042, -0.00012] |
 
-  So the correction gives coherent probabilities and a slightly better Brier score where excess is common, does nothing useful where zeros are frequent, and never changes the regression score. The joint classifier has the best Brier score on both sets and the lower $R^2$ on both.
+  So the correction gives coherent probabilities and a slightly better Brier score where excess is common, and makes no practical difference where zeros are frequent. The mean-preserving policy never changes the regression score. The joint classifier has the best Brier score on both sets and the lower $R^2$ on both.
 - **Validation** is a separate first step. A value that is not finite, a probability outside $[0, 1]$ or a negative magnitude raises an error that counts each kind; nothing is clipped or reconciled.
 - **Devices:** host arrays are processed on the CPU, on every build including Metal ones. CuPy arrays and PyTorch CUDA tensors are processed on their GPU and the row outputs stay there; the results have the same bits as on the CPU. There is no Metal kernel, and PyTorch MPS tensors are refused.
