@@ -463,6 +463,47 @@ class ColSampler {
     }
   }
 
+  /*!
+   * \brief GetByNodeKeyed under interaction constraints: GetByNode's rule (the features that may join the node's branch;
+   *        as many of them as a node samples without constraints, or all if there are fewer), drawn from the node's key
+   *        instead of the shared stream, so the order in which nodes are searched does not matter.
+   * \param branch_features raw indices of the features on the node's branch (Tree::branch_features)
+   */
+  void GetByNodeKeyed(uint64_t key, const std::vector<int>& branch_features, int8_t* out) const {
+    std::memset(out, 0, sizeof(int8_t) * static_cast<size_t>(train_data_->num_features()));
+    const std::unordered_set<int> allowed = AllowedByInteractions(branch_features);
+    const std::vector<int>& pool = need_reset_bytree_ ? used_feature_indices_ : valid_feature_indices_;
+    std::vector<int> candidates;
+    for (const int i : pool) {
+      const int feature = need_reset_bytree_ ? valid_feature_indices_[i] : i;
+      if (allowed.count(feature) > 0) {
+        candidates.push_back(train_data_->InnerFeatureIndex(feature));
+      }
+    }
+    const int num_candidates = static_cast<int>(candidates.size());
+    if (fraction_bynode_ >= 1.0) {
+      for (const int inner : candidates) {
+        out[inner] = 1;
+      }
+      return;
+    }
+    const uint64_t mixed = MixKey(MixKey(static_cast<uint64_t>(static_cast<uint32_t>(seed_))) ^ key);
+    Random random(static_cast<int>(static_cast<uint32_t>(mixed >> 32)));
+    for (const int i : random.Sample(num_candidates, std::min(GetCnt(pool.size(), fraction_bynode_), num_candidates))) {
+      out[candidates[static_cast<size_t>(i)]] = 1;
+    }
+  }
+
+  /*! \brief Clear the features (inner indices) that the interaction constraints keep out of a node on this branch */
+  void KeepAllowedFeatures(const std::vector<int>& branch_features, std::vector<int8_t>* mask) const {
+    const std::unordered_set<int> allowed = AllowedByInteractions(branch_features);
+    for (size_t inner = 0; inner < mask->size(); ++inner) {
+      if (allowed.count(train_data_->RealFeatureIndex(static_cast<int>(inner))) == 0) {
+        (*mask)[inner] = 0;
+      }
+    }
+  }
+
   /*! \brief GetByNodeKeyed's inputs that do not depend on the key, for a device port of it (cuda_plan key
    *         device_bynode_masks): the candidates' inner features in candidate order (Random::Sample's index i is
    *         candidate i), the sample size, Random::Sample's branch for (candidates, sample size) as it takes it
@@ -515,6 +556,19 @@ class ColSampler {
   }
 
  private:
+  /*! \brief The features (raw indices) that may split a node whose branch holds branch_features: the branch's own, and
+   *  those of every constraint that contains the whole branch */
+  std::unordered_set<int> AllowedByInteractions(const std::vector<int>& branch_features) const {
+    std::unordered_set<int> allowed(branch_features.begin(), branch_features.end());
+    for (const auto& constraint : interaction_constraints_) {
+      if (std::all_of(branch_features.begin(), branch_features.end(),
+                      [&constraint](int feature) { return constraint.count(feature) > 0; })) {
+        allowed.insert(constraint.begin(), constraint.end());
+      }
+    }
+    return allowed;
+  }
+
   const Dataset* train_data_;
   double fraction_bytree_;
   double fraction_bylevel_;

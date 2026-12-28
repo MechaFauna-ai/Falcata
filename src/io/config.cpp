@@ -1206,15 +1206,16 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
       if (device_type == std::string("metal") &&
           (HasPerTargetLeafLimit() || path_smooth > 0.0 || extra_trees ||
-           feature_fraction_bynode < 1.0 || post_prune_gamma > 0.0)) {
+           feature_fraction_bynode < 1.0 || post_prune_gamma > 0.0 || !interaction_constraints.empty())) {
         Log::Fatal("tree_mode=vector_leaf multi-target training on device_type=metal does not support lambda_l1, "
-                   "path_smooth, max_delta_step, extra_trees, feature_fraction_bynode or post_prune_gamma yet; "
+                   "path_smooth, max_delta_step, extra_trees, feature_fraction_bynode, post_prune_gamma, "
+                   "monotone_constraints or interaction_constraints yet; "
                    "use device_type=cpu or cuda.");
       }
       if (sketch_method == std::string("random_proj") && HasPerTargetLeafLimit()) {
-        Log::Fatal("sketch_method=random_proj cannot be combined with lambda_l1 or max_delta_step: they limit each "
-                   "target separately, and a projection mixes the targets. Use sketch_method=top_k, or "
-                   "sketch_method=none with at most 16 targets.");
+        Log::Fatal("sketch_method=random_proj cannot be combined with lambda_l1, max_delta_step or "
+                   "monotone_constraints: they limit each target separately, and a projection mixes the targets. "
+                   "Use sketch_method=top_k, or sketch_method=none with at most 16 targets.");
       }
       if (cat_random_search > 0) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not support cat_random_search yet.");
@@ -1224,11 +1225,13 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "support missing_value_policy=%s yet.",
                    missing_value_policy.c_str());
       }
-      if (!monotone_constraints.empty() || !interaction_constraints.empty() ||
-          !forcedsplits_filename.empty() || feature_fraction_bylevel < 1.0) {
-        Log::Fatal("tree_mode=vector_leaf multi-target training does not "
-                   "support monotone constraints, interaction constraints, "
-                   "forced splits or feature_fraction_bylevel yet.");
+      if (HasMonotoneConstraint() && monotone_constraints_method != std::string("basic")) {
+        Log::Fatal("tree_mode=vector_leaf multi-target training supports monotone_constraints_method=basic only "
+                   "(got %s).", monotone_constraints_method.c_str());
+      }
+      if (!forcedsplits_filename.empty() || feature_fraction_bylevel < 1.0) {
+        Log::Fatal("tree_mode=vector_leaf multi-target training does not support forced splits or "
+                   "feature_fraction_bylevel yet.");
       }
       if (cegb_tradeoff != 1.0 || cegb_penalty_split != 0.0 ||
           !cegb_penalty_feature_coupled.empty() ||

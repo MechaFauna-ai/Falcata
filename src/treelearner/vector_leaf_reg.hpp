@@ -13,9 +13,68 @@
 #include <Falcata/meta.h>
 #include <Falcata/tree_split_math.h>
 
+#include <cmath>
 #include <cstdint>
 
 namespace Falcata {
+
+/*! \brief monotone_constraints on a vector leaf ("basic" method): one target's output bounds in a node, and the rules
+ *  that keep every target monotone. The children's outputs are clipped to the node's bounds. A target whose children
+ *  would still break the order of a split keeps the node's own output on both sides, so the split neither helps nor
+ *  hurts it, and the other targets can still use the split. The gain compares the clipped outputs with the node's
+ *  unbounded optimum, as the scalar learners do, so a target at a bound can lose by it; such a loss does not count
+ *  against the split either. A split that no target gains from is no split, so with one target these are the scalar
+ *  rules, which reject the split in both cases. */
+struct VectorLeafBounds {
+  double min;
+  double max;
+
+  FLC_HOSTDEV static VectorLeafBounds Unbounded() { return VectorLeafBounds{-kUnbounded, kUnbounded}; }
+
+  FLC_HOSTDEV double Clip(const double output) const { return output < min ? min : (output > max ? max : output); }
+
+  /*! \brief one target's child outputs under the constraints; false if the target keeps the node's output
+   *  \param type monotone_constraints of the split's feature (0 for a categorical split) */
+  FLC_HOSTDEV bool Constrain(const int type, const double node_output, double* left, double* right) const {
+    *left = Clip(*left);
+    *right = Clip(*right);
+    if ((type > 0 && *left > *right) || (type < 0 && *left < *right)) {
+      *left = *right = Clip(node_output);
+      return false;
+    }
+    return true;
+  }
+
+  /*! \brief the children's bounds from their constrained outputs (as BasicLeafConstraints::Update) */
+  FLC_HOSTDEV void Split(const int type, const double left_output, const double right_output,
+                         VectorLeafBounds* left, VectorLeafBounds* right) const {
+    const VectorLeafBounds node = *this;  // left or right may be this object
+    *left = node;
+    *right = node;
+    if (type == 0) {
+      return;
+    }
+    const double mid = (left_output + right_output) / 2.0;
+    VectorLeafBounds* lower = type > 0 ? left : right;
+    VectorLeafBounds* upper = type > 0 ? right : left;
+    lower->max = mid < node.max ? mid : node.max;
+    upper->min = mid > node.min ? mid : node.min;
+  }
+
+  static constexpr double kUnbounded = 1.7976931348623157e308;  // std::numeric_limits<double>::max()
+};
+
+/*! \brief monotone_penalty: the factor on the gain of a split on a constrained feature, for a node at this depth (as
+ *  LeafConstraintsBase::ComputeMonotoneSplitGainPenalty) */
+inline double VectorMonotoneGainFactor(const int depth, const double penalization) {
+  if (penalization >= depth + 1.0) {
+    return kEpsilon;
+  }
+  if (penalization <= 1.0) {
+    return 1.0 - penalization / std::pow(2.0, depth) + kEpsilon;
+  }
+  return 1.0 - std::pow(2.0, penalization - 1.0 - depth) + kEpsilon;
+}
 
 /*! \brief The leaf regularization of a vector-leaf tree. Every term applies to each target on its own, with the
  *  target's gradient sum, the shared hessian sum and the target's own parent output; a split's gain is the sum over
@@ -79,6 +138,48 @@ struct VectorLeafReg {
       grad, hess, lambda_l1, l2, 0.0, 0.0, count, 0.0);
   }
 
+  /*! \brief one target's gain from a split under monotone constraints. A target that keeps the node's output adds
+   *  node_gain, its share of what the split must beat, and so does a target that a bound makes lose; *any_free is set
+   *  for every other target. A target of which one child has no label (its Hessian is at most unlabelled_hess, see
+   *  UnlabelledHessian; negative if no label can be missing) has no order to keep: the refit gives that child an output
+   *  that fits the other one. */
+  FLC_HOSTDEV double ConstrainedGain(const double left_grad, const double left_hess, const data_size_t left_count,
+                                     const double right_grad, const double right_hess, const data_size_t right_count,
+                                     const double l2, const double node_output, const double node_gain,
+                                     const double unlabelled_hess, const VectorLeafBounds& bounds, const int type,
+                                     bool* any_free) const {
+    if (left_hess <= unlabelled_hess || right_hess <= unlabelled_hess) {
+      const bool on_left = left_hess > unlabelled_hess;
+      const double grad = on_left ? left_grad : right_grad;
+      const double hess = on_left ? left_hess : right_hess;
+      if (hess <= unlabelled_hess) {
+        return node_gain;
+      }
+      const double free = Output(grad, hess, l2, on_left ? left_count : right_count, node_output);
+      const double output = bounds.Clip(free);
+      const double gain = SplitGainMath::LeafGainGivenOutput<true, double>(grad, hess, lambda_l1, l2, output);
+      if (gain < node_gain && output != free) {
+        return node_gain;
+      }
+      *any_free = true;
+      return gain;
+    }
+    const double free_left = Output(left_grad, left_hess, l2, left_count, node_output);
+    const double free_right = Output(right_grad, right_hess, l2, right_count, node_output);
+    double left = free_left;
+    double right = free_right;
+    if (!bounds.Constrain(type, node_output, &left, &right)) {
+      return node_gain;
+    }
+    const double gain = SplitGainMath::LeafGainGivenOutput<true, double>(left_grad, left_hess, lambda_l1, l2, left) +
+                        SplitGainMath::LeafGainGivenOutput<true, double>(right_grad, right_hess, lambda_l1, l2, right);
+    if (gain < node_gain && (left != free_left || right != free_right)) {
+      return node_gain;
+    }
+    *any_free = true;
+    return gain;
+  }
+
   /*! \brief the parent's gain a categorical split must beat: with smoothing the gain at the parent's actual output,
    *  otherwise its own optimum (as FeatureHistogram::FindBestThresholdCategoricalInner) */
   FLC_HOSTDEV double CategoricalParentGain(const double grad, const double hess, const double l2,
@@ -100,11 +201,12 @@ inline double VectorSearchMaxDeltaStep(const Config* config) {
  *  both children of every split, a pruned tree, ...). Boosting then starts from the average, as with scalar trees. */
 inline bool VectorLeafStumpStartsFromAverage(const Config* config) {
   return config->lambda_l1 > 0.0 || VectorSearchMaxDeltaStep(config) > 0.0 || config->path_smooth > 0.0 ||
-         config->extra_trees || config->feature_fraction_bynode < 1.0 || config->post_prune_gamma > 0.0;
+         config->extra_trees || config->feature_fraction_bynode < 1.0 || config->post_prune_gamma > 0.0 ||
+         config->HasMonotoneConstraint() || !config->interaction_constraints_vector.empty();
 }
 
-/*! \brief path_smooth in the full-output leaf refit: every node's output is pulled toward its parent's, from the root
- *  (unsmoothed) down. One target's walk, for the CPU loop over the targets and for one device thread per target.
+/*! \brief path_smooth and monotone_constraints in the full-output leaf refit. Smoothing pulls every node's output
+ *  toward its parent's, from the root (unsmoothed) down; the constraints bound it as during the search. One target's walk, for the CPU loop over the targets and for one device thread per target.
  *  Nodes are visited in `order`, parents before children; children are encoded as in Tree (leaf l is ~l). */
 struct VectorLeafSmoothRefit {
   int num_leaves;
@@ -114,6 +216,7 @@ struct VectorLeafSmoothRefit {
   const int* right_child;          // [num_leaves - 1]
   const data_size_t* node_count;   // [num_leaves - 1]
   const data_size_t* leaf_count;   // [num_leaves]
+  const int* node_monotone;        // [num_leaves - 1] direction of the split's feature; nullptr: no constraints
   const double* leaf_sums;         // [leaf][target][gradient, hessian]
   // [leaf][target] labelled rows, when labels are missing; nullptr: every row of a leaf counts for every target
   const data_size_t* label_count;
@@ -121,6 +224,7 @@ struct VectorLeafSmoothRefit {
   double* node_hess;               // scratch [node][target]
   double* node_output;             // scratch [node][target]
   double* node_labels;             // scratch [node][target], used with label_count
+  VectorLeafBounds* node_bounds;   // scratch [node][target], with constraints only
   double* leaf_output;             // [leaf][target]
   double lambda_l1;
   double lambda_l2;
@@ -153,10 +257,13 @@ struct VectorLeafSmoothRefit {
     }
     return child >= 0 ? static_cast<data_size_t>(node_labels[At(child, t)]) : label_count[At(~child, t)];
   }
-  FLC_HOSTDEV void SetChildOutput(const int child, const int t, const double parent_output) const {
+  FLC_HOSTDEV double ChildOutput(const int child, const int t, const double parent_output) const {
     const data_size_t count = Count(child, t);
-    const double output = SplitGainMath::ApplyPathSmoothing<double>(
-      Newton(Grad(child, t), Hess(child, t), count), path_smooth, count, parent_output);
+    const double output = Newton(Grad(child, t), Hess(child, t), count);
+    return path_smooth > static_cast<double>(kEpsilon) ?
+      SplitGainMath::ApplyPathSmoothing<double>(output, path_smooth, count, parent_output) : output;
+  }
+  FLC_HOSTDEV void SetChildOutput(const int child, const int t, const double output) const {
     if (child >= 0) {
       node_output[At(child, t)] = output;
     } else {
@@ -178,11 +285,88 @@ struct VectorLeafSmoothRefit {
       }
     }
     node_output[At(0, t)] = Newton(node_grad[At(0, t)], node_hess[At(0, t)], Count(0, t));
+    if (node_monotone != nullptr) {
+      node_bounds[At(0, t)] = VectorLeafBounds::Unbounded();
+    }
     for (int i = 0; i < num_nodes; ++i) {
       const int n = order[i];
       const double output = node_output[At(n, t)];
-      SetChildOutput(left_child[n], t, output);
-      SetChildOutput(right_child[n], t, output);
+      double left = ChildOutput(left_child[n], t, output);
+      double right = ChildOutput(right_child[n], t, output);
+      if (node_monotone != nullptr) {
+        const VectorLeafBounds& bounds = node_bounds[At(n, t)];
+        // a child without labels neither blocks nor tightens the other; FitUnlabelledChildren gives it its output
+        const int type = OneChildUnlabelled(n, t) ? 0 : node_monotone[n];
+        VectorLeafBounds left_bounds, right_bounds;
+        bounds.Constrain(type, output, &left, &right);
+        bounds.Split(type, left, right, &left_bounds, &right_bounds);
+        if (left_child[n] >= 0) {
+          node_bounds[At(left_child[n], t)] = left_bounds;
+        }
+        if (right_child[n] >= 0) {
+          node_bounds[At(right_child[n], t)] = right_bounds;
+        }
+      }
+      SetChildOutput(left_child[n], t, left);
+      SetChildOutput(right_child[n], t, right);
+    }
+    if (node_monotone != nullptr && label_count != nullptr) {
+      FitUnlabelledChildren(t);
+    }
+  }
+  FLC_HOSTDEV bool OneChildUnlabelled(const int n, const int t) const {
+    return label_count != nullptr && (Count(left_child[n], t) > 0) != (Count(right_child[n], t) > 0);
+  }
+  /*! \brief Below a constrained split of which one child has no label of target t, all of that child's leaves take the
+   *  nearest output that keeps the order: the largest (or smallest) one of the other child's leaves. It lies within the
+   *  node's bounds, so the splits above hold too. */
+  FLC_HOSTDEV void FitUnlabelledChildren(const int t) const {
+    // the sums are no longer needed: node_grad and node_hess take the range of the outputs below each node
+    for (int i = num_leaves - 2; i >= 0; --i) {
+      const int n = order[i];
+      double low = 0.0;
+      double high = 0.0;
+      bool first = true;
+      const bool skip_unlabelled = node_monotone[n] != 0 && OneChildUnlabelled(n, t);
+      for (int side = 0; side < 2; ++side) {
+        const int child = side == 0 ? left_child[n] : right_child[n];
+        if (skip_unlabelled && Count(child, t) <= 0) {
+          continue;
+        }
+        const double child_low = child >= 0 ? node_grad[At(child, t)] : leaf_output[At(~child, t)];
+        const double child_high = child >= 0 ? node_hess[At(child, t)] : leaf_output[At(~child, t)];
+        low = first || child_low < low ? child_low : low;
+        high = first || child_high > high ? child_high : high;
+        first = false;
+      }
+      node_grad[At(n, t)] = low;
+      node_hess[At(n, t)] = high;
+    }
+    // node_labels < 0 marks a node whose leaves all take node_output
+    for (int i = 0; i < num_leaves - 1; ++i) {
+      const int n = order[i];
+      const bool fitted = node_labels[At(n, t)] < 0.0;
+      if (!fitted && (node_monotone[n] == 0 || !OneChildUnlabelled(n, t))) {
+        continue;
+      }
+      const bool left_unlabelled = !fitted && Count(left_child[n], t) <= 0;
+      const int labelled = left_unlabelled ? right_child[n] : left_child[n];
+      double value = node_output[At(n, t)];
+      if (!fitted) {
+        // increasing: the right child is not below the left one
+        const bool take_high = (node_monotone[n] > 0) != left_unlabelled;
+        value = labelled >= 0 ? (take_high ? node_hess : node_grad)[At(labelled, t)] : leaf_output[At(~labelled, t)];
+      }
+      for (int side = 0; side < 2; ++side) {
+        const int child = side == 0 ? left_child[n] : right_child[n];
+        if (!fitted && child == labelled) {
+          continue;
+        }
+        SetChildOutput(child, t, value);
+        if (child >= 0) {
+          node_labels[At(child, t)] = -1.0;
+        }
+      }
     }
   }
 };

@@ -1403,6 +1403,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // This is also the ROOT level's plane slab of the hybrid prefix (pair 0's
   // smaller role at [0, T), larger role at [T, 2T)).
   CUDAVector<CUDALeafSplitsStruct> vec_plane_structs_;
+  /*! \brief vector leaves with monotone constraints: each leaf's output bounds, [leaf][searched target] */
+  CUDAVector<VectorLeafBounds> cuda_vec_leaf_bounds_;
   // Hybrid level prefix: per-plane leaf-splits structs of a whole level, at
   // [(2 * pair + role) * T + t] over the same pair/role order as
   // hybrid_pair_slots_ (role 0 = smaller, 1 = larger). Plane 0 of each role is
@@ -1483,6 +1485,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Refresh the plane structs from the just-applied split (partition wrote the
   // primary smaller/larger structs; planes add per-target sums/values and the
   // plane histogram pointers).
+  /*! \brief monotone constraints: bound the outputs of a split's children, per searched target */
+  void LaunchVectorSplitLeafBoundsKernel(const CUDASplitInfo* split_info, const int left_leaf, const int right_leaf,
+                                         const int monotone_type);
   void LaunchVectorPlaneFanOutKernel(const CUDASplitInfo* best_split_info,
     const int left_leaf_index);
   // Level-batched counterpart: refresh every plane struct of a level's applied

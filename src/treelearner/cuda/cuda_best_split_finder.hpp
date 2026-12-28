@@ -26,6 +26,7 @@
 #include <Falcata/cuda/cuda_random.hpp>
 #include <Falcata/cuda/cuda_split_info.hpp>
 
+#include "../vector_leaf_reg.hpp"
 #include "cuda_leaf_splits.hpp"
 #include "cuda_device_levels.hpp"
 
@@ -490,6 +491,14 @@ class CUDABestSplitFinder {
   /*! \brief vector leaves with missing labels: the shared Hessians of this tree's rows. The split search then counts a
    *  leaf's rows with a non-zero one, as the CPU learner (vector_leaf_cpu::LabelledRows). nullptr: it counts them all. */
   void SetVectorRowHessians(const score_t* row_hessians) { vec_row_hessians_ = row_hessians; }
+  /*! \brief vector leaves with monotone constraints: every leaf's output bounds ([leaf][target], on the device; nullptr
+   *  without constraints) and the monotone_penalty factors of the smaller and the larger leaf the next search covers */
+  void SetVectorPairMonotone(const VectorLeafBounds* leaf_bounds, const double smaller_factor,
+                             const double larger_factor) {
+    vec_leaf_bounds_ = leaf_bounds;
+    vec_pair_monotone_factor_[0] = smaller_factor;
+    vec_pair_monotone_factor_[1] = larger_factor;
+  }
   /*! \brief per level: two keys (smaller, larger role) for each pair, uploaded on stream */
   void SetVectorLevelNodeKeys(const std::vector<uint64_t>& keys, cudaStream_t stream);
   void EnableLevelNodeMasks(const bool enable) { level_node_masks_ = enable && select_features_by_node_; }
@@ -1531,6 +1540,8 @@ class CUDABestSplitFinder {
   std::vector<int> vec_plane_hessian_;
   const score_t* vec_row_hessians_ = nullptr;
   CUDAVector<CUDAHybridPairDescriptor> cuda_vec_count_desc_;
+  const VectorLeafBounds* vec_leaf_bounds_ = nullptr;
+  double vec_pair_monotone_factor_[2] = {1.0, 1.0};
   CUDAVector<int> cuda_invalidate_leaves_;
   /*! \brief cuda_plan key invalidate_async: the host source of the last asynchronous upload of the leaf list */
   std::vector<int> invalidate_leaves_host_;

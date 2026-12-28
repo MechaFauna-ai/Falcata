@@ -294,9 +294,9 @@ Core Parameters
 
    -  used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
 
-   -  SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1`` or ``max_delta_step`` is set, or if targets have missing labels; with ``boosting=rf`` it is ``random_sample`` instead of ``top_k``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+   -  SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1``, ``max_delta_step`` or ``monotone_constraints`` is set, or if targets have missing labels; with ``boosting=rf`` it is ``random_sample`` instead of ``top_k``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
 
-   -  ``random_proj`` cannot be combined with ``lambda_l1`` or ``max_delta_step``: they limit each target separately, and a projection mixes the targets
+   -  ``random_proj`` cannot be combined with ``lambda_l1``, ``max_delta_step`` or ``monotone_constraints``: they limit each target separately, and a projection mixes the targets
 
    -  with ``boosting=rf``, ``top_k`` picks nearly the same targets for every tree, because a forest's gradients do not change between trees; use ``random_proj`` or ``random_sample``
 
@@ -936,6 +936,8 @@ Learning Control Parameters
    -  ``1`` means increasing, ``-1`` means decreasing, ``0`` means non-constraint
 
    -  you need to specify all features in order. For example, ``mc=-1,0,1`` means decreasing for the 1st feature, non-constraint for the 2nd feature and increasing for the 3rd feature
+
+   -  with ``tree_mode=vector_leaf`` and several targets, a constraint holds for the raw score of every target, and only ``monotone_constraints_method=basic`` is supported
 
 -  ``monotone_constraints_method`` :raw-html:`<a id="monotone_constraints_method" title="Permalink to this parameter" href="#monotone_constraints_method">&#x1F517;&#xFE0E;</a>`, default = ``basic``, type = enum, options: ``basic``, ``intermediate``, ``advanced``, aliases: ``monotone_constraining_method``, ``mc_method``
 

@@ -44,11 +44,19 @@ def _extra_draw(extra_seed, key, feature, n):
     return ((z >> 32) * n) >> 32
 
 
-def _node_features(seed, key, num_features, fraction):
-    """The features ColSampler::GetByNodeKeyed samples for a node."""
+def _node_features(seed, key, num_features, fraction, allowed=None):
+    """The features ColSampler::GetByNodeKeyed samples for a node (out of ``allowed``, sorted, if given)."""
     count = max(int(num_features * fraction + 0.5), 1)
+    if allowed is not None:
+        if count >= len(allowed) or fraction >= 1.0:
+            return set(allowed)
+        return {allowed[i] for i in _sample(seed, key, len(allowed), count)}
     if count >= num_features:
         return set(range(num_features))
+    return _sample(seed, key, num_features, count)
+
+
+def _sample(seed, key, num_features, count):
     x = _mix(_mix(seed) ^ key) >> 32
     if count > 1 and count > num_features / math.log2(count):
         sampled = set()
@@ -88,6 +96,9 @@ DEFAULTS = {
     "max_cat_to_onehot": 4,
     "max_cat_threshold": 32,
     "min_data_per_group": 100,
+    "monotone_constraints": None,
+    "monotone_penalty": 0.0,
+    "interaction_constraints": None,
 }
 
 
@@ -119,9 +130,13 @@ class _Node:
     depth: int
     output: np.ndarray
     split: tuple = None
+    split_on: tuple = None  # (feature, monotone direction, targets it orders), with constraints
     left: "_Node" = None
     right: "_Node" = None
     gain: float = field(default=-np.inf)
+    low: float = -np.inf  # monotone bounds of the outputs (per target below the first constrained split)
+    high: float = np.inf
+    branch: frozenset = frozenset()  # the features split on above the node
 
     def leaves(self):
         return [self] if self.left is None else self.left.leaves() + self.right.leaves()
@@ -174,12 +189,72 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
                 yield np.isin(x, [s[1] for s in order[: i + 1]]), p["lambda_l2"] + p["cat_l2"]
 
 
+def _try_monotone_split(node, feature, direction, mask, l2, left, right, is_cat, p):
+    """Score one split target by target: a target the split would put in the wrong order keeps the node's output.
+
+    A target of which one child has no label is not ordered there and leaves the other child's bounds alone; the
+    Hessians in ``left`` and ``right`` are per target (0: no label).
+    """
+    num_targets = len(left[0])
+    weights = np.ones(num_targets) if p.get("target_weights") is None else np.asarray(p["target_weights"])
+    p = {**p, "target_weights": None}  # a weight multiplies its target's gain, and nothing else
+    left_hess, right_hess = (np.broadcast_to(side[1], num_targets) for side in (left, right))
+    ordered = (left_hess > 0) == (right_hess > 0)
+    outputs = np.empty((num_targets, 2))
+    target_gains, differ = [], False
+    for t in range(num_targets):
+        parent, low, high = (np.broadcast_to(v, num_targets)[t] for v in (node.output, node.low, node.high))
+        l_free = float(_output(left[0][t], left_hess[t], l2, left[2], parent, p))
+        r_free = float(_output(right[0][t], right_hess[t], l2, right[2], parent, p))
+        l_out, r_out = (min(max(out, low), high) for out in (l_free, r_free))
+        if ordered[t] and (r_out - l_out) * direction < 0:
+            outputs[t] = parent
+            continue
+        outputs[t] = l_out, r_out
+        if weights[t] == 0 or left_hess[t] + right_hess[t] == 0:
+            continue
+        if (ordered[t] or direction == 0) and not np.isclose(l_out, r_out, rtol=1e-12, atol=0):
+            differ = True
+        G, H, n = left[0][t] + right[0][t], left_hess[t] + right_hess[t], left[2] + right[2]
+        if is_cat and p["path_smooth"] > EPS:
+            before = _gain_at(G, H, p["lambda_l2"], parent, p)
+        else:
+            before = _gain(G, H, p["lambda_l2"], n, parent, p)
+        after = _gain_at(left[0][t], left_hess[t], l2, l_out, p) + _gain_at(right[0][t], right_hess[t], l2, r_out, p)
+        clipped = (left_hess[t] > 0 and l_out != l_free) or (right_hess[t] > 0 and r_out != r_free)
+        if after < before and clipped:
+            continue  # a target at a bound never counts against a split
+        target_gains.append(weights[t] * (after - before))
+    if not target_gains or not differ:
+        return
+    # min_gain_to_split comes off before monotone_penalty scales the gain
+    gain = sum(target_gains) - p["min_gain_to_split"]
+    if gain <= 1e-9:
+        return
+    if direction != 0:
+        depth, penalty = node.depth, p["monotone_penalty"]
+        if penalty >= depth + 1:
+            gain *= EPS
+        elif penalty <= 1:
+            gain *= 1 - penalty / 2**depth + EPS
+        else:
+            gain *= 1 - 2 ** (penalty - 1 - depth) + EPS
+    if gain > node.gain * (1 + 1e-12):
+        node.gain = gain
+        node.split = (mask, outputs[:, 0], outputs[:, 1])
+        node.split_on = (feature, direction, ordered)
+
+
 def _find_split(node, X, bins, cat, grad, hess, p, own):
     rows = node.rows
     G, H, n = grad[rows].sum(0), hess[rows].sum(), len(rows)
     H_own = H if own is None else own[rows].sum(0)
     features = range(X.shape[1])
-    if p["feature_fraction_bynode"] < 1.0:
+    if p["interaction_constraints"] is not None:
+        allowed = set(node.branch).union(*(c for c in p["interaction_constraints"] if node.branch <= set(c)))
+        fraction = p["feature_fraction_bynode"]
+        features = _node_features(p["feature_fraction_seed"], node.key, X.shape[1], fraction, sorted(allowed))
+    elif p["feature_fraction_bynode"] < 1.0:
         features = _node_features(p["feature_fraction_seed"], node.key, X.shape[1], p["feature_fraction_bynode"])
     for f in sorted(features):
         x = X[rows, f]
@@ -190,6 +265,10 @@ def _find_split(node, X, bins, cat, grad, hess, p, own):
                 continue
             gl = grad[rows][mask].sum(0)
             hl, hr = (hl, H - hl) if own is None else (own[rows][mask].sum(0), own[rows][~mask].sum(0))
+            if p["monotone_constraints"] is not None:
+                direction = 0 if f in cat else p["monotone_constraints"][f]
+                _try_monotone_split(node, f, direction, mask, l2, (gl, hl, nl), (G - gl, hr, n - nl), f in cat, p)
+                continue
             if f in cat and p["path_smooth"] > EPS:
                 parent_gain = _gain_at(G, H_own, p["lambda_l2"], node.output, p)
             else:
@@ -208,12 +287,33 @@ def _find_split(node, X, bins, cat, grad, hess, p, own):
                 )
 
 
+def _split_node(node, p):
+    """Give the node the children of its split, with their outputs, keys and constraints."""
+    mask, left_out, right_out = node.split
+    left_key, right_key = _child_keys(node.key)
+    node.left = _Node(node.rows[mask], left_key, node.depth + 1, left_out)
+    node.right = _Node(node.rows[~mask], right_key, node.depth + 1, right_out)
+    if p["monotone_constraints"] is None:
+        return
+    feature, direction, ordered = node.split_on
+    node.left.branch = node.right.branch = node.branch | {feature}
+    node.left.low = node.right.low = node.low
+    node.left.high = node.right.high = node.high
+    if direction != 0:
+        middle = (left_out + right_out) / 2
+        below, above = (node.left, node.right) if direction > 0 else (node.right, node.left)
+        below.high = np.where(ordered, np.minimum(node.high, middle), node.high)
+        above.low = np.where(ordered, np.maximum(node.low, middle), node.low)
+
+
 def grow_reference(X, bins, cat, grad, hess, tree_index, params, own=None):
     """Return the root of the tree a vector-leaf learner must grow on (grad[n, T], shared hess[n]).
 
     own[n, T]: with missing labels, the targets' own Hessians, for their gains and outputs; leaf limits use the shared.
     """
     p = {**DEFAULTS, **params}
+    if p["interaction_constraints"] is not None and p["monotone_constraints"] is None:
+        p["monotone_constraints"] = [0] * X.shape[1]
     G, H = grad.sum(0), hess.sum()
     root = _Node(np.arange(len(X)), _root_key(tree_index), 0, None)
     root.output = _output(G, H if own is None else own.sum(0), p["lambda_l2"], len(X), 0.0, {**p, "path_smooth": 0.0})
@@ -223,10 +323,7 @@ def grow_reference(X, bins, cat, grad, hess, tree_index, params, own=None):
         best = max(leaves, key=lambda leaf: leaf.gain)
         if best.split is None:
             break
-        mask, left_out, right_out = best.split
-        left_key, right_key = _child_keys(best.key)
-        best.left = _Node(best.rows[mask], left_key, best.depth + 1, left_out)
-        best.right = _Node(best.rows[~mask], right_key, best.depth + 1, right_out)
+        _split_node(best, p)
         leaves.remove(best)
         for child in (best.left, best.right):
             if (p["max_depth"] <= 0 or child.depth < p["max_depth"]) and len(child.rows) >= 2 * p["min_data_in_leaf"]:
@@ -272,7 +369,9 @@ def reference_train(X, Y, weight, cat, params, rounds, booster, start=None, firs
             # the targets' averages, as with scalar trees
             if not leaves and i == 0:
                 leaves.append(1)
-                if any(params.get(k, 0) > 0 for k in STUMP_OPTIONS) or params.get("feature_fraction_bynode", 1.0) < 1.0:
+                constrained = any(params.get("monotone_constraints") or ()) or params.get("interaction_constraints")
+                sampled = params.get("feature_fraction_bynode", 1.0) < 1.0
+                if any(params.get(k, 0) > 0 for k in STUMP_OPTIONS) or sampled or constrained:
                     pred += np.average(Y, axis=0, weights=hess)
             continue
         for leaf in root.leaves():

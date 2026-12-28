@@ -2594,7 +2594,7 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
   const double refit_min_sum_hessian =
       vector_leaf_cpu::RefitMinSumHessian(config_, LabelMetadata().label_missing() != nullptr);
   cuda_data_partition_->EnsureLevelPartitioned();
-  if (config_->path_smooth > static_cast<double>(kEpsilon)) {
+  if (vector_leaf_cpu::UsesRefitWalk(config_)) {
     RefitFullVectorLeavesSmoothCUDA(tree, refit_min_sum_hessian);
     return;
   }
@@ -2651,7 +2651,8 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
 }
 
 void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, const double min_sum_hessian) {
-  // path_smooth pulls every node's output toward its parent's, so the leaves need the outputs of the nodes above them.
+  // path_smooth pulls every node's output toward its parent's and monotone constraints bound it by the splits above, so
+  // the leaves need the outputs of the nodes above them.
   // The sums and the walk stay on the device; the host tree, which the caller has completed (exact counts included),
   // supplies the final structure.
   const int num_leaves = tree->num_leaves();
@@ -2676,7 +2677,7 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, c
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     leaf_count[static_cast<size_t>(leaf)] = tree->data_count(~leaf);
   }
-  const std::vector<int> structure = vector_leaf_cpu::SmoothRefitStructure(*tree, leaf_count);
+  const std::vector<int> structure = vector_leaf_cpu::SmoothRefitStructure(*tree, leaf_count, train_data_, config_);
   if (cuda_vec_smooth_structure_.Size() < structure.size()) {
     cuda_vec_smooth_structure_.ResizeDiscard(structure.size());
   }
@@ -2694,7 +2695,7 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, c
     label_count = cuda_vec_label_count_.RawDataReadOnly();
   }
   const size_t scratch_size =
-    std::max<size_t>(static_cast<size_t>(num_leaves - 1) * static_cast<size_t>(vec_full_targets_) * 4, 1);
+    std::max<size_t>(vector_leaf_cpu::SmoothRefitScratchSize(config_, num_leaves, vec_full_targets_), 1);
   if (cuda_vec_smooth_scratch_.Size() < scratch_size) {
     cuda_vec_smooth_scratch_.ResizeDiscard(scratch_size);
   }
@@ -2744,9 +2745,8 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support split_select_weights, "
                "always_split_variables, feature_groups or feature_group_weights on CUDA yet; use device_type=cpu.");
   }
-  if (!config_->interaction_constraints_vector.empty() || config_->feature_fraction_bylevel < 1.0) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "interaction constraints or feature_fraction_bylevel yet.");
+  if (config_->feature_fraction_bylevel < 1.0) {
+    Log::Fatal("tree_mode=vector_leaf multi-target training does not support feature_fraction_bylevel yet.");
   }
   if (!config_->forcedsplits_filename.empty() ||
       (forced_split_json_ != nullptr && !forced_split_json_->is_null())) {
@@ -2823,13 +2823,23 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
     CopyFromCUDADeviceToCUDADeviceAsync<CUDALeafSplitsStruct>(
       planes + t, cuda_smaller_leaf_splits_->GetCUDAStruct(), 1, __FILE__, __LINE__);
   }
-  if (vec_hessian_planes_ > 0 && config_->path_smooth > static_cast<double>(kEpsilon)) {
-    // InitValues took the shared Hessian; path_smooth pulls the root's children toward these outputs
+  if (vec_hessian_planes_ > 0 && vector_leaf_cpu::UsesRefitWalk(config_)) {
+    // InitValues took the shared Hessian; path_smooth pulls the root's children toward these outputs, and a target that
+    // a monotone constraint keeps from changing stays at its own
     LaunchVectorRootOutputKernel(planes);
   }
   if (num_targets > 1) {
     CopyFromCUDADeviceToCUDADeviceAsync<CUDALeafSplitsStruct>(
       cuda_smaller_leaf_splits_->GetCUDAStructRef(), planes, 1, __FILE__, __LINE__);
+  }
+  if (config_->HasMonotoneConstraint()) {
+    const std::vector<VectorLeafBounds> root_bounds(static_cast<size_t>(num_targets), VectorLeafBounds::Unbounded());
+    const size_t size = static_cast<size_t>(config_->num_leaves) * static_cast<size_t>(num_targets);
+    if (cuda_vec_leaf_bounds_.Size() < size) {
+      cuda_vec_leaf_bounds_.ResizeDiscard(size);
+    }
+    CopyFromHostToCUDADevice<VectorLeafBounds>(cuda_vec_leaf_bounds_.RawData(), root_bounds.data(), root_bounds.size(),
+                                               __FILE__, __LINE__);
   }
   // larger-leaf planes start empty, like the primary larger struct
   for (int t = 0; t < num_targets; ++t) {
@@ -2845,6 +2855,10 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
   SelectFeatureByNode(tree, smaller_leaf_index, larger_leaf_index);
   cuda_best_split_finder_->SetVectorPairNodeKeys(
     bynode_node_key_[smaller_leaf_index], larger_leaf_index < 0 ? 0 : bynode_node_key_[larger_leaf_index]);
+  cuda_best_split_finder_->SetVectorPairMonotone(
+    config_->HasMonotoneConstraint() ? cuda_vec_leaf_bounds_.RawDataReadOnly() : nullptr,
+    ComputeMonotonePenaltyFactor(tree, smaller_leaf_index),
+    larger_leaf_index < 0 ? 1.0 : ComputeMonotonePenaltyFactor(tree, larger_leaf_index));
   const data_size_t global_num_data_in_smaller_leaf = nccl_communicator_ != nullptr ?
     global_num_data_in_leaf_[smaller_leaf_index] : leaf_num_data_[smaller_leaf_index];
   const data_size_t global_num_data_in_larger_leaf = nccl_communicator_ != nullptr ?
@@ -9058,7 +9072,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
         sync_leaf_bounds(u_leaf);
         RecomputeBestSplitForMonotoneLeaf(tree.get(), u_leaf);
       }
-    } else if (use_monotone_constraints_) {
+    } else if (use_monotone_constraints_ && vec_num_targets_ <= 1) {  // vector leaves: ApplySplit bounds the children
       const int split_inner_feature = leaf_best_split_feature_[best_leaf_index_];
       const bool is_numerical_split =
         train_data_->FeatureBinMapper(split_inner_feature)->bin_type() == BinType::NumericalBin;
@@ -9515,6 +9529,10 @@ int CUDASingleGPUTreeLearner::ApplySplit(CUDATree* tree, const CUDASplitInfo* be
     // plane-0 histogram pointers); fan them out into the per-plane structs
     // with per-target sums/values from the split's vector payload
     LaunchVectorPlaneFanOutKernel(best_split_info, leaf_index);
+    if (config_->HasMonotoneConstraint()) {
+      LaunchVectorSplitLeafBoundsKernel(best_split_info, leaf_index, right_leaf_index, vector_leaf_cpu::SplitMonotoneType(
+        train_data_, config_, leaf_best_split_feature_[leaf_index]));
+    }
   }
   #ifdef DEBUG
   CheckSplitValid(leaf_index, right_leaf_index);
@@ -12782,7 +12800,25 @@ void CUDASingleGPUTreeLearner::DebugPrintBynodeSplit(const int leaf, const int i
 
 void CUDASingleGPUTreeLearner::SelectFeatureByNode(const Tree* tree, const int smaller_leaf_index,
                                                    const int larger_leaf_index) {
-  if (select_features_by_node_ && bynode_keyed_) {
+  if (vec_num_targets_ > 1 && !config_->interaction_constraints_vector.empty()) {
+    // the CPU vector learner's masks: keyed by the node, so the order of the searches does not matter
+    for (int role = 0; role < 2; ++role) {
+      const int leaf = role == 0 ? smaller_leaf_index : larger_leaf_index;
+      std::vector<int8_t>& mask = bynode_pair_masks_[role];
+      mask.clear();
+      if (leaf < 0) {
+        continue;
+      }
+      mask.resize(static_cast<size_t>(train_data_->num_features()));
+      col_sampler_.GetByNodeKeyed(bynode_node_key_[leaf], tree->branch_features(leaf), mask.data());
+      if (fp_merge_state_ != nullptr) {
+        for (size_t f = 0; f < mask.size() && f < fp_feature_mask_.size(); ++f) {
+          mask[f] = mask[f] && fp_feature_mask_[f] ? 1 : 0;
+        }
+      }
+    }
+    cuda_best_split_finder_->SetUsedFeatureByNode(bynode_pair_masks_[0], bynode_pair_masks_[1]);
+  } else if (select_features_by_node_ && bynode_keyed_) {
     // cuda_plan key level_bynode_masks: the same keyed masks the level flows draw
     const size_t num_features = static_cast<size_t>(train_data_->num_features());
     bynode_pair_masks_[0].resize(num_features);

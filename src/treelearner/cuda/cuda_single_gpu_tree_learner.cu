@@ -83,6 +83,44 @@ void CUDASingleGPUTreeLearner::LaunchVectorPlaneFanOutKernel(
     config_->use_quantized_grad);
 }
 
+// Monotone constraints: the children's output bounds, per target, from the constrained outputs in the split's payload.
+// The left child keeps the split leaf's index. As in the split search, a target without labels in one child does not
+// tighten the other one's bounds.
+struct VectorPlaneHessians {
+  int8_t plane[16];  // per scored target: the plane with its own Hessian, or -1
+};
+
+__global__ void VectorSplitLeafBoundsKernel(
+  const CUDASplitInfo* split_info, const int left_leaf, const int right_leaf, const int monotone_type,
+  const int num_targets, const int num_scored, const VectorPlaneHessians own, VectorLeafBounds* leaf_bounds) {
+  const int t = static_cast<int>(threadIdx.x);
+  if (t >= num_scored) {
+    return;
+  }
+  const double* payload = split_info->vec_payload;
+  VectorLeafBounds* left = leaf_bounds + static_cast<size_t>(left_leaf) * num_targets + t;
+  VectorLeafBounds* right = leaf_bounds + static_cast<size_t>(right_leaf) * num_targets + t;
+  int type = monotone_type;
+  if (own.plane[t] >= 0) {
+    const double floor = VectorLeafReg::UnlabelledHessian(split_info->left_sum_hessians + split_info->right_sum_hessians);
+    const bool left_unlabelled = payload[kVecLeftSumGradients * num_targets + own.plane[t]] <= floor;
+    const bool right_unlabelled = payload[kVecRightSumGradients * num_targets + own.plane[t]] <= floor;
+    type = left_unlabelled != right_unlabelled ? 0 : type;
+  }
+  left->Split(type, payload[kVecLeftValue * num_targets + t], payload[kVecRightValue * num_targets + t],
+              left, right);
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorSplitLeafBoundsKernel(
+    const CUDASplitInfo* split_info, const int left_leaf, const int right_leaf, const int monotone_type) {
+  VectorPlaneHessians own;
+  CHECK_LE(vec_plane_hessian_.size(), sizeof(own.plane));
+  std::copy(vec_plane_hessian_.begin(), vec_plane_hessian_.end(), own.plane);
+  VectorSplitLeafBoundsKernel<<<1, ((vec_num_targets_ + 31) / 32) * 32>>>(
+    split_info, left_leaf, right_leaf, monotone_type, vec_num_targets_, vec_sketch_targets_, own,
+    cuda_vec_leaf_bounds_.RawData());
+}
+
 // Level-batched plane fan-out: the hybrid prefix's counterpart of
 // VectorPlaneFanOutKernel. Thread i covers plane t of primary slot
 // s = 2 * pair + role (role 0 = smaller, 1 = larger) and writes plane slab
