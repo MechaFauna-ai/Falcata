@@ -31,7 +31,7 @@ Problem MakeProblem(int32_t rows, int64_t groups) {
   return p;
 }
 
-int Run(const Problem& p, const char* metric, int replicates, int threads, double* result, int64_t* counts,
+int RunBootstrap(const Problem& p, const char* metric, int replicates, int threads, double* result, int64_t* counts,
         double* scores) {
   return FLC_PairedGroupBootstrap(p.y.data(), p.a.data(), p.b.data(), p.w.data(), p.group.data(),
                                   static_cast<int32_t>(p.y.size()), metric, replicates, 0.9, 11, 0, 0, threads, result,
@@ -46,8 +46,8 @@ TEST(GroupBootstrap, SameResultForEveryThreadCount) {
     double one[6], many[6];
     int64_t counts[6];
     std::vector<double> scores_one(400), scores_many(400);
-    ASSERT_EQ(0, Run(p, metric, 200, 1, one, counts, scores_one.data())) << FLC_GetLastError();
-    ASSERT_EQ(0, Run(p, metric, 200, 7, many, counts, scores_many.data())) << FLC_GetLastError();
+    ASSERT_EQ(0, RunBootstrap(p, metric, 200, 1, one, counts, scores_one.data())) << FLC_GetLastError();
+    ASSERT_EQ(0, RunBootstrap(p, metric, 200, 7, many, counts, scores_many.data())) << FLC_GetLastError();
     for (int i = 0; i < 6; ++i) {
       EXPECT_EQ(one[i], many[i]);
     }
@@ -61,20 +61,20 @@ TEST(GroupBootstrap, RejectsBadInput) {
   Problem p = MakeProblem(50, 5);
   double result[6];
   int64_t counts[6];
-  EXPECT_EQ(-1, Run(p, "mae", 10, 1, result, counts, nullptr));
-  EXPECT_EQ(-1, Run(p, "rmse", 0, 1, result, counts, nullptr));
+  EXPECT_EQ(-1, RunBootstrap(p, "mae", 10, 1, result, counts, nullptr));
+  EXPECT_EQ(-1, RunBootstrap(p, "rmse", 0, 1, result, counts, nullptr));
   Problem negative = p;
   negative.w[3] = -1.0;
-  EXPECT_EQ(-1, Run(negative, "rmse", 10, 1, result, counts, nullptr));
+  EXPECT_EQ(-1, RunBootstrap(negative, "rmse", 10, 1, result, counts, nullptr));
   Problem single = p;
   single.group.assign(50, 4);
-  EXPECT_EQ(-1, Run(single, "rmse", 10, 1, result, counts, nullptr));
+  EXPECT_EQ(-1, RunBootstrap(single, "rmse", 10, 1, result, counts, nullptr));
   Problem missing = p;
   missing.w[3] = 1.0;
   missing.a[3] = std::nan("");
-  EXPECT_EQ(-1, Run(missing, "rmse", 10, 1, result, counts, nullptr));
+  EXPECT_EQ(-1, RunBootstrap(missing, "rmse", 10, 1, result, counts, nullptr));
   missing.w[3] = 0.0;
-  EXPECT_EQ(0, Run(missing, "rmse", 10, 1, result, counts, nullptr));
+  EXPECT_EQ(0, RunBootstrap(missing, "rmse", 10, 1, result, counts, nullptr));
   EXPECT_TRUE(std::isfinite(result[3]));
 }
 
