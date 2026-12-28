@@ -30,7 +30,7 @@ The **only** keys that can change the trained model are explicitly marked below:
 
 | Model-Affecting Key | Default | Effect When Toggled |
 | --- | --- | --- |
-| `robust_scale` | `on` | Gap-gated outlier-robust gradient scale for `quant_mode=fixedpoint`. Changes the model when outlier clipping triggers. |
+| `robust_scale` | `on` *(auto `off` on rare binary)* | Gap-gated outlier-robust gradient scale for `quant_mode=fixedpoint`. Automatically turned off on `objective=binary` when the rarer class has at most 10% of training rows with weight > 0 unless set explicitly (`robust_scale:on` or `robust_scale:off`). Changes the model when outlier clipping triggers. |
 | `quant_ef` | `on` | Deterministic error-feedback residual carry for `quant_mode=fixedpoint`. Disabling removes residual telescoping. |
 | `nonquant_deterministic` | `off` (set `on` by `deterministic=True`) | Accumulates non-quantized histograms in 64-bit fixed point (run-to-run identical) instead of float atomics. |
 | `nonquant_hist_cost` | `on` | When `nonquant_deterministic=off`, lets the planner choose between fixed-point and float-atomic histograms for speed; the two constructs can differ in last bits. |
@@ -223,7 +223,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `minmax_warp` | `on` | Warp-per-1024-row gradient discretizer min/max reduction. |
 | `const_hess_reads` | `on` | Read row 0's hessian once in discretizer for unweighted constant-hessian objectives. |
 | `const_hess_no_write` | `on` | Skip rewriting constant `1.0f` hessian buffer on subsequent iterations. |
-| `robust_scale` | `on` | Gap-gated outlier-robust gradient scale for `quant_mode=fixedpoint` *(model-affecting)*. |
+| `robust_scale` | `on` *(auto `off` on rare binary)* | Gap-gated outlier-robust gradient scale for `quant_mode=fixedpoint`; auto-disabled on rare binary (`<= 10%` of weighted rows) unless set explicitly *(model-affecting)*. |
 | `robust_scale_async` | `on` | Async PDL-chained histogram/scan kernels for `robust_scale`. |
 | `quant_ef` | `on` | Deterministic error-feedback accumulation for `quant_mode=fixedpoint` *(model-affecting)*. |
 | `discretize_root_sums` | `on` | Fuse root-leaf int64 sums into `DiscretizeGradientsKernel`. |

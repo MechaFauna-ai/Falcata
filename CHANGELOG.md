@@ -28,6 +28,29 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `quant_mode` no longer expose their default `use_quantized_grad=0` in
   `Booster.params`, and a warning is logged when `use_quantized_grad` contradicts
   `quant_mode`, which still wins.
+- **Models change:** on single-machine `objective=binary` when both classes
+  are present and the rarer class has at most 10% of training rows with
+  weight > 0 (counted once per dataset across all rows, not per bag),
+  `quant_mode=fixedpoint` now automatically turns `robust_scale` off, raises
+  auto `quant_bins` from `64` to `256` (capped on CUDA by
+  `floor(2^31 / rows) - 1` from `8,355,968` rows upward; CPU stays at `256`),
+  and enables `quant_train_renew_leaf`, on both CPU and CUDA. Previously the
+  outlier cut clipped rare-class gradients and produced models worse than
+  predicting the base rate (on releases up to 1.4.0 this affected CUDA only;
+  CPU quantized training joins in 1.5.0). Explicit `robust_scale`,
+  `quant_bins`, or `quant_train_renew_leaf` values always win (including across
+  partial `reset_parameter` schedules). Exclusions: one-class data, balanced
+  binary (`> 10%`), multiclass, regression, ranking, `quant_mode=stochastic`,
+  and distributed training (`num_machines > 1` or multi-GPU NCCL, which logs a
+  message when a local shard is rare). Saved model parameters record the
+  configured values (e.g. `num_grad_quant_bins: 64`,
+  `quant_train_renew_leaf: 0`), not the auto-resolved effective values;
+  predictions use the saved leaves. Leaf renewal is skipped under
+  intermediate/advanced/oblivious monotone constraints or monotone constraints
+  with `post_prune_gamma > 0` (retaining strictly monotone quantized leaves).
+  Known limits: weights that vary per row within a class are not covered by
+  row counts, and very unequal class weights with similar row counts can still
+  produce an empty model.
 
 ## [1.5.0] - 2026-12-24
 
@@ -146,11 +169,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   no effect when its family was trained alone or with `batch_mode="by_family"`.
 - Fixed: `early_stopping_min_delta` was ignored for `DiverseEnsemble` families that are
   trained one fold at a time, such as `linear_tree`, and for multiclass.
-- Fixed: with `model_shrink_rate` or `nesterov` and early stopping, the fold models of
-  `DiverseEnsemble` and `Ensemble` did not match their out-of-fold predictions.
+- Fixed: `DaskFalcataClassifier` numbered the classes separately on every worker, so a
+  worker that lacks a class trained on wrong labels, and `eval_y` was not encoded.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
+- Fixed: with `model_shrink_rate` or `nesterov` and early stopping, the fold models of
+  `DiverseEnsemble` and `Ensemble` did not match their out-of-fold predictions.
 - Fixed: on CPU, a booster reset to a smaller `num_leaves` together with a change of
   `extra_trees` or a regularization parameter, and then to a larger `num_leaves`,
   searched some leaves with the old setting.

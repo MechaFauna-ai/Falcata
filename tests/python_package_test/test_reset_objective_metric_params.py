@@ -95,13 +95,23 @@ def test_reset_objective_parameter_on_loaded_model():
     np.testing.assert_array_equal(loaded.predict(x), booster.predict(x))
 
 
+@pytest.mark.parametrize("boosting", ["gbdt", "rf"])
 @pytest.mark.parametrize("objective", ["lambdarank", "rank_xendcg"])
-def test_reset_metric_parameter_keeps_objective_state(objective):
+def test_reset_metric_parameter_keeps_objective_state(boosting, objective):
     rng = np.random.default_rng(5)
     x = rng.normal(size=(600, 4))
     y = np.clip(np.round(x[:, 0] + 1), 0, 3)
     position = np.tile(np.arange(20), 30)
-    params = {**BASE, "objective": objective, "metric": "ndcg", "eval_at": [1, 3], "objective_seed": 4}
+    params = {
+        **BASE,
+        "boosting": boosting,
+        "bagging_freq": 1,
+        "bagging_fraction": 0.7,
+        "objective": objective,
+        "metric": "ndcg",
+        "eval_at": [1, 3],
+        "objective_seed": 4,
+    }
 
     def boosted(reset):
         booster = flc.Booster(params, flc.Dataset(x, y, group=[20] * 30, position=position))
@@ -153,20 +163,43 @@ def test_reset_before_the_first_tree_equals_a_new_booster(boosting):
     np.testing.assert_array_equal(changed.predict(x), fresh.predict(x))
 
 
-def test_rf_trees_after_a_reset_use_the_new_objective():
+@pytest.mark.parametrize("boost_from_average", [False, True])
+def test_rf_trees_after_a_reset_use_the_new_objective(boost_from_average):
     """The trees of a forest do not depend on each other, so the later ones equal those of a forest with this alpha."""
-    params = {"boosting": "rf", "boost_from_average": False}
+    params = {"boosting": "rf", "boost_from_average": boost_from_average}
     changed, x = _forest(params, {3: {"alpha": 0.9}})
     for alpha, part in ((0.5, {"num_iteration": 3}), (0.9, {"start_iteration": 3, "num_iteration": 6})):
         forest, _ = _forest({**params, "alpha": alpha})
         np.testing.assert_allclose(changed.predict(x, **part), forest.predict(x, **part), rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.parametrize("boosting", ["gbdt", "rf", "dart"])
-def test_refused_reset_of_an_objective_parameter_changes_nothing(boosting):
-    params = {"boosting": boosting, "boost_from_average": False}
+@pytest.mark.parametrize(("before", "after"), [(True, False), (False, True)])
+def test_rf_reset_boost_from_average_takes_effect(before, after):
+    changed, x = _forest({"boosting": "rf", "boost_from_average": before}, {0: {"boost_from_average": after}})
+    fresh, _ = _forest({"boosting": "rf", "boost_from_average": after})
+    np.testing.assert_array_equal(changed.predict(x), fresh.predict(x))
+
+
+def test_rf_refused_custom_objective_keeps_previous_objective():
     x, y, _ = _data()
-    boosters = [flc.Booster({**FOREST, **params}, flc.Dataset(x, y)) for _ in range(2)]
+    yb = (y > 0.5).astype(float)
+    params = {**FOREST, "boosting": "rf", "objective": "binary"}
+    boosters = [flc.Booster(params, flc.Dataset(x, yb)) for _ in range(2)]
+    for i in range(6):
+        if i == 3:
+            with pytest.raises(flc.basic.FalcataError, match="custom objective"):
+                boosters[0].reset_parameter({"objective": "none"})
+        for booster in boosters:
+            booster.update()
+    np.testing.assert_array_equal(boosters[0].predict(x), boosters[1].predict(x))
+
+
+@pytest.mark.parametrize("boost_from_average", [False, True])
+@pytest.mark.parametrize("boosting", ["gbdt", "rf", "dart"])
+def test_refused_reset_of_an_objective_parameter_changes_nothing(boosting, boost_from_average):
+    params = {"boosting": boosting, "boost_from_average": boost_from_average}
+    x, y, _ = _data()
+    boosters = [flc.Booster({**FOREST, **params}, flc.Dataset(x, y + 10)) for _ in range(2)]
     for i in range(8):
         if i == 3:  # the wrong number of constraints is noticed only after the new objective is in place
             with pytest.raises(flc.basic.FalcataError, match="monotone_constraints"):

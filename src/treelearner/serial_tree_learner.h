@@ -68,14 +68,30 @@ class SerialTreeLearner: public TreeLearner {
   void ResetTrainingData(const Dataset* train_data,
                          bool is_constant_hessian) override {
     full_train_data_ = train_data;
+    quant_row_mult_.clear();
     ResetTrainingDataInner(train_data, is_constant_hessian, true);
   }
 
   void ResetIsConstantHessian(bool is_constant_hessian) override {
     share_state_->is_constant_hessian = is_constant_hessian;
     if (!IsCUDATreeLearner() && config_->use_quantized_grad) {
-      ConfigureCpuQuantizer(is_constant_hessian, /*preserve_state=*/true);
+      ConfigureCpuQuantizer(is_constant_hessian, /*preserve_state=*/true, /*rescan_labels=*/false);
     }
+  }
+
+  void ResetTrainFieldDependentState() override {
+    if (!IsCUDATreeLearner() && cpu_quantizer_ != nullptr) {
+      cpu_quantizer_->InvalidateRareBinaryCache();
+    }
+  }
+
+  void SetQuantRareClassRowMult(const uint8_t* row_mult, data_size_t num_data) override {
+    if (row_mult != nullptr && num_data > 0) {
+      quant_row_mult_.assign(row_mult, row_mult + num_data);
+    } else {
+      quant_row_mult_.clear();
+    }
+    ResetTrainFieldDependentState();
   }
 
   virtual void ResetTrainingDataInner(const Dataset* train_data,
@@ -582,6 +598,7 @@ class SerialTreeLearner: public TreeLearner {
   uint64_t vec_tree_count_ = 0;
 
   std::unique_ptr<CpuGradientDiscretizer> cpu_quantizer_;
+  std::vector<uint8_t> quant_row_mult_;
   std::vector<score_t> cpu_quant_gradients_;
   std::vector<score_t> cpu_quant_hessians_;
   int next_quant_ef_slot_ = -1;
@@ -590,7 +607,8 @@ class SerialTreeLearner: public TreeLearner {
 
   /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
   int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;
-  void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false);
+  void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false,
+                             bool rescan_labels = true);
   double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const;
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
                                     const score_t* orig_hessians) const;

@@ -630,6 +630,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
                objective_function->GetName());
   }
   train_data_ = train_data;
+  train_data_field_version_ = (train_data_ != nullptr) ? train_data_->field_version() : 0;
   CheckPerFeatureParameters(*config, *train_data_);
   iter_ = 0;
   num_iteration_for_pred_ = 0;
@@ -1350,6 +1351,13 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     }
     KeepStoppedTargets();
   }
+  const uint8_t* eff_mult_for_quant = data_sample_strategy_->host_row_mult();
+  tree_learner_->SetQuantRareClassRowMult(eff_mult_for_quant, eff_mult_for_quant != nullptr ? num_data_ : 0);
+  for (auto& view_learner : feature_view_learners_) {
+    if (view_learner != nullptr) {
+      view_learner->SetQuantRareClassRowMult(eff_mult_for_quant, eff_mult_for_quant != nullptr ? num_data_ : 0);
+    }
+  }
   const bool new_const_hess = GetIsConstHessian(objective_function_);
   if (new_const_hess != is_constant_hessian_) {
     is_constant_hessian_ = new_const_hess;
@@ -1362,6 +1370,13 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
 #ifdef USE_METAL
     metal_multiclass_trainer_.reset();
 #endif
+  } else if (config_ != nullptr && config_->use_quantized_grad) {
+    tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
   }
 }
 
@@ -1464,6 +1479,9 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
           view_cfg->tree_learner, view_cfg->device_type, view_cfg.get(), boosting_on_gpu_));
       // before Init, which sizes the planes and the quantizer by the labels that are missing
       learner->SetLabelMetadata(&train_data_->metadata());
+      if (data_sample_strategy_ != nullptr && data_sample_strategy_->host_row_mult() != nullptr) {
+        learner->SetQuantRareClassRowMult(data_sample_strategy_->host_row_mult(), num_data_);
+      }
       learner->Init(ds, is_constant_hessian_);
       learner->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
       if (!allowed_raw_mask_.empty()) {
@@ -2272,6 +2290,10 @@ void GBDT::RefitTrees(
           train_score_updater_->AddScore(-init_score, tree_id);
         }
       }
+      const double rf_bias = RefitTreeBias(tree_id);
+      if (std::fabs(rf_bias) > kEpsilon) {
+        new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
+      }
       if (new_tree->num_leaves() <= 1 && !new_tree->is_linear()) {
         // the CPU learner skips single-leaf trees, and without their score every later tree repeats the same step
         train_score_updater_->AddScore(new_tree->LeafOutput(0), tree_id);
@@ -2959,8 +2981,11 @@ bool GBDT::SameButLearningRate(const Config& a, const Config& b) {
     }
     return dump;
   };
-  // trees_per_gradient is not part of ToString
-  return a.trees_per_gradient == b.trees_per_gradient && without(a) == without(b);
+  // trees_per_gradient and auto-provenance flags are not part of ToString
+  return a.trees_per_gradient == b.trees_per_gradient &&
+         a.quant_bins_from_auto == b.quant_bins_from_auto &&
+         a.quant_train_renew_leaf_from_auto == b.quant_train_renew_leaf_from_auto &&
+         without(a) == without(b);
 }
 
 void GBDT::ReleaseGrowthSlots() {
@@ -4339,6 +4364,44 @@ double GBDT::GetLowerBoundValue() const {
   return min_value;
 }
 
+double GBDT::ComputeAutomaticInitialScore(int class_id) const {
+  const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+  return ObtainAutomaticInitialScore(objective_function_, class_id, row_mult);
+}
+
+void GBDT::CheckResetObliviousHessians(const Dataset* train_data) const {
+  if (train_data != nullptr) {
+    vector_leaf_cpu::CheckObliviousHessians(ActiveResetConfig(), train_data->metadata());
+  }
+}
+
+void GBDT::ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,
+                                      const Dataset* data, const char* what) {
+  CheckSingleTargetLabels(objective_function, data, what);
+}
+
+void GBDT::ValidateResetOutputTransformCompatibility(const ObjectiveFunction* objective_function) const {
+  if (models_.empty() || objective_function_ == nullptr || objective_function == nullptr) {
+    return;
+  }
+  const auto old_t = objective_function_->DescribeOutputTransform();
+  const auto new_t = objective_function->DescribeOutputTransform();
+  if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+      (new_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+    Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+               "(incompatible leaf output representation)",
+               objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+  }
+  if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
+          (new_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
+      (old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
+       old_t.param != new_t.param)) {
+    Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+               "(distributional family mismatch)",
+               objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+  }
+}
+
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
 #ifdef USE_CUDA
@@ -4362,7 +4425,8 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
   }
   CheckSingleTargetLabels(objective_function, train_data, "training");
-  // Booster has run CheckObliviousHessians with the config that applies after the reset, which config_ need not be yet
+  // here, before the new objective is taken and before its averages are added to the scores
+  CheckResetObliviousHessians(train_data);
   if (train_data != train_data_) {
     // the new training data is scored with every trained tree below, after GBDT has already taken the new
     // objective and data: check up front that every such tree can score a Dataset (trees merged in from a loaded
@@ -4427,22 +4491,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
                  "already has trees");
     }
     if (!models_.empty() && objective_function_ != nullptr) {
-      const auto old_t = objective_function_->DescribeOutputTransform();
-      const auto new_t = objective_function->DescribeOutputTransform();
-      if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
-          (new_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
-        Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
-                   "(incompatible leaf output representation)",
-                   objective_function_->ToString().c_str(), objective_function->ToString().c_str());
-      }
-      if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
-              (new_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
-          (old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
-           old_t.param != new_t.param)) {
-        Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
-                   "(distributional family mismatch)",
-                   objective_function_->ToString().c_str(), objective_function->ToString().c_str());
-      }
+      ValidateResetOutputTransformCompatibility(objective_function);
     }
   }
   // Validate and build replacement FeatureNeutralizer BEFORE committing any training-state
@@ -4498,6 +4547,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   } else {
     class_need_train_.assign(static_cast<size_t>(num_tree_per_iteration_), true);
   }
+  const uint64_t new_field_version = (train_data != nullptr) ? train_data->field_version() : 0;
+  const bool train_fields_changed = !train_data_changed && (new_field_version != train_data_field_version_);
+  train_data_field_version_ = new_field_version;
   is_constant_hessian_ = GetIsConstHessian(objective_function);
 
   // push training metrics
@@ -4567,6 +4619,14 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     tree_learner_->ResetTrainingData(train_data, is_constant_hessian_);
     data_sample_strategy_->ResetSampleConfig(config_.get(), true);
   } else {
+    if (train_fields_changed || objective_spec_changed) {
+      tree_learner_->ResetTrainFieldDependentState();
+      for (auto& view_learner : feature_view_learners_) {
+        if (view_learner != nullptr) {
+          view_learner->ResetTrainFieldDependentState();
+        }
+      }
+    }
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
     for (auto& view_learner : feature_view_learners_) {
       if (view_learner != nullptr) {

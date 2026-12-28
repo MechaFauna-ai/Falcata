@@ -34,6 +34,7 @@
 
 #include <Falcata/cuda/cuda_device_sm.hpp>
 
+#include "../quantized_rare_class.hpp"
 #include "../../boosting/ensemble_imbalance.hpp"
 #include "../../objective/binary_objective.hpp"
 #include "../../objective/cuda/cuda_rank_objective.hpp"
@@ -775,6 +776,9 @@ void CUDAEnsembleTrainer::FinalizeMemberStatsAndInitScore(MemberState* m,
     const data_size_t cnt_pos = static_cast<data_size_t>(st.cnt_pos);
     const data_size_t cnt_neg = static_cast<data_size_t>(st.cnt_neg);
     m->need_train = (cnt_pos > 0 && cnt_neg > 0);
+    const int64_t pos_wpos = static_cast<int64_t>(st.cnt_pos_wpos);
+    const int64_t tot_wpos = pos_wpos + static_cast<int64_t>(st.cnt_neg_wpos);
+    m->rare_binary_labels = IsRareBinaryClassFromCounts(pos_wpos, tot_wpos) ? 1 : 0;
     ComputeBinaryLabelWeights(
         m->config.is_unbalance, static_cast<double>(m->config.scale_pos_weight),
         static_cast<double>(m->config.focal_alpha), cnt_pos, cnt_neg,
@@ -1549,6 +1553,9 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
       m.first_active_row = 0;
     }
     FinalizeMemberStatsAndInitScore(&m, h_init_stats[static_cast<size_t>(s_id)]);
+    if (m.rare_binary_labels >= 0) {
+      m.tree_learner_config_key += "\x1f" "rare_bin=" + std::to_string(static_cast<int>(m.rare_binary_labels));
+    }
     if (obj_kind_ == ObjKind::kMulticlass) {
       const double* cw = h_class_weights.data() + static_cast<size_t>(s_id) * static_cast<size_t>(num_class_);
       double sum_w = 0.0;
@@ -1615,6 +1622,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
     CHECK_NOTNULL(slot0);
     slot0->EnableEnsembleSlot(/*private_column_view=*/true, /*source=*/nullptr);
     slot0->SetMultiGPUEnsembleShard(is_multigpu_shard_, is_shared_gpu_shard_);
+    slot0->SetQuantRareClassOverride(members_[slot0_owner]->rare_binary_labels);
     slot0->Init(train_data_, is_constant_hessian_);
     slot0->PresizeLevelBuffers();
     slot0->EnableMulticlassStream();
@@ -1843,6 +1851,7 @@ int CUDAEnsembleTrainer::EnsureSlots(const int wanted, const int max_slots_cap) 
       CHECK_NOTNULL(slot);
       slot->EnableEnsembleSlot(/*private_column_view=*/true, slots_[0]);
       slot->SetMultiGPUEnsembleShard(is_multigpu_shard_, is_shared_gpu_shard_);
+      slot->SetQuantRareClassOverride(members_[owner]->rare_binary_labels);
       slot->Init(train_data_, is_constant_hessian_);
       slot->PresizeLevelBuffers();
       slot->EnableMulticlassStream();
@@ -2003,6 +2012,7 @@ void CUDAEnsembleTrainer::ConfigureSlotForMember(const int slot_idx, const int m
   if (!use_member_ef_view) {
     slot->RestoreDiscretizerErrorFeedback(m.saved_ef_residuals, stream);
   }
+  slot->SetQuantRareClassOverride(m.rare_binary_labels);
   const bool config_matches =
       (prev_k >= 0 && prev_k < static_cast<int>(members_.size()) &&
        members_[prev_k]->tree_learner_config_key == m.tree_learner_config_key);

@@ -639,6 +639,8 @@ class FalcataModel(_FalcataModelBase):
 
     # columns of the y given to the last fit; a class attribute so that estimators pickled before it existed have it
     _n_targets: int = 1
+    # the classes of a classifier while a Dask worker trains it, whose rows may lack some of them
+    _all_classes: Optional[np.ndarray] = None
 
     def __init__(
         self,
@@ -1267,7 +1269,7 @@ class FalcataModel(_FalcataModelBase):
                     )
                     if valid_class_weight is not None:
                         if isinstance(valid_class_weight, dict) and self._class_map is not None:
-                            valid_class_weight = {self._class_map[k]: v for k, v in valid_class_weight.items()}
+                            valid_class_weight = self._encode_class_weight(valid_class_weight, valid_data[1])
                         valid_class_sample_weight = _FalcataComputeSampleWeight(valid_class_weight, valid_data[1])
                         if valid_weight is None or len(valid_weight) == 0:
                             valid_weight = valid_class_sample_weight
@@ -1380,6 +1382,16 @@ class FalcataModel(_FalcataModelBase):
         for alias in _ConfigAliases.get("objective"):
             objective = self._other_params.get(alias, objective)
         return objective.strip().lower() if isinstance(objective, str) else None
+
+    def _encode_class_weight(self, class_weight: Dict[Any, float], encoded_labels: Any) -> Dict[int, float]:
+        """Give the keys of ``class_weight`` the numbers of their classes."""
+        assert self._class_map is not None
+        encoded = {self._class_map[k]: v for k, v in class_weight.items()}
+        if self._all_classes is not None:
+            # scikit-learn refuses weights of classes that are not in the labels, which this worker may lack
+            present = set(np.unique(encoded_labels).tolist())
+            encoded = {k: v for k, v in encoded.items() if k in present}
+        return encoded
 
     def _check_label_matrix(self, y: Any) -> Optional[np.ndarray]:
         """Return a ``y`` with several columns, or with missing labels the objective skips; None: the usual checks apply."""
@@ -2209,12 +2221,10 @@ soft_labels : bool, optional (default=False)
 """,
     )
 
-    _encodes_eval_labels = True  # False for the part of a Dask model that knows the classes of one worker only
-
     def _encode_eval_labels(self, labels: Any) -> Any:
         """Encode evaluation labels like the training labels and refuse labels that training did not have."""
-        if not self._encodes_eval_labels:
-            return labels
+        if np.size(labels) == 0:
+            return np.empty(0, dtype=np.int64)  # a Dask worker may have no rows of an evaluation set
         encoded = self._le.transform(labels)
         # LabelEncoder converts to the type of the classes first, which cuts "apple" to "a" and 1.5 to 1
         given = np.asarray(labels).ravel()
@@ -2393,11 +2403,11 @@ soft_labels : bool, optional (default=False)
             )
         _FalcataAssertAllFinite(y)
         _FalcataCheckClassificationTargets(y)
-        self._le = _FalcataLabelEncoder().fit(y)
+        self._le = _FalcataLabelEncoder().fit(y if self._all_classes is None else self._all_classes)
         _y = self._le.transform(y)
         self._class_map = dict(zip(self._le.classes_, self._le.transform(self._le.classes_), strict=True))
         if isinstance(self.class_weight, dict):
-            self._class_weight = {self._class_map[k]: v for k, v in self.class_weight.items()}
+            self._class_weight = self._encode_class_weight(self.class_weight, _y)
 
         self._classes = self._le.classes_
         self._n_classes = len(self._classes)  # type: ignore[arg-type]

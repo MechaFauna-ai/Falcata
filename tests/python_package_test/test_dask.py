@@ -1477,6 +1477,158 @@ def test_training_succeeds_when_data_is_dataframe_and_label_is_column_array(task
         assert model.fitted_
 
 
+@pytest.mark.parametrize("names", [[0, 1], [1, 2], [3, 5, 9], ["no", "yes"], ["b", "maybe", "z"]])
+@pytest.mark.parametrize("output", ["array", "dataframe"])
+def test_classifier_uses_the_same_classes_on_every_worker(names, output, cluster):
+    names = np.array(names)
+    n_classes = len(names)
+    rng = np.random.default_rng(0)
+    # sorted by class: no worker has rows of every class
+    codes = np.sort(rng.integers(0, n_classes, 1000))
+    X = np.column_stack([codes + rng.normal(scale=0.3, size=1000), rng.normal(size=1000)])
+    y = names[codes]
+    class_weight = {name: 1.0 + i for i, name in enumerate(names)}
+    eval_class_weight = {name: 3.0 - i for i, name in enumerate(names)}
+    init_score = np.zeros((1000, n_classes)) if n_classes > 2 else np.zeros(1000)
+    # each worker evaluates the same rows, so that its own metric is the metric of all rows
+    X_eval, y_eval = X[::5], y[::5]
+    X_twice, y_twice = np.vstack([X_eval, X_eval]), np.concatenate([y_eval, y_eval])
+    dX, dy = da.from_array(X, chunks=(500, 2)), da.from_array(y, chunks=500)
+    d_init = da.from_array(init_score, chunks=(500, n_classes) if n_classes > 2 else 500)
+    dX_eval, dy_eval = da.from_array(X_twice, chunks=(200, 2)), da.from_array(y_twice, chunks=200)
+    if output == "dataframe":
+        dX, dX_eval = dd.from_dask_array(dX), dd.from_dask_array(dX_eval)
+        dy, dy_eval, d_init = dd.from_dask_array(dy), dd.from_dask_array(dy_eval), dd.from_dask_array(d_init)
+
+    with Client(cluster):
+        model = lgb.DaskFalcataClassifier(
+            n_estimators=20, num_leaves=5, learning_rate=0.3, class_weight=class_weight, time_out=5, verbose=-1
+        )
+        model.fit(dX, dy, init_score=d_init, eval_X=dX_eval, eval_y=dy_eval, eval_class_weight=[eval_class_weight])
+        np.testing.assert_array_equal(model.classes_, names)
+        assert model.n_classes_ == n_classes
+        assert (model.predict(dX).compute() == y).mean() > 0.85
+        local = model.to_local()
+        assert "_all_classes" not in vars(local)
+        proba = local.predict_proba(X_eval)
+        eval_codes = np.searchsorted(names, y_eval)
+        weight = 3.0 - eval_codes
+        expected = np.average(-np.log(proba[np.arange(len(y_eval)), eval_codes]), weights=weight)
+        metric = "multi_logloss" if n_classes > 2 else "binary_logloss"
+        assert model.evals_result_["valid_0"][metric][-1] == pytest.approx(expected, rel=1e-6)
+
+
+def test_classifier_finds_classes_with_empty_eval_chunks_and_empty_worker_eval_set(cluster):
+    rng = np.random.default_rng(0)
+    codes = np.sort(rng.integers(0, 2, 1000))
+    X = pd.DataFrame({"a": codes + rng.normal(scale=0.3, size=1000), "b": rng.normal(size=1000)})
+    y = pd.Series(codes + 3, dtype="int64")
+    dX, dy = dd.from_pandas(X, chunksize=500), dd.from_pandas(y, chunksize=500)
+    # 1) chunks 0 and 1 empty (each worker still gets one non-empty eval chunk via round-robin)
+    dX_eval_partial, dy_eval_partial = (
+        dd.from_pandas(z, npartitions=4).map_partitions(lambda chunk: chunk[chunk.index >= 500]) for z in (X, y)
+    )
+    # 2) chunks 0 and 2 empty (one worker gets zero eval rows total)
+    dX_eval_empty_worker, dy_eval_empty_worker = (
+        dd.from_pandas(z, npartitions=4).map_partitions(
+            lambda chunk: chunk.iloc[0:0] if (len(chunk) > 0 and (chunk.index[0] // 250) % 2 == 0) else chunk
+        )
+        for z in (X, y)
+    )
+    with Client(cluster):
+        for ex, ey in ((dX_eval_partial, dy_eval_partial), (dX_eval_empty_worker, dy_eval_empty_worker)):
+            model = lgb.DaskFalcataClassifier(n_estimators=10, num_leaves=5, time_out=5, verbose=-1)
+            model.fit(dX, dy, eval_X=ex, eval_y=ey)
+            np.testing.assert_array_equal(model.classes_, [3, 4])
+            assert (model.to_local().predict(X) == codes + 3).mean() > 0.85
+
+
+def test_classifier_nullable_int64_labels(cluster):
+    try:
+        lgb.compat._FalcataCheckClassificationTargets(pd.Series([0, 1], dtype="Int64"))
+    except ValueError:
+        pytest.skip("installed scikit-learn/pandas version does not accept nullable Int64 classification targets")
+    rng = np.random.default_rng(0)
+    codes = np.sort(rng.integers(0, 2, 1000))
+    X = pd.DataFrame({"a": codes + rng.normal(scale=0.3, size=1000), "b": rng.normal(size=1000)})
+    y = pd.Series(codes + 3, dtype="Int64")
+    dX, dy = dd.from_pandas(X, chunksize=500), dd.from_pandas(y, chunksize=500)
+    with Client(cluster):
+        model = lgb.DaskFalcataClassifier(n_estimators=10, num_leaves=5, time_out=5, verbose=-1)
+        model.fit(dX, dy, eval_X=dX, eval_y=dy)
+        np.testing.assert_array_equal(model.classes_, [3, 4])
+        assert (model.to_local().predict(X) == codes + 3).mean() > 0.85
+
+
+def test_merge_worker_classes_preserves_precision_and_rejects_mixed_types():
+    _merge_worker_classes = lgb.dask._merge_worker_classes
+
+    # int64 + uint64 around 2**53 must not lose precision via float64 promotion
+    a = np.array([2**53, 2**53 + 1], dtype=np.int64)
+    b = np.array([2**53 + 1, 2**53 + 2], dtype=np.uint64)
+    merged = _merge_worker_classes([a, b])
+    assert merged.dtype == np.int64
+    np.testing.assert_array_equal(merged, [2**53, 2**53 + 1, 2**53 + 2])
+
+    # negative int64 + huge uint64 > 2**63-1 cannot be merged losslessly
+    with pytest.raises(ValueError, match="without losing precision"):
+        _merge_worker_classes([np.array([-1], dtype=np.int64), np.array([2**63 + 5], dtype=np.uint64)])
+
+    # mixing numeric and string worker classes must be refused
+    with pytest.raises(ValueError, match="incompatible label types"):
+        _merge_worker_classes([np.array([1, 2]), np.array(["1", "2"])])
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        _merge_worker_classes([])
+
+
+def test_classifier_refuses_unknown_labels_before_training(cluster):
+    rng = np.random.default_rng(0)
+    X = da.from_array(rng.normal(size=(1000, 2)), chunks=(500, 2))
+    y = np.repeat([1, 2], 500)
+    eval_y = y.copy()
+    eval_y[-1] = 7
+    model = lgb.DaskFalcataClassifier(n_estimators=2, time_out=5, verbose=-1)
+    with Client(cluster):
+        with pytest.raises(ValueError, match="previously unseen labels"):
+            model.fit(X, da.from_array(y, chunks=500), eval_X=X, eval_y=da.from_array(eval_y, chunks=500))
+        # multi-column 2D eval_y must be refused before training starts
+        eval_y_2d = np.column_stack([y == 1, y == 2]).astype(np.int64)
+        with pytest.raises(ValueError, match="1d array"):
+            model.fit(X, da.from_array(y, chunks=500), eval_X=X, eval_y=da.from_array(eval_y_2d, chunks=(500, 2)))
+        with_nan = y.astype(np.float64)
+        with_nan[0] = np.nan
+        with pytest.raises(ValueError, match="NaN"):
+            model.fit(X, da.from_array(with_nan, chunks=500))
+        text = np.repeat(["nan", "yes"], 500)
+        with pytest.raises(ValueError, match="NaN"):
+            model.fit(X, da.from_array(text, chunks=500), eval_X=X, eval_y=da.from_array(with_nan, chunks=500))
+        # unknown class_weight / eval_class_weight keys refused before training starts
+        with pytest.raises(KeyError, match="99"):
+            lgb.DaskFalcataClassifier(n_estimators=2, class_weight={1: 1.0, 99: 2.0}, time_out=5, verbose=-1).fit(
+                X, da.from_array(y, chunks=500)
+            )
+        with pytest.raises(KeyError, match="99"):
+            model.fit(
+                X,
+                da.from_array(y, chunks=500),
+                eval_X=X,
+                eval_y=da.from_array(y, chunks=500),
+                eval_class_weight=[{1: 1.0, 99: 2.0}],
+            )
+        # worker with zero training rows refused before training starts
+        X_df = pd.DataFrame({"a": rng.normal(size=500), "b": rng.normal(size=500)})
+        y_s = pd.Series(np.repeat([1, 2], 250))
+        dX_empty = dd.from_pandas(X_df, npartitions=2).map_partitions(
+            lambda chunk: chunk.iloc[0:0] if (len(chunk) > 0 and chunk.index[0] == 0) else chunk
+        )
+        dy_empty = dd.from_pandas(y_s, npartitions=2).map_partitions(
+            lambda chunk: chunk.iloc[0:0] if (len(chunk) > 0 and chunk.index[0] == 0) else chunk
+        )
+        with pytest.raises(ValueError, match="no training rows"):
+            model.fit(dX_empty, dy_empty)
+
+
 @pytest.mark.parametrize("task", tasks)
 @pytest.mark.parametrize("output", data_output)
 def test_init_score(task, output, cluster, rng):

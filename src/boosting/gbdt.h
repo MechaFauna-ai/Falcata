@@ -288,6 +288,31 @@ class GBDT : public GBDTBase {
   }
 
   /*!
+  * \brief Expose an incoming config to ResetTrainingData and RF::Boosting while Booster::ResetConfig validates
+  *        before ResetConfig commits.
+  */
+  class ScopedPendingResetConfig {
+   public:
+    ScopedPendingResetConfig(GBDT* gbdt, const Config* target_config)
+        : gbdt_(gbdt), prev_(gbdt != nullptr ? gbdt->pending_reset_config_ : nullptr) {
+      if (gbdt_ != nullptr) {
+        gbdt_->pending_reset_config_ = target_config;
+      }
+    }
+    ~ScopedPendingResetConfig() {
+      if (gbdt_ != nullptr) {
+        gbdt_->pending_reset_config_ = prev_;
+      }
+    }
+    ScopedPendingResetConfig(const ScopedPendingResetConfig&) = delete;
+    ScopedPendingResetConfig& operator=(const ScopedPendingResetConfig&) = delete;
+
+   private:
+    GBDT* gbdt_;
+    const Config* prev_;
+  };
+
+  /*!
   * \brief Reset the training data
   * \param train_data New Training data
   * \param objective_function Training objective function
@@ -1628,6 +1653,18 @@ class GBDT : public GBDTBase {
 
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
+  virtual double RefitTreeBias(int /*tree_id*/) const { return 0.0; }
+  double ComputeAutomaticInitialScore(int class_id) const;
+  void CheckResetObliviousHessians(const Dataset* train_data) const;
+  static void ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,
+                                         const Dataset* data, const char* what);
+  void ValidateResetOutputTransformCompatibility(const ObjectiveFunction* objective_function) const;
+  const Config* ActiveResetConfig() const {
+    return (pending_reset_config_ != nullptr) ? pending_reset_config_ : config_.get();
+  }
+
+  /*! \brief Incoming config during Booster::ResetConfig before ResetConfig commits; nullptr otherwise */
+  const Config* pending_reset_config_ = nullptr;
   /*! \brief Number of loaded initial models */
   int num_init_iteration_;
   /*! \brief Feature names */
@@ -1649,6 +1686,7 @@ class GBDT : public GBDTBase {
     return trainable;
   }
   bool is_constant_hessian_ = false;
+  uint64_t train_data_field_version_ = 0;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
   bool need_re_bagging_;
