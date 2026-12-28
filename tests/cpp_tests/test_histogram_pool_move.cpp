@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 #include "../../src/treelearner/feature_histogram.hpp"
@@ -30,6 +31,71 @@ TEST(HistogramPool, MoveOntoCachedDestinationSurvivesEviction) {
   pool.Move(3, 1);
   EXPECT_TRUE(pool.Get(1, &out));
   EXPECT_EQ(out, source);
+}
+
+TEST(HistogramPool, SharedStoreMoveOnDemandAndReLayout) {
+  Falcata::Dataset data(1);
+  Falcata::Config config;
+  auto store = std::make_shared<Falcata::HistogramStore>();
+
+  // Wide member with 4 eager slots and narrow member with 12 on-demand slots.
+  Falcata::HistogramPool wide;
+  Falcata::HistogramPool narrow;
+  wide.ShareStore(store);
+  narrow.ShareStore(store);
+
+  wide.DynamicChangeSize(&data, 64, {}, &config, 4, 4, /*on_demand=*/false);
+  narrow.DynamicChangeSize(&data, 16, {}, &config, 12, 12, /*on_demand=*/true);
+
+  wide.Acquire();
+  ASSERT_EQ(store->buffers.size(), 4u);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(store->buffers[i].size(), 128u);
+  }
+  const uint64_t gen_after_wide = store->generation;
+
+  // On-demand narrow member acquires the store, allocates slots 0 and 9 lazily, and moves 0 <-> 9.
+  narrow.Acquire();
+  ASSERT_EQ(store->buffers.size(), 12u);
+  EXPECT_EQ(store->generation, gen_after_wide);
+  Falcata::FeatureHistogram* h0 = nullptr;
+  Falcata::FeatureHistogram* h9 = nullptr;
+  EXPECT_TRUE(narrow.Get(0, &h0));
+  EXPECT_EQ(store->generation, gen_after_wide);  // slot 0 already >= 32
+  EXPECT_TRUE(narrow.Get(9, &h9));
+  EXPECT_GT(store->generation, gen_after_wide);  // slot 9 grew from 0 to 32
+  EXPECT_EQ(store->buffers[9].size(), 32u);
+  const uint64_t gen_steady = store->generation;
+
+  // Logical Move() must not swap physical store buffers or bump store->generation.
+  narrow.Move(0, 9);
+  EXPECT_EQ(store->generation, gen_steady);
+  EXPECT_EQ(store->buffers[0].size(), 128u);
+  EXPECT_EQ(store->buffers[9].size(), 32u);
+
+  // Re-acquiring wide must NOT grow slot 9 and must keep slots 0..3 at 128.
+  wide.Acquire();
+  EXPECT_EQ(store->generation, gen_steady);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(store->buffers[i].size(), 128u);
+  }
+  EXPECT_EQ(store->buffers[9].size(), 32u);
+
+  // Alternating Move() + Acquire() in steady state must never bump generation again.
+  wide.Move(0, 3);
+  narrow.Acquire();
+  narrow.Move(1, 10);
+  wide.Acquire();
+  EXPECT_EQ(store->generation, gen_steady);
+
+  // ReLayout() to a wider layout must clear attached_ and grow buffers on next Acquire().
+  wide.ReLayout(&data, 96, {}, &config, /*on_demand=*/false);
+  wide.Acquire();
+  EXPECT_GT(store->generation, gen_steady);
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(store->buffers[i].size(), 192u);
+  }
+  EXPECT_EQ(store->buffers[9].size(), 32u);
 }
 
 TEST(FeatureHistogram, SubtractMatchesScalarReferenceBitIdentically) {

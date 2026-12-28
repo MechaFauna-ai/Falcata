@@ -120,6 +120,8 @@ class FeatureHistogram {
   }
 
   hist_t* RawData() { return data_; }
+  /*! \brief Move the histogram to other memory; its contents are then undefined */
+  void SetRawData(hist_t* data) { data_ = data; }
   const hist_t* RawData() const { return data_; }
   const FeatureMetainfo* meta() const { return meta_; }
 
@@ -1269,12 +1271,24 @@ class FeatureHistogram {
   bool is_splittable_ = true;
 };
 
+/*!
+ * \brief Histogram memory shared by the pools of learners that take turns training on one thread.
+ *
+ * A histogram lives no longer than the tree it was built for, so such learners need only one set of buffers, one
+ * buffer per cache slot, each as large as the largest layout among them.
+ */
+struct HistogramStore {
+  std::vector<std::vector<hist_t, Common::AlignmentAllocator<hist_t, kAlignedSize>>> buffers;
+  /*! \brief Counts the reallocations; a pool holding pointers from an older count must take them again */
+  uint64_t generation = 0;
+};
+
 class HistogramPool {
  public:
   /*!
    * \brief Constructor
    */
-  HistogramPool() {
+  HistogramPool() : store_(std::make_shared<HistogramStore>()) {
     cache_size_ = 0;
     total_size_ = 0;
   }
@@ -1379,7 +1393,13 @@ class HistogramPool {
 
     if (cache_size > old_cache_size) {
       pool_.resize(cache_size);
-      data_.resize(cache_size);
+      buffer_slot_.resize(cache_size);
+      for (int i = old_cache_size; i < cache_size; ++i) {
+        buffer_slot_[i] = i;
+      }
+      if (!shared_) {
+        store_->buffers.resize(cache_size);
+      }
     }
     num_features_ = train_data->num_features();
     num_total_bin_ = num_total_bin;
@@ -1390,11 +1410,69 @@ class HistogramPool {
     for (int i = on_demand && is_enough_ ? cache_size : (is_enough_ ? old_cache_size : 0); i < cache_size; ++i) {
       OMP_LOOP_EX_BEGIN();
       if (pool_[i] == nullptr) {
-        AllocateEntry(i);
+        AllocateEntry(i, !shared_);
       }
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+    attached_ = false;
+  }
+
+  /*!
+   * \brief Take the histogram memory from a store shared with other pools. Call before the first DynamicChangeSize.
+   */
+  void ShareStore(std::shared_ptr<HistogramStore> store) {
+    CHECK(pool_.empty());
+    store_ = std::move(store);
+    shared_ = true;
+  }
+
+  /*!
+   * \brief Make the histograms of a shared pool usable for the next tree. Their contents are then undefined, and
+   *        stay this pool's until another pool of the same store calls Acquire().
+   */
+  void Acquire() {
+    if (!shared_ || (attached_ && attached_generation_ == store_->generation)) {
+      return;
+    }
+    const int cache_size = static_cast<int>(pool_.size());
+    const size_t len = static_cast<size_t>(num_total_bin_) * 2;
+    auto& buffers = store_->buffers;
+    if (buffers.size() < pool_.size()) {
+      buffers.resize(pool_.size());
+    }
+    bool grew = false;
+    OMP_INIT_EX();
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(|| : grew)
+    for (int i = 0; i < cache_size; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      if (pool_[i] != nullptr) {
+        auto& buf = buffers[buffer_slot_[i]];
+        if (buf.size() < len) {
+          buf.clear();
+          buf.resize(len);
+          grew = true;
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+    if (grew) {
+      ++store_->generation;
+    }
+    const int num_features = static_cast<int>(feature_metas_.size());
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+    for (int i = 0; i < cache_size; ++i) {
+      if (pool_[i] == nullptr) {
+        continue;
+      }
+      hist_t* base = buffers[buffer_slot_[i]].data();
+      for (int j = 0; j < num_features; ++j) {
+        pool_[i][j].SetRawData(base + offsets_[j] * 2);
+      }
+    }
+    attached_ = true;
+    attached_generation_ = store_->generation;
   }
 
   /*!
@@ -1411,7 +1489,10 @@ class HistogramPool {
     }
     const int total_size = total_size_;
     pool_.clear();
-    data_.clear();
+    buffer_slot_.clear();
+    if (!shared_) {
+      store_->buffers.clear();
+    }
     DynamicChangeSize(train_data, num_total_bin, offsets, config, cache_size, total_size, on_demand);
   }
 
@@ -1472,7 +1553,7 @@ class HistogramPool {
   bool Get(int idx, FeatureHistogram** out) {
     if (is_enough_) {
       if (pool_[idx] == nullptr) {
-        AllocateEntry(idx);
+        AllocateEntry(idx, true);
       }
       *out = pool_[idx].get();
       return true;
@@ -1504,8 +1585,11 @@ class HistogramPool {
    */
   void Move(int src_idx, int dst_idx) {
     if (is_enough_) {
+      if (src_idx == dst_idx) {
+        return;
+      }
       std::swap(pool_[src_idx], pool_[dst_idx]);
-      std::swap(data_[src_idx], data_[dst_idx]);
+      std::swap(buffer_slot_[src_idx], buffer_slot_[dst_idx]);
       return;
     }
     if (mapper_[src_idx] < 0) {
@@ -1541,18 +1625,35 @@ class HistogramPool {
   const std::vector<FeatureMetainfo>& feature_metas() const { return feature_metas_; }
 
  private:
-  void AllocateEntry(int i) {
+  void AllocateEntry(int i, bool attach_buffer) {
     pool_[i].reset(new FeatureHistogram[num_features_]);
-    data_[i].resize(static_cast<size_t>(num_total_bin_) * 2);
+    hist_t* base = nullptr;
+    if (attach_buffer) {
+      const int slot = buffer_slot_[i];
+      const size_t len = static_cast<size_t>(num_total_bin_) * 2;
+      auto& buf = store_->buffers[slot];
+      if (buf.size() < len) {
+        buf.clear();
+        buf.resize(len);
+        if (shared_) {
+          ++store_->generation;
+          attached_generation_ = store_->generation;
+        }
+      }
+      base = buf.data();
+    }
     for (int j = 0; j < num_features_; ++j) {
-      pool_[i][j].Init(data_[i].data() + offsets_[j] * 2, &feature_metas_[j]);
+      // a shared pool without attach_buffer points its histograms at the store in Acquire()
+      pool_[i][j].Init(base != nullptr ? base + offsets_[j] * 2 : nullptr, &feature_metas_[j]);
     }
   }
 
   std::vector<std::unique_ptr<FeatureHistogram[]>> pool_;
-  std::vector<
-      std::vector<hist_t, Common::AlignmentAllocator<hist_t, kAlignedSize>>>
-      data_;
+  std::vector<int> buffer_slot_;
+  std::shared_ptr<HistogramStore> store_;
+  bool shared_ = false;
+  bool attached_ = false;
+  uint64_t attached_generation_ = 0;
   std::vector<FeatureMetainfo> feature_metas_;
   /*! \brief Layout of an entry */
   int num_features_ = 0;
