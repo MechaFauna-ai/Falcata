@@ -35,6 +35,10 @@
 
 namespace Falcata {
 
+namespace vector_leaf_cpu {
+class VectorHistogramBuilder;
+}  // namespace vector_leaf_cpu
+
 using json11_internal_lightgbm::Json;
 
 /*! \brief forward declaration */
@@ -499,6 +503,8 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<int> next_tree_feature_sample_;
   bool has_next_tree_feature_sample_ = false;
   uint64_t vec_sketch_iter_ = 0;
+  /*! \brief Histogram builder of tree_mode=vector_leaf; keeps its buffers from tree to tree */
+  std::unique_ptr<vector_leaf_cpu::VectorHistogramBuilder> vec_hist_builder_;
 
   std::unique_ptr<CpuGradientDiscretizer> cpu_quantizer_;
   std::vector<score_t> cpu_quant_gradients_;
