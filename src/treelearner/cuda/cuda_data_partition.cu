@@ -3750,10 +3750,12 @@ bool CUDADataPartition::UpdateTrainScoreSeqEval(
 
 // Multi-block-per-leaf reduction: each leaf is covered by RENEW_BLOCKS_PER_LEAF
 // blocks so that shallow trees (few leaves) still saturate the GPU. Blocks
-// grid-stride over their leaf's data slice and atomicAdd their partial sum
-// into the (pre-zeroed) leaf buffers. Double summation is not associative, so
-// the reduced value can differ in the last ULPs from the single-block version;
-// this only affects quant_train_renew_leaf runs, which carry no md5 lock.
+// grid-stride over their leaf's data slice in a fixed order and reduce with
+// ShuffleReduceSum. When DETERMINISTIC is true, each block writes its partial
+// sum to a dedicated slot and SumRenewLeafPartialsKernel sums the slots in
+// ascending block index order so results are bit-identical across runs. When
+// DETERMINISTIC is false, blocks atomicAdd directly into the zeroed leaf buffers.
+template <bool DETERMINISTIC>
 __global__ void RenewDiscretizedTreeLeavesKernel(
   const score_t* gradients,
   const score_t* hessians,
@@ -3782,9 +3784,37 @@ __global__ void RenewDiscretizedTreeLeavesKernel(
   __syncthreads();
   sum_hessians = ShuffleReduceSum<double>(sum_hessians, shared_mem_buffer, blockDim.x);
   if (threadIdx.x == 0) {
-    atomicAdd(leaf_grad_stat_buffer + leaf_index, sum_gradients);
-    atomicAdd(leaf_hess_stat_buffer + leaf_index, sum_hessians);
+    if constexpr (DETERMINISTIC) {
+      const size_t slot = static_cast<size_t>(leaf_index) * RENEW_BLOCKS_PER_LEAF + static_cast<size_t>(block_in_leaf);
+      leaf_grad_stat_buffer[slot] = sum_gradients;
+      leaf_hess_stat_buffer[slot] = sum_hessians;
+    } else {
+      atomicAdd(leaf_grad_stat_buffer + leaf_index, sum_gradients);
+      atomicAdd(leaf_hess_stat_buffer + leaf_index, sum_hessians);
+    }
   }
+}
+
+__global__ void SumRenewLeafPartialsKernel(
+  const int num_leaves,
+  const double* __restrict__ partial_grad,
+  const double* __restrict__ partial_hess,
+  double* __restrict__ leaf_grad_stat_buffer,
+  double* __restrict__ leaf_hess_stat_buffer) {
+  const int leaf_index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (leaf_index >= num_leaves) {
+    return;
+  }
+  const size_t base = static_cast<size_t>(leaf_index) * RENEW_BLOCKS_PER_LEAF;
+  double sum_gradients = 0.0;
+  double sum_hessians = 0.0;
+  #pragma unroll
+  for (int block_in_leaf = 0; block_in_leaf < RENEW_BLOCKS_PER_LEAF; ++block_in_leaf) {
+    sum_gradients += partial_grad[base + static_cast<size_t>(block_in_leaf)];
+    sum_hessians += partial_hess[base + static_cast<size_t>(block_in_leaf)];
+  }
+  leaf_grad_stat_buffer[leaf_index] = sum_gradients;
+  leaf_hess_stat_buffer[leaf_index] = sum_hessians;
 }
 
 __global__ void GatherLeafPredKernel(const int* leaf_pred, const size_t stride, const data_size_t num_data, int* out) {
@@ -3804,13 +3834,44 @@ void CUDADataPartition::LaunchGatherLeafPred(const int* cuda_leaf_pred, size_t s
 
 void CUDADataPartition::LaunchReduceLeafGradStat(
   const score_t* gradients, const score_t* hessians,
-  CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const {
+  CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+  bool deterministic) const {
   const int num_leaves = tree->num_leaves();
+  if (num_leaves <= 0) {
+    return;
+  }
+  const int num_blocks = num_leaves * RENEW_BLOCKS_PER_LEAF;
+  if (deterministic) {
+    const size_t stride = static_cast<size_t>(num_leaves) * RENEW_BLOCKS_PER_LEAF;
+    const size_t needed = 2 * stride;
+    if (cuda_renew_leaf_partials_.Size() < needed) {
+      if (cuda_renew_leaf_partials_.Size() > 0) {
+        SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
+      }
+      const size_t alloc_elems = std::max(needed, 2 * static_cast<size_t>(num_leaves_) * RENEW_BLOCKS_PER_LEAF);
+      cuda_renew_leaf_partials_.ResizeDiscard(alloc_elems);
+    }
+    double* partial_grad = cuda_renew_leaf_partials_.RawData();
+    double* partial_hess = partial_grad + stride;
+    RenewDiscretizedTreeLeavesKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
+      gradients,
+      hessians,
+      cuda_data_indices_.RawData(),
+      cuda_leaf_data_start_.RawData(),
+      cuda_leaf_num_data_.RawData(),
+      partial_grad,
+      partial_hess,
+      tree->cuda_leaf_value_ref());
+    constexpr int kSumPartialsBlockSize = 256;
+    const int sum_blocks = (num_leaves + kSumPartialsBlockSize - 1) / kSumPartialsBlockSize;
+    SumRenewLeafPartialsKernel<<<sum_blocks, kSumPartialsBlockSize, 0, exec_stream_>>>(
+      num_leaves, partial_grad, partial_hess, leaf_grad_stat_buffer, leaf_hess_state_buffer);
+    return;
+  }
   // atomicAdd accumulation requires zeroed buffers
   SetCUDAMemoryAsync<double>(leaf_grad_stat_buffer, 0, static_cast<size_t>(num_leaves), exec_stream_, __FILE__, __LINE__);
   SetCUDAMemoryAsync<double>(leaf_hess_state_buffer, 0, static_cast<size_t>(num_leaves), exec_stream_, __FILE__, __LINE__);
-  const int num_blocks = num_leaves * RENEW_BLOCKS_PER_LEAF;
-  RenewDiscretizedTreeLeavesKernel<<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
+  RenewDiscretizedTreeLeavesKernel<false><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
     gradients,
     hessians,
     cuda_data_indices_.RawData(),

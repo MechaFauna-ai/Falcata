@@ -13466,7 +13466,8 @@ void CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves(CUDATree* cuda_tree) {
   cuda_data_partition_->ReduceLeafGradStat(
     gradients_, hessians_, cuda_tree,
     cuda_leaf_gradient_stat_buffer_.RawData(),
-    cuda_leaf_hessian_stat_buffer_.RawData());
+    cuda_leaf_hessian_stat_buffer_.RawData(),
+    config_->deterministic);
   if (nccl_communicator_ != nullptr && cuda_tree->num_leaves() > 0) {
     // ReduceLeafGradStat sums rank-local rows only; all-reduce the exact leaf
     // gradient and hessian sums across ranks so every GPU computes identical global
