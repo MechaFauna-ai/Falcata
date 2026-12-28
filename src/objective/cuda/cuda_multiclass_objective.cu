@@ -10,6 +10,7 @@
 
 #include <algorithm>
 
+#include "cuda_label_mask.hpp"
 #include "cuda_multiclass_objective.hpp"
 #include "cuda_multiclass_objective_common.cuh"
 
@@ -696,6 +697,15 @@ void CUDAMultiLabelBinaryLogloss::LaunchGetGradientsKernel(
           gradients + offset, hessians + offset);
     }
   });
+  LaunchZeroMissingLabelGradients(cuda_label_missing_, 0,
+                                  static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_),
+                                  gradients, hessians, nullptr);
+}
+
+void CUDAMultiLabelBinaryLogloss::ZeroMissingLabelNoise(score_t* gradients) const {
+  LaunchZeroMissingLabelGradients(cuda_label_missing_, 0,
+                                  static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_),
+                                  gradients, gradients, nullptr);
 }
 
 template <bool USE_WEIGHTS>
@@ -743,6 +753,9 @@ void CUDAMultiLabelBinaryLogloss::LaunchSingleTargetCUDAGradient(
     GetSingleTargetGradientsKernel_MultiLabelBinaryLogloss<false><<<num_blocks, kBlockSize, 0, stream>>>(
         target_score, target_labels, nullptr, num_data_, sigmoid_, target_grad, target_hess);
   }
+  LaunchZeroMissingLabelGradients(cuda_label_missing_,
+                                  static_cast<size_t>(target_id) * static_cast<size_t>(num_data_),
+                                  static_cast<size_t>(num_data_), target_grad, target_hess, stream);
 }
 
 const double* CUDAMultiLabelBinaryLogloss::LaunchConvertOutputCUDAKernel(

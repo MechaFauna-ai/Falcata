@@ -782,6 +782,7 @@ void GBDT::OOBLossBefore(const data_size_t* bag, data_size_t bag_cnt) {
 #ifdef USE_CUDA
   if (boosting_on_gpu_) {
     in.label = metadata.cuda_metadata()->cuda_label();
+    in.label_missing = metadata.cuda_metadata()->cuda_label_missing();
     in.weight = metadata.cuda_metadata()->cuda_weights();
     if (cuda_oob_loss_ == nullptr) {
       cuda_oob_loss_.reset(new CUDAOOBLoss());
@@ -791,9 +792,10 @@ void GBDT::OOBLossBefore(const data_size_t* bag, data_size_t bag_cnt) {
   }
 #endif  // USE_CUDA
   in.label = metadata.label();
+  in.label_missing = metadata.label_missing();
   in.weight = metadata.weights();
-  double weight = 0.0;
-  MeasureOOBLoss(in, &oob_loss_before_, &weight);
+  std::vector<double> weights;
+  MeasureOOBLoss(in, &oob_loss_before_, &weights);
 }
 
 void GBDT::OOBLossAfter(bool dropped) {
@@ -807,35 +809,36 @@ void GBDT::OOBLossAfter(bool dropped) {
   }
   in.score = train_score_updater_->score();
   std::vector<double> loss_after;
-  double weight = 0.0;
+  std::vector<double> weights;
 #ifdef USE_CUDA
   if (boosting_on_gpu_) {
     // the trees may have been scored on other streams
     SynchronizeCUDADevice(__FILE__, __LINE__);
     cuda_oob_loss_->Launch(in, true);
-    cuda_oob_loss_->Read(&oob_loss_before_, &loss_after, &weight);
+    cuda_oob_loss_->Read(&oob_loss_before_, &loss_after, &weights);
   } else {
 #endif  // USE_CUDA
-    MeasureOOBLoss(in, &loss_after, &weight);
+    MeasureOOBLoss(in, &loss_after, &weights);
 #ifdef USE_CUDA
   }
 #endif  // USE_CUDA
   const size_t num_targets = in.targets.size();
-  std::vector<double> sums(num_targets + 1);
+  std::vector<double> sums(2 * num_targets);
   for (size_t i = 0; i < num_targets; ++i) {
     // of totals, so that nothing row-sized is kept: only improvements of rounding size (1e-15 of the loss) are lost
     sums[i] = dropped ? 0.0 : oob_loss_before_[i] - loss_after[i];
+    sums[num_targets + i] = weights[i];
   }
-  sums[num_targets] = weight;
   if (Network::num_machines() > 1) {
     sums = Network::GlobalSum(&sums);
   }
-  // false when the bag took every row (or every row of nonzero weight)
-  const bool measured = sums[num_targets] > 0.0;
   bool any_stopped = false;
   for (size_t i = 0; i < num_targets; ++i) {
     const int target = in.targets[i];
-    if (oob_early_stopping_.Add(target, GetCurrentIteration(), measured ? sums[i] / sums[num_targets] : 0.0, measured)) {
+    // false when the bag took every row (or every row with a label and nonzero weight)
+    const bool measured = sums[num_targets + i] > 0.0;
+    if (oob_early_stopping_.Add(target, GetCurrentIteration(), measured ? sums[i] / sums[num_targets + i] : 0.0,
+                                measured)) {
       Log::Info("Output %d stopped at iteration %d: its last %d trees improved the out-of-bag loss by %g on average",
                 target, GetCurrentIteration(), oob_early_stopping_.window(), oob_early_stopping_.WindowMean(target));
       class_need_train_[target] = false;
@@ -1103,6 +1106,8 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
       auto view_cfg = MakeFeatureViewConfig(*config_, i);
       auto learner = std::unique_ptr<TreeLearner>(TreeLearner::CreateTreeLearner(
           view_cfg->tree_learner, view_cfg->device_type, view_cfg.get(), boosting_on_gpu_));
+      // before Init, which sizes the planes and the quantizer by the labels that are missing
+      learner->SetLabelMetadata(&train_data_->metadata());
       learner->Init(ds, is_constant_hessian_);
       learner->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
       if (!allowed_raw_mask_.empty()) {
@@ -1161,6 +1166,8 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
       owner->feature_view_learners_[view_idx] != nullptr) {
     std::swap(owner->tree_learner_, owner->feature_view_learners_[view_idx]);
     swapped_learner = true;
+    // the gradients come from the labels of the training data, not from those of the view
+    owner->tree_learner_->SetLabelMetadata(&orig_train_data->metadata());
   }
 }
 
@@ -1193,6 +1200,10 @@ void GBDT::SyncBaggingToActiveFeatureView() {
   if (config_->data_sample_strategy != std::string("bagging")) {
     return;
   }
+  HandBagToTreeLearner();
+}
+
+void GBDT::HandBagToTreeLearner() {
   const data_size_t bag_cnt = data_sample_strategy_->bag_data_cnt();
   if (bag_cnt >= num_data_) {
     tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
@@ -2069,6 +2080,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       }
       if (config_->langevin) {
         ApplyLangevinNoise(gradients_pointer_);
+        objective_function_->ZeroMissingLabelNoise(gradients_pointer_);
       }
       gradient_batch_left_ = config_->trees_per_gradient;
     }
@@ -3212,6 +3224,7 @@ bool GBDT::VectorTrainOneIter() {
   CheckGradientNormForDivergence(gradients);
   if (config_->langevin) {
     ApplyLangevinNoise(gradients);
+    objective_function_->ZeroMissingLabelNoise(gradients);
   }
 
   // bagging: draw this iteration's row subset and hand it to the tree
@@ -3222,6 +3235,10 @@ bool GBDT::VectorTrainOneIter() {
       gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
       hessians_pointer_ != nullptr ? hessians_pointer_ : hessians_.data());
   SyncBaggingToActiveFeatureView();
+  if (tree_learner_->LabelsChangeHistogramLayout()) {
+    tree_learner_->ResetTrainingData(train_data_, is_constant_hessian_);
+    HandBagToTreeLearner();
+  }
 
   std::unique_ptr<Tree> new_tree;
   if (train_data_->num_features() > 0) {
@@ -3257,6 +3274,7 @@ bool GBDT::VectorTrainOneIter() {
       }
     }
     #endif  // USE_CUDA
+    tree_learner_->SetTrainableTargets(TrainableTargets(objective_function_, leaf_value_dim_));
     new_tree.reset(tree_learner_->Train(gradients, hessians, is_first_tree));
   }
   if (!new_tree) {
@@ -3648,7 +3666,9 @@ std::string GBDT::OutputMetric(int iter) {
             best_iter_[i][j] = iter;
             meet_early_stopping_pairs.emplace_back(i, j);
           } else {
-            if (iter - best_iter_[i][j] >= early_stopping_round_) {
+            // a metric that has only been NaN (a validation set without labels) does not stop training
+            const bool only_nan = std::isnan(cur_score) && best_score_[i][j] == kMinScore;
+            if (!only_nan && iter - best_iter_[i][j] >= early_stopping_round_) {
               ret = best_msg_[i][j];
             }
           }

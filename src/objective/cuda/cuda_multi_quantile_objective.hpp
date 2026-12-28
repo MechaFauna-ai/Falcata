@@ -47,6 +47,8 @@ class CUDAMultiQuantileLoss : public CUDAObjectiveInterface<MultiQuantileLoss> {
       double* leaf_values_vec,
       double* leaf_value_scalar = nullptr) const override;
 
+  void ZeroMissingLabelNoise(score_t* gradients) const override;
+
  protected:
   void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
 
@@ -71,6 +73,7 @@ class CUDAMultiQuantileLoss : public CUDAObjectiveInterface<MultiQuantileLoss> {
       double* leaf_out,
       double* leaf_scalar_out = nullptr) const;
 
+  int num_gpu_ = 1;
   CUDAVector<double> cuda_alphas_;
   mutable CUDAVector<data_size_t> cuda_data_indices_buffer_;
   mutable CUDAVector<double> cuda_residual_buffer_;

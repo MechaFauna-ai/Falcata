@@ -28,8 +28,9 @@ namespace Falcata {
 
 namespace vector_leaf_cpu {
 
-/*! \brief Largest histogram entry: one Hessian plus 16 (sketched) gradients */
-constexpr int kMaxHistEntryWidth = 17;
+/*! \brief Largest histogram entry: one shared Hessian, 16 (sketched) gradients and, with missing labels, up to 16
+ *  Hessians of single targets */
+constexpr int kMaxHistEntryWidth = 33;
 
 /*! \brief Adds rows [0, cnt) of the row-major buffer gh (width doubles per entry) into hist, in row order */
 using AccumulateFn = void (*)(const uint32_t* bins, const score_t* gh, data_size_t cnt, double* hist);

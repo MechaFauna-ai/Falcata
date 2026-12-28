@@ -258,6 +258,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   // with SketchBoost gradient sketching reducing T -> K <= 16 for split scoring
   // and exact full-T GPU leaf refit when K < T or Hessians vary across targets.
   ResolveVectorSketchConfig();
+  vec_num_targets_ = vec_sketch_targets_ + vec_hessian_planes_;
   cuda_smaller_leaf_splits_.reset(new CUDALeafSplits(num_data_));
   cuda_smaller_leaf_splits_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, global_num_data_);
   cuda_smaller_leaf_splits_->Init(config_->use_quantized_grad);
@@ -651,6 +652,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   const data_size_t* leaf_splits_init_indices =
     cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
   cuda_data_partition_->BeforeTrain();
+  ResolveVectorHessianMode();  // the labels, and whether some are missing, may have been replaced
   if (vec_needs_full_refit_) {
     vec_full_gradients_ = gradients_;
     vec_full_hessians_ = hessians_;
@@ -658,6 +660,16 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   } else {
     vec_full_gradients_ = nullptr;
     vec_full_hessians_ = nullptr;
+    vec_plane_scales_.assign(static_cast<size_t>(vec_sketch_targets_), 1.0);
+    vec_plane_hessian_.assign(static_cast<size_t>(vec_sketch_targets_), -1);
+  }
+  if (vec_num_targets_ > 1) {
+    CHECK_EQ(vec_num_targets_, vec_sketch_targets_ + vec_hessian_planes_);
+    if (vec_labels_differ_) {
+      ReportSketchWithMissingLabels(vec_sketch_method_ == VecSketchMethod::kRandomProj);
+    }
+    cuda_best_split_finder_->SetVectorTargets(vec_plane_scales_, vec_plane_hessian_);
+    cuda_best_split_finder_->SetVectorRowHessians(LabelMetadata().label_missing() != nullptr ? hessians_ : nullptr);
   }
 
   #ifdef DEBUG
@@ -845,9 +857,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
         cuda_smaller_leaf_splits_->cuda_sum_of_hessians_buffer(),
         cuda_smaller_leaf_splits_->cuda_sum_of_gradients_hessians_buffer());
       cuda_smaller_leaf_splits_->InitValues(
-        config_->lambda_l1,
+        RootReg(0).lambda_l1,
         config_->lambda_l2,
-        RootMaxDeltaStep(),
+        RootReg(0).max_delta_step,
         reinterpret_cast<const int16_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians()),
         leaf_splits_init_indices,
         cuda_data_partition_->cuda_data_indices(),
@@ -867,17 +879,20 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     } else {
       cuda_gradient_discretizer_->DiscretizeGradients(num_data_, gradients_, hessians_);
       for (int t = 1; t < vec_num_targets_; ++t) {
-        // plane t: target t's gradients at their own scale, plane 0's hessians
+        // plane t: target t's gradients at their own scale, plane 0's hessians. The planes after the scored targets
+        // hold hessians, which must not be clipped as outliers.
+        cuda_gradient_discretizer_->SetRobustScale(fixedpoint_robust_scale_ && t < vec_sketch_targets_);
         cuda_gradient_discretizer_->DiscretizeGradientsForPlane(
           t, num_data_, gradients_ + static_cast<size_t>(t) * num_data_, hessians_);
       }
+      cuda_gradient_discretizer_->SetRobustScale(fixedpoint_robust_scale_);
       set_partition_pack_gh();
       cuda_histogram_constructor_->BeforeTrain(
         reinterpret_cast<const score_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians()), nullptr);
       cuda_smaller_leaf_splits_->InitValues(
-        config_->lambda_l1,
+        RootReg(0).lambda_l1,
         config_->lambda_l2,
-        RootMaxDeltaStep(),
+        RootReg(0).max_delta_step,
         reinterpret_cast<const int16_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians()),
         leaf_splits_init_indices,
         cuda_data_partition_->cuda_data_indices(),
@@ -912,9 +927,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     cuda_histogram_constructor_->SetDetBatchedAllowed(!NonquantDeviceTreeShape());
     cuda_histogram_constructor_->SetCountCodes(CountHistCodesForTree());
     cuda_smaller_leaf_splits_->InitValues(
-      config_->lambda_l1,
+      RootReg(0).lambda_l1,
       config_->lambda_l2,
-      RootMaxDeltaStep(),
+      RootReg(0).max_delta_step,
       gradients_,
       hessians_,
       leaf_splits_init_indices,
@@ -2274,49 +2289,102 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearch(const CUDATree* tree,
 void CUDASingleGPUTreeLearner::ResolveVectorSketchConfig() {
   vec_full_targets_ = (config_->tree_mode == std::string("vector_leaf") &&
                        config_->num_class > 1) ? config_->num_class : 0;
-  vec_num_targets_ = 0;
+  vec_sketch_targets_ = 0;
   vec_sketch_method_ = VecSketchMethod::kNone;
   vec_varying_hessian_ = false;
   vec_needs_full_refit_ = false;
   vec_single_plane_hess_ = false;
+  vec_hessian_group_.clear();
+  vec_hessian_planes_ = 0;
+  vec_target_weights_.clear();
+  if (vec_full_targets_ <= 1) {
+    return;
+  }
+  const std::string sm = config_->ResolvedSketchMethod();
+  if (sm == std::string("none")) {
+    vec_sketch_method_ = VecSketchMethod::kNone;
+    vec_sketch_targets_ = vec_full_targets_;
+  } else if (sm == std::string("top_k")) {
+    vec_sketch_method_ = VecSketchMethod::kTopK;
+    vec_sketch_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
+  } else if (sm == std::string("random_proj")) {
+    vec_sketch_method_ = VecSketchMethod::kRandomProj;
+    vec_sketch_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
+  } else if (sm == std::string("random_sample")) {
+    vec_sketch_method_ = VecSketchMethod::kRandomSample;
+    vec_sketch_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
+  } else {
+    Log::Fatal("Unknown sketch_method=%s.", sm.c_str());
+  }
+  vec_target_weights_ = vector_leaf_cpu::ActiveTargetWeights(config_);
+  vec_hessian_weights_uploaded_ = false;
+  ResolveVectorHessianMode();
+}
+
+void CUDASingleGPUTreeLearner::ResolveVectorHessianMode() {
   if (vec_full_targets_ <= 1) {
     return;
   }
   const std::string& obj = config_->objective;
+  vec_hessian_group_ =
+    vector_leaf_cpu::TargetHessianGroups(config_, LabelMetadata(), vec_full_targets_, vec_target_weights_);
+  vec_labels_differ_ = !vec_hessian_group_.empty();
+  if (config_->sketch_method == std::string("auto") && vec_sketch_method_ != VecSketchMethod::kNone) {
+    const std::string method = config_->ResolvedSketchMethod(vec_labels_differ_);
+    vec_sketch_method_ = method == std::string("top_k") ? VecSketchMethod::kTopK :
+      (method == std::string("random_sample") ? VecSketchMethod::kRandomSample : VecSketchMethod::kRandomProj);
+  }
+  if (vec_sketch_method_ == VecSketchMethod::kRandomProj) {
+    vec_hessian_group_.clear();
+  }
+  vec_hessian_planes_ = vector_leaf_cpu::NumHessianPlanes(vec_hessian_group_, vec_sketch_targets_);
+  // missing labels have Hessian 0, so the targets of a row no longer share one Hessian
   vec_varying_hessian_ = (obj == std::string("multiclass") ||
                           obj == std::string("multiclassova") ||
                           obj == std::string("multi_label") ||
                           obj == std::string("ordinal_cdf") ||
-                          obj == std::string("distributional"));
-  const std::string sm = config_->ResolvedSketchMethod();
-  if (sm == std::string("none")) {
-    vec_sketch_method_ = VecSketchMethod::kNone;
-    vec_num_targets_ = vec_full_targets_;
-  } else if (sm == std::string("top_k")) {
-    vec_sketch_method_ = VecSketchMethod::kTopK;
-    vec_num_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
-  } else if (sm == std::string("random_proj")) {
-    vec_sketch_method_ = VecSketchMethod::kRandomProj;
-    vec_num_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
-  } else if (sm == std::string("random_sample")) {
-    vec_sketch_method_ = VecSketchMethod::kRandomSample;
-    vec_num_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
-  } else {
-    Log::Fatal("Unknown sketch_method=%s.", sm.c_str());
-  }
-  vec_needs_full_refit_ = (vec_sketch_method_ != VecSketchMethod::kNone) || vec_varying_hessian_;
+                          obj == std::string("distributional") ||
+                          (obj == std::string("multi_regression") &&
+                           LabelMetadata().label_missing() != nullptr));
+  vec_needs_full_refit_ = (vec_sketch_method_ != VecSketchMethod::kNone) || vec_varying_hessian_ ||
+                          !vec_target_weights_.empty();
   vec_single_plane_hess_ = vec_varying_hessian_;
+}
+
+bool CUDASingleGPUTreeLearner::LabelsChangeHistogramLayout() {
+  if (cuda_wide_tree_learner_ != nullptr || vec_full_targets_ <= 1) {
+    return false;
+  }
+  ResolveVectorHessianMode();
+  return vec_num_targets_ != vec_sketch_targets_ + vec_hessian_planes_;
+}
+
+void CUDASingleGPUTreeLearner::ResizeVectorPlanes() {
+  vec_num_targets_ = vec_sketch_targets_ + vec_hessian_planes_;
+  cuda_histogram_constructor_->SetNumHistPlanes(vec_num_targets_);
+  vec_plane_structs_.Resize(2 * static_cast<size_t>(vec_num_targets_));
+  vec_root_sum_gradients_.assign(vec_num_targets_, 0.0);
+  vec_root_sum_hessians_.assign(vec_num_targets_, 0.0);
+  if (cuda_gradient_discretizer_ != nullptr) {
+    cuda_gradient_discretizer_->SetNumPlanes(vec_num_targets_);
+    cuda_gradient_discretizer_->SetErrorFeedback(
+      fixedpoint_quant_ && FalcataPlan::Get().quant_ef && vec_sketch_method_ == VecSketchMethod::kNone,
+      vec_num_targets_);
+  }
 }
 
 void CUDASingleGPUTreeLearner::PrepareVectorSketchBeforeTrain(
     const data_size_t* bag_indices, const data_size_t root_num_data) {
   const int T = vec_full_targets_;
-  const int K = vec_num_targets_;
+  const int K = vec_sketch_targets_;
   CHECK_GT(T, 1);
   CHECK_GE(K, 2);
   CHECK_LE(K, 16);
   CHECK_NOTNULL(vec_full_gradients_);
   CHECK_NOTNULL(vec_full_hessians_);
+
+  vec_plane_scales_.assign(static_cast<size_t>(K), 1.0);
+  vec_plane_hessian_.assign(static_cast<size_t>(K), -1);
 
   // 1. Shared Hessian plane for split scoring:
   //    - For varying-Hessian objectives (multiclass, multiclassova, multi_label), compute
@@ -2327,21 +2395,94 @@ void CUDASingleGPUTreeLearner::PrepareVectorSketchBeforeTrain(
     if (cuda_vec_sketch_hessians_.Size() < static_cast<size_t>(num_data_)) {
       cuda_vec_sketch_hessians_.ResizeDiscard(static_cast<size_t>(num_data_));
     }
-    LaunchVectorMeanHessianKernel(vec_full_hessians_, cuda_vec_sketch_hessians_.RawData(), num_data_, T);
+    const double* hessian_weights = nullptr;
+    if (!vec_target_weights_.empty()) {
+      if (!vec_hessian_weights_uploaded_) {
+        double weight_sum = 0.0;
+        for (const double w : vec_target_weights_) {
+          weight_sum += w;
+        }
+        std::vector<double> normalized(vec_target_weights_);
+        for (double& w : normalized) {
+          w /= weight_sum;
+        }
+        cuda_vec_hessian_weights_.InitFromHostVector(normalized);
+        vec_hessian_weights_uploaded_ = true;
+      }
+      hessian_weights = cuda_vec_hessian_weights_.RawDataReadOnly();
+    }
+    LaunchVectorMeanHessianKernel(vec_full_hessians_, hessian_weights, cuda_vec_sketch_hessians_.RawData(),
+                                  num_data_, T);
     hessians_ = cuda_vec_sketch_hessians_.RawData();
   } else {
     hessians_ = vec_full_hessians_;
   }
 
   // 2. Gradient sketching (T -> K <= 16):
-  if (vec_sketch_method_ == VecSketchMethod::kNone) {
+  if (vec_sketch_method_ == VecSketchMethod::kNone && vec_target_weights_.empty() && vec_hessian_planes_ == 0) {
     gradients_ = vec_full_gradients_;
     return;
   }
 
-  const size_t sketch_grad_elems = static_cast<size_t>(K) * static_cast<size_t>(num_data_);
+  const size_t sketch_grad_elems = static_cast<size_t>(K + vec_hessian_planes_) * static_cast<size_t>(num_data_);
   if (cuda_vec_sketch_gradients_.Size() < sketch_grad_elems) {
     cuda_vec_sketch_gradients_.ResizeDiscard(sketch_grad_elems);
+  }
+
+  // Gather the targets in vec_sketch_host_selected_ into the K planes, times sqrt(target_weights) if there are any.
+  // With missing labels, the targets' own Hessians follow (VectorLeafPlan::hessian_group).
+  const auto gather_selected = [this, K]() {
+    if (cuda_vec_selected_targets_.Size() < static_cast<size_t>(K)) {
+      cuda_vec_selected_targets_.ResizeDiscard(static_cast<size_t>(K));
+    }
+    CopyFromHostToCUDADeviceAsync<int>(cuda_vec_selected_targets_.RawData(),
+                                       vec_sketch_host_selected_.data(),
+                                       static_cast<size_t>(K), nullptr, __FILE__, __LINE__);
+    const float* plane_scales = nullptr;
+    if (!vec_target_weights_.empty()) {
+      vec_host_plane_scales_.resize(static_cast<size_t>(K));
+      for (int k = 0; k < K; ++k) {
+        const int t = vec_sketch_host_selected_[static_cast<size_t>(k)];
+        vec_host_plane_scales_[static_cast<size_t>(k)] =
+            static_cast<float>(std::sqrt(vec_target_weights_[static_cast<size_t>(t)]));
+      }
+      if (cuda_vec_plane_scales_.Size() < static_cast<size_t>(K)) {
+        cuda_vec_plane_scales_.ResizeDiscard(static_cast<size_t>(K));
+      }
+      CopyFromHostToCUDADeviceAsync<float>(cuda_vec_plane_scales_.RawData(), vec_host_plane_scales_.data(),
+                                           static_cast<size_t>(K), nullptr, __FILE__, __LINE__);
+      plane_scales = cuda_vec_plane_scales_.RawDataReadOnly();
+      vec_plane_scales_.assign(vec_host_plane_scales_.begin(), vec_host_plane_scales_.end());
+    }
+    LaunchSketchGatherTargetsKernel(vec_full_gradients_, cuda_vec_selected_targets_.RawData(), plane_scales,
+                                    num_data_, K, cuda_vec_sketch_gradients_.RawData());
+    if (vec_hessian_planes_ > 0) {
+      vec_plane_hessian_ = vector_leaf_cpu::AssignHessianPlanes(vec_hessian_group_, vec_hessian_planes_,
+                                                                vec_sketch_host_selected_, &vec_host_hessian_sources_);
+      for (int& plane : vec_plane_hessian_) {
+        plane = plane < 0 ? -1 : K + plane;
+      }
+      for (int& target : vec_host_hessian_sources_) {
+        target = std::max(target, 0);  // nobody reads an unused plane
+      }
+      if (cuda_vec_hessian_sources_.Size() < vec_host_hessian_sources_.size()) {
+        cuda_vec_hessian_sources_.ResizeDiscard(vec_host_hessian_sources_.size());
+      }
+      CopyFromHostToCUDADeviceAsync<int>(cuda_vec_hessian_sources_.RawData(), vec_host_hessian_sources_.data(),
+                                         vec_host_hessian_sources_.size(), nullptr, __FILE__, __LINE__);
+      LaunchSketchGatherTargetsKernel(vec_full_hessians_, cuda_vec_hessian_sources_.RawData(), nullptr, num_data_,
+                                      vec_hessian_planes_,
+                                      cuda_vec_sketch_gradients_.RawData() + static_cast<size_t>(K) * num_data_);
+    }
+  };
+  if (vec_sketch_method_ == VecSketchMethod::kNone) {
+    vec_sketch_host_selected_.resize(static_cast<size_t>(K));
+    for (int t = 0; t < K; ++t) {
+      vec_sketch_host_selected_[static_cast<size_t>(t)] = t;
+    }
+    gather_selected();
+    gradients_ = cuda_vec_sketch_gradients_.RawData();
+    return;
   }
 
   const auto splitmix64 = [](uint64_t* state) -> uint64_t {
@@ -2370,6 +2511,9 @@ void CUDASingleGPUTreeLearner::PrepareVectorSketchBeforeTrain(
     std::vector<double> energies(static_cast<size_t>(T), 0.0);
     CopyFromCUDADeviceToHost<double>(energies.data(), cuda_vec_target_energy_.RawData(),
                                      static_cast<size_t>(T), __FILE__, __LINE__);
+    for (size_t t = 0; t < vec_target_weights_.size(); ++t) {
+      energies[t] *= vec_target_weights_[t];
+    }
     vec_sketch_host_selected_.resize(static_cast<size_t>(T));
     for (int t = 0; t < T; ++t) {
       vec_sketch_host_selected_[static_cast<size_t>(t)] = t;
@@ -2383,34 +2527,12 @@ void CUDASingleGPUTreeLearner::PrepareVectorSketchBeforeTrain(
                       });
     vec_sketch_host_selected_.resize(static_cast<size_t>(K));
     std::sort(vec_sketch_host_selected_.begin(), vec_sketch_host_selected_.end());
-    if (cuda_vec_selected_targets_.Size() < static_cast<size_t>(K)) {
-      cuda_vec_selected_targets_.ResizeDiscard(static_cast<size_t>(K));
-    }
-    CopyFromHostToCUDADeviceAsync<int>(cuda_vec_selected_targets_.RawData(),
-                                       vec_sketch_host_selected_.data(),
-                                       static_cast<size_t>(K), nullptr, __FILE__, __LINE__);
-    LaunchSketchGatherTargetsKernel(vec_full_gradients_, cuda_vec_selected_targets_.RawData(),
-                                    num_data_, K, cuda_vec_sketch_gradients_.RawData());
+    gather_selected();
   } else if (vec_sketch_method_ == VecSketchMethod::kRandomSample) {
-    vec_sketch_host_selected_.resize(static_cast<size_t>(T));
-    for (int t = 0; t < T; ++t) {
-      vec_sketch_host_selected_[static_cast<size_t>(t)] = t;
-    }
-    for (int i = 0; i < K; ++i) {
-      const int j = i + static_cast<int>(splitmix64(&rng_state) % static_cast<uint64_t>(T - i));
-      std::swap(vec_sketch_host_selected_[static_cast<size_t>(i)],
-                vec_sketch_host_selected_[static_cast<size_t>(j)]);
-    }
-    vec_sketch_host_selected_.resize(static_cast<size_t>(K));
-    std::sort(vec_sketch_host_selected_.begin(), vec_sketch_host_selected_.end());
-    if (cuda_vec_selected_targets_.Size() < static_cast<size_t>(K)) {
-      cuda_vec_selected_targets_.ResizeDiscard(static_cast<size_t>(K));
-    }
-    CopyFromHostToCUDADeviceAsync<int>(cuda_vec_selected_targets_.RawData(),
-                                       vec_sketch_host_selected_.data(),
-                                       static_cast<size_t>(K), nullptr, __FILE__, __LINE__);
-    LaunchSketchGatherTargetsKernel(vec_full_gradients_, cuda_vec_selected_targets_.RawData(),
-                                    num_data_, K, cuda_vec_sketch_gradients_.RawData());
+    const std::vector<double> sampling_weights =
+        vector_leaf_cpu::SamplingWeights(vec_target_weights_, trainable_targets_);
+    vec_sketch_host_selected_ = vector_leaf_cpu::SampleSketchTargets(T, K, sampling_weights, &rng_state);
+    gather_selected();
   } else {
     // SketchBoost RandomProjection: Rademacher (+/- 1 / sqrt(K)) T x K matrix.
     // For T >= 2, ensure no column is all-same-sign (which would identically cancel
@@ -2445,6 +2567,12 @@ void CUDASingleGPUTreeLearner::PrepareVectorSketchBeforeTrain(
         }
       }
     }
+    if (!vec_target_weights_.empty()) {
+      for (size_t idx = 0; idx < proj_elems; ++idx) {
+        vec_sketch_host_proj_[idx] *=
+            static_cast<float>(std::sqrt(vec_target_weights_[idx / static_cast<size_t>(K)]));
+      }
+    }
     if (cuda_vec_proj_matrix_.Size() < proj_elems) {
       cuda_vec_proj_matrix_.ResizeDiscard(proj_elems);
     }
@@ -2463,9 +2591,11 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
   CHECK_EQ(tree->leaf_value_dim(), vec_full_targets_);
   CHECK_NOTNULL(vec_full_gradients_);
   CHECK_NOTNULL(vec_full_hessians_);
+  const double refit_min_sum_hessian =
+      vector_leaf_cpu::RefitMinSumHessian(config_, LabelMetadata().label_missing() != nullptr);
   cuda_data_partition_->EnsureLevelPartitioned();
   if (config_->path_smooth > static_cast<double>(kEpsilon)) {
-    RefitFullVectorLeavesSmoothCUDA(tree);
+    RefitFullVectorLeavesSmoothCUDA(tree, refit_min_sum_hessian);
     return;
   }
 #ifdef USE_NCCL
@@ -2495,7 +2625,7 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
         cuda_vec_refit_global_cnt_.RawDataReadOnly(),
         n_leaves, vec_full_targets_,
         config_->lambda_l1, config_->lambda_l2, config_->max_delta_step,
-        config_->min_sum_hessian_in_leaf,
+        refit_min_sum_hessian,
         tree->cuda_leaf_values_vec_ref(),
         tree->cuda_leaf_value_ref());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
@@ -2514,13 +2644,13 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
       config_->lambda_l1,
       config_->lambda_l2,
       config_->max_delta_step,
-      config_->min_sum_hessian_in_leaf,
+      refit_min_sum_hessian,
       tree->cuda_leaf_values_vec_ref(),
       tree->cuda_leaf_value_ref());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
-void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree) {
+void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, const double min_sum_hessian) {
   // path_smooth pulls every node's output toward its parent's, so the leaves need the outputs of the nodes above them.
   // The sums and the walk stay on the device; the host tree, which the caller has completed (exact counts included),
   // supplies the final structure.
@@ -2552,23 +2682,35 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree) {
   }
   CopyFromHostToCUDADevice<int>(cuda_vec_smooth_structure_.RawData(), structure.data(), structure.size(),
                                 __FILE__, __LINE__);
+  // with missing labels every target is smoothed by its own labelled rows (num_gpu > 1 refuses missing labels)
+  const data_size_t* label_count = nullptr;
+  if (vector_leaf_cpu::HasLabelMaskPerTarget(LabelMetadata(), vec_full_targets_, num_data_)) {
+    const size_t num_counts = static_cast<size_t>(num_leaves) * static_cast<size_t>(vec_full_targets_);
+    if (cuda_vec_label_count_.Size() < num_counts) {
+      cuda_vec_label_count_.ResizeDiscard(num_counts);
+    }
+    LaunchVectorLeafLabelCountKernel(LabelMetadata().cuda_metadata()->cuda_label_missing(), num_leaves,
+                                     cuda_vec_label_count_.RawData());
+    label_count = cuda_vec_label_count_.RawDataReadOnly();
+  }
   const size_t scratch_size =
-    std::max<size_t>(static_cast<size_t>(num_leaves - 1) * static_cast<size_t>(vec_full_targets_) * 3, 1);
+    std::max<size_t>(static_cast<size_t>(num_leaves - 1) * static_cast<size_t>(vec_full_targets_) * 4, 1);
   if (cuda_vec_smooth_scratch_.Size() < scratch_size) {
     cuda_vec_smooth_scratch_.ResizeDiscard(scratch_size);
   }
   LaunchVectorSmoothRefitKernel(
     vector_leaf_cpu::MakeSmoothRefit(config_, num_leaves, vec_full_targets_, cuda_vec_smooth_structure_.RawDataReadOnly(),
-                                     cuda_vec_refit_gh_.RawDataReadOnly(), cuda_vec_smooth_scratch_.RawData(),
-                                     tree->cuda_leaf_values_vec_ref()),
+                                     cuda_vec_refit_gh_.RawDataReadOnly(), label_count,
+                                     cuda_vec_smooth_scratch_.RawData(), tree->cuda_leaf_values_vec_ref(),
+                                     min_sum_hessian),
     tree->cuda_leaf_value_ref());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
-  if (vec_num_targets_ > 16) {
+  if (vec_sketch_targets_ > 16) {
     Log::Fatal("tree_mode=vector_leaf supports at most 16 split-finding planes "
-               "(got %d).", vec_num_targets_);
+               "(got %d).", vec_sketch_targets_);
   }
   if (has_categorical_feature_ && config_->cat_random_search > 0) {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
@@ -2617,8 +2759,15 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
   }
 }
 
-double CUDASingleGPUTreeLearner::RootMaxDeltaStep() const {
-  return vec_num_targets_ > 1 ? VectorSearchMaxDeltaStep(config_) : config_->max_delta_step;
+VectorLeafReg CUDASingleGPUTreeLearner::RootReg(const int plane) const {
+  if (vec_num_targets_ <= 1) {
+    return VectorLeafReg{config_->lambda_l1, config_->max_delta_step, config_->path_smooth};
+  }
+  if (plane >= vec_sketch_targets_) {
+    return VectorLeafReg{0.0, 0.0, 0.0};  // a Hessian plane has no output
+  }
+  return VectorLeafReg{config_->lambda_l1, VectorSearchMaxDeltaStep(config_), config_->path_smooth}.ForPlane(
+    vec_plane_scales_[static_cast<size_t>(plane)]);
 }
 
 void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
@@ -2640,9 +2789,9 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
   for (int t = 1; t < num_targets; ++t) {
     if (config_->use_quantized_grad) {
       cuda_smaller_leaf_splits_->InitValues(
-        config_->lambda_l1,
+        RootReg(t).lambda_l1,
         config_->lambda_l2,
-        RootMaxDeltaStep(),
+        RootReg(t).max_delta_step,
         reinterpret_cast<const int16_t*>(
           cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
         leaf_splits_init_indices,
@@ -2657,9 +2806,9 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
         defer_plane_readback);
     } else {
       cuda_smaller_leaf_splits_->InitValues(
-        config_->lambda_l1,
+        RootReg(t).lambda_l1,
         config_->lambda_l2,
-        RootMaxDeltaStep(),
+        RootReg(t).max_delta_step,
         gradients_ + static_cast<size_t>(t) * num_data_,
         VectorPlaneHessianPtr(t),
         leaf_splits_init_indices,
@@ -2673,6 +2822,10 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
     }
     CopyFromCUDADeviceToCUDADeviceAsync<CUDALeafSplitsStruct>(
       planes + t, cuda_smaller_leaf_splits_->GetCUDAStruct(), 1, __FILE__, __LINE__);
+  }
+  if (vec_hessian_planes_ > 0 && config_->path_smooth > static_cast<double>(kEpsilon)) {
+    // InitValues took the shared Hessian; path_smooth pulls the root's children toward these outputs
+    LaunchVectorRootOutputKernel(planes);
   }
   if (num_targets > 1) {
     CopyFromCUDADeviceToCUDADeviceAsync<CUDALeafSplitsStruct>(
@@ -3037,7 +3190,7 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
     cuda_histogram_constructor_->SelectGradientPlane(gradients_, hessians_);
   }
   cuda_best_split_finder_->FindBestSplitsForLevelVector(
-    cuda_hybrid_pair_descs_.RawDataReadOnly(), num_pairs, plane_slab, quant,
+    cuda_hybrid_pair_descs_.RawData(), num_pairs, plane_slab, quant,
     /*gate_on_desc_counts=*/nccl_communicator_ != nullptr);
 }
 
@@ -10040,6 +10193,10 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
   nccl_rs_plan_valid_ = false;
   SerialTreeLearner::ResetTrainingData(train_data, is_constant_hessian);
   CHECK_EQ(num_features_, train_data_->num_features());
+  if (LabelsChangeHistogramLayout()) {
+    ResizeVectorPlanes();
+    cuda_best_split_finder_->InitVectorMode(vec_num_targets_);
+  }
   if (count_hist_cache_ != nullptr) {
     count_hist_cache_->Clear();  // cuda_plan key forest_count_hist: the gradient arrays get other values
   }
@@ -10163,7 +10320,10 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   oblivious_partition_num_leaves_ = 0;
   cuda_data_partition_->EnsureLevelPartitioned();
   const int old_num_leaves = config_->num_leaves;
-  const int old_vec_num_targets = vec_num_targets_;
+  if (vec_full_targets_ > 1) {
+    ResolveVectorHessianMode();  // of the current labels, so that only a changed parameter counts as a change below
+  }
+  const int old_vec_sketch_targets = vec_sketch_targets_;
   const int old_vec_full_targets = vec_full_targets_;
   const VecSketchMethod old_vec_sketch_method = vec_sketch_method_;
   const bool old_vec_varying_hessian = vec_varying_hessian_;
@@ -10174,25 +10334,27 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   if (old_vec_full_targets > 1 || (config_->tree_mode == std::string("vector_leaf") && config_->num_class > 1)) {
     ResolveVectorSketchConfig();
     if (vec_full_targets_ != old_vec_full_targets ||
-        vec_num_targets_ != old_vec_num_targets ||
+        vec_sketch_targets_ != old_vec_sketch_targets ||
         vec_sketch_method_ != old_vec_sketch_method) {
       const int new_full = vec_full_targets_;
-      const int new_planes = vec_num_targets_;
+      const int new_planes = vec_sketch_targets_;
       // Restore prior state before throwing so GBDT::ResetConfig rollback sees consistent state.
       vec_full_targets_ = old_vec_full_targets;
-      vec_num_targets_ = old_vec_num_targets;
+      vec_sketch_targets_ = old_vec_sketch_targets;
       vec_sketch_method_ = old_vec_sketch_method;
       vec_varying_hessian_ = old_vec_varying_hessian;
       vec_needs_full_refit_ = old_vec_needs_full_refit;
       vec_single_plane_hess_ = old_vec_single_plane_hess;
-      const std::string new_method = config->ResolvedSketchMethod();
+      const std::string new_method = config->ResolvedSketchMethod(vec_labels_differ_);
       SerialTreeLearner::ResetConfig(old_config);
+      vec_target_weights_ = vector_leaf_cpu::ActiveTargetWeights(config_);
+      vec_hessian_weights_uploaded_ = false;
       Log::Fatal("Changing vector-leaf target count (%d -> %d), split-finding sketch planes (%d -> %d), "
                  "or sketch_method (%s -> %s) via reset_parameter is not supported on an initialized CUDA tree learner. "
-                 "sketch_method=auto depends on lambda_l1 and max_delta_step: to change those, set sketch_method=%s "
-                 "from the start.",
-                 old_vec_full_targets, new_full, old_vec_num_targets, new_planes,
-                 old_config->ResolvedSketchMethod().c_str(), new_method.c_str(),
+                 "sketch_method=auto depends on lambda_l1, max_delta_step and missing labels: to change those, set "
+                 "sketch_method=%s from the start.",
+                 old_vec_full_targets, new_full, old_vec_sketch_targets, new_planes,
+                 old_config->ResolvedSketchMethod(vec_labels_differ_).c_str(), new_method.c_str(),
                  config->boosting == std::string("rf") ? "random_sample" : "top_k");
     }
   }
@@ -11863,7 +12025,7 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
       std::vector<int> leaf_to_bucket;
       std::vector<std::vector<int>> disjoint_batches;
       cuda_honest_helper_->BuildEstimationRenewalWindows(
-          cuda_tree, nullptr, &est_sorted, &bucket_starts, &bucket_counts, &leaf_to_bucket,
+          cuda_tree, obj, total_num_data != num_data_ ? bag_indices : nullptr, nullptr, &est_sorted, &bucket_starts, &bucket_counts, &leaf_to_bucket,
 #ifdef USE_NCCL
           &disjoint_batches, nccl_communicator_);
 #else

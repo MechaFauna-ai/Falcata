@@ -2590,6 +2590,13 @@ def cv(
                 break
         results = dict(py_results)
 
+    for name, values in results.items():
+        if name.endswith("-mean") and len(values) > 0 and np.isnan(values[0]):  # type: ignore[arg-type,index]
+            _log_warning(
+                f"cv(): '{name}' is NaN, because at least one fold gives NaN. A fold without any label does; "
+                "choose other folds."
+            )
+
     if return_cvbooster:
         results["cvbooster"] = cvbooster
 

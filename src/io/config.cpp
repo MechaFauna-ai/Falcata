@@ -1103,6 +1103,32 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
            obj == std::string("distributional");
   };
 
+  if (!target_weights.empty() && task == TaskType::kTrain) {
+    if (tree_mode != std::string("vector_leaf") || num_class <= 1) {
+      Log::Fatal("target_weights weights the shared splits of multi-target tree_mode=vector_leaf training; "
+                 "with tree_mode=%s and num_class=%d every tree has a single target.",
+                 tree_mode.c_str(), num_class);
+    }
+    if (static_cast<int>(target_weights.size()) != num_class) {
+      Log::Fatal("target_weights needs one value per target: got %zu for num_class=%d.",
+                 target_weights.size(), num_class);
+    }
+    double weight_sum = 0.0;
+    for (const double w : target_weights) {
+      if (!std::isfinite(w) || w < 0.0) {
+        Log::Fatal("target_weights must be finite and >= 0 (got %g).", w);
+      }
+      if (w > 0.0 && (w < 1e-20 || w > 1e20)) {
+        Log::Fatal("target_weights must be 0 or between 1e-20 and 1e20 (got %g): the split search scales "
+                   "single-precision gradients by them.", w);
+      }
+      weight_sum += w;
+    }
+    if (!std::isfinite(weight_sum) || !(weight_sum > 0.0)) {
+      Log::Fatal("target_weights must have a positive finite sum (got %g).", weight_sum);
+    }
+  }
+
   if (tree_mode == std::string("vector_leaf") && task == TaskType::kTrain) {
     const bool multi_target = is_vector_leaf_multi_obj(objective) && num_class > 1;
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
@@ -1220,13 +1246,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Warning("sketch_method=top_k with boosting=rf picks nearly the same targets for every tree, because a "
                      "forest's gradients do not change between trees: the other targets do not shape any split. Use "
                      "sketch_method=random_proj or random_sample.");
-      }
-      // The trees of a forest are independent: they cannot make up for a start at zero.
-      if (boost_from_average && objective == std::string("multi_regression") && boosting != std::string("rf")) {
-        // Keep historical multi_regression vector-leaf default (trees fit means directly).
-        Log::Warning("boost_from_average is disabled for vector-leaf "
-                     "multi_regression training.");
-        boost_from_average = false;
       }
     }
   }

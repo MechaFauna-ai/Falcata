@@ -12,6 +12,7 @@
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/falcata_plan.h>
+#include <Falcata/utils/label_mask.h>
 
 #include <algorithm>
 #include <vector>
@@ -2106,7 +2107,9 @@ void CUDASingleGPUTreeLearner::LaunchNCCLReducePairBestSplits(
 
 // ---- SketchBoost & multi-output vector-leaf kernels ----
 
+// target_weights (normalized to sum 1) weight the mean; nullptr gives the plain mean.
 __global__ void VectorMeanHessianKernel(const score_t* __restrict__ full_hessians,
+                                        const double* __restrict__ target_weights,
                                         score_t* __restrict__ out_mean_hessian,
                                         const data_size_t num_data,
                                         const int num_targets) {
@@ -2117,9 +2120,10 @@ __global__ void VectorMeanHessianKernel(const score_t* __restrict__ full_hessian
   const size_t stride = static_cast<size_t>(num_data);
   double sum_h = 0.0;
   for (int t = 0; t < num_targets; ++t) {
-    sum_h += static_cast<double>(full_hessians[static_cast<size_t>(t) * stride + static_cast<size_t>(row)]);
+    const double h = static_cast<double>(full_hessians[static_cast<size_t>(t) * stride + static_cast<size_t>(row)]);
+    sum_h += (target_weights == nullptr) ? h : target_weights[t] * h;
   }
-  const double mean_h = sum_h / static_cast<double>(num_targets);
+  const double mean_h = (target_weights == nullptr) ? sum_h / static_cast<double>(num_targets) : sum_h;
   out_mean_hessian[row] =
       (sum_h > 0.0) ? static_cast<score_t>(fmax(static_cast<double>(kEpsilon), mean_h)) : static_cast<score_t>(0.0);
 }
@@ -2150,6 +2154,7 @@ __global__ void SketchTargetEnergyKernel(const score_t* __restrict__ full_gradie
 
 __global__ void SketchGatherTargetsKernel(const score_t* __restrict__ full_gradients,
                                           const int* __restrict__ selected_targets,
+                                          const float* __restrict__ plane_scales,
                                           const data_size_t num_data,
                                           const int num_sketch,
                                           score_t* __restrict__ out_sketch_grad) {
@@ -2163,8 +2168,9 @@ __global__ void SketchGatherTargetsKernel(const score_t* __restrict__ full_gradi
   }
   const int t = selected_targets[k];
   const size_t stride = static_cast<size_t>(num_data);
+  const score_t g = full_gradients[static_cast<size_t>(t) * stride + static_cast<size_t>(row)];
   out_sketch_grad[static_cast<size_t>(k) * stride + static_cast<size_t>(row)] =
-      full_gradients[static_cast<size_t>(t) * stride + static_cast<size_t>(row)];
+      (plane_scales == nullptr) ? g : g * plane_scales[k];
 }
 
 // SketchBoost random projection: each thread owns one row and accumulates all K <= 16
@@ -2300,12 +2306,12 @@ __global__ void VectorRefitFullLeafValuesKernel(
 }
 
 void CUDASingleGPUTreeLearner::LaunchVectorMeanHessianKernel(
-    const score_t* full_hessians, score_t* out_mean_hessian,
+    const score_t* full_hessians, const double* target_weights, score_t* out_mean_hessian,
     const data_size_t num_data, const int num_targets) {
   if (num_data <= 0 || num_targets <= 0) return;
   const int block = 256;
   const int grid = CUDABlockCount(num_data, block);
-  VectorMeanHessianKernel<<<grid, block>>>(full_hessians, out_mean_hessian, num_data, num_targets);
+  VectorMeanHessianKernel<<<grid, block>>>(full_hessians, target_weights, out_mean_hessian, num_data, num_targets);
 }
 
 void CUDASingleGPUTreeLearner::LaunchSketchTargetEnergyKernel(
@@ -2319,13 +2325,14 @@ void CUDASingleGPUTreeLearner::LaunchSketchTargetEnergyKernel(
 }
 
 void CUDASingleGPUTreeLearner::LaunchSketchGatherTargetsKernel(
-    const score_t* full_gradients, const int* selected_targets,
+    const score_t* full_gradients, const int* selected_targets, const float* plane_scales,
     const data_size_t num_data, const int num_sketch, score_t* out_sketch_grad) {
   if (num_data <= 0 || num_sketch <= 0) return;
   const int block = 256;
   const dim3 grid(static_cast<unsigned int>(CUDABlockCount(num_data, block)),
                   static_cast<unsigned int>(num_sketch));
-  SketchGatherTargetsKernel<<<grid, block>>>(full_gradients, selected_targets, num_data, num_sketch, out_sketch_grad);
+  SketchGatherTargetsKernel<<<grid, block>>>(full_gradients, selected_targets, plane_scales, num_data, num_sketch,
+                                             out_sketch_grad);
 }
 
 void CUDASingleGPUTreeLearner::LaunchSketchRandomProjKernel(
@@ -2469,6 +2476,60 @@ void CUDASingleGPUTreeLearner::LaunchVectorRefitApplyLeafValuesKernel(
       gh_sums, global_leaf_num_data, num_leaves, num_targets,
       lambda_l1, lambda_l2, max_delta_step, min_sum_hessian_in_leaf,
       out_leaf_values_vec, out_leaf_value_scalar);
+}
+
+// The root's output for each target with a Hessian plane of its own.
+__global__ void VectorRootOutputKernel(CUDALeafSplitsStruct* planes, const int target, const int hessian_plane,
+                                       const VectorLeafReg reg, const double lambda_l2) {
+  const double floor = VectorLeafReg::UnlabelledHessian(planes[0].sum_of_hessians);
+  planes[target].leaf_value = reg.OutputOrUnlabelled(
+    planes[target].sum_of_gradients, planes[hessian_plane].sum_of_gradients, floor, lambda_l2, 1, 0.0);
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorRootOutputKernel(CUDALeafSplitsStruct* planes) {
+  for (int k = 0; k < vec_sketch_targets_; ++k) {
+    if (vec_plane_hessian_[static_cast<size_t>(k)] >= 0) {
+      VectorLeafReg reg = RootReg(k);
+      reg.path_smooth = 0.0;  // nothing smooths the root
+      VectorRootOutputKernel<<<1, 1>>>(planes, k, vec_plane_hessian_[static_cast<size_t>(k)], reg, config_->lambda_l2);
+    }
+  }
+}
+
+// Rows of each leaf with a label for each target: [leaf][target], with label bits [target][row].
+__global__ void VectorLeafLabelCountKernel(
+    const uint32_t* __restrict__ label_missing,
+    const data_size_t* __restrict__ data_indices,
+    const data_size_t* __restrict__ leaf_data_start,
+    const data_size_t* __restrict__ leaf_num_data,
+    const data_size_t num_data,
+    const int num_targets,
+    data_size_t* __restrict__ out_label_count) {
+  __shared__ data_size_t shared_count[WARPSIZE];
+  const int leaf = static_cast<int>(blockIdx.x);
+  const data_size_t start = leaf_data_start[leaf];
+  const data_size_t cnt = leaf_num_data[leaf];
+  for (int t = static_cast<int>(blockIdx.y); t < num_targets; t += static_cast<int>(gridDim.y)) {
+    const size_t offset = static_cast<size_t>(t) * static_cast<size_t>(num_data);
+    data_size_t local = 0;
+    for (data_size_t j = static_cast<data_size_t>(threadIdx.x); j < cnt; j += static_cast<data_size_t>(blockDim.x)) {
+      local += IsLabelMissing(label_missing, offset + static_cast<size_t>(data_indices[start + j])) ? 0 : 1;
+    }
+    const data_size_t labelled = ShuffleReduceSum<data_size_t>(local, shared_count, blockDim.x);
+    if (threadIdx.x == 0) {
+      out_label_count[static_cast<size_t>(leaf) * static_cast<size_t>(num_targets) + static_cast<size_t>(t)] = labelled;
+    }
+    __syncthreads();
+  }
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorLeafLabelCountKernel(
+    const uint32_t* label_missing, const int num_leaves, data_size_t* out_label_count) {
+  const dim3 grid(static_cast<unsigned int>(num_leaves),
+                  static_cast<unsigned int>(std::min(vec_full_targets_, 65535)));
+  VectorLeafLabelCountKernel<<<grid, 256>>>(
+      label_missing, cuda_data_partition_->cuda_data_indices(), cuda_data_partition_->cuda_leaf_data_start(),
+      cuda_data_partition_->cuda_leaf_num_data(), num_data_, vec_full_targets_, out_label_count);
 }
 
 __global__ void VectorSmoothRefitKernel(const VectorLeafSmoothRefit refit, double* leaf_value_scalar) {

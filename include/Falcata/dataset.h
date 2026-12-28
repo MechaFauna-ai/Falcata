@@ -13,6 +13,7 @@
 #include <Falcata/train_share_states.h>
 #include <Falcata/utils/byte_buffer.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/random.h>
 #include <Falcata/utils/text_reader.h>
@@ -240,16 +241,40 @@ class Metadata {
     // as SetLabel: a NaN label is 0, +-inf is clamped (the text loaders set labels one by one)
     if (!std::isfinite(static_cast<double>(value))) {
       has_non_finite_label_.store(1, std::memory_order_relaxed);
-      if (std::isnan(static_cast<double>(value))) {
-        RecordNaNLabelAt(idx);
-      } else if (has_nan_label()) {
-        ClearNaNLabelAt(idx);
-      }
-    } else if (has_nan_label()) {
-      ClearNaNLabelAt(idx);
     }
     label_[idx] = Common::AvoidInf(value);
+    if (has_non_finite_label()) {  // atomic: rows are set in parallel
+      MarkLabelMissing(static_cast<size_t>(idx), std::isnan(value));
+    }
   }
+
+  /*!
+   * \brief Bitmask of the labels given as NaN, bit [target * num_data + row] (IsLabelMissing), or nullptr if no
+   *        label was NaN. label() holds 0 there; the multi-target objectives and metrics leave these labels out.
+   *        A subset keeps the mask even if none of its labels is missing, so all shards and bags of a Dataset train in
+   *        the same mode; see DropEmptyLabelMask.
+   */
+  inline const uint32_t* label_missing() const {
+    return label_missing_.empty() ? nullptr : label_missing_.data();
+  }
+
+  /*!
+   * \brief For each of num_targets targets, the first target that misses its labels in the same rows. Empty if no label
+   *        is missing or the labels are not num_targets per row. Computed once and kept until the labels change.
+   */
+  std::vector<int> TargetsWithSameMissingRows(int num_targets) const;
+
+  /*! \brief Drop the mask if no label is missing: for a subset that is a training or validation set of its own */
+  void DropEmptyLabelMask();
+
+  /*!
+   * \brief Take over the labels (and missing labels) of rows [start, start + num_data) of fullset, if they differ
+   * \return True if they did
+   */
+  bool SyncLabels(const Metadata& fullset, data_size_t start);
+
+  /*! \brief label(), but with NaN at the missing labels of a multi-target label matrix (what the user gave) */
+  const label_t* LabelWithMissing() const;
 
   /*!
   * \brief Set Weight for one record
@@ -268,23 +293,16 @@ class Metadata {
   inline bool has_non_finite_label() const { return has_non_finite_label_.load(std::memory_order_relaxed) != 0; }
 
   /*! \brief True if any ingested label was NaN before AvoidInf sanitization. */
-  inline bool has_nan_label() const { return has_nan_label_.load(std::memory_order_relaxed) != 0; }
+  inline bool has_nan_label() const { return first_nan_label_row() >= 0; }
 
-  /*! \brief Zero-based row index of the first ingested NaN label, or -1 if none. */
-  inline data_size_t first_nan_label_row() const {
-    return first_nan_label_row_.load(std::memory_order_relaxed);
-  }
+  /*! \brief Zero-based index of the first row with a NaN label in any target, or -1 if none. Scans label_missing(). */
+  data_size_t first_nan_label_row() const;
 
   /*! \brief Fatal if any label is NaN, naming the first row containing a NaN label. */
   inline void CheckNoNaNLabels(const char* kind, const char* name) const {
-    if (has_nan_label()) {
-      const data_size_t row = first_nan_label_row();
-      if (row >= 0) {
-        Log::Fatal("Label contains NaN at row %d, which is not supported by %s '%s'.",
-                   row, kind, name);
-      } else {
-        Log::Fatal("Label contains NaN, which is not supported by %s '%s'.", kind, name);
-      }
+    const data_size_t row = first_nan_label_row();
+    if (row >= 0) {
+      Log::Fatal("Label contains NaN at row %d, which is not supported by %s '%s'.", row, kind, name);
     }
   }
 
@@ -292,12 +310,11 @@ class Metadata {
   struct StashedLabel {
     std::vector<label_t> label;
     int has_non_finite = 0;
-    int has_nan = 0;
-    data_size_t first_nan_row = -1;
-    std::vector<int64_t> nan_indices;
+    std::vector<uint32_t> label_missing;
     #ifdef USE_CUDA
     const CUDAMetadata* cuda_owner = nullptr;
     CUDAVector<label_t> cuda_label;
+    CUDAVector<uint32_t> cuda_label_missing;
     #endif  // USE_CUDA
   };
 
@@ -534,6 +551,10 @@ class Metadata {
   void CalculateQueryWeights();
   /*! \brief Calculate query boundaries from queries */
   void CalculateQueryBoundaries();
+  /*! \brief True if a label that SaveBinaryToFile writes (the first num_data) is missing */
+  bool SavesLabelMask() const;
+  /*! \brief Set or clear one bit of the missing-label mask, creating it on the first missing label */
+  void MarkLabelMissing(size_t index, bool missing);
   /*! \brief Insert labels at the given index */
   void InsertLabels(const label_t* labels, data_size_t start_index, data_size_t len);
   /*! \brief Set labels from pointers to the first element and the end of an iterator. */
@@ -572,6 +593,22 @@ class Metadata {
   std::vector<label_t> label_;
   /*! \brief Optional upper label bounds for interval/right-censored survival targets */
   std::vector<label_t> label_upper_bound_;
+  /*! \brief Bitmask of the labels given as NaN (see label_missing()); empty when there are none */
+  std::vector<uint32_t> label_missing_;
+  /*! \brief Lazily built result of LabelWithMissing() */
+  mutable std::vector<label_t> label_with_missing_;
+  /*! \brief Lazily built result of TargetsWithSameMissingRows() */
+  mutable std::vector<int> same_missing_rows_;
+  /*! \brief Guards the allocation of label_missing_ in the row-wise setters, and what is lazily built from it */
+  mutable std::mutex label_missing_mutex_;
+  /*! \brief The row-wise setters have found label_missing_ allocated, so they need no lock */
+  std::atomic<bool> label_mask_allocated_{false};
+  /*! \brief To call whenever label_ or label_missing_ is replaced */
+  void ForgetDerivedLabels() {
+    label_with_missing_.clear();
+    same_missing_rows_.clear();
+    label_mask_allocated_.store(false, std::memory_order_relaxed);
+  }
   /*! \brief Weights data */
   std::vector<label_t> weights_;
   /*! \brief Positions data */
@@ -602,13 +639,7 @@ class Metadata {
   bool position_load_from_file_;
   bool query_load_from_file_;
   bool init_score_load_from_file_;
-  void RecordNaNLabelAt(data_size_t idx);
-  void ClearNaNLabelAt(data_size_t idx);
-
   std::atomic<int> has_non_finite_label_{0};
-  std::atomic<int> has_nan_label_{0};
-  std::atomic<data_size_t> first_nan_label_row_{-1};
-  std::vector<int64_t> nan_label_indices_;
   std::atomic<int> has_non_finite_weight_{0};
   #ifdef USE_CUDA
   std::unique_ptr<CUDAMetadata> cuda_metadata_;

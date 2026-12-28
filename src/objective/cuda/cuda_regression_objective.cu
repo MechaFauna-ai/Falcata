@@ -20,6 +20,7 @@
 #include <type_traits>
 
 #include "../../treelearner/cuda/cuda_pdl_launch.hpp"
+#include "cuda_label_mask.hpp"
 #include "cuda_lean_fp64.cuh"
 
 namespace Falcata {
@@ -595,11 +596,13 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
     return;
   }
   const int num_blocks = MultiTargetRowBlocks(num_data_, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
-  const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training;
+  // the fused range would include the gradients of missing labels, which are zeroed below
+  const bool fuse_minmax = FalcataPlan::Get().grad_minmax_fuse && FalcataPlan::Get().quant_training &&
+    cuda_label_missing_ == nullptr;
   score_t* mm = fuse_minmax ? PreparePrecomputedGradMinMax(gradients, hessians, num_data_, num_blocks, num_target_)
                             : nullptr;
-  // unweighted: the hessians are constant, and need writing once
-  const bool skip_hess = cuda_weights_ == nullptr && SkipConstantHessianWrite(
+  // unweighted without missing labels: the hessians are constant, and need writing once
+  const bool skip_hess = cuda_weights_ == nullptr && cuda_label_missing_ == nullptr && SkipConstantHessianWrite(
       hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_));
   // one launch over all targets, or one per run of targets that still train (SetActiveTargets)
   active_targets_.ForEachRun(num_target_, [&](const int first, const int num_target) {
@@ -635,6 +638,15 @@ void CUDAMultiRegressionL2::LaunchGetGradientsKernel(const double* score, score_
       }
     }
   });
+  LaunchZeroMissingLabelGradients(cuda_label_missing_, 0,
+                                  static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_),
+                                  gradients, hessians, nullptr);
+}
+
+void CUDAMultiRegressionL2::ZeroMissingLabelNoise(score_t* gradients) const {
+  LaunchZeroMissingLabelGradients(cuda_label_missing_, 0,
+                                  static_cast<size_t>(num_data_) * static_cast<size_t>(num_target_),
+                                  gradients, gradients, nullptr);
 }
 
 template <bool USE_WEIGHT, bool WRITE_HESS>
@@ -671,13 +683,15 @@ void CUDAMultiRegressionL2::LaunchSingleTargetCUDAGradient(
   if (cuda_weights_ != nullptr) {
     GetSingleTargetGradientsKernel_MultiRegressionL2<true, true><<<num_blocks, kBlockSize, 0, stream>>>(
         target_score, target_labels, cuda_weights_, num_data_, target_grad, target_hess);
-  } else if (write_hess) {
+  } else if (write_hess || cuda_label_missing_ != nullptr) {
     GetSingleTargetGradientsKernel_MultiRegressionL2<false, true><<<num_blocks, kBlockSize, 0, stream>>>(
         target_score, target_labels, nullptr, num_data_, target_grad, target_hess);
   } else {
     GetSingleTargetGradientsKernel_MultiRegressionL2<false, false><<<num_blocks, kBlockSize, 0, stream>>>(
         target_score, target_labels, nullptr, num_data_, target_grad, target_hess);
   }
+  LaunchZeroMissingLabelGradients(cuda_label_missing_, MultiTargetElementIndex(target_id, num_data_, 0),
+                                  static_cast<size_t>(num_data_), target_grad, target_hess, stream);
 }
 
 

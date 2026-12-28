@@ -889,7 +889,8 @@ FALCATA_C_EXPORT int FLC_DatasetSetFieldFromArrowStream(DatasetHandle handle,
 /*!
  * \brief Get info vector from dataset.
  * \param handle Handle of dataset
- * \param field_name Field name, can be \a label, \a label_upper_bound, \a weight, \a init_score, \a group, \a position, \a era, \a constraint_group
+ * \param field_name Field name, can be \a label, \a label_matrix, \a label_upper_bound, \a weight, \a init_score, \a group, \a position, \a era, \a constraint_group.
+ *        \a label has one value per row (the first target of a multi-target label). \a label_matrix has every target, column-major, with NaN for missing labels
  * \param[out] out_len Used to set result length
  * \param[out] out_ptr Pointer to the result
  * \param[out] out_type Type of result pointer, can be ``C_API_DTYPE_INT32``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``

@@ -7,6 +7,9 @@
 #ifdef USE_CUDA
 
 #include <Falcata/cuda/cuda_algorithms.hpp>
+#include <Falcata/utils/label_mask.h>
+
+#include <type_traits>
 
 #include "cuda_multiclass_metric.hpp"
 
@@ -293,10 +296,10 @@ __global__ void __launch_bounds__(MULTICLASS_EVAL_BLOCK_SIZE) EvalMultiErrorSoft
   }
 }
 
-template <bool USE_WEIGHTS>
+template <bool USE_WEIGHTS, bool MASKED>
 __global__ void __launch_bounds__(MULTICLASS_EVAL_BLOCK_SIZE) EvalMultiRMSEKernel(
     const data_size_t num_data, const int num_class, const label_t* labels, const label_t* weights,
-    const double* scores, double* reduce_block_buffer) {
+    const uint32_t* label_missing, const double* scores, double* reduce_block_buffer) {
   __shared__ double shared_mem_buffer[WARPSIZE];
   const data_size_t index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
   double point_metric = 0.0;
@@ -306,6 +309,9 @@ __global__ void __launch_bounds__(MULTICLASS_EVAL_BLOCK_SIZE) EvalMultiRMSEKerne
     double row_loss = 0.0;
     for (int k = 0; k < num_class; ++k) {
       const size_t idx = static_cast<size_t>(k) * stride + static_cast<size_t>(index);
+      if (MASKED && IsLabelMissing(label_missing, idx)) {
+        continue;
+      }
       const double d = scores[idx] - static_cast<double>(labels[idx]);
       row_loss += USE_WEIGHTS ? (d * d * weight) : (d * d);
     }
@@ -314,6 +320,22 @@ __global__ void __launch_bounds__(MULTICLASS_EVAL_BLOCK_SIZE) EvalMultiRMSEKerne
   const double block_sum = ShuffleReduceSum<double>(point_metric, shared_mem_buffer, MULTICLASS_EVAL_BLOCK_SIZE);
   if (threadIdx.x == 0) {
     reduce_block_buffer[blockIdx.x] = block_sum;
+  }
+}
+
+// Call launch(std::bool_constant<use_weights>, std::bool_constant<masked>) for the kernel instantiation to use.
+template <typename LaunchFunc>
+void DispatchWeightsAndMask(const bool use_weights, const bool masked, const LaunchFunc& launch) {
+  if (use_weights) {
+    if (masked) {
+      launch(std::true_type{}, std::true_type{});
+    } else {
+      launch(std::true_type{}, std::false_type{});
+    }
+  } else if (masked) {
+    launch(std::false_type{}, std::true_type{});
+  } else {
+    launch(std::false_type{}, std::false_type{});
   }
 }
 
@@ -467,24 +489,23 @@ void CUDAMultiRMSEMetric::LaunchEvalKernel(const double* score, double* sum_loss
     return;
   }
   const int num_blocks = CUDABlockCount(this->num_data_, MULTICLASS_EVAL_BLOCK_SIZE);
-  if (this->cuda_weights_ != nullptr) {
-    EvalMultiRMSEKernel<true><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
-      this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_,
-      score, reduce_block_buffer_.RawData());
-  } else {
-    EvalMultiRMSEKernel<false><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
-      this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_,
-      score, reduce_block_buffer_.RawData());
-  }
+  const auto launch = [&](auto use_weights, auto masked) {
+    EvalMultiRMSEKernel<decltype(use_weights)::value, decltype(masked)::value>
+      <<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+        this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_, this->cuda_label_missing_,
+        score, reduce_block_buffer_.RawData());
+  };
+  DispatchWeightsAndMask(this->cuda_weights_ != nullptr, this->cuda_label_missing_ != nullptr, launch);
   FinalizeMulticlassReduction(num_blocks, reduce_block_buffer_.RawData(), reduce_block_buffer_inner_.RawData(), sum_loss);
 }
 
-template <bool USE_WEIGHTS, bool USE_LOGITS>
+template <bool USE_WEIGHTS, bool MASKED, bool USE_LOGITS>
 __global__ void EvalMultiBinaryLoglossKernel(
     const data_size_t num_data,
     const int num_class,
     const label_t* labels,
     const label_t* weights,
+    const uint32_t* label_missing,
     const double* scores,
     const double sigmoid,
     double* reduce_block_buffer) {
@@ -495,6 +516,9 @@ __global__ void EvalMultiBinaryLoglossKernel(
     const size_t stride = static_cast<size_t>(num_data);
     for (int k = 0; k < num_class; ++k) {
       const size_t idx = static_cast<size_t>(k) * stride + static_cast<size_t>(i);
+      if (MASKED && IsLabelMissing(label_missing, idx)) {
+        continue;
+      }
       const double y = static_cast<double>(labels[idx]);
       if constexpr (USE_LOGITS) {
         const double z = sigmoid * scores[idx];
@@ -522,27 +546,20 @@ void CUDAMultiBinaryLoglossMetric::LaunchEvalKernel(
     return;
   }
   const int num_blocks = CUDABlockCount(this->num_data_, MULTICLASS_EVAL_BLOCK_SIZE);
-  if (this->cuda_weights_ != nullptr) {
+  const auto launch = [&](auto use_weights, auto masked) {
+    constexpr bool kUseWeights = decltype(use_weights)::value;
+    constexpr bool kMasked = decltype(masked)::value;
     if (use_logits) {
-      EvalMultiBinaryLoglossKernel<true, true><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
-          this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_,
+      EvalMultiBinaryLoglossKernel<kUseWeights, kMasked, true><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+          this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_, this->cuda_label_missing_,
           score, sigmoid, reduce_block_buffer_.RawData());
     } else {
-      EvalMultiBinaryLoglossKernel<true, false><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
-          this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_,
+      EvalMultiBinaryLoglossKernel<kUseWeights, kMasked, false><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
+          this->num_data_, this->num_class_, this->cuda_labels_, this->cuda_weights_, this->cuda_label_missing_,
           score, sigmoid, reduce_block_buffer_.RawData());
     }
-  } else {
-    if (use_logits) {
-      EvalMultiBinaryLoglossKernel<false, true><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
-          this->num_data_, this->num_class_, this->cuda_labels_, nullptr,
-          score, sigmoid, reduce_block_buffer_.RawData());
-    } else {
-      EvalMultiBinaryLoglossKernel<false, false><<<num_blocks, MULTICLASS_EVAL_BLOCK_SIZE>>>(
-          this->num_data_, this->num_class_, this->cuda_labels_, nullptr,
-          score, sigmoid, reduce_block_buffer_.RawData());
-    }
-  }
+  };
+  DispatchWeightsAndMask(this->cuda_weights_ != nullptr, this->cuda_label_missing_ != nullptr, launch);
   FinalizeMulticlassReduction(num_blocks, reduce_block_buffer_.RawData(), reduce_block_buffer_inner_.RawData(), sum_loss);
 }
 

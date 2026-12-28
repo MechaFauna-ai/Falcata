@@ -179,7 +179,7 @@ default = `scalar`, type = enum, options: `scalar`, `vector_leaf`
 default = `auto`, type = enum, options: `auto`, `none`, `top_k`, `random_proj`, `random_sample`
 
 - used only in `tree_mode=vector_leaf` multi-target training (CPU and CUDA)
-- SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all `num_class` outputs; unsketched shared-Hessian `multi_regression` and `multi_quantile` keep the exact split-finder leaf values directly): `auto` (exact when `num_class <= 16`, `random_proj` when `num_class > 16` or `sketch_outputs < num_class`, but `top_k` there if `lambda_l1` or `max_delta_step` is set, and `random_sample` if `boosting=rf` too), `none` (exact unsketched, requires `num_class <= 16`), `top_k` (top-K outputs by gradient L2 energy), `random_proj` (Rademacher random projection), or `random_sample` (uniform random subset of K outputs per round)
+- SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all `num_class` outputs; unsketched shared-Hessian `multi_regression` and `multi_quantile` keep the exact split-finder leaf values directly): `auto` (exact when `num_class <= 16`, `random_proj` when `num_class > 16` or `sketch_outputs < num_class`, but `top_k` there if `lambda_l1` or `max_delta_step` is set, or if targets have missing labels; with `boosting=rf` it is `random_sample` instead of `top_k`), `none` (exact unsketched, requires `num_class <= 16`), `top_k` (top-K outputs by gradient L2 energy), `random_proj` (Rademacher random projection), or `random_sample` (uniform random subset of K outputs per round)
 - `random_proj` cannot be combined with `lambda_l1` or `max_delta_step`: they limit each target separately, and a projection mixes the targets
 - with `boosting=rf`, `top_k` picks nearly the same targets for every tree, because a forest's gradients do not change between trees; use `random_proj` or `random_sample`
 
@@ -189,6 +189,14 @@ default = `0`, type = int, aliases: `sketch_dim`, constraints: `sketch_outputs >
 
 - used only in `tree_mode=vector_leaf` multi-target training (CPU and CUDA)
 - number of sketched gradient dimensions `K` in `[2, min(num_class, 16)]` used for split scoring under SketchBoost; `0` selects `min(num_class, 16)` automatically when sketching is active
+
+#### target_weights
+
+default = `None`, type = multi-double
+
+- used only in `tree_mode=vector_leaf` multi-target training (CPU, CUDA, and Metal)
+- importance of each target when choosing the shared splits, one finite value `>= 0` per output (`num_class` values, not all `0`): target `t`'s part of the split gain is multiplied by `target_weights[t]`, so `1.0,0.3,0.3` lets two auxiliary targets guide the splits without overpowering the first
+- leaf values and evaluation metrics do not use it: every target, even one with weight `0`, gets its own unweighted leaf values. Unset or all `1` means equal weights
 
 #### era_split_mode
 

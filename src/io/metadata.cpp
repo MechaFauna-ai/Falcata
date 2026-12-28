@@ -28,7 +28,7 @@ namespace {
 
 // Little-endian magic tag identifying the optional trailing binary metadata extension
 // (bit 0 = label_upper_bound, bit 1 = positions + position_ids, bit 2 = eras + num_eras,
-//  bit 3 = constraint_groups + num_constraint_groups).
+//  bit 3 = constraint_groups + num_constraint_groups, bits 4-5 = non-finite label/weight, bit 6 = missing-label mask).
 constexpr uint64_t kMetadataExtMagic = 0x464C434D45544131ULL;
 constexpr uint32_t kMetadataExtFlagUpperBound = 1u;
 constexpr uint32_t kMetadataExtFlagPositions = 2u;
@@ -36,9 +36,36 @@ constexpr uint32_t kMetadataExtFlagEras = 4u;
 constexpr uint32_t kMetadataExtFlagConstraintGroups = 8u;
 constexpr uint32_t kMetadataExtFlagNonFiniteLabel = 16u;
 constexpr uint32_t kMetadataExtFlagNonFiniteWeight = 32u;
-// Bit 6 (64u) is reserved for multi-target missing-label masks (#1302); bit 7 stores the per-row NaN label bitmap.
-constexpr uint32_t kMetadataExtFlagNaNLabelMask = 128u;
-constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups | kMetadataExtFlagNonFiniteLabel | kMetadataExtFlagNonFiniteWeight | kMetadataExtFlagNaNLabelMask;
+// bitmask of the NaN labels, LabelMaskWords(num_data) words
+constexpr uint32_t kMetadataExtFlagLabelMissing = 64u;
+// unreleased builds wrote a bitmap of the rows with a NaN in any target: it cannot be told which labels were missing
+constexpr uint32_t kMetadataExtFlagNaNLabelRows = 128u;
+constexpr uint32_t kMetadataExtKnownFlags = kMetadataExtFlagLabelMissing | kMetadataExtFlagUpperBound | kMetadataExtFlagPositions | kMetadataExtFlagEras | kMetadataExtFlagConstraintGroups | kMetadataExtFlagNonFiniteLabel | kMetadataExtFlagNonFiniteWeight;
+
+/*! \brief Bits [begin + i, begin + i + kLabelMaskBits) of the mask, 0 past num_data - i */
+inline uint32_t LabelMaskBitsAt(const std::vector<uint32_t>& mask, size_t begin, size_t i, size_t num_data) {
+  const size_t word = (begin + i) / kLabelMaskBits;
+  const size_t shift = (begin + i) % kLabelMaskBits;
+  uint32_t bits = mask[word] >> shift;
+  if (shift > 0 && word + 1 < mask.size()) {
+    bits |= mask[word + 1] << (kLabelMaskBits - shift);
+  }
+  return num_data - i < kLabelMaskBits ? bits & ((1u << (num_data - i)) - 1u) : bits;
+}
+
+/*! \brief Index of the first set bit among bits [begin, begin + count) of the mask, relative to begin, or count */
+size_t FirstMissingLabel(const std::vector<uint32_t>& mask, size_t begin, size_t count) {
+  for (size_t i = 0; i < count; i += kLabelMaskBits) {
+    uint32_t bits = LabelMaskBitsAt(mask, begin, i, count);
+    if (bits != 0u) {
+      for (; (bits & 1u) == 0u; bits >>= 1) {
+        ++i;
+      }
+      return i;
+    }
+  }
+  return count;
+}
 
 size_t CheckedAddSize(size_t a, size_t b, const char* what) {
   if (b > std::numeric_limits<size_t>::max() - a) {
@@ -62,7 +89,7 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
                                      const std::vector<data_size_t>& constraint_groups,
                                      bool has_non_finite_label,
                                      bool has_non_finite_weight,
-                                     bool has_nan_label,
+                                     bool has_label_missing,
                                      size_t* out_total_str_bytes) {
   const bool has_upper = !label_upper_bound.empty();
   const bool has_pos = !positions.empty();
@@ -72,11 +99,16 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
     *out_total_str_bytes = 0;
   }
   if (!has_upper && !has_pos && !has_eras && !has_cgroups && !has_non_finite_label && !has_non_finite_weight &&
-      !has_nan_label) {
+      !has_label_missing) {
     return 0;
   }
   size_t ext = VirtualFileWriter::AlignedSize(sizeof(uint64_t));
   ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(sizeof(uint32_t)), "extension flags");
+  if (has_label_missing) {
+    ext = CheckedAddSize(
+        ext, VirtualFileWriter::AlignedSize(sizeof(uint32_t) * LabelMaskWords(static_cast<size_t>(num_data))),
+        "missing-label mask");
+  }
   if (has_upper) {
     if (static_cast<data_size_t>(label_upper_bound.size()) != num_data) {
       Log::Fatal("Cannot save binary dataset: label_upper_bound length (%zu) != num_data (%d)",
@@ -142,10 +174,6 @@ size_t ComputeMetadataExtensionBytes(data_size_t num_data,
             CheckedMulSize(sizeof(data_size_t), static_cast<size_t>(num_data), "constraint_groups")),
         "constraint_groups");
   }
-  if (has_nan_label) {
-    const size_t mask_bytes = (static_cast<size_t>(num_data) + 7u) / 8u;
-    ext = CheckedAddSize(ext, VirtualFileWriter::AlignedSize(mask_bytes), "nan_label_mask");
-  }
   return ext;
 }
 
@@ -184,10 +212,9 @@ void Metadata::Init(data_size_t num_data, int weight_idx, int query_idx) {
   num_data_ = num_data;
   label_ = std::vector<label_t>(num_data_);
   label_upper_bound_.clear();
+  label_missing_.clear();
+  ForgetDerivedLabels();
   has_non_finite_label_ = 0;
-  has_nan_label_ = 0;
-  first_nan_label_row_ = -1;
-  nan_label_indices_.clear();
   has_non_finite_weight_ = 0;
   if (weight_idx >= 0) {
     if (!weights_.empty()) {
@@ -224,10 +251,9 @@ void Metadata::Init(data_size_t num_data, int32_t has_weights, int32_t has_init_
   num_data_ = num_data;
   label_ = std::vector<label_t>(num_data_);
   label_upper_bound_.clear();
+  label_missing_.clear();
+  ForgetDerivedLabels();
   has_non_finite_label_ = 0;
-  has_nan_label_ = 0;
-  first_nan_label_row_ = -1;
-  nan_label_indices_.clear();
   has_non_finite_weight_ = 0;
   if (has_weights) {
     if (!weights_.empty()) {
@@ -259,9 +285,6 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
                               std::memory_order_relaxed);
   has_non_finite_weight_.store(fullset.has_non_finite_weight_.load(std::memory_order_relaxed),
                                std::memory_order_relaxed);
-  has_nan_label_.store(0, std::memory_order_relaxed);
-  first_nan_label_row_.store(-1, std::memory_order_relaxed);
-  nan_label_indices_.clear();
 
   size_t num_label_targets = 1;
   if (fullset.num_data_ > 0 && fullset.label_.size() > static_cast<size_t>(fullset.num_data_) &&
@@ -284,44 +307,25 @@ void Metadata::Init(const Metadata& fullset, const data_size_t* used_indices, da
       }
     }
   }
-  if (fullset.has_nan_label() && num_used_indices > 0) {
-    if (!fullset.nan_label_indices_.empty()) {
-      const size_t full_total = fullset.label_.size();
-      std::vector<uint8_t> nan_bitmap((full_total + 7u) / 8u, 0u);
-      for (int64_t idx : fullset.nan_label_indices_) {
-        if (idx >= 0 && static_cast<size_t>(idx) < full_total) {
-          nan_bitmap[static_cast<size_t>(idx) >> 3] |= static_cast<uint8_t>(1u << (idx & 7));
+
+  ForgetDerivedLabels();
+  label_missing_.clear();
+  if (!fullset.label_missing_.empty()) {
+    label_missing_.assign(LabelMaskWords(label_.size()), 0u);
+    const uint32_t* src_mask = fullset.label_missing_.data();
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (label_.size() >= 4096)
+    for (int64_t word = 0; word < static_cast<int64_t>(label_missing_.size()); ++word) {
+      const size_t begin = static_cast<size_t>(word) * kLabelMaskBits;
+      const size_t end = std::min(begin + kLabelMaskBits, label_.size());
+      uint32_t bits = 0u;
+      for (size_t index = begin; index < end; ++index) {
+        const size_t target = index / static_cast<size_t>(num_used_indices);
+        const size_t row = static_cast<size_t>(used_indices[index % static_cast<size_t>(num_used_indices)]);
+        if (IsLabelMissing(src_mask, target * static_cast<size_t>(fullset.num_data_) + row)) {
+          bits |= 1u << (index - begin);
         }
       }
-      data_size_t first_row = -1;
-      for (size_t t = 0; t < num_label_targets; ++t) {
-        const size_t dst_off = t * static_cast<size_t>(num_used_indices);
-        const size_t src_off = t * static_cast<size_t>(fullset.num_data_);
-        for (data_size_t i = 0; i < num_used_indices; ++i) {
-          const size_t src_idx = src_off + static_cast<size_t>(used_indices[i]);
-          if ((nan_bitmap[src_idx >> 3] & static_cast<uint8_t>(1u << (src_idx & 7))) != 0u) {
-            nan_label_indices_.push_back(static_cast<int64_t>(dst_off + static_cast<size_t>(i)));
-            if (first_row < 0 || i < first_row) {
-              first_row = i;
-            }
-          }
-        }
-      }
-      if (!nan_label_indices_.empty()) {
-        has_nan_label_.store(1, std::memory_order_relaxed);
-        first_nan_label_row_.store(first_row, std::memory_order_relaxed);
-      }
-    } else {
-      has_nan_label_.store(1, std::memory_order_relaxed);
-      const data_size_t full_first = fullset.first_nan_label_row();
-      if (full_first >= 0) {
-        for (data_size_t i = 0; i < num_used_indices; ++i) {
-          if (used_indices[i] == full_first) {
-            first_nan_label_row_.store(i, std::memory_order_relaxed);
-            break;
-          }
-        }
-      }
+      label_missing_[word] = bits;
     }
   }
 
@@ -455,37 +459,14 @@ void Metadata::PartitionLabel(const std::vector<data_size_t>& used_indices) {
     label_[i] = old_label[used_indices[i]];
   }
   old_label.clear();
-  if (has_nan_label()) {
-    if (!nan_label_indices_.empty()) {
-      std::sort(nan_label_indices_.begin(), nan_label_indices_.end());
-      nan_label_indices_.erase(std::unique(nan_label_indices_.begin(), nan_label_indices_.end()),
-                               nan_label_indices_.end());
-      std::vector<int64_t> new_nans;
-      data_size_t first_row = -1;
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        if (std::binary_search(nan_label_indices_.begin(), nan_label_indices_.end(),
-                               static_cast<int64_t>(used_indices[i]))) {
-          new_nans.push_back(static_cast<int64_t>(i));
-          if (first_row < 0) {
-            first_row = i;
-          }
-        }
+  ForgetDerivedLabels();
+  if (!label_missing_.empty()) {
+    const std::vector<uint32_t> old_missing = label_missing_;
+    label_missing_.assign(LabelMaskWords(label_.size()), 0u);
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (IsLabelMissing(old_missing.data(), static_cast<size_t>(used_indices[i]))) {
+        label_missing_[static_cast<size_t>(i) / kLabelMaskBits] |= 1u << (static_cast<size_t>(i) % kLabelMaskBits);
       }
-      nan_label_indices_.swap(new_nans);
-      has_nan_label_.store(nan_label_indices_.empty() ? 0 : 1, std::memory_order_relaxed);
-      first_nan_label_row_.store(first_row, std::memory_order_relaxed);
-    } else {
-      const data_size_t old_first = first_nan_label_row();
-      data_size_t new_first = -1;
-      if (old_first >= 0) {
-        for (data_size_t i = 0; i < num_data_; ++i) {
-          if (used_indices[i] == old_first) {
-            new_first = i;
-            break;
-          }
-        }
-      }
-      first_nan_label_row_.store(new_first, std::memory_order_relaxed);
     }
   }
   if (!label_upper_bound_.empty()) {
@@ -790,6 +771,168 @@ void Metadata::InsertInitScores(const double* init_scores, data_size_t start_ind
   // CUDA is handled after all insertions are complete
 }
 
+void Metadata::MarkLabelMissing(size_t index, bool missing) {
+  if (!label_mask_allocated_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(label_missing_mutex_);
+    const size_t words = LabelMaskWords(label_.size());
+    if (label_missing_.size() != words) {
+      if (!missing) {
+        return;
+      }
+      label_missing_.assign(words, 0u);
+    }
+    label_mask_allocated_.store(true, std::memory_order_release);
+  }
+  const uint32_t bit = 1u << (index % kLabelMaskBits);
+  uint32_t* words = label_missing_.data();
+  const size_t word = index / kLabelMaskBits;
+  // rows set in parallel share words
+#ifndef _OPENMP
+  std::lock_guard<std::mutex> lock(label_missing_mutex_);  // threads of the caller: the pragmas below do nothing
+#endif  // _OPENMP
+  if (missing) {
+    #pragma omp atomic
+    words[word] |= bit;
+  } else {
+    #pragma omp atomic
+    words[word] &= ~bit;
+  }
+}
+
+data_size_t Metadata::first_nan_label_row() const {
+  const size_t num_data = static_cast<size_t>(num_data_);
+  if (label_missing_.empty() || num_data == 0) {
+    return -1;
+  }
+  size_t first = num_data;
+  for (size_t begin = 0; begin < label_.size() && first > 0; begin += num_data) {
+    first = std::min(first, FirstMissingLabel(label_missing_, begin, std::min(first, label_.size() - begin)));
+  }
+  return first == num_data ? -1 : static_cast<data_size_t>(first);
+}
+
+bool Metadata::SavesLabelMask() const {
+  const size_t num_data = static_cast<size_t>(num_data_);
+  return !label_missing_.empty() && FirstMissingLabel(label_missing_, 0, num_data) < num_data;
+}
+
+void Metadata::DropEmptyLabelMask() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (label_missing_.empty() ||
+      std::any_of(label_missing_.begin(), label_missing_.end(), [](uint32_t word) { return word != 0u; })) {
+    return;
+  }
+  label_missing_.clear();
+  ForgetDerivedLabels();
+  // the NaNs are all outside this subset; an infinite label, stored clamped, may be inside
+  has_non_finite_label_ = std::any_of(label_.begin(), label_.end(), [](label_t v) { return std::fabs(v) >= 1e38f; });
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetLabelMissing(label_missing_);
+  }
+#endif  // USE_CUDA
+}
+
+bool Metadata::SyncLabels(const Metadata& fullset, data_size_t start) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const size_t num_rows = static_cast<size_t>(num_data_);
+  const size_t full_rows = static_cast<size_t>(fullset.num_data_);
+  if (num_rows == 0 || fullset.label_.empty() || fullset.label_.size() % full_rows != 0) {
+    return false;
+  }
+  CHECK_LE(static_cast<size_t>(start) + num_rows, full_rows);
+  const size_t num_targets = fullset.label_.size() / full_rows;
+  std::vector<label_t> labels(num_rows * num_targets);
+  std::vector<uint32_t> missing(fullset.label_missing_.empty() ? 0 : LabelMaskWords(labels.size()), 0u);
+  for (size_t t = 0; t < num_targets; ++t) {
+    const size_t source = t * full_rows + static_cast<size_t>(start);
+    std::copy_n(fullset.label_.begin() + source, num_rows, labels.begin() + t * num_rows);
+    for (size_t i = 0; !missing.empty() && i < num_rows; ++i) {
+      if (IsLabelMissing(fullset.label_missing_.data(), source + i)) {
+        const size_t index = t * num_rows + i;
+        missing[index / kLabelMaskBits] |= 1u << (index % kLabelMaskBits);
+      }
+    }
+  }
+  if (labels == label_ && missing == label_missing_) {
+    return false;
+  }
+  label_.swap(labels);
+  label_missing_.swap(missing);
+  ForgetDerivedLabels();
+  has_non_finite_label_.store(fullset.has_non_finite_label_.load(std::memory_order_relaxed),
+                              std::memory_order_relaxed);
+#ifdef USE_CUDA
+  if (cuda_metadata_ != nullptr) {
+    cuda_metadata_->SetLabel(label_.data(), static_cast<data_size_t>(label_.size()));
+    cuda_metadata_->SetLabelMissing(label_missing_);
+  }
+#endif  // USE_CUDA
+  return true;
+}
+
+std::vector<int> Metadata::TargetsWithSameMissingRows(int num_targets) const {
+  const size_t num_data = static_cast<size_t>(num_data_);
+  if (label_missing_.empty() || num_targets <= 0 || num_data == 0 ||
+      label_.size() != static_cast<size_t>(num_targets) * num_data) {
+    return {};
+  }
+  std::lock_guard<std::mutex> lock(label_missing_mutex_);
+  if (same_missing_rows_.size() == static_cast<size_t>(num_targets)) {
+    return same_missing_rows_;
+  }
+  std::vector<uint64_t> hashes(static_cast<size_t>(num_targets));
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (label_.size() >= 4096)
+  for (int t = 0; t < num_targets; ++t) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (size_t i = 0; i < num_data; i += kLabelMaskBits) {
+      hash = (hash ^ LabelMaskBitsAt(label_missing_, static_cast<size_t>(t) * num_data, i, num_data)) * 1099511628211ULL;
+      hash ^= hash >> 32;
+    }
+    hashes[static_cast<size_t>(t)] = hash;
+  }
+  // the hash only picks the candidates
+  std::vector<int> first(static_cast<size_t>(num_targets));
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(dynamic, 1) if (label_.size() >= 4096)
+  for (int t = 0; t < num_targets; ++t) {
+    first[static_cast<size_t>(t)] = t;
+    for (int other = 0; other < t; ++other) {
+      if (hashes[static_cast<size_t>(other)] != hashes[static_cast<size_t>(t)]) {
+        continue;
+      }
+      bool same = true;
+      for (size_t i = 0; same && i < num_data; i += kLabelMaskBits) {
+        same = LabelMaskBitsAt(label_missing_, static_cast<size_t>(other) * num_data, i, num_data) ==
+               LabelMaskBitsAt(label_missing_, static_cast<size_t>(t) * num_data, i, num_data);
+      }
+      if (same) {
+        first[static_cast<size_t>(t)] = other;
+        break;
+      }
+    }
+  }
+  same_missing_rows_ = first;
+  return first;
+}
+
+const label_t* Metadata::LabelWithMissing() const {
+  if (label_missing_.empty()) {
+    return label_.data();
+  }
+  std::lock_guard<std::mutex> lock(label_missing_mutex_);
+  if (label_with_missing_.size() != label_.size()) {
+    std::vector<label_t> labels = label_;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (labels.size() >= 4096)
+    for (int64_t i = 0; i < static_cast<int64_t>(labels.size()); ++i) {
+      if (IsLabelMissing(label_missing_.data(), static_cast<size_t>(i))) {
+        labels[i] = std::numeric_limits<label_t>::quiet_NaN();
+      }
+    }
+    label_with_missing_.swap(labels);
+  }
+  return label_with_missing_.data();
+}
+
 template <typename It>
 void Metadata::SetLabelsFromIterator(It first, It last) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -806,81 +949,47 @@ void Metadata::SetLabelsFromIterator(It first, It last) {
 
   // len is a multiple of #data and may pass INT32_MAX (multi-target labels from Arrow)
   int non_finite = 0;
-  int has_nan = 0;
-  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(| : non_finite, has_nan) if (len >= 1024)
+  int any_nan = 0;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(| : non_finite, any_nan) if (len >= 1024)
   for (int64_t i = 0; i < static_cast<int64_t>(len); ++i) {
     const label_t v = first[i];
     if (!std::isfinite(static_cast<double>(v))) {
       non_finite = 1;
-      if (std::isnan(static_cast<double>(v))) {
-        has_nan = 1;
+      if (std::isnan(v)) {
+        any_nan = 1;
       }
     }
     label_[i] = Common::AvoidInf(v);
   }
   has_non_finite_label_ = non_finite;
-  nan_label_indices_.clear();
-  if (has_nan) {
-    data_size_t first_row = -1;
-    for (int64_t i = 0; i < static_cast<int64_t>(len); ++i) {
-      if (std::isnan(static_cast<double>(first[i]))) {
-        nan_label_indices_.push_back(i);
-        const data_size_t row = static_cast<data_size_t>(i % num_data_);
-        if (first_row < 0 || row < first_row) {
-          first_row = row;
+  {
+    std::lock_guard<std::mutex> missing_lock(label_missing_mutex_);
+    ForgetDerivedLabels();
+    label_missing_.clear();
+    if (any_nan != 0) {
+      label_missing_.assign(LabelMaskWords(static_cast<size_t>(len)), 0u);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (len >= 4096)
+      for (int64_t word = 0; word < static_cast<int64_t>(label_missing_.size()); ++word) {
+        const int64_t begin = word * static_cast<int64_t>(kLabelMaskBits);
+        const int64_t end = std::min<int64_t>(begin + static_cast<int64_t>(kLabelMaskBits), static_cast<int64_t>(len));
+        uint32_t bits = 0u;
+        for (int64_t i = begin; i < end; ++i) {
+          const label_t v = first[i];
+          if (std::isnan(v)) {
+            bits |= 1u << (i - begin);
+          }
         }
+        label_missing_[word] = bits;
       }
     }
-    has_nan_label_.store(1, std::memory_order_relaxed);
-    first_nan_label_row_.store(first_row, std::memory_order_relaxed);
-  } else {
-    has_nan_label_.store(0, std::memory_order_relaxed);
-    first_nan_label_row_.store(-1, std::memory_order_relaxed);
   }
 
   #ifdef USE_CUDA
   if (cuda_metadata_ != nullptr) {
     cuda_metadata_->SetLabel(label_.data(), label_.size());
+    cuda_metadata_->SetLabelMissing(label_missing_);
   }
   #endif  // USE_CUDA
-}
-
-void Metadata::RecordNaNLabelAt(data_size_t idx) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  has_nan_label_.store(1, std::memory_order_relaxed);
-  const data_size_t cur = first_nan_label_row_.load(std::memory_order_relaxed);
-  if (cur < 0 || idx < cur) {
-    first_nan_label_row_.store(idx, std::memory_order_relaxed);
-  }
-  nan_label_indices_.push_back(static_cast<int64_t>(idx));
-}
-
-void Metadata::ClearNaNLabelAt(data_size_t idx) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (nan_label_indices_.empty()) {
-    return;
-  }
-  const int64_t target = static_cast<int64_t>(idx);
-  const auto new_end = std::remove(nan_label_indices_.begin(), nan_label_indices_.end(), target);
-  if (new_end == nan_label_indices_.end()) {
-    return;
-  }
-  nan_label_indices_.erase(new_end, nan_label_indices_.end());
-  if (nan_label_indices_.empty()) {
-    has_nan_label_.store(0, std::memory_order_relaxed);
-    first_nan_label_row_.store(-1, std::memory_order_relaxed);
-    return;
-  }
-  if (first_nan_label_row_.load(std::memory_order_relaxed) == idx) {
-    data_size_t first_row = -1;
-    for (int64_t v : nan_label_indices_) {
-      const data_size_t row = (num_data_ > 0) ? static_cast<data_size_t>(v % num_data_) : static_cast<data_size_t>(v);
-      if (first_row < 0 || row < first_row) {
-        first_row = row;
-      }
-    }
-    first_nan_label_row_.store(first_row, std::memory_order_relaxed);
-  }
 }
 
 void Metadata::StashLabel(StashedLabel* stash) {
@@ -888,14 +997,16 @@ void Metadata::StashLabel(StashedLabel* stash) {
   stash->label.clear();
   stash->label.swap(label_);
   stash->has_non_finite = has_non_finite_label_.exchange(0);
-  stash->has_nan = has_nan_label_.exchange(0);
-  stash->first_nan_row = first_nan_label_row_.exchange(-1);
-  stash->nan_indices.clear();
-  stash->nan_indices.swap(nan_label_indices_);
+  {
+    std::lock_guard<std::mutex> missing_lock(label_missing_mutex_);
+    ForgetDerivedLabels();
+    stash->label_missing.clear();
+    stash->label_missing.swap(label_missing_);
+  }
   #ifdef USE_CUDA
   stash->cuda_owner = cuda_metadata_.get();
   if (cuda_metadata_ != nullptr) {
-    cuda_metadata_->SwapLabel(&stash->cuda_label);
+    cuda_metadata_->SwapLabel(&stash->cuda_label, &stash->cuda_label_missing);
   }
   #endif  // USE_CUDA
 }
@@ -904,15 +1015,18 @@ void Metadata::RestoreLabel(StashedLabel* stash) {
   std::lock_guard<std::mutex> lock(mutex_);
   label_.swap(stash->label);
   has_non_finite_label_ = stash->has_non_finite;
-  has_nan_label_ = stash->has_nan;
-  first_nan_label_row_ = stash->first_nan_row;
-  nan_label_indices_.swap(stash->nan_indices);
+  {
+    std::lock_guard<std::mutex> missing_lock(label_missing_mutex_);
+    ForgetDerivedLabels();
+    label_missing_.swap(stash->label_missing);
+  }
   #ifdef USE_CUDA
   if (cuda_metadata_ != nullptr) {
     if (cuda_metadata_.get() == stash->cuda_owner) {
-      cuda_metadata_->SwapLabel(&stash->cuda_label);
+      cuda_metadata_->SwapLabel(&stash->cuda_label, &stash->cuda_label_missing);
     } else if (!label_.empty()) {  // the device metadata was created meanwhile
       cuda_metadata_->SetLabel(label_.data(), label_.size());
+      cuda_metadata_->SetLabelMissing(label_missing_);
     }
   }
   #endif  // USE_CUDA
@@ -953,46 +1067,18 @@ void Metadata::InsertLabels(const label_t* labels, data_size_t start_index, data
     label_.resize(num_data_);
   }
 
-  // as SetLabel does (AvoidInf: NaN to 0, +-inf clamped): a NaN label pushed with the rows made every gradient NaN
-  bool any_nan = false;
-  for (data_size_t i = 0; i < len; ++i) {
-    const label_t v = labels[i];
-    if (!std::isfinite(static_cast<double>(v))) {
-      has_non_finite_label_ = 1;
-      if (std::isnan(static_cast<double>(v))) {
-        any_nan = true;
-      }
-    }
-    label_[start_index + i] = Common::AvoidInf(v);
+  {
+    std::lock_guard<std::mutex> lock(label_missing_mutex_);  // rows may be pushed from several threads
+    ForgetDerivedLabels();
   }
-  if (any_nan || has_nan_label()) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const int64_t range_lo = static_cast<int64_t>(start_index);
-    const int64_t range_hi = static_cast<int64_t>(start_index) + static_cast<int64_t>(len);
-    nan_label_indices_.erase(
-        std::remove_if(nan_label_indices_.begin(), nan_label_indices_.end(),
-                       [range_lo, range_hi](int64_t v) { return v >= range_lo && v < range_hi; }),
-        nan_label_indices_.end());
-    if (any_nan) {
-      for (data_size_t i = 0; i < len; ++i) {
-        if (std::isnan(static_cast<double>(labels[i]))) {
-          nan_label_indices_.push_back(static_cast<int64_t>(start_index + i));
-        }
-      }
+  // as SetLabel does (AvoidInf: NaN to 0, +-inf clamped): a NaN label pushed with the rows made every gradient NaN
+  for (data_size_t i = 0; i < len; ++i) {
+    if (!std::isfinite(static_cast<double>(labels[i]))) {
+      has_non_finite_label_ = 1;
     }
-    if (nan_label_indices_.empty()) {
-      has_nan_label_.store(0, std::memory_order_relaxed);
-      first_nan_label_row_.store(-1, std::memory_order_relaxed);
-    } else {
-      data_size_t first_row = -1;
-      for (int64_t v : nan_label_indices_) {
-        const data_size_t row = (num_data_ > 0) ? static_cast<data_size_t>(v % num_data_) : static_cast<data_size_t>(v);
-        if (first_row < 0 || row < first_row) {
-          first_row = row;
-        }
-      }
-      has_nan_label_.store(1, std::memory_order_relaxed);
-      first_nan_label_row_.store(first_row, std::memory_order_relaxed);
+    label_[start_index + i] = Common::AvoidInf(labels[i]);
+    if (has_non_finite_label()) {
+      MarkLabelMissing(static_cast<size_t>(start_index) + static_cast<size_t>(i), std::isnan(labels[i]));
     }
   }
 
@@ -1556,6 +1642,7 @@ void Metadata::InsertAt(data_size_t start_index,
 }
 
 void Metadata::FinishLoad() {
+  ForgetDerivedLabels();  // SetLabelAt does not
   CalculateQueryBoundaries();
 }
 
@@ -1564,6 +1651,7 @@ void Metadata::CreateCUDAMetadata(const int gpu_device_id) {
   cuda_metadata_.reset(new CUDAMetadata(gpu_device_id));
   cuda_metadata_->Init(label_, weights_, query_boundaries_, query_weights_, init_score_,
                        positions_, label_upper_bound_, eras_, constraint_groups_);
+  cuda_metadata_->SetLabelMissing(label_missing_);
 }
 #endif  // USE_CUDA
 
@@ -1610,6 +1698,8 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
   }
   CalculateQueryWeights();
   label_upper_bound_.clear();
+  label_missing_.clear();
+  ForgetDerivedLabels();
   positions_.clear();
   position_ids_.clear();
   num_positions_ = 0;
@@ -1619,9 +1709,6 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
   constraint_groups_.clear();
   num_constraint_groups_ = 0;
   has_non_finite_label_ = 0;
-  has_nan_label_ = 0;
-  first_nan_label_row_ = -1;
-  nan_label_indices_.clear();
   has_non_finite_weight_ = 0;
   if (reader.Remaining() > 0) {
     const uint64_t magic = reader.ReadAligned<uint64_t>();
@@ -1632,6 +1719,10 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
     if (flags == 0u) {
       Log::Fatal("Binary dataset metadata is corrupt: extension has empty flags");
     }
+    if ((flags & kMetadataExtFlagNaNLabelRows) != 0u) {
+      Log::Fatal("Binary dataset was saved by a development build of Falcata that stored NaN labels in another format. "
+                 "Construct the Dataset again and save it with this version");
+    }
     if ((flags & ~kMetadataExtKnownFlags) != 0u) {
       Log::Fatal("Binary dataset metadata is corrupt: unknown extension flags 0x%x", flags);
     }
@@ -1640,6 +1731,18 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
     }
     if ((flags & kMetadataExtFlagNonFiniteWeight) != 0u) {
       has_non_finite_weight_ = 1;
+    }
+    if ((flags & kMetadataExtFlagLabelMissing) != 0u) {
+      const size_t words = LabelMaskWords(static_cast<size_t>(num_data_));
+      const char* mask_ptr = reader.TakeArray(words, sizeof(uint32_t), true);
+      label_missing_.resize(words);
+      if (words > 0) {
+        std::memcpy(label_missing_.data(), mask_ptr, sizeof(uint32_t) * words);
+      }
+      if (!has_nan_label()) {
+        Log::Fatal("Binary dataset metadata is corrupt: missing-label mask without a missing label");
+      }
+      has_non_finite_label_ = 1;
     }
     if ((flags & kMetadataExtFlagUpperBound) != 0u) {
       const char* upper_ptr = reader.TakeArray(static_cast<size_t>(num_data_), sizeof(label_t), true);
@@ -1743,29 +1846,6 @@ void Metadata::LoadFromMemory(const void* memory, size_t memory_size) {
                    loaded_num_cgroups, num_seen);
       }
     }
-    if ((flags & kMetadataExtFlagNaNLabelMask) != 0u) {
-      const size_t mask_bytes = (static_cast<size_t>(num_data_) + 7u) / 8u;
-      const char* mask_ptr = reader.TakeArray(mask_bytes, 1, true);
-      nan_label_indices_.clear();
-      data_size_t first_row = -1;
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        const uint8_t byte = static_cast<uint8_t>(mask_ptr[static_cast<size_t>(i) >> 3]);
-        if ((byte & static_cast<uint8_t>(1u << (i & 7))) != 0u) {
-          nan_label_indices_.push_back(static_cast<int64_t>(i));
-          if (first_row < 0) {
-            first_row = i;
-          }
-        }
-      }
-      if (num_data_ > 0 && nan_label_indices_.empty()) {
-        Log::Fatal("Binary dataset metadata is corrupt: NaN label mask flag set with no NaN rows");
-      }
-      has_nan_label_ = nan_label_indices_.empty() ? 0 : 1;
-      if (has_nan_label_ != 0) {
-        has_non_finite_label_ = 1;
-      }
-      first_nan_label_row_ = first_row;
-    }
     if (reader.Remaining() != 0) {
       Log::Fatal("Binary dataset metadata is corrupt: %zu unexpected trailing bytes after extension",
                  reader.Remaining());
@@ -1791,21 +1871,28 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
   const bool has_cgroups = !constraint_groups_.empty();
   const bool has_nf_label = has_non_finite_label_ != 0;
   const bool has_nf_weight = has_non_finite_weight_ != 0;
-  const bool has_nan_label = has_nan_label_ != 0;
-  if (has_upper || has_pos || has_eras || has_cgroups || has_nf_label || has_nf_weight || has_nan_label) {
+  const bool has_missing = SavesLabelMask();
+  if (has_upper || has_pos || has_eras || has_cgroups || has_nf_label || has_nf_weight || has_missing) {
     size_t total_str_bytes = 0;
     (void)ComputeMetadataExtensionBytes(
         num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
-        has_nf_label, has_nf_weight, has_nan_label, &total_str_bytes);
+        has_nf_label, has_nf_weight, has_missing, &total_str_bytes);
     const uint32_t flags = (has_upper ? kMetadataExtFlagUpperBound : 0u) |
                            (has_pos ? kMetadataExtFlagPositions : 0u) |
                            (has_eras ? kMetadataExtFlagEras : 0u) |
                            (has_cgroups ? kMetadataExtFlagConstraintGroups : 0u) |
                            (has_nf_label ? kMetadataExtFlagNonFiniteLabel : 0u) |
                            (has_nf_weight ? kMetadataExtFlagNonFiniteWeight : 0u) |
-                           (has_nan_label ? kMetadataExtFlagNaNLabelMask : 0u);
+                           (has_missing ? kMetadataExtFlagLabelMissing : 0u);
     writer->AlignedWrite(&kMetadataExtMagic, sizeof(kMetadataExtMagic));
     writer->AlignedWrite(&flags, sizeof(flags));
+    if (has_missing) {
+      // like label_, the first num_data labels: the last word can hold bits of the second target
+      const size_t num_data = static_cast<size_t>(num_data_);
+      std::vector<uint32_t> mask(label_missing_.begin(), label_missing_.begin() + LabelMaskWords(num_data));
+      mask.back() = LabelMaskBitsAt(label_missing_, 0, (mask.size() - 1) * kLabelMaskBits, num_data);
+      writer->AlignedWrite(mask.data(), sizeof(uint32_t) * mask.size());
+    }
     if (has_upper) {
       writer->AlignedWrite(label_upper_bound_.data(), sizeof(label_t) * num_data_);
     }
@@ -1833,19 +1920,6 @@ void Metadata::SaveBinaryToFile(BinaryWriter* writer) const {
       writer->AlignedWrite(&num_constraint_groups_, sizeof(num_constraint_groups_));
       writer->AlignedWrite(constraint_groups_.data(), sizeof(data_size_t) * num_data_);
     }
-    if (has_nan_label) {
-      const size_t mask_bytes = (static_cast<size_t>(num_data_) + 7u) / 8u;
-      std::vector<uint8_t> mask(mask_bytes, 0u);
-      for (int64_t idx : nan_label_indices_) {
-        if (num_data_ > 0 && idx >= 0) {
-          const size_t row = static_cast<size_t>(idx % num_data_);
-          mask[row >> 3] |= static_cast<uint8_t>(1u << (row & 7));
-        }
-      }
-      if (mask_bytes > 0) {
-        writer->AlignedWrite(mask.data(), mask_bytes);
-      }
-    }
   }
   if (num_init_score_ > 0) {
     Log::Warning("Please note that `init_score` is not saved in binary file.\n"
@@ -1869,7 +1943,7 @@ size_t Metadata::SizesInByte() const {
       size,
       ComputeMetadataExtensionBytes(
           num_data_, label_upper_bound_, positions_, position_ids_, eras_, constraint_groups_,
-          has_non_finite_label_ != 0, has_non_finite_weight_ != 0, has_nan_label_ != 0, nullptr),
+          has_non_finite_label_ != 0, has_non_finite_weight_ != 0, SavesLabelMask(), nullptr),
       "metadata extension");
   return size;
 }

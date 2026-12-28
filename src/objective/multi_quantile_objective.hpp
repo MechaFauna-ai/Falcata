@@ -9,6 +9,7 @@
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/array_args.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "label_mask_stats.hpp"
 #include "multi_quantile_math.hpp"
 
 namespace Falcata {
@@ -115,7 +117,9 @@ inline T MQWeightedPercentile(DataReader data_reader, WeightReader weight_reader
  * Works in both ``tree_mode="scalar"`` (K round-robin trees per iteration, CPU & CUDA)
  * and ``tree_mode="vector_leaf"`` (one shared-structure K-output tree per iteration on CUDA,
  * sharing identical per-row Hessians across all quantile levels). Supports exact per-leaf
- * weighted quantile renewal and optional non-crossing output rearrangement.
+ * weighted quantile renewal and optional non-crossing output rearrangement. A row whose label is
+ * NaN is missing: it gets no gradient or Hessian, and every quantile (initial scores, leaf renewal)
+ * is taken over the labelled rows only.
  */
 class MultiQuantileLoss : public ObjectiveFunction {
  public:
@@ -167,6 +171,17 @@ class MultiQuantileLoss : public ObjectiveFunction {
         Log::Fatal("multi_quantile requires finite regression labels.");
       }
     }
+    missing_ = metadata.label_missing();
+    any_missing_ = AnyMachineHasMissingLabels(missing_);
+    if (any_missing_) {
+      double num_labelled = LabelledWeight(missing_, nullptr, 0, num_data_, false);
+      if (Network::num_machines() > 1) {
+        num_labelled = Network::GlobalSyncUpBySum(num_labelled);
+      }
+      if (!(num_labelled > 0.0)) {
+        Log::Fatal("multi_quantile: every label is missing (NaN).");
+      }
+    }
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
@@ -194,6 +209,7 @@ class MultiQuantileLoss : public ObjectiveFunction {
           hess_k[i] = static_cast<score_t>(w);
         }
       }
+      ZeroMissingLabelGradients(missing_, 0, n, grad_k, hess_k);
     }
   }
 
@@ -232,7 +248,14 @@ class MultiQuantileLoss : public ObjectiveFunction {
 
   int NumPredictOneRow() const override { return static_cast<int>(alphas_.size()); }
 
-  bool IsConstantHessian() const override { return weights_ == nullptr; }
+  bool IsConstantHessian() const override { return weights_ == nullptr && !any_missing_; }
+
+  void ZeroMissingLabelNoise(score_t* gradients) const override {
+    const size_t n = static_cast<size_t>(num_data_);
+    for (size_t k = 0; k < alphas_.size(); ++k) {
+      ZeroMissingLabelGradients(missing_, 0, n, gradients + k * n, gradients + k * n);
+    }
+  }
 
   bool IsRenewTreeOutput() const override { return true; }
 
@@ -244,6 +267,21 @@ class MultiQuantileLoss : public ObjectiveFunction {
     return RenewTreeOutputForClass(0, ori_output, residual_getter, index_mapper, bagging_mapper, num_data_in_leaf);
   }
 
+  bool HasMissingLabels() const override { return any_missing_; }
+
+  bool HasLabelledRow(const data_size_t* index_mapper, const data_size_t* bagging_mapper,
+                      data_size_t num_data_in_leaf) const override {
+    if (!any_missing_) {
+      return num_data_in_leaf > 0;
+    }
+    for (data_size_t i = 0; i < num_data_in_leaf; ++i) {
+      if (IsUsableRow((bagging_mapper == nullptr) ? index_mapper[i] : bagging_mapper[index_mapper[i]])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   double RenewTreeOutputForClass(int class_id,
                                  double,
                                  std::function<double(const label_t*, int)> residual_getter,
@@ -252,6 +290,23 @@ class MultiQuantileLoss : public ObjectiveFunction {
                                  data_size_t num_data_in_leaf) const override {
     CHECK(class_id >= 0 && class_id < static_cast<int>(alphas_.size()));
     const double alpha = alphas_[static_cast<size_t>(class_id)];
+    if (missing_ != nullptr) {
+      std::vector<data_size_t> rows;
+      rows.reserve(static_cast<size_t>(num_data_in_leaf));
+      for (data_size_t i = 0; i < num_data_in_leaf; ++i) {
+        const data_size_t row = (bagging_mapper == nullptr) ? index_mapper[i] : bagging_mapper[index_mapper[i]];
+        if (!IsLabelMissing(missing_, static_cast<size_t>(row))) {
+          rows.push_back(row);
+        }
+      }
+      const auto residual = [&](data_size_t i) { return residual_getter(label_, rows[static_cast<size_t>(i)]); };
+      const data_size_t num_rows = static_cast<data_size_t>(rows.size());
+      if (weights_ == nullptr) {
+        return MQPercentile<double>(residual, num_rows, alpha);
+      }
+      return MQWeightedPercentile<double>(
+          residual, [&](data_size_t i) { return weights_[rows[static_cast<size_t>(i)]]; }, num_rows, alpha);
+    }
     if (weights_ == nullptr) {
       if (bagging_mapper == nullptr) {
         return MQPercentile<double>(
@@ -281,6 +336,9 @@ class MultiQuantileLoss : public ObjectiveFunction {
     if (num_data_ <= 0) {
       return 0.0;
     }
+    if (any_missing_) {
+      return BoostFromLabelledRows(class_id, nullptr);
+    }
     CHECK(class_id >= 0 && class_id < static_cast<int>(alphas_.size()));
     const double alpha = alphas_[static_cast<size_t>(class_id)];
     if (weights_ != nullptr) {
@@ -299,19 +357,49 @@ class MultiQuantileLoss : public ObjectiveFunction {
     if (row_mult == nullptr) {
       return BoostFromScore(class_id);
     }
+    return BoostFromLabelledRows(class_id, row_mult);
+  }
+
+  bool ClassNeedTrain(int) const override { return true; }
+
+  const std::vector<double>& alphas() const { return alphas_; }
+
+  bool non_crossing() const { return non_crossing_; }
+
+ protected:
+  /*! \brief Whether the row counts in a quantile: it has a label, and a positive weight */
+  bool IsUsableRow(data_size_t row) const {
+    return !IsLabelMissing(missing_, static_cast<size_t>(row)) && (weights_ == nullptr || weights_[row] > 0.0f);
+  }
+
+  /*! \brief Label quantile over the labelled rows, with optional per-row multiplicities */
+  double BoostFromLabelledRows(int class_id, const uint8_t* row_mult) const {
+    bool has_label = false;
+    const double score = LocalBoostFromLabelledRows(class_id, row_mult, &has_label);
+    if (!any_missing_ || Network::num_machines() <= 1) {
+      return score;
+    }
+    // the caller averages over all machines: scale so that this is the average over the machines that have labels
+    const double num_labelled = Network::GlobalSyncUpBySum(has_label ? 1.0 : 0.0);
+    return has_label ? score * Network::num_machines() / num_labelled : 0.0;
+  }
+
+  double LocalBoostFromLabelledRows(int class_id, const uint8_t* row_mult, bool* has_label) const {
     CHECK(class_id >= 0 && class_id < static_cast<int>(alphas_.size()));
     const double alpha = alphas_[static_cast<size_t>(class_id)];
     std::vector<data_size_t> active;
     active.reserve(static_cast<size_t>(num_data_));
     bool has_gt1 = false;
     for (data_size_t i = 0; i < num_data_; ++i) {
-      if (row_mult[i] > 0u) {
+      const uint8_t mult = (row_mult != nullptr) ? row_mult[i] : static_cast<uint8_t>(1);
+      if (mult > 0u && IsUsableRow(i)) {
         active.push_back(i);
-        if (row_mult[i] > 1u) {
+        if (mult > 1u) {
           has_gt1 = true;
         }
       }
     }
+    *has_label = !active.empty();
     if (active.empty()) {
       return 0.0;
     }
@@ -325,20 +413,13 @@ class MultiQuantileLoss : public ObjectiveFunction {
           [&](data_size_t k) { return label_[active[static_cast<size_t>(k)]]; },
           [&](data_size_t k) {
             const data_size_t row = active[static_cast<size_t>(k)];
-            return weights_ != nullptr ? static_cast<double>(weights_[row]) * row_mult[row]
-                                       : static_cast<double>(row_mult[row]);
+            const double mult = (row_mult != nullptr) ? static_cast<double>(row_mult[row]) : 1.0;
+            return weights_ != nullptr ? static_cast<double>(weights_[row]) * mult : mult;
           },
           n_active, alpha));
     }
   }
 
-  bool ClassNeedTrain(int) const override { return true; }
-
-  const std::vector<double>& alphas() const { return alphas_; }
-
-  bool non_crossing() const { return non_crossing_; }
-
- protected:
   void ValidateAlphas() const {
     if (alphas_.size() < 2) {
       Log::Fatal("objective=multi_quantile requires quantile_alpha with at least 2 levels in (0, 1), got %zu. "
@@ -361,6 +442,10 @@ class MultiQuantileLoss : public ObjectiveFunction {
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
   const label_t* weights_ = nullptr;
+  /*! \brief Bitmask of missing (NaN) labels, or nullptr if every row has a label */
+  const uint32_t* missing_ = nullptr;
+  /*! \brief True if any machine has missing labels */
+  bool any_missing_ = false;
   std::vector<double> alphas_;
   bool non_crossing_ = false;
 };

@@ -34,6 +34,7 @@ class CUDAMetricInterface: public HOST_METRIC {
     }
     cuda_labels_ = metadata.cuda_metadata()->cuda_label();
     cuda_weights_ = metadata.cuda_metadata()->cuda_weights();
+    cuda_label_missing_ = metadata.cuda_metadata()->cuda_label_missing();
   }
 
   bool IsCUDAMetric() const { return true; }
@@ -41,6 +42,8 @@ class CUDAMetricInterface: public HOST_METRIC {
  protected:
   const label_t* cuda_labels_;
   const label_t* cuda_weights_;
+  /*! \brief Device bitmask of missing (NaN) labels, or nullptr; only the multi-target metrics read it */
+  const uint32_t* cuda_label_missing_ = nullptr;
 };
 
 }  // namespace Falcata

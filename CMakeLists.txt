@@ -953,6 +953,7 @@ set(
       src/objective/cuda/cuda_survival_objective.cpp
       src/objective/cuda/cuda_binary_objective.cu
       src/objective/cuda/cuda_era_objective.cu
+      src/objective/cuda/cuda_label_mask.cu
       src/objective/cuda/cuda_fairgbm_objective.cu
       src/objective/cuda/cuda_multiclass_objective.cu
       src/objective/cuda/cuda_multiclass_objective_registers.cu
@@ -1510,6 +1511,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_multi_val_sparse_bin_index.cpp
       tests/cpp_tests/test_multiclass_early_stop.cpp
       tests/cpp_tests/test_multiclass_softmax_tiling.cpp
+      tests/cpp_tests/test_missing_label_mask.cpp
       tests/cpp_tests/test_nan_label_validation.cpp
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp

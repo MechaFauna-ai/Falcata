@@ -234,6 +234,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "tree_mode",
   "sketch_method",
   "sketch_outputs",
+  "target_weights",
   "era_split_mode",
   "era_split_beta",
   "era_split_directional_power",
@@ -482,6 +483,10 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetInt(params, "sketch_outputs", &sketch_outputs);
   CHECK_GE(sketch_outputs, 0);
+
+  if (GetString(params, "target_weights", &tmp_str)) {
+    target_weights = Common::StringToArray<double>(tmp_str, ',');
+  }
 
   GetString(params, "era_split_mode", &era_split_mode);
 
@@ -1060,6 +1065,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[num_leaves: " << num_leaves << "]\n";
   str_buf << "[sketch_method: " << sketch_method << "]\n";
   str_buf << "[sketch_outputs: " << sketch_outputs << "]\n";
+  str_buf << "[target_weights: " << Common::Join(target_weights, ",") << "]\n";
   str_buf << "[era_split_mode: " << era_split_mode << "]\n";
   str_buf << "[era_split_beta: " << era_split_beta << "]\n";
   str_buf << "[era_split_directional_power: " << era_split_directional_power << "]\n";
@@ -1275,6 +1281,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"tree_mode", {}},
     {"sketch_method", {}},
     {"sketch_outputs", {"sketch_dim"}},
+    {"target_weights", {}},
     {"era_split_mode", {"era_splitting"}},
     {"era_split_beta", {}},
     {"era_split_directional_power", {}},
@@ -1512,6 +1519,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"tree_mode", "string"},
     {"sketch_method", "string"},
     {"sketch_outputs", "int"},
+    {"target_weights", "vector<double>"},
     {"era_split_mode", "string"},
     {"era_split_beta", "double"},
     {"era_split_directional_power", "double"},

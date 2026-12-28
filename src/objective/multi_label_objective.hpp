@@ -9,6 +9,7 @@
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include "active_targets.hpp"
+#include "label_mask_stats.hpp"
 
 namespace Falcata {
 
@@ -29,7 +31,8 @@ namespace Falcata {
  * Labels are column-major [target * num_data + i] with finite values in [0, 1] (hard {0, 1}
  * or soft probabilities). Works in both tree_mode="scalar" (T trees/round, CPU & CUDA) and
  * tree_mode="vector_leaf" (one shared-structure T-output tree/round on CUDA, with SketchBoost
- * gradient sketching when T > 16 or sketch_method != "none").
+ * gradient sketching when T > 16 or sketch_method != "none"). A NaN label is missing: its gradient
+ * and Hessian are 0, and the initial scores leave it out.
  */
 class MultiLabelBinaryLogloss : public ObjectiveFunction {
  public:
@@ -96,6 +99,14 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
         }
       }
     }
+    missing_ = metadata.label_missing();
+    any_missing_ = AnyMachineHasMissingLabels(missing_);
+    target_has_label_.clear();
+    target_has_gradients_.clear();
+    if (any_missing_) {
+      target_has_label_ = FindLabelledTargets(missing_, num_data_, num_target_, GetName(), IsDataShard());
+      target_has_gradients_ = FindTargetsWithGradients(missing_, weights_, num_data_, num_target_);
+    }
     target_init_scores_.assign(static_cast<size_t>(num_target_), 0.0);
     double sum_weights = 0.0;
     if (weights_ == nullptr) {
@@ -126,7 +137,15 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
       if (Network::num_machines() > 1) {
         sum_y = Network::GlobalSyncUpBySum(sum_y);
       }
-      target_init_scores_[static_cast<size_t>(k)] = ComputeInitLogOdds(sum_y, sum_weights);
+      double target_weight = sum_weights;
+      if (any_missing_) {
+        // a missing label is stored as 0, so only the weight sum depends on the mask
+        target_weight = LabelledWeight(missing_, weights_, k, num_data_, deterministic_);
+        if (Network::num_machines() > 1) {
+          target_weight = Network::GlobalSyncUpBySum(target_weight);
+        }
+      }
+      target_init_scores_[static_cast<size_t>(k)] = ComputeInitLogOdds(sum_y, target_weight);
     }
   }
 
@@ -173,6 +192,8 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
         }
       }
     }
+    ZeroMissingLabelGradients(missing_, 0, static_cast<size_t>(num_target_) * static_cast<size_t>(num_data_),
+                              gradients, hessians);
   }
 
   void ConvertOutput(const double* input, double* output) const override {
@@ -220,6 +241,21 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
 
   bool IsConstantHessian() const override { return false; }
 
+  void ZeroMissingLabelNoise(score_t* gradients) const override {
+    ZeroMissingLabelGradients(missing_, 0, static_cast<size_t>(num_target_) * static_cast<size_t>(num_data_),
+                              gradients, gradients);
+  }
+
+  bool SkipEmptyClass() const override { return any_missing_; }
+
+  bool ClassNeedTrain(int class_id) const override {
+    return target_has_label_.empty() || target_has_label_[static_cast<size_t>(class_id)];
+  }
+
+  bool TargetHasGradients(int target) const override {
+    return target_has_gradients_.empty() || target_has_gradients_[static_cast<size_t>(target)];
+  }
+
   double BoostFromScore(int class_id) const override {
     return target_init_scores_[static_cast<size_t>(class_id)];
   }
@@ -228,11 +264,12 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
     if (row_mult == nullptr) {
       return BoostFromScore(class_id);
     }
-    const label_t* target_label = label_ + static_cast<size_t>(class_id) * static_cast<size_t>(num_data_);
+    const size_t label_offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data_);
+    const label_t* target_label = label_ + label_offset;
     auto sums = Threading::ParallelSum2<data_size_t>(
-        num_data_, deterministic_, [this, target_label, row_mult](data_size_t i, double* sl, double* sw) {
+        num_data_, deterministic_, [this, target_label, label_offset, row_mult](data_size_t i, double* sl, double* sw) {
           const uint8_t m = row_mult[i];
-          if (m == 0u) return;
+          if (m == 0u || IsLabelMissing(missing_, label_offset + static_cast<size_t>(i))) return;
           const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
                                                  : static_cast<double>(m);
           *sl += static_cast<double>(target_label[i]) * w;
@@ -275,6 +312,14 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
   double sigmoid_ = 1.0;
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
+  /*! \brief Bitmask of missing (NaN) labels, or nullptr if every target is observed in every row */
+  const uint32_t* missing_ = nullptr;
+  /*! \brief True if any machine has missing labels */
+  bool any_missing_ = false;
+  /*! \brief Whether each target has a label at all (empty without a mask) */
+  std::vector<bool> target_has_label_;
+  /*! \brief See TargetHasGradients; empty when no label is missing */
+  std::vector<bool> target_has_gradients_;
   const label_t* weights_ = nullptr;
   std::vector<double> target_init_scores_;
   bool deterministic_ = false;

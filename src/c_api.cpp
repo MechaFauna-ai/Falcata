@@ -194,8 +194,11 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
 void Booster::CheckDatasetResetConfig(
     const Config& old_config,
     const std::unordered_map<std::string, std::string>& new_param) {
+  // checked against tree_mode and num_class, which a partial map may not hold: see Booster::ResetConfig
+  std::unordered_map<std::string, std::string> checked_param = new_param;
+  checked_param.erase("target_weights");
   Config new_config;
-  new_config.Set(new_param);
+  new_config.Set(checked_param);
   if (new_param.count("data_random_seed") &&
       new_config.data_random_seed != old_config.data_random_seed) {
     Log::Fatal("Cannot change data_random_seed after constructed Dataset handle.");
@@ -363,8 +366,11 @@ void Booster::ResetConfig(const char* parameters) {
   if (param.count("strict_params") == 0 && config_.strict_params) {
     param["strict_params"] = "true";
   }
+  // target_weights is checked with the booster's tree_mode and num_class, when the reset is merged into config_ below
+  std::unordered_map<std::string, std::string> checked_param = param;
+  checked_param.erase("target_weights");
   Config new_config;
-  new_config.Set(param);
+  new_config.Set(checked_param);
   if (train_data_ == nullptr && !new_config.forcedsplits_filename.empty()) {
     Log::Fatal("forcedsplits_filename can only be changed for a booster with training data");
   }
@@ -748,7 +754,8 @@ bool UpdateEarlyStoppingStep(
   bool triggered_stop = false;
   for (int slot = 0; slot < num_slots; ++slot) {
     const double metric_value = cur_scores[slot];
-    bool improved = first_time;
+    // NaN from the start (a validation set without labels): any value is better
+    bool improved = first_time || (std::isnan(es_best_score[slot]) && !std::isnan(metric_value));
     if (!improved) {
       if (higher_better[slot] != 0) {
         improved = metric_value > es_best_score[slot] + min_delta[slot];
@@ -776,8 +783,8 @@ bool UpdateEarlyStoppingStep(
       ++es_evals_since_best[slot];
     }
 
-    if (early_stop_active[slot] == 0) {
-      continue;
+    if (early_stop_active[slot] == 0 || std::isnan(es_best_score[slot])) {
+      continue;  // a metric that has only been NaN neither stops training nor picks the best iteration
     }
     if (es_evals_since_best[slot] >= stopping_rounds) {
       *stop_reason = 1;
@@ -1347,10 +1354,6 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
     return;
   }
   CheckOrdinalTrainFieldsUnchanged();
-  if (boosting_->LeafValueDim() > 1) {
-    // GBDT::ResetTrainingData refuses vector-leaf models, so their objective keeps its metadata (as before)
-    return;
-  }
   std::unique_ptr<ObjectiveFunction> objective(
       ObjectiveFunction::CreateObjectiveFunction(config_.objective, config_));
   if (objective != nullptr) {

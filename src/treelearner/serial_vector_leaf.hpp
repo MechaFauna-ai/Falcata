@@ -10,6 +10,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/tree.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,10 +44,131 @@ struct VectorLeafPlan {
   int sketch_targets = 0;
   SketchMethod sketch_method = SketchMethod::kNone;
   bool varying_hessian = false;
+  /*! \brief With missing labels, the targets' Hessians differ by more than their curvature: a mean over the targets
+   *  would let a split gain from separating labelled from unlabelled rows. Each target then gets the histogram plane of
+   *  its own Hessian; targets with equal ids share one. -1: no say in the splits. Empty: the shared Hessian serves all. */
+  std::vector<int> hessian_group;
+  /*! \brief whether targets miss their labels in different rows, whatever the sketch makes of it */
+  bool labels_differ = false;
+  /*! \brief number of those planes, after the sketch_targets gradient planes */
+  int hessian_planes = 0;
+  int num_planes() const { return sketch_targets + hessian_planes; }
   bool needs_full_refit = false;
+  // Floor of a target's Hessian sum + lambda_l2 in the refit (RefitMinSumHessian)
+  double refit_min_sum_hessian = 0.0;
+  // target_weights, or empty when every target counts the same. Split choice only: target t's gradient enters the
+  // split search times sqrt(target_weights[t]), so its gain term G_t^2 / (H + lambda) counts target_weights[t] times;
+  // the leaf values are refitted from the unweighted gradients.
+  std::vector<double> target_weights;
+  // target_weights for SampleSketchTargets: also 0 for the targets without gradients
+  std::vector<double> sampling_weights;
 };
 
-inline VectorLeafPlan ResolvePlan(const Config* config) {
+/*! \brief target_weights if they weight the split search at all, else empty (unset, or all 1) */
+inline std::vector<double> ActiveTargetWeights(const Config* config) {
+  const std::vector<double>& weights = config->target_weights;
+  const bool active = std::any_of(weights.begin(), weights.end(), [](double w) { return w != 1.0; });
+  return active ? weights : std::vector<double>();
+}
+
+/*!
+ * \brief Floor of a target's Hessian sum + lambda_l2 in the full refit. min_sum_hessian_in_leaf damps targets whose own
+ *        Hessian (nearly) vanishes in a leaf, as rare classes do. The Hessians of multi_regression are the row weights,
+ *        so with missing labels the floor would only shrink the values of targets with few labels in a leaf.
+ */
+inline double RefitMinSumHessian(const Config* config, bool masked_labels) {
+  return (masked_labels && config->objective == std::string("multi_regression")) ? 0.0
+                                                                                 : config->min_sum_hessian_in_leaf;
+}
+
+/*! \brief target_weights with 0 for the targets without gradients, for SampleSketchTargets (empty: all 1) */
+inline std::vector<double> SamplingWeights(std::vector<double> target_weights,
+                                           const std::vector<bool>& trainable_targets) {
+  if (std::find(trainable_targets.begin(), trainable_targets.end(), false) != trainable_targets.end()) {
+    target_weights.resize(trainable_targets.size(), 1.0);
+    for (size_t t = 0; t < trainable_targets.size(); ++t) {
+      if (!trainable_targets[t]) {
+        target_weights[t] = 0.0;
+      }
+    }
+  }
+  return target_weights;
+}
+
+/*!
+ * \brief VectorLeafPlan::hessian_group. Empty if every target misses the same rows: those rows then count for nothing, as
+ *        if they were not in the data (LabelledRows), except that bagging and quantization still draw for them.
+ *        Otherwise the targets of multi_regression, whose Hessians are the row weights, share a plane if they miss the
+ *        same rows; those of multi_label differ per target.
+ */
+inline std::vector<int> TargetHessianGroups(const Config* config, const Metadata& labels, int num_targets,
+                                            const std::vector<double>& target_weights) {
+  const bool is_regression = config->objective == std::string("multi_regression");
+  if (num_targets <= 1 || (!is_regression && config->objective != std::string("multi_label"))) {
+    return {};
+  }
+  const std::vector<int> same_rows = labels.TargetsWithSameMissingRows(num_targets);
+  if (same_rows.empty()) {
+    return {};
+  }
+  std::vector<int> group(static_cast<size_t>(num_targets), -1);
+  std::vector<int> first_target;  // of each set of missing rows
+  int num_scored = 0;
+  for (int t = 0; t < num_targets; ++t) {
+    if (!target_weights.empty() && !(target_weights[static_cast<size_t>(t)] > 0.0)) {
+      continue;
+    }
+    const int first = same_rows[static_cast<size_t>(t)];
+    const auto found = std::find(first_target.begin(), first_target.end(), first);
+    const size_t g = static_cast<size_t>(found - first_target.begin());
+    if (g == first_target.size()) {
+      first_target.push_back(first);
+    }
+    group[static_cast<size_t>(t)] = is_regression ? static_cast<int>(g) : num_scored;
+    ++num_scored;
+  }
+  if (first_target.size() <= 1) {
+    return {};
+  }
+  return group;
+}
+
+/*! \brief Hessian planes needed when any sketch_targets of the targets may be searched */
+inline int NumHessianPlanes(const std::vector<int>& hessian_group, int sketch_targets) {
+  return hessian_group.empty() ?
+    0 : std::min(sketch_targets, *std::max_element(hessian_group.begin(), hessian_group.end()) + 1);
+}
+
+/*!
+ * \brief The extra Hessian plane of each searched target, or -1, given the targets in the gradient planes.
+ * \param sources one target per extra plane whose Hessians fill it; -1: the plane is unused
+ */
+inline std::vector<int> AssignHessianPlanes(const std::vector<int>& hessian_group, int hessian_planes,
+                                            const std::vector<int>& selected, std::vector<int>* sources) {
+  std::vector<int> plane_of_target(selected.size(), -1);
+  std::vector<int> plane_of_group(hessian_group.size(), -1);
+  sources->assign(static_cast<size_t>(hessian_planes), -1);
+  int used = 0;
+  for (size_t k = 0; k < selected.size(); ++k) {
+    const int group = hessian_group[static_cast<size_t>(selected[k])];
+    if (group < 0) {
+      continue;
+    }
+    int& plane = plane_of_group[static_cast<size_t>(group)];
+    if (plane < 0) {
+      CHECK_LT(used, hessian_planes);
+      plane = used++;
+      (*sources)[static_cast<size_t>(plane)] = selected[k];
+    }
+    plane_of_target[k] = plane;
+  }
+  return plane_of_target;
+}
+
+/*! \brief labels: when some (row, target) labels are missing, the targets of a row no longer share one Hessian. */
+inline VectorLeafPlan ResolvePlan(const Config* config, const Metadata& labels,
+                                  const std::vector<bool>& trainable_targets) {
+  const bool masked_labels = labels.label_missing() != nullptr;
   VectorLeafPlan plan;
   plan.full_targets = (config->tree_mode == std::string("vector_leaf") && config->num_class > 1)
                           ? config->num_class
@@ -58,8 +181,13 @@ inline VectorLeafPlan ResolvePlan(const Config* config) {
                           obj == std::string("multiclassova") ||
                           obj == std::string("multi_label") ||
                           obj == std::string("ordinal_cdf") ||
-                          obj == std::string("distributional"));
-  const std::string sm = config->ResolvedSketchMethod();
+                          obj == std::string("distributional") ||
+                          (masked_labels && obj == std::string("multi_regression")));
+  plan.refit_min_sum_hessian = RefitMinSumHessian(config, masked_labels);
+  plan.target_weights = ActiveTargetWeights(config);
+  plan.hessian_group = TargetHessianGroups(config, labels, plan.full_targets, plan.target_weights);
+  plan.labels_differ = !plan.hessian_group.empty();
+  const std::string sm = config->ResolvedSketchMethod(plan.labels_differ);
   if (sm == std::string("none")) {
     plan.sketch_method = SketchMethod::kNone;
     plan.sketch_targets = plan.full_targets;
@@ -81,7 +209,13 @@ inline VectorLeafPlan ResolvePlan(const Config* config) {
   } else {
     Log::Fatal("Unknown sketch_method=%s.", sm.c_str());
   }
-  plan.needs_full_refit = (plan.sketch_method != SketchMethod::kNone) || plan.varying_hessian;
+  if (plan.sketch_method == SketchMethod::kRandomProj) {
+    plan.hessian_group.clear();
+  }
+  plan.hessian_planes = NumHessianPlanes(plan.hessian_group, plan.sketch_targets);
+  plan.sampling_weights = SamplingWeights(plan.target_weights, trainable_targets);
+  plan.needs_full_refit = (plan.sketch_method != SketchMethod::kNone) || plan.varying_hessian ||
+                          !plan.target_weights.empty();
   return plan;
 }
 
@@ -90,6 +224,41 @@ inline uint64_t SplitMix64(uint64_t* state) {
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
   return z ^ (z >> 31);
+}
+
+/*! \brief K of the T targets for sketch_method=random_sample, ascending. Targets of weight 0 cannot choose a split, so
+ *         they only fill up the planes when fewer than K targets have a weight. */
+inline std::vector<int> SampleSketchTargets(int T, int K, const std::vector<double>& target_weights, uint64_t* rng) {
+  std::vector<int> selected(static_cast<size_t>(T));
+  std::iota(selected.begin(), selected.end(), 0);
+  int num_eligible = T;
+  if (!target_weights.empty()) {
+    const auto end = std::stable_partition(selected.begin(), selected.end(), [&target_weights](int t) {
+      return target_weights[static_cast<size_t>(t)] > 0.0;
+    });
+    num_eligible = static_cast<int>(end - selected.begin());
+  }
+  for (int i = 0; i < std::min(K, num_eligible); ++i) {
+    const int j = i + static_cast<int>(SplitMix64(rng) % static_cast<uint64_t>(num_eligible - i));
+    std::swap(selected[static_cast<size_t>(i)], selected[static_cast<size_t>(j)]);
+  }
+  selected.resize(static_cast<size_t>(K));
+  std::sort(selected.begin(), selected.end());
+  return selected;
+}
+
+/*!
+ * \brief Rows of a leaf with a non-zero shared Hessian. With missing labels, these are the rows that the row counts
+ *        estimated from Hessian sums (min_data_in_leaf, path_smooth) are about: a row without any label has none.
+ *        Nor has a row of weight 0.
+ */
+inline data_size_t LabelledRows(const score_t* shared_hessian, const data_size_t* rows, data_size_t num_rows) {
+  data_size_t labelled = 0;
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:labelled) if (num_rows >= 4096)
+  for (data_size_t i = 0; i < num_rows; ++i) {
+    labelled += shared_hessian[rows[i]] != 0.0f ? 1 : 0;
+  }
+  return labelled;
 }
 
 struct VectorSplitCandidate {
@@ -134,6 +303,8 @@ inline void PrepareSketch(
     uint64_t* sketch_iter,
     std::vector<score_t>* scratch_hess,
     std::vector<score_t>* scratch_grad,
+    std::vector<double>* plane_scales,
+    std::vector<int>* plane_hessian,
     const score_t** out_grad_ptr,
     const score_t** out_hess_ptr) {
   const int T = plan.full_targets;
@@ -141,18 +312,32 @@ inline void PrepareSketch(
   const size_t stride = static_cast<size_t>(num_data);
   const int num_threads = OMP_NUM_THREADS();
 
-  // 1. Shared Hessian plane: mean across T planes for varying-Hessian objectives,
+  const std::vector<double>& target_weights = plan.target_weights;
+  // The factor target_weights put on each plane's gradients, for the terms of the split gain that are not quadratic in
+  // them (VectorLeafReg::ForPlane).
+  plane_scales->assign(static_cast<size_t>(K), 1.0);
+  plane_hessian->clear();
+
+  // 1. Shared Hessian plane: (target-weighted) mean across T planes for varying-Hessian objectives,
   //    or plane 0 zero-copy for shared-Hessian objectives (multi_regression, multi_quantile).
   if (plan.varying_hessian) {
     scratch_hess->resize(stride);
     score_t* h_dst = scratch_hess->data();
-    const double inv_t = 1.0 / static_cast<double>(T);
+    double weight_sum = static_cast<double>(T);
+    if (!target_weights.empty()) {
+      weight_sum = 0.0;
+      for (const double w : target_weights) {
+        weight_sum += w;
+      }
+    }
+    const double inv_t = 1.0 / weight_sum;
     const double eps = static_cast<double>(kEpsilon);
 #pragma omp parallel for num_threads(num_threads) schedule(static, 512) if (num_data >= 2048)
     for (data_size_t i = 0; i < num_data; ++i) {
       double sum_h = 0.0;
       for (int t = 0; t < T; ++t) {
-        sum_h += static_cast<double>(full_hessians[static_cast<size_t>(t) * stride + static_cast<size_t>(i)]);
+        const double h = static_cast<double>(full_hessians[static_cast<size_t>(t) * stride + static_cast<size_t>(i)]);
+        sum_h += target_weights.empty() ? h : target_weights[static_cast<size_t>(t)] * h;
       }
       const double mean_h = sum_h * inv_t;
       h_dst[i] = (sum_h > 0.0) ? static_cast<score_t>(std::max(eps, mean_h)) : static_cast<score_t>(0.0f);
@@ -163,13 +348,54 @@ inline void PrepareSketch(
   }
 
   // 2. Gradient sketching (T -> K <= 16), matching CUDA bit-for-bit.
-  if (plan.sketch_method == SketchMethod::kNone) {
+  if (plan.sketch_method == SketchMethod::kNone && target_weights.empty() && plan.hessian_planes == 0) {
     *out_grad_ptr = full_gradients;
     return;
   }
 
-  scratch_grad->resize(static_cast<size_t>(K) * stride);
+  scratch_grad->resize(static_cast<size_t>(plan.num_planes()) * stride);
   score_t* g_dst = scratch_grad->data();
+  // plane k of the split search = target t's gradients times sqrt(target_weights[t])
+  const auto copy_target_plane = [&](int k, int t) {
+    const int threads = num_threads;  // MSVC does not take a captured variable in an OpenMP clause
+    const score_t* src = full_gradients + static_cast<size_t>(t) * stride;
+    score_t* dst = g_dst + static_cast<size_t>(k) * stride;
+    if (target_weights.empty()) {
+      std::memcpy(dst, src, stride * sizeof(score_t));
+      return;
+    }
+    const score_t scale = static_cast<score_t>(std::sqrt(target_weights[static_cast<size_t>(t)]));
+    (*plane_scales)[static_cast<size_t>(k)] = scale;
+#pragma omp parallel for num_threads(threads) schedule(static) if (num_data >= 2048)
+    for (data_size_t i = 0; i < num_data; ++i) {
+      dst[i] = src[i] * scale;
+    }
+  };
+  const auto copy_selected = [&](const std::vector<int>& selected) {
+    for (int k = 0; k < K; ++k) {
+      copy_target_plane(k, selected[static_cast<size_t>(k)]);
+    }
+    if (plan.hessian_planes > 0) {
+      std::vector<int> sources;
+      *plane_hessian = AssignHessianPlanes(plan.hessian_group, plan.hessian_planes, selected, &sources);
+      for (int d = 0; d < plan.hessian_planes; ++d) {
+        score_t* dst = g_dst + static_cast<size_t>(K + d) * stride;
+        const int t = sources[static_cast<size_t>(d)];
+        if (t < 0) {
+          std::fill_n(dst, stride, static_cast<score_t>(0.0f));
+        } else {
+          std::memcpy(dst, full_hessians + static_cast<size_t>(t) * stride, stride * sizeof(score_t));
+        }
+      }
+    }
+  };
+  if (plan.sketch_method == SketchMethod::kNone) {
+    std::vector<int> all_targets(static_cast<size_t>(T));
+    std::iota(all_targets.begin(), all_targets.end(), 0);
+    copy_selected(all_targets);
+    *out_grad_ptr = g_dst;
+    return;
+  }
 
   uint64_t rng_state = (static_cast<uint64_t>(static_cast<uint32_t>(config->seed)) << 32) ^
                        ((*sketch_iter) * 0x9E3779B97F4A7C15ULL) ^ 0xD1B54A32D192ED03ULL;
@@ -185,7 +411,7 @@ inline void PrepareSketch(
         const double g = static_cast<double>(g_plane[root_indices[j]]);
         e += g * g;
       }
-      energies[static_cast<size_t>(t)] = e;
+      energies[static_cast<size_t>(t)] = target_weights.empty() ? e : target_weights[static_cast<size_t>(t)] * e;
     }
     std::vector<int> selected(static_cast<size_t>(T));
     for (int t = 0; t < T; ++t) {
@@ -199,29 +425,10 @@ inline void PrepareSketch(
                       });
     selected.resize(static_cast<size_t>(K));
     std::sort(selected.begin(), selected.end());
-    for (int k = 0; k < K; ++k) {
-      const int t = selected[static_cast<size_t>(k)];
-      std::memcpy(g_dst + static_cast<size_t>(k) * stride,
-                  full_gradients + static_cast<size_t>(t) * stride,
-                  stride * sizeof(score_t));
-    }
+    copy_selected(selected);
   } else if (plan.sketch_method == SketchMethod::kRandomSample) {
-    std::vector<int> selected(static_cast<size_t>(T));
-    for (int t = 0; t < T; ++t) {
-      selected[static_cast<size_t>(t)] = t;
-    }
-    for (int i = 0; i < K; ++i) {
-      const int j = i + static_cast<int>(SplitMix64(&rng_state) % static_cast<uint64_t>(T - i));
-      std::swap(selected[static_cast<size_t>(i)], selected[static_cast<size_t>(j)]);
-    }
-    selected.resize(static_cast<size_t>(K));
-    std::sort(selected.begin(), selected.end());
-    for (int k = 0; k < K; ++k) {
-      const int t = selected[static_cast<size_t>(k)];
-      std::memcpy(g_dst + static_cast<size_t>(k) * stride,
-                  full_gradients + static_cast<size_t>(t) * stride,
-                  stride * sizeof(score_t));
-    }
+    const std::vector<int> selected = SampleSketchTargets(T, K, plan.sampling_weights, &rng_state);
+    copy_selected(selected);
   } else {
     // SketchBoost RandomProjection: Rademacher (+/- 1 / sqrt(K)) T x K matrix.
     const size_t proj_elems = static_cast<size_t>(T) * static_cast<size_t>(K);
@@ -252,6 +459,11 @@ inline void PrepareSketch(
           const int flip_t = static_cast<int>(SplitMix64(&rng_state) % static_cast<uint64_t>(T));
           proj[static_cast<size_t>(flip_t) * static_cast<size_t>(K) + static_cast<size_t>(k)] = -first;
         }
+      }
+    }
+    if (!target_weights.empty()) {
+      for (size_t idx = 0; idx < proj_elems; ++idx) {
+        proj[idx] *= static_cast<float>(std::sqrt(target_weights[idx / static_cast<size_t>(K)]));
       }
     }
 #pragma omp parallel for num_threads(num_threads) schedule(static, 256) if (num_data >= 1024)
@@ -650,13 +862,14 @@ inline void RefitFullVectorLeavesCPU(
     const score_t* full_gradients,
     const score_t* full_hessians,
     data_size_t num_data,
-    int full_targets) {
+    int full_targets,
+    double min_sum_hessian) {
   const int num_leaves = tree->num_leaves();
   const size_t stride = static_cast<size_t>(num_data);
   const double l1 = config->lambda_l1;
   const double l2 = config->lambda_l2;
   const double max_delta = config->max_delta_step;
-  const double min_denom = std::max(config->min_sum_hessian_in_leaf, static_cast<double>(kEpsilon));
+  const double min_denom = std::max(min_sum_hessian, static_cast<double>(kEpsilon));
   const int num_threads = OMP_NUM_THREADS();
   const size_t total_jobs = static_cast<size_t>(num_leaves) * static_cast<size_t>(full_targets);
 

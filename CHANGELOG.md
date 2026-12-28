@@ -71,6 +71,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   bound for the variance of a node. Only nodes with almost constant targets change.
 - `boosting=rf` accepts `extra_trees=true` or `feature_fraction_bynode < 1` as the
   only source of randomness.
+- Multi-target training takes missing labels: a NaN label in `multi_regression`,
+  `multi_label` or `multi_quantile` is left out of training and metrics (it was
+  trained as 0). New `target_weights` weights the shared splits of vector-leaf
+  trees, and `FalcataRegressor` accepts a 2-D `y`. Early stopping in `cv` is an error if
+  a fold has no label for the metric.
+- Changed: vector-leaf `multi_regression` honours `boost_from_average` and starts
+  from the target means by default. Set `boost_from_average=false` for the old models.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo

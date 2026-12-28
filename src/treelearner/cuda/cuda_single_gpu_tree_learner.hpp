@@ -123,6 +123,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     int gpu_device_id,
     data_size_t global_num_data) override;
 
+  bool LabelsChangeHistogramLayout() override;
+
   void SetPrecomputedGradMinMax(
     const score_t* grad_min_blocks, const score_t* grad_max_blocks,
     const score_t* hess_min_blocks, const score_t* hess_max_blocks,
@@ -724,8 +726,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // level flows: draw one row per leaf (leaves < 0 skipped) and upload them with the per-leaf row table on the
   // level's histogram stream; a no-op unless bynode_level_masks_
   void UploadLevelNodeMasks(const std::vector<int>& leaves);
-  /*! \brief max_delta_step of the root's own output, the output path_smooth pulls its children toward */
-  double RootMaxDeltaStep() const;
+  /*! \brief lambda_l1 and max_delta_step of the root's own output (of one plane of a vector leaf), the output
+   *  path_smooth pulls its children toward */
+  VectorLeafReg RootReg(int plane) const;
   // node keys also name the nodes of vector-leaf trees: extra_trees draws from them, and the tree count they start
   // from must not depend on which options are on (the CPU learner counts every tree)
   bool TracksNodeKeys() const { return bynode_keyed_ || vec_num_targets_ > 1; }
@@ -1349,17 +1352,27 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   // ---- vector-leaf (multi-target) training ----
   // Full model target count T (= num_class when tree_mode=vector_leaf and num_class > 1),
-  // and split-finding plane count K = vec_num_targets_ in [2, min(T, 16)].
+  // and split-finding targets K = vec_sketch_targets_ in [2, min(T, 16)]. vec_num_targets_ is the number of histogram
+  // planes: K, plus vec_hessian_planes_ <= K planes that hold single targets' Hessians when labels are missing.
   // When K < T or the objective has per-target varying Hessians (multiclass, multiclassova,
   // multi_label), SketchBoost projects/selects K gradient planes + a shared mean Hessian
   // for split scoring, then refits exact full-T Newton leaf values on GPU.
   enum class VecSketchMethod { kNone = 0, kTopK = 1, kRandomProj = 2, kRandomSample = 3 };
   int vec_full_targets_ = 0;
   int vec_num_targets_ = 0;
+  int vec_sketch_targets_ = 0;
+  int vec_hessian_planes_ = 0;
+  std::vector<int> vec_hessian_group_;  // VectorLeafPlan::hessian_group
+  std::vector<int> vec_plane_hessian_;  // per scored target: the plane with its own Hessian, or -1
+  std::vector<int> vec_host_hessian_sources_;
+  CUDAVector<int> cuda_vec_hessian_sources_;
+  bool vec_labels_differ_ = false;
   VecSketchMethod vec_sketch_method_ = VecSketchMethod::kNone;
   bool vec_varying_hessian_ = false;
   bool vec_needs_full_refit_ = false;
   bool vec_single_plane_hess_ = false;
+  // target_weights if any differs from 1, else empty: they weight the split search only (see VectorLeafPlan)
+  std::vector<double> vec_target_weights_;
   uint64_t vec_sketch_iter_ = 0;
   // Unsketched full-[T * num_data] device pointers for the active tree (valid when vec_needs_full_refit_).
   const score_t* vec_full_gradients_ = nullptr;
@@ -1371,9 +1384,18 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief path_smooth refit: SmoothRefitStructure's array, and the nodes' sums and outputs */
   CUDAVector<int> cuda_vec_smooth_structure_;
   CUDAVector<double> cuda_vec_smooth_scratch_;
+  /*! \brief labelled rows [leaf][target], with missing labels */
+  CUDAVector<data_size_t> cuda_vec_label_count_;
   CUDAVector<data_size_t> cuda_vec_refit_global_cnt_;
   CUDAVector<int> cuda_vec_selected_targets_;
   CUDAVector<float> cuda_vec_proj_matrix_;
+  // sqrt(target_weights) of the K gathered planes, and target_weights normalized to sum 1
+  CUDAVector<float> cuda_vec_plane_scales_;
+  CUDAVector<double> cuda_vec_hessian_weights_;
+  bool vec_hessian_weights_uploaded_ = false;
+  std::vector<float> vec_host_plane_scales_;
+  /*! \brief the factor of target_weights on each plane's gradients this tree (VectorLeafReg::ForPlane) */
+  std::vector<double> vec_plane_scales_;
   std::vector<int> vec_sketch_host_selected_;
   std::vector<float> vec_sketch_host_proj_;
   // Per-plane leaf-splits structs: slots [0, T) mirror the smaller leaf with
@@ -1402,21 +1424,29 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Refuse dataset/config shapes the vector flow does not cover.
   void CheckVectorLeafSupported() const;
   void ResolveVectorSketchConfig();
+  // whether the split search uses a shared mean Hessian and the leaves are refitted: depends on the labels too
+  void ResolveVectorHessianMode();
   void PrepareVectorSketchBeforeTrain(const data_size_t* bag_indices, data_size_t root_num_data);
   void RefitFullVectorLeavesCUDA(CUDATree* tree);
   /*! \brief the refit under path_smooth; the host tree must be complete */
-  void RefitFullVectorLeavesSmoothCUDA(CUDATree* tree);
+  void RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, double min_sum_hessian);
+  void LaunchVectorRootOutputKernel(CUDALeafSplitsStruct* planes);
+  /*! \brief Size the per-plane buffers for vec_sketch_targets_ + vec_hessian_planes_ planes */
+  void ResizeVectorPlanes();
+  void LaunchVectorLeafLabelCountKernel(const uint32_t* label_missing, int num_leaves, data_size_t* out_label_count);
   void LaunchVectorSmoothRefitKernel(const VectorLeafSmoothRefit& refit, double* leaf_value_scalar);
   const score_t* VectorPlaneHessianPtr(int plane) const {
     return vec_single_plane_hess_ ? hessians_ : (hessians_ + static_cast<size_t>(plane) * num_data_);
   }
-  void LaunchVectorMeanHessianKernel(const score_t* full_hessians, score_t* out_mean_hessian,
-                                     data_size_t num_data, int num_targets);
+  // target_weights: normalized weights of the mean, or nullptr for the plain mean
+  void LaunchVectorMeanHessianKernel(const score_t* full_hessians, const double* target_weights,
+                                     score_t* out_mean_hessian, data_size_t num_data, int num_targets);
   void LaunchSketchTargetEnergyKernel(const score_t* full_gradients, const data_size_t* bag_indices,
                                       data_size_t num_used, data_size_t num_data, int num_targets,
                                       double* out_energy);
+  // plane_scales: a factor per gathered plane, or nullptr for plain copies
   void LaunchSketchGatherTargetsKernel(const score_t* full_gradients, const int* selected_targets,
-                                       data_size_t num_data, int num_sketch, score_t* out_sketch_grad);
+                                       const float* plane_scales, data_size_t num_data, int num_sketch, score_t* out_sketch_grad);
   void LaunchSketchRandomProjKernel(const score_t* full_gradients, const float* proj_matrix,
                                     data_size_t num_data, int num_targets, int num_sketch,
                                     score_t* out_sketch_grad);

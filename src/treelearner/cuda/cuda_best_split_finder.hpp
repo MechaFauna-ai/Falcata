@@ -430,9 +430,10 @@ class CUDABestSplitFinder {
    *  planes. \p plane_slab holds the level's per-role leaf-splits planes at
    *  [(2 * pair + role) * T + t]; plane 0 of each role mirrors the primary
    *  struct the descriptor points at. Split decisions are identical to the
-   *  per-pair FindBestSplitsForLeafVector (same kernel body). */
+   *  per-pair FindBestSplitsForLeafVector (same kernel body). With SetVectorRowHessians, the counts of pair_descs,
+   *  which must be those of the leaf structs, are replaced by the labelled ones. */
   void FindBestSplitsForLevelVector(
-    const CUDAHybridPairDescriptor* pair_descs,
+    CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs,
     const CUDALeafSplitsStruct* plane_slab,
     const VectorQuantArgs& quant,
@@ -478,6 +479,17 @@ class CUDABestSplitFinder {
     vec_pair_node_keys_[0] = smaller_key;
     vec_pair_node_keys_[1] = larger_key;
   }
+  /*! \brief vector leaves, per scored target: the factor of target_weights on its plane's gradients
+   *  (VectorLeafReg::ForPlane), and the plane that holds its own Hessian, or -1 for the shared one. The planes after
+   *  the scored targets are such Hessian planes. */
+  void SetVectorTargets(const std::vector<double>& scales, const std::vector<int>& plane_hessian) {
+    vec_search_targets_ = static_cast<int>(scales.size());
+    vec_plane_scales_ = scales;
+    vec_plane_hessian_ = plane_hessian;
+  }
+  /*! \brief vector leaves with missing labels: the shared Hessians of this tree's rows. The split search then counts a
+   *  leaf's rows with a non-zero one, as the CPU learner (vector_leaf_cpu::LabelledRows). nullptr: it counts them all. */
+  void SetVectorRowHessians(const score_t* row_hessians) { vec_row_hessians_ = row_hessians; }
   /*! \brief per level: two keys (smaller, larger role) for each pair, uploaded on stream */
   void SetVectorLevelNodeKeys(const std::vector<uint64_t>& keys, cudaStream_t stream);
   void EnableLevelNodeMasks(const bool enable) { level_node_masks_ = enable && select_features_by_node_; }
@@ -1150,7 +1162,7 @@ class CUDABestSplitFinder {
     const data_size_t global_num_data_in_larger_leaf,
     const VectorQuantArgs& quant);
 
-  /*! \brief lambda_l1, max_delta_step, path_smooth or extra_trees: the vector-leaf search takes the kernels of
+  /*! \brief lambda_l1, max_delta_step, path_smooth, extra_trees or missing labels: the vector-leaf search takes the kernels of
    *  cuda_best_split_finder_vector_reg.cu instead of the tuned closed-form ones */
   bool VectorUsesRegSearch() const;
   void LaunchFindBestSplitsForLeafKernelVectorReg(
@@ -1159,6 +1171,7 @@ class CUDABestSplitFinder {
     const data_size_t num_data,
     const VectorQuantArgs& quant,
     cudaStream_t stream);
+  void LaunchCountLabelledRowsKernel(CUDAHybridPairDescriptor* pair_descs, int num_pairs, cudaStream_t stream);
   void LaunchFindBestSplitsForLevelKernelVectorReg(
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs,
@@ -1513,6 +1526,11 @@ class CUDABestSplitFinder {
   /*! \brief vector leaves with extra_trees: the searched nodes' keys */
   CUDAVector<uint64_t> cuda_vec_level_node_keys_;
   uint64_t vec_pair_node_keys_[2] = {0, 0};
+  int vec_search_targets_ = 0;
+  std::vector<double> vec_plane_scales_;
+  std::vector<int> vec_plane_hessian_;
+  const score_t* vec_row_hessians_ = nullptr;
+  CUDAVector<CUDAHybridPairDescriptor> cuda_vec_count_desc_;
   CUDAVector<int> cuda_invalidate_leaves_;
   /*! \brief cuda_plan key invalidate_async: the host source of the last asynchronous upload of the leaf list */
   std::vector<int> invalidate_leaves_host_;

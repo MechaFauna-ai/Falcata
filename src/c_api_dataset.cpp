@@ -3614,6 +3614,7 @@ int FLC_DatasetGetSubset(
     }
   }
   ret->CopySubrow(full_dataset, used_row_indices, num_used_row_indices, true, zc_override);
+  ret->mutable_metadata()->DropEmptyLabelMask();
   *out = ret.release();
   API_END();
 }

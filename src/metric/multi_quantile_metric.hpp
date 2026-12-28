@@ -7,6 +7,7 @@
 
 #include <Falcata/metric.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/threading.h>
 
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "../objective/label_mask_stats.hpp"
 #include "../objective/multi_quantile_math.hpp"
 
 namespace Falcata {
@@ -61,6 +63,10 @@ class MultiQuantileMetric : public Metric {
         sum_weights_ += static_cast<double>(weights_[i]);
       }
     }
+    missing_ = metadata.label_missing();
+    if (missing_ != nullptr) {
+      sum_weights_ = SumLabelledWeights(missing_, weights_, 1, num_data_);
+    }
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction*) const override {
@@ -72,7 +78,7 @@ class MultiQuantileMetric : public Metric {
     const double sum_loss = Threading::ParallelSum<data_size_t>(
         num_data_, deterministic_, [this, score, K, n](data_size_t i) {
           const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
-          if (w == 0.0) {
+          if (w == 0.0 || IsLabelMissing(missing_, static_cast<size_t>(i))) {
             return 0.0;
           }
           const double y = static_cast<double>(label_[i]);
@@ -90,6 +96,8 @@ class MultiQuantileMetric : public Metric {
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
   const label_t* weights_ = nullptr;
+  /*! \brief Bitmask of the rows whose label is NaN (left out), or nullptr */
+  const uint32_t* missing_ = nullptr;
   double sum_weights_ = 0.0;
   std::vector<double> alphas_;
   bool deterministic_ = false;

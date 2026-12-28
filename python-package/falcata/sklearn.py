@@ -29,6 +29,7 @@ from .basic import (
     _FALCATA_LabelType,
     _FALCATA_PredictReturnType,
     _FALCATA_WeightType,
+    _label_matrix_to_numpy,
     _log_warning,
     _validate_params_if_strict,
 )
@@ -53,6 +54,7 @@ from .compat import (
     _is_arrow_dataframe,
     _sklearn_version,
     pd_DataFrame,
+    pd_Series,
 )
 from .engine import train
 
@@ -68,6 +70,32 @@ __all__ = [
     "FalcataRanker",
     "FalcataRegressor",
 ]
+
+# Objective, with its aliases, that fits several quantiles of one label per row, and skips rows without a label.
+_MULTI_QUANTILE_OBJECTIVES = {"multi_quantile", "multiquantile", "quantile_multi"}
+
+# Objectives, with their aliases, that fit one output per label column.
+_LABEL_MATRIX_OBJECTIVES = {
+    "multi_regression",
+    "multi_label",
+    "multilabel",
+    "multi_binary",
+    "binary_multi",
+}
+
+
+def _label_column_with_missing(y: Any) -> Optional[np.ndarray]:
+    """Return one label per row as a 1-D array if some labels are missing (NaN or null), else None."""
+    try:
+        column = (
+            y.to_numpy(dtype=np.float64, na_value=np.nan) if isinstance(y, pd_Series) else np.asarray(y, np.float64)
+        )
+    except (TypeError, ValueError):
+        return None  # left to the usual checks of y
+    if column.ndim == 2 and column.shape[1] == 1:
+        column = column[:, 0]
+    return column.astype(np.float32) if column.ndim == 1 and np.isnan(column).any() else None
+
 
 _CACHEABLE_SCALAR_TYPES = (bool, int, float, str)
 # Keyed by estimator instance without mutating estimator.__dict__ (required by sklearn check_dict_unchanged).
@@ -193,8 +221,12 @@ def _get_group_from_constructed_dataset(dataset: Dataset) -> Optional[np.ndarray
     return group
 
 
-def _get_label_from_constructed_dataset(dataset: Dataset) -> np.ndarray:
+def _get_label_from_constructed_dataset(dataset: Dataset, preds: np.ndarray) -> np.ndarray:
     label = dataset.get_label()
+    if preds.ndim == 2:
+        label_matrix = dataset._get_label_matrix()
+        if label_matrix is not None:  # 1-D for multi_quantile
+            label = label_matrix
     error_msg = (
         "Estimators in falcata.sklearn should only retrieve labels from a constructed Dataset. "
         "If you're seeing this message, it's a bug in falcata. Please report it at https://github.com/MechaFauna-ai/Falcata/issues."
@@ -231,7 +263,7 @@ class _ObjectiveFunctionWrapper:
             or ``func(y_true, y_pred, weight, group)``
             and returns (grad, hess):
 
-                y_true : numpy 1-D array of shape = [n_samples]
+                y_true : numpy 1-D array of shape = [n_samples] or numpy 2-D array of shape = [n_samples, n_targets] (for multi-target regression, NaN = missing)
                     The target values.
                 y_pred : numpy 1-D array of shape = [n_samples] or numpy 2-D array of shape = [n_samples, n_classes] (for multi-class task)
                     The predicted values.
@@ -283,7 +315,7 @@ class _ObjectiveFunctionWrapper:
             The value of the second order derivative (Hessian) of the loss
             with respect to the elements of preds for each sample point.
         """
-        labels = _get_label_from_constructed_dataset(dataset)
+        labels = _get_label_from_constructed_dataset(dataset, preds)
         argc = self._argc
         if argc == 2:
             grad, hess = self.func(labels, preds)  # type: ignore[call-arg]
@@ -320,7 +352,7 @@ class _EvalFunctionWrapper:
             and returns (metric_name, metric_value, maximize) or
             list of (metric_name, metric_value, maximize):
 
-                y_true : numpy 1-D array of shape = [n_samples]
+                y_true : numpy 1-D array of shape = [n_samples] or numpy 2-D array of shape = [n_samples, n_targets] (for multi-target regression, NaN = missing)
                     The target values.
                 y_pred : numpy 1-D array of shape = [n_samples] or numpy 2-D array shape = [n_samples, n_classes] (for multi-class task)
                     The predicted values.
@@ -367,7 +399,7 @@ class _EvalFunctionWrapper:
         maximize : bool
             Are higher values better? e.g. ``True`` for AUC and ``False`` for binary error.
         """
-        labels = _get_label_from_constructed_dataset(dataset)
+        labels = _get_label_from_constructed_dataset(dataset, preds)
         argc = self._argc
         if argc == 2:
             return self.func(labels, preds)  # type: ignore[call-arg]
@@ -598,6 +630,9 @@ def _validate_eval_set_Xy(
 
 class FalcataModel(_FalcataModelBase):
     """Implementation of the scikit-learn API for Falcata."""
+
+    # columns of the y given to the last fit; a class attribute so that estimators pickled before it existed have it
+    _n_targets: int = 1
 
     def __init__(
         self,
@@ -846,6 +881,7 @@ class FalcataModel(_FalcataModelBase):
         tags.input_tags.allow_nan = tags_dict["allow_nan"]
         tags.input_tags.sparse = "sparse" in tags_dict["X_types"]
         tags.target_tags.one_d_labels = "1dlabels" in tags_dict["X_types"]
+        tags.target_tags.multi_output = tags_dict.get("multioutput", False)
         return tags
 
     def __sklearn_tags__(self) -> Optional["_sklearn_Tags"]:
@@ -963,7 +999,7 @@ class FalcataModel(_FalcataModelBase):
         if stage == "fit":
             if self._objective is None:
                 if isinstance(self, FalcataRegressor):
-                    self._objective = "regression"
+                    self._objective = "multi_regression" if self._n_targets > 1 else "regression"
                 elif isinstance(self, FalcataClassifier):
                     if self._n_classes > 2:
                         self._objective = "multiclass"
@@ -1004,6 +1040,12 @@ class FalcataModel(_FalcataModelBase):
             for alias in _ConfigAliases.get("num_class"):
                 params.pop(alias, None)
             params["num_class"] = self._n_classes
+        elif self._n_targets > 1:
+            for alias in _ConfigAliases.get("num_class"):
+                num_class = params.pop(alias, None)
+                if num_class is not None and int(num_class) != self._n_targets:
+                    raise ValueError(f"{alias}={num_class} does not match the {self._n_targets} columns of y")
+            params["num_class"] = self._n_targets
         if hasattr(self, "_eval_at"):
             eval_at = self._eval_at
             for alias in _ConfigAliases.get("eval_at"):
@@ -1017,7 +1059,7 @@ class FalcataModel(_FalcataModelBase):
         if original_metric is None:
             # try to deduce from class instance
             if isinstance(self, FalcataRegressor):
-                original_metric = "l2"
+                original_metric = "multi_rmse" if self._n_targets > 1 else "l2"
             elif isinstance(self, FalcataClassifier):
                 original_metric = "multi_logloss" if self._n_classes > 2 else "binary_logloss"
             elif isinstance(self, FalcataRanker):
@@ -1081,7 +1123,13 @@ class FalcataModel(_FalcataModelBase):
         eval_exposure: Optional[List[_FALCATA_InitScoreType]] = None,
     ) -> "FalcataModel":
         """Docstring is set after definition, using a template."""
+        y_matrix = self._check_label_matrix(y)
         params = self._process_params(stage="fit")
+        if y_matrix is not None and y_matrix.ndim == 2 and isinstance(self._objective, str):
+            if self._objective.strip().lower() not in _LABEL_MATRIX_OBJECTIVES:
+                raise ValueError(
+                    f"objective='{self._objective}' takes one label per row, but y has {y_matrix.shape[1]} columns"
+                )
 
         # Do not modify original args in fit function
         # Refer to https://github.com/lightgbm-org/LightGBM/pull/2619
@@ -1105,6 +1153,7 @@ class FalcataModel(_FalcataModelBase):
         # Validate parameter keys after sklearn wrapper options are consumed and before Dataset/GPU work.
         _validate_params_if_strict(params)
 
+        _y: Any
         if isinstance(X, pd_DataFrame):
             _X, _y = X, y
             self.n_features_in_ = _X.shape[1]
@@ -1113,6 +1162,21 @@ class FalcataModel(_FalcataModelBase):
             shape = _arrow_dataframe_shape(X)
             assert shape is not None
             self.n_features_in_ = shape[1]
+        elif y_matrix is not None:
+            # y was checked above: unlike scikit-learn's own check, that one lets NaN (missing labels) through
+            _X, _y = (
+                _FalcataValidateData(
+                    self,
+                    X,
+                    y="no_validation",
+                    reset=True,
+                    accept_sparse=True,
+                    ensure_all_finite=False,
+                    ensure_min_samples=2,
+                ),
+                None,
+            )
+            self.n_features_in_ = _X.shape[1]
         else:
             # NOTE: _FalcataValidateData() is also responsible for setting n_features_in_
             _X, _y = _FalcataValidateData(
@@ -1127,6 +1191,10 @@ class FalcataModel(_FalcataModelBase):
                 # raise an error on 0-row and 1-row inputs
                 ensure_min_samples=2,
             )
+        if y_matrix is not None:
+            if y_matrix.shape[0] != _X.shape[0]:
+                raise ValueError(f"y has {y_matrix.shape[0]} rows, but X has {_X.shape[0]} rows")
+            _y = y_matrix
         if sample_weight is not None:
             if SKLEARN_CHECK_SAMPLE_WEIGHT_HAS_ALLOW_ZERO_WEIGHTS_ARG:
                 sample_weight = _FalcataCheckSampleWeight(sample_weight, _X, allow_all_zero_weights=True)
@@ -1170,6 +1238,17 @@ class FalcataModel(_FalcataModelBase):
                 if valid_data[0] is X and valid_data[1] is y:
                     valid_set = train_set
                 else:
+                    eval_label = valid_data[1]
+                    if self._fit_objective_name() in _MULTI_QUANTILE_OBJECTIVES:
+                        eval_column = _label_column_with_missing(eval_label)
+                        eval_label = eval_label if eval_column is None else eval_column
+                    if y_matrix is not None:
+                        eval_matrix = _label_matrix_to_numpy(eval_label)
+                        eval_targets = 1 if eval_matrix is None else eval_matrix.shape[1]
+                        if eval_targets != self._n_targets:
+                            raise ValueError(
+                                f"The labels of eval_set {i} have {eval_targets} columns, but y has {self._n_targets}"
+                            )
                     valid_weight = _extract_evaluation_meta_data(
                         collection=eval_sample_weight,
                         name="eval_sample_weight",
@@ -1210,7 +1289,7 @@ class FalcataModel(_FalcataModelBase):
                     )
                     valid_set = Dataset(
                         data=valid_data[0],
-                        label=valid_data[1],
+                        label=eval_label,
                         weight=valid_weight,
                         group=valid_group,
                         init_score=valid_init_score,
@@ -1288,6 +1367,17 @@ class FalcataModel(_FalcataModelBase):
             saved_kw = {k: v for k, v in comp_kw.items() if k != "X_sample"}
             self._compression_spec = (self.compression, saved_kw)
         return self
+
+    def _fit_objective_name(self) -> Optional[str]:
+        """Return the objective ``fit`` will use, also if given under a parameter alias; None if unset or a callable."""
+        objective = self.objective
+        for alias in _ConfigAliases.get("objective"):
+            objective = self._other_params.get(alias, objective)
+        return objective.strip().lower() if isinstance(objective, str) else None
+
+    def _check_label_matrix(self, y: Any) -> Optional[np.ndarray]:
+        """Return a ``y`` with several columns, or with missing labels the objective skips; None: the usual checks apply."""
+        return None
 
     def compress(self, method: str, **kwargs: Any) -> Any:
         """Losslessly compress the fitted Booster of this estimator."""
@@ -1857,10 +1947,59 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
             tags = {}
         # override those with Falcata-specific preferences
         tags.update(FalcataModel._more_tags(self))
+        tags["multioutput"] = True
         return tags
 
     def __sklearn_tags__(self) -> "_sklearn_Tags":
         return super().__sklearn_tags__()
+
+    def _check_label_matrix(self, y: Any) -> Optional[np.ndarray]:
+        matrix = _label_matrix_to_numpy(y)
+        if matrix is None and self._fit_objective_name() in _MULTI_QUANTILE_OBJECTIVES:
+            matrix = _label_column_with_missing(y)
+        self._n_targets = 1 if matrix is None or matrix.ndim == 1 else matrix.shape[1]
+        if self.objective is None:
+            self._objective = None  # infer it from this y, not from the one of an earlier fit
+        if matrix is not None and np.isinf(matrix).any():
+            raise ValueError("Input y contains infinity or a value too large for dtype('float32').")
+        return matrix
+
+    def score(self, X: Any, y: Any, sample_weight: Any = None) -> float:
+        """Return the coefficient of determination R^2 of ``self.predict(X)``.
+
+        Parameters
+        ----------
+        X : array-like of shape = [n_samples, n_features]
+            Test samples.
+        y : array-like of shape = [n_samples] or [n_samples, n_targets]
+            True values. In a matrix, NaN is a missing label.
+        sample_weight : array-like of shape = [n_samples] or None, optional (default=None)
+            Sample weights.
+
+        Returns
+        -------
+        score : float
+            R^2, for several targets their unweighted mean. With missing labels, each target is scored on its own
+            labelled rows, and targets with fewer than two labels, or only labels of weight 0, are left out.
+        """
+        matrix = _label_matrix_to_numpy(y, dtype=np.float64)
+        if matrix is None or not np.isnan(matrix).any():
+            return super().score(X, y, sample_weight=sample_weight)
+        from sklearn.metrics import r2_score  # noqa: PLC0415
+
+        pred = np.asarray(self.predict(X))
+        if pred.shape != matrix.shape:
+            raise ValueError(f"y has shape {matrix.shape}, but the predictions have shape {pred.shape}")
+        weight = None if sample_weight is None else np.asarray(sample_weight)
+        scores = []
+        for target in range(matrix.shape[1]):
+            rows = ~np.isnan(matrix[:, target])
+            if weight is not None and not np.any(weight[rows]):
+                continue
+            if np.count_nonzero(rows) >= 2:
+                target_weight = None if weight is None else weight[rows]
+                scores.append(r2_score(matrix[rows, target], pred[rows, target], sample_weight=target_weight))
+        return float(np.mean(scores)) if scores else float("nan")
 
     def fit(  # type: ignore[override]
         self,
@@ -1921,6 +2060,12 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
         _base_doc[: _base_doc.find("group :")]  # type: ignore
         + _base_doc[_base_doc.find("eval_set :") :]
     )  # type: ignore
+    _base_doc = _base_doc.replace(
+        "polars Series of shape = [n_samples]\n",
+        "polars Series of shape = [n_samples], or a numpy array, DataFrame or list of lists "
+        "of shape = [n_samples, n_targets] (NaN = missing label)\n",
+        1,
+    )
     _base_doc = _base_doc[: _base_doc.find("eval_class_weight :")] + _base_doc[_base_doc.find("eval_init_score :") :]
     fit.__doc__ = _base_doc[: _base_doc.find("eval_group :")] + _base_doc[_base_doc.find("eval_metric :") :]
 

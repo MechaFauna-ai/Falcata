@@ -12,6 +12,7 @@
 #include <Falcata/utils/json11.h>
 
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -21,6 +22,7 @@ using json11_internal_lightgbm::Json;
 /*! \brief forward declaration */
 class Tree;
 class Dataset;
+class Metadata;
 class ObjectiveFunction;
 
 /*!
@@ -69,6 +71,22 @@ class TreeLearner {
     const score_t* /*for_gradients*/, const score_t* /*for_hessians*/,
     data_size_t /*num_data*/, int /*num_blocks*/, int /*plane*/) {}
   #endif  // USE_CUDA
+
+  /*! \brief Give the learner of a feature view the labels behind the gradients: those of the training data, not of the
+   *         view */
+  void SetLabelMetadata(const Metadata* label_metadata) { label_metadata_ = label_metadata; }
+
+  /*!
+   * \brief Whether labels set since Init or ResetTrainingData need another histogram layout: with missing labels, vector
+   *        leaves hold Hessians of single targets. The caller then calls ResetTrainingData before Train.
+   */
+  virtual bool LabelsChangeHistogramLayout() { return false; }
+
+  /*!
+   * \brief Targets of a vector-leaf tree that have gradients (ObjectiveFunction::TargetHasGradients), for the
+   *        random_sample sketch. Empty: all of them.
+   */
+  void SetTrainableTargets(std::vector<bool> trainable_targets) { trainable_targets_ = std::move(trainable_targets); }
 
   virtual void SetForcedSplit(const Json* forced_split_json) = 0;
 
@@ -211,6 +229,12 @@ class TreeLearner {
                                         const std::string& device_type,
                                         const Config* config,
                                         const bool boosting_on_cuda);
+
+ protected:
+  /*! \brief See SetLabelMetadata; nullptr when the labels are those of the learner's own dataset */
+  const Metadata* label_metadata_ = nullptr;
+  /*! \brief See SetTrainableTargets */
+  std::vector<bool> trainable_targets_;
 };
 
 }  // namespace Falcata

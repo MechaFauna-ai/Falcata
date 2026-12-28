@@ -283,7 +283,7 @@ struct Config {
   // type = enum
   // options = auto, none, top_k, random_proj, random_sample
   // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
-  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1`` or ``max_delta_step`` is set, and ``random_sample`` if ``boosting=rf`` too), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1`` or ``max_delta_step`` is set, or if targets have missing labels; with ``boosting=rf`` it is ``random_sample`` instead of ``top_k``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
   // desc = ``random_proj`` cannot be combined with ``lambda_l1`` or ``max_delta_step``: they limit each target separately, and a projection mixes the targets
   // desc = with ``boosting=rf``, ``top_k`` picks nearly the same targets for every tree, because a forest's gradients do not change between trees; use ``random_proj`` or ``random_sample``
   std::string sketch_method = "auto";
@@ -293,6 +293,13 @@ struct Config {
   // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
   // desc = number of sketched gradient dimensions ``K`` in ``[2, min(num_class, 16)]`` used for split scoring under SketchBoost; ``0`` selects ``min(num_class, 16)`` automatically when sketching is active
   int sketch_outputs = 0;
+
+  // type = multi-double
+  // default = None
+  // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU, CUDA, and Metal)
+  // desc = importance of each target when choosing the shared splits, one finite value ``>= 0`` per output (``num_class`` values, not all ``0``): target ``t``'s part of the split gain is multiplied by ``target_weights[t]``, so ``1.0,0.3,0.3`` lets two auxiliary targets guide the splits without overpowering the first
+  // desc = leaf values and evaluation metrics do not use it: every target, even one with weight ``0``, gets its own unweighted leaf values. Unset or all ``1`` means equal weights
+  std::vector<double> target_weights;
 
   // type = enum
   // options = none, mean, boltzmann, directional, directional_gain
@@ -1778,11 +1785,12 @@ struct Config {
    *         projection mixes the targets, so such a limit has no meaning on its planes. */
   bool HasPerTargetLeafLimit() const { return lambda_l1 > 0.0 || UserMaxDeltaStep() > 0.0; }
   /*! \brief sketch_method of multi-target vector-leaf training with "auto" resolved: none, top_k, random_proj or
-   *         random_sample (the one rule for every device) */
-  std::string ResolvedSketchMethod() const {
+   *         random_sample (the one rule for every device). labels_differ: targets miss their labels in different rows,
+   *         so each needs its own Hessians, which a projection cannot keep. Only the tree learner knows that. */
+  std::string ResolvedSketchMethod(bool labels_differ = false) const {
     if (sketch_method != "auto") return sketch_method;
     if (num_class <= 16 && (sketch_outputs <= 0 || sketch_outputs >= num_class)) return "none";
-    if (!HasPerTargetLeafLimit()) return "random_proj";
+    if (!HasPerTargetLeafLimit() && !labels_differ) return "random_proj";
     // a forest's gradients are the same for every tree, so top_k would pick the same targets each time
     return boosting == "rf" ? "random_sample" : "top_k";
   }

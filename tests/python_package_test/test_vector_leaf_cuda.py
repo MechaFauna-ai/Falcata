@@ -78,6 +78,7 @@ def _train_vector(X, labels, num_boost_round=20, extra_params=None):
             "metric": "multi_rmse",
             "num_class": labels.shape[1],
             "tree_mode": "vector_leaf",
+            "boost_from_average": False,
         }
     )
     if extra_params:
@@ -291,6 +292,7 @@ def test_vector_leaf_cuda_categorical_duplicated_target_matches_scalar():
             "metric": "multi_rmse",
             "num_class": 2,
             "tree_mode": "vector_leaf",
+            "boost_from_average": False,
         }
     )
     vector = lgb.train(
@@ -900,6 +902,7 @@ def test_vector_leaf_cuda_categorical_many_targets_matches_classic_and_scalar(nu
         metric="multi_rmse",
         num_class=num_targets,
         tree_mode="vector_leaf",
+        boost_from_average=False,
         **_HYBRID_PARAMS,
         lambda_l2=1.0,
     )

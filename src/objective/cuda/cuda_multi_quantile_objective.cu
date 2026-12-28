@@ -5,6 +5,7 @@
 #ifdef USE_CUDA
 
 #include "cuda_multi_quantile_objective.hpp"
+#include "cuda_label_mask.hpp"
 #ifdef USE_NCCL
 #include "cuda_nccl_quantile_renew.hpp"
 #endif  // USE_NCCL
@@ -12,9 +13,11 @@
 #include <Falcata/cuda/cuda_algorithms.hpp>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
+#include <Falcata/utils/label_mask.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace Falcata {
 
@@ -50,11 +53,13 @@ __global__ void GetGradientsKernel_MultiQuantile(const double* __restrict__ scor
   }
 }
 
-template <bool USE_WEIGHT>
+// MASKED leaves out the rows whose label is missing (label_missing bit set).
+template <bool USE_WEIGHT, bool MASKED>
 __global__ void RenewTreeOutputCUDAKernel_MultiQuantile(
     const double* __restrict__ score_k,
     const label_t* __restrict__ label,
     const label_t* __restrict__ weight,
+    const uint32_t* __restrict__ label_missing,
     double* __restrict__ residual_buffer,
     label_t* __restrict__ weight_by_leaf,
     double* __restrict__ weight_prefix_sum_buffer,
@@ -78,7 +83,7 @@ __global__ void RenewTreeOutputCUDAKernel_MultiQuantile(
   double* weight_prefix_sum_buffer_pointer = USE_WEIGHT ? (weight_prefix_sum_buffer + data_start) : nullptr;
   const double* residual_buffer_pointer = residual_buffer + data_start;
   data_size_t active_cnt = num_data;
-  if (!USE_WEIGHT) {
+  if constexpr (!USE_WEIGHT && !MASKED) {
     for (data_size_t inner = data_start + static_cast<data_size_t>(threadIdx.x);
          inner < data_start + num_data;
          inner += static_cast<data_size_t>(blockDim.x)) {
@@ -87,24 +92,26 @@ __global__ void RenewTreeOutputCUDAKernel_MultiQuantile(
     }
     __syncthreads();
   } else {
-    // Deterministically compact strictly positive-weight rows so zero-weight rows cannot
-    // pollute weighted percentile interpolation (matching CPU MQWeightedPercentile).
-    static_assert(kMQRenewThreadsWeighted == 256, "Weighted compaction assumes 8 warps.");
-    __shared__ data_size_t s_warp_cnt[kMQRenewThreadsWeighted / 32];
+    // Deterministically compact the labelled, strictly positive-weight rows so the others cannot
+    // pollute percentile interpolation (matching CPU MQPercentile / MQWeightedPercentile).
+    constexpr int kThreads = USE_WEIGHT ? kMQRenewThreadsWeighted : kMQRenewThreadsUnweighted;
+    static_assert(kThreads <= 1024, "The warp counts are summed by the lanes of one warp.");
+    __shared__ data_size_t s_warp_cnt[kThreads / 32];
     __shared__ data_size_t s_chunk_total;
     const int lane = static_cast<int>(threadIdx.x & 31u);
     const int warp = static_cast<int>(threadIdx.x >> 5);
     data_size_t write_base = 0;
     for (data_size_t chunk_start = 0; chunk_start < num_data;
-         chunk_start += static_cast<data_size_t>(kMQRenewThreadsWeighted)) {
+         chunk_start += static_cast<data_size_t>(kThreads)) {
       const data_size_t local_idx = chunk_start + static_cast<data_size_t>(threadIdx.x);
       bool keep = false;
       double resid = 0.0;
       label_t w = static_cast<label_t>(0);
       if (local_idx < num_data) {
         const data_size_t row = data_indices_in_leaf[data_start + local_idx];
-        w = weight[row];
-        if (w > static_cast<label_t>(0)) {
+        w = USE_WEIGHT ? weight[row] : static_cast<label_t>(1);
+        if (w > static_cast<label_t>(0) &&
+            !(MASKED && IsLabelMissing(label_missing, static_cast<size_t>(row)))) {
           keep = true;
           resid = static_cast<double>(label[row]) - score_k[row];
         }
@@ -116,18 +123,18 @@ __global__ void RenewTreeOutputCUDAKernel_MultiQuantile(
       }
       __syncthreads();
       if (warp == 0) {
-        data_size_t val = (lane < (kMQRenewThreadsWeighted / 32)) ? s_warp_cnt[lane] : 0;
+        data_size_t val = (lane < (kThreads / 32)) ? s_warp_cnt[lane] : 0;
         #pragma unroll
-        for (int off = 1; off < (kMQRenewThreadsWeighted / 32); off <<= 1) {
+        for (int off = 1; off < (kThreads / 32); off <<= 1) {
           const data_size_t prev = __shfl_up_sync(0xffffffffu, val, off);
           if (lane >= off) {
             val += prev;
           }
         }
-        if (lane < (kMQRenewThreadsWeighted / 32)) {
+        if (lane < (kThreads / 32)) {
           s_warp_cnt[lane] = val;
         }
-        if (lane == (kMQRenewThreadsWeighted / 32) - 1) {
+        if (lane == (kThreads / 32) - 1) {
           s_chunk_total = val;
         }
       }
@@ -136,7 +143,9 @@ __global__ void RenewTreeOutputCUDAKernel_MultiQuantile(
         const data_size_t warp_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
         const data_size_t dst = data_start + write_base + warp_off + lane_off;
         residual_buffer[dst] = resid;
-        weight_by_leaf[dst] = w;
+        if (USE_WEIGHT) {
+          weight_by_leaf[dst] = w;
+        }
       }
       write_base += s_chunk_total;
       __syncthreads();
@@ -171,7 +180,7 @@ void CUDAMultiQuantileLoss::LaunchGetGradientsKernel(const double* score,
   const dim3 grid(static_cast<unsigned int>(num_blocks),
                   static_cast<unsigned int>(std::min(num_quantiles, 65535)));
   if (cuda_weights_ == nullptr) {
-    const bool skip_hess = SkipConstantHessianWrite(
+    const bool skip_hess = cuda_label_missing_ == nullptr && SkipConstantHessianWrite(
         hessians, static_cast<size_t>(num_data_) * static_cast<size_t>(num_quantiles));
     if (skip_hess) {
       GetGradientsKernel_MultiQuantile<false, false><<<grid, kMQGradBlockSize>>>(
@@ -186,6 +195,19 @@ void CUDAMultiQuantileLoss::LaunchGetGradientsKernel(const double* score,
     GetGradientsKernel_MultiQuantile<true, true><<<grid, kMQGradBlockSize>>>(
         score, cuda_labels_, cuda_weights_, cuda_alphas_.RawDataReadOnly(),
         num_data_, num_quantiles, gradients, hessians);
+  }
+  for (int k = 0; cuda_label_missing_ != nullptr && k < num_quantiles; ++k) {
+    // one label per row, shared by all quantile planes
+    const size_t plane = static_cast<size_t>(k) * static_cast<size_t>(num_data_);
+    LaunchZeroMissingLabelGradients(cuda_label_missing_, 0, static_cast<size_t>(num_data_),
+                                    gradients + plane, hessians + plane, nullptr);
+  }
+}
+
+void CUDAMultiQuantileLoss::ZeroMissingLabelNoise(score_t* gradients) const {
+  for (size_t k = 0; cuda_label_missing_ != nullptr && k < alphas_.size(); ++k) {
+    score_t* plane = gradients + k * static_cast<size_t>(num_data_);
+    LaunchZeroMissingLabelGradients(cuda_label_missing_, 0, static_cast<size_t>(num_data_), plane, plane, nullptr);
   }
 }
 
@@ -215,21 +237,29 @@ void CUDAMultiQuantileLoss::LaunchRenewQuantileChannel(
     return;
   }
 #endif  // USE_NCCL
+  const auto launch = [&](auto use_weight, auto masked) {
+    constexpr bool kUseWeight = decltype(use_weight)::value;
+    constexpr bool kMasked = decltype(masked)::value;
+    constexpr int kThreads = kUseWeight ? kMQRenewThreadsWeighted : kMQRenewThreadsUnweighted;
+    RenewTreeOutputCUDAKernel_MultiQuantile<kUseWeight, kMasked><<<num_leaves, kThreads>>>(
+        score_k, cuda_labels_, cuda_weights_, cuda_label_missing_,
+        cuda_residual_buffer_.RawData(),
+        kUseWeight ? cuda_weight_by_leaf_buffer_.RawData() : nullptr,
+        kUseWeight ? cuda_weights_prefix_sum_.RawData() : nullptr,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        cuda_data_indices_buffer_.RawData(),
+        leaf_out, leaf_scalar_out, leaf_stride, leaf_offset, alpha);
+  };
   if (cuda_weights_ == nullptr) {
-    RenewTreeOutputCUDAKernel_MultiQuantile<false><<<num_leaves, kMQRenewThreadsUnweighted>>>(
-        score_k, cuda_labels_, nullptr,
-        cuda_residual_buffer_.RawData(), nullptr, nullptr,
-        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        cuda_data_indices_buffer_.RawData(),
-        leaf_out, leaf_scalar_out, leaf_stride, leaf_offset, alpha);
+    if (cuda_label_missing_ == nullptr) {
+      launch(std::false_type{}, std::false_type{});
+    } else {
+      launch(std::false_type{}, std::true_type{});
+    }
+  } else if (cuda_label_missing_ == nullptr) {
+    launch(std::true_type{}, std::false_type{});
   } else {
-    RenewTreeOutputCUDAKernel_MultiQuantile<true><<<num_leaves, kMQRenewThreadsWeighted>>>(
-        score_k, cuda_labels_, cuda_weights_,
-        cuda_residual_buffer_.RawData(), cuda_weight_by_leaf_buffer_.RawData(),
-        cuda_weights_prefix_sum_.RawData(),
-        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        cuda_data_indices_buffer_.RawData(),
-        leaf_out, leaf_scalar_out, leaf_stride, leaf_offset, alpha);
+    launch(std::true_type{}, std::true_type{});
   }
 }
 

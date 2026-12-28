@@ -2969,6 +2969,17 @@ bool Dataset::GetFloatField(const char* field_name, data_size_t* out_len,
     *out_ptr = metadata_.label();
     *out_len = num_data_;
 #endif
+  } else if (name == std::string("label_matrix")) {
+#ifdef LABEL_T_USE_DOUBLE
+    Log::Fatal("Don't support LABEL_T_USE_DOUBLE");
+#else
+    const size_t label_size = metadata_.label_size();
+    if (label_size > static_cast<size_t>(std::numeric_limits<data_size_t>::max())) {
+      Log::Fatal("The label matrix has too many values (%zu) to return as one field.", label_size);
+    }
+    *out_ptr = metadata_.LabelWithMissing();
+    *out_len = static_cast<data_size_t>(label_size);
+#endif
   } else if (name == std::string("weight") || name == std::string("weights")) {
 #ifdef LABEL_T_USE_DOUBLE
     Log::Fatal("Don't support LABEL_T_USE_DOUBLE");

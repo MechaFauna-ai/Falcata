@@ -60,15 +60,11 @@ def _worker(rank, ports, objective, queue):
     queue.put((rank, booster.predict(X, raw_score=True)))
 
 
-@pytest.mark.skipif(BuildInfo.has_cuda, reason="Parallel tree learners are CPU-only")
-@pytest.mark.parametrize("objective", ["regression", "cross_entropy", "poisson"])
-def test_distributed_init_score_is_global(objective):
-    X, y = _data(objective)
-    expected = flc.train(_params(objective), flc.Dataset(X, label=y), 5).predict(X, raw_score=True)
+def _run_workers(target, args):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     ports = _free_ports(2)
-    procs = [ctx.Process(target=_worker, args=(r, ports, objective, queue)) for r in range(2)]
+    procs = [ctx.Process(target=target, args=(r, ports, *args, queue)) for r in range(2)]
     for p in procs:
         p.start()
     try:
@@ -80,5 +76,45 @@ def test_distributed_init_score_is_global(objective):
                 p.terminate()
                 p.join()
     assert [p.exitcode for p in procs] == [0, 0]
+    return results
+
+
+@pytest.mark.skipif(BuildInfo.has_cuda, reason="Parallel tree learners are CPU-only")
+@pytest.mark.parametrize("objective", ["regression", "cross_entropy", "poisson"])
+def test_distributed_init_score_is_global(objective):
+    X, y = _data(objective)
+    expected = flc.train(_params(objective), flc.Dataset(X, label=y), 5).predict(X, raw_score=True)
+    results = _run_workers(_worker, (objective,))
+    for rank in (0, 1):
+        np.testing.assert_allclose(results[rank], expected, rtol=0, atol=1e-10)
+
+
+def _worker_without_labels(rank, ports, queue):
+    # rank 1 has rows but no label: only rank 0's quantiles may count
+    X, y = _data("regression")
+    if rank == 1:
+        y = np.full_like(y, np.nan)
+    params = {
+        **_params("multi_quantile"),
+        "device_type": "cpu",
+        "quantile_alpha": [0.2, 0.8],
+        "tree_learner": "data",
+        "num_machines": 2,
+        "machines": ",".join(f"127.0.0.1:{p}" for p in ports),
+        "local_listen_port": ports[rank],
+        "pre_partition": True,
+    }
+    booster = flc.train(params, flc.Dataset(X, label=y, params=params), 5)
+    queue.put((rank, booster.predict(X)))
+
+
+@pytest.mark.skipif(BuildInfo.has_cuda, reason="Parallel tree learners are CPU-only")
+def test_machine_without_labels_does_not_shift_multi_quantile():
+    X, y = _data("regression")
+    params = {**_params("multi_quantile"), "quantile_alpha": [0.2, 0.8]}
+    # rank 1 holds the same rows as rank 0, so the bins and row counts are those of every row given twice
+    X2, y2 = np.concatenate([X, X]), np.concatenate([y, np.full_like(y, np.nan)])
+    expected = flc.train(params, flc.Dataset(X2, label=y2), 5).predict(X)
+    results = _run_workers(_worker_without_labels, ())
     for rank in (0, 1):
         np.testing.assert_allclose(results[rank], expected, rtol=0, atol=1e-10)

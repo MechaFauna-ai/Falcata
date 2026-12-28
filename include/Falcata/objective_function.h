@@ -67,12 +67,37 @@ class ObjectiveFunction {
 
   virtual bool IsConstantHessian() const { return false; }
 
+  /*! \brief Zero the gradients of missing (NaN) labels again, after noise was added to every gradient. Takes device
+   *         memory for a CUDA objective. Only the multi-target objectives have missing labels. */
+  virtual void ZeroMissingLabelNoise(score_t* /*gradients*/) const {}
+
+  /*! \brief Whether this objective sees only one GPU's share of the rows: a target may then have no label here */
+  virtual bool IsDataShard() const { return false; }
+
   virtual bool IsRenewTreeOutput() const { return false; }
 
   virtual double RenewTreeOutput(double ori_output, std::function<double(const label_t*, int)>,
                                  const data_size_t*,
                                  const data_size_t*,
                                  data_size_t) const { return ori_output; }
+
+  /*!
+   * \brief False if every gradient of a target of a multi-target objective is 0 (it has no usable label): a
+   *        random_sample sketch then leaves it out
+   */
+  virtual bool TargetHasGradients(int /*target*/) const { return true; }
+
+  /*! \brief Whether some rows lack a label, so that HasLabelledRow must be asked */
+  virtual bool HasMissingLabels() const { return false; }
+
+  /*!
+   * \brief Whether these rows have any label to renew a leaf from. A machine without one is left out of the average
+   *        of the machines' renewed outputs.
+   */
+  virtual bool HasLabelledRow(const data_size_t* /*index_mapper*/, const data_size_t* /*bagging_mapper*/,
+                              data_size_t num_data_in_leaf) const {
+    return num_data_in_leaf > 0;
+  }
 
   virtual double RenewTreeOutputForClass(int /*class_id*/,
                                          double ori_output,

@@ -100,6 +100,15 @@ void CUDAMetadata::SetLabel(const label_t* label, data_size_t len) {
   cuda_label_.InitFromHostMemory(label, static_cast<size_t>(len));
 }
 
+void CUDAMetadata::SetLabelMissing(const std::vector<uint32_t>& label_missing) {
+  ScopedCUDAMetadataDevice guard(gpu_device_id_);
+  if (label_missing.empty()) {
+    cuda_label_missing_.Clear();
+    return;
+  }
+  cuda_label_missing_.InitFromHostVector(label_missing);
+}
+
 void CUDAMetadata::SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len) {
   ScopedCUDAMetadataDevice guard(gpu_device_id_);
   if (label_upper_bound == nullptr || len == 0) {
