@@ -226,6 +226,25 @@ def test_sketched_vector_leaf_splits_the_recorded_gain():
     np.testing.assert_allclose(got, np.tile(booster.feature_importance("gain") / 17, (17, 1)), rtol=1e-9)
 
 
+def test_vector_leaf_importance_does_not_change_with_a_model_dump():
+    # model_shrink_rate is applied to the leaves lazily, by the dump at the latest
+    X = np.random.default_rng(11).normal(size=(200, 1))
+    params = _params(
+        "cpu",
+        objective="multi_regression",
+        num_class=2,
+        tree_mode="vector_leaf",
+        num_leaves=2,
+        learning_rate=0.5,
+        model_shrink_rate=0.6,
+    )
+    label = np.c_[np.sign(X[:, 0]), np.zeros(200)]
+    booster = flc.train(params, flc.Dataset(X, label=label), 250, keep_training_booster=True)
+    before = booster.feature_importance("gain", iteration=1, per_output=True)
+    booster.dump_model()
+    np.testing.assert_array_equal(booster.feature_importance("gain", iteration=1, per_output=True), before)
+
+
 def test_vector_leaf_falb_needs_the_leaf_weights():
     rng = np.random.default_rng(10)
     X = rng.normal(size=(500, 4))

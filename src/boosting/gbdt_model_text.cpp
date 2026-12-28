@@ -1939,7 +1939,9 @@ std::vector<double> GBDT::FeatureImportancePerOutput(int num_iteration, int impo
                                                      int* out_num_outputs) const {
   CheckImportancePerOutput(importance_type);
   const bool vector_leaf = leaf_value_dim_ > 1;
-  // vector leaves are read below: a concurrent FlushLazyShrinkage must not rescale them meanwhile
+  if (vector_leaf) {
+    FlushLazyShrinkage();  // the leaves are read below: the same ones before and after a model dump, which flushes too
+  }
   std::lock_guard<std::mutex> lock(instance_mutex_);
   size_t num_used_model = models_.size();
   if (num_iteration > 0) {
