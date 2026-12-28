@@ -36,6 +36,9 @@ MODES = pytest.mark.parametrize(
 )
 
 
+ALPHAS = [0.2, 0.5, 0.8]
+
+
 def _data(n=1500, num_targets=3, seed=5):
     rng = np.random.default_rng(seed)
     X = rng.normal(size=(n, 8))
@@ -69,7 +72,14 @@ def _scalar_params(device, objective, num_class=1, **extra):
 def _labels(objective, Y):
     if objective == "multiclass":
         return np.argmax(Y, axis=1)
+    if objective in ("multi_quantile", "ordinal_cdf"):
+        return Y[:, 0]
     return (Y > 0.7).astype(float) if objective == "multi_label" else Y
+
+
+def _objective_params(objective):
+    extra = {"multi_quantile": {"quantile_alphas": ALPHAS}, "ordinal_cdf": {"ordinal_thresholds": [-0.5, 0.0, 1.5]}}
+    return {"objective": objective, **extra.get(objective, {})}
 
 
 @DEVICES
@@ -90,15 +100,14 @@ def test_one_active_target_matches_scalar_training(mode, device):
 
 
 @DEVICES
-@pytest.mark.parametrize("objective", ["multi_regression", "multiclass", "multi_label", "multi_quantile"])
+@pytest.mark.parametrize(
+    "objective", ["multi_regression", "multiclass", "multi_label", "multi_quantile", "ordinal_cdf"]
+)
 @MODES
 def test_scores_kept_during_training_match_the_model(mode, objective, device):
     X, Y = _data()
     y = _labels(objective, Y)
-    params = _params(device, 3, objective=objective, **mode)
-    if objective == "multi_quantile":
-        params["quantile_alphas"] = [0.2, 0.5, 0.8]
-        y = Y[:, 0]
+    params = _params(device, 3, **_objective_params(objective), **mode)
     train = lgb.Dataset(X[:1000], y[:1000], free_raw_data=False)
     valid = lgb.Dataset(X[1000:], y[1000:], reference=train, free_raw_data=False)
     booster = lgb.Booster(params, train)
@@ -132,10 +141,9 @@ def test_forest_keeps_trees_without_a_split(objective, device):
     """A round without a split is still a member of the forest: the leaf of its bag, as in scalar forests."""
     X, Y = _data()
     extra = {**FOREST, "min_data_in_leaf": 5000, "feature_pre_filter": False, "lambda_l2": 3.0}
-    alphas = [0.2, 0.5, 0.8]
     quantile = objective == "multi_quantile"
-    y = Y[:, 0] if quantile else _labels(objective, Y)
-    params = _params(device, 3, objective=objective, **extra, **({"quantile_alphas": alphas} if quantile else {}))
+    y = _labels(objective, Y)
+    params = _params(device, 3, **_objective_params(objective), **extra)
     booster = lgb.train(params, lgb.Dataset(X, y), 8)
     assert [tree["num_leaves"] for tree in booster.dump_model()["tree_info"]] == [1] * 8
 
@@ -149,7 +157,7 @@ def test_forest_keeps_trees_without_a_split(objective, device):
     else:
         scalar = [
             lgb.train(
-                _scalar_params(device, "quantile" if quantile else "regression", alpha=alphas[k], **extra),
+                _scalar_params(device, "quantile" if quantile else "regression", alpha=ALPHAS[k], **extra),
                 lgb.Dataset(X, y if quantile else Y[:, k]),
                 8,
             )
@@ -210,14 +218,14 @@ def test_the_other_tree_options_work_with_the_mode(mode, device):
 
 
 @pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
-@pytest.mark.parametrize("objective", ["multi_regression", "multiclass", "multi_label"])
+@pytest.mark.parametrize("objective", ["multi_regression", "multiclass", "multi_label", "ordinal_cdf"])
 @pytest.mark.parametrize("mode", [DART, {"boosting": "rf", "feature_fraction": 0.6}], ids=["dart", "rf"])
 def test_cuda_matches_the_cpu(mode, objective):
     """Without row bagging: the two devices draw different bags."""
     X, Y = _data()
     y = _labels(objective, Y)
     cpu, cuda = (
-        lgb.train(_params(device, 3, objective=objective, **mode), lgb.Dataset(X, y), 10).predict(X)
+        lgb.train(_params(device, 3, **_objective_params(objective), **mode), lgb.Dataset(X, y), 10).predict(X)
         for device in ("cpu", "cuda")
     )
     np.testing.assert_allclose(cuda, cpu, rtol=1e-4, atol=1e-4)
