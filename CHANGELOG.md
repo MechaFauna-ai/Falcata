@@ -75,10 +75,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   the sum of two L2 models, one of the target clipped to `[-c, c]` and one of the
   excess (`FLC_EnsembleTrainGroupEx`). No preset adds it, and the merged model is an
   ordinary booster.
-- New: `metric="pearson"`, the weighted Pearson correlation over all rows, on CPU
-  and CUDA, and the regression ensemble selectors `"pearson_best"`,
-  `"pearson_top_k"` and `"pearson_blend"` (`FLC_EnsembleSelectPearson`), which do not
-  depend on the scale of the candidates (#1057).
+- New: `metric="pearson"`, the weighted Pearson correlation over all rows, on CPU,
+  CUDA, and Metal (evaluated on the CPU on Metal), and the regression ensemble
+  selectors `"pearson_best"`, `"pearson_top_k"` and `"pearson_blend"`
+  (`FLC_EnsembleSelectPearson`), which do not depend on the scale of the candidates
+  (#1057, #1330).
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
