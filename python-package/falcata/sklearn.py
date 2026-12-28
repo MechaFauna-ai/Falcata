@@ -973,6 +973,15 @@ class FalcataModel(_FalcataModelBase):
                     self._objective = "lambdarank"
                 else:
                     raise ValueError("Unknown FalcataModel type.")
+        if (
+            stage == "fit"
+            and isinstance(self, FalcataClassifier)
+            and isinstance(self._objective, str)
+            and self._objective.lower() in ("ordinal_cdf", "ordinal", "ordinal_regression")
+        ):
+            raise ValueError(
+                f'objective="{self._objective}" predicts tail probabilities, not classes. Use FalcataRegressor.'
+            )
         if callable(self._objective):
             if stage == "fit":
                 params["objective"] = _ObjectiveFunctionWrapper(self._objective)
@@ -1470,8 +1479,9 @@ class FalcataModel(_FalcataModelBase):
                     comp_pred_kw["num_threads"] = n_thr
                 if "device" in kwargs:
                     comp_pred_kw["device"] = kwargs["device"]
-                return self._compressed_model.predict(X, **comp_pred_kw)
-        return self._Booster.predict(  # type: ignore[union-attr]
+                result = self._compressed_model.predict(X, **comp_pred_kw)
+                return result if raw_score else self._ordinal_mean_for_regressor(result)
+        result = self._Booster.predict(  # type: ignore[union-attr]
             X,
             raw_score=raw_score,
             start_iteration=start_iteration,
@@ -1484,6 +1494,15 @@ class FalcataModel(_FalcataModelBase):
             validate_features=validate_features,
             **predict_params,
         )
+        if raw_score or pred_leaf or pred_contrib or pred_interactions:
+            return result
+        return self._ordinal_mean_for_regressor(result)
+
+    def _ordinal_mean_for_regressor(self, result: Any) -> Any:
+        """With objective="ordinal_cdf" a regressor predicts y; booster_.predict() has the tail probabilities."""
+        if isinstance(self, FalcataRegressor) and self._Booster.ordinal_info() is not None:  # type: ignore[union-attr]
+            return self._Booster._ordinal_expected_value(result)  # type: ignore[union-attr]
+        return result
 
     predict.__doc__ = _lgbmmodel_doc_predict.format(
         description="Return the predicted value for each sample.",

@@ -1784,6 +1784,28 @@ class Sequence(abc.ABC):
         raise NotImplementedError("Sub-classes of falcata.Sequence must implement __len__()")
 
 
+def _ordinal_info(handle: Any) -> Optional[Dict[str, Any]]:
+    """Thresholds and expected-value weights of an ordinal_cdf model handle, None for any other objective."""
+    num = ctypes.c_int32(0)
+    _safe_call(_LIB.FLC_BoosterGetOrdinalInfo(handle, ctypes.c_int32(0), ctypes.byref(num), None, None, None))
+    if num.value == 0:
+        return None
+    thresholds = np.empty(num.value, dtype=np.float64)
+    coefficients = np.empty(num.value, dtype=np.float64)
+    center = ctypes.c_double(0.0)
+    _safe_call(
+        _LIB.FLC_BoosterGetOrdinalInfo(
+            handle,
+            num,
+            ctypes.byref(num),
+            thresholds.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            coefficients.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.byref(center),
+        )
+    )
+    return {"thresholds": thresholds, "coefficients": coefficients, "center": center.value}
+
+
 class _InnerPredictor:
     """_InnerPredictor of Falcata.
 
@@ -5401,26 +5423,29 @@ class Booster:
             # copy the parameters from train_set
             params.update(_strip_strict_keys(train_set.get_params()))
             params_str = _param_dict_to_str(params)
-            _safe_call(
-                _LIB.FLC_BoosterCreate(
-                    train_set._handle,
-                    _c_str(params_str),
-                    ctypes.byref(self._handle),
+            self.__init_predictor = train_set._predictor
+            if self.__init_predictor is None:
+                _safe_call(
+                    _LIB.FLC_BoosterCreate(
+                        train_set._handle,
+                        _c_str(params_str),
+                        ctypes.byref(self._handle),
+                    )
                 )
-            )
+            else:
+                _safe_call(
+                    _LIB.FLC_BoosterCreateContinued(
+                        train_set._handle,
+                        self.__init_predictor._handle,
+                        _c_str(params_str),
+                        ctypes.byref(self._handle),
+                    )
+                )
             # save reference to data
             self.train_set = train_set
             self.valid_sets: List[Dataset] = []
             self.name_valid_sets: List[str] = []
             self.__num_dataset = 1
-            self.__init_predictor = train_set._predictor
-            if self.__init_predictor is not None:
-                _safe_call(
-                    _LIB.FLC_BoosterMerge(
-                        self._handle,
-                        self.__init_predictor._handle,
-                    )
-                )
             out_num_class = ctypes.c_int(0)
             _safe_call(
                 _LIB.FLC_BoosterGetNumClasses(
@@ -10229,6 +10254,86 @@ class Booster:
         )
         return float(out_corr.value), float(out_nll.value)
 
+    def ordinal_info(self) -> Optional[Dict[str, Any]]:
+        """Get the thresholds and expected-value weights of an ``objective="ordinal_cdf"`` Booster.
+
+        Returns
+        -------
+        info : dict or None
+            None for any other objective. Otherwise ``thresholds`` (ascending; output ``k`` of :meth:`predict` is
+            ``P(y >= t)`` for ``t > 0`` and ``P(y <= t)`` for ``t <= 0``), ``coefficients`` (the signed interval
+            width of each threshold) and ``center``: the expected value is ``center + probabilities @ coefficients``.
+        """
+        return _ordinal_info(self._handle)
+
+    def _ordinal_expected_value(self, probabilities: Any) -> Any:
+        """Reduce ordinal_cdf tail probabilities to one expected value per row, in the memory they are in."""
+        cai = getattr(probabilities, "__cuda_array_interface__", None)
+        stream = 0
+        if cai is not None:
+            if cai["typestr"][1:] != "f8":
+                is_torch = type(probabilities).__module__.startswith("torch")
+                probabilities = probabilities.double() if is_torch else probabilities.astype("float64")
+                cai = probabilities.__cuda_array_interface__
+            probabilities, ptr, _, nrow, ncol, row_stride, col_stride, cai = _cuda_array_parts(probabilities, cai)
+            if col_stride != 1 or row_stride != ncol:
+                raise ValueError("ordinal_cdf probabilities on the device must be C-contiguous")
+            stream = _cuda_array_stream(probabilities, cai)
+            out: Any = _empty_like_device(probabilities, (nrow,), np.float64, ptr)
+            out_ptr = (
+                out.data.ptr
+                if type(out).__module__.startswith("cupy")
+                else int(out.__cuda_array_interface__["data"][0])
+            )
+        else:
+            probabilities = np.ascontiguousarray(probabilities, dtype=np.float64)
+            nrow, ncol = probabilities.shape
+            ptr = probabilities.ctypes.data
+            out = np.empty(nrow, dtype=np.float64)
+            out_ptr = out.ctypes.data
+        _safe_call(
+            _LIB.FLC_BoosterOrdinalExpectedValue(
+                self._handle,
+                ctypes.cast(ptr, ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int64(nrow),
+                ctypes.c_int32(ncol),
+                ctypes.c_int(0 if cai is None else 1),
+                ctypes.c_void_p(stream),
+                ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_double)),
+            )
+        )
+        return out
+
+    def predict_ordinal_mean(self, data: _FALCATA_PredictDataType, **kwargs: Any) -> Any:
+        """Predict the expected value ``E[y | x]`` with an ``objective="ordinal_cdf"`` Booster.
+
+        :meth:`predict` returns one tail probability per threshold. This method sums them, each times the width of
+        its interval (see :meth:`ordinal_info`).
+
+        Parameters
+        ----------
+        data : numpy.ndarray, pandas.DataFrame, scipy.sparse matrix or device array
+            Data source for prediction.
+        **kwargs
+            Other arguments of :meth:`predict`, except ``raw_score``, ``pred_leaf``, ``pred_contrib`` and
+            ``pred_interactions``.
+
+        Returns
+        -------
+        result : numpy.ndarray or device array of shape (nrow,)
+            Expected values. A device array input gives a device array of the same library.
+        """
+        for forbidden in ("raw_score", "pred_leaf", "pred_contrib", "pred_interactions"):
+            if kwargs.pop(forbidden, False):
+                raise ValueError(f"predict_ordinal_mean does not support {forbidden}=True.")
+        if self.ordinal_info() is None:
+            raise ValueError('predict_ordinal_mean needs a Booster with objective="ordinal_cdf".')
+        if _is_mps_tensor(data):
+            raise TypeError("predict_ordinal_mean does not support MPS tensors. Pass data.cpu().numpy() instead.")
+        if hasattr(data, "__cuda_array_interface__") and any(kwargs.get(k) is not None for k in ("offset", "exposure")):
+            raise TypeError("predict_ordinal_mean supports offset and exposure only with host data.")
+        return self._ordinal_expected_value(self.predict(data, **kwargs))
+
     def predict_dist_interval(
         self,
         data: _FALCATA_PredictDataType,
@@ -10565,6 +10670,9 @@ class Booster:
             constraint_group=constraint_group,
         )
         new_params["refit_decay_rate"] = decay_rate
+        ordinal_info = self.ordinal_info()
+        if ordinal_info is not None:
+            new_params["ordinal_thresholds"] = ordinal_info["thresholds"].tolist()
         new_booster = Booster(new_params, train_set)
         state = _get_network_state()
         with state.lock:

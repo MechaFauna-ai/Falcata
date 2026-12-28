@@ -725,7 +725,8 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   // quantization promotion, so the policy follows the final training mode.
   if (max_delta_step_from_auto) {
     max_delta_step = 0.0;
-    const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm";
+    const bool sigmoid_objective = objective == "binary" || objective == "multiclassova" || objective == "fairgbm" ||
+                                   objective == "ordinal_cdf";
     const bool classification = sigmoid_objective || objective == "multiclass";
     if (!use_quantized_grad && classification &&
         (boosting == "gbdt" || boosting == "dart")) {
@@ -910,6 +911,46 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  num_class, k_quantiles);
     }
   }
+  const bool objective_is_ordinal = (objective == std::string("ordinal_cdf"));
+  if (objective_is_ordinal) {
+    if (sigmoid != 1.0) {
+      Log::Fatal("objective=ordinal_cdf does not support sigmoid=%g, only 1", sigmoid);
+    }
+    if (ordinal_threshold_method != std::string("auto") && ordinal_threshold_method != std::string("quantile") &&
+        ordinal_threshold_method != std::string("tick")) {
+      Log::Fatal("Unknown ordinal_threshold_method=%s (expected auto, quantile or tick)",
+                 ordinal_threshold_method.c_str());
+    }
+    const bool has_monotone = std::any_of(monotone_constraints.begin(), monotone_constraints.end(),
+                                          [](int8_t c) { return c != 0; });
+    if (has_monotone) {
+      // one direction for every output would bend the lower tails, and so the expected value, the wrong way
+      Log::Fatal("objective=ordinal_cdf does not support monotone_constraints yet");
+    }
+    if (ordinal_thresholds.size() == 1) {
+      Log::Fatal("objective=ordinal_cdf requires at least 2 ordinal_thresholds. For one threshold use "
+                 "objective=binary.");
+    }
+    // labels are stored in single precision: without this a label 0.7 would lie below a threshold 0.7
+    for (double& threshold : ordinal_thresholds) {
+      threshold = static_cast<double>(static_cast<label_t>(threshold));
+    }
+    if (ordinal_thresholds.empty()) {
+      // The Booster chooses them from the labels (ResolveOrdinalThresholds) and then sets or checks num_class. Until
+      // then it is at most 16, the widest vector leaf without a sketch, so that none is refused too early.
+      if (num_class == 1) {
+        num_class = std::min(ordinal_num_thresholds, 16);
+        ordinal_num_class_from_auto = true;
+      }
+    } else {
+      const int num_thresholds = static_cast<int>(ordinal_thresholds.size());
+      if (num_class != 1 && num_class != num_thresholds) {
+        Log::Fatal("ordinal_cdf num_class (%d) must match the number of ordinal_thresholds (%d). Leave num_class "
+                   "unset.", num_class, num_thresholds);
+      }
+      num_class = num_thresholds;
+    }
+  }
   const bool objective_is_dist = (objective == std::string("distributional"));
   auto normalize_dist_family = [](const std::string& raw) -> std::string {
     std::string s = Common::Trim(raw);
@@ -983,7 +1024,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_class_check <= 1) {
       Log::Fatal("Number of classes should be specified and greater than 1 for multiclass training");
     }
-  } else if (!objective_is_uq && !objective_is_mq && !objective_is_dist) {
+  } else if (!objective_is_uq && !objective_is_mq && !objective_is_dist && !objective_is_ordinal) {
     if (task == TaskType::kTrain && num_class_check != 1) {
       Log::Fatal("Number of classes must be 1 for non-multiclass training");
     }
@@ -991,6 +1032,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   for (std::string metric_type : metric) {
     const bool metric_is_uq = (metric_type == std::string("rmse_with_uncertainty"));
     const bool metric_is_mq = (metric_type == std::string("multi_quantile"));
+    const bool metric_is_ordinal = (metric_type == std::string("ordinal_cdf") ||
+                                    metric_type == std::string("ordinal_rmse"));
     const bool metric_is_dist = (metric_type == std::string("dist_nll") || metric_type == std::string("dist_crps"));
     bool metric_type_multiclass = (CheckMultiClassObjective(metric_type)
                                    || metric_type == std::string("multi_logloss")
@@ -1013,6 +1056,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       if (!metric_is_mq && metric_type != std::string("custom")) {
         Log::Fatal("multi_quantile objective only supports multi_quantile (or custom) metric, got '%s'",
                    metric_type.c_str());
+      }
+    } else if (objective_is_ordinal || metric_is_ordinal) {
+      if (objective_is_ordinal != metric_is_ordinal && metric_type != std::string("custom")) {
+        Log::Fatal("The ordinal_cdf and ordinal_rmse metrics and objective=ordinal_cdf go together, got metric '%s' "
+                   "with objective '%s'", metric_type.c_str(), objective.c_str());
       }
     } else if (objective_is_dist) {
       if (!metric_is_dist && metric_type != std::string("custom")) {
@@ -1054,7 +1102,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   const auto is_vector_leaf_multi_obj = [](const std::string& obj) {
     return obj == std::string("multi_regression") || obj == std::string("multi_quantile") ||
            obj == std::string("multiclass") || obj == std::string("multiclassova") ||
-           obj == std::string("multi_label") || obj == std::string("distributional");
+           obj == std::string("multi_label") || obj == std::string("ordinal_cdf") ||
+           obj == std::string("distributional");
   };
 
   if (tree_mode == std::string("vector_leaf") && task == TaskType::kTrain) {
@@ -1062,7 +1111,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
       Log::Fatal(
           "tree_mode=vector_leaf training supports objective=multi_regression, multi_quantile, "
-          "multiclass, multiclassova, multi_label, or distributional with num_class>1 (vector-leaf multi-target) "
+          "multiclass, multiclassova, multi_label, ordinal_cdf, or distributional with num_class>1 (vector-leaf multi-target) "
           "or objective=regression with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
           "for the round-robin baseline.");
     }
@@ -1092,12 +1141,18 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                      "(num_class=%d requested). Use sketch_method=auto, random_proj, top_k, or random_sample.",
                      num_class);
         }
-        if (sketch_outputs > 0 && sketch_outputs != num_class) {
+        if (sketch_outputs > 0 && sketch_outputs != num_class && !ordinal_num_class_from_auto) {
           Log::Fatal("sketch_outputs=%d conflicts with sketch_method=none and num_class=%d.",
                      sketch_outputs, num_class);
         }
       } else if (sketch_outputs > 0) {
-        const int max_k = std::min(num_class, 16);
+        // while num_class is provisional, SetOrdinalNumClass does this once the thresholds are known
+        if (objective == std::string("ordinal_cdf") && !ordinal_num_class_from_auto && sketch_outputs > num_class) {
+          Log::Warning("sketch_outputs=%d is more than the %d ordinal_thresholds, using %d", sketch_outputs, num_class,
+                       num_class);
+          sketch_outputs = num_class;
+        }
+        const int max_k = ordinal_num_class_from_auto ? 16 : std::min(num_class, 16);
         if (sketch_outputs < 2 || sketch_outputs > max_k) {
           Log::Fatal("sketch_outputs must be in [2, min(num_class, 16)] = [2, %d] (got %d).",
                      max_k, sketch_outputs);
@@ -1120,7 +1175,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "plain per-row bagging only (no bagging_by_query, no "
                    "pos/neg balanced bagging).");
       }
-      if (lambda_l1 > 0.0 || path_smooth > 0.0 || max_delta_step > 0.0 ||
+      // a parameter reset still holds the automatic limit of the parameters before it
+      if (lambda_l1 > 0.0 || path_smooth > 0.0 || (max_delta_step > 0.0 && !max_delta_step_from_auto) ||
           extra_trees) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support lambda_l1, path_smooth, max_delta_step or "
@@ -1953,7 +2009,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
           objective == std::string("multi_label") || objective == std::string("multi_regression") ||
           objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
-          objective == std::string("distributional")) {
+          objective == std::string("ordinal_cdf") || objective == std::string("distributional")) {
         Log::Fatal("metric=%s is only supported for single-output binary classification (got objective=%s, num_class=%d).",
                    m.c_str(), objective.c_str(), num_class);
       }
@@ -1962,7 +2018,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
           objective == std::string("multi_label") || objective == std::string("multi_regression") ||
           objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
-          objective == std::string("distributional")) {
+          objective == std::string("ordinal_cdf") || objective == std::string("distributional")) {
         Log::Fatal("metric=%s is only supported for single-output objectives (got objective=%s, num_class=%d).",
                    m.c_str(), objective.c_str(), num_class);
       }
@@ -2011,7 +2067,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
         objective == std::string("multi_label") || objective == std::string("multi_regression") ||
         objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
-        objective == std::string("distributional") || objective == std::string("custom")) {
+        objective == std::string("ordinal_cdf") || objective == std::string("distributional") || objective == std::string("custom")) {
       Log::Fatal("feature_neutral_lambda > 0 is only supported for single-output built-in objectives "
                  "(got objective=%s, num_class=%d).", objective.c_str(), num_class);
     }
@@ -2031,7 +2087,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
         objective == std::string("multi_label") || objective == std::string("multi_regression") ||
         objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
-        objective == std::string("distributional")) {
+        objective == std::string("ordinal_cdf") || objective == std::string("distributional")) {
       Log::Fatal("pgbm_leaf_variance=true is only supported for single-output objectives (got objective=%s, num_class=%d).",
                  objective.c_str(), num_class);
     }

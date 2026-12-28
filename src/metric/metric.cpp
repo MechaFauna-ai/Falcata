@@ -14,6 +14,7 @@
 #include "map_metric.hpp"
 #include "multi_quantile_metric.hpp"
 #include "multiclass_metric.hpp"
+#include "ordinal_cdf_metric.hpp"
 #include "rank_metric.hpp"
 #include "regression_metric.hpp"
 #include "distributional_metric.hpp"
@@ -26,6 +27,7 @@
 #include "cuda/cuda_fairness_metric.hpp"
 #include "cuda/cuda_multi_quantile_metric.hpp"
 #include "cuda/cuda_multiclass_metric.hpp"
+#include "cuda/cuda_ordinal_cdf_metric.hpp"
 #include "cuda/cuda_rank_metric.hpp"
 #include "cuda/cuda_ranking_binary_metric.hpp"
 #include "cuda/cuda_regression_metric.hpp"
@@ -52,6 +54,10 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new CUDAQuantileMetric(config);
     } else if (type == std::string("multi_quantile")) {
       return new CUDAMultiQuantileMetric(config);
+    } else if (type == std::string("ordinal_cdf")) {
+      return new CUDAOrdinalLogLossMetric(config);
+    } else if (type == std::string("ordinal_rmse")) {
+      return new CUDAOrdinalRMSEMetric(config);
     } else if (type == std::string("huber")) {
       return new CUDAHuberLossMetric(config);
     } else if (type == std::string("fair")) {
@@ -145,6 +151,10 @@ Metric* Metric::CreateMetric(const std::string& type, const Config& config) {
       return new QuantileMetric(config);
     } else if (type == std::string("multi_quantile")) {
       return new MultiQuantileMetric(config);
+    } else if (type == std::string("ordinal_cdf")) {
+      return new OrdinalLogLossMetric(config);
+    } else if (type == std::string("ordinal_rmse")) {
+      return new OrdinalRMSEMetric(config);
     } else if (type == std::string("huber")) {
       return new HuberLossMetric(config);
     } else if (type == std::string("fair")) {

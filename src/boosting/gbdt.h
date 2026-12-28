@@ -159,6 +159,14 @@ class GBDT : public GBDTBase {
         (oblique_pool_ != nullptr && *other_gbdt->oblique_pool_ != *oblique_pool_)) {
       Log::Fatal("Cannot merge models with incompatible embedded oblique pools");
     }
+    // also against a custom objective, which has no objective_function_
+    const auto is_ordinal = [](const ObjectiveFunction* objective) {
+      return objective != nullptr &&
+             objective->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kOrdinalCDF;
+    };
+    if (!other_gbdt->models_.empty() && is_ordinal(other_gbdt->objective_function_) != is_ordinal(objective_function_)) {
+      Log::Fatal("Cannot merge an ordinal_cdf model with a model of another objective");
+    }
     if (!other_gbdt->models_.empty() && other_gbdt->objective_function_ != nullptr && objective_function_ != nullptr) {
       const auto other_t = other_gbdt->objective_function_->DescribeOutputTransform();
       const auto this_t = objective_function_->DescribeOutputTransform();
@@ -175,6 +183,10 @@ class GBDT : public GBDTBase {
         Log::Fatal("Cannot merge models with incompatible objectives '%s' and '%s' "
                    "(distributional family mismatch)",
                    other_gbdt->objective_function_->ToString().c_str(), objective_function_->ToString().c_str());
+      }
+      if (!objective_function_->HasSameOutputs(*other_gbdt->objective_function_)) {
+        Log::Fatal("Cannot merge ordinal_cdf models with different ordinal_thresholds. "
+                   "To continue training, use the ordinal_thresholds of the first model.");
       }
     }
 
@@ -636,6 +648,7 @@ class GBDT : public GBDTBase {
   TreeRangeView TreesInRange(const PredictRange& range) const override;
   TreeRangeView RangeShape(const PredictRange& range) const override;
   void ConvertRawToPrediction(double* output, const PredictRange& range) const override;
+  const ObjectiveFunction* GetObjectiveFunction() const override { return objective_function_; }
   void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const override {
     const int k = num_class_;
     if (objective_function_ == nullptr) {

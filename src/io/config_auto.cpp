@@ -410,6 +410,9 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "alpha",
   "quantile_alpha",
   "quantile_non_crossing",
+  "ordinal_thresholds",
+  "ordinal_num_thresholds",
+  "ordinal_threshold_method",
   "fair_c",
   "poisson_max_delta_step",
   "tweedie_variance_power",
@@ -938,6 +941,15 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
 
   GetBool(params, "quantile_non_crossing", &quantile_non_crossing);
 
+  if (GetString(params, "ordinal_thresholds", &tmp_str)) {
+    ordinal_thresholds = Common::StringToArray<double>(tmp_str, ',');
+  }
+
+  GetInt(params, "ordinal_num_thresholds", &ordinal_num_thresholds);
+  CHECK_GE(ordinal_num_thresholds, 2);
+
+  GetString(params, "ordinal_threshold_method", &ordinal_threshold_method);
+
   GetDouble(params, "fair_c", &fair_c);
   CHECK_GT(fair_c, 0.0);
 
@@ -1200,6 +1212,9 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[alpha: " << alpha << "]\n";
   str_buf << "[quantile_alpha: " << Common::Join(quantile_alpha, ",") << "]\n";
   str_buf << "[quantile_non_crossing: " << quantile_non_crossing << "]\n";
+  str_buf << "[ordinal_thresholds: " << Common::Join(ordinal_thresholds, ",") << "]\n";
+  str_buf << "[ordinal_num_thresholds: " << ordinal_num_thresholds << "]\n";
+  str_buf << "[ordinal_threshold_method: " << ordinal_threshold_method << "]\n";
   str_buf << "[fair_c: " << fair_c << "]\n";
   str_buf << "[poisson_max_delta_step: " << poisson_max_delta_step << "]\n";
   str_buf << "[tweedie_variance_power: " << tweedie_variance_power << "]\n";
@@ -1430,6 +1445,9 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"alpha", {}},
     {"quantile_alpha", {"quantile_alphas"}},
     {"quantile_non_crossing", {}},
+    {"ordinal_thresholds", {}},
+    {"ordinal_num_thresholds", {}},
+    {"ordinal_threshold_method", {}},
     {"fair_c", {}},
     {"poisson_max_delta_step", {}},
     {"tweedie_variance_power", {}},
@@ -1663,6 +1681,9 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"alpha", "double"},
     {"quantile_alpha", "vector<double>"},
     {"quantile_non_crossing", "bool"},
+    {"ordinal_thresholds", "vector<double>"},
+    {"ordinal_num_thresholds", "int"},
+    {"ordinal_threshold_method", "string"},
     {"fair_c", "double"},
     {"poisson_max_delta_step", "double"},
     {"tweedie_variance_power", "double"},

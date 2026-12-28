@@ -127,8 +127,8 @@ preds = booster.predict(X[:1_000], device="cuda")
 
 ### Vector-Leaf Capabilities & Limits
 
-- **Supported objectives**: `multi_regression`, `multi_quantile`, `distributional`, `multiclass`, `multiclassova`, and `multi_label` on both **CUDA (single- and multi-GPU) and CPU** (`SerialTreeLearner::TrainVectorLeaf`) — with **arbitrary `T > 1`** via SketchBoost (`sketch_method="auto"` uses exact unsketched split scoring for `T <= 16` and Rademacher `random_proj` with `K = 16` when `T > 16`; set `sketch_method="none"` to force exact unsketched scoring for `T <= 16`).
-- **Exact full-`T` leaf refit**: For varying-Hessian objectives (`multiclass`, `multiclassova`, `multi_label`, `distributional`) and all sketched runs, split scoring uses a shared per-row mean Hessian across targets, followed by a deterministic FP64 refit pass (GPU kernel or CPU `RefitFullVectorLeavesCPU`) that computes exact per-leaf, per-target Newton leaf vectors for all `T` outputs.
+- **Supported objectives**: `multi_regression`, `multi_quantile`, `ordinal_cdf`, `distributional`, `multiclass`, `multiclassova`, and `multi_label` on both **CUDA (single- and multi-GPU) and CPU** (`SerialTreeLearner::TrainVectorLeaf`) — with **arbitrary `T > 1`** via SketchBoost (`sketch_method="auto"` uses exact unsketched split scoring for `T <= 16` and Rademacher `random_proj` with `K = 16` when `T > 16`; set `sketch_method="none"` to force exact unsketched scoring for `T <= 16`).
+- **Exact full-`T` leaf refit**: For varying-Hessian objectives (`multiclass`, `multiclassova`, `multi_label`, `ordinal_cdf`, `distributional`) and all sketched runs, split scoring uses a shared per-row mean Hessian across targets, followed by a deterministic FP64 refit pass (GPU kernel or CPU `RefitFullVectorLeavesCPU`) that computes exact per-leaf, per-target Newton leaf vectors for all `T` outputs.
 - **Shared-hessian optimization**: On CUDA, gradient planes `1 .. K-1` construct **gradients only**, cutting histogram traffic from `2K` to `K + 1` per row. Both CUDA and CPU support numerical and categorical features (on CUDA, categoricals require `quant_mode="none"`), missing values, plain per-row bagging (`bagging_fraction`), quantized (`fixedpoint` / `stochastic`; numerical features on CUDA) and non-quantized training, and native GPU/CPU prediction (CUDA also supports exact depth-limited and selective grow-then-prune hybrid level flows).
 - **Current constraints**: On CUDA: `cuda_precision="fp64"` only and `max_bin <= 256`; across both backends: no GOSS, query/balanced bagging, `linear_tree`, L1, `path_smooth`, `max_delta_step`, `extra_trees`, monotone/interaction constraints, forced splits, `cat_random_search`, `post_prune_gamma`, or CEGB. (`boost_from_average` remains disabled for `multi_regression` vector-leaf to preserve historical parity, while enabled for `multiclass`, `multiclassova`, `multi_label`, and `multi_quantile`.)
 - **Per-target feature importance**: `booster.feature_importance("gain", per_output=True)` returns one row per target or class. A vector-leaf split serves every target, so its gain is divided between them in proportion to the squared difference the split makes to each target's output: each target's own gain for `multi_regression` without leaf regularization (`lambda_l2`, or `cat_l2` on categorical splits), quantized gradients or sketching, an approximation otherwise. The default multi-output mode has one tree per target, whose gains are counted as they are.
@@ -1384,3 +1384,28 @@ print(f"B - A = {r.difference:+.5f}, SE {r.standard_error:.5f}, {r.confidence_le
 - **Degenerate replicates**: a replicate without any weight, or for Pearson with a constant label or prediction, has no score. It is left out for both predictions, logged, and counted in `num_excluded_zero_weight`, `num_excluded_constant_label` or `num_excluded_constant_prediction`. The call fails when a score is undefined on the data itself.
 
 **What it does not tell you**: the groups must be independent of each other, and the result is conditional on the two given sets of predictions. It covers neither refitting nor a change of distribution, and it is no correction for picking the winner out of many candidates after looking at the results.
+
+---
+
+## 29. Ordinal Regression on Cumulative Indicators (`objective="ordinal_cdf"`)
+
+For zero-inflated, heavy-tailed or censored targets (many exact zeros, spikes at a cap), `ordinal_cdf` replaces the squared error by one bounded binary log loss per label threshold. For each threshold $t_k$ in `ordinal_thresholds` the model learns a tail probability: $P(y \ge t_k)$ for $t_k > 0$ and $P(y \le t_k)$ for $t_k \le 0$. It is the one-model form of training a `binary` booster per threshold on `y >= t` / `y <= t`; labels stay the plain 1-D target.
+
+- **Thresholds**: pass `ordinal_thresholds` (strictly ascending, at least 2), or let the training labels choose at most `ordinal_num_thresholds` (default 16). `ordinal_threshold_method="tick"` puts one threshold midway between every two adjacent distinct labels, `"quantile"` takes equal steps of label weight on each side of zero (a label heavier than a step counts as one), and `"auto"` (default) uses ticks when they fit. The model stores them, and `num_class` follows from them. Distributed training needs explicit thresholds.
+- **Predictions**: `booster.predict(X)` returns `(n, K)` tail probabilities, made consistent: the two next to zero are scaled to add up to at most 1, and each side is monotone from zero outwards. `raw_score=True` skips that. `booster.predict_ordinal_mean(X)` returns the expected value `(n,)`, and `FalcataRegressor.predict` returns it directly. From C, use `FLC_BoosterOrdinalExpectedValue`.
+- **Expected value**: the thresholds cut the label axis into $K + 1$ bins, and $E[y] = \sum_b P(\text{bin } b)\, m_b$ with $m_b$ the weighted mean training label of the bin. In tail probabilities, each $P$ counts with the distance between the means of the two bins its threshold separates. So thresholds may be unevenly spaced, and labels beyond the last threshold count with their own mean. `booster.ordinal_info()` returns the thresholds and these widths. `refit` and `refit_many` keep the thresholds and update each mean like the leaf values, to `decay_rate` times the old mean plus `1 - decay_rate` times the mean of the new labels; continued training takes the means of the new labels. A bin without new labels keeps its old mean.
+- **Metrics**: `ordinal_cdf` (default; mean binary log loss over the thresholds) and `ordinal_rmse` (RMSE of the expected value), on CPU and CUDA.
+- **Tree modes**: `tree_mode="scalar"` grows one tree per threshold and round, `"vector_leaf"` one shared tree. On CPU and CUDA.
+- **Not supported**: `sigmoid` other than 1, `monotone_constraints`, `row_mult`, the batched CUDA `Ensemble` and `cv(batched=True)` trainers, the ONNX, Treelite and PMML exporters without `raw_score=True`, and the compressors that only take single-output models. These raise an error. `export_fpga` exports raw scores, as for every objective.
+
+```python
+import falcata as flc
+
+booster = flc.train(
+    {"objective": "ordinal_cdf", "metric": ["ordinal_cdf", "ordinal_rmse"], "learning_rate": 0.05},
+    flc.Dataset(X_train, label=y_train),
+    num_boost_round=300,
+)
+tail_probabilities = booster.predict(X_test)      # (n, K)
+expected = booster.predict_ordinal_mean(X_test)   # (n,)
+```

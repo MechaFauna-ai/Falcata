@@ -27,6 +27,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models
   can change.
+- New objective `ordinal_cdf` for zero-inflated, heavy-tailed or censored
+  targets: one binary loss per label threshold, monotone tail probabilities and
+  an expected value (`Booster.predict_ordinal_mean`), on CPU and CUDA.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed

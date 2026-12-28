@@ -39,6 +39,7 @@
 #include "boosting/gbdt.h"
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
+#include "objective/ordinal_cdf_objective.hpp"
 
 namespace Falcata {
 
@@ -56,7 +57,7 @@ std::unique_ptr<Booster> Booster::Clone(int start_iteration, int num_iteration) 
 }
 
 Booster::Booster(const Dataset* train_data,
-        const char* parameters) {
+        const char* parameters, const Booster* init_model) {
   auto param = Config::Str2Map(parameters);
   config_.Set(param);
   OMP_SET_NUM_THREADS(config_.num_threads);
@@ -71,6 +72,12 @@ Booster::Booster(const Dataset* train_data,
   train_data_ = train_data;
   train_data_num_total_features_ = train_data_->num_total_features();
   train_data_field_version_ = train_data_->field_version();
+  train_data_target_version_ = train_data_->target_version();
+  if (init_model != nullptr) {
+    SHARED_LOCK(init_model->mutex_)
+    AdoptOrdinalThresholds(&config_, *init_model->boosting_);
+  }
+  ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
   CreateObjectiveAndMetrics();
   // initialize the boosting
   // tree_learner=feature doubles as the CUDA multi-GPU feature-parallel
@@ -89,12 +96,24 @@ Booster::Booster(const Dataset* train_data,
   }
   boosting_->Init(&config_, train_data_, objective_fun_.get(),
                   Common::ConstPtrInVectorWrapper<Metric>(train_metric_));
+  if (init_model != nullptr) {
+    MergeFrom(init_model);
+  }
 }
 
 void Booster::MergeFrom(const Booster* other) {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
+  if (other->boosting_->IsComposite()) {
+    Log::Fatal("Cannot merge a composite model into a Booster or continue training from it");
+  }
+  const bool continues_other = boosting_->NumberOfTotalModel() == 0;
   boosting_->MergeFrom(other->boosting_.get());
+  const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(objective_fun_.get());
+  if (continues_other && ordinal != nullptr) {
+    ordinal->ContinueFrom(other->boosting_->GetObjectiveFunction());
+    ordinal_old_means_num_models_ = boosting_->NumberOfTotalModel();
+  }
 }
 
 void Booster::CreateObjectiveAndMetrics() {
@@ -148,6 +167,10 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
       Log::Info("Using self-defined objective function");
     } else {
       objective->Init(train_data->metadata(), train_data->num_data());
+      if (dynamic_cast<const OrdinalCDFLoss*>(objective.get()) != nullptr) {
+        DropStaleOrdinalMeans();
+        objective->TransferStateFrom(objective_fun_.get());
+      }
     }
     auto train_metric = CreateMetrics(train_data);
     try {
@@ -164,6 +187,7 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
     objective_fun_ = std::move(objective);
     train_metric_ = std::move(train_metric);
     train_data_field_version_ = train_data_->field_version();
+    train_data_target_version_ = train_data_->target_version();
   }
 }
 
@@ -364,6 +388,7 @@ void Booster::ResetConfig(const char* parameters) {
     Log::Fatal("Cannot change data_sample_strategy during training");
   }
   CheckDatasetResetConfig(config_, param);
+  CheckOrdinalTrainFieldsUnchanged();
   if (train_data_ != nullptr) {
     // The tree learners pick the quantized or float histogram storage, the
     // gradient discretizer and their split-search functions once, at Init:
@@ -397,6 +422,22 @@ void Booster::ResetConfig(const char* parameters) {
                  config_.objective.c_str(), config_.dist_family.c_str(),
                  reset_config.objective.c_str(), reset_config.dist_family.c_str());
     }
+    const bool was_ordinal = config_.objective == std::string("ordinal_cdf");
+    if (boosting_->GetCurrentIteration() > 0 &&
+        (was_ordinal != (reset_config.objective == std::string("ordinal_cdf")) ||
+         (was_ordinal && reset_config.ordinal_thresholds != config_.ordinal_thresholds))) {
+      Log::Fatal("Cannot change ordinal_thresholds, or the objective to or from ordinal_cdf, after training has "
+                 "started; construct a new Booster instead.");
+    }
+  }
+
+  const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(boosting_->GetObjectiveFunction());
+  if (train_data_ == nullptr && ordinal != nullptr && param.count("ordinal_thresholds") > 0) {
+    Config requested;
+    requested.Set({{"objective", "ordinal_cdf"}, {"ordinal_thresholds", param.at("ordinal_thresholds")}});
+    if (!requested.ordinal_thresholds.empty() && requested.ordinal_thresholds != ordinal->thresholds()) {
+      Log::Fatal("Cannot change the ordinal_thresholds of a trained model");
+    }
   }
 
   // a failed reset keeps the previous parameters: without this, the rejected keys stayed in
@@ -407,6 +448,7 @@ void Booster::ResetConfig(const char* parameters) {
   std::vector<std::unique_ptr<Metric>> prev_train_metric;
   std::vector<std::vector<std::unique_ptr<Metric>>> prev_valid_metrics;
   uint64_t prev_train_data_field_version = train_data_field_version_;
+  uint64_t prev_train_data_target_version = train_data_target_version_;
   std::vector<uint64_t> prev_valid_data_field_versions = valid_data_field_versions_;
   bool swapped_objective_or_metrics = false;
   bool swapped_objective = false;
@@ -431,7 +473,7 @@ void Booster::ResetConfig(const char* parameters) {
         "fairness_threshold", "fairness_decision_threshold",
         "fairness_slack", "fairness_tolerance",
         "fairness_multiplier_max", "fairness_dual_mode",
-        "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing",
+        "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing", "ordinal_thresholds",
         "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
         "query_softmax_beta", "yetirank_permutations", "yetirank_decay",
@@ -479,6 +521,7 @@ void Booster::ResetConfig(const char* parameters) {
         } else {
           objective->Init(train_data_->metadata(), train_data_->num_data());
           if (objective_fun_ != nullptr) {
+            DropStaleOrdinalMeans();
             objective->TransferStateFrom(objective_fun_.get());
           }
         }
@@ -511,6 +554,7 @@ void Booster::ResetConfig(const char* parameters) {
       if (rebuild_objective) {
         // a metric-only rebuild keeps the objective, which may still hold the old metadata
         train_data_field_version_ = train_data_->field_version();
+        train_data_target_version_ = train_data_->target_version();
       }
       for (size_t i = 0; i < valid_data_.size(); ++i) {
         valid_data_field_versions_[i] = valid_data_[i]->field_version();
@@ -547,6 +591,7 @@ void Booster::ResetConfig(const char* parameters) {
         train_metric_ = std::move(prev_train_metric);
         valid_metrics_ = std::move(prev_valid_metrics);
         train_data_field_version_ = prev_train_data_field_version;
+        train_data_target_version_ = prev_train_data_target_version;
         valid_data_field_versions_ = std::move(prev_valid_data_field_versions);
       } catch (...) {
         // Best-effort rollback; rethrow the original failure.
@@ -1168,7 +1213,18 @@ void Booster::Refit(const int32_t* leaf_preds, int32_t nrow, int32_t ncol) {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
   CheckTrainDataUnchanged();
+  if (config_.objective == std::string("ordinal_cdf")) {
+    RebuildObjectiveIfTrainFieldsChanged();  // the interval widths come from the labels
+  }
   boosting_->RefitTree(leaf_preds, nrow, ncol);
+  RefitObjectiveState();
+}
+
+void Booster::RefitObjectiveState() {
+  if (auto* ordinal = dynamic_cast<OrdinalCDFLoss*>(objective_fun_.get())) {
+    DropStaleOrdinalMeans();
+    ordinal->RefitBinMeans(config_.refit_decay_rate);
+  }
 }
 
 namespace {
@@ -1176,13 +1232,14 @@ namespace {
 /*! \brief Puts the label of a Dataset back at the end of a scope that replaces it */
 class LabelRestorer {
  public:
-  explicit LabelRestorer(Dataset* data) : data_(data), field_version_(data->field_version()) {
+  explicit LabelRestorer(Dataset* data)
+      : data_(data), field_version_(data->field_version()), target_version_(data->target_version()) {
     data->StashLabel(&stash_);
   }
 
   ~LabelRestorer() {
     try {
-      data_->RestoreLabel(&stash_, field_version_);
+      data_->RestoreLabel(&stash_, field_version_, target_version_);
     } catch (const std::exception& ex) {
       Log::Warning("Could not restore the label of the Dataset: %s", ex.what());
     }
@@ -1194,6 +1251,7 @@ class LabelRestorer {
  private:
   Dataset* data_;
   uint64_t field_version_;
+  uint64_t target_version_;
   Falcata::Metadata::StashedLabel stash_;
 };
 
@@ -1220,12 +1278,12 @@ std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, co
   const LabelRestorer restore_label(train_data);
   for (int32_t t = 0; t < num_targets; ++t) {
     train_data->SetFloatField("label", targets + static_cast<size_t>(t) * static_cast<size_t>(nrow), nrow);
-    Booster booster(train_data, parameters);
-    booster.MergeFrom(this);
+    Booster booster(train_data, parameters, this);  // continues this model, so it keeps ordinal_cdf's thresholds
     if (leaves == nullptr) {
       leaves.reset(new RefitLeaves(get_leaves()));
     }
     booster.boosting_->RefitTreeShared(leaves.get());
+    booster.RefitObjectiveState();
     // drop the training state: it refers to train_data, whose label belongs to one target only
     refitted.push_back(booster.Clone(0, -1));
   }
@@ -1253,6 +1311,23 @@ void Booster::CheckTrainDataUnchanged() const {
   }
 }
 
+void Booster::DropStaleOrdinalMeans() {
+  const int num_models = boosting_->NumberOfTotalModel();
+  auto* ordinal = dynamic_cast<OrdinalCDFLoss*>(objective_fun_.get());
+  if (ordinal != nullptr && num_models > ordinal_old_means_num_models_) {  // a rollback alone keeps them
+    ordinal->ForgetOldMeans();
+  }
+  ordinal_old_means_num_models_ = num_models;
+}
+
+void Booster::CheckOrdinalTrainFieldsUnchanged() const {
+  if (train_data_ != nullptr && train_data_->target_version() != train_data_target_version_ &&
+      config_.objective == std::string("ordinal_cdf") && (boosting_->LeafValueDim() > 1 || config_.num_gpu > 1)) {
+    Log::Fatal("Cannot change the training labels or weights of an ordinal_cdf Booster with tree_mode=vector_leaf or "
+               "num_gpu > 1: its interval widths come from them. Construct a new Booster instead.");
+  }
+}
+
 // The objective and the training metrics hold pointers into the training Dataset's metadata (labels, weights,
 // query boundaries). FLC_DatasetSetField on that Dataset after the Booster was created reallocates them: a new
 // group layout left lambdarank reading the freed query boundaries (heap-use-after-free), and new or cleared
@@ -1271,6 +1346,7 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
   if (train_data_ == nullptr || train_data_->field_version() == train_data_field_version_) {
     return;
   }
+  CheckOrdinalTrainFieldsUnchanged();
   if (boosting_->LeafValueDim() > 1) {
     // GBDT::ResetTrainingData refuses vector-leaf models, so their objective keeps its metadata (as before)
     return;
@@ -1280,6 +1356,7 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
   if (objective != nullptr) {
     objective->Init(train_data_->metadata(), train_data_->num_data());
     if (objective_fun_ != nullptr) {
+      DropStaleOrdinalMeans();
       objective->TransferStateFrom(objective_fun_.get());
     }
   }
@@ -1289,6 +1366,7 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
   objective_fun_ = std::move(objective);
   train_metric_ = std::move(train_metric);
   train_data_field_version_ = train_data_->field_version();
+  train_data_target_version_ = train_data_->target_version();
 }
 
 // A Booster loaded from a model (FLC_BoosterCreateFromModelfile, FLC_BoosterLoadModelFromString, ...) has no
@@ -1303,6 +1381,8 @@ void Booster::RollbackOneIter() {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
   boosting_->RollbackOneIter();
+  // a rollback alone keeps ordinal_cdf's old bin means, a round trained after it drops them
+  ordinal_old_means_num_models_ = std::min(ordinal_old_means_num_models_, boosting_->NumberOfTotalModel());
 }
 
 void Booster::GetPredictAt(int data_idx, double* out_result, int64_t* out_len) const {
@@ -1654,6 +1734,22 @@ int FLC_BoosterCreate(const DatasetHandle train_data,
   const Dataset* p_train_data = reinterpret_cast<const Dataset*>(train_data);
   CheckDatasetFinished(p_train_data, "train on the Dataset");
   auto ret = std::unique_ptr<Booster>(new Booster(p_train_data, parameters));
+  *out = ret.release();
+  API_END();
+}
+
+int FLC_BoosterCreateContinued(const DatasetHandle train_data,
+                               const BoosterHandle init_model,
+                               const char* parameters,
+                               BoosterHandle* out) {
+  API_BEGIN();
+  if (init_model == nullptr) {
+    Log::Fatal("FLC_BoosterCreateContinued: init_model must be non-null");
+  }
+  const Dataset* p_train_data = reinterpret_cast<const Dataset*>(train_data);
+  CheckDatasetFinished(p_train_data, "train on the Dataset");
+  auto ret = std::unique_ptr<Booster>(
+      new Booster(p_train_data, parameters, reinterpret_cast<const Booster*>(init_model)));
   *out = ret.release();
   API_END();
 }

@@ -64,6 +64,10 @@
 #include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
 #include "objective/distributional_math.hpp"
+#include "objective/ordinal_cdf_objective.hpp"
+#ifdef USE_CUDA
+#include "objective/cuda/cuda_ordinal_cdf_objective.hpp"
+#endif  // USE_CUDA
 #include "c_api_predict_batch_threads.hpp"
 #ifndef LGB_R_BUILD
 #include "arrow/array.hpp"
@@ -6715,6 +6719,92 @@ int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);
   ref_booster->DistributionalIntervals(params, nrow, ncol, alpha, family_override,
                                        out_point, out_lower, out_upper);
+  API_END();
+}
+
+void Booster::OrdinalExpectedValue(const double* probabilities, int64_t nrow, int32_t ncol, int data_on_device,
+                                   void* stream, double* out_result) const {
+  SHARED_LOCK(mutex_)
+  const auto* objective = dynamic_cast<const OrdinalCDFLoss*>(boosting_->GetObjectiveFunction());
+  if (objective == nullptr) {
+    Log::Fatal("FLC_BoosterOrdinalExpectedValue: the Booster's objective is not ordinal_cdf.");
+  }
+  if (nrow < 0) {
+    Log::Fatal("FLC_BoosterOrdinalExpectedValue: nrow must be >= 0 (got %" PRId64 ").", nrow);
+  }
+  if (ncol != objective->num_outputs()) {
+    Log::Fatal("FLC_BoosterOrdinalExpectedValue: expected %d columns, one per threshold, got %d.",
+               objective->num_outputs(), ncol);
+  }
+  if (nrow == 0) {
+    return;
+  }
+  if (probabilities == nullptr || out_result == nullptr) {
+    Log::Fatal("FLC_BoosterOrdinalExpectedValue: probabilities and out_result must be non-null when nrow > 0.");
+  }
+  if (data_on_device != 0) {
+#ifdef USE_CUDA
+    OrdinalExpectedValueCUDA(*objective, probabilities, nrow, out_result, reinterpret_cast<cudaStream_t>(stream));
+    return;
+#else
+    Log::Fatal("FLC_BoosterOrdinalExpectedValue: device input requires a CUDA build of Falcata.");
+#endif  // USE_CUDA
+  }
+  (void)stream;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (nrow >= 1024)
+  for (int64_t i = 0; i < nrow; ++i) {
+    out_result[i] = objective->ExpectedValue(probabilities + i * static_cast<int64_t>(ncol), 1);
+  }
+}
+
+void Booster::GetOrdinalInfo(int32_t capacity, int32_t* out_num_thresholds, double* out_thresholds,
+                             double* out_coefficients, double* out_center) const {
+  SHARED_LOCK(mutex_)
+  CHECK_NOTNULL(out_num_thresholds);
+  const auto* objective = dynamic_cast<const OrdinalCDFLoss*>(boosting_->GetObjectiveFunction());
+  *out_num_thresholds = objective == nullptr ? 0 : objective->num_outputs();
+  if (objective == nullptr || capacity < objective->num_outputs()) {
+    return;
+  }
+  if (out_thresholds != nullptr) {
+    std::copy(objective->thresholds().begin(), objective->thresholds().end(), out_thresholds);
+  }
+  if (out_coefficients != nullptr) {
+    std::copy(objective->coefficients().begin(), objective->coefficients().end(), out_coefficients);
+  }
+  if (out_center != nullptr) {
+    *out_center = objective->center();
+  }
+}
+
+int FLC_BoosterOrdinalExpectedValue(BoosterHandle handle,
+                                    const double* probabilities,
+                                    int64_t nrow,
+                                    int32_t ncol,
+                                    int data_on_device,
+                                    void* stream,
+                                    double* out_result) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterOrdinalExpectedValue: handle must be non-null");
+  }
+  reinterpret_cast<Booster*>(handle)->OrdinalExpectedValue(probabilities, nrow, ncol, data_on_device, stream,
+                                                           out_result);
+  API_END();
+}
+
+int FLC_BoosterGetOrdinalInfo(BoosterHandle handle,
+                              int32_t capacity,
+                              int32_t* out_num_thresholds,
+                              double* out_thresholds,
+                              double* out_coefficients,
+                              double* out_center) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterGetOrdinalInfo: handle must be non-null");
+  }
+  reinterpret_cast<Booster*>(handle)->GetOrdinalInfo(capacity, out_num_thresholds, out_thresholds,
+                                                     out_coefficients, out_center);
   API_END();
 }
 

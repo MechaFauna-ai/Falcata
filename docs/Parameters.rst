@@ -154,6 +154,8 @@ Core Parameters
 
       -  ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
 
+      -  ``ordinal_cdf``, ordinal regression on cumulative indicators, one binary log loss per threshold of ``ordinal_thresholds`` (aliases: ``ordinal``, ``ordinal_regression``); made for zero-inflated, heavy-tailed or censored targets. Predicts monotone tail probabilities, and their expected value through ``FLC_BoosterOrdinalExpectedValue``
+
    -  binary classification application
 
       -  ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
@@ -1652,6 +1654,30 @@ Objective Parameters
 
    -  if ``true``, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending ``quantile_alpha``)
 
+-  ``ordinal_thresholds`` :raw-html:`<a id="ordinal_thresholds" title="Permalink to this parameter" href="#ordinal_thresholds">&#x1F517;&#xFE0E;</a>`, default = ``None``, type = multi-double
+
+   -  used only in ``ordinal_cdf`` application
+
+   -  strictly ascending label thresholds. Output ``k`` models ``P(y >= t)`` for a threshold ``t > 0`` and ``P(y <= t)`` for ``t <= 0``
+
+   -  if not specified, the thresholds are chosen from the training labels, see ``ordinal_threshold_method``. The model stores them
+
+-  ``ordinal_num_thresholds`` :raw-html:`<a id="ordinal_num_thresholds" title="Permalink to this parameter" href="#ordinal_num_thresholds">&#x1F517;&#xFE0E;</a>`, default = ``16``, type = int, constraints: ``ordinal_num_thresholds >= 2``
+
+   -  used only in ``ordinal_cdf`` application without ``ordinal_thresholds``
+
+   -  largest number of thresholds to choose
+
+-  ``ordinal_threshold_method`` :raw-html:`<a id="ordinal_threshold_method" title="Permalink to this parameter" href="#ordinal_threshold_method">&#x1F517;&#xFE0E;</a>`, default = ``auto``, type = enum, options: ``auto``, ``quantile``, ``tick``
+
+   -  used only in ``ordinal_cdf`` application without ``ordinal_thresholds``
+
+   -  ``tick``: one threshold midway between every two adjacent distinct labels
+
+   -  ``quantile``: thresholds at equal steps of the label weight on each side of zero, the innermost ones separating zero from the smallest non-zero labels
+
+   -  ``auto``: ``tick`` if that needs at most ``ordinal_num_thresholds`` thresholds, otherwise ``quantile``
+
 -  ``fair_c`` :raw-html:`<a id="fair_c" title="Permalink to this parameter" href="#fair_c">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, constraints: ``fair_c > 0.0``
 
    -  used only in ``fair`` ``regression`` application
@@ -1786,6 +1812,10 @@ Metric Parameters
       -  ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
 
       -  ``multi_quantile``, mean pinball loss across all ``quantile_alpha`` levels on raw (pre-rearrangement) quantile scores for ``multi_quantile`` regression (aliases: ``multiquantile``, ``quantile_multi``, ``multi_pinball``)
+
+      -  ``ordinal_cdf``, mean binary log loss across all thresholds of ``ordinal_cdf`` regression (aliases: ``ordinal``, ``ordinal_regression``)
+
+      -  ``ordinal_rmse``, root square loss of the expected value of ``ordinal_cdf`` regression
 
       -  ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
 

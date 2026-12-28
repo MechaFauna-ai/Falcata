@@ -317,6 +317,12 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
                "(incompatible leaf output representation)",
                loaded_objective_->ToString().c_str(), objective_function->ToString().c_str());
   }
+  if (!models_.empty() && loaded_objective_ != nullptr && objective_function != nullptr &&
+      !loaded_objective_->HasSameOutputs(*objective_function)) {
+    Log::Fatal("Cannot continue an ordinal_cdf model with another objective or other ordinal_thresholds, "
+               "or another model with objective=ordinal_cdf. If the thresholds were chosen automatically, pass those of "
+               "the first model as ordinal_thresholds");
+  }
   objective_function_ = objective_function;
   num_tree_per_iteration_ = num_class_;
   if (objective_function_ != nullptr) {
@@ -923,6 +929,11 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     Log::Fatal("row_mult is not supported with objective=%s (per-era correlation/Sharpe depend on active rows); "
                "use Dataset.subset(...) or Dataset weights instead",
                objective_function_->GetName());
+  }
+  if (row_mult != nullptr && objective_function_ != nullptr &&
+      std::string(objective_function_->GetName()) == std::string("ordinal_cdf")) {
+    Log::Fatal("row_mult is not supported with objective=ordinal_cdf (its thresholds and interval widths come from the "
+               "labels of all rows); use Dataset.subset(...) or Dataset weights instead");
   }
   if (row_mult != nullptr && config_ != nullptr && config_->feature_neutral_lambda > 0.0) {
     Log::Fatal("row_mult is not supported with feature_neutral_lambda > 0 (feature exposure projection depends on active rows); "
@@ -3905,7 +3916,8 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     }
     if (train_data == train_data_ &&
         (std::string(objective_function->GetName()) == std::string("era_corr") ||
-         std::string(objective_function->GetName()) == std::string("era_sharpe")) &&
+         std::string(objective_function->GetName()) == std::string("era_sharpe") ||
+         std::string(objective_function->GetName()) == std::string("ordinal_cdf")) &&
         data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
       Log::Fatal("Cannot switch to objective '%s' while row_mult is active; clear row_mult first",
                  objective_function->GetName());
@@ -3927,6 +3939,11 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
       Log::Fatal("Cannot switch to objective '%s' while row_mult has entries > 1 (leaf outputs are renewed "
                  "from unweighted residuals); clear row_mult or use {0, 1} masks first",
                  objective_function->GetName());
+    }
+    if (!models_.empty() && objective_function_ != nullptr &&
+        !objective_function_->HasSameOutputs(*objective_function)) {
+      Log::Fatal("Cannot switch to or from objective=ordinal_cdf, or change its ordinal_thresholds, on a model that "
+                 "already has trees");
     }
     if (!models_.empty() && objective_function_ != nullptr) {
       const auto old_t = objective_function_->DescribeOutputTransform();

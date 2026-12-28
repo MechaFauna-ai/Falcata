@@ -198,6 +198,7 @@ class ObjectiveFunction {
     kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
     kHostOnly = 9,       // custom or unsupported on device: fall back to host ConvertOutput
     kDistributional = 10,  // multi-parameter distributional output transform (param encodes DistFamily)
+    kOrdinalCDF = 11,      // sigmoid, then row-wise monotone tail probabilities (param: outputs with threshold <= 0)
   };
 
   struct OutputTransform {
@@ -207,6 +208,14 @@ class ObjectiveFunction {
 
   virtual OutputTransform DescribeOutputTransform() const {
     return OutputTransform{OutputTransformKind::kHostOnly, 1.0};
+  }
+
+  /*!
+  * \brief Whether raw scores of the two objectives mean the same, output by output. Only objective=ordinal_cdf
+  *        answers false: against another objective or against other thresholds.
+  */
+  virtual bool HasSameOutputs(const ObjectiveFunction& other) const {
+    return other.DescribeOutputTransform().kind != OutputTransformKind::kOrdinalCDF;
   }
 
   virtual std::string ToString() const = 0;

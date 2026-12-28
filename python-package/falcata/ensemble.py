@@ -883,6 +883,13 @@ def train_fold_members(
             cfg_num_class = 3 if fam_raw in ("student_t", "studentt", "t") else 2
         elif obj_raw in ("rmse_with_uncertainty", "rmsewithuncertainty"):
             cfg_num_class = 2
+        elif obj_raw in ("ordinal_cdf", "ordinal", "ordinal_regression"):
+            thresholds = base_params.get("ordinal_thresholds")
+            if isinstance(thresholds, str):
+                thresholds = [s for s in thresholds.split(",") if s.strip()]
+            if thresholds is None or len(thresholds) == 0:
+                raise ValueError('objective="ordinal_cdf" needs explicit ordinal_thresholds here')
+            cfg_num_class = len(thresholds)
         elif obj_raw in ("multi_quantile", "multiquantile"):
             for qa_alias in ("quantile_alpha", "quantile_alphas"):
                 if qa_alias in base_params and base_params[qa_alias] is not None:

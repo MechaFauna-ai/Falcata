@@ -160,6 +160,8 @@
 %ignore FLC_BoosterCalibratePGBM;
 %ignore FLC_BoosterPGBMIntervals;
 %ignore FLC_BoosterDistributionalIntervals;
+%ignore FLC_BoosterOrdinalExpectedValue;
+%ignore FLC_BoosterGetOrdinalInfo;
 %ignore FLC_BoosterConvertOutput;
 %ignore FLC_IBUGCreate;
 %ignore FLC_IBUGFree;

@@ -377,6 +377,7 @@ class CompositeBoosting final : public Boosting {
   bool HasOutputConversion() const override {
     return objective_function_ != nullptr || (kind_ == CompositeKind::kHybridAdditive && temperature_ != 1.0);
   }
+  const ObjectiveFunction* GetObjectiveFunction() const override { return objective_function_.get(); }
   OutputConversion DescribeOutputConversion(const PredictRange& range) const override;
 
   const char* SubModelName() const override { return "composite"; }

@@ -367,6 +367,25 @@ test_that("training continuation works", {
   expect_lt(abs(err_bst - err_bst2), 0.01)
 })
 
+test_that("continued training with ordinal_cdf keeps the thresholds of the first model", {
+  x <- matrix(sin(seq_len(600L)), ncol = 2L)
+  y <- rep(c(-1.0, 0.0, 1.0), 100L)
+  param <- list(
+    objective = "ordinal_cdf"
+    , verbose = .LGB_VERBOSITY
+    , num_threads = .LGB_MAX_THREADS
+  )
+  thresholds <- function(bst) {
+    return(regmatches(bst$save_model_to_string(), regexpr("thresholds:[^ ]*", bst$save_model_to_string())))
+  }
+  bst1 <- lgb.train(param, lgb.Dataset(x, label = y, free_raw_data = FALSE), nrounds = 2L)
+  expect_equal(thresholds(bst1), "thresholds:-0.5,0.5")
+  # on their own, these labels would give the thresholds -1 and 1
+  bst2 <- lgb.train(param, lgb.Dataset(x, label = 2.0 * y, free_raw_data = FALSE), nrounds = 2L, init_model = bst1)
+  expect_equal(thresholds(bst2), "thresholds:-0.5,0.5")
+  expect_equal(bst2$current_iter(), 4L)
+})
+
 test_that("cv works", {
   dtrain <- lgb.Dataset(train$data, label = train$label)
   params <- list(

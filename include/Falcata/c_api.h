@@ -991,6 +991,23 @@ FALCATA_C_EXPORT int FLC_BoosterCreate(const DatasetHandle train_data,
                                          BoosterHandle* out);
 
 /*!
+ * \brief Create a new boosting learner that continues training from a model.
+ *
+ * Like ``FLC_BoosterCreate`` followed by ``FLC_BoosterMerge``, except that with ``objective=ordinal_cdf`` and no
+ * ``ordinal_thresholds`` in ``parameters`` the thresholds of ``init_model`` are used instead of being chosen from the
+ * new labels. The caller sets the raw scores of ``init_model`` as the ``init_score`` of ``train_data``.
+ * \param train_data Training dataset
+ * \param init_model Booster to continue from. It is not changed
+ * \param parameters Parameters in format 'key1=value1 key2=value2'
+ * \param[out] out Handle of created booster
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateContinued(const DatasetHandle train_data,
+                                                const BoosterHandle init_model,
+                                                const char* parameters,
+                                                BoosterHandle* out);
+
+/*!
  * \brief Load an existing booster from model file.
  * \param filename Filename of model
  * \param[out] out_num_iterations Number of iterations of this booster
@@ -2739,8 +2756,8 @@ FALCATA_C_EXPORT int FLC_BoosterRefit(BoosterHandle handle,
 /*!
  * \brief Refit a model to several targets that share the rows and features, reusing one set of leaf predictions.
  *
- * Every target gives the model that ``FLC_BoosterCreate`` (on ``train_data`` with that label), ``FLC_BoosterMerge``
- * and ``FLC_BoosterRefit`` give, starting from ``handle`` each time. ``handle`` is not changed.
+ * Every target gives the model that ``FLC_BoosterCreateContinued`` (on ``train_data`` with that label) and
+ * ``FLC_BoosterRefit`` give, starting from ``handle`` each time. ``handle`` is not changed.
  * \param handle Handle of the booster to refit
  * \param leaf_preds Row-major leaf indices of the rows (``C_API_PREDICT_LEAF_INDEX``), one column per tree
  * \param nrow Number of rows of ``leaf_preds``, equal to the number of rows of ``train_data``
@@ -5559,6 +5576,47 @@ FALCATA_C_EXPORT int FLC_BoosterDistributionalIntervals(BoosterHandle handle,
                                                         double* out_point,
                                                         double* out_lower,
                                                         double* out_upper);
+
+/*!
+ * \brief Expected value of each row of an ``objective=ordinal_cdf`` Booster's normal predictions.
+ *        ``out_result[i] = center + sum_k coefficients[k] * probabilities[i, k]``, with the values of
+ *        ``FLC_BoosterGetOrdinalInfo``.
+ * \param handle Handle of booster (must have the ordinal_cdf objective)
+ * \param probabilities Row-major tail probabilities of shape ``(nrow, ncol)`` returned by normal prediction
+ * \param nrow Number of rows (``>= 0``)
+ * \param ncol Number of columns (must match the number of thresholds)
+ * \param data_on_device 1 when ``probabilities`` and ``out_result`` are CUDA device pointers, 0 for host memory
+ * \param stream ``cudaStream_t`` the device input was produced on (the computation runs on it); nullptr for the
+ *        legacy default stream. Ignored for host inputs
+ * \param[out] out_result Caller-allocated buffer of length ``nrow``, in the same memory as ``probabilities``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterOrdinalExpectedValue(BoosterHandle handle,
+                                                     const double* probabilities,
+                                                     int64_t nrow,
+                                                     int32_t ncol,
+                                                     int data_on_device,
+                                                     void* stream,
+                                                     double* out_result);
+
+/*!
+ * \brief Thresholds and expected-value weights of an ``objective=ordinal_cdf`` Booster.
+ *        Call it with ``capacity`` 0 to get the number of thresholds first.
+ * \param handle Handle of booster
+ * \param capacity Length of ``out_thresholds`` and ``out_coefficients``; they are filled only if it is large enough
+ * \param[out] out_num_thresholds Number of thresholds, 0 for any other objective
+ * \param[out] out_thresholds Ascending label thresholds. Output ``k`` is ``P(y >= t)`` for ``t > 0`` and
+ *        ``P(y <= t)`` for ``t <= 0`` (may be nullptr)
+ * \param[out] out_coefficients Signed interval width of each threshold (may be nullptr)
+ * \param[out] out_center Expected value when every tail probability is 0 (may be nullptr)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterGetOrdinalInfo(BoosterHandle handle,
+                                               int32_t capacity,
+                                               int32_t* out_num_thresholds,
+                                               double* out_thresholds,
+                                               double* out_coefficients,
+                                               double* out_center);
 
 /*!
  * \brief Compute symmetric Gaussian ``(1 - alpha)`` predictive intervals from PGBM mean and variance.

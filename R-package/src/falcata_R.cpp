@@ -642,6 +642,24 @@ SEXP FLC_BoosterCreate_R(SEXP train_data,
   R_API_END();
 }
 
+SEXP FLC_BoosterCreateContinued_R(SEXP train_data,
+  SEXP init_model,
+  SEXP parameters) {
+  R_API_BEGIN();
+  _AssertDatasetHandleNotNull(train_data);
+  _AssertBoosterHandleNotNull(init_model);
+  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
+  const char* parameters_ptr = CHAR(Rf_protect(Rf_asChar(parameters)));
+  BoosterHandle handle = nullptr;
+  CHECK_CALL(FLC_BoosterCreateContinued(R_ExternalPtrAddr(train_data), R_ExternalPtrAddr(init_model), parameters_ptr,
+                                        &handle));
+  R_SetExternalPtrAddr(ret, handle);
+  R_RegisterCFinalizerEx(ret, _BoosterFinalizer, TRUE);
+  Rf_unprotect(2);
+  return ret;
+  R_API_END();
+}
+
 SEXP FLC_BoosterCreateFromModelfile_R(SEXP filename) {
   R_API_BEGIN();
   SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
@@ -1840,6 +1858,7 @@ static const R_CallMethodDef CallEntries[] = {
   {"FLC_DatasetGetNumFeature_R"                 , (DL_FUNC) &FLC_DatasetGetNumFeature_R                 , 2},
   {"FLC_DatasetGetFeatureNumBin_R"              , (DL_FUNC) &FLC_DatasetGetFeatureNumBin_R              , 3},
   {"FLC_BoosterCreate_R"                        , (DL_FUNC) &FLC_BoosterCreate_R                        , 2},
+  {"FLC_BoosterCreateContinued_R"               , (DL_FUNC) &FLC_BoosterCreateContinued_R               , 3},
   {"FLC_BoosterFree_R"                          , (DL_FUNC) &FLC_BoosterFree_R                          , 1},
   {"FLC_BoosterCreateFromModelfile_R"           , (DL_FUNC) &FLC_BoosterCreateFromModelfile_R           , 1},
   {"FLC_BoosterLoadModelFromString_R"           , (DL_FUNC) &FLC_BoosterLoadModelFromString_R           , 1},

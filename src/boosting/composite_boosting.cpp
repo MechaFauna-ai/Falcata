@@ -1399,6 +1399,10 @@ Boosting::OutputConversion CompositeBoosting::DescribeOutputConversion(const Pre
       conv.kind = OutputConversion::kDistributional;
       conv.param = desc.param;
       break;
+    case ObjectiveFunction::OutputTransformKind::kOrdinalCDF:
+      conv.kind = OutputConversion::kOrdinalCDF;
+      conv.param = desc.param;
+      break;
     default:
       conv.kind = OutputConversion::kHostOnly;
       break;

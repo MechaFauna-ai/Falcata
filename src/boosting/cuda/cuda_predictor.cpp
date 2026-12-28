@@ -3438,6 +3438,10 @@ Boosting::OutputConversion DescribeObjectiveOnlyConversion(const ObjectiveFuncti
       conv.kind = Boosting::OutputConversion::kDistributional;
       conv.param = desc.param;
       break;
+    case ObjectiveFunction::OutputTransformKind::kOrdinalCDF:
+      conv.kind = Boosting::OutputConversion::kOrdinalCDF;
+      conv.param = desc.param;
+      break;
     case ObjectiveFunction::OutputTransformKind::kHostOnly:
     default:
       conv.kind = Boosting::OutputConversion::kHostOnly;
