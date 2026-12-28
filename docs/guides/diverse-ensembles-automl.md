@@ -465,7 +465,7 @@ column of `X` computed from the labels of all rows, or related rows in different
 stopping on F would let its labels choose the model. At least three folds are needed, and each teacher needs twice its
 `min_data_in_leaf` rows with `Z`.
 
-**Blending.** `DiverseEnsemble.fit` does not take training-only features. It profiles the labels and fits supervised
+**Blending.** `DiverseEnsemble.fit` does not take training-only features or extra rows. It profiles the labels and fits supervised
 transforms before it splits the rows, and it stops early on the held-out fold, so it could not keep the guarantee above.
 Its final model is also a blend of fold models rather than one student. To blend, pass the out-of-fold predictions as a
 candidate column to the ensemble selector:
@@ -489,6 +489,38 @@ brackets. The machine was busy with other CPU work, so read the times as rough.
 | | `alpha=0.7` | 16.4 s (11.7 to 17.7) | 15 | +1.6% (+1.1 to +1.8) |
 
 The teacher helped where `Z` removes noise from the label and hurt where it is just more columns.
+
+### Extra training examples without a label
+
+Often there are more feature rows than labels: a sensor is read four times per interval, but the response is recorded
+once. Pass such rows as `extra_X` and `extra_Z`. The teacher labels them, so only the student trains on them:
+
+```python
+result = flc.cross_fit_teacher(
+    X, y, Z,
+    alpha=0.0,                     # labeled rows keep their labels; the extra rows always get the teacher's
+    student_params=params, teacher_params=params, num_boost_round=300,
+    groups=recording,
+    extra_X=X_windows, extra_Z=Z_windows, extra_groups=recording_of_window,
+    extra_weight=np.full(len(X_windows), 0.25),
+)
+```
+
+- Each extra row belongs to the fold of its group, or of the rows given in `extra_parents` (several per row are allowed if
+  they share a group and a fold). Its fold must be known, so a group without a labeled row is refused.
+- The student of fold F trains on the labeled rows and then the extra rows outside F. A row of fold K gets its label from
+  the teacher without F and K. Extra rows of F itself are left out.
+- Extra rows never train a teacher and are never predicted, scored or returned as out-of-fold predictions, so they cannot
+  reach a selector or a calibration that uses `oof_predictions`.
+- The final student uses extra labels from its own teachers, each without one fold.
+
+More rows also mean more weight on the groups they come from. To see whether the new inputs help, compare with a run that
+adds the same weight on the original rows of these groups: `extra_X=X[parents]`, `extra_Z=Z[parents]`.
+
+Extra rows need not help. On synthetic recordings (10,200 labels, about 9,900 extra rows averaged from neighboring
+windows at weight 0.25, 5 seeds, RTX 5090) the held-out MSE changed by a median of +0.4% (-0.5% to +1.6%) against no
+extra rows, and by -0.9% (-1.8% to +1.1%) against the same weight on the original rows. The time rose from 1.1 s to
+3.8 s, for 15 teacher fits and the larger students.
 
 ---
 

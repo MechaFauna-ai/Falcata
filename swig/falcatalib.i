@@ -231,6 +231,7 @@
 %ignore FLC_CompiledNativePredictFloat32;
 %ignore FLC_ManyTargetImportance;
 %ignore FLC_CrossFitTeacherTrain;
+%ignore FLC_CrossFitTeacherTrainEx;
 %ignore FLC_DatasetCreateFromPackedBits;
 %ignore FLC_DatasetCreateFromPlinkBed;
 %ignore FLC_DatasetCreateFromPlinkPgen;

@@ -9072,6 +9072,107 @@ FALCATA_C_EXPORT int FLC_CrossFitTeacherTrain(const void* x,
                                               float* out_final_targets,
                                               double* out_stats);
 
+/*!
+ * \brief FLC_CrossFitTeacherTrain with additional training examples that have features but no label.
+ *
+ * The teacher labels the extra examples. Each belongs to the fold of its parent rows or group. The student of outer
+ * fold F trains on the labeled rows outside F, followed by the extra examples outside F; those of fold K carry the
+ * prediction of the teacher that was fitted without F and K. The final student trains on everything, with labels from
+ * its own teachers. Extra examples never train a teacher and are never validated, predicted or scored. ``alpha`` only
+ * concerns the labeled rows: with ``alpha=0`` they keep their labels, and the extra examples still get theirs.
+ * Without extra examples this is FLC_CrossFitTeacherTrain.
+ *
+ * \param x                     Dense matrix of the student's features
+ * \param x_data_type           C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+ * \param x_num_col             Number of columns of x
+ * \param x_is_row_major        1 for row-major, 0 for column-major
+ * \param z                     Dense matrix of the training-only features, same rows as x
+ * \param z_data_type           C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+ * \param z_num_col             Number of columns of z
+ * \param z_is_row_major        1 for row-major, 0 for column-major
+ * \param num_row               Number of rows
+ * \param label                 Finite regression labels
+ * \param weight                Row weights of teacher and student, or null
+ * \param z_available           Non-zero where Z was measured, or null when it always was. Rows without Z do not train
+ *                              the teacher and keep their label
+ * \param fold_ids              Fold of every row (0 to nfold - 1, at least 3 folds), or null to build folds without
+ *                              looking at the labels
+ * \param group_ids             Group of every row, or null. A group must lie in one fold
+ * \param feature_names         x_num_col names stored in the students, or null
+ * \param extra_x               Dense matrix with x_num_col columns, or null without extra examples
+ * \param extra_x_data_type     C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+ * \param extra_x_is_row_major  1 for row-major, 0 for column-major
+ * \param extra_z               Dense matrix with z_num_col columns, same rows as extra_x; null without extra examples
+ * \param extra_z_data_type     C_API_DTYPE_FLOAT32 or C_API_DTYPE_FLOAT64
+ * \param extra_z_is_row_major  1 for row-major, 0 for column-major
+ * \param num_extra             Number of extra examples; 0 for none
+ * \param extra_parents         Labeled rows that each example was made from, row-major (num_extra * num_extra_parents)
+ *                              with -1 for unused entries, or null. They must lie in one group and one fold
+ * \param num_extra_parents     Number of parent columns
+ * \param extra_group_ids       Group of each example, or null. It must be a group in group_ids. At least one of
+ *                              extra_parents and extra_group_ids is needed
+ * \param extra_weight          Finite weights of the examples that are not negative, or null for ones
+ * \param student_parameters    Parameters of the student
+ * \param teacher_parameters    Parameters of the teacher
+ * \param parameters            ``alpha`` (required, in [0, 1]), ``nfold`` (5, or the folds in fold_ids) and ``seed``
+ *                              (0; shuffles folds built without groups), as ``key=value`` separated by spaces
+ * \param out_fold_students_len Number of handles that out_fold_students can hold, at least the number of folds
+ * \param[out] out_fold_students    Student of every outer fold; free each with FLC_BoosterFree
+ * \param[out] out_final_student    Student trained on all rows, or null to skip it and its teachers
+ * \param[out] out_fold_ids         Fold of every row (num_row); nullable
+ * \param[out] out_oof_predictions  Prediction for every row by the student of its fold (num_row); nullable
+ * \param[out] out_outer_targets    Row-major training targets (folds * num_row) of the outer students, NaN for the rows
+ *                                  of the outer fold; nullable
+ * \param[out] out_final_targets    Training targets of the final student (num_row); nullable
+ * \param[out] out_stats            Six values: folds, teacher fits, and seconds spent on building datasets, training
+ *                                  teachers, training students and predicting; nullable
+ * \param[out] out_extra_fold_ids       Fold of every extra example (num_extra); nullable
+ * \param[out] out_outer_extra_targets  Row-major labels (folds * num_extra) of the extra examples for the outer
+ *                                      students, NaN for the examples of the outer fold; nullable
+ * \param[out] out_final_extra_targets  Labels of the extra examples for the final student (num_extra); nullable
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_CrossFitTeacherTrainEx(const void* x,
+                                                int x_data_type,
+                                                int32_t x_num_col,
+                                                int x_is_row_major,
+                                                const void* z,
+                                                int z_data_type,
+                                                int32_t z_num_col,
+                                                int z_is_row_major,
+                                                int32_t num_row,
+                                                const float* label,
+                                                const float* weight,
+                                                const uint8_t* z_available,
+                                                const int32_t* fold_ids,
+                                                const int64_t* group_ids,
+                                                const char* const* feature_names,
+                                                const void* extra_x,
+                                                int extra_x_data_type,
+                                                int extra_x_is_row_major,
+                                                const void* extra_z,
+                                                int extra_z_data_type,
+                                                int extra_z_is_row_major,
+                                                int32_t num_extra,
+                                                const int32_t* extra_parents,
+                                                int32_t num_extra_parents,
+                                                const int64_t* extra_group_ids,
+                                                const float* extra_weight,
+                                                const char* student_parameters,
+                                                const char* teacher_parameters,
+                                                const char* parameters,
+                                                int32_t out_fold_students_len,
+                                                BoosterHandle* out_fold_students,
+                                                BoosterHandle* out_final_student,
+                                                int32_t* out_fold_ids,
+                                                double* out_oof_predictions,
+                                                float* out_outer_targets,
+                                                float* out_final_targets,
+                                                double* out_stats,
+                                                int32_t* out_extra_fold_ids,
+                                                float* out_outer_extra_targets,
+                                                float* out_final_extra_targets);
+
 /*! \brief Handle of a native CPU/CUDA IsolationForest model. */
 typedef void* IsolationForestHandle;
 

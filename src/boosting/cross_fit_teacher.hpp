@@ -38,6 +38,14 @@ struct CrossFitTeacherInput {
   int nfold = 0;  // <= 0: number of folds in fold_ids, or 5
   uint64_t seed = 0;
   bool train_final_student = true;
+
+  // Optional training examples without a label; the teacher provides it.
+  DenseMatrixView extra_x;               // no rows: none
+  DenseMatrixView extra_z;
+  const int32_t* extra_parents = nullptr;  // nullable; [extra rows, num_extra_parents], -1 for unused entries
+  int32_t num_extra_parents = 0;
+  const int64_t* extra_group_ids = nullptr;  // nullable; each must be a group of the labeled rows
+  const float* extra_weight = nullptr;       // nullable
 };
 
 struct CrossFitTeacherResult {
@@ -48,6 +56,9 @@ struct CrossFitTeacherResult {
   std::vector<double> oof_predictions;       // the student of fold f on the rows of fold f
   std::vector<float> outer_targets;          // [nfold, num_rows]; NaN on the rows of the outer fold itself
   std::vector<float> final_targets;          // [num_rows]; empty without a final student
+  std::vector<int32_t> extra_fold_ids;       // [extra rows]
+  std::vector<float> outer_extra_targets;    // [nfold, extra rows]; NaN for the examples of the outer fold
+  std::vector<float> final_extra_targets;    // [extra rows]; empty without a final student
   double dataset_seconds = 0.0;
   double teacher_seconds = 0.0;
   double student_seconds = 0.0;
@@ -63,6 +74,13 @@ struct CrossFitTeacherResult {
 std::vector<int32_t> ResolveCrossFitFolds(const int32_t* fold_ids, const int64_t* group_ids, int32_t num_rows,
                                           int nfold, uint64_t seed, int* out_nfold);
 
+/*!
+ * \brief Fold of every extra example: the one that holds its parent rows and its group.
+ *
+ * An example whose parents lie in several folds or groups, or whose group is unknown, is refused.
+ */
+std::vector<int32_t> ResolveExtraFolds(const CrossFitTeacherInput& input, const std::vector<int32_t>& fold_ids);
+
 /*! \brief (1 - alpha) * label + alpha * teacher_prediction, computed in double. */
 inline float MixTeacherTarget(float label, double teacher_prediction, double alpha) {
   return static_cast<float>((1.0 - alpha) * static_cast<double>(label) + alpha * teacher_prediction);
@@ -74,6 +92,9 @@ inline float MixTeacherTarget(float label, double teacher_prediction, double alp
  * For outer fold F, the target of a row in fold K is mixed with the prediction of a teacher that was fitted without
  * F and without K. That teacher also serves the rows of F when K is the outer fold. The final student has its own
  * teachers, each fitted without one fold only; their predictions never reach the students of the outer folds.
+ *
+ * Extra examples belong to the fold of their parents. The student of F trains on those of the other folds, with the
+ * predictions of the same teachers as labels. They are never validated, predicted or scored.
  */
 CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input);
 

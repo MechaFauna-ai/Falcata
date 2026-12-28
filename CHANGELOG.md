@@ -63,6 +63,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Added `cross_fit_teacher` (`FLC_CrossFitTeacherTrain`), on CPU and CUDA: regression students on `X` from labels mixed
   with a teacher that also sees features measured for training rows only. The teachers are cross-fitted inside each outer
   fold, so the out-of-fold predictions of a fold do not depend on its own labels or training-only features.
+- `cross_fit_teacher` also takes extra examples without a label (`FLC_CrossFitTeacherTrainEx`). Each belongs to the fold
+  of its parent rows or group, gets its label from a teacher without that fold and the outer fold, and is used for
+  training only: never for validation, out-of-fold predictions or selection.
 - First-class FPGA Verilog exporter (`export_fpga`: pipelined `II=1` zero-BRAM
   / zero-DSP RTL for axis-aligned scalar-leaf trees, AXI4-Stream wrapper,
   self-checking testbench, and Vivado / Quartus / Yosys scripts) and native

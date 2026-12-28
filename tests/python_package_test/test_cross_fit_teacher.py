@@ -421,3 +421,235 @@ def test_rejects_what_it_cannot_train():
     fails("integers", ValueError, fold_ids=folds + 0.5)
     scipy_sparse = pytest.importorskip("scipy.sparse")
     fails("sparse", TypeError, X=scipy_sparse.csr_matrix(X))
+
+
+def _windows():
+    """Four samples per labeled interval; the extra examples are shifted windows of the same recording."""
+    rng = np.random.default_rng(34)
+    folds = np.repeat(np.arange(5), 300)
+    a = rng.normal(size=(1500, 4, 2))
+    y = (a[:, 0, 0] - 0.4 * a[:, 1, 0] + 0.75 * a[:, 2, 1] + 0.3 * rng.normal(size=1500)).astype(np.float32)
+    b = 0.5 * (a + np.roll(a, -1, axis=1))
+    return {
+        "X": a[:, 0, :],
+        "y": y,
+        "Z": a.reshape(1500, 8),
+        "extra_X": b[:, 0, :],
+        "extra_Z": b.reshape(1500, 8),
+        "extra_parents": np.arange(1500),
+        "extra_weight": np.full(1500, 0.25, dtype=np.float32),
+        "fold_ids": folds,
+    }
+
+
+def _window_settings(device, **extra):
+    settings = {"alpha": 0.0, "num_boost_round": 50, "teacher_num_boost_round": 50}
+    settings.update(student_params=_params(device), teacher_params=_params(device), **extra)
+    return settings
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("changed", ["labels", "privileged", "extra rows"])
+def test_outer_fold_cannot_reach_itself_through_extra_rows(device, changed):
+    data = _windows()
+    settings = _window_settings(device)
+    held_out = data["fold_ids"] == 0
+    before = flc.cross_fit_teacher(**data, **settings)
+    other = {k: v.copy() for k, v in data.items()}
+    if changed == "labels":
+        other["y"][held_out] += 10
+    elif changed == "privileged":
+        other["Z"][held_out] = 5 - 30 * other["Z"][held_out]
+    else:
+        other["extra_X"][held_out] += 100
+        other["extra_Z"][held_out] *= -20
+        other["extra_weight"][held_out] = 50
+    after = flc.cross_fit_teacher(**other, **settings)
+    np.testing.assert_array_equal(after.outer_extra_targets[0], before.outer_extra_targets[0])
+    np.testing.assert_array_equal(after.oof_predictions[held_out], before.oof_predictions[held_out])
+    assert after.fold_students[0].model_to_string() == before.fold_students[0].model_to_string()
+    assert np.isnan(before.outer_extra_targets[0][held_out]).all()
+    assert np.isfinite(before.outer_extra_targets[0][~held_out]).all()
+    if changed == "extra rows":
+        return
+
+    # Negative control: extra labels from teachers that leave out only K, as the final student uses.
+    def leaky_predictions(result, data):
+        X = np.vstack([data["X"][~held_out], data["extra_X"][~held_out]])
+        target = np.concatenate([data["y"][~held_out], result.final_extra_targets[~held_out]])
+        weight = np.concatenate([np.ones((~held_out).sum()), data["extra_weight"][~held_out]])
+        return _train(_params(device), X, target, weight, 50).predict(data["X"][held_out])
+
+    assert np.abs(after.final_extra_targets - before.final_extra_targets)[~held_out].max() > 1e-3
+    assert np.abs(leaky_predictions(after, other) - leaky_predictions(before, data)).max() > 1e-3
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("alpha", [0.0, 0.6])
+def test_extra_rows_match_the_manual_weighted_fit(device, alpha):
+    data = _windows()
+    # extra examples in any order, some rows without one, some with two, and labeled rows with weights of their own
+    rng = np.random.default_rng(5)
+    pick = rng.integers(0, 1500, size=1100)
+    for key in ("extra_X", "extra_Z", "extra_parents", "extra_weight"):
+        data[key] = data[key][pick]
+    data["extra_weight"] = rng.random(1100).astype(np.float32)
+    weight = rng.random(1500).astype(np.float32)
+    settings = _window_settings(device, weight=weight)
+    settings["alpha"] = alpha
+    result = flc.cross_fit_teacher(**data, **settings)
+    folds, extra_folds = data["fold_ids"], data["fold_ids"][data["extra_parents"]]
+    np.testing.assert_array_equal(result.extra_fold_ids, extra_folds)
+    XZ, extra_XZ = np.hstack([data["X"], data["Z"]]), np.hstack([data["extra_X"], data["extra_Z"]])
+    tolerance = 0 if device == "cpu" else 1e-4
+
+    def check(excluded, targets, extra_targets, model):
+        """Compare the labels and the model that leave out one outer fold, or none."""
+        extra_labels = np.full(1100, np.nan, dtype=np.float32)
+        labels = data["y"].copy()
+        for inner in set(range(5)) - set(excluded):
+            train = ~np.isin(folds, [*excluded, inner])
+            teacher = _train(_params(device), XZ[train], data["y"][train], weight[train], 50)
+            rows = extra_folds == inner
+            extra_labels[rows] = teacher.predict(extra_XZ[rows])
+            rows = folds == inner
+            labels[rows] = (1 - alpha) * data["y"][rows].astype(np.float64) + alpha * teacher.predict(XZ[rows])
+        used, extra_used = ~np.isin(folds, excluded), ~np.isin(extra_folds, excluded)
+        np.testing.assert_allclose(extra_targets, extra_labels, rtol=0, atol=tolerance)
+        np.testing.assert_allclose(targets[used], labels[used], rtol=0, atol=tolerance)
+        manual = _train(
+            _params(device),
+            np.vstack([data["X"][used], data["extra_X"][extra_used]]),
+            np.concatenate([labels[used], extra_labels[extra_used]]),
+            np.concatenate([weight[used], data["extra_weight"][extra_used]]),
+            50,
+        )
+        np.testing.assert_allclose(model.predict(data["X"]), manual.predict(data["X"]), rtol=0, atol=tolerance)
+
+    check([2], result.outer_targets[2], result.outer_extra_targets[2], result.fold_students[2])
+    check([], result.final_targets, result.final_extra_targets, result.student)
+
+
+def test_extra_rows_stay_out_of_the_outputs_that_are_scored():
+    data = _windows()
+    settings = _window_settings("cpu")
+    result = flc.cross_fit_teacher(**data, **settings)
+    assert result.oof_predictions.shape == result.fold_ids.shape == data["y"].shape
+    assert result.outer_targets.shape == (5, 1500)
+    np.testing.assert_array_equal(result.fold_ids, data["fold_ids"])
+    for fold, student in enumerate(result.fold_students):
+        rows = data["fold_ids"] == fold
+        np.testing.assert_array_equal(student.predict(data["X"][rows]), result.oof_predictions[rows])
+    chosen = flc.select_ensemble_weights(
+        result.oof_predictions[:, None], data["y"], task="regression", method="nn_ridge", fold_ids=result.fold_ids
+    )
+    assert chosen.weights.shape == (1,)
+
+
+def test_without_extra_rows_nothing_changes():
+    data = _windows()
+    settings = _window_settings("cpu")
+    settings["alpha"] = 0.5
+    labeled = {k: v for k, v in data.items() if not k.startswith("extra")}
+    plain = flc.cross_fit_teacher(**labeled, **settings)
+    assert plain.extra_fold_ids is None
+    assert plain.outer_extra_targets is None
+    assert plain.final_extra_targets is None
+    empty = {k: v[:0] if k.startswith("extra") else v for k, v in data.items()}
+    none = flc.cross_fit_teacher(**empty, **settings)
+    np.testing.assert_array_equal(plain.oof_predictions, none.oof_predictions)
+    assert plain.student.model_to_string() == none.student.model_to_string()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_student_of_extra_rows_reloads_and_predicts_single_rows(device, tmp_path):
+    data = _windows()
+    result = flc.cross_fit_teacher(**data, **_window_settings(device))
+    path = tmp_path / "student.txt"
+    result.student.save_model(path)
+    loaded = flc.Booster(model_file=path)
+    assert loaded.num_feature() == 2
+    batch = loaded.predict(data["X"][:50])
+    np.testing.assert_array_equal(batch, result.student.predict(data["X"][:50]))
+    single = np.concatenate([loaded.predict(data["X"][i : i + 1]) for i in range(50)])
+    np.testing.assert_array_equal(batch, single)
+
+
+def test_extra_rows_follow_their_groups():
+    data = _windows()
+    groups = np.array([f"rec{g:03d}" for g in np.arange(1500) // 4])  # four rows per recording
+    del data["fold_ids"]
+    settings = _window_settings("cpu", groups=groups)
+    settings.update(num_boost_round=2, teacher_num_boost_round=2)
+    parents = np.column_stack([np.arange(1500), np.arange(1500) // 4 * 4, np.full(1500, -1)])
+    by_parent = flc.cross_fit_teacher(**{**data, "extra_parents": parents}, **settings)
+    by_group = flc.cross_fit_teacher(**{**data, "extra_parents": None}, extra_groups=groups, **settings)
+    np.testing.assert_array_equal(by_parent.extra_fold_ids, by_parent.fold_ids)
+    np.testing.assert_array_equal(by_parent.extra_fold_ids, by_group.extra_fold_ids)
+    np.testing.assert_array_equal(by_parent.oof_predictions, by_group.oof_predictions)
+
+    def fails(match, error=FalcataError, **changes):
+        with pytest.raises(error, match=match):
+            flc.cross_fit_teacher(**{**data, **settings, **changes})
+
+    mixed = parents.copy()
+    mixed[7, 1] = 1400
+    fails("example 7 is made from more than one group", extra_parents=mixed)
+    unknown = groups.copy()
+    unknown[9] = "other"
+    fails("group of extra example 9 .* has no labeled row", ValueError, extra_parents=None, extra_groups=unknown)
+    numbers = np.unique(groups, return_inverse=True)[1]
+    other = numbers.copy()
+    other[9] = 10**6
+    fails("group of extra example 9 has no labeled row", extra_parents=None, extra_groups=other, groups=numbers)
+    fails("example 0 is made from more than one group", extra_groups=np.roll(groups, 4))
+    fails("no parent row", extra_parents=np.full(1500, -1))
+    fails("need their parent rows or groups", extra_parents=None)
+    fails("weight of extra example 0", extra_weight=np.full(1500, -1.0))
+    fails("needs groups", ValueError, groups=None, extra_groups=groups)
+    fails("must be rows of X", ValueError, extra_parents=np.full(1500, 1500))
+    fails("masked", ValueError, extra_parents=np.ma.array(np.arange(1500), mask=np.arange(1500) == 3))
+    fails("must hold integers", ValueError, extra_parents=np.arange(1500).astype("timedelta64[D]"))
+    fails("given together", ValueError, extra_Z=None)
+    fails("columns of the labeled rows", ValueError, extra_X=data["extra_Z"])
+    # without groups the parents must still share a fold
+    folds = np.arange(1500) % 5
+    fails("rows of folds", groups=None, fold_ids=folds, extra_parents=np.column_stack([folds, folds + 1]))
+
+
+def test_extra_frames():
+    pd = pytest.importorskip("pandas")
+    X, y, Z, _, _, folds = _grouped_data()
+    level = np.random.default_rng(1).integers(0, 4, size=len(X))
+    frame = pd.DataFrame(X).rename(columns=str)
+    frame["level"] = pd.Categorical(level, categories=range(4))
+    z = pd.DataFrame(Z).rename(columns=lambda c: f"z{c}")
+    settings = {"alpha": 0.5, "student_params": _params("cpu"), "teacher_params": _params("cpu"), "fold_ids": folds}
+    settings.update(num_boost_round=5, teacher_num_boost_round=5)
+    plain = flc.cross_fit_teacher(frame, y, z, **settings)
+    empty = flc.cross_fit_teacher(
+        frame, y, z, extra_X=frame.iloc[:0], extra_Z=z.iloc[:0], extra_parents=np.empty(0, dtype=int), **settings
+    )
+    np.testing.assert_array_equal(plain.oof_predictions, empty.oof_predictions)
+    extra = {"extra_Z": z, "extra_parents": np.arange(len(X)), **settings}
+    codes = frame.assign(level=pd.Categorical(level, categories=[3, 2, 1, 0]))  # the same levels in another order
+    first, second = (flc.cross_fit_teacher(frame, y, z, extra_X=e, **extra) for e in (frame, codes))
+    np.testing.assert_array_equal(first.oof_predictions, second.oof_predictions)
+    codes = (2**24 + np.argsort(np.argsort(X, axis=0), axis=0)).astype(np.int64)  # distinct as float64 only
+    first, second = (
+        flc.cross_fit_teacher(codes.astype(np.float64), y, Z, extra_X=e, **{**extra, "extra_Z": Z})
+        for e in (codes, codes.astype(np.float64))
+    )
+    np.testing.assert_array_equal(first.oof_predictions, second.oof_predictions)
+    odd = frame.assign(  # nullable and tuple levels
+        whole=pd.Series(level).astype("Int64").astype("category"),
+        pair=pd.Categorical([(int(v), "x") for v in level]),
+    )
+    flc.cross_fit_teacher(odd, y, z, extra_X=odd, **extra)
+    for unknown in (level + 1, level > 0):  # True is not the level 1
+        with pytest.raises(ValueError, match="levels that the labeled rows do not declare"):
+            flc.cross_fit_teacher(frame, y, z, extra_X=frame.assign(level=pd.Categorical(unknown)), **extra)
+    swapped = frame.assign(level=level)
+    swapped["0"] = pd.Categorical(level, categories=range(4))
+    with pytest.raises(ValueError, match="same categorical columns"):
+        flc.cross_fit_teacher(frame, y, z, extra_X=swapped, **extra)
