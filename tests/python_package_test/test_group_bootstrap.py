@@ -8,9 +8,14 @@ import numpy as np
 import pytest
 
 import falcata as flc
-from falcata.basic import _LIB, _safe_call
+from falcata.basic import _LIB, _has_metal_predictor, _safe_call
 
-DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(os.getenv("TASK") != "cuda", reason="needs CUDA"))]
+HAS_METAL = _has_metal_predictor()
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(os.getenv("TASK") != "cuda", reason="needs CUDA")),
+    pytest.param("metal", marks=pytest.mark.skipif(not HAS_METAL, reason="needs Metal")),
+]
 
 
 def draw(num_groups, seed, replicate):
@@ -252,6 +257,126 @@ def test_cuda_and_auto_agree_with_cpu():
         np.testing.assert_array_equal(cuda.replicate_scores, auto.replicate_scores)
 
 
+def test_metal_and_auto_agree_with_cpu():
+    if not HAS_METAL:
+        pytest.skip("needs Metal")
+    rng = np.random.default_rng(8)
+    # 1. Above the 50M-draw auto crossover (60,000 groups * 1,000 reps = 60M draws) + multi-part blocks
+    y, a, b, groups = make_data(rng, 200000, 60000)
+    for metric in ("rmse", "pearson"):
+        cpu, metal, auto = (
+            flc.paired_group_bootstrap(
+                y, a, b, groups, metric=metric, num_replicates=1000, device=device, return_replicates=True
+            )
+            for device in ("cpu", "metal", "auto")
+        )
+        np.testing.assert_allclose(metal.replicate_scores, cpu.replicate_scores, rtol=1e-12)
+        np.testing.assert_array_equal(auto.replicate_scores, metal.replicate_scores)
+
+    # 2. Multi-batch command buffer loop (> kMaxBlocksPerCB=16384 blocks)
+    y_mb, a_mb, b_mb = np.arange(5.0), np.array([0.0, 2.0, 1.0, 4.0, 3.0]), np.array([0.5, 1.5, 2.5, 3.5, 4.5])
+    for metric in ("rmse", "pearson"):
+        c_mb = flc.paired_group_bootstrap(
+            y_mb, a_mb, b_mb, metric=metric, num_replicates=20000, seed=3, device="cpu", return_replicates=True
+        )
+        m_mb = flc.paired_group_bootstrap(
+            y_mb, a_mb, b_mb, metric=metric, num_replicates=20000, seed=3, device="metal", return_replicates=True
+        )
+        np.testing.assert_allclose(m_mb.replicate_scores, c_mb.replicate_scores, rtol=1e-12, equal_nan=True)
+        assert m_mb.num_valid_replicates == c_mb.num_valid_replicates
+
+    # 3. Pathological FP64 precision & underflow edge cases (replicate_scores + exclusion counts!)
+    edge_cases = [
+        # Extreme 1e-50 weight (6 valid of 9)
+        (
+            np.array([1.0, 1e-17, 1e-17]),
+            np.array([1.0, 1e-17, 1e-17]),
+            np.array([1.0, 1e-17, 1e-17]),
+            None,
+            [1e-50, 1.0, 1.0],
+            "pearson",
+            9,
+            0,
+        ),
+        # RMSE small-error squared underflow (A=[1e30, 1, 1], B=[1e30, 0, 0])
+        (np.zeros(3), np.array([1e30, 1.0, 1.0]), np.array([1e30, 0.0, 0.0]), None, None, "rmse", 32, 0),
+        # Pearson squared-term underflow (y=[1e23, 1, 2, 3, 4])
+        (
+            np.array([1e23, 1.0, 2.0, 3.0, 4.0]),
+            np.array([1e23, 1.0, 2.0, 3.0, 4.0]),
+            np.array([1e23, 2.0, 1.0, 4.0, 3.0]),
+            None,
+            None,
+            "pearson",
+            64,
+            0,
+        ),
+        # 53-bit vs 49-bit between-group mean difference ([0.0, 0.3, 0.1 + 0.2])
+        (
+            np.array([0.0, 0.3, 0.1 + 0.2]),
+            np.array([0.0, 0.3, 0.1 + 0.2]),
+            np.array([0.0, 0.3, 0.1 + 0.2]),
+            None,
+            None,
+            "pearson",
+            32,
+            0,
+        ),
+        # Non-representable group mean (1 - 2^-53)
+        (
+            np.array([0.0, 1.0, 0.0, 0.0]),
+            np.array([1.0 - 2.0**-53, 1.0, 0.0, 0.0]),
+            np.array([0.0, 1.0, 0.0, 0.0]),
+            [0, 0, 1, 1],
+            None,
+            "pearson",
+            50,
+            0,
+        ),
+        # Large 1e16 offset
+        (
+            np.array([0.0, 2.0, 0.0, 2.0]),
+            np.array([0.0, 2.0, 0.0, 2.0]) + 1e16,
+            np.array([0.0, 2.0, 0.0, 2.0]),
+            [0, 0, 1, 1],
+            None,
+            "pearson",
+            20,
+            0,
+        ),
+    ]
+    for ye, ae, be, ge, we, met, reps, sd in edge_cases:
+        rc = flc.paired_group_bootstrap(
+            ye,
+            ae,
+            be,
+            ge,
+            sample_weight=we,
+            metric=met,
+            num_replicates=reps,
+            seed=sd,
+            device="cpu",
+            return_replicates=True,
+        )
+        rm = flc.paired_group_bootstrap(
+            ye,
+            ae,
+            be,
+            ge,
+            sample_weight=we,
+            metric=met,
+            num_replicates=reps,
+            seed=sd,
+            device="metal",
+            return_replicates=True,
+        )
+        assert rm.num_valid_replicates == rc.num_valid_replicates
+        assert rm.num_excluded_zero_weight == rc.num_excluded_zero_weight
+        assert rm.num_excluded_constant_label == rc.num_excluded_constant_label
+        assert rm.num_excluded_constant_prediction == rc.num_excluded_constant_prediction
+        np.testing.assert_allclose(rm.replicate_scores, rc.replicate_scores, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
 def test_rejects_invalid_input():
     y = np.arange(4.0)
     with pytest.raises(flc.basic.FalcataError, match="at least 2 groups"):
@@ -262,8 +387,9 @@ def test_rejects_invalid_input():
         flc.paired_group_bootstrap(y, y, np.ones(4), metric="pearson", device="cpu")
     with pytest.raises(flc.basic.FalcataError, match="every row has weight zero"):
         flc.paired_group_bootstrap(y, y, y, sample_weight=np.zeros(4), device="cpu")
-    with pytest.raises(flc.basic.FalcataError, match="[Mm]etal"):
-        flc.paired_group_bootstrap(y, y, y, device="metal")
+    if not HAS_METAL:
+        with pytest.raises(flc.basic.FalcataError, match="[Mm]etal"):
+            flc.paired_group_bootstrap(y, y, y, device="metal")
     with pytest.raises(ValueError, match="missing"):
         flc.paired_group_bootstrap(y, y, y, [0.0, 1.0, np.nan, 2.0], device="cpu")
 

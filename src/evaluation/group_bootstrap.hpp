@@ -100,6 +100,12 @@ template <typename GROUP>
 std::unique_ptr<DrawSummer<GROUP>> CreateDrawSummerCUDA(const std::vector<GROUP>& groups, uint64_t seed,
                                                         int gpu_device_id);
 #endif
+#ifdef USE_METAL
+bool ShouldUseMetalGroupBootstrap(int32_t num_groups, int32_t num_replicates);
+template <typename GROUP>
+std::unique_ptr<DrawSummer<GROUP>> CreateDrawSummerMetal(const std::vector<GROUP>& groups, uint64_t seed, int threads,
+                                                         bool explicit_metal);
+#endif
 
 enum class Metric { kRMSE, kPearson };
 

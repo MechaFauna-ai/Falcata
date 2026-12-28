@@ -13024,7 +13024,8 @@ FALCATA_C_EXPORT int FLC_DatasetGetFeatureBitWidths(DatasetHandle handle,
  *
  * The draws depend only on ``seed``, the replicate and the number of groups: every device and every number of threads
  * resamples the same groups (see ``FLC_GroupBootstrapDraw``). CPU results are identical for every number of threads.
- * CUDA adds in another order, so its scores can differ from the CPU's in the last digits.
+ * CUDA and Metal add in another order (Metal uses compensated double-double arithmetic with FP64 fallback for
+ * numerically ambiguous replicates), so their scores can differ from the CPU's in the last digits.
  *
  * Rows with weight zero contribute nothing, and their label and predictions are never looked at (they may be NaN).
  * A group whose rows all have weight zero is still a sampling unit that can be drawn; remove such rows beforehand to
@@ -13050,7 +13051,8 @@ FALCATA_C_EXPORT int FLC_DatasetGetFeatureBitWidths(DatasetHandle handle,
  * \param num_replicates   Number of bootstrap replicates (>= 1)
  * \param confidence_level Coverage of the percentile interval, in (0, 1)
  * \param seed             Random seed
- * \param device_mode      0 = CPU, 1 = CUDA, 2 = Metal (not implemented: fails), 3 = auto (CUDA if available, else CPU).
+ * \param device_mode      0 = CPU, 1 = CUDA, 2 = Metal, 3 = auto (CUDA if available; on Apple Silicon Metal when
+ *                         ``num_groups * num_replicates >= 50,000,000``; else CPU).
  *                         Grouping the rows always runs on the CPU, the replicates run on the device
  * \param gpu_device_id    CUDA device ordinal
  * \param num_threads      CPU threads (<= 0 for the default)
