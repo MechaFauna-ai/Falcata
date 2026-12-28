@@ -3,6 +3,8 @@
 The expected trees come from the brute-force learner of ``test_vector_leaf_regularization``.
 """
 
+from collections import Counter
+
 import numpy as np
 import pytest
 
@@ -593,6 +595,80 @@ def test_unlabelled_side_of_a_constrained_split_keeps_the_order(missing, directi
     pred, known = bst.predict(X)[:, 1], ~np.isnan(Y[:, 1])
     above = (missing == "high") == (direction > 0)
     np.testing.assert_allclose(pred[~known], pred[known].max() if above else pred[known].min(), rtol=1e-6)
+
+
+def _one_sided_splits(bst, X, Y, constraints):
+    """Count the constrained splits with a target that has labels in one child only, by what lies below them."""
+    counts = Counter()
+    leaves = bst.predict(X, pred_leaf=True).reshape(len(X), -1)
+    labelled = ~np.isnan(Y)
+
+    def walk(node, leaf, values, above):
+        if "left_child" not in node:
+            return
+        children = node["left_child"], node["right_child"]
+        rows = [_rows_below(child, leaf) for child in children]
+        direction = constraints[node["split_feature"]] if node["decision_type"] == "<=" else 0
+        found = set()
+        for t in np.flatnonzero(direction != 0 and (labelled[rows[0]].any(0) != labelled[rows[1]].any(0))):
+            side = 0 if labelled[rows[0], t].any() else 1
+            known, other = children[side], children[1 - side]
+            if "leaf_index" in known or np.ptp(values[rows[side], t]) < 1e-6:
+                continue  # the labelled leaves lie on both sides of their mean only if they differ
+            found.add((int(t), side))
+            counts["same feature again" if known["split_feature"] == node["split_feature"] else "other feature"] += 1
+            counts["unlabelled side split too"] += "leaf_index" not in other
+            counts["nested"] += any(target == t for target, _ in above)
+            counts["nested left and right"] += (int(t), 1 - side) in above
+        for child in children:
+            walk(child, leaf, values, above | found)
+
+    for i, tree in enumerate(bst.dump_model()["tree_info"]):
+        values = bst.predict(X, raw_score=True, start_iteration=i, num_iteration=1)
+        walk(tree["tree_structure"], leaves[:, i], values, frozenset())
+    return counts
+
+
+ONE_SIDED = {
+    "plain": {},
+    "smooth": {"path_smooth": 20.0},
+    "max_delta": {"max_delta_step": 1.0},
+    "smooth-max_delta-l1": {"path_smooth": 5.0, "max_delta_step": 1.5, "lambda_l1": 2.0},
+    "dart": {"boosting": "dart", "drop_rate": 0.5, "skip_drop": 0.0},
+    "rf": {"boosting": "rf", "bagging_fraction": 0.7, "bagging_freq": 1},
+}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("name", list(ONE_SIDED))
+def test_leaves_below_a_one_sided_split_keep_the_order(name, direction, device):
+    """Splits below the labelled child move its leaves up and down after the split, which bounds nothing. The leaves of
+    the unlabelled child, split further as well, must be ordered against all of them."""
+    counts = Counter()
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        X = np.column_stack([rng.integers(0, 12, 3000), rng.integers(0, 6, 3000), rng.integers(0, 4, 3000)]).astype(
+            float
+        )
+        x, z = X[:, 0], X[:, 1]
+        steps = np.select([x < 3, x < 6, x < 9], [-9.0, -3.0, 3.0], 9.0) * direction
+        wave = 4 * np.sin(1.7 * x) + 2 * (z - 2.5) * np.where(X[:, 2] > 1, 1, -1)
+        Y = np.column_stack([steps + z, wave, -wave, wave, -wave]) + rng.normal(size=(3000, 5)) * 0.3
+        Y[x < 6, 1] = np.nan  # labels on one side only, or between two splits
+        Y[x >= 6, 2] = np.nan
+        Y[(x < 6) | (x >= 9), 3] = np.nan
+        Y[(x < 3) | (x >= 6), 4] = np.nan
+        params = {"monotone_constraints": [direction, 0, 0], "num_leaves": 24, "min_data_in_leaf": 5, **ONE_SIDED[name]}
+        params.update(learning_rate=0.5, lambda_l2=1.0)
+        bst = train(device, X, Y, params, rounds=5)
+        counts += _one_sided_splits(bst, X, Y, params["monotone_constraints"])
+        grid = np.stack(np.meshgrid(np.arange(12.0), np.arange(6.0), np.arange(4.0), indexing="ij"), -1).reshape(-1, 3)
+        for used in range(1, 6):  # every tree adds to an ordered model
+            score = bst.predict(grid, raw_score=True, num_iteration=used).reshape(12, 24, 5)
+            assert (np.diff(score, axis=0) * direction).min() >= -1e-12
+    kinds = ["same feature again", "other feature", "unlabelled side split too", "nested", "nested left and right"]
+    assert all(counts[kind] > 0 for kind in kinds), counts
 
 
 def test_constraints_with_missing_labels_and_quantized_gradients():
