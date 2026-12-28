@@ -10384,6 +10384,8 @@ class Booster:
         )
         new_params["linear_tree"] = bool(out_is_linear.value)
         new_params.update(dataset_params or {})
+        # refit grows no trees that could stop; dropped before the Dataset checks it against the other parameters
+        new_params.pop("oob_early_stopping_window", None)
 
         # 'categorical_feature' can end up in self.params when a Booster
         # is created from a model string or file... pre-process to ensure it's passed
@@ -10563,7 +10565,6 @@ class Booster:
             constraint_group=constraint_group,
         )
         new_params["refit_decay_rate"] = decay_rate
-        new_params.pop("oob_early_stopping_window", None)  # refit grows no trees that could stop
         new_booster = Booster(new_params, train_set)
         state = _get_network_state()
         with state.lock:
