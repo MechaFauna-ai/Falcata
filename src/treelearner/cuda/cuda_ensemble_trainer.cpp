@@ -464,14 +464,20 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     auto m_ptr = std::unique_ptr<MemberState>(new MemberState());
     MemberState& ms = *m_ptr;
     auto m_map = base_map;
+    bool overrides_bagging_seed = false;
     if (!members[k].param_overrides.empty()) {
       auto ov = Config::Str2Map(members[k].param_overrides.c_str());
+      overrides_bagging_seed = ov.count("bagging_seed") > 0;
       for (const auto& kv : ov) {
         m_map[kv.first] = kv.second;
       }
     }
     ms.spec = members[k];
     ms.config.Set(m_map);
+    // A bagging_seed in the base parameters is shared by all members, which must still draw different rows.
+    ms.dynamic_rus_seed = (overrides_bagging_seed || ms.spec.member_seed == 0u)
+                              ? ms.config.bagging_seed
+                              : static_cast<int>(ms.spec.member_seed);
     ms.needs_serial_multiclass = MemberNeedsSerialMulticlass(ms.config);
     ms.tree_learner_config_key = BuildTreeLearnerConfigKey(m_map, ms.config, k);
     if (ms.config.use_quantized_grad != base_config_.use_quantized_grad ||
@@ -2051,10 +2057,9 @@ void CUDAEnsembleTrainer::StartDynamicBagOnStreamAsync(MemberState* m, const int
     const double bf = (m->config.bagging_freq > 0 && m->config.bagging_fraction < 1.0 - kEpsilon)
                           ? m->config.bagging_fraction
                           : 1.0;
-    const int seed = (m->spec.member_seed != 0u) ? static_cast<int>(m->spec.member_seed) : m->config.bagging_seed;
     CUDACompactRowMultWithDynamicRUSAsync(
         m->row_mult_ptr, cuda_labels_.RawDataReadOnly(), num_data_,
-        m->rus_pos_is_minority, m->rus_p_maj, bf, iter, seed, m->d_eff_row_mult.RawData(),
+        m->rus_pos_is_minority, m->rus_p_maj, bf, iter, m->dynamic_rus_seed, m->d_eff_row_mult.RawData(),
         &slot_bag_scratch_[slot_idx], &slot_bag_block_buf_[slot_idx],
         m->dyn_bag_indices.RawData(),
         pinned_bag_meta_ + 2 * slot_idx, mapped_bag_meta_dev_ + 2 * slot_idx,
