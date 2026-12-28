@@ -1724,8 +1724,9 @@ struct Config {
 
   // NOT a parameter: records whether num_grad_quant_bins was 0 ("auto")
   // before ResolveFalcataParams resolved it to a concrete default, so the
-  // CUDA learner can distinguish "clamp the auto default to the dataset-safe
-  // ceiling" from "the user explicitly asked for an unsafe value" (Fatal).
+  // tree learners can distinguish "auto" (clamp to the dataset-safe ceiling,
+  // auto-raise for deterministic fixedpoint or small-leaf stochastic) from an
+  // explicit user value (including across partial parameter resets).
   //
   // MUST live outside the #ifndef __NVCC__ region above. Anything declared in
   // there is invisible to nvcc, so Config would have one layout in .cu objects

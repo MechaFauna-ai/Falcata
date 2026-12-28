@@ -132,6 +132,56 @@ TEST(HostQuantization, CpuQuantizedConfigParsesBothModes) {
   EXPECT_TRUE(fp.use_quantized_grad);
   EXPECT_EQ(fp.ResolvedQuantMode(), QuantMode::kFixedPoint);
   EXPECT_EQ(fp.num_grad_quant_bins, 64);
+  EXPECT_TRUE(fp.quant_bins_from_auto);
+}
+
+TEST(HostQuantization, ResetPreservesQuantBinsFromAuto) {
+  Config cfg;
+  cfg.Set({{"device_type", "cpu"}, {"deterministic", "true"}, {"quant_mode", "fixedpoint"}, {"verbosity", "-1"}});
+  EXPECT_TRUE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 64);
+
+  // An unrelated partial reset must preserve quant_bins_from_auto so deterministic auto-raise still applies.
+  cfg.Set({{"device_type", "cpu"}, {"learning_rate", "0.2"}});
+  EXPECT_TRUE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 64);
+
+  // An empty value is ignored by GetInt and must not clear quant_bins_from_auto.
+  cfg.Set({{"device_type", "cpu"}, {"num_grad_quant_bins", ""}});
+  EXPECT_TRUE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 64);
+
+  // Explicitly setting num_grad_quant_bins (even to 64) turns off auto.
+  cfg.Set({{"device_type", "cpu"}, {"num_grad_quant_bins", "64"}});
+  EXPECT_FALSE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 64);
+
+  // A subsequent unrelated reset keeps explicit mode.
+  cfg.Set({{"device_type", "cpu"}, {"learning_rate", "0.1"}});
+  EXPECT_FALSE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 64);
+
+  // Explicitly passing 0 restores auto.
+  cfg.Set({{"device_type", "cpu"}, {"num_grad_quant_bins", "0"}});
+  EXPECT_TRUE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 64);
+
+  // Switching quant_mode while auto updates the mode default.
+  cfg.Set({{"device_type", "cpu"}, {"quant_mode", "stochastic"}});
+  EXPECT_TRUE(cfg.quant_bins_from_auto);
+  EXPECT_EQ(cfg.num_grad_quant_bins, 4);
+
+#ifdef USE_CUDA
+  // CUDA deterministic=true with unset quant_mode promotes to fixedpoint with num_grad_quant_bins=0;
+  // a partial reset carrying quant_mode=fixedpoint resolves 0 -> 64 while keeping quant_bins_from_auto true.
+  Config cuda_auto;
+  cuda_auto.Set({{"device_type", "cuda"}, {"deterministic", "true"}, {"verbosity", "-1"}});
+  EXPECT_TRUE(cuda_auto.quant_bins_from_auto);
+  EXPECT_EQ(cuda_auto.num_grad_quant_bins, 0);
+  cuda_auto.Set({{"device_type", "cuda"}, {"quant_mode", "fixedpoint"}, {"learning_rate", "0.2"}});
+  EXPECT_TRUE(cuda_auto.quant_bins_from_auto);
+  EXPECT_EQ(cuda_auto.num_grad_quant_bins, 64);
+#endif  // USE_CUDA
 }
 
 class HostQuantizationLifecycle : public ::testing::Test {

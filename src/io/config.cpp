@@ -693,6 +693,10 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if (params.count("max_delta_step") != 0 || max_delta_step < 0.0) {
     max_delta_step_from_auto = max_delta_step < 0.0;
   }
+  const auto quant_bins_it = params.find("num_grad_quant_bins");
+  if ((quant_bins_it != params.end() && !quant_bins_it->second.empty()) || num_grad_quant_bins == 0) {
+    quant_bins_from_auto = (num_grad_quant_bins == 0);
+  }
   ResolveFalcataParams();
 
   GetAucMuWeights();
@@ -784,8 +788,7 @@ void Config::ResolveFalcataParams() {
   // (up to bins: a constant hessian quantizes to exactly bins) as int16, so bins
   // must fit int16 itself. Above 32767 the hessian saturated and training with a
   // constant-hessian objective silently grew trees without a single split.
-  quant_bins_from_auto = (num_grad_quant_bins == 0);
-  if (num_grad_quant_bins == 0) {
+  if (quant_bins_from_auto) {
     num_grad_quant_bins = (mode == std::string("fixedpoint")) ? 64 : 4;
   } else if (num_grad_quant_bins < 2 || num_grad_quant_bins > 32767) {
     Log::Fatal("quant_bins=%d is out of range: must be 0 (auto) or in [2, 32767]",
