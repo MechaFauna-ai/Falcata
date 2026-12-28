@@ -25,6 +25,7 @@ class ColSampler {
  public:
   explicit ColSampler(const Config* config)
       : fraction_bytree_(config->feature_fraction),
+        fraction_bylevel_(config->feature_fraction_bylevel),
         fraction_bynode_(config->feature_fraction_bynode),
         seed_(config->feature_fraction_seed),
         random_(config->feature_fraction_seed) {
@@ -43,7 +44,7 @@ class ColSampler {
     train_data_ = train_data;
     is_feature_used_.resize(train_data_->num_features(), 1);
     RebuildValidFeatures();
-    ResetByTree();
+    DrawByTree();
   }
 
   /*!
@@ -63,6 +64,7 @@ class ColSampler {
       } else {
         used_feature_indices_.clear();
       }
+      ClearLevelSamples();
     }
   }
 
@@ -90,6 +92,7 @@ class ColSampler {
   void SetConfig(const Config* config) {
     InvalidatePeek();
     fraction_bytree_ = config->feature_fraction;
+    fraction_bylevel_ = config->feature_fraction_bylevel;
     fraction_bynode_ = config->feature_fraction_bynode;
     // reset_parameter can change interaction_constraints too; a copy made only at construction kept the old ones
     SetInteractionConstraints(config);
@@ -101,16 +104,118 @@ class ColSampler {
       random_ = Random(seed_);
     }
     RebuildValidFeatures();
+    ClearLevelSamples();
     // no ResetByTree() here: every tree draws its sample in BeforeTrain, and an extra draw at a parameter reset
     // advanced the feature_fraction stream, so even a reset that changes nothing gave later trees other features
   }
 
   double fraction_bynode() const { return fraction_bynode_; }
 
+  /*! \brief Share of the tree's features that a node searches */
+  double node_fraction() const { return fraction_bylevel_ * fraction_bynode_; }
+
+  // ---- feature_fraction_bylevel ----
+  // The samples nest: the tree's sample holds every level's sample, which holds the samples of that level's nodes.
+  // A level's sample is a function of (feature_fraction_seed, tree index, depth) alone and a node's of its path from
+  // the root besides, so neither the order in which a learner grows the leaves nor the backend changes them. Without
+  // feature_fraction_bylevel nothing here is used, and by-node sampling keeps the shared stream.
+
+  /*! \brief Whether a tree's levels draw samples of their own (feature_fraction_bylevel < 1) */
+  bool level_sampling() const { return fraction_bylevel_ < 1.0; }
+
+  /*! \brief Whether a node may search fewer features than its tree has */
+  bool node_sampling() const { return level_sampling() || fraction_bynode_ < 1.0; }
+
+  /*!
+   * \brief Name the tree to be grown (its position in training, from 0) and forget the last one's nodes and levels.
+   *        ResetByTree and SetByTreeSample advance the index by one; a trainer that grows trees out of order or on
+   *        several learners calls this after them with the index sequential training would have.
+   */
+  void BeginTree(uint64_t tree_index) {
+    tree_index_ = tree_index;
+    if (!level_sampling()) {
+      return;
+    }
+    ClearLevelSamples();
+    node_keys_.assign(1, MixKey(tree_index ^ 0x3C6EF372FE94F82BULL));
+    node_depths_.assign(1, 0);
+  }
+
+  /*! \brief Key of a leaf of the tree being grown (level_sampling() only); see SplitNode */
+  uint64_t node_key(int leaf) const {
+    CheckNode(leaf);
+    return node_keys_[static_cast<size_t>(leaf)];
+  }
+
+  /*! \brief Depth of a leaf of the tree being grown (level_sampling() only); see SplitNode */
+  int node_depth(int leaf) const {
+    CheckNode(leaf);
+    return node_depths_[static_cast<size_t>(leaf)];
+  }
+
+  /*!
+   * \brief Every learner reports each split here: the left child keeps the leaf index, the right child takes
+   *        right_leaf. Tracks the nodes' keys and depths (a CUDA tree holds no child links on the host while it grows,
+   *        and some learners build the tree at the end). A no-op without level_sampling().
+   */
+  void SplitNode(int leaf, int right_leaf) {
+    if (!level_sampling()) {
+      return;
+    }
+    CheckNode(leaf);
+    CHECK_GT(right_leaf, 0);
+    if (static_cast<size_t>(right_leaf) >= node_keys_.size()) {
+      node_keys_.resize(static_cast<size_t>(right_leaf) + 1, 0);
+      node_depths_.resize(static_cast<size_t>(right_leaf) + 1, -1);
+    }
+    const uint64_t parent = node_keys_[static_cast<size_t>(leaf)];
+    node_keys_[static_cast<size_t>(leaf)] = LeftChildKey(parent);
+    node_keys_[static_cast<size_t>(right_leaf)] = RightChildKey(parent);
+    node_depths_[static_cast<size_t>(right_leaf)] = ++node_depths_[static_cast<size_t>(leaf)];
+  }
+
+  static uint64_t LeftChildKey(uint64_t parent) { return MixKey(parent ^ 0x6A09E667F3BCC908ULL); }
+  static uint64_t RightChildKey(uint64_t parent) { return MixKey(parent ^ 0xBB67AE8584CAA73BULL); }
+
+  /*!
+   * \brief The mask of a whole level of an oblivious tree, whose nodes share one split: the sample of the level's
+   *        leftmost node. level_sampling() only; needs no SplitNode.
+   */
+  void GetByObliviousLevel(int depth, std::vector<int8_t>* out) const {
+    uint64_t key = MixKey(tree_index_ ^ 0x3C6EF372FE94F82BULL);
+    for (int d = 0; d < depth; ++d) {
+      key = LeftChildKey(key);
+    }
+    out->resize(static_cast<size_t>(train_data_->num_features()));
+    GetByNodeKeyed(key, out->data(), nullptr, depth);
+  }
+
+  /*! \brief Real indices of the features drawn for a level of the current tree, ascending (level_sampling() only) */
+  const std::vector<int>& LevelSample(int depth) const {
+    CHECK_GE(depth, 0);
+    if (static_cast<size_t>(depth) >= level_samples_.size()) {
+      level_samples_.resize(static_cast<size_t>(depth) + 1);
+    }
+    std::vector<int>& level = level_samples_[static_cast<size_t>(depth)];
+    if (level.empty()) {
+      const std::vector<int>& candidates = need_reset_bytree_ ? used_feature_indices_ : valid_feature_indices_;
+      const uint64_t level_key = MixKey(MixKey(tree_index_ ^ 0xA54FF53A5F1D36F1ULL) ^ static_cast<uint64_t>(depth));
+      Random random = KeyedRandom(level_key);
+      const int num_candidates = static_cast<int>(candidates.size());
+      for (const int i : random.Sample(num_candidates, GetCnt(candidates.size(), fraction_bylevel_))) {
+        level.push_back(need_reset_bytree_ ? valid_feature_indices_[candidates[i]] : candidates[i]);
+      }
+    }
+    return level;
+  }
+
   /*! \brief Whether to build histograms for a node's sampled features only: opt-in, or implied by the custom sampling */
   bool use_node_feature_histograms(int num_features) const {
     return has_custom_bynode_sampling() ||
-           (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024);
+           (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024 &&
+            // coupled CEGB penalties revisit a leaf's cached candidates, and this path would leave the parent's there:
+            // features outside the leaf's level
+            !(level_sampling() && coupled_cegb_));
   }
 
   bool has_interaction_constraints() const { return !interaction_constraints_.empty(); }
@@ -125,9 +230,9 @@ class ColSampler {
     return inner_group_gain_weight_[static_cast<size_t>(inner_feat)];
   }
 
-  /*! \brief Whether the features of a node can differ from the tree's */
+  /*! \brief Whether the features of a node can differ from the tree's, and so from other nodes' */
   bool samples_by_node() const {
-    return fraction_bynode_ < 1.0f || !interaction_constraints_.empty() || has_custom_bynode_sampling();
+    return node_sampling() || !interaction_constraints_.empty() || has_custom_bynode_sampling();
   }
 
   // O(mtry) per-node feature list sampling without O(num_features) mask allocation or zero-fill.
@@ -135,6 +240,14 @@ class ColSampler {
   void GetByNodeFeatureList(const Tree* tree, int leaf,
                             std::vector<int>* list_out,
                             std::vector<int8_t>* mask_out = nullptr) {
+    if (level_sampling()) {
+      SampleNodeOfLevel(tree, leaf, list_out);
+      std::sort(list_out->begin(), list_out->end());
+      if (mask_out != nullptr) {
+        FillMask(*list_out, mask_out);
+      }
+      return;
+    }
     InvalidatePeek();
     list_out->clear();
     if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty() &&
@@ -154,7 +267,14 @@ class ColSampler {
     GetByNodeFeatureListSlow(tree, leaf, list_out, mask_out);
   }
 
+  /*! \brief Start the next tree: draw its feature_fraction sample */
   void ResetByTree() {
+    DrawByTree();
+    BeginTree(tree_index_ + 1);
+  }
+
+  /*! \brief The per-tree draw of ResetByTree alone */
+  void DrawByTree() {
     if (need_reset_bytree_) {
       if (peeked_valid_ && peeked_rng_before_ == random_.State() &&
           peeked_mask_.size() == is_feature_used_.size()) {
@@ -230,11 +350,12 @@ class ColSampler {
    * \brief Install a per-tree sample drawn by another sampler of the same config and data (the CUDA forest trainer,
    *        cuda_plan key forest_batched, draws every tree's sample in tree order with one sampler and hands each to
    *        the learner that grows the tree): the state ResetByTree leaves after drawing used_feature_indices. A no-op
-   *        without a per-tree sample. Does not touch the shared stream.
+   *        without a per-tree sample, but for the tree index. Does not touch the shared stream.
    */
   void SetByTreeSample(const std::vector<int>& used_feature_indices) {
     InvalidatePeek();
     if (!need_reset_bytree_) {
+      BeginTree(tree_index_ + 1);
       return;
     }
     std::fill(is_feature_used_.begin(), is_feature_used_.end(), 0);
@@ -259,10 +380,17 @@ class ColSampler {
       }
       RebuildTreeBioSamplingPools();
     }
+    BeginTree(tree_index_ + 1);
   }
 
   const std::vector<int8_t>& GetByNode(const Tree* tree, int leaf,
                                        std::vector<int8_t>* out) {
+    if (level_sampling()) {
+      std::vector<int> sampled;
+      SampleNodeOfLevel(tree, leaf, &sampled);
+      FillMask(sampled, out);
+      return *out;
+    }
     InvalidatePeek();
     if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty() &&
         !has_custom_bynode_sampling()) {
@@ -273,6 +401,11 @@ class ColSampler {
   }
 
   std::vector<int8_t> GetByNode(const Tree* tree, int leaf) {
+    if (level_sampling()) {
+      std::vector<int8_t> mask;
+      GetByNode(tree, leaf, &mask);
+      return mask;
+    }
     InvalidatePeek();
     if (fraction_bynode_ >= 1.0f && interaction_constraints_.empty() &&
         !has_custom_bynode_sampling()) {
@@ -298,13 +431,24 @@ class ColSampler {
    *        only on the key, never on the masks drawn before it. Writes num_features() bytes (1 = searched) to out.
    *        The CUDA learner's level_bynode_masks keys a node by the tree count and the node's path from the root.
    *        Does not touch the shared stream. inner_features (optional) receives the sampled inner feature indices.
+   *        With level_sampling() the candidates are the sample of the node's level, depth.
    */
-  void GetByNodeKeyed(uint64_t key, int8_t* out, std::vector<int>* inner_features = nullptr) const {
+  void GetByNodeKeyed(uint64_t key, int8_t* out, std::vector<int>* inner_features = nullptr, int depth = 0) const {
     std::memset(out, 0, sizeof(int8_t) * static_cast<size_t>(train_data_->num_features()));
+    if (level_sampling()) {
+      std::vector<int> sampled;
+      SampleKeyed(key, LevelSample(depth), LevelNodeCnt(depth), &sampled);
+      for (const int inner_feature : sampled) {
+        out[inner_feature] = 1;
+      }
+      if (inner_features != nullptr) {
+        inner_features->swap(sampled);
+      }
+      return;
+    }
     const std::vector<int>& candidates = need_reset_bytree_ ? used_feature_indices_ : valid_feature_indices_;
     const int used_feature_cnt = GetCnt(candidates.size(), fraction_bynode_);
-    const uint64_t mixed = MixKey(MixKey(static_cast<uint64_t>(static_cast<uint32_t>(seed_))) ^ key);
-    Random random(static_cast<int>(static_cast<uint32_t>(mixed >> 32)));
+    Random random = KeyedRandom(key);
     const std::vector<int> sampled = random.Sample(static_cast<int>(candidates.size()), used_feature_cnt);
     if (inner_features != nullptr) {
       inner_features->clear();
@@ -323,7 +467,8 @@ class ColSampler {
    *         device_bynode_masks): the candidates' inner features in candidate order (Random::Sample's index i is
    *         candidate i), the sample size, Random::Sample's branch for (candidates, sample size) as it takes it
    *         (computed here with the same expression, so the device needs no log2), and MixKey(seed) (a node's
-   *         generator is seeded by the high half of MixKey(seed_mix ^ key)).
+   *         generator is seeded by the high half of MixKey(seed_mix ^ key)). With level_sampling() the candidates
+   *         are those of level depth; every level has the same number of them.
    */
   struct KeyedNodeSample {
     int num_candidates = 0;
@@ -333,8 +478,10 @@ class ColSampler {
     int mode = 0;
     uint64_t seed_mix = 0;
   };
-  KeyedNodeSample GetByNodeKeyedShape(std::vector<int>* candidate_inner_features) const {
-    const std::vector<int>& candidates = need_reset_bytree_ ? used_feature_indices_ : valid_feature_indices_;
+  KeyedNodeSample GetByNodeKeyedShape(std::vector<int>* candidate_inner_features, int depth = 0) const {
+    const bool by_level = level_sampling();
+    const std::vector<int>& candidates =
+        by_level ? LevelSample(depth) : need_reset_bytree_ ? used_feature_indices_ : valid_feature_indices_;
     KeyedNodeSample shape;
     shape.num_candidates = static_cast<int>(candidates.size());
     shape.num_sampled = GetCnt(candidates.size(), fraction_bynode_);
@@ -352,7 +499,8 @@ class ColSampler {
     shape.seed_mix = MixKey(static_cast<uint64_t>(static_cast<uint32_t>(seed_)));
     candidate_inner_features->resize(candidates.size());
     for (size_t i = 0; i < candidates.size(); ++i) {
-      const int used_feature = need_reset_bytree_ ? valid_feature_indices_[candidates[i]] : candidates[i];
+      const int used_feature =
+          need_reset_bytree_ && !by_level ? valid_feature_indices_[candidates[i]] : candidates[i];
       (*candidate_inner_features)[i] = train_data_->InnerFeatureIndex(used_feature);
     }
     return shape;
@@ -369,6 +517,7 @@ class ColSampler {
  private:
   const Dataset* train_data_;
   double fraction_bytree_;
+  double fraction_bylevel_;
   double fraction_bynode_;
   bool need_reset_bytree_;
   int used_cnt_bytree_;
@@ -388,6 +537,7 @@ class ColSampler {
   std::vector<std::unordered_set<int>> interaction_constraints_;
   // Bioinformatics p >> n sampling extensions: split_select_weights, always_split_variables, feature_groups.
   bool wide_bynode_histograms_ = false;
+  bool coupled_cegb_ = false;
   std::vector<double> split_select_weights_;
   std::vector<int> always_split_raw_;
   std::unordered_set<int> always_split_raw_set_;
@@ -417,9 +567,85 @@ class ColSampler {
   std::vector<std::vector<double>> tree_group_pool_cdf_;
   std::vector<double> tree_group_pool_total_w_;
   std::vector<double> tree_group_pool_max_w_;
+  // feature_fraction_bylevel: the tree being grown (~0 before the first), its nodes' keys and depths by leaf index, and
+  // the levels drawn so far (real feature indices, ascending; empty = not drawn)
+  uint64_t tree_index_ = ~uint64_t{0};
+  std::vector<uint64_t> node_keys_;
+  std::vector<int> node_depths_;
+  mutable std::vector<std::vector<int>> level_samples_;
+
+  void ClearLevelSamples() {
+    for (auto& level : level_samples_) {
+      level.clear();
+    }
+  }
+
+  void CheckNode(int leaf) const {
+    if (leaf < 0 || static_cast<size_t>(leaf) >= node_keys_.size() || node_depths_[static_cast<size_t>(leaf)] < 0) {
+      Log::Fatal("feature_fraction_bylevel: leaf %d is not a node of the tree being grown (a missing SplitNode)", leaf);
+    }
+  }
+
+  /*! \brief The generator of a key: seeded by (feature_fraction_seed, key) */
+  Random KeyedRandom(uint64_t key) const {
+    const uint64_t mixed = MixKey(MixKey(static_cast<uint64_t>(static_cast<uint32_t>(seed_))) ^ key);
+    return Random(static_cast<int>(static_cast<uint32_t>(mixed >> 32)));
+  }
+
+  int LevelNodeCnt(int depth) const { return GetCnt(LevelSample(depth).size(), fraction_bynode_); }
+
+  /*! \brief cnt of the candidates (real indices) drawn under key, as inner features */
+  void SampleKeyed(uint64_t key, const std::vector<int>& candidates, int cnt, std::vector<int>* inner_out) const {
+    Random random = KeyedRandom(key);
+    inner_out->clear();
+    for (const int i : random.Sample(static_cast<int>(candidates.size()), cnt)) {
+      inner_out->push_back(train_data_->InnerFeatureIndex(candidates[static_cast<size_t>(i)]));
+    }
+  }
+
+  /*! \brief A leaf's sample out of its level's; interaction constraints filter the level's sample first, as they
+   *         filter the tree's sample without level_sampling() */
+  void SampleNodeOfLevel(const Tree* tree, int leaf, std::vector<int>* inner_out) const {
+    const int depth = node_depth(leaf);
+    const std::vector<int>& level = LevelSample(depth);
+    if (interaction_constraints_.empty()) {
+      SampleKeyed(node_key(leaf), level, LevelNodeCnt(depth), inner_out);
+      return;
+    }
+    const std::unordered_set<int> allowed = AllowedByConstraints(tree, leaf);
+    std::vector<int> filtered;
+    for (const int feat : level) {
+      if (allowed.count(feat) > 0) {
+        filtered.push_back(feat);
+      }
+    }
+    SampleKeyed(node_key(leaf), filtered, std::min(LevelNodeCnt(depth), static_cast<int>(filtered.size())), inner_out);
+  }
+
+  /*! \brief The real features a leaf may split on under the interaction constraints, given its branch */
+  std::unordered_set<int> AllowedByConstraints(const Tree* tree, int leaf) const {
+    const std::vector<int> branch_features = tree->branch_features(leaf);
+    std::unordered_set<int> allowed(branch_features.begin(), branch_features.end());
+    for (const auto& constraint : interaction_constraints_) {
+      const bool holds_branch = std::all_of(branch_features.begin(), branch_features.end(),
+                                            [&constraint](int feat) { return constraint.count(feat) > 0; });
+      if (holds_branch) {
+        allowed.insert(constraint.begin(), constraint.end());
+      }
+    }
+    return allowed;
+  }
+
+  void FillMask(const std::vector<int>& inner_features, std::vector<int8_t>* mask) const {
+    mask->assign(static_cast<size_t>(train_data_->num_features()), 0);
+    for (const int inner : inner_features) {
+      (*mask)[static_cast<size_t>(inner)] = 1;
+    }
+  }
 
   void SetBioSamplingConfig(const Config* config) {
     wide_bynode_histograms_ = config->wide_bynode_histograms;
+    coupled_cegb_ = !config->cegb_penalty_feature_coupled.empty();
     split_select_weights_ = config->split_select_weights;
     always_split_raw_ = config->always_split_variables;
     always_split_raw_set_.clear();

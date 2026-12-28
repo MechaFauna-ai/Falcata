@@ -957,6 +957,7 @@ Tree* CUDAWideTreeLearner::Train(const score_t* gradients, const score_t* hessia
         sp.left_sum_h, sp.right_sum_h, static_cast<float>(sp.gain),
         train_data_->FeatureBinMapper(inner_f)->missing_type(),
         sp.default_left != 0u);
+    col_sampler->SplitNode(best_leaf, right_leaf);
 
     // 3. Partition best_leaf on GPU (upload winning column alone if in streaming mode).
     const WideFeatureMeta& fmeta = h_feat_meta_[static_cast<size_t>(inner_f)];

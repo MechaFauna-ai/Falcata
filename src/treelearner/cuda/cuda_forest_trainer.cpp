@@ -129,6 +129,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   const uint64_t oblivious_step = (config_->tree_growth == std::string("oblivious")) ? 1ULL : 0ULL;
   const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
   const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
+  uint64_t grown = 0;  // jobs so far whose bag has rows: sequential training grows no tree on an empty bag
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
     CHECK(job.slot >= 0 && job.slot < num_slots());
@@ -136,6 +137,8 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     slot_taken[job.slot] = true;
     CUDASingleGPUTreeLearner* const slot = slots_[job.slot];
     CUDASingleGPUTreeLearner::TreeCounters counters;
+    counters.trees = base.trees + grown;
+    grown += job.bag_cnt > 0 ? 1 : 0;
     counters.bynode = base.bynode + static_cast<uint64_t>(k);
     counters.discretizer = base.discretizer + k;
     counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(k);
@@ -146,7 +149,10 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
     slot->SetTreeCounters(counters);
     if (sampler->need_reset_bytree()) {
       job_samplers_[k].reset(new ColSampler(*sampler));
-      sampler->ResetByTree();
+      // with by-level sampling the tree's sample stays with its level key: an empty bag uses up neither
+      if (job.bag_cnt > 0 || config_->feature_fraction_bylevel >= 1.0) {
+        sampler->ResetByTree();
+      }
       slot->SetNextTreeSample(sampler->used_feature_indices());
     }
   }
@@ -213,6 +219,7 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   }
   // the booster learner continues the count where the group ended (a later sequential tree gets what it would)
   CUDASingleGPUTreeLearner::TreeCounters next;
+  next.trees = base.trees + grown;
   next.bynode = base.bynode + static_cast<uint64_t>(num_jobs);
   next.discretizer = base.discretizer + num_jobs;
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_jobs);

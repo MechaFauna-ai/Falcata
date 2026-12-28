@@ -411,8 +411,11 @@ void LaunchDeviceLevelReset(const CUDADeviceLevelConfig& config, const int num_l
  *  change. */
 struct CUDADeviceBynodeConfig {
   /*! \brief [0] candidates N, [1] sample size K, [2] Random::Sample's branch (ColSampler::KeyedNodeSample::mode),
-   *  [3] / [4] the low / high half of MixKey(seed), then the N candidates' inner features in candidate order */
+   *  [3] / [4] the low / high half of MixKey(seed), then the N candidates' inner features in candidate order (with
+   *  depth_stride > 0 one such list per depth of the tree) */
   const int* sample;
+  /*! \brief feature_fraction_bylevel < 1: a node at depth d draws from the candidates at d * depth_stride; else 0 */
+  int depth_stride;
   /*! \brief every split-find task's inner feature (num_tasks) */
   const int* task_inner_feature;
   int num_tasks;

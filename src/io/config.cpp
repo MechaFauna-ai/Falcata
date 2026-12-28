@@ -1185,10 +1185,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    missing_value_policy.c_str());
       }
       if (!monotone_constraints.empty() || !interaction_constraints.empty() ||
-          !forcedsplits_filename.empty() || feature_fraction_bynode < 1.0) {
+          !forcedsplits_filename.empty() || feature_fraction_bynode < 1.0 || feature_fraction_bylevel < 1.0) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support monotone constraints, interaction constraints, "
-                   "forced splits or feature_fraction_bynode yet.");
+                   "forced splits, feature_fraction_bynode or feature_fraction_bylevel yet.");
       }
       if (cegb_tradeoff != 1.0 || cegb_penalty_split != 0.0 ||
           !cegb_penalty_feature_coupled.empty() ||
@@ -1729,6 +1729,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("split_select_weights, always_split_variables, feature_groups and feature_group_weights are not yet "
                  "supported with device_type=metal and tree_mode=vector_leaf; use device_type=cpu.");
     }
+    if (feature_fraction_bylevel < 1.0) {
+      Log::Fatal("feature_fraction_bylevel is not yet supported with device_type=metal; use device_type=cpu, or "
+                 "feature_fraction_bynode.");
+    }
   }
   // linear tree learner must be serial type and run on CPU, CUDA, or Metal device
   if (linear_tree) {
@@ -1749,6 +1753,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (objective == std::string("regression_l1")) {
       Log::Fatal("Cannot use regression_l1 objective when fitting linear trees.");
     }
+  }
+  if (feature_fraction_bylevel < 1.0 && (!split_select_weights.empty() || !always_split_variables.empty() ||
+                                         !feature_groups.empty() || !feature_group_weights.empty())) {
+    // these draw every node's features by rules of their own out of all features, which no level's sample contains
+    Log::Fatal("feature_fraction_bylevel does not support split_select_weights, always_split_variables, "
+               "feature_groups or feature_group_weights; use feature_fraction_bynode with them.");
   }
   // min_data_in_leaf must be at least 2 if path smoothing is active. This is because when the split is calculated
   // the count is calculated using the proportion of hessian in the leaf which is rounded up to nearest int, so it can
@@ -1772,7 +1782,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Warning("Cannot use \"intermediate\" or \"advanced\" monotone constraints in distributed learning, auto set to \"basic\" method.");
     monotone_constraints_method = "basic";
   }
-  if (feature_fraction_bynode != 1.0 && (monotone_constraints_method == std::string("intermediate") || monotone_constraints_method == std::string("advanced"))) {
+  if ((feature_fraction_bynode != 1.0 || feature_fraction_bylevel != 1.0) && (monotone_constraints_method == std::string("intermediate") || monotone_constraints_method == std::string("advanced"))) {
     // "intermediate" monotone constraints need to recompute splits. If the features are sampled when computing the
     // split initially, then the sampling needs to be recorded or done once again, which is currently not supported
     Log::Warning("Cannot use \"intermediate\" or \"advanced\" monotone constraints with feature fraction different from 1, auto set monotone constraints to \"basic\" method.");

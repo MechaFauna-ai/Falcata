@@ -55,8 +55,17 @@ Unlike pre-pruning, **XGBoost-style bottom-up post-pruning** (`post_prune_gamma`
 | Parameter | Alias | Default | Behavior |
 | --- | --- | --- | --- |
 | `feature_fraction` | `colsample_bytree` | `1.0` | Fraction of features sampled **once per tree**. On CUDA, activates Falcata's compact column views (`compact_quant`) and code-word packing — strongly accelerating wide datasets. |
-| `feature_fraction_bynode` | `colsample_bynode` | `1.0` | Fraction of features sampled **independently at each node** (effective fraction is `feature_fraction * feature_fraction_bynode`). |
+| `feature_fraction_bylevel` | `colsample_bylevel` | `1.0` | Fraction of the tree's features sampled **once per tree depth**, shared by all nodes at that depth. |
+| `feature_fraction_bynode` | `colsample_bynode` | `1.0` | Fraction of the level's features sampled **independently at each node** (effective fraction is `feature_fraction * feature_fraction_bylevel * feature_fraction_bynode`). |
 | `feature_fraction_seed` | — | `2` | Seed controlling feature subsampling. |
+
+The three samples nest, as in XGBoost: the tree's sample contains each level's sample, which contains the samples of that level's nodes. With 64 features and `0.5` for all three, a tree has 32 features, each depth 16 of them, and each node 8 of those 16.
+
+In leaf-wise growth a level is a depth: nodes at the same depth search the same level sample however far apart they are grown. An oblivious tree has one split per level, so its nodes share the node sample as well.
+
+`feature_fraction_bylevel` and `feature_fraction_bynode` regularize; only `feature_fraction` makes training faster, because histograms are still built for all of the tree's features.
+
+With `feature_fraction_bylevel < 1`, a level's sample depends only on `feature_fraction_seed`, the tree's index and the depth, and a node's sample only on its path from the root as well. CPU and CUDA then search the same features at every node, in every growth mode, whatever `cuda_plan` says. Set the option from the start: training continued from `init_model` counts its trees from zero again, so it repeats the draws, as `feature_fraction` does. `device_type="metal"`, multi-target `tree_mode="vector_leaf"`, `split_select_weights`, `always_split_variables`, `feature_groups` and `feature_group_weights` do not support it and raise an error.
 
 !!! note "Keyed `feature_fraction_bynode` RNG on CUDA"
     On `device_type="cuda"` (without `interaction_constraints`), Falcata draws each node's feature mask from an independent counter-based RNG keyed by `(feature_fraction_seed, tree_index, node_path)` (`level_bynode_masks` / `device_bynode_masks`). This allows `feature_fraction_bynode < 1.0` to stay inside level-batched and complete-device-tree CUDA graphs (5–40× faster than the legacy per-split loop). The masks have the exact same sample size, but differ in draw sequence from the CPU shared-stream RNG; set `cuda_plan="auto,level_bynode_masks:off"` if you specifically need legacy shared-stream draws.

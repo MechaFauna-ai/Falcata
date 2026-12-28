@@ -85,6 +85,8 @@ const std::unordered_map<std::string, std::string>& Config::alias_table() {
   {"bagging_fraction_seed", "bagging_seed"},
   {"sub_feature", "feature_fraction"},
   {"colsample_bytree", "feature_fraction"},
+  {"sub_feature_bylevel", "feature_fraction_bylevel"},
+  {"colsample_bylevel", "feature_fraction_bylevel"},
   {"sub_feature_bynode", "feature_fraction_bynode"},
   {"colsample_bynode", "feature_fraction_bynode"},
   {"extra_tree", "extra_trees"},
@@ -267,6 +269,7 @@ const std::unordered_set<std::string>& Config::parameter_set() {
   "bagging_seed",
   "bagging_by_query",
   "feature_fraction",
+  "feature_fraction_bylevel",
   "feature_fraction_bynode",
   "feature_fraction_seed",
   "split_select_weights",
@@ -566,6 +569,10 @@ void Config::GetMembersFromString(const std::unordered_map<std::string, std::str
   GetDouble(params, "feature_fraction", &feature_fraction);
   CHECK_GT(feature_fraction, 0.0);
   CHECK_LE(feature_fraction, 1.0);
+
+  GetDouble(params, "feature_fraction_bylevel", &feature_fraction_bylevel);
+  CHECK_GT(feature_fraction_bylevel, 0.0);
+  CHECK_LE(feature_fraction_bylevel, 1.0);
 
   GetDouble(params, "feature_fraction_bynode", &feature_fraction_bynode);
   CHECK_GT(feature_fraction_bynode, 0.0);
@@ -1087,6 +1094,7 @@ std::string Config::SaveMembersToString() const {
   str_buf << "[bagging_seed: " << bagging_seed << "]\n";
   str_buf << "[bagging_by_query: " << bagging_by_query << "]\n";
   str_buf << "[feature_fraction: " << feature_fraction << "]\n";
+  str_buf << "[feature_fraction_bylevel: " << feature_fraction_bylevel << "]\n";
   str_buf << "[feature_fraction_bynode: " << feature_fraction_bynode << "]\n";
   str_buf << "[feature_fraction_seed: " << feature_fraction_seed << "]\n";
   str_buf << "[split_select_weights: " << Common::Join(split_select_weights, ",") << "]\n";
@@ -1302,6 +1310,7 @@ const std::unordered_map<std::string, std::vector<std::string>>& Config::paramet
     {"bagging_seed", {"bagging_fraction_seed"}},
     {"bagging_by_query", {}},
     {"feature_fraction", {"sub_feature", "colsample_bytree"}},
+    {"feature_fraction_bylevel", {"sub_feature_bylevel", "colsample_bylevel"}},
     {"feature_fraction_bynode", {"sub_feature_bynode", "colsample_bynode"}},
     {"feature_fraction_seed", {}},
     {"split_select_weights", {}},
@@ -1538,6 +1547,7 @@ const std::unordered_map<std::string, std::string>& Config::ParameterTypes() {
     {"bagging_seed", "int"},
     {"bagging_by_query", "bool"},
     {"feature_fraction", "double"},
+    {"feature_fraction_bylevel", "double"},
     {"feature_fraction_bynode", "double"},
     {"feature_fraction_seed", "int"},
     {"split_select_weights", "vector<double>"},

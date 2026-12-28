@@ -2546,7 +2546,7 @@ void CUDASparseObliqueTrainer::Train(
         }
 
         std::vector<int32_t> active_slots;
-        if (config->feature_fraction_bynode < 1.0 - kEpsilon) {
+        if (col_sampler->node_sampling()) {
           const std::vector<int8_t>& mask = col_sampler->GetByNode(tree, leaf_id, &bynode_scratch);
           active_slots.reserve(static_cast<size_t>(num_num_cols));
           for (int s = 0; s < num_num_cols; ++s) {
@@ -3327,6 +3327,7 @@ void CUDASparseObliqueTrainer::Train(
       host_splits.push_back(std::move(s));
 
       const int right_leaf = static_cast<int>(leaves.size());
+      col_sampler->SplitNode(best_leaf, right_leaf);
       leaves[static_cast<size_t>(best_leaf)] = LeafState{
           cur.begin, local_lc, glc, cur.depth + 1, c_stats[0], c_stats[1], lout, lgain, false, false, kMinScore, 0.0, {}, {}, {}};
       leaves.push_back(LeafState{

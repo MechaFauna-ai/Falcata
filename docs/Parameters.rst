@@ -260,7 +260,7 @@ Core Parameters
 
    -  each tree is shrunk by ``min(learning_rate, 1 / K)``, so a batch moves at most one full step along its average tree
 
-   -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
+   -  the trees of a batch must differ: needs ``bagging_freq=1`` with a bagging fraction, ``feature_fraction``, ``feature_fraction_bylevel``, ``feature_fraction_bynode``, ``extra_trees``, ``honest`` without ``honest_fixed_separation`` or ``split_axis=sparse_oblique`` (binary objectives: also ``pos_bagging_fraction`` / ``neg_bagging_fraction``)
 
    -  only with ``boosting=gbdt``; not with a custom objective, GOSS, MVS, ``langevin``, ``model_shrink_rate > 0``, ``bagging_by_query``, ``row_mult``, or ``tree_mode=vector_leaf``
 
@@ -567,6 +567,22 @@ Learning Control Parameters
 
    -  can be used to deal with over-fitting
 
+-  ``feature_fraction_bylevel`` :raw-html:`<a id="feature_fraction_bylevel" title="Permalink to this parameter" href="#feature_fraction_bylevel">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``sub_feature_bylevel``, ``colsample_bylevel``, constraints: ``0.0 < feature_fraction_bylevel <= 1.0``
+
+   -  Falcata will randomly select a subset of the tree's features for each depth of the tree if ``feature_fraction_bylevel`` is smaller than ``1.0``; all nodes at that depth search the same subset. For example, if you set it to ``0.8``, Falcata will select 80% of the tree's features at each depth
+
+   -  can be used to deal with over-fitting
+
+   -  the samples nest, as in XGBoost: the tree's sample (``feature_fraction``) contains each level's, which contains the samples of that level's nodes (``feature_fraction_bynode``). The final fraction of a node is ``feature_fraction * feature_fraction_bylevel * feature_fraction_bynode``. In leaf-wise growth the nodes of one depth share the level's sample whenever they are grown; a ``tree_growth=oblivious`` level has one split, so there its node sample is one draw too
+
+   -  a level's sample depends only on ``feature_fraction_seed``, the tree's index and the depth, and with a value below ``1.0`` a node's sample depends only on its path from the root besides, so ``device_type=cpu`` and ``device_type=cuda`` search the same features
+
+   -  **Note**: like ``feature_fraction_bynode``, and unlike ``feature_fraction``, this does not speed up training
+
+   -  **Note**: not supported with ``device_type=metal``, multi-target ``tree_mode=vector_leaf``, ``split_select_weights``, ``always_split_variables``, ``feature_groups`` or ``feature_group_weights``, which are refused with an error
+
+   -  **Note**: expected to work with ``num_gpu > 1``, but has not been run there yet
+
 -  ``feature_fraction_bynode`` :raw-html:`<a id="feature_fraction_bynode" title="Permalink to this parameter" href="#feature_fraction_bynode">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``sub_feature_bynode``, ``colsample_bynode``, constraints: ``0.0 < feature_fraction_bynode <= 1.0``
 
    -  Falcata will randomly select a subset of features on each tree node if ``feature_fraction_bynode`` is smaller than ``1.0``. For example, if you set it to ``0.8``, Falcata will select 80% of features at each tree node
@@ -575,9 +591,9 @@ Learning Control Parameters
 
    -  **Note**: unlike ``feature_fraction``, this cannot speed up training
 
-   -  **Note**: if both ``feature_fraction`` and ``feature_fraction_bynode`` are smaller than ``1.0``, the final fraction of each node is ``feature_fraction * feature_fraction_bynode``
+   -  **Note**: if both ``feature_fraction`` and ``feature_fraction_bynode`` are smaller than ``1.0``, the final fraction of each node is ``feature_fraction * feature_fraction_bynode`` (times ``feature_fraction_bylevel``, if set)
 
-   -  **Note**: on ``device_type=cuda`` a value below ``1.0`` (without ``interaction_constraints``) draws each node's sample from a generator of its own, seeded by the seed, the tree and the node's path, so the level-batched flows can search with it; the samples, and so the models, differ from the CPU learner's and from earlier releases (same number of features per node). With ``interaction_constraints``, or the ``cuda_plan`` key ``level_bynode_masks:off``, every tree grows with the per-split loop and the shared random stream as before, several times slower per round (5-40x measured on forest-like shapes)
+   -  **Note**: on ``device_type=cuda`` a value below ``1.0`` (without ``interaction_constraints``) draws each node's sample from a generator of its own, seeded by the seed, the tree and the node's path, so the level-batched flows can search with it; the samples, and so the models, differ from the CPU learner's and from earlier releases (same number of features per node), unless ``feature_fraction_bylevel`` is below ``1.0``, where both draw the same. With ``interaction_constraints``, or the ``cuda_plan`` key ``level_bynode_masks:off``, every tree grows with the per-split loop and the shared random stream as before, several times slower per round (5-40x measured on forest-like shapes)
 
 -  ``feature_fraction_seed`` :raw-html:`<a id="feature_fraction_seed" title="Permalink to this parameter" href="#feature_fraction_seed">&#x1F517;&#xFE0E;</a>`, default = ``2``, type = int
 

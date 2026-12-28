@@ -962,7 +962,7 @@ bool SerialTreeLearner::EnterSmallNodes(int left_leaf, int right_leaf) {
       // Starting reads every row of the tree, which a few small nodes do not repay in a shallow tree on many rows: wait
       // until the bins their histograms took match the rows.
       const double searched_bins =
-          share_state_->num_hist_total_bin() * (UseByNodeOnlyHistograms() ? col_sampler_.fraction_bynode() : 1.0);
+          share_state_->num_hist_total_bin() * (UseByNodeOnlyHistograms() ? col_sampler_.node_fraction() : 1.0);
       small_node_missed_work_ += 2.0 * searched_bins;
       if (small_node_missed_work_ < small_node_tree_rows_) {
         return false;
@@ -1652,6 +1652,7 @@ bool SerialTreeLearner::SplitInner(Tree* tree, int best_leaf, int* left_leaf,
 #ifdef DEBUG
   CHECK(*right_leaf == next_leaf_id);
 #endif
+  col_sampler_.SplitNode(best_leaf, *right_leaf);
 
   // init the leaves that used on next iteration
   if (best_split_info.left_count < best_split_info.right_count) {
@@ -2417,9 +2418,13 @@ void SerialTreeLearner::TrainOblivious(Tree* tree) {
       break;
     }
 
-    // Per-level feature subsampling (feature_fraction_bynode).
+    // Per-level feature subsampling (feature_fraction_bylevel and feature_fraction_bynode).
+    if (col_sampler_.level_sampling()) {
+      col_sampler_.GetByObliviousLevel(d, &smaller_node_used_features_scratch_);
+    }
     const std::vector<int8_t>& level_feat_mask =
-        (config_->feature_fraction_bynode < 1.0 - kEpsilon)
+        col_sampler_.level_sampling() ? smaller_node_used_features_scratch_
+        : (config_->feature_fraction_bynode < 1.0 - kEpsilon)
             ? col_sampler_.GetByNode(tree, level_leaves[0], &smaller_node_used_features_scratch_)
             : all_used_bytree;
 
@@ -3144,7 +3149,7 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
       return;
     }
     std::vector<int> active_slots;
-    if (config_->feature_fraction_bynode < 1.0 - kEpsilon) {
+    if (col_sampler_.node_sampling()) {
       const std::vector<int8_t>& mask = col_sampler_.GetByNode(tree, leaf_id, &smaller_node_used_features_scratch_);
       for (int s = 0; s < num_num_cols; ++s) {
         if (mask[static_cast<size_t>(num_cols[static_cast<size_t>(s)].inner_feature)]) {
@@ -3671,6 +3676,7 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
         ob_real_feats, ob_eff_weights, ob_imputes, cur.threshold,
         lout, rout, lc, rc, lh, rh, node_gain);
     CHECK_EQ(right_leaf, next_leaf_id);
+    col_sampler_.SplitNode(best_leaf, right_leaf);
 
     leaves[static_cast<size_t>(best_leaf)] = CpuLeafState{
         cur.depth + 1, lg, lh, lc, lout, lgain, false, kMinScore, 0.0, {}, {}, {}};
@@ -3782,7 +3788,7 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
     if (cnt < 2 * min_data_in_leaf) return;
 
     std::vector<int> eval_feats;
-    if (config_->feature_fraction_bynode < 1.0) {
+    if (col_sampler_.node_sampling()) {
       const auto bynode = col_sampler_.GetByNode(tree, leaf_idx);
       for (int f : active_feats) {
         if (f < static_cast<int>(bynode.size()) && bynode[static_cast<size_t>(f)] != 0) {
@@ -4074,6 +4080,7 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
         best_cand.left_count, best_cand.right_count,
         best_cand.left_h, best_cand.right_h,
         static_cast<float>(best_cand.pooled_gain), mt, best_cand.default_left != 0);
+    col_sampler_.SplitNode(best_leaf, right_leaf);
     const uint32_t thresh_bin = best_cand.threshold_bin;
     data_partition_->Split(best_leaf, train_data_, inner_f, &thresh_bin, 1,
                            best_cand.default_left != 0, right_leaf);

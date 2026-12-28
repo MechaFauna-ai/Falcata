@@ -455,6 +455,7 @@ class MultiGPUValidMeanBarrier {
     std::vector<double> init_scores;        // length num_class_ for kMulticlass (0 when boost_from_average=false)
     std::vector<double> auto_init_scores;   // length num_class_ for kMulticlass (always log(max(eps, prob)))
     std::vector<uint8_t> class_need_train;  // length num_class_ for kMulticlass
+    std::vector<uint64_t> trained_classes_before;  // per class, the classes before it that grow trees; last: all
     std::unique_ptr<ObjectiveFunction> member_rank_obj;  // per-member ranking objective (stream-safe RNG & scratch)
     double train_prior = 0.0;
     double unresampled_train_prior = 0.0;
@@ -471,6 +472,7 @@ class MultiGPUValidMeanBarrier {
     double best_metric = 1e300;
     int no_improve = 0;
     int trained_iters = 0;
+    int grown_iters = 0;  // of trained_iters, those with rows in the bag: a booster alone grows no tree on an empty bag
 
     // Unified 1-byte-per-row uint8 multiplicity vector on device (length num_data).
     // row_mult_ptr points either into a shared per-fold buffer or into this member's private d_row_mult.

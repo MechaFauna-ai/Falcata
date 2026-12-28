@@ -269,6 +269,7 @@ void CUDAMulticlassTrainer::TrainRound(
   const uint64_t honest_step = config_->honest ? 1ULL : 0ULL;
   const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
   for (int idx = 0; idx < num_active; ++idx) {
+    class_counters[idx].trees = base.trees + static_cast<uint64_t>(idx);
     class_counters[idx].bynode = base.bynode + bynode_step * static_cast<uint64_t>(idx);
     class_counters[idx].discretizer = base.discretizer + idx;
     class_counters[idx].extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(idx);
@@ -450,6 +451,7 @@ void CUDAMulticlassTrainer::TrainRound(
 
   // Advance slot 0's tree counters to match serial execution (base + num_active).
   CUDASingleGPUTreeLearner::TreeCounters next;
+  next.trees = base.trees + static_cast<uint64_t>(num_active);
   next.bynode = base.bynode + bynode_step * static_cast<uint64_t>(num_active);
   next.discretizer = base.discretizer + num_active;
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(num_active);
@@ -540,6 +542,7 @@ void CUDAMulticlassTrainer::TrainDecoupledRounds(
   for (int r = 0; r < num_iters; ++r) {
     for (int c = 0; c < num_classes; ++c) {
       const size_t flat = static_cast<size_t>(r) * static_cast<size_t>(num_classes) + static_cast<size_t>(c);
+      all_counters[flat].trees = base.trees + static_cast<uint64_t>(flat);
       all_counters[flat].bynode = base.bynode + bynode_step * static_cast<uint64_t>(flat);
       all_counters[flat].discretizer = base.discretizer + static_cast<int>(flat);
       all_counters[flat].extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(flat);
@@ -713,6 +716,7 @@ void CUDAMulticlassTrainer::TrainDecoupledRounds(
 
   // Advance slot 0's tree counters to match exact serial execution over total_trees.
   CUDASingleGPUTreeLearner::TreeCounters next;
+  next.trees = base.trees + static_cast<uint64_t>(total_trees);
   next.bynode = base.bynode + bynode_step * static_cast<uint64_t>(total_trees);
   next.discretizer = base.discretizer + static_cast<int>(total_trees);
   next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(total_trees);

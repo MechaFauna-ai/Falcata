@@ -177,7 +177,7 @@ __device__ __forceinline__ uint64_t DeviceBynodeMixKey(uint64_t z) {
 // the generator's draws in Random::Sample's order (each draw depends on the ones before it); the block clears and
 // writes the row and compacts the task list in ascending task index.
 __device__ __forceinline__ void DeviceBynodeDrawNode(const CUDADeviceBynodeConfig& cfg, const uint64_t key,
-                                                     const int leaf, const int slot) {
+                                                     const int leaf, const int slot, const int depth) {
   extern __shared__ uint32_t s_bits[];
   __shared__ int s_warp[32];
   __shared__ int s_total;
@@ -187,7 +187,7 @@ __device__ __forceinline__ void DeviceBynodeDrawNode(const CUDADeviceBynodeConfi
   const int N = sample[0];
   const int K = sample[1];
   const int mode = sample[2];
-  const int* candidate_inner = sample + 5;
+  const int* candidate_inner = sample + 5 + depth * cfg.depth_stride;
   const int words = (N + 31) >> 5;
   for (int w = tid; w < words; w += nt) {
     uint32_t bits = 0;
@@ -266,7 +266,7 @@ __global__ void DeviceBynodeRootMaskKernel(const CUDADeviceBynodeConfig cfg, con
   if (threadIdx.x == 0) {
     cfg.keys[0] = root_key;
   }
-  DeviceBynodeDrawNode(cfg, root_key, 0, 0);
+  DeviceBynodeDrawNode(cfg, root_key, 0, 0, 0);
 }
 
 // block (k, side): side 0 the left child of the level's split chunk_base + k (the parent's leaf index), side 1 the
@@ -288,7 +288,7 @@ __global__ void DeviceBynodeLevelMasksKernel(const CUDADeviceBynodeConfig cfg, c
     cfg.keys[static_cast<size_t>((level + 1) & 1) * cfg.num_slots + leaf] = key;
   }
   DeviceBynodeDrawNode(cfg, key, leaf, cfg.table != nullptr ? 1 + 2 * static_cast<int>(blockIdx.x) +
-                                                                  static_cast<int>(blockIdx.y) : leaf);
+                                                                  static_cast<int>(blockIdx.y) : leaf, level + 1);
 }
 
 }  // anonymous namespace
