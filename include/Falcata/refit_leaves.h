@@ -66,6 +66,15 @@ struct RefitLeaves {
   bool device_decided = false;
 };
 
+#ifdef USE_CUDA
+/*!
+ * \brief Whether the current device can hold num_values leaves beside a refit; false: they go through the host
+ *
+ * Ask while a refit Booster exists: its training data and histograms are the largest part of the device memory.
+ */
+bool RefitLeavesFitOnDevice(size_t num_values);
+#endif  // USE_CUDA
+
 }  // namespace Falcata
 
 #endif  // FALCATA_INCLUDE_FALCATA_REFIT_LEAVES_H_

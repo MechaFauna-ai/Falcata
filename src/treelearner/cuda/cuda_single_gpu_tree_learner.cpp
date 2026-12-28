@@ -12187,6 +12187,19 @@ Tree* CUDASingleGPUTreeLearner::FitByExistingTree(const Tree* old_tree, const st
   return FitByPartition(old_tree, &leaf_pred, gradients, hessians);
 }
 
+bool RefitLeavesFitOnDevice(size_t num_values) {
+  size_t free_bytes = 0, total_bytes = 0;
+  CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
+  const int64_t cap_mib = FalcataDebug().vramfree_mib;
+  if (cap_mib >= 0) {
+    free_bytes = std::min(free_bytes, static_cast<size_t>(cap_mib) << 20);
+  }
+  const bool fits = num_values * sizeof(int) <= free_bytes / 2;
+  Log::Debug("Refit leaves (%zu MiB, %zu MiB of device memory free): %s", (num_values * sizeof(int)) >> 20,
+             free_bytes >> 20, fits ? "kept on the device" : "read from the host");
+  return fits;
+}
+
 Tree* CUDASingleGPUTreeLearner::FitBySharedLeaves(const Tree* old_tree, RefitLeaves* leaves, int tree_index,
                                                   const score_t* gradients, const score_t* hessians) const {
   const std::vector<int>* column = leaves->columns.empty() ? nullptr : &leaves->columns[tree_index];
@@ -12194,9 +12207,7 @@ Tree* CUDASingleGPUTreeLearner::FitBySharedLeaves(const Tree* old_tree, RefitLea
     // upload each tree's leaves once for all targets, if they fit well: the refit itself needs little more memory
     leaves->device_decided = true;
     const size_t num_values = leaves->num_data * leaves->num_trees;
-    size_t free_bytes = 0, total_bytes = 0;
-    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&free_bytes, &total_bytes));
-    if (num_values * sizeof(int) <= free_bytes / 2) {
+    if (RefitLeavesFitOnDevice(num_values)) {
       auto device_leaves = std::make_shared<CUDAVector<int>>();
       device_leaves->Resize(num_values);
       leaves->device_leaves = device_leaves->RawData();

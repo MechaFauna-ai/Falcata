@@ -2471,13 +2471,12 @@ RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t
     // The leaves stay on the device. The refits of linear trees and on several GPUs read them on the host, and leaves
     // that would leave too little device memory for the refits go through the host as well.
     request.device_id = std::max(refit_config.gpu_device_id, 0);  // as the CUDA tree learner
+    bool does_not_fit = false;
     if (refit_config.num_gpu <= 1 && !boosting_->IsLinear()) {
       int previous_device = 0;
       CUDASUCCESS_OR_FATAL(cudaGetDevice(&previous_device));
       Falcata::SetCUDADevice(request.device_id, __FILE__, __LINE__);
-      size_t free_bytes = 0, total_bytes = 0;
-      CUDASUCCESS_OR_FATAL(Falcata::QueryAvailableGPUMemory(&free_bytes, &total_bytes));
-      const bool fits = num_values * sizeof(int32_t) <= free_bytes / 2;
+      const bool fits = Falcata::RefitLeavesFitOnDevice(num_values);
       auto device_leaves = std::make_shared<Falcata::CUDAVector<int>>();
       if (fits) {
         device_leaves->Resize(num_values);
@@ -2487,6 +2486,7 @@ RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t
         request.out_on_device = true;
         request.out = device_leaves->RawData();
         PredictCUDA(0, -1, config, request, &out_len, &stats);
+        cuda_predictor_.reset(Falcata::CreateCUDAPredictor());  // free its copy of the model and its buffers
         CHECK_EQ(out_len, static_cast<int64_t>(num_values));
         RefitLeaves leaves(num_data, static_cast<size_t>(num_trees));
         leaves.checked = true;
@@ -2496,12 +2496,16 @@ RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t
         leaves.device_row_stride = static_cast<size_t>(num_trees);
         return leaves;
       }
+      does_not_fit = true;
     }
     std::vector<int32_t> leaves(num_values);
     request.out = leaves.data();
     PredictCUDA(0, -1, config, request, &out_len, &stats);
+    cuda_predictor_.reset(Falcata::CreateCUDAPredictor());
     CHECK_EQ(out_len, static_cast<int64_t>(num_values));
-    return RefitLeaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
+    RefitLeaves host_leaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
+    host_leaves.device_decided = does_not_fit;  // else the learner decides whether to upload them
+    return host_leaves;
   }
 #else
   (void)refit_config;

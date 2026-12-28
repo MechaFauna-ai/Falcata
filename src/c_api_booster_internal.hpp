@@ -188,16 +188,18 @@ class Booster {
   /*!
   * \brief Refit this model to several targets, each time starting from this model, which is not changed
   * \param train_data The rows of leaves; its label is replaced during the call and restored at the end
-  * \param leaves Leaf of every row in every tree of this model
+  * \param get_leaves Returns the leaf of every row in every tree of this model. Called once, after the first refit's
+  *        training state is set up, so that it sees how much device memory is left.
   * \param targets num_targets labels, one after the other
   * \return One prediction-only Booster per target
   */
   std::vector<std::unique_ptr<Booster>> RefitMany(Dataset* train_data, const char* parameters,
-                                                  RefitLeaves* leaves,
+                                                  const std::function<RefitLeaves()>& get_leaves,
                                                   const float* targets, int32_t num_targets) const;
 
   /*!
-  * \brief Leaves of the rows of a dense matrix, for RefitMany
+  * \brief Leaves of the rows of a dense matrix, for RefitMany. Only for a snapshot that no other thread uses: it drops
+  *        the CUDA predictor afterwards.
   * \param config Prediction parameters
   * \param refit_config Refit parameters: a refit on the GPU gets its leaves from the CUDA predictor
   */

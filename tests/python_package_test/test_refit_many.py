@@ -1,6 +1,9 @@
 """``Booster.refit_many``: the models of one ``refit`` call per target, with one binning and one tree traversal."""
 
-from os import getenv
+import subprocess
+import sys
+from os import environ, getenv
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -348,6 +351,44 @@ def test_the_wide_cuda_learner_is_refused():
         model.refit_many(X, [y])
     with pytest.raises(FalcataError, match="does not support refitting"):
         model.refit(X, y)
+
+
+@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+@pytest.mark.parametrize(
+    ("switches", "path"),
+    [
+        ("predict_chunk_rows=64", "kept on the device"),
+        ("vramfree=0", "read from the host"),
+        ("predict_chunk_rows=64,vramfree=0", "read from the host"),
+    ],
+)
+def test_leaves_in_chunks_and_without_device_memory(switches, path):
+    # a new process: FALCATA_DEBUG is read once
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import scipy.sparse
+import test_refit_many as t
+X, y = t._data(1000, nan=True)
+params = t._params("cuda", verbose=2)
+model = t.flc.train(params, t.flc.Dataset(X, y, params=params), 6)
+for data in (X, scipy.sparse.csr_matrix(X)):
+    refitted = model.refit_many(data, t._targets(y))
+    for target, got in zip(t._targets(y), refitted, strict=True):
+        t._assert_same_model(got, model.refit(data, target), "cuda")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(Path(__file__).parent)],
+        env={**environ, "FALCATA_DEBUG": switches},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output[-4000:]
+    lines = [line for line in output.splitlines() if "Refit leaves (" in line]
+    assert len(lines) == 2  # one decision per call
+    assert all(path in line for line in lines), lines
 
 
 def check_random_case(seed, device):
