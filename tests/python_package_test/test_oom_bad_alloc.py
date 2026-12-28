@@ -1,0 +1,63 @@
+"""An allocation failure during CPU training must raise an error, not segfault.
+
+AlignmentAllocator::allocate returned the result of _mm_malloc unchecked, so
+when memory ran out std::vector wrote to address 0 (SIGSEGV in memset).
+"""
+
+import os
+import subprocess
+import sys
+import textwrap
+
+import pytest
+
+pytest.importorskip("resource")
+
+_CHILD = textwrap.dedent(
+    """
+    import os, resource
+    import numpy as np
+    import falcata as flc
+
+    rng = np.random.default_rng(0)
+    num_rows = 20_000
+    num_class = 20
+    x = rng.normal(size=(num_rows, 8)).astype(np.float32)
+    y = rng.integers(0, num_class, size=num_rows).astype(np.float32)
+    params = {
+        "device_type": "cpu",
+        "objective": "multiclass",
+        "num_class": num_class,
+        "num_threads": 1,
+        "num_leaves": 31,
+        "verbose": -1,
+    }
+    dataset = flc.Dataset(x, label=y)
+    dataset.construct()
+    vm = int(open("/proc/self/statm").read().split()[0]) * os.sysconf("SC_PAGE_SIZE")
+    # ScoreUpdater allocates num_rows * num_class * 8 = 3.2 MiB via AlignmentAllocator
+    # and gradients_/hessians_ allocate 1.6 MiB each; sweeping headroom from 1 MiB
+    # upward forces an aligned allocation failure right at the start of training.
+    for headroom_mb in range(1, 17):
+        resource.setrlimit(resource.RLIMIT_AS, (vm + (headroom_mb << 20), resource.RLIM_INFINITY))
+        try:
+            flc.train(params, dataset, num_boost_round=1)
+        except flc.basic.FalcataError as err:
+            print("CLEAN", headroom_mb, err)
+        except MemoryError:
+            print("MEMERR", headroom_mb)
+        else:
+            print("TRAINED", headroom_mb)
+            break
+    """
+)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs /proc and RLIMIT_AS")
+def test_train_oom_is_a_clean_error():
+    env = dict(os.environ, MALLOC_MMAP_THRESHOLD_="131072")
+    proc = subprocess.run(
+        [sys.executable, "-c", _CHILD], capture_output=True, text=True, timeout=300, check=False, env=env
+    )
+    assert proc.returncode == 0, f"returncode={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr[-2000:]}"
+    assert "CLEAN" in proc.stdout or "MEMERR" in proc.stdout, proc.stdout + proc.stderr[-2000:]
