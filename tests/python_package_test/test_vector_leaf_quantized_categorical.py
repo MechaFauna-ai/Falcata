@@ -33,19 +33,36 @@ def test_quantized_categorical_is_as_good_as_full_precision(extra, num_cats, dev
 @pytest.mark.parametrize("num_cats", [3, 12], ids=["onehot", "sorted"])
 @pytest.mark.parametrize("growth", [{"num_leaves": 15}, {"num_leaves": 16, "max_depth": 4}], ids=["leaves", "depth"])
 def test_quantized_categorical_matches_scalar_trees(growth, num_cats, device):
-    """Copies of one target are quantized alike, so every target must get the scalar model.
-
-    The scalar model is the CPU's on both devices: with sorted categories, quantized scalar CUDA training gets
-    slightly different gains and can choose another split.
-    """
+    """Copies of one target are quantized alike, so every target must get the scalar model of the same device."""
     X, Y = _quantized_case("multi_regression", num_cats=num_cats)
     params = {**CATEGORICAL, **growth, "quant_mode": "fixedpoint"}
     vector = train(device, X, np.repeat(Y[:, :1], 2, axis=1), params, rounds=5, cat=(1, 3))
     scalar_params = {**params, "objective": "regression", "tree_mode": "scalar"}
-    scalar = train("cpu", X, Y[:, 0], scalar_params, rounds=5, cat=(1, 3))
+    scalar = train(device, X, Y[:, 0], scalar_params, rounds=5, cat=(1, 3))
     np.testing.assert_allclose(
         vector.predict(X), np.repeat(scalar.predict(X)[:, None], 2, axis=1), rtol=1e-5, atol=1e-5
     )
+
+
+def _gains(node):
+    if "split_gain" not in node:
+        return []
+    return [node["split_gain"], *_gains(node["left_child"]), *_gains(node["right_child"])]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+@pytest.mark.parametrize("growth", [{"num_leaves": 15}, {"num_leaves": 16, "max_depth": 4}], ids=["leaves", "depth"])
+def test_gains_below_a_sorted_split_do_not_contain_cat_l2(growth, quant_mode, device):
+    """The parent's gain is subtracted with lambda_l2 alone, also where the parent comes from a sorted split."""
+    X, Y = _quantized_case("multi_regression")
+    params = {**CATEGORICAL, **growth, "quant_mode": quant_mode}
+    vector = train(device, X, np.repeat(Y[:, :1], 2, axis=1), params, rounds=1, cat=(1, 3))
+    scalar_params = {**params, "objective": "regression", "tree_mode": "scalar"}
+    scalar = train(device, X, Y[:, 0], scalar_params, rounds=1, cat=(1, 3))
+    vector_gains, scalar_gains = (_gains(m.dump_model()["tree_info"][0]["tree_structure"]) for m in (vector, scalar))
+    assert vector.dump_model()["tree_info"][0]["num_cat"] > 1
+    np.testing.assert_allclose(vector_gains, 2 * np.array(scalar_gains), rtol=1e-4)
 
 
 @pytest.mark.parametrize("device", DEVICES)
