@@ -374,7 +374,8 @@ class Tree {
   * A split of a vector-leaf tree records one gain, summed over the targets. Target t's part of it is taken in
   * proportion to w_l * w_r / (w_l + w_r) * (v_l[t] - v_r[t])^2, where w and v are the children's Hessian sums and
   * Hessian-weighted mean outputs. For Hessians shared by all targets (multi_regression), no L1, L2 or other leaf
-  * regularization and no gradient sketching this is exactly the gain the split has on target t.
+  * regularization and neither quantized nor sketched gradients this is exactly the gain the split has on target t.
+  * A split whose children have equal outputs (a tree shrunk to zero) is divided equally.
   * \param num_features Number of features (columns) of out
   * \param out Row-major [target][feature] array that is added to
   */

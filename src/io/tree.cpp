@@ -3759,17 +3759,21 @@ double Tree::ExpectedValue() const {
 
 void Tree::AddSplitGainPerTarget(size_t num_features, double* out) const {
   const int num_nodes = num_leaves_ - 1;
-  if (num_nodes <= 0) {
+  if (num_nodes <= 0 ||
+      std::none_of(split_gain_.begin(), split_gain_.begin() + num_nodes, [](float gain) { return gain > 0; })) {
     return;
   }
   const size_t dim = static_cast<size_t>(leaf_value_dim_);
-  // Hessian sums as the node weights; row counts, then equal weights, for a model stored without them
+  // Hessian sums as the node weights, or row counts for a model without them
   const auto all_positive = [this](const auto& values) {
     return values.size() >= static_cast<size_t>(num_leaves_) &&
            std::all_of(values.begin(), values.begin() + num_leaves_, [](auto v) { return v > 0; });
   };
   const bool use_weight = all_positive(leaf_weight_);
-  const bool use_count = !use_weight && all_positive(leaf_count_);
+  if (!use_weight && !all_positive(leaf_count_)) {
+    Log::Fatal("Gain importance per output of a vector-leaf model needs its leaf weights or counts, which this model was "
+               "saved without (a FALB file needs with_stats=True and with_diagnostics=True)");
+  }
 
   // parents before children, whatever the numbering of the nodes
   std::vector<int> order;
@@ -3790,7 +3794,7 @@ void Tree::AddSplitGainPerTarget(size_t num_features, double* out) const {
     if (child >= 0) {
       return node_weight[static_cast<size_t>(child)];
     }
-    return use_weight ? leaf_weight_[~child] : (use_count ? static_cast<double>(leaf_count_[~child]) : 1.0);
+    return use_weight ? leaf_weight_[~child] : static_cast<double>(leaf_count_[~child]);
   };
   const auto value_of = [&](int child) -> const double* {
     return child >= 0 ? node_value.data() + static_cast<size_t>(child) * dim : LeafOutputVector(~child);

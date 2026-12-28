@@ -1937,14 +1937,10 @@ std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_ty
 
 std::vector<double> GBDT::FeatureImportancePerOutput(int num_iteration, int importance_type,
                                                      int* out_num_outputs) const {
-  if (importance_type != 0 && importance_type != 1) {
-    Log::Fatal("Unknown importance type: only support split=0 and gain=1");
-  }
+  CheckImportancePerOutput(importance_type);
   const bool vector_leaf = leaf_value_dim_ > 1;
-  if (vector_leaf && importance_type == 0) {
-    Log::Fatal("Split importance per output is not defined for vector-leaf models: every split serves all %d outputs. "
-               "Use gain importance, or the split importance summed over the outputs", leaf_value_dim_);
-  }
+  // vector leaves are read below: a concurrent FlushLazyShrinkage must not rescale them meanwhile
+  std::lock_guard<std::mutex> lock(instance_mutex_);
   size_t num_used_model = models_.size();
   if (num_iteration > 0) {
     num_used_model = std::min(static_cast<size_t>(num_iteration) * static_cast<size_t>(num_tree_per_iteration_),

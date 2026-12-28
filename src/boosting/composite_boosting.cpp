@@ -1295,9 +1295,7 @@ std::vector<double> CompositeBoosting::FeatureImportance(int num_iteration, int 
 
 std::vector<double> CompositeBoosting::FeatureImportancePerOutput(int num_iteration, int importance_type,
                                                                   int* out_num_outputs) const {
-  if (importance_type != 0 && importance_type != 1) {  // a composite without tree components has nothing else to check it
-    Log::Fatal("Unknown importance type: only support split=0 and gain=1");
-  }
+  CheckImportancePerOutput(importance_type);
   *out_num_outputs = num_class_;
   if (num_class_ == 1) {
     // also the L2 stack, whose first-level families all feed the single output

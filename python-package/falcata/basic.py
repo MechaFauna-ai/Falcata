@@ -11206,8 +11206,9 @@ class Booster:
             Their sum over the outputs is the result for ``per_output=False``.
             For ``tree_mode="vector_leaf"``, where one tree serves all outputs, only "gain" is available: the gain of
             each split is divided between the outputs in proportion to the squared difference the split makes to them.
-            That is each output's own gain for ``multi_regression`` without leaf regularization or gradient sketching
-            (``sketch_method``, on by default above 16 outputs), and an approximation otherwise.
+            That is each output's own gain for ``multi_regression`` without leaf regularization, gradient quantization
+            (``quant_mode``) or sketching (``sketch_method``, on by default above 16 outputs), and an approximation
+            otherwise.
 
         Returns
         -------

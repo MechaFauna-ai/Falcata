@@ -391,6 +391,8 @@ TEST(FeatureImportancePerOutputCApi, DividesVectorLeafGainsBetweenTheOutputs) {
 
   EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 6, &out_len,
                                                       &num_outputs, result.data()));
+  EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(booster, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &out_len,
+                                                      &num_outputs, nullptr));
   EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(booster, -1, 7, 6, &out_len, &num_outputs, result.data()));
   EXPECT_EQ(-1, FLC_BoosterFeatureImportancePerOutput(nullptr, -1, C_API_FEATURE_IMPORTANCE_GAIN, 6, &out_len,
                                                       &num_outputs, result.data()));

@@ -2694,7 +2694,8 @@ int FLC_BoosterFeatureImportancePerOutput(BoosterHandle handle,
   CHECK_NOTNULL(out_len);
   CHECK_NOTNULL(out_num_outputs);
   const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
-  const Boosting* boosting = ref_booster->GetBoosting();
+  const Falcata::Boosting* boosting = ref_booster->GetBoosting();
+  boosting->CheckImportancePerOutput(importance_type);
   *out_num_outputs = std::max(boosting->LeafValueDim(), boosting->NumModelPerIteration());
   *out_len = static_cast<int64_t>(*out_num_outputs) * (boosting->MaxFeatureIdx() + 1);
   if (*out_len > 0 && *out_len <= buffer_len) {

@@ -226,6 +226,24 @@ def test_sketched_vector_leaf_splits_the_recorded_gain():
     np.testing.assert_allclose(got, np.tile(booster.feature_importance("gain") / 17, (17, 1)), rtol=1e-9)
 
 
+def test_vector_leaf_falb_needs_the_leaf_weights():
+    rng = np.random.default_rng(10)
+    X = rng.normal(size=(500, 4))
+    params = _params("cpu", objective="multi_regression", num_class=2, tree_mode="vector_leaf")
+    booster = flc.train(params, flc.Dataset(X, label=X[:, :2] * [1, 2]), 3)
+
+    def load(**kwargs):
+        return flc.Booster(model_bin=booster.model_to_binary(**kwargs))
+
+    full = load(with_stats=True, with_diagnostics=True)
+    np.testing.assert_allclose(
+        full.feature_importance("gain", per_output=True), booster.feature_importance("gain", per_output=True), rtol=1e-6
+    )
+    with pytest.raises(flc.basic.FalcataError, match="needs its leaf weights or counts"):
+        load(with_stats=False, with_diagnostics=True).feature_importance("gain", per_output=True)
+    assert not load(with_stats=False).feature_importance("gain", per_output=True).any()
+
+
 def test_vector_leaf_split_importance_per_output_is_an_error():
     rng = np.random.default_rng(7)
     X = rng.normal(size=(300, 4))
