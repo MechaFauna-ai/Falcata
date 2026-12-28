@@ -9511,7 +9511,8 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectDiverseTopK(
  *
  * The result is flattened to one weight per candidate and one intercept, so ``sum_j x[j] * out_weights[j] +
  * *out_intercept`` is the blend. Pass both to ``FLC_EnsembleMergeBoostersWithIntercept`` as they are: the weights of
- * a standardized blend do not sum to 1 and must not be normalized again. A standardized blend is in units of
+ * a standardized blend do not sum to 1 and must not be normalized again. The merge combines raw scores, so it matches
+ * the blend only for objectives whose prediction is the raw score (not for log-link ones such as ``poisson``). A standardized blend is in units of
  * standard deviations, not in units of the target.
  *
  * Moments are weighted population moments (divisor ``sum(sample_weight)``). Rows with zero weight do not affect

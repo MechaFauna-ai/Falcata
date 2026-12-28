@@ -167,6 +167,17 @@ def test_moments_survive_cancellation():
         np.testing.assert_allclose([first.weights[0], last.weights[0]], float(1 / sd), rtol=1e-9)
 
 
+def test_extreme_scales():
+    both = {"standardize_members": True, "standardize_groups": True}
+    offset = 2.0**42 + np.array([[-1.0], [1.0]])  # a large offset is not a constant column
+    np.testing.assert_allclose(flc.fit_group_balanced_blend(offset, {0: [0]}, **both).oof_prediction, [-1, 1])
+    with pytest.raises(FalcataError, match="too small"):
+        flc.fit_group_balanced_blend(np.array([[0.0], [1e-200]]), {0: [0]}, **both)
+    heavy = flc.fit_group_balanced_blend([[1.0], [3.0]], {0: [0]}, sample_weight=[5e307, 5e307], y=[3, 5], **both)
+    np.testing.assert_allclose(heavy.oof_prediction, [-1, 1])
+    assert heavy.oof_metric == pytest.approx(4.0)
+
+
 def test_weights_of_zero():
     rng = np.random.default_rng(3)
     P = rng.normal(size=(200, 4))

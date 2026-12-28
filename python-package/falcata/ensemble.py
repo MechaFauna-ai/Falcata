@@ -2172,7 +2172,9 @@ def fit_group_balanced_blend(
     of standard deviations, not in units of the target.
 
     Pass ``weights`` and ``intercept`` to :func:`merge_boosters` as they are. The weights of a standardized blend do
-    not sum to 1 and must not be normalized again.
+    not sum to 1 and must not be normalized again. The merge combines raw scores, so it matches the blend only for
+    objectives whose prediction is the raw score, such as ``regression``, ``huber`` or ``quantile``, and not for
+    log-link objectives such as ``poisson``.
 
     Parameters
     ----------

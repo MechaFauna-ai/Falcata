@@ -120,8 +120,8 @@ constexpr int64_t kBlendChunkRows = 2048;
  * weight are skipped. The blocks depend on ``n_rows`` only, so the result is the same for any thread count,
  * and a subset's moments never depend on rows outside it.
  */
-template <typename MakeVisitor>
-std::vector<BlendMoments> ComputeBlendMoments(int64_t n_rows, const double* sample_weight, int n_slots,
+template <typename RowWeight, typename MakeVisitor>
+std::vector<BlendMoments> ComputeBlendMoments(int64_t n_rows, const RowWeight& row_weight, int n_slots,
                                               size_t n_cols, int nthreads, const MakeVisitor& make_visitor) {
   const int64_t block = std::max<int64_t>(2 * kBlendChunkRows, (n_rows + 63) / 64);
   const int n_blocks = static_cast<int>((n_rows + block - 1) / block);
@@ -150,7 +150,7 @@ std::vector<BlendMoments> ComputeBlendMoments(int64_t n_rows, const double* samp
             }
           }
           for (int64_t i = begin; i < end; ++i) {
-            const double w = sample_weight != nullptr ? sample_weight[i] : 1.0;
+            const double w = row_weight(i);
             if (w <= 0.0) continue;
             visitor(i, [&](int slot, const double* v) { sums[static_cast<size_t>(slot)].Add(v, w); });
           }
@@ -246,6 +246,11 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
     Log::Fatal("%s: sum of sample weights must be finite", kName);
   }
 
+  // Only relative weights matter. Dividing by the largest keeps weighted squares from overflowing.
+  double max_weight = 1.0;
+  if (sample_weight != nullptr) max_weight = *std::max_element(sample_weight, sample_weight + n_rows);
+  const auto row_weight = [&](int64_t i) { return sample_weight != nullptr ? sample_weight[i] / max_weight : 1.0; };
+
   // Compact list of the candidates that carry mass, ordered by group. The rest get weight 0 and no moments.
   std::vector<size_t> col, col_group, group_begin(1, 0), group_id;
   std::vector<double> col_share;
@@ -285,7 +290,7 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
   if (fold_ids != nullptr) {
     std::vector<double> fold_weight(static_cast<size_t>(n_folds), 0.0);
     for (int64_t i = 0; i < n_rows; ++i) {
-      fold_weight[static_cast<size_t>(row_fold(i))] += sample_weight != nullptr ? sample_weight[i] : 1.0;
+      fold_weight[static_cast<size_t>(row_fold(i))] += row_weight(i);
     }
     for (int f = 0; f < n_folds; ++f) {
       double train = 0.0;
@@ -309,10 +314,12 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
   const double kEps = std::numeric_limits<double>::epsilon();
   int n_constant = 0;
   // 1 / std, or 0 when the column is constant up to rounding on the rows of this split.
-  const auto inverse_std = [&](double m2, double weight, double noise, int split) {
+  const auto inverse_std = [&](double m2, double weight, double noise, double magnitude, int split) {
     const double sd = std::sqrt(m2 / weight);
     if (!std::isfinite(sd)) Log::Fatal("%s: predictions are too large to standardize", kName);
     if (sd <= noise) {
+      // Below this size the squares underflow, so a varying column would look constant.
+      if (magnitude > 0.0 && magnitude < 1e-140) Log::Fatal("%s: predictions are too small to standardize", kName);
       if (split == 0) ++n_constant;
       return 0.0;
     }
@@ -328,7 +335,7 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
   // Upper bound of |terms| in u_g, the scale of its rounding noise.
   std::vector<std::vector<double>> term_scale(S, std::vector<double>(A, 0.0));
   if (standardize_members || standardize_groups) {
-    const auto by_fold = detail::ComputeBlendMoments(n_rows, sample_weight, n_folds, C, nthreads, [&]() {
+    const auto by_fold = detail::ComputeBlendMoments(n_rows, row_weight, n_folds, C, nthreads, [&]() {
       return [&, v = std::vector<double>(C)](int64_t i, const auto& emit) mutable {
         const double* row = X + static_cast<size_t>(i) * M;
         for (size_t c = 0; c < C; ++c) v[c] = row[col[c]];
@@ -340,7 +347,7 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
       for (size_t c = 0; c < C; ++c) {
         if (standardize_members) {
           coef[s][c] *= inverse_std(moments[s].m2[c], moments[s].weight, 8.0 * kEps * moments[s].max_abs[c],
-                                    static_cast<int>(s));
+                                    moments[s].max_abs[c],                                    static_cast<int>(s));
           center[s][c] = moments[s].mean[c];
         }
         term_scale[s][col_group[c]] += std::fabs(coef[s][c]) * moments[s].max_abs[c];
@@ -365,14 +372,14 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
     if (!standardize_members) {
       // Raw group means are the same in every split, so one pass per fold is enough.
       moments = split_moments(
-          detail::ComputeBlendMoments(n_rows, sample_weight, n_folds, A, nthreads, [&]() {
+          detail::ComputeBlendMoments(n_rows, row_weight, n_folds, A, nthreads, [&]() {
             return [&, u = std::vector<double>(A)](int64_t i, const auto& emit) mutable {
               group_row(X + static_cast<size_t>(i) * M, 0, u.data());
               emit(row_fold(i), u.data());
             };
           }), A);
     } else {
-      moments = detail::ComputeBlendMoments(n_rows, sample_weight, n_splits, A, nthreads, [&]() {
+      moments = detail::ComputeBlendMoments(n_rows, row_weight, n_splits, A, nthreads, [&]() {
         return [&, u = std::vector<double>(A)](int64_t i, const auto& emit) mutable {
           const int skip = fold_ids != nullptr ? row_fold(i) + 1 : -1;
           for (int s = 0; s < n_splits; ++s) {
@@ -385,11 +392,13 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
     }
     for (size_t s = 0; s < S; ++s) {
       for (size_t g = 0; g < A; ++g) {
-        // Rounding of the terms, plus that of the fitted member moments (sums over one chunk).
-        const double terms = static_cast<double>(group_begin[g + 1] - group_begin[g]) + 7.0 +
-                             (standardize_members ? static_cast<double>(detail::kBlendChunkRows) : 0.0);
+        // Rounding of the terms, plus that of the fitted member moments: standardized members have a spread of 1
+        // and shares that sum to 1, and each std is off by at most the rounding of a sum over one chunk.
+        const double terms = static_cast<double>(group_begin[g + 1] - group_begin[g]) + 7.0;
+        const double noise = terms * kEps * term_scale[s][g] +
+                             (standardize_members ? static_cast<double>(detail::kBlendChunkRows) * kEps : 0.0);
         group_mean[s][g] = moments[s].mean[g];
-        group_scale[s][g] = inverse_std(moments[s].m2[g], moments[s].weight, terms * kEps * term_scale[s][g],
+        group_scale[s][g] = inverse_std(moments[s].m2[g], moments[s].weight, noise, term_scale[s][g],
                                         static_cast<int>(s));
       }
     }
@@ -433,7 +442,7 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
         for (size_t c = 0; c < C; ++c) acc += row[col[c]] * w[c];
         if (out_oof_pred != nullptr) out_oof_pred[i] = acc;
         if (y != nullptr) {
-          const double wi = sample_weight != nullptr ? sample_weight[i] : 1.0;
+          const double wi = row_weight(i);
           const double diff = acc - y[i];
           if (wi > 0.0) sum_loss += wi * diff * diff;
           sum_weight += wi;
