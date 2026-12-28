@@ -73,6 +73,7 @@ class RegressionMetric: public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back(PointWiseLossCalculator::Name());
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     // get label
     label_ = metadata.label();
@@ -647,6 +648,7 @@ class R2Metric: public Metric {
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
     name_.emplace_back("r2");
+    metadata.CheckNoNaNLabels("metric", name_.back().c_str());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();

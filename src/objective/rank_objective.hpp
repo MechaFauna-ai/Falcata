@@ -37,6 +37,7 @@ class RankingObjective : public ObjectiveFunction {
   ~RankingObjective() {}
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
     // get label
     label_ = metadata.label();

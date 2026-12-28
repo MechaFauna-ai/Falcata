@@ -417,12 +417,12 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
                base_config_.objective.c_str());
   }
 
+  if (soft_labels_) {
+    CheckSoftLabels(train_data_->metadata(), num_data_, fold_ids, members, "CUDAEnsembleTrainer");
+  }
   template_objective_.reset(ObjectiveFunction::CreateObjectiveFunction(base_config_.objective, base_config_));
   if (template_objective_ != nullptr) {
     template_objective_->Init(train_data_->metadata(), num_data_);
-  }
-  if (soft_labels_) {
-    CheckSoftLabels(train_data_->metadata(), num_data_, fold_ids, members, "CUDAEnsembleTrainer");
   }
 
   const label_t* host_labels = train_data_->metadata().label();

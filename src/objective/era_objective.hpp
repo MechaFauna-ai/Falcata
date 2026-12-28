@@ -87,6 +87,10 @@ class EraObjective : public ObjectiveFunction {
     eras_ = metadata.eras();
     num_eras_ = metadata.num_eras();
 
+    if (metadata.has_nan_label() && metadata.first_nan_label_row() >= 0) {
+      Log::Fatal("objective=%s requires finite labels (NaN at row %d).",
+                 GetName(), metadata.first_nan_label_row());
+    }
     if (metadata.has_non_finite_label()) {
       Log::Fatal("objective=%s requires finite labels (NaN or +/-inf detected).", GetName());
     }

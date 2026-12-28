@@ -77,6 +77,7 @@ void CUDASurvivalCoxLoss::InitGlobalTimeGrid(const Metadata& global_metadata,
   CHECK_GE(local_num_data, 0);
   CHECK_LE(local_start + local_num_data, global_num_data);
   CHECK_EQ(local_num_data, num_data_);
+  global_metadata.CheckNoNaNLabels("objective", GetName());
   const label_t* g_labels = global_metadata.label();
   const label_t* g_weights = global_metadata.weights();
   ValidateCoxLabels(g_labels, global_metadata.label_upper_bound(), global_num_data, "survival_cox");

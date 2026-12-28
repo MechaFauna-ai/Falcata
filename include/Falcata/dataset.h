@@ -240,6 +240,13 @@ class Metadata {
     // as SetLabel: a NaN label is 0, +-inf is clamped (the text loaders set labels one by one)
     if (!std::isfinite(static_cast<double>(value))) {
       has_non_finite_label_.store(1, std::memory_order_relaxed);
+      if (std::isnan(static_cast<double>(value))) {
+        RecordNaNLabelAt(idx);
+      } else if (has_nan_label()) {
+        ClearNaNLabelAt(idx);
+      }
+    } else if (has_nan_label()) {
+      ClearNaNLabelAt(idx);
     }
     label_[idx] = Common::AvoidInf(value);
   }
@@ -260,10 +267,34 @@ class Metadata {
   /*! \brief True if any ingested label was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_label() const { return has_non_finite_label_.load(std::memory_order_relaxed) != 0; }
 
+  /*! \brief True if any ingested label was NaN before AvoidInf sanitization. */
+  inline bool has_nan_label() const { return has_nan_label_.load(std::memory_order_relaxed) != 0; }
+
+  /*! \brief Zero-based row index of the first ingested NaN label, or -1 if none. */
+  inline data_size_t first_nan_label_row() const {
+    return first_nan_label_row_.load(std::memory_order_relaxed);
+  }
+
+  /*! \brief Fatal if any label is NaN, naming the first row containing a NaN label. */
+  inline void CheckNoNaNLabels(const char* kind, const char* name) const {
+    if (has_nan_label()) {
+      const data_size_t row = first_nan_label_row();
+      if (row >= 0) {
+        Log::Fatal("Label contains NaN at row %d, which is not supported by %s '%s'.",
+                   row, kind, name);
+      } else {
+        Log::Fatal("Label contains NaN, which is not supported by %s '%s'.", kind, name);
+      }
+    }
+  }
+
   /*! \brief A label taken out of a Metadata: the storage itself, so that pointers into it stay valid */
   struct StashedLabel {
     std::vector<label_t> label;
     int has_non_finite = 0;
+    int has_nan = 0;
+    data_size_t first_nan_row = -1;
+    std::vector<int64_t> nan_indices;
     #ifdef USE_CUDA
     const CUDAMetadata* cuda_owner = nullptr;
     CUDAVector<label_t> cuda_label;
@@ -571,7 +602,13 @@ class Metadata {
   bool position_load_from_file_;
   bool query_load_from_file_;
   bool init_score_load_from_file_;
+  void RecordNaNLabelAt(data_size_t idx);
+  void ClearNaNLabelAt(data_size_t idx);
+
   std::atomic<int> has_non_finite_label_{0};
+  std::atomic<int> has_nan_label_{0};
+  std::atomic<data_size_t> first_nan_label_row_{-1};
+  std::vector<int64_t> nan_label_indices_;
   std::atomic<int> has_non_finite_weight_{0};
   #ifdef USE_CUDA
   std::unique_ptr<CUDAMetadata> cuda_metadata_;
@@ -1513,14 +1550,14 @@ class Dataset {
     if (feature_names.size() != static_cast<size_t>(num_total_features_)) {
       Log::Fatal("Size of feature_names error, should equal with total number of features");
     }
-    feature_names_ = std::vector<std::string>(feature_names);
+    std::vector<std::string> candidate(feature_names);
     std::unordered_set<std::string> feature_name_set;
     // replace ' ', '\n' and '\r' in feature_names with '_': the text model stores the names on one space-separated
     // line, so a newline in a name (or an empty name) trained fine and then failed to load ("Wrong size of
     // feature_names"), which flc.train hit in its own final round trip
     bool spaceInFeatureName = false;
-    for (size_t i = 0; i < feature_names_.size(); ++i) {
-      auto& feature_name = feature_names_[i];
+    for (size_t i = 0; i < candidate.size(); ++i) {
+      auto& feature_name = candidate[i];
       if (feature_name.empty()) {
         Log::Fatal("Feature name %zu is empty; every feature needs a name the model file can store", i);
       }
@@ -1537,6 +1574,7 @@ class Dataset {
       }
       feature_name_set.insert(feature_name);
     }
+    feature_names_ = std::move(candidate);
     if (spaceInFeatureName) {
       Log::Warning("Found whitespace in feature_names, replace with underlines");
     }

@@ -2518,7 +2518,10 @@ def test_init_with_subset(tmp_path, rng):
         lgb.train(params=params, train_set=subset_data_4, num_boost_round=10, init_model=init_gbm_2)
     assert lgb_train_from_file.get_data() == lgb_train_data
     assert subset_data_3.get_data() == lgb_train_data
-    assert subset_data_4.get_data() == lgb_train_data
+    # Failed construction rolled back subset_data_4 instead of keeping an incomplete handle without init_score.
+    assert subset_data_4._handle is None
+    subset_data_4._set_predictor(None)
+    assert subset_data_4.construct().get_data() == lgb_train_data
 
 
 @pytest.mark.parametrize("seed", range(20))

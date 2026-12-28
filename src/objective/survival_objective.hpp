@@ -157,6 +157,7 @@ class SurvivalAFTLoss : public ObjectiveFunction {
   ~SurvivalAFTLoss() override {}
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
     label_ = metadata.label();
     label_upper_bound_ = metadata.label_upper_bound();
@@ -445,6 +446,7 @@ class SurvivalCoxLoss : public ObjectiveFunction {
 
  protected:
   void InitCoxTables(const Metadata& metadata, data_size_t num_data) {
+    metadata.CheckNoNaNLabels("objective", GetName());
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
