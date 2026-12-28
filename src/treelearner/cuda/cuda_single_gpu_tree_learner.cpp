@@ -603,7 +603,8 @@ void CUDASingleGPUTreeLearner::SyncHistFP32() {
     // cannot diverge or hang in multi-machine runs.
     const char* nccl_fp32_env = std::getenv("FALCATA_NCCL_FP32_HIST");
     const bool allow_nccl_fp32 =
-        nccl_fp32_env != nullptr && nccl_fp32_env[0] == '1' && nccl_fp32_env[1] == '\0';
+        nccl_fp32_env != nullptr && nccl_fp32_env[0] == '1' && nccl_fp32_env[1] == '\0' &&
+        vec_num_targets_ <= 1;  // untested with the histogram planes of vector leaves
     int32_t local_flags[2] = {
         (allow_nccl_fp32 && cuda_histogram_constructor_->hist_fp32()) ? 1 : 0,
         cuda_histogram_constructor_->NonquantClassicFallback() ? 0 : 1,
