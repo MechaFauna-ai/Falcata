@@ -1579,7 +1579,12 @@ void GBDT::RefitTrees(
           train_score_updater_->AddScore(-init_score, tree_id);
         }
       }
-      train_score_updater_->AddScore(tree_learner_.get(), new_tree, tree_id);
+      if (new_tree->num_leaves() <= 1 && !new_tree->is_linear()) {
+        // the CPU learner skips single-leaf trees, and without their score every later tree repeats the same step
+        train_score_updater_->AddScore(new_tree->LeafOutput(0), tree_id);
+      } else {
+        train_score_updater_->AddScore(tree_learner_.get(), new_tree, tree_id);
+      }
       models_[model_index].reset(new_tree);
     }
     if (objective_function_ != nullptr) {
