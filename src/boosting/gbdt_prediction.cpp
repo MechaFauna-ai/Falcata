@@ -1460,6 +1460,10 @@ Boosting::OutputConversion GBDT::DescribeOutputConversion(const PredictRange& ra
       conv.kind = OutputConversion::kDistributional;
       conv.param = t.param;
       break;
+    case ObjectiveFunction::OutputTransformKind::kOrdinalCDF:
+      conv.kind = OutputConversion::kOrdinalCDF;
+      conv.param = t.param;
+      break;
     default:
       conv.kind = OutputConversion::kHostOnly;
       break;

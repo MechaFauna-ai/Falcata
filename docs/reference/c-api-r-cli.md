@@ -32,7 +32,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Booster Lifecycle & Training
 
-- **Creation & cloning**: `FLC_BoosterCreate`, `FLC_BoosterCreateFromModelfile`, `FLC_BoosterLoadModelFromString`, `FLC_BoosterCreateFromBinary`, `FLC_BoosterClone`, `FLC_BoosterFree`
+- **Creation & cloning**: `FLC_BoosterCreate`, `FLC_BoosterCreateContinued`, `FLC_BoosterCreateFromModelfile`, `FLC_BoosterLoadModelFromString`, `FLC_BoosterCreateFromBinary`, `FLC_BoosterClone`, `FLC_BoosterFree`
 - **Foreign importers (Falcata)**: `FLC_BoosterCreateFromXGBoostJson`, `FLC_BoosterCreateFromXGBoostFile`, `FLC_BoosterCreateFromCatBoostJson`, `FLC_BoosterCreateFromCatBoostFile`
 - **Training iterations**: `FLC_BoosterUpdateOneIter`, `FLC_BoosterUpdateOneIterCustom`, `FLC_BoosterUpdateManyIters`, `FLC_BoosterUpdateManyItersWithEval`, `FLC_CVBoostersUpdateManyItersWithEval`, `FLC_BoosterRollbackOneIter`, `FLC_BoosterRefit`, `FLC_BoosterRefitMany`, `FLC_BoosterRefitManyForMat`
 - **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterSetRowMult`, `FLC_BoosterSetFeatureViews`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterFeatureImportancePerOutput`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
@@ -69,6 +69,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictVirtualEnsembleForMat`, `FLC_BoosterVirtualEnsembleOutputWidth` — Single-pass virtual-ensemble mean & uncertainty scoring.
   - `FLC_BoosterPredictPGBMForMat`, `FLC_BoosterCalibratePGBM`, `FLC_BoosterPGBMIntervals` — PGBM leaf variance propagation, NLL `tree_correlation` calibration, and two-sided Normal prediction intervals.
   - `FLC_BoosterDistributionalIntervals` — Analytical prediction intervals for `distributional` boosters.
+  - `FLC_BoosterOrdinalExpectedValue`, `FLC_BoosterGetOrdinalInfo` — Expected value, thresholds and interval widths of `ordinal_cdf` boosters.
 
 ### Model Serialization, Native Export & Inspection
 

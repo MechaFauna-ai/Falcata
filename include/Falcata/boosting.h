@@ -603,6 +603,9 @@ class FALCATA_EXPORT Boosting {
     Log::Fatal("This boosting type does not convert raw scores for device predictors");
   }
 
+  /*! \brief The objective that converts the raw scores, nullptr when there is none */
+  virtual const ObjectiveFunction* GetObjectiveFunction() const { return nullptr; }
+
   /*! \brief Apply the objective's link inverse transform to row-major raw scores (without RF averaging). */
   virtual void ConvertOutputScores(int64_t num_rows, const double* raw_scores, double* out_scores) const {
     const int64_t n = num_rows * static_cast<int64_t>(NumberOfClasses());
@@ -632,6 +635,7 @@ class FALCATA_EXPORT Boosting {
       kSortQuantiles = 8,  // row-wise ascending sort for non-crossing multi-quantile outputs
       kHostOnly = 9,       // unsupported on device: fall back to host ConvertRawToPrediction
       kDistributional = 10,  // multi-parameter distributional output transform (param encodes DistFamily)
+      kOrdinalCDF = 11,      // sigmoid, then row-wise monotone tail probabilities (param: outputs with threshold <= 0)
     };
     Kind kind = kHostOnly;
     double param = 1.0;
@@ -639,11 +643,11 @@ class FALCATA_EXPORT Boosting {
     bool is_noop() const { return kind == kNone && average_divisor <= 1; }
     bool is_rowwise() const {
       return kind == kSoftmax || kind == kNormalize || kind == kMeanVariance || kind == kSortQuantiles ||
-             kind == kDistributional;
+             kind == kDistributional || kind == kOrdinalCDF;
     }
     bool uses_transcendental() const {
       return kind == kSigmoid || kind == kSoftmax || kind == kExp || kind == kSoftplus || kind == kMeanVariance ||
-             kind == kDistributional;
+             kind == kDistributional || kind == kOrdinalCDF;
     }
   };
 

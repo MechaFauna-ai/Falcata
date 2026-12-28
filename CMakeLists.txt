@@ -930,6 +930,7 @@ set(
       src/metric/cuda/cuda_regression_metric.cpp
       src/metric/cuda/cuda_multiclass_metric.cu
       src/metric/cuda/cuda_multi_quantile_metric.cu
+      src/metric/cuda/cuda_ordinal_cdf_metric.cu
       src/metric/cuda/cuda_pointwise_metric.cu
       src/metric/cuda/cuda_rank_metric.cu
       src/metric/cuda/cuda_ranking_binary_metric.cu
@@ -957,6 +958,7 @@ set(
       src/objective/cuda/cuda_multiclass_objective_lean_unweighted.cu
       src/objective/cuda/cuda_multiclass_objective_lean_weighted.cu
       src/objective/cuda/cuda_multi_quantile_objective.cu
+      src/objective/cuda/cuda_ordinal_cdf_objective.cu
       src/objective/cuda/cuda_nccl_quantile_renew.cu
       src/objective/cuda/cuda_rank_objective.cu
       src/objective/cuda/cuda_regression_objective.cu
@@ -1444,6 +1446,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_c_api_error.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
+      tests/cpp_tests/test_cli_ordinal_cdf_continuation.cpp
       tests/cpp_tests/test_cli_rf_multiclass_continuation.cpp
       tests/cpp_tests/test_cli_refit_feature_count.cpp
       tests/cpp_tests/test_cli_valid_header_order.cpp

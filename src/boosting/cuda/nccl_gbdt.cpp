@@ -1206,10 +1206,16 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
       Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.",
                  objective_function->GetName());
     }
+    if (!this->models_.empty() && this->objective_function_ != nullptr &&
+        !this->objective_function_->HasSameOutputs(*objective_function)) {
+      Log::Fatal("Cannot switch to or from objective=ordinal_cdf, or change its ordinal_thresholds, on a model that "
+                 "already has trees");
+    }
     const std::string obj_name(objective_function->GetName());
     if (train_data == this->train_data_ && nccl_has_row_mult_) {
       if (obj_name == std::string("survival_cox") || obj_name == std::string("fairgbm") ||
-          obj_name == std::string("era_corr") || obj_name == std::string("era_sharpe")) {
+          obj_name == std::string("era_corr") || obj_name == std::string("era_sharpe") ||
+          obj_name == std::string("ordinal_cdf")) {
         Log::Fatal("Cannot switch to objective '%s' while row_mult is active; clear row_mult first",
                    obj_name.c_str());
       }
@@ -1641,6 +1647,11 @@ void NCCLGBDT<GBDT_T>::SetRowMult(const uint8_t* row_mult, data_size_t num_data)
                "use Dataset.subset(...) or Dataset weights instead");
   }
   if (row_mult != nullptr && this->objective_function_ != nullptr &&
+      std::string(this->objective_function_->GetName()) == std::string("ordinal_cdf")) {
+    Log::Fatal("row_mult is not supported with objective=ordinal_cdf (its thresholds and interval widths come from the "
+               "labels of all rows); use Dataset.subset(...) or Dataset weights instead");
+  }
+  if (row_mult != nullptr && this->objective_function_ != nullptr &&
       (std::string(this->objective_function_->GetName()) == std::string("era_corr") ||
        std::string(this->objective_function_->GetName()) == std::string("era_sharpe"))) {
     Log::Fatal("row_mult is not supported with objective=%s (per-era correlation/Sharpe depend on active rows); "
@@ -1719,6 +1730,11 @@ void NCCLGBDT<RF>::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
       std::string(this->objective_function_->GetName()) == std::string("fairgbm")) {
     Log::Fatal("row_mult is not supported with objective=fairgbm (group fairness dual rates depend on active rows); "
                "use Dataset.subset(...) or Dataset weights instead");
+  }
+  if (row_mult != nullptr && this->objective_function_ != nullptr &&
+      std::string(this->objective_function_->GetName()) == std::string("ordinal_cdf")) {
+    Log::Fatal("row_mult is not supported with objective=ordinal_cdf (its thresholds and interval widths come from the "
+               "labels of all rows); use Dataset.subset(...) or Dataset weights instead");
   }
   if (row_mult != nullptr && this->objective_function_ != nullptr &&
       (std::string(this->objective_function_->GetName()) == std::string("era_corr") ||

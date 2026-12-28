@@ -82,7 +82,8 @@ class Booster {
 
   explicit Booster(std::unique_ptr<Boosting> boosting);
 
-  Booster(const Dataset* train_data, const char* parameters);
+  /*! \brief init_model, if given, is the model to continue: its ordinal_thresholds are used and its trees copied */
+  Booster(const Dataset* train_data, const char* parameters, const Booster* init_model = nullptr);
 
   std::unique_ptr<Booster> Clone(int start_iteration, int num_iteration) const;
 
@@ -211,6 +212,12 @@ class Booster {
   void CheckTrainDataUnchanged() const;
 
   void RebuildObjectiveIfTrainFieldsChanged();
+  /*! \brief Fatal if an ordinal_cdf objective that cannot be rebuilt has seen its labels or weights change */
+  void CheckOrdinalTrainFieldsUnchanged() const;
+  /*! \brief The step after the leaves are refitted, for Refit and RefitMany: ordinal_cdf refits its bin means too */
+  void RefitObjectiveState();
+  /*! \brief Before an ordinal_cdf objective is refitted or replaced: drop its old bin means if trees were added since */
+  void DropStaleOrdinalMeans();
 
   void RequireTrainData(const char* operation) const;
 
@@ -278,6 +285,12 @@ class Booster {
   void DistributionalIntervals(const double* params, int64_t nrow, int32_t ncol,
                                double alpha, const char* family_override,
                                double* out_point, double* out_lower, double* out_upper) const;
+
+  void OrdinalExpectedValue(const double* probabilities, int64_t nrow, int32_t ncol, int data_on_device,
+                            void* stream, double* out_result) const;
+
+  void GetOrdinalInfo(int32_t capacity, int32_t* out_num_thresholds, double* out_thresholds,
+                      double* out_coefficients, double* out_center) const;
 
   void PredictDenseRows(int start_iteration, int num_iteration, int predict_type,
                         const void** data, int data_type, int32_t nrow, int32_t ncol,
@@ -572,6 +585,10 @@ class Booster {
   const Dataset* train_data_ = nullptr;
   /*! \brief train_data_->field_version() when the objective and training metrics were built from its metadata */
   uint64_t train_data_field_version_ = 0;
+  /*! \brief train_data_->target_version() when this Booster took the training data */
+  uint64_t train_data_target_version_ = 0;
+  /*! \brief Number of trees when an ordinal_cdf objective took the bin means of the model before it */
+  int ordinal_old_means_num_models_ = 0;
   /*! \brief valid_data_[i]->field_version() when valid_metrics_[i] were built */
   std::vector<uint64_t> valid_data_field_versions_;
   /*! \brief train_data_->num_total_features() when the boosting was set up on it */

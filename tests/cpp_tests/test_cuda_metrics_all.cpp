@@ -49,6 +49,7 @@ TEST(CUDAMetricsAll, AllBuiltinMetricsAreCUDAMetrics) {
   cfg.objective = "regression";
   cfg.num_class = 3;
   cfg.quantile_alpha = {0.2, 0.5, 0.8};
+  cfg.ordinal_thresholds = {-0.5, 0.5};
   const std::vector<std::string> metrics = {
       "l2", "rmse", "l1", "quantile", "multi_quantile", "huber", "fair", "poisson",
       "binary_logloss", "binary_focal", "binary_error",
@@ -59,7 +60,7 @@ TEST(CUDAMetricsAll, AllBuiltinMetricsAreCUDAMetrics) {
       "mape", "gamma", "gamma_deviance", "mean_gamma_deviance", "poisson_deviance", "tweedie", "tweedie_deviance", "r2",
       "negbin", "negbin_deviance", "multi_regression",
       "aft_nll", "cox_nll", "c_index", "rmse_with_uncertainty",
-      "dist_nll", "dist_crps", "era_corr", "era_sharpe",
+      "dist_nll", "dist_crps", "era_corr", "era_sharpe", "ordinal_cdf", "ordinal_rmse",
   };
   for (const std::string& name : metrics) {
     std::unique_ptr<Metric> m(Metric::CreateMetric(name, cfg));

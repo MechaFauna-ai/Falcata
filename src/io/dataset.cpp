@@ -2833,8 +2833,10 @@ bool Dataset::SetFieldFromArrow(const char* field_name, struct ArrowArrayStream*
   name = Common::Trim(name);
   if (name == std::string("label") || name == std::string("target")) {
     metadata_.SetLabel(stream);
+    ++target_version_;
   } else if (name == std::string("weight") || name == std::string("weights")) {
     metadata_.SetWeights(stream);
+    ++target_version_;
   } else if (name == std::string("init_score")) {
     metadata_.SetInitScore(stream);
   } else if (name == std::string("query") || name == std::string("group")) {
@@ -2852,8 +2854,10 @@ bool Dataset::SetFieldFromArrow(const char* field_name, int64_t n_chunks,
   name = Common::Trim(name);
   if (name == std::string("label") || name == std::string("target")) {
     metadata_.SetLabel(n_chunks, chunks, schema);
+    ++target_version_;
   } else if (name == std::string("weight") || name == std::string("weights")) {
     metadata_.SetWeights(n_chunks, chunks, schema);
+    ++target_version_;
   } else if (name == std::string("init_score")) {
     metadata_.SetInitScore(n_chunks, chunks, schema);
   } else if (name == std::string("query") || name == std::string("group")) {
@@ -2875,12 +2879,14 @@ bool Dataset::SetFloatField(const char* field_name, const float* field_data,
     Log::Fatal("Don't support LABEL_T_USE_DOUBLE");
 #else
     metadata_.SetLabel(field_data, num_element);
+    ++target_version_;
 #endif
   } else if (name == std::string("weight") || name == std::string("weights")) {
 #ifdef LABEL_T_USE_DOUBLE
     Log::Fatal("Don't support LABEL_T_USE_DOUBLE");
 #else
     metadata_.SetWeights(field_data, num_element);
+    ++target_version_;
 #endif
   } else if (name == std::string("label_upper_bound")) {
 #ifdef LABEL_T_USE_DOUBLE
@@ -2895,9 +2901,10 @@ bool Dataset::SetFloatField(const char* field_name, const float* field_data,
   return true;
 }
 
-void Dataset::RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version) {
+void Dataset::RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version, uint64_t target_version) {
   metadata_.RestoreLabel(stash);
   field_version_ = field_version;
+  target_version_ = target_version;
 }
 
 bool Dataset::SetDoubleField(const char* field_name, const double* field_data,

@@ -27,29 +27,28 @@ Booster <- R6::R6Class(
         train_set_handle <- train_set$.__enclos_env__$private$get_handle()
         params <- utils::modifyList(params, train_set$get_params())
         params_str <- .params2str(params = params)
+        private$init_predictor <- train_set$.__enclos_env__$private$predictor
         # Store booster handle
-        handle <- .Call(
-          FLC_BoosterCreate_R
-          , train_set_handle
-          , params_str
-        )
+        if (is.null(private$init_predictor)) {
+          handle <- .Call(
+            FLC_BoosterCreate_R
+            , train_set_handle
+            , params_str
+          )
+        } else {
+          # Continue training from the predictor's model
+          handle <- .Call(
+            FLC_BoosterCreateContinued_R
+            , train_set_handle
+            , private$init_predictor$.__enclos_env__$private$handle
+            , params_str
+          )
+        }
 
         # Create private booster information
         private$train_set <- train_set
         private$train_set_version <- train_set$.__enclos_env__$private$version
         private$num_dataset <- 1L
-        private$init_predictor <- train_set$.__enclos_env__$private$predictor
-
-        if (!is.null(private$init_predictor)) {
-
-          # Merge booster
-          .Call(
-            FLC_BoosterMerge_R
-            , handle
-            , private$init_predictor$.__enclos_env__$private$handle
-          )
-
-        }
 
         # Check current iteration
         private$is_predicted_cur_iter <- c(private$is_predicted_cur_iter, FALSE)

@@ -65,6 +65,7 @@ default = `regression`, type = enum, options: `regression`, `regression_l1`, `hu
     - `distributional`, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: `dist`, `ngboost`, `lss`) predicting full conditional distributions via `dist_family` (`normal`, `student_t`, `laplace`, `lognormal`, `gamma`, `negbin`) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
     - `era_corr`, per-era Pearson correlation boosting objective across `Dataset.era` strata (alias: `era_correlation`) for temporally shifted / multi-era datasets such as Numerai and TabReD
     - `era_sharpe`, per-era correlation Sharpe-ratio boosting objective across `Dataset.era` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
+    - `ordinal_cdf`, ordinal regression on cumulative indicators, one binary log loss per threshold of `ordinal_thresholds` (aliases: `ordinal`, `ordinal_regression`); made for zero-inflated, heavy-tailed or censored targets. Predicts monotone tail probabilities, and their expected value through `FLC_BoosterOrdinalExpectedValue`
 - binary classification application
     - `binary`, binary [log loss](https://en.wikipedia.org/wiki/Cross_entropy) classification (or logistic regression)
     - requires labels in {0, 1}; labels strictly between 0 and 1 are not used as probabilities, and give a warning. See `cross-entropy` application for general probability labels in [0, 1]
@@ -1566,6 +1567,30 @@ default = `false`, type = bool
 - used only in `multi_quantile` application
 - if `true`, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending `quantile_alpha`)
 
+#### ordinal_thresholds
+
+default = `None`, type = multi-double
+
+- used only in `ordinal_cdf` application
+- strictly ascending label thresholds. Output `k` models `P(y >= t)` for a threshold `t > 0` and `P(y <= t)` for `t <= 0`
+- if not specified, the thresholds are chosen from the training labels, see `ordinal_threshold_method`. The model stores them
+
+#### ordinal_num_thresholds
+
+default = `16`, type = int, constraints: `ordinal_num_thresholds >= 2`
+
+- used only in `ordinal_cdf` application without `ordinal_thresholds`
+- largest number of thresholds to choose
+
+#### ordinal_threshold_method
+
+default = `auto`, type = enum, options: `auto`, `quantile`, `tick`
+
+- used only in `ordinal_cdf` application without `ordinal_thresholds`
+- `tick`: one threshold midway between every two adjacent distinct labels
+- `quantile`: thresholds at equal steps of the label weight on each side of zero, the innermost ones separating zero from the smallest non-zero labels
+- `auto`: `tick` if that needs at most `ordinal_num_thresholds` thresholds, otherwise `quantile`
+
 #### fair_c
 
 default = `1.0`, type = double, constraints: `fair_c > 0.0`
@@ -1705,6 +1730,8 @@ default = `""`, type = multi-enum, aliases: `metrics`, `metric_types`
     - `rmse`, root square loss, aliases: `root_mean_squared_error`, `l2_root`
     - `quantile`, [Quantile regression](https://en.wikipedia.org/wiki/Quantile_regression)
     - `multi_quantile`, mean pinball loss across all `quantile_alpha` levels on raw (pre-rearrangement) quantile scores for `multi_quantile` regression (aliases: `multiquantile`, `quantile_multi`, `multi_pinball`)
+    - `ordinal_cdf`, mean binary log loss across all thresholds of `ordinal_cdf` regression (aliases: `ordinal`, `ordinal_regression`)
+    - `ordinal_rmse`, root square loss of the expected value of `ordinal_cdf` regression
     - `mape`, [MAPE loss](https://en.wikipedia.org/wiki/Mean_absolute_percentage_error), aliases: `mean_absolute_percentage_error`
     - `huber`, [Huber loss](https://en.wikipedia.org/wiki/Huber_loss)
     - `fair`, [Fair loss](https://www.kaggle.com/c/allstate-claims-severity/discussion/24520)

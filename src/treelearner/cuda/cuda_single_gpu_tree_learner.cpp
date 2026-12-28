@@ -2284,6 +2284,7 @@ void CUDASingleGPUTreeLearner::ResolveVectorSketchConfig() {
   vec_varying_hessian_ = (obj == std::string("multiclass") ||
                           obj == std::string("multiclassova") ||
                           obj == std::string("multi_label") ||
+                          obj == std::string("ordinal_cdf") ||
                           obj == std::string("distributional"));
   const std::string& sm = config_->sketch_method;
   if (sm == std::string("none")) {

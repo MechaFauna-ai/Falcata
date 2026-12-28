@@ -270,14 +270,11 @@ def partial_dependence(
     tf_arr = np.ascontiguousarray(feat_indices, dtype=np.int32)
     n_iter = -1 if num_iteration is None else int(num_iteration)
 
-    # Determine output width cleanly from num_model_per_iteration / num_class
-    num_out = int(booster.num_model_per_iteration())
-    if num_out <= 0:
-        num_out = 1
-    # Vector-leaf boosters have num_model_per_iteration()==1 but multi-dim leaf outputs; query via dump/params if needed
-    n_cls = int(booster.params.get("num_class", 1))
-    if n_cls > num_out and booster.params.get("tree_mode") == "vector_leaf":
-        num_out = n_cls
+    # Vector-leaf boosters have num_model_per_iteration()==1 but num_class outputs. Ask the library: params need not
+    # hold num_class (objective="ordinal_cdf" sets it from the labels).
+    out_num_class = ctypes.c_int(0)
+    _safe_call(_LIB.FLC_BoosterGetNumClasses(booster._handle, ctypes.byref(out_num_class)))
+    num_out = max(1, int(booster.num_model_per_iteration()), out_num_class.value)
 
     out_buf = np.empty(n_grid * num_out, dtype=np.float64)
     out_len = ctypes.c_int64(0)

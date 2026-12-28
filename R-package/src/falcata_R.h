@@ -247,6 +247,19 @@ FALCATA_C_EXPORT SEXP FLC_BoosterCreate_R(
 );
 
 /*!
+* \brief create a new boosting learner that continues training from a model
+* \param train_data training Dataset
+* \param init_model Booster handle of the model to continue
+* \param parameters format: 'key1=value1 key2=value2'
+* \return Booster handle
+*/
+FALCATA_C_EXPORT SEXP FLC_BoosterCreateContinued_R(
+  SEXP train_data,
+  SEXP init_model,
+  SEXP parameters
+);
+
+/*!
 * \brief free Booster
 * \param handle handle to be freed
 * \return R NULL value

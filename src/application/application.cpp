@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "../objective/ordinal_cdf_objective.hpp"
 #include "predictor.hpp"
 
 namespace Falcata {
@@ -110,6 +111,7 @@ void Application::LoadParameters(int argc, char** argv) {
 
 void Application::LoadData() {
   auto start_time = std::chrono::high_resolution_clock::now();
+  AdoptOrdinalThresholds(&config_, *boosting_);
   std::unique_ptr<Predictor> predictor;
   // prediction is needed if using input initial model(continued train)
   PredictFunction predict_fun = nullptr;
@@ -140,8 +142,11 @@ void Application::LoadData() {
   if (config_.save_binary) {
     train_data_->SaveBinaryFile(nullptr);
   }
+  if (config_.task != TaskType::kSaveBinary) {
+    ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
+  }
   // create training metric
-  if (config_.is_provide_training_metric) {
+  if (config_.is_provide_training_metric && config_.task != TaskType::kSaveBinary) {
     for (auto metric_type : config_.metric) {
       auto metric = std::unique_ptr<Metric>(Metric::CreateMetric(metric_type, config_));
       if (metric == nullptr) {
@@ -172,6 +177,9 @@ void Application::LoadData() {
 
       // add metric for validation data
       valid_metrics_.emplace_back();
+      if (config_.task == TaskType::kSaveBinary) {
+        continue;
+      }
       for (auto metric_type : config_.metric) {
         auto metric = std::unique_ptr<Metric>(Metric::CreateMetric(metric_type, config_));
         if (metric == nullptr) {
@@ -210,19 +218,22 @@ void Application::InitTrain() {
   boosting_.reset(
     Boosting::CreateBoosting(config_.boosting,
                              config_.input_model.c_str(), config_.device_type, config_.num_gpu));
-  // create objective function
-  objective_fun_.reset(
-    ObjectiveFunction::CreateObjectiveFunction(config_.objective,
-                                               config_));
   // load training data
   LoadData();
   if (config_.task == TaskType::kSaveBinary) {
     Log::Info("Save data as binary finished, exit");
     exit(0);
   }
+  // create objective function (after LoadData, which can set its parameters from the labels)
+  objective_fun_.reset(
+    ObjectiveFunction::CreateObjectiveFunction(config_.objective,
+                                               config_));
   CheckCliObjective(objective_fun_.get(), config_.objective);  // save_binary needs no objective
   // initialize the objective function
   objective_fun_->Init(train_data_->metadata(), train_data_->num_data());
+  if (const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(objective_fun_.get())) {
+    ordinal->ContinueFrom(boosting_->GetObjectiveFunction());  // of the input model, if there is one
+  }
   // initialize the boosting
   boosting_->Init(&config_, train_data_.get(), objective_fun_.get(),
                   Common::ConstPtrInVectorWrapper<Metric>(train_metric_));
@@ -286,14 +297,23 @@ void Application::Predict() {
                  "and the model's features)", train_data_->num_total_features(), boosting_->MaxFeatureIdx() + 1);
     }
     train_metric_.clear();
+    AdoptOrdinalThresholds(&config_, *boosting_);
+    ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
     objective_fun_.reset(ObjectiveFunction::CreateObjectiveFunction(config_.objective,
                                                                     config_));
     CheckCliObjective(objective_fun_.get(), config_.objective);
     objective_fun_->Init(train_data_->metadata(), train_data_->num_data());
+    auto* ordinal = dynamic_cast<OrdinalCDFLoss*>(objective_fun_.get());
+    if (ordinal != nullptr) {
+      ordinal->ContinueFrom(boosting_->GetObjectiveFunction());
+    }
     boosting_->Init(&config_, train_data_.get(), objective_fun_.get(),
                     Common::ConstPtrInVectorWrapper<Metric>(train_metric_));
 
     boosting_->RefitTree(pred_leaf.data(), nrow, ncol);
+    if (ordinal != nullptr) {
+      ordinal->RefitBinMeans(config_.refit_decay_rate);
+    }
     boosting_->SaveModelToFile(0, -1, config_.saved_feature_importance_type,
                                config_.output_model.c_str());
     Log::Info("Finished RefitTree");

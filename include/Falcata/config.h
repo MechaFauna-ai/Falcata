@@ -171,6 +171,7 @@ struct Config {
   // descl2 = ``distributional``, multi-parameter distributional gradient boosting (NGBoost / XGBoostLSS style, aliases: ``dist``, ``ngboost``, ``lss``) predicting full conditional distributions via ``dist_family`` (``normal``, ``student_t``, ``laplace``, ``lognormal``, ``gamma``, ``negbin``) with Fisher-information natural gradients or observed Hessians on scalar or vector leaves
   // descl2 = ``era_corr``, per-era Pearson correlation boosting objective across ``Dataset.era`` strata (alias: ``era_correlation``) for temporally shifted / multi-era datasets such as Numerai and TabReD
   // descl2 = ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
+  // descl2 = ``ordinal_cdf``, ordinal regression on cumulative indicators, one binary log loss per threshold of ``ordinal_thresholds`` (aliases: ``ordinal``, ``ordinal_regression``); made for zero-inflated, heavy-tailed or censored targets. Predicts monotone tail probabilities, and their expected value through ``FLC_BoosterOrdinalExpectedValue``
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; labels strictly between 0 and 1 are not used as probabilities, and give a warning. See ``cross-entropy`` application for general probability labels in [0, 1]
@@ -1388,6 +1389,26 @@ struct Config {
   // desc = if ``true``, enforce non-crossing quantile predictions by sorting each row's quantile outputs in ascending order (requires ascending ``quantile_alpha``)
   bool quantile_non_crossing = false;
 
+  // type = multi-double
+  // default = None
+  // desc = used only in ``ordinal_cdf`` application
+  // desc = strictly ascending label thresholds. Output ``k`` models ``P(y >= t)`` for a threshold ``t > 0`` and ``P(y <= t)`` for ``t <= 0``
+  // desc = if not specified, the thresholds are chosen from the training labels, see ``ordinal_threshold_method``. The model stores them
+  std::vector<double> ordinal_thresholds;
+
+  // check = >=2
+  // desc = used only in ``ordinal_cdf`` application without ``ordinal_thresholds``
+  // desc = largest number of thresholds to choose
+  int ordinal_num_thresholds = 16;
+
+  // type = enum
+  // options = auto, quantile, tick
+  // desc = used only in ``ordinal_cdf`` application without ``ordinal_thresholds``
+  // desc = ``tick``: one threshold midway between every two adjacent distinct labels
+  // desc = ``quantile``: thresholds at equal steps of the label weight on each side of zero, the innermost ones separating zero from the smallest non-zero labels
+  // desc = ``auto``: ``tick`` if that needs at most ``ordinal_num_thresholds`` thresholds, otherwise ``quantile``
+  std::string ordinal_threshold_method = "auto";
+
   // check = >0.0
   // desc = used only in ``fair`` ``regression`` application
   // desc = parameter for `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
@@ -1503,6 +1524,8 @@ struct Config {
   // descl2 = ``rmse``, root square loss, aliases: ``root_mean_squared_error``, ``l2_root``
   // descl2 = ``quantile``, `Quantile regression <https://en.wikipedia.org/wiki/Quantile_regression>`__
   // descl2 = ``multi_quantile``, mean pinball loss across all ``quantile_alpha`` levels on raw (pre-rearrangement) quantile scores for ``multi_quantile`` regression (aliases: ``multiquantile``, ``quantile_multi``, ``multi_pinball``)
+  // descl2 = ``ordinal_cdf``, mean binary log loss across all thresholds of ``ordinal_cdf`` regression (aliases: ``ordinal``, ``ordinal_regression``)
+  // descl2 = ``ordinal_rmse``, root square loss of the expected value of ``ordinal_cdf`` regression
   // descl2 = ``mape``, `MAPE loss <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`__, aliases: ``mean_absolute_percentage_error``
   // descl2 = ``huber``, `Huber loss <https://en.wikipedia.org/wiki/Huber_loss>`__
   // descl2 = ``fair``, `Fair loss <https://www.kaggle.com/c/allstate-claims-severity/discussion/24520>`__
@@ -1684,6 +1707,10 @@ struct Config {
   // Preserve the automatic step-limit policy across partial parameter resets;
   // serialize the policy (-1), not the learning-rate-specific resolved cap.
   bool max_delta_step_from_auto = false;
+
+  // objective=ordinal_cdf without ordinal_thresholds and num_class: num_class
+  // is provisional until the thresholds are chosen from the labels.
+  bool ordinal_num_class_from_auto = false;
 
   // device_type was resolved by the unset-means-auto probe rather than set by
   // the user; model files must not inherit the machine-local choice (see
@@ -1910,6 +1937,9 @@ inline std::string ParseObjectiveAlias(const std::string& type) {
   } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
              || type == std::string("quantile_multi")) {
     return "multi_quantile";
+  } else if (type == std::string("ordinal_cdf") || type == std::string("ordinal")
+             || type == std::string("ordinal_regression")) {
+    return "ordinal_cdf";
   } else if (type == std::string("rank_xendcg") || type == std::string("xendcg") || type == std::string("xe_ndcg")
              || type == std::string("xe_ndcg_mart") || type == std::string("xendcg_mart")) {
     return "rank_xendcg";
@@ -2004,6 +2034,9 @@ inline std::string ParseMetricAlias(const std::string& type) {
   } else if (type == std::string("multi_quantile") || type == std::string("multiquantile")
              || type == std::string("quantile_multi") || type == std::string("multi_pinball")) {
     return "multi_quantile";
+  } else if (type == std::string("ordinal_cdf") || type == std::string("ordinal")
+             || type == std::string("ordinal_regression")) {
+    return "ordinal_cdf";
   } else if (type == std::string("none") || type == std::string("null") || type == std::string("custom") || type == std::string("na")) {
     return "custom";
   }

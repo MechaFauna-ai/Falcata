@@ -57,6 +57,7 @@ inline VectorLeafPlan ResolvePlan(const Config* config) {
   plan.varying_hessian = (obj == std::string("multiclass") ||
                           obj == std::string("multiclassova") ||
                           obj == std::string("multi_label") ||
+                          obj == std::string("ordinal_cdf") ||
                           obj == std::string("distributional"));
   const std::string& sm = config->sketch_method;
   if (sm == std::string("none")) {

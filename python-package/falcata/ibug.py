@@ -46,6 +46,7 @@ _NON_REGRESSION_OBJECTIVES = frozenset(
         "distributional",
         "rmse_with_uncertainty",
         "multi_quantile",
+        "ordinal_cdf",
         "multi_regression",
         "survival_aft",
         "survival_cox",

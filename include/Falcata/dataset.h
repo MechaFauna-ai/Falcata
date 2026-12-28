@@ -1274,11 +1274,15 @@ class Dataset {
   * \brief Put a label stashed from metadata() back
   * \param stash The label
   * \param field_version field_version() when it was stashed: to Boosters on this Dataset nothing has changed
+  * \param target_version target_version() when it was stashed
   */
-  void RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version);
+  void RestoreLabel(Metadata::StashedLabel* stash, uint64_t field_version, uint64_t target_version);
 
   /*! \brief Take the label out of the Dataset, see Metadata::StashLabel */
   void StashLabel(Metadata::StashedLabel* stash) { metadata_.StashLabel(stash); }
+
+  /*! \brief Number of times the labels or weights were set (a subset of the changes field_version() counts) */
+  inline uint64_t target_version() const { return target_version_; }
 
   FALCATA_EXPORT bool SetFloatField(const char* field_name, const float* field_data, data_size_t num_element);
 
@@ -1817,6 +1821,8 @@ class Dataset {
   int streaming_num_threads_ = 0;
   /*! \brief Incremented by every Set*Field call (label, weight, group, ...), see field_version() */
   uint64_t field_version_ = 0;
+  /*! \brief Incremented when the label or weight field is set, see target_version() */
+  uint64_t target_version_ = 0;
   bool has_raw_ = false;
   bool has_raw_double_ = false;
   bool stage_efb_enable_sparse_ = true;
