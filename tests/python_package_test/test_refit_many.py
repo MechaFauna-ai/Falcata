@@ -453,13 +453,14 @@ def test_random_problems_match_separate_refits(seed, device):
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("objective", ["multiclass", "multiclassova"])
-def test_refit_to_a_class_without_trees(device, objective):
+@pytest.mark.parametrize("linear_tree", [False, True])
+def test_refit_to_a_class_without_trees(device, objective, linear_tree):
     """A class absent in training has only constant trees; a refit where it is present must learn its share."""
     X, y = _data(n=1500)
     label = (y > 0).astype(np.float32)
     new_label = label.copy()
     new_label[:300] = 2
-    params = _params(device, objective=objective, num_class=3)
+    params = _params(device, objective=objective, num_class=3, linear_tree=linear_tree)
     model = flc.train(params, flc.Dataset(X, label, params=params), 30)
     separate = model.refit(X, new_label, decay_rate=0.0)
     for refitted in (separate, model.refit_many(X, [label, new_label], decay_rate=0.0)[1]):

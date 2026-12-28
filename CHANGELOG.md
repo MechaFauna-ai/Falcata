@@ -24,8 +24,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   class carried one class's rounding residuals into another class's trees. Such
   models can change; data with rows in every class is not affected.
 - Fixed: `refit` and `refit_many` on the CPU ignored the score of trees without
-  splits. A class without rows in the original training could be predicted with
-  almost 0 although the refit data has rows of it. Such refitted models can change.
+  splits. A class without rows in the original training but with rows in the refit
+  data could be predicted with a wrong share, for example 0. Such refitted models
+  can change.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
