@@ -9,9 +9,14 @@ import pytest
 
 import falcata as flc
 from falcata import DiverseEnsemble, ModelSpec
+from falcata.basic import _has_metal_predictor
 
 HAS_CUDA = os.environ.get("TASK", "") == "cuda"
-DEVICES = ["cpu", "cuda"] if HAS_CUDA else ["cpu"]
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(not HAS_CUDA, reason="needs CUDA")),
+    pytest.param("metal", marks=pytest.mark.skipif(not _has_metal_predictor(), reason="needs Metal")),
+]
 TREE = {"num_leaves": 15, "learning_rate": 0.1, "min_data_in_leaf": 10}
 TRANSFORMS = {"asinh": {"scale": 0.5}, "clip": {"lo": -1.0, "hi": 1.0}}
 

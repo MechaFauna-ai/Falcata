@@ -224,7 +224,7 @@ objective and cannot be combined with `linear_tree`, sparse-oblique trees, `reg_
 row policies (`rows=`, `tomek=`);
 `fit()` raises an error if they are.
 
-**Backends**: CPU and CUDA. On Metal the transforms use the same backend-neutral code, but they have not been run there yet.
+**Backends**: CPU, CUDA, and Metal.
 
 ## Automatic Feature Engineering & Embedded Pools
 
