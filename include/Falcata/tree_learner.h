@@ -25,12 +25,11 @@ class Tree;
 class Dataset;
 class Metadata;
 class ObjectiveFunction;
+struct HistogramStore;
 
 /*!
 * \brief Interface for tree learner
 */
-struct HistogramStore;
-
 class TreeLearner {
  public:
   /*! \brief virtual destructor */

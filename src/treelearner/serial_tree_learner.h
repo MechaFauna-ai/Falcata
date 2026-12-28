@@ -61,6 +61,7 @@ class SerialTreeLearner: public TreeLearner {
   void Init(const Dataset* train_data, bool is_constant_hessian) override;
 
   void ShareHistogramStore(std::shared_ptr<HistogramStore> store) override {
+    CHECK(!IsCUDATreeLearner());
     histogram_pool_.ShareStore(std::move(store));
   }
 

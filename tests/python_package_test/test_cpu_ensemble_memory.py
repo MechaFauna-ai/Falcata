@@ -81,7 +81,12 @@ def test_memory_does_not_grow_with_every_member():
         with open("/proc/self/clear_refs", "w") as refs:
             refs.write("5")
         before = peak_mb()
-        flc.Ensemble(params=params, members=[{"num_leaves": 256}] * 12, num_boost_round=2).fit(train)
+        # extra_trees=True disables SmallNodeSearch on-demand allocation so all 256 histogram slots allocate up front.
+        flc.Ensemble(
+            params=params,
+            members=[{"num_leaves": 256, "extra_trees": True}] * 12,
+            num_boost_round=2,
+        ).fit(train)
         print(peak_mb() - before)
         """
     )

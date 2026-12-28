@@ -1393,6 +1393,10 @@ class HistogramPool {
 
     if (cache_size > old_cache_size) {
       pool_.resize(cache_size);
+      buffer_slot_.resize(cache_size);
+      for (int i = old_cache_size; i < cache_size; ++i) {
+        buffer_slot_[i] = i;
+      }
       if (!shared_) {
         store_->buffers.resize(cache_size);
       }
@@ -1428,7 +1432,7 @@ class HistogramPool {
    *        stay this pool's until another pool of the same store calls Acquire().
    */
   void Acquire() {
-    if (!shared_) {
+    if (!shared_ || (attached_ && attached_generation_ == store_->generation)) {
       return;
     }
     const int cache_size = static_cast<int>(pool_.size());
@@ -1442,10 +1446,13 @@ class HistogramPool {
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(|| : grew)
     for (int i = 0; i < cache_size; ++i) {
       OMP_LOOP_EX_BEGIN();
-      if (pool_[i] != nullptr && buffers[i].size() < len) {
-        buffers[i].clear();
-        buffers[i].resize(len);
-        grew = true;
+      if (pool_[i] != nullptr) {
+        auto& buf = buffers[buffer_slot_[i]];
+        if (buf.size() < len) {
+          buf.clear();
+          buf.resize(len);
+          grew = true;
+        }
       }
       OMP_LOOP_EX_END();
     }
@@ -1453,17 +1460,15 @@ class HistogramPool {
     if (grew) {
       ++store_->generation;
     }
-    if (attached_ && attached_generation_ == store_->generation) {
-      return;
-    }
     const int num_features = static_cast<int>(feature_metas_.size());
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int i = 0; i < cache_size; ++i) {
       if (pool_[i] == nullptr) {
         continue;
       }
+      hist_t* base = buffers[buffer_slot_[i]].data();
       for (int j = 0; j < num_features; ++j) {
-        pool_[i][j].SetRawData(buffers[i].data() + offsets_[j] * 2);
+        pool_[i][j].SetRawData(base + offsets_[j] * 2);
       }
     }
     attached_ = true;
@@ -1484,6 +1489,7 @@ class HistogramPool {
     }
     const int total_size = total_size_;
     pool_.clear();
+    buffer_slot_.clear();
     if (!shared_) {
       store_->buffers.clear();
     }
@@ -1583,11 +1589,7 @@ class HistogramPool {
         return;
       }
       std::swap(pool_[src_idx], pool_[dst_idx]);
-      std::swap(store_->buffers[src_idx], store_->buffers[dst_idx]);
-      if (shared_) {
-        ++store_->generation;
-        attached_generation_ = store_->generation;
-      }
+      std::swap(buffer_slot_[src_idx], buffer_slot_[dst_idx]);
       return;
     }
     if (mapper_[src_idx] < 0) {
@@ -1627,16 +1629,18 @@ class HistogramPool {
     pool_[i].reset(new FeatureHistogram[num_features_]);
     hist_t* base = nullptr;
     if (attach_buffer) {
+      const int slot = buffer_slot_[i];
       const size_t len = static_cast<size_t>(num_total_bin_) * 2;
-      if (store_->buffers[i].size() < len) {
-        store_->buffers[i].clear();
-        store_->buffers[i].resize(len);
+      auto& buf = store_->buffers[slot];
+      if (buf.size() < len) {
+        buf.clear();
+        buf.resize(len);
         if (shared_) {
           ++store_->generation;
           attached_generation_ = store_->generation;
         }
       }
-      base = store_->buffers[i].data();
+      base = buf.data();
     }
     for (int j = 0; j < num_features_; ++j) {
       // a shared pool without attach_buffer points its histograms at the store in Acquire()
@@ -1645,6 +1649,7 @@ class HistogramPool {
   }
 
   std::vector<std::unique_ptr<FeatureHistogram[]>> pool_;
+  std::vector<int> buffer_slot_;
   std::shared_ptr<HistogramStore> store_;
   bool shared_ = false;
   bool attached_ = false;
