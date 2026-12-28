@@ -195,6 +195,9 @@ def test_labels_outside_unit_interval_are_refused(bad):
 
 
 def _fold_reference(X, y, w, fold, k, params, rounds):
+    if params["device_type"] == "cuda":
+        # members of batched CUDA training are not retried without the safety term of fixed-point training
+        params = {**params, "cuda_plan": "auto,ridge_retries:0"}
     parent = flc.Dataset(X, y, weight=w, params=params, free_raw_data=False).construct()
     if params["device_type"] == "cuda":  # grown with the batched trainer's tie-breaking, unlike a subset
         return flc.train(params, parent, rounds, row_mult=(fold != k).astype(np.uint8))
