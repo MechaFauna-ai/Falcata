@@ -200,6 +200,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   trained one fold at a time, such as `linear_tree`, and for multiclass.
 - Fixed: `DaskFalcataClassifier` numbered the classes separately on every worker, so a
   worker that lacks a class trained on wrong labels, and `eval_y` was not encoded.
+- Dask estimators: `predict(pred_interactions=True)` works for a Dask Array, where computing the
+  result failed before, and the regressor's `fit` refuses `offset` and `exposure` clearly. The
+  constructors and methods have the same arguments as those of the scikit-learn estimators again.
+- Dask: a worker without training rows is refused before training for every estimator. After a
+  failed `fit`, the workers free their network, so the next `fit` on the same cluster works, and
+  the error of the worker that failed first is reported instead of a lost connection.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.

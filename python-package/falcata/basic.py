@@ -81,6 +81,7 @@ _NETWORK_LOCAL = local()
 class _NetworkState:
     def __init__(self) -> None:
         self.refcount = 0
+        self.num_inits = 0  # how often a network of several machines was set up
         self.pending_free = False
         self.lock = RLock()
 
@@ -94,6 +95,22 @@ def _get_network_state() -> _NetworkState:
             _safe_call(_LIB.FLC_NetworkFree())
             state.pending_free = False
     return state
+
+
+def _reset_network_after_error(inits_before: int) -> None:
+    """Free the calling thread's native network if a booster that failed since then initialized it.
+
+    ``inits_before`` is ``num_inits`` before that booster was created. The network of another booster is not
+    touched if the failed one did not replace it. A failure here is logged and not raised.
+    """
+    if _get_network_state().num_inits == inits_before:
+        return
+    try:
+        _safe_call(_LIB.FLC_NetworkFree())
+        # boosters that are still alive keep the old record, so they cannot free or keep a later network
+        _NETWORK_LOCAL.state = _NetworkState()
+    except Exception as err:
+        _log_warning(f"Could not free the network: {err}")
 
 
 _BoosterHandle = ctypes.c_void_p
@@ -6062,6 +6079,8 @@ class Booster:
                         ctypes.c_int(num_machines),
                     )
                 )
+                if num_machines > 1:
+                    state.num_inits += 1
             except Exception:
                 if acquired:
                     state.refcount -= 1
