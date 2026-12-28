@@ -526,6 +526,7 @@ struct Config {
   // desc = a level's sample depends only on ``feature_fraction_seed``, the tree's index and the depth, and with a value below ``1.0`` a node's sample depends only on its path from the root besides, so ``device_type=cpu`` and ``device_type=cuda`` search the same features
   // desc = **Note**: like ``feature_fraction_bynode``, and unlike ``feature_fraction``, this does not speed up training
   // desc = **Note**: not supported with ``device_type=metal``, multi-target ``tree_mode=vector_leaf``, ``split_select_weights``, ``always_split_variables``, ``feature_groups`` or ``feature_group_weights``, which are refused with an error
+  // desc = **Note**: expected to work with ``num_gpu > 1``, but has not been run there yet
   double feature_fraction_bylevel = 1.0;
 
   // alias = sub_feature_bynode, colsample_bynode

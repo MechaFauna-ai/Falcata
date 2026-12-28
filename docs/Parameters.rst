@@ -581,6 +581,8 @@ Learning Control Parameters
 
    -  **Note**: not supported with ``device_type=metal``, multi-target ``tree_mode=vector_leaf``, ``split_select_weights``, ``always_split_variables``, ``feature_groups`` or ``feature_group_weights``, which are refused with an error
 
+   -  **Note**: expected to work with ``num_gpu > 1``, but has not been run there yet
+
 -  ``feature_fraction_bynode`` :raw-html:`<a id="feature_fraction_bynode" title="Permalink to this parameter" href="#feature_fraction_bynode">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``sub_feature_bynode``, ``colsample_bynode``, constraints: ``0.0 < feature_fraction_bynode <= 1.0``
 
    -  Falcata will randomly select a subset of features on each tree node if ``feature_fraction_bynode`` is smaller than ``1.0``. For example, if you set it to ``0.8``, Falcata will select 80% of features at each tree node
