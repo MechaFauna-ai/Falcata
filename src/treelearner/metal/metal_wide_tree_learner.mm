@@ -1665,6 +1665,7 @@ Tree* MetalWideTreeLearner::Train(const score_t* gradients, const score_t* hessi
           lh, rh, static_cast<float>(sp_gain),
           train_data_->FeatureBinMapper(inner_f)->missing_type(),
           sp.default_left != 0u);
+      col_sampler->SplitNode(best_leaf, right_leaf);
 
       const WideMetalFeatureMeta& fmeta = h_feat_meta_[static_cast<size_t>(inner_f)];
       const data_size_t old_start = leaf_starts[static_cast<size_t>(best_leaf)];

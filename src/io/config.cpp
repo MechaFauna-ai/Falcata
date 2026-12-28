@@ -1766,10 +1766,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("split_select_weights, always_split_variables, feature_groups and feature_group_weights are not yet "
                  "supported with device_type=metal and tree_mode=vector_leaf; use device_type=cpu.");
     }
-    if (feature_fraction_bylevel < 1.0) {
-      Log::Fatal("feature_fraction_bylevel is not yet supported with device_type=metal; use device_type=cpu, or "
-                 "feature_fraction_bynode.");
-    }
   }
   // linear tree learner must be serial type and run on CPU, CUDA, or Metal device
   if (linear_tree) {

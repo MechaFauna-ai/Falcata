@@ -2605,7 +2605,7 @@ bool MetalLeafOps::TrainPiecewiseLinearMetal(const Dataset* train_data,
       if (st.sum_h < 2.0 * min_hess) return true;
 
       std::vector<int> eval_feats;
-      if (config->feature_fraction_bynode < 1.0) {
+      if (col_sampler->node_sampling()) {
         const auto node_mask = col_sampler->GetByNode(tree, leaf_id);
         eval_feats.reserve(bytree_feats.size());
         for (int f : bytree_feats) {
@@ -2997,6 +2997,7 @@ bool MetalLeafOps::TrainPiecewiseLinearMetal(const Dataset* train_data,
           out_indices[beg + l_cnt + k] = part_tmp[cnt - 1 - k];
         }
       }
+      col_sampler->SplitNode(best_leaf, right_leaf);
 
       (*leaf_begin)[static_cast<size_t>(best_leaf)] = beg;
       (*leaf_count)[static_cast<size_t>(best_leaf)] = l_cnt;

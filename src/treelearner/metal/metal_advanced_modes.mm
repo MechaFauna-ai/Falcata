@@ -3409,7 +3409,7 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
     if (max_depth > 0 && lf.depth >= max_depth) return;
 
     std::vector<int8_t> bynode_mask_local;
-    const bool use_bynode = (config->feature_fraction_bynode < 1.0);
+    const bool use_bynode = col_sampler->node_sampling();
     const std::vector<int8_t>* bynode_ptr = precomputed_bynode;
     if (use_bynode && bynode_ptr == nullptr) {
       bynode_mask_local = col_sampler->GetByNode(tree, leaf_idx);
@@ -3536,7 +3536,7 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
   if (use_gpu_era) {
     leaves[0].hist_slot = alloc_slot(0, -1);
     EraBuildOp op{0, leaves[0].hist_slot, -1};
-    const bool use_bynode = (config->feature_fraction_bynode < 1.0);
+    const bool use_bynode = col_sampler->node_sampling();
     if (use_gpu_era_score) {
       std::vector<std::vector<int8_t>> bn_masks(1);
       if (use_bynode) {
@@ -3641,6 +3641,7 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
         lc, rc,
         best_cand.left_h, best_cand.right_h,
         static_cast<float>(best_cand.pooled_gain), mt, def_left);
+    col_sampler->SplitNode(best_leaf, right_leaf);
     (*leaf_begin)[static_cast<size_t>(best_leaf)] = begin;
     (*leaf_count)[static_cast<size_t>(best_leaf)] = lc;
     (*leaf_begin)[static_cast<size_t>(right_leaf)] = begin + lc;
@@ -3721,7 +3722,7 @@ void MetalAdvancedModes::TrainEraSplitMetal(Tree* tree,
           if (r_can && leaves[static_cast<size_t>(right_leaf)].hist_slot >= 0) {
             score_leaves[num_score_leaves++] = right_leaf;
           }
-          const bool use_bynode = (config->feature_fraction_bynode < 1.0);
+          const bool use_bynode = col_sampler->node_sampling();
           std::vector<std::vector<int8_t>> bn_masks(static_cast<size_t>(num_score_leaves));
           if (use_bynode) {
             for (int k = 0; k < num_score_leaves; ++k) {
@@ -4054,7 +4055,7 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
       return;
     }
     std::vector<int> active_slots;
-    if (config->feature_fraction_bynode < 1.0 - kEpsilon) {
+    if (col_sampler->node_sampling()) {
       const std::vector<int8_t>& mask = col_sampler->GetByNode(tree, leaf_id, &bynode_scratch);
       for (int s = 0; s < num_num_cols; ++s) {
         if (mask[static_cast<size_t>(get_col(s).inner_feature)]) {
@@ -5027,6 +5028,7 @@ void MetalAdvancedModes::TrainSparseObliqueMetal(Tree* tree,
         best_leaf, get_col(primary_slot).inner_feature, get_col(primary_slot).real_feature,
         ob_real_feats, ob_eff_weights, ob_imputes, cur.threshold,
         lout, rout, lc, rc, lh, rh, node_gain);
+    col_sampler->SplitNode(best_leaf, right_leaf);
 
     (*leaf_begin)[static_cast<size_t>(best_leaf)] = begin;
     (*leaf_count)[static_cast<size_t>(best_leaf)] = lc;
