@@ -222,8 +222,9 @@ void FalcataPlan::ResolveFromConfig(const Config& config) {
 FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) {
   FalcataPlan plan;  // defaults = the auto plan
   plan.quant_training = config.ResolvedQuantMode() != QuantMode::kNone;
-  // deterministic=true asks for run-to-run identity: on the non-quantized path (quant_mode=none set explicitly, or
-  // a request the quantized mode cannot serve, see Config::CheckParamConflict) that is the deterministic histogram
+  // deterministic=true asks for run-to-run identity: on the non-quantized path (quant_mode=none or
+  // use_quantized_grad=false set explicitly, or a request the quantized mode cannot serve, see
+  // Config::CheckParamConflict) that is the deterministic histogram
   // construct. Set before the tokens, so an explicit nonquant_deterministic key still wins.
   plan.nonquant_deterministic = config.deterministic;
   std::string spec = Common::Trim(config.cuda_plan);

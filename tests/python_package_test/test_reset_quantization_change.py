@@ -38,12 +38,24 @@ def test_unrelated_reset_still_allowed_cpu():
     booster.update()
 
 
+def test_boolean_only_quantization_change_on_reset_raises_cpu():
+    booster = _booster(device_type="cpu")
+    with pytest.raises(FalcataError, match="Cannot change quantized training"):
+        booster.reset_parameter({"use_quantized_grad": True})
+    qbooster = _booster(device_type="cpu", quant_mode="fixedpoint")
+    with pytest.raises(FalcataError, match="Cannot change quantized training"):
+        qbooster.reset_parameter({"use_quantized_grad": False})
+
+
 @_REQUIRES_CUDA
 @pytest.mark.parametrize(
     ("initial", "reset"),
     [
         ({"quant_mode": "none"}, {"quant_mode": "stochastic"}),
         ({}, {"quant_mode": "auto", "use_quantized_grad": True}),
+        ({"deterministic": True, "use_quantized_grad": False}, {"use_quantized_grad": True}),
+        ({"deterministic": True}, {"use_quantized_grad": False}),
+        ({"quant_mode": "stochastic"}, {"use_quantized_grad": False}),
         ({"quant_mode": "stochastic"}, {"quant_mode": "none"}),
         ({"quant_mode": "stochastic"}, {"quant_mode": "fixedpoint"}),
     ],

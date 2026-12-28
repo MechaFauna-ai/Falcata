@@ -697,6 +697,24 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if ((quant_bins_it != params.end() && !quant_bins_it->second.empty()) || num_grad_quant_bins == 0) {
     quant_bins_from_auto = (num_grad_quant_bins == 0);
   }
+  bool use_quantized_grad_requested = false;
+  const bool names_use_quantized_grad = GetBool(params, "use_quantized_grad", &use_quantized_grad_requested);
+  const auto qm_set_it = params.find("quant_mode");
+  std::string raw_qm_set = (qm_set_it != params.end()) ? Common::Trim(qm_set_it->second) : std::string();
+  std::transform(raw_qm_set.begin(), raw_qm_set.end(), raw_qm_set.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const bool names_quant_mode_set = !raw_qm_set.empty() && raw_qm_set != std::string("auto");
+  if (names_use_quantized_grad && !names_quant_mode_set && raw_qm_set != std::string("auto")) {
+    // A partial Config::Set() naming only use_quantized_grad without quant_mode must be allowed to
+    // change away from a previously resolved quant_mode so Booster::ResetConfig rejects the switch.
+    const bool prev_quant = (quant_mode != std::string("none") && quant_mode != std::string("auto"));
+    if (use_quantized_grad_requested != prev_quant) {
+      quant_mode = std::string("auto");
+    }
+  }
+  if (names_quant_mode_set || names_use_quantized_grad) {
+    quant_mode_from_user = true;
+  }
   ResolveFalcataParams();
 
   GetAucMuWeights();
@@ -1624,6 +1642,23 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       num_leaves = static_cast<int>(full_num_leaves);
     }
   }
+  // Naming quant_mode or use_quantized_grad settles the mode: the CUDA mappings
+  // below infer one for callers who expressed no preference, and inferring over
+  // a stated one would leave non-quantized training unreachable under
+  // deterministic=true. quant_mode decides when both are named.
+  bool use_quantized_grad_requested = false;
+  const bool names_use_quantized_grad = GetBool(params, "use_quantized_grad", &use_quantized_grad_requested);
+  auto qm_it = params.find("quant_mode");
+  std::string raw_qm = (qm_it != params.end()) ? Common::Trim(qm_it->second) : std::string();
+  std::transform(raw_qm.begin(), raw_qm.end(), raw_qm.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const bool names_quant_mode = !raw_qm.empty() && raw_qm != std::string("auto");
+  const bool quant_mode_chosen_by_user = quant_mode_from_user;
+  if (names_quant_mode && names_use_quantized_grad &&
+      use_quantized_grad_requested != (quant_mode != std::string("none"))) {
+    Log::Warning("use_quantized_grad=%s contradicts quant_mode=%s: quant_mode wins.",
+                 use_quantized_grad_requested ? "true" : "false", quant_mode.c_str());
+  }
   if (device_type == std::string("cuda")) {
     // force row-wise for cuda version
     force_col_wise = false;
@@ -1657,17 +1692,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // deterministic=true runs its fixed-point deterministic histograms instead
       quant_incompatible_request = "sparse oblique splits";
     }
-    // Saying quant_mode explicitly settles it: the mapping below infers a mode
-    // for callers who expressed no preference, and inferring over a stated one
-    // means quant_mode=none cannot be asked for at all while deterministic is
-    // set -- which silently turns any CPU-vs-CUDA comparison into a comparison
-    // of two different algorithms.
-    auto qm_it = params.find("quant_mode");
-    std::string raw_qm = (qm_it != params.end()) ? qm_it->second : std::string();
-    std::transform(raw_qm.begin(), raw_qm.end(), raw_qm.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    const bool quant_mode_chosen_by_user =
-        (qm_it != params.end() && !raw_qm.empty() && raw_qm != std::string("auto"));
     if (deterministic && quant_incompatible_request != nullptr &&
         !quant_mode_chosen_by_user &&
         ResolvedQuantMode() == QuantMode::kNone) {
@@ -1694,15 +1718,15 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       // quantized CUDA training is deterministic across runs, machines and
       // GPU models; non-quantized training is run-to-run deterministic only
       // with its deterministic histograms (cuda_plan key nonquant_deterministic,
-      // off by default, on under deterministic=true when quant_mode=none is
-      // set explicitly) and not across GPU models. deterministic=true is an
+      // off by default, on under deterministic=true when non-quantized
+      // training is chosen) and not across GPU models. deterministic=true is an
       // explicit opt-in to execution changes for reproducibility, so map it to
       // the near-lossless quantized mode. The tree learner auto-raises the bin
       // count to the finest safe resolution.
       Log::Info("deterministic=true with device_type=cuda: using "
                 "quant_mode=fixedpoint (near-lossless, bit-reproducible across "
-                "runs, machines and GPU models). Set quant_mode explicitly to "
-                "override.");
+                "runs, machines and GPU models). Set use_quantized_grad or "
+                "quant_mode explicitly to override.");
       quant_mode = std::string("fixedpoint");
       use_quantized_grad = true;
       if (quant_bins_from_auto && num_grad_quant_bins == 4) {
@@ -1718,8 +1742,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (tree_growth == std::string("oblivious") && deterministic && ResolvedQuantMode() == QuantMode::kNone &&
         !(tree_mode == std::string("vector_leaf") && num_class > 1)) {
       Log::Fatal("tree_growth=oblivious with device_type=cuda and deterministic=true requires quantized gradients "
-                 "(omit quant_mode or set quant_mode=fixedpoint; explicit quant_mode=none uses non-deterministic "
-                 "floating-point atomics).");
+                 "(omit quant_mode and use_quantized_grad, or set quant_mode=fixedpoint; non-quantized training "
+                 "uses non-deterministic floating-point atomics).");
     }
   }
   if (num_machines > 1 || is_data_based_parallel) {

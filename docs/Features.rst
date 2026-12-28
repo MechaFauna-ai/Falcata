@@ -85,9 +85,9 @@ histograms take whichever construct is expected to be faster for the
 training's shape and precision (plan key ``nonquant_hist_cost``, a measured
 cost rule): the float-atomic kernels or the fixed-point construct, so its
 models can differ in the last bits from run to run. Run-to-run identity on the
-non-quantized path is opt-in: ``deterministic=true`` with ``quant_mode=none``
-(or ``cuda_plan=auto,nonquant_deterministic:on``) always takes the
-deterministic constructs. ``cuda_precision=fp32`` uses single-precision
+non-quantized path is opt-in: ``deterministic=true`` with ``quant_mode=none`` or
+``use_quantized_grad=false`` (or ``cuda_plan=auto,nonquant_deterministic:on``)
+always takes the deterministic constructs. ``cuda_precision=fp32`` uses single-precision
 split-gain math and, where the float-atomic kernels run, float histograms that
 halve global-histogram bandwidth (quality-gated, not bit-identical); with the
 fixed-point construct they stay fp64.

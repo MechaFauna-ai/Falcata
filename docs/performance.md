@@ -730,7 +730,8 @@ histogram traffic compared with double pairs. With `cuda_precision=fp32`, dense
 numeric workloads with a single histogram plane can use this layout when `nonquant_hist_cost` chooses float
 atomics. The fixed-point construct stores fp64 histograms and keeps fp32 gain
 math. It is used when the cost rule selects it or when run-to-run determinism is
-requested with `deterministic=true` and `quant_mode=none`, or with
+requested with `deterministic=true` and `quant_mode=none` (or
+`use_quantized_grad=false`), or with
 `cuda_plan=auto,nonquant_deterministic:on` (section 10v).
 Measured per-tree wins of the float layout at equal-or-better quality (July
 2026, before #122): epsilon-deep −36% time, year −18%, covtype −16%,
