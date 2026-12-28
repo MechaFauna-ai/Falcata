@@ -83,6 +83,18 @@ def test_compressed_and_stacked_ensembles_add_the_offset_once():
     np.testing.assert_allclose(ens.predict(X, offset=2.0), pred + 2.0, rtol=1e-9)
 
 
+@pytest.mark.parametrize("objective", ["regression", "poisson", "binary"])
+def test_a_compressed_ensemble_adds_the_offset(objective):
+    params = {"objective": "poisson"} if objective == "poisson" else {}
+    ens, X = _fit([ModelSpec("gbdt", {**TREE, **params})], "binary" if objective == "binary" else "regression")
+    ens.select("mean")
+    ens.compress("auto")
+    pred, offset = ens.predict(X), np.linspace(-1.0, 1.0, len(X))
+    want = {"regression": pred + offset, "poisson": pred * np.exp(offset)}
+    want["binary"] = 1.0 / (1.0 + np.exp(-(_logit(pred) + offset))) if objective == "binary" else None
+    np.testing.assert_allclose(ens.predict(X, offset=offset), want[objective], rtol=1e-9, atol=1e-9)
+
+
 @pytest.mark.parametrize("params", [{"objective": "poisson"}, {"reg_sqrt": True}], ids=["poisson", "reg_sqrt"])
 def test_members_with_one_link_use_its_scale(params):
     specs = [ModelSpec("m1", {**TREE, **params}), ModelSpec("m2", {**TREE, "num_leaves": 5, **params})]

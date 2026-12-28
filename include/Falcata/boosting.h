@@ -33,9 +33,6 @@ class ObjectiveFunction;
 class Metric;
 struct PredictionEarlyStopInstance;
 
-/*!
-* \brief The interface for Boosting
-*/
 #ifndef FALCATA_OFFSET_HD
 #ifdef __CUDACC__
 #define FALCATA_OFFSET_HD __host__ __device__
@@ -64,6 +61,9 @@ struct OffsetRequest {
   }
 };
 
+/*!
+* \brief The interface for Boosting
+*/
 class FALCATA_EXPORT Boosting {
  public:
   /*! \brief virtual destructor */

@@ -86,6 +86,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `DiverseEnsemble.predict` added `offset` or `exposure` once per member when linear
   trees or other extra members were blended in. It now adds it once, on the link scale of
   the ensemble, and refuses it for members with different links and for rank blends.
+  After `compress()`, `offset` and `exposure` had no effect; they are now applied too.
 - Fixed: `FalcataClassifier.predict` and `predict_proba` (and the Dask classifier) ignored
   `offset` and `exposure`; `Booster.predict` failed with them on device arrays, and for
   random forests it converted the sum of the trees instead of their average.
