@@ -9,6 +9,7 @@
 #include <Falcata/ranger_forest.h>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace Falcata {
@@ -26,7 +27,10 @@ struct BinnedRangerData {
   std::vector<uint8_t> is_categorical;
 };
 
-BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin, int32_t n_threads);
+// ``fit_rows`` (optional, [n_rows]) limits the rows that decide the bin boundaries of numeric features; every row is
+// binned.
+BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin, int32_t n_threads,
+                                   const uint8_t* fit_rows = nullptr);
 
 void SampleTreeRows(const RangerFitInput& input,
                     const RangerParams& params,
@@ -50,6 +54,12 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
                                  const BinnedRangerData& binned,
                                  const std::vector<uint16_t>& inbag_all,
                                  RangerForestModel* model);
+
+// kRangerSplitGeurts (geurts_forest.cpp, cuda/cuda_geurts_forest.cu)
+std::unique_ptr<RangerForestModel> FitGeurtsForestCPU(const RangerFitInput& input, const RangerParams& params);
+#ifdef USE_CUDA
+std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& input, const RangerParams& params);
+#endif
 
 }  // namespace ranger_detail
 }  // namespace Falcata

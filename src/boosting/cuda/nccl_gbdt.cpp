@@ -1020,7 +1020,7 @@ void NCCLGBDT<RF>::Init(
   const ObjectiveFunction* objective_function,
   const std::vector<const Metric*>& training_metrics) {
   feature_parallel_ = gbdt_config->tree_learner == std::string("feature");
-  RF::CheckSamplingConfig(*gbdt_config);
+  RF::CheckSamplingConfig(*gbdt_config, train_data->num_features());
   RF::CheckBreimanConfig(*gbdt_config);
   if (objective_function == nullptr) {
     Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
@@ -1151,7 +1151,7 @@ void NCCLGBDT<GBDT_T>::OnPostResetConfig(const int /*old_drop_seed*/) {}
 
 template <>
 void NCCLGBDT<RF>::OnPostResetConfig(const int /*old_drop_seed*/) {
-  RF::CheckSamplingConfig(*this->config_);
+  RF::CheckSamplingConfig(*this->config_, this->train_data_->num_features());
   RF::CheckBreimanConfig(*this->config_);
   this->shrinkage_rate_ = 1.0;
   this->breiman_stats_cached_ = false;

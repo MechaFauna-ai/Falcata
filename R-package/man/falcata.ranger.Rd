@@ -65,7 +65,8 @@ meaning \code{floor(sqrt(p))}).}
 \item{class.weights}{Optional class weights for classification / probability forests.}
 
 \item{splitrule}{Splitting rule: \code{"variance"}, \code{"gini"}, \code{"extratrees"},
-\code{"hellinger"}, \code{"maxstat"}, \code{"beta"}, or \code{"poisson"}.}
+\code{"hellinger"}, \code{"maxstat"}, \code{"beta"}, \code{"poisson"}, or
+\code{"geurts"} (extra-trees as published and as in scikit-learn).}
 
 \item{num.random.splits}{Number of random splits for \code{splitrule = "extratrees"}.}
 

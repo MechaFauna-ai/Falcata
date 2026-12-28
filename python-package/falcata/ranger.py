@@ -1,19 +1,25 @@
 # coding: utf-8
-"""Native CPU/CUDA ranger-parity Random Forests (probability, quantreg, AIR, 7 split rules, SEs)."""
+"""Native CPU/CUDA forests: ranger-parity random forests and scikit-learn-style extra-trees."""
 
 import ctypes
 import math
+import numbers
+import sys
+import types
 import weakref
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from .basic import _LIB, _safe_call
+from .basic import _LIB, _log_warning, _safe_call
 from .compat import (
     FalcataNotFittedError,
+    _FalcataCheckClassificationTargets,
     _FalcataClassifierBase,
+    _FalcataColumnOr1d,
     _FalcataModelBase,
     _FalcataRegressorBase,
+    _FalcataValidateData,
 )
 
 _TASK_MAP = {
@@ -31,6 +37,7 @@ _SPLIT_RULE_MAP = {
     "maxstat": 4,
     "beta": 5,
     "poisson": 6,
+    "geurts": 7,
 }
 
 _IMP_MAP = {
@@ -72,74 +79,267 @@ def _finalize_ranger(free_fn: Any, box: list) -> None:
             pass
 
 
-def _as_float32_2d(X: Any) -> Tuple[np.ndarray, Optional[List[str]], Optional[np.ndarray]]:
-    """Convert X (ndarray / DataFrame / sparse) to C-contiguous float32 2-D array + feature names + cat flags."""
-    feat_names: Optional[List[str]] = None
-    cat_flags: Optional[np.ndarray] = None
-    if hasattr(X, "columns") and hasattr(X, "dtypes"):
-        feat_names = [str(c) for c in X.columns]
-        cols = []
-        cats = []
-        for c in X.columns:
-            s = X[c]
-            dt = s.dtype
-            if str(dt) == "category" or dt.kind == "O" or str(dt).startswith("string"):
-                codes = s.astype("category").cat.codes.to_numpy(dtype=np.float32)
-                codes = np.where(codes < 0, np.nan, codes).astype(np.float32)
-                cols.append(codes)
-                cats.append(1)
-            else:
-                cols.append(s.to_numpy(dtype=np.float32))
-                cats.append(0)
-        arr = (
-            np.ascontiguousarray(np.column_stack(cols), dtype=np.float32)
-            if cols
-            else np.empty((len(X), 0), dtype=np.float32)
-        )
-        cat_flags = np.asarray(cats, dtype=np.uint8)
-        return arr, feat_names, cat_flags
-    if hasattr(X, "toarray") and hasattr(X, "nnz"):
-        arr = np.ascontiguousarray(X.toarray(), dtype=np.float32)
-    else:
-        raw = np.asarray(X)
-        if np.iscomplexobj(raw):
-            raise ValueError("Complex data is not supported.")
-        if raw.ndim != 2:
-            raise ValueError(f"Expected 2-D array, got shape {raw.shape}.")
-        arr = np.ascontiguousarray(raw, dtype=np.float32)
-    return arr, feat_names, cat_flags
+def _is_category_like(dtype: Any) -> bool:
+    return str(dtype) == "category" or getattr(dtype, "kind", "") == "O" or str(dtype).startswith("str")
 
 
-def _resolve_mtry(mtry: Optional[Union[int, float, str]], n_features: int, is_reg: bool) -> int:
-    if mtry is None or mtry == "sqrt":
-        return max(1, int(math.floor(math.sqrt(n_features))))
-    if mtry == "log2":
-        return max(1, int(math.floor(math.log2(max(2, n_features)))))
-    if isinstance(mtry, float):
-        if not (0.0 < mtry <= 1.0):
-            raise ValueError(f"Float mtry must be in (0, 1], got {mtry}.")
-        return max(1, min(n_features, int(math.floor(mtry * n_features))))
-    iv = int(mtry)
-    if iv <= 0:
-        return max(1, int(math.floor(math.sqrt(n_features))))
-    return min(n_features, iv)
+def _frame_to_float32(X: Any, categories: Dict[int, Any], *, fit: bool) -> Tuple[np.ndarray, List[int]]:
+    """Convert a DataFrame, coding categorical and string columns by ``categories``, which ``fit`` fills in."""
+    cols = []
+    cat_cols = []
+    for i in range(X.shape[1]):
+        s = X.iloc[:, i]
+        if i in categories or (fit and _is_category_like(s.dtype)):
+            s = s.astype("category")
+            if i not in categories:
+                categories[i] = s.cat.categories
+            codes = s.cat.set_categories(categories[i]).cat.codes.to_numpy(dtype=np.float32)
+            cols.append(np.where(codes < 0, np.nan, codes).astype(np.float32))
+            cat_cols.append(i)
+        else:
+            cols.append(s.to_numpy(dtype=np.float32, na_value=np.nan))
+    arr = np.column_stack(cols) if cols else np.empty((len(X), 0), dtype=np.float32)
+    return np.ascontiguousarray(arr, dtype=np.float32), cat_cols
+
+
+def _resolve_max_features(max_features: Optional[Union[int, float, str]], n_features: int, *, default: str) -> int:
+    """Resolve the number of candidate features per split: the one mapping behind ``max_features`` and ranger's ``mtry``.
+
+    ``None`` means ``default``: ``"sqrt"`` in ranger, ``"all"`` in scikit-learn. The core receives the resulting
+    count, so the CPU and CUDA engines cannot resolve it differently.
+    """
+    if max_features is None:
+        max_features = default
+    if isinstance(max_features, str):
+        if max_features == "all":
+            return n_features
+        if max_features == "sqrt":
+            return max(1, int(math.sqrt(n_features)))
+        if max_features == "log2":
+            return max(1, int(math.log2(n_features)))
+    elif isinstance(max_features, numbers.Integral) and not isinstance(max_features, (bool, np.bool_)):
+        if max_features >= 1:
+            return min(n_features, int(max_features))
+        if default == "sqrt":  # ranger's mtry=0: the default
+            return max(1, int(math.sqrt(n_features)))
+    elif isinstance(max_features, numbers.Real) and not isinstance(max_features, (bool, np.bool_)):
+        if 0.0 < max_features <= 1.0:
+            return max(1, int(max_features * n_features))
+    raise ValueError(
+        f"max_features must be 'sqrt', 'log2', None, an int >= 1 or a float in (0, 1], got {max_features!r}."
+    )
+
+
+def _resolve_min_samples(value: Union[int, float], n_samples: int, *, name: str, minimum: int) -> int:
+    """Resolve a row count given as an int or as a fraction of the training rows, as scikit-learn does."""
+    if not isinstance(value, (bool, np.bool_)):
+        if isinstance(value, numbers.Integral) and value >= minimum:
+            return int(value)
+        if isinstance(value, numbers.Real) and not isinstance(value, numbers.Integral) and 0.0 < value <= 1.0:
+            return max(minimum, math.ceil(value * n_samples))
+    raise ValueError(f"{name} must be an int >= {minimum} or a float in (0, 1], got {value!r}.")
+
+
+def _resolve_max_samples(max_samples: Optional[Union[int, float]], n_samples: int) -> Tuple[int, float]:
+    """Resolve the draws per tree to a count (0: none given) and a fraction of the rows with a positive weight."""
+    if max_samples is None:
+        return n_samples, 1.0
+    if not isinstance(max_samples, (bool, np.bool_)):
+        if isinstance(max_samples, numbers.Integral):
+            if 1 <= max_samples <= n_samples:
+                return int(max_samples), 1.0
+        elif isinstance(max_samples, numbers.Real) and 0 < max_samples <= 1:
+            return 0, float(max_samples)
+    raise ValueError(f"max_samples must be None, an int in [1, {n_samples}] or a float in (0, 1], got {max_samples!r}.")
+
+
+def _resolve_seed(random_state: Any) -> int:
+    """Seed of a fit. ``None`` is a fixed seed, as in the other Falcata estimators."""
+    if random_state is None:
+        return 42
+    if isinstance(random_state, np.random.RandomState):
+        return int(random_state.randint(np.iinfo(np.int32).max))
+    if isinstance(random_state, np.random.Generator):
+        return int(random_state.integers(np.iinfo(np.int32).max))
+    return int(random_state)
+
+
+def _resolve_n_jobs(n_jobs: Optional[int]) -> int:
+    return 0 if (n_jobs is None or int(n_jobs) <= 0) else int(n_jobs)
 
 
 class _RangerBase(_FalcataModelBase):
-    """Shared base wrapper around the native CPU/CUDA ranger-parity random forest."""
+    """Shared wrapper around the native CPU/CUDA forest: conversion, validation, prediction and pickling."""
 
-    def _init_handle_state(self) -> None:
-        self._handle_box: list = [None]
-        self._finalizer: Optional[weakref.finalize] = None
+    # what ``max_features=None`` means
+    _default_max_features = "sqrt"
+    # scikit-learn estimator checks that cannot pass, with the reason
+    _xfail_checks: Dict[str, str] = {}
+
+    def _set_handle(self, handle: ctypes.c_void_p) -> None:
+        self._handle_box = [handle]
+        self._finalizer = weakref.finalize(self, _finalize_ranger, _LIB.FLC_RangerForestFree, self._handle_box)
 
     def _close_handle(self) -> None:
-        if hasattr(self, "_finalizer") and self._finalizer is not None:
-            self._finalizer()
-            self._finalizer = None
+        finalizer = self.__dict__.pop("_finalizer", None)
+        if finalizer is not None:
+            finalizer()
+        self.__dict__.pop("_handle_box", None)
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = dict(super().__getstate__() if hasattr(super(), "__getstate__") else self.__dict__)
+        state.pop("_finalizer", None)
+        box = state.pop("_handle_box", None)
+        if box is not None and box[0] is not None:
+            size = ctypes.c_int64(0)
+            _safe_call(_LIB.FLC_RangerForestSaveToBuffer(box[0], ctypes.c_int64(0), ctypes.byref(size), None))
+            buffer = ctypes.create_string_buffer(size.value)
+            _safe_call(_LIB.FLC_RangerForestSaveToBuffer(box[0], size, ctypes.byref(size), buffer))
+            state["_forest_bytes"] = buffer.raw
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        state = dict(state)
+        forest = state.pop("_forest_bytes", None)
+        if hasattr(super(), "__setstate__"):
+            super().__setstate__(state)
+        else:
+            self.__dict__.update(state)
+        if forest is not None:
+            handle = ctypes.c_void_p()
+            _safe_call(_LIB.FLC_RangerForestLoadFromBuffer(forest, ctypes.c_int64(len(forest)), ctypes.byref(handle)))
+            self._set_handle(handle)
+
+    def __sklearn_is_fitted__(self) -> bool:
+        return self.__dict__.get("_handle_box") is not None
+
+    def _more_tags(self) -> Dict[str, Any]:
+        return {"allow_nan": True, "X_types": ["2darray", "sparse", "1dlabels"], "_xfail_checks": self._xfail_checks}
+
+    def __sklearn_tags__(self) -> Any:
+        tags = super().__sklearn_tags__()
+        tags.input_tags.allow_nan = True
+        tags.input_tags.sparse = True
+        return tags
+
+    def _to_float32(self, X: Any, *, fit: bool) -> Tuple[np.ndarray, List[int]]:
+        """Validate ``X`` and convert it to the row-major float32 the core reads, plus its categorical columns.
+
+        Categorical and string columns of a DataFrame keep the codes they had in ``fit()``; a category that is new at
+        prediction time becomes a missing value.
+        """
+        if hasattr(X, "columns") and hasattr(X, "dtypes"):
+            if fit:
+                self._categories: Dict[int, Any] = {}
+            if (fit and any(_is_category_like(d) for d in X.dtypes)) or (not fit and self._categories):
+                names = np.asarray([str(c) for c in X.columns], dtype=object)
+                if fit:
+                    self.n_features_in_ = len(names)
+                    self.feature_names_in_ = names
+                elif len(names) != self.n_features_in_ or list(names) != list(self.feature_names_in_):
+                    raise ValueError(
+                        f"X has the columns {list(names)}, but {type(self).__name__} is expecting "
+                        f"{list(self.feature_names_in_)}."
+                    )
+                arr, cat_cols = _frame_to_float32(X, self._categories, fit=fit)
+                if np.isinf(arr).any():
+                    raise ValueError("Input X contains infinity.")
+                return arr, cat_cols
+        elif fit:
+            self._categories = {}
+        columns = getattr(X, "columns", None)
+        if _FalcataValidateData is not None:  # scikit-learn is optional
+            X = _FalcataValidateData(
+                self, X, accept_sparse="csr", ensure_all_finite="allow-nan", reset=fit, dtype=np.float32, order="C"
+            )
+        if hasattr(X, "toarray"):
+            X = X.toarray()
+        if np.iscomplexobj(X):
+            raise ValueError("Complex data not supported.")
+        arr = np.ascontiguousarray(X, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+            raise ValueError(f"X must be a non-empty 2-D array, got shape {np.shape(X)}.")
+        if np.isinf(arr).any():
+            raise ValueError("Input X contains infinity or a value too large for dtype('float32').")
+        if fit:
+            self.n_features_in_ = arr.shape[1]
+            if columns is not None and all(isinstance(c, str) for c in columns):
+                self.feature_names_in_ = np.asarray(columns, dtype=object)
+        elif arr.shape[1] != self.n_features_in_:
+            raise ValueError(
+                f"X has {arr.shape[1]} features, but {type(self).__name__} is expecting {self.n_features_in_} "
+                "features as input."
+            )
+        return arr, []
+
+    @property
+    def _n_features(self) -> int:
+        # read by the validate_data() stand-in for scikit-learn < 1.6
+        return self.n_features_in_
+
+    def _prepare_fit(self, X: Any, y: Any) -> Tuple[np.ndarray, List[int], np.ndarray]:
+        if y is None:
+            raise ValueError(f"{type(self).__name__} requires y to be passed, but the target y is None.")
+        # forget the old forest first: a refit that fails below must not leave it with new column metadata
+        self._close_handle()
+        self.__dict__.pop("feature_names_in_", None)
+        X_f32, cat_cols = self._to_float32(X, fit=True)
+        if _FalcataColumnOr1d is not None:
+            y_1d = _FalcataColumnOr1d(y, warn=True)
+        else:
+            y_1d = np.asarray(y)
+            if y_1d.ndim == 2 and y_1d.shape[1] == 1:
+                y_1d = y_1d.ravel()
+            if y_1d.ndim != 1:
+                raise ValueError(f"y should be a 1d array, got an array of shape {y_1d.shape} instead.")
+        if len(y_1d) != len(X_f32):
+            raise ValueError(f"X has {len(X_f32)} rows but y has {len(y_1d)}.")
+        return X_f32, cat_cols, y_1d
+
+    @staticmethod
+    def _check_row_weights(values: Any, n_rows: int) -> np.ndarray:
+        arr = np.asarray(values, dtype=np.float64)
+        if arr.ndim != 1:
+            raise ValueError(f"Sample weights must be 1D array or scalar, got shape {arr.shape}.")
+        if arr.shape[0] != n_rows:
+            raise ValueError(f"sample_weight.shape == {arr.shape}, expected {(n_rows,)}!")
+        if np.any(arr < 0) or not np.isfinite(arr).all():
+            raise ValueError("sample_weight must be finite and non-negative.")
+        if not np.any(arr > 0):
+            raise ValueError("sample_weight must have at least one positive value; all are zero.")
+        return arr
+
+    def _encode_classes(self, y: np.ndarray) -> np.ndarray:
+        if _FalcataCheckClassificationTargets is not None:
+            _FalcataCheckClassificationTargets(y)
+        self.classes_, y_idx = np.unique(y, return_inverse=True)
+        self.n_classes_ = int(len(self.classes_))
+        return y_idx.ravel()
+
+    def _resolve_class_weight(
+        self, class_weight: Any, y_idx: np.ndarray, sample_weight: Optional[Any] = None
+    ) -> Optional[Any]:
+        if isinstance(class_weight, str):
+            if class_weight != "balanced":
+                raise ValueError(f"Unsupported class_weight string {class_weight!r}; expected 'balanced'.")
+            if sample_weight is not None:
+                counts = np.bincount(
+                    y_idx, weights=np.asarray(sample_weight, dtype=np.float64), minlength=self.n_classes_
+                )
+                return np.divide(counts.sum(), counts * self.n_classes_, out=np.zeros_like(counts), where=counts > 0)
+            counts = np.bincount(y_idx, minlength=self.n_classes_).astype(np.float64)
+            return (float(len(y_idx)) / (float(self.n_classes_) * np.maximum(counts, 1.0))).tolist()
+        return class_weight
+
+    def _class_weight_array(self, class_weights: Any) -> np.ndarray:
+        if isinstance(class_weights, dict):
+            return np.array([float(class_weights.get(c, 1.0)) for c in self.classes_], dtype=np.float64)
+        return np.asarray(class_weights, dtype=np.float64)
 
     def _fit_core(
         self,
-        X: Any,
+        X_f32: np.ndarray,
+        cat_cols: List[int],
         y: Any,
         *,
         task_type: str,
@@ -171,16 +371,15 @@ class _RangerBase(_FalcataModelBase):
         always_split_variables: Optional[Sequence[Union[int, str]]],
         categorical_features: Optional[Sequence[Union[int, str]]],
         classes: Optional[np.ndarray] = None,
+        min_bucket: int = 1,
+        min_weight_fraction: float = 0.0,
+        num_draws: int = 0,
+        sample_weights: Optional[np.ndarray] = None,
     ) -> "_RangerBase":
         self._close_handle()
-        self._init_handle_state()
-
-        X_f32, feat_names, df_cat_flags = _as_float32_2d(X)
         n_rows, n_features = X_f32.shape
-        if n_rows <= 0 or n_features <= 0:
-            raise ValueError(f"X must be non-empty 2-D array, got shape {X_f32.shape}.")
-        if np.isinf(X_f32).any():
-            raise ValueError("Input X contains infinity.")
+        names = getattr(self, "feature_names_in_", None)
+        feat_names = None if names is None else list(names)
 
         y_arr = np.asarray(y, dtype=np.float32).ravel()
         if y_arr.shape[0] != n_rows:
@@ -189,9 +388,8 @@ class _RangerBase(_FalcataModelBase):
             raise ValueError("y contains NaN or infinity.")
 
         is_reg = task_type == "regression"
-        num_classes = 1 if is_reg else int(len(classes)) if classes is not None else int(np.max(y_arr)) + 1
-        if not is_reg and num_classes < 2:
-            raise ValueError("Classification/probability forest requires at least 2 classes.")
+        n_labels = 1 if is_reg else int(len(classes)) if classes is not None else int(np.max(y_arr)) + 1
+        num_classes = 1 if is_reg else max(2, n_labels)  # the core gets an empty second class for a single one
 
         task_code = _TASK_MAP[task_type]
         if split_rule not in _SPLIT_RULE_MAP:
@@ -201,30 +399,32 @@ class _RangerBase(_FalcataModelBase):
         fac_code = _FACTOR_MAP[respect_unordered_factors]
         dev_code = _DEVICE_MAP[device]
 
-        eff_mtry = _resolve_mtry(mtry, n_features, is_reg)
+        eff_mtry = _resolve_max_features(mtry, n_features, default=self._default_max_features)
         eff_max_depth = 0 if (max_depth is None or int(max_depth) <= 0) else int(max_depth)
 
-        # Case weights.
-        cw_ptr = None
+        # Case weights are drawing probabilities, sample weights enter the split score and the leaves.
+        float_ptr = ctypes.POINTER(ctypes.c_float)
         cw_arr = None
         if case_weights is not None:
-            cw_arr = np.ascontiguousarray(case_weights, dtype=np.float32).ravel()
-            if cw_arr.shape[0] != n_rows:
-                raise ValueError(f"case_weights length {cw_arr.shape[0]} != n_rows {n_rows}.")
-            if np.any(cw_arr < 0) or not np.isfinite(cw_arr).all():
-                raise ValueError("case_weights must be finite and non-negative.")
-            cw_ptr = cw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            cw_arr = np.ascontiguousarray(self._check_row_weights(case_weights, n_rows), dtype=np.float32)
+            self._check_row_weights(cw_arr, n_rows)  # single precision can overflow
+        sw_arr = None
+        if sample_weights is not None:
+            sw_arr = np.ascontiguousarray(self._check_row_weights(sample_weights, n_rows))
+        cw_ptr = None if cw_arr is None else cw_arr.ctypes.data_as(float_ptr)
+        sw_ptr = None if sw_arr is None else sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
         # Class weights.
         clw_ptr = None
         clw_arr = None
         if class_weights is not None and not is_reg:
             if isinstance(class_weights, dict) and classes is not None:
-                clw_arr = np.array([float(class_weights.get(c, 1.0)) for c in classes], dtype=np.float64)
+                clw_arr = self._class_weight_array(class_weights)
             else:
                 clw_arr = np.ascontiguousarray(class_weights, dtype=np.float64).ravel()
-                if clw_arr.shape[0] != num_classes:
-                    raise ValueError(f"class_weights length {clw_arr.shape[0]} != num_classes {num_classes}.")
+                if clw_arr.shape[0] != n_labels:
+                    raise ValueError(f"class_weights length {clw_arr.shape[0]} != num_classes {n_labels}.")
+            clw_arr = np.append(clw_arr, np.ones(num_classes - n_labels))
             clw_ptr = clw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
 
         # Sample fraction (scalar or per-class vector).
@@ -236,12 +436,13 @@ class _RangerBase(_FalcataModelBase):
                 raise ValueError(f"sample_fraction must be in (0, 1], got {scalar_sf}.")
         else:
             pcsf_arr = np.ascontiguousarray(sample_fraction, dtype=np.float64).ravel()
-            if is_reg or pcsf_arr.shape[0] != num_classes:
+            if is_reg or pcsf_arr.shape[0] != n_labels:
                 raise ValueError(
-                    f"Vector sample_fraction is only valid for classification with length num_classes={num_classes}."
+                    f"Vector sample_fraction is only valid for classification with length num_classes={n_labels}."
                 )
+            pcsf_arr = np.append(pcsf_arr, np.ones(num_classes - n_labels))
             pcsf_ptr = pcsf_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-            scalar_sf = float(np.mean(pcsf_arr))
+            scalar_sf = float(np.mean(pcsf_arr[:n_labels]))
 
         # Split select weights (1-D [p] or 2-D [num_trees, p]).
         ssw_ptr = None
@@ -283,7 +484,8 @@ class _RangerBase(_FalcataModelBase):
             n_asv = int(asv_arr.shape[0])
 
         # Categorical feature flags.
-        cat_arr = df_cat_flags.copy() if df_cat_flags is not None else np.zeros(n_features, dtype=np.uint8)
+        cat_arr = np.zeros(n_features, dtype=np.uint8)
+        cat_arr[cat_cols] = 1
         if categorical_features is not None:
             for v in categorical_features:
                 if isinstance(v, str):
@@ -296,7 +498,7 @@ class _RangerBase(_FalcataModelBase):
 
         handle = ctypes.c_void_p()
         _safe_call(
-            _LIB.FLC_RangerForestFit(
+            _LIB.FLC_RangerForestFitEx(
                 X_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                 ctypes.c_int32(n_rows),
@@ -307,6 +509,9 @@ class _RangerBase(_FalcataModelBase):
                 ctypes.c_int32(int(num_trees)),
                 ctypes.c_int32(eff_mtry),
                 ctypes.c_int32(int(min_node_size)),
+                ctypes.c_int32(int(min_bucket)),
+                ctypes.c_double(float(min_weight_fraction)),
+                ctypes.c_int32(int(num_draws)),
                 ctypes.c_int32(eff_max_depth),
                 ctypes.c_int32(int(max_bin)),
                 ctypes.c_int32(1 if replace else 0),
@@ -326,6 +531,7 @@ class _RangerBase(_FalcataModelBase):
                 ctypes.c_int32(dev_code),
                 ctypes.c_int32(int(gpu_device_id)),
                 cw_ptr,
+                sw_ptr,
                 clw_ptr,
                 pcsf_ptr,
                 ssw_ptr,
@@ -336,8 +542,7 @@ class _RangerBase(_FalcataModelBase):
                 ctypes.byref(handle),
             )
         )
-        self._handle_box[0] = handle
-        self._finalizer = weakref.finalize(self, _finalize_ranger, _LIB.FLC_RangerForestFree, self._handle_box)
+        self._set_handle(handle)
 
         # Read metadata and outputs back into standard attributes.
         out_n = ctypes.c_int32(0)
@@ -358,11 +563,9 @@ class _RangerBase(_FalcataModelBase):
             )
         )
 
-        self.n_features_in_ = int(out_p.value)
-        if feat_names is not None:
-            self.feature_names_in_ = np.asarray(feat_names, dtype=object)
         self._n_rows_fit = int(out_n.value)
         self._num_classes_fit = int(out_c.value)
+        self._n_labels_fit = n_labels
         self._num_trees_fit = int(out_t.value)
         self._task_type_fit = task_type
         self.used_cuda_ = bool(out_cuda.value != 0)
@@ -386,7 +589,7 @@ class _RangerBase(_FalcataModelBase):
             )
         )
 
-        self.oob_predictions_ = oob_preds.ravel() if is_reg else oob_preds
+        self.oob_predictions_ = oob_preds.ravel() if is_reg else oob_preds[:, :n_labels]
         self.variable_importance_ = imp_raw
         self.feature_importances_ = imp_norm
         self.local_importance_ = loc_imp
@@ -394,7 +597,7 @@ class _RangerBase(_FalcataModelBase):
         return self
 
     def _require_fitted(self) -> ctypes.c_void_p:
-        if not hasattr(self, "_handle_box") or self._handle_box[0] is None:
+        if not self.__sklearn_is_fitted__():
             raise FalcataNotFittedError("This forest instance is not fitted yet. Call 'fit' first.")
         return self._handle_box[0]
 
@@ -402,11 +605,7 @@ class _RangerBase(_FalcataModelBase):
         self, X: Any, *, se: Optional[str] = None, num_threads: int = 0
     ) -> Tuple[np.ndarray, Optional[np.ndarray]]:
         handle = self._require_fitted()
-        X_f32, _, _ = _as_float32_2d(X)
-        if X_f32.shape[1] != self.n_features_in_:
-            raise ValueError(f"X has {X_f32.shape[1]} features, expected {self.n_features_in_}.")
-        if np.isinf(X_f32).any():
-            raise ValueError("Input X contains infinity.")
+        X_f32, _ = self._to_float32(X, fit=False)
         n_test = X_f32.shape[0]
         se_code = _SE_MAP[se]
         is_reg = self._task_type_fit == "regression"
@@ -426,14 +625,13 @@ class _RangerBase(_FalcataModelBase):
         )
         if is_reg:
             return preds.ravel(), (se_out.ravel() if se_out is not None else None)
-        return preds, se_out
+        n_labels = self._n_labels_fit
+        return preds[:, :n_labels], (se_out[:, :n_labels] if se_out is not None else None)
 
     def apply(self, X: Any, num_threads: int = 0) -> np.ndarray:
         """Return terminal node IDs of shape ``(n_samples, num_trees)`` (matches ``predict(..., type='terminalNodes')``)."""
         handle = self._require_fitted()
-        X_f32, _, _ = _as_float32_2d(X)
-        if X_f32.shape[1] != self.n_features_in_:
-            raise ValueError(f"X has {X_f32.shape[1]} features, expected {self.n_features_in_}.")
+        X_f32, _ = self._to_float32(X, fit=False)
         n_test = X_f32.shape[0]
         nodes = np.empty((n_test, self._num_trees_fit), dtype=np.int32)
         _safe_call(
@@ -502,12 +700,47 @@ class _RangerBase(_FalcataModelBase):
             "is_categorical_split": iscat.astype(bool),
             "terminal": left < 0,
             "leaf_count": lcnt,
-            "prediction": vals.ravel() if is_reg else vals,
+            "prediction": vals.ravel() if is_reg else vals[:, : self._n_labels_fit],
         }
 
 
-class FalcataRandomForestRegressor(_RangerBase, _FalcataRegressorBase):
-    """Scikit-learn-compatible Random Forest Regressor with full ``ranger`` feature parity (CPU & CUDA)."""
+class _RandomForestBase(_RangerBase):
+    """What the two ranger-style random forests share."""
+
+    _xfail_checks = dict.fromkeys(
+        ("check_sample_weight_equivalence_on_dense_data", "check_sample_weight_equivalence_on_sparse_data"),
+        "as in ranger, a sample weight is the probability of drawing the row, not a repeat count",
+    )
+
+    def _warn_if_weights_unused(self, sample_weight: Optional[np.ndarray]) -> None:
+        # the weights are drawing probabilities: without a draw they do nothing, except that 0 leaves a row out
+        full_sample = isinstance(self.max_samples, (int, float)) and self.max_samples == 1.0
+        if sample_weight is not None and not self.bootstrap and full_sample:
+            positive = np.asarray(sample_weight, dtype=np.float64)
+            positive = positive[positive > 0]
+            if len(positive) > 0 and positive.min() != positive.max():
+                _log_warning(
+                    f"{type(self).__name__} uses sample_weight as drawing probabilities, so it has no effect with "
+                    "bootstrap=False and max_samples=1.0."
+                )
+
+
+class FalcataRandomForestRegressor(_FalcataRegressorBase, _RandomForestBase):
+    """Random forest regressor with the parameters and rules of R's ``ranger`` (CPU & CUDA).
+
+    The parameters follow R's ``ranger``, not scikit-learn, where the two differ:
+
+    - Defaults are ranger's: 500 trees, ``max_features="sqrt"`` and ``min_samples_leaf=5``.
+    - ``min_samples_leaf`` is ranger's ``min.node.size``: nodes smaller than this are not split. A leaf can be smaller.
+      scikit-learn calls this ``min_samples_split``.
+    - ``max_features=None`` means ``"sqrt"``; pass ``1.0`` for all features.
+    - ``max_samples`` is a fraction of the rows, and ``1.0`` (the default) draws as many rows as there are.
+    - ``sample_weight`` in ``fit()`` sets the probability of drawing a row into a tree, as in scikit-learn since 1.9. It
+      does not weight the split score or the leaf values, so it does nothing with ``bootstrap=False``.
+    - When every feature drawn at a node is constant there, the node becomes a leaf; scikit-learn draws again.
+
+    ``FalcataExtraTreesRegressor`` follows scikit-learn on all of these.
+    """
 
     def __init__(
         self,
@@ -571,14 +804,12 @@ class FalcataRandomForestRegressor(_RangerBase, _FalcataRegressorBase):
         sample_weight: Optional[np.ndarray] = None,
     ) -> "FalcataRandomForestRegressor":
         """Fit the random forest regressor on ``(X, y)``."""
-        y_arr = np.asarray(y)
-        if y_arr.ndim > 1 and not (y_arr.ndim == 2 and y_arr.shape[1] == 1):
-            raise ValueError(f"Expected 1-D target y, got shape {y_arr.shape}.")
-        seed = 42 if self.random_state is None else int(self.random_state)
-        n_thr = 0 if (self.n_jobs is None or int(self.n_jobs) <= 0) else int(self.n_jobs)
+        X_f32, cat_cols, y_1d = self._prepare_fit(X, y)
+        self._warn_if_weights_unused(sample_weight)
         self._fit_core(
-            X,
-            y_arr.ravel(),
+            X_f32,
+            cat_cols,
+            y_1d,
             task_type="regression",
             split_rule=self.split_rule,
             num_trees=self.n_estimators,
@@ -598,8 +829,8 @@ class FalcataRandomForestRegressor(_RangerBase, _FalcataRegressorBase):
             keep_inbag=self.keep_inbag,
             holdout=self.holdout,
             respect_unordered_factors=self.respect_unordered_factors,
-            seed=seed,
-            num_threads=n_thr,
+            seed=_resolve_seed(self.random_state),
+            num_threads=_resolve_n_jobs(self.n_jobs),
             device=self.device,
             gpu_device_id=self.gpu_device_id,
             case_weights=sample_weight,
@@ -612,7 +843,7 @@ class FalcataRandomForestRegressor(_RangerBase, _FalcataRegressorBase):
 
     def predict(self, X: Any, *, se: Optional[str] = None) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
         """Predict regression targets (and optional jackknife/infjack standard errors)."""
-        n_thr = 0 if (self.n_jobs is None or int(self.n_jobs) <= 0) else int(self.n_jobs)
+        n_thr = _resolve_n_jobs(self.n_jobs)
         preds, se_arr = self._predict_raw(X, se=se, num_threads=n_thr)
         if se is not None and se != "none":
             assert se_arr is not None
@@ -622,12 +853,10 @@ class FalcataRandomForestRegressor(_RangerBase, _FalcataRegressorBase):
     def predict_quantiles(self, X: Any, quantiles: Sequence[float] = (0.1, 0.5, 0.9)) -> np.ndarray:
         """Predict conditional quantiles of shape ``(n_samples, len(quantiles))`` (requires ``quantreg=True``)."""
         handle = self._require_fitted()
-        X_f32, _, _ = _as_float32_2d(X)
-        if X_f32.shape[1] != self.n_features_in_:
-            raise ValueError(f"X has {X_f32.shape[1]} features, expected {self.n_features_in_}.")
+        X_f32, _ = self._to_float32(X, fit=False)
         q_arr = np.ascontiguousarray(quantiles, dtype=np.float64).ravel()
         out = np.empty((X_f32.shape[0], q_arr.shape[0]), dtype=np.float64)
-        n_thr = 0 if (self.n_jobs is None or int(self.n_jobs) <= 0) else int(self.n_jobs)
+        n_thr = _resolve_n_jobs(self.n_jobs)
         _safe_call(
             _LIB.FLC_RangerForestPredictQuantiles(
                 handle,
@@ -642,8 +871,22 @@ class FalcataRandomForestRegressor(_RangerBase, _FalcataRegressorBase):
         return out
 
 
-class FalcataRandomForestClassifier(_RangerBase, _FalcataClassifierBase):
-    """Scikit-learn-compatible Random Forest & Probability Forest Classifier with ``ranger`` parity (CPU & CUDA)."""
+class FalcataRandomForestClassifier(_FalcataClassifierBase, _RandomForestBase):
+    """Random forest or probability forest classifier with the parameters and rules of R's ``ranger`` (CPU & CUDA).
+
+    The parameters follow R's ``ranger``, not scikit-learn, where the two differ:
+
+    - Defaults are ranger's: 500 trees.
+    - ``min_samples_leaf`` is ranger's ``min.node.size``: nodes smaller than this are not split. A leaf can be smaller.
+      scikit-learn calls this ``min_samples_split``.
+    - ``max_features=None`` means ``"sqrt"``; pass ``1.0`` for all features.
+    - ``max_samples`` is a fraction of the rows, and ``1.0`` (the default) draws as many rows as there are.
+    - ``sample_weight`` in ``fit()`` sets the probability of drawing a row into a tree, as in scikit-learn since 1.9. It
+      does not weight the split score or the leaf values, so it does nothing with ``bootstrap=False``.
+    - When every feature drawn at a node is constant there, the node becomes a leaf; scikit-learn draws again.
+
+    ``FalcataExtraTreesClassifier`` follows scikit-learn on all of these.
+    """
 
     def __init__(
         self,
@@ -705,28 +948,13 @@ class FalcataRandomForestClassifier(_RangerBase, _FalcataClassifierBase):
         sample_weight: Optional[np.ndarray] = None,
     ) -> "FalcataRandomForestClassifier":
         """Fit the random forest or probability forest classifier on ``(X, y)``."""
-        y_raw = np.asarray(y)
-        if y_raw.ndim > 1 and not (y_raw.ndim == 2 and y_raw.shape[1] == 1):
-            raise ValueError(f"Expected 1-D target y, got shape {y_raw.shape}.")
-        y_1d = y_raw.ravel()
-        classes, y_idx = np.unique(y_1d, return_inverse=True)
-        self.classes_ = classes
-        self.n_classes_ = int(len(classes))
-
-        eff_cw: Optional[Union[Sequence[float], Dict[Any, float]]] = None
-        if isinstance(self.class_weight, str):
-            if self.class_weight != "balanced":
-                raise ValueError(f"Unsupported class_weight string {self.class_weight!r}; expected 'balanced'.")
-            counts = np.bincount(y_idx, minlength=self.n_classes_).astype(np.float64)
-            eff_cw = (float(len(y_idx)) / (float(self.n_classes_) * np.maximum(counts, 1.0))).tolist()
-        elif self.class_weight is not None:
-            eff_cw = self.class_weight
-
-        seed = 42 if self.random_state is None else int(self.random_state)
-        n_thr = 0 if (self.n_jobs is None or int(self.n_jobs) <= 0) else int(self.n_jobs)
+        X_f32, cat_cols, y_1d = self._prepare_fit(X, y)
+        y_idx = self._encode_classes(y_1d)
+        self._warn_if_weights_unused(sample_weight)
         eff_min_leaf = max(1, int(self.min_samples_leaf))
         self._fit_core(
-            X,
+            X_f32,
+            cat_cols,
             y_idx.astype(np.float32),
             task_type="probability" if self.probability else "classification",
             split_rule=self.split_rule,
@@ -747,22 +975,22 @@ class FalcataRandomForestClassifier(_RangerBase, _FalcataClassifierBase):
             keep_inbag=self.keep_inbag,
             holdout=self.holdout,
             respect_unordered_factors=self.respect_unordered_factors,
-            seed=seed,
-            num_threads=n_thr,
+            seed=_resolve_seed(self.random_state),
+            num_threads=_resolve_n_jobs(self.n_jobs),
             device=self.device,
             gpu_device_id=self.gpu_device_id,
             case_weights=sample_weight,
-            class_weights=eff_cw,
+            class_weights=self._resolve_class_weight(self.class_weight, y_idx),
             split_select_weights=self.split_select_weights,
             always_split_variables=self.always_split_variables,
             categorical_features=self.categorical_features,
-            classes=classes,
+            classes=self.classes_,
         )
         return self
 
     def predict_proba(self, X: Any, *, se: Optional[str] = None) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
         """Predict class probabilities (and optional jackknife/infjack standard errors)."""
-        n_thr = 0 if (self.n_jobs is None or int(self.n_jobs) <= 0) else int(self.n_jobs)
+        n_thr = _resolve_n_jobs(self.n_jobs)
         probs, se_arr = self._predict_raw(X, se=se, num_threads=n_thr)
         if se is not None and se != "none":
             assert se_arr is not None
@@ -774,6 +1002,245 @@ class FalcataRandomForestClassifier(_RangerBase, _FalcataClassifierBase):
         probs = self.predict_proba(X)
         assert isinstance(probs, np.ndarray)
         return self.classes_[np.argmax(probs, axis=1)]
+
+
+class _ExtraTreesBase(_RangerBase):
+    """Extra-trees as in scikit-learn, on the core's ``geurts`` split rule."""
+
+    _default_max_features = "all"
+
+    def _fit_extra_trees(self, X: Any, y: Any, sample_weight: Any, *, classifier: bool) -> None:
+        X_f32, _, y_1d = self._prepare_fit(X, y)
+        n_rows = len(X_f32)
+        class_weights = None
+        if classifier:
+            y_1d = self._encode_classes(y_1d)
+            if sample_weight is not None:
+                sample_weight = self._check_row_weights(sample_weight, n_rows)
+            relative = None if sample_weight is None else sample_weight / sample_weight.max()
+            class_weights = self._resolve_class_weight(self.class_weight, y_1d, relative)
+            if class_weights is not None and sample_weight is not None:
+                # multiply in double precision: a class of tiny weights can have a huge class weight
+                sample_weight = sample_weight * self._class_weight_array(class_weights)[y_1d]
+                class_weights = None
+        if not isinstance(self.n_estimators, numbers.Integral) or self.n_estimators < 1:
+            raise ValueError(f"n_estimators must be an int >= 1, got {self.n_estimators!r}.")
+        if self.max_depth is not None and self.max_depth < 1:
+            raise ValueError(f"max_depth must be None or an int >= 1, got {self.max_depth!r}.")
+        if not 0.0 <= self.min_weight_fraction_leaf <= 0.5:
+            raise ValueError(f"min_weight_fraction_leaf must be in [0, 0.5], got {self.min_weight_fraction_leaf!r}.")
+        if self.max_samples is not None and not self.bootstrap:
+            raise ValueError("max_samples needs bootstrap=True: without a bootstrap every tree sees every row.")
+        # a fraction refers to the rows the core can draw, a count is exact
+        num_draws, fraction = _resolve_max_samples(self.max_samples, n_rows) if self.bootstrap else (0, 1.0)
+        self._fit_core(
+            X_f32,
+            [],  # the rule splits categories by code, like numbers
+            y_1d,
+            task_type="probability" if classifier else "regression",
+            split_rule="geurts",
+            num_trees=int(self.n_estimators),
+            mtry=self.max_features,
+            min_node_size=_resolve_min_samples(self.min_samples_split, n_rows, name="min_samples_split", minimum=2),
+            min_bucket=_resolve_min_samples(self.min_samples_leaf, n_rows, name="min_samples_leaf", minimum=1),
+            min_weight_fraction=self.min_weight_fraction_leaf,
+            num_draws=num_draws,
+            max_depth=self.max_depth,
+            max_bin=self.max_bin,
+            replace=self.bootstrap,
+            sample_fraction=fraction,
+            num_random_splits=1,
+            alpha=0.5,
+            minprop=0.1,
+            importance="impurity",
+            scale_permutation_importance=False,
+            local_importance=False,
+            quantreg=False,
+            keep_inbag=False,
+            holdout=False,
+            respect_unordered_factors="ignore",
+            seed=_resolve_seed(self.random_state),
+            num_threads=_resolve_n_jobs(self.n_jobs),
+            device=self.device,
+            gpu_device_id=self.gpu_device_id,
+            case_weights=None,
+            sample_weights=sample_weight,
+            class_weights=class_weights,
+            split_select_weights=None,
+            always_split_variables=None,
+            categorical_features=None,
+            classes=self.classes_ if classifier else None,
+        )
+
+
+_EXTRA_TREES_DOC = """Extremely randomized trees {kind} with scikit-learn's parameters and defaults (CPU & CUDA).
+
+    A replacement for ``sklearn.ensemble.ExtraTrees{cls}``. Every tree sees every row; at each node, each of
+    ``max_features`` random features gets one random threshold, and the best of these splits is taken. The CPU and CUDA
+    engines draw the same random numbers and give the same model.
+
+    Parameters
+    ----------
+    n_estimators : int, optional (default=100)
+        Number of trees.
+    max_depth : int or None, optional (default=None)
+        Maximum depth of a tree. ``None``: no limit.
+    min_samples_split : int or float, optional (default=2)
+        Smallest number of rows a node needs to be split. A float is a fraction of the training rows.
+    min_samples_leaf : int or float, optional (default=1)
+        Smallest number of rows in a leaf. A float is a fraction of the training rows.
+    min_weight_fraction_leaf : float, optional (default=0.0)
+        Smallest share of the tree's total row weight in a leaf, at most 0.5.
+    max_features : "sqrt", "log2", int, float or None, optional (default={max_features})
+        Number of features tried at each split, resolved in ``fit()`` against the number of columns. A float is a
+        fraction of the columns, ``None`` means all of them. If every tried feature is constant in the node, more are
+        drawn until one is not.
+    bootstrap : bool, optional (default=False)
+        Draw the rows of each tree with replacement. ``oob_predictions_`` and ``oob_prediction_error_`` are NaN without
+        it.
+    max_samples : int, float or None, optional (default=None)
+        With ``bootstrap=True``, the number of rows drawn for each tree; a float is a fraction of the rows with a
+        positive weight. ``None``: as many as ``X`` has.
+{class_weight}    max_bin : int, optional (default=254)
+        Number of histogram bins per feature, at most 254.
+    random_state : int, RandomState, Generator or None, optional (default=None)
+        Seed. ``None`` is a fixed seed, as in the other Falcata estimators; scikit-learn draws a new one.
+    n_jobs : int or None, optional (default=None)
+        Number of CPU threads. ``None`` and values below 1 use all of them.
+    device : str, optional (default="auto")
+        ``"cpu"``, ``"cuda"``, or ``"auto"`` for CUDA when it is available. Prediction runs on the CPU.
+    gpu_device_id : int, optional (default=0)
+        CUDA device to train on.
+
+    Note
+    ----
+    Differences from scikit-learn:
+
+    - Features are binned first. A threshold is drawn uniformly between the smallest and the largest value of the
+      feature in the node, as in scikit-learn, and then moved to the nearest edge between two bins. A feature with at
+      most ``max_bin`` distinct values loses nothing. Otherwise rows in the same bin are never separated on that
+      feature, and a node whose rows share one bin treats the feature as constant.
+    - Missing values are supported; at each split both directions are tried and the better one is kept, where
+      scikit-learn picks one at random.
+    - With ``bootstrap=True``, ``sample_weight`` still weights the split score and the leaves; since scikit-learn 1.9 it
+      sets the probability of drawing a row there. A weight below roughly 1e-9 of the largest counts as that much.
+    - Categorical and string columns of a DataFrame are split by category code.
+    - Targets are stored in single precision, and only one target is supported.
+    - ``criterion``, ``max_leaf_nodes``, ``min_impurity_decrease``, ``ccp_alpha``,
+      ``monotonic_cst``, ``oob_score``, ``warm_start`` and ``class_weight="balanced_subsample"`` are not available. The
+      criterion is {criterion}.
+    """
+
+
+class FalcataExtraTreesRegressor(_FalcataRegressorBase, _ExtraTreesBase):
+    """Extremely randomized trees regressor."""
+
+    def __init__(
+        self,
+        n_estimators: int = 100,
+        *,
+        max_depth: Optional[int] = None,
+        min_samples_split: Union[int, float] = 2,
+        min_samples_leaf: Union[int, float] = 1,
+        min_weight_fraction_leaf: float = 0.0,
+        max_features: Optional[Union[int, float, str]] = 1.0,
+        bootstrap: bool = False,
+        max_samples: Optional[Union[int, float]] = None,
+        max_bin: int = 254,
+        random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
+        n_jobs: Optional[int] = None,
+        device: str = "auto",
+        gpu_device_id: int = 0,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.min_samples_leaf = min_samples_leaf
+        self.min_weight_fraction_leaf = min_weight_fraction_leaf
+        self.max_features = max_features
+        self.bootstrap = bootstrap
+        self.max_samples = max_samples
+        self.max_bin = max_bin
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+        self.device = device
+        self.gpu_device_id = gpu_device_id
+
+    def fit(self, X: Any, y: Any, sample_weight: Optional[np.ndarray] = None) -> "FalcataExtraTreesRegressor":
+        """Fit the forest; ``sample_weight`` weights the split score and the leaf means, and 0 leaves a row out."""
+        self._fit_extra_trees(X, y, sample_weight, classifier=False)
+        return self
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Predict the mean of the trees' predictions."""
+        return self._predict_raw(X, num_threads=_resolve_n_jobs(self.n_jobs))[0]
+
+
+FalcataExtraTreesRegressor.__doc__ = _EXTRA_TREES_DOC.format(
+    kind="regressor", cls="Regressor", max_features="1.0", class_weight="", criterion="the squared error"
+)
+
+
+class FalcataExtraTreesClassifier(_FalcataClassifierBase, _ExtraTreesBase):
+    """Extremely randomized trees classifier."""
+
+    def __init__(
+        self,
+        n_estimators: int = 100,
+        *,
+        max_depth: Optional[int] = None,
+        min_samples_split: Union[int, float] = 2,
+        min_samples_leaf: Union[int, float] = 1,
+        min_weight_fraction_leaf: float = 0.0,
+        max_features: Optional[Union[int, float, str]] = "sqrt",
+        bootstrap: bool = False,
+        max_samples: Optional[Union[int, float]] = None,
+        class_weight: Optional[Union[Dict[Any, float], str]] = None,
+        max_bin: int = 254,
+        random_state: Optional[Union[int, np.random.RandomState, np.random.Generator]] = None,
+        n_jobs: Optional[int] = None,
+        device: str = "auto",
+        gpu_device_id: int = 0,
+    ) -> None:
+        self.n_estimators = n_estimators
+        self.max_depth = max_depth
+        self.min_samples_split = min_samples_split
+        self.min_samples_leaf = min_samples_leaf
+        self.min_weight_fraction_leaf = min_weight_fraction_leaf
+        self.max_features = max_features
+        self.bootstrap = bootstrap
+        self.max_samples = max_samples
+        self.class_weight = class_weight
+        self.max_bin = max_bin
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+        self.device = device
+        self.gpu_device_id = gpu_device_id
+
+    def fit(self, X: Any, y: Any, sample_weight: Optional[np.ndarray] = None) -> "FalcataExtraTreesClassifier":
+        """Fit the forest; ``sample_weight`` weights the split score and the class shares, and 0 leaves a row out."""
+        self._fit_extra_trees(X, y, sample_weight, classifier=True)
+        return self
+
+    def predict_proba(self, X: Any) -> np.ndarray:
+        """Predict class probabilities: the mean over the trees of the class shares in the leaf."""
+        return self._predict_raw(X, num_threads=_resolve_n_jobs(self.n_jobs))[0]
+
+    def predict(self, X: Any) -> np.ndarray:
+        """Predict the class with the highest probability."""
+        proba = self.predict_proba(X)
+        return self.classes_[np.argmax(proba, axis=1)]
+
+
+FalcataExtraTreesClassifier.__doc__ = _EXTRA_TREES_DOC.format(
+    kind="classifier",
+    cls="Classifier",
+    max_features='"sqrt"',
+    class_weight="""    class_weight : dict, "balanced" or None, optional (default=None)
+        Weights of the classes, multiplied with ``sample_weight``.
+""",
+    criterion="the Gini impurity",
+)
 
 
 def ranger(
@@ -872,3 +1339,13 @@ def ranger(
         device=device,
     )
     return est_r.fit(X, y_arr, sample_weight=case_weights)
+
+
+class _CallableModule(types.ModuleType):
+    """Lets ``falcata.ranger(...)`` work after an import has bound ``falcata.ranger`` to this module."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return ranger(*args, **kwargs)
+
+
+sys.modules[__name__].__class__ = _CallableModule

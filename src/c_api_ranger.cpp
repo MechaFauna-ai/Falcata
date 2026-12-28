@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <string>
 
 #include "c_api_internal.hpp"
 
@@ -20,6 +21,101 @@ using Falcata::RangerParams;
 using Falcata::RangerTree;
 
 extern "C" {
+
+int FLC_RangerForestFitEx(
+    const float* x,
+    const float* y,
+    int32_t n_rows,
+    int32_t n_features,
+    int32_t num_classes,
+    int32_t task_type,
+    int32_t split_rule,
+    int32_t num_trees,
+    int32_t mtry,
+    int32_t min_node_size,
+    int32_t min_bucket,
+    double min_weight_fraction,
+    int32_t num_draws,
+    int32_t max_depth,
+    int32_t max_bin,
+    int32_t replace,
+    double sample_fraction,
+    int32_t num_random_splits,
+    double alpha,
+    double minprop,
+    int32_t importance_mode,
+    int32_t scale_permutation_importance,
+    int32_t local_importance,
+    int32_t quantreg,
+    int32_t keep_inbag,
+    int32_t holdout,
+    int32_t respect_unordered_factors,
+    uint32_t seed,
+    int32_t num_threads,
+    int32_t device_type,
+    int32_t gpu_device_id,
+    const float* case_weights,
+    const double* sample_weights,
+    const double* class_weights,
+    const double* per_class_sample_frac,
+    const double* split_select_weights,
+    int32_t split_select_weights_per_tree,
+    const int32_t* always_split_vars,
+    int32_t n_always_split,
+    const uint8_t* is_categorical,
+    RangerForestHandle* out_handle) {
+  API_BEGIN();
+  if (out_handle == nullptr) {
+    Falcata::Log::Fatal("FLC_RangerForestFitEx: out_handle must not be NULL.");
+  }
+  RangerParams p;
+  p.task_type = task_type;
+  p.split_rule = split_rule;
+  p.num_trees = num_trees;
+  p.mtry = mtry;
+  p.min_node_size = min_node_size;
+  p.min_bucket = min_bucket;
+  p.min_weight_fraction = min_weight_fraction;
+  p.num_draws = num_draws;
+  p.max_depth = max_depth;
+  p.max_bin = max_bin;
+  p.replace = replace;
+  p.sample_fraction = sample_fraction;
+  p.num_random_splits = num_random_splits;
+  p.alpha = alpha;
+  p.minprop = minprop;
+  p.importance_mode = importance_mode;
+  p.scale_permutation_importance = scale_permutation_importance;
+  p.local_importance = local_importance;
+  p.quantreg = quantreg;
+  p.keep_inbag = keep_inbag;
+  p.holdout = holdout;
+  p.respect_unordered_factors = respect_unordered_factors;
+  p.seed = seed;
+  p.num_threads = num_threads;
+  p.device_type = device_type;
+  p.gpu_device_id = gpu_device_id;
+
+  RangerFitInput in;
+  in.x = x;
+  in.y = y;
+  in.n_rows = n_rows;
+  in.n_features = n_features;
+  in.num_classes = num_classes;
+  in.case_weights = case_weights;
+  in.sample_weights = sample_weights;
+  in.class_weights = class_weights;
+  in.per_class_sample_frac = per_class_sample_frac;
+  in.split_select_weights = split_select_weights;
+  in.split_select_weights_per_tree = split_select_weights_per_tree;
+  in.always_split_vars = always_split_vars;
+  in.n_always_split = n_always_split;
+  in.is_categorical = is_categorical;
+
+  std::unique_ptr<RangerForestModel> model = Falcata::FitRangerForest(in, p);
+  *out_handle = reinterpret_cast<RangerForestHandle>(model.release());
+  API_END();
+}
 
 int FLC_RangerForestFit(
     const float* x,
@@ -59,51 +155,47 @@ int FLC_RangerForestFit(
     int32_t n_always_split,
     const uint8_t* is_categorical,
     RangerForestHandle* out_handle) {
+  return FLC_RangerForestFitEx(
+      x, y, n_rows, n_features, num_classes, task_type, split_rule, num_trees, mtry, min_node_size,
+      /*min_bucket=*/1, /*min_weight_fraction=*/0.0, /*num_draws=*/0, max_depth, max_bin, replace, sample_fraction, num_random_splits, alpha, minprop,
+      importance_mode, scale_permutation_importance, local_importance, quantreg, keep_inbag, holdout,
+      respect_unordered_factors, seed, num_threads, device_type, gpu_device_id, case_weights,
+      /*sample_weights=*/nullptr, class_weights, per_class_sample_frac, split_select_weights,
+      split_select_weights_per_tree, always_split_vars, n_always_split, is_categorical, out_handle);
+}
+
+int FLC_RangerForestSaveToBuffer(
+    RangerForestHandle handle,
+    int64_t buffer_len,
+    int64_t* out_len,
+    char* out_buffer) {
   API_BEGIN();
-  if (out_handle == nullptr) {
-    Falcata::Log::Fatal("FLC_RangerForestFit: out_handle must not be NULL.");
+  const auto* m = reinterpret_cast<const RangerForestModel*>(handle);
+  if (m == nullptr || out_len == nullptr || buffer_len < 0) {
+    Falcata::Log::Fatal("FLC_RangerForestSaveToBuffer: needs a handle, out_len and buffer_len >= 0.");
   }
-  RangerParams p;
-  p.task_type = task_type;
-  p.split_rule = split_rule;
-  p.num_trees = num_trees;
-  p.mtry = mtry;
-  p.min_node_size = min_node_size;
-  p.max_depth = max_depth;
-  p.max_bin = max_bin;
-  p.replace = replace;
-  p.sample_fraction = sample_fraction;
-  p.num_random_splits = num_random_splits;
-  p.alpha = alpha;
-  p.minprop = minprop;
-  p.importance_mode = importance_mode;
-  p.scale_permutation_importance = scale_permutation_importance;
-  p.local_importance = local_importance;
-  p.quantreg = quantreg;
-  p.keep_inbag = keep_inbag;
-  p.holdout = holdout;
-  p.respect_unordered_factors = respect_unordered_factors;
-  p.seed = seed;
-  p.num_threads = num_threads;
-  p.device_type = device_type;
-  p.gpu_device_id = gpu_device_id;
+  *out_len = static_cast<int64_t>(Falcata::ComputeRangerForestSerializedBytes(*m));
+  if (buffer_len > 0) {
+    if (out_buffer == nullptr || buffer_len < *out_len) {
+      Falcata::Log::Fatal("FLC_RangerForestSaveToBuffer: out_buffer is NULL or smaller than out_len.");
+    }
+    std::string bytes;
+    Falcata::SerializeRangerForest(*m, &bytes);
+    std::memcpy(out_buffer, bytes.data(), bytes.size());
+  }
+  API_END();
+}
 
-  RangerFitInput in;
-  in.x = x;
-  in.y = y;
-  in.n_rows = n_rows;
-  in.n_features = n_features;
-  in.num_classes = num_classes;
-  in.case_weights = case_weights;
-  in.class_weights = class_weights;
-  in.per_class_sample_frac = per_class_sample_frac;
-  in.split_select_weights = split_select_weights;
-  in.split_select_weights_per_tree = split_select_weights_per_tree;
-  in.always_split_vars = always_split_vars;
-  in.n_always_split = n_always_split;
-  in.is_categorical = is_categorical;
-
-  std::unique_ptr<RangerForestModel> model = Falcata::FitRangerForest(in, p);
+int FLC_RangerForestLoadFromBuffer(
+    const char* buffer,
+    int64_t buffer_len,
+    RangerForestHandle* out_handle) {
+  API_BEGIN();
+  if (out_handle == nullptr || buffer_len < 0) {
+    Falcata::Log::Fatal("FLC_RangerForestLoadFromBuffer: needs out_handle and buffer_len >= 0.");
+  }
+  std::unique_ptr<RangerForestModel> model;
+  Falcata::DeserializeRangerForest(buffer, static_cast<size_t>(buffer_len), &model);
   *out_handle = reinterpret_cast<RangerForestHandle>(model.release());
   API_END();
 }

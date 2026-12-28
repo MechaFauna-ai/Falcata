@@ -192,6 +192,9 @@
 %ignore FLC_SurvivalForestLoadFromFile;
 %ignore FLC_SurvivalForestLoadFromBuffer;
 %ignore FLC_RangerForestFit;
+%ignore FLC_RangerForestFitEx;
+%ignore FLC_RangerForestSaveToBuffer;
+%ignore FLC_RangerForestLoadFromBuffer;
 %ignore FLC_RangerForestFree;
 %ignore FLC_RangerForestGetMeta;
 %ignore FLC_RangerForestGetOutputs;

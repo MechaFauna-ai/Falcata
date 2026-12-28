@@ -17,7 +17,7 @@ try:
     from sklearn.preprocessing import LabelEncoder
     from sklearn.utils.class_weight import compute_sample_weight
     from sklearn.utils.multiclass import check_classification_targets
-    from sklearn.utils.validation import assert_all_finite, check_array, check_X_y
+    from sklearn.utils.validation import assert_all_finite, check_array, check_X_y, column_or_1d
 
     try:
         from sklearn.exceptions import NotFittedError
@@ -127,6 +127,7 @@ try:
     _FalcataGroupKFold = GroupKFold
     _FalcataCheckSampleWeight = _check_sample_weight
     _FalcataAssertAllFinite = assert_all_finite
+    _FalcataColumnOr1d = column_or_1d
     _FalcataCheckClassificationTargets = check_classification_targets
     _FalcataComputeSampleWeight = compute_sample_weight
     _FalcataValidateData = validate_data
@@ -161,6 +162,7 @@ except ImportError:
     _FalcataGroupKFold = None
     _FalcataCheckSampleWeight = None
     _FalcataAssertAllFinite = None
+    _FalcataColumnOr1d = None
     _FalcataCheckClassificationTargets = None
     _FalcataComputeSampleWeight = None
     _FalcataValidateData = None
