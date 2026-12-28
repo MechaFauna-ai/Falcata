@@ -21,6 +21,7 @@
 
 #include "col_sampler.hpp"
 #include "data_partition.hpp"
+#include "vector_leaf_cat_sort.hpp"
 #include "vector_leaf_histogram.hpp"
 #include "vector_leaf_oblivious.hpp"
 #include "vector_leaf_reg.hpp"
@@ -157,11 +158,11 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
   }
 
   // Categorical: bin 0 holds unknown and missing categories and always goes right. A category set is scored on every
-  // node; the many-vs-many order comes from the level's total gradient over the searched targets.
+  // node; the many-vs-many order comes from the level's totals (ComputeVectorCatSortKeysCPU).
   found.is_categorical = true;
   found.default_left = false;
   bool has_other = false;
-  std::vector<double> total_grad(static_cast<size_t>(num_bin), 0.0);
+  std::vector<double> total_grad(static_cast<size_t>(num_bin) * static_cast<size_t>(K), 0.0);  // [bin][plane]
   std::vector<double> total_hess(static_cast<size_t>(num_bin), 0.0);
   std::vector<data_size_t> total_count(static_cast<size_t>(num_bin), 0);
   std::vector<int> cats;
@@ -174,7 +175,7 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
       total_hess[static_cast<size_t>(b)] += row[0];
       total_count[static_cast<size_t>(b)] += bin_count(u, b);
       for (int k = 0; k < K; ++k) {
-        total_grad[static_cast<size_t>(b)] += row[1 + k];
+        total_grad[static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(k)] += row[1 + k];
       }
     }
     if (total_count[static_cast<size_t>(b)] > 0) {
@@ -243,15 +244,24 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
     }
     return;
   }
-  const auto cat_ratio = [&](int b) {
+  // each category's gradient per hessian of every plane, finite because the hessian sums are
+  std::vector<double> ratios;
+  ratios.reserve(static_cast<size_t>(num_cats) * static_cast<size_t>(K));
+  std::vector<std::pair<double, int>> sorted_cats;
+  sorted_cats.reserve(static_cast<size_t>(num_cats));
+  for (const int b : cats) {
     const double denom = total_hess[static_cast<size_t>(b)] + config->cat_smooth;
-    return denom > 0.0 ? total_grad[static_cast<size_t>(b)] / denom : 0.0;
-  };
-  std::sort(cats.begin(), cats.end(), [&](int a, int b) {
-    const double va = cat_ratio(a);
-    const double vb = cat_ratio(b);
-    return va != vb ? va < vb : a < b;
-  });
+    for (int k = 0; k < K; ++k) {
+      const double grad = total_grad[static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(k)];
+      ratios.push_back(denom > 0.0 ? grad / denom : 0.0);
+    }
+    sorted_cats.emplace_back(0.0, b);
+  }
+  ComputeVectorCatSortKeysCPU(ratios.data(), num_cats, K, &sorted_cats);
+  std::sort(sorted_cats.begin(), sorted_cats.end());  // equal keys by bin
+  for (int i = 0; i < num_cats; ++i) {
+    cats[static_cast<size_t>(i)] = sorted_cats[static_cast<size_t>(i)].second;
+  }
   const int max_size = std::min(has_other ? num_cats : num_cats - 1, config->max_cat_threshold);
   for (int direction = 0; direction < 2; ++direction) {
     std::vector<uint32_t> bins;

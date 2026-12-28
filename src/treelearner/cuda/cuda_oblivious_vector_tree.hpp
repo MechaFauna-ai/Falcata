@@ -90,7 +90,7 @@ class CUDAObliviousVectorTrainer {
   CUDAVector<double> cuda_threshold_gains_;         // per feature: [node][bin]
   CUDAVector<uint8_t> cuda_threshold_states_;
   CUDAVector<int> cuda_bin_order_;                  // per categorical feature: its bins in the order of the scan
-  CUDAVector<double> cuda_bin_totals_;              // per categorical feature: [bin] gradient per hessian, row count
+  CUDAVector<double> cuda_bin_totals_;              // per categorical feature: [bin] sort key, row count, then the ratio of each plane
   CUDAVector<ObliviousVectorFeatureBest> cuda_best_;
   CUDAVector<uint32_t> cuda_split_bits_;
   CUDAVector<int> cuda_node_to_leaf_;

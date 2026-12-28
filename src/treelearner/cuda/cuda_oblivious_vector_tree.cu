@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "../vector_leaf_cat_sort.hpp"
 #include "../vector_leaf_oblivious.hpp"
 #include "cuda_oblivious_bin.hu"
 
@@ -190,6 +191,87 @@ struct SearchArgs {
   int max_cat_threshold;
 };
 
+/*!
+ * \brief The sort keys of a level's categories, as ComputeVectorCatSortKeysCPU computes them; the whole block calls it.
+ * \param rows_of_bin a bin b >= 1 is a category of the level if it has rows
+ * \param ratios [plane][bin] gradient per hessian; centered here
+ */
+__device__ void ComputeCategoryKeys(const int num_bin, const int num_cats, const int K, const double* rows_of_bin,
+                                    double* ratios, double* keys) {
+  __shared__ double cov[kMaxPlanes * kMaxPlanes];
+  __shared__ double direction[kMaxPlanes];
+  __shared__ double plane_max[kMaxPlanes];
+  __shared__ double max_abs;
+  const int thread = static_cast<int>(threadIdx.x);
+  const int block = static_cast<int>(blockDim.x);
+  if (K <= 1) {
+    for (int b = thread; b < num_bin; b += block) {
+      keys[b] = ratios[b];
+    }
+    __syncthreads();
+    return;
+  }
+  const auto plane = [ratios, num_bin](const int k) {
+    return ratios + static_cast<size_t>(k) * static_cast<size_t>(num_bin);
+  };
+  if (thread < K) {
+    double* row = plane(thread);
+    double sum = 0.0;
+    for (int b = 1; b < num_bin; ++b) {
+      if (rows_of_bin[b] > 0.0) {
+        sum += row[b];
+      }
+    }
+    const double mean = sum / static_cast<double>(num_cats);
+    double largest = 0.0;
+    for (int b = 1; b < num_bin; ++b) {
+      if (rows_of_bin[b] > 0.0) {
+        row[b] -= mean;
+        largest = fmax(largest, fabs(row[b]));
+      }
+    }
+    plane_max[thread] = largest;
+  }
+  __syncthreads();
+  if (thread == 0) {
+    double largest = 0.0;
+    for (int k = 0; k < K; ++k) {
+      largest = fmax(largest, plane_max[k]);
+    }
+    max_abs = largest;
+  }
+  __syncthreads();
+  const bool all_equal = !(max_abs > 0.0);
+  if (!all_equal && thread < K * K && thread / K <= thread % K) {
+    const double inv_max = 1.0 / max_abs;
+    const double* row_a = plane(thread / K);
+    const double* row_b = plane(thread % K);
+    double sum = 0.0;
+    for (int b = 1; b < num_bin; ++b) {
+      if (rows_of_bin[b] > 0.0) {
+        sum += VecCatMul(VecCatMul(row_a[b], inv_max), VecCatMul(row_b[b], inv_max));
+      }
+    }
+    cov[thread] = sum;
+    cov[(thread % K) * K + thread / K] = sum;
+  }
+  __syncthreads();
+  if (!all_equal && thread == 0) {
+    ComputeVectorCatSortDirection(cov, K, direction);
+  }
+  __syncthreads();
+  for (int b = thread; b < num_bin; b += block) {
+    double key = 0.0;
+    if (!all_equal) {
+      for (int k = 0; k < K; ++k) {
+        key += VecCatMul(plane(k)[b], direction[k]);
+      }
+    }
+    keys[b] = key;
+  }
+  __syncthreads();
+}
+
 /*! \brief One feature's best split of the level, one block per feature: the device twin of
  *  vector_leaf_cpu::FindBestObliviousVectorSplit. Each thread scans whole nodes and leaves its gain changes in global
  *  memory; the changes of a candidate are then added in the order of the nodes, as on the CPU. */
@@ -207,8 +289,9 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
   double* gains = a.candidate_gains + chunk_offset * static_cast<size_t>(a.num_nodes);
   uint8_t* states = a.candidate_states + chunk_offset * static_cast<size_t>(a.num_nodes);
   int* order = a.bin_order + chunk_offset;
-  double* ratios = a.bin_totals + 2 * chunk_offset;
-  double* rows_of_bin = ratios + num_bin;
+  double* keys = a.bin_totals + static_cast<size_t>(width) * chunk_offset;
+  double* rows_of_bin = keys + num_bin;
+  double* ratios = rows_of_bin + num_bin;  // [plane][bin]
   const bool categorical = desc.is_categorical != 0u;
   const auto bin_row = [hist, num_bin, width](const int node, const int bin) {
     return hist + (static_cast<size_t>(node) * static_cast<size_t>(num_bin) + static_cast<size_t>(bin)) *
@@ -219,14 +302,17 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
   int num_cats = 0;
   bool has_other = false;
   if (categorical) {
-    // the level's totals per bin, and the categories with rows sorted by gradient per hessian (one-hot: by bin)
+    // the level's totals per bin, and the categories with rows sorted by their keys (one-hot: by bin)
     if (threadIdx.x == 0) {
       shared_flags[0] = 0;
       shared_flags[1] = 0;
     }
     __syncthreads();
     for (int b = threadIdx.x; b < num_bin; b += blockDim.x) {
-      double grad = 0.0;
+      double grad[kMaxPlanes];
+      for (int k = 0; k < K; ++k) {
+        grad[k] = 0.0;
+      }
       double hess = 0.0;
       int64_t count = 0;
       for (int u = 0; u < a.num_nodes; ++u) {
@@ -237,11 +323,13 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
         hess += static_cast<double>(row[0]) * hess_factor;
         count += row[K + 1];
         for (int k = 0; k < K; ++k) {
-          grad += static_cast<double>(row[1 + k]) * a.inverse_scales[1 + k];
+          grad[k] += VecCatMul(static_cast<double>(row[1 + k]), a.inverse_scales[1 + k]);
         }
       }
       const double denom = hess + a.cat_smooth;
-      ratios[b] = denom > 0.0 ? grad / denom : 0.0;
+      for (int k = 0; k < K; ++k) {
+        ratios[static_cast<size_t>(k) * static_cast<size_t>(num_bin) + b] = denom > 0.0 ? grad[k] / denom : 0.0;
+      }
       rows_of_bin[b] = static_cast<double>(count);
       if (count > 0) {
         atomicAdd(&shared_flags[b == 0 ? 0 : 1], 1);
@@ -251,6 +339,9 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
     has_other = shared_flags[0] > 0;
     num_cats = shared_flags[1];
     const bool by_bin = num_cats <= a.max_cat_to_onehot;
+    if (!by_bin) {
+      ComputeCategoryKeys(num_bin, num_cats, K, rows_of_bin, ratios, keys);
+    }
     for (int b = threadIdx.x; b < num_bin; b += blockDim.x) {
       if (b == 0 || !(rows_of_bin[b] > 0.0)) {
         continue;
@@ -258,7 +349,7 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
       int rank = 0;
       for (int other = 1; other < num_bin; ++other) {
         if (rows_of_bin[other] > 0.0) {
-          const bool first = by_bin || ratios[other] == ratios[b] ? other < b : ratios[other] < ratios[b];
+          const bool first = by_bin || keys[other] == keys[b] ? other < b : keys[other] < keys[b];
           rank += first ? 1 : 0;
         }
       }
@@ -631,7 +722,7 @@ void CUDAObliviousVectorTrainer::Train(const Dataset* train_data, const CUDAColu
       args.candidate_gains = Reserve(&cuda_threshold_gains_, bins * nodes);
       args.candidate_states = Reserve(&cuda_threshold_states_, bins * nodes);
       args.bin_order = Reserve(&cuda_bin_order_, bins);
-      args.bin_totals = Reserve(&cuda_bin_totals_, 2 * bins);
+      args.bin_totals = Reserve(&cuda_bin_totals_, hist_width * bins);
       args.best = Reserve(&cuda_best_, end - begin);
       SetCUDAMemory<int64_t>(hists, 0, bins * nodes * hist_width, __FILE__, __LINE__);
       const int tiles = std::min(std::max((input.num_used + 16383) / 16384, 1), 64);
