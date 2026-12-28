@@ -1284,8 +1284,13 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (linear_tree) {
       Log::Fatal("tree_growth=oblivious does not support linear_tree=true.");
     }
-    if (tree_mode == std::string("vector_leaf")) {
-      Log::Fatal("tree_growth=oblivious does not support tree_mode=vector_leaf.");
+    if (tree_mode == std::string("vector_leaf") &&
+        (device_type == std::string("metal") || (device_type == std::string("cuda") && num_gpu > 1))) {
+      Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf supports device_type=cpu and device_type=cuda "
+                 "with num_gpu=1.");
+    }
+    if (tree_mode == std::string("vector_leaf") && cat_random_search > 0) {
+      Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf does not support cat_random_search.");
     }
     if (!forcedsplits_filename.empty()) {
       Log::Fatal("tree_growth=oblivious does not support forcedsplits_filename.");
@@ -1709,7 +1714,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
     }
     // cegb_penalty_feature_lazy is supported on single-GPU CUDA via per-(feature, row) device bitsets.
-    if (tree_growth == std::string("oblivious") && deterministic && ResolvedQuantMode() == QuantMode::kNone) {
+    // multi-target vector leaves sum in fixed point, so they repeat exactly without quantized gradients too
+    if (tree_growth == std::string("oblivious") && deterministic && ResolvedQuantMode() == QuantMode::kNone &&
+        !(tree_mode == std::string("vector_leaf") && num_class > 1)) {
       Log::Fatal("tree_growth=oblivious with device_type=cuda and deterministic=true requires quantized gradients "
                  "(omit quant_mode or set quant_mode=fixedpoint; explicit quant_mode=none uses non-deterministic "
                  "floating-point atomics).");

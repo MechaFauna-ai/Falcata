@@ -28,8 +28,10 @@
 #include "cost_effective_gradient_boosting.hpp"
 #include "oblique_mhld_math.hpp"
 #include "serial_vector_leaf.hpp"
+#include "serial_vector_leaf_oblivious.hpp"
 #include "serial_vector_leaf_reg.hpp"
 #include "vector_leaf_histogram.hpp"
+#include "vector_leaf_oblivious.hpp"
 
 namespace Falcata {
 
@@ -4110,6 +4112,10 @@ void SerialTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunctio
   const int total_jobs = num_leaves * dim;
   std::vector<double> renewed(static_cast<size_t>(total_jobs), 0.0);
   const int num_threads = OMP_NUM_THREADS();
+  std::vector<data_size_t> leaf_counts(static_cast<size_t>(num_leaves), 0);
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    leaf_counts[static_cast<size_t>(leaf)] = data_partition_->leaf_count(leaf);
+  }
 #pragma omp parallel for num_threads(num_threads) schedule(static) if (total_jobs >= 4 && num_data_ >= 256)
   for (int job = 0; job < total_jobs; ++job) {
     const int leaf = job / dim;
@@ -4127,6 +4133,52 @@ void SerialTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunctio
     renewed[static_cast<size_t>(job)] = obj->RenewTreeOutputForClass(
         t, tree->LeafOutput(leaf, t), residual_getter, idx, nullptr, cnt);
   }
+  // Empty leaves (e.g., symmetric oblivious splits) inherit the renewed output of their nearest populated ancestor
+  // instead of keeping their un-renewed Newton search output.
+  const vector_leaf_cpu::EmptyLeafAncestors empty_ancestors =
+      vector_leaf_cpu::FindEmptyLeafAncestors(tree, leaf_counts.data());
+  if (!empty_ancestors.empty()) {
+    const size_t num_ancestors = empty_ancestors.ancestor_leaves.size();
+    std::vector<double> ancestor_renewed(num_ancestors * static_cast<size_t>(dim), 0.0);
+    std::vector<data_size_t> ancestor_rows;
+    for (size_t a = 0; a < num_ancestors; ++a) {
+      const auto& desc_leaves = empty_ancestors.ancestor_leaves[a];
+      if (desc_leaves.size() == 1) {
+        const int src = desc_leaves[0];
+        for (int t = 0; t < dim; ++t) {
+          ancestor_renewed[a * static_cast<size_t>(dim) + static_cast<size_t>(t)] =
+              renewed[static_cast<size_t>(src) * static_cast<size_t>(dim) + static_cast<size_t>(t)];
+        }
+        continue;
+      }
+      ancestor_rows.clear();
+      for (const int dl : desc_leaves) {
+        data_size_t cnt = 0;
+        const data_size_t* idx = data_partition_->GetIndexOnLeaf(dl, &cnt);
+        ancestor_rows.insert(ancestor_rows.end(), idx, idx + cnt);
+      }
+      std::sort(ancestor_rows.begin(), ancestor_rows.end());
+      const data_size_t ancestor_cnt = static_cast<data_size_t>(ancestor_rows.size());
+#pragma omp parallel for num_threads(num_threads) schedule(static) if (dim >= 4 && ancestor_cnt >= 256)
+      for (int t = 0; t < dim; ++t) {
+        const double* score_ptr = train_score + static_cast<size_t>(t) * stride;
+        auto residual_getter = [score_ptr](const label_t* label, int row) {
+          return static_cast<double>(label[row]) - score_ptr[row];
+        };
+        ancestor_renewed[a * static_cast<size_t>(dim) + static_cast<size_t>(t)] = obj->RenewTreeOutputForClass(
+            t, 0.0, residual_getter, ancestor_rows.data(), nullptr, ancestor_cnt);
+      }
+    }
+    for (int leaf = 0; leaf < num_leaves; ++leaf) {
+      const int slot = empty_ancestors.leaf_slot[static_cast<size_t>(leaf)];
+      if (slot >= 0) {
+        for (int t = 0; t < dim; ++t) {
+          renewed[static_cast<size_t>(leaf) * static_cast<size_t>(dim) + static_cast<size_t>(t)] =
+              ancestor_renewed[static_cast<size_t>(slot) * static_cast<size_t>(dim) + static_cast<size_t>(t)];
+        }
+      }
+    }
+  }
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     for (int t = 0; t < dim; ++t) {
       tree->SetLeafOutput(leaf, t, renewed[static_cast<size_t>(leaf) * static_cast<size_t>(dim) +
@@ -4143,6 +4195,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   using vector_leaf_cpu::ResolvePlan;
   using vector_leaf_cpu::VectorLeafPlan;
   using vector_leaf_cpu::VectorSplitCandidate;
+  vector_leaf_cpu::CheckObliviousHessians(config_, LabelMetadata());
   const uint64_t tree_id = vec_tree_count_++;
   const uint64_t root_node_key = vector_leaf_key::Root(tree_id);
   const VectorLeafPlan plan = ResolvePlan(config_, LabelMetadata(), trainable_targets_);
@@ -4451,10 +4504,21 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     best_split[static_cast<size_t>(leaf)] = std::move(winner);
   };
 
-  build_hist_for_leaf(0);
-  find_best_split_for_leaf(0);
+  const bool oblivious = config_->tree_growth == std::string("oblivious");
+  if (oblivious) {
+    vector_leaf_cpu::GrowObliviousVectorTree(
+        vector_leaf_cpu::ObliviousVectorInput{&active_features, &feat_bin_offsets, sketch_grad, shared_hess, K,
+                                              ObliviousPlaneRegs(reg, plane_scales.data(), K),
+                                              eff_lambda_l2, !plan.needs_full_refit, tree_id, root_node_key,
+                                              num_threads},
+        train_data_, config_, &col_sampler_, data_partition_.get(), hist_builder, leaf_sum_g[0], root_h, root_cnt,
+        tree.get());
+  } else {
+    build_hist_for_leaf(0);
+    find_best_split_for_leaf(0);
+  }
 
-  for (int split = 0; split < max_leaves - 1; ++split) {
+  for (int split = 0; !oblivious && split < max_leaves - 1; ++split) {
     bool did_split = false;
     int split_left_leaf = -1;
     int split_right_leaf = -1;
@@ -4648,7 +4712,12 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
 
   if (plan.needs_full_refit ||
       (!IsCUDATreeLearner() && config_->use_quantized_grad && config_->quant_train_renew_leaf)) {
-    if (vector_leaf_cpu::UsesRefitWalk(config_)) {
+    // an oblivious leaf without rows takes its parent's output, which only the walk down the tree knows
+    bool has_empty_leaf = false;
+    for (int leaf = 0; oblivious && leaf < tree->num_leaves(); ++leaf) {
+      has_empty_leaf |= data_partition_->leaf_count(leaf) == 0;
+    }
+    if (vector_leaf_cpu::UsesRefitWalk(config_) || has_empty_leaf) {
       const Metadata& labels = LabelMetadata();
       vector_leaf_cpu::RefitFullVectorLeavesSmoothCPU(
           tree.get(), train_data_, data_partition_.get(), config_, gradients, hessians, num_data_, T,

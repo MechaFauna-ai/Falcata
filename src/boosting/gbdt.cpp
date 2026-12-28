@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "../treelearner/serial_vector_leaf.hpp"
 #include "../treelearner/vector_leaf_reg.hpp"
 #if defined(USE_CUDA) || defined(USE_METAL)
 #include "../treelearner/cost_effective_gradient_boosting.hpp"
@@ -279,6 +280,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   CHECK_NOTNULL(train_data);
   config->CheckMultiGPUBoostingSupport();
   CheckSingleTargetLabels(objective_function, train_data, "training");
+  vector_leaf_cpu::CheckObliviousHessians(config, train_data->metadata());
   if (config->pgbm_leaf_variance && objective_function != nullptr && objective_function->IsRenewTreeOutput()) {
     Log::Fatal("pgbm_leaf_variance=true is not supported for renewed-leaf objective '%s' "
                "(leaf outputs replace Newton steps with residual quantiles).",
@@ -3902,6 +3904,12 @@ double GBDT::GetLowerBoundValue() const {
 
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
+  ResetTrainingDataForConfig(train_data, objective_function, training_metrics, config_.get());
+}
+
+void GBDT::ResetTrainingDataForConfig(const Dataset* train_data, const ObjectiveFunction* objective_function,
+                                      const std::vector<const Metric*>& training_metrics,
+                                      const Config* target_config) {
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
   ReleaseGrowthSlots();
@@ -3923,6 +3931,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
   }
   CheckSingleTargetLabels(objective_function, train_data, "training");
+  // here, before the new objective is taken and before its averages are added to the scores
+  vector_leaf_cpu::CheckObliviousHessians(target_config != nullptr ? target_config : config_.get(),
+                                          train_data->metadata());
   if (train_data != train_data_) {
     // the new training data is scored with every trained tree below, after GBDT has already taken the new
     // objective and data: check up front that every such tree can score a Dataset (trees merged in from a loaded
@@ -4271,6 +4282,7 @@ void GBDT::ResetConfig(const Config* config) {
   // apply when they exist.
   if (train_data_ != nullptr) {
     CheckPerFeatureParameters(*config, *train_data_);
+    vector_leaf_cpu::CheckObliviousHessians(config, train_data_->metadata());
   }
   if (objective_function_ != nullptr && objective_function_->IsRenewTreeOutput() && !config->monotone_constraints.empty()) {
     Log::Fatal("Cannot use ``monotone_constraints`` in %s objective, please disable it.", objective_function_->GetName());

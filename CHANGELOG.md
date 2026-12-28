@@ -219,6 +219,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - `tree_mode=vector_leaf` multi-target training supports `monotone_constraints`
   (method `basic`, with `monotone_penalty`) and `interaction_constraints` on
   CPU and CUDA (part of #1075). A constraint holds for every target.
+- `tree_mode=vector_leaf` multi-target training supports `tree_growth=oblivious` on
+  the CPU and CUDA (one GPU).
 - **Models that change & upgrade notes:** existing `DiverseEnsemble` calls can
   select different candidates, transforms, and weights due to new on-by-default
   AutoML policies; explicit `quant_mode="auto", deterministic=True` on eligible

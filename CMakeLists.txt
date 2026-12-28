@@ -811,6 +811,7 @@ set(
       src/io/dataset.cpp
       src/metric/metric.cpp
       src/treelearner/feature_histogram_numerical.cpp
+      src/treelearner/serial_vector_leaf_oblivious.cpp
       src/io/tree.cpp
       src/objective/objective_function.cpp
       src/io/dataset_loader.cpp
@@ -977,6 +978,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
       src/treelearner/cuda/cuda_oblivious_tree.cu
+      src/treelearner/cuda/cuda_oblivious_vector_tree.cu
       src/treelearner/cuda/cuda_sparse_oblique.cu
       src/treelearner/cuda/cuda_era_tree.cu
       src/treelearner/cuda/cuda_piecewise_linear_tree.cu
@@ -1105,7 +1107,7 @@ if(USE_CUDA)
     "^src/("
     "(treelearner/cuda/(cuda_selective_r3|cuda_device_levels|cuda_single_gpu_tree_learner"
     "|cuda_gradient_discretizer|cuda_linear_gram_ozaki2|cuda_sparse_oblique"
-    "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_ensemble_trainer)"
+    "|cuda_piecewise_linear_tree|cuda_oblivious_tree|cuda_oblivious_vector_tree|cuda_ensemble_trainer)"
     "|objective/cuda/(cuda_regression_objective|cuda_survival_objective)"
     "|metric/cuda/cuda_survival_metric"
     "|io/cuda/(cuda_tree|cuda_dense_binner|cuda_cat_ctr_fit|cuda_feature_pool_fit)"

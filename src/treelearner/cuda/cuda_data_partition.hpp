@@ -485,9 +485,15 @@ class CUDADataPartition: public NCCLInfo {
   // Materialize contiguous per-leaf row index windows (cuda_data_indices_, cuda_leaf_num_data_,
   // cuda_leaf_data_start_, cuda_leaf_data_end_) from cuda_data_index_to_leaf_index_ on GPU,
   // and populate the host leaf_num_data / leaf_data_start vectors (for RenewTreeOutput / oblivious trees).
+  // Without keep_row_order the order of a leaf's rows changes from run to run, and so does the last bit of a
+  // floating-point sum over them; with it the rows keep the order they have in the data or in the bag.
   void PartitionFromLeafMap(int num_leaves, cudaStream_t stream,
                             std::vector<data_size_t>* host_leaf_num_data,
-                            std::vector<data_size_t>* host_leaf_data_start);
+                            std::vector<data_size_t>* host_leaf_data_start,
+                            bool keep_row_order = false);
+
+  /*! \brief Sort `count` device row indices in ascending order in place (used for deterministic ancestor renewal). */
+  void SortRowIndicesInPlace(data_size_t* device_indices, data_size_t count, cudaStream_t stream);
 
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
@@ -880,6 +886,9 @@ class CUDADataPartition: public NCCLInfo {
   CUDAVector<data_size_t> cuda_block_data_to_right_offset_;
   /*! \brief buffer for splitting data indices, will be copied back to cuda_data_indices_ after split */
   CUDAVector<data_size_t> cuda_out_data_indices_in_leaf_;
+  /*! \brief PartitionFromLeafMap with keep_row_order: the leaf of each row, twice, and the sort's scratch */
+  CUDAVector<uint16_t> cuda_leaf_sort_keys_;
+  CUDAVector<char> cuda_leaf_sort_scratch_;
   /*! \brief cuda_plan key partition_pack_gh: parallel ping-pong partition-ordered quantized (grad, hess) buffers
    *  (lazily allocated only when quantized partition_pack_gh is active), swapped in lockstep with cuda_data_indices_ */
   CUDAVector<int32_t> cuda_leaf_gh_;

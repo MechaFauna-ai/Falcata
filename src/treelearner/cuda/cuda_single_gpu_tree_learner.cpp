@@ -40,6 +40,7 @@
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../linear_leaf_solver.h"
 #include "../serial_vector_leaf_reg.hpp"
+#include "../vector_leaf_oblivious.hpp"
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
 #include "../../../tests/cpp_tests/whole_map_only_fault_test.hpp"
 #endif
@@ -274,6 +275,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     // one (grad, hess)-pair histogram plane per target within each leaf slot
     cuda_histogram_constructor_->SetNumHistPlanes(vec_num_targets_);
   }
+  cuda_histogram_constructor_->SetKeepsLeafHistograms(!GrowsObliviousVectorTrees());
   // levels per tree for cuda_plan key nonquant_hist_cost (the non-quantized construct by measured cost)
   cuda_histogram_constructor_->SetMaxDepth(config_->max_depth);
   if (forest_row_data_source_ != nullptr) {
@@ -652,6 +654,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   const data_size_t* leaf_splits_init_indices =
     cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
   cuda_data_partition_->BeforeTrain();
+  if (vec_full_targets_ > 1) {
+    vector_leaf_cpu::CheckObliviousHessians(config_, LabelMetadata());
+  }
   ResolveVectorHessianMode();  // the labels, and whether some are missing, may have been replaced
   if (vec_needs_full_refit_) {
     vec_full_gradients_ = gradients_;
@@ -709,7 +714,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   if ((config_->tree_growth == std::string("oblivious") ||
        config_->era_split_mode != std::string("none") ||
        config_->split_axis == std::string("sparse_oblique")) &&
-      (vec_num_targets_ <= 1 || config_->era_split_mode != std::string("none")) &&
+      (vec_num_targets_ <= 1 || config_->era_split_mode != std::string("none") || GrowsObliviousVectorTrees()) &&
       nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
     if (config_->use_quantized_grad) {
       constexpr double kFixedpointHessianRidgeQuanta = 4.0;
@@ -746,9 +751,11 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       col_sampler_.ResetByTree();
     }
     // Skip dead leaf-wise histogram zeroing, root-sum readback, and compact row-major view rebuild
-    // when original per-column GPU buffers are already resident (all datasets <= 8 GiB).
+    // when original per-column GPU buffers are already resident (all datasets <= 8 GiB), or for
+    // oblivious vector trees which read column_data directly.
     CUDAColumnData* col_data = ColumnView();
-    if (!(FalcataPlan::Get().orig_split_view && col_data != nullptr && col_data->has_original_column_view())) {
+    if (!GrowsObliviousVectorTrees() &&
+        !(FalcataPlan::Get().orig_split_view && col_data != nullptr && col_data->has_original_column_view())) {
       const std::vector<int8_t>& bytree_mask = col_sampler_.is_feature_used_bytree();
       cuda_histogram_constructor_->SetFeatureUsedBytree(bytree_mask);
       cuda_histogram_constructor_->RequestFusedRootHist(false, false);
@@ -2658,6 +2665,75 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
       tree->cuda_leaf_values_vec_ref(),
       tree->cuda_leaf_value_ref());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+bool CUDASingleGPUTreeLearner::GrowsObliviousVectorTrees() const {
+  return config_->tree_growth == std::string("oblivious") && vec_num_targets_ > 1;
+}
+
+void CUDASingleGPUTreeLearner::TrainObliviousVectorTree(CUDATree* tree) {
+  if (nccl_communicator_ != nullptr || fp_merge_state_ != nullptr) {
+    Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf needs num_gpu=1.");
+  }
+  if (cuda_oblivious_vector_trainer_ == nullptr) {
+    cuda_oblivious_vector_trainer_.reset(new CUDAObliviousVectorTrainer());
+  }
+  const CUDAColumnData* column_data = cuda_data_partition_->cuda_column_data();
+  if (column_data == nullptr) {
+    column_data = train_data_->cuda_column_data();
+  }
+  // TracksNodeKeys() is always true for vector leaves, so Train() already incremented bynode_tree_count_ for this tree
+  // (matching CPU vec_tree_count_ across leaf_wise <-> oblivious switches).
+  CHECK_GT(bynode_tree_count_, static_cast<uint64_t>(0));
+  const uint64_t tree_index = bynode_tree_count_ - 1;
+  CUDAObliviousVectorInput input;
+  input.gradients = gradients_;
+  input.hessians = hessians_;
+  if (config_->use_quantized_grad) {
+    for (int plane = 0; plane < vec_num_targets_; ++plane) {
+      input.quantized_planes.push_back(reinterpret_cast<const uint32_t*>(
+          cuda_gradient_discretizer_->discretized_gradients_and_hessians(plane)));
+    }
+    input.gradient_scales = cuda_gradient_discretizer_->grad_scale_ptr();
+    input.hessian_scale = cuda_gradient_discretizer_->hess_scale_ptr();
+    input.hessian_ridge_quanta = oblivious_hessian_ridge_quanta_;
+  }
+  input.num_planes = vec_num_targets_;
+  input.plane_scales = vec_plane_scales_.empty() ? nullptr : vec_plane_scales_.data();
+  input.used_indices = cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+  input.num_used = cuda_data_partition_->root_num_data();
+  input.set_outputs = !vec_needs_full_refit_;
+  input.tree_index = tree_index;
+  input.root_key = vector_leaf_key::Root(tree_index);
+  cuda_oblivious_vector_trainer_->Train(train_data_, column_data, config_, &col_sampler_, input, tree,
+                                        cuda_data_partition_->mutable_cuda_data_index_to_leaf_index());
+  if (!vec_needs_full_refit_) {
+    // the rows of each leaf are gathered only if a leaf renewal asks for them
+    oblivious_partition_deferred_ = true;
+    oblivious_partition_num_leaves_ = tree->num_leaves();
+    return;
+  }
+  // the refit sums doubles, so the rows of a leaf must come in the same order in every run
+  cuda_data_partition_->PartitionFromLeafMap(tree->num_leaves(), nullptr, &leaf_num_data_, &leaf_data_start_,
+                                             /*keep_row_order=*/true);
+  if (tree->num_leaves() == 1) {
+    tree->SyncNodeCountsFromPartition(leaf_num_data_);  // a tree without a split has no count yet; path_smooth needs it
+  }
+  bool has_empty_leaf = false;
+  for (int leaf = 0; leaf < tree->num_leaves(); ++leaf) {
+    has_empty_leaf |= tree->data_count(~leaf) == 0 && tree->num_leaves() > 1;
+  }
+  if (has_empty_leaf) {
+    // such a leaf takes its parent's output, which only the walk down the tree knows
+    RefitFullVectorLeavesSmoothCUDA(
+        tree, vector_leaf_cpu::RefitMinSumHessian(config_, LabelMetadata().label_missing() != nullptr));
+  } else {
+    RefitFullVectorLeavesCUDA(tree);
+  }
+  tree->SyncLeafOutputFromCUDAToHost();
+  if (tree->num_leaves() > 1) {
+    tree->RecomputeInternalValuesFromLeaves();
+  }
 }
 
 void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, const double min_sum_hessian) {
@@ -8569,6 +8645,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   // outputs (including leaf 0 of a stump) directly on device after growth.
   const data_size_t root_count =
       nccl_communicator_ != nullptr ? global_num_data_in_leaf_[0] : static_cast<data_size_t>(num_data_);
+  if (GrowsObliviousVectorTrees()) {
+    TrainObliviousVectorTree(tree.get());
+    whole_host_leaf_cache_stale_ = false;
+    last_tree_num_leaves_ = tree->num_leaves();
+    tree_in_progress_ = false;
+    return tree.release();
+  }
   if (vec_num_targets_ > 1 && !vec_needs_full_refit_ && config_->post_prune_gamma > 0.0) {
     tree->RecordInternalValuesVec();
   }
@@ -10442,6 +10525,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   if (vec_num_targets_ > 1) {
     CheckVectorLeafSupported();
   }
+  cuda_histogram_constructor_->SetKeepsLeafHistograms(!GrowsObliviousVectorTrees());
   cuda_histogram_constructor_->ResetConfig(config);
   cuda_best_split_finder_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist());
   if (cuda_oblivious_trainer_ != nullptr) {
@@ -12005,7 +12089,8 @@ void CUDASingleGPUTreeLearner::EnsureObliviousPartitionMaterialized() const {
   }
   cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   cuda_data_partition_->PartitionFromLeafMap(
-      oblivious_partition_num_leaves_, exec_stream, &leaf_num_data_, &leaf_data_start_);
+      oblivious_partition_num_leaves_, exec_stream, &leaf_num_data_, &leaf_data_start_,
+      /*keep_row_order=*/GrowsObliviousVectorTrees());
   oblivious_partition_deferred_ = false;
 }
 
@@ -12171,6 +12256,106 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const Objective
                                    cuda_tree->cuda_leaf_values_vec_ref(),
                                    cuda_tree->cuda_leaf_value_ref());
     cuda_tree->SyncLeafOutputFromCUDAToHost();
+    // Empty leaves (symmetric oblivious splits) inherit the renewed output of their nearest populated ancestor.
+    const int num_leaves = cuda_tree->num_leaves();
+    const int dim = cuda_tree->leaf_value_dim();
+    const vector_leaf_cpu::EmptyLeafAncestors empty_ancestors =
+        vector_leaf_cpu::FindEmptyLeafAncestors(cuda_tree, leaf_num_data_.data());
+    if (!empty_ancestors.empty()) {
+      const size_t num_ancestors = empty_ancestors.ancestor_leaves.size();
+      std::vector<double> ancestor_renewed(num_ancestors * static_cast<size_t>(dim), 0.0);
+      std::vector<size_t> multi_slots;
+      std::vector<data_size_t> multi_counts;
+      for (size_t a = 0; a < num_ancestors; ++a) {
+        const auto& desc_leaves = empty_ancestors.ancestor_leaves[a];
+        if (desc_leaves.size() == 1) {
+          const int src = desc_leaves[0];
+          for (int t = 0; t < dim; ++t) {
+            ancestor_renewed[a * static_cast<size_t>(dim) + static_cast<size_t>(t)] = cuda_tree->LeafOutput(src, t);
+          }
+        } else {
+          data_size_t total = 0;
+          for (const int dl : desc_leaves) {
+            total += leaf_num_data_[static_cast<size_t>(dl)];
+          }
+          multi_slots.push_back(a);
+          multi_counts.push_back(total);
+        }
+      }
+      if (!multi_slots.empty()) {
+        // Pack multi-descendant ancestors into batches with total rows <= num_data_ (the objective's scratch capacity).
+        CUDAVector<data_size_t> d_ancestor_indices;
+        CUDAVector<data_size_t> d_ancestor_counts;
+        CUDAVector<data_size_t> d_ancestor_starts;
+        CUDAVector<double> d_ancestor_out;
+        const data_size_t* src_indices = cuda_data_partition_->cuda_data_indices();
+        for (size_t begin = 0; begin < multi_slots.size();) {
+          size_t end = begin;
+          data_size_t batch_rows = 0;
+          while (end < multi_slots.size() && (end == begin || batch_rows + multi_counts[end] <= num_data_)) {
+            batch_rows += multi_counts[end];
+            ++end;
+          }
+          const int batch_n = static_cast<int>(end - begin);
+          if (d_ancestor_indices.Size() < static_cast<size_t>(batch_rows)) {
+            d_ancestor_indices.ResizeDiscard(static_cast<size_t>(batch_rows));
+          }
+          std::vector<data_size_t> h_starts(static_cast<size_t>(batch_n), 0);
+          std::vector<data_size_t> h_counts(static_cast<size_t>(batch_n), 0);
+          data_size_t offset = 0;
+          for (int b = 0; b < batch_n; ++b) {
+            const size_t slot = multi_slots[begin + static_cast<size_t>(b)];
+            h_starts[static_cast<size_t>(b)] = offset;
+            data_size_t written = 0;
+            for (const int dl : empty_ancestors.ancestor_leaves[slot]) {
+              const data_size_t cnt = leaf_num_data_[static_cast<size_t>(dl)];
+              if (cnt > 0) {
+                CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+                    d_ancestor_indices.RawData() + offset + written,
+                    src_indices + leaf_data_start_[static_cast<size_t>(dl)],
+                    static_cast<size_t>(cnt) * sizeof(data_size_t),
+                    cudaMemcpyDeviceToDevice, nullptr));
+                written += cnt;
+              }
+            }
+            cuda_data_partition_->SortRowIndicesInPlace(d_ancestor_indices.RawData() + offset, written, nullptr);
+            h_counts[static_cast<size_t>(b)] = written;
+            offset += written;
+          }
+          d_ancestor_counts.InitFromHostVector(h_counts);
+          d_ancestor_starts.InitFromHostVector(h_starts);
+          const size_t out_elems = static_cast<size_t>(batch_n) * static_cast<size_t>(dim);
+          if (d_ancestor_out.Size() < out_elems) {
+            d_ancestor_out.ResizeDiscard(out_elems);
+          }
+          obj->RenewTreeOutputVectorCUDA(train_score,
+                                         d_ancestor_indices.RawDataReadOnly(),
+                                         d_ancestor_counts.RawDataReadOnly(),
+                                         d_ancestor_starts.RawDataReadOnly(),
+                                         batch_n, dim, d_ancestor_out.RawData(), nullptr);
+          std::vector<double> h_out(out_elems);
+          CopyFromCUDADeviceToHost<double>(h_out.data(), d_ancestor_out.RawDataReadOnly(), out_elems, __FILE__,
+                                           __LINE__);
+          for (int b = 0; b < batch_n; ++b) {
+            const size_t slot = multi_slots[begin + static_cast<size_t>(b)];
+            std::copy_n(h_out.data() + static_cast<size_t>(b) * static_cast<size_t>(dim), dim,
+                        ancestor_renewed.data() + slot * static_cast<size_t>(dim));
+          }
+          begin = end;
+        }
+      }
+      for (int leaf = 0; leaf < num_leaves; ++leaf) {
+        const int slot = empty_ancestors.leaf_slot[static_cast<size_t>(leaf)];
+        if (slot >= 0) {
+          for (int t = 0; t < dim; ++t) {
+            cuda_tree->SetLeafOutput(
+                leaf, t, ancestor_renewed[static_cast<size_t>(slot) * static_cast<size_t>(dim) +
+                                          static_cast<size_t>(t)]);
+          }
+        }
+      }
+      cuda_tree->SyncLeafOutputFromHostToCUDA();
+    }
   }
 }
 

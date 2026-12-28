@@ -125,11 +125,18 @@ class VectorHistogramBuilder {
   /*!
    * \brief Set *out, which may hold an old histogram, to the histogram of rows idx[0, cnt)
    * \param grad K gradient planes of plane_stride rows each
+   * \param out_counts Optional per-bin exact row counts [total_bins]
    */
   void Build(const data_size_t* idx, data_size_t cnt, const score_t* hess, const score_t* grad, size_t plane_stride,
-             std::vector<double>* out) {
-    const bool is_zero = Acquire(bin_offsets_.back() * static_cast<size_t>(width_), out);
+             std::vector<double>* out, std::vector<data_size_t>* out_counts = nullptr) {
+    const size_t total_bins = bin_offsets_.back();
+    const bool is_zero = Acquire(total_bins * static_cast<size_t>(width_), out);
     double* hist = out->data();
+    data_size_t* counts = nullptr;
+    if (out_counts != nullptr) {
+      out_counts->resize(total_bins);
+      counts = out_counts->data();
+    }
     const int num_features = static_cast<int>(columns_.size());
     const size_t block_rows = static_cast<size_t>(std::min(std::max(cnt, 1), kBlockRows));
     if (gathered_.size() < block_rows * static_cast<size_t>(width_)) {
@@ -144,9 +151,14 @@ class VectorHistogramBuilder {
       uint32_t bins[kBlockRows];
 #pragma omp for schedule(static)
       for (int fi = 0; fi < num_features; ++fi) {
+        const size_t bin_begin = bin_offsets_[static_cast<size_t>(fi)];
+        const size_t bin_end = bin_offsets_[static_cast<size_t>(fi) + 1];
         if (!is_zero) {
-          std::fill(hist + bin_offsets_[static_cast<size_t>(fi)] * static_cast<size_t>(width_),
-                    hist + bin_offsets_[static_cast<size_t>(fi) + 1] * static_cast<size_t>(width_), 0.0);
+          std::fill(hist + bin_begin * static_cast<size_t>(width_),
+                    hist + bin_end * static_cast<size_t>(width_), 0.0);
+        }
+        if (counts != nullptr) {
+          std::fill(counts + bin_begin, counts + bin_end, static_cast<data_size_t>(0));
         }
         if (columns_[static_cast<size_t>(fi)].iterator != nullptr) {
           columns_[static_cast<size_t>(fi)].iterator->Reset(0);
@@ -166,9 +178,16 @@ class VectorHistogramBuilder {
         }
 #pragma omp for schedule(dynamic, 1)
         for (int fi = 0; fi < num_features; ++fi) {
+          const size_t bin_begin = bin_offsets_[static_cast<size_t>(fi)];
           DecodeBins(columns_[static_cast<size_t>(fi)], block_idx, rows, bins);
           accumulate_(bins, gathered_.data(), rows,
-                      hist + bin_offsets_[static_cast<size_t>(fi)] * static_cast<size_t>(width_));
+                      hist + bin_begin * static_cast<size_t>(width_));
+          if (counts != nullptr) {
+            data_size_t* feat_counts = counts + bin_begin;
+            for (data_size_t j = 0; j < rows; ++j) {
+              ++feat_counts[bins[j]];
+            }
+          }
         }
       }
     }

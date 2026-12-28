@@ -18,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "cuda_oblivious_bin.hu"
+
 namespace Falcata {
 
 namespace {
@@ -102,43 +104,6 @@ __host__ __device__ inline double ObliviousLeafGainDevice(
   }
   return SplitGainMath::LeafGain<true, false, false>(
       sum_g, sum_h, l1, l2, max_delta_step, path_smooth, num_data, parent_out);
-}
-
-__device__ __forceinline__ uint32_t ObliviousLoadBin(const ObliviousFeatureDesc& d,
-                                                     const data_size_t data_idx) {
-  const uint8_t* col_ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(d.col_ptr_addr));
-  uint32_t bin = 0;
-  if (d.bit_type == 8u) {
-    bin = static_cast<uint32_t>(__ldg(col_ptr + data_idx));
-  } else if (d.bit_type == kBit1ColumnBitType) {
-    const uint8_t packed = __ldg(col_ptr + (data_idx >> 3));
-    bin = static_cast<uint32_t>((packed >> (data_idx & 7)) & 0x1u);
-  } else if (d.bit_type == kBit2ColumnBitType) {
-    const uint8_t packed = __ldg(col_ptr + (data_idx >> 2));
-    bin = static_cast<uint32_t>((packed >> ((data_idx & 3) << 1)) & 0x3u);
-  } else if (d.bit_type == kNibbleColumnBitType) {
-    const uint8_t packed = __ldg(col_ptr + (data_idx >> 1));
-    bin = static_cast<uint32_t>((packed >> ((data_idx & 1) << 2)) & 0xfu);
-  } else if (d.bit_type == kSparse8ColumnBitType ||
-             d.bit_type == kSparse16ColumnBitType ||
-             d.bit_type == kSparse32ColumnBitType) {
-    bin = ReadCUDASparseColumnBinByType(col_ptr, static_cast<uint8_t>(d.bit_type), data_idx);
-  } else if (d.bit_type == 4u) {
-    const size_t byte_idx = static_cast<size_t>(data_idx) * static_cast<size_t>(d.col_stride);
-    bin = static_cast<uint32_t>((__ldg(col_ptr + byte_idx) >> d.col_shift) & 0xfu);
-  } else if (d.bit_type == kStrided8ColumnBitType) {
-    const size_t byte_idx = static_cast<size_t>(data_idx) * static_cast<size_t>(d.col_stride);
-    bin = static_cast<uint32_t>(__ldg(col_ptr + byte_idx));
-  } else if (d.bit_type == 16u) {
-    bin = static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t*>(col_ptr) + data_idx));
-  } else {
-    bin = __ldg(reinterpret_cast<const uint32_t*>(col_ptr) + data_idx);
-  }
-  bin = (bin >= d.min_bin && bin <= d.max_bin) ? (bin + d.delta) : d.most_freq_bin;
-  if (bin >= static_cast<uint32_t>(d.num_bin)) {
-    bin = d.most_freq_bin < static_cast<uint32_t>(d.num_bin) ? d.most_freq_bin : 0u;
-  }
-  return bin;
 }
 
 template <bool USE_INDICES, bool CONST_HESS>
