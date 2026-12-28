@@ -143,12 +143,15 @@ def test_target_containers():
     model = flc.train(_params("cpu"), flc.Dataset(X, y), 3)
     expected = [b.predict(X) for b in model.refit_many(X, _targets(y))]
     matrix = np.column_stack(_targets(y))
-    for targets in (
-        matrix,
-        pd.DataFrame(matrix),
-        [t.tolist() for t in _targets(y)],
-        tuple(map(pd.Series, _targets(y))),
-    ):
+    containers = [matrix, pd.DataFrame(matrix), [t.tolist() for t in _targets(y)], tuple(map(pd.Series, _targets(y)))]
+    containers.append([pd.DataFrame(t) for t in _targets(y)])
+    try:
+        import pyarrow as pa  # noqa: PLC0415
+
+        containers.append([pa.chunked_array([t[:100], t[100:]]) for t in _targets(y)])
+    except ImportError:
+        pass
+    for targets in containers:
         got = [b.predict(X) for b in model.refit_many(X, targets)]
         np.testing.assert_array_equal(got, expected)
 
@@ -229,6 +232,43 @@ def test_the_native_call_restores_the_label():
     leaves[-1, -1] = 1000  # refused before any tree changes, and the label is restored
     assert call(500, 2) == (-1, [False, False])
     np.testing.assert_array_equal(dataset.get_field("label"), y)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_refitting_on_the_training_dataset_leaves_the_source_unchanged(fail):
+    # the label is replaced on the Dataset the source trains on: its pending gradients must survive
+    import ctypes  # noqa: PLC0415
+
+    X, y = _data(800)
+    params = _params("cpu", trees_per_gradient=3)
+
+    def train(refit):
+        dataset = flc.Dataset(X, y, params=params)
+        booster = flc.Booster(params, dataset)
+        for i in range(8):
+            if refit and i == 4:
+                leaves = booster.predict(X, pred_leaf=True, num_iteration=-1).astype(np.int32)
+                if fail:
+                    leaves[0, 0] = -1
+                handles = (ctypes.c_void_p * 1)()
+                status = _LIB.FLC_BoosterRefitMany(
+                    booster._handle,
+                    leaves.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_int32(len(X)),
+                    ctypes.c_int32(leaves.shape[1]),
+                    dataset._handle,
+                    b"objective=regression verbose=-1",
+                    (y * 2).ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int32(1),
+                    handles,
+                )
+                assert status == (-1 if fail else 0)
+                if handles[0]:
+                    _LIB.FLC_BoosterFree(ctypes.c_void_p(handles[0]))
+            booster.update()
+        return booster.model_to_string()
+
+    assert train(refit=True) == train(refit=False)
 
 
 def test_validation():

@@ -1142,17 +1142,15 @@ class LabelRestorer {
   explicit LabelRestorer(Dataset* data)
       : data_(data),
         label_(data->metadata().label(), data->metadata().label() + data->metadata().label_size()),
-        has_non_finite_(data->metadata().has_non_finite_label()) {}
+        has_non_finite_(data->metadata().has_non_finite_label()),
+        field_version_(data->field_version()) {}
 
   ~LabelRestorer() {
     if (label_.empty()) {
       return;
     }
     try {
-      data_->SetFloatField("label", label_.data(), static_cast<data_size_t>(label_.size()));
-      if (has_non_finite_) {
-        data_->mutable_metadata()->MarkNonFiniteLabel();
-      }
+      data_->RestoreLabel(label_, has_non_finite_, field_version_);
     } catch (const std::exception& ex) {
       Log::Warning("Could not restore the label of the Dataset: %s", ex.what());
     }
@@ -1165,6 +1163,7 @@ class LabelRestorer {
   Dataset* data_;
   std::vector<label_t> label_;
   bool has_non_finite_;
+  uint64_t field_version_;
 };
 
 }  // namespace
@@ -1174,6 +1173,9 @@ std::vector<std::unique_ptr<Booster>> Booster::RefitMany(Dataset* train_data, co
                                                          const float* targets, int32_t num_targets) const {
   if (num_targets <= 0) {
     Log::Fatal("Refitting to several targets needs at least one target, got %d", num_targets);
+  }
+  if (boosting_->IsComposite()) {  // MergeFrom takes GBDT models only
+    Log::Fatal("Refitting is not supported for composite models");
   }
   if (nrow != train_data->num_data()) {
     Log::Fatal("The leaf predictions have %d rows, but the refit data has %d", nrow, train_data->num_data());

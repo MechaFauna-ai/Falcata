@@ -260,8 +260,7 @@ class Metadata {
   /*! \brief True if any ingested label was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_label() const { return has_non_finite_label_.load(std::memory_order_relaxed) != 0; }
 
-  /*! \brief Record that the label had NaN or inf (stored as 0 or clamped), when a stored label is set again */
-  inline void MarkNonFiniteLabel() { has_non_finite_label_.store(1, std::memory_order_relaxed); }
+  inline void SetHasNonFiniteLabel(bool value) { has_non_finite_label_.store(value ? 1 : 0, std::memory_order_relaxed); }
 
   /*! \brief True if any ingested sample weight was NaN or +/-inf before AvoidInf sanitization. */
   inline bool has_non_finite_weight() const { return has_non_finite_weight_.load(std::memory_order_relaxed) != 0; }
@@ -1256,6 +1255,16 @@ class Dataset {
   *        holds pointers into it (labels, weights, query boundaries), so it must be rebuilt once this changes.
   */
   inline uint64_t field_version() const { return field_version_; }
+
+  /*!
+  * \brief Put back a label that was replaced temporarily
+  *
+  * With an unchanged length the label stays in the same memory, so the field version goes back too: a Booster that
+  * trains on this Dataset must not rebuild its objective, which would drop training state such as pending gradients.
+  * \param has_non_finite Metadata::has_non_finite_label() of the label (stored labels are finite)
+  * \param field_version field_version() before the label was replaced
+  */
+  void RestoreLabel(const std::vector<label_t>& label, bool has_non_finite, uint64_t field_version);
 
   FALCATA_EXPORT bool SetFloatField(const char* field_name, const float* field_data, data_size_t num_element);
 

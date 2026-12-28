@@ -5283,6 +5283,17 @@ def _decode_owned_utf8(out_str: ctypes.c_void_p, out_len: int) -> str:
         _LIB.FLC_FreeOwnedBuffer(out_str)
 
 
+def _refit_target_to_numpy(target: _FALCATA_LabelType) -> np.ndarray:
+    """Convert one label vector, of any type that Dataset.set_label takes, to a float32 array."""
+    if isinstance(target, pd_DataFrame):
+        if len(target.columns) > 1:
+            raise ValueError("DataFrame for label cannot have multiple columns")
+        return np.ravel(_pandas_to_numpy(target, target_dtype=np.float32))
+    if _is_arrow_object(target) and not isinstance(target, pd_Series) and hasattr(target, "to_numpy"):
+        target = target.to_numpy()
+    return _list_to_1d_numpy(data=target, dtype=np.float32, name="target")
+
+
 class Booster:
     """Booster in Falcata."""
 
@@ -10233,6 +10244,36 @@ class Booster:
         )
         return train_set, new_params
 
+    def _refit_leaf_preds(
+        self,
+        data: _FALCATA_TrainDataType,
+        params: Dict[str, Any],
+        validate_features: bool,
+        kwargs: Dict[str, Any],
+    ) -> np.ndarray:
+        """Leaf index of every row in every tree, computed on the device the refit runs on."""
+        device = _choose_param_value(main_param_name="device_type", params=params, default_value="cpu")["device_type"]
+        if device in ("cuda", "gpu"):
+            if isinstance(data, (str, Path)):
+                _log_warning("Computing the leaves of a data file on the CPU: the CUDA predictor does not read files.")
+            else:
+                leaves = self.predict(
+                    data,
+                    num_iteration=-1,
+                    pred_leaf=True,
+                    validate_features=validate_features,
+                    device="cuda",
+                    **kwargs,
+                )
+                return np.ascontiguousarray(leaves, dtype=np.int32).reshape(len(leaves), -1)
+        predictor = _InnerPredictor.from_booster(booster=self, pred_parameter=deepcopy(kwargs))
+        return predictor.predict(  # type: ignore[return-value]
+            data=data,
+            start_iteration=-1,
+            pred_leaf=True,
+            validate_features=validate_features,
+        )
+
     def refit(
         self,
         data: _FALCATA_TrainDataType,
@@ -10413,24 +10454,13 @@ class Booster:
                     f"targets must be a list of label vectors or a 2-D array, got {targets.ndim} dimensions"
                 )
             targets = list(targets.T)
-        labels = [_list_to_1d_numpy(data=target, dtype=np.float32, name="target") for target in targets]
+        labels = [_refit_target_to_numpy(target) for target in targets]
         if not labels:
             raise ValueError("targets must hold at least one label vector")
         if any(len(label) != len(labels[0]) for label in labels):
             raise ValueError("All targets must have the same length")
         label_matrix = np.stack(labels)
 
-        # a dense matrix is traversed by the native refit; the other inputs by the native predictor for their format
-        mat: Optional[np.ndarray] = data if isinstance(data, np.ndarray) and data.ndim == 2 else None
-        if mat is None:
-            leaf_preds: np.ndarray = _InnerPredictor.from_booster(
-                booster=self, pred_parameter=deepcopy(kwargs)
-            ).predict(  # type: ignore[assignment]
-                data=data,
-                start_iteration=-1,
-                pred_leaf=True,
-                validate_features=validate_features,
-            )
         train_set, params = self._refit_dataset(
             data=data,
             label=labels[0],
@@ -10454,6 +10484,8 @@ class Booster:
 
         handles = (ctypes.c_void_p * len(labels))()
         params_str = _c_str(_param_dict_to_str(params))
+        # a dense matrix is traversed by the native refit; the other inputs by the native predictor for their format
+        mat: Optional[np.ndarray] = data if isinstance(data, np.ndarray) and data.ndim == 2 else None
         ptr_targets = label_matrix.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         if mat is not None:
             if mat.dtype not in (np.float32, np.float64):
@@ -10477,6 +10509,7 @@ class Booster:
                 )
             )
         else:
+            leaf_preds = self._refit_leaf_preds(data, params, validate_features, kwargs)
             nrow, ncol = leaf_preds.shape
             leaf_preds = leaf_preds.reshape(-1)
             ptr_leaves, _, _ = _c_int_array(leaf_preds)
@@ -10493,12 +10526,17 @@ class Booster:
                     handles,
                 )
             )
+        pending = [ctypes.c_void_p(handle) for handle in handles]
         result = []
-        for handle in handles:
-            booster = Booster._from_handle(ctypes.c_void_p(handle))
-            booster.pandas_categorical = train_set.pandas_categorical
-            booster.params = deepcopy(params)
-            result.append(booster)
+        try:
+            while pending:
+                booster = Booster._from_handle(pending.pop(0))  # owns the handle, also when it fails
+                booster.pandas_categorical = train_set.pandas_categorical
+                booster.params = deepcopy(params)
+                result.append(booster)
+        finally:
+            for handle in pending:
+                _LIB.FLC_BoosterFree(handle)
         return result
 
     def get_leaf_output(self, tree_id: int, leaf_id: int) -> float:
