@@ -8,11 +8,12 @@ import numpy as np
 import pytest
 
 import falcata as flc
-from falcata.basic import FalcataError
+from falcata.basic import FalcataError, _has_metal_predictor
 
 DEVICES = [
     "cpu",
     pytest.param("cuda", marks=pytest.mark.skipif(os.getenv("TASK", "") != "cuda", reason="needs CUDA")),
+    pytest.param("metal", marks=pytest.mark.skipif(not _has_metal_predictor(), reason="needs Metal")),
 ]
 
 
@@ -29,7 +30,7 @@ def _params(device, **extra):
     }
     if device == "cuda":
         params["cuda_plan"] = "auto,nonquant_deterministic:on"
-    else:
+    elif device == "cpu":
         params["force_col_wise"] = True  # otherwise timing chooses the histogram layout, which can change the last bits
     params.update(extra)
     return params
@@ -134,7 +135,7 @@ def test_matches_separate_training_calls(device, case):
         weight=weight,
         folds=folds,
     )
-    if device == "cpu":
+    if device != "cuda":
         np.testing.assert_array_equal(result.final_targets, final_target)
         np.testing.assert_array_equal(result.oof_predictions, oof)
         np.testing.assert_array_equal(result.student.predict(X), student.predict(X))

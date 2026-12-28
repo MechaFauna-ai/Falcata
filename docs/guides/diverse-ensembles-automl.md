@@ -458,7 +458,7 @@ without one fold. Their labels do depend on every fold, so they are used for not
 Every model is trained on a dataset built from its own training rows, so its bin boundaries come from those rows as well.
 Changing the labels, `Z` or `z_available` of fold F leaves the predictions for F bit-identical once training itself is
 repeatable: on the CPU with `force_col_wise=true` (or `force_row_wise=true`; otherwise timing chooses between them), on
-CUDA with `cuda_plan="auto,nonquant_deterministic:on"`. This says nothing about leaks that are already in the inputs, such as a
+CUDA with `cuda_plan="auto,nonquant_deterministic:on"`, and on Metal without extra settings. This says nothing about leaks that are already in the inputs, such as a
 column of `X` computed from the labels of all rows, or related rows in different folds. Pass `groups` for the latter.
 
 **Limits.** Squared loss only, dense input, one teacher, and a fixed number of rounds: early stopping is refused, because
