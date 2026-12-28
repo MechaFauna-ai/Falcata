@@ -84,6 +84,7 @@ OBJECTS = \
     treelearner/linear_tree_learner.o \
     treelearner/piecewise_linear_tree.o \
     treelearner/serial_tree_learner.o \
+    treelearner/serial_vector_leaf_oblivious.o \
     treelearner/tree_learner.o \
     treelearner/voting_parallel_tree_learner.o \
     utils/common.o \
