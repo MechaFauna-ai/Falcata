@@ -1531,6 +1531,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_colmajor_direct.cpp
       tests/cpp_tests/test_cuda_device_tree.cpp
       tests/cpp_tests/test_cuda_selective_device_prefix.cpp
+      tests/cpp_tests/test_cuda_device_tree_nonquant.cpp
       tests/cpp_tests/test_oblique_transform.cpp
       tests/cpp_tests/test_oob_early_stopping.cpp
       tests/cpp_tests/test_embedded_oblique_booster.cpp
