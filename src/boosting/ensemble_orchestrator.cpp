@@ -327,6 +327,7 @@ struct BatchedMemberInput {
 struct BatchedWaveOutput {
   std::vector<std::unique_ptr<Boosting>> models;
   std::vector<int> best_iterations;
+  std::vector<int64_t> trees_trained;  // per member
   std::vector<double> oof_predictions;  // group-major [num_oof_groups, num_data, num_class]
   int64_t total_trees_trained = 0;
   double peak_vram_mb = 0.0;
@@ -378,6 +379,7 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
   BatchedWaveOutput out;
   out.models.resize(static_cast<size_t>(k));
   out.best_iterations.resize(static_cast<size_t>(k), 0);
+  out.trees_trained.resize(static_cast<size_t>(k), 0);
 
 #ifdef USE_CUDA
   if (use_cuda) {
@@ -407,6 +409,8 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
         num_oof_groups, /*need_valid_metrics=*/false, time_limit_sec);
     for (int i = 0; i < k; ++i) {
       const size_t src_pos = static_cast<size_t>(inv_order[static_cast<size_t>(i)]);
+      out.trees_trained[static_cast<size_t>(i)] =
+          (res.models[src_pos] != nullptr) ? res.models[src_pos]->NumberOfTotalModel() : 0;
       out.models[static_cast<size_t>(i)] = std::move(res.models[src_pos]);
       out.best_iterations[static_cast<size_t>(i)] = res.best_iterations[src_pos];
     }
@@ -451,6 +455,7 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
                 /*need_valid_metrics=*/false, time_limit_sec, /*shared_feature_sampling=*/false);
   for (int i = 0; i < k; ++i) {
     const size_t src_pos = static_cast<size_t>(inv_order[static_cast<size_t>(i)]);
+    out.trees_trained[static_cast<size_t>(i)] = res.member_trees_trained[src_pos];
     out.models[static_cast<size_t>(i)] = std::move(res.models[src_pos]);
     out.best_iterations[static_cast<size_t>(i)] = res.best_iterations[src_pos];
   }
@@ -801,6 +806,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
       peak_vram_acc = std::max(peak_vram_acc, wave.peak_vram_mb);
       for (int exec_idx = 0; exec_idx < n_grp; ++exec_idx) {
         const size_t pos = static_cast<size_t>(exec_order[static_cast<size_t>(exec_idx)]);
+        out.family_stats[pos].trees_trained += wave.trees_trained[static_cast<size_t>(exec_idx)];
         out.family_models[pos].push_back(std::move(wave.models[static_cast<size_t>(exec_idx)]));
         out.family_best_iterations[pos].push_back(wave.best_iterations[static_cast<size_t>(exec_idx)]);
         copy_group_oof_row_subset(wave.oof_predictions, pos, pos, f);
@@ -809,17 +815,14 @@ SingleRepeatOutput RunSingleRepeatBatched(
     out.batch_wall_s = total_wall_s;
     for (int pos = 0; pos < n_grp; ++pos) {
       const size_t p = static_cast<size_t>(pos);
-      int64_t n_all = 0;
       int64_t n_eff = 0;
       const auto& fms = out.family_models[p];
       const auto& fbs = out.family_best_iterations[p];
       for (size_t idx = 0; idx < fms.size(); ++idx) {
-        n_all += (fms[idx] != nullptr) ? static_cast<int64_t>(fms[idx]->NumberOfTotalModel()) : 0;
         n_eff += ComputeEffectiveTrees(fms[idx].get(), fbs[idx], num_class);
       }
       auto& st = out.family_stats[p];
       st.train_s = total_wall_s / static_cast<double>(std::max(1, n_grp));
-      st.trees_trained = n_all;
       st.effective_trees = n_eff;
       st.peak_vram_mb = peak_vram_acc;
     }
@@ -975,7 +978,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
       const size_t m_idx = static_cast<size_t>(exec_idx) * static_cast<size_t>(nfold) + static_cast<size_t>(f);
       auto& mod = wave.models[m_idx];
       const int bi = wave.best_iterations[m_idx];
-      n_all += (mod != nullptr) ? static_cast<int64_t>(mod->NumberOfTotalModel()) : 0;
+      n_all += wave.trees_trained[m_idx];
       n_eff += ComputeEffectiveTrees(mod.get(), bi, num_class);
       out.family_models[pos].push_back(std::move(mod));
       out.family_best_iterations[pos].push_back(bi);
@@ -1082,6 +1085,7 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
       const bool has_res_oof = res_f.oof_predictions.size() >= oof_elems;
       for (int exec_i = 0; exec_i < n_grp; ++exec_i) {
         const size_t pos = static_cast<size_t>(exec_order[static_cast<size_t>(exec_i)]);
+        out.family_stats[pos].trees_trained += res_f.member_trees_trained[static_cast<size_t>(exec_i)];
         out.family_models[pos].push_back(std::move(res_f.models[static_cast<size_t>(exec_i)]));
         out.family_best_iterations[pos].push_back(res_f.best_iterations[static_cast<size_t>(exec_i)]);
         if (has_res_oof) {
@@ -1096,17 +1100,14 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
     }
     out.batch_wall_s = total_wall_s;
     for (int pos = 0; pos < n_grp; ++pos) {
-      int64_t n_all = 0;
       int64_t n_eff = 0;
       const auto& fms = out.family_models[static_cast<size_t>(pos)];
       const auto& fbs = out.family_best_iterations[static_cast<size_t>(pos)];
       for (size_t idx = 0; idx < fms.size(); ++idx) {
-        n_all += (fms[idx] != nullptr) ? static_cast<int64_t>(fms[idx]->NumberOfTotalModel()) : 0;
         n_eff += ComputeEffectiveTrees(fms[idx].get(), fbs[idx], num_class);
       }
       auto& st = out.family_stats[static_cast<size_t>(pos)];
       st.train_s = total_wall_s / static_cast<double>(std::max(1, n_grp));
-      st.trees_trained = n_all;
       st.effective_trees = n_eff;
       st.peak_vram_mb = 0.0;
     }
@@ -1161,8 +1162,8 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
     for (int f = 0; f < nfold; ++f) {
       auto& mod = res.models[k_off];
       const int bi = res.best_iterations[k_off];
+      n_all += res.member_trees_trained[k_off];
       ++k_off;
-      n_all += (mod != nullptr) ? static_cast<int64_t>(mod->NumberOfTotalModel()) : 0;
       n_eff += ComputeEffectiveTrees(mod.get(), bi, num_class);
       out.family_models[pos].push_back(std::move(mod));
       out.family_best_iterations[pos].push_back(bi);

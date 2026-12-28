@@ -146,6 +146,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   no effect when its family was trained alone or with `batch_mode="by_family"`.
 - Fixed: `early_stopping_min_delta` was ignored for `DiverseEnsemble` families that are
   trained one fold at a time, such as `linear_tree`, and for multiclass.
+- Fixed: with `model_shrink_rate` or `nesterov` and early stopping, the fold models of
+  `DiverseEnsemble` and `Ensemble` did not match their out-of-fold predictions.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.

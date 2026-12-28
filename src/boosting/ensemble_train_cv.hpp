@@ -82,6 +82,8 @@ struct FoldRowOptions {
 struct FoldMemberTrainResult {
   std::vector<std::unique_ptr<Boosting>> models;
   std::vector<int> best_iterations;
+  // trees each member trained; its model can have fewer (GBDT::FoldModelIterations)
+  std::vector<int64_t> member_trees_trained;
   std::vector<double> oof_predictions;
   int num_output_classes = 1;
   int64_t total_trees_trained = 0;
@@ -654,6 +656,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   FoldMemberTrainResult result;
   result.models.resize(static_cast<size_t>(num_members));
   result.best_iterations.assign(static_cast<size_t>(num_members), 0);
+  result.member_trees_trained.assign(static_cast<size_t>(num_members), 0);
   result.num_output_classes = num_classes;
   if (return_oof && fold_ids != nullptr) {
     const size_t oof_elems = CheckedEnsembleOOFElements(
@@ -743,6 +746,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
           }
         }
       }
+      result.member_trees_trained[static_cast<size_t>(m)] = bst->NumberOfTotalModel();
       result.models[static_cast<size_t>(m)] = bst->Clone(0, -1);
       continue;
     }
@@ -864,7 +868,8 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
 
     // Clone into a self-contained Boosting instance owning its own Config/Objective so no
     // raw pointers dangle after temporary per-member Dataset/Config/Objective objects are destroyed.
-    std::unique_ptr<Boosting> cloned = bst->Clone(0, -1);
+    result.member_trees_trained[static_cast<size_t>(m)] = bst->NumberOfTotalModel();
+    std::unique_ptr<Boosting> cloned = bst->Clone(0, GBDT::FoldModelIterations(cfg, final_best));
     if (use_nested_ctr && cv_member && fold_ctr_pools[static_cast<size_t>(sp.fold_id)] != nullptr) {
       cloned->SetCatCTRPool(fold_ctr_pools[static_cast<size_t>(sp.fold_id)]->Clone());
     }
