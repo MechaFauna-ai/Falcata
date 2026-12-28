@@ -59,21 +59,10 @@ inline VectorLeafPlan ResolvePlan(const Config* config) {
                           obj == std::string("multi_label") ||
                           obj == std::string("ordinal_cdf") ||
                           obj == std::string("distributional"));
-  const std::string& sm = config->sketch_method;
+  const std::string sm = config->ResolvedSketchMethod();
   if (sm == std::string("none")) {
     plan.sketch_method = SketchMethod::kNone;
     plan.sketch_targets = plan.full_targets;
-  } else if (sm == std::string("auto")) {
-    if (plan.full_targets > 16 ||
-        (config->sketch_outputs > 0 && config->sketch_outputs < plan.full_targets)) {
-      plan.sketch_method = SketchMethod::kRandomProj;
-      plan.sketch_targets = (config->sketch_outputs > 0)
-                                ? config->sketch_outputs
-                                : std::min(plan.full_targets, 16);
-    } else {
-      plan.sketch_method = SketchMethod::kNone;
-      plan.sketch_targets = plan.full_targets;
-    }
   } else if (sm == std::string("top_k")) {
     plan.sketch_method = SketchMethod::kTopK;
     plan.sketch_targets = (config->sketch_outputs > 0)

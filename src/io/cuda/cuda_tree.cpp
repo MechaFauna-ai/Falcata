@@ -465,9 +465,20 @@ void CUDATree::LeafIndexOnDevice(const Dataset* data, const data_size_t* used_da
   LaunchAddPredictionToScoreKernel(data, used_data_indices, num_data, nullptr, leaf_index);
 }
 
+void CUDATree::RecordInternalValuesVec() {
+  CHECK_GT(leaf_value_dim_, 1);
+  CHECK_EQ(num_leaves_, 1);
+  cuda_internal_values_vec_.Resize(static_cast<size_t>(std::max(max_leaves_ - 1, 1)) *
+                                   static_cast<size_t>(leaf_value_dim_));
+}
+
 void CUDATree::SetVectorLeafValuesFromSplit(const int left_leaf_index, const int right_leaf_index,
                                             const CUDASplitInfo* cuda_split_info) {
   CHECK_GT(leaf_value_dim_, 1);
+  if (cuda_internal_values_vec_.Size() > 0) {
+    // the split's node is right_leaf_index - 1; the left child still holds the node's own outputs
+    LaunchRecordVectorInternalValuesKernel(nullptr, right_leaf_index, left_leaf_index);
+  }
   LaunchSetVectorLeafValuesFromSplitKernel(left_leaf_index, right_leaf_index, cuda_split_info);
 }
 
@@ -475,6 +486,9 @@ void CUDATree::SetVectorLeafValuesFromSplitBatch(const int num_splits) {
   CHECK_GT(leaf_value_dim_, 1);
   if (num_splits <= 0) {
     return;
+  }
+  if (cuda_internal_values_vec_.Size() > 0) {
+    LaunchRecordVectorInternalValuesKernel(cuda_batch_splits_.RawDataReadOnly(), num_splits, -1);
   }
   LaunchSetVectorLeafValuesFromSplitBatchKernel(num_splits);
 }
@@ -651,9 +665,17 @@ void CUDATree::ToHost(void* readback_staging_host, void* readback_staging_device
   if (leaf_value_dim_ > 1) {
     const size_t vec_elems = num_leaves_size * static_cast<size_t>(leaf_value_dim_);
     leaf_values_vec_.resize(vec_elems);
-    if (vec_elems > 0) {
+    if (vec_elems > 0 && !leaf_vectors_pending_) {
       CopyFromCUDADeviceToHost<double>(leaf_values_vec_.data(), cuda_leaf_values_vec_.RawData(),
         vec_elems, __FILE__, __LINE__);
+    }
+    if (cuda_internal_values_vec_.Size() > 0) {
+      internal_values_vec_.resize((num_leaves_size - 1) * static_cast<size_t>(leaf_value_dim_));
+      if (!internal_values_vec_.empty()) {
+        CopyFromCUDADeviceToHost<double>(internal_values_vec_.data(), cuda_internal_values_vec_.RawData(),
+          internal_values_vec_.size(), __FILE__, __LINE__);
+      }
+      cuda_internal_values_vec_.Clear();
     }
   }
 
@@ -942,6 +964,11 @@ void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& split
   if (leaf_value_dim_ > 1) {
     leaf_values_vec_.resize(n_leaves * static_cast<size_t>(leaf_value_dim_));
   }
+  const bool record_internal_vec = cuda_internal_values_vec_.Size() > 0;
+  cuda_internal_values_vec_.Clear();
+  if (record_internal_vec) {
+    internal_values_vec_.resize(n_internal * static_cast<size_t>(leaf_value_dim_));
+  }
   leaf_parent_[0] = -1;
   leaf_depth_[0] = 0;
   leaf_value_[0] = root_value;
@@ -981,6 +1008,10 @@ void CUDATree::RebuildFromHostSplits(const std::vector<CUDATreeHostSplit>& split
       CHECK_EQ(static_cast<int>(s.vec_right_values.size()), leaf_value_dim_);
       const size_t left_base = static_cast<size_t>(leaf_index) * leaf_value_dim_;
       const size_t right_base = static_cast<size_t>(num_leaves_) * leaf_value_dim_;
+      if (record_internal_vec) {
+        std::copy_n(leaf_values_vec_.begin() + left_base, leaf_value_dim_,
+                    internal_values_vec_.begin() + static_cast<size_t>(new_node_index) * leaf_value_dim_);
+      }
       for (int target = 0; target < leaf_value_dim_; ++target) {
         const double left_value = s.vec_left_values[target];
         const double right_value = s.vec_right_values[target];
@@ -1132,6 +1163,11 @@ void CUDATree::SyncPostPrunedToCUDA(int orig_num_cat, cudaStream_t stream, doubl
       src = pinned_staging;
     }
     CopyFromHostToCUDADeviceAsync<double>(cuda_leaf_value_.RawData(), src, n, stream, __FILE__, __LINE__);
+    if (leaf_value_dim_ > 1 && !leaf_vectors_pending_) {
+      // the tree got smaller, so its outputs fit
+      CopyFromHostToCUDADevice<double>(cuda_leaf_values_vec_.RawData(), leaf_values_vec_.data(),
+        n * static_cast<size_t>(leaf_value_dim_), __FILE__, __LINE__);
+    }
   }
   if (orig_num_cat > 0) {
     // Clear stale pre-prune device categorical copies; oob_node_table reads compacted host arrays directly

@@ -28,6 +28,7 @@
 #include "cost_effective_gradient_boosting.hpp"
 #include "oblique_mhld_math.hpp"
 #include "serial_vector_leaf.hpp"
+#include "serial_vector_leaf_reg.hpp"
 #include "vector_leaf_histogram.hpp"
 
 namespace Falcata {
@@ -4169,6 +4170,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   using vector_leaf_cpu::ResolvePlan;
   using vector_leaf_cpu::VectorLeafPlan;
   using vector_leaf_cpu::VectorSplitCandidate;
+  const uint64_t root_node_key = vector_leaf_key::Root(vec_tree_count_++);
   const VectorLeafPlan plan = ResolvePlan(config_);
   const int T = plan.full_targets;
   const int K = plan.sketch_targets;
@@ -4259,6 +4261,13 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     return tree.release();
   }
 
+  // The options that change the search or the outputs; without any of them everything below is the plain closed form.
+  const bool use_reg = vector_leaf_cpu::UsesRegSearch(config_);
+  const VectorLeafReg reg{config_->lambda_l1, VectorSearchMaxDeltaStep(config_), config_->path_smooth};
+  const bool custom_bynode = col_sampler_.has_custom_bynode_sampling();
+  const bool use_bynode = custom_bynode || config_->feature_fraction_bynode < 1.0;
+  const bool record_node_values = config_->post_prune_gamma > 0.0;
+
   const int max_leaves = config_->num_leaves;
   const int max_depth = config_->max_depth;
   const int hist_entry_stride = K + 1;
@@ -4274,6 +4283,12 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   std::vector<double> leaf_sum_h(static_cast<size_t>(max_leaves), 0.0);
   std::vector<data_size_t> leaf_cnt(static_cast<size_t>(max_leaves), 0);
   std::vector<VectorSplitCandidate> best_split(static_cast<size_t>(max_leaves));
+  // per-node keys, and each leaf's K searched outputs (its children's parent outputs)
+  std::vector<uint64_t> node_key(static_cast<size_t>(max_leaves), 0);
+  node_key[0] = root_node_key;
+  std::vector<std::vector<double>> leaf_search_out(use_reg ? static_cast<size_t>(max_leaves) : 0);
+  std::vector<double> node_values(
+      record_node_values ? static_cast<size_t>(std::max(max_leaves - 1, 0)) * static_cast<size_t>(T) : 0, 0.0);
 
   // Root sums.
   leaf_sum_g[0].assign(static_cast<size_t>(K), 0.0);
@@ -4290,9 +4305,20 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   }
   leaf_sum_h[0] = root_h;
   leaf_cnt[0] = root_cnt;
+  if (use_reg) {
+    // nothing smooths the root: its "parent" output is its own, without the quantized hessian ridge (as CUDA)
+    const VectorLeafReg root_reg{reg.lambda_l1, reg.max_delta_step, 0.0};
+    leaf_search_out[0].resize(static_cast<size_t>(K));
+    for (int k = 0; k < K; ++k) {
+      leaf_search_out[0][static_cast<size_t>(k)] =
+          root_reg.Output(leaf_sum_g[0][static_cast<size_t>(k)], root_h + 2.0 * eps, config_->lambda_l2, root_cnt, 0.0);
+    }
+  }
   if (!plan.needs_full_refit) {
     for (int t = 0; t < T; ++t) {
-      const double out = -leaf_sum_g[0][static_cast<size_t>(t)] / (root_h + eff_lambda_l2);
+      const double out = use_reg ? reg.Output(leaf_sum_g[0][static_cast<size_t>(t)], root_h + 2.0 * eps, eff_lambda_l2,
+                                              root_cnt, leaf_search_out[0][static_cast<size_t>(t)])
+                                 : -leaf_sum_g[0][static_cast<size_t>(t)] / (root_h + eff_lambda_l2);
       tree->SetLeafOutput(0, t, out);
     }
   }
@@ -4321,6 +4347,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   };
 
   std::vector<VectorSplitCandidate> feat_cands(static_cast<size_t>(num_active_feats));
+  std::vector<int8_t> node_mask;
   auto find_best_split_for_leaf = [&](int leaf) {
     best_split[static_cast<size_t>(leaf)] = VectorSplitCandidate{};
     if (static_cast<int64_t>(leaf_cnt[static_cast<size_t>(leaf)]) <
@@ -4341,14 +4368,45 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     const double* hbuf = leaf_hists[static_cast<size_t>(leaf)].data();
     const int omp_threads = num_threads;
     const int n_feats = num_active_feats;
+    if (use_bynode) {
+      if (custom_bynode) {
+        // split_select_weights, always_split_variables and feature_groups sample as they do for scalar trees
+        col_sampler_.GetByNode(tree.get(), leaf, &node_mask);
+      } else {
+        // keyed by the node's path, as the CUDA learner: both devices search the same features
+        node_mask.resize(static_cast<size_t>(num_features_));
+        col_sampler_.GetByNodeKeyed(node_key[static_cast<size_t>(leaf)], node_mask.data());
+      }
+    }
+    vector_leaf_cpu::RegNode reg_node;
+    if (use_reg) {
+      reg_node.reg = reg;
+      reg_node.extra_trees = config_->extra_trees;
+      reg_node.extra_seed_key = vector_leaf_key::ExtraSeed(config_->extra_seed);
+      reg_node.node_key = node_key[static_cast<size_t>(leaf)];
+      reg_node.parent_output = leaf_search_out[static_cast<size_t>(leaf)].data();
+    }
 
 #pragma omp parallel for num_threads(omp_threads) schedule(guided) if (n_feats > 1)
     for (int fi = 0; fi < n_feats; ++fi) {
       const int f = active_features[static_cast<size_t>(fi)];
       const double* f_hist = hbuf + feat_bin_offsets[static_cast<size_t>(fi)] * static_cast<size_t>(hist_entry_stride);
-      FindBestSplitForFeature(train_data_, config_, f, K, f_hist, p_grad, parent_h,
-                              leaf_cnt[static_cast<size_t>(leaf)], min_gain_shift,
-                              &feat_cands[static_cast<size_t>(fi)], quant_hessian_ridge_);
+      VectorSplitCandidate* cand = &feat_cands[static_cast<size_t>(fi)];
+      if (use_bynode && node_mask[static_cast<size_t>(f)] == 0) {
+        cand->gain = kMinScore;
+        continue;
+      }
+      if (use_reg) {
+        vector_leaf_cpu::FindBestSplitForFeatureReg(
+            train_data_, config_, reg_node, f, K, f_hist, p_grad, parent_h, leaf_cnt[static_cast<size_t>(leaf)],
+            cand, quant_hessian_ridge_);
+      } else {
+        FindBestSplitForFeature(train_data_, config_, f, K, f_hist, p_grad, parent_h,
+                                leaf_cnt[static_cast<size_t>(leaf)], min_gain_shift, cand, quant_hessian_ridge_);
+      }
+      if (custom_bynode && cand->gain > 0.0) {
+        cand->gain *= col_sampler_.feature_group_gain_weight(f);  // feature_group_weights
+      }
     }
 
     VectorSplitCandidate winner;
@@ -4411,8 +4469,28 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       const double leaf_l2 = (chosen.is_categorical && !chosen.is_one_hot)
                                  ? (eff_lambda_l2 + config_->cat_l2)
                                  : eff_lambda_l2;
-      const double left_out0 = -chosen.left_sum_grad[0] / (chosen.left_sum_hessian + leaf_l2);
-      const double right_out0 = -chosen.right_sum_grad[0] / (chosen.right_sum_hessian + leaf_l2);
+      // per searched plane (with full refit these only feed path_smooth; the leaves are refitted at the end)
+      std::vector<double> left_out(static_cast<size_t>(K));
+      std::vector<double> right_out(static_cast<size_t>(K));
+      for (int k = 0; k < K; ++k) {
+        const size_t i = static_cast<size_t>(k);
+        if (use_reg) {
+          const double parent_out = leaf_search_out[static_cast<size_t>(best_leaf)][i];
+          left_out[i] = reg.Output(chosen.left_sum_grad[i], chosen.left_sum_hessian + eps, leaf_l2,
+                                   chosen.left_count, parent_out);
+          right_out[i] = reg.Output(chosen.right_sum_grad[i], chosen.right_sum_hessian + eps, leaf_l2,
+                                    chosen.right_count, parent_out);
+        } else {
+          left_out[i] = -chosen.left_sum_grad[i] / (chosen.left_sum_hessian + leaf_l2);
+          right_out[i] = -chosen.right_sum_grad[i] / (chosen.right_sum_hessian + leaf_l2);
+        }
+      }
+      const double left_out0 = left_out[0];
+      const double right_out0 = right_out[0];
+      if (record_node_values && !plan.needs_full_refit) {
+        std::copy_n(tree->LeafOutputVector(best_leaf), static_cast<size_t>(T),
+                    node_values.begin() + static_cast<size_t>(next_leaf_id - 1) * static_cast<size_t>(T));
+      }
       const float reported_gain = static_cast<float>(chosen.gain + config_->min_gain_to_split);
 
       int right_leaf = -1;
@@ -4450,14 +4528,17 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
 
       if (!plan.needs_full_refit) {
         for (int t = 0; t < T; ++t) {
-          tree->SetLeafOutput(best_leaf, t,
-                              -chosen.left_sum_grad[static_cast<size_t>(t)] /
-                                  (chosen.left_sum_hessian + leaf_l2));
-          tree->SetLeafOutput(right_leaf, t,
-                              -chosen.right_sum_grad[static_cast<size_t>(t)] /
-                                  (chosen.right_sum_hessian + leaf_l2));
+          tree->SetLeafOutput(best_leaf, t, left_out[static_cast<size_t>(t)]);
+          tree->SetLeafOutput(right_leaf, t, right_out[static_cast<size_t>(t)]);
         }
       }
+      if (use_reg) {
+        leaf_search_out[static_cast<size_t>(best_leaf)] = std::move(left_out);
+        leaf_search_out[static_cast<size_t>(right_leaf)] = std::move(right_out);
+      }
+      const uint64_t parent_key = node_key[static_cast<size_t>(best_leaf)];
+      node_key[static_cast<size_t>(best_leaf)] = vector_leaf_key::Left(parent_key);
+      node_key[static_cast<size_t>(right_leaf)] = vector_leaf_key::Right(parent_key);
 
       split_left_leaf = best_leaf;
       split_right_leaf = right_leaf;
@@ -4495,9 +4576,25 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
                                                             : kMaxIdleHistogramMB;
   hist_builder->Trim(static_cast<size_t>(idle_mb * 1024.0 * 1024.0));
 
+  // prune before the refit, so merged leaves are refitted on all their rows
+  if (record_node_values && tree->num_leaves() > 1) {
+    const int orig_num_leaves = tree->num_leaves();
+    std::vector<int> old_to_new_leaf;
+    node_values.resize(static_cast<size_t>(orig_num_leaves - 1) * static_cast<size_t>(T));
+    tree->SetInternalValuesVec(std::move(node_values));
+    if (tree->PostPrune(config_->post_prune_gamma, &old_to_new_leaf) > 0) {
+      data_partition_->MergeLeaves(orig_num_leaves, tree->num_leaves(), old_to_new_leaf);
+    }
+  }
+
   if (plan.needs_full_refit ||
       (!IsCUDATreeLearner() && config_->use_quantized_grad && config_->quant_train_renew_leaf)) {
-    RefitFullVectorLeavesCPU(tree.get(), data_partition_.get(), config_, gradients, hessians, num_data_, T);
+    if (reg.smoothing()) {
+      vector_leaf_cpu::RefitFullVectorLeavesSmoothCPU(
+          tree.get(), data_partition_.get(), config_, gradients, hessians, num_data_, T);
+    } else {
+      RefitFullVectorLeavesCPU(tree.get(), data_partition_.get(), config_, gradients, hessians, num_data_, T);
+    }
     tree->RecomputeInternalValuesFromLeaves();
   }
   return tree.release();

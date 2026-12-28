@@ -558,6 +558,8 @@ class SerialTreeLearner: public TreeLearner {
   uint64_t vec_sketch_iter_ = 0;
   /*! \brief Histogram builder of tree_mode=vector_leaf; keeps its buffers from tree to tree */
   std::unique_ptr<vector_leaf_cpu::VectorHistogramBuilder> vec_hist_builder_;
+  /*! \brief vector leaves: trees grown so far, the root of the per-node keys (feature_fraction_bynode, extra_trees) */
+  uint64_t vec_tree_count_ = 0;
 
   std::unique_ptr<CpuGradientDiscretizer> cpu_quantizer_;
   std::vector<score_t> cpu_quant_gradients_;

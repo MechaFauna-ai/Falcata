@@ -181,6 +181,10 @@ class Tree {
   */
   int PostPrune(double min_gain, std::vector<int>* old_to_new_leaf = nullptr);
 
+  /*! \brief Vector leaves, training only: every internal node's outputs, flat [node][target] (what each node's leaf held
+   *  before it was split). PostPrune gives them to the leaves it merges, then drops them; not part of the model. */
+  void SetInternalValuesVec(std::vector<double> values) { internal_values_vec_ = std::move(values); }
+
   /*! \brief Get the output of one leaf */
   inline double LeafOutput(int leaf) const { return leaf_value_[leaf]; }
 
@@ -975,6 +979,8 @@ class Tree {
   int leaf_value_dim_ = 1;
   /*! \brief Flat [leaf][target] outputs when leaf_value_dim_ > 1. */
   std::vector<double> leaf_values_vec_;
+  /*! \brief Flat [internal node][target] outputs, only between SetInternalValuesVec and PostPrune. */
+  std::vector<double> internal_values_vec_;
   /*! \brief weight of leaves */
   std::vector<double> leaf_weight_;
   /*! \brief Optional PGBM per-leaf variance estimates (scaled by tree shrinkage^2; empty when disabled). */

@@ -472,6 +472,14 @@ class CUDABestSplitFinder {
   /*! \brief the tree learner draws per-node masks for the level flows (feature_fraction_bynode < 1 without
    *  interaction constraints): SupportsBatchedLevel no longer refuses select_features_by_node, and every level find
    *  reads the per-leaf row table of the last CommitLevelNodeMasks */
+  /*! \brief vector leaves with extra_trees: the node keys (vector_leaf_key) of the leaves the next search covers, the
+   *  only state its thresholds are drawn from. Per pair: the smaller and the larger leaf's. */
+  void SetVectorPairNodeKeys(const uint64_t smaller_key, const uint64_t larger_key) {
+    vec_pair_node_keys_[0] = smaller_key;
+    vec_pair_node_keys_[1] = larger_key;
+  }
+  /*! \brief per level: two keys (smaller, larger role) for each pair, uploaded on stream */
+  void SetVectorLevelNodeKeys(const std::vector<uint64_t>& keys, cudaStream_t stream);
   void EnableLevelNodeMasks(const bool enable) { level_node_masks_ = enable && select_features_by_node_; }
 
   /*! \brief Turn per-node feature selection on or off after a parameter reset (interaction constraints,
@@ -1142,6 +1150,29 @@ class CUDABestSplitFinder {
     const data_size_t global_num_data_in_larger_leaf,
     const VectorQuantArgs& quant);
 
+  /*! \brief lambda_l1, max_delta_step, path_smooth or extra_trees: the vector-leaf search takes the kernels of
+   *  cuda_best_split_finder_vector_reg.cu instead of the tuned closed-form ones */
+  bool VectorUsesRegSearch() const;
+  void LaunchFindBestSplitsForLeafKernelVectorReg(
+    const CUDALeafSplitsStruct* leaf_planes,
+    const bool is_larger,
+    const data_size_t num_data,
+    const VectorQuantArgs& quant,
+    cudaStream_t stream);
+  void LaunchFindBestSplitsForLevelKernelVectorReg(
+    const CUDAHybridPairDescriptor* pair_descs,
+    const int num_pairs,
+    const CUDALeafSplitsStruct* plane_slab,
+    const VectorQuantArgs& quant);
+  /*! \brief per-pair vector search: the leaf's feature mask (its own with per-node sampling, else the tree's) */
+  const int8_t* VectorLeafFeatureMask(const bool is_larger) const {
+    if (!select_features_by_node_) {
+      return cuda_is_feature_used_bytree_.RawDataReadOnly();
+    }
+    return is_larger ? is_feature_used_by_larger_node_.RawDataReadOnly() :
+      is_feature_used_by_smaller_node_.RawDataReadOnly();
+  }
+
   void LaunchAssignVecPayloadKernel(CUDASplitInfo* cuda_split_infos, double* payload_slab, size_t len);
 
   template <bool USE_SPECIAL, typename GAIN_T>
@@ -1326,6 +1357,8 @@ class CUDABestSplitFinder {
   bool use_quantized_grad_ = false;
   double path_smooth_;
   double max_delta_step_;
+  /*! \brief vector leaves: VectorSearchMaxDeltaStep */
+  double vec_search_max_delta_step_;
   std::vector<cudaStream_t> cuda_streams_;
   std::vector<cudaStream_t> owned_cuda_streams_;
   cudaStream_t exec_stream_ = nullptr;
@@ -1477,6 +1510,9 @@ class CUDABestSplitFinder {
   int vec_max_scan_len_ = 0;
   CUDAVector<double> cuda_vec_payload_task_;
   CUDAVector<double> cuda_vec_payload_leaf_;
+  /*! \brief vector leaves with extra_trees: the searched nodes' keys */
+  CUDAVector<uint64_t> cuda_vec_level_node_keys_;
+  uint64_t vec_pair_node_keys_[2] = {0, 0};
   CUDAVector<int> cuda_invalidate_leaves_;
   /*! \brief cuda_plan key invalidate_async: the host source of the last asynchronous upload of the leaf list */
   std::vector<int> invalidate_leaves_host_;

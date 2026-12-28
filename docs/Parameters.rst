@@ -294,7 +294,9 @@ Core Parameters
 
    -  used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
 
-   -  SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+   -  SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1`` or ``max_delta_step`` is set), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+
+   -  ``random_proj`` cannot be combined with ``lambda_l1`` or ``max_delta_step``: they limit each target separately, and a projection mixes the targets
 
 -  ``sketch_outputs`` :raw-html:`<a id="sketch_outputs" title="Permalink to this parameter" href="#sketch_outputs">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``sketch_dim``, constraints: ``sketch_outputs >= 0``
 

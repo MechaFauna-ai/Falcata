@@ -981,6 +981,7 @@ set(
       src/treelearner/cuda/cuda_pgbm_leaf_var.cu
       src/treelearner/cuda/cuda_single_gpu_tree_learner.cpp
       src/treelearner/cuda/cuda_best_split_finder_vector.cu
+      src/treelearner/cuda/cuda_best_split_finder_vector_reg.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp64.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_fast_nonquant_fp64.cu
       src/treelearner/cuda/cuda_best_split_finder_leaf_special_nonquant_fp64.cu

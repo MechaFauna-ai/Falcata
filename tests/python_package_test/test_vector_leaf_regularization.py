@@ -1,0 +1,853 @@
+"""lambda_l1, max_delta_step, path_smooth, extra_trees, feature_fraction_bynode and post_prune_gamma on vector leaves.
+
+The expected trees come from ``grow_reference``, a brute-force learner written from the formulas: it scores every
+partition of every node on raw rows, with no histograms and no code shared with the library.
+"""
+
+import math
+import os
+from dataclasses import dataclass, field
+
+import numpy as np
+import pytest
+
+import falcata as flc
+
+IS_CUDA = os.environ.get("TASK") == "cuda"
+DEVICES = ["cpu", "cuda"] if IS_CUDA else ["cpu"]
+EPS = 1e-15
+MASK64 = (1 << 64) - 1
+
+
+# ---- the stateless draws ------------------------------------------------------------------------------------------
+
+
+def _mix(z):
+    z = (z + 0x9E3779B97F4A7C15) & MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & MASK64
+    return z ^ (z >> 31)
+
+
+def _root_key(tree_index):
+    return _mix(tree_index ^ 0x3C6EF372FE94F82B)
+
+
+def _child_keys(key):
+    return _mix(key ^ 0x6A09E667F3BCC908), _mix(key ^ 0xBB67AE8584CAA73B)
+
+
+def _extra_draw(extra_seed, key, feature, n):
+    if n <= 0:
+        return 0
+    z = _mix(_mix(key ^ _mix(extra_seed ^ 0xA54FF53A5F1D36F1)) ^ feature)
+    return ((z >> 32) * n) >> 32
+
+
+def _node_features(seed, key, num_features, fraction):
+    """The features ColSampler::GetByNodeKeyed samples for a node."""
+    count = max(int(num_features * fraction + 0.5), 1)
+    if count >= num_features:
+        return set(range(num_features))
+    x = _mix(_mix(seed) ^ key) >> 32
+    if count > 1 and count > num_features / math.log2(count):
+        sampled = set()
+        for i in range(num_features):
+            x = (214013 * x + 2531011) & 0xFFFFFFFF
+            if ((x >> 16) & 0x7FFF) / 32768.0 < (count - len(sampled)) / (num_features - i):
+                sampled.add(i)
+        return sampled
+    sampled = set()
+    for r in range(num_features - count, num_features):
+        x = (214013 * x + 2531011) & 0xFFFFFFFF
+        v = (x & 0x7FFFFFFF) % (r + 1)
+        sampled.add(r if v in sampled else v)
+    return sampled
+
+
+# ---- the brute-force learner --------------------------------------------------------------------------------------
+
+DEFAULTS = {
+    "lambda_l1": 0.0,
+    "lambda_l2": 0.0,
+    "max_delta_step": 0.0,
+    "path_smooth": 0.0,
+    "extra_trees": False,
+    "extra_seed": 6,
+    "feature_fraction_bynode": 1.0,
+    "feature_fraction_seed": 2,
+    "post_prune_gamma": 0.0,
+    "min_gain_to_split": 0.0,
+    "min_data_in_leaf": 20,
+    "min_sum_hessian_in_leaf": 1e-3,
+    "num_leaves": 31,
+    "max_depth": -1,
+    "learning_rate": 0.1,
+    "cat_l2": 10.0,
+    "cat_smooth": 10.0,
+    "max_cat_to_onehot": 4,
+    "max_cat_threshold": 32,
+    "min_data_per_group": 100,
+}
+
+
+def _output(g, h, l2, count, parent, p):
+    out = -np.sign(g) * np.maximum(np.abs(g) - p["lambda_l1"], 0.0) / (h + l2)
+    if p["max_delta_step"] > 0:
+        out = np.clip(out, -p["max_delta_step"], p["max_delta_step"])
+    if p["path_smooth"] > EPS:
+        weight = count / p["path_smooth"]
+        out = out * weight / (weight + 1) + parent / (weight + 1)
+    return out
+
+
+def _gain_at(g, h, l2, out, p):
+    shrunk = np.sign(g) * np.maximum(np.abs(g) - p["lambda_l1"], 0.0)
+    return float(np.sum(-(2.0 * shrunk * out + (h + l2) * out * out)))
+
+
+def _gain(g, h, l2, count, parent, p):
+    return _gain_at(g, h, l2, _output(g, h, l2, count, parent, p), p)
+
+
+@dataclass(eq=False)
+class _Node:
+    rows: np.ndarray
+    key: int
+    depth: int
+    output: np.ndarray
+    split: tuple = None
+    left: "_Node" = None
+    right: "_Node" = None
+    gain: float = field(default=-np.inf)
+
+    def leaves(self):
+        return [self] if self.left is None else self.left.leaves() + self.right.leaves()
+
+
+def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
+    """Yield (left mask, l2) of every partition of the node the learner may choose for one feature."""
+    n = len(x)
+    if not is_cat:
+        has_nan_bin = bool(bins["nan"])
+        num_bin = len(bins["values"]) + has_nan_bin
+        drawn = _extra_draw(p["extra_seed"], key, feature, num_bin - 2) if p["extra_trees"] else None
+        missing = np.isnan(x)
+        for t, value in enumerate(bins["values"]):
+            if drawn is not None and t != drawn:
+                continue
+            below = x <= value
+            yield below | missing, p["lambda_l2"]
+            if has_nan_bin:
+                yield below, p["lambda_l2"]
+        return
+    cats = bins["cats"]
+    if len(cats) + 1 <= p["max_cat_to_onehot"]:
+        drawn = _extra_draw(p["extra_seed"], key, feature, len(cats)) if p["extra_trees"] else None
+        for i, c in enumerate(cats):
+            if drawn is None or i == drawn:
+                yield x == c, p["lambda_l2"]
+        return
+    stats = []
+    for c in cats:
+        rows = x == c
+        if rows.sum() >= p["cat_smooth"]:
+            stats.append((grad[rows].sum() / (hess[rows].sum() + p["cat_smooth"]), c, int(rows.sum())))
+    stats.sort(key=lambda s: s[0])
+    limit = min(len(stats), p["max_cat_threshold"], (len(stats) + 1) // 2)
+    drawn = _extra_draw(p["extra_seed"], key, feature, limit - 1) if p["extra_trees"] else None
+    for order in (stats, stats[::-1]):
+        count = accepted = 0
+        for i in range(limit):
+            count += order[i][2]
+            if count < p["min_data_in_leaf"]:
+                continue
+            if n - count < max(p["min_data_in_leaf"], p["min_data_per_group"]):
+                break
+            if count - accepted < p["min_data_per_group"]:
+                continue
+            accepted = count
+            if drawn is None or i == drawn:
+                yield np.isin(x, [s[1] for s in order[: i + 1]]), p["lambda_l2"] + p["cat_l2"]
+
+
+def _find_split(node, X, bins, cat, grad, hess, p):
+    rows = node.rows
+    G, H, n = grad[rows].sum(0), hess[rows].sum(), len(rows)
+    features = range(X.shape[1])
+    if p["feature_fraction_bynode"] < 1.0:
+        features = _node_features(p["feature_fraction_seed"], node.key, X.shape[1], p["feature_fraction_bynode"])
+    for f in sorted(features):
+        x = X[rows, f]
+        for mask, l2 in _candidates(x, bins[f], f in cat, grad[rows], hess[rows], f, node.key, p):
+            nl = int(mask.sum())
+            hl = hess[rows][mask].sum()
+            if min(nl, n - nl) < p["min_data_in_leaf"] or min(hl, H - hl) < p["min_sum_hessian_in_leaf"]:
+                continue
+            gl = grad[rows][mask].sum(0)
+            if f in cat and p["path_smooth"] > EPS:
+                parent_gain = _gain_at(G, H, p["lambda_l2"], node.output, p)
+            else:
+                parent_gain = _gain(G, H, p["lambda_l2"], n, node.output, p)
+            gain = (
+                _gain(gl, hl, l2, nl, node.output, p) + _gain(G - gl, H - hl, l2, n - nl, node.output, p) - parent_gain
+            )
+            outputs = (_output(gl, hl, l2, nl, node.output, p), _output(G - gl, H - hl, l2, n - nl, node.output, p))
+            if p["max_delta_step"] > 0 and np.allclose(*outputs, rtol=1e-12, atol=0):
+                continue  # everything at the cap: only rounding can make the gain positive
+            if gain > p["min_gain_to_split"] and gain > node.gain * (1 + 1e-12):
+                node.gain = gain
+                node.split = (
+                    mask,
+                    _output(gl, hl, l2, nl, node.output, p),
+                    _output(G - gl, H - hl, l2, n - nl, node.output, p),
+                )
+
+
+def grow_reference(X, bins, cat, grad, hess, tree_index, params):
+    """Return the root of the tree a vector-leaf learner must grow on (grad[n, T], shared hess[n])."""
+    p = {**DEFAULTS, **params}
+    G, H = grad.sum(0), hess.sum()
+    root = _Node(np.arange(len(X)), _root_key(tree_index), 0, None)
+    root.output = _output(G, H, p["lambda_l2"], len(X), 0.0, {**p, "path_smooth": 0.0})
+    _find_split(root, X, bins, cat, grad, hess, p)
+    leaves = [root]
+    while len(leaves) < p["num_leaves"]:
+        best = max(leaves, key=lambda leaf: leaf.gain)
+        if best.split is None:
+            break
+        mask, left_out, right_out = best.split
+        left_key, right_key = _child_keys(best.key)
+        best.left = _Node(best.rows[mask], left_key, best.depth + 1, left_out)
+        best.right = _Node(best.rows[~mask], right_key, best.depth + 1, right_out)
+        leaves.remove(best)
+        for child in (best.left, best.right):
+            if (p["max_depth"] <= 0 or child.depth < p["max_depth"]) and len(child.rows) >= 2 * p["min_data_in_leaf"]:
+                _find_split(child, X, bins, cat, grad, hess, p)
+            leaves.append(child)
+
+    def prune(node):
+        if node.left is None:
+            return
+        prune(node.left)
+        prune(node.right)
+        if node.left.left is None and node.right.left is None and node.gain < p["post_prune_gamma"]:
+            node.left = node.right = None
+
+    if p["post_prune_gamma"] > 0:
+        prune(root)
+    return root
+
+
+STUMP_OPTIONS = ("lambda_l1", "max_delta_step", "path_smooth", "extra_trees", "post_prune_gamma")
+
+
+def reference_train(X, Y, weight, cat, params, rounds, booster, start=None, first_tree=0):
+    """Boost ``grow_reference`` on the L2 objective; only the bin layout is read from the booster."""
+    infos = next(s for s in booster.model_to_string().splitlines() if s.startswith("feature_infos="))
+    infos = infos[len("feature_infos=") :].split(" ")
+    bins = []
+    for f in range(X.shape[1]):
+        if f in cat:
+            bins.append({"cats": [int(c) for c in infos[f].split(":") if int(c) >= 0]})
+        else:
+            finite = X[~np.isnan(X[:, f]), f]
+            bins.append({"values": np.unique(finite), "nan": len(finite) < len(X)})
+    pred = np.zeros(Y.shape) if start is None else start.copy()
+    leaves = []
+    hess = np.ones(len(X)) if weight is None else weight.astype(np.float64)
+    lr = {**DEFAULTS, **params}["learning_rate"]
+    for i in range(first_tree, first_tree + rounds):
+        grad = ((pred - Y) * hess[:, None]).astype(np.float32).astype(np.float64)
+        root = grow_reference(X, bins, cat, grad, hess, i, params)
+        if root.left is None:
+            # boosting drops a tree without a split and goes on; as the first tree it stays, and these options make it
+            # the targets' averages, as with scalar trees
+            if not leaves and i == 0:
+                leaves.append(1)
+                if any(params.get(k, 0) > 0 for k in STUMP_OPTIONS) or params.get("feature_fraction_bynode", 1.0) < 1.0:
+                    pred += np.average(Y, axis=0, weights=hess)
+            continue
+        for leaf in root.leaves():
+            pred[leaf.rows] += lr * leaf.output
+        leaves.append(len(root.leaves()))
+    return pred, leaves
+
+
+# ---- data and training --------------------------------------------------------------------------------------------
+
+
+def make_data(seed, n=500, num_features=5, num_targets=3, nan=True, cat=(), num_cats=7):
+    """Features with few distinct values, so that each value is a bin of its own; targets without ties."""
+    rng = np.random.default_rng(seed)
+    X = rng.integers(0, 12, size=(n, num_features)).astype(np.float64)
+    for f in cat:
+        X[:, f] = rng.integers(0, num_cats, size=n)
+    W = rng.normal(size=(num_features, num_targets))
+    Y = np.sin(X / 3.0) @ W + 0.3 * X[:, [0]] * (X[:, [1]] > 5) + rng.normal(scale=0.5, size=(n, num_targets))
+    if nan:
+        for f in range(num_features):
+            if f not in cat:
+                X[rng.random(n) < 0.08, f] = np.nan
+    return X, Y.astype(np.float32).astype(np.float64)
+
+
+def to_classes(Y):
+    return np.argmax((Y - Y.mean(0)) / Y.std(0), axis=1)
+
+
+def train(device, X, Y, params, rounds=3, cat=(), weight=None, callbacks=None):
+    p = {
+        "objective": "multi_regression",
+        "tree_mode": "vector_leaf",
+        "num_class": Y.shape[1] if Y.ndim == 2 else 1,
+        "device_type": device,
+        "boost_from_average": False,
+        "min_data_in_bin": 1,
+        "feature_pre_filter": False,
+        "num_threads": 2,
+        "verbosity": -1,
+        **{k: DEFAULTS[k] for k in ("extra_seed", "feature_fraction_seed")},
+        **params,
+    }
+    if device == "cuda":
+        p.setdefault("quant_mode", "none")
+        p.setdefault("cuda_plan", "auto,nonquant_deterministic:on")
+    ds = flc.Dataset(X, label=Y, weight=weight, categorical_feature=list(cat), params={"min_data_in_bin": 1})
+    return flc.train(p, ds, num_boost_round=rounds, callbacks=callbacks)
+
+
+def leaves_per_tree(booster):
+    return [t["num_leaves"] for t in booster.dump_model()["tree_info"]]
+
+
+def assert_same_structure(a, b):
+    ta = [
+        s for s in a.model_to_string().splitlines() if s.startswith(("split_feature=", "threshold=", "cat_threshold="))
+    ]
+    tb = [
+        s for s in b.model_to_string().splitlines() if s.startswith(("split_feature=", "threshold=", "cat_threshold="))
+    ]
+    assert ta == tb
+
+
+# Once max_delta_step caps every output of a node, its splits gain exactly nothing and rounding (about 1e-13) would
+# decide between them; a small min_gain_to_split keeps such splits out of the comparisons.
+OPTIONS = {
+    "l1": {"lambda_l1": 12.0},
+    "smooth": {"path_smooth": 25.0},
+    "max_delta": {"max_delta_step": 0.4, "min_gain_to_split": 1e-3},
+    "extra": {"extra_trees": True},
+    "bynode": {"feature_fraction_bynode": 0.5},
+    "prune": {"post_prune_gamma": 12.0},
+    "all": {
+        "lambda_l1": 3.0,
+        "lambda_l2": 2.0,
+        "path_smooth": 8.0,
+        "max_delta_step": 1.5,
+        "min_gain_to_split": 1e-3,
+        "extra_trees": True,
+        "feature_fraction_bynode": 0.6,
+        "post_prune_gamma": 4.0,
+    },
+}
+
+
+def check_against_reference(device, seed, params, cat=(), nan=True, weighted=False, rounds=3, **data):
+    X, Y = make_data(seed, cat=cat, nan=nan, **data)
+    weight = None
+    if weighted:
+        # one weight for every row keeps the learner's estimated bin counts exact
+        weight = np.full(len(X), 0.75, dtype=np.float32)
+    bst = train(device, X, Y, params, rounds, cat, weight)
+    expected, expected_leaves = reference_train(X, Y, weight, cat, params, rounds, bst)
+    assert leaves_per_tree(bst) == expected_leaves
+    np.testing.assert_allclose(bst.predict(X), expected, rtol=2e-5, atol=2e-5)
+    return bst
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("growth", [{"num_leaves": 9}, {"num_leaves": 16, "max_depth": 4}], ids=["leaves", "depth"])
+@pytest.mark.parametrize("name", list(OPTIONS))
+def test_matches_brute_force_reference(name, growth, device):
+    check_against_reference(device, 3, {**OPTIONS[name], **growth})
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("num_cats", [3, 9], ids=["onehot", "sorted"])
+@pytest.mark.parametrize("name", ["l1", "smooth", "max_delta", "extra", "all"])
+def test_categorical_matches_brute_force_reference(name, num_cats, device):
+    params = {**OPTIONS[name], "num_leaves": 9, "min_data_per_group": 10, "cat_l2": 3.0, "cat_smooth": 5.0}
+    check_against_reference(device, 5, params, cat=(1, 3), num_cats=num_cats)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["l1", "smooth", "max_delta", "prune"])
+def test_one_target_limit_matches_scalar_trees(name, device):
+    """A second target that is always zero adds nothing to any gain, so the tree must be the scalar learner's."""
+    option = dict(OPTIONS[name])
+    # The scalar CPU learner no longer searches a feature below a node where it had no positive gain. Strong lambda_l1 or
+    # max_delta_step make it lose splits that way which the reference, and so the vector learner, finds.
+    if name == "l1":
+        option["lambda_l1"] = 1.0
+    if name == "max_delta":
+        option["max_delta_step"] = 2.0
+    X, Y = make_data(7, cat=(2,), num_cats=9)
+    Y[:, 1:] = 0.0
+    params = {**option, "num_leaves": 12, "min_data_per_group": 10}
+    vector = train(device, X, Y[:, :2], params, rounds=5, cat=(2,))
+    scalar = train(device, X, Y[:, 0], {**params, "objective": "regression", "tree_mode": "scalar"}, 5, (2,))
+    assert_same_structure(vector, scalar)
+    pred = vector.predict(X)
+    np.testing.assert_allclose(pred[:, 0], scalar.predict(X), rtol=1e-6, atol=1e-6)
+    np.testing.assert_array_equal(pred[:, 1], 0.0)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+@pytest.mark.parametrize("name", list(OPTIONS))
+@pytest.mark.parametrize("extra", [{}, {"objective": "multiclass"}, {"sketch_method": "top_k", "sketch_outputs": 2}])
+def test_cpu_and_cuda_grow_the_same_trees(name, extra):
+    X, Y = make_data(11, n=1500, num_features=8, num_targets=4, cat=(2,), num_cats=9)
+    label = to_classes(Y) if extra.get("objective") == "multiclass" else Y
+    # multiclass gradients are bounded by one, so its options need smaller values to leave a tree standing
+    scale = 0.1 if label.ndim == 1 else 1.0
+    option = {k: v * scale if k in ("lambda_l1", "post_prune_gamma") else v for k, v in OPTIONS[name].items()}
+    if "sketch_method" in extra and "max_delta_step" in option:
+        # the two kept targets have large means: a small cap saturates both children of every split, which gains nothing
+        option["max_delta_step"] = 5.0
+    params = {**option, **extra, "num_leaves": 15, "min_data_per_group": 10, "num_class": 4}
+    cpu = train("cpu", X, label, params, rounds=5, cat=(2,))
+    cuda = train("cuda", X, label, params, rounds=5, cat=(2,))
+    assert max(leaves_per_tree(cpu)) > 3
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cpu.predict(X), cuda.predict(X), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_options_turned_on_during_training(device):
+    X, Y = make_data(41)
+    params = {"num_leaves": 8, "learning_rate": 0.5}
+    options = {k: v for k, v in OPTIONS["all"].items() if k != "lambda_l2"}
+    bst = train(device, X, Y, params, rounds=1)
+    first, _ = reference_train(X, Y, None, (), params, 1, bst)
+
+    def reset(env):
+        if env.iteration == 1:
+            env.model.reset_parameter(options)
+
+    reset.before_iteration = True
+    bst = train(device, X, Y, params, rounds=2, callbacks=[reset])
+    np.testing.assert_allclose(bst.predict(X, num_iteration=1), first, rtol=2e-5, atol=2e-5)
+    expected, _ = reference_train(X, Y, None, (), {**params, **options}, 1, bst, start=first, first_tree=1)
+    np.testing.assert_allclose(bst.predict(X), expected, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("prune", [0.0, 15.0])
+@pytest.mark.parametrize("max_delta_step", [0.0, 0.8, -1.0])
+def test_refit_smooths_every_target_down_the_tree(max_delta_step, prune, device):
+    """multiclass refits the leaves with each class's own hessian; path_smooth and pruning must apply to that refit."""
+    X, Y = make_data(13, n=900, num_targets=3)
+    label = to_classes(Y)
+    params = {"path_smooth": 15.0, "lambda_l1": 0.5, "lambda_l2": 1.0, "post_prune_gamma": prune, "num_leaves": 10}
+    params.update(objective="multiclass", num_class=3, learning_rate=1.0, max_delta_step=max_delta_step)
+    bst = train(device, X, label, params, rounds=1)
+    prob = np.full((len(X), 3), 1.0 / 3.0)
+    grad = prob - np.eye(3)[label]
+    hess = 1.5 * prob * (1.0 - prob)
+    leaf = bst.predict(X, pred_leaf=True).reshape(-1)
+    p = {**DEFAULTS, **params}
+    if max_delta_step < 0:
+        p["max_delta_step"] = 1.0  # the automatic cap, 1 / learning_rate
+    expected = {}
+
+    def rows_of(node):
+        if "leaf_index" in node:
+            return np.flatnonzero(leaf == node["leaf_index"])
+        return np.concatenate([rows_of(node["left_child"]), rows_of(node["right_child"])])
+
+    def walk(node, parent):
+        rows = rows_of(node)
+        q = p if parent is not None else {**p, "path_smooth": 0.0}
+        out = _output(grad[rows].sum(0), hess[rows].sum(0), p["lambda_l2"], len(rows), parent, q)
+        if "leaf_index" in node:
+            expected[node["leaf_index"]] = out
+        else:
+            walk(node["left_child"], out)
+            walk(node["right_child"], out)
+
+    tree = bst.dump_model()["tree_info"][0]
+    walk(tree["tree_structure"], None)
+    assert len(expected) > 2
+    np.testing.assert_allclose(
+        bst.predict(X, raw_score=True), np.stack([expected[i] for i in leaf]), rtol=1e-5, atol=1e-6
+    )
+    if prune > 0:
+        unpruned = train(device, X, label, {**params, "post_prune_gamma": 0.0}, rounds=1)
+        assert leaves_per_tree(bst)[0] < leaves_per_tree(unpruned)[0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_automatic_max_delta_step_stays_out_of_the_split_search(device):
+    X, Y = make_data(37, n=900)
+    params = {"objective": "multiclass", "num_leaves": 8, "learning_rate": 1.0}
+    auto, off, explicit = (
+        train(device, X, to_classes(Y), {**params, "num_class": 3, "max_delta_step": step}, rounds=1)
+        for step in (-1.0, 0.0, 1.0)
+    )
+    assert_same_structure(auto, off)
+    assert np.abs(auto.predict(X, raw_score=True)).max() <= 1.0 + 1e-9
+    assert auto.model_to_string().split("\nparameters:")[0] != explicit.model_to_string().split("\nparameters:")[0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_pruning_the_whole_tree_leaves_the_averages(device):
+    X, Y = make_data(17)
+    bst = train(device, X, Y, {"post_prune_gamma": 1e9, "num_leaves": 8})
+    assert bst.num_trees() == 1
+    np.testing.assert_allclose(bst.predict(X), np.tile(Y.mean(0), (len(X), 1)), rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_small_max_delta_step_learns_targets_far_from_zero(device):
+    """The cap saturates every split of the first tree, which gains nothing: training goes on from the averages."""
+    x = np.repeat([0.0, 1.0], 50)
+    Y = np.stack([x + 2.0, x + 3.0], axis=1)
+    bst = train(device, x[:, None], Y, {"max_delta_step": 0.5, "learning_rate": 1.0, "num_leaves": 4}, rounds=10)
+    np.testing.assert_allclose(bst.predict(x[:, None]), Y, rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("split", [(20, 40), (21, 179), (22, 178)])
+@pytest.mark.parametrize("path_smooth", [0.0, 1.0])
+def test_saturated_outputs_do_not_split_on_rounding(device, split, path_smooth):
+    x = np.repeat([0.0, 1.0], split)
+    Y = np.stack([x + 2.0, x + 3.0], axis=1)
+    params = {"max_delta_step": 0.3, "path_smooth": path_smooth, "num_leaves": 4, "min_data_in_leaf": 5}
+    bst = train(device, x[:, None], Y, params, rounds=1)
+    assert leaves_per_tree(bst) == [1]
+    np.testing.assert_allclose(bst.predict(x[:, None]), np.tile(Y.mean(0), (len(x), 1)), rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_unreached_max_delta_step_changes_no_gain(device):
+    """A target with a large mean must not hide the other target's gain, which pruning compares with its threshold."""
+    x = np.repeat([0.0, 1.0], 100)
+    Y = np.stack([np.full(200, 50000.0), 2 * x - 1], axis=1)
+    params = {"num_leaves": 2, "learning_rate": 1.0, "post_prune_gamma": 175.0}
+    for cap in (0.0, 100000.0):
+        bst = train(device, x[:, None], Y, {**params, "max_delta_step": cap}, rounds=1)
+        tree = bst.dump_model()["tree_info"][0]
+        assert tree["num_leaves"] == 2
+        np.testing.assert_allclose(tree["tree_structure"]["split_gain"], 200.0, rtol=1e-3)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+def test_missing_against_one_value_counts_alike():
+    """One finite bin and the missing one, with weights: both devices estimate the counts from the missing side."""
+    x = np.repeat([1.0, np.nan], [20, 80])
+    weight = np.repeat([19.5 / 20, 80.5 / 80], [20, 80])
+    y = np.repeat([3.0, 0.0], [20, 80])
+    params = {"lambda_l1": 0.1, "min_data_in_leaf": 20, "num_leaves": 2}
+    cpu, cuda = (train(d, x[:, None], np.stack([y, -y], 1), params, rounds=1, weight=weight) for d in ("cpu", "cuda"))
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cpu.predict(x[:, None]), cuda.predict(x[:, None]), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", list(OPTIONS))
+def test_quantized_training_honours_the_options(name, device):
+    X, Y = make_data(19, n=1500)
+    base = {"num_leaves": 12, "quant_mode": "fixedpoint"}
+    params = {**base, **OPTIONS[name]}
+    if name == "prune":
+        params["post_prune_gamma"] = 80.0  # more rows than the other tests, so larger gains
+    plain = train(device, X, Y, base, rounds=4)
+    bst = train(device, X, Y, params, rounds=4)
+    assert bst.model_to_string().split("\nparameters:")[0] != plain.model_to_string().split("\nparameters:")[0]
+    pred = bst.predict(X)
+    exact = train(device, X, Y, {**params, "quant_mode": "none"}, rounds=4).predict(X)
+    # the quantized search may pick other splits; it must stay close to the exact one, much closer than no model at all
+    assert np.mean((pred - exact) ** 2) < 0.1 * np.mean(exact**2)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_options_survive_a_text_roundtrip(device):
+    X, Y = make_data(23)
+    bst = train(device, X, Y, {**OPTIONS["all"], "num_leaves": 8})
+    again = flc.Booster(model_str=bst.model_to_string())
+    np.testing.assert_array_equal(bst.predict(X), again.predict(X))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_cat_random_search_is_refused_not_ignored(device):
+    X, Y = make_data(29, cat=(1,))
+    with pytest.raises(flc.basic.FalcataError, match="cat_random_search"):
+        train(device, X, Y, {"cat_random_search": 8}, cat=(1,))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_feature_fraction_bylevel_is_refused_not_ignored(device):
+    X, Y = make_data(29)
+    with pytest.raises(flc.basic.FalcataError, match="feature_fraction_bylevel"):
+        train(device, X, Y, {"feature_fraction_bylevel": 0.5})
+    booster = _live_booster(device, X, Y)
+    with pytest.raises(flc.basic.FalcataError, match="feature_fraction_bylevel"):
+        booster.reset_parameter({"feature_fraction_bylevel": 0.5})
+
+
+def test_feature_group_weights_change_vector_leaf_trees():
+    X, Y = make_data(31)
+    groups = {"feature_groups": [0, 0, 0, 1, 1]}
+    plain = train("cpu", X, Y, groups)
+    weighted = train("cpu", X, Y, {**groups, "feature_group_weights": [1e-6, 1.0]})
+
+    def first_feature(booster):
+        return booster.dump_model()["tree_info"][0]["tree_structure"]["split_feature"]
+
+    assert first_feature(plain) < 3 <= first_feature(weighted)
+
+
+def _random_case(seed):
+    rng = np.random.default_rng(10_000 + seed)
+
+    def pick(*values):
+        return values[rng.integers(len(values))]
+
+    params = {
+        "lambda_l1": pick(0.0, 0.5, 5.0, 30.0),
+        "lambda_l2": pick(0.0, 1.0, 20.0),
+        "max_delta_step": pick(0.0, 0.0, 0.2, 1.0),
+        "path_smooth": pick(0.0, 1.0, 10.0, 100.0),
+        "extra_trees": bool(rng.integers(2)),
+        "extra_seed": int(rng.integers(1000)),
+        "feature_fraction_bynode": pick(1.0, 1.0, 0.7, 0.4),
+        "feature_fraction_seed": int(rng.integers(1000)),
+        "post_prune_gamma": pick(0.0, 0.0, 3.0, 20.0),
+        "min_gain_to_split": pick(0.0, 0.0, 2.0),
+        "min_data_in_leaf": int(pick(10, 20, 40)),
+        "num_leaves": int(pick(4, 8, 16)),
+        "max_depth": int(pick(-1, -1, 3, 5)),
+        "learning_rate": pick(0.1, 0.5),
+        "min_data_per_group": int(pick(1, 10, 50)),
+        "cat_l2": pick(0.0, 10.0),
+        "cat_smooth": pick(1.0, 10.0),
+    }
+    num_features = int(rng.integers(2, 9))
+    cat = tuple(f for f in range(num_features) if rng.random() < 0.25)
+    data = {
+        "n": int(rng.integers(120, 900)),
+        "num_features": num_features,
+        "num_targets": int(pick(2, 3, 5, 8)),
+        "nan": bool(rng.integers(2)),
+        "num_cats": int(pick(2, 3, 6, 12)),
+    }
+    if params["max_delta_step"] > 0:
+        params["min_gain_to_split"] = max(params["min_gain_to_split"], 1e-3)
+    return params, {"cat": cat, "weighted": bool(rng.integers(2)), "rounds": int(rng.integers(1, 5)), **data}
+
+
+def run_random_case(device, seed):
+    params, data = _random_case(seed)
+    check_against_reference(device, seed, params, **data)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("seed", range(12))
+def test_random_cases_match_brute_force_reference(seed, device):
+    run_random_case(device, seed)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+def test_zero_as_missing_with_a_frequent_negative_bin():
+    """Bin 0 is not stored here, holds most rows and is not the missing bin: the forward scan has to restore it."""
+    rng = np.random.default_rng(43)
+    x = np.repeat([-2.0, -1.0, 0.0, 1.0], [800, 100, 100, 100])
+    X = np.stack([x, rng.normal(size=len(x))], axis=1)
+    # the zeros behave as the ones do, so the best split sends the missing values right
+    Y = np.stack([(x >= 0) * 2.0, (x >= 0) * -1.0], axis=1) + rng.normal(scale=0.1, size=(len(x), 2))
+    params = {"zero_as_missing": True, "num_leaves": 4, "lambda_l1": 0.5}
+    cpu, cuda = (train(device, X, Y, params) for device in ("cpu", "cuda"))
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cpu.predict(X), cuda.predict(X), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+@pytest.mark.parametrize("extra_trees", [False, True])
+def test_categorical_ties_and_empty_categories(extra_trees):
+    """Tied sort keys with different targets keep the bin order, and cat_smooth=0 leaves absent categories out."""
+    rng = np.random.default_rng(47)
+    cats = np.repeat(np.arange(6), 100)
+    side = (cats >= 2).astype(np.float64) * 2 - 1
+    X = np.stack([cats, rng.integers(0, 2, len(cats))], axis=1).astype(np.float64)
+    Y = np.stack([side, -side], axis=1)
+    params = {
+        "lambda_l1": 0.5,
+        "cat_smooth": 0.0,
+        "cat_l2": 0.0,
+        "min_data_per_group": 1,
+        "extra_trees": extra_trees,
+        "num_leaves": 6,
+        "learning_rate": 0.5,
+    }
+    cpu, cuda = (train(device, X, Y, params, rounds=6, cat=(0,)) for device in ("cpu", "cuda"))
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cpu.predict(X), cuda.predict(X), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+def test_categorical_gain_ties_between_directions():
+    """Complementary category sets from the two scan directions tie; both devices keep the first direction's."""
+    cats = np.repeat(np.arange(5), 60)
+    side = np.where(cats < 3, -1.0, 1.5)
+    X = cats[:, None].astype(np.float64)
+    params = {"path_smooth": 1.0, "cat_smooth": 0.0, "cat_l2": 0.0, "min_data_per_group": 1, "num_leaves": 2}
+    cpu, cuda = (train(d, X, np.stack([side, side], axis=1), params, rounds=1, cat=(0,)) for d in ("cpu", "cuda"))
+    assert_same_structure(cpu, cuda)
+    unseen = np.array([[0.0], [4.0], [17.0]])
+    np.testing.assert_allclose(cpu.predict(unseen), cuda.predict(unseen), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+def test_restored_bin_count_rounds_like_cpu():
+    """With weights, counts are rounded Hessian shares: bin 0's comes from its own share, not from what is left over."""
+    x = np.repeat([0.0, 1.0, np.nan], [20, 40, 40])
+    weight = np.repeat([19.6 / 20, 39.7 / 40, 40.7 / 40], [20, 40, 40])
+    y = np.repeat([3.0, 0.0, 0.0], [20, 40, 40])
+    X, Y = x[:, None], np.stack([y, -y], axis=1)
+    params = {"lambda_l1": 0.1, "min_data_in_leaf": 20, "num_leaves": 2}
+    cpu, cuda = (train(d, X, Y, params, rounds=1, weight=weight) for d in ("cpu", "cuda"))
+    assert cpu.dump_model()["tree_info"][0]["num_leaves"] == 2
+    assert_same_structure(cpu, cuda)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+@pytest.mark.parametrize("seed", range(3))
+def test_feature_sampling_by_node_after_categorical_ties(seed):
+    """With three categories, complementary sets tie; which child is left decides the later nodes' feature draws."""
+    X, Y = make_data(60 + seed, n=1500, num_features=8, cat=(0, 1), num_cats=3)
+    params = {"feature_fraction_bynode": 0.6, "num_leaves": 8, "cat_smooth": 1.0}
+    cpu, cuda = (train(device, X, Y, params, rounds=5, cat=(0, 1)) for device in ("cpu", "cuda"))
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cpu.predict(X), cuda.predict(X), rtol=1e-5, atol=1e-6)
+
+
+# ---- sketching: L1 and the cap are in the units of a real target, a projected plane is not ---------------------------
+
+
+def _many_targets(num_targets=24):
+    """A shared step in one feature, plus noise on every target."""
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(1200, 5))
+    return X, 2.0 * (X[:, :1] > 0) + rng.normal(size=(1200, num_targets))
+
+
+def _live_booster(device, X, Y, **params):
+    """train() returns a booster reloaded from text, without the training configuration a reset starts from."""
+    params = {"objective": "multi_regression", "tree_mode": "vector_leaf", "num_class": Y.shape[1], **params}
+    params = {"num_leaves": 8, "device_type": device, "quant_mode": "none", "verbosity": -1, **params}
+    return flc.Booster(params, flc.Dataset(X, Y))
+
+
+def _model_trees(booster):
+    return booster.model_to_string().split("\nparameters:")[0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("option", [{"lambda_l1": 60.0}, {"max_delta_step": 0.5}], ids=["l1", "cap"])
+@pytest.mark.parametrize("size", [{}, {"num_class": 8, "sketch_outputs": 4}], ids=["24-targets", "4-of-8-planes"])
+def test_default_sketch_keeps_whole_targets_with_a_limit_per_target(size, option, device):
+    X, Y = _many_targets(size.get("num_class", 24))
+    params = {**size, **option, "num_leaves": 8}
+    default = train(device, X, Y, params)
+    assert _model_trees(default) == _model_trees(train(device, X, Y, {**params, "sketch_method": "top_k"}))
+    assert max(leaves_per_tree(default)) > 1
+    assert np.abs(default.predict(X)).max() > 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_default_sketch_with_l1_does_not_split_on_mixed_noise(device):
+    """A projected plane's sums are about sqrt(T / K) larger: L1 let it split where every target's output was zero."""
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(2000, 6))
+    Y = rng.normal(size=(2000, 64)) + 2.0 * rng.normal(size=(2000, 1))
+    assert np.abs(Y.sum(axis=0)).max() < 400
+    booster = train(device, X, Y, {"lambda_l1": 400.0, "num_leaves": 16})
+    assert leaves_per_tree(booster)[0] == 1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("option", [{}, {"path_smooth": 5.0}, {"max_delta_step": -1.0}])
+def test_default_sketch_is_still_a_projection_without_such_a_limit(option, device):
+    X, Y = _many_targets()
+    params = {**option, "num_leaves": 8}
+    default = train(device, X, Y, params)
+    assert _model_trees(default) == _model_trees(train(device, X, Y, {**params, "sketch_method": "random_proj"}))
+    assert _model_trees(default) != _model_trees(train(device, X, Y, {**params, "sketch_method": "top_k"}))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("option", [{"lambda_l1": 1.0}, {"max_delta_step": 0.5}], ids=["l1", "cap"])
+def test_projection_with_a_limit_per_target_is_refused(option, device):
+    X, Y = _many_targets()
+    with pytest.raises(flc.basic.FalcataError, match="random_proj.*top_k.*none"):
+        train(device, X, Y, {**option, "sketch_method": "random_proj"})
+    booster = _live_booster(device, X, Y, sketch_method="random_proj")
+    booster.update()
+    with pytest.raises(flc.basic.FalcataError, match="random_proj.*top_k.*none"):
+        booster.reset_parameter(option)
+    booster.update()
+    assert booster.num_trees() == 2
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_resetting_l1_moves_the_default_sketch_to_whole_targets(device):
+    X, Y = _many_targets()
+    booster = _live_booster(device, X, Y)
+    booster.update()
+    if device == "cuda":  # its buffers are laid out for one sketch method
+        with pytest.raises(flc.basic.FalcataError, match="random_proj -> top_k.*set sketch_method=top_k"):
+            booster.reset_parameter({"lambda_l1": 60.0})
+    else:
+        booster.reset_parameter({"lambda_l1": 60.0})
+    booster.update()
+    assert booster.num_trees() == 2
+
+
+def test_the_choice_of_top_k_is_logged_once(capfd):
+    X, Y = _many_targets()
+    train(
+        "cpu", X, Y, {"lambda_l1": 60.0, "verbosity": 1}, callbacks=[flc.reset_parameter(learning_rate=[0.3, 0.2, 0.1])]
+    )
+    out, err = capfd.readouterr()
+    assert (out + err).count("sketch_method=auto uses top_k") == 1
+    train("cpu", X, Y, {"verbosity": 1})
+    out, err = capfd.readouterr()
+    assert "uses top_k" not in out + err
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+@pytest.mark.parametrize("path_smooth", [0.0, 5.0])
+@pytest.mark.parametrize("objective", ["multi_quantile", "multi_label", "distributional"])
+def test_pruning_matches_the_cpu_for_every_kind_of_objective(objective, path_smooth):
+    X, Y = make_data(17, n=1500, num_features=6, num_targets=3)
+    label, num_class = {
+        "multi_quantile": (Y[:, 0], 3),
+        "multi_label": ((Y > Y.mean(axis=0)).astype(np.float64), 3),
+        "distributional": (Y[:, 0], 2),
+    }[objective]
+    params = {"objective": objective, "num_class": num_class, "num_leaves": 15, "path_smooth": path_smooth}
+    if objective == "multi_quantile":
+        params["quantile_alphas"] = [0.2, 0.5, 0.8]
+    unpruned = train("cpu", X, label, params, rounds=1)
+    gains = sorted(
+        float(g)
+        for line in unpruned.model_to_string().splitlines()
+        if line.startswith("split_gain=")
+        for g in line.split("=")[1].split()
+    )
+    params["post_prune_gamma"] = gains[len(gains) // 2] * 1.001
+    cpu, cuda = (train(device, X, label, params, rounds=4) for device in ("cpu", "cuda"))
+    assert 1 < leaves_per_tree(cpu)[0] < leaves_per_tree(unpruned)[0]
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cuda.predict(X), cpu.predict(X), rtol=1e-5, atol=1e-6)

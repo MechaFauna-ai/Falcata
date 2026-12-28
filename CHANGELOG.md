@@ -124,6 +124,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   auto CPU calibration, and CPU parity for previously CUDA-only Ensemble flags,
   `vector_leaf`, and quantized gradients (`flc.cv(batched=True)` remains
   CUDA-only).
+- `tree_mode=vector_leaf` multi-target training supports `lambda_l1`,
+  `max_delta_step`, `path_smooth`, `extra_trees`, `feature_fraction_bynode` and
+  `post_prune_gamma` on CPU and CUDA (part of #1075). On CPU it now refuses
+  `cat_random_search`, and applies `feature_group_weights`,
+  `split_select_weights`, `always_split_variables` and `feature_groups`; these
+  were ignored without a message. With `lambda_l1` or `max_delta_step` set,
+  `sketch_method=auto` uses `top_k` and `sketch_method=random_proj` is an error.
 - **Models that change & upgrade notes:** existing `DiverseEnsemble` calls can
   select different candidates, transforms, and weights due to new on-by-default
   AutoML policies; explicit `quant_mode="auto", deterministic=True` on eligible
