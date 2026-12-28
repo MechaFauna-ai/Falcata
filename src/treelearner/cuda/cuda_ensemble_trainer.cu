@@ -85,9 +85,10 @@ __global__ void EnsembleRegressionL2GradKernel(
   score_t g_val;
   score_t h_val;
   if (data_weights != nullptr) {
-    const double dw = static_cast<double>(data_weights[src]);
-    g_val = static_cast<score_t>((s_val - static_cast<double>(labels[src])) * dw);
-    h_val = static_cast<score_t>(dw);
+    // Round before weighting, as RegressionL2loss does on CPU and CUDA: a product in double can differ in the last bit.
+    const score_t w = static_cast<score_t>(data_weights[src]);
+    g_val = static_cast<score_t>(s_val - static_cast<double>(labels[src])) * w;
+    h_val = w;
   } else {
     g_val = static_cast<score_t>(s_val - static_cast<double>(labels[src]));
     h_val = static_cast<score_t>(1.0f);

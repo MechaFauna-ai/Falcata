@@ -222,6 +222,56 @@ def test_ensemble_member_parity_with_standalone(objective, quant_mode, bagging):
 
 
 @cuda_only
+@pytest.mark.parametrize("rows", ["all", "bootstrap"])
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+@pytest.mark.parametrize("objective", ["regression", "binary", "focal", "cross_entropy", "multiclass", "lambdarank"])
+def test_ensemble_weighted_members_match_standalone(objective, quant_mode, rows):
+    """With row weights that round, every batched objective builds the trees of falcata.train()."""
+    X, z = _make_regression_data(n=3000, f=12, seed=19)
+    weight = np.random.default_rng(5).choice([0.0, 0.3, 1.0, 3.0], size=len(z)).astype(np.float32)
+    group = None
+    base = {
+        "objective": objective,
+        "device_type": "cuda",
+        "quant_mode": quant_mode,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+        "num_leaves": 31,
+        "min_data_in_leaf": 5,
+        "feature_pre_filter": False,
+        "boost_from_average": False,  # the weighted label sum may round differently here, in the last bit of a double
+        "learning_rate": 0.1,
+        "verbose": -1,
+    }
+    if objective == "regression":
+        y = z.astype(np.float32)
+    elif objective == "cross_entropy":
+        y = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+    elif objective == "multiclass":
+        y = np.digitize(z, np.quantile(z, [0.3, 0.7])).astype(np.float32)
+        base["num_class"] = 3
+    elif objective == "lambdarank":
+        y = np.digitize(z, np.quantile(z, [0.5, 0.8])).astype(np.float32)
+        group = np.full(len(z) // 20, 20)
+        weight = np.repeat(weight[: len(group)], 20)  # one weight per query
+        base["deterministic"] = True
+    else:
+        y = (z > 0).astype(np.float32)
+    ds = flc.Dataset(X, label=y, weight=weight, group=group, params=base, free_raw_data=False).construct()
+    policy = flc.Bootstrap() if rows == "bootstrap" else None
+    ens = flc.Ensemble(
+        params=base, members=flc.Bags(k=2, rows=policy, seeds="per_member", base_seed=70), num_boost_round=10
+    ).fit(ds)
+    for k, booster in enumerate(ens.boosters_):
+        seed = 70 + k
+        kw = {}
+        if policy is not None:
+            kw["row_mult"] = flc.build_row_mult(y, rows=policy, seed=seed, stream_id=0, device="cuda")
+        p = {**base, "bagging_seed": seed, "feature_fraction_seed": seed, "extra_seed": seed}
+        ref = flc.train(p, ds, num_boost_round=10, **kw)
+        assert _tree_md5(booster) == _tree_md5(ref), f"member {k}"
+
+
+@cuda_only
 @pytest.mark.parametrize(
     "row_policy",
     [
