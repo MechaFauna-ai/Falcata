@@ -271,7 +271,7 @@ class MetalAdvancedModes {
                                   double* out_score) const;
 
   /*!
-   * \brief Encode split_find_local_imputation_i32 on an active MTLComputeCommandEncoder.
+   * \brief Encode split_find_local_imputation_{i32,long} on an active MTLComputeCommandEncoder.
    *        Opaque void* pointers avoid exposing Objective-C types in pure C++ headers.
    */
   void EncodeLocalImputationSplit(void* encoder_ptr,
@@ -281,7 +281,8 @@ class MetalAdvancedModes {
                                   void* feat_meta_buf,
                                   void* split_leaves_buf,
                                   void* split_out_buf,
-                                  const MetalLocalImpParams& params);
+                                  const MetalLocalImpParams& params,
+                                  bool use_i32_hist = true);
 
   /*!
    * \brief Train a full leaf-wise era-splitting tree using GPU per-era histogram

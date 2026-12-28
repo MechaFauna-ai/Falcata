@@ -17,6 +17,12 @@
 namespace Falcata {
 
 #ifdef USE_METAL
+namespace metal {
+class MetalLeafOps;
+}  // namespace metal
+#endif  // USE_METAL
+
+#ifdef USE_METAL
 
 /*!
  * \brief Apple Silicon Metal GPU-accelerated multi-target vector-leaf tree learner
@@ -59,6 +65,7 @@ class MetalVectorTreeLearner : public SerialTreeLearner {
  private:
   struct MetalBuffers;
   std::unique_ptr<MetalBuffers> metal_;
+  mutable std::unique_ptr<metal::MetalLeafOps> leaf_ops_;
 
   bool is_constant_hessian_ = false;
   uint32_t gpu_num_features_ = 0;

@@ -5,7 +5,7 @@ from typing import Any, List, Optional, Sequence, Union
 
 import numpy as np
 
-from .basic import Booster, Dataset
+from .basic import Booster, Dataset, _resolve_device_type
 from .engine import train
 from .fit_many import FitManyBinnedMatrix, FitManyResult, fit_many
 
@@ -439,7 +439,16 @@ class VectorLeafMultiLabelClassifier:
         X_arr = _to_f32_2d(X, "X")
         Y_arr = _to_f32_2d(Y, "Y")
         self.n_labels_ = Y_arr.shape[1]
-        dev_str = "cpu" if self.device == "cpu" else ("cuda" if self.device in ("cuda", "gpu") else "cpu")
+        if self.device == "cpu":
+            dev_str = "cpu"
+        elif self.device in ("cuda", "gpu"):
+            dev_str = "cuda"
+        elif self.device == "metal":
+            dev_str = "metal"
+        else:
+            # Preserve existing CPU default on non-Metal hosts; route "auto" to Metal on Apple Silicon.
+            dev_str = "metal" if _resolve_device_type("auto") == "metal" else "cpu"
+        self._resolved_device_ = dev_str
         ds_params = {"device_type": dev_str}
         dtrain = Dataset(X_arr, label=Y_arr, params=ds_params)
         params = {
@@ -466,7 +475,12 @@ class VectorLeafMultiLabelClassifier:
         if self.booster_ is None:
             raise ValueError("Model is not fitted yet.")
         X_arr = _to_f32_2d(X, "X")
-        preds = np.asarray(self.booster_.predict(X_arr, device="cpu"), dtype=np.float64)
+        pred_dev = (
+            "metal"
+            if (getattr(self, "_resolved_device_", "cpu") == "metal" and _resolve_device_type("auto") == "metal")
+            else "cpu"
+        )
+        preds = np.asarray(self.booster_.predict(X_arr, device=pred_dev), dtype=np.float64)
         return preds.reshape(X_arr.shape[0], self.n_labels_)
 
     def predict(self, X: Any, threshold: float = 0.5) -> np.ndarray:

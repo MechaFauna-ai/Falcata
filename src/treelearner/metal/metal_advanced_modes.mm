@@ -660,67 +660,110 @@ inline uint adv_extra_rand_bin(uint extra_seed, uint tc_lo, uint tc_hi,
 }
 
 // ============================================================================
-// 1. LOCAL IMPUTATION / RANDOM LOCAL IMPUTATION SPLIT FINDER (i32 histograms)
+// 1. LOCAL IMPUTATION / RANDOM LOCAL IMPUTATION SPLIT FINDER (i32 & i64 histograms)
 // ============================================================================
-kernel void split_find_local_imputation_i32(
-    device const int* hist_g [[buffer(0)]],
-    device const int* hist_h [[buffer(1)]],
-    device const uint* active_feats [[buffer(2)]],
-    device const MetalFeatMeta* feat_metas [[buffer(3)]],
-    device const MetalSplitLeafDesc* leaves [[buffer(4)]],
-    device MetalSplitOut* out [[buffer(5)]],
-    constant MetalLocalImpParams& p [[buffer(6)]],
-    uint tgid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]])
+#define DEFINE_SPLIT_FIND_LOCAL_IMP_KERNEL(KERNEL_NAME, HIST_T) \
+kernel void KERNEL_NAME( \
+    device const HIST_T* hist_g [[buffer(0)]], \
+    device const HIST_T* hist_h [[buffer(1)]], \
+    device const uint* active_feats [[buffer(2)]], \
+    device const MetalFeatMeta* feat_metas [[buffer(3)]], \
+    device const MetalSplitLeafDesc* leaves [[buffer(4)]], \
+    device MetalSplitOut* out [[buffer(5)]], \
+    constant MetalLocalImpParams& p [[buffer(6)]], \
+    uint tgid [[threadgroup_position_in_grid]], \
+    uint lane [[thread_index_in_simdgroup]]) \
+{ \
+  uint li = tgid / p.num_active; \
+  uint act_idx = tgid % p.num_active; \
+  if (li >= p.num_leaves) return; \
+  uint feat = active_feats[act_idx]; \
+  MetalFeatMeta fm = feat_metas[feat]; \
+  device MetalSplitOut* dst = out + (ulong)li * p.num_active + act_idx; \
+  if (fm.is_categorical != 0u) { \
+    return; \
+  } \
+  MetalSplitLeafDesc ld = leaves[li]; \
+  uint hist_f = (p.compact_active != 0u) ? act_idx : feat; \
+  ulong base = ((ulong)ld.hist_slot * p.hist_stride + hist_f) * 256ul; \
+  threadgroup long tg_g[256]; \
+  threadgroup long tg_h[256]; \
+  for (uint k = 0u; k < 8u; ++k) { \
+    uint b = lane * 8u + k; \
+    tg_g[b] = (b < fm.num_bin) ? (long)hist_g[base + b] : 0L; \
+    tg_h[b] = (b < fm.num_bin) ? (long)hist_h[base + b] : 0L; \
+  } \
+  threadgroup_barrier(mem_flags::mem_threadgroup); \
+  threadgroup long sh_tot_g; \
+  threadgroup long sh_tot_h; \
+  threadgroup long sh_mg; \
+  threadgroup long sh_mh; \
+  threadgroup float sh_imp_hi; \
+  threadgroup float sh_imp_lo; \
+  threadgroup float sh_obs_h_hi; \
+  threadgroup float sh_obs_h_lo; \
+  threadgroup int sh_mbin; \
+  threadgroup int sh_last_thr; \
+  threadgroup int sh_valid_feat; \
+  threadgroup int sh_rand_thr; \
+  threadgroup long sh_pref_g[256]; \
+  threadgroup long sh_pref_h[256]; \
+  threadgroup float r_ghi[32]; \
+  threadgroup float r_glo[32]; \
+  threadgroup int r_thr[32]; \
+  threadgroup uint r_dl[32]; \
+  threadgroup uint r_lc[32]; \
+  threadgroup long r_lg[32]; \
+  threadgroup long r_lh[32]; \
+  split_find_local_imputation_body( \
+      fm, ld, dst, p, lane, tg_g, tg_h, &sh_tot_g, &sh_tot_h, &sh_mg, &sh_mh, \
+      &sh_imp_hi, &sh_imp_lo, &sh_obs_h_hi, &sh_obs_h_lo, &sh_mbin, &sh_last_thr, \
+      &sh_valid_feat, &sh_rand_thr, sh_pref_g, sh_pref_h, \
+      r_ghi, r_glo, r_thr, r_dl, r_lc, r_lg, r_lh); \
+}
+
+inline void split_find_local_imputation_body(
+    MetalFeatMeta fm,
+    MetalSplitLeafDesc ld,
+    device MetalSplitOut* dst,
+    constant MetalLocalImpParams& p,
+    uint lane,
+    threadgroup long* tg_g,
+    threadgroup long* tg_h,
+    threadgroup long* sh_tot_g_p,
+    threadgroup long* sh_tot_h_p,
+    threadgroup long* sh_mg_p,
+    threadgroup long* sh_mh_p,
+    threadgroup float* sh_imp_hi_p,
+    threadgroup float* sh_imp_lo_p,
+    threadgroup float* sh_obs_h_hi_p,
+    threadgroup float* sh_obs_h_lo_p,
+    threadgroup int* sh_mbin_p,
+    threadgroup int* sh_last_thr_p,
+    threadgroup int* sh_valid_feat_p,
+    threadgroup int* sh_rand_thr_p,
+    threadgroup long* sh_pref_g,
+    threadgroup long* sh_pref_h,
+    threadgroup float* r_ghi,
+    threadgroup float* r_glo,
+    threadgroup int* r_thr,
+    threadgroup uint* r_dl,
+    threadgroup uint* r_lc,
+    threadgroup long* r_lg,
+    threadgroup long* r_lh)
 {
-  uint li = tgid / p.num_active;
-  uint act_idx = tgid % p.num_active;
-  if (li >= p.num_leaves) return;
-
-  uint feat = active_feats[act_idx];
-  MetalFeatMeta fm = feat_metas[feat];
-  device MetalSplitOut* dst = out + (ulong)li * p.num_active + act_idx;
-
-  if (fm.is_categorical != 0u) {
-    return;
-  }
-
-  MetalSplitLeafDesc ld = leaves[li];
-  uint hist_f = (p.compact_active != 0u) ? act_idx : feat;
-  ulong base = ((ulong)ld.hist_slot * p.hist_stride + hist_f) * 256ul;
-
-  threadgroup int tg_g[256];
-  threadgroup int tg_h[256];
-  long local_g = 0;
-  long local_h = 0;
-  for (uint k = 0u; k < 8u; ++k) {
-    uint b = lane * 8u + k;
-    int gv = (b < fm.num_bin) ? hist_g[base + b] : 0;
-    int hv = (b < fm.num_bin) ? hist_h[base + b] : 0;
-    tg_g[b] = gv;
-    tg_h[b] = hv;
-    local_g += (long)gv;
-    local_h += (long)hv;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Reduce totals across 32 lanes (using int2 via simd_sum on lo/hi or sequential in lane 0)
-  // Since num_bin <= 256, lane 0 can compute exact totals & local imputation in < 256 ops,
-  // and all 32 lanes evaluate thresholds in parallel!
-  threadgroup long sh_tot_g;
-  threadgroup long sh_tot_h;
-  threadgroup long sh_mg;
-  threadgroup long sh_mh;
-  threadgroup float sh_imp_hi;
-  threadgroup float sh_imp_lo;
-  threadgroup float sh_obs_h_hi;
-  threadgroup float sh_obs_h_lo;
-  threadgroup int sh_mbin;
-  threadgroup int sh_last_thr;
-  threadgroup int sh_valid_feat;
-  threadgroup int sh_rand_thr;
-  threadgroup long sh_pref_g[256];
-  threadgroup long sh_pref_h[256];
+  threadgroup long& sh_tot_g = *sh_tot_g_p;
+  threadgroup long& sh_tot_h = *sh_tot_h_p;
+  threadgroup long& sh_mg = *sh_mg_p;
+  threadgroup long& sh_mh = *sh_mh_p;
+  threadgroup float& sh_imp_hi = *sh_imp_hi_p;
+  threadgroup float& sh_imp_lo = *sh_imp_lo_p;
+  threadgroup float& sh_obs_h_hi = *sh_obs_h_hi_p;
+  threadgroup float& sh_obs_h_lo = *sh_obs_h_lo_p;
+  threadgroup int& sh_mbin = *sh_mbin_p;
+  threadgroup int& sh_last_thr = *sh_last_thr_p;
+  threadgroup int& sh_valid_feat = *sh_valid_feat_p;
+  threadgroup int& sh_rand_thr = *sh_rand_thr_p;
 
   dd inv_sg = {p.inv_scale_g_hi, p.inv_scale_g_lo};
   dd inv_sh = {p.inv_scale_h_hi, p.inv_scale_h_lo};
@@ -934,14 +977,6 @@ kernel void split_find_local_imputation_i32(
   }
 
   // Reduce best across 32 lanes via threadgroup scratch
-  threadgroup float r_ghi[32];
-  threadgroup float r_glo[32];
-  threadgroup int r_thr[32];
-  threadgroup uint r_dl[32];
-  threadgroup uint r_lc[32];
-  threadgroup long r_lg[32];
-  threadgroup long r_lh[32];
-
   r_ghi[lane] = best_gain.hi;
   r_glo[lane] = best_gain.lo;
   r_thr[lane] = best_thr;
@@ -993,6 +1028,10 @@ kernel void split_find_local_imputation_i32(
     }
   }
 }
+
+DEFINE_SPLIT_FIND_LOCAL_IMP_KERNEL(split_find_local_imputation_i32, int)
+DEFINE_SPLIT_FIND_LOCAL_IMP_KERNEL(split_find_local_imputation_long, long)
+#undef DEFINE_SPLIT_FIND_LOCAL_IMP_KERNEL
 
 // ============================================================================
 // 2. ERA-SPLIT GPU PER-ERA HISTOGRAMS + SIBLING SUBTRACTION
@@ -2252,6 +2291,7 @@ struct MetalAdvancedModes::Impl {
   bool pipelines_ready = false;
 
   id<MTLComputePipelineState> pso_local_imp_i32 = nil;
+  id<MTLComputePipelineState> pso_local_imp_long = nil;
   id<MTLComputePipelineState> pso_era_hist_tg_i32 = nil;
   id<MTLComputePipelineState> pso_era_hist_global_i32 = nil;
   id<MTLComputePipelineState> pso_era_sub_i32 = nil;
@@ -2332,6 +2372,7 @@ struct MetalAdvancedModes::Impl {
       return (__bridge id<MTLComputePipelineState>)ctx.GetOrCreatePipeline(kMetalAdvLibKey, src, name);
     };
     pso_local_imp_i32 = get_pso("split_find_local_imputation_i32");
+    pso_local_imp_long = get_pso("split_find_local_imputation_long");
     pso_era_hist_tg_i32 = get_pso("era_hist_build_leaf_tg_i32");
     pso_era_hist_global_i32 = get_pso("era_hist_build_leaf_global_i32");
     pso_era_sub_i32 = get_pso("era_hist_sub_i32");
@@ -2620,11 +2661,12 @@ void MetalAdvancedModes::EncodeLocalImputationSplit(void* encoder_ptr,
                                                     void* feat_meta_buf,
                                                     void* split_leaves_buf,
                                                     void* split_out_buf,
-                                                    const MetalLocalImpParams& params) {
+                                                    const MetalLocalImpParams& params,
+                                                    bool use_i32_hist) {
   impl_->EnsurePipelines();
   if (params.num_leaves == 0u || params.num_active == 0u) return;
   id<MTLComputeCommandEncoder> enc = (__bridge id<MTLComputeCommandEncoder>)encoder_ptr;
-  [enc setComputePipelineState:impl_->pso_local_imp_i32];
+  [enc setComputePipelineState:(use_i32_hist ? impl_->pso_local_imp_i32 : impl_->pso_local_imp_long)];
   [enc setBuffer:(__bridge id<MTLBuffer>)hist_g_buf offset:0 atIndex:0];
   [enc setBuffer:(__bridge id<MTLBuffer>)hist_h_buf offset:0 atIndex:1];
   [enc setBuffer:(__bridge id<MTLBuffer>)active_feats_buf offset:0 atIndex:2];

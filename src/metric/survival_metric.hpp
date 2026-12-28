@@ -20,6 +20,10 @@
 #include "../objective/survival_aft_math.hpp"
 #include "../objective/survival_objective.hpp"
 
+#ifdef USE_METAL
+#include "../boosting/metal/metal_boosting_ops.hpp"
+#endif  // USE_METAL
+
 namespace Falcata {
 
 /*!
@@ -30,6 +34,9 @@ class AFTNLLMetric : public Metric {
   explicit AFTNLLMetric(const Config& config)
       : dist_(ParseAFTDist(config.aft_loss_distribution)),
         scale_(config.aft_loss_distribution_scale) {
+    #ifdef USE_METAL
+    use_metal_ = (config.device_type == std::string("metal"));
+    #endif  // USE_METAL
     ValidateAFTScale(scale_);
     name_.push_back("aft_nll");
   }
@@ -61,6 +68,20 @@ class AFTNLLMetric : public Metric {
     if (num_data_ <= 0 || sum_weights_ <= 0.0) {
       return {0.0};
     }
+    #ifdef USE_METAL
+    if (use_metal_) {
+      double metal_sum_loss = 0.0;
+      bool metal_has_nf = false;
+      if (metal::MetalSurvivalAFTNLL(num_data_, static_cast<int>(dist_), scale_, score,
+                                     label_, label_upper_bound_, weights_,
+                                     &metal_sum_loss, &metal_has_nf)) {
+        if (metal_has_nf) {
+          return {std::numeric_limits<double>::quiet_NaN()};
+        }
+        return {metal_sum_loss / sum_weights_};
+      }
+    }
+    #endif  // USE_METAL
     double sum_loss = 0.0;
     int has_nonfinite = 0;
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_loss) reduction(|:has_nonfinite)
@@ -95,6 +116,9 @@ class AFTNLLMetric : public Metric {
   AFTDistType dist_;
   double scale_;
   std::vector<std::string> name_;
+  #ifdef USE_METAL
+  bool use_metal_ = false;
+  #endif  // USE_METAL
 };
 
 /*!
@@ -102,7 +126,14 @@ class AFTNLLMetric : public Metric {
  */
 class CoxNLLMetric : public Metric {
  public:
-  explicit CoxNLLMetric(const Config&) { name_.push_back("cox_nll"); }
+  explicit CoxNLLMetric(const Config& config) {
+    #ifdef USE_METAL
+    use_metal_ = (config.device_type == std::string("metal"));
+    #else
+    (void)config;
+    #endif  // USE_METAL
+    name_.push_back("cox_nll");
+  }
 
   ~CoxNLLMetric() override {}
 
@@ -155,6 +186,20 @@ class CoxNLLMetric : public Metric {
     if (num_data_ <= 0 || sum_event_w_ <= 0.0) {
       return {0.0};
     }
+    #ifdef USE_METAL
+    if (use_metal_) {
+      double metal_nll = 0.0;
+      bool metal_has_nf = false;
+      if (metal::MetalSurvivalCoxNLL(num_data_, score, weights_, sort_order_.data(),
+                                     tie_first_.data(), sorted_w_.data(), sorted_event_w_.data(),
+                                     &metal_nll, &metal_has_nf)) {
+        if (metal_has_nf) {
+          return {std::numeric_limits<double>::quiet_NaN()};
+        }
+        return {metal_nll / sum_event_w_};
+      }
+    }
+    #endif  // USE_METAL
     double s_max = -std::numeric_limits<double>::infinity();
     for (data_size_t i = 0; i < num_data_; ++i) {
       const double s = score[i];
@@ -206,6 +251,9 @@ class CoxNLLMetric : public Metric {
   std::vector<double> sorted_w_;
   std::vector<double> sorted_event_w_;
   std::vector<std::string> name_;
+  #ifdef USE_METAL
+  bool use_metal_ = false;
+  #endif  // USE_METAL
 };
 
 /*!

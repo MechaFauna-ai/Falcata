@@ -22,6 +22,10 @@
 
 #include "distributional_math.hpp"
 
+#ifdef USE_METAL
+#include "../boosting/metal/metal_boosting_ops.hpp"
+#endif  // USE_METAL
+
 namespace Falcata {
 
 #define PercentileFun(T, data_reader, cnt_data, alpha)                    \
@@ -1039,6 +1043,9 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
       Log::Fatal("[negative_binomial]: negbin_dispersion must be finite and > 0, got %g", dispersion_);
     }
     estimate_dispersion_ = config.negbin_estimate_dispersion;
+    #ifdef USE_METAL
+    use_metal_ = (config.device_type == std::string("metal"));
+    #endif  // USE_METAL
     staged_dispersion_ = dispersion_;
     iter_count_ = 0;
   }
@@ -1109,33 +1116,43 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
       double sum_g = 0.0;
       double sum_h = 0.0;
       double sum_hf = 0.0;
-      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_g, sum_h, sum_hf)
-      for (data_size_t i = 0; i < num_data_; ++i) {
-        const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
-        if (w <= 0.0) {
-          continue;
+      bool metal_done = false;
+      #ifdef USE_METAL
+      if (use_metal_) {
+        metal_done = metal::MetalNegBinProfileMLESums(
+            num_data_, score, label_, weights_, r, log_r, psi_r, psi1_r,
+            &sum_g, &sum_h, &sum_hf);
+      }
+      #endif  // USE_METAL
+      if (!metal_done) {
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:sum_g, sum_h, sum_hf)
+        for (data_size_t i = 0; i < num_data_; ++i) {
+          const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
+          if (w <= 0.0) {
+            continue;
+          }
+          const double y = static_cast<double>(label_[i]);
+          const double m = DistClamp(score[i], -80.0, 80.0);
+          const double delta = m - log_r;
+          double p, q, log_inv_p;
+          if (delta >= 0.0) {
+            const double e = std::exp(-delta);
+            q = 1.0 / (1.0 + e);
+            p = e * q;
+            log_inv_p = delta + std::log1p(e);
+          } else {
+            const double e = std::exp(delta);
+            p = 1.0 / (1.0 + e);
+            q = e * p;
+            log_inv_p = std::log1p(e);
+          }
+          const double gu = r * (psi_r - DistDigamma(y + r) + log_inv_p + (y * p / r) - q);
+          const double hu = r * r * (psi1_r - DistTrigamma(y + r)) - r * q * q - y * p * p + gu;
+          const double hf = DistNegBinFisherLogR(std::exp(m), r, p, q);
+          sum_g += w * gu;
+          sum_h += w * hu;
+          sum_hf += w * hf;
         }
-        const double y = static_cast<double>(label_[i]);
-        const double m = DistClamp(score[i], -80.0, 80.0);
-        const double delta = m - log_r;
-        double p, q, log_inv_p;
-        if (delta >= 0.0) {
-          const double e = std::exp(-delta);
-          q = 1.0 / (1.0 + e);
-          p = e * q;
-          log_inv_p = delta + std::log1p(e);
-        } else {
-          const double e = std::exp(delta);
-          p = 1.0 / (1.0 + e);
-          q = e * p;
-          log_inv_p = std::log1p(e);
-        }
-        const double gu = r * (psi_r - DistDigamma(y + r) + log_inv_p + (y * p / r) - q);
-        const double hu = r * r * (psi1_r - DistTrigamma(y + r)) - r * q * q - y * p * p + gu;
-        const double hf = DistNegBinFisherLogR(std::exp(m), r, p, q);
-        sum_g += w * gu;
-        sum_h += w * hu;
-        sum_hf += w * hf;
       }
       const double denom = (std::isfinite(sum_h) && sum_h >= 0.1 * sum_hf && sum_h > 1e-12)
                                ? sum_h
@@ -1159,6 +1176,12 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
     }
     staged_dispersion_ = active_r;
     const double r = active_r;
+    #ifdef USE_METAL
+    if (use_metal_ &&
+        metal::MetalNegBinGetGradients(num_data_, score, label_, weights_, r, gradients, hessians)) {
+      return;
+    }
+    #endif  // USE_METAL
     const double log_r = std::log(r);
     if (weights_ == nullptr) {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
@@ -1311,6 +1334,9 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
   mutable int iter_count_ = 0;
   mutable std::vector<double> dispersion_history_;
   bool estimate_dispersion_ = false;
+  #ifdef USE_METAL
+  bool use_metal_ = false;
+  #endif  // USE_METAL
 };
 
 #undef PercentileFun

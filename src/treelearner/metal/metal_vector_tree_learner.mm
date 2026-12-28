@@ -28,6 +28,7 @@
 
 #include "../../metal/metal_context.hpp"
 #include "../serial_vector_leaf.hpp"
+#include "metal_leaf_ops.hpp"
 
 namespace Falcata {
 
@@ -3254,6 +3255,38 @@ void MetalVectorTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFu
   const size_t stride = static_cast<size_t>(num_data_);
   const int total_jobs = num_leaves * dim;
   const data_size_t* indices = metal_->indices_a_ptr;
+
+  // Native Metal GPU multi-quantile leaf renewal (#1239).
+  const char* oname = obj->GetName();
+  if (oname != nullptr && std::strcmp(oname, "multi_quantile") == 0 &&
+      train_score != nullptr && train_data_ != nullptr &&
+      config_->boosting != std::string("rf") && !config_->reg_sqrt &&
+      static_cast<int>(config_->quantile_alpha.size()) == dim) {
+    const label_t* labels = train_data_->metadata().label();
+    const label_t* weights = train_data_->metadata().weights();
+    if (labels != nullptr) {
+      if (leaf_ops_ == nullptr) {
+        leaf_ops_.reset(new metal::MetalLeafOps());
+      }
+      std::vector<double> renewed_gpu;
+      if (leaf_ops_->RenewLeafQuantiles(
+              indices, leaf_begin_, leaf_count_, num_leaves, dim,
+              config_->quantile_alpha.data(), /*is_mape=*/false,
+              labels, weights, train_score, num_data_, nullptr, num_data_, &renewed_gpu,
+              /*filter_nonpositive_weights=*/true)) {
+        for (int leaf = 0; leaf < num_leaves; ++leaf) {
+          if (leaf_count_[static_cast<size_t>(leaf)] <= 0) continue;
+          for (int t = 0; t < dim; ++t) {
+            tree->SetLeafOutput(leaf, t,
+                                renewed_gpu[static_cast<size_t>(leaf) * static_cast<size_t>(dim) +
+                                            static_cast<size_t>(t)]);
+          }
+        }
+        return;
+      }
+    }
+  }
+
   std::vector<double> renewed(static_cast<size_t>(total_jobs), 0.0);
   const int num_threads = std::max(1, OMP_NUM_THREADS());
 
