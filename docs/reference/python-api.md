@@ -400,13 +400,19 @@ falcata.cross_fit_teacher(
     nfold=None,                     # None: 5
     seed=0,
     final_student=True,
+    extra_X=None, extra_Z=None,     # training examples without a label
+    extra_parents=None,             # rows of X they were made from, or
+    extra_groups=None,              # their groups
+    extra_weight=None,
 ) -> CrossFitTeacherResult
 ```
 
 Trains squared-loss students on `X` from labels mixed with a cross-fitted teacher on `[X, Z]`, where `Z` exists for
 training rows only (`FLC_CrossFitTeacherTrain`). The result holds `student` (trained on all rows), `fold_students`,
 `oof_predictions` in input row order, `fold_ids`, `outer_targets`, `final_targets` and `stats`. Early stopping, sparse
-matrices and other objectives are refused. See
+matrices and other objectives are refused. `extra_X` and `extra_Z` add examples that only the teacher labels
+(`FLC_CrossFitTeacherTrainEx`); the result then also holds `extra_fold_ids`, `outer_extra_targets` and
+`final_extra_targets`. See
 [Cross-fitted teachers](../guides/diverse-ensembles-automl.md#cross-fitted-teachers-with-training-only-features).
 
 ### `falcata.Ensemble`, `Bags`, `LogUniform`, `GroupKFold`, `TimeSeriesSplit` & Selection Helpers

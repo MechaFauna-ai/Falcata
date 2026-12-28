@@ -104,3 +104,49 @@ TEST(CrossFitTeacher, RejectsBadSettings) {
   EXPECT_NE(too_small.status, 0);
   EXPECT_NE(std::string(FLC_GetLastError()).find("holds 3 models"), std::string::npos);
 }
+
+TEST(CrossFitTeacher, ExtraExamplesStayInTheFoldOfTheirParent) {
+  Data data;
+  const std::vector<double> extra_x(data.x);  // column-major copies of the labeled rows
+  std::vector<int32_t> parents(kRows);
+  for (int i = 0; i < kRows; ++i) {
+    parents[i] = i;
+  }
+  auto train = [&](const int32_t* extra_parents, std::vector<double>* oof, std::vector<float>* extra_targets) {
+    std::vector<BoosterHandle> students(kFolds, nullptr);
+    std::vector<int32_t> extra_folds(kRows, -1);
+    oof->resize(kRows);
+    extra_targets->resize(kFolds * kRows);
+    const int status = FLC_CrossFitTeacherTrainEx(
+        data.x.data(), C_API_DTYPE_FLOAT64, 2, 0, data.z.data(), C_API_DTYPE_FLOAT32, 1, 1, kRows, data.label.data(),
+        nullptr, nullptr, data.folds.data(), nullptr, nullptr, extra_x.data(), C_API_DTYPE_FLOAT64, 0, data.z.data(),
+        C_API_DTYPE_FLOAT32, 1, kRows, extra_parents, 1, nullptr, nullptr, kParams, kParams, "alpha=0", kFolds,
+        students.data(), nullptr, nullptr, oof->data(), nullptr, nullptr, nullptr, extra_folds.data(),
+        extra_targets->data(), nullptr);
+    if (status == 0) {
+      EXPECT_EQ(extra_folds, data.folds);
+    }
+    for (BoosterHandle h : students) {
+      if (h != nullptr) FLC_BoosterFree(h);
+    }
+    return status;
+  };
+  std::vector<double> before, after;
+  std::vector<float> extra_before, extra_after;
+  ASSERT_EQ(train(parents.data(), &before, &extra_before), 0) << FLC_GetLastError();
+  for (int i = 0; i < kRows; i += kFolds) {
+    data.label[i] += 10.0f;
+  }
+  ASSERT_EQ(train(parents.data(), &after, &extra_after), 0) << FLC_GetLastError();
+  for (int i = 0; i < kRows; ++i) {
+    if (data.folds[i] == 0) {
+      EXPECT_EQ(before[i], after[i]);
+      EXPECT_TRUE(std::isnan(extra_after[i]));
+    } else {
+      EXPECT_EQ(extra_before[i], extra_after[i]);
+    }
+  }
+  EXPECT_NE(train(nullptr, &after, &extra_after), 0);
+  parents[3] = kRows;
+  EXPECT_NE(train(parents.data(), &after, &extra_after), 0);
+}

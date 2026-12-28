@@ -13,8 +13,10 @@
 #include <chrono>
 #include <cinttypes>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -88,19 +90,31 @@ ModelParams ParseModelParams(const std::string& text, const char* role) {
   return params;
 }
 
-/*! \brief Selected rows of one or more matrices side by side, copied to a row-major buffer. */
+/*! \brief Rows of matrices side by side, with the targets and weights that go with them. */
+struct RowBlock {
+  std::vector<DenseMatrixView> matrices;
+  const std::vector<int32_t>* rows;
+  const float* targets = nullptr;
+  const float* weight = nullptr;  // nullable: ones
+};
+
+/*! \brief The rows of one or more blocks below each other, copied to a row-major buffer. */
 class RowBuffer {
  public:
-  RowBuffer(const std::vector<DenseMatrixView>& matrices, const std::vector<int32_t>& rows)
-      : num_rows_(static_cast<int32_t>(rows.size())) {
-    for (const auto& m : matrices) {
+  explicit RowBuffer(const std::vector<RowBlock>& blocks) {
+    for (const auto& m : blocks.front().matrices) {
       num_cols_ += m.num_cols;
-      is_double_ = is_double_ || m.data_type == C_API_DTYPE_FLOAT64;
+    }
+    for (const auto& block : blocks) {
+      num_rows_ += static_cast<int32_t>(block.rows->size());
+      for (const auto& m : block.matrices) {
+        is_double_ = is_double_ || m.data_type == C_API_DTYPE_FLOAT64;
+      }
     }
     if (is_double_) {
-      Fill(matrices, rows, &f64_);
+      Fill(blocks, &f64_);
     } else {
-      Fill(matrices, rows, &f32_);
+      Fill(blocks, &f32_);
     }
   }
   const void* data() const {
@@ -112,27 +126,30 @@ class RowBuffer {
 
  private:
   template <typename T>
-  void Fill(const std::vector<DenseMatrixView>& matrices, const std::vector<int32_t>& rows, std::vector<T>* out) {
+  void Fill(const std::vector<RowBlock>& blocks, std::vector<T>* out) {
     out->resize(static_cast<size_t>(num_rows_) * static_cast<size_t>(num_cols_));
-    size_t offset = 0;
-    for (const auto& m : matrices) {
-      if (m.data_type == C_API_DTYPE_FLOAT64) {
-        Copy(static_cast<const double*>(m.data), m, rows, offset, out);
-      } else {
-        Copy(static_cast<const float*>(m.data), m, rows, offset, out);
+    size_t first_row = 0;
+    for (const auto& block : blocks) {
+      size_t offset = first_row * static_cast<size_t>(num_cols_);
+      for (const auto& m : block.matrices) {
+        if (m.data_type == C_API_DTYPE_FLOAT64) {
+          Copy(static_cast<const double*>(m.data), m, *block.rows, out->data() + offset);
+        } else {
+          Copy(static_cast<const float*>(m.data), m, *block.rows, out->data() + offset);
+        }
+        offset += static_cast<size_t>(m.num_cols);
       }
-      offset += static_cast<size_t>(m.num_cols);
+      first_row += block.rows->size();
     }
   }
   template <typename S, typename T>
-  void Copy(const S* source, const DenseMatrixView& m, const std::vector<int32_t>& rows, size_t offset,
-            std::vector<T>* out) {
+  void Copy(const S* source, const DenseMatrixView& m, const std::vector<int32_t>& rows, T* out) {
     const size_t row_step = m.is_row_major ? static_cast<size_t>(m.num_cols) : 1;
     const size_t col_step = m.is_row_major ? 1 : static_cast<size_t>(m.num_rows);
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-    for (int32_t i = 0; i < num_rows_; ++i) {
+    for (int32_t i = 0; i < static_cast<int32_t>(rows.size()); ++i) {
       const S* from = source + static_cast<size_t>(rows[static_cast<size_t>(i)]) * row_step;
-      T* to = out->data() + static_cast<size_t>(i) * static_cast<size_t>(num_cols_) + offset;
+      T* to = out + static_cast<size_t>(i) * static_cast<size_t>(num_cols_);
       for (int32_t j = 0; j < m.num_cols; ++j) {
         to[j] = static_cast<T>(from[static_cast<size_t>(j) * col_step]);
       }
@@ -151,17 +168,19 @@ class Trainer {
   Trainer(const CrossFitTeacherInput& input, CrossFitTeacherResult* result) : input_(input), result_(result) {}
 
   /*! \brief Fit one model on the given rows only: its bin boundaries see no other row either. */
-  BoosterPtr Fit(const ModelParams& params, const std::vector<DenseMatrixView>& matrices,
-                 const std::vector<int32_t>& rows, const float* targets, const char* const* feature_names,
+  BoosterPtr Fit(const ModelParams& params, const std::vector<RowBlock>& blocks, const char* const* feature_names,
                  double* seconds) {
-    std::vector<float> label(rows.size());
-    std::vector<float> weight(input_.weight != nullptr ? rows.size() : 0);
+    std::vector<float> label, weight;
+    const bool weighted =
+        std::any_of(blocks.begin(), blocks.end(), [](const RowBlock& block) { return block.weight != nullptr; });
     double weight_sum = 0.0;
-    for (size_t i = 0; i < rows.size(); ++i) {
-      label[i] = targets[rows[i]];
-      if (!weight.empty()) {
-        weight[i] = input_.weight[rows[i]];
-        weight_sum += weight[i];
+    for (const auto& block : blocks) {
+      for (const int32_t row : *block.rows) {
+        label.push_back(block.targets[row]);
+        if (weighted) {
+          weight.push_back(block.weight != nullptr ? block.weight[row] : 1.0f);
+          weight_sum += weight.back();
+        }
       }
     }
     if (!weight.empty() && !(weight_sum > 0.0)) {
@@ -171,13 +190,13 @@ class Trainer {
     auto start = Clock::now();
     DatasetHandle raw_dataset = nullptr;
     {
-      const RowBuffer buffer(matrices, rows);
+      const RowBuffer buffer(blocks);
       CheckCall(FLC_DatasetCreateFromMat(buffer.data(), buffer.data_type(), buffer.num_rows(), buffer.num_cols(), 1,
                                          params.text.c_str(), nullptr, &raw_dataset),
                 "building a dataset");
     }
     DatasetPtr dataset(raw_dataset);
-    const int num_rows = static_cast<int>(rows.size());
+    const int num_rows = static_cast<int>(label.size());
     CheckCall(FLC_DatasetSetField(dataset.get(), "label", label.data(), num_rows, C_API_DTYPE_FLOAT32),
               "setting labels");
     if (!weight.empty()) {
@@ -207,7 +226,7 @@ class Trainer {
                               const std::vector<DenseMatrixView>& matrices, const std::vector<int32_t>& rows) {
     OMP_SET_NUM_THREADS(params.num_threads);
     const auto start = Clock::now();
-    const RowBuffer buffer(matrices, rows);
+    const RowBuffer buffer({RowBlock{matrices, &rows}});
     std::vector<double> predictions(rows.size());
     int64_t length = 0;
     if (params.on_cuda) {
@@ -235,11 +254,11 @@ class Trainer {
 };
 
 /*! \brief Refuse the prediction of a teacher that diverged instead of letting the dataset clip it. */
-float CheckedTarget(float label, double teacher_prediction, double alpha, int32_t row) {
+float CheckedTarget(float label, double teacher_prediction, double alpha, const char* what, int32_t row) {
   const float target = MixTeacherTarget(label, teacher_prediction, alpha);
   if (!(std::fabs(target) < kMaxLabel)) {
-    Log::Fatal("Cross-fitted teacher: the teacher's prediction for row %d is %g, which cannot be a label. The teacher "
-               "diverged; lower its learning rate", row, teacher_prediction);
+    Log::Fatal("Cross-fitted teacher: the teacher's prediction for %s %d is %g, which cannot be a label. The teacher "
+               "diverged; lower its learning rate", what, row, teacher_prediction);
   }
   return target;
 }
@@ -310,6 +329,64 @@ std::vector<int32_t> ResolveCrossFitFolds(const int32_t* fold_ids, const int64_t
   return folds;
 }
 
+std::vector<int32_t> ResolveExtraFolds(const CrossFitTeacherInput& input, const std::vector<int32_t>& fold_ids) {
+  const int32_t num_extra = input.extra_x.num_rows;
+  if (input.extra_parents == nullptr && input.extra_group_ids == nullptr) {
+    Log::Fatal("Cross-fitted teacher: extra examples need their parent rows or groups to be kept out of their fold");
+  }
+  if (input.extra_parents != nullptr && input.num_extra_parents < 1) {
+    Log::Fatal("Cross-fitted teacher: extra examples need at least one parent column");
+  }
+  if (input.extra_group_ids != nullptr && input.group_ids == nullptr) {
+    Log::Fatal("Cross-fitted teacher: groups of extra examples need the groups of the labeled rows");
+  }
+  std::unordered_map<int64_t, int32_t> fold_of_group;
+  if (input.extra_group_ids != nullptr) {
+    for (int32_t i = 0; i < input.x.num_rows; ++i) {
+      fold_of_group.emplace(input.group_ids[i], fold_ids[static_cast<size_t>(i)]);
+    }
+  }
+  std::vector<int32_t> folds(static_cast<size_t>(num_extra));
+  for (int32_t i = 0; i < num_extra; ++i) {
+    int32_t fold = -1;
+    if (input.extra_group_ids != nullptr) {
+      const auto found = fold_of_group.find(input.extra_group_ids[i]);
+      if (found == fold_of_group.end()) {
+        Log::Fatal("Cross-fitted teacher: the group of extra example %d has no labeled row, so its fold is unknown", i);
+      }
+      fold = found->second;
+    }
+    if (input.extra_parents != nullptr) {
+      const int32_t* parents =
+          input.extra_parents + static_cast<size_t>(i) * static_cast<size_t>(input.num_extra_parents);
+      int32_t first = -1;
+      for (int32_t j = 0; j < input.num_extra_parents; ++j) {
+        const int32_t parent = parents[j];
+        if (parent == -1) continue;
+        if (parent < 0 || parent >= input.x.num_rows) {
+          Log::Fatal("Cross-fitted teacher: extra example %d has the parent row %d, which does not exist", i, parent);
+        }
+        if (first < 0) first = parent;
+        if (input.group_ids != nullptr &&
+            (input.group_ids[parent] != input.group_ids[first] ||
+             (input.extra_group_ids != nullptr && input.group_ids[parent] != input.extra_group_ids[i]))) {
+          Log::Fatal("Cross-fitted teacher: extra example %d is made from more than one group", i);
+        }
+        if (fold >= 0 && fold_ids[static_cast<size_t>(parent)] != fold) {
+          Log::Fatal("Cross-fitted teacher: extra example %d is made from rows of folds %d and %d", i, fold,
+                     fold_ids[static_cast<size_t>(parent)]);
+        }
+        fold = fold_ids[static_cast<size_t>(parent)];
+      }
+      if (first < 0) {
+        Log::Fatal("Cross-fitted teacher: extra example %d has no parent row", i);
+      }
+    }
+    folds[static_cast<size_t>(i)] = fold;
+  }
+  return folds;
+}
+
 CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
   CheckMatrix(input.x, "X");
   CheckMatrix(input.z, "Z");
@@ -333,6 +410,23 @@ CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
       Log::Fatal("Cross-fitted teacher: the weight of row %d must not be negative and must be below 1e38", i);
     }
   }
+  const int32_t num_extra = input.extra_x.num_rows;
+  if (num_extra > 0) {
+    CheckMatrix(input.extra_x, "extra X");
+    CheckMatrix(input.extra_z, "extra Z");
+    if (input.extra_x.num_cols != input.x.num_cols || input.extra_z.num_cols != input.z.num_cols) {
+      Log::Fatal("Cross-fitted teacher: extra examples need the columns of X and Z (%d and %d), got %d and %d",
+                 input.x.num_cols, input.z.num_cols, input.extra_x.num_cols, input.extra_z.num_cols);
+    }
+    if (input.extra_z.num_rows != num_extra || num_extra > std::numeric_limits<int32_t>::max() - num_rows) {
+      Log::Fatal("Cross-fitted teacher: extra X and Z need the same rows, and at most 2^31 - 1 with the labeled ones");
+    }
+    for (int32_t i = 0; input.extra_weight != nullptr && i < num_extra; ++i) {
+      if (!(input.extra_weight[i] >= 0.0f && input.extra_weight[i] < kMaxLabel)) {
+        Log::Fatal("Cross-fitted teacher: the weight of extra example %d must not be negative and must be below 1e38", i);
+      }
+    }
+  }
   const ModelParams student = ParseModelParams(input.student_params, "student");
   const ModelParams teacher = ParseModelParams(input.teacher_params, "teacher");
 
@@ -343,28 +437,37 @@ CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
   const size_t stride = static_cast<size_t>(num_rows);
 
   std::vector<std::vector<int32_t>> eligible(static_cast<size_t>(nfold));  // rows with Z, by fold
+  std::vector<std::vector<int32_t>> extras(static_cast<size_t>(nfold));    // extra examples, by fold
   int32_t num_eligible = 0;
-  if (input.alpha > 0.0) {
-    for (int32_t i = 0; i < num_rows; ++i) {
-      if (input.z_available == nullptr || input.z_available[i] != 0) {
-        eligible[static_cast<size_t>(result.fold_ids[static_cast<size_t>(i)])].push_back(i);
-        ++num_eligible;
-      }
+  for (int32_t i = 0; i < num_rows; ++i) {
+    if (input.z_available == nullptr || input.z_available[i] != 0) {
+      eligible[static_cast<size_t>(result.fold_ids[static_cast<size_t>(i)])].push_back(i);
+      ++num_eligible;
     }
   }
+  if (num_extra > 0) {
+    result.extra_fold_ids = ResolveExtraFolds(input, result.fold_ids);
+    for (int32_t i = 0; i < num_extra; ++i) {
+      extras[static_cast<size_t>(result.extra_fold_ids[static_cast<size_t>(i)])].push_back(i);
+    }
+  }
+  const bool mix_labels = input.alpha > 0.0;
   auto eligible_count = [&](int f) { return static_cast<int32_t>(eligible[static_cast<size_t>(f)].size()); };
+  auto needs_teacher = [&](int f) {
+    return (mix_labels && eligible_count(f) > 0) || !extras[static_cast<size_t>(f)].empty();
+  };
   // Check every split before the first fit.
   for (int a = 0; a < nfold; ++a) {
     for (int b = a; b < nfold; ++b) {
-      const int32_t to_label = eligible_count(a) + (b != a ? eligible_count(b) : 0);
-      if (to_label == 0 || (b == a && !input.train_final_student)) continue;
-      if (num_eligible - to_label < teacher.min_rows) {
+      if (!(needs_teacher(a) || needs_teacher(b)) || (b == a && !input.train_final_student)) continue;
+      const int32_t held_out = eligible_count(a) + (b != a ? eligible_count(b) : 0);
+      if (num_eligible - held_out < teacher.min_rows) {
         if (b == a) {
           Log::Fatal("Cross-fitted teacher: without fold %d only %d rows with training-only features are left, but the "
-                     "teacher needs %" PRId64 " (twice min_data_in_leaf)", a, num_eligible - to_label, teacher.min_rows);
+                     "teacher needs %" PRId64 " (twice min_data_in_leaf)", a, num_eligible - held_out, teacher.min_rows);
         }
         Log::Fatal("Cross-fitted teacher: without folds %d and %d only %d rows with training-only features are left, "
-                   "but the teacher needs %" PRId64 " (twice min_data_in_leaf)", a, b, num_eligible - to_label,
+                   "but the teacher needs %" PRId64 " (twice min_data_in_leaf)", a, b, num_eligible - held_out,
                    teacher.min_rows);
       }
     }
@@ -372,24 +475,48 @@ CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
 
   Trainer trainer(input, &result);
   const std::vector<DenseMatrixView> teacher_features = {input.x, input.z};
+  const std::vector<DenseMatrixView> extra_teacher_features = {input.extra_x, input.extra_z};
   const std::vector<DenseMatrixView> student_features = {input.x};
+  const std::vector<DenseMatrixView> extra_student_features = {input.extra_x};
 
-  // Predictions of a teacher fitted without folds a and b (a == b: without one fold) for the rows of these folds.
-  auto teacher_predictions = [&](int a, int b, std::vector<int32_t>* rows) {
-    rows->clear();
-    std::vector<int32_t> training_rows;
+  // Fit a teacher without folds a and b (a == b: without one fold) and pass on its predictions for these folds:
+  // on_label(row, prediction) for labeled rows with Z, on_extra(example, prediction) for extra examples.
+  auto teach = [&](int a, int b, const std::function<void(int32_t, double)>& on_label,
+                   const std::function<void(int32_t, double)>& on_extra) {
+    if (!needs_teacher(a) && !needs_teacher(b)) return;
+    std::vector<int32_t> training_rows, rows, extra_rows;
     for (int f = 0; f < nfold; ++f) {
-      auto* into = (f == a || f == b) ? rows : &training_rows;
-      into->insert(into->end(), eligible[static_cast<size_t>(f)].begin(), eligible[static_cast<size_t>(f)].end());
-    }
-    if (rows->empty()) {
-      return std::vector<double>();
+      const auto& with_z = eligible[static_cast<size_t>(f)];
+      const auto& extra = extras[static_cast<size_t>(f)];
+      if (f != a && f != b) {
+        training_rows.insert(training_rows.end(), with_z.begin(), with_z.end());
+        continue;
+      }
+      if (mix_labels) rows.insert(rows.end(), with_z.begin(), with_z.end());
+      extra_rows.insert(extra_rows.end(), extra.begin(), extra.end());
     }
     std::sort(training_rows.begin(), training_rows.end());
     const BoosterPtr model =
-        trainer.Fit(teacher, teacher_features, training_rows, input.label, nullptr, &result.teacher_seconds);
+        trainer.Fit(teacher, {RowBlock{teacher_features, &training_rows, input.label, input.weight}}, nullptr,
+                    &result.teacher_seconds);
     ++result.num_teacher_fits;
-    return trainer.Predict(teacher, model, teacher_features, *rows);
+    if (!rows.empty()) {
+      const std::vector<double> q = trainer.Predict(teacher, model, teacher_features, rows);
+      for (size_t i = 0; i < rows.size(); ++i) on_label(rows[i], q[i]);
+    }
+    if (!extra_rows.empty()) {
+      const std::vector<double> q = trainer.Predict(teacher, model, extra_teacher_features, extra_rows);
+      for (size_t i = 0; i < extra_rows.size(); ++i) on_extra(extra_rows[i], q[i]);
+    }
+  };
+  // Labeled rows first, in their order, then the extra examples.
+  auto fit_student = [&](const std::vector<int32_t>& rows, const float* targets, const std::vector<int32_t>& extra_rows,
+                         const float* extra_targets) {
+    std::vector<RowBlock> blocks = {RowBlock{student_features, &rows, targets, input.weight}};
+    if (!extra_rows.empty()) {
+      blocks.push_back(RowBlock{extra_student_features, &extra_rows, extra_targets, input.extra_weight});
+    }
+    return trainer.Fit(student, blocks, input.feature_names, &result.student_seconds);
   };
 
   // Outer targets: the rows of the outer fold itself stay NaN, so nothing can train on them unnoticed.
@@ -402,16 +529,21 @@ CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
       }
     }
   }
-  std::vector<int32_t> rows;
+  const size_t extra_stride = static_cast<size_t>(num_extra);
+  result.outer_extra_targets.assign(static_cast<size_t>(nfold) * extra_stride, std::numeric_limits<float>::quiet_NaN());
   for (int a = 0; a < nfold; ++a) {
     for (int b = a + 1; b < nfold; ++b) {
-      const std::vector<double> q = teacher_predictions(a, b, &rows);
-      for (size_t i = 0; i < rows.size(); ++i) {
-        const int32_t row = rows[i];
-        const int outer = result.fold_ids[static_cast<size_t>(row)] == a ? b : a;
-        result.outer_targets[static_cast<size_t>(outer) * stride + static_cast<size_t>(row)] =
-            CheckedTarget(input.label[row], q[i], input.alpha, row);
-      }
+      teach(a, b,
+            [&](int32_t row, double q) {
+              const int outer = result.fold_ids[static_cast<size_t>(row)] == a ? b : a;
+              result.outer_targets[static_cast<size_t>(outer) * stride + static_cast<size_t>(row)] =
+                  CheckedTarget(input.label[row], q, input.alpha, "row", row);
+            },
+            [&](int32_t row, double q) {
+              const int outer = result.extra_fold_ids[static_cast<size_t>(row)] == a ? b : a;
+              result.outer_extra_targets[static_cast<size_t>(outer) * extra_stride + static_cast<size_t>(row)] =
+                  CheckedTarget(0.0f, q, 1.0, "extra example", row);
+            });
     }
   }
 
@@ -422,9 +554,13 @@ CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
     for (int32_t i = 0; i < num_rows; ++i) {
       (result.fold_ids[static_cast<size_t>(i)] == f ? held_out : training_rows).push_back(i);
     }
-    fold_students.push_back(trainer.Fit(student, student_features, training_rows,
-                                        result.outer_targets.data() + static_cast<size_t>(f) * stride,
-                                        input.feature_names, &result.student_seconds));
+    std::vector<int32_t> extra_rows;
+    for (int32_t i = 0; i < num_extra; ++i) {
+      if (result.extra_fold_ids[static_cast<size_t>(i)] != f) extra_rows.push_back(i);
+    }
+    fold_students.push_back(fit_student(training_rows, result.outer_targets.data() + static_cast<size_t>(f) * stride,
+                                        extra_rows,
+                                        result.outer_extra_targets.data() + static_cast<size_t>(f) * extra_stride));
     const std::vector<double> p = trainer.Predict(student, fold_students.back(), student_features, held_out);
     for (size_t i = 0; i < held_out.size(); ++i) {
       result.oof_predictions[static_cast<size_t>(held_out[i])] = p[i];
@@ -434,19 +570,20 @@ CrossFitTeacherResult TrainCrossFitTeacher(const CrossFitTeacherInput& input) {
   BoosterPtr final_student;
   if (input.train_final_student) {
     result.final_targets.assign(input.label, input.label + num_rows);
+    result.final_extra_targets.assign(extra_stride, std::numeric_limits<float>::quiet_NaN());
     for (int k = 0; k < nfold; ++k) {
-      const std::vector<double> q = teacher_predictions(k, k, &rows);
-      for (size_t i = 0; i < rows.size(); ++i) {
-        result.final_targets[static_cast<size_t>(rows[i])] =
-            CheckedTarget(input.label[rows[i]], q[i], input.alpha, rows[i]);
-      }
+      teach(k, k,
+            [&](int32_t row, double q) {
+              result.final_targets[static_cast<size_t>(row)] = CheckedTarget(input.label[row], q, input.alpha, "row", row);
+            },
+            [&](int32_t row, double q) {
+              result.final_extra_targets[static_cast<size_t>(row)] = CheckedTarget(0.0f, q, 1.0, "extra example", row);
+            });
     }
-    std::vector<int32_t> all_rows(stride);
-    for (int32_t i = 0; i < num_rows; ++i) {
-      all_rows[static_cast<size_t>(i)] = i;
-    }
-    final_student = trainer.Fit(student, student_features, all_rows, result.final_targets.data(), input.feature_names,
-                                &result.student_seconds);
+    std::vector<int32_t> all_rows(stride), all_extra(extra_stride);
+    std::iota(all_rows.begin(), all_rows.end(), 0);
+    std::iota(all_extra.begin(), all_extra.end(), 0);
+    final_student = fit_student(all_rows, result.final_targets.data(), all_extra, result.final_extra_targets.data());
   }
 
   result.fold_students.reserve(fold_students.size());
