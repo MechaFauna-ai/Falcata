@@ -99,7 +99,8 @@ def test_equal_operators_go_to_the_first_one_on_cpu_and_cuda(n_classes, use_fold
             np.array(_field(text_cpu, name).split(), dtype=np.float64),
             rtol=1e-11,
         )
-    np.testing.assert_allclose(Z_gpu, Z_cpu, rtol=1e-9, atol=1e-9)
+    # Generated features pass through float32, so a last-bit difference of a mean can show up as 1e-7.
+    np.testing.assert_allclose(Z_gpu, Z_cpu, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("n_classes", [1, 4, 40])
@@ -165,7 +166,8 @@ def test_group_sums_over_three_tile_levels_match_numpy(use_folds):
     text_again, Z_again = fit("cuda")
     assert text_again == text
     assert Z_again.tobytes() == Z.tobytes()
-    np.testing.assert_allclose(Z, fit("cpu")[1], rtol=1e-9, atol=1e-9)
+    # Generated features pass through float32, so a last-bit difference of a mean can show up as 1e-7.
+    np.testing.assert_allclose(Z, fit("cpu")[1], rtol=1e-6, atol=1e-6)
 
     # Reference in extended precision, mixed with the global statistics as the pool does.
     xl = x.astype(np.longdouble)
