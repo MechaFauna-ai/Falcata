@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import textwrap
 import warnings
 import weakref
 from inspect import signature
@@ -1872,6 +1873,13 @@ _HARD_LABEL_METRICS = frozenset(
 )
 
 
+def _insert_param_doc(doc: Optional[str], param: str) -> str:
+    """Insert a parameter before ``**kwargs`` at the indentation of ``doc``, which Python >= 3.13 strips."""
+    before, _, after = (doc or "").partition("**kwargs\n")  # doc is None under python -OO
+    indent = before.rpartition("\n")[2]
+    return before + textwrap.indent(param, indent).lstrip(" ") + indent + "**kwargs\n" + after
+
+
 def _as_soft_labels(y: Any, name: str) -> np.ndarray:
     """Convert labels to a 1-D float array, refusing anything outside ``[0, 1]``."""
     try:
@@ -1947,19 +1955,17 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         )
         self.soft_labels = soft_labels
 
-    _before_kwargs, _, _after_kwargs = FalcataModel.__init__.__doc__.partition("**kwargs\n")  # type: ignore
-    __init__.__doc__ = (
-        _before_kwargs
-        + """soft_labels : bool, optional (default=False)
-            Train on labels that are probabilities in ``[0, 1]`` with ``objective="cross_entropy"``
-            instead of ``"binary"``, which needs hard 0/1 classes.
-            ``classes_`` is ``[0, 1]`` and ``predict_proba`` returns the probability of class 1.
-            Class weights, focal and asymmetric losses, class-wise bagging and ``sigmoid`` are refused.
-            Early stopping uses the cross-entropy; metrics that need classes (``auc``, ``binary_error``, ...)
-            and ``score`` work only on evaluation data with hard 0/1 labels.
-        """
-        + "**kwargs\n"
-        + _after_kwargs
+    __init__.__doc__ = _insert_param_doc(
+        FalcataModel.__init__.__doc__,
+        """\
+soft_labels : bool, optional (default=False)
+    Train on labels that are probabilities in ``[0, 1]`` with ``objective="cross_entropy"``
+    instead of ``"binary"``, which needs hard 0/1 classes.
+    ``classes_`` is ``[0, 1]`` and ``predict_proba`` returns the probability of class 1.
+    Class weights, focal and asymmetric losses, class-wise bagging and ``sigmoid`` are refused.
+    Early stopping uses the cross-entropy; metrics that need classes (``auc``, ``binary_error``, ...)
+    and ``score`` work only on evaluation data with hard 0/1 labels.
+""",
     )
 
     def _fit_soft_labels(
