@@ -581,6 +581,18 @@ bool BaseParamsHaveFixedWidth(const ParamMap& canon_base) {
          GetTruthy(canon_base, "interaction_constraints");
 }
 
+// The members of an ensemble are merged into one model with one tree per class, which multi-target vector leaves cannot
+// join. Refusing them here comes before any member is trained.
+void CheckScalarLeaves(const ParamMap& base_canon, const ParamMap& spec_canon, const std::string& where,
+                       const char* caller) {
+  const int64_t base_num_class = GetIntOrDefault(base_canon, "num_class", 1, caller);
+  const int64_t num_class = GetIntOrDefault(spec_canon, "num_class", base_num_class, caller);
+  if (num_class > 1 && GetLowerStr(spec_canon, "tree_mode", GetLowerStr(base_canon, "tree_mode", "")) == "vector_leaf") {
+    Log::Fatal("%s: tree_mode=vector_leaf with num_class > 1 is not supported in ensembles (%s). Their members are "
+               "merged into one model of scalar trees; use tree_mode=scalar.", caller, where.c_str());
+  }
+}
+
 bool IsLinearSpec(const ParamMap& base_canon, const ParamMap& spec_canon) {
   const auto it_sp = spec_canon.find("linear_tree");
   if (it_sp != spec_canon.end() && !it_sp->second.IsNull()) {
@@ -1310,6 +1322,7 @@ void ClassifyEnsembleSpecs(
       ToLowerTrimmed((default_device_type != nullptr && *default_device_type != '\0') ? default_device_type : "cpu");
   const ParamMap base_canon = ParseCanonicalParams(base_params_str, kCaller);
 
+  CheckScalarLeaves(base_canon, base_canon, "base_params", kCaller);
   const bool disallow_gbdt_pl = BaseParamsDisallowGbdtPl(base_canon, kCaller);
   const bool disallow_so = BaseParamsDisallowSparseOblique(base_canon, default_dev, kCaller);
   const bool disallow_obliv = BaseParamsDisallowOblivious(base_canon, default_dev, kCaller);
@@ -1342,6 +1355,7 @@ void ClassifyEnsembleSpecs(
     const std::string sp_name = (spec_names != nullptr && spec_names[i] != nullptr) ? std::string(spec_names[i]) : "";
     const char* sp_pstr = (spec_params_strs != nullptr) ? spec_params_strs[i] : nullptr;
     const ParamMap sp_canon = ParseCanonicalParams(sp_pstr, kCaller);
+    CheckScalarLeaves(base_canon, sp_canon, sp_name, kCaller);
     const int32_t exp_arch = (explicit_archetypes != nullptr) ? explicit_archetypes[i] : -1;
     const uint32_t in_flags = (spec_input_flags != nullptr) ? spec_input_flags[i] : 0u;
 

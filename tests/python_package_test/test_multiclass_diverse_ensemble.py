@@ -144,3 +144,18 @@ def test_diverse_ensemble_multiclass_end_to_end(device_type):
 
     restored = pickle.loads(pickle.dumps(de))
     np.testing.assert_allclose(restored.predict(X_te), probs, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("where", ["base_params", "spec"])
+def test_vector_leaf_members_are_refused_before_training(where):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(300, 4))
+    y = np.argmax(X[:, :3], axis=1)
+    vector = {"tree_mode": "vector_leaf"}
+    base = {"device_type": "cpu", "verbosity": -1, "num_threads": 2}
+    specs = [flc.ModelSpec("a", {}), flc.ModelSpec("b", vector if where == "spec" else {})]
+    if where == "base_params":
+        base.update(vector)
+    ensemble = flc.DiverseEnsemble(task="multiclass", specs=specs, base_params=base, num_boost_round=2)
+    with pytest.raises(flc.basic.FalcataError, match="tree_mode=vector_leaf with num_class > 1 is not supported"):
+        ensemble.fit(X, y)

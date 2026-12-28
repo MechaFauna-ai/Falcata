@@ -442,6 +442,15 @@ TEST(EnsemblePlanner, InvalidArgumentErrorPaths) {
                                       nullptr, nullptr, nullptr, nullptr), -1);
   EXPECT_EQ(FLC_EnsembleClassifySpecs("invalid", nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, nullptr, nullptr), -1);
+  // multi-target vector leaves cannot join the merged scalar model, from the base parameters or from one spec
+  const char* vector_spec[1] = {"tree_mode=vector_leaf"};
+  const char* vector_name[1] = {"vector"};
+  EXPECT_EQ(FLC_EnsembleClassifySpecs("multiclass", "cpu", "num_class=3 tree_mode=vector_leaf", 0, nullptr, nullptr,
+                                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), -1);
+  EXPECT_EQ(FLC_EnsembleClassifySpecs("multiclass", "cpu", "num_class=3", 1, vector_name, vector_spec,
+                                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), -1);
+  EXPECT_EQ(FLC_EnsembleClassifySpecs("regression", "cpu", "", 1, vector_name, vector_spec,
+                                      nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), 0);
   EXPECT_EQ(FLC_EnsembleClassifySpecs("binary", nullptr, nullptr, -1, nullptr, nullptr, nullptr, nullptr,
                                       nullptr, nullptr, nullptr, nullptr), -1);
 

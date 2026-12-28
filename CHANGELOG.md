@@ -27,6 +27,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models
   can change.
+- `DiverseEnsemble` refuses `tree_mode=vector_leaf` with several classes before
+  training. It used to train every member and then fail while merging them.
 - New objective `ordinal_cdf` for zero-inflated, heavy-tailed or censored
   targets: one binary loss per label threshold, monotone tail probabilities and
   an expected value (`Booster.predict_ordinal_mean`), on CPU and CUDA.
