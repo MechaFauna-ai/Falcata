@@ -1383,8 +1383,8 @@ group (4 for a single row), all outputs of a multi-output model in one block whe
 unstaged 8-row tiles with 2 lanes when only some of the outputs could share a staged row. The trees are walked in a
 compact breadth-first layout (8-byte slots holding the threshold and feature, 16 bytes for double thresholds, a node's
 two children adjacent, a leaf's slot holding its value, each output's trees contiguous); models with linear or vector
-leaves keep the node layout. No shape changes a bit of the result: `test_cuda_predictor.py` checks the default mode
-against a NumPy reference of the pairwise sum built from the CPU predictor's per-iteration scores, in both layouts and
+leaves keep the node layout. No shape changes a bit of the result: `tests/cpp_tests/test_cuda_predictor.cpp` checks the default mode
+against a reference of the pairwise sum built from the CPU predictor's per-iteration scores, in both layouts and
 dtypes and under every kernel shape forced through `FALCATA_DEBUG` (`predict_tile_rows`, `predict_group_lanes`,
 `predict_spans`, `predict_task_groups`, `predict_stage`, `predict_compact` and others).
 
