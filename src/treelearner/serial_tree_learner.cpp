@@ -3694,9 +3694,10 @@ void SerialTreeLearner::TrainSparseOblique(Tree* tree) {
   }
 }
 
-void SerialTreeLearner::TrainEraSplit(Tree* tree) {
+void SerialTreeLearner::TrainEraSplit(Tree* tree, const EraGradientPlanes* planes) {
   Common::FunctionTimer fun_timer("SerialTreeLearner::TrainEraSplit", global_timer);
-  const Metadata& meta = train_data_->metadata();
+  // a feature view without eras uses those of the training data
+  const Metadata& meta = (train_data_->metadata().eras() == nullptr) ? LabelMetadata() : train_data_->metadata();
   if (meta.eras() == nullptr || meta.num_eras() <= 0) {
     Log::Fatal("era_split_mode=%s requires per-row era metadata (pass Dataset(..., era=...)).",
                config_->era_split_mode.c_str());
@@ -3761,12 +3762,14 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
   double root_h = 0.0;
   for (data_size_t i = 0; i < root_cnt; ++i) {
     const data_size_t row = root_idx[i];
-    root_g += static_cast<double>(gradients_[row]);
-    root_h += static_cast<double>(hessians_[row]);
+    root_g += static_cast<double>(planes != nullptr ? planes->gradients[row] : gradients_[row]);
+    root_h += static_cast<double>(planes != nullptr ? planes->hessians[row] : hessians_[row]);
   }
   // Root node is exempt from path smoothing (matches standard LightGBM/Falcata).
   const double root_out = EraLeafOutput(root_g, root_h, root_cnt, 0.0, l1, l2, max_delta, 0.0);
-  tree->SetLeafOutput(0, root_out);
+  if (planes == nullptr) {  // the leaves of a vector tree are fitted after its splits
+    tree->SetLeafOutput(0, root_out);
+  }
 
   std::vector<CpuEraLeaf> leaves;
   leaves.reserve(static_cast<size_t>(max_leaves));
@@ -3824,6 +3827,13 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
       const int skip_bin = (mt == MissingType::None)
                                ? -1
                                : ((mt == MissingType::NaN) ? (B - 1) : static_cast<int>(bm->GetDefaultBin()));
+      if (planes != nullptr) {
+        std::unique_ptr<BinIterator> bins(train_data_->FeatureIterator(f));
+        bins->Reset(0);
+        feat_cands[static_cast<size_t>(fi)] = FindEraVectorSplit(
+            config_, mode, bm, bins.get(), f, rows, cnt, era_bucket, num_buckets, *planes, l2);
+        continue;
+      }
       const int num_sweeps = (mt == MissingType::None) ? 1 : 2;
       // Evaluate up to B - 2 for all missing types (including NaN-only splits on default_left == 0).
       const int last_bin = B - 2;
@@ -3971,58 +3981,15 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree) {
             continue;
           }
 
-          const double mean_gnorm = sum_gnorm / static_cast<double>(act_cnt);
-          const double mean_era_gain = mean_gnorm * node_h;
+          const double pool_dir_tol = 1e-12 * std::max(std::fabs(lout), std::fabs(rout));
+          const int pool_dir = (lout > rout + pool_dir_tol) ? 1 : ((lout < rout - pool_dir_tol) ? -1 : 0);
+          const double agreement = (pool_dir * sum_dir > 0)
+                                       ? std::fabs(static_cast<double>(sum_dir)) / static_cast<double>(act_cnt)
+                                       : 0.0;
           double primary_score = -std::numeric_limits<double>::infinity();
           double secondary_score = -std::numeric_limits<double>::infinity();
-          bool score_ok = true;
-
-          if (mode == EraSplitMode::kMean) {
-            primary_score = mean_era_gain;
-            secondary_score = pool_gain;
-          } else if (mode == EraSplitMode::kBoltzmann) {
-            if (mean_gnorm > 0.0) {
-              const double scale = mean_gnorm;
-              double max_u = -std::numeric_limits<double>::infinity();
-              for (int e = 0; e < num_buckets; ++e) {
-                if (era_act[static_cast<size_t>(e)]) {
-                  const double u = config_->era_split_beta * (egain_norm[static_cast<size_t>(e)] / scale);
-                  if (u > max_u) max_u = u;
-                }
-              }
-              double sum_w = 0.0;
-              double sum_wg = 0.0;
-              for (int e = 0; e < num_buckets; ++e) {
-                if (era_act[static_cast<size_t>(e)]) {
-                  const double u = config_->era_split_beta * (egain_norm[static_cast<size_t>(e)] / scale);
-                  const double w = std::exp(u - max_u);
-                  sum_w += w;
-                  sum_wg += w * egain_norm[static_cast<size_t>(e)];
-                }
-              }
-              primary_score = (sum_w > 0.0) ? ((sum_wg / sum_w) * node_h) : mean_era_gain;
-            } else {
-              primary_score = 0.0;
-            }
-            secondary_score = pool_gain;
-          } else {
-            const double pool_dir_tol = 1e-12 * std::max(std::fabs(lout), std::fabs(rout));
-            const int pool_dir = (lout > rout + pool_dir_tol) ? 1 : ((lout < rout - pool_dir_tol) ? -1 : 0);
-            if (pool_dir == 0 || pool_dir * sum_dir <= 0) {
-              score_ok = false;
-            } else {
-              const double agreement = std::fabs(static_cast<double>(sum_dir)) / static_cast<double>(act_cnt);
-              if (mode == EraSplitMode::kDirectional) {
-                primary_score = agreement;
-                secondary_score = mean_era_gain;
-              } else {
-                primary_score = mean_era_gain * std::pow(agreement, config_->era_split_directional_power);
-                secondary_score = agreement;
-              }
-            }
-          }
-
-          if (score_ok && std::isfinite(primary_score)) {
+          if (EraSplitScores(mode, config_->era_split_beta, config_->era_split_directional_power, egain_norm, era_act,
+                             act_cnt, sum_gnorm, node_h, pool_gain, agreement, &primary_score, &secondary_score)) {
             EraSplitCandidate cand;
             cand.primary_score = primary_score;
             cand.secondary_score = secondary_score;
@@ -4251,6 +4218,19 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     sketch_grad = cpu_quant_gradients_.data();
     shared_hess = cpu_quant_hessians_.data();
     quant_hessian_ridge_ = ComputeCpuQuantHessianRidge(is_bagged, const_hess);
+  }
+
+  if (config_->era_split_mode != std::string("none")) {
+    for (int& plane : plane_hessian) {
+      plane = plane < 0 ? -1 : K + plane;
+    }
+    const EraGradientPlanes planes{sketch_grad, shared_hess, num_planes, static_cast<size_t>(num_data_), K,
+                                   &plane_hessian, all_rows_labelled ? nullptr : row_hess};
+    TrainEraSplit(tree.get(), &planes);
+    RefitFullVectorLeavesCPU(tree.get(), data_partition_.get(), config_, gradients, hessians, num_data_, T,
+                             plan.refit_min_sum_hessian);
+    tree->RecomputeInternalValuesFromLeaves();
+    return tree.release();
   }
 
   // Collect active features for this tree and compute per-feature histogram offsets.
@@ -4649,13 +4629,16 @@ void SerialTreeLearner::ReportSketchWithMissingLabels(bool random_projection) {
   if (reported_masked_sketch_) {
     return;
   }
+  const bool missing = LabelMetadata().label_missing() != nullptr;
+  const std::string reason = missing ? "missing labels" : "objective=" + config_->objective;
   if (random_projection) {
-    Log::Warning("sketch_method=random_proj mixes the targets, so with missing labels its split gains use one Hessian "
-                 "averaged over the targets. Splits then favour features that say which labels are missing. Use "
-                 "sketch_method=top_k (the default with missing labels, but not for boosting=rf) or random_sample.");
+    Log::Warning("sketch_method=random_proj mixes the targets, so with %s its split gains use one Hessian averaged over "
+                 "the targets.%s Use sketch_method=top_k (the default with %s, but not for boosting=rf) or random_sample.",
+                 reason.c_str(), missing ? " Splits then favour features that say which labels are missing." : "",
+                 reason.c_str());
   } else if (config_->ResolvedSketchMethod(true) != config_->ResolvedSketchMethod()) {
-    Log::Info("Some labels are missing: sketch_method=auto uses %s instead of random_proj.",
-              config_->ResolvedSketchMethod(true).c_str());
+    Log::Info("sketch_method=auto uses %s instead of random_proj with %s.",
+              config_->ResolvedSketchMethod(true).c_str(), reason.c_str());
   } else {
     return;
   }

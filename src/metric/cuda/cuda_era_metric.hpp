@@ -11,6 +11,7 @@
 #include <Falcata/cuda/cuda_metric.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "../era_metric.hpp"
@@ -25,11 +26,16 @@ class CUDAEraMetricBase : public CUDAMetricInterface<EraMetricBase> {
 
   ~CUDAEraMetricBase() override;
 
-  void Init(const Metadata& metadata, data_size_t num_data) override;
+  void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing) override;
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
 
+ protected:
+  std::unique_ptr<EraMetricBase> NewTarget() const override;
+
  private:
+  int gpu_device_id_ = -1;
+  CUDAVector<label_t> cuda_masked_weights_;
   CUDAVector<data_size_t> cuda_era_rows_;
   CUDAVector<data_size_t> cuda_block_starts_;
   CUDAVector<data_size_t> cuda_block_ends_;

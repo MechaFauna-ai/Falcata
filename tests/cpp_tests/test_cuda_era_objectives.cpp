@@ -565,6 +565,48 @@ TEST(CUDAEraObjectives, OrthogonalCurvatureHessianRatioAndNegativeCorrFloor) {
   }
 }
 
+// The CUDA era metric copies all scores to the host only for objectives with a host-only output transform, and then
+// calls ConvertOutput for every row. HOST_ONLY = true is the control: it takes that path.
+template <bool HOST_ONLY>
+class ConvertOutputProbe : public CUDAEraCorrObjective {
+ public:
+  using CUDAEraCorrObjective::CUDAEraCorrObjective;
+  void ConvertOutput(const double* input, double* output) const override {
+    ++num_calls;
+    output[0] = input[0];
+  }
+  OutputTransform DescribeOutputTransform() const override {
+    return HOST_ONLY ? OutputTransform{OutputTransformKind::kHostOnly, 1.0}
+                     : CUDAEraCorrObjective::DescribeOutputTransform();
+  }
+  mutable int64_t num_calls = 0;
+};
+
+TEST(CUDAEraObjectives, MetricOfEraObjectiveStaysOnDevice) {
+  const int32_t n = 4000;
+  auto ds = MakeSyntheticEraDataset(n, 3, 5, true, false, 7);
+  Config cfg;
+  cfg.objective = "era_corr";
+  ConvertOutputProbe<false> objective(cfg);
+  ConvertOutputProbe<true> host_only(cfg);
+  objective.Init(ds->metadata(), n);
+  host_only.Init(ds->metadata(), n);
+  CUDAEraCorrMetric metric(cfg);
+  metric.Init(ds->metadata(), n);
+  std::vector<double> scores(static_cast<size_t>(n));
+  for (int32_t i = 0; i < n; ++i) {
+    scores[static_cast<size_t>(i)] = std::sin(0.37 * i) + 0.2 * static_cast<double>(ds->metadata().label()[i]);
+  }
+  CUDAVector<double> device_scores;
+  device_scores.InitFromHostVector(scores);
+
+  const double raw = metric.Eval(device_scores.RawDataReadOnly(), nullptr)[0];
+  EXPECT_EQ(metric.Eval(device_scores.RawDataReadOnly(), &objective)[0], raw);
+  EXPECT_EQ(objective.num_calls, 0);
+  EXPECT_NEAR(metric.Eval(device_scores.RawDataReadOnly(), &host_only)[0], raw, 1e-12);
+  EXPECT_GT(host_only.num_calls, 0);
+}
+
 }  // namespace
 }  // namespace Falcata
 

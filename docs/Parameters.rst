@@ -156,6 +156,8 @@ Core Parameters
 
       -  ``ordinal_cdf``, ordinal regression on cumulative indicators, one binary log loss per threshold of ``ordinal_thresholds`` (aliases: ``ordinal``, ``ordinal_regression``); made for zero-inflated, heavy-tailed or censored targets. Predicts monotone tail probabilities, and their expected value through ``FLC_BoosterOrdinalExpectedValue``
 
+      -  ``era_corr`` and ``era_sharpe`` take several targets like ``multi_regression``: set ``num_class`` to the number of label columns; every target gets its own per-era statistics, and NaN labels are missing
+
    -  binary classification application
 
       -  ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
@@ -317,6 +319,8 @@ Core Parameters
 -  ``era_split_mode`` :raw-html:`<a id="era_split_mode" title="Permalink to this parameter" href="#era_split_mode">&#x1F517;&#xFE0E;</a>`, default = ``none``, type = enum, options: ``none``, ``mean``, ``boltzmann``, ``directional``, ``directional_gain``, aliases: ``era_splitting``
 
    -  era-aware split scoring mode for temporally shifted / multi-era datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``): ``none`` (default pooled splitting), ``mean`` (equal-weighted mean of per-era gains), ``boltzmann`` (scale-invariant Boltzmann soft-min over per-era gains using ``era_split_beta``), ``directional`` (DeLise directional era splitting maximizing cross-era split-direction agreement), or ``directional_gain`` (mean per-era gain weighted by ``agreement ** era_split_directional_power``)
+
+   -  with multi-target ``tree_mode=vector_leaf`` the gain of an era is summed over the targets, and the agreement is the mean of the targets' agreements weighted by their pooled gains; leaf values are the exact Newton values of every target
 
 -  ``era_split_beta`` :raw-html:`<a id="era_split_beta" title="Permalink to this parameter" href="#era_split_beta">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double
 
@@ -1883,7 +1887,7 @@ Metric Parameters
 
       -  ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
 
-      -  ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better)
+      -  ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better); with several targets (``multi_regression``, ``era_corr`` or ``era_sharpe`` with ``num_class > 1``) ``era_corr`` and ``era_sharpe`` are the mean over the targets
 
       -  ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
 

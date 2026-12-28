@@ -1248,7 +1248,7 @@ def test_sketching_with_missing_labels_keeps_real_targets(device, capfd):
         return text, out.out + out.err
 
     auto, log = trees()
-    assert log.count("Some labels are missing: sketch_method=auto uses top_k") == 1
+    assert log.count("sketch_method=auto uses top_k instead of random_proj with missing labels") == 1
     text, log = trees(sketch_method="top_k")
     assert text == auto
     assert "uses top_k" not in log

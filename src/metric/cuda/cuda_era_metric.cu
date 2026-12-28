@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace Falcata {
@@ -101,12 +102,24 @@ CUDAEraMetricBase::CUDAEraMetricBase(const Config& config, Kind kind, const char
     : CUDAMetricInterface<EraMetricBase>(config) {
   kind_ = kind;
   name_.assign(1, name);
+  gpu_device_id_ = config.gpu_device_id;
 }
 
 CUDAEraMetricBase::~CUDAEraMetricBase() {}
 
-void CUDAEraMetricBase::Init(const Metadata& metadata, data_size_t num_data) {
-  CUDAMetricInterface<EraMetricBase>::Init(metadata, num_data);
+std::unique_ptr<EraMetricBase> CUDAEraMetricBase::NewTarget() const {
+  Config config;
+  config.gpu_device_id = gpu_device_id_;
+  return std::unique_ptr<EraMetricBase>(new CUDAEraMetricBase(config, kind_, name_[0].c_str()));
+}
+
+void CUDAEraMetricBase::InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing) {
+  EraMetricBase::InitTarget(metadata, num_data, target, allow_missing);
+  cuda_weights_ = (metadata.cuda_metadata() != nullptr) ? metadata.cuda_metadata()->cuda_weights() : nullptr;
+  if (!masked_weights_.empty()) {
+    cuda_masked_weights_.InitFromHostVector(masked_weights_);
+    cuda_weights_ = cuda_masked_weights_.RawData();
+  }
   std::vector<data_size_t> block_starts;
   std::vector<data_size_t> block_ends;
   std::vector<int32_t> block_era;
@@ -139,6 +152,9 @@ void CUDAEraMetricBase::Init(const Metadata& metadata, data_size_t num_data) {
 
 std::vector<double> CUDAEraMetricBase::Eval(
     const double* score, const ObjectiveFunction* objective) const {
+  if (num_target_ > 1) {
+    return EvalTargets(score);
+  }
   if (num_data_ <= 0 || total_stats_blocks_ <= 0) {
     return {0.0};
   }

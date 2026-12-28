@@ -74,11 +74,15 @@ inline std::vector<double> ActiveTargetWeights(const Config* config) {
 /*!
  * \brief Floor of a target's Hessian sum + lambda_l2 in the full refit. min_sum_hessian_in_leaf damps targets whose own
  *        Hessian (nearly) vanishes in a leaf, as rare classes do. The Hessians of multi_regression are the row weights,
- *        so with missing labels the floor would only shrink the values of targets with few labels in a leaf.
+ *        so with missing labels the floor would only shrink the values of targets with few labels in a leaf. The same
+ *        goes for era_corr and era_sharpe, whose Hessians are row weights times a factor per era and target.
  */
 inline double RefitMinSumHessian(const Config* config, bool masked_labels) {
-  return (masked_labels && config->objective == std::string("multi_regression")) ? 0.0
-                                                                                 : config->min_sum_hessian_in_leaf;
+  const std::string& obj = config->objective;
+  const bool exact = (obj == std::string("multi_regression")) ? masked_labels
+                                                              : (obj == std::string("era_corr") ||
+                                                                 obj == std::string("era_sharpe"));
+  return exact ? 0.0 : config->min_sum_hessian_in_leaf;
 }
 
 /*! \brief target_weights with 0 for the targets without gradients, for SampleSketchTargets (empty: all 1) */
@@ -99,16 +103,18 @@ inline std::vector<double> SamplingWeights(std::vector<double> target_weights,
  * \brief VectorLeafPlan::hessian_group. Empty if every target misses the same rows: those rows then count for nothing, as
  *        if they were not in the data (LabelledRows), except that bagging and quantization still draw for them.
  *        Otherwise the targets of multi_regression, whose Hessians are the row weights, share a plane if they miss the
- *        same rows; those of multi_label differ per target.
+ *        same rows; those of multi_label differ per target. So do those of era_corr and era_sharpe, also without missing
+ *        labels: they carry a factor per era and target, which is 0 in the eras that a target cannot use.
  */
 inline std::vector<int> TargetHessianGroups(const Config* config, const Metadata& labels, int num_targets,
                                             const std::vector<double>& target_weights) {
   const bool is_regression = config->objective == std::string("multi_regression");
-  if (num_targets <= 1 || (!is_regression && config->objective != std::string("multi_label"))) {
+  const bool is_era = config->objective == std::string("era_corr") || config->objective == std::string("era_sharpe");
+  if (num_targets <= 1 || (!is_regression && !is_era && config->objective != std::string("multi_label"))) {
     return {};
   }
   const std::vector<int> same_rows = labels.TargetsWithSameMissingRows(num_targets);
-  if (same_rows.empty()) {
+  if (same_rows.empty() && !is_era) {
     return {};
   }
   std::vector<int> group(static_cast<size_t>(num_targets), -1);
@@ -118,7 +124,7 @@ inline std::vector<int> TargetHessianGroups(const Config* config, const Metadata
     if (!target_weights.empty() && !(target_weights[static_cast<size_t>(t)] > 0.0)) {
       continue;
     }
-    const int first = same_rows[static_cast<size_t>(t)];
+    const int first = is_era ? t : same_rows[static_cast<size_t>(t)];
     const auto found = std::find(first_target.begin(), first_target.end(), first);
     const size_t g = static_cast<size_t>(found - first_target.begin());
     if (g == first_target.size()) {
@@ -127,7 +133,7 @@ inline std::vector<int> TargetHessianGroups(const Config* config, const Metadata
     group[static_cast<size_t>(t)] = is_regression ? static_cast<int>(g) : num_scored;
     ++num_scored;
   }
-  if (first_target.size() <= 1) {
+  if (first_target.size() <= 1 && !is_era) {
     return {};
   }
   return group;
@@ -182,6 +188,8 @@ inline VectorLeafPlan ResolvePlan(const Config* config, const Metadata& labels,
                           obj == std::string("multi_label") ||
                           obj == std::string("ordinal_cdf") ||
                           obj == std::string("distributional") ||
+                          obj == std::string("era_corr") ||
+                          obj == std::string("era_sharpe") ||
                           (masked_labels && obj == std::string("multi_regression")));
   plan.refit_min_sum_hessian = RefitMinSumHessian(config, masked_labels);
   plan.target_weights = ActiveTargetWeights(config);

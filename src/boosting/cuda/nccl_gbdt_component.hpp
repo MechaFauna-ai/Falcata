@@ -352,14 +352,19 @@ class NCCLGBDTComponent: public NCCLInfo {
         shard->CopySubrowToDevice(vds, used_indices.data(), num_data_in_gpu_, true, gpu_device_id_);
         if (fp_state_ == nullptr) {
           const Metadata& gmeta = vds->metadata();
-          if (gmeta.eras() != nullptr && gmeta.num_eras() > 0) {
+          // a feature view without eras uses those of the training data
+          const Metadata& era_meta = (gmeta.eras() != nullptr) ? gmeta : base_train_data->metadata();
+          if (era_meta.eras() != nullptr && era_meta.num_eras() > 0) {
             shard->mutable_metadata()->SetEraPreservingGlobalIds(
-                gmeta.eras() + data_start_index_, num_data_in_gpu_, gmeta.num_eras());
+                era_meta.eras() + data_start_index_, num_data_in_gpu_, era_meta.num_eras());
           }
           if (gmeta.constraint_groups() != nullptr && gmeta.num_constraint_groups() > 0) {
             shard->mutable_metadata()->SetConstraintGroupPreservingGlobalIds(
                 gmeta.constraint_groups() + data_start_index_, num_data_in_gpu_, gmeta.num_constraint_groups());
           }
+        } else if (shard->metadata().eras() == nullptr && base_train_data->metadata().eras() != nullptr) {
+          shard->mutable_metadata()->SetEraPreservingGlobalIds(
+              base_train_data->metadata().eras(), num_data_in_gpu_, base_train_data->metadata().num_eras());
         }
         shard->SetDenseRowDataFits(dense_rowdata_fits_);
         auto vcfg = MakeSaltedViewConfig(base_config, i);
@@ -368,10 +373,10 @@ class NCCLGBDTComponent: public NCCLInfo {
         if (fp_state_ == nullptr) {
           vlearner->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, global_num_data_);
           vlearner->SetGlobalDataStartIndex(data_start_index_);
-          vlearner->SetGlobalNumEras(vds->metadata().num_eras());
+          vlearner->SetGlobalNumEras(shard->metadata().num_eras());
         } else {
           vlearner->SetFeatureParallel(local_gpu_rank_, fp_state_->num_ranks(), fp_state_, gpu_device_id_);
-          vlearner->SetGlobalNumEras(vds->metadata().num_eras());
+          vlearner->SetGlobalNumEras(shard->metadata().num_eras());
         }
         vlearner->Init(shard.get(), is_constant_hessian_);
         if (forced_splits_json != nullptr && !forced_splits_json->is_null()) {

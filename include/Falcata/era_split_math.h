@@ -135,6 +135,88 @@ FLC_HOSTDEV inline double EraLeafGainGivenOutput(
   return SplitGainMath::LeafGainGivenOutput<true>(sum_g, sum_h, l1, l2, output);
 }
 
+/*! \brief Most gradient planes of a vector-leaf split search (config rejects more) */
+constexpr int kEraMaxPlanes = 32;
+
+/*!
+ * \brief +1 / -1 / 0: the left child's output is larger than, smaller than, or (nearly) equal to the right child's
+ * \param min_gap Smaller differences count as equal, see EraPlaneMinGap
+ */
+FLC_HOSTDEV inline int EraPlaneDirection(double left_g, double left_h, double right_g, double right_h, double l2,
+                                         double min_gap) {
+  const double left_out = (left_h + l2 > static_cast<double>(kEpsilon)) ? -left_g / (left_h + l2) : 0.0;
+  const double right_out = (right_h + l2 > static_cast<double>(kEpsilon)) ? -right_g / (right_h + l2) : 0.0;
+  const double abs_left = fabs(left_out);
+  const double abs_right = fabs(right_out);
+  double tolerance = 1e-12 * (abs_left > abs_right ? abs_left : abs_right);
+  if (tolerance < min_gap) {
+    tolerance = min_gap;
+  }
+  if (left_out > right_out + tolerance) {
+    return 1;
+  }
+  return (left_out < right_out - tolerance) ? -1 : 0;
+}
+
+/*!
+ * \brief Smallest difference between the outputs of the children that counts as a direction of one era: 1e-5 times the
+ *        difference over all eras. The gradients of era_corr and era_sharpe sum to 0 in each era, so when all labelled
+ *        rows of a target and era go to the same side, the era's difference is only single-precision rounding noise.
+ */
+FLC_HOSTDEV inline double EraPlaneMinGap(double pool_left_g, double pool_left_h, double pool_right_g,
+                                         double pool_right_h, double l2) {
+  const double left_out = (pool_left_h + l2 > static_cast<double>(kEpsilon)) ? pool_left_g / (pool_left_h + l2) : 0.0;
+  const double right_out =
+      (pool_right_h + l2 > static_cast<double>(kEpsilon)) ? pool_right_g / (pool_right_h + l2) : 0.0;
+  return 1e-5 * fabs(left_out - right_out);
+}
+
+/*! \brief Gain of a split for one target, or 0 when a child has no labels of it (Hessian at most unlabelled) */
+FLC_HOSTDEV inline double EraTargetGain(double left_g, double left_h, double right_g, double right_h, double l2,
+                                        double unlabelled) {
+  if (!(left_h > unlabelled && right_h > unlabelled)) {
+    return 0.0;
+  }
+  const double g = left_g + right_g;
+  return left_g * left_g / (left_h + l2) + right_g * right_g / (right_h + l2) - g * g / (left_h + right_h + l2);
+}
+
+/*!
+ * \brief Accumulates the directional agreement of a vector-leaf split: per target, the net fraction of its active eras
+ *        that agree with the direction of the pooled split (0 when most disagree), averaged over the targets with the
+ *        pooled gains as weights. With one target this is the scalar agreement |sum_dir| / active eras.
+ */
+struct EraPlaneAgreement {
+  double weighted_sum = 0.0;
+  double weight_sum = 0.0;
+  int common_agreeing = -1;  // the targets' agreeing eras while they all have the same agreement, else -2
+  int num_eras = 1;
+
+  /*! \param num_active_eras Eras with labels of the target in both children, at least era_split_min_eras: agreement in
+   *         fewer eras than a split needs is not full agreement */
+  FLC_HOSTDEV inline void Add(double plane_pool_gain, int pool_direction, int sum_era_directions, int num_active_eras) {
+    if (!(plane_pool_gain > 0.0)) {
+      return;
+    }
+    weight_sum += plane_pool_gain;
+    const int net = pool_direction * sum_era_directions;
+    const int agreeing = net > 0 ? net : 0;
+    const bool same = common_agreeing == -1 || (common_agreeing == agreeing && num_eras == num_active_eras);
+    common_agreeing = same ? agreeing : -2;
+    num_eras = num_active_eras;
+    if (agreeing > 0) {
+      weighted_sum += plane_pool_gain * (static_cast<double>(agreeing) / static_cast<double>(num_active_eras));
+    }
+  }
+
+  FLC_HOSTDEV inline double Value() const {
+    if (common_agreeing >= 0) {  // exact, so that equal agreements tie and the mean gain decides
+      return static_cast<double>(common_agreeing) / static_cast<double>(num_eras);
+    }
+    return (weight_sum > 0.0) ? weighted_sum / weight_sum : 0.0;
+  }
+};
+
 struct EraSplitCandidate {
   double primary_score = -INFINITY;
   double secondary_score = -INFINITY;

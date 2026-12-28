@@ -172,6 +172,7 @@ struct Config {
   // descl2 = ``era_corr``, per-era Pearson correlation boosting objective across ``Dataset.era`` strata (alias: ``era_correlation``) for temporally shifted / multi-era datasets such as Numerai and TabReD
   // descl2 = ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
   // descl2 = ``ordinal_cdf``, ordinal regression on cumulative indicators, one binary log loss per threshold of ``ordinal_thresholds`` (aliases: ``ordinal``, ``ordinal_regression``); made for zero-inflated, heavy-tailed or censored targets. Predicts monotone tail probabilities, and their expected value through ``FLC_BoosterOrdinalExpectedValue``
+  // descl2 = ``era_corr`` and ``era_sharpe`` take several targets like ``multi_regression``: set ``num_class`` to the number of label columns; every target gets its own per-era statistics, and NaN labels are missing
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
   // descl2 = requires labels in {0, 1}; labels strictly between 0 and 1 are not used as probabilities, and give a warning. See ``cross-entropy`` application for general probability labels in [0, 1]
@@ -305,6 +306,7 @@ struct Config {
   // options = none, mean, boltzmann, directional, directional_gain
   // alias = era_splitting
   // desc = era-aware split scoring mode for temporally shifted / multi-era datasets such as Numerai and TabReD (requires ``Dataset(..., era=...)``): ``none`` (default pooled splitting), ``mean`` (equal-weighted mean of per-era gains), ``boltzmann`` (scale-invariant Boltzmann soft-min over per-era gains using ``era_split_beta``), ``directional`` (DeLise directional era splitting maximizing cross-era split-direction agreement), or ``directional_gain`` (mean per-era gain weighted by ``agreement ** era_split_directional_power``)
+  // desc = with multi-target ``tree_mode=vector_leaf`` the gain of an era is summed over the targets, and the agreement is the mean of the targets' agreements weighted by their pooled gains; leaf values are the exact Newton values of every target
   std::string era_split_mode = "none";
 
   // desc = Boltzmann temperature parameter ``beta`` for ``era_split_mode=boltzmann``; negative values act as a soft-min penalizing splits that fail in any era (default ``-1.0``), ``0.0`` recovers equal-weighted mean gain, and positive values act as a soft-max
@@ -1577,7 +1579,7 @@ struct Config {
   // descl2 = ``dist_nll``, negative log-likelihood for ``distributional`` regression (aliases: ``distributional``, ``dist``, ``ngboost``, ``lss``)
   // descl2 = ``dist_crps``, closed-form Continuous Ranked Probability Score for ``distributional`` regression with ``normal`` or ``laplace`` family (alias: ``crps``)
   // descl2 = ``era_corr``, mean per-era Pearson correlation across ``Dataset.era`` strata (higher is better, alias: ``era_correlation``)
-  // descl2 = ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better)
+  // descl2 = ``era_sharpe``, per-era Pearson correlation Sharpe ratio ``mean(r_e) / std(r_e)`` across ``Dataset.era`` strata (higher is better); with several targets (``multi_regression``, ``era_corr`` or ``era_sharpe`` with ``num_class > 1``) ``era_corr`` and ``era_sharpe`` are the mean over the targets
   // descl2 = ``ndcg``, `NDCG <https://en.wikipedia.org/wiki/Discounted_cumulative_gain#Normalized_DCG>`__, aliases: ``lambdarank``, ``rank_xendcg``, ``xendcg``, ``xe_ndcg``, ``xe_ndcg_mart``, ``xendcg_mart``, ``query_softmax``, ``querysmax``, ``query_smax``, ``listnet``, ``yetirank``, ``yeti_rank``
   // descl2 = ``map``, `MAP <https://makarandtapaswi.wordpress.com/2012/07/02/intuition-behind-average-precision-and-map/>`__, aliases: ``mean_average_precision``
   // descl2 = ``auc``, `AUC <https://en.wikipedia.org/wiki/Receiver_operating_characteristic#Area_under_the_curve>`__

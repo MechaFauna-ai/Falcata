@@ -144,6 +144,14 @@ __global__ void EraWriteGradHessKernel(
 void CUDAEraObjective::LaunchGetGradientsKernel(const double* scores,
                                                 score_t* gradients,
                                                 score_t* hessians) const {
+  if (num_target_ > 1) {
+    for (int k = 0; k < num_target_; ++k) {
+      const size_t offset = static_cast<size_t>(k) * static_cast<size_t>(num_data_);
+      static_cast<const CUDAEraObjective*>(targets_[static_cast<size_t>(k)].get())->LaunchGetGradientsKernel(
+          scores + offset, gradients + offset, hessians + offset);
+    }
+    return;
+  }
   const bool has_w = (cuda_weights_ != nullptr);
 #ifdef USE_NCCL
   if (use_global_eras_ && nccl_communicator_ != nullptr) {

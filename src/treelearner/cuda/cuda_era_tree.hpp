@@ -65,12 +65,24 @@ class CUDAEraTreeTrainer {
   CUDAEraTreeTrainer() = default;
   ~CUDAEraTreeTrainer() = default;
 
+  /*!
+   * \brief Train one tree. With num_planes > 1 it is a vector-leaf tree: ``gradients`` (or quant->packed_gh, with one
+   *        gradient scale per plane) holds num_planes column-major planes of num_data rows: the gradients of the
+   *        targets, one per entry of own_hessian, and then Hessians of single targets. own_hessian[k] is the plane with
+   *        those of target k, or -1 for ``hessians``. The caller fits the leaf values afterwards.
+   * \param row_hessians vector leaves with missing labels: rows whose value is 0 do not count for min_data_in_leaf;
+   *        nullptr: every row counts
+   */
   void Train(const Dataset* train_data,
+             const Metadata& era_metadata,
              const CUDAColumnData* column_data,
              const Config* config,
              ColSampler* col_sampler,
              const score_t* gradients,
              const score_t* hessians,
+             int num_planes,
+             const std::vector<int>& own_hessian,
+             const score_t* row_hessians,
              bool is_constant_hessian,
              const data_size_t* used_indices,
              data_size_t num_used_data,
@@ -114,6 +126,19 @@ class CUDAEraTreeTrainer {
 #endif  // USE_NCCL
 
  private:
+  /*! \brief Vector leaves: gradient scale (d_plane_scales_) and fixed-point exponent (d_plane_exps_) of every plane */
+  void PrepareVectorPlanes(const score_t* gradients,
+                           const score_t* hessians,
+                           data_size_t num_data,
+                           int num_planes,
+                           const data_size_t* used_indices,
+                           data_size_t num_used_data,
+                           const EraQuantizedGradInput* quant,
+                           bool use_quant,
+                           bool* use_int_hist,
+                           int* exp_h,
+                           cudaStream_t stream);
+
   CUDAVector<uint16_t> d_era_bucket_;
   const Dataset* cached_era_dataset_ = nullptr;
   const data_size_t* cached_era_ptr_ = nullptr;
@@ -144,6 +169,11 @@ class CUDAEraTreeTrainer {
   CUDAVector<double> d_root_absmax_;
   CUDAVector<int32_t> d_root_nonfin_;
   CUDAVector<int32_t> d_reduce_counts_;
+  CUDAVector<double> d_plane_scales_;
+  CUDAVector<int> d_plane_exps_;
+  CUDAVector<int> d_own_hessian_;
+  CUDAVector<double> d_plane_root_stats_;  // per plane: sum g, sum h, max |g|, max |h|
+  CUDAVector<int32_t> d_plane_nonfin_;
   CUDAVector<double> d_renew_gh_;
   CUDAVector<int32_t> d_renew_cnts_;
   CUDAVector<double> d_renew_cmin_;
