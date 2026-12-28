@@ -39,6 +39,8 @@
 
 namespace {
 
+#ifdef USE_CUDA
+
 using json11_internal_lightgbm::Json;
 using train_harness::ScopedSwitch;
 using train_harness::StderrCapture;
@@ -49,8 +51,6 @@ constexpr const char* kQuant16 = "quant_mode=fixedpoint num_grad_quant_bins=16";
 constexpr const char* kQuant32 = "quant_mode=fixedpoint num_grad_quant_bins=64";
 
 #define CAPI_OK(expr) ASSERT_EQ((expr), 0) << FLC_GetLastError()
-
-#ifdef USE_CUDA
 
 bool HasCudaDevice() {
   int count = 0;
@@ -100,6 +100,7 @@ std::string VectorParams(int num_targets, const std::string& extra = "") {
                      {"metric", "multi_rmse"},
                      {"num_class", std::to_string(num_targets)},
                      {"tree_mode", "vector_leaf"},
+                     {"boost_from_average", "false"},
                      {"num_leaves", "15"},
                      {"min_data_in_leaf", "20"},
                      {"learning_rate", "0.1"},
@@ -214,11 +215,20 @@ struct Model {
         throw std::runtime_error("UpdateOneIter failed: " + err);
       }
       int cnt = 0;
-      EXPECT_EQ(FLC_BoosterGetEvalCounts(m.handle, &cnt), 0) << FLC_GetLastError();
-      EXPECT_GE(cnt, 1);
+      if (FLC_BoosterGetEvalCounts(m.handle, &cnt) != 0 || cnt < 1) {
+        const std::string err = FLC_GetLastError();
+        if (vds != nullptr) FLC_DatasetFree(vds);
+        FLC_DatasetFree(ds);
+        throw std::runtime_error("GetEvalCounts failed or empty (cnt=" + std::to_string(cnt) + "): " + err);
+      }
       std::vector<double> vals(static_cast<size_t>(cnt), 0.0);
       int out_len = 0;
-      EXPECT_EQ(FLC_BoosterGetEval(m.handle, eval_idx, &out_len, vals.data()), 0) << FLC_GetLastError();
+      if (FLC_BoosterGetEval(m.handle, eval_idx, &out_len, vals.data()) != 0 || out_len < 1) {
+        const std::string err = FLC_GetLastError();
+        if (vds != nullptr) FLC_DatasetFree(vds);
+        FLC_DatasetFree(ds);
+        throw std::runtime_error("GetEval failed or empty (out_len=" + std::to_string(out_len) + "): " + err);
+      }
       curve.push_back(vals[0]);
     }
     if (vds != nullptr) {
@@ -295,7 +305,7 @@ struct Model {
                                  const std::string& params = "", bool f32 = false, bool fortran = false) const {
     int64_t len = 0;
     EXPECT_EQ(FLC_BoosterCalcNumPredict(handle, rows, type, start_it, num_it, &len), 0) << FLC_GetLastError();
-    std::vector<double> out(static_cast<size_t>(len));
+    std::vector<double> out(static_cast<size_t>(len), -7.25e19);
     if (rows == 0) return out;
     std::vector<float> xf;
     std::vector<double> xd;
@@ -326,10 +336,12 @@ struct Model {
     } else {
       ptr = x.data();
     }
+    int64_t out_len = -1;
     EXPECT_EQ(FLC_BoosterPredictForMat(handle, ptr, dtype, rows, cols, fortran ? 0 : 1, type, start_it, num_it,
-                                       params.c_str(), &len, out.data()),
+                                       params.c_str(), &out_len, out.data()),
               0)
         << FLC_GetLastError();
+    EXPECT_EQ(out_len, len);
     return out;
   }
 
@@ -338,7 +350,7 @@ struct Model {
                                   const std::string& params = "", bool f32 = false, bool fortran = false) const {
     int64_t len = 0;
     EXPECT_EQ(FLC_BoosterCalcNumPredict(handle, rows, type, start_it, num_it, &len), 0) << FLC_GetLastError();
-    std::vector<double> out(static_cast<size_t>(len));
+    std::vector<double> out(static_cast<size_t>(len), 3.75e19);
     if (rows == 0) return out;
     std::vector<float> xf;
     std::vector<double> xd;
@@ -372,11 +384,13 @@ struct Model {
     int64_t stats[4] = {0, 0, 0, 0};
     const int64_t row_stride = fortran ? 1 : cols;
     const int64_t col_stride = fortran ? rows : 1;
+    int64_t out_len = -1;
     EXPECT_EQ(FLC_BoosterPredictForMatCUDA(handle, ptr, dtype, rows, cols, row_stride, col_stride, 0, nullptr, type,
-                                           start_it, num_it, params.c_str(), deterministic ? 1 : 0, &len, out.data(),
-                                           stats),
+                                           start_it, num_it, params.c_str(), deterministic ? 1 : 0, &out_len,
+                                           out.data(), stats),
               0)
         << FLC_GetLastError();
+    EXPECT_EQ(out_len, len);
     return out;
   }
 };
@@ -800,6 +814,13 @@ TEST_F(VectorLeafCudaOnCard, QuantizedQualityBaggingAndParity) {
     EXPECT_LT(MeanSq(bp, d4.y, d4.rows, 4, k), 0.15 * Variance(d4.y, d4.rows, k));
   }
   // quantized hybrid and selective match classic and duplicated scalar
+  for (const char* qp : {kQuant16, kQuant32}) {
+    const ScopedSwitch sw("FALCATA_DEBUG", "debug");
+    StderrCapture err;
+    const Matrix base = MakeBaseData(0);
+    (void)Model::Train(base, VectorParams(2, std::string("num_leaves=31 max_depth=10 ") + qp), 5);
+    ASSERT_NE(err.Take().find("[selective]"), std::string::npos) << qp;
+  }
   const Matrix d3 = MakeMultiTargetLabels(3);
   for (const std::string shape : {"num_leaves=15 max_depth=4", "num_leaves=31 max_depth=10"}) {
     for (const char* qp : {kQuant16, kQuant32}) {
@@ -994,9 +1015,13 @@ TEST_F(VectorLeafCudaOnCard, NanZeroMissingTiesAndPlateau) {
                               vc0.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX), kR);
       const double tol = mode == "fp64" ? 1e-9 : 1e-12;
       AssertAllClose(vh0.PredictCpu(m.x, kR, kC), vc0.PredictCpu(m.x, kR, kC), tol, tol);
+      const Model vh = Model::Train(m, VectorParams(8, extra + " min_gain_to_split=8e-5 cuda_plan=auto"), 6);
       const Model vc = Model::Train(m, VectorParams(8, extra + " min_gain_to_split=8e-5 cuda_plan=auto,hybrid:off"), 6);
       const Model sc =
           Model::Train(sm_data, ScalarParams(extra + " min_gain_to_split=1e-5 cuda_plan=auto,hybrid:off"), 6);
+      AssertSameLeafPartition(vh.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
+                              vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX), kR);
+      AssertAllClose(vh.PredictCpu(m.x, kR, kC), vc.PredictCpu(m.x, kR, kC), tol, tol);
       EXPECT_EQ(vc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX),
                 sc.PredictCpu(m.x, kR, kC, C_API_PREDICT_LEAF_INDEX));
       AssertVectorMatchesScalar(vc.PredictCpu(m.x, kR, kC), sc.PredictCpu(m.x, kR, kC), kR, 8);
@@ -1074,6 +1099,16 @@ TEST_F(VectorLeafCudaOnCard, Quantized257BinNaMissingHead) {
   const std::string common =
       "max_bin=257 min_data_in_bin=1 bin_construct_sample_cnt=100000 num_leaves=7 max_depth=3 "
       "min_data_in_leaf=20 learning_rate=1.0 lambda_l2=0.0 ";
+  {
+    DatasetHandle check_ds = nullptr;
+    const std::string check_p = VectorParams(4, common + kQuant16);
+    CAPI_OK(FLC_DatasetCreateFromMat(xf.data(), C_API_DTYPE_FLOAT64, rows, 1, 1, check_p.c_str(), nullptr, &check_ds));
+    int num_bin = 0;
+    const int rc = FLC_DatasetGetFeatureNumBin(check_ds, 0, &num_bin);
+    FLC_DatasetFree(check_ds);
+    ASSERT_EQ(rc, 0) << FLC_GetLastError();
+    ASSERT_EQ(num_bin, 257);
+  }
   for (const char* qp : {kQuant16, kQuant32}) {
     const Model vh = Model::Train(data, VectorParams(4, common + qp + " cuda_plan=auto"), 1);
     const Model vc = Model::Train(data, VectorParams(4, common + qp + " cuda_plan=auto,hybrid:off"), 1);

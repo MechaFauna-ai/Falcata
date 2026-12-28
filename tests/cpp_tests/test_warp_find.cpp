@@ -25,6 +25,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,13 +38,13 @@
 
 namespace {
 
+#ifdef USE_CUDA
+
 using train_harness::Booster;
 using train_harness::Data;
 using train_harness::Dataset;
 using train_harness::LogCapture;
 using train_harness::ScopedSwitch;
-
-#ifdef USE_CUDA
 
 bool HasCudaDevice() {
   int count = 0;
@@ -142,7 +143,11 @@ Data MakeData(const std::string& kind, int32_t rows, uint32_t seed, const std::s
     for (const auto& [k, n] : specs) {
       std::uniform_int_distribution<int> dk(0, k - 1);
       for (int j = 0; j < n; ++j, ++c) {
-        for (int32_t r = 0; r < rows; ++r) x[static_cast<size_t>(r) * cols + c] = static_cast<float>(dk(rng));
+        for (int32_t r = 0; r < rows; ++r) {
+          float v = static_cast<float>(dk(rng));
+          if (k >= 40 && uniform(rng) < 0.1) v = nan;
+          x[static_cast<size_t>(r) * cols + c] = v;
+        }
       }
     }
     for (; c < cols; ++c) {

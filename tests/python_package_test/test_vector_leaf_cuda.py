@@ -99,12 +99,14 @@ def test_vector_leaf_cuda_python_api_smoke():
         )
     X_cat = X.copy()
     X_cat[:, 7] = np.random.default_rng(0).integers(0, 4, size=240)
-    with pytest.raises(lgb.basic.FalcataError, match="categorical"):
-        lgb.train(
-            {**_base_params(), "quant_mode": "fixedpoint", "num_grad_quant_bins": 16},
-            lgb.Dataset(X_cat, label=labels, categorical_feature=[7]),
-            num_boost_round=1,
-        )
+    cat_booster = lgb.train(
+        {**_base_params(), "quant_mode": "fixedpoint", "num_grad_quant_bins": 16},
+        lgb.Dataset(X_cat, label=labels, categorical_feature=[7]),
+        num_boost_round=2,
+    )
+    cat_pred = cat_booster.predict(X_cat)
+    assert cat_pred.shape == (240, 2)
+    assert np.all(np.isfinite(cat_pred))
 
 
 @_REQUIRES_CUDA
@@ -126,24 +128,26 @@ def test_vector_leaf_cuda_explicit_cpu_cuda_parity_and_quantized_roundtrip():
         assert gpu_pred.dtype == cpu_pred.dtype
         np.testing.assert_array_equal(gpu_pred, cpu_pred)
 
-    labels2 = labels4[:, :2]
-    qparams = {
-        **_base_params(),
-        "quant_mode": "fixedpoint",
-        "num_grad_quant_bins": 16,
-        "quant_hess_bits": 16,
-        "cuda_plan": "auto",
-    }
-    qbooster = lgb.train(qparams, lgb.Dataset(X, label=labels2), num_boost_round=6)
-    qpred = qbooster.predict(X)
-    assert qpred.shape == (240, 2)
-    assert np.all(np.isfinite(qpred))
-    qtext = qbooster.model_to_string()
-    assert qtext.count("leaf_value_dim=2") == qbooster.num_trees()
-    np.testing.assert_array_equal(lgb.Booster(model_str=qtext).predict(X), qpred)
-    qblob = qbooster.model_to_binary()
-    np.testing.assert_array_equal(lgb.Booster(model_str=qtext).model_from_binary(qblob).predict(X), qpred)
-    with tempfile.TemporaryDirectory() as tmpdir:
-        qpath = os.path.join(tmpdir, "vector_leaf_quant.txt")
-        qbooster.save_model(qpath)
-        np.testing.assert_array_equal(lgb.Booster(model_file=qpath).predict(X), qpred)
+    for num_targets, qbins, hbits in [(2, 16, 16), (4, 16, 16), (4, 64, 32)]:
+        qlabels = labels4[:, :num_targets]
+        qparams = {
+            **_base_params(),
+            "num_class": num_targets,
+            "quant_mode": "fixedpoint",
+            "num_grad_quant_bins": qbins,
+            "quant_hess_bits": hbits,
+            "cuda_plan": "auto",
+        }
+        qbooster = lgb.train(qparams, lgb.Dataset(X, label=qlabels), num_boost_round=6)
+        qpred = qbooster.predict(X)
+        assert qpred.shape == (240, num_targets)
+        assert np.all(np.isfinite(qpred))
+        qtext = qbooster.model_to_string()
+        assert qtext.count(f"leaf_value_dim={num_targets}") == qbooster.num_trees()
+        np.testing.assert_array_equal(lgb.Booster(model_str=qtext).predict(X), qpred)
+        qblob = qbooster.model_to_binary()
+        np.testing.assert_array_equal(lgb.Booster(model_str=qtext).model_from_binary(qblob).predict(X), qpred)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            qpath = os.path.join(tmpdir, f"vector_leaf_quant_t{num_targets}_b{qbins}.txt")
+            qbooster.save_model(qpath)
+            np.testing.assert_array_equal(lgb.Booster(model_file=qpath).predict(X), qpred)
