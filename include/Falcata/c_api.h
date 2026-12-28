@@ -10788,7 +10788,8 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
  *
  * Inputs are validated first, as a separate step: a probability that is not finite or outside ``[0, 1]``, or a
  * magnitude that is not finite, negative or above ``DBL_MAX / (2 * num_seeds)``, is an error that reports the number of
- * values of each kind, and no output is written. CPU and CUDA run the same IEEE double operations.
+ * values of each kind, and no output is written. CPU and CUDA run the same IEEE double operations. Magnitudes below
+ * about 1e-300 can underflow when they are weighted, which makes their conditional means and shares imprecise.
  *
  * \param p_pos Probabilities of a positive target; element (row, seed) of each input is at
  *        ``row * row_stride + seed * seed_stride``
@@ -10804,8 +10805,8 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
  * \param is_device 1 when all inputs and row outputs are CUDA device (or managed) pointers, 0 for host memory. Device
  *        data stays on the device; only the counts and the maximum are copied to the host
  * \param device_id CUDA device of the pointers, or -1 to infer it; ignored for host memory
- * \param cuda_stream ``cudaStream_t`` to run on (nullptr for the default stream), synchronized before returning;
- *        ignored for host memory
+ * \param cuda_stream ``cudaStream_t`` to run on (nullptr for the default stream), synchronized before returning
+ *        (not used when ``nrow`` is 0); ignored for host memory
  * \param num_threads Number of CPU threads (<= 0 for the default); ignored for device memory
  * \param[out] out_masses Row-major ``[nrow, 3]`` probabilities of a negative, zero and positive target (may be nullptr)
  * \param[out] out_cond_means Row-major ``[nrow, 2]`` pooled magnitudes given a negative and given a positive target, 0

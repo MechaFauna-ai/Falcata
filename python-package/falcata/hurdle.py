@@ -7,7 +7,7 @@ from typing import Any, List, NamedTuple, Tuple
 import numpy as np
 
 from .basic import _C_API_DTYPE_FLOAT32, _C_API_DTYPE_FLOAT64, _LIB, _safe_call
-from .oblique import _allocate_cuda_output, _cuda_stream_and_device, _is_cuda_array, _is_torch_tensor
+from .oblique import _allocate_cuda_output, _cuda_stream_and_device, _is_cuda_array, _is_cupy_array, _is_torch_tensor
 
 __all__ = ["HurdleReconciliation", "reconcile_hurdle"]
 
@@ -38,6 +38,9 @@ def _host_heads(heads: List[Any]) -> List[np.ndarray]:
 
 def _device_heads(heads: List[Any]) -> List[Any]:
     """Return C-contiguous device arrays of one floating-point dtype, converting on the device where needed."""
+    # One library means one current stream, on which the conversions below and the native call run in order.
+    if not (all(_is_cupy_array(h) for h in heads) or all(_is_torch_tensor(h) for h in heads)):
+        raise TypeError("device inputs must be four CuPy arrays or four PyTorch CUDA tensors")
     dtypes = {np.dtype(h.__cuda_array_interface__["typestr"]) for h in heads}
     dtype = np.dtype(np.float32) if dtypes == {np.dtype(np.float32)} else np.dtype(np.float64)
     out = []
@@ -49,9 +52,8 @@ def _device_heads(heads: List[Any]) -> List[Any]:
         else:
             import cupy  # noqa: PLC0415
 
-            array = h if isinstance(h, cupy.ndarray) else cupy.asarray(h)
-            with array.device:  # the input's device, not the current one
-                out.append(cupy.ascontiguousarray(array, dtype=dtype))
+            with h.device:  # the input's device, not the current one
+                out.append(cupy.ascontiguousarray(h, dtype=dtype))
     return out
 
 
@@ -93,7 +95,7 @@ def reconcile_hurdle(
 
     Notes
     -----
-    Host inputs are processed on the CPU. When all four inputs are CuPy arrays or PyTorch CUDA tensors, the work runs
+    Host inputs are processed on the CPU. When the four inputs are CuPy arrays, or PyTorch CUDA tensors, the work runs
     on their GPU and the row outputs stay there. Values that are not finite, probabilities outside [0, 1] and negative
     magnitudes raise ``FalcataError`` before anything is reconciled.
     """

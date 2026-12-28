@@ -218,7 +218,7 @@ def _to_device(library, array):
         cupy = pytest.importorskip("cupy")
         return cupy.asarray(array)
     torch = pytest.importorskip("torch")
-    return torch.as_tensor(np.ascontiguousarray(array), device="cuda")
+    return torch.as_tensor(array.copy(), device="cuda")  # torch takes no negative strides
 
 
 def _to_host(array):
@@ -249,6 +249,12 @@ def test_device_input_errors(library):
     heads = [_to_device(library, np.full(1000, v)) for v in (0.8, 0.6, 2.0, 1.0)]
     with pytest.raises(TypeError, match="all be host arrays or all be CUDA arrays"):
         flc.reconcile_hurdle(heads[0], np.full(1000, 0.6), heads[2], heads[3])
+
+    class Foreign:  # another producer: its stream cannot be ordered with the conversions
+        __cuda_array_interface__ = heads[1].__cuda_array_interface__
+
+    with pytest.raises(TypeError, match="four CuPy arrays or four PyTorch"):
+        flc.reconcile_hurdle(heads[0], Foreign(), heads[2], heads[3])
     heads[1][77] = 2.0
     with pytest.raises(flc.basic.FalcataError, match="outside .*first invalid row 77"):
         flc.reconcile_hurdle(*heads, policy="mean_preserving")

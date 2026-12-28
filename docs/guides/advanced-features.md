@@ -1266,6 +1266,20 @@ result.signed_mean   # (n_rows,)
 result.excess_count, result.max_excess  # measured before the correction
 ```
 
-- **What it does not do:** only the signed mean is preserved. The event probabilities and the unsigned moments change, and a corrected row always gets $P(y=0) = 0$. A corrected distribution is coherent, not necessarily more accurate; a joint `objective="multiclass"` model is coherent by construction and worth comparing. RESULTS_PLACEHOLDER
+- **What it does not do:** only the signed mean is preserved. The event probabilities and the unsigned moments change, and a corrected row always gets $P(y=0) = 0$. A corrected distribution is coherent, not necessarily more accurate; a joint `objective="multiclass"` model is coherent by construction and worth comparing.
+
+  Measured with five seeds on held-out groups (`benchmarks/bench_hurdle_reconcile.py`; CUDA training; Brier and $R^2$ differences against the independent heads, with 95% intervals from a bootstrap over days or eras):
+
+  | Data | Method | Brier (3 classes) | Difference | $R^2$ | Difference |
+  | --- | --- | --- | --- | --- | --- |
+  | Airline arrival delay, 4.3% zeros, 719,151 test rows; 10.7% of rows have excess (mean 0.015, max 0.145) | independent heads | 0.50100 | | 0.08111 | |
+  | | mean preserving | 0.50080 | -0.00021 [-0.00022, -0.00019] | 0.08111 | 0 |
+  | | proportional | 0.50080 | -0.00021 [-0.00022, -0.00020] | 0.08108 | -0.00003 [-0.00008, +0.00001] |
+  | | joint three-class | 0.50061 | -0.00039 [-0.00051, -0.00028] | 0.08042 | -0.00069 [-0.00090, -0.00047] |
+  | Numerai target, 50% zeros, 269,289 test rows; 2 rows have excess | independent heads | 0.55189 | | 0.00011 | |
+  | | mean preserving, proportional | 0.55189 | below 1e-7 | 0.00011 | 0, below 1e-7 |
+  | | joint three-class | 0.55135 | -0.00054 [-0.00062, -0.00047] | -0.00016 | -0.00027 [-0.00042, -0.00012] |
+
+  So the correction gives coherent probabilities and a slightly better Brier score where excess is common, does nothing useful where zeros are frequent, and never changes the regression score. The joint classifier has the best Brier score on both sets and the lower $R^2$ on both.
 - **Validation** is a separate first step. A value that is not finite, a probability outside $[0, 1]$ or a negative magnitude raises an error that counts each kind; nothing is clipped or reconciled.
 - **Devices:** host arrays are processed on the CPU, on every build including Metal ones. CuPy arrays and PyTorch CUDA tensors are processed on their GPU and the row outputs stay there; the results have the same bits as on the CPU. There is no Metal kernel, and PyTorch MPS tensors are refused.

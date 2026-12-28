@@ -8,8 +8,8 @@ bootstrap intervals over groups (days or eras).
     python benchmarks/bench_hurdle_reconcile.py airline --data <store>/gbm-bench/airline.data.bz2 --cache <dir>
     python benchmarks/bench_hurdle_reconcile.py numerai --data <store>/gbm-bench/cache/numerai
 
-airline: arrival delay in minutes, clipped to [-60, 180]; every 40th flight; features known before departure. About 3%
-of the delays are exactly zero, so the two sign probabilities nearly exhaust the mass.
+airline: arrival delay in minutes, clipped to [-60, 180]; every 40th flight; features known before departure. 4.3% of
+the delays are exactly zero, so the two sign probabilities nearly exhaust the mass.
 numerai: the main target minus 0.5, half of it exactly zero, with a weak signal.
 """
 
@@ -35,8 +35,10 @@ def load_airline(path, cache):
     """Return features, signed target, day id and a train/valid/test label per row, split by day."""
     sample = Path(cache) / "airline_every40.csv"
     if not sample.exists():
-        with bz2.open(path, "rb") as src, open(sample, "wb") as dst:
+        partial = sample.with_suffix(".partial")
+        with bz2.open(path, "rb") as src, open(partial, "wb") as dst:
             dst.writelines(line for i, line in enumerate(src, start=1) if i % 40 == 7)
+        partial.rename(sample)
     df = pd.read_csv(sample, header=None, names=AIRLINE_COLUMNS)
     day = df.Year * 10000 + df.Month * 100 + df.DayofMonth
     y = df.ArrDelay.clip(-60, 180).to_numpy(np.float64)
@@ -164,7 +166,7 @@ def score(data):
             "r2_diff": (base_sse - sse).sum() / sst.sum(),
             "r2_diff_ci": np.percentile(resampled(base_sse - sse) / resampled_sst, [2.5, 97.5]).tolist(),
         })  # fmt: skip
-    print(pd.DataFrame(table).to_string(index=False))
+    print(pd.DataFrame(table).to_string(index=False, float_format="{:.6f}".format))
     direct_r2 = 1 - ((direct.mean(axis=1) - yt) ** 2).sum() / sst.sum()
     print(f"direct L2 regression, for context: R^2 {direct_r2:.6f}")
     out = {
@@ -209,6 +211,7 @@ def main():
     ap.add_argument("--rounds", type=int, default=1500)
     ap.add_argument("--fit-only", action="store_true", help="train and store the heads in --cache, do not score")
     args = ap.parse_args()
+    Path(args.cache).mkdir(parents=True, exist_ok=True)
     heads = Path(args.cache) / f"heads_{args.dataset}_seeds{args.seeds}_rounds{args.rounds}.npz"
     if args.fit_only or not heads.exists():
         fit(args, heads)
