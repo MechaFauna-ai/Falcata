@@ -128,3 +128,64 @@ def test_wide_tables_select_the_same_pairs_on_cpu_and_cuda(n_classes, use_folds)
     assert pools[1] == pools[2]
     for name in ("inter_col0", "inter_col1", "inter_op"):
         assert _field(pools[1], name) == _field(pools[0], name)
+
+
+@pytest.mark.parametrize("use_folds", [True, False])
+def test_group_sums_over_three_tile_levels_match_numpy(use_folds):
+    """One group spans hundreds of 256-row tiles between groups of one row; the tiles need three levels."""
+    n, n_single, n_mid, mid, prior = 100_000, 900, 20, 500, 1.0
+    assert n > 256 * 128  # more than 256 partial sums after the first level
+    rng = np.random.default_rng(1417)
+    big = n - 2 * n_single - n_mid * mid
+    size = np.concatenate([np.ones(n_single, int), [big], np.ones(n_single, int), np.full(n_mid, mid)])
+    code = np.repeat(np.arange(len(size)), size)
+    # The groups of 500 rows cross a tile border and have another mean, so that the column is selected.
+    x = 100.0 + rng.normal(size=n) + 3.0 * (code > 2 * n_single)
+    order = rng.permutation(n)
+    code, x = code[order], x[order]
+    X = np.column_stack([x, code]).astype(np.float64)
+    folds = (np.arange(n) % 5).astype(np.uint8) if use_folds else None
+
+    def fit(device):
+        pool = FeaturePool(
+            max_interactions=0,
+            max_groupby_pairs=1,
+            groupby_prior=prior,
+            max_freq_cols=0,
+            enable_row_stats=0,
+            svd_rank=0,
+            device=device,
+        )
+        Z = pool.fit_transform(
+            X, x, numeric_cols=[0], categorical_cols=[1], fold_ids=folds, copy_orig=False, dtype=np.float64
+        )
+        return pool.to_string(), Z
+
+    text, Z = fit("cuda")
+    text_again, Z_again = fit("cuda")
+    assert text_again == text
+    assert Z_again.tobytes() == Z.tobytes()
+    np.testing.assert_allclose(Z, fit("cpu")[1], rtol=1e-9, atol=1e-9)
+
+    # Reference in extended precision, mixed with the global statistics as the pool does.
+    xl = x.astype(np.longdouble)
+    cnt = np.bincount(code)
+    mean = np.zeros(len(cnt), dtype=np.longdouble)
+    np.add.at(mean, code, xl)
+    mean /= cnt
+    var = np.zeros(len(cnt), dtype=np.longdouble)
+    np.add.at(var, code, (xl - mean[code]) ** 2)
+    var /= cnt
+    mean0 = xl.mean()
+    var0 = ((xl - mean0) ** 2).mean()
+    mu = (cnt * mean + prior * mean0) / (cnt + prior)
+    sd = np.sqrt((cnt * (var + (mean - mu) ** 2) + prior * (var0 + (mean0 - mu) ** 2)) / (cnt + prior))
+
+    def values(name):
+        return np.array(_field(text, name).split(), dtype=np.float64)
+
+    assert len(values("gb_table_keys")) == len(size)
+    np.testing.assert_allclose(values("gb_global_mean"), [float(mean0)], rtol=1e-13)
+    np.testing.assert_allclose(values("gb_global_std"), [float(np.sqrt(var0))], rtol=1e-13)
+    np.testing.assert_allclose(values("gb_table_mean"), mu.astype(np.float64), rtol=1e-13)
+    np.testing.assert_allclose(values("gb_table_std"), sd.astype(np.float64), rtol=1e-12)
