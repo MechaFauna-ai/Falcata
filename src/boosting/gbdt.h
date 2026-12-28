@@ -219,6 +219,20 @@ class GBDT : public GBDTBase {
     SyncCEGBUsedFeaturesFromModels(false);
   }
 
+  /*! \brief Reorder a merged model's iterations as ``std::rotate`` does: ``[middle, last)`` moves before ``first``. */
+  void RotateIterations(int first, int middle, int last) {
+    CHECK(0 <= first && first <= middle && middle <= last && last <= NumberOfTotalModel() / num_tree_per_iteration_);
+    CHECK(train_data_ == nullptr);
+    FlushLazyShrinkage();
+    const auto at = [this](int iter) { return models_.begin() + static_cast<int64_t>(iter) * num_tree_per_iteration_; };
+    std::rotate(at(first), at(middle), at(last));
+    ResetLazyShrinkage();
+    InvalidateFlatForest();
+  }
+
+  /*! \brief Whether predictions are the mean of the trees (random forest) instead of their sum. */
+  bool average_output() const { return average_output_; }
+
   void ShuffleModels(int start_iter, int end_iter) override {
     FlushLazyShrinkage();
     int total_iter = static_cast<int>(models_.size()) / num_tree_per_iteration_;

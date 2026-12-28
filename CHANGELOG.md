@@ -71,6 +71,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   signed targets: an L2 model of the size times a cross-entropy model of the
   direction (`FLC_EnsembleTrainSignedMagnitude`). No preset adds it. Models that
   contain one are saved as `FLCC` v3.
+- `ModelSpec(target_transform="clip_excess")` adds a regression candidate that is
+  the sum of two L2 models, one of the target clipped to `[-c, c]` and one of the
+  excess (`FLC_EnsembleTrainGroupEx`). No preset adds it, and the merged model is an
+  ordinary booster.
 - New: `metric="pearson"`, the weighted Pearson correlation over all rows, on CPU
   and CUDA, and the regression ensemble selectors `"pearson_best"`,
   `"pearson_top_k"` and `"pearson_blend"` (`FLC_EnsembleSelectPearson`), which do not
