@@ -55,6 +55,16 @@ class CostEfficientGradientBoosting {
     }
   }
 
+  void SaveHistory(std::vector<bool>* used_in_split, std::vector<uint32_t>* used_in_data) const {
+    *used_in_split = is_feature_used_in_split_;
+    *used_in_data = feature_used_in_data_;
+  }
+
+  void RestoreHistory(const std::vector<bool>& used_in_split, const std::vector<uint32_t>& used_in_data) {
+    is_feature_used_in_split_ = used_in_split;
+    feature_used_in_data_ = used_in_data;
+  }
+
   void ResetForNewData() {
     init_ = false;
     num_data_ = 0;

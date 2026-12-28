@@ -11009,9 +11009,13 @@ std::unique_ptr<TreeLearner::DrawState> CUDASingleGPUTreeLearner::SaveDrawState(
   std::unique_ptr<CUDADrawState> state(new CUDADrawState(col_sampler_));
   FillDrawState(state.get());
   state->counters = tree_counters();
-  SaveDiscretizerErrorFeedback(&state->error_feedback);
+  SaveDiscretizerErrorFeedbackDevice(&state->error_feedback);
   if (cuda_best_split_finder_ != nullptr) {
     cuda_best_split_finder_->SaveRandoms(&state->randoms);
+  }
+  if (HasCEGBState()) {
+    SaveCEGBHistory(&state->cegb_history);
+    state->has_cegb_history = true;
   }
   state->forest_sample = forest_next_sample_;
   state->forest_sample_ready = forest_next_sample_ready_;
@@ -11023,9 +11027,12 @@ void CUDASingleGPUTreeLearner::RestoreDrawState(const DrawState* state) {
   InvalidatePrefillMeta();  // a prefill for the next tree's sample is of the dropped draws
   SerialTreeLearner::RestoreDrawState(state);
   SetTreeCounters(saved->counters);
-  RestoreDiscretizerErrorFeedback(saved->error_feedback);
+  RestoreDiscretizerErrorFeedbackDevice(saved->error_feedback);
   if (cuda_best_split_finder_ != nullptr) {
     cuda_best_split_finder_->RestoreRandoms(saved->randoms);
+  }
+  if (saved->has_cegb_history) {
+    RestoreCEGBHistory(saved->cegb_history);
   }
   forest_next_sample_ = saved->forest_sample;
   forest_next_sample_ready_ = saved->forest_sample_ready;

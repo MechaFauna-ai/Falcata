@@ -1238,7 +1238,6 @@ class GBDT : public GBDTBase {
     #endif  // USE_CUDA
   }
 
-  /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
   /*! \brief grow the following trees without the ridge and, where max_delta_step is automatic, with its limit */
   void SetRidgeFree(bool ridge_free);
 
@@ -1254,10 +1253,37 @@ class GBDT : public GBDTBase {
   /*! \brief the first of this model's trees grown without the ridge, -1: none; see TrainTreeRidgeFallback */
   int quant_ridge_off_from_tree_ = -1;
 
+  /*! \brief number of failed ridge-free retry attempts on an empty-so-far model (counts discarded stumps too) */
+  int quant_ridge_retry_attempts_ = 0;
+
   bool QuantRidgeOff() const { return quant_ridge_off_from_tree_ >= 0; }
+
+  /*! \brief retry budget resolved from this booster's own configuration (not process-global FalcataPlan::Get) */
+  int RidgeRetryBudget() const;
+
+  /*! \brief failed ridge-free attempts so far (counts retained stumps of loaded/RF models and discarded GBDT stumps) */
+  int RidgeRetriesUsed() const {
+    return std::max(quant_ridge_retry_attempts_, static_cast<int>(models_.size()));
+  }
+
+  /*! \brief update ridge-off and retry counters immediately after RollbackOneIter removes trees */
+  void SyncQuantRidgeAfterShrink() {
+    if (quant_ridge_off_from_tree_ >= static_cast<int>(models_.size())) {
+      quant_ridge_off_from_tree_ = -1;
+    }
+    if (models_.empty()) {
+      quant_ridge_retry_attempts_ = 0;
+      no_split_ridge_warned_ = false;
+    } else if (!ModelHasSplit()) {
+      quant_ridge_retry_attempts_ = std::min(quant_ridge_retry_attempts_, static_cast<int>(models_.size()));
+    }
+  }
 
   /*! \brief whether this training said that trying without the ridge gave no split */
   bool no_split_ridge_warned_ = false;
+
+  /*! \brief whether the last attempted tree actually had the fixed-point hessian ridge active */
+  bool last_tree_ridge_active_ = false;
 
   /*! \brief whether any tree of the model, loaded or trained, has a split */
   bool ModelHasSplit() const {
@@ -1278,9 +1304,13 @@ class GBDT : public GBDTBase {
   */
   Tree* TrainTreeRidgeFallback(const score_t* gradients, const score_t* hessians, bool is_first_tree);
 
+  /*! \brief warn about the fixed-point safety term when an attempted round had an active ridge and no split */
+  void WarnNoSplitRidge() const;
+
   /*! \brief the warning that a round grew no split; the caller's trees are not in the model yet or hold none */
   void WarnNoSplit() const;
 
+  /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
   inline void PushModelTree(std::unique_ptr<Tree> tree) {
     CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
     models_.push_back(std::move(tree));

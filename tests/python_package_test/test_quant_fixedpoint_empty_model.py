@@ -413,3 +413,222 @@ def test_shuffled_model_keeps_the_ridge_off_after_rollback(device, gain_schedule
     assert "".join(log.lines).count("grown without the term") == 1
     assert booster.num_trees() == 2
     assert booster.dump_model()["tree_info"][1]["num_leaves"] > 1
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_failed_reset_parameter_with_feature_views_is_memory_safe(device):
+    """A failing reset_parameter on a repaired model with rotating feature views must not UAF."""
+    X, y, params = _rare(device)
+    p = {**params, "boosting": "gbdt"}
+    ds0 = flc.Dataset(X, y, params=p, free_raw_data=False).construct()
+    ds1 = flc.Dataset(X[:, ::-1].copy(), y, reference=ds0, params=p, free_raw_data=False).construct()
+    booster = flc.train(p, ds0, num_boost_round=3, feature_views=[ds0, ds1], keep_training_booster=True)
+    assert _splits(booster) > 0
+    with pytest.raises(flc.basic.FalcataError, match="split_select_weights"):
+        booster.reset_parameter({"split_select_weights": [1.0]})
+    booster.update()
+    assert _splits(booster) > 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("boosting", ["gbdt", "dart"])
+def test_discarded_gbdt_and_dart_stumps_count_against_retry_limit(device, boosting):
+    """Failed GBDT/DART retries (popped stumps) must count toward the 3-attempt cap and emit the warning."""
+    X, y, params = _rare(device)
+    p = {**params, "boosting": boosting, "min_gain_to_split": UNREACHABLE, "verbose": 0}
+    log = _Log()
+    previous = flc.basic._LOGGER
+    flc.register_logger(log)
+    try:
+        booster = _train(p, X, y, rounds=5, keep_training_booster=True)
+        # After 3 failed attempts, the 4th round must NOT repair even when min_gain_to_split drops to 0.
+        booster.reset_parameter({"min_gain_to_split": 0.0})
+        booster.update()
+    finally:
+        flc.register_logger(previous)
+    text = "".join(log.lines)
+    assert "only the first 3 trees" in text
+    assert _splits(booster) == 0
+
+
+def test_ridge_retries_uses_booster_config_not_dataset_global_plan():
+    """Booster's own cuda_plan ridge_retries must win over the plan used when constructing Dataset."""
+    X, y, params = _rare("cpu")
+    ds_default = flc.Dataset(X, y, params=params).construct()
+    b_zero = flc.train({**params, "cuda_plan": "auto,ridge_retries:0"}, ds_default, num_boost_round=3)
+    assert _splits(b_zero) == 0
+
+    ds_zero = flc.Dataset(X, y, params={**params, "cuda_plan": "auto,ridge_retries:0"}).construct()
+    b_default = flc.train(params, ds_zero, num_boost_round=3)
+    assert _splits(b_default) > 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_rollback_clears_ridge_off_before_shuffle(device):
+    """Rolling back past the repaired tree must clear ridge-off immediately, before shuffle_models observes it."""
+    X, y, params = _rare(device)
+    p = {**params, "boosting": "rf", "bagging_fraction": 0.8, "bagging_freq": 1}
+    schedule = [flc.reset_parameter(min_gain_to_split=[UNREACHABLE, UNREACHABLE, 0.0])]
+    booster = _train(p, X, y, rounds=3, callbacks=schedule, keep_training_booster=True)
+    assert _splits(booster) > 0
+    booster.rollback_one_iter()
+    booster.shuffle_models(0, 2)
+    assert _splits(booster) == 0
+    # After 2 stumps, the 3rd tree still has 1 retry left; after rolling back + shuffling + 1 failed retry
+    # (3 attempts exhausted), a 4th tree must keep the ridge on and stay splitless.
+    booster.reset_parameter({"min_gain_to_split": UNREACHABLE})
+    booster.update()
+    booster.reset_parameter({"min_gain_to_split": 0.0})
+    booster.update()
+    assert _splits(booster) == 0
+
+
+@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+def test_cuda_forest_batched_discard_matches_forest_batched_off():
+    """Discarding a stump-first batched CUDA forest group must restore residuals/randoms and match forest_batched:off."""
+    X, y, params = _rare("cuda")
+    p_base = {
+        **params,
+        "boosting": "rf",
+        "bagging_fraction": 0.8,
+        "bagging_freq": 1,
+        "feature_fraction": 0.8,
+        "extra_trees": True,
+    }
+    b_batched = _train({**p_base, "cuda_plan": "auto,forest_batched:on"}, X, y, rounds=4)
+    b_seq = _train({**p_base, "cuda_plan": "auto,forest_batched:off"}, X, y, rounds=4)
+    assert _splits(b_batched) > 0
+    np.testing.assert_array_equal(b_batched.predict(X, raw_score=True), b_seq.predict(X, raw_score=True))
+
+
+@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+def test_cuda_trees_per_gradient_stays_sequential_until_split_or_retries_exhausted():
+    """Retry-eligible single-output fixed-point rounds must not enter GrowBatchRounds before a split exists."""
+    X, y, _, _ = _data(102)
+    p = _params(
+        "cuda",
+        quant_mode="fixedpoint",
+        scale_pos_weight=_weighted(y, 0.01),
+        boosting="gbdt",
+        bagging_freq=1,
+        bagging_fraction=0.8,
+        trees_per_gradient=3,
+        cuda_plan="auto,quant_ef:off",
+    )
+    b_no_retry = _train({**p, "cuda_plan": "auto,quant_ef:off,ridge_retries:0"}, X, y, rounds=4)
+    assert _splits(b_no_retry) == 0
+    schedule = [flc.reset_parameter(min_gain_to_split=[UNREACHABLE, 0.0, 0.0, 0.0])]
+    booster = _train(p, X, y, rounds=4, callbacks=schedule)
+    assert _splits(booster) > 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_multiclass_random_forest_warns_when_splitless(device):
+    """A splitless multiclass fixed-point RF must emit the quant_mode=none warning."""
+    rng = np.random.default_rng(13)
+    X = rng.standard_normal((400, 5))
+    y = rng.integers(0, 3, size=400).astype(float)
+    p = _params(
+        device,
+        objective="multiclass",
+        num_class=3,
+        boosting="rf",
+        bagging_fraction=0.8,
+        bagging_freq=1,
+        quant_mode="fixedpoint",
+        min_gain_to_split=UNREACHABLE,
+        verbose=0,
+    )
+    log = _Log()
+    previous = flc.basic._LOGGER
+    flc.register_logger(log)
+    try:
+        booster = _train(p, X, y, rounds=3)
+    finally:
+        flc.register_logger(previous)
+    assert _splits(booster) == 0
+    assert "quant_mode=none" in "".join(log.lines)
+    assert "Stopped training" not in "".join(log.lines)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_cegb_post_prune_retry_preserves_coupled_feature_penalty(device):
+    """If a tree is post-pruned back to 1 leaf, CEGB feature history must be restored before retry."""
+    n = 2000
+    X = np.zeros((n, 1), dtype=np.float64)
+    X[n // 2 :, 0] = 1.0
+    y = np.zeros(n, dtype=np.float64)
+    y[n // 2 :] = 1.0
+    p = {
+        "objective": "binary",
+        "device_type": device,
+        "quant_mode": "fixedpoint",
+        "num_leaves": 2,
+        "min_data_in_leaf": 1,
+        "cegb_penalty_feature_coupled": [1000.0],
+        "post_prune_gamma": 1200.0,
+        "num_threads": 2,
+        "verbose": -1,
+    }
+    b_def = flc.train(p, flc.Dataset(X, label=y, params=p), num_boost_round=1)
+    b_zero = flc.train({**p, "cuda_plan": "auto,ridge_retries:0"}, flc.Dataset(X, label=y, params=p), num_boost_round=1)
+    assert _splits(b_def) == _splits(b_zero)
+
+
+@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+def test_cuda_rf_rollback_to_empty_restores_ridge_before_batched_growth():
+    """Rolling a repaired CUDA RF back to 0 trees must re-enable the ridge even if batched growth resumes."""
+    X, y, params = _rare("cuda")
+    p = {**params, "boosting": "rf", "bagging_fraction": 0.8, "bagging_freq": 1}
+    booster = _train(p, X, y, rounds=2, keep_training_booster=True)
+    assert _splits(booster) > 0
+    booster.rollback_one_iter()
+    booster.rollback_one_iter()
+    booster.reset_parameter({"cuda_plan": "auto,ridge_retries:0"})
+    booster.update()
+    assert _splits(booster) == 0
+
+
+def test_unweighted_l2_regression_does_not_emit_false_ridge_warning():
+    """Unweighted unbagged L2 regression has no fixed-point ridge and must not warn about class weights."""
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((300, 4))
+    y = rng.standard_normal(300)
+    p = _params("cpu", objective="regression", quant_mode="fixedpoint", verbose=0)
+    ds = flc.Dataset(X, label=y, params=p)
+    b = flc.train(p, ds, num_boost_round=1, keep_training_booster=True)
+    log = _Log()
+    previous = flc.basic._LOGGER
+    flc.register_logger(log)
+    try:
+        b.reset_parameter({"min_gain_to_split": UNREACHABLE})
+        b.update()
+    finally:
+        flc.register_logger(previous)
+    assert "unequal class weights" not in "".join(log.lines)
+
+
+@pytest.mark.skipif(getenv("TASK", "") != "cuda", reason="needs a CUDA build")
+def test_cuda_ensemble_unweighted_regression_does_not_warn_about_class_weight_ridge():
+    """Unweighted constant-Hessian L2 regression members get no ridge and must not warn about unequal class weights."""
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((300, 4)).astype(np.float32)
+    y = rng.standard_normal(300).astype(np.float32)
+    log = _Log()
+    previous = flc.basic._LOGGER
+    flc.register_logger(log)
+    try:
+        flc.Ensemble(
+            {
+                "objective": "regression",
+                "device_type": "cuda",
+                "quant_mode": "fixedpoint",
+                "min_gain_to_split": UNREACHABLE,
+                "verbose": 0,
+            },
+            members=[{"num_leaves": 7}],
+            num_boost_round=3,
+        ).fit(X, y)
+    finally:
+        flc.register_logger(previous)
+    assert "unequal class weights" not in "".join(log.lines)

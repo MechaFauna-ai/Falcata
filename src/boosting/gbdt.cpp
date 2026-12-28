@@ -2363,11 +2363,10 @@ double ObtainAutomaticInitialScore(const ObjectiveFunction* fobj, int class_id,
   return init_score;
 }
 
-void GBDT::WarnNoSplit() const {
-  Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+void GBDT::WarnNoSplitRidge() const {
   // (the metal backend's fixed point has no such term)
   if (config_->ResolvedQuantMode() != QuantMode::kFixedPoint || config_->device_type == "metal" ||
-      QuantRidgeOff()) {
+      QuantRidgeOff() || !last_tree_ridge_active_) {
     return;
   }
   // continued training that adds nothing, or a multi-output model without any split (a single-output one is
@@ -2378,6 +2377,11 @@ void GBDT::WarnNoSplit() const {
                  "charges every split a safety term, which under very unequal class weights can be more than any "
                  "split gains. quant_mode=none trains without it");
   }
+}
+
+void GBDT::WarnNoSplit() const {
+  Log::Warning("Stopped training because there are no more leaves that meet the split requirements");
+  WarnNoSplitRidge();
 }
 
 const Config* GBDT::ActiveTreeConfig() const {
@@ -2410,6 +2414,10 @@ void GBDT::SetRidgeFree(bool ridge_free) {
   tree_learner_->SetQuantHessianRidgeOff(ridge_free);
 }
 
+int GBDT::RidgeRetryBudget() const {
+  return (config_ != nullptr) ? FalcataPlan::FromConfig(*config_).ridge_retries : FalcataPlan::Get().ridge_retries;
+}
+
 Tree* GBDT::TrainTreeRidgeFallback(const score_t* gradients, const score_t* hessians, bool is_first_tree) {
   // rolled back to before the tree that was the first without the ridge: it is on again
   if (quant_ridge_off_from_tree_ >= static_cast<int>(models_.size())) {
@@ -2419,14 +2427,18 @@ Tree* GBDT::TrainTreeRidgeFallback(const score_t* gradients, const score_t* hess
     no_split_ridge_warned_ = false;
   }
   SetRidgeFree(QuantRidgeOff());
+  const int retries = RidgeRetryBudget();
+  const int used_before = RidgeRetriesUsed();
+  bool retry_left = used_before < retries;
   if (QuantRidgeOff() || config_->ResolvedQuantMode() != QuantMode::kFixedPoint || NumOutputPerIteration() != 1 ||
-      ModelHasSplit()) {
-    return tree_learner_->Train(gradients, hessians, is_first_tree);
+      (!retry_left && no_split_ridge_warned_) || ModelHasSplit()) {
+    std::unique_ptr<Tree> out(tree_learner_->Train(gradients, hessians, is_first_tree));
+    last_tree_ridge_active_ = last_tree_ridge_active_ || tree_learner_->QuantHessianRidgeActive();
+    return out.release();
   }
-  // the model has no split: every tree of it was one without, so their number is that of the attempts made before,
-  // the same for a model trained in one go, rolled back or loaded
-  const int retries = FalcataPlan::Get().ridge_retries;
-  const bool retry_left = static_cast<int>(models_.size()) < retries;
+  if (Network::num_machines() > 1) {
+    retry_left = Network::GlobalSyncUpByMin(retry_left ? 1 : 0) != 0;
+  }
   // the second attempt is the same tree without the ridge, so it draws what the first drew; when it does not split
   // either, the first tree is kept and the learner goes on from where the first attempt left it
   std::unique_ptr<TreeLearner::DrawState> before;
@@ -2434,7 +2446,12 @@ Tree* GBDT::TrainTreeRidgeFallback(const score_t* gradients, const score_t* hess
     before = tree_learner_->SaveDrawState();
   }
   std::unique_ptr<Tree> tree(tree_learner_->Train(gradients, hessians, is_first_tree));
-  if (tree->num_leaves() > 1 || !tree_learner_->QuantHessianRidgeActive()) {
+  bool ridge_active = tree_learner_->QuantHessianRidgeActive();
+  if (Network::num_machines() > 1) {
+    ridge_active = Network::GlobalSyncUpByMax(ridge_active ? 1 : 0) != 0;
+  }
+  last_tree_ridge_active_ = ridge_active;
+  if (tree->num_leaves() > 1 || !ridge_active) {
     return tree.release();
   }
   if (retry_left) {
@@ -2450,15 +2467,17 @@ Tree* GBDT::TrainTreeRidgeFallback(const score_t* gradients, const score_t* hess
                 on != ridge_free_configs_.end() ? on->second->max_delta_step : ActiveTreeConfig()->max_delta_step);
       return retry.release();
     }
+    quant_ridge_retry_attempts_ = used_before + 1;
     SetRidgeFree(false);
     tree_learner_->RestoreDrawState(after.get());
   }
-  if (!no_split_ridge_warned_ && static_cast<int>(models_.size()) + 1 >= retries) {
+  const int used_now = RidgeRetriesUsed();
+  if (!no_split_ridge_warned_ && retries > 0 && used_now >= retries) {
     no_split_ridge_warned_ = true;
     Log::Warning("No split in %d trees. Fixed-point quantized training (quant_mode=fixedpoint, also chosen by "
                  "deterministic=true on cuda) charges every split a safety term; only the first %d trees of a model "
                  "without a split are also tried without it. quant_mode=none trains without it",
-                 static_cast<int>(models_.size()) + 1, retries);
+                 used_now, retries);
   }
   return tree.release();
 }
@@ -2689,8 +2708,10 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   if (config_->trees_per_gradient > 1 && !custom_objective && bag_never_full &&
       models_.size() >= static_cast<size_t>(num_tree_per_iteration_) && train_data_->num_features() > 0 &&
       !(config_->ResolvedQuantMode() == QuantMode::kFixedPoint && FalcataPlan::Get().quant_ef) &&
-      // the batch slots' learners keep the ridge
+      // the batch slots' learners keep the ridge and skip ridge retries
       !QuantRidgeOff() &&
+      !(config_->ResolvedQuantMode() == QuantMode::kFixedPoint && NumOutputPerIteration() == 1 && !ModelHasSplit() &&
+        RidgeRetriesUsed() < RidgeRetryBudget()) &&
       // extra_trees with quantized gradients: a slot's tree can differ from the sequential one
       !(config_->extra_trees && config_->ResolvedQuantMode() != QuantMode::kNone) &&
       Network::num_machines() == 1 && ForestGrowthUsable()) {
@@ -2813,6 +2834,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
           ? Network::GlobalSyncUpBySum(static_cast<int64_t>(bag_data_cnt))
           : static_cast<int64_t>(bag_data_cnt);
   bool should_continue = false;
+  last_tree_ridge_active_ = false;
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     const size_t offset = static_cast<size_t>(cur_tree_id) * num_data_;
     std::unique_ptr<Tree> new_tree;
@@ -3963,6 +3985,7 @@ void GBDT::RollbackOneIter() {
     if (objective_function_ != nullptr) {
       objective_function_->OnRollbackIter();
     }
+    SyncQuantRidgeAfterShrink();
     InvalidateFlatForest();
     return;
   }
@@ -4040,6 +4063,7 @@ void GBDT::RollbackOneIter() {
   if (objective_function_ != nullptr) {
     objective_function_->OnRollbackIter();
   }
+  SyncQuantRidgeAfterShrink();
   RollbackOOBEarlyStopping();
   InvalidateFlatForest();
   SyncCEGBUsedFeaturesFromModels(true);
@@ -4997,7 +5021,6 @@ void GBDT::ResetConfig(const Config* config) {
       shrinkage_rate_ = config_->learning_rate;
       if (tree_learner_ != nullptr) {
         tree_learner_->ResetConfig(config_.get());
-        ridge_free_configs_.clear();
       }
       for (size_t i = 0; i < feature_view_learners_.size(); ++i) {
         if (feature_view_learners_[i] != nullptr) {
@@ -5008,6 +5031,7 @@ void GBDT::ResetConfig(const Config* config) {
           feature_view_learners_[i]->ResetConfig(old_vcfg);
         }
       }
+      ridge_free_configs_.clear();
 #ifdef USE_CUDA
       if (multiclass_trainer_ != nullptr) {
         multiclass_trainer_->ResetConfig(config_.get());

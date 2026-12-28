@@ -624,6 +624,10 @@ class SerialTreeLearner: public TreeLearner {
     std::vector<Random> extra_tree_rands;
     std::vector<int> next_feature_sample;
     bool has_next_feature_sample = false;
+    bool has_cegb = false;
+    std::vector<bool> cegb_used_in_split;
+    std::vector<uint32_t> cegb_used_in_data;
+    ObliviousCEGBState oblivious_cegb;
     uint64_t missing_policy_tree_counter = 0;
     uint64_t honest_tree_counter = 0;
     uint64_t oblivious_tree_counter = 0;

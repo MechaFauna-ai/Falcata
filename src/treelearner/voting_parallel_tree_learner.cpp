@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -96,6 +97,38 @@ void VotingParallelTreeLearner<TREELEARNER_T>::ResetConfig(const Config* config)
   global_data_count_in_leaf_.resize(this->config_->num_leaves);
 
   HistogramPool::SetFeatureInfo<false, true>(this->train_data_, config, &feature_metas_);
+  for (int j = 0; j < this->num_features_; ++j) {
+    smaller_leaf_histogram_array_global_[j].ResetFunc();
+    larger_leaf_histogram_array_global_[j].ResetFunc();
+  }
+}
+
+namespace {
+struct VotingDrawState : TreeLearner::DrawState {
+  std::unique_ptr<TreeLearner::DrawState> base;
+  std::vector<Random> global_feature_rands;
+};
+}  // namespace
+
+template <typename TREELEARNER_T>
+std::unique_ptr<TreeLearner::DrawState> VotingParallelTreeLearner<TREELEARNER_T>::SaveDrawState() {
+  std::unique_ptr<VotingDrawState> state(new VotingDrawState());
+  state->base = TREELEARNER_T::SaveDrawState();
+  state->global_feature_rands.reserve(feature_metas_.size());
+  for (const auto& fm : feature_metas_) {
+    state->global_feature_rands.push_back(fm.rand);
+  }
+  return state;
+}
+
+template <typename TREELEARNER_T>
+void VotingParallelTreeLearner<TREELEARNER_T>::RestoreDrawState(const TreeLearner::DrawState* state) {
+  const auto* saved = static_cast<const VotingDrawState*>(state);
+  TREELEARNER_T::RestoreDrawState(saved->base.get());
+  const size_t n = std::min(feature_metas_.size(), saved->global_feature_rands.size());
+  for (size_t j = 0; j < n; ++j) {
+    feature_metas_[j].rand = saved->global_feature_rands[j];
+  }
 }
 
 template <typename TREELEARNER_T>

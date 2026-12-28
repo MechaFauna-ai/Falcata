@@ -4866,6 +4866,11 @@ void SerialTreeLearner::FillDrawState(SerialDrawState* state) const {
   state->extra_tree_rands = histogram_pool_.GetRands();
   state->next_feature_sample = next_tree_feature_sample_;
   state->has_next_feature_sample = has_next_tree_feature_sample_;
+  if (cegb_ != nullptr) {
+    state->has_cegb = true;
+    cegb_->SaveHistory(&state->cegb_used_in_split, &state->cegb_used_in_data);
+  }
+  state->oblivious_cegb = oblivious_cegb_;
   state->missing_policy_tree_counter = missing_policy_tree_counter_;
   state->honest_tree_counter = honest_tree_counter_;
   state->oblivious_tree_counter = oblivious_tree_counter_;
@@ -4889,6 +4894,10 @@ void SerialTreeLearner::RestoreDrawState(const DrawState* state) {
   histogram_pool_.SetRands(saved->extra_tree_rands);
   next_tree_feature_sample_ = saved->next_feature_sample;
   has_next_tree_feature_sample_ = saved->has_next_feature_sample;
+  if (cegb_ != nullptr && saved->has_cegb) {
+    cegb_->RestoreHistory(saved->cegb_used_in_split, saved->cegb_used_in_data);
+  }
+  oblivious_cegb_ = saved->oblivious_cegb;
   missing_policy_tree_counter_ = saved->missing_policy_tree_counter;
   honest_tree_counter_ = saved->honest_tree_counter;
   oblivious_tree_counter_ = saved->oblivious_tree_counter;
@@ -4897,6 +4906,7 @@ void SerialTreeLearner::RestoreDrawState(const DrawState* state) {
 }
 
 double SerialTreeLearner::ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) {
+  quant_hessian_ridge_active_ = false;
   if (cpu_quantizer_ == nullptr || !config_->use_quantized_grad) {
     return 0.0;
   }

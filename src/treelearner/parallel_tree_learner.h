@@ -189,6 +189,8 @@ class VotingParallelTreeLearner: public TREELEARNER_T {
   ~VotingParallelTreeLearner() { }
   void Init(const Dataset* train_data, bool is_constant_hessian) override;
   void ResetConfig(const Config* config) override;
+  std::unique_ptr<TreeLearner::DrawState> SaveDrawState() override;
+  void RestoreDrawState(const TreeLearner::DrawState* state) override;
 
  protected:
   // the global counts of the children: every machine partitions its rows by the same split

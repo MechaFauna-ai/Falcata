@@ -279,11 +279,20 @@ class RF : public GBDT {
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
+    last_tree_ridge_active_ = false;
     #ifdef USE_CUDA
     // the forest slots' learners keep the ridge and their own rounding residuals: once a model had to leave them
-    // (TrainOneIterForest), it stays sequential
-    if (!(forest_left_ && !models_.empty()) && (!forest_rounds_.empty() || ForestGrowthUsable())) {
+    // (TrainOneIterForest) or is growing without the ridge, it stays sequential
+    if (!QuantRidgeOff() && !(forest_left_ && !models_.empty()) && (!forest_rounds_.empty() || ForestGrowthUsable())) {
+      if (tree_learner_ != nullptr) {
+        SetRidgeFree(false);
+      }
       if (TrainOneIterForest()) {
+        if (NumOutputPerIteration() > 1 && config_->ResolvedQuantMode() == QuantMode::kFixedPoint &&
+            !no_split_ridge_warned_ && last_tree_ridge_active_ && !ModelHasSplit()) {
+          no_split_ridge_warned_ = true;
+          WarnNoSplitRidge();
+        }
         return false;
       }
     }
@@ -435,6 +444,11 @@ class RF : public GBDT {
     InvalidateFlatForest();
     iter_birth_views_.push_back(train_data_);
     ++iter_;
+    if (NumOutputPerIteration() > 1 && config_->ResolvedQuantMode() == QuantMode::kFixedPoint &&
+        !no_split_ridge_warned_ && last_tree_ridge_active_ && !ModelHasSplit()) {
+      no_split_ridge_warned_ = true;
+      WarnNoSplitRidge();
+    }
     return false;
   }
 
@@ -475,6 +489,7 @@ class RF : public GBDT {
     if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
       iter_birth_views_.resize(static_cast<size_t>(iter_));
     }
+    SyncQuantRidgeAfterShrink();
   }
 
   /*!
@@ -617,6 +632,7 @@ class RF : public GBDT {
     if (data_sample_strategy_->bag_data_cnt() > 0 && train_data_->num_features() > 0) {
       tree_learner_->SetTrainableTargets(TrainableTargets(objective_function_, leaf_value_dim_));
       new_tree.reset(tree_learner_->Train(gradients_pointer_, hessians_pointer_, false));
+      last_tree_ridge_active_ = tree_learner_->QuantHessianRidgeActive();
       if (objective_function_->IsRenewTreeOutput()) {
         const double* residual_base = host_init_score_.data();
         #ifdef USE_CUDA
@@ -657,6 +673,11 @@ class RF : public GBDT {
     InvalidateFlatForest();
     iter_birth_views_.push_back(train_data_);
     ++iter_;
+    if (NumOutputPerIteration() > 1 && config_->ResolvedQuantMode() == QuantMode::kFixedPoint &&
+        !no_split_ridge_warned_ && last_tree_ridge_active_ && !ModelHasSplit()) {
+      no_split_ridge_warned_ = true;
+      WarnNoSplitRidge();
+    }
     return false;
   }
 
@@ -809,16 +830,28 @@ class RF : public GBDT {
   bool TrainOneIterForest() {
     if (forest_rounds_.empty()) {
       forest_left_ = false;
+      const bool check_ridge_retry =
+          num_tree_per_iteration_ == 1 && config_->ResolvedQuantMode() == QuantMode::kFixedPoint &&
+          !ModelHasSplit() && !QuantRidgeOff() && RidgeRetriesUsed() < RidgeRetryBudget();
+      std::unique_ptr<TreeLearner::DrawState> before;
+      if (check_ridge_retry) {
+        before = tree_learner_->SaveDrawState();
+      }
       if (!GrowForestGroup()) {
         return false;
       }
-      // no split in the model yet and none in its next tree: the sequential path may drop the ridge for it
+      // no split in the model yet and none in its next tree: restore pre-group state so the sequential path
+      // replays the exact same draw (including error-feedback residuals and split-finder randoms)
       const Tree* first = forest_rounds_.front().trees[0].get();
-      if (num_tree_per_iteration_ == 1 && first != nullptr && first->num_leaves() <= 1 &&
-          config_->ResolvedQuantMode() == QuantMode::kFixedPoint && !ModelHasSplit()) {
+      if (check_ridge_retry && first != nullptr && first->num_leaves() <= 1) {
         ResetForest();
+        tree_learner_->RestoreDrawState(before.get());
         forest_left_ = true;
         return false;
+      }
+      if (NumOutputPerIteration() > 1 && config_->ResolvedQuantMode() == QuantMode::kFixedPoint &&
+          tree_learner_ != nullptr) {
+        last_tree_ridge_active_ = tree_learner_->QuantHessianRidgeActive();
       }
     }
     ForestRound round = std::move(forest_rounds_.front());
