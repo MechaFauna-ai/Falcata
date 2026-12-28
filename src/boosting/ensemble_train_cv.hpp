@@ -12,6 +12,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/metric.h>
 #include <Falcata/objective_function.h>
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -136,7 +137,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
   if (!std::isfinite(time_limit_sec) || time_limit_sec < 0.0) {
     Log::Fatal("FLC_EnsembleTrainFoldMembers: time_limit_sec must be finite and >= 0, got %g", time_limit_sec);
   }
-  const auto t_deadline_start = std::chrono::steady_clock::now();
+  const auto t_deadline_start = DeadlineNow();
   const bool has_deadline = (time_limit_sec > 0.0);
   const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
   const auto train_deadline =
@@ -678,7 +679,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     bool member_expired = false;
     auto member_deadline = train_deadline;
     if (has_deadline) {
-      const auto now_m = std::chrono::steady_clock::now();
+      const auto now_m = DeadlineNow();
       if (now_m >= train_deadline) {
         result.time_limit_reached = true;
         member_expired = true;
@@ -793,7 +794,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     const double factor = (valid_metric != nullptr) ? valid_metric->factor_to_bigger_better() : -1.0;
 
     for (int iter = 1; iter <= eff_iters; ++iter) {
-      if (has_deadline && std::chrono::steady_clock::now() >= member_deadline) {
+      if (has_deadline && DeadlineNow() >= member_deadline) {
         result.time_limit_reached = true;
         break;
       }

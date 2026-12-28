@@ -12,6 +12,7 @@
 #include <Falcata/dataset.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/tree.h>
+#include <Falcata/utils/deadline_clock.h>
 #include <Falcata/utils/exact_sum.h>
 
 #include <algorithm>
@@ -257,7 +258,7 @@ class MultiGPUValidMeanBarrier {
     any_deadline_acc_ = any_deadline_acc_ || local_deadline;
     if (++arrived_ == num_shards_) {
       // Recheck shared absolute deadline at the consensus point so no shard launches past budget.
-      if (has_deadline_ && std::chrono::steady_clock::now() >= deadline_) {
+      if (has_deadline_ && DeadlineNow() >= deadline_) {
         any_deadline_acc_ = true;
       }
       last_pre_stop_ = all_done_acc_ || any_deadline_acc_;
