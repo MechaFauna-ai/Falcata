@@ -9,8 +9,13 @@ import pytest
 from scipy.optimize import nnls
 
 import falcata as flc
+from falcata.basic import _has_metal_predictor
 
-DEVICES = ["cpu"] + (["cuda"] if os.environ.get("TASK") == "cuda" else [])
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(os.environ.get("TASK") != "cuda", reason="needs CUDA")),
+    pytest.param("metal", marks=pytest.mark.skipif(not _has_metal_predictor(), reason="needs Metal")),
+]
 
 
 def reference(a, b, w=None):
@@ -140,6 +145,39 @@ def test_early_stopping_keeps_the_highest_correlation(device):
     curve = history["valid_0"]["pearson"]
     assert booster.best_iteration == int(np.argmax(curve)) + 1
     assert len(curve) < 200
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weighted", [False, True])
+def test_metric_matches_numpy_corrcoef_after_training(device, weighted):
+    rng = np.random.default_rng(19)
+    x_tr = rng.normal(size=(2000, 12)).astype(np.float32)
+    y_tr = (2.0 * x_tr[:, 0] - 1.5 * x_tr[:, 1] + rng.normal(scale=0.5, size=2000)).astype(np.float32)
+    x_va = rng.normal(size=(1000, 12)).astype(np.float32)
+    y_va = (2.0 * x_va[:, 0] - 1.5 * x_va[:, 1] + rng.normal(scale=0.5, size=1000)).astype(np.float32)
+    w_va = (rng.exponential(size=1000) * (rng.random(1000) > 0.15)).astype(np.float32) if weighted else None
+    train = flc.Dataset(x_tr, label=y_tr)
+    valid = flc.Dataset(x_va, label=y_va, weight=w_va, reference=train)
+    history = {}
+    booster = flc.train(
+        {
+            "objective": "regression",
+            "metric": "pearson",
+            "device_type": device,
+            "num_leaves": 31,
+            "learning_rate": 0.1,
+            "verbose": -1,
+        },
+        train,
+        30,
+        valid_sets=[valid],
+        valid_names=["valid"],
+        callbacks=[flc.record_evaluation(history)],
+    )
+    reported = history["valid"]["pearson"][-1]
+    preds = booster.predict(x_va)
+    expected = reference(preds, y_va, w_va) if weighted else float(np.corrcoef(preds, y_va)[0, 1])
+    assert reported == pytest.approx(expected, abs=1e-12)
 
 
 def test_metric_refuses_what_it_cannot_do():
