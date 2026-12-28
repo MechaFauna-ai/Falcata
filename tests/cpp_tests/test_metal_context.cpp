@@ -6,8 +6,11 @@
 
 #include <Falcata/c_api.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -15,6 +18,7 @@
 #include "../../src/boosting/metal/metal_predictor.hpp"
 #include "../../src/boosting/metal/metal_vector_predictor.hpp"
 #include "../../src/metal/metal_context.hpp"
+#include "../../src/ranger/ranger_internal.hpp"
 #include "../../src/treelearner/metal/metal_tree_learner.hpp"
 #endif
 
@@ -442,5 +446,85 @@ TEST(MetalContext, AllLazyKernelNamesCompile) {
   EXPECT_TRUE(Falcata::MetalPredictor::ValidateAllPipelines());
   EXPECT_TRUE(Falcata::MetalVectorPredictor::ValidateAllPipelines());
   EXPECT_TRUE(Falcata::MetalTreeLearner::ValidateAllPipelines());
+#endif
+}
+
+TEST(MetalGeurts, SoftFP64ExactParity) {
+#ifndef USE_METAL
+  GTEST_SKIP() << "Built without USE_METAL=ON";
+#else
+  if (!Falcata::metal::HasMetalDevice()) {
+    GTEST_SKIP() << "No Apple Silicon Metal GPU attached to this host";
+  }
+  const std::vector<double> special = {
+      0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1e-9, 1e-26, 1e-308, -1e-308,
+      std::numeric_limits<double>::denorm_min(), -std::numeric_limits<double>::denorm_min(),
+      std::numeric_limits<double>::min(), std::numeric_limits<double>::max(),
+      -std::numeric_limits<double>::max(), std::numeric_limits<double>::infinity(),
+      -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN(),
+      1.0 + 1e-16, 1.0 + 2.220446049250313e-16, 1e15 + 0.5, 9007199254740992.0,
+      9007199254740993.0, 1e-15, -1e-15, 3.141592653589793, 2.718281828459045};
+  std::vector<double> a, b;
+  std::vector<float> f;
+  std::vector<int64_t> iv;
+  for (double x : special) {
+    for (double y : special) {
+      a.push_back(x);
+      b.push_back(y);
+      f.push_back(static_cast<float>(x));
+      iv.push_back(0);
+    }
+  }
+  // Edge float32 values including subnormals and edge int64 values including INT64_MIN/MAX & rounding ties
+  const std::vector<float> special_f = {
+      0.0f, -0.0f, 1.0f, -1.0f, std::numeric_limits<float>::denorm_min(),
+      -std::numeric_limits<float>::denorm_min(), std::numeric_limits<float>::min(),
+      std::numeric_limits<float>::max(), std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()};
+  const std::vector<int64_t> special_i = {
+      0, 1, -1, 42, -42, (1LL << 53) - 1, (1LL << 53), (1LL << 53) + 1, (1LL << 53) + 2, (1LL << 53) + 3,
+      -(1LL << 53) - 1, -(1LL << 53) - 3, (1LL << 61) + 12345, -(1LL << 61) - 12345,
+      std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::min()};
+  for (size_t i = 0; i < std::max(special_f.size(), special_i.size()); ++i) {
+    a.push_back(1.0);
+    b.push_back(2.0);
+    f.push_back(special_f[i % special_f.size()]);
+    iv.push_back(special_i[i % special_i.size()]);
+  }
+  // 50,000 pseudorandom pairs spanning exponents [-300, 300] and near-cancellations
+  uint64_t st = 0x123456789ABCDEF0ULL;
+  auto next_u64 = [&]() {
+    st += 0x9E3779B97F4A7C15ULL;
+    uint64_t z = st;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+  };
+  for (int i = 0; i < 50000; ++i) {
+    uint64_t ua = next_u64();
+    uint64_t ub = next_u64();
+    // Avoid NaN payloads dominating; include near-equal exponents half the time to stress subtraction borrow!
+    if (i % 2 == 0) {
+      int exp_a = 900 + static_cast<int>(next_u64() % 250);
+      int exp_b = exp_a - static_cast<int>(next_u64() % 12);
+      ua = (ua & 0x800FFFFFFFFFFFFFULL) | (static_cast<uint64_t>(exp_a) << 52);
+      ub = (ub & 0x800FFFFFFFFFFFFFULL) | (static_cast<uint64_t>(exp_b) << 52);
+    }
+    double da = 0.0, db = 0.0;
+    std::memcpy(&da, &ua, sizeof(da));
+    std::memcpy(&db, &ub, sizeof(db));
+    a.push_back(da);
+    b.push_back(db);
+    uint32_t uf = static_cast<uint32_t>(next_u64());
+    float fv = 0.0f;
+    std::memcpy(&fv, &uf, sizeof(fv));
+    f.push_back(fv);
+    iv.push_back(static_cast<int64_t>(next_u64()));
+  }
+  size_t bad_idx = 0;
+  int bad_op = -1;
+  EXPECT_TRUE(Falcata::ranger_detail::MetalGeurtsVerifySoftFP64(a, b, f, iv, &bad_idx, &bad_op))
+      << "Mismatch at idx=" << bad_idx << " op=" << bad_op
+      << " a=" << a[bad_idx] << " b=" << b[bad_idx];
 #endif
 }

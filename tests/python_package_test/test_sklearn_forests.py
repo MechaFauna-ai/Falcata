@@ -21,9 +21,14 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
 import falcata as flc
+from falcata.basic import _has_metal_predictor
 from falcata.ranger import _resolve_max_features
 
-DEVICES = ["cpu", "cuda"] if os.environ.get("TASK") == "cuda" else ["cpu"]
+DEVICES = ["cpu"]
+if os.environ.get("TASK") == "cuda":
+    DEVICES.append("cuda")
+if _has_metal_predictor():
+    DEVICES.append("metal")
 FORESTS = [
     flc.FalcataExtraTreesClassifier,
     flc.FalcataExtraTreesRegressor,
@@ -523,10 +528,38 @@ def test_bad_parameters_are_refused(cls, params):
 
 
 @pytest.mark.parametrize("cls", EXTRA_TREES)
-def test_metal_is_refused(cls):
+def test_metal_supported_or_refused(cls):
     X, y = load_iris(return_X_y=True)
-    with pytest.raises(flc.basic.FalcataError, match="cannot be trained on Metal"):
-        cls(device="metal").fit(X, y)
+    if _has_metal_predictor():
+        cpu = cls(n_estimators=10, random_state=0, device="cpu").fit(X, y)
+        metal = cls(n_estimators=10, random_state=0, device="metal").fit(X, y)
+        auto = cls(n_estimators=10, random_state=0, device="auto").fit(X, y)
+        assert_same_model(cpu, metal, X)
+        assert_same_model(cpu, auto, X)
+    else:
+        with pytest.raises(flc.basic.FalcataError, match="without USE_METAL|no usable Metal GPU"):
+            cls(device="metal").fit(X, y)
+
+
+@pytest.mark.skipif(not _has_metal_predictor(), reason="needs Metal")
+@pytest.mark.parametrize("bootstrap", [False, True])
+@pytest.mark.parametrize("is_cls", [False, True])
+def test_metal_large_node_path_bit_exact(bootstrap, is_cls):
+    """Exercise the >8192-row large-node candidate path (geurts_sum_large + geurts_cand) with and without bootstrap."""
+    rng = np.random.default_rng(123)
+    n, p = 16000, 12
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    sig = X[:, 0] - 0.5 * X[:, 1] + rng.normal(scale=0.3, size=n)
+    X[rng.random((n, p)) < 0.05] = np.nan
+    y = (sig > 0.0).astype(np.int32) if is_cls else sig.astype(np.float32)
+    cls = flc.FalcataExtraTreesClassifier if is_cls else flc.FalcataExtraTreesRegressor
+    cpu = cls(n_estimators=3, max_depth=4, max_features="sqrt", bootstrap=bootstrap, random_state=7, device="cpu").fit(
+        X, y
+    )
+    metal = cls(
+        n_estimators=3, max_depth=4, max_features="sqrt", bootstrap=bootstrap, random_state=7, device="metal"
+    ).fit(X, y)
+    assert_same_model(cpu, metal, X)
 
 
 def chain_problem():
