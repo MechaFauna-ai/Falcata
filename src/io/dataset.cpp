@@ -2250,12 +2250,22 @@ bool Dataset::CanSkipHostMultiValBinForCUDA(double row_wise_sparse_threshold) co
 }
 #endif  // USE_CUDA
 
+namespace {
+// Test seam for Dataset::GetShareStates timing branch: 0 = measure, 1 = force col-wise, 2 = force row-wise.
+std::atomic<int> g_share_state_timing_override{0};
+}  // namespace
+
+void Dataset::SetShareStateTimingOverrideForTest(int mode) {
+  g_share_state_timing_override.store(mode, std::memory_order_relaxed);
+}
+
 template <bool USE_QUANT_GRAD, int HIST_BITS>
 TrainingShareStates* Dataset::GetShareStates(
     score_t* gradients, score_t* hessians,
     const std::vector<int8_t>& is_feature_used, bool is_constant_hessian,
     bool force_col_wise, bool force_row_wise,
-    const int num_grad_quant_bins, bool is_cuda_tree_learner) const {
+    const int num_grad_quant_bins, bool is_cuda_tree_learner,
+    bool deterministic) const {
   Common::FunctionTimer fun_timer("Dataset::TestMultiThreadingMethod",
                                   global_timer);
   // one row-wise layout decision for the offsets, the host bin and the skip below (cuda_plan key dense_rowdata)
@@ -2271,7 +2281,14 @@ TrainingShareStates* Dataset::GetShareStates(
     share_state->is_constant_hessian = is_constant_hessian;
     return share_state;
   }
-  if (force_col_wise) {
+  // When deterministic=true on CPU and neither explicit layout is set, choose
+  // col-wise directly without running the timing test.
+  if (force_col_wise || (!is_cuda_tree_learner && deterministic && !force_row_wise)) {
+    if (!force_col_wise) {
+      Log::Info(
+          "deterministic=true: choosing col-wise multi-threading without timing test "
+          "(set `force_col_wise=true` or `force_row_wise=true` to override).");
+    }
     TrainingShareStates* share_state = new TrainingShareStates();
     std::vector<uint32_t> offsets;
     share_state->CalcBinOffsets(
@@ -2354,7 +2371,12 @@ TrainingShareStates* Dataset::GetShareStates(
                         hist_data.data());
     row_wise_time = std::chrono::steady_clock::now() - start_time;
 
-    if (col_wise_time < row_wise_time) {
+    const int timing_override = g_share_state_timing_override.load(std::memory_order_relaxed);
+    const bool choose_col_wise =
+        (timing_override == 1) ? true
+        : (timing_override == 2) ? false
+        : (col_wise_time < row_wise_time);
+    if (choose_col_wise) {
       auto overhead_cost = row_wise_init_time + row_wise_time + col_wise_time;
       Log::Info(
           "Auto-choosing col-wise multi-threading, the overhead of testing was "
@@ -2384,19 +2406,22 @@ template TrainingShareStates* Dataset::GetShareStates<false, 0>(
     score_t* gradients, score_t* hessians,
     const std::vector<int8_t>& is_feature_used, bool is_constant_hessian,
     bool force_col_wise, bool force_row_wise,
-    const int num_grad_quant_bins, bool is_cuda_tree_learner) const;
+    const int num_grad_quant_bins, bool is_cuda_tree_learner,
+    bool deterministic) const;
 
 template TrainingShareStates* Dataset::GetShareStates<true, 16>(
     score_t* gradients, score_t* hessians,
     const std::vector<int8_t>& is_feature_used, bool is_constant_hessian,
     bool force_col_wise, bool force_row_wise,
-    const int num_grad_quant_bins, bool is_cuda_tree_learner) const;
+    const int num_grad_quant_bins, bool is_cuda_tree_learner,
+    bool deterministic) const;
 
 template TrainingShareStates* Dataset::GetShareStates<true, 32>(
     score_t* gradients, score_t* hessians,
     const std::vector<int8_t>& is_feature_used, bool is_constant_hessian,
     bool force_col_wise, bool force_row_wise,
-    const int num_grad_quant_bins, bool is_cuda_tree_learner) const;
+    const int num_grad_quant_bins, bool is_cuda_tree_learner,
+    bool deterministic) const;
 
 #ifdef USE_CUDA
 bool Dataset::CurrentFeatureGroupsBorrowedLocked() const {

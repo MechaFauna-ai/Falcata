@@ -61,6 +61,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   with ranger's rules when `mtry` is below the number of features (without
   `split_select_weights`), and otherwise (`FalcataRandomForest*`,
   `FalcataExtraTrees*`) when there are more than 16 features.
+- Fixed: on the CPU, `deterministic=True` still ran a timing test to choose between
+  column-wise and row-wise histograms unless `force_col_wise` or `force_row_wise` was
+  set, so identical runs (and ensemble members) could pick different layouts and
+  produce different models. With `deterministic=True` and neither setting given, CPU
+  training now selects column-wise histograms directly without timing (an explicit
+  choice still wins, and runs without `deterministic=True` keep the timing test).
+  CPU models trained with `deterministic=True` and no explicit layout can change once.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.

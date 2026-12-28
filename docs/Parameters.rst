@@ -438,7 +438,7 @@ Core Parameters
 
    -  on ``device_type=cuda``, quantized training (``quant_mode=fixedpoint`` or ``stochastic``) is run-to-run deterministic whatever this parameter says: it sums integer histograms, whose order does not matter. Non-quantized training (``quant_mode=none``) builds its histograms by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): the float-atomic kernels, whose models can differ in the last bits from run to run, or the fixed-point construct; run-to-run identity there is opt-in and never the reason for the default's choice. What ``true`` does on ``cuda``: when ``quant_mode`` is not set and would resolve to ``none``, it selects near-lossless quantized training (``quant_mode=fixedpoint`` at the finest safe ``quant_bins`` for the dataset), whose models are also bit-identical across host machines and GPU models, at quality equal to full-precision training; with ``quant_mode=none`` set explicitly, or with a request where automatic deterministic promotion skips quantization (forced splits, monotone or interaction constraints, single-target vector-leaf trees, or sparse oblique splits — though explicit ``quant_mode=fixedpoint``/``stochastic`` supports forced splits, monotone/interaction constraints, and era splitting), training stays non-quantized and uses its deterministic histograms (the ``cuda_plan`` key ``nonquant_deterministic``, which can also be set on its own; an explicit key wins), slower than the default where the default takes the float-atomic kernels. Exceptions, whose models can still vary from run to run with ``true``: ranking objectives (their gradients use float atomics), multi-target vector-leaf trees without quantization, and non-quantized or variable-Hessian multi-GPU reductions
 
-   -  on ``cpu``, setting this to ``true`` should ensure the stable results when using the same data and the same parameters (and different ``num_threads``)
+   -  on ``cpu``, when neither ``force_col_wise`` nor ``force_row_wise`` is set, ``deterministic=true`` skips the timing test and selects column-wise histograms, so repeated runs with the same data and parameters produce the same model (an explicit ``force_col_wise=true`` or ``force_row_wise=true`` wins). Results also match across different ``num_threads`` when every feature group uses column-wise histograms; with ``force_row_wise=true``, or when sparse conflicting features form a multi-value group, histogram blocks follow ``num_threads`` so results are repeatable for a fixed ``num_threads`` and can differ across thread counts
 
    -  when you use the different seeds, different Falcata versions, the binaries compiled by different compilers, or in different systems, the results are expected to be different
 
@@ -446,7 +446,7 @@ Core Parameters
 
    -  **Note**: setting this to ``true`` may slow down the training
 
-   -  **Note**: to avoid potential instability due to numerical issues, please set ``force_col_wise=true`` or ``force_row_wise=true`` when setting ``deterministic=true``
+   -  **Note**: on ``cpu``, ``deterministic=true`` fixes the histogram layout without setting ``force_col_wise=true`` or ``force_row_wise=true``; pass ``force_row_wise=true`` only if you explicitly want row-wise histograms
 
 Learning Control Parameters
 ---------------------------

@@ -165,7 +165,7 @@ void SerialTreeLearner::GetShareStates(const Dataset* dataset,
         ordered_int_gh, nullptr,
         col_sampler_.is_feature_used_bytree(), is_constant_hessian,
         config_->force_col_wise, config_->force_row_wise, config_->num_grad_quant_bins,
-        IsCUDATreeLearner()));
+        IsCUDATreeLearner(), config_->deterministic));
     } else {
       const bool auto_col_wise_wide =
           IsWideColParallelMode() ||
@@ -176,7 +176,7 @@ void SerialTreeLearner::GetShareStates(const Dataset* dataset,
           col_sampler_.is_feature_used_bytree(), is_constant_hessian,
           config_->force_col_wise || auto_col_wise_wide,
           IsWideColParallelMode() ? false : config_->force_row_wise,
-          config_->num_grad_quant_bins, IsCUDATreeLearner()));
+          config_->num_grad_quant_bins, IsCUDATreeLearner(), config_->deterministic));
     }
   } else {
     CHECK_NOTNULL(share_state_);
