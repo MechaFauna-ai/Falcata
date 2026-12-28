@@ -260,8 +260,7 @@ it has twice the trees of one model. Keep raw-target families next to it and let
   `to_booster()`, saving, `compress()`, SHAP and single-row prediction need nothing extra.
 - **Limits.** The same as for `"asinh"` and `"clip"`. `ens.family_stats_[i]["target_calibration"]` is always `(1.0, 0.0)`.
 
-**Backends**: CPU and CUDA. `device_type="metal"` trains both models with the same Metal trainer as `"clip"`, but this has not
-been checked on a Mac yet.
+**Backends**: CPU, CUDA, and Metal.
 
 ### Signed Magnitude Candidate
 
