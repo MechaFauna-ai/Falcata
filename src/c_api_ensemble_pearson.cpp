@@ -7,7 +7,6 @@
 #include <Falcata/utils/log.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -62,51 +61,6 @@ Members SelectMembers(const std::vector<double>& weights, const BoosterHandle* h
 }
 
 }  // namespace
-
-bool Falcata::ConvertLinkFamilies(const char* caller, const double* oof, int64_t n_rows, int n_families,
-                                  void* const* member_handles, const int* member_family_ids, int num_members,
-                                  std::vector<double>* converted, std::vector<uint8_t>* has_link) {
-  const size_t N = static_cast<size_t>(n_rows);
-  const size_t M = static_cast<size_t>(n_families);
-  std::vector<const Booster*> fam_rep(M, nullptr);
-  for (int m = 0; m < num_members; ++m) {
-    const int fid = member_family_ids[m];
-    if (fid < 0 || fid >= n_families) {
-      Log::Fatal("%s: member_family_ids[%d]=%d out of range [0, %d)", caller, m, fid, n_families);
-    }
-    if (fam_rep[static_cast<size_t>(fid)] == nullptr) {
-      fam_rep[static_cast<size_t>(fid)] = reinterpret_cast<const Booster*>(member_handles[m]);
-    }
-  }
-  has_link->assign(M, 0u);
-  bool any_link = false;
-  std::vector<double> col_in;
-  std::vector<double> col_out;
-  for (size_t j = 0; j < M; ++j) {
-    if (fam_rep[j] == nullptr || !fam_rep[j]->HasNonIdentityOutputTransform()) {
-      continue;
-    }
-    if (!any_link) {
-      any_link = true;
-      converted->assign(oof, oof + N * M);
-      col_in.resize(N);
-      col_out.resize(N);
-    }
-    (*has_link)[j] = 1u;
-    for (size_t i = 0; i < N; ++i) {
-      col_in[i] = oof[i * M + j];
-    }
-    fam_rep[j]->ConvertOutputScores(n_rows, col_in.data(), col_out.data());
-    for (size_t i = 0; i < N; ++i) {
-      if (!std::isfinite(col_in[i]) || !std::isfinite(col_out[i])) {
-        Log::Fatal("%s: OOF at row %zu, family %zu is non-finite: raw score %g, converted %g", caller, i, j, col_in[i],
-                   col_out[i]);
-      }
-      (*converted)[i * M + j] = col_out[i];
-    }
-  }
-  return any_link;
-}
 
 int FLC_EnsembleSelectPearson(const double* oof,
                               const double* y,
