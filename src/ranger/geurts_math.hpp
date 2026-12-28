@@ -66,8 +66,9 @@ RF_HD int32_t GeurtsFeature(uint64_t key, int32_t k, int32_t n_features, int32_t
     const uint64_t h = GeurtsMix(key ^ (static_cast<uint64_t>(salt + 1) * 0x9FB21C651E98DF25ull));
     return static_cast<int32_t>(((h >> 32) * static_cast<uint64_t>(n)) >> 32);
   };
-  if (n_features <= 16) {
+  if (n_features <= 32) {
     // Element k of a Fisher-Yates shuffle, whose step i swaps positions i and i + below(i, n - i), traced backwards.
+    // Exact for all k-tuples (singletons, pairs, etc.) and cheaper for typical sqrt(p) draws on small p.
     int32_t pos = k + below(k, n_features - k);
     for (int32_t i = k - 1; i >= 0; --i) {
       const int32_t j = i + below(i, n_features - i);
@@ -75,7 +76,7 @@ RF_HD int32_t GeurtsFeature(uint64_t key, int32_t k, int32_t n_features, int32_t
     }
     return pos;
   }
-  // A Feistel network on feistel_bits bits, repeated until the result is a feature, then rotated.
+  // A 12-round Feistel network on feistel_bits bits, repeated until the result is a feature, then rotated.
   const int32_t half_l = feistel_bits / 2;
   const int32_t half_r = feistel_bits - half_l;
   const uint64_t mask_l = (uint64_t{1} << half_l) - 1;
@@ -84,9 +85,9 @@ RF_HD int32_t GeurtsFeature(uint64_t key, int32_t k, int32_t n_features, int32_t
   do {
     uint64_t l = x >> half_r;
     uint64_t r = x & mask_r;
-    for (uint64_t round = 0; round < 6; round += 2) {
-      l = (l ^ (GeurtsMix(key + ((r << 3) | round)) >> 40)) & mask_l;
-      r = (r ^ (GeurtsMix(key + ((l << 3) | (round + 1))) >> 40)) & mask_r;
+    for (uint64_t round = 0; round < 12; round += 2) {
+      l = (l ^ (GeurtsMix(key + ((r << 4) | round)) >> 40)) & mask_l;
+      r = (r ^ (GeurtsMix(key + ((l << 4) | (round + 1))) >> 40)) & mask_r;
     }
     x = (l << half_r) | r;
   } while (x >= static_cast<uint64_t>(n_features));

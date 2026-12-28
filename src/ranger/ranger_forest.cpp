@@ -464,13 +464,16 @@ void SampleCandidateFeatures(const RangerFitInput& input,
         if (air_mode) out_cands->push_back(f + P);
       }
     } else {
-      // O(mtry) zero-allocation cycle-walking Feistel selection without replacement!
+      // Uniform zero-allocation selection without replacement via GeurtsFeature
+      // (exact Fisher-Yates for <= 32 features; 12-round Feistel + random rotation above 32).
       const int32_t bits = RFComputeFeistelBits(total_pool);
-      const uint32_t tag = (static_cast<uint32_t>(tree_id) * 0x9E3779B1u) ^
-                           (static_cast<uint32_t>(node_key) * 0x85EBCA77u) ^ 0xF3A71234u;
+      const uint64_t draw_key =
+          params.sklearn_rules != 0
+              ? node_key
+              : GeurtsMix(GeurtsRootKey(params.seed, tree_id) ^
+                          ((node_key + 1ull) * 0x9FB21C651E98DF25ull));
       for (int32_t k = skip; k < skip + k_draw; ++k) {
-        const int32_t slot = params.sklearn_rules != 0 ? GeurtsFeature(node_key, k, total_pool, bits)
-                                                       : RFFeistelPermute(k, total_pool, bits, params.seed, tag);
+        const int32_t slot = GeurtsFeature(draw_key, k, total_pool, bits);
         if (slot < pool_n) {
           out_cands->push_back(non_always_pool[static_cast<size_t>(slot)]);
         } else {
