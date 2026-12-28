@@ -75,6 +75,17 @@ CUDAHardware DetectCUDAHardware(const int device) {
                                 HasDeviceAttribute(cudaDevAttrPageableMemoryAccess, device) &&
                                 HasDeviceAttribute(cudaDevAttrPageableMemoryAccessUsesHostPageTables, device) &&
                                 HasDeviceAttribute(cudaDevAttrHostRegisterSupported, device);
+  if (hardware.shares_host_memory) {
+    int sm_major = -1;
+    int sm_minor = -1;
+    const cudaError_t maj_err = cudaDeviceGetAttribute(&sm_major, cudaDevAttrComputeCapabilityMajor, device);
+    const cudaError_t min_err = cudaDeviceGetAttribute(&sm_minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (maj_err != cudaSuccess || min_err != cudaSuccess) {
+      (void)cudaGetLastError();
+    } else {
+      hardware.ats_bandwidth_cliff = (sm_major == 11 && sm_minor == 0);
+    }
+  }
   return hardware;
 }
 
@@ -182,6 +193,22 @@ cudaError_t FreePinnedHost(void* host_ptr) {
     }
   }
   return cudaFreeHost(host_ptr);
+}
+
+void ClearThorAtsBandwidthCliff(int device_id) {
+  if (!GetCUDAHardware(device_id).ats_bandwidth_cliff || !FalcataPlan::ReadUnifiedMemory()) {
+    return;
+  }
+  constexpr size_t kClearBytes = size_t{48} << 20;
+  void* ptr = nullptr;
+  const cudaError_t err = cudaHostAlloc(&ptr, kClearBytes, cudaHostAllocDefault);
+  if (err == cudaSuccess && ptr != nullptr) {
+    (void)cudaFreeHost(ptr);
+  } else {
+    (void)cudaGetLastError();
+    Log::Debug("ClearThorAtsBandwidthCliff: cudaHostAlloc(%zu MiB) failed (%s); skipping flush",
+               kClearBytes >> 20, cudaGetErrorString(err));
+  }
 }
 
 bool ParseProcMemAvailableBytes(std::istream& meminfo, size_t* out_bytes) {

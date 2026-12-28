@@ -144,11 +144,12 @@ class CUDAColumnData {
 
   /*!
    * \brief Initialize per-column device views from host bin data.
-   * \param allow_zero_copy_host_alias When true on a coherent unified-memory GPU (e.g. Jetson Thor),
+   * \param allow_zero_copy_host_alias When true on a coherent unified-memory GPU (CUDADeviceSharesHostMemory),
    *        dense 8/16/32-bit columns that are >= HostHugePageBytes() and huge-page-aligned are
-   *        borrowed zero-copy instead of copied to device memory. The caller MUST guarantee that
-   *        borrowed host buffers remain immutable and outlive this CUDAColumnData and any views
-   *        created via InitViewOf().
+   *        borrowed zero-copy instead of copied to device memory. Dataset::CreateCUDAColumnData()
+   *        disables this by default under zerocopy_cols:auto on Jetson AGX Thor (ats_bandwidth_cliff).
+   *        The caller MUST guarantee that borrowed host buffers remain immutable and outlive this
+   *        CUDAColumnData and any views created via InitViewOf().
    */
   void Init(const int num_columns,
             const std::vector<const void*>& column_data,
@@ -346,6 +347,55 @@ class CUDAColumnData {
   /*! \brief True when this object was populated via CopySubrow() (reusable subset buffer target). */
   bool is_copy_subrow_target() const { return copy_subrow_initialized_; }
 
+  /*! \brief True when at least one live InitViewOf() view currently references this object
+   *  (tracks InitViewOf() views only, not raw non-owning pointers). */
+  bool has_active_views() const { return active_view_count_->load(std::memory_order_acquire) > 0; }
+
+  /*! \brief Record that a raw non-owning pointer to this object was handed out via Dataset::cuda_column_data(). */
+  void mark_pointer_handed_out() const { pointer_handed_out_.store(true, std::memory_order_release); }
+
+  /*! \brief True when any external consumer (raw pointer handed out or active InitViewOf() view) may reference
+   *  this object, requiring retirement rather than immediate destruction on replacement. */
+  bool has_external_consumers() const {
+    return pointer_handed_out_.load(std::memory_order_acquire) || has_active_views();
+  }
+
+  /*! \brief True when this CopySubrow target can be reused in-place for a gather from full_set of
+   *  num_used_indices rows without reallocating buffers over an external consumer (handed-out raw
+   *  pointer or active InitViewOf view) or violating column layout / allocation-mode compatibility.
+   *  Unobserved targets (has_external_consumers() == false) may grow in-place via ResizeWhenCopySubrow().
+   *  Note: in-place reuse preserves backing allocations, not prior row contents. */
+  bool CanReuseForCopySubrow(const CUDAColumnData* full_set, data_size_t num_used_indices) const {
+    return copy_subrow_initialized_ &&
+           full_set != nullptr &&
+           gpu_device_id_ == full_set->gpu_device_id_ &&
+           num_columns_ == full_set->num_columns_ &&
+           init_skipped_per_column_alloc_ == full_set->init_skipped_per_column_alloc_ &&
+           (num_used_indices <= cur_subset_buffer_size_ || !has_external_consumers()) &&
+           original_column_bit_type_ == full_set->original_column_bit_type_ &&
+           column_is_sparse_ == full_set->column_is_sparse_;
+  }
+
+  static constexpr data_size_t kThorAtsStageMinRows = 4000000;
+  static constexpr size_t kThorAtsStageMinBytes = size_t{24} << 20;
+  static constexpr size_t kThorAtsStageMinBufBytes = size_t{48} << 20;
+
+  /*! \brief True when a dense column upload on Jetson AGX Thor (ats_bandwidth_cliff) should stage
+   *  through a >= 48 MiB cudaHostAllocDefault buffer to avoid unpinned H2D traffic and clear Thor's
+   *  persistent ATS bandwidth cliff. 4M rows is a conservative cutoff: on Thor, unified_memory:on
+   *  beats unified_memory:off by 11-17% at 1M x 200, 2M x 100 and 3M x 28, whereas >= 4M rows and
+   *  >= 24 MiB dense columns (4M x 8 through 10M x 28) gain 1.13x-1.59x with Thor ATS mitigation
+   *  (non-aliased columns + forced staging) over unmitigated master. */
+  static bool ShouldForceThorAtsStage(bool ats_bandwidth_cliff,
+                                      bool shares_host_memory,
+                                      data_size_t num_data,
+                                      size_t total_dense_bytes) {
+    return ats_bandwidth_cliff &&
+           shares_host_memory &&
+           num_data >= kThorAtsStageMinRows &&
+           total_dense_bytes >= kThorAtsStageMinBytes;
+  }
+
   /*! \brief True when a dense host column buffer meets size and alignment eligibility for zero-copy
    *  GPU aliasing on a coherent UMA host (buffer length >= runtime huge_page_bytes and base pointer
    *  aligned to huge_page_bytes, matching CHAllocator / AllocatePinnedHost huge-page allocations).
@@ -496,6 +546,13 @@ class CUDAColumnData {
 
   /*! \brief InitViewOf: the object whose column buffers this view reads (nullptr: this object owns them) */
   const CUDAColumnData* view_source_ = nullptr;
+  /*! \brief Shared atomic counter of live InitViewOf() views referencing this object (independent lifetime
+   *  so destroying a view after its source never dereferences freed source memory). */
+  std::shared_ptr<std::atomic<int>> active_view_count_ = std::make_shared<std::atomic<int>>(0);
+  /*! \brief Handle to view_source_->active_view_count_ held only by InitViewOf() views. */
+  std::shared_ptr<std::atomic<int>> source_view_count_;
+  /*! \brief True once Dataset::cuda_column_data() has returned a raw pointer to this object. */
+  mutable std::atomic<bool> pointer_handed_out_{false};
   int gpu_device_id_;
   int num_threads_;
   data_size_t num_data_;

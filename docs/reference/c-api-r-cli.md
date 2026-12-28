@@ -21,7 +21,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Dataset Construction & Management
 
-- **Host inputs**: `FLC_DatasetCreateFromFile`, `FLC_DatasetCreateFromMat`, `FLC_DatasetCreateFromMats`, `FLC_DatasetCreateFromCSR`, `FLC_DatasetCreateFromCSRFunc`, `FLC_DatasetCreateFromCSC`, `FLC_DatasetCreateFromSampledColumn`, `FLC_DatasetCreateByReference`, `FLC_DatasetCreateFromSerializedReference`, `FLC_DatasetGetSubset`
+- **Host inputs**: `FLC_DatasetCreateFromFile`, `FLC_DatasetCreateFromMat`, `FLC_DatasetCreateFromMats`, `FLC_DatasetCreateFromCSR`, `FLC_DatasetCreateFromCSRFunc`, `FLC_DatasetCreateFromCSC`, `FLC_DatasetCreateFromSampledColumn`, `FLC_DatasetCreateByReference`, `FLC_DatasetCreateByReferenceEx`, `FLC_DatasetCreateFromSerializedReference`, `FLC_DatasetGetSubset`
 - **Columnar / Arrow zero-copy**: `FLC_DatasetCreateFromArrowStream`, `FLC_DatasetCreateFromColumnArrays`, `FLC_DatasetSetFieldFromArrowStream`
 - **Streaming push**: `FLC_DatasetInitStreaming`, `FLC_DatasetPushRows`, `FLC_DatasetPushRowsWithMetadata`, `FLC_DatasetPushRowsByCSR`, `FLC_DatasetPushRowsByCSRWithMetadata`, `FLC_DatasetSetWaitForManualFinish`, `FLC_DatasetMarkFinished`
 - **GPU device-resident inputs (Falcata CUDA)**:

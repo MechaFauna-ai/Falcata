@@ -111,6 +111,11 @@ struct CUDAHardware {
   bool integrated = false;
   /*! \brief integrated, and kernels read and write malloc memory in place; see CUDADeviceSharesHostMemory */
   bool shares_host_memory = false;
+  /*! \brief integrated sm_110 (Jetson AGX Thor): GPU reads >= 4-16 MiB of coherent host memory
+   *  (via ATS kernel reads or unpinned/cudaHostRegister H2D copies) put the memory subsystem into a
+   *  persistent slower state for subsequent cudaMalloc random-access kernels until cleared by a
+   *  >= 48 MiB cudaHostAllocDefault allocation. */
+  bool ats_bandwidth_cliff = false;
 };
 
 /*! \brief the hardware of a device; device_id < 0: the current device */
@@ -144,6 +149,11 @@ cudaError_t AllocatePinnedHost(T** host_ptr, size_t size_in_bytes, unsigned int 
 
 /*! \brief free a block of AllocatePinnedHost (or cudaHostAlloc) */
 cudaError_t FreePinnedHost(void* host_ptr);
+
+/*! \brief On Jetson AGX Thor (CUDAHardware::ats_bandwidth_cliff), allocate and immediately free a
+ *  48 MiB cudaHostAllocDefault block to clear the persistent ATS memory-bandwidth degradation left by
+ *  large unpinned/registered H2D transfers. No-op on all other devices or under unified_memory:off. */
+void ClearThorAtsBandwidthCliff(int device_id = -1);
 
 /*! \brief Parse Linux /proc/meminfo MemAvailable (in bytes) from a single MemAvailable line.
  *  Rejects negative values, trailing garbage, and non-kB units. Saturates on size_t overflow. */

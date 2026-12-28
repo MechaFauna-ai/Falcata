@@ -507,6 +507,10 @@ Dataset* DatasetLoader::LoadFromFile(const char* filename, int rank, int num_mac
     dataset->device_type_ = config_.device_type;
     dataset->gpu_device_id_ = config_.gpu_device_id;
     dataset->cuda_compressed_sparse_columns_ = config_.cuda_compressed_sparse_columns;
+    {
+      const FalcataPlan plan = FalcataPlan::FromConfig(config_);
+      dataset->cuda_zerocopy_cols_ = plan.zerocopy_cols_explicit ? plan.zerocopy_cols : -1;
+    }
     #ifdef USE_CUDA
     // Columns upload on first use, not at load, so a dataset loaded only
     // to be subset or predicted from on the host stays off the card. See
@@ -593,7 +597,9 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
       dataset->num_data_ = static_cast<data_size_t>(text_data.size());
       // initialize label
       dataset->metadata_.Init(dataset->num_data_, weight_idx_, group_idx_);
-      dataset->CreateValid(train_data);
+      const FalcataPlan valid_plan = FalcataPlan::FromConfig(config_);
+      dataset->CreateValid(train_data, /*force_dense=*/false,
+                           valid_plan.zerocopy_cols_explicit ? valid_plan.zerocopy_cols : -1);
       if (dataset->has_raw()) {
         dataset->ResizeRaw(dataset->num_data_);
       }
@@ -607,7 +613,9 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
       num_global_data = dataset->num_data_;
       // initialize label
       dataset->metadata_.Init(dataset->num_data_, weight_idx_, group_idx_);
-      dataset->CreateValid(train_data);
+      const FalcataPlan valid_plan = FalcataPlan::FromConfig(config_);
+      dataset->CreateValid(train_data, /*force_dense=*/false,
+                           valid_plan.zerocopy_cols_explicit ? valid_plan.zerocopy_cols : -1);
       if (dataset->has_raw()) {
         dataset->ResizeRaw(dataset->num_data_);
       }
@@ -626,6 +634,11 @@ Dataset* DatasetLoader::LoadFromFileAlignWithOtherDataset(const char* filename, 
     dataset->device_type_ = train_data->device_type_;
     dataset->gpu_device_id_ = train_data->gpu_device_id_;
     dataset->cuda_compressed_sparse_columns_ = train_data->cuda_compressed_sparse_columns_;
+    {
+      const FalcataPlan valid_plan = FalcataPlan::FromConfig(config_);
+      dataset->cuda_zerocopy_cols_ =
+          valid_plan.zerocopy_cols_explicit ? valid_plan.zerocopy_cols : train_data->cuda_zerocopy_cols_;
+    }
     #ifdef USE_CUDA
     dataset->ReleaseCUDAColumnData();
     if (dataset->device_type_ == std::string("cuda")) {

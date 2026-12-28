@@ -1186,15 +1186,39 @@ int FLC_DatasetCreateFromSampledColumn(double** sample_data,
   API_END();
 }
 
-int FLC_DatasetCreateByReference(const DatasetHandle reference,
-                                  int64_t num_total_row,
-                                  DatasetHandle* out) {
+int FLC_DatasetCreateByReferenceEx(const DatasetHandle reference,
+                                   int64_t num_total_row,
+                                   const char* parameters,
+                                   DatasetHandle* out) {
   API_BEGIN();
   std::unique_ptr<Dataset> ret;
   data_size_t nrows = static_cast<data_size_t>(num_total_row);
   ret.reset(new Dataset(nrows));
   const Dataset* reference_dataset = reinterpret_cast<const Dataset*>(reference);
-  ret->CreateValid(reference_dataset);
+  int zc_override = -1;
+  if (parameters != nullptr && parameters[0] != '\0') {
+    // Parse only cuda_plan without calling Config::Str2Map() so unrelated parameters
+    // (e.g. verbosity, strict_params, training keys) have zero side effects or validation errors.
+    const auto args = Falcata::Common::Split(parameters, " \t\n\r");
+    for (const auto& arg : args) {
+      const std::string trimmed = Falcata::Common::Trim(arg);
+      const size_t eq_pos = trimmed.find('=');
+      if (eq_pos == std::string::npos) {
+        continue;
+      }
+      const std::string key = Falcata::Common::RemoveQuotationSymbol(Falcata::Common::Trim(trimmed.substr(0, eq_pos)));
+      if (key == std::string("cuda_plan")) {
+        Config config;
+        config.cuda_plan = Falcata::Common::RemoveQuotationSymbol(Falcata::Common::Trim(trimmed.substr(eq_pos + 1)));
+        const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+        if (local_plan.zerocopy_cols_explicit) {
+          zc_override = local_plan.zerocopy_cols;
+        }
+        break;
+      }
+    }
+  }
+  ret->CreateValid(reference_dataset, /*force_dense=*/false, zc_override);
   ret->InitByReference(nrows, reference_dataset);
   if (ret->has_raw()) {
     // size it once here: the push functions then resize to the same size, a
@@ -1203,6 +1227,12 @@ int FLC_DatasetCreateByReference(const DatasetHandle reference,
   }
   *out = ret.release();
   API_END();
+}
+
+int FLC_DatasetCreateByReference(const DatasetHandle reference,
+                                  int64_t num_total_row,
+                                  DatasetHandle* out) {
+  return FLC_DatasetCreateByReferenceEx(reference, num_total_row, "", out);
 }
 
 int FLC_DatasetCreateFromSerializedReference(const void* ref_buffer,
@@ -1615,15 +1645,19 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
     CheckReferenceColumns(ref_dataset, ncol, "The matrix");
     ret.reset(new Dataset(total_nrow));
     bool force_dense_valid = false;
+    int zc_override = -1;
 #ifdef USE_CUDA
     const bool has_plan_override = param.find("cuda_plan") != param.end();
     const Falcata::FalcataPlan local_plan =
         has_plan_override ? Falcata::FalcataPlan::FromConfig(config) : Falcata::FalcataPlan::Get();
+    if (has_plan_override && local_plan.zerocopy_cols_explicit) {
+      zc_override = local_plan.zerocopy_cols;
+    }
     if (nmat >= 1 && total_nrow > 0) {
       force_dense_valid = IsDenseValidBinnerEligible(ref_dataset, data_type, missing_sentinel, local_plan);
     }
 #endif  // USE_CUDA
-    ret->CreateValid(ref_dataset, force_dense_valid);
+    ret->CreateValid(ref_dataset, force_dense_valid, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(total_nrow);
     }
@@ -1993,7 +2027,8 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
       force_dense_valid = device_ptr_accessible &&
                           IsDenseValidBinnerEligible(ref_dataset, data_type, missing_sentinel, local_plan);
     }
-    ret->CreateValid(ref_dataset, force_dense_valid);
+    const int zc_override = (has_plan_override && local_plan.zerocopy_cols_explicit) ? local_plan.zerocopy_cols : -1;
+    ret->CreateValid(ref_dataset, force_dense_valid, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(nrow);
     }
@@ -2433,7 +2468,9 @@ class DeviceDatasetBuilder {
       const bool force_dense_valid =
           ptr_accessible &&
           IsDenseValidBinnerEligible(reference_, data_type_, missing_sentinel_, local_plan);
-      dataset_->CreateValid(reference_, force_dense_valid);
+      const int zc_override =
+          (has_cuda_plan_override_ && local_plan.zerocopy_cols_explicit) ? local_plan.zerocopy_cols : -1;
+      dataset_->CreateValid(reference_, force_dense_valid, zc_override);
       if (dataset_->has_raw()) {
         dataset_->ResizeRaw(total_nrow_);
       }
@@ -2743,8 +2780,15 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), num_col, "The CSR matrix");
     ret.reset(new Dataset(nrow));
+    int zc_override = -1;
+    if (param.find("cuda_plan") != param.end()) {
+      const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+      if (local_plan.zerocopy_cols_explicit) {
+        zc_override = local_plan.zerocopy_cols;
+      }
+    }
     ret->CreateValid(
-      reinterpret_cast<const Dataset*>(reference));
+      reinterpret_cast<const Dataset*>(reference), /*force_dense=*/false, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(nrow);
     }
@@ -2808,8 +2852,15 @@ int FLC_DatasetCreateFromCSRFunc(void* get_row_funptr,
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), num_col, "The CSR row function");
     ret.reset(new Dataset(nrow));
+    int zc_override = -1;
+    if (param.find("cuda_plan") != param.end()) {
+      const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+      if (local_plan.zerocopy_cols_explicit) {
+        zc_override = local_plan.zerocopy_cols;
+      }
+    }
     ret->CreateValid(
-      reinterpret_cast<const Dataset*>(reference));
+      reinterpret_cast<const Dataset*>(reference), /*force_dense=*/false, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(nrow);
     }
@@ -2878,8 +2929,15 @@ int FLC_DatasetCreateFromCSC(const void* col_ptr,
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol_ptr - 1, "The CSC matrix");
     ret.reset(new Dataset(nrow));
+    int zc_override = -1;
+    if (param.find("cuda_plan") != param.end()) {
+      const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+      if (local_plan.zerocopy_cols_explicit) {
+        zc_override = local_plan.zerocopy_cols;
+      }
+    }
     ret->CreateValid(
-      reinterpret_cast<const Dataset*>(reference));
+      reinterpret_cast<const Dataset*>(reference), /*force_dense=*/false, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(nrow);
     }
@@ -3006,7 +3064,14 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
                  std::to_string(chunked_array.get_num_fields()).c_str(), reference_num_features);
     }
     ret.reset(new Dataset(num_rows));
-    ret->CreateValid(reinterpret_cast<const Dataset*>(reference));
+    int zc_override = -1;
+    if (param.find("cuda_plan") != param.end()) {
+      const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+      if (local_plan.zerocopy_cols_explicit) {
+        zc_override = local_plan.zerocopy_cols;
+      }
+    }
+    ret->CreateValid(reinterpret_cast<const Dataset*>(reference), /*force_dense=*/false, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(num_rows);
     }
@@ -3355,7 +3420,14 @@ int FLC_DatasetCreateFromColumnArrays(int32_t nrow,
   } else {
     CheckReferenceColumns(reinterpret_cast<const Dataset*>(reference), ncol, "The columnar data");
     ret.reset(new Dataset(nrow));
-    ret->CreateValid(reinterpret_cast<const Dataset*>(reference));
+    int zc_override = -1;
+    if (param.find("cuda_plan") != param.end()) {
+      const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+      if (local_plan.zerocopy_cols_explicit) {
+        zc_override = local_plan.zerocopy_cols;
+      }
+    }
+    ret->CreateValid(reinterpret_cast<const Dataset*>(reference), /*force_dense=*/false, zc_override);
     if (ret->has_raw()) {
       ret->ResizeRaw(nrow);
     }
@@ -3534,7 +3606,14 @@ int FLC_DatasetGetSubset(
   }
   auto ret = std::unique_ptr<Dataset>(new Dataset(num_used_row_indices));
   ret->CopyFeatureMapperFrom(full_dataset);
-  ret->CopySubrow(full_dataset, used_row_indices, num_used_row_indices, true);
+  int zc_override = -1;
+  if (param.find("cuda_plan") != param.end()) {
+    const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
+    if (local_plan.zerocopy_cols_explicit) {
+      zc_override = local_plan.zerocopy_cols;
+    }
+  }
+  ret->CopySubrow(full_dataset, used_row_indices, num_used_row_indices, true, zc_override);
   *out = ret.release();
   API_END();
 }

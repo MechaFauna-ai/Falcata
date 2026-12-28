@@ -74,6 +74,9 @@ class SparseBinIterator : public BinIterator {
     data_size_t cur_pos = 0;
     for (data_size_t i = 0; i < num_vals; ++i) {
       cur_pos += static_cast<data_size_t>(bin_data_->deltas_[i]);
+      if (cur_pos >= bin_data_->num_data_) {
+        break;
+      }
       const VAL_T v = bin_data_->vals_[i];
       if (v != 0) {
         out_rows->push_back(static_cast<uint32_t>(cur_pos));
@@ -98,7 +101,8 @@ class SparseBin : public Bin {
  public:
   friend class SparseBinIterator<VAL_T>;
 
-  explicit SparseBin(data_size_t num_data) : num_data_(num_data) {
+  explicit SparseBin(data_size_t num_data)
+      : num_data_(num_data), num_vals_(0), fast_index_shift_(0) {
     int num_threads = OMP_NUM_THREADS();
     push_buffers_.resize(num_threads);
   }
@@ -118,7 +122,34 @@ class SparseBin : public Bin {
     }
   }
 
-  void ReSize(data_size_t num_data) override { num_data_ = num_data; }
+  void ReSize(data_size_t num_data) override {
+    const data_size_t old_num_data = num_data_;
+    num_data_ = num_data;
+    if (deltas_.empty()) {
+      return;
+    }
+    if (num_data < old_num_data) {
+      data_size_t cur_pos = 0;
+      data_size_t keep = 0;
+      for (; keep < num_vals_; ++keep) {
+        cur_pos += static_cast<data_size_t>(deltas_[keep]);
+        if (cur_pos >= num_data) {
+          break;
+        }
+      }
+      // Drop any trailing zero-value padding deltas that only stepped toward discarded rows.
+      while (keep > 0 && vals_[keep - 1] == 0) {
+        --keep;
+      }
+      vals_.resize(static_cast<size_t>(keep));
+      deltas_.resize(static_cast<size_t>(keep) + 1);
+      deltas_[keep] = 0;
+      num_vals_ = keep;
+    }
+    if (num_data != old_num_data) {
+      GetFastIndex();
+    }
+  }
 
   void Push(int tid, data_size_t idx, uint32_t value) override {
     auto cur_bin = static_cast<VAL_T>(value);

@@ -1232,6 +1232,10 @@ void Dataset::Construct(std::vector<std::unique_ptr<BinMapper>>* bin_mappers,
   device_type_ = io_config.device_type;
   gpu_device_id_ = io_config.gpu_device_id;
   cuda_compressed_sparse_columns_ = io_config.cuda_compressed_sparse_columns;
+  {
+    const FalcataPlan plan = FalcataPlan::FromConfig(io_config);
+    cuda_zerocopy_cols_ = plan.zerocopy_cols_explicit ? plan.zerocopy_cols : -1;
+  }
 }
 
 template <typename T, bool IS_FLOAT16>
@@ -2400,9 +2404,32 @@ bool Dataset::CurrentFeatureGroupsBorrowedLocked() const {
          (cuda_column_data_ != nullptr && cuda_column_data_->num_aliased_host_columns() > 0);
 }
 
+void Dataset::ReclaimUnobservedAliasLocked() const {
+  if (cuda_column_data_ != nullptr &&
+      cuda_column_data_->num_aliased_host_columns() > 0 &&
+      !cuda_column_data_->has_external_consumers()) {
+    cuda_column_data_.reset(nullptr);
+  }
+}
+
+void Dataset::RetireOrReclaimLocked(std::unique_ptr<CUDAColumnData>* slot) const {
+  if (*slot == nullptr) {
+    return;
+  }
+  if ((*slot)->has_external_consumers()) {
+    if ((*slot)->num_aliased_host_columns() > 0) {
+      feature_groups_borrowed_by_retired_ = true;
+    }
+    retired_cuda_column_data_.push_back(std::move(*slot));
+  } else {
+    slot->reset(nullptr);
+  }
+}
+
 void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
                                                 data_size_t new_num_data,
                                                 bool preserve_prefix_rows) {
+  ReclaimUnobservedAliasLocked();
   if (!CurrentFeatureGroupsBorrowedLocked()) {
     return;
   }
@@ -2442,6 +2469,9 @@ void Dataset::RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
     }
     OMP_THROW_EX();
   }
+  if (cuda_column_data_ != nullptr && !cuda_column_data_->has_external_consumers()) {
+    cuda_column_data_.reset(nullptr);
+  }
   if (cuda_column_data_ != nullptr) {
     retired_cuda_column_data_.reserve(retired_cuda_column_data_.size() + 1);
   }
@@ -2466,6 +2496,8 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
 #ifdef USE_CUDA
   std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
   RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/false, -1, false);
+  RetireOrReclaimLocked(&cuda_column_data_);
+  RetireOrReclaimLocked(&reusable_subrow_column_data_);
 #endif  // USE_CUDA
   feature_groups_.clear();
   num_features_ = dataset->num_features_;
@@ -2522,10 +2554,12 @@ void Dataset::CopyFeatureMapperFrom(const Dataset* dataset) {
   parser_config_str_ = dataset->parser_config_str_;
 }
 
-void Dataset::CreateValid(const Dataset* dataset, bool force_dense) {
+void Dataset::CreateValid(const Dataset* dataset, bool force_dense, int zerocopy_cols_override) {
 #ifdef USE_CUDA
   std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
   RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/false, -1, false);
+  RetireOrReclaimLocked(&cuda_column_data_);
+  RetireOrReclaimLocked(&reusable_subrow_column_data_);
 #endif  // USE_CUDA
   feature_groups_.clear();
   num_features_ = dataset->num_features_;
@@ -2602,16 +2636,27 @@ void Dataset::CreateValid(const Dataset* dataset, bool force_dense) {
   device_type_ = dataset->device_type_;
   gpu_device_id_ = dataset->gpu_device_id_;
   cuda_compressed_sparse_columns_ = dataset->cuda_compressed_sparse_columns_;
+  cuda_zerocopy_cols_ = (zerocopy_cols_override >= 0) ? zerocopy_cols_override : dataset->cuda_zerocopy_cols_;
 }
 
 void Dataset::ReSize(data_size_t num_data) {
   if (num_data_ != num_data) {
 #ifdef USE_CUDA
     std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
+    ReclaimUnobservedAliasLocked();
     if (CurrentFeatureGroupsBorrowedLocked()) {
       RetireAliasedCUDAColumnDataLocked(/*replace_feature_groups=*/true, num_data, /*preserve_prefix_rows=*/true);
       num_data_ = num_data;
       return;
+    }
+    if (cuda_column_data_ != nullptr) {
+      if (cuda_column_data_->is_copy_subrow_target()) {
+        // Stash reusable CopySubrow target so a subsequent CopySubrow() keeps allocation reuse,
+        // while any direct cuda_column_data() access before CopySubrow() rebuilds with the new row count.
+        reusable_subrow_column_data_ = std::move(cuda_column_data_);
+      } else {
+        RetireOrReclaimLocked(&cuda_column_data_);
+      }
     }
 #endif  // USE_CUDA
     num_data_ = num_data;
@@ -2698,43 +2743,53 @@ void Dataset::CopySubrowHostPart(const Dataset* fullset, const data_size_t* used
 
 void Dataset::CopySubrow(const Dataset* fullset,
                          const data_size_t* used_indices,
-                         data_size_t num_used_indices, bool need_meta_data) {
+                         data_size_t num_used_indices, bool need_meta_data,
+                         int zerocopy_cols_override) {
   CopySubrowHostPart(fullset, used_indices, num_used_indices, need_meta_data);
 
   // update CUDA storage for column data and metadata
   device_type_ = fullset->device_type_;
   gpu_device_id_ = fullset->gpu_device_id_;
   cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
+  cuda_zerocopy_cols_ = (zerocopy_cols_override >= 0) ? zerocopy_cols_override : fullset->cuda_zerocopy_cols_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
-    if (fullset->has_cuda_column_data() &&
-        !fullset->cuda_column_data()->has_compressed_sparse_columns()) {
+    // Lock both parent and child deadlock-free: protects parent's resident columns for the
+    // duration of the synchronous gather without marking parent as externally observed.
+    std::scoped_lock cuda_locks(fullset->cuda_column_data_mutex_, cuda_column_data_mutex_);
+    const CUDAColumnData* full_cols = fullset->cuda_column_data_.get();
+    if (full_cols != nullptr && !full_cols->has_compressed_sparse_columns()) {
       // Parent already resident: gather on the device and reuse this
-      // subset's existing allocation. This is the bagging/GOSS steady
-      // state, which re-subsets every iteration, so a host round trip
-      // here would be a full H2D transfer per iteration.
-      // If cuda_column_data_ was previously populated via Init() rather than
-      // CopySubrow(), retire it first so CopySubrow() operates on a fresh target.
-      std::lock_guard<std::mutex> cuda_lock(cuda_column_data_mutex_);
-      if (cuda_column_data_ == nullptr || !cuda_column_data_->is_copy_subrow_target()) {
-        if (cuda_column_data_ != nullptr) {
-          if (cuda_column_data_->num_aliased_host_columns() > 0) {
-            feature_groups_borrowed_by_retired_ = true;
-          }
-          retired_cuda_column_data_.push_back(std::move(cuda_column_data_));
+      // subset's existing allocation when capacity, device, layout, and
+      // allocation mode are compatible (never reallocating in-place over an
+      // allocation an external consumer may reference). Incompatible or
+      // Init()-populated targets are retired if observed or reclaimed otherwise.
+      if (cuda_column_data_ == nullptr && reusable_subrow_column_data_ != nullptr) {
+        if (reusable_subrow_column_data_->CanReuseForCopySubrow(full_cols, num_used_indices)) {
+          cuda_column_data_ = std::move(reusable_subrow_column_data_);
+        } else {
+          RetireOrReclaimLocked(&reusable_subrow_column_data_);
         }
+      }
+      if (cuda_column_data_ == nullptr ||
+          !cuda_column_data_->CanReuseForCopySubrow(full_cols, num_used_indices)) {
+        RetireOrReclaimLocked(&cuda_column_data_);
         cuda_column_data_.reset(new CUDAColumnData(num_used_indices, gpu_device_id_));
         metadata_.CreateCUDAMetadata(gpu_device_id_);
       }
-      cuda_column_data_->CopySubrow(fullset->cuda_column_data(), used_indices, num_used_indices);
+      cuda_column_data_->CopySubrow(full_cols, used_indices, num_used_indices);
     } else {
       // Parent is host-only: leave it that way. The child uploads its own
       // rows on first device use, so subsetting a freshly loaded dataset
       // never needs two copies resident. A parent with compressed sparse
       // columns takes this path too: the device gather reads dense columns.
+      // Retire any existing live or stashed device columns that have external
+      // consumers (handed-out raw pointers or active InitViewOf() views) so they
+      // remain valid until ~Dataset(); reclaim unreferenced allocations.
       metadata_.CreateCUDAMetadata(gpu_device_id_);
-      ReleaseCUDAColumnData();
+      RetireOrReclaimLocked(&cuda_column_data_);
+      RetireOrReclaimLocked(&reusable_subrow_column_data_);
     }
   }
   #endif  // USE_CUDA
@@ -2750,6 +2805,7 @@ void Dataset::CopySubrowToDevice(const Dataset* fullset,
   device_type_ = fullset->device_type_;
   gpu_device_id_ = gpu_device_id;
   cuda_compressed_sparse_columns_ = fullset->cuda_compressed_sparse_columns_;
+  cuda_zerocopy_cols_ = fullset->cuda_zerocopy_cols_;
 
   #ifdef USE_CUDA
   if (device_type_ == std::string("cuda")) {
@@ -3938,12 +3994,8 @@ void Dataset::AddFeaturesFrom(Dataset* other) {
   // as long as the Dataset.
   {
     std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
-    if (cuda_column_data_ != nullptr) {
-      if (cuda_column_data_->num_aliased_host_columns() > 0) {
-        feature_groups_borrowed_by_retired_ = true;
-      }
-      retired_cuda_column_data_.push_back(std::move(cuda_column_data_));
-    }
+    RetireOrReclaimLocked(&cuda_column_data_);
+    RetireOrReclaimLocked(&reusable_subrow_column_data_);
   }
   #endif  // USE_CUDA
 }
@@ -3984,10 +4036,27 @@ void Dataset::EnsureCUDAColumnData() const {
   #endif  // USE_CUDA
 }
 
+#ifdef USE_CUDA
+const CUDAColumnData* Dataset::cuda_column_data() const {
+  if (device_type_ != std::string("cuda")) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
+  if (cuda_column_data_ == nullptr) {
+    CreateCUDAColumnData();
+  }
+  if (cuda_column_data_ != nullptr) {
+    cuda_column_data_->mark_pointer_handed_out();
+  }
+  return cuda_column_data_.get();
+}
+#endif  // USE_CUDA
+
 void Dataset::ReleaseCUDAColumnData() {
   #ifdef USE_CUDA
   std::lock_guard<std::mutex> lock(cuda_column_data_mutex_);
   cuda_column_data_.reset(nullptr);
+  reusable_subrow_column_data_.reset(nullptr);
   #endif  // USE_CUDA
 }
 
@@ -4115,6 +4184,13 @@ void Dataset::CreateCUDAColumnData() const {
       ++num_columns;
     }
   }
+  const int zerocopy_cols = (cuda_zerocopy_cols_ >= 0)
+                                ? cuda_zerocopy_cols_
+                                : FalcataPlan::ReadZeroCopyCols();
+  const bool allow_zero_copy_host_alias =
+      zerocopy_cols == FalcataPlan::kZeroCopyColsAlways ||
+      (zerocopy_cols == FalcataPlan::kZeroCopyColsAuto &&
+       !GetCUDAHardware(gpu_device_id_).ats_bandwidth_cliff);
   column_data_holder->Init(num_columns,
                            column_data,
                            column_bin_iterator,
@@ -4129,8 +4205,10 @@ void Dataset::CreateCUDAColumnData() const {
                            feature_mfb_is_zero,
                            feature_mfb_is_na,
                            feature_to_column,
-                           /*allow_zero_copy_host_alias=*/true);
+                           allow_zero_copy_host_alias);
+  RetireOrReclaimLocked(&cuda_column_data_);
   cuda_column_data_ = std::move(column_data_holder);
+  RetireOrReclaimLocked(&reusable_subrow_column_data_);
 }
 
 #endif  // USE_CUDA
