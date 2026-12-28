@@ -234,7 +234,8 @@ void CUDAHistogramConstructor::BeforeTrain(const score_t* gradients, const score
   // cuda_plan key nonquant_deterministic: the fixed-point batched construct scales this tree's gradients and
   // hessians by powers of two from their max |value| (the interleave pass below collects it when it runs, else
   // LaunchNonquantFixedScale does)
-  const bool nq_fixed = !use_quantized_grad_ && NonquantFixedActive() && gradients != nullptr && hessians != nullptr;
+  const bool nq_fixed = !use_quantized_grad_ && (NonquantFixedActive() || SubByteNonquantFixedActive()) &&
+                        gradients != nullptr && hessians != nullptr;
   bool nq_prescale = nq_fixed && FalcataPlan::Get().nonquant_fixed_prescale && num_data_ > 0;
   if (nq_prescale) {
     // Release the 8 B/row float2 interleave buffer before allocating the 16 B/row prescaled buffer so peak VRAM

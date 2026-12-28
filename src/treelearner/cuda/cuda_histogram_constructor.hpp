@@ -681,6 +681,9 @@ class CUDAHistogramConstructor {
   /*! \brief the batched dense construct accumulates in 64-bit fixed point (nonquant_deterministic, scalar trees;
    *  the levels the deterministic batched construct does not take) */
   bool NonquantFixedActive() const { return NonquantDet() && num_hist_planes_ == 1 && nq_fixed_supported_; }
+  /*! \brief sub-byte direct construct only uses ~4 KB shared memory, so it stays in 64-bit fixed point even when
+   *  the dense fixed-point table exceeds the GPU shared-memory limit (nq_fixed_supported_ == false) */
+  bool SubByteNonquantFixedActive() const { return subbyte_col_direct_ && NonquantDet() && num_hist_planes_ == 1; }
   /*! \brief threads per block of the batched construct: 2 x 504 under the non-quantized fixed-point accumulator or
    *  quantized dynamic wide shared histogram (dense_wide_hist_96k), whose >48 KB shared table leaves room for one
    *  block per SM where the <=48 KB tables fit two */

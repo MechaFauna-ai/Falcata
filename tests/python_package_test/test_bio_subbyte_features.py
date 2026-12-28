@@ -426,8 +426,19 @@ def test_cuda_subbyte_per_leaf_nonquant_deterministic(monkeypatch: pytest.Monkey
         "verbose": -1,
     }
     models = set()
+    last_bst = None
     for _ in range(5):
         dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "enable_bundle": False})
-        bst = flc.train(params, dtr, num_boost_round=25)
-        models.add(bst.model_to_string())
+        last_bst = flc.train(params, dtr, num_boost_round=25)
+        models.add(last_bst.model_to_string())
     assert len(models) == 1, f"Expected 1 distinct model across 5 runs, got {len(models)}"
+    preds = last_bst.predict(X)
+    assert float(np.mean((preds - y) ** 2)) < 0.5 * float(np.var(y))
+    # Also verify bit-identity under the 64 KiB shared-memory fallback hook.
+    monkeypatch.setenv("FALCATA_TEST_FORCE_NONQUANT_64K", "1")
+    models_64k = set()
+    for _ in range(3):
+        dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "enable_bundle": False})
+        bst = flc.train(params, dtr, num_boost_round=15)
+        models_64k.add(bst.model_to_string())
+    assert len(models_64k) == 1, f"Expected 1 distinct model under 64K fallback, got {len(models_64k)}"

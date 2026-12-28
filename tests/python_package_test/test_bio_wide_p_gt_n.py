@@ -691,28 +691,61 @@ def test_cuda_wide_bynode_histograms_nan_vs_finite_split_parity():
 
 @pytest.mark.skipif(not HAS_CUDA, reason="CUDA-only determinism regression")
 def test_cuda_wide_deterministic_identical_across_runs():
-    """CUDAWideTreeLearner under deterministic=True produces bit-identical models across repeated runs."""
+    """CUDAWideTreeLearner under deterministic=True or nonquant_deterministic:on is bit-identical across runs."""
     rng = np.random.default_rng(12345)
     n, p = 10000, 1200
     X = rng.normal(size=(n, p)).astype(np.float32)
     y = (X[:, :8] @ rng.normal(size=8).astype(np.float32) + rng.normal(0, 0.5, size=n)).astype(np.float32)
     w = (10.0 ** rng.uniform(-3.0, 5.0, size=n)).astype(np.float32)
     sw = rng.uniform(0.2, 2.0, size=p).tolist()
+    for extra in ({"deterministic": True}, {"quant_mode": "none", "cuda_plan": "auto,nonquant_deterministic:on"}):
+        params = {
+            "device_type": "cuda",
+            "objective": "regression",
+            "split_select_weights": sw,
+            "feature_fraction_bynode": 0.1,
+            "num_leaves": 31,
+            "min_data_in_leaf": 20,
+            "learning_rate": 0.1,
+            "seed": 42,
+            "verbose": -1,
+            **extra,
+        }
+        models = set()
+        last_bst = None
+        for _ in range(3):
+            dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "max_bin": 255})
+            last_bst = flc.train(params, dtr, num_boost_round=20)
+            models.add(last_bst.model_to_string())
+        assert len(models) == 1, f"Expected 1 distinct model across 3 runs for {extra}, got {len(models)}"
+        assert int(np.sum(last_bst.feature_importance(importance_type="split"))) > 0
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA-only precision boundary regression")
+def test_cuda_wide_deterministic_preserves_unit_hessian_at_power_of_two_n():
+    """With n=65536 and one weight 2^45, unit hessians must not round to zero under fixed-point accumulation."""
+    rng = np.random.default_rng(77)
+    n, p = 65536, 16
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (3.0 * (X[:, 0] > 0.0) + rng.normal(0, 0.2, size=n)).astype(np.float32)
+    w = np.ones(n, dtype=np.float32)
+    w[0] = np.float32(2.0**45)
+    y[0] = np.float32(1.5)
     params = {
         "device_type": "cuda",
         "objective": "regression",
         "deterministic": True,
-        "split_select_weights": sw,
-        "feature_fraction_bynode": 0.1,
-        "num_leaves": 31,
+        "quant_mode": "none",
+        "split_select_weights": [1.0] * p,
+        "feature_fraction_bynode": 1.0,
+        "num_leaves": 7,
         "min_data_in_leaf": 20,
-        "learning_rate": 0.1,
+        "min_sum_hessian_in_leaf": 100.0,
+        "learning_rate": 0.2,
         "seed": 42,
         "verbose": -1,
     }
-    models = set()
-    for _ in range(5):
-        dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "max_bin": 255})
-        bst = flc.train(params, dtr, num_boost_round=20)
-        models.add(bst.model_to_string())
-    assert len(models) == 1, f"Expected 1 distinct model across 5 runs, got {len(models)}"
+    dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "max_bin": 255})
+    bst = flc.train(params, dtr, num_boost_round=5)
+    # Ordinary rows (all except row 0) must still form valid splits with non-zero unit hessians.
+    assert int(np.sum(bst.feature_importance(importance_type="split"))) >= 5

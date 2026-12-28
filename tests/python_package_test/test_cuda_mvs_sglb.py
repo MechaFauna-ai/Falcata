@@ -310,11 +310,14 @@ def test_cuda_mvs_deterministic_wide_weights():
         "verbose": -1,
     }
     models = set()
+    last_bst = None
     for _ in range(5):
         dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda"})
-        bst = flc.train(params, dtr, num_boost_round=25)
-        models.add(bst.model_to_string())
+        last_bst = flc.train(params, dtr, num_boost_round=25)
+        models.add(last_bst.model_to_string())
     assert len(models) == 1, f"Expected 1 distinct model across 5 runs, got {len(models)}"
+    preds = last_bst.predict(X)
+    assert float(np.mean((preds - y) ** 2)) < 0.5 * float(np.var(y))
 
 
 def test_model_shrink_preserves_boost_from_average_intercept():

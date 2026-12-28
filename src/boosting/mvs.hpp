@@ -10,6 +10,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 #include <Falcata/utils/row_mult.hpp>
 #ifdef USE_CUDA
+#include <Falcata/falcata_plan.h>
 #include <Falcata/cuda/cuda_bagging.hpp>
 #endif  // USE_CUDA
 
@@ -78,7 +79,7 @@ class MVSStrategy : public SampleStrategy {
 #ifdef USE_NCCL
           nullptr,
 #endif
-          config_->deterministic, &cuda_mvs_hist_exact_sum_);
+          config_->deterministic || FalcataPlan::Get().nonquant_deterministic, &cuda_mvs_hist_exact_sum_);
       tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
       return;
     }

@@ -1375,7 +1375,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernel(
   const data_size_t num_data_in_smaller_leaf,
   const uint8_t num_bits_in_histogram_bins) {
   if (subbyte_col_direct_) {
-    const bool use_nq_fixed = !use_quantized_grad_ && NonquantFixedActive();
+    const bool use_nq_fixed = SubByteNonquantFixedActive();
     SubByteHistLaunchArgs sb_args{};
     sb_args.col_ptrs = d_sb_col_ptrs_.RawDataReadOnly();
     sb_args.col_bit_types = d_sb_col_bt_.RawDataReadOnly();
@@ -3358,7 +3358,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramBatchedKernel(
   // by the level's live pairs)
   nq_fixed_kernel_launched_ = false;
   if (subbyte_col_direct_) {
-    const bool use_nq_fixed = !use_quantized_grad_ && NonquantFixedActive();
+    const bool use_nq_fixed = SubByteNonquantFixedActive();
     SubByteHistLaunchArgs sb_args{};
     sb_args.col_ptrs = d_sb_col_ptrs_.RawDataReadOnly();
     sb_args.col_bit_types = d_sb_col_bt_.RawDataReadOnly();
