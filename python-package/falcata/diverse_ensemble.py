@@ -5468,12 +5468,14 @@ class DiverseEnsemble:
         n_nt_total = len(nt_num_cols) + len(nt_cat_cols)
         eff_nt_dev = str(_canonicalize_params(base_params).get("device_type", self.device_type)).strip().lower()
         is_cuda_dev = eff_nt_dev in ("cuda", "gpu")
+        is_metal_dev = eff_nt_dev == "metal"
+        is_gpu_dev = is_cuda_dev or is_metal_dev
         if self.neural_tabular is True:
             want_neural = rff_obj_ok and not _is_scipy_spmatrix(X) and n_nt_total >= 1 and n_rows >= max(4, self.nfold_)
         elif self.neural_tabular == "auto":
-            # Scalar CPU GEMM is intended for compact tables; GPU handles up to 100k rows x 500 cols.
-            max_nt_rows = 100_000 if is_cuda_dev else 3_000
-            max_nt_cols = 500 if is_cuda_dev else 40
+            # Scalar CPU GEMM is intended for compact tables; GPU (CUDA/Metal) handles up to 100k rows x 500 cols.
+            max_nt_rows = 100_000 if is_gpu_dev else 3_000
+            max_nt_cols = 500 if is_gpu_dev else 40
             want_neural = (
                 self.specs_input is None
                 and self.preset != "fast"
@@ -5504,7 +5506,7 @@ class DiverseEnsemble:
             )
             nt_nc = self.num_class_ if self.task == "multiclass" else 1
             nt_threads = int(base_params.get("num_threads", 0) or 0)
-            nt_dev = "cuda" if is_cuda_dev else "cpu"
+            nt_dev = "cuda" if is_cuda_dev else ("metal" if is_metal_dev else "cpu")
             nt_fids_runs = (
                 list(fids_list) if (self.repeated_cv_mode_ == "true_repeated" and len(fids_list) > 1) else [fids]
             )
@@ -5514,7 +5516,7 @@ class DiverseEnsemble:
                 n_rows=n_rows,
                 n_num=len(nt_num_cols),
                 n_cat=len(nt_cat_cols),
-                is_cuda=is_cuda_dev,
+                is_cuda=is_gpu_dev,
                 default_k_members=self.neural_k,
                 default_hidden_dim=self.neural_hidden_dim,
                 default_max_epochs=self.neural_max_epochs,

@@ -1,5 +1,5 @@
 # coding: utf-8
-"""Thin Python wrapper for native C++/CUDA TabM-mini Periodic-Embedding BatchEnsemble MLP."""
+"""Thin Python wrapper for native C++/CUDA/Metal TabM-mini Periodic-Embedding BatchEnsemble MLP."""
 
 import ctypes
 import operator
@@ -17,7 +17,9 @@ from .rff_kernel import RFFKernelModel
 __all__ = ["NeuralTabularModel"]
 
 _FLC_NT_FIT_CV: Any = None
+_FLC_NT_FIT_CV_EX2: Any = None
 _FLC_NT_PREDICT_EX: Any = None
+_FLC_NT_PREDICT_EX2: Any = None
 _FLC_NT_GET_INFO: Any = None
 _FLC_NT_TO_BYTES: Any = None
 _FLC_NT_FROM_BYTES: Any = None
@@ -51,6 +53,33 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.POINTER(ctypes.c_void_p),  # out_handle
         ctypes.POINTER(ctypes.c_int),  # out_time_limit_reached
     )(("FLC_NeuralTabularFitCVEx", _LIB))
+    _FLC_NT_FIT_CV_EX2 = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # X_num
+        ctypes.c_int64,  # n_rows
+        ctypes.c_int32,  # n_num
+        ctypes.c_void_p,  # X_cat
+        ctypes.c_int32,  # n_cat
+        ctypes.c_void_p,  # y
+        ctypes.c_void_p,  # fold_ids
+        ctypes.c_int32,  # task
+        ctypes.c_int32,  # num_classes
+        ctypes.c_int32,  # k_members
+        ctypes.c_int32,  # hidden_dim
+        ctypes.c_int32,  # max_epochs
+        ctypes.c_int32,  # patience
+        ctypes.c_float,  # learning_rate
+        ctypes.c_float,  # weight_decay
+        ctypes.c_float,  # dropout
+        ctypes.c_uint64,  # seed
+        ctypes.c_int32,  # device_mode
+        ctypes.c_int32,  # num_threads
+        ctypes.c_double,  # time_limit_sec
+        ctypes.c_void_p,  # out_oof
+        ctypes.POINTER(ctypes.c_double),  # out_cv_loss
+        ctypes.POINTER(ctypes.c_void_p),  # out_handle
+        ctypes.POINTER(ctypes.c_int),  # out_time_limit_reached
+    )(("FLC_NeuralTabularFitCVEx2", _LIB))
     _FLC_NT_PREDICT_EX = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # handle
@@ -64,6 +93,19 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_int64,  # out_preds_len
         ctypes.c_void_p,  # out_preds
     )(("FLC_NeuralTabularPredictEx", _LIB))
+    _FLC_NT_PREDICT_EX2 = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_void_p,  # handle
+        ctypes.c_void_p,  # X_num
+        ctypes.c_int64,  # n_rows
+        ctypes.c_int32,  # n_num
+        ctypes.c_void_p,  # X_cat
+        ctypes.c_int32,  # n_cat
+        ctypes.c_int32,  # device_mode
+        ctypes.c_int32,  # num_threads
+        ctypes.c_int64,  # out_preds_len
+        ctypes.c_void_p,  # out_preds
+    )(("FLC_NeuralTabularPredictEx2", _LIB))
     _FLC_NT_GET_INFO = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,  # handle
@@ -96,6 +138,19 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
 
 
 _TASK_CODE_TO_STR = {0: "regression", 1: "binary", 2: "multiclass"}
+
+
+def _nt_device_dispatch(device_type: str) -> tuple[bool, int]:
+    """Return ``(use_ex2, mode_code)`` preserving legacy CUDA fallback while routing Metal/auto via Ex2."""
+    if device_type in ("cuda", "gpu"):
+        return False, 1
+    if device_type == "metal":
+        return True, 2
+    if device_type == "auto":
+        return True, -1
+    if device_type == "cpu":
+        return False, 0
+    raise ValueError(f"device_type must be 'cuda', 'gpu', 'metal', 'auto', or 'cpu', got {device_type!r}")
 
 
 def _validate_cat_codes_int32(X_cat: Any) -> np.ndarray:
@@ -247,8 +302,8 @@ class NeuralTabularModel:
             raise ValueError(f"weight_decay must be finite and >= 0, got {weight_decay!r}")
         if not np.isfinite(dp_f) or not (0.0 <= dp_f <= 0.5):
             raise ValueError(f"dropout must lie in [0.0, 0.5], got {dropout!r}")
-        if device_type not in ("cuda", "gpu", "cpu"):
-            raise ValueError(f"device_type must be 'cuda', 'gpu', or 'cpu', got {device_type!r}")
+        if device_type not in ("cuda", "gpu", "metal", "auto", "cpu"):
+            raise ValueError(f"device_type must be 'cuda', 'gpu', 'metal', 'auto', or 'cpu', got {device_type!r}")
         tl_f = _validate_time_limit_sec(time_limit)
         self.time_limit: Optional[float] = tl_f if time_limit is not None else None
 
@@ -344,11 +399,12 @@ class NeuralTabularModel:
         cat_ptr = (
             ctypes.c_void_p(int(cat_arr.ctypes.data)) if (cat_arr is not None and n_cat > 0) else ctypes.c_void_p(0)
         )
-        use_cuda = 1 if self.device_type in ("cuda", "gpu") else 0
+        use_ex2, dev_code = _nt_device_dispatch(self.device_type)
+        fit_fn = _FLC_NT_FIT_CV_EX2 if use_ex2 else _FLC_NT_FIT_CV
 
         # Build the new native model before touching existing fitted state (failure-atomic & thread-safe).
         _safe_call(
-            _FLC_NT_FIT_CV(
+            fit_fn(
                 num_ptr,
                 ctypes.c_int64(n_rows),
                 ctypes.c_int32(n_num),
@@ -366,7 +422,7 @@ class NeuralTabularModel:
                 ctypes.c_float(self.weight_decay),
                 ctypes.c_float(self.dropout),
                 ctypes.c_uint64(self.seed & 0xFFFFFFFFFFFFFFFF),
-                ctypes.c_int32(use_cuda),
+                ctypes.c_int32(dev_code),
                 ctypes.c_int32(self.num_threads),
                 ctypes.c_double(tl_sec),
                 ctypes.c_void_p(int(out_oof.ctypes.data)),
@@ -436,10 +492,11 @@ class NeuralTabularModel:
                     raise ValueError(f"X_cat rows ({cat_arr.shape[0]}) != X_num rows ({n_rows})")
                 n_rows = cat_arr.shape[0]
 
+            eff_dev = self.device_type if device_type is None else device_type
+            use_ex2, dev_code = _nt_device_dispatch(eff_dev)
+            pred_fn = _FLC_NT_PREDICT_EX2 if use_ex2 else _FLC_NT_PREDICT_EX
             out = np.empty((n_rows, c_out), dtype=np.float64) if c_out > 1 else np.empty(n_rows, dtype=np.float64)
             if n_rows > 0:
-                eff_dev = self.device_type if device_type is None else device_type
-                use_cuda = 1 if eff_dev in ("cuda", "gpu") else 0
                 nt = self.num_threads if num_threads is None else int(num_threads)
                 num_ptr = (
                     ctypes.c_void_p(int(num_arr.ctypes.data))
@@ -452,14 +509,14 @@ class NeuralTabularModel:
                     else ctypes.c_void_p(0)
                 )
                 _safe_call(
-                    _FLC_NT_PREDICT_EX(
+                    pred_fn(
                         self._handle,
                         num_ptr,
                         ctypes.c_int64(n_rows),
                         ctypes.c_int32(f_n_num),
                         cat_ptr,
                         ctypes.c_int32(f_n_cat),
-                        ctypes.c_int32(use_cuda),
+                        ctypes.c_int32(dev_code),
                         ctypes.c_int32(nt),
                         ctypes.c_int64(out.size),
                         ctypes.c_void_p(int(out.ctypes.data)),

@@ -1068,6 +1068,7 @@ set(
       src/io/metal/metal_oblique_transform.mm
       src/io/metal/metal_row_mult.mm
       src/io/metal/metal_tomek_links.mm
+      src/io/metal/metal_neural_tabular.mm
       src/fit_many/metal/metal_fit_many.mm
       src/many_target/metal/metal_many_target.mm
       src/evaluation/metal/metal_group_bootstrap.mm
