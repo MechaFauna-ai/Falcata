@@ -53,8 +53,8 @@ def _float_column(values: Any, name: str, num_rows: Optional[int] = None) -> np.
 
 def _group_column(groups: Any, num_rows: int) -> np.ndarray:
     ids = np.asarray(groups)
-    if ids.dtype.kind == "f" and not hasattr(groups, "dtype"):
-        # NumPy turns a list that mixes integers below and above 2**63 into floats, which would merge groups
+    if ids.dtype.kind in "fUS" and not hasattr(groups, "dtype"):
+        # NumPy may merge the ids of a list: large integers become floats, and 1 and "1" the same string
         ids = np.asarray(groups, dtype=object)
     if ids.shape != (num_rows,):
         raise ValueError(f"groups must have shape ({num_rows},), got {ids.shape}")

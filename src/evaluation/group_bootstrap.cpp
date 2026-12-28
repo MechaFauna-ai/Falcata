@@ -233,6 +233,7 @@ void Summarize(const Input& in, const Grouping& grouping, const Columns& columns
     s.y = y0 + dy / s.w;
     s.a = a0 + da / s.w;
     s.b = b0 + db / s.w;
+    double ry = 0.0, ra = 0.0, rb = 0.0;
     ForEachRow(in, grouping, columns, g, [&](int32_t row, double w) {
       const double ey = columns.y(in.label[row]) - s.y, ea = columns.a(in.pred_a[row]) - s.a,
                    eb = columns.b(in.pred_b[row]) - s.b;
@@ -241,7 +242,16 @@ void Summarize(const Input& in, const Grouping& grouping, const Columns& columns
       s.bb += w * eb * eb;
       s.ya += w * ey * ea;
       s.yb += w * ey * eb;
+      ry += w * ey;
+      ra += w * ea;
+      rb += w * eb;
     });
+    // the means are rounded, so take the moments about the true ones
+    s.yy = std::max(0.0, pooled_pearson::CenteredSum(s.w, ry, ry, s.yy));
+    s.aa = std::max(0.0, pooled_pearson::CenteredSum(s.w, ra, ra, s.aa));
+    s.bb = std::max(0.0, pooled_pearson::CenteredSum(s.w, rb, rb, s.bb));
+    s.ya = pooled_pearson::CenteredSum(s.w, ry, ra, s.ya);
+    s.yb = pooled_pearson::CenteredSum(s.w, ry, rb, s.yb);
   }
   *out = s;
 }
@@ -409,7 +419,7 @@ Scores PointScores(const std::vector<MomentGroup>& groups, Centers* global) {
   const auto first = std::find_if(groups.begin(), groups.end(), [](const MomentGroup& g) { return g.w > 0.0; });
   *global = {first->y, first->a, first->b};
   Scores out;
-  for (int pass = 0; pass < 2; ++pass) {
+  for (int pass = 0; pass < 3; ++pass) {
     double s[MomentGroup::kNumSums] = {};
     for (const auto& group : groups) {
       group.AddTo(*global, s);
@@ -422,10 +432,17 @@ Scores PointScores(const std::vector<MomentGroup>& groups, Centers* global) {
         Log::Fatal("Paired group bootstrap: the Pearson correlation is undefined because prediction %s is constant",
                    s[kAA] == 0.0 ? "A" : "B");
       }
-      *global = {global->y + s[kY] / s[kW], global->a + s[kA] / s[kW], global->b + s[kB] / s[kW]};
     } else {
       out = CorrelationsFromSums(s);
+      if (WellCentered(s)) {
+        break;
+      }
     }
+    *global = {global->y + s[kY] / s[kW], global->a + s[kA] / s[kW], global->b + s[kB] / s[kW]};
+  }
+  if (out.status != Status::kValid) {
+    Log::Fatal("Paired group bootstrap: the Pearson correlation is undefined because the label or a prediction is "
+               "constant up to rounding");
   }
   return out;
 }

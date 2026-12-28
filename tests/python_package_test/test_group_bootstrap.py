@@ -200,6 +200,28 @@ def test_list_of_integers_around_the_signed_limit_keeps_its_groups():
     ids = [1, 2**63, 2**63 + 1]
     result = flc.paired_group_bootstrap([1, 2, 3], [1, 2, 4], [0, 1, 1], ids, device="cpu", num_replicates=20)
     assert result.num_groups == 3
+    with pytest.raises(ValueError, match="missing"):
+        flc.paired_group_bootstrap([1, 2, 3], [1, 2, 4], [0, 1, 1], ["A", np.nan, "nan"], device="cpu")
+    with pytest.raises(TypeError, match="not supported between"):
+        flc.paired_group_bootstrap([1, 2, 3], [1, 2, 4], [0, 1, 1], [1, "1", 2], device="cpu")
+
+
+def test_group_mean_that_is_not_representable():
+    y, groups = np.array([0.0, 1, 0, 0]), [0, 0, 1, 1]
+    a = np.array([1 - 2.0**-53, 1, 0, 0])
+    scores = flc.paired_group_bootstrap(
+        y, a, y, groups, metric="pearson", device="cpu", num_replicates=50, return_replicates=True
+    ).replicate_scores
+    only_first = np.array([(draw(2, 0, r) == 0).all() for r in range(50)])
+    assert only_first.any()
+    np.testing.assert_allclose(scores[only_first], 1)
+
+
+def test_point_score_with_a_far_away_first_row():
+    y = np.array([1, 1e-17, 1e-17])
+    weight = [1e-50, 1, 1]
+    result = flc.paired_group_bootstrap(y, y, y, sample_weight=weight, metric="pearson", device="cpu", num_replicates=9)
+    assert result.score_a == pytest.approx(1)
 
 
 def test_group_ids_of_any_sortable_type():
