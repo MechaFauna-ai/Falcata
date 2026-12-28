@@ -852,9 +852,6 @@ void Config::CheckOOBEarlyStopping() const {
   if (num_gpu > 1) {
     unsupported("num_gpu > 1");
   }
-  if (device_type == std::string("metal")) {
-    unsupported("device_type=metal; use device_type=cpu or cuda");
-  }
   // that rows are left out at all is checked in GBDT::CheckOOBEarlyStopping: a parameter reset parses its keys alone
 }
 
@@ -1722,21 +1719,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     // force row-wise for metal version
     force_col_wise = false;
     force_row_wise = true;
-    if (!cegb_penalty_feature_lazy.empty()) {
-      Log::Fatal("cegb_penalty_feature_lazy is not supported with device_type=\"metal\". "
-                 "Use device_type=\"cpu\", or use cegb_penalty_feature_coupled / cegb_penalty_split instead.");
-    }
-    if (!monotone_constraints.empty()) {
-      if (monotone_constraints_method != std::string("basic")) {
-        Log::Fatal("Metal only supports the \"basic\" monotone_constraints_method. "
-                   "Got \"%s\". Use device_type=cpu for intermediate/advanced methods.",
-                   monotone_constraints_method.c_str());
-      }
-      if (monotone_penalty > 0.0) {
-        Log::Fatal("monotone_penalty is not supported with device_type=metal. "
-                   "Set monotone_penalty=0 or use device_type=cpu.");
-      }
-    }
     if (tree_growth != std::string("leaf_wise") && tree_growth != std::string("oblivious")) {
       Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu, tree_growth=leaf_wise, or tree_growth=oblivious.",
                  tree_growth.c_str());

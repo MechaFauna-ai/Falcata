@@ -277,6 +277,17 @@ void FitOOFNuisanceNative(const float* X,
       pred_rc = FLC_BoosterPredictForMatCUDA(
           booster.handle, X_va.data(), C_API_DTYPE_FLOAT32, n_va, ncol, ncol, 1, 0, nullptr,
           C_API_PREDICT_NORMAL, 0, -1, params_str.c_str(), 0, &out_len, va_preds.data(), nullptr);
+    } else if (use_cuda == static_cast<int32_t>(Falcata::SpecializedDevice::kMetal)) {
+      int has_metal_pred = 0;
+      if (FLC_HasMetalPredictor(&has_metal_pred) == 0 && has_metal_pred != 0) {
+        pred_rc = FLC_BoosterPredictForMatMetal(
+            booster.handle, X_va.data(), C_API_DTYPE_FLOAT32, n_va, ncol, 1,
+            C_API_PREDICT_NORMAL, 0, -1, params_str.c_str(), &out_len, va_preds.data());
+      } else {
+        pred_rc = FLC_BoosterPredictForMat(
+            booster.handle, X_va.data(), C_API_DTYPE_FLOAT32, n_va, ncol, 1,
+            C_API_PREDICT_NORMAL, 0, -1, params_str.c_str(), &out_len, va_preds.data());
+      }
     } else {
       pred_rc = FLC_BoosterPredictForMat(
           booster.handle, X_va.data(), C_API_DTYPE_FLOAT32, n_va, ncol, 1,

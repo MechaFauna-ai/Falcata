@@ -98,6 +98,8 @@ class MetalTreeLearner : public SerialTreeLearner {
 
   void SetNextQuantEfSlot(int slot_id) override { ef_class_override_ = slot_id; }
 
+  const data_size_t* GetLeafDataIndices(int leaf, data_size_t* out_cnt) const override;
+
   /*! \brief Async CompleteDeviceTree job handle (pure C++ header; holds retained MTLCommandBuffer). */
   struct AsyncTreeJob {
     std::unique_ptr<Tree> tree;

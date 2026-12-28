@@ -1066,6 +1066,7 @@ set(
       src/causal/metal/metal_causal_forest.mm
       src/catset/metal/metal_catset_forest.mm
       src/io/metal/metal_oblique_transform.mm
+      src/io/metal/metal_row_mult.mm
       src/io/metal/metal_tomek_links.mm
       src/fit_many/metal/metal_fit_many.mm
       src/many_target/metal/metal_many_target.mm

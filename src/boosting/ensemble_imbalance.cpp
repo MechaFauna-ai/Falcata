@@ -1182,17 +1182,27 @@ std::string ResolveSpecDeviceType(const std::string& effective_device, const std
     return "cpu";
   }
   const std::string tm = get_low("tree_mode");
-  if (!tm.empty() && tm == "vector_leaf") {
-    return "cpu";
-  }
-  const std::string mcm = get_low("monotone_constraints_method");
-  if (!mcm.empty() && mcm != "basic") {
-    return "cpu";
-  }
-  const std::string mp = get_low("monotone_penalty");
-  if (!mp.empty()) {
-    double mp_val = 0.0;
-    if (Common::AtofAndCheck(mp.c_str(), &mp_val) && mp_val > 0.0) {
+  const bool has_custom_sampling =
+      !get_low("split_select_weights").empty() ||
+      !get_low("always_split_variables").empty() ||
+      !get_low("feature_groups").empty() ||
+      !get_low("feature_group_weights").empty();
+  if (has_custom_sampling) {
+    auto is_true = [&](const char* key) -> bool {
+      const std::string v = get_low(key);
+      return v == "true" || v == "1" || v == "yes" || v == "on";
+    };
+    const std::string sa = get_low("split_axis");
+    if (tm == "vector_leaf" ||
+        tg == "oblivious" || tg == "symmetric" || tg == "oblivious_trees" ||
+        is_true("linear_tree") ||
+        sa == "sparse_oblique" ||
+        !get_low("monotone_constraints").empty() ||
+        !get_low("forcedsplits_filename").empty() ||
+        !get_low("interaction_constraints").empty() ||
+        is_true("honest") ||
+        is_true("pgbm_leaf_variance") ||
+        is_true("rf_breiman_leaves")) {
       return "cpu";
     }
   }

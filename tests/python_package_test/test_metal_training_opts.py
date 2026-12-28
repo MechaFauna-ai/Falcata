@@ -379,14 +379,14 @@ def test_metal_monotone_with_bynode_and_quant_renew_leaf():
         else:
             assert float(np.max(diffs_z)) <= 1e-5
 
-    # Unsupported non-basic methods / monotone_penalty continue to fail loudly via config validation
-    for bad_mc in (
+    # Non-basic monotone methods and monotone_penalty run natively on Metal and preserve monotonicity
+    for extra_mc in (
         {"monotone_constraints": mc, "monotone_constraints_method": "intermediate"},
         {"monotone_constraints": mc, "monotone_constraints_method": "advanced"},
         {"monotone_constraints": mc, "monotone_penalty": 1.0},
     ):
-        with pytest.raises(lgb.basic.FalcataError, match="monotone"):
-            _train(X_tr[:500], y_tr[:500], "metal", {"objective": "binary", **bad_mc}, rounds=2)
+        bst_mc = _train(X_tr[:600], y_tr[:600], "metal", {"objective": "binary", **extra_mc}, rounds=8)
+        _assert_monotone_invariant(bst_mc, X_te[:100], mc)
 
 
 @pytest.mark.parametrize("max_depth", [-1, 6])

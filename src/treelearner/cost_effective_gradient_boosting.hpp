@@ -183,7 +183,7 @@ class CostEfficientGradientBoosting {
       // feature to both children, covering exactly the original parent rows.
       for (int leaf : {best_leaf, right_leaf}) {
         data_size_t cnt_leaf_data = 0;
-        auto tmp_idx = tree_learner_->data_partition_->GetIndexOnLeaf(
+        auto tmp_idx = tree_learner_->GetLeafDataIndices(
             leaf, &cnt_leaf_data);
         for (data_size_t i_input = 0; i_input < cnt_leaf_data; ++i_input) {
           int real_idx = tmp_idx[i_input];
@@ -207,7 +207,7 @@ class CostEfficientGradientBoosting {
 
     double total = 0.0f;
     data_size_t cnt_leaf_data = 0;
-    auto tmp_idx = tree_learner_->data_partition_->GetIndexOnLeaf(
+    auto tmp_idx = tree_learner_->GetLeafDataIndices(
         leaf_index, &cnt_leaf_data);
 
     for (data_size_t i_input = 0; i_input < cnt_leaf_data; ++i_input) {

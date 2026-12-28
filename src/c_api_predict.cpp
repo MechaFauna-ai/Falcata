@@ -2514,8 +2514,19 @@ RefitLeaves Booster::PredictRefitLeaves(const void* data, int data_type, int32_t
     return host_leaves;
   }
 #else
+#ifndef USE_METAL
   (void)refit_config;
+#endif  // !USE_METAL
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  if (refit_config.device_type == std::string("metal") && !boosting_->IsLinear() &&
+      Falcata::MetalPredictor::IsAvailable()) {
+    std::vector<int32_t> leaves(num_values);
+    PredictLeafMetal(0, -1, data, data_type, nrow, ncol, is_row_major, config, leaves.data(), &out_len);
+    CHECK_EQ(out_len, static_cast<int64_t>(num_values));
+    return RefitLeaves(leaves.data(), num_data, static_cast<size_t>(num_trees));
+  }
+#endif  // USE_METAL
   std::vector<double> predictions(num_values);
   PredictDenseMat(0, -1, C_API_PREDICT_LEAF_INDEX, data, data_type, nrow, ncol, is_row_major, config,
                   predictions.data(), &out_len);
@@ -2555,7 +2566,7 @@ int32_t Booster::VirtualEnsembleOutputWidth(int virtual_ensembles_count, int pre
 void Booster::PredictVirtualEnsembleMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
                                         int is_row_major, int virtual_ensembles_count, int predict_type,
                                         int start_iteration, int num_iteration, bool raw_score,
-                                        bool use_cuda, bool deterministic, const Config& config,
+                                        int use_cuda, bool deterministic, const Config& config,
                                         int64_t out_capacity, int64_t* out_len, int32_t* out_width,
                                         double* out_result) const {
   if (nrow < 0 || ncol < 0) {
@@ -2611,7 +2622,120 @@ void Booster::PredictVirtualEnsembleMat(const void* data, int data_type, int32_t
     return;
   }
 
-  if (use_cuda) {
+  if (use_cuda == 2) {
+#ifdef USE_METAL
+    if (!Falcata::MetalPredictor::IsAvailable()) {
+      Log::Fatal("Metal virtual ensemble prediction requested, but no usable Metal GPU device was found.");
+    }
+    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+      Log::Fatal("Metal virtual ensemble prediction requires float32 or float64 input");
+    }
+    Config metal_cfg = config;
+    metal_cfg.deterministic = config.deterministic || deterministic;
+    metal_cfg.pred_early_stop = false;
+    const Boosting::VirtualUncertaintyKind uq_kind =
+        Boosting::ResolveVirtualUncertaintyKind(conv, num_output, raw_score);
+    const size_t elem_bytes = (data_type == C_API_DTYPE_FLOAT32) ? sizeof(float) : sizeof(double);
+    const int64_t doubles_per_row_all =
+        static_cast<int64_t>(num_members) * static_cast<int64_t>(num_output);
+    // Bound temporary Metal virtual-ensemble scratch memory to ~32 MiB per row tile.
+    constexpr int64_t kMaxTileDoubles = 4000000LL;
+    const int64_t tile_rows_max = std::max<int64_t>(
+        1, std::min<int64_t>(nrow, kMaxTileDoubles / std::max<int64_t>(1, doubles_per_row_all)));
+    std::vector<double> seg_buf(static_cast<size_t>(tile_rows_max) * static_cast<size_t>(num_output), 0.0);
+    std::vector<double> acc(static_cast<size_t>(tile_rows_max) * static_cast<size_t>(num_output), 0.0);
+    std::vector<double> tile_members;
+    if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+      tile_members.resize(static_cast<size_t>(tile_rows_max) * static_cast<size_t>(doubles_per_row_all), 0.0);
+    }
+    std::vector<uint8_t> tile_x_buf;
+    for (int64_t r0 = 0; r0 < static_cast<int64_t>(nrow); r0 += tile_rows_max) {
+      const int32_t cnt = static_cast<int32_t>(std::min<int64_t>(tile_rows_max, static_cast<int64_t>(nrow) - r0));
+      const void* tile_ptr = nullptr;
+      int tile_rm = is_row_major;
+      if (is_row_major != 0) {
+        tile_ptr = static_cast<const uint8_t*>(data) +
+                   static_cast<size_t>(r0) * static_cast<size_t>(ncol) * elem_bytes;
+      } else if (r0 == 0 && cnt == nrow) {
+        tile_ptr = data;
+      } else {
+        tile_x_buf.resize(static_cast<size_t>(cnt) * static_cast<size_t>(ncol) * elem_bytes);
+        tile_rm = 1;
+        if (data_type == C_API_DTYPE_FLOAT32) {
+          const float* src = static_cast<const float*>(data);
+          float* dst = reinterpret_cast<float*>(tile_x_buf.data());
+          for (int32_t j = 0; j < ncol; ++j) {
+            const float* col = src + static_cast<size_t>(j) * static_cast<size_t>(nrow) + static_cast<size_t>(r0);
+            for (int32_t i = 0; i < cnt; ++i) {
+              dst[static_cast<size_t>(i) * static_cast<size_t>(ncol) + static_cast<size_t>(j)] = col[i];
+            }
+          }
+        } else {
+          const double* src = static_cast<const double*>(data);
+          double* dst = reinterpret_cast<double*>(tile_x_buf.data());
+          for (int32_t j = 0; j < ncol; ++j) {
+            const double* col = src + static_cast<size_t>(j) * static_cast<size_t>(nrow) + static_cast<size_t>(r0);
+            for (int32_t i = 0; i < cnt; ++i) {
+              dst[static_cast<size_t>(i) * static_cast<size_t>(ncol) + static_cast<size_t>(j)] = col[i];
+            }
+          }
+        }
+        tile_ptr = tile_x_buf.data();
+      }
+      std::fill_n(acc.data(), static_cast<size_t>(cnt) * static_cast<size_t>(num_output), 0.0);
+      double* members_base = (predict_type == C_API_VIRTUAL_ENSEMBLE_MEMBERS)
+                                 ? (out_result + static_cast<size_t>(r0) * static_cast<size_t>(width))
+                                 : tile_members.data();
+      int prev_end = 0;
+      for (int m = 0; m < num_members; ++m) {
+        const int seg_end = endpoints[static_cast<size_t>(m)];
+        const int seg_len = seg_end - prev_end;
+        int64_t seg_out_len = 0;
+        if (seg_len > 0) {
+          PredictMetalUnlocked(prev_end, seg_len, C_API_PREDICT_RAW_SCORE, tile_ptr, data_type,
+                               cnt, ncol, tile_rm, metal_cfg, seg_buf.data(), &seg_out_len);
+        } else {
+          std::fill_n(seg_buf.data(), static_cast<size_t>(cnt) * static_cast<size_t>(num_output), 0.0);
+        }
+        Boosting::PredictRange prefix_range;
+        prefix_range.start_iteration = 0;
+        prefix_range.num_iteration = seg_end;
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+        for (int32_t i = 0; i < cnt; ++i) {
+          const size_t base = static_cast<size_t>(i) * static_cast<size_t>(num_output);
+          double* dst_m = members_base +
+                          (static_cast<size_t>(i) * static_cast<size_t>(num_members) + static_cast<size_t>(m)) *
+                              static_cast<size_t>(num_output);
+          for (int c = 0; c < num_output; ++c) {
+            acc[base + static_cast<size_t>(c)] += seg_buf[base + static_cast<size_t>(c)];
+            dst_m[c] = acc[base + static_cast<size_t>(c)];
+          }
+          if (!raw_score) {
+            boosting_->ConvertRawToPrediction(dst_m, prefix_range);
+          }
+        }
+        prev_end = seg_end;
+      }
+      if (predict_type != C_API_VIRTUAL_ENSEMBLE_MEMBERS) {
+        #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+        for (int32_t i = 0; i < cnt; ++i) {
+          const double* row_m =
+              tile_members.data() +
+              static_cast<size_t>(i) * static_cast<size_t>(doubles_per_row_all);
+          double* out_row = out_result + static_cast<size_t>(r0 + i) * static_cast<size_t>(width);
+          Boosting::AggregateVirtualEnsembleRow(row_m, num_members, num_output, uq_kind, out_row);
+        }
+      }
+    }
+    *out_len = static_cast<int64_t>(nrow) * static_cast<int64_t>(width);
+    return;
+#else
+    (void)deterministic;
+    Log::Fatal("Metal virtual ensemble prediction requires a Metal build of Falcata");
+#endif  // USE_METAL
+  }
+
+  if (use_cuda != 0) {
 #ifdef USE_CUDA
     if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
       Log::Fatal("CUDA virtual ensemble prediction requires float32 or float64 input");
@@ -2716,7 +2840,7 @@ void Booster::PredictVirtualEnsembleMat(const void* data, int data_type, int32_t
 void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int32_t ncol,
                              int is_row_major, int start_iteration, int num_iteration,
                              const double* tree_correlation, const double* init_var, bool raw_score,
-                             bool use_cuda, const Config& config,
+                             int use_cuda, const Config& config,
                              int64_t out_capacity, int64_t* out_len, double* out_result) const {
   if (nrow < 0 || ncol < 0) {
     Log::Fatal("FLC_BoosterPredictPGBMForMat: negative shape (%d rows, %d columns)", nrow, ncol);
@@ -2769,7 +2893,103 @@ void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int3
     return;
   }
 
-  if (use_cuda) {
+  if (use_cuda == 2) {
+#ifdef USE_METAL
+    if (!Falcata::MetalPredictor::IsAvailable()) {
+      Log::Fatal("Metal PGBM prediction requested, but no usable Metal GPU device was found.");
+    }
+    if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+      Log::Fatal("Metal PGBM prediction requires float32 or float64 input");
+    }
+    const int num_trees = range.num_iteration;
+    const Boosting::OutputConversion conv =
+        raw_score ? Boosting::OutputConversion{Boosting::OutputConversion::kNone, 1.0, 0}
+                  : boosting_->DescribeOutputConversion(range);
+    if (num_trees == 0) {
+      double mu = 0.0;
+      double var = resolved_init_var;
+      if (!raw_score) {
+        Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+      }
+      for (int32_t i = 0; i < nrow; ++i) {
+        out_result[static_cast<size_t>(i) * 2] = mu;
+        out_result[static_cast<size_t>(i) * 2 + 1] = var;
+      }
+      *out_len = required;
+      return;
+    }
+    std::vector<int64_t> leaf_offsets;
+    std::vector<double> leaf_values;
+    std::vector<double> leaf_vars;
+    boosting_->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
+                                  &leaf_offsets, &leaf_values, &leaf_vars);
+    const int32_t chunk_rows = static_cast<int32_t>(
+        std::max<int64_t>(1, std::min<int64_t>(nrow, 16000000LL / std::max<int64_t>(1, num_trees))));
+    std::vector<int32_t> leaf_buf(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_trees));
+    const size_t elem_bytes = (data_type == C_API_DTYPE_FLOAT32) ? sizeof(float) : sizeof(double);
+    std::vector<uint8_t> tile_buf;
+    for (int64_t r0 = 0; r0 < static_cast<int64_t>(nrow); r0 += chunk_rows) {
+      const int32_t cnt = static_cast<int32_t>(std::min<int64_t>(chunk_rows, static_cast<int64_t>(nrow) - r0));
+      const void* tile_ptr = nullptr;
+      int tile_row_major = is_row_major;
+      if (is_row_major != 0) {
+        tile_ptr = static_cast<const uint8_t*>(data) +
+                   static_cast<size_t>(r0) * static_cast<size_t>(ncol) * elem_bytes;
+      } else if (r0 == 0 && cnt == nrow) {
+        tile_ptr = data;
+      } else {
+        tile_buf.resize(static_cast<size_t>(cnt) * static_cast<size_t>(ncol) * elem_bytes);
+        tile_row_major = 1;
+        if (data_type == C_API_DTYPE_FLOAT32) {
+          const float* src = static_cast<const float*>(data);
+          float* dst = reinterpret_cast<float*>(tile_buf.data());
+          for (int32_t j = 0; j < ncol; ++j) {
+            const float* col = src + static_cast<size_t>(j) * static_cast<size_t>(nrow) + static_cast<size_t>(r0);
+            for (int32_t i = 0; i < cnt; ++i) {
+              dst[static_cast<size_t>(i) * static_cast<size_t>(ncol) + static_cast<size_t>(j)] = col[i];
+            }
+          }
+        } else {
+          const double* src = static_cast<const double*>(data);
+          double* dst = reinterpret_cast<double*>(tile_buf.data());
+          for (int32_t j = 0; j < ncol; ++j) {
+            const double* col = src + static_cast<size_t>(j) * static_cast<size_t>(nrow) + static_cast<size_t>(r0);
+            for (int32_t i = 0; i < cnt; ++i) {
+              dst[static_cast<size_t>(i) * static_cast<size_t>(ncol) + static_cast<size_t>(j)] = col[i];
+            }
+          }
+        }
+        tile_ptr = tile_buf.data();
+      }
+      int64_t leaf_len = 0;
+      PredictLeafMetalUnlocked(range.start_iteration, range.num_iteration,
+                               tile_ptr, data_type, cnt, ncol, tile_row_major, config,
+                               leaf_buf.data(), &leaf_len);
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (int32_t i = 0; i < cnt; ++i) {
+        const int32_t* row_l = leaf_buf.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+        double mu = 0.0;
+        double var = resolved_init_var;
+        for (int t = 0; t < num_trees; ++t) {
+          const int64_t idx = leaf_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+          mu += leaf_values[static_cast<size_t>(idx)];
+          var = Boosting::PropagatePGBMVarianceStep(var, leaf_vars[static_cast<size_t>(idx)], resolved_corr);
+        }
+        if (!raw_score) {
+          Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+        }
+        out_result[static_cast<size_t>(r0 + i) * 2] = mu;
+        out_result[static_cast<size_t>(r0 + i) * 2 + 1] = var;
+      }
+    }
+    *out_len = required;
+    return;
+#else
+    Log::Fatal("Metal PGBM prediction requires a Metal build of Falcata");
+#endif  // USE_METAL
+  }
+
+  if (use_cuda != 0) {
 #ifdef USE_CUDA
     if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
       Log::Fatal("CUDA PGBM prediction requires float32 or float64 input");
@@ -2846,7 +3066,7 @@ void Booster::PredictPGBMMat(const void* data, int data_type, int32_t nrow, int3
 void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32_t ncol,
                             int is_row_major, const double* label, const double* weight,
                             int start_iteration, int num_iteration, const double* init_var,
-                            bool raw_score, bool use_cuda, bool update_booster, const Config& config,
+                            bool raw_score, int use_cuda, bool update_booster, const Config& config,
                             double* out_tree_correlation, double* out_best_nll) {
   if (nrow <= 0 || ncol < 0) {
     Log::Fatal("FLC_BoosterCalibratePGBM: invalid shape (%d rows, %d columns); nrow must be > 0", nrow, ncol);
@@ -2938,6 +3158,7 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
       const int n_threads = OMP_NUM_THREADS();
 
       std::function<double(double)> eval_nll;
+      std::function<void(const double*, int, double*)> eval_nll_batch;
       std::vector<int32_t> leaf_indices;
       std::vector<int64_t> leaf_offsets;
       std::vector<double> leaf_values;
@@ -2949,7 +3170,22 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
         boosting_->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
                                       &leaf_offsets, &leaf_values, &leaf_vars);
         leaf_indices.resize(static_cast<size_t>(leaf_entries));
-        if (use_cuda) {
+        if (use_cuda == 2) {
+#ifdef USE_METAL
+          if (!Falcata::MetalPredictor::IsAvailable()) {
+            Log::Fatal("Metal PGBM calibration requested, but no usable Metal GPU device was found.");
+          }
+          if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+            Log::Fatal("Metal PGBM calibration requires float32 or float64 input");
+          }
+          int64_t leaf_len = 0;
+          PredictLeafMetalUnlocked(range.start_iteration, range.num_iteration,
+                                   data, data_type, nrow, ncol, is_row_major, config,
+                                   leaf_indices.data(), &leaf_len);
+#else
+          Log::Fatal("Metal PGBM calibration requires a Metal build of Falcata");
+#endif  // USE_METAL
+        } else if (use_cuda != 0) {
 #ifdef USE_CUDA
           if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
             Log::Fatal("CUDA PGBM calibration requires float32 or float64 input");
@@ -3045,8 +3281,120 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
         };
       } else {
         fallback_preds.resize(static_cast<size_t>(nrow) * 2);
+#ifdef USE_METAL
+        std::vector<int64_t> fb_offsets;
+        std::vector<double> fb_vals;
+        std::vector<double> fb_vars;
+        if (use_cuda == 2) {
+          if (!Falcata::MetalPredictor::IsAvailable()) {
+            Log::Fatal("Metal PGBM calibration requested, but no usable Metal GPU device was found.");
+          }
+          if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
+            Log::Fatal("Metal PGBM calibration requires float32 or float64 input");
+          }
+          boosting_->PackPGBMLeafTables(range.start_iteration, range.num_iteration,
+                                        &fb_offsets, &fb_vals, &fb_vars);
+        }
+        auto eval_metal_rho_batch = [&](const double* rhos, int n_rhos, double* out_nlls) {
+          std::fill_n(out_nlls, n_rhos, 0.0);
+          const int64_t chunk_rows =
+              std::max<int64_t>(1, std::min<int64_t>(nrow, 16000000LL / std::max<int64_t>(1, num_trees)));
+          std::vector<int32_t> chunk_leaves(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_trees));
+          const size_t elem_bytes = (data_type == C_API_DTYPE_FLOAT32) ? sizeof(float) : sizeof(double);
+          std::vector<uint8_t> tile_buf;
+          const int n_threads = OMP_NUM_THREADS();
+          std::vector<double> thread_sums(static_cast<size_t>(n_threads) * static_cast<size_t>(n_rhos), 0.0);
+          for (int64_t r0 = 0; r0 < static_cast<int64_t>(nrow); r0 += chunk_rows) {
+            const int32_t cnt = static_cast<int32_t>(std::min<int64_t>(chunk_rows, static_cast<int64_t>(nrow) - r0));
+            const void* tile_ptr = nullptr;
+            int tile_rm = is_row_major;
+            if (is_row_major != 0) {
+              tile_ptr = static_cast<const uint8_t*>(data) +
+                         static_cast<size_t>(r0) * static_cast<size_t>(ncol) * elem_bytes;
+            } else {
+              tile_buf.resize(static_cast<size_t>(cnt) * static_cast<size_t>(ncol) * elem_bytes);
+              tile_rm = 1;
+              if (data_type == C_API_DTYPE_FLOAT32) {
+                const float* src = static_cast<const float*>(data);
+                float* dst = reinterpret_cast<float*>(tile_buf.data());
+                for (int32_t j = 0; j < ncol; ++j) {
+                  const float* col = src + static_cast<size_t>(j) * static_cast<size_t>(nrow) + static_cast<size_t>(r0);
+                  for (int32_t i = 0; i < cnt; ++i) {
+                    dst[static_cast<size_t>(i) * static_cast<size_t>(ncol) + static_cast<size_t>(j)] = col[i];
+                  }
+                }
+              } else {
+                const double* src = static_cast<const double*>(data);
+                double* dst = reinterpret_cast<double*>(tile_buf.data());
+                for (int32_t j = 0; j < ncol; ++j) {
+                  const double* col = src + static_cast<size_t>(j) * static_cast<size_t>(nrow) + static_cast<size_t>(r0);
+                  for (int32_t i = 0; i < cnt; ++i) {
+                    dst[static_cast<size_t>(i) * static_cast<size_t>(ncol) + static_cast<size_t>(j)] = col[i];
+                  }
+                }
+              }
+              tile_ptr = tile_buf.data();
+            }
+            int64_t ll = 0;
+            PredictLeafMetalUnlocked(range.start_iteration, range.num_iteration,
+                                     tile_ptr, data_type, cnt, ncol, tile_rm, config,
+                                     chunk_leaves.data(), &ll);
+            #pragma omp parallel num_threads(n_threads)
+            {
+              const int tid = omp_get_thread_num();
+              double* t_acc = thread_sums.data() + static_cast<size_t>(tid) * static_cast<size_t>(n_rhos);
+              #pragma omp for schedule(static)
+              for (int32_t i = 0; i < cnt; ++i) {
+                const int32_t* row_l = chunk_leaves.data() + static_cast<size_t>(i) * static_cast<size_t>(num_trees);
+                double raw_mu = 0.0;
+                for (int t = 0; t < num_trees; ++t) {
+                  const int64_t idx = fb_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+                  raw_mu += fb_vals[static_cast<size_t>(idx)];
+                }
+                const double y_i = label[r0 + i];
+                const double w_i = (weight != nullptr) ? weight[r0 + i] : 1.0;
+                for (int k = 0; k < n_rhos; ++k) {
+                  double mu = raw_mu;
+                  double var = resolved_init_var;
+                  const double rho_k = rhos[k];
+                  for (int t = 0; t < num_trees; ++t) {
+                    const int64_t idx = fb_offsets[static_cast<size_t>(t)] + static_cast<int64_t>(row_l[t]);
+                    var = Boosting::PropagatePGBMVarianceStep(var, fb_vars[static_cast<size_t>(idx)], rho_k);
+                  }
+                  if (!raw_score) {
+                    Boosting::ApplyPGBMOutputConversion(conv, &mu, &var);
+                  }
+                  const double v_eff = std::max(var, kVarFloor);
+                  const double diff = y_i - mu;
+                  t_acc[k] += w_i * 0.5 * (kLog2Pi + std::log(v_eff) + (diff * diff) / v_eff);
+                }
+              }
+            }
+          }
+          for (int tid = 0; tid < n_threads; ++tid) {
+            const double* t_acc = thread_sums.data() + static_cast<size_t>(tid) * static_cast<size_t>(n_rhos);
+            for (int k = 0; k < n_rhos; ++k) {
+              out_nlls[k] += t_acc[k];
+            }
+          }
+          for (int k = 0; k < n_rhos; ++k) {
+            out_nlls[k] /= total_weight;
+          }
+        };
+        if (use_cuda == 2) {
+          eval_nll_batch = eval_metal_rho_batch;
+        }
+#endif  // USE_METAL
         eval_nll = [&](double rho) -> double {
-          if (use_cuda) {
+          if (use_cuda == 2) {
+#ifdef USE_METAL
+            double single_nll = 0.0;
+            eval_metal_rho_batch(&rho, 1, &single_nll);
+            return single_nll;
+#else
+            Log::Fatal("Metal PGBM calibration requires a Metal build of Falcata");
+#endif  // USE_METAL
+          } else if (use_cuda != 0) {
 #ifdef USE_CUDA
             CUDAPredictRequest req;
             req.data = data;
@@ -3124,9 +3472,21 @@ void Booster::CalibratePGBM(const void* data, int data_type, int32_t nrow, int32
       if (!(num_trees == 1 && resolved_init_var == 0.0)) {
         int best_idx = 0;
         double grid_best_nll = std::numeric_limits<double>::infinity();
+        double grid_rhos[kGridN];
+        double grid_nlls[kGridN];
         for (int k = 0; k < kGridN; ++k) {
-          const double rho = kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(k) / static_cast<double>(kGridN - 1);
-          const double nll = eval_nll(rho);
+          grid_rhos[k] = kRhoMin + (kRhoMax - kRhoMin) * static_cast<double>(k) / static_cast<double>(kGridN - 1);
+        }
+        if (eval_nll_batch) {
+          eval_nll_batch(grid_rhos, kGridN, grid_nlls);
+        } else {
+          for (int k = 0; k < kGridN; ++k) {
+            grid_nlls[k] = eval_nll(grid_rhos[k]);
+          }
+        }
+        for (int k = 0; k < kGridN; ++k) {
+          const double rho = grid_rhos[k];
+          const double nll = grid_nlls[k];
           if (nll < grid_best_nll) {
             grid_best_nll = nll;
             best_idx = k;
@@ -5337,11 +5697,10 @@ void Booster::PredictMetal(int start_iteration, int num_iteration, int predict_t
                        nrow, ncol, is_row_major, config, out_result, out_len, out_stats);
 }
 
-void Booster::PredictLeafMetal(int start_iteration, int num_iteration,
-                               const void* data, int data_type, int32_t nrow, int32_t ncol,
-                               int is_row_major, const Config& config, int32_t* out_result,
-                               int64_t* out_len) const {
-  SHARED_LOCK(mutex_);
+void Booster::PredictLeafMetalUnlocked(int start_iteration, int num_iteration,
+                                       const void* data, int data_type, int32_t nrow, int32_t ncol,
+                                       int is_row_major, const Config& config, int32_t* out_result,
+                                       int64_t* out_len) const {
   CheckDensePredictInput(data_type, ncol);
   CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
   if (nrow <= 0) {
@@ -5378,6 +5737,15 @@ void Booster::PredictLeafMetal(int start_iteration, int num_iteration,
     out_result[i] = static_cast<int32_t>(tmp[static_cast<size_t>(i)]);
   }
   *out_len = tmp_len;
+}
+
+void Booster::PredictLeafMetal(int start_iteration, int num_iteration,
+                               const void* data, int data_type, int32_t nrow, int32_t ncol,
+                               int is_row_major, const Config& config, int32_t* out_result,
+                               int64_t* out_len) const {
+  SHARED_LOCK(mutex_);
+  PredictLeafMetalUnlocked(start_iteration, num_iteration, data, data_type, nrow, ncol,
+                           is_row_major, config, out_result, out_len);
 }
 
 void Booster::PredictCSRMetal(int start_iteration, int num_iteration, int predict_type,
@@ -6382,7 +6750,42 @@ int FLC_BoosterPredictVirtualEnsembleForMat(BoosterHandle handle,
   ref_booster->PredictVirtualEnsembleMat(
       data, data_type, nrow, ncol, is_row_major,
       virtual_ensembles_count, predict_type, start_iteration, num_iteration,
-      raw_score != 0, use_cuda != 0, deterministic != 0, config,
+      raw_score != 0, use_cuda != 0 ? 1 : 0, deterministic != 0, config,
+      out_capacity, out_len, out_width, out_result);
+  API_END();
+}
+
+int FLC_BoosterPredictVirtualEnsembleForMatEx(BoosterHandle handle,
+                                               const void* data,
+                                               int data_type,
+                                               int32_t nrow,
+                                               int32_t ncol,
+                                               int is_row_major,
+                                               int virtual_ensembles_count,
+                                               int predict_type,
+                                               int start_iteration,
+                                               int num_iteration,
+                                               int raw_score,
+                                               int device_mode,
+                                               int deterministic,
+                                               const char* parameter,
+                                               int64_t out_capacity,
+                                               int64_t* out_len,
+                                               int32_t* out_width,
+                                               double* out_result) {
+  API_BEGIN();
+  if (device_mode < 0 || device_mode > 2) {
+    Log::Fatal("FLC_BoosterPredictVirtualEnsembleForMatEx: invalid device_mode %d (expected 0=CPU, 1=CUDA, 2=Metal)",
+               device_mode);
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictVirtualEnsembleMat(
+      data, data_type, nrow, ncol, is_row_major,
+      virtual_ensembles_count, predict_type, start_iteration, num_iteration,
+      raw_score != 0, device_mode, deterministic != 0, config,
       out_capacity, out_len, out_width, out_result);
   API_END();
 }
@@ -6414,7 +6817,43 @@ int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
   ref_booster->PredictPGBMMat(
       data, data_type, nrow, ncol, is_row_major,
       start_iteration, num_iteration, tree_correlation, init_var,
-      raw_score != 0, use_cuda != 0, config,
+      raw_score != 0, use_cuda != 0 ? 1 : 0, config,
+      out_capacity, out_len, out_result);
+  API_END();
+}
+
+int FLC_BoosterPredictPGBMForMatEx(BoosterHandle handle,
+                                   const void* data,
+                                   int data_type,
+                                   int32_t nrow,
+                                   int32_t ncol,
+                                   int is_row_major,
+                                   int start_iteration,
+                                   int num_iteration,
+                                   const double* tree_correlation,
+                                   const double* init_var,
+                                   int raw_score,
+                                   int device_mode,
+                                   const char* parameter,
+                                   int64_t out_capacity,
+                                   int64_t* out_len,
+                                   double* out_result) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMatEx: handle must be non-null");
+  }
+  if (device_mode < 0 || device_mode > 2) {
+    Log::Fatal("FLC_BoosterPredictPGBMForMatEx: invalid device_mode %d (expected 0=CPU, 1=CUDA, 2=Metal)",
+               device_mode);
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->PredictPGBMMat(
+      data, data_type, nrow, ncol, is_row_major,
+      start_iteration, num_iteration, tree_correlation, init_var,
+      raw_score != 0, device_mode, config,
       out_capacity, out_len, out_result);
   API_END();
 }
@@ -6642,7 +7081,44 @@ int FLC_BoosterCalibratePGBM(BoosterHandle handle,
   ref_booster->CalibratePGBM(
       data, data_type, nrow, ncol, is_row_major, label, weight,
       start_iteration, num_iteration, init_var,
-      raw_score != 0, use_cuda != 0, update_booster != 0, config,
+      raw_score != 0, use_cuda != 0 ? 1 : 0, update_booster != 0, config,
+      out_tree_correlation, out_best_nll);
+  API_END();
+}
+
+int FLC_BoosterCalibratePGBMEx(BoosterHandle handle,
+                               const void* data,
+                               int data_type,
+                               int32_t nrow,
+                               int32_t ncol,
+                               int is_row_major,
+                               const double* label,
+                               const double* weight,
+                               int start_iteration,
+                               int num_iteration,
+                               const double* init_var,
+                               int raw_score,
+                               int device_mode,
+                               int update_booster,
+                               const char* parameter,
+                               double* out_tree_correlation,
+                               double* out_best_nll) {
+  API_BEGIN();
+  if (handle == nullptr) {
+    Log::Fatal("FLC_BoosterCalibratePGBMEx: handle must be non-null");
+  }
+  if (device_mode < 0 || device_mode > 2) {
+    Log::Fatal("FLC_BoosterCalibratePGBMEx: invalid device_mode %d (expected 0=CPU, 1=CUDA, 2=Metal)",
+               device_mode);
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  ref_booster->CalibratePGBM(
+      data, data_type, nrow, ncol, is_row_major, label, weight,
+      start_iteration, num_iteration, init_var,
+      raw_score != 0, device_mode, update_booster != 0, config,
       out_tree_correlation, out_best_nll);
   API_END();
 }

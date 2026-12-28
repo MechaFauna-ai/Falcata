@@ -3111,7 +3111,7 @@ class DiverseEnsemble:
                 stacklevel=3,
             )
             return None, None
-        dev = "cpu" if _resolve_diverse_device_type(self.device_type) in ("cpu", "metal") else "auto"
+        dev = "cpu" if _resolve_diverse_device_type(self.device_type) == "cpu" else "auto"
         keep, exempt, _, _ = find_tomek_links_cv(
             X_num, y_arr, fold_ids, standardize=True, remove="majority", device=dev
         )
@@ -4849,7 +4849,7 @@ class DiverseEnsemble:
                 nl_tomek_keeps: Optional[List[Optional[np.ndarray]]] = None
                 nl_tomek_exempts: Optional[List[Optional[np.ndarray]]] = None
                 nl_tomek_x: Optional[np.ndarray] = None
-                nl_tomek_dev = 1 if _resolve_diverse_device_type(self.device_type) in ("cpu", "metal") else 0
+                nl_tomek_dev = 1 if _resolve_diverse_device_type(self.device_type) == "cpu" else 0
                 if any(self.specs_[si].tomek for si in non_linear_indices):
                     if fids_list[0] is fids and cached_s1_tomek is not None:
                         tk0, te0 = cached_s1_tomek

@@ -9789,7 +9789,7 @@ class Booster:
         validate_features : bool, optional (default=False)
             If True and ``data`` is a pandas DataFrame, verify feature names match training.
         device : str or None, optional (default=None)
-            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None`` (auto-routes like :meth:`predict`).
+            ``"cpu"``, ``"cuda"``/``"gpu"``, ``"metal"``, or ``None`` (auto-routes like :meth:`predict`).
         deterministic : bool or None, optional (default=None)
             When predicting on CUDA, forces exact tree-order summation (defaults to True under ``device=None``,
             False under explicit ``device="cuda"``).
@@ -9838,16 +9838,16 @@ class Booster:
             device = None
         if device == "cpu":
             chosen = "cpu"
-        elif device is None and not self._trained_on_cuda():
+        elif device is None and not (self._trained_on_cuda() or self._trained_on_metal()):
             chosen = "cpu"
         else:
             chosen = self._predict_device(mat, device, kwargs, False, 0, num_iteration, _C_API_PREDICT_RAW_SCORE)
-        use_cuda = chosen == "cuda"
+        device_code = 2 if chosen == "metal" else (1 if chosen == "cuda" else 0)
         if deterministic is None:
-            deterministic = device is None if use_cuda else False
+            deterministic = device is None if device_code != 0 else False
 
         if mat.dtype not in (np.float32, np.float64):
-            mat = mat.astype(np.float32 if use_cuda else np.float64, copy=False)
+            mat = mat.astype(np.float32 if device_code != 0 else np.float64, copy=False)
         if not (mat.flags.c_contiguous or mat.flags.f_contiguous):
             mat = np.ascontiguousarray(mat)
 
@@ -9874,7 +9874,7 @@ class Booster:
         out_len = ctypes.c_int64(0)
         out_width = ctypes.c_int32(0)
         _safe_call(
-            _LIB.FLC_BoosterPredictVirtualEnsembleForMat(
+            _LIB.FLC_BoosterPredictVirtualEnsembleForMatEx(
                 self._handle,
                 ptr_data,
                 ctypes.c_int(type_ptr_data),
@@ -9886,7 +9886,7 @@ class Booster:
                 ctypes.c_int(start_iteration),
                 ctypes.c_int(num_iteration),
                 ctypes.c_int(1 if raw_score else 0),
-                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(device_code),
                 ctypes.c_int(1 if deterministic else 0),
                 param_str,
                 ctypes.c_int64(out_preds.size),
@@ -9912,7 +9912,7 @@ class Booster:
         start_iteration: int,
         num_iteration: int,
         kwargs: Dict[str, Any],
-    ) -> Tuple[np.ndarray, bool]:
+    ) -> Tuple[np.ndarray, int]:
         if isinstance(data, pd_DataFrame):
             if validate_features:
                 _validate_dataframe_feature_names(self._handle, data)
@@ -9939,18 +9939,18 @@ class Booster:
             device = None
         if device == "cpu":
             chosen = "cpu"
-        elif device is None and not self._trained_on_cuda():
+        elif device is None and not (self._trained_on_cuda() or self._trained_on_metal()):
             chosen = "cpu"
         else:
             chosen = self._predict_device(
                 mat, device, kwargs, False, start_iteration, num_iteration, _C_API_PREDICT_LEAF_INDEX
             )
-        use_cuda = chosen == "cuda"
+        device_code = 2 if chosen == "metal" else (1 if chosen == "cuda" else 0)
         if mat.dtype not in (np.float32, np.float64):
-            mat = mat.astype(np.float32 if use_cuda else np.float64, copy=False)
+            mat = mat.astype(np.float32 if device_code != 0 else np.float64, copy=False)
         if not (mat.flags.c_contiguous or mat.flags.f_contiguous):
             mat = np.ascontiguousarray(mat)
-        return mat, use_cuda
+        return mat, device_code
 
     def predict_pgbm(
         self,
@@ -9992,7 +9992,7 @@ class Booster:
         validate_features : bool, optional (default=False)
             If True and ``data`` is a pandas DataFrame, verify feature names match training.
         device : str or None, optional (default=None)
-            ``"cpu"``, ``"cuda"``/``"gpu"``, or ``None`` (auto-routes like :meth:`predict`).
+            ``"cpu"``, ``"cuda"``/``"gpu"``, ``"metal"``, or ``None`` (auto-routes like :meth:`predict`).
         **kwargs
             Additional prediction parameters (e.g. ``num_threads``, ``gpu_device_id``).
 
@@ -10022,7 +10022,7 @@ class Booster:
             iv_c = ctypes.c_double(iv)
             iv_ptr = ctypes.byref(iv_c)
 
-        mat, use_cuda = self._prepare_pgbm_matrix(
+        mat, device_code = self._prepare_pgbm_matrix(
             data, validate_features, device, start_iteration, num_iteration, kwargs
         )
         nrow, ncol = mat.shape
@@ -10034,7 +10034,7 @@ class Booster:
         out_buf = np.empty(nrow * 2, dtype=np.float64)
         out_len = ctypes.c_int64(0)
         _safe_call(
-            _LIB.FLC_BoosterPredictPGBMForMat(
+            _LIB.FLC_BoosterPredictPGBMForMatEx(
                 self._handle,
                 ptr_data,
                 ctypes.c_int(type_ptr_data),
@@ -10046,7 +10046,7 @@ class Booster:
                 tc_ptr,
                 iv_ptr,
                 ctypes.c_int(1 if raw_score else 0),
-                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(device_code),
                 param_str,
                 ctypes.c_int64(out_buf.size),
                 ctypes.byref(out_len),
@@ -10210,7 +10210,7 @@ class Booster:
             iv_c = ctypes.c_double(iv)
             iv_ptr = ctypes.byref(iv_c)
 
-        mat, use_cuda = self._prepare_pgbm_matrix(
+        mat, device_code = self._prepare_pgbm_matrix(
             data, validate_features, device, start_iteration, num_iteration, kwargs
         )
         nrow, ncol = mat.shape
@@ -10232,7 +10232,7 @@ class Booster:
         out_corr = ctypes.c_double(0.0)
         out_nll = ctypes.c_double(0.0)
         _safe_call(
-            _LIB.FLC_BoosterCalibratePGBM(
+            _LIB.FLC_BoosterCalibratePGBMEx(
                 self._handle,
                 ptr_data,
                 ctypes.c_int(type_ptr_data),
@@ -10245,7 +10245,7 @@ class Booster:
                 ctypes.c_int(num_iteration),
                 iv_ptr,
                 ctypes.c_int(1 if raw_score else 0),
-                ctypes.c_int(1 if use_cuda else 0),
+                ctypes.c_int(device_code),
                 ctypes.c_int(1 if update_booster else 0),
                 param_str,
                 ctypes.byref(out_corr),

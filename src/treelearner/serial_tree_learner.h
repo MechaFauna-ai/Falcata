@@ -97,6 +97,10 @@ class SerialTreeLearner: public TreeLearner {
     }
   }
 
+  virtual const data_size_t* GetLeafDataIndices(int leaf, data_size_t* out_cnt) const {
+    return data_partition_->GetIndexOnLeaf(leaf, out_cnt);
+  }
+
   Tree* Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) override;
 
   Tree* FitByExistingTree(const Tree* old_tree, const score_t* gradients, const score_t* hessians) const override;

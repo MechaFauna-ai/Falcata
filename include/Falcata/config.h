@@ -592,7 +592,7 @@ struct Config {
   // desc = ``multi_regression`` and ``multi_label`` stop each target on its own: a stopped target gets one-leaf trees with value 0 from there on and costs no training time; training ends when every target has stopped
   // desc = the trees of the last window are kept, as in GRNBoost2; the usual settings there are ``learning_rate=0.01``, a high ``num_iterations`` and a window of ``25``
   // desc = needs ``boosting=gbdt``, ``data_sample_strategy=bagging``, ``bagging_freq > 0`` and a bagging fraction below ``1.0`` (with ``pos_bagging_fraction`` / ``neg_bagging_fraction``: both), and one of the objectives ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``negative_binomial``, ``binary``, ``cross_entropy``, ``cross_entropy_lambda``, ``multi_regression`` or ``multi_label``
-  // desc = not supported with custom objectives, ``tree_mode=vector_leaf``, ``nesterov``, ``model_shrink_rate > 0``, ``row_mult``, ``num_gpu > 1`` or ``device_type=metal``
+  // desc = not supported with custom objectives, ``tree_mode=vector_leaf``, ``nesterov``, ``model_shrink_rate > 0``, ``row_mult`` or ``num_gpu > 1``
   // desc = can be combined with ``early_stopping_round``: whichever fires first ends the training. The value is written to model files only when above ``0``
   // [no-save]
   int oob_early_stopping_window = 0;

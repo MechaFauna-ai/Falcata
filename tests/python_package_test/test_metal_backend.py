@@ -462,18 +462,22 @@ def test_metal_renew_tree_output_objectives_and_breiman_rf() -> None:
     assert abs(auc_m - auc_c) < 0.02
 
 
-def test_metal_unsupported_modes_error_cleanly() -> None:
-    """Unsupported tree modes must fail loudly instead of silently ignoring options."""
+def test_metal_monotone_methods_penalty_and_cegb_lazy_parity() -> None:
+    """Non-basic monotone methods, monotone_penalty, and cegb_penalty_feature_lazy run natively on Metal."""
     rng = np.random.default_rng(13)
-    X = rng.normal(size=(500, 4)).astype(np.float32)
-    y = X[:, 0] + 0.1 * rng.normal(size=500)
-    for bad_params in (
-        {"monotone_constraints": [1, 0, 0, 0], "monotone_constraints_method": "intermediate"},
-        {"monotone_constraints": [1, 0, 0, 0], "monotone_penalty": 1.0},
-        {"cegb_penalty_feature_lazy": [1.0, 0.0, 0.0, 0.0]},
+    X = rng.normal(size=(600, 4)).astype(np.float32)
+    y = 1.5 * X[:, 0] - 0.8 * X[:, 1] + 0.1 * rng.normal(size=600)
+    for extra_params in (
+        {"monotone_constraints": [1, -1, 0, 0], "monotone_constraints_method": "intermediate"},
+        {"monotone_constraints": [1, -1, 0, 0], "monotone_constraints_method": "advanced"},
+        {"monotone_constraints": [1, -1, 0, 0], "monotone_penalty": 1.0},
+        {"cegb_penalty_feature_lazy": [0.1, 0.2, 0.05, 0.0]},
     ):
-        with pytest.raises(flc.basic.FalcataError, match="(?i)metal"):
-            _train(X, y, "metal", rounds=2, **bad_params)
+        bc = _train(X, y, "cpu", rounds=6, **extra_params)
+        bm = _train(X, y, "metal", rounds=6, **extra_params)
+        pc = bc.predict(X, device="cpu")
+        pm = bm.predict(X, device="metal")
+        np.testing.assert_allclose(pm, pc, atol=1e-4, rtol=1e-3)
 
 
 def test_metal_multiclass_unsplittable_continues_cleanly() -> None:
