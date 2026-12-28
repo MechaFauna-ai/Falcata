@@ -17,6 +17,10 @@
 
 #include <Falcata/utils/row_mult.hpp>
 
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 #include "../../src/io/neural_tabular.hpp"
 
 namespace {
@@ -102,10 +106,22 @@ SyntheticData MakeSyntheticData(int32_t rows = 120, int32_t cols = 6) {
 
 DatasetHandle MakeDataset(const SyntheticData& d, const std::vector<float>& y, const char* params) {
   DatasetHandle ds = nullptr;
-  EXPECT_EQ(FLC_DatasetCreateFromMat(d.X.data(), C_API_DTYPE_FLOAT32, d.rows, d.cols, 1, params, nullptr, &ds), 0);
+  const int create_ret =
+      FLC_DatasetCreateFromMat(d.X.data(), C_API_DTYPE_FLOAT32, d.rows, d.cols, 1, params, nullptr, &ds);
+  EXPECT_EQ(create_ret, 0);
+  if (create_ret != 0 || ds == nullptr) {
+    return nullptr;
+  }
   EXPECT_EQ(FLC_DatasetSetField(ds, "label", y.data(), d.rows, C_API_DTYPE_FLOAT32), 0);
   return ds;
 }
+
+#ifdef USE_CUDA
+bool HasUsableCUDADeviceForTest() {
+  int device_count = 0;
+  return cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0;
+}
+#endif
 
 void ExpectBoosterPredictFinite(BoosterHandle bst, const SyntheticData& d, int64_t expected_cols = 1) {
   int64_t out_len = 0;
@@ -122,7 +138,7 @@ void ExpectBoosterPredictFinite(BoosterHandle bst, const SyntheticData& d, int64
 
 void RunCpuEnsembleExactRounds(const char* growth_params) {
   const auto d = MakeSyntheticData();
-  DatasetHandle ds = MakeDataset(d, d.y_bin, "verbose=-1");
+  DatasetHandle ds = MakeDataset(d, d.y_bin, "device_type=cpu verbose=-1");
   ASSERT_NE(ds, nullptr);
 
   constexpr int kMembers = 4;
@@ -142,7 +158,8 @@ void RunCpuEnsembleExactRounds(const char* growth_params) {
   int oof_grps[kMembers] = {0, 0, 0, 0};
 
   const std::string base_params =
-      std::string("objective=binary learning_rate=0.05 min_data_in_leaf=5 verbose=-1 num_threads=1 ") + growth_params;
+      std::string("objective=binary device_type=cpu learning_rate=0.05 min_data_in_leaf=5 verbose=-1 num_threads=1 ") +
+      growth_params;
 
   for (int k : {0, 1, 3, 17}) {
     SCOPED_TRACE(::testing::Message() << "growth=" << growth_params << " k=" << k);
@@ -243,7 +260,7 @@ TEST(TimeLimitClock, EnsembleCPULearnerObliviousExactRounds) {
 
 TEST(TimeLimitClock, FoldMembersCPUMulticlassExactRounds) {
   const auto d = MakeSyntheticData(150, 6);
-  DatasetHandle ds = MakeDataset(d, d.y_mc, "verbose=-1");
+  DatasetHandle ds = MakeDataset(d, d.y_mc, "device_type=cpu verbose=-1");
   ASSERT_NE(ds, nullptr);
 
   constexpr int kMembers = 3;
@@ -256,10 +273,10 @@ TEST(TimeLimitClock, FoldMembersCPUMulticlassExactRounds) {
   const char* ovs[kMembers] = {"seed=1", "seed=2", "seed=3"};
   int m_fids[kMembers] = {0, 1, 2};
   int miters[kMembers] = {kMaxIters, kMaxIters, kMaxIters};
-  int es[kMembers] = {0, 0, 0};
   int oof_grps[kMembers] = {0, 0, 0};
   const char* base_params =
-      "objective=multiclass num_class=3 num_leaves=15 learning_rate=0.05 min_data_in_leaf=5 verbose=-1 num_threads=1";
+      "objective=multiclass num_class=3 device_type=cpu num_leaves=15 learning_rate=0.05 "
+      "min_data_in_leaf=5 verbose=-1 num_threads=1";
 
   for (int k : {0, 1, 3, 17}) {
     SCOPED_TRACE(::testing::Message() << "k=" << k);
@@ -308,7 +325,6 @@ TEST(TimeLimitClock, FoldMembersCPUMulticlassExactRounds) {
       ExpectBoosterPredictFinite(boosters[m], d, kClasses);
       ASSERT_EQ(FLC_BoosterFree(boosters[m]), 0);
     }
-    (void)es;
   }
 
   // Fair per-member slicing: expiring member 0's slice (+4s > 9/3s) without expiring the global
@@ -333,10 +349,22 @@ TEST(TimeLimitClock, FoldMembersCPUMulticlassExactRounds) {
               0);
 
     EXPECT_EQ(tl_hit, 1);
-    int n0 = -1;
-    ASSERT_EQ(FLC_BoosterGetCurrentIteration(boosters[0], &n0), 0);
-    EXPECT_EQ(n0, 2);
     for (int m = 0; m < kMembers; ++m) {
+      int n_iter = -1;
+      ASSERT_EQ(FLC_BoosterGetCurrentIteration(boosters[m], &n_iter), 0);
+      if (m == 0) {
+        EXPECT_EQ(n_iter, 2);
+      } else {
+        EXPECT_GT(n_iter, 0);
+      }
+      for (int32_t i = 0; i < d.rows; ++i) {
+        if (static_cast<int>(fold_ids[static_cast<size_t>(i)]) == m) {
+          for (int c = 0; c < kClasses; ++c) {
+            EXPECT_TRUE(std::isfinite(oof[static_cast<size_t>(i) * kClasses + static_cast<size_t>(c)]));
+          }
+        }
+      }
+      ExpectBoosterPredictFinite(boosters[m], d, kClasses);
       ASSERT_EQ(FLC_BoosterFree(boosters[m]), 0);
     }
   }
@@ -414,6 +442,9 @@ TEST(TimeLimitClock, NeuralTabularCPUPerEpochExact) {
 #ifdef USE_CUDA
 
 TEST(TimeLimitClock, EnsembleCUDALeafWiseSingleSlotExactRounds) {
+  if (!HasUsableCUDADeviceForTest()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
   const auto d = MakeSyntheticData(240, 8);
   DatasetHandle ds = MakeDataset(d, d.y_bin, "device_type=cuda verbose=-1");
   ASSERT_NE(ds, nullptr);
@@ -482,6 +513,9 @@ TEST(TimeLimitClock, EnsembleCUDALeafWiseSingleSlotExactRounds) {
 }
 
 TEST(TimeLimitClock, EnsembleCUDALeafWiseMultiSlotBatchBound) {
+  if (!HasUsableCUDADeviceForTest()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
   const auto d = MakeSyntheticData(240, 8);
   DatasetHandle ds = MakeDataset(d, d.y_bin, "device_type=cuda verbose=-1");
   ASSERT_NE(ds, nullptr);
@@ -610,6 +644,9 @@ TEST(TimeLimitClock, EnsembleCUDALeafWiseMultiSlotBatchBound) {
 }
 
 TEST(TimeLimitClock, EnsembleCUDALockstepExactRounds) {
+  if (!HasUsableCUDADeviceForTest()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
   const auto d = MakeSyntheticData(240, 8);
 
   // Oblivious Phase-2 lockstep (binary) and multiclass lockstep both check DeadlineNow() once per round.
@@ -704,6 +741,9 @@ TEST(TimeLimitClock, EnsembleCUDALockstepExactRounds) {
 }
 
 TEST(TimeLimitClock, EnsembleCUDAMixedPhaseReserve) {
+  if (!HasUsableCUDADeviceForTest()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
   const auto d = MakeSyntheticData(240, 8);
   DatasetHandle ds = MakeDataset(d, d.y_bin, "device_type=cuda verbose=-1");
   ASSERT_NE(ds, nullptr);
@@ -757,6 +797,9 @@ TEST(TimeLimitClock, EnsembleCUDAMixedPhaseReserve) {
 }
 
 TEST(TimeLimitClock, NeuralTabularCUDAPerEpochExact) {
+  if (!HasUsableCUDADeviceForTest()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
   const auto d = MakeSyntheticData(120, 6);
   constexpr int32_t kFolds = 3;
   std::vector<int32_t> fold_ids(static_cast<size_t>(d.rows));
@@ -775,6 +818,7 @@ TEST(TimeLimitClock, NeuralTabularCUDAPerEpochExact) {
   cfg.num_threads = 1;
   cfg.time_limit_sec = 30.0;
 
+  std::vector<double> oof_zero;
   for (int k : {0, 1, 3, 17}) {
     SCOPED_TRACE(::testing::Message() << "k=" << k);
     // Init (0). Fold 0 checks rem_s (1), CUDA fold_deadline init (2), then 2 calls/epoch (header + batch 0).
@@ -800,6 +844,20 @@ TEST(TimeLimitClock, NeuralTabularCUDAPerEpochExact) {
     EXPECT_EQ(StepClockCalls(), expected_calls);
     for (double v : oof) {
       EXPECT_TRUE(std::isfinite(v));
+    }
+    if (k == 0) {
+      oof_zero = oof;
+    } else {
+      // If CUDA had silently fallen back to CPU, rem_cpu + cpu_init would consume an extra tick
+      // so k=1 would expire mid-epoch-0 and leave oof identical to oof_zero.
+      bool any_changed = false;
+      for (size_t i = 0; i < oof.size(); ++i) {
+        if (oof[i] != oof_zero[i]) {
+          any_changed = true;
+          break;
+        }
+      }
+      EXPECT_TRUE(any_changed);
     }
     std::vector<double> preds(16, 0.0);
     Falcata::PredictNeuralTabular(*model, d.X.data(), 16, d.cols, nullptr, 0, 1, 1, 16, preds.data());

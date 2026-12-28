@@ -798,12 +798,12 @@ bool FitNeuralTabularFoldCUDA(const float* x_rg_tr,
                               NeuralTabularFoldModel* fold,
                               std::vector<double>* out_va_raw,
                               bool* out_time_limit_reached) {
+  if (!HasUsableCUDADevice()) return false;
   const bool has_deadline = (cfg.time_limit_sec > 0.0);
   const auto fold_deadline =
       DeadlineNow() +
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(std::min(std::max(0.0, cfg.time_limit_sec), 1e9)));
-  if (!HasUsableCUDADevice()) return false;
   if (n_tr <= 0 || n_va <= 0 ||
       n_tr > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||
       n_va > static_cast<int64_t>(std::numeric_limits<int32_t>::max()) ||

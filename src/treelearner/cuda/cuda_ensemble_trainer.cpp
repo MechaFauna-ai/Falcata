@@ -5306,12 +5306,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
   }
 
   ScopedCUDADeviceRestore caller_dev_guard;
-  const auto t_wall_start = DeadlineNow();
+  const auto t_wall_start = std::chrono::steady_clock::now();
+  const auto t_deadline_start = DeadlineNow();
   const bool has_deadline = (time_limit_sec > 0.0);
   const double clamped_limit_sec = std::min(time_limit_sec, 1e9);
   const auto shared_deadline =
-      t_wall_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                         std::chrono::duration<double>(clamped_limit_sec));
+      t_deadline_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                             std::chrono::duration<double>(clamped_limit_sec));
 
   auto base_map = Config::Str2Map(base_params.c_str());
   ParameterAlias::KeyAliasTransform(&base_map);

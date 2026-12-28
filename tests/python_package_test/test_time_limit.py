@@ -315,26 +315,29 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
         ModelSpec(name=f"mc_{i}", params={"num_leaves": 15, "learning_rate": 0.05}, num_boost_round=200)
         for i in range(4)
     ]
-    try:
-        de_s1 = DiverseEnsemble(
-            task="multiclass",
-            num_class=3,
-            specs=specs_mc,
-            nfold=3,
-            successive_halving=True,
-            stage2_top_k=2,
-            stage1_rounds=100,
-            device_type="cpu",
-            base_params={"num_threads": 2},
-            rff_kernel=False,
-            neural_tabular=False,
-            time_limit=6.0,
-        ).fit(Xm, ym)
-    except flc.basic.FalcataError as err:
-        if "expired before any complete" not in str(err):
-            raise
-    else:
-        assert np.all(np.isfinite(de_s1.predict(Xm[:20])))
+    de_s1 = None
+    for budget in (6.0, 300.0):
+        try:
+            de_s1 = DiverseEnsemble(
+                task="multiclass",
+                num_class=3,
+                specs=specs_mc,
+                nfold=3,
+                successive_halving=True,
+                stage2_top_k=2,
+                stage1_rounds=100,
+                device_type="cpu",
+                base_params={"num_threads": 2},
+                rff_kernel=False,
+                neural_tabular=False,
+                time_limit=budget,
+            ).fit(Xm, ym)
+            break
+        except flc.basic.FalcataError as err:
+            if budget >= 300.0 or "expired before any complete" not in str(err):
+                raise
+    assert de_s1 is not None
+    assert np.all(np.isfinite(de_s1.predict(Xm[:20])))
 
     # H4 + H5: log1p-only specs under by_family and tight time_limit must not crash Duan smearing or skip all families.
     Xr, yr_raw = _make_regression_data(n=300, p=8, seed=53)
@@ -343,26 +346,29 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
         ModelSpec(name="log_0", params={"num_leaves": 15}, num_boost_round=150, target_transform="log1p"),
         ModelSpec(name="log_1", params={"num_leaves": 31}, num_boost_round=150, target_transform="log1p"),
     ]
-    try:
-        de_log = DiverseEnsemble(
-            task="regression",
-            specs=specs_log,
-            nfold=3,
-            batch_mode="by_family",
-            device_type="cpu",
-            base_params={"num_threads": 2},
-            early_stopping_rounds=0,
-            rff_kernel=False,
-            neural_tabular=False,
-            meta_learner="linear",
-            time_limit=1.0,
-        ).fit(Xr, yr)
-    except flc.basic.FalcataError as err:
-        if "expired before any complete" not in str(err):
-            raise
-    else:
-        assert np.all(np.isfinite(de_log.predict(Xr[:20])))
-        assert len(de_log.specs_) >= 1
+    de_log = None
+    for budget in (1.0, 300.0):
+        try:
+            de_log = DiverseEnsemble(
+                task="regression",
+                specs=specs_log,
+                nfold=3,
+                batch_mode="by_family",
+                device_type="cpu",
+                base_params={"num_threads": 2},
+                early_stopping_rounds=0,
+                rff_kernel=False,
+                neural_tabular=False,
+                meta_learner="linear",
+                time_limit=budget,
+            ).fit(Xr, yr)
+            break
+        except flc.basic.FalcataError as err:
+            if budget >= 300.0 or "expired before any complete" not in str(err):
+                raise
+    assert de_log is not None
+    assert np.all(np.isfinite(de_log.predict(Xr[:20])))
+    assert len(de_log.specs_) >= 1
 
     # L1: Legacy unpickled state dicts missing time_limit can still be refitted cleanly.
     nt = NeuralTabularModel(task="binary", k_members=2, hidden_dim=32, max_epochs=3, device_type="cpu", num_threads=2)
@@ -610,7 +616,12 @@ def test_diverse_ensemble_cuda_time_limit_presets(preset):
 
     assert isinstance(de.time_limit_reached_, bool)
     assert len(de.family_boosters_) >= 1
-    for f_bsts in de.family_boosters_:
+    non_tree_indices = set(de._neural_spec_indices_)
+    if de._rff_spec_idx_ is not None and de._rff_spec_idx_ >= 0:
+        non_tree_indices.add(de._rff_spec_idx_)
+    for si, f_bsts in enumerate(de.family_boosters_):
+        if si in non_tree_indices:
+            continue
         assert len(f_bsts) >= de.nfold_
         assert all(b.num_trees() > 0 for b in f_bsts)
     probs = de.predict(X[:100])
