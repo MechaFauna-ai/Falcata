@@ -6856,6 +6856,16 @@ class DiverseEnsemble:
             oof_resp[:, idx] = self.family_boosters_[idx][0]._convert_output_scores(oof_resp[:, idx])
         return oof_resp
 
+    def _scores_forests_with_other_families(self) -> bool:
+        """Whether a multiclass selection had random forests and other families as candidates.
+
+        The selector scores a softmax of the blended raw outputs. This depends on the candidates and not on the selected
+        families, so that the prediction does not change its formula when the selection keeps only forests.
+        """
+        n_forests = sum(boosters[0]._outputs_class_shares() for boosters in self.family_boosters_ if boosters)
+        # RFF and neural candidates have no boosters
+        return 0 < n_forests < len(self.specs_)
+
     def select(
         self,
         method: str = "nn_ridge",
@@ -7005,6 +7015,9 @@ class DiverseEnsemble:
                     use_best_iteration=True,
                     strided_members=False,
                     class_intercepts=cb_mc,
+                    # without a selected forest there are no shares, and the other families merge as usual
+                    forest_shares_as_margins=any(b._outputs_class_shares() for b in sel_bsts)
+                    and self._scores_forests_with_other_families(),
                 )
                 selected_trees += self.unified_booster_.num_trees()
                 na_blocks = int(getattr(self, "na_summary_blocks_", 0))

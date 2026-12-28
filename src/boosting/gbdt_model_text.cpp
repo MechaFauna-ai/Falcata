@@ -1791,7 +1791,7 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
 std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const std::vector<const GBDT*>& members, const std::vector<double>& weights, const bool strided_members,
     const std::vector<int>& num_iterations, const double intercept,
-    const std::vector<double>& class_intercepts) {
+    const std::vector<double>& class_intercepts, const bool forest_shares_as_margins) {
   CHECK(!members.empty());
   const int K = static_cast<int>(members.size());
   CHECK_EQ(static_cast<int>(weights.size()), K);
@@ -1828,10 +1828,26 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
       }
     }
   }
-  const std::string ref_obj_str =
-      (ref->objective_function_ != nullptr) ? ref->objective_function_->ToString() : std::string();
+  if (forest_shares_as_margins && strided_members) {
+    Log::Fatal("BuildMergedEnsemble: forest_shares_as_margins is only supported when strided_members == false.");
+  }
+  auto objective_string = [forest_shares_as_margins](const ObjectiveFunction* obj) {
+    std::string str = (obj != nullptr) ? obj->ToString() : std::string();
+    static const std::string kClassShare = " class_share";
+    if (forest_shares_as_margins && obj != nullptr && std::string(obj->GetName()) == "multiclass" &&
+        str.size() > kClassShare.size() &&
+        str.compare(str.size() - kClassShare.size(), kClassShare.size(), kClassShare) == 0) {
+      str.resize(str.size() - kClassShare.size());
+    }
+    return str;
+  };
+  const std::string ref_obj_str = objective_string(ref->objective_function_);
   const std::string ref_obj_name =
       (ref->objective_function_ != nullptr) ? std::string(ref->objective_function_->GetName()) : std::string();
+  if (forest_shares_as_margins && ref_obj_name != "multiclass") {
+    Log::Fatal("BuildMergedEnsemble: forest_shares_as_margins needs members with objective=multiclass, got '%s'.",
+               ref_obj_name.c_str());
+  }
   auto is_identity_reg_obj = [](const ObjectiveFunction* obj) {
     if (obj == nullptr) {
       return false;
@@ -1889,8 +1905,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
                                                      : std::string();
     const bool both_id_reg = ref_is_id_reg && is_identity_reg_obj(members[k]->objective_function_);
     if (!strided_members) {
-      const std::string obj_str =
-          (members[k]->objective_function_ != nullptr) ? members[k]->objective_function_->ToString() : std::string();
+      const std::string obj_str = objective_string(members[k]->objective_function_);
       const bool same_id_rank =
           ref_is_id_rank && obj_name == ref_obj_name && is_identity_rank_obj(members[k]->objective_function_);
       const bool same_negbin =
@@ -1940,6 +1955,14 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->oblique_pool_ = ref->oblique_pool_->Clone();
   }
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
+  if (forest_shares_as_margins) {
+    // The merged model adds margins; with boosting=rf, refit would create an objective for class shares.
+    const std::string from = "[boosting: rf]";
+    const size_t pos = merged->loaded_parameter_.find(from);
+    if (pos != std::string::npos) {
+      merged->loaded_parameter_.replace(pos, from.size(), "[boosting: gbdt]");
+    }
+  }
   if (strided_members) {
     for (int k = 0; k < K; ++k) merged->strided_member_objectives_.push_back(members[k]->ObjectiveString());
   }

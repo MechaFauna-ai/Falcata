@@ -1948,6 +1948,19 @@ int FLC_BoosterGetLeafValueDim(BoosterHandle handle, int* out) {
   API_END();
 }
 
+int FLC_BoosterOutputsClassShares(BoosterHandle handle, int* out) {
+  API_BEGIN();
+  if (handle == nullptr || out == nullptr) {
+    Log::Fatal("FLC_BoosterOutputsClassShares: handle and out must not be null.");
+  }
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  const auto lock = ref_booster->SharedLock();
+  const Falcata::ObjectiveFunction* objective = ref_booster->GetBoosting()->GetObjectiveFunction();
+  *out = objective != nullptr &&
+         objective->DescribeOutputTransform().kind == Falcata::ObjectiveFunction::OutputTransformKind::kNormalize;
+  API_END();
+}
+
 int FLC_BoosterRefit(BoosterHandle handle, const int32_t* leaf_preds, int32_t nrow, int32_t ncol) {
   API_BEGIN();
   Booster* ref_booster = reinterpret_cast<Booster*>(handle);

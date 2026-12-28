@@ -872,11 +872,13 @@ class GBDT : public GBDTBase {
   *        - strided_members == true  (per-member raw): num_tree_per_iteration = K, iteration-major layout
   *          (padded with zero stumps for unequal member lengths) for single-pass (N, K) raw-margin prediction.
   *        Optional num_iterations (empty or length K, <= 0 uses all trees) truncates each member's trees.
+  *        forest_shares_as_margins (margin_mean only): class shares of multiclass forests are inputs of the softmax,
+  *        and the merged model has the plain softmax objective, also if all members are forests.
   */
   static std::unique_ptr<GBDT> BuildMergedEnsemble(
       const std::vector<const GBDT*>& members, const std::vector<double>& weights, bool strided_members,
       const std::vector<int>& num_iterations = {}, double intercept = 0.0,
-      const std::vector<double>& class_intercepts = {});
+      const std::vector<double>& class_intercepts = {}, bool forest_shares_as_margins = false);
 
   /*!
   * \brief Calculate feature importances

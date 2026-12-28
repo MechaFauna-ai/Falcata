@@ -178,6 +178,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `extra_trees` or a regularization parameter, and then to a larger `num_leaves`,
   searched some leaves with the old setting.
 - Fixed: on CUDA, resetting `max_cat_to_onehot` during training had no effect.
+- Fixed: a multiclass `DiverseEnsemble` with random forests next to other families raised
+  an error in `fit`. `merge_boosters` has the option `forest_shares_as_margins`.
 - Faster CPU training with `tree_mode="vector_leaf"`, with byte-identical models.
 - New `oob_early_stopping_window`: stop training on the rows bagging leaves out,
   without a validation set; `multi_regression` and `multi_label` stop each target
