@@ -147,7 +147,7 @@ std::vector<double> CUDAEraMetricBase::Eval(
     if (objective->IsCUDAObjective() && objective->NeedConvertOutputCUDA()) {
       vals = objective->ConvertOutputCUDA(num_data_, score, cuda_converted_scores_.RawData());
     } else if (objective->DescribeOutputTransform().kind != ObjectiveFunction::OutputTransformKind::kNone) {
-      // Fallback to host evaluation when the objective applies a host-only output transform (e.g. reg_sqrt on L1/Fair).
+      // Fallback to host evaluation when the objective has an output transform without a device kernel.
       std::vector<double> host_scores(static_cast<size_t>(num_data_));
       CopyFromCUDADeviceToHost<double>(host_scores.data(), score, host_scores.size(), __FILE__, __LINE__);
       return EraMetricBase::Eval(host_scores.data(), objective);

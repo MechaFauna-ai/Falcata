@@ -204,6 +204,46 @@ double CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::LaunchCalcInitScoreKern
   return label_sum / weight_sum;
 }
 
+__global__ void ConvertOutputCUDAKernel_Regression(const data_size_t num_data, const double* input, double* output) {
+  const data_size_t data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (data_index < num_data) {
+    const double sign = input[data_index] >= 0.0f ? 1 : -1;
+    output[data_index] = sign * input[data_index] * input[data_index];
+  }
+}
+
+template <typename HOST_OBJECTIVE>
+const double* CUDARegressionObjectiveInterface<HOST_OBJECTIVE>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const {
+  if (!this->sqrt_ || num_data <= 0) {
+    return input;
+  }
+  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
+  ConvertOutputCUDAKernel_Regression<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(num_data, input, output);
+  return output;
+}
+
+template const double* CUDARegressionObjectiveInterface<RegressionL2loss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionL1loss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionHuberLoss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionFairLoss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionPoissonLoss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionQuantileloss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionMAPELOSS>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionGammaLoss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionTweedieLoss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+template const double* CUDARegressionObjectiveInterface<RegressionNegBinLoss>::LaunchConvertOutputCUDAKernel(
+    const data_size_t num_data, const double* input, double* output) const;
+
 template double CUDARegressionObjectiveInterface<RegressionL2loss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionL1loss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionHuberLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
@@ -214,28 +254,6 @@ template double CUDARegressionObjectiveInterface<RegressionMAPELOSS>::LaunchCalc
 template double CUDARegressionObjectiveInterface<RegressionGammaLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionTweedieLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
 template double CUDARegressionObjectiveInterface<RegressionNegBinLoss>::LaunchCalcInitScoreKernel(const int class_id) const;
-
-__global__ void ConvertOutputCUDAKernel_Regression(const bool sqrt, const data_size_t num_data, const double* input, double* output) {
-  const int data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
-  if (data_index < num_data) {
-    if (sqrt) {
-      const double sign = input[data_index] >= 0.0f ? 1 : -1;
-      output[data_index] = sign * input[data_index] * input[data_index];
-    } else {
-      output[data_index] = input[data_index];
-    }
-  }
-}
-
-const double* CUDARegressionL2loss::LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const {
-  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
-  if (sqrt_) {
-    ConvertOutputCUDAKernel_Regression<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(sqrt_, num_data, input, output);
-    return output;
-  } else {
-    return input;
-  }
-}
 
 template <bool USE_WEIGHT, bool WRITE_HESS = true, bool FUSE_MINMAX = false>
 __global__ void GetGradientsKernel_RegressionL2(const double* cuda_scores, const label_t* cuda_labels, const label_t* cuda_weights, const data_size_t num_data,
@@ -1827,16 +1845,6 @@ void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
       cuda_data_indices_buffer_.RawData(),
       leaf_value,
       0.5);
-}
-
-const double* CUDARegressionMAPELoss::LaunchConvertOutputCUDAKernel(
-    const data_size_t num_data, const double* input, double* output) const {
-  if (!sqrt_ || num_data <= 0) {
-    return input;
-  }
-  const int num_blocks = CUDABlockCount(num_data, GET_GRADIENTS_BLOCK_SIZE_REGRESSION);
-  ConvertOutputCUDAKernel_Regression<<<num_blocks, GET_GRADIENTS_BLOCK_SIZE_REGRESSION>>>(sqrt_, num_data, input, output);
-  return output;
 }
 
 template <bool USE_WEIGHT>
