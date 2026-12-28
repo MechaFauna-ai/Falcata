@@ -197,9 +197,10 @@ extra per-target fields (`kVecLeftGradInt` / `kVecRightGradInt`, int32 values
 held as doubles, which is exact); the plane fan-out re-packs them against the
 hessian half of the child's primary leaf-splits struct.
 
-Fenced within quantized vector mode: categorical features (the quantized
-vector search covers numerical tasks only) and `quant_train_renew_leaf` (it
-reduces one exact gradient stream and overwrites a scalar leaf value).
+Categorical features take the general search
+(`cuda_best_split_finder_vector_reg.cu`), which reads the packed histograms
+too. `quant_train_renew_leaf` runs the full-target leaf refit of SketchBoost
+with the exact gradients.
 
 Under bagging the discretized find kernels add one hessian quantum of L2
 ridge (four in fixedpoint training whose hessians vary per row), for the

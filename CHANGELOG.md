@@ -200,6 +200,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - `tree_mode=vector_leaf` multi-target training supports `boosting=dart` and
   `boosting=rf` on the CPU and CUDA (one GPU). A forest starts from the targets'
   averages, and `sketch_method=auto` does not use `top_k` for it.
+- CUDA `tree_mode=vector_leaf` multi-target training supports quantized
+  gradients with categorical features and `quant_train_renew_leaf`.
 - `tree_mode=vector_leaf` multi-target training supports `cat_random_search` and
   `missing_value_policy` on the CPU and CUDA.
 - `tree_mode=vector_leaf` multi-target training supports `monotone_constraints`

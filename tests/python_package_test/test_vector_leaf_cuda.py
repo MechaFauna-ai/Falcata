@@ -753,29 +753,6 @@ def test_vector_leaf_cuda_quantized_selective_duplicated_target_matches_scalar()
 
 
 @_REQUIRES_CUDA
-def test_vector_leaf_cuda_quantized_rejects_categorical():
-    # the quantized vector search covers numerical tasks only; the fence is
-    # explicit rather than a silently wrong categorical split
-    X, y0, y1, cat_indices = _make_cat_data()
-    params = _base_params()
-    params.update(
-        {
-            "objective": "multi_regression",
-            "metric": "multi_rmse",
-            "num_class": 2,
-            "tree_mode": "vector_leaf",
-        }
-    )
-    params.update(_QUANT_PARAMS)
-    with pytest.raises(lgb.basic.FalcataError, match="categorical"):
-        lgb.train(
-            params,
-            lgb.Dataset(X, label=np.column_stack((y0, y1)), categorical_feature=cat_indices),
-            num_boost_round=1,
-        )
-
-
-@_REQUIRES_CUDA
 @pytest.mark.parametrize("num_targets", [2, 4, 5, 8, 16])
 @pytest.mark.parametrize("mode", ["fp64", "quant_16bit", "quant_32bit"])
 def test_vector_leaf_cuda_targets_sweep_hybrid_matches_classic(num_targets, mode):

@@ -131,5 +131,9 @@ def test_vector_leaf_reset_rejects_unsupported_param_cuda():
         num_boost_round=2,
         keep_training_booster=True,
     )
-    with pytest.raises(flc.basic.FalcataError, match="quant_train_renew_leaf"):
-        booster.reset_parameter({"quant_train_renew_leaf": True})
+    with pytest.raises(flc.basic.FalcataError, match="feature_groups"):
+        booster.reset_parameter({"feature_groups": [0] + [1] * (x.shape[1] - 1)})
+    # renewing the leaves can be switched on between trees
+    booster.reset_parameter({"quant_train_renew_leaf": True})
+    booster.update()
+    np.testing.assert_allclose(booster._Booster__inner_predict(data_idx=0), booster.predict(x), rtol=1e-4, atol=1e-4)

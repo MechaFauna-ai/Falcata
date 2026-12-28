@@ -34,6 +34,7 @@ MODES = {
     "leaf-wise": {},
     "level-wise": {"max_depth": 3, "num_leaves": 8},
     "quantized": {"quant_mode": "fixedpoint"},
+    "quantized_renewed": {"quant_mode": "fixedpoint", "quant_train_renew_leaf": True},
     "sketched": {"sketch_method": "random_sample", "sketch_outputs": 2},
     "dart": {"boosting": "dart", "drop_rate": 0.5, "skip_drop": 0.0},
     "rf": {"boosting": "rf", "feature_fraction": 0.7},
@@ -46,6 +47,7 @@ MODES = {
     "era_corr": {"objective": "era_corr"},
     "era_sharpe": {"objective": "era_sharpe"},
 }
+ALWAYS_TRAIN = ("leaf-wise", "level-wise", "quantized", "quantized_renewed", "sketched", "dart", "rf")
 
 
 def _data():
@@ -95,7 +97,7 @@ def _train(device, categorical, *changes):
 @pytest.mark.parametrize("mode", list(MODES))
 def test_an_option_is_refused_or_changes_the_model(mode, categorical, device):
     alone = _train(device, categorical, MODES[mode])
-    if mode in ("leaf-wise", "level-wise", "sketched", "dart", "rf") or (mode == "quantized" and not categorical):
+    if mode in ALWAYS_TRAIN:
         assert alone is not None
     options = {name: option for name, option in OPTIONS.items() if categorical or name != "cat_random_search"}
     both = {name: _train(device, categorical, MODES[mode], option) for name, option in options.items()}
@@ -104,5 +106,5 @@ def test_an_option_is_refused_or_changes_the_model(mode, categorical, device):
         assert trained == set()  # an option must not lift the refusal of the mode
         return
     assert [name for name in trained if np.array_equal(both[name], alone)] == []
-    if mode in ("leaf-wise", "level-wise", "sketched", "dart", "rf"):
+    if mode in ALWAYS_TRAIN:
         assert trained == set(options)
