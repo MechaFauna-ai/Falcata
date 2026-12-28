@@ -251,7 +251,7 @@ def test_interactions_cpu_identities_and_slices(objective, dtype, order):
     X[:, 2] = rng.integers(0, 6, size=n_rows).astype(dtype)
 
     if objective == "regression":
-        y = X[:, 0] * X[:, 1] + 0.5 * X[:, 2] + rng.normal(0, 0.2, n_rows)
+        y = np.nan_to_num(X[:, 0]) * np.nan_to_num(X[:, 1]) + 0.5 * np.nan_to_num(X[:, 2]) + rng.normal(0, 0.2, n_rows)
         params = {"objective": "regression"}
     elif objective == "binary":
         y = (np.nan_to_num(X[:, 0]) * np.nan_to_num(X[:, 1]) + 0.2 * np.nan_to_num(X[:, 2]) > 0).astype(np.float32)
@@ -304,7 +304,7 @@ def test_interactions_cpu_vs_cuda_bit_identical(objective, dtype, order):
     X[:, 2] = rng.integers(0, 6, size=n_rows).astype(dtype)
 
     if objective == "regression":
-        y = X[:, 0] * X[:, 1] + 0.5 * X[:, 2] + rng.normal(0, 0.2, n_rows)
+        y = np.nan_to_num(X[:, 0]) * np.nan_to_num(X[:, 1]) + 0.5 * np.nan_to_num(X[:, 2]) + rng.normal(0, 0.2, n_rows)
         params = {"objective": "regression"}
     elif objective == "binary":
         y = (np.nan_to_num(X[:, 0]) * np.nan_to_num(X[:, 1]) + 0.2 * np.nan_to_num(X[:, 2]) > 0).astype(np.float32)

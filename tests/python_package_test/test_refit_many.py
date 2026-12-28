@@ -179,9 +179,14 @@ def test_target_containers():
             def __arrow_c_array__(self, requested_schema=None):
                 return self.array.__arrow_c_array__(requested_schema)
 
-        for arrow in (flags, nulls, [Stream(t) for t in nulls], [Array(t) for t in nulls]):
+        for arrow in (flags, [Stream(t) for t in flags], [Array(t) for t in flags]):
             for a, b in zip(model.refit_many(X, arrow), [model.refit(X, t) for t in arrow], strict=True):
                 np.testing.assert_array_equal(a.predict(X), b.predict(X))
+        for arrow in (nulls, [Stream(t) for t in nulls], [Array(t) for t in nulls]):
+            with pytest.raises(flc.basic.FalcataError, match="Label contains NaN"):
+                model.refit_many(X, arrow)
+            with pytest.raises(flc.basic.FalcataError, match="Label contains NaN"):
+                model.refit(X, arrow[0])
     except ImportError:
         pass
     for targets in containers:
