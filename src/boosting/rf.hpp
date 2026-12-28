@@ -76,7 +76,7 @@ class RF : public GBDT {
                  "or use boosting=gbdt. (The Python and R packages pass an init_model to a new Dataset as its "
                  "init_score, so continuing an RF model that way is refused too; the CLI's input_model works.)");
     }
-    CHECK_EQ(num_tree_per_iteration_, num_class_);
+    CHECK_EQ(NumOutputPerIteration(), num_class_);
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
     // only boosting one time
@@ -186,10 +186,10 @@ class RF : public GBDT {
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
     if (train_data_changed && iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        train_score_updater_->MultiplyScore(1.0f / (iter_ + num_init_iteration_), cur_tree_id);
+        ScaleTreeScore(train_score_updater_.get(), cur_tree_id, 1.0f / (iter_ + num_init_iteration_));
       }
     }
-    CHECK_EQ(num_tree_per_iteration_, num_class_);
+    CHECK_EQ(NumOutputPerIteration(), num_class_);
     // only boosting one time
     Boosting();
     if (data_sample_strategy_->is_use_subset() && data_sample_strategy_->bag_data_cnt() < num_data_) {
@@ -202,11 +202,12 @@ class RF : public GBDT {
     if (objective_function_ == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
-    init_scores_.resize(num_tree_per_iteration_, 0.0);
-    for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+    const int num_outputs = NumOutputPerIteration();
+    init_scores_.resize(num_outputs, 0.0);
+    for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
       init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
     }
-    size_t total_size = static_cast<size_t>(num_data_) * num_tree_per_iteration_;
+    size_t total_size = static_cast<size_t>(num_data_) * num_outputs;
     objective_function_->SetActiveTargets({});  // a gbdt that used the objective before may have stopped targets
     #ifdef USE_CUDA
     // cuda_plan key rf_device_objective: the objective's kernel computes the gradients into device memory, where
@@ -218,7 +219,7 @@ class RF : public GBDT {
       CUDAVector<double> gradient_scores;
       CUDAVector<double>& cuda_scores = objective_function_->IsRenewTreeOutput() ? cuda_init_score_ : gradient_scores;
       cuda_scores.Resize(total_size);
-      for (int j = 0; j < num_tree_per_iteration_; ++j) {
+      for (int j = 0; j < num_outputs; ++j) {
         LaunchFillDoubleKernel(cuda_scores.RawData() + static_cast<size_t>(j) * num_data_, init_scores_[j],
                                static_cast<size_t>(num_data_));
       }
@@ -232,9 +233,13 @@ class RF : public GBDT {
       return;
     }
     #endif  // USE_CUDA
-    std::vector<double> tmp_scores(total_size, 0.0f);
+    // kept for the vector-leaf trees of the objectives that renew leaf outputs, as their residual base
+    std::vector<double> gradient_scores;
+    std::vector<double>& tmp_scores =
+        vector_leaf_mode_ && objective_function_->IsRenewTreeOutput() ? host_init_score_ : gradient_scores;
+    tmp_scores.assign(total_size, 0.0f);
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-    for (int j = 0; j < num_tree_per_iteration_; ++j) {
+    for (int j = 0; j < num_outputs; ++j) {
       size_t offset = static_cast<size_t>(j)* num_data_;
       for (data_size_t i = 0; i < num_data_; ++i) {
         tmp_scores[offset + i] = init_scores_[j];
@@ -264,6 +269,9 @@ class RF : public GBDT {
       }
     }
     #endif  // USE_METAL
+    if (num_tree_per_iteration_ != NumOutputPerIteration()) {
+      return TrainOneIterVector();
+    }
     ScopedFeatureViewGuard feature_view_guard(this, iter_);
     // bagging logic
     data_sample_strategy_->Bagging(
@@ -456,25 +464,37 @@ class RF : public GBDT {
     // column). A 1-leaf linear tree goes through the updater, which scores linear trees on
     // either device.
     const bool constant = tree->num_leaves() == 1 && !tree->HasLinearMetadata();
-    if (constant) {
-      train_score_updater_->AddScore(tree->LeafOutput(0), cur_tree_id);
-    } else {
-      train_score_updater_->AddScore(tree, cur_tree_id);
-    }
-    for (auto& score_updater : valid_score_updater_) {
-      if (constant) {
-        score_updater->AddScore(tree->LeafOutput(0), cur_tree_id);
-      } else {
+    const auto add_tree = [tree, cur_tree_id, constant](ScoreUpdater* score_updater) {
+      if (!constant) {
         score_updater->AddScore(tree, cur_tree_id);
+        return;
       }
+      for (int k = 0; k < tree->leaf_value_dim(); ++k) {  // a vector-leaf tree (cur_tree_id 0) adds to every output
+        score_updater->AddScore(tree->LeafOutput(0, k), cur_tree_id + k);
+      }
+    };
+    add_tree(train_score_updater_.get());
+    for (auto& score_updater : valid_score_updater_) {
+      add_tree(score_updater.get());
     }
     MultiplyScore(cur_tree_id, 1.0 / (num_averaged + 1));
   }
 
   void MultiplyScore(const int cur_tree_id, double val) {
-    train_score_updater_->MultiplyScore(val, cur_tree_id);
+    ScaleTreeScore(train_score_updater_.get(), cur_tree_id, val);
     for (auto& score_updater : valid_score_updater_) {
+      ScaleTreeScore(score_updater.get(), cur_tree_id, val);
+    }
+  }
+
+  /*! \brief Scale the scores a tree adds to: one output, or every output for a vector-leaf tree */
+  void ScaleTreeScore(ScoreUpdater* score_updater, const int cur_tree_id, const double val) const {
+    if (num_tree_per_iteration_ == NumOutputPerIteration()) {
       score_updater->MultiplyScore(val, cur_tree_id);
+      return;
+    }
+    for (int output = 0; output < NumOutputPerIteration(); ++output) {
+      score_updater->MultiplyScore(val, output);
     }
   }
 
@@ -483,7 +503,7 @@ class RF : public GBDT {
     GBDT::AddValidDataset(valid_data, valid_metrics);
     if (iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
-        valid_score_updater_.back()->MultiplyScore(1.0f / (iter_ + num_init_iteration_), cur_tree_id);
+        ScaleTreeScore(valid_score_updater_.back().get(), cur_tree_id, 1.0f / (iter_ + num_init_iteration_));
       }
     }
   }
@@ -559,6 +579,60 @@ class RF : public GBDT {
   }
 
  private:
+  /*! \brief One round of a vector-leaf forest: a single tree with every target's outputs, averaged into every score */
+  bool TrainOneIterVector() {
+    ScopedFeatureViewGuard feature_view_guard(this, iter_);
+    data_sample_strategy_->Bagging(iter_, tree_learner_.get(), gradients_pointer_, hessians_pointer_);
+    SyncBaggingToActiveFeatureView();
+    // rows are sampled by index: the gradient planes are never packed
+    CHECK(!data_sample_strategy_->is_use_subset());
+
+    std::unique_ptr<Tree> new_tree;
+    if (data_sample_strategy_->bag_data_cnt() > 0 && train_data_->num_features() > 0) {
+      new_tree.reset(tree_learner_->Train(gradients_pointer_, hessians_pointer_, false));
+      if (objective_function_->IsRenewTreeOutput()) {
+        const double* residual_base = host_init_score_.data();
+        #ifdef USE_CUDA
+        if (boosting_on_gpu_) {
+          residual_base = cuda_init_score_.RawData();
+        }
+        #endif  // USE_CUDA
+        tree_learner_->RenewTreeOutputVector(new_tree.get(), objective_function_, residual_base);
+      }
+    } else {
+      new_tree.reset(new Tree(2, false, false, leaf_value_dim_));
+    }
+    if (new_tree->num_leaves() <= 1) {
+      // Still a member of the forest: its root outputs plus the starting scores. No Hessian mass in the bag (every
+      // weight 0) gives 0/0, which takes no step.
+      std::vector<double> outputs(init_scores_);
+      for (int k = 0; k < leaf_value_dim_; ++k) {
+        const double output = new_tree->LeafOutput(0, k);
+        outputs[k] += std::isfinite(output) ? output : 0.0;
+      }
+      new_tree->AsConstantTreeVec(outputs, num_data_);
+    } else if (std::any_of(init_scores_.begin(), init_scores_.end(),
+                           [](const double score) { return std::fabs(score) > kEpsilon; })) {
+      new_tree->AddBiasVec(init_scores_);
+    }
+    CheckTreeOutputsAreFinite(new_tree.get(), iter_, 0);
+
+    const int num_averaged = iter_ + num_init_iteration_;
+    if (new_tree->num_leaves() <= 1) {
+      AddTreeToAveragedScores(new_tree.get(), 0, num_averaged);
+    } else {
+      MultiplyScore(0, num_averaged);
+      UpdateScore(new_tree.get(), 0);
+      MultiplyScore(0, 1.0 / (num_averaged + 1));
+    }
+    PushModelTree(std::move(new_tree));
+    next_iter_shared_feature_samples_.clear();
+    InvalidateFlatForest();
+    iter_birth_views_.push_back(train_data_);
+    ++iter_;
+    return false;
+  }
+
   /*! \brief A tree whose addition to the train score is deferred (rf_lazy_train_score) */
   struct DeferredTrainTree {
     const Tree* tree;
@@ -1365,6 +1439,8 @@ class RF : public GBDT {
 
  protected:
   std::vector<double> init_scores_;
+  /*! \brief CPU vector-leaf trees only: init_scores_ per row, the residual base of leaf renewal */
+  std::vector<double> host_init_score_;
 
  private:
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */

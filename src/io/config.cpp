@@ -1153,8 +1153,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         }
       }
       if (boosting != std::string("gbdt")) {
-        Log::Fatal("tree_mode=vector_leaf multi-target training requires "
-                   "boosting=gbdt.");
+        if (boosting != std::string("dart") && boosting != std::string("rf")) {
+          Log::Fatal("tree_mode=vector_leaf multi-target training supports boosting=gbdt, dart and rf, not %s.",
+                     boosting.c_str());
+        }
+        if (device_type == std::string("metal") || (device_type == std::string("cuda") && num_gpu > 1)) {
+          Log::Fatal("tree_mode=vector_leaf multi-target training with boosting=%s supports device_type=cpu and "
+                     "device_type=cuda with num_gpu=1.", boosting.c_str());
+        }
       }
       // plain per-row bagging is supported: the CUDA bagging path is
       // index-based (one shared row subset feeds every target's histogram
@@ -1209,7 +1215,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
         Log::Fatal("tree_mode=vector_leaf multi-target training is "
                    "single-machine only.");
       }
-      if (boost_from_average && objective == std::string("multi_regression")) {
+      if (boosting == std::string("rf") && sketch_method == std::string("top_k") &&
+          ResolvedSketchOutputs() < num_class) {
+        Log::Warning("sketch_method=top_k with boosting=rf picks nearly the same targets for every tree, because a "
+                     "forest's gradients do not change between trees: the other targets do not shape any split. Use "
+                     "sketch_method=random_proj or random_sample.");
+      }
+      // The trees of a forest are independent: they cannot make up for a start at zero.
+      if (boost_from_average && objective == std::string("multi_regression") && boosting != std::string("rf")) {
         // Keep historical multi_regression vector-leaf default (trees fit means directly).
         Log::Warning("boost_from_average is disabled for vector-leaf "
                      "multi_regression training.");

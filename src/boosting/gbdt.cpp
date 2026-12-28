@@ -150,12 +150,15 @@ void CheckLeafOutputsAreFinite(const Tree* tree, int iter, int tree_id) {
   }
 }
 
-/*! \brief Say once that sketch_method=auto chose top_k because of lambda_l1 or max_delta_step: at the start of training
- *         (old_config null), or when a parameter reset makes that choice. */
+/*! \brief Say once that sketch_method=auto avoided random_proj because of lambda_l1 or max_delta_step: at the start of
+ *         training (old_config null), or when a parameter reset makes that choice. */
 void LogSketchMethodChosenForLeafLimits(const Config* old_config, const Config& config) {
-  const auto chosen = [](const Config& c) { return c.sketch_method == "auto" && c.ResolvedSketchMethod() == "top_k"; };
+  const auto chosen = [](const Config& c) {
+    return c.sketch_method == "auto" && c.ResolvedSketchMethod() != "none" && c.ResolvedSketchMethod() != "random_proj";
+  };
   if (chosen(config) && (old_config == nullptr || !chosen(*old_config))) {
-    Log::Info("sketch_method=auto uses top_k instead of random_proj, because lambda_l1 or max_delta_step is set.");
+    Log::Info("sketch_method=auto uses %s instead of random_proj, because lambda_l1 or max_delta_step is set.",
+              config.ResolvedSketchMethod().c_str());
   }
 }
 
