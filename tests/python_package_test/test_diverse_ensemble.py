@@ -1707,13 +1707,16 @@ def test_calibrated_early_stopping_prevents_is_unbalance_premature_stop():
     np.testing.assert_allclose(a.oof_raw_, b.oof_raw_, rtol=1e-9, atol=1e-9)
 
 
-def _seed_isolation_fit(specs, device, batch_mode="all_at_once"):
+def _seed_isolation_fit(specs, device, batch_mode="all_at_once", base_params=None, **kwargs):
     rng = np.random.default_rng(2)
     X = rng.normal(size=(600, 6)).astype(np.float32)
     y = (3.0 * np.sin(X[:, 0]) * X[:, 1] + X[:, 2] + rng.normal(size=600)).astype(np.float32)
     base = {"num_threads": 2}
     if device == "cuda":
         base["cuda_plan"] = _DET_PLAN
+    if kwargs.get("cat_ctr"):
+        X = pytest.importorskip("pandas").DataFrame(X, columns=list("abcdef"))
+        X["f"] = np.floor(4.0 * np.abs(X["f"])).astype(int).astype("category")
     return flc.DiverseEnsemble(
         specs=specs,
         task="regression",
@@ -1722,10 +1725,11 @@ def _seed_isolation_fit(specs, device, batch_mode="all_at_once"):
         early_stopping_rounds=0,
         include_oblique=False,
         feature_interactions=False,
-        base_params=base,
+        base_params={**base, **(base_params or {})},
         device_type=device,
         batch_mode=batch_mode,
         seed=431,
+        **kwargs,
     ).fit(X, y)
 
 
@@ -1836,6 +1840,71 @@ def test_explicit_drop_seed_preserved_with_nested_cat_ctr(device):
         both = _fit(specs, batch_mode).oof_raw_
         for i in range(2):
             np.testing.assert_allclose(alone[i], both[:, i], rtol=1e-9, atol=1e-9, err_msg=batch_mode)
+
+
+_SEEDED = {"num_leaves": 15, "bagging_freq": 1, "bagging_fraction": 0.7, "feature_fraction": 0.5, "extra_trees": True}
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("nested", [False, True], ids=["plain", "nested_ctr"])
+@pytest.mark.parametrize("seed", ["bagging_seed", "feature_fraction_seed", "extra_seed"])
+def test_seed_of_a_family_has_the_same_effect_in_every_batch_mode(seed, nested, device):
+    kwargs = {"cat_ctr": True, "cat_ctr_nested": True} if nested else {}
+    other = flc.ModelSpec("other", {"num_leaves": 7})
+    packed = []
+    for value in (9, 10):
+        spec = flc.ModelSpec("m", {**_SEEDED, seed: value})
+        ens = _seed_isolation_fit([spec, other], device, **kwargs)
+        assert ens.cat_ctr_nested_applied_ == nested
+        packed.append(ens.oof_raw_[:, 0])
+        by_family = _seed_isolation_fit([spec, other], device, "by_family", **kwargs).oof_raw_[:, 0]
+        np.testing.assert_allclose(by_family, packed[-1], rtol=1e-9, atol=1e-9)
+        alone = _seed_isolation_fit([spec], device, **kwargs).oof_raw_[:, 0]
+        np.testing.assert_allclose(alone, packed[-1], rtol=1e-9, atol=1e-9)
+    assert np.abs(packed[0] - packed[1]).max() > 1e-3
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("seed", ["bagging_seed", "feature_fraction_seed", "extra_seed"])
+def test_seed_in_base_params_is_replaced_in_every_batch_mode(seed, device):
+    spec = flc.ModelSpec("m", _SEEDED)
+    other = flc.ModelSpec("other", {"num_leaves": 7})
+    want = _seed_isolation_fit([spec], device).oof_raw_[:, 0]
+    for specs, mode in (([spec], "all_at_once"), ([spec, other], "all_at_once"), ([spec, other], "by_family")):
+        got = _seed_isolation_fit(specs, device, mode, {seed: 9}).oof_raw_[:, 0]
+        np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+@pytest.mark.parametrize("kind", ["regression", "linear_tree", "huber", "multiclass"])
+def test_early_stopping_min_delta_reaches_every_trainer(kind, device):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(900, 6))
+    y = X[:, 0] + 0.5 * rng.normal(size=900)
+    if kind == "multiclass":
+        y = np.digitize(y, [-0.5, 0.5])
+    params = {"linear_tree": {"linear_tree": True}, "huber": {"objective": "huber"}}.get(kind, {})
+
+    def rounds(delta):
+        ens = flc.DiverseEnsemble(
+            specs=[flc.ModelSpec("m", {"num_leaves": 7, "learning_rate": 0.05, **params})],
+            task="multiclass" if kind == "multiclass" else "regression",
+            nfold=3,
+            num_boost_round=60,
+            early_stopping_rounds=5,
+            include_oblique=False,
+            feature_interactions=False,
+            base_params={"num_threads": 2, "early_stopping_min_delta": delta},
+            device_type=device,
+            seed=1,
+        ).fit(X, y)
+        return [b.best_iteration if b.best_iteration > 0 else b.num_trees() for b in ens.family_boosters_[0]]
+
+    free, small, huge = rounds(0.0), rounds(0.004), rounds(1e6)
+    assert min(free) > 5
+    assert sum(small) < sum(free)
+    assert min(small) > 1
+    assert huge == [1, 1, 1]
 
 
 def test_cpu_by_family_matches_all_at_once_with_resampled_specs_and_tomek_guard():

@@ -804,8 +804,7 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
         if (!evals.empty()) {
           // Convert to minimization loss regardless of metric sign.
           const double cur_loss = (factor < 0.0) ? evals[0] : -evals[0];
-          // the batched trainers ask for early_stopping_min_delta; other callers of this one never did
-          const double min_gain = (row_options != nullptr && best_iter > 0) ? cfg.early_stopping_min_delta : 0.0;
+          const double min_gain = (best_iter > 0) ? cfg.early_stopping_min_delta : 0.0;
           if (std::isfinite(cur_loss) && cur_loss < best_score - min_gain) {
             best_score = cur_loss;
             best_iter = iter;

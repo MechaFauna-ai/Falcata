@@ -344,6 +344,9 @@ def _train_part(
         local_eval_y = tuple(y for _, y in local_eval_set)
 
     model = model_factory(**params)
+    if isinstance(model, FalcataClassifier):
+        # this worker's rows may lack a class that its evaluation rows have
+        model._encodes_eval_labels = False
     if remote_socket is not None:
         remote_socket.release()
     try:
@@ -377,6 +380,7 @@ def _train_part(
             )
 
     finally:
+        model.__dict__.pop("_encodes_eval_labels", None)
         if getattr(model, "fitted_", False):
             model.booster_.free_network()
 

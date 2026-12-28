@@ -279,6 +279,19 @@ std::string BuildMemberOverrideString(const ParamMap& ov_map,
   return SerializeParamMap(m);
 }
 
+// The sampling seeds that a family sets itself. A family trained on its own has all its parameters in the base config,
+// but its members still get an override with their own seeds, which must not replace these.
+ParamMap FamilySamplingSeeds(const ParamMap& fam_ov_map) {
+  ParamMap seeds;
+  for (const char* name : {"bagging_seed", "extra_seed", "feature_fraction_seed"}) {
+    const auto it = fam_ov_map.find(name);
+    if (it != fam_ov_map.end()) {
+      seeds.insert(*it);
+    }
+  }
+  return seeds;
+}
+
 int BoostCostRank(const std::string& kind) {
   if (kind == "dart") return 2;
   if (kind == "gbdt") return 1;
@@ -671,7 +684,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
           const int64_t raw_seed = ComputeMemberSeed(cfg, rep_idx, fam.spec_index, f);
           BatchedMemberInput mi;
           mi.param_override = BuildMemberOverrideString(
-              ParamMap{}, EnsembleOrchestratorSeedMode::kBatched, raw_seed,
+              FamilySamplingSeeds(fam_ov_maps[p]), EnsembleOrchestratorSeedMode::kBatched, raw_seed,
               /*include_drop_seed=*/fam_merged_maps[p].count("drop_seed") == 0,
               /*strip_num_iterations=*/true);
           mi.row_policy = (fam.row_policy == RowMultPolicy::kAll) ? RowMultPolicy::kFoldMask : fam.row_policy;
@@ -848,7 +861,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
         // The member seeds of the packed wave below, so that a family trains the same models alone and next to others.
         // A user's own drop_seed stays: the override would replace it.
         mi.param_override = BuildMemberOverrideString(
-            ParamMap{}, EnsembleOrchestratorSeedMode::kBatched, raw_seed,
+            FamilySamplingSeeds(fam_ov_maps[p]), EnsembleOrchestratorSeedMode::kBatched, raw_seed,
             /*include_drop_seed=*/fam_merged_maps[p].count("drop_seed") == 0, /*strip_num_iterations=*/true);
         mi.row_policy = (fam.row_policy == RowMultPolicy::kAll) ? RowMultPolicy::kFoldMask : fam.row_policy;
         mi.fold_id = f;

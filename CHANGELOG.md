@@ -104,6 +104,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   the sum of two L2 models, one of the target clipped to `[-c, c]` and one of the
   excess (`FLC_EnsembleTrainGroupEx`). No preset adds it, and the merged model is an
   ordinary booster.
+- Fixed: `Dataset.set_weight(None)`, and weights that are all 1, had no effect on a
+  Dataset that was already constructed: training kept the old weights. Removing the
+  weights now also removes the query weights that ranking metrics use.
+- Fixed: `FalcataClassifier.fit` did not encode the labels in `eval_y` as it encodes `y`.
+  With labels other than `0..K-1` the validation metrics were wrong, or `fit` failed.
 - New: `metric="pearson"`, the weighted Pearson correlation over all rows, on CPU,
   CUDA, and Metal (evaluated on the CPU on Metal), and the regression ensemble
   selectors `"pearson_best"`, `"pearson_top_k"` and `"pearson_blend"`
@@ -113,6 +118,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   alone or with `batch_mode="by_family"` than next to other families. It now gets the
   seeds of the latter, so DART families trained alone give different models, unless
   `drop_seed` is set.
+- Fixed: `bagging_seed`, `feature_fraction_seed` and `extra_seed` of a `ModelSpec` had
+  no effect when its family was trained alone or with `batch_mode="by_family"`.
+- Fixed: `early_stopping_min_delta` was ignored for `DiverseEnsemble` families that are
+  trained one fold at a time, such as `linear_tree`, and for multiclass.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
