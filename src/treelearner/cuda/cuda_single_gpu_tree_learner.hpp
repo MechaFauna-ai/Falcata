@@ -15,6 +15,7 @@
 #ifdef USE_CUDA
 
 #include <Falcata/cuda/cuda_device_tree_reason.hpp>
+#include <Falcata/cuda/cuda_exact_sum.hu>
 #include <Falcata/cuda/cuda_tree.hpp>
 
 #include "cuda_leaf_splits.hpp"
@@ -1942,6 +1943,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   mutable CUDAVector<double> cuda_leaf_gradient_stat_buffer_;
   mutable CUDAVector<double> cuda_leaf_hessian_stat_buffer_;
   mutable CUDAVector<data_size_t> cuda_leaf_count_stat_buffer_;
+  mutable CUDAVector<ExactSumDigit> cuda_refit_exact_buffer_;
+  mutable CUDAVector<unsigned int> cuda_refit_nonfin_buffer_;
   mutable data_size_t refit_num_data_ = 0;
   uint32_t* cuda_bitset_;
   size_t cuda_bitset_len_;

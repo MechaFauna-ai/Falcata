@@ -79,6 +79,7 @@ class CUDAMultiQuantileLoss : public CUDAObjectiveInterface<MultiQuantileLoss> {
   mutable CUDAVector<double> cuda_residual_buffer_;
   mutable CUDAVector<double> cuda_weights_prefix_sum_;
   mutable CUDAVector<label_t> cuda_weight_by_leaf_buffer_;
+  bool deterministic_ = false;
 };
 
 }  // namespace Falcata
