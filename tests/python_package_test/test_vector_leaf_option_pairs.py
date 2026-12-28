@@ -19,7 +19,7 @@ OPTIONS = {
     "lambda_l2": {"lambda_l2": 50.0},
     "max_delta_step": {"max_delta_step": 0.2},
     "path_smooth": {"path_smooth": 50.0},
-    "min_gain_to_split": {"min_gain_to_split": 600.0},
+    "min_gain_to_split": {"min_gain_to_split": 5000.0},
     "extra_trees": {"extra_trees": True},
     "feature_fraction_bynode": {"feature_fraction_bynode": 0.4},
     "post_prune_gamma": {"post_prune_gamma": 600.0},
@@ -47,7 +47,22 @@ MODES = {
     "era_corr": {"objective": "era_corr"},
     "era_sharpe": {"objective": "era_sharpe"},
 }
+MODES.update(
+    {
+        f"oblivious_{name}": {**MODES["oblivious"], **mode}
+        for name, mode in MODES.items()
+        if name not in ("leaf-wise", "level-wise", "oblivious")
+    }
+)
 ALWAYS_TRAIN = ("leaf-wise", "level-wise", "quantized", "quantized_renewed", "sketched", "dart", "rf")
+OBLIVIOUS_TRAINS = ("oblivious", *(f"oblivious_{name}" for name in ALWAYS_TRAIN[2:]))
+OBLIVIOUS_REFUSES = {
+    "post_prune_gamma",
+    "monotone_constraints",
+    "interaction_constraints",
+    "cat_random_search",
+    "missing_value_policy",
+}
 
 
 def _data():
@@ -97,7 +112,7 @@ def _train(device, categorical, *changes):
 @pytest.mark.parametrize("mode", list(MODES))
 def test_an_option_is_refused_or_changes_the_model(mode, categorical, device):
     alone = _train(device, categorical, MODES[mode])
-    if mode in ALWAYS_TRAIN:
+    if mode in ALWAYS_TRAIN + OBLIVIOUS_TRAINS:
         assert alone is not None
     options = {name: option for name, option in OPTIONS.items() if categorical or name != "cat_random_search"}
     both = {name: _train(device, categorical, MODES[mode], option) for name, option in options.items()}
@@ -108,3 +123,7 @@ def test_an_option_is_refused_or_changes_the_model(mode, categorical, device):
     assert [name for name in trained if np.array_equal(both[name], alone)] == []
     if mode in ALWAYS_TRAIN:
         assert trained == set(options)
+    if mode in OBLIVIOUS_TRAINS:
+        assert trained == set(options) - OBLIVIOUS_REFUSES
+    elif mode.startswith("oblivious_"):
+        assert trained == set()

@@ -186,6 +186,22 @@ struct VectorLeafReg {
     return gain;
   }
 
+  /*! \brief Output and Gain for a node of an oblivious level, which can be empty or carry no hessian */
+  FLC_HOSTDEV double NodeOutput(const double grad, const double hess, const double l2, const data_size_t count,
+                                const double parent_output) const {
+    if (count <= 0) {
+      return parent_output;
+    }
+    if (!(hess + l2 > static_cast<double>(kEpsilon))) {
+      return smoothing() ? SplitGainMath::ApplyPathSmoothing<double>(0.0, path_smooth, count, parent_output) : 0.0;
+    }
+    return Output(grad, hess, l2, count, parent_output);
+  }
+  FLC_HOSTDEV double NodeGain(const double grad, const double hess, const double l2, const data_size_t count,
+                              const double parent_output) const {
+    return count > 0 && hess + l2 > static_cast<double>(kEpsilon) ? Gain(grad, hess, l2, count, parent_output) : 0.0;
+  }
+
   /*! \brief the parent's gain a categorical split must beat: with smoothing the gain at the parent's actual output,
    *  otherwise its own optimum (as FeatureHistogram::FindBestThresholdCategoricalInner) */
   FLC_HOSTDEV double CategoricalParentGain(const double grad, const double hess, const double l2,
@@ -256,6 +272,9 @@ struct VectorLeafSmoothRefit {
     return child >= 0 ? static_cast<data_size_t>(node_labels[At(child, t)]) : label_count[At(~child, t)];
   }
   FLC_HOSTDEV double ChildOutput(const int child, const int t, const double parent_output) const {
+    if ((child >= 0 ? node_count[child] : leaf_count[~child]) <= 0) {
+      return parent_output;  // an oblivious level can leave a child without rows
+    }
     const data_size_t count = Count(child, t);
     const double output = Newton(Grad(child, t), Hess(child, t), count);
     return path_smooth > static_cast<double>(kEpsilon) ?
@@ -531,6 +550,104 @@ FLC_HOSTDEV inline bool ImputedBin(const HESS& bin_hess, const int num_bin, cons
   }
   *imputed_bin = static_cast<double>(chosen);
   return true;
+}
+
+/*! \brief State bits of a threshold of an oblivious level: some node splits validly there, some node would get a child
+ *  below the minimums (which rules the threshold out), and some node's outputs change */
+constexpr int kObliviousValid = 1;
+constexpr int kObliviousInvalid = 2;
+constexpr int kObliviousMoves = 4;
+
+/*! \brief The thresholds a numerical feature offers to an oblivious level, as in the scalar oblivious learners: a
+ *  prefix of the bins goes left, with the missing values left (first direction) or right */
+struct ObliviousNumericalScan {
+  int num_bin;
+  int default_bin;
+  bool zero_missing;
+  bool nan_missing;
+  int num_directions;
+
+  FLC_HOSTDEV ObliviousNumericalScan(const int num_bin, const bool zero_missing, const bool nan_missing,
+                                     const uint32_t default_bin)
+      : num_bin(num_bin), default_bin(static_cast<int>(default_bin)), zero_missing(zero_missing),
+        nan_missing(nan_missing), num_directions(zero_missing || nan_missing ? 2 : 1) {}
+
+  FLC_HOSTDEV static bool DefaultLeft(const int direction) { return direction == 0; }
+  FLC_HOSTDEV int LastThreshold(const bool default_left) const {
+    return nan_missing && default_left ? num_bin - 3 : num_bin - 2;
+  }
+  /*! \brief the bin of the missing values if they go left before any threshold, else -1 */
+  FLC_HOSTDEV int MissingBin(const bool default_left) const {
+    if (!default_left) {
+      return -1;
+    }
+    return nan_missing ? num_bin - 1 : (zero_missing && default_bin < num_bin ? default_bin : -1);
+  }
+  FLC_HOSTDEV bool IsZeroBin(const int bin) const { return zero_missing && bin == default_bin; }
+  /*! \brief the zero bin adds nothing to a prefix, except where it is the whole prefix */
+  FLC_HOSTDEV bool IsThreshold(const int bin, const bool default_left) const {
+    return !IsZeroBin(bin) || (default_left && default_bin == 0);
+  }
+};
+
+/*! \brief extra_trees for an oblivious level: the scalar oblivious learners' draw in [0, num_bin - 2] */
+FLC_HOSTDEV inline int ObliviousExtraThreshold(const int extra_seed, const uint64_t tree_index, const int depth,
+                                               const int real_feature, const int num_bin) {
+  const uint64_t key = (static_cast<uint64_t>(extra_seed) << 32) ^ (tree_index * 0x9e3779b97f4a7c15ULL) ^
+                       (static_cast<uint64_t>(depth) << 20) ^ static_cast<uint64_t>(real_feature);
+  return static_cast<int>(vector_leaf_key::Mix(key) % static_cast<uint64_t>(num_bin - 1));
+}
+
+/*! \brief Rows of a bin, from its hessian share of the node (the histograms carry no counts) */
+FLC_HOSTDEV inline double ObliviousCountFactor(const data_size_t count, const double sum_hess) {
+  return sum_hess > static_cast<double>(kEpsilon) ? static_cast<double>(count) / sum_hess : 0.0;
+}
+FLC_HOSTDEV inline data_size_t ObliviousBinCount(const double hess, const double count_factor) {
+  const double rows = hess * count_factor + 0.5;
+  return rows > 0.0 ? static_cast<data_size_t>(rows) : 0;
+}
+
+/*! \brief The regularization of each searched plane; target_weights scale the planes (VectorLeafReg::ForPlane) */
+struct ObliviousPlaneRegs {
+  VectorLeafReg reg;
+  double scale[16];
+
+  ObliviousPlaneRegs() = default;
+  /*! \param plane_scales one factor per plane, or nullptr: every plane as it is */
+  ObliviousPlaneRegs(const VectorLeafReg& reg, const double* plane_scales, const int num_planes) : reg(reg) {
+    for (int k = 0; k < 16; ++k) {
+      scale[k] = plane_scales != nullptr && k < num_planes ? plane_scales[k] : 1.0;
+    }
+  }
+  FLC_HOSTDEV VectorLeafReg Plane(const int k) const { return reg.ForPlane(scale[k]); }
+  /*! \brief the same without smoothing: nothing smooths the root */
+  ObliviousPlaneRegs Unsmoothed() const {
+    ObliviousPlaneRegs out = *this;
+    out.reg.path_smooth = 0.0;
+    return out;
+  }
+};
+
+/*! \brief One node's gain change if a level splits it, summed over the targets. *moves: whether some target's child
+ *  outputs differ; with a cap, all of them can sit at the cap and only rounding makes the gain positive. */
+FLC_HOSTDEV inline double ObliviousNodeGain(const ObliviousPlaneRegs& regs, const int num_planes, const double* left_grad,
+                                            const double* node_grad, const double* node_output,
+                                            const double left_hess, const double right_hess, const double l2,
+                                            const data_size_t left_count, const data_size_t right_count,
+                                            const double node_gain, bool* moves) {
+  double gain = -node_gain;
+  *moves = !(regs.reg.max_delta_step > 0.0);
+  for (int k = 0; k < num_planes; ++k) {
+    const VectorLeafReg reg = regs.Plane(k);
+    const double right_grad = node_grad[k] - left_grad[k];
+    gain += reg.NodeGain(left_grad[k], left_hess, l2, left_count, node_output[k]) +
+            reg.NodeGain(right_grad, right_hess, l2, right_count, node_output[k]);
+    if (!*moves) {
+      *moves = OutputsDiffer(reg.NodeOutput(left_grad[k], left_hess, l2, left_count, node_output[k]),
+                             reg.NodeOutput(right_grad, right_hess, l2, right_count, node_output[k]));
+    }
+  }
+  return gain;
 }
 
 }  // namespace Falcata

@@ -2334,6 +2334,7 @@ void CUDASingleGPUTreeLearner::ResolveVectorHessianMode() {
   const std::string& obj = config_->objective;
   vec_hessian_group_ =
     vector_leaf_cpu::TargetHessianGroups(config_, LabelMetadata(), vec_full_targets_, vec_target_weights_);
+  vector_leaf_cpu::CheckObliviousHessians(config_, LabelMetadata(), vec_hessian_group_);
   vec_labels_differ_ = !vec_hessian_group_.empty();
   if (config_->sketch_method == std::string("auto") && vec_sketch_method_ != VecSketchMethod::kNone) {
     const std::string method = config_->ResolvedSketchMethod(vec_labels_differ_);
@@ -2658,6 +2659,63 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
       tree->cuda_leaf_values_vec_ref(),
       tree->cuda_leaf_value_ref());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void CUDASingleGPUTreeLearner::TrainObliviousVectorTree(CUDATree* tree) {
+  if (nccl_communicator_ != nullptr || fp_merge_state_ != nullptr) {
+    Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf needs num_gpu=1.");
+  }
+  if (cuda_oblivious_vector_trainer_ == nullptr) {
+    cuda_oblivious_vector_trainer_.reset(new CUDAObliviousVectorTrainer());
+  }
+  const CUDAColumnData* column_data = cuda_data_partition_->cuda_column_data();
+  if (column_data == nullptr) {
+    column_data = train_data_->cuda_column_data();
+  }
+  const uint64_t tree_index = cuda_oblivious_tree_counter_++;
+  CUDAObliviousVectorInput input;
+  input.gradients = gradients_;
+  input.hessians = hessians_;
+  if (config_->use_quantized_grad) {
+    for (int plane = 0; plane < vec_num_targets_; ++plane) {
+      input.quantized_planes.push_back(reinterpret_cast<const uint32_t*>(
+          cuda_gradient_discretizer_->discretized_gradients_and_hessians(plane)));
+    }
+    input.gradient_scales = cuda_gradient_discretizer_->grad_scale_ptr();
+    input.hessian_scale = cuda_gradient_discretizer_->hess_scale_ptr();
+    input.hessian_ridge_quanta = oblivious_hessian_ridge_quanta_;
+  }
+  input.num_planes = vec_num_targets_;
+  input.plane_scales = vec_plane_scales_.empty() ? nullptr : vec_plane_scales_.data();
+  input.used_indices = cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+  input.num_used = cuda_data_partition_->root_num_data();
+  input.set_outputs = !vec_needs_full_refit_;
+  input.tree_index = tree_index;
+  input.root_key = vector_leaf_key::Root(tree_index);
+  cuda_oblivious_vector_trainer_->Train(train_data_, column_data, config_, &col_sampler_, input, tree,
+                                        cuda_data_partition_->mutable_cuda_data_index_to_leaf_index());
+  if (!vec_needs_full_refit_) {
+    // the rows of each leaf are gathered only if a leaf renewal asks for them
+    oblivious_partition_deferred_ = true;
+    oblivious_partition_num_leaves_ = tree->num_leaves();
+    return;
+  }
+  cuda_data_partition_->PartitionFromLeafMap(tree->num_leaves(), nullptr, &leaf_num_data_, &leaf_data_start_);
+  bool has_empty_leaf = false;
+  for (int leaf = 0; leaf < tree->num_leaves(); ++leaf) {
+    has_empty_leaf |= tree->data_count(~leaf) == 0 && tree->num_leaves() > 1;
+  }
+  if (has_empty_leaf) {
+    // such a leaf takes its parent's output, which only the walk down the tree knows
+    RefitFullVectorLeavesSmoothCUDA(
+        tree, vector_leaf_cpu::RefitMinSumHessian(config_, LabelMetadata().label_missing() != nullptr));
+  } else {
+    RefitFullVectorLeavesCUDA(tree);
+  }
+  tree->SyncLeafOutputFromCUDAToHost();
+  if (tree->num_leaves() > 1) {
+    tree->RecomputeInternalValuesFromLeaves();
+  }
 }
 
 void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, const double min_sum_hessian) {
@@ -8586,6 +8644,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       config_->lambda_l1, config_->lambda_l2,  config_->path_smooth, config_->max_delta_step,
       root_count, 0.0));
     tree->SyncLeafOutputFromHostToCUDA();
+  }
+  if (config_->tree_growth == std::string("oblivious") && vec_num_targets_ > 1) {
+    TrainObliviousVectorTree(tree.get());
+    whole_host_leaf_cache_stale_ = false;
+    last_tree_num_leaves_ = tree->num_leaves();
+    tree_in_progress_ = false;
+    return tree.release();
   }
   if (config_->tree_growth == std::string("oblivious")) {
     if (cuda_oblivious_trainer_ == nullptr) {

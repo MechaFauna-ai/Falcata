@@ -30,6 +30,7 @@
 #include "cuda_era_tree.hpp"
 #include "cuda_piecewise_linear_tree.hpp"
 #include "cuda_oblivious_tree.hpp"
+#include "cuda_oblivious_vector_tree.hpp"
 #include "cuda_sparse_oblique.hpp"
 #include "cuda_wide_tree_learner.hpp"
 #include "../serial_tree_learner.h"
@@ -1436,6 +1437,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief Size the per-plane buffers for vec_sketch_targets_ + vec_hessian_planes_ planes */
   void ResizeVectorPlanes();
   void LaunchVectorLeafLabelCountKernel(const uint32_t* label_missing, int num_leaves, data_size_t* out_label_count);
+  /*! \brief tree_growth=oblivious for multi-target vector leaves: grow the tree, and refit its leaves if need be */
+  void TrainObliviousVectorTree(CUDATree* tree);
   void LaunchVectorSmoothRefitKernel(const VectorLeafSmoothRefit& refit, double* leaf_value_scalar);
   const score_t* VectorPlaneHessianPtr(int plane) const {
     return vec_single_plane_hess_ ? hessians_ : (hessians_ + static_cast<size_t>(plane) * num_data_);
@@ -1830,6 +1833,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::unique_ptr<CUDAGradientDiscretizer> cuda_gradient_discretizer_;
   // native GPU oblivious (symmetric) tree trainer (lazily constructed when tree_growth=oblivious)
   std::unique_ptr<CUDAObliviousTreeTrainer> cuda_oblivious_trainer_;
+  std::unique_ptr<CUDAObliviousVectorTrainer> cuda_oblivious_vector_trainer_;
   uint64_t cuda_oblivious_tree_counter_ = 0;
   double oblivious_hessian_ridge_quanta_ = 0.0;
   mutable bool oblivious_partition_deferred_ = false;

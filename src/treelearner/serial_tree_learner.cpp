@@ -28,6 +28,7 @@
 #include "cost_effective_gradient_boosting.hpp"
 #include "oblique_mhld_math.hpp"
 #include "serial_vector_leaf.hpp"
+#include "serial_vector_leaf_oblivious.hpp"
 #include "serial_vector_leaf_reg.hpp"
 #include "vector_leaf_histogram.hpp"
 
@@ -4451,10 +4452,21 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     best_split[static_cast<size_t>(leaf)] = std::move(winner);
   };
 
-  build_hist_for_leaf(0);
-  find_best_split_for_leaf(0);
+  const bool oblivious = config_->tree_growth == std::string("oblivious");
+  if (oblivious) {
+    vector_leaf_cpu::GrowObliviousVectorTree(
+        vector_leaf_cpu::ObliviousVectorInput{&active_features, &feat_bin_offsets, sketch_grad, shared_hess, K,
+                                              ObliviousPlaneRegs(reg, plane_scales.data(), K),
+                                              eff_lambda_l2, !plan.needs_full_refit, tree_id, root_node_key,
+                                              num_threads},
+        train_data_, config_, &col_sampler_, data_partition_.get(), hist_builder, leaf_sum_g[0], root_h, root_cnt,
+        tree.get());
+  } else {
+    build_hist_for_leaf(0);
+    find_best_split_for_leaf(0);
+  }
 
-  for (int split = 0; split < max_leaves - 1; ++split) {
+  for (int split = 0; !oblivious && split < max_leaves - 1; ++split) {
     bool did_split = false;
     int split_left_leaf = -1;
     int split_right_leaf = -1;
@@ -4648,7 +4660,12 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
 
   if (plan.needs_full_refit ||
       (!IsCUDATreeLearner() && config_->use_quantized_grad && config_->quant_train_renew_leaf)) {
-    if (vector_leaf_cpu::UsesRefitWalk(config_)) {
+    // an oblivious leaf without rows takes its parent's output, which only the walk down the tree knows
+    bool has_empty_leaf = false;
+    for (int leaf = 0; oblivious && leaf < tree->num_leaves(); ++leaf) {
+      has_empty_leaf |= data_partition_->leaf_count(leaf) == 0;
+    }
+    if (vector_leaf_cpu::UsesRefitWalk(config_) || has_empty_leaf) {
       const Metadata& labels = LabelMetadata();
       vector_leaf_cpu::RefitFullVectorLeavesSmoothCPU(
           tree.get(), train_data_, data_partition_.get(), config_, gradients, hessians, num_data_, T,
