@@ -492,6 +492,9 @@ class CUDADataPartition: public NCCLInfo {
                             std::vector<data_size_t>* host_leaf_data_start,
                             bool keep_row_order = false);
 
+  /*! \brief Sort `count` device row indices in ascending order in place (used for deterministic ancestor renewal). */
+  void SortRowIndicesInPlace(data_size_t* device_indices, data_size_t count, cudaStream_t stream);
+
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
     CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;

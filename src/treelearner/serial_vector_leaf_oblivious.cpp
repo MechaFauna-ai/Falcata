@@ -43,10 +43,12 @@ struct ObliviousVectorSearch {
 /*!
  * \brief Best level split of one feature; `best` is replaced if this feature has a better one.
  * \param hists each node's histogram of the feature: [bin][hessian, gradient of plane 0, 1, ...]; unused for empty nodes
+ * \param counts each node's exact row count per bin; unused for empty nodes
  */
 void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dataset* train_data, int feature,
-                                         const ObliviousVectorLevel& level, const std::vector<const double*>& hists,
-                                         double gain_weight, ObliviousVectorSplit* best) {
+                                  const ObliviousVectorLevel& level, const std::vector<const double*>& hists,
+                                  const std::vector<const data_size_t*>& counts, double gain_weight,
+                                  ObliviousVectorSplit* best) {
   const Config* config = search.config;
   const BinMapper* mapper = train_data->FeatureBinMapper(feature);
   const int num_bin = mapper->num_bin();
@@ -67,16 +69,11 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
     found.gain = gain * gain_weight;
     return found.IsBetterThan(*best);
   };
-  std::vector<double> count_factor(static_cast<size_t>(num_nodes), 0.0);
-  for (int u = 0; u < num_nodes; ++u) {
-    count_factor[static_cast<size_t>(u)] = ObliviousCountFactor(level.count[static_cast<size_t>(u)],
-                                                                level.sum_hess[static_cast<size_t>(u)]);
-  }
   const auto row_of = [&hists, K](int u, int b) {
     return hists[static_cast<size_t>(u)] + static_cast<size_t>(b) * static_cast<size_t>(K + 1);
   };
-  const auto bin_count = [&](int u, int b) {
-    return ObliviousBinCount(row_of(u, b)[0], count_factor[static_cast<size_t>(u)]);
+  const auto bin_count = [&counts](int u, int b) {
+    return counts[static_cast<size_t>(u)][static_cast<size_t>(b)];
   };
   std::vector<double> left(static_cast<size_t>(K));
   // one node's gain change for a given left side; *moves tells whether the outputs of its children differ
@@ -246,9 +243,13 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
     }
     return;
   }
+  const auto cat_ratio = [&](int b) {
+    const double denom = total_hess[static_cast<size_t>(b)] + config->cat_smooth;
+    return denom > 0.0 ? total_grad[static_cast<size_t>(b)] / denom : 0.0;
+  };
   std::sort(cats.begin(), cats.end(), [&](int a, int b) {
-    const double va = total_grad[static_cast<size_t>(a)] / (total_hess[static_cast<size_t>(a)] + config->cat_smooth);
-    const double vb = total_grad[static_cast<size_t>(b)] / (total_hess[static_cast<size_t>(b)] + config->cat_smooth);
+    const double va = cat_ratio(a);
+    const double vb = cat_ratio(b);
     return va != vb ? va < vb : a < b;
   });
   const int max_size = std::min(has_other ? num_cats : num_cats - 1, config->max_cat_threshold);
@@ -329,10 +330,11 @@ void GrowObliviousVectorTree(const ObliviousVectorInput& in, const Dataset* trai
 
   std::vector<int> leaves = {0};
   std::vector<std::vector<double>> hists(1);  // per node of the level; empty for a node without rows
-  const auto build = [&](int leaf, std::vector<double>* hist) {
+  std::vector<std::vector<data_size_t>> bin_counts(1);  // exact row count per bin for each node
+  const auto build = [&](int leaf, std::vector<double>* hist, std::vector<data_size_t>* counts) {
     data_size_t count = 0;
     const data_size_t* rows = partition->GetIndexOnLeaf(leaf, &count);
-    builder->Build(rows, count, in.hess, in.grad, stride, hist);
+    builder->Build(rows, count, in.hess, in.grad, stride, hist, counts);
   };
   uint64_t level_key = in.root_key;
   std::vector<int8_t> mask;
@@ -344,7 +346,7 @@ void GrowObliviousVectorTree(const ObliviousVectorInput& in, const Dataset* trai
       break;
     }
     if (depth == 0) {
-      build(0, &hists[0]);
+      build(0, &hists[0], &bin_counts[0]);
     }
     SampleObliviousLevelFeatures(config, col_sampler, tree, leaves[0], level_key, train_data->num_features(), &mask);
     level_key = vector_leaf_key::Left(level_key);
@@ -357,12 +359,15 @@ void GrowObliviousVectorTree(const ObliviousVectorInput& in, const Dataset* trai
       OMP_LOOP_EX_BEGIN();
       const int feature = (*in.features)[static_cast<size_t>(i)];
       if (mask[static_cast<size_t>(feature)] != 0) {
-        const size_t offset = (*in.bin_offsets)[static_cast<size_t>(i)] * static_cast<size_t>(K + 1);
+        const size_t bin_offset = (*in.bin_offsets)[static_cast<size_t>(i)];
+        const size_t offset = bin_offset * static_cast<size_t>(K + 1);
         std::vector<const double*> feature_hists(hists.size(), nullptr);
+        std::vector<const data_size_t*> feature_counts(bin_counts.size(), nullptr);
         for (size_t u = 0; u < hists.size(); ++u) {
           feature_hists[u] = hists[u].empty() ? nullptr : hists[u].data() + offset;
+          feature_counts[u] = bin_counts[u].empty() ? nullptr : bin_counts[u].data() + bin_offset;
         }
-        FindBestObliviousVectorSplit(search, train_data, feature, level, feature_hists,
+        FindBestObliviousVectorSplit(search, train_data, feature, level, feature_hists, feature_counts,
                                      col_sampler->feature_group_gain_weight(feature),
                                      &thread_best[static_cast<size_t>(omp_get_thread_num())]);
       }
@@ -423,19 +428,24 @@ void GrowObliviousVectorTree(const ObliviousVectorInput& in, const Dataset* trai
 
     // histograms of the next level: build the smaller child, subtract for the larger one
     std::vector<std::vector<double>> next_hists(static_cast<size_t>(children.num_nodes));
+    std::vector<std::vector<data_size_t>> next_counts(static_cast<size_t>(children.num_nodes));
     if (depth + 1 < config->max_depth) {
       for (int u = 0; u < level.num_nodes; ++u) {
         const size_t l = static_cast<size_t>(2 * u);
         const size_t r = l + 1;
         std::vector<double>* parent_hist = &hists[static_cast<size_t>(u)];
+        std::vector<data_size_t>* parent_counts = &bin_counts[static_cast<size_t>(u)];
         if (children.count[l] == 0 || children.count[r] == 0) {
-          next_hists[children.count[l] == 0 ? r : l].swap(*parent_hist);
+          const size_t kept = children.count[l] == 0 ? r : l;
+          next_hists[kept].swap(*parent_hist);
+          next_counts[kept].swap(*parent_counts);
           continue;
         }
         const size_t smaller = children.count[l] < children.count[r] ? l : r;
         const size_t larger = smaller == l ? r : l;
-        build(leaves[smaller], &next_hists[smaller]);
+        build(leaves[smaller], &next_hists[smaller], &next_counts[smaller]);
         next_hists[larger].swap(*parent_hist);
+        next_counts[larger].swap(*parent_counts);
         double* dst = next_hists[larger].data();
         const double* src = next_hists[smaller].data();
         const int64_t size = static_cast<int64_t>(next_hists[larger].size());
@@ -443,12 +453,20 @@ void GrowObliviousVectorTree(const ObliviousVectorInput& in, const Dataset* trai
         for (int64_t i = 0; i < size; ++i) {
           dst[i] -= src[i];
         }
+        data_size_t* dst_cnt = next_counts[larger].data();
+        const data_size_t* src_cnt = next_counts[smaller].data();
+        const int64_t cnt_size = static_cast<int64_t>(next_counts[larger].size());
+#pragma omp parallel for num_threads(num_threads) schedule(static, 1024) if (cnt_size >= 4096)
+        for (int64_t i = 0; i < cnt_size; ++i) {
+          dst_cnt[i] -= src_cnt[i];
+        }
       }
     }
     for (auto& hist : hists) {
       builder->Release(&hist);
     }
     hists.swap(next_hists);
+    bin_counts.swap(next_counts);
     level = std::move(children);
   }
   for (auto& hist : hists) {

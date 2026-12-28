@@ -598,15 +598,6 @@ FLC_HOSTDEV inline int ObliviousExtraThreshold(const int extra_seed, const uint6
   return static_cast<int>(vector_leaf_key::Mix(key) % static_cast<uint64_t>(num_bin - 1));
 }
 
-/*! \brief Rows of a bin, from its hessian share of the node (the histograms carry no counts) */
-FLC_HOSTDEV inline double ObliviousCountFactor(const data_size_t count, const double sum_hess) {
-  return sum_hess > static_cast<double>(kEpsilon) ? static_cast<double>(count) / sum_hess : 0.0;
-}
-FLC_HOSTDEV inline data_size_t ObliviousBinCount(const double hess, const double count_factor) {
-  const double rows = hess * count_factor + 0.5;
-  return rows > 0.0 ? static_cast<data_size_t>(rows) : 0;
-}
-
 /*! \brief The regularization of each searched plane; target_weights scale the planes (VectorLeafReg::ForPlane) */
 struct ObliviousPlaneRegs {
   VectorLeafReg reg;

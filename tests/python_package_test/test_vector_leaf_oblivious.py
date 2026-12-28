@@ -382,10 +382,8 @@ def test_leaves_without_rows_take_their_parents_output(objective, path_smooth, d
     ids="-".join,
 )
 def test_other_options_train_a_useful_model(options, device):
-    if device == "cuda" and options.get("quant_train_renew_leaf"):
-        pytest.skip("CUDA vector leaves do not support quant_train_renew_leaf")
     quantized = options.get("use_quantized_grad", False)
-    categories = 0 if device == "cuda" and quantized else 6  # not supported together on CUDA
+    categories = 6
     X, Y = _data(categories=categories)
     objective = options.get("objective", "multi_regression")
     y = _labels(objective, Y)
@@ -412,11 +410,21 @@ def test_weights_and_zero_as_missing(device):
     params = _params(device, 2, zero_as_missing=True)
     vector = lgb.train(params, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1), weight=weight), 6)
     scalar_params = {**params, "objective": "regression", "tree_mode": "scalar", "num_class": 1}
-    # with row weights, scalar oblivious trees count the rows of a bin exactly on CUDA; the CPU and vector leaves on both
-    # devices estimate them from the hessians, so the reference is the scalar CPU model
-    scalar_params.update(device_type="cpu")
-    scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0], weight=weight), 6)
-    np.testing.assert_allclose(vector.predict(X)[:, 1], scalar.predict(X), rtol=1e-4, atol=1e-4)
+    # Oblivious vector leaves count bin rows exactly on both CPU and CUDA, matching scalar oblivious CUDA.
+    if device == "cuda" or os.environ.get("TASK", "") == "cuda":
+        scalar_params.update(device_type="cuda")
+        scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0], weight=weight), 6)
+        np.testing.assert_allclose(vector.predict(X)[:, 1], scalar.predict(X), rtol=1e-4, atol=1e-4)
+    else:
+        # Scalar CPU oblivious still estimates bin counts from Hessians; with min_data_in_leaf=1 both agree.
+        p1 = {**params, "min_data_in_leaf": 1}
+        v1 = lgb.train(p1, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1), weight=weight), 6)
+        s1 = lgb.train(
+            {**p1, "objective": "regression", "tree_mode": "scalar", "num_class": 1},
+            lgb.Dataset(X, Y[:, 0], weight=weight),
+            6,
+        )
+        np.testing.assert_allclose(v1.predict(X)[:, 1], s1.predict(X), rtol=1e-4, atol=1e-4)
 
 
 @pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
@@ -712,3 +720,179 @@ def test_cuda_models_with_a_refit_repeat_exactly(extra):
         booster = lgb.train(_params("cuda", 6, max_depth=6, **extra), lgb.Dataset(X, labels), 5)
         models.add(booster.model_to_string().split("parameters:")[0])
     assert len(models) == 1
+
+
+def _collect_leaves(node):
+    if "leaf_index" in node:
+        return [node]
+    return _collect_leaves(node["left_child"]) + _collect_leaves(node["right_child"])
+
+
+@DEVICES
+def test_skewed_weights_enforce_min_data_and_min_hessian(device):
+    """Exact bin row counts prevent tiny-weight bins from bypassing min_data_in_leaf / min_sum_hessian_in_leaf."""
+    rng = np.random.default_rng(11)
+    n = 400
+    X = np.zeros((n, 3), dtype=np.float64)
+    X[:, 0] = np.where(np.arange(n) < 200, 0.0, 1.0)
+    X[:, 1] = np.where(np.arange(n) < 200, 0.0, np.where(np.arange(n) < 300, 0.0, 1.0))
+    # Put a single tiny-weight row in (0, 1) that would round to 0 under Hessian-estimated counts.
+    X[0, 1] = 1.0
+    X[:, 2] = np.where(np.arange(n) < 200, 0, np.where(np.arange(n) < 300, 1, 2))
+    X[0, 2] = 3
+    weight = np.full(n, 10.0)
+    weight[0] = 0.05
+    Y = np.column_stack(
+        [
+            X[:, 0] * 5.0 + X[:, 1] * 3.0 + rng.normal(scale=0.1, size=n),
+            -X[:, 0] * 4.0 + X[:, 1] * 2.0 + rng.normal(scale=0.1, size=n),
+        ]
+    )
+    min_data = 5
+    min_hess = 10.0
+    params = _params(
+        device,
+        2,
+        max_depth=3,
+        min_data_in_leaf=min_data,
+        min_sum_hessian_in_leaf=min_hess,
+        min_data_per_group=1,
+        max_cat_to_onehot=10,
+    )
+    booster = lgb.train(params, lgb.Dataset(X, Y, weight=weight, categorical_feature=[2]), 5)
+    for tree in booster.dump_model()["tree_info"]:
+        for leaf in _collect_leaves(tree["tree_structure"]):
+            if leaf["leaf_count"] > 0:
+                assert leaf["leaf_count"] >= min_data
+                assert leaf["leaf_weight"] >= min_hess - 1e-9
+
+
+@DEVICES
+def test_multi_quantile_empty_leaves_renew_from_ancestor(device):
+    """Empty leaves in multi_quantile oblivious trees inherit their nearest populated ancestor's renewed quantile."""
+    rng = np.random.default_rng(17)
+    # Four populated combinations: (0,0,0), (0,0,1), (1,0,0), (1,1,0).
+    # With boost_from_average=True and alphas=[0.15, 0.85], q15 lies between -10 and +10 (x2 splits x0==0),
+    # while q85 lies between 50 and 150 (x1 splits x0==1). Larger counts on x0==1 ensure depth 2 splits on x1
+    # (creating empty (0,1)) before depth 3 splits on x2 (giving empty (0,1,0)/(0,1,1) multi-descendant ancestor x0==0).
+    n_lo, n_hi = 50, 120
+    X = np.vstack(
+        [
+            np.column_stack([np.zeros(n_lo), np.zeros(n_lo), np.zeros(n_lo)]),
+            np.column_stack([np.zeros(n_lo), np.zeros(n_lo), np.ones(n_lo)]),
+            np.column_stack([np.ones(n_hi), np.zeros(n_hi), np.zeros(n_hi)]),
+            np.column_stack([np.ones(n_hi), np.ones(n_hi), np.zeros(n_hi)]),
+        ]
+    )
+    y = np.concatenate(
+        [
+            rng.normal(-10.0, 0.2, n_lo),
+            rng.normal(10.0, 0.2, n_lo),
+            rng.normal(50.0, 0.2, n_hi),
+            rng.normal(150.0, 0.2, n_hi),
+        ]
+    )
+    alphas = [0.15, 0.85]
+    params = _params(
+        device,
+        len(alphas),
+        objective="multi_quantile",
+        quantile_alphas=alphas,
+        max_depth=3,
+        learning_rate=1.0,
+        min_data_in_leaf=5,
+    )
+    booster = lgb.train(params, lgb.Dataset(X, y), 1)
+    splits = [lv[0] for lv in _splits_by_level(booster.dump_model()["tree_info"][0])]
+    assert splits == [0, 2, 1]
+    # (1, 0, 1) and (1, 1, 1) are empty leaves whose nearest populated ancestor is (x0 == 1),
+    # which has two populated descendant leaves (1, 0, 0) and (1, 1, 0) -> multi-descendant ancestor renewal.
+    # (0, 1, 0) and (0, 1, 1) are empty leaves with single-descendant ancestors (0, 0, 0) and (0, 0, 1).
+    probe = np.array([[1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0]])
+    pred = booster.predict(probe)
+    np.testing.assert_allclose(pred[0], np.quantile(y[2 * n_lo :], alphas), atol=0.15)
+    np.testing.assert_allclose(pred[1], np.quantile(y[2 * n_lo :], alphas), atol=0.15)
+    np.testing.assert_allclose(pred[2], np.quantile(y[:n_lo], alphas), atol=0.15)
+    np.testing.assert_allclose(pred[3], np.quantile(y[n_lo : 2 * n_lo], alphas), atol=0.15)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA (set TASK=cuda)")
+def test_weighted_multi_quantile_repeats_and_matches_cpu_on_cuda():
+    """Weighted multi_quantile with tied residuals repeats bit-identically on CUDA, and continuous matches CPU."""
+    rng = np.random.default_rng(23)
+    n = 1200
+    X = rng.integers(0, 6, size=(n, 4)).astype(np.float64)
+    # Quantized integer targets create many tied residuals inside leaves.
+    y_tied = (X[:, 0] * 2 + (X[:, 1] > 2) * 3 + rng.integers(0, 3, size=n)).astype(np.float64)
+    weight = rng.choice([0.5, 1.0, 2.0, 4.0], size=n)
+    alphas = [0.25, 0.5, 0.75]
+    base = {
+        "objective": "multi_quantile",
+        "quantile_alphas": alphas,
+        "max_depth": 4,
+        "min_data_in_leaf": 10,
+        "deterministic": True,
+    }
+    models = []
+    for _ in range(4):
+        m = lgb.train(_params("cuda", len(alphas), **base), lgb.Dataset(X, y_tied, weight=weight), 6)
+        models.append(m.model_to_string().split("parameters:")[0])
+    assert len(set(models)) == 1
+    y_cont = X[:, 0] * 2 + (X[:, 1] > 2) * 3 + rng.normal(size=n)
+    cpu = lgb.train(_params("cpu", len(alphas), **base), lgb.Dataset(X, y_cont, weight=weight), 6)
+    cuda = lgb.train(_params("cuda", len(alphas), **base), lgb.Dataset(X, y_cont, weight=weight), 6)
+    np.testing.assert_allclose(cuda.predict(X), cpu.predict(X), rtol=1e-4, atol=1e-4)
+
+
+@DEVICES
+def test_combined_reset_leaving_oblivious_with_missing_labels(device):
+    """Switching from oblivious to leaf_wise alongside an objective parameter reset succeeds after labels gain NaN."""
+    X, Y = _data(800)
+    booster, data = _booster(device, X, Y)
+    booster.update()
+    data.set_label(_with_nan(Y))
+    booster.reset_parameter({"tree_growth": "leaf_wise", "boost_from_average": False})
+    booster.update()
+    assert booster.num_trees() == 2
+    assert np.isfinite(booster.predict(X)).all()
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA (set TASK=cuda)")
+def test_sampling_parity_after_switching_growth_mode():
+    """Switching leaf_wise -> oblivious keeps CPU and CUDA extra_trees / bynode sampling synchronized."""
+    X, Y = _data(1000)
+    base = {
+        "num_leaves": 16,
+        "max_depth": 4,
+        "extra_trees": True,
+        "feature_fraction_bynode": 0.5,
+        "boost_from_average": False,
+        "cuda_plan": "auto,nonquant_deterministic:on",
+    }
+    boosters = []
+    for device in ("cpu", "cuda"):
+        params = _params(device, 3, tree_growth="leaf_wise", **base)
+        b = lgb.Booster(params, lgb.Dataset(X, Y, params=params))
+        for _ in range(3):
+            b.update()
+        b.reset_parameter({"tree_growth": "oblivious", "max_depth": 4, "num_leaves": 16})
+        for _ in range(3):
+            b.update()
+        boosters.append(b)
+    np.testing.assert_allclose(boosters[1].predict(X), boosters[0].predict(X), rtol=1e-4, atol=1e-4)
+
+
+@DEVICES
+def test_zero_weights_and_zero_cat_smooth_are_finite(device):
+    """Zero-weight categories with cat_smooth=0 must not produce NaN sort ratios or invalid memory access."""
+    rng = np.random.default_rng(31)
+    n = 400
+    X = rng.normal(size=(n, 3))
+    X[:, 2] = rng.integers(0, 12, size=n)
+    Y = X[:, :2] @ rng.normal(size=(2, 3)) + rng.normal(scale=0.1, size=(n, 3))
+    weight = np.ones(n)
+    weight[X[:, 2] < 4] = 0.0
+    params = _params(device, 3, max_depth=4, cat_smooth=0.0, max_cat_to_onehot=2, min_data_per_group=1)
+    booster = lgb.train(params, lgb.Dataset(X, Y, weight=weight, categorical_feature=[2]), 4)
+    pred = booster.predict(X)
+    assert np.isfinite(pred).all()

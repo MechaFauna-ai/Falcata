@@ -3926,6 +3926,30 @@ void CUDADataPartition::PartitionFromLeafMap(
   }
 }
 
+void CUDADataPartition::SortRowIndicesInPlace(data_size_t* device_indices, const data_size_t count,
+                                              cudaStream_t stream) {
+  if (count <= 1) {
+    return;
+  }
+  const size_t n = static_cast<size_t>(count);
+  if (cuda_out_data_indices_in_leaf_.Size() < n) {
+    cuda_out_data_indices_in_leaf_.ResizeDiscard(n);
+  }
+  cub::DoubleBuffer<data_size_t> keys(device_indices, cuda_out_data_indices_in_leaf_.RawData());
+  size_t scratch_bytes = 0;
+  CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortKeys(nullptr, scratch_bytes, keys, count, 0,
+                                                      sizeof(data_size_t) * 8, stream));
+  if (cuda_leaf_sort_scratch_.Size() < scratch_bytes) {
+    cuda_leaf_sort_scratch_.ResizeDiscard(scratch_bytes);
+  }
+  CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortKeys(cuda_leaf_sort_scratch_.RawData(), scratch_bytes, keys, count, 0,
+                                                      sizeof(data_size_t) * 8, stream));
+  if (keys.Current() != device_indices) {
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(device_indices, keys.Current(), n * sizeof(data_size_t),
+                                         cudaMemcpyDeviceToDevice, stream));
+  }
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

@@ -31,6 +31,7 @@
 #include "serial_vector_leaf_oblivious.hpp"
 #include "serial_vector_leaf_reg.hpp"
 #include "vector_leaf_histogram.hpp"
+#include "vector_leaf_oblivious.hpp"
 
 namespace Falcata {
 
@@ -4111,6 +4112,10 @@ void SerialTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunctio
   const int total_jobs = num_leaves * dim;
   std::vector<double> renewed(static_cast<size_t>(total_jobs), 0.0);
   const int num_threads = OMP_NUM_THREADS();
+  std::vector<data_size_t> leaf_counts(static_cast<size_t>(num_leaves), 0);
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    leaf_counts[static_cast<size_t>(leaf)] = data_partition_->leaf_count(leaf);
+  }
 #pragma omp parallel for num_threads(num_threads) schedule(static) if (total_jobs >= 4 && num_data_ >= 256)
   for (int job = 0; job < total_jobs; ++job) {
     const int leaf = job / dim;
@@ -4127,6 +4132,52 @@ void SerialTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFunctio
     };
     renewed[static_cast<size_t>(job)] = obj->RenewTreeOutputForClass(
         t, tree->LeafOutput(leaf, t), residual_getter, idx, nullptr, cnt);
+  }
+  // Empty leaves (e.g., symmetric oblivious splits) inherit the renewed output of their nearest populated ancestor
+  // instead of keeping their un-renewed Newton search output.
+  const vector_leaf_cpu::EmptyLeafAncestors empty_ancestors =
+      vector_leaf_cpu::FindEmptyLeafAncestors(tree, leaf_counts.data());
+  if (!empty_ancestors.empty()) {
+    const size_t num_ancestors = empty_ancestors.ancestor_leaves.size();
+    std::vector<double> ancestor_renewed(num_ancestors * static_cast<size_t>(dim), 0.0);
+    std::vector<data_size_t> ancestor_rows;
+    for (size_t a = 0; a < num_ancestors; ++a) {
+      const auto& desc_leaves = empty_ancestors.ancestor_leaves[a];
+      if (desc_leaves.size() == 1) {
+        const int src = desc_leaves[0];
+        for (int t = 0; t < dim; ++t) {
+          ancestor_renewed[a * static_cast<size_t>(dim) + static_cast<size_t>(t)] =
+              renewed[static_cast<size_t>(src) * static_cast<size_t>(dim) + static_cast<size_t>(t)];
+        }
+        continue;
+      }
+      ancestor_rows.clear();
+      for (const int dl : desc_leaves) {
+        data_size_t cnt = 0;
+        const data_size_t* idx = data_partition_->GetIndexOnLeaf(dl, &cnt);
+        ancestor_rows.insert(ancestor_rows.end(), idx, idx + cnt);
+      }
+      std::sort(ancestor_rows.begin(), ancestor_rows.end());
+      const data_size_t ancestor_cnt = static_cast<data_size_t>(ancestor_rows.size());
+#pragma omp parallel for num_threads(num_threads) schedule(static) if (dim >= 4 && ancestor_cnt >= 256)
+      for (int t = 0; t < dim; ++t) {
+        const double* score_ptr = train_score + static_cast<size_t>(t) * stride;
+        auto residual_getter = [score_ptr](const label_t* label, int row) {
+          return static_cast<double>(label[row]) - score_ptr[row];
+        };
+        ancestor_renewed[a * static_cast<size_t>(dim) + static_cast<size_t>(t)] = obj->RenewTreeOutputForClass(
+            t, 0.0, residual_getter, ancestor_rows.data(), nullptr, ancestor_cnt);
+      }
+    }
+    for (int leaf = 0; leaf < num_leaves; ++leaf) {
+      const int slot = empty_ancestors.leaf_slot[static_cast<size_t>(leaf)];
+      if (slot >= 0) {
+        for (int t = 0; t < dim; ++t) {
+          renewed[static_cast<size_t>(leaf) * static_cast<size_t>(dim) + static_cast<size_t>(t)] =
+              ancestor_renewed[static_cast<size_t>(slot) * static_cast<size_t>(dim) + static_cast<size_t>(t)];
+        }
+      }
+    }
   }
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     for (int t = 0; t < dim; ++t) {

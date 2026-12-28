@@ -40,6 +40,7 @@
 #include "c_api_booster_internal.hpp"
 #include "c_api_internal.hpp"
 #include "objective/ordinal_cdf_objective.hpp"
+#include "treelearner/serial_vector_leaf.hpp"
 
 namespace Falcata {
 
@@ -164,6 +165,7 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
     // a subset of the extended training Dataset has the same bin mappers as that Dataset, so GBDT would accept
     // it, take its feature count, and only then fail in the stale tree learner
     CheckTrainDataUnchanged();
+    vector_leaf_cpu::CheckObliviousHessians(&config_, train_data->metadata());
     // build the new objective and metrics first and commit them only after GBDT accepted the data: GBDT
     // rejects data with other bin mappers (Fatal), and it must then keep pointing at objects that still
     // exist (replacing objective_fun_ up front freed the objective GBDT kept: use-after-free on the next
@@ -510,7 +512,8 @@ void Booster::ResetConfig(const char* parameters) {
     const bool rebuild_metrics =
         rebuild_objective || (train_data_ != nullptr && ResetsAnyOf(param, kMetricParameters));
     if (train_data_ != nullptr) {
-      // refuse before the new objective replaces the old one
+      // refuse before the new objective replaces the old one (or allocates device buffers)
+      vector_leaf_cpu::CheckObliviousHessians(&config_, train_data_->metadata());
       if (gbdt != nullptr) {
         gbdt->CheckTreesPerGradientForTraining(config_);
       }
@@ -547,8 +550,13 @@ void Booster::ResetConfig(const char* parameters) {
       // then commit: retain previous owners until boosting_->ResetConfig(&config_) also succeeds so
       // any later exception rolls back both GBDT and Booster atomically
       try {
-        boosting_->ResetTrainingData(train_data_, rebuild_objective ? objective.get() : objective_fun_.get(),
-                                     Common::ConstPtrInVectorWrapper<Metric>(train_metric));
+        ObjectiveFunction* next_obj = rebuild_objective ? objective.get() : objective_fun_.get();
+        if (gbdt != nullptr) {
+          gbdt->ResetTrainingDataForConfig(train_data_, next_obj,
+                                           Common::ConstPtrInVectorWrapper<Metric>(train_metric), &config_);
+        } else {
+          boosting_->ResetTrainingData(train_data_, next_obj, Common::ConstPtrInVectorWrapper<Metric>(train_metric));
+        }
       } catch (...) {
         KeepRejected(std::move(objective), std::move(train_metric));
         throw;
@@ -1364,6 +1372,7 @@ void Booster::RebuildObjectiveIfTrainFieldsChanged() {
     return;
   }
   CheckOrdinalTrainFieldsUnchanged();
+  vector_leaf_cpu::CheckObliviousHessians(&config_, train_data_->metadata());
   std::unique_ptr<ObjectiveFunction> objective(
       ObjectiveFunction::CreateObjectiveFunction(config_.objective, config_));
   if (objective != nullptr) {

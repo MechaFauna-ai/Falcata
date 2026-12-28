@@ -115,7 +115,8 @@ __global__ void NodeSumsKernel(const data_size_t num_used, const data_size_t* __
   }
 }
 
-/*! \brief Histograms of a chunk of features: one block per feature and tile of rows */
+/*! \brief Histograms of a chunk of features: one block per feature and tile of rows.
+ *  Each bin stores [hessian, grad_0, ..., grad_{K-1}, exact row count] (width = num_planes + 2). */
 __global__ void HistogramKernel(const data_size_t num_used, const data_size_t* __restrict__ used_indices,
                                 const score_t* __restrict__ hessians, const score_t* __restrict__ gradients,
                                 const data_size_t stride, const int num_planes, const double* __restrict__ scales,
@@ -123,7 +124,8 @@ __global__ void HistogramKernel(const data_size_t num_used, const data_size_t* _
                                 const ObliviousFeatureDesc* __restrict__ descs, int64_t* __restrict__ hists) {
   __shared__ int64_t shared_hist[kSharedSums];
   const ObliviousFeatureDesc desc = descs[blockIdx.x];
-  const int width = num_planes + 1;
+  const int sum_width = num_planes + 1;
+  const int width = num_planes + 2;
   const size_t slots = static_cast<size_t>(num_nodes) * static_cast<size_t>(desc.num_bin) * static_cast<size_t>(width);
   const bool use_shared = slots <= static_cast<size_t>(kSharedSums);
   int64_t* feature_hist = hists + desc.hist_bin_offset * static_cast<size_t>(num_nodes) * static_cast<size_t>(width);
@@ -139,10 +141,11 @@ __global__ void HistogramKernel(const data_size_t num_used, const data_size_t* _
     const data_size_t row = used_indices != nullptr ? used_indices[i] : static_cast<data_size_t>(i);
     const size_t slot = (static_cast<size_t>(node_ids[i]) * static_cast<size_t>(desc.num_bin) + ObliviousLoadBin(desc, row)) *
                         static_cast<size_t>(width);
-    for (int p = 0; p < width; ++p) {
+    for (int p = 0; p < sum_width; ++p) {
       const score_t value = p == 0 ? hessians[row] : gradients[static_cast<size_t>(p - 1) * stride + row];
       AddFixed(hist + slot + p, ToFixed(value, scales[p]));
     }
+    AddFixed(hist + slot + sum_width, 1);
   }
   if (use_shared) {
     __syncthreads();
@@ -198,7 +201,7 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
   const ObliviousFeatureDesc desc = a.descs[blockIdx.x];
   const int num_bin = desc.num_bin;
   const int K = a.num_planes;
-  const int width = K + 1;
+  const int width = K + 2;
   const size_t chunk_offset = desc.hist_bin_offset;
   const int64_t* hist = a.hists + chunk_offset * static_cast<size_t>(a.num_nodes) * static_cast<size_t>(width);
   double* gains = a.candidate_gains + chunk_offset * static_cast<size_t>(a.num_nodes);
@@ -231,14 +234,14 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
           continue;
         }
         const int64_t* row = bin_row(u, b);
-        const double node_bin_hess = static_cast<double>(row[0]) * hess_factor;
-        hess += node_bin_hess;
-        count += ObliviousBinCount(node_bin_hess, ObliviousCountFactor(a.node_count[u], a.node_hess[u]));
+        hess += static_cast<double>(row[0]) * hess_factor;
+        count += row[K + 1];
         for (int k = 0; k < K; ++k) {
           grad += static_cast<double>(row[1 + k]) * a.inverse_scales[1 + k];
         }
       }
-      ratios[b] = grad / (hess + a.cat_smooth);
+      const double denom = hess + a.cat_smooth;
+      ratios[b] = denom > 0.0 ? grad / denom : 0.0;
       rows_of_bin[b] = static_cast<double>(count);
       if (count > 0) {
         atomicAdd(&shared_flags[b == 0 ? 0 : 1], 1);
@@ -290,7 +293,6 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
       const size_t node_offset = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
       const data_size_t count = a.node_count[u];
       const double node_hess = a.node_hess[u];
-      const double count_factor = ObliviousCountFactor(count, node_hess);
       double left_grad[kMaxPlanes];
       double left_hess = 0.0;
       data_size_t left_count = 0;
@@ -304,9 +306,8 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
       };
       const auto add = [&](const int bin) {
         const int64_t* row = bin_row(u, bin);
-        const double hess = static_cast<double>(row[0]) * hess_factor;
-        left_hess += hess;
-        left_count += ObliviousBinCount(hess, count_factor);
+        left_hess += static_cast<double>(row[0]) * hess_factor;
+        left_count += static_cast<data_size_t>(row[K + 1]);
         for (int k = 0; k < K; ++k) {
           left_grad[k] += static_cast<double>(row[1 + k]) * a.inverse_scales[1 + k];
         }
@@ -612,7 +613,8 @@ void CUDAObliviousVectorTrainer::Train(const Dataset* train_data, const CUDAColu
 
     ObliviousVectorSplit best;
     ObliviousFeatureDesc best_desc{};
-    const size_t max_chunk_bins = std::max<size_t>(kMaxChunkBytes / (nodes * (width * sizeof(int64_t) + 9)), 1);
+    const size_t hist_width = static_cast<size_t>(K + 2);
+    const size_t max_chunk_bins = std::max<size_t>(kMaxChunkBytes / (nodes * (hist_width * sizeof(int64_t) + 9)), 1);
     for (size_t begin = 0; begin < descs.size();) {
       // as many features as the histogram memory allows, at least one
       size_t end = begin;
@@ -624,14 +626,14 @@ void CUDAObliviousVectorTrainer::Train(const Dataset* train_data, const CUDAColu
       }
       const int num_features = static_cast<int>(end - begin);
       args.descs = Upload(&cuda_descs_, descs.data() + begin, end - begin);
-      int64_t* hists = Reserve(&cuda_hists_, bins * nodes * width);
+      int64_t* hists = Reserve(&cuda_hists_, bins * nodes * hist_width);
       args.hists = hists;
       args.candidate_gains = Reserve(&cuda_threshold_gains_, bins * nodes);
       args.candidate_states = Reserve(&cuda_threshold_states_, bins * nodes);
       args.bin_order = Reserve(&cuda_bin_order_, bins);
       args.bin_totals = Reserve(&cuda_bin_totals_, 2 * bins);
       args.best = Reserve(&cuda_best_, end - begin);
-      SetCUDAMemory<int64_t>(hists, 0, bins * nodes * width, __FILE__, __LINE__);
+      SetCUDAMemory<int64_t>(hists, 0, bins * nodes * hist_width, __FILE__, __LINE__);
       const int tiles = std::min(std::max((input.num_used + 16383) / 16384, 1), 64);
       HistogramKernel<<<dim3(num_features, tiles), kBlockSize>>>(
           input.num_used, input.used_indices, hessians_, gradients_, stride_, K, scales, node_ids, level.num_nodes,

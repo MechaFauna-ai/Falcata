@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "col_sampler.hpp"
@@ -147,6 +148,112 @@ inline std::vector<double> ObliviousParentOutputs(const ObliviousVectorLevel& pa
   for (size_t child = 0; child < static_cast<size_t>(parent.num_nodes) * 2; ++child) {
     std::copy_n(parent.output.begin() + static_cast<int64_t>(child / 2 * K), K,
                 out.begin() + static_cast<int64_t>(child * K));
+  }
+  return out;
+}
+
+/*! \brief Nearest populated internal-node ancestors for empty leaves (used by RenewTreeOutputVector on CPU and CUDA).
+ *  Empty when every leaf has at least one row. */
+struct EmptyLeafAncestors {
+  std::vector<int> leaf_slot;                           // [num_leaves]: slot into ancestor_leaves, or -1
+  std::vector<std::vector<int>> ancestor_leaves;        // populated descendant leaves per unique ancestor (DFS order)
+  bool empty() const { return ancestor_leaves.empty(); }
+};
+
+inline EmptyLeafAncestors FindEmptyLeafAncestors(const Tree* tree, const data_size_t* leaf_counts) {
+  EmptyLeafAncestors out;
+  const int num_leaves = tree->num_leaves();
+  if (num_leaves <= 1) {
+    return out;
+  }
+  bool any_empty = false;
+  for (int l = 0; l < num_leaves; ++l) {
+    if (leaf_counts[l] <= 0) {
+      any_empty = true;
+      break;
+    }
+  }
+  if (!any_empty) {
+    return out;
+  }
+  const int num_nodes = num_leaves - 1;
+  std::vector<int> node_parent(static_cast<size_t>(num_nodes), -1);
+  std::vector<int> leaf_parent(static_cast<size_t>(num_leaves), -1);
+  std::vector<int> order;
+  order.reserve(static_cast<size_t>(num_nodes));
+  order.push_back(0);
+  for (size_t i = 0; i < order.size(); ++i) {
+    const int u = order[i];
+    const int lc = tree->left_child(u);
+    const int rc = tree->right_child(u);
+    if (lc >= 0) {
+      node_parent[static_cast<size_t>(lc)] = u;
+      order.push_back(lc);
+    } else {
+      leaf_parent[static_cast<size_t>(~lc)] = u;
+    }
+    if (rc >= 0) {
+      node_parent[static_cast<size_t>(rc)] = u;
+      order.push_back(rc);
+    } else {
+      leaf_parent[static_cast<size_t>(~rc)] = u;
+    }
+  }
+  std::vector<data_size_t> node_cnt(static_cast<size_t>(num_nodes), 0);
+  for (int i = static_cast<int>(order.size()) - 1; i >= 0; --i) {
+    const int u = order[static_cast<size_t>(i)];
+    const int lc = tree->left_child(u);
+    const int rc = tree->right_child(u);
+    const data_size_t l_cnt = lc >= 0 ? node_cnt[static_cast<size_t>(lc)] : leaf_counts[~lc];
+    const data_size_t r_cnt = rc >= 0 ? node_cnt[static_cast<size_t>(rc)] : leaf_counts[~rc];
+    node_cnt[static_cast<size_t>(u)] = l_cnt + r_cnt;
+  }
+  out.leaf_slot.assign(static_cast<size_t>(num_leaves), -1);
+  std::unordered_map<int, int> ancestor_to_slot;
+  std::vector<int> unique_ancestors;
+  for (int l = 0; l < num_leaves; ++l) {
+    if (leaf_counts[l] > 0) {
+      continue;
+    }
+    int u = leaf_parent[static_cast<size_t>(l)];
+    while (u >= 0 && node_cnt[static_cast<size_t>(u)] <= 0) {
+      u = node_parent[static_cast<size_t>(u)];
+    }
+    if (u >= 0) {
+      auto it = ancestor_to_slot.find(u);
+      int slot = -1;
+      if (it == ancestor_to_slot.end()) {
+        slot = static_cast<int>(unique_ancestors.size());
+        ancestor_to_slot[u] = slot;
+        unique_ancestors.push_back(u);
+      } else {
+        slot = it->second;
+      }
+      out.leaf_slot[static_cast<size_t>(l)] = slot;
+    }
+  }
+  out.ancestor_leaves.resize(unique_ancestors.size());
+  std::vector<int> stack;
+  for (size_t a = 0; a < unique_ancestors.size(); ++a) {
+    stack.clear();
+    stack.push_back(unique_ancestors[a]);
+    while (!stack.empty()) {
+      const int u = stack.back();
+      stack.pop_back();
+      const int lc = tree->left_child(u);
+      const int rc = tree->right_child(u);
+      // push right first so left is visited first (deterministic left-to-right DFS)
+      if (rc >= 0) {
+        stack.push_back(rc);
+      } else if (leaf_counts[~rc] > 0) {
+        out.ancestor_leaves[a].push_back(~rc);
+      }
+      if (lc >= 0) {
+        stack.push_back(lc);
+      } else if (leaf_counts[~lc] > 0) {
+        out.ancestor_leaves[a].push_back(~lc);
+      }
+    }
   }
   return out;
 }
