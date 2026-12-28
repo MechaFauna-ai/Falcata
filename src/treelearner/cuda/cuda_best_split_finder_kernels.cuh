@@ -2594,6 +2594,32 @@ __device__ __forceinline__ double CategoricalLeafOutput(
     sum_gradient, sum_hessian, lambda_l1, l2, path_smooth, max_delta_step, count, parent_output);
 }
 
+// Stored child leaf gain after a categorical split, consumed as parent_gain by
+// quantized split finders on the child leaf (non-quantized finders recompute it
+// with lambda_l2 directly). Matches CPU's FeatureHistogram::FindBestThresholdCategoricalInner:
+//  - without path_smooth, uses unconstrained GetLeafGain with lambda_l2
+//    (without cat_l2 or monotone clamping);
+//  - with path_smooth > 0, evaluates GetLeafGainGivenOutput with lambda_l2 at
+//    the stored child_output (preserving cat_l2 and monotone clamping).
+// Quantized numerical finders separately recompute BeforeNumerical's smoothed
+// baseline when path_smooth > 0.
+template <bool USE_REG>
+__device__ __forceinline__ double CategoricalChildLeafGain(
+  const double sum_gradient, const double sum_hessian,
+  const double lambda_l1, const double lambda_l2,
+  const double path_smooth, const double max_delta_step,
+  const data_size_t count, const double child_output) {
+  if constexpr (USE_REG) {
+    if (path_smooth > 0.0) {
+      return CUDALeafSplits::GetLeafGainGivenOutputReg<true>(
+        sum_gradient, sum_hessian, lambda_l1, lambda_l2, child_output);
+    }
+  }
+  return CUDALeafSplits::GetLeafGainReg<USE_REG>(
+    sum_gradient, sum_hessian, lambda_l1, lambda_l2,
+    0.0, max_delta_step, count, 0.0);
+}
+
 template <bool USE_REG, typename HIST_READER, typename INDEX_T, bool USE_MC = false>
 __device__ void FindBestSplitsForLeafKernelCategoricalRandom(
   const HIST_READER hist_reader,
@@ -2604,6 +2630,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalRandom(
   // input config parameter values
   const int cat_random_search,
   const double lambda_l1,
+  const double lambda_l2,
   const double l2,
   const double path_smooth,
   const double max_delta_step,
@@ -2767,11 +2794,13 @@ __device__ void FindBestSplitsForLeafKernelCategoricalRandom(
     cuda_best_split_info->right_sum_hessians = sum_right_hessian;
     cuda_best_split_info->right_count = right_count;
     cuda_best_split_info->left_value = left_output;
-    cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_REG>(sum_left_gradient,
-      sum_left_hessian, lambda_l1, l2, left_output);
+    cuda_best_split_info->left_gain = CategoricalChildLeafGain<USE_REG>(
+      sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2,
+      path_smooth, max_delta_step, left_count, left_output);
     cuda_best_split_info->right_value = right_output;
-    cuda_best_split_info->right_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_REG>(sum_right_gradient,
-      sum_right_hessian, lambda_l1, l2, right_output);
+    cuda_best_split_info->right_gain = CategoricalChildLeafGain<USE_REG>(
+      sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2,
+      path_smooth, max_delta_step, right_count, right_output);
   }
 }
 
@@ -2926,11 +2955,13 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       cuda_best_split_info->right_sum_hessians = sum_right_hessian;
       cuda_best_split_info->right_count = right_count;
       cuda_best_split_info->left_value = left_output;
-      cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_left_gradient,
-        sum_left_hessian, lambda_l1, l2, left_output);
+      cuda_best_split_info->left_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, left_count, left_output);
       cuda_best_split_info->right_value = right_output;
-      cuda_best_split_info->right_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_right_gradient,
-        sum_right_hessian, lambda_l1, l2, right_output);
+      cuda_best_split_info->right_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, right_count, right_output);
     }
   } else {
     // 2x blockDim.x so SequentialPrefixSumPair can interleave grad/hess chains
@@ -2976,7 +3007,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       __syncthreads();
       FindBestSplitsForLeafKernelCategoricalRandom<USE_SPECIAL, HIST_READER, int16_t, USE_MC>(
         hist_reader, task, cuda_random, shared_index_buffer, used_bin,
-        cat_random_search, lambda_l1, l2, path_smooth, max_delta_step,
+        cat_random_search, lambda_l1, lambda_l2, l2, path_smooth, max_delta_step,
         min_data_in_leaf, min_sum_hessian_in_leaf, max_cat_threshold, min_data_per_group,
         min_gain_shift, cnt_factor, sum_gradients, sum_hessians, num_data, parent_output,
         sum_gradients_hessians_total, cuda_best_split_info, bounds);
@@ -3412,11 +3443,13 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       cuda_best_split_info->right_sum_hessians = sum_right_hessian;
       cuda_best_split_info->right_count = right_count;
       cuda_best_split_info->left_value = left_output;
-      cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_left_gradient,
-        sum_left_hessian, lambda_l1, l2, left_output);
+      cuda_best_split_info->left_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, left_count, left_output);
       cuda_best_split_info->right_value = right_output;
-      cuda_best_split_info->right_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_right_gradient,
-        sum_right_hessian, lambda_l1, l2, right_output);
+      cuda_best_split_info->right_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, right_count, right_output);
     }
   }
 }
@@ -3796,10 +3829,21 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel(
   const unsigned int task_index = blockIdx.x;
   const SplitFindTask* task = tasks + task_index;
   const int inner_feature_index = task->inner_feature_index;
-  const double parent_gain = leaf_splits->gain;
+  double parent_gain = leaf_splits->gain;
   const int64_t sum_gradients_hessians = leaf_splits->sum_of_gradients_hessians;
   const data_size_t num_data = global_num_data_in_leaf;
   const double parent_output = leaf_splits->leaf_value;
+  if constexpr (USE_SPECIAL) {
+    if (path_smooth > 0.0 && !task->is_categorical) {
+      const double parent_sum_grad = static_cast<double>(
+        static_cast<int32_t>((sum_gradients_hessians & 0xffffffff00000000) >> 32)) * (*grad_scale);
+      const double parent_sum_hess = static_cast<double>(
+        static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
+      parent_gain = CUDALeafSplits::GetLeafGainReg<true>(
+        parent_sum_grad, parent_sum_hess, lambda_l1, lambda_l2, path_smooth,
+        max_delta_step, num_data, parent_output);
+    }
+  }
   CUDASplitInfo* out = cuda_best_split_info + task_index;
   const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
@@ -4592,11 +4636,13 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       cuda_best_split_info->right_sum_hessians = sum_right_hessian;
       cuda_best_split_info->right_count = right_count;
       cuda_best_split_info->left_value = left_output;
-      cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_left_gradient,
-        sum_left_hessian, lambda_l1, l2, left_output);
+      cuda_best_split_info->left_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, left_count, left_output);
       cuda_best_split_info->right_value = right_output;
-      cuda_best_split_info->right_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_right_gradient,
-        sum_right_hessian, lambda_l1, l2, right_output);
+      cuda_best_split_info->right_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, right_count, right_output);
     }
   } else {
     union GlobalCatSharedBuf {
@@ -4648,7 +4694,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       __syncthreads();
       FindBestSplitsForLeafKernelCategoricalRandom<USE_SPECIAL, HIST_READER, data_size_t, USE_MC>(
         hist_reader, task, cuda_random, hist_index_buffer_ptr, num_cand,
-        cat_random_search, lambda_l1, l2, path_smooth, max_delta_step,
+        cat_random_search, lambda_l1, lambda_l2, l2, path_smooth, max_delta_step,
         min_data_in_leaf, min_sum_hessian_in_leaf, max_cat_threshold, min_data_per_group,
         min_gain_shift, cnt_factor, sum_gradients, sum_hessians, num_data, parent_output,
         sum_gradients_hessians_total, cuda_best_split_info, bounds);
@@ -5093,11 +5139,13 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       cuda_best_split_info->right_sum_hessians = sum_right_hessian;
       cuda_best_split_info->right_count = right_count;
       cuda_best_split_info->left_value = left_output;
-      cuda_best_split_info->left_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_left_gradient,
-        sum_left_hessian, lambda_l1, l2, left_output);
+      cuda_best_split_info->left_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_left_gradient, sum_left_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, left_count, left_output);
       cuda_best_split_info->right_value = right_output;
-      cuda_best_split_info->right_gain = CUDALeafSplits::GetLeafGainGivenOutputReg<USE_SPECIAL>(sum_right_gradient,
-        sum_right_hessian, lambda_l1, l2, right_output);
+      cuda_best_split_info->right_gain = CategoricalChildLeafGain<USE_SPECIAL>(
+        sum_right_gradient, sum_right_hessian, lambda_l1, lambda_l2,
+        path_smooth, max_delta_step, right_count, right_output);
     }
   }
 }
@@ -5744,10 +5792,21 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel_GlobalMemory(
   const unsigned int task_index = blockIdx.x;
   const SplitFindTask* task = tasks + task_index;
   const int inner_feature_index = task->inner_feature_index;
-  const double parent_gain = leaf_splits->gain;
+  double parent_gain = leaf_splits->gain;
   const int64_t sum_gradients_hessians = leaf_splits->sum_of_gradients_hessians;
   const data_size_t num_data = global_num_data_in_leaf;
   const double parent_output = leaf_splits->leaf_value;
+  if constexpr (USE_SPECIAL) {
+    if (path_smooth > 0.0 && !task->is_categorical) {
+      const double parent_sum_grad = static_cast<double>(
+        static_cast<int32_t>((sum_gradients_hessians & 0xffffffff00000000) >> 32)) * (*grad_scale);
+      const double parent_sum_hess = static_cast<double>(
+        static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
+      parent_gain = CUDALeafSplits::GetLeafGainReg<true>(
+        parent_sum_grad, parent_sum_hess, lambda_l1, lambda_l2, path_smooth,
+        max_delta_step, num_data, parent_output);
+    }
+  }
   CUDASplitInfo* out = cuda_best_split_info + task_index;
   const bool use_stateless_rand = use_rand || (cat_random_search > 0 && task->is_categorical);
   CUDARandom local_random;
