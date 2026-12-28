@@ -185,6 +185,13 @@ ens = flc.DiverseEnsemble(task="binary", specs=specs, nfold=5).fit(X_train, y_tr
 | `soft_labels` | `None` | Train on probability labels with `objective="cross_entropy"`; `None` follows `DiverseEnsemble(soft_labels=...)`. All families must agree. See [Soft Labels](#soft-labels-soft_labelstrue). |
 | `mask_interactions` | `False` | When `True`, masks out synthetic `FeaturePool` pairwise interaction columns for this family on the shared `Dataset` while retaining raw, CTR, group-by, frequency, row-summary, and Sparse SVD columns. |
 
+**Seeds.** Every fold of every family gets its own `bagging_seed`, `feature_fraction_seed`, `extra_seed` and `drop_seed`,
+derived from `seed`. To choose one, set it in the `params` of the `ModelSpec`: all folds of that family then use it, whether
+it is trained alone or next to others. In `base_params` the first three are replaced by the derived ones, because one value
+there would give every fold of every family the same random draws and make the members more alike; use `seed` to vary the
+whole ensemble. The exceptions are multiclass ensembles and families that are trained one fold at a time (such as
+`linear_tree`), which do use the seeds in `base_params`. A `drop_seed` in `base_params` is used by every DART family.
+
 All families across all $K$ folds execute together in a single shared-`Dataset` native `Ensemble.fit()` call (`batch_mode="all_at_once"`, default; set `batch_mode="by_family"` to train one family at a time), using per-member feature masks so raw/CTR and oblique families share one binned GPU matrix without duplication.
 
 ---

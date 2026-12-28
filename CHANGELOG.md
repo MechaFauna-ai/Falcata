@@ -84,6 +84,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   alone or with `batch_mode="by_family"` than next to other families. It now gets the
   seeds of the latter, so DART families trained alone give different models, unless
   `drop_seed` is set.
+- Fixed: `bagging_seed`, `feature_fraction_seed` and `extra_seed` of a `ModelSpec` had
+  no effect when its family was trained alone or with `batch_mode="by_family"`.
+- Fixed: `early_stopping_min_delta` was ignored for `DiverseEnsemble` families that are
+  trained one fold at a time, such as `linear_tree`, and for multiclass.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
