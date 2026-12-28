@@ -483,10 +483,10 @@ brackets. The machine was busy with other CPU work, so read the times as rough.
 
 | Data | Teacher | Time | Teacher fits | Held-out MSE, change from `alpha=0` |
 |---|---|---:|---:|---:|
-| Synthetic, `Z` contains the signal with little noise | none | 2.3 s (2.1 to 3.1) | 0 | |
-| | `alpha=0.7` | 7.8 s (7.2 to 13.0) | 15 | -1.1% (-1.2 to -0.9) |
-| YearPredictionMSD, `Z` is a random half of the columns | none | 3.2 s (2.9 to 4.7) | 0 | |
-| | `alpha=0.7` | 12.5 s (9.3 to 21.3) | 15 | +1.6% (+1.1 to +1.8) |
+| Synthetic, `Z` contains the signal with little noise | none | 2.7 s (2.5 to 3.6) | 0 | |
+| | `alpha=0.7` | 9.9 s (9.7 to 11.5) | 15 | -1.2% (-1.5 to -1.0) |
+| YearPredictionMSD, `Z` is a random half of the columns | none | 3.6 s (2.8 to 4.5) | 0 | |
+| | `alpha=0.7` | 16.4 s (11.7 to 17.7) | 15 | +1.6% (+1.1 to +1.8) |
 
 The teacher helped where `Z` removes noise from the label and hurt where it is just more columns.
 
