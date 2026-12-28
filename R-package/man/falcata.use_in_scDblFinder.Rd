@@ -7,7 +7,7 @@
 falcata.use_in_scDblFinder(device = "cpu")
 }
 \arguments{
-\item{device}{Execution backend: \code{"cpu"} or \code{"cuda"}.}
+\item{device}{Execution backend: \code{"cpu"}, \code{"cuda"}, or \code{"metal"}.}
 }
 \value{
 Invisibly returns the original \code{scDblFinder:::.xgbtrain} function so
