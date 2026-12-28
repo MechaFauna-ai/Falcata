@@ -1507,6 +1507,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_nonquant_hist_cost.cpp
       tests/cpp_tests/test_cv_folds.cpp
       tests/cpp_tests/test_train_harness.cpp
+      tests/cpp_tests/test_col_sampler.cpp
       tests/cpp_tests/test_colmajor_direct.cpp
       tests/cpp_tests/test_cuda_device_tree.cpp
       tests/cpp_tests/test_oblique_transform.cpp

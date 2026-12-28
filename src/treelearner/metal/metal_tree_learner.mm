@@ -6348,7 +6348,12 @@ Tree* MetalTreeLearner::Train(const score_t* gradients, const score_t* hessians,
     gradients_ = gradients;
     hessians_ = hessians;
     tree_counter_++;
-    col_sampler_.ResetByTree();
+    if (has_next_tree_feature_sample_) {
+      col_sampler_.SetByTreeSample(next_tree_feature_sample_);
+      has_next_tree_feature_sample_ = false;
+    } else {
+      col_sampler_.ResetByTree();
+    }
     return wide_learner_->Train(gradients, hessians, &col_sampler_);
   }
   gradients_ = gradients;

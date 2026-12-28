@@ -4,6 +4,7 @@ import os
 
 import numpy as np
 import pytest
+import scipy.sparse as sp
 
 import falcata as flc
 
@@ -179,3 +180,183 @@ def test_cuda_rejects_node_sampling_it_cannot_apply():
     }
     with pytest.raises(flc.basic.FalcataError, match="split_select_weights"):
         flc.train(params, flc.Dataset(X, label=y, categorical_feature=[0], params={"device_type": "cuda"}), 2)
+
+
+def _recompute_tree_split_gains(node, rows, X_dense, g, fg=None, fgw=None):
+    """Walk every split in a dumped tree and return (num_splits, num_wrong)."""
+    if "split_feature" not in node:
+        return 0, 0
+    feat = node["split_feature"]
+    thresh = node["threshold"]
+    default_left = node["default_left"]
+    mtype = node.get("missing_type", "None")
+    col = X_dense[rows, feat]
+    if mtype == "NaN":
+        go_left = np.where(np.isnan(col), default_left, col <= thresh)
+    elif mtype == "Zero":
+        go_left = np.where((col == 0.0) | np.isnan(col), default_left, col <= thresh)
+    else:
+        go_left = col <= thresh
+    left_rows = rows[go_left]
+    right_rows = rows[~go_left]
+
+    def _score(v):
+        return float(v.sum()) ** 2 / max(len(v), 1)
+
+    raw_gain = _score(g[left_rows]) + _score(g[right_rows]) - _score(g[rows])
+    gw = fgw[fg[feat]] if (fg is not None and fgw is not None) else 1.0
+    expected = raw_gain * gw if raw_gain > 0.0 else raw_gain
+    wrong = int(abs(node["split_gain"] - expected) > 1e-3 * max(1.0, abs(expected)))
+    l_cnt, l_wrong = _recompute_tree_split_gains(node["left_child"], left_rows, X_dense, g, fg, fgw)
+    r_cnt, r_wrong = _recompute_tree_split_gains(node["right_child"], right_rows, X_dense, g, fg, fgw)
+    return 1 + l_cnt + r_cnt, wrong + l_wrong + r_wrong
+
+
+@pytest.mark.parametrize(
+    "custom_params",
+    [
+        {"split_select_weights": [1.0] * 30},
+        {"always_split_variables": [0]},
+        {"feature_groups": [0] * 15 + [1] * 15},
+        {
+            "split_select_weights": [0.0] * 5 + [1.0] * 25,
+            "always_split_variables": [0],
+            "feature_groups": [0] * 15 + [1] * 15,
+            "feature_group_weights": [2.0, 1.0],
+        },
+    ],
+)
+@pytest.mark.parametrize("matrix_kind", ["csr", "dense_sparse", "dense_nan"])
+@pytest.mark.parametrize("reset_ff", [False, True])
+def test_custom_node_sampling_feature_fraction_no_stale_histograms(custom_params, matrix_kind, reset_ff):
+    """Issue #1312: custom node sampling + feature_fraction < 1 must never split on stale histograms
+    and must agree between force_col_wise and force_row_wise."""
+    rng = np.random.default_rng(0)
+    X_raw = np.where(rng.random((800, 30)) < 0.15, rng.normal(size=(800, 30)), 0.0)
+    y = 3.0 * X_raw[:, 0] + X_raw[:, 1] + 0.1 * rng.normal(size=800)
+
+    if matrix_kind == "csr":
+        X_dense = X_raw
+        X_in = sp.csr_matrix(X_raw)
+    elif matrix_kind == "dense_sparse":
+        X_dense = X_raw
+        X_in = np.asarray(X_raw)
+    else:
+        X_dense = np.where(X_raw == 0.0, np.nan, X_raw)
+        X_in = X_dense
+
+    base = {
+        "objective": "regression",
+        "device_type": "cpu",
+        "num_threads": 1,
+        "verbose": -1,
+        "seed": 1,
+        "num_leaves": 7,
+        "boost_from_average": False,
+        "feature_fraction": 1.0 if reset_ff else 0.2,
+        "feature_fraction_bynode": 0.4,
+        **custom_params,
+    }
+    p_col = {**base, "force_col_wise": True}
+    p_row = {**base, "force_row_wise": True}
+
+    b_col = flc.Booster(p_col, flc.Dataset(X_in, label=y, params=p_col))
+    b_row = flc.Booster(p_row, flc.Dataset(X_in, label=y, params=p_row))
+
+    fg = custom_params.get("feature_groups")
+    fgw = custom_params.get("feature_group_weights")
+    total_splits = 0
+    for tree in range(20):
+        if reset_ff and tree == 5:
+            b_col.reset_parameter({"feature_fraction": 0.2})
+            b_row.reset_parameter({"feature_fraction": 0.2})
+        g = (b_col.predict(X_in, raw_score=True) if tree else np.zeros(len(y))) - y
+        stop_c = b_col.update()
+        stop_r = b_row.update()
+        assert stop_c == stop_r
+        if stop_c:
+            break
+        root = b_col.dump_model()["tree_info"][-1]["tree_structure"]
+        n_sp, n_wrong = _recompute_tree_split_gains(root, np.arange(len(y)), X_dense, g, fg, fgw)
+        assert n_wrong == 0, f"Found {n_wrong}/{n_sp} wrong split gains on tree {tree}"
+        total_splits += n_sp
+
+    assert total_splits > 0
+    np.testing.assert_allclose(b_col.predict(X_in), b_row.predict(X_in), rtol=1e-9, atol=1e-9)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_custom_node_sampling_feature_fraction_semantics(device):
+    """Verify always_split_variables is offered on every tree and split_select_weights=0 is excluded
+    even when feature_fraction < 1.0, across CPU col-wise, CPU row-wise, and CUDA."""
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(500, 30)).astype(np.float32)
+    y = (5.0 * X[:, 0] + 2.0 * X[:, 1] + 0.1 * rng.normal(size=500)).astype(np.float32)
+
+    layouts = [{"force_col_wise": True}, {"force_row_wise": True}] if device == "cpu" else [{}]
+    for layout in layouts:
+        # 1. always_split_variables=[0] with feature_fraction=0.2 must use feature 0 in every tree's root.
+        p_always = {
+            "objective": "regression",
+            "device_type": device,
+            "num_threads": 1,
+            "verbose": -1,
+            "seed": 1,
+            "num_leaves": 2,
+            "boost_from_average": False,
+            "feature_fraction": 0.2,
+            "feature_fraction_bynode": 0.4,
+            "always_split_variables": [0],
+            **layout,
+        }
+        bst_a = flc.train(p_always, flc.Dataset(X, label=y, params=p_always), num_boost_round=15)
+        imp_a = bst_a.feature_importance(importance_type="split")
+        assert imp_a[0] >= 12
+
+        # 2. split_select_weights with 0 on feature 0 must never split on feature 0 even with feature_fraction < 1.
+        w = [1.0] * 30
+        w[0] = 0.0
+        p_weights = {
+            "objective": "regression",
+            "device_type": device,
+            "num_threads": 1,
+            "verbose": -1,
+            "seed": 1,
+            "num_leaves": 7,
+            "feature_fraction": 0.3,
+            "feature_fraction_bynode": 0.4,
+            "split_select_weights": w,
+            **layout,
+        }
+        bst_w = flc.train(p_weights, flc.Dataset(X, label=y, params=p_weights), num_boost_round=15)
+        imp_w = bst_w.feature_importance(importance_type="split")
+        assert imp_w[0] == 0
+        assert imp_w[1] > 0
+
+        # 3. All-zero split_select_weights with feature_fraction < 1 produces constant trees without error.
+        p_zero = {
+            **p_weights,
+            "split_select_weights": [0.0] * 30,
+        }
+        bst_z = flc.train(p_zero, flc.Dataset(X, label=y, params=p_zero), num_boost_round=5)
+        assert int(np.sum(bst_z.feature_importance(importance_type="split"))) == 0
+
+        # 4. feature_groups with a small clinical group + feature_fraction < 1 keeps the clinical group in every tree.
+        groups = [0] * 3 + [1] * 27
+        p_grp = {
+            "objective": "regression",
+            "device_type": device,
+            "num_threads": 1,
+            "verbose": -1,
+            "seed": 1,
+            "num_leaves": 2,
+            "boost_from_average": False,
+            "feature_fraction": 0.2,
+            "feature_fraction_bynode": 0.4,
+            "feature_groups": groups,
+            "feature_group_weights": [5.0, 1.0],
+            **layout,
+        }
+        bst_g = flc.train(p_grp, flc.Dataset(X, label=y, params=p_grp), num_boost_round=15)
+        imp_g = bst_g.feature_importance(importance_type="split")
+        assert int(np.sum(imp_g[:3])) >= 12
