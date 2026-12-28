@@ -43,7 +43,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   training. It used to train every member and then fail while merging them.
 - New objective `ordinal_cdf` for zero-inflated, heavy-tailed or censored
   targets: one binary loss per label threshold, monotone tail probabilities and
-  an expected value (`Booster.predict_ordinal_mean`), on CPU and CUDA.
+  an expected value (`Booster.predict_ordinal_mean`), on CPU, CUDA, and Metal.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
 - Fixed: random forests with ranger's rules (`falcata.ranger`, `rules="ranger"`)
@@ -74,15 +74,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Faster CPU training with `tree_mode="vector_leaf"`, with byte-identical models.
 - New `oob_early_stopping_window`: stop training on the rows bagging leaves out,
   without a validation set; `multi_regression` and `multi_label` stop each target
-  on its own (CPU and CUDA).
+  on its own (CPU, CUDA, and Metal).
 - New: `paired_group_bootstrap()` (`FLC_PairedGroupBootstrap`) estimates the
   uncertainty of the difference in RMSE or pooled Pearson correlation between two
-  sets of predictions, resampling whole groups of rows, on CPU and CUDA (#1058).
+  sets of predictions, resampling whole groups of rows, on CPU, CUDA, and Metal (#1058).
 - `shap_explanation(X)` on `Booster`, the scikit-learn estimators and
   `DiverseEnsemble` returns a `shap.Explanation` for shap's plots, with one value
   per input column. `pred_contrib` also works for composites of plain tree models.
 - `FalcataExtraTreesClassifier` and `FalcataExtraTreesRegressor`: extra-trees with
-  scikit-learn's parameters and defaults on CPU and CUDA. The random forest
+  scikit-learn's parameters and defaults on CPU, CUDA, and Metal. The random forest
   estimators now follow scikit-learn too (`falcata.ranger` keeps ranger's rules), can
   be pickled and keep category codes between `fit` and `predict`.
 - Changed: a feature with one value in many rows, such as a mostly-zero column, keeps
@@ -134,9 +134,21 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `rmse_with_uncertainty` + virtual ensembles, and native C++ Conformal
   Prediction (`ConformalRegressor`, `ConformalClassifier`: Split, CQR, CV+,
   NexCP, LAC/APS/RAPS).
-- `flc.reconcile_hurdle` (`FLC_HurdleReconcile`, CPU & CUDA): combines separate
-  models for the sign and size of a target into three coherent probabilities,
-  optionally without changing the predicted mean. Opt-in.
+- `flc.reconcile_hurdle` (`FLC_HurdleReconcile` on CPU/CUDA, `FLC_HurdleReconcileEx`
+  with `device_mode=2` for Metal): combines separate models for the sign and size of
+  a target into three coherent probabilities, optionally without changing the predicted
+  mean. Opt-in.
+- Broad native Apple Silicon Metal GPU backend (`device_type="metal"` / `device="metal"`,
+  Apple7+ / Metal 3–4): GPU training and inference across leaf-wise/oblivious/wide/
+  vector-leaf GBDT, `feature_fraction_bylevel`, `DiverseEnsemble`, `NeuralTabularModel`
+  (TabM-mini via `FLC_NeuralTabularFitCVEx2`/`PredictEx2`), standalone Metal transforms
+  for `CatCTRPool`/`FeaturePool`/`ObliquePool` (plus zero-host-copy Metal expansion on
+  eligible embedded `CatCTRPool`/`FeaturePool` normal/raw predictions), Metal training
+  (with CPU prediction) for `FalcataRandomForest*`/`FalcataExtraTrees*`/`falcata.ranger`,
+  `IsolationForest` (arbitrary `max_samples`), `RandomSurvivalForest`, `CausalForest`/
+  `UpliftForest`, `CatSetForest`, `EBMRegressor`/`EBMClassifier`, GPU-accelerated
+  `IBUGRegressor`, `reconcile_hurdle`, `paired_group_bootstrap`, hybrid Metal-traversal
+  `predict_virtual_ensemble`/`predict_pgbm`, `partial_dependence`, and exact Tomek links.
 - New interpretable, domain, and advanced tree families on CPU & CUDA:
   Explainable Boosting Machines (`EBMRegressor` / `EBMClassifier`), FairGBM
   fairness-constrained boosting, GPU Survival (`survival_aft`, `survival_cox`,
