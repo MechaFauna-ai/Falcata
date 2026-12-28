@@ -1385,11 +1385,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       }
       // named here as well when the general checks of tree_mode=vector_leaf refuse them: those may be lifted for the
       // other split searches
-      if (feature_fraction_bylevel < 1.0 || cat_random_search > 0 || !split_select_weights.empty() ||
-          !always_split_variables.empty() || !feature_groups.empty() || !feature_group_weights.empty()) {
-        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support feature_fraction_bylevel, "
-                   "cat_random_search, split_select_weights, always_split_variables, feature_groups or "
-                   "feature_group_weights.", era_split_mode.c_str());
+      if (feature_fraction_bylevel < 1.0 || cat_random_search > 0) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support feature_fraction_bylevel or "
+                   "cat_random_search.", era_split_mode.c_str());
       }
       // the era split search of vector leaves has no bounds on the outputs: it would ignore the constraints
       const bool constrained = std::any_of(monotone_constraints.begin(), monotone_constraints.end(),
@@ -1418,6 +1416,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
     if (!feature_contri.empty()) {
       Log::Fatal("era_split_mode=%s does not support feature_contri.", era_split_mode.c_str());
+    }
+    if (!split_select_weights.empty() || !always_split_variables.empty() || !feature_groups.empty() ||
+        !feature_group_weights.empty()) {
+      Log::Fatal("era_split_mode=%s does not support split_select_weights, always_split_variables, feature_groups or "
+                 "feature_group_weights.", era_split_mode.c_str());
     }
     if (cegb_penalty_split > 0.0 ||
         !cegb_penalty_feature_coupled.empty() || !cegb_penalty_feature_lazy.empty() ||

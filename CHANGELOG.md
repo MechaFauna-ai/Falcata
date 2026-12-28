@@ -99,6 +99,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   a fold has no label for the metric.
 - `era_split_mode`, `objective=era_corr` and `objective=era_sharpe` support several
   targets and vector-leaf trees, and the era metrics work with `multi_regression`.
+- Changed: `era_split_mode` with `split_select_weights`, `always_split_variables`,
+  `feature_groups` or `feature_group_weights` is an error. CPU training ignored them.
 - Changed: vector-leaf `multi_regression` honours `boost_from_average` and starts
   from the target means by default. Set `boost_from_average=false` for the old models.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
