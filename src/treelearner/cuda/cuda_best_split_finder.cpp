@@ -301,9 +301,10 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
       } else {
         ++n_fwd;
       }
-      const bool na_missing_head = (!t.reverse && t.na_as_missing && t.mfb_offset == 1);
-      const int scan_len = na_missing_head ? static_cast<int>(t.num_bin)
-                                           : static_cast<int>(t.num_bin) - static_cast<int>(t.mfb_offset);
+      const bool restore_mfb0 = (!t.reverse && t.mfb_offset == 1 &&
+        (t.na_as_missing || (t.skip_default_bin && t.default_bin > 0)));
+      const int scan_len = restore_mfb0 ? static_cast<int>(t.num_bin)
+                                        : static_cast<int>(t.num_bin) - static_cast<int>(t.mfb_offset);
       vec_max_scan_len_ = std::max(vec_max_scan_len_, scan_len);
     } else {
       ++n_cat;

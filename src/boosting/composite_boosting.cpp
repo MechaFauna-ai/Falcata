@@ -720,19 +720,16 @@ std::unique_ptr<CompositeBoosting> CompositeBoosting::CreateHybrid(
 }
 
 namespace {
-/*! \brief writes the row a submodel's trees read: the raw columns, then what its embedded pools compute from them */
-void AugmentRawRow(const GBDT& sub, const double* src, int num_raw_features, int aug_width, double* dst) {
+/*! \brief writes the row a submodel's trees read: raw columns -> embedded pools -> post-pool kZeroThreshold sanitize */
+void AugmentRawRow(const GBDT& sub, const double* src, int num_raw_features, int aug_width, double* dst,
+                   bool force_sanitize = false) {
   const EmbeddedCatCTRPool* ctr = sub.GetCatCTRPool();
   const EmbeddedFeaturePool* fp = sub.GetFeaturePool();
   const EmbeddedObliquePool* ob = sub.GetObliquePool();
-  const bool need_san = sub.NeedsZeroThresholdSanitize();
-  if (need_san) {
-    for (int j = 0; j < num_raw_features; ++j) {
-      const double v = src[j];
-      dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
-    }
-  } else {
-    std::memcpy(dst, src, static_cast<size_t>(num_raw_features) * sizeof(double));
+  const bool need_san = force_sanitize || sub.NeedsZeroThresholdSanitize();
+  std::memcpy(dst, src, static_cast<size_t>(num_raw_features) * sizeof(double));
+  if (aug_width > num_raw_features) {
+    std::memset(dst + num_raw_features, 0, static_cast<size_t>(aug_width - num_raw_features) * sizeof(double));
   }
   if (ctr != nullptr) {
     ctr->ComputeCTRRow(dst, dst + ctr->num_raw_features);
@@ -743,10 +740,12 @@ void AugmentRawRow(const GBDT& sub, const double* src, int num_raw_features, int
   if (ob != nullptr) {
     ob->ComputeProjectionsRow(dst, dst + ob->num_raw_features);
   }
-  if (need_san && (ctr != nullptr || fp != nullptr || ob != nullptr)) {
-    for (int j = num_raw_features; j < aug_width; ++j) {
+  if (need_san) {
+    for (int j = 0; j < aug_width; ++j) {
       const double v = dst[j];
-      if (v != 0.0 && std::fabs(v) <= kZeroThreshold) dst[j] = 0.0;
+      if (v != 0.0 && std::fabs(v) <= kZeroThreshold) {
+        dst[j] = 0.0;
+      }
     }
   }
 }
@@ -1282,7 +1281,7 @@ void CompositeBoosting::PredictContribInRange(const double* features, double* ou
     const GBDT& sub = *term.booster;
     const int aug_width = std::max(num_raw_features_, sub.MaxFeatureIdx() + 1);
     row.resize(static_cast<size_t>(aug_width));
-    AugmentRawRow(sub, features, num_raw_features_, aug_width, row.data());
+    AugmentRawRow(sub, features, num_raw_features_, aug_width, row.data(), /*force_sanitize=*/true);
     const size_t sub_stride = static_cast<size_t>(sub.MaxFeatureIdx()) + 2;
     contrib.resize(sub_stride * static_cast<size_t>(num_class_));
     sub.PredictContribInRange(row.data(), contrib.data(), term.range);

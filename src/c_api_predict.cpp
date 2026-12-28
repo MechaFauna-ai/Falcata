@@ -1297,7 +1297,8 @@ static inline void PredictDenseSingleRowWithPredictor(
     }
   } tls_guard{&tl_row_buf};
   const bool need_sanitize =
-      (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+      (!predictor.is_composite() &&
+       predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
       needs_zero_threshold_sanitize;
   const double* row_ptr = PrepareDenseRow(
       data, data_type, 1, ncol, /*is_row_major=*/1, 0, num_feature, &tl_row_buf, need_sanitize);
@@ -1323,7 +1324,8 @@ static void PredictDenseRowsWithPredictor(
   const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
   const EmbeddedObliquePool* pool = predictor.oblique_pool();
   const bool need_sanitize =
-      (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+      (!predictor.is_composite() &&
+       predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
       needs_zero_threshold_sanitize;
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
   if (ctr_pool != nullptr || fp_pool != nullptr || pool != nullptr) {
@@ -3205,7 +3207,8 @@ void Booster::PredictDenseRows(int start_iteration, int num_iteration, int predi
   const EmbeddedFeaturePool* fp_pool = predictor.feature_pool();
   const EmbeddedObliquePool* pool = predictor.oblique_pool();
   const bool need_sanitize =
-      (predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
+      (!predictor.is_composite() &&
+       predict_type != C_API_PREDICT_NORMAL && predict_type != C_API_PREDICT_RAW_SCORE) ||
       predictor.needs_zero_threshold_sanitize();
   const int n_threads = OMP_NUM_THREADS();
   const int64_t work = static_cast<int64_t>(nrow) * std::max<int>(1, predictor.num_trees_in_range());
@@ -3591,8 +3594,9 @@ void Booster::PredictCSC(int start_iteration, int num_iteration, int predict_typ
   std::vector<int64_t> csr_indptr;
   std::vector<int32_t> csr_indices;
   std::vector<double> csr_values;
+  const bool preserve_tiny = has_embed || predictor.is_composite();
   TransposeCSCToCSR(col_ptr, col_ptr_type, row_indices, data, data_type, nrow, copy_cols,
-                    OMP_NUM_THREADS(), has_embed, &csr_indptr, &csr_indices, &csr_values);
+                    OMP_NUM_THREADS(), preserve_tiny, &csr_indptr, &csr_indices, &csr_values);
 
   if (nrow <= 1 || n_threads <= 1) {
     std::vector<double> dense_buf;
@@ -5512,8 +5516,9 @@ void Booster::PredictCSCMetal(int start_iteration, int num_iteration, int predic
     std::vector<int64_t> csr_indptr;
     std::vector<int32_t> csr_indices;
     std::vector<double> csr_values;
+    const bool preserve_tiny = has_embed || predictor.is_composite();
     TransposeCSCToCSR(col_ptr, col_ptr_type, row_indices, data, data_type, nrow, copy_cols,
-                      OMP_NUM_THREADS(), has_embed, &csr_indptr, &csr_indices, &csr_values);
+                      OMP_NUM_THREADS(), preserve_tiny, &csr_indptr, &csr_indices, &csr_values);
     const int n_threads = static_cast<int>(std::min<int64_t>(OMP_NUM_THREADS(), nrow));
     if (nrow <= 1 || n_threads <= 1) {
       std::vector<double> dense_buf;
@@ -5579,6 +5584,7 @@ void Booster::PredictCSCMetal(int start_iteration, int num_iteration, int predic
   } else {
     dense_f32.resize(static_cast<size_t>(chunk_rows) * static_cast<size_t>(model_feat));
   }
+  const bool preserve_tiny_metal = boosting_->IsComposite();
   Config chunk_cfg = config;
   chunk_cfg.predict_disable_shape_check = true;
   for (int64_t r0 = 0; r0 < static_cast<int64_t>(nrow); r0 += chunk_rows) {
@@ -5598,7 +5604,7 @@ void Booster::PredictCSCMetal(int start_iteration, int num_iteration, int predic
           if (r >= r_end) break;
           if (r >= r0) {
             const double v = dptr[p];
-            if (std::fabs(v) > kZeroThreshold || std::isnan(v)) {
+            if ((preserve_tiny_metal && v != 0.0) || std::fabs(v) > kZeroThreshold || std::isnan(v)) {
               dense_f64[static_cast<size_t>(r - r0) * static_cast<size_t>(model_feat) + static_cast<size_t>(c)] = v;
             }
           }
@@ -5622,7 +5628,8 @@ void Booster::PredictCSCMetal(int start_iteration, int num_iteration, int predic
           if (r >= r_end) break;
           if (r >= r0) {
             const float v = fptr[p];
-            if (std::fabs(static_cast<double>(v)) > kZeroThreshold || std::isnan(v)) {
+            if ((preserve_tiny_metal && v != 0.0f) || std::fabs(static_cast<double>(v)) > kZeroThreshold ||
+                std::isnan(v)) {
               dense_f32[static_cast<size_t>(r - r0) * static_cast<size_t>(model_feat) + static_cast<size_t>(c)] = v;
             }
           }
@@ -6077,7 +6084,8 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
     CheckCSCRowIndicesSorted(indptr, indptr_type, indices, nindptr, nelem, "FLC_BoosterPredictSparseOutput");
     // one iterator per column for each thread, built by the thread on its first row (in parallel, and only
     // for the threads that get rows)
-    const bool preserve_tiny_csc = ref_booster->GetCatCTRPoolInfo(nullptr, nullptr) ||
+    const bool preserve_tiny_csc = (ref_booster->GetBoosting() != nullptr && ref_booster->GetBoosting()->IsComposite()) ||
+                                   ref_booster->GetCatCTRPoolInfo(nullptr, nullptr) ||
                                    ref_booster->GetFeaturePoolInfo(nullptr, nullptr) ||
                                    ref_booster->GetObliquePoolInfo(nullptr, nullptr);
     std::vector<std::vector<CSC_RowIterator>> iterators(num_threads, std::vector<CSC_RowIterator>());
@@ -6091,7 +6099,7 @@ int FLC_BoosterPredictSparseOutput(BoosterHandle handle,
       }
       for (int j = 0; j < ncol; ++j) {
         auto val = iterators[tid][j].Get(static_cast<int>(i));
-        if (preserve_tiny_csc || std::fabs(val) > kZeroThreshold || std::isnan(val)) {
+        if ((preserve_tiny_csc && val != 0.0) || std::fabs(val) > kZeroThreshold || std::isnan(val)) {
           one_row.emplace_back(j, val);
         }
       }

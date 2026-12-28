@@ -341,12 +341,11 @@ class CompositeBoosting final : public Boosting {
   int NumberOfClasses() const override { return num_class_; }
   bool NeedAccuratePrediction() const override { return true; }
   bool NeedsZeroThresholdSanitize() const override {
-    if (kind_ == CompositeKind::kHybridAdditive && (rff_term_ != nullptr || !neural_terms_.empty())) {
-      // Preserve exact tiny numeric magnitudes (<= kZeroThreshold) for RFF/Neural terms;
-      // GBDT submodels sanitize locally inside EvalGBDTOnRawBatch when needed.
-      return false;
-    }
-    return true;
+    // Preserve exact tiny numeric magnitudes (<= kZeroThreshold) until each
+    // submodel runs its own embedded pools (CatCTR / FeaturePool / ObliquePool),
+    // RFF, or neural term; GBDT submodels sanitize after pool evaluation inside
+    // EvalGBDTOnRawBatch / PredictContribInRange, matching plain Booster and CUDA.
+    return false;
   }
   bool IsLinear() const override;
   void InitPredict(int start_iteration, int num_iteration, bool is_pred_contrib) override;
