@@ -9527,7 +9527,8 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectDiverseTopK(
  * The matrix is in host memory and the fit runs on the CPU (OpenMP), like the other ensemble selectors. The result
  * does not depend on ``num_threads``.
  *
- * \param oof_raw Row-major ``(n_rows, n_candidates)`` matrix of raw predictions
+ * \param oof_raw Row-major ``(n_rows, n_candidates)`` matrix of predictions. For a merge, random forests must be on the
+ *                scale of their averaged output, not the raw sum over trees
  * \param y Optional length-``n_rows`` target, used only for ``out_oof_loss`` (nullable)
  * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
  * \param fold_ids Optional length-``n_rows`` fold IDs for held-out predictions (nullable)

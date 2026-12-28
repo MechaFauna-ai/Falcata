@@ -36,30 +36,47 @@ struct BlendMoments {
       return;
     }
     const double total = weight + other.weight;
-    const double frac = other.weight / total;
+    const bool heavier = weight >= other.weight;  // move the mean of the heavier side, which loses fewer digits
+    const double frac = (heavier ? other.weight : weight) / total;
+    const double pair_weight = (heavier ? weight : other.weight) * frac;
     for (size_t j = 0; j < mean.size(); ++j) {
       const double delta = other.mean[j] - mean[j];
-      mean[j] += delta * frac;
-      m2[j] += other.m2[j] + delta * delta * weight * frac;
+      mean[j] = heavier ? mean[j] + delta * frac : other.mean[j] - delta * frac;
+      m2[j] += other.m2[j] + delta * delta * pair_weight;
       max_abs[j] = std::max(max_abs[j], other.max_abs[j]);
     }
     weight = total;
   }
 };
 
-/*! \brief Sums of one block, shifted by the first row seen so that a large column offset does not cancel. */
-struct BlendBlockSums {
+/*!
+ * \brief Moments of a few thousand rows, visited twice: around the first row to get the mean, then around the mean.
+ *        The second visit keeps the variance exact when the first row is an outlier with little weight.
+ */
+struct BlendChunkSums {
   double weight = 0.0;
+  bool centered = false;
   std::vector<double> ref, sd, sdd, max_abs;
 
-  explicit BlendBlockSums(size_t n_cols) : ref(n_cols), sd(n_cols), sdd(n_cols), max_abs(n_cols) {}
+  explicit BlendChunkSums(size_t n_cols) : ref(n_cols), sd(n_cols), sdd(n_cols), max_abs(n_cols) {}
 
-  void Reset() { weight = 0.0; }
+  void StartFirstVisit() {
+    weight = 0.0;
+    centered = false;
+  }
+
+  void StartSecondVisit() {
+    if (weight > 0.0) {
+      for (size_t j = 0; j < ref.size(); ++j) ref[j] += sd[j] / weight;
+    }
+    weight = 0.0;
+    centered = true;
+  }
 
   void Add(const double* v, double w) {
     const size_t n = ref.size();
     if (weight <= 0.0) {
-      std::copy(v, v + n, ref.begin());
+      if (!centered) std::copy(v, v + n, ref.begin());
       std::fill(sd.begin(), sd.end(), 0.0);
       std::fill(sdd.begin(), sdd.end(), 0.0);
       std::fill(max_abs.begin(), max_abs.end(), 0.0);
@@ -93,6 +110,9 @@ struct BlendBlockSums {
   }
 };
 
+/*! \brief Rows per chunk: small enough for the second visit to find the rows in cache. */
+constexpr int64_t kBlendChunkRows = 2048;
+
 /*!
  * \brief Moments of ``n_cols`` derived columns in ``n_slots`` row subsets.
  *
@@ -103,28 +123,43 @@ struct BlendBlockSums {
 template <typename MakeVisitor>
 std::vector<BlendMoments> ComputeBlendMoments(int64_t n_rows, const double* sample_weight, int n_slots,
                                               size_t n_cols, int nthreads, const MakeVisitor& make_visitor) {
-  const int64_t block = std::max<int64_t>(4096, (n_rows + 63) / 64);
+  const int64_t block = std::max<int64_t>(2 * kBlendChunkRows, (n_rows + 63) / 64);
   const int n_blocks = static_cast<int>((n_rows + block - 1) / block);
   std::vector<std::vector<BlendMoments>> parts(static_cast<size_t>(n_blocks));
   OMP_INIT_EX();
   #pragma omp parallel num_threads(std::max(1, std::min(nthreads, n_blocks)))
   {
-    std::vector<BlendBlockSums> sums;
+    std::vector<BlendChunkSums> sums;
     auto visitor = make_visitor();
+    BlendMoments chunk_moments(n_cols);
     #pragma omp for schedule(static)
     for (int b = 0; b < n_blocks; ++b) {
       OMP_LOOP_EX_BEGIN();
-      if (sums.empty()) sums.assign(static_cast<size_t>(n_slots), BlendBlockSums(n_cols));
-      for (auto& s : sums) s.Reset();
-      const int64_t end = std::min(n_rows, (b + 1) * block);
-      for (int64_t i = b * block; i < end; ++i) {
-        const double w = sample_weight != nullptr ? sample_weight[i] : 1.0;
-        if (w <= 0.0) continue;
-        visitor(i, [&](int slot, const double* v) { sums[static_cast<size_t>(slot)].Add(v, w); });
-      }
+      if (sums.empty()) sums.assign(static_cast<size_t>(n_slots), BlendChunkSums(n_cols));
       auto& part = parts[static_cast<size_t>(b)];
       part.assign(static_cast<size_t>(n_slots), BlendMoments(n_cols));
-      for (int s = 0; s < n_slots; ++s) sums[static_cast<size_t>(s)].Finish(&part[static_cast<size_t>(s)]);
+      const int64_t block_end = std::min(n_rows, (b + 1) * block);
+      for (int64_t begin = b * block; begin < block_end; begin += kBlendChunkRows) {
+        const int64_t end = std::min(block_end, begin + kBlendChunkRows);
+        for (int visit = 0; visit < 2; ++visit) {
+          for (auto& s : sums) {
+            if (visit == 0) {
+              s.StartFirstVisit();
+            } else {
+              s.StartSecondVisit();
+            }
+          }
+          for (int64_t i = begin; i < end; ++i) {
+            const double w = sample_weight != nullptr ? sample_weight[i] : 1.0;
+            if (w <= 0.0) continue;
+            visitor(i, [&](int slot, const double* v) { sums[static_cast<size_t>(slot)].Add(v, w); });
+          }
+        }
+        for (int s = 0; s < n_slots; ++s) {
+          sums[static_cast<size_t>(s)].Finish(&chunk_moments);
+          part[static_cast<size_t>(s)].Merge(chunk_moments);
+        }
+      }
       OMP_LOOP_EX_END();
     }
   }
@@ -175,11 +210,11 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
       Log::Fatal("%s: candidate %d is listed more than once", kName, c);
     }
     group_of[static_cast<size_t>(c)] = g;
-    if (g < 0) continue;
     const double mw = member_weights != nullptr ? member_weights[m] : 1.0;
     if (!std::isfinite(mw) || mw < 0.0) {
       Log::Fatal("%s: member_weights[%d] must be finite and >= 0", kName, m);
     }
+    if (g < 0) continue;
     share[static_cast<size_t>(c)] = mw;
     group_sum[static_cast<size_t>(g)] += mw;
     ++group_size[static_cast<size_t>(g)];
@@ -207,7 +242,9 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
   }
 
   const int nthreads = detail::EffectiveSelectorThreads(num_threads);
-  detail::ValidateSelectorInputs(X, y, sample_weight, n_rows, M, nthreads, kName);
+  if (!std::isfinite(detail::ValidateSelectorInputs(X, y, sample_weight, n_rows, M, nthreads, kName))) {
+    Log::Fatal("%s: sum of sample weights must be finite", kName);
+  }
 
   // Compact list of the candidates that carry mass, ordered by group. The rest get weight 0 and no moments.
   std::vector<size_t> col, col_group, group_begin(1, 0), group_id;
@@ -348,7 +385,9 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
     }
     for (size_t s = 0; s < S; ++s) {
       for (size_t g = 0; g < A; ++g) {
-        const double terms = static_cast<double>(group_begin[g + 1] - group_begin[g]) + 7.0;
+        // Rounding of the terms, plus that of the fitted member moments (sums over one chunk).
+        const double terms = static_cast<double>(group_begin[g + 1] - group_begin[g]) + 7.0 +
+                             (standardize_members ? static_cast<double>(detail::kBlendChunkRows) : 0.0);
         group_mean[s][g] = moments[s].mean[g];
         group_scale[s][g] = inverse_std(moments[s].m2[g], moments[s].weight, terms * kEps * term_scale[s][g],
                                         static_cast<int>(s));

@@ -147,6 +147,26 @@ def test_constant_columns_and_groups_contribute_nothing():
     np.testing.assert_allclose(res.oof_prediction[folds == 1], without, atol=1e-12)
 
 
+def test_moments_survive_cancellation():
+    # Standardized members that cancel exactly, although their fitted moments are rounded.
+    x = np.arange(1000) % 2.0
+    both = {"standardize_members": True, "standardize_groups": True}
+    for scale in (-0.1, -3e7, -1e-9):
+        res = flc.fit_group_balanced_blend(np.c_[x, scale * x], {"g": [0, 1]}, **both)
+        np.testing.assert_array_equal(res.weights, 0.0)
+    noise = np.random.default_rng(6).normal(size=200_000) + 100
+    res = flc.fit_group_balanced_blend(np.c_[noise, -0.3 * noise + 5], {"g": [0, 1]}, **both)
+    np.testing.assert_array_equal(res.weights, 0.0)
+
+    # An outlier with almost no weight, first or last, must not hide the variance.
+    for v in (np.r_[0.0, np.full(4095, 0.1)], np.r_[1e8, np.arange(4095) % 2]):
+        w = np.r_[1e-10, np.ones(4095)]
+        first = flc.fit_group_balanced_blend(v[:, None], {"g": [0]}, standardize_members=True, sample_weight=w)
+        last = flc.fit_group_balanced_blend(v[::-1, None], {"g": [0]}, standardize_members=True, sample_weight=w[::-1])
+        mean, sd = _z_params(v.astype(np.longdouble), w.astype(np.longdouble))
+        np.testing.assert_allclose([first.weights[0], last.weights[0]], float(1 / sd), rtol=1e-9)
+
+
 def test_weights_of_zero():
     rng = np.random.default_rng(3)
     P = rng.normal(size=(200, 4))
@@ -194,10 +214,12 @@ def test_weights_of_zero():
         ({"member_weights": {0: 0.0, 1: 0.0}}, "member weights of group 0"),
         ({"member_weights": {0: -1.0}}, "member_weights"),
         ({"group_weights": {"a": np.nan}}, "group_weights"),
+        ({"groups": {"a": [0, 1]}, "exclude": [2], "member_weights": {2: np.nan}}, "member_weights"),
         ({"group_weights": {"a": 0.0, "b": 0.0}}, "group_weights"),
         ({"candidate_ids": ["x", "x", "y"]}, "unique IDs"),
         ({"sample_weight": np.zeros(6)}, "sum of sample weights"),
         ({"sample_weight": -np.ones(6)}, "sample_weight"),
+        ({"sample_weight": np.full(6, 1e308)}, "sum of sample weights must be finite"),
         ({"fold_ids": np.zeros(6, dtype=int)}, "no training rows"),
         ({"fold_ids": [0, 0, 0, 1, 1, 1], "sample_weight": [1, 1, 1, 0, 0, 0]}, "no training rows"),
         ({"y": np.zeros(5)}, "y length"),
@@ -210,6 +232,12 @@ def test_invalid_input(kwargs, match):
     args = {"oof_raw": np.arange(18.0).reshape(6, 3) ** 2, "groups": {"a": [0, 1], "b": [2]}, **kwargs}
     with pytest.raises((ValueError, FalcataError), match=match):
         flc.fit_group_balanced_blend(args.pop("oof_raw"), args.pop("groups"), **args)
+
+
+def test_mapping_weights_must_be_scalars():
+    P = np.arange(12.0).reshape(6, 2) ** 2
+    with pytest.raises((TypeError, ValueError)):
+        flc.fit_group_balanced_blend(P, {"a": [0], "b": [1]}, group_weights={"a": [1, 2], "b": [3, 4]})
 
 
 def test_dataframe_columns_are_the_default_ids():

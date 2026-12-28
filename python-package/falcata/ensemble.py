@@ -2177,7 +2177,8 @@ def fit_group_balanced_blend(
     Parameters
     ----------
     oof_raw : array-like of shape (n_rows, n_candidates)
-        Raw predictions of each candidate.
+        Predictions of each candidate, as returned by ``Booster.predict(X)``. For a merge, do not use
+        ``raw_score=True`` with random forests: it returns the sum over trees, not the average.
     groups : dict
         Maps each group to the list of its candidate IDs. Every candidate must be in exactly one group or in
         ``exclude``, and no group may be empty.
@@ -2248,10 +2249,10 @@ def fit_group_balanced_blend(
     member_group_arr = np.array([k for _, k in pairs], dtype=np.intc)
     mw_arr = None
     if member_weights is not None:
-        mw_arr = np.array([member_weights.get(cid, 1.0) for cid, _ in pairs], dtype=np.float64)
+        mw_arr = np.array([float(member_weights.get(cid, 1.0)) for cid, _ in pairs], dtype=np.float64)
     gw_arr = None
     if group_weights is not None:
-        gw_arr = np.array([group_weights.get(g, 1.0) for g in group_index], dtype=np.float64)
+        gw_arr = np.array([float(group_weights.get(g, 1.0)) for g in group_index], dtype=np.float64)
 
     out_w = np.empty(n_candidates, dtype=np.float64)
     out_pred = np.empty(n_rows, dtype=np.float64)
