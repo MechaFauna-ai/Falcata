@@ -9,70 +9,91 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <vector>
 
 namespace Falcata {
 namespace {
 
 constexpr int64_t kMinRowsPerThread = 4096;
 
+/*! \brief Call ``body(begin, end, chunk)`` on ``chunks`` contiguous row ranges in parallel. */
+template <typename F>
+void ForEachChunk(int64_t nrow, int chunks, const F& body) {
+  #pragma omp parallel for num_threads(chunks) schedule(static, 1) if (chunks > 1)
+  for (int c = 0; c < chunks; ++c) {
+    const int64_t size = nrow / chunks;
+    const int64_t extra = nrow % chunks;
+    const int64_t begin = c * size + std::min<int64_t>(c, extra);
+    body(begin, begin + size + (c < extra ? 1 : 0), c);
+  }
+}
+
 template <typename T>
-HurdleInvalidCounts CountInvalid(const HurdleInputs& in, int threads) {
+HurdleInvalidCounts CountInvalid(const HurdleInputs& in, int64_t begin, int64_t end) {
   const T* const probs[2] = {static_cast<const T*>(in.p_pos), static_cast<const T*>(in.p_neg)};
   const T* const mags[2] = {static_cast<const T*>(in.mag_pos), static_cast<const T*>(in.mag_neg)};
   const double max_magnitude = HurdleMaxMagnitude(in.num_seeds);
-  int64_t prob_non_finite = 0, prob_out_of_range = 0, mag_non_finite = 0, mag_negative = 0;
-  int64_t first_row = INT64_MAX;
-  #pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1) \
-      reduction(+ : prob_non_finite, prob_out_of_range, mag_non_finite, mag_negative) reduction(min : first_row)
-  for (int64_t i = 0; i < in.nrow; ++i) {
-    bool bad = false;
+  HurdleInvalidCounts counts;
+  for (int64_t i = begin; i < end; ++i) {
     for (int32_t s = 0; s < in.num_seeds; ++s) {
       const int64_t at = i * in.row_stride + static_cast<int64_t>(s) * in.seed_stride;
       for (int side = 0; side < 2; ++side) {
         const int p = HurdleClassifyProb(static_cast<double>(probs[side][at]));
         const int m = HurdleClassifyMagnitude(static_cast<double>(mags[side][at]), max_magnitude);
-        prob_non_finite += (p == 1);
-        prob_out_of_range += (p == 2);
-        mag_non_finite += (m == 1);
-        mag_negative += (m == 2);
-        bad = bad || p != 0 || m != 0;
+        if (p != 0 || m != 0) {
+          counts.prob_non_finite += (p == 1);
+          counts.prob_out_of_range += (p == 2);
+          counts.mag_non_finite += (m == 1);
+          counts.mag_negative += (m == 2);
+          counts.first_row = std::min(counts.first_row, i);
+        }
       }
     }
-    if (bad) {
-      first_row = std::min(first_row, i);
-    }
   }
-  HurdleInvalidCounts counts;
-  counts.prob_non_finite = prob_non_finite;
-  counts.prob_out_of_range = prob_out_of_range;
-  counts.mag_non_finite = mag_non_finite;
-  counts.mag_negative = mag_negative;
-  counts.first_row = first_row;
   return counts;
 }
 
 template <typename T>
-HurdleExcessStats ReconcileCPU(const HurdleInputs& in, int policy, int threads, const HurdleOutputs& out) {
-  HurdleRejectInvalid(CountInvalid<T>(in, threads));
+HurdleExcessStats ReconcileRows(const HurdleInputs& in, int policy, const HurdleOutputs& out, int64_t begin,
+                                int64_t end) {
   const T* p_pos = static_cast<const T*>(in.p_pos);
   const T* p_neg = static_cast<const T*>(in.p_neg);
   const T* mag_pos = static_cast<const T*>(in.mag_pos);
   const T* mag_neg = static_cast<const T*>(in.mag_neg);
-  int64_t count = 0;
-  double max_excess = 0.0;
-  #pragma omp parallel for num_threads(threads) schedule(static) if (threads > 1) \
-      reduction(+ : count) reduction(max : max_excess)
-  for (int64_t i = 0; i < in.nrow; ++i) {
+  HurdleExcessStats stats;
+  for (int64_t i = begin; i < end; ++i) {
     const HurdleRow r = HurdleReconcileRow(p_pos, p_neg, mag_pos, mag_neg, i * in.row_stride, in.num_seeds,
                                            in.seed_stride, policy);
     HurdleStoreRow(r, i, out);
-    count += (r.excess > 0.0);
-    max_excess = std::max(max_excess, r.excess);
+    stats.count += (r.excess > 0.0);
+    stats.max = HurdleMax(stats.max, r.excess);
   }
-  HurdleExcessStats stats;
-  stats.count = count;
-  stats.max = max_excess;
   return stats;
+}
+
+template <typename T>
+HurdleExcessStats ReconcileCPU(const HurdleInputs& in, int policy, int chunks, const HurdleOutputs& out) {
+  std::vector<HurdleInvalidCounts> bad(chunks);
+  ForEachChunk(in.nrow, chunks, [&](int64_t begin, int64_t end, int c) { bad[c] = CountInvalid<T>(in, begin, end); });
+  HurdleInvalidCounts all_bad;
+  for (const HurdleInvalidCounts& b : bad) {
+    all_bad.prob_non_finite += b.prob_non_finite;
+    all_bad.prob_out_of_range += b.prob_out_of_range;
+    all_bad.mag_non_finite += b.mag_non_finite;
+    all_bad.mag_negative += b.mag_negative;
+    all_bad.first_row = std::min(all_bad.first_row, b.first_row);
+  }
+  HurdleRejectInvalid(all_bad);
+
+  std::vector<HurdleExcessStats> stats(chunks);
+  ForEachChunk(in.nrow, chunks,
+               [&](int64_t begin, int64_t end, int c) { stats[c] = ReconcileRows<T>(in, policy, out, begin, end); });
+  HurdleExcessStats total;
+  for (const HurdleExcessStats& s : stats) {
+    total.count += s.count;
+    total.max = std::max(total.max, s.max);
+  }
+  return total;
 }
 
 }  // namespace
@@ -115,6 +136,8 @@ HurdleExcessStats HurdleReconcile(const HurdleInputs& in, int policy, int is_dev
 #ifdef USE_CUDA
     return HurdleReconcileCUDA(in, policy, device_id, cuda_stream, out);
 #else
+    (void)device_id;
+    (void)cuda_stream;
     Log::Fatal("FLC_HurdleReconcile: device inputs require Falcata to be built with CUDA support");
 #endif
   }

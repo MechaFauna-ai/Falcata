@@ -1225,3 +1225,47 @@ fpga_report = bst.export_fpga("fpga_out", target="xilinx_xc7", input="float32")
 ```
 
 **Notes & limitations:** All four exporters use iterative heap-stack traversals (safe for arbitrarily deep trees). `linear_tree=True` models are rejected explicitly. `export_fpga` requires scalar axis-aligned trees without embedded feature pools (rejects `linear_tree`, sparse oblique splits, and vector-leaf models). `CatCTRPool` v3 k-way RSFC hashes, `ObliquePool` v2 RankGauss knots, and `FeaturePool` row-stats/SVD blocks fail loudly in `export_onnx` / `export_pmml`; `export_treelite_json` records full metadata in `falcata_preprocessing`. Pass `raw_score=True` when exporting objectives whose post-transform is not natively supported by the target format.
+
+---
+
+## 27. Coherent Signed Hurdle Probabilities (`reconcile_hurdle`)
+
+A signed hurdle model predicts a target with many exact zeros as $P(y>0)\,E[y \mid y>0] - P(y<0)\,E[-y \mid y<0]$. When the two probabilities come from separate binary models, each can be reasonable on its own while their sum exceeds one, which implies a negative $P(y=0)$. `flc.reconcile_hurdle` (`FLC_HurdleReconcile` in the C API) works on the predictions of any two binary and two magnitude models:
+
+1. **Pool over seeds.** It averages the probabilities and the probability-weighted magnitudes over the seeds, then divides to get the conditional magnitudes $a$ (positive) and $b$ (negative). A seed that gives a sign little probability therefore has little say in that sign's magnitude.
+2. **Apply one policy to each pooled row** with excess $e = p_+ + p_- - 1 > 0$. Rows without excess are never changed.
+
+| `policy` | Effect on rows with excess | Signed mean |
+| --- | --- | --- |
+| `"report"` (default) | none; the returned zero mass is $-e$ | unchanged |
+| `"mean_preserving"` | $p_+$ loses $e\,b/(a+b)$, $p_-$ loses $e\,a/(a+b)$ (half each if $a=b=0$) | unchanged |
+| `"proportional"` | both are divided by $p_+ + p_-$ | changes |
+
+With $p_+ = 0.8$, $p_- = 0.6$, $a = 2$, $b = 1$ the prediction is 1. `"mean_preserving"` gives probabilities 2/3 and 1/3 and keeps it; `"proportional"` moves it to 0.714.
+
+```python
+import numpy as np
+import falcata as flc
+
+def head(objective, X_head, y_head):
+    models = [flc.train({"objective": objective, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": s},
+                        flc.Dataset(X_head, y_head), num_boost_round=200) for s in range(5)]
+    return np.column_stack([m.predict(X_test) for m in models])  # (n_rows, n_seeds)
+
+pos, neg = y > 0, y < 0
+result = flc.reconcile_hurdle(
+    head("binary", X, pos.astype(float)),
+    head("binary", X, neg.astype(float)),
+    np.maximum(head("regression", X[pos], y[pos]), 0),   # magnitudes must be non-negative
+    np.maximum(head("regression", X[neg], -y[neg]), 0),
+    policy="mean_preserving",
+)
+result.masses        # (n_rows, 3): P(negative), P(zero), P(positive)
+result.cond_means    # (n_rows, 2): pooled magnitude given negative, given positive
+result.signed_mean   # (n_rows,)
+result.excess_count, result.max_excess  # measured before the correction
+```
+
+- **What it does not do:** only the signed mean is preserved. The event probabilities and the unsigned moments change, and a corrected row always gets $P(y=0) = 0$. A corrected distribution is coherent, not necessarily more accurate; a joint `objective="multiclass"` model is coherent by construction and worth comparing. RESULTS_PLACEHOLDER
+- **Validation** is a separate first step. A value that is not finite, a probability outside $[0, 1]$ or a negative magnitude raises an error that counts each kind; nothing is clipped or reconciled.
+- **Devices:** host arrays are processed on the CPU, on every build including Metal ones. CuPy arrays and PyTorch CUDA tensors are processed on their GPU and the row outputs stay there; the results have the same bits as on the CPU. There is no Metal kernel, and PyTorch MPS tensors are refused.

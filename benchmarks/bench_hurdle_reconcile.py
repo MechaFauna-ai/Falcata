@@ -139,9 +139,11 @@ def score(data):
         day.max() + 1, np.full(day.max() + 1, 1 / (day.max() + 1)), size=2000
     )
 
-    def ratio_interval(num, den):
-        num, den = (weights @ np.bincount(day, weights=v) for v in (num, den))
-        return np.percentile(num / den, [2.5, 97.5])
+    def resampled(values):
+        return weights @ np.bincount(day, weights=values)
+
+    rows = resampled(np.ones_like(yt))
+    resampled_sst = resampled(yt**2) - resampled(yt) ** 2 / rows
 
     table = []
     for name, res in results.items():
@@ -154,13 +156,13 @@ def score(data):
             "brier": brier.mean(),
             "brier_affected": brier[affected].mean() if affected.any() else None,
             "brier_diff": (brier - base_brier).mean(),
-            "brier_diff_ci": ratio_interval(brier - base_brier, np.ones_like(brier)).tolist(),
+            "brier_diff_ci": np.percentile(resampled(brier - base_brier) / rows, [2.5, 97.5]).tolist(),
             "ece_pos": calibration_error(res.masses[:, 2], onehot[:, 2]),
             "ece_neg": calibration_error(res.masses[:, 0], onehot[:, 0]),
             "ece_zero": calibration_error(res.masses[:, 1], onehot[:, 1]),
             "r2": 1 - sse.sum() / sst.sum(),
             "r2_diff": (base_sse - sse).sum() / sst.sum(),
-            "r2_diff_ci": ratio_interval(base_sse - sse, sst).tolist(),
+            "r2_diff_ci": np.percentile(resampled(base_sse - sse) / resampled_sst, [2.5, 97.5]).tolist(),
         })  # fmt: skip
     print(pd.DataFrame(table).to_string(index=False))
     direct_r2 = 1 - ((direct.mean(axis=1) - yt) ** 2).sum() / sst.sum()
@@ -172,6 +174,29 @@ def score(data):
         "direct_r2": direct_r2,
     }
     print(json.dumps(out))
+    time_reconcile([p_pos, p_neg, mag_pos, mag_neg])
+
+
+def time_reconcile(heads, repeats=9):
+    """Print the median and range of one call per policy, on the CPU and, when CuPy is installed, on CUDA."""
+    places = {"cpu": heads}
+    try:
+        import cupy  # noqa: PLC0415
+
+        places["cuda"] = [cupy.asarray(h) for h in heads]
+    except ImportError:
+        print("no CuPy: CUDA not timed")
+    for place, arrays in places.items():
+        for policy in ("report", "mean_preserving", "proportional"):
+            flc.reconcile_hurdle(*arrays, policy=policy)
+            ms = []
+            for _ in range(repeats):
+                start = time.perf_counter()
+                flc.reconcile_hurdle(*arrays, policy=policy)
+                ms.append(1000 * (time.perf_counter() - start))
+            print(f"reconcile {arrays[0].shape} {place} {policy}: median {np.median(ms):.2f} ms, "
+                  f"range {min(ms):.2f}-{max(ms):.2f}")  # fmt: skip
+    print("load", os.getloadavg())
 
 
 def main():
@@ -179,12 +204,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dataset", choices=["airline", "numerai"])
     ap.add_argument("--data", required=True)
-    ap.add_argument("--cache", default=".")
+    ap.add_argument("--cache", default=".", help="reused between runs; use one directory per data source")
     ap.add_argument("--seeds", type=int, default=5)
     ap.add_argument("--rounds", type=int, default=1500)
     ap.add_argument("--fit-only", action="store_true", help="train and store the heads in --cache, do not score")
     args = ap.parse_args()
-    heads = Path(args.cache) / f"heads_{args.dataset}.npz"
+    heads = Path(args.cache) / f"heads_{args.dataset}_seeds{args.seeds}_rounds{args.rounds}.npz"
     if args.fit_only or not heads.exists():
         fit(args, heads)
     if not args.fit_only:

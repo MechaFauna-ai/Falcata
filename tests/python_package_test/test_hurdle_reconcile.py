@@ -94,7 +94,9 @@ def test_million_random_pairs_and_edge_cases():
     for h, h0 in zip(heads, before, strict=True):
         np.testing.assert_array_equal(h, h0)
     original = heads[0] * heads[2] - heads[1] * heads[3]
-    assert np.abs(res.signed_mean - original).max() <= 2e-15
+    np.testing.assert_array_equal(res.signed_mean, original)
+    implied = res.masses[:, 2] * res.cond_means[:, 1] - res.masses[:, 0] * res.cond_means[:, 0]
+    assert np.abs(implied - original).max() <= 1e-15
     assert res.masses.min() >= 0.0
     assert np.abs(res.masses.sum(axis=1) - 1.0).max() <= 5e-16
     _assert_matches_reference(res, heads, "mean_preserving")
@@ -281,7 +283,9 @@ def test_four_models_end_to_end_and_after_reload(device, tmp_path):
     raw = flc.reconcile_hurdle(*predictions(models))
     res = flc.reconcile_hurdle(*predictions(models), policy="mean_preserving")
     assert raw.excess_count == res.excess_count > 0
-    np.testing.assert_allclose(res.signed_mean, raw.signed_mean, rtol=0, atol=1e-14)
+    np.testing.assert_array_equal(res.signed_mean, raw.signed_mean)
+    implied = res.masses[:, 2] * res.cond_means[:, 1] - res.masses[:, 0] * res.cond_means[:, 0]
+    np.testing.assert_allclose(implied, raw.signed_mean, rtol=0, atol=1e-14)
     np.testing.assert_allclose(res.masses.sum(axis=1), 1.0, rtol=0, atol=1e-15)
 
     reloaded = []

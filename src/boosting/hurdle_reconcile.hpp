@@ -106,21 +106,34 @@ FALCATA_HURDLE_HD HurdleRow HurdleReconcileRow(const T* p_pos, const T* p_neg, c
                                                int64_t row_offset, int32_t num_seeds, int64_t seed_stride,
                                                int policy) {
   double sum_p_pos = 0.0, sum_p_neg = 0.0, sum_m_pos = 0.0, sum_m_neg = 0.0;
+  double min_pos = DBL_MAX, max_pos = 0.0, min_neg = DBL_MAX, max_neg = 0.0;
   for (int32_t s = 0; s < num_seeds; ++s) {
     const int64_t at = row_offset + static_cast<int64_t>(s) * seed_stride;
     const double pos = static_cast<double>(p_pos[at]);
     const double neg = static_cast<double>(p_neg[at]);
+    const double a = static_cast<double>(mag_pos[at]);
+    const double b = static_cast<double>(mag_neg[at]);
     sum_p_pos += pos;
     sum_p_neg += neg;
-    sum_m_pos += HurdleMul(pos, static_cast<double>(mag_pos[at]));
-    sum_m_neg += HurdleMul(neg, static_cast<double>(mag_neg[at]));
+    sum_m_pos += HurdleMul(pos, a);
+    sum_m_neg += HurdleMul(neg, b);
+    if (pos > 0.0) {
+      min_pos = HurdleMin(min_pos, a);
+      max_pos = HurdleMax(max_pos, a);
+    }
+    if (neg > 0.0) {
+      min_neg = HurdleMin(min_neg, b);
+      max_neg = HurdleMax(max_neg, b);
+    }
   }
   const double seeds = static_cast<double>(num_seeds);
   HurdleRow r;
   r.p_pos = sum_p_pos / seeds;
   r.p_neg = sum_p_neg / seeds;
-  r.mean_pos = sum_p_pos > 0.0 ? sum_m_pos / sum_p_pos : 0.0;
-  r.mean_neg = sum_p_neg > 0.0 ? sum_m_neg / sum_p_neg : 0.0;
+  // A weighted mean lies within its values. Enforcing it returns a single seed's magnitude exactly and repairs products
+  // that underflowed. Without mass the range is empty and the mean is defined as 0.
+  r.mean_pos = sum_p_pos > 0.0 ? HurdleMin(HurdleMax(sum_m_pos / sum_p_pos, min_pos), max_pos) : 0.0;
+  r.mean_neg = sum_p_neg > 0.0 ? HurdleMin(HurdleMax(sum_m_neg / sum_p_neg, min_neg), max_neg) : 0.0;
   r.signed_mean = sum_m_pos / seeds - sum_m_neg / seeds;
 
   const double total = r.p_pos + r.p_neg;
@@ -139,7 +152,9 @@ FALCATA_HURDLE_HD HurdleRow HurdleReconcileRow(const T* p_pos, const T* p_neg, c
   if (policy == C_API_HURDLE_PROPORTIONAL) {
     r.p_pos /= total;
     r.p_neg /= total;
+    r.signed_mean = HurdleMul(r.p_pos, r.mean_pos) - HurdleMul(r.p_neg, r.mean_neg);
   } else {
+    // The signed mean is preserved, so the pooled value above is returned as it is, without new rounding.
     // Take e * b / (a + b) from the positive and e * a / (a + b) from the negative mass. Scaling by the larger
     // magnitude keeps a + b finite; e never exceeds either probability except by rounding.
     const double e = HurdleMin(excess, HurdleMin(r.p_pos, r.p_neg));
@@ -154,7 +169,6 @@ FALCATA_HURDLE_HD HurdleRow HurdleReconcileRow(const T* p_pos, const T* p_neg, c
     r.p_pos = HurdleMax(r.p_pos - HurdleMul(e, share_pos), 0.0);
     r.p_neg = HurdleMax(r.p_neg - HurdleMul(e, share_neg), 0.0);
   }
-  r.signed_mean = HurdleMul(r.p_pos, r.mean_pos) - HurdleMul(r.p_neg, r.mean_neg);
   return r;
 }
 

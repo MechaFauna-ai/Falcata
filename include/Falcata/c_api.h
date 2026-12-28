@@ -10810,7 +10810,8 @@ FALCATA_C_EXPORT int FLC_ConformalClassificationMetrics(const int32_t* y_true,
  * \param[out] out_masses Row-major ``[nrow, 3]`` probabilities of a negative, zero and positive target (may be nullptr)
  * \param[out] out_cond_means Row-major ``[nrow, 2]`` pooled magnitudes given a negative and given a positive target, 0
  *        where that sign has no mass; the policy does not change them (may be nullptr)
- * \param[out] out_signed_mean ``nrow`` signed means implied by the returned masses (may be nullptr)
+ * \param[out] out_signed_mean ``nrow`` signed means: that of the pooled heads, bit for bit, except on rows changed by
+ *        the proportional policy, where it is recomputed from the returned masses (may be nullptr)
  * \param[out] out_excess_count Host pointer: number of pooled rows with excess mass, before correction (may be nullptr)
  * \param[out] out_max_excess Host pointer: largest excess mass, before correction (may be nullptr)
  * \return 0 when succeed, -1 when failure happens

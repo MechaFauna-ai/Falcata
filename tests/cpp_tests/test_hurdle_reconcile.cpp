@@ -76,7 +76,7 @@ TEST(HurdleReconcile, ExtremeRowsStayCoherent) {
   const double tiny = std::numeric_limits<double>::denorm_min();
   const double huge = std::numeric_limits<double>::max() / 2.0;
   const Result r = Reconcile({0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1e-15}, {0.0, 1.0, 1.0, 1.0, tiny, 1.0, 1.0},
-                             {3.0, 0.0, 2.0, huge, 1.0, tiny, 0.0}, {4.0, 0.0, 0.0, huge, 1.0, tiny, 9.0},
+                             {3.0, 0.0, 2.0, huge, 1.0, tiny, 0.0}, {4.0, 0.0, 0.0, huge, 0.25, tiny, 9.0},
                              C_API_HURDLE_MEAN_PRESERVING);
   ASSERT_EQ(r.status, 0) << FLC_GetLastError();
   for (size_t i = 0; i < r.signed_mean.size(); ++i) {
@@ -92,6 +92,8 @@ TEST(HurdleReconcile, ExtremeRowsStayCoherent) {
   EXPECT_EQ(r.masses[5], 0.5);
   EXPECT_EQ(r.masses[6], 0.0);   // only the positive magnitude counts, so the negative mass gives way
   EXPECT_EQ(r.masses[8], 1.0);
+  EXPECT_EQ(r.means[8], 0.25);   // although the product with denorm_min is 0
+  EXPECT_EQ(r.means[10], tiny);
 }
 
 TEST(HurdleReconcile, RejectsInvalidInputsWithoutWriting) {

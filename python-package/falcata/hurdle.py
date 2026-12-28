@@ -23,7 +23,7 @@ class HurdleReconciliation(NamedTuple):
     cond_means: Any
     """``(n_rows, 2)`` pooled magnitudes given a negative and given a positive target (0 where that sign has no mass)."""
     signed_mean: Any
-    """``(n_rows,)`` signed means implied by ``masses``."""
+    """``(n_rows,)`` signed means; only ``policy="proportional"`` changes them."""
     excess_count: int
     """Number of rows whose pooled sign probabilities summed to more than one, before any correction."""
     max_excess: float
@@ -49,8 +49,8 @@ def _device_heads(heads: List[Any]) -> List[Any]:
         else:
             import cupy  # noqa: PLC0415
 
-            array = cupy.asarray(h)
-            with array.device:
+            array = h if isinstance(h, cupy.ndarray) else cupy.asarray(h)
+            with array.device:  # the input's device, not the current one
                 out.append(cupy.ascontiguousarray(array, dtype=dtype))
     return out
 
