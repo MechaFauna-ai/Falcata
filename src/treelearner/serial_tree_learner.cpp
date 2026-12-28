@@ -4144,6 +4144,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   using vector_leaf_cpu::ResolvePlan;
   using vector_leaf_cpu::VectorLeafPlan;
   using vector_leaf_cpu::VectorSplitCandidate;
+  vector_leaf_cpu::CheckObliviousHessians(config_, LabelMetadata());
   const uint64_t tree_id = vec_tree_count_++;
   const uint64_t root_node_key = vector_leaf_key::Root(tree_id);
   const VectorLeafPlan plan = ResolvePlan(config_, LabelMetadata(), trainable_targets_);

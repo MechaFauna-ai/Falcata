@@ -171,16 +171,17 @@ inline std::vector<int> AssignHessianPlanes(const std::vector<int>& hessian_grou
   return plane_of_target;
 }
 
-/*! \brief The oblivious growers search with one Hessian per row, so they refuse targets that have their own.
- *  \param hessian_group of TargetHessianGroups */
-inline void CheckObliviousHessians(const Config* config, const Metadata& labels, const std::vector<int>& hessian_group) {
-  if (config->tree_growth != std::string("oblivious")) {
+/*! \brief The oblivious growers search with one Hessian per row, so they refuse targets that have their own. GBDT asks
+ *  before it takes a config, an objective or labels; the learners ask again before each tree, not while they are reset. */
+inline void CheckObliviousHessians(const Config* config, const Metadata& labels) {
+  if (config->tree_growth != std::string("oblivious") || config->tree_mode != std::string("vector_leaf") ||
+      config->num_class <= 1) {
     return;
   }
   if (labels.label_missing() != nullptr) {
     Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf does not support missing labels (NaN) yet.");
   }
-  if (!hessian_group.empty()) {
+  if (!TargetHessianGroups(config, labels, config->num_class, ActiveTargetWeights(config)).empty()) {
     Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf does not support objective=%s yet.",
                config->objective.c_str());
   }
@@ -209,7 +210,6 @@ inline VectorLeafPlan ResolvePlan(const Config* config, const Metadata& labels,
   plan.refit_min_sum_hessian = RefitMinSumHessian(config, masked_labels);
   plan.target_weights = ActiveTargetWeights(config);
   plan.hessian_group = TargetHessianGroups(config, labels, plan.full_targets, plan.target_weights);
-  CheckObliviousHessians(config, labels, plan.hessian_group);
   plan.labels_differ = !plan.hessian_group.empty();
   const std::string sm = config->ResolvedSketchMethod(plan.labels_differ);
   if (sm == std::string("none")) {

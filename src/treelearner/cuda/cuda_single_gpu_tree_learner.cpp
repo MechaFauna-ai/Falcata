@@ -652,6 +652,9 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   const data_size_t* leaf_splits_init_indices =
     cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
   cuda_data_partition_->BeforeTrain();
+  if (vec_full_targets_ > 1) {
+    vector_leaf_cpu::CheckObliviousHessians(config_, LabelMetadata());
+  }
   ResolveVectorHessianMode();  // the labels, and whether some are missing, may have been replaced
   if (vec_needs_full_refit_) {
     vec_full_gradients_ = gradients_;
@@ -2334,7 +2337,6 @@ void CUDASingleGPUTreeLearner::ResolveVectorHessianMode() {
   const std::string& obj = config_->objective;
   vec_hessian_group_ =
     vector_leaf_cpu::TargetHessianGroups(config_, LabelMetadata(), vec_full_targets_, vec_target_weights_);
-  vector_leaf_cpu::CheckObliviousHessians(config_, LabelMetadata(), vec_hessian_group_);
   vec_labels_differ_ = !vec_hessian_group_.empty();
   if (config_->sketch_method == std::string("auto") && vec_sketch_method_ != VecSketchMethod::kNone) {
     const std::string method = config_->ResolvedSketchMethod(vec_labels_differ_);

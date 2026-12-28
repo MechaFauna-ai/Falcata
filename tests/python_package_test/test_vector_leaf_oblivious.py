@@ -29,7 +29,7 @@ def _data(n=1500, num_targets=3, seed=5, categories=0, missing=0.05):
     Y = F @ rng.normal(size=(6, num_targets)) + np.sin(3 * F[:, :1]) + rng.normal(scale=0.2, size=(n, num_targets))
     if categories:
         X[:, 5] = rng.integers(0, categories, n)
-        Y += rng.normal(size=(categories, num_targets))[X[:, 5].astype(int)]
+        Y += 4 * rng.normal(size=(categories, num_targets))[X[:, 5].astype(int)]
     return X, Y
 
 
@@ -335,6 +335,7 @@ def test_equal_targets_match_the_scalar_learner(options, categories, device):
     scalar_params = {**params, "objective": "regression", "tree_mode": "scalar"}
     scalar_params["num_class"] = 1
     scalar = lgb.train(scalar_params, lgb.Dataset(X, y, categorical_feature=cats), 8)
+    assert not categories or any(tree["num_cat"] > 0 for tree in vector.dump_model()["tree_info"])
     prediction = vector.predict(X)
     for target in range(4):
         np.testing.assert_allclose(prediction[:, target], scalar.predict(X), rtol=1e-5, atol=1e-5)
@@ -434,10 +435,12 @@ def test_cuda_matches_the_cpu(options, categories):
     X, Y = _data(categories=categories)
     y = _labels(options.get("objective", "multi_regression"), Y)
     cats = [5] if categories else []
-    cpu, cuda = (
-        lgb.train(_params(device, 3, **options), lgb.Dataset(X, y, categorical_feature=cats), 8).predict(X)
+    boosters = [
+        lgb.train(_params(device, 3, **options), lgb.Dataset(X, y, categorical_feature=cats), 8)
         for device in ("cpu", "cuda")
-    )
+    ]
+    assert not categories or any(tree["num_cat"] > 0 for tree in boosters[0].dump_model()["tree_info"])
+    cpu, cuda = (booster.predict(X) for booster in boosters)
     np.testing.assert_allclose(cuda, cpu, rtol=1e-4, atol=1e-4)
 
 
@@ -538,3 +541,144 @@ def test_targets_with_their_own_hessians_are_refused(objective, sketch_method, d
     params = _params(device, 3, objective=objective, sketch_method=sketch_method)
     with pytest.raises(lgb.basic.FalcataError, match=f"does not support objective={objective}"):
         lgb.train(params, lgb.Dataset(X, Y, era=np.repeat(np.arange(10), 20)), 1)
+
+
+def _booster(device, X, labels, **extra):
+    params = _params(device, 3, **extra)
+    data = lgb.Dataset(X, labels, params=params, free_raw_data=False)
+    return lgb.Booster(params, data), data
+
+
+def _with_nan(labels):
+    labels = labels.copy()
+    labels[5, 1] = np.nan
+    return labels
+
+
+@DEVICES
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint", "stochastic"])
+@pytest.mark.parametrize("objective", ["multi_regression", "multi_label"])
+@pytest.mark.parametrize("trees_before", [0, 2])
+def test_refused_labels_leave_the_booster_as_it_was(trees_before, objective, quant_mode, device):
+    """Such labels used to be refused only after GBDT had taken the new objective, which was then freed, and after it had
+    added the averages of the labels to the scores."""
+    X, Y = _data(800)
+    labels = _labels(objective, Y + 10 * (objective == "multi_regression"))
+    options = {"objective": objective, "quant_mode": quant_mode}
+    if quant_mode == "none" and device == "cuda":
+        options["cuda_plan"] = "auto,nonquant_deterministic:on"
+    booster, data = _booster(device, X, labels, **options)
+    expected, _ = _booster(device, X, labels, **options)
+    for _ in range(trees_before):
+        booster.update()
+        expected.update()
+    data.set_label(_with_nan(labels))
+    for _ in range(3):
+        with pytest.raises(lgb.basic.FalcataError, match="missing labels"):
+            booster.update()
+        if trees_before:
+            np.testing.assert_array_equal(booster.predict(X), expected.predict(X))
+    data.set_label(labels)
+    for _ in range(2):
+        booster.update()
+        expected.update()
+    np.testing.assert_allclose(booster.predict(X), expected.predict(X), rtol=1e-6)
+    np.testing.assert_allclose(booster._Booster__inner_predict(data_idx=0), booster.predict(X), rtol=1e-4, atol=1e-5)
+
+
+@DEVICES
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+def test_a_refused_reset_leaves_the_booster_as_it_was(quant_mode, device):
+    X, Y = _data(800)
+    options = {"tree_growth": "leaf_wise", "num_leaves": 9, "quant_mode": quant_mode}
+    options["cuda_plan"] = "auto,nonquant_deterministic:on"
+    booster, _ = _booster(device, X, _with_nan(Y), **options)
+    expected, _ = _booster(device, X, _with_nan(Y), **options)
+    for _ in range(2):
+        booster.update()
+        with pytest.raises(lgb.basic.FalcataError, match="missing labels"):
+            booster.reset_parameter({"tree_growth": "oblivious", "max_depth": 5})
+        expected.update()
+    np.testing.assert_allclose(booster.predict(X), expected.predict(X), rtol=1e-6)
+
+
+@DEVICES
+def test_a_refused_objective_leaves_the_booster_as_it_was(device):
+    X, Y = _data(800)
+    params = _params(device, 3, metric="none")
+    data = lgb.Dataset(X, Y, era=np.repeat(np.arange(8), 100), params=params, free_raw_data=False)
+    booster = lgb.Booster(params, data)
+    booster.update()
+    before = booster.predict(X)
+    with pytest.raises(lgb.basic.FalcataError, match="does not support objective=era_corr"):
+        booster.reset_parameter({"objective": "era_corr"})
+    np.testing.assert_array_equal(booster.predict(X), before)
+    booster.update()
+    expected, _ = _booster(device, X, Y)
+    expected.update()
+    expected.update()
+    np.testing.assert_allclose(booster.predict(X), expected.predict(X), rtol=1e-6)
+
+
+@DEVICES
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+def test_missing_labels_train_after_leaving_oblivious_growth(quant_mode, device):
+    X, Y = _data(800)
+    booster, data = _booster(device, X, Y, quant_mode=quant_mode)
+    booster.update()
+    data.set_label(_with_nan(Y))
+    booster.reset_parameter({"tree_growth": "leaf_wise"})
+    booster.update()
+    assert booster.num_trees() == 2
+    assert np.isfinite(booster.predict(X)).all()
+
+
+@DEVICES
+@pytest.mark.parametrize("max_cat_to_onehot", [1, 50], ids=["sorted", "onehot"])
+@pytest.mark.parametrize("renew", [False, True])
+def test_quantized_categories_match_the_scalar_learner(renew, max_cat_to_onehot, device):
+    X, Y = _data(categories=12, missing=0.0)
+    options = {"quant_mode": "fixedpoint", "max_cat_to_onehot": max_cat_to_onehot, "cat_smooth": 1.0}
+    options.update(quant_train_renew_leaf=renew, min_data_per_group=10)
+    data = {"categorical_feature": [5]}
+    vector = lgb.train(_params(device, 3, **options), lgb.Dataset(X, np.repeat(Y[:, :1], 3, axis=1), **data), 4)
+    # the scalar CPU model on both devices, as in test_vector_leaf_quantized_categorical.py
+    scalar_params = {**_params("cpu", 1, **options), "objective": "regression", "tree_mode": "scalar"}
+    scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0], **data), 4)
+    assert any(tree["num_cat"] > 0 for tree in vector.dump_model()["tree_info"])
+    expected = np.repeat(scalar.predict(X)[:, None], 3, axis=1)
+    np.testing.assert_allclose(vector.predict(X), expected, rtol=1e-5, atol=1e-5)
+
+
+@DEVICES
+@pytest.mark.parametrize("weights", [None, [1.0, 2.0, 1.0]])
+def test_an_unsplit_bagged_forest_predicts_the_averages(weights, device):
+    X, Y = _data()
+    params = _params(device, 3, boosting="rf", bagging_fraction=0.7, bagging_freq=1, path_smooth=5.0)
+    params.update(min_gain_to_split=1e12, **({"target_weights": weights} if weights else {}))
+    prediction = lgb.train(params, lgb.Dataset(X, Y + 10), 20).predict(X)
+    assert np.ptp(prediction, axis=0).max() == 0
+    np.testing.assert_allclose(prediction[0], (Y + 10).mean(axis=0), atol=0.1)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA (set TASK=cuda)")
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"target_weights": [1.0, 2.0, 1.0, 0.5, 1.0, 1.0]},
+        {"sketch_method": "random_proj", "sketch_outputs": 3},
+        {"objective": "multiclass"},
+    ],
+    ids=["weights", "sketch", "multiclass"],
+)
+def test_cuda_models_with_a_refit_repeat_exactly(extra):
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(200000, 6)).astype(np.float32)
+    # rows of very different size, so that another order of summation shows
+    Y = X @ rng.normal(size=(6, 6)) * np.exp(4 * rng.normal(size=(len(X), 1)))
+    labels = _labels(extra.get("objective", ""), Y)
+    models = set()
+    for _ in range(4):
+        booster = lgb.train(_params("cuda", 6, max_depth=6, **extra), lgb.Dataset(X, labels), 5)
+        models.add(booster.model_to_string().split("parameters:")[0])
+    assert len(models) == 1
