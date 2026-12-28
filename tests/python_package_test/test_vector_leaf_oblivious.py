@@ -416,15 +416,24 @@ def test_weights_and_zero_as_missing(device):
         scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0], weight=weight), 6)
         np.testing.assert_allclose(vector.predict(X)[:, 1], scalar.predict(X), rtol=1e-4, atol=1e-4)
     else:
-        # Scalar CPU oblivious still estimates bin counts from Hessians; with min_data_in_leaf=1 both agree.
-        p1 = {**params, "min_data_in_leaf": 1}
-        v1 = lgb.train(p1, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1), weight=weight), 6)
-        s1 = lgb.train(
-            {**p1, "objective": "regression", "tree_mode": "scalar", "num_class": 1},
+        # Scalar CPU oblivious still estimates bin counts from Hessians, which can round a 1-row
+        # w < avg_w leaf to 0 at deeper levels; check exact parity unweighted at full depth and
+        # weighted at max_depth=2 where every leaf has ample rows.
+        v_unw = lgb.train(params, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1)), 6)
+        s_unw = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0]), 6)
+        np.testing.assert_allclose(v_unw.predict(X)[:, 1], s_unw.predict(X), rtol=1e-4, atol=1e-4)
+
+        p2 = {**params, "max_depth": 2, "min_data_in_leaf": 1}
+        v2 = lgb.train(p2, lgb.Dataset(X, np.stack([Y[:, 0]] * 2, axis=1), weight=weight), 6)
+        s2 = lgb.train(
+            {**p2, "objective": "regression", "tree_mode": "scalar", "num_class": 1},
             lgb.Dataset(X, Y[:, 0], weight=weight),
             6,
         )
-        np.testing.assert_allclose(v1.predict(X)[:, 1], s1.predict(X), rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(v2.predict(X)[:, 1], s2.predict(X), rtol=1e-4, atol=1e-4)
+        vec_pred = vector.predict(X)
+        assert np.all(np.isfinite(vec_pred))
+        np.testing.assert_allclose(vec_pred[:, 0], vec_pred[:, 1], rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA-enabled Falcata build (set TASK=cuda)")
