@@ -219,6 +219,83 @@ int FLC_EnsembleTrainGroupEx(
     const char* const* family_target_transforms,
     const double* family_target_transform_params,
     double* out_target_calibrations) {
+  return FLC_EnsembleTrainGroupEx2(
+      train_data, nested_fold_datasets, num_nested_fold_datasets, repeat_use_nested, base_parameters,
+      num_families, family_param_overrides, family_spec_indices, family_num_iterations,
+      family_early_stopping_rounds, family_archetype_ids, family_is_deferred, family_row_policies,
+      family_row_params, family_row_stochastic, family_apply_base_row_mult, family_valid_metric_kinds,
+      family_feature_masks, mask_cols, nfold, n_repeats, repeated_fold_ids, num_data, tomek_keep,
+      tomek_exempt, num_tomek_masks, tomek_x, tomek_num_features, tomek_device_type, batch_mode, is_cuda,
+      use_fold_members, num_class, default_num_iterations, default_early_stopping_rounds, seed,
+      base_seed_offset, seed_mode, time_limit_sec, min_repeat_remaining_sec, apply_duan_smearing, y_log,
+      out_boosters, out_best_iterations, out_family_num_boosters, out_oof_preds, out_oof_preds_cap,
+      out_completed_reps, out_time_limit_reached, out_family_train_s, out_family_trees_trained,
+      out_family_effective_trees, out_family_peak_vram_mb, out_batch_wall_s, out_duan_params,
+      out_duan_counts, family_target_transforms, family_target_transform_params, out_target_calibrations,
+      /*out_member_trees_trained=*/nullptr);
+}
+
+int FLC_EnsembleTrainGroupEx2(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    int num_families,
+    const char* const* family_param_overrides,
+    const int* family_spec_indices,
+    const int* family_num_iterations,
+    const int* family_early_stopping_rounds,
+    const int32_t* family_archetype_ids,
+    const uint8_t* family_is_deferred,
+    const int* family_row_policies,
+    const double* family_row_params,
+    const int* family_row_stochastic,
+    const uint8_t* family_apply_base_row_mult,
+    const int* family_valid_metric_kinds,
+    const uint8_t* family_feature_masks,
+    int mask_cols,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const uint8_t* tomek_keep,
+    const uint8_t* tomek_exempt,
+    int num_tomek_masks,
+    const float* tomek_x,
+    int32_t tomek_num_features,
+    int tomek_device_type,
+    int batch_mode,
+    int is_cuda,
+    int use_fold_members,
+    int num_class,
+    int default_num_iterations,
+    int default_early_stopping_rounds,
+    int seed,
+    int base_seed_offset,
+    int seed_mode,
+    double time_limit_sec,
+    double min_repeat_remaining_sec,
+    int apply_duan_smearing,
+    const double* y_log,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_family_num_boosters,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_family_train_s,
+    int64_t* out_family_trees_trained,
+    int64_t* out_family_effective_trees,
+    double* out_family_peak_vram_mb,
+    double* out_batch_wall_s,
+    double* out_duan_params,
+    int* out_duan_counts,
+    const char* const* family_target_transforms,
+    const double* family_target_transform_params,
+    double* out_target_calibrations,
+    int* out_member_trees_trained) {
   API_BEGIN();
   CHECK_NOTNULL(train_data);
   CHECK_NOTNULL(out_boosters);
@@ -331,6 +408,10 @@ int FLC_EnsembleTrainGroupEx(
       Log::Fatal("FLC_EnsembleTrainGroup: internal error, family %zu produced %zu boosters > stride %zu",
                  p, fms.size(), per_fam_stride);
     }
+    if (out_member_trees_trained != nullptr && res.family_member_trees_trained[p].size() != fms.size()) {
+      Log::Fatal("FLC_EnsembleTrainGroup: internal error, family %zu member tree count size (%zu) != boosters (%zu)",
+                 p, res.family_member_trees_trained[p].size(), fms.size());
+    }
     for (size_t k = 0; k < fms.size(); ++k) {
       wrapped[p * per_fam_stride + k].reset(new Booster(std::move(fms[k])));
     }
@@ -340,6 +421,9 @@ int FLC_EnsembleTrainGroupEx(
   std::memset(out_boosters, 0, total_slots * sizeof(BoosterHandle));
   if (out_best_iterations != nullptr) {
     std::memset(out_best_iterations, 0, total_slots * sizeof(int));
+  }
+  if (out_member_trees_trained != nullptr) {
+    std::memset(out_member_trees_trained, 0, total_slots * sizeof(int));
   }
   for (size_t p = 0; p < nfam_s; ++p) {
     const size_t cnt = res.family_models[p].size();
@@ -351,6 +435,9 @@ int FLC_EnsembleTrainGroupEx(
       out_boosters[slot] = wrapped[slot].release();
       if (out_best_iterations != nullptr) {
         out_best_iterations[slot] = res.family_best_iterations[p][k];
+      }
+      if (out_member_trees_trained != nullptr) {
+        out_member_trees_trained[slot] = res.family_member_trees_trained[p][k];
       }
     }
     if (out_family_train_s != nullptr) out_family_train_s[p] = res.family_stats[p].train_s;

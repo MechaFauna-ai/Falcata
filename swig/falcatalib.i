@@ -135,6 +135,7 @@
 %ignore FLC_BuildL2InnerEarlyStopSplit;
 %ignore FLC_EnsembleTrainGroup;
 %ignore FLC_EnsembleTrainGroupEx;
+%ignore FLC_EnsembleTrainGroupEx2;
 %ignore FLC_EnsembleTrainSignedMagnitude;
 %ignore FLC_EnsembleRunStage1Halving;
 %ignore FLC_EnsemblePruneIncompleteFamilies;

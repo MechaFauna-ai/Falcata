@@ -64,13 +64,53 @@ def test_stopped_fold_models_reproduce_their_out_of_fold_predictions(batch_mode,
         # the statistics count the rounds after the best one too, although the fold models leave them out
         best = [booster.best_iteration for booster in ens.family_boosters_[family]]
         trees_per_round = ens.family_boosters_[family][0].num_model_per_iteration()
-        assert ens.family_stats_[family]["trees_trained"] >= trees_per_round * (sum(best) + 10)
+        assert ens.family_stats_[family]["trees_trained"] == trees_per_round * sum(min(b + 10, 150) for b in best)
         for fold, booster in enumerate(ens.family_boosters_[family]):
             assert 0 < booster.best_iteration < 150
             rows = ens.fold_ids_ == fold
             np.testing.assert_allclose(
                 booster.predict(X[rows], raw_score=True), ens.oof_raw_[rows, family], rtol=1e-5, atol=1e-5
             )
+
+
+@pytest.mark.parametrize("option", ["shrink", "nesterov"])
+def test_time_limit_pruning_uses_pre_truncation_trained_counts(option):
+    """A rescaled family whose fold stops early at iteration 1 must not be falsely pruned under time_limit."""
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(900, 6)).astype(np.float32)
+    y = (X[:, 0] * X[:, 1] + 0.5 * rng.normal(size=900)).astype(np.float32)
+    # Make fold 0 constant zeros so fold 0 has best_iteration=1 (after ~31 trained rounds) while folds 1 and 2 train ~50-80 rounds.
+    fids = (np.arange(len(y)) % 3).astype(np.uint8)
+    y[fids == 0] = 0.0
+
+    params = {"num_leaves": 15, "learning_rate": 0.15, **RESCALING[option]}
+    ens = flc.DiverseEnsemble(
+        specs=[flc.ModelSpec("rescaled", params), flc.ModelSpec("plain", {"num_leaves": 7, "learning_rate": 0.1})],
+        task="regression",
+        nfold=3,
+        num_boost_round=100,
+        early_stopping_rounds=30,
+        seed=1,
+        time_limit=300.0,
+        include_oblique=False,
+        feature_interactions=False,
+        groupby_aggs=False,
+        rff_kernel=False,
+        neural_tabular=False,
+        device_type="cpu",
+    ).fit(X, y, fold_ids=fids)
+    names = [sp.name for sp in ens.specs_]
+    assert "rescaled" in names
+    assert not ens.time_limit_reached_
+    idx = names.index("rescaled")
+    # Fold 0 stopped at a very small best_iteration while still training >= 31 rounds.
+    kept_counts = [b.num_trees() for b in ens.family_boosters_[idx]]
+    assert min(kept_counts) < 0.25 * float(np.median(kept_counts))
+    for fold, booster in enumerate(ens.family_boosters_[idx]):
+        rows = fids == fold
+        np.testing.assert_allclose(
+            booster.predict(X[rows], raw_score=True), ens.oof_raw_[rows, idx], rtol=1e-5, atol=1e-5
+        )
 
 
 @pytest.mark.parametrize("option", list(RESCALING))

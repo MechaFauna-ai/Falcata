@@ -3404,6 +3404,7 @@ class DiverseEnsemble:
         total_slots = n_grp * per_fam_stride
         out_handles = (ctypes.c_void_p * total_slots)()
         out_best = (ctypes.c_int * total_slots)()
+        out_member_trees = (ctypes.c_int * total_slots)()
         out_fam_nb = (ctypes.c_int * n_grp)()
         oof_shape: Tuple[int, ...] = (n_rows, n_grp, eff_nc) if eff_nc > 1 else (n_rows, n_grp)
         out_oof = np.empty(oof_shape, dtype=np.float64)
@@ -3419,7 +3420,7 @@ class DiverseEnsemble:
 
         transform_args, out_calib = self._target_transform_c_args(group_indices, n_rep)
         _safe_call(
-            _LIB.FLC_EnsembleTrainGroupEx(
+            _LIB.FLC_EnsembleTrainGroupEx2(
                 ds._handle,
                 nested_arr,
                 ctypes.c_int(nested_cnt),
@@ -3489,6 +3490,7 @@ class DiverseEnsemble:
                 out_duan.ctypes.data_as(ctypes.POINTER(ctypes.c_double)) if out_duan is not None else None,
                 out_duan_cnt.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)) if out_duan_cnt is not None else None,
                 *transform_args,
+                out_member_trees,
             )
         )
 
@@ -3497,6 +3499,7 @@ class DiverseEnsemble:
 
         pandas_categorical = getattr(ds, "pandas_categorical", None)
         boosters_grp: List[List[Booster]] = [[] for _ in range(n_grp)]
+        member_trees_grp: List[List[int]] = [[] for _ in range(n_grp)]
         # Take ownership of all non-null handles safely; free any remaining unowned handles on error.
         owned_mask = [False] * total_slots
         try:
@@ -3504,6 +3507,7 @@ class DiverseEnsemble:
                 cnt = int(out_fam_nb[pos])
                 base_slot = pos * per_fam_stride
                 fam_bsts: List[Booster] = []
+                fam_mt: List[int] = []
                 for k in range(cnt):
                     slot = base_slot + k
                     raw_h = out_handles[slot]
@@ -3515,7 +3519,9 @@ class DiverseEnsemble:
                         if out_best[slot] > 0:
                             bst.best_iteration = int(out_best[slot])
                         fam_bsts.append(bst)
+                        fam_mt.append(int(out_member_trees[slot]))
                 boosters_grp[pos] = fam_bsts
+                member_trees_grp[pos] = fam_mt
         except Exception:
             for slot in range(total_slots):
                 if not owned_mask[slot] and out_handles[slot]:
@@ -3564,6 +3570,7 @@ class DiverseEnsemble:
                 "effective_trees": n_eff,
                 "trees_per_sec": tps,
                 "peak_vram_mb": vram,
+                "_member_trees_trained": member_trees_grp[pos],
             }
             if is_batched_stats:
                 st["batch_wall_s"] = batch_wall_s
@@ -4867,6 +4874,7 @@ class DiverseEnsemble:
             else np.zeros((n_rows, m_total), dtype=np.float64)
         )
         self.family_boosters_ = [[] for _ in range(m_total)]
+        family_member_trees_trained: List[List[int]] = [[] for _ in range(m_total)]
         self.family_stats_ = [{} for _ in range(m_total)]
 
         # Resolve native repeated CV (small-N variance reduction with zero-leakage guard for fold-OOF encoders / groups).
@@ -4964,11 +4972,16 @@ class DiverseEnsemble:
         ) -> None:
             for pos, si in enumerate(indices):
                 self.family_boosters_[si] = bsts[pos]
+                st_copy = dict(stats_g[pos])
+                mt_list = st_copy.pop("_member_trees_trained", None)
+                family_member_trees_trained[si] = (
+                    list(mt_list) if mt_list is not None else [int(b.num_trees()) for b in bsts[pos]]
+                )
                 if multiclass_out:
                     oof_raw[:, si, :] = oof_g[:, pos, :]
                 else:
                     oof_raw[:, si] = oof_g[:, pos]
-                self.family_stats_[si] = stats_g[pos]
+                self.family_stats_[si] = st_copy
 
         if non_linear_indices:
             assert ds_unified is not None
@@ -5810,7 +5823,13 @@ class DiverseEnsemble:
             tree_cnts_flat: List[int] = []
             for si in range(m_total):
                 if is_non_tree_arr[si] == 0:
-                    tree_cnts_flat.extend(int(b.num_trees()) for b in self.family_boosters_[si])
+                    trained_cnts = (
+                        family_member_trees_trained[si]
+                        if si < len(family_member_trees_trained)
+                        and len(family_member_trees_trained[si]) == len(self.family_boosters_[si])
+                        else [int(b.num_trees()) for b in self.family_boosters_[si]]
+                    )
+                    tree_cnts_flat.extend(trained_cnts)
                 offsets_list.append(len(tree_cnts_flat))
             offsets_arr = np.ascontiguousarray(offsets_list, dtype=np.int32)
             tree_cnts_arr = (

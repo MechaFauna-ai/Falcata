@@ -11212,6 +11212,141 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx(
     double* out_target_calibrations);
 
 /*!
+ * \brief ``FLC_EnsembleTrainGroupEx`` with an optional ``out_member_trees_trained`` output reporting
+ *        the pre-truncation number of trees trained for each fold booster (used by time-limit pruning
+ *        when rescaled fold models end at their best iteration).
+ *
+ * \param train_data                    Constructed parent DatasetHandle
+ * \param nested_fold_datasets          Optional array of ``nfold`` per-fold DatasetHandles (may be nullptr)
+ * \param num_nested_fold_datasets      Length of ``nested_fold_datasets`` (0 or ``nfold``)
+ * \param repeat_use_nested             Optional length-``n_repeats`` byte mask selecting which repeats use nested datasets
+ * \param base_parameters               Shared base parameter string (may be nullptr)
+ * \param num_families                  Number of candidate families (> 0)
+ * \param family_param_overrides        Optional length-``num_families`` array of per-family parameter override strings
+ * \param family_spec_indices           Optional length-``num_families`` original spec indices used in RNG seed derivation
+ * \param family_num_iterations         Optional length-``num_families`` per-family max iterations (<= 0 inherits default)
+ * \param family_early_stopping_rounds  Optional length-``num_families`` per-family ES rounds (< 0 inherits default)
+ * \param family_archetype_ids          Optional length-``num_families`` archetype IDs for time-limit interleaving
+ * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families (e.g. DART)
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (batched mode only)
+ * \param family_row_params             Optional length-``num_families`` row policy parameters (batched mode only)
+ * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
+ * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling ``tomek_keep`` per family
+ * \param family_valid_metric_kinds     Optional length-``num_families`` per-family validation metric kinds (< 0 inherits)
+ * \param family_feature_masks          Optional row-major ``[num_families, mask_cols]`` uint8 feature mask matrix
+ * \param mask_cols                     Number of columns in ``family_feature_masks`` (must equal ``num_total_features``)
+ * \param nfold                         Number of CV folds in ``[2, 256]`` (``<= 255`` when CV-clean Tomek exemption is used)
+ * \param n_repeats                     Number of CV repeats (>= 1)
+ * \param repeated_fold_ids             Row-major ``[n_repeats, num_data]`` uint8 CV fold assignments in ``[0, nfold)``
+ * \param num_data                      Number of rows (must equal ``train_data`` rows)
+ * \param tomek_keep                    Optional ``[num_tomek_masks, num_data]`` uint8 Tomek keep mask(s)
+ * \param tomek_exempt                  Optional ``[num_tomek_masks, num_data]`` uint8 CV-clean Tomek partner-fold masks
+ * \param num_tomek_masks               Number of Tomek masks: 0 (none), 1 (shared / rep-0 cache), or ``n_repeats`` (per-repeat)
+ * \param tomek_x                       Optional row-major ``[num_data, tomek_num_features]`` float32 numeric matrix for lazy
+ *                                      deadline-aware per-repeat CV-clean Tomek mask computation (may be nullptr)
+ * \param tomek_num_features            Number of columns in ``tomek_x`` (0 when ``tomek_x == nullptr``)
+ * \param tomek_device_type             Device selector for lazy Tomek computation: 0=auto, 1=cpu, 2=cuda
+ * \param batch_mode                    ``0`` = ``all_at_once`` (packed), ``1`` = ``by_family``
+ * \param is_cuda                       ``1`` = CUDA (an error if unavailable), ``0`` = CPU
+ * \param use_fold_members              ``0`` = batched Ensemble trainer, ``1`` = ``TrainEnsembleFoldMembers``
+ * \param num_class                     Number of output classes (>= 1; 1 for regression/binary)
+ * \param default_num_iterations        Default boosting iterations (> 0)
+ * \param default_early_stopping_rounds Default early-stopping rounds (>= 0)
+ * \param seed                          Base RNG seed
+ * \param base_seed_offset              Additional seed offset (e.g. 0 for main training, 20011 for Stage-1)
+ * \param seed_mode                     Seed formula selector: 0=batched, 1=multiclass, 2=fold_members, 3=sparse_oblique
+ * \param time_limit_sec                Wall-clock time budget in seconds (0.0 = unlimited)
+ * \param min_repeat_remaining_sec      Minimum remaining seconds required to start repeat ``rep_idx > 0``
+ * \param apply_duan_smearing           Non-zero to apply CV-clean Duan smearing to ``log1p`` OOF predictions
+ * \param y_log                         Required when ``apply_duan_smearing != 0``: length-``num_data`` ``log1p(y)`` labels
+ * \param[out] out_boosters             Pre-allocated ``num_families * n_repeats * nfold`` BoosterHandle array;
+ *                                      family ``p`` occupies ``[p * n_repeats * nfold, +out_family_num_boosters[p])``
+ * \param[out] out_best_iterations      Optional ``num_families * n_repeats * nfold`` int array of best iterations
+ * \param[out] out_family_num_boosters  Optional length-``num_families`` int array of produced booster counts per family
+ * \param[out] out_oof_preds            Optional row-major ``[num_data, num_families, num_class]`` float64 OOF buffer
+ * \param out_oof_preds_cap             Element capacity of ``out_oof_preds`` (>= ``num_data * num_families * num_class``)
+ * \param[out] out_completed_reps       Optional int receiving count of completed CV repeats
+ * \param[out] out_time_limit_reached   Optional int set to 1 if any wall-clock deadline triggered, else 0
+ * \param[out] out_family_train_s       Optional length-``num_families`` double array of per-family training seconds
+ * \param[out] out_family_trees_trained Optional length-``num_families`` int64 array of total trees trained
+ * \param[out] out_family_effective_trees Optional length-``num_families`` int64 array of effective (early-stopped) trees
+ * \param[out] out_family_peak_vram_mb  Optional length-``num_families`` double array of peak GPU VRAM in MiB
+ * \param[out] out_batch_wall_s         Optional double receiving accumulated batched wall time in seconds
+ * \param[out] out_duan_params          Optional ``[num_families, n_repeats, 3]`` double array of ``(smear, z_lo, z_hi)``
+ * \param[out] out_duan_counts          Optional length-``num_families`` int array of valid Duan repeat counts
+ * \param family_target_transforms      Optional length-``num_families`` array of ``"asinh"``, ``"clip"``,
+ *                                      ``"clip_excess"``, or ``""`` / nullptr for no transform (may be nullptr)
+ * \param family_target_transform_params Row-major ``[num_families, 2]`` transform parameters (may be nullptr)
+ * \param[out] out_target_calibrations  Optional ``[num_families, n_repeats, 2]`` array of ``(slope, intercept)``
+ * \param[out] out_member_trees_trained Optional ``num_families * n_repeats * nfold`` int array with the same
+ *                                      layout as ``out_boosters``, receiving the pre-truncation trained tree count
+ *                                      (trees, not iterations; multiclass counts every class) of each produced fold
+ *                                      booster; unused slots are zeroed
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx2(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    int num_families,
+    const char* const* family_param_overrides,
+    const int* family_spec_indices,
+    const int* family_num_iterations,
+    const int* family_early_stopping_rounds,
+    const int32_t* family_archetype_ids,
+    const uint8_t* family_is_deferred,
+    const int* family_row_policies,
+    const double* family_row_params,
+    const int* family_row_stochastic,
+    const uint8_t* family_apply_base_row_mult,
+    const int* family_valid_metric_kinds,
+    const uint8_t* family_feature_masks,
+    int mask_cols,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const uint8_t* tomek_keep,
+    const uint8_t* tomek_exempt,
+    int num_tomek_masks,
+    const float* tomek_x,
+    int32_t tomek_num_features,
+    int tomek_device_type,
+    int batch_mode,
+    int is_cuda,
+    int use_fold_members,
+    int num_class,
+    int default_num_iterations,
+    int default_early_stopping_rounds,
+    int seed,
+    int base_seed_offset,
+    int seed_mode,
+    double time_limit_sec,
+    double min_repeat_remaining_sec,
+    int apply_duan_smearing,
+    const double* y_log,
+    BoosterHandle* out_boosters,
+    int* out_best_iterations,
+    int* out_family_num_boosters,
+    double* out_oof_preds,
+    int64_t out_oof_preds_cap,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_family_train_s,
+    int64_t* out_family_trees_trained,
+    int64_t* out_family_effective_trees,
+    double* out_family_peak_vram_mb,
+    double* out_batch_wall_s,
+    double* out_duan_params,
+    int* out_duan_counts,
+    const char* const* family_target_transforms,
+    const double* family_target_transform_params,
+    double* out_target_calibrations,
+    int* out_member_trees_trained);
+
+/*!
  * \brief Run Stage-1 successive-halving pilot training, OOF scoring, and diverse top-K family promotion natively.
  *
  * Applies per-family Stage-1 iteration/early-stopping caps (including RF/DART half-budget and ASL
@@ -11335,6 +11470,9 @@ FALCATA_C_EXPORT int FLC_EnsembleRunStage1Halving(
  * \param is_non_tree            Optional length-``n_families`` byte flags (1 = non-tree e.g. RFF/Neural, 0 = tree)
  * \param family_booster_offsets CSR offsets of length ``n_families + 1`` into ``booster_tree_counts`` (required if any tree family)
  * \param booster_tree_counts    Length-``family_booster_offsets[n_families]`` int array of per-booster tree counts
+ *                               (for families trained with ``model_shrink_rate`` or ``nesterov``, pass
+ *                               ``out_member_trees_trained`` from ``FLC_EnsembleTrainGroupEx2`` rather than the
+ *                               truncated model's ``NumberOfTotalModel``)
  * \param min_median_ratio       Minimum fold tree-count ratio vs. median in ``[0.0, 1.0]`` (typically 0.25)
  * \param num_threads            OpenMP thread count (0 = default)
  * \param[out] out_kept_indices  Pre-allocated length-``n_families`` int32 array receiving surviving family indices
