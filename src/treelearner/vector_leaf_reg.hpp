@@ -64,9 +64,13 @@ struct VectorLeafBounds {
   static constexpr double kUnbounded = 1.7976931348623157e308;  // std::numeric_limits<double>::max()
 };
 
-/*! \brief monotone_penalty: the factor on the gain of a split on a constrained feature, for a node at this depth (as
- *  LeafConstraintsBase::ComputeMonotoneSplitGainPenalty) */
+/*! \brief monotone_penalty: the factor on the gain of a split on a constrained feature, for a node at this depth, on the
+ *  CPU and CUDA. As LeafConstraintsBase::ComputeMonotoneSplitGainPenalty, but exactly 1 without a penalty, so that
+ *  constrained features do not win exact ties. */
 inline double VectorMonotoneGainFactor(const int depth, const double penalization) {
+  if (penalization <= 0.0) {
+    return 1.0;
+  }
   if (penalization >= depth + 1.0) {
     return kEpsilon;
   }

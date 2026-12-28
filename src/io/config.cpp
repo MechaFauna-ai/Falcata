@@ -859,6 +859,9 @@ void Config::CheckOOBEarlyStopping() const {
 }
 
 void Config::CheckParamConflict(const std::unordered_map<std::string, std::string>& params) {
+  // before the checks below, which compare it
+  std::transform(monotone_constraints_method.begin(), monotone_constraints_method.end(),
+                 monotone_constraints_method.begin(), [](unsigned char c) { return std::tolower(c); });
   // monotone_constraints takes -1, 0 or 1. Other values were accepted, and the learners disagree on them: most code
   // tests the sign, but the advanced method's constraint propagation tests == 1 / == -1, so 2 trained a model that
   // breaks the monotonicity 1 would have enforced
@@ -1809,8 +1812,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   }
   // any other value silently fell back to the basic method (LeafConstraintsBase::Create tests the two other names,
   // case-sensitively: "Intermediate" was basic too)
-  std::transform(monotone_constraints_method.begin(), monotone_constraints_method.end(),
-                 monotone_constraints_method.begin(), [](unsigned char c) { return std::tolower(c); });
   if (monotone_constraints_method != std::string("basic") && monotone_constraints_method != std::string("intermediate") &&
       monotone_constraints_method != std::string("advanced")) {
     Log::Fatal("Unknown monotone_constraints_method \"%s\": must be basic, intermediate or advanced",

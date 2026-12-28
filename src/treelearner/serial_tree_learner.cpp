@@ -4408,9 +4408,10 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     if (use_bynode) {
       if (custom_bynode) {
         // split_select_weights, always_split_variables and feature_groups sample as they do for scalar trees
-        col_sampler_.GetByNode(tree.get(), leaf, &node_mask);
         if (use_interactions) {
-          col_sampler_.KeepAllowedFeatures(tree->branch_features(leaf), &node_mask);
+          col_sampler_.GetCustomByNodeAllowed(tree->branch_features(leaf), &node_mask);
+        } else {
+          col_sampler_.GetByNode(tree.get(), leaf, &node_mask);
         }
       } else {
         // keyed by the node's path, as the CUDA learner: both devices search the same features

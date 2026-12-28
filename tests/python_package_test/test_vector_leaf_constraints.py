@@ -339,15 +339,69 @@ def test_unsupported_combinations_are_refused(params, message, device):
         train(device, X, label, {"monotone_constraints": MONOTONE, **params}, rounds=1)
 
 
-def test_interaction_constraints_hold_with_custom_feature_sampling():
-    X, Y = make_data(14)
-    params = {
-        "interaction_constraints": GROUPS,
-        "num_leaves": 12,
-        "split_select_weights": [1.0] * 5,
-    }
-    bst = train("cpu", X, Y, params, rounds=4)
+ORDINAL = {"objective": "ordinal_cdf", "ordinal_thresholds": [-0.5, 0.0, 1.5], "num_class": 3}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ordinal_cdf_refuses_monotone_constraints(device):
+    """One sign would mean opposite directions for the thresholds on the two sides of zero."""
+    X, Y = make_data(16)
+    with pytest.raises(flc.basic.FalcataError, match="ordinal_cdf does not support monotone_constraints"):
+        train(device, X, Y[:, 0], {**ORDINAL, "monotone_constraints": MONOTONE}, rounds=1)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("boosting", ["gbdt", "dart", "rf"])
+def test_interaction_constraints_with_ordinal_cdf(boosting, device):
+    X, Y = make_data(16)
+    params = {**ORDINAL, "interaction_constraints": GROUPS, "num_leaves": 9, "boosting": boosting}
+    if boosting == "rf":
+        params.update(bagging_fraction=0.6, bagging_freq=1)
+    bst = train(device, X, Y[:, 0], params, rounds=6)
     assert_interactions(bst, GROUPS)
+    assert max(leaves_per_tree(bst)) > 4
+
+
+@pytest.mark.parametrize("fractions", [(1.0, 1.0), (1.0, 0.25), (0.6, 0.5)], ids=str)
+@pytest.mark.parametrize(
+    "sampling",
+    [
+        {"split_select_weights": [1.0] * 12},
+        {"split_select_weights": [0.5, 2.0] * 6},
+        {"always_split_variables": [0]},
+        {"feature_groups": [0, 1] * 6},
+    ],
+    ids=["equal", "weights", "always", "groups"],
+)
+def test_custom_feature_sampling_draws_from_the_allowed_features(sampling, fractions):
+    """The constraints are applied before a node's features are drawn, so every node has features to split on."""
+    X, Y = make_data(14, n=2000, num_features=12)
+    pairs = [[f, f + 1] for f in range(0, 12, 2)]
+    params = {"interaction_constraints": pairs, "num_leaves": 15, "min_data_in_leaf": 5, "seed": 3}
+    params.update(sampling, feature_fraction=fractions[0], feature_fraction_bynode=fractions[1])
+    bst = train("cpu", X, Y, params, rounds=20)
+    assert_interactions(bst, pairs)
+    # 0.6 of the features can hold a pair only in part, and that is a tree of one feature with 13 bins
+    assert min(leaves_per_tree(bst)) >= (15 if fractions[0] == 1.0 else 10)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_constraint_does_not_decide_exact_ties(device):
+    X = np.array([[a, b] for a in (0.0, 1.0) for b in (0.0, 1.0)] * 50)
+    Y = np.repeat(X.sum(1)[:, None], 2, axis=1)
+    params = {"num_leaves": 2, "min_data_in_leaf": 1}
+    roots = [
+        train(device, X, Y, {**params, **constraint}, rounds=1).dump_model()["tree_info"][0]["tree_structure"]
+        for constraint in ({}, {"monotone_constraints": [0, 1]}, {"monotone_constraints": [1, 0]})
+    ]
+    assert len({(root["split_feature"], root["split_gain"]) for root in roots}) == 1
+
+
+def test_the_method_may_be_written_in_capitals():
+    X, Y = make_data(15)
+    params = {"monotone_constraints": MONOTONE, "num_leaves": 9}
+    lower, upper = (train("cpu", X, Y, {**params, "monotone_constraints_method": m}) for m in ("basic", "BASIC"))
+    np.testing.assert_array_equal(lower.predict(X), upper.predict(X))
 
 
 # ---- missing labels and target_weights ----------------------------------------------------------------------------

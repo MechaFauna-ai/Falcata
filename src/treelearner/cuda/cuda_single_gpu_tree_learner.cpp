@@ -9879,18 +9879,7 @@ int CUDASingleGPUTreeLearner::ForceSplitsCUDA(CUDATree* tree, int* num_splits_do
 
 double CUDASingleGPUTreeLearner::ComputeMonotonePenaltyFactor(
     const CUDATree* tree, const int leaf_index) const {
-  const double penalization = config_->monotone_penalty;
-  if (penalization <= 0.0) {
-    return 1.0;
-  }
-  const int depth = GrowthLeafDepth(tree, leaf_index);
-  if (penalization >= depth + 1.0) {
-    return kEpsilon;
-  }
-  if (penalization <= 1.0) {
-    return 1.0 - penalization / std::pow(2.0, depth) + kEpsilon;
-  }
-  return 1.0 - std::pow(2.0, penalization - 1.0 - depth) + kEpsilon;
+  return VectorMonotoneGainFactor(GrowthLeafDepth(tree, leaf_index), config_->monotone_penalty);
 }
 
 void CUDASingleGPUTreeLearner::PrepareAdvancedMonotoneBounds(const int slot, const int leaf_index) {

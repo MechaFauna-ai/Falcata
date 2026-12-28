@@ -884,7 +884,7 @@ default = `basic`, type = enum, options: `basic`, `intermediate`, `advanced`, al
     - `basic`, the most basic monotone constraints method. It does not slow down the training speed at all, but over-constrains the predictions
     - `intermediate`, a [more advanced method](https://hal.science/hal-02862802/document), which may slow down the training speed very slightly. However, this method is much less constraining than the basic method and should significantly improve the results
     - `advanced`, an [even more advanced method](https://hal.science/hal-02862802/document), which may slow down the training speed. However, this method is even less constraining than the intermediate method and should again significantly improve the results
-- **CUDA**: only `basic` is supported with `device_type=cuda`; the other two raise an error
+- all three methods are supported on the CPU and CUDA; vector leaves with several targets support only `basic`
 
 #### monotone_penalty
 
@@ -893,7 +893,6 @@ default = `0.0`, type = double, aliases: `monotone_splits_penalty`, `ms_penalty`
 - used only if `monotone_constraints` is set
 - [monotone penalty](https://hal.science/hal-02862802/document): a penalization parameter X forbids any monotone splits on the first X (rounded down) level(s) of the tree. The penalty applied to monotone splits on a given depth is a continuous, increasing function the penalization parameter
 - if `0.0` (the default), no penalization is applied
-- **CUDA**: not supported with `device_type=cuda`; a non-zero value raises an error
 
 #### feature_contri
 

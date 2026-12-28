@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <unordered_set>
 #include <vector>
 
@@ -494,13 +495,20 @@ class ColSampler {
     }
   }
 
-  /*! \brief Clear the features (inner indices) that the interaction constraints keep out of a node on this branch */
-  void KeepAllowedFeatures(const std::vector<int>& branch_features, std::vector<int8_t>* mask) const {
+  /*!
+   * \brief A node's sample with split_select_weights, always_split_variables or feature_groups under interaction
+   *        constraints: drawn from the features that may join the node's branch, as many of them as without
+   *        constraints, or all if there are fewer. (GetByNode does not apply the constraints with these options.)
+   * \param branch_features raw indices of the features on the node's branch (Tree::branch_features)
+   */
+  void GetCustomByNodeAllowed(const std::vector<int>& branch_features, std::vector<int8_t>* out) {
+    InvalidatePeek();
     const std::unordered_set<int> allowed = AllowedByInteractions(branch_features);
-    for (size_t inner = 0; inner < mask->size(); ++inner) {
-      if (allowed.count(train_data_->RealFeatureIndex(static_cast<int>(inner))) == 0) {
-        (*mask)[inner] = 0;
-      }
+    std::vector<int> sampled;
+    DrawCustomByNode(&allowed, &sampled);
+    out->assign(static_cast<size_t>(train_data_->num_features()), 0);
+    for (const int inner : sampled) {
+      (*out)[static_cast<size_t>(inner)] = 1;
     }
   }
 
@@ -1059,6 +1067,59 @@ class ColSampler {
     std::sort(out_valid_indices->begin(), out_valid_indices->end());
   }
 
+  // One pool's part of a node's sample (inner indices). With `allowed`, only those of its features are drawn, as many as
+  // the whole pool would give, or all if there are fewer.
+  void SampleNodeFromPool(const std::vector<int>& pool, const std::vector<double>& cdf, const double total_w,
+                          const double max_w, const std::unordered_set<int>* allowed, std::vector<int>* list_out) {
+    if (pool.empty()) return;
+    const int k = (fraction_bynode_ >= 1.0f) ? static_cast<int>(pool.size()) : GetCnt(pool.size(), fraction_bynode_);
+    std::vector<int> sampled_pos;
+    const std::vector<int>* source = &pool;
+    std::vector<int> allowed_pool;
+    if (allowed == nullptr) {
+      SamplePositionsFromPool(pool, cdf, total_w, max_w, k, &random_, &sampled_pos);
+    } else {
+      std::copy_if(pool.begin(), pool.end(), std::back_inserter(allowed_pool),
+                   [allowed](const int raw) { return allowed->count(raw) > 0; });
+      std::vector<double> allowed_cdf;
+      double allowed_total_w = 0.0;
+      double allowed_max_w = 1.0;
+      BuildWeightCdf(allowed_pool, &allowed_cdf, &allowed_total_w, &allowed_max_w);
+      SamplePositionsFromPool(allowed_pool, allowed_cdf, allowed_total_w, allowed_max_w, k, &random_, &sampled_pos);
+      source = &allowed_pool;
+    }
+    for (const int pos : sampled_pos) {
+      list_out->push_back(train_data_->InnerFeatureIndex((*source)[static_cast<size_t>(pos)]));
+    }
+  }
+
+  // Custom bioinformatics sampling: always_split_variables + split_select_weights + feature_groups.
+  // When feature_fraction < 1 (need_reset_bytree_), draw from the tree's sampled pools (with
+  // always_split_variables already included in the tree's feature mask) so col-wise, row-wise,
+  // small-node search, and CUDA agree and every candidate feature has a fresh histogram.
+  void DrawCustomByNode(const std::unordered_set<int>* allowed, std::vector<int>* list_out) {
+    for (const int inner : always_split_inner_) {
+      if (allowed == nullptr || allowed->count(train_data_->RealFeatureIndex(inner)) > 0) {
+        list_out->push_back(inner);
+      }
+    }
+    if (!feature_groups_.empty()) {
+      const auto& g_pools = need_reset_bytree_ ? tree_group_pool_raw_ : group_pool_raw_;
+      const auto& g_cdfs = need_reset_bytree_ ? tree_group_pool_cdf_ : group_pool_cdf_;
+      const auto& g_tot = need_reset_bytree_ ? tree_group_pool_total_w_ : group_pool_total_w_;
+      const auto& g_max = need_reset_bytree_ ? tree_group_pool_max_w_ : group_pool_max_w_;
+      for (size_t g = 0; g < g_pools.size(); ++g) {
+        SampleNodeFromPool(g_pools[g], g_cdfs[g], g_tot[g], g_max[g], allowed, list_out);
+      }
+    } else if (need_reset_bytree_) {
+      SampleNodeFromPool(tree_sample_pool_raw_, tree_sample_pool_cdf_, tree_sample_pool_total_w_,
+                         tree_sample_pool_max_w_, allowed, list_out);
+    } else {
+      SampleNodeFromPool(sample_pool_raw_, sample_pool_cdf_, sample_pool_total_w_, sample_pool_max_w_, allowed,
+                         list_out);
+    }
+  }
+
   void GetByNodeFeatureListSlow(const Tree* tree, int leaf,
                                 std::vector<int>* list_out,
                                 std::vector<int8_t>* mask_out) {
@@ -1127,41 +1188,7 @@ class ColSampler {
         }
       }
     } else {
-      // Custom bioinformatics sampling: always_split_variables + split_select_weights + feature_groups.
-      // When feature_fraction < 1 (need_reset_bytree_), draw from the tree's sampled pools (with
-      // always_split_variables already included in the tree's feature mask) so col-wise, row-wise,
-      // small-node search, and CUDA agree and every candidate feature has a fresh histogram.
-      list_out->insert(list_out->end(), always_split_inner_.begin(), always_split_inner_.end());
-      std::vector<int> sampled_pos;
-      if (!feature_groups_.empty()) {
-        const auto& g_pools = need_reset_bytree_ ? tree_group_pool_raw_ : group_pool_raw_;
-        const auto& g_cdfs = need_reset_bytree_ ? tree_group_pool_cdf_ : group_pool_cdf_;
-        const auto& g_tot = need_reset_bytree_ ? tree_group_pool_total_w_ : group_pool_total_w_;
-        const auto& g_max = need_reset_bytree_ ? tree_group_pool_max_w_ : group_pool_max_w_;
-        for (size_t g = 0; g < g_pools.size(); ++g) {
-          const auto& gp = g_pools[g];
-          if (gp.empty()) continue;
-          const int kg = (fraction_bynode_ >= 1.0f)
-                             ? static_cast<int>(gp.size())
-                             : GetCnt(gp.size(), fraction_bynode_);
-          SamplePositionsFromPool(gp, g_cdfs[g], g_tot[g], g_max[g], kg, &random_, &sampled_pos);
-          for (const int pos : sampled_pos) {
-            list_out->push_back(train_data_->InnerFeatureIndex(gp[static_cast<size_t>(pos)]));
-          }
-        }
-      } else {
-        const auto& pool = need_reset_bytree_ ? tree_sample_pool_raw_ : sample_pool_raw_;
-        const auto& cdf = need_reset_bytree_ ? tree_sample_pool_cdf_ : sample_pool_cdf_;
-        const double tot = need_reset_bytree_ ? tree_sample_pool_total_w_ : sample_pool_total_w_;
-        const double max_w = need_reset_bytree_ ? tree_sample_pool_max_w_ : sample_pool_max_w_;
-        const int k = (fraction_bynode_ >= 1.0f)
-                          ? static_cast<int>(pool.size())
-                          : GetCnt(pool.size(), fraction_bynode_);
-        SamplePositionsFromPool(pool, cdf, tot, max_w, k, &random_, &sampled_pos);
-        for (const int pos : sampled_pos) {
-          list_out->push_back(train_data_->InnerFeatureIndex(pool[static_cast<size_t>(pos)]));
-        }
-      }
+      DrawCustomByNode(nullptr, list_out);
     }
     std::sort(list_out->begin(), list_out->end());
     list_out->erase(std::unique(list_out->begin(), list_out->end()), list_out->end());
