@@ -3995,12 +3995,6 @@ double GBDT::GetLowerBoundValue() const {
 
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
-  ResetTrainingDataForConfig(train_data, objective_function, training_metrics, config_.get());
-}
-
-void GBDT::ResetTrainingDataForConfig(const Dataset* train_data, const ObjectiveFunction* objective_function,
-                                      const std::vector<const Metric*>& training_metrics,
-                                      const Config* target_config) {
 #ifdef USE_CUDA
   multiclass_trainer_.reset();
   ReleaseGrowthSlots();
@@ -4022,9 +4016,7 @@ void GBDT::ResetTrainingDataForConfig(const Dataset* train_data, const Objective
     Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
   }
   CheckSingleTargetLabels(objective_function, train_data, "training");
-  // here, before the new objective is taken and before its averages are added to the scores
-  vector_leaf_cpu::CheckObliviousHessians(target_config != nullptr ? target_config : config_.get(),
-                                          train_data->metadata());
+  // Booster has run CheckObliviousHessians with the config that applies after the reset, which config_ need not be yet
   if (train_data != train_data_) {
     // the new training data is scored with every trained tree below, after GBDT has already taken the new
     // objective and data: check up front that every such tree can score a Dataset (trees merged in from a loaded
