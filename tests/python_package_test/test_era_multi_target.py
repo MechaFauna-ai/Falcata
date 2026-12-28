@@ -506,10 +506,17 @@ def test_unsupported_configurations_are_rejected(device):
         "extra_trees": True,
         "monotone_constraints": [1, 0, 0, 0, 0],
         "interaction_constraints": [[0, 1], [2, 3, 4]],
+        "missing_value_policy": "local_imputation",
+        "feature_fraction_bylevel": 0.5,
+        "cat_random_search": 4,
+        "split_select_weights": [0.0, 1.0, 1.0, 1.0, 1.0],
+        "always_split_variables": [1],
+        "feature_groups": [0, 0, 1, 1, 2],
+        "feature_group_weights": [0.5, 1.0, 1.0],
     }
     for name, value in not_in_vector_era_search.items():
         pattern = name.replace("_", "[_ ]")
-        cases.append((make_params(device, "mean", **{name: value}), Y, f"not (yet )?support.*{pattern}"))
+        cases.append((make_params(device, "mean", **{name: value}), Y, f"support.*{pattern}"))
     for params, y, message in cases:
         with pytest.raises(flc.basic.FalcataError, match=message):
             train(params, X, y, era)

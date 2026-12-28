@@ -1381,6 +1381,14 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
                    era_split_mode.c_str());
       }
+      // named here as well when the general checks of tree_mode=vector_leaf refuse them: those may be lifted for the
+      // other split searches
+      if (feature_fraction_bylevel < 1.0 || cat_random_search > 0 || !split_select_weights.empty() ||
+          !always_split_variables.empty() || !feature_groups.empty() || !feature_group_weights.empty()) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support feature_fraction_bylevel, "
+                   "cat_random_search, split_select_weights, always_split_variables, feature_groups or "
+                   "feature_group_weights.", era_split_mode.c_str());
+      }
       // the era split search of vector leaves has no bounds on the outputs: it would ignore the constraints
       const bool constrained = std::any_of(monotone_constraints.begin(), monotone_constraints.end(),
                                            [](int8_t type) { return type != 0; });
