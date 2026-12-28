@@ -35,6 +35,9 @@ CUDAColumnData::CUDAColumnData(const data_size_t num_data, const int gpu_device_
 }
 
 CUDAColumnData::~CUDAColumnData() {
+  if (source_view_count_ != nullptr) {
+    source_view_count_->fetch_sub(1, std::memory_order_acq_rel);
+  }
   score_node_staging_.Release();
 }
 
@@ -376,6 +379,18 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     }
   }
 
+  // On Jetson AGX Thor (ats_bandwidth_cliff), datasets with >= 4M rows and >= 24 MiB dense columns
+  // arrive here after GPU construction and >= 16 MiB unpinned label H2D copies, which trigger Thor's
+  // persistent ATS memory-bandwidth degradation (~1.1-1.6x slower random-access cudaMalloc kernels).
+  // 4M rows is a conservative cutoff: unified_memory:on already beats unified_memory:off by 11-17%
+  // at 1M x 200, 2M x 100 and 3M x 28, while >= 4M rows stage through a single >= 48 MiB
+  // cudaHostAllocDefault buffer to avoid further unpinned H2D traffic and clear the ATS state.
+  const bool force_hostalloc_stage = ShouldForceThorAtsStage(
+      GetCUDAHardware(gpu_device_id_).ats_bandwidth_cliff,
+      shares_host_memory,
+      num_data_,
+      offsets.back());
+
   std::vector<int> batch_ends;
   std::vector<uint8_t> batch_direct;
   std::vector<std::unique_ptr<CUDAVector<uint8_t>>> batches;
@@ -395,8 +410,8 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     if (!batch->TryResizeDiscard(batch_bytes)) {
       return false;
     }
-    bool use_direct = (end - first == 1);
-    if (!use_direct) {
+    bool use_direct = !force_hostalloc_stage && (end - first == 1);
+    if (!force_hostalloc_stage && !use_direct) {
       use_direct = true;
       for (int i = first; i < end; ++i) {
         if (!col_is_pinned[i] || column_bytes[i] < kDirectPinMinBytes) {
@@ -450,7 +465,7 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
     res.stream = nullptr;
     return false;
   }
-  res.num_bufs = (num_packed_batches >= 2) ? 2 : (num_packed_batches == 1 ? 1 : 0);
+  res.num_bufs = std::min(num_packed_batches, force_hostalloc_stage ? 1 : 2);
   if (res.num_bufs > 0) {
     for (int b = 0; b < res.num_bufs; ++b) {
       if (cudaEventCreateWithFlags(&res.events[b], cudaEventDisableTiming) != cudaSuccess) {
@@ -459,14 +474,24 @@ bool CUDAColumnData::TryInitDenseColumnBatches(const std::vector<const void*>& c
         return false;
       }
     }
-    // Only pay cudaHostAlloc pinning overhead when staging >= 32 MiB total.
-    const bool try_pin_stage = (total_packed_bytes >= (size_t{32} << 20));
+    // Only pay cudaHostAlloc pinning overhead when staging >= 32 MiB total (or when clearing Thor's ATS cliff).
+    const bool try_pin_stage = force_hostalloc_stage || (total_packed_bytes >= (size_t{32} << 20));
+    const size_t stage_bytes = force_hostalloc_stage
+        ? std::max(max_packed_batch_bytes, kThorAtsStageMinBufBytes)
+        : max_packed_batch_bytes;
+    const bool stage_unified_memory = !force_hostalloc_stage && shares_host_memory;
     for (int b = 0; b < res.num_bufs; ++b) {
       void* ptr = nullptr;
       if (try_pin_stage &&
-          AllocatePinnedHost(&ptr, max_packed_batch_bytes) == cudaSuccess) {
+          AllocatePinnedHost(&ptr, stage_bytes, cudaHostAllocDefault, stage_unified_memory) == cudaSuccess) {
         res.stage[b] = static_cast<uint8_t*>(ptr);
         res.pinned[b] = true;
+      } else if (force_hostalloc_stage) {
+        const cudaError_t err = cudaGetLastError();
+        Log::Debug("CUDAColumnData: Thor ATS staging cudaHostAlloc(%zu MiB) failed (%s); falling back to direct H2D",
+                   stage_bytes >> 20, cudaGetErrorString(err));
+        std::fill(batch_direct.begin(), batch_direct.end(), static_cast<uint8_t>(1));
+        break;
       } else {
         if (try_pin_stage) {
           (void)cudaGetLastError();  // clear sticky OOM from cudaHostAlloc
@@ -569,9 +594,10 @@ void CUDAColumnData::Init(const int num_columns,
   feature_mfb_is_zero_ = feature_mfb_is_zero;
   feature_mfb_is_na_ = feature_mfb_is_na;
   InitMissingFlagSnapshots();
-  // On coherent UMA GPUs (e.g. Jetson AGX Thor), dense 8/16/32-bit host columns backed by 2 MiB THP
-  // (CHAllocator / AllocatePinnedHost >= HostHugePageBytes) can be aliased zero-copy directly
-  // without cudaMalloc or H2D copies when the caller guarantees host buffer lifetime & immutability.
+  // On coherent UMA GPUs (CUDADeviceSharesHostMemory), dense 8/16/32-bit host columns backed by
+  // transparent huge pages (CHAllocator / AllocatePinnedHost >= HostHugePageBytes) can be aliased
+  // zero-copy directly without cudaMalloc or H2D copies when the caller enables allow_zero_copy_host_alias
+  // and guarantees host buffer lifetime & immutability.
   const bool shares_host_memory = allow_zero_copy_host_alias && CUDADeviceSharesHostMemory(gpu_device_id_);
   const size_t huge_page_bytes = shares_host_memory ? HostHugePageBytes() : size_t{0};
   std::vector<uint8_t> alias_host(num_columns_, 0);
@@ -728,6 +754,22 @@ void CUDAColumnData::Init(const int num_columns,
     }
     OMP_THROW_EX();
     num_aliased_host_columns_ = aliased_atomic.load(std::memory_order_relaxed);
+    // Fallback upload path (sparse columns, >64 MiB single columns, or <4 dense columns):
+    // individual InitFromHostMemory calls used unpinned H2D copies, so clear Thor's ATS cliff once
+    // based on actual uploaded bytes (excluding aliased and skipped/null columns, while still
+    // accounting for materialized sparse columns when dense per-column allocation was skipped).
+    size_t uploaded_bytes = 0;
+    for (int c = 0; c < num_columns_; ++c) {
+      if (alias_host[c] == 0 && data_by_column_[c] != nullptr) {
+        uploaded_bytes += data_by_column_[c]->Size();
+      }
+    }
+    if (ShouldForceThorAtsStage(GetCUDAHardware(gpu_device_id_).ats_bandwidth_cliff,
+                                CUDADeviceSharesHostMemory(gpu_device_id_),
+                                num_data_,
+                                uploaded_bytes)) {
+      ClearThorAtsBandwidthCliff(gpu_device_id_);
+    }
   }
   {
     // Sparse columns are the ones a per-tree compact view may not serve (their
@@ -776,6 +818,8 @@ void CUDAColumnData::InitViewOf(const CUDAColumnData* source) {
   CHECK(source->view_source_ == nullptr);
   CHECK(data_by_column_.empty());
   view_source_ = source;
+  source_view_count_ = source->active_view_count_;
+  source_view_count_->fetch_add(1, std::memory_order_acq_rel);
   gpu_device_id_ = source->gpu_device_id_;
   num_threads_ = source->num_threads_;
   num_data_ = source->num_data_;
@@ -935,6 +979,7 @@ void CUDAColumnData::CopySubrow(
   }
   cuda_used_indices_.InitFromHostMemory(used_indices, static_cast<size_t>(num_used_indices));
   num_used_indices_ = num_used_indices;
+  num_data_ = num_used_indices;
   if (!init_skipped_per_column_alloc_) {
     // The kernel reads the full set's published pointer table, so it must be
     // the original one: a per-tree compact view left behind by the last tree

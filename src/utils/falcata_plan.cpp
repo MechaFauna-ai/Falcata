@@ -193,6 +193,11 @@ bool FalcataPlan::ReadUnifiedMemory() {
   return Mutable().unified_memory;
 }
 
+int FalcataPlan::ReadZeroCopyCols() {
+  std::lock_guard<std::mutex> lock(GlobalPlanMutex());
+  return Mutable().zerocopy_cols;
+}
+
 void FalcataPlan::ResolveFromConfig(const Config& config) {
   bool overridden = false;
   const FalcataPlan plan = FromConfig(config, &overridden);
@@ -258,17 +263,28 @@ FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) 
       Log::Warning("cuda_plan key %s was removed in 1.2: ignored", kv[0].c_str());
       continue;
     }
-    // the non-boolean keys: view_mode, pin_bins and the view_* numbers
-    if (kv[0] == std::string("pin_bins")) {
+    // the non-boolean keys: view_mode, pin_bins, zerocopy_cols and the view_* numbers
+    auto parse_auto_always_never = [&](const char* key_name, int v_auto, int v_always, int v_never) {
       if (kv[1] == std::string("auto")) {
-        plan.pin_bins = kPinBinsAuto;
+        return v_auto;
       } else if (kv[1] == std::string("always")) {
-        plan.pin_bins = kPinBinsAlways;
+        return v_always;
       } else if (kv[1] == std::string("never")) {
-        plan.pin_bins = kPinBinsNever;
-      } else {
-        Log::Fatal("cuda_plan: bad value \"%s\" for key \"pin_bins\" (expected auto|always|never)", kv[1].c_str());
+        return v_never;
       }
+      Log::Fatal("cuda_plan: bad value \"%s\" for key \"%s\" (expected auto|always|never)",
+                 kv[1].c_str(), key_name);
+      return v_auto;
+    };
+    if (kv[0] == std::string("pin_bins")) {
+      plan.pin_bins = parse_auto_always_never("pin_bins", kPinBinsAuto, kPinBinsAlways, kPinBinsNever);
+      overridden = true;
+      continue;
+    }
+    if (kv[0] == std::string("zerocopy_cols")) {
+      plan.zerocopy_cols = parse_auto_always_never(
+          "zerocopy_cols", kZeroCopyColsAuto, kZeroCopyColsAlways, kZeroCopyColsNever);
+      plan.zerocopy_cols_explicit = true;
       overridden = true;
       continue;
     }

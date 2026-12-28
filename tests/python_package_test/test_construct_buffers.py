@@ -55,6 +55,8 @@ PLANS = [
     "auto",
     "auto,pin_bins:always",
     "auto,pin_bins:never",
+    "auto,zerocopy_cols:always",
+    "auto,zerocopy_cols:never",
     "auto,construct_staging_pool:off",
     "auto,construct_h2d_overlap:off",
     "auto,unified_memory:off",
@@ -166,3 +168,98 @@ def test_pin_bins_plan_key_parses():
         p = {**BASE, "device_type": "cpu", "cuda_plan": f"auto,pin_bins:{bad}"}
         with pytest.raises(flc.basic.FalcataError, match="cuda_plan: bad value"):
             flc.Dataset(X, label=y, params=p).construct()
+
+
+class _ArraySeq(flc.Sequence):
+    def __init__(self, arr: np.ndarray, batch_size: int = 5000):
+        self._arr = arr
+        self.batch_size = batch_size
+
+    def __getitem__(self, idx):
+        return self._arr[idx]
+
+    def __len__(self) -> int:
+        return len(self._arr)
+
+
+def test_zerocopy_cols_plan_key_parses():
+    """zerocopy_cols takes auto|always|never; anything else is refused (including Sequence validation)."""
+    X, y = _data("small")
+    for good in ("auto", "always", "never"):
+        p = {**BASE, "device_type": "cpu", "cuda_plan": f"auto,zerocopy_cols:{good}"}
+        flc.Dataset(X, label=y, params=p).construct()
+    for bad in ("on", "off", "sometimes"):
+        p = {**BASE, "device_type": "cpu", "cuda_plan": f"auto,zerocopy_cols:{bad}"}
+        with pytest.raises(flc.basic.FalcataError, match="cuda_plan: bad value"):
+            flc.Dataset(X, label=y, params=p).construct()
+    # Verify Python Sequence validation forwards cuda_plan to FLC_DatasetCreateByReferenceEx.
+    tr = flc.Dataset(
+        X, label=y, params={**BASE, "device_type": "cpu", "cuda_plan": "auto,zerocopy_cols:always"}
+    ).construct()
+    bad_seq = {**BASE, "device_type": "cpu", "cuda_plan": "auto,zerocopy_cols:bogus"}
+    with pytest.raises(flc.basic.FalcataError, match="cuda_plan: bad value"):
+        tr.create_valid(_ArraySeq(X, batch_size=256), label=y, params=bad_seq).construct()
+
+
+@_REQUIRES_CUDA
+def test_validation_dataset_zerocopy_cols_override_cuda():
+    """Opposing train/valid zerocopy_cols overrides (dense & Sequence) construct and score identically on CUDA."""
+    X, y = _data("byte")
+    Xv, yv = _data("byte", seed=2)
+
+    ref_train = flc.Dataset(X, label=y, params=_params("byte", "auto,zerocopy_cols:never")).construct()
+    ref_valid = ref_train.create_valid(Xv, label=yv, params=_params("byte", "auto,zerocopy_cols:never")).construct()
+    ref_evals: dict = {}
+    flc.train(
+        {**_params("byte", "auto,zerocopy_cols:never"), "objective": "regression", "metric": "l2"},
+        ref_train,
+        num_boost_round=5,
+        valid_sets=[ref_valid],
+        valid_names=["v"],
+        callbacks=[flc.record_evaluation(ref_evals)],
+    )
+    for train_zc, valid_zc in (("always", "never"), ("never", "always"), ("always", "auto")):
+        tr = flc.Dataset(X, label=y, params=_params("byte", f"auto,zerocopy_cols:{train_zc}")).construct()
+        va = tr.create_valid(Xv, label=yv, params=_params("byte", f"auto,zerocopy_cols:{valid_zc}")).construct()
+        va_seq = tr.create_valid(
+            _ArraySeq(Xv), label=yv, params=_params("byte", f"auto,zerocopy_cols:{valid_zc}")
+        ).construct()
+        for tag, vset in (("dense", va), ("seq", va_seq)):
+            evals: dict = {}
+            flc.train(
+                {**_params("byte", f"auto,zerocopy_cols:{train_zc}"), "objective": "regression", "metric": "l2"},
+                tr,
+                num_boost_round=5,
+                valid_sets=[vset],
+                valid_names=["v"],
+                callbacks=[flc.record_evaluation(evals)],
+            )
+            assert evals["v"]["l2"] == ref_evals["v"]["l2"], f"train={train_zc}, valid={valid_zc}, tag={tag}"
+
+
+@_REQUIRES_CUDA
+def test_keep_training_booster_free_dataset_multiclass_cuda():
+    """Dropping the training Dataset while a multiclass Booster holds InitViewOf() views must not UAF on teardown."""
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((2048, 8)).astype(np.float32)
+    y = rng.integers(0, 4, size=2048)
+    params = {
+        "device_type": "cuda",
+        "objective": "multiclass",
+        "num_class": 4,
+        "num_leaves": 15,
+        "min_data_in_leaf": 10,
+        "verbosity": -1,
+        "num_threads": 2,
+    }
+    booster = flc.train(
+        params,
+        flc.Dataset(X, label=y, params=params),
+        num_boost_round=4,
+        keep_training_booster=True,
+    )
+    booster.free_dataset()
+    preds = booster.predict(X[:16])
+    assert preds.shape == (16, 4)
+    assert np.all(np.isfinite(preds))
+    del booster

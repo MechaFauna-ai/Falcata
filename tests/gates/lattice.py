@@ -882,6 +882,8 @@ def build_cells():
     for profile in ["dense", "int8wide", "sampled"]:
         for name, plan in [
             ("pin_bins_always", "auto,pin_bins:always"),
+            ("zerocopy_cols_always", "auto,zerocopy_cols:always"),
+            ("zerocopy_cols_never", "auto,zerocopy_cols:never"),
             ("construct_staging_pool", "auto,construct_staging_pool:off"),
             ("construct_h2d_overlap", "auto,construct_h2d_overlap:off"),
             ("unified_memory", "auto,unified_memory:off"),

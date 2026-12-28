@@ -1197,7 +1197,8 @@ class Dataset {
   }
   void ReSize(data_size_t num_data);
 
-  void CopySubrow(const Dataset* fullset, const data_size_t* used_indices, data_size_t num_used_indices, bool need_meta_data);
+  void CopySubrow(const Dataset* fullset, const data_size_t* used_indices, data_size_t num_used_indices,
+                  bool need_meta_data, int zerocopy_cols_override = -1);
 
   void CopySubrowToDevice(const Dataset* fullset, const data_size_t* used_indices, data_size_t num_used_indices, bool need_meta_data, int gpu_device_id);
 
@@ -1279,7 +1280,7 @@ class Dataset {
 
   FALCATA_EXPORT void CopyFeatureMapperFrom(const Dataset* dataset);
 
-  FALCATA_EXPORT void CreateValid(const Dataset* dataset, bool force_dense = false);
+  FALCATA_EXPORT void CreateValid(const Dataset* dataset, bool force_dense = false, int zerocopy_cols_override = -1);
 
   void InitTrain(const std::vector<int8_t>& is_feature_used,
                  TrainingShareStates* share_state) const;
@@ -1680,10 +1681,7 @@ class Dataset {
    * memory. This accessor is the single point through which every
    * consumer reaches the columns, so the upload cannot be missed.
    */
-  const CUDAColumnData* cuda_column_data() const {
-    EnsureCUDAColumnData();
-    return cuda_column_data_.get();
-  }
+  FALCATA_EXPORT const CUDAColumnData* cuda_column_data() const;
 
   #endif  // USE_CUDA
 
@@ -1794,6 +1792,8 @@ class Dataset {
   int gpu_device_id_ = -1;
   /*! \brief upload sparse columns as (row, value) pairs (cuda_compressed_sparse_columns) */
   bool cuda_compressed_sparse_columns_ = false;
+  /*! \brief dataset-level zerocopy_cols policy (-1: unset/follow global plan, or FalcataPlan::kZeroCopyColsAuto/Always/Never) */
+  int cuda_zerocopy_cols_ = -1;
   /*! \brief dense_rowdata's size rule set by SetDenseRowDataFits (0 no / 1 yes), or -1: decide from this Dataset */
   int dense_rowdata_fits_ = -1;
   /*! \brief mutex for threading safe call */
@@ -1801,6 +1801,8 @@ class Dataset {
 
   #ifdef USE_CUDA
   bool CurrentFeatureGroupsBorrowedLocked() const;
+  void ReclaimUnobservedAliasLocked() const;
+  void RetireOrReclaimLocked(std::unique_ptr<CUDAColumnData>* slot) const;
   void RetireAliasedCUDAColumnDataLocked(bool replace_feature_groups,
                                          data_size_t new_num_data,
                                          bool preserve_prefix_rows);
@@ -1816,9 +1818,13 @@ class Dataset {
   /*! \brief Device columns. Mutable and mutex-guarded: they are built on
    *  demand from the const accessor, concurrently on the NCCL path. */
   mutable std::unique_ptr<CUDAColumnData> cuda_column_data_;
-  /*! \brief Columns replaced by AddFeaturesFrom while a Booster may still
+  /*! \brief Reusable CopySubrow target stashed across Dataset::ReSize() so an
+   *  immediate CopySubrow() keeps zero-reallocation reuse while a direct
+   *  cuda_column_data() read rebuilds fresh columns with the new row count. */
+  mutable std::unique_ptr<CUDAColumnData> reusable_subrow_column_data_;
+  /*! \brief Columns replaced by AddFeaturesFrom or ReSize while a Booster or view may still
    *  hold them; freed with the Dataset. */
-  std::vector<std::unique_ptr<CUDAColumnData>> retired_cuda_column_data_;
+  mutable std::vector<std::unique_ptr<CUDAColumnData>> retired_cuda_column_data_;
   /*! \brief Guards the lazy upload against two threads racing to build it. */
   mutable std::mutex cuda_column_data_mutex_;
   /*! \brief per-group expected bin bytes captured by GPUBinDenseRows under

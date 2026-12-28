@@ -2928,10 +2928,12 @@ class Dataset:
             Constructed Dataset object.
         """
         self._handle = ctypes.c_void_p()
+        param_str = _param_dict_to_str(self.params)
         _safe_call(
-            _LIB.FLC_DatasetCreateByReference(
+            _LIB.FLC_DatasetCreateByReferenceEx(
                 ref_dataset,
                 ctypes.c_int64(total_nrow),
+                _c_str(param_str),
                 ctypes.byref(self._handle),
             )
         )

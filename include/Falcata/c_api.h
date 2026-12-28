@@ -235,6 +235,20 @@ FALCATA_C_EXPORT int FLC_DatasetCreateByReference(const DatasetHandle reference,
                                                     DatasetHandle* out);
 
 /*!
+ * \brief Allocate the space for dataset and bucket feature bins according to reference dataset,
+ *        honoring explicit cuda_plan zerocopy_cols overrides in parameters (other parameters are ignored).
+ * \param reference Used to align bin mapper with other dataset
+ * \param num_total_row Number of total rows
+ * \param parameters Additional parameters (may be nullptr or empty; only cuda_plan zerocopy_cols is applied)
+ * \param[out] out Created dataset
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_DatasetCreateByReferenceEx(const DatasetHandle reference,
+                                                      int64_t num_total_row,
+                                                      const char* parameters,
+                                                      DatasetHandle* out);
+
+/*!
  * \brief Initialize the Dataset for streaming.
  * \param dataset Handle of dataset
  * \param has_weights Whether the dataset has Metadata weights

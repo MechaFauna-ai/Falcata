@@ -56,6 +56,9 @@ struct FalcataPlan {
   static constexpr int kPinBinsAuto = 0;
   static constexpr int kPinBinsAlways = 1;
   static constexpr int kPinBinsNever = 2;
+  static constexpr int kZeroCopyColsAuto = 0;
+  static constexpr int kZeroCopyColsAlways = 1;
+  static constexpr int kZeroCopyColsNever = 2;
   // the int8 tile binning's fixed shape (construct_tile_bin; rule 2: portable hardware guarantees, not tuned):
   // a tile is 128 columns wide, one 128-byte line of an int8 input row (the unit its coalesced reads fetch), and
   // at most 48 KB of shared memory, the dynamic shared memory every CUDA device grants a block without opt-in
@@ -185,10 +188,16 @@ struct FalcataPlan {
   // GPU dense-matrix binning during dataset construction
   bool gpu_construct = true;        // key: gpu_construct
   // integrated GPUs that read ordinary host memory in place (CUDADeviceSharesHostMemory: Jetson AGX Thor): page-locked
-  // host blocks are registered malloc memory instead of cudaHostAlloc's, and huge-page-aligned dense 8/16/32-bit host
-  // bin columns in Dataset are aliased zero-copy by CUDAColumnData instead of copied to device memory. No effect on any
-  // other device. Off: the discrete-GPU handling. Only where bytes live changes: bit-identical.
+  // host blocks are registered malloc memory instead of cudaHostAlloc's, and dense construction bins in place.
+  // No effect on any other device. Off: the discrete-GPU handling. Only where bytes live changes: bit-identical.
   bool unified_memory = true;       // key: unified_memory
+  // zero-copy host THP column aliasing in Dataset::CreateCUDAColumnData() on coherent UMA GPUs (key zerocopy_cols):
+  //  - auto: enabled on coherent UMA GPUs except where CUDAHardware::ats_bandwidth_cliff holds (Jetson AGX Thor sm_110,
+  //    where per-tree ATS reads of >= 4 MiB host columns degrade subsequent cudaMalloc random-access kernels by 1.3-1.5x);
+  //  - always: enable on any CUDADeviceSharesHostMemory GPU (opt-in memory savings on Thor);
+  //  - never: disable everywhere.
+  int zerocopy_cols = kZeroCopyColsAuto;
+  bool zerocopy_cols_explicit = false;
   // GPU binning: the page-locked staging blocks stay in a process-wide pool for
   // the next construct (off: page-locked and freed by every construct). Holds
   // the ring (~1.5 GB on the Numerai split) after the first construct.
@@ -1263,6 +1272,8 @@ struct FalcataPlan {
   static const FalcataPlan& Get() { return Mutable(); }
   /*! \brief Thread-safe read of the process-global unified_memory flag synchronized with ResolveFromConfig(). */
   FALCATA_EXPORT static bool ReadUnifiedMemory();
+  /*! \brief Thread-safe read of the process-global zerocopy_cols policy synchronized with ResolveFromConfig(). */
+  FALCATA_EXPORT static int ReadZeroCopyCols();
 
   /*!
    * \brief Resolve the global plan from a parsed Config. Called from
