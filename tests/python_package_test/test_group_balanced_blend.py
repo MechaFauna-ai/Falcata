@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 import falcata as flc
-from falcata.basic import FalcataError
+from falcata.basic import _LIB, FalcataError
 from falcata.ensemble import select_and_merge_ensemble
 
 SWITCHES = [(False, False), (False, True), (True, False), (True, True)]
@@ -333,7 +333,7 @@ def test_fuzz_against_explicit_reference():
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize(("z_members", "z_groups"), SWITCHES)
-def test_merged_booster_matches_the_explicit_blend(tmp_path, device, z_members, z_groups):
+def test_merged_booster_matches_the_explicit_blend(tmp_path, monkeypatch, device, z_members, z_groups):
     if device == "cuda" and os.environ.get("TASK", "") != "cuda":
         pytest.skip("needs a CUDA build")
     rng = np.random.default_rng(4)
@@ -361,6 +361,9 @@ def test_merged_booster_matches_the_explicit_blend(tmp_path, device, z_members, 
         merged.save_model(tmp_path / name)
         loaded.append(flc.Booster(model_file=tmp_path / name))
     order = rng.permutation(len(new))
+    cuda_calls = []
+    native = _LIB.FLC_BoosterPredictForMatCUDA
+    monkeypatch.setattr(_LIB, "FLC_BoosterPredictForMatCUDA", lambda *a: cuda_calls.append(1) or native(*a))
     for bst in loaded:
         pred = bst.predict(new, device=device)
         np.testing.assert_allclose(pred, want, rtol=0, atol=1e-6 if device == "cuda" else 1e-10)
@@ -369,6 +372,8 @@ def test_merged_booster_matches_the_explicit_blend(tmp_path, device, z_members, 
         np.testing.assert_allclose(single, pred[:20], rtol=0, atol=1e-6 if device == "cuda" else 1e-12)
         batched = np.concatenate([bst.predict(part, device=device) for part in np.array_split(new, 7)])
         np.testing.assert_allclose(batched, pred, rtol=0, atol=1e-6 if device == "cuda" else 1e-12)
+    # Per model: all rows, shuffled rows, 20 single rows and 7 batches, all on the requested device.
+    assert len(cuda_calls) == (len(loaded) * 29 if device == "cuda" else 0)
 
 
 def test_mean_still_matches_a_plain_average():
