@@ -1381,6 +1381,13 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
                    era_split_mode.c_str());
       }
+      // the era split search of vector leaves has no bounds on the outputs: it would ignore the constraints
+      const bool constrained = std::any_of(monotone_constraints.begin(), monotone_constraints.end(),
+                                           [](int8_t type) { return type != 0; });
+      if (constrained) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support monotone_constraints.",
+                   era_split_mode.c_str());
+      }
     }
     if (linear_tree) {
       Log::Fatal("era_split_mode=%s does not support linear_tree=true.", era_split_mode.c_str());
