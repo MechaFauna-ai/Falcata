@@ -73,7 +73,12 @@ class MVSStrategy : public SampleStrategy {
           &cuda_bag_scratch_, &cuda_bag_block_buffer_,
           &cuda_mvs_stats_, &cuda_mvs_hist_cnt_, &cuda_mvs_hist_sum_,
           cuda_bag_data_indices_.RawData(),
-          cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_);
+          cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_,
+          -1, 0,
+#ifdef USE_NCCL
+          nullptr,
+#endif
+          config_->deterministic, &cuda_mvs_hist_exact_sum_);
       tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
       return;
     }
@@ -335,6 +340,7 @@ class MVSStrategy : public SampleStrategy {
   CUDAVector<double> cuda_mvs_stats_;
   CUDAVector<uint32_t> cuda_mvs_hist_cnt_;
   CUDAVector<double> cuda_mvs_hist_sum_;
+  CUDAVector<ExactSumDigit> cuda_mvs_hist_exact_sum_;
 #endif  // USE_CUDA
 };
 

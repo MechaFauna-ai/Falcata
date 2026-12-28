@@ -1315,6 +1315,10 @@ class CUDAHistogramConstructor {
     const CUDAHybridPairDescriptor* pair_descs,
     const int num_pairs);
 
+  void LaunchConvertFixedHistLeaf(
+    const CUDALeafSplitsStruct* leaf_splits,
+    cudaStream_t stream);
+
   /*! \brief dynamic shared bytes for a non-quantized batched construct launch: widest partition's (grad, hess)
    *  items x elem_bytes, raising the kernel's max-dynamic-shared attribute when > 48 KB */
   size_t NqBatchedSmem(const void* kernel, size_t elem_bytes);

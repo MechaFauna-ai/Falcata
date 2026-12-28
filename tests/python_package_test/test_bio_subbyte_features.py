@@ -398,3 +398,36 @@ def test_packed_dataset_subset_and_binary_file(tmp_path: Path, device: str, bits
     loaded_subset = flc.Dataset(path, params=params).subset(rows, params=params)
     on_loaded_subset = flc.train(params, loaded_subset, num_boost_round=5)
     np.testing.assert_array_equal(on_subset.predict(X, device="cpu"), on_loaded_subset.predict(X, device="cpu"))
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA-only determinism regression")
+def test_cuda_subbyte_per_leaf_nonquant_deterministic(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Per-leaf subbyte histogram path with deterministic=True and quant_mode=none is bit-identical."""
+    monkeypatch.setenv("FALCATA_MIN_DENSE_BIN_BITS", "1")
+    rng = np.random.default_rng(12345)
+    n = 60000
+    x1 = (rng.random((n, 6)) < 0.3).astype(np.float32)
+    x2 = rng.integers(0, 4, size=(n, 5)).astype(np.float32)
+    x4 = rng.integers(0, 12, size=(n, 5)).astype(np.float32)
+    X = np.hstack([x1, x2, x4]).astype(np.float32)
+    y = (2.0 * x1[:, 0] - 1.5 * x2[:, 0] + 0.5 * x4[:, 0] + rng.normal(0, 0.5, size=n)).astype(np.float32)
+    w = (10.0 ** rng.uniform(-3.0, 5.0, size=n)).astype(np.float32)
+    params = {
+        "device_type": "cuda",
+        "quant_mode": "none",
+        "cuda_plan": "auto,hybrid:off",
+        "objective": "regression",
+        "deterministic": True,
+        "enable_bundle": False,
+        "num_leaves": 31,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "seed": 42,
+        "verbose": -1,
+    }
+    models = set()
+    for _ in range(5):
+        dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "enable_bundle": False})
+        bst = flc.train(params, dtr, num_boost_round=25)
+        models.add(bst.model_to_string())
+    assert len(models) == 1, f"Expected 1 distinct model across 5 runs, got {len(models)}"

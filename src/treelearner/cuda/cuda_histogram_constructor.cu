@@ -1375,6 +1375,7 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernel(
   const data_size_t num_data_in_smaller_leaf,
   const uint8_t num_bits_in_histogram_bins) {
   if (subbyte_col_direct_) {
+    const bool use_nq_fixed = !use_quantized_grad_ && NonquantFixedActive();
     SubByteHistLaunchArgs sb_args{};
     sb_args.col_ptrs = d_sb_col_ptrs_.RawDataReadOnly();
     sb_args.col_bit_types = d_sb_col_bt_.RawDataReadOnly();
@@ -1387,14 +1388,17 @@ void CUDAHistogramConstructor::LaunchConstructHistogramKernel(
     sb_args.min_sum_hessian_in_leaf = min_sum_hessian_in_leaf_;
     sb_args.use_quantized_grad = use_quantized_grad_;
     sb_args.hist_fp32 = hist_fp32_;
-    sb_args.nq_fixed = false;
+    sb_args.nq_fixed = use_nq_fixed;
     sb_args.cuda_gradients = cuda_gradients_;
     sb_args.cuda_hessians = cuda_hessians_;
     sb_args.cuda_quant_gh = use_quantized_grad_ ? reinterpret_cast<const int32_t*>(cuda_gradients_) : nullptr;
-    sb_args.cuda_nq_fixed_gh = nullptr;
-    sb_args.cuda_nq_scale = nullptr;
+    sb_args.cuda_nq_fixed_gh = (use_nq_fixed && nq_fixed_prescale_valid_) ? cuda_nonquant_fixed_gh_.RawDataReadOnly() : nullptr;
+    sb_args.cuda_nq_scale = use_nq_fixed ? nq_scale_.RawDataReadOnly() : nullptr;
     sb_args.stream = current_stream();
     LaunchSubByteConstructLeaf(sb_args, cuda_smaller_leaf_splits, num_data_in_smaller_leaf, num_bits_in_histogram_bins);
+    if (use_nq_fixed && num_data_in_smaller_leaf > 0) {
+      LaunchConvertFixedHistLeaf(cuda_smaller_leaf_splits, sb_args.stream);
+    }
     return;
   }
   if (colmajor_direct_ && use_quantized_grad_) {
@@ -3104,6 +3108,32 @@ int CUDAHistogramConstructor::LaunchConvertFixedHistBatched(
     device_level_state_);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
   return blocks_x;
+}
+
+__global__ void ConvertFixedHistLeafKernel(
+  const CUDALeafSplitsStruct* leaf_splits,
+  const int num_items,
+  const double* inv_scale,
+  const uint8_t* bin_used) {
+  const int i = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (i >= num_items || (bin_used != nullptr && !bin_used[i >> 1])) {
+    return;
+  }
+  hist_t* hist = leaf_splits->hist_in_leaf;
+  const int64_t word = reinterpret_cast<const int64_t*>(hist)[i];
+  hist[i] = static_cast<hist_t>(word) * inv_scale[i & 1];
+}
+
+void CUDAHistogramConstructor::LaunchConvertFixedHistLeaf(
+  const CUDALeafSplitsStruct* leaf_splits,
+  cudaStream_t stream) {
+  constexpr int kThreads = 256;
+  const int num_items = 2 * num_total_bin_;
+  const int blocks_x = (num_items + kThreads - 1) / kThreads;
+  ConvertFixedHistLeafKernel<<<blocks_x, kThreads, 0, stream>>>(
+    leaf_splits, num_items, nq_inv_scale_.RawDataReadOnly(),
+    any_feature_unused_bytree_ ? cuda_bin_used_bytree_.RawDataReadOnly() : nullptr);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
 void CUDAHistogramConstructor::InitNonquantFixed() {

@@ -687,3 +687,32 @@ def test_cuda_wide_bynode_histograms_nan_vs_finite_split_parity():
     b_wide = flc.train({**base, "wide_bynode_histograms": True}, flc.Dataset(X, y), 10)
     b_std = flc.train({**base, "wide_bynode_histograms": False}, flc.Dataset(X, y), 10)
     np.testing.assert_allclose(b_wide.predict(X), b_std.predict(X), rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA-only determinism regression")
+def test_cuda_wide_deterministic_identical_across_runs():
+    """CUDAWideTreeLearner under deterministic=True produces bit-identical models across repeated runs."""
+    rng = np.random.default_rng(12345)
+    n, p = 10000, 1200
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    y = (X[:, :8] @ rng.normal(size=8).astype(np.float32) + rng.normal(0, 0.5, size=n)).astype(np.float32)
+    w = (10.0 ** rng.uniform(-3.0, 5.0, size=n)).astype(np.float32)
+    sw = rng.uniform(0.2, 2.0, size=p).tolist()
+    params = {
+        "device_type": "cuda",
+        "objective": "regression",
+        "deterministic": True,
+        "split_select_weights": sw,
+        "feature_fraction_bynode": 0.1,
+        "num_leaves": 31,
+        "min_data_in_leaf": 20,
+        "learning_rate": 0.1,
+        "seed": 42,
+        "verbose": -1,
+    }
+    models = set()
+    for _ in range(5):
+        dtr = flc.Dataset(X, label=y, weight=w, params={"device_type": "cuda", "max_bin": 255})
+        bst = flc.train(params, dtr, num_boost_round=20)
+        models.add(bst.model_to_string())
+    assert len(models) == 1, f"Expected 1 distinct model across 5 runs, got {len(models)}"

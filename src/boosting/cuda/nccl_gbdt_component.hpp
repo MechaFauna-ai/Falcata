@@ -193,7 +193,8 @@ class NCCLGBDTComponent: public NCCLInfo {
   }
 
   data_size_t DrawMVSBag(const double bagging_fraction, const double mvs_reg, const int iter, const int seed,
-                         const data_size_t global_num_data, const bool feature_parallel) {
+                         const data_size_t global_num_data, const bool feature_parallel,
+                         const bool deterministic = false) {
     if (cuda_bag_indices_.Size() < static_cast<size_t>(num_data_in_gpu_)) {
       cuda_bag_indices_.Resize(static_cast<size_t>(num_data_in_gpu_));
     }
@@ -211,10 +212,11 @@ class NCCLGBDTComponent: public NCCLInfo {
         &cuda_mvs_stats_, &cuda_mvs_hist_cnt_, &cuda_mvs_hist_sum_,
         cuda_bag_indices_.RawData(), cuda_bag_pinned_cnt_, cuda_bag_mapped_cnt_device_,
 #ifdef USE_NCCL
-        global_num_data, row_offset, feature_parallel ? nullptr : nccl_communicator_);
+        global_num_data, row_offset, feature_parallel ? nullptr : nccl_communicator_,
 #else
-        global_num_data, row_offset);
+        global_num_data, row_offset,
 #endif
+        deterministic, &cuda_mvs_hist_exact_sum_);
     bagging_active_ = true;
     tree_learner_->SetBaggingData(nullptr, cuda_bag_indices_.RawData(), local_bag_cnt_);
     return local_bag_cnt_;
@@ -963,6 +965,7 @@ class NCCLGBDTComponent: public NCCLInfo {
   CUDAVector<double> cuda_mvs_stats_;
   CUDAVector<uint32_t> cuda_mvs_hist_cnt_;
   CUDAVector<double> cuda_mvs_hist_sum_;
+  CUDAVector<ExactSumDigit> cuda_mvs_hist_exact_sum_;
   CUDAVector<uint32_t> cuda_goss_keys_;
   CUDAVector<uint32_t> cuda_goss_hist_;
   CUDAVector<uint32_t> cuda_goss_meta_;
