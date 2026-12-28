@@ -12698,6 +12698,9 @@ FALCATA_C_EXPORT int FLC_DatasetGetFeatureBitWidths(DatasetHandle handle,
  * both predictions, counted in ``out_counts`` and reported by a warning. The call fails if a score is undefined on the
  * data itself.
  *
+ * The sums are doubles. Rows that are smaller than others by a factor of about 1e150 (errors for ``rmse``, values for
+ * ``pearson``) underflow when squared, and differences between group means below their rounding error are lost.
+ *
  * The result describes sampling uncertainty for two fixed predictions under independent groups. It does not account for
  * refitting, or for having picked the predictions after looking at the results.
  *

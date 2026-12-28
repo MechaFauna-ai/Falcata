@@ -58,8 +58,8 @@ def _group_column(groups: Any, num_rows: int) -> np.ndarray:
         ids = np.asarray(groups, dtype=object)
     if ids.shape != (num_rows,):
         raise ValueError(f"groups must have shape ({num_rows},), got {ids.shape}")
-    if ids.dtype.kind not in "iub" or ids.dtype == np.uint64:
-        # strings, dates, floats: any sortable ids, numbered in sorted order
+    if ids.dtype.kind not in "iub" or (ids.dtype.kind == "u" and ids.dtype.itemsize == 8):
+        # strings, dates, floats, 64-bit unsigned: any sortable ids, numbered in sorted order
         if np.not_equal(ids, ids).any():  # NaN and NaT differ from themselves
             raise ValueError("groups must not contain missing values")
         ids = np.unique(ids, return_inverse=True)[1]

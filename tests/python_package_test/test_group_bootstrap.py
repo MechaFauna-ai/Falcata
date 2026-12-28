@@ -227,9 +227,10 @@ def test_point_score_with_a_far_away_first_row():
 def test_group_ids_of_any_sortable_type():
     rng = np.random.default_rng(6)
     y, a, b, groups = make_data(rng, 300, 12)
+    unsigned = groups.astype(np.uint64) + np.uint64(2**63)
     results = [
         flc.paired_group_bootstrap(y, a, b, ids, device="cpu", num_replicates=50)
-        for ids in (groups, groups - 2**62, groups * 2**58, groups.astype(np.uint64) + 2**63, groups + 0.5)
+        for ids in (groups, groups - 2**62, groups * 2**58, unsigned, unsigned.astype(">u8"), groups + 0.5)
         + (np.array([f"id{g:03d}" for g in groups]), groups.astype(np.int8))
     ]
     assert all(r == results[0] for r in results)
