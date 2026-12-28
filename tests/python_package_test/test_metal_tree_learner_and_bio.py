@@ -17,6 +17,7 @@ Covers:
   all 4 censoring types), `survival_cox` (Breslow ties + shift invariance), `aft_nll`/`cox_nll`/`c_index`.
 """
 
+import ctypes
 import hashlib
 import json
 
@@ -24,11 +25,14 @@ import numpy as np
 import pytest
 
 import falcata as flc
+from falcata.basic import _LIB
 
 
 def _has_metal() -> bool:
+    # Resolving "auto" would initialize CUDA on a CUDA build, which breaks every CUDA test of a --forked run.
     try:
-        return flc.basic._resolve_device_type("auto") == "metal"
+        out = ctypes.c_int(0)
+        return _LIB.FLC_HasMetalPredictor(ctypes.byref(out)) == 0 and bool(out.value)
     except Exception:
         return False
 

@@ -7,8 +7,9 @@
 - feature_views (rotating view datasets + bagging + rollback + reset_parameter)
 """
 
-import ctypes
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -17,15 +18,29 @@ import falcata as flc
 
 
 def _cuda_device_count():
-    for libname in ("libcudart.so", "libcudart.so.12", "libcudart.so.13"):
-        try:
-            lib = ctypes.CDLL(libname)
-            cnt = ctypes.c_int(0)
-            if lib.cudaGetDeviceCount(ctypes.byref(cnt)) == 0:
-                return cnt.value
-        except OSError:
-            continue
-    return 0
+    """Count the CUDA devices in a child process.
+
+    cudaGetDeviceCount initializes the CUDA driver, and an initialized driver does not survive a fork: called here
+    while pytest loads this file, it broke every CUDA test of a ``pytest --forked`` run ("initialization error").
+    """
+    if os.environ.get("TASK") != "cuda":
+        return 0
+    code = (
+        "import ctypes\n"
+        "for name in ('libcudart.so', 'libcudart.so.12', 'libcudart.so.13'):\n"
+        "    try:\n"
+        "        lib = ctypes.CDLL(name)\n"
+        "    except OSError:\n"
+        "        continue\n"
+        "    count = ctypes.c_int(0)\n"
+        "    if lib.cudaGetDeviceCount(ctypes.byref(count)) == 0:\n"
+        "        print(count.value)\n"
+        "        break\n"
+        "else:\n"
+        "    print(0)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120, check=False)
+    return int(result.stdout.strip() or 0)
 
 
 _NUM_GPUS = _cuda_device_count()
