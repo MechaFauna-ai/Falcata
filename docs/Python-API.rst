@@ -36,6 +36,10 @@ Scikit-learn API
     FalcataClassifier
     FalcataRegressor
     FalcataRanker
+    FalcataExtraTreesClassifier
+    FalcataExtraTreesRegressor
+    FalcataRandomForestClassifier
+    FalcataRandomForestRegressor
 
 Dask API
 --------

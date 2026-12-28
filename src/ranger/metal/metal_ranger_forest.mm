@@ -1849,6 +1849,10 @@ std::unique_ptr<RangerForestModel> FitRangerForestMetal(const RangerFitInput& in
   if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
     Log::Fatal("FitRangerForestMetal: x, y must be non-null and n_rows, n_features > 0.");
   }
+  if (params.split_rule == kRangerSplitGeurts || params.min_bucket > 1 || params.min_weight_fraction != 0.0 ||
+      params.num_draws != 0 || input.sample_weights != nullptr) {
+    Log::Fatal("split_rule=geurts and its options run on the CPU and on CUDA, not on Metal; use device='cpu'.");
+  }
   auto& ctx = metal::MetalContext::Instance();
   if (!ctx.IsAvailable()) {
     Log::Fatal("FitRangerForestMetal: no usable Apple Metal GPU device found.");

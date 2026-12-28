@@ -21,54 +21,13 @@
 
 #include "../ranger_internal.hpp"
 #include "../ranger_math.hpp"
+#include "cuda_ranger_buffer.hpp"
 
 namespace Falcata {
 namespace {
 
 using cuda_ull_t = unsigned long long;  // NOLINT(runtime/int)
-
-#define RF_CUDA_CHECK(call)                                                               \
-  do {                                                                                    \
-    const cudaError_t err__ = (call);                                                     \
-    if (err__ != cudaSuccess) {                                                           \
-      Log::Fatal("RangerCUDA error at %s:%d: %s", __FILE__, __LINE__,                     \
-                 cudaGetErrorString(err__));                                              \
-    }                                                                                     \
-  } while (0)
-
-template <typename T>
-struct CudaBuf {
-  T* ptr = nullptr;
-  size_t count = 0;
-
-  CudaBuf() = default;
-  ~CudaBuf() { Free(); }
-  CudaBuf(const CudaBuf&) = delete;
-  CudaBuf& operator=(const CudaBuf&) = delete;
-
-  void Alloc(size_t n) {
-    if (n <= count && ptr != nullptr) return;
-    Free();
-    if (n == 0) return;
-    RF_CUDA_CHECK(cudaMalloc(&ptr, n * sizeof(T)));
-    count = n;
-  }
-
-  void Upload(const T* src, size_t n) {
-    Alloc(n);
-    if (n > 0) {
-      RF_CUDA_CHECK(cudaMemcpy(ptr, src, n * sizeof(T), cudaMemcpyHostToDevice));
-    }
-  }
-
-  void Free() {
-    if (ptr != nullptr) {
-      cudaFree(ptr);
-      ptr = nullptr;
-      count = 0;
-    }
-  }
-};
+using ranger_detail::CudaBuf;
 
 struct ActiveNodeDev {
   int32_t b;
@@ -983,6 +942,13 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
                                                        const RangerParams& params) {
   if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
     Log::Fatal("FitRangerForestCUDA: x, y must be non-null and n_rows, n_features > 0.");
+  }
+  if (params.split_rule == kRangerSplitGeurts) {
+    return ranger_detail::FitGeurtsForestCUDA(input, params);
+  }
+  if (params.min_bucket > 1 || params.min_weight_fraction != 0.0 || params.num_draws != 0 ||
+      input.sample_weights != nullptr) {
+    Log::Fatal("FitRangerForest: min_bucket, min_weight_fraction, num_draws and sample_weights need split_rule=geurts.");
   }
 
   int dev_count = 0;

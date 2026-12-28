@@ -843,7 +843,9 @@ set(
       src/many_target/many_target.cpp
       src/causal/causal_forest.cpp
       src/survival/survival_forest.cpp
+      src/ranger/geurts_forest.cpp
       src/ranger/ranger_forest.cpp
+      src/ranger/ranger_serialize.cpp
       src/catset/catset_forest.cpp
       src/boosting/hurdle_reconcile.cpp
       src/conformal/conformal.cpp
@@ -1017,6 +1019,7 @@ set(
       src/evaluation/cuda/cuda_group_bootstrap.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
+      src/ranger/cuda/cuda_geurts_forest.cu
       src/ranger/cuda/cuda_ranger_forest.cu
       src/treelearner/cuda/cuda_wide_tree_learner.cu
       src/catset/cuda/cuda_catset_forest.cu

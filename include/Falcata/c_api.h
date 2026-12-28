@@ -12599,7 +12599,7 @@ typedef void* RangerForestHandle;
  * \param n_features                   Number of features
  * \param num_classes                  Number of classes (1 for regression, ``>= 2`` for classification)
  * \param task_type                    Task code: 0=regression, 1=classification, 2=probability
- * \param split_rule                   Split rule code (variance, gini, extratrees, hellinger, maxstat, beta, poisson)
+ * \param split_rule                   Split rule code (variance, gini, extratrees, hellinger, maxstat, beta, poisson, geurts)
  * \param num_trees                    Number of trees in the forest
  * \param mtry                         Candidate features sampled per split
  * \param min_node_size                Minimum samples required in a split node
@@ -12669,6 +12669,128 @@ FALCATA_C_EXPORT int FLC_RangerForestFit(
     const int32_t* always_split_vars,
     int32_t n_always_split,
     const uint8_t* is_categorical,
+    RangerForestHandle* out_handle);
+
+/*!
+ * \brief ``FLC_RangerForestFit`` with a minimum child size and sample weights, both for ``split_rule`` 7 (geurts).
+ *
+ * ``split_rule`` 7 grows Extra-Trees as published by Geurts et al. (2006) and implemented by scikit-learn: each of
+ * the ``mtry`` candidates gets one threshold, uniform between the feature's smallest and largest value in the node;
+ * features are redrawn while all candidates are constant in the node; a split needs no gain; there is no depth cap.
+ * ``min_node_size`` is then the smallest node that is split. The CPU and CUDA models are the same.
+ *
+ * \param x                            Row-major float32 feature matrix ``[n_rows, n_features]``
+ * \param y                            Target array ``[n_rows]`` (class indices for classification)
+ * \param n_rows                       Number of training rows
+ * \param n_features                   Number of features
+ * \param num_classes                  Number of classes (1 for regression, ``>= 2`` for classification)
+ * \param task_type                    Task code: 0=regression, 1=classification, 2=probability
+ * \param split_rule                   Split rule code (variance, gini, extratrees, hellinger, maxstat, beta, poisson, geurts)
+ * \param num_trees                    Number of trees in the forest
+ * \param mtry                         Candidate features sampled per split
+ * \param min_node_size                Minimum samples required in a split node
+ * \param min_bucket                   Minimum training rows in each child (geurts only)
+ * \param min_weight_fraction          Minimum share of the tree's total weight in each child, in [0, 0.5] (geurts only)
+ * \param num_draws                    Rows drawn per tree when ``replace`` is set; 0 to use ``sample_fraction`` of the rows with a positive weight (geurts only)
+ * \param max_depth                    Maximum tree depth (0 for unlimited)
+ * \param max_bin                      Maximum histogram bins per continuous feature
+ * \param replace                      Non-zero to sample with replacement
+ * \param sample_fraction              Subsample fraction per tree
+ * \param num_random_splits            Number of random thresholds per feature for extra-trees
+ * \param alpha                        Significance level for maxstat split rule
+ * \param minprop                      Lower quantile bound for maxstat split rule
+ * \param importance_mode              Importance mode: 0=none, 1=impurity, 2=impurity_corrected, 3=permutation
+ * \param scale_permutation_importance Non-zero to scale permutation importance by SD
+ * \param local_importance             Non-zero to compute per-sample local permutation importance
+ * \param quantreg                     Non-zero to store terminal leaf samples for quantile regression
+ * \param keep_inbag                   Non-zero to retain per-tree in-bag sample counts
+ * \param holdout                      Non-zero to use case_weights==0 rows as holdout validation
+ * \param respect_unordered_factors    Unordered categorical handling mode (0=ignore, 1=order, 2=partition)
+ * \param seed                         Deterministic RNG seed
+ * \param num_threads                  CPU OpenMP thread count (``<= 0`` for default)
+ * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param gpu_device_id                CUDA device ordinal
+ * \param case_weights                 Optional row probabilities of being drawn into a tree ``[n_rows]``
+ * \param sample_weights               Optional weights in the split score and leaf values ``[n_rows]``; 0 leaves a row out
+ * \param class_weights                Optional class weights ``[num_classes]``
+ * \param per_class_sample_frac        Optional per-class sample fractions ``[num_classes]``
+ * \param split_select_weights         Optional feature sampling weights (``[n_features]`` or ``[num_trees, n_features]``)
+ * \param split_select_weights_per_tree Non-zero if ``split_select_weights`` is per-tree
+ * \param always_split_vars            Optional feature indices always considered at every split
+ * \param n_always_split               Length of ``always_split_vars``
+ * \param is_categorical               Optional binary flags ``[n_features]`` indicating unordered categoricals
+ * \param[out] out_handle          Created RangerForestHandle
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestFitEx(
+    const float* x,
+    const float* y,
+    int32_t n_rows,
+    int32_t n_features,
+    int32_t num_classes,
+    int32_t task_type,
+    int32_t split_rule,
+    int32_t num_trees,
+    int32_t mtry,
+    int32_t min_node_size,
+    int32_t min_bucket,
+    double min_weight_fraction,
+    int32_t num_draws,
+    int32_t max_depth,
+    int32_t max_bin,
+    int32_t replace,
+    double sample_fraction,
+    int32_t num_random_splits,
+    double alpha,
+    double minprop,
+    int32_t importance_mode,
+    int32_t scale_permutation_importance,
+    int32_t local_importance,
+    int32_t quantreg,
+    int32_t keep_inbag,
+    int32_t holdout,
+    int32_t respect_unordered_factors,
+    uint32_t seed,
+    int32_t num_threads,
+    int32_t device_type,
+    int32_t gpu_device_id,
+    const float* case_weights,
+    const double* sample_weights,
+    const double* class_weights,
+    const double* per_class_sample_frac,
+    const double* split_select_weights,
+    int32_t split_select_weights_per_tree,
+    const int32_t* always_split_vars,
+    int32_t n_always_split,
+    const uint8_t* is_categorical,
+    RangerForestHandle* out_handle);
+
+/*!
+ * \brief Serialize a fitted ranger forest into a caller buffer.
+ *
+ * \param handle          Fitted forest handle
+ * \param buffer_len      Capacity of ``out_buffer`` in bytes (0 to query the size only)
+ * \param[out] out_len    Serialized size in bytes
+ * \param[out] out_buffer Destination (required when ``buffer_len > 0``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestSaveToBuffer(
+    RangerForestHandle handle,
+    int64_t buffer_len,
+    int64_t* out_len,
+    char* out_buffer);
+
+/*!
+ * \brief Load a ranger forest serialized by ``FLC_RangerForestSaveToBuffer``. Corrupted buffers are refused.
+ *
+ * \param buffer          Serialized bytes
+ * \param buffer_len      Length of ``buffer`` in bytes
+ * \param[out] out_handle Created RangerForestHandle (free with ``FLC_RangerForestFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_RangerForestLoadFromBuffer(
+    const char* buffer,
+    int64_t buffer_len,
     RangerForestHandle* out_handle);
 
 /*!

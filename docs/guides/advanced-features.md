@@ -48,6 +48,43 @@ Starting in Falcata 1.3.0, multiclass Random Forests (`boosting="rf"`, `objectiv
 - Saved models record `class_share` in their objective line.
 - Models saved by Falcata 1.2.0 or earlier continue to load and predict with their original softmax semantics, though continuing training or merging across modes is rejected.
 
+### Scikit-Learn Forests (`FalcataExtraTrees*`, `FalcataRandomForest*`, Falcata 1.5.0+)
+
+`FalcataExtraTreesClassifier` and `FalcataExtraTreesRegressor` replace `sklearn.ensemble.ExtraTrees*`, with the same parameters and defaults, on CPU and CUDA:
+
+```python
+from falcata import FalcataExtraTreesClassifier
+
+model = FalcataExtraTreesClassifier(n_estimators=300, max_features="sqrt", device="cuda")
+model.fit(X_train, y_train, sample_weight=w)
+model.predict_proba(X_test)
+```
+
+They do not use `boosting="rf"`. They run on the same forest engine as `FalcataRandomForest*` and `falcata.ranger`, with the split rule `geurts`: at each node, every one of `max_features` random features gets one threshold, uniform between its smallest and largest value in the node, and the best of these splits is taken. The CPU and CUDA engines draw the same random numbers and give the same model.
+
+Differences from scikit-learn's extra-trees:
+
+- **Bins.** Features are binned first (`max_bin`, at most 254). A threshold that falls inside a bin moves to the bin's nearer edge. A feature with at most `max_bin` distinct values loses nothing. Otherwise, a value that fills a bin by itself, such as the zeros of a mostly-zero column, gets its own bin and the other values share the rest; rows in one bin are never separated on that feature, and a bin counts as the middle of the training values in it. An extreme outlier therefore also affects nodes that hold only its bin neighbours.
+- **Missing values.** Both directions are tried at each split and the better one is kept; scikit-learn picks one at random.
+- **Sample weights** always weight the split score and the leaves. With `bootstrap=True`, scikit-learn 1.9 and later use them as drawing probabilities instead. A weight below roughly 1e-9 of the largest counts as that much.
+- **`random_state=None`** is a fixed seed, as in the other Falcata estimators.
+- **Not available:** `criterion` (Gini and squared error only), `max_leaf_nodes`, `min_impurity_decrease`, `ccp_alpha`, `monotonic_cst`, `oob_score`, `warm_start`, `class_weight="balanced_subsample"` and targets with several outputs. With `bootstrap=True`, `oob_predictions_` and `oob_prediction_error_` are always set.
+- Prediction, the bootstrap draw and out-of-bag results run on the CPU for both devices ([#1289](https://github.com/MechaFauna-ai/Falcata/issues/1289)). Training is not available on Metal ([#1300](https://github.com/MechaFauna-ai/Falcata/issues/1300)); `device="auto"` uses the CPU there and logs a warning.
+
+`FalcataRandomForestClassifier` and `FalcataRandomForestRegressor` follow R's `ranger`. Several parameters share a name with scikit-learn's but do not mean the same:
+
+| | `FalcataRandomForest*` (as in ranger) | `sklearn.ensemble.RandomForest*` |
+| --- | --- | --- |
+| `n_estimators` | 500 | 100 |
+| `max_features` (regressor default) | `"sqrt"` | `1.0` |
+| `max_features=None` | `"sqrt"` | all features |
+| `min_samples_leaf` | smaller nodes are not split; a leaf can be smaller. Default 1 (classifier), 5 (regressor) | smallest leaf. Default 1 |
+| `max_samples` | a fraction; also used without a bootstrap | a count or a fraction, bootstrap only |
+| `sample_weight` | probability of drawing a row; no effect with `bootstrap=False` | with a bootstrap the same since 1.9; otherwise a weight in the split score and the leaves |
+| every drawn feature is constant in the node | leaf | draws more features |
+
+The last row matters on data with many sparse or one-hot columns: trees stop early and accuracy can be clearly lower than scikit-learn's. Raise `max_features` there. To follow scikit-learn's regressor defaults, set `n_estimators=100, max_features=1.0, min_samples_leaf=2` (ranger's name for `min_samples_split=2`).
+
 ---
 
 ## Multi-Output Objectives, Vector-Leaf Trees & SketchBoost

@@ -26,6 +26,11 @@ constexpr int32_t kRangerSplitHellinger = 3;
 constexpr int32_t kRangerSplitMaxstat = 4;
 constexpr int32_t kRangerSplitBeta = 5;
 constexpr int32_t kRangerSplitPoisson = 6;
+// Extra-Trees as published (Geurts, Ernst & Wehenkel 2006) and as scikit-learn implements them: one threshold per
+// candidate, uniform between the smallest and largest value of the feature in the node, features redrawn while every
+// candidate is constant in the node, no gain threshold and no depth cap. ``extratrees`` (code 2) is ranger's rule,
+// which draws among the occupied bins of the node instead.
+constexpr int32_t kRangerSplitGeurts = 7;
 
 // Importance modes matching ranger's importance options.
 constexpr int32_t kRangerImpNone = 0;
@@ -74,6 +79,10 @@ struct RangerParams {
   int32_t num_threads = 0;
   int32_t device_type = kRangerDeviceAuto;
   int32_t gpu_device_id = 0;
+  // kRangerSplitGeurts only:
+  int32_t min_bucket = 1;            // smallest number of training rows in a child
+  double min_weight_fraction = 0.0;  // smallest share of the tree's total weight in a child
+  int32_t num_draws = 0;             // rows drawn per tree with replacement; 0: sample_fraction of the drawable rows
 };
 
 struct RangerFitInput {
@@ -82,7 +91,7 @@ struct RangerFitInput {
   int32_t n_rows = 0;
   int32_t n_features = 0;
   int32_t num_classes = 1;           // 1 for regression, >= 2 for classification/probability
-  const float* case_weights = nullptr;          // optional [n_rows]
+  const float* case_weights = nullptr;          // optional [n_rows]: probabilities of being drawn into a tree
   const double* class_weights = nullptr;        // optional [num_classes]
   const double* per_class_sample_frac = nullptr;  // optional [num_classes]
   const double* split_select_weights = nullptr;   // optional [n_features] or [num_trees * n_features]
@@ -90,6 +99,8 @@ struct RangerFitInput {
   const int32_t* always_split_vars = nullptr;     // optional [n_always_split]
   int32_t n_always_split = 0;
   const uint8_t* is_categorical = nullptr;        // optional [n_features] (1 = unordered factor)
+  const double* sample_weights = nullptr;        // optional [n_rows]: weights in the split score and the leaf values
+                                                // (kRangerSplitGeurts only)
 };
 
 // One compact decision tree in ranger's node-array representation.
@@ -184,6 +195,12 @@ std::unique_ptr<RangerForestModel> FitRangerForestMetal(const RangerFitInput& in
 
 std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
                                                    const RangerParams& params);
+
+// Binary serialization ("FLRF" v1). Deserialize checks every index a prediction follows, so a corrupted buffer is
+// refused instead of read out of bounds.
+void SerializeRangerForest(const RangerForestModel& model, std::string* out_bytes);
+size_t ComputeRangerForestSerializedBytes(const RangerForestModel& model);
+void DeserializeRangerForest(const char* buffer, size_t buffer_len, std::unique_ptr<RangerForestModel>* out_model);
 
 }  // namespace Falcata
 

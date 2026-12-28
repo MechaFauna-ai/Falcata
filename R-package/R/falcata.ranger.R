@@ -17,7 +17,8 @@
 #' @param case.weights Optional non-negative observation sampling weights.
 #' @param class.weights Optional class weights for classification / probability forests.
 #' @param splitrule Splitting rule: \code{"variance"}, \code{"gini"}, \code{"extratrees"},
-#'   \code{"hellinger"}, \code{"maxstat"}, \code{"beta"}, or \code{"poisson"}.
+#'   \code{"hellinger"}, \code{"maxstat"}, \code{"beta"}, \code{"poisson"}, or
+#'   \code{"geurts"} (extra-trees as published and as in scikit-learn).
 #' @param num.random.splits Number of random splits for \code{splitrule = "extratrees"}.
 #' @param alpha Significance threshold for \code{splitrule = "maxstat"}.
 #' @param minprop Lower quantile of covariate distribution for \code{splitrule = "maxstat"}.
@@ -120,7 +121,8 @@ falcata.ranger <- function(
     mns <- if (is.null(min.node.size)) 5L else as.integer(min.node.size)
   }
 
-  sr_map <- c(variance = 0L, gini = 1L, extratrees = 2L, hellinger = 3L, maxstat = 4L, beta = 5L, poisson = 6L)
+  sr_map <- c(variance = 0L, gini = 1L, extratrees = 2L, hellinger = 3L, maxstat = 4L, beta = 5L,
+              poisson = 6L, geurts = 7L)
   imp_map <- c(none = 0L, impurity = 1L, impurity_corrected = 2L, permutation = 3L)
   fac_map <- c(ignore = 0L, order = 1L)
   dev_map <- c(auto = 0L, cpu = 1L, cuda = 2L, gpu = 2L)

@@ -8,6 +8,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -43,6 +44,72 @@ inline uint8_t LookupNumBin(double val, const double* bounds, int32_t n_bounds) 
   return static_cast<uint8_t>(lo);
 }
 
+// Whether one value holds more rows than a bin of an equal split. Row quantiles would then repeat that value and leave
+// most bins unused, as in a column that is mostly zero. Both arrays are sorted.
+bool HasHeavyValue(const std::vector<double>& vals, const std::vector<double>& uniq, int32_t max_bin) {
+  size_t start = 0;
+  for (const double u : uniq) {
+    const size_t end = static_cast<size_t>(std::upper_bound(vals.begin() + start, vals.end(), u) - vals.begin());
+    if ((end - start) * static_cast<size_t>(max_bin) > vals.size()) return true;
+    start = end;
+  }
+  return false;
+}
+
+// Bin bounds for more than max_bin distinct values: a value with at least the rows of an average bin gets a bin of its
+// own, and the other rows share the remaining bins about equally.
+std::vector<double> BoundsAroundHeavyValues(const std::vector<double>& vals, const std::vector<double>& uniq,
+                                            int32_t max_bin) {
+  const size_t n = uniq.size();
+  std::vector<size_t> count(n);
+  size_t start = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t end = static_cast<size_t>(std::upper_bound(vals.begin() + start, vals.end(), uniq[i]) - vals.begin());
+    count[i] = end - start;
+    start = end;
+  }
+  // Setting heavy values aside lowers the average of the rest, which can make more values heavy. The rest always holds
+  // more distinct values than bins, so at least one bin stays for it.
+  std::vector<uint8_t> heavy(n, 0u);
+  size_t rest_rows = vals.size();
+  size_t rest_bins = static_cast<size_t>(max_bin);
+  for (bool changed = true; changed;) {
+    changed = false;
+    const size_t rows = rest_rows;
+    const size_t bins = rest_bins;
+    for (size_t i = 0; i < n; ++i) {
+      if (heavy[i] != 0u || count[i] * bins < rows) continue;
+      heavy[i] = 1u;
+      rest_rows -= count[i];
+      --rest_bins;
+      changed = true;
+    }
+  }
+  std::vector<double> bounds;
+  bounds.reserve(static_cast<size_t>(max_bin - 1));
+  size_t in_bin = 0;
+  for (size_t i = 0; i + 1 < n && bounds.size() + 1 < static_cast<size_t>(max_bin); ++i) {
+    bool close = heavy[i] != 0u;
+    if (!close) {
+      in_bin += count[i];
+      // Before a heavy value, a bin may close at half its size. A smaller one joins the heavy value: there can be more
+      // gaps between heavy values than bins.
+      const size_t need = heavy[i + 1] != 0u ? 2 : 1;
+      close = rest_bins > 0 && need * in_bin * rest_bins >= rest_rows;
+      if (close) {
+        rest_rows -= in_bin;
+        --rest_bins;
+      }
+    } else {
+      rest_rows -= in_bin;  // light rows that joined the heavy value
+    }
+    if (!close) continue;
+    bounds.push_back(0.5 * (uniq[i] + uniq[i + 1]));
+    in_bin = 0;
+  }
+  return bounds;
+}
+
 inline uint8_t LookupCatBin(double val, const double* cats, int32_t n_cats) {
   if (!std::isfinite(val)) return kRangerMissingBin;
   const double rounded = std::floor(val + 0.5);
@@ -74,7 +141,8 @@ inline void CatBitsetSet(uint64_t* words, uint8_t b) {
 
 namespace ranger_detail {
 
-BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin, int32_t n_threads) {
+BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin, int32_t n_threads,
+                                   const uint8_t* fit_rows) {
   BinnedRangerData out;
   out.n_rows = input.n_rows;
   out.n_features = input.n_features;
@@ -92,6 +160,7 @@ BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin,
     std::vector<double> vals;
     vals.reserve(static_cast<size_t>(input.n_rows));
     for (int32_t r = 0; r < input.n_rows; ++r) {
+      if (fit_rows != nullptr && fit_rows[r] == 0u) continue;
       const float v = input.x[static_cast<size_t>(r) * static_cast<size_t>(input.n_features) + static_cast<size_t>(f)];
       if (std::isfinite(v)) {
         vals.push_back(out.is_categorical[static_cast<size_t>(f)] ? std::floor(static_cast<double>(v) + 0.5)
@@ -127,6 +196,8 @@ BinnedRangerData BinRangerFeatures(const RangerFitInput& input, int32_t max_bin,
         for (size_t i = 0; i + 1 < uniq.size(); ++i) {
           bounds.push_back(0.5 * (uniq[i] + uniq[i + 1]));
         }
+      } else if (HasHeavyValue(vals, uniq, eff_max_bin)) {
+        bounds = BoundsAroundHeavyValues(vals, uniq, eff_max_bin);
       } else {
         bounds.reserve(static_cast<size_t>(eff_max_bin - 1));
         const size_t nv = vals.size();
@@ -420,11 +491,13 @@ inline int32_t TraverseTreeBinned(const RangerTree& tree,
 
 inline int32_t TraverseTreeRaw(const RangerTree& tree,
                                const RangerForestModel& model,
-                               const float* x_row) {
+                               const float* x_row,
+                               int32_t perm_feat = -1,
+                               const float* perm_row = nullptr) {
   int32_t nid = 0;
   while (tree.left_child[static_cast<size_t>(nid)] >= 0) {
     const int32_t f = tree.split_feature[static_cast<size_t>(nid)];
-    const float val = x_row[f];
+    const float val = (f == perm_feat) ? perm_row[f] : x_row[f];
     bool go_left = false;
     if (!std::isfinite(val)) {
       go_left = (tree.default_left[static_cast<size_t>(nid)] != 0u);
@@ -465,6 +538,13 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
   const int32_t out_dim = is_reg ? 1 : C;
   const int32_t n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
 
+  // A geurts threshold can lie in the gap between two bins, where rows that did not train may fall: use raw values.
+  const auto find_leaf = [&](const RangerTree& tree, int32_t row, int32_t perm_feat, int32_t perm_src_row) {
+    if (params.split_rule != kRangerSplitGeurts) return TraverseTreeBinned(tree, binned, row, perm_feat, perm_src_row);
+    const auto raw_row = [&](int32_t r) { return input.x + static_cast<size_t>(r) * static_cast<size_t>(P); };
+    return TraverseTreeRaw(tree, *model, raw_row(row), perm_feat, raw_row(perm_src_row));
+  };
+
   std::vector<double> oob_sum(static_cast<size_t>(n) * static_cast<size_t>(out_dim), 0.0);
   std::vector<int32_t> oob_cnt(static_cast<size_t>(n), 0);
 
@@ -478,7 +558,7 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
         continue;
       }
       const RangerTree& tree = model->trees[static_cast<size_t>(t)];
-      const int32_t leaf = TraverseTreeBinned(tree, binned, r, -1, r);
+      const int32_t leaf = find_leaf(tree, r, -1, r);
       if (is_reg) {
         oob_sum[static_cast<size_t>(r)] += tree.node_values[static_cast<size_t>(leaf)];
       } else if (is_prob) {
@@ -617,7 +697,7 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
         base_loss.resize(static_cast<size_t>(n_oob));
         for (int32_t i = 0; i < n_oob; ++i) {
           const int32_t r = oob_rows[static_cast<size_t>(i)];
-          const int32_t leaf = TraverseTreeBinned(tree, binned, r, -1, r);
+          const int32_t leaf = find_leaf(tree, r, -1, r);
           base_loss[static_cast<size_t>(i)] = row_loss(tree, r, leaf);
         }
 
@@ -629,7 +709,7 @@ void ComputeOOBAndPermImportance(const RangerFitInput& input,
             const int32_t r = oob_rows[static_cast<size_t>(i)];
             const int32_t pi = RFFeistelPermute(i, n_oob, perm_bits, params.seed ^ 0xA5A5A5A5u, tag);
             const int32_t src_r = oob_rows[static_cast<size_t>(pi)];
-            const int32_t leaf = TraverseTreeBinned(tree, binned, r, f, src_r);
+            const int32_t leaf = find_leaf(tree, r, f, src_r);
             const double delta = row_loss(tree, r, leaf) - base_loss[static_cast<size_t>(i)];
             diff_acc += delta;
             if (params.local_importance != 0) {
@@ -1212,6 +1292,13 @@ std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& inpu
   if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
     Log::Fatal("FitRangerForestCPU: x, y must be non-null and n_rows, n_features > 0.");
   }
+  if (params.split_rule == kRangerSplitGeurts) {
+    return ranger_detail::FitGeurtsForestCPU(input, params);
+  }
+  if (params.min_bucket > 1 || params.min_weight_fraction != 0.0 || params.num_draws != 0 ||
+      input.sample_weights != nullptr) {
+    Log::Fatal("FitRangerForest: min_bucket, min_weight_fraction, num_draws and sample_weights need split_rule=geurts.");
+  }
   const int32_t n = input.n_rows;
   const int32_t P = input.n_features;
   const int32_t T = std::max(1, params.num_trees);
@@ -1517,10 +1604,19 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
 #ifdef USE_CUDA
   if (params.device_type == kRangerDeviceCUDA || params.device_type == kRangerDeviceAuto) {
     try {
-      return FitRangerForestCUDA(input, params);
-    } catch (const std::exception&) {
+      auto model = FitRangerForestCUDA(input, params);
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true)) {
+        Log::Warning("The forest was trained on CUDA, but drawing the rows of each tree, out-of-bag results and "
+                     "prediction still run on the CPU (https://github.com/MechaFauna-ai/Falcata/issues/1289).");
+      }
+      return model;
+    } catch (const std::exception& e) {
       if (params.device_type == kRangerDeviceCUDA) {
         throw;
+      }
+      if (params.split_rule == kRangerSplitGeurts) {
+        Log::Warning("split_rule=geurts: training on CUDA failed (%s); using the CPU.", e.what());
       }
     }
   }
@@ -1529,8 +1625,22 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
     Log::Fatal("FitRangerForest: device='cuda' requested but Falcata was built without USE_CUDA.");
   }
 #endif
+  if (params.device_type == kRangerDeviceMetal && params.split_rule == kRangerSplitGeurts) {
+    Log::Fatal("Extra-trees (split_rule=geurts) cannot be trained on Metal yet; use device='cpu' "
+               "(https://github.com/MechaFauna-ai/Falcata/issues/1300).");
+  }
 #ifdef USE_METAL
-  if (params.device_type == kRangerDeviceMetal || params.device_type == kRangerDeviceAuto) {
+  const bool metal_can_train = params.split_rule != kRangerSplitGeurts && params.min_bucket <= 1 &&
+                               params.min_weight_fraction == 0.0 && params.num_draws == 0 && input.sample_weights == nullptr;
+  if (params.device_type == kRangerDeviceAuto && !metal_can_train && metal::HasMetalDevice()) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+      Log::Warning("Extra-trees (split_rule=geurts) cannot be trained on Metal yet; using the CPU "
+                   "(https://github.com/MechaFauna-ai/Falcata/issues/1300).");
+    }
+  }
+  if (metal_can_train &&
+      (params.device_type == kRangerDeviceMetal || params.device_type == kRangerDeviceAuto)) {
     const int32_t eff_classes =
         (params.task_type == kRangerTaskRegression) ? 1 : std::max(2, input.num_classes);
     const int64_t row_trees =

@@ -62,7 +62,7 @@ class RF : public GBDT {
 
   void Init(const Config* config, const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
-    CheckSamplingConfig(*config);
+    CheckSamplingConfig(*config, train_data->num_features());
     CheckBreimanConfig(*config);
     GBDT::Init(config, train_data, objective_function, training_metrics);
 
@@ -87,8 +87,9 @@ class RF : public GBDT {
     }
   }
 
-  /*! \brief A random forest needs each tree to see a different sample of rows or features */
-  static void CheckSamplingConfig(const Config& config) {
+  /*! \brief A random forest needs a source of randomness: rows, features or thresholds must differ between trees */
+  // num_features: of the training data, 0 when there is none yet
+  static void CheckSamplingConfig(const Config& config, int num_features) {
     if (config.data_sample_strategy == std::string("bagging")) {
       const bool has_balanced_bagging =
           (config.pos_bagging_fraction < 1.0 && config.pos_bagging_fraction > 0.0) ||
@@ -96,9 +97,14 @@ class RF : public GBDT {
       const bool row_bagging = config.bagging_freq > 0 &&
           ((config.bagging_fraction < 1.0f && config.bagging_fraction > 0.0f) || has_balanced_bagging);
       const bool feature_bagging = config.feature_fraction < 1.0f && config.feature_fraction > 0.0f;
-      if (!row_bagging && !feature_bagging) {
+      // rounded as ColSampler rounds it: 0.9 of 3 features is all of them
+      const bool node_sampling = config.feature_fraction_bynode < 1.0 &&
+          (num_features <= 0 ||
+           std::max(1, Common::RoundInt(num_features * config.feature_fraction_bynode)) < num_features);
+      if (!row_bagging && !feature_bagging && !node_sampling && !config.extra_trees) {
         Log::Fatal("boosting=rf needs each tree to see a sample: set bagging_freq > 0 with 0 < bagging_fraction < 1, "
-                   "or 0 < feature_fraction < 1 (got bagging_freq=%d, bagging_fraction=%g, feature_fraction=%g)",
+                   "or 0 < feature_fraction < 1, or feature_fraction_bynode < 1, or extra_trees=true "
+                   "(got bagging_freq=%d, bagging_fraction=%g, feature_fraction=%g)",
                    config.bagging_freq, config.bagging_fraction, config.feature_fraction);
       }
     } else if (config.data_sample_strategy != std::string("goss")) {
@@ -115,7 +121,7 @@ class RF : public GBDT {
       Log::Fatal("Cannot change num_gpu from %d to %d via ResetConfig; create a new Booster with num_gpu=%d.",
                  config_->num_gpu, config->num_gpu, config->num_gpu);
     }
-    CheckSamplingConfig(*config);
+    CheckSamplingConfig(*config, this->train_data_ != nullptr ? this->train_data_->num_features() : 0);
     CheckBreimanConfig(*config);
     // the rounds grown ahead were grown under the old config: dropped (and the slots take the new one below)
     ResetForest(true);
