@@ -226,8 +226,8 @@ def test_sketched_vector_leaf_splits_the_recorded_gain():
     np.testing.assert_allclose(got, np.tile(booster.feature_importance("gain") / 17, (17, 1)), rtol=1e-9)
 
 
-def test_vector_leaf_importance_does_not_change_with_a_model_dump():
-    # model_shrink_rate is applied to the leaves lazily, by the dump at the latest
+def test_vector_leaf_importance_in_a_callback_does_not_change_the_model():
+    # model_shrink_rate is pending on the leaves until a dump; early stopping returns to an earlier iteration
     X = np.random.default_rng(11).normal(size=(200, 1))
     params = _params(
         "cpu",
@@ -237,12 +237,33 @@ def test_vector_leaf_importance_does_not_change_with_a_model_dump():
         num_leaves=2,
         learning_rate=0.5,
         model_shrink_rate=0.6,
+        early_stopping_round=60,
     )
     label = np.c_[np.sign(X[:, 0]), np.zeros(200)]
-    booster = flc.train(params, flc.Dataset(X, label=label), 250, keep_training_booster=True)
-    before = booster.feature_importance("gain", iteration=1, per_output=True)
-    booster.dump_model()
-    np.testing.assert_array_equal(booster.feature_importance("gain", iteration=1, per_output=True), before)
+    seen = []
+
+    def fit(callbacks):
+        train = flc.Dataset(X, label=label)
+        booster = flc.train(params, train, 120, valid_sets=[flc.Dataset(X, -label, train)], callbacks=callbacks)
+        return booster.model_to_string()
+
+    query = lambda env: seen.append(env.model.feature_importance("gain", iteration=1, per_output=True))  # noqa: E731
+    assert fit([query]) == fit([])
+    assert len(seen) > 50
+    np.testing.assert_array_equal(seen, [seen[0]] * len(seen))
+    assert seen[0][0, 0] > 0
+    assert seen[0][1, 0] == 0
+
+
+@pytest.mark.parametrize("importance_type", ["split", "gain"])
+def test_iteration_limits_past_the_end(importance_type):
+    X = np.random.default_rng(12).normal(size=(500, 3))
+    booster = flc.train(_params("cpu", objective="multi_regression", num_class=2), flc.Dataset(X, X[:, :2]), 3)
+    expected = booster.feature_importance(importance_type, iteration=3)
+    limit = np.iinfo(np.int32).max
+    np.testing.assert_array_equal(booster.feature_importance(importance_type, iteration=limit), expected)
+    per_output = booster.feature_importance(importance_type, iteration=limit, per_output=True)
+    np.testing.assert_allclose(per_output.sum(axis=0), expected, rtol=1e-6)
 
 
 def test_vector_leaf_falb_needs_the_leaf_weights():

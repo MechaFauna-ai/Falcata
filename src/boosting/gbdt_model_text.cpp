@@ -1900,8 +1900,8 @@ std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_ty
   if (num_iteration > 0) {
     // no start_iteration: importance always counts from iteration 0, as in LightGBM,
     // even when DumpModel/SaveModelToString start later
-    num_iteration += 0;
-    num_used_model = std::min(num_iteration * num_tree_per_iteration_, num_used_model);
+    num_used_model = static_cast<int>(
+        std::min<int64_t>(static_cast<int64_t>(num_iteration) * num_tree_per_iteration_, num_used_model));
   }
 
   std::vector<double> feature_importances(max_feature_idx_ + 1, 0.0);
@@ -1939,26 +1939,25 @@ std::vector<double> GBDT::FeatureImportancePerOutput(int num_iteration, int impo
                                                      int* out_num_outputs) const {
   CheckImportancePerOutput(importance_type);
   const bool vector_leaf = leaf_value_dim_ > 1;
-  if (vector_leaf) {
-    FlushLazyShrinkage();  // the leaves are read below: the same ones before and after a model dump, which flushes too
-  }
+  // Pending shrinkage scales all leaves of a tree alike and so does not matter here. It is not applied: a query must not
+  // change the model, and early stopping restores its best iteration from the unscaled trees.
+  // The lock keeps a concurrent FlushLazyShrinkage from rescaling the leaves meanwhile.
   std::lock_guard<std::mutex> lock(instance_mutex_);
-  size_t num_used_model = models_.size();
+  int64_t num_used_model = static_cast<int64_t>(models_.size());
   if (num_iteration > 0) {
-    num_used_model = std::min(static_cast<size_t>(num_iteration) * static_cast<size_t>(num_tree_per_iteration_),
-                              num_used_model);
+    num_used_model = std::min(static_cast<int64_t>(num_iteration) * num_tree_per_iteration_, num_used_model);
   }
   const int num_outputs = vector_leaf ? leaf_value_dim_ : num_tree_per_iteration_;
   const size_t num_features = static_cast<size_t>(max_feature_idx_ + 1);
   std::vector<double> importances(static_cast<size_t>(num_outputs) * num_features, 0.0);
-  for (size_t i = 0; i < num_used_model; ++i) {
+  for (int64_t i = 0; i < num_used_model; ++i) {
     const Tree* tree = models_[i].get();
     if (vector_leaf) {
       tree->AddSplitGainPerTarget(num_features, importances.data());
       continue;
     }
     // the trees of one iteration are stored in output order
-    double* row = importances.data() + (i % static_cast<size_t>(num_tree_per_iteration_)) * num_features;
+    double* row = importances.data() + static_cast<size_t>(i % num_tree_per_iteration_) * num_features;
     for (int split_idx = 0; split_idx < tree->num_leaves() - 1; ++split_idx) {
       const double gain = tree->split_gain(split_idx);
       if (importance_type == 1) {
