@@ -113,8 +113,9 @@ std::unique_ptr<EraMetricBase> CUDAEraMetricBase::NewTarget() const {
   return std::unique_ptr<EraMetricBase>(new CUDAEraMetricBase(config, kind_, name_[0].c_str()));
 }
 
-void CUDAEraMetricBase::InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing) {
-  EraMetricBase::InitTarget(metadata, num_data, target, allow_missing);
+void CUDAEraMetricBase::InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing,
+                                   const EraMetricBase* first) {
+  EraMetricBase::InitTarget(metadata, num_data, target, allow_missing, first);
   cuda_weights_ = (metadata.cuda_metadata() != nullptr) ? metadata.cuda_metadata()->cuda_weights() : nullptr;
   if (!masked_weights_.empty()) {
     cuda_masked_weights_.InitFromHostVector(masked_weights_);
@@ -138,7 +139,12 @@ void CUDAEraMetricBase::InitTarget(const Metadata& metadata, data_size_t num_dat
   era_block_offsets_[static_cast<size_t>(num_eras_)] = static_cast<int32_t>(block_starts.size());
   total_stats_blocks_ = static_cast<int32_t>(block_starts.size());
 
-  cuda_era_rows_.InitFromHostVector(era_rows_);
+  if (first != nullptr) {
+    cuda_era_rows_ = static_cast<const CUDAEraMetricBase*>(first)->cuda_era_rows_;
+  } else {
+    cuda_era_rows_ = std::make_shared<CUDAVector<data_size_t>>();
+    cuda_era_rows_->InitFromHostVector(*era_rows_);
+  }
   cuda_block_starts_.InitFromHostVector(block_starts);
   cuda_block_ends_.InitFromHostVector(block_ends);
   cuda_block_era_.InitFromHostVector(block_era);
@@ -147,7 +153,6 @@ void CUDAEraMetricBase::InitTarget(const Metadata& metadata, data_size_t num_dat
 
   cuda_block_partials_.Resize(static_cast<size_t>(std::max<int32_t>(1, total_stats_blocks_)) * 2);
   cuda_era_smean_.Resize(static_cast<size_t>(std::max<int32_t>(1, num_eras_)));
-  cuda_converted_scores_.Resize(static_cast<size_t>(std::max<data_size_t>(1, num_data_)));
 }
 
 std::vector<double> CUDAEraMetricBase::Eval(
@@ -161,6 +166,9 @@ std::vector<double> CUDAEraMetricBase::Eval(
   const double* vals = score;
   if (objective != nullptr) {
     if (objective->IsCUDAObjective() && objective->NeedConvertOutputCUDA()) {
+      if (cuda_converted_scores_.Size() < static_cast<size_t>(num_data_)) {
+        cuda_converted_scores_.Resize(static_cast<size_t>(num_data_));
+      }
       vals = objective->ConvertOutputCUDA(num_data_, score, cuda_converted_scores_.RawData());
     } else if (objective->DescribeOutputTransform().kind != ObjectiveFunction::OutputTransformKind::kNone) {
       // Fallback to host evaluation when the objective has an output transform without a device kernel.
@@ -172,12 +180,12 @@ std::vector<double> CUDAEraMetricBase::Eval(
   const bool has_w = (cuda_weights_ != nullptr);
   if (has_w) {
     EraMetricSumPass1Kernel<true><<<total_stats_blocks_, kStatsBlockSize>>>(
-        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_era_rows_->RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
         cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
         cuda_era_ref_row_.RawDataReadOnly(), vals, cuda_weights_, cuda_block_partials_.RawData());
   } else {
     EraMetricSumPass1Kernel<false><<<total_stats_blocks_, kStatsBlockSize>>>(
-        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_era_rows_->RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
         cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
         cuda_era_ref_row_.RawDataReadOnly(), vals, nullptr, cuda_block_partials_.RawData());
   }
@@ -202,13 +210,13 @@ std::vector<double> CUDAEraMetricBase::Eval(
 
   if (has_w) {
     EraMetricCenteredPass2Kernel<true><<<total_stats_blocks_, kStatsBlockSize>>>(
-        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_era_rows_->RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
         cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
         cuda_era_ref_row_.RawDataReadOnly(), cuda_era_smean_.RawDataReadOnly(), vals,
         cuda_y_hat_.RawDataReadOnly(), cuda_weights_, cuda_block_partials_.RawData());
   } else {
     EraMetricCenteredPass2Kernel<false><<<total_stats_blocks_, kStatsBlockSize>>>(
-        cuda_era_rows_.RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
+        cuda_era_rows_->RawDataReadOnly(), cuda_block_starts_.RawDataReadOnly(),
         cuda_block_ends_.RawDataReadOnly(), cuda_block_era_.RawDataReadOnly(),
         cuda_era_ref_row_.RawDataReadOnly(), cuda_era_smean_.RawDataReadOnly(), vals,
         cuda_y_hat_.RawDataReadOnly(), nullptr, cuda_block_partials_.RawData());

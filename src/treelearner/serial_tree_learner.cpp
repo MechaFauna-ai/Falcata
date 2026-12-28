@@ -4045,16 +4045,20 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree, const EraGradientPlanes* plane
     const int real_f = train_data_->RealFeatureIndex(inner_f);
     const double real_thresh = train_data_->RealThreshold(inner_f, best_cand.threshold_bin);
     const MissingType mt = train_data_->FeatureBinMapper(inner_f)->missing_type();
-    const int right_leaf = tree->Split(
-        best_leaf, inner_f, real_f, best_cand.threshold_bin, real_thresh,
-        best_cand.left_out, best_cand.right_out,
-        best_cand.left_count, best_cand.right_count,
-        best_cand.left_h, best_cand.right_h,
-        static_cast<float>(best_cand.pooled_gain), mt, best_cand.default_left != 0);
-    col_sampler_.SplitNode(best_leaf, right_leaf);
+    // the tree keeps the rows of each child; a candidate of a vector leaf counts only its rows with a label
+    const int new_leaf = tree->num_leaves();
     const uint32_t thresh_bin = best_cand.threshold_bin;
     data_partition_->Split(best_leaf, train_data_, inner_f, &thresh_bin, 1,
-                           best_cand.default_left != 0, right_leaf);
+                           best_cand.default_left != 0, new_leaf);
+    const data_size_t lc = data_partition_->leaf_count(best_leaf);
+    const data_size_t rc = data_partition_->leaf_count(new_leaf);
+    const int right_leaf = tree->Split(
+        best_leaf, inner_f, real_f, best_cand.threshold_bin, real_thresh,
+        best_cand.left_out, best_cand.right_out, lc, rc,
+        best_cand.left_h, best_cand.right_h,
+        static_cast<float>(best_cand.pooled_gain), mt, best_cand.default_left != 0);
+    CHECK_EQ(right_leaf, new_leaf);
+    col_sampler_.SplitNode(best_leaf, right_leaf);
 
     int8_t win_mono = 0;
     if (real_f >= 0 && real_f < static_cast<int>(config_->monotone_constraints.size())) {
@@ -4080,8 +4084,6 @@ void SerialTreeLearner::TrainEraSplit(Tree* tree, const EraGradientPlanes* plane
       right_cmax = std::min(right_cmax, mid);
     }
 
-    const data_size_t lc = data_partition_->leaf_count(best_leaf);
-    const data_size_t rc = data_partition_->leaf_count(right_leaf);
     leaves[static_cast<size_t>(best_leaf)] = CpuEraLeaf{
         cur.depth + 1, best_cand.left_g, best_cand.left_h, lc, best_cand.left_out,
         left_cmin, left_cmax, false, EraSplitCandidate{}};

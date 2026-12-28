@@ -326,6 +326,50 @@ def test_era_split_cuda_equals_cpu(mode):
     np.testing.assert_allclose(preds[1], preds[0], rtol=1e-4, atol=1e-4)
 
 
+def _node_counts(tree):
+    """Rows of every leaf, and of every split as the sum of its children, as stored in the tree."""
+    leaves, splits = {}, []
+
+    def rows(node):
+        if "leaf_index" in node:
+            leaves[node["leaf_index"]] = node["leaf_count"]
+            return node["leaf_count"]
+        total = rows(node["left_child"]) + rows(node["right_child"])
+        splits.append((node["internal_count"], total))
+        return total
+
+    return leaves, splits, rows(tree["tree_structure"])
+
+
+@pytest.mark.parametrize("objective", ["multi_regression", "era_corr"])
+@pytest.mark.parametrize("mode", ["none", *MODES])
+def test_trees_store_the_rows_of_their_nodes(device, mode, objective):
+    """Rows without any label count for no split, but they are rows of the node: TreeSHAP and refits use these counts."""
+    X, Y, era = make_data(n=900, missing=(0.0, 0.3, 0.6))
+    Y[::3] = np.nan
+    bst = train(make_params(device, mode, objective=objective), X, Y, era, rounds=3)
+    routed = bst.predict(X, pred_leaf=True).reshape(len(X), -1)
+    for it, tree in enumerate(bst.dump_model()["tree_info"]):
+        leaves, splits, total = _node_counts(tree)
+        assert total == len(X)
+        assert len(leaves) > 1
+        assert [leaves[leaf] for leaf in range(len(leaves))] == np.bincount(routed[:, it].astype(int)).tolist()
+        assert all(stored == children for stored, children in splits)
+
+
+def test_metric_without_a_usable_target_warns(device, capfd):
+    X, Y, era = make_data()
+    params = make_params(device, objective="era_corr", metric="era_corr", verbosity=0)
+    data = flc.Dataset(X, Y, era=era, params=params)
+    empty = flc.Dataset(X, np.full_like(Y, np.nan), era=era, reference=data)
+    history = {}
+    flc.train(params, data, 2, valid_sets=[data, empty], callbacks=[flc.record_evaluation(history)])
+    captured = capfd.readouterr()
+    assert (captured.out + captured.err).count("no target has an era with at least 2 labelled rows") == 1
+    assert np.isnan(history["valid_1"]["era_corr"]).all()
+    assert np.isfinite(history["training"]["era_corr"]).all()
+
+
 # ---- era_corr, era_sharpe ----------------------------------------------------------------------------------------------
 
 

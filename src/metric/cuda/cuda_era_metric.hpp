@@ -26,7 +26,8 @@ class CUDAEraMetricBase : public CUDAMetricInterface<EraMetricBase> {
 
   ~CUDAEraMetricBase() override;
 
-  void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing) override;
+  void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing,
+                  const EraMetricBase* first) override;
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override;
 
@@ -36,7 +37,7 @@ class CUDAEraMetricBase : public CUDAMetricInterface<EraMetricBase> {
  private:
   int gpu_device_id_ = -1;
   CUDAVector<label_t> cuda_masked_weights_;
-  CUDAVector<data_size_t> cuda_era_rows_;
+  std::shared_ptr<CUDAVector<data_size_t>> cuda_era_rows_;  // shared by the targets
   CUDAVector<data_size_t> cuda_block_starts_;
   CUDAVector<data_size_t> cuda_block_ends_;
   CUDAVector<int32_t> cuda_block_era_;

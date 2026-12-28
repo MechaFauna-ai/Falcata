@@ -53,7 +53,7 @@ class EraMetricBase : public Metric {
   void Init(const Metadata& metadata, data_size_t num_data) override {
     targets_.clear();
     if (num_target_ <= 1) {
-      InitTarget(metadata, num_data, 0, false);
+      InitTarget(metadata, num_data, 0, false, nullptr);
       return;
     }
     num_data_ = num_data;
@@ -64,15 +64,22 @@ class EraMetricBase : public Metric {
     }
     for (int k = 0; k < num_target_; ++k) {
       targets_.push_back(NewTarget());
-      targets_.back()->InitTarget(metadata, num_data, k, true);
+      targets_.back()->InitTarget(metadata, num_data, k, true, k > 0 ? targets_[0].get() : nullptr);
+    }
+    if (std::none_of(targets_.begin(), targets_.end(),
+                     [](const std::unique_ptr<EraMetricBase>& target) { return target->HasValidEra(); })) {
+      Log::Warning("Metric '%s': no target has an era with at least 2 labelled rows and non-constant labels, so its value "
+                   "on this dataset is NaN, which early stopping ignores.", name_[0].c_str());
     }
   }
 
   /*!
    * \brief Per-era statistics of label column ``target``
    * \param allow_missing Rows without a label (NaN) count as rows of weight 0; otherwise NaN labels are rejected
+   * \param first Another target of the same data, whose order of the rows by era is shared, or nullptr
    */
-  virtual void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing) {
+  virtual void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool allow_missing,
+                          const EraMetricBase* first) {
     num_data_ = num_data;
     const size_t label_offset = static_cast<size_t>(target) * static_cast<size_t>(num_data);
     label_ = metadata.label() + label_offset;
@@ -129,11 +136,16 @@ class EraMetricBase : public Metric {
       era_offsets_[static_cast<size_t>(e) + 1] =
           era_offsets_[static_cast<size_t>(e)] + counts[static_cast<size_t>(e)];
     }
-    era_rows_.resize(static_cast<size_t>(num_data_));
-    std::vector<data_size_t> cursor = era_offsets_;
-    for (data_size_t i = 0; i < num_data_; ++i) {
-      const size_t e = static_cast<size_t>(eras_[i]);
-      era_rows_[static_cast<size_t>(cursor[e]++)] = i;
+    if (first != nullptr) {
+      era_rows_ = first->era_rows_;
+    } else {
+      auto era_rows = std::make_shared<std::vector<data_size_t>>(static_cast<size_t>(num_data_));
+      std::vector<data_size_t> cursor = era_offsets_;
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        const size_t e = static_cast<size_t>(eras_[i]);
+        (*era_rows)[static_cast<size_t>(cursor[e]++)] = i;
+      }
+      era_rows_ = era_rows;
     }
 
     era_valid_.assign(static_cast<size_t>(num_eras_), 0u);
@@ -150,7 +162,7 @@ class EraMetricBase : public Metric {
       double y_ref = 0.0;
       bool has_pos_w = false;
       for (data_size_t p = beg; p < end; ++p) {
-        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const data_size_t row = (*era_rows_)[static_cast<size_t>(p)];
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
         if (!(w > 0.0)) continue;
         const double y = static_cast<double>(label_[row]);
@@ -167,7 +179,7 @@ class EraMetricBase : public Metric {
 
       double sum_wdy_ref = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
-        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const data_size_t row = (*era_rows_)[static_cast<size_t>(p)];
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
         if (!(w > 0.0)) continue;
         sum_wdy_ref += w * (static_cast<double>(label_[row]) - y_ref);
@@ -176,7 +188,7 @@ class EraMetricBase : public Metric {
 
       double var_acc = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
-        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const data_size_t row = (*era_rows_)[static_cast<size_t>(p)];
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
         if (!(w > 0.0)) continue;
         const double dy = static_cast<double>(label_[row]) - ym;
@@ -187,7 +199,7 @@ class EraMetricBase : public Metric {
         era_valid_[static_cast<size_t>(e)] = 1u;
         const double inv_ystd = 1.0 / ystd;
         for (data_size_t p = beg; p < end; ++p) {
-          const data_size_t row = era_rows_[static_cast<size_t>(p)];
+          const data_size_t row = (*era_rows_)[static_cast<size_t>(p)];
           y_hat_[static_cast<size_t>(row)] = (static_cast<double>(label_[row]) - ym) * inv_ystd;
         }
       }
@@ -211,7 +223,7 @@ class EraMetricBase : public Metric {
       if (objective != nullptr) objective->ConvertOutput(&score[ref_row], &s_ref);
       double sum_wds_ref = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
-        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const data_size_t row = (*era_rows_)[static_cast<size_t>(p)];
         double val = score[row];
         if (objective != nullptr) objective->ConvertOutput(&score[row], &val);
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
@@ -221,7 +233,7 @@ class EraMetricBase : public Metric {
       double sum_ds2 = 0.0;
       double sum_dsy = 0.0;
       for (data_size_t p = beg; p < end; ++p) {
-        const data_size_t row = era_rows_[static_cast<size_t>(p)];
+        const data_size_t row = (*era_rows_)[static_cast<size_t>(p)];
         double val = score[row];
         if (objective != nullptr) objective->ConvertOutput(&score[row], &val);
         const double w = (weights_ != nullptr) ? static_cast<double>(weights_[row]) : 1.0;
@@ -297,7 +309,8 @@ class EraMetricBase : public Metric {
   const data_size_t* eras_ = nullptr;
   int32_t num_eras_ = 0;
   std::vector<data_size_t> era_offsets_;
-  std::vector<data_size_t> era_rows_;
+  /*! \brief The rows ordered by era, shared by the targets */
+  std::shared_ptr<const std::vector<data_size_t>> era_rows_;
   std::vector<double> era_wsum_;
   std::vector<uint8_t> era_valid_;
   std::vector<data_size_t> era_ref_row_;
