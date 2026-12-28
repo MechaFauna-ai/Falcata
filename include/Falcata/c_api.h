@@ -8216,7 +8216,7 @@ FALCATA_C_EXPORT int FLC_FeaturePoolFromString(const char* pool_str,
  * \param num_features Number of features (> 0)
  * \param standardize Non-zero to z-score each feature (ignoring non-finite entries)
  * \param remove_mode 0 = remove majority endpoint only; 1 = remove both endpoints
- * \param device_type 0 = auto (CUDA if available, else CPU), 1 = CPU, 2 = CUDA
+ * \param device_type 0 = auto (CUDA or Metal if available, else CPU), 1 = CPU, 2 = CUDA, 3 = Metal
  * \param[out] out_keep_mult Output uint8_t buffer of length ``num_rows`` (1 = keep, 0 = remove)
  * \param[out] out_num_links Optional output count of detected Tomek link pairs
  * \param[out] out_elapsed_ms Optional output wall-clock time in milliseconds

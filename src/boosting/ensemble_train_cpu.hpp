@@ -274,6 +274,14 @@ inline bool AreMetalSharedDatasetConfigsCompatible(const Config& a, const Config
   if (a.quant_mode == std::string("fixedpoint") || b.quant_mode == std::string("fixedpoint")) {
     return false;
   }
+  auto may_use_wide = [](const Config& c) {
+    return c.wide_bynode_histograms || !c.split_select_weights.empty() ||
+           !c.always_split_variables.empty() || !c.feature_groups.empty() ||
+           !c.feature_group_weights.empty();
+  };
+  if (may_use_wide(a) || may_use_wide(b)) {
+    return false;
+  }
   return a.monotone_constraints == b.monotone_constraints &&
          a.monotone_constraints_method == b.monotone_constraints_method &&
          a.monotone_penalty == b.monotone_penalty &&

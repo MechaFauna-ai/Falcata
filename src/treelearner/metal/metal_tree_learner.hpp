@@ -21,6 +21,7 @@ namespace Falcata {
 class ScoreUpdater;
 class PiecewiseLinearTreeCPU;
 class MetalObliviousTreeTrainer;
+class MetalWideTreeLearner;
 
 #ifdef USE_METAL
 
@@ -166,6 +167,8 @@ class MetalTreeLearner : public SerialTreeLearner {
   std::vector<data_size_t> honest_fixed_struct_;
   std::vector<data_size_t> honest_fixed_est_;
   std::unique_ptr<MetalObliviousTreeTrainer> oblivious_trainer_;
+  std::unique_ptr<MetalWideTreeLearner> wide_learner_;
+  bool wide_mode_requested_ = false;
   const MetalTreeLearner* shared_dataset_src_ = nullptr;
   mutable bool last_tree_oblivious_ = false;
   mutable bool oblivious_indices_materialized_ = false;
@@ -179,7 +182,9 @@ class MetalTreeLearner : public SerialTreeLearner {
   uint32_t gpu_num_features_ = 0;
   uint32_t num_dense_gpu_features_ = 0;
   uint32_t num_sparse_gpu_features_ = 0;
+  uint32_t num_subbyte_gpu_features_ = 0;
   bool has_sparse_cols_ = false;
+  bool has_subbyte_cols_ = false;
   uint32_t f_pad_ = 0;
   uint32_t fg_count_ = 0;
   uint32_t n_pad_ = 0;

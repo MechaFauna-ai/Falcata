@@ -1652,10 +1652,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("tree_growth=%s is not yet supported with device_type=metal; use device_type=cpu, tree_growth=leaf_wise, or tree_growth=oblivious.",
                  tree_growth.c_str());
     }
-    if (!split_select_weights.empty() || !always_split_variables.empty() || !feature_groups.empty() ||
-        !feature_group_weights.empty()) {
+    if (tree_mode == std::string("vector_leaf") &&
+        (!split_select_weights.empty() || !always_split_variables.empty() ||
+         !feature_groups.empty() || !feature_group_weights.empty())) {
       Log::Fatal("split_select_weights, always_split_variables, feature_groups and feature_group_weights are not yet "
-                 "supported with device_type=metal; use device_type=cpu.");
+                 "supported with device_type=metal and tree_mode=vector_leaf; use device_type=cpu.");
     }
   }
   // linear tree learner must be serial type and run on CPU, CUDA, or Metal device

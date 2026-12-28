@@ -23,6 +23,9 @@
 #ifdef USE_CUDA
 #include <Falcata/cuda/cuda_driver_shim.hpp>
 #endif  // USE_CUDA
+#ifdef USE_METAL
+#include "../metal/metal_context.hpp"
+#endif  // USE_METAL
 
 namespace Falcata {
 
@@ -260,10 +263,19 @@ void FindTomekLinks(const float* X,
     Log::Fatal("FindTomekLinks requested device='cuda', but Falcata was built without CUDA support.");
 #endif  // USE_CUDA
   }
-  if (device_type != 0) {
-    Log::Fatal("FindTomekLinks invalid device_type %d (expected 0=auto, 1=cpu, 2=cuda)", device_type);
+  if (device_type == 3) {
+#ifdef USE_METAL
+    FindTomekLinksMetal(X, y, num_rows, num_features, standardize, remove_mode,
+                        out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
+    return;
+#else
+    Log::Fatal("FindTomekLinks requested device='metal', but Falcata was built without Metal support.");
+#endif  // USE_METAL
   }
-  // device_type == 0 (auto): use CUDA when compiled with CUDA and at least one GPU is present.
+  if (device_type != 0) {
+    Log::Fatal("FindTomekLinks invalid device_type %d (expected 0=auto, 1=cpu, 2=cuda, 3=metal)", device_type);
+  }
+  // device_type == 0 (auto): use CUDA or Metal when compiled in and a GPU is present.
 #ifdef USE_CUDA
   int device_count = 0;
   if (CudaDriverShim::MissingDriverMessage() == nullptr &&
@@ -273,6 +285,13 @@ void FindTomekLinks(const float* X,
     return;
   }
 #endif  // USE_CUDA
+#ifdef USE_METAL
+  if (metal::HasMetalDevice() && static_cast<int64_t>(num_rows) * static_cast<int64_t>(num_rows) >= 4000000LL) {
+    FindTomekLinksMetal(X, y, num_rows, num_features, standardize, remove_mode,
+                        out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
+    return;
+  }
+#endif  // USE_METAL
   FindTomekLinksCPU(X, y, num_rows, num_features, standardize, remove_mode,
                     out_keep_mult, out_num_links, out_elapsed_ms, fold_ids, out_exempt_fold);
 }
