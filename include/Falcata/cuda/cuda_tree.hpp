@@ -548,6 +548,13 @@ class CUDATree : public Tree {
     }
   }
 
+  inline void RestoreScaleSnapshot(const LeafScaleSnapshot& snap) override {
+    Tree::RestoreScaleSnapshot(snap);
+    if (is_cuda_tree_) {
+      SyncLeafOutputFromHostToCUDA();
+    }
+  }
+
   inline void AsConstantTreeVec(const std::vector<double>& vals, int count = 0) override {
     if (leaf_value_.empty()) {
       leaf_value_.resize(1);

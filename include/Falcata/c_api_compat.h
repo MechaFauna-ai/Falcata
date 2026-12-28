@@ -133,6 +133,8 @@ inline int LGBM_BoosterRefitMany(BoosterHandle handle, const int32_t* leaf_preds
 inline int LGBM_BoosterRefitManyForMat(BoosterHandle handle, const void* data, int data_type, int32_t nrow, int32_t ncol, int is_row_major, const char* predict_parameters, DatasetHandle train_data, const char* parameters, const float* targets, int32_t num_targets, BoosterHandle* out_handles) { return FLC_BoosterRefitManyForMat(handle, data, data_type, nrow, ncol, is_row_major, predict_parameters, train_data, parameters, targets, num_targets, out_handles); }
 inline int LGBM_BoosterUpdateOneIterCustom(BoosterHandle handle, const float* grad, const float* hess, int* produced_empty_tree) { return FLC_BoosterUpdateOneIterCustom(handle, grad, hess, produced_empty_tree); }
 inline int LGBM_BoosterRollbackOneIter(BoosterHandle handle) { return FLC_BoosterRollbackOneIter(handle); }
+inline int LGBM_BoosterRollbackToIteration(BoosterHandle handle, int target_iteration) { return FLC_BoosterRollbackToIteration(handle, target_iteration); }
+inline int LGBM_BoosterNeedsPrefixRollback(BoosterHandle handle, int target_iteration, int* out_needed) { return FLC_BoosterNeedsPrefixRollback(handle, target_iteration, out_needed); }
 inline int LGBM_BoosterGetCurrentIteration(BoosterHandle handle, int* out_iteration) { return FLC_BoosterGetCurrentIteration(handle, out_iteration); }
 inline int LGBM_BoosterGetOOBStopIterations(BoosterHandle handle, int capacity, int* out_len, int* out_iterations) { return FLC_BoosterGetOOBStopIterations(handle, capacity, out_len, out_iterations); }
 inline int LGBM_BoosterNumModelPerIteration(BoosterHandle handle, int* out_tree_per_iteration) { return FLC_BoosterNumModelPerIteration(handle, out_tree_per_iteration); }

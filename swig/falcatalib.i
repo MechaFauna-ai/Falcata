@@ -6,6 +6,8 @@
 /* falcatalib.i */
 %module falcatalib
 %ignore FLC_BoosterSaveModelToString;
+%ignore FLC_BoosterRollbackToIteration;
+%ignore FLC_BoosterNeedsPrefixRollback;
 %ignore FLC_BoosterGetEvalNames;
 %ignore FLC_BoosterGetFeatureNames;
 %ignore FLC_DatasetCreateFromColumnArrays;

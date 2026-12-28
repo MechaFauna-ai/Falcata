@@ -994,6 +994,9 @@ bool CompositeBoosting::TrainOneIter(const score_t*, const score_t*) {
 void CompositeBoosting::RollbackOneIter() {
   Log::Fatal("RollbackOneIter is not supported on CompositeBoosting");
 }
+void CompositeBoosting::RollbackToIteration(int) {
+  Log::Fatal("RollbackToIteration is not supported on CompositeBoosting");
+}
 int CompositeBoosting::GetCurrentIteration() const {
   return 1;
 }

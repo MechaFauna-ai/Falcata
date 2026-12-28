@@ -123,13 +123,6 @@ def _is_native_truthy(val: Any) -> bool:
     return bool(val)
 
 
-def _param_enables_nesterov(params: Dict[str, Any]) -> bool:
-    for alias in _ConfigAliases.get("nesterov"):
-        if alias in params and _is_native_truthy(params[alias]):
-            return True
-    return False
-
-
 def _param_is_fairgbm(params: Dict[str, Any]) -> bool:
     for alias in _ConfigAliases.get("objective"):
         if alias in params and str(params[alias]).strip().lower() in ("fairgbm", "fair_binary"):
@@ -147,10 +140,9 @@ def _oob_finished(boosters: List[Booster]) -> bool:
     return all(len(stops) > 0 and bool(np.all(stops > 0)) for stops in (b.oob_stop_iterations() for b in boosters))
 
 
-def _rollback_nesterov_to_best(booster: Booster, params: Dict[str, Any]) -> None:
-    if (_param_enables_nesterov(params) or _param_is_fairgbm(params)) and booster.best_iteration > 0:
-        while booster.current_iteration() > booster.best_iteration:
-            booster.rollback_one_iter()
+def _rollback_to_best_if_needed(booster: Booster) -> None:
+    if booster.best_iteration > 0 and booster._needs_prefix_rollback(booster.best_iteration):
+        booster.rollback_to_iteration(booster.best_iteration)
 
 
 def train(
@@ -532,7 +524,7 @@ def train(
     if not keep_training_booster:
         booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
     else:
-        _rollback_nesterov_to_best(booster, params)
+        _rollback_to_best_if_needed(booster)
     if compression is not None:
         from .compressor import compress as _compress  # noqa: PLC0415
 
@@ -1369,6 +1361,8 @@ def _build_cv_results_dict(
 def _run_cpp_cv_eval_loop(
     *,
     cvbooster: CVBooster,
+    fold_init_iters: List[int],
+    return_cvbooster: bool,
     params: Dict[str, Any],
     num_boost_round: int,
     callbacks_after_iter: List[Callable],
@@ -1407,8 +1401,10 @@ def _run_cpp_cv_eval_loop(
                 cb(env0)
         except callback.EarlyStopException as earlyStopException:
             cvbooster.best_iteration = earlyStopException.best_iteration + 1
-            for bst in boosters:
-                bst.best_iteration = cvbooster.best_iteration
+            for bst, init_it in zip(boosters, fold_init_iters, strict=True):
+                bst.best_iteration = init_it + cvbooster.best_iteration
+                if return_cvbooster:
+                    _rollback_to_best_if_needed(bst)
             return _build_cv_results_dict(all_means, all_stds, slot_meta, cvbooster.best_iteration)
         cur_step = 1
         if cur_step >= num_boost_round:
@@ -1550,8 +1546,10 @@ def _run_cpp_cv_eval_loop(
                 if es_cb.first_metric_only:
                     _log_info(f"Evaluated only: {slot_meta[winning_slot][1]}")
             cvbooster.best_iteration = best_iter + 1
-            for bst in boosters:
-                bst.best_iteration = cvbooster.best_iteration
+            for bst, init_it in zip(boosters, fold_init_iters, strict=True):
+                bst.best_iteration = init_it + cvbooster.best_iteration
+                if return_cvbooster:
+                    _rollback_to_best_if_needed(bst)
             n_keep = cvbooster.best_iteration
 
     return _build_cv_results_dict(all_means, all_stds, slot_meta, n_keep)
@@ -1560,6 +1558,8 @@ def _run_cpp_cv_eval_loop(
 def _try_cpp_cv_loop(
     *,
     cvbooster: CVBooster,
+    fold_init_iters: List[int],
+    return_cvbooster: bool,
     params: Dict[str, Any],
     num_boost_round: int,
     fobj: Optional[_FALCATA_CustomObjectiveFunction],
@@ -1653,6 +1653,8 @@ def _try_cpp_cv_loop(
     # Branch 2: Built-in metrics with optional record_evaluation / log_evaluation / early_stopping.
     return _run_cpp_cv_eval_loop(
         cvbooster=cvbooster,
+        fold_init_iters=fold_init_iters,
+        return_cvbooster=return_cvbooster,
         params=params,
         num_boost_round=num_boost_round,
         callbacks_after_iter=callbacks_after_iter,
@@ -2504,6 +2506,7 @@ def cv(
         shuffle=shuffle,
         eval_train_metric=eval_train_metric,
     )
+    fold_init_iters = [bst.current_iteration() for bst in cvbooster.boosters]
 
     # setup callbacks
     if callbacks is None:
@@ -2535,6 +2538,8 @@ def cv(
 
     fast_results = _try_cpp_cv_loop(
         cvbooster=cvbooster,
+        fold_init_iters=fold_init_iters,
+        return_cvbooster=return_cvbooster,
         params=params,
         num_boost_round=num_boost_round,
         fobj=fobj,
@@ -2580,9 +2585,10 @@ def cv(
                     )
             except callback.EarlyStopException as earlyStopException:
                 cvbooster.best_iteration = earlyStopException.best_iteration + 1
-                for bst in cvbooster.boosters:
-                    bst.best_iteration = cvbooster.best_iteration
-                    _rollback_nesterov_to_best(bst, params)
+                for bst, init_it in zip(cvbooster.boosters, fold_init_iters, strict=True):
+                    bst.best_iteration = init_it + cvbooster.best_iteration
+                    if return_cvbooster:
+                        _rollback_to_best_if_needed(bst)
                 for k in py_results:
                     py_results[k] = py_results[k][: cvbooster.best_iteration]
                 break

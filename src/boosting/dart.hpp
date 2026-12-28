@@ -9,6 +9,7 @@
 #include <Falcata/boosting.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -49,7 +50,11 @@ class DART: public GBDT {
             const std::vector<const Metric*>& training_metrics) override {
     GBDT::Init(config, train_data, objective_function, training_metrics);
     random_for_drop_ = Random(config_->drop_seed);
+    drop_rng_before_ = random_for_drop_;
     sum_weight_ = 0.0f;
+    dart_norm_history_.clear();
+    dart_norm_history_base_iter_ = 0;
+    has_pending_drop_ = false;
 #ifdef USE_CUDA
     InitCUDADartCaches();
 #endif  // USE_CUDA
@@ -107,10 +112,23 @@ class DART: public GBDT {
         tree_weight_.push_back(shrinkage_rate_);
         sum_weight_ += shrinkage_rate_;
       }
+      if (dart_norm_history_base_iter_ + static_cast<int>(dart_norm_history_.size()) < iter_) {
+        DartNormStep step;
+        step.rng_before = drop_rng_before_;
+        step.sum_weight_before = sum_weight_before_;
+        dart_norm_history_.push_back(std::move(step));
+      }
       return ret;
     }
     // normalize
-    Normalize();
+    const double sum_w_before = sum_weight_;
+    const double applied_dart_scale = Normalize();
+    DartNormStep step;
+    step.dropped_iters = drop_index_;
+    step.scale_factor = applied_dart_scale;
+    step.rng_before = drop_rng_before_;
+    step.sum_weight_before = sum_w_before;
+    dart_norm_history_.push_back(std::move(step));
     if (!config_->uniform_drop) {
       tree_weight_.push_back(shrinkage_rate_);
       sum_weight_ += shrinkage_rate_;
@@ -138,8 +156,250 @@ class DART: public GBDT {
     return false;
   }
 
+  bool HasPrefixTreeRescaling(int target_iteration) const override {
+    if (GBDT::HasPrefixTreeRescaling(target_iteration)) {
+      return true;
+    }
+    if (target_iteration < 0 || num_tree_per_iteration_ <= 0) {
+      return false;
+    }
+    const int cur_total_iter = GetCurrentIteration();
+    if (target_iteration >= cur_total_iter || target_iteration < num_init_iteration_) {
+      return false;
+    }
+    const int new_iter = target_iteration - num_init_iteration_;
+    const size_t hist_start =
+        (new_iter > dart_norm_history_base_iter_) ? static_cast<size_t>(new_iter - dart_norm_history_base_iter_) : 0;
+    for (size_t it = hist_start; it < dart_norm_history_.size(); ++it) {
+      const auto& step = dart_norm_history_[it];
+      if (step.scale_factor != 1.0 && !step.dropped_iters.empty()) {
+        for (int d : step.dropped_iters) {
+          if (d < target_iteration) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  bool ComputeExtraPrefixScale(size_t start_model, size_t end_model,
+                               std::vector<double>* out_scales) const override {
+    if (start_model != 0 || num_tree_per_iteration_ <= 0 || dart_norm_history_.empty()) {
+      return false;
+    }
+    const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+    const int end_iter = static_cast<int>(end_model / per_iter);
+    const int cur_total_iter = GetCurrentIteration();
+    if (end_iter >= cur_total_iter || end_iter < num_init_iteration_) {
+      return false;
+    }
+    const int new_iter = end_iter - num_init_iteration_;
+    const size_t hist_start =
+        (new_iter > dart_norm_history_base_iter_) ? static_cast<size_t>(new_iter - dart_norm_history_base_iter_) : 0;
+    std::vector<double> log_undo(static_cast<size_t>(end_iter), 0.0);
+    bool any = false;
+    for (size_t it = hist_start; it < dart_norm_history_.size(); ++it) {
+      const auto& step = dart_norm_history_[it];
+      if (step.scale_factor > 0.0 && step.scale_factor != 1.0 && !step.dropped_iters.empty()) {
+        const double neg_log = -std::log(step.scale_factor);
+        for (int d : step.dropped_iters) {
+          if (d >= 0 && d < end_iter) {
+            log_undo[static_cast<size_t>(d)] += neg_log;
+            any = true;
+          }
+        }
+      }
+    }
+    if (!any) {
+      return false;
+    }
+    out_scales->assign(end_model, 1.0);
+    for (int d = 0; d < end_iter; ++d) {
+      if (log_undo[static_cast<size_t>(d)] != 0.0) {
+        const double factor = std::exp(log_undo[static_cast<size_t>(d)]);
+        for (size_t c = 0; c < per_iter; ++c) {
+          (*out_scales)[static_cast<size_t>(d) * per_iter + c] = factor;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool HasPendingDartDrop() const override {
+    return has_pending_drop_;
+  }
+
+  void RestorePendingDartDropModels() override {
+    if (!has_pending_drop_) {
+      return;
+    }
+#ifdef USE_CUDA
+    struct ScopedDartPendingDropCUDAGuard {
+      int prev_dev = -1;
+      bool switched = false;
+      explicit ScopedDartPendingDropCUDAGuard(int target_dev) {
+        int cur = -1;
+        if (cudaGetDevice(&cur) == cudaSuccess) {
+          prev_dev = cur;
+        }
+        if (cur != target_dev) {
+          CUDASUCCESS_OR_FATAL(cudaSetDevice(target_dev));
+          switched = true;
+        }
+      }
+      ~ScopedDartPendingDropCUDAGuard() noexcept {
+        if (switched && prev_dev >= 0) {
+          (void)cudaSetDevice(prev_dev);
+        }
+      }
+    };
+    std::unique_ptr<ScopedDartPendingDropCUDAGuard> cuda_guard;
+    for (auto i : drop_index_) {
+      const size_t base = static_cast<size_t>(i) * static_cast<size_t>(num_tree_per_iteration_);
+      if (base < models_.size() && models_[base]->is_cuda_tree()) {
+        cuda_guard.reset(new ScopedDartPendingDropCUDAGuard(cuda_device_id_));
+        break;
+      }
+    }
+#endif  // USE_CUDA
+    for (auto i : drop_index_) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        const size_t curr_tree = static_cast<size_t>(i) * static_cast<size_t>(num_tree_per_iteration_) +
+                                 static_cast<size_t>(cur_tree_id);
+        if (curr_tree < models_.size()) {
+          models_[curr_tree]->Shrinkage(-1.0);
+        }
+      }
+    }
+    if (!drop_index_.empty()) {
+      InvalidateFlatForest();
+    }
+    drop_index_.clear();
+    has_pending_drop_ = false;
+    is_update_score_cur_iter_ = false;
+  }
+
+  bool HasLastIterDartNormalization() const override {
+    return !dart_norm_history_.empty() &&
+           dart_norm_history_base_iter_ + static_cast<int>(dart_norm_history_.size()) == iter_ &&
+           dart_norm_history_.back().scale_factor != 1.0 && !dart_norm_history_.back().dropped_iters.empty();
+  }
+
+  void ReverseDartNormalizationForPrefix(int target_iteration) override {
+    const int new_iter_int = target_iteration - num_init_iteration_;
+    const size_t new_iter = static_cast<size_t>(new_iter_int);
+    const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+    const size_t hist_start =
+        (new_iter_int > dart_norm_history_base_iter_)
+            ? static_cast<size_t>(new_iter_int - dart_norm_history_base_iter_)
+            : 0;
+    std::vector<double> log_undo(static_cast<size_t>(target_iteration), 0.0);
+    bool any_undo = false;
+    for (size_t it = hist_start; it < dart_norm_history_.size(); ++it) {
+      const auto& step = dart_norm_history_[it];
+      if (step.scale_factor > 0.0 && step.scale_factor != 1.0 && !step.dropped_iters.empty()) {
+        const double neg_log = -std::log(step.scale_factor);
+        for (int d : step.dropped_iters) {
+          if (d >= 0 && d < target_iteration) {
+            log_undo[static_cast<size_t>(d)] += neg_log;
+            any_undo = true;
+          }
+        }
+      }
+    }
+    if (any_undo) {
+#ifdef USE_CUDA
+      struct ScopedDartCUDADeviceGuard {
+        int prev_dev = -1;
+        bool switched = false;
+        explicit ScopedDartCUDADeviceGuard(int target_dev) {
+          int cur = -1;
+          if (cudaGetDevice(&cur) == cudaSuccess) {
+            prev_dev = cur;
+          }
+          if (cur != target_dev) {
+            CUDASUCCESS_OR_FATAL(cudaSetDevice(target_dev));
+            switched = true;
+          }
+        }
+        ~ScopedDartCUDADeviceGuard() noexcept {
+          if (switched && prev_dev >= 0) {
+            (void)cudaSetDevice(prev_dev);
+          }
+        }
+      };
+      std::unique_ptr<ScopedDartCUDADeviceGuard> cuda_guard;
+      for (int d = 0; d < target_iteration; ++d) {
+        if (log_undo[static_cast<size_t>(d)] != 0.0 &&
+            models_[static_cast<size_t>(d) * per_iter]->is_cuda_tree()) {
+          cuda_guard.reset(new ScopedDartCUDADeviceGuard(cuda_device_id_));
+          break;
+        }
+      }
+#endif  // USE_CUDA
+      for (int d = 0; d < target_iteration; ++d) {
+        if (log_undo[static_cast<size_t>(d)] != 0.0) {
+          const double factor = std::exp(log_undo[static_cast<size_t>(d)]);
+          for (size_t c = 0; c < per_iter; ++c) {
+            models_[static_cast<size_t>(d) * per_iter + c]->Shrinkage(factor);
+          }
+          if (config_ != nullptr && !config_->uniform_drop && d >= num_init_iteration_) {
+            const size_t tw_idx = static_cast<size_t>(d - num_init_iteration_);
+            if (tw_idx < tree_weight_.size()) {
+              tree_weight_[tw_idx] *= factor;
+            }
+          }
+        }
+      }
+    }
+    bool restored_sum_weight = false;
+    if (new_iter_int >= dart_norm_history_base_iter_ && hist_start < dart_norm_history_.size()) {
+      random_for_drop_ = dart_norm_history_[hist_start].rng_before;
+      sum_weight_ = dart_norm_history_[hist_start].sum_weight_before;
+      restored_sum_weight = true;
+      dart_norm_history_.resize(hist_start);
+    } else if (new_iter_int < dart_norm_history_base_iter_) {
+      dart_norm_history_.clear();
+      dart_norm_history_base_iter_ = new_iter_int;
+    }
+    if (config_ != nullptr && !config_->uniform_drop) {
+      if (tree_weight_.size() > new_iter) {
+        tree_weight_.resize(new_iter);
+      }
+      if (!restored_sum_weight) {
+        double recomputed_sum = 0.0;
+        for (double w : tree_weight_) {
+          recomputed_sum += w;
+        }
+        sum_weight_ = recomputed_sum;
+      }
+    }
+  }
+
   void RollbackOneIter() override {
+    if (iter_ <= 0) {
+      return;
+    }
+    if (has_pending_drop_) {
+      RestoreDroppedTrees();
+      is_update_score_cur_iter_ = false;
+    }
+    if (HasLastIterDartNormalization()) {
+      RollbackToIteration(GetCurrentIteration() - 1);
+      return;
+    }
     GBDT::RollbackOneIter();
+    if (iter_ >= dart_norm_history_base_iter_) {
+      const size_t hist_idx = static_cast<size_t>(iter_ - dart_norm_history_base_iter_);
+      if (dart_norm_history_.size() > hist_idx) {
+        random_for_drop_ = dart_norm_history_[hist_idx].rng_before;
+        dart_norm_history_.resize(hist_idx);
+      }
+    } else {
+      dart_norm_history_.clear();
+      dart_norm_history_base_iter_ = iter_;
+    }
     if (!config_->uniform_drop && tree_weight_.size() > static_cast<size_t>(iter_)) {
       while (tree_weight_.size() > static_cast<size_t>(iter_)) {
         sum_weight_ -= tree_weight_.back();
@@ -154,8 +414,27 @@ class DART: public GBDT {
 #endif  // USE_CUDA
   }
 
+  void RollbackToIteration(int target_iteration) override {
+    ValidateRollbackPrerequisites(target_iteration);
+    const int cur_total_iter = GetCurrentIteration();
+    if (target_iteration >= cur_total_iter) {
+      return;
+    }
+    if (has_pending_drop_) {
+      RestoreDroppedTrees();
+      is_update_score_cur_iter_ = false;
+    }
+    ReverseDartNormalizationForPrefix(target_iteration);
+    GBDT::RollbackToIteration(target_iteration);
+#ifdef USE_CUDA
+    InvalidateCUDADartCachesFrom(models_.size());
+#endif  // USE_CUDA
+  }
+
   void ShuffleModels(int start_iter, int end_iter) override {
     GBDT::ShuffleModels(start_iter, end_iter);
+    dart_norm_history_.clear();
+    dart_norm_history_base_iter_ = iter_;
 #ifdef USE_CUDA
     ResetCUDADartCaches();
 #endif  // USE_CUDA
@@ -163,19 +442,30 @@ class DART: public GBDT {
 
   void MergeFrom(const Falcata::Boosting* other) override {
     GBDT::MergeFrom(other);
+    dart_norm_history_.clear();
+    dart_norm_history_base_iter_ = iter_;
 #ifdef USE_CUDA
     ResetCUDADartCaches();
 #endif  // USE_CUDA
   }
 
  protected:
+  void OnRefitClearHistory() override {
+    dart_norm_history_.clear();
+    dart_norm_history_base_iter_ = iter_;
+  }
+
   void OnFirstIterRollback() override {
     if (config_ != nullptr) {
       random_for_drop_ = Random(config_->drop_seed);
+      drop_rng_before_ = random_for_drop_;
     }
     sum_weight_ = 0.0f;
     tree_weight_.clear();
     drop_index_.clear();
+    dart_norm_history_.clear();
+    dart_norm_history_base_iter_ = 0;
+    has_pending_drop_ = false;
     is_update_score_cur_iter_ = false;
   }
 
@@ -183,6 +473,8 @@ class DART: public GBDT {
   * \brief select dropped tree indices and compute shrinkage_rate_ for this iteration
   */
   void SelectDroppedTrees() {
+    drop_rng_before_ = random_for_drop_;
+    sum_weight_before_ = sum_weight_;
     drop_index_.clear();
     bool is_skip = random_for_drop_.NextFloat() < config_->skip_drop;
     // select dropping tree indices based on drop_rate and tree weights
@@ -241,6 +533,7 @@ class DART: public GBDT {
     ApplyDroppedTreesToTrainScore();
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
+      has_pending_drop_ = true;
     }
   }
   /*! \brief undo DroppingTrees: give each dropped tree its weight back and add it to the training score again */
@@ -256,6 +549,7 @@ class DART: public GBDT {
       InvalidateFlatForest();
     }
     drop_index_.clear();
+    has_pending_drop_ = false;
   }
   /*!
   * \brief normalize dropped trees
@@ -267,8 +561,12 @@ class DART: public GBDT {
   *               -> normalize for train data
   *       end with tree weight = (k / (k + 1)) * old_weight
   */
-  void Normalize() {
+  double Normalize() {
     double k = static_cast<double>(drop_index_.size());
+    if (drop_index_.empty()) {
+      return 1.0;
+    }
+    double applied_scale = 1.0;
     if (!config_->xgboost_dart_mode) {
       for (auto i : drop_index_) {
         for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -288,6 +586,7 @@ class DART: public GBDT {
         }
       }
       ApplyDroppedTreesToTrainScore();
+      applied_scale = k / (k + 1.0);
     } else {
       for (auto i : drop_index_) {
         for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -307,10 +606,13 @@ class DART: public GBDT {
         }
       }
       ApplyDroppedTreesToTrainScore();
+      applied_scale = k / (k + config_->learning_rate);
     }
     if (!drop_index_.empty()) {
       InvalidateFlatForest();
     }
+    has_pending_drop_ = false;
+    return applied_scale;
   }
 
   void UpdateScore(const Tree* tree, const int cur_tree_id) override {
@@ -483,6 +785,20 @@ class DART: public GBDT {
   }
 #endif  // USE_CUDA
 
+  /*! \brief Per-iteration DART normalization history for exact RollbackToIteration / Clone prefix restoration. */
+  struct DartNormStep {
+    std::vector<int> dropped_iters;
+    double scale_factor = 1.0;
+    Random rng_before;
+    double sum_weight_before = 0.0;
+  };
+  std::vector<DartNormStep> dart_norm_history_;
+  /*! \brief iter_ index corresponding to dart_norm_history_[0] (updated after ShuffleModels/MergeFrom/Refit). */
+  int dart_norm_history_base_iter_ = 0;
+  /*! \brief RNG state captured at the start of SelectDroppedTrees() for the current iteration. */
+  Random drop_rng_before_;
+  /*! \brief sum_weight_ captured at the start of SelectDroppedTrees() for exact rollback under xgboost_dart_mode. */
+  double sum_weight_before_ = 0.0;
   /*! \brief The weights of all trees, used to choose drop trees */
   std::vector<double> tree_weight_;
   /*! \brief sum weights of all trees */
@@ -493,6 +809,8 @@ class DART: public GBDT {
   Random random_for_drop_;
   /*! \brief Flag that the score is update on current iter or not*/
   bool is_update_score_cur_iter_ = false;
+  /*! \brief True between DroppingTrees() and RestoreDroppedTrees()/Normalize() while drop_index_ trees are negated. */
+  bool has_pending_drop_ = false;
 
  private:
 #ifdef USE_CUDA

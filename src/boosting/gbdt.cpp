@@ -1796,12 +1796,17 @@ void GBDT::FlushLazyShrinkage() const {
   if (!has_pending_lazy_shrink_.load(std::memory_order_acquire)) {
     return;
   }
+  MaterializeTreeScales();
+}
+
+void GBDT::MaterializeTreeScales() const {
   std::lock_guard<std::mutex> lock(instance_mutex_);
   if (!has_pending_lazy_shrink_.load(std::memory_order_relaxed)) {
     return;
   }
   const size_t n_models = models_.size();
   CHECK_EQ(tree_birth_log_scale_.size(), n_models);
+  CHECK_EQ(tree_materialized_scale_.size(), n_models);
   const int num_outputs = NumOutputPerIteration();
   #ifdef USE_CUDA
   bool has_cuda_tree = false;
@@ -1816,39 +1821,50 @@ void GBDT::FlushLazyShrinkage() const {
     cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
   }
   #endif  // USE_CUDA
-  if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
-    RecomputeNesterovTreeWeights();
-  }
-  const bool has_nesterov_scales =
-      !nesterov_tree_w_.empty() && nesterov_tree_w_.size() == n_models &&
-      nesterov_tree_applied_w_.size() == n_models;
+  std::vector<double> desired_nesterov_w;
+  const bool has_nesterov_weights = ComputeDesiredNesterovWeights(n_models, &desired_nesterov_w);
   for (size_t i = 0; i < n_models; ++i) {
-    double ratio = 1.0;
+    double desired_scale = 1.0;
     const double log_ratio = lazy_log_scale_ - tree_birth_log_scale_[i];
     if (log_ratio != 0.0) {
       if (log_ratio > 709.0) {
         Log::Fatal("Lazy model_shrink_rate materialization overflow (log_ratio=%g).", log_ratio);
       }
-      ratio *= std::exp(log_ratio);
+      desired_scale *= std::exp(log_ratio);
     }
-    if (has_nesterov_scales && nesterov_tree_w_[i] != nesterov_tree_applied_w_[i]) {
-      CHECK_GT(nesterov_tree_applied_w_[i], 0.0);
-      ratio *= (nesterov_tree_w_[i] / nesterov_tree_applied_w_[i]);
-      nesterov_tree_applied_w_[i] = nesterov_tree_w_[i];
+    if (has_nesterov_weights && i < desired_nesterov_w.size()) {
+      desired_scale *= desired_nesterov_w[i];
     }
-    if (std::fabs(ratio - 1.0) > 1e-15) {
-      models_[i]->Shrinkage(ratio);
-      if (vector_leaf_mode_) {
-        if (i == 0) {
-          RestoreVectorLeafLazyBias(models_[i].get(), ratio);
+    const double cur_scale = tree_materialized_scale_[i];
+    if (std::fabs(desired_scale - cur_scale) > 1e-15 * std::max(1.0, std::fabs(desired_scale))) {
+      const bool has_snap = (i < tree_unscaled_snapshots_.size() && tree_unscaled_snapshots_[i] != nullptr);
+      if (!has_snap) {
+        if (tree_unscaled_snapshots_.size() < n_models) {
+          tree_unscaled_snapshots_.resize(n_models);
         }
-      } else if (i < static_cast<size_t>(num_outputs) &&
-                 i < boost_from_average_bias_.size()) {
-        const double bias = boost_from_average_bias_[i];
-        if (std::fabs(bias) > kEpsilon) {
-          models_[i]->AddBias(bias * (1.0 - ratio));
+        tree_unscaled_snapshots_[i].reset(new Tree::LeafScaleSnapshot(models_[i]->CaptureScaleSnapshot()));
+      } else {
+        models_[i]->RestoreScaleSnapshot(*tree_unscaled_snapshots_[i]);
+      }
+      if (std::fabs(desired_scale - 1.0) > 1e-15) {
+        models_[i]->Shrinkage(desired_scale);
+        if (vector_leaf_mode_) {
+          if (i == 0) {
+            RestoreVectorLeafLazyBias(models_[i].get(), desired_scale);
+          }
+        } else if (i < static_cast<size_t>(num_outputs) &&
+                   i < boost_from_average_bias_.size()) {
+          const double bias = boost_from_average_bias_[i];
+          if (std::fabs(bias) > kEpsilon) {
+            models_[i]->AddBias(bias * (1.0 - desired_scale));
+          }
         }
       }
+      tree_materialized_scale_[i] = desired_scale;
+    }
+    if (nesterov_initialized_ && i >= nesterov_start_model_idx_ &&
+        i < nesterov_tree_applied_w_.size() && i < desired_nesterov_w.size()) {
+      nesterov_tree_applied_w_[i] = desired_nesterov_w[i];
     }
   }
   #ifdef USE_CUDA
@@ -1856,8 +1872,6 @@ void GBDT::FlushLazyShrinkage() const {
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
   #endif  // USE_CUDA
-  tree_birth_log_scale_.assign(n_models, 0.0);
-  lazy_log_scale_ = 0.0;
   has_pending_lazy_shrink_.store(false, std::memory_order_release);
 }
 
@@ -1919,8 +1933,7 @@ void GBDT::InitNesterovBuffers() {
   nesterov_initialized_ = true;
 }
 
-void GBDT::ResetNesterovState() {
-  FlushLazyShrinkage();
+void GBDT::ClearActiveNesterovStateNoFlush() {
   nesterov_initialized_ = false;
   nesterov_use_lookahead_for_grad_ = false;
   nesterov_k_ = 0;
@@ -1940,6 +1953,157 @@ void GBDT::ResetNesterovState() {
   #ifdef USE_CUDA
   nesterov_raw_grad_cuda_.Clear();
   #endif  // USE_CUDA
+}
+
+void GBDT::ResetNesterovState() {
+  FlushLazyShrinkage();
+  ClearActiveNesterovStateNoFlush();
+}
+
+void GBDT::ArchiveAndResetNesterovState() {
+  FlushLazyShrinkage();
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
+      models_.size() > nesterov_start_model_idx_ &&
+      nesterov_tree_applied_w_.size() == models_.size()) {
+    CompletedNesterovPhase phase;
+    phase.start_model_idx = nesterov_start_model_idx_;
+    phase.end_model_idx = models_.size();
+    phase.iter_betas = nesterov_iter_betas_;
+    phase.iter_ks = nesterov_iter_ks_;
+    phase.applied_w.assign(
+        nesterov_tree_applied_w_.begin() + static_cast<ptrdiff_t>(nesterov_start_model_idx_),
+        nesterov_tree_applied_w_.end());
+    completed_nesterov_phases_.push_back(std::move(phase));
+  }
+  ClearActiveNesterovStateNoFlush();
+}
+
+bool GBDT::ComputeDesiredNesterovWeights(size_t end_model,
+                                         std::vector<double>* out_target_w) const {
+  const size_t n_models = models_.size();
+  const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+  CHECK_LE(end_model, n_models);
+  out_target_w->assign(end_model, 1.0);
+  if (end_model == 0 || per_iter == 0) {
+    return false;
+  }
+  bool any_non_unit = false;
+  // 1. Completed Nesterov phases.
+  for (const auto& phase : completed_nesterov_phases_) {
+    if (phase.start_model_idx >= end_model) {
+      continue;
+    }
+    if (phase.end_model_idx <= end_model) {
+      for (size_t idx = phase.start_model_idx; idx < phase.end_model_idx; ++idx) {
+        const double w = phase.applied_w[idx - phase.start_model_idx];
+        (*out_target_w)[idx] = w;
+        if (w != 1.0) {
+          any_non_unit = true;
+        }
+      }
+    } else {
+      const size_t end_nest_iters = (end_model - phase.start_model_idx) / per_iter;
+      CHECK_LE(end_nest_iters, phase.iter_betas.size());
+      double w_next = 1.0;
+      for (size_t step = end_nest_iters; step-- > 0;) {
+        const double w_cur =
+            (step == end_nest_iters - 1) ? 1.0 : (1.0 + phase.iter_betas[step] * w_next);
+        w_next = w_cur;
+        const size_t base = phase.start_model_idx + step * per_iter;
+        for (size_t c = 0; c < per_iter && base + c < end_model; ++c) {
+          const size_t idx = base + c;
+          (*out_target_w)[idx] = w_cur;
+          if (w_cur != 1.0) {
+            any_non_unit = true;
+          }
+        }
+      }
+    }
+  }
+  // 2. Active Nesterov phase.
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
+    RecomputeNesterovTreeWeights();
+  }
+  const bool has_active_nesterov =
+      nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
+      nesterov_tree_w_.size() == n_models;
+  if (has_active_nesterov && end_model > nesterov_start_model_idx_) {
+    if (end_model == n_models) {
+      for (size_t idx = nesterov_start_model_idx_; idx < end_model; ++idx) {
+        const double w = nesterov_tree_w_[idx];
+        (*out_target_w)[idx] = w;
+        if (w != 1.0) {
+          any_non_unit = true;
+        }
+      }
+    } else {
+      const size_t end_nest_iters = (end_model - nesterov_start_model_idx_) / per_iter;
+      CHECK_LE(end_nest_iters, nesterov_iter_betas_.size());
+      double w_next = 1.0;
+      for (size_t step = end_nest_iters; step-- > 0;) {
+        const double w_cur =
+            (step == end_nest_iters - 1) ? 1.0 : (1.0 + nesterov_iter_betas_[step] * w_next);
+        w_next = w_cur;
+        const size_t base = nesterov_start_model_idx_ + step * per_iter;
+        for (size_t c = 0; c < per_iter && base + c < end_model; ++c) {
+          const size_t idx = base + c;
+          (*out_target_w)[idx] = w_cur;
+          if (w_cur != 1.0) {
+            any_non_unit = true;
+          }
+        }
+      }
+    }
+  }
+  return any_non_unit;
+}
+
+void GBDT::RebuildNesterovBaselineBuffers() {
+  if (train_data_ == nullptr) {
+    return;
+  }
+  #ifdef USE_CUDA
+  std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+  if (config_ != nullptr && config_->device_type == std::string("cuda")) {
+    cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+    RestoreTrainOriginalColumnView();
+  }
+  #endif  // USE_CUDA
+  const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+  const size_t init_start = static_cast<size_t>(num_init_iteration_) * per_iter;
+  nesterov_f0_train_ = CreateScoreUpdater(train_data_, boosting_on_gpu_);
+  nesterov_g_train_ = CreateScoreUpdater(train_data_, boosting_on_gpu_);
+  nesterov_f_prev_train_ = CreateScoreUpdater(train_data_, boosting_on_gpu_);
+  const Dataset* orig_train_data = nesterov_f0_train_->data();
+  for (size_t i = init_start; i < nesterov_start_model_idx_ && i < models_.size(); ++i) {
+    const int birth_iter = static_cast<int>(i / per_iter) - num_init_iteration_;
+    const Dataset* birth_view = FeatureViewForIteration(birth_iter);
+    if (birth_view != orig_train_data) {
+      nesterov_f0_train_->SetData(birth_view);
+    }
+    nesterov_f0_train_->AddScore(models_[i].get(), static_cast<int>(i % per_iter));
+    if (birth_view != orig_train_data) {
+      nesterov_f0_train_->SetData(orig_train_data);
+    }
+  }
+  const bool valid_on_cuda = objective_function_ != nullptr && objective_function_->IsCUDAObjective();
+  nesterov_f0_valid_.clear();
+  nesterov_g_valid_.clear();
+  nesterov_f_prev_valid_.clear();
+  nesterov_f0_valid_.reserve(valid_score_updater_.size());
+  nesterov_g_valid_.reserve(valid_score_updater_.size());
+  nesterov_f_prev_valid_.reserve(valid_score_updater_.size());
+  for (const auto& valid_updater : valid_score_updater_) {
+    auto f0_val = CreateScoreUpdater(valid_updater->data(), valid_on_cuda);
+    auto g_val = CreateScoreUpdater(valid_updater->data(), valid_on_cuda);
+    auto f_prev_val = CreateScoreUpdater(valid_updater->data(), valid_on_cuda);
+    for (size_t i = init_start; i < nesterov_start_model_idx_ && i < models_.size(); ++i) {
+      f0_val->AddScore(models_[i].get(), static_cast<int>(i % per_iter));
+    }
+    nesterov_f0_valid_.push_back(std::move(f0_val));
+    nesterov_g_valid_.push_back(std::move(g_val));
+    nesterov_f_prev_valid_.push_back(std::move(f_prev_val));
+  }
 }
 
 void GBDT::RecomputeNesterovTreeWeights() const {
@@ -1983,6 +2147,7 @@ void GBDT::RescoreNesterovAfterRollback() {
   std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
   if (config_ != nullptr && config_->device_type == std::string("cuda")) {
     cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+    RestoreTrainOriginalColumnView();
   }
   #endif  // USE_CUDA
   RecomputeNesterovTreeWeights();
@@ -1990,32 +2155,81 @@ void GBDT::RescoreNesterovAfterRollback() {
   const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
   const int num_outputs = NumOutputPerIteration();
   auto rescore_pair = [&](ScoreUpdater* f_up, const ScoreUpdater* f0_up,
-                          ScoreUpdater* g_up, ScoreUpdater* f_prev_up) {
+                          ScoreUpdater* g_up, ScoreUpdater* f_prev_up, bool use_views) {
     if (f0_up != nullptr) {
       f_up->CopyFrom(*f0_up);
     } else {
       f_up->ResetToInitScore();
     }
+    const Dataset* orig_data = f_up->data();
     // Score ONLY trees grown during the current Nesterov phase (f0 already contains init_score + pre-Nesterov trees)
     for (size_t i = nesterov_start_model_idx_; i < n_models; ++i) {
       const int c = static_cast<int>(i % per_iter);
+      const Dataset* birth_view = orig_data;
+      if (use_views) {
+        const int birth_iter = static_cast<int>(i / per_iter) - num_init_iteration_;
+        if (birth_iter >= 0) {
+          birth_view = FeatureViewForIteration(birth_iter);
+        }
+      }
+      if (birth_view != orig_data) {
+        f_up->SetData(birth_view);
+      }
       f_up->AddScore(models_[i].get(), c);
+      if (birth_view != orig_data) {
+        f_up->SetData(orig_data);
+      }
     }
     if (g_up != nullptr) {
       g_up->CopyFrom(*f_up);
+      const Dataset* orig_g_data = g_up->data();
       if (nesterov_tree_v_.size() == n_models && nesterov_tree_w_.size() == n_models) {
         for (size_t i = nesterov_start_model_idx_; i < n_models; ++i) {
           const double dw = nesterov_tree_v_[i] - nesterov_tree_w_[i];
           if (std::fabs(dw) > kEpsilon && nesterov_tree_applied_w_[i] > 0.0) {
-            const double factor = dw / nesterov_tree_applied_w_[i];
             const int c = static_cast<int>(i % per_iter);
-            models_[i]->Shrinkage(factor);
+            const Dataset* birth_view = orig_g_data;
+            if (use_views) {
+              const int birth_iter = static_cast<int>(i / per_iter) - num_init_iteration_;
+              if (birth_iter >= 0) {
+                birth_view = FeatureViewForIteration(birth_iter);
+              }
+            }
+            const bool has_snap = (i < tree_unscaled_snapshots_.size() && tree_unscaled_snapshots_[i] != nullptr);
+            Tree::LeafScaleSnapshot saved_cur;
+            double bias_scale = 0.0;
+            if (has_snap) {
+              saved_cur = models_[i]->CaptureScaleSnapshot();
+              models_[i]->RestoreScaleSnapshot(*tree_unscaled_snapshots_[i]);
+              models_[i]->Shrinkage(dw);
+              bias_scale = dw;
+            } else {
+              const double factor = dw / nesterov_tree_applied_w_[i];
+              saved_cur = models_[i]->CaptureScaleSnapshot();
+              models_[i]->Shrinkage(factor);
+              bias_scale = factor;
+            }
+            if (birth_view != orig_g_data) {
+              g_up->SetData(birth_view);
+            }
             g_up->AddScore(models_[i].get(), c);
-            models_[i]->Shrinkage(1.0 / factor);
-            if (i < static_cast<size_t>(num_outputs) && i < boost_from_average_bias_.size()) {
+            if (birth_view != orig_g_data) {
+              g_up->SetData(orig_g_data);
+            }
+            models_[i]->RestoreScaleSnapshot(saved_cur);
+            if (vector_leaf_mode_) {
+              if (i == 0) {
+                for (size_t k = 0; k < boost_from_average_bias_.size(); ++k) {
+                  const double bias = boost_from_average_bias_[k];
+                  if (std::fabs(bias) > kEpsilon) {
+                    g_up->AddScore(-bias_scale * bias, static_cast<int>(k));
+                  }
+                }
+              }
+            } else if (i < static_cast<size_t>(num_outputs) && i < boost_from_average_bias_.size()) {
               const double bias = boost_from_average_bias_[i];
               if (std::fabs(bias) > kEpsilon) {
-                g_up->AddScore(-factor * bias, c);
+                g_up->AddScore(-bias_scale * bias, c);
               }
             }
           }
@@ -2028,13 +2242,13 @@ void GBDT::RescoreNesterovAfterRollback() {
   };
   if (train_score_updater_ != nullptr) {
     rescore_pair(train_score_updater_.get(), nesterov_f0_train_.get(),
-                 nesterov_g_train_.get(), nesterov_f_prev_train_.get());
+                 nesterov_g_train_.get(), nesterov_f_prev_train_.get(), /*use_views=*/true);
   }
   for (size_t v = 0; v < valid_score_updater_.size(); ++v) {
     const ScoreUpdater* f0_v = (v < nesterov_f0_valid_.size()) ? nesterov_f0_valid_[v].get() : nullptr;
     ScoreUpdater* g_v = (v < nesterov_g_valid_.size()) ? nesterov_g_valid_[v].get() : nullptr;
     ScoreUpdater* fp_v = (v < nesterov_f_prev_valid_.size()) ? nesterov_f_prev_valid_[v].get() : nullptr;
-    rescore_pair(valid_score_updater_[v].get(), f0_v, g_v, fp_v);
+    rescore_pair(valid_score_updater_[v].get(), f0_v, g_v, fp_v, /*use_views=*/false);
   }
 }
 
@@ -2093,6 +2307,8 @@ void GBDT::ApplyAffineToOutput(double scale, double bias) {
     }
   }
   InvalidateFlatForest();
+  ResetLazyShrinkage();
+  shrink_factors_.clear();
 }
 
 double GBDT::ApplyModelShrinkage() {
@@ -2343,6 +2559,9 @@ void GBDT::RefitTrees(
   FinalizeRefitTrees(num_iterations);
   InvalidateFlatForest();
   SyncCEGBUsedFeaturesFromModels(false);
+  ResetLazyShrinkage();
+  shrink_factors_.clear();
+  OnRefitClearHistory();
 }
 
 void GBDT::SyncCEGBUsedFeaturesFromModels(bool reset_existing) {
@@ -3978,6 +4197,11 @@ void GBDT::RollbackOneIter() {
   if (iter_ <= 0) {
     return;
   }
+  if (!completed_nesterov_phases_.empty() &&
+      completed_nesterov_phases_.back().end_model_idx >= models_.size()) {
+    RollbackToIteration(GetCurrentIteration() - 1);
+    return;
+  }
   if (nesterov_initialized_ && !nesterov_iter_betas_.empty() &&
       models_.size() > nesterov_start_model_idx_) {
     // Exact Nesterov rollback: materialize, pop last iteration's trees, restore historical
@@ -4017,6 +4241,7 @@ void GBDT::RollbackOneIter() {
       objective_function_->OnRollbackIter();
     }
     SyncQuantRidgeAfterShrink();
+    ClampPredictRangeToTotalIters(GetCurrentIteration());
     InvalidateFlatForest();
     return;
   }
@@ -4027,6 +4252,7 @@ void GBDT::RollbackOneIter() {
   const Dataset* birth_view = FeatureViewForIteration(iter_ - 1);
   InvalidateGradientBatch();
   CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+  CHECK_EQ(tree_materialized_scale_.size(), models_.size());
   const int num_outputs = NumOutputPerIteration();
   // Reset score: materialize each departing tree at its current effective lazy scale
   // in O(1) before subtracting (handles consecutive rollbacks after an intermediate flush).
@@ -4039,23 +4265,27 @@ void GBDT::RollbackOneIter() {
       cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
     }
     #endif  // USE_CUDA
-    if (log_ratio != 0.0) {
-      if (log_ratio > 709.0) {
-        Log::Fatal("RollbackOneIter lazy shrinkage restoration overflow (log_ratio=%g).", log_ratio);
+    const double desired_scale = (log_ratio != 0.0) ? std::exp(log_ratio) : 1.0;
+    if (std::fabs(desired_scale - tree_materialized_scale_[curr_tree]) >
+        1e-15 * std::max(1.0, std::fabs(desired_scale))) {
+      if (curr_tree < tree_unscaled_snapshots_.size() && tree_unscaled_snapshots_[curr_tree] != nullptr) {
+        models_[curr_tree]->RestoreScaleSnapshot(*tree_unscaled_snapshots_[curr_tree]);
       }
-      const double ratio = std::exp(log_ratio);
-      models_[curr_tree]->Shrinkage(ratio);
-      if (vector_leaf_mode_) {
-        if (curr_tree == 0) {
-          RestoreVectorLeafLazyBias(models_[curr_tree].get(), ratio);
-        }
-      } else if (curr_tree < static_cast<size_t>(num_outputs) &&
-                 curr_tree < boost_from_average_bias_.size()) {
-        const double bias = boost_from_average_bias_[curr_tree];
-        if (std::fabs(bias) > kEpsilon) {
-          models_[curr_tree]->AddBias(bias * (1.0 - ratio));
+      if (std::fabs(desired_scale - 1.0) > 1e-15) {
+        models_[curr_tree]->Shrinkage(desired_scale);
+        if (vector_leaf_mode_) {
+          if (curr_tree == 0) {
+            RestoreVectorLeafLazyBias(models_[curr_tree].get(), desired_scale);
+          }
+        } else if (curr_tree < static_cast<size_t>(num_outputs) &&
+                   curr_tree < boost_from_average_bias_.size()) {
+          const double bias = boost_from_average_bias_[curr_tree];
+          if (std::fabs(bias) > kEpsilon) {
+            models_[curr_tree]->AddBias(bias * (1.0 - desired_scale));
+          }
         }
       }
+      tree_materialized_scale_[curr_tree] = desired_scale;
     }
     models_[curr_tree]->Shrinkage(-1.0);
     const Dataset* prev_updater_data = train_score_updater_->data();
@@ -4095,9 +4325,277 @@ void GBDT::RollbackOneIter() {
     objective_function_->OnRollbackIter();
   }
   SyncQuantRidgeAfterShrink();
+  ClampPredictRangeToTotalIters(GetCurrentIteration());
   RollbackOOBEarlyStopping();
   InvalidateFlatForest();
   SyncCEGBUsedFeaturesFromModels(true);
+}
+
+void GBDT::RebuildScoresFromScratch() {
+  #ifdef USE_CUDA
+  std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+  if (config_ != nullptr && config_->device_type == std::string("cuda")) {
+    cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+    RestoreTrainOriginalColumnView();
+  }
+  #endif  // USE_CUDA
+  if (train_score_updater_ != nullptr) {
+    train_score_updater_->ResetToInitScore();
+    const Dataset* orig_train_data = train_score_updater_->data();
+    for (int i = 0; i < iter_; ++i) {
+      const Dataset* birth_view = FeatureViewForIteration(i);
+      if (birth_view != orig_train_data) {
+        train_score_updater_->SetData(birth_view);
+      }
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        const size_t curr_tree =
+            static_cast<size_t>(i + num_init_iteration_) * static_cast<size_t>(num_tree_per_iteration_) +
+            static_cast<size_t>(cur_tree_id);
+        train_score_updater_->AddScore(models_[curr_tree].get(), cur_tree_id);
+      }
+      if (birth_view != orig_train_data) {
+        train_score_updater_->SetData(orig_train_data);
+      }
+    }
+  }
+  for (auto& score_updater : valid_score_updater_) {
+    score_updater->ResetToInitScore();
+    for (int i = 0; i < iter_; ++i) {
+      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+        const size_t curr_tree =
+            static_cast<size_t>(i + num_init_iteration_) * static_cast<size_t>(num_tree_per_iteration_) +
+            static_cast<size_t>(cur_tree_id);
+        score_updater->AddScore(models_[curr_tree].get(), cur_tree_id);
+      }
+    }
+  }
+}
+
+bool GBDT::HasPrefixTreeRescaling(int target_iteration) const {
+  if (target_iteration < 0 || num_tree_per_iteration_ <= 0) {
+    return false;
+  }
+  const int cur_total_iter = GetCurrentIteration();
+  if (target_iteration >= cur_total_iter || target_iteration < num_init_iteration_) {
+    return false;
+  }
+  const int new_target = target_iteration - num_init_iteration_;
+  for (size_t it = static_cast<size_t>(new_target); it < shrink_factors_.size(); ++it) {
+    if (shrink_factors_[it] != 1.0) {
+      return true;
+    }
+  }
+  const size_t target_models =
+      static_cast<size_t>(target_iteration) * static_cast<size_t>(num_tree_per_iteration_);
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty() && target_models > nesterov_start_model_idx_) {
+    return true;
+  }
+  for (const auto& phase : completed_nesterov_phases_) {
+    if (phase.start_model_idx < target_models && target_models < phase.end_model_idx) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool GBDT::NeedsPrefixRollback(int target_iteration) const {
+  if (target_iteration < 0 || num_tree_per_iteration_ <= 0) {
+    return false;
+  }
+  const int cur_total_iter = GetCurrentIteration();
+  if (target_iteration >= cur_total_iter || target_iteration < num_init_iteration_) {
+    return false;
+  }
+  if (HasPrefixTreeRescaling(target_iteration)) {
+    return true;
+  }
+  // Rolling back to or before nesterov_start_model_idx_ still requires resetting Nesterov
+  // lookahead buffers so subsequent updates stay consistent.
+  if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
+    return true;
+  }
+  if (objective_function_ != nullptr && objective_function_->HasStatefulIterHistory()) {
+    return true;
+  }
+  return false;
+}
+
+void GBDT::ValidateRollbackPrerequisites(int target_iteration) const {
+  if (target_iteration < 0) {
+    Log::Fatal("RollbackToIteration: target_iteration must be >= 0, got %d", target_iteration);
+  }
+  const int cur_total_iter = GetCurrentIteration();
+  if (target_iteration >= cur_total_iter) {
+    return;
+  }
+  if (target_iteration < num_init_iteration_) {
+    Log::Fatal("RollbackToIteration: cannot rollback to iteration %d before num_init_iteration (%d)",
+               target_iteration, num_init_iteration_);
+  }
+  if (train_data_ != nullptr) {
+    const int new_iter = target_iteration - num_init_iteration_;
+    for (int i = 0; i < new_iter; ++i) {
+      (void)FeatureViewForIteration(i);
+    }
+    const int num_outputs = NumOutputPerIteration();
+    if (train_score_updater_ != nullptr) {
+      train_score_updater_->ValidateResetToInitScore(num_outputs);
+    }
+    for (const auto& score_updater : valid_score_updater_) {
+      if (score_updater != nullptr) {
+        score_updater->ValidateResetToInitScore(num_outputs);
+      }
+    }
+  }
+}
+
+void GBDT::RollbackToIteration(int target_iteration) {
+  ValidateRollbackPrerequisites(target_iteration);
+  const int cur_total_iter = GetCurrentIteration();
+  if (target_iteration >= cur_total_iter) {
+    return;
+  }
+  const int pop_iters = cur_total_iter - target_iteration;
+  const int new_iter = (train_data_ != nullptr) ? (target_iteration - num_init_iteration_) : std::max(0, iter_ - pop_iters);
+  const size_t per_iter = static_cast<size_t>(num_tree_per_iteration_);
+  const size_t target_models = static_cast<size_t>(target_iteration) * per_iter;
+
+  InvalidateGradientBatch();
+
+  // Compute tail log-shrink to undo BEFORE popping shrink_factors_.
+  double tail_log_shrink = 0.0;
+  const int pop_shrink = std::min(pop_iters, static_cast<int>(shrink_factors_.size()));
+  for (int i = 0; i < pop_shrink; ++i) {
+    const double f = shrink_factors_[shrink_factors_.size() - 1 - static_cast<size_t>(i)];
+    if (f > 0.0 && f != 1.0) {
+      tail_log_shrink += std::log(f);
+    }
+  }
+
+  // Pop discarded trees without flushing first so unmaterialized lazy scales retain full precision.
+  for (int i = 0; i < pop_iters * num_tree_per_iteration_; ++i) {
+    PopModelTree();
+    if (nesterov_initialized_ && !nesterov_tree_applied_w_.empty()) {
+      nesterov_tree_applied_w_.pop_back();
+    }
+  }
+  shrink_factors_.resize(shrink_factors_.size() - static_cast<size_t>(pop_shrink));
+  iter_ = new_iter;
+  if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
+    iter_birth_views_.resize(static_cast<size_t>(iter_));
+  }
+  ClampPredictRangeToTotalIters(target_iteration);
+
+  if (tail_log_shrink != 0.0 && !models_.empty()) {
+    CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    lazy_log_scale_ -= tail_log_shrink;
+    has_pending_lazy_shrink_.store(true, std::memory_order_release);
+  }
+
+  // Handle active Nesterov phase.
+  bool stay_in_active_nesterov = false;
+  if (nesterov_initialized_) {
+    if (target_models > nesterov_start_model_idx_ && !nesterov_iter_betas_.empty()) {
+      const size_t new_nest_iters = (target_models - nesterov_start_model_idx_) / per_iter;
+      nesterov_iter_betas_.resize(new_nest_iters);
+      nesterov_iter_ks_.resize(new_nest_iters);
+      nesterov_k_ = nesterov_iter_ks_.empty() ? 0 : nesterov_iter_ks_.back();
+      RecomputeNesterovTreeWeights();
+      has_pending_lazy_shrink_.store(true, std::memory_order_release);
+      stay_in_active_nesterov = true;
+    } else {
+      ClearActiveNesterovStateNoFlush();
+    }
+  }
+
+  // Handle completed Nesterov phases (from prior reset_parameter toggles).
+  bool reactivated_completed_phase = false;
+  while (!completed_nesterov_phases_.empty() &&
+         completed_nesterov_phases_.back().start_model_idx >= target_models) {
+    completed_nesterov_phases_.pop_back();
+  }
+  if (!completed_nesterov_phases_.empty()) {
+    auto& phase = completed_nesterov_phases_.back();
+    const bool inside_phase = (phase.start_model_idx < target_models && target_models < phase.end_model_idx);
+    const bool at_phase_end = (phase.start_model_idx < target_models && target_models == phase.end_model_idx);
+    if (inside_phase) {
+      const size_t new_nest_iters = (target_models - phase.start_model_idx) / per_iter;
+      CHECK_LE(new_nest_iters, phase.iter_betas.size());
+      std::vector<double> new_applied(target_models - phase.start_model_idx, 1.0);
+      double w_next = 1.0;
+      for (size_t step = new_nest_iters; step-- > 0;) {
+        const double w_cur =
+            (step == new_nest_iters - 1) ? 1.0 : (1.0 + phase.iter_betas[step] * w_next);
+        w_next = w_cur;
+        const size_t base = phase.start_model_idx + step * per_iter;
+        for (size_t c = 0; c < per_iter && base + c < target_models; ++c) {
+          new_applied[base + c - phase.start_model_idx] = w_cur;
+        }
+      }
+      phase.end_model_idx = target_models;
+      phase.iter_betas.resize(new_nest_iters);
+      phase.iter_ks.resize(new_nest_iters);
+      phase.applied_w = std::move(new_applied);
+      has_pending_lazy_shrink_.store(true, std::memory_order_release);
+    }
+    // If Nesterov is currently enabled and we rolled into an archived Nesterov phase, reactivate
+    // its exact momentum sequence (betas, k, and lookahead buffers) so subsequent updates match
+    // uninterrupted Nesterov training.
+    if (!stay_in_active_nesterov && config_ != nullptr && config_->nesterov &&
+        (inside_phase || at_phase_end)) {
+      nesterov_initialized_ = true;
+      nesterov_use_lookahead_for_grad_ = false;
+      nesterov_start_model_idx_ = phase.start_model_idx;
+      nesterov_iter_betas_ = std::move(phase.iter_betas);
+      nesterov_iter_ks_ = std::move(phase.iter_ks);
+      nesterov_k_ = nesterov_iter_ks_.empty() ? 0 : nesterov_iter_ks_.back();
+      nesterov_tree_applied_w_.assign(target_models, 1.0);
+      for (size_t rel = 0; rel < phase.applied_w.size() && phase.start_model_idx + rel < target_models; ++rel) {
+        nesterov_tree_applied_w_[phase.start_model_idx + rel] = phase.applied_w[rel];
+      }
+      completed_nesterov_phases_.pop_back();
+      RecomputeNesterovTreeWeights();
+      has_pending_lazy_shrink_.store(true, std::memory_order_release);
+      stay_in_active_nesterov = true;
+      reactivated_completed_phase = true;
+    }
+  }
+
+  // Materialize exact surviving tree scales from preserved unscaled snapshots in a single pass.
+  FlushLazyShrinkage();
+
+  if (iter_ == 0 && models_.empty()) {
+    boost_from_average_bias_.clear();
+    shrink_factors_.clear();
+    pgbm_init_var_ = 0.0;
+    ResetLazyShrinkage();
+  }
+
+  // Rebuild train/valid scores ONCE from scratch (no cumulative division blow-up, O(1) rescore).
+  if (train_data_ != nullptr) {
+    if (stay_in_active_nesterov) {
+      if (reactivated_completed_phase) {
+        RebuildNesterovBaselineBuffers();
+      }
+      RescoreNesterovAfterRollback();
+    } else {
+      RebuildScoresFromScratch();
+    }
+  }
+
+  if (objective_function_ != nullptr) {
+    for (int i = 0; i < pop_iters; ++i) {
+      objective_function_->OnRollbackIter();
+    }
+  }
+  if (train_data_ != nullptr) {
+    SyncQuantRidgeAfterShrink();
+    RollbackOOBEarlyStopping();
+    SyncCEGBUsedFeaturesFromModels(true);
+  } else {
+    oob_early_stopping_.Truncate(target_iteration);
+  }
+  InvalidateFlatForest();
 }
 
 bool GBDT::EvalAndCheckEarlyStopping() {
@@ -4111,61 +4609,8 @@ bool GBDT::EvalAndCheckEarlyStopping() {
     Log::Info("Early stopping at iteration %d, the best iteration round is %d",
               iter_, iter_ - early_stopping_round_);
     Log::Info("Output of best iteration round:\n%s", best_msg.c_str());
-    InvalidateGradientBatch();
-    const int pop_iters = std::min(
-        early_stopping_round_, static_cast<int>(models_.size()) / num_tree_per_iteration_);
-    // pop last early_stopping_round_ models
-    if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
-      FlushLazyShrinkage();
-    }
-    for (int i = 0; i < pop_iters * num_tree_per_iteration_; ++i) {
-      PopModelTree();
-      if (nesterov_initialized_ && !nesterov_tree_applied_w_.empty()) {
-        nesterov_tree_applied_w_.pop_back();
-      }
-    }
-    if (objective_function_ != nullptr) {
-      for (int i = 0; i < pop_iters; ++i) {
-        objective_function_->OnRollbackIter();
-      }
-    }
-    iter_ = std::max(0, iter_ - pop_iters);
-    if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
-      iter_birth_views_.resize(static_cast<size_t>(iter_));
-    }
-    RollbackOOBEarlyStopping();
-    if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
-      const size_t pop_n = std::min(static_cast<size_t>(pop_iters), nesterov_iter_betas_.size());
-      nesterov_iter_betas_.resize(nesterov_iter_betas_.size() - pop_n);
-      nesterov_iter_ks_.resize(nesterov_iter_ks_.size() - pop_n);
-      nesterov_k_ = nesterov_iter_ks_.empty() ? 0 : nesterov_iter_ks_.back();
-      if (models_.size() < nesterov_start_model_idx_) {
-        ResetNesterovState();
-      } else {
-        RecomputeNesterovTreeWeights();
-        RescoreNesterovAfterRollback();
-        if (nesterov_iter_betas_.empty()) {
-          ResetNesterovState();
-        }
-      }
-    }
-    // Undo any model_shrink_rate factors applied during the discarded tail iterations
-    // in log-space (no underflow) so the returned best model reproduces its exact historical checkpoint.
-    double tail_log_shrink = 0.0;
-    for (int i = 0; i < pop_iters && !shrink_factors_.empty(); ++i) {
-      const double f = shrink_factors_.back();
-      shrink_factors_.pop_back();
-      if (f > 0.0 && f != 1.0) {
-        tail_log_shrink += std::log(f);
-      }
-    }
-    if (tail_log_shrink != 0.0 && !models_.empty()) {
-      CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
-      lazy_log_scale_ -= tail_log_shrink;
-      has_pending_lazy_shrink_.store(true, std::memory_order_release);
-    }
-    FlushLazyShrinkage();
-    InvalidateFlatForest();
+    const int pop_iters = std::min(early_stopping_round_, iter_);
+    RollbackToIteration(GetCurrentIteration() - pop_iters);
   }
   return is_met_early_stopping;
 }
@@ -4800,7 +5245,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   }
   ValidateModelShrinkPreconditions(*config_);
   if (nesterov_initialized_ && (train_data_changed || objective_spec_changed)) {
-    ResetNesterovState();
+    ArchiveAndResetNesterovState();
   }
   // new labels or weights, or another loss: the improvements measured so far say nothing about it
   if (train_data_changed) {
@@ -5114,7 +5559,7 @@ void GBDT::ResetConfig(const Config* config) {
   }
   if (nesterov_initialized_ &&
       (previous_config == nullptr || previous_config->nesterov != config_->nesterov)) {
-    ResetNesterovState();
+    ArchiveAndResetNesterovState();
   }
   if (train_data_ != nullptr && data_sample_strategy_ != nullptr) {
     const bool was_fn_active = (feature_neutralizer_ != nullptr && feature_neutralizer_->active());

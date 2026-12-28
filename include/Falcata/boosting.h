@@ -181,6 +181,20 @@ class FALCATA_EXPORT Boosting {
   virtual void RollbackOneIter() = 0;
 
   /*!
+  * \brief Rollback to a specific total iteration count, restoring exact tree scales and rebuilding scores once.
+  * \param target_iteration Total iteration count to keep (>= num_init_iteration; >= GetCurrentIteration() is a no-op)
+  */
+  virtual void RollbackToIteration(int target_iteration) = 0;
+
+  /*!
+  * \brief Whether keeping trees past target_iteration alters predictions or stateful objective history at
+  *        target_iteration (for example, model_shrink_rate, nesterov, or stateful dual/dispersion objectives).
+  * \param target_iteration Target total iteration count
+  * \return True if RollbackToIteration(target_iteration) is required to reproduce the checkpoint at target_iteration
+  */
+  virtual bool NeedsPrefixRollback(int /*target_iteration*/) const { return false; }
+
+  /*!
   * \brief return current iteration
   */
   virtual int GetCurrentIteration() const = 0;

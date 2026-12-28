@@ -469,6 +469,42 @@ class Tree {
 
   inline double shrinkage() const { return shrinkage_; }
 
+  /*! \brief Unscaled birth values of a tree's outputs for lossless lazy scale restoration. */
+  struct LeafScaleSnapshot {
+    std::vector<double> leaf_value;
+    std::vector<double> internal_value;
+    std::vector<double> leaf_values_vec;
+    std::vector<double> leaf_const;
+    std::vector<std::vector<double>> leaf_coeff;
+    std::vector<double> leaf_var;
+    double shrinkage = 1.0;
+  };
+
+  /*! \brief Capture a snapshot of this tree's current output values and shrinkage. */
+  inline LeafScaleSnapshot CaptureScaleSnapshot() const {
+    LeafScaleSnapshot snap;
+    snap.leaf_value = leaf_value_;
+    snap.internal_value = internal_value_;
+    snap.leaf_values_vec = leaf_values_vec_;
+    snap.leaf_const = leaf_const_;
+    snap.leaf_coeff = leaf_coeff_;
+    snap.leaf_var = leaf_var_;
+    snap.shrinkage = shrinkage_;
+    return snap;
+  }
+
+  /*! \brief Restore output values and shrinkage from a previously captured snapshot. */
+  virtual inline void RestoreScaleSnapshot(const LeafScaleSnapshot& snap) {
+    leaf_value_ = snap.leaf_value;
+    internal_value_ = snap.internal_value;
+    leaf_values_vec_ = snap.leaf_values_vec;
+    leaf_const_ = snap.leaf_const;
+    leaf_coeff_ = snap.leaf_coeff;
+    leaf_var_ = snap.leaf_var;
+    shrinkage_ = snap.shrinkage;
+    InvalidateShapCache();
+  }
+
   virtual inline void AddBias(double val) {
     if (leaf_value_dim_ > 1) {
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 1024) if (num_leaves_ * leaf_value_dim_ >= 2048)

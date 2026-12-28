@@ -751,11 +751,24 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
     SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/false);
   }
   this->InvalidateFlatForest();
+  this->ResetLazyShrinkage();
+  this->shrink_factors_.clear();
+  this->OnRefitClearHistory();
 }
 
 template <typename GBDT_T>
 void NCCLGBDT<GBDT_T>::RollbackOneIter() {
   if (this->iter_ <= 0) {
+    return;
+  }
+  if ((!this->completed_nesterov_phases_.empty() &&
+       this->completed_nesterov_phases_.back().end_model_idx >= this->models_.size()) ||
+      (this->nesterov_initialized_ && !this->nesterov_iter_betas_.empty() &&
+       this->models_.size() >= this->nesterov_start_model_idx_ + static_cast<size_t>(this->num_tree_per_iteration_)) ||
+      (!this->shrink_factors_.empty() && this->shrink_factors_.back() != 1.0) ||
+      this->HasLastIterDartNormalization() ||
+      this->HasPendingDartDrop()) {
+    RollbackToIteration(this->GetCurrentIteration() - 1);
     return;
   }
   this->FlushLazyShrinkage();
@@ -783,10 +796,7 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
   for (int c = n_trees - 1; c >= 0; --c) {
     if (!this->models_.empty()) {
       popped_trees[static_cast<size_t>(c)] = std::move(this->models_.back());
-      this->models_.pop_back();
-      if (!this->tree_birth_log_scale_.empty()) {
-        this->tree_birth_log_scale_.pop_back();
-      }
+      this->PopModelTree();
       if (!this->nesterov_tree_applied_w_.empty()) {
         this->nesterov_tree_applied_w_.pop_back();
       }
@@ -807,6 +817,7 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
     this->boost_from_average_bias_.clear();
     this->shrink_factors_.clear();
     this->pgbm_init_var_ = 0.0;
+    this->ResetLazyShrinkage();
   }
   if (this->config_->boosting == std::string("dart")) {
     const size_t init_start = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
@@ -1081,6 +1092,7 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
     RescoreModelsToRanksAndValid(nullptr, true, this->average_output_);
   }
 
+  this->ClampPredictRangeToTotalIters(this->GetCurrentIteration());
   SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/true);
   nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
       nccl_gbdt_components_,
@@ -1090,6 +1102,400 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
         }
       });
   this->SyncQuantRidgeAfterShrink();
+  this->InvalidateFlatForest();
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::RescoreModelsOnDevices(const bool update_valid, const bool divide_by_iter) {
+  const int n_trees = this->num_tree_per_iteration_;
+  const int n_outputs = this->NumOutputPerIteration();
+  const bool vec_mode = (this->leaf_value_dim_ > 1);
+  const size_t n_models = this->models_.size();
+  const size_t init_start = static_cast<size_t>(this->num_init_iteration_) * static_cast<size_t>(n_trees);
+  const int total_iters = this->iter_ + this->num_init_iteration_;
+  const double inv_total = (divide_by_iter && total_iters > 0) ? (1.0 / static_cast<double>(total_iters)) : 1.0;
+
+  std::vector<int> birth_view_indices(static_cast<size_t>(std::max(0, this->iter_)), -1);
+  for (int k = 0; k < this->iter_; ++k) {
+    birth_view_indices[static_cast<size_t>(k)] = FindFeatureViewIndex(this->FeatureViewForIteration(k));
+  }
+
+  const int master_device_id = this->cuda_device_id_;
+  if (this->train_data_ != nullptr) {
+    nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [this, &birth_view_indices, n_trees, n_outputs, vec_mode, n_models, init_start,
+         divide_by_iter, total_iters, inv_total, master_device_id](NCCLGBDTComponent* thread_data) {
+          thread_data->ResetTrainScoreToInitScore();
+          ScoreUpdater* su = thread_data->train_score_updater();
+          const Dataset* orig_ds = su->data();
+          const bool is_master = (thread_data->gpu_device_id() == master_device_id);
+          for (size_t m = init_start; m < n_models; ++m) {
+            const Tree* tree = this->models_[m].get();
+            const int birth_iter = static_cast<int>(m / static_cast<size_t>(n_trees)) - this->num_init_iteration_;
+            const int c = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
+            if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
+              const int planes = std::max(tree->leaf_value_dim(), 1);
+              for (int t = 0; t < planes; ++t) {
+                su->AddScore(tree->LeafOutput(0, t), c + t);
+              }
+              continue;
+            }
+            const int view_idx = (birth_iter >= 0 && static_cast<size_t>(birth_iter) < birth_view_indices.size())
+                ? birth_view_indices[static_cast<size_t>(birth_iter)]
+                : -1;
+            const Dataset* birth_shard = thread_data->DatasetForViewIndex(view_idx);
+            NCCLGBDTComponent::RestoreOriginalColumnViewForDataset(birth_shard != nullptr ? birth_shard : orig_ds);
+            if (birth_shard != nullptr && birth_shard != orig_ds) {
+              su->SetData(birth_shard);
+            }
+            if (is_master && tree->is_cuda_tree()) {
+              su->AddScore(tree, c);
+            } else {
+              CUDATree rank_tree(tree);
+              su->AddScore(&rank_tree, c);
+            }
+            if (birth_shard != nullptr && birth_shard != orig_ds) {
+              su->SetData(orig_ds);
+            }
+          }
+          if (divide_by_iter && total_iters > 0) {
+            for (int cur_out = 0; cur_out < n_outputs; ++cur_out) {
+              su->MultiplyScore(inv_total, cur_out);
+            }
+          }
+        });
+  }
+
+  if (update_valid && !this->valid_score_updater_.empty()) {
+    nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [this, n_trees, n_outputs, vec_mode, n_models, init_start,
+         divide_by_iter, total_iters, inv_total](NCCLGBDTComponent* /*thread_data*/) {
+          for (auto& score_updater : this->valid_score_updater_) {
+            score_updater->ResetToInitScore();
+            for (size_t m = init_start; m < n_models; ++m) {
+              const Tree* tree = this->models_[m].get();
+              const int c = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
+              if (tree->num_leaves() <= 1 && !tree->HasLinearMetadata()) {
+                const int planes = std::max(tree->leaf_value_dim(), 1);
+                for (int t = 0; t < planes; ++t) {
+                  score_updater->AddScore(tree->LeafOutput(0, t), c + t);
+                }
+              } else {
+                score_updater->AddScore(tree, c);
+              }
+            }
+            if (divide_by_iter && total_iters > 0) {
+              for (int cur_out = 0; cur_out < n_outputs; ++cur_out) {
+                score_updater->MultiplyScore(inv_total, cur_out);
+              }
+            }
+          }
+        });
+  }
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::RescoreNesterovLookaheadOnDevices() {
+  const int n_trees = this->num_tree_per_iteration_;
+  const int n_outputs = this->NumOutputPerIteration();
+  const bool vec_mode = (this->leaf_value_dim_ > 1);
+  const size_t n_m = this->models_.size();
+
+  struct DeltaTreeEntry {
+    size_t model_idx = 0;
+    int birth_view_idx = -1;
+    int col = 0;
+    std::unique_ptr<Tree> delta_tree;
+    double bias_scale = 0.0;
+  };
+  std::vector<DeltaTreeEntry> deltas;
+  if (this->nesterov_tree_v_.size() == n_m && this->nesterov_tree_w_.size() == n_m) {
+    for (size_t m = this->nesterov_start_model_idx_; m < n_m; ++m) {
+      const double dw = this->nesterov_tree_v_[m] - this->nesterov_tree_w_[m];
+      if (std::fabs(dw) <= kEpsilon) {
+        continue;
+      }
+      DeltaTreeEntry entry;
+      entry.model_idx = m;
+      const int birth_iter = static_cast<int>(m / static_cast<size_t>(n_trees)) - this->num_init_iteration_;
+      entry.birth_view_idx = (birth_iter >= 0) ? FindFeatureViewIndex(this->FeatureViewForIteration(birth_iter)) : -1;
+      entry.col = vec_mode ? 0 : static_cast<int>(m % static_cast<size_t>(n_trees));
+      std::unique_ptr<Tree> dt(new Tree(*(this->models_[m].get())));
+      if (m < this->tree_unscaled_snapshots_.size() && this->tree_unscaled_snapshots_[m] != nullptr) {
+        dt->RestoreScaleSnapshot(*this->tree_unscaled_snapshots_[m]);
+        dt->Shrinkage(dw);
+        entry.bias_scale = dw;
+      } else {
+        const double applied_w =
+            (m < this->nesterov_tree_applied_w_.size() && this->nesterov_tree_applied_w_[m] > 0.0)
+                ? this->nesterov_tree_applied_w_[m]
+                : 1.0;
+        const double factor = dw / applied_w;
+        dt->Shrinkage(factor);
+        entry.bias_scale = factor;
+      }
+      entry.delta_tree = std::move(dt);
+      deltas.push_back(std::move(entry));
+    }
+  }
+
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [this, &deltas, n_outputs, vec_mode](NCCLGBDTComponent* thread_data) {
+        if (thread_data->nesterov_g_train() == nullptr) {
+          thread_data->InitNesterovBuffers();
+        }
+        thread_data->nesterov_f_prev_train()->CopyFrom(*thread_data->train_score_updater());
+        thread_data->nesterov_g_train()->CopyFrom(*thread_data->train_score_updater());
+        ScoreUpdater* g_up = thread_data->nesterov_g_train();
+        const Dataset* orig_ds = g_up->data();
+        for (const auto& entry : deltas) {
+          const Tree* dt = entry.delta_tree.get();
+          if (dt->num_leaves() <= 1 && !dt->HasLinearMetadata()) {
+            const int planes = std::max(dt->leaf_value_dim(), 1);
+            for (int t = 0; t < planes; ++t) {
+              g_up->AddScore(dt->LeafOutput(0, t), entry.col + t);
+            }
+          } else {
+            const Dataset* birth_shard = thread_data->DatasetForViewIndex(entry.birth_view_idx);
+            NCCLGBDTComponent::RestoreOriginalColumnViewForDataset(birth_shard != nullptr ? birth_shard : orig_ds);
+            if (birth_shard != nullptr && birth_shard != orig_ds) {
+              g_up->SetData(birth_shard);
+            }
+            CUDATree rank_delta(dt);
+            g_up->AddScore(&rank_delta, entry.col);
+            if (birth_shard != nullptr && birth_shard != orig_ds) {
+              g_up->SetData(orig_ds);
+            }
+          }
+          if (vec_mode) {
+            if (entry.model_idx == 0) {
+              for (size_t k = 0; k < this->boost_from_average_bias_.size(); ++k) {
+                const double bias = this->boost_from_average_bias_[k];
+                if (std::fabs(bias) > kEpsilon) {
+                  g_up->AddScore(-entry.bias_scale * bias, static_cast<int>(k));
+                }
+              }
+            }
+          } else if (entry.model_idx < static_cast<size_t>(n_outputs) &&
+                     entry.model_idx < this->boost_from_average_bias_.size()) {
+            const double bias = this->boost_from_average_bias_[entry.model_idx];
+            if (std::fabs(bias) > kEpsilon) {
+              g_up->AddScore(-entry.bias_scale * bias, entry.col);
+            }
+          }
+        }
+      });
+
+  if (!this->valid_score_updater_.empty()) {
+    nccl_topology_->RunOnMasterDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [this, &deltas, n_outputs, vec_mode](NCCLGBDTComponent* /*thread_data*/) {
+          const bool valid_on_cuda = this->objective_function_ != nullptr && this->objective_function_->IsCUDAObjective();
+          if (this->nesterov_g_valid_.size() < this->valid_score_updater_.size()) {
+            this->nesterov_g_valid_.resize(this->valid_score_updater_.size());
+          }
+          if (this->nesterov_f_prev_valid_.size() < this->valid_score_updater_.size()) {
+            this->nesterov_f_prev_valid_.resize(this->valid_score_updater_.size());
+          }
+          for (size_t v = 0; v < this->valid_score_updater_.size(); ++v) {
+            if (this->nesterov_g_valid_[v] == nullptr) {
+              this->nesterov_g_valid_[v] = this->CreateScoreUpdater(this->valid_score_updater_[v]->data(), valid_on_cuda);
+            }
+            if (this->nesterov_f_prev_valid_[v] == nullptr) {
+              this->nesterov_f_prev_valid_[v] = this->CreateScoreUpdater(this->valid_score_updater_[v]->data(), valid_on_cuda);
+            }
+            this->nesterov_f_prev_valid_[v]->CopyFrom(*this->valid_score_updater_[v]);
+            this->nesterov_g_valid_[v]->CopyFrom(*this->valid_score_updater_[v]);
+            ScoreUpdater* g_up = this->nesterov_g_valid_[v].get();
+            for (const auto& entry : deltas) {
+              const Tree* dt = entry.delta_tree.get();
+              if (dt->num_leaves() <= 1 && !dt->HasLinearMetadata()) {
+                const int planes = std::max(dt->leaf_value_dim(), 1);
+                for (int t = 0; t < planes; ++t) {
+                  g_up->AddScore(dt->LeafOutput(0, t), entry.col + t);
+                }
+              } else {
+                CUDATree rank_delta(dt);
+                g_up->AddScore(&rank_delta, entry.col);
+              }
+              if (vec_mode) {
+                if (entry.model_idx == 0) {
+                  for (size_t k = 0; k < this->boost_from_average_bias_.size(); ++k) {
+                    const double bias = this->boost_from_average_bias_[k];
+                    if (std::fabs(bias) > kEpsilon) {
+                      g_up->AddScore(-entry.bias_scale * bias, static_cast<int>(k));
+                    }
+                  }
+                }
+              } else if (entry.model_idx < static_cast<size_t>(n_outputs) &&
+                         entry.model_idx < this->boost_from_average_bias_.size()) {
+                const double bias = this->boost_from_average_bias_[entry.model_idx];
+                if (std::fabs(bias) > kEpsilon) {
+                  g_up->AddScore(-entry.bias_scale * bias, entry.col);
+                }
+              }
+            }
+          }
+        });
+  }
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::RollbackToIteration(int target_iteration) {
+  this->ValidateRollbackPrerequisites(target_iteration);
+  const int cur_total_iter = this->GetCurrentIteration();
+  if (target_iteration >= cur_total_iter) {
+    return;
+  }
+
+  const int pop_iters = cur_total_iter - target_iteration;
+  const int new_iter = target_iteration - this->num_init_iteration_;
+  const int n_trees = this->num_tree_per_iteration_;
+  const size_t per_iter = static_cast<size_t>(n_trees);
+  const size_t target_models = static_cast<size_t>(target_iteration) * per_iter;
+  nccl_grad_batch_remaining_ = 0;
+
+  // For DART, undo any pending drop from GetTrainingScore() and reverse historical normalization BEFORE popping.
+  const bool is_dart = (this->config_ != nullptr && this->config_->boosting == std::string("dart"));
+  if (is_dart) {
+    if (this->HasPendingDartDrop()) {
+      // RestoreDroppedTrees on master models (RescoreModelsOnDevices rebuilds all rank & valid scores below).
+      this->RestorePendingDartDropModels();
+    }
+    this->ReverseDartNormalizationForPrefix(target_iteration);
+  }
+
+  double tail_log_shrink = 0.0;
+  const int pop_shrink = std::min(pop_iters, static_cast<int>(this->shrink_factors_.size()));
+  for (int i = 0; i < pop_shrink; ++i) {
+    const double f = this->shrink_factors_[this->shrink_factors_.size() - 1 - static_cast<size_t>(i)];
+    if (f > 0.0 && f != 1.0) {
+      tail_log_shrink += std::log(f);
+    }
+  }
+
+  for (int i = 0; i < pop_iters * n_trees; ++i) {
+    this->PopModelTree();
+    if (this->nesterov_initialized_ && !this->nesterov_tree_applied_w_.empty()) {
+      this->nesterov_tree_applied_w_.pop_back();
+    }
+  }
+  this->shrink_factors_.resize(this->shrink_factors_.size() - static_cast<size_t>(pop_shrink));
+  this->iter_ = new_iter;
+  if (this->iter_birth_views_.size() > static_cast<size_t>(this->iter_)) {
+    this->iter_birth_views_.resize(static_cast<size_t>(this->iter_));
+  }
+  this->ClampPredictRangeToTotalIters(target_iteration);
+
+  if (tail_log_shrink != 0.0 && !this->models_.empty()) {
+    this->lazy_log_scale_ -= tail_log_shrink;
+    this->has_pending_lazy_shrink_.store(true, std::memory_order_release);
+  }
+
+  bool stay_in_active_nesterov = false;
+  if (this->nesterov_initialized_) {
+    if (target_models > this->nesterov_start_model_idx_ && !this->nesterov_iter_betas_.empty()) {
+      const size_t new_nest_iters = (target_models - this->nesterov_start_model_idx_) / per_iter;
+      this->nesterov_iter_betas_.resize(new_nest_iters);
+      this->nesterov_iter_ks_.resize(new_nest_iters);
+      this->nesterov_k_ = this->nesterov_iter_ks_.empty() ? 0 : this->nesterov_iter_ks_.back();
+      this->RecomputeNesterovTreeWeights();
+      this->has_pending_lazy_shrink_.store(true, std::memory_order_release);
+      stay_in_active_nesterov = true;
+    } else {
+      this->ClearActiveNesterovStateNoFlush();
+      nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+          nccl_gbdt_components_,
+          [](NCCLGBDTComponent* thread_data) { thread_data->ResetNesterovBuffers(); });
+    }
+  }
+
+  while (!this->completed_nesterov_phases_.empty() &&
+         this->completed_nesterov_phases_.back().start_model_idx >= target_models) {
+    this->completed_nesterov_phases_.pop_back();
+  }
+  if (!this->completed_nesterov_phases_.empty()) {
+    auto& phase = this->completed_nesterov_phases_.back();
+    const bool inside_phase = (phase.start_model_idx < target_models && target_models < phase.end_model_idx);
+    const bool at_phase_end = (phase.start_model_idx < target_models && target_models == phase.end_model_idx);
+    if (inside_phase) {
+      const size_t new_nest_iters = (target_models - phase.start_model_idx) / per_iter;
+      CHECK_LE(new_nest_iters, phase.iter_betas.size());
+      std::vector<double> new_applied(target_models - phase.start_model_idx, 1.0);
+      double w_next = 1.0;
+      for (size_t step = new_nest_iters; step-- > 0;) {
+        const double w_cur =
+            (step == new_nest_iters - 1) ? 1.0 : (1.0 + phase.iter_betas[step] * w_next);
+        w_next = w_cur;
+        const size_t base = phase.start_model_idx + step * per_iter;
+        for (size_t c = 0; c < per_iter && base + c < target_models; ++c) {
+          new_applied[base + c - phase.start_model_idx] = w_cur;
+        }
+      }
+      phase.end_model_idx = target_models;
+      phase.iter_betas.resize(new_nest_iters);
+      phase.iter_ks.resize(new_nest_iters);
+      phase.applied_w = std::move(new_applied);
+      this->has_pending_lazy_shrink_.store(true, std::memory_order_release);
+    }
+    if (!stay_in_active_nesterov && this->config_ != nullptr && this->config_->nesterov &&
+        (inside_phase || at_phase_end)) {
+      this->nesterov_initialized_ = true;
+      this->nesterov_use_lookahead_for_grad_ = false;
+      this->nesterov_start_model_idx_ = phase.start_model_idx;
+      this->nesterov_iter_betas_ = std::move(phase.iter_betas);
+      this->nesterov_iter_ks_ = std::move(phase.iter_ks);
+      this->nesterov_k_ = this->nesterov_iter_ks_.empty() ? 0 : this->nesterov_iter_ks_.back();
+      this->nesterov_tree_applied_w_.assign(target_models, 1.0);
+      for (size_t rel = 0; rel < phase.applied_w.size() && phase.start_model_idx + rel < target_models; ++rel) {
+        this->nesterov_tree_applied_w_[phase.start_model_idx + rel] = phase.applied_w[rel];
+      }
+      this->completed_nesterov_phases_.pop_back();
+      this->RecomputeNesterovTreeWeights();
+      this->has_pending_lazy_shrink_.store(true, std::memory_order_release);
+      stay_in_active_nesterov = true;
+    }
+  }
+
+  this->FlushLazyShrinkage();
+
+  if (this->iter_ == 0 && this->models_.empty()) {
+    this->boost_from_average_bias_.clear();
+    this->shrink_factors_.clear();
+    this->pgbm_init_var_ = 0.0;
+    this->ResetLazyShrinkage();
+  }
+
+  if (is_dart) {
+    const size_t init_start = static_cast<size_t>(this->num_init_iteration_) * per_iter;
+    nccl_topology_->RunOnNonMasterDevice<NCCLGBDTComponent, void>(
+        nccl_gbdt_components_,
+        [this, init_start](NCCLGBDTComponent* thread_data) {
+          thread_data->ResetRankModelsFromMaster(this->models_, init_start);
+        });
+  }
+
+  // Rescore exact materialized models_ ONCE directly on GPU devices (both ranks and master valid sets).
+  RescoreModelsOnDevices(/*update_valid=*/true, /*divide_by_iter=*/this->average_output_);
+
+  if (stay_in_active_nesterov) {
+    RescoreNesterovLookaheadOnDevices();
+  }
+
+  SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/true);
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [pop_iters](NCCLGBDTComponent* thread_data) {
+        if (thread_data->objective_function() != nullptr) {
+          for (int i = 0; i < pop_iters; ++i) {
+            thread_data->objective_function()->OnRollbackIter();
+          }
+        }
+      });
+  this->RollbackOOBEarlyStopping();
   this->InvalidateFlatForest();
 }
 
@@ -1430,7 +1836,7 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
     }
     this->training_metrics_.shrink_to_fit();
     if (this->nesterov_initialized_) {
-      this->ResetNesterovState();
+      this->ArchiveAndResetNesterovState();
     }
     nccl_bagging_active_ = false;
     nccl_need_rebag_ = false;
@@ -1677,7 +2083,7 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
     SyncNCCLCEGBUsedFeaturesFromModels(/*reset_existing=*/false);
   }
   if (reset_nesterov) {
-    this->ResetNesterovState();
+    this->ArchiveAndResetNesterovState();
     nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
         nccl_gbdt_components_,
         [](NCCLGBDTComponent* thread_data) { thread_data->ResetNesterovBuffers(); });
@@ -3116,6 +3522,7 @@ const double* NCCLGBDT<DART>::GetTrainingScore(int64_t* out_len) {
     this->SelectDroppedTrees();
     ShrinkAndAddDroppedDART(-1.0, true);
     this->is_update_score_cur_iter_ = true;
+    this->has_pending_drop_ = !this->drop_index_.empty();
   }
   GatherTrainingScoreToHost();
   *out_len = static_cast<int64_t>(gathered_train_score_.size());
@@ -3194,6 +3601,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
     this->SelectDroppedTrees();
     ShrinkAndAddDroppedDART(-1.0, true);
     this->is_update_score_cur_iter_ = true;
+    this->has_pending_drop_ = !this->drop_index_.empty();
   }
 
   // Step 2: compute gradients from dropped training scores (or scatter custom host gradients).
@@ -3355,14 +3763,23 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
         this->tree_weight_.push_back(this->shrinkage_rate_);
         this->sum_weight_ += this->shrinkage_rate_;
       }
+      if (this->dart_norm_history_base_iter_ + static_cast<int>(this->dart_norm_history_.size()) < this->iter_) {
+        DART::DartNormStep step;
+        step.rng_before = this->drop_rng_before_;
+        step.sum_weight_before = this->sum_weight_before_;
+        this->dart_norm_history_.push_back(std::move(step));
+      }
     }
     this->is_update_score_cur_iter_ = false;
+    this->has_pending_drop_ = false;
     nccl_first_iter_guard.Dismiss();
     return true;
   }
 
   // Step 4: DART normalize dropped trees across validation (master) and training (all ranks).
+  const double sum_w_before = this->sum_weight_;
   const double k = static_cast<double>(this->drop_index_.size());
+  double applied_dart_scale = 1.0;
   if (!this->drop_index_.empty()) {
     if (!this->config_->xgboost_dart_mode) {
       ShrinkAndAddDroppedDART(1.0 / (k + 1.0), false);
@@ -3370,6 +3787,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
           nccl_gbdt_components_,
           [this](NCCLGBDTComponent* /*thread_data*/) { this->ApplyDroppedTreesToValidScores(); });
       ShrinkAndAddDroppedDART(-k, true);
+      applied_dart_scale = k / (k + 1.0);
       if (!this->config_->uniform_drop) {
         for (const int i : this->drop_index_) {
           this->sum_weight_ -= this->tree_weight_[i - this->num_init_iteration_] * (1.0 / (k + 1.0));
@@ -3382,6 +3800,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
           nccl_gbdt_components_,
           [this](NCCLGBDTComponent* /*thread_data*/) { this->ApplyDroppedTreesToValidScores(); });
       ShrinkAndAddDroppedDART(-k / this->config_->learning_rate, true);
+      applied_dart_scale = k / (k + this->config_->learning_rate);
       if (!this->config_->uniform_drop) {
         for (const int i : this->drop_index_) {
           this->sum_weight_ -= this->tree_weight_[i - this->num_init_iteration_] * (1.0 / (k + this->config_->learning_rate));
@@ -3391,6 +3810,14 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
     }
   }
 
+  {
+    DART::DartNormStep step;
+    step.dropped_iters = this->drop_index_;
+    step.scale_factor = applied_dart_scale;
+    step.rng_before = this->drop_rng_before_;
+    step.sum_weight_before = sum_w_before;
+    this->dart_norm_history_.push_back(std::move(step));
+  }
   if (!this->config_->uniform_drop) {
     this->tree_weight_.push_back(this->shrinkage_rate_);
     this->sum_weight_ += this->shrinkage_rate_;
@@ -3398,6 +3825,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
   this->iter_birth_views_.push_back(birth_view);
   ++this->iter_;
   this->is_update_score_cur_iter_ = false;
+  this->has_pending_drop_ = false;
   nccl_first_iter_guard.Dismiss();
   return false;
 }

@@ -69,6 +69,8 @@ class NCCLGBDT: public GBDT_T {
 
   void RollbackOneIter() override;
 
+  void RollbackToIteration(int target_iteration) override;
+
   void ShuffleModels(int start_iter, int end_iter) override;
 
   void MergeFrom(const Falcata::Boosting* other) override {
@@ -145,6 +147,12 @@ class NCCLGBDT: public GBDT_T {
   void RescoreModelsToRanksAndValid(const std::vector<double>* tree_weights = nullptr,
                                     bool update_valid = true,
                                     bool divide_by_iter = false);
+
+  /*! \brief Rescore surviving models directly on each rank's GPU and master validation GPUs (no global host score buffer). */
+  void RescoreModelsOnDevices(bool update_valid = true, bool divide_by_iter = false);
+
+  /*! \brief Rebuild Nesterov lookahead G and f_prev directly on each rank's GPU and master validation GPUs. */
+  void RescoreNesterovLookaheadOnDevices();
 
   void InitNCCLFeatureNeutralizers();
 

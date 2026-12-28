@@ -117,6 +117,19 @@ class ScoreUpdater {
     return dot;
   }
 
+  /*! \brief Validate that ResetToInitScore() will succeed before mutating booster state. */
+  void ValidateResetToInitScore(int num_outputs) const {
+    const int64_t total_size = static_cast<int64_t>(num_data_) * static_cast<int64_t>(num_outputs);
+    if (total_size <= 0 || data_ == nullptr) {
+      return;
+    }
+    const double* init_score = data_->metadata().init_score();
+    if (init_score != nullptr && data_->metadata().num_init_score() != total_size) {
+      Log::Fatal("ResetToInitScore: Dataset init_score size (%" PRId64 ") does not match expected score size (%" PRId64 ").",
+                 data_->metadata().num_init_score(), total_size);
+    }
+  }
+
   /*! \brief Reset scores to Dataset init_score (or 0.0 if unset), validating init_score length. */
   virtual void ResetToInitScore() {
     const int64_t total_size = static_cast<int64_t>(score_.size());

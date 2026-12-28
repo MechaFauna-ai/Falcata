@@ -327,6 +327,7 @@ class CompositeBoosting final : public Boosting {
   void RefitTree(const int* tree_leaf_prediction, const size_t nrow, const size_t ncol) override;
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override;
   void RollbackOneIter() override;
+  void RollbackToIteration(int target_iteration) override;
   int GetCurrentIteration() const override;
   std::vector<double> GetEvalAt(int data_idx) const override;
   const double* GetTrainingScore(int64_t* out_len) override;

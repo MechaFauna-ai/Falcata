@@ -388,6 +388,58 @@ class GBDT : public GBDTBase {
   void RollbackOneIter() override;
 
   /*!
+  * \brief Rollback to a specific total iteration count, restoring exact tree scales and rebuilding scores once.
+  */
+  void RollbackToIteration(int target_iteration) override;
+
+  /*!
+  * \brief Whether keeping trees past target_iteration alters predictions or stateful objective history.
+  */
+  bool NeedsPrefixRollback(int target_iteration) const override;
+
+  /*!
+  * \brief Whether discarding iterations past target_iteration requires restoring historical tree scales
+  *        (model_shrink_rate, active/completed Nesterov phases, or DART normalization).
+  */
+  virtual bool HasPrefixTreeRescaling(int target_iteration) const;
+
+  /*!
+  * \brief Subclass hook for extra per-tree multiplicative prefix restoration in Clone() (e.g. DART).
+  */
+  virtual bool ComputeExtraPrefixScale(size_t start_model, size_t end_model,
+                                       std::vector<double>* out_scales) const {
+    (void)start_model;
+    (void)end_model;
+    (void)out_scales;
+    return false;
+  }
+
+  /*!
+  * \brief Subclass hook called after RefitTrees replaces leaf values to clear extra history.
+  */
+  virtual void OnRefitClearHistory() {}
+
+  /*!
+  * \brief Subclass hook indicating the last committed iteration normalized earlier trees (DART).
+  */
+  virtual bool HasLastIterDartNormalization() const { return false; }
+
+  /*!
+  * \brief Subclass hook to undo DART normalization for iterations >= target_iteration before popping trees.
+  */
+  virtual void ReverseDartNormalizationForPrefix(int target_iteration) { (void)target_iteration; }
+
+  /*!
+  * \brief Subclass hook indicating DART has a pending drop from GetTrainingScore() that must be restored first.
+  */
+  virtual bool HasPendingDartDrop() const { return false; }
+
+  /*!
+  * \brief Subclass hook to undo pending DART drop sign-flip on models_ without touching score updaters.
+  */
+  virtual void RestorePendingDartDropModels() {}
+
+  /*!
   * \brief Get current iteration
   */
   int GetCurrentIteration() const override { return static_cast<int>(models_.size()) / num_tree_per_iteration_; }
@@ -1045,6 +1097,20 @@ class GBDT : public GBDTBase {
           tree_idx, models_[tree_idx]->leaf_value_dim());
     }
     models_[tree_idx]->SetLeafOutput(leaf_idx, val);
+    const size_t tidx = static_cast<size_t>(tree_idx);
+    if (tidx < tree_unscaled_snapshots_.size() && tree_unscaled_snapshots_[tidx] != nullptr &&
+        tidx < tree_materialized_scale_.size()) {
+      auto& snap = *tree_unscaled_snapshots_[tidx];
+      const double s = tree_materialized_scale_[tidx];
+      if (s > 0.0 && static_cast<size_t>(leaf_idx) < snap.leaf_value.size()) {
+        double bias = 0.0;
+        if (!vector_leaf_mode_ && tree_idx < NumOutputPerIteration() &&
+            tidx < boost_from_average_bias_.size()) {
+          bias = boost_from_average_bias_[tidx];
+        }
+        snap.leaf_value[static_cast<size_t>(leaf_idx)] = (val - bias * (1.0 - s)) / s;
+      }
+    }
     InvalidateFlatForest();
   }
 
@@ -1209,8 +1275,33 @@ class GBDT : public GBDTBase {
    *  Acquires instance_mutex_ (non-recursive); callers MUST NOT hold instance_mutex_. */
   void FlushLazyShrinkage() const;
 
+  /*! \brief Materialize pending lazy shrinkage and active/completed Nesterov weights onto models_
+   *  from preserved unscaled snapshots in a single pass (acquires instance_mutex_). */
+  void MaterializeTreeScales() const;
+
   /*! \brief Restore per-target boost_from_average bias onto tree 0 of a vector-leaf model after Shrinkage(ratio). */
   void RestoreVectorLeafLazyBias(Tree* tree, double ratio) const;
+
+  /*! \brief Validate that RollbackToIteration(target_iteration) can complete without error BEFORE mutating state. */
+  void ValidateRollbackPrerequisites(int target_iteration) const;
+
+  /*! \brief Clamp legacy initialized prediction range [start_iteration_for_pred_, +num_iteration_for_pred_) to total_iters. */
+  inline void ClampPredictRangeToTotalIters(int total_iters) {
+    if (total_iters <= 0) {
+      start_iteration_for_pred_ = 0;
+      num_iteration_for_pred_ = 0;
+      return;
+    }
+    if (start_iteration_for_pred_ < 0) {
+      start_iteration_for_pred_ = 0;
+    }
+    if (start_iteration_for_pred_ >= total_iters) {
+      start_iteration_for_pred_ = total_iters;
+      num_iteration_for_pred_ = 0;
+    } else {
+      num_iteration_for_pred_ = std::min(num_iteration_for_pred_, total_iters - start_iteration_for_pred_);
+    }
+  }
 
   /*! \brief Create a ScoreUpdater matching train_score_updater_'s CPU/CUDA configuration. */
   std::unique_ptr<ScoreUpdater> CreateScoreUpdater(const Dataset* data, bool on_cuda) const;
@@ -1218,39 +1309,41 @@ class GBDT : public GBDTBase {
   /*! \brief Initialize or re-sync Nesterov lookahead buffers from current train/valid score updaters. */
   void InitNesterovBuffers();
 
+  /*! \brief Allocate and populate nesterov_f0/g/f_prev buffers for an active phase starting at nesterov_start_model_idx_. */
+  void RebuildNesterovBaselineBuffers();
+
   /*! \brief Clear Nesterov lookahead buffers and reset momentum state (preserving flushed trees). */
   void ResetNesterovState();
+
+  /*! \brief Flush and archive the active Nesterov phase into completed_nesterov_phases_ before clearing it
+   *  (used when reset_parameter disables nesterov or resets training data so prefix rollback/clone stays exact). */
+  void ArchiveAndResetNesterovState();
+
+  /*! \brief Clear active Nesterov buffers/state without flushing pending lazy scales or completed phases. */
+  void ClearActiveNesterovStateNoFlush();
 
   /*! \brief Recompute exact per-tree weights (nesterov_tree_w_, nesterov_tree_v_) from nesterov_iter_betas_. */
   void RecomputeNesterovTreeWeights() const;
 
+  /*! \brief Compute total desired Nesterov weights for a prefix [0, end_model) across completed and active phases.
+   *  Returns true if any tree in [0, end_model) has desired weight != 1.0. */
+  bool ComputeDesiredNesterovWeights(size_t end_model, std::vector<double>* out_target_w) const;
+
   /*! \brief Rescore train/valid actual (f) and lookahead (G) buffers from models_ after rollback. */
   void RescoreNesterovAfterRollback();
+
+  /*! \brief Rebuild train_score_updater_ and valid_score_updater_ once from init_score + surviving trees. */
+  void RebuildScoresFromScratch();
 
   /*! \brief Reset lazy shrinkage tracking to identity after direct model replacement. */
   inline void ResetLazyShrinkage() {
     lazy_log_scale_ = 0.0;
     tree_birth_log_scale_.assign(models_.size(), 0.0);
+    tree_materialized_scale_.assign(models_.size(), 1.0);
+    tree_unscaled_snapshots_.clear();
     has_pending_lazy_shrink_.store(false, std::memory_order_release);
-    nesterov_initialized_ = false;
-    nesterov_use_lookahead_for_grad_ = false;
-    nesterov_k_ = 0;
-    nesterov_start_model_idx_ = models_.size();
-    nesterov_iter_betas_.clear();
-    nesterov_iter_ks_.clear();
-    nesterov_tree_applied_w_.clear();
-    nesterov_tree_w_.clear();
-    nesterov_tree_v_.clear();
-    nesterov_f0_train_.reset();
-    nesterov_g_train_.reset();
-    nesterov_f_prev_train_.reset();
-    nesterov_f0_valid_.clear();
-    nesterov_g_valid_.clear();
-    nesterov_f_prev_valid_.clear();
-    nesterov_raw_grad_host_.clear();
-    #ifdef USE_CUDA
-    nesterov_raw_grad_cuda_.Clear();
-    #endif  // USE_CUDA
+    completed_nesterov_phases_.clear();
+    ClearActiveNesterovStateNoFlush();
   }
 
   /*! \brief grow the following trees without the ridge and, where max_delta_step is automatic, with its limit */
@@ -1328,16 +1421,26 @@ class GBDT : public GBDTBase {
   /*! \brief Append a trained tree to models_ while recording its birth log-scale for lazy shrinkage. */
   inline void PushModelTree(std::unique_ptr<Tree> tree) {
     CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    CHECK_EQ(tree_materialized_scale_.size(), models_.size());
     models_.push_back(std::move(tree));
     tree_birth_log_scale_.push_back(lazy_log_scale_);
+    tree_materialized_scale_.push_back(1.0);
+    if (!tree_unscaled_snapshots_.empty()) {
+      tree_unscaled_snapshots_.push_back(nullptr);
+    }
   }
 
-  /*! \brief Remove the last tree from models_ while keeping tree_birth_log_scale_ aligned. */
+  /*! \brief Remove the last tree from models_ while keeping scale tracking aligned. */
   inline void PopModelTree() {
     CHECK(!models_.empty());
     CHECK_EQ(tree_birth_log_scale_.size(), models_.size());
+    CHECK_EQ(tree_materialized_scale_.size(), models_.size());
     models_.pop_back();
     tree_birth_log_scale_.pop_back();
+    tree_materialized_scale_.pop_back();
+    if (tree_unscaled_snapshots_.size() > models_.size()) {
+      tree_unscaled_snapshots_.resize(models_.size());
+    }
   }
   /*!
   * \brief Print eval result and check early stopping
@@ -1654,10 +1757,24 @@ class GBDT : public GBDTBase {
   int cuda_device_id_ = 0;
   /*! \brief Whether lazy per-tree shrinkage factors need materialization before reading models_. */
   mutable std::atomic<bool> has_pending_lazy_shrink_{false};
-  /*! \brief Cumulative log scale factor applied to existing trees since the last FlushLazyShrinkage(). */
+  /*! \brief Cumulative log scale factor applied to existing trees. */
   mutable double lazy_log_scale_ = 0.0;
-  /*! \brief Value of lazy_log_scale_ when each tree in models_ was added; effective scale is exp(lazy_log_scale_ - tree_birth_log_scale_[i]). */
+  /*! \brief Immutable value of lazy_log_scale_ when each tree in models_ was added. */
   mutable std::vector<double> tree_birth_log_scale_;
+  /*! \brief Effective scale currently materialized into each tree in models_ relative to its unscaled birth state. */
+  mutable std::vector<double> tree_materialized_scale_;
+  /*! \brief Lazily captured unscaled birth values for trees mutated by MaterializeTreeScales() so subsequent
+   *  prefix rollback/clone/save remains lossless even after flushing strong shrinkage. */
+  mutable std::vector<std::unique_ptr<Tree::LeafScaleSnapshot>> tree_unscaled_snapshots_;
+  /*! \brief Closed Nesterov phases archived when reset_parameter disables nesterov mid-training. */
+  struct CompletedNesterovPhase {
+    size_t start_model_idx = 0;
+    size_t end_model_idx = 0;
+    std::vector<double> iter_betas;
+    std::vector<int> iter_ks;
+    std::vector<double> applied_w;
+  };
+  std::vector<CompletedNesterovPhase> completed_nesterov_phases_;
   /*! \brief Nesterov-accelerated boosting (AGB) state. */
   bool nesterov_initialized_ = false;
   bool nesterov_use_lookahead_for_grad_ = false;
