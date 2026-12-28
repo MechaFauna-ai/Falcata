@@ -1576,6 +1576,7 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   cloned->feature_infos_ = feature_infos_;
   cloned->linear_tree_ = linear_tree_;
   cloned->loaded_parameter_ = FormatLoadedParameter();
+  cloned->strided_member_objectives_ = strided_member_objectives_;
   cloned->parser_config_str_ = parser_config_str_;
   if (cat_ctr_pool_ != nullptr) {
     cloned->cat_ctr_pool_ = cat_ctr_pool_->Clone();
@@ -1937,6 +1938,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->oblique_pool_ = ref->oblique_pool_->Clone();
   }
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
+  if (strided_members) {
+    for (int k = 0; k < K; ++k) merged->strided_member_objectives_.push_back(members[k]->ObjectiveString());
+  }
   bool any_without_stats = false;
   bool any_without_diag = false;
   for (int k = 0; k < K; ++k) {

@@ -52,6 +52,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - `ModelSpec(target_transform="asinh")` and `"clip"` add regression candidates
   trained on a compressed copy of a signed heavy-tailed target and calibrated
   back to target units (`FLC_EnsembleTrainGroupEx`). No preset adds them.
+- `ModelSpec(signed_magnitude=True)` adds a two-model regression candidate for
+  signed targets: an L2 model of the size times a cross-entropy model of the
+  direction (`FLC_EnsembleTrainSignedMagnitude`). No preset adds it. Models that
+  contain one are saved as `FLCC` v3.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.

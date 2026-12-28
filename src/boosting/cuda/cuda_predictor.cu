@@ -753,6 +753,26 @@ __global__ void AddLog1pTermKernel(double* acc, const double* z_in, int64_t n_ro
   acc[r] = has_acc ? __dadd_rn(acc[r], y_inv) : y_inv;
 }
 
+// host version: MeanSignedMagnitude in signed_magnitude.hpp
+__global__ void AddSignedMagnitudeKernel(double* acc, const double* size_raw, const double* direction_raw,
+                                         int64_t n_rows, int num_pairs, double weight, double cap, bool has_acc) {
+  const int64_t r = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (r >= n_rows) {
+    return;
+  }
+  const double* size_row = size_raw + r * num_pairs;
+  const double* direction_row = direction_raw + r * num_pairs;
+  double sum = 0.0;
+  for (int k = 0; k < num_pairs; ++k) {
+    double m = size_row[k];
+    if (m < 0.0) m = 0.0;
+    if (cap > 0.0 && m > cap) m = cap;
+    sum = __dadd_rn(sum, __dmul_rn(m, tanh(__dmul_rn(0.5, direction_row[k]))));
+  }
+  const double v = __dmul_rn(weight, sum / static_cast<double>(num_pairs));
+  acc[r] = has_acc ? __dadd_rn(acc[r], v) : v;
+}
+
 template <typename TIn>
 __global__ void AssembleL2MetaKernel(const double* fam_raw, const double* weights, int k_families,
                                      double l2_intercept, double sig_scale, const TIn* raw_data,
@@ -1004,6 +1024,14 @@ void LaunchAddLog1pTermKernel(double* acc, const double* z_in, int64_t n_rows, d
   if (n_rows <= 0) return;
   AddLog1pTermKernel<<<Blocks(n_rows, kRowBlockSize), kRowBlockSize, 0, stream>>>(
       acc, z_in, n_rows, weight, smearing, z_lo, z_hi, has_acc);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchAddSignedMagnitudeKernel(double* acc, const double* size_raw, const double* direction_raw, int64_t n_rows,
+                                    int num_pairs, double weight, double cap, bool has_acc, cudaStream_t stream) {
+  if (n_rows <= 0) return;
+  AddSignedMagnitudeKernel<<<Blocks(n_rows, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      acc, size_raw, direction_raw, n_rows, num_pairs, weight, cap, has_acc);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

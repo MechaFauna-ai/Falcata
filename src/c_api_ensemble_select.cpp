@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "boosting/composite_boosting.hpp"
+#include "boosting/signed_magnitude.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "boosting/ensemble_group_blend.hpp"
 #include "boosting/ensemble_imbalance.hpp"
@@ -1487,6 +1488,80 @@ int FLC_BoosterCreateCompositeL2Stack(BoosterHandle l1_strided_handle,
   std::unique_ptr<Falcata::CompositeBoosting> comp = Falcata::CompositeBoosting::CreateL2Stack(
       l1_gbdt, l2_gbdt, w_vec, intercept, sig_scale, top_vec, obj);
   auto out = std::unique_ptr<Falcata::Booster>(new Falcata::Booster(std::move(comp)));
+  *out_handle = out.release();
+  API_END();
+}
+
+int FLC_BoosterCreateSignedMagnitude(BoosterHandle size_handle, BoosterHandle direction_handle, int size_num_iteration,
+                                     int direction_num_iteration, double magnitude_cap, BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(size_handle);
+  CHECK_NOTNULL(direction_handle);
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  const auto size_snap = reinterpret_cast<const Falcata::Booster*>(size_handle)
+                             ->Clone(0, size_num_iteration > 0 ? size_num_iteration : -1);
+  const auto direction_snap = reinterpret_cast<const Falcata::Booster*>(direction_handle)
+                                  ->Clone(0, direction_num_iteration > 0 ? direction_num_iteration : -1);
+  Falcata::HybridSignedMagnitudeSpec spec;
+  spec.size = dynamic_cast<const Falcata::GBDT*>(size_snap->GetBoosting());
+  spec.direction = dynamic_cast<const Falcata::GBDT*>(direction_snap->GetBoosting());
+  spec.magnitude_cap = magnitude_cap;
+  if (spec.size == nullptr || spec.direction == nullptr) {
+    Log::Fatal("FLC_BoosterCreateSignedMagnitude: both handles must wrap a GBDT Booster");
+  }
+  std::unique_ptr<Falcata::Booster> out(
+      new Falcata::Booster(Falcata::CompositeBoosting::CreateWithSignedMagnitude(nullptr, {spec}, 0.0)));
+  *out_handle = out.release();
+  API_END();
+}
+
+int FLC_BoosterAddSignedMagnitudeTerms(BoosterHandle base_handle, const BoosterHandle* term_handles,
+                                       const double* weights, int32_t num_terms, double intercept,
+                                       BoosterHandle* out_handle) {
+  API_BEGIN();
+  CHECK_NOTNULL(out_handle);
+  *out_handle = nullptr;
+  if (num_terms < 1) {
+    Log::Fatal("FLC_BoosterAddSignedMagnitudeTerms: num_terms must be >= 1, got %d", num_terms);
+  }
+  CHECK_NOTNULL(term_handles);
+  CHECK_NOTNULL(weights);
+  std::vector<std::unique_ptr<Falcata::Booster>> snaps;
+  std::vector<Falcata::HybridSignedMagnitudeSpec> specs;
+  std::vector<std::unique_ptr<Falcata::GBDT>> constants;
+  for (int32_t i = 0; i < num_terms; ++i) {
+    CHECK_NOTNULL(term_handles[i]);
+    snaps.push_back(reinterpret_cast<const Falcata::Booster*>(term_handles[i])->Clone(0, -1));
+    const auto* term = dynamic_cast<const Falcata::CompositeBoosting*>(snaps.back()->GetBoosting());
+    if (term == nullptr || term->hybrid_signed_terms().size() != 1 || term->primary_gbdt() != nullptr ||
+        term->secondary_gbdt() != nullptr || !term->hybrid_log1p_terms().empty() ||
+        term->hybrid_rff_term() != nullptr || !term->hybrid_neural_terms().empty() ||
+        term->hybrid_scalar_intercept() != 0.0) {
+      Log::Fatal("FLC_BoosterAddSignedMagnitudeTerms: term %d was not made by FLC_BoosterCreateSignedMagnitude", i);
+    }
+    const auto& st = term->hybrid_signed_terms()[0];
+    Falcata::HybridSignedMagnitudeSpec spec;
+    spec.size = st.size.get();
+    spec.direction = st.direction.get();
+    spec.weight = st.weight * weights[i];
+    if (spec.weight == 0.0) {
+      // such a term only passes on its feature schema, so its trees must not show up in the result
+      for (const Falcata::GBDT** head : {&spec.size, &spec.direction}) {
+        constants.push_back(Falcata::GBDT::BuildMergedEnsemble({*head}, {0.0}, /*strided_members=*/false, {},
+                                                               /*intercept=*/0.0));
+        *head = constants.back().get();
+      }
+    }
+    spec.magnitude_cap = st.magnitude_cap;
+    specs.push_back(spec);
+  }
+  std::unique_ptr<Falcata::Booster> base_snap;
+  if (base_handle != nullptr) {
+    base_snap = reinterpret_cast<const Falcata::Booster*>(base_handle)->Clone(0, -1);
+  }
+  std::unique_ptr<Falcata::Booster> out(new Falcata::Booster(Falcata::CompositeBoosting::CreateWithSignedMagnitude(
+      base_snap == nullptr ? nullptr : base_snap->GetBoosting(), specs, intercept)));
   *out_handle = out.release();
   API_END();
 }

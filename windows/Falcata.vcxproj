@@ -294,6 +294,7 @@
     <ClInclude Include="..\src\boosting\hurdle_reconcile.hpp" />
     <ClInclude Include="..\src\boosting\ensemble_orchestrator.hpp" />
     <ClInclude Include="..\src\boosting\ensemble_target_transform.hpp" />
+    <ClInclude Include="..\src\boosting\signed_magnitude.hpp" />
     <ClInclude Include="..\src\evaluation\group_bootstrap.hpp" />
     <ClInclude Include="..\src\metric\pooled_pearson.hpp" />
     <ClInclude Include="..\src\boosting\ibug.hpp" />
@@ -347,6 +348,7 @@
     <ClCompile Include="..\src\boosting\hurdle_reconcile.cpp" />
     <ClCompile Include="..\src\boosting\ensemble_orchestrator.cpp" />
     <ClCompile Include="..\src\boosting\ensemble_target_transform.cpp" />
+    <ClCompile Include="..\src\boosting\signed_magnitude.cpp" />
     <ClCompile Include="..\src\evaluation\group_bootstrap.cpp" />
     <ClCompile Include="..\src\c_api_ibug.cpp" />
     <ClCompile Include="..\src\c_api_ebm.cpp" />

@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "../boosting/composite_boosting.hpp"
+#include "../boosting/signed_magnitude.hpp"
 #include "../boosting/gbdt.h"
 #include "../boosting/predict_device_router.hpp"
 #include "../c_api_booster_internal.hpp"
@@ -610,6 +611,7 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
   comp_primary_.reset();
   comp_secondary_.reset();
   comp_log1p_.clear();
+  comp_signed_.clear();
 
   compressed_size_bytes_ = original_size_bytes_;
 
@@ -642,6 +644,14 @@ void AutoCompressorModel::BuildCpuBackendLocked() {
         auto cm = CompressAuto(l_wrap, sub_cfg, nullptr);
         comp_bytes += cm->compressed_size_bytes_;
         comp_log1p_.push_back(std::move(cm));
+      }
+      for (const auto& st : comp->hybrid_signed_terms()) {
+        for (const GBDT* head : {st.size.get(), st.direction.get()}) {
+          Booster h_wrap(head->Clone(0, -1));
+          auto cm = CompressAuto(h_wrap, sub_cfg, nullptr);
+          comp_bytes += cm->compressed_size_bytes_;
+          comp_signed_.push_back(std::move(cm));
+        }
       }
       if (const HybridRFFTerm* rff = comp->hybrid_rff_term()) {
         comp_bytes += static_cast<int64_t>(rff->model->ToBytes().size());
@@ -825,6 +835,7 @@ void EvalHybridCompositeCompressed(const CompositeBoosting& comp,
                                    const AutoCompressorModel* comp_primary,
                                    const AutoCompressorModel* comp_secondary,
                                    const std::vector<std::unique_ptr<AutoCompressorModel>>& comp_log1p,
+                                   const std::vector<std::unique_ptr<AutoCompressorModel>>& comp_signed,
                                    const ScalarT* data,
                                    int64_t num_rows,
                                    int32_t num_cols,
@@ -870,6 +881,25 @@ void EvalHybridCompositeCompressed(const CompositeBoosting& comp,
       if (z > lt.z_hi) z = lt.z_hi;
       const double y_inv = lt.weight * (std::exp(z) * lt.smearing - 1.0);
       out[r] = has_acc ? (out[r] + y_inv) : y_inv;
+    }
+    has_acc = true;
+  }
+  const auto& signed_terms = comp.hybrid_signed_terms();
+  for (size_t si = 0; si < signed_terms.size(); ++si) {
+    const auto& st = signed_terms[si];
+    if (st.weight == 0.0) continue;
+    const int pairs = st.size->NumberOfClasses();
+    // both heads have one output per pair, so work in chunks of about 16 MB each
+    const int64_t chunk = std::min<int64_t>(num_rows, std::max<int64_t>(1024, (int64_t{1} << 21) / pairs));
+    std::vector<double> size_out(static_cast<size_t>(chunk) * static_cast<size_t>(pairs));
+    std::vector<double> direction_out(size_out.size());
+    for (int64_t begin = 0; begin < num_rows; begin += chunk) {
+      const int64_t nr = std::min(chunk, num_rows - begin);
+      const ScalarT* rows = data + static_cast<size_t>(begin) * static_cast<size_t>(num_cols);
+      predict_sub(*comp_signed[2 * si], rows, nr, num_cols, eff_threads, size_out.data());
+      predict_sub(*comp_signed[2 * si + 1], rows, nr, num_cols, eff_threads, direction_out.data());
+      AddSignedMagnitudeTerm(size_out.data(), direction_out.data(), nr, pairs, st.weight, st.magnitude_cap, has_acc,
+                             out + begin);
     }
     has_acc = true;
   }
@@ -1079,7 +1109,7 @@ void AutoCompressorModel::PredictCpuFloat32(const float* data,
         }
       } else if (comp->kind() == CompositeKind::kHybridAdditive) {
         EvalHybridCompositeCompressed(
-            *comp, comp_primary_.get(), comp_secondary_.get(), comp_log1p_,
+            *comp, comp_primary_.get(), comp_secondary_.get(), comp_log1p_, comp_signed_,
             data, num_rows, num_cols, C, raw_score, eff_threads,
             [](const AutoCompressorModel& sub, const float* d, int64_t nr, int32_t nc, int nt, double* dst) {
               sub.PredictFloat32(d, nr, nc, true, nt, 1, false, nullptr, nullptr, dst);
@@ -1215,7 +1245,7 @@ void AutoCompressorModel::PredictCpuFloat64(const double* data,
         }
       } else if (comp->kind() == CompositeKind::kHybridAdditive) {
         EvalHybridCompositeCompressed(
-            *comp, comp_primary_.get(), comp_secondary_.get(), comp_log1p_,
+            *comp, comp_primary_.get(), comp_secondary_.get(), comp_log1p_, comp_signed_,
             data, num_rows, num_cols, C, raw_score, eff_threads,
             [](const AutoCompressorModel& sub, const double* d, int64_t nr, int32_t nc, int nt, double* dst) {
               sub.PredictFloat64(d, nr, nc, true, nt, 1, false, nullptr, nullptr, dst);
@@ -1732,6 +1762,13 @@ std::unique_ptr<AutoCompressorModel> CompressAuto(const Booster& ref_booster,
         const StructureProfile l_prof = InspectProfile(*lt.booster);
         total_nodes += l_prof.total_nodes;
         total_leaves += l_prof.total_leaves;
+      }
+    }
+    for (const auto& st : comp->hybrid_signed_terms()) {
+      for (const GBDT* head : {st.size.get(), st.direction.get()}) {
+        const StructureProfile h_prof = InspectProfile(*head);
+        total_nodes += h_prof.total_nodes;
+        total_leaves += h_prof.total_leaves;
       }
     }
     model->BuildCpuBackendLocked();

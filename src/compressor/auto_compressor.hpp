@@ -233,6 +233,7 @@ class AutoCompressorModel {
   std::unique_ptr<AutoCompressorModel> comp_primary_;
   std::unique_ptr<AutoCompressorModel> comp_secondary_;
   std::vector<std::unique_ptr<AutoCompressorModel>> comp_log1p_;
+  std::vector<std::unique_ptr<AutoCompressorModel>> comp_signed_;  // size and direction model of each term, in turn
 
   // Lazy GPU backend storage
   mutable std::mutex gpu_mu_;

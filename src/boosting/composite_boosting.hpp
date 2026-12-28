@@ -53,6 +53,25 @@ struct HybridNeuralTerm {
   double weight = 1.0;
 };
 
+/*!
+ * \brief Two-model signed term: the mean over K model pairs of ``min(max(0, size), cap) * (2 * q - 1)``.
+ *
+ * Both boosters have K outputs per row, and output k of one belongs to output k of the other.
+ */
+struct HybridSignedMagnitudeTerm {
+  std::unique_ptr<GBDT> size;
+  std::unique_ptr<GBDT> direction;
+  double weight = 1.0;
+  double magnitude_cap = 0.0;  // 0 = no bound
+};
+
+struct HybridSignedMagnitudeSpec {
+  const GBDT* size = nullptr;
+  const GBDT* direction = nullptr;
+  double weight = 1.0;
+  double magnitude_cap = 0.0;
+};
+
 struct HybridLog1pSpec {
   const GBDT* booster = nullptr;
   double weight = 1.0;
@@ -91,9 +110,10 @@ struct HybridNeuralSpec {
  *  3. ``kHybridAdditive``: combines an optional primary GBDT, optional clipped/weighted linear-tree
  *     GBDT, optional ``log1p`` Duan-smearing GBDT terms, optional ``RFFKernelModelData`` term,
  *     optional ``NeuralTabularModelData`` terms, scalar or per-class intercepts, and optional
- *     temperature scaling before objective output conversion.
+ *     temperature scaling before objective output conversion. Two-model signed magnitude terms
+ *     (``HybridSignedMagnitudeTerm``) are part of this kind.
  *
- * Persists natively in both text (``composite\n...`` v1/v2) and binary (``FLCC`` v1/v2 magic)
+ * Persists natively in both text (``composite\n...`` v1/v2/v3) and binary (``FLCC`` v1/v2/v3 magic)
  * formats and integrates directly with ``AutoCompressorModel`` (``FLC_CompressAuto``).
  */
 class CompositeBoosting final : public Boosting {
@@ -101,6 +121,8 @@ class CompositeBoosting final : public Boosting {
   static constexpr char kBinaryMagic[4] = {'F', 'L', 'C', 'C'};
   static constexpr uint32_t kBinaryVersionV1 = 1;
   static constexpr uint32_t kBinaryVersion = 2;
+  /*! \brief Written only by models with signed magnitude terms, which older readers must refuse */
+  static constexpr uint32_t kBinaryVersionV3 = 3;
   static constexpr int32_t kMaxRawFeatures = 1 << 20;
   static constexpr uint32_t kMaxHybridTerms = 256;
 
@@ -144,6 +166,15 @@ class CompositeBoosting final : public Boosting {
       const std::string& objective_str = std::string(),
       const std::vector<std::string>& feature_names = {});
 
+  /*!
+   * \brief Copy ``base`` as a scalar hybrid model and add signed magnitude terms to it.
+   * \param base      Single-output GBDT or hybrid composite with an identity output, or null for the terms alone
+   * \param terms     Terms to append (at least one)
+   * \param intercept Constant added to the base's own
+   */
+  static std::unique_ptr<CompositeBoosting> CreateWithSignedMagnitude(
+      const Boosting* base, const std::vector<HybridSignedMagnitudeSpec>& terms, double intercept);
+
   bool IsComposite() const override { return true; }
   /*! \brief one submodel whose feature contributions enter the composite's, times weight */
   struct ContribTerm {
@@ -176,6 +207,7 @@ class CompositeBoosting final : public Boosting {
   const std::vector<HybridLog1pTerm>& hybrid_log1p_terms() const { return log1p_terms_; }
   const HybridRFFTerm* hybrid_rff_term() const { return rff_term_.get(); }
   const std::vector<HybridNeuralTerm>& hybrid_neural_terms() const { return neural_terms_; }
+  const std::vector<HybridSignedMagnitudeTerm>& hybrid_signed_terms() const { return signed_terms_; }
   double hybrid_scalar_intercept() const { return hybrid_scalar_intercept_; }
   const std::vector<double>& hybrid_class_intercepts() const { return hybrid_class_intercepts_; }
   double temperature() const { return temperature_; }
@@ -381,7 +413,8 @@ class CompositeBoosting final : public Boosting {
 
   const char* SubModelName() const override { return "composite"; }
   std::string GetLoadedParam() const override {
-    return loaded_parameter_.empty() ? std::string("{}") : loaded_parameter_;
+    if (!loaded_parameter_.empty()) return loaded_parameter_;
+    return signed_terms_.empty() ? std::string("{}") : EmbeddedDeviceParam();
   }
   std::string ParserConfigStr() const override { return std::string(); }
   std::unique_ptr<Boosting> Clone(int start_iteration, int num_iteration) const override;
@@ -390,6 +423,11 @@ class CompositeBoosting final : public Boosting {
   void InitObjectiveFromString();
   void ValidateState() const;
   void ResetAllFields();
+  /*! \brief A submodel to take feature names from, or null */
+  const GBDT* SchemaReference() const;
+  /*! \brief The GPU device_type of the submodels as a JSON object ("{}" for CPU ones), so that a reloaded model
+  * still routes prediction the way it did before saving */
+  std::string EmbeddedDeviceParam() const;
   void ExpandMapRow(const std::unordered_map<int, double>& features, std::vector<double>* dense) const;
   std::string SaveModelToStringV2(int feature_importance_type) const;
   bool LoadModelFromStringV2(const char* buffer, size_t len);
@@ -430,6 +468,7 @@ class CompositeBoosting final : public Boosting {
   std::vector<HybridLog1pTerm> log1p_terms_;
   std::unique_ptr<HybridRFFTerm> rff_term_;
   std::vector<HybridNeuralTerm> neural_terms_;
+  std::vector<HybridSignedMagnitudeTerm> signed_terms_;
   double hybrid_scalar_intercept_ = 0.0;
   std::vector<double> hybrid_class_intercepts_;
   double temperature_ = 1.0;

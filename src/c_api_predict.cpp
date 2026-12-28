@@ -63,6 +63,7 @@
 #include "c_api_booster_internal.hpp"
 #include "c_api_csc_row_iterator.hpp"
 #include "boosting/composite_boosting.hpp"
+#include "boosting/signed_magnitude.hpp"
 #include "boosting/ensemble_aggregate.hpp"
 #include "c_api_internal.hpp"
 #include "objective/distributional_math.hpp"
@@ -4426,6 +4427,11 @@ double ComputeMeanSplitsPerRow(const Boosting* boosting, int start_iteration, in
         splits += SumSubBoostingMeanSplits(lt.booster.get(), 0, -1);
       }
     }
+    for (const auto& st : comp->hybrid_signed_terms()) {
+      if (st.weight != 0.0) {
+        splits += SumSubBoostingMeanSplits(st.size.get(), 0, -1) + SumSubBoostingMeanSplits(st.direction.get(), 0, -1);
+      }
+    }
     const HybridRFFTerm* rff = comp->hybrid_rff_term();
     if (rff != nullptr && rff->weight != 0.0 && rff->model != nullptr) {
       // Approximate per-row RFF MAC work in equivalent tree-split units for CPU vs GPU auto-routing.
@@ -5039,6 +5045,11 @@ void Booster::ChoosePredictDeviceMetal(int64_t nrow, int32_t ncol, int in_itemsi
         n_trees += count_sub(lt.booster.get());
       }
     }
+    for (const auto& st : comp->hybrid_signed_terms()) {
+      if (st.weight != 0.0) {
+        n_trees += count_sub(st.size.get()) + count_sub(st.direction.get());
+      }
+    }
   } else {
     return;
   }
@@ -5407,6 +5418,20 @@ void Booster::PredictMetalUnlocked(int start_iteration, int num_iteration, int p
             const double y_inv = lt.weight * (std::exp(z) * lt.smearing - 1.0);
             out_chunk[r] = has_acc ? (out_chunk[r] + y_inv) : y_inv;
           }
+          has_acc = true;
+        }
+        for (const auto& st : comp->hybrid_signed_terms()) {
+          if (st.weight == 0.0) continue;
+          const int pairs = st.size->NumberOfClasses();
+          const size_t n_vals = static_cast<size_t>(nr) * static_cast<size_t>(pairs);
+          std::vector<double> size_out(n_vals);
+          std::vector<double> direction_out(n_vals);
+          eval_sub_gbdt(st.size.get(), chunk_data, data_type, nr, ncol, chunk_rm, num_raw_feat,
+                        config.deterministic, size_out.data());
+          eval_sub_gbdt(st.direction.get(), chunk_data, data_type, nr, ncol, chunk_rm, num_raw_feat,
+                        config.deterministic, direction_out.data());
+          AddSignedMagnitudeTerm(size_out.data(), direction_out.data(), nr, pairs, st.weight, st.magnitude_cap, has_acc,
+                                 out_chunk);
           has_acc = true;
         }
         const int inner_threads = (nr >= 64) ? 0 : 1;

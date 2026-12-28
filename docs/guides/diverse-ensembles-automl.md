@@ -127,6 +127,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
   - When `|skewness| > 1.5` (`n_rows >= 30`), C++ (`FLC_EnsembleSkewedRegressionFamilies`) appends a robust `gbdt_huber` (`objective="huber"`) family trained on the shared `Dataset` via `FLC_EnsembleTrainFoldMembers` and merged directly into the single flat `Booster`.
   - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` exports one flat native `Booster`; if any `log1p` family survives selection, `to_booster()`, `predict()`, and `compress("auto")` compile and evaluate the hybrid natively in C++ `CompositeBoosting` (`FLCC` v2; set `skewed_target=False` to force a flat single-GBDT export).
 - **Robust target transforms (`ModelSpec.target_transform="asinh"` / `"clip"`)**: opt-in regression candidates for signed heavy-tailed targets; no preset adds them. See [Robust Target Transforms](#robust-target-transforms).
+- **Signed magnitude candidate (`ModelSpec.signed_magnitude`)**: an opt-in two-model regression candidate for signed targets; no preset adds it. See [Signed Magnitude Candidate](#signed-magnitude-candidate).
 - **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
 - **Path-smoothed & bottom-up post-pruned GBDT**: `path_smooth` + `post_prune_gamma`
@@ -226,6 +227,53 @@ row policies (`rows=`, `tomek=`);
 `fit()` raises an error if they are.
 
 **Backends**: CPU, CUDA, and Metal.
+
+### Signed Magnitude Candidate
+
+When the size and the sign of a target depend on different features, one L2 model has to learn both at once.
+`signed_magnitude` splits the task into two models with the same tree settings:
+
+| Model | Objective | Target | Weight |
+| --- | --- | --- | --- |
+| Size | `regression` | `S = abs(y)` | row weight `w` |
+| Direction | `cross_entropy` | `(1 + y / S) / 2`, so 0 or 1 | `w * S`; rows with weight 0 are left out |
+
+The candidate predicts `min(max(0, size), cap) * (2 * q - 1)`, where `q` is the predicted probability of an upward move.
+
+```python
+specs = flc.default_diverse_specs(task="regression", preset="fast") + [
+    flc.ModelSpec("signed", {"num_leaves": 31}, signed_magnitude=True),
+    flc.ModelSpec("signed_cap", {"num_leaves": 31}, signed_magnitude=flc.SignedMagnitude(cap=5.0)),
+]
+ens = flc.DiverseEnsemble(task="regression", specs=specs).fit(X, y)
+```
+
+- **Separate magnitudes.** `SignedMagnitude(positive=A, negative=B)` takes non-negative upward and downward magnitudes, one
+  per training row, and uses `S = A + B` and a fractional direction target `(1 + (A - B) / S) / 2`. `y` stays the target that
+  candidates are scored on, so it should be `A - B`.
+- **Cap.** `cap` bounds the training target `S` and the predicted size. `A - B` is clamped to `[-S, S]` after the cap and
+  before the ratio.
+- **Out-of-fold scoring.** Both models are trained inside every fold and combined before the candidate is scored and blended
+  with the others.
+- **Averaging.** The two models of each fold and repeat are combined first, and the products are averaged after that, also after
+  saving and loading.
+- **Weight scale.** The direction weights of each training fold are divided by their mean `S`. This does not change what the
+  model aims for; it makes `min_sum_hessian_in_leaf` and `lambda_l2` independent of the unit of `y`.
+- **Folds without a direction.** If all training targets of a fold are zero, its direction model is constant and predicts 0. If a
+  held-out fold has only zeros, its direction model trains without early stopping.
+
+The winning ensemble, unless it also contains a family with a link function such as `poisson` or `reg_sqrt`, compiles into one
+`Booster` with an `FLCC` v3 or `composite` text v3 file, predicts on CPU and CUDA, and
+supports `compress("auto")` but no other compression method. A signed candidate needs the plain `regression` objective. `fit()`
+raises an error for `linear_tree`, sparse-oblique trees, vector-leaf trees, `reg_sqrt`, `boosting="rf"`,
+`monotone_constraints`, `model_shrink_rate`, `nesterov`, `target_transform`, and row policies (`rows=`, `tomek=`).
+
+Outside `DiverseEnsemble`, `flc.build_signed_magnitude_targets(y)` returns the targets and weights for `flc.train`, and
+`flc.Booster.create_signed_magnitude(size, direction)` combines the two Boosters.
+
+Next to a family with a link function, `predict()` blends all members on the target scale and refuses `offset` and `exposure`.
+
+**Backends**: CPU and CUDA. On Metal the two models use the same backend-neutral code, but they have not been run there yet.
 
 ## Automatic Feature Engineering & Embedded Pools
 

@@ -251,6 +251,7 @@ def compress(model: Any, method: str, **kwargs: Any) -> CompressedModel:
             getattr(model, "l2_applied_", False)
             or getattr(model, "linear_booster_", None) is not None
             or getattr(model, "log_target_boosters_", None)
+            or getattr(model, "signed_magnitude_boosters_", None)
             or (getattr(model, "rff_model_", None) is not None and float(getattr(model, "rff_weight_", 0.0)) != 0.0)
             or (
                 getattr(model, "neural_model_", None) is not None

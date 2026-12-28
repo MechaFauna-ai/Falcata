@@ -10358,6 +10358,170 @@ FALCATA_C_EXPORT int FLC_BoosterCreateCompositeHybrid(
     BoosterHandle* out_handle);
 
 /*!
+ * \brief Build the training targets of a two-model signed magnitude candidate.
+ *
+ * The size model is an L2 regression on ``S`` with the row's own weight ``w``. The direction model is a
+ * ``cross_entropy`` model on ``(1 + D / S) / 2`` with weight ``w * S``, trained on the rows where that weight is positive.
+ * Without separate magnitudes, ``S = |y|`` and ``D = y``; with them, ``S = positive + negative`` and
+ * ``D = positive - negative``. A cap is applied to ``S`` first, then ``D`` is clamped to ``[-S, S]``, and only then the
+ * ratio is taken, so the direction target always lies in ``[0, 1]``. It is 0.5 where ``S`` is 0.
+ *
+ * \param y                    Signed target of length ``num_data``; may be NULL when both magnitudes are given
+ * \param positive             Upward magnitudes, finite and >= 0 (nullable; both magnitudes or neither)
+ * \param negative             Downward magnitudes, finite and >= 0 (nullable; both magnitudes or neither)
+ * \param weights              Row weights (nullable for 1)
+ * \param num_data             Number of rows
+ * \param magnitude_cap        Upper bound on ``S``, finite and > 0; 0 means no bound
+ * \param[out] out_size             Targets of the size model, length ``num_data``
+ * \param[out] out_direction        Targets of the direction model, length ``num_data``
+ * \param[out] out_direction_weight Weights of the direction model, length ``num_data``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BuildSignedMagnitudeTargets(
+    const float* y,
+    const double* positive,
+    const double* negative,
+    const float* weights,
+    int64_t num_data,
+    double magnitude_cap,
+    float* out_size,
+    float* out_direction,
+    float* out_direction_weight);
+
+/*!
+ * \brief Train a two-model signed magnitude candidate with repeated cross-validation.
+ *
+ * Inside every fold of every repeat, an L2 size model and a cross-entropy direction model are trained on the targets of
+ * ``FLC_BuildSignedMagnitudeTargets``. Their out-of-fold predictions are combined to
+ * ``min(max(0, size), magnitude_cap) * (2 * q - 1)`` for each repeat, and the combined values are averaged over the
+ * repeats. Row weights of the Dataset are used once in each model. The direction weights ``w * S`` of a training fold are
+ * divided by their mean ``S``, so that regularization does not depend on the unit of the target.
+ *
+ * Both returned Boosters have one output per completed (repeat, fold) pair, in the same order, so
+ * ``FLC_BoosterCreateSignedMagnitude`` combines each pair before averaging. The labels and weights of the Datasets are
+ * replaced during training and put back before the function returns.
+ *
+ * Needs ``objective=regression``. ``reg_sqrt``, ``linear_tree``, ``split_axis=sparse_oblique``, ``tree_mode=vector_leaf``,
+ * ``boosting=rf``, ``monotone_constraints`` and an init score are refused.
+ *
+ * \param train_data                Dataset with the signed target as label (read only for the row count and restored
+ *                                  labels when ``positive`` and ``negative`` are given)
+ * \param nested_fold_datasets      Optional per-fold Datasets with fold-clean encodings, as in ``FLC_EnsembleTrainGroup``
+ * \param num_nested_fold_datasets  0 or ``nfold``
+ * \param repeat_use_nested         Optional ``n_repeats`` flags: which repeats use the nested Datasets (NULL = all)
+ * \param base_parameters           Training parameters
+ * \param param_override            Parameters of this candidate that override ``base_parameters`` (nullable)
+ * \param spec_index                Index of the candidate, used to derive its seeds
+ * \param num_iterations            Maximum number of boosting rounds of each model
+ * \param early_stopping_rounds     Early stopping patience of each model on its own held-out loss; 0 uses
+ *                                  ``early_stopping_round`` of the parameters (off by default)
+ * \param feature_mask              Optional mask of ``num_mask_features`` allowed features (nullable)
+ * \param num_mask_features         Length of ``feature_mask``
+ * \param positive                  Optional upward magnitudes, length ``num_data`` (nullable; both or neither)
+ * \param negative                  Optional downward magnitudes, length ``num_data`` (nullable; both or neither)
+ * \param magnitude_cap             Upper bound on the magnitude in training and prediction; 0 means no bound
+ * \param nfold                     Number of folds, in [2, 256]
+ * \param n_repeats                 Number of repeats, >= 1
+ * \param repeated_fold_ids         ``n_repeats * num_data`` fold ids, one repeat after the other
+ * \param num_data                  Number of rows
+ * \param is_cuda                   Non-zero to train on CUDA
+ * \param seed                      Base seed
+ * \param base_seed_offset          Offset added to the seed
+ * \param time_limit_sec            Soft time limit for all repeats; 0 means no limit
+ * \param[out] out_size_booster      Size model, or NULL when no repeat completed (free with ``FLC_BoosterFree``)
+ * \param[out] out_direction_booster Direction model, or NULL when no repeat completed (free with ``FLC_BoosterFree``)
+ * \param[out] out_best_iterations   Optional ``2 * n_repeats * nfold`` values: the size models, then the direction models
+ * \param[out] out_oof_preds         Optional ``num_data`` combined out-of-fold predictions (NaN when no repeat completed)
+ * \param[out] out_completed_reps    Optional number of completed repeats
+ * \param[out] out_time_limit_reached Optional flag: the time limit stopped training early
+ * \param[out] out_train_s           Optional training time in seconds
+ * \param[out] out_trees_trained     Optional number of trees trained in both models
+ * \param[out] out_effective_trees   Optional number of trees kept in both models
+ * \param[out] out_peak_vram_mb      Optional largest device memory use in MB; 0 where the trainer does not measure it
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleTrainSignedMagnitude(
+    DatasetHandle train_data,
+    const DatasetHandle* nested_fold_datasets,
+    int num_nested_fold_datasets,
+    const uint8_t* repeat_use_nested,
+    const char* base_parameters,
+    const char* param_override,
+    int spec_index,
+    int num_iterations,
+    int early_stopping_rounds,
+    const uint8_t* feature_mask,
+    int num_mask_features,
+    const double* positive,
+    const double* negative,
+    double magnitude_cap,
+    int nfold,
+    int n_repeats,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    int is_cuda,
+    int seed,
+    int base_seed_offset,
+    double time_limit_sec,
+    BoosterHandle* out_size_booster,
+    BoosterHandle* out_direction_booster,
+    int* out_best_iterations,
+    double* out_oof_preds,
+    int* out_completed_reps,
+    int* out_time_limit_reached,
+    double* out_train_s,
+    int64_t* out_trees_trained,
+    int64_t* out_effective_trees,
+    double* out_peak_vram_mb);
+
+/*!
+ * \brief Combine a size model and a direction model into one signed Booster.
+ *
+ * Predicts the mean over the K outputs of ``min(max(0, size[k]), magnitude_cap) * (2 * q[k] - 1)``, where ``q[k]`` is the
+ * sigmoid of output k of the direction model. Merge models of several seeds or folds with
+ * ``FLC_EnsembleMergeBoosters(..., strided_members=1, ...)`` first, in the same order for both, so that each pair is
+ * combined before averaging. The result is a ``CompositeBoosting`` Booster stored as ``FLCC`` v3 or ``composite`` text v3.
+ *
+ * Both models must have been trained on the same feature names in the same order.
+ *
+ * \param size_handle             GBDT with K outputs, trained on magnitudes
+ * \param direction_handle        GBDT with K outputs, trained with ``objective=cross_entropy``
+ * \param size_num_iteration      Iterations of the size model to keep, e.g. its best iteration; <= 0 means all
+ * \param direction_num_iteration Iterations of the direction model to keep; <= 0 means all
+ * \param magnitude_cap           Upper bound on the predicted magnitude; 0 means no bound
+ * \param[out] out_handle         New Booster (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterCreateSignedMagnitude(
+    BoosterHandle size_handle,
+    BoosterHandle direction_handle,
+    int size_num_iteration,
+    int direction_num_iteration,
+    double magnitude_cap,
+    BoosterHandle* out_handle);
+
+/*!
+ * \brief Create a Booster that adds weighted signed magnitude Boosters to another Booster.
+ *
+ * \param base_handle   Single-output GBDT, or hybrid composite Booster, with an identity output and
+ *                      temperature 1 (NULL for the terms alone)
+ * \param term_handles  Boosters made by ``FLC_BoosterCreateSignedMagnitude``
+ * \param weights       Weight of each term, finite; a term with weight 0 keeps its feature schema,
+ *                      with constant 0 trees
+ * \param num_terms     Number of terms (>= 1)
+ * \param intercept     Constant added to the prediction of the base
+ * \param[out] out_handle New Booster (free with ``FLC_BoosterFree``)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterAddSignedMagnitudeTerms(
+    BoosterHandle base_handle,
+    const BoosterHandle* term_handles,
+    const double* weights,
+    int32_t num_terms,
+    double intercept,
+    BoosterHandle* out_handle);
+
+/*!
  * \brief Select up to ``top_k`` diverse finite candidate families from Stage-1 screening OOF losses.
  *
  * Excludes non-finite candidate losses (failing if zero finite candidates exist), preserves the
@@ -10994,6 +11158,7 @@ FALCATA_C_EXPORT int FLC_EnsemblePruneIncompleteFamilies(
 #define C_API_ENSEMBLE_SPEC_IN_MASK_INTERACTIONS    (1u << 4)  /*!< Spec masks FeaturePool pairwise interactions */
 #define C_API_ENSEMBLE_SPEC_IN_HAS_TARGET_TRANSFORM (1u << 5)  /*!< Spec sets a target_transform */
 #define C_API_ENSEMBLE_SPEC_IN_LOG1P                (1u << 6)  /*!< Spec uses target_transform="log1p" */
+#define C_API_ENSEMBLE_SPEC_IN_SIGNED_MAGNITUDE      (1u << 7)  /*!< Spec is a two-model signed magnitude candidate */
 
 /*! \brief Per-spec output classification flag bits for ``FLC_EnsembleClassifySpecs``. */
 #define C_API_ENSEMBLE_SPEC_OUT_IS_LINEAR             (1u << 0)   /*!< Effective linear_tree=true */
@@ -11013,7 +11178,8 @@ FALCATA_C_EXPORT int FLC_EnsemblePruneIncompleteFamilies(
 #define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_REG_SQRT (1u << 14) /*!< Spec or base enables reg_sqrt with a target transform */
 #define C_API_ENSEMBLE_SPEC_OUT_LOG1P_INVALID_OBJ     (1u << 15)  /*!< Spec sets non-L2 regression objective with a target transform */
 #define C_API_ENSEMBLE_SPEC_OUT_GROUP_TRANSFORMED     (1u << 16)  /*!< Assigned to the calibrated target-transform (asinh, clip) group */
-#define C_API_ENSEMBLE_SPEC_OUT_UNSUPPORTED_PARAM   (1u << 18)  /*!< Spec or base sets a parameter that its target transform refuses */
+#define C_API_ENSEMBLE_SPEC_OUT_GROUP_SIGNED_MAGNITUDE (1u << 17)  /*!< Assigned to the signed magnitude group */
+#define C_API_ENSEMBLE_SPEC_OUT_UNSUPPORTED_PARAM   (1u << 18)  /*!< Spec or base sets a parameter that its target transform or signed magnitude group refuses */
 
 /*! \brief Base-params compatibility flag bits returned in ``*out_compat_flags`` of ``FLC_EnsembleClassifySpecs``. */
 #define C_API_ENSEMBLE_COMPAT_DISALLOW_GBDT_PL        (1u << 0)  /*!< base_params disallow linear_split_gain=true */

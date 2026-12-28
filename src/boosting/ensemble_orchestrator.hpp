@@ -19,6 +19,8 @@
 
 namespace Falcata {
 
+struct FoldRowOptions;
+
 /*! \brief Seed derivation strategy matching DiverseEnsemble's family group callers. */
 enum class EnsembleOrchestratorSeedMode : int {
   kBatched = 0,        // seed + offset + rep*10007 + si*100 + f; setdefault bagging/extra/ff/(drop)
@@ -63,6 +65,8 @@ struct GroupTrainConfig {
   // Original-scale targets [num_data]. When set, the Dataset holds a transformed target: OOF
   // predictions are calibrated against these values and the calibration is folded into the trees.
   const double* calibration_target = nullptr;
+  /*! \brief Optional training rows and weight factors for fold members; null trains on every row outside the fold */
+  const FoldRowOptions* fold_row_options = nullptr;
 };
 
 /*! \brief Accumulated per-family training diagnostics across completed repeats. */

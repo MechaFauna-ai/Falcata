@@ -1679,7 +1679,7 @@ def _flcc_payload_end(file: Any, size: int) -> Optional[int]:
             payload_end = 92 + obj_len + 8 * w_len + 4 * top_len + p_len + s_len
             if payload_end <= size:
                 result = payload_end
-    elif version == 2:
+    elif version in (2, 3):  # v3 adds a signed magnitude section inside the payload
         total_bytes = int.from_bytes(hdr_prefix[8:16], "little")
         if 112 <= total_bytes <= size:
             result = total_bytes
@@ -5232,6 +5232,19 @@ def _auto_cuda_cost_defaults() -> Dict[str, float]:
 
 
 _AUTO_CUDA_COST = _auto_cuda_cost_defaults()
+
+
+def _link_scale_offset(offset: Optional[Any], exposure: Optional[Any]) -> np.ndarray:
+    """Validate a prediction ``offset`` or ``exposure`` and return it on the link scale."""
+    if exposure is not None:
+        exp_arr = np.asarray(exposure, dtype=np.float64).ravel()
+        if not np.all(np.isfinite(exp_arr)) or np.any(exp_arr <= 0.0):
+            raise ValueError("exposure must contain finite strictly positive values.")
+        return np.log(exp_arr)
+    off_arr = np.asarray(offset, dtype=np.float64).ravel()
+    if not np.all(np.isfinite(off_arr)):
+        raise ValueError("offset must contain finite values.")
+    return off_arr
 
 
 def _cuda_predictor_usable() -> bool:
@@ -9430,15 +9443,7 @@ class Booster:
         exposure: Optional[Any],
         kwargs: Dict[str, Any],
     ) -> np.ndarray:
-        if exposure is not None:
-            exp_arr = np.asarray(exposure, dtype=np.float64).ravel()
-            if not np.all(np.isfinite(exp_arr)) or np.any(exp_arr <= 0.0):
-                raise ValueError("exposure must contain finite strictly positive values.")
-            off_arr = np.log(exp_arr)
-        else:
-            off_arr = np.asarray(offset, dtype=np.float64).ravel()
-            if not np.all(np.isfinite(off_arr)):
-                raise ValueError("offset must contain finite values.")
+        off_arr = _link_scale_offset(offset, exposure)
         raw_pred = np.asarray(
             self.predict(
                 data=data,
@@ -11261,6 +11266,79 @@ class Booster:
         return bst
 
     @classmethod
+    def create_signed_magnitude(
+        cls, size: "Booster", direction: "Booster", *, magnitude_cap: Optional[float] = None
+    ) -> "Booster":
+        """Combine a size model and a ``cross_entropy`` direction model into one signed Booster.
+
+        Predicts the mean over the K outputs of ``min(max(0, size), magnitude_cap) * (2 * sigmoid(direction) - 1)``.
+        For several seeds or folds, first merge each head with ``merge_boosters(..., strided_members=True)`` in the same
+        order, so that every pair is combined before averaging. Models with a ``best_iteration`` keep only the trees up
+        to it. Both must have been trained on the same feature names in the same order. The result is stored as
+        ``FLCC`` v3.
+        """
+        if magnitude_cap is not None and not (np.isfinite(magnitude_cap) and magnitude_cap > 0):
+            raise ValueError(f"magnitude_cap must be a finite number > 0 or None, got {magnitude_cap!r}")
+        if size.pandas_categorical != direction.pandas_categorical:
+            raise ValueError("size and direction have incompatible pandas_categorical schemas")
+        out_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterCreateSignedMagnitude(
+                size._handle,
+                direction._handle,
+                ctypes.c_int(size.best_iteration),
+                ctypes.c_int(direction.best_iteration),
+                ctypes.c_double(magnitude_cap or 0.0),
+                ctypes.byref(out_handle),
+            )
+        )
+        bst = cls._from_handle(out_handle)
+        if size._trained_on_metal() or direction._trained_on_metal():
+            bst.params["device_type"] = "metal"
+        elif size._trained_on_cuda() or direction._trained_on_cuda():
+            bst.params["device_type"] = "cuda"
+        bst.pandas_categorical = deepcopy(size.pandas_categorical)
+        return bst
+
+    @classmethod
+    def _add_signed_magnitude_terms(
+        cls,
+        base: Optional["Booster"],
+        terms: List[Tuple["Booster", float]],
+        intercept: float,
+        pandas_categorical: Optional[List[List]],
+    ) -> "Booster":
+        members = ([base] if base is not None else []) + [term for term, _ in terms]
+        ref_pcat = pandas_categorical
+        for m in members:
+            if m.pandas_categorical is not None:
+                if ref_pcat is not None and m.pandas_categorical != ref_pcat:
+                    raise ValueError(
+                        "Submodels in create_composite_hybrid have incompatible pandas_categorical schemas."
+                    )
+                ref_pcat = m.pandas_categorical
+        weights = np.ascontiguousarray([float(w) for _, w in terms], dtype=np.float64)
+        out_handle = ctypes.c_void_p()
+        _safe_call(
+            _LIB.FLC_BoosterAddSignedMagnitudeTerms(
+                base._handle if base is not None else None,
+                (ctypes.c_void_p * len(terms))(*[term._handle for term, _ in terms]),
+                weights.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int32(len(terms)),
+                ctypes.c_double(intercept),
+                ctypes.byref(out_handle),
+            )
+        )
+        bst = cls._from_handle(out_handle)
+        if any(m._trained_on_metal() for m in members):
+            bst.params["device_type"] = "metal"
+        elif any(m._trained_on_cuda() for m in members):
+            bst.params["device_type"] = "cuda"
+        if ref_pcat is not None:
+            bst.pandas_categorical = deepcopy(ref_pcat)
+        return bst
+
+    @classmethod
     def create_composite_hybrid(
         cls,
         *,
@@ -11275,6 +11353,7 @@ class Booster:
         rff_col_indices: Optional[Iterable[int]] = None,
         neural_terms: Iterable[Tuple[Any, float, Iterable[int], Iterable[int]]] = (),
         neural_group_ids: Optional[Iterable[int]] = None,
+        signed_magnitude_terms: Iterable[Tuple["Booster", float]] = (),
         scalar_intercept: float = 0.0,
         class_intercepts: Optional[Iterable[float]] = None,
         temperature: float = 1.0,
@@ -11291,6 +11370,9 @@ class Booster:
         scalar or per-class intercepts, and optional temperature scaling into one native ``Booster``
         supporting ``.save_model()`` (``FLCC`` v2 / text), ``predict()``, and ``compress("auto")``.
 
+        ``signed_magnitude_terms`` takes ``(booster, weight)`` pairs with Boosters from
+        :meth:`create_signed_magnitude`. Models with such terms are stored as ``FLCC`` v3.
+
         When ``objective`` is ``None``, the output link is inferred from ``is_binary`` and ``num_classes``
         (``"multiclass num_class:<C>"`` for ``num_classes > 1``, ``"binary sigmoid:1"`` when
         ``is_binary=True``, otherwise ``"regression"``). Pass ``objective`` explicitly to use custom
@@ -11304,6 +11386,47 @@ class Booster:
             raise ValueError("primary must be a valid Booster or None")
         if linear is not None and linear._handle is None:
             raise ValueError("linear must be a valid Booster or None")
+
+        signed_list = list(signed_magnitude_terms)
+        if signed_list:
+            log1p_terms = list(log1p_terms)
+            neural_terms = list(neural_terms)
+            if num_raw_features <= 0 and primary is None and linear is None and not log1p_terms:
+                num_raw_features = signed_list[0][0].num_feature()
+            base: Optional["Booster"] = None
+            if primary is not None or linear is not None or log1p_terms or rff_model is not None or neural_terms:
+                base = cls.create_composite_hybrid(
+                    num_raw_features=num_raw_features,
+                    primary=primary,
+                    linear=linear,
+                    linear_weight=linear_weight,
+                    linear_clip_bounds=linear_clip_bounds,
+                    log1p_terms=log1p_terms,
+                    rff_model=rff_model,
+                    rff_weight=rff_weight,
+                    rff_col_indices=rff_col_indices,
+                    neural_terms=neural_terms,
+                    neural_group_ids=neural_group_ids,
+                    scalar_intercept=scalar_intercept,
+                    class_intercepts=class_intercepts,
+                    temperature=temperature,
+                    is_binary=is_binary,
+                    num_classes=num_classes,
+                    objective=objective,
+                    pandas_categorical=pandas_categorical,
+                )
+            elif is_binary or num_classes > 1 or class_intercepts is not None or temperature != 1.0:
+                raise ValueError("signed_magnitude_terms need a single-output model with an identity output")
+            elif objective is not None and objective.split() != ["regression"]:
+                raise ValueError(f"signed_magnitude_terms alone need objective='regression', got {objective!r}")
+            elif num_raw_features > 0 and num_raw_features != signed_list[0][0].num_feature():
+                raise ValueError(
+                    f"num_raw_features={num_raw_features}, but the signed magnitude terms were trained on "
+                    f"{signed_list[0][0].num_feature()} features"
+                )
+            return cls._add_signed_magnitude_terms(
+                base, signed_list, 0.0 if base is not None else float(scalar_intercept), pandas_categorical
+            )
 
         log_list = list(log1p_terms)
         n_log = len(log_list)
