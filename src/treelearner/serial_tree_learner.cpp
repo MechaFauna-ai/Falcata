@@ -4143,7 +4143,8 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   using vector_leaf_cpu::ResolvePlan;
   using vector_leaf_cpu::VectorLeafPlan;
   using vector_leaf_cpu::VectorSplitCandidate;
-  const uint64_t root_node_key = vector_leaf_key::Root(vec_tree_count_++);
+  const uint64_t tree_id = vec_tree_count_++;
+  const uint64_t root_node_key = vector_leaf_key::Root(tree_id);
   const VectorLeafPlan plan = ResolvePlan(config_, LabelMetadata(), trainable_targets_);
   const int T = plan.full_targets;
   const int K = plan.sketch_targets;
@@ -4262,7 +4263,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   }
 
   // The options that change the search or the outputs; without any of them everything below is the plain closed form.
-  const bool use_reg = vector_leaf_cpu::UsesRegSearch(config_) || plan.hessian_planes > 0;
+  const bool use_reg = VectorLeafUsesRegSearch(config_) || plan.hessian_planes > 0;
   const VectorLeafReg reg{config_->lambda_l1, VectorSearchMaxDeltaStep(config_), config_->path_smooth};
   const bool custom_bynode = col_sampler_.has_custom_bynode_sampling();
   const bool use_interactions = !config_->interaction_constraints_vector.empty();
@@ -4407,6 +4408,7 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
     }
     if (use_reg) {
       reg_node.node_key = node_key[static_cast<size_t>(leaf)];
+      reg_node.tree_id = tree_id;
       reg_node.parent_output = leaf_search_out[static_cast<size_t>(leaf)].data();
       if (use_monotone) {
         reg_node.bounds = leaf_bounds[static_cast<size_t>(leaf)].data();

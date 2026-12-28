@@ -60,8 +60,7 @@ models are judged against.
   and the per-plane leaf-splits init just takes the partition's index list),
   no L1/path-smooth/max_delta_step/extra-trees/monotone/interaction/
   forced-splits/CEGB, fp64 only (`cuda_precision=fp64`; quantized training IS
-  supported, see §3a), max_bin ≤ 256 (shared-memory finder), single GPU,
-  no `cat_random_search`.
+  supported, see §3a), max_bin ≤ 256 (shared-memory finder), single GPU.
 - **Categorical splits (supported).**
   `FindBestSplitsForLeafKernelVectorCategoricalInner` mirrors the scalar
   categorical inner (one-hot + `max_cat_threshold`-sorted many-vs-many) over

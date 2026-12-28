@@ -44,6 +44,25 @@ def _extra_draw(extra_seed, key, feature, n):
     return ((z >> 32) * n) >> 32
 
 
+class _Subset:
+    """cat_random_search: one trial's draw (vector_leaf_key::CategorySubset)."""
+
+    def __init__(self, extra_seed, key, feature, trial):
+        seeded = _mix(_mix(key ^ _mix(extra_seed ^ 0xA54FF53A5F1D36F1)) ^ feature)
+        self.state = _mix(seeded ^ (trial + 0x510E527FADE682D1))
+
+    def next(self, n):
+        self.state = (self.state + 0x9E3779B97F4A7C15) & MASK64
+        return ((_mix(self.state) >> 32) * n) >> 32
+
+    def pick(self, items, max_size):
+        need, chosen = 1 + self.next(max_size), []
+        for i, item in enumerate(items):
+            if len(chosen) < need and self.next(len(items) - i) < need - len(chosen):
+                chosen.append(item)
+        return chosen
+
+
 def _node_features(seed, key, num_features, fraction, allowed=None):
     """The features ColSampler::GetByNodeKeyed samples for a node (out of ``allowed``, sorted, if given)."""
     count = max(int(num_features * fraction + 0.5), 1)
@@ -99,6 +118,9 @@ DEFAULTS = {
     "monotone_constraints": None,
     "monotone_penalty": 0.0,
     "interaction_constraints": None,
+    "cat_random_search": 0,
+    "missing_value_policy": "default_direction",
+    "missing_imputation_seed": 29,
 }
 
 
@@ -137,12 +159,26 @@ class _Node:
     low: float = -np.inf  # monotone bounds of the outputs (per target below the first constrained split)
     high: float = np.inf
     branch: frozenset = frozenset()  # the features split on above the node
+    tree_index: int = 0
 
     def leaves(self):
         return [self] if self.left is None else self.left.leaves() + self.right.leaves()
 
 
-def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
+def _imputed_bin(position, hess, num_values, tree_index, feature, p):
+    """The bin that stands for the node's missing values: the mean one, or one drawn like an observed row."""
+    observed = (position >= 0) & (hess > 0)  # a row without any label does not count
+    if p["missing_value_policy"] == "local_imputation":
+        return np.average(position[observed], weights=hess[observed]) - 1e-9
+    first, last = position[observed].min(), position[observed].max()
+    signature = (int((hess > 0).sum()) << 20) ^ (int(first + 1) << 10) ^ int(last + 1)
+    z = (p["missing_imputation_seed"] << 32) ^ ((tree_index * 0x9E3779B97F4A7C15) & MASK64)
+    z = _mix(z ^ ((signature * 0x517CC1B727220A95) & MASK64) ^ feature)
+    share = np.cumsum(np.bincount(position[observed], hess[observed], num_values))
+    return int(np.argmax(share >= (z >> 11) / 2.0**53 * share[-1]))
+
+
+def _candidates(x, bins, is_cat, grad, hess, feature, key, tree_index, p):
     """Yield (left mask, l2) of every partition of the node the learner may choose for one feature."""
     n = len(x)
     if not is_cat:
@@ -150,6 +186,17 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
         num_bin = len(bins["values"]) + has_nan_bin
         drawn = _extra_draw(p["extra_seed"], key, feature, num_bin - 2) if p["extra_trees"] else None
         missing = np.isnan(x)
+        if has_nan_bin and p["missing_value_policy"] != "default_direction":
+            position = np.where(missing, -1, np.searchsorted(bins["values"], np.where(missing, 0, x)))
+            seen = position[(position >= 0) & (hess > 0)]
+            if num_bin <= 2 or len(seen) == 0:
+                return
+            imputed = _imputed_bin(position, hess, len(bins["values"]), tree_index, feature, p)
+            for t in range(num_bin - 2):
+                below = (position >= 0) & (position <= t)
+                if (drawn is None or t == drawn) and seen.min() <= t < seen.max():
+                    yield below | missing if t >= imputed else below, p["lambda_l2"]
+            return
         for t, value in enumerate(bins["values"]):
             if drawn is not None and t != drawn:
                 continue
@@ -171,6 +218,14 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
         rows = x == c
         if rows.sum() >= p["cat_smooth"]:
             stats.append((planes[rows].sum() / (hess[rows].sum() + p["cat_smooth"]), c, int(rows.sum())))
+    if p["cat_random_search"] > 0:
+        max_size = min(p["max_cat_threshold"], (len(stats) + 1) // 2)
+        for trial in range(p["cat_random_search"] if stats else 0):
+            subset = _Subset(p["extra_seed"], key, feature, trial).pick([s[1] for s in stats], max_size)
+            left = np.isin(x, subset)
+            if min(left.sum(), n - left.sum()) >= p["min_data_per_group"]:
+                yield left, p["lambda_l2"] + p["cat_l2"]
+        return
     stats.sort(key=lambda s: s[0])
     limit = min(len(stats), p["max_cat_threshold"], (len(stats) + 1) // 2)
     drawn = _extra_draw(p["extra_seed"], key, feature, limit - 1) if p["extra_trees"] else None
@@ -263,7 +318,7 @@ def _find_split(node, X, bins, cat, grad, hess, p, own):
         features = _node_features(p["feature_fraction_seed"], node.key, X.shape[1], p["feature_fraction_bynode"])
     for f in sorted(features):
         x = X[rows, f]
-        for mask, l2 in _candidates(x, bins[f], f in cat, grad[rows], hess[rows], f, node.key, p):
+        for mask, l2 in _candidates(x, bins[f], f in cat, grad[rows], hess[rows], f, node.key, node.tree_index, p):
             nl = int(mask.sum())
             hl = hess[rows][mask].sum()
             if min(nl, n - nl) < p["min_data_in_leaf"] or min(hl, H - hl) < p["min_sum_hessian_in_leaf"]:
@@ -320,7 +375,7 @@ def grow_reference(X, bins, cat, grad, hess, tree_index, params, own=None):
     if p["interaction_constraints"] is not None and p["monotone_constraints"] is None:
         p["monotone_constraints"] = [0] * X.shape[1]
     G, H = grad.sum(0), hess.sum()
-    root = _Node(np.arange(len(X)), _root_key(tree_index), 0, None)
+    root = _Node(np.arange(len(X)), _root_key(tree_index), 0, None, tree_index=tree_index)
     root.output = _output(G, H if own is None else own.sum(0), p["lambda_l2"], len(X), 0.0, {**p, "path_smooth": 0.0})
     _find_split(root, X, bins, cat, grad, hess, p, own)
     leaves = [root]
@@ -329,6 +384,7 @@ def grow_reference(X, bins, cat, grad, hess, tree_index, params, own=None):
         if best.split is None:
             break
         _split_node(best, p)
+        best.left.tree_index = best.right.tree_index = tree_index
         leaves.remove(best)
         for child in (best.left, best.right):
             if (p["max_depth"] <= 0 or child.depth < p["max_depth"]) and len(child.rows) >= 2 * p["min_data_in_leaf"]:
@@ -348,7 +404,7 @@ def grow_reference(X, bins, cat, grad, hess, tree_index, params, own=None):
     return root
 
 
-STUMP_OPTIONS = ("lambda_l1", "max_delta_step", "path_smooth", "extra_trees", "post_prune_gamma")
+STUMP_OPTIONS = ("lambda_l1", "max_delta_step", "path_smooth", "extra_trees", "post_prune_gamma", "cat_random_search")
 
 
 def reference_train(X, Y, weight, cat, params, rounds, booster, start=None, first_tree=0):
@@ -376,7 +432,8 @@ def reference_train(X, Y, weight, cat, params, rounds, booster, start=None, firs
                 leaves.append(1)
                 constrained = any(params.get("monotone_constraints") or ()) or params.get("interaction_constraints")
                 sampled = params.get("feature_fraction_bynode", 1.0) < 1.0
-                if any(params.get(k, 0) > 0 for k in STUMP_OPTIONS) or sampled or constrained:
+                imputed = params.get("missing_value_policy", "default_direction") != "default_direction"
+                if any(params.get(k, 0) > 0 for k in STUMP_OPTIONS) or sampled or constrained or imputed:
                     pred += np.average(Y, axis=0, weights=hess)
             continue
         for leaf in root.leaves():
@@ -388,10 +445,12 @@ def reference_train(X, Y, weight, cat, params, rounds, booster, start=None, firs
 # ---- data and training --------------------------------------------------------------------------------------------
 
 
-def make_data(seed, n=500, num_features=5, num_targets=3, nan=True, cat=(), num_cats=7):
+def make_data(seed, n=500, num_features=5, num_targets=3, nan=True, cat=(), num_cats=7, num_values=12, zeros=0.0):
     """Features with few distinct values, so that each value is a bin of its own; targets without ties."""
     rng = np.random.default_rng(seed)
-    X = rng.integers(0, 12, size=(n, num_features)).astype(np.float64)
+    X = rng.integers(0, num_values, size=(n, num_features)).astype(np.float64)
+    if zeros > 0:
+        X[rng.random(X.shape) < zeros] = 0.0  # a feature whose most frequent bin is the first one
     for f in cat:
         X[:, f] = rng.integers(0, num_cats, size=n)
     W = rng.normal(size=(num_features, num_targets))
@@ -407,7 +466,7 @@ def to_classes(Y):
     return np.argmax((Y - Y.mean(0)) / Y.std(0), axis=1)
 
 
-def train(device, X, Y, params, rounds=3, cat=(), weight=None, callbacks=None):
+def train(device, X, Y, params, rounds=3, cat=(), weight=None, callbacks=None, keep_data=False):
     p = {
         "objective": "multi_regression",
         "tree_mode": "vector_leaf",
@@ -425,7 +484,7 @@ def train(device, X, Y, params, rounds=3, cat=(), weight=None, callbacks=None):
         p.setdefault("quant_mode", "none")
         p.setdefault("cuda_plan", "auto,nonquant_deterministic:on")
     ds = flc.Dataset(X, label=Y, weight=weight, categorical_feature=list(cat), params={"min_data_in_bin": 1})
-    return flc.train(p, ds, num_boost_round=rounds, callbacks=callbacks)
+    return flc.train(p, ds, num_boost_round=rounds, callbacks=callbacks, keep_training_booster=keep_data)
 
 
 def leaves_per_tree(booster):
@@ -568,41 +627,46 @@ def test_missing_labels_in_regularized_leaves(from_average, name, weights, devic
     np.testing.assert_allclose(bst.predict(X), expected, rtol=2e-5, atol=2e-5)
 
 
-def _check_masked_splits(device, X, Y, params):
+def _check_masked_splits(device, X, Y, params, cat=()):
     """Check one tree against the brute-force search that scores every target with its own labelled rows.
 
     Every split must reach the best gain for its rows, and the leaf with the best gain must be split first. (Partitions
     with equal gains are common: a row without labels of the targets that gain can go to either side.)
     """
-    bst = train(device, X, Y, params, rounds=1)
+    bst = train(device, X, Y, params, 1, cat)
     p = {**DEFAULTS, **params}
     labelled = ~np.isnan(Y)
     own = labelled.astype(np.float64)
     hess = np.average(labelled, axis=1, weights=params.get("target_weights"))
     bins = [{"values": np.unique(x[~np.isnan(x)]), "nan": bool(np.isnan(x).any())} for x in X.T]
+    infos = next(line for line in bst.model_to_string().splitlines() if line.startswith("feature_infos=")).split(" ")
+    for f in cat:
+        bins[f] = {"cats": [int(c) for c in infos[f].split("=")[-1].split(":") if int(c) >= 0]}
     grad = np.where(labelled, -np.nan_to_num(Y), 0.0)
     leaf = bst.predict(X, pred_leaf=True).reshape(-1)
     no_output = np.zeros(Y.shape[1])
     split_gains, leaf_gains = {}, []
 
-    def gain_of(rows):
-        return _gain(grad[rows].sum(0), own[rows].sum(0), p["lambda_l2"], len(rows), no_output, p)
+    def gain_of(rows, extra_l2=0.0):
+        return _gain(grad[rows].sum(0), own[rows].sum(0), p["lambda_l2"] + extra_l2, len(rows), no_output, p)
 
-    def walk(node, parent_split):
+    def walk(node, parent_split, key):
         rows = _rows_below(node, leaf) if parent_split >= 0 else np.arange(len(X))
-        best = _Node(rows, 0, 0, no_output)
-        _find_split(best, X, bins, (), grad, hess, p, own)
+        best = _Node(rows, key, 0, no_output)
+        _find_split(best, X, bins, cat, grad, hess, p, own)
         if "left_child" not in node:
             leaf_gains.append((parent_split, best.gain))
             return
         left, right = _rows_below(node["left_child"], leaf), _rows_below(node["right_child"], leaf)
-        gain = gain_of(left) + gain_of(right) - gain_of(rows)
+        extra_l2 = p["cat_l2"] if node["split_feature"] in cat else 0.0
+        gain = gain_of(left, extra_l2) + gain_of(right, extra_l2) - gain_of(rows)
         np.testing.assert_allclose(gain, best.gain, rtol=1e-6, atol=1e-9)
         split_gains[node["split_index"]] = gain
-        walk(node["left_child"], node["split_index"])
-        walk(node["right_child"], node["split_index"])
+        left_key, right_key = _child_keys(key)
+        walk(node["left_child"], node["split_index"], left_key)
+        walk(node["right_child"], node["split_index"], right_key)
 
-    walk(bst.dump_model()["tree_info"][0]["tree_structure"], -1)
+    walk(bst.dump_model()["tree_info"][0]["tree_structure"], -1, _root_key(0))
     for parent_split, gain in leaf_gains:
         later = [g for index, g in split_gains.items() if index > parent_split]
         if len(leaf_gains) == params["num_leaves"]:
@@ -634,6 +698,40 @@ def test_missing_labels_split_as_the_reference(name, by_feature, weights, device
     if weights is not None:
         params["target_weights"] = weights
     assert _check_masked_splits(device, X, Y, params) >= 3
+
+
+SEARCHES = ["cat_random_search", "local_imputation", "random_local_imputation"]
+
+
+def run_masked_search_case(device, seed, search):
+    """cat_random_search or missing_value_policy with labels missing per target, some rows without any, and weights."""
+    rng = np.random.default_rng([seed, 1350])
+    cat = (1, 3) if search == "cat_random_search" else ()
+    X, Y = make_data(seed + 2000, 900, 4, int(rng.integers(2, 7)), cat=cat, num_cats=11)
+    Y = _mask_by_feature(rng, X, Y)
+    Y[rng.random(len(Y)) < 0.05] = np.nan
+    params = {
+        "lambda_l1": float(rng.choice([0.0, 2.0])),
+        "lambda_l2": float(rng.choice([0.0, 1.0, 10.0])),
+        "num_leaves": int(rng.integers(3, 9)),
+        "min_data_in_leaf": 0,
+        "min_sum_hessian_in_leaf": 25.0123,  # no sum of Hessians equals it
+    }
+    if cat:
+        params.update(cat_random_search=int(rng.choice([1, 7, 300])), max_cat_to_onehot=2)
+        params.update(min_data_per_group=1, cat_smooth=0.5, cat_l2=float(rng.choice([0.0, 3.0])))
+    else:
+        params.update(missing_value_policy=search)
+    if rng.random() < 0.5:
+        params["target_weights"] = rng.choice([0.1, 1.0, 4.0], size=Y.shape[1]).tolist()
+    return _check_masked_splits(device, X, Y, params, cat)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("seed", range(8))
+@pytest.mark.parametrize("search", SEARCHES)
+def test_random_searches_with_missing_labels_split_as_the_reference(search, seed, device):
+    run_masked_search_case(device, seed, search)
 
 
 def run_masked_case(device, seed):
@@ -882,13 +980,6 @@ def test_options_survive_a_text_roundtrip(device):
     bst = train(device, X, Y, {**OPTIONS["all"], "num_leaves": 8})
     again = flc.Booster(model_str=bst.model_to_string())
     np.testing.assert_array_equal(bst.predict(X), again.predict(X))
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_cat_random_search_is_refused_not_ignored(device):
-    X, Y = make_data(29, cat=(1,))
-    with pytest.raises(flc.basic.FalcataError, match="cat_random_search"):
-        train(device, X, Y, {"cat_random_search": 8}, cat=(1,))
 
 
 @pytest.mark.parametrize("device", DEVICES)

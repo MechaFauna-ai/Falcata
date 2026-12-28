@@ -52,6 +52,10 @@ struct VectorRegArgs {
   VectorLeafReg reg;
   bool extra_trees;
   uint64_t extra_seed_key;
+  int cat_random_search;
+  int missing_policy;  // VectorMissingPolicy
+  int missing_imputation_seed;
+  uint64_t tree_id;    // trees grown before this one
   const score_t* grad_scales;     // quantized only
   const score_t* hess_scale;
   double hessian_ridge_quanta;
@@ -262,18 +266,19 @@ __device__ void WriteWinner(
   }
 }
 
-// Categorical tasks (fp64 histograms only): one-hot, or many-vs-many over the bins sorted by the summed gradient over
-// the smoothed hessian.
-template <bool MONOTONE>
+// Categorical tasks: one-hot, or many-vs-many over the bins sorted by the summed gradient over the smoothed hessian.
+// The gradients stay in histogram units, the hessians are scaled. sum_hessians holds 2 * kEpsilon for every histogram.
+template <int HIST, bool MONOTONE>
 __device__ void FindCategorical(
     const VectorRegArgs& args, NodeShared& node, const SplitFindTask* task, const uint64_t node_key,
-    const double sum_hessians, const data_size_t num_data, double* rows,
-    double* gain_buffer, bool* found_buffer, uint32_t* index_buffer, CUDASplitInfo* out) {
+    const double sum_hessians, const double total_hess_units, const double hess_scale, const data_size_t num_data,
+    double* rows, double* gain_buffer, bool* found_buffer, uint32_t* index_buffer, CUDASplitInfo* out) {
   __shared__ uint32_t best_thread;
   __shared__ bool any_found;
   __shared__ int best_dir;
   __shared__ double best_gain;
   __shared__ double best_side_hess;
+  __shared__ double best_side_hess_units;
   __shared__ data_size_t best_side_count;
   const int tid = static_cast<int>(threadIdx.x);
   const int T = args.num_planes;
@@ -282,7 +287,7 @@ __device__ void FindCategorical(
   const int bin_start = 1 - task->mfb_offset;
   const int bin_end = task->num_bin - task->mfb_offset;
   const unsigned int hist_base = task->hist_offset;
-  const int real_feature = args.extra_trees ? task->real_feature_index : 0;
+  const int real_feature = args.extra_trees || args.cat_random_search > 0 ? task->real_feature_index : 0;
   if (tid == 0) {
     any_found = false;
   }
@@ -295,12 +300,12 @@ __device__ void FindCategorical(
       1 + vector_leaf_key::Draw(args.extra_seed_key, node_key, real_feature, static_cast<int>(task->num_bin) - 1) : -1;
     if (tid >= bin_start && tid < bin_end && (!args.extra_trees || tid + task->mfb_offset == rand_bin)) {
       const unsigned int bin = hist_base + static_cast<unsigned int>(tid);
-      const double hess = BinHess<kHistFP64>(node.hist[0], bin);
+      const double hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
       const data_size_t cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
       c = Children{hess + kEpsilon, sum_hessians - hess - kEpsilon, cnt, num_data - cnt};
       #pragma unroll 1
       for (int t = 0; t < T; ++t) {
-        rows[(1 + t) * kRowStride + tid] = BinGrad<kHistFP64>(node.hist[t], bin);
+        rows[(1 + t) * kRowStride + tid] = BinGrad<HIST>(node.hist[t], bin);
       }
       if (cnt >= args.min_data_in_leaf && hess >= args.min_sum_hessian_in_leaf &&
           c.other_count >= args.min_data_in_leaf && c.other_hess >= args.min_sum_hessian_in_leaf) {
@@ -332,8 +337,8 @@ __device__ void FindCategorical(
     if (any_found && tid < T) {
       const Children best{best_side_hess, sum_hessians - best_side_hess, best_side_count,
                           num_data - best_side_count};
-      WriteWinner<kHistFP64, MONOTONE>(args, node, 0.0, 0.0, best,
-                                       /*side_is_left=*/true, args.lambda_l2, best_gain, 0, out);
+      WriteWinner<HIST, MONOTONE>(args, node, BinHess<HIST>(node.hist[0], hist_base + best_thread), total_hess_units,
+                                  best, /*side_is_left=*/true, args.lambda_l2, best_gain, 0, out);
     }
     DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
     return;
@@ -351,16 +356,17 @@ __device__ void FindCategorical(
   uint64_t sort_key = kOrderedUint64Invalid;
   if (tid >= bin_start && tid < bin_end) {
     const unsigned int bin = hist_base + static_cast<unsigned int>(tid);
-    const double hess = BinHess<kHistFP64>(node.hist[0], bin);
+    const double hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
     if (CUDARoundInt(hess * cnt_factor) >= args.cat_smooth && hess + args.cat_smooth > 0.0) {
       double grad_sum = 0.0;
       double own_ratios = 0.0;
       #pragma unroll 1
       for (int t = 0; t < args.num_targets; ++t) {
-        const double grad = BinGrad<kHistFP64>(node.hist[t], bin);
+        const double grad = BinGrad<HIST>(node.hist[t], bin) * node.grad_scale[t];
         const int h = args.plane_hessian[t];
         if (h >= 0) {
-          own_ratios += grad / (fmax(BinGrad<kHistFP64>(node.hist[h], bin), 0.0) + args.cat_smooth + kEpsilon);
+          const double own_hess = BinGrad<HIST>(node.hist[h], bin) * node.grad_scale[h];
+          own_ratios += grad / (fmax(own_hess, 0.0) + args.cat_smooth + kEpsilon);
         } else {
           grad_sum += grad;
         }
@@ -376,6 +382,114 @@ __device__ void FindCategorical(
   }
   __syncthreads();
   if (used_bin == 0) {
+    return;
+  }
+  if (args.cat_random_search > 0) {
+    // the candidates in bin order; is_used is still in the lanes
+    rows[tid] = is_used ? 1.0 : 0.0;
+    __syncthreads();
+    if (tid == 0) {
+      int n = 0;
+      for (int i = bin_start; i < min(bin_end, static_cast<int>(blockDim.x)); ++i) {
+        if (rows[i] != 0.0) {
+          sorted_bins[n++] = static_cast<int16_t>(i);
+        }
+      }
+    }
+    __syncthreads();
+    const int num_candidates = used_bin;
+    const int max_size = min(args.max_cat_threshold, (num_candidates + 1) / 2);
+    const data_size_t min_count = max(args.min_data_in_leaf, static_cast<data_size_t>(args.min_data_per_group));
+    const auto subset_of = [&](const int trial) {
+      return vector_leaf_key::CategorySubset(args.extra_seed_key, node_key, real_feature, trial, num_candidates,
+                                             max_size);
+    };
+    int trial_of_gain = 0;
+    double trial_hess = 0.0;
+    data_size_t trial_count = 0;
+    for (int trial = tid; max_size > 0 && trial < args.cat_random_search; trial += static_cast<int>(blockDim.x)) {
+      auto subset = subset_of(trial);
+      double hess = kEpsilon;
+      data_size_t cnt = 0;
+      #pragma unroll 1
+      for (int t = 0; t < T; ++t) {
+        rows[(1 + t) * kRowStride + tid] = 0.0;
+      }
+      for (int i = 0; !subset.Done(); ++i) {
+        if (!subset.Take()) {
+          continue;
+        }
+        const unsigned int bin = hist_base + static_cast<unsigned int>(sorted_bins[i]);
+        const double bin_hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
+        hess += bin_hess;
+        cnt += static_cast<data_size_t>(CUDARoundInt(bin_hess * cnt_factor));
+        #pragma unroll 1
+        for (int t = 0; t < T; ++t) {
+          rows[(1 + t) * kRowStride + tid] += BinGrad<HIST>(node.hist[t], bin);
+        }
+      }
+      const Children cand{hess, sum_hessians - hess, cnt, num_data - cnt};
+      if (cnt < min_count || cand.other_count < min_count || hess < args.min_sum_hessian_in_leaf ||
+          cand.other_hess < args.min_sum_hessian_in_leaf) {
+        continue;
+      }
+      const double cand_gain =
+        CandidateGain<MONOTONE>(args, node, rows, static_cast<unsigned int>(tid), cand, l2, true, 0);
+      if (cand_gain > gain) {
+        gain = cand_gain;
+        found = true;
+        trial_of_gain = trial;
+        trial_hess = hess;
+        trial_count = cnt;
+      }
+    }
+    __syncthreads();
+    // equal gains: the first trial, as on the CPU
+    const uint32_t winner = ReduceBestGain(gain, found, static_cast<uint32_t>(trial_of_gain), gain_buffer,
+                                           found_buffer, index_buffer);
+    if (tid == 0) {
+      best_thread = winner;
+    }
+    __syncthreads();
+    if (found && trial_of_gain == static_cast<int>(best_thread)) {
+      auto subset = subset_of(trial_of_gain);
+      int n = 0;
+      for (int i = 0; !subset.Done(); ++i) {
+        if (subset.Take()) {
+          (out->cat_threshold)[n++] = sorted_bins[i] + task->mfb_offset;
+        }
+      }
+      out->num_cat_threshold = n;
+      out->default_left = false;
+      best_gain = (gain - min_gain_shift) * task->penalty;
+      best_side_hess = trial_hess;
+      best_side_count = trial_count;
+      any_found = true;
+    }
+    __syncthreads();
+    if (any_found && tid < T) {
+      double side_grad = 0.0;
+      double side_hess_units = 0.0;
+      auto subset = subset_of(static_cast<int>(best_thread));
+      for (int i = 0; !subset.Done(); ++i) {
+        if (subset.Take()) {
+          const unsigned int bin = hist_base + static_cast<unsigned int>(sorted_bins[i]);
+          side_grad += BinGrad<HIST>(node.hist[tid], bin);
+          side_hess_units += BinHess<HIST>(node.hist[0], bin);
+        }
+      }
+      node.winner_side[tid] = side_grad;
+      if (tid == 0) {
+        best_side_hess_units = side_hess_units;
+      }
+    }
+    __syncthreads();
+    if (any_found && tid < T) {
+      const Children best{best_side_hess, sum_hessians - best_side_hess, best_side_count, num_data - best_side_count};
+      WriteWinner<HIST, MONOTONE>(args, node, best_side_hess_units, total_hess_units, best,
+                                  /*side_is_left=*/true, l2, best_gain, 0, out);
+    }
+    DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
     return;
   }
   const int sortable_bin_end = min(bin_end, static_cast<int>(blockDim.x));
@@ -396,12 +510,12 @@ __device__ void FindCategorical(
     unsigned int bin = 0;
     if (in_scan) {
       bin = hist_base + static_cast<unsigned int>(sorted_bins[dir == 0 ? tid : used_bin - 1 - tid]);
-      hess = BinHess<kHistFP64>(node.hist[0], bin);
+      hess = BinHess<HIST>(node.hist[0], bin) * hess_scale;
       cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
     }
     #pragma unroll 1
     for (int t = 0; t < T; ++t) {
-      rows[(1 + t) * kRowStride + tid] = in_scan ? BinGrad<kHistFP64>(node.hist[t], bin) : 0.0;
+      rows[(1 + t) * kRowStride + tid] = in_scan ? BinGrad<HIST>(node.hist[t], bin) : 0.0;
     }
     rows[tid] = tid == 0 ? hess + kEpsilon : hess;
     const data_size_t left_count = ShufflePrefixSum<data_size_t>(cnt, count_buffer);
@@ -458,16 +572,154 @@ __device__ void FindCategorical(
   if (any_found && tid < T) {
     // the rows hold the second direction's prefixes: refold the winner's
     double side_grad = 0.0;
+    double side_hess_units = 0.0;
     for (int i = 0; i <= static_cast<int>(best_thread); ++i) {
       const int b = sorted_bins[best_dir == 0 ? i : used_bin - 1 - i];
-      side_grad += BinGrad<kHistFP64>(node.hist[tid], hist_base + static_cast<unsigned int>(b));
+      side_grad += BinGrad<HIST>(node.hist[tid], hist_base + static_cast<unsigned int>(b));
+      side_hess_units += BinHess<HIST>(node.hist[0], hist_base + static_cast<unsigned int>(b));
     }
     node.winner_side[tid] = side_grad;
+    if (tid == 0) {
+      best_side_hess_units = side_hess_units;
+    }
   }
   __syncthreads();
   if (any_found && tid < T) {
     const Children best{best_side_hess, sum_hessians - best_side_hess, best_side_count, num_data - best_side_count};
-    WriteWinner<kHistFP64, MONOTONE>(args, node, 0.0, 0.0, best, /*side_is_left=*/true, l2, best_gain, 0, out);
+    WriteWinner<HIST, MONOTONE>(args, node, best_side_hess_units, total_hess_units, best, /*side_is_left=*/true, l2,
+                                best_gain, 0, out);
+  }
+  DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
+}
+
+// missing_value_policy: one task per feature searches every threshold, with the node's missing values on the side of the
+// bin that stands for them (ImputedBin). sum_hessians holds 2 * kEpsilon for every histogram.
+template <int HIST, bool MONOTONE>
+__device__ void FindLocalImputation(
+    const VectorRegArgs& args, NodeShared& node, const SplitFindTask* task, const uint64_t node_key,
+    const double sum_hessians, const double total_hess_units, const double hess_scale, const data_size_t num_data,
+    double* rows, double* gain_buffer, bool* found_buffer, uint32_t* index_buffer, CUDASplitInfo* out) {
+  __shared__ double missing[1 + kMaxVectorPlanes];  // the missing bin of each row
+  __shared__ double imputed_bin;
+  __shared__ double observed_hess;
+  __shared__ bool any_observed;
+  __shared__ bool any_found;
+  __shared__ uint32_t best_thread;
+  __shared__ double best_gain;
+  __shared__ data_size_t best_count;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int T = args.num_planes;
+  const int num_bin = static_cast<int>(task->num_bin);
+  const int offset = static_cast<int>(task->mfb_offset);
+  if (tid == 0) {
+    any_observed = false;
+    any_found = false;
+  }
+  if (num_bin <= 2) {
+    return;
+  }
+  const bool zero_missing = task->skip_default_bin;
+  const int missing_bin = zero_missing ? static_cast<int>(task->default_bin) : num_bin - 1;
+  // a full-width feature has one bin more than the block has lanes
+  for (int b = tid; b < num_bin; b += static_cast<int>(blockDim.x)) {
+    const unsigned int bin = task->hist_offset + static_cast<unsigned int>(max(b - offset, 0));
+    rows[b] = b >= offset ? BinHess<HIST>(node.hist[0], bin) : 0.0;
+    #pragma unroll 1
+    for (int t = 0; t < T; ++t) {
+      rows[(1 + t) * kRowStride + b] = b >= offset ? BinGrad<HIST>(node.hist[t], bin) : 0.0;
+    }
+  }
+  __syncthreads();
+  if (tid <= T) {
+    double* row = rows + tid * kRowStride;
+    if (offset == 1) {
+      double rest = tid == 0 ? (HIST == kHistFP64 ? total_hess_units - 2 * kEpsilon : total_hess_units) :
+        node.parent_grad[tid - 1];
+      for (int b = 1; b < num_bin; ++b) {
+        rest -= row[b];
+      }
+      row[0] = tid == 0 ? fmax(0.0, rest) : rest;
+    }
+    missing[tid] = row[missing_bin];
+    if (tid == 0) {
+      double bin = 0.0;
+      double observed = 0.0;
+      any_observed = ImputedBin([row, hess_scale](const int b) { return row[b] * hess_scale; }, num_bin, missing_bin,
+                                args.missing_policy, args.missing_imputation_seed, args.tree_id, num_data,
+                                task->real_feature_index, HIST != kHistFP64, &bin, &observed);
+      imputed_bin = bin;
+      observed_hess = observed;
+    }
+    double acc = 0.0;
+    for (int b = 0; b < num_bin; ++b) {
+      acc += b == missing_bin ? 0.0 : row[b];
+      row[b] = acc;
+    }
+  }
+  __syncthreads();
+  if (!any_observed) {
+    return;
+  }
+  const int num_thresholds = num_bin - (zero_missing ? 1 : 2);
+  const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
+  const bool missing_left = static_cast<double>(tid) >= imputed_bin;
+  bool found = false;
+  double gain = node.min_gain_shift;
+  data_size_t left_count = 0;
+  const auto children = [&](const double left_units, const data_size_t count) {
+    const double left_hess = left_units * hess_scale + kEpsilon;
+    return Children{left_hess, sum_hessians - left_hess, count, num_data - count};
+  };
+  if (tid < num_thresholds &&
+      (!args.extra_trees || tid == vector_leaf_key::Draw(args.extra_seed_key, node_key, task->real_feature_index,
+                                                         num_thresholds))) {
+    const double left_observed = rows[tid] * hess_scale;
+    if (left_observed > kEpsilon && observed_hess - left_observed > kEpsilon) {
+      if (missing_left) {
+        #pragma unroll 1
+        for (int r = 0; r <= T; ++r) {
+          rows[r * kRowStride + tid] += missing[r];
+        }
+      }
+      Children c = children(rows[tid], 0);
+      left_count = static_cast<data_size_t>(CUDARoundInt(c.side_hess * cnt_factor));
+      c = children(rows[tid], left_count);
+      if (left_count >= args.min_data_in_leaf && c.other_count >= args.min_data_in_leaf &&
+          c.side_hess >= args.min_sum_hessian_in_leaf && c.other_hess >= args.min_sum_hessian_in_leaf) {
+        gain = CandidateGain<MONOTONE>(args, node, rows, static_cast<unsigned int>(tid), c, args.lambda_l2, true,
+                                       task->monotone_type);
+        found = gain > node.min_gain_shift;
+      }
+    }
+  }
+  __syncthreads();
+  const uint32_t winner = ReduceBestGain(found ? gain : node.min_gain_shift, found, static_cast<uint32_t>(tid),
+                                         gain_buffer, found_buffer, index_buffer);
+  if (tid == 0) {
+    best_thread = winner;
+  }
+  __syncthreads();
+  if (found && tid == static_cast<int>(best_thread)) {
+    out->threshold = static_cast<uint32_t>(tid);
+    out->default_left = missing_left;
+    out->num_cat_threshold = 0;
+    best_gain = (gain - node.min_gain_shift) * task->penalty;
+    if (MONOTONE && task->monotone_type != 0) {
+      best_gain *= args.monotone_gain_factor;
+    }
+    best_count = left_count;
+    any_found = true;
+  }
+  __syncthreads();
+  if (any_found && tid < T) {
+    node.winner_side[tid] = rows[(1 + tid) * kRowStride + best_thread];
+  }
+  __syncthreads();
+  if (any_found && tid < T) {
+    const double side_units = rows[best_thread];
+    WriteWinner<HIST, MONOTONE>(args, node, side_units, total_hess_units,
+                                children(side_units, best_count), /*side_is_left=*/true, args.lambda_l2, best_gain,
+                                task->monotone_type, out);
   }
   DropUnchangedWinner<MONOTONE>(args, node, any_found, out);
 }
@@ -548,10 +800,21 @@ __device__ void FindBestSplitVectorReg(
   __syncthreads();
   if constexpr (HAS_CAT) {
     if (task->is_categorical) {
-      FindCategorical<MONOTONE>(args, node, task, node_key, sum_hessians, num_data, rows, gain_buffer, found_buffer,
-                      index_buffer, out);
+      FindCategorical<HIST, MONOTONE>(args, node, task, node_key,
+                                      kQuantized ? sum_hessians + 2 * kEpsilon : sum_hessians, total_hess, hess_scale,
+                                      num_data, rows, gain_buffer, found_buffer, index_buffer, out);
       return;
     }
+  }
+
+  if (args.missing_policy != kMissingDefaultDirection &&
+      (task->skip_default_bin || task->na_as_missing || task->has_missing)) {
+    if (!task->reverse) {  // the feature's other task finds nothing
+      FindLocalImputation<HIST, MONOTONE>(args, node, task, node_key,
+                                          kQuantized ? sum_hessians + 2 * kEpsilon : sum_hessians, total_hess,
+                                          hess_scale, num_data, rows, gain_buffer, found_buffer, index_buffer, out);
+    }
+    return;
   }
 
   // the numerical scan: position tid of the task's direction (see FindBestSplitsVectorInner)
@@ -707,7 +970,7 @@ __device__ void FindBestSplitVectorReg(
 }
 
 // blockIdx.x = task, .y = pair, .z = role (0 smaller, 1 larger leaf); the grid, gates and output slots of
-// FindBestSplitsForLevelKernelVector. node_keys: per pair and role (extra_trees). Trees with monotone constraints grow
+// FindBestSplitsForLevelKernelVector. node_keys: per pair and role (extra_trees, cat_random_search). Trees with monotone constraints grow
 // split by split, so they never get here.
 template <bool QUANTIZED, bool HAS_CAT>
 __global__ void FindBestSplitsForLevelKernelVectorReg(
@@ -750,9 +1013,9 @@ __global__ void FindBestSplitsForLevelKernelVectorReg(
   const uint64_t node_key = node_keys == nullptr ? 0 : node_keys[slot];
   if constexpr (QUANTIZED) {
     if ((is_larger ? desc->larger_num_bits : desc->smaller_num_bits) <= 16) {
-      FindBestSplitVectorReg<kHistPacked16, false, false>(args, leaf_planes, task, node_key, num_data, out);
+      FindBestSplitVectorReg<kHistPacked16, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
     } else {
-      FindBestSplitVectorReg<kHistPacked32, false, false>(args, leaf_planes, task, node_key, num_data, out);
+      FindBestSplitVectorReg<kHistPacked32, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
     }
   } else {
     FindBestSplitVectorReg<kHistFP64, HAS_CAT, false>(args, leaf_planes, task, node_key, num_data, out);
@@ -804,7 +1067,10 @@ bool CUDABestSplitFinder::VectorUsesRegSearch() const {
          path_smooth_ > static_cast<double>(kEpsilon) || extra_trees_ || vec_leaf_bounds_ != nullptr ||
          // Complementary category sets tie, and the per-node feature draws depend on which child is the left one: this
          // search breaks such ties as the CPU search does.
-         (select_features_by_node_ && has_categorical_feature_);
+         (select_features_by_node_ && has_categorical_feature_) ||
+         (cat_random_search_ > 0 && has_categorical_feature_) || missing_value_policy_ != 0 ||
+         // the tuned quantized kernels scan numerical features only
+         (use_quantized_grad_ && has_categorical_feature_);
 }
 
 // Takes the rows without a label for any target (shared Hessian 0) off the row counts of the descriptors.
@@ -847,6 +1113,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVectorReg(
     cat_l2_, max_cat_threshold_, min_data_per_group_,
     VectorLeafReg{lambda_l1_, vec_search_max_delta_step_, path_smooth_},
     extra_trees_, vector_leaf_key::ExtraSeed(extra_seed_),
+    cat_random_search_, missing_value_policy_, missing_imputation_seed_, vec_tree_id_,
     quant.grad_scales, quant.hess_scale, hessian_ridge_quanta_, nullptr, 1.0, {}, {}};
   std::copy(vec_plane_scales_.begin(), vec_plane_scales_.end(), args.plane_scale);
   std::copy(vec_plane_hessian_.begin(), vec_plane_hessian_.end(), args.plane_hessian);
@@ -858,17 +1125,22 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVectorReg(
     FindBestSplitsForLevelKernelVectorReg<decltype(quantized)::value, decltype(has_cat)::value>
       <<<grid, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, cuda_streams_[0]>>>(
         args, cuda_is_feature_used_bytree_.RawDataReadOnly(), LevelNodeMaskTable(),
-        extra_trees_ ? cuda_vec_level_node_keys_.RawDataReadOnly() : nullptr, num_tasks_,
+        (extra_trees_ || cat_random_search_ > 0) ? cuda_vec_level_node_keys_.RawDataReadOnly() : nullptr, num_tasks_,
         cuda_split_find_tasks_.RawDataReadOnly(),
         compact_tasks ? cuda_used_task_indices_.RawDataReadOnly() : nullptr, pair_descs, plane_slab,
         cuda_best_split_info_.RawData());
   };
+  const auto launch_hist = [&](auto quantized) {
+    if (has_categorical_feature_) {
+      launch(quantized, std::true_type{});
+    } else {
+      launch(quantized, std::false_type{});
+    }
+  };
   if (quant.active()) {
-    launch(std::true_type{}, std::false_type{});
-  } else if (has_categorical_feature_) {
-    launch(std::false_type{}, std::true_type{});
+    launch_hist(std::true_type{});
   } else {
-    launch(std::false_type{}, std::false_type{});
+    launch_hist(std::false_type{});
   }
 }
 
@@ -880,6 +1152,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelVectorReg(
     cat_l2_, max_cat_threshold_, min_data_per_group_,
     VectorLeafReg{lambda_l1_, vec_search_max_delta_step_, path_smooth_},
     extra_trees_, vector_leaf_key::ExtraSeed(extra_seed_),
+    cat_random_search_, missing_value_policy_, missing_imputation_seed_, vec_tree_id_,
     quant.grad_scales, quant.hess_scale, hessian_ridge_quanta_,
     vec_leaf_bounds_, vec_pair_monotone_factor_[is_larger ? 1 : 0], {}, {}};
   std::copy(vec_plane_scales_.begin(), vec_plane_scales_.end(), args.plane_scale);
@@ -894,23 +1167,26 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelVectorReg(
         args, VectorLeafFeatureMask(is_larger), vec_pair_node_keys_[is_larger ? 1 : 0], num_tasks_,
         cuda_split_find_tasks_.RawDataReadOnly(), leaf_planes, is_larger, num_data, cuda_best_split_info_.RawData());
   };
-  const auto launch = [&](auto hist, auto has_cat) {
+  const auto launch_monotone = [&](auto hist, auto has_cat) {
     if (vec_leaf_bounds_ != nullptr) {
       launch_as(hist, has_cat, std::true_type{});
     } else {
       launch_as(hist, has_cat, std::false_type{});
     }
   };
-  if (quant.active()) {
-    if ((is_larger ? quant.larger_num_bits : quant.smaller_num_bits) <= 16) {
-      launch(std::integral_constant<int, kHistPacked16>{}, std::false_type{});
+  const auto launch = [&](auto hist) {
+    if (has_categorical_feature_) {
+      launch_monotone(hist, std::true_type{});
     } else {
-      launch(std::integral_constant<int, kHistPacked32>{}, std::false_type{});
+      launch_monotone(hist, std::false_type{});
     }
-  } else if (has_categorical_feature_) {
-    launch(std::integral_constant<int, kHistFP64>{}, std::true_type{});
+  };
+  if (!quant.active()) {
+    launch(std::integral_constant<int, kHistFP64>{});
+  } else if ((is_larger ? quant.larger_num_bits : quant.smaller_num_bits) <= 16) {
+    launch(std::integral_constant<int, kHistPacked16>{});
   } else {
-    launch(std::integral_constant<int, kHistFP64>{}, std::false_type{});
+    launch(std::integral_constant<int, kHistPacked32>{});
   }
 }
 

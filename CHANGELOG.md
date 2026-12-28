@@ -163,14 +163,16 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   CUDA-only).
 - `tree_mode=vector_leaf` multi-target training supports `lambda_l1`,
   `max_delta_step`, `path_smooth`, `extra_trees`, `feature_fraction_bynode` and
-  `post_prune_gamma` on CPU and CUDA (part of #1075). On CPU it now refuses
-  `cat_random_search`, and applies `feature_group_weights`,
+  `post_prune_gamma` on CPU and CUDA (part of #1075). On CPU it now
+  applies `cat_random_search`, `feature_group_weights`,
   `split_select_weights`, `always_split_variables` and `feature_groups`; these
   were ignored without a message. With `lambda_l1` or `max_delta_step` set,
   `sketch_method=auto` uses `top_k` and `sketch_method=random_proj` is an error.
 - `tree_mode=vector_leaf` multi-target training supports `boosting=dart` and
   `boosting=rf` on the CPU and CUDA (one GPU). A forest starts from the targets'
   averages, and `sketch_method=auto` does not use `top_k` for it.
+- `tree_mode=vector_leaf` multi-target training supports `cat_random_search` and
+  `missing_value_policy` on the CPU and CUDA.
 - `tree_mode=vector_leaf` multi-target training supports `monotone_constraints`
   (method `basic`, with `monotone_penalty`) and `interaction_constraints` on
   CPU and CUDA (part of #1075). A constraint holds for every target.

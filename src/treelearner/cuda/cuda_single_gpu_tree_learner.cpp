@@ -2721,15 +2721,6 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf supports at most 16 split-finding planes "
                "(got %d).", vec_sketch_targets_);
   }
-  if (has_categorical_feature_ && config_->cat_random_search > 0) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "cat_random_search yet.");
-  }
-  if (config_->missing_value_policy != std::string("default_direction")) {
-    Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "missing_value_policy=%s yet.",
-               config_->missing_value_policy.c_str());
-  }
   if (has_categorical_feature_ && config_->use_quantized_grad) {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
                "categorical features under quantized training yet (the "
@@ -3389,7 +3380,7 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
   WaitForInFlightApply();
   if (vec_num_targets_ > 1) {
     CHECK(vec_plane_slab != nullptr);
-    if (config_->extra_trees) {
+    if (config_->extra_trees || config_->cat_random_search > 0) {
       level_node_keys_.clear();
       for (const CUDAHybridPairDescriptor& desc : host_hybrid_pair_descs_) {
         level_node_keys_.push_back(bynode_node_key_[desc.smaller_leaf_index]);
@@ -8538,6 +8529,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     if (bynode_node_key_.size() < static_cast<size_t>(config_->num_leaves) + 2) {
       bynode_node_key_.resize(static_cast<size_t>(config_->num_leaves) + 2, 0);
     }
+    cuda_best_split_finder_->SetVectorTreeId(bynode_tree_count_);
     bynode_node_key_[0] = col_sampler_.level_sampling() ? col_sampler_.node_key(0) :
       ColSampler::MixKey(bynode_tree_count_ ^ 0x3C6EF372FE94F82BULL);
     ++bynode_tree_count_;

@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "../../src/treelearner/vector_leaf_histogram.hpp"
+#include "../../src/treelearner/vector_leaf_reg.hpp"
 
 namespace Falcata {
 
@@ -150,6 +151,49 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
   }
   EXPECT_TRUE(has_dense_bundle);
   EXPECT_EQ(bit_widths, (std::set<int>{0, 1, 2, 4, 8, 16}));
+}
+
+// Histogram subtraction leaves rounding errors in bins without rows. They must not change the bin that
+// random_local_imputation draws, whose random number depends on the first and the last bin with rows.
+TEST(VectorLeafReg, ImputedBinIgnoresSubtractionResidue) {
+  const int num_bin = 12;
+  const int missing_bin = num_bin - 1;
+  std::vector<double> clean(num_bin, 0.0);
+  std::vector<double> residue(num_bin, 3e-13);
+  for (int b = 3; b < 9; ++b) {
+    clean[b] = residue[b] = 1.0 + b;
+  }
+  for (const int policy : {kMissingLocalImputation, kMissingRandomLocalImputation}) {
+    for (uint64_t tree = 0; tree < 50; ++tree) {
+      double bin[2] = {-1.0, -1.0};
+      double observed = 0.0;
+      int i = 0;
+      for (const std::vector<double>* hess : {&clean, &residue}) {
+        ASSERT_TRUE(ImputedBin([hess](int b) { return (*hess)[b]; }, num_bin, missing_bin, policy, 7, tree, 100, 2,
+                               false, &bin[i++], &observed));
+      }
+      EXPECT_NEAR(bin[0], bin[1], 1e-9) << "policy=" << policy << " tree=" << tree;
+      EXPECT_GE(bin[0], 3.0);
+      EXPECT_LE(bin[0], 8.0);
+    }
+  }
+}
+
+// With quantized gradients the CPU sums hessians rounded to float32, CUDA integers times the scale: a mean that is a
+// whole bin must stay on it in both.
+TEST(VectorLeafReg, ImputedBinKeepsAWholeMeanWhenQuantized) {
+  const double levels[] = {1.0, 2.0, 1.0, 0.0};  // the mean is bin 1
+  for (const double scale : {0.1, 0.3, 1.0 / 3.0, 0.7 / 3.0, 1.7e-5}) {
+    double bin = -1.0;
+    double observed = 0.0;
+    ASSERT_TRUE(ImputedBin([&](int b) { return 100.0 * static_cast<float>(levels[b] * scale); }, 4, 3,
+                           kMissingLocalImputation, 7, 0, 400, 0, true, &bin, &observed));
+    EXPECT_LE(bin, 1.0) << "float32, scale=" << scale;
+    ASSERT_TRUE(ImputedBin([&](int b) { return 100.0 * levels[b] * scale; }, 4, 3, kMissingLocalImputation, 7, 0, 400,
+                           0, true, &bin, &observed));
+    EXPECT_LE(bin, 1.0) << "double, scale=" << scale;
+    EXPECT_GT(bin, 1.0 - 1e-5);
+  }
 }
 
 }  // namespace Falcata

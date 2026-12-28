@@ -30,6 +30,8 @@ struct RegNode {
   bool extra_trees = false;
   uint64_t extra_seed_key = 0;
   uint64_t node_key = 0;
+  /*! \brief trees grown before this one (random_local_imputation) */
+  uint64_t tree_id = 0;
   /*! \brief the node's output for each of the K searched planes (the root's own unsmoothed output at the root) */
   const double* parent_output = nullptr;
   /*! \brief monotone_constraints: the node's output bounds per plane (nullptr without constraints), and the factor of
@@ -78,11 +80,6 @@ inline int SplitMonotoneType(const Dataset* train_data, const Config* config, in
       config->monotone_constraints[real] : 0;
 }
 
-inline bool UsesRegSearch(const Config* config) {
-  return config->lambda_l1 > 0.0 || VectorSearchMaxDeltaStep(config) > 0.0 ||
-         config->path_smooth > static_cast<double>(kEpsilon) || config->extra_trees || config->HasMonotoneConstraint();
-}
-
 /*! \brief The search over K targets; an entry of feat_hist is [hess, grad_0, ..., grad_{K-1}, own Hessians...] */
 inline void FindBestSplitForFeatureReg(
     const Dataset* train_data,
@@ -122,6 +119,7 @@ inline void FindBestSplitForFeatureReg(
           ? config->feature_contri[static_cast<size_t>(out->real_feature)]
           : 1.0;
   const bool is_categorical = mapper->bin_type() == BinType::CategoricalBin;
+  const int missing_policy = VectorMissingPolicyOf(config->missing_value_policy);
 
   const auto bin_row = [feat_hist, num_planes](int b) {
     return feat_hist + static_cast<size_t>(b) * static_cast<size_t>(num_planes + 1);
@@ -226,6 +224,61 @@ inline void FindBestSplitForFeatureReg(
       out->is_one_hot = true;
       out->cat_threshold.assign(1, static_cast<uint32_t>(best_bin));
     }
+  } else if (is_categorical && config->cat_random_search > 0) {
+    const double l2 = lambda_l2 + config->cat_l2;
+    winner_l2 = l2;
+    std::vector<int> candidates;
+    for (int b = 1; b < num_bin; ++b) {
+      const double hess = bin_row(b)[0];
+      if (bin_count(hess) >= config->cat_smooth && hess + config->cat_smooth > 0.0) {
+        candidates.push_back(b);
+      }
+    }
+    const int num_candidates = static_cast<int>(candidates.size());
+    const int max_size = std::min(config->max_cat_threshold, (num_candidates + 1) / 2);
+    const auto subset_of = [&](int trial) {
+      return vector_leaf_key::CategorySubset(node.extra_seed_key, node.node_key, out->real_feature, trial,
+                                             num_candidates, max_size);
+    };
+    const data_size_t min_count = std::max(min_data_in_leaf, static_cast<data_size_t>(config->min_data_per_group));
+    int best_trial = -1;
+    for (int trial = 0; trial < config->cat_random_search && max_size > 0; ++trial) {
+      auto subset = subset_of(trial);
+      double sum_lh = eps;
+      data_size_t lc = 0;
+      std::fill(side_grad.begin(), side_grad.end(), 0.0);
+      for (int i = 0; !subset.Done(); ++i) {
+        if (!subset.Take()) {
+          continue;
+        }
+        const double* row = bin_row(candidates[static_cast<size_t>(i)]);
+        sum_lh += row[0];
+        lc += bin_count(row[0]);
+        for (int p = 0; p < num_planes; ++p) {
+          side_grad[static_cast<size_t>(p)] += row[1 + p];
+        }
+      }
+      const double sum_rh = sum_hessians - sum_lh;
+      if (lc < min_count || num_data - lc < min_count || sum_lh < min_sum_hessian_in_leaf ||
+          sum_rh < min_sum_hessian_in_leaf) {
+        continue;
+      }
+      const double gain = split_gain(side_grad.data(), sum_lh, lc, sum_rh, l2, true);
+      if (gain > best_gain) {
+        take(gain, side_grad.data(), sum_lh, sum_rh, lc, true);
+        best_trial = trial;
+      }
+    }
+    if (found) {
+      out->is_one_hot = false;
+      out->cat_threshold.clear();
+      auto subset = subset_of(best_trial);
+      for (int i = 0; !subset.Done(); ++i) {
+        if (subset.Take()) {
+          out->cat_threshold.push_back(static_cast<uint32_t>(candidates[static_cast<size_t>(i)]));
+        }
+      }
+    }
   } else if (is_categorical) {
     // many-vs-many over the bins sorted by (sum_k g_k) / (h + cat_smooth), or sum_k (g_k / (h_k + cat_smooth))
     const double cat_smooth = config->cat_smooth;
@@ -307,6 +360,55 @@ inline void FindBestSplitForFeatureReg(
       out->cat_threshold.resize(static_cast<size_t>(best_idx + 1));
       for (int j = 0; j <= best_idx; ++j) {
         out->cat_threshold[static_cast<size_t>(j)] = static_cast<uint32_t>(sorted_bin(best_dir, j));
+      }
+    }
+  } else if (missing_policy != kMissingDefaultDirection && mapper->missing_type() != MissingType::None) {
+    if (num_bin <= 2) {
+      return;
+    }
+    const bool nan_missing = mapper->missing_type() == MissingType::NaN;
+    const int missing_bin = nan_missing ? num_bin - 1 : static_cast<int>(mapper->GetDefaultBin());
+    double imputed_bin = 0.0;
+    double observed_hess = 0.0;
+    const auto bin_hess = [&bin_row](int b) { return bin_row(b)[0]; };
+    if (!ImputedBin(bin_hess, num_bin, missing_bin, missing_policy, config->missing_imputation_seed, node.tree_id,
+                    num_data, out->real_feature, config->use_quantized_grad, &imputed_bin, &observed_hess)) {
+      return;
+    }
+    const int num_thresholds = num_bin - (nan_missing ? 2 : 1);
+    const int rand_threshold = node.extra_trees ? draw(num_thresholds) : -1;
+    const double* missing_row = bin_row(missing_bin);
+    std::vector<double> observed(static_cast<size_t>(num_planes), 0.0);
+    double left_observed = 0.0;
+    for (int t = 0; t < num_thresholds; ++t) {
+      if (t != missing_bin) {
+        const double* row = bin_row(t);
+        left_observed += row[0];
+        for (int p = 0; p < num_planes; ++p) {
+          observed[static_cast<size_t>(p)] += row[1 + p];
+        }
+      }
+      if ((node.extra_trees && t != rand_threshold) || !(left_observed > eps) ||
+          !(observed_hess - left_observed > eps)) {
+        continue;
+      }
+      const bool missing_left = static_cast<double>(t) >= imputed_bin;
+      const double left_hess = (missing_left ? left_observed + missing_row[0] : left_observed) + eps;
+      const double right_hess = sum_hessians - left_hess;
+      const data_size_t left_count = bin_count(left_hess);
+      if (left_count < min_data_in_leaf || num_data - left_count < min_data_in_leaf ||
+          left_hess < min_sum_hessian_in_leaf || right_hess < min_sum_hessian_in_leaf) {
+        continue;
+      }
+      for (int p = 0; p < num_planes; ++p) {
+        side_grad[static_cast<size_t>(p)] =
+          observed[static_cast<size_t>(p)] + (missing_left ? missing_row[1 + p] : 0.0);
+      }
+      const double gain = split_gain(side_grad.data(), left_hess, left_count, right_hess, lambda_l2, true);
+      if (gain > best_gain) {
+        take(gain, side_grad.data(), left_hess, right_hess, left_count, true);
+        out->threshold = static_cast<uint32_t>(t);
+        out->default_left = missing_left;
       }
     }
   } else {
