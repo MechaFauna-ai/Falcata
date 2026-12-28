@@ -1488,6 +1488,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_flat_forest.cpp
       tests/cpp_tests/test_flat_forest_f32.cpp
       tests/cpp_tests/test_fpga_export.cpp
+      tests/cpp_tests/test_geurts_feature_uniformity.cpp
       tests/cpp_tests/test_histogram_pool_move.cpp
       tests/cpp_tests/test_host_quantization.cpp
       tests/cpp_tests/test_if_else_linear_tree.cpp

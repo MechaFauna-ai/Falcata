@@ -448,6 +448,28 @@ def test_thresholds_and_features_are_uniform(device):
 
 
 @pytest.mark.parametrize("device", DEVICES)
+def test_ranger_rules_feature_draws_are_uniform(device):
+    """Issue #1349: rules='ranger' draws split candidates uniformly across all features."""
+    y = np.arange(200) % 2
+    for p in (3, 5, 12, 17, 28, 33):
+        X = np.repeat(np.arange(200.0)[:, None], p, axis=1)
+        model = flc.FalcataRandomForestClassifier(
+            400,
+            max_features=1,
+            bootstrap=False,
+            random_state=7,
+            min_samples_split=2,
+            rules="ranger",
+            device=device,
+        ).fit(X, y)
+        counts = np.zeros(p)
+        for t in range(400):
+            info = model.tree_info(t)
+            np.add.at(counts, info["split_feature"][info["left_child"] >= 0], 1)
+        assert stats.chisquare(counts).pvalue > 1e-3, f"device={device} p={p} shares={counts / counts.sum() * p}"
+
+
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("cls", [flc.FalcataExtraTreesRegressor, flc.FalcataRandomForestRegressor])
 def test_constant_candidates_are_drawn_again(cls, device):
     X = np.zeros((40, 30), dtype=np.float32)

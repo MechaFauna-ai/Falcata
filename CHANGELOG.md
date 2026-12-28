@@ -46,6 +46,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   an expected value (`Booster.predict_ordinal_mean`), on CPU and CUDA.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
+- Fixed: random forests with ranger's rules (`falcata.ranger`, `rules="ranger"`)
+  could draw some split-candidate features up to 24% more often than others on
+  small feature counts, and scikit-learn-style forests had smaller pair-selection
+  bias above 16 features. Both paths now use exact Fisher-Yates draws up to 32
+  features and a 12-round rotated Feistel permutation above 32. Models change
+  with ranger's rules when `mtry` is below the number of features (without
+  `split_select_weights`), and otherwise (`FalcataRandomForest*`,
+  `FalcataExtraTrees*`) when there are more than 16 features.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.

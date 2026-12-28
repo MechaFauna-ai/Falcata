@@ -505,7 +505,7 @@ inline int geurts_below(ulong key, int salt, int n) {
 }
 
 inline int geurts_feature(ulong key, int k, int n_features, int feistel_bits) {
-  if (n_features <= 16) {
+  if (n_features <= 32) {
     int pos = k + geurts_below(key, k, n_features - k);
     for (int i = k - 1; i >= 0; --i) {
       int j = i + geurts_below(key, i, n_features - i);
@@ -521,9 +521,9 @@ inline int geurts_feature(ulong key, int k, int n_features, int feistel_bits) {
   do {
     ulong l = x >> half_r;
     ulong r = x & mask_r;
-    for (ulong round = 0UL; round < 6UL; round += 2UL) {
-      l = (l ^ (geurts_mix(key + ((r << 3) | round)) >> 40)) & mask_l;
-      r = (r ^ (geurts_mix(key + ((l << 3) | (round + 1UL))) >> 40)) & mask_r;
+    for (ulong round = 0UL; round < 12UL; round += 2UL) {
+      l = (l ^ (geurts_mix(key + ((r << 4) | round)) >> 40)) & mask_l;
+      r = (r ^ (geurts_mix(key + ((l << 4) | (round + 1UL))) >> 40)) & mask_r;
     }
     x = (l << half_r) | r;
   } while (x >= ulong(n_features));
