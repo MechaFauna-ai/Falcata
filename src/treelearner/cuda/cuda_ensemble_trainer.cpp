@@ -2787,7 +2787,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
       }
     }
     ++m.trained_iters;
-    m.grown_iters += skip_this ? 0 : 1;
+    m.grown_iters += (skip_this || (m.has_dyn_bag && m.dyn_bag_cnt <= 0)) ? 0 : 1;
     atomic_trees_trained.fetch_add(1, std::memory_order_relaxed);
   };
 
@@ -2898,8 +2898,16 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           return;
         }
       }
+      // with by-level sampling the tree's sample stays with its level key: a member draws it here, after an empty bag
+      // was ruled out
+      const std::vector<int>* col_sample = &per_member_samples[static_cast<size_t>(i)];
+      if (col_sample->empty() && !shared_feature_sampling_ && m.config.feature_fraction_bylevel < 1.0 &&
+          m.col_sampler->need_reset_bytree()) {
+        m.col_sampler->ResetByTree();
+        col_sample = &m.col_sampler->used_feature_indices();
+      }
       bool act = false;
-      launch_grad_and_start_tree(k, w, need_dyn_bag, per_member_samples[static_cast<size_t>(i)],
+      launch_grad_and_start_tree(k, w, need_dyn_bag, *col_sample,
                                  &states[static_cast<size_t>(i)], &act);
       active_step[static_cast<size_t>(i)] = act;
     };
@@ -3876,7 +3884,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
         if (use_shared_col) {
           return shared_samples_all[static_cast<size_t>(m.trained_iters)];
         }
-        if (!shared_feature_sampling_ && m.col_sampler->need_reset_bytree()) {
+        if (!shared_feature_sampling_ && m.col_sampler->need_reset_bytree() &&
+            !(m.config.feature_fraction_bylevel < 1.0 && m.has_dyn_bag && m.dyn_bag_cnt <= 0)) {
           m.col_sampler->ResetByTree();
           return m.col_sampler->used_feature_indices();
         }
@@ -4376,7 +4385,8 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
           MemberState& m = *members_[active_members[i]];
           if (use_shared_col) {
             per_member_samples[static_cast<size_t>(i)] = shared_samples_all[static_cast<size_t>(m.trained_iters)];
-          } else if (!shared_feature_sampling_ && m.col_sampler->need_reset_bytree()) {
+          } else if (!shared_feature_sampling_ && m.col_sampler->need_reset_bytree() &&
+                     m.config.feature_fraction_bylevel >= 1.0) {
             m.col_sampler->ResetByTree();
             per_member_samples[static_cast<size_t>(i)] = m.col_sampler->used_feature_indices();
           }
@@ -4587,7 +4597,7 @@ EnsembleTrainResult CUDAEnsembleTrainer::Train(const int num_iterations,
             per_member_samples[static_cast<size_t>(w)] = shared_sample;
           } else if (!shared_feature_sampling_) {
             MemberState& m = *members_[wave_members[w]];
-            if (m.col_sampler->need_reset_bytree()) {
+            if (m.col_sampler->need_reset_bytree() && m.config.feature_fraction_bylevel >= 1.0) {
               m.col_sampler->ResetByTree();
               per_member_samples[static_cast<size_t>(w)] = m.col_sampler->used_feature_indices();
             }
