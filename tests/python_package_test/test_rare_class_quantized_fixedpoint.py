@@ -62,7 +62,9 @@ def _base_params(device: str):
 
 def _check_rare_1in100_quality(device: str):
     X_tr, y_tr, X_te, y_te = _make_rare_binary(seed=240, pos_fraction=0.01)
-    base = _base_params(device)
+    # Match full-precision's auto step cap (1 / learning_rate = 10) across all arms so the
+    # comparison isolates fixedpoint quantization from Newton step-limit policy.
+    base = {**_base_params(device), "max_delta_step": 10.0}
 
     m_full = _train_model(X_tr, y_tr, {**base, "quant_mode": "none"})
     m_auto = _train_model(X_tr, y_tr, {**base, "quant_mode": "fixedpoint"})
@@ -664,3 +666,138 @@ def test_rare_binary_set_label_transitions_goss_cpu():
         warmup_rounds=4,
         learning_rate=0.5,
     )
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_row_mult_excludes_masked_rows(device: str):
+    """Rows masked out by row_mult=0 must not affect rare-class detection."""
+    X_tr, y_tr, X_te, _ = _make_rare_binary(seed=330, pos_fraction=0.02, n_train=2000, n_test=200)
+    mask = np.ones(len(y_tr), dtype=np.uint8)
+    mask[:500] = 0
+    y_alt = y_tr.copy()
+    # Flip masked-out rows to positive so overall rate exceeds 25%, while active rate stays ~2%.
+    y_alt[:500] = 1.0
+
+    base = {**_base_params(device), "quant_mode": "fixedpoint", "deterministic": True}
+    ds1 = flc.Dataset(X_tr, label=y_tr, params=base).construct()
+    b1 = flc.Booster(base, ds1)
+    b1.set_row_mult(mask)
+    for _ in range(5):
+        b1.update()
+
+    ds2 = flc.Dataset(X_tr, label=y_alt, params=base).construct()
+    b2 = flc.Booster(base, ds2)
+    b2.set_row_mult(mask)
+    for _ in range(5):
+        b2.update()
+
+    np.testing.assert_array_equal(b1.predict(X_te), b2.predict(X_te))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_unrelated_dataset_plan_does_not_leak(device: str):
+    """Constructing another Dataset with robust_scale:on must not suppress a default booster's rare override."""
+    X_tr, y_tr, X_te, _ = _make_rare_binary(seed=331, pos_fraction=0.01, n_train=2000, n_test=200)
+    base = {**_base_params(device), "quant_mode": "fixedpoint", "deterministic": True}
+    arm6 = {
+        **base,
+        "quant_bins": 256,
+        "quant_train_renew_leaf": True,
+        "cuda_plan": "auto,robust_scale:off",
+    }
+
+    # Construct an unrelated Dataset with explicit robust_scale:on before fitting default auto booster.
+    _ = flc.Dataset(X_tr[:100], label=y_tr[:100], params={**base, "cuda_plan": "auto,robust_scale:on"}).construct()
+    m_auto = _train_model(X_tr, y_tr, base, rounds=6)
+    m_arm6 = _train_model(X_tr, y_tr, arm6, rounds=6)
+    assert _model_trees(m_auto) == _model_trees(m_arm6)
+    np.testing.assert_array_equal(m_auto.predict(X_te), m_arm6.predict(X_te))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_empty_reset_preserves_auto_provenance(device: str):
+    """Empty string values in reset_parameter must not turn auto bins or auto renewal into explicit overrides."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=332, pos_fraction=0.01, n_train=2000, n_test=100)
+    base = {**_base_params(device), "quant_mode": "fixedpoint", "deterministic": True}
+    ds = flc.Dataset(X_tr, label=y_tr, params=base).construct()
+    b_empty = flc.Booster(base, ds)
+    b_ref = flc.Booster(base, ds)
+    b_empty.update()
+    b_ref.update()
+    b_empty.reset_parameter({"num_grad_quant_bins": "", "quant_train_renew_leaf": "", "learning_rate": 0.05})
+    b_ref.reset_parameter({"learning_rate": 0.05})
+    for _ in range(4):
+        b_empty.update()
+        b_ref.update()
+    assert _model_trees(b_empty) == _model_trees(b_ref)
+
+
+@_REQUIRES_CUDA
+def test_rare_binary_cuda_deterministic_and_ensemble_cv_fold_rarity():
+    """CUDA deterministic renewal is bit-identical across runs, and batched CUDA CV resolves rarity per fold."""
+    X_tr, y_tr, X_te, _ = _make_rare_binary(seed=333, pos_fraction=0.02, n_train=2000, n_test=200)
+    base = {**_base_params("cuda"), "quant_mode": "fixedpoint", "deterministic": True}
+    m1 = _train_model(X_tr, y_tr, base, rounds=8)
+    m2 = _train_model(X_tr, y_tr, base, rounds=8)
+    assert _model_trees(m1) == _model_trees(m2)
+
+    # Construct 2 folds: fold 0 train rows (fold_ids != 0) have ~2% positives (rare),
+    # while fold 1 train rows (fold_ids != 1) have ~30% positives (balanced).
+    n = 1000
+    rng = np.random.default_rng(334)
+    X_cv = rng.standard_normal((n, 8)).astype(np.float32)
+    y_cv = np.zeros(n, dtype=np.float32)
+    fold_ids = np.zeros(n, dtype=np.uint8)
+    fold_ids[n // 2 :] = 1
+    # Fold 0 held-out (rows 0..499): 150 positives (30%) -> so fold 1's train rows have 30% pos (balanced)
+    # Fold 1 held-out (rows 500..999): 10 positives (2%) -> so fold 0's train rows have 2% pos (rare)
+    y_cv[:150] = 1.0
+    y_cv[n // 2 : n // 2 + 10] = 1.0
+
+    ens_params = {
+        "device_type": "cuda",
+        "objective": "binary",
+        "quant_mode": "fixedpoint",
+        "num_leaves": 15,
+        "min_data_in_leaf": 5,
+        "learning_rate": 0.1,
+        "deterministic": True,
+        "num_threads": 2,
+        "verbosity": -1,
+        "seed": 7,
+    }
+    ds_cv = flc.Dataset(X_cv, label=y_cv, params=ens_params).construct()
+    ens = flc.Ensemble(
+        params=ens_params,
+        members=2,
+        num_boost_round=6,
+    ).fit(ds_cv, fold_ids=fold_ids, member_fold_ids=[0, 1])
+
+    # Fold 0 trained on rows [500..999] (2% rare) must match explicit arm6 on the same
+    # Dataset/fold split bit-for-bit, while Fold 1 trained on rows [0..499] (30% balanced)
+    # must keep quant_train_renew_leaf=False (deterministic=True still auto-raises quant_bins=256).
+    p_arm6 = {
+        **ens_params,
+        "quant_bins": 256,
+        "quant_train_renew_leaf": True,
+    }
+    p_normal = {
+        **ens_params,
+        "quant_bins": 256,
+        "quant_train_renew_leaf": False,
+    }
+    ens_arm6 = flc.Ensemble(
+        params=p_arm6,
+        members=2,
+        num_boost_round=6,
+    ).fit(ds_cv, fold_ids=fold_ids, member_fold_ids=[0, 1])
+    ens_normal = flc.Ensemble(
+        params=p_normal,
+        members=2,
+        num_boost_round=6,
+    ).fit(ds_cv, fold_ids=fold_ids, member_fold_ids=[0, 1])
+
+    assert _model_trees(ens.boosters_[0]) == _model_trees(ens_arm6.boosters_[0])
+    assert _model_trees(ens.boosters_[1]) == _model_trees(ens_normal.boosters_[1])
+    assert _model_trees(ens.boosters_[0]) != _model_trees(ens_normal.boosters_[0])
+    assert _model_trees(ens.boosters_[1]) != _model_trees(ens_arm6.boosters_[1])

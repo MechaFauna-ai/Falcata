@@ -1351,6 +1351,13 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     }
     KeepStoppedTargets();
   }
+  const uint8_t* eff_mult_for_quant = data_sample_strategy_->host_row_mult();
+  tree_learner_->SetQuantRareClassRowMult(eff_mult_for_quant, eff_mult_for_quant != nullptr ? num_data_ : 0);
+  for (auto& view_learner : feature_view_learners_) {
+    if (view_learner != nullptr) {
+      view_learner->SetQuantRareClassRowMult(eff_mult_for_quant, eff_mult_for_quant != nullptr ? num_data_ : 0);
+    }
+  }
   const bool new_const_hess = GetIsConstHessian(objective_function_);
   if (new_const_hess != is_constant_hessian_) {
     is_constant_hessian_ = new_const_hess;
@@ -1363,6 +1370,13 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
 #ifdef USE_METAL
     metal_multiclass_trainer_.reset();
 #endif
+  } else if (config_ != nullptr && config_->use_quantized_grad) {
+    tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
   }
 }
 
@@ -1465,6 +1479,9 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
           view_cfg->tree_learner, view_cfg->device_type, view_cfg.get(), boosting_on_gpu_));
       // before Init, which sizes the planes and the quantizer by the labels that are missing
       learner->SetLabelMetadata(&train_data_->metadata());
+      if (data_sample_strategy_ != nullptr && data_sample_strategy_->host_row_mult() != nullptr) {
+        learner->SetQuantRareClassRowMult(data_sample_strategy_->host_row_mult(), num_data_);
+      }
       learner->Init(ds, is_constant_hessian_);
       learner->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
       if (!allowed_raw_mask_.empty()) {
@@ -2960,8 +2977,11 @@ bool GBDT::SameButLearningRate(const Config& a, const Config& b) {
     }
     return dump;
   };
-  // trees_per_gradient is not part of ToString
-  return a.trees_per_gradient == b.trees_per_gradient && without(a) == without(b);
+  // trees_per_gradient and auto-provenance flags are not part of ToString
+  return a.trees_per_gradient == b.trees_per_gradient &&
+         a.quant_bins_from_auto == b.quant_bins_from_auto &&
+         a.quant_train_renew_leaf_from_auto == b.quant_train_renew_leaf_from_auto &&
+         without(a) == without(b);
 }
 
 void GBDT::ReleaseGrowthSlots() {

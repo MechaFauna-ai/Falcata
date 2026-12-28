@@ -96,6 +96,8 @@ struct EnsembleMemberInitStats {
   uint32_t cnt_pos = 0u;
   uint32_t cnt_neg = 0u;
   uint32_t has_gt1 = 0u;
+  uint32_t cnt_pos_wpos = 0u;
+  uint32_t cnt_neg_wpos = 0u;
   uint32_t pad = 0u;
 };
 
@@ -511,6 +513,8 @@ class MultiGPUValidMeanBarrier {
     Random saved_col_sampler_random{0};
     // Cached MemberNeedsSerialMulticlass(config) resolved via FalcataPlan::FromConfig(config).
     bool needs_serial_multiclass = false;
+    // Per-member binary rare-class flag (minority class <= 10% of active rows with weight > 0; -1 for non-binary).
+    int8_t rare_binary_labels = -1;
 
     // Dynamic per-iteration bagging buffers (when config.bagging_fraction < 1.0 && bagging_freq > 0).
     CUDAVector<uint8_t> d_eff_row_mult;

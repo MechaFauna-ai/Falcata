@@ -62,6 +62,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void ResetTrainFieldDependentState() override;
 
+  void SetQuantRareClassRowMult(const uint8_t* row_mult, data_size_t num_data) override;
+
+  /*! \brief Override rare-class binary detection for a batched CUDA ensemble member (-1 clears override). */
+  void SetQuantRareClassOverride(int8_t rare_override);
+
   Tree* Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) override;
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override;
@@ -1585,6 +1590,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Lazy cache of label/weight rarity only (-1 = unknown/invalidated, 0 = not rare, 1 = rare).
   // Invalidated on Init / ResetTrainingData / in-place field or objective changes.
   int8_t rare_binary_labels_ = -1;
+  // Explicit per-member rarity override from CUDAEnsembleTrainer (-1 = compute from LabelMetadata).
+  int8_t rare_binary_override_ = -1;
+  // Lazy cache of stochastic 50:1 extreme binary imbalance (-1 = unknown, 0 = balanced, 1 = extreme).
+  int8_t stochastic_binary_imbalanced_ = -1;
   bool logged_rare_distributed_ = false;
 
   /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,

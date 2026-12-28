@@ -1115,9 +1115,9 @@ Learning Control Parameters
 
    -  ``stochastic``: Falcata-native quantized training (same as ``use_quantized_grad=true``): stochastic rounding into ``quant_bins`` bins; aggressive speed end of the trade-off
 
-   -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins. On ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0, ``fixedpoint`` automatically disables ``robust_scale``, raises auto ``quant_bins`` to ``256`` (still capped by the CUDA int32 histogram ceiling from 8,355,968 rows upward), and enables ``quant_train_renew_leaf`` unless those settings are given explicitly
+   -  ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins. On ``objective=binary`` (CPU and CUDA) when the rarer class has at most 10% of training rows with weight > 0, ``fixedpoint`` automatically disables ``robust_scale``, raises auto ``quant_bins`` to ``256`` (still capped by the CUDA int32 histogram ceiling from 8,355,968 rows upward), and enables ``quant_train_renew_leaf`` unless those settings are given explicitly
 
-   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types
+   -  **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types (automatic rare-class override currently applies on ``cuda`` and ``cpu``)
 
 -  ``num_grad_quant_bins`` :raw-html:`<a id="num_grad_quant_bins" title="Permalink to this parameter" href="#num_grad_quant_bins">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, aliases: ``quant_bins``, constraints: ``num_grad_quant_bins >= 0``
 

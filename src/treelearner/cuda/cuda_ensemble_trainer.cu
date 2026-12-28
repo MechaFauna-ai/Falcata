@@ -504,6 +504,8 @@ __global__ void EnsembleMemberRowMultStatsKernel(
   __shared__ ExactDoubleAccum s_w;
   __shared__ uint32_t s_pos[kEnsembleBlock / 32];
   __shared__ uint32_t s_neg[kEnsembleBlock / 32];
+  __shared__ uint32_t s_pos_wpos[kEnsembleBlock / 32];
+  __shared__ uint32_t s_neg_wpos[kEnsembleBlock / 32];
   __shared__ uint32_t s_gt1[kEnsembleBlock / 32];
 
   if (threadIdx.x < static_cast<unsigned int>(kExactDoubleDigits)) {
@@ -520,6 +522,8 @@ __global__ void EnsembleMemberRowMultStatsKernel(
 
   uint32_t loc_pos = 0u;
   uint32_t loc_neg = 0u;
+  uint32_t loc_pos_wpos = 0u;
+  uint32_t loc_neg_wpos = 0u;
   uint32_t loc_gt1 = 0u;
 
   const int64_t n64 = static_cast<int64_t>(num_data);
@@ -543,11 +547,17 @@ __global__ void EnsembleMemberRowMultStatsKernel(
     if (is_binary != 0) {
       if (labels[i] > 0) {
         ++loc_pos;
+        if (w > 0.0) {
+          ++loc_pos_wpos;
+        }
         if (w != 0.0) {
           ExactDoubleAtomicAdd(&s_l, w);
         }
       } else {
         ++loc_neg;
+        if (w > 0.0) {
+          ++loc_neg_wpos;
+        }
       }
     } else {
       const double lw = static_cast<double>(labels[i]) * w;
@@ -566,11 +576,15 @@ __global__ void EnsembleMemberRowMultStatsKernel(
   for (int off = 16; off > 0; off >>= 1) {
     loc_pos += __shfl_down_sync(0xffffffffu, loc_pos, off);
     loc_neg += __shfl_down_sync(0xffffffffu, loc_neg, off);
+    loc_pos_wpos += __shfl_down_sync(0xffffffffu, loc_pos_wpos, off);
+    loc_neg_wpos += __shfl_down_sync(0xffffffffu, loc_neg_wpos, off);
     loc_gt1 |= __shfl_down_sync(0xffffffffu, loc_gt1, off);
   }
   if (lane == 0) {
     s_pos[warp] = loc_pos;
     s_neg[warp] = loc_neg;
+    s_pos_wpos[warp] = loc_pos_wpos;
+    s_neg_wpos[warp] = loc_neg_wpos;
     s_gt1[warp] = loc_gt1;
   }
   __syncthreads();
@@ -589,11 +603,15 @@ __global__ void EnsembleMemberRowMultStatsKernel(
     constexpr int kWarps = kEnsembleBlock / 32;
     uint32_t vp = (lane < kWarps) ? s_pos[lane] : 0u;
     uint32_t vn = (lane < kWarps) ? s_neg[lane] : 0u;
+    uint32_t vpw = (lane < kWarps) ? s_pos_wpos[lane] : 0u;
+    uint32_t vnw = (lane < kWarps) ? s_neg_wpos[lane] : 0u;
     uint32_t vg = (lane < kWarps) ? s_gt1[lane] : 0u;
     #pragma unroll
     for (int off = 4; off > 0; off >>= 1) {
       vp += __shfl_down_sync(0xffffffffu, vp, off);
       vn += __shfl_down_sync(0xffffffffu, vn, off);
+      vpw += __shfl_down_sync(0xffffffffu, vpw, off);
+      vnw += __shfl_down_sync(0xffffffffu, vnw, off);
       vg |= __shfl_down_sync(0xffffffffu, vg, off);
     }
     if (lane == 0) {
@@ -601,6 +619,8 @@ __global__ void EnsembleMemberRowMultStatsKernel(
       if (s_w.flags != 0u) atomicOr(&exact_sums[1].flags, s_w.flags);
       if (vp > 0u) atomicAdd(&out_stats->cnt_pos, vp);
       if (vn > 0u) atomicAdd(&out_stats->cnt_neg, vn);
+      if (vpw > 0u) atomicAdd(&out_stats->cnt_pos_wpos, vpw);
+      if (vnw > 0u) atomicAdd(&out_stats->cnt_neg_wpos, vnw);
       if (vg != 0u) atomicOr(&out_stats->has_gt1, 1u);
     }
   }

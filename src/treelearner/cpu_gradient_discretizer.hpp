@@ -159,7 +159,10 @@ class CpuGradientDiscretizer {
                  bool preserve_state = false,
                  bool rescan_labels = true,
                  const Dataset* full_train_data = nullptr,
-                 data_size_t full_num_data = -1) {
+                 data_size_t full_num_data = -1,
+                 const Metadata* label_meta = nullptr,
+                 const uint8_t* row_mult = nullptr,
+                 data_size_t row_mult_len = 0) {
     const bool new_fixedpoint = (config->ResolvedQuantMode() == QuantMode::kFixedPoint);
     const bool new_stochastic = new_fixedpoint ? false : config->stochastic_rounding;
     if (rescan_labels || !configured_) {
@@ -173,8 +176,12 @@ class CpuGradientDiscretizer {
     const data_size_t count_num = (full_train_data != nullptr)
                                       ? ((full_num_data >= 0) ? full_num_data : full_train_data->num_data())
                                       : num_data;
+    const Metadata* count_meta = (label_meta != nullptr)
+                                     ? label_meta
+                                     : (count_data != nullptr ? &count_data->metadata() : nullptr);
     if (new_fixedpoint && is_binary_single && rare_binary_labels_ < 0) {
-      rare_binary_labels_ = IsRareBinaryLabels(count_data, count_num) ? 1 : 0;
+      rare_binary_labels_ =
+          (count_meta != nullptr && IsRareBinaryLabels(*count_meta, count_num, row_mult, row_mult_len)) ? 1 : 0;
     }
     if (new_fixedpoint && is_binary_single && is_distributed && rare_binary_labels_ == 1 &&
         !logged_rare_distributed_) {
@@ -189,9 +196,7 @@ class CpuGradientDiscretizer {
         new_fixedpoint && is_binary_single && !is_distributed && (rare_binary_labels_ == 1);
     const int new_bins = ResolveEffectiveQuantBins(
         config, train_data, num_data, is_constant_hessian, rare_binary_fixedpoint);
-    const std::string raw_plan = Common::Trim(config->cuda_plan);
-    const bool plan_is_default_auto = (raw_plan.empty() || raw_plan == std::string("auto"));
-    const FalcataPlan plan = plan_is_default_auto ? FalcataPlan::Get() : FalcataPlan::FromConfig(*config);
+    const FalcataPlan plan = FalcataPlan::FromConfig(*config);
     constexpr int kRobustScaleMaxBins = 256;
     // Match CUDA's robust-scale gate: only coarse fixedpoint on single-output objectives
     // (multiclass softmax gradients are bounded & bimodal, so clipping drops informative signal).
@@ -203,12 +208,13 @@ class CpuGradientDiscretizer {
     const bool new_renew_leaf = config->quant_train_renew_leaf ||
                                 (rare_binary_fixedpoint && config->quant_train_renew_leaf_from_auto);
     const uint32_t new_seed = static_cast<uint32_t>(config->seed);
-    const bool new_ef = new_fixedpoint && FalcataPlan::Get().quant_ef && !disable_ef;
+    const bool new_ef = new_fixedpoint && plan.quant_ef && !disable_ef;
     const int new_slots = std::max(1, num_ef_slots);
     const size_t needed = static_cast<size_t>(new_slots) * static_cast<size_t>(num_data) * 2;
     const bool state_compatible = preserve_state &&
                                   configured_ &&
                                   (fixedpoint_ == new_fixedpoint) &&
+                                  (robust_scale_ == new_robust_scale) &&
                                   (num_grad_quant_bins_ == new_bins) &&
                                   (num_data_ == num_data) &&
                                   (ef_num_slots_ == new_slots) &&

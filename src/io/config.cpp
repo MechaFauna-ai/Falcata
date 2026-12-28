@@ -715,12 +715,11 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if (names_quant_mode_set || names_use_quantized_grad) {
     quant_mode_from_user = true;
   }
-  if (params.count("quant_train_renew_leaf") != 0) {
+  const auto renew_it = params.find("quant_train_renew_leaf");
+  if (renew_it != params.end() && !renew_it->second.empty()) {
     quant_train_renew_leaf_from_auto = false;
   }
-  const bool quant_bins_in_params =
-      (params.count("num_grad_quant_bins") != 0 || params.count("quant_bins") != 0);
-  ResolveFalcataParams(quant_bins_in_params);
+  ResolveFalcataParams();
 
   GetAucMuWeights();
 
@@ -775,7 +774,7 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   }
 }
 
-void Config::ResolveFalcataParams(bool quant_bins_in_params) {
+void Config::ResolveFalcataParams() {
   std::string resolved_tree_mode = Common::Trim(tree_mode);
   std::transform(resolved_tree_mode.begin(), resolved_tree_mode.end(),
                  resolved_tree_mode.begin(), [](unsigned char c){ return std::tolower(c); });
@@ -811,9 +810,6 @@ void Config::ResolveFalcataParams(bool quant_bins_in_params) {
   // (up to bins: a constant hessian quantizes to exactly bins) as int16, so bins
   // must fit int16 itself. Above 32767 the hessian saturated and training with a
   // constant-hessian objective silently grew trees without a single split.
-  if (quant_bins_in_params || num_grad_quant_bins == 0) {
-    quant_bins_from_auto = (num_grad_quant_bins == 0);
-  }
   if (quant_bins_from_auto) {
     num_grad_quant_bins = (mode == std::string("fixedpoint")) ? 64 : 4;
   } else if (num_grad_quant_bins < 2 || num_grad_quant_bins > 32767) {

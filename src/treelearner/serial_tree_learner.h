@@ -68,6 +68,7 @@ class SerialTreeLearner: public TreeLearner {
   void ResetTrainingData(const Dataset* train_data,
                          bool is_constant_hessian) override {
     full_train_data_ = train_data;
+    quant_row_mult_.clear();
     ResetTrainingDataInner(train_data, is_constant_hessian, true);
   }
 
@@ -82,6 +83,15 @@ class SerialTreeLearner: public TreeLearner {
     if (!IsCUDATreeLearner() && cpu_quantizer_ != nullptr) {
       cpu_quantizer_->InvalidateRareBinaryCache();
     }
+  }
+
+  void SetQuantRareClassRowMult(const uint8_t* row_mult, data_size_t num_data) override {
+    if (row_mult != nullptr && num_data > 0) {
+      quant_row_mult_.assign(row_mult, row_mult + num_data);
+    } else {
+      quant_row_mult_.clear();
+    }
+    ResetTrainFieldDependentState();
   }
 
   virtual void ResetTrainingDataInner(const Dataset* train_data,
@@ -588,6 +598,7 @@ class SerialTreeLearner: public TreeLearner {
   uint64_t vec_tree_count_ = 0;
 
   std::unique_ptr<CpuGradientDiscretizer> cpu_quantizer_;
+  std::vector<uint8_t> quant_row_mult_;
   std::vector<score_t> cpu_quant_gradients_;
   std::vector<score_t> cpu_quant_hessians_;
   int next_quant_ef_slot_ = -1;
