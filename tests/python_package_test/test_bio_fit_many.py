@@ -216,3 +216,26 @@ def test_fit_many_oob_early_stopping_and_slot_release(device: str) -> None:
     assert res.n_iters[1] < 60, f"Pure noise target should early-stop quickly, got {res.n_iters[1]}"
     assert res.n_iters[0] > res.n_iters[1]
     assert res.n_iters[2] > res.n_iters[3]
+
+
+def test_fit_many_window_counts_trees_without_left_out_rows() -> None:
+    """A tree that leaves no weighted row out takes its place in the window as 0, instead of keeping an older value."""
+    rng = np.random.default_rng(0)
+    X = rng.standard_normal((100, 5)).astype(np.float32)
+    Y = rng.standard_normal((100, 8)).astype(np.float32)
+    weights = np.zeros((100, 8), np.float32)
+    weights[:10] = 1  # a bag of 80% often holds all ten of them
+    res = flc.fit_many(
+        X,
+        Y,
+        n_estimators=60,
+        subsample=0.8,
+        learning_rate=0.05,
+        early_stopping_window=5,
+        row_weights=weights,
+        min_child_samples=1,
+        device="cpu",
+        num_threads=2,
+    )
+    # the fifth model had 22 trees when such a tree left the window unchanged
+    assert res.n_iters.tolist() == [5, 5, 8, 5, 19, 6, 5, 14]

@@ -126,6 +126,17 @@ class FALCATA_EXPORT Boosting {
   virtual bool TrainOneIter(const score_t* gradients, const score_t* hessians) = 0;
 
   /*!
+  * \brief True once oob_early_stopping_window has stopped every output: TrainOneIter adds no more iterations
+  */
+  virtual bool IsTrainingFinished() const { return false; }
+
+  /*!
+  * \brief oob_early_stopping_window: per output (tree of an iteration), the number of iterations of the model when it
+  *        stopped, 0 while it trains. Empty when the window is off
+  */
+  virtual std::vector<int> GetOOBStopIterations() const { return std::vector<int>(); }
+
+  /*!
   * \brief Optional multi-iteration decoupled GPU fast path for independent multi-target objectives
   *        (multi_regression, multi_label). Returns true if handled, false to fall back to TrainOneIter loop.
   */

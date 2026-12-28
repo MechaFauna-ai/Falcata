@@ -22,6 +22,7 @@
 #include <deque>
 #include <cmath>
 #include <ctime>
+#include <limits>
 #include <memory>
 #include <queue>
 #include <sstream>
@@ -47,6 +48,7 @@
 #include <Falcata/cuda/cuda_row_mult.hpp>
 #include <Falcata/cuda/cuda_tree.hpp>
 #include "../treelearner/cuda/cuda_multiclass_trainer.hpp"
+#include "cuda/cuda_oob_loss.hpp"
 #endif  // USE_CUDA
 
 #ifdef USE_METAL
@@ -285,6 +287,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
   es_first_metric_only_ = config_->first_metric_only;
   shrinkage_rate_ = config_->learning_rate;
   CheckTreesPerGradient(*config_);
+  CheckOOBEarlyStopping(*config_, objective_function);
 
   if (config_->device_type == std::string("cuda")) {
     FLC_config_::current_learner = use_cuda_learner;
@@ -408,6 +411,8 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     linear_tree_ = true;
   }
   ResetNesterovState();
+  oob_early_stopping_.set_bag_version(train_data_ != nullptr ? train_data_->field_version() : 0);
+  ResetOOBEarlyStopping();
 }
 
 std::unique_ptr<FeatureNeutralizer> GBDT::PrepareFeatureNeutralizer(
@@ -637,6 +642,204 @@ void GBDT::CheckTreesPerGradientForTraining(const Config& config) const {
   }
 }
 
+void GBDT::CheckOOBEarlyStopping(const Config& config, const ObjectiveFunction* objective_function) const {
+  if (config.oob_early_stopping_window <= 0) {
+    return;
+  }
+  config.CheckOOBEarlyStopping();  // again: a C++ caller may have filled the Config itself
+  // by name, not by NumPositiveData: a distributed worker may hold no positive row
+  const bool class_bagged = !config.bagging_by_query && objective_function != nullptr &&
+      std::string(objective_function->GetName()) == std::string("binary") &&
+      (config.pos_bagging_fraction < 1.0 || config.neg_bagging_fraction < 1.0);
+  if (config.bagging_freq <= 0 || (!class_bagged && config.bagging_fraction >= 1.0)) {
+    Log::Fatal("oob_early_stopping_window > 0 needs rows left out of the trees: set bagging_freq > 0 and "
+               "bagging_fraction < 1 (got bagging_freq=%d, bagging_fraction=%g)",
+               config.bagging_freq, config.bagging_fraction);
+  }
+  if (class_bagged && Network::num_machines() > 1) {
+    Log::Fatal("oob_early_stopping_window > 0 is not supported with pos_bagging_fraction / neg_bagging_fraction in "
+               "distributed training: a machine without positive rows leaves none of its rows out");
+  }
+  if (class_bagged && (config.pos_bagging_fraction >= 1.0 || config.neg_bagging_fraction >= 1.0)) {
+    Log::Fatal("oob_early_stopping_window > 0 needs left-out rows of both classes: set pos_bagging_fraction < 1 and "
+               "neg_bagging_fraction < 1 (got %g and %g)", config.pos_bagging_fraction, config.neg_bagging_fraction);
+  }
+  if (objective_function == nullptr) {
+    Log::Fatal("oob_early_stopping_window > 0 is not supported with a custom objective: its loss is not known");
+  }
+  PointwiseLoss loss;
+  if (!objective_function->GetPointwiseLoss(&loss)) {
+    Log::Fatal("oob_early_stopping_window > 0 is not supported with objective=%s: it has no loss per row and output",
+               objective_function->GetName());
+  }
+  if (data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult()) {
+    Log::Fatal("oob_early_stopping_window > 0 is not supported with row_mult: the rows it masks would count as left out");
+  }
+}
+
+void GBDT::ResetOOBEarlyStopping() {
+  const bool was_enabled = oob_early_stopping_.enabled();
+  oob_early_stopping_.Reset(config_->oob_early_stopping_window, num_tree_per_iteration_,
+                            train_data_ != nullptr ? train_data_->field_version() : 0);
+  if (!oob_early_stopping_.enabled()) {
+#ifdef USE_CUDA
+    cuda_oob_loss_.reset();
+#endif  // USE_CUDA
+    if (!was_enabled) {
+      return;
+    }
+  }
+  const bool skips_empty = !vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass();
+  bool resumed = false;
+  for (int k = 0; k < num_tree_per_iteration_; ++k) {
+    const bool need_train = !skips_empty || objective_function_->ClassNeedTrain(k);
+    resumed = resumed || (need_train && !class_need_train_[k]);
+    class_need_train_[k] = need_train;
+  }
+  if (resumed) {
+    InvalidateGradientBatch();  // it lacks the gradients of the targets that had stopped
+  }
+}
+
+void GBDT::KeepStoppedTargets() {
+  if (!oob_early_stopping_.enabled() || objective_function_ == nullptr) {
+    return;
+  }
+  for (int k = 0; k < num_tree_per_iteration_; ++k) {
+    if (oob_early_stopping_.stop_iterations()[k] > 0) {
+      class_need_train_[k] = false;
+    }
+  }
+}
+
+void GBDT::RestoreOOBEarlyStopping(const OOBEarlyStopping& state) {
+  oob_early_stopping_ = state;
+  KeepStoppedTargets();
+}
+
+bool GBDT::IsTrainingFinished() const {
+  return oob_early_stopping_.AllStopped();
+}
+
+void GBDT::FinishSkippedOutputs() {
+  for (int k = 0; k < num_tree_per_iteration_; ++k) {
+    if (!class_need_train_[k] && oob_early_stopping_.stop_iterations()[k] == 0) {
+      oob_early_stopping_.Stop(k, GetCurrentIteration());
+    }
+  }
+}
+
+void GBDT::OOBLossBefore(const data_size_t* bag, data_size_t bag_cnt) {
+  if (!oob_early_stopping_.enabled()) {
+    return;
+  }
+  OOBLossInputs& in = oob_inputs_;
+  in.targets.clear();
+  for (int k = 0; k < num_tree_per_iteration_; ++k) {
+    if (class_need_train_[k]) {
+      in.targets.push_back(k);
+    }
+  }
+  if (in.targets.empty()) {
+    return;
+  }
+  if (!objective_function_->GetPointwiseLoss(&in.loss)) {
+    Log::Fatal("oob_early_stopping_window > 0 is not supported with objective=%s", objective_function_->GetName());
+  }
+  in.num_data = num_data_;
+  in.num_rows = bag == nullptr ? 0 : num_data_ - bag_cnt;
+  in.rows = bag == nullptr ? nullptr : bag + bag_cnt;
+  // class-wise bagging grows the trees on another class mix than the data: weigh the left-out rows back to it
+  const bool class_bagged = !config_->bagging_by_query && objective_function_->NumPositiveData() > 0 &&
+      (config_->pos_bagging_fraction < 1.0 || config_->neg_bagging_fraction < 1.0);
+  auto odds = [](double fraction) { return fraction / (1.0 - fraction); };
+  in.positive_factor = class_bagged ? odds(config_->pos_bagging_fraction) : 1.0;
+  in.negative_factor = class_bagged ? odds(config_->neg_bagging_fraction) : 1.0;
+  // a feature view stands in for the training data only to grow trees: the objective's labels and weights are not its
+  const Metadata& metadata = (unviewed_train_data_ != nullptr ? unviewed_train_data_ : train_data_)->metadata();
+  in.score = train_score_updater_->score();
+#ifdef USE_CUDA
+  if (boosting_on_gpu_) {
+    in.label = metadata.cuda_metadata()->cuda_label();
+    in.weight = metadata.cuda_metadata()->cuda_weights();
+    if (cuda_oob_loss_ == nullptr) {
+      cuda_oob_loss_.reset(new CUDAOOBLoss());
+    }
+    cuda_oob_loss_->Launch(in, false);
+    return;
+  }
+#endif  // USE_CUDA
+  in.label = metadata.label();
+  in.weight = metadata.weights();
+  double weight = 0.0;
+  MeasureOOBLoss(in, &oob_loss_before_, &weight);
+}
+
+void GBDT::OOBLossAfter(bool dropped) {
+  if (!oob_early_stopping_.enabled()) {
+    return;
+  }
+  OOBLossInputs& in = oob_inputs_;
+  FinishSkippedOutputs();
+  if (in.targets.empty()) {
+    return;
+  }
+  in.score = train_score_updater_->score();
+  std::vector<double> loss_after;
+  double weight = 0.0;
+#ifdef USE_CUDA
+  if (boosting_on_gpu_) {
+    // the trees may have been scored on other streams
+    SynchronizeCUDADevice(__FILE__, __LINE__);
+    cuda_oob_loss_->Launch(in, true);
+    cuda_oob_loss_->Read(&oob_loss_before_, &loss_after, &weight);
+  } else {
+#endif  // USE_CUDA
+    MeasureOOBLoss(in, &loss_after, &weight);
+#ifdef USE_CUDA
+  }
+#endif  // USE_CUDA
+  const size_t num_targets = in.targets.size();
+  std::vector<double> sums(num_targets + 1);
+  for (size_t i = 0; i < num_targets; ++i) {
+    // of totals, so that nothing row-sized is kept: only improvements of rounding size (1e-15 of the loss) are lost
+    sums[i] = dropped ? 0.0 : oob_loss_before_[i] - loss_after[i];
+  }
+  sums[num_targets] = weight;
+  if (Network::num_machines() > 1) {
+    sums = Network::GlobalSum(&sums);
+  }
+  // false when the bag took every row (or every row of nonzero weight)
+  const bool measured = sums[num_targets] > 0.0;
+  bool any_stopped = false;
+  for (size_t i = 0; i < num_targets; ++i) {
+    const int target = in.targets[i];
+    if (oob_early_stopping_.Add(target, GetCurrentIteration(), measured ? sums[i] / sums[num_targets] : 0.0, measured)) {
+      Log::Info("Output %d stopped at iteration %d: its last %d trees improved the out-of-bag loss by %g on average",
+                target, GetCurrentIteration(), oob_early_stopping_.window(), oob_early_stopping_.WindowMean(target));
+      class_need_train_[target] = false;
+      any_stopped = true;
+    }
+  }
+  if (any_stopped) {
+#ifdef USE_CUDA
+    // trees grown ahead hold the stopped targets too, and count them in the learner's tree counters
+    DropGrownRounds();
+#endif  // USE_CUDA
+  }
+}
+
+void GBDT::RollbackOOBEarlyStopping() {
+  if (!oob_early_stopping_.enabled()) {
+    return;
+  }
+  const std::vector<int> resumed = oob_early_stopping_.Truncate(GetCurrentIteration());
+  const bool skips_empty = objective_function_ != nullptr && objective_function_->SkipEmptyClass();
+  for (const int target : resumed) {
+    class_need_train_[target] = !skips_empty || objective_function_->ClassNeedTrain(target);
+  }
+}
+
 void GBDT::Boosting() {
   Common::FunctionTimer fun_timer("GBDT::Boosting", global_timer);
   if (objective_function_ == nullptr) {
@@ -660,6 +863,10 @@ void GBDT::Boosting() {
       IsFeatureNeutralActive()) {
     objective_function_->InvalidateConstHessCache();
   }
+  // stopped targets need no gradients. Set for every call: the objective may serve another booster too. Not with
+  // langevin, which adds its noise to every plane and would pile it up in one that is not written anew
+  objective_function_->SetActiveTargets(
+      oob_early_stopping_.enabled() && !config_->langevin ? class_need_train_ : std::vector<bool>());
   // objective function will calculate gradients and hessians
   int64_t num_score = 0;
   const double* score_for_grad =
@@ -737,6 +944,9 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (row_mult != nullptr && config_ != nullptr && config_->trees_per_gradient > 1) {
     Log::Fatal("trees_per_gradient > 1 is not supported with row_mult");
   }
+  if (row_mult != nullptr && oob_early_stopping_.enabled()) {
+    Log::Fatal("row_mult is not supported with oob_early_stopping_window > 0: the rows it masks would count as left out");
+  }
   InvalidateGradientBatch();
   data_sample_strategy_->SetRowMult(row_mult, num_data);
   if (objective_function_ != nullptr) {
@@ -750,6 +960,7 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     for (int i = 0; i < num_class_; ++i) {
       class_need_train_[i] = objective_function_->ClassNeedTrainWithRowMult(i, eff_mult);
     }
+    KeepStoppedTargets();
   }
   const bool new_const_hess = GetIsConstHessian(objective_function_);
   if (new_const_hess != is_constant_hessian_) {
@@ -912,6 +1123,7 @@ GBDT::ScopedFeatureViewGuard::ScopedFeatureViewGuard(GBDT* gbdt, int iter) : own
   }
   active = true;
   orig_train_data = owner->train_data_;
+  owner->unviewed_train_data_ = orig_train_data;
   owner->train_data_ = target_ds;
   if (owner->train_score_updater_ != nullptr) {
     owner->train_score_updater_->SetData(target_ds);
@@ -938,6 +1150,7 @@ GBDT::ScopedFeatureViewGuard::~ScopedFeatureViewGuard() {
     owner->SyncCEGBUsedFeaturesFromModels(false);
   }
   owner->train_data_ = orig_train_data;
+  owner->unviewed_train_data_ = nullptr;
   if (owner->train_score_updater_ != nullptr) {
     owner->train_score_updater_->SetData(orig_train_data);
   }
@@ -1403,7 +1616,7 @@ void GBDT::Train(int snapshot_freq, const std::string& model_output_path) {
   for (int iter = 0; iter < config_->num_iterations && !is_finished; ++iter) {
     is_finished = TrainOneIter(nullptr, nullptr);
     if (!is_finished) {
-      is_finished = EvalAndCheckEarlyStopping();
+      is_finished = EvalAndCheckEarlyStopping() || IsTrainingFinished();
     }
     auto end_time = std::chrono::steady_clock::now();
     // output used time per iteration
@@ -1542,6 +1755,7 @@ void GBDT::RefitTrees(
     }
   }
 
+  ResetOOBEarlyStopping();
   InvalidateGradientBatch();  // refit computes its own gradients, iteration by iteration
   for (int iter = 0; iter < num_iterations; ++iter) {
     Boosting();
@@ -1695,6 +1909,27 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     return VectorTrainOneIter();
   }
   Common::FunctionTimer fun_timer("GBDT::TrainOneIter", global_timer);
+  if (oob_early_stopping_.enabled()) {
+    if (gradients != nullptr || hessians != nullptr) {
+      Log::Fatal("oob_early_stopping_window > 0 is not supported with custom gradients: their loss is not known");
+    }
+    CheckOOBEarlyStopping(*config_, objective_function_);  // the objective may have been replaced
+    if (oob_early_stopping_.bag_version() != train_data_->field_version() && !config_->bagging_by_query &&
+        (config_->pos_bagging_fraction < 1.0 || config_->neg_bagging_fraction < 1.0)) {
+      // class-wise bags are drawn by label, and the current one may last for bagging_freq iterations
+      Log::Fatal("oob_early_stopping_window > 0 with pos_bagging_fraction / neg_bagging_fraction does not support "
+                 "changing the objective or the training Dataset's label, weight or other fields during training: "
+                 "create a new Booster");
+    }
+    if (!models_.empty() &&
+        std::none_of(class_need_train_.begin(), class_need_train_.end(), [](bool need) { return need; })) {
+      FinishSkippedOutputs();  // the model has trees already: there will be no constant tree to finish them with
+    }
+    if (IsTrainingFinished()) {
+      Log::Debug("Every output has stopped (oob_early_stopping_window): no iteration added");
+      return true;
+    }
+  }
   ScopedFeatureViewGuard feature_view_guard(this, iter_);
   const bool custom_objective = (gradients != nullptr && hessians != nullptr);
   if (custom_objective && config_->trees_per_gradient > 1) {
@@ -1882,17 +2117,32 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
     ResetGradientBuffers();
   }
 
+  if (oob_early_stopping_.enabled()) {
+    const data_size_t* bag = bag_data_cnt < num_data_ ? bag_data_indices.data() : nullptr;
+#ifdef USE_CUDA
+    if (bag != nullptr && boosting_on_gpu_) {
+      bag = data_sample_strategy_->cuda_bag_data_indices().RawData();
+    }
+#endif  // USE_CUDA
+    OOBLossBefore(bag, bag_data_cnt);
+  }
+
 #ifdef USE_CUDA
   if (!custom_objective && MulticlassConcurrentUsable()) {
     const bool was_first_iter = models_.empty();
     const bool done = TrainOneIterMulticlassConcurrent(gradients, hessians, &init_scores);
     if (done) {
       if (was_first_iter) {
+        OOBLossAfter();  // the constant trees stay as the first iteration
         shrink_factors_.push_back(applied_shrink_factor);
-      } else if (applied_shrink_factor != 1.0 && !models_.empty()) {
-        ScaleExistingModel(1.0 / applied_shrink_factor);
+      } else {
+        if (applied_shrink_factor != 1.0 && !models_.empty()) {
+          ScaleExistingModel(1.0 / applied_shrink_factor);
+        }
+        OOBLossAfter(true);
       }
     } else {
+      OOBLossAfter();
       shrink_factors_.push_back(applied_shrink_factor);
     }
     return done;
@@ -2065,6 +2315,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       if (objective_function_ != nullptr) {
         objective_function_->OnDiscardIter();
       }
+      OOBLossAfter(true);
     } else {
       // The first iteration's constant trees stay as the model's starting score. Count
       // them like any kept iteration (GetCurrentIteration counts models_): rescoring a new
@@ -2079,6 +2330,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       shrink_factors_.push_back(applied_shrink_factor);
       iter_birth_views_.push_back(train_data_);
       ++iter_;
+      OOBLossAfter();
     }
     return true;
   }
@@ -2163,6 +2415,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   shrink_factors_.push_back(applied_shrink_factor);
   iter_birth_views_.push_back(train_data_);
   ++iter_;
+  OOBLossAfter();
   return false;
 }
 
@@ -2306,6 +2559,10 @@ bool GBDT::GrowBatchRounds(int rounds) {
 bool GBDT::AddGrownRound() {
   GrownRound round = std::move(grown_rounds_.front());
   grown_rounds_.pop_front();
+  if (oob_early_stopping_.enabled()) {
+    OOBLossBefore(round.bag, round.bag_cnt);
+    SynchronizeCUDADevice(__FILE__, __LINE__);  // the slots add their scores on streams of their own
+  }
   bool should_continue = false;
   for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
     std::unique_ptr<Tree> new_tree = std::move(round.trees[cur_tree_id]);
@@ -2345,11 +2602,13 @@ bool GBDT::AddGrownRound() {
     for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
       PopModelTree();
     }
+    OOBLossAfter(true);
     return true;
   }
   CountBatchIteration();
   iter_birth_views_.push_back(train_data_);
   ++iter_;
+  OOBLossAfter();
   if (iter_ >= config_->num_iterations && grown_rounds_.empty()) {
     batch_trainer_.reset();  // the planned iterations are trained: the slots' device memory back
   }
@@ -3125,6 +3384,7 @@ void GBDT::RollbackOneIter() {
   if (objective_function_ != nullptr) {
     objective_function_->OnRollbackIter();
   }
+  RollbackOOBEarlyStopping();
   InvalidateFlatForest();
   SyncCEGBUsedFeaturesFromModels(true);
 }
@@ -3162,6 +3422,7 @@ bool GBDT::EvalAndCheckEarlyStopping() {
     if (iter_birth_views_.size() > static_cast<size_t>(iter_)) {
       iter_birth_views_.resize(static_cast<size_t>(iter_));
     }
+    RollbackOOBEarlyStopping();
     if (nesterov_initialized_ && !nesterov_iter_betas_.empty()) {
       const size_t pop_n = std::min(static_cast<size_t>(pop_iters), nesterov_iter_betas_.size());
       nesterov_iter_betas_.resize(nesterov_iter_betas_.size() - pop_n);
@@ -3674,6 +3935,13 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   const std::string new_obj_str = (objective_function != nullptr) ? objective_function->ToString() : std::string();
   const bool train_data_changed = (train_data != train_data_);
   const bool objective_spec_changed = (old_obj_str != new_obj_str);
+  PointwiseLoss old_loss;
+  PointwiseLoss new_loss;
+  if (oob_early_stopping_.enabled() && objective_function_ != nullptr && objective_function != nullptr) {
+    objective_function_->GetPointwiseLoss(&old_loss);
+    objective_function->GetPointwiseLoss(&new_loss);
+  }
+  const bool pointwise_loss_changed = !(old_loss == new_loss);
   objective_function_ = objective_function;
   if (!reuse_fn) {
     feature_neutralizer_ = std::move(new_fn);
@@ -3778,6 +4046,20 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   ValidateModelShrinkPreconditions(*config_);
   if (nesterov_initialized_ && (train_data_changed || objective_spec_changed)) {
     ResetNesterovState();
+  }
+  // new labels or weights, or another loss: the improvements measured so far say nothing about it
+  if (train_data_changed) {
+    oob_early_stopping_.set_bag_version(train_data_->field_version());  // the sampler was reset above
+  }
+  const bool fields_changed = train_data_->field_version() != oob_early_stopping_.data_version();
+  if (!train_data_changed && (objective_spec_changed || fields_changed)) {
+    // class-wise bagging may begin, end or draw otherwise with them: unknown until a new bag is drawn
+    oob_early_stopping_.set_bag_version(std::numeric_limits<uint64_t>::max());
+  }
+  if (train_data_changed || objective_spec_changed || pointwise_loss_changed || fields_changed) {
+    ResetOOBEarlyStopping();
+  } else {
+    KeepStoppedTargets();
   }
 }
 
@@ -3901,6 +4183,9 @@ void GBDT::ResetConfig(const Config* config) {
   }
   ValidateModelShrinkPreconditions(*new_config);
   CheckTreesPerGradientForTraining(*new_config);
+  if (train_data_ != nullptr) {
+    CheckOOBEarlyStopping(*new_config, objective_function_);
+  }
   if (config_ != nullptr && config_->trees_per_gradient != new_config->trees_per_gradient) {
     InvalidateGradientBatch();
   }
@@ -4021,6 +4306,16 @@ void GBDT::ResetConfig(const Config* config) {
     }
     throw;
   }
+  // new sampling parameters draw a new bag, by the current objective
+  if (train_data_ != nullptr && config_ != nullptr &&
+      oob_early_stopping_.bag_version() == std::numeric_limits<uint64_t>::max() &&
+      (config_->bagging_fraction != new_config->bagging_fraction ||
+       config_->bagging_freq != new_config->bagging_freq || config_->bagging_seed != new_config->bagging_seed ||
+       config_->bagging_by_query != new_config->bagging_by_query ||
+       config_->pos_bagging_fraction != new_config->pos_bagging_fraction ||
+       config_->neg_bagging_fraction != new_config->neg_bagging_fraction)) {
+    oob_early_stopping_.set_bag_version(train_data_->field_version());
+  }
   if (forced_splits_changed) {
     forced_splits_json_ = std::move(new_forced_splits);
     if (tree_learner_ != nullptr) {
@@ -4072,6 +4367,9 @@ void GBDT::ResetConfig(const Config* config) {
     }
   }
   feature_view_configs_ = std::move(new_view_configs);
+  if (train_data_ != nullptr && oob_early_stopping_.window() != config_->oob_early_stopping_window) {
+    ResetOOBEarlyStopping();
+  }
 #ifdef USE_CUDA
   if (batch_trainer_ != nullptr) {
     try {

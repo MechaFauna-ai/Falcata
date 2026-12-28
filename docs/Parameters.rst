@@ -649,6 +649,22 @@ Learning Control Parameters
 
    -  Falcata allows you to provide multiple evaluation metrics. Set this to ``true``, if you want to use only the first metric for early stopping
 
+-  ``oob_early_stopping_window`` :raw-html:`<a id="oob_early_stopping_window" title="Permalink to this parameter" href="#oob_early_stopping_window">&#x1F517;&#xFE0E;</a>`, default = ``0``, type = int, constraints: ``oob_early_stopping_window >= 0``
+
+   -  stop on the rows that bagging leaves out, without a validation set: training of an output ends when the mean improvement of its last ``oob_early_stopping_window`` trees is no longer positive
+
+   -  ``0`` (default) means disable. The improvement of a tree is the training loss before the tree minus the loss after it, both measured on the rows that tree did not train on (weighted by the sample weights)
+
+   -  ``multi_regression`` and ``multi_label`` stop each target on its own: a stopped target gets one-leaf trees with value 0 from there on and costs no training time; training ends when every target has stopped
+
+   -  the trees of the last window are kept, as in GRNBoost2; the usual settings there are ``learning_rate=0.01``, a high ``num_iterations`` and a window of ``25``
+
+   -  needs ``boosting=gbdt``, ``data_sample_strategy=bagging``, ``bagging_freq > 0`` and a bagging fraction below ``1.0`` (with ``pos_bagging_fraction`` / ``neg_bagging_fraction``: both), and one of the objectives ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``negative_binomial``, ``binary``, ``cross_entropy``, ``cross_entropy_lambda``, ``multi_regression`` or ``multi_label``
+
+   -  not supported with custom objectives, ``tree_mode=vector_leaf``, ``nesterov``, ``model_shrink_rate > 0``, ``row_mult``, ``num_gpu > 1`` or ``device_type=metal``
+
+   -  can be combined with ``early_stopping_round``: whichever fires first ends the training. The value is written to model files only when above ``0``
+
 -  ``max_delta_step`` :raw-html:`<a id="max_delta_step" title="Permalink to this parameter" href="#max_delta_step">&#x1F517;&#xFE0E;</a>`, default = ``-1.0``, type = double, aliases: ``max_tree_output``, ``max_leaf_output``
 
    -  used to limit the max output of tree leaves

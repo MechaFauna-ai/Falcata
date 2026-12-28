@@ -6879,6 +6879,31 @@ class Booster:
         )
         return out_cur_iter.value
 
+    def oob_stop_iterations(self) -> np.ndarray:
+        """Get when ``oob_early_stopping_window`` stopped each output (target) of the model.
+
+        The values are not part of saved model files.
+
+        Returns
+        -------
+        iterations : numpy 1-D array of int
+            For each output, the number of iterations of the model when it stopped, or 0 if it has not stopped.
+            Empty if ``oob_early_stopping_window`` is 0.
+        """
+        out_len = ctypes.c_int(0)
+        _safe_call(_LIB.FLC_BoosterGetOOBStopIterations(self._handle, ctypes.c_int(0), ctypes.byref(out_len), None))
+        iterations = np.zeros(out_len.value, dtype=np.intc)
+        if out_len.value > 0:
+            _safe_call(
+                _LIB.FLC_BoosterGetOOBStopIterations(
+                    self._handle,
+                    ctypes.c_int(out_len.value),
+                    ctypes.byref(out_len),
+                    iterations.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                )
+            )
+        return iterations
+
     def num_model_per_iteration(self) -> int:
         """Get number of models per iteration.
 
@@ -10538,6 +10563,7 @@ class Booster:
             constraint_group=constraint_group,
         )
         new_params["refit_decay_rate"] = decay_rate
+        new_params.pop("oob_early_stopping_window", None)  # refit grows no trees that could stop
         new_booster = Booster(new_params, train_set)
         state = _get_network_state()
         with state.lock:

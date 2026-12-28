@@ -601,15 +601,16 @@ void RunFitManyCPU(const FitManyBinnedMatrix& binned,
 
       ++iters_fitted;
 
-      if (es_win > 0 && oob_imp_w > 0.0) {
-        const double imp = oob_imp_num / oob_imp_w;
+      if (es_win > 0) {
+        // a tree that left no row out has no improvement to measure: it still takes its place in the window
+        const double imp = oob_imp_w > 0.0 ? oob_imp_num / oob_imp_w : 0.0;
         const int32_t ring_idx = tree_id % es_win;
         if (tree_id >= es_win) {
           oob_imp_sum -= oob_imp_ring[static_cast<size_t>(ring_idx)];
         }
         oob_imp_ring[static_cast<size_t>(ring_idx)] = imp;
         oob_imp_sum += imp;
-        if (tree_id + 1 >= es_win && (oob_imp_sum / static_cast<double>(es_win)) <= 0.0) {
+        if (oob_imp_w > 0.0 && tree_id + 1 >= es_win && (oob_imp_sum / static_cast<double>(es_win)) <= 0.0) {
           break;
         }
       }

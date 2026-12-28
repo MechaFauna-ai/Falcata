@@ -154,6 +154,13 @@ class RegressionL2loss: public ObjectiveFunction {
     }
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kL2;
+    out->sqrt_label = sqrt_;
+    return true;
+  }
+
   const char* GetName() const override {
     return "regression";
   }
@@ -362,6 +369,13 @@ class RegressionL1loss: public RegressionL2loss {
     }
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kL1;
+    out->sqrt_label = sqrt_;
+    return true;
+  }
+
   const char* GetName() const override {
     return "regression_l1";
   }
@@ -417,6 +431,14 @@ class RegressionHuberLoss: public RegressionL2loss {
     }
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kHuber;
+    out->param = alpha_;
+    out->sqrt_label = sqrt_;
+    return true;
+  }
+
   const char* GetName() const override {
     return "huber";
   }
@@ -456,6 +478,14 @@ class RegressionFairLoss: public RegressionL2loss {
         hessians[i] = static_cast<score_t>(c_ * c_ / ((std::fabs(x) + c_) * (std::fabs(x) + c_)) * weights_[i]);
       }
     }
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kFair;
+    out->param = c_;
+    out->sqrt_label = sqrt_;
+    return true;
   }
 
   const char* GetName() const override {
@@ -543,6 +573,12 @@ class RegressionPoissonLoss: public RegressionL2loss {
 
   OutputTransform DescribeOutputTransform() const override {
     return OutputTransform{OutputTransformKind::kExp, 1.0};
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kPoisson;
+    return true;
   }
 
   const char* GetName() const override {
@@ -641,6 +677,14 @@ class RegressionQuantileloss : public RegressionL2loss {
         hessians[i] = static_cast<score_t>(weights_[i]);
       }
     }
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kQuantile;
+    out->param = alpha_;
+    out->sqrt_label = sqrt_;
+    return true;
   }
 
   const char* GetName() const override {
@@ -841,6 +885,13 @@ class RegressionMAPELOSS : public RegressionL1loss {
     }
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kMAPE;
+    out->sqrt_label = sqrt_;
+    return true;
+  }
+
   const char* GetName() const override {
     return "mape";
   }
@@ -922,6 +973,12 @@ class RegressionGammaLoss : public RegressionPoissonLoss {
       return 0.0;
     }
     return (max_neg_off + std::log(sum_wye)) - std::log(sum_w);
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kGamma;
+    return true;
   }
 
   const char* GetName() const override {
@@ -1017,6 +1074,13 @@ class RegressionTweedieLoss: public RegressionPoissonLoss {
       return 0.0;
     }
     return (max_a + std::log(sum_num)) - (max_b + std::log(sum_den));
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kTweedie;
+    out->param = rho_;
+    return true;
   }
 
   const char* GetName() const override {
@@ -1316,6 +1380,13 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
 
   double GetNegBinDispersion() const override {
     return dispersion_;
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kNegativeBinomial;
+    out->param = staged_dispersion_;
+    return true;
   }
 
   const char* GetName() const override {

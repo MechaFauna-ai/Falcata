@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "active_targets.hpp"
+
 namespace Falcata {
 
 /*!
@@ -136,6 +138,9 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
     const double sig = sigmoid_;
     const double sig2 = sig * sig;
     for (int k = 0; k < num_target_; ++k) {
+      if (!active_targets_(k)) {
+        continue;
+      }
       const size_t offset = static_cast<size_t>(k) * static_cast<size_t>(num_data_);
       const label_t* target_label = label_ + offset;
       const double* target_score = score + offset;
@@ -186,6 +191,20 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
     return OutputTransform{OutputTransformKind::kSigmoid, sigmoid_};
   }
 
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kCrossEntropy;
+    out->param = sigmoid_;
+    return true;
+  }
+
+  void SetActiveTargets(const std::vector<bool>& active) const override {
+    if (active_targets_.Set(active)) {
+      // the constant hessians of a target that trains again may never have been written
+      InvalidateConstHessCache();
+    }
+  }
+
   const char* GetName() const override { return "multi_label"; }
 
   std::string ToString() const override {
@@ -229,6 +248,8 @@ class MultiLabelBinaryLogloss : public ObjectiveFunction {
   }
 
  protected:
+  /*! \brief SetActiveTargets */
+  mutable ActiveTargets active_targets_;
   void ValidateSigmoid() const {
     if (!std::isfinite(sigmoid_) || sigmoid_ <= 0.0 ||
         !std::isfinite(static_cast<score_t>(sigmoid_ * sigmoid_))) {

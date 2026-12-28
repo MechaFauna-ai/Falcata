@@ -810,6 +810,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     if (st.config.reg_sqrt) {
       Log::Fatal("%s: member %d sets unsupported reg_sqrt=true", api_name, m);
     }
+    if (st.config.oob_early_stopping_window > 0) {
+      Log::Fatal("%s: member %d: oob_early_stopping_window > 0 is not supported in ensemble training", api_name, m);
+    }
     if (st.config.boosting == std::string("dart") && st.eff_es_rounds > 0 && early_stopping_mode != 0) {
       Log::Fatal("%s: member %d uses boosting=dart which does not support early stopping", api_name, m);
     }

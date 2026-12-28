@@ -297,6 +297,20 @@ Booster <- R6::R6Class(
 
     },
 
+    # When oob_early_stopping_window stopped each output: iterations trained, 0 if still training
+    oob_stop_iterations = function() {
+
+      self$restore_handle()
+
+      return(
+        .Call(
+          FLC_BoosterGetOOBStopIterations_R
+          , private$handle
+        )
+      )
+
+    },
+
     # Number of trees per iteration
     num_trees_per_iter = function() {
 

@@ -137,6 +137,16 @@ def _param_is_fairgbm(params: Dict[str, Any]) -> bool:
     return False
 
 
+def _oob_window(params: Dict[str, Any]) -> int:
+    """Return ``oob_early_stopping_window`` (it has no aliases)."""
+    return int(params.get("oob_early_stopping_window") or 0)
+
+
+def _oob_finished(boosters: List[Booster]) -> bool:
+    """Whether ``oob_early_stopping_window`` has stopped every output of every booster."""
+    return all(len(stops) > 0 and bool(np.all(stops > 0)) for stops in (b.oob_stop_iterations() for b in boosters))
+
+
 def _rollback_nesterov_to_best(booster: Booster, params: Dict[str, Any]) -> None:
     if (_param_enables_nesterov(params) or _param_is_fairgbm(params)) and booster.best_iteration > 0:
         while booster.current_iteration() > booster.best_iteration:
@@ -469,6 +479,7 @@ def train(
     if fast_eval_result is not None:
         evaluation_result_list = fast_eval_result
     else:
+        end_iteration = init_iteration + num_boost_round
         for i in range(init_iteration, init_iteration + num_boost_round):
             for cb in callbacks_before_iter:
                 cb(
@@ -483,14 +494,14 @@ def train(
                 )
 
             booster.update(fobj=fobj)
+            if _oob_finished([booster]):
+                end_iteration = i + 1  # the last iteration: evaluated and reported as such
 
             evaluation_result_list = []
             # check evaluation result. With eval_freq > 1 most iterations skip
             # this entirely and leave the list empty; the final iteration always
             # evaluates so the reported best score reflects the finished model.
-            is_eval_iteration = (
-                eval_freq <= 1 or (i - init_iteration + 1) % eval_freq == 0 or i == init_iteration + num_boost_round - 1
-            )
+            is_eval_iteration = eval_freq <= 1 or (i - init_iteration + 1) % eval_freq == 0 or i == end_iteration - 1
             if valid_sets is not None and is_eval_iteration:
                 if is_valid_contain_train:
                     evaluation_result_list.extend(booster.eval_train(feval))
@@ -503,7 +514,7 @@ def train(
                             params=params,
                             iteration=i,
                             begin_iteration=init_iteration,
-                            end_iteration=init_iteration + num_boost_round,
+                            end_iteration=end_iteration,
                             evaluation_result_list=evaluation_result_list,
                         )
                     )
@@ -512,6 +523,8 @@ def train(
                 # eval results from cv() have a 5th element with the standard deviation of metrics,
                 # which is not needed for early stopping
                 evaluation_result_list = [item[:4] for item in earlyStopException.best_score]
+                break
+            if i == end_iteration - 1:
                 break
     booster.best_score = defaultdict(OrderedDict)
     for dataset_name, metric_name, metric_value, _ in evaluation_result_list:
@@ -627,7 +640,7 @@ def _next_adaptive_chunk(cur_chunk: int, completed_iters: int, elapsed_s: float)
 
 
 def _update_many_chunked(booster: Booster, num_iters: int) -> None:
-    """Run ``num_iters`` native updates in adaptively sized chunks."""
+    """Run ``num_iters`` native updates in adaptively sized chunks; fewer if ``oob_early_stopping_window`` ends training."""
     remaining = num_iters
     chunk = _CPP_LOOP_INIT_CHUNK
     while remaining > 0:
@@ -635,6 +648,8 @@ def _update_many_chunked(booster: Booster, num_iters: int) -> None:
         t0 = time.perf_counter()
         completed, _ = booster._update_many(step_iters)
         elapsed = time.perf_counter() - t0
+        if completed < step_iters:
+            break
         remaining -= completed
         chunk = _next_adaptive_chunk(chunk, completed, elapsed)
 
@@ -969,9 +984,13 @@ def _try_cpp_train_loop(
         final_eval.extend(booster.eval_valid(None))
         return final_eval
 
+    # oob_early_stopping_window can end training between two evaluations, or before the C++ loop starts: the Python
+    # loop evaluates that last iteration.
+    ends_unevaluated = _oob_window(params) > 0
+
     # Branch 4: Custom feval (or per-iteration log_evaluation) with eval_freq > 1.
-    if feval is not None or any(cb.period == 1 for cb in active_log_cbs):
-        if eval_freq <= 1:
+    if ends_unevaluated or feval is not None or any(cb.period == 1 for cb in active_log_cbs):
+        if ends_unevaluated or eval_freq <= 1:
             return None
         return _run_eval_freq_batched_loop(
             booster=booster,
@@ -1595,7 +1614,7 @@ def _try_cpp_cv_loop(
         while cur_step < num_boost_round:
             chunk_iters = min(num_boost_round - cur_step, adaptive_chunk)
             t0 = time.perf_counter()
-            completed_iters, _, _, _ = _cv_boosters_update_many_with_eval(
+            completed_iters, _, stop_reason, _ = _cv_boosters_update_many_with_eval(
                 boosters,
                 num_iters=chunk_iters,
                 init_iteration=0,
@@ -1622,7 +1641,14 @@ def _try_cpp_cv_loop(
             elapsed_s = time.perf_counter() - t0
             adaptive_chunk = _next_adaptive_chunk(adaptive_chunk, completed_iters, elapsed_s)
             cur_step += completed_iters
+            if stop_reason != 0:
+                break
         return {}
+
+    # oob_early_stopping_window can end training in the first iteration, which the C++ loop leaves to Python
+    # (fpreproc may have set it for each fold)
+    if any(_oob_window(booster.params) > 0 for booster in cvbooster.boosters):
+        return None
 
     # Branch 2: Built-in metrics with optional record_evaluation / log_evaluation / early_stopping.
     return _run_cpp_cv_eval_loop(
@@ -1754,6 +1780,8 @@ def _try_batched_cuda_cv(
                 _reject("bagging_by_query=True is not supported")
         if int(params.get("trees_per_gradient", 1)) > 1:
             _reject("trees_per_gradient > 1 is not supported")
+        if _oob_window(params) > 0:
+            _reject("oob_early_stopping_window > 0 is not supported")
         for alias in _ConfigAliases.get("interaction_constraints"):
             if params.get(alias):
                 _reject("interaction_constraints is not supported")
@@ -2522,6 +2550,7 @@ def cv(
         results: Dict[str, Union[List[float], CVBooster]] = dict(fast_results)
     else:
         py_results: Dict[str, List[float]] = defaultdict(list)
+        end_iteration = num_boost_round
         for i in range(num_boost_round):
             for cb in callbacks_before_iter:
                 cb(
@@ -2535,6 +2564,8 @@ def cv(
                     )
                 )
             cvbooster.update(fobj=fobj)  # type: ignore[call-arg]
+            if _oob_finished(cvbooster.boosters):
+                end_iteration = i + 1
             res = _agg_cv_result(cvbooster.eval_valid(feval))  # type: ignore[call-arg]
             for dataset_name, metric_name, metric_mean, _, metric_std_dev in res:
                 py_results[f"{dataset_name} {metric_name}-mean"].append(metric_mean)
@@ -2547,7 +2578,7 @@ def cv(
                             params=params,
                             iteration=i,
                             begin_iteration=0,
-                            end_iteration=num_boost_round,
+                            end_iteration=end_iteration,
                             evaluation_result_list=res,
                         )
                     )
@@ -2558,6 +2589,8 @@ def cv(
                     _rollback_nesterov_to_best(bst, params)
                 for k in py_results:
                     py_results[k] = py_results[k][: cvbooster.best_iteration]
+                break
+            if i == end_iteration - 1:
                 break
         results = dict(py_results)
 

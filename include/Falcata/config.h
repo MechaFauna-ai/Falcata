@@ -585,6 +585,17 @@ struct Config {
   // desc = Falcata allows you to provide multiple evaluation metrics. Set this to ``true``, if you want to use only the first metric for early stopping
   bool first_metric_only = false;
 
+  // check = >=0
+  // desc = stop on the rows that bagging leaves out, without a validation set: training of an output ends when the mean improvement of its last ``oob_early_stopping_window`` trees is no longer positive
+  // desc = ``0`` (default) means disable. The improvement of a tree is the training loss before the tree minus the loss after it, both measured on the rows that tree did not train on (weighted by the sample weights)
+  // desc = ``multi_regression`` and ``multi_label`` stop each target on its own: a stopped target gets one-leaf trees with value 0 from there on and costs no training time; training ends when every target has stopped
+  // desc = the trees of the last window are kept, as in GRNBoost2; the usual settings there are ``learning_rate=0.01``, a high ``num_iterations`` and a window of ``25``
+  // desc = needs ``boosting=gbdt``, ``data_sample_strategy=bagging``, ``bagging_freq > 0`` and a bagging fraction below ``1.0`` (with ``pos_bagging_fraction`` / ``neg_bagging_fraction``: both), and one of the objectives ``regression``, ``regression_l1``, ``huber``, ``fair``, ``poisson``, ``quantile``, ``mape``, ``gamma``, ``tweedie``, ``negative_binomial``, ``binary``, ``cross_entropy``, ``cross_entropy_lambda``, ``multi_regression`` or ``multi_label``
+  // desc = not supported with custom objectives, ``tree_mode=vector_leaf``, ``nesterov``, ``model_shrink_rate > 0``, ``row_mult``, ``num_gpu > 1`` or ``device_type=metal``
+  // desc = can be combined with ``early_stopping_round``: whichever fires first ends the training. The value is written to model files only when above ``0``
+  // [no-save]
+  int oob_early_stopping_window = 0;
+
   // alias = max_tree_output, max_leaf_output
   // save-as = max_delta_step_from_auto ? -1.0 : max_delta_step
   // desc = used to limit the max output of tree leaves
@@ -1725,6 +1736,9 @@ struct Config {
   std::vector<std::vector<int>> interaction_constraints_vector;
   static const std::unordered_map<std::string, std::string>& ParameterTypes();
   static const std::string DumpAliases();
+
+  /*! \brief Fatal if oob_early_stopping_window > 0 is set with a mode it does not support */
+  void CheckOOBEarlyStopping() const;
   /*! \brief Validate parameter keys without mutating log level or allocating bins/accelerator memory. */
   FALCATA_EXPORT static void ValidateParameters(const char* parameters);
   /*! \brief Validate an array of raw parameter keys (plus optional values) when strict_flag != 0. */

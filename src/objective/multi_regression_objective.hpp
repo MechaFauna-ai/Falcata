@@ -15,6 +15,8 @@
 #include <sstream>
 #include <vector>
 
+#include "active_targets.hpp"
+
 namespace Falcata {
 
 /*!
@@ -109,6 +111,9 @@ class MultiRegressionL2 : public ObjectiveFunction {
   void GetGradients(const double* score, score_t* gradients,
                     score_t* hessians) const override {
     for (int k = 0; k < num_target_; ++k) {
+      if (!active_targets_(k)) {
+        continue;
+      }
       const size_t offset = static_cast<size_t>(k) * num_data_;
       const label_t* target_label = label_ + offset;
       const double* target_score = score + offset;
@@ -139,6 +144,19 @@ class MultiRegressionL2 : public ObjectiveFunction {
 
   OutputTransform DescribeOutputTransform() const override {
     return OutputTransform{OutputTransformKind::kNone, 1.0};
+  }
+
+  bool GetPointwiseLoss(PointwiseLoss* out) const override {
+    *out = PointwiseLoss();
+    out->kind = PointwiseLoss::Kind::kL2;
+    return true;
+  }
+
+  void SetActiveTargets(const std::vector<bool>& active) const override {
+    if (active_targets_.Set(active)) {
+      // the constant hessians of a target that trains again may never have been written
+      InvalidateConstHessCache();
+    }
   }
 
   const char* GetName() const override { return "multi_regression"; }
@@ -184,6 +202,8 @@ class MultiRegressionL2 : public ObjectiveFunction {
   }
 
  protected:
+  /*! \brief SetActiveTargets */
+  mutable ActiveTargets active_targets_;
   /*! \brief Number of targets (carried by num_class) */
   int num_target_;
   /*! \brief Number of data rows */

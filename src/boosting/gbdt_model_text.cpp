@@ -1533,6 +1533,12 @@ std::string GBDT::FormatLoadedParameter() const {
       }
       param_dump += "[trees_per_gradient: " + std::to_string(config_->trees_per_gradient) + "]\n";
     }
+    if (config_->oob_early_stopping_window > 0) {
+      if (!param_dump.empty() && param_dump.back() != '\n') {
+        param_dump += '\n';
+      }
+      param_dump += "[oob_early_stopping_window: " + std::to_string(config_->oob_early_stopping_window) + "]\n";
+    }
     return param_dump;
   }
   return loaded_parameter_;
@@ -1588,6 +1594,13 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
       models_.size(), num_tree_per_iteration_, start_iteration, num_iteration);
   const int start_model = model_range.first;
   const int end_model = model_range.second;
+  if (start_model == 0) {
+    cloned->oob_early_stopping_ = oob_early_stopping_;
+    cloned->oob_early_stopping_.Truncate(end_model / num_tree_per_iteration_);
+  } else {
+    // a slice from the middle has no iteration to report a stop at
+    cloned->oob_early_stopping_.Reset(oob_early_stopping_.window(), num_tree_per_iteration_);
+  }
   const int num_trees = std::max(0, end_model - start_model);
   cloned->models_.resize(static_cast<size_t>(num_trees));
 

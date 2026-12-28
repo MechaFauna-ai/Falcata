@@ -33,12 +33,14 @@
 #include "cuda/cuda_score_updater.hpp"
 #include "feature_neutral.hpp"
 #include "flat_forest.hpp"
+#include "oob_early_stopping.hpp"
 #include "score_updater.hpp"
 
 #ifdef USE_CUDA
 namespace Falcata {
 class CUDAForestTrainer;
 class CUDAMulticlassTrainer;
+class CUDAOOBLoss;
 }  // namespace Falcata
 #endif  // USE_CUDA
 
@@ -76,6 +78,14 @@ class GBDT : public GBDTBase {
 
   /*! \brief CheckTreesPerGradient, and what this training holds (row_mult): before a parameter reset commits anything */
   void CheckTreesPerGradientForTraining(const Config& config) const;
+
+  /*! \brief oob_early_stopping_window > 0: refuse an objective without a per-row loss (custom ones included) and
+   *  row_mult, before anything is committed */
+  void CheckOOBEarlyStopping(const Config& config, const ObjectiveFunction* objective_function) const;
+
+  /*! \brief The rule's state, for a parameter reset that fails half-way to put back */
+  const OOBEarlyStopping& oob_early_stopping() const { return oob_early_stopping_; }
+  void RestoreOOBEarlyStopping(const OOBEarlyStopping& state);
 
   /*!
   * \brief Constructor
@@ -177,6 +187,7 @@ class GBDT : public GBDTBase {
       models_.push_back(std::move(new_tree));
     }
     num_init_iteration_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
+    oob_early_stopping_.Shift(num_init_iteration_);
     // push model in current object
     for (const auto& tree : original_models) {
       auto new_tree = std::unique_ptr<Tree>(new Tree(*(tree.get())));
@@ -200,6 +211,14 @@ class GBDT : public GBDTBase {
       end_iter = total_iter;
     }
     end_iter = std::min(total_iter, end_iter);
+    if (oob_early_stopping_.enabled() && start_iter + 1 < end_iter) {
+      // the measured iterations are no longer where they were
+      if (train_data_ != nullptr) {
+        ResetOOBEarlyStopping();
+      } else {
+        oob_early_stopping_ = OOBEarlyStopping();
+      }
+    }
     auto original_models = std::move(models_);
     std::vector<int> indices(total_iter);
     for (int i = 0; i < total_iter; ++i) {
@@ -296,6 +315,10 @@ class GBDT : public GBDTBase {
   */
   int GetCurrentIteration() const override { return static_cast<int>(models_.size()) / num_tree_per_iteration_; }
 
+  bool IsTrainingFinished() const override;
+
+  std::vector<int> GetOOBStopIterations() const override { return oob_early_stopping_.stop_iterations(); }
+
   /*!
   * \brief Get parameters as a JSON string
   */
@@ -305,6 +328,7 @@ class GBDT : public GBDTBase {
     }
     auto param_types = Config::ParameterTypes();
     param_types.emplace("trees_per_gradient", "int");  // [no-save], written only when above 1
+    param_types.emplace("oob_early_stopping_window", "int");  // the same, above 0
     const auto lines = Common::Split(loaded_parameter_.c_str(), "\n");
     bool first = true;
     std::stringstream str_buf;
@@ -1156,6 +1180,27 @@ class GBDT : public GBDTBase {
   */
   virtual void UpdateScore(const Tree* tree, const int cur_tree_id);
 
+  /*! \brief oob_early_stopping_window > 0: measures the loss of the rows the next iteration leaves out, before its
+   *  trees change the scores. bag: every row, in-bag rows first, where the scores are (nullptr: nothing left out) */
+  void OOBLossBefore(const data_size_t* bag, data_size_t bag_cnt);
+
+  /*! \brief Measures the same rows once the iteration's trees are in the model and the scores, and stops the targets
+   *  whose window mean is not positive. dropped: no target could split, so the iteration is not in the model; its
+   *  improvement of 0 counts all the same, or training would go on without end */
+  void OOBLossAfter(bool dropped = false);
+
+  /*! \brief Starts the rule anew: every target trains */
+  void ResetOOBEarlyStopping();
+
+  /*! \brief Outputs the objective does not train (labels of one class) get no tree but a constant one: they are finished */
+  void FinishSkippedOutputs();
+
+  /*! \brief class_need_train_ was computed anew: the stopped targets stay stopped */
+  void KeepStoppedTargets();
+
+  /*! \brief Iterations were rolled back: targets that had stopped in them train again */
+  void RollbackOOBEarlyStopping();
+
   /*! \brief An iteration on the current gradients was added to the model */
   void CountBatchIteration() {
     if (gradient_batch_left_ > 0) {
@@ -1485,6 +1530,12 @@ class GBDT : public GBDTBase {
   std::vector<std::string> feature_names_;
   std::vector<std::string> feature_infos_;
   std::vector<bool> class_need_train_;
+  OOBEarlyStopping oob_early_stopping_;
+  /*! \brief the training data while a feature view stands in for it (ScopedFeatureViewGuard), else nullptr */
+  const Dataset* unviewed_train_data_ = nullptr;
+  /*! \brief the running iteration's measurement */
+  OOBLossInputs oob_inputs_;
+  std::vector<double> oob_loss_before_;
   bool is_constant_hessian_ = false;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
@@ -1505,6 +1556,7 @@ class GBDT : public GBDTBase {
   friend struct Compressor::GBDTAccess;
   std::unique_ptr<SampleStrategy> data_sample_strategy_;
 #ifdef USE_CUDA
+  std::unique_ptr<CUDAOOBLoss> cuda_oob_loss_;
   /*! \brief cuda_plan key multiclass_concurrent: declared after tree_learner_ so it destroys before slot 0 */
   std::unique_ptr<CUDAMulticlassTrainer> multiclass_trainer_;
 

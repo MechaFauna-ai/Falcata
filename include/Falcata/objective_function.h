@@ -9,9 +9,11 @@
 #include <Falcata/config.h>
 #include <Falcata/dataset.h>
 #include <Falcata/meta.h>
+#include <Falcata/pointwise_loss.h>
 
 #include <string>
 #include <functional>
+#include <vector>
 
 namespace Falcata {
 /*!
@@ -50,6 +52,18 @@ class ObjectiveFunction {
     score_t* gradients, score_t* hessians) const { GetGradients(score, gradients, hessians); }
 
   virtual const char* GetName() const = 0;
+
+  /*!
+  * \brief The loss the gradients belong to, for objectives whose loss is a sum over rows (and targets); false for the
+  *        others. The parameters are those of the current iteration (negative_binomial re-estimates its dispersion).
+  */
+  virtual bool GetPointwiseLoss(PointwiseLoss* /*out*/) const { return false; }
+
+  /*!
+  * \brief Targets that still train: GetGradients may leave the planes of the others as they are. Empty: all of them.
+  *        Only multi-target objectives with independent targets use it.
+  */
+  virtual void SetActiveTargets(const std::vector<bool>& /*active*/) const {}
 
   virtual bool IsConstantHessian() const { return false; }
 

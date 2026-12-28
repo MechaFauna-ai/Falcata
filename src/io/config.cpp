@@ -825,6 +825,38 @@ void Config::SetForPrediction(const std::unordered_map<std::string, std::string>
   CheckSharedParams();
 }
 
+void Config::CheckOOBEarlyStopping() const {
+  if (oob_early_stopping_window <= 0) {
+    return;
+  }
+  auto unsupported = [](const std::string& what) {
+    Log::Fatal("oob_early_stopping_window > 0 is not supported with %s", what.c_str());
+  };
+  if (boosting != std::string("gbdt")) {
+    // dart rescales earlier trees and rf averages independent ones: neither has a loss before and after one tree
+    unsupported("boosting=" + boosting);
+  }
+  if (data_sample_strategy != std::string("bagging")) {
+    unsupported("data_sample_strategy=" + data_sample_strategy + ": its left-out rows are not a random sample");
+  }
+  if (tree_mode == std::string("vector_leaf")) {
+    unsupported("tree_mode=vector_leaf: one tree serves every target, so targets cannot stop on their own");
+  }
+  if (nesterov) {
+    unsupported("nesterov=true");
+  }
+  if (model_shrink_rate > 0.0) {
+    unsupported("model_shrink_rate > 0");
+  }
+  if (num_gpu > 1) {
+    unsupported("num_gpu > 1");
+  }
+  if (device_type == std::string("metal")) {
+    unsupported("device_type=metal; use device_type=cpu or cuda");
+  }
+  // that rows are left out at all is checked in GBDT::CheckOOBEarlyStopping: a parameter reset parses its keys alone
+}
+
 void Config::CheckParamConflict(const std::unordered_map<std::string, std::string>& params) {
   // monotone_constraints takes -1, 0 or 1. Other values were accepted, and the learners disagree on them: most code
   // tests the sign, but the advanced method's constraint propagation tests == 1 / == -1, so 2 trained a model that
@@ -835,6 +867,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                  static_cast<int>(monotone_constraints[i]), i);
     }
   }
+  CheckOOBEarlyStopping();
   // check if objective, metric, and num_class match
   if (objective == std::string("rmse_with_uncertainty")) {
     if (num_class == 1) {
