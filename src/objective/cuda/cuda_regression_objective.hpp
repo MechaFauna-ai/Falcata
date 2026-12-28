@@ -46,6 +46,11 @@ class CUDARegressionObjectiveInterface: public CUDAObjectiveInterface<HOST_OBJEC
  protected:
   double LaunchCalcInitScoreKernel(const int class_id) const override;
 
+  /*! \brief undoes reg_sqrt for the metrics; objectives with another output transform override both */
+  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  bool NeedConvertOutputCUDA() const override { return this->sqrt_; }
+
   CUDAVector<double> cuda_block_buffer_;
   CUDAVector<label_t> cuda_trans_label_;
 };
@@ -96,10 +101,6 @@ class CUDARegressionL2loss : public CUDARegressionObjectiveInterface<RegressionL
 
  protected:
   void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
-
-  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
-
-  bool NeedConvertOutputCUDA() const override { return sqrt_; }
 };
 
 
@@ -241,10 +242,6 @@ class CUDARegressionMAPELoss : public CUDAPercentileRegressionObjective<Regressi
   void LaunchRenewTreeOutputCUDAKernel(
     const double* score, const data_size_t* data_indices_in_leaf, const data_size_t* num_data_in_leaf,
     const data_size_t* data_start_in_leaf, const int num_leaves, double* leaf_value) const override;
-
-  const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
-
-  bool NeedConvertOutputCUDA() const override { return sqrt_; }
 
   CUDAVector<label_t> cuda_label_weight_;
 };

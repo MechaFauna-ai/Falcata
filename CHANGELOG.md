@@ -115,6 +115,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   target or class separately, vector-leaf models included (gain only).
 - `Booster.refit_many` refits one model to several targets on the same data and
   computes the bins and the leaf assignments once.
+- Fixed: with `reg_sqrt=true` and the `regression_l1`, `fair` or `quantile`
+  objective, CUDA training computed metrics from scores that were not converted
+  back. Reported values were wrong and early stopping could pick another iteration
+  (#1342). `predict()` was correct for a given number of trees.
 - Whole-device zero-sync execution for eligible CUDA oblivious trees, 16-bit
   multi-chunk (>256-bin) CUDA fast/quantized split finders, multi-GPU NCCL
   RF/DART, adaptive L2 QuickScorer tiling (`block_size=0`) with small-batch
