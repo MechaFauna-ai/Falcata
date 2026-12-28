@@ -216,6 +216,8 @@ def test_non_contiguous_and_empty_inputs(zoo):
     booster, X = zoo["multiclass"]
     reg, X_reg = zoo["regression"]
     _assert_same(reg, X_reg[:8], pred_leaf=True, num_iteration=1)
+    _assert_same(reg, X_reg[:8], pred_leaf=True, start_iteration=24, num_iteration=5)
+    _assert_same(reg, X_reg[:8], pred_leaf=True, start_iteration=30, num_iteration=2)
     _assert_same(booster, X[::3, :], raw_score=True)
     _assert_same(booster, X[:0], raw_score=True)
     _assert_same(booster, X[:0], pred_leaf=True)
@@ -837,7 +839,7 @@ def test_torch_tensors_stay_torch(zoo):
 def test_predict_many_equals_one_by_one(zoo):
     """A batch of jobs (several models, shared and own inputs, iteration slices, linear and categorical models that
     take other paths) gives each job exactly its own prediction, in both modes, from host and device memory."""
-    names = ["regression", "multiclass", "linear_tree"]
+    names = ["regression", "multiclass", "linear_tree", "categorical"]
     boosters, inputs, starts, nums = [], [], [], []
     rng = np.random.default_rng(9)
     for name in names:

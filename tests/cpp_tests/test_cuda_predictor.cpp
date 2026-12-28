@@ -41,10 +41,12 @@
 namespace {
 
 using json11_internal_lightgbm::Json;
-using train_harness::ScopedSwitch;
 
 constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+#ifdef USE_CUDA
+using train_harness::ScopedSwitch;
 constexpr double kInf = std::numeric_limits<double>::infinity();
+#endif
 
 /*! \brief A dense row-major matrix of doubles. */
 struct Matrix {
@@ -91,7 +93,9 @@ struct Layout {
   bool fortran = false;
 };
 
+#ifdef USE_CUDA
 const std::vector<Layout> kLayouts = {{false, false}, {false, true}, {true, false}, {true, true}};
+#endif
 
 struct Buffer {
   std::vector<float> f;
@@ -197,17 +201,29 @@ class Model {
  public:
   Model(const std::string& params, const Matrix& x, const std::vector<float>& label, int rounds,
         const std::string& data_params = "", const std::vector<int32_t>& group = {}) {
-    const std::string all = data_params.empty() ? params : data_params + " " + params;
-    CAPI_OK(FLC_DatasetCreateFromMat(x.v.data(), C_API_DTYPE_FLOAT64, x.rows, x.cols, 1, all.c_str(), nullptr,
-                                     &train_));
-    // vector-leaf labels are one column per output
-    CAPI_OK(FLC_DatasetSetField(train_, "label", label.data(), static_cast<int>(label.size()),
-                                C_API_DTYPE_FLOAT32));
-    if (!group.empty()) {
-      CAPI_OK(FLC_DatasetSetField(train_, "group", group.data(), static_cast<int>(group.size()), C_API_DTYPE_INT32));
+    try {
+      const std::string all = data_params.empty() ? params : data_params + " " + params;
+      CAPI_OK(FLC_DatasetCreateFromMat(x.v.data(), C_API_DTYPE_FLOAT64, x.rows, x.cols, 1, all.c_str(), nullptr,
+                                       &train_));
+      // vector-leaf labels are one column per output
+      CAPI_OK(FLC_DatasetSetField(train_, "label", label.data(), static_cast<int>(label.size()),
+                                  C_API_DTYPE_FLOAT32));
+      if (!group.empty()) {
+        CAPI_OK(FLC_DatasetSetField(train_, "group", group.data(), static_cast<int>(group.size()), C_API_DTYPE_INT32));
+      }
+      CAPI_OK(FLC_BoosterCreate(train_, params.c_str(), &booster_));
+      Update(rounds);
+    } catch (...) {
+      if (booster_ != nullptr) {
+        FLC_BoosterFree(booster_);
+        booster_ = nullptr;
+      }
+      if (train_ != nullptr) {
+        FLC_DatasetFree(train_);
+        train_ = nullptr;
+      }
+      throw;
     }
-    CAPI_OK(FLC_BoosterCreate(train_, params.c_str(), &booster_));
-    Update(rounds);
   }
   static std::unique_ptr<Model> FromString(const std::string& text) {
     std::unique_ptr<Model> model(new Model());
@@ -296,6 +312,7 @@ std::vector<double> Cpu(const Model& model, const Matrix& x, int type, const Sli
   return out;
 }
 
+#ifdef USE_CUDA
 /*! \brief Parameters for the training labels of one model kind. */
 struct Kind {
   std::string name;
@@ -342,9 +359,17 @@ std::vector<Kind> BuildZoo() {
   return zoo;
 }
 
-/*! \brief The zoo of this process, trained once (on the host). */
+/*! \brief The zoo of this process, trained once (on the host) and freed in TearDownTestSuite. */
+std::vector<Kind>& ZooStorage() {
+  static std::vector<Kind> zoo;
+  return zoo;
+}
+
 const std::vector<Kind>& Zoo() {
-  static const std::vector<Kind> zoo = BuildZoo();
+  std::vector<Kind>& zoo = ZooStorage();
+  if (zoo.empty()) {
+    zoo = BuildZoo();
+  }
   return zoo;
 }
 
@@ -375,7 +400,12 @@ Matrix Probes(const Model& model, const Matrix& x, std::mt19937* rng) {
   thresholds.resize(std::min<size_t>(thresholds.size(), 400));
   std::uniform_int_distribution<int> row(0, x.rows - 1);
   Matrix out(0, x.cols);
-  const auto add = [&](const Matrix& one) { out = out.Stack(one); };
+  const size_t expected_rows = 64 + thresholds.size() * 4 + 11;
+  out.v.reserve(expected_rows * static_cast<size_t>(x.cols));
+  const auto add = [&](const Matrix& one) {
+    out.rows += one.rows;
+    out.v.insert(out.v.end(), one.v.begin(), one.v.end());
+  };
   for (int i = 0; i < 64; ++i) add(x.Rows(row(*rng), 1));
   for (const auto& t : thresholds) {
     const Matrix base = x.Rows(row(*rng), 1);
@@ -393,6 +423,7 @@ Matrix Probes(const Model& model, const Matrix& x, std::mt19937* rng) {
   }
   return out;
 }
+#endif  // USE_CUDA
 
 /*! \brief The number of values whose bits differ, with every NaN equal to every NaN; sizes must agree. */
 size_t Differing(const std::vector<double>& a, const std::vector<double>& b) {
@@ -566,11 +597,22 @@ bool HasCudaDevice() {
 
 class CUDAPredictorOnCard : public testing::Test {
  protected:
+  static void TearDownTestSuite() { ZooStorage().clear(); }
   void SetUp() override {
     if (!HasCudaDevice()) {
       GTEST_SKIP() << "no CUDA device is visible";
     }
   }
+};
+
+struct CudaBuffer {
+  void* ptr = nullptr;
+  ~CudaBuffer() {
+    if (ptr != nullptr) cudaFree(ptr);
+  }
+  CudaBuffer() = default;
+  CudaBuffer(const CudaBuffer&) = delete;
+  CudaBuffer& operator=(const CudaBuffer&) = delete;
 };
 
 struct Gpu {
@@ -588,14 +630,23 @@ Gpu Card(const Model& model, const Matrix& x, int type, int deterministic, const
   double none = 0.0;
   const void* data = x.rows > 0 ? in.data() : static_cast<const void*>(&none);
   void* result = out.data();
-  void* device_in = nullptr;
-  void* device_out = nullptr;
+  CudaBuffer device_in;
+  CudaBuffer device_out;
   if (on_device) {
-    EXPECT_EQ(cudaMalloc(&device_in, in.bytes()), cudaSuccess);
-    EXPECT_EQ(cudaMalloc(&device_out, length * item), cudaSuccess);
-    EXPECT_EQ(cudaMemcpy(device_in, data, in.bytes(), cudaMemcpyHostToDevice), cudaSuccess);
-    data = device_in;
-    result = device_out;
+    const cudaError_t alloc_in = cudaMalloc(&device_in.ptr, in.bytes());
+    if (alloc_in != cudaSuccess) {
+      throw std::runtime_error(std::string("cudaMalloc(in): ") + cudaGetErrorString(alloc_in));
+    }
+    const cudaError_t alloc_out = cudaMalloc(&device_out.ptr, length * item);
+    if (alloc_out != cudaSuccess) {
+      throw std::runtime_error(std::string("cudaMalloc(out): ") + cudaGetErrorString(alloc_out));
+    }
+    const cudaError_t h2d = cudaMemcpy(device_in.ptr, data, in.bytes(), cudaMemcpyHostToDevice);
+    if (h2d != cudaSuccess) {
+      throw std::runtime_error(std::string("cudaMemcpy(H2D): ") + cudaGetErrorString(h2d));
+    }
+    data = device_in.ptr;
+    result = device_out.ptr;
   }
   Gpu gpu;
   int64_t written = 0;
@@ -604,12 +655,11 @@ Gpu Card(const Model& model, const Matrix& x, int type, int deterministic, const
       on_device ? 1 : 0, nullptr, type, s.start, s.num, params.c_str(), deterministic, &written, result,
       gpu.stats.data());
   const std::string error = code == 0 ? "" : FLC_GetLastError();
-  if (on_device) {
-    if (code == 0) {
-      EXPECT_EQ(cudaMemcpy(out.data(), device_out, length * item, cudaMemcpyDeviceToHost), cudaSuccess);
+  if (on_device && code == 0) {
+    const cudaError_t d2h = cudaMemcpy(out.data(), device_out.ptr, length * item, cudaMemcpyDeviceToHost);
+    if (d2h != cudaSuccess) {
+      throw std::runtime_error(std::string("cudaMemcpy(D2H): ") + cudaGetErrorString(d2h));
     }
-    cudaFree(device_in);
-    cudaFree(device_out);
   }
   if (code != 0) throw std::runtime_error("FLC_BoosterPredictForMatCUDA: " + error);
   EXPECT_EQ(static_cast<size_t>(written), length);
@@ -669,13 +719,15 @@ std::vector<double> Pairwise(const Model& model, const Matrix& x, const Slice& s
   const std::vector<double> cpu = Cpu(model, x, C_API_PREDICT_RAW_SCORE, s, "", layout);
   double largest = 0.0;
   for (const double v : cpu) largest = std::isfinite(v) ? std::max(largest, std::abs(v)) : largest;
-  size_t far = 0;
+  size_t mismatch_count = 0;
   for (size_t i = 0; i < cpu.size() && i < gpu.size(); ++i) {
     const bool same = std::isnan(cpu[i]) ? std::isnan(gpu[i])
-                      : gpu[i] == cpu[i] || std::abs(gpu[i] - cpu[i]) <= 1e-12 * (1.0 + largest) + 1e-12 * std::abs(cpu[i]);
-    far += same ? 0 : 1;
+                      : std::isinf(cpu[i]) ? (gpu[i] == cpu[i])
+                      : gpu[i] == cpu[i] ||
+                            std::abs(gpu[i] - cpu[i]) <= 1e-12 * (1.0 + largest) + 1e-12 * std::abs(cpu[i]);
+    mismatch_count += same ? 0 : 1;
   }
-  EXPECT_EQ(far, 0u) << "default mode against the in-order sum";
+  EXPECT_EQ(mismatch_count, 0u) << "default mode against the in-order sum";
   return gpu;
 }
 
@@ -719,13 +771,15 @@ TEST_F(CUDAPredictorOnCard, DefaultModeIsThePairwiseSum) {
       const std::vector<double> normal = Card(*kind.model, rows, C_API_PREDICT_NORMAL, 0, {}, "", layout).out;
       const std::vector<double> cpu = Cpu(*kind.model, rows, C_API_PREDICT_NORMAL, {}, "", layout);
       ASSERT_EQ(normal.size(), cpu.size());
-      size_t far = 0;
+      size_t mismatch_count = 0;
       for (size_t i = 0; i < cpu.size(); ++i) {
-        far += std::abs(normal[i] - cpu[i]) <= 1e-12 + 1e-12 * std::abs(cpu[i]) || normal[i] == cpu[i] ||
-                       (std::isnan(normal[i]) && std::isnan(cpu[i]))
-                   ? 0 : 1;
+        const bool same = std::isnan(cpu[i]) ? std::isnan(normal[i])
+                          : std::isinf(cpu[i]) ? (normal[i] == cpu[i])
+                          : normal[i] == cpu[i] ||
+                                std::abs(normal[i] - cpu[i]) <= 1e-12 + 1e-12 * std::abs(cpu[i]);
+        mismatch_count += same ? 0 : 1;
       }
-      EXPECT_EQ(far, 0u);
+      EXPECT_EQ(mismatch_count, 0u);
       EXPECT_EQ(Differing(Card(*kind.model, rows, C_API_PREDICT_LEAF_INDEX, 0, {}, "", layout).out,
                           Cpu(*kind.model, rows, C_API_PREDICT_LEAF_INDEX, {}, "", layout)), 0u);
       if (!Linear(kind)) {
@@ -902,10 +956,13 @@ TEST_F(CUDAPredictorOnCard, RandomModelShapes) {
     SCOPED_TRACE(i);
     const int features = pick({1, 3, 17, 64, 300});
     const int classes = pick({1, 1, 3});
+    const int num_leaves = pick({2, 7, 31, 127});
+    const int max_depth = pick({-1, 3, 8});
+    const int zero_as_missing = pick({0, 0, 1});
     std::string params = std::string("objective=") + (classes > 1 ? "multiclass num_class=3" : "regression") +
-                         " num_leaves=" + std::to_string(pick({2, 7, 31, 127})) +
-                         " max_depth=" + std::to_string(pick({-1, 3, 8})) + " learning_rate=0.2 seed=" +
-                         std::to_string(i) + (pick({0, 0, 1}) == 1 ? " zero_as_missing=true" : "");
+                         " num_leaves=" + std::to_string(num_leaves) +
+                         " max_depth=" + std::to_string(max_depth) + " learning_rate=0.2 seed=" +
+                         std::to_string(i) + (zero_as_missing == 1 ? " zero_as_missing=true" : "");
     const Matrix x = Features(&rng, 1500, features, pick({0, 5, 60}) / 100.0);
     std::vector<float> label = SumOfColumns(x, 3);
     if (classes > 1) label = Digitize(label, {1.0 / 3, 2.0 / 3});
