@@ -269,6 +269,24 @@ def _split_level(nodes, X, grad, hess, level, params):
     return children, gain, size
 
 
+def _category_keys(ratio):
+    """The projection of the categories' centred gradients per hessian [category, target] on their first principal
+    direction, from 12 power iterations; the first of its largest entries is positive."""
+    centred = ratio - ratio.mean(axis=0)
+    size = np.abs(centred).max()
+    if size == 0:
+        return np.zeros(len(ratio))
+    cov = (centred / size).T @ (centred / size)
+    variance = np.diag(cov)
+    start = np.argmax(variance >= 0.999 * variance.max())
+    direction = np.where(cov[:, start] < -1e-6 * variance.max(), -1.0, 1.0) * (1 + 1e-3 * np.arange(len(cov)))
+    for _ in range(12):
+        direction = cov @ direction
+        direction /= np.linalg.norm(direction)
+    largest = np.argmax(np.abs(direction) >= 0.999 * np.abs(direction).max())
+    return centred @ direction * np.sign(direction[largest])
+
+
 def _candidate_levels(nodes, X, grad, hess, categories, params):
     """Every level split the search may choose, as in _splits_by_level, with the fewest rows a side must have."""
     rows = np.concatenate([node[0] for node in nodes])
@@ -290,8 +308,8 @@ def _candidate_levels(nodes, X, grad, hess, categories, params):
             continue
         member = column[:, None] == values
         target_scale = np.sqrt(params.get("target_weights", np.ones(grad.shape[1])))
-        ratio = (member.T @ grad[rows] @ target_scale) / (member.T @ hess[rows] + params["cat_smooth"])
-        order = np.lexsort((values, ratio))
+        ratio = (member.T @ grad[rows] * target_scale) / (member.T @ hess[rows] + params["cat_smooth"])[:, None]
+        order = np.lexsort((values, _category_keys(ratio)))
         for direction in (order, order[::-1]):
             group = 0
             for size in range(1, min(len(values) - 1, 32) + 1):
@@ -342,8 +360,7 @@ def _true_count_case(seed):
     )
     if rng.random() < 0.3:
         params.update(path_smooth=5.0, min_data_in_leaf=max(params["min_data_in_leaf"], 2))
-    # softmax gradients sum to zero over the classes: with equal target weights the order of the categories is rounding noise
-    if num_targets <= 16 and (rng.random() < 0.3 or (categories and objective == "multiclass")):
+    if num_targets <= 16 and rng.random() < 0.3:
         params["target_weights"] = [1.0, 3.0, *rng.choice([0.2, 3.0], size=num_targets - 2)]
     return X, _labels(objective, Y), weight, categories, params
 
@@ -1021,3 +1038,49 @@ def test_zero_weights_and_zero_cat_smooth_are_finite(device):
     booster = lgb.train(params, lgb.Dataset(X, Y, weight=weight, categorical_feature=[2]), 4)
     pred = booster.predict(X)
     assert np.isfinite(pred).all()
+
+
+@DEVICES
+@pytest.mark.parametrize("objective", ["multi_regression", "multiclass", "multi_label"])
+def test_one_weight_for_all_rows_does_not_change_the_categories(objective, device):
+    """The gradients of softmax sum to zero over the classes, so their sum cannot order the categories."""
+    X, Y = _data(3000, 4, seed=8, categories=24)
+    y = _labels(objective, Y - Y.mean(axis=0))
+    params = _params(
+        device,
+        4,
+        objective=objective,
+        cat_smooth=0,
+        cat_l2=0,
+        min_data_per_group=1,
+        min_sum_hessian_in_leaf=0,
+    )
+
+    def fit(weight):
+        data = lgb.Dataset(X, y, weight=np.full(len(X), weight), categorical_feature=[5])
+        booster = lgb.train(params, data, 5)
+        return [_splits_by_level(tree) for tree in booster.dump_model()["tree_info"]], booster.predict(X)
+
+    levels, pred = fit(1.0)
+    assert any("||" in level[1] for tree in levels for level in tree)
+    for weight in (0.7, 1.1, 3.0):
+        scaled_levels, scaled_pred = fit(weight)
+        assert scaled_levels == levels
+        np.testing.assert_allclose(scaled_pred, pred, rtol=1e-4, atol=1e-4)
+
+
+@DEVICES
+def test_targets_with_opposite_signs_order_the_categories(device):
+    """The gradients of y and -y cancel in a sum; the categories must still be ordered by y."""
+    rng = np.random.default_rng(4)
+    x = rng.integers(0, 30, 3000)
+    effect = rng.normal(size=30)
+    y = effect[x] + 0.1 * rng.normal(size=3000)
+    params = _params(device, 2, max_depth=1, cat_smooth=0, cat_l2=0, min_data_per_group=1)
+    data = lgb.Dataset(x[:, None].astype(float), np.stack([y, -y], axis=1), categorical_feature=[0])
+    booster = lgb.train(params, data, 1)
+    level = _splits_by_level(booster.dump_model()["tree_info"][0])[0]
+    chosen = np.isin(np.arange(30), [int(c) for c in level[1].split("||")])
+    sizes = np.bincount(x, minlength=30)
+    ratio = np.bincount(x, y, minlength=30) / sizes
+    assert ratio[chosen].max() < ratio[~chosen].min() or ratio[chosen].min() > ratio[~chosen].max()
