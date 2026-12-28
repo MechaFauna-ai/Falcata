@@ -314,6 +314,18 @@ Outside `DiverseEnsemble`, `flc.build_signed_magnitude_targets(y)` returns the t
 
 Next to a family with a link function, `predict()` blends all members on the target scale and refuses `offset` and `exposure`.
 
+**Offsets at prediction, for every ensemble**: `predict(X, offset=...)` or `exposure=...` adds one value, or one per row, once
+to the prediction of the whole ensemble, however many members it has:
+
+| Ensemble | Scale of the offset |
+|---|---|
+| Binary, multiclass | Margin (`raw_score=True`), before the sigmoid or softmax. A blend of probabilities uses the logit of the blend. An offset common to all classes cancels in the softmax |
+| Multiclass random forests only | Blended class shares (`raw_score=True`), before they are normalized to a sum of 1. There is no softmax, so an offset common to all classes does change the probabilities |
+| L2 regression, including `linear_tree`, `log1p` and signed magnitude members | The target |
+| Only members with a log link (`poisson`, `gamma`, `tweedie`) | Logarithm of the prediction: it is multiplied by `exp(offset)` |
+| Only members with one other link (such as `reg_sqrt`) | That link scale of the prediction; probabilities that a blend moves outside `[0, 1]` count as 0 or 1 |
+| Members with different links, or a blend of ranks | Refused with an error |
+
 **Backends**: CPU, CUDA, and Metal.
 
 ## Automatic Feature Engineering & Embedded Pools

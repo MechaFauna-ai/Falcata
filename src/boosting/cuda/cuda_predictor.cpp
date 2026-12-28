@@ -1726,6 +1726,126 @@ ScalarOutputConversion MakeScalarOutputConversion(const Boosting::OutputConversi
 
 }  // namespace
 
+void CUDAPredictor::ApplyOffset(const Boosting* boosting, const Boosting::PredictRange& range, int num_output,
+                                const OffsetRequest& original) {
+  OffsetRequest request = original;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(request.stream);
+  if (request.num_rows == 0) {
+    // nothing to add, but a scalar is still checked
+    double value = 0.0;
+    if (request.num_offset == 1) {
+      cudaPointerAttributes attr;
+      CUDASUCCESS_OR_FATAL(cudaPointerGetAttributes(&attr, request.offset));
+      if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged) {
+        Log::Fatal("FLC_BoosterApplyOffset: data_on_device is set, but an array is not in device memory");
+      }
+      DeviceGuard guard(attr.device);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&value, request.offset, sizeof(double), cudaMemcpyDeviceToHost, stream));
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      request.offset = &value;
+    }
+    boosting->ApplyOffsetOnHost(range, num_output, request);
+    return;
+  }
+  int device_id = -1;
+  for (const double* ptr : {request.scores, request.offset, static_cast<const double*>(request.out)}) {
+    cudaPointerAttributes attr;
+    CUDASUCCESS_OR_FATAL(cudaPointerGetAttributes(&attr, ptr));
+    if (attr.type != cudaMemoryTypeDevice && attr.type != cudaMemoryTypeManaged) {
+      Log::Fatal("FLC_BoosterApplyOffset: data_on_device is set, but an array is not in device memory");
+    }
+    if (device_id >= 0 && attr.device != device_id) {
+      Log::Fatal("FLC_BoosterApplyOffset: the arrays are on different devices");
+    }
+    device_id = attr.device;
+  }
+  DeviceGuard guard(device_id);
+  const Boosting::OutputConversion full = boosting->DescribeObjectiveOutputConversion(range);
+  if (request.from_prediction && (num_output != 1 || !Boosting::OutputToMargin::Supports(full))) {
+    Log::Fatal("An offset cannot be added to predictions of this objective: their margin cannot be recovered");
+  }
+  Boosting::OutputConversion conv = full;
+  if (request.raw_score && !request.from_prediction) {
+    conv = Boosting::OutputConversion();
+    conv.kind = Boosting::OutputConversion::kNone;
+  }
+  const double temperature =
+      (!request.raw_score && !request.from_prediction && boosting->HasOutputConversion()) ? boosting->OutputTemperature()
+                                                                                          : 1.0;
+  const double divisor = std::max(1, conv.average_divisor) * temperature;
+  conv.average_divisor = 0;
+  const bool on_host = !CanConvertOnDevice(conv, request.deterministic);
+  CUDAVector<double> log_exposure;
+  bool validated_on_host = false;
+  if (!on_host && request.deterministic && request.is_exposure) {
+    // only the logarithms need the CPU's math library, the scores stay here
+    std::vector<double> values(static_cast<size_t>(request.num_offset));
+    const size_t bytes = values.size() * sizeof(double);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(values.data(), request.offset, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    bool valid = true;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(&& : valid) if (request.num_offset >= 4096)
+    for (int64_t i = 0; i < request.num_offset; ++i) {
+      valid = valid && std::isfinite(values[i]) && values[i] > 0.0;
+      values[i] = std::log(values[i]);
+    }
+    if (!valid) {
+      Log::Fatal("%s", OffsetRequest::InvalidMessage(true));
+    }
+    log_exposure.Resize(values.size());
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(log_exposure.RawData(), values.data(), bytes, cudaMemcpyHostToDevice, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    request.offset = log_exposure.RawData();
+    request.is_exposure = false;
+    validated_on_host = true;
+  }
+  if (on_host) {
+    // the conversions that Predict runs on the host too: deterministic transcendentals and custom objectives
+    if (!request.deterministic) {
+      Log::Warning("Adding an offset on the CPU: this model's output conversion has no CUDA version");
+    }
+    const size_t n = static_cast<size_t>(request.num_rows) * num_output;
+    std::vector<double> scores(n), offset(static_cast<size_t>(request.num_offset));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(scores.data(), request.scores, n * sizeof(double), cudaMemcpyDeviceToHost,
+                                         stream));
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(offset.data(), request.offset, offset.size() * sizeof(double),
+                                         cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    OffsetRequest host = request;
+    host.on_device = false;
+    host.scores = scores.data();
+    host.offset = offset.data();
+    host.out = scores.data();
+    boosting->ApplyOffsetOnHost(range, num_output, host);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(request.out, scores.data(), n * sizeof(double), cudaMemcpyHostToDevice,
+                                         stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    return;
+  }
+  if (!validated_on_host) {
+    // validate before touching request.out so in-place callers keep their scores on error
+    CUDAVector<int> invalid(1);
+    int host_invalid = 0;
+    CUDASUCCESS_OR_FATAL(cudaMemsetAsync(invalid.RawData(), 0, sizeof(int), stream));
+    LaunchValidateOffsetKernel(request.offset, request.num_offset, request.is_exposure, invalid.RawData(), stream);
+    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(&host_invalid, invalid.RawData(), sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+    if (host_invalid != 0) {
+      Log::Fatal("%s", OffsetRequest::InvalidMessage(request.is_exposure));
+    }
+  }
+  LaunchApplyOffsetKernel(request.scores, request.num_rows, num_output, divisor, request.offset,
+                          request.num_offset > 1, request.is_exposure, request.from_prediction, !request.raw_score,
+                          MakeScalarOutputConversion(conv), request.out, stream);
+  if (!request.from_prediction) {
+    LaunchConvertOutputKernel(request.out, request.num_rows, num_output, conv, stream);
+  }
+  if (validated_on_host) {
+    // keep temporary log_exposure device buffer alive until the kernel finishes reading it
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+  }
+}
+
 void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRange& range,
                             const CUDAPredictRequest& req, CUDAPredictStats* stats) {
   if (boosting->IsComposite()) {

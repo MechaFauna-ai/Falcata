@@ -978,6 +978,17 @@ def _predict(
     except _DaskImportErrorTypes as err:
         raise FalcataError("dask is required for falcata.dask") from err
 
+    for name in ("offset", "exposure"):
+        # every partition is predicted on its own with the same arguments
+        if kwargs.get(name) is not None:
+            is_lazy = hasattr(kwargs[name], "__dask_graph__")  # do not compute it only to refuse it
+            value = np.zeros(0) if is_lazy else np.asarray(kwargs[name], dtype=np.float64)
+            if value.size != 1:
+                raise ValueError(
+                    f"predict() of falcata.dask estimators takes one {name} value for all rows, not one per row."
+                )
+            kwargs[name] = float(value.ravel()[0])
+
     if isinstance(data, dask.dataframe.DataFrame):
         return data.map_partitions(
             _predict_part,

@@ -371,7 +371,9 @@ def _classify_override(key: str) -> str:
     return _OVERRIDE_CLASS_NAMES.get(int(out_cls.value), "free")
 
 
-def _stable_sigmoid(x: np.ndarray) -> np.ndarray:
+def _stable_sigmoid(x: Any) -> Any:
+    if type(x).__module__.startswith("torch"):
+        return x.sigmoid()
     pos = x >= 0.0
     out = np.empty_like(x, dtype=np.float64)
     out[pos] = 1.0 / (1.0 + np.exp(-x[pos]))

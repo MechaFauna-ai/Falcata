@@ -479,6 +479,71 @@ void LaunchScalarConvertKernel(double* out, int64_t n, const ScalarOutputConvers
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+namespace {
+
+__global__ void ValidateOffsetKernel(const double* offset, int64_t num_offset, bool is_exposure, int* invalid) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= num_offset) {
+    return;
+  }
+  const double value = offset[i];
+  if (!isfinite(value) || (is_exposure && value <= 0.0)) {
+    *invalid = 1;
+  }
+}
+
+__global__ void ApplyOffsetKernel(const double* scores, int64_t num_row, int num_output, double divisor,
+                                  const double* offset, bool offset_per_row, bool is_exposure, bool from_prediction,
+                                  bool convert_back, ScalarOutputConversion conv, double* out) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= num_row * num_output) {
+    return;
+  }
+  const double value = offset[offset_per_row ? i / num_output : 0];
+  const double add = is_exposure ? log(value) : value;
+  if (!from_prediction) {
+    if (conv.kind == Boosting::OutputConversion::kSoftmax) {
+      out[i] = scores[i] / divisor;  // an offset common to all classes cancels; a large one would round the scores
+      return;
+    }
+    out[i] = scores[i] / divisor + add;
+    return;
+  }
+  if (add == 0.0 && convert_back) {
+    out[i] = scores[i];
+    return;
+  }
+  const bool negate = Boosting::OutputToMargin::Negate(conv.kind, scores[i]);
+  double result = Boosting::OutputToMargin::Convert(conv.kind, conv.param, negate ? -scores[i] : scores[i]) + add;
+  if (convert_back) {
+    result = ApplyScalarOutputConversion(result, conv);
+    result = negate ? -result : result;
+  }
+  out[i] = result;
+}
+
+}  // namespace
+
+void LaunchValidateOffsetKernel(const double* offset, int64_t num_offset, bool is_exposure, int* invalid,
+                                cudaStream_t stream) {
+  if (num_offset <= 0) {
+    return;
+  }
+  ValidateOffsetKernel<<<Blocks(num_offset, kRowBlockSize), kRowBlockSize, 0, stream>>>(offset, num_offset,
+                                                                                        is_exposure, invalid);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchApplyOffsetKernel(const double* scores, int64_t num_row, int num_output, double divisor,
+                             const double* offset, bool offset_per_row, bool is_exposure, bool from_prediction,
+                             bool convert_back, const ScalarOutputConversion& conv, double* out,
+                             cudaStream_t stream) {
+  ApplyOffsetKernel<<<Blocks(num_row * num_output, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      scores, num_row, num_output, divisor, offset, offset_per_row, is_exposure, from_prediction, convert_back, conv,
+      out);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream) {
   if (num_row <= 0 || num_output <= 0 || conv.is_noop()) {

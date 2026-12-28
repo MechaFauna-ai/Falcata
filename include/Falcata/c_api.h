@@ -981,6 +981,46 @@ FALCATA_C_EXPORT int FLC_BoosterConvertOutput(BoosterHandle handle,
                                               double* out_scores);
 
 /*!
+* \brief Add a prediction offset once to the scores of a booster and convert them to predictions.
+* \note
+* The offset is added to the margin that the objective converts. For a random forest that is the average of its trees,
+* while its raw scores are their sum. With an offset of 0 the result is the normal prediction.
+* With from_prediction the scores are predictions on the target scale, such as a weighted blend of boosters with this
+* booster's objective: they are converted back to the margin first. That needs one output per row and an identity,
+* exponential, signed square, sigmoid or softplus conversion. Where the link does not reach negative values,
+* their magnitude is moved; blended probabilities outside [0, 1] are limited to it. An offset of 0 changes nothing.
+* \param handle Handle of booster
+* \param scores Row-major raw scores, or predictions if from_prediction is 1 (length num_rows * outputs per row)
+* \param num_rows Number of rows in scores
+* \param from_prediction 1 if scores are predictions, 0 if they are raw scores
+* \param offset Offsets on the link scale, or exposures; finite, added to every output of a row
+* \param num_offset Length of offset: 1 (one value for all rows) or num_rows
+* \param is_exposure 1 if offset holds positive exposures whose logarithm is the offset, 0 otherwise
+* \param raw_score 1 to return the raw scores plus the offset, 0 to return predictions
+* \param start_iteration Start iteration that raw scores were predicted with
+* \param num_iteration Number of iterations that raw scores were predicted with, <= 0 means all
+* \param data_on_device 1 if scores, offset and out_scores are CUDA device pointers on one device, 0 for host memory
+* \param stream CUDA stream (cudaStream_t) that the device arrays were written on; ignored for host memory
+* \param deterministic 1 to use the CPU's math functions for device arrays, as FLC_BoosterPredictForMatCUDA does
+* \param[out] out_scores Row-major result, same length and memory as scores (may alias scores)
+* \return 0 when succeed, -1 when failure happens
+*/
+FALCATA_C_EXPORT int FLC_BoosterApplyOffset(BoosterHandle handle,
+                                             const double* scores,
+                                             int64_t num_rows,
+                                             int from_prediction,
+                                             const double* offset,
+                                             int64_t num_offset,
+                                             int is_exposure,
+                                             int raw_score,
+                                             int start_iteration,
+                                             int num_iteration,
+                                             int data_on_device,
+                                             void* stream,
+                                             int deterministic,
+                                             double* out_scores);
+
+/*!
 * \brief Check whether the booster's objective applies a non-identity output transform.
 * \param handle Handle of booster
 * \param[out] out_has_transform Set to 1 if ConvertOutput is non-identity (e.g. exp, sigmoid, reg_sqrt), 0 otherwise

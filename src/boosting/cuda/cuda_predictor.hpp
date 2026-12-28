@@ -260,6 +260,20 @@ struct EarlyStopPlan {
 void LaunchConvertOutputKernel(double* out, int64_t num_row, int num_output,
                                const Boosting::OutputConversion& conv, cudaStream_t stream);
 
+/*! \brief Set *invalid to 1 if any offset is non-finite or any exposure is non-positive (cuda_predictor.cu) */
+void LaunchValidateOffsetKernel(const double* offset, int64_t num_offset, bool is_exposure, int* invalid,
+                                cudaStream_t stream);
+
+/*!
+ * \brief out = score / divisor + offset (or the logarithm of an exposure), with one offset or one per row. With
+ *        from_prediction the scores are predictions that `conv` converts to a margin first, and back afterwards if
+ *        convert_back is set (cuda_predictor.cu)
+ */
+void LaunchApplyOffsetKernel(const double* scores, int64_t num_row, int num_output, double divisor,
+                             const double* offset, bool offset_per_row, bool is_exposure, bool from_prediction,
+                             bool convert_back, const ScalarOutputConversion& conv, double* out,
+                             cudaStream_t stream);
+
 /*! \brief composite-boosting device helper kernels (cuda_predictor.cu) */
 void LaunchFillDoubleKernel(double* out, int64_t n, double value, cudaStream_t stream);
 void LaunchAddClippedScaledKernel(double* acc, const double* term, int64_t n, bool has_clip,
@@ -638,6 +652,9 @@ class CUDAPredictor {
    */
   static void PredictMany(const std::vector<CUDAPredictJob>& jobs, const CUDAPredictRequest& common,
                           CUDAPredictStats* stats);
+  /*! \brief Add an offset to device raw scores with `num_output` values per row and convert them, on their device */
+  static void ApplyOffset(const Boosting* boosting, const Boosting::PredictRange& range, int num_output,
+                          const OffsetRequest& request);
   /*! \brief a call's device scratch (the default mode's span sums): kept per device across calls, one call at a time */
   class Scratch;
 

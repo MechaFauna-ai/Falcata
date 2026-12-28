@@ -1408,6 +1408,131 @@ void GBDT::PredictRawByMapInRange(const std::unordered_map<int, double>& feature
   }
 }
 
+namespace {
+
+Boosting::OutputConversion OutputConversionFromObjective(const ObjectiveFunction* objective, int average_divisor) {
+  Boosting::OutputConversion conv;
+  conv.average_divisor = average_divisor;
+  if (objective == nullptr) {
+    conv.kind = Boosting::OutputConversion::kNone;
+    return conv;
+  }
+  const ObjectiveFunction::OutputTransform t = objective->DescribeOutputTransform();
+  switch (t.kind) {
+    case ObjectiveFunction::OutputTransformKind::kNone:
+      conv.kind = Boosting::OutputConversion::kNone;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kSigmoid:
+      conv.kind = Boosting::OutputConversion::kSigmoid;
+      conv.param = t.param;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kSoftmax:
+      conv.kind = Boosting::OutputConversion::kSoftmax;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kExp:
+      conv.kind = Boosting::OutputConversion::kExp;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kRegSqrt:
+      conv.kind = Boosting::OutputConversion::kRegSqrt;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kSoftplus:
+      conv.kind = Boosting::OutputConversion::kSoftplus;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kNormalize:
+      conv.kind = Boosting::OutputConversion::kNormalize;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kMeanVariance:
+      conv.kind = Boosting::OutputConversion::kMeanVariance;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kSortQuantiles:
+      conv.kind = Boosting::OutputConversion::kSortQuantiles;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kDistributional:
+      conv.kind = Boosting::OutputConversion::kDistributional;
+      conv.param = t.param;
+      break;
+    case ObjectiveFunction::OutputTransformKind::kOrdinalCDF:
+      conv.kind = Boosting::OutputConversion::kOrdinalCDF;
+      conv.param = t.param;
+      break;
+    default:
+      conv.kind = Boosting::OutputConversion::kHostOnly;
+      break;
+  }
+  return conv;
+}
+
+}  // namespace
+
+Boosting::OutputConversion Boosting::DescribeObjectiveOutputConversion(const PredictRange& range) const {
+  OutputConversion conv = DescribeOutputConversion(range);
+  if (conv.kind == OutputConversion::kHostOnly && OutputTemperature() != 1.0) {
+    return OutputConversionFromObjective(GetObjectiveFunction(), conv.average_divisor);
+  }
+  return conv;
+}
+
+void Boosting::ApplyOffsetOnHost(const PredictRange& range, int num_output, const OffsetRequest& request) const {
+  const auto link_offset = [&request](int64_t i) {
+    return request.is_exposure ? std::log(request.offset[i]) : request.offset[i];
+  };
+  bool valid = true;
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(&& : valid) if (request.num_offset >= 4096)
+  for (int64_t i = 0; i < request.num_offset; ++i) {
+    valid = valid && std::isfinite(request.offset[i]) && (!request.is_exposure || request.offset[i] > 0.0);
+  }
+  if (!valid) {
+    Log::Fatal("%s", OffsetRequest::InvalidMessage(request.is_exposure));
+  }
+  const OutputConversion conv = DescribeObjectiveOutputConversion(range);
+  if (request.from_prediction && (num_output != 1 || !OutputToMargin::Supports(conv))) {
+    Log::Fatal("An offset cannot be added to predictions of this objective: their margin cannot be recovered");
+  }
+  // the steps of ConvertRawToPrediction, with the offset added right before the objective converts the margin
+  const double divisor = request.raw_score ? 1.0 : std::max(1, conv.average_divisor);
+  const bool convert = !request.raw_score && HasOutputConversion();
+  // an offset common to all classes cancels in a softmax; adding a large one would round the scores
+  const ObjectiveFunction* objective = GetObjectiveFunction();
+  const bool cancels = convert && objective != nullptr &&
+                       objective->DescribeOutputTransform().kind == ObjectiveFunction::OutputTransformKind::kSoftmax;
+  const double temperature = convert ? OutputTemperature() : 1.0;
+  const double common_offset = request.num_offset == 1 ? link_offset(0) : 0.0;
+  OMP_INIT_EX();
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (request.num_rows >= 1024)
+  for (int64_t i = 0; i < request.num_rows; ++i) {
+    OMP_LOOP_EX_BEGIN();
+    const double add = cancels ? 0.0 : (request.num_offset == 1 ? common_offset : link_offset(i));
+    const double* in = request.scores + i * num_output;
+    double* out = request.out + i * num_output;
+    if (request.from_prediction) {
+      for (int k = 0; k < num_output; ++k) {
+        if (add == 0.0 && !request.raw_score) {
+          out[k] = in[k];
+          continue;
+        }
+        const bool negate = OutputToMargin::Negate(conv.kind, in[k]);
+        double value = OutputToMargin::Convert(conv.kind, conv.param, negate ? -in[k] : in[k]) + add;
+        if (!request.raw_score) {
+          if (objective != nullptr) {
+            objective->ConvertOutput(&value, &value);
+          }
+          value = negate ? -value : value;
+        }
+        out[k] = value;
+      }
+    } else {
+      for (int k = 0; k < num_output; ++k) {
+        out[k] = in[k] / divisor / temperature + add;
+      }
+      if (convert && objective != nullptr) {
+        objective->ConvertOutput(out, out);
+      }
+    }
+    OMP_LOOP_EX_END();
+  }
+  OMP_THROW_EX();
+}
+
 void GBDT::ConvertRawToPrediction(double* output, const PredictRange& range) const {
   if (average_output_ && range.num_iteration > 0) {
     for (int k = 0; k < NumOutputPerIteration(); ++k) {
@@ -1420,55 +1545,8 @@ void GBDT::ConvertRawToPrediction(double* output, const PredictRange& range) con
 }
 
 Boosting::OutputConversion GBDT::DescribeOutputConversion(const PredictRange& range) const {
-  OutputConversion conv;
-  conv.average_divisor = (average_output_ && range.num_iteration > 1) ? range.num_iteration : 0;
-  if (objective_function_ == nullptr) {
-    conv.kind = OutputConversion::kNone;
-    return conv;
-  }
-  const ObjectiveFunction::OutputTransform t = objective_function_->DescribeOutputTransform();
-  switch (t.kind) {
-    case ObjectiveFunction::OutputTransformKind::kNone:
-      conv.kind = OutputConversion::kNone;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kSigmoid:
-      conv.kind = OutputConversion::kSigmoid;
-      conv.param = t.param;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kSoftmax:
-      conv.kind = OutputConversion::kSoftmax;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kExp:
-      conv.kind = OutputConversion::kExp;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kRegSqrt:
-      conv.kind = OutputConversion::kRegSqrt;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kSoftplus:
-      conv.kind = OutputConversion::kSoftplus;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kNormalize:
-      conv.kind = OutputConversion::kNormalize;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kMeanVariance:
-      conv.kind = OutputConversion::kMeanVariance;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kSortQuantiles:
-      conv.kind = OutputConversion::kSortQuantiles;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kDistributional:
-      conv.kind = OutputConversion::kDistributional;
-      conv.param = t.param;
-      break;
-    case ObjectiveFunction::OutputTransformKind::kOrdinalCDF:
-      conv.kind = OutputConversion::kOrdinalCDF;
-      conv.param = t.param;
-      break;
-    default:
-      conv.kind = OutputConversion::kHostOnly;
-      break;
-  }
-  return conv;
+  const int average_divisor = (average_output_ && range.num_iteration > 1) ? range.num_iteration : 0;
+  return OutputConversionFromObjective(objective_function_, average_divisor);
 }
 
 Boosting::TreeRangeView GBDT::RangeShape(const PredictRange& range) const {
