@@ -1330,7 +1330,7 @@ class Dataset {
       bool force_col_wise, bool force_row_wise, const int num_grad_quant_bins,
       bool is_cuda_tree_learner = false, bool deterministic = false) const;
 
-  /*! \brief Test seam for Dataset::GetShareStates timing branch: 0 = measure, 1 = force col-wise, 2 = force row-wise. */
+  /*! \brief Internal test-only seam (not part of the public API) for Dataset::GetShareStates timing branch: 0 = measure, 1 = force col-wise, 2 = force row-wise. */
   static void SetShareStateTimingOverrideForTest(int mode);
 
   FALCATA_EXPORT void FinishLoad();

@@ -125,4 +125,4 @@ Even with `deterministic=True`, the following modes are **not** guaranteed run-t
 
 ### 4. CPU Determinism
 
-On `device_type="cpu"`, set `deterministic=True` together with `force_col_wise=True` or `force_row_wise=True` to guarantee identical models across different `num_threads` values on the same platform and compiler.
+On `device_type="cpu"`, `deterministic=True` skips the layout timing test and selects column-wise histograms directly when neither `force_col_wise` nor `force_row_wise` is set (an explicit flag still overrides it). Column-wise groups also avoid thread-count-dependent histogram block splitting, whereas `force_row_wise=True` or sparse multi-value groups are repeatable at a fixed `num_threads`.
