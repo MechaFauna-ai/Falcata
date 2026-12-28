@@ -310,6 +310,9 @@ class CompositeBoosting final : public Boosting {
   bool LoadModelFromBinary(const char* buffer, size_t len) override;
 
   std::vector<double> FeatureImportance(int num_iteration, int importance_type) const override;
+
+  std::vector<double> FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                 int* out_num_outputs) const override;
   double GetUpperBoundValue() const override;
   double GetLowerBoundValue() const override;
   int MaxFeatureIdx() const override { return std::max(0, num_raw_features_ - 1); }

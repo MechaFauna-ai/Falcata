@@ -11187,6 +11187,7 @@ class Booster:
         self,
         importance_type: str = "split",
         iteration: Optional[int] = None,
+        per_output: bool = False,
     ) -> np.ndarray:
         """Get feature importances.
 
@@ -11200,24 +11201,51 @@ class Booster:
             Limit number of iterations in the feature importance calculation.
             If None, if the best iteration exists, it is used; otherwise, all trees are used.
             If <= 0, all trees are used (no limits).
+        per_output : bool, optional (default=False)
+            If True, return the importances of every raw output of the model (target, class, ...) separately.
+            Their sum over the outputs is the result for ``per_output=False``.
+            For ``tree_mode="vector_leaf"``, where one tree serves all outputs, only "gain" is available: the gain of
+            each split is divided between the outputs in proportion to the squared difference the split makes to them.
+            That is each output's own gain for ``multi_regression`` without leaf regularization, and an approximation
+            otherwise.
 
         Returns
         -------
         result : numpy array
-            Array with feature importances.
+            Array with feature importances, of shape ``(num_feature,)``,
+            or ``(num_output, num_feature)`` if ``per_output=True``.
         """
         if iteration is None:
             iteration = self.best_iteration
         importance_type_int = _FEATURE_IMPORTANCE_TYPE_MAPPER[importance_type]
-        result = np.empty(self.num_feature(), dtype=np.float64)
-        _safe_call(
-            _LIB.FLC_BoosterFeatureImportance(
-                self._handle,
-                ctypes.c_int(iteration),
-                ctypes.c_int(importance_type_int),
-                result.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        if per_output:
+            num_output = max(self._leaf_value_dim(), self.num_model_per_iteration())
+            result: np.ndarray = np.empty((num_output, self.num_feature()), dtype=np.float64)
+            out_len = ctypes.c_int64(0)
+            out_num_output = ctypes.c_int(0)
+            _safe_call(
+                _LIB.FLC_BoosterFeatureImportancePerOutput(
+                    self._handle,
+                    ctypes.c_int(iteration),
+                    ctypes.c_int(importance_type_int),
+                    ctypes.c_int64(result.size),
+                    ctypes.byref(out_len),
+                    ctypes.byref(out_num_output),
+                    result.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
             )
-        )
+            if (out_num_output.value, out_len.value) != (num_output, result.size):
+                raise ValueError("Wrong length for feature importances per output")
+        else:
+            result = np.empty(self.num_feature(), dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_BoosterFeatureImportance(
+                    self._handle,
+                    ctypes.c_int(iteration),
+                    ctypes.c_int(importance_type_int),
+                    result.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
+            )
         if importance_type_int == _C_API_FEATURE_IMPORTANCE_SPLIT:
             return result.astype(np.int32)
         else:

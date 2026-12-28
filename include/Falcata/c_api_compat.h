@@ -251,6 +251,7 @@ inline int LGBM_BoosterGetSplitThresholdsOwned(BoosterHandle handle, int start_i
 inline int LGBM_BoosterGetLeafValue(BoosterHandle handle, int tree_idx, int leaf_idx, double* out_val) { return FLC_BoosterGetLeafValue(handle, tree_idx, leaf_idx, out_val); }
 inline int LGBM_BoosterSetLeafValue(BoosterHandle handle, int tree_idx, int leaf_idx, double val) { return FLC_BoosterSetLeafValue(handle, tree_idx, leaf_idx, val); }
 inline int LGBM_BoosterFeatureImportance(BoosterHandle handle, int num_iteration, int importance_type, double* out_results) { return FLC_BoosterFeatureImportance(handle, num_iteration, importance_type, out_results); }
+inline int LGBM_BoosterFeatureImportancePerOutput(BoosterHandle handle, int num_iteration, int importance_type, int64_t buffer_len, int64_t* out_len, int* out_num_outputs, double* out_results) { return FLC_BoosterFeatureImportancePerOutput(handle, num_iteration, importance_type, buffer_len, out_len, out_num_outputs, out_results); }
 inline int LGBM_BoosterGetUpperBoundValue(BoosterHandle handle, double* out_results) { return FLC_BoosterGetUpperBoundValue(handle, out_results); }
 inline int LGBM_BoosterGetLowerBoundValue(BoosterHandle handle, double* out_results) { return FLC_BoosterGetLowerBoundValue(handle, out_results); }
 inline int LGBM_NetworkInit(const char* machines, int local_listen_port, int listen_time_out, int num_machines) { return FLC_NetworkInit(machines, local_listen_port, listen_time_out, num_machines); }

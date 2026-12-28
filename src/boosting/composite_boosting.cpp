@@ -1293,6 +1293,36 @@ std::vector<double> CompositeBoosting::FeatureImportance(int num_iteration, int 
   return out;
 }
 
+std::vector<double> CompositeBoosting::FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                                  int* out_num_outputs) const {
+  *out_num_outputs = num_class_;
+  if (num_class_ == 1) {
+    // also the L2 stack, whose first-level families all feed the single output
+    return FeatureImportance(num_iteration, importance_type);
+  }
+  (void)ResolvePredictRange(0, num_iteration, false);
+  // with several outputs, only the primary and the secondary booster hold trees, and ValidateState checked that both
+  // have scalar leaves and one tree per output and iteration (log1p terms and the L2 stack are single-output)
+  const size_t num_features = static_cast<size_t>(num_raw_features_);
+  std::vector<double> out(static_cast<size_t>(num_class_) * num_features, 0.0);
+  for (const GBDT* booster : {primary_.get(), secondary_.get()}) {
+    if (booster == nullptr) {
+      continue;
+    }
+    int num_outputs = 0;
+    const auto imp = booster->FeatureImportancePerOutput(-1, importance_type, &num_outputs);
+    CHECK_EQ(num_outputs, num_class_);
+    const size_t stride = imp.size() / static_cast<size_t>(num_outputs);
+    const size_t n = std::min(num_features, stride);
+    for (size_t k = 0; k < static_cast<size_t>(num_class_); ++k) {
+      for (size_t i = 0; i < n; ++i) {
+        out[k * num_features + i] += imp[k * stride + i];
+      }
+    }
+  }
+  return out;
+}
+
 double CompositeBoosting::GetUpperBoundValue() const {
   const double kInf = std::numeric_limits<double>::infinity();
   if (kind_ == CompositeKind::kHybridAdditive) {

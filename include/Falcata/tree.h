@@ -368,6 +368,18 @@ class Tree {
 
   inline double split_gain(int split_idx) const { return split_gain_[split_idx]; }
 
+  /*!
+  * \brief Add the gain of every split of a vector-leaf tree to its feature, divided between the targets.
+  *
+  * A split of a vector-leaf tree records one gain, summed over the targets. Target t's part of it is taken in
+  * proportion to w_l * w_r / (w_l + w_r) * (v_l[t] - v_r[t])^2, where w and v are the children's Hessian sums and
+  * Hessian-weighted mean outputs. For Hessians shared by all targets (multi_regression) and no L1, L2 or other leaf
+  * regularization this is exactly the gain the split has on target t.
+  * \param num_features Number of features (columns) of out
+  * \param out Row-major [target][feature] array that is added to
+  */
+  void AddSplitGainPerTarget(size_t num_features, double* out) const;
+
   inline bool IsNumericalSplit(int node_idx) const {
     return !GetDecisionType(decision_type_[node_idx], kCategoricalMask);
   }

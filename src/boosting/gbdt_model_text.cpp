@@ -1935,4 +1935,45 @@ std::vector<double> GBDT::FeatureImportance(int num_iteration, int importance_ty
   return feature_importances;
 }
 
+std::vector<double> GBDT::FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                     int* out_num_outputs) const {
+  if (importance_type != 0 && importance_type != 1) {
+    Log::Fatal("Unknown importance type: only support split=0 and gain=1");
+  }
+  const bool vector_leaf = leaf_value_dim_ > 1;
+  if (vector_leaf && importance_type == 0) {
+    Log::Fatal("Split importance per output is not defined for vector-leaf models: every split serves all %d outputs. "
+               "Use gain importance, or the split importance summed over the outputs", leaf_value_dim_);
+  }
+  size_t num_used_model = models_.size();
+  if (num_iteration > 0) {
+    num_used_model = std::min(static_cast<size_t>(num_iteration) * static_cast<size_t>(num_tree_per_iteration_),
+                              num_used_model);
+  }
+  const int num_outputs = vector_leaf ? leaf_value_dim_ : num_tree_per_iteration_;
+  const size_t num_features = static_cast<size_t>(max_feature_idx_ + 1);
+  std::vector<double> importances(static_cast<size_t>(num_outputs) * num_features, 0.0);
+  for (size_t i = 0; i < num_used_model; ++i) {
+    const Tree* tree = models_[i].get();
+    if (vector_leaf) {
+      tree->AddSplitGainPerTarget(num_features, importances.data());
+      continue;
+    }
+    // the trees of one iteration are stored in output order
+    double* row = importances.data() + (i % static_cast<size_t>(num_tree_per_iteration_)) * num_features;
+    for (int split_idx = 0; split_idx < tree->num_leaves() - 1; ++split_idx) {
+      const double gain = tree->split_gain(split_idx);
+      if (importance_type == 1) {
+        if (gain > 0) {
+          row[tree->split_feature(split_idx)] += gain;
+        }
+      } else if (falb_without_diagnostics_ || gain > 0) {  // as in FeatureImportance
+        row[tree->split_feature(split_idx)] += 1.0;
+      }
+    }
+  }
+  *out_num_outputs = num_outputs;
+  return importances;
+}
+
 }  // namespace Falcata

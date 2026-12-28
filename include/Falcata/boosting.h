@@ -372,6 +372,16 @@ class FALCATA_EXPORT Boosting {
   virtual std::vector<double> FeatureImportance(int num_iteration, int importance_type) const = 0;
 
   /*!
+  * \brief Calculate feature importances separately for every raw model output (target, class, ...)
+  * \param num_iteration Number of iterations to use, <= 0 means use all
+  * \param importance_type: 0 for split, 1 for gain (the only type a vector-leaf model supports)
+  * \param[out] out_num_outputs Number of outputs (rows)
+  * \return Row-major [output][feature] importances; summed over the outputs they are FeatureImportance's
+  */
+  virtual std::vector<double> FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                         int* out_num_outputs) const = 0;
+
+  /*!
   * \brief Calculate upper bound value
   * \return max possible value
   */

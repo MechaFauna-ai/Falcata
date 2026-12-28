@@ -1361,6 +1361,12 @@ std::vector<double> Booster::FeatureImportance(int num_iteration, int importance
   return boosting_->FeatureImportance(num_iteration, importance_type);
 }
 
+std::vector<double> Booster::FeatureImportancePerOutput(int num_iteration, int importance_type,
+                                                        int* out_num_outputs) const {
+  SHARED_LOCK(mutex_)
+  return boosting_->FeatureImportancePerOutput(num_iteration, importance_type, out_num_outputs);
+}
+
 // Read under the shared lock: another thread training this Booster appends to the model vector meanwhile.
 int Booster::GetCurrentIteration() const {
   SHARED_LOCK(mutex_)
@@ -2672,6 +2678,28 @@ int FLC_BoosterFeatureImportance(BoosterHandle handle,
   std::vector<double> feature_importances = ref_booster->FeatureImportance(num_iteration, importance_type);
   for (size_t i = 0; i < feature_importances.size(); ++i) {
     (out_results)[i] = feature_importances[i];
+  }
+  API_END();
+}
+
+int FLC_BoosterFeatureImportancePerOutput(BoosterHandle handle,
+                                          int num_iteration,
+                                          int importance_type,
+                                          int64_t buffer_len,
+                                          int64_t* out_len,
+                                          int* out_num_outputs,
+                                          double* out_results) {
+  API_BEGIN();
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  CHECK_NOTNULL(out_num_outputs);
+  const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
+  const std::vector<double> importances =
+      ref_booster->FeatureImportancePerOutput(num_iteration, importance_type, out_num_outputs);
+  *out_len = static_cast<int64_t>(importances.size());
+  if (*out_len <= buffer_len) {
+    CHECK_NOTNULL(out_results);
+    std::copy(importances.begin(), importances.end(), out_results);
   }
   API_END();
 }

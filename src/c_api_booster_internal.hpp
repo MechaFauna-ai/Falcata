@@ -386,6 +386,8 @@ class Booster {
 
   std::vector<double> FeatureImportance(int num_iteration, int importance_type) const;
 
+  std::vector<double> FeatureImportancePerOutput(int num_iteration, int importance_type, int* out_num_outputs) const;
+
   int GetCurrentIteration() const;
 
   int64_t CalcNumPredict(int num_row, int predict_type, int start_iteration, int num_iteration) const;
