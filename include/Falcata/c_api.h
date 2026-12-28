@@ -4874,11 +4874,14 @@ FALCATA_C_EXPORT int FLC_ComputeDuanSmearing(const double* y_log,
  * \brief Apply a fixed target transform for a robust regression candidate.
  *
  * ``"asinh"`` with ``params = {scale}`` gives ``asinh(y / scale)``; ``"clip"`` with
- * ``params = {lo, hi}`` gives ``min(max(y, lo), hi)``. Both accept targets of any sign.
+ * ``params = {lo, hi}`` gives ``min(max(y, lo), hi)``. ``"clip_excess"`` with ``params = {c}`` stands for two
+ * targets and gives the first one, ``a = min(max(y, -c), c)``; the second one is ``y - a``. ``c`` is rounded to
+ * float32, the precision of labels. All of them accept targets of any sign.
  *
- * \param transform            ``"asinh"`` or ``"clip"`` (``"none"`` copies ``y``)
- * \param params               Transform parameters: a finite scale > 0, or finite bounds with ``lo < hi``
- * \param num_params           Length of ``params`` (1 for asinh, 2 for clip, 0 for none)
+ * \param transform            ``"asinh"``, ``"clip"`` or ``"clip_excess"`` (``"none"`` copies ``y``)
+ * \param params               Transform parameters: a finite scale > 0, finite bounds with ``lo < hi``, or a finite
+ *                             threshold > 0
+ * \param num_params           Length of ``params`` (1 for asinh and clip_excess, 2 for clip, 0 for none)
  * \param y                    Finite targets, length ``n_rows``
  * \param n_rows               Number of rows; 0 only checks ``transform`` and ``params``
  * \param[out] out_transformed Transformed targets, length ``n_rows`` (may alias ``y``)
@@ -11007,12 +11010,16 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroup(
  * \param[out] out_batch_wall_s         Optional double receiving accumulated batched wall time in seconds
  * \param[out] out_duan_params          Optional ``[num_families, n_repeats, 3]`` double array of ``(smear, z_lo, z_hi)``
  * \param[out] out_duan_counts          Optional length-``num_families`` int array of valid Duan repeat counts
- * \param family_target_transforms       Optional length-``num_families`` array of ``"asinh"``, ``"clip"``, or
- *                                       ``""`` / nullptr for no transform (may be nullptr)
- * \param family_target_transform_params Row-major ``[num_families, 2]`` parameters: ``{scale, unused}`` or
- *                                       ``{lo, hi}`` (may be nullptr when no family has a transform)
- * \param[out] out_target_calibrations   Optional ``[num_families, n_repeats, 2]`` array of ``(slope, intercept)``;
- *                                       entries of repeats or families without a calibration are not written
+ * \param family_target_transforms       Optional length-``num_families`` array of ``"asinh"``, ``"clip"``,
+ *                                       ``"clip_excess"``, or ``""`` / nullptr for no transform (may be nullptr).
+ *                                       A ``"clip_excess"`` family trains two models per fold, on the clipped target
+ *                                       and on the excess, each with the full number of iterations. It returns one
+ *                                       Booster per fold with the trees of both, the ones up to their best iterations
+ *                                       first, and its best iteration, training time and tree counts cover both
+ * \param family_target_transform_params Row-major ``[num_families, 2]`` parameters: ``{scale, unused}``, ``{lo, hi}`` or
+ *                                       ``{threshold, unused}`` (may be nullptr when no family has a transform)
+ * \param[out] out_target_calibrations   Optional ``[num_families, n_repeats, 2]`` array of ``(slope, intercept)``,
+ *                                       always ``(1, 0)`` for ``"clip_excess"``; entries of repeats or families without a calibration are not written
  * \return 0 when succeed, -1 when failure happens
  */
 FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx(

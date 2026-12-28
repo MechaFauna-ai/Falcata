@@ -360,3 +360,99 @@ TEST(EnsembleTargetTransform, RefusesInitScoreAndRescaledTrees) {
             0);
   EXPECT_EQ(prob.Label(), prob.y);
 }
+
+TEST(EnsembleTargetTransform, ClipExcessIsTheSumOfTwoSeparateFamilies) {
+  Problem prob;
+  constexpr int kFam = 3;
+  const char* base = "objective=regression verbose=-1 num_threads=2 min_data_in_leaf=5 learning_rate=0.2";
+  const char* overrides[kFam] = {"num_leaves=7", "num_leaves=7",
+                                 "num_leaves=7 boosting=rf bagging_freq=1 bagging_fraction=0.7"};
+  const char* transforms[kFam] = {"", "clip_excess", "clip_excess"};
+  const double params[kFam * 2] = {kNaN, kNaN, 0.1, kNaN, 0.1, kNaN};
+  const int spec_indices[kFam] = {0, 1, 2};
+  std::vector<double> oof;
+  Boosters got(kFam * kRepeats * kFolds);
+  std::vector<double> calib(kFam * kRepeats * 2, 0.0);
+  ASSERT_EQ(TrainEx(prob.ds, base, kFam, overrides, kRepeats, prob.fids.data(), transforms, params, got.h.data(), &oof,
+                    calib.data(), spec_indices), 0) << FLC_GetLastError();
+  EXPECT_EQ(prob.Label(), prob.y);
+
+  const std::vector<double> y64(prob.y.begin(), prob.y.end());
+  std::vector<double> clipped(kRows);
+  ASSERT_EQ(FLC_EnsembleTransformTarget("clip_excess", params + 2, 1, y64.data(), kRows, clipped.data()), 0);
+  std::vector<float> labels[2];
+  for (int32_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(clipped[i], std::min(std::max(y64[i], -static_cast<double>(0.1f)), static_cast<double>(0.1f)));
+    labels[0].push_back(static_cast<float>(clipped[i]));
+    labels[1].push_back(static_cast<float>(y64[i] - clipped[i]));
+  }
+  for (int p = 1; p < kFam; ++p) {
+    std::vector<double> want_oof(kRows, 0.0);
+    std::vector<std::vector<double>> want(kRepeats * kFolds, std::vector<double>(kRows, 0.0));
+    for (const std::vector<float>& label : labels) {
+      prob.SetLabel(label);
+      std::vector<double> z;
+      Boosters ref(kRepeats * kFolds);
+      ASSERT_EQ(TrainEx(prob.ds, base, 1, overrides + p, kRepeats, prob.fids.data(), nullptr, nullptr, ref.h.data(), &z,
+                        nullptr, spec_indices + p), 0) << FLC_GetLastError();
+      for (int32_t i = 0; i < kRows; ++i) want_oof[i] += z[i];
+      for (int k = 0; k < kRepeats * kFolds; ++k) {
+        const std::vector<double> one = Predict(ref.h[k], prob.X);
+        for (int32_t i = 0; i < kRows; ++i) want[k][i] += one[i];
+      }
+    }
+    prob.SetLabel(prob.y);
+    for (int32_t i = 0; i < kRows; ++i) EXPECT_NEAR(oof[static_cast<size_t>(i) * kFam + p], want_oof[i], 1e-9);
+    for (int k = 0; k < kRepeats * kFolds; ++k) {
+      const std::vector<double> have = Predict(got.h[p * kRepeats * kFolds + k], prob.X);
+      for (int32_t i = 0; i < kRows; ++i) EXPECT_NEAR(have[i], want[k][i], 1e-9);
+    }
+    for (int r = 0; r < kRepeats; ++r) {
+      EXPECT_EQ(calib[(p * kRepeats + r) * 2], 1.0);
+      EXPECT_EQ(calib[(p * kRepeats + r) * 2 + 1], 0.0);
+    }
+  }
+}
+
+TEST(EnsembleTargetTransform, ClipExcessChecksItsThreshold) {
+  const double y[2] = {3.0, -1e30};
+  double out[2] = {0.0, 0.0};
+  for (double bad : {0.0, -1.0, kInf, -kInf, kNaN, 1e-60}) {
+    EXPECT_EQ(FLC_EnsembleTransformTarget("clip_excess", &bad, 1, nullptr, 0, nullptr), -1) << bad;
+  }
+  const double two[2] = {1.0, 2.0};
+  EXPECT_EQ(FLC_EnsembleTransformTarget("clip_excess", two, 2, y, 2, out), -1);
+  const double huge = 1e300;  // above every float32 label: nothing is clipped
+  ASSERT_EQ(FLC_EnsembleTransformTarget("clip_excess", &huge, 1, y, 2, out), 0);
+  EXPECT_EQ(out[0], y[0]);
+  EXPECT_EQ(out[1], y[1]);
+
+  Problem prob;
+  const char* pair[1] = {"clip_excess"};
+  const double one[2] = {1.0, kNaN};
+  std::vector<double> oof;
+  std::vector<uint8_t> fids(prob.fids);
+  fids.back() = kFolds;  // in the last repeat
+  Boosters many(kRepeats * kFolds);
+  EXPECT_EQ(TrainEx(prob.ds, "objective=regression verbose=-1", 1, nullptr, kRepeats, fids.data(), pair, one,
+                    many.h.data(), &oof, nullptr, nullptr), -1);
+  EXPECT_EQ(TrainEx(prob.ds, "objective=regression verbose=-1", 1, nullptr, 1, nullptr, pair, one, many.h.data(), &oof,
+                    nullptr, nullptr), -1);
+  std::vector<float> negative(prob.w);
+  negative[3] = -1.0f;
+  std::vector<float> one_fold(prob.w);  // the models that hold out fold 0 would train on nothing
+  for (int32_t i = 0; i < kRows; ++i) one_fold[i] = prob.fids[i] == 0 ? 1.0f : 0.0f;
+  for (const std::vector<float>& w : {negative, one_fold}) {
+    if (FLC_DatasetSetField(prob.ds, "weight", w.data(), kRows, C_API_DTYPE_FLOAT32) != 0) continue;
+    EXPECT_EQ(TrainEx(prob.ds, "objective=regression verbose=-1", 1, nullptr, 1, prob.fids.data(), pair, one,
+                      many.h.data(), &oof, nullptr, nullptr), -1);
+  }
+  ASSERT_EQ(FLC_DatasetSetField(prob.ds, "weight", prob.w.data(), kRows, C_API_DTYPE_FLOAT32), 0);
+  for (const char* bad : {"objective=huber verbose=-1", "objective=regression linear_tree=true verbose=-1",
+                          "objective=regression nesterov=true verbose=-1"}) {
+    Boosters none(kFolds);
+    EXPECT_EQ(TrainEx(prob.ds, bad, 1, nullptr, 1, prob.fids.data(), pair, one, none.h.data(), &oof, nullptr, nullptr),
+              -1) << bad;
+    EXPECT_EQ(prob.Label(), prob.y);
+  }
+}

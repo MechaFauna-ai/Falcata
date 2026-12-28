@@ -127,6 +127,7 @@ The zoo spans genuinely distinct tree inductive biases natively inside Falcata:
   - When `|skewness| > 1.5` (`n_rows >= 30`), C++ (`FLC_EnsembleSkewedRegressionFamilies`) appends a robust `gbdt_huber` (`objective="huber"`) family trained on the shared `Dataset` via `FLC_EnsembleTrainFoldMembers` and merged directly into the single flat `Booster`.
   - When `y_min >= 0` and `skewness > 1.0`, C++ appends `log1p`-target GBDT families (`gbdt_log1p`, plus `gbdt_log1p_deep` in `standard`/`automl` and `et_gbdt_log1p` in `automl`) whose out-of-fold predictions are inverted back to original scale via leak-free C++ CV-clean Duan's smearing (`FLC_ComputeDuanSmearing`: `exp(clip(z)) * smearing - 1`) before `nn_ridge` blending. If the selector assigns weight `0` to all `log1p` families, `to_booster()` exports one flat native `Booster`; if any `log1p` family survives selection, `to_booster()`, `predict()`, and `compress("auto")` compile and evaluate the hybrid natively in C++ `CompositeBoosting` (`FLCC` v2; set `skewed_target=False` to force a flat single-GBDT export).
 - **Robust target transforms (`ModelSpec.target_transform="asinh"` / `"clip"`)**: opt-in regression candidates for signed heavy-tailed targets; no preset adds them. See [Robust Target Transforms](#robust-target-transforms).
+- **Clipped target plus excess (`ModelSpec.target_transform="clip_excess"`)**: an opt-in regression candidate that sums a model of the clipped target and a model of the rest; no preset adds it. See [Clipped Target Plus Excess](#clipped-target-plus-excess).
 - **Signed magnitude candidate (`ModelSpec.signed_magnitude`)**: an opt-in two-model regression candidate for signed targets; no preset adds it. See [Signed Magnitude Candidate](#signed-magnitude-candidate).
 - **Core GBDT spectrum**: shallow stumps through deep/wide regularized trees and slow-learning-rate bagged GBDTs
 - **Extra-Trees GBDT (`extra_trees=True`)**: stateless Philox randomized split thresholds
@@ -227,6 +228,40 @@ row policies (`rows=`, `tomek=`);
 `fit()` raises an error if they are.
 
 **Backends**: CPU, CUDA, and Metal.
+
+### Clipped Target Plus Excess
+
+`"clip"` keeps the ordinary moves of a heavy-tailed target and gives up on the size of the large ones.
+`"clip_excess"` learns the large moves too, with trees of their own:
+
+| Model | Objective | Target |
+| --- | --- | --- |
+| Clipped | `regression` | `a = min(max(y, -c), c)` |
+| Excess | `regression` | `y - a`, which is 0 for every row with `abs(y) <= c` |
+
+```python
+spec = flc.ModelSpec("clip_excess", {"num_leaves": 31}, target_transform="clip_excess", target_transform_params={"threshold": 3.0})
+```
+
+The candidate predicts the sum of the two models. Because `E[y | X] = E[a | X] + E[y - a | X]` for any fixed `c`, the sum is
+already in target units and needs no calibration. It can beat one model when different features drive the small and the large
+moves. In synthetic tests with early stopping it did so on such a target, and was no better than a plain family on a
+Gaussian one. Use early stopping or enough rounds when you compare: with few rounds the pair looks better than it is, because
+it has twice the trees of one model. Keep raw-target families next to it and let the selector decide.
+
+- **Threshold.** `c` must be finite and `> 0`. It is never estimated from the data; choose it from domain knowledge or from
+  training rows only.
+- **Training.** Both models use the same folds, row weights, features, tree settings and seeds, and all rows, including those
+  without excess. Each gets the full `num_boost_round` and stops early on its own target.
+- **Scoring.** The out-of-fold prediction is the sum of both, scored on the original `y`.
+- **Cost.** Training time and tree counts in `ens.family_stats_` cover both models. A time limit never leaves half a pair: a
+  repeat counts only when both models are done.
+- **Storage.** Each fold's pair is stored as one ordinary regression booster with the trees of both, so merging,
+  `to_booster()`, saving, `compress()`, SHAP and single-row prediction need nothing extra.
+- **Limits.** The same as for `"asinh"` and `"clip"`. `ens.family_stats_[i]["target_calibration"]` is always `(1.0, 0.0)`.
+
+**Backends**: CPU and CUDA. `device_type="metal"` trains both models with the same Metal trainer as `"clip"`, but this has not
+been checked on a Mac yet.
 
 ### Signed Magnitude Candidate
 

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -22,7 +23,8 @@ EnsembleTargetTransform::Kind KindFromName(const std::string& name) {
   if (name.empty() || name == "none") return Kind::kNone;
   if (name == "asinh") return Kind::kAsinh;
   if (name == "clip") return Kind::kClip;
-  Log::Fatal("Unknown target transform '%s' (expected 'asinh' or 'clip')", name.c_str());
+  if (name == "clip_excess") return Kind::kClipExcess;
+  Log::Fatal("Unknown target transform '%s' (expected 'asinh', 'clip' or 'clip_excess')", name.c_str());
   return Kind::kNone;
 }
 
@@ -31,6 +33,7 @@ EnsembleTargetTransform::Kind KindFromName(const std::string& name) {
 int EnsembleTargetTransform::NumParams(const char* name) {
   switch (KindFromName(name == nullptr ? "" : name)) {
     case Kind::kAsinh:
+    case Kind::kClipExcess:
       return 1;
     case Kind::kClip:
       return 2;
@@ -61,6 +64,15 @@ EnsembleTargetTransform EnsembleTargetTransform::Parse(const char* name, const d
     if (!std::isfinite(t.lo) || !std::isfinite(t.hi) || t.lo >= t.hi) {
       Log::Fatal("Target transform 'clip' needs finite bounds with lo < hi, got lo=%g hi=%g", t.lo, t.hi);
     }
+  } else if (t.kind == Kind::kClipExcess) {
+    const double threshold = params[0];
+    // labels are float32: a threshold in the same precision keeps the two parts adding up to the label
+    t.hi = static_cast<double>(static_cast<label_t>(
+        std::min(threshold, static_cast<double>(std::numeric_limits<label_t>::max()))));
+    t.lo = -t.hi;
+    if (!std::isfinite(threshold) || !(t.hi > 0.0)) {
+      Log::Fatal("Target transform 'clip_excess' needs a finite float32 threshold > 0, got %g", threshold);
+    }
   }
   return t;
 }
@@ -76,7 +88,10 @@ double EnsembleTargetTransform::Apply(double y) const {
       return std::copysign(std::log(std::fabs(y)) - std::log(scale) + std::log(2.0), y);
     }
     case Kind::kClip:
+    case Kind::kClipExcess:
       return std::min(std::max(y, lo), hi);
+    case Kind::kExcess:
+      return y - std::min(std::max(y, lo), hi);
     default:
       return y;
   }

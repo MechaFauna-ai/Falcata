@@ -107,13 +107,17 @@ class ModelSpec:
         Drop majority-class Tomek-link endpoints from this family's training rows
         (see :func:`falcata.find_tomek_links`).
     target_transform : str, optional
-        Optional target transform for regression: ``"log1p"``, ``"asinh"`` or ``"clip"``.
+        Optional target transform for regression: ``"log1p"``, ``"asinh"``, ``"clip"``
+        or ``"clip_excess"``.
         ``"asinh"`` fits ``asinh(y / scale)`` and ``"clip"`` fits ``min(max(y, lo), hi)``, both with
         L2 trees and for targets of any sign. Their predictions are not inverted. They are calibrated
         linearly against the original target on the out-of-fold rows of the other folds, so the
         selector, the merged model and :meth:`DiverseEnsemble.predict` all work in original units.
+        ``"clip_excess"`` trains two models per fold, on ``a = min(max(y, -c), c)`` and on ``y - a``,
+        and uses their sum as one candidate without calibration.
     target_transform_params : dict, optional
-        Required parameters: ``{"scale": s}`` for ``"asinh"`` and ``{"lo": a, "hi": b}`` for ``"clip"``.
+        Required parameters: ``{"scale": s}`` for ``"asinh"``, ``{"lo": a, "hi": b}`` for ``"clip"``
+        and ``{"threshold": c}`` for ``"clip_excess"``.
     sparse_pruned : bool
         Mask out constant/trivial and ultra-sparse features (missing rate >=
         ``sparse_missing_threshold``) for this family only via native C++
@@ -170,14 +174,19 @@ class ModelSpec:
 
 
 # Parameters of the calibrated target transforms, in the order the C API expects them.
-_TARGET_TRANSFORM_PARAM_NAMES: Dict[str, Tuple[str, ...]] = {"asinh": ("scale",), "clip": ("lo", "hi")}
+_TARGET_TRANSFORM_PARAM_NAMES: Dict[str, Tuple[str, ...]] = {
+    "asinh": ("scale",),
+    "clip": ("lo", "hi"),
+    "clip_excess": ("threshold",),
+}
 
 
 def _target_transform_values(spec: ModelSpec) -> List[float]:
     """Return the transform parameters of ``spec`` in C API order, checked by ``FLC_EnsembleTransformTarget``."""
     if spec.target_transform not in (None, "log1p", *_TARGET_TRANSFORM_PARAM_NAMES):
         raise ValueError(
-            f"ModelSpec.target_transform must be None or 'log1p', 'asinh' or 'clip', got {spec.target_transform!r}"
+            f"ModelSpec.target_transform must be None or 'log1p', 'asinh', 'clip' or 'clip_excess', "
+            f"got {spec.target_transform!r}"
         )
     names = _TARGET_TRANSFORM_PARAM_NAMES.get(spec.target_transform or "", ())
     given = dict(spec.target_transform_params or {})

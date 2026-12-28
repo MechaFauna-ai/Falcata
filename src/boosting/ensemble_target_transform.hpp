@@ -20,22 +20,34 @@ namespace Falcata {
  * transformed prediction is a signal that TargetCalibration maps linearly onto the original target.
  */
 struct EnsembleTargetTransform {
-  enum class Kind : int { kNone = 0, kAsinh = 1, kClip = 2 };
+  /*!
+   * \brief kClipExcess names a pair of L2 models whose sum predicts y: one for kClip, one for kExcess.
+   * kExcess is only made by ClipExcessPart, not by Parse.
+   */
+  enum class Kind : int { kNone = 0, kAsinh = 1, kClip = 2, kClipExcess = 3, kExcess = 4 };
   Kind kind = Kind::kNone;
   double scale = 1.0;  // kAsinh: asinh(y / scale)
-  double lo = 0.0;     // kClip: min(max(y, lo), hi)
+  double lo = 0.0;     // kClip and kClipExcess: min(max(y, lo), hi); kExcess: the rest, y - min(max(y, lo), hi)
   double hi = 0.0;
 
   /*!
    * \brief Parse and validate a transform; calls Log::Fatal on an unknown name or bad parameters.
-   * \param name nullptr, "" or "none" (no parameters), "asinh" (scale) or "clip" (lo, hi)
+   * \param name nullptr, "" or "none" (no parameters), "asinh" (scale), "clip" (lo, hi) or "clip_excess" (threshold)
    */
   static EnsembleTargetTransform Parse(const char* name, const double* params, int num_params);
 
   /*! \brief Number of parameters the named transform takes; Log::Fatal on an unknown name. */
   static int NumParams(const char* name);
 
+  /*! \brief Transformed target; for kClipExcess the target of its first model, the clipped part. */
   double Apply(double y) const;
+
+  /*! \brief Target of the first (kClip) or second (kExcess) model of a kClipExcess pair. */
+  EnsembleTargetTransform ClipExcessPart(bool excess) const {
+    EnsembleTargetTransform part = *this;
+    part.kind = excess ? Kind::kExcess : Kind::kClip;
+    return part;
+  }
 
   bool operator==(const EnsembleTargetTransform& o) const {
     return kind == o.kind && scale == o.scale && lo == o.lo && hi == o.hi;

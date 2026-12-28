@@ -150,6 +150,10 @@ GroupTrainResult TrainEnsembleGroup(
  * must not be used by another thread meanwhile. OOF predictions and the returned models are in
  * original target units: see GroupTrainConfig::calibration_target. The remaining time budget is
  * split evenly over the transforms that are still to be trained.
+ *
+ * A kClipExcess family trains two models per fold, on the clipped target and on the excess. Each pair is
+ * returned as one model with the trees of both, so it needs no calibration (its line is 1, 0), and its
+ * training time and tree counts cover both.
  */
 GroupTrainResult TrainTransformedEnsembleGroup(
     Dataset* train_data,

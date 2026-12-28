@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <unordered_map>
@@ -1668,6 +1669,162 @@ class ScopedTransformedLabels {
   bool changed_ = false;
 };
 
+/*!
+ * \brief Train families on the clipped target and on the excess, and return one summed model per repeat and fold.
+ *
+ * Each repeat trains both parts before the next one starts, so a time limit never leaves half a pair.
+ */
+GroupTrainResult TrainClipExcessGroup(
+    ScopedTransformedLabels* labels,
+    const EnsembleTargetTransform& transform,
+    const Dataset* train_data,
+    const std::vector<const Dataset*>& nested,
+    const std::vector<uint8_t>& repeat_use_nested,
+    const std::vector<GroupFamilySpec>& families,
+    const uint8_t* repeated_fold_ids,
+    int64_t num_data,
+    const GroupTrainConfig& cfg) {
+  if (cfg.num_class != 1) {
+    Log::Fatal("FLC_EnsembleTrainGroupEx: a target transform needs num_class == 1");
+  }
+  CHECK_NOTNULL(repeated_fold_ids);
+  // each call below checks one repeat only, and a time limit can skip the later ones
+  ValidateFoldIds(repeated_fold_ids, cfg.n_repeats, num_data, cfg.nfold);
+  if (const label_t* weights = train_data->metadata().weights()) {
+    // the same rules as for calibrated transforms
+    for (int rep = 0; rep < cfg.n_repeats; ++rep) {
+      const uint8_t* fold_ids = repeated_fold_ids + static_cast<size_t>(rep) * static_cast<size_t>(num_data);
+      std::vector<uint8_t> has_weight(256, 0u);
+      for (int64_t i = 0; i < num_data; ++i) {
+        if (weights[i] < 0.0f) {
+          Log::Fatal("Target transform 'clip_excess' needs weights >= 0, got %g at row %" PRId64,
+                     static_cast<double>(weights[i]), i);
+        }
+        if (weights[i] > 0.0f) has_weight[fold_ids[i]] = 1u;
+      }
+      const auto num_weighted = std::count(has_weight.begin(), has_weight.end(), 1u);
+      for (int f = 0; f < cfg.nfold; ++f) {
+        if (num_weighted - has_weight[static_cast<size_t>(f)] == 0) {
+          Log::Fatal("Target transform 'clip_excess': the rows outside fold %d have zero total weight", f);
+        }
+      }
+    }
+  }
+  const auto t_start = std::chrono::steady_clock::now();
+  auto remaining = [&]() {
+    return cfg.time_limit_sec - std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+  };
+  const bool has_limit = cfg.time_limit_sec > 0.0;
+  const size_t M = families.size();
+  const size_t n = static_cast<size_t>(num_data);
+  const size_t nfold = static_cast<size_t>(cfg.nfold);
+
+  GroupTrainResult result;
+  result.family_models.resize(M);
+  result.family_best_iterations.resize(M);
+  result.family_stats.resize(M);
+  result.duan_params.resize(M);
+  result.target_calibrations.resize(M);
+  result.oof_predictions.assign(n * M, 0.0);
+  std::vector<uint8_t> usable(M, 1u);  // families whose pairs are complete so far
+
+  GroupTrainConfig part_cfg = cfg;
+  part_cfg.n_repeats = 1;
+  for (int rep = 0; rep < cfg.n_repeats; ++rep) {
+    if (has_limit && rep > 0 && remaining() < cfg.min_repeat_remaining_sec) {
+      result.time_limit_reached = true;
+      break;
+    }
+    std::vector<uint8_t> use_nested;
+    if (!nested.empty() && !repeat_use_nested.empty()) {
+      use_nested.push_back(repeat_use_nested[static_cast<size_t>(rep)]);
+    }
+    // the offset ComputeMemberSeed gives a repeat; seeds are cut to 32 bits there too
+    part_cfg.base_seed_offset = static_cast<int>(static_cast<int64_t>(cfg.base_seed_offset) + rep * 10007LL);
+    GroupTrainResult parts[2];
+    std::vector<GroupFamilyStats> stats(M);
+    std::vector<uint8_t> complete(M, 1u);
+    auto count = [](const std::vector<uint8_t>& flags) { return std::count(flags.begin(), flags.end(), 1u); };
+    for (int k = 0; k < 2 && count(complete) > 0; ++k) {
+      labels->Apply(transform.ClipExcessPart(/*excess=*/k == 1));
+      if (has_limit) {
+        part_cfg.time_limit_sec = std::max(1e-3, remaining() / static_cast<double>(2 - k));
+      }
+      parts[k] = TrainEnsembleGroup(
+          train_data, nested, use_nested, families, repeated_fold_ids + static_cast<size_t>(rep) * n, num_data,
+          /*tomek_keep=*/nullptr, /*tomek_exempt=*/nullptr, /*num_tomek_masks=*/0, /*tomek_x=*/nullptr,
+          /*tomek_num_features=*/0, /*tomek_device_type=*/0, /*y_log=*/nullptr, part_cfg);
+      result.time_limit_reached = result.time_limit_reached || parts[k].time_limit_reached;
+      for (size_t p = 0; p < M; ++p) {
+        GroupFamilyStats& dst = stats[p];
+        const GroupFamilyStats& src = parts[k].family_stats[p];
+        dst.train_s += src.train_s;
+        dst.peak_vram_mb = std::max(dst.peak_vram_mb, src.peak_vram_mb);
+        const auto& models = parts[k].family_models[p];
+        int64_t num_trees = 0;
+        for (const auto& m : models) num_trees += (m != nullptr) ? m->NumberOfTotalModel() : 0;
+        dst.trees_trained += std::max(src.trees_trained, num_trees);  // the batched trainer leaves out constant trees
+        bool ok = models.size() == nfold &&
+                  std::all_of(models.begin(), models.end(), [](const std::unique_ptr<Boosting>& m) {
+                    return m != nullptr && m->NumberOfTotalModel() > 0;
+                  });
+        for (size_t i = 0; ok && i < n; ++i) ok = std::isfinite(parts[k].oof_predictions[i * M + p]);
+        if (!ok) complete[p] = 0u;
+      }
+    }
+    // As for other groups, the first repeat keeps the families it finished; a later one counts for all of them or none.
+    if (rep == 0) {
+      usable = complete;
+    } else if (complete != usable) {
+      break;
+    }
+    if (count(usable) == 0) {
+      break;
+    }
+    result.batch_wall_s += parts[0].batch_wall_s + parts[1].batch_wall_s;
+    for (size_t p = 0; p < M; ++p) {
+      if (usable[p] == 0u) continue;
+      result.family_stats[p].train_s += stats[p].train_s;
+      result.family_stats[p].trees_trained += stats[p].trees_trained;
+      result.family_stats[p].peak_vram_mb = std::max(result.family_stats[p].peak_vram_mb, stats[p].peak_vram_mb);
+      for (size_t f = 0; f < nfold; ++f) {
+        std::vector<const GBDT*> pair;
+        std::vector<int> best;
+        std::vector<int> used;
+        for (const GroupTrainResult& part : parts) {
+          pair.push_back(dynamic_cast<const GBDT*>(part.family_models[p][f].get()));
+          if (pair.back() == nullptr) {
+            Log::Fatal("FLC_EnsembleTrainGroupEx: a target transform needs GBDT models");
+          }
+          const int total = pair.back()->NumberOfTotalModel();
+          const int best_iter = part.family_best_iterations[p][f];
+          best.push_back(best_iter > 0 ? std::min(best_iter, total) : total);
+          // the mean of a forest depends on the number of trees, so only its best ones can enter a sum
+          used.push_back(pair.back()->average_output() ? best.back() : total);
+        }
+        std::unique_ptr<GBDT> sum = GBDT::BuildMergedEnsemble(pair, {1.0, 1.0}, /*strided_members=*/false, used,
+                                                              /*intercept=*/0.0);
+        // Like any other fold model, the sum keeps the trees after its best iteration, here those of both models.
+        sum->RotateIterations(best[0], used[0], used[0] + best[1]);
+        result.family_stats[p].effective_trees += best[0] + best[1];
+        result.family_best_iterations[p].push_back(best[0] + best[1]);
+        result.family_models[p].push_back(std::move(sum));
+      }
+      result.target_calibrations[p].push_back(TargetCalibration{1.0, 0.0});
+      for (size_t i = p; i < n * M; i += M) {
+        result.oof_predictions[i] += parts[0].oof_predictions[i] + parts[1].oof_predictions[i];
+      }
+    }
+    ++result.completed_reps;
+  }
+  for (size_t i = 0; i < n * M; ++i) {
+    result.oof_predictions[i] = (result.completed_reps > 0 && usable[i % M] != 0u)
+                                    ? result.oof_predictions[i] / static_cast<double>(result.completed_reps)
+                                    : std::numeric_limits<double>::quiet_NaN();
+  }
+  return result;
+}
+
 }  // namespace
 
 GroupTrainResult TrainTransformedEnsembleGroup(
@@ -1772,8 +1929,10 @@ GroupTrainResult TrainTransformedEnsembleGroup(
     if (transform.kind == EnsembleTargetTransform::Kind::kNone) {
       labels.Restore();
     } else {
-      labels.Apply(transform);
-      part_cfg.calibration_target = y_original.data();
+      if (transform.kind != EnsembleTargetTransform::Kind::kClipExcess) {
+        labels.Apply(transform);
+        part_cfg.calibration_target = y_original.data();
+      }
       // All of these families use L2; one spelling keeps the trainer from seeing a changed objective.
       ParamMap part_base = base_map;
       part_base["objective"] = "regression";
@@ -1791,10 +1950,14 @@ GroupTrainResult TrainTransformedEnsembleGroup(
       }
       part_cfg.time_limit_sec = std::max(1e-3, remaining() / static_cast<double>(parts.size() - g));
     }
-    GroupTrainResult sub = TrainEnsembleGroup(
-        train_data, nested, repeat_use_nested, part_families, repeated_fold_ids, num_data,
-        /*tomek_keep=*/nullptr, /*tomek_exempt=*/nullptr, /*num_tomek_masks=*/0, /*tomek_x=*/nullptr,
-        /*tomek_num_features=*/0, /*tomek_device_type=*/0, /*y_log=*/nullptr, part_cfg);
+    GroupTrainResult sub =
+        transform.kind == EnsembleTargetTransform::Kind::kClipExcess
+            ? TrainClipExcessGroup(&labels, transform, train_data, nested, repeat_use_nested, part_families,
+                                   repeated_fold_ids, num_data, part_cfg)
+            : TrainEnsembleGroup(
+                  train_data, nested, repeat_use_nested, part_families, repeated_fold_ids, num_data,
+                  /*tomek_keep=*/nullptr, /*tomek_exempt=*/nullptr, /*num_tomek_masks=*/0, /*tomek_x=*/nullptr,
+                  /*tomek_num_features=*/0, /*tomek_device_type=*/0, /*y_log=*/nullptr, part_cfg);
     const size_t C = static_cast<size_t>(std::max(1, cfg.num_class));
     for (size_t k = 0; k < part.size(); ++k) {
       const size_t p = part[k];
