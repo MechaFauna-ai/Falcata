@@ -810,7 +810,7 @@ int FLC_OptimizeBinaryThreshold(
   API_END();
 }
 
-int FLC_EnsembleSelectAndMergeEx(
+int FLC_EnsembleSelectAndMergeEx2(
     const double* oof_raw,
     const double* y,
     const double* sample_weight,
@@ -833,6 +833,8 @@ int FLC_EnsembleSelectAndMergeEx(
     int num_members,
     int num_threads,
     int soft_labels,
+    int regression_guard,
+    int allow_non_finite,
     double* out_weights,
     double* out_intercept,
     double* out_best_alpha,
@@ -878,7 +880,18 @@ int FLC_EnsembleSelectAndMergeEx(
   const size_t N = static_cast<size_t>(n_rows);
   const int nthreads = Falcata::detail::EffectiveSelectorThreads(num_threads);
   // Validate finite OOF/labels and finite non-negative sample weights across ALL selector methods.
-  Falcata::detail::ValidateSelectorInputs(oof_raw, y, sample_weight, n_rows, M, nthreads, "FLC_EnsembleSelectAndMerge");
+  // When allow_non_finite != 0, best/mean/prob_mean/top_k/rank_mean skip the OOF finiteness gate
+  // and binary nn_ridge/nn_ridge_simplex map infinite margins to probabilities 0/1 before ridge
+  // validates its probability matrix.
+  const bool tolerant = (allow_non_finite != 0) &&
+                        (method_kind <= 3 || method_kind == 7 || method_kind == 8 || method_kind == 16);
+  if (tolerant) {
+    Falcata::detail::ValidateSelectorInputs(nullptr, y, sample_weight, n_rows, 0, nthreads,
+                                            "FLC_EnsembleSelectAndMerge");
+  } else {
+    Falcata::detail::ValidateSelectorInputs(oof_raw, y, sample_weight, n_rows, M, nthreads,
+                                            "FLC_EnsembleSelectAndMerge");
+  }
   if (soft) {
     for (int64_t i = 0; i < n_rows; ++i) {
       if (y[i] < 0.0 || y[i] > 1.0) {
@@ -898,7 +911,7 @@ int FLC_EnsembleSelectAndMergeEx(
   if (!bin && num_members > 0 && member_handles != nullptr && member_family_ids != nullptr) {
     any_link_family = Falcata::ConvertLinkFamilies("FLC_EnsembleSelectAndMerge", oof_raw, n_rows, n_families,
                                                    member_handles, member_family_ids, num_members, &scaled_buf,
-                                                   &fam_has_link);
+                                                   &fam_has_link, /*allow_non_finite=*/tolerant);
     if (any_link_family) {
       X_raw = scaled_buf.data();
     }
@@ -924,7 +937,7 @@ int FLC_EnsembleSelectAndMergeEx(
   std::vector<double> X_active_buf;
   const double* X_sel = X_raw;
   int n_sel = n_families;
-  if (!bin && M >= 2 && method_kind != 1) {
+  if (regression_guard != 0 && !bin && M >= 2 && method_kind != 1) {
     bool has_pos_w = false;
     double y_min = 0.0, y_max = 0.0;
     for (int64_t i = 0; i < n_rows; ++i) {
@@ -946,7 +959,7 @@ int FLC_EnsembleSelectAndMergeEx(
         if (sample_weight != nullptr && sample_weight[i] <= 0.0) continue;
         const double* row = X_raw + static_cast<size_t>(i) * M;
         for (size_t j = 0; j < M; ++j) {
-          if (is_safe[j] && (row[j] < safe_lo || row[j] > safe_hi)) {
+          if (is_safe[j] && !(row[j] >= safe_lo && row[j] <= safe_hi)) {
             is_safe[j] = 0;
           }
         }
@@ -996,7 +1009,8 @@ int FLC_EnsembleSelectAndMergeEx(
         sum_w += wi;
       }
       const double mean_l = (sum_w > 0.0) ? (sum_l / sum_w) : 0.0;
-      losses[static_cast<size_t>(j)] = bin ? mean_l : std::sqrt(std::max(0.0, mean_l));
+      // Not std::max(0.0, mean_l): that would turn a NaN loss into the best one.
+      losses[static_cast<size_t>(j)] = bin ? mean_l : std::sqrt(mean_l);
     }
     return losses;
   };
@@ -1007,7 +1021,15 @@ int FLC_EnsembleSelectAndMergeEx(
   if (method_kind == 0) {
     // best
     const auto sl = compute_single_losses();
+    // Reject NaN losses before std::min_element so ordinary < satisfies strict weak ordering.
+    const bool any_nan = std::any_of(sl.begin(), sl.end(), [](double v) { return std::isnan(v); });
+    if (any_nan) {
+      Log::Fatal("FLC_EnsembleSelectAndMerge: cannot pick the best family, a loss is not finite");
+    }
     const size_t best_j = static_cast<size_t>(std::min_element(sl.begin(), sl.end()) - sl.begin());
+    if (!std::isfinite(sl[best_j])) {
+      Log::Fatal("FLC_EnsembleSelectAndMerge: cannot pick the best family, a loss is not finite");
+    }
     w_sel[best_j] = 1.0;
   } else if (method_kind == 1) {
     // mean
@@ -1022,8 +1044,14 @@ int FLC_EnsembleSelectAndMergeEx(
     const int k_use = std::max(1, std::min(top_k > 0 ? top_k : 5, n_sel));
     std::vector<size_t> order(Ms);
     std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&sl](size_t a, size_t b) { return sl[a] < sl[b]; });
+    // NaN losses come last.
+    std::stable_sort(order.begin(), order.end(), [&sl](size_t a, size_t b) {
+      return std::isnan(sl[b]) ? !std::isnan(sl[a]) : sl[a] < sl[b];
+    });
     for (int t = 0; t < k_use; ++t) {
+      if (k_use < n_sel && !std::isfinite(sl[order[static_cast<size_t>(t)]])) {
+        Log::Fatal("FLC_EnsembleSelectAndMerge: cannot pick the top %d families, too few have a finite loss", k_use);
+      }
       w_sel[order[static_cast<size_t>(t)]] = 1.0 / static_cast<double>(k_use);
     }
   } else if (method_kind >= 4 && method_kind <= 6) {
@@ -1180,7 +1208,8 @@ int FLC_EnsembleSelectAndMergeEx(
               const double pj = (z >= 0.0) ? (1.0 / (1.0 + std::exp(-z))) : (std::exp(z) / (1.0 + std::exp(z)));
               acc += pj * w[j];
             }
-            const double p = std::min(1.0 - 1e-15, std::max(1e-15, acc));
+            // std::min and std::max would turn a NaN into a probability.
+            const double p = std::isnan(acc) ? acc : std::min(1.0 - 1e-15, std::max(1e-15, acc));
             oof_comb[static_cast<size_t>(i)] = p;
             if (need_probs) oof_probs[static_cast<size_t>(i)] = p;
             const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
@@ -1217,13 +1246,22 @@ int FLC_EnsembleSelectAndMergeEx(
       }
     }
     const double mean_oof = (sum_w_eval > 0.0) ? (sum_loss / sum_w_eval) : 0.0;
-    oof_metric = bin ? mean_oof : std::sqrt(std::max(0.0, mean_oof));
+    oof_metric = bin ? mean_oof : std::sqrt(mean_oof);
   }
 
   if (need_probs) {
-    Falcata::OptimizeBinaryThreshold(
-        oof_probs.data(), y, sample_weight, n_rows, threshold_metric, threshold_beta,
-        out_threshold_stats + 0, out_threshold_stats + 1, out_threshold_stats + 2, out_threshold_stats + 3);
+    const bool probs_finite =
+        !tolerant || std::all_of(oof_probs.begin(), oof_probs.end(), [](double v) { return std::isfinite(v); });
+    if (probs_finite) {
+      Falcata::OptimizeBinaryThreshold(
+          oof_probs.data(), y, sample_weight, n_rows, threshold_metric, threshold_beta,
+          out_threshold_stats + 0, out_threshold_stats + 1, out_threshold_stats + 2, out_threshold_stats + 3);
+    } else {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      for (int t = 0; t < 4; ++t) {
+        out_threshold_stats[t] = qnan;
+      }
+    }
   }
 
   // Optional single-launch pruned Booster compilation (raw additive space only).
@@ -1343,6 +1381,44 @@ int FLC_EnsembleSelectAndMergeEx(
   API_END();
 }
 
+int FLC_EnsembleSelectAndMergeEx(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int num_threads,
+    int soft_labels,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster) {
+  return FLC_EnsembleSelectAndMergeEx2(
+      oof_raw, y, sample_weight, fold_ids, n_rows, n_families, is_binary, sigmoid, method_kind, alphas, num_alphas,
+      top_k, caruana_steps, fit_intercept, threshold_metric, threshold_beta, member_handles, member_family_ids,
+      member_num_iterations, num_members, num_threads, soft_labels, /*regression_guard=*/1,
+      /*allow_non_finite=*/0, out_weights, out_intercept, out_best_alpha, out_oof_loss, out_pred_space,
+      out_threshold_stats, out_merged_booster);
+}
+
 int FLC_EnsembleSelectAndMerge(
     const double* oof_raw,
     const double* y,
@@ -1372,11 +1448,12 @@ int FLC_EnsembleSelectAndMerge(
     int* out_pred_space,
     double* out_threshold_stats,
     BoosterHandle* out_merged_booster) {
-  return FLC_EnsembleSelectAndMergeEx(
+  return FLC_EnsembleSelectAndMergeEx2(
       oof_raw, y, sample_weight, fold_ids, n_rows, n_families, is_binary, sigmoid, method_kind, alphas, num_alphas,
       top_k, caruana_steps, fit_intercept, threshold_metric, threshold_beta, member_handles, member_family_ids,
-      member_num_iterations, num_members, num_threads, /*soft_labels=*/0, out_weights, out_intercept, out_best_alpha,
-      out_oof_loss, out_pred_space, out_threshold_stats, out_merged_booster);
+      member_num_iterations, num_members, num_threads, /*soft_labels=*/0, /*regression_guard=*/1,
+      /*allow_non_finite=*/0, out_weights, out_intercept, out_best_alpha, out_oof_loss, out_pred_space,
+      out_threshold_stats, out_merged_booster);
 }
 
 int FLC_BoosterCreateCompositeAdditive(BoosterHandle primary_handle,

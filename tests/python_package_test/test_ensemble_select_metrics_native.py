@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 import falcata as flc
-from falcata.ensemble import eval_oof_loss, interleave_by_archetype, rank_normalize_cols
+from falcata.basic import FalcataError
+from falcata.ensemble import eval_oof_loss, interleave_by_archetype, rank_normalize_cols, select_and_merge_ensemble
 
 
 def test_rank_normalize_cols_edge_cases_and_validation():
@@ -149,3 +150,64 @@ def test_select_ensemble_weights_rank_mean_exact_ties_and_top_k_clamping():
     res_all = flc.select_ensemble_weights(X8, y8, task="regression", method="top_k", top_k=sys.maxsize)
     assert res_all.n_selected == 8
     np.testing.assert_allclose(res_all.weights, np.full(8, 1.0 / 8.0), atol=1e-14)
+
+
+def test_select_ensemble_weights_forwards_guard_and_non_finite_switches():
+    """select_ensemble_weights forwards regression_guard=False and allow_non_finite=True to C++."""
+    # Extreme regression prediction outside [y_min - 1.5*span, y_max + 1.5*span]:
+    # direct wrapper keeps it (regression_guard=False), default native wrapper drops it.
+    y_reg = np.array([-1.0, 1.0, -1.0, 1.0], dtype=np.float64)
+    X_guard = np.array([[100.0, 0.0], [1.0, 0.0], [-1.0, 0.0], [1.0, 0.0]], dtype=np.float64)
+    res_direct = flc.select_ensemble_weights(X_guard, y_reg, task="regression", method="top_k", top_k=2)
+    np.testing.assert_allclose(res_direct.weights, np.array([0.5, 0.5]), atol=1e-15)
+    res_guarded = select_and_merge_ensemble(X_guard, y_reg, task="regression", method="top_k", top_k=2)
+    np.testing.assert_allclose(res_guarded["weights"], np.array([0.0, 1.0]), atol=1e-15)
+
+    # Infinite binary margins: direct wrapper maps +/-inf to 0/1 (allow_non_finite=True),
+    # default native wrapper rejects non-finite OOF predictions.
+    y_bin = np.array([0.0, 1.0, 0.0, 1.0], dtype=np.float64)
+    X_inf = np.array([[-np.inf, 1.0, 0.0], [np.inf, -1.0, 0.0], [-2.0, 1.0, 0.0], [2.0, -1.0, 0.0]], dtype=np.float64)
+    res_inf = flc.select_ensemble_weights(X_inf, y_bin, task="binary", method="nn_ridge")
+    assert np.isfinite(res_inf.oof_metric)
+    assert np.all(np.isfinite(res_inf.weights))
+    with pytest.raises(FalcataError, match="finite"):
+        select_and_merge_ensemble(X_inf, y_bin, task="binary", method="nn_ridge")
+
+    # Link-family regression member with NaN raw OOF: allow_non_finite=True allows top_k=1 to pick finite sibling,
+    # while allow_non_finite=False rejects it cleanly.
+    rng = np.random.default_rng(19)
+    X_tr = rng.normal(size=(40, 3)).astype(np.float32)
+    y_pos = np.exp(0.3 * X_tr[:, 0] + 0.5).astype(np.float64)
+    ds = flc.Dataset(X_tr, label=y_pos)
+    bp = {"num_leaves": 4, "verbosity": -1, "num_threads": 2, "deterministic": True}
+    b_pois = flc.train({**bp, "objective": "poisson"}, ds, num_boost_round=3)
+    b_l2 = flc.train({**bp, "objective": "regression"}, ds, num_boost_round=3)
+    oof_link = np.column_stack([b_pois.predict(X_tr, raw_score=True), b_l2.predict(X_tr, raw_score=True)])
+    oof_link[0, 0] = np.nan
+    with pytest.raises(FalcataError, match="finite"):
+        select_and_merge_ensemble(
+            oof_link,
+            y_pos,
+            task="regression",
+            method="top_k",
+            top_k=1,
+            member_boosters=[b_pois, b_l2],
+            member_family_ids=[0, 1],
+            merge=False,
+            regression_guard=False,
+            allow_non_finite=False,
+        )
+    res_link_tol = select_and_merge_ensemble(
+        oof_link,
+        y_pos,
+        task="regression",
+        method="top_k",
+        top_k=1,
+        member_boosters=[b_pois, b_l2],
+        member_family_ids=[0, 1],
+        merge=False,
+        regression_guard=False,
+        allow_non_finite=True,
+    )
+    np.testing.assert_allclose(res_link_tol["weights"], np.array([0.0, 1.0]), atol=1e-15)
+    assert np.isfinite(res_link_tol["oof_metric"])

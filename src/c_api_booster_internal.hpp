@@ -657,7 +657,8 @@ class Booster {
  */
 inline bool ConvertLinkFamilies(const char* caller, const double* oof, int64_t n_rows, int n_families,
                                 void* const* member_handles, const int* member_family_ids, int num_members,
-                                std::vector<double>* converted, std::vector<uint8_t>* has_link) {
+                                std::vector<double>* converted, std::vector<uint8_t>* has_link,
+                                bool allow_non_finite = false) {
   const size_t N = static_cast<size_t>(n_rows);
   const size_t M = static_cast<size_t>(n_families);
   std::vector<const Booster*> fam_rep(M, nullptr);
@@ -690,7 +691,7 @@ inline bool ConvertLinkFamilies(const char* caller, const double* oof, int64_t n
     }
     fam_rep[j]->ConvertOutputScores(n_rows, col_in.data(), col_out.data());
     for (size_t i = 0; i < N; ++i) {
-      if (!std::isfinite(col_in[i]) || !std::isfinite(col_out[i])) {
+      if (!allow_non_finite && (!std::isfinite(col_in[i]) || !std::isfinite(col_out[i]))) {
         Log::Fatal("%s: OOF at row %zu, family %zu is non-finite: raw score %g, converted %g", caller, i, j, col_in[i],
                    col_out[i]);
       }

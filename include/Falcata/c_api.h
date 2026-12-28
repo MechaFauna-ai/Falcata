@@ -2751,6 +2751,93 @@ FALCATA_C_EXPORT int FLC_EnsembleSelectAndMergeEx(
     BoosterHandle* out_merged_booster);
 
 /*!
+ * \brief Extended ``FLC_EnsembleSelectAndMergeEx`` with switches for the regression extrapolation guard
+ *        and non-finite prediction handling.
+ * \param oof_raw Row-major ``(n_rows, n_families)`` raw-margin OOF matrix
+ * \param y Length-``n_rows`` target vector
+ * \param sample_weight Optional length-``n_rows`` non-negative sample weights (nullable)
+ * \param fold_ids Optional length-``n_rows`` uint8 CV fold IDs (nullable)
+ * \param n_rows Number of rows (> 0)
+ * \param n_families Number of candidate families (> 0)
+ * \param is_binary Non-zero for binary classification, 0 for regression
+ * \param sigmoid Binary sigmoid scaling factor (> 0; defaults to 1.0)
+ * \param method_kind 0=best, 1=mean, 2=prob_mean, 3=top_k, 4=caruana, 5=caruana_auc, 6=caruana_pr_auc,
+ *                    7=nn_ridge, 8=nn_ridge_simplex, 9=nn_logistic, 10=nn_logistic_simplex,
+ *                    11=caruana_pr_auc_calibrated, 12=caruana_auc_calibrated, 13=pr_auc_blend, 14=auc_blend,
+ *                    15=roc_auc_optimal, 16=rank_mean
+ * \param alphas Optional length-``num_alphas`` regularization grid (nullable for default grid)
+ * \param num_alphas Number of alpha candidates (0 uses default grid)
+ * \param top_k Number of top families for ``method_kind == 3``
+ * \param caruana_steps Greedy selection steps for ``method_kind`` in ``[4, 6]`` and ``[11, 15]``
+ * \param fit_intercept Non-zero to fit an additive intercept term
+ * \param threshold_metric -1=skip, 0=F1, 1=F-beta, 2=Youden-J, 3=MCC (binary non-rank methods only; skipped for ``method_kind == 16``)
+ * \param threshold_beta Positive beta parameter for F-beta threshold optimization
+ * \param member_handles Optional length-``num_members`` array of trained Booster handles to merge
+ * \param member_family_ids Optional length-``num_members`` family index ``[0, n_families)`` per member
+ * \param member_num_iterations Optional length-``num_members`` tree caps (<= 0 uses all trees; nullable)
+ * \param num_members Number of trained member boosters (0 skips merge)
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param soft_labels 0: a label > 0 is the positive class; non-zero: labels are probabilities in [0, 1]
+ * \param regression_guard Non-zero (matches ``FLC_EnsembleSelectAndMergeEx``): in regression, every method
+ *                         other than ``mean`` drops candidates whose positive-weight predictions leave
+ *                         ``[y_min - 1.5 * span, y_max + 1.5 * span]`` (including non-finite predictions)
+ *                         whenever at least one candidate remains inside. Zero disables the guard so every
+ *                         candidate participates.
+ * \param allow_non_finite Zero (matches ``FLC_EnsembleSelectAndMergeEx``): every OOF prediction must be finite.
+ *                         Non-zero: allows NaN or infinite OOF predictions where a method can still produce
+ *                         weights (``mean``, ``prob_mean``, and ``rank_mean`` return uniform weights even with
+ *                         NaN or infinite losses; ``best`` fails if any candidate has a NaN loss or if the
+ *                         winning loss is non-finite, even when another candidate is finite; ``top_k`` sorts
+ *                         NaN losses last and fails only when selecting fewer than all remaining candidates
+ *                         and a selected candidate's loss is non-finite—when ``top_k`` selects all remaining
+ *                         candidates, it returns uniform weights and ``out_oof_loss`` may be NaN or infinite;
+ *                         binary ``nn_ridge`` / ``nn_ridge_simplex`` map infinite margins to probabilities
+ *                         0 and 1; if threshold optimization is requested and combined OOF probabilities are
+ *                         non-finite, ``out_threshold_stats`` is filled with NaN). ``y`` and ``sample_weight``
+ *                         must still be finite.
+ * \param[out] out_weights Pre-allocated length-``n_families`` array receiving fitted family weights
+ * \param[out] out_intercept Optional output receiving fitted intercept
+ * \param[out] out_best_alpha Optional output receiving selected alpha (NaN if non-CV method)
+ * \param[out] out_oof_loss Optional output receiving combined OOF metric (RMSE, binary logloss, or ``1 - ROC-AUC`` for ``rank_mean``)
+ * \param[out] out_pred_space Optional output: 0=raw (additive margin/regression), 1=prob (probability space), 2=rank (rank-normalized diagnostic space)
+ * \param[out] out_threshold_stats Optional 4-double buffer ``[threshold, score, precision, recall]`` (filled with NaN when ``method_kind == 16``)
+ * \param[out] out_merged_booster Optional output merged Booster handle (set to nullptr when not raw space)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleSelectAndMergeEx2(
+    const double* oof_raw,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_families,
+    int is_binary,
+    double sigmoid,
+    int method_kind,
+    const double* alphas,
+    int num_alphas,
+    int top_k,
+    int caruana_steps,
+    int fit_intercept,
+    int threshold_metric,
+    double threshold_beta,
+    const BoosterHandle* member_handles,
+    const int* member_family_ids,
+    const int* member_num_iterations,
+    int num_members,
+    int num_threads,
+    int soft_labels,
+    int regression_guard,
+    int allow_non_finite,
+    double* out_weights,
+    double* out_intercept,
+    double* out_best_alpha,
+    double* out_oof_loss,
+    int* out_pred_space,
+    double* out_threshold_stats,
+    BoosterHandle* out_merged_booster);
+
+/*!
  * \brief Regression ensemble weights chosen by the weighted Pearson correlation over all rows pooled.
  *
  * Unlike the squared-error selectors of ``FLC_EnsembleSelectAndMerge``, this does not depend on the units of the

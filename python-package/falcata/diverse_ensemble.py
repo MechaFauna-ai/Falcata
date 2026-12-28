@@ -1959,11 +1959,10 @@ def select_ensemble_weights(
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
-    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMerge`` (``FLC_EnsembleSelectPearson`` for
-    ``"pearson_*"``). For regression
-    selectors other than ``"mean"``, candidate columns whose positive-weight OOF predictions
-    extrapolate beyond ``[y_min - 1.5 * span, y_max + 1.5 * span]`` are excluded whenever at least
-    one well-behaved candidate remains (matching :meth:`DiverseEnsemble.select`).
+    Delegates all selection methods natively to C++ ``FLC_EnsembleSelectAndMergeEx2`` (``FLC_EnsembleSelectPearson`` for
+    ``"pearson_*"``) with ``regression_guard=False`` and ``allow_non_finite=True`` (matching pre-#1166 direct-caller
+    semantics except that ``best`` refuses non-finite losses instead of returning a NaN winner, and ``rank_mean``
+    reports exact tie-aware losses; :meth:`DiverseEnsemble.select` keeps the regression guard enabled).
 
     Supported ``method`` values:
     - ``"best"``: keep single best candidate by OOF metric
@@ -1983,8 +1982,8 @@ def select_ensemble_weights(
       ``"auc_blend"``, ``"roc_auc_optimal"``: binary ranking + Platt calibration selectors
     - ``"pearson_best"``, ``"pearson_top_k"``, ``"pearson_blend"`` (regression only): the best candidate, equal weights
       for the ``top_k`` best, or the nonnegative blend with the highest weighted Pearson correlation over all rows.
-      Candidates are compared and averaged as standardized columns, so their scales do not matter, and the range check
-      above does not apply. For ``"pearson_blend"``, ``alphas`` holds values in ``[0, 1]`` that shrink the standardized
+      Candidates are compared and averaged as standardized columns, so their scales do not matter.
+      For ``"pearson_blend"``, ``alphas`` holds values in ``[0, 1]`` that shrink the standardized
       weights towards equal weights (default: no shrinkage); several values need ``fold_ids``. ``alpha`` is the value
       used. ``oof_metric`` is a correlation, so higher is better: held out by fold if ``fold_ids`` are given
 
@@ -2033,6 +2032,8 @@ def select_ensemble_weights(
         sample_weight=sw_arr,
         num_threads=num_threads,
         soft_labels=soft_labels,
+        regression_guard=False,
+        allow_non_finite=True,
     )
     return SelectionResult(
         method=method,

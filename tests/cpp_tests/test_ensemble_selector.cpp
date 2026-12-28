@@ -704,3 +704,180 @@ TEST(EnsembleSelector, SelectAndMergeRankMeanMethod16AndInterleaveByArchetype) {
   ASSERT_EQ(FLC_EnsembleInterleaveByArchetype(nullptr, nullptr, 0, nullptr), 0);
   EXPECT_NE(FLC_EnsembleInterleaveByArchetype(archs, nullptr, -1, order), 0);
 }
+
+TEST(EnsembleSelector, IdenticalFamiliesTieInSpecOrder) {
+  // Families: weak, good, identical good. Ties go to the earlier family in spec order.
+  const std::vector<double> y = {0.0, 1.0, 0.0, 1.0};
+  const std::vector<double> X = {5.0, -2.0, -2.0, 5.0, 2.0, 2.0, 5.0, -1.0, -1.0, 5.0, 1.0, 1.0};
+  for (const int task : {1, 0}) {
+    double w[3] = {};
+    double intercept = 0.0, alpha = 0.0, loss = 0.0;
+    int space = -1;
+    ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                  X.data(), y.data(), nullptr, nullptr, 4, 3, task, 1.0, /*best=*/0, nullptr, 0, 1, 50, 1, -1, 1.0,
+                  nullptr, nullptr, nullptr, 0, 1, /*soft_labels=*/0, /*regression_guard=*/0, /*allow_non_finite=*/0,
+                  w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+              0);
+    EXPECT_DOUBLE_EQ(w[1], 1.0);
+    EXPECT_DOUBLE_EQ(w[2], 0.0);
+    ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                  X.data(), y.data(), nullptr, nullptr, 4, 3, task, 1.0, /*top_k=*/3, nullptr, 0, 1, 50, 1, -1, 1.0,
+                  nullptr, nullptr, nullptr, 0, 1, /*soft_labels=*/0, /*regression_guard=*/0, /*allow_non_finite=*/0,
+                  w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+              0);
+    EXPECT_DOUBLE_EQ(w[1], 1.0);
+    EXPECT_DOUBLE_EQ(w[2], 0.0);
+  }
+}
+
+TEST(EnsembleSelector, NonFinitePredictionsAndRegressionGuardSwitch) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<double> y_bin = {0.0, 1.0, 0.0, 1.0};
+  const std::vector<double> y_reg = {-1.0, 1.0, -1.0, 1.0};
+  const std::vector<double> X_nan = {nan, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0, -1.0, -1.0};
+  const std::vector<double> X_inf = {-inf, 1.0, 0.0, inf, -1.0, 0.0, -2.0, 1.0, 0.0, 2.0, -1.0, 0.0};
+
+  double w[3] = {};
+  double intercept = 0.0, alpha = 0.0, loss = 0.0;
+  int space = -1;
+
+  // With allow_non_finite=0 (legacy FLC_EnsembleSelectAndMerge and FLC_EnsembleSelectAndMergeEx), non-finite fails.
+  EXPECT_NE(FLC_EnsembleSelectAndMerge(
+                X_nan.data(), y_bin.data(), nullptr, nullptr, 4, 3, 1, 1.0, /*mean=*/1, nullptr, 0, 1, 50, 1, -1, 1.0,
+                nullptr, nullptr, nullptr, 0, 1, w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_NE(FLC_EnsembleSelectAndMergeEx(
+                X_nan.data(), y_bin.data(), nullptr, nullptr, 4, 3, 1, 1.0, /*mean=*/1, nullptr, 0, 1, 50, 1, -1, 1.0,
+                nullptr, nullptr, nullptr, 0, 1, /*soft_labels=*/0,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+
+  // With allow_non_finite=1, mean / prob_mean / rank_mean return uniform weights even with NaN/inf.
+  // When threshold_metric >= 0 and combined OOF probabilities are non-finite, threshold stats are filled with NaN.
+  for (const int method : {1, 2, 16}) {
+    double thr_stats[4] = {1.0, 1.0, 1.0, 1.0};
+    ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                  X_nan.data(), y_bin.data(), nullptr, nullptr, 4, 3, 1, 1.0, method, nullptr, 0, 1, 50, 1, 0, 1.0,
+                  nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                  w, &intercept, &alpha, &loss, &space, thr_stats, nullptr),
+              0);
+    for (int j = 0; j < 3; ++j) {
+      EXPECT_DOUBLE_EQ(w[j], 1.0 / 3.0);
+    }
+    for (int t = 0; t < 4; ++t) {
+      EXPECT_TRUE(std::isnan(thr_stats[t]));
+    }
+  }
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_nan.data(), y_reg.data(), nullptr, nullptr, 4, 3, 0, 1.0, /*mean=*/1, nullptr, 0, 1, 50, 1, -1, 1.0,
+                nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  for (int j = 0; j < 3; ++j) {
+    EXPECT_DOUBLE_EQ(w[j], 1.0 / 3.0);
+  }
+
+  // best refuses NaN losses before comparing candidates (strict weak ordering), even when
+  // distinct finite losses exist alongside a NaN loss.
+  EXPECT_NE(FLC_EnsembleSelectAndMergeEx2(
+                X_nan.data(), y_bin.data(), nullptr, nullptr, 4, 3, 1, 1.0, /*best=*/0, nullptr, 0, 1, 50, 1, -1, 1.0,
+                nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  const std::vector<double> y_mixed = {0.0, 1.0};
+  const std::vector<double> X_mixed = {0.0, nan, 1.0, 1.0, 1.0, 1.0};  // losses: [0, NaN, sqrt(0.5)]
+  EXPECT_NE(FLC_EnsembleSelectAndMergeEx2(
+                X_mixed.data(), y_mixed.data(), nullptr, nullptr, 2, 3, 0, 1.0, /*best=*/0, nullptr, 0, 1, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  // top_k skips NaN when selecting fewer than all candidates, and returns uniform weights when taking all.
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_nan.data(), y_reg.data(), nullptr, nullptr, 4, 3, 0, 1.0, /*top_k=*/3, nullptr, 0, 1, 50, 1, -1, 1.0,
+                nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_DOUBLE_EQ(w[0], 0.0);
+  EXPECT_TRUE(std::isfinite(loss));
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_mixed.data(), y_mixed.data(), nullptr, nullptr, 2, 3, 0, 1.0, /*top_k=*/3, nullptr, 0, 3, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  for (int j = 0; j < 3; ++j) {
+    EXPECT_DOUBLE_EQ(w[j], 1.0 / 3.0);
+  }
+  EXPECT_TRUE(std::isnan(loss));
+
+  // Finite inputs whose squared residuals overflow to +inf must still be rejected by top_k (< n_sel) and best.
+  const std::vector<double> X_ovf = {0.0, 1e200, 2e200, 1.0, 1e200, 2e200};
+  EXPECT_NE(FLC_EnsembleSelectAndMergeEx2(
+                X_ovf.data(), y_mixed.data(), nullptr, nullptr, 2, 3, 0, 1.0, /*top_k=*/3, nullptr, 0, 2, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  const std::vector<double> X_all_ovf = {1e200, 2e200, 1e200, 2e200};
+  double w2[2] = {};
+  EXPECT_NE(FLC_EnsembleSelectAndMergeEx2(
+                X_all_ovf.data(), y_mixed.data(), nullptr, nullptr, 2, 2, 0, 1.0, /*best=*/0, nullptr, 0, 1, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w2, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+
+  // Binary nn_ridge maps +/-inf margins to probabilities 0/1 when allow_non_finite=1, but still rejects NaN.
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_inf.data(), y_bin.data(), nullptr, nullptr, 4, 3, 1, 1.0, /*nn_ridge=*/7, nullptr, 0, 1, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_TRUE(std::isfinite(loss));
+  EXPECT_NE(FLC_EnsembleSelectAndMergeEx2(
+                X_nan.data(), y_bin.data(), nullptr, nullptr, 4, 3, 1, 1.0, /*nn_ridge=*/7, nullptr, 0, 1, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+
+  // Soft labels combined with allow_non_finite=1.
+  const std::vector<double> y_soft = {0.2, 0.8, 0.3, 0.7};
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_inf.data(), y_soft.data(), nullptr, nullptr, 4, 3, 1, 1.0, /*nn_ridge=*/7, nullptr, 0, 1, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, /*soft_labels=*/1, 0, /*allow_non_finite=*/1,
+                w, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_TRUE(std::isfinite(loss));
+
+  // Regression guard switch: family 0 is exact except row 0 at 100.0 (outside [y_min - 1.5*span, y_max + 1.5*span]).
+  const std::vector<double> X_guard = {
+      100.0, 0.0,
+      1.0,   0.0,
+      -1.0,  0.0,
+      1.0,   0.0,
+  };
+  double wg[2] = {};
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_guard.data(), y_reg.data(), nullptr, nullptr, 4, 2, 0, 1.0, /*top_k=*/3, nullptr, 0, 2, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, /*regression_guard=*/1, 0,
+                wg, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_DOUBLE_EQ(wg[0], 0.0);
+  EXPECT_DOUBLE_EQ(wg[1], 1.0);
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_guard.data(), y_reg.data(), nullptr, nullptr, 4, 2, 0, 1.0, /*top_k=*/3, nullptr, 0, 2, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, /*regression_guard=*/0, 0,
+                wg, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_DOUBLE_EQ(wg[0], 0.5);
+  EXPECT_DOUBLE_EQ(wg[1], 0.5);
+
+  // Both switches enabled: NaN is NOT treated as safe by the regression guard.
+  const std::vector<double> X_out_nan = {4.0, nan, 4.0, 0.0};
+  ASSERT_EQ(FLC_EnsembleSelectAndMergeEx2(
+                X_out_nan.data(), y_mixed.data(), nullptr, nullptr, 2, 2, 0, 1.0, /*top_k=*/3, nullptr, 0, 1, 50, 1, -1,
+                1.0, nullptr, nullptr, nullptr, 0, 1, 0, /*regression_guard=*/1, /*allow_non_finite=*/1,
+                wg, &intercept, &alpha, &loss, &space, nullptr, nullptr),
+            0);
+  EXPECT_DOUBLE_EQ(wg[0], 1.0);
+  EXPECT_DOUBLE_EQ(wg[1], 0.0);
+  EXPECT_TRUE(std::isfinite(loss));
+}
