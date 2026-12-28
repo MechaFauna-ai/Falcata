@@ -4304,6 +4304,11 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
       LabelMetadata().label_missing() == nullptr ? root_cnt : LabelledRows(row_hess, root_idx, root_cnt);
   const bool all_rows_labelled = root_labelled == root_cnt;
 
+  // The Hessians stay integers for the leaf-wise search, which multiplies its sums by this scale (0: they are real).
+  // The oblivious and era searches read real Hessians.
+  const bool keep_int_hess =
+      config_->era_split_mode == std::string("none") && config_->tree_growth != std::string("oblivious");
+  double quant_hess_scale = 0.0;
   quant_hessian_ridge_ = 0.0;
   next_quant_ef_slot_ = -1;
   if (!IsCUDATreeLearner() && config_->use_quantized_grad && num_data_ > 0) {
@@ -4316,7 +4321,6 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
         !plan.varying_hessian && share_state_->is_constant_hessian &&
         train_data_->metadata().weights() == nullptr;
     const size_t stride = static_cast<size_t>(num_data_);
-    const bool keep_int_hess = (config_->era_split_mode == std::string("none"));
     cpu_quant_gradients_.resize(static_cast<size_t>(num_planes) * stride);
     cpu_quant_hessians_.resize(stride);
     for (int k = 0; k < num_planes; ++k) {
@@ -4332,6 +4336,9 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
           (k == 0) ? cpu_quant_hessians_.data() : nullptr,
           /*ef_slot_id=*/k,
           /*dequantize_hess=*/!keep_int_hess);
+    }
+    if (keep_int_hess) {
+      quant_hess_scale = cpu_quantizer_->last_hess_dequant();
     }
     sketch_grad = cpu_quant_gradients_.data();
     shared_hess = cpu_quant_hessians_.data();
@@ -4394,10 +4401,6 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   const int num_threads = OMP_NUM_THREADS();
   const double eff_lambda_l2 = config_->lambda_l2 + quant_hessian_ridge_;
   const double eps = static_cast<double>(kEpsilon);
-  const double quant_hess_scale =
-      (!IsCUDATreeLearner() && config_->use_quantized_grad && num_data_ > 0 && cpu_quantizer_ != nullptr)
-          ? cpu_quantizer_->last_hess_dequant()
-          : 0.0;
 
   // Per-leaf state and histogram pool (one slab per splittable leaf, freed once unsplittable).
   std::vector<std::vector<double>> leaf_hists(static_cast<size_t>(max_leaves));
