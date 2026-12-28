@@ -7,6 +7,7 @@
 
 #include <Falcata/meta.h>
 #include <Falcata/pointwise_loss.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
@@ -23,6 +24,8 @@ struct OOBLossInputs {
   PointwiseLoss loss;
   /*! \brief column-major, [target * num_data + row], as score */
   const label_t* label = nullptr;
+  /*! \brief Metadata::label_missing: these labels are left out of the loss and of its weight */
+  const uint32_t* label_missing = nullptr;
   const label_t* weight = nullptr;
   const double* score = nullptr;
   data_size_t num_data = 0;
@@ -44,14 +47,15 @@ struct OOBLossInputs {
   }
 };
 
-/*! \brief The weighted loss of the left-out rows of each target, and their total weight. Fixed chunks added in order:
+/*! \brief The weighted loss of the left-out rows of each target, and their total weight per target. Fixed chunks added in order:
  *  the sums do not depend on the number of threads. */
-inline void MeasureOOBLoss(const OOBLossInputs& in, std::vector<double>* loss_sums, double* weight_sum) {
+inline void MeasureOOBLoss(const OOBLossInputs& in, std::vector<double>* loss_sums,
+                           std::vector<double>* weight_sums) {
   constexpr data_size_t kChunk = 4096;
   const int num_targets = static_cast<int>(in.targets.size());
   const int num_chunks = static_cast<int>((static_cast<int64_t>(in.num_rows) + kChunk - 1) / kChunk);
   std::vector<double> chunk_loss(static_cast<size_t>(num_targets) * num_chunks, 0.0);
-  std::vector<double> chunk_weight(num_chunks, 0.0);
+  std::vector<double> chunk_weight(static_cast<size_t>(num_targets) * num_chunks, 0.0);
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) collapse(2)
   for (int k = 0; k < num_targets; ++k) {
     for (int chunk = 0; chunk < num_chunks; ++chunk) {
@@ -62,6 +66,9 @@ inline void MeasureOOBLoss(const OOBLossInputs& in, std::vector<double>* loss_su
       double weight = 0.0;
       for (data_size_t i = chunk * kChunk; i < end; ++i) {
         const data_size_t row = in.rows[i];
+        if (IsLabelMissing(in.label_missing, offset + row)) {
+          continue;
+        }
         const double label = in.label[offset + row];
         const double w = OOBLossInputs::RowWeight(in.weight == nullptr ? 1.0 : in.weight[row], label,
                                                   in.positive_factor, in.negative_factor);
@@ -73,20 +80,16 @@ inline void MeasureOOBLoss(const OOBLossInputs& in, std::vector<double>* loss_su
         weight += w;
       }
       chunk_loss[static_cast<size_t>(k) * num_chunks + chunk] = loss;
-      if (k == 0) {
-        chunk_weight[chunk] = weight;
-      }
+      chunk_weight[static_cast<size_t>(k) * num_chunks + chunk] = weight;
     }
   }
   loss_sums->assign(num_targets, 0.0);
+  weight_sums->assign(num_targets, 0.0);
   for (int k = 0; k < num_targets; ++k) {
     for (int chunk = 0; chunk < num_chunks; ++chunk) {
       (*loss_sums)[k] += chunk_loss[static_cast<size_t>(k) * num_chunks + chunk];
+      (*weight_sums)[k] += chunk_weight[static_cast<size_t>(k) * num_chunks + chunk];
     }
-  }
-  *weight_sum = 0.0;
-  for (int chunk = 0; chunk < num_chunks; ++chunk) {
-    *weight_sum += chunk_weight[chunk];
   }
 }
 

@@ -38,6 +38,7 @@ namespace Falcata {
 
 namespace vector_leaf_cpu {
 class VectorHistogramBuilder;
+struct VectorLeafPlan;
 }  // namespace vector_leaf_cpu
 
 using json11_internal_lightgbm::Json;
@@ -304,6 +305,15 @@ class SerialTreeLearner: public TreeLearner {
   double GetParentOutput(const Tree* tree, const LeafSplits* leaf_splits) const;
 
  protected:
+  /*! \brief Vector leaves whose targets miss labels in different rows: say once what sketching does about it */
+  void ReportSketchWithMissingLabels(bool random_projection);
+  bool reported_masked_sketch_ = false;
+
+  /*! \brief The labels behind the gradients */
+  const Metadata& LabelMetadata() const {
+    return label_metadata_ != nullptr ? *label_metadata_ : train_data_->metadata();
+  }
+
   /*! \brief Refit: sets each leaf's output from the refit rows' per-leaf gradient and hessian sums (hessian sums
    *  include the kEpsilon start) and row counts, decayed toward the old output. With path_smooth, node outputs
    *  are rebuilt top-down from the same sums, as training smooths them. Shared by the CPU and CUDA learners. */
@@ -567,6 +577,8 @@ class SerialTreeLearner: public TreeLearner {
   int next_quant_ef_slot_ = -1;
   double quant_hessian_ridge_ = 0.0;
 
+  /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
+  int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;
   void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false);
   double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact) const;
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,

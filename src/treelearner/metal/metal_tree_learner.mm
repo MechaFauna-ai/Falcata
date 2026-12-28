@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <queue>
 #include <unordered_map>
@@ -7435,6 +7436,12 @@ void MetalTreeLearner::RenewTreeOutputForClass(
         bool alpha_ok = true;
         if (is_q) {
           alpha_val = static_cast<double>(static_cast<score_t>(config_->alpha));
+        } else if (is_mq && LabelMetadata().label_missing() != nullptr) {
+          alpha_ok = false;  // the kernel does not know about missing labels: the objective renews on the host
+          static std::once_flag warn_once;
+          std::call_once(warn_once, []() {
+            Log::Warning("Metal multi_quantile leaf renewal with missing (NaN) labels runs on the CPU.");
+          });
         } else if (is_mq) {
           if (class_id >= 0 && class_id < static_cast<int>(config_->quantile_alpha.size())) {
             alpha_val = config_->quantile_alpha[static_cast<size_t>(class_id)];

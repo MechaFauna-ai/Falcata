@@ -93,9 +93,7 @@ def test_one_active_target_matches_scalar_training(mode, device):
     if device == "cpu" and mode.get("bagging_fraction", 1.0) <= 0.5:
         mode = {**mode, "bagging_fraction": 0.55}  # scalar CPU training copies smaller bags, and adds in another order
     vector = lgb.train(_params(device, 2, **mode), lgb.Dataset(X, Y), 12)
-    # a vector-leaf forest starts from the averages; dart starts from zero
-    scalar_params = _scalar_params(device, "regression", boost_from_average=mode["boosting"] == "rf", **mode)
-    scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0]), 12)
+    scalar = lgb.train(_scalar_params(device, "regression", **mode), lgb.Dataset(X, Y[:, 0]), 12)
     prediction = vector.predict(X)
     np.testing.assert_allclose(prediction[:, 0], scalar.predict(X), rtol=1e-6, atol=1e-6)
     np.testing.assert_array_equal(prediction[:, 1], 0.0)

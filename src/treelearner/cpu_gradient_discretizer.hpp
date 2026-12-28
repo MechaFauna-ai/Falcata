@@ -556,6 +556,7 @@ class CpuGradientDiscretizer {
 
   int effective_quant_bins() const { return num_grad_quant_bins_; }
   bool is_fixedpoint() const { return fixedpoint_; }
+  int num_ef_slots() const { return ef_num_slots_; }
   double last_hess_dequant() const { return last_hess_dequant_; }
 
  private:

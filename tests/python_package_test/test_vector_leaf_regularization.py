@@ -92,18 +92,20 @@ DEFAULTS = {
 
 
 def _output(g, h, l2, count, parent, p):
-    out = -np.sign(g) * np.maximum(np.abs(g) - p["lambda_l1"], 0.0) / (h + l2)
+    labelled = np.broadcast_to(np.asarray(h) > 0, np.shape(g))  # h may be one Hessian per target: 0 = no label
+    out = -np.sign(g) * np.maximum(np.abs(g) - p["lambda_l1"], 0.0) / np.where(labelled, h + l2, 1.0)
     if p["max_delta_step"] > 0:
         out = np.clip(out, -p["max_delta_step"], p["max_delta_step"])
     if p["path_smooth"] > EPS:
         weight = count / p["path_smooth"]
-        out = out * weight / (weight + 1) + parent / (weight + 1)
-    return out
+        return np.where(labelled, out * weight / (weight + 1) + parent / (weight + 1), parent)
+    return np.where(labelled, out, 0.0)
 
 
 def _gain_at(g, h, l2, out, p):
     shrunk = np.sign(g) * np.maximum(np.abs(g) - p["lambda_l1"], 0.0)
-    return float(np.sum(-(2.0 * shrunk * out + (h + l2) * out * out)))
+    gains = np.where(np.asarray(h) > 0, -(2.0 * shrunk * out + (h + l2) * out * out), 0.0)
+    return float(np.sum(gains if p.get("target_weights") is None else gains * p["target_weights"]))
 
 
 def _gain(g, h, l2, count, parent, p):
@@ -149,10 +151,11 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
                 yield x == c, p["lambda_l2"]
         return
     stats = []
+    planes = grad if p.get("target_weights") is None else grad * np.sqrt(p["target_weights"])  # as they are searched
     for c in cats:
         rows = x == c
         if rows.sum() >= p["cat_smooth"]:
-            stats.append((grad[rows].sum() / (hess[rows].sum() + p["cat_smooth"]), c, int(rows.sum())))
+            stats.append((planes[rows].sum() / (hess[rows].sum() + p["cat_smooth"]), c, int(rows.sum())))
     stats.sort(key=lambda s: s[0])
     limit = min(len(stats), p["max_cat_threshold"], (len(stats) + 1) // 2)
     drawn = _extra_draw(p["extra_seed"], key, feature, limit - 1) if p["extra_trees"] else None
@@ -171,9 +174,10 @@ def _candidates(x, bins, is_cat, grad, hess, feature, key, p):
                 yield np.isin(x, [s[1] for s in order[: i + 1]]), p["lambda_l2"] + p["cat_l2"]
 
 
-def _find_split(node, X, bins, cat, grad, hess, p):
+def _find_split(node, X, bins, cat, grad, hess, p, own):
     rows = node.rows
     G, H, n = grad[rows].sum(0), hess[rows].sum(), len(rows)
+    H_own = H if own is None else own[rows].sum(0)
     features = range(X.shape[1])
     if p["feature_fraction_bynode"] < 1.0:
         features = _node_features(p["feature_fraction_seed"], node.key, X.shape[1], p["feature_fraction_bynode"])
@@ -185,32 +189,35 @@ def _find_split(node, X, bins, cat, grad, hess, p):
             if min(nl, n - nl) < p["min_data_in_leaf"] or min(hl, H - hl) < p["min_sum_hessian_in_leaf"]:
                 continue
             gl = grad[rows][mask].sum(0)
+            hl, hr = (hl, H - hl) if own is None else (own[rows][mask].sum(0), own[rows][~mask].sum(0))
             if f in cat and p["path_smooth"] > EPS:
-                parent_gain = _gain_at(G, H, p["lambda_l2"], node.output, p)
+                parent_gain = _gain_at(G, H_own, p["lambda_l2"], node.output, p)
             else:
-                parent_gain = _gain(G, H, p["lambda_l2"], n, node.output, p)
-            gain = (
-                _gain(gl, hl, l2, nl, node.output, p) + _gain(G - gl, H - hl, l2, n - nl, node.output, p) - parent_gain
-            )
-            outputs = (_output(gl, hl, l2, nl, node.output, p), _output(G - gl, H - hl, l2, n - nl, node.output, p))
-            if p["max_delta_step"] > 0 and np.allclose(*outputs, rtol=1e-12, atol=0):
+                parent_gain = _gain(G, H_own, p["lambda_l2"], n, node.output, p)
+            gain = _gain(gl, hl, l2, nl, node.output, p) + _gain(G - gl, hr, l2, n - nl, node.output, p) - parent_gain
+            outputs = (_output(gl, hl, l2, nl, node.output, p), _output(G - gl, hr, l2, n - nl, node.output, p))
+            voters = slice(None) if p.get("target_weights") is None else np.asarray(p["target_weights"]) > 0
+            if p["max_delta_step"] > 0 and np.allclose(outputs[0][voters], outputs[1][voters], rtol=1e-12, atol=0):
                 continue  # everything at the cap: only rounding can make the gain positive
             if gain > p["min_gain_to_split"] and gain > node.gain * (1 + 1e-12):
                 node.gain = gain
                 node.split = (
                     mask,
                     _output(gl, hl, l2, nl, node.output, p),
-                    _output(G - gl, H - hl, l2, n - nl, node.output, p),
+                    _output(G - gl, hr, l2, n - nl, node.output, p),
                 )
 
 
-def grow_reference(X, bins, cat, grad, hess, tree_index, params):
-    """Return the root of the tree a vector-leaf learner must grow on (grad[n, T], shared hess[n])."""
+def grow_reference(X, bins, cat, grad, hess, tree_index, params, own=None):
+    """Return the root of the tree a vector-leaf learner must grow on (grad[n, T], shared hess[n]).
+
+    own[n, T]: with missing labels, the targets' own Hessians, for their gains and outputs; leaf limits use the shared.
+    """
     p = {**DEFAULTS, **params}
     G, H = grad.sum(0), hess.sum()
     root = _Node(np.arange(len(X)), _root_key(tree_index), 0, None)
-    root.output = _output(G, H, p["lambda_l2"], len(X), 0.0, {**p, "path_smooth": 0.0})
-    _find_split(root, X, bins, cat, grad, hess, p)
+    root.output = _output(G, H if own is None else own.sum(0), p["lambda_l2"], len(X), 0.0, {**p, "path_smooth": 0.0})
+    _find_split(root, X, bins, cat, grad, hess, p, own)
     leaves = [root]
     while len(leaves) < p["num_leaves"]:
         best = max(leaves, key=lambda leaf: leaf.gain)
@@ -223,7 +230,7 @@ def grow_reference(X, bins, cat, grad, hess, tree_index, params):
         leaves.remove(best)
         for child in (best.left, best.right):
             if (p["max_depth"] <= 0 or child.depth < p["max_depth"]) and len(child.rows) >= 2 * p["min_data_in_leaf"]:
-                _find_split(child, X, bins, cat, grad, hess, p)
+                _find_split(child, X, bins, cat, grad, hess, p, own)
             leaves.append(child)
 
     def prune(node):
@@ -371,6 +378,200 @@ def check_against_reference(device, seed, params, cat=(), nan=True, weighted=Fal
 @pytest.mark.parametrize("name", list(OPTIONS))
 def test_matches_brute_force_reference(name, growth, device):
     check_against_reference(device, 3, {**OPTIONS[name], **growth})
+
+
+WEIGHTS = [2.5, 0.3, 0.0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", list(OPTIONS))
+def test_target_weights_match_brute_force_reference(name, device):
+    """A weight multiplies its target's gain; the options keep acting on the target's own gradients and outputs."""
+    params = {**OPTIONS[name], "num_leaves": 9}
+    bst = check_against_reference(device, 3, {**params, "target_weights": WEIGHTS})
+    X, Y = make_data(3)
+    unweighted = train(device, X, Y, params)
+    assert bst.model_to_string().split("\nparameters:")[0] != unweighted.model_to_string().split("\nparameters:")[0]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["l1", "max_delta", "smooth", "all"])
+def test_target_weights_with_categorical_features(name, device):
+    # cat_l2=0: with target_weights the leaves are refitted, and the refit has no cat_l2
+    params = {**OPTIONS[name], "num_leaves": 9, "min_data_per_group": 10, "cat_l2": 0.0, "cat_smooth": 5.0}
+    check_against_reference(device, 5, {**params, "target_weights": WEIGHTS}, cat=(1, 3), num_cats=9)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["l1", "max_delta", "smooth"])
+def test_target_weights_follow_the_sketched_targets(name, device):
+    """top_k keeps the two targets with a weight, so each kept plane must use the weight of the target it holds."""
+    params = {**OPTIONS[name], "num_leaves": 9, "target_weights": [0.0, 3.0, 0.0, 0.4]}
+    sketch = {"sketch_method": "top_k", "sketch_outputs": 2}
+    check_against_reference(device, 19, {**params, **sketch}, num_targets=4)
+
+
+def _rows_below(node, leaf):
+    if "leaf_index" in node:
+        return np.flatnonzero(leaf == node["leaf_index"])
+    return np.concatenate([_rows_below(node["left_child"], leaf), _rows_below(node["right_child"], leaf)])
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weights", [None, WEIGHTS], ids=["unweighted", "weighted"])
+@pytest.mark.parametrize("name", ["l1", "smooth", "max_delta", "all"])
+@pytest.mark.parametrize("from_average", [False, True])
+def test_missing_labels_in_regularized_leaves(from_average, name, weights, device):
+    """Every target's leaf value comes from its own labels; without any in a leaf, path_smooth gives the parent's."""
+    X, Y = make_data(31, n=900)
+    rng = np.random.default_rng(31)
+    Y[rng.random(Y.shape) < 0.2] = np.nan
+    Y[np.nan_to_num(X[:, 0]) <= 5, 1] = np.nan
+    params = {**OPTIONS[name], "num_leaves": 14, "learning_rate": 1.0, "boost_from_average": from_average}
+    if weights is not None:
+        params["target_weights"] = weights
+    p = {**DEFAULTS, **params, "post_prune_gamma": 0.0}
+    bst = train(device, X, Y, params, rounds=1)
+    start = np.nanmean(Y, axis=0) if from_average else np.zeros(3)
+    labelled = ~np.isnan(Y)
+    grad = np.where(labelled, start - np.nan_to_num(Y), 0.0)
+    leaf = bst.predict(X, pred_leaf=True).reshape(-1)
+    expected = np.empty(Y.shape)
+    unlabelled_leaves = 0
+
+    def walk(node, parent):
+        nonlocal unlabelled_leaves
+        rows = _rows_below(node, leaf)
+        out = np.zeros(3)
+        for t in range(3):
+            count = int(labelled[rows, t].sum())
+            q = p if parent is not None else {**p, "path_smooth": 0.0}
+            above = 0.0 if parent is None else parent[t]
+            if count > 0:
+                out[t] = _output(grad[rows, t].sum(), count, p["lambda_l2"], count, above, q)
+            elif q["path_smooth"] > 0:
+                out[t] = above
+        if "leaf_index" in node:
+            unlabelled_leaves += int((labelled[rows].sum(0) == 0).any())
+            expected[rows] = start + out
+        else:
+            walk(node["left_child"], out)
+            walk(node["right_child"], out)
+
+    walk(bst.dump_model()["tree_info"][0]["tree_structure"], None)
+    assert leaves_per_tree(bst)[0] > 3
+    assert unlabelled_leaves > 0
+    np.testing.assert_allclose(bst.predict(X), expected, rtol=2e-5, atol=2e-5)
+
+
+def _check_masked_splits(device, X, Y, params):
+    """Check one tree against the brute-force search that scores every target with its own labelled rows.
+
+    Every split must reach the best gain for its rows, and the leaf with the best gain must be split first. (Partitions
+    with equal gains are common: a row without labels of the targets that gain can go to either side.)
+    """
+    bst = train(device, X, Y, params, rounds=1)
+    p = {**DEFAULTS, **params}
+    labelled = ~np.isnan(Y)
+    own = labelled.astype(np.float64)
+    hess = np.average(labelled, axis=1, weights=params.get("target_weights"))
+    bins = [{"values": np.unique(x[~np.isnan(x)]), "nan": bool(np.isnan(x).any())} for x in X.T]
+    grad = np.where(labelled, -np.nan_to_num(Y), 0.0)
+    leaf = bst.predict(X, pred_leaf=True).reshape(-1)
+    no_output = np.zeros(Y.shape[1])
+    split_gains, leaf_gains = {}, []
+
+    def gain_of(rows):
+        return _gain(grad[rows].sum(0), own[rows].sum(0), p["lambda_l2"], len(rows), no_output, p)
+
+    def walk(node, parent_split):
+        rows = _rows_below(node, leaf) if parent_split >= 0 else np.arange(len(X))
+        best = _Node(rows, 0, 0, no_output)
+        _find_split(best, X, bins, (), grad, hess, p, own)
+        if "left_child" not in node:
+            leaf_gains.append((parent_split, best.gain))
+            return
+        left, right = _rows_below(node["left_child"], leaf), _rows_below(node["right_child"], leaf)
+        gain = gain_of(left) + gain_of(right) - gain_of(rows)
+        np.testing.assert_allclose(gain, best.gain, rtol=1e-6, atol=1e-9)
+        split_gains[node["split_index"]] = gain
+        walk(node["left_child"], node["split_index"])
+        walk(node["right_child"], node["split_index"])
+
+    walk(bst.dump_model()["tree_info"][0]["tree_structure"], -1)
+    for parent_split, gain in leaf_gains:
+        later = [g for index, g in split_gains.items() if index > parent_split]
+        if len(leaf_gains) == params["num_leaves"]:
+            assert all(g >= gain * (1 - 1e-6) for g in later)
+        else:
+            assert gain == -np.inf  # nothing left to split
+    return len(leaf_gains)
+
+
+def _mask_by_feature(rng, X, Y):
+    """Remove labels at random, and those of some targets where a feature is small (or missing)."""
+    Y = Y.copy()
+    Y[rng.random(Y.shape) < rng.choice([0.0, 0.1, 0.3])] = np.nan
+    for t in range(1, Y.shape[1]):
+        if t == 1 or rng.random() < 0.5:
+            Y[np.nan_to_num(X[:, int(rng.integers(X.shape[1]))]) <= int(rng.integers(3, 9)), t] = np.nan
+    return Y
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("weights", [None, WEIGHTS], ids=["unweighted", "weighted"])
+@pytest.mark.parametrize("by_feature", [False, True])
+@pytest.mark.parametrize("name", ["plain", "l1", "max_delta"])
+def test_missing_labels_split_as_the_reference(name, by_feature, weights, device):
+    X, Y = make_data(43, n=900)
+    rng = np.random.default_rng(43)
+    Y = _mask_by_feature(rng, X, Y) if by_feature else np.where(rng.random(Y.shape) < 0.3, np.nan, Y)
+    params = {**OPTIONS.get(name, {}), "num_leaves": 9, "min_data_in_leaf": 0, "min_sum_hessian_in_leaf": 15.0}
+    if weights is not None:
+        params["target_weights"] = weights
+    assert _check_masked_splits(device, X, Y, params) >= 3
+
+
+def run_masked_case(device, seed):
+    rng = np.random.default_rng([seed, 1075])
+    num_targets = int(rng.integers(2, 7))
+    X, Y = make_data(seed + 1000, int(rng.choice([200, 700, 1500])), num_targets=num_targets, nan=bool(rng.integers(2)))
+    Y = _mask_by_feature(rng, X, Y)
+    params = {
+        **OPTIONS.get(str(rng.choice(["plain", "l1", "max_delta"])), {}),
+        "lambda_l2": float(rng.choice([0.0, 1.0, 10.0])),
+        "num_leaves": int(rng.integers(2, 16)),
+        "min_data_in_leaf": 0,
+        "min_sum_hessian_in_leaf": float(rng.choice([1.0123, 8.0123])),  # no sum of Hessians equals it
+    }
+    if rng.random() < 0.5:
+        weights = rng.choice([0.0, 0.1, 1.0, 4.0], size=num_targets)
+        weights[0] = 1.0
+        params["target_weights"] = weights.tolist()
+        kept = int((weights > 0).sum())
+        if 2 <= kept < num_targets and rng.random() < 0.7:  # the sketch then keeps exactly the targets with a weight
+            params.update(sketch_method=str(rng.choice(["top_k", "random_sample"])), sketch_outputs=kept)
+    _check_masked_splits(device, X, Y, params)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("seed", range(16))
+def test_random_masked_cases_split_as_the_reference(seed, device):
+    run_masked_case(device, seed)
+
+
+@pytest.mark.skipif(not IS_CUDA, reason="CUDA tests run only when TASK=cuda")
+@pytest.mark.parametrize("name", list(OPTIONS))
+@pytest.mark.parametrize("sketch", [{}, {"sketch_method": "top_k", "sketch_outputs": 2}], ids=["none", "top_k"])
+def test_cpu_and_cuda_agree_with_missing_labels_and_weights(name, sketch):
+    X, Y = make_data(47, n=1500, num_features=8, num_targets=4, cat=(2,), num_cats=9)
+    Y[np.random.default_rng(47).random(Y.shape) < 0.25] = np.nan
+    params = {**OPTIONS[name], **sketch, "num_leaves": 15, "min_data_per_group": 10, "boost_from_average": True}
+    params["target_weights"] = [1.0, 0.2, 3.0, 0.7]
+    cpu, cuda = (train(device, X, Y, params, rounds=5, cat=(2,)) for device in ("cpu", "cuda"))
+    assert max(leaves_per_tree(cpu)) > 3
+    assert_same_structure(cpu, cuda)
+    np.testing.assert_allclose(cpu.predict(X), cuda.predict(X), rtol=1e-5, atol=1e-6)
 
 
 @pytest.mark.parametrize("device", DEVICES)

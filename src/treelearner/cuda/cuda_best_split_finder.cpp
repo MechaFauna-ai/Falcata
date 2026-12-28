@@ -1589,8 +1589,8 @@ void CUDABestSplitFinder::FindBestSplitsForLeafVector(
   const CUDALeafSplitsStruct* larger_leaf_splits_planes,
   const int smaller_leaf_index,
   const int larger_leaf_index,
-  const data_size_t num_data_in_smaller_leaf,
-  const data_size_t num_data_in_larger_leaf,
+  data_size_t num_data_in_smaller_leaf,
+  data_size_t num_data_in_larger_leaf,
   const double sum_hessians_in_smaller_leaf,
   const double sum_hessians_in_larger_leaf,
   const bool smaller_leaf_below_max_depth,
@@ -1598,6 +1598,23 @@ void CUDABestSplitFinder::FindBestSplitsForLeafVector(
   const VectorQuantArgs& quant,
   const bool synchronize) {
   CHECK_GT(vec_num_targets_, 1);
+  if (vec_row_hessians_ != nullptr) {
+    CUDAHybridPairDescriptor desc{};
+    desc.smaller_struct = smaller_leaf_splits_planes;
+    desc.larger_struct = larger_leaf_splits_planes;
+    desc.smaller_leaf_index = smaller_leaf_index;
+    desc.larger_leaf_index = larger_leaf_index;
+    desc.num_data_in_smaller_leaf = num_data_in_smaller_leaf;
+    desc.num_data_in_larger_leaf = num_data_in_larger_leaf;
+    if (cuda_vec_count_desc_.Size() < 1) {
+      cuda_vec_count_desc_.Resize(1);
+    }
+    CopyFromHostToCUDADevice<CUDAHybridPairDescriptor>(cuda_vec_count_desc_.RawData(), &desc, 1, __FILE__, __LINE__);
+    LaunchCountLabelledRowsKernel(cuda_vec_count_desc_.RawData(), 1, nullptr);
+    CopyFromCUDADeviceToHost<CUDAHybridPairDescriptor>(&desc, cuda_vec_count_desc_.RawData(), 1, __FILE__, __LINE__);
+    num_data_in_smaller_leaf = desc.num_data_in_smaller_leaf;
+    num_data_in_larger_leaf = desc.num_data_in_larger_leaf;
+  }
   const bool is_smaller_leaf_valid = (num_data_in_smaller_leaf > min_data_in_leaf_ &&
     sum_hessians_in_smaller_leaf > min_sum_hessian_in_leaf_ &&
     smaller_leaf_below_max_depth);
@@ -1650,7 +1667,7 @@ void CUDABestSplitFinder::EnsureHybridLevelCapacity(const int num_pairs) {
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLevelVector(
-  const CUDAHybridPairDescriptor* pair_descs,
+  CUDAHybridPairDescriptor* pair_descs,
   const int num_pairs,
   const CUDALeafSplitsStruct* plane_slab,
   const VectorQuantArgs& quant,
@@ -1662,8 +1679,11 @@ void CUDABestSplitFinder::FindBestSplitsForLevelVector(
   EnsureHybridLevelCapacity(num_pairs);
   // order the batched find after the whole batched histogram phase of this level
   CUDASUCCESS_OR_FATAL(cudaStreamWaitEvent(cuda_streams_[0], hist_subtract_done_events_[0], 0));
+  if (vec_row_hessians_ != nullptr) {
+    LaunchCountLabelledRowsKernel(pair_descs, num_pairs, cuda_streams_[0]);
+  }
   LaunchFindBestSplitsForLevelKernelVector(pair_descs, num_pairs, plane_slab, quant);
-  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, gate_on_desc_counts);
+  LaunchSyncBestSplitForLevelKernel(pair_descs, num_pairs, gate_on_desc_counts || vec_row_hessians_ != nullptr);
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLevel(

@@ -1,6 +1,7 @@
 # coding: utf-8
 """Callbacks library."""
 
+import math
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import partial
@@ -481,8 +482,13 @@ class _EarlyStoppingCallback:
         first_time_updating_best_score_list = self.best_score_list == []
         for i in range(len(env.evaluation_result_list)):
             dataset_name, metric_name, metric_value, *_ = env.evaluation_result_list[i]
-            if first_time_updating_best_score_list or self.cmp_op[i](  # type: ignore[call-arg]
-                curr_score=metric_value, best_score=self.best_score[i]
+            if (
+                first_time_updating_best_score_list
+                # NaN from the start (a validation set without labels): any value is better
+                or (math.isnan(self.best_score[i]) and not math.isnan(metric_value))
+                or self.cmp_op[i](  # type: ignore[call-arg]
+                    curr_score=metric_value, best_score=self.best_score[i]
+                )
             ):
                 self.best_score[i] = metric_value
                 self.best_iter[i] = env.iteration
@@ -501,7 +507,14 @@ class _EarlyStoppingCallback:
                 env=env,
             ):
                 continue  # train data for lgb.cv or sklearn wrapper (underlying lgb.train)
-            elif self.evals_since_best[i] >= self.stopping_rounds:
+            if math.isnan(self.best_score[i]):
+                if _is_using_cv(env):
+                    raise ValueError(
+                        f"Early stopping cannot use '{metric_name}': its mean over the folds is NaN, because at least "
+                        "one fold gives NaN. A fold without any label does; choose other folds."
+                    )
+                continue  # a metric that has only been NaN neither stops training nor picks the best iteration
+            if self.evals_since_best[i] >= self.stopping_rounds:
                 if self.verbose:
                     eval_result_str = "\t".join(
                         [_format_eval_result(x, show_stdv=True) for x in self.best_score_list[i]]

@@ -9,6 +9,7 @@
 #include <Falcata/network.h>
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/threading.h>
 
 #include <string>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "active_targets.hpp"
+#include "label_mask_stats.hpp"
 
 namespace Falcata {
 
@@ -34,6 +36,9 @@ namespace Falcata {
  * flattens a 2D y of shape [num_data, num_target] accordingly (Fortran order)
  * and the Metadata layer accepts label vectors whose length is an exact
  * multiple of num_data.
+ *
+ * A NaN label is missing: its gradient and Hessian are 0, and the target means
+ * leave it out.
  */
 class MultiRegressionL2 : public ObjectiveFunction {
  public:
@@ -75,6 +80,14 @@ class MultiRegressionL2 : public ObjectiveFunction {
                  static_cast<size_t>(num_data_) * num_target_,
                  metadata.label_size());
     }
+    missing_ = metadata.label_missing();
+    any_missing_ = AnyMachineHasMissingLabels(missing_);
+    target_has_label_.clear();
+    target_has_gradients_.clear();
+    if (any_missing_) {
+      target_has_label_ = FindLabelledTargets(missing_, num_data_, num_target_, GetName(), IsDataShard());
+      target_has_gradients_ = FindTargetsWithGradients(missing_, weights_, num_data_, num_target_);
+    }
     target_means_.resize(num_target_, 0.0);
     double sum_weights = 0.0;
     if (weights_ == nullptr) {
@@ -104,7 +117,16 @@ class MultiRegressionL2 : public ObjectiveFunction {
       if (Network::num_machines() > 1) {
         sum = Network::GlobalSyncUpBySum(sum);
       }
-      target_means_[k] = sum / sum_weights;
+      if (!any_missing_) {
+        target_means_[k] = sum / sum_weights;
+      } else {
+        // a missing label is stored as 0, so only the weight sum depends on the mask
+        double target_weight = LabelledWeight(missing_, weights_, k, num_data_, deterministic_);
+        if (Network::num_machines() > 1) {
+          target_weight = Network::GlobalSyncUpBySum(target_weight);
+        }
+        target_means_[k] = (target_weight > 0.0) ? (sum / target_weight) : 0.0;
+      }
     }
   }
 
@@ -134,6 +156,8 @@ class MultiRegressionL2 : public ObjectiveFunction {
         }
       }
     }
+    ZeroMissingLabelGradients(missing_, 0, static_cast<size_t>(num_target_) * static_cast<size_t>(num_data_),
+                              gradients, hessians);
   }
 
   void ConvertOutput(const double* input, double* output) const override {
@@ -172,7 +196,22 @@ class MultiRegressionL2 : public ObjectiveFunction {
 
   int NumPredictOneRow() const override { return num_target_; }
 
-  bool IsConstantHessian() const override { return weights_ == nullptr; }
+  bool IsConstantHessian() const override { return weights_ == nullptr && !any_missing_; }
+
+  void ZeroMissingLabelNoise(score_t* gradients) const override {
+    ZeroMissingLabelGradients(missing_, 0, static_cast<size_t>(num_target_) * static_cast<size_t>(num_data_),
+                              gradients, gradients);
+  }
+
+  bool SkipEmptyClass() const override { return any_missing_; }
+
+  bool ClassNeedTrain(int class_id) const override {
+    return target_has_label_.empty() || target_has_label_[static_cast<size_t>(class_id)];
+  }
+
+  bool TargetHasGradients(int target) const override {
+    return target_has_gradients_.empty() || target_has_gradients_[static_cast<size_t>(target)];
+  }
 
   double BoostFromScore(int class_id) const override {
     return target_means_[class_id];
@@ -182,11 +221,12 @@ class MultiRegressionL2 : public ObjectiveFunction {
     if (row_mult == nullptr) {
       return BoostFromScore(class_id);
     }
-    const label_t* target_label = label_ + static_cast<size_t>(class_id) * static_cast<size_t>(num_data_);
+    const size_t label_offset = static_cast<size_t>(class_id) * static_cast<size_t>(num_data_);
+    const label_t* target_label = label_ + label_offset;
     auto sums = Threading::ParallelSum2<data_size_t>(
-        num_data_, deterministic_, [this, target_label, row_mult](data_size_t i, double* sl, double* sw) {
+        num_data_, deterministic_, [this, target_label, label_offset, row_mult](data_size_t i, double* sl, double* sw) {
           const uint8_t m = row_mult[i];
-          if (m == 0u) return;
+          if (m == 0u || IsLabelMissing(missing_, label_offset + static_cast<size_t>(i))) return;
           const double w = (weights_ != nullptr) ? (static_cast<double>(weights_[i]) * static_cast<double>(m))
                                                  : static_cast<double>(m);
           *sl += static_cast<double>(target_label[i]) * w;
@@ -210,6 +250,14 @@ class MultiRegressionL2 : public ObjectiveFunction {
   data_size_t num_data_;
   /*! \brief Column-major [target * num_data + i] label pointer */
   const label_t* label_;
+  /*! \brief Bitmask of missing (NaN) labels, or nullptr if every target is observed in every row */
+  const uint32_t* missing_ = nullptr;
+  /*! \brief True if any machine has missing labels */
+  bool any_missing_ = false;
+  /*! \brief Whether each target has a label at all (empty without a mask) */
+  std::vector<bool> target_has_label_;
+  /*! \brief See TargetHasGradients; empty when no label is missing */
+  std::vector<bool> target_has_gradients_;
   /*! \brief Per-row weights (broadcast over targets) */
   const label_t* weights_;
   /*! \brief Per-target weighted label means (boost-from-average seeds) */

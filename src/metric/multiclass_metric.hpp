@@ -7,15 +7,19 @@
 #define FALCATA_SRC_METRIC_MULTICLASS_METRIC_HPP_
 
 #include <Falcata/metric.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/threading.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "../objective/label_mask_stats.hpp"
 
 namespace Falcata {
 /*!
@@ -786,7 +790,8 @@ class AucMuMetric : public Metric {
 * \brief Root-mean-squared-error averaged over the targets of a
 * multi_regression model. Labels are column-major [target * num_data + i]
 * (see MultiRegressionL2); the reported value is the RMSE over all
-* (row, target) pairs, with per-row weights broadcast across targets.
+* (row, target) pairs, with per-row weights broadcast across targets. Pairs
+* whose label is NaN are left out; the value is NaN if no label is left.
 */
 class MultiRMSEMetric : public Metric {
  public:
@@ -814,6 +819,10 @@ class MultiRMSEMetric : public Metric {
       }
       sum_weights_ = s * num_class_;
     }
+    missing_ = metadata.label_missing();
+    if (missing_ != nullptr) {
+      sum_weights_ = SumLabelledWeights(missing_, weights_, num_class_, num_data_);
+    }
   }
 
   const std::vector<std::string>& GetName() const override { return name_; }
@@ -826,7 +835,16 @@ class MultiRMSEMetric : public Metric {
       const size_t offset = static_cast<size_t>(k) * num_data_;
       const label_t* target_label = label_ + offset;
       const double* target_score = score + offset;
-      if (weights_ == nullptr) {
+      if (missing_ != nullptr) {
+        sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, offset, target_score, target_label](data_size_t i) {
+              if (IsLabelMissing(missing_, offset + static_cast<size_t>(i))) {
+                return 0.0;
+              }
+              const double d = target_score[i] - target_label[i];
+              return (weights_ == nullptr) ? d * d : d * d * weights_[i];
+            });
+      } else if (weights_ == nullptr) {
         sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
             num_data_, [target_score, target_label](data_size_t i) {
               const double d = target_score[i] - target_label[i];
@@ -848,13 +866,16 @@ class MultiRMSEMetric : public Metric {
   data_size_t num_data_;
   const label_t* label_;
   const label_t* weights_;
+  /*! \brief Bitmask of missing (NaN) labels, or nullptr */
+  const uint32_t* missing_ = nullptr;
   double sum_weights_;
   std::vector<std::string> name_;
 };
 
 
 /*!
- * \brief Mean binary logloss averaged over all [num_data, num_class] targets of a multi_label model.
+ * \brief Mean binary logloss averaged over all [num_data, num_class] targets of a multi_label model. Targets whose
+ *        label is NaN are left out; the value is NaN if no label is left.
  */
 class MultiBinaryLoglossMetric : public Metric {
  public:
@@ -889,6 +910,11 @@ class MultiBinaryLoglossMetric : public Metric {
       }
       sum_weights_ = s * static_cast<double>(num_class_);
     }
+    missing_ = metadata.label_missing();
+    if (missing_ != nullptr) {
+      sum_weights_ = SumLabelledWeights(missing_, weights_, num_class_, num_data_);
+      no_labels_ = !(sum_weights_ > 0.0) && !(SumLabelledWeights(missing_, nullptr, num_class_, num_data_) > 0.0);
+    }
   }
 
   const std::vector<std::string>& GetName() const override { return name_; }
@@ -897,7 +923,7 @@ class MultiBinaryLoglossMetric : public Metric {
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction* objective) const override {
     if (num_data_ <= 0 || num_class_ <= 0 || !(sum_weights_ > 0.0)) {
-      return std::vector<double>(1, 0.0);
+      return std::vector<double>(1, EmptyValue());
     }
     double sigmoid = 1.0;
     bool use_logits = false;
@@ -913,7 +939,25 @@ class MultiBinaryLoglossMetric : public Metric {
       const size_t offset = static_cast<size_t>(k) * static_cast<size_t>(num_data_);
       const label_t* target_label = label_ + offset;
       const double* target_score = score + offset;
-      if (use_logits) {
+      if (missing_ != nullptr) {
+        sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
+            num_data_, [this, offset, target_score, target_label, use_logits, sigmoid](data_size_t i) {
+              if (IsLabelMissing(missing_, offset + static_cast<size_t>(i))) {
+                return 0.0;
+              }
+              const double y = static_cast<double>(target_label[i]);
+              double loss = 0.0;
+              if (use_logits) {
+                const double z = sigmoid * target_score[i];
+                loss = std::log1p(std::exp(-std::fabs(z))) + std::max(z, 0.0) - y * z;
+              } else {
+                const double p = std::min(std::max(target_score[i], static_cast<double>(kEpsilon)),
+                                          1.0 - static_cast<double>(kEpsilon));
+                loss = -(y * std::log(p) + (1.0 - y) * std::log(1.0 - p));
+              }
+              return (weights_ == nullptr) ? loss : loss * static_cast<double>(weights_[i]);
+            });
+      } else if (use_logits) {
         if (weights_ == nullptr) {
           sum_loss += Threading::ParallelSumFixedChunks<data_size_t>(
               num_data_, [target_score, target_label, sigmoid](data_size_t i) {
@@ -954,10 +998,19 @@ class MultiBinaryLoglossMetric : public Metric {
   }
 
  protected:
+  /*! \brief Value without any weight: NaN if that is because no label is left, 0 for all-zero weights */
+  double EmptyValue() const {
+    return no_labels_ ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+  }
+
   int num_class_ = 0;
   data_size_t num_data_ = 0;
   const label_t* label_ = nullptr;
   const label_t* weights_ = nullptr;
+  /*! \brief Bitmask of missing (NaN) labels, or nullptr */
+  const uint32_t* missing_ = nullptr;
+  /*! \brief Every label is missing */
+  bool no_labels_ = false;
   double sum_weights_ = 0.0;
   std::vector<std::string> name_;
 };

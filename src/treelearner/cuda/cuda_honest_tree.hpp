@@ -10,6 +10,7 @@
 #include <Falcata/config.h>
 #include <Falcata/dataset.h>
 #include <Falcata/meta.h>
+#include <Falcata/objective_function.h>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/cuda/vector_cudahost.h>
 
@@ -98,8 +99,11 @@ class CUDAHonestTreeHelper {
   // internal ancestor subtree is also a single contiguous range within [0, num_est_) with
   // zero row duplication, and ancestors at the same depth have pairwise-disjoint ranges
   // so RenewTreeOutputCUDA can evaluate each depth safely within num_data_ scratch bounds.
+  // Rows without a label for obj are left out: a leaf that has only those backs off to an ancestor.
   void BuildEstimationRenewalWindows(
       const Tree* tree,
+      const ObjectiveFunction* obj,
+      const data_size_t* bagging_mapper,
       cudaStream_t stream,
       std::vector<data_size_t>* out_host_sorted_indices,
       std::vector<data_size_t>* out_bucket_starts,

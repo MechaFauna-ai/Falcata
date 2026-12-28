@@ -1534,6 +1534,8 @@ class GBDT : public GBDTBase {
 
   /*! \brief Sync active bagging indices onto the current rotated feature-view learner when bagging_freq > 1. */
   void SyncBaggingToActiveFeatureView();
+  /*! \brief Give the tree learner the current bag again, after it was replaced or reset */
+  void HandBagToTreeLearner();
 
   /*! \brief Return the feature view Dataset used to grow iteration iter_idx (or train_data_ if none). */
   const Dataset* FeatureViewForIteration(int iter_idx) const;
@@ -1565,6 +1567,14 @@ class GBDT : public GBDTBase {
   /*! \brief the running iteration's measurement */
   OOBLossInputs oob_inputs_;
   std::vector<double> oob_loss_before_;
+  /*! \brief Argument of TreeLearner::SetTrainableTargets */
+  static std::vector<bool> TrainableTargets(const ObjectiveFunction* objective, int num_targets) {
+    std::vector<bool> trainable;
+    for (int t = 0; objective != nullptr && num_targets > 1 && t < num_targets; ++t) {
+      trainable.push_back(objective->TargetHasGradients(t));
+    }
+    return trainable;
+  }
   bool is_constant_hessian_ = false;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;

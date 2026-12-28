@@ -67,12 +67,17 @@ const double* CUDAMulticlassOVA::ConvertOutputCUDA(const data_size_t num_data, c
 
 
 CUDAMultiLabelBinaryLogloss::CUDAMultiLabelBinaryLogloss(const Config& config)
-    : CUDAObjectiveInterface<MultiLabelBinaryLogloss>(config) {}
+    : CUDAObjectiveInterface<MultiLabelBinaryLogloss>(config), num_gpu_(config.num_gpu) {}
 
 CUDAMultiLabelBinaryLogloss::CUDAMultiLabelBinaryLogloss(const std::vector<std::string>& strs)
     : CUDAObjectiveInterface<MultiLabelBinaryLogloss>(strs) {}
 
 CUDAMultiLabelBinaryLogloss::~CUDAMultiLabelBinaryLogloss() {}
+
+void CUDAMultiLabelBinaryLogloss::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAObjectiveInterface<MultiLabelBinaryLogloss>::Init(metadata, num_data);
+  CheckMissingLabelsUseOneGPU(missing_, num_target_, num_data, num_gpu_, "multi_label", "Use num_gpu=1.");
+}
 
 
 }  // namespace Falcata

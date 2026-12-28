@@ -1540,6 +1540,13 @@ std::string GBDT::FormatLoadedParameter() const {
       }
       param_dump += "[oob_early_stopping_window: " + std::to_string(config_->oob_early_stopping_window) + "]\n";
     }
+    if (!config_->target_weights.empty()) {
+      // also [no-save]: target_weights is only valid together with it, and loaded parameters can be reused
+      if (!param_dump.empty() && param_dump.back() != '\n') {
+        param_dump += '\n';
+      }
+      param_dump += "[tree_mode: " + config_->tree_mode + "]\n";
+    }
     return param_dump;
   }
   return loaded_parameter_;

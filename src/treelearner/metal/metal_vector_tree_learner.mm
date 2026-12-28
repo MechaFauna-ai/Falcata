@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2426,7 +2427,9 @@ void MetalVectorTreeLearner::RefitFullVectorLeavesMetal(
   const double l1 = config_->lambda_l1;
   const double l2 = config_->lambda_l2;
   const double max_delta = config_->max_delta_step;
-  const double min_denom = std::max(config_->min_sum_hessian_in_leaf, static_cast<double>(kEpsilon));
+  const double min_denom = std::max(
+      vector_leaf_cpu::RefitMinSumHessian(config_, LabelMetadata().label_missing() != nullptr),
+      static_cast<double>(kEpsilon));
   const int num_threads = std::max(1, OMP_NUM_THREADS());
   const size_t total_jobs = static_cast<size_t>(num_leaves) * static_cast<size_t>(full_targets);
 
@@ -2734,12 +2737,17 @@ void MetalVectorTreeLearner::RefitFullVectorLeavesMetal(
 Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hessians,
                                     bool is_first_tree) {
   (void)is_first_tree;
-  const vector_leaf_cpu::VectorLeafPlan plan = vector_leaf_cpu::ResolvePlan(config_);
+  const vector_leaf_cpu::VectorLeafPlan plan =
+      vector_leaf_cpu::ResolvePlan(config_, LabelMetadata(), trainable_targets_);
   const int T = plan.full_targets;
   const int K = plan.sketch_targets;
   CHECK_GT(T, 1);
   CHECK_GE(K, 2);
   CHECK_LE(K, 16);
+  if (plan.labels_differ) {
+    Log::Fatal("tree_mode=vector_leaf with labels missing in different rows for different targets is not supported with "
+               "device_type=metal yet. Use tree_mode=scalar, or device_type=cpu.");
+  }
 
   const data_size_t n_used = (used_data_indices_ != nullptr) ? used_data_count_ : num_data_;
   const int max_leaves = config_->num_leaves;
@@ -2862,12 +2870,15 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
 
   std::vector<score_t> sketch_hess_buf;
   std::vector<score_t> sketch_grad_buf;
+  std::vector<double> plane_scales;
+  std::vector<int> plane_hessian;
   const score_t* sketch_grad = nullptr;
   const score_t* shared_hess = nullptr;
   const uint64_t saved_sketch_iter = vec_sketch_iter_;
   vector_leaf_cpu::PrepareSketch(plan, config_, gradients, hessians,
                                  root_idx_for_sketch, n_used, num_data_,
                                  &vec_sketch_iter_, &sketch_hess_buf, &sketch_grad_buf,
+                                 &plane_scales, &plane_hessian,
                                  &sketch_grad, &shared_hess);
 
   quant_hessian_ridge_ = 0.0;
@@ -3586,7 +3597,15 @@ void MetalVectorTreeLearner::RenewTreeOutputVector(Tree* tree, const ObjectiveFu
 
   // Native Metal GPU multi-quantile leaf renewal (#1239).
   const char* oname = obj->GetName();
-  if (oname != nullptr && std::strcmp(oname, "multi_quantile") == 0 &&
+  // the kernel does not know about missing labels: the objective renews on the host
+  const bool masked_labels = train_data_ != nullptr && LabelMetadata().label_missing() != nullptr;
+  if (masked_labels) {
+    static std::once_flag warn_once;
+    std::call_once(warn_once, []() {
+      Log::Warning("Metal multi_quantile leaf renewal with missing (NaN) labels runs on the CPU.");
+    });
+  }
+  if (!masked_labels && oname != nullptr && std::strcmp(oname, "multi_quantile") == 0 &&
       train_score != nullptr && train_data_ != nullptr &&
       config_->boosting != std::string("rf") && !config_->reg_sqrt &&
       static_cast<int>(config_->quantile_alpha.size()) == dim) {

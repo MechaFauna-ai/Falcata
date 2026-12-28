@@ -589,6 +589,7 @@ class RF : public GBDT {
 
     std::unique_ptr<Tree> new_tree;
     if (data_sample_strategy_->bag_data_cnt() > 0 && train_data_->num_features() > 0) {
+      tree_learner_->SetTrainableTargets(TrainableTargets(objective_function_, leaf_value_dim_));
       new_tree.reset(tree_learner_->Train(gradients_pointer_, hessians_pointer_, false));
       if (objective_function_->IsRenewTreeOutput()) {
         const double* residual_base = host_init_score_.data();

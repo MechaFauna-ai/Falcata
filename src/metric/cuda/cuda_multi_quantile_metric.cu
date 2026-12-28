@@ -6,6 +6,8 @@
 
 #include "cuda_multi_quantile_metric.hpp"
 
+#include <Falcata/utils/label_mask.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -54,6 +56,7 @@ template <bool USE_WEIGHT>
 __global__ void MultiQuantileBlockKernel(const double* __restrict__ score,
                                          const label_t* __restrict__ labels,
                                          const label_t* __restrict__ weights,
+                                         const uint32_t* __restrict__ label_missing,
                                          const double* __restrict__ alphas,
                                          const data_size_t num_data,
                                          const int num_quantiles,
@@ -66,7 +69,7 @@ __global__ void MultiQuantileBlockKernel(const double* __restrict__ score,
        idx += static_cast<int64_t>(gridDim.x) * blockDim.x) {
     const size_t i = static_cast<size_t>(idx);
     const double w = USE_WEIGHT ? static_cast<double>(weights[i]) : 1.0;
-    if (w == 0.0) {
+    if (w == 0.0 || IsLabelMissing(label_missing, i)) {
       continue;
     }
     const double y = static_cast<double>(labels[i]);
@@ -119,11 +122,11 @@ std::vector<double> CUDAMultiQuantileMetric::Eval(const double* score, const Obj
   const int num_blocks = std::min(kMQMaxReduceBlocks, CUDABlockCount(num_data_, kMQMetricBlock));
   if (cuda_weights_ == nullptr) {
     MultiQuantileBlockKernel<false><<<num_blocks, kMQMetricBlock>>>(
-        score, cuda_labels_, nullptr, cuda_alphas_.RawDataReadOnly(),
+        score, cuda_labels_, nullptr, cuda_label_missing_, cuda_alphas_.RawDataReadOnly(),
         num_data_, num_quantiles, cuda_block_sums_.RawData());
   } else {
     MultiQuantileBlockKernel<true><<<num_blocks, kMQMetricBlock>>>(
-        score, cuda_labels_, cuda_weights_, cuda_alphas_.RawDataReadOnly(),
+        score, cuda_labels_, cuda_weights_, cuda_label_missing_, cuda_alphas_.RawDataReadOnly(),
         num_data_, num_quantiles, cuda_block_sums_.RawData());
   }
   MQDeterministicSumKernel<<<1, kMQMetricBlock>>>(

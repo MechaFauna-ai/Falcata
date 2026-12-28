@@ -616,6 +616,39 @@ def _is_2d_collection(data: Any) -> bool:
     return _is_numpy_2d_array(data) or _is_2d_list(data) or isinstance(data, pd_DataFrame)
 
 
+def _label_matrix_to_numpy(label: Any, dtype: "np.typing.DTypeLike" = np.float32) -> Optional[np.ndarray]:
+    """Return a label with several columns as a 2-D array [n_samples, n_targets], and None for any other label.
+
+    Missing values (NaN, or null in pandas, polars and pyarrow data) become NaN.
+    """
+    matrix: Any
+    if isinstance(label, np.ndarray):
+        if label.ndim != 2 or label.shape[1] <= 1:
+            return None
+        matrix = label
+    elif isinstance(label, pd_DataFrame):
+        if label.shape[1] <= 1:
+            return None
+        _check_for_bad_pandas_dtypes(label.dtypes)
+        matrix = label.to_numpy(dtype=dtype, na_value=np.nan)
+    elif _is_arrow_dataframe(label):
+        shape = _arrow_dataframe_shape(label)
+        if shape is None or shape[1] <= 1:
+            return None
+        frame: Any = label
+        # column by column: the to_numpy() of polars Series and pyarrow ChunkedArrays turns nulls into NaN (None in an
+        # object array) and needs neither pandas nor pyarrow
+        columns = frame.get_columns() if hasattr(frame, "get_columns") else frame.columns
+        matrix = np.column_stack([np.asarray(column.to_numpy(), dtype=dtype) for column in columns])
+    elif isinstance(label, list) and len(label) > 0 and isinstance(label[0], (list, tuple, np.ndarray)):
+        matrix = np.asarray(label)
+        if matrix.ndim != 2 or matrix.shape[1] <= 1:
+            return None
+    else:
+        return None
+    return np.asarray(matrix, dtype=dtype)
+
+
 _pycapsule_get_pointer = ctypes.pythonapi.PyCapsule_GetPointer
 _pycapsule_get_pointer.restype = ctypes.c_void_p
 _pycapsule_get_pointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
@@ -1015,6 +1048,7 @@ def _validate_int32_id_array(data: Any, name: str) -> None:
 """Data type of data field"""
 _FIELD_TYPE_MAPPER = {
     "label": _C_API_DTYPE_FLOAT32,
+    "label_matrix": _C_API_DTYPE_FLOAT32,
     "label_upper_bound": _C_API_DTYPE_FLOAT32,
     "weight": _C_API_DTYPE_FLOAT32,
     "init_score": _C_API_DTYPE_FLOAT64,
@@ -2882,6 +2916,7 @@ class Dataset:
         self.pandas_categorical: Optional[List[List]] = None
         self._params_back_up: Optional[Dict[str, Any]] = None
         self.version = 0
+        self._label_matrix_cache: Optional[Tuple[int, int, Optional[np.ndarray]]] = None
         self._start_row = 0  # Used when pushing rows one by one.
         # By default, Falcata assigns features names like Column_0, Column_1, etc.
         # These may be overridden during construction if that raw training data is in a format
@@ -4123,6 +4158,26 @@ class Dataset:
         )
         return self
 
+    def _get_label_matrix(self) -> Optional[np.ndarray]:
+        """``get_field("label_matrix")``, copied out of the core only once per version of the fields."""
+        assert self._handle is not None
+        key = (self._handle.value or 0, self.version)
+        if self._label_matrix_cache is None or self._label_matrix_cache[:2] != key:
+            self._label_matrix_cache = (*key, self.get_field("label_matrix"))
+        return self._label_matrix_cache[2]
+
+    def _free_handle_to_rebuild(self) -> "Dataset":
+        """Free the handle of a Dataset that is constructed again from its raw data, keeping all of its labels.
+
+        ``self._raw_label`` holds them if the user gave them. If they came from a file or from the Dataset that this one
+        is a subset of, ``self.label`` has only the first target, without its NaNs.
+        """
+        if self._handle is not None and self._raw_label is None and self.label is not None:
+            label_matrix = self.get_field("label_matrix")
+            if label_matrix is not None and (label_matrix.ndim > 1 or np.isnan(label_matrix).any()):
+                self._raw_label = label_matrix
+        return self._free_handle()
+
     def _update_params(self, params: Optional[Dict[str, Any]]) -> "Dataset":
         if not params:
             return self
@@ -4148,7 +4203,7 @@ class Dataset:
                 # could be updated if data is not freed
                 if self.data is not None:
                     update()
-                    self._free_handle()
+                    self._free_handle_to_rebuild()
                 else:
                     raise FalcataError(_decode_native_text(_LIB.FLC_GetLastError()))
         return self
@@ -4314,7 +4369,7 @@ class Dataset:
             )
         else:
             raise TypeError("Unknown type")
-        if field_name == "init_score":
+        if field_name in {"init_score", "label_matrix"}:
             num_data = self.num_data()
             num_classes = arr.size // num_data
             if num_classes > 1:
@@ -4342,7 +4397,7 @@ class Dataset:
         if self.data is not None:
             if self.categorical_feature is None:
                 self.categorical_feature = categorical_feature
-                return self._free_handle()
+                return self._free_handle_to_rebuild()
             elif categorical_feature == "auto":
                 return self
             else:
@@ -4352,7 +4407,7 @@ class Dataset:
                         f"New categorical_feature is {list(categorical_feature)}"
                     )
                 self.categorical_feature = categorical_feature
-                return self._free_handle()
+                return self._free_handle_to_rebuild()
         else:
             raise FalcataError(
                 "Cannot set categorical feature after freed raw data, "
@@ -4419,7 +4474,7 @@ class Dataset:
             return self
         if self.data is not None:
             self.reference = reference
-            return self._free_handle()
+            return self._free_handle_to_rebuild()
         else:
             raise FalcataError(
                 "Cannot set reference after freed raw data, "
@@ -4462,8 +4517,10 @@ class Dataset:
 
         Parameters
         ----------
-        label : list, numpy 1-D array, pandas Series / one-column DataFrame, pyarrow ChunkedArray, polars Series or None
+        label : list, numpy array, pandas Series or DataFrame, pyarrow ChunkedArray or Table, polars Series or DataFrame, or None
             The label information to be set into Dataset.
+            Multi-target objectives such as ``multi_regression`` take one column per target; a NaN there is a missing
+            label, which only leaves that target of that row out of training and evaluation.
 
         Returns
         -------
@@ -4472,14 +4529,17 @@ class Dataset:
         """
         if self._handle is not None:
             label_array: Union[np.ndarray, _ArrowLike]
-            if isinstance(label, np.ndarray) and label.ndim == 2 and label.shape[1] > 1:
+            label_matrix = _label_matrix_to_numpy(label)
+            if label_matrix is not None:
+                if label_matrix.shape[0] != self.num_data():
+                    raise ValueError(
+                        f"Label has {label_matrix.shape[0]} rows, but the Dataset has {self.num_data()} rows"
+                    )
                 # multi-target label matrix (objective="multi_regression" with
                 # num_class = number of targets): flatten column-major so the
                 # stored layout is [target * num_data + i]
-                label_array = np.ravel(np.asarray(label, dtype=np.float32), order="F")
+                label_array = np.ravel(label_matrix, order="F")
             elif isinstance(label, pd_DataFrame):
-                if len(label.columns) > 1:
-                    raise ValueError("DataFrame for label cannot have multiple columns")
                 label_array = np.ravel(_pandas_to_numpy(label, target_dtype=np.float32))
             elif _is_arrow_object(label):
                 label_array = label
@@ -4829,9 +4889,10 @@ class Dataset:
 
         Returns
         -------
-        label : list, numpy 1-D array, pandas Series / one-column DataFrame, pyarrow ChunkedArray, polars Series or None
+        label : list, numpy array, pandas Series or DataFrame, pyarrow ChunkedArray or Table, polars Series or DataFrame, or None
             The label information from the Dataset.
-            For a constructed ``Dataset``, this will only return a numpy array.
+            For a constructed ``Dataset``, this will only return a numpy array. For multi-target labels it holds the
+            first target only: ``get_field("label_matrix")`` returns all of them, with NaN for missing labels.
         """
         if self.label is None:
             self.label = self.get_field("label")

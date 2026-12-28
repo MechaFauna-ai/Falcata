@@ -116,6 +116,8 @@ class CUDAMultiRegressionL2 : public CUDAObjectiveInterface<MultiRegressionL2> {
 
   ~CUDAMultiRegressionL2();
 
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
   bool SupportsSingleTargetCUDAGradient() const override { return true; }
 
   void LaunchSingleTargetCUDAGradient(
@@ -123,8 +125,13 @@ class CUDAMultiRegressionL2 : public CUDAObjectiveInterface<MultiRegressionL2> {
       score_t* target_grad, score_t* target_hess,
       bool write_hess, void* cuda_stream) const override;
 
+  void ZeroMissingLabelNoise(score_t* gradients) const override;
+
  protected:
   void LaunchGetGradientsKernel(const double* score, score_t* gradients, score_t* hessians) const override;
+
+ private:
+  const int num_gpu_ = 1;
 };
 
 

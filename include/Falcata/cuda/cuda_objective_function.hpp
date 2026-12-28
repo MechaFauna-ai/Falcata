@@ -41,6 +41,7 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
     }
     cuda_labels_ = metadata.cuda_metadata()->cuda_label();
     cuda_weights_ = metadata.cuda_metadata()->cuda_weights();
+    cuda_label_missing_ = metadata.cuda_metadata()->cuda_label_missing();
     ClearPrecomputedGradMinMax();
     const_hess_filled_ptr_ = nullptr;
     const_hess_filled_count_ = 0;
@@ -54,6 +55,8 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
     data_size_t global_num_data) override {
     NCCLInfo::SetNCCLInfo(nccl_communicator, nccl_gpu_rank, local_gpu_rank, gpu_device_id, global_num_data);
   }
+
+  bool IsDataShard() const override { return this->nccl_communicator_ != nullptr; }
 
   virtual const double* ConvertOutputCUDA(const data_size_t num_data, const double* input, double* output) const {
     return LaunchConvertOutputCUDAKernel(num_data, input, output);
@@ -200,6 +203,8 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
 
   const label_t* cuda_labels_;
   const label_t* cuda_weights_;
+  /*! \brief Device bitmask of missing (NaN) labels, or nullptr; only the multi-target objectives read it */
+  const uint32_t* cuda_label_missing_ = nullptr;
   mutable CUDAVector<score_t> cuda_block_minmax_;
   mutable const score_t* minmax_base_gradients_ = nullptr;
   mutable const score_t* minmax_base_hessians_ = nullptr;

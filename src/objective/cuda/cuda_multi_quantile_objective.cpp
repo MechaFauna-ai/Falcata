@@ -12,7 +12,7 @@
 namespace Falcata {
 
 CUDAMultiQuantileLoss::CUDAMultiQuantileLoss(const Config& config)
-    : CUDAObjectiveInterface<MultiQuantileLoss>(config) {}
+    : CUDAObjectiveInterface<MultiQuantileLoss>(config), num_gpu_(config.num_gpu) {}
 
 CUDAMultiQuantileLoss::CUDAMultiQuantileLoss(const std::vector<std::string>& strs)
     : CUDAObjectiveInterface<MultiQuantileLoss>(strs) {}
@@ -21,6 +21,8 @@ CUDAMultiQuantileLoss::~CUDAMultiQuantileLoss() {}
 
 void CUDAMultiQuantileLoss::Init(const Metadata& metadata, data_size_t num_data) {
   CUDAObjectiveInterface<MultiQuantileLoss>::Init(metadata, num_data);
+  CheckMissingLabelsUseOneGPU(missing_, 1, num_data, num_gpu_, "multi_quantile",
+                              "Every quantile shares the row's label, so drop the rows without one instead.");
   cuda_alphas_.InitFromHostVector(alphas_);
   if (num_data > 0) {
     cuda_data_indices_buffer_.Resize(static_cast<size_t>(num_data));

@@ -721,6 +721,8 @@ void CUDAHonestTreeHelper::AddEstimationPredictionToScore(
 
 void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     const Tree* tree,
+    const ObjectiveFunction* obj,
+    const data_size_t* bagging_mapper,
     cudaStream_t stream,
     std::vector<data_size_t>* out_host_sorted_indices,
     std::vector<data_size_t>* out_bucket_starts,
@@ -748,6 +750,14 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     CopyFromCUDADeviceToHostAsync<int32_t>(
         h_est_leaf.data(), d_est_leaf_ids_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
     SynchronizeCUDAStream(stream, __FILE__, __LINE__);
+    if (obj->HasMissingLabels()) {
+      #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
+      for (data_size_t i = 0; i < num_est_; ++i) {
+        if (!obj->HasLabelledRow(&h_est_idx[static_cast<size_t>(i)], bagging_mapper, 1)) {
+          h_est_leaf[static_cast<size_t>(i)] = -1;
+        }
+      }
+    }
   }
 
   std::vector<data_size_t> leaf_counts(static_cast<size_t>(num_leaves), 0);

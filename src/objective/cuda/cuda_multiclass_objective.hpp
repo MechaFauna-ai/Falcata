@@ -110,6 +110,8 @@ class CUDAMultiLabelBinaryLogloss : public CUDAObjectiveInterface<MultiLabelBina
 
   ~CUDAMultiLabelBinaryLogloss() override;
 
+  void Init(const Metadata& metadata, data_size_t num_data) override;
+
   bool SupportsSingleTargetCUDAGradient() const override { return true; }
 
   void LaunchSingleTargetCUDAGradient(
@@ -124,10 +126,14 @@ class CUDAMultiLabelBinaryLogloss : public CUDAObjectiveInterface<MultiLabelBina
     return CUDAOutputTransform::kSigmoid;
   }
 
+  void ZeroMissingLabelNoise(score_t* gradients) const override;
+
  private:
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
 
   const double* LaunchConvertOutputCUDAKernel(const data_size_t num_data, const double* input, double* output) const override;
+
+  const int num_gpu_ = 1;
 };
 
 

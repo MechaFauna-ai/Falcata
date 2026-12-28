@@ -10,6 +10,7 @@
 #include <Falcata/network.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -1403,14 +1404,28 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
   Config none_cfg;
   none_cfg.objective = "none";
   const bool clear_obj = (objective_function == nullptr);
+  std::atomic<bool> fields_changed(false);
+  std::atomic<bool>* const fields_changed_ptr = &fields_changed;
+  const Config* cfg = this->config_.get();
   const Dataset* global_train = this->train_data_;
   const bool fp = feature_parallel_;
   nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
       nccl_gbdt_components_,
-      [is_const_hess, clear_obj, &none_cfg, global_train, fp](NCCLGBDTComponent* thread_data) {
-        thread_data->SyncShardMetadata(global_train, fp);
-        if (clear_obj) {
-          thread_data->ResetObjective(&none_cfg, global_train, fp);
+      [global_train, fp, fields_changed_ptr](NCCLGBDTComponent* thread_data) {
+        if (thread_data->SyncShardMetadata(global_train, fp)) {
+          *fields_changed_ptr = true;
+        }
+      });
+  // a changed field on one shard also changes what the objectives of the others derive from all rows
+  bool reset_obj = clear_obj || fields_changed;
+  if (Network::num_machines() > 1) {
+    reset_obj = Network::GlobalSyncUpBySum(reset_obj ? 1.0 : 0.0) > 0.0;
+  }
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [is_const_hess, clear_obj, reset_obj, &none_cfg, cfg, global_train, fp](NCCLGBDTComponent* thread_data) {
+        if (reset_obj) {
+          thread_data->ResetObjective(clear_obj ? &none_cfg : cfg, global_train, fp);
         }
         thread_data->ResetIsConstantHessian(is_const_hess);
       });
@@ -2121,12 +2136,16 @@ void NCCLGBDT<GBDT_T>::TrainTreeLearnerThread(NCCLGBDTComponent* thread_data, co
   const score_t* gradients = thread_data->gradients() + NCCLClassMajorOffset(class_id, num_data_in_gpu);
   const score_t* hessians = thread_data->hessians() + NCCLClassMajorOffset(class_id, num_data_in_gpu);
   thread_data->tree_learner()->SetNextQuantEfSlot(class_id);
+  thread_data->tree_learner()->SetTrainableTargets(thread_data->trainable_targets());
   thread_data->SetTree(thread_data->tree_learner()->Train(gradients, hessians, is_first_tree));
 }
 
 template <typename GBDT_T>
 bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   Common::FunctionTimer fun_timer("NCCLGBDT::TrainOneIter", global_timer);
+  for (auto& component : nccl_gbdt_components_) {
+    component->SetTrainableTargets(this->TrainableTargets(this->objective_function_, this->leaf_value_dim_));
+  }
   if (this->leaf_value_dim_ > 1 && (gradients != nullptr || hessians != nullptr)) {
     Log::Fatal("Custom objectives are not supported with vector-leaf multi-target training.");
   }
@@ -2464,6 +2483,9 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
 template <>
 bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   Common::FunctionTimer fun_timer("NCCLGBDT<RF>::TrainOneIter", global_timer);
+  for (auto& component : nccl_gbdt_components_) {
+    component->SetTrainableTargets(this->TrainableTargets(this->objective_function_, this->leaf_value_dim_));
+  }
   CHECK_EQ(gradients, nullptr);
   CHECK_EQ(hessians, nullptr);
 
@@ -2727,6 +2749,9 @@ const double* NCCLGBDT<DART>::GetTrainingScore(int64_t* out_len) {
 template <>
 bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   Common::FunctionTimer fun_timer("NCCLGBDT<DART>::TrainOneIter", global_timer);
+  for (auto& component : nccl_gbdt_components_) {
+    component->SetTrainableTargets(this->TrainableTargets(this->objective_function_, this->leaf_value_dim_));
+  }
   const bool custom_objective = (gradients != nullptr && hessians != nullptr);
   if (custom_objective) {
     CheckCustomQuantizedHessians(hessians);

@@ -127,6 +127,9 @@ class NCCLGBDTComponent: public NCCLInfo {
     last_global_bag_cnt_ = -1;
     bagging_active_ = false;
     tree_learner_.reset(new CUDASingleGPUTreeLearner(config, boosting_on_gpu));
+    // all rows, not this shard's: every rank must agree on which targets have (missing) labels
+    global_metadata_ = &train_data->metadata();
+    tree_learner_->SetLabelMetadata(global_metadata_);
 
     if (fp_state == nullptr) {
       tree_learner_->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, train_data->num_data());
@@ -396,6 +399,7 @@ class NCCLGBDTComponent: public NCCLInfo {
     CHECK(!view_swapped_);
     std::swap(dataset_, view_datasets_[view_idx]);
     std::swap(tree_learner_, view_tree_learners_[view_idx]);
+    tree_learner_->SetLabelMetadata(global_metadata_);
     if (train_score_updater_ != nullptr) {
       train_score_updater_->SetData(dataset_.get());
     }
@@ -502,6 +506,9 @@ class NCCLGBDTComponent: public NCCLInfo {
     const data_size_t row_offset = feature_parallel ? 0 : data_start_index_;
     CUDALangevinAddNoise(num_data_in_gpu_, num_output_per_iteration_, noise_std, iter, seed,
                          cuda_w, gradients_->RawData(), row_offset);
+    if (objective_function_ != nullptr) {
+      objective_function_->ZeroMissingLabelNoise(gradients_->RawData());
+    }
   }
 
   void InitNesterovBuffers() {
@@ -665,9 +672,10 @@ class NCCLGBDTComponent: public NCCLInfo {
   Tree* rank_model(const size_t idx) { return rank_models_[idx].get(); }
   size_t num_rank_models() const { return rank_models_.size(); }
 
-  void SyncShardMetadata(const Dataset* global_train_data, const bool feature_parallel) {
+  /*! \brief Refresh this shard from the training data. True if labels or weights changed: reset the objective then. */
+  bool SyncShardMetadata(const Dataset* global_train_data, const bool feature_parallel) {
     if (global_train_data == nullptr || dataset_ == nullptr) {
-      return;
+      return false;
     }
     const Metadata& gmeta = global_train_data->metadata();
     const data_size_t start = feature_parallel ? 0 : data_start_index_;
@@ -683,6 +691,10 @@ class NCCLGBDTComponent: public NCCLInfo {
     } else if (dataset_->metadata().constraint_groups() != nullptr) {
       dataset_->mutable_metadata()->SetConstraintGroup(nullptr, 0);
     }
+    const label_t* old_weights = dataset_->metadata().weights();
+    const bool weights_changed =
+        (gmeta.weights() == nullptr) != (old_weights == nullptr) ||
+        (old_weights != nullptr && !std::equal(old_weights, old_weights + n_loc, gmeta.weights() + start));
     if (gmeta.weights() != nullptr) {
       dataset_->mutable_metadata()->SetWeights(gmeta.weights() + start, n_loc);
     } else if (dataset_->metadata().weights() != nullptr) {
@@ -690,7 +702,10 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
     if (tree_learner_ != nullptr) {
       tree_learner_->SetGlobalNumEras(gmeta.num_eras());
+      global_metadata_ = &gmeta;
+      tree_learner_->SetLabelMetadata(global_metadata_);
     }
+    return dataset_->mutable_metadata()->SyncLabels(gmeta, start) || weights_changed;
   }
 
   void ResetTrainScoreToInitScore() {
@@ -855,6 +870,10 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
   }
 
+  void SetTrainableTargets(const std::vector<bool>& trainable_targets) { trainable_targets_ = trainable_targets; }
+
+  const std::vector<bool>& trainable_targets() const { return trainable_targets_; }
+
   ObjectiveFunction* objective_function() { return objective_function_.get(); }
 
   ScoreUpdater* train_score_updater() { return train_score_updater_.get(); }
@@ -898,6 +917,10 @@ class NCCLGBDTComponent: public NCCLInfo {
   bool hessian_modified_in_place_ = false;
   data_size_t row_mult_first_active_ = 0;
   int num_output_per_iteration_ = 1;
+  /*! \brief Metadata of the whole training data, of which this shard holds some rows */
+  const Metadata* global_metadata_ = nullptr;
+  /*! \brief TreeLearner::SetTrainableTargets, from the objective over all rows */
+  std::vector<bool> trainable_targets_;
   bool dense_rowdata_fits_ = false;
   bool boosting_on_gpu_ = true;
   bool is_constant_hessian_ = false;

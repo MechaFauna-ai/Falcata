@@ -105,7 +105,7 @@ void CUDAMultiBinaryLoglossMetric::Init(const Metadata& metadata, data_size_t nu
 
 std::vector<double> CUDAMultiBinaryLoglossMetric::Eval(const double* score, const ObjectiveFunction* objective) const {
   if (this->num_data_ <= 0 || this->num_class_ <= 0 || !(this->sum_weights_ > 0.0)) {
-    return std::vector<double>{0.0};
+    return std::vector<double>{this->EmptyValue()};
   }
   double sigmoid = 1.0;
   bool use_logits = false;

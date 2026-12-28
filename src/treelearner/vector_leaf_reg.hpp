@@ -25,6 +25,26 @@ struct VectorLeafReg {
   double max_delta_step;
   double path_smooth;
 
+  /*! \brief The same regularization for a search plane whose gradients carry the factor `scale` (target_weights: the
+   *  square root of the target's weight). With g' = scale * g the plane's gain is then exactly scale^2 times the
+   *  target's own gain, and its outputs are scale times the target's. path_smooth needs no change: smoothing is linear
+   *  in the outputs. */
+  FLC_HOSTDEV VectorLeafReg ForPlane(const double scale) const {
+    return VectorLeafReg{lambda_l1 * scale, max_delta_step * scale, path_smooth};
+  }
+
+  /*! \brief With missing labels a target has a Hessian sum of its own. At or below this floor, relative to the node's
+   *  shared Hessian, the target has no label there and the sum is only rounding: it neither gains nor moves. */
+  FLC_HOSTDEV static double UnlabelledHessian(const double node_hessian) { return 1e-9 * node_hessian; }
+  FLC_HOSTDEV double GainOrUnlabelled(const double grad, const double hess, const double floor, const double l2,
+                                      const data_size_t count, const double parent_output) const {
+    return hess <= floor ? 0.0 : Gain(grad, hess, l2, count, parent_output);
+  }
+  FLC_HOSTDEV double OutputOrUnlabelled(const double grad, const double hess, const double floor, const double l2,
+                                        const data_size_t count, const double parent_output) const {
+    return hess <= floor ? (smoothing() ? parent_output : 0.0) : Output(grad, hess, l2, count, parent_output);
+  }
+
   FLC_HOSTDEV bool smoothing() const { return path_smooth > static_cast<double>(kEpsilon); }
 
   /*! \brief Whether a split's two outputs differ by more than rounding (smoothing a capped output can move it by that) */
@@ -95,9 +115,12 @@ struct VectorLeafSmoothRefit {
   const data_size_t* node_count;   // [num_leaves - 1]
   const data_size_t* leaf_count;   // [num_leaves]
   const double* leaf_sums;         // [leaf][target][gradient, hessian]
+  // [leaf][target] labelled rows, when labels are missing; nullptr: every row of a leaf counts for every target
+  const data_size_t* label_count;
   double* node_grad;               // scratch [node][target]
   double* node_hess;               // scratch [node][target]
   double* node_output;             // scratch [node][target]
+  double* node_labels;             // scratch [node][target], used with label_count
   double* leaf_output;             // [leaf][target]
   double lambda_l1;
   double lambda_l2;
@@ -123,8 +146,15 @@ struct VectorLeafSmoothRefit {
   FLC_HOSTDEV double Hess(const int child, const int t) const {
     return child >= 0 ? node_hess[At(child, t)] : leaf_sums[2 * At(~child, t) + 1];
   }
+  /*! \brief the rows that smooth target t in this child: without a label there the target takes its parent's output */
+  FLC_HOSTDEV data_size_t Count(const int child, const int t) const {
+    if (label_count == nullptr) {
+      return child >= 0 ? node_count[child] : leaf_count[~child];
+    }
+    return child >= 0 ? static_cast<data_size_t>(node_labels[At(child, t)]) : label_count[At(~child, t)];
+  }
   FLC_HOSTDEV void SetChildOutput(const int child, const int t, const double parent_output) const {
-    const data_size_t count = child >= 0 ? node_count[child] : leaf_count[~child];
+    const data_size_t count = Count(child, t);
     const double output = SplitGainMath::ApplyPathSmoothing<double>(
       Newton(Grad(child, t), Hess(child, t), count), path_smooth, count, parent_output);
     if (child >= 0) {
@@ -136,15 +166,18 @@ struct VectorLeafSmoothRefit {
   FLC_HOSTDEV void RunTarget(const int t) const {
     const int num_nodes = num_leaves - 1;
     if (num_nodes <= 0) {
-      leaf_output[At(0, t)] = Newton(leaf_sums[2 * At(0, t)], leaf_sums[2 * At(0, t) + 1], leaf_count[0]);
+      leaf_output[At(0, t)] = Newton(leaf_sums[2 * At(0, t)], leaf_sums[2 * At(0, t) + 1], Count(~0, t));
       return;
     }
     for (int i = num_nodes - 1; i >= 0; --i) {
       const int n = order[i];
       node_grad[At(n, t)] = Grad(left_child[n], t) + Grad(right_child[n], t);
       node_hess[At(n, t)] = Hess(left_child[n], t) + Hess(right_child[n], t);
+      if (label_count != nullptr) {
+        node_labels[At(n, t)] = static_cast<double>(Count(left_child[n], t)) + Count(right_child[n], t);
+      }
     }
-    node_output[At(0, t)] = Newton(node_grad[At(0, t)], node_hess[At(0, t)], node_count[0]);
+    node_output[At(0, t)] = Newton(node_grad[At(0, t)], node_hess[At(0, t)], Count(0, t));
     for (int i = 0; i < num_nodes; ++i) {
       const int n = order[i];
       const double output = node_output[At(n, t)];

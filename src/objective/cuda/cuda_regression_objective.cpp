@@ -27,11 +27,17 @@ void CUDARegressionL2loss::Init(const Metadata& metadata, data_size_t num_data) 
   CUDARegressionObjectiveInterface<RegressionL2loss>::Init(metadata, num_data);
 }
 
-CUDAMultiRegressionL2::CUDAMultiRegressionL2(const Config& config): CUDAObjectiveInterface<MultiRegressionL2>(config) {}
+CUDAMultiRegressionL2::CUDAMultiRegressionL2(const Config& config):
+CUDAObjectiveInterface<MultiRegressionL2>(config), num_gpu_(config.num_gpu) {}
 
 CUDAMultiRegressionL2::CUDAMultiRegressionL2(const std::vector<std::string>& strs): CUDAObjectiveInterface<MultiRegressionL2>(strs) {}
 
 CUDAMultiRegressionL2::~CUDAMultiRegressionL2() {}
+
+void CUDAMultiRegressionL2::Init(const Metadata& metadata, data_size_t num_data) {
+  CUDAObjectiveInterface<MultiRegressionL2>::Init(metadata, num_data);
+  CheckMissingLabelsUseOneGPU(missing_, num_target_, num_data, num_gpu_, "multi_regression", "Use num_gpu=1.");
+}
 
 CUDARegressionL1loss::CUDARegressionL1loss(const Config& config):
 CUDAPercentileRegressionObjective<RegressionL1loss>(config) {}

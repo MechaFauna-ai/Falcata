@@ -39,8 +39,14 @@ class CUDAMetadata {
 
   void SetLabel(const label_t* label, data_size_t len);
 
-  /*! \brief Exchange the label's device storage with another vector */
-  void SwapLabel(CUDAVector<label_t>* other) { cuda_label_.Swap(other); }
+  /*! \brief Exchange the device storage of the label and of the missing-label bitmask with other vectors */
+  void SwapLabel(CUDAVector<label_t>* label, CUDAVector<uint32_t>* label_missing) {
+    cuda_label_.Swap(label);
+    cuda_label_missing_.Swap(label_missing);
+  }
+
+  /*! \brief Upload the missing-label bitmask (Metadata::label_missing); an empty mask clears it */
+  void SetLabelMissing(const std::vector<uint32_t>& label_missing);
 
   void SetLabelUpperBound(const label_t* label_upper_bound, data_size_t len);
 
@@ -58,6 +64,9 @@ class CUDAMetadata {
   void SetInitScore(const double* init_score, data_size_t len);
 
   const label_t* cuda_label() const { return cuda_label_.RawData(); }
+
+  /*! \brief Device copy of Metadata::label_missing(), or nullptr if no label is missing */
+  const uint32_t* cuda_label_missing() const { return cuda_label_missing_.RawData(); }
 
   const label_t* cuda_label_upper_bound() const { return cuda_label_upper_bound_.RawData(); }
 
@@ -77,6 +86,7 @@ class CUDAMetadata {
 
  private:
   CUDAVector<label_t> cuda_label_;
+  CUDAVector<uint32_t> cuda_label_missing_;
   CUDAVector<label_t> cuda_label_upper_bound_;
   CUDAVector<label_t> cuda_weights_;
   CUDAVector<data_size_t> cuda_query_boundaries_;
