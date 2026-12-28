@@ -18,6 +18,12 @@ from falcata.neural_tabular import NeuralTabularModel
 CUDA_ENABLED = os.environ.get("TASK", "").lower() == "cuda"
 
 
+# A spent time_limit still gives the first families 1 ms, and one tree per fold makes a complete family. With this
+# many rows and folds, the first round takes about 100 times as long, so these fits fail on fast machines too.
+SPENT_LIMIT_ROWS = 20000
+SPENT_LIMIT_FOLDS = 10
+
+
 def _make_binary_data(n: int = 800, p: int = 16, seed: int = 42):
     rng = np.random.default_rng(seed)
     X = rng.standard_normal((n, p)).astype(np.float32)
@@ -260,11 +266,12 @@ def test_diverse_ensemble_cpu_time_limit_binary_and_export(batch_mode):
         for i in range(6)
     ]
 
+    X_long, y_long = _make_binary_data(n=SPENT_LIMIT_ROWS, p=16, seed=23)
     with pytest.raises(flc.basic.FalcataError, match="expired before any complete"):
         DiverseEnsemble(
             task="binary",
             specs=specs,
-            nfold=3,
+            nfold=SPENT_LIMIT_FOLDS,
             batch_mode=batch_mode,
             device_type="cpu",
             base_params={"num_threads": 2},
@@ -273,7 +280,7 @@ def test_diverse_ensemble_cpu_time_limit_binary_and_export(batch_mode):
             neural_tabular=False,
             meta_learner="linear",
             time_limit=1e-5,
-        ).fit(X, y)
+        ).fit(X_long, y_long)
 
     try:
         de = DiverseEnsemble(
@@ -402,11 +409,12 @@ def test_pr29_review_regressions_stage1_log1p_special_only_and_legacy_pickle():
 
 def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
     Xr, yr = _make_regression_data(n=600, p=12, seed=29)
+    Xr_long, yr_long = _make_regression_data(n=SPENT_LIMIT_ROWS, p=12, seed=29)
     with pytest.raises(flc.basic.FalcataError, match="expired before any complete"):
         DiverseEnsemble(
             task="regression",
             preset="fast",
-            nfold=3,
+            nfold=SPENT_LIMIT_FOLDS,
             num_boost_round=40,
             early_stopping_rounds=0,
             device_type="cpu",
@@ -415,7 +423,7 @@ def test_diverse_ensemble_cpu_time_limit_regression_and_multiclass():
             neural_tabular=False,
             meta_learner="linear",
             time_limit=1e-5,
-        ).fit(Xr, yr)
+        ).fit(Xr_long, yr_long)
 
     try:
         de_r = DiverseEnsemble(
