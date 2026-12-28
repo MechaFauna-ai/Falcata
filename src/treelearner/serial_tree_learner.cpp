@@ -4037,11 +4037,9 @@ Tree* SerialTreeLearner::TrainVectorLeaf(const score_t* gradients, const score_t
   hist_builder->Init(train_data_, active_features, feat_bin_offsets, K, num_threads);
   auto build_hist_for_leaf = [&](int leaf) {
     auto& hbuf = leaf_hists[static_cast<size_t>(leaf)];
-    hist_builder->Release(&hbuf);
-    hbuf = hist_builder->Acquire(leaf_hist_doubles);
     data_size_t cnt = 0;
     const data_size_t* idx = data_partition_->GetIndexOnLeaf(leaf, &cnt);
-    hist_builder->Build(idx, cnt, shared_hess, sketch_grad, data_stride, hbuf.data());
+    hist_builder->Build(idx, cnt, shared_hess, sketch_grad, data_stride, &hbuf);
   };
 
   auto subtract_hist_inplace = [&](int parent_leaf, int smaller_leaf) {

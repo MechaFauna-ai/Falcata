@@ -122,11 +122,13 @@ class VectorHistogramBuilder {
   }
 
   /*!
-   * \brief Overwrite hist with the histogram of rows idx[0, cnt)
+   * \brief Set *out, which may hold an old histogram, to the histogram of rows idx[0, cnt)
    * \param grad K gradient planes of plane_stride rows each
    */
   void Build(const data_size_t* idx, data_size_t cnt, const score_t* hess, const score_t* grad, size_t plane_stride,
-             double* hist) {
+             std::vector<double>* out) {
+    const bool is_zero = Acquire(bin_offsets_.back() * static_cast<size_t>(width_), out);
+    double* hist = out->data();
     const int num_features = static_cast<int>(columns_.size());
     const size_t block_rows = static_cast<size_t>(std::min(std::max(cnt, 1), kBlockRows));
     if (gathered_.size() < block_rows * static_cast<size_t>(width_)) {
@@ -141,8 +143,10 @@ class VectorHistogramBuilder {
       uint32_t bins[kBlockRows];
 #pragma omp for schedule(static)
       for (int fi = 0; fi < num_features; ++fi) {
-        std::fill(hist + bin_offsets_[static_cast<size_t>(fi)] * static_cast<size_t>(width_),
-                  hist + bin_offsets_[static_cast<size_t>(fi) + 1] * static_cast<size_t>(width_), 0.0);
+        if (!is_zero) {
+          std::fill(hist + bin_offsets_[static_cast<size_t>(fi)] * static_cast<size_t>(width_),
+                    hist + bin_offsets_[static_cast<size_t>(fi) + 1] * static_cast<size_t>(width_), 0.0);
+        }
         if (columns_[static_cast<size_t>(fi)].iterator != nullptr) {
           columns_[static_cast<size_t>(fi)].iterator->Reset(0);
         }
@@ -169,17 +173,6 @@ class VectorHistogramBuilder {
     }
   }
 
-  /*! \brief A histogram buffer with unspecified contents, reusing a released one when there is one */
-  std::vector<double> Acquire(size_t size) {
-    std::vector<double> buffer;
-    if (!pool_.empty()) {
-      buffer = std::move(pool_.back());
-      pool_.pop_back();
-    }
-    buffer.resize(size);
-    return buffer;
-  }
-
   /*! \brief Hand a histogram buffer back, leaving *buffer empty */
   void Release(std::vector<double>* buffer) {
     if (!buffer->empty()) {
@@ -200,6 +193,19 @@ class VectorHistogramBuilder {
   }
 
  private:
+  /*! \brief Make *buffer size long, from a released buffer when one is large enough; true if it is all zero */
+  bool Acquire(size_t size, std::vector<double>* buffer) {
+    Release(buffer);
+    if (!pool_.empty() && pool_.back().capacity() >= size) {
+      *buffer = std::move(pool_.back());
+      pool_.pop_back();
+      buffer->resize(size);
+      return false;
+    }
+    *buffer = std::vector<double>(size);
+    return true;
+  }
+
   /*! \brief Smallest number of histogram additions for which starting a thread team pays off */
   static constexpr int64_t kMinParallelWork = 1 << 14;
 

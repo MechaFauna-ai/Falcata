@@ -35,7 +35,8 @@ std::vector<double> MakeData(int num_rows, int num_cols, std::mt19937* rng) {
         case 2: row[j] = r % 4; break;
         case 3: row[j] = r % 14; break;
         case 4: row[j] = r % 50 == 0 ? normal(*rng) : 0.0; break;
-        default: row[j] = i % num_cols == j ? 1.0 + r % 3 : 0.0; break;
+        // never nonzero together, and dense enough together for a dense bundle
+        default: row[j] = i % 5 / 2 == j / 6 ? 1.0 + r % 3 : 0.0; break;
       }
     }
   }
@@ -94,6 +95,7 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
   const int num_cols = 12;
   const ScopedSubByteBins sub_byte_bins;
   std::mt19937 rng(7);
+  bool has_dense_bundle = false;
   std::set<int> bit_widths;  // 0: read through the iterator
   const std::vector<double> data = MakeData(num_rows, num_cols, &rng);
   for (const std::string max_bin : {"15", "255", "1000"}) {
@@ -111,6 +113,7 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
       uint32_t min_bin = 0, max_bin = 0, most_freq_bin = 0;
       const void* dense = dataset->GetDenseFeatureData(f, &bit_type, &min_bin, &max_bin, &most_freq_bin);
       bit_widths.insert(dense == nullptr ? 0 : bit_type);
+      has_dense_bundle |= dense != nullptr && min_bin > 1;
     }
     ASSERT_GT(features.size(), 6u);
     for (const int num_planes : {2, 3, 4, 7, 12, 16}) {
@@ -135,10 +138,8 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
               rows.push_back(i);
             }
           }
-          builder.Release(&hist);
-          hist = builder.Acquire(offsets.back() * (num_planes + 1));  // holds the previous histogram: must be cleared
           builder.Build(rows.data(), static_cast<data_size_t>(rows.size()), hess.data(), grad.data(), stride,
-                        hist.data());
+                        &hist);  // reuses the previous histogram's buffer, which must be cleared
           EXPECT_EQ(hist, ReferenceHistogram(dataset, features, offsets, rows, hess, grad, stride, num_planes))
               << "max_bin=" << max_bin << " planes=" << num_planes << " threads=" << num_threads
               << " rows=" << rows.size();
@@ -147,6 +148,7 @@ TEST(VectorLeafHistogram, EqualsTheRowByRowDefinitionBitForBit) {
     }
     ASSERT_EQ(0, FLC_DatasetFree(handle));
   }
+  EXPECT_TRUE(has_dense_bundle);
   EXPECT_EQ(bit_widths, (std::set<int>{0, 1, 2, 4, 8, 16}));
 }
 
