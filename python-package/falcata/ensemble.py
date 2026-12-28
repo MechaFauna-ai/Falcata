@@ -2841,6 +2841,14 @@ class Ensemble:
             es_mode_int = _ES_MEAN if early_stopping_mode == "mean" else _ES_PER_FOLD
 
         valid_metric_kind = self._resolve_valid_metric_kind(require_supported=fold_arr is not None)
+        if self._is_soft and fold_arr is not None:
+            for ov in per_member_ov:
+                names = _get_param_by_aliases(ov, "metric", None) or ()
+                names = names.split(",") if isinstance(names, str) else names
+                if any(str(m).strip().lower() not in ("", *_SOFT_LABEL_OBJECTIVES) for m in names):
+                    raise ValueError(
+                        f"objective='cross_entropy' validates with metric='cross_entropy' only, got {ov!r}"
+                    )
         use_cpu_trainer = dev_str == "cpu"
         use_metal_trainer = dev_str == "metal"
 

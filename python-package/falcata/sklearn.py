@@ -956,7 +956,8 @@ class FalcataModel(_FalcataModelBase):
                 _log_warning(f"Found '{alias}' in params. Will use it instead of 'objective' argument")
                 if stage == "fit":
                     self._objective = obj
-        if stage == "fit" and getattr(self, "soft_labels", False) and self._objective is None:
+        soft_labels = isinstance(self, FalcataClassifier) and params.pop("soft_labels", False)
+        if stage == "fit" and soft_labels and self._objective is None:
             self._objective = "cross_entropy"  # an objective alias set to None
         if stage == "fit":
             if self._objective is None:
@@ -984,7 +985,6 @@ class FalcataModel(_FalcataModelBase):
         params.pop("class_weight", None)
         params.pop("compression", None)
         params.pop("compression_kwargs", None)
-        params.pop("soft_labels", None)
 
         if isinstance(params["random_state"], np.random.RandomState):
             params["random_state"] = params["random_state"].randint(np.iinfo(np.int32).max)
@@ -2015,7 +2015,9 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
                 out.extend([m.strip().lower() for m in item.split(",")] if isinstance(item, str) else [item])
             return [m for m in out if m is not None and m != ""]
 
-        metrics = ["cross_entropy" if m in ("logloss", "binary_logloss") else m for m in split_names(eval_metric)]
+        aliases = {"logloss": "cross_entropy", "binary_logloss": "cross_entropy", "multi_logloss": "cross_entropy"}
+        aliases.update(error="binary_error", multi_error="binary_error")
+        metrics = [aliases.get(m, m) if isinstance(m, str) else m for m in split_names(eval_metric)]
         named = [m for m in metrics if isinstance(m, str)]
         for alias in _ConfigAliases.get("metric"):
             value = params.get(alias)

@@ -291,7 +291,7 @@ def _check_soft_label_params(params: Dict[str, Any], where: str) -> None:
         )
     metric = canon.get("metric") or ()
     names = metric.split(",") if isinstance(metric, str) else metric
-    if any(str(m).strip().lower() not in ("", "none", *_SOFT_LABEL_OBJECTIVES) for m in names):
+    if any(str(m).strip().lower() not in ("", *_SOFT_LABEL_OBJECTIVES) for m in names):
         raise ValueError(f"soft_labels=True validates with metric='cross_entropy', but {where} sets metric={metric!r}.")
     for name, neutral in _SOFT_LABEL_REFUSED_PARAMS.items():
         value = canon.get(name)
@@ -3490,6 +3490,8 @@ class DiverseEnsemble:
         else:
             self.num_class_ = 1
             default_obj = "binary" if self.task == "binary" else "regression"
+            if self._soft_labels and base_params.get("objective") is None:
+                base_params.pop("objective", None)
             base_params.setdefault("objective", "cross_entropy" if self._soft_labels else default_obj)
         # an unset device_type means auto, as in train()
         if base_params.get("device_type") is None:

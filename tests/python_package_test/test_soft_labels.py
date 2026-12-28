@@ -496,6 +496,7 @@ def test_first_tree_without_a_split_predicts_the_mean_label(device, boost_from_a
         "objective": "cross_entropy",
         "device_type": device,
         "boost_from_average": boost_from_average,
+        "min_gain_to_split": 1.0,  # rounding alone can give a constant label a gain above 0
         "verbose": -1,
     }
     ens = flc.Ensemble(params, members=2, num_boost_round=3)
@@ -538,15 +539,36 @@ def test_unset_objective_alias_keeps_cross_entropy():
     assert clf.booster_.dump_model()["objective"].startswith("cross_entropy")
 
 
+def test_soft_labels_belongs_to_the_classifier():
+    X, y, _ = _data(n=300)
+    reg = flc.FalcataRegressor(soft_labels=True, n_estimators=2, verbose=-1).fit(X, y)
+    assert reg.booster_.dump_model()["objective"].startswith("regression")
+
+
+def test_classifier_metric_aliases_on_hard_evaluation_labels():
+    X, y, p = _data(n=300)
+    clf = flc.FalcataClassifier(soft_labels=True, n_estimators=2, verbose=-1)
+    clf.fit(X, y, eval_set=[(X, (p > 0.5).astype(int))], eval_metric=["logloss", "error"])
+    assert set(clf.evals_result_["valid_0"]) == {"cross_entropy", "binary_error"}
+
+
+def test_member_metric_overrides_are_checked():
+    X, y, _ = _data(n=300)
+    params = {"objective": "cross_entropy", "device_type": "cpu", "verbose": -1}
+    ens = flc.Ensemble(params, members=[{"metric": "auc"}, {"metric": "binary_error"}], num_boost_round=2)
+    with pytest.raises(ValueError, match="cross_entropy"):
+        ens.fit(flc.Dataset(X, y, params=params), fold_ids=np.arange(300) % 2)
+
+
 def test_spec_metric_and_objective_alias():
     X, y, _ = _data(n=400)
-    for params in ({"metric": "auc"}, {"metric": "auc", "linear_tree": True}):
+    for params in ({"metric": "auc"}, {"metric": "auc", "linear_tree": True}, {"metric": "None"}):
         with pytest.raises(ValueError, match="metric"):
             flc.DiverseEnsemble(soft_labels=True, specs=[flc.ModelSpec("a", params)])
     ens = flc.DiverseEnsemble(
         soft_labels=True,
         specs=[flc.ModelSpec("a", {"objective": "xentropy", "num_leaves": 7})],
-        base_params={"device_type": "cpu", "verbose": -1},
+        base_params={"objective": None, "device_type": "cpu", "verbose": -1},
         num_boost_round=5,
     ).fit(X, y)
     assert ens.predict_proba(X).shape[0] == 400
