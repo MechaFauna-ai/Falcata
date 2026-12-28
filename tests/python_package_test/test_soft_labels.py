@@ -622,6 +622,27 @@ def test_selector_merges_cross_entropy_boosters_only():
         )
 
 
+def test_label_shape_precision_and_objective_spelling():
+    X, y, _ = _data(n=300)
+    with pytest.raises(ValueError, match="one label per row"):
+        flc.DiverseEnsemble(soft_labels=True).fit(X, np.column_stack([1 - y, y])[:150])
+    above = np.asarray(y, dtype=np.float64).copy()
+    above[0] = 1.00000001
+    with pytest.raises(ValueError, match="probability"):
+        flc.DiverseEnsemble(soft_labels=True).fit(X, above)
+    clf = flc.FalcataClassifier(soft_labels=True, objective="CROSS_ENTROPY", n_estimators=3, verbose=-1).fit(X, y)
+    hard = (y > 0.5).astype(int)
+    assert clf.score(X, hard.astype(object)) == clf.score(X, hard)
+    params = {"objective": "cross_entropy", "device_type": "cpu", "verbose": -1}
+    members = [{"objective": "cross_entropy"}, {"objective": "xentropy"}]
+    ens = flc.Ensemble(params, members=members, num_boost_round=2).fit(flc.Dataset(X, y, params=params))
+    assert len(ens.boosters_) == 2
+    with pytest.raises(flc.basic.FalcataError, match="immutable"):
+        flc.Ensemble(params, members=[{"objective": "binary"}] * 2, num_boost_round=2).fit(
+            flc.Dataset(X, y, params=params)
+        )
+
+
 def test_class_weight_and_a_non_boolean_flag_are_refused():
     X, y, _ = _data(n=300)
     with pytest.raises(ValueError, match="class_weight"):

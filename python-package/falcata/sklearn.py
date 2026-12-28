@@ -1980,7 +1980,9 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             raise ValueError(f"soft_labels must be True or False, got {self.soft_labels!r}")
         for alias in _ConfigAliases.get("objective"):
             objective = params.get(alias)
-            if objective is not None and not (isinstance(objective, str) and objective in _SOFT_LABEL_OBJECTIVES):
+            if objective is not None and not (
+                isinstance(objective, str) and objective.strip().lower() in _SOFT_LABEL_OBJECTIVES
+            ):
                 raise ValueError(f"soft_labels=True trains objective='cross_entropy', got {alias}={objective!r}")
         if self.class_weight is not None or eval_class_weight is not None:
             raise ValueError("soft_labels=True does not support class weights; use sample_weight instead")
@@ -2050,6 +2052,7 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
                     "score() is the accuracy, which needs hard 0/1 labels; compare predict_proba(X)[:, 1] with "
                     "the soft labels instead, for example with falcata.ensemble.eval_oof_loss(..., metric='cross_entropy')"
                 )
+            y = labels
         return super().score(X, y, sample_weight=sample_weight)
 
     def _more_tags(self) -> Dict[str, Any]:

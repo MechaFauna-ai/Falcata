@@ -3437,13 +3437,16 @@ class DiverseEnsemble:
         self.time_limit_reached_ = False
         eff_time_limit: Optional[float] = getattr(self, "time_limit", None)
         fit_deadline: Optional[float] = (t_total + eff_time_limit) if eff_time_limit is not None else None
-        y_arr = np.asarray(y, dtype=np.float32).ravel()
-        n_rows = y_arr.shape[0]
         self._soft_labels = self._resolve_soft_labels()
         if self._soft_labels:
-            if not np.all((y_arr >= 0.0) & (y_arr <= 1.0)):  # also refuses NaN
+            y_raw = np.asarray(y, dtype=np.float64)
+            if y_raw.ndim != 1 and y_raw.shape != (y_raw.size, 1):
+                raise ValueError(f"soft_labels=True requires one label per row, but y has shape {y_raw.shape}")
+            if not np.all((y_raw >= 0.0) & (y_raw <= 1.0)):  # also refuses NaN
                 raise ValueError("soft_labels=True requires every label to be a probability in [0, 1]")
-        elif self.task == "binary":
+        y_arr = np.asarray(y, dtype=np.float32).ravel()
+        n_rows = y_arr.shape[0]
+        if self.task == "binary" and not self._soft_labels:
             n_soft = int(np.count_nonzero((y_arr > 0.0) & (y_arr < 1.0)))
             if n_soft > 0:
                 warnings.warn(
@@ -4685,7 +4688,10 @@ class DiverseEnsemble:
         nt_reserve_s = 0.0
         if fit_deadline is not None and eff_time_limit is not None:
             if self.neural_tabular is True or (
-                self.neural_tabular == "auto" and self.preset != "fast" and self.specs_input is None
+                self.neural_tabular == "auto"
+                and self.preset != "fast"
+                and self.specs_input is None
+                and not self._soft_labels  # no neural members then
             ):
                 nt_res_cap = 45.0 if self.preset in ("max", "tabarena") else 25.0
                 nt_res_frac = 0.20 if self.preset in ("max", "tabarena") else 0.12

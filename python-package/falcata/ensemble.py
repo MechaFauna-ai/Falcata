@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from os import environ
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import AbstractSet, Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -2450,12 +2451,14 @@ class Ensemble:
                     cls = _classify_override(key)
                     if cls == "immutable":
                         # Binary and focal share ObjKind::kBinary; focal is simply focal_gamma > 0 on binary.
-                        compat_binary_focal = (
-                            self._is_binary
-                            and key in _ConfigAliases.get("objective")
-                            and str(val).strip().lower() in _BINARY_OBJECTIVES
-                        )
-                        if not compat_binary_focal:
+                        # Repeating a soft-label objective changes nothing.
+                        same_kind: AbstractSet[str] = frozenset()
+                        if self._is_binary:
+                            same_kind = _BINARY_OBJECTIVES
+                        elif self._is_soft:
+                            same_kind = _SOFT_LABEL_OBJECTIVES
+                        compatible = key in _ConfigAliases.get("objective") and str(val).strip().lower() in same_kind
+                        if not compatible:
                             raise FalcataError(
                                 f"Parameter '{key}' is dataset/global-immutable and cannot vary across members."
                             )

@@ -666,9 +666,10 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
          metric_name == "binary_error" || metric_name == "binary_focal")) {
       const label_t* label = ds_va->metadata().label();
       for (data_size_t i = 0; i < ds_va->num_data(); ++i) {
-        if (label[i] > 0.0f && label[i] < 1.0f) {
-          Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d: metric=%s needs hard 0/1 labels, but some held-out "
-                     "labels lie strictly between 0 and 1; use metric=cross_entropy", m, metric_name.c_str());
+        if (label[i] != 0.0f && label[i] != 1.0f) {
+          Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d: metric=%s needs hard 0/1 labels, but a held-out label "
+                     "is %g; use metric=cross_entropy for labels in [0, 1]", m, metric_name.c_str(),
+                     static_cast<double>(label[i]));
         }
       }
     }
