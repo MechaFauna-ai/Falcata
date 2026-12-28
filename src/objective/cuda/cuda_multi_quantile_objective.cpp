@@ -14,7 +14,8 @@ namespace Falcata {
 CUDAMultiQuantileLoss::CUDAMultiQuantileLoss(const Config& config)
     : CUDAObjectiveInterface<MultiQuantileLoss>(config),
       num_gpu_(config.num_gpu),
-      deterministic_(config.deterministic) {}
+      deterministic_(config.deterministic) {
+}
 
 CUDAMultiQuantileLoss::CUDAMultiQuantileLoss(const std::vector<std::string>& strs)
     : CUDAObjectiveInterface<MultiQuantileLoss>(strs) {}

@@ -15,6 +15,7 @@
 #endif  // __CUDACC__
 
 #include <cmath>
+#include <cstdint>
 #include <type_traits>
 
 namespace Falcata {
@@ -107,13 +108,15 @@ __device__ __forceinline__ void AtomicAddExactOrNonFinite(
 template <int K_DIGITS>
 __device__ __forceinline__ void CarryExactSum(ExactSumDigit* digits) {
   for (int i = 0; i + 1 < K_DIGITS; ++i) {
-    const ExactSumDigit carry = digits[i] >> 32;
-    digits[i] &= 0xffffffffLL;
+    const uint64_t u = static_cast<uint64_t>(digits[i]);
+    const ExactSumDigit carry = static_cast<ExactSumDigit>(
+        digits[i] < 0 ? ~((~u) >> 32) : (u >> 32));
+    digits[i] = static_cast<ExactSumDigit>(u & 0xFFFFFFFFULL);
     digits[i + 1] += carry;
   }
 }
 
-/*! \brief Reconstructs the exact-sum accumulator into a double in fixed descending digit order. */
+/*! \brief Reconstructs the carried exact-sum accumulator to the exact IEEE-754 round-to-nearest-even double. */
 template <typename ScalarT>
 __device__ __forceinline__ double ExactSumValue(const ExactSumDigit* sum) {
   constexpr int kDigits = ExactSumTraits<ScalarT>::kDigits;
@@ -130,11 +133,88 @@ __device__ __forceinline__ double ExactSumValue(const ExactSumDigit* sum) {
     }
     CarryExactSum<kDigits>(digits);
   }
-  double value = 0.0;
-  for (int i = kDigits - 1; i >= 0; --i) {
-    value += ldexp(static_cast<double>(digits[i]), 32 * i + kMinExponent);
+
+  int top = kDigits - 1;
+  while (top >= 0 && digits[top] == 0LL) {
+    --top;
   }
-  return negative ? -value : value;
+  if (top < 0) {
+    return 0.0;
+  }
+
+  const uint64_t sign_bit = negative ? (1ULL << 63) : 0ULL;
+  const uint64_t top_val = static_cast<uint64_t>(digits[top]);
+  const int top_msb = 63 - __clzll(static_cast<long long>(top_val));  // NOLINT(runtime/int)
+  const int msb_pos = 32 * top + top_msb;
+  int exp2 = msb_pos + kMinExponent;
+  if (exp2 >= 1024) {
+    return __longlong_as_double(static_cast<long long>(sign_bit | 0x7FF0000000000000ULL));  // NOLINT(runtime/int)
+  }
+
+  if (exp2 < -1022) {
+    // Double subnormal (only reachable when kMinExponent == -1074): exact bits lie in [0, 51].
+    const uint64_t frac = static_cast<uint64_t>(digits[0]) | (static_cast<uint64_t>(digits[1]) << 32);
+    return __longlong_as_double(static_cast<long long>(sign_bit | frac));  // NOLINT(runtime/int)
+  }
+
+  // Normal double: extract 53-bit significand at [lsb_pos, msb_pos] and round-to-nearest-even once.
+  const int lsb_pos = msb_pos - 52;
+  uint64_t mantissa = 0ULL;
+  if (lsb_pos < 0) {
+    // Only reachable for narrow ScalarT (e.g. float subnormals where kMinExponent == -149):
+    // all nonzero bits lie in digits[0..1] and fit in double with zero rounding.
+    const uint64_t low64 = static_cast<uint64_t>(digits[0]) | (static_cast<uint64_t>(digits[1]) << 32);
+    mantissa = (low64 << (-lsb_pos)) & 0x001FFFFFFFFFFFFFULL;
+  } else {
+    const int l0 = lsb_pos >> 5;
+    const int s0 = lsb_pos & 31;
+    mantissa = static_cast<uint64_t>(digits[l0]) >> s0;
+    int filled = 32 - s0;
+    if (l0 + 1 < kDigits) {
+      mantissa |= static_cast<uint64_t>(digits[l0 + 1]) << filled;
+    }
+    filled += 32;
+    if (filled < 53 && l0 + 2 < kDigits) {
+      mantissa |= static_cast<uint64_t>(digits[l0 + 2]) << filled;
+    }
+    mantissa &= 0x001FFFFFFFFFFFFFULL;
+
+    if (lsb_pos > 0) {
+      const int rb_pos = lsb_pos - 1;
+      const uint64_t round_bit = (static_cast<uint64_t>(digits[rb_pos >> 5]) >> (rb_pos & 31)) & 1ULL;
+      bool sticky = false;
+      if (rb_pos > 0) {
+        const int st_limb = (rb_pos - 1) >> 5;
+        const int st_bits = ((rb_pos - 1) & 31) + 1;
+        const uint64_t st_mask = (st_bits == 32) ? 0xFFFFFFFFULL : ((1ULL << st_bits) - 1ULL);
+        if ((static_cast<uint64_t>(digits[st_limb]) & st_mask) != 0ULL) {
+          sticky = true;
+        } else {
+          for (int j = 0; j < st_limb; ++j) {
+            if (digits[j] != 0LL) {
+              sticky = true;
+              break;
+            }
+          }
+        }
+      }
+      if (round_bit != 0ULL && (sticky || ((mantissa & 1ULL) != 0ULL))) {
+        ++mantissa;
+        if (mantissa == (1ULL << 53)) {
+          mantissa >>= 1;
+          ++exp2;
+          if (exp2 >= 1024) {
+            return __longlong_as_double(
+                static_cast<long long>(sign_bit | 0x7FF0000000000000ULL));  // NOLINT(runtime/int)
+          }
+        }
+      }
+    }
+  }
+
+  const uint64_t raw_exp = static_cast<uint64_t>(exp2 + 1023);
+  return __longlong_as_double(
+      static_cast<long long>(sign_bit | (raw_exp << 52) | (mantissa & 0x000FFFFFFFFFFFFFULL)));  // NOLINT(runtime/int)
 }
 
 /*! \brief Reconstructs the exact-sum accumulator, honoring any recorded Inf/NaN bitmask. */

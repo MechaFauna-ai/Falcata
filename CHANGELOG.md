@@ -67,11 +67,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   those models can change once in their last bits; runs without
   `deterministic=True` are unchanged.
 - Fixed: CUDA `refit` (`FitByExistingTree`) and multi-GPU weighted L1, quantile,
-  MAPE, and multi-quantile leaf renewal (`WeightedRadixHistKernel`) summed
-  floating-point values with `atomicAdd` even with `deterministic=True`, so
-  identical runs could give different models. With `deterministic=True`, both
-  now use order-independent exact sums, so those models can change once in their
-  last bits; runs without `deterministic=True` are unchanged.
+  MAPE, and multi-quantile leaf renewal (`WeightedRadixHistKernel` and
+  `WeightedInitTotalsKernel`) summed floating-point values with `atomicAdd` or
+  row-order reductions even with `deterministic=True`, so identical runs could
+  give different models. With `deterministic=True`, both now use
+  order-independent exact sums within each GPU, so those models can change once
+  in their last bits; runs without `deterministic=True` are unchanged.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
 - Fixed: random forests with ranger's rules (`falcata.ranger`, `rules="ranger"`)

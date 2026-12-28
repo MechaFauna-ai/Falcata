@@ -326,9 +326,11 @@ __global__ void ReduceLeafStatKernel_ExactSharedMemory(
   }
   __syncthreads();
 
-  const data_size_t stride = static_cast<data_size_t>(gridDim.x) * static_cast<data_size_t>(blockDim.x);
-  for (data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-       data_index < num_data;
+  const size_t num_data_u = static_cast<size_t>(num_data);
+  const size_t stride = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t data_index = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                           static_cast<size_t>(threadIdx.x);
+       data_index < num_data_u;
        data_index += stride) {
     const int leaf_index = data_index_to_leaf_index[data_index];
     if (leaf_index >= 0 && leaf_index < num_leaves) {
@@ -381,8 +383,9 @@ __global__ void ReduceLeafStatKernel_ExactGlobalMemory(
   unsigned int* nonfin_grad_buffer,
   unsigned int* nonfin_hess_buffer,
   data_size_t* leaf_count_stat_buffer) {
-  const data_size_t data_index = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
-  if (data_index < num_data) {
+  const size_t data_index = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                            static_cast<size_t>(threadIdx.x);
+  if (data_index < static_cast<size_t>(num_data)) {
     const int leaf_index = data_index_to_leaf_index[data_index];
     if (leaf_index >= 0 && leaf_index < num_leaves) {
       const size_t off = static_cast<size_t>(leaf_index) * kRefitExactDigits;

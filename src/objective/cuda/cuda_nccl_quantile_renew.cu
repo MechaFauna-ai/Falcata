@@ -267,6 +267,7 @@ __global__ void UnweightedFinalizeKernel(
 
 // ---------- Weighted multi-leaf 8-pass radix select ----------
 
+template <bool DETERMINISTIC>
 __global__ void WeightedInitTotalsKernel(
     const double* __restrict__ score,
     const label_t* __restrict__ label,
@@ -277,9 +278,21 @@ __global__ void WeightedInitTotalsKernel(
     const data_size_t* __restrict__ data_start_in_leaf,
     uint64_t* __restrict__ out_counts,
     double* __restrict__ out_weights) {
+  constexpr int kExactDigits = ExactSumTraits<label_t>::kDigits;
   const int leaf = static_cast<int>(blockIdx.x);
   const data_size_t start = data_start_in_leaf[leaf];
   const data_size_t n = num_data_in_leaf[leaf];
+  __shared__ ExactSumDigit s_w_exact[DETERMINISTIC ? kExactDigits : 1];
+  __shared__ unsigned int s_w_nonfin;
+  if constexpr (DETERMINISTIC) {
+    if (threadIdx.x < static_cast<unsigned int>(kExactDigits)) {
+      s_w_exact[threadIdx.x] = 0;
+    }
+    if (threadIdx.x == 0) {
+      s_w_nonfin = 0u;
+    }
+    __syncthreads();
+  }
   uint64_t local_cnt = 0ULL;
   double local_w = 0.0;
   for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < n;
@@ -294,16 +307,27 @@ __global__ void WeightedInitTotalsKernel(
       continue;
     }
     ++local_cnt;
-    local_w += w;
+    if constexpr (DETERMINISTIC) {
+      AtomicAddExactOrNonFinite<label_t, true>(s_w_exact, &s_w_nonfin, w);
+    } else {
+      local_w += w;
+    }
   }
   __shared__ uint64_t s_cnt[WARPSIZE];
-  __shared__ double s_w[WARPSIZE];
+  __shared__ double s_w[DETERMINISTIC ? 1 : WARPSIZE];
   const uint64_t total_cnt = ShuffleReduceSum<uint64_t>(local_cnt, s_cnt, blockDim.x);
   __syncthreads();
-  const double total_w = ShuffleReduceSum<double>(local_w, s_w, blockDim.x);
-  if (threadIdx.x == 0) {
-    out_counts[leaf] = total_cnt;
-    out_weights[leaf] = total_w;
+  if constexpr (DETERMINISTIC) {
+    if (threadIdx.x == 0) {
+      out_counts[leaf] = total_cnt;
+      out_weights[leaf] = ExactSumValueOrNonFinite<label_t>(s_w_exact, s_w_nonfin);
+    }
+  } else {
+    const double total_w = ShuffleReduceSum<double>(local_w, s_w, blockDim.x);
+    if (threadIdx.x == 0) {
+      out_counts[leaf] = total_cnt;
+      out_weights[leaf] = total_w;
+    }
   }
 }
 
@@ -626,10 +650,17 @@ void NCCLRenewTreeOutputQuantileCUDA(
       w_nonfin_global.Resize(static_cast<size_t>(num_leaves) * kRadixBins);
     }
 
-    WeightedInitTotalsKernel<<<num_leaves, kQuantileBlockThreads>>>(
-        score, label, weight, skip_nonpositive_weights,
-        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        counts.RawData(), weights.RawData());
+    if (deterministic) {
+      WeightedInitTotalsKernel<true><<<num_leaves, kQuantileBlockThreads>>>(
+          score, label, weight, skip_nonpositive_weights,
+          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+          counts.RawData(), weights.RawData());
+    } else {
+      WeightedInitTotalsKernel<false><<<num_leaves, kQuantileBlockThreads>>>(
+          score, label, weight, skip_nonpositive_weights,
+          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+          counts.RawData(), weights.RawData());
+    }
     NCCLGroupStart();
     NCCLAllReduce<uint64_t>(counts.RawDataReadOnly(), counts.RawData(),
                             static_cast<size_t>(num_leaves), ncclUint64, ncclSum, nccl_comm, nullptr);

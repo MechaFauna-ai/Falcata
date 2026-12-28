@@ -1928,6 +1928,15 @@ TEST(CUDANCCLFoundations, WeightedQuantileRenewDeterministicIdenticalAcrossRuns)
   std::vector<double> h_out(kNumLeaves);
   std::vector<uint64_t> ref_bits;
   for (int r = 0; r < 10; ++r) {
+    if (r >= 5) {
+      // Re-shuffle row order inside every leaf to verify total-weight and radix-hist order invariance
+      // (as happens with oblivious trees where ScatterRowsPerLeafFromMapKernel scatters atomically).
+      for (int l = 0; l < kNumLeaves; ++l) {
+        std::shuffle(indices.begin() + starts[l], indices.begin() + starts[l] + counts[l], rng);
+      }
+      CopyFromHostToCUDADevice<data_size_t>(
+          d_indices.RawData(), indices.data(), indices.size(), __FILE__, __LINE__);
+    }
     std::vector<uint64_t> cur_bits;
     cur_bits.reserve(alphas.size() * kNumLeaves);
     for (const double alpha : alphas) {
@@ -1949,6 +1958,55 @@ TEST(CUDANCCLFoundations, WeightedQuantileRenewDeterministicIdenticalAcrossRuns)
       EXPECT_EQ(cur_bits, ref_bits) << "run " << r << " differed under deterministic=true";
     }
   }
+
+  // Boundary rounding & row-permutation invariance checks:
+  // 1) Weights [2^-54, 2^-53, 1, 1] with residuals [0, 0, 0, 2] at alpha=0.5:
+  //    exact bucket-0 weight is 1 + 3*2^-54 -> rounds once to 1 + 2^-52 > threshold (1 + 2^-53),
+  //    selecting 0.0 (double-rounding across limbs would give 1.0 and return 2.0).
+  // 2) Weights [1, 2^-55, 2^-52, 1] with residuals [0, 0, 0, 2] at alpha=0.5:
+  //    reversing/swapping row order must yield bit-identical 0.0.
+  auto run_boundary = [&](const std::vector<Falcata::label_t>& b_lbl,
+                          const std::vector<Falcata::label_t>& b_w,
+                          const std::vector<data_size_t>& b_idx) -> double {
+    const size_t n = b_lbl.size();
+    std::vector<double> b_sc(n, 0.0);
+    std::vector<data_size_t> b_st = {0};
+    std::vector<data_size_t> b_cnt = {static_cast<data_size_t>(n)};
+    CUDAVector<double> db_sc(n), db_out(1);
+    CUDAVector<Falcata::label_t> db_lbl(n), db_w(n);
+    CUDAVector<data_size_t> db_idx(n), db_st(1), db_cnt(1);
+    CopyFromHostToCUDADevice<double>(db_sc.RawData(), b_sc.data(), n, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<Falcata::label_t>(db_lbl.RawData(), b_lbl.data(), n, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<Falcata::label_t>(db_w.RawData(), b_w.data(), n, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(db_idx.RawData(), b_idx.data(), n, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(db_st.RawData(), b_st.data(), 1, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(db_cnt.RawData(), b_cnt.data(), 1, __FILE__, __LINE__);
+    Falcata::NCCLRenewTreeOutputQuantileCUDA(
+        comm, db_sc.RawDataReadOnly(), db_lbl.RawDataReadOnly(), db_w.RawDataReadOnly(),
+        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        db_idx.RawDataReadOnly(), db_cnt.RawDataReadOnly(), db_st.RawDataReadOnly(),
+        1, 0.5, db_out.RawData(), 1, 0, nullptr, /*deterministic=*/true);
+    double res = -1.0;
+    CopyFromCUDADeviceToHost<double>(&res, db_out.RawDataReadOnly(), 1, __FILE__, __LINE__);
+    return res;
+  };
+  const std::vector<Falcata::label_t> b_lbl = {0.0f, 0.0f, 0.0f, 2.0f};
+  const std::vector<Falcata::label_t> b_w1 = {
+      static_cast<Falcata::label_t>(std::ldexp(1.0f, -54)),
+      static_cast<Falcata::label_t>(std::ldexp(1.0f, -53)),
+      1.0f,
+      1.0f};
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w1, {0, 1, 2, 3}), 0.0);
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w1, {3, 2, 1, 0}), 0.0);
+
+  const std::vector<Falcata::label_t> b_w2 = {
+      1.0f,
+      static_cast<Falcata::label_t>(std::ldexp(1.0f, -55)),
+      static_cast<Falcata::label_t>(std::ldexp(1.0f, -52)),
+      1.0f};
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {0, 1, 2, 3}), 0.0);
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {0, 1, 3, 2}), 0.0);
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {3, 2, 1, 0}), 0.0);
 }
 
 TEST(CUDANCCLFoundations, SingleRankNCCLGBDTCoreRegressions) {
