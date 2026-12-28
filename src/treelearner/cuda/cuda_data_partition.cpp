@@ -1015,8 +1015,9 @@ void CUDADataPartition::ResetByDeviceLeafPred(const int* cuda_leaf_pred, size_t 
 
 void CUDADataPartition::ReduceLeafGradStat(
   const score_t* gradients, const score_t* hessians,
-  CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const {
-  LaunchReduceLeafGradStat(gradients, hessians, tree, leaf_grad_stat_buffer, leaf_hess_state_buffer);
+  CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+  bool deterministic) const {
+  LaunchReduceLeafGradStat(gradients, hessians, tree, leaf_grad_stat_buffer, leaf_hess_state_buffer, deterministic);
 }
 
 }  // namespace Falcata

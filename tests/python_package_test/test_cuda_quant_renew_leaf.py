@@ -6,7 +6,10 @@ max_delta_step. The CUDA learner reused the refit kernel for it, which blended t
 by refit_decay_rate (0.9 by default: 90 percent of the quantized value stayed) and ignored lambda_l1.
 """
 
-from os import getenv
+import subprocess
+import sys
+import time
+from os import environ, getenv
 
 import numpy as np
 import pytest
@@ -56,3 +59,112 @@ def test_cuda_renewed_leaves_are_the_full_precision_outputs(quant_mode, lambda_l
         if max_delta_step > 0:
             output = np.clip(output, -max_delta_step, max_delta_step)
         np.testing.assert_allclose(value, 0.1 * output, rtol=1e-6, atol=1e-9)
+
+
+def _gpu_load_loop_code() -> str:
+    return (
+        "import numpy as np, falcata as flc\n"
+        "rng = np.random.default_rng(999)\n"
+        "X = rng.standard_normal((40000, 12)).astype(np.float32)\n"
+        "y = rng.standard_normal(40000).astype(np.float32)\n"
+        "p = {'objective': 'regression', 'device_type': 'cuda', 'num_leaves': 31, "
+        "'verbose': -1, 'deterministic': False}\n"
+        "while True:\n"
+        "    flc.train(p, flc.Dataset(X, y, params=p), num_boost_round=20)\n"
+    )
+
+
+@pytest.mark.parametrize("objective", ["lambdarank", "regression"])
+def test_cuda_renew_leaf_deterministic_identical_across_runs(objective):
+    n_rows = 60000
+    rng = np.random.default_rng(42)
+    X = rng.standard_normal((n_rows, 16)).astype(np.float32)
+    for c in range(6):
+        X[:, c] = rng.integers(0, 6, size=n_rows).astype(np.float32)
+
+    params = {
+        "objective": objective,
+        "device_type": "cuda",
+        "num_leaves": 7,
+        "min_data_in_leaf": 1000,
+        "learning_rate": 0.1,
+        "quant_mode": "fixedpoint",
+        "quant_train_renew_leaf": True,
+        "deterministic": True,
+        "verbose": -1,
+        "seed": 42,
+    }
+    group = None
+    if objective == "lambdarank":
+        parts = []
+        rem = n_rows
+        while rem > 0:
+            g = min(rem, int(rng.choice([20, 50, 100, 200, 500])))
+            parts.append(g)
+            rem -= g
+        group = np.array(parts, dtype=np.int32)
+        signal = 0.7 * X[:, 0] - 0.5 * X[:, 6] + 0.3 * X[:, 7] * X[:, 8] + 0.2 * rng.standard_normal(n_rows)
+        y = np.digitize(signal, np.quantile(signal, [0.2, 0.4, 0.6, 0.8])).astype(np.float32)
+        q_w = np.exp(rng.uniform(np.log(1.37e-3), np.log(17.3), size=len(group))).astype(np.float32)
+        w = np.repeat(q_w, group).astype(np.float32)
+        params["label_gain"] = [0, 1, 3, 7, 15]
+    else:
+        y = (X[:, 0] + 0.5 * X[:, 1] ** 2 - 0.3 * X[:, 2] + 0.3 * rng.standard_normal(n_rows)).astype(np.float32)
+        w = np.exp(rng.uniform(np.log(1.37e-3), np.log(17.3), size=n_rows)).astype(np.float32)
+
+    def fit_model_text() -> str:
+        ds = flc.Dataset(X, label=y, weight=w, group=group, params=params, free_raw_data=False)
+        return flc.train(params, ds, num_boost_round=60).model_to_string()
+
+    models = [fit_model_text() for _ in range(5)]
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _gpu_load_loop_code()],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=environ.copy(),
+    )
+    try:
+        time.sleep(0.5)
+        models.extend(fit_model_text() for _ in range(5))
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    ref = models[0]
+    for i, text in enumerate(models[1:], 1):
+        assert text == ref, f"{objective} run {i} differed from run 0 under deterministic=True"
+
+
+def test_cuda_ensemble_renew_leaf_deterministic_identical():
+    n_rows = 60000
+    rng = np.random.default_rng(7)
+    X = rng.standard_normal((n_rows, 16)).astype(np.float32)
+    y = (X[:, 0] + 0.5 * X[:, 1] ** 2 - 0.3 * X[:, 2] + 0.3 * rng.standard_normal(n_rows)).astype(np.float32)
+    w = np.exp(rng.uniform(np.log(1.37e-3), np.log(17.3), size=n_rows)).astype(np.float32)
+    params = {
+        "objective": "regression",
+        "device_type": "cuda",
+        "num_leaves": 7,
+        "min_data_in_leaf": 1000,
+        "learning_rate": 0.1,
+        "quant_mode": "fixedpoint",
+        "quant_train_renew_leaf": True,
+        "deterministic": True,
+        "verbose": -1,
+        "seed": 7,
+    }
+    ds = flc.Dataset(X, label=y, weight=w, params=params, free_raw_data=False).construct()
+
+    def fit_member_texts() -> tuple[str, ...]:
+        ens = flc.Ensemble(params=params, members=flc.Bags(k=4, seeds="shared", base_seed=19), num_boost_round=40).fit(
+            ds
+        )
+        return tuple(b.model_to_string() for b in ens.boosters_)
+
+    ref = fit_member_texts()
+    for i in range(1, 6):
+        assert fit_member_texts() == ref, f"ensemble run {i} differed from run 0 under deterministic=True"

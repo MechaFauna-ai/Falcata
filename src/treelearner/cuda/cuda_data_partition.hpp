@@ -491,7 +491,8 @@ class CUDADataPartition: public NCCLInfo {
 
   void ReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
-    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;
+    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+    bool deterministic) const;
 
   data_size_t root_num_data() const {
     if (use_bagging_) {
@@ -782,7 +783,8 @@ class CUDADataPartition: public NCCLInfo {
 
   void LaunchReduceLeafGradStat(
     const score_t* gradients, const score_t* hessians,
-    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer) const;
+    CUDATree* tree, double* leaf_grad_stat_buffer, double* leaf_hess_state_buffer,
+    bool deterministic) const;
 
   // Host memory
 
@@ -964,6 +966,9 @@ class CUDADataPartition: public NCCLInfo {
   /*! \brief per-split smaller-child size of the current level's batched apply
    *  (see level_smaller_leaf_counts()) */
   CUDAVector<data_size_t> cuda_level_smaller_counts_;
+
+  /*! \brief per-leaf partial gradient and hessian sums for deterministic leaf renewal (lazily sized) */
+  mutable CUDAVector<double> cuda_renew_leaf_partials_;
 
   // dataset information
   /*! \brief number of data in training set, for initialization of cuda_leaf_num_data_ and cuda_leaf_data_end_ */

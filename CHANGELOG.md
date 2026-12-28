@@ -51,6 +51,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - New objective `ordinal_cdf` for zero-inflated, heavy-tailed or censored
   targets: one binary loss per label threshold, monotone tail probabilities and
   an expected value (`Booster.predict_ordinal_mean`), on CPU, CUDA, and Metal.
+- Fixed: CUDA fits with `quant_train_renew_leaf=True` and `deterministic=True`
+  could produce different models across identical runs because the leaf-renewal
+  block partial sums were added with floating-point `atomicAdd`. With
+  `deterministic=True`, the partial sums are now added in a fixed order, so
+  those models can change once in their last bits; runs without
+  `deterministic=True` are unchanged.
 - Fixed: using a `Dataset` again after its construction failed, for example because
   of an invalid parameter, crashed the process. It can now be constructed again.
 - Fixed: random forests with ranger's rules (`falcata.ranger`, `rules="ranger"`)
