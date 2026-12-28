@@ -8,6 +8,7 @@ samples nest as in XGBoost: tree sample > level sample > node sample.
 
 import multiprocessing as mp
 import os
+import re
 import socket
 
 import numpy as np
@@ -351,6 +352,36 @@ def test_wide_node_histograms(device, bynode):
     }
     booster = flc.train(params, flc.Dataset(X, y, params=params), 4)
     assert _check_model(booster, Reference(11, 1500, 1.0, 0.2, bynode)) > 20
+
+
+@pytest.mark.parametrize("fractions", [(1.0, 0.5, 1.0), (1.0, 0.5, 0.4), (0.7, 0.5, 1.0), (0.7, 0.5, 0.4)])
+@pytest.mark.parametrize("num_features", [NUM_FEATURES, 1100])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_cpu_small_nodes(capsys, quantized, num_features, fractions):
+    # nodes with fewer rows than bins are searched from their rows, without histograms (small_node_search.hpp)
+    X, y = _data(rows=600, num_features=num_features)
+    params = {
+        **BASE,
+        "device_type": "cpu",
+        "num_leaves": 150,
+        "min_data_in_leaf": 1,
+        "force_col_wise": True,
+        "use_quantized_grad": quantized,
+        "wide_bynode_histograms": True,
+        "feature_fraction": fractions[0],
+        "feature_fraction_bylevel": fractions[1],
+        "feature_fraction_bynode": fractions[2],
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 4)
+    assert _check_model(booster, Reference(11, num_features, *fractions)) > 400
+    # a split penalty too small to change a gain keeps training on the histogram path, which must find the same splits
+    histogram_path = {**params, "cegb_penalty_split": 1e-300}
+    histograms = flc.train(histogram_path, flc.Dataset(X, y, params=histogram_path), 4)
+    assert _strip(booster) == _strip(histograms)
+    capsys.readouterr()
+    flc.train({**params, "verbose": 2}, flc.Dataset(X, y, params={**params, "verbose": 2}), 4)
+    searched = re.findall(r"Searched (\d+) leaves from their rows", capsys.readouterr().out)
+    assert sum(map(int, searched)) > 400
 
 
 @pytest.mark.parametrize("device", DEVICES)

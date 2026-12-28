@@ -111,6 +111,9 @@ class ColSampler {
 
   double fraction_bynode() const { return fraction_bynode_; }
 
+  /*! \brief Share of the tree's features that a node searches */
+  double node_fraction() const { return fraction_bylevel_ * fraction_bynode_; }
+
   // ---- feature_fraction_bylevel ----
   // The samples nest: the tree's sample holds every level's sample, which holds the samples of that level's nodes.
   // A level's sample is a function of (feature_fraction_seed, tree index, depth) alone and a node's of its path from
@@ -227,9 +230,9 @@ class ColSampler {
     return inner_group_gain_weight_[static_cast<size_t>(inner_feat)];
   }
 
-  /*! \brief Whether the features of a node can differ from the tree's */
+  /*! \brief Whether the features of a node can differ from the tree's, and so from other nodes' */
   bool samples_by_node() const {
-    return fraction_bynode_ < 1.0f || !interaction_constraints_.empty() || has_custom_bynode_sampling();
+    return node_sampling() || !interaction_constraints_.empty() || has_custom_bynode_sampling();
   }
 
   // O(mtry) per-node feature list sampling without O(num_features) mask allocation or zero-fill.

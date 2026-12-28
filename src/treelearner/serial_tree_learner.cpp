@@ -962,7 +962,7 @@ bool SerialTreeLearner::EnterSmallNodes(int left_leaf, int right_leaf) {
       // Starting reads every row of the tree, which a few small nodes do not repay in a shallow tree on many rows: wait
       // until the bins their histograms took match the rows.
       const double searched_bins =
-          share_state_->num_hist_total_bin() * (UseByNodeOnlyHistograms() ? col_sampler_.fraction_bynode() : 1.0);
+          share_state_->num_hist_total_bin() * (UseByNodeOnlyHistograms() ? col_sampler_.node_fraction() : 1.0);
       small_node_missed_work_ += 2.0 * searched_bins;
       if (small_node_missed_work_ < small_node_tree_rows_) {
         return false;
