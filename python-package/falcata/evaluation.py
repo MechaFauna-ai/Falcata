@@ -53,6 +53,9 @@ def _float_column(values: Any, name: str, num_rows: Optional[int] = None) -> np.
 
 def _group_column(groups: Any, num_rows: int) -> np.ndarray:
     ids = np.asarray(groups)
+    if ids.dtype.kind == "f" and not hasattr(groups, "dtype"):
+        # NumPy turns a list that mixes integers below and above 2**63 into floats, which would merge groups
+        ids = np.asarray(groups, dtype=object)
     if ids.shape != (num_rows,):
         raise ValueError(f"groups must have shape ({num_rows},), got {ids.shape}")
     if ids.dtype.kind not in "iub" or ids.dtype == np.uint64:

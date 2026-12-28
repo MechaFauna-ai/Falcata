@@ -39,7 +39,8 @@ struct Grouping {
   int32_t row(int32_t i) const { return rows.empty() ? i : rows[i]; }
 };
 
-std::vector<int32_t> GroupCodes(const int64_t* group, int32_t num_rows, int threads, int32_t* num_groups) {
+std::vector<int32_t> GroupCodes(const int64_t* group, int32_t num_rows, [[maybe_unused]] int threads,
+                                int32_t* num_groups) {
   const auto range = std::minmax_element(group, group + num_rows);
   const int64_t lo = *range.first, hi = *range.second;
   std::vector<int32_t> codes(num_rows);
@@ -100,15 +101,42 @@ Grouping GroupRows(const int64_t* group, int32_t num_rows, int threads) {
   return out;
 }
 
-/*! \brief Powers of two applied to the inputs. Neither metric's comparison depends on them, only the rounding does. */
-struct Scales {
-  double weight, y, a, b;
+/*! \brief Multiplier (a power of two) after subtracting shift. */
+struct Column {
+  double shift, scale;
+  double operator()(double value) const { return (value - shift) * scale; }
 };
 
-/*! \brief Validates the rows that count (those with a positive weight) and finds the scales. */
-Scales CheckInput(const Input& in, bool common_scale, int threads) {
+/*!
+ * \brief Units that keep the moments away from overflow, underflow and cancellation. RMSE uses the errors as columns A
+ * and B and has no label column.
+ */
+struct Columns {
+  double weight_scale;
+  Column y, a, b;
+};
+
+struct Range {
+  double lo = std::numeric_limits<double>::infinity(), hi = -std::numeric_limits<double>::infinity();
+  void Add(double value) {
+    lo = std::min(lo, value);
+    hi = std::max(hi, value);
+  }
+  void Add(const Range& other) {
+    lo = std::min(lo, other.lo);
+    hi = std::max(hi, other.hi);
+  }
+  Column Shifted() const {
+    const double shift = pooled_pearson::ExactShift(lo, hi);
+    return {shift, pooled_pearson::UnitScale(std::max(std::fabs(lo - shift), std::fabs(hi - shift)))};
+  }
+  Column Unshifted() const { return {0.0, pooled_pearson::UnitScale(std::max(std::fabs(lo), std::fabs(hi)))}; }
+};
+
+/*! \brief Validates the rows that count (those with a positive weight) and finds the units. */
+Columns CheckInput(const Input& in, bool rmse, [[maybe_unused]] int threads) {
   struct Extremes {
-    double w = 0.0, y = 0.0, a = 0.0, b = 0.0;
+    Range w, y, a, b;
     int64_t bad_weight = 0, bad_value = 0;
   } all;
   // OpenMP 2.0 (MSVC) has no max reduction
@@ -121,23 +149,23 @@ Scales CheckInput(const Input& in, bool common_scale, int threads) {
       if (!std::isfinite(w) || w < 0.0) {
         ++mine.bad_weight;
       } else if (w > 0.0) {
-        const double y = std::fabs(in.label[i]), a = std::fabs(in.pred_a[i]), b = std::fabs(in.pred_b[i]);
+        const double y = in.label[i], base = rmse ? y : 0.0, a = in.pred_a[i] - base, b = in.pred_b[i] - base;
         if (!std::isfinite(y) || !std::isfinite(a) || !std::isfinite(b)) {
           ++mine.bad_value;
         } else {
-          mine.w = std::max(mine.w, w);
-          mine.y = std::max(mine.y, y);
-          mine.a = std::max(mine.a, a);
-          mine.b = std::max(mine.b, b);
+          mine.w.Add(w);
+          mine.y.Add(y);
+          mine.a.Add(a);
+          mine.b.Add(b);
         }
       }
     }
 #pragma omp critical
     {
-      all.w = std::max(all.w, mine.w);
-      all.y = std::max(all.y, mine.y);
-      all.a = std::max(all.a, mine.a);
-      all.b = std::max(all.b, mine.b);
+      all.w.Add(mine.w);
+      all.y.Add(mine.y);
+      all.a.Add(mine.a);
+      all.b.Add(mine.b);
       all.bad_weight += mine.bad_weight;
       all.bad_value += mine.bad_value;
     }
@@ -146,46 +174,50 @@ Scales CheckInput(const Input& in, bool common_scale, int threads) {
     Log::Fatal("Paired group bootstrap: %lld weights are negative or not finite", static_cast<long long>(all.bad_weight));  // NOLINT(runtime/int)
   }
   if (all.bad_value > 0) {
-    Log::Fatal("Paired group bootstrap: %lld rows with a positive weight have a label or prediction that is not finite",
-               static_cast<long long>(all.bad_value));  // NOLINT(runtime/int)
+    Log::Fatal("Paired group bootstrap: %lld rows with a positive weight have a label, prediction or error that is not "
+               "finite", static_cast<long long>(all.bad_value));  // NOLINT(runtime/int)
   }
-  if (!(all.w > 0.0)) {
+  if (!(all.w.hi > 0.0)) {
     Log::Fatal("Paired group bootstrap: every row has weight zero");
   }
-  if (common_scale) {
-    all.y = all.a = all.b = std::max(all.y, std::max(all.a, all.b));
+  const double weight_scale = pooled_pearson::UnitScale(all.w.hi);
+  if (!(all.w.lo * weight_scale > 0.0)) {
+    Log::Fatal("Paired group bootstrap: the weights %g and %g are too far apart", all.w.lo, all.w.hi);
   }
-  return {pooled_pearson::UnitScale(all.w), pooled_pearson::UnitScale(all.y), pooled_pearson::UnitScale(all.a),
-          pooled_pearson::UnitScale(all.b)};
+  return rmse ? Columns{weight_scale, {0.0, 1.0}, all.a.Unshifted(), all.b.Unshifted()}
+              : Columns{weight_scale, all.y.Shifted(), all.a.Shifted(), all.b.Shifted()};
 }
 
+/*! \brief Calls visit(row, scaled weight) for the rows of a group that have weight. */
 template <typename VISIT>
-void ForEachRow(const Input& in, const Grouping& grouping, const Scales& scale, int32_t g, const VISIT& visit) {
+void ForEachRow(const Input& in, const Grouping& grouping, const Columns& columns, int32_t g, const VISIT& visit) {
   for (int32_t i = grouping.begin[g]; i < grouping.begin[g + 1]; ++i) {
     const int32_t row = grouping.row(i);
     const double w = in.weight == nullptr ? 1.0 : in.weight[row];
     if (w > 0.0) {
-      visit(w * scale.weight, in.label[row] * scale.y, in.pred_a[row] * scale.a, in.pred_b[row] * scale.b);
+      visit(row, w * columns.weight_scale);
     }
   }
 }
 
-void Summarize(const Input& in, const Grouping& grouping, const Scales& scale, int32_t g, ErrorGroup* out) {
+void Summarize(const Input& in, const Grouping& grouping, const Columns& columns, int32_t g, ErrorGroup* out) {
   ErrorGroup s{0.0, 0.0, 0.0};
-  ForEachRow(in, grouping, scale, g, [&s](double w, double y, double a, double b) {
+  ForEachRow(in, grouping, columns, g, [&](int32_t row, double w) {
+    const double a = columns.a(in.pred_a[row] - in.label[row]), b = columns.b(in.pred_b[row] - in.label[row]);
     s.w += w;
-    s.a += w * (a - y) * (a - y);
-    s.b += w * (b - y) * (b - y);
+    s.a += w * a * a;
+    s.b += w * b * b;
   });
   *out = s;
 }
 
-void Summarize(const Input& in, const Grouping& grouping, const Scales& scale, int32_t g, MomentGroup* out) {
+void Summarize(const Input& in, const Grouping& grouping, const Columns& columns, int32_t g, MomentGroup* out) {
   MomentGroup s{};
   bool any = false;
   double y0 = 0.0, a0 = 0.0, b0 = 0.0, dy = 0.0, da = 0.0, db = 0.0;
   // means relative to the first row, so that a constant column is reproduced exactly
-  ForEachRow(in, grouping, scale, g, [&](double w, double y, double a, double b) {
+  ForEachRow(in, grouping, columns, g, [&](int32_t row, double w) {
+    const double y = columns.y(in.label[row]), a = columns.a(in.pred_a[row]), b = columns.b(in.pred_b[row]);
     if (!any) {
       any = true;
       y0 = y;
@@ -201,8 +233,9 @@ void Summarize(const Input& in, const Grouping& grouping, const Scales& scale, i
     s.y = y0 + dy / s.w;
     s.a = a0 + da / s.w;
     s.b = b0 + db / s.w;
-    ForEachRow(in, grouping, scale, g, [&s](double w, double y, double a, double b) {
-      const double ey = y - s.y, ea = a - s.a, eb = b - s.b;
+    ForEachRow(in, grouping, columns, g, [&](int32_t row, double w) {
+      const double ey = columns.y(in.label[row]) - s.y, ea = columns.a(in.pred_a[row]) - s.a,
+                   eb = columns.b(in.pred_b[row]) - s.b;
       s.yy += w * ey * ey;
       s.aa += w * ea * ea;
       s.bb += w * eb * eb;
@@ -214,12 +247,13 @@ void Summarize(const Input& in, const Grouping& grouping, const Scales& scale, i
 }
 
 template <typename GROUP>
-std::vector<GROUP> SummarizeGroups(const Input& in, const Grouping& grouping, const Scales& scale, int threads) {
+std::vector<GROUP> SummarizeGroups(const Input& in, const Grouping& grouping, const Columns& columns,
+                                   [[maybe_unused]] int threads) {
   const int32_t num_groups = grouping.num_groups();
   std::vector<GROUP> groups(num_groups);
 #pragma omp parallel for num_threads(threads) schedule(dynamic, 4096)
   for (int32_t g = 0; g < num_groups; ++g) {
-    Summarize(in, grouping, scale, g, &groups[g]);
+    Summarize(in, grouping, columns, g, &groups[g]);
   }
   return groups;
 }
@@ -428,6 +462,14 @@ void Spread(const std::vector<Scores>& scores, double confidence_level, Result* 
   if (diffs.size() < 2) {
     return;
   }
+  double largest = 0.0;
+  for (const double d : diffs) {
+    largest = std::max(largest, std::fabs(d));
+  }
+  const double scale = pooled_pearson::UnitScale(largest);
+  for (double& d : diffs) {
+    d *= scale;
+  }
   const double count = static_cast<double>(diffs.size()), first = diffs[0];
   double shift = 0.0, squares = 0.0;
   for (const double d : diffs) {
@@ -437,43 +479,43 @@ void Spread(const std::vector<Scores>& scores, double confidence_level, Result* 
   for (const double d : diffs) {
     squares += (d - mean) * (d - mean);
   }
-  result->standard_error = std::sqrt(squares / (count - 1.0));
+  result->standard_error = std::sqrt(squares / (count - 1.0)) / scale;
   // Linear interpolation between order statistics (NumPy's default). Both ends count inwards by the same amount, so
   // swapping the predictions mirrors the interval exactly.
   std::sort(diffs.begin(), diffs.end());
   const double position = (count - 1.0) * (0.5 * (1.0 - confidence_level));
   const size_t k = std::min(static_cast<size_t>(position), diffs.size() - 2), last = diffs.size() - 1;
   const double fraction = position - static_cast<double>(k);
-  result->lower = diffs[k] + fraction * (diffs[k + 1] - diffs[k]);
-  result->upper = diffs[last - k] + fraction * (diffs[last - k - 1] - diffs[last - k]);
+  result->lower = (diffs[k] + fraction * (diffs[k + 1] - diffs[k])) / scale;
+  result->upper = (diffs[last - k] + fraction * (diffs[last - k - 1] - diffs[last - k])) / scale;
 }
 
 template <typename GROUP>
 Result Run(const Input& input, const Options& options, int threads, double* replicate_scores) {
   const bool rmse = options.metric == Metric::kRMSE;
-  const Scales scale = CheckInput(input, rmse, threads);
+  const Columns columns = CheckInput(input, rmse, threads);
   const Grouping grouping = GroupRows(input.group, input.num_rows, threads);
   if (grouping.num_groups() < 2) {
     Log::Fatal("Paired group bootstrap needs at least 2 groups");
   }
-  const std::vector<GROUP> groups = SummarizeGroups<GROUP>(input, grouping, scale, threads);
+  const std::vector<GROUP> groups = SummarizeGroups<GROUP>(input, grouping, columns, threads);
   Centers global;
   const Scores point = PointScores(groups, &global);
   std::vector<Scores> scores =
       Score(CreateDrawSummer(groups, options, threads).get(), groups, global, options);
 
   Result result{};
-  // back to the units of the label
-  const double unit = rmse ? 1.0 / scale.y : 1.0;
-  result.score_a = point.a * unit;
-  result.score_b = point.b * unit;
+  // RMSE goes back to the units of the errors
+  const double scale_a = rmse ? columns.a.scale : 1.0, scale_b = rmse ? columns.b.scale : 1.0;
+  result.score_a = point.a / scale_a;
+  result.score_b = point.b / scale_b;
   result.difference = result.score_b - result.score_a;
   result.num_groups = grouping.num_groups();
   result.num_zero_weight_groups =
       std::count_if(groups.begin(), groups.end(), [](const GROUP& g) { return !(g.w > 0.0); });
   for (size_t r = 0; r < scores.size(); ++r) {
-    scores[r].a *= unit;
-    scores[r].b *= unit;
+    scores[r].a /= scale_a;
+    scores[r].b /= scale_b;
     if (replicate_scores != nullptr) {
       replicate_scores[2 * r] = scores[r].a;
       replicate_scores[2 * r + 1] = scores[r].b;
@@ -505,7 +547,10 @@ Result PairedGroupBootstrap(const Input& input, const Options& options, double* 
   if (!(options.confidence_level > 0.0 && options.confidence_level < 1.0)) {
     Log::Fatal("Paired group bootstrap: confidence_level must lie in (0, 1), got %g", options.confidence_level);
   }
-  const int threads = options.num_threads > 0 ? options.num_threads : OMP_NUM_THREADS();
+  int threads = options.num_threads > 0 ? options.num_threads : OMP_NUM_THREADS();
+  if (FLC_MAX_NUM_THREADS > 0) {
+    threads = std::min(threads, FLC_MAX_NUM_THREADS);
+  }
   return options.metric == Metric::kRMSE ? Run<ErrorGroup>(input, options, threads, replicate_scores)
                                          : Run<MomentGroup>(input, options, threads, replicate_scores);
 }

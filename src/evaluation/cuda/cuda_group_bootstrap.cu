@@ -68,12 +68,10 @@ __global__ void SumPartsKernel(const double* __restrict__ part_sums, const int n
   }
 }
 
-/*! \brief Selects a device and restores the caller's on scope exit. */
+/*! \brief Restores the caller's device on scope exit. */
 class DeviceScope {
  public:
-  explicit DeviceScope(int gpu_device_id) : previous_(GetCUDADevice(__FILE__, __LINE__)) {
-    SetCUDADevice(gpu_device_id, __FILE__, __LINE__);
-  }
+  DeviceScope() : previous_(GetCUDADevice(__FILE__, __LINE__)) {}
   ~DeviceScope() { (void)cudaSetDevice(previous_); }
   DeviceScope(const DeviceScope&) = delete;
   DeviceScope& operator=(const DeviceScope&) = delete;
@@ -86,7 +84,8 @@ template <typename GROUP>
 class DrawSummerCUDA : public DrawSummer<GROUP> {
  public:
   DrawSummerCUDA(const std::vector<GROUP>& groups, uint64_t seed, int gpu_device_id)
-      : scope_(gpu_device_id), num_groups_(static_cast<int32_t>(groups.size())), seed_(seed) {
+      : num_groups_(static_cast<int32_t>(groups.size())), seed_(seed) {
+    SetCUDADevice(gpu_device_id, __FILE__, __LINE__);
     groups_.InitFromHostVector(groups);
   }
 
@@ -117,7 +116,7 @@ class DrawSummerCUDA : public DrawSummer<GROUP> {
   }
 
  private:
-  DeviceScope scope_;  // first, so that the buffers are freed while the device is still selected
+  const DeviceScope scope_;  // first, so that the buffers are freed while the new device is still selected
   const int32_t num_groups_;
   const uint64_t seed_;
   CUDAVector<GROUP> groups_;

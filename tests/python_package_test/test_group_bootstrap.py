@@ -180,6 +180,28 @@ def test_pearson_ignores_units_and_weight_scale():
     assert other.score_b == pytest.approx(-base.score_b, abs=1e-12)
 
 
+def test_large_offsets_and_extreme_magnitudes():
+    y = np.array([0.0, 2.0, 0.0, 2.0])
+    groups = [0, 0, 1, 1]
+    result = flc.paired_group_bootstrap(y, y + 1e16, y, groups, metric="pearson", device="cpu", num_replicates=20)
+    assert result.score_a == result.score_b == pytest.approx(1)
+    assert result.difference == result.standard_error == 0
+    a, b = np.array([0.0, 1.0, 5.0, 2.0]), np.zeros(4)
+    base = flc.paired_group_bootstrap(b, a, b, device="cpu", num_replicates=50)
+    for unit in (1e200, 1e-200, 1e307):
+        scaled = flc.paired_group_bootstrap(b, a * unit, b, device="cpu", num_replicates=50)
+        assert scaled.standard_error / unit == pytest.approx(base.standard_error)
+        assert scaled.lower / unit == pytest.approx(base.lower)
+    # the scale of one prediction does not affect the score of the other
+    assert flc.paired_group_bootstrap(b, a, a * 1e200, device="cpu").score_a == pytest.approx(base.score_a)
+
+
+def test_list_of_integers_around_the_signed_limit_keeps_its_groups():
+    ids = [1, 2**63, 2**63 + 1]
+    result = flc.paired_group_bootstrap([1, 2, 3], [1, 2, 4], [0, 1, 1], ids, device="cpu", num_replicates=20)
+    assert result.num_groups == 3
+
+
 def test_group_ids_of_any_sortable_type():
     rng = np.random.default_rng(6)
     y, a, b, groups = make_data(rng, 300, 12)

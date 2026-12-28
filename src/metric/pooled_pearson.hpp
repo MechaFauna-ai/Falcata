@@ -30,6 +30,14 @@ inline double UnitScale(double max_abs) {
   return std::ldexp(1.0, std::min(-exponent, 1023));
 }
 
+/*!
+ * \brief An offset to subtract from a column with values in [lo, hi], or 0. It is not 0 only if every subtraction is
+ * exact (Sterbenz's lemma), so an offset that is large compared to the spread costs no precision later on.
+ */
+inline double ExactShift(double lo, double hi) {
+  return (lo > 0.0 && hi <= 2.0 * lo) || (hi < 0.0 && lo >= 2.0 * hi) ? lo : 0.0;
+}
+
 /*! \brief sum(w * (x - mean_x) * (y - mean_y)) from sums about arbitrary centres. */
 inline double CenteredSum(double w, double dx, double dy, double sxy) { return sxy - dx * (dy / w); }
 
