@@ -2248,11 +2248,25 @@ void FitEBM(const float* data_row_major,
 
   const int32_t raw_dev_mode = (config.device_mode >= 0) ? config.device_mode
                                                          : (config.use_cuda ? 1 : 0);
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(raw_dev_mode, "FitEBM");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(raw_dev_mode, "FitEBM");
 
   const int32_t num_threads = ResolveNumThreads(config.num_threads);
   const int32_t num_score_cols =
       (config.objective == EBMObjective::kMulticlass) ? config.num_class : 1;
+#ifdef USE_METAL
+  // Calibrated Apple Silicon crossover (#1222): for device="auto" (kAuto == 3),
+  // per-round GPU dispatch latency outweighs parallelism below ~240k bag-class-rows.
+  // Explicit device="metal" (kMetal == 2) always runs on Metal.
+  if (raw_dev_mode == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      resolved_dev == SpecializedDevice::kMetal) {
+    const int64_t bag_class_rows =
+        nrow * static_cast<int64_t>(std::max<int32_t>(1, config.outer_bags)) *
+        static_cast<int64_t>(num_score_cols);
+    if (bag_class_rows < 240000) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif
 
   std::vector<EBMFeatureBinning> features;
   std::vector<uint8_t> x_main_col_major;
@@ -2725,7 +2739,18 @@ void PredictEBMWithDevice(const EBMModel& model,
     Log::Fatal("PredictEBM: ncol (%d) does not match model num_features (%d).",
                ncol, model.num_features);
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(device_mode, "PredictEBM");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(device_mode, "PredictEBM");
+#ifdef USE_METAL
+  if (device_mode == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      resolved_dev == SpecializedDevice::kMetal) {
+    const int64_t pred_work =
+        nrow * static_cast<int64_t>(std::max<size_t>(1, model.terms.size())) *
+        static_cast<int64_t>(std::max<int32_t>(1, model.num_score_cols));
+    if (pred_work < 300000) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_preds == nullptr) {
     Log::Fatal("PredictEBM: data_row_major and out_preds must be non-null.");
@@ -2742,7 +2767,7 @@ void PredictEBMWithDevice(const EBMModel& model,
 #ifdef USE_METAL
   if (resolved_dev == SpecializedDevice::kMetal) {
     if (metal_ebm::PredictOrExplainEBMMetal(model, data_row_major, nrow, raw_score,
-                                            /*explain_local=*/false, out_preds)) {
+                                            /*explain_local=*/false, ResolveNumThreads(num_threads), out_preds)) {
       return;
     }
   }
@@ -2833,7 +2858,18 @@ void ExplainLocalEBMWithDevice(const EBMModel& model,
     Log::Fatal("ExplainLocalEBM: ncol (%d) does not match model num_features (%d).",
                ncol, model.num_features);
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(device_mode, "ExplainLocalEBM");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(device_mode, "ExplainLocalEBM");
+#ifdef USE_METAL
+  if (device_mode == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      resolved_dev == SpecializedDevice::kMetal) {
+    const int64_t explain_work =
+        nrow * static_cast<int64_t>(std::max<size_t>(1, model.terms.size())) *
+        static_cast<int64_t>(std::max<int32_t>(1, model.num_score_cols));
+    if (explain_work < 300000) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif
   if (nrow == 0) return;
   if (data_row_major == nullptr || out_contribs == nullptr) {
     Log::Fatal("ExplainLocalEBM: data_row_major and out_contribs must be non-null.");
@@ -2850,7 +2886,7 @@ void ExplainLocalEBMWithDevice(const EBMModel& model,
 #ifdef USE_METAL
   if (resolved_dev == SpecializedDevice::kMetal) {
     if (metal_ebm::PredictOrExplainEBMMetal(model, data_row_major, nrow, /*raw_score=*/true,
-                                            /*explain_local=*/true, out_contribs)) {
+                                            /*explain_local=*/true, ResolveNumThreads(num_threads), out_contribs)) {
       return;
     }
   }

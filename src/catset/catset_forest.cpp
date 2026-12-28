@@ -764,7 +764,20 @@ void FitCatSetForest(const float* num_data_row_major,
   model->col_is_string.assign(static_cast<size_t>(num_set_features), 0u);
   model->vocab_tokens.resize(static_cast<size_t>(num_set_features));
 
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitCatSetForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(cfg.use_cuda, "FitCatSetForest");
+#ifdef USE_METAL
+  // Calibrated Apple Silicon crossover (#1222): for device="auto" (kAuto == 3),
+  // per-leaf GPU synchronization outweighs parallelism below ~800k weighted row-features.
+  // Explicit device="metal" (kMetal == 2) always runs on Metal.
+  if (cfg.use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      resolved_dev == SpecializedDevice::kMetal) {
+    const int64_t weighted_feats =
+        static_cast<int64_t>(num_num_features) + 2 * static_cast<int64_t>(num_set_features);
+    if (nrow * std::max<int64_t>(1, weighted_feats) < 800000) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif
 
   if (resolved_dev == SpecializedDevice::kCUDA) {
 #ifdef USE_CUDA
@@ -809,7 +822,16 @@ void PredictCatSetForest(const CatSetForestModel& model,
     Log::Fatal("PredictCatSetForest: expected %d categorical-set features, got %d.",
                model.num_set_features, num_set_features);
   }
-  [[maybe_unused]] const SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictCatSetForest");
+  [[maybe_unused]] SpecializedDevice resolved_dev = ResolveSpecializedDevice(use_cuda, "PredictCatSetForest");
+#ifdef USE_METAL
+  if (use_cuda == static_cast<int32_t>(SpecializedDevice::kAuto) &&
+      resolved_dev == SpecializedDevice::kMetal) {
+    const int64_t pred_work = nrow * static_cast<int64_t>(model.trees.size());
+    if (pred_work < 100000) {
+      resolved_dev = SpecializedDevice::kCPU;
+    }
+  }
+#endif
   if (nrow == 0) return;
   if (out_preds == nullptr) Log::Fatal("PredictCatSetForest: out_preds is null.");
   if (num_num_features > 0 && num_data_row_major == nullptr) {
@@ -824,7 +846,7 @@ void PredictCatSetForest(const CatSetForestModel& model,
 #endif
   } else if (resolved_dev == SpecializedDevice::kMetal) {
 #ifdef USE_METAL
-    PredictCatSetForestMetal(model, num_data_row_major, nrow, set_columns, raw_score, out_preds);
+    PredictCatSetForestMetal(model, num_data_row_major, nrow, set_columns, raw_score, num_threads, out_preds);
     return;
 #endif
   }

@@ -6611,6 +6611,32 @@ FALCATA_C_EXPORT int FLC_ObliqueTransformMetalRankGauss(const void* data,
                                                         int device_id);
 
 /*!
+ * \brief Query whether ``device="auto"`` oblique transforms should dispatch to Metal.
+ *
+ * Evaluates the calibrated Apple Silicon UMA crossover policy so all bindings (Python, R,
+ * C/C++) share the exact same automatic Metal-vs-CPU routing decision. Always sets
+ * ``*out_use_metal = 0`` on builds without Metal support or without a Metal GPU.
+ *
+ * \param nrow Number of input rows (>= 0)
+ * \param ncol Number of input columns (>= 0)
+ * \param total_terms Total non-zero projection terms ``proj_offsets[num_proj]`` (>= 0)
+ * \param has_rank_gauss Non-zero when RankGauss knot normalization is active
+ * \param data_type Input element type (``C_API_DTYPE_*``)
+ * \param out_dtype Output element type (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param is_c_contiguous Non-zero when the input matrix is C-contiguous
+ * \param[out] out_use_metal Receives 1 if Metal should be used, 0 for CPU
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_ObliqueShouldUseMetal(int64_t nrow,
+                                               int32_t ncol,
+                                               int64_t total_terms,
+                                               int has_rank_gauss,
+                                               int data_type,
+                                               int out_dtype,
+                                               int is_c_contiguous,
+                                               int* out_use_metal);
+
+/*!
  * \brief Attach an embedded sparse oblique projection pool directly to a Booster.
  *
  * Once attached, CPU and CUDA prediction APIs accept ``num_raw_features`` raw input columns

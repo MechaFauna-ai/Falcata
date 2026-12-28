@@ -281,6 +281,7 @@ bool PredictOrExplainEBMMetal(const EBMModel& model,
                               int64_t nrow,
                               bool raw_score,
                               bool explain_local,
+                              int32_t num_threads,
                               double* out_buf);
 
 }  // namespace metal_ebm

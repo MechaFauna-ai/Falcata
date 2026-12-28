@@ -868,6 +868,14 @@ void ObliqueTransformMetal(const void* data,
                            int out_dtype,
                            void* out,
                            int device_id);
+
+bool ObliqueShouldUseMetal(int64_t nrow,
+                           int32_t ncol,
+                           int64_t total_terms,
+                           int has_rank_gauss,
+                           int data_type,
+                           int out_dtype,
+                           int is_c_contiguous);
 #else
 inline void ObliqueTransformMetalRankGauss(const void*,
                                            int,
@@ -908,6 +916,10 @@ inline void ObliqueTransformMetal(const void*,
                                   void*,
                                   int) {
   Log::Fatal("FLC_ObliqueTransformMetal: Falcata was not built with Metal support.");
+}
+
+inline bool ObliqueShouldUseMetal(int64_t, int32_t, int64_t, int, int, int, int) {
+  return false;
 }
 #endif
 

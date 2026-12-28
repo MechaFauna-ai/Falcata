@@ -99,6 +99,7 @@ _FLC_OBLIQUE_TRANSFORM_CUDA: Any = None
 _FLC_OBLIQUE_TRANSFORM_CUDA_RANK_GAUSS: Any = None
 _FLC_OBLIQUE_TRANSFORM_METAL: Any = None
 _FLC_OBLIQUE_TRANSFORM_METAL_RANK_GAUSS: Any = None
+_FLC_OBLIQUE_SHOULD_USE_METAL: Any = None
 _FLC_OBLIQUE_POOL_FIT: Any = None
 _FLC_OBLIQUE_POOL_FIT_SUPERVISED: Any = None
 _FLC_OBLIQUE_POOL_FIT_RANK_GAUSS: Any = None
@@ -231,6 +232,20 @@ if environ.get("FALCATA_BUILD_DOC", "False") != "True":
         ctypes.c_void_p,
         ctypes.c_int,
     )(("FLC_ObliqueTransformMetalRankGauss", _LIB))
+    try:
+        _FLC_OBLIQUE_SHOULD_USE_METAL = ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_int64,
+            ctypes.c_int32,
+            ctypes.c_int64,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+        )(("FLC_ObliqueShouldUseMetal", _LIB))
+    except AttributeError:
+        _FLC_OBLIQUE_SHOULD_USE_METAL = None
     _FLC_OBLIQUE_POOL_FIT = ctypes.CFUNCTYPE(
         ctypes.c_int,
         ctypes.c_void_p,
@@ -1167,11 +1182,15 @@ class ObliquePool:
         return offsets, indices, weights_f32, center_f32, scale_f32
 
     def _transform_cpu_native(
-        self, matrix: np.ndarray, out_dtype: np.dtype, *, copy_orig: int = 1, use_metal: bool = False
+        self,
+        matrix: np.ndarray,
+        out_dtype: np.dtype,
+        *,
+        copy_orig: int = 1,
+        use_metal: bool = False,
+        auto_metal: bool = False,
     ) -> Optional[np.ndarray]:
-        fn_plain = _FLC_OBLIQUE_TRANSFORM_METAL if use_metal else _FLC_OBLIQUE_TRANSFORM
-        fn_rg = _FLC_OBLIQUE_TRANSFORM_METAL_RANK_GAUSS if use_metal else _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS
-        if fn_plain is None or matrix.ndim != 2:
+        if matrix.ndim != 2:
             return None
         if out_dtype == np.dtype(np.float32):
             out_dtype_code = _C_API_DTYPE_FLOAT32
@@ -1206,6 +1225,26 @@ class ObliquePool:
 
         n, p = mat_in.shape
         offsets, indices, weights_f32, center_f32, scale_f32 = self._get_cpu_packed_metadata(p)
+        resolved_metal = use_metal
+        if auto_metal and not use_metal and _FLC_OBLIQUE_SHOULD_USE_METAL is not None:
+            flag = ctypes.c_int(0)
+            total_terms = int(offsets[-1]) if offsets.size > 0 else 0
+            ret_q = _FLC_OBLIQUE_SHOULD_USE_METAL(
+                n,
+                p,
+                total_terms,
+                int(bool(self.has_rank_gauss_)),
+                in_dtype_code,
+                out_dtype_code,
+                int(bool(mat_in.flags["C_CONTIGUOUS"])),
+                ctypes.byref(flag),
+            )
+            if ret_q == 0 and flag.value != 0:
+                resolved_metal = True
+        fn_plain = _FLC_OBLIQUE_TRANSFORM_METAL if resolved_metal else _FLC_OBLIQUE_TRANSFORM
+        fn_rg = _FLC_OBLIQUE_TRANSFORM_METAL_RANK_GAUSS if resolved_metal else _FLC_OBLIQUE_TRANSFORM_RANK_GAUSS
+        if fn_plain is None:
+            return None
         out_cols = (p if copy_orig else 0) + self.num_projections
         augmented = np.empty((n, out_cols), dtype=out_dtype)
         if self.has_rank_gauss_:
@@ -1416,20 +1455,24 @@ class ObliquePool:
             out_dtype = matrix.dtype
         else:
             out_dtype = np.dtype(np.float32)
-        use_metal = (dev_key == "metal") or (dev_key == "auto" and _has_metal_predictor())
-        augmented: Any = self._transform_cpu_native(matrix, out_dtype, use_metal=use_metal)
+        use_metal = dev_key == "metal"
+        auto_metal = dev_key == "auto" and _has_metal_predictor()
+        augmented: Any = self._transform_cpu_native(matrix, out_dtype, use_metal=use_metal, auto_metal=auto_metal)
         if augmented is None:
             # Explicit non-float32/float64 output dtype (e.g. float16, int) or exotic input dtype:
             # compute projections via the native engine in float32 (copy_orig=0) so RankGauss and
             # median/IQR match CPU/CUDA/Metal bit-for-bit, then cast and concatenate with original columns.
             mat_native = matrix if matrix.dtype.kind in "biuf" else np.ascontiguousarray(matrix, dtype=np.float32)
-            z_native = self._transform_cpu_native(mat_native, np.dtype(np.float32), copy_orig=0, use_metal=use_metal)
+            z_native = self._transform_cpu_native(
+                mat_native, np.dtype(np.float32), copy_orig=0, use_metal=use_metal, auto_metal=auto_metal
+            )
             if z_native is None:
                 z_native = self._transform_cpu_native(
                     np.ascontiguousarray(matrix, dtype=np.float32),
                     np.dtype(np.float32),
                     copy_orig=0,
                     use_metal=use_metal,
+                    auto_metal=auto_metal,
                 )
             if z_native is not None:
                 augmented = np.concatenate([np.asarray(matrix, dtype=out_dtype), z_native.astype(out_dtype)], axis=1)
