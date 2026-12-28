@@ -1162,6 +1162,8 @@ class CUDAHistogramConstructor {
   /*! \brief consumers the fp32 layout does not cover (large-bin global-memory
    *  find, forced splits, NCCL) make the tree learner fall back to fp64 */
   void DisableHistFP32() { hist_fp32_ = false; }
+  bool sparse_row_data() const { return cuda_row_data_ != nullptr && cuda_row_data_->is_sparse(); }
+  bool has_categorical_feature() const { return has_categorical_feature_; }
 
   /*! \brief cuda_plan key forest_count_hist: whether this constructor can run the count construct in place of the
    *  deterministic one (non-quantized dense row data, no large-bin partition, fp64 histograms, one plane, the

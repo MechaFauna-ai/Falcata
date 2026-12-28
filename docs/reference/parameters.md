@@ -1943,7 +1943,7 @@ default = `fp64`, type = string
 
 - floating-point precision of CUDA histogram accumulation and split-gain math (Falcata)
 - `fp64`: double-precision accumulation (bit-stable reference)
-- `fp32`: single-precision split-gain math. During non-quantized training on supported dense numeric data, the float-atomic construct also uses single-precision histogram storage and atomics. The `nonquant_hist_cost` planner rule counts that smaller histogram layout when selecting the construct. The fixed-point construct uses fp64 histograms and fp32 gain math. Multi-target vector leaves (`tree_mode=vector_leaf`) keep double-precision gain math, and `tree_growth=oblivious` ignores `fp32` with a warning
+- `fp32`: single-precision split-gain math. During non-quantized training on supported dense numeric data, the float-atomic construct also uses single-precision histogram storage and atomics. The `nonquant_hist_cost` planner rule counts that smaller histogram layout when selecting the construct. The fixed-point construct uses fp64 histograms and fp32 gain math. Multi-target vector leaves (`tree_mode=vector_leaf`) keep double-precision gain math; with missing labels, `missing_value_policy`, `monotone_constraints`, `era_split_mode` or several GPUs they also keep double-precision histograms, with a warning; and `tree_growth=oblivious` ignores `fp32` with a warning
 - **Note**: can be used only in CUDA implementation (`device_type="cuda"`)
 
 #### cuda_plan

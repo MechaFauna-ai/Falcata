@@ -331,6 +331,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - CUDA `tree_mode=vector_leaf` multi-target training supports quantized
   gradients with categorical features and `quant_train_renew_leaf`.
 - CUDA `tree_mode=vector_leaf` multi-target training supports `cuda_precision=fp32`.
+  Where single precision could change the splits (missing labels, `missing_value_policy`,
+  monotone constraints, several GPUs), it keeps double precision and warns.
 - `tree_mode=vector_leaf` multi-target training supports `cat_random_search` and
   `missing_value_policy` on the CPU and CUDA.
 - `tree_mode=vector_leaf` multi-target training supports `monotone_constraints`

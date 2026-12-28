@@ -2650,10 +2650,6 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
   InitNonquantFixed();
   DecideNonquantHistograms();
 
-  if (FalcataFP32HistRequested() && !use_quantized_grad_) {
-    Log::Debug("CUDAHistogramConstructor: fp32 histogram mode %s", hist_fp32_ ? "engaged" : "unsupported for this dataset, using fp64");
-  }
-
   {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, gpu_device_id_ < 0 ? 0 : gpu_device_id_) == cudaSuccess &&

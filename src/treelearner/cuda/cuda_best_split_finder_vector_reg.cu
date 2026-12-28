@@ -291,7 +291,7 @@ __device__ void FindCategorical(
   __shared__ data_size_t best_side_count;
   const int tid = static_cast<int>(threadIdx.x);
   const int T = args.num_planes;
-  constexpr bool kQuantized = HIST != kHistFP64;
+  constexpr bool kQuantized = kIsQuantizedHist<HIST>;
   const double cnt_factor = kQuantized
       ? (total_hess_units > 0.0 ? static_cast<double>(num_data) / total_hess_units : 0.0)
       : (static_cast<double>(num_data) / sum_hessians);
@@ -795,7 +795,7 @@ __device__ void FindLocalImputation(
   if (!any_observed) {
     return;
   }
-  constexpr bool kQuantized = HIST != kHistFP64;
+  constexpr bool kQuantized = kIsQuantizedHist<HIST>;
   const int num_thresholds = num_bin - (zero_missing ? 1 : 2);
   const double cnt_factor = kQuantized
       ? (total_hess_units > 0.0 ? static_cast<double>(num_data) / total_hess_units : 0.0)
