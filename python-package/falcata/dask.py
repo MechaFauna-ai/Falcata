@@ -23,6 +23,9 @@ from .compat import (
     PANDAS_INSTALLED,
     SKLEARN_INSTALLED,
     FalcataNotFittedError,
+    _FalcataAssertAllFinite,
+    _FalcataCheckClassificationTargets,
+    _FalcataLabelEncoder,
     _is_scipy_spmatrix,
     concat,
     pd_DataFrame,
@@ -196,6 +199,98 @@ def _pad_eval_names(
     return lgbm_model
 
 
+def _merge_worker_classes(class_arrays: List[np.ndarray]) -> np.ndarray:
+    """Combine per-worker class arrays without lossy numeric promotion or cross-kind coercion."""
+    if not class_arrays:
+        raise ValueError("Input data must not be empty.")
+    if len(class_arrays) == 1:
+        return class_arrays[0]
+    numeric = [a.dtype.kind in "biuf" for a in class_arrays]
+    if any(numeric) and not all(numeric):
+        raise ValueError("Workers have incompatible label types (mixing numeric and non-numeric labels).")
+    if all(a.dtype.kind in "iu" for a in class_arrays) and np.result_type(*class_arrays).kind == "f":
+        # np.concatenate promotes int64 + uint64 to float64, which can collapse distinct large integers
+        all_vals = sorted({int(v) for a in class_arrays for v in a})
+        min_v, max_v = all_vals[0], all_vals[-1]
+        if min_v >= -(1 << 63) and max_v <= (1 << 63) - 1:
+            return np.array(all_vals, dtype=np.int64)
+        if min_v >= 0 and max_v <= (1 << 64) - 1:
+            return np.array(all_vals, dtype=np.uint64)
+        raise ValueError("Cannot merge signed and unsigned 64-bit class labels without losing precision.")
+    return np.concatenate(class_arrays)
+
+
+def _find_classes_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[np.ndarray, List[np.ndarray]]:
+    """Find the distinct training labels of one worker, and those of each of its evaluation sets."""
+    label = _concat([part["label"] for part in list_of_parts])
+    classes = np.empty(0)
+    if label.shape[0] > 0:
+        _FalcataAssertAllFinite(label)
+        _FalcataCheckClassificationTargets(label)
+        classes = _FalcataLabelEncoder().fit(np.ravel(label) if isinstance(label, np.ndarray) else label).classes_
+    eval_chunks: Dict[int, List[_DaskPart]] = defaultdict(list)
+    for part in list_of_parts:
+        for i, eval_set in enumerate(part.get("eval_set", [])):
+            if eval_set is not _DatasetNames.TRAINSET:
+                eval_chunks[i].extend(y for y in eval_set[1] if y is not None and y.shape[0] > 0)
+    eval_labels = []
+    for chunks in eval_chunks.values():
+        if chunks:
+            eval_label = _concat(chunks)
+            if getattr(eval_label, "ndim", 1) > 1 and (eval_label.ndim != 2 or eval_label.shape[1] != 1):
+                raise ValueError(f"y should be a 1d array, got an array of shape {eval_label.shape} instead.")
+            _FalcataAssertAllFinite(eval_label)
+            eval_labels.append(np.unique(np.ravel(eval_label)))
+    return classes, eval_labels
+
+
+def _find_classes(
+    *,
+    client: "distributed.Client",
+    worker_map: Dict[str, List[Any]],
+    class_weight: Any = None,
+    eval_class_weight: Optional[List[Any]] = None,
+) -> np.ndarray:
+    """Find the classes of the whole training data. Only distinct labels leave the workers.
+
+    Labels that a worker would refuse are refused here, before the workers start to wait for each other.
+    """
+    workers = list(worker_map.keys())
+    found = client.gather(
+        [
+            client.submit(
+                _find_classes_part, worker_map[worker], workers=[worker], allow_other_workers=False, pure=False
+            )
+            for worker in workers
+        ]
+    )
+    non_empty = [classes for classes, _ in found if classes.size]
+    if not non_empty:
+        raise ValueError("Input data must not be empty.")
+    empty_workers = [worker for worker, (classes, _) in zip(workers, found, strict=True) if not classes.size]
+    if empty_workers:
+        raise ValueError(
+            f"Worker(s) {empty_workers} received no training rows; repartition the training data before fitting."
+        )
+    model = FalcataClassifier()
+    model._le = _FalcataLabelEncoder().fit(_merge_worker_classes(non_empty))
+    for _, eval_labels in found:
+        for labels in eval_labels:
+            model._encode_eval_labels(labels)
+    class_set = set(model._le.classes_.tolist())
+    if isinstance(class_weight, dict):
+        for k in class_weight:
+            if k not in class_set:
+                raise KeyError(k)
+    if eval_class_weight:
+        for cw in eval_class_weight:
+            if isinstance(cw, dict):
+                for k in cw:
+                    if k not in class_set:
+                        raise KeyError(k)
+    return model._le.classes_
+
+
 def _train_part(
     *,
     params: Dict[str, Any],
@@ -207,6 +302,7 @@ def _train_part(
     return_model: bool,
     time_out: int,
     remote_socket: _RemoteSocket,
+    all_classes: Optional[np.ndarray] = None,
     **kwargs: Any,
 ) -> Optional[FalcataModel]:
     network_params = {
@@ -317,7 +413,13 @@ def _train_part(
             # filter padding from eval parts then _concat each eval_set component.
             x_e, y_e, w_e, init_score_e, g_e = _remove_list_padding(x_e, y_e, w_e, init_score_e, g_e)
             if x_e:
-                local_eval_set.append((_concat(x_e), _concat(y_e)))
+                x_cat = _concat(x_e)
+                y_cat = _concat(y_e)
+                if x_cat.shape[0] > 0:
+                    local_eval_set.append((x_cat, y_cat))
+                else:
+                    missing_eval_component_idx.append(i)
+                    continue
             else:
                 missing_eval_component_idx.append(i)
                 continue
@@ -344,9 +446,8 @@ def _train_part(
         local_eval_y = tuple(y for _, y in local_eval_set)
 
     model = model_factory(**params)
-    if isinstance(model, FalcataClassifier):
-        # this worker's rows may lack a class that its evaluation rows have
-        model._encodes_eval_labels = False
+    if all_classes is not None:
+        model._all_classes = all_classes  # type: ignore[attr-defined]
     if remote_socket is not None:
         remote_socket.release()
     try:
@@ -380,7 +481,7 @@ def _train_part(
             )
 
     finally:
-        model.__dict__.pop("_encodes_eval_labels", None)
+        model.__dict__.pop("_all_classes", None)
         if getattr(model, "fitted_", False):
             model.booster_.free_network()
 
@@ -774,6 +875,15 @@ def _train(
         kwargs["eval_metric"] = eval_metric
     if eval_at:
         kwargs["eval_at"] = eval_at
+
+    if issubclass(model_factory, FalcataClassifier) and not params.get("soft_labels", False):
+        # every worker has to give a class the same number, whichever classes its own rows have
+        kwargs["all_classes"] = _find_classes(
+            client=client,
+            worker_map=worker_map,
+            class_weight=params.get("class_weight"),
+            eval_class_weight=eval_class_weight,
+        )
 
     master_worker = next(iter(worker_map))
     worker_ncores = client.ncores()
