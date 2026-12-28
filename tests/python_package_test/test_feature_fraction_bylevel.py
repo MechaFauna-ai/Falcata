@@ -402,6 +402,7 @@ def test_default_changes_nothing(device, quantized):
             **extra,
             "device_type": device,
             "use_quantized_grad": quantized,
+            "cuda_plan": "auto,nonquant_deterministic:on",
         }
         plain = flc.train(params, flc.Dataset(X, y, params=params), 5)
         params["feature_fraction_bylevel"] = 1.0
@@ -512,6 +513,7 @@ def _parallel_worker(rank, ports, tree_learner, queue):
         "feature_fraction": 0.7,
         "feature_fraction_bylevel": 0.4,
         "feature_fraction_bynode": 0.5,
+        "top_k": 2,  # voting: the votes must go to features the node may split on
     }
     # feature-parallel machines all hold every row
     rows = slice(None) if tree_learner == "feature" else part
