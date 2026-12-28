@@ -327,6 +327,10 @@ def test_python_arguments_keep_their_meaning():
         flc.cross_fit_teacher(X, y, codes, **settings).outer_targets,
         flc.cross_fit_teacher(X, y, codes.astype(np.float64), **settings).outer_targets,
     )
+    np.testing.assert_array_equal(
+        flc.cross_fit_teacher(X, y, Z.astype(np.longdouble), **settings).outer_targets,
+        flc.cross_fit_teacher(X, y, Z.astype(np.float64), **settings).outer_targets,
+    )
     integers = np.where(X > 0, 2**24, 2**24 + 1).astype(np.int64)
     result = flc.cross_fit_teacher(integers, y, Z, groups=ids, teacher_num_boost_round=2, **settings)
     for fold, booster in enumerate(result.fold_students):

@@ -88,7 +88,8 @@ def _dense(data: Any, name: str) -> _Matrix:
         raise ValueError(f"{name} is too large: {values.shape}")
     if values.dtype not in (np.float32, np.float64):
         # X as in Booster.predict(). Z is never predicted from by the student and keeps wide integers apart.
-        values = values.astype(np.result_type(values.dtype, np.float32) if name.endswith("Z") else np.float32)
+        narrow = not name.endswith("Z") or np.can_cast(values.dtype, np.float32)
+        values = values.astype(np.float32 if narrow else np.float64)
     if not (values.flags.c_contiguous or values.flags.f_contiguous):
         values = np.ascontiguousarray(values)
     return _Matrix(values, names, categorical, pandas_categorical)
