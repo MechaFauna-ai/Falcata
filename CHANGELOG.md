@@ -13,6 +13,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   each as large as the widest member using it needs (a wide member with few
   leaves beside a narrow one with many can need more than either alone). Models
   are unchanged.
+- Fixed: identical `FeaturePool` fits on CUDA could store different pools. The
+  scores of multiclass interactions with folds (or with more than 32 classes) and
+  the group-by statistics were summed in varying order, so one of two equal
+  operators, for example `a / (|b| + eps)` and `a / (b + eps)` with positive `b`,
+  was chosen at random, and predictions for new rows with negative `b` could differ
+  widely. Fits are now byte-identical from run to run. On every device, scores that
+  agree to about 1e-12 now count as equal and go to the first candidate. New pools
+  can store another of two equal operators or group-by columns, and CUDA group-by
+  statistics can change in the last digits. Saved pools and models are unaffected.
 - Fixed: with `device_type=cuda` and `deterministic=true`, an explicit
   `use_quantized_grad=false` was ignored and the model was trained with
   `quant_mode=fixedpoint`. It now trains without quantization, on the deterministic

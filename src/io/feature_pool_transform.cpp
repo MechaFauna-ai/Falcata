@@ -62,6 +62,33 @@ inline double CanonicalizeGenVal(double v) {
   return static_cast<double>(static_cast<float>(EmbeddedFeaturePool::ClampAbs(v)));
 }
 
+/*!
+ * \brief Selection scores that differ by at most this much count as equal.
+ *
+ * Scores that are equal in exact arithmetic can differ in their last bits: the ops of a pair can be affine or
+ * order-reversing functions of each other, and CPU and CUDA add in a different order. Such ties go to the
+ * fixed order of the candidates and not to the last bit.
+ */
+constexpr double kScoreTieTolerance = 1e-12;
+
+/*!
+ * \brief Sort by descending score; candidates within kScoreTieTolerance of the best remaining one are sorted by
+ * index_less instead.
+ */
+template <typename T, typename SCORE_FN, typename INDEX_LESS>
+void SortByScoreWithTies(std::vector<T>* items, const SCORE_FN& score, const INDEX_LESS& index_less) {
+  std::sort(items->begin(), items->end(), [&](const T& a, const T& b) {
+    return (score(a) != score(b)) ? (score(a) > score(b)) : index_less(a, b);
+  });
+  for (auto first = items->begin(); first != items->end();) {
+    const double lowest = score(*first) - kScoreTieTolerance;
+    auto last = first + 1;
+    while (last != items->end() && score(*last) >= lowest) ++last;
+    std::sort(first, last, index_less);
+    first = last;
+  }
+}
+
 inline uint32_t EncodeBinKeyFromEdges(double v, const std::vector<double>& edges) {
   if (edges.empty()) {
     return EmbeddedCatCTRPool::EncodeCatCode(v);
@@ -1483,15 +1510,17 @@ void FitFeaturePoolAndTransformV4(const void* data,
       }
       OMP_THROW_EX();
       }
-      std::stable_sort(outer.begin(), outer.end(), [](const OuterPair& a, const OuterPair& b) {
-        if (a.pre_gain != b.pre_gain) return a.pre_gain > b.pre_gain;
-        return (a.i != b.i) ? (a.i < b.i) : (a.j < b.j);
-      });
+      const double min_pre_gain = min_interaction_gain * 0.25 - kScoreTieTolerance;
+      outer.erase(std::remove_if(outer.begin(), outer.end(),
+                                 [&](const OuterPair& p) { return !(p.pre_gain >= min_pre_gain); }),
+                  outer.end());
+      SortByScoreWithTies(&outer, [](const OuterPair& p) { return p.pre_gain; },
+                          [](const OuterPair& a, const OuterPair& b) {
+                            return (a.i != b.i) ? (a.i < b.i) : (a.j < b.j);
+                          });
       const size_t keep_outer = std::min<size_t>(80, outer.size());
       for (size_t k = 0; k < keep_outer; ++k) {
-        if (outer[k].pre_gain >= min_interaction_gain * 0.25) {
-          pairs.push_back(PairIdx{outer[k].i, outer[k].j});
-        }
+        pairs.push_back(PairIdx{outer[k].i, outer[k].j});
       }
     }
     const int64_t n_pairs = static_cast<int64_t>(pairs.size());
@@ -1500,6 +1529,25 @@ void FitFeaturePoolAndTransformV4(const void* data,
     struct OpCand {
       int32_t op;
       bool swap_ab;
+    };
+    // The best op of a pair. Among the ops within kScoreTieTolerance of the largest gain, the one with the most
+    // passing folds wins, then the first one in kOpCands, so that equal ops resolve alike on every device.
+    struct OpGain {
+      int32_t op_idx;
+      double gain;
+      int n_pass;
+    };
+    const auto pick_op = [](const std::vector<OpGain>& ops) {
+      double max_gain = ops[0].gain;
+      for (const OpGain& o : ops) max_gain = std::max(max_gain, o.gain);
+      const OpGain* best = nullptr;
+      for (const OpGain& o : ops) {
+        if (o.gain >= max_gain - kScoreTieTolerance && (best == nullptr || o.n_pass > best->n_pass)) best = &o;
+      }
+      return *best;
+    };
+    const auto gain_ok = [min_interaction_gain](double gain) {
+      return gain >= min_interaction_gain && gain > kScoreTieTolerance;
     };
     static constexpr OpCand kOpCands[9] = {
         {EmbeddedFeaturePool::kOpDiff, false},
@@ -1543,17 +1591,10 @@ void FitFeaturePoolAndTransformV4(const void* data,
         const int32_t cb = clean_nums[static_cast<size_t>(lb)];
         const double base_sc = std::max(num_scores[static_cast<size_t>(la)], num_scores[static_cast<size_t>(lb)]);
 
-        double best_gain = -1.0;
-        int best_pass = 0;
-        bool has_valid_cand = false;
-        int32_t best_op = 0;
-        int32_t best_c0 = ca;
-        int32_t best_c1 = cb;
+        std::vector<OpGain> ops_ok;
         for (int32_t oi = 0; oi < 9; ++oi) {
           const size_t cid = static_cast<size_t>(pi) * 9u + static_cast<size_t>(oi);
           if (c_valid[cid] == 0u) continue;
-          const int32_t actual_op = kOpCands[oi].op;
-          const bool swap_ab = kOpCands[oi].swap_ab;
           if (use_nested_inter_folds) {
             int n_pass = 0;
             int n_eval = 0;
@@ -1567,41 +1608,29 @@ void FitFeaturePoolAndTransformV4(const void* data,
               const double sc_f = std::max(c_lin_sc[fi], c_hist_sc[fi]);
               const double gf = sc_f - base_sc_f;
               gain_sum += gf;
-              if (gf >= min_interaction_gain && (min_interaction_gain > 0.0 || gf > 1e-12)) {
+              if (gain_ok(gf)) {
                 ++n_pass;
               }
             }
             if (n_eval < min_required_eval_folds) continue;
             const double gain = gain_sum / static_cast<double>(n_eval);
             const int min_consensus = (n_eval / 2) + 1;
-            if (n_pass >= min_consensus && gain >= min_interaction_gain &&
-                (min_interaction_gain > 0.0 || gain > 1e-12)) {
-              if (!has_valid_cand || gain > best_gain || (gain == best_gain && n_pass > best_pass)) {
-                has_valid_cand = true;
-                best_gain = gain;
-                best_pass = n_pass;
-                best_op = actual_op;
-                best_c0 = swap_ab ? cb : ca;
-                best_c1 = swap_ab ? ca : cb;
-              }
+            if (n_pass >= min_consensus && gain_ok(gain)) {
+              ops_ok.push_back(OpGain{oi, gain, n_pass});
             }
           } else {
             const double sc = std::max(c_lin_sc[cid], c_hist_sc[cid]);
             const double gain = sc - base_sc;
-            if (gain >= min_interaction_gain && (min_interaction_gain > 0.0 || gain > 1e-12)) {
-              if (!has_valid_cand || gain > best_gain) {
-                has_valid_cand = true;
-                best_gain = gain;
-                best_pass = 1;
-                best_op = actual_op;
-                best_c0 = swap_ab ? cb : ca;
-                best_c1 = swap_ab ? ca : cb;
-              }
+            if (gain_ok(gain)) {
+              ops_ok.push_back(OpGain{oi, gain, 1});
             }
           }
         }
-        if (has_valid_cand) {
-          best_per_pair[static_cast<size_t>(pi)] = InterSpec{best_c0, best_c1, best_op, best_gain};
+        if (!ops_ok.empty()) {
+          const OpGain best = pick_op(ops_ok);
+          const OpCand& oc = kOpCands[best.op_idx];
+          best_per_pair[static_cast<size_t>(pi)] =
+              InterSpec{oc.swap_ab ? cb : ca, oc.swap_ab ? ca : cb, oc.op, best.gain};
         }
       }
     }
@@ -1642,12 +1671,7 @@ void FitFeaturePoolAndTransformV4(const void* data,
         hist_ok.resize(static_cast<size_t>(F), 0u);
       }
 
-      double best_gain = -1.0;
-      int best_pass = 0;
-      bool has_valid_cand = false;
-      int32_t best_op = 0;
-      int32_t best_c0 = ca;
-      int32_t best_c1 = cb;
+      std::vector<OpGain> ops_ok;
       for (int32_t oi = 0; oi < 9; ++oi) {
         const int32_t actual_op = kOpCands[oi].op;
         const bool swap_ab = kOpCands[oi].swap_ab;
@@ -1690,41 +1714,30 @@ void FitFeaturePoolAndTransformV4(const void* data,
             const double sc_f = std::max(lin_f[static_cast<size_t>(f)], hist_f[static_cast<size_t>(f)]);
             const double gf = sc_f - base_sc_f;
             gain_sum += gf;
-            if (gf >= min_interaction_gain && (min_interaction_gain > 0.0 || gf > 0.0)) {
+            if (gain_ok(gf)) {
               ++n_pass;
             }
           }
           if (n_eval < min_required_eval_folds) continue;
           gain = gain_sum / static_cast<double>(n_eval);
           const int min_consensus = (n_eval / 2) + 1;
-          if (n_pass >= min_consensus && gain >= min_interaction_gain && (min_interaction_gain > 0.0 || gain > 0.0)) {
-            if (!has_valid_cand || gain > best_gain || (gain == best_gain && n_pass > best_pass)) {
-              has_valid_cand = true;
-              best_gain = gain;
-              best_pass = n_pass;
-              best_op = actual_op;
-              best_c0 = swap_ab ? cb : ca;
-              best_c1 = swap_ab ? ca : cb;
-            }
+          if (n_pass >= min_consensus && gain_ok(gain)) {
+            ops_ok.push_back(OpGain{oi, gain, n_pass});
           }
         } else {
           const double sc =
               ScoreNumericSignal(cand, y_sub, cls_sub, num_classes, is_binary_y, hist_sub_idx, kSplitSeed);
           gain = sc - base_sc;
-          if (gain >= min_interaction_gain && (min_interaction_gain > 0.0 || gain > 0.0)) {
-            if (!has_valid_cand || gain > best_gain) {
-              has_valid_cand = true;
-              best_gain = gain;
-              best_pass = 1;
-              best_op = actual_op;
-              best_c0 = swap_ab ? cb : ca;
-              best_c1 = swap_ab ? ca : cb;
-            }
+          if (gain_ok(gain)) {
+            ops_ok.push_back(OpGain{oi, gain, 1});
           }
         }
       }
-      if (has_valid_cand) {
-        best_per_pair[static_cast<size_t>(pi)] = InterSpec{best_c0, best_c1, best_op, best_gain};
+      if (!ops_ok.empty()) {
+        const OpGain best = pick_op(ops_ok);
+        const OpCand& oc = kOpCands[best.op_idx];
+        best_per_pair[static_cast<size_t>(pi)] =
+            InterSpec{oc.swap_ab ? cb : ca, oc.swap_ab ? ca : cb, oc.op, best.gain};
       }
       OMP_LOOP_EX_END();
     }
@@ -1736,12 +1749,12 @@ void FitFeaturePoolAndTransformV4(const void* data,
         selected_inters.push_back(sp);
       }
     }
-    std::stable_sort(selected_inters.begin(), selected_inters.end(), [](const InterSpec& a, const InterSpec& b) {
-      if (a.gain != b.gain) return a.gain > b.gain;
-      if (a.c0 != b.c0) return a.c0 < b.c0;
-      if (a.c1 != b.c1) return a.c1 < b.c1;
-      return a.op < b.op;
-    });
+    SortByScoreWithTies(&selected_inters, [](const InterSpec& a) { return a.gain; },
+                        [](const InterSpec& a, const InterSpec& b) {
+                          if (a.c0 != b.c0) return a.c0 < b.c0;
+                          if (a.c1 != b.c1) return a.c1 < b.c1;
+                          return a.op < b.op;
+                        });
     if (static_cast<int32_t>(selected_inters.size()) > max_interactions) {
       selected_inters.resize(static_cast<size_t>(max_interactions));
     }
@@ -1976,11 +1989,10 @@ void FitFeaturePoolAndTransformV4(const void* data,
             selected_gbs.push_back(GroupBySpec{valid_cats[cg.ci], gb_nums[cg.ni], cg.r2, cat_bin_edges[cg.ci]});
           }
         }
-        std::stable_sort(selected_gbs.begin(), selected_gbs.end(), [](const GroupBySpec& a, const GroupBySpec& b) {
-          if (a.r2 != b.r2) return a.r2 > b.r2;
-          if (a.cat_col != b.cat_col) return a.cat_col < b.cat_col;
-          return a.num_col < b.num_col;
-        });
+        SortByScoreWithTies(&selected_gbs, [](const GroupBySpec& a) { return a.r2; },
+                            [](const GroupBySpec& a, const GroupBySpec& b) {
+                              return (a.cat_col != b.cat_col) ? (a.cat_col < b.cat_col) : (a.num_col < b.num_col);
+                            });
         if (static_cast<int32_t>(selected_gbs.size()) > max_groupby_pairs) {
           selected_gbs.resize(static_cast<size_t>(max_groupby_pairs));
         }

@@ -56,12 +56,6 @@ struct ChanMergeFP {
   }
 };
 
-struct DoubleAddFP {
-  __host__ __device__ __forceinline__ double operator()(double a, double b) const {
-    return a + b;
-  }
-};
-
 struct DoubleMinFP {
   __host__ __device__ __forceinline__ double operator()(double a, double b) const {
     return (b < a) ? b : a;
@@ -119,20 +113,254 @@ inline void EnsureTempStorageFP(CUDAVector<uint8_t>* buf, size_t needed) {
   }
 }
 
-__device__ __forceinline__ double AtomicAddDoubleFP(double* addr, double val) {
-#if __CUDA_ARCH__ >= 600
-  return atomicAdd(addr, val);
-#else
-  unsigned long long int* addr_ull = reinterpret_cast<unsigned long long int*>(addr);  // NOLINT(runtime/int)
-  unsigned long long int old = *addr_ull;  // NOLINT(runtime/int)
-  unsigned long long int assumed;  // NOLINT(runtime/int)
-  do {
-    assumed = old;
-    old = atomicCAS(addr_ull, assumed,
-                    __double_as_longlong(val + __longlong_as_double(assumed)));
-  } while (assumed != old);
-  return __longlong_as_double(old);
-#endif
+// ---------------------------------------------------------------------------
+// Sums whose additions always happen in the same order.
+//
+// Neither an atomicAdd per row nor cub::DeviceReduce::ReduceByKey adds doubles in a fixed order, so
+// their last bits differ between identical fits. The helpers below use fixed tiles of rows, a cub block
+// primitive (a fixed tree) inside a tile and tile order across tiles.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kNoSegmentFP = 0xFFFFFFFFu;
+constexpr int32_t kKeySumTileRowsFP = 16 * kFPBlock;
+constexpr int32_t kKeySumChunkFP = 8;
+
+__host__ __device__ __forceinline__ double AddFP(double a, double b) {
+  return a + b;
+}
+
+__host__ __device__ __forceinline__ double2 AddFP(const double2& a, const double2& b) {
+  return make_double2(a.x + b.x, a.y + b.y);
+}
+
+/*! \brief A value of a segmented scan; `head` is nonzero where a new segment starts. */
+template <typename T>
+struct SegValueFP {
+  T v;
+  uint32_t head;
+};
+
+template <typename T>
+struct SegAddFP {
+  __host__ __device__ __forceinline__ SegValueFP<T> operator()(const SegValueFP<T>& a,
+                                                               const SegValueFP<T>& b) const {
+    SegValueFP<T> res;
+    res.v = (b.head != 0u) ? b.v : AddFP(a.v, b.v);
+    res.head = a.head | b.head;
+    return res;
+  }
+};
+
+/*!
+ * \brief One level of SumSortedSegmentsFP: one block per tile of kFPBlock entries.
+ *
+ * A segment inside the tile is written to out. A segment that continues in a neighbouring tile leaves its
+ * partial sum in one of the two entries this tile has on the next level. Unused entries hold a zero of the
+ * neighbouring segment, or kNoSegmentFP, so that the entries of a segment stay adjacent.
+ */
+template <typename T>
+__global__ void SumSortedSegmentsLevelKernel(const uint32_t* __restrict__ seg,
+                                             const T* __restrict__ val,
+                                             int32_t n,
+                                             T* __restrict__ out,
+                                             uint32_t* __restrict__ next_seg,
+                                             T* __restrict__ next_val) {
+  using BlockScanT = cub::BlockScan<SegValueFP<T>, kFPBlock>;
+  __shared__ typename BlockScanT::TempStorage temp_st;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t start = static_cast<int32_t>(blockIdx.x) * kFPBlock;
+  const int32_t end = (n - start < kFPBlock) ? n : (start + kFPBlock);
+  const int32_t i = start + tid;
+  const bool active = tid < end - start;
+  const uint32_t s = active ? seg[i] : kNoSegmentFP;
+
+  SegValueFP<T> item;
+  item.v = active ? val[i] : T{};
+  item.head = (!active || tid == 0 || seg[i - 1] != s) ? 1u : 0u;
+  SegValueFP<T> sum;
+  BlockScanT(temp_st).InclusiveScan(item, sum, SegAddFP<T>{});
+
+  const uint32_t first_seg = seg[start];
+  const uint32_t last_seg = seg[end - 1];
+  const bool first_open = first_seg != kNoSegmentFP && start > 0 && seg[start - 1] == first_seg;
+  const bool last_open = last_seg != kNoSegmentFP && end < n && seg[end] == last_seg;
+  if (active && (i + 1 == end || seg[i + 1] != s)) {
+    if (first_open && s == first_seg) {
+      next_seg[2 * blockIdx.x] = s;
+      next_val[2 * blockIdx.x] = sum.v;
+    } else if (last_open && s == last_seg) {
+      next_seg[2 * blockIdx.x + 1] = s;
+      next_val[2 * blockIdx.x + 1] = sum.v;
+    } else if (s != kNoSegmentFP) {
+      out[s] = sum.v;
+    }
+  }
+  if (tid == 0 && next_seg != nullptr) {
+    if (!first_open) {
+      next_seg[2 * blockIdx.x] = last_open ? last_seg : kNoSegmentFP;
+      next_val[2 * blockIdx.x] = T{};
+    }
+    if (!last_open || (first_open && first_seg == last_seg)) {
+      next_seg[2 * blockIdx.x + 1] = first_open ? first_seg : kNoSegmentFP;
+      next_val[2 * blockIdx.x + 1] = T{};
+    }
+  }
+}
+
+struct SegmentSumBuffersFP {
+  CUDAVector<uint32_t> seg[2];
+  CUDAVector<uint8_t> val[2];
+};
+
+/*!
+ * \brief out[s] = sum of val[i] over all i with seg[i] == s, the same bits on every run.
+ * \param seg n ascending segment numbers; every number below the segment count occurs
+ */
+template <typename T>
+void SumSortedSegmentsFP(const uint32_t* seg, const T* val, int32_t n, T* out, SegmentSumBuffersFP* buf) {
+  for (int level = 0; n > 0; level ^= 1) {
+    const int tiles = DivUpFP(n);
+    const int32_t n_next = (tiles > 1) ? 2 * tiles : 0;
+    uint32_t* next_seg = nullptr;
+    T* next_val = nullptr;
+    if (n_next > 0) {
+      if (buf->seg[level].Size() < static_cast<size_t>(n_next)) {
+        buf->seg[level].ResizeDiscard(static_cast<size_t>(n_next));
+      }
+      EnsureTempStorageFP(&buf->val[level], static_cast<size_t>(n_next) * sizeof(T));
+      next_seg = buf->seg[level].RawData();
+      next_val = reinterpret_cast<T*>(buf->val[level].RawData());
+    }
+    SumSortedSegmentsLevelKernel<T><<<tiles, kFPBlock>>>(seg, val, n, out, next_seg, next_val);
+    seg = next_seg;
+    val = next_val;
+    n = n_next;
+  }
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+/*!
+ * \brief Per tile of kKeySumTileRowsFP rows: sum and count of the values of each key.
+ *
+ * row(r, &key, &value) returns false for a row that does not count.
+ */
+template <typename ROW_FN>
+__global__ void SumByKeyTilesKernel(ROW_FN row, int32_t nrow, int32_t n_keys, double2* __restrict__ part) {
+  using BlockReduceD2 = cub::BlockReduce<double2, kFPBlock>;
+  __shared__ typename BlockReduceD2::TempStorage temp_st;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t start = static_cast<int32_t>(blockIdx.x) * kKeySumTileRowsFP;
+  const int32_t end = (nrow - start < kKeySumTileRowsFP) ? nrow : (start + kKeySumTileRowsFP);
+  for (int32_t k0 = 0; k0 < n_keys; k0 += kKeySumChunkFP) {
+    const int32_t kc = ((n_keys - k0) < kKeySumChunkFP) ? (n_keys - k0) : kKeySumChunkFP;
+    double2 acc[kKeySumChunkFP];
+    for (int32_t k = 0; k < kKeySumChunkFP; ++k) acc[k] = make_double2(0.0, 0.0);
+    for (int32_t off = tid; off < end - start; off += kFPBlock) {
+      int32_t key = 0;
+      double v = 0.0;
+      if (row(start + off, &key, &v) && key >= k0 && key < k0 + kc) {
+        acc[key - k0].x += v;
+        acc[key - k0].y += 1.0;
+      }
+    }
+    for (int32_t k = 0; k < kc; ++k) {
+      const double2 res = BlockReduceD2(temp_st).Reduce(acc[k], Double2AddFP{});
+      if (tid == 0) part[static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n_keys) + k0 + k] = res;
+      __syncthreads();
+    }
+  }
+}
+
+/*! \brief Adds the tiles of SumByKeyTilesKernel, one block per key. */
+__global__ void SumKeyTilesKernel(const double2* __restrict__ part, int32_t tiles, int32_t n_keys,
+                                  double2* __restrict__ out) {
+  using BlockReduceD2 = cub::BlockReduce<double2, kFPBlock>;
+  __shared__ typename BlockReduceD2::TempStorage temp_st;
+  const size_t key = static_cast<size_t>(blockIdx.x);
+  double2 acc = make_double2(0.0, 0.0);
+  for (int32_t t = static_cast<int32_t>(threadIdx.x); t < tiles; t += kFPBlock) {
+    acc = AddFP(acc, part[static_cast<size_t>(t) * static_cast<size_t>(n_keys) + key]);
+  }
+  const double2 res = BlockReduceD2(temp_st).Reduce(acc, Double2AddFP{});
+  if (threadIdx.x == 0) out[key] = res;
+}
+
+/*! \brief Sum and count of the values of each key, the same bits on every run. */
+template <typename ROW_FN>
+void SumByKeyFP(const ROW_FN& row, int32_t nrow, int32_t n_keys, CUDAVector<double2>* part_buf,
+                std::vector<double>* out_sum, std::vector<double>* out_cnt) {
+  const int32_t tiles = static_cast<int32_t>((static_cast<int64_t>(nrow) + kKeySumTileRowsFP - 1) / kKeySumTileRowsFP);
+  const size_t n_part = static_cast<size_t>(tiles) * static_cast<size_t>(n_keys);
+  // The sums per key follow the partial sums in the same buffer.
+  const size_t n_buf = n_part + static_cast<size_t>(n_keys);
+  if (part_buf->Size() < n_buf) part_buf->ResizeDiscard(n_buf);
+  double2* part = part_buf->RawData();
+  SumByKeyTilesKernel<ROW_FN><<<tiles, kFPBlock>>>(row, nrow, n_keys, part);
+  SumKeyTilesKernel<<<n_keys, kFPBlock>>>(part, tiles, n_keys, part + n_part);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  std::vector<double2> res(static_cast<size_t>(n_keys));
+  CopyFromCUDADeviceToHost<double2>(res.data(), part + n_part, res.size(), __FILE__, __LINE__);
+  out_sum->resize(res.size());
+  out_cnt->resize(res.size());
+  for (size_t k = 0; k < res.size(); ++k) {
+    (*out_sum)[k] = res[k].x;
+    (*out_cnt)[k] = res[k].y;
+  }
+}
+
+/*! \brief Two sums and a count per key, for SumSortedKeysInBlockFP. */
+struct KeySumFP {
+  double a;
+  double b;
+  int32_t n;
+  uint32_t head;
+};
+
+struct KeySumAddFP {
+  __host__ __device__ __forceinline__ KeySumFP operator()(const KeySumFP& x, const KeySumFP& y) const {
+    if (y.head != 0u) return y;
+    KeySumFP res;
+    res.a = x.a + y.a;
+    res.b = x.b + y.b;
+    res.n = x.n + y.n;
+    res.head = x.head;
+    return res;
+  }
+};
+
+using KeySumScanFP = cub::BlockScan<KeySumFP, kFPBlock>;
+
+/*!
+ * \brief Sums per key inside one block over n positions that are sorted by key.
+ *
+ * Every tile of kFPBlock positions is a segmented scan; `carry` takes a key that continues in the next tile.
+ * store(key, sums) runs once for each key, on the thread that holds its last position.
+ */
+template <typename KEY_FN, typename VALUE_FN, typename STORE_FN>
+__device__ __forceinline__ void SumSortedKeysInBlockFP(int32_t n, const KEY_FN& key_at, const VALUE_FN& value_at,
+                                                       const STORE_FN& store, KeySumFP* carry,
+                                                       typename KeySumScanFP::TempStorage* temp_st) {
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const KeySumAddFP add;
+  for (int32_t start = 0; start < n; start += kFPBlock) {
+    const int32_t pos = start + tid;
+    const bool active = pos < n;
+    const int32_t key = active ? key_at(pos) : -1;
+    KeySumFP item = {0.0, 0.0, 0, 0u};
+    if (active) value_at(pos, &item);
+    const bool head = !active || pos == 0 || key_at(pos - 1) != key;
+    if (tid == 0 && !head) item = add(*carry, item);
+    item.head = head ? 1u : 0u;
+    KeySumFP sum;
+    KeySumScanFP(*temp_st).InclusiveScan(item, sum, add);
+    __syncthreads();
+    if (active && (pos + 1 == n || key_at(pos + 1) != key)) store(key, sum);
+    if (tid == kFPBlock - 1) {
+      *carry = sum;
+      carry->head = 0u;
+    }
+    __syncthreads();
+  }
 }
 
 __device__ __forceinline__ uint64_t SplitMix64DevFP(uint64_t x) {
@@ -366,6 +594,8 @@ __global__ void ScreenInterLinearMulticlassKernel(const double* __restrict__ top
                                                   int32_t num_classes,
                                                   const int32_t* __restrict__ eval_idx,
                                                   int32_t n_eval,
+                                                  const int32_t* __restrict__ slot_rows,
+                                                  const int32_t* __restrict__ slot_of,
                                                   const FPInterCandGPU* __restrict__ cands,
                                                   int32_t n_cands,
                                                   uint8_t* __restrict__ out_valid,
@@ -387,7 +617,9 @@ __global__ void ScreenInterLinearMulticlassKernel(const double* __restrict__ top
   __shared__ union {
     typename BlockReduceD::TempStorage d_st;
     typename BlockReduceI::TempStorage i_st;
+    typename KeySumScanFP::TempStorage k_st;
   } temp_st;
+  __shared__ KeySumFP s_carry;
   __shared__ double s_mu;
   __shared__ int32_t s_tot_n, s_valid;
 
@@ -401,7 +633,7 @@ __global__ void ScreenInterLinearMulticlassKernel(const double* __restrict__ top
   double max_x = -CUDART_INF;
   int32_t x_fin_cnt = 0;
   if (num_classes <= 32) {
-    // Deterministic chunked register reduction (eliminates atomicAdd nondeterminism for <= 32 classes).
+    // Chunked register reduction in a fixed order.
     constexpr int32_t kCChunk = 8;
     for (int32_t c0 = 0; c0 < num_classes; c0 += kCChunk) {
       const int32_t cc = ((num_classes - c0) < kCChunk) ? (num_classes - c0) : kCChunk;
@@ -442,22 +674,29 @@ __global__ void ScreenInterLinearMulticlassKernel(const double* __restrict__ top
     }
     __syncthreads();
   } else {
-    for (int32_t pos = tid; pos < n_eval; pos += blockDim.x) {
-      const int32_t r = (eval_idx != nullptr) ? eval_idx[pos] : pos;
-      const double va = (c.swap_ab != 0u) ? xb[r] : xa[r];
-      const double vb = (c.swap_ab != 0u) ? xa[r] : xb[r];
-      const double cv = CanonicalizeGenValDevFP(EvalInteractionOpDevFP(va, vb, c.op));
-      if (isfinite(cv)) {
-        ++x_fin_cnt;
-        if (cv < min_x) min_x = cv;
-        if (cv > max_x) max_x = cv;
-        const int32_t cls = cls_sub[r];
-        if (cls >= 0 && cls < num_classes) {
-          AtomicAddDoubleFP(&c_sum[cls], cv);
-          atomicAdd(&c_cnt[cls], 1);
-        }
-      }
-    }
+    // Rows sorted by class (slot_of == num_classes: no valid class).
+    SumSortedKeysInBlockFP(
+        n_eval, [&](int32_t pos) { return slot_of[pos]; },
+        [&](int32_t pos, KeySumFP* item) {
+          const int32_t r = slot_rows[pos];
+          const double va = (c.swap_ab != 0u) ? xb[r] : xa[r];
+          const double vb = (c.swap_ab != 0u) ? xa[r] : xb[r];
+          const double cv = CanonicalizeGenValDevFP(EvalInteractionOpDevFP(va, vb, c.op));
+          if (isfinite(cv)) {
+            ++x_fin_cnt;
+            if (cv < min_x) min_x = cv;
+            if (cv > max_x) max_x = cv;
+            item->a = cv;
+            item->n = 1;
+          }
+        },
+        [&](int32_t slot, const KeySumFP& sum) {
+          if (slot < num_classes) {
+            c_sum[slot] = sum.a;
+            c_cnt[slot] = sum.n;
+          }
+        },
+        &s_carry, &temp_st.k_st);
     __syncthreads();
   }
 
@@ -533,6 +772,24 @@ __global__ void ScreenInterLinearMulticlassKernel(const double* __restrict__ top
     out_scores[cid] = score;
     out_ok[cid] = 1u;
   }
+}
+
+/*! \brief Rows and their slot fold * num_classes + class; rows without a valid class get the slot after the last. */
+__global__ void FillRowSlotsKernel(const int32_t* __restrict__ eval_idx,
+                                   int32_t n_eval,
+                                   const int32_t* __restrict__ cls_sub,
+                                   int32_t num_classes,
+                                   const int16_t* __restrict__ sub_folds,
+                                   int32_t n_folds,
+                                   int32_t* __restrict__ slot_of,
+                                   int32_t* __restrict__ slot_rows) {
+  const int32_t pos = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
+  if (pos >= n_eval) return;
+  const int32_t r = (eval_idx != nullptr) ? eval_idx[pos] : pos;
+  const int32_t cls = cls_sub[r];
+  const int32_t f = (sub_folds != nullptr) ? static_cast<int32_t>(sub_folds[r]) : 0;
+  slot_rows[pos] = r;
+  slot_of[pos] = (cls >= 0 && cls < num_classes) ? (f * num_classes + cls) : (n_folds * num_classes);
 }
 
 __global__ void ScreenInterLinearKFoldScalarKernel(const double* __restrict__ top_sub,
@@ -794,11 +1051,10 @@ __global__ void ScreenInterLinearKFoldScalarKernel(const double* __restrict__ to
 
 __global__ void ScreenInterLinearKFoldMulticlassKernel(const double* __restrict__ top_sub,
                                                        int32_t n_sub,
-                                                       const int32_t* __restrict__ cls_sub,
                                                        int32_t num_classes,
-                                                       const int32_t* __restrict__ eval_idx,
+                                                       const int32_t* __restrict__ slot_rows,
+                                                       const int32_t* __restrict__ slot_of,
                                                        int32_t n_eval,
-                                                       const int16_t* __restrict__ sub_folds,
                                                        int32_t F,
                                                        const FPInterCandGPU* __restrict__ cands,
                                                        int32_t n_cands,
@@ -848,38 +1104,52 @@ __global__ void ScreenInterLinearKFoldMulticlassKernel(const double* __restrict_
   }
   __syncthreads();
 
-  double min_x = CUDART_INF;
-  double max_x = -CUDART_INF;
-  int32_t x_fin_cnt = 0;
-  for (int32_t pos = tid; pos < n_eval; pos += blockDim.x) {
-    const int32_t r = (eval_idx != nullptr) ? eval_idx[pos] : pos;
-    const double va = (c.swap_ab != 0u) ? xb[r] : xa[r];
-    const double vb = (c.swap_ab != 0u) ? xa[r] : xb[r];
-    const double cv = CanonicalizeGenValDevFP(EvalInteractionOpDevFP(va, vb, c.op));
-    if (isfinite(cv)) {
-      ++x_fin_cnt;
-      if (cv < min_x) min_x = cv;
-      if (cv > max_x) max_x = cv;
-      const int32_t cls = cls_sub[r];
-      if (cls >= 0 && cls < num_classes) {
-        const int32_t f = static_cast<int32_t>(sub_folds[r]);
-        const size_t slot = static_cast<size_t>(f) * static_cast<size_t>(num_classes) + static_cast<size_t>(cls);
-        AtomicAddDoubleFP(&fc_mx[slot], cv);
-        atomicAdd(&fc_n[slot], 1);
-        AtomicAddDoubleFP(&f_mx[f], cv);
-        atomicAdd(&f_n[f], 1);
-      }
-    }
-  }
-  __syncthreads();
-
   using BlockReduceD = cub::BlockReduce<double, kFPBlock>;
   using BlockReduceI = cub::BlockReduce<int32_t, kFPBlock>;
   __shared__ union {
     typename BlockReduceD::TempStorage d_st;
     typename BlockReduceI::TempStorage i_st;
+    typename KeySumScanFP::TempStorage k_st;
   } temp_st;
+  __shared__ KeySumFP s_carry;
   __shared__ int32_t s_valid, s_gcnt;
+
+  const auto value_of_row = [&](int32_t r) {
+    const double va = (c.swap_ab != 0u) ? xb[r] : xa[r];
+    const double vb = (c.swap_ab != 0u) ? xa[r] : xb[r];
+    return CanonicalizeGenValDevFP(EvalInteractionOpDevFP(va, vb, c.op));
+  };
+  double min_x = CUDART_INF;
+  double max_x = -CUDART_INF;
+  int32_t x_fin_cnt = 0;
+  // Rows sorted by slot = fold * num_classes + class (slot == F * num_classes: no valid class).
+  SumSortedKeysInBlockFP(
+      n_eval, [&](int32_t pos) { return slot_of[pos]; },
+      [&](int32_t pos, KeySumFP* item) {
+        const double cv = value_of_row(slot_rows[pos]);
+        if (isfinite(cv)) {
+          ++x_fin_cnt;
+          if (cv < min_x) min_x = cv;
+          if (cv > max_x) max_x = cv;
+          item->a = cv;
+          item->n = 1;
+        }
+      },
+      [&](int32_t slot, const KeySumFP& sum) {
+        if (slot < static_cast<int32_t>(FC)) {
+          fc_mx[slot] = sum.a;
+          fc_n[slot] = sum.n;
+        }
+      },
+      &s_carry, &temp_st.k_st);
+  for (int32_t f = tid; f < F; f += blockDim.x) {
+    for (int32_t cl = 0; cl < num_classes; ++cl) {
+      const size_t slot = static_cast<size_t>(f) * static_cast<size_t>(num_classes) + static_cast<size_t>(cl);
+      f_mx[f] += fc_mx[slot];
+      f_n[f] += fc_n[slot];
+    }
+  }
+  __syncthreads();
 
   const double g_min = BlockReduceD(temp_st.d_st).Reduce(min_x, DoubleMinFP{});
   __syncthreads();
@@ -953,25 +1223,26 @@ __global__ void ScreenInterLinearKFoldMulticlassKernel(const double* __restrict_
   }
   __syncthreads();
 
-  for (int32_t pos = tid; pos < n_eval; pos += blockDim.x) {
-    const int32_t r = (eval_idx != nullptr) ? eval_idx[pos] : pos;
-    const double va = (c.swap_ab != 0u) ? xb[r] : xa[r];
-    const double vb = (c.swap_ab != 0u) ? xa[r] : xb[r];
-    const double cv = CanonicalizeGenValDevFP(EvalInteractionOpDevFP(va, vb, c.op));
-    if (isfinite(cv)) {
-      const int32_t cls = cls_sub[r];
-      if (cls >= 0 && cls < num_classes) {
-        const int32_t f = static_cast<int32_t>(sub_folds[r]);
-        if (f_fit_ok[f] != 0u) {
+  SumSortedKeysInBlockFP(
+      n_eval, [&](int32_t pos) { return slot_of[pos] / num_classes; },
+      [&](int32_t pos, KeySumFP* item) {
+        const int32_t slot = slot_of[pos];
+        const int32_t f = slot / num_classes;
+        const double cv = value_of_row(slot_rows[pos]);
+        if (f < F && isfinite(cv) && f_fit_ok[f] != 0u) {
           const double d_null = cv - tr_mu[f];
-          const double d_pred = cv - tr_mu_c[static_cast<size_t>(f) * static_cast<size_t>(num_classes) +
-                                             static_cast<size_t>(cls)];
-          AtomicAddDoubleFP(&sse_va[f], d_pred * d_pred);
-          AtomicAddDoubleFP(&sst_va[f], d_null * d_null);
+          const double d_pred = cv - tr_mu_c[slot];
+          item->a = d_pred * d_pred;
+          item->b = d_null * d_null;
         }
-      }
-    }
-  }
+      },
+      [&](int32_t f, const KeySumFP& sum) {
+        if (f < F) {
+          sse_va[f] = sum.a;
+          sst_va[f] = sum.b;
+        }
+      },
+      &s_carry, &temp_st.k_st);
   __syncthreads();
 
   for (int32_t f = tid; f < F; f += blockDim.x) {
@@ -1690,6 +1961,11 @@ __global__ void MarkHeadU64Kernel(const uint64_t* __restrict__ sorted_keys, int3
   is_head[i] = (i == 0 || sorted_keys[i] != sorted_keys[i - 1]) ? 1u : 0u;
 }
 
+__global__ void DecrementU32Kernel(int32_t n, uint32_t* __restrict__ v) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
+  if (i < n) --v[i];
+}
+
 __global__ void ScatterUIDAndKeysU32Kernel(const uint32_t* __restrict__ sorted_keys,
                                            const int32_t* __restrict__ sorted_rows,
                                            const uint32_t* __restrict__ is_head,
@@ -1706,52 +1982,34 @@ __global__ void ScatterUIDAndKeysU32Kernel(const uint32_t* __restrict__ sorted_k
   if (is_head[i] != 0u) uniq_keys[u] = sorted_keys[i];
 }
 
-__global__ void AccumFoldSumPass1Kernel(const double* __restrict__ x_col,
-                                        const uint8_t* __restrict__ row_fold,
-                                        int32_t nrow,
-                                        int32_t F,
-                                        double* __restrict__ fold_c,
-                                        double* __restrict__ fold_x,
-                                        double* __restrict__ tot_cx) {
-  const int32_t r = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
-  if (r >= nrow) return;
-  const double xv = x_col[r];
-  if (isfinite(xv)) {
-    AtomicAddDoubleFP(&tot_cx[0], 1.0);
-    AtomicAddDoubleFP(&tot_cx[1], xv);
-    if (row_fold != nullptr) {
-      const int32_t fi = static_cast<int32_t>(row_fold[r]);
-      if (fi >= 0 && fi < F) {
-        AtomicAddDoubleFP(&fold_c[fi], 1.0);
-        AtomicAddDoubleFP(&fold_x[fi], xv);
-      }
-    }
+/*! \brief Finite value of a row, keyed by its fold (one key without folds). */
+struct FoldValueRowFP {
+  const double* x_col;
+  const uint8_t* row_fold;
+  __device__ __forceinline__ bool operator()(int32_t r, int32_t* key, double* v) const {
+    *v = x_col[r];
+    *key = (row_fold != nullptr) ? static_cast<int32_t>(row_fold[r]) : 0;
+    return isfinite(*v);
   }
-}
+};
 
-__global__ void AccumFoldSSPass2Kernel(const double* __restrict__ x_col,
-                                       const uint8_t* __restrict__ row_fold,
-                                       int32_t nrow,
-                                       int32_t F,
-                                       double gmean,
-                                       const double* __restrict__ fold_m,
-                                       double* __restrict__ fold_ss,
-                                       double* __restrict__ tot_ss) {
-  const int32_t r = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
-  if (r >= nrow) return;
-  const double xv = x_col[r];
-  if (isfinite(xv)) {
-    const double d = xv - gmean;
-    AtomicAddDoubleFP(tot_ss, d * d);
-    if (row_fold != nullptr) {
-      const int32_t fi = static_cast<int32_t>(row_fold[r]);
-      if (fi >= 0 && fi < F) {
-        const double df = xv - fold_m[fi];
-        AtomicAddDoubleFP(&fold_ss[fi], df * df);
-      }
-    }
+/*! \brief Squared distance of a row to the mean of its fold, or to gmean without folds. */
+struct FoldSquareRowFP {
+  const double* x_col;
+  const uint8_t* row_fold;
+  const double* fold_m;
+  double gmean;
+  int32_t F;
+  __device__ __forceinline__ bool operator()(int32_t r, int32_t* key, double* v) const {
+    const double xv = x_col[r];
+    if (!isfinite(xv)) return false;
+    *key = (row_fold != nullptr) ? static_cast<int32_t>(row_fold[r]) : 0;
+    if (*key >= F) return false;
+    const double d = xv - ((row_fold != nullptr) ? fold_m[*key] : gmean);
+    *v = d * d;
+    return true;
   }
-}
+};
 
 __global__ void GatherFiniteXPairKernel(const int32_t* __restrict__ sorted_rows,
                                         const double* __restrict__ x_col,
@@ -2032,41 +2290,28 @@ __global__ void ExtractPseudoQuantilesKernel(const double* __restrict__ sorted_f
   }
 }
 
-__global__ void PseudoBinPass1Kernel(const double* __restrict__ c_col,
-                                     const double* __restrict__ x_col,
-                                     const uint8_t* __restrict__ row_fold,
-                                     uint8_t target_fold,
-                                     int32_t nrow,
-                                     const double* __restrict__ f_edges,
-                                     int32_t n_edges,
-                                     double* __restrict__ bc,
-                                     double* __restrict__ bx) {
-  const int32_t r = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
-  if (r >= nrow || row_fold[r] == target_fold) return;
-  const double xv = x_col[r];
-  if (!isfinite(xv)) return;
-  const uint32_t bk = (n_edges <= 0) ? 0u : EncodeBinKeyDevFP(c_col[r], f_edges, n_edges);
-  AtomicAddDoubleFP(&bc[bk], 1.0);
-  AtomicAddDoubleFP(&bx[bk], xv);
-}
-
-__global__ void PseudoBinPass2Kernel(const double* __restrict__ c_col,
-                                     const double* __restrict__ x_col,
-                                     const uint8_t* __restrict__ row_fold,
-                                     uint8_t target_fold,
-                                     int32_t nrow,
-                                     const double* __restrict__ f_edges,
-                                     int32_t n_edges,
-                                     const double* __restrict__ bm,
-                                     double* __restrict__ bss) {
-  const int32_t r = static_cast<int32_t>(blockIdx.x) * blockDim.x + static_cast<int32_t>(threadIdx.x);
-  if (r >= nrow || row_fold[r] == target_fold) return;
-  const double xv = x_col[r];
-  if (!isfinite(xv)) return;
-  const uint32_t bk = (n_edges <= 0) ? 0u : EncodeBinKeyDevFP(c_col[r], f_edges, n_edges);
-  const double d = xv - bm[bk];
-  AtomicAddDoubleFP(&bss[bk], d * d);
-}
+/*!
+ * \brief Rows outside target_fold, keyed by their pseudo-categorical bin: the value, or its squared distance to
+ * the mean of the bin when bm is given.
+ */
+struct PseudoBinRowFP {
+  const double* c_col;
+  const double* x_col;
+  const uint8_t* row_fold;
+  const double* f_edges;
+  const double* bm;
+  int32_t n_edges;
+  uint8_t target_fold;
+  __device__ __forceinline__ bool operator()(int32_t r, int32_t* key, double* v) const {
+    if (row_fold[r] == target_fold) return false;
+    const double xv = x_col[r];
+    if (!isfinite(xv)) return false;
+    *key = static_cast<int32_t>(EncodeBinKeyDevFP(c_col[r], f_edges, n_edges));
+    const double d = (bm != nullptr) ? (xv - bm[*key]) : 0.0;
+    *v = (bm != nullptr) ? d * d : xv;
+    return true;
+  }
+};
 
 template <typename OUT_T>
 __global__ void WritePseudoFoldOOFKernel(const double* __restrict__ c_col,
@@ -2691,6 +2936,25 @@ void ScreenFeaturePoolInteractionsCUDA(
     d_sub_folds.InitFromHostVector(sub_folds);
   }
 
+  // Rows in the order of their (fold, class) slot, for the per-slot sums of the multiclass kernels.
+  CUDAVector<int32_t> d_slot_rows, d_slot_of;
+  if (num_classes > 1 && (use_nested_folds || num_classes > 32)) {
+    CUDAVector<int32_t> d_rows_in(static_cast<size_t>(n_eval)), d_slot_in(static_cast<size_t>(n_eval));
+    d_slot_rows.Resize(static_cast<size_t>(n_eval));
+    d_slot_of.Resize(static_cast<size_t>(n_eval));
+    FillRowSlotsKernel<<<DivUpFP(n_eval), kFPBlock>>>(
+        eval_idx.empty() ? nullptr : d_eval_idx.RawDataReadOnly(), n_eval, d_cls_sub.RawDataReadOnly(), num_classes,
+        use_nested_folds ? d_sub_folds.RawDataReadOnly() : nullptr, n_folds, d_slot_in.RawData(), d_rows_in.RawData());
+    size_t temp_bytes = 0;
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        nullptr, temp_bytes, d_slot_in.RawDataReadOnly(), d_slot_of.RawData(),
+        d_rows_in.RawDataReadOnly(), d_slot_rows.RawData(), n_eval));
+    CUDAVector<uint8_t> d_sort_temp(std::max<size_t>(temp_bytes, 16u));
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        d_sort_temp.RawData(), temp_bytes, d_slot_in.RawDataReadOnly(), d_slot_of.RawData(),
+        d_rows_in.RawDataReadOnly(), d_slot_rows.RawData(), n_eval));
+  }
+
   CUDAVector<FPInterCandGPU> d_cands;
   d_cands.InitFromHostVector(cands);
 
@@ -2711,6 +2975,8 @@ void ScreenFeaturePoolInteractionsCUDA(
       ScreenInterLinearMulticlassKernel<<<n_cands, kFPBlock, smem>>>(
           d_top_sub.RawDataReadOnly(), n_sub, d_cls_sub.RawDataReadOnly(), num_classes,
           eval_idx.empty() ? nullptr : d_eval_idx.RawDataReadOnly(), n_eval,
+          d_slot_rows.Size() > 0 ? d_slot_rows.RawDataReadOnly() : nullptr,
+          d_slot_of.Size() > 0 ? d_slot_of.RawDataReadOnly() : nullptr,
           d_cands.RawDataReadOnly(), n_cands,
           d_valid.RawData(), d_lin_scores.RawData(), d_lin_ok.RawData());
     }
@@ -2734,9 +3000,9 @@ void ScreenFeaturePoolInteractionsCUDA(
       for (int32_t c0 = 0; c0 < n_cands; c0 += batch) {
         const int32_t cur = std::min<int32_t>(batch, n_cands - c0);
         ScreenInterLinearKFoldMulticlassKernel<<<cur, kFPBlock, smem>>>(
-            d_top_sub.RawDataReadOnly(), n_sub, d_cls_sub.RawDataReadOnly(), num_classes,
-            eval_idx.empty() ? nullptr : d_eval_idx.RawDataReadOnly(), n_eval,
-            d_sub_folds.RawDataReadOnly(), F, d_cands.RawDataReadOnly(), n_cands, c0,
+            d_top_sub.RawDataReadOnly(), n_sub, num_classes,
+            d_slot_rows.RawDataReadOnly(), d_slot_of.RawDataReadOnly(), n_eval, F,
+            d_cands.RawDataReadOnly(), n_cands, c0,
             d_ws_fc_mx.RawData(), d_ws_tr_mu_c.RawData(), d_ws_fc_n.RawData(),
             d_valid.RawData(), d_lin_scores.RawData(), d_lin_ok.RawData());
       }
@@ -2949,7 +3215,9 @@ void ScreenFeaturePoolGroupByCUDA(
   CUDAVector<uint8_t> d_flags(static_cast<size_t>(n_sub));
   CUDAVector<uint32_t> d_sel_codes(static_cast<size_t>(n_sub));
   CUDAVector<uint32_t> d_sorted_codes(static_cast<size_t>(n_sub));
-  CUDAVector<uint32_t> d_uniq_codes(static_cast<size_t>(n_sub));
+  CUDAVector<uint32_t> d_is_head(static_cast<size_t>(n_sub));
+  CUDAVector<uint32_t> d_group(static_cast<size_t>(n_sub));
+  SegmentSumBuffersFP seg_buf;
   CUDAVector<double> d_sel_vals(static_cast<size_t>(n_sub));
   CUDAVector<double> d_sorted_vals(static_cast<size_t>(n_sub));
   CUDAVector<double> d_sq(static_cast<size_t>(n_sub));
@@ -3009,17 +3277,18 @@ void ScreenFeaturePoolGroupByCUDA(
         d_sel_vals.RawDataReadOnly(), d_sorted_vals.RawData(), cnt));
 
     PackCountAndValKernel<<<blocks_c, kFPBlock>>>(d_sorted_vals.RawDataReadOnly(), cnt, d_pair_in.RawData());
+    MarkHeadU32Kernel<<<blocks_c, kFPBlock>>>(d_sorted_codes.RawDataReadOnly(), cnt, d_is_head.RawData());
     temp_bytes = 0;
-    CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-        nullptr, temp_bytes, d_sorted_codes.RawDataReadOnly(), d_uniq_codes.RawData(),
-        d_pair_in.RawDataReadOnly(), d_pair_out.RawData(), d_num_out.RawData(), Double2AddFP{}, cnt));
+    CUDASUCCESS_OR_FATAL(cub::DeviceScan::InclusiveSum(
+        nullptr, temp_bytes, d_is_head.RawDataReadOnly(), d_group.RawData(), cnt));
     EnsureTempStorageFP(&d_cub_temp, temp_bytes);
-    CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-        d_cub_temp.RawData(), temp_bytes, d_sorted_codes.RawDataReadOnly(), d_uniq_codes.RawData(),
-        d_pair_in.RawDataReadOnly(), d_pair_out.RawData(), d_num_out.RawData(), Double2AddFP{}, cnt));
-    int32_t n_groups = 0;
-    CopyFromCUDADeviceToHost<int32_t>(&n_groups, d_num_out.RawDataReadOnly(), 1, __FILE__, __LINE__);
-    if (n_groups <= 0) continue;
+    CUDASUCCESS_OR_FATAL(cub::DeviceScan::InclusiveSum(
+        d_cub_temp.RawData(), temp_bytes, d_is_head.RawDataReadOnly(), d_group.RawData(), cnt));
+    uint32_t last_group = 0;
+    CopyFromCUDADeviceToHost<uint32_t>(&last_group, d_group.RawDataReadOnly() + (cnt - 1), 1, __FILE__, __LINE__);
+    DecrementU32Kernel<<<blocks_c, kFPBlock>>>(cnt, d_group.RawData());
+    SumSortedSegmentsFP(d_group.RawDataReadOnly(), d_pair_in.RawDataReadOnly(), cnt, d_pair_out.RawData(), &seg_buf);
+    const int32_t n_groups = static_cast<int32_t>(last_group);
 
     const int blocks_g = DivUpFP(n_groups);
     ComputeGroupBetweenSSKernel<<<blocks_g, kFPBlock>>>(
@@ -3231,7 +3500,7 @@ void FitAndMaterializeFeaturePoolCUDA(
     d_uid_incl.Resize(static_cast<size_t>(nrow));
     d_sorted_uid.Resize(static_cast<size_t>(nrow));
     d_row_uid.Resize(static_cast<size_t>(nrow));
-    d_uniq_uid_out.Resize(static_cast<size_t>(nrow));
+    if (n_freq > 0) d_uniq_uid_out.Resize(static_cast<size_t>(nrow));
     d_num_runs.Resize(1);
     if (use_fold_oof) {
       d_k64_in.Resize(static_cast<size_t>(nrow));
@@ -3253,21 +3522,18 @@ void FitAndMaterializeFeaturePoolCUDA(
     CUDAVector<double> d_gss(static_cast<size_t>(nrow));
     CUDAVector<double> d_full_mu(static_cast<size_t>(nrow));
     CUDAVector<double> d_full_sd(static_cast<size_t>(nrow));
-    CUDAVector<double> d_tot_cx(2);
-    CUDAVector<double> d_tot_ss(1);
     CUDAVector<double> d_edges;
+    CUDAVector<double2> d_key_part;
+    SegmentSumBuffersFP seg_buf;
 
-    CUDAVector<double> d_fold_c, d_fold_x, d_fold_m, d_fold_ss, d_f_gmean, d_f_gvar;
+    CUDAVector<double> d_fold_m, d_f_gmean, d_f_gvar;
     CUDAVector<int32_t> d_seg_lo, d_seg_hi;
     CUDAVector<double> d_tmp_pc, d_tmp_pm, d_tmp_pss, d_oof_mu, d_oof_sd;
     CUDAVector<uint8_t> d_pseudo_flags;
     CUDAVector<double> d_pseudo_fin_in, d_pseudo_fin_sorted, d_pseudo_q;
-    CUDAVector<double> d_bc, d_bx, d_bm, d_bss, d_bmu, d_bsd;
+    CUDAVector<double> d_bm, d_bmu, d_bsd;
     if (use_fold_oof) {
-      d_fold_c.Resize(static_cast<size_t>(F));
-      d_fold_x.Resize(static_cast<size_t>(F));
       d_fold_m.Resize(static_cast<size_t>(F));
-      d_fold_ss.Resize(static_cast<size_t>(F));
       d_f_gmean.Resize(static_cast<size_t>(F));
       d_f_gvar.Resize(static_cast<size_t>(F));
       d_seg_lo.Resize(static_cast<size_t>(nrow));
@@ -3281,10 +3547,7 @@ void FitAndMaterializeFeaturePoolCUDA(
       d_pseudo_fin_in.Resize(static_cast<size_t>(nrow));
       d_pseudo_fin_sorted.Resize(static_cast<size_t>(nrow));
       d_pseudo_q.Resize(1 + kPseudoBinsDevFP);
-      d_bc.Resize(kPseudoBinsDevFP + 2u);
-      d_bx.Resize(kPseudoBinsDevFP + 2u);
       d_bm.Resize(kPseudoBinsDevFP + 2u);
-      d_bss.Resize(kPseudoBinsDevFP + 2u);
       d_bmu.Resize(kPseudoBinsDevFP + 2u);
       d_bsd.Resize(kPseudoBinsDevFP + 2u);
     }
@@ -3312,28 +3575,17 @@ void FitAndMaterializeFeaturePoolCUDA(
           d_raw.RawDataReadOnly(), data_type, nrow_i64, ncol, is_row_major, nc, d_x_col.RawData());
 
       // Global & per-fold stats of x_col (2-pass).
-      CUDASUCCESS_OR_FATAL(cudaMemset(d_tot_cx.RawData(), 0, 2 * sizeof(double)));
-      CUDASUCCESS_OR_FATAL(cudaMemset(d_tot_ss.RawData(), 0, sizeof(double)));
-      if (use_fold_oof) {
-        CUDASUCCESS_OR_FATAL(cudaMemset(d_fold_c.RawData(), 0, static_cast<size_t>(F) * sizeof(double)));
-        CUDASUCCESS_OR_FATAL(cudaMemset(d_fold_x.RawData(), 0, static_cast<size_t>(F) * sizeof(double)));
-        CUDASUCCESS_OR_FATAL(cudaMemset(d_fold_ss.RawData(), 0, static_cast<size_t>(F) * sizeof(double)));
-      }
-      AccumFoldSumPass1Kernel<<<blocks_n, kFPBlock>>>(
-          d_x_col.RawDataReadOnly(), use_fold_oof ? d_row_fold.RawDataReadOnly() : nullptr,
-          nrow, F, use_fold_oof ? d_fold_c.RawData() : nullptr,
-          use_fold_oof ? d_fold_x.RawData() : nullptr, d_tot_cx.RawData());
-      double h_tot_cx[2] = {0.0, 0.0};
-      CopyFromCUDADeviceToHost<double>(h_tot_cx, d_tot_cx.RawDataReadOnly(), 2, __FILE__, __LINE__);
-      const double tot_c = h_tot_cx[0];
-      const double gmean = (tot_c > 0.0) ? (h_tot_cx[1] / tot_c) : 0.0;
+      std::vector<double> h_sum, h_cnt;
+      SumByKeyFP(FoldValueRowFP{d_x_col.RawDataReadOnly(), nullptr}, nrow, 1, &d_key_part, &h_sum, &h_cnt);
+      const double tot_c = h_cnt[0];
+      const double gmean = (tot_c > 0.0) ? (h_sum[0] / tot_c) : 0.0;
 
       std::vector<double> h_fold_c(use_fold_oof ? static_cast<size_t>(F) : 0u, 0.0);
       std::vector<double> h_fold_x(use_fold_oof ? static_cast<size_t>(F) : 0u, 0.0);
       std::vector<double> h_fold_m(use_fold_oof ? static_cast<size_t>(F) : 0u, 0.0);
       if (use_fold_oof) {
-        CopyFromCUDADeviceToHost<double>(h_fold_c.data(), d_fold_c.RawDataReadOnly(), static_cast<size_t>(F), __FILE__, __LINE__);
-        CopyFromCUDADeviceToHost<double>(h_fold_x.data(), d_fold_x.RawDataReadOnly(), static_cast<size_t>(F), __FILE__, __LINE__);
+        SumByKeyFP(FoldValueRowFP{d_x_col.RawDataReadOnly(), d_row_fold.RawDataReadOnly()}, nrow, F,
+                   &d_key_part, &h_fold_x, &h_fold_c);
         for (int fi = 0; fi < F; ++fi) {
           if (h_fold_c[static_cast<size_t>(fi)] > 0.0) {
             h_fold_m[static_cast<size_t>(fi)] = h_fold_x[static_cast<size_t>(fi)] / h_fold_c[static_cast<size_t>(fi)];
@@ -3342,12 +3594,9 @@ void FitAndMaterializeFeaturePoolCUDA(
         CopyFromHostToCUDADevice<double>(d_fold_m.RawData(), h_fold_m.data(), static_cast<size_t>(F), __FILE__, __LINE__);
       }
 
-      AccumFoldSSPass2Kernel<<<blocks_n, kFPBlock>>>(
-          d_x_col.RawDataReadOnly(), use_fold_oof ? d_row_fold.RawDataReadOnly() : nullptr,
-          nrow, F, gmean, use_fold_oof ? d_fold_m.RawDataReadOnly() : nullptr,
-          use_fold_oof ? d_fold_ss.RawData() : nullptr, d_tot_ss.RawData());
-      double tot_ss = 0.0;
-      CopyFromCUDADeviceToHost<double>(&tot_ss, d_tot_ss.RawDataReadOnly(), 1, __FILE__, __LINE__);
+      SumByKeyFP(FoldSquareRowFP{d_x_col.RawDataReadOnly(), nullptr, nullptr, gmean, 1}, nrow, 1,
+                 &d_key_part, &h_sum, &h_cnt);
+      const double tot_ss = h_sum[0];
       const double gvar = (tot_c > 0.0) ? (tot_ss / tot_c) : 0.0;
       (*gb_gmean)[static_cast<size_t>(g)] = gmean;
       (*gb_gstd)[static_cast<size_t>(g)] = std::sqrt(std::max(0.0, gvar));
@@ -3355,8 +3604,10 @@ void FitAndMaterializeFeaturePoolCUDA(
       std::vector<double> h_f_gmean(use_fold_oof ? static_cast<size_t>(F) : 0u, 0.0);
       std::vector<double> h_f_gvar(use_fold_oof ? static_cast<size_t>(F) : 0u, 0.0);
       if (use_fold_oof) {
-        std::vector<double> h_fold_ss(static_cast<size_t>(F), 0.0);
-        CopyFromCUDADeviceToHost<double>(h_fold_ss.data(), d_fold_ss.RawDataReadOnly(), static_cast<size_t>(F), __FILE__, __LINE__);
+        std::vector<double> h_fold_ss;
+        SumByKeyFP(FoldSquareRowFP{d_x_col.RawDataReadOnly(), d_row_fold.RawDataReadOnly(),
+                                   d_fold_m.RawDataReadOnly(), 0.0, F},
+                   nrow, F, &d_key_part, &h_fold_ss, &h_cnt);
         for (int fi = 0; fi < F; ++fi) {
           double oc = 0.0, om = 0.0, oss = 0.0;
           for (int h = 0; h < F; ++h) {
@@ -3412,27 +3663,15 @@ void FitAndMaterializeFeaturePoolCUDA(
 
       GatherFiniteXPairKernel<<<blocks_n, kFPBlock>>>(
           d_rows_sorted.RawDataReadOnly(), d_x_col.RawDataReadOnly(), nrow, d_pair_in.RawData());
-      temp_bytes = 0;
-      CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-          nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-          d_pair_in.RawDataReadOnly(), d_pair_out.RawData(), d_num_runs.RawData(), Double2AddFP{}, nrow));
-      EnsureTempStorageFP(&d_cub_temp, temp_bytes);
-      CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-          d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-          d_pair_in.RawDataReadOnly(), d_pair_out.RawData(), d_num_runs.RawData(), Double2AddFP{}, nrow));
+      SumSortedSegmentsFP(d_sorted_uid.RawDataReadOnly(), d_pair_in.RawDataReadOnly(), nrow,
+                          d_pair_out.RawData(), &seg_buf);
 
       ComputeMeanFromPairKernel<<<blocks_u, kFPBlock>>>(d_pair_out.RawDataReadOnly(), n_uniq, d_gm.RawData());
       GatherCenteredSqKernel<<<blocks_n, kFPBlock>>>(
           d_rows_sorted.RawDataReadOnly(), d_sorted_uid.RawDataReadOnly(),
           d_x_col.RawDataReadOnly(), d_gm.RawDataReadOnly(), nrow, d_sq_in.RawData());
-      temp_bytes = 0;
-      CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-          nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-          d_sq_in.RawDataReadOnly(), d_gss.RawData(), d_num_runs.RawData(), DoubleAddFP{}, nrow));
-      EnsureTempStorageFP(&d_cub_temp, temp_bytes);
-      CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-          d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-          d_sq_in.RawDataReadOnly(), d_gss.RawData(), d_num_runs.RawData(), DoubleAddFP{}, nrow));
+      SumSortedSegmentsFP(d_sorted_uid.RawDataReadOnly(), d_sq_in.RawDataReadOnly(), nrow,
+                          d_gss.RawData(), &seg_buf);
 
       ComputeFullGBTableKernel<<<blocks_u, kFPBlock>>>(
           d_pair_out.RawDataReadOnly(), d_gm.RawDataReadOnly(), d_gss.RawDataReadOnly(),
@@ -3505,27 +3744,15 @@ void FitAndMaterializeFeaturePoolCUDA(
 
           GatherFiniteXPairKernel<<<blocks_n, kFPBlock>>>(
               d_rows_sorted.RawDataReadOnly(), d_x_col.RawDataReadOnly(), nrow, d_pair_in.RawData());
-          temp_bytes = 0;
-          CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-              nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-              d_pair_in.RawDataReadOnly(), d_pair_out.RawData(), d_num_runs.RawData(), Double2AddFP{}, nrow));
-          EnsureTempStorageFP(&d_cub_temp, temp_bytes);
-          CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-              d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-              d_pair_in.RawDataReadOnly(), d_pair_out.RawData(), d_num_runs.RawData(), Double2AddFP{}, nrow));
+          SumSortedSegmentsFP(d_sorted_uid.RawDataReadOnly(), d_pair_in.RawDataReadOnly(), nrow,
+                              d_pair_out.RawData(), &seg_buf);
 
           ComputeMeanFromPairKernel<<<blocks_uf, kFPBlock>>>(d_pair_out.RawDataReadOnly(), n_uf, d_gm.RawData());
           GatherCenteredSqKernel<<<blocks_n, kFPBlock>>>(
               d_rows_sorted.RawDataReadOnly(), d_sorted_uid.RawDataReadOnly(),
               d_x_col.RawDataReadOnly(), d_gm.RawDataReadOnly(), nrow, d_sq_in.RawData());
-          temp_bytes = 0;
-          CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-              nullptr, temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-              d_sq_in.RawDataReadOnly(), d_gss.RawData(), d_num_runs.RawData(), DoubleAddFP{}, nrow));
-          EnsureTempStorageFP(&d_cub_temp, temp_bytes);
-          CUDASUCCESS_OR_FATAL(cub::DeviceReduce::ReduceByKey(
-              d_cub_temp.RawData(), temp_bytes, d_sorted_uid.RawDataReadOnly(), d_uniq_uid_out.RawData(),
-              d_sq_in.RawDataReadOnly(), d_gss.RawData(), d_num_runs.RawData(), DoubleAddFP{}, nrow));
+          SumSortedSegmentsFP(d_sorted_uid.RawDataReadOnly(), d_sq_in.RawDataReadOnly(), nrow,
+                              d_gss.RawData(), &seg_buf);
 
           ComputeGBFoldComplementChanKernel<<<blocks_u, kFPBlock>>>(
               d_seg_lo.RawDataReadOnly(), d_seg_hi.RawDataReadOnly(), d_uf_fold.RawDataReadOnly(),
@@ -3586,23 +3813,16 @@ void FitAndMaterializeFeaturePoolCUDA(
             const size_t n_keys = f_edges.size() + 2u;
             if (n_fe > 0) {
               d_edges.InitFromHostVector(f_edges);
-              CUDASUCCESS_OR_FATAL(cudaMemset(d_bc.RawData(), 0, n_keys * sizeof(double)));
-              CUDASUCCESS_OR_FATAL(cudaMemset(d_bx.RawData(), 0, n_keys * sizeof(double)));
-              CUDASUCCESS_OR_FATAL(cudaMemset(d_bss.RawData(), 0, n_keys * sizeof(double)));
-              PseudoBinPass1Kernel<<<blocks_n, kFPBlock>>>(
-                  d_c_col.RawDataReadOnly(), d_x_col.RawDataReadOnly(), d_row_fold.RawDataReadOnly(),
-                  static_cast<uint8_t>(fi), nrow, d_edges.RawDataReadOnly(), n_fe, d_bc.RawData(), d_bx.RawData());
-              std::vector<double> h_bc(n_keys), h_bx(n_keys), h_bm(n_keys, 0.0), h_bss(n_keys);
-              CopyFromCUDADeviceToHost<double>(h_bc.data(), d_bc.RawDataReadOnly(), n_keys, __FILE__, __LINE__);
-              CopyFromCUDADeviceToHost<double>(h_bx.data(), d_bx.RawDataReadOnly(), n_keys, __FILE__, __LINE__);
+              PseudoBinRowFP bin_row{d_c_col.RawDataReadOnly(), d_x_col.RawDataReadOnly(), d_row_fold.RawDataReadOnly(),
+                                     d_edges.RawDataReadOnly(), nullptr, n_fe, static_cast<uint8_t>(fi)};
+              std::vector<double> h_bc, h_bx, h_bm(n_keys, 0.0), h_bss;
+              SumByKeyFP(bin_row, nrow, static_cast<int32_t>(n_keys), &d_key_part, &h_bx, &h_bc);
               for (size_t bk = 0; bk < n_keys; ++bk) {
                 if (h_bc[bk] > 0.0) h_bm[bk] = h_bx[bk] / h_bc[bk];
               }
               CopyFromHostToCUDADevice<double>(d_bm.RawData(), h_bm.data(), n_keys, __FILE__, __LINE__);
-              PseudoBinPass2Kernel<<<blocks_n, kFPBlock>>>(
-                  d_c_col.RawDataReadOnly(), d_x_col.RawDataReadOnly(), d_row_fold.RawDataReadOnly(),
-                  static_cast<uint8_t>(fi), nrow, d_edges.RawDataReadOnly(), n_fe, d_bm.RawDataReadOnly(), d_bss.RawData());
-              CopyFromCUDADeviceToHost<double>(h_bss.data(), d_bss.RawDataReadOnly(), n_keys, __FILE__, __LINE__);
+              bin_row.bm = d_bm.RawDataReadOnly();
+              SumByKeyFP(bin_row, nrow, static_cast<int32_t>(n_keys), &d_key_part, &h_bss, &h_cnt);
               std::vector<double> h_bmu(n_keys, 0.0), h_bsd(n_keys, 0.0);
               for (size_t bk = 0; bk < n_keys; ++bk) {
                 const double bv = (h_bc[bk] > 0.0) ? (h_bss[bk] / h_bc[bk]) : 0.0;
