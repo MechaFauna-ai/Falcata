@@ -80,6 +80,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   selectors `"pearson_best"`, `"pearson_top_k"` and `"pearson_blend"`
   (`FLC_EnsembleSelectPearson`), which do not depend on the scale of the candidates
   (#1057, #1330).
+- Fixed: a `DiverseEnsemble` DART family drew different dropped trees when trained
+  alone or with `batch_mode="by_family"` than next to other families. It now gets the
+  seeds of the latter, so DART families trained alone give different models, unless
+  `drop_seed` is set.
 - Faster CPU training of deep trees on small data: two sibling nodes that together
   have at most about twice as many rows as a feature has bins are searched from
   their rows instead of through full histograms. Models do not change.
