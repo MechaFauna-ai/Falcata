@@ -209,7 +209,10 @@ class ColSampler {
   /*! \brief Whether to build histograms for a node's sampled features only: opt-in, or implied by the custom sampling */
   bool use_node_feature_histograms(int num_features) const {
     return has_custom_bynode_sampling() ||
-           (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024);
+           (wide_bynode_histograms_ && fraction_bynode_ < 0.5 && num_features >= 1024 &&
+            // coupled CEGB penalties revisit a leaf's cached candidates, and this path would leave the parent's there:
+            // features outside the leaf's level
+            !(level_sampling() && coupled_cegb_));
   }
 
   bool has_interaction_constraints() const { return !interaction_constraints_.empty(); }
@@ -531,6 +534,7 @@ class ColSampler {
   std::vector<std::unordered_set<int>> interaction_constraints_;
   // Bioinformatics p >> n sampling extensions: split_select_weights, always_split_variables, feature_groups.
   bool wide_bynode_histograms_ = false;
+  bool coupled_cegb_ = false;
   std::vector<double> split_select_weights_;
   std::vector<int> always_split_raw_;
   std::unordered_set<int> always_split_raw_set_;
@@ -638,6 +642,7 @@ class ColSampler {
 
   void SetBioSamplingConfig(const Config* config) {
     wide_bynode_histograms_ = config->wide_bynode_histograms;
+    coupled_cegb_ = !config->cegb_penalty_feature_coupled.empty();
     split_select_weights_ = config->split_select_weights;
     always_split_raw_ = config->always_split_variables;
     always_split_raw_set_.clear();

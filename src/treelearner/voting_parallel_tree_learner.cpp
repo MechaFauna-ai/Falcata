@@ -321,6 +321,15 @@ void VotingParallelTreeLearner<TREELEARNER_T>::FindBestSplits(const Tree* tree) 
   std::vector<SplitInfo> larger_bestsplit_per_features(this->num_features_);
   double smaller_leaf_parent_output = this->GetParentOutput(tree, this->smaller_leaf_splits_.get());
   double larger_leaf_parent_output = this->GetParentOutput(tree, this->larger_leaf_splits_.get());
+  // Only features the node may split on stand for election: the others could take every vote, and the leaf would find
+  // no split. (feature_fraction_bynode alone draws from the shared stream, once per node, after the vote.)
+  std::vector<int8_t> smaller_may_split, larger_may_split;
+  if (this->col_sampler_.level_sampling()) {
+    smaller_may_split = this->col_sampler_.GetByNode(tree, this->smaller_leaf_splits_->leaf_index());
+    if (this->larger_leaf_splits_ != nullptr && this->larger_leaf_splits_->leaf_index() >= 0) {
+      larger_may_split = this->col_sampler_.GetByNode(tree, this->larger_leaf_splits_->leaf_index());
+    }
+  }
   OMP_INIT_EX();
   // find splits
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
@@ -337,7 +346,7 @@ void VotingParallelTreeLearner<TREELEARNER_T>::FindBestSplits(const Tree* tree) 
     if (is_feature_used[feature_index]) {
       this->ComputeBestSplitForFeature(
           this->smaller_leaf_histogram_array_, feature_index, real_feature_index,
-          true, this->smaller_leaf_splits_->num_data_in_leaf(),
+          smaller_may_split.empty() || smaller_may_split[feature_index], this->smaller_leaf_splits_->num_data_in_leaf(),
           this->smaller_leaf_splits_.get(),
           &smaller_bestsplit_per_features[feature_index],
           smaller_leaf_parent_output);
@@ -358,30 +367,13 @@ void VotingParallelTreeLearner<TREELEARNER_T>::FindBestSplits(const Tree* tree) 
     }
     this->ComputeBestSplitForFeature(
         this->larger_leaf_histogram_array_, feature_index, real_feature_index,
-        true, this->larger_leaf_splits_->num_data_in_leaf(),
+        larger_may_split.empty() || larger_may_split[feature_index], this->larger_leaf_splits_->num_data_in_leaf(),
         this->larger_leaf_splits_.get(),
         &larger_bestsplit_per_features[feature_index],
         larger_leaf_parent_output);
     OMP_LOOP_EX_END();
   }
   OMP_THROW_EX();
-
-  if (this->col_sampler_.level_sampling()) {
-    // only features the node may split on stand for election: the others could take every vote, and the leaf would
-    // find no split. (feature_fraction_bynode alone draws from the shared stream, once per node, after the vote.)
-    const auto drop_unsampled = [&](const int leaf, std::vector<SplitInfo>* splits) {
-      const std::vector<int8_t> sampled = this->col_sampler_.GetByNode(tree, leaf);
-      for (int f = 0; f < this->num_features_; ++f) {
-        if (!sampled[f]) {
-          (*splits)[f].Reset();
-        }
-      }
-    };
-    drop_unsampled(this->smaller_leaf_splits_->leaf_index(), &smaller_bestsplit_per_features);
-    if (this->larger_leaf_splits_ != nullptr && this->larger_leaf_splits_->leaf_index() >= 0) {
-      drop_unsampled(this->larger_leaf_splits_->leaf_index(), &larger_bestsplit_per_features);
-    }
-  }
 
   std::vector<SplitInfo> smaller_top_k_splits, larger_top_k_splits;
   // local voting

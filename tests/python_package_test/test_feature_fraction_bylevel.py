@@ -490,6 +490,24 @@ def test_refused_combinations(device, extra):
         flc.train(params, flc.Dataset(X, label, params=params), 2)
 
 
+def test_coupled_penalties_with_wide_node_histograms():
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((600, 1024))
+    y = X[:, :60].sum(axis=1)
+    params = {
+        **BASE,
+        "device_type": "cpu",
+        "num_leaves": 31,
+        "min_data_in_leaf": 5,
+        "wide_bynode_histograms": True,
+        "feature_fraction_bylevel": 0.3,
+        "feature_fraction_bynode": 0.4,
+        "cegb_penalty_feature_coupled": [0.01] * 1024,
+    }
+    booster = flc.train(params, flc.Dataset(X, y, params=params), 5)
+    assert _check_model(booster, Reference(11, 1024, 1.0, 0.3, 0.4)) > 50
+
+
 @pytest.mark.parametrize("value", [0.0, -0.1, 1.5])
 def test_range_is_checked(value):
     X, y = _data(rows=200)
@@ -514,6 +532,7 @@ def _parallel_worker(rank, ports, tree_learner, queue):
         "feature_fraction_bylevel": 0.4,
         "feature_fraction_bynode": 0.5,
         "top_k": 2,  # voting: the votes must go to features the node may split on
+        "cegb_penalty_feature_coupled": [0.01] * NUM_FEATURES,  # a cached candidate outside the level must not return
     }
     booster = flc.train(params, flc.Dataset(X[part], y[part], params=params), 4)
     queue.put(_check_model(booster, Reference(11, NUM_FEATURES, 0.7, 0.4, 0.5)))
