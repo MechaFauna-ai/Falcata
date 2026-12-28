@@ -35,6 +35,13 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: CUDA `quant_mode=fixedpoint` training of a multiclass model with an empty
   class carried one class's rounding residuals into another class's trees. Such
   models can change; data with rows in every class is not affected.
+- Fixed: CUDA quantized training (`quant_mode="fixedpoint"` or `"stochastic"`)
+  overstated split gains below many-vs-many categorical splits because the stored
+  child leaf gain kept `cat_l2` (and kept monotone clamping on categorical splits,
+  or used the categorical baseline for smoothed numerical children), causing
+  premature splits and divergence from the CPU. Quantized CUDA models with
+  categorical features (including `cat_l2 > 0` or monotone constraints) or
+  `path_smooth > 0` can change.
 - Fixed: `refit` and `refit_many` on the CPU ignored the score of trees without
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models

@@ -96,9 +96,20 @@ __global__ void FindBestSplitsDiscretizedForLevelKernel(
     task_index = used_task_indices == nullptr ? blockIdx.x : static_cast<unsigned int>(used_task_indices[blockIdx.x]);
   }
   const SplitFindTask* task = tasks + task_index;
-  const double parent_gain = leaf_splits->gain;
+  double parent_gain = leaf_splits->gain;
   const int64_t sum_gradients_hessians = leaf_splits->sum_of_gradients_hessians;
   const double parent_output = leaf_splits->leaf_value;
+  if constexpr (USE_REG) {
+    if (path_smooth > 0.0 && !task->is_categorical) {
+      const double parent_sum_grad = static_cast<double>(
+        static_cast<int32_t>((sum_gradients_hessians & 0xffffffff00000000) >> 32)) * (*grad_scale);
+      const double parent_sum_hess = static_cast<double>(
+        static_cast<int32_t>(sum_gradients_hessians & 0x00000000ffffffff)) * (*hess_scale) + 2 * kEpsilon;
+      parent_gain = CUDALeafSplits::GetLeafGainReg<true>(
+        parent_sum_grad, parent_sum_hess, lambda_l1, lambda_l2, path_smooth,
+        max_delta_step, num_data, parent_output);
+    }
+  }
   const unsigned int output_offset = pair_index * (2 * static_cast<unsigned int>(num_tasks)) +
     (is_larger ? task_index + num_tasks : task_index);
   CUDASplitInfo* out = cuda_best_split_info + output_offset;

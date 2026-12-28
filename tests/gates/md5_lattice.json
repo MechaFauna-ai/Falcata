@@ -21,7 +21,7 @@
    "metric_name": "rmse"
   },
   "categorical-mc/quant-bagged": {
-   "md5": "2c0a3af0e5280dba7301be33566d4429",
+   "md5": "de82daba15be5eade7166c0c24cf7e6f",
    "metric": 0.263751,
    "metric_name": "mlogloss"
   },
@@ -40,13 +40,13 @@
    "metric_name": "rmse"
   },
   "categorical/quant": {
-   "md5": "18b3b35fc7ced50fb7f68f8f2530d6c3",
+   "md5": "5279c5f166aba7139222bf5fcac0c24c",
    "metric": 1.433063,
    "metric_name": "rmse"
   },
   "categorical/quant-deep": {
-   "md5": "c284acdce9f5cc7c29ea765945be055e",
-   "metric": 2.577822,
+   "md5": "333fa77ed4e44f6333027d20f35d5e11",
+   "metric": 2.615196,
    "metric_name": "rmse"
   },
   "dense/fixedpoint": {
@@ -402,18 +402,18 @@
    "metric_name": "rmse"
   },
   "route/r06a-cat": {
-   "md5": "48e5385e5da6d3b286954de97c1196d7",
+   "md5": "a207aceac0ffe74b50bcc78d76b8e52f",
    "metric": 2.57789,
    "metric_name": "rmse"
   },
   "route/r06b-cat-mc": {
-   "md5": "76db4a58745c183a8c11a4d161c6a8f1",
+   "md5": "ce19ee920ff27670f0d0707cb11805cb",
    "metric": 0.340239,
    "metric_name": "mlogloss"
   },
   "route/r06c-cat-unbounded": {
-   "md5": "c284acdce9f5cc7c29ea765945be055e",
-   "metric": 2.577822,
+   "md5": "333fa77ed4e44f6333027d20f35d5e11",
+   "metric": 2.615196,
    "metric_name": "rmse"
   },
   "route/r07a-bynode-sel": {
@@ -457,7 +457,7 @@
    "metric_name": "rmse"
   },
   "route/r13b-smooth": {
-   "md5": "3a61c27be032e0918d08c396c2a572b4",
+   "md5": "ffcf7709bdc0301699349d55e6045a1d",
    "metric": 1.97173,
    "metric_name": "rmse"
   },
@@ -467,8 +467,8 @@
    "metric_name": "rmse"
   },
   "route/r13d-catrand": {
-   "md5": "e2dc89f4e287695fc22854309f47c477",
-   "metric": 6.37232,
+   "md5": "650ffeacb816e75532e359e070655f99",
+   "metric": 6.634436,
    "metric_name": "rmse"
   },
   "route/r14a-sparse": {
@@ -517,8 +517,8 @@
    "metric_name": "rmse"
   },
   "route/r20c-linear-cat": {
-   "md5": "0297fd60ee768063c497077ab7b85cb2",
-   "metric": 2.904387,
+   "md5": "d1240d21ab364993dc4fcd8797648bb0",
+   "metric": 2.943284,
    "metric_name": "rmse"
   },
   "route/r20d-linear-bag": {
@@ -532,7 +532,7 @@
    "metric_name": "rmse"
   },
   "route/r20f-linear-smooth": {
-   "md5": "e544bf96ebe547957358f050a56fd311",
+   "md5": "4b38734652a0b1523355b09312a20cb1",
    "metric": 1.557252,
    "metric_name": "rmse"
   },
