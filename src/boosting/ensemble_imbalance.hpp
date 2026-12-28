@@ -5,6 +5,8 @@
 #ifndef FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 #define FALCATA_SRC_BOOSTING_ENSEMBLE_IMBALANCE_HPP_
 
+#include <Falcata/config.h>
+#include <Falcata/dataset.h>
 #include <Falcata/meta.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
@@ -53,6 +55,83 @@ inline void ComputeBinaryLabelWeights(bool is_unbalance, double scale_pos_weight
   }
   *out_lw_pos = lw_pos;
   *out_lw_neg = lw_neg;
+}
+
+/*! \brief Refuse the options of an ensemble member that need hard classes, or that cross_entropy ignores.
+ *
+ * Shared by the CPU and CUDA ensemble trainers for objective=cross_entropy (soft labels in [0, 1]).
+ */
+inline void CheckSoftLabelMemberConfig(const Config& config, const char* api_name, int member) {
+  const char* option = nullptr;
+  if (config.is_unbalance) {
+    option = "is_unbalance";
+  } else if (std::fabs(config.scale_pos_weight - 1.0) > 1e-6) {
+    option = "scale_pos_weight";
+  } else if (config.focal_gamma > 0.0) {
+    option = "focal_gamma";
+  } else if (config.focal_alpha >= 0.0) {
+    option = "focal_alpha";
+  } else if (config.asl_gamma_neg > 0.0) {
+    option = "asl_gamma_neg";
+  } else if (config.binary_pos_margin > 0.0) {
+    option = "binary_pos_margin";
+  } else if (config.rf_breiman_leaves) {
+    option = "rf_breiman_leaves";
+  } else if (config.sigmoid != 1.0) {
+    option = "sigmoid";
+  } else if (config.pos_bagging_fraction != 1.0 || config.neg_bagging_fraction != 1.0) {
+    option = "pos_bagging_fraction / neg_bagging_fraction";
+  }
+  if (option != nullptr) {
+    Log::Fatal("%s: member %d sets %s, which objective=cross_entropy (soft labels) does not support",
+               api_name, member, option);
+  }
+}
+
+/*! \brief Refuse labels that are not probabilities, and negative weights, on every row: held-out folds are scored on theirs. */
+template <typename MEMBER_SPEC>
+void CheckSoftLabels(const Metadata& metadata, data_size_t num_data, const uint8_t* fold_ids,
+                     const std::vector<MEMBER_SPEC>& members, const char* api_name) {
+  if (metadata.has_non_finite_weight()) {
+    Log::Fatal("%s: objective=cross_entropy needs finite weights, but the Dataset had a NaN or infinite one", api_name);
+  }
+  if (metadata.has_non_finite_label()) {
+    Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], but the Dataset had a NaN or infinite label",
+               api_name);
+  }
+  if (metadata.label_size() != static_cast<size_t>(num_data)) {
+    Log::Fatal("%s: objective=cross_entropy needs one label per row, got %zu labels for %d rows", api_name,
+               metadata.label_size(), static_cast<int>(num_data));
+  }
+  const label_t* label = metadata.label();
+  const label_t* weight = metadata.weights();
+  for (data_size_t i = 0; i < num_data; ++i) {
+    if (weight != nullptr && !(weight[i] >= 0.0f)) {
+      Log::Fatal("%s: objective=cross_entropy needs non-negative weights, got %g at row %d", api_name,
+                 static_cast<double>(weight[i]), static_cast<int>(i));
+    }
+    if (!(label[i] >= 0.0f && label[i] <= 1.0f)) {
+      Log::Fatal("%s: objective=cross_entropy needs labels in [0, 1], got %g at row %d", api_name,
+                 static_cast<double>(label[i]), static_cast<int>(i));
+    }
+  }
+  if (weight != nullptr && fold_ids != nullptr) {
+    // the loss of a held-out fold without weight is undefined; as 0 it would stop its member after one round
+    std::array<double, 256> fold_weight{};
+    for (data_size_t i = 0; i < num_data; ++i) {
+      fold_weight[fold_ids[i]] += static_cast<double>(weight[i]);
+    }
+    std::array<bool, 256> has_rows{};
+    for (data_size_t i = 0; i < num_data; ++i) {
+      has_rows[fold_ids[i]] = true;
+    }
+    for (const auto& member : members) {
+      if (member.fold_id >= 0 && member.fold_id < 256 && has_rows[member.fold_id] &&
+          !(fold_weight[member.fold_id] > 0.0)) {
+        Log::Fatal("%s: the held-out rows of fold %d have a zero sum of weights", api_name, member.fold_id);
+      }
+    }
+  }
 }
 
 /*! \brief Exact analytical Bayes log-odds shift to map a model trained at ``eff_prior`` back to ``true_prior``.

@@ -658,6 +658,20 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
     } else if (cfg.objective == std::string("binary") || cfg.objective == std::string("binary_logloss") ||
                cfg.objective == std::string("focal") || cfg.objective == std::string("binary_focal")) {
       metric_name = "binary_logloss";
+    } else if (cfg.objective == std::string("cross_entropy")) {
+      metric_name = "cross_entropy";
+    }
+    if (ds_va != nullptr && cfg.objective == std::string("cross_entropy") &&
+        (metric_name == "auc" || metric_name == "average_precision" || metric_name == "binary_logloss" ||
+         metric_name == "binary_error" || metric_name == "binary_focal")) {
+      const label_t* label = ds_va->metadata().label();
+      for (data_size_t i = 0; i < ds_va->num_data(); ++i) {
+        if (label[i] != 0.0f && label[i] != 1.0f) {
+          Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d: metric=%s needs hard 0/1 labels, but a held-out label "
+                     "is %g; use metric=cross_entropy for labels in [0, 1]", m, metric_name.c_str(),
+                     static_cast<double>(label[i]));
+        }
+      }
     }
 
     std::unique_ptr<Boosting> bst(

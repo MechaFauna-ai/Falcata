@@ -158,7 +158,7 @@ Core Parameters
 
       -  ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
 
-      -  requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
+      -  requires labels in {0, 1}; labels strictly between 0 and 1 are not used as probabilities, and give a warning. See ``cross-entropy`` application for general probability labels in [0, 1]
 
       -  ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
 
@@ -489,9 +489,13 @@ Learning Control Parameters
 
    -  **Note**: this is an approximation based on the Hessian, so occasionally you may observe splits which produce leaf nodes that have less than this many observations
 
+   -  with unequal sample weights the approximation counts a row by its share of the node's Hessian: heavily weighted rows count as several, lightly weighted rows as less than one, and scaling all weights changes nothing. See ``min_sum_hessian_in_leaf`` for a limit on the weight itself
+
 -  ``min_sum_hessian_in_leaf`` :raw-html:`<a id="min_sum_hessian_in_leaf" title="Permalink to this parameter" href="#min_sum_hessian_in_leaf">&#x1F517;&#xFE0E;</a>`, default = ``1e-3``, type = double, aliases: ``min_sum_hessian_per_leaf``, ``min_sum_hessian``, ``min_hessian``, ``min_child_weight``, constraints: ``min_sum_hessian_in_leaf >= 0.0``
 
    -  minimal sum hessian in one leaf. Like ``min_data_in_leaf``, it can be used to deal with over-fitting
+
+   -  a row adds ``weight * p * (1 - p)`` for ``binary`` and ``cross_entropy``, so the limit scales with the weights. With unequal weights (e.g. confidences of soft labels) use this limit, not ``min_data_in_leaf``, to demand a minimum of evidence per leaf
 
 -  ``bagging_fraction`` :raw-html:`<a id="bagging_fraction" title="Permalink to this parameter" href="#bagging_fraction">&#x1F517;&#xFE0E;</a>`, default = ``1.0``, type = double, aliases: ``sub_row``, ``subsample``, ``bagging``, constraints: ``0.0 < bagging_fraction <= 1.0``
 

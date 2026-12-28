@@ -536,6 +536,8 @@ def test_clone_and_property():
 def test_estimators_all_have_the_same_kwargs_and_defaults(estimator):
     base_spec = inspect.getfullargspec(lgb.FalcataModel)
     subclass_spec = inspect.getfullargspec(estimator)
+    # arguments a single estimator has on top of FalcataModel's
+    extra_args = {"soft_labels": False} if estimator is lgb.FalcataClassifier else {}
 
     # should not allow for any varargs
     assert subclass_spec.varargs == base_spec.varargs
@@ -549,7 +551,7 @@ def test_estimators_all_have_the_same_kwargs_and_defaults(estimator):
     #
     # NOTE: if FalcataClassifier / FalcataRanker / FalcataRegressor ever override
     #       any of FalcataModel's constructor arguments, this will need to be updated
-    assert subclass_spec.kwonlydefaults == base_spec.kwonlydefaults
+    assert subclass_spec.kwonlydefaults == {**base_spec.kwonlydefaults, **extra_args}
 
     # only positional argument should be 'self'
     assert subclass_spec.args == base_spec.args
@@ -557,7 +559,7 @@ def test_estimators_all_have_the_same_kwargs_and_defaults(estimator):
     assert subclass_spec.defaults is None
 
     # get_params() should be identical
-    assert estimator().get_params() == lgb.FalcataModel().get_params()
+    assert estimator().get_params() == {**lgb.FalcataModel().get_params(), **extra_args}
 
 
 def test_subclassing_get_params_works():
@@ -593,11 +595,15 @@ def test_subclassing_get_params_works():
     #  - 'eta' is a parameter alias for 'learning_rate'
     overrides = {"n_estimators": 13, "eta": 0.07}
 
+    # FalcataClassifier has one argument more than the other estimators
+    classifier_params = {**expected_params, "soft_labels": False}
+
     # lightgbm-official classes
     for est in [lgb.FalcataModel, lgb.FalcataClassifier, lgb.FalcataRanker, lgb.FalcataRegressor]:
-        assert est().get_params() == expected_params
+        est_params = classifier_params if est is lgb.FalcataClassifier else expected_params
+        assert est().get_params() == est_params
         assert est(**overrides).get_params() == {
-            **expected_params,
+            **est_params,
             "eta": 0.07,
             "n_estimators": 13,
             "learning_rate": 0.1,
@@ -610,12 +616,13 @@ def test_subclassing_get_params_works():
 
     if "dask" in sys.modules:
         for est in [lgb.DaskFalcataClassifier, lgb.DaskFalcataRanker, lgb.DaskFalcataRegressor]:
+            est_params = classifier_params if est is lgb.DaskFalcataClassifier else expected_params
             assert est().get_params() == {
-                **expected_params,
+                **est_params,
                 "client": None,
             }
             assert est(**overrides).get_params() == {
-                **expected_params,
+                **est_params,
                 "eta": 0.07,
                 "n_estimators": 13,
                 "learning_rate": 0.1,
@@ -623,9 +630,9 @@ def test_subclassing_get_params_works():
             }
 
     # custom sub-classes
-    assert ExtendedFalcataClassifier().get_params() == {**expected_params, "some_other_param": "lgbm-classifier"}
+    assert ExtendedFalcataClassifier().get_params() == {**classifier_params, "some_other_param": "lgbm-classifier"}
     assert ExtendedFalcataClassifier(**overrides).get_params() == {
-        **expected_params,
+        **classifier_params,
         "eta": 0.07,
         "n_estimators": 13,
         "learning_rate": 0.1,

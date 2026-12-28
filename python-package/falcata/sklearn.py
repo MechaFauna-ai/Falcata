@@ -3,6 +3,7 @@
 
 import copy
 import functools
+import textwrap
 import warnings
 import weakref
 from inspect import signature
@@ -956,6 +957,9 @@ class FalcataModel(_FalcataModelBase):
                 _log_warning(f"Found '{alias}' in params. Will use it instead of 'objective' argument")
                 if stage == "fit":
                     self._objective = obj
+        soft_labels = isinstance(self, FalcataClassifier) and params.pop("soft_labels", False)
+        if stage == "fit" and soft_labels and self._objective is None:
+            self._objective = "cross_entropy"  # an objective alias set to None
         if stage == "fit":
             if self._objective is None:
                 if isinstance(self, FalcataRegressor):
@@ -1848,8 +1852,53 @@ class FalcataRegressor(_FalcataRegressorBase, FalcataModel):
     fit.__doc__ = _base_doc[: _base_doc.find("eval_group :")] + _base_doc[_base_doc.find("eval_metric :") :]
 
 
+# Options that need two classes, or that objective="cross_entropy" ignores, with their neutral values.
+_SOFT_LABEL_REFUSED_PARAMS: Dict[str, float] = {
+    "is_unbalance": 0.0,
+    "scale_pos_weight": 1.0,
+    "focal_gamma": 0.0,
+    "focal_alpha": -1.0,
+    "asl_gamma_neg": 0.0,
+    "binary_pos_margin": 0.0,
+    "rf_breiman_leaves": 0.0,
+    "sigmoid": 1.0,
+    "pos_bagging_fraction": 1.0,
+    "neg_bagging_fraction": 1.0,
+}
+_SOFT_LABEL_OBJECTIVES = ("cross_entropy", "xentropy")
+# Metrics that split the labels into two classes, so they need 0/1 evaluation labels.
+_HARD_LABEL_METRICS = frozenset(
+    {"auc", "roc_auc", "average_precision", "pr_auc", "prauc", "ap", "error", "binary_error", "binary_focal", "focal"}
+    | {"focal_loss", "binary_logloss", "binary", "fairgbm", "fair_binary"}
+)
+
+
+def _insert_param_doc(doc: Optional[str], param: str) -> str:
+    """Insert a parameter before ``**kwargs`` at the indentation of ``doc``, which Python >= 3.13 strips."""
+    before, _, after = (doc or "").partition("**kwargs\n")  # doc is None under python -OO
+    indent = before.rpartition("\n")[2]
+    return before + textwrap.indent(param, indent).lstrip(" ") + indent + "**kwargs\n" + after
+
+
+def _as_soft_labels(y: Any, name: str) -> np.ndarray:
+    """Convert labels to a 1-D float array, refusing anything outside ``[0, 1]``."""
+    try:
+        arr = np.asarray(y, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"soft_labels=True requires numeric labels in [0, 1], but {name} is not numeric") from exc
+    if arr.ndim == 2 and arr.shape[1] == 1:
+        arr = arr.ravel()
+    if arr.ndim != 1:
+        raise ValueError(f"soft_labels=True requires 1-D labels, but {name} has shape {arr.shape}")
+    if not np.all((arr >= 0.0) & (arr <= 1.0)):  # also refuses NaN
+        raise ValueError(f"soft_labels=True requires every label to be in [0, 1], but {name} has others")
+    return arr
+
+
 class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
     """Falcata classifier."""
+
+    soft_labels: bool = False  # classifiers pickled before the parameter existed do not carry it
 
     # NOTE: all args from FalcataModel.__init__() are intentionally repeated here for
     #       docs, help(), and tab completion.
@@ -1877,6 +1926,7 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
         importance_type: str = "split",
         compression: Optional[str] = None,
         compression_kwargs: Optional[Dict[str, Any]] = None,
+        soft_labels: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -1903,8 +1953,113 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             compression_kwargs=compression_kwargs,
             **kwargs,
         )
+        self.soft_labels = soft_labels
 
-    __init__.__doc__ = FalcataModel.__init__.__doc__
+    __init__.__doc__ = _insert_param_doc(
+        FalcataModel.__init__.__doc__,
+        """\
+soft_labels : bool, optional (default=False)
+    Train on labels that are probabilities in ``[0, 1]`` with ``objective="cross_entropy"``
+    instead of ``"binary"``, which needs hard 0/1 classes.
+    ``classes_`` is ``[0, 1]`` and ``predict_proba`` returns the probability of class 1.
+    Class weights, focal and asymmetric losses, class-wise bagging and ``sigmoid`` are refused.
+    Early stopping uses the cross-entropy; metrics that need classes (``auc``, ``binary_error``, ...)
+    and ``score`` work only on evaluation data with hard 0/1 labels.
+""",
+    )
+
+    def _fit_soft_labels(
+        self,
+        X: Any,
+        y: Any,
+        *,
+        eval_set: Any,
+        eval_X: Any,
+        eval_y: Any,
+        eval_class_weight: Any,
+        eval_metric: Any,
+        **kwargs: Any,
+    ) -> "FalcataClassifier":
+        """Fit ``objective="cross_entropy"`` on labels in ``[0, 1]``, refusing what needs hard classes."""
+        params = self.get_params()
+        if not isinstance(self.soft_labels, (bool, np.bool_)):
+            raise ValueError(f"soft_labels must be True or False, got {self.soft_labels!r}")
+        for alias in _ConfigAliases.get("objective"):
+            objective = params.get(alias)
+            if objective is not None and not (
+                isinstance(objective, str) and objective.strip().lower() in _SOFT_LABEL_OBJECTIVES
+            ):
+                raise ValueError(f"soft_labels=True trains objective='cross_entropy', got {alias}={objective!r}")
+        if self.class_weight is not None or eval_class_weight is not None:
+            raise ValueError("soft_labels=True does not support class weights; use sample_weight instead")
+        for name, neutral in _SOFT_LABEL_REFUSED_PARAMS.items():
+            for alias in _ConfigAliases.get(name):
+                value = params.get(alias)
+                if value is None:
+                    continue
+                if isinstance(value, str):
+                    lowered = value.strip().lower()
+                    value = float(lowered == "true") if lowered in ("true", "false") else float(value)
+                if float(value) != neutral and not (name == "focal_alpha" and float(value) < 0.0):
+                    raise ValueError(
+                        f"soft_labels=True does not support {alias}: it needs hard 0/1 classes, or "
+                        "objective='cross_entropy' ignores it"
+                    )
+
+        y_soft = _as_soft_labels(y, "y")
+        pairs = _validate_eval_set_Xy(eval_set=eval_set, eval_X=eval_X, eval_y=eval_y)
+        valid_X: Optional[Tuple[Any, ...]] = None
+        valid_y: Optional[Tuple[Any, ...]] = None
+        if pairs is not None:
+            valid_X = tuple(vx for vx, _ in pairs)
+            valid_y = tuple(
+                y_soft if (vx is X and vy is y) else _as_soft_labels(vy, f"evaluation set {i}")
+                for i, (vx, vy) in enumerate(pairs)
+            )
+
+        def split_names(value: Any) -> List[Any]:
+            """Split comma-separated names and lower them, as the native parser does; keep callables."""
+            items = [value] if isinstance(value, str) or callable(value) else list(value or ())
+            out: List[Any] = []
+            for item in items:
+                out.extend([m.strip().lower() for m in item.split(",")] if isinstance(item, str) else [item])
+            return [m for m in out if m is not None and m != ""]
+
+        aliases = {"logloss": "cross_entropy", "binary_logloss": "cross_entropy", "multi_logloss": "cross_entropy"}
+        aliases.update(error="binary_error", multi_error="binary_error")
+        metrics = [aliases.get(m, m) if isinstance(m, str) else m for m in split_names(eval_metric)]
+        named = [m for m in metrics if isinstance(m, str)]
+        for alias in _ConfigAliases.get("metric"):
+            value = params.get(alias)
+            named.extend(m for m in split_names(value) if isinstance(m, str))
+        hard_metrics = sorted(set(named) & _HARD_LABEL_METRICS)
+        # the metric is also evaluated on the training data when that is an evaluation set
+        if hard_metrics and any(np.any((v > 0.0) & (v < 1.0)) for v in valid_y or ()):
+            raise ValueError(
+                f"metric {hard_metrics} needs hard 0/1 labels, but an evaluation set has labels strictly between "
+                "0 and 1; use 'cross_entropy', or evaluate on hard labels"
+            )
+
+        self._le = _FalcataLabelEncoder().fit(np.array([0, 1]))
+        self._classes = self._le.classes_
+        self._n_classes = 2
+        self._class_map = {0: 0, 1: 1}
+        self._class_weight = None
+        self._objective = "cross_entropy"
+        super().fit(X, y_soft, eval_X=valid_X, eval_y=valid_y, eval_metric=metrics or None, **kwargs)
+        return self
+
+    def score(self, X: Any, y: Any, sample_weight: Optional[Any] = None) -> float:
+        """Return the accuracy on hard 0/1 labels."""
+        if getattr(self, "soft_labels", False):
+            labels = _as_soft_labels(y, "y")
+            if np.any((labels > 0.0) & (labels < 1.0)):
+                raise ValueError(
+                    "score() is the accuracy, which needs hard 0/1 labels; compare predict_proba(X)[:, 1] with "
+                    "the soft labels instead, for example with falcata.ensemble.eval_oof_loss(..., metric='cross_entropy')"
+                )
+            y = labels
+        return super().score(X, y, sample_weight=sample_weight)
 
     def _more_tags(self) -> Dict[str, Any]:
         # handle the case where ClassifierMixin possibly provides _more_tags()
@@ -1958,6 +2113,25 @@ class FalcataClassifier(_FalcataClassifierBase, FalcataModel):
             # version (ChunkedArray.to_numpy(zero_copy_only=...) is unavailable
             # on the oldest pyarrow we still test against).
             y = np.asarray(y)
+        if getattr(self, "soft_labels", False):
+            return self._fit_soft_labels(
+                X,
+                y,
+                sample_weight=sample_weight,
+                init_score=init_score,
+                eval_set=eval_set,
+                eval_names=eval_names,
+                eval_sample_weight=eval_sample_weight,
+                eval_class_weight=eval_class_weight,
+                eval_init_score=eval_init_score,
+                eval_metric=eval_metric,
+                feature_name=feature_name,
+                categorical_feature=categorical_feature,
+                callbacks=callbacks,
+                init_model=init_model,
+                eval_X=eval_X,
+                eval_y=eval_y,
+            )
         _FalcataAssertAllFinite(y)
         _FalcataCheckClassificationTargets(y)
         self._le = _FalcataLabelEncoder().fit(y)

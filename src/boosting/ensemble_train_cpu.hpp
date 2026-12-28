@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -102,7 +103,7 @@ inline double StableSigmoidCpu(double x) {
 }
 
 inline bool IsValidMetricKindCpu(int valid_metric_kind) {
-  return valid_metric_kind >= 0 && valid_metric_kind <= 10;
+  return valid_metric_kind >= 0 && valid_metric_kind <= 11;
 }
 
 inline bool IsHigherBetterMetricCpu(int valid_metric_kind) {
@@ -222,6 +223,10 @@ inline double ComputeValidMetricCpu(const double* raw_preds,
         const double softplus = (z > 0.0) ? (z + std::log1p(std::exp(-z))) : std::log1p(std::exp(z));
         loss = softplus - label * z;
       }
+    } else if (valid_metric_kind == 11) {
+      // 11 = cross_entropy against a soft label in [0, 1]
+      const double softplus = (f > 0.0) ? (f + std::log1p(std::exp(-f))) : std::log1p(std::exp(f));
+      loss = softplus - y * f;
     } else {
       // 3 = binary_focal, 5 = calibrated binary_focal
       const double f_eff = is_cal_focal ? (f + score_offset) : f;
@@ -261,6 +266,11 @@ inline bool IsRegressionL2ObjectiveName(const std::string& obj) {
 inline bool IsBinaryObjectiveName(const std::string& obj) {
   return obj == "binary" || obj == "binary_logloss" || obj == "focal" ||
          obj == "binary_focal" || obj == "focal_loss";
+}
+
+inline bool IsSoftLabelObjectiveName(std::string obj) {
+  std::transform(obj.begin(), obj.end(), obj.begin(), [](unsigned char c) { return std::tolower(c); });
+  return obj == "cross_entropy" || obj == "xentropy";
 }
 
 inline bool IsMulticlassObjectiveName(const std::string& obj) {
@@ -516,7 +526,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     Log::Fatal("%s: num_iterations (%d) must be > 0", api_name, num_iterations);
   }
   if (!detail::IsValidMetricKindCpu(valid_metric_kind)) {
-    Log::Fatal("%s: invalid valid_metric_kind %d (expected 0..10)", api_name, valid_metric_kind);
+    Log::Fatal("%s: invalid valid_metric_kind %d (expected 0..11)", api_name, valid_metric_kind);
   }
   if (early_stopping_mode < 0 || early_stopping_mode > 2) {
     Log::Fatal("%s: invalid early_stopping_mode %d (expected 0..2)", api_name, early_stopping_mode);
@@ -545,11 +555,12 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   base_config.Set(base_map);
   const bool base_is_reg = detail::IsRegressionL2ObjectiveName(base_config.objective);
   const bool base_is_bin = detail::IsBinaryObjectiveName(base_config.objective);
+  const bool base_is_soft = detail::IsSoftLabelObjectiveName(base_config.objective);
   const bool base_is_multi = detail::IsMulticlassObjectiveName(base_config.objective);
   const bool base_is_rank = !use_metal && detail::IsRankingObjectiveName(base_config.objective);
-  if (!base_is_reg && !base_is_bin && !base_is_multi && !base_is_rank) {
+  if (!base_is_reg && !base_is_bin && !base_is_soft && !base_is_multi && !base_is_rank) {
     Log::Fatal(
-        "%s: only regression (L2), binary, focal, %s objectives are supported; got '%s'",
+        "%s: only regression (L2), binary, focal, cross_entropy, %s objectives are supported; got '%s'",
         api_name, use_metal ? "and multiclass" : "multiclass, and ranking", base_config.objective.c_str());
   }
   if (base_is_rank) {
@@ -585,6 +596,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     // Row policies may cut through queries, which drops the groups of a member's Dataset.
     Log::Fatal("%s: bagging_by_query=true requires a ranking objective", api_name);
   }
+  if (base_is_soft) {
+    CheckSoftLabels(train_data->metadata(), num_data, fold_ids, specs, api_name);
+  }
   const int num_class = base_is_multi ? base_config.num_class : 1;
   if (base_is_multi) {
     if (num_class < 2) {
@@ -617,6 +631,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
   if ((valid_metric_kind == 2 || valid_metric_kind == 3 || valid_metric_kind == 4 || valid_metric_kind == 5 ||
        valid_metric_kind == 9 || valid_metric_kind == 10) && !base_is_bin) {
     Log::Fatal("%s: valid_metric_kind=%d (logloss/focal/ap/auc) requires a binary/focal objective; got '%s'",
+               api_name, valid_metric_kind, base_config.objective.c_str());
+  }
+  if ((valid_metric_kind == 11) != base_is_soft) {
+    Log::Fatal("%s: valid_metric_kind=11 (cross_entropy) goes with objective=cross_entropy only; got kind %d with '%s'",
                api_name, valid_metric_kind, base_config.objective.c_str());
   }
   if ((valid_metric_kind == 6 || valid_metric_kind == 7) && !base_is_multi) {
@@ -658,6 +676,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     bool finalized = false;
     bool has_valid = false;
     bool is_binary = false;
+    bool is_soft = false;  // objective=cross_entropy: labels are probabilities
     bool is_multiclass = false;
     double train_prior = 0.0;
     double val_score_offset = 0.0;
@@ -744,7 +763,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
                               st.eff_valid_metric_kind == 9 || st.eff_valid_metric_kind == 10;
       const bool vmk_is_multi = (st.eff_valid_metric_kind == 6 || st.eff_valid_metric_kind == 7);
       if ((base_is_reg && !vmk_is_reg) || (base_is_bin && !vmk_is_bin) || (base_is_multi && !vmk_is_multi) ||
-          (base_is_rank && st.eff_valid_metric_kind != 8)) {
+          (base_is_rank && st.eff_valid_metric_kind != 8) ||
+          (base_is_soft != (st.eff_valid_metric_kind == 11))) {
         Log::Fatal("%s: member %d valid_metric_kind %d incompatible with ensemble objective",
                    api_name, m, st.eff_valid_metric_kind);
       }
@@ -772,7 +792,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         if (ClassifyEnsembleOverrideKey(kv.first) == C_API_ENSEMBLE_OVERRIDE_IMMUTABLE) {
           const bool compat_binary_focal =
               (kv.first == "objective" && base_is_bin && detail::IsBinaryObjectiveName(kv.second));
-          if (!compat_binary_focal) {
+          const bool same_soft =
+              (kv.first == "objective" && base_is_soft && detail::IsSoftLabelObjectiveName(kv.second));
+          if (!compat_binary_focal && !same_soft) {
             Log::Fatal("%s: member %d attempts to override immutable parameter '%s'",
                        api_name, m, kv.first.c_str());
           }
@@ -826,11 +848,16 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       }
     } else if (st.config.num_class != 1 ||
                (!detail::IsRegressionL2ObjectiveName(st.config.objective) &&
-                !detail::IsBinaryObjectiveName(st.config.objective))) {
+                !detail::IsBinaryObjectiveName(st.config.objective) &&
+                !detail::IsSoftLabelObjectiveName(st.config.objective))) {
       Log::Fatal("%s: member %d resolved to unsupported objective '%s' (num_class=%d)",
                  api_name, m, st.config.objective.c_str(), st.config.num_class);
     }
     st.is_binary = detail::IsBinaryObjectiveName(st.config.objective);
+    st.is_soft = detail::IsSoftLabelObjectiveName(st.config.objective);
+    if (st.is_soft) {
+      CheckSoftLabelMemberConfig(st.config, api_name, m);
+    }
     st.is_multiclass = detail::IsMulticlassObjectiveName(st.config.objective);
     if (early_stopping_mode == 1 && st.config.early_stopping_min_delta != base_config.early_stopping_min_delta) {
       Log::Fatal("%s: member %d sets per-member early_stopping_min_delta=%g, which is "
@@ -1012,7 +1039,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         const double w = static_cast<double>(mult) *
                          ((orig_weights != nullptr) ? static_cast<double>(orig_weights[i]) : 1.0);
         w_tot += w;
-        if (labels[i] > 0.0f) {
+        if (st.is_soft) {
+          w_pos += w * static_cast<double>(labels[i]);
+        } else if (labels[i] > 0.0f) {
           w_pos += w;
           ++cnt_pos;
         } else {
@@ -1420,7 +1449,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         } else {
           for (size_t idx = 0; idx < n_valid; ++idx) {
             double val = oof_src[idx];
-            if (st.is_binary && !oof_raw_score) {
+            if ((st.is_binary || st.is_soft) && !oof_raw_score) {
               val = detail::StableSigmoidCpu(st.config.sigmoid * val);
             }
             result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = val;
@@ -1750,7 +1779,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
             } else {
               for (size_t idx = 0; idx < n_valid; ++idx) {
                 double val = oof_src[idx];
-                if (st.is_binary && !oof_raw_score) {
+                if ((st.is_binary || st.is_soft) && !oof_raw_score) {
                   val = detail::StableSigmoidCpu(st.config.sigmoid * val);
                 }
                 result.oof_predictions[group_offset + static_cast<size_t>(vr[idx])] = val;

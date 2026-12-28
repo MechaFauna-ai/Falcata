@@ -1203,6 +1203,7 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, "np.random.Generator"]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        soft_labels: bool = False,
         client: Optional["distributed.Client"] = None,
         **kwargs: Any,
     ):
@@ -1228,6 +1229,7 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            soft_labels=soft_labels,
             **kwargs,
         )
 

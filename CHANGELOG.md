@@ -7,6 +7,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## [1.5.0] - 2026-12-24
 
+- Soft labels for binary classification: `soft_labels=True` in `FalcataClassifier`,
+  `DiverseEnsemble` and `ModelSpec` trains `cross_entropy` on labels in `[0, 1]`.
+  `Ensemble` and the batched ensemble C API now accept `objective="cross_entropy"`.
+  `objective="binary"` trains as before, without using such labels as probabilities,
+  but now warns when labels lie strictly between 0 and 1.
 - Fixed: two identical CUDA ensemble fits could give different models. The
   validation loss was summed in varying order, so an unchanged model could count
   as improved and restart the early-stopping patience. Folds with rounds that

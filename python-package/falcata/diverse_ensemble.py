@@ -36,6 +36,7 @@ from .ensemble import (
     _VALID_METRIC_BINARY_FOCAL_CALIBRATED,
     _VALID_METRIC_BINARY_LOGLOSS,
     _VALID_METRIC_BINARY_LOGLOSS_CALIBRATED,
+    _VALID_METRIC_CROSS_ENTROPY,
     _VALID_METRIC_L2,
     GroupKFold,
     _stable_sigmoid,
@@ -108,6 +109,10 @@ class ModelSpec:
         Mask out synthetic pairwise ``FeaturePool`` interaction columns (retaining
         raw features, ``CatCTRPool``, group-by aggregations, frequency encodings,
         row summaries, and sparse SVD) on the shared ``Dataset`` for this family only.
+    soft_labels : bool, optional
+        Train this family with ``objective="cross_entropy"`` on labels that are probabilities in
+        ``[0, 1]``. ``None`` (the default) follows ``DiverseEnsemble(soft_labels=...)``. The families
+        of an ensemble share one target, so all of them must agree.
     """
 
     name: str
@@ -121,6 +126,7 @@ class ModelSpec:
     sparse_pruned: bool = False
     archetype: Optional[int] = None
     mask_interactions: bool = False
+    soft_labels: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if self.rows is not None and not isinstance(self.rows, (BalancedRUS, BalancedROS, Subsample, Bootstrap)):
@@ -130,6 +136,8 @@ class ModelSpec:
             )
         if self.target_transform is not None and self.target_transform not in ("log1p",):
             raise ValueError(f"ModelSpec.target_transform must be None or 'log1p', got {self.target_transform!r}")
+        if self.soft_labels is not None and not isinstance(self.soft_labels, (bool, np.bool_)):
+            raise TypeError(f"ModelSpec.soft_labels must be True, False or None, got {self.soft_labels!r}")
 
 
 @dataclass
@@ -240,8 +248,75 @@ def _eval_oof_loss(
     task: str,
     space: str,
     sample_weight: Optional[np.ndarray] = None,
+    soft_labels: bool = False,
 ) -> float:
-    return eval_oof_loss(pred, y, task=task, space=space, sample_weight=sample_weight)
+    metric = "cross_entropy" if soft_labels else None
+    return eval_oof_loss(pred, y, task=task, space=space, metric=metric, sample_weight=sample_weight)
+
+
+# Options that need two classes, or that objective="cross_entropy" ignores, with their neutral values.
+_SOFT_LABEL_REFUSED_PARAMS: Dict[str, Tuple[Any, ...]] = {
+    "is_unbalance": (False,),
+    "scale_pos_weight": (1.0,),
+    "focal_gamma": (0.0,),
+    "focal_alpha": (-1.0,),
+    "asl_gamma_neg": (0.0,),
+    "binary_pos_margin": (0.0,),
+    "rf_breiman_leaves": (False,),
+    "sigmoid": (1.0,),
+    "pos_bagging_fraction": (1.0,),
+    "neg_bagging_fraction": (1.0,),
+}
+_SOFT_LABEL_OBJECTIVES = ("cross_entropy", "xentropy")
+_SOFT_LABEL_SELECTORS = (
+    "best",
+    "mean",
+    "prob_mean",
+    "top_k",
+    "caruana",
+    "nn_ridge",
+    "nn_ridge_simplex",
+    "nn_logistic",
+    "nn_logistic_simplex",
+)
+
+
+def _check_soft_label_params(params: Dict[str, Any], where: str) -> None:
+    """Refuse the objectives and parameters that have no meaning for soft labels."""
+    canon = _canonicalize_params(params)
+    objective = canon.get("objective")
+    if objective is not None and str(objective).strip().lower() not in _SOFT_LABEL_OBJECTIVES:
+        raise ValueError(
+            f"soft_labels=True trains objective='cross_entropy', but {where} sets objective={objective!r}; remove it."
+        )
+    if params.get("class_weight") is not None:
+        raise ValueError(
+            f"soft_labels=True does not support class_weight (set in {where}). Use sample weights instead."
+        )
+    metric = canon.get("metric") or ()
+    names = metric.split(",") if isinstance(metric, str) else metric
+    if any(str(m).strip().lower() not in ("", *_SOFT_LABEL_OBJECTIVES) for m in names):
+        raise ValueError(f"soft_labels=True validates with metric='cross_entropy', but {where} sets metric={metric!r}.")
+    for name, neutral in _SOFT_LABEL_REFUSED_PARAMS.items():
+        value = canon.get(name)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            value = _parse_bool_param(value) if isinstance(neutral[0], bool) else float(value)
+        if (name == "focal_alpha" and float(value) < 0.0) or value in neutral:
+            continue
+        raise ValueError(
+            f"soft_labels=True does not support {name} (set in {where}): it needs hard 0/1 classes, or "
+            "objective='cross_entropy' ignores it. Use sample weights instead."
+        )
+
+
+def _check_soft_label_selector(method: str) -> None:
+    if method not in _SOFT_LABEL_SELECTORS:
+        raise ValueError(
+            f"selector {method!r} ranks hard 0/1 classes and does not support soft labels; "
+            f"use one of {list(_SOFT_LABEL_SELECTORS)}."
+        )
 
 
 _ALIAS_TO_CANON_CACHE: Optional[Dict[str, str]] = None
@@ -1802,6 +1877,7 @@ def select_ensemble_weights(
     fit_intercept: bool = True,
     sample_weight: Optional[np.ndarray] = None,
     num_threads: int = 0,
+    soft_labels: bool = False,
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
@@ -1826,6 +1902,9 @@ def select_ensemble_weights(
     - ``"nn_logistic_simplex"``: native C++ simplex-constrained Non-Negative L2 Logistic (binary)
     - ``"caruana_pr_auc_calibrated"``, ``"caruana_auc_calibrated"``, ``"pr_auc_blend"``,
       ``"auc_blend"``, ``"roc_auc_optimal"``: binary ranking + Platt calibration selectors
+
+    With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``, the loss
+    is the cross-entropy against them, and the ranking and AUC selectors are refused.
     """
     t0 = time.perf_counter()
     X_raw = np.ascontiguousarray(oof_raw, dtype=np.float64)
@@ -1840,6 +1919,10 @@ def select_ensemble_weights(
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
     if method in _BINARY_ONLY_SELECTOR_METHODS and task != "binary":
         raise ValueError(f"method={method!r} is only valid for binary classification")
+    if soft_labels:
+        if task != "binary":
+            raise ValueError(f"soft_labels=True requires task='binary', got {task!r}")
+        _check_soft_label_selector(method)
 
     sw_arr: Optional[np.ndarray] = None
     if sample_weight is not None:
@@ -1864,6 +1947,7 @@ def select_ensemble_weights(
         fit_intercept=fit_intercept,
         sample_weight=sw_arr,
         num_threads=num_threads,
+        soft_labels=soft_labels,
     )
     return SelectionResult(
         method=method,
@@ -1898,6 +1982,15 @@ class DiverseEnsemble:
     and explicit ``{0, 1}`` NumPy/integer categorical columns are promoted to numeric features for
     ``ObliquePool``, ``linear_tree``, and tree binning while preserving pandas category vocabularies
     in ``Booster.pandas_categorical``.
+
+    ``soft_labels=True`` (``task="binary"`` only) accepts labels that are probabilities in ``[0, 1]``,
+    such as teacher predictions or averaged annotator votes. Every family then trains
+    ``objective="cross_entropy"``, folds are not stratified, and early stopping, stage-1 screening, the
+    selector and the L2 stacker all use the cross-entropy against the soft labels. What needs two
+    classes is refused (class weights, focal and asymmetric losses, RUS / ROS, Tomek links,
+    ``imbalance=True``, the ranking and AUC selectors, :meth:`optimize_threshold`) or, for the
+    ``"auto"`` options, off: imbalance families, linear trees, the RFF and the neural members.
+    :meth:`predict_classes` uses a threshold of 0.5.
     """
 
     def __init__(
@@ -1969,7 +2062,10 @@ class DiverseEnsemble:
         stage2_top_k: int = 18,
         time_limit: Optional[float] = None,
         include_sparse_oblique: Optional[Union[str, bool]] = None,
+        soft_labels: bool = False,
     ):
+        if not isinstance(soft_labels, (bool, np.bool_)):
+            raise ValueError(f"soft_labels must be True or False, got {soft_labels!r}")
         if task not in ("binary", "regression", "multiclass"):
             raise ValueError(f"task must be 'binary', 'regression', or 'multiclass', got {task!r}")
         if num_class is not None and int(num_class) < 2:
@@ -2299,6 +2395,8 @@ class DiverseEnsemble:
             _validate_time_limit_sec(time_limit, "time_limit") if time_limit is not None else None
         )
         self.time_limit_reached_: bool = False
+        self.soft_labels: bool = bool(soft_labels)
+        self._soft_labels: bool = self._resolve_soft_labels()
 
         self.specs_: List[ModelSpec] = []
         self.successive_halving_applied_: bool = False
@@ -2405,6 +2503,37 @@ class DiverseEnsemble:
         self.family_stats_: List[Dict[str, Any]] = []
         self.total_trees_trained_: int = 0
         self.selected_trees_: int = 0
+
+    def _resolve_soft_labels(self) -> bool:
+        """Resolve the ensemble and spec settings to one value, refusing every option soft labels rule out."""
+        specs = self.specs_input or []
+        votes = {bool(self.soft_labels if sp.soft_labels is None else sp.soft_labels) for sp in specs}
+        if len(votes) > 1 or (self.soft_labels and votes == {False}):
+            raise ValueError(
+                "All families of a DiverseEnsemble share one target, so ModelSpec.soft_labels must agree: "
+                "set DiverseEnsemble(soft_labels=True) and leave ModelSpec.soft_labels unset."
+            )
+        soft = votes.pop() if votes else self.soft_labels
+        if not soft:
+            for where, params in [("base_params", self.base_params)] + [(f"spec {s.name!r}", s.params) for s in specs]:
+                objective = str(_canonicalize_params(params).get("objective", "")).strip().lower()
+                if self.task == "binary" and objective in _SOFT_LABEL_OBJECTIVES:
+                    raise ValueError(f"{where} sets objective={objective!r}; use DiverseEnsemble(soft_labels=True).")
+            return False
+        if self.task != "binary":
+            raise ValueError(f"soft_labels=True requires task='binary', got task={self.task!r}")
+        if self.imbalance is True:
+            raise ValueError("soft_labels=True does not support imbalance=True: soft labels have no minority class.")
+        _check_soft_label_selector(self.selector)
+        _check_soft_label_params(self.base_params, "base_params")
+        for sp in specs:
+            _check_soft_label_params(sp.params, f"spec {sp.name!r}")
+            if isinstance(sp.rows, (BalancedRUS, BalancedROS)) or sp.tomek:
+                raise ValueError(
+                    f"soft_labels=True does not support BalancedRUS / BalancedROS / tomek (spec {sp.name!r}): "
+                    "they resample hard 0/1 classes."
+                )
+        return True
 
     def _resolved_oblique_density(self, n_num_cols: int) -> Union[float, Tuple[float, ...]]:
         cap = float(max(1, int(n_num_cols)))
@@ -2984,7 +3113,11 @@ class DiverseEnsemble:
                 apply_base.append(1 if (sp.tomek and tomek_available) else 0)
                 fam_params = dict(base_params)
                 fam_params.update(canon_sp)
-                vmks.append(int(_member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector)))
+                vmks.append(
+                    _VALID_METRIC_CROSS_ENTROPY
+                    if self._soft_labels
+                    else int(_member_valid_metric_kind(self.task, sp, fam_params, selector=self.selector))
+                )
             if spec_feature_masks is not None:
                 assert ones_mask is not None
                 m_row = spec_feature_masks.get(si, ones_mask)
@@ -3304,8 +3437,24 @@ class DiverseEnsemble:
         self.time_limit_reached_ = False
         eff_time_limit: Optional[float] = getattr(self, "time_limit", None)
         fit_deadline: Optional[float] = (t_total + eff_time_limit) if eff_time_limit is not None else None
+        self._soft_labels = self._resolve_soft_labels()
+        if self._soft_labels:
+            y_raw = np.asarray(y, dtype=np.float64)
+            if y_raw.ndim != 1 and y_raw.shape != (y_raw.size, 1):
+                raise ValueError(f"soft_labels=True requires one label per row, but y has shape {y_raw.shape}")
+            if not np.all((y_raw >= 0.0) & (y_raw <= 1.0)):  # also refuses NaN
+                raise ValueError("soft_labels=True requires every label to be a probability in [0, 1]")
         y_arr = np.asarray(y, dtype=np.float32).ravel()
         n_rows = y_arr.shape[0]
+        if self.task == "binary" and not self._soft_labels:
+            n_soft = int(np.count_nonzero((y_arr > 0.0) & (y_arr < 1.0)))
+            if n_soft > 0:
+                warnings.warn(
+                    f"{n_soft} of {n_rows} labels lie strictly between 0 and 1, and task='binary' does not use them "
+                    "as probabilities. Pass soft_labels=True to train on them as probabilities.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         groups_arr: Optional[np.ndarray] = None
         if groups is not None:
             groups_arr = np.asarray(groups).ravel()
@@ -3347,7 +3496,10 @@ class DiverseEnsemble:
             base_params["num_class"] = self.num_class_
         else:
             self.num_class_ = 1
-            base_params.setdefault("objective", "binary" if self.task == "binary" else "regression")
+            default_obj = "binary" if self.task == "binary" else "regression"
+            if self._soft_labels and base_params.get("objective") is None:
+                base_params.pop("objective", None)
+            base_params.setdefault("objective", "cross_entropy" if self._soft_labels else default_obj)
         # an unset device_type means auto, as in train()
         if base_params.get("device_type") is None:
             base_params.pop("device_type", None)
@@ -3470,7 +3622,7 @@ class DiverseEnsemble:
 
         profile = (
             imbalance_profile(y_arr, threshold=self.imbalance_threshold)
-            if self.task == "binary" and n_rows > 0
+            if self.task == "binary" and n_rows > 0 and not self._soft_labels
             else None
         )
         self.minority_rate_ = profile.minority_rate if profile is not None else None
@@ -3732,7 +3884,7 @@ class DiverseEnsemble:
             if groups_arr is not None:
                 fids = GroupKFold(groups_arr, k=self.nfold_).fold_ids().astype(np.uint8)
             else:
-                is_cls = self.task in ("binary", "multiclass")
+                is_cls = self.task in ("binary", "multiclass") and not self._soft_labels
                 mode = 1 if is_cls else 0
                 fids = _build_fold_ids_native(
                     n_rows,
@@ -4328,7 +4480,7 @@ class DiverseEnsemble:
                 s1_nfold = max(2, cap_s1)
                 # Draw an independent Stage-1 fold split when no fold-OOF encoder pins folds
                 # to reduce Stage-1 -> Stage-2 fold-boundary coupling.
-                is_cls_s1 = self.task in ("binary", "multiclass")
+                is_cls_s1 = self.task in ("binary", "multiclass") and not self._soft_labels
                 fids_s1 = _build_fold_ids_native(
                     n_rows,
                     s1_nfold,
@@ -4348,6 +4500,8 @@ class DiverseEnsemble:
             s1_nc = self.num_class_ if s1_use_fm else 1
             if s1_use_fm:
                 s1_metric_kind = 4
+            elif self._soft_labels:
+                s1_metric_kind = 5
             elif self.task == "regression":
                 s1_metric_kind = 0
             elif self.selector in ("pr_auc_blend", "caruana_pr_auc", "caruana_pr_auc_calibrated"):
@@ -4513,7 +4667,7 @@ class DiverseEnsemble:
             and not has_fold_oof_encoder
             and not use_seed_bagging_for_explicit_l2
         ):
-            is_cls_rep = self.task in ("binary", "multiclass")
+            is_cls_rep = self.task in ("binary", "multiclass") and not self._soft_labels
             fids_mat = _build_repeated_fold_ids_native(
                 n_rows,
                 self.nfold_,
@@ -4534,7 +4688,10 @@ class DiverseEnsemble:
         nt_reserve_s = 0.0
         if fit_deadline is not None and eff_time_limit is not None:
             if self.neural_tabular is True or (
-                self.neural_tabular == "auto" and self.preset != "fast" and self.specs_input is None
+                self.neural_tabular == "auto"
+                and self.preset != "fast"
+                and self.specs_input is None
+                and not self._soft_labels  # no neural members then
             ):
                 nt_res_cap = 45.0 if self.preset in ("max", "tabarena") else 25.0
                 nt_res_frac = 0.20 if self.preset in ("max", "tabarena") else 0.12
@@ -5116,7 +5273,9 @@ class DiverseEnsemble:
                 rff_model.weights_ = rff_w_acc
                 rff_model.oof_ = rff_oof_acc
                 rff_model.best_lambda_ = float(np.median(rff_rep_lams))
-                rff_model.cv_loss_ = _eval_oof_loss(rff_oof_acc, self.y_train_, task=self.task, space="raw")
+                rff_model.cv_loss_ = _eval_oof_loss(
+                    rff_oof_acc, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels
+                )
             else:
                 rff_model = RFFKernelModel(
                     task=self.task, num_class=rff_nc, n_rff=k_rff, seed=rff_seed, num_threads=rff_nt
@@ -5429,7 +5588,9 @@ class DiverseEnsemble:
         self.oof_raw_ = oof_raw
         for si in range(m_total):
             fam_oof = oof_raw[:, si, :] if self.task == "multiclass" else (oof_raw[:, si] * sig_scale)
-            self.family_stats_[si]["oof_metric"] = _eval_oof_loss(fam_oof, self.y_train_, task=self.task, space="raw")
+            self.family_stats_[si]["oof_metric"] = _eval_oof_loss(
+                fam_oof, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels
+            )
         self.total_trees_trained_ = sum(int(st.get("trees_trained", 0)) for st in self.family_stats_)
 
         # 3. Fit selector & compile winning sparse subset into ONE pruned native Booster.
@@ -5452,7 +5613,7 @@ class DiverseEnsemble:
             str(base_params.get("objective", "binary" if self.task == "binary" else "regression")).strip().lower()
         )
         l2_obj_ok = (
-            canon_obj in ("binary", "binary_logloss")
+            canon_obj in (_SOFT_LABEL_OBJECTIVES if self._soft_labels else ("binary", "binary_logloss"))
             if self.task == "binary"
             else (
                 canon_obj in ("regression", "regression_l2", "l2", "rmse", "l2_root")
@@ -5764,6 +5925,7 @@ class DiverseEnsemble:
             stage2_top_k=self.stage2_top_k,
             time_limit=None,
             include_sparse_oblique=self.include_sparse_oblique,
+            soft_labels=self.soft_labels,
         )
 
     def _fit_l2_residual_stacker_nested(
@@ -5805,7 +5967,13 @@ class DiverseEnsemble:
             y_tr = y_arr[tr_idx]
             groups_tr = groups[tr_idx] if groups is not None else None
             inner_split = self._build_nested_inner_folds(
-                fold_ids, y_arr, groups, tr_idx, self.task, self.seed + k * 97, outer_fold=k
+                fold_ids,
+                y_arr,
+                groups,
+                tr_idx,
+                ("regression" if self._soft_labels else self.task),
+                self.seed + k * 97,
+                outer_fold=k,
             )
             if inner_split is None:
                 warnings.warn(
@@ -5869,8 +6037,12 @@ class DiverseEnsemble:
             else:
                 z_l2_nested[va_idx] = z_l1_va
 
-        nested_l1_loss = float(_eval_oof_loss(z_l1_nested, self.y_train_, task=self.task, space="raw"))
-        nested_l2_loss = float(_eval_oof_loss(z_l2_nested, self.y_train_, task=self.task, space="raw"))
+        nested_l1_loss = float(
+            _eval_oof_loss(z_l1_nested, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels)
+        )
+        nested_l2_loss = float(
+            _eval_oof_loss(z_l2_nested, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels)
+        )
         self.l2_eval_mode_ = "nested"
         self.l2_nested_l1_oof_ = z_l1_nested
         self.l2_nested_l2_oof_ = z_l2_nested
@@ -6008,7 +6180,7 @@ class DiverseEnsemble:
                     z_l1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 )
             )
-        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw")
+        l1_loss = _eval_oof_loss(z_l1, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels)
         l1_init = z_l1 / sig_scale if sig_scale != 1.0 else z_l1
 
         n_rows = int(y_arr.shape[0])
@@ -6020,7 +6192,9 @@ class DiverseEnsemble:
         else:
             l2_mdl = max(50, n_rows // 200)
         l2_params: Dict[str, Any] = {
-            "objective": "binary" if self.task == "binary" else "regression",
+            "objective": "cross_entropy"
+            if self._soft_labels
+            else ("binary" if self.task == "binary" else "regression"),
             "boosting": "gbdt",
             "max_depth": 3,
             "num_leaves": 7,
@@ -6074,7 +6248,7 @@ class DiverseEnsemble:
                     ctypes.c_int64(n_tr_k),
                     y_tr_k.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     g_tr_ptr,
-                    ctypes.c_int(1 if self.task == "binary" else 0),
+                    ctypes.c_int(1 if (self.task == "binary" and not self._soft_labels) else 0),
                     ctypes.c_double(0.15),
                     ctypes.c_uint64(int(self.seed + 7919 + k * 97) & 0xFFFFFFFFFFFFFFFF),
                     es_mask_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
@@ -6114,7 +6288,7 @@ class DiverseEnsemble:
             l2_boosters.append(bst_k)
 
         z_l2 = z_l1 + l2_oof_delta * sig_scale
-        l2_loss = _eval_oof_loss(z_l2, self.y_train_, task=self.task, space="raw")
+        l2_loss = _eval_oof_loss(z_l2, self.y_train_, task=self.task, space="raw", soft_labels=self._soft_labels)
         if eval_oof_override is None:
             self.l2_eval_mode_ = "fast"
             self.l2_nested_l1_oof_ = None
@@ -6264,7 +6438,7 @@ class DiverseEnsemble:
         self.l2_applied_ = True
         self.selected_trees_ = int(total_l1_trees + l2_merged.num_trees())
 
-        if self.task == "binary" and self.y_train_.size > 0:
+        if self.task == "binary" and not self._soft_labels and self.y_train_.size > 0:
             z_for_thresh = eval_oof_override if eval_oof_override is not None else z_l2
             oof_probs_l2 = _stable_sigmoid(z_for_thresh)
             stats = optimize_binary_threshold(
@@ -6316,6 +6490,8 @@ class DiverseEnsemble:
         """Select weights with ``method`` on the cached OOF matrix and recompile pruned Booster(s)."""
         if self.oof_raw_ is None or self.y_train_ is None:
             raise FalcataError("DiverseEnsemble must be fitted before calling select().")
+        if self._soft_labels:
+            _check_soft_label_selector(method)
         sig_scale = float(self.base_params.get("sigmoid", 1.0)) if self.task == "binary" else 1.0
 
         self.compressed_model_ = None
@@ -6508,13 +6684,16 @@ class DiverseEnsemble:
             fit_intercept=True,
             threshold_metric=(
                 self.threshold_metric
-                if (self.task == "binary" and self.y_train_.size > 0 and method != "rank_mean")
+                if (
+                    self.task == "binary" and not self._soft_labels and self.y_train_.size > 0 and method != "rank_mean"
+                )
                 else None
             ),
             threshold_beta=self.threshold_beta,
             member_boosters=flat_bsts,
             member_family_ids=flat_fids,
             use_best_iteration=True,
+            soft_labels=self._soft_labels,
         )
         dt_all = float(time.perf_counter() - t0)
         res = SelectionResult(
@@ -6747,6 +6926,11 @@ class DiverseEnsemble:
         """Optimize the binary classification decision threshold natively on calibrated OOF predictions."""
         if self.task != "binary":
             raise ValueError("optimize_threshold() is only valid for task='binary'")
+        if self._soft_labels:
+            raise ValueError(
+                "optimize_threshold() needs hard 0/1 labels, not soft labels; call "
+                "falcata.optimize_binary_threshold(probabilities, hard_labels) on labelled data instead."
+            )
         if self.selection_ is None or self.oof_raw_ is None or self.y_train_ is None:
             raise FalcataError("DiverseEnsemble must be fitted before calling optimize_threshold().")
         sig_scale = float(self.base_params.get("sigmoid", 1.0))
@@ -7247,6 +7431,8 @@ class DiverseEnsemble:
         return state
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
+        state.setdefault("soft_labels", False)
+        state.setdefault("_soft_labels", False)
         state.setdefault("auto_max_bin", True)
         state.setdefault("include_sparse_oblique", False)
         state.setdefault("auto_max_bin_", None)

@@ -57,6 +57,7 @@ class BinaryLogloss: public ObjectiveFunction {
     is_pos_ = is_pos;
     if (is_pos_ == nullptr) {
       is_pos_ = DefaultLabelPredicate();
+      warn_soft_labels_ = true;
     }
   }
 
@@ -84,14 +85,23 @@ class BinaryLogloss: public ObjectiveFunction {
     weights_ = metadata.weights();
     data_size_t cnt_positive = 0;
     data_size_t cnt_negative = 0;
-    // count for positive and negative samples
-    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) reduction(+:cnt_positive, cnt_negative)
+    data_size_t cnt_soft = 0;
+    // count for positive and negative samples (and labels strictly inside (0, 1), which are probably soft labels)
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) \
+      reduction(+:cnt_positive, cnt_negative, cnt_soft)
     for (data_size_t i = 0; i < num_data_; ++i) {
       if (is_pos_(label_[i])) {
         ++cnt_positive;
       } else {
         ++cnt_negative;
       }
+      cnt_soft += static_cast<data_size_t>(label_[i] > 0.0f && label_[i] < 1.0f);
+    }
+    if (warn_soft_labels_ && cnt_soft > 0) {
+      Log::Warning("objective=binary needs hard labels, but %d of %d labels lie strictly between 0 and 1, and they "
+                   "are not used as probabilities. To train on soft labels (probabilities in [0, 1]), use "
+                   "objective=cross_entropy, or soft_labels=True in the Python FalcataClassifier and DiverseEnsemble.",
+                   cnt_soft, num_data_);
     }
     num_pos_data_ = cnt_positive;
     if (Network::num_machines() > 1) {
@@ -477,6 +487,8 @@ class BinaryLogloss: public ObjectiveFunction {
   double asl_gamma_neg_ = 0.0;
   double binary_pos_margin_ = 0.0;
   std::function<bool(label_t)> is_pos_;
+  /*! \brief Warn about labels strictly inside (0, 1); off for one-vs-all, whose labels are class ids */
+  bool warn_soft_labels_ = false;
   bool need_train_;
   const bool deterministic_;
 };

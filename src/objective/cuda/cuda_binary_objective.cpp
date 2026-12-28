@@ -23,6 +23,7 @@ CUDAObjectiveInterface<BinaryLogloss>(config), ova_class_id_(-1) {
 CUDABinaryLogloss::CUDABinaryLogloss(const Config& config, const int ova_class_id):
 CUDAObjectiveInterface<BinaryLogloss>(config), ova_class_id_(ova_class_id) {
   is_pos_ = [ova_class_id](label_t label) { return static_cast<int>(label) == ova_class_id; };
+  warn_soft_labels_ = false;  // the labels are class numbers here, not probabilities
 }
 
 CUDABinaryLogloss::CUDABinaryLogloss(const std::vector<std::string>& strs): CUDAObjectiveInterface<BinaryLogloss>(strs) {}

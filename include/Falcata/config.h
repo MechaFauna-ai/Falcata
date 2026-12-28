@@ -173,7 +173,7 @@ struct Config {
   // descl2 = ``era_sharpe``, per-era correlation Sharpe-ratio boosting objective across ``Dataset.era`` strata, up-weighting lagging eras via the exact Sharpe chain rule to reduce cross-era variance and drawdowns
   // desc = binary classification application
   // descl2 = ``binary``, binary `log loss <https://en.wikipedia.org/wiki/Cross_entropy>`__ classification (or logistic regression)
-  // descl2 = requires labels in {0, 1}; see ``cross-entropy`` application for general probability labels in [0, 1]
+  // descl2 = requires labels in {0, 1}; labels strictly between 0 and 1 are not used as probabilities, and give a warning. See ``cross-entropy`` application for general probability labels in [0, 1]
   // descl2 = ``fairgbm``, fairness-constrained binary classification (alias ``fair_binary``) enforcing group fairness across ``Dataset.constraint_group`` via Proxy-Lagrangian dual ascent (`equalized_odds`, `fpr_parity`, `fnr_parity`, `demographic_parity`)
   // desc = multi-class classification application
   // descl2 = ``multiclass``, `softmax <https://en.wikipedia.org/wiki/Softmax_function>`__ objective function, aliases: ``softmax``
@@ -452,11 +452,13 @@ struct Config {
   // check = >=0
   // desc = minimal number of data in one leaf. Can be used to deal with over-fitting
   // desc = **Note**: this is an approximation based on the Hessian, so occasionally you may observe splits which produce leaf nodes that have less than this many observations
+  // desc = with unequal sample weights the approximation counts a row by its share of the node's Hessian: heavily weighted rows count as several, lightly weighted rows as less than one, and scaling all weights changes nothing. See ``min_sum_hessian_in_leaf`` for a limit on the weight itself
   int min_data_in_leaf = 20;
 
   // alias = min_sum_hessian_per_leaf, min_sum_hessian, min_hessian, min_child_weight
   // check = >=0.0
   // desc = minimal sum hessian in one leaf. Like ``min_data_in_leaf``, it can be used to deal with over-fitting
+  // desc = a row adds ``weight * p * (1 - p)`` for ``binary`` and ``cross_entropy``, so the limit scales with the weights. With unequal weights (e.g. confidences of soft labels) use this limit, not ``min_data_in_leaf``, to demand a minimum of evidence per leaf
   double min_sum_hessian_in_leaf = 1e-3;
 
   // alias = sub_row, subsample, bagging
