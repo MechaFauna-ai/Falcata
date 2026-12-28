@@ -10267,8 +10267,10 @@ class Booster:
     ) -> np.ndarray:
         """Leaf index of every row in every tree, computed on the device the refit runs on."""
         if self._refits_on_cuda(params):
-            if isinstance(data, (str, Path)):
-                _log_warning("Computing the leaves of a data file on the CPU: the CUDA predictor does not read files.")
+            if isinstance(data, (str, Path, list)):  # the CPU predictor also refuses a list of matrices, as in refit()
+                _log_warning(
+                    "Computing the leaves of a file or list on the CPU: the CUDA predictor does not read them."
+                )
             else:
                 if _is_scipy_spmatrix(data) and not (_is_scipy_csr(data) or _is_scipy_csc(data)):
                     data = data.tocsr()  # as the CPU predictor converts the other formats
