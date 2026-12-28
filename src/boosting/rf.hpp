@@ -143,6 +143,10 @@ class RF : public GBDT {
     // not shrinkage rate for the RF
     shrinkage_rate_ = 1.0f;
     breiman_stats_cached_ = false;
+    if (has_boosting_state_ && config_->boost_from_average != last_boosting_boost_from_average_ &&
+        objective_function_ != nullptr) {
+      Boosting();
+    }
   }
 
   void SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) override {
@@ -179,10 +183,24 @@ class RF : public GBDT {
 
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
     const std::vector<const Metric*>& training_metrics) override {
+    if (objective_function == nullptr) {
+      Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
+    }
     const bool train_data_changed = (train_data != train_data_);
+    const bool objective_changed = (objective_function != objective_function_);
+    const bool fields_changed =
+        (train_data != nullptr && train_data->field_version() != last_boosting_field_version_);
+    const Config* active_config = ActiveResetConfig();
+    const bool boost_from_avg_changed =
+        (!has_boosting_state_ || (active_config != nullptr &&
+                                  active_config->boost_from_average != last_boosting_boost_from_average_));
+    const bool need_reboost =
+        train_data_changed || objective_changed || fields_changed || boost_from_avg_changed;
     SyncTrainScore();
-    ResetForest();
-    breiman_stats_cached_ = false;
+    if (need_reboost) {
+      ResetForest();
+      breiman_stats_cached_ = false;
+    }
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
     if (train_data_changed && iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
@@ -190,8 +208,10 @@ class RF : public GBDT {
       }
     }
     CHECK_EQ(NumOutputPerIteration(), num_class_);
-    // only boosting one time
-    Boosting();
+    if (need_reboost) {
+      // only boosting one time
+      Boosting();
+    }
     if (data_sample_strategy_->is_use_subset() && data_sample_strategy_->bag_data_cnt() < num_data_) {
       tmp_grad_.resize(num_data_);
       tmp_hess_.resize(num_data_);
@@ -202,11 +222,15 @@ class RF : public GBDT {
     if (objective_function_ == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
+    const Config* active_config = ActiveResetConfig();
     const int num_outputs = NumOutputPerIteration();
     init_scores_.resize(num_outputs, 0.0);
     for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
-      init_scores_[cur_tree_id] = BoostFromAverage(cur_tree_id, false);
+      init_scores_[cur_tree_id] = RFInitScore(cur_tree_id);
     }
+    has_boosting_state_ = true;
+    last_boosting_boost_from_average_ = (active_config != nullptr) ? active_config->boost_from_average : false;
+    last_boosting_field_version_ = (train_data_ != nullptr) ? train_data_->field_version() : 0;
     size_t total_size = static_cast<size_t>(num_data_) * num_outputs;
     objective_function_->SetActiveTargets({});  // a gbdt that used the objective before may have stopped targets
     #ifdef USE_CUDA
@@ -1439,9 +1463,33 @@ class RF : public GBDT {
   mutable double breiman_prior_ = 0.5;
 
  protected:
+  double RefitTreeBias(int tree_id) const override {
+    return (tree_id >= 0 && static_cast<size_t>(tree_id) < init_scores_.size()) ? init_scores_[tree_id] : 0.0;
+  }
+
+  double RFInitScore(int class_id) const {
+    if (objective_function_ == nullptr) {
+      return 0.0;
+    }
+    const Config* active_config = ActiveResetConfig();
+    const bool has_init = (train_score_updater_ != nullptr && train_score_updater_->has_init_score());
+    if (!has_init && active_config != nullptr &&
+        (active_config->boost_from_average || (train_data_ != nullptr && train_data_->num_features() == 0))) {
+      double init_score = ComputeAutomaticInitialScore(class_id);
+      if (std::fabs(init_score) > kEpsilon) {
+        Log::Info("Start boosting from score %f", init_score);
+        return init_score;
+      }
+    }
+    return 0.0;
+  }
+
   std::vector<double> init_scores_;
   /*! \brief CPU vector-leaf trees only: init_scores_ per row, the residual base of leaf renewal */
   std::vector<double> host_init_score_;
+  bool has_boosting_state_ = false;
+  bool last_boosting_boost_from_average_ = false;
+  uint64_t last_boosting_field_version_ = 0;
 
  private:
   /*! \brief Trees not yet added to the train score, oldest first (rf_lazy_train_score) */

@@ -557,7 +557,9 @@ void Booster::ResetConfig(const char* parameters) {
       // any later exception rolls back both GBDT and Booster atomically
       try {
         ObjectiveFunction* next_obj = rebuild_objective ? objective.get() : objective_fun_.get();
-        // the virtual call: rf, dart and multi-GPU training have more to reset than GBDT
+        // the virtual call: rf, dart and multi-GPU training have more to reset than GBDT;
+        // expose the incoming config so CheckObliviousHessians and RF::Boosting see it before ResetConfig commits
+        GBDT::ScopedPendingResetConfig pending_cfg(gbdt, &config_);
         boosting_->ResetTrainingData(train_data_, next_obj, Common::ConstPtrInVectorWrapper<Metric>(train_metric));
       } catch (...) {
         KeepRejected(std::move(objective), std::move(train_metric));
