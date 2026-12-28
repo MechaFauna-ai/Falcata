@@ -274,6 +274,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     // one (grad, hess)-pair histogram plane per target within each leaf slot
     cuda_histogram_constructor_->SetNumHistPlanes(vec_num_targets_);
   }
+  cuda_histogram_constructor_->SetKeepsLeafHistograms(!GrowsObliviousVectorTrees());
   // levels per tree for cuda_plan key nonquant_hist_cost (the non-quantized construct by measured cost)
   cuda_histogram_constructor_->SetMaxDepth(config_->max_depth);
   if (forest_row_data_source_ != nullptr) {
@@ -2663,6 +2664,10 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+bool CUDASingleGPUTreeLearner::GrowsObliviousVectorTrees() const {
+  return config_->tree_growth == std::string("oblivious") && vec_num_targets_ > 1;
+}
+
 void CUDASingleGPUTreeLearner::TrainObliviousVectorTree(CUDATree* tree) {
   if (nccl_communicator_ != nullptr || fp_merge_state_ != nullptr) {
     Log::Fatal("tree_growth=oblivious with tree_mode=vector_leaf needs num_gpu=1.");
@@ -2702,7 +2707,12 @@ void CUDASingleGPUTreeLearner::TrainObliviousVectorTree(CUDATree* tree) {
     oblivious_partition_num_leaves_ = tree->num_leaves();
     return;
   }
-  cuda_data_partition_->PartitionFromLeafMap(tree->num_leaves(), nullptr, &leaf_num_data_, &leaf_data_start_);
+  // the refit sums doubles, so the rows of a leaf must come in the same order in every run
+  cuda_data_partition_->PartitionFromLeafMap(tree->num_leaves(), nullptr, &leaf_num_data_, &leaf_data_start_,
+                                             /*keep_row_order=*/true);
+  if (tree->num_leaves() == 1) {
+    tree->SyncNodeCountsFromPartition(leaf_num_data_);  // a tree without a split has no count yet; path_smooth needs it
+  }
   bool has_empty_leaf = false;
   for (int leaf = 0; leaf < tree->num_leaves(); ++leaf) {
     has_empty_leaf |= tree->data_count(~leaf) == 0 && tree->num_leaves() > 1;
@@ -8647,7 +8657,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       root_count, 0.0));
     tree->SyncLeafOutputFromHostToCUDA();
   }
-  if (config_->tree_growth == std::string("oblivious") && vec_num_targets_ > 1) {
+  if (GrowsObliviousVectorTrees()) {
     TrainObliviousVectorTree(tree.get());
     whole_host_leaf_cache_stale_ = false;
     last_tree_num_leaves_ = tree->num_leaves();
@@ -10509,6 +10519,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   if (vec_num_targets_ > 1) {
     CheckVectorLeafSupported();
   }
+  cuda_histogram_constructor_->SetKeepsLeafHistograms(!GrowsObliviousVectorTrees());
   cuda_histogram_constructor_->ResetConfig(config);
   cuda_best_split_finder_->ResetConfig(config, cuda_histogram_constructor_->cuda_hist());
   if (cuda_oblivious_trainer_ != nullptr) {

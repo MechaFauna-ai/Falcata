@@ -1431,6 +1431,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void ResolveVectorHessianMode();
   void PrepareVectorSketchBeforeTrain(const data_size_t* bag_indices, data_size_t root_num_data);
   void RefitFullVectorLeavesCUDA(CUDATree* tree);
+  /*! \brief multi-target tree_growth=oblivious, whose grower keeps its own histograms */
+  bool GrowsObliviousVectorTrees() const;
   /*! \brief the refit under path_smooth; the host tree must be complete */
   void RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, double min_sum_hessian);
   void LaunchVectorRootOutputKernel(CUDALeafSplitsStruct* planes);

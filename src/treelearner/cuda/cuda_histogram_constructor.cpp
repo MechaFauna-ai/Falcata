@@ -331,6 +331,9 @@ void CUDAHistogramConstructor::BeforeTrain(const score_t* gradients, const score
       }
     }
   }
+  if (!keeps_leaf_histograms_) {
+    return;
+  }
   // async memset on exec_stream_ (or legacy default stream)
   const size_t num_slots_to_zero = num_dirty_leaves_ < 0 ?
     static_cast<size_t>(num_leaves_) :
@@ -2610,9 +2613,17 @@ void CUDAHistogramConstructor::InitDeterministicDenseScratch() {
   }
 }
 
-void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStates* share_state) {
+void CUDAHistogramConstructor::ResizeLeafHistograms() {
+  if (!keeps_leaf_histograms_) {
+    cuda_hist_.Clear();
+    return;
+  }
   cuda_hist_.Resize(CUDAHistSlabElements(num_total_bin_, num_leaves_, num_hist_planes_));
   cuda_hist_.SetValue(0);
+}
+
+void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStates* share_state) {
+  ResizeLeafHistograms();
 
   cuda_feature_num_bins_.InitFromHostVector(feature_num_bins_);
   cuda_feature_hist_offsets_.InitFromHostVector(feature_hist_offsets_);
@@ -3516,8 +3527,7 @@ void CUDAHistogramConstructor::ResetTrainingData(const Dataset* train_data, Trai
   num_features_ = train_data->num_features();
   InitFeatureMetaInfo(train_data, share_states->feature_hist_offsets());
 
-  cuda_hist_.Resize(CUDAHistSlabElements(num_total_bin_, num_leaves_, num_hist_planes_));
-  cuda_hist_.SetValue(0);
+  ResizeLeafHistograms();
   num_dirty_leaves_ = -1;
   cuda_feature_num_bins_.InitFromHostVector(feature_num_bins_);
   cuda_feature_hist_offsets_.InitFromHostVector(feature_hist_offsets_);
@@ -3712,8 +3722,7 @@ void CUDAHistogramConstructor::ResetConfig(const Config* config) {
   min_data_in_leaf_ = config->min_data_in_leaf;
   feature_fraction_ = config->feature_fraction;
   min_sum_hessian_in_leaf_ = config->min_sum_hessian_in_leaf;
-  cuda_hist_.Resize(CUDAHistSlabElements(num_total_bin_, num_leaves_, num_hist_planes_));
-  cuda_hist_.SetValue(0);
+  ResizeLeafHistograms();
   num_dirty_leaves_ = -1;
   // (colmajor_direct: the tree learner re-chooses the regime when feature_fraction changed)
 }

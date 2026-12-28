@@ -16,6 +16,8 @@
 #include <Falcata/falcata_plan.h>
 #include <Falcata/tree.h>
 
+#include <cub/device/device_radix_sort.cuh>
+
 #include <algorithm>
 #include <vector>
 
@@ -3785,13 +3787,29 @@ __global__ void ScatterRowsPerLeafFromMapKernel(
   }
 }
 
+__global__ void GatherRowsAndLeavesKernel(
+    const data_size_t* used_indices,
+    const int* row_to_leaf,
+    const data_size_t num_used,
+    uint16_t* out_leaves,
+    data_size_t* out_indices) {
+  const data_size_t idx = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= num_used) {
+    return;
+  }
+  const data_size_t row = (used_indices != nullptr) ? used_indices[idx] : idx;
+  out_leaves[idx] = static_cast<uint16_t>(row_to_leaf[row]);
+  out_indices[idx] = row;
+}
+
 }  // namespace
 
 void CUDADataPartition::PartitionFromLeafMap(
     const int num_leaves,
     cudaStream_t stream,
     std::vector<data_size_t>* host_leaf_num_data,
-    std::vector<data_size_t>* host_leaf_data_start) {
+    std::vector<data_size_t>* host_leaf_data_start,
+    const bool keep_row_order) {
   CHECK_GT(num_leaves, 0);
   CHECK(!post_prune_leaf_map_active_);
   const data_size_t num_used = use_bagging_ ? num_used_indices_ : num_data_;
@@ -3838,7 +3856,44 @@ void CUDADataPartition::PartitionFromLeafMap(
   // Initialize cuda_leaf_data_end_ to starts; scatter increments each entry to starts[l] + counts[l].
   CopyFromHostToCUDADeviceAsync<data_size_t>(
       cuda_leaf_data_end_.RawData(), starts.data(), n_leaves, stream, __FILE__, __LINE__);
-  if (num_used > 0) {
+  std::vector<data_size_t> ends;
+  if (num_used > 0 && keep_row_order) {
+    // a stable sort of the rows by leaf (the count above checked that every row has one)
+    CHECK_LE(num_leaves, 1 << 16);
+    int key_bits = 1;
+    while ((1 << key_bits) < num_leaves) {
+      ++key_bits;
+    }
+    const size_t n = static_cast<size_t>(num_used);
+    if (cuda_leaf_sort_keys_.Size() < 2 * n) {
+      cuda_leaf_sort_keys_.ResizeDiscard(2 * n);
+    }
+    const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
+    GatherRowsAndLeavesKernel<<<blocks, kBlock, 0, stream>>>(
+        used_ptr, cuda_data_index_to_leaf_index_.RawDataReadOnly(), num_used,
+        cuda_leaf_sort_keys_.RawData(), cuda_out_data_indices_in_leaf_.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    cub::DoubleBuffer<uint16_t> keys(cuda_leaf_sort_keys_.RawData(), cuda_leaf_sort_keys_.RawData() + n);
+    cub::DoubleBuffer<data_size_t> rows(cuda_out_data_indices_in_leaf_.RawData(), cuda_data_indices_.RawData());
+    size_t scratch_bytes = 0;
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        nullptr, scratch_bytes, keys, rows, num_used, 0, key_bits, stream));
+    if (cuda_leaf_sort_scratch_.Size() < scratch_bytes) {
+      cuda_leaf_sort_scratch_.ResizeDiscard(scratch_bytes);
+    }
+    CUDASUCCESS_OR_FATAL(cub::DeviceRadixSort::SortPairs(
+        cuda_leaf_sort_scratch_.RawData(), scratch_bytes, keys, rows, num_used, 0, key_bits, stream));
+    if (rows.Current() != cuda_data_indices_.RawData()) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(
+          cuda_data_indices_.RawData(), rows.Current(), n * sizeof(data_size_t), cudaMemcpyDeviceToDevice, stream));
+    }
+    ends.resize(n_leaves);
+    for (size_t l = 0; l < n_leaves; ++l) {
+      ends[l] = starts[l] + counts[l];
+    }
+    CopyFromHostToCUDADeviceAsync<data_size_t>(
+        cuda_leaf_data_end_.RawData(), ends.data(), n_leaves, stream, __FILE__, __LINE__);
+  } else if (num_used > 0) {
     const int blocks = static_cast<int>((num_used + kBlock - 1) / kBlock);
     ScatterRowsPerLeafFromMapKernel<<<blocks, kBlock, 0, stream>>>(
         used_ptr, cuda_data_index_to_leaf_index_.RawDataReadOnly(),

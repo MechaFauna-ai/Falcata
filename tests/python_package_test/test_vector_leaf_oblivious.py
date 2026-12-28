@@ -642,8 +642,7 @@ def test_quantized_categories_match_the_scalar_learner(renew, max_cat_to_onehot,
     options.update(quant_train_renew_leaf=renew, min_data_per_group=10)
     data = {"categorical_feature": [5]}
     vector = lgb.train(_params(device, 3, **options), lgb.Dataset(X, np.repeat(Y[:, :1], 3, axis=1), **data), 4)
-    # the scalar CPU model on both devices, as in test_vector_leaf_quantized_categorical.py
-    scalar_params = {**_params("cpu", 1, **options), "objective": "regression", "tree_mode": "scalar"}
+    scalar_params = {**_params(device, 1, **options), "objective": "regression", "tree_mode": "scalar"}
     scalar = lgb.train(scalar_params, lgb.Dataset(X, Y[:, 0], **data), 4)
     assert any(tree["num_cat"] > 0 for tree in vector.dump_model()["tree_info"])
     expected = np.repeat(scalar.predict(X)[:, None], 3, axis=1)
@@ -652,13 +651,41 @@ def test_quantized_categories_match_the_scalar_learner(renew, max_cat_to_onehot,
 
 @DEVICES
 @pytest.mark.parametrize("weights", [None, [1.0, 2.0, 1.0]])
-def test_an_unsplit_bagged_forest_predicts_the_averages(weights, device):
+def test_an_unsplit_bagged_forest_predicts_the_averages_of_its_bags(weights, device):
     X, Y = _data()
     params = _params(device, 3, boosting="rf", bagging_fraction=0.7, bagging_freq=1, path_smooth=5.0)
-    params.update(min_gain_to_split=1e12, **({"target_weights": weights} if weights else {}))
-    prediction = lgb.train(params, lgb.Dataset(X, Y + 10), 20).predict(X)
+    params.update(min_gain_to_split=1e12, num_leaves=9, **({"target_weights": weights} if weights else {}))
+    prediction, expected = (
+        lgb.train({**params, "tree_growth": growth}, lgb.Dataset(X, Y + 10), 3).predict(X)
+        for growth in ("oblivious", "leaf_wise")
+    )
     assert np.ptp(prediction, axis=0).max() == 0
-    np.testing.assert_allclose(prediction[0], (Y + 10).mean(axis=0), atol=0.1)
+    # the bags are not the whole data, and both kinds of tree draw the same ones
+    assert np.abs(prediction[0] - (Y + 10).mean(axis=0)).max() > 1e-4
+    np.testing.assert_allclose(prediction, expected, rtol=1e-7)
+
+
+@DEVICES
+@pytest.mark.parametrize("quant_mode", ["none", "fixedpoint"])
+@pytest.mark.parametrize("extra", [{}, {"target_weights": [1.0, 2.0, 1.0]}], ids=["plain", "weights"])
+def test_growth_can_be_changed_between_trees(extra, quant_mode, device):
+    """CUDA keeps no leaf-wise histograms while it grows oblivious trees, so it must get and release them."""
+    X, Y = _data(categories=12)
+    params = _params(device, 3, quant_mode=quant_mode, num_leaves=16)
+    # without error feedback, which carries rounding from one tree to the next
+    params["cuda_plan"] = "auto,nonquant_deterministic:on,quant_ef:off"
+    params.update(boost_from_average=False, **extra)
+    score = np.zeros(Y.shape)
+    booster = lgb.Booster(params, lgb.Dataset(X, Y, categorical_feature=[5], params=params))
+    for growth in ("oblivious", "leaf_wise", "leaf_wise", "oblivious", "leaf_wise"):
+        booster.reset_parameter({"tree_growth": growth, "max_depth": 4, "num_leaves": 16})
+        booster.update()
+        # the same tree from a booster that never grew the other kind
+        alone = lgb.train(
+            {**params, "tree_growth": growth}, lgb.Dataset(X, Y, init_score=score, categorical_feature=[5]), 1
+        )
+        np.testing.assert_allclose(booster.predict(X), score + alone.predict(X), rtol=1e-4, atol=1e-4)
+        score = booster.predict(X)
 
 
 @pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA (set TASK=cuda)")
@@ -667,9 +694,12 @@ def test_an_unsplit_bagged_forest_predicts_the_averages(weights, device):
     [
         {"target_weights": [1.0, 2.0, 1.0, 0.5, 1.0, 1.0]},
         {"sketch_method": "random_proj", "sketch_outputs": 3},
-        {"objective": "multiclass"},
+        {"sketch_method": "random_proj", "sketch_outputs": 3, "deterministic": True},
+        {"objective": "multiclass", "target_weights": [1.0, 2.0, 1.0, 0.5, 1.0, 1.0]},
+        {"target_weights": [1.0, 2.0, 1.0, 0.5, 1.0, 1.0], "bagging_fraction": 0.7, "bagging_freq": 1},
+        {"target_weights": [1.0, 2.0, 1.0, 0.5, 1.0, 1.0], "path_smooth": 5.0},
     ],
-    ids=["weights", "sketch", "multiclass"],
+    ids=["weights", "sketch", "deterministic", "multiclass", "bagged", "smoothed"],
 )
 def test_cuda_models_with_a_refit_repeat_exactly(extra):
     rng = np.random.default_rng(3)
