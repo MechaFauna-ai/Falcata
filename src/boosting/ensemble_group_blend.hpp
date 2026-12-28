@@ -242,22 +242,30 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
   }
 
   const int nthreads = detail::EffectiveSelectorThreads(num_threads);
-  if (!std::isfinite(detail::ValidateSelectorInputs(X, y, sample_weight, n_rows, M, nthreads, kName))) {
-    Log::Fatal("%s: sum of sample weights must be finite", kName);
-  }
-
-  // Only relative weights matter. Dividing by the largest keeps weighted squares from overflowing.
+  detail::ValidateSelectorInputs(X, y, sample_weight, n_rows, M, nthreads, kName);
   double max_weight = 1.0;
-  if (sample_weight != nullptr) max_weight = *std::max_element(sample_weight, sample_weight + n_rows);
-  const auto row_weight = [&](int64_t i) { return sample_weight != nullptr ? sample_weight[i] / max_weight : 1.0; };
+  if (sample_weight != nullptr) {
+    double sum_weight = 0.0;
+    max_weight = 0.0;
+    for (int64_t i = 0; i < n_rows; ++i) {
+      sum_weight += sample_weight[i];
+      max_weight = std::max(max_weight, sample_weight[i]);
+    }
+    if (!std::isfinite(sum_weight)) Log::Fatal("%s: sum of sample weights must be finite", kName);
+  }
+  // Moments use the weights as they are, so that a held-out weight cannot affect the training side.
+  const auto row_weight = [&](int64_t i) { return sample_weight != nullptr ? sample_weight[i] : 1.0; };
 
   // Compact list of the candidates that carry mass, ordered by group. The rest get weight 0 and no moments.
   std::vector<size_t> col, col_group, group_begin(1, 0), group_id;
   std::vector<double> col_share;
+  std::vector<std::vector<size_t>> group_cols(G);
+  for (size_t j = 0; j < M; ++j) {
+    if (group_of[j] >= 0 && share[j] > 0.0) group_cols[static_cast<size_t>(group_of[j])].push_back(j);
+  }
   for (size_t g = 0; g < G; ++g) {
     if (mass[g] <= 0.0) continue;
-    for (size_t j = 0; j < M; ++j) {
-      if (group_of[j] != static_cast<int>(g) || share[j] <= 0.0) continue;
+    for (const size_t j : group_cols[g]) {
       col.push_back(j);
       col_group.push_back(group_id.size());
       col_share.push_back(share[j] / group_sum[g]);
@@ -392,11 +400,13 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
     }
     for (size_t s = 0; s < S; ++s) {
       for (size_t g = 0; g < A; ++g) {
-        // Rounding of the terms, plus that of the fitted member moments: standardized members have a spread of 1
-        // and shares that sum to 1, and each std is off by at most the rounding of a sum over one chunk.
+        // Raw members: rounding of the terms. Standardized members are centered, have a spread of 1 and shares that
+        // sum to 1: rounding of a sum over one chunk, plus that of the chunk means, which grows with the offset.
         const double terms = static_cast<double>(group_begin[g + 1] - group_begin[g]) + 7.0;
-        const double noise = terms * kEps * term_scale[s][g] +
-                             (standardize_members ? static_cast<double>(detail::kBlendChunkRows) * kEps : 0.0);
+        const double noise =
+            standardize_members
+                ? kEps * (terms + static_cast<double>(detail::kBlendChunkRows) + 4.0 * term_scale[s][g])
+                : kEps * terms * term_scale[s][g];
         group_mean[s][g] = moments[s].mean[g];
         group_scale[s][g] = inverse_std(moments[s].m2[g], moments[s].weight, noise, term_scale[s][g],
                                         static_cast<int>(s));
@@ -442,7 +452,7 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
         for (size_t c = 0; c < C; ++c) acc += row[col[c]] * w[c];
         if (out_oof_pred != nullptr) out_oof_pred[i] = acc;
         if (y != nullptr) {
-          const double wi = row_weight(i);
+          const double wi = row_weight(i) / max_weight;  // relative weights suffice and cannot overflow
           const double diff = acc - y[i];
           if (wi > 0.0) sum_loss += wi * diff * diff;
           sum_weight += wi;

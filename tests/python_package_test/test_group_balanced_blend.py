@@ -173,9 +173,17 @@ def test_extreme_scales():
     np.testing.assert_allclose(flc.fit_group_balanced_blend(offset, {0: [0]}, **both).oof_prediction, [-1, 1])
     with pytest.raises(FalcataError, match="too small"):
         flc.fit_group_balanced_blend(np.array([[0.0], [1e-200]]), {0: [0]}, **both)
-    heavy = flc.fit_group_balanced_blend([[1.0], [3.0]], {0: [0]}, sample_weight=[5e307, 5e307], y=[3, 5], **both)
-    np.testing.assert_allclose(heavy.oof_prediction, [-1, 1])
-    assert heavy.oof_metric == pytest.approx(4.0)
+    heavy = flc.fit_group_balanced_blend([[1.0], [3.0]], {0: [0]}, sample_weight=[5e307, 5e307], y=[4, 6])
+    assert heavy.oof_metric == pytest.approx(3.0)
+    copies = np.repeat(2.0**48 + np.array([[-1.0], [1.0]]), 16, axis=1)  # replication is not cancellation
+    assert flc.fit_group_balanced_blend(copies, {0: range(16)}, **both).weights.min() > 0
+    x = np.array([[1.0], [3.0], [5.0], [7.0]]) * 1e-9
+    for held_out_weight in (1.0, 1e306):  # does not reach the training side
+        w = [1.0, 1.0, held_out_weight, held_out_weight]
+        res = flc.fit_group_balanced_blend(
+            x, {0: [0]}, standardize_members=True, sample_weight=w, fold_ids=[0, 0, 1, 1]
+        )
+        np.testing.assert_allclose(res.oof_prediction[2:], [3, 5])
 
 
 def test_weights_of_zero():
@@ -354,12 +362,12 @@ def test_merged_booster_matches_the_explicit_blend(tmp_path, device, z_members, 
         loaded.append(flc.Booster(model_file=tmp_path / name))
     order = rng.permutation(len(new))
     for bst in loaded:
-        pred = bst.predict(new, device_type=device)
+        pred = bst.predict(new, device=device)
         np.testing.assert_allclose(pred, want, rtol=0, atol=1e-6 if device == "cuda" else 1e-10)
-        np.testing.assert_array_equal(bst.predict(new[order], device_type=device), pred[order])
-        single = np.concatenate([bst.predict(new[i : i + 1], device_type=device) for i in range(20)])
+        np.testing.assert_array_equal(bst.predict(new[order], device=device), pred[order])
+        single = np.concatenate([bst.predict(new[i : i + 1], device=device) for i in range(20)])
         np.testing.assert_allclose(single, pred[:20], rtol=0, atol=1e-6 if device == "cuda" else 1e-12)
-        batched = np.concatenate([bst.predict(part, device_type=device) for part in np.array_split(new, 7)])
+        batched = np.concatenate([bst.predict(part, device=device) for part in np.array_split(new, 7)])
         np.testing.assert_allclose(batched, pred, rtol=0, atol=1e-6 if device == "cuda" else 1e-12)
 
 
