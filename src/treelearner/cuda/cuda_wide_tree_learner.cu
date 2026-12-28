@@ -645,11 +645,21 @@ void CUDAWideTreeLearner::Init(const Dataset* train_data, const Config* config,
   d_tmp_indices_.Resize(static_cast<size_t>(num_data_));
   d_data_to_leaf_.Resize(static_cast<size_t>(num_data_));
   d_part_left_cnt_.Resize(1);
+  warned_host_bytree_sampling_ = false;
+  if (col_sampler.has_custom_bynode_sampling() && col_sampler.need_reset_bytree()) {
+    warned_host_bytree_sampling_ = true;
+    Log::Warning("CUDAWideTreeLearner: per-tree custom feature_fraction sampling runs on the host CPU.");
+  }
 }
 
 void CUDAWideTreeLearner::ResetConfig(const Config* config, const ColSampler& col_sampler) {
   config_ = config;
   UpdateFeatureGainWeights(col_sampler);
+  if (!warned_host_bytree_sampling_ &&
+      col_sampler.has_custom_bynode_sampling() && col_sampler.need_reset_bytree()) {
+    warned_host_bytree_sampling_ = true;
+    Log::Warning("CUDAWideTreeLearner: per-tree custom feature_fraction sampling runs on the host CPU.");
+  }
 }
 
 void CUDAWideTreeLearner::SetBaggingData(const data_size_t* used_indices, data_size_t num_used) {

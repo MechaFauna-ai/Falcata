@@ -8230,7 +8230,12 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     return new Tree(2, false, false);
   }
   if (cuda_wide_tree_learner_ != nullptr) {
-    col_sampler_.ResetByTree();
+    if (forest_next_sample_ready_) {
+      col_sampler_.SetByTreeSample(forest_next_sample_);
+      forest_next_sample_ready_ = false;
+    } else {
+      col_sampler_.ResetByTree();
+    }
     return cuda_wide_tree_learner_->Train(gradients, hessians, &col_sampler_, boosting_on_cuda_);
   }
   // a forest slot sharing the booster learner's views follows a regime it chose anew since (a parameter reset)

@@ -430,9 +430,12 @@ void MultiValBinWrapper::InitTrain(const std::vector<int>& group_feature_start,
     num_bin_ = cur_multi_val_bin->num_bin();
     num_bin_aligned_ = (num_bin_ + kAlignedSize - 1) / kAlignedSize * kAlignedSize;
     auto num_element_per_row = cur_multi_val_bin->num_element_per_row();
-    min_block_size_ = std::min<int>(static_cast<int>(0.3f * num_bin_ /
-      (num_element_per_row + kZeroThreshold)) + 1, 1024);
-    min_block_size_ = std::max<int>(min_block_size_, 32);
+    // Guard against float-to-int overflow when num_element_per_row is 0 (e.g. empty tree sample).
+    const double raw_block_size = 0.3 * static_cast<double>(num_bin_) /
+      (num_element_per_row + kZeroThreshold);
+    min_block_size_ = (raw_block_size >= 1023.0)
+        ? 1024
+        : std::max<int>(static_cast<int>(raw_block_size) + 1, 32);
   }
 }
 

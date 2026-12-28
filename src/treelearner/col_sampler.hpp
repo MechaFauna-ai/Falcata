@@ -162,14 +162,16 @@ class ColSampler {
         used_feature_indices_.swap(peeked_used_feature_indices_);
         random_ = peeked_rng_after_;
         peeked_valid_ = false;
+        if (has_custom_bynode_sampling()) {
+          RebuildTreeBioSamplingPools();
+        }
         return;
       }
       peeked_valid_ = false;
       // std::fill, not memset: with no used features the vector is empty and data() may be
       // null, which memset must not receive even for 0 bytes (UBSan: nonnull-attribute)
       std::fill(is_feature_used_.begin(), is_feature_used_.end(), 0);
-      used_feature_indices_ = random_.Sample(
-          static_cast<int>(valid_feature_indices_.size()), used_cnt_bytree_);
+      DrawByTreeSample(&random_, &used_feature_indices_);
       int omp_loop_size = static_cast<int>(used_feature_indices_.size());
 
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (omp_loop_size >= 1024)
@@ -177,6 +179,9 @@ class ColSampler {
         int used_feature = valid_feature_indices_[used_feature_indices_[i]];
         int inner_feature_index = train_data_->InnerFeatureIndex(used_feature);
         is_feature_used_[inner_feature_index] = 1;
+      }
+      if (has_custom_bynode_sampling()) {
+        RebuildTreeBioSamplingPools();
       }
     } else {
       peeked_valid_ = false;
@@ -207,8 +212,7 @@ class ColSampler {
         peeked_mask_.size() != is_feature_used_.size()) {
       peeked_rng_before_ = cur_state;
       Random peek_rng = random_;
-      peeked_used_feature_indices_ = peek_rng.Sample(
-          static_cast<int>(valid_feature_indices_.size()), used_cnt_bytree_);
+      DrawByTreeSample(&peek_rng, &peeked_used_feature_indices_);
       peeked_rng_after_ = peek_rng;
       peeked_mask_.assign(is_feature_used_.size(), 0);
       for (const int idx : peeked_used_feature_indices_) {
@@ -237,6 +241,23 @@ class ColSampler {
     used_feature_indices_ = used_feature_indices;
     for (const int i : used_feature_indices_) {
       is_feature_used_[train_data_->InnerFeatureIndex(valid_feature_indices_[i])] = 1;
+    }
+    if (has_custom_bynode_sampling()) {
+      if (!always_split_valid_idx_.empty()) {
+        bool added_always = false;
+        for (const int vi : always_split_valid_idx_) {
+          const int inner = train_data_->InnerFeatureIndex(valid_feature_indices_[static_cast<size_t>(vi)]);
+          if (inner >= 0 && !is_feature_used_[static_cast<size_t>(inner)]) {
+            is_feature_used_[static_cast<size_t>(inner)] = 1;
+            used_feature_indices_.push_back(vi);
+            added_always = true;
+          }
+        }
+        if (added_always) {
+          std::sort(used_feature_indices_.begin(), used_feature_indices_.end());
+        }
+      }
+      RebuildTreeBioSamplingPools();
     }
   }
 
@@ -370,18 +391,32 @@ class ColSampler {
   std::vector<double> split_select_weights_;
   std::vector<int> always_split_raw_;
   std::unordered_set<int> always_split_raw_set_;
+  std::vector<int> always_split_valid_idx_;
   std::vector<int> always_split_inner_;
   std::vector<int> feature_groups_;
   std::vector<double> feature_group_weights_;
   std::vector<double> inner_group_gain_weight_;
-  // Precomputed pool for O(mtry log p) weighted sampling without O(p) scans per node.
+  // Precomputed dataset-level pools (positive-weight features only when split_select_weights_ is set).
+  std::vector<int> sample_pool_valid_idx_;
   std::vector<int> sample_pool_raw_;
   std::vector<double> sample_pool_cdf_;
   double sample_pool_total_w_ = 0.0;
-  // Precomputed per-group pools for blockForest feature_groups sampling.
+  double sample_pool_max_w_ = 1.0;
+  // Precomputed per-group dataset-level pools for blockForest feature_groups sampling.
+  std::vector<std::vector<int>> group_pool_valid_idx_;
   std::vector<std::vector<int>> group_pool_raw_;
   std::vector<std::vector<double>> group_pool_cdf_;
   std::vector<double> group_pool_total_w_;
+  std::vector<double> group_pool_max_w_;
+  // Per-tree filtered pools (populated in ResetByTree/SetByTreeSample when need_reset_bytree_).
+  std::vector<int> tree_sample_pool_raw_;
+  std::vector<double> tree_sample_pool_cdf_;
+  double tree_sample_pool_total_w_ = 0.0;
+  double tree_sample_pool_max_w_ = 1.0;
+  std::vector<std::vector<int>> tree_group_pool_raw_;
+  std::vector<std::vector<double>> tree_group_pool_cdf_;
+  std::vector<double> tree_group_pool_total_w_;
+  std::vector<double> tree_group_pool_max_w_;
 
   void SetBioSamplingConfig(const Config* config) {
     wide_bynode_histograms_ = config->wide_bynode_histograms;
@@ -395,15 +430,104 @@ class ColSampler {
     feature_group_weights_ = config->feature_group_weights;
   }
 
+  void BuildWeightCdf(const std::vector<int>& raw_pool,
+                      std::vector<double>* out_cdf,
+                      double* out_tot,
+                      double* out_max_w) const {
+    out_cdf->clear();
+    *out_tot = 0.0;
+    *out_max_w = 1.0;
+    if (split_select_weights_.empty() || raw_pool.empty()) return;
+    double max_w = 0.0;
+    for (int raw : raw_pool) {
+      const double w = split_select_weights_[static_cast<size_t>(raw)];
+      if (w > max_w) max_w = w;
+    }
+    if (!(max_w > 0.0)) return;
+    *out_max_w = max_w;
+    out_cdf->reserve(raw_pool.size());
+    double acc = 0.0;
+    for (int raw : raw_pool) {
+      const double w = split_select_weights_[static_cast<size_t>(raw)];
+      if (w > 0.0) {
+        acc += w / max_w;
+      }
+      out_cdf->push_back(acc);
+    }
+    *out_tot = acc;
+  }
+
+  void ClearTreeBioSamplingPools() {
+    tree_sample_pool_raw_.clear();
+    tree_sample_pool_cdf_.clear();
+    tree_sample_pool_total_w_ = 0.0;
+    tree_sample_pool_max_w_ = 1.0;
+    for (auto& gp : tree_group_pool_raw_) gp.clear();
+    for (auto& gc : tree_group_pool_cdf_) gc.clear();
+    std::fill(tree_group_pool_total_w_.begin(), tree_group_pool_total_w_.end(), 0.0);
+    std::fill(tree_group_pool_max_w_.begin(), tree_group_pool_max_w_.end(), 1.0);
+  }
+
+  void RebuildTreeBioSamplingPools() {
+    ClearTreeBioSamplingPools();
+    if (!has_custom_bynode_sampling() || !need_reset_bytree_) return;
+    const bool has_always = !always_split_raw_set_.empty();
+    const bool has_weights = !split_select_weights_.empty();
+    if (!feature_groups_.empty()) {
+      const size_t num_groups = group_pool_raw_.size();
+      if (tree_group_pool_raw_.size() != num_groups) {
+        tree_group_pool_raw_.resize(num_groups);
+        tree_group_pool_cdf_.resize(num_groups);
+        tree_group_pool_total_w_.assign(num_groups, 0.0);
+        tree_group_pool_max_w_.assign(num_groups, 1.0);
+      }
+      for (const int vi : used_feature_indices_) {
+        const int raw = valid_feature_indices_[static_cast<size_t>(vi)];
+        if (has_always && always_split_raw_set_.count(raw) > 0) continue;
+        if (has_weights && !(split_select_weights_[static_cast<size_t>(raw)] > 0.0)) continue;
+        const int g = feature_groups_[static_cast<size_t>(raw)];
+        tree_group_pool_raw_[static_cast<size_t>(g)].push_back(raw);
+      }
+      for (size_t g = 0; g < num_groups; ++g) {
+        BuildWeightCdf(tree_group_pool_raw_[g],
+                       &tree_group_pool_cdf_[g],
+                       &tree_group_pool_total_w_[g],
+                       &tree_group_pool_max_w_[g]);
+      }
+    } else {
+      tree_sample_pool_raw_.reserve(used_feature_indices_.size());
+      for (const int vi : used_feature_indices_) {
+        const int raw = valid_feature_indices_[static_cast<size_t>(vi)];
+        if (has_always && always_split_raw_set_.count(raw) > 0) continue;
+        if (has_weights && !(split_select_weights_[static_cast<size_t>(raw)] > 0.0)) continue;
+        tree_sample_pool_raw_.push_back(raw);
+      }
+      BuildWeightCdf(tree_sample_pool_raw_,
+                     &tree_sample_pool_cdf_,
+                     &tree_sample_pool_total_w_,
+                     &tree_sample_pool_max_w_);
+    }
+  }
+
   void RebuildBioSamplingPools() {
+    always_split_valid_idx_.clear();
     always_split_inner_.clear();
     inner_group_gain_weight_.clear();
+    sample_pool_valid_idx_.clear();
     sample_pool_raw_.clear();
     sample_pool_cdf_.clear();
     sample_pool_total_w_ = 0.0;
+    sample_pool_max_w_ = 1.0;
+    group_pool_valid_idx_.clear();
     group_pool_raw_.clear();
     group_pool_cdf_.clear();
     group_pool_total_w_.clear();
+    group_pool_max_w_.clear();
+    tree_group_pool_raw_.clear();
+    tree_group_pool_cdf_.clear();
+    tree_group_pool_total_w_.clear();
+    tree_group_pool_max_w_.clear();
+    ClearTreeBioSamplingPools();
 
     if (train_data_ == nullptr || !has_custom_bynode_sampling()) return;
     const int n_total = train_data_->num_total_features();
@@ -454,112 +578,205 @@ class ColSampler {
       }
     }
 
-    // Build valid always-split inner list and remaining sampling pool(s).
-    for (int raw : valid_feature_indices_) {
+    // Build valid always-split list and remaining eligible sampling pool(s).
+    // Zero-weight features are filtered out up front so sampling denominators are identical
+    // at feature_fraction=1 and feature_fraction<1 and sparse-weight draws stay O(eligible).
+    const bool has_weights = !split_select_weights_.empty();
+    for (size_t vi = 0; vi < valid_feature_indices_.size(); ++vi) {
+      const int raw = valid_feature_indices_[vi];
+      const int inner = train_data_->InnerFeatureIndex(raw);
+      if (inner < 0) continue;
       if (always_split_raw_set_.count(raw) > 0) {
-        const int inner = train_data_->InnerFeatureIndex(raw);
-        if (inner >= 0) always_split_inner_.push_back(inner);
-      } else {
+        always_split_valid_idx_.push_back(static_cast<int>(vi));
+        always_split_inner_.push_back(inner);
+      } else if (!has_weights || split_select_weights_[static_cast<size_t>(raw)] > 0.0) {
+        sample_pool_valid_idx_.push_back(static_cast<int>(vi));
         sample_pool_raw_.push_back(raw);
       }
     }
     std::sort(always_split_inner_.begin(), always_split_inner_.end());
 
-    auto build_cdf = [&](const std::vector<int>& raw_pool,
-                         std::vector<double>* out_cdf, double* out_tot) {
-      out_cdf->clear();
-      *out_tot = 0.0;
-      if (split_select_weights_.empty() || raw_pool.empty()) return;
-      out_cdf->reserve(raw_pool.size());
-      double acc = 0.0;
-      for (int raw : raw_pool) {
-        acc += split_select_weights_[static_cast<size_t>(raw)];
-        out_cdf->push_back(acc);
-      }
-      *out_tot = acc;
-    };
-
     if (!feature_groups_.empty()) {
+      group_pool_valid_idx_.resize(static_cast<size_t>(num_groups));
       group_pool_raw_.resize(static_cast<size_t>(num_groups));
       group_pool_cdf_.resize(static_cast<size_t>(num_groups));
       group_pool_total_w_.assign(static_cast<size_t>(num_groups), 0.0);
-      for (int raw : sample_pool_raw_) {
+      group_pool_max_w_.assign(static_cast<size_t>(num_groups), 1.0);
+      for (size_t i = 0; i < sample_pool_raw_.size(); ++i) {
+        const int raw = sample_pool_raw_[i];
         const int g = feature_groups_[static_cast<size_t>(raw)];
+        group_pool_valid_idx_[static_cast<size_t>(g)].push_back(sample_pool_valid_idx_[i]);
         group_pool_raw_[static_cast<size_t>(g)].push_back(raw);
       }
       for (int g = 0; g < num_groups; ++g) {
-        build_cdf(group_pool_raw_[static_cast<size_t>(g)],
-                  &group_pool_cdf_[static_cast<size_t>(g)],
-                  &group_pool_total_w_[static_cast<size_t>(g)]);
+        BuildWeightCdf(group_pool_raw_[static_cast<size_t>(g)],
+                       &group_pool_cdf_[static_cast<size_t>(g)],
+                       &group_pool_total_w_[static_cast<size_t>(g)],
+                       &group_pool_max_w_[static_cast<size_t>(g)]);
       }
     } else {
-      build_cdf(sample_pool_raw_, &sample_pool_cdf_, &sample_pool_total_w_);
+      BuildWeightCdf(sample_pool_raw_, &sample_pool_cdf_, &sample_pool_total_w_, &sample_pool_max_w_);
     }
   }
 
-  // Sample k unique raw features from raw_pool using uniform or weighted CDF without O(p) scans.
-  void SampleFromPool(const std::vector<int>& raw_pool,
-                      const std::vector<double>& cdf,
-                      double total_w,
-                      int k,
-                      std::vector<int>* out_inner) {
+  // Combine two independent 15-bit high-word draws from Random::NextFloat() for 30 bits of
+  // uniform resolution in [0, 1) (~1.07e9 distinct values), avoiding both the 32,768-position
+  // ceiling on wide p >> n datasets and LCG low-bit correlation.
+  static inline double NextUniform30(Random* rng) {
+    return static_cast<double>(rng->NextFloat()) +
+           static_cast<double>(rng->NextFloat()) * (1.0 / 32768.0);
+  }
+
+  // Uniform sampling without replacement using 30-bit high-word draws (decorrelated even for
+  // small power-of-2 pool sizes like n=2 where Random::NextInt's LCG low bits alternate).
+  static void SampleUniformDecorrelated(int n, int k, Random* rng, std::vector<int>* out) {
+    out->clear();
+    if (k <= 0 || n <= 0) return;
+    if (k >= n) {
+      out->resize(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) (*out)[static_cast<size_t>(i)] = i;
+      return;
+    }
+    out->reserve(static_cast<size_t>(k));
+    if (k == 1) {
+      const int pos = std::min(n - 1, static_cast<int>(NextUniform30(rng) * static_cast<double>(n)));
+      out->push_back(pos);
+      return;
+    }
+    if (k * 2 <= n) {
+      if (k <= 16) {
+        for (int r = n - k; r < n; ++r) {
+          const int v = std::min(r, static_cast<int>(NextUniform30(rng) * static_cast<double>(r + 1)));
+          bool found = false;
+          for (int existing : *out) {
+            if (existing == v) {
+              found = true;
+              break;
+            }
+          }
+          out->push_back(found ? r : v);
+        }
+      } else {
+        std::unordered_set<int> chosen;
+        chosen.reserve(static_cast<size_t>(k) * 2);
+        for (int r = n - k; r < n; ++r) {
+          const int v = std::min(r, static_cast<int>(NextUniform30(rng) * static_cast<double>(r + 1)));
+          chosen.insert(chosen.count(v) > 0 ? r : v);
+        }
+        out->assign(chosen.begin(), chosen.end());
+      }
+      std::sort(out->begin(), out->end());
+    } else {
+      for (int i = 0; i < n && static_cast<int>(out->size()) < k; ++i) {
+        const double prob = static_cast<double>(k - static_cast<int>(out->size())) / static_cast<double>(n - i);
+        if (NextUniform30(rng) < prob) {
+          out->push_back(i);
+        }
+      }
+    }
+  }
+
+  // Sample k unique positions in [0, raw_pool.size()) using uniform or weighted CDF without O(p) scans.
+  // Precondition: when split_select_weights_ is non-empty, raw_pool contains only positive-weight features.
+  void SamplePositionsFromPool(const std::vector<int>& raw_pool,
+                               const std::vector<double>& cdf,
+                               double total_w,
+                               double max_w,
+                               int k,
+                               Random* rng,
+                               std::vector<int>* out_positions) const {
+    out_positions->clear();
     const int n = static_cast<int>(raw_pool.size());
     if (k <= 0 || n <= 0) return;
     if (k >= n) {
-      for (int raw : raw_pool) {
-        if (!split_select_weights_.empty() &&
-            !(split_select_weights_[static_cast<size_t>(raw)] > 0.0)) {
-          continue;
-        }
-        out_inner->push_back(train_data_->InnerFeatureIndex(raw));
-      }
+      out_positions->resize(static_cast<size_t>(n));
+      for (int i = 0; i < n; ++i) (*out_positions)[static_cast<size_t>(i)] = i;
       return;
     }
     if (split_select_weights_.empty()) {
-      const auto sampled = random_.Sample(n, k);
-      for (int idx : sampled) {
-        out_inner->push_back(train_data_->InnerFeatureIndex(raw_pool[static_cast<size_t>(idx)]));
-      }
+      SampleUniformDecorrelated(n, k, rng, out_positions);
       return;
     }
-    if (!(total_w > 0.0)) return;
-    // Fast O(k log n) CDF rejection sampling when k is small; exact Efraimidis-Spirakis fallback.
+    if (!(total_w > 0.0) || !(max_w > 0.0)) return;
+    // Fast O(k log n) CDF rejection sampling when k <= n / 4; for larger k (where rejection
+    // collisions and hash inserts dominate) or heavily skewed weights, use exact O(n) Efraimidis-Spirakis.
     std::unordered_set<int> chosen;
-    chosen.reserve(static_cast<size_t>(k) * 2);
-    const int max_draws = k * 8 + 32;
-    int draws = 0;
-    while (static_cast<int>(chosen.size()) < k && draws < max_draws) {
-      ++draws;
-      const double u = static_cast<double>(random_.NextFloat()) * total_w;
-      auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
-      int pos = (it == cdf.end()) ? (n - 1) : static_cast<int>(it - cdf.begin());
-      const int raw = raw_pool[static_cast<size_t>(pos)];
-      if (split_select_weights_[static_cast<size_t>(raw)] > 0.0) {
-        chosen.insert(raw);
+    if (k * 4 <= n) {
+      chosen.reserve(static_cast<size_t>(k) * 2);
+      const int max_draws = k * 8 + 32;
+      int draws = 0;
+      while (static_cast<int>(chosen.size()) < k && draws < max_draws) {
+        ++draws;
+        const double u = NextUniform30(rng) * total_w;
+        auto it = std::upper_bound(cdf.begin(), cdf.end(), u);
+        const int pos = (it == cdf.end()) ? (n - 1) : static_cast<int>(it - cdf.begin());
+        chosen.insert(pos);
       }
     }
     if (static_cast<int>(chosen.size()) < k) {
-      // Complete remaining slots deterministically via Efraimidis-Spirakis keys.
+      // Complete remaining slots deterministically via normalized Efraimidis-Spirakis keys.
       std::vector<std::pair<double, int>> keys;
-      keys.reserve(static_cast<size_t>(n));
-      for (int raw : raw_pool) {
-        if (chosen.count(raw) > 0) continue;
-        const double w = split_select_weights_[static_cast<size_t>(raw)];
-        if (!(w > 0.0)) continue;
-        const double u = std::max(1e-12, static_cast<double>(random_.NextFloat()));
-        keys.emplace_back(std::log(u) / w, raw);
+      keys.reserve(static_cast<size_t>(n - static_cast<int>(chosen.size())));
+      for (int i = 0; i < n; ++i) {
+        if (!chosen.empty() && chosen.count(i) > 0) continue;
+        const double w_norm = split_select_weights_[static_cast<size_t>(raw_pool[static_cast<size_t>(i)])] / max_w;
+        if (!(w_norm > 0.0)) continue;
+        const double u = std::max(1e-12, NextUniform30(rng));
+        keys.emplace_back(std::log(u) / w_norm, i);
       }
       const int rem = std::min<int>(k - static_cast<int>(chosen.size()),
                                     static_cast<int>(keys.size()));
       if (rem > 0) {
         std::nth_element(keys.begin(), keys.begin() + rem, keys.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+                         [](const auto& a, const auto& b) {
+                           return a.first > b.first || (a.first == b.first && a.second < b.second);
+                         });
+        if (chosen.empty()) {
+          out_positions->reserve(static_cast<size_t>(rem));
+          for (int i = 0; i < rem; ++i) out_positions->push_back(keys[static_cast<size_t>(i)].second);
+          std::sort(out_positions->begin(), out_positions->end());
+          return;
+        }
         for (int i = 0; i < rem; ++i) chosen.insert(keys[static_cast<size_t>(i)].second);
       }
     }
-    for (int raw : chosen) {
-      out_inner->push_back(train_data_->InnerFeatureIndex(raw));
+    out_positions->assign(chosen.begin(), chosen.end());
+    std::sort(out_positions->begin(), out_positions->end());
+  }
+
+  void DrawByTreeSample(Random* rng, std::vector<int>* out_valid_indices) const {
+    if (!has_custom_bynode_sampling()) {
+      *out_valid_indices = rng->Sample(
+          static_cast<int>(valid_feature_indices_.size()), used_cnt_bytree_);
+      return;
     }
+    out_valid_indices->clear();
+    std::vector<int> sampled_pos;
+    if (!feature_groups_.empty()) {
+      for (size_t g = 0; g < group_pool_raw_.size(); ++g) {
+        const auto& gp = group_pool_raw_[g];
+        if (gp.empty()) continue;
+        const int kg = GetCnt(gp.size(), fraction_bytree_);
+        SamplePositionsFromPool(gp, group_pool_cdf_[g], group_pool_total_w_[g],
+                                group_pool_max_w_[g], kg, rng, &sampled_pos);
+        const auto& gv = group_pool_valid_idx_[g];
+        for (const int pos : sampled_pos) {
+          out_valid_indices->push_back(gv[static_cast<size_t>(pos)]);
+        }
+      }
+    } else {
+      const int k_tree = GetCnt(sample_pool_raw_.size(), fraction_bytree_);
+      SamplePositionsFromPool(sample_pool_raw_, sample_pool_cdf_, sample_pool_total_w_,
+                              sample_pool_max_w_, k_tree, rng, &sampled_pos);
+      out_valid_indices->reserve(sampled_pos.size() + always_split_valid_idx_.size());
+      for (const int pos : sampled_pos) {
+        out_valid_indices->push_back(sample_pool_valid_idx_[static_cast<size_t>(pos)]);
+      }
+    }
+    out_valid_indices->insert(out_valid_indices->end(),
+                              always_split_valid_idx_.begin(),
+                              always_split_valid_idx_.end());
+    std::sort(out_valid_indices->begin(), out_valid_indices->end());
   }
 
   void GetByNodeFeatureListSlow(const Tree* tree, int leaf,
@@ -631,21 +848,39 @@ class ColSampler {
       }
     } else {
       // Custom bioinformatics sampling: always_split_variables + split_select_weights + feature_groups.
+      // When feature_fraction < 1 (need_reset_bytree_), draw from the tree's sampled pools (with
+      // always_split_variables already included in the tree's feature mask) so col-wise, row-wise,
+      // small-node search, and CUDA agree and every candidate feature has a fresh histogram.
       list_out->insert(list_out->end(), always_split_inner_.begin(), always_split_inner_.end());
+      std::vector<int> sampled_pos;
       if (!feature_groups_.empty()) {
-        for (size_t g = 0; g < group_pool_raw_.size(); ++g) {
-          const auto& gp = group_pool_raw_[g];
+        const auto& g_pools = need_reset_bytree_ ? tree_group_pool_raw_ : group_pool_raw_;
+        const auto& g_cdfs = need_reset_bytree_ ? tree_group_pool_cdf_ : group_pool_cdf_;
+        const auto& g_tot = need_reset_bytree_ ? tree_group_pool_total_w_ : group_pool_total_w_;
+        const auto& g_max = need_reset_bytree_ ? tree_group_pool_max_w_ : group_pool_max_w_;
+        for (size_t g = 0; g < g_pools.size(); ++g) {
+          const auto& gp = g_pools[g];
           if (gp.empty()) continue;
           const int kg = (fraction_bynode_ >= 1.0f)
                              ? static_cast<int>(gp.size())
                              : GetCnt(gp.size(), fraction_bynode_);
-          SampleFromPool(gp, group_pool_cdf_[g], group_pool_total_w_[g], kg, list_out);
+          SamplePositionsFromPool(gp, g_cdfs[g], g_tot[g], g_max[g], kg, &random_, &sampled_pos);
+          for (const int pos : sampled_pos) {
+            list_out->push_back(train_data_->InnerFeatureIndex(gp[static_cast<size_t>(pos)]));
+          }
         }
       } else {
+        const auto& pool = need_reset_bytree_ ? tree_sample_pool_raw_ : sample_pool_raw_;
+        const auto& cdf = need_reset_bytree_ ? tree_sample_pool_cdf_ : sample_pool_cdf_;
+        const double tot = need_reset_bytree_ ? tree_sample_pool_total_w_ : sample_pool_total_w_;
+        const double max_w = need_reset_bytree_ ? tree_sample_pool_max_w_ : sample_pool_max_w_;
         const int k = (fraction_bynode_ >= 1.0f)
-                          ? static_cast<int>(sample_pool_raw_.size())
-                          : GetCnt(sample_pool_raw_.size(), fraction_bynode_);
-        SampleFromPool(sample_pool_raw_, sample_pool_cdf_, sample_pool_total_w_, k, list_out);
+                          ? static_cast<int>(pool.size())
+                          : GetCnt(pool.size(), fraction_bynode_);
+        SamplePositionsFromPool(pool, cdf, tot, max_w, k, &random_, &sampled_pos);
+        for (const int pos : sampled_pos) {
+          list_out->push_back(train_data_->InnerFeatureIndex(pool[static_cast<size_t>(pos)]));
+        }
       }
     }
     std::sort(list_out->begin(), list_out->end());

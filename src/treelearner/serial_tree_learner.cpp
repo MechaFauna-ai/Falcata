@@ -905,11 +905,6 @@ void SerialTreeLearner::PrepareSmallNodeSearch() {
   if (!UseByNodeOnlyHistograms() && !histogram_pool_.caches_all_leaves()) {
     return;
   }
-  // custom node samples can hold features outside the tree's sample; whether those are searched depends on how the
-  // histogram path stores them
-  if (UseByNodeOnlyHistograms() && col_sampler_.has_custom_bynode_sampling() && col_sampler_.need_reset_bytree()) {
-    return;
-  }
   small_node_tree_rows_ = data_partition_->leaf_count(0);
   // reading a few rows of a sparse column walks the entries of all rows, also those outside the tree
   if (small_node_has_sparse_ && small_node_tree_rows_ < num_data_ / 16) {

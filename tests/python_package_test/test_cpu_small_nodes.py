@@ -148,6 +148,33 @@ def test_custom_node_sampling_with_feature_fraction():
     _assert_same_as_histograms(sparse.csr_matrix(X), y, params)
 
 
+def test_custom_node_sampling_small_nodes_sub_tree_sample(capsys):
+    # Verify the small-node row path runs and matches histograms bitwise when custom node
+    # sampling draws a strict subset of a tree's feature_fraction sample (30 features -> 9/tree -> 4/node).
+    rng = np.random.default_rng(19)
+    X = np.where(rng.random((120, 30)) < 0.2, rng.normal(size=(120, 30)), 0.0)
+    y = np.round(10.0 * (3.0 * X[:, 0] - 2.0 * X[:, 1] + X[:, 2]))
+    base = {
+        "objective": "regression",
+        "force_col_wise": True,
+        "num_leaves": 31,
+        "min_data_in_leaf": 2,
+        "min_sum_hessian_in_leaf": 0,
+        "boost_from_average": False,
+        "feature_fraction": 0.3,
+        "feature_fraction_bynode": 0.4,
+    }
+    for custom in [
+        {"split_select_weights": [1.0] * 30},
+        {"always_split_variables": [0]},
+        {"feature_groups": [0] * 15 + [1] * 15, "feature_group_weights": [2.0, 1.0]},
+    ]:
+        p = {**base, **custom}
+        _assert_same_as_histograms(sparse.csr_matrix(X), y, p, rounds=4)
+        assert _leaves_searched_from_rows(capsys, sparse.csr_matrix(X), y, p, rounds=4) > 0
+        assert _leaves_searched_from_rows(capsys, sparse.csr_matrix(X), y, {**p, **HISTOGRAM_PATH}, rounds=4) == 0
+
+
 @pytest.mark.parametrize("seed", range(10))
 def test_zero_as_missing_with_a_frequent_nonzero_value(seed):
     # the most frequent bin is not the zero bin: the sums of a left-to-right split then miss that bin's rows

@@ -97,6 +97,7 @@ class CUDAWideTreeLearner {
   int num_features_ = 0;
   bool is_constant_hessian_ = false;
   bool streaming_mode_ = false;
+  bool warned_host_bytree_sampling_ = false;
   uint32_t extra_trees_seed_counter_ = 0;
 
   // Bagging state (used_indices_ == nullptr means all [0..num_data_) rows).
