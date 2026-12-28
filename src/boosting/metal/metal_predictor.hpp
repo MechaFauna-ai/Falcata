@@ -33,6 +33,17 @@ class MetalPredictor {
                bool deterministic, const MetalEarlyStopConfig& early_stop,
                double* out_result);
 
+  void PredictLeaf(const void* data, int data_type, int32_t nrow, int32_t ncol,
+                   int is_row_major, int start_iteration, int num_iteration,
+                   int32_t* out_result);
+
+  void PredictMTLBuffer(void* in_mtl_buffer, int64_t in_byte_offset, int data_type,
+                        int32_t nrow, int32_t ncol, int is_row_major,
+                        int predict_type, int start_iteration, int num_iteration,
+                        bool deterministic, const MetalEarlyStopConfig& early_stop,
+                        void* out_mtl_buffer, int64_t out_byte_offset, int out_data_type,
+                        void* out_host_result);
+
   bool CanPredict(int predict_type, int num_iteration) const;
 
  private:

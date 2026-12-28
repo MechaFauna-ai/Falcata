@@ -1623,6 +1623,18 @@ if(BUILD_CPP_TEST)
         CUDA_ARCHITECTURES "${CUDA_ARCHS}"
     )
   endif()
+  if(USE_METAL)
+    target_sources(
+      testfalcata
+      PRIVATE
+        tests/cpp_tests/test_metal_buffer_predict.mm
+    )
+    set_source_files_properties(
+      tests/cpp_tests/test_metal_buffer_predict.mm
+      PROPERTIES
+        SKIP_PRECOMPILE_HEADERS ON
+    )
+  endif()
 endif()
 
 if(BUILD_CLI)

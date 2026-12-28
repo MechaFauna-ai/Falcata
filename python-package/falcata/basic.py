@@ -5063,6 +5063,12 @@ def _cuda_predictor_usable() -> bool:
 _METAL_PREDICTOR_USABLE: Optional[bool] = None
 
 
+def _is_mps_tensor(data: Any) -> bool:
+    """Return True if ``data`` is a PyTorch tensor residing on Apple Silicon MPS."""
+    dev = getattr(data, "device", None)
+    return dev is not None and getattr(dev, "type", None) == "mps"
+
+
 def _has_metal_predictor() -> bool:
     """Whether the native Metal predictor can run here: a Metal build and a Metal device (checked once)."""
     global _METAL_PREDICTOR_USABLE
@@ -7825,7 +7831,7 @@ class Booster:
                 return True
         return False
 
-    def _predict_device(
+    def _predict_device(  # noqa: PLR0911
         self,
         data: Any,
         device: Optional[str],
@@ -7841,11 +7847,48 @@ class Booster:
         """
         if device is not None and device not in ("cpu", "cuda", "gpu", "metal"):
             raise ValueError(f"device must be None, 'cpu', 'cuda', or 'metal', got {device!r}")
+        is_mps = _is_mps_tensor(data)
+        if is_mps:
+            if device == "cpu":
+                raise ValueError("device='cpu' cannot read an MPS tensor: copy it to the host first (.cpu())")
+            if device in ("cuda", "gpu"):
+                raise ValueError("device='cuda' cannot read an MPS tensor")
+            if self.is_composite:
+                raise FalcataError(
+                    "CompositeBoosting does not support MPS tensor input; copy to CPU (.cpu().numpy()) first."
+                )
+            return "metal"
         if self.is_composite:
-            if on_device or device in ("cuda", "gpu", "metal"):
+            if on_device or device in ("cuda", "gpu"):
                 raise FalcataError(
                     "CompositeBoosting does not support GPU prediction; pass device='cpu' or device=None."
                 )
+            if device == "metal":
+                return "metal"
+            early_stop = bool(kwargs.get("pred_early_stop", False))
+            if (
+                not early_stop
+                and predict_type in (_C_API_PREDICT_NORMAL, _C_API_PREDICT_RAW_SCORE)
+                and self._trained_on_metal()
+            ):
+                if isinstance(data, np.ndarray) and data.ndim == 2 and data.shape[0] > 0:
+                    comp_itemsize: Optional[int] = 8 if data.dtype == np.float64 else 4
+                    comp_nrow, comp_ncol = data.shape
+                elif isinstance(data, pd_DataFrame):
+                    comp_itemsize = _pandas_cuda_itemsize(data, self.pandas_categorical)
+                    comp_nrow, comp_ncol = data.shape if comp_itemsize is not None else (0, 0)
+                else:
+                    comp_itemsize = None
+                    comp_nrow, comp_ncol = 0, 0
+                if comp_itemsize is not None and self._auto_predict_on_metal_shape(
+                    nrow=comp_nrow,
+                    ncol=comp_ncol,
+                    in_itemsize=comp_itemsize,
+                    predict_type=predict_type,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                ):
+                    return "metal"
             return "cpu"
         if device == "cpu":
             if on_device:
@@ -8142,7 +8185,7 @@ class Booster:
             out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
         return out
 
-    def _metal_predict(
+    def _metal_predict(  # noqa: PLR0911
         self,
         *,
         data: Any,
@@ -8151,11 +8194,257 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
         deterministic: bool = False,
-    ) -> np.ndarray:
-        """Predict a dense 2-D numpy array with the native Apple Silicon Metal predictor."""
+    ) -> Any:
+        """Predict with the native Apple Silicon Metal predictor.
+
+        Supports dense 2-D NumPy arrays (and pandas DataFrames converted before dispatch),
+        SciPy CSR/CSC sparse matrices, Arrow/Polars tables, and PyTorch MPS tensors
+        (zero-copy GPU-to-GPU via ``FLC_BoosterPredictForMTLBuffer``).
+        """
+        if deterministic:
+            param_dict = dict(kwargs) if kwargs else {}
+            param_dict.setdefault("deterministic", True)
+            param_cstr = _c_str(_param_dict_to_str(param_dict))
+        elif kwargs:
+            param_cstr = _c_str(_param_dict_to_str(kwargs))
+        else:
+            param_cstr = _EMPTY_C_STR
+
+        def _resolve_out_width() -> Tuple[int, int, bool]:
+            if predict_type == _C_API_PREDICT_LEAF_INDEX:
+                num_class = self.num_model_per_iteration()
+                total = self.current_iteration()
+                remaining = total - min(max(start_iteration, 0), total)
+                eff_num_iter = min(num_iteration, remaining) if num_iteration > 0 else remaining
+                return num_class * eff_num_iter, eff_num_iter, (eff_num_iter == 0)
+            return self._predict_output_width(predict_type, start_iteration, num_iteration), num_iteration, False
+
+        width, eff_num_iteration, empty_leaf = _resolve_out_width()
+
+        if _is_mps_tensor(data):
+            import torch  # noqa: PLC0415
+
+            if predict_type == _C_API_PREDICT_INTERACTIONS:
+                raise FalcataError(
+                    "pred_interactions is not supported for PyTorch MPS tensors on Metal; "
+                    "copy to CPU (.cpu().numpy()) first."
+                )
+            if data.ndim != 2:
+                raise ValueError("Input MPS tensor must be 2 dimensional")
+            if data.dtype != torch.float32:
+                data = data.to(torch.float32)
+            if data.is_contiguous():
+                is_row_major = 1
+            elif data.t().is_contiguous():
+                is_row_major = 0
+            else:
+                data = data.contiguous()
+                is_row_major = 1
+            nrow, ncol = int(data.shape[0]), int(data.shape[1])
+            if empty_leaf:
+                return torch.empty((nrow, 0), dtype=torch.int32, device=data.device)
+            out_shape: Tuple[int, ...] = (
+                (nrow, width)
+                if (
+                    width != 1
+                    or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+                )
+                else (nrow,)
+            )
+            if predict_type == _C_API_PREDICT_LEAF_INDEX:
+                out_tensor = torch.empty(out_shape, dtype=torch.int32, device=data.device)
+                out_dtype_code = _C_API_DTYPE_INT32
+            else:
+                out_tensor = torch.empty(out_shape, dtype=torch.float32, device=data.device)
+                out_dtype_code = _C_API_DTYPE_FLOAT32
+            if nrow == 0:
+                if predict_type == _C_API_PREDICT_INTERACTIONS:
+                    return out_tensor.reshape(
+                        0, self.num_model_per_iteration(), self.num_feature() + 1, self.num_feature() + 1
+                    )
+                return out_tensor
+            torch.mps.synchronize()
+            in_mtl_ptr = int(data.untyped_storage().data_ptr())
+            in_byte_off = int(data.storage_offset()) * int(data.element_size())
+            out_mtl_ptr = int(out_tensor.untyped_storage().data_ptr())
+            out_byte_off = int(out_tensor.storage_offset()) * int(out_tensor.element_size())
+            out_len = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BoosterPredictForMTLBuffer(
+                    self._handle,
+                    ctypes.c_void_p(in_mtl_ptr),
+                    ctypes.c_int64(in_byte_off),
+                    ctypes.c_int(_C_API_DTYPE_FLOAT32),
+                    ctypes.c_int32(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int(is_row_major),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(eff_num_iteration),
+                    param_cstr,
+                    ctypes.c_void_p(out_mtl_ptr),
+                    ctypes.c_int64(out_byte_off),
+                    ctypes.c_int(out_dtype_code),
+                    ctypes.byref(out_len),
+                    None,
+                )
+            )
+            if out_len.value != nrow * width:
+                raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
+            if predict_type == _C_API_PREDICT_INTERACTIONS:
+                n_cls = self.num_model_per_iteration()
+                nf1 = self.num_feature() + 1
+                if n_cls == 1:
+                    return out_tensor.reshape(nrow, nf1, nf1)
+                return out_tensor.reshape(nrow, n_cls, nf1, nf1)
+            return out_tensor
+
+        if _is_scipy_csr(data):
+            csr = _canonical_sparse(data)
+            nrow = len(csr.indptr) - 1
+            ncol = csr.shape[1]
+            if empty_leaf:
+                return np.empty((nrow, 0), dtype=np.int32)
+            out_shape = (
+                (nrow, width)
+                if (
+                    width != 1
+                    or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+                )
+                else (nrow,)
+            )
+            indptr = np.ascontiguousarray(csr.indptr, dtype=np.int32 if csr.indptr.dtype == np.int32 else np.int64)
+            indices = np.ascontiguousarray(csr.indices, dtype=np.int32)
+            if csr.data.dtype not in (np.float32, np.float64):
+                vals = np.ascontiguousarray(
+                    csr.data, dtype=np.float64 if csr.data.dtype in (np.int64, np.uint64) else np.float32
+                )
+            else:
+                vals = np.ascontiguousarray(csr.data)
+            indptr_type = _C_API_DTYPE_INT32 if indptr.dtype == np.int32 else _C_API_DTYPE_INT64
+            data_type = _C_API_DTYPE_FLOAT32 if vals.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+            out = np.empty(out_shape, dtype=np.float64)
+            out_len = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BoosterPredictForCSRMetal(
+                    self._handle,
+                    ctypes.c_void_p(indptr.ctypes.data),
+                    ctypes.c_int(indptr_type),
+                    indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_void_p(vals.ctypes.data),
+                    ctypes.c_int(data_type),
+                    ctypes.c_int64(len(indptr)),
+                    ctypes.c_int64(len(vals)),
+                    ctypes.c_int64(ncol),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(eff_num_iteration),
+                    param_cstr,
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out.ctypes.data),
+                )
+            )
+            if out_len.value != nrow * width:
+                raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
+            if predict_type == _C_API_PREDICT_LEAF_INDEX:
+                return out.astype(np.int32)
+            if predict_type == _C_API_PREDICT_INTERACTIONS:
+                return _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
+            return out
+
+        if _is_scipy_csc(data):
+            csc = _canonical_sparse(data)
+            nrow, _ncol = csc.shape
+            if empty_leaf:
+                return np.empty((nrow, 0), dtype=np.int32)
+            out_shape = (
+                (nrow, width)
+                if (
+                    width != 1
+                    or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+                )
+                else (nrow,)
+            )
+            col_ptr = np.ascontiguousarray(csc.indptr, dtype=np.int32 if csc.indptr.dtype == np.int32 else np.int64)
+            row_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
+            if csc.data.dtype not in (np.float32, np.float64):
+                vals = np.ascontiguousarray(
+                    csc.data, dtype=np.float64 if csc.data.dtype in (np.int64, np.uint64) else np.float32
+                )
+            else:
+                vals = np.ascontiguousarray(csc.data)
+            col_ptr_type = _C_API_DTYPE_INT32 if col_ptr.dtype == np.int32 else _C_API_DTYPE_INT64
+            data_type = _C_API_DTYPE_FLOAT32 if vals.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+            out = np.empty(out_shape, dtype=np.float64)
+            out_len = ctypes.c_int64(0)
+            _safe_call(
+                _LIB.FLC_BoosterPredictForCSCMetal(
+                    self._handle,
+                    ctypes.c_void_p(col_ptr.ctypes.data),
+                    ctypes.c_int(col_ptr_type),
+                    row_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.c_void_p(vals.ctypes.data),
+                    ctypes.c_int(data_type),
+                    ctypes.c_int64(len(col_ptr)),
+                    ctypes.c_int64(len(vals)),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(eff_num_iteration),
+                    param_cstr,
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out.ctypes.data),
+                )
+            )
+            if out_len.value != nrow * width:
+                raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
+            if predict_type == _C_API_PREDICT_LEAF_INDEX:
+                return out.astype(np.int32)
+            if predict_type == _C_API_PREDICT_INTERACTIONS:
+                return _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
+            return out
+
+        if _is_arrow_dataframe(data):
+            shape = _arrow_dataframe_shape(data)
+            assert shape is not None
+            nrow = int(shape[0])
+            if empty_leaf:
+                return np.empty((nrow, 0), dtype=np.int32)
+            out_shape = (
+                (nrow, width)
+                if (
+                    width != 1
+                    or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+                )
+                else (nrow,)
+            )
+            out = np.empty(out_shape, dtype=np.float64)
+            out_len = ctypes.c_int64(0)
+            pycapsule = _export_arrow_c_stream(data)
+            _safe_call(
+                _LIB.FLC_BoosterPredictForArrowStreamMetal(
+                    self._handle,
+                    _extract_arrow_stream_capsule_pointer(pycapsule),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(eff_num_iteration),
+                    param_cstr,
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out.ctypes.data),
+                )
+            )
+            if out_len.value != nrow * width:
+                raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
+            if predict_type == _C_API_PREDICT_LEAF_INDEX:
+                return out.astype(np.int32)
+            if predict_type == _C_API_PREDICT_INTERACTIONS:
+                return _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
+            return out
+
         if not isinstance(data, np.ndarray):
             raise TypeError(
-                f"The Metal predictor takes a 2-D numpy array or pandas DataFrame, got {type(data).__name__}"
+                "The Metal predictor takes a 2-D numpy array, pandas/Arrow/Polars DataFrame, "
+                f"CSR/CSC sparse matrix, or PyTorch MPS tensor, got {type(data).__name__}"
             )
         if data.ndim != 2:
             raise ValueError("Input numpy.ndarray or list must be 2 dimensional")
@@ -8167,29 +8456,38 @@ class Booster:
         is_row_major = 1 if data.flags["C_CONTIGUOUS"] else 0
         ptr = data.ctypes.data
         dtype_code = _C_API_DTYPE_FLOAT32 if data.dtype == np.float32 else _C_API_DTYPE_FLOAT64
-        if predict_type == _C_API_PREDICT_LEAF_INDEX:
-            num_class = self.num_model_per_iteration()
-            total = self.current_iteration()
-            remaining = total - min(max(start_iteration, 0), total)
-            num_iteration = min(num_iteration, remaining) if num_iteration > 0 else remaining
-            width = num_class * num_iteration
-            if num_iteration == 0:
-                return np.empty((nrow, 0), dtype=np.int32)
-        else:
-            width = self._predict_output_width(predict_type, start_iteration, num_iteration)
-        out_shape: Tuple[int, ...] = (
-            (nrow, width) if (width != 1 or predict_type == _C_API_PREDICT_LEAF_INDEX) else (nrow,)
+        if empty_leaf:
+            return np.empty((nrow, 0), dtype=np.int32)
+        out_shape = (
+            (nrow, width)
+            if (
+                width != 1
+                or predict_type in (_C_API_PREDICT_LEAF_INDEX, _C_API_PREDICT_CONTRIB, _C_API_PREDICT_INTERACTIONS)
+            )
+            else (nrow,)
         )
-        out = np.empty(out_shape, dtype=np.float64)
         out_len = ctypes.c_int64(0)
-        if deterministic:
-            param_dict = dict(kwargs) if kwargs else {}
-            param_dict.setdefault("deterministic", True)
-            param_cstr = _c_str(_param_dict_to_str(param_dict))
-        elif kwargs:
-            param_cstr = _c_str(_param_dict_to_str(kwargs))
-        else:
-            param_cstr = _EMPTY_C_STR
+        if predict_type == _C_API_PREDICT_LEAF_INDEX:
+            out_i32 = np.empty(out_shape, dtype=np.int32)
+            _safe_call(
+                _LIB.FLC_BoosterPredictLeafForMatMetal(
+                    self._handle,
+                    ctypes.c_void_p(ptr),
+                    ctypes.c_int(dtype_code),
+                    ctypes.c_int32(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int(is_row_major),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(eff_num_iteration),
+                    param_cstr,
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out_i32.ctypes.data),
+                )
+            )
+            if out_len.value != nrow * width:
+                raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
+            return out_i32
+        out = np.empty(out_shape, dtype=np.float64)
         _safe_call(
             _LIB.FLC_BoosterPredictForMatMetal(
                 self._handle,
@@ -8200,7 +8498,7 @@ class Booster:
                 ctypes.c_int(is_row_major),
                 ctypes.c_int(predict_type),
                 ctypes.c_int(start_iteration),
-                ctypes.c_int(num_iteration),
+                ctypes.c_int(eff_num_iteration),
                 param_cstr,
                 ctypes.byref(out_len),
                 ctypes.c_void_p(out.ctypes.data),
@@ -8208,8 +8506,6 @@ class Booster:
         )
         if out_len.value != nrow * width:
             raise FalcataError(f"Metal predictor wrote {out_len.value} values, expected {nrow * width}")
-        if predict_type == _C_API_PREDICT_LEAF_INDEX:
-            return out.astype(np.int32)
         if predict_type == _C_API_PREDICT_INTERACTIONS:
             return _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
         return out
@@ -8763,7 +9059,7 @@ class Booster:
             if deterministic is None:
                 # device=None chose the GPU for a host array/DataFrame: the in-order sum, so that the result is the
                 # CPU predictor's bit for bit whichever predictor the cost rule picked
-                deterministic = device is None and cai is None
+                deterministic = device is None and cai is None and not _is_mps_tensor(data)
             if chosen == "cuda":
                 out: _FALCATA_PredictReturnType = self._cuda_predict(
                     data=data,
@@ -9858,6 +10154,8 @@ class Booster:
             )
         )
         bst = cls._from_handle(out_handle)
+        if (primary is not None and primary._trained_on_metal()) or secondary._trained_on_metal():
+            bst.params["device_type"] = "metal"
         if primary is not None:
             n_raw = bst.num_feature()
             p_names = primary.feature_name()[:n_raw]
@@ -9924,6 +10222,8 @@ class Booster:
             )
         )
         bst = cls._from_handle(out_handle)
+        if l1_strided._trained_on_metal() or l2_residual._trained_on_metal():
+            bst.params["device_type"] = "metal"
         if l1_strided.pandas_categorical is not None:
             bst.pandas_categorical = deepcopy(l1_strided.pandas_categorical)
         return bst
@@ -10148,6 +10448,12 @@ class Booster:
                 )
             )
         bst = cls._from_handle(out_handle)
+        if (
+            (primary is not None and primary._trained_on_metal())
+            or (linear is not None and linear._trained_on_metal())
+            or any(b._trained_on_metal() for b, *_ in log_list)
+        ):
+            bst.params["device_type"] = "metal"
         if ref_pcat is not None:
             bst.pandas_categorical = ref_pcat
         return bst
