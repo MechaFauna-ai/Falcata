@@ -105,7 +105,7 @@ def _zoo():
     yb = (y > 0).astype(float)
     yk = np.digitize(y, np.quantile(y, [0.25, 0.5, 0.75])).astype(float)
     Xc = _features(rng, n, 8, categorical=(1, 4))
-    yc = (Xc[:, 1] % 3) + np.nan_to_num(Xc[:, 0])
+    yc = np.nan_to_num(Xc[:, 1]) % 3 + np.nan_to_num(Xc[:, 0])
     models = {
         "regression": (_base(objective="regression"), X, y, {}),
         "regression_zero_missing": (_base(objective="regression", zero_as_missing=True), X, y, {}),
@@ -1419,7 +1419,7 @@ def test_cuda_treeshap_bit_identical_comprehensive():
     yb = (y > 0).astype(float)
     yk = np.digitize(y, np.quantile(y, [0.2, 0.4, 0.6, 0.8])).astype(float)
     Xc = _features(rng, n_train, 12, nan_frac=0.05, zero_frac=0.05, categorical=(1, 4, 7))
-    yc = (Xc[:, 1] % 5) - (Xc[:, 4] % 3) + np.nan_to_num(Xc[:, 0])
+    yc = np.nan_to_num(Xc[:, 1]) % 5 - np.nan_to_num(Xc[:, 4]) % 3 + np.nan_to_num(Xc[:, 0])
 
     cases = [
         (
@@ -1649,7 +1649,7 @@ def test_deterministic_compact_vs_non_compact_exact(tmp_path):
     y_train = np.nansum(X_train[:, :4], axis=1) + 0.1 * rng.normal(size=n_train)
     y_mc = np.digitize(y_train, np.quantile(y_train, [0.25, 0.5, 0.75])).astype(float)
     Xc_train = _features(rng, n_train, d, categorical=(1, 4))
-    yc_train = (Xc_train[:, 1] % 3) + np.nan_to_num(Xc_train[:, 0])
+    yc_train = np.nan_to_num(Xc_train[:, 1]) % 3 + np.nan_to_num(Xc_train[:, 0])
 
     model_specs = {
         "reg_fast_nan": (_base(objective="regression", num_leaves=31), X_train, y_train, {}, 18),
@@ -1846,7 +1846,7 @@ def test_pred_leaf_tiled_edge_cases():
 
     # 3. Categorical trees across edge row/tree counts and float32/float64
     Xc = _features(rng, 1000, 12, categorical=(1, 4, 7))
-    yc = (Xc[:, 1] % 5) + np.nan_to_num(Xc[:, 0])
+    yc = np.nan_to_num(Xc[:, 1]) % 5 + np.nan_to_num(Xc[:, 0])
     bst_cat = lgb.train(
         _base(objective="regression", max_cat_to_onehot=1, num_leaves=15),
         lgb.Dataset(Xc, yc, categorical_feature=[1, 4, 7]),

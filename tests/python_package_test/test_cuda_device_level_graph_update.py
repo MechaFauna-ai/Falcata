@@ -34,7 +34,7 @@ def _churn_data():
     rng = np.random.default_rng(2)
     X = (rng.integers(0, 1 << 20, size=(6000, 600)) % (2 + np.arange(600) % 62)).astype(np.float32)
     X[rng.random(X.shape) < 0.05] = np.nan
-    y = (X[:, :10].sum(axis=1) + rng.normal(size=len(X))).astype(np.float32)
+    y = (np.nansum(X[:, :10], axis=1) + rng.normal(size=len(X))).astype(np.float32)
     return X, y
 
 

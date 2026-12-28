@@ -49,7 +49,7 @@ if {levels}:
     X = rng.integers(0, {levels}, size=(n, p)).astype(np.float32)
 if {missing}:
     X[rng.random((n, p)) < 0.3] = np.nan
-y = (X[:, :8] @ rng.standard_normal(8) * 0.05 + rng.standard_normal(n)).astype(np.float32)
+y = (np.nan_to_num(X[:, :8]) @ rng.standard_normal(8) * 0.05 + rng.standard_normal(n)).astype(np.float32)
 w = (rng.gamma(2.0, 0.5, n) + 0.05).astype(np.float32) if {weighted} else None
 params = {{"objective": "regression", "device_type": "cuda", "seed": 3, "verbosity": {verbosity},
            "min_data_in_leaf": 25, "learning_rate": 0.1, **{params!r}}}
