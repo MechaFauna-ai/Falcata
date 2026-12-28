@@ -70,7 +70,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   modifiers on `binary`/focal/multiclass-OVA objectives, exact CPU/CUDA PR-AUC
   early stopping, exact 11-bit LSD radix ranking selectors, hybrid L2 residual
   stacking, and soft native C++/CUDA wall-clock `time_limit` budgeting.
-- Added `cross_fit_teacher` (`FLC_CrossFitTeacherTrain`), on CPU and CUDA: regression students on `X` from labels mixed
+- Added `cross_fit_teacher` (`FLC_CrossFitTeacherTrain`), on CPU, CUDA, and Metal: regression students on `X` from labels mixed
   with a teacher that also sees features measured for training rows only. The teachers are cross-fitted inside each outer
   fold, so the out-of-fold predictions of a fold do not depend on its own labels or training-only features.
 - `cross_fit_teacher` also takes extra examples without a label (`FLC_CrossFitTeacherTrainEx`). Each belongs to the fold

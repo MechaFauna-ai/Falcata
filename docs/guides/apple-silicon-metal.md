@@ -114,7 +114,7 @@ preds_exact = booster.predict(X_test, device="metal", deterministic=True)
 | **Categorical-Set Forests (`CatSetForest`)** | Native | GPU-native subset-membership histograms & scoring (`device="metal"` / `"auto"`). |
 | **Oblique Projections (`ObliquePool`)** | Native (`FLC_ObliqueTransformMetal`, `FLC_ObliqueTransformMetalRankGauss`, `FLC_ObliqueShouldUseMetal`) | `auto` routes via `FLC_ObliqueShouldUseMetal` based on `nrow * ncol * n_proj`. |
 | **Exact Tomek Links (`find_tomek_links`, `find_tomek_links_cv`)** | Native (`device="metal"` / C API `device_type=3`) | Exact tiled 1-NN pairwise squared Euclidean distance (`#pragma METAL fp contract(off)`), bit-identical to CPU; `auto` routes to Metal for $N \ge 2{,}000$. |
-| **Cross-fitted teachers (`cross_fit_teacher`)** | Training only (not yet tested on Metal) | No `auto`: teacher and student each train on the `device_type` in their own parameters, through the ordinary training path. Predictions between the fits run on the CPU. |
+| **Cross-fitted teachers (`cross_fit_teacher`)** | Training only | No `auto`: teacher and student each train on the `device_type` in their own parameters, through the ordinary training path. Predictions between the fits run on the CPU. |
 
 ### Inference & Prediction Features
 
