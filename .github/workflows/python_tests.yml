@@ -64,7 +64,8 @@ jobs:
         shell: bash
         run: |
           python -m pip install \
-            cloudpickle graphviz matplotlib pandas psutil pyarrow pytest pytest-timeout scikit-learn scipy shap
+            cloudpickle "dask[array,dataframe,distributed]" graphviz matplotlib pandas \
+            psutil pyarrow pytest pytest-timeout scikit-learn scipy shap
           # graphviz the Python binding renders by shelling out to `dot`; without
           # the executable the plot-rendering tests skip instead of running.
           sudo apt-get update

@@ -441,107 +441,115 @@ def train(
                 updated_feature_views.append(updated_view)
 
     # construct booster
+    booster: Optional[Booster] = None
     try:
-        booster = Booster(params=params, train_set=train_set)
-        if row_mult is not None:
-            booster.set_row_mult(row_mult)
-        if reduced_feature_views:
-            booster.set_feature_views(reduced_feature_views)
-        if is_valid_contain_train:
-            booster.set_train_data_name(train_data_name)
-        for valid_set, name_valid_set in zip(reduced_valid_sets, name_valid_sets, strict=True):
-            booster.add_valid(valid_set, name_valid_set)
-    finally:
-        train_set._reverse_update_params()
-        for valid_set in reduced_valid_sets:
-            valid_set._reverse_update_params()
-        for view_set in updated_feature_views:
-            view_set._reverse_update_params()
-    booster.best_iteration = 0
+        try:
+            booster = Booster(params=params, train_set=train_set)
+            if row_mult is not None:
+                booster.set_row_mult(row_mult)
+            if reduced_feature_views:
+                booster.set_feature_views(reduced_feature_views)
+            if is_valid_contain_train:
+                booster.set_train_data_name(train_data_name)
+            for valid_set, name_valid_set in zip(reduced_valid_sets, name_valid_sets, strict=True):
+                booster.add_valid(valid_set, name_valid_set)
+        finally:
+            train_set._reverse_update_params()
+            for valid_set in reduced_valid_sets:
+                valid_set._reverse_update_params()
+            for view_set in updated_feature_views:
+                view_set._reverse_update_params()
+        booster.best_iteration = 0
 
-    if eval_freq < 1:
-        raise ValueError(f"eval_freq must be >= 1, got {eval_freq}")
+        if eval_freq < 1:
+            raise ValueError(f"eval_freq must be >= 1, got {eval_freq}")
 
-    # start training
-    fast_eval_result = _try_cpp_train_loop(
-        booster=booster,
-        params=params,
-        init_iteration=init_iteration,
-        num_boost_round=num_boost_round,
-        has_valid_sets=(valid_sets is not None) and (is_valid_contain_train or len(reduced_valid_sets) > 0),
-        is_valid_contain_train=is_valid_contain_train,
-        fobj=fobj,
-        feval=feval,
-        callbacks_before_iter=callbacks_before_iter,
-        callbacks_after_iter=callbacks_after_iter,
-        eval_freq=eval_freq,
-    )
-    if fast_eval_result is not None:
-        evaluation_result_list = fast_eval_result
-    else:
-        end_iteration = init_iteration + num_boost_round
-        for i in range(init_iteration, init_iteration + num_boost_round):
-            for cb in callbacks_before_iter:
-                cb(
-                    callback.CallbackEnv(
-                        model=booster,
-                        params=params,
-                        iteration=i,
-                        begin_iteration=init_iteration,
-                        end_iteration=init_iteration + num_boost_round,
-                        evaluation_result_list=None,
-                    )
-                )
-
-            booster.update(fobj=fobj)
-            if _oob_finished([booster]):
-                end_iteration = i + 1  # the last iteration: evaluated and reported as such
-
-            evaluation_result_list = []
-            # check evaluation result. With eval_freq > 1 most iterations skip
-            # this entirely and leave the list empty; the final iteration always
-            # evaluates so the reported best score reflects the finished model.
-            is_eval_iteration = eval_freq <= 1 or (i - init_iteration + 1) % eval_freq == 0 or i == end_iteration - 1
-            if valid_sets is not None and is_eval_iteration:
-                if is_valid_contain_train:
-                    evaluation_result_list.extend(booster.eval_train(feval))
-                evaluation_result_list.extend(booster.eval_valid(feval))
-            try:
-                for cb in callbacks_after_iter:
+        # start training
+        fast_eval_result = _try_cpp_train_loop(
+            booster=booster,
+            params=params,
+            init_iteration=init_iteration,
+            num_boost_round=num_boost_round,
+            has_valid_sets=(valid_sets is not None) and (is_valid_contain_train or len(reduced_valid_sets) > 0),
+            is_valid_contain_train=is_valid_contain_train,
+            fobj=fobj,
+            feval=feval,
+            callbacks_before_iter=callbacks_before_iter,
+            callbacks_after_iter=callbacks_after_iter,
+            eval_freq=eval_freq,
+        )
+        if fast_eval_result is not None:
+            evaluation_result_list = fast_eval_result
+        else:
+            end_iteration = init_iteration + num_boost_round
+            for i in range(init_iteration, init_iteration + num_boost_round):
+                for cb in callbacks_before_iter:
                     cb(
                         callback.CallbackEnv(
                             model=booster,
                             params=params,
                             iteration=i,
                             begin_iteration=init_iteration,
-                            end_iteration=end_iteration,
-                            evaluation_result_list=evaluation_result_list,
+                            end_iteration=init_iteration + num_boost_round,
+                            evaluation_result_list=None,
                         )
                     )
-            except callback.EarlyStopException as earlyStopException:
-                booster.best_iteration = earlyStopException.best_iteration + 1
-                # eval results from cv() have a 5th element with the standard deviation of metrics,
-                # which is not needed for early stopping
-                evaluation_result_list = [item[:4] for item in earlyStopException.best_score]
-                break
-            if i == end_iteration - 1:
-                break
-    booster.best_score = defaultdict(OrderedDict)
-    for dataset_name, metric_name, metric_value, _ in evaluation_result_list:
-        booster.best_score[dataset_name][metric_name] = metric_value
-    if not keep_training_booster:
-        booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
-    else:
-        _rollback_nesterov_to_best(booster, params)
-    if compression is not None:
-        from .compressor import compress as _compress  # noqa: PLC0415
 
-        comp_kw = dict(compression_kwargs or {})
-        canon = compression.strip().lower().replace("_", "-")
-        if canon in ("dynamic", "auto") and "X_sample" not in comp_kw and _dynamic_x_sample is not None:
-            comp_kw["X_sample"] = _dynamic_x_sample
-        return _compress(booster, method=compression, **comp_kw)
-    return booster
+                booster.update(fobj=fobj)
+                if _oob_finished([booster]):
+                    end_iteration = i + 1  # the last iteration: evaluated and reported as such
+
+                evaluation_result_list = []
+                # check evaluation result. With eval_freq > 1 most iterations skip
+                # this entirely and leave the list empty; the final iteration always
+                # evaluates so the reported best score reflects the finished model.
+                is_eval_iteration = (
+                    eval_freq <= 1 or (i - init_iteration + 1) % eval_freq == 0 or i == end_iteration - 1
+                )
+                if valid_sets is not None and is_eval_iteration:
+                    if is_valid_contain_train:
+                        evaluation_result_list.extend(booster.eval_train(feval))
+                    evaluation_result_list.extend(booster.eval_valid(feval))
+                try:
+                    for cb in callbacks_after_iter:
+                        cb(
+                            callback.CallbackEnv(
+                                model=booster,
+                                params=params,
+                                iteration=i,
+                                begin_iteration=init_iteration,
+                                end_iteration=end_iteration,
+                                evaluation_result_list=evaluation_result_list,
+                            )
+                        )
+                except callback.EarlyStopException as earlyStopException:
+                    booster.best_iteration = earlyStopException.best_iteration + 1
+                    # eval results from cv() have a 5th element with the standard deviation of metrics,
+                    # which is not needed for early stopping
+                    evaluation_result_list = [item[:4] for item in earlyStopException.best_score]
+                    break
+                if i == end_iteration - 1:
+                    break
+        booster.best_score = defaultdict(OrderedDict)
+        for dataset_name, metric_name, metric_value, _ in evaluation_result_list:
+            booster.best_score[dataset_name][metric_name] = metric_value
+        if not keep_training_booster:
+            booster._clone_in_place(start_iteration=0, num_iteration=booster.best_iteration).free_dataset()
+        else:
+            _rollback_nesterov_to_best(booster, params)
+        if compression is not None:
+            from .compressor import compress as _compress  # noqa: PLC0415
+
+            comp_kw = dict(compression_kwargs or {})
+            canon = compression.strip().lower().replace("_", "-")
+            if canon in ("dynamic", "auto") and "X_sample" not in comp_kw and _dynamic_x_sample is not None:
+                comp_kw["X_sample"] = _dynamic_x_sample
+            return _compress(booster, method=compression, **comp_kw)
+        return booster
+    except BaseException:
+        if booster is not None and booster._network:
+            booster.free_network()
+        raise
 
 
 def _classify_fast_callbacks(

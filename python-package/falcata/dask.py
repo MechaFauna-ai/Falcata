@@ -230,6 +230,9 @@ def _merge_worker_classes(class_arrays: List[np.ndarray]) -> np.ndarray:
 
 def _raise_first_cause(client: "distributed.Client", futures: List["distributed.Future"]) -> None:
     """Raise the error of the worker that failed first, if the others only report their lost connection to it."""
+    from concurrent.futures import CancelledError as ConcurrentCancelledError  # noqa: PLC0415
+
+    from dask.distributed import CancelledError as DaskCancelledError  # noqa: PLC0415
     from dask.distributed import TimeoutError as DaskTimeoutError  # noqa: PLC0415
     from dask.distributed import wait  # noqa: PLC0415
 
@@ -237,8 +240,8 @@ def _raise_first_cause(client: "distributed.Client", futures: List["distributed.
         # wait() uses the default client, which may be another one
         with client.as_current():
             wait(futures, timeout=10)
-    except DaskTimeoutError:
-        # a worker that still waits for a connection has no error to report yet
+    except (DaskTimeoutError, DaskCancelledError, ConcurrentCancelledError):
+        # a worker that still waits for a connection or was cancelled should not hide an errored peer
         pass
     for future in futures:
         if future.status == "error":
@@ -247,9 +250,13 @@ def _raise_first_cause(client: "distributed.Client", futures: List["distributed.
                 future.result()
 
 
-def _count_rows_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[int, int]:
-    """Count the rows of the features and of the labels of one worker."""
-    return sum(part["data"].shape[0] for part in list_of_parts), sum(part["label"].shape[0] for part in list_of_parts)
+def _count_rows_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[int, int, int]:
+    """Count the rows of the features and labels of one worker and its minimum trainable row count."""
+    num_data = sum(part["data"].shape[0] for part in list_of_parts)
+    num_label = sum(part["label"].shape[0] for part in list_of_parts)
+    # FalcataModel.fit() enforces ensure_min_samples=2 for non-DataFrame inputs (NumPy / scipy sparse)
+    min_rows = 1 if isinstance(list_of_parts[0]["data"], pd_DataFrame) else 2
+    return num_data, num_label, min_rows
 
 
 def _check_workers_have_rows(*, client: "distributed.Client", worker_map: Dict[str, List[Any]]) -> None:
@@ -260,15 +267,22 @@ def _check_workers_have_rows(*, client: "distributed.Client", worker_map: Dict[s
             for worker, parts in worker_map.items()
         ]
     )
-    for worker, (num_data, num_label) in zip(worker_map, counts, strict=True):
+    for worker, (num_data, num_label, _) in zip(worker_map, counts, strict=True):
         if num_data != num_label:
             raise ValueError(f"Worker {worker} received {num_data} rows of training data, but {num_label} labels.")
-    if not any(num_data for num_data, _ in counts):
+    if not any(num_data for num_data, _, _ in counts):
         raise ValueError("Input data must not be empty.")
-    empty_workers = [worker for worker, (num_data, _) in zip(worker_map, counts, strict=True) if num_data == 0]
+    empty_workers = [worker for worker, (num_data, _, _) in zip(worker_map, counts, strict=True) if num_data == 0]
     if empty_workers:
         raise ValueError(
             f"Worker(s) {empty_workers} received no training rows; repartition the training data before fitting."
+        )
+    too_few_workers = [
+        worker for worker, (num_data, _, min_rows) in zip(worker_map, counts, strict=True) if num_data < min_rows
+    ]
+    if too_few_workers:
+        raise ValueError(
+            f"Worker(s) {too_few_workers} received fewer than 2 training rows; repartition the training data before fitting."
         )
 
 
@@ -1051,11 +1065,12 @@ def _predict_part(
     pred_leaf: bool,
     pred_contrib: bool,
     empty_shape: Tuple[int, ...] = (),
+    empty_dtype: Any = np.float64,
     **kwargs: Any,
 ) -> _DaskPart:
     result: _DaskPart
     if part.shape[0] == 0:
-        result = np.empty((0, *empty_shape))
+        result = np.empty((0, *empty_shape), dtype=empty_dtype)
     elif pred_proba:
         result = model.predict_proba(
             part,
@@ -1235,8 +1250,35 @@ def _predict(
 
             return out_arrays
 
-        if kwargs.get("pred_interactions") and data.numblocks[1] > 1:
-            data = data.rechunk({1: -1})  # a block needs all features
+        if kwargs.get("pred_interactions"):
+            if pred_leaf or pred_contrib:
+                raise ValueError("pred_interactions cannot be combined with pred_leaf or pred_contrib")
+            if kwargs.get("offset") is not None or kwargs.get("exposure") is not None:
+                raise ValueError(
+                    "offset/exposure cannot be combined with pred_leaf, pred_contrib, or pred_interactions."
+                )
+            if data.numblocks[1] > 1:
+                data = data.rechunk({1: -1})  # a block needs all features
+            num_outputs = model.booster_.num_model_per_iteration()
+            stride = model.n_features_ + 1
+            trailing_shape: Tuple[int, ...] = (stride, stride) if num_outputs == 1 else (num_outputs, stride, stride)
+            predict_fn = partial(
+                _predict_part,
+                model=model,
+                raw_score=raw_score,
+                pred_proba=pred_proba,
+                pred_leaf=pred_leaf,
+                pred_contrib=pred_contrib,
+                empty_shape=trailing_shape,
+                empty_dtype=np.float64,
+                **kwargs,
+            )
+            return data.map_blocks(
+                predict_fn,
+                chunks=(data.chunks[0], *trailing_shape),
+                new_axis=list(range(2, 1 + len(trailing_shape))),
+                meta=np.empty((0, *trailing_shape), dtype=np.float64),
+            )
         data_row = client.compute(data[[0]]).result()
         predict_fn = partial(
             _predict_part,
@@ -1248,13 +1290,14 @@ def _predict(
             **kwargs,
         )
         pred_row = predict_fn(data_row)  # type: ignore[misc]
-        chunks: Tuple[int, ...] = (data.chunks[0],)
+        chunks: Tuple[Any, ...] = (data.chunks[0],)
         map_blocks_kwargs: Dict[str, Any] = {}
         if len(pred_row.shape) > 1:
             chunks += pred_row.shape[1:]
-            if len(pred_row.shape) > 2:  # pred_interactions=True
+            if isinstance(pred_row, np.ndarray):
+                predict_fn = partial(predict_fn, empty_shape=pred_row.shape[1:], empty_dtype=pred_row.dtype)
+            if len(pred_row.shape) > 2:
                 map_blocks_kwargs["new_axis"] = list(range(2, len(pred_row.shape)))
-                predict_fn = partial(predict_fn, empty_shape=pred_row.shape[1:])
         else:
             map_blocks_kwargs["drop_axis"] = 1
         return data.map_blocks(
@@ -1692,7 +1735,9 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
         if any(values is not None for values in (offset, exposure, eval_offset, eval_exposure)):
             raise ValueError(
                 "DaskFalcataRegressor.fit() does not support offset and exposure. "
-                "init_score and eval_init_score are the closest replacement, but with them boost_from_average has no effect."
+                "Use init_score / eval_init_score instead (with log(exposure) for exposure); "
+                "note that boost_from_average has no effect with init_score and predict() does not add it back "
+                "(pass scalar offset or exposure to predict() if needed)."
             )
         self._lgb_dask_fit(
             model_factory=FalcataRegressor,

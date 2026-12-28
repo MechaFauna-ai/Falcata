@@ -5681,48 +5681,53 @@ class Booster:
                     listen_time_out=params.get("time_out", 120),
                     num_machines=params["num_machines"],
                 )
-            # construct booster object
-            train_set.construct()
-            # copy the parameters from train_set
-            params.update(_strip_strict_keys(train_set.get_params()))
-            params_str = _param_dict_to_str(params)
-            self.__init_predictor = train_set._predictor
-            if self.__init_predictor is None:
+            try:
+                # construct booster object
+                train_set.construct()
+                # copy the parameters from train_set
+                params.update(_strip_strict_keys(train_set.get_params()))
+                params_str = _param_dict_to_str(params)
+                self.__init_predictor = train_set._predictor
+                if self.__init_predictor is None:
+                    _safe_call(
+                        _LIB.FLC_BoosterCreate(
+                            train_set._handle,
+                            _c_str(params_str),
+                            ctypes.byref(self._handle),
+                        )
+                    )
+                else:
+                    _safe_call(
+                        _LIB.FLC_BoosterCreateContinued(
+                            train_set._handle,
+                            self.__init_predictor._handle,
+                            _c_str(params_str),
+                            ctypes.byref(self._handle),
+                        )
+                    )
+                # save reference to data
+                self.train_set = train_set
+                self.valid_sets: List[Dataset] = []
+                self.name_valid_sets: List[str] = []
+                self.__num_dataset = 1
+                out_num_class = ctypes.c_int(0)
                 _safe_call(
-                    _LIB.FLC_BoosterCreate(
-                        train_set._handle,
-                        _c_str(params_str),
-                        ctypes.byref(self._handle),
+                    _LIB.FLC_BoosterGetNumClasses(
+                        self._handle,
+                        ctypes.byref(out_num_class),
                     )
                 )
-            else:
-                _safe_call(
-                    _LIB.FLC_BoosterCreateContinued(
-                        train_set._handle,
-                        self.__init_predictor._handle,
-                        _c_str(params_str),
-                        ctypes.byref(self._handle),
-                    )
-                )
-            # save reference to data
-            self.train_set = train_set
-            self.valid_sets: List[Dataset] = []
-            self.name_valid_sets: List[str] = []
-            self.__num_dataset = 1
-            out_num_class = ctypes.c_int(0)
-            _safe_call(
-                _LIB.FLC_BoosterGetNumClasses(
-                    self._handle,
-                    ctypes.byref(out_num_class),
-                )
-            )
-            self.__num_class = out_num_class.value
-            # buffer for inner predict
-            self.__inner_predict_buffer: List[Optional[np.ndarray]] = [None]
-            self.__is_predicted_cur_iter = [False]
-            self.__get_eval_info()
-            self.pandas_categorical = train_set.pandas_categorical
-            self.train_set_version = train_set.version
+                self.__num_class = out_num_class.value
+                # buffer for inner predict
+                self.__inner_predict_buffer: List[Optional[np.ndarray]] = [None]
+                self.__is_predicted_cur_iter = [False]
+                self.__get_eval_info()
+                self.pandas_categorical = train_set.pandas_categorical
+                self.train_set_version = train_set.version
+            except BaseException:
+                if self._network:
+                    self.free_network()
+                raise
         elif model_file is not None:
             # Prediction task. Sniff the magic rather than trusting the
             # extension: a renamed model still loads.

@@ -1964,6 +1964,14 @@ def test_predict_interactions_like_the_local_model(n_classes, cluster):
         # features in two blocks, and a block without rows
         dX_split = da.from_array(X, chunks=((200, 0, 400), (2, 2)))
         np.testing.assert_allclose(model.predict(dX_split, pred_interactions=True).compute(), expected)
+        # unknown row chunk sizes (e.g. ddf.values or boolean-filtered Dask Array)
+        dX_unknown = dd.from_dask_array(dX).values
+        np.testing.assert_allclose(model.predict(dX_unknown, pred_interactions=True).compute(), expected)
+        mask = dX[:, 0] > -10.0
+        np.testing.assert_allclose(model.predict(dX[mask], pred_interactions=True).compute(), expected)
+        # empty block in 2-D predict_proba preserves shape and dtype
+        dX_empty_block = da.from_array(X, chunks=((200, 0, 400), 4))
+        np.testing.assert_allclose(model.predict_proba(dX_empty_block).compute(), model.to_local().predict_proba(X))
         with pytest.raises(ValueError, match="Dask Array"):
             model.predict(dd.from_dask_array(dX), pred_interactions=True)
 
@@ -1973,3 +1981,52 @@ def test_regressor_refuses_an_offset_in_fit(name):
     y = da.ones(10, chunks=5)
     with pytest.raises(ValueError, match="init_score"):
         lgb.DaskFalcataRegressor().fit(da.ones((10, 2), chunks=(5, 2)), y, **{name: [y] if "eval" in name else y})
+
+
+def test_single_row_array_worker_is_refused_before_training(cluster):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(101, 3))
+    y = X[:, 0]
+    with Client(cluster) as client:
+        workers = list(client.scheduler_info(n_workers=-1)["workers"])[:2]
+        fx = [client.scatter(X[:100], workers=[workers[0]]), client.scatter(X[100:], workers=[workers[1]])]
+        fy = [client.scatter(y[:100], workers=[workers[0]]), client.scatter(y[100:], workers=[workers[1]])]
+        wait(fx + fy)
+        dX = da.concatenate(
+            [da.from_delayed(f, shape=(n, 3), dtype=X.dtype) for f, n in zip(fx, (100, 1), strict=True)], axis=0
+        )
+        dy = da.concatenate(
+            [da.from_delayed(f, shape=(n,), dtype=y.dtype) for f, n in zip(fy, (100, 1), strict=True)], axis=0
+        )
+        with pytest.raises(ValueError, match="fewer than 2 training rows"):
+            lgb.DaskFalcataRegressor(client=client, n_estimators=2, time_out=10, verbose=-1).fit(dX, dy)
+
+
+def test_failed_single_worker_fit_releases_network_refcount(monkeypatch):
+    from falcata import basic  # noqa: PLC0415
+
+    monkeypatch.setattr(basic._NETWORK_LOCAL, "state", basic._NetworkState(), raising=False)
+    state = basic._get_network_state()
+    X = np.arange(40.0).reshape(20, 2)
+    y = np.full(20, -1.0)
+    with pytest.raises(lgb.basic.FalcataError, match="negative"):
+        lgb.FalcataRegressor(
+            objective="poisson",
+            n_estimators=2,
+            machines="127.0.0.1:12400",
+            num_machines=1,
+            local_listen_port=12400,
+            verbose=-1,
+        ).fit(X, y)
+    assert state.refcount == 0
+
+
+def test_first_cause_survives_cancelled_peer_future(cluster):
+    lost = lgb.basic.FalcataError("Socket recv error: rank 1 closed the connection")
+    with Client(cluster) as client:
+        f_lost = client.submit(_raises_after, 0, lost, pure=False)
+        f_real = client.submit(_raises_after, 0.2, KeyError("root error"), pure=False)
+        f_cancel = client.submit(_raises_after, 5, RuntimeError("slow"), pure=False)
+        client.cancel(f_cancel)
+        with pytest.raises(KeyError, match="root error"):
+            lgb.dask._raise_first_cause(client, [f_lost, f_real, f_cancel])
