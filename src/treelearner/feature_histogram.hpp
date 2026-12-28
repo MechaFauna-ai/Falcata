@@ -38,6 +38,7 @@
 #endif
 
 #if defined(_MSC_VER)
+#include <intrin.h>
 #define FALCATA_FH_RESTRICT __restrict
 #elif defined(__GNUC__) || defined(__clang__)
 #define FALCATA_FH_RESTRICT __restrict__
@@ -102,6 +103,12 @@ class FeatureHistogram {
     meta_ = meta;
     data_ = data;
     ResetFunc();
+  }
+
+  /*! \brief Init for FindBestThresholdOccupied only: leaves the full-scan function unset */
+  void InitOccupied(hist_t* data, const FeatureMetainfo* meta) {
+    meta_ = meta;
+    data_ = data;
   }
 
   void ResetFunc() {
@@ -201,6 +208,49 @@ class FeatureHistogram {
     find_best_threshold_fun_(this, sum_gradient, sum_hessian + 2 * kEpsilon,
                              num_data, constraints, parent_output, output);
     output->gain *= meta_->penalty;
+  }
+
+  /*!
+   * \brief FindBestThreshold for a numerical feature, visiting only occupied bins (without extra_trees and monotone
+   *        constraints). Same result as FindBestThreshold when the skipped bins are zero and min_data_in_leaf >= 1.
+   * \param occupied One bit per bin (not shifted by the offset), set where the histogram may be nonzero
+   * \param only_splittable Stop at the first admissible split: sets is_splittable() but not the best split
+   */
+  void FindBestThresholdOccupied(double sum_gradient, double sum_hessian, data_size_t num_data, double parent_output,
+                                 const uint64_t* occupied, bool only_splittable, SplitInfo* output);
+
+  /*! \brief Index of the lowest set bit; bits must not be 0 */
+  static int LowestBit(uint64_t bits) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long index;  // NOLINT(runtime/int)
+    _BitScanForward64(&index, bits);
+    return static_cast<int>(index);
+#elif defined(_MSC_VER)
+    int index = 0;
+    for (; (bits & 1) == 0; bits >>= 1) {
+      ++index;
+    }
+    return index;
+#else
+    return __builtin_ctzll(bits);
+#endif
+  }
+
+  /*! \brief Index of the highest set bit; bits must not be 0 */
+  static int HighestBit(uint64_t bits) {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+    unsigned long index;  // NOLINT(runtime/int)
+    _BitScanReverse64(&index, bits);
+    return static_cast<int>(index);
+#elif defined(_MSC_VER)
+    int index = 0;
+    while ((bits >>= 1) != 0) {
+      ++index;
+    }
+    return index;
+#else
+    return 63 - __builtin_clzll(bits);
+#endif
   }
 
   void FindBestThresholdLocalImputation(double sum_gradient, double sum_hessian,
@@ -879,13 +929,50 @@ class FeatureHistogram {
         sum_gradients, sum_hessians, l1, l2, output);
   }
 
+  /*! \brief Which bins a threshold scan visits */
+  enum class BinScan { kAll, kOccupied, kOccupiedUntilSplittable };
+
+  /*! \brief The highest occupied bin <= bin, or -1 */
+  static int PrevOccupiedBin(const uint64_t* occupied, int bin) {
+    if (bin < 0) {
+      return -1;
+    }
+    int word = bin >> 6;
+    uint64_t bits = occupied[word] & (~uint64_t{0} >> (63 - (bin & 63)));
+    while (bits == 0) {
+      if (--word < 0) {
+        return -1;
+      }
+      bits = occupied[word];
+    }
+    return word * 64 + HighestBit(bits);
+  }
+
+  /*! \brief The lowest occupied bin >= bin, or num_bin */
+  static int NextOccupiedBin(const uint64_t* occupied, int bin, int num_bin) {
+    if (bin >= num_bin) {
+      return num_bin;
+    }
+    const int num_words = (num_bin + 63) >> 6;
+    int word = bin >> 6;
+    uint64_t bits = occupied[word] & (~uint64_t{0} << (bin & 63));
+    while (bits == 0) {
+      if (++word >= num_words) {
+        return num_bin;
+      }
+      bits = occupied[word];
+    }
+    return word * 64 + LowestBit(bits);
+  }
+
   template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT, bool USE_SMOOTHING,
-            bool REVERSE, bool SKIP_DEFAULT_BIN, bool NA_AS_MISSING>
+            bool REVERSE, bool SKIP_DEFAULT_BIN, bool NA_AS_MISSING, BinScan SCAN = BinScan::kAll>
   void FindBestThresholdSequentially(double sum_gradient, double sum_hessian,
                                      data_size_t num_data,
                                      const FeatureConstraint* constraints,
                                      double min_gain_shift, SplitInfo* output,
-                                     int rand_threshold, double parent_output) {
+                                     int rand_threshold, double parent_output,
+                                     [[maybe_unused]] const uint64_t* occupied = nullptr) {
     const Config* config = meta_->config;
     const data_size_t min_data_in_leaf = config->min_data_in_leaf;
     const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
@@ -916,6 +1003,17 @@ class FeatureHistogram {
       constraints->InitCumulativeConstraints(REVERSE);
     }
 
+    // the first position to visit at or after t, in scan order
+    [[maybe_unused]] const auto visit = [&](int t) {
+      if constexpr (SCAN == BinScan::kAll) {
+        return t;
+      } else if constexpr (REVERSE) {
+        return PrevOccupiedBin(occupied, t + offset) - offset;
+      } else {
+        return NextOccupiedBin(occupied, t + offset, num_bin) - offset;
+      }
+    };
+
     if (REVERSE) {
       double sum_right_gradient = 0.0f;
       double sum_right_hessian = kEpsilon;
@@ -925,7 +1023,7 @@ class FeatureHistogram {
       const int t_end = 1 - offset;
 
       // from right to left, and we don't need data in bin0
-      for (; t >= t_end; --t) {
+      for (t = visit(t); t >= t_end; t = visit(t - 1)) {
         // need to skip default bin
         if (SKIP_DEFAULT_BIN) {
           if ((t + offset) == default_bin) {
@@ -979,6 +1077,10 @@ class FeatureHistogram {
         }
 
         // mark as able to be split
+        if constexpr (SCAN == BinScan::kOccupiedUntilSplittable) {
+          is_splittable_ = true;
+          return;
+        }
         found_split = true;
         // better split point
         if (current_gain > best_gain) {
@@ -1011,7 +1113,7 @@ class FeatureHistogram {
           sum_left_gradient = sum_gradient;
           sum_left_hessian = sum_hessian - kEpsilon;
           left_count = num_data;
-          for (int i = 0; i < num_bin - offset; ++i) {
+          for (int i = visit(0); i < num_bin - offset; i = visit(i + 1)) {
             const auto grad = GET_GRAD(data, i);
             const auto hess = GET_HESS(data, i);
             data_size_t cnt =
@@ -1024,7 +1126,8 @@ class FeatureHistogram {
         }
       }
 
-      for (; t <= t_end; ++t) {
+      // t = -1 is the threshold before the first stored bin
+      for (t = t < 0 ? t : visit(t); t <= t_end; t = visit(t + 1)) {
         if (SKIP_DEFAULT_BIN) {
           if ((t + offset) == default_bin) {
             continue;
@@ -1075,6 +1178,10 @@ class FeatureHistogram {
         }
 
         // mark as able to be split
+        if constexpr (SCAN == BinScan::kOccupiedUntilSplittable) {
+          is_splittable_ = true;
+          return;
+        }
         found_split = true;
         // better split point
         if (current_gain > best_gain) {
@@ -1132,6 +1239,17 @@ class FeatureHistogram {
       FeatureHistogram* self, double sum_gradient, double sum_hessian,
       data_size_t num_data, const FeatureConstraint* constraints,
       double parent_output, SplitInfo* output);
+
+  template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
+            bool USE_SMOOTHING, int MISSING_MODE, BinScan SCAN>
+  void ScanNumerical(double sum_gradient, double sum_hessian,
+                     data_size_t num_data, const FeatureConstraint* constraints,
+                     double parent_output, const uint64_t* occupied,
+                     SplitInfo* output);
+
+  template <bool USE_L1, bool USE_MAX_OUTPUT, bool USE_SMOOTHING, BinScan SCAN>
+  void ScanOccupied(double sum_gradient, double sum_hessian, data_size_t num_data, double parent_output,
+                    const uint64_t* occupied, SplitInfo* output);
 
   template <bool USE_RAND, bool USE_MC, bool USE_L1, bool USE_MAX_OUTPUT,
             bool USE_SMOOTHING>
@@ -1240,9 +1358,13 @@ class HistogramPool {
     }
   }
 
+  /*!
+   * \param on_demand Allocate an entry when Get first returns it rather than here, for learners that expect to use few
+   *        of them (SmallNodeSearch). Only effective while every leaf has its own entry.
+   */
   void DynamicChangeSize(const Dataset* train_data, int num_total_bin,
                         const std::vector<uint32_t>& offsets, const Config* config,
-                        int cache_size, int total_size) {
+                        int cache_size, int total_size, bool on_demand = false) {
     if (feature_metas_.empty()) {
       SetFeatureInfo<true, true>(train_data, config, &feature_metas_);
       uint64_t bin_cnt_over_features = 0;
@@ -1259,15 +1381,16 @@ class HistogramPool {
       pool_.resize(cache_size);
       data_.resize(cache_size);
     }
+    num_features_ = train_data->num_features();
+    num_total_bin_ = num_total_bin;
+    offsets_ = offsets;
 
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-    for (int i = old_cache_size; i < cache_size; ++i) {
+    for (int i = on_demand && is_enough_ ? cache_size : (is_enough_ ? old_cache_size : 0); i < cache_size; ++i) {
       OMP_LOOP_EX_BEGIN();
-      pool_[i].reset(new FeatureHistogram[train_data->num_features()]);
-      data_[i].resize(num_total_bin * 2);
-      for (int j = 0; j < train_data->num_features(); ++j) {
-        pool_[i][j].Init(data_[i].data() + offsets[j] * 2, &feature_metas_[j]);
+      if (pool_[i] == nullptr) {
+        AllocateEntry(i);
       }
       OMP_LOOP_EX_END();
     }
@@ -1281,7 +1404,7 @@ class HistogramPool {
    *        construction wrote past them (heap-buffer-overflow) and the feature histograms read misplaced bins.
    */
   void ReLayout(const Dataset* train_data, int num_total_bin, const std::vector<uint32_t>& offsets,
-                const Config* config) {
+                const Config* config, bool on_demand = false) {
     const int cache_size = static_cast<int>(pool_.size());
     if (cache_size == 0) {
       return;
@@ -1289,7 +1412,7 @@ class HistogramPool {
     const int total_size = total_size_;
     pool_.clear();
     data_.clear();
-    DynamicChangeSize(train_data, num_total_bin, offsets, config, cache_size, total_size);
+    DynamicChangeSize(train_data, num_total_bin, offsets, config, cache_size, total_size, on_demand);
   }
 
   void ResetConfig(const Dataset* train_data, const Config* config) {
@@ -1320,8 +1443,9 @@ class HistogramPool {
         old_config->max_delta_step != config->max_delta_step ||
         old_config->path_smooth != config->path_smooth) {
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
-      for (int i = 0; i < cache_size_; ++i) {
-        for (int j = 0; j < train_data->num_features(); ++j) {
+      // (also entries a smaller cache_size_ leaves unused for now: Get does not set them up again)
+      for (int i = 0; i < static_cast<int>(pool_.size()); ++i) {
+        for (int j = 0; pool_[i] != nullptr && j < train_data->num_features(); ++j) {
           pool_[i][j].ResetFunc();
         }
       }
@@ -1347,6 +1471,9 @@ class HistogramPool {
    */
   bool Get(int idx, FeatureHistogram** out) {
     if (is_enough_) {
+      if (pool_[idx] == nullptr) {
+        AllocateEntry(idx);
+      }
       *out = pool_[idx].get();
       return true;
     } else if (mapper_[idx] >= 0) {
@@ -1378,6 +1505,7 @@ class HistogramPool {
   void Move(int src_idx, int dst_idx) {
     if (is_enough_) {
       std::swap(pool_[src_idx], pool_[dst_idx]);
+      std::swap(data_[src_idx], data_[dst_idx]);
       return;
     }
     if (mapper_[src_idx] < 0) {
@@ -1406,12 +1534,30 @@ class HistogramPool {
 
   int cache_size() const { return cache_size_; }
 
+  /*! \brief Whether every leaf keeps its own histograms, so a parent's are always available */
+  bool caches_all_leaves() const { return is_enough_; }
+
+  /*! \brief Per inner feature; empty before the first DynamicChangeSize */
+  const std::vector<FeatureMetainfo>& feature_metas() const { return feature_metas_; }
+
  private:
+  void AllocateEntry(int i) {
+    pool_[i].reset(new FeatureHistogram[num_features_]);
+    data_[i].resize(static_cast<size_t>(num_total_bin_) * 2);
+    for (int j = 0; j < num_features_; ++j) {
+      pool_[i][j].Init(data_[i].data() + offsets_[j] * 2, &feature_metas_[j]);
+    }
+  }
+
   std::vector<std::unique_ptr<FeatureHistogram[]>> pool_;
   std::vector<
       std::vector<hist_t, Common::AlignmentAllocator<hist_t, kAlignedSize>>>
       data_;
   std::vector<FeatureMetainfo> feature_metas_;
+  /*! \brief Layout of an entry */
+  int num_features_ = 0;
+  int num_total_bin_ = 0;
+  std::vector<uint32_t> offsets_;
   int cache_size_;
   int total_size_;
   bool is_enough_ = false;

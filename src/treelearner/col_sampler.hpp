@@ -125,6 +125,11 @@ class ColSampler {
     return inner_group_gain_weight_[static_cast<size_t>(inner_feat)];
   }
 
+  /*! \brief Whether the features of a node can differ from the tree's */
+  bool samples_by_node() const {
+    return fraction_bynode_ < 1.0f || !interaction_constraints_.empty() || has_custom_bynode_sampling();
+  }
+
   // O(mtry) per-node feature list sampling without O(num_features) mask allocation or zero-fill.
   // Writes sorted unique inner feature indices to list_out (and optionally populates mask_out if non-null).
   void GetByNodeFeatureList(const Tree* tree, int leaf,
