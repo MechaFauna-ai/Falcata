@@ -847,6 +847,7 @@ set(
       src/catset/catset_forest.cpp
       src/boosting/hurdle_reconcile.cpp
       src/conformal/conformal.cpp
+      src/evaluation/group_bootstrap.cpp
       src/io/config_auto.cpp
       src/io/config.cpp
       src/io/bio_packed_io.cpp
@@ -1013,6 +1014,7 @@ set(
       src/isolation/cuda/cuda_isolation_forest.cu
       src/fit_many/cuda/cuda_fit_many.cu
       src/many_target/cuda/cuda_many_target.cu
+      src/evaluation/cuda/cuda_group_bootstrap.cu
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
       src/ranger/cuda/cuda_ranger_forest.cu
@@ -1128,6 +1130,7 @@ set(
     src/c_api_catset.cpp
     src/c_api_conformal.cpp
     src/c_api_hurdle.cpp
+    src/c_api_evaluation.cpp
     src/c_api_ibug.cpp
     src/c_api_ebm.cpp
     src/c_api_fpga.cpp
@@ -1531,6 +1534,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_text_reader.cpp
       tests/cpp_tests/test_conformal.cpp
       tests/cpp_tests/test_hurdle_reconcile.cpp
+      tests/cpp_tests/test_group_bootstrap.cpp
       tests/cpp_tests/test_ibug.cpp
       tests/cpp_tests/test_ebm.cpp
       tests/cpp_tests/test_survival_forest.cpp

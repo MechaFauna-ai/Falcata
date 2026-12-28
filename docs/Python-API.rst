@@ -23,6 +23,8 @@ Training API
     train
     cv
     many_target_importance
+    paired_group_bootstrap
+    PairedBootstrapResult
 
 Scikit-learn API
 ----------------
