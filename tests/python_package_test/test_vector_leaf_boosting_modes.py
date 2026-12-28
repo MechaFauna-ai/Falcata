@@ -12,6 +12,8 @@ import pytest
 
 import falcata as lgb
 
+from .test_vector_leaf_regularization import _node_features, _root_key
+
 _CUDA = pytest.param(
     "cuda",
     marks=pytest.mark.skipif(
@@ -165,6 +167,30 @@ def test_forest_keeps_trees_without_a_split(objective, device):
         ]
         np.testing.assert_allclose(outputs, np.hstack([rounds(model) for model in scalar]), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(booster.predict(X), np.tile(outputs.mean(axis=0), (len(X), 1)), rtol=1e-6, atol=1e-6)
+
+
+@DEVICES
+def test_empty_bags_of_a_forest_use_no_feature_sample(device):
+    """A node's feature draw depends on the number of trees trained before; both devices leave out empty bags."""
+    rng = np.random.default_rng(0)
+    X = rng.permuted(np.tile(np.arange(12.0), (6, 1)).T, axis=0)
+    Y = rng.normal(size=(12, 2)) * 10
+    params = _params(device, 2, boosting="rf", bagging_freq=1, bagging_fraction=0.12, feature_fraction_bynode=0.17)
+    params.update(num_leaves=2, min_data_in_leaf=1, min_sum_hessian_in_leaf=0, feature_fraction_seed=2)
+    booster = lgb.train(params, lgb.Dataset(X, Y, params={"min_data_in_bin": 1}), 60)
+    trained = 0
+    found, expected = [], []
+    for i, tree in enumerate(booster.dump_model()["tree_info"]):
+        output = booster.predict(X[:1], start_iteration=i, num_iteration=1)[0]
+        if tree["num_leaves"] == 1 and np.allclose(output, Y.mean(axis=0), atol=1e-4):
+            continue  # no row in the bag: the averages, without a call of the learner
+        if tree["num_leaves"] == 2:
+            found.append(tree["tree_structure"]["split_feature"])
+            expected.extend(_node_features(2, _root_key(trained), 6, 0.17))  # one feature of six
+        trained += 1
+    assert trained < 58
+    assert len(found) > 10
+    assert found == expected
 
 
 @DEVICES
