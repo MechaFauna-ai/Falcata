@@ -338,6 +338,90 @@ def test_empty_bags_use_up_no_samples(device, batched):
     assert max(possible) < len(trees)
 
 
+def _update(booster, grown, kept):
+    """One update. grown counts the trees grown so far; kept holds the kept iterations' tree indices, None = stopped."""
+    active = booster.oob_stop_iterations() == 0
+    iterations = booster.current_iteration()
+    booster.update()
+    if booster.current_iteration() > iterations:
+        kept.append([grown + int(active[:c].sum()) if active[c] else None for c in range(len(active))])
+    return grown + int(active.sum())
+
+
+def check_stopped_outputs(params, X, y, updates=30):
+    """Outputs that stop early (oob_early_stopping_window) grow no trees and use up no samples."""
+    classes = params["num_class"]
+    reference = Reference(
+        params["feature_fraction_seed"],
+        X.shape[1],
+        params.get("feature_fraction", 1.0),
+        params["feature_fraction_bylevel"],
+        params.get("feature_fraction_bynode", 1.0),
+        num_trees=400,
+    )
+    data = flc.Dataset(X, y, params=params, free_raw_data=False)
+    booster = flc.Booster(params, data)
+    grown, kept = 0, []
+    for _ in range(updates):
+        grown = _update(booster, grown, kept)
+    # a tree that was rolled back has used up its sample
+    booster.rollback_one_iter()
+    kept.pop()
+    for _ in range(3):
+        grown = _update(booster, grown, kept)
+    trees = booster.dump_model()["tree_info"]
+    assert len(trees) == len(kept) * classes
+    assert all(trees[i]["num_leaves"] == 1 for i in range(len(trees)) if kept[i // classes][i % classes] is None)
+    _check_model(booster, reference, tree_index=lambda i: kept[i // classes][i % classes])
+
+    # training that continues from a model starts counting anew, also where outputs stop again
+    more = flc.train(params, data, 15, init_model=flc.Booster(model_str=booster.model_to_string()))
+    first = len(kept)
+    stops = [stop or 10**6 for stop in more.oob_stop_iterations()]
+    grown = 0
+    for iteration in range(first, more.num_trees() // classes):
+        kept.append([None] * classes)
+        for c in range(classes):
+            if iteration < stops[c]:
+                kept[-1][c] = grown
+                grown += 1
+    _check_model(more, reference, tree_index=lambda i: kept[i // classes][i % classes])
+    return kept
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("objective", ["multi_regression", "multi_label"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},
+        {"trees_per_gradient": 4},  # CUDA grows rounds ahead, and drops them when an output stops
+        {"trees_per_gradient": 4, "feature_fraction": 0.7, "feature_fraction_bynode": 0.5},
+        {"use_quantized_grad": True, "max_depth": 4},
+    ],
+    ids=["plain", "grown_ahead", "grown_ahead_all_fractions", "quantized"],
+)
+def test_outputs_that_stop_early_use_up_no_samples(device, objective, extra):
+    rng = np.random.default_rng(3)
+    X = rng.standard_normal((800, NUM_FEATURES))
+    # the first output is noise and stops at once, the last one trains to the end
+    y = X.sum(axis=1)[:, None] * np.array([0.0, 0.1, 1.0]) + rng.standard_normal((800, 3))
+    params = {
+        **BASE,
+        "objective": objective,
+        "num_class": 3,
+        "device_type": device,
+        "num_leaves": 15,
+        "bagging_freq": 1,
+        "bagging_fraction": 0.7,
+        "oob_early_stopping_window": 5,
+        "feature_fraction_bylevel": 0.5,
+        **extra,
+    }
+    kept = check_stopped_outputs(params, X, (y > 0).astype(np.float64) if objective == "multi_label" else y)
+    assert any(None in row and row[-1] is not None for row in kept)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("bynode", [0.1, 1.0])
 def test_wide_node_histograms(device, bynode):
