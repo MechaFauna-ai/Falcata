@@ -23,6 +23,9 @@ from .compat import (
     PANDAS_INSTALLED,
     SKLEARN_INSTALLED,
     FalcataNotFittedError,
+    _FalcataAssertAllFinite,
+    _FalcataCheckClassificationTargets,
+    _FalcataLabelEncoder,
     _is_scipy_spmatrix,
     concat,
     pd_DataFrame,
@@ -196,6 +199,51 @@ def _pad_eval_names(
     return lgbm_model
 
 
+def _find_classes_part(list_of_parts: List[Dict[str, _DaskPart]]) -> Tuple[np.ndarray, List[np.ndarray]]:
+    """Find the distinct training labels of one worker, and those of each of its evaluation sets."""
+    label = _concat([part["label"] for part in list_of_parts])
+    classes = np.empty(0)
+    if label.shape[0] > 0:
+        _FalcataAssertAllFinite(label)
+        _FalcataCheckClassificationTargets(label)
+        classes = _FalcataLabelEncoder().fit(np.ravel(label) if isinstance(label, np.ndarray) else label).classes_
+    eval_chunks: Dict[int, List[_DaskPart]] = defaultdict(list)
+    for part in list_of_parts:
+        for i, eval_set in enumerate(part.get("eval_set", [])):
+            if eval_set is not _DatasetNames.TRAINSET:
+                eval_chunks[i].extend(y for y in eval_set[1] if y is not None and y.shape[0] > 0)
+    eval_labels = []
+    for chunks in eval_chunks.values():
+        if chunks:
+            eval_label = _concat(chunks)
+            _FalcataAssertAllFinite(eval_label)
+            eval_labels.append(np.unique(np.ravel(eval_label)))
+    return classes, eval_labels
+
+
+def _find_classes(
+    *,
+    client: "distributed.Client",
+    worker_map: Dict[str, List[Any]],
+) -> np.ndarray:
+    """Find the classes of the whole training data. Only distinct labels leave the workers.
+
+    Labels that a worker would refuse are refused here, before the workers start to wait for each other.
+    """
+    found = client.gather(
+        [
+            client.submit(_find_classes_part, list_of_parts, workers=[worker], allow_other_workers=False, pure=False)
+            for worker, list_of_parts in worker_map.items()
+        ]
+    )
+    model = FalcataClassifier()
+    model._le = _FalcataLabelEncoder().fit(np.concatenate([classes for classes, _ in found if classes.size]))
+    for _, eval_labels in found:
+        for labels in eval_labels:
+            model._encode_eval_labels(labels)
+    return model._le.classes_
+
+
 def _train_part(
     *,
     params: Dict[str, Any],
@@ -207,6 +255,7 @@ def _train_part(
     return_model: bool,
     time_out: int,
     remote_socket: _RemoteSocket,
+    all_classes: Optional[np.ndarray] = None,
     **kwargs: Any,
 ) -> Optional[FalcataModel]:
     network_params = {
@@ -344,9 +393,8 @@ def _train_part(
         local_eval_y = tuple(y for _, y in local_eval_set)
 
     model = model_factory(**params)
-    if isinstance(model, FalcataClassifier):
-        # this worker's rows may lack a class that its evaluation rows have
-        model._encodes_eval_labels = False
+    if all_classes is not None:
+        model._all_classes = all_classes  # type: ignore[attr-defined]
     if remote_socket is not None:
         remote_socket.release()
     try:
@@ -380,7 +428,7 @@ def _train_part(
             )
 
     finally:
-        model.__dict__.pop("_encodes_eval_labels", None)
+        model.__dict__.pop("_all_classes", None)
         if getattr(model, "fitted_", False):
             model.booster_.free_network()
 
@@ -774,6 +822,10 @@ def _train(
         kwargs["eval_metric"] = eval_metric
     if eval_at:
         kwargs["eval_at"] = eval_at
+
+    if issubclass(model_factory, FalcataClassifier) and not params.get("soft_labels", False):
+        # every worker has to give a class the same number, whichever classes its own rows have
+        kwargs["all_classes"] = _find_classes(client=client, worker_map=worker_map)
 
     master_worker = next(iter(worker_map))
     worker_ncores = client.ncores()

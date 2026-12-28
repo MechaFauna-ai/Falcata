@@ -149,3 +149,5 @@ dask_preds = model.predict(X)
 local_model = model.to_local()
 local_model.booster_.save_model("dask_model.falb")
 ```
+
+`DaskFalcataClassifier` finds the classes over all workers before training, so a worker may lack rows of a class. Only the distinct labels are sent to the client. Shuffle data that is sorted by the label or by a feature: the bin boundaries of a feature come from the rows of one worker, so sorted partitions cost accuracy.
