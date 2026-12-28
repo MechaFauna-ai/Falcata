@@ -188,15 +188,17 @@ formula `-G / (H + lambda_l2)` becomes unsafe when confident classification
 predictions have tiny curvature. Additional floating-point precision does not
 make that step appropriate.
 
-Falcata now defaults to `max_delta_step=-1` (automatic). For non-quantized binary, softmax
+Falcata now defaults to `max_delta_step=-1` (automatic). For binary, softmax
 multiclass and one-vs-all classification with GBDT (including GOSS) or DART,
 it bounds the learned score update in constant-leaf trees to one unit, scaled by `sigmoid` for binary
 and OVA. The initial class-prior offset is excluded. Existing constrained
 leaf-output and split-gain math applies the policy on CPU and CUDA; partial
 learning-rate resets recompute the raw cap, and model serialization preserves
 the automatic policy. Fitted linear leaf predictions are not bounded by this constant-output limit.
-Quantized training, regression, custom objectives and random forests remain
-unconstrained. Explicit `0` restores historical behavior; positive values keep
+Regression, custom objectives, random forests and quantized multi-target
+vector-leaf training remain unconstrained. Quantized classification joined the
+automatic limit after 1.4.0: without it, a rare-class multiclass case reached
+leaf values of 5,000 to 14,000 where full precision stayed near 9. Explicit `0` restores historical behavior; positive values keep
 their existing manual raw-output-cap meaning.
 
 Single-seed validation on the cached stratified splits, 500 rounds, learning
@@ -214,7 +216,7 @@ the release candidate's 20-seed ranges are in
 These are stability checks, not a replacement for the repeated performance
 sweep above. Large steps can be reduced and more rounds may be needed; this
 bounded update does not guarantee monotonically decreasing loss. It changes
-non-quantized classification models and can change split ties even when the cap is inactive.
+classification models and can change split ties even when the cap is inactive.
 
 The [broader stability report](blog/falcata-1.1/stability.md) extends this
 single-seed check to 66 guarded CPU configurations plus eight tiny-leaf seed cases

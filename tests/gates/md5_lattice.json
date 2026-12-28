@@ -21,8 +21,8 @@
    "metric_name": "rmse"
   },
   "categorical-mc/quant-bagged": {
-   "md5": "2c0a3af0e5280dba7301be33566d4429",
-   "metric": 0.263751,
+   "md5": "e28e1c144c9e9b7ae0f12f866caf9b25",
+   "metric": 0.267528,
    "metric_name": "mlogloss"
   },
   "categorical/nonquant": {
@@ -178,8 +178,8 @@
    "metric_name": "rmse"
   },
   "graph-w/quant": {
-   "md5": "5199f8213e2c3f5098b550208ddd9d05",
-   "metric": 0.73955,
+   "md5": "33e1ac0dfb639874629c0bcf4f87c58c",
+   "metric": 0.739593,
    "metric_name": "mlogloss"
   },
   "graph/nonquant": {
@@ -208,23 +208,23 @@
    "metric_name": "mlogloss"
   },
   "graph12/quant": {
-   "md5": "864550515874c8852178d4fa3579fe2c",
-   "metric": 1.008945,
+   "md5": "b976d47b4959cb75bd2bc5ff1415576b",
+   "metric": 1.014848,
    "metric_name": "mlogloss"
   },
   "graph24/quant": {
-   "md5": "cbbf27da9ecfd8165bac22462f960371",
-   "metric": 1.402183,
+   "md5": "3a313d0d74b4faa2a634d88a805e7c35",
+   "metric": 1.340249,
    "metric_name": "mlogloss"
   },
   "graph40/quant": {
-   "md5": "c45af26ab05c8c65d03559c708ba3d95",
-   "metric": 1.83078,
+   "md5": "3421c8fdcb7e387f4ec63feffdaeb175",
+   "metric": 1.676496,
    "metric_name": "mlogloss"
   },
   "imbalanced-w/quant": {
-   "md5": "8ce0b4df763312f5417b042f1690e365",
-   "metric": 0.963419,
+   "md5": "8a2c36b354e830ed73e8b227bb220d7f",
+   "metric": 0.980901,
    "metric_name": "auc"
   },
   "imbalanced/fixedpoint": {
@@ -242,13 +242,13 @@
    "metric_name": "auc"
   },
   "imbalanced/posweight": {
-   "md5": "4a2d27f978547e5bb5047eed7853898b",
-   "metric": 0.888046,
+   "md5": "38bca123f446af228b62fe230b910048",
+   "metric": 0.974076,
    "metric_name": "auc"
   },
   "imbalanced/quant": {
-   "md5": "966358cd405ca04acd0fe90656781bc8",
-   "metric": 0.961106,
+   "md5": "0d2055647817df1f11292b4b134ac943",
+   "metric": 0.968004,
    "metric_name": "auc"
   },
   "imbalanced/rf-bagged": {
@@ -257,13 +257,13 @@
    "metric_name": "auc"
   },
   "imbalanced/sigmoid03": {
-   "md5": "0d13ed1e907059af75cabe73ddabbfed",
-   "metric": 0.961106,
+   "md5": "f0dc76b6d037cc4be3e4daa5d8cfc9e5",
+   "metric": 0.968004,
    "metric_name": "auc"
   },
   "imbalanced/unbalance": {
-   "md5": "335431acbc518189e4b243925b4690de",
-   "metric": 0.948448,
+   "md5": "f8502617f4d5a8c3a5b069a8873bc9df",
+   "metric": 0.956283,
    "metric_name": "auc"
   },
   "int8odd/quant": {
@@ -357,13 +357,13 @@
    "metric_name": "rmse"
   },
   "rare-mc-b/fixedpoint-deep": {
-   "md5": "049c777e22119ec2ef6d5549e2f06b7e",
-   "metric": 0.458682,
+   "md5": "84d4c7611ec462962dc2feded9f5923d",
+   "metric": 0.450909,
    "metric_name": "mlogloss"
   },
   "rare-mc-c/fixedpoint-deep": {
-   "md5": "1d244e0b8dc0ea38e8e4f64ddc53df8c",
-   "metric": 0.495432,
+   "md5": "79aabc53a79a4689bb0208b5b2edf4f9",
+   "metric": 0.475748,
    "metric_name": "mlogloss"
   },
   "route/r01-depth13": {
@@ -407,8 +407,8 @@
    "metric_name": "rmse"
   },
   "route/r06b-cat-mc": {
-   "md5": "76db4a58745c183a8c11a4d161c6a8f1",
-   "metric": 0.340239,
+   "md5": "3711b82138711c5cccba5d72ad96be7e",
+   "metric": 0.3461,
    "metric_name": "mlogloss"
   },
   "route/r06c-cat-unbounded": {
@@ -727,8 +727,8 @@
    "metric_name": "rmse"
   },
   "sparse-mc/quant-deep": {
-   "md5": "013bde1d7c06085d9d5c544f7fdb9bb7",
-   "metric": 0.079057,
+   "md5": "d692321a76ad4501f6478cf4115a8c33",
+   "metric": 0.079252,
    "metric_name": "mlogloss"
   },
   "tinygrad/fixedpoint": {

@@ -5,6 +5,16 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
+## [Unreleased]
+
+- **Models change:** quantized binary and multiclass training now gets the
+  automatic `max_delta_step` limit (`1 / learning_rate`, divided by `sigmoid`
+  for binary and one-vs-all) that full-precision training already had. Without
+  it, leaf values could run far too large on multiclass data with very rare
+  classes. Quantized multi-target vector-leaf training stays unlimited.
+  `max_delta_step=0` restores the previous behaviour. Training can be up to
+  about 2.3% slower (measured on CUDA, 7 classes, stochastic mode).
+
 ## [1.5.0] - 2026-12-24
 
 - Fixed: two identical CUDA ensemble fits could give different models. The

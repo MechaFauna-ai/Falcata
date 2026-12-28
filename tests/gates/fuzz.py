@@ -222,7 +222,7 @@ p = {"objective": spec["objective"], "num_leaves": spec["num_leaves"],
      "device_type": device, "seed": 42, "verbose": -1, "metric": "None", "num_threads": 8,
      "max_cat_threshold": spec.get("max_cat_threshold", 32)}
 cat_features = list(range(spec.get("num_cat_features", 0)))
-# Quantized training is CUDA-only in Falcata. The CPU arm is a full-precision
+# The CPU arm is a full-precision
 # quality reference for both quantized modes, not an implementation-parity arm:
 # quantized CPU histograms cannot recover exact row counts from their hessians.
 if device == "cpu" and p["quant_mode"] != "none":
