@@ -2573,8 +2573,15 @@ class Ensemble:
                 "feature_fraction_seed": s if self.feature_sampling == "per_member" else base_seed,
             }
             for key, seed in seeds.items():
-                # a seed that is set under an alias must not be replaced by the default
-                if _get_param_by_aliases(per_member[i], key) is None:
+                # a seed that is set under an alias must not be replaced by the default; empty strings count as unset
+                cur_val = _get_param_by_aliases(per_member[i], key)
+                if cur_val is None or (isinstance(cur_val, str) and not cur_val.strip()):
+                    for alias in _ConfigAliases.get(key):
+                        if alias in per_member[i] and (
+                            per_member[i][alias] is None
+                            or (isinstance(per_member[i][alias], str) and not per_member[i][alias].strip())
+                        ):
+                            per_member[i].pop(alias, None)
                     per_member[i][key] = seed
         return per_member, classes
 

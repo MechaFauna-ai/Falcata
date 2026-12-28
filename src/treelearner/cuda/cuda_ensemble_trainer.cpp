@@ -467,7 +467,8 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
     bool overrides_bagging_seed = false;
     if (!members[k].param_overrides.empty()) {
       auto ov = Config::Str2Map(members[k].param_overrides.c_str());
-      overrides_bagging_seed = ov.count("bagging_seed") > 0;
+      const auto bs_it = ov.find("bagging_seed");
+      overrides_bagging_seed = (bs_it != ov.end() && !Common::Trim(bs_it->second).empty());
       for (const auto& kv : ov) {
         m_map[kv.first] = kv.second;
       }
