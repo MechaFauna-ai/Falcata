@@ -3787,6 +3787,16 @@ class Dataset:
         self : Dataset
             Constructed Dataset object.
         """
+        try:
+            return self._construct()
+        except Exception:
+            # The core refused (a bad parameter, for example) before it made a Dataset. A NULL handle would pass every
+            # "is not None" check, and the next use of this Dataset would crash.
+            if self._handle is not None and not self._handle.value:
+                self._handle = None
+            raise
+
+    def _construct(self) -> "Dataset":
         if self._handle is None:
             if self.reference is not None:
                 reference_params = self.reference.get_params()

@@ -23,6 +23,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: CUDA `quant_mode=fixedpoint` training of a multiclass model with an empty
   class carried one class's rounding residuals into another class's trees. Such
   models can change; data with rows in every class is not affected.
+- Fixed: using a `Dataset` again after its construction failed, for example because
+  of an invalid parameter, crashed the process. It can now be constructed again.
 - `fit_group_balanced_blend` (`FLC_EnsembleFitGroupBalancedBlend`): a fixed
   regression blend with equal mass per group of candidates and an explicit
   choice of where predictions are standardized.

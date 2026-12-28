@@ -2089,3 +2089,24 @@ def test_list_of_chunks_makes_the_same_dataset_as_one_array(tmp_path, dtype, ord
         lgb.Dataset(source, params={"verbose": -1}).construct()._dump_text(path)
         dumps.append(path.read_text())
     assert dumps[0] == dumps[1]
+
+
+@pytest.mark.parametrize("subset", [False, True])
+@pytest.mark.parametrize("reuse", ["num_data", "set_field", "train"])
+def test_dataset_can_be_used_after_a_failed_construction(rng, reuse, subset):
+    X = rng.random((300, 3))
+    data = lgb.Dataset(X, label=X[:, 0], params={"device_type": "cpu", "verbose": -1}, free_raw_data=False)
+    if subset:
+        data = data.subset(list(range(200)))
+    good_params = data.params
+    data.params = {**good_params, "learning_rate": -1.0}
+    with pytest.raises(lgb.basic.FalcataError, match="learning_rate"):
+        data.construct()
+    assert data._handle is None  # the next use crashed on a NULL handle
+    if reuse == "set_field":
+        with pytest.raises(Exception, match="before construct"):
+            data.set_field("weight", np.ones(200 if subset else 300))
+    data.params = good_params
+    if reuse == "train":
+        assert lgb.train(good_params, data, num_boost_round=2).num_trees() == 2
+    assert data.construct().num_data() == (200 if subset else 300)
