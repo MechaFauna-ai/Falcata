@@ -279,6 +279,9 @@ class CUDABestSplitFinder {
   // recompute every task's penalty from feature_contri_ (host side)
   void SetTaskFeaturePenalties();
 
+  /*! \brief Set which tasks search one-hot categorical splits, from max_cat_to_onehot */
+  void SetTaskOneHot();
+
 
   void BeforeTrain(const std::vector<int8_t>& is_feature_used_bytree);
 
