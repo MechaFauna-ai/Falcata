@@ -31,6 +31,7 @@
 #include "leaf_splits.hpp"
 #include "monotone_constraints.hpp"
 #include "oblivious_cegb.hpp"
+#include "small_node_search.hpp"
 #include "split_info.hpp"
 
 namespace Falcata {
@@ -364,6 +365,27 @@ class SerialTreeLearner: public TreeLearner {
   bool SplitInner(Tree* tree, int best_leaf, int* left_leaf, int* right_leaf,
                   bool update_cnt);
 
+  /*! \brief Whether FindBestSplits builds histograms of each node's sampled features only (wide data) */
+  bool UseByNodeOnlyHistograms() const;
+
+  /*! \brief Whether this configuration and dataset can use SmallNodeSearch */
+  bool SmallNodeSearchEligible();
+
+  /*! \brief Whether SmallNodeSearch can handle the dataset's bins; sets small_node_max_bin_ */
+  bool SmallNodeSearchHandlesBins();
+
+  /*! \brief Per tree: enable SmallNodeSearch if it is eligible */
+  void PrepareSmallNodeSearch();
+
+  /*! \brief At the tree's first small node: start SmallNodeSearch if it is exact for the tree's gradients */
+  bool StartSmallNodes();
+
+  /*! \brief Decide whether the current leaves are searched by SmallNodeSearch, and register them if so */
+  bool EnterSmallNodes(int left_leaf, int right_leaf);
+
+  /*! \brief FindBestSplits for leaves registered by EnterSmallNodes */
+  void FindBestSplitsInSmallNodes(const Tree* tree);
+
   /*!
   * \brief Number of rows in the two children of a split, after partitioning. Overridden by the distributed
   *        learners to sum their machines' counts: the counts inferred from the histograms (sum of hessians
@@ -486,6 +508,31 @@ class SerialTreeLearner: public TreeLearner {
   std::vector<AlignedSplitInfo> smaller_best_splits_;
   std::vector<AlignedSplitInfo> larger_best_splits_;
   std::vector<AlignedSplitInfo> thread_split_scratch_;
+  SmallNodeSearch small_node_search_;
+  /*! \brief SmallNodeSearch may be used in this tree */
+  bool small_nodes_enabled_ = false;
+  /*! \brief SmallNodeSearchHandlesBins, once known for the training data; -1 before */
+  int small_node_bins_ok_ = -1;
+  /*! \brief Largest number of bins of a feature */
+  int small_node_max_bin_ = 0;
+  /*! \brief Whether some feature's bins are stored sparse */
+  bool small_node_has_sparse_ = false;
+  /*! \brief Bins of all categorical features */
+  int64_t small_node_cat_bins_ = 0;
+  /*! \brief Without sampling by node: this tree's feature list was made */
+  bool small_node_features_ready_ = false;
+  /*! \brief StartSmallNodes succeeded for this tree */
+  bool small_nodes_started_ = false;
+  /*! \brief Bins read so far for nodes SmallNodeSearch could have searched, had it been started */
+  double small_node_missed_work_ = 0.0;
+  /*! \brief Rows of the tree */
+  data_size_t small_node_tree_rows_ = 0;
+  /*! \brief The current leaves are searched by SmallNodeSearch */
+  bool in_small_nodes_ = false;
+  /*! \brief Rows in the current leaves up to which SmallNodeSearch is used */
+  data_size_t small_node_max_rows_ = 0;
+  /*! \brief Node of the leaves' parent in small_node_search_, -1 at the root or if the parent does not matter */
+  int small_node_parent_ = -1;
   std::unique_ptr<TrainingShareStates> share_state_;
   std::unique_ptr<CostEfficientGradientBoosting> cegb_;
   ObliviousCEGBState oblivious_cegb_;

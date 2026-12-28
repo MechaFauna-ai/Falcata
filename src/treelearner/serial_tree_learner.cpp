@@ -81,6 +81,8 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   full_train_data_ = train_data;
   num_data_ = train_data_->num_data();
   num_features_ = train_data_->num_features();
+  small_node_search_.InvalidateColumns();
+  small_node_bins_ok_ = -1;
   int max_cache_size = 0;
   // Get the max size of pool
   if (config_->histogram_pool_size <= 0) {
@@ -131,7 +133,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
     histogram_pool_.DynamicChangeSize(train_data_,
     share_state_->num_hist_total_bin(),
     share_state_->feature_hist_offsets(),
-    config_, max_cache_size, config_->num_leaves);
+    config_, max_cache_size, config_->num_leaves, SmallNodeSearchEligible());
   }
   Log::Info("Number of data points in the train set: %d, number of used features: %d", num_data_, num_features_);
   if (config_->tree_growth != std::string("oblivious") && CostEfficientGradientBoosting::IsEnable(config_)) {
@@ -201,6 +203,12 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   train_data_ = train_data;
   num_data_ = train_data_->num_data();
   CHECK_EQ(num_features_, train_data_->num_features());
+  // a bagging subset is refilled in place, so its address does not tell that the rows changed
+  small_node_search_.InvalidateColumns();
+  if (reset_multi_val_bin) {
+    // (a bagging subset has the bins of the full data)
+    small_node_bins_ok_ = -1;
+  }
 
   // initialize splits for leaf
   smaller_leaf_splits_->ResetNumData(num_data_);
@@ -223,7 +231,7 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     if (share_state_->num_hist_total_bin() != old_num_hist_total_bin ||
         share_state_->feature_hist_offsets() != old_feature_hist_offsets) {
       histogram_pool_.ReLayout(train_data_, share_state_->num_hist_total_bin(), share_state_->feature_hist_offsets(),
-                               config_);
+                               config_, SmallNodeSearchEligible());
     }
   }
 
@@ -267,7 +275,7 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
       histogram_pool_.DynamicChangeSize(train_data_,
       share_state_->num_hist_total_bin(),
       share_state_->feature_hist_offsets(),
-      config_, max_cache_size, config_->num_leaves);
+      config_, max_cache_size, config_->num_leaves, SmallNodeSearchEligible());
     }
 
     // push split information for all leaves
@@ -422,6 +430,7 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
     }
   } else {
     int init_splits = ForceSplits(tree_ptr, &left_leaf, &right_leaf, &cur_depth);
+    const bool debug_splits = std::getenv("FALCATA_DEBUG_SPLITS") != nullptr;
 
     for (int split = init_splits; split < config_->num_leaves - 1; ++split) {
       // some initial works before finding best split
@@ -432,10 +441,14 @@ Tree* SerialTreeLearner::Train(const score_t* gradients, const score_t *hessians
       bool did_split = false;
       while (true) {
         // Get a leaf with max split gain
-        int best_leaf = static_cast<int>(ArrayArgs<SplitInfo>::ArgMax(best_split_per_leaf_));
+        // (entries past the tree's leaves are reset, so they never win)
+        const size_t num_tree_leaves = static_cast<size_t>(tree->num_leaves());
+        int best_leaf = static_cast<int>(
+            num_tree_leaves > 1024 ? ArrayArgs<SplitInfo>::ArgMax(best_split_per_leaf_)
+                                   : ArrayArgs<SplitInfo>::ArgMax(best_split_per_leaf_.data(), num_tree_leaves));
         // Get split information for best leaf
         const SplitInfo& best_leaf_SplitInfo = best_split_per_leaf_[best_leaf];
-        if (std::getenv("FALCATA_DEBUG_SPLITS") != nullptr) {
+        if (debug_splits) {
           fprintf(stderr, "CPUSPLIT leaf=%d feat=%d thr=%u gain=%.17g slg=%.17g slh=%.17g lc=%d rc=%d\n",
                   best_leaf, best_leaf_SplitInfo.feature, best_leaf_SplitInfo.threshold,
                   best_leaf_SplitInfo.gain, best_leaf_SplitInfo.left_sum_gradient,
@@ -793,6 +806,250 @@ void SerialTreeLearner::BeforeTrain() {
   if (cegb_ != nullptr) {
     cegb_->BeforeTrain();
   }
+
+  PrepareSmallNodeSearch();
+}
+
+bool SerialTreeLearner::UseByNodeOnlyHistograms() const {
+  return share_state_->is_col_wise &&
+         !config_->use_quantized_grad &&
+         col_sampler_.use_node_feature_histograms(num_features_) &&
+         (col_sampler_.fraction_bynode() < 0.5 || num_features_ >= 1024);
+}
+
+bool SerialTreeLearner::SmallNodeSearchEligible() {
+  const data_size_t num_data = full_train_data_->num_data();
+  if (IsCUDATreeLearner() || Network::num_machines() > 1 || num_features_ <= 0 ||
+      num_data > SmallNodeSearch::kMaxData ||
+      static_cast<size_t>(num_data) * num_features_ * sizeof(uint16_t) > SmallNodeSearch::kMaxColumnBytes) {
+    return false;
+  }
+  // extra_trees and cat_random_search draw random numbers for every feature evaluated, also unsampled ones
+  if (config_->min_data_in_leaf < 1 || config_->extra_trees || config_->cat_random_search > 0 ||
+      !config_->monotone_constraints.empty() ||
+      config_->missing_value_policy != std::string("default_direction") || forced_split_json_ != nullptr ||
+      config_->tree_growth == std::string("oblivious") || config_->split_axis == std::string("sparse_oblique") ||
+      config_->era_split_mode != std::string("none") || CostEfficientGradientBoosting::IsEnable(config_) ||
+      (config_->tree_mode == std::string("vector_leaf") && config_->num_class > 1)) {
+    return false;
+  }
+  // a limit asks for little memory, which the cached columns are not
+  if (config_->histogram_pool_size > 0) {
+    return false;
+  }
+  // a negative factor turns the gain of a feature without a split into +inf in the histogram path
+  for (const double factor : config_->feature_contri) {
+    if (factor < 0.0) {
+      return false;
+    }
+  }
+  // up to about twice as many rows as bins per feature, summing the rows of two leaves is cheaper than building one
+  // histogram and completing, subtracting and scanning two
+  small_node_max_rows_ = static_cast<data_size_t>(
+      2 * static_cast<int64_t>(share_state_->num_hist_total_bin()) / num_features_);
+  // no leaf that small could be split
+  if (small_node_max_rows_ < 2 * static_cast<int64_t>(config_->min_data_in_leaf)) {
+    return false;
+  }
+  if (small_node_bins_ok_ < 0) {
+    small_node_bins_ok_ = SmallNodeSearchHandlesBins() ? 1 : 0;
+  }
+  return small_node_bins_ok_ == 1;
+}
+
+bool SerialTreeLearner::SmallNodeSearchHandlesBins() {
+  small_node_max_bin_ = 0;
+  small_node_cat_bins_ = 0;
+  small_node_has_sparse_ = false;
+  const std::vector<FeatureMetainfo>& metas = histogram_pool_.feature_metas();
+  for (int i = 0; i < num_features_; ++i) {
+    const BinMapper* mapper = train_data_->FeatureBinMapper(i);
+    if (mapper->num_bin() > (1 << 16)) {
+      return false;
+    }
+    small_node_max_bin_ = std::max(small_node_max_bin_, mapper->num_bin());
+    uint8_t bit_type = 0;
+    uint32_t min_bin = 0, max_bin = 0, most_freq_bin = 0;
+    if (train_data_->GetDenseFeatureData(i, &bit_type, &min_bin, &max_bin, &most_freq_bin) == nullptr) {
+      small_node_has_sparse_ = true;
+    }
+    if (mapper->bin_type() == BinType::CategoricalBin) {
+      small_node_cat_bins_ += mapper->num_bin();
+    }
+    // new training data with the same bin bounds can have other most frequent bins; the histogram path then keeps
+    // reading its histograms with the old data's offsets
+    if (!metas.empty() && (metas[i].offset == 1) != (mapper->GetMostFreqBin() == 0)) {
+      return false;
+    }
+    // The left-to-right scan leaves the unstored bin 0 out of its sums when zeros are missing but bin 0 is not the
+    // zero bin, so the sums of such a split are not those of the leaf's rows, which SmallNodeSearch relies on.
+    if (mapper->bin_type() == BinType::NumericalBin && mapper->missing_type() == MissingType::Zero &&
+        mapper->GetMostFreqBin() == 0 && mapper->GetDefaultBin() != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void SerialTreeLearner::PrepareSmallNodeSearch() {
+  small_nodes_enabled_ = false;
+  in_small_nodes_ = false;
+  if (!SmallNodeSearchEligible()) {
+    return;
+  }
+  // the parent's histograms say which features a child searches, unless both children are built directly
+  if (!UseByNodeOnlyHistograms() && !histogram_pool_.caches_all_leaves()) {
+    return;
+  }
+  // custom node samples can hold features outside the tree's sample; whether those are searched depends on how the
+  // histogram path stores them
+  if (UseByNodeOnlyHistograms() && col_sampler_.has_custom_bynode_sampling() && col_sampler_.need_reset_bytree()) {
+    return;
+  }
+  small_node_tree_rows_ = data_partition_->leaf_count(0);
+  // reading a few rows of a sparse column walks the entries of all rows, also those outside the tree
+  if (small_node_has_sparse_ && small_node_tree_rows_ < num_data_ / 16) {
+    return;
+  }
+  small_nodes_enabled_ = true;
+  small_nodes_started_ = false;
+  small_node_features_ready_ = false;
+  small_node_missed_work_ = 0.0;
+}
+
+bool SerialTreeLearner::StartSmallNodes() {
+  // splits reorder the tree's rows within the front of the partition, so these are all of them
+  const data_size_t* rows = data_partition_->indices();
+  const bool constant_hessian = share_state_->is_constant_hessian;
+  const data_size_t* hessian_rows = constant_hessian ? nullptr : rows;
+  const data_size_t hessian_cnt = constant_hessian ? 1 : small_node_tree_rows_;
+  // a multiple of a float by the row count is exact; with SCORE_T_USE_DOUBLE the hessian may have more digits
+  if (constant_hessian && static_cast<score_t>(static_cast<float>(hessians_[0])) != hessians_[0]) {
+    return false;
+  }
+  if (constant_hessian && config_->use_quantized_grad) {
+    // stochastic rounding can make the quantized hessians of a constant-hessian objective differ
+    // (all rows, as the histogram path can read those out of the bag too)
+    for (data_size_t i = 1; i < num_data_; ++i) {
+      if (hessians_[i] != hessians_[0]) {
+        return false;
+      }
+    }
+  }
+  if (!SmallNodeSearch::SumsAreExact(gradients_, rows, small_node_tree_rows_) ||
+      !SmallNodeSearch::SumsAreExact(hessians_, hessian_rows, hessian_cnt) ||
+      !SmallNodeSearch::HessiansAreLargeEnough(hessians_, hessian_rows, hessian_cnt)) {
+    return false;
+  }
+  small_node_search_.BeginTree(train_data_, histogram_pool_.feature_metas().data(), gradients_, hessians_, constant_hessian,
+                               !UseByNodeOnlyHistograms(), config_->num_leaves, share_state_->num_threads,
+                               small_node_max_bin_);
+  return true;
+}
+
+bool SerialTreeLearner::EnterSmallNodes(int left_leaf, int right_leaf) {
+  in_small_nodes_ = false;
+  if (!small_nodes_enabled_) {
+    return false;
+  }
+  int parent = right_leaf < 0 || !small_nodes_started_ ? -1 : small_node_search_.LeafNode(left_leaf);
+  if (parent < 0) {
+    const data_size_t rows =
+        data_partition_->leaf_count(left_leaf) + (right_leaf < 0 ? 0 : data_partition_->leaf_count(right_leaf));
+    if (rows > small_node_max_rows_) {
+      return false;
+    }
+    if (!small_nodes_started_) {
+      // Starting reads every row of the tree, which a few small nodes do not repay in a shallow tree on many rows: wait
+      // until the bins their histograms took match the rows.
+      const double searched_bins =
+          share_state_->num_hist_total_bin() * (UseByNodeOnlyHistograms() ? col_sampler_.fraction_bynode() : 1.0);
+      small_node_missed_work_ += 2.0 * searched_bins;
+      if (small_node_missed_work_ < small_node_tree_rows_) {
+        return false;
+      }
+      small_nodes_started_ = small_nodes_enabled_ = StartSmallNodes();
+      if (!small_nodes_enabled_) {
+        return false;
+      }
+    }
+    if (right_leaf >= 0 && !UseByNodeOnlyHistograms()) {
+      // the parent was searched through its histograms; nothing below writes to them again in this tree
+      FeatureHistogram* parent_histograms = nullptr;
+      histogram_pool_.Get(left_leaf, &parent_histograms);
+      parent = small_node_search_.AddHistogramNode(parent_histograms);
+    }
+  }
+  small_node_parent_ = parent;
+  in_small_nodes_ = true;
+  return true;
+}
+
+void SerialTreeLearner::FindBestSplitsInSmallNodes(const Tree* tree) {
+  Common::FunctionTimer fun_timer("SerialTreeLearner::FindBestSplitsInSmallNodes", global_timer);
+  const int num_threads = share_state_->num_threads;
+  const bool filter_by_tree = !UseByNodeOnlyHistograms();
+  const std::vector<int8_t>& used_by_tree = col_sampler_.is_feature_used_bytree();
+  smaller_best_splits_.resize(num_threads);
+  thread_split_scratch_.resize(num_threads);
+
+  // sample both leaves' features first, in the order of the histogram path
+  const bool same_features = !col_sampler_.samples_by_node();
+  if (!same_features || !small_node_features_ready_) {
+    col_sampler_.GetByNodeFeatureList(tree, smaller_leaf_splits_->leaf_index(), &smaller_node_feature_list_scratch_);
+    small_node_features_ready_ = true;
+  }
+  const bool has_larger_leaf = larger_leaf_splits_->leaf_index() >= 0;
+  if (has_larger_leaf && !same_features) {
+    col_sampler_.GetByNodeFeatureList(tree, larger_leaf_splits_->leaf_index(), &larger_node_feature_list_scratch_);
+  }
+
+  int smaller_node = -1;
+  for (int side = 0; side < (has_larger_leaf ? 2 : 1); ++side) {
+    const LeafSplits* leaf_splits = side == 0 ? smaller_leaf_splits_.get() : larger_leaf_splits_.get();
+    const std::vector<int>& features =
+        side == 0 || same_features ? smaller_node_feature_list_scratch_ : larger_node_feature_list_scratch_;
+    const int leaf = leaf_splits->leaf_index();
+    data_size_t cnt = 0;
+    const data_size_t* rows = data_partition_->GetIndexOnLeaf(leaf, &cnt);
+    const int node = small_node_search_.AddNode(leaf, small_node_parent_, smaller_node, rows, cnt,
+                                                leaf_splits->sum_gradients(), leaf_splits->sum_hessians(),
+                                                GetParentOutput(tree, leaf_splits));
+    smaller_node = node;
+    const int num_features = static_cast<int>(features.size());
+    // below this many visits of rows, waking the threads costs more than the search; categorical features also scan
+    // and sort all their bins
+    constexpr int64_t kMinParallelWork = 1 << 14;
+    const int64_t work = num_features * (cnt + 8 * small_node_cat_bins_ / num_features_);
+    const bool parallel = num_threads > 1 && work >= kMinParallelWork;
+    const int num_used_threads = parallel ? num_threads : 1;
+    for (int t = 0; t < num_used_threads; ++t) {
+      smaller_best_splits_[t].info.ResetAll();
+    }
+    OMP_INIT_EX();
+    #pragma omp parallel for schedule(static) num_threads(num_used_threads) if (parallel)
+    for (int i = 0; i < num_features; ++i) {
+      OMP_LOOP_EX_BEGIN();
+      const int feature = features[i];
+      const int tid = parallel ? omp_get_thread_num() : 0;
+      SplitInfo* split = &thread_split_scratch_[tid].info;
+      if ((!filter_by_tree || used_by_tree[feature]) &&
+          small_node_search_.FindBestThreshold(node, feature, tid, split)) {
+        split->feature = train_data_->RealFeatureIndex(feature);
+        const double group_weight = col_sampler_.feature_group_gain_weight(feature);
+        if (group_weight != 1.0 && split->gain > 0.0) {
+          split->gain *= group_weight;
+        }
+        if (*split > smaller_best_splits_[tid].info) {
+          smaller_best_splits_[tid].info = *split;
+        }
+      }
+      OMP_LOOP_EX_END();
+    }
+    OMP_THROW_EX();
+    best_split_per_leaf_[leaf] =
+        smaller_best_splits_[ArrayArgs<AlignedSplitInfo>::ArgMax(smaller_best_splits_.data(), num_used_threads)].info;
+  }
 }
 
 bool SerialTreeLearner::BeforeFindBestSplit(const Tree* tree, int left_leaf, int right_leaf) {
@@ -821,6 +1078,10 @@ bool SerialTreeLearner::BeforeFindBestSplit(const Tree* tree, int left_leaf, int
     return false;
   }
   parent_leaf_histogram_array_ = nullptr;
+  if (EnterSmallNodes(left_leaf, right_leaf)) {
+    // no histogram of these leaves is ever built
+    return true;
+  }
   // only have root
   if (right_leaf < 0) {
     histogram_pool_.Get(left_leaf, &smaller_leaf_histogram_array_);
@@ -847,14 +1108,13 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree) {
 }
 
 void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* force_features) {
+  if (in_small_nodes_) {
+    FindBestSplitsInSmallNodes(tree);
+    return;
+  }
   // O(mtry) per-node fast path for p >> n (col-wise): build histograms, fix histograms, and find splits
   // ONLY for each node's sampled mtry features (no O(p) scan and no all-p histogram subtraction).
-  const bool use_bynode_only =
-      force_features == nullptr &&
-      share_state_->is_col_wise &&
-      !config_->use_quantized_grad &&
-      col_sampler_.use_node_feature_histograms(num_features_) &&
-      (col_sampler_.fraction_bynode() < 0.5 || num_features_ >= 1024);
+  const bool use_bynode_only = force_features == nullptr && UseByNodeOnlyHistograms();
   if (use_bynode_only) {
     const int num_threads = share_state_->num_threads;
     const bool has_larger_leaf =
