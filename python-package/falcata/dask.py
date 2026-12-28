@@ -997,11 +997,12 @@ def _predict_part(
     pred_proba: bool,
     pred_leaf: bool,
     pred_contrib: bool,
+    empty_shape: Tuple[int, ...] = (),
     **kwargs: Any,
 ) -> _DaskPart:
     result: _DaskPart
     if part.shape[0] == 0:
-        result = np.array([])
+        result = np.empty((0, *empty_shape))
     elif pred_proba:
         result = model.predict_proba(
             part,
@@ -1100,6 +1101,8 @@ def _predict(
             kwargs[name] = float(value.ravel()[0])
 
     if isinstance(data, dask.dataframe.DataFrame):
+        if kwargs.get("pred_interactions"):
+            raise ValueError("pred_interactions=True returns more than two dimensions. Pass X as a Dask Array.")
         return data.map_partitions(
             _predict_part,
             model=model,
@@ -1179,6 +1182,8 @@ def _predict(
 
             return out_arrays
 
+        if kwargs.get("pred_interactions") and data.numblocks[1] > 1:
+            data = data.rechunk({1: -1})  # a block needs all features
         data_row = client.compute(data[[0]]).result()
         predict_fn = partial(
             _predict_part,
@@ -1191,9 +1196,12 @@ def _predict(
         )
         pred_row = predict_fn(data_row)  # type: ignore[misc]
         chunks: Tuple[int, ...] = (data.chunks[0],)
-        map_blocks_kwargs = {}
+        map_blocks_kwargs: Dict[str, Any] = {}
         if len(pred_row.shape) > 1:
-            chunks += (pred_row.shape[1],)
+            chunks += pred_row.shape[1:]
+            if len(pred_row.shape) > 2:  # pred_interactions=True
+                map_blocks_kwargs["new_axis"] = list(range(2, len(pred_row.shape)))
+                predict_fn = partial(predict_fn, empty_shape=pred_row.shape[1:])
         else:
             map_blocks_kwargs["drop_axis"] = 1
         return data.map_blocks(
@@ -1328,6 +1336,8 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, "np.random.Generator"]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         soft_labels: bool = False,
         client: Optional["distributed.Client"] = None,
         **kwargs: Any,
@@ -1354,6 +1364,8 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            compression=compression,
+            compression_kwargs=compression_kwargs,
             soft_labels=soft_labels,
             **kwargs,
         )
@@ -1446,6 +1458,10 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
+        offset: Optional[float] = None,
+        exposure: Optional[float] = None,
         **kwargs: Any,
     ) -> "dask.array.Array":
         """Docstring is inherited from the falcata.FalcataClassifier.predict."""
@@ -1459,6 +1475,9 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
             validate_features=validate_features,
+            pred_interactions=pred_interactions,
+            offset=offset,
+            exposure=exposure,
             **kwargs,
         )
 
@@ -1480,6 +1499,10 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
+        offset: Optional[float] = None,
+        exposure: Optional[float] = None,
         **kwargs: Any,
     ) -> "dask.array.Array":
         """Docstring is inherited from the falcata.FalcataClassifier.predict_proba."""
@@ -1494,6 +1517,9 @@ class DaskFalcataClassifier(FalcataClassifier, _DaskFalcataModel):
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
             validate_features=validate_features,
+            pred_interactions=pred_interactions,
+            offset=offset,
+            exposure=exposure,
             **kwargs,
         )
 
@@ -1542,6 +1568,8 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, "np.random.Generator"]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         client: Optional["distributed.Client"] = None,
         **kwargs: Any,
     ):
@@ -1567,6 +1595,8 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            compression=compression,
+            compression_kwargs=compression_kwargs,
             **kwargs,
         )
 
@@ -1599,9 +1629,18 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
         *,
         eval_X: Optional[Union[_DaskMatrixLike, Tuple[_DaskMatrixLike]]] = None,
         eval_y: Optional[Union[_DaskCollection, Tuple[_DaskCollection]]] = None,
+        offset: Optional[_DaskVectorLike] = None,
+        exposure: Optional[_DaskVectorLike] = None,
+        eval_offset: Optional[List[_DaskVectorLike]] = None,
+        eval_exposure: Optional[List[_DaskVectorLike]] = None,
         **kwargs: Any,
     ) -> "DaskFalcataRegressor":
         """Docstring is inherited from the falcata.FalcataRegressor.fit."""
+        if any(values is not None for values in (offset, exposure, eval_offset, eval_exposure)):
+            raise ValueError(
+                "DaskFalcataRegressor.fit() does not support offset and exposure. "
+                "init_score and eval_init_score are the closest replacement, but with them boost_from_average has no effect."
+            )
         self._lgb_dask_fit(
             model_factory=FalcataRegressor,
             X=X,
@@ -1658,6 +1697,10 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
+        offset: Optional[float] = None,
+        exposure: Optional[float] = None,
         **kwargs: Any,
     ) -> "dask.array.Array":
         """Docstring is inherited from the falcata.FalcataRegressor.predict."""
@@ -1671,6 +1714,9 @@ class DaskFalcataRegressor(FalcataRegressor, _DaskFalcataModel):
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
             validate_features=validate_features,
+            pred_interactions=pred_interactions,
+            offset=offset,
+            exposure=exposure,
             **kwargs,
         )
 
@@ -1719,6 +1765,8 @@ class DaskFalcataRanker(FalcataRanker, _DaskFalcataModel):
         random_state: Optional[Union[int, np.random.RandomState, "np.random.Generator"]] = None,
         n_jobs: Optional[int] = None,
         importance_type: str = "split",
+        compression: Optional[str] = None,
+        compression_kwargs: Optional[Dict[str, Any]] = None,
         client: Optional["distributed.Client"] = None,
         **kwargs: Any,
     ):
@@ -1744,6 +1792,8 @@ class DaskFalcataRanker(FalcataRanker, _DaskFalcataModel):
             random_state=random_state,
             n_jobs=n_jobs,
             importance_type=importance_type,
+            compression=compression,
+            compression_kwargs=compression_kwargs,
             **kwargs,
         )
 
@@ -1844,6 +1894,10 @@ class DaskFalcataRanker(FalcataRanker, _DaskFalcataModel):
         pred_leaf: bool = False,
         pred_contrib: bool = False,
         validate_features: bool = False,
+        *,
+        pred_interactions: bool = False,
+        offset: Optional[float] = None,
+        exposure: Optional[float] = None,
         **kwargs: Any,
     ) -> "dask.array.Array":
         """Docstring is inherited from the falcata.FalcataRanker.predict."""
@@ -1857,6 +1911,9 @@ class DaskFalcataRanker(FalcataRanker, _DaskFalcataModel):
             pred_leaf=pred_leaf,
             pred_contrib=pred_contrib,
             validate_features=validate_features,
+            pred_interactions=pred_interactions,
+            offset=offset,
+            exposure=exposure,
             **kwargs,
         )
 

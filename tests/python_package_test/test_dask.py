@@ -1853,3 +1853,29 @@ def test_predict_offset_is_one_value_for_all_partitions(output, cluster):
         assert_eq(np.asarray(clf.predict_proba(dX, exposure=2.0).compute()), proba)
         with pytest.raises(ValueError, match="one offset value"):
             clf.predict(dX, offset=np.zeros(len(y)))
+
+
+@pytest.mark.parametrize("n_classes", [2, 3])
+def test_predict_interactions_like_the_local_model(n_classes, cluster):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(600, 4))
+    y = np.digitize(X[:, 0] + X[:, 1], np.linspace(-1, 1, n_classes + 1)[1:-1])
+    dX, dy = da.from_array(X, chunks=(300, 4)), da.from_array(y, chunks=300)
+    with Client(cluster):
+        model = lgb.DaskFalcataClassifier(n_estimators=5, num_leaves=5, time_out=5, verbose=-1).fit(dX, dy)
+        expected = model.to_local().predict(X, pred_interactions=True)
+        predicted = model.predict(dX, pred_interactions=True)
+        assert predicted.shape == expected.shape
+        np.testing.assert_allclose(predicted.compute(), expected)
+        # features in two blocks, and a block without rows
+        dX_split = da.from_array(X, chunks=((200, 0, 400), (2, 2)))
+        np.testing.assert_allclose(model.predict(dX_split, pred_interactions=True).compute(), expected)
+        with pytest.raises(ValueError, match="Dask Array"):
+            model.predict(dd.from_dask_array(dX), pred_interactions=True)
+
+
+@pytest.mark.parametrize("name", ["offset", "exposure", "eval_offset", "eval_exposure"])
+def test_regressor_refuses_an_offset_in_fit(name):
+    y = da.ones(10, chunks=5)
+    with pytest.raises(ValueError, match="init_score"):
+        lgb.DaskFalcataRegressor().fit(da.ones((10, 2), chunks=(5, 2)), y, **{name: [y] if "eval" in name else y})
