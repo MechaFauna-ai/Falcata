@@ -1201,7 +1201,12 @@ template <typename GBDT_T>
 void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                                          const std::vector<const Metric*>& training_metrics) {
   // Validate objective / row_mult / pgbm / feature_neutral preconditions before mutating state
-  // (matching GBDT::ResetTrainingData at src/boosting/gbdt.cpp:3486-3525).
+  // (matching GBDT::ResetTrainingData).
+  if (std::is_same<GBDT_T, RF>::value && objective_function == nullptr) {
+    Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
+  }
+  GBDT::ValidateSingleTargetLabels(objective_function, train_data, "training");
+  this->CheckResetObliviousHessians(train_data);
   if (objective_function != nullptr) {
     CHECK_EQ(this->NumOutputPerIteration(), objective_function->NumModelPerIteration());
     if (objective_function->IsRenewTreeOutput() && !this->config_->monotone_constraints.empty()) {
@@ -1212,6 +1217,9 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
         !this->objective_function_->HasSameOutputs(*objective_function)) {
       Log::Fatal("Cannot switch to or from objective=ordinal_cdf, or change its ordinal_thresholds, on a model that "
                  "already has trees");
+    }
+    if (!this->models_.empty() && this->objective_function_ != nullptr) {
+      this->ValidateResetOutputTransformCompatibility(objective_function);
     }
     const std::string obj_name(objective_function->GetName());
     if (train_data == this->train_data_ && nccl_has_row_mult_) {
@@ -1416,8 +1424,18 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
           *fields_changed_ptr = true;
         }
       });
-  // a changed field on one shard also changes what the objectives of the others derive from all rows
-  bool reset_obj = clear_obj || fields_changed;
+  bool any_shard_missing_obj = false;
+  if (!clear_obj) {
+    for (const auto& comp : nccl_gbdt_components_) {
+      if (comp->objective_function() == nullptr) {
+        any_shard_missing_obj = true;
+        break;
+      }
+    }
+  }
+  // a changed field on one shard also changes what the objectives of the others derive from all rows;
+  // also restore shard objectives after rolling back a failed custom-objective reset
+  bool reset_obj = clear_obj || fields_changed || any_shard_missing_obj;
   if (Network::num_machines() > 1) {
     reset_obj = Network::GlobalSyncUpBySum(reset_obj ? 1.0 : 0.0) > 0.0;
   }
@@ -2079,11 +2097,17 @@ void NCCLGBDT<RF>::Boosting() {
   if (this->objective_function_ == nullptr) {
     Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
   }
+  const Config* active_config = this->ActiveResetConfig();
   const int num_outputs = this->NumOutputPerIteration();
   this->init_scores_.assign(static_cast<size_t>(num_outputs), 0.0);
   for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
-    this->init_scores_[static_cast<size_t>(cur_tree_id)] = this->BoostFromAverage(cur_tree_id, false);
+    this->init_scores_[static_cast<size_t>(cur_tree_id)] = this->RFInitScore(cur_tree_id);
   }
+  this->has_boosting_state_ = true;
+  this->last_boosting_boost_from_average_ =
+      (active_config != nullptr) ? active_config->boost_from_average : false;
+  this->last_boosting_field_version_ =
+      (this->train_data_ != nullptr) ? this->train_data_->field_version() : 0;
   const std::vector<double> init_scores = this->init_scores_;
   const bool need_keep_init = this->objective_function_->IsRenewTreeOutput();
   const bool has_rm = nccl_has_row_mult_;

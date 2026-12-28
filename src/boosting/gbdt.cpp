@@ -1926,6 +1926,10 @@ void GBDT::RefitTrees(
           train_score_updater_->AddScore(-init_score, tree_id);
         }
       }
+      const double rf_bias = RefitTreeBias(tree_id);
+      if (std::fabs(rf_bias) > kEpsilon) {
+        new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
+      }
       if (new_tree->num_leaves() <= 1 && !new_tree->is_linear()) {
         // the CPU learner skips single-leaf trees, and without their score every later tree repeats the same step
         train_score_updater_->AddScore(new_tree->LeafOutput(0), tree_id);
@@ -3993,6 +3997,44 @@ double GBDT::GetLowerBoundValue() const {
   return min_value;
 }
 
+double GBDT::ComputeAutomaticInitialScore(int class_id) const {
+  const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+  return ObtainAutomaticInitialScore(objective_function_, class_id, row_mult);
+}
+
+void GBDT::CheckResetObliviousHessians(const Dataset* train_data) const {
+  if (train_data != nullptr) {
+    vector_leaf_cpu::CheckObliviousHessians(ActiveResetConfig(), train_data->metadata());
+  }
+}
+
+void GBDT::ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,
+                                      const Dataset* data, const char* what) {
+  CheckSingleTargetLabels(objective_function, data, what);
+}
+
+void GBDT::ValidateResetOutputTransformCompatibility(const ObjectiveFunction* objective_function) const {
+  if (models_.empty() || objective_function_ == nullptr || objective_function == nullptr) {
+    return;
+  }
+  const auto old_t = objective_function_->DescribeOutputTransform();
+  const auto new_t = objective_function->DescribeOutputTransform();
+  if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
+      (new_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
+    Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+               "(incompatible leaf output representation)",
+               objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+  }
+  if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
+          (new_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
+      (old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
+       old_t.param != new_t.param)) {
+    Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
+               "(distributional family mismatch)",
+               objective_function_->ToString().c_str(), objective_function->ToString().c_str());
+  }
+}
+
 void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                              const std::vector<const Metric*>& training_metrics) {
 #ifdef USE_CUDA
@@ -4016,7 +4058,8 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     Log::Fatal("Cannot reset training data, since new training data has different bin mappers");
   }
   CheckSingleTargetLabels(objective_function, train_data, "training");
-  // Booster has run CheckObliviousHessians with the config that applies after the reset, which config_ need not be yet
+  // here, before the new objective is taken and before its averages are added to the scores
+  CheckResetObliviousHessians(train_data);
   if (train_data != train_data_) {
     // the new training data is scored with every trained tree below, after GBDT has already taken the new
     // objective and data: check up front that every such tree can score a Dataset (trees merged in from a loaded
@@ -4081,22 +4124,7 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
                  "already has trees");
     }
     if (!models_.empty() && objective_function_ != nullptr) {
-      const auto old_t = objective_function_->DescribeOutputTransform();
-      const auto new_t = objective_function->DescribeOutputTransform();
-      if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize) !=
-          (new_t.kind == ObjectiveFunction::OutputTransformKind::kNormalize)) {
-        Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
-                   "(incompatible leaf output representation)",
-                   objective_function_->ToString().c_str(), objective_function->ToString().c_str());
-      }
-      if ((old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) !=
-              (new_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional) ||
-          (old_t.kind == ObjectiveFunction::OutputTransformKind::kDistributional &&
-           old_t.param != new_t.param)) {
-        Log::Fatal("Cannot reset objective from '%s' to '%s' on a model that already has trees "
-                   "(distributional family mismatch)",
-                   objective_function_->ToString().c_str(), objective_function->ToString().c_str());
-      }
+      ValidateResetOutputTransformCompatibility(objective_function);
     }
   }
   // Validate and build replacement FeatureNeutralizer BEFORE committing any training-state
