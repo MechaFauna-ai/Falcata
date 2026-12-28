@@ -19,6 +19,9 @@
 
 #include "ranger_internal.hpp"
 #include "ranger_math.hpp"
+#ifdef USE_METAL
+#include "../metal/metal_context.hpp"
+#endif
 
 namespace Falcata {
 
@@ -1524,6 +1527,32 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
 #else
   if (params.device_type == kRangerDeviceCUDA) {
     Log::Fatal("FitRangerForest: device='cuda' requested but Falcata was built without USE_CUDA.");
+  }
+#endif
+#ifdef USE_METAL
+  if (params.device_type == kRangerDeviceMetal || params.device_type == kRangerDeviceAuto) {
+    const int32_t eff_classes =
+        (params.task_type == kRangerTaskRegression) ? 1 : std::max(2, input.num_classes);
+    const int64_t row_trees =
+        static_cast<int64_t>(input.n_rows) * static_cast<int64_t>(std::max(1, params.num_trees));
+    const bool large_enough =
+        (eff_classes <= 32) &&
+        ((input.n_rows >= 65536 && row_trees >= 6000000LL) || (row_trees >= 10000000LL));
+    if (params.device_type == kRangerDeviceMetal ||
+        (metal::HasMetalDevice() && large_enough)) {
+      try {
+        return FitRangerForestMetal(input, params);
+      } catch (const std::exception& e) {
+        if (params.device_type == kRangerDeviceMetal) {
+          throw;
+        }
+        Log::Warning("FitRangerForest: Metal backend failed (%s); falling back to CPU.", e.what());
+      }
+    }
+  }
+#else
+  if (params.device_type == kRangerDeviceMetal) {
+    Log::Fatal("FitRangerForest: device='metal' requested but Falcata was built without USE_METAL.");
   }
 #endif
   return FitRangerForestCPU(input, params);

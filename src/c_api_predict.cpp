@@ -51,7 +51,9 @@
 #include "boosting/gbdt.h"
 #include "boosting/metal/metal_ensemble_aggregate.hpp"
 #include "boosting/metal/metal_predictor.hpp"
+#include "boosting/metal/metal_predictor_pdp.hpp"
 #include "boosting/metal/metal_vector_predictor.hpp"
+#include "metal/metal_context.hpp"
 #endif  // USE_METAL
 
 #include "application/predictor.hpp"
@@ -6346,7 +6348,19 @@ void Booster::PartialDependenceMat(const int32_t* target_features,
   }
 
   bool run_cuda = false;
-  if (use_cuda > 0) {
+  bool run_metal = false;
+  if (use_cuda == 2) {
+#ifdef USE_METAL
+    if (!Falcata::metal::HasMetalDevice()) {
+      Log::Fatal("FLC_BoosterPartialDependence: Metal requested (use_cuda=2), but no Metal GPU device is available.");
+    }
+    run_metal = true;
+#elif defined(USE_CUDA)
+    run_cuda = true;
+#else
+    Log::Fatal("FLC_BoosterPartialDependence: Metal requested (use_cuda=2) in a build without USE_METAL.");
+#endif
+  } else if (use_cuda > 0) {
 #ifdef USE_CUDA
     run_cuda = true;
 #else
@@ -6366,6 +6380,18 @@ void Booster::PartialDependenceMat(const int32_t* target_features,
       }
     }
 #endif
+#ifdef USE_METAL
+    if (!run_cuda && Falcata::metal::HasMetalDevice()) {
+      const int64_t work = (method == C_API_PDP_METHOD_BRUTE)
+                               ? (static_cast<int64_t>(num_grid_points) * static_cast<int64_t>(nrow) *
+                                  std::max<int64_t>(1, range.num_iteration))
+                               : (static_cast<int64_t>(num_grid_points) * std::max<int64_t>(1, range.num_iteration));
+      const int64_t threshold = (method == C_API_PDP_METHOD_BRUTE) ? int64_t{500000} : int64_t{20000};
+      if (work >= threshold) {
+        run_metal = true;
+      }
+    }
+#endif
   }
 
 #ifdef USE_CUDA
@@ -6380,6 +6406,16 @@ void Booster::PartialDependenceMat(const int32_t* target_features,
 #else
   (void)run_cuda;
   (void)config;
+#endif
+#ifdef USE_METAL
+  if (run_metal) {
+    MetalPartialDependence(boosting_.get(), range, target_features, num_target_features,
+                           grid_values, num_grid_points, data, data_type, nrow, ncol,
+                           row_stride, col_stride, sample_weight, method, raw_score, out_result);
+    return;
+  }
+#else
+  (void)run_metal;
 #endif
 
   if (method == C_API_PDP_METHOD_RECURSION) {

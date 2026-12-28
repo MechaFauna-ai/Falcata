@@ -70,6 +70,10 @@ void ForestCPU(const RankedFeatures& x, const TargetSource& y, const Params& p, 
 void BoostCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees);
 void ForestCUDA(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees);
 #endif
+#ifdef USE_METAL
+void BoostMetal(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees);
+void ForestMetal(const RankedFeatures& x, const TargetSource& y, const Params& p, float* out_importance, int* out_trees);
+#endif
 
 }  // namespace many_target
 }  // namespace Falcata

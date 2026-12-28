@@ -166,7 +166,7 @@ def partial_dependence(
         First boosting iteration (0-based).
     num_iteration : int, optional
         Number of iterations to include (None or <= 0 uses all remaining iterations).
-    device : {'auto', 'cpu', 'cuda'}, default='auto'
+    device : {'auto', 'cpu', 'cuda', 'metal'}, default='auto'
         Execution backend.
     gpu_device_id : int, optional
         CUDA device ID when ``device='cuda'``.
@@ -244,14 +244,16 @@ def partial_dependence(
             raise ValueError(f"sample_weight length ({w_arr.shape[0]}) != X.shape[0] ({X_arr.shape[0]}).")
 
     dev_lc = device.lower()
-    if dev_lc in ("cuda", "gpu"):
+    if dev_lc == "metal":
+        use_cuda = 2
+    elif dev_lc in ("cuda", "gpu"):
         use_cuda = 1
     elif dev_lc == "cpu":
         use_cuda = 0
     elif dev_lc == "auto":
         use_cuda = -1
     else:
-        raise ValueError(f"device must be 'auto', 'cpu', or 'cuda', got {device!r}.")
+        raise ValueError(f"device must be 'auto', 'cpu', 'cuda', or 'metal', got {device!r}.")
 
     params_dict: Dict[str, Any] = {}
     if gpu_device_id is not None:

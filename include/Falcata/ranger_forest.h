@@ -46,6 +46,7 @@ constexpr int32_t kRangerSEInfJack = 2;
 constexpr int32_t kRangerDeviceAuto = 0;
 constexpr int32_t kRangerDeviceCPU = 1;
 constexpr int32_t kRangerDeviceCUDA = 2;
+constexpr int32_t kRangerDeviceMetal = 3;
 
 constexpr uint8_t kRangerMissingBin = 255u;
 
@@ -174,6 +175,11 @@ std::unique_ptr<RangerForestModel> FitRangerForestCPU(const RangerFitInput& inpu
 #ifdef USE_CUDA
 std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& input,
                                                        const RangerParams& params);
+#endif
+
+#ifdef USE_METAL
+std::unique_ptr<RangerForestModel> FitRangerForestMetal(const RangerFitInput& input,
+                                                        const RangerParams& params);
 #endif
 
 std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
