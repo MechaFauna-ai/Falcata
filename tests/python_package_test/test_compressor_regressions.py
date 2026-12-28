@@ -689,3 +689,65 @@ def test_direct_compressors_with_embedded_oblique_and_cat_ctr_pools() -> None:
             if method in ("quickscorer", "v-quickscorer", "rapidscorer", "fil"):
                 with pytest.raises(FalcataError, match="columns|features"):
                     cm.predict(np.zeros((4, 3), dtype=np.float32))
+
+
+@pytest.mark.skipif(not SCIPY_AVAILABLE, reason="scipy required")
+@pytest.mark.parametrize("task", ["binary", "regression"])
+def test_compressed_l2_model_predict_scipy_sparse(task: str) -> None:
+    """_CompressedL2Model.predict must extract top raw columns from CSR, CSC, and COO sparse matrices."""
+    from falcata.diverse_ensemble import _CompressedL2Model  # noqa: PLC0415
+
+    rng = np.random.default_rng(7)
+    n_rows = 800
+    X_dense = np.zeros((n_rows, 16), dtype=np.float32)
+    for j in range(16):
+        mask = rng.random(n_rows) < 0.45
+        X_dense[mask, j] = rng.standard_normal(int(mask.sum())).astype(np.float32)
+    # Place an XOR interaction plus small main effects in columns 0 and 1 so L1 ranks them first
+    # into l2_top_col_indices while L2 captures the interaction.
+    s0 = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=n_rows)
+    s1 = rng.choice(np.array([-1.0, 1.0], dtype=np.float32), size=n_rows)
+    X_dense[:, 0] = s0
+    X_dense[:, 1] = s1
+    signal = 3.0 * (s0 * s1) + 0.8 * s0 + 0.8 * s1
+    if task == "binary":
+        y = (signal > 0.0).astype(np.float32)
+    else:
+        y = (signal + 0.1 * rng.standard_normal(n_rows)).astype(np.float32)
+
+    X_csr = sp.csr_matrix(X_dense)
+    X_csc = sp.csc_matrix(X_dense)
+    X_coo_sub = sp.coo_matrix(X_dense[:40])
+
+    ens = flc.DiverseEnsemble(
+        task=task,
+        specs=[
+            flc.ModelSpec("d1a", {"max_depth": 1, "num_leaves": 2, "learning_rate": 0.08}),
+            flc.ModelSpec("d1b", {"max_depth": 1, "num_leaves": 2, "learning_rate": 0.05}),
+        ],
+        nfold=3,
+        num_boost_round=30,
+        early_stopping_rounds=5,
+        include_oblique=False,
+        include_linear_trees=False,
+        meta_learner="gbdt_residual",
+        compression="lossless-encoding",
+        device_type="cpu",
+        base_params={"num_threads": 2, "deterministic": True, "force_col_wise": True},
+        seed=42,
+    ).fit(X_csr, y)
+
+    cm = ens.compressed_model_
+    assert ens.l2_applied_ is True
+    assert isinstance(cm, _CompressedL2Model)
+    assert len(cm.l2_top_col_indices) > 0
+
+    ref = ens.predict(X_dense[:40])
+    ref_raw = ens.predict(X_dense[:40], raw_score=True)
+    for label, X_sub in (("csr", X_csr[:40]), ("csc", X_csc[:40]), ("coo", X_coo_sub)):
+        np.testing.assert_allclose(ens.predict(X_sub), ref, rtol=1e-6, atol=1e-6, err_msg=f"{task}/{label}")
+        np.testing.assert_allclose(
+            ens.predict(X_sub, raw_score=True), ref_raw, rtol=1e-6, atol=1e-6, err_msg=f"{task}/{label}/raw"
+        )
+    restored = pickle.loads(pickle.dumps(ens))
+    np.testing.assert_allclose(restored.predict(X_coo_sub), ref, rtol=1e-6, atol=1e-6)

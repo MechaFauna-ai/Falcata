@@ -297,16 +297,7 @@ class _CompressedL2Model:
         )
         fam_scaled = fam_raw * self.sig_scale if self.sig_scale != 1.0 else fam_raw
         z_l1 = fam_scaled @ self.l2_surviving_weights + self.l2_intercept
-        n_rows = fam_scaled.shape[0]
-        if self.l2_top_col_indices and n_rows > 0:
-            if PANDAS_INSTALLED and isinstance(X, pd_DataFrame):
-                x_top = np.ascontiguousarray(
-                    X.iloc[:, self.l2_top_col_indices].to_numpy(dtype=np.float32, na_value=np.nan)
-                )
-            else:
-                x_top = np.ascontiguousarray(np.asarray(X)[:, self.l2_top_col_indices], dtype=np.float32)
-        else:
-            x_top = np.empty((n_rows, len(self.l2_top_col_indices)), dtype=np.float32)
+        x_top = DiverseEnsemble._extract_l2_raw_cols(X, self.l2_top_col_indices)
         m_test = DiverseEnsemble._assemble_l2_matrix(z_l1, fam_scaled, x_top)
         l2_kw = {k: v for k, v in kwargs.items() if k not in ("validate_features", "predict_disable_shape_check")}
         delta = np.asarray(self.l2_compressed.predict(m_test, raw_score=True, **l2_kw), dtype=np.float64).ravel()
@@ -2461,6 +2452,7 @@ class DiverseEnsemble:
         self.freq_encoding = freq_encoding
         self.row_stats = row_stats
         self.parse_datetimes = parse_datetimes
+        self._skip_cat_datetime_auto: bool = False
         self.sparse_svd: Union[str, bool] = sparse_svd_norm
         self.sparse_svd_rank: int = parsed_svd_rank
         self.cat_ctr_rsfc = cat_ctr_rsfc
@@ -2939,8 +2931,12 @@ class DiverseEnsemble:
         self._datetime_specs = []
         self._datetime_input_columns = []
         self.datetime_cols_parsed_ = []
-        if self.parse_datetimes is False or (self.parse_datetimes == "auto" and self.compression is not None):
+        if self.parse_datetimes is False:
             return X
+        skip_cat_auto = bool(
+            getattr(self, "_skip_cat_datetime_auto", False)
+            or (self.parse_datetimes == "auto" and self.compression is not None)
+        )
         if not (PANDAS_INSTALLED and isinstance(X, pd_DataFrame)):
             return X
         if X.shape[0] < 4:
@@ -2983,6 +2979,8 @@ class DiverseEnsemble:
             dt_str = str(s.dtype)
             is_str_like = dt_str in ("object", "string", "str") or dt_str.startswith("string[")
             if dt_str == "category":
+                if skip_cat_auto:
+                    continue
                 cats = s.cat.categories
                 is_str_like = len(cats) >= 4 and (
                     str(cats.dtype) in ("object", "string", "str") or str(cats.dtype).startswith("string[")
@@ -5994,7 +5992,8 @@ class DiverseEnsemble:
         }
         return self
 
-    def _extract_l2_raw_cols(self, X: Any, col_indices: Sequence[int]) -> np.ndarray:
+    @staticmethod
+    def _extract_l2_raw_cols(X: Any, col_indices: Sequence[int]) -> np.ndarray:
         n_rows = int(X.shape[0]) if hasattr(X, "shape") else len(X)
         if not col_indices or n_rows == 0:
             return np.empty((n_rows, len(col_indices)), dtype=np.float32)
@@ -6142,10 +6141,7 @@ class DiverseEnsemble:
         for sp in specs_copy or ():
             if isinstance(sp.signed_magnitude, SignedMagnitude):
                 sp.signed_magnitude = sp.signed_magnitude.take(tr_idx)
-        inner_parse_dt: Union[str, bool] = (
-            False if (self.parse_datetimes == "auto" and self.compression is not None) else self.parse_datetimes
-        )
-        return DiverseEnsemble(
+        inner = DiverseEnsemble(
             task=self.task,
             num_class=self.num_class,
             specs=specs_copy,
@@ -6188,7 +6184,7 @@ class DiverseEnsemble:
             groupby_aggs=self.groupby_aggs,
             freq_encoding=self.freq_encoding,
             row_stats=self.row_stats,
-            parse_datetimes=inner_parse_dt,
+            parse_datetimes=self.parse_datetimes,
             sparse_svd=self.sparse_svd,
             sparse_svd_rank=self.sparse_svd_rank,
             cat_ctr_rsfc=self.cat_ctr_rsfc,
@@ -6214,6 +6210,9 @@ class DiverseEnsemble:
             include_sparse_oblique=self.include_sparse_oblique,
             soft_labels=self.soft_labels,
         )
+        if self.parse_datetimes == "auto" and self.compression is not None:
+            inner._skip_cat_datetime_auto = True
+        return inner
 
     def _fit_l2_residual_stacker_nested(
         self,
