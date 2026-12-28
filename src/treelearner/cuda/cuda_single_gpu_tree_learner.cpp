@@ -9327,10 +9327,9 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       global_timer.Stop("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
     }
   }
-  if (vec_needs_full_refit_ &&
-      (config_->post_prune_gamma > 0.0 || config_->path_smooth > static_cast<double>(kEpsilon))) {
+  if (vec_needs_full_refit_ && (config_->post_prune_gamma > 0.0 || vector_leaf_cpu::UsesRefitWalk(config_))) {
     // both need the host tree first: pruning decides on its gains (and the merged leaves are then refitted on all
-    // their rows), the smoothed refit walks its nodes. The per-target leaf outputs do not exist yet.
+    // their rows), the refit with path_smooth or monotone constraints walks its nodes. The per-target leaf outputs do not exist yet.
     tree->SetLeafVectorsPending(true);
     if (!to_host_done) {
       tree_to_host(std::function<void()>(), false);
@@ -10369,8 +10368,8 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
       vec_hessian_weights_uploaded_ = false;
       Log::Fatal("Changing vector-leaf target count (%d -> %d), split-finding sketch planes (%d -> %d), "
                  "or sketch_method (%s -> %s) via reset_parameter is not supported on an initialized CUDA tree learner. "
-                 "sketch_method=auto depends on lambda_l1, max_delta_step and missing labels: to change those, set "
-                 "sketch_method=%s from the start.",
+                 "sketch_method=auto depends on lambda_l1, max_delta_step, monotone_constraints and missing labels: to "
+                 "change those, set sketch_method=%s from the start.",
                  old_vec_full_targets, new_full, old_vec_sketch_targets, new_planes,
                  old_config->ResolvedSketchMethod(vec_labels_differ_).c_str(), new_method.c_str(),
                  config->boosting == std::string("rf") ? "random_sample" : "top_k");
