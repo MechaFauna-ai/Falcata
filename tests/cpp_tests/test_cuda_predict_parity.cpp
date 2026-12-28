@@ -704,4 +704,43 @@ TEST(CUDAPredictParity, ArrowAllTypesNullsOffsetsAndMultiChunk) {
   EXPECT_EQ(FLC_BoosterFree(booster), 0);
 }
 
+TEST(CUDAPredictParity, CompositeContributionsFromHostAndDeviceMemory) {
+  if (!HasCUDADevice()) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  const int32_t nrow = 700, ncol = 6;
+  std::mt19937 rng(7);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::vector<float> X(static_cast<size_t>(nrow) * ncol);
+  for (auto& v : X) v = norm(rng);
+  std::vector<float> y(nrow);
+  for (int32_t i = 0; i < nrow; ++i) y[i] = X[i * ncol] - X[i * ncol + 1] * X[i * ncol + 2];
+  const char* params = "objective=regression device_type=cpu num_leaves=15 min_data_in_leaf=5 verbosity=-1";
+  BoosterHandle first = TrainBooster(X, nrow, ncol, y, "verbosity=-1", params, 6);
+  BoosterHandle second = TrainBooster(X, nrow, ncol, y, "verbosity=-1", params, 3);
+  BoosterHandle comp = nullptr;
+  ASSERT_EQ(FLC_BoosterCreateCompositeAdditive(first, second, 0, 0.0, 0.0, 0.0, "regression", &comp), 0)
+      << FLC_GetLastError();
+  const std::vector<double> cpu =
+      PredictMatCPU(comp, X.data(), C_API_DTYPE_FLOAT32, nrow, ncol, 1, C_API_PREDICT_CONTRIB);
+  EXPECT_EQ(cpu, PredictMatCUDA(comp, X.data(), C_API_DTYPE_FLOAT32, nrow, ncol, ncol, 1, C_API_PREDICT_CONTRIB, 1));
+
+  float* d_x = nullptr;
+  double* d_out = nullptr;
+  ASSERT_EQ(cudaMalloc(&d_x, X.size() * sizeof(float)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_out, cpu.size() * sizeof(double)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_x, X.data(), X.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  int64_t out_len = 0;
+  ASSERT_EQ(FLC_BoosterPredictForMatCUDA(comp, d_x, C_API_DTYPE_FLOAT32, nrow, ncol, ncol, 1, /*data_on_device=*/1,
+                                         nullptr, C_API_PREDICT_CONTRIB, 0, -1, "", 1, &out_len, d_out, nullptr), 0)
+      << FLC_GetLastError();
+  ASSERT_EQ(out_len, static_cast<int64_t>(cpu.size()));
+  std::vector<double> device(cpu.size());
+  ASSERT_EQ(cudaMemcpy(device.data(), d_out, device.size() * sizeof(double), cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(cpu, device);
+  EXPECT_EQ(cudaFree(d_x), cudaSuccess);
+  EXPECT_EQ(cudaFree(d_out), cudaSuccess);
+  for (BoosterHandle b : {comp, second, first}) EXPECT_EQ(FLC_BoosterFree(b), 0);
+}
+
 }  // namespace

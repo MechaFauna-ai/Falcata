@@ -30,6 +30,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - New: `paired_group_bootstrap()` (`FLC_PairedGroupBootstrap`) estimates the
   uncertainty of the difference in RMSE or pooled Pearson correlation between two
   sets of predictions, resampling whole groups of rows, on CPU and CUDA (#1058).
+- `shap_explanation(X)` on `Booster`, the scikit-learn estimators and
+  `DiverseEnsemble` returns a `shap.Explanation` for shap's plots, with one value
+  per input column. `pred_contrib` also works for composites of plain tree models.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in
   `DiverseEnsemble`: 2-stage GPU successive halving (`preset="max"` /
   `"tabarena"`), native zero-dependency C++/CUDA TabM-mini neural tabular zoo

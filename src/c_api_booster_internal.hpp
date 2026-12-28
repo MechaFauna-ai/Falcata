@@ -348,6 +348,10 @@ class Booster {
                                const std::string& model_name,
                                bool raw_score) const;
 
+  int64_t ContribToInput(const double* contrib, int64_t contrib_len, int64_t nrow, int start_iteration,
+                         int num_iteration, const int32_t* column_sources, int32_t num_source_columns,
+                         int64_t out_capacity, double* out) const;
+
   std::string ExportPmml(int start_iteration, int num_iteration,
                          const std::string& model_name,
                          bool raw_score) const;

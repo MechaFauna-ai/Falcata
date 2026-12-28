@@ -20,6 +20,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -260,6 +261,8 @@ constexpr uint32_t CompositeBoosting::kBinaryVersionV1;
 constexpr uint32_t CompositeBoosting::kBinaryVersion;
 
 void CompositeBoosting::ResetAllFields() {
+  contrib_ready_.store(false);
+  contrib_terms_.clear();
   kind_ = CompositeKind::kAdditiveResidual;
   num_raw_features_ = 0;
   num_class_ = 1;
@@ -716,6 +719,39 @@ std::unique_ptr<CompositeBoosting> CompositeBoosting::CreateHybrid(
   return comp;
 }
 
+namespace {
+/*! \brief writes the row a submodel's trees read: the raw columns, then what its embedded pools compute from them */
+void AugmentRawRow(const GBDT& sub, const double* src, int num_raw_features, int aug_width, double* dst) {
+  const EmbeddedCatCTRPool* ctr = sub.GetCatCTRPool();
+  const EmbeddedFeaturePool* fp = sub.GetFeaturePool();
+  const EmbeddedObliquePool* ob = sub.GetObliquePool();
+  const bool need_san = sub.NeedsZeroThresholdSanitize();
+  if (need_san) {
+    for (int j = 0; j < num_raw_features; ++j) {
+      const double v = src[j];
+      dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
+    }
+  } else {
+    std::memcpy(dst, src, static_cast<size_t>(num_raw_features) * sizeof(double));
+  }
+  if (ctr != nullptr) {
+    ctr->ComputeCTRRow(dst, dst + ctr->num_raw_features);
+  }
+  if (fp != nullptr) {
+    fp->ComputeFeaturesRow(dst, dst + fp->num_input_features);
+  }
+  if (ob != nullptr) {
+    ob->ComputeProjectionsRow(dst, dst + ob->num_raw_features);
+  }
+  if (need_san && (ctr != nullptr || fp != nullptr || ob != nullptr)) {
+    for (int j = num_raw_features; j < aug_width; ++j) {
+      const double v = dst[j];
+      if (v != 0.0 && std::fabs(v) <= kZeroThreshold) dst[j] = 0.0;
+    }
+  }
+}
+}  // namespace
+
 void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
                                            const double* const* raw_rows,
                                            int num_rows,
@@ -742,30 +778,7 @@ void CompositeBoosting::EvalGBDTOnRawBatch(const GBDT& sub,
   aug_ptrs.resize(static_cast<size_t>(num_rows));
   for (int r = 0; r < num_rows; ++r) {
     double* dst = aug_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(aug_width);
-    if (need_san) {
-      const double* src = raw_rows[r];
-      for (int j = 0; j < num_raw_features; ++j) {
-        const double v = src[j];
-        dst[j] = (std::fabs(v) > kZeroThreshold || std::isnan(v)) ? v : 0.0;
-      }
-    } else {
-      std::memcpy(dst, raw_rows[r], static_cast<size_t>(num_raw_features) * sizeof(double));
-    }
-    if (ctr != nullptr) {
-      ctr->ComputeCTRRow(dst, dst + ctr->num_raw_features);
-    }
-    if (fp != nullptr) {
-      fp->ComputeFeaturesRow(dst, dst + fp->num_input_features);
-    }
-    if (ob != nullptr) {
-      ob->ComputeProjectionsRow(dst, dst + ob->num_raw_features);
-    }
-    if (need_san && (ctr != nullptr || fp != nullptr || ob != nullptr)) {
-      for (int j = num_raw_features; j < aug_width; ++j) {
-        const double v = dst[j];
-        if (v != 0.0 && std::fabs(v) <= kZeroThreshold) dst[j] = 0.0;
-      }
-    }
+    AugmentRawRow(sub, raw_rows[r], num_raw_features, aug_width, dst);
     aug_ptrs[static_cast<size_t>(r)] = dst;
   }
   sub.PredictDenseBatchInRange(aug_ptrs.data(), num_rows, out_raw, /*is_raw_score=*/true, &kNoEs, full_range);
@@ -855,7 +868,7 @@ Boosting::PredictRange CompositeBoosting::ResolvePredictRange(int start_iteratio
                                                               int num_iteration,
                                                               bool is_pred_contrib) const {
   if (is_pred_contrib) {
-    Log::Fatal("PredictContrib is not supported on CompositeBoosting");
+    (void)ContribTerms();
   }
   const int cur_iter = GetCurrentIteration();
   if (start_iteration > 0 || (num_iteration > 0 && num_iteration != cur_iter)) {
@@ -874,10 +887,15 @@ int CompositeBoosting::NumPredictOneRow(int start_iteration, int num_iteration,
   if (is_pred_leaf) {
     Log::Fatal("PredictLeafIndex is not supported on CompositeBoosting");
   }
+  (void)ResolvePredictRange(start_iteration, num_iteration, is_pred_contrib);
   if (is_pred_contrib) {
-    Log::Fatal("PredictContrib is not supported on CompositeBoosting");
+    const int64_t width = static_cast<int64_t>(num_class_) * (static_cast<int64_t>(num_raw_features_) + 1);
+    if (width > std::numeric_limits<int>::max()) {
+      Log::Fatal("CompositeBoosting: a row of feature contributions has %" PRId64 " values, more than fit in int32",
+                 width);
+    }
+    return static_cast<int>(width);
   }
-  (void)ResolvePredictRange(start_iteration, num_iteration, false);
   return num_class_;
 }
 
@@ -1180,20 +1198,149 @@ void CompositeBoosting::PredictLeafIndexByMapInRange(const std::unordered_map<in
                                                      const PredictRange&) const {
   Log::Fatal("PredictLeafIndex is not supported on CompositeBoosting");
 }
-void CompositeBoosting::PredictContrib(const double*, double*) const {
-  Log::Fatal("PredictContrib is not supported on CompositeBoosting");
+
+const std::vector<CompositeBoosting::ContribTerm>& CompositeBoosting::ContribTerms() const {
+  if (contrib_ready_.load(std::memory_order_acquire)) {
+    return contrib_terms_;
+  }
+  std::lock_guard<std::mutex> lock(contrib_mutex_);
+  if (contrib_ready_.load(std::memory_order_relaxed)) {
+    return contrib_terms_;
+  }
+  const char* reason = nullptr;
+  if (kind_ == CompositeKind::kL2ResidualStack) {
+    reason = "an L2 residual stack (its second stage splits on the first stage's predictions)";
+  } else if (IsLinear()) {
+    reason = "linear trees";
+  } else if (has_clip_bounds_ && secondary_ != nullptr) {
+    reason = "a clipped submodel";
+  } else {
+    for (const auto& term : log1p_terms_) {
+      if (term.weight != 0.0) {
+        reason = "log1p-target submodels";
+      }
+    }
+    if (rff_term_ != nullptr && rff_term_->weight != 0.0) {
+      reason = "a random Fourier feature model";
+    }
+    for (const auto& term : neural_terms_) {
+      if (term.weight != 0.0) {
+        reason = "a neural network";
+      }
+    }
+  }
+  if (reason != nullptr) {
+    Log::Fatal("Feature contributions (pred_contrib) are not available for this composite model: it contains %s. "
+               "Use a model-agnostic explainer on its predictions instead.", reason);
+  }
+  contrib_terms_.clear();
+  auto add = [this](const GBDT* booster, double weight) {
+    if (booster != nullptr) {
+      ContribTerm term;
+      term.booster = booster;
+      term.weight = weight;
+      term.range = booster->ResolvePredictRange(0, -1, true);
+      term.to_input.reset(new InputContribMap(booster));
+      contrib_terms_.push_back(std::move(term));
+    }
+  };
+  add(primary_.get(), 1.0);
+  add(secondary_.get(), kind_ == CompositeKind::kHybridAdditive ? linear_weight_ : 1.0);
+  contrib_ready_.store(true, std::memory_order_release);
+  return contrib_terms_;
 }
-void CompositeBoosting::PredictContribByMap(const std::unordered_map<int, double>&,
-                                            std::vector<std::unordered_map<int, double>>*) const {
-  Log::Fatal("PredictContrib is not supported on CompositeBoosting");
+
+void CompositeBoosting::AddContribIntercepts(double* output) const {
+  const size_t stride = static_cast<size_t>(num_raw_features_) + 1;
+  for (int k = 0; k < num_class_; ++k) {
+    double intercept = 0.0;
+    if (kind_ == CompositeKind::kHybridAdditive) {
+      intercept = hybrid_class_intercepts_.empty() ? hybrid_scalar_intercept_
+                                                   : hybrid_class_intercepts_[static_cast<size_t>(k)];
+    } else if (primary_ == nullptr) {
+      intercept = fallback_intercept_;
+    }
+    output[static_cast<size_t>(k) * stride + stride - 1] += intercept;
+  }
 }
-void CompositeBoosting::PredictContribInRange(const double*, double*, const PredictRange&) const {
-  Log::Fatal("PredictContrib is not supported on CompositeBoosting");
+
+void CompositeBoosting::PredictContrib(const double* features, double* output) const {
+  PredictContribInRange(features, output, ResolvePredictRange(0, -1, true));
 }
-void CompositeBoosting::PredictContribByMapInRange(const std::unordered_map<int, double>&,
-                                                   std::vector<std::unordered_map<int, double>>*,
-                                                   const PredictRange&) const {
-  Log::Fatal("PredictContrib is not supported on CompositeBoosting");
+
+void CompositeBoosting::PredictContribByMap(const std::unordered_map<int, double>& features,
+                                            std::vector<std::unordered_map<int, double>>* output) const {
+  PredictContribByMapInRange(features, output, ResolvePredictRange(0, -1, true));
+}
+
+void CompositeBoosting::PredictContribInRange(const double* features, double* output, const PredictRange&) const {
+  const size_t stride = static_cast<size_t>(num_raw_features_) + 1;
+  std::fill(output, output + stride * static_cast<size_t>(num_class_), 0.0);
+  std::vector<double> row;
+  std::vector<double> contrib;
+  for (const ContribTerm& term : ContribTerms()) {
+    const GBDT& sub = *term.booster;
+    const int aug_width = std::max(num_raw_features_, sub.MaxFeatureIdx() + 1);
+    row.resize(static_cast<size_t>(aug_width));
+    AugmentRawRow(sub, features, num_raw_features_, aug_width, row.data());
+    const size_t sub_stride = static_cast<size_t>(sub.MaxFeatureIdx()) + 2;
+    contrib.resize(sub_stride * static_cast<size_t>(num_class_));
+    sub.PredictContribInRange(row.data(), contrib.data(), term.range);
+    for (int k = 0; k < num_class_; ++k) {
+      term.to_input->AddFolded(contrib.data() + static_cast<size_t>(k) * sub_stride, term.weight,
+                               output + static_cast<size_t>(k) * stride);
+    }
+  }
+  AddContribIntercepts(output);
+}
+
+void CompositeBoosting::PredictContribByMapInRange(const std::unordered_map<int, double>& features,
+                                                   std::vector<std::unordered_map<int, double>>* output,
+                                                   const PredictRange& range) const {
+  const size_t stride = static_cast<size_t>(num_raw_features_) + 1;
+  const std::vector<ContribTerm>& terms = ContribTerms();
+  const bool has_pools = std::any_of(terms.begin(), terms.end(), [](const ContribTerm& term) {
+    return term.booster->GetCatCTRPool() != nullptr || term.booster->GetFeaturePool() != nullptr ||
+           term.booster->GetObliquePool() != nullptr;
+  });
+  if (!has_pools) {
+    // the submodels split on the input columns only, so a wide sparse row stays sparse
+    std::unordered_map<int, double> row;
+    for (const auto& kv : features) {
+      if (std::fabs(kv.second) > kZeroThreshold || std::isnan(kv.second)) {
+        row.insert(kv);
+      }
+    }
+    for (const ContribTerm& term : terms) {
+      std::vector<std::unordered_map<int, double>> part(static_cast<size_t>(num_class_));
+      term.booster->PredictContribByMapInRange(row, &part, term.range);
+      const int num_features = term.booster->MaxFeatureIdx() + 1;
+      for (int k = 0; k < num_class_; ++k) {
+        for (const auto& kv : part[static_cast<size_t>(k)]) {
+          const int column = kv.first == num_features ? num_raw_features_ : kv.first;
+          (*output)[static_cast<size_t>(k)][column] += term.weight * kv.second;
+        }
+      }
+    }
+    std::vector<double> intercepts(stride * static_cast<size_t>(num_class_), 0.0);
+    AddContribIntercepts(intercepts.data());
+    for (int k = 0; k < num_class_; ++k) {
+      (*output)[static_cast<size_t>(k)][num_raw_features_] += intercepts[static_cast<size_t>(k + 1) * stride - 1];
+    }
+    return;
+  }
+  std::vector<double> dense;
+  ExpandMapRow(features, &dense);
+  std::vector<double> contrib(stride * static_cast<size_t>(num_class_));
+  PredictContribInRange(dense.data(), contrib.data(), range);
+  for (int k = 0; k < num_class_; ++k) {
+    for (size_t j = 0; j < stride; ++j) {
+      const double v = contrib[static_cast<size_t>(k) * stride + j];
+      if (v != 0.0) {
+        (*output)[static_cast<size_t>(k)][static_cast<int>(j)] = v;
+      }
+    }
+  }
 }
 
 void CompositeBoosting::ConvertRawToPrediction(double* output, const PredictRange&) const {

@@ -9520,6 +9520,68 @@ class Booster:
             validate_features=validate_features,
         )
 
+    def shap_explanation(
+        self,
+        data: Any,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        *,
+        output_names: Optional[Iterable[Any]] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Explain predictions as a ``shap.Explanation``, ready for shap's plots.
+
+        Needs the ``shap`` package, imported only when this is called. The values come from Falcata's own exact
+        TreeSHAP (``pred_contrib=True``), not from shap's explainers, and differ from the ``pred_contrib`` matrix in
+        two ways:
+
+        - they are contributions of the columns of the input. A model with embedded pools (target statistics,
+          feature interactions, oblique projections) also splits on features it computes from those columns; each
+          computed feature's contribution is divided over the columns it comes from, an oblique projection by
+          absolute weight and most others equally;
+        - for a random forest they are divided by the number of trees per output, because its output is an average.
+
+        For every row ``values.sum(axis=1) + base_values`` is the margin the model's output transform (such as the
+        sigmoid) is applied to.
+
+        Parameters
+        ----------
+        data : numpy array, pandas DataFrame, scipy.sparse, pyarrow Table, polars DataFrame or device array
+            Rows to explain.
+        start_iteration : int, optional (default=0)
+            Start index of the iteration to explain.
+        num_iteration : int or None, optional (default=None)
+            Number of iterations to explain, with the meaning it has in ``predict()``.
+        output_names : sequence or None, optional (default=None)
+            Names of the classes or targets of a model with more than one output.
+        **kwargs
+            Other arguments of ``predict()``, such as ``device="cuda"``.
+
+        Returns
+        -------
+        explanation : shap.Explanation
+            ``values`` has shape (rows, columns), or (rows, columns, outputs) for a model with several outputs, and
+            ``base_values`` (rows,) or (rows, outputs). For a DataFrame with categorical columns ``data`` holds the
+            category codes and ``display_data`` the original values.
+
+        Raises
+        ------
+        FalcataError
+            For models without exact contributions: linear trees, sparse oblique splits, vector leaves, and
+            composites with a clipped, log1p-target, random Fourier feature, neural or stacked part.
+        """
+        from .explain import _shap_explanation  # noqa: PLC0415
+
+        return _shap_explanation(
+            self,
+            data,
+            predict=self.predict,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            output_names=output_names,
+            **kwargs,
+        )
+
     def predict_virtual_ensemble(
         self,
         data: _FALCATA_PredictDataType,

@@ -77,6 +77,9 @@ __all__ = [
     "select_ensemble_weights",
 ]
 
+# the columns a parsed datetime column becomes, named __dt_<column>_<part>
+_DATETIME_PARTS = ("days", "year", "month", "day", "dow", "doy")
+
 
 @dataclass
 class ModelSpec:
@@ -2807,14 +2810,7 @@ class DiverseEnsemble:
                 dt_df = pd.DataFrame(
                     feats_f64.astype(np.float32),
                     index=X.index,
-                    columns=[
-                        f"__dt_{cname}_days",
-                        f"__dt_{cname}_year",
-                        f"__dt_{cname}_month",
-                        f"__dt_{cname}_day",
-                        f"__dt_{cname}_dow",
-                        f"__dt_{cname}_doy",
-                    ],
+                    columns=[f"__dt_{cname}_{part}" for part in _DATETIME_PARTS],
                 )
                 parts.append(dt_df)
                 days_cols_f64.append((cname, feats_f64[:, 0]))
@@ -2829,6 +2825,17 @@ class DiverseEnsemble:
                     ).astype(np.float32)
             parts.append(pd.DataFrame(diff_data, index=X.index))
         return pd.concat(parts, axis=1)
+
+    @staticmethod
+    def _datetime_sources(col_order: Sequence[Any], parsed: Any) -> List[Tuple[Any, Any]]:
+        """Return the two input columns behind each column of :meth:`_expand_datetime_frame` (twice the same for one)."""
+        sources: List[Tuple[Any, Any]] = []
+        for col in col_order:
+            sources.extend([(col, col)] * (len(_DATETIME_PARTS) if col in parsed else 1))
+        dates = [col for col in col_order if col in parsed]
+        # keyed by name as there: a difference whose name repeats replaces the earlier one
+        diffs = {f"__dt_diff_{a}_{b}": (a, b) for i, a in enumerate(dates) for b in dates[i + 1 :]}
+        return sources + list(diffs.values())
 
     def _fit_parse_datetimes(self, X: Any, base_params: Dict[str, Any]) -> Any:
         """Detect string/categorical datetime columns via native C++ FLC_ParseDatetimeStrings and expand to numerics."""
@@ -7296,6 +7303,33 @@ class DiverseEnsemble:
         if unified is None:
             raise FalcataError("No models were selected.")
         return unified
+
+    def shap_explanation(self, X: Any, **kwargs: Any) -> Any:
+        """Explain predictions as a ``shap.Explanation`` over the columns of ``X`` (needs the ``shap`` package).
+
+        Explains the Booster :meth:`to_booster` returns; see :meth:`falcata.Booster.shap_explanation` for how the
+        contributions of computed features are divided over the input columns. A parsed datetime column gets the sum
+        of the columns derived from it, and half of its differences with other datetime columns.
+
+        Raises ``FalcataError`` when the ensemble has no exact contributions: it selected linear-tree, log1p-target,
+        RFF or neural members, applied L2 stacking, or averages probabilities or ranks.
+        """
+        if getattr(self, "compressed_model_", None) is not None:
+            raise FalcataError(
+                "This ensemble predicts with a compressed model, for which there are no feature contributions. Use "
+                "to_booster().shap_explanation(X) to explain the full model."
+            )
+        booster = self.to_booster()
+        from .explain import _shap_explanation  # noqa: PLC0415
+
+        X_model = self._apply_parse_datetimes(X)
+        if X_model is not X:
+            order = getattr(self, "_datetime_input_columns", None) or list(X.columns)
+            sources = self._datetime_sources(order, {col for col, _ in self._datetime_specs})
+            position = {col: i for i, col in enumerate(X.columns)}
+            derived_from = np.array([[position[a], position[b]] for a, b in sources], dtype=np.int32)
+            kwargs.update(derived_from=derived_from, display_X=X)
+        return _shap_explanation(booster, X_model, predict=booster.predict, **kwargs)
 
     def compress(self, method: str, **kwargs: Any) -> Any:
         """Losslessly compress the compiled ensemble Booster using the specified compressor."""

@@ -63,6 +63,8 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`
   - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`, `FLC_BoosterConvertRawScores`
 
+- **Feature contributions per input column**: `FLC_BoosterContribToInput` — turns `C_API_PREDICT_CONTRIB` values into contributions of the input columns (embedded pools) on the scale of the averaged margin (random forests).
+
 - **Uncertainty, PGBM & Distributional Prediction**:
   - `FLC_BoosterPredictVirtualEnsembleForMat`, `FLC_BoosterVirtualEnsembleOutputWidth` — Single-pass virtual-ensemble mean & uncertainty scoring.
   - `FLC_BoosterPredictPGBMForMat`, `FLC_BoosterCalibratePGBM`, `FLC_BoosterPGBMIntervals` — PGBM leaf variance propagation, NLL `tree_correlation` calibration, and two-sided Normal prediction intervals.

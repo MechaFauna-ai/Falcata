@@ -734,6 +734,46 @@ inter = booster.predict(X_test, pred_interactions=True, device="cuda")
 
 ---
 
+### Plots with the `shap` package (`shap_explanation`)
+
+`shap_explanation(X)` returns a `shap.Explanation`, which every `shap.plots` function accepts. It is available on
+`Booster`, on the scikit-learn estimators and on `DiverseEnsemble`, and imports `shap` only when called:
+
+```python
+import shap
+
+explanation = model.shap_explanation(X_test)  # device="cuda" and other predict() arguments work too
+shap.plots.beeswarm(explanation)
+shap.plots.waterfall(explanation[0])
+```
+
+For a multiclass model, pick one class first: `shap.plots.beeswarm(explanation[:, :, "class name"])`. DataFrames,
+categorical columns and sparse matrices are supported.
+
+`shap.TreeExplainer` does not accept Falcata models, so the values are Falcata's own (`pred_contrib`). Every row's
+values and base value add up to the margin the output transform is applied to. They differ from the `pred_contrib`
+matrix for two kinds of models:
+
+- **Random forests.** `pred_contrib` adds up to `raw_score`, which is the sum over the trees. The explanation is
+  divided by the number of trees per output, so it adds up to the average the forest predicts from.
+- **Models with embedded pools**, such as most `DiverseEnsemble` models. Their trees also split on features computed
+  from the input columns, and `pred_contrib` has a value for each of those. The explanation has one value per input
+  column: each computed feature's value is divided over the columns it is computed from. An oblique projection is
+  divided by absolute weight, an SVD component by absolute loading, and everything else equally. This is a rule for
+  sharing exact values, not the Shapley values of the input columns themselves, which TreeSHAP cannot compute.
+
+Composite models work when they are a weighted sum of tree models. There are no exact contributions for linear trees,
+sparse oblique splits, vector leaves, or composites with a clipped, log1p-target, RFF, neural or stacked part. Those
+raise `FalcataError`. For numeric input, a model-agnostic explainer works for all of them (SHAP's own code raises an
+error for string categories):
+
+```python
+background = X_train[:100]
+explanation = shap.PermutationExplainer(model.predict, background)(X_test[:50])  # predict_proba for a classifier
+```
+
+---
+
 ## 14. Native C++ Conformal Prediction (`ConformalRegressor`, `ConformalClassifier`)
 
 Falcata provides a zero-dependency, OpenMP-parallelized native C++ conformal prediction suite (`FLC_Conformal*` C API, `flc.ConformalRegressor`, `flc.ConformalClassifier`) that pairs directly with Falcata's all-folds GPU `flc.cv()`, `objective="multi_quantile"` vector leaves, `objective="rmse_with_uncertainty"`, and `predict_virtual_ensemble()`:
