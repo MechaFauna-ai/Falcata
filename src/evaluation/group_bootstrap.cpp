@@ -450,14 +450,17 @@ Scores PointScores(const std::vector<MomentGroup>& groups, Centers* global) {
 template <typename GROUP>
 std::unique_ptr<DrawSummer<GROUP>> CreateDrawSummer(const std::vector<GROUP>& groups, const Options& options,
                                                     int threads) {
-  SpecializedDevice device = ResolveSpecializedDevice(options.device_mode, "Paired group bootstrap");
+  [[maybe_unused]] SpecializedDevice device = ResolveSpecializedDevice(options.device_mode, "Paired group bootstrap");
+#ifdef USE_METAL
   if (device == SpecializedDevice::kMetal) {
-    if (options.device_mode == static_cast<int>(SpecializedDevice::kMetal)) {
-      Log::Fatal("Paired group bootstrap has no Metal implementation; use the CPU");
+    const bool explicit_metal = (options.device_mode == static_cast<int>(SpecializedDevice::kMetal));
+    if (explicit_metal ||
+        ShouldUseMetalGroupBootstrap(static_cast<int32_t>(groups.size()), options.num_replicates)) {
+      return CreateDrawSummerMetal(groups, options.seed, threads, explicit_metal);
     }
-    Log::Warning("Paired group bootstrap has no Metal implementation; running on the CPU");
     device = SpecializedDevice::kCPU;
   }
+#endif
 #ifdef USE_CUDA
   if (device == SpecializedDevice::kCUDA) {
     return CreateDrawSummerCUDA(groups, options.seed, options.gpu_device_id);

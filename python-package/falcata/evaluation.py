@@ -111,7 +111,8 @@ def paired_group_bootstrap(
     seed : int, optional (default=0)
         Random seed, not negative. A seed draws the same groups on every device and with any number of threads.
     device : str, optional (default="auto")
-        ``"cpu"``, ``"cuda"``, or ``"auto"`` for CUDA if available and the CPU otherwise. There is no Metal version.
+        ``"cpu"``, ``"cuda"``, ``"metal"``, or ``"auto"`` (CUDA if available; Metal on Apple Silicon when
+        ``num_groups * num_replicates >= 50,000,000``; CPU otherwise).
     gpu_device_id : int, optional (default=0)
         CUDA device.
     num_threads : int, optional (default=0)
