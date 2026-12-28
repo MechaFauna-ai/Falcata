@@ -89,7 +89,7 @@ class CSVParser: public Parser {
       if (idx == label_idx_) {
         *out_label = val;
         offset = -1;
-      } else if (std::fabs(val) > kZeroThreshold || std::isnan(val)) {
+      } else if ((preserve_tiny_nonzero_ && val != 0.0) || std::fabs(val) > kZeroThreshold || std::isnan(val)) {
         out_features->emplace_back(idx + offset, val);
       }
       ++idx;
@@ -110,10 +110,15 @@ class CSVParser: public Parser {
     return total_columns_ - (label_idx_ >= 0);
   }
 
+  inline void SetPreserveTinyNonzero(bool preserve) override {
+    preserve_tiny_nonzero_ = preserve;
+  }
+
  private:
   int label_idx_ = 0;
   int total_columns_ = -1;
   AtofFunc atof_;
+  bool preserve_tiny_nonzero_ = false;
 };
 
 class TSVParser: public Parser {
@@ -134,7 +139,7 @@ class TSVParser: public Parser {
       if (idx == label_idx_) {
         *out_label = val;
         offset = -1;
-      } else if (std::fabs(val) > kZeroThreshold || std::isnan(val)) {
+      } else if ((preserve_tiny_nonzero_ && val != 0.0) || std::fabs(val) > kZeroThreshold || std::isnan(val)) {
         out_features->emplace_back(idx + offset, val);
       }
       ++idx;
@@ -155,10 +160,15 @@ class TSVParser: public Parser {
     return total_columns_ - (label_idx_ >= 0);
   }
 
+  inline void SetPreserveTinyNonzero(bool preserve) override {
+    preserve_tiny_nonzero_ = preserve;
+  }
+
  private:
   int label_idx_ = 0;
   int total_columns_ = -1;
   AtofFunc atof_;
+  bool preserve_tiny_nonzero_ = false;
 };
 
 class LibSVMParser: public Parser {

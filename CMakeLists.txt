@@ -1516,6 +1516,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_ensemble_l2_stacker.cpp
       tests/cpp_tests/test_ensemble_planner.cpp
       tests/cpp_tests/test_composite_boosting.cpp
+      tests/cpp_tests/test_cuda_binary_vec_composite_fixes.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_cross_fit_teacher.cpp

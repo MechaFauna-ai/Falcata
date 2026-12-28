@@ -232,6 +232,9 @@ class Predictor {
   inline bool needs_zero_threshold_sanitize() const {
     return boosting_->NeedsZeroThresholdSanitize();
   }
+  inline bool is_composite() const {
+    return boosting_->IsComposite();
+  }
 
   /*!
   * \brief predicting on data, then saving result to disk
@@ -294,6 +297,9 @@ class Predictor {
 
     if (parser == nullptr) {
       Log::Fatal("Could not recognize the data format of data file %s", data_filename);
+    }
+    if (has_embedded_transform() || boosting_->IsComposite()) {
+      parser->SetPreserveTinyNonzero(true);
     }
     if (!header && !disable_shape_check && parser->NumFeatures() != expected_cols) {
       Log::Fatal("The number of features in data (%d) is not the same as it was in training data (%d).\n" \

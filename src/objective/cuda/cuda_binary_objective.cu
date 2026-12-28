@@ -349,8 +349,7 @@ __global__ void GetGradientsKernel_BinaryLogloss(const double* cuda_scores, cons
   score_t h_min = kMaxScore;
   score_t h_max = kMinScore;
   if (data_index < num_data) {
-    const label_t cuda_label = static_cast<int>(cuda_labels[data_index]);
-    const int is_pos = cuda_label > 0 ? 1 : 0;
+    const int is_pos = cuda_labels[data_index] > 0 ? 1 : 0;
     const double score = cuda_scores[data_index];
     const label_t sample_weight_raw = USE_WEIGHT ? cuda_weights[data_index] : static_cast<label_t>(1.0f);
     score_t grad_val = 0.0f;
@@ -436,8 +435,7 @@ __global__ void GetGradientsChunk256Kernel_BinaryLogloss(
   for (int k = 0; k < kRowsPerThread; ++k) {
     const data_size_t data_index = chunk_start + static_cast<data_size_t>(k * kThreads + threadIdx.x);
     if (full_chunk || data_index < num_data) {
-      const label_t cuda_label = static_cast<int>(cuda_labels[data_index]);
-      const int is_pos = cuda_label > 0 ? 1 : 0;
+      const int is_pos = cuda_labels[data_index] > 0 ? 1 : 0;
       const double score = cuda_scores[data_index];
       const label_t sample_weight_raw = USE_WEIGHT ? cuda_weights[data_index] : static_cast<label_t>(1.0f);
       score_t grad_val = 0.0f;

@@ -607,6 +607,11 @@ class Parser {
   virtual int NumFeatures() const = 0;
 
   /*!
+  * \brief Preserve nonzero values within kZeroThreshold (e.g. for embedded FeaturePool / Composite prediction)
+  */
+  virtual void SetPreserveTinyNonzero(bool /*preserve*/) {}
+
+  /*!
   * \brief Create an object of parser, will auto choose the format depend on file
   * \param filename One Filename of data
   * \param header whether input file contains header
