@@ -11739,7 +11739,10 @@ FALCATA_C_EXPORT int FLC_HurdleReconcile(const void* p_pos,
 
 /*!
  * \brief Extended variant of ``FLC_HurdleReconcile`` with explicit backend selection.
- * \param p_pos,p_neg,mag_pos,mag_neg Input head buffers (host pointers when ``device_mode`` is 0 or 2; CUDA device pointers when 1)
+ * \param p_pos Positive-probability input buffer (host pointer when ``device_mode`` is 0 or 2; CUDA device pointer when 1)
+ * \param p_neg Negative-probability input buffer (host pointer when ``device_mode`` is 0 or 2; CUDA device pointer when 1)
+ * \param mag_pos Positive-magnitude input buffer (host pointer when ``device_mode`` is 0 or 2; CUDA device pointer when 1)
+ * \param mag_neg Negative-magnitude input buffer (host pointer when ``device_mode`` is 0 or 2; CUDA device pointer when 1)
  * \param data_type ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
  * \param nrow Number of rows (>= 0)
  * \param num_seeds Number of seeds (>= 1)
