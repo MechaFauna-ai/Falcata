@@ -7586,6 +7586,80 @@ FALCATA_C_EXPORT int FLC_FeaturePoolFitTransformV4(const void* data,
                                                    FeaturePoolHandle* out_pool);
 
 /*!
+ * \brief Fit a native v4 ``FeaturePool`` with explicit CPU/CUDA execution control.
+ *
+ * Identical to ``FLC_FeaturePoolFitTransformV4`` with additional ``use_cuda`` and ``gpu_device_id``
+ * parameters. When ``use_cuda != 0``, executes interaction/group-by screening, group-by & frequency
+ * table builds, row-wise summary fitting, and training matrix materialization natively on CUDA
+ * (subsample preparation and optional sparse Truncated SVD decomposition run on CPU).
+ * \param data Input dense feature matrix pointer (float32 or float64)
+ * \param data_type Input matrix dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param nrow Number of rows (> 0)
+ * \param ncol Number of columns (> 0)
+ * \param is_row_major Non-zero if ``data`` is C-contiguous row-major, 0 if column-major
+ * \param num_cols Array of numeric column indices (nullable when ``num_num_cols == 0``)
+ * \param num_num_cols Number of numeric column indices (>= 0)
+ * \param cat_cols Array of categorical column indices (nullable when ``num_cat_cols == 0``)
+ * \param num_cat_cols Number of categorical column indices (>= 0)
+ * \param y Optional target array of length ``nrow`` (nullable for unsupervised mode)
+ * \param num_classes 1 for scalar binary/regression, or ``2..1024`` for multiclass targets
+ * \param fold_ids Optional ``uint8_t`` fold IDs of length ``nrow`` for fold-clean OOF fitting (nullable)
+ * \param max_interactions Maximum pairwise numeric interaction features (>= 0)
+ * \param max_groupby_pairs Maximum group-by aggregation pairs (>= 0)
+ * \param groupby_prior Positive empirical-Bayes shrinkage prior (> 0)
+ * \param min_interaction_gain Minimum signal gain above stronger constituent feature (>= 0)
+ * \param max_freq_cols Maximum frequency-encoding columns (>= 0)
+ * \param min_freq_cardinality Minimum distinct-value cardinality per frequency-encoded column (>= 2)
+ * \param enable_row_stats Row-summary mode: 0 = off, 1 = binary-IDF + continuous z-score, 2 = continuous z-score only
+ * \param enable_low_card_int_groupby Non-zero to expose low-card discrete integers (3..32) as group-by keys
+ * \param svd_rank Target sparse Truncated SVD rank (0 = off, ``1..32``)
+ * \param svd_max_terms Maximum sparse indicator vocabulary size (0 uses default 4096)
+ * \param svd_seed Deterministic SplitMix64 seed for randomized SVD sketch
+ * \param num_threads Number of OpenMP threads (<= 0 uses default)
+ * \param use_cuda Non-zero to run native CUDA FeaturePool fit, 0 for CPU
+ * \param gpu_device_id CUDA device ordinal (>= 0) when ``use_cuda != 0``
+ * \param out_dtype Output buffer dtype (``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``)
+ * \param copy_orig Non-zero to copy raw input columns into the leading columns of ``out_buf``
+ * \param out_buf Optional pre-allocated row-major output buffer (nullable)
+ * \param out_buf_len Capacity of ``out_buf`` in elements when non-null
+ * \param[out] out_num_cols Actual output column count written per row (nullable)
+ * \param[out] out_pool Output handle to newly allocated ``FeaturePoolHandle`` (NULL if 0 features selected)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_FeaturePoolFitTransformEx(const void* data,
+                                                   int data_type,
+                                                   int64_t nrow,
+                                                   int32_t ncol,
+                                                   int is_row_major,
+                                                   const int32_t* num_cols,
+                                                   int32_t num_num_cols,
+                                                   const int32_t* cat_cols,
+                                                   int32_t num_cat_cols,
+                                                   const double* y,
+                                                   int32_t num_classes,
+                                                   const uint8_t* fold_ids,
+                                                   int32_t max_interactions,
+                                                   int32_t max_groupby_pairs,
+                                                   double groupby_prior,
+                                                   double min_interaction_gain,
+                                                   int32_t max_freq_cols,
+                                                   int32_t min_freq_cardinality,
+                                                   int enable_row_stats,
+                                                   int enable_low_card_int_groupby,
+                                                   int32_t svd_rank,
+                                                   int32_t svd_max_terms,
+                                                   uint64_t svd_seed,
+                                                   int num_threads,
+                                                   int use_cuda,
+                                                   int gpu_device_id,
+                                                   int out_dtype,
+                                                   int copy_orig,
+                                                   void* out_buf,
+                                                   int64_t out_buf_len,
+                                                   int32_t* out_num_cols,
+                                                   FeaturePoolHandle* out_pool);
+
+/*!
  * \brief Query extended v4 metadata of a ``FeaturePoolHandle`` (including sparse SVD rank).
  * \param pool_handle Fitted pool handle
  * \param[out] out_num_input_features Number of input columns expected (nullable)
@@ -8241,7 +8315,7 @@ typedef void* IsolationForestHandle;
  * \param nrow                 Number of training rows (2 <= nrow <= INT32_MAX)
  * \param ncol                 Number of features (>= 1)
  * \param num_trees            Number of isolation trees (>= 1)
- * \param max_samples          Subsample size psi per tree (<= 0 defaults to 256; CUDA requires <= 1024)
+ * \param max_samples          Subsample size psi per tree (<= 0 defaults to 256; CUDA uses shared memory for <= 1024 and batched global workspace for > 1024)
  * \param max_depth            Maximum tree depth (<= 0 defaults to ceil(log2(psi)); max 30)
  * \param min_samples_leaf     Minimum rows required in each child leaf (>= 1)
  * \param split_axis           0 = axis_aligned, 1 = sparse_oblique

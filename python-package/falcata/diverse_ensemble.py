@@ -3815,6 +3815,8 @@ class DiverseEnsemble:
         use_cat_ctr = bool(plan["apply_cat_ctr"])
         use_rsfc = bool(plan["apply_cat_ctr_rsfc"])
         rsfc_discrete_num_cols = sorted(promoted_set)
+        pool_device = "cuda" if self.effective_device_type_ == "cuda" else "cpu"
+        pool_gpu_device_id = int(base_params["gpu_device_id"]) if base_params.get("gpu_device_id") is not None else 0
         if use_cat_ctr or use_rsfc:
             t_ctr = time.perf_counter()
             eff_max_rsfc = int(plan["eff_max_rsfc"])
@@ -3835,6 +3837,8 @@ class DiverseEnsemble:
                 seed=self.seed,
                 max_rsfc_specs=eff_max_rsfc,
                 rsfc_min_gain=eff_rsfc_gain,
+                device=pool_device,
+                gpu_device_id=pool_gpu_device_id,
             )
             X_ctr_cand = ctr_pool.fit_transform(
                 X,
@@ -3880,6 +3884,8 @@ class DiverseEnsemble:
                 enable_low_card_int_groupby=bool(plan["eff_low_card_gb"]),
                 svd_rank=int(plan["eff_svd_rank"]),
                 svd_seed=(int(self.seed) & 0xFFFFFFFFFFFFFFFF),
+                device=pool_device,
+                gpu_device_id=pool_gpu_device_id,
             )
             X_fp_cand = fp_pool.fit_transform(
                 X_after_ctr,

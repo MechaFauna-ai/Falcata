@@ -37,6 +37,7 @@ constexpr int kIFMaxStackDepth = 36;
 constexpr int64_t kIFScoreStreamChunkRows = 65536;
 constexpr int64_t kIFScoreMinChunkRows = 1024;
 constexpr size_t kIFScoreMaxChunkBytes = 16ULL << 20;  // 16 MiB per slot (<= 32 MiB VRAM + 32 MiB pinned host)
+constexpr size_t kIFMaxGlobalWorkspaceBytes = 128ULL << 20;  // 128 MiB cap for global-workspace tree batches
 
 static_assert(kIFMaxStackDepth >= kIsolationMaxDepth + 1,
               "CUDA IsolationForest DFS stack must hold max_depth + 1 frames.");
@@ -510,8 +511,8 @@ __device__ bool TryAxisFeatureCoop(const float* __restrict__ data,
   int32_t pos_inf_cnt = 0;
   int32_t nan_cnt = 0;
 
-  for (int32_t i = tid; i < count; i += kIFFitBlock) {
-    const int32_t row = s_rows[start + i];
+  for (int64_t i = tid; i < static_cast<int64_t>(count); i += kIFFitBlock) {
+    const int32_t row = s_rows[start + static_cast<int32_t>(i)];
     const float v = data[static_cast<size_t>(row) * static_cast<size_t>(ncol) + static_cast<size_t>(f)];
     if (isnan(v)) {
       ++nan_cnt;
@@ -605,8 +606,8 @@ __device__ bool TryAxisFeatureCoop(const float* __restrict__ data,
     const double thresh = sh->try_thresh;
     int32_t l_non_miss = 0;
     int32_t r_non_miss = 0;
-    for (int32_t i = tid; i < count; i += kIFFitBlock) {
-      const int32_t row = s_rows[start + i];
+    for (int64_t i = tid; i < static_cast<int64_t>(count); i += kIFFitBlock) {
+      const int32_t row = s_rows[start + static_cast<int32_t>(i)];
       const float v = data[static_cast<size_t>(row) * static_cast<size_t>(ncol) + static_cast<size_t>(f)];
       if (!isnan(v)) {
         if (static_cast<double>(v) <= thresh) {
@@ -659,6 +660,7 @@ __device__ bool TryAxisFeatureCoop(const float* __restrict__ data,
   return false;
 }
 
+template <bool UseSharedSamples>
 __global__ void IsolationForestFitKernel(const float* __restrict__ data,
                                          const int32_t* __restrict__ sample_rows,
                                          const int32_t* __restrict__ tree_features,
@@ -672,6 +674,10 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
                                          const int32_t k_obl,
                                          const uint32_t key_lo,
                                          const uint32_t key_hi,
+                                         const int32_t tree_offset,
+                                         int32_t* __restrict__ ws_rows,
+                                         int32_t* __restrict__ ws_rows_tmp,
+                                         double* __restrict__ ws_vals,
                                          int32_t* __restrict__ left_child,
                                          int32_t* __restrict__ right_child,
                                          int32_t* __restrict__ split_feature,
@@ -681,7 +687,8 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
                                          int32_t* __restrict__ proj_cols,
                                          double* __restrict__ proj_weights,
                                          double* __restrict__ proj_impute) {
-  const int32_t tree_id = static_cast<int32_t>(blockIdx.x);
+  const int32_t local_tree = static_cast<int32_t>(blockIdx.x);
+  const int32_t tree_id = tree_offset + local_tree;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp_id = tid >> 5;
   const int32_t lane_id = tid & 31;
@@ -697,7 +704,7 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
   };
 
   // Initialize ALL node metadata and projection buffers in parallel (eliminates uninitialized memory).
-  for (int32_t i = tid; i < stride_nodes; i += kIFFitBlock) {
+  for (int64_t i = tid; i < static_cast<int64_t>(stride_nodes); i += kIFFitBlock) {
     const size_t gn = base_node + static_cast<size_t>(i);
     left_child[gn] = -1;
     right_child[gn] = -1;
@@ -715,9 +722,13 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
     }
   }
 
-  __shared__ int32_t s_rows[kIsolationMaxSharedSamples];
-  __shared__ int32_t s_rows_tmp[kIsolationMaxSharedSamples];
-  __shared__ double s_vals[kIsolationMaxSharedSamples];
+  __shared__ int32_t s_rows_arr[UseSharedSamples ? kIsolationMaxSharedSamples : 1];
+  __shared__ int32_t s_rows_tmp_arr[UseSharedSamples ? kIsolationMaxSharedSamples : 1];
+  __shared__ double s_vals_arr[UseSharedSamples ? kIsolationMaxSharedSamples : 1];
+  const size_t ws_off = static_cast<size_t>(local_tree) * static_cast<size_t>(psi);
+  int32_t* const s_rows = UseSharedSamples ? s_rows_arr : (ws_rows + ws_off);
+  int32_t* const s_rows_tmp = UseSharedSamples ? s_rows_tmp_arr : (ws_rows_tmp + ws_off);
+  double* const s_vals = UseSharedSamples ? s_vals_arr : ((ws_vals != nullptr) ? (ws_vals + ws_off) : nullptr);
   __shared__ IFDevFrame s_stack[kIFMaxStackDepth];
   __shared__ int32_t s_sp;
   __shared__ int32_t s_next_node;
@@ -735,7 +746,7 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
 
   // Load pre-sampled exact without-replacement rows in parallel.
   const size_t sample_base = static_cast<size_t>(tree_id) * static_cast<size_t>(psi);
-  for (int32_t i = tid; i < psi; i += kIFFitBlock) {
+  for (int64_t i = tid; i < static_cast<int64_t>(psi); i += kIFFitBlock) {
     s_rows[i] = (sample_rows != nullptr)
                     ? sample_rows[sample_base + static_cast<size_t>(i)]
                     : static_cast<int32_t>(sample_base + static_cast<size_t>(i));
@@ -863,14 +874,14 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
         // Cooperative exact-order 128-thread ballot partition (left ascending, right descending).
         int32_t l_base = 0;
         int32_t r_base = 0;
-        for (int32_t chunk = 0; chunk < cnt; chunk += kIFFitBlock) {
-          const int32_t idx = chunk + tid;
-          const bool valid = (idx < cnt);
+        for (int64_t chunk = 0; chunk < static_cast<int64_t>(cnt); chunk += kIFFitBlock) {
+          const int64_t idx = chunk + tid;
+          const bool valid = (idx < static_cast<int64_t>(cnt));
           int32_t row = 0;
           bool go_left = false;
           bool go_right = false;
           if (valid) {
-            row = s_rows[start + idx];
+            row = s_rows[start + static_cast<int32_t>(idx)];
             const float v = data[static_cast<size_t>(row) * static_cast<size_t>(ncol) + static_cast<size_t>(chosen_feat)];
             go_left = isnan(v) ? (chosen_miss_left != 0u) : (static_cast<double>(v) <= chosen_thresh);
             go_right = !go_left;
@@ -902,8 +913,8 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
           }
           __syncthreads();
         }
-        for (int32_t i = tid; i < cnt; i += kIFFitBlock) {
-          s_rows[start + i] = s_rows_tmp[i];
+        for (int64_t i = tid; i < static_cast<int64_t>(cnt); i += kIFFitBlock) {
+          s_rows[start + static_cast<int32_t>(i)] = s_rows_tmp[i];
         }
         if (tid == 0) {
           const int32_t lc = s_next_node++;
@@ -1031,8 +1042,8 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
         // Compute centered projections and local min/max in parallel across all 128 threads.
         double local_min_z = CUDART_INF;
         double local_max_z = -CUDART_INF;
-        for (int32_t i = tid; i < cnt; i += kIFFitBlock) {
-          const int32_t row = s_rows[start + i];
+        for (int64_t i = tid; i < static_cast<int64_t>(cnt); i += kIFFitBlock) {
+          const int32_t row = s_rows[start + static_cast<int32_t>(i)];
           const float* row_ptr = data + static_cast<size_t>(row) * static_cast<size_t>(ncol);
           double z = 0.0;
           for (int32_t j = 0; j < k_obl; ++j) {
@@ -1084,7 +1095,7 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
 
             const double thresh = s_coop.try_thresh;
             int32_t local_l = 0;
-            for (int32_t i = tid; i < cnt; i += kIFFitBlock) {
+            for (int64_t i = tid; i < static_cast<int64_t>(cnt); i += kIFFitBlock) {
               if (s_vals[i] <= thresh) {
                 ++local_l;
               }
@@ -1112,14 +1123,14 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
               // Cooperative exact-order 128-thread ballot partition on s_vals[idx] <= thresh.
               int32_t l_base = 0;
               int32_t r_base = 0;
-              for (int32_t chunk = 0; chunk < cnt; chunk += kIFFitBlock) {
-                const int32_t idx = chunk + tid;
-                const bool valid = (idx < cnt);
+              for (int64_t chunk = 0; chunk < static_cast<int64_t>(cnt); chunk += kIFFitBlock) {
+                const int64_t idx = chunk + tid;
+                const bool valid = (idx < static_cast<int64_t>(cnt));
                 int32_t row = 0;
                 bool go_left = false;
                 bool go_right = false;
                 if (valid) {
-                  row = s_rows[start + idx];
+                  row = s_rows[start + static_cast<int32_t>(idx)];
                   go_left = (s_vals[idx] <= thresh);
                   go_right = !go_left;
                 }
@@ -1150,8 +1161,8 @@ __global__ void IsolationForestFitKernel(const float* __restrict__ data,
                 }
                 __syncthreads();
               }
-              for (int32_t i = tid; i < cnt; i += kIFFitBlock) {
-                s_rows[start + i] = s_rows_tmp[i];
+              for (int64_t i = tid; i < static_cast<int64_t>(cnt); i += kIFFitBlock) {
+                s_rows[start + static_cast<int32_t>(i)] = s_rows_tmp[i];
               }
               if (tid == 0) {
                 const int32_t lc = s_next_node++;
@@ -1201,19 +1212,19 @@ __global__ void PackIFNodesKernel(const size_t total_nodes,
                                   const double* __restrict__ leaf_depth,
                                   const uint8_t* __restrict__ missing_go_left,
                                   DeviceIFNode* __restrict__ out_nodes) {
-  const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
-                     static_cast<size_t>(threadIdx.x);
-  if (idx >= total_nodes) {
-    return;
+  const size_t start = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                       static_cast<size_t>(threadIdx.x);
+  const size_t step = static_cast<size_t>(gridDim.x) * static_cast<size_t>(blockDim.x);
+  for (size_t idx = start; idx < total_nodes; idx += step) {
+    DeviceIFNode n{};
+    const int32_t lc = left_child[idx];
+    n.left = lc;
+    n.right = right_child[idx];
+    n.feat = split_feature[idx];
+    n.miss_left = missing_go_left[idx];
+    n.value = (lc < 0) ? leaf_depth[idx] : threshold[idx];
+    out_nodes[idx] = n;
   }
-  DeviceIFNode n{};
-  const int32_t lc = left_child[idx];
-  n.left = lc;
-  n.right = right_child[idx];
-  n.feat = split_feature[idx];
-  n.miss_left = missing_go_left[idx];
-  n.value = (lc < 0) ? leaf_depth[idx] : threshold[idx];
-  out_nodes[idx] = n;
 }
 
 __global__ void IsolationForestScoreKernel(const float* __restrict__ data,
@@ -1324,11 +1335,14 @@ namespace {
 
 void BuildPackedDeviceNodes(CUDADeviceIsolationForest* df, size_t total_nodes) {
   df->packed_nodes = AllocDeviceBuffer<DeviceIFNode>(total_nodes);
-  const int nblocks = static_cast<int>((total_nodes + 255u) / 256u);
-  PackIFNodesKernel<<<nblocks, 256>>>(
-      total_nodes, df->left_child, df->right_child, df->split_feature,
-      df->threshold, df->leaf_depth, df->missing_go_left, df->packed_nodes);
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  const unsigned int nblocks = static_cast<unsigned int>(
+      std::min<size_t>((total_nodes + 255u) / 256u, 65535u));
+  if (nblocks > 0u) {
+    PackIFNodesKernel<<<nblocks, 256>>>(
+        total_nodes, df->left_child, df->right_child, df->split_feature,
+        df->threshold, df->leaf_depth, df->missing_go_left, df->packed_nodes);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  }
 }
 
 void EnsureDeviceForestLocked(const IsolationForestModel& model) {
@@ -1381,7 +1395,7 @@ void FitIsolationForestCUDA(const float* data_row_major,
   CHECK_NOTNULL(sample_rows);
   CHECK_NOTNULL(model);
   CHECK_GE(model->num_trees, 1);
-  CHECK_LE(model->effective_samples, kIsolationMaxSharedSamples);
+  CHECK_GE(model->effective_samples, 2);
   CHECK_LE(model->max_depth, kIsolationMaxDepth);
   if (model->split_axis == kIsolationSplitSparseOblique) {
     CHECK_GE(model->oblique_num_features, 1);
@@ -1418,7 +1432,9 @@ void FitIsolationForestCUDA(const float* data_row_major,
   NoThrowDeviceBuffer<int32_t> d_sample_rows;
   const float* kernel_data_ptr = nullptr;
   const int32_t* kernel_sample_rows_ptr = nullptr;
-  const bool use_compact = (static_cast<uint64_t>(nrow) > static_cast<uint64_t>(total_samples));
+  const bool use_compact =
+      (static_cast<uint64_t>(nrow) > static_cast<uint64_t>(total_samples)) &&
+      (total_samples <= static_cast<size_t>(std::numeric_limits<int32_t>::max()));
   if (use_compact) {
     compact.resize(total_samples * static_cast<size_t>(ncol));
     const size_t row_bytes = static_cast<size_t>(ncol) * sizeof(float);
@@ -1471,6 +1487,9 @@ void FitIsolationForestCUDA(const float* data_row_major,
 
   const uint32_t key_lo = static_cast<uint32_t>(model->seed & 0xFFFFFFFFULL);
   const uint32_t key_hi = static_cast<uint32_t>(model->seed >> 32);
+  NoThrowDeviceBuffer<int32_t> d_ws_rows;
+  NoThrowDeviceBuffer<int32_t> d_ws_rows_tmp;
+  NoThrowDeviceBuffer<double> d_ws_vals;
   struct DeviceDrainOnError {
     bool synced = false;
     ~DeviceDrainOnError() noexcept {
@@ -1479,30 +1498,85 @@ void FitIsolationForestCUDA(const float* data_row_major,
       }
     }
   } fit_drain;
-  IsolationForestFitKernel<<<model->num_trees, kIFFitBlock>>>(
-      kernel_data_ptr,
-      kernel_sample_rows_ptr,
-      kernel_tree_features_ptr,
-      eff_max_features,
-      ncol,
-      model->effective_samples,
-      model->max_depth,
-      model->min_samples_leaf,
-      model->stride_nodes,
-      model->split_axis,
-      model->oblique_num_features,
-      key_lo,
-      key_hi,
-      df->left_child,
-      df->right_child,
-      df->split_feature,
-      df->threshold,
-      df->leaf_depth,
-      df->missing_go_left,
-      df->proj_cols,
-      df->proj_weights,
-      df->proj_impute);
-  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  if (model->effective_samples <= kIsolationMaxSharedSamples) {
+    IsolationForestFitKernel<true><<<model->num_trees, kIFFitBlock>>>(
+        kernel_data_ptr,
+        kernel_sample_rows_ptr,
+        kernel_tree_features_ptr,
+        eff_max_features,
+        ncol,
+        model->effective_samples,
+        model->max_depth,
+        model->min_samples_leaf,
+        model->stride_nodes,
+        model->split_axis,
+        model->oblique_num_features,
+        key_lo,
+        key_hi,
+        /*tree_offset=*/0,
+        nullptr,
+        nullptr,
+        nullptr,
+        df->left_child,
+        df->right_child,
+        df->split_feature,
+        df->threshold,
+        df->leaf_depth,
+        df->missing_go_left,
+        df->proj_cols,
+        df->proj_weights,
+        df->proj_impute);
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  } else {
+    const size_t psi_u = static_cast<size_t>(model->effective_samples);
+    const bool is_oblique = (model->split_axis == kIsolationSplitSparseOblique);
+    const size_t per_tree_ws_bytes =
+        psi_u * (2u * sizeof(int32_t) + (is_oblique ? sizeof(double) : 0u));
+    const int32_t trees_per_batch = static_cast<int32_t>(
+        std::max<size_t>(1u, std::min<size_t>(
+                                 static_cast<size_t>(model->num_trees),
+                                 kIFMaxGlobalWorkspaceBytes / std::max<size_t>(per_tree_ws_bytes, 1u))));
+    const size_t ws_elems = static_cast<size_t>(trees_per_batch) * psi_u;
+    d_ws_rows.device_id = model->device_id;
+    d_ws_rows.ptr = AllocDeviceBuffer<int32_t>(ws_elems);
+    d_ws_rows_tmp.device_id = model->device_id;
+    d_ws_rows_tmp.ptr = AllocDeviceBuffer<int32_t>(ws_elems);
+    if (is_oblique) {
+      d_ws_vals.device_id = model->device_id;
+      d_ws_vals.ptr = AllocDeviceBuffer<double>(ws_elems);
+    }
+    for (int32_t t0 = 0; t0 < model->num_trees; t0 += trees_per_batch) {
+      const int32_t cur_trees = std::min<int32_t>(trees_per_batch, model->num_trees - t0);
+      IsolationForestFitKernel<false><<<cur_trees, kIFFitBlock>>>(
+          kernel_data_ptr,
+          kernel_sample_rows_ptr,
+          kernel_tree_features_ptr,
+          eff_max_features,
+          ncol,
+          model->effective_samples,
+          model->max_depth,
+          model->min_samples_leaf,
+          model->stride_nodes,
+          model->split_axis,
+          model->oblique_num_features,
+          key_lo,
+          key_hi,
+          t0,
+          d_ws_rows.ptr,
+          d_ws_rows_tmp.ptr,
+          d_ws_vals.ptr,
+          df->left_child,
+          df->right_child,
+          df->split_feature,
+          df->threshold,
+          df->leaf_depth,
+          df->missing_go_left,
+          df->proj_cols,
+          df->proj_weights,
+          df->proj_impute);
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    }
+  }
   BuildPackedDeviceNodes(df.get(), total_nodes);
   SynchronizeCUDADevice(__FILE__, __LINE__);
   fit_drain.synced = true;

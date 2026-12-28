@@ -918,12 +918,15 @@ void FitFeaturePoolAndTransform(const void* data,
                                 void* out_buf,
                                 int64_t out_buf_len,
                                 int32_t* out_num_cols,
-                                std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
+                                std::unique_ptr<EmbeddedFeaturePool>* out_pool,
+                                int use_cuda,
+                                int gpu_device_id) {
   FitFeaturePoolAndTransformV3(
       data, data_type, nrow, ncol, is_row_major, num_cols, num_num_cols, cat_cols, num_cat_cols,
       y, num_classes, fold_ids, max_interactions, max_groupby_pairs, groupby_prior, min_interaction_gain,
       /*max_freq_cols=*/0, /*enable_row_stats=*/0, /*enable_low_card_int_groupby=*/0,
-      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, out_pool);
+      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, out_pool,
+      use_cuda, gpu_device_id);
 }
 
 void FitFeaturePoolAndTransformV3(const void* data,
@@ -951,13 +954,16 @@ void FitFeaturePoolAndTransformV3(const void* data,
                                   void* out_buf,
                                   int64_t out_buf_len,
                                   int32_t* out_num_cols,
-                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
+                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool,
+                                  int use_cuda,
+                                  int gpu_device_id) {
   FitFeaturePoolAndTransformV4(
       data, data_type, nrow, ncol, is_row_major, num_cols, num_num_cols, cat_cols, num_cat_cols,
       y, num_classes, fold_ids, max_interactions, max_groupby_pairs, groupby_prior, min_interaction_gain,
       max_freq_cols, /*min_freq_cardinality=*/2, enable_row_stats, enable_low_card_int_groupby,
       /*svd_rank=*/0, /*svd_max_terms=*/0, /*svd_seed=*/42ULL,
-      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, out_pool);
+      num_threads, out_dtype, copy_orig, out_buf, out_buf_len, out_num_cols, out_pool,
+      use_cuda, gpu_device_id);
 }
 
 void FitFeaturePoolAndTransformV4(const void* data,
@@ -989,10 +995,21 @@ void FitFeaturePoolAndTransformV4(const void* data,
                                   void* out_buf,
                                   int64_t out_buf_len,
                                   int32_t* out_num_cols,
-                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool) {
+                                  std::unique_ptr<EmbeddedFeaturePool>* out_pool,
+                                  int use_cuda,
+                                  int gpu_device_id) {
   CHECK_NOTNULL(data);
   CHECK_NOTNULL(out_pool);
   *out_pool = nullptr;
+  if (use_cuda != 0) {
+#ifdef USE_CUDA
+    ValidateFeaturePoolCUDADevice(gpu_device_id);
+#else
+    (void)gpu_device_id;
+    Log::Fatal("GPU FeaturePool fit requires a CUDA-enabled Falcata build.");
+#endif  // USE_CUDA
+  }
+  (void)gpu_device_id;
   if (data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) {
     Log::Fatal("FLC_FeaturePoolFitTransform: data_type must be float32 or float64, got %d", data_type);
   }
@@ -1358,6 +1375,65 @@ void FitFeaturePoolAndTransformV4(const void* data,
         }
       }
       const int64_t n_outer = static_cast<int64_t>(outer.size());
+      static constexpr int32_t kFastOps[4] = {
+          EmbeddedFeaturePool::kOpDiff,
+          EmbeddedFeaturePool::kOpSum,
+          EmbeddedFeaturePool::kOpProd,
+          EmbeddedFeaturePool::kOpRatio,
+      };
+      bool ran_outer_cuda = false;
+#ifdef USE_CUDA
+      if (use_cuda != 0 && n_outer > 0) {
+        ran_outer_cuda = true;
+        std::vector<FPInterCandGPU> gpu_cands;
+        gpu_cands.reserve(static_cast<size_t>(n_outer) * 4u);
+        for (int64_t oi = 0; oi < n_outer; ++oi) {
+          for (int32_t op_i = 0; op_i < 4; ++op_i) {
+            gpu_cands.push_back(FPInterCandGPU{
+                static_cast<int32_t>(outer[static_cast<size_t>(oi)].i),
+                static_cast<int32_t>(outer[static_cast<size_t>(oi)].j),
+                kFastOps[op_i], 0u});
+          }
+        }
+        std::vector<uint8_t> c_valid, c_lin_ok;
+        std::vector<double> c_lin_sc;
+        const std::vector<int64_t> empty_hist;
+        ScreenFeaturePoolInteractionsCUDA(
+            top_sub, y_sub, cls_sub, num_classes, is_binary_y,
+            hist_sub_idx, empty_hist, use_nested_inter_folds, sub_folds, F, kSplitSeed,
+            gpu_cands, gpu_device_id, &c_valid, &c_lin_sc, &c_lin_ok, nullptr, nullptr);
+        const int nf = use_nested_inter_folds ? F : 1;
+        for (int64_t oi = 0; oi < n_outer; ++oi) {
+          const int32_t la = top_num_local[outer[static_cast<size_t>(oi)].i];
+          const int32_t lb = top_num_local[outer[static_cast<size_t>(oi)].j];
+          double best_g = -1.0;
+          for (int32_t op_i = 0; op_i < 4; ++op_i) {
+            const size_t cid = static_cast<size_t>(oi) * 4u + static_cast<size_t>(op_i);
+            if (use_nested_inter_folds) {
+              double g_sum = 0.0;
+              int n_ok = 0;
+              for (int f = 0; f < F; ++f) {
+                if (c_lin_ok[cid * static_cast<size_t>(nf) + static_cast<size_t>(f)] == 0u) continue;
+                const double base_sc_f =
+                    std::max(num_pre_lin_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(la)],
+                             num_pre_lin_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(lb)]);
+                g_sum += (c_lin_sc[cid * static_cast<size_t>(nf) + static_cast<size_t>(f)] - base_sc_f);
+                ++n_ok;
+              }
+              if (n_ok > 0) {
+                best_g = std::max(best_g, g_sum / static_cast<double>(n_ok));
+              }
+            } else {
+              const double base_sc = std::max(num_pre_lin_scores[static_cast<size_t>(la)],
+                                              num_pre_lin_scores[static_cast<size_t>(lb)]);
+              best_g = std::max(best_g, c_lin_sc[cid] - base_sc);
+            }
+          }
+          outer[static_cast<size_t>(oi)].pre_gain = best_g;
+        }
+      }
+#endif  // USE_CUDA
+      if (!ran_outer_cuda) {
       const int pre_threads = std::min<int>(nthreads, static_cast<int>(n_outer));
       (void)pre_threads;
       OMP_INIT_EX();
@@ -1371,12 +1447,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
         const auto& xa = top_sub[ia];
         const auto& xb = top_sub[ib];
         std::vector<double> cand(static_cast<size_t>(n_sub));
-        static constexpr int32_t kFastOps[4] = {
-            EmbeddedFeaturePool::kOpDiff,
-            EmbeddedFeaturePool::kOpSum,
-            EmbeddedFeaturePool::kOpProd,
-            EmbeddedFeaturePool::kOpRatio,
-        };
         double best_g = -1.0;
         for (int32_t op_i = 0; op_i < 4; ++op_i) {
           for (size_t hi = 0; hi < hist_sub_idx.size(); ++hi) {
@@ -1412,6 +1482,7 @@ void FitFeaturePoolAndTransformV4(const void* data,
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
+      }
       std::stable_sort(outer.begin(), outer.end(), [](const OuterPair& a, const OuterPair& b) {
         if (a.pre_gain != b.pre_gain) return a.pre_gain > b.pre_gain;
         return (a.i != b.i) ? (a.i < b.i) : (a.j < b.j);
@@ -1426,6 +1497,116 @@ void FitFeaturePoolAndTransformV4(const void* data,
     const int64_t n_pairs = static_cast<int64_t>(pairs.size());
     std::vector<InterSpec> best_per_pair(static_cast<size_t>(n_pairs), InterSpec{-1, -1, 0, -1.0});
     const int min_required_eval_folds = use_nested_inter_folds ? ((F / 2) + 1) : 1;
+    struct OpCand {
+      int32_t op;
+      bool swap_ab;
+    };
+    static constexpr OpCand kOpCands[9] = {
+        {EmbeddedFeaturePool::kOpDiff, false},
+        {EmbeddedFeaturePool::kOpSum, false},
+        {EmbeddedFeaturePool::kOpProd, false},
+        {EmbeddedFeaturePool::kOpRatio, false},
+        {EmbeddedFeaturePool::kOpRatio, true},
+        {EmbeddedFeaturePool::kOpSignedRatio, false},
+        {EmbeddedFeaturePool::kOpSignedRatio, true},
+        {EmbeddedFeaturePool::kOpNormDiff, false},
+        {EmbeddedFeaturePool::kOpLogRatio, false},
+    };
+    bool ran_inter_cuda = false;
+#ifdef USE_CUDA
+    if (use_cuda != 0 && n_pairs > 0) {
+      ran_inter_cuda = true;
+      std::vector<FPInterCandGPU> gpu_cands;
+      gpu_cands.reserve(static_cast<size_t>(n_pairs) * 9u);
+      for (int64_t pi = 0; pi < n_pairs; ++pi) {
+        for (int32_t oi = 0; oi < 9; ++oi) {
+          gpu_cands.push_back(FPInterCandGPU{
+              static_cast<int32_t>(pairs[static_cast<size_t>(pi)].i),
+              static_cast<int32_t>(pairs[static_cast<size_t>(pi)].j),
+              kOpCands[oi].op, kOpCands[oi].swap_ab ? uint8_t(1) : uint8_t(0)});
+        }
+      }
+      std::vector<uint8_t> c_valid, c_lin_ok, c_hist_ok;
+      std::vector<double> c_lin_sc, c_hist_sc;
+      const std::vector<int64_t> all_eval_idx;
+      ScreenFeaturePoolInteractionsCUDA(
+          top_sub, y_sub, cls_sub, num_classes, is_binary_y,
+          all_eval_idx, hist_sub_idx, use_nested_inter_folds, sub_folds, F, kSplitSeed,
+          gpu_cands, gpu_device_id, &c_valid, &c_lin_sc, &c_lin_ok, &c_hist_sc, &c_hist_ok);
+      const int nf = use_nested_inter_folds ? F : 1;
+      for (int64_t pi = 0; pi < n_pairs; ++pi) {
+        const size_t ia = pairs[static_cast<size_t>(pi)].i;
+        const size_t ib = pairs[static_cast<size_t>(pi)].j;
+        const int32_t la = top_num_local[ia];
+        const int32_t lb = top_num_local[ib];
+        const int32_t ca = clean_nums[static_cast<size_t>(la)];
+        const int32_t cb = clean_nums[static_cast<size_t>(lb)];
+        const double base_sc = std::max(num_scores[static_cast<size_t>(la)], num_scores[static_cast<size_t>(lb)]);
+
+        double best_gain = -1.0;
+        int best_pass = 0;
+        bool has_valid_cand = false;
+        int32_t best_op = 0;
+        int32_t best_c0 = ca;
+        int32_t best_c1 = cb;
+        for (int32_t oi = 0; oi < 9; ++oi) {
+          const size_t cid = static_cast<size_t>(pi) * 9u + static_cast<size_t>(oi);
+          if (c_valid[cid] == 0u) continue;
+          const int32_t actual_op = kOpCands[oi].op;
+          const bool swap_ab = kOpCands[oi].swap_ab;
+          if (use_nested_inter_folds) {
+            int n_pass = 0;
+            int n_eval = 0;
+            double gain_sum = 0.0;
+            for (int f = 0; f < F; ++f) {
+              const size_t fi = cid * static_cast<size_t>(nf) + static_cast<size_t>(f);
+              if (c_lin_ok[fi] == 0u && c_hist_ok[fi] == 0u) continue;
+              ++n_eval;
+              const double base_sc_f = std::max(num_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(la)],
+                                                num_scores_fold[static_cast<size_t>(f)][static_cast<size_t>(lb)]);
+              const double sc_f = std::max(c_lin_sc[fi], c_hist_sc[fi]);
+              const double gf = sc_f - base_sc_f;
+              gain_sum += gf;
+              if (gf >= min_interaction_gain && (min_interaction_gain > 0.0 || gf > 1e-12)) {
+                ++n_pass;
+              }
+            }
+            if (n_eval < min_required_eval_folds) continue;
+            const double gain = gain_sum / static_cast<double>(n_eval);
+            const int min_consensus = (n_eval / 2) + 1;
+            if (n_pass >= min_consensus && gain >= min_interaction_gain &&
+                (min_interaction_gain > 0.0 || gain > 1e-12)) {
+              if (!has_valid_cand || gain > best_gain || (gain == best_gain && n_pass > best_pass)) {
+                has_valid_cand = true;
+                best_gain = gain;
+                best_pass = n_pass;
+                best_op = actual_op;
+                best_c0 = swap_ab ? cb : ca;
+                best_c1 = swap_ab ? ca : cb;
+              }
+            }
+          } else {
+            const double sc = std::max(c_lin_sc[cid], c_hist_sc[cid]);
+            const double gain = sc - base_sc;
+            if (gain >= min_interaction_gain && (min_interaction_gain > 0.0 || gain > 1e-12)) {
+              if (!has_valid_cand || gain > best_gain) {
+                has_valid_cand = true;
+                best_gain = gain;
+                best_pass = 1;
+                best_op = actual_op;
+                best_c0 = swap_ab ? cb : ca;
+                best_c1 = swap_ab ? ca : cb;
+              }
+            }
+          }
+        }
+        if (has_valid_cand) {
+          best_per_pair[static_cast<size_t>(pi)] = InterSpec{best_c0, best_c1, best_op, best_gain};
+        }
+      }
+    }
+#endif  // USE_CUDA
+    if (!ran_inter_cuda) {
     const int p_threads = std::min<int>(nthreads, static_cast<int>(n_pairs));
     (void)p_threads;
     OMP_INIT_EX();
@@ -1449,21 +1630,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
       // When CV fold_ids are provided, score each candidate strictly out-of-fold across all F folds
       // (fitted on fold != f, validated on held-out fold == f) and require strict-majority consensus
       // among validly evaluated folds plus mean gain >= min_interaction_gain.
-      struct OpCand {
-        int32_t op;
-        bool swap_ab;
-      };
-      static constexpr OpCand kOpCands[9] = {
-          {EmbeddedFeaturePool::kOpDiff, false},
-          {EmbeddedFeaturePool::kOpSum, false},
-          {EmbeddedFeaturePool::kOpProd, false},
-          {EmbeddedFeaturePool::kOpRatio, false},
-          {EmbeddedFeaturePool::kOpRatio, true},
-          {EmbeddedFeaturePool::kOpSignedRatio, false},
-          {EmbeddedFeaturePool::kOpSignedRatio, true},
-          {EmbeddedFeaturePool::kOpNormDiff, false},
-          {EmbeddedFeaturePool::kOpLogRatio, false},
-      };
 
       std::vector<double> lin_f;
       std::vector<double> hist_f;
@@ -1563,6 +1729,7 @@ void FitFeaturePoolAndTransformV4(const void* data,
       OMP_LOOP_EX_END();
     }
     OMP_THROW_EX();
+    }
 
     for (const auto& sp : best_per_pair) {
       if (sp.c0 >= 0) {
@@ -1730,6 +1897,21 @@ void FitFeaturePoolAndTransformV4(const void* data,
       }
       const int64_t n_gb_cands = static_cast<int64_t>(gb_cands.size());
       if (n_gb_cands > 0) {
+        bool ran_gb_cuda = false;
+#ifdef USE_CUDA
+        if (use_cuda != 0) {
+          ran_gb_cuda = true;
+          std::vector<std::pair<size_t, size_t>> gb_pairs;
+          gb_pairs.reserve(static_cast<size_t>(n_gb_cands));
+          for (const auto& cg : gb_cands) gb_pairs.emplace_back(cg.ci, cg.ni);
+          std::vector<double> r2_gpu;
+          ScreenFeaturePoolGroupByCUDA(cat_sub_codes, gb_num_sub, gb_pairs, groupby_prior, gpu_device_id, &r2_gpu);
+          for (int64_t gi = 0; gi < n_gb_cands; ++gi) {
+            gb_cands[static_cast<size_t>(gi)].r2 = r2_gpu[static_cast<size_t>(gi)];
+          }
+        }
+#endif  // USE_CUDA
+        if (!ran_gb_cuda) {
         const int g_threads = std::min<int>(nthreads, static_cast<int>(n_gb_cands));
         (void)g_threads;
         OMP_INIT_EX();
@@ -1784,6 +1966,7 @@ void FitFeaturePoolAndTransformV4(const void* data,
           OMP_LOOP_EX_END();
         }
         OMP_THROW_EX();
+        }
 
         for (const auto& cg : gb_cands) {
           const bool is_pseudo = !cat_bin_edges[cg.ci].empty();
@@ -1876,6 +2059,12 @@ void FitFeaturePoolAndTransformV4(const void* data,
   // 5) Fit optional unsupervised Sparse Truncated SVD over missingness + binary + categoricals (v4).
   EmbeddedFeaturePool svd_holder;
   if (svd_rank > 0 && nrow >= 30) {
+#ifdef USE_CUDA
+    if (use_cuda != 0) {
+      Log::Warning("GPU FeaturePool fit: sparse Truncated SVD decomposition runs on CPU; projection "
+                   "materialization runs on CUDA.");
+    }
+#endif  // USE_CUDA
     const int32_t eff_max_terms = (svd_max_terms > 0) ? svd_max_terms : EmbeddedFeaturePool::kMaxSVDTerms;
     FitSparseSVDIntoFeaturePool(data, data_type, nrow, ncol, is_row_major, clean_nums, clean_cats,
                                 svd_rank, eff_max_terms, svd_seed, nthreads, &svd_holder);
@@ -1929,6 +2118,42 @@ void FitFeaturePoolAndTransformV4(const void* data,
     }
   }
 
+  std::vector<double> gb_gmean(static_cast<size_t>(n_gb), 0.0);
+  std::vector<double> gb_gstd(static_cast<size_t>(n_gb), 0.0);
+  std::vector<std::vector<uint32_t>> gb_keys(static_cast<size_t>(n_gb));
+  std::vector<std::vector<double>> gb_means(static_cast<size_t>(n_gb));
+  std::vector<std::vector<double>> gb_stds(static_cast<size_t>(n_gb));
+  std::vector<std::vector<uint32_t>> freq_keys_per(static_cast<size_t>(n_freq));
+  std::vector<std::vector<double>> freq_vals_per(static_cast<size_t>(n_freq));
+  std::vector<double> row_bin_idf(selected_row_bin_cols.size(), 0.0);
+  std::vector<double> row_num_mean(selected_row_num_cols.size(), 0.0);
+  std::vector<double> row_num_inv_std(selected_row_num_cols.size(), 1.0);
+
+  bool ran_mat_cuda = false;
+#ifdef USE_CUDA
+  if (use_cuda != 0) {
+    ran_mat_cuda = true;
+    std::vector<FPInterSpecGPU> inters_gpu;
+    inters_gpu.reserve(static_cast<size_t>(n_inter));
+    for (const auto& sp : selected_inters) {
+      inters_gpu.push_back(FPInterSpecGPU{sp.c0, sp.c1, sp.op});
+    }
+    std::vector<FPGroupBySpecGPU> gbs_gpu;
+    gbs_gpu.reserve(static_cast<size_t>(n_gb));
+    for (const auto& sp : selected_gbs) {
+      gbs_gpu.push_back(FPGroupBySpecGPU{sp.cat_col, sp.num_col, sp.bin_edges});
+    }
+    FitAndMaterializeFeaturePoolCUDA(
+        data, data_type, nrow, ncol, is_row_major,
+        inters_gpu, gbs_gpu, groupby_prior, selected_freq_cols,
+        selected_row_bin_cols, selected_row_num_cols, svd_holder,
+        use_fold_oof, F, fold_ids, fold_to_idx,
+        gpu_device_id, nthreads, out_dtype, copy_orig, out_buf, out_width, fp_col_off,
+        &gb_gmean, &gb_gstd, &gb_keys, &gb_means, &gb_stds,
+        &freq_keys_per, &freq_vals_per, &row_bin_idf, &row_num_mean, &row_num_inv_std);
+  }
+#endif  // USE_CUDA
+  if (!ran_mat_cuda) {
   // Copy raw columns + evaluate pairwise interactions in one parallel pass.
   if (out_buf != nullptr && (copy_orig != 0 || n_inter > 0)) {
     const int row_threads = (nrow >= 1024) ? nthreads : 1;
@@ -1967,12 +2192,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
     *out_mu = mu;
     *out_sd = std::sqrt(std::max(0.0, var));
   };
-
-  std::vector<double> gb_gmean(static_cast<size_t>(n_gb), 0.0);
-  std::vector<double> gb_gstd(static_cast<size_t>(n_gb), 0.0);
-  std::vector<std::vector<uint32_t>> gb_keys(static_cast<size_t>(n_gb));
-  std::vector<std::vector<double>> gb_means(static_cast<size_t>(n_gb));
-  std::vector<std::vector<double>> gb_stds(static_cast<size_t>(n_gb));
 
   if (n_gb > 0) {
     const int gb_threads = std::min<int>(nthreads, n_gb);
@@ -2270,8 +2489,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
   }
 
   // Build native frequency encoding CSR tables + fold-clean OOF training values (v3).
-  std::vector<std::vector<uint32_t>> freq_keys_per(static_cast<size_t>(n_freq));
-  std::vector<std::vector<double>> freq_vals_per(static_cast<size_t>(n_freq));
   std::vector<int64_t> fold_sizes(use_fold_oof ? static_cast<size_t>(F) : 0, 0);
   if (use_fold_oof) {
     for (int64_t i = 0; i < nrow; ++i) {
@@ -2341,7 +2558,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
   }
 
   // Fit unsupervised binary & continuous row-wise summary parameters + write fold-clean training values (v3).
-  std::vector<double> row_bin_idf(selected_row_bin_cols.size(), 0.0);
   std::vector<std::vector<double>> fold_bin_idf(
       use_fold_oof ? static_cast<size_t>(F) : 0, std::vector<double>(selected_row_bin_cols.size(), 0.0));
   if (!selected_row_bin_cols.empty()) {
@@ -2384,8 +2600,6 @@ void FitFeaturePoolAndTransformV4(const void* data,
     OMP_THROW_EX();
   }
 
-  std::vector<double> row_num_mean(selected_row_num_cols.size(), 0.0);
-  std::vector<double> row_num_inv_std(selected_row_num_cols.size(), 1.0);
   std::vector<std::vector<double>> fold_num_mean(
       use_fold_oof ? static_cast<size_t>(F) : 0, std::vector<double>(selected_row_num_cols.size(), 0.0));
   std::vector<std::vector<double>> fold_num_inv_std(
@@ -2399,45 +2613,58 @@ void FitFeaturePoolAndTransformV4(const void* data,
     for (int32_t j = 0; j < nn; ++j) {
       OMP_LOOP_EX_BEGIN();
       const int32_t col = selected_row_num_cols[static_cast<size_t>(j)];
-      double tot_c = 0.0, tot_s = 0.0;
+      // Shift by the first finite value x_ref so both mean and variance retain full 53-bit
+      // precision even on large-offset features (e.g. 1e14 +- 1).
+      bool has_ref = false;
+      double x_ref = 0.0;
+      double tot_c = 0.0, tot_dx = 0.0;
       std::vector<double> fc(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
-      std::vector<double> fs(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
+      std::vector<double> fdx(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
       for (int64_t i = 0; i < nrow; ++i) {
         const double raw_x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, col);
         if (std::isfinite(raw_x)) {
           const double x = std::max(-EmbeddedFeaturePool::kMaxAbsValue,
                                     std::min(EmbeddedFeaturePool::kMaxAbsValue, raw_x));
+          if (!has_ref) {
+            x_ref = x;
+            has_ref = true;
+          }
+          const double dx = x - x_ref;
           tot_c += 1.0;
-          tot_s += x;
+          tot_dx += dx;
           if (use_fold_oof) {
-            const int fi = fold_to_idx[fold_ids[i]];
-            fc[static_cast<size_t>(fi)] += 1.0;
-            fs[static_cast<size_t>(fi)] += x;
+            const size_t fz = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
+            fc[fz] += 1.0;
+            fdx[fz] += dx;
           }
         }
       }
-      const double mu_full = (tot_c > 0.0 && std::isfinite(tot_s)) ? (tot_s / tot_c) : 0.0;
-      std::vector<double> fm(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
+      const double mu_dx = (tot_c > 0.0 && std::isfinite(tot_dx)) ? (tot_dx / tot_c) : 0.0;
+      const double mu_full = has_ref ? (x_ref + mu_dx) : 0.0;
+      std::vector<double> fm_dx(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
       std::vector<double> fss(use_fold_oof ? static_cast<size_t>(F) : 0, 0.0);
       if (use_fold_oof) {
         for (int fi = 0; fi < F; ++fi) {
-          if (fc[static_cast<size_t>(fi)] > 0.0 && std::isfinite(fs[static_cast<size_t>(fi)])) {
-            fm[static_cast<size_t>(fi)] = fs[static_cast<size_t>(fi)] / fc[static_cast<size_t>(fi)];
+          if (fc[static_cast<size_t>(fi)] > 0.0 && std::isfinite(fdx[static_cast<size_t>(fi)])) {
+            fm_dx[static_cast<size_t>(fi)] = fdx[static_cast<size_t>(fi)] / fc[static_cast<size_t>(fi)];
           }
         }
       }
       double tot_ss = 0.0;
-      for (int64_t i = 0; i < nrow; ++i) {
-        const double raw_x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, col);
-        if (std::isfinite(raw_x)) {
-          const double x = std::max(-EmbeddedFeaturePool::kMaxAbsValue,
-                                    std::min(EmbeddedFeaturePool::kMaxAbsValue, raw_x));
-          const double d = x - mu_full;
-          tot_ss += d * d;
-          if (use_fold_oof) {
-            const int fi = fold_to_idx[fold_ids[i]];
-            const double df = x - fm[static_cast<size_t>(fi)];
-            fss[static_cast<size_t>(fi)] += df * df;
+      if (has_ref) {
+        for (int64_t i = 0; i < nrow; ++i) {
+          const double raw_x = ReadInputVal(data, data_type, nrow, ncol, is_row_major, i, col);
+          if (std::isfinite(raw_x)) {
+            const double x = std::max(-EmbeddedFeaturePool::kMaxAbsValue,
+                                      std::min(EmbeddedFeaturePool::kMaxAbsValue, raw_x));
+            const double dx = x - x_ref;
+            const double d = dx - mu_dx;
+            tot_ss += d * d;
+            if (use_fold_oof) {
+              const size_t fz = static_cast<size_t>(fold_to_idx[fold_ids[i]]);
+              const double df = dx - fm_dx[fz];
+              fss[fz] += df * df;
+            }
           }
         }
       }
@@ -2447,16 +2674,17 @@ void FitFeaturePoolAndTransformV4(const void* data,
       row_num_inv_std[static_cast<size_t>(j)] = (std::isfinite(inv_sd_full) && inv_sd_full > 0.0) ? inv_sd_full : 1.0;
       if (use_fold_oof) {
         for (int fi = 0; fi < F; ++fi) {
-          double oc = 0.0, om = 0.0, oss = 0.0;
+          double oc = 0.0, om_dx = 0.0, oss = 0.0;
           for (int h = 0; h < F; ++h) {
             const double hc = fc[static_cast<size_t>(h)];
             if (h == fi || hc <= 0.0) continue;
             const double nc_tot = oc + hc;
-            const double delta = fm[static_cast<size_t>(h)] - om;
+            const double delta = fm_dx[static_cast<size_t>(h)] - om_dx;
             oss += fss[static_cast<size_t>(h)] + delta * delta * (oc * hc / nc_tot);
-            om += delta * (hc / nc_tot);
+            om_dx += delta * (hc / nc_tot);
             oc = nc_tot;
           }
+          const double om = (oc > 0.0 && has_ref) ? (x_ref + om_dx) : 0.0;
           const double osd = (oc > 0.0 && std::isfinite(oss)) ? std::sqrt(std::max(0.0, oss / oc)) : 0.0;
           const double oinv = 1.0 / (osd + EmbeddedFeaturePool::kZScoreEps);
           fold_num_mean[static_cast<size_t>(fi)][static_cast<size_t>(j)] = std::isfinite(om) ? om : 0.0;
@@ -2607,6 +2835,7 @@ void FitFeaturePoolAndTransformV4(const void* data,
     }
     OMP_THROW_EX();
   }
+  }  // end CPU full-dataset fit & materialization
 
   // Assemble compact CSR EmbeddedFeaturePool (v2 if no v3/v4, v3 if freq/row_stats only, v4 if SVD active).
   const bool has_v4 = (n_svd > 0);
