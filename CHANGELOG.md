@@ -97,6 +97,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   trained as 0). New `target_weights` weights the shared splits of vector-leaf
   trees, and `FalcataRegressor` accepts a 2-D `y`. Early stopping in `cv` is an error if
   a fold has no label for the metric.
+- `era_split_mode`, `objective=era_corr` and `objective=era_sharpe` support several
+  targets and vector-leaf trees, and the era metrics work with `multi_regression`.
 - Changed: vector-leaf `multi_regression` honours `boost_from_average` and starts
   from the target means by default. Set `boost_from_average=false` for the old models.
 - Full binary, multiclass, regression, and imbalanced GPU AutoML in

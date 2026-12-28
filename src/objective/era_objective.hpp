@@ -8,6 +8,7 @@
 
 #include <Falcata/objective_function.h>
 #include <Falcata/utils/common.h>
+#include <Falcata/utils/label_mask.h>
 #include <Falcata/utils/log.h>
 #include <Falcata/utils/openmp_wrapper.h>
 
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -55,6 +57,7 @@ class EraObjective : public ObjectiveFunction {
 
   explicit EraObjective(const Config& config, Mode mode = Mode::kEraCorr)
       : mode_(mode),
+        num_target_(std::max(1, config.num_class)),
         corr_eps_(config.era_corr_eps),
         sharpe_eps_(config.era_sharpe_eps),
         sharpe_min_weight_(config.era_sharpe_min_weight) {
@@ -72,6 +75,8 @@ class EraObjective : public ObjectiveFunction {
           Common::Atof(tok[1].c_str(), &sharpe_eps_);
         } else if (tok[0] == std::string("min_weight")) {
           Common::Atof(tok[1].c_str(), &sharpe_min_weight_);
+        } else if (tok[0] == std::string("num_class")) {
+          Common::Atoi(tok[1].c_str(), &num_target_);
         }
       }
     }
@@ -85,17 +90,98 @@ class EraObjective : public ObjectiveFunction {
   }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    InitTargets(metadata, num_data);
+    if (num_target_ == 1) {
+      InitTarget(metadata, num_data, 0, true);
+    }
+  }
+
+  /*!
+   * \brief Multi-target training: one single-target objective per label column, each with its own per-era statistics.
+   *        No-op with one target.
+   */
+  void InitTargets(const Metadata& metadata, data_size_t num_data) {
+    targets_.clear();
+    if (num_target_ <= 1) {
+      return;
+    }
     num_data_ = num_data;
-    label_ = metadata.label();
+    missing_ = metadata.label_missing();
+    if (metadata.label_size() != static_cast<size_t>(num_data) * static_cast<size_t>(num_target_)) {
+      Log::Fatal("objective=%s with num_class=%d expects %zu label values (num_data * num_class, column-major), "
+                 "but got %zu. Pass y as a 2D array of shape [num_data, num_class].",
+                 GetName(), num_target_, static_cast<size_t>(num_data) * static_cast<size_t>(num_target_),
+                 metadata.label_size());
+    }
+    int num_usable = 0;
+    for (int k = 0; k < num_target_; ++k) {
+      targets_.push_back(NewTarget());
+      targets_.back()->corr_eps_ = corr_eps_;
+      targets_.back()->sharpe_eps_ = sharpe_eps_;
+      targets_.back()->sharpe_min_weight_ = sharpe_min_weight_;
+      targets_.back()->InitTarget(metadata, num_data, k, false);
+      if (targets_.back()->CanTrain()) {
+        ++num_usable;
+      } else {
+        Log::Warning("%s: target %d has too few eras with at least 2 labelled rows and non-constant labels; "
+                     "the model predicts 0 for it.", GetName(), k);
+      }
+    }
+    if (num_usable == 0) {
+      Log::Fatal("objective=%s: no target has enough eras with at least 2 labelled rows and non-constant labels.",
+                 GetName());
+    }
+  }
+
+  void ConvertOutput(const double* input, double* output) const override {
+    for (int k = 0; k < num_target_; ++k) {
+      output[k] = input[k];
+    }
+  }
+
+  /*! \brief A target that cannot be trained gets no noise either: it keeps predicting 0 */
+  void ZeroMissingLabelNoise(score_t* gradients) const override {
+    const size_t n = static_cast<size_t>(num_data_);
+    for (size_t k = 0; k < targets_.size(); ++k) {
+      score_t* plane = gradients + k * n;
+      if (targets_[k]->CanTrain()) {
+        ZeroMissingLabelGradients(missing_, k * n, n, plane, plane);
+      } else {
+        std::fill(plane, plane + n, static_cast<score_t>(0.0f));
+      }
+    }
+  }
+
+  /*!
+   * \brief Per-era statistics of label column ``target``. A row without a label counts as a row of weight 0.
+   * \param require_valid Fatal when the labels cannot be trained on (single target); otherwise see CanTrain
+   */
+  virtual void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool require_valid) {
+    num_data_ = num_data;
+    const size_t label_offset = static_cast<size_t>(target) * static_cast<size_t>(num_data);
+    label_ = metadata.label() + label_offset;
     weights_ = metadata.weights();
+    masked_weights_.clear();
+    const uint32_t* missing = require_valid ? nullptr : metadata.label_missing();
+    if (missing != nullptr) {
+      masked_weights_.resize(static_cast<size_t>(num_data));
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const label_t w = (weights_ != nullptr) ? weights_[i] : 1.0f;
+        masked_weights_[static_cast<size_t>(i)] =
+            IsLabelMissing(missing, label_offset + static_cast<size_t>(i)) ? 0.0f : w;
+      }
+      weights_ = masked_weights_.data();
+    }
     eras_ = metadata.eras();
     num_eras_ = metadata.num_eras();
 
-    if (metadata.has_nan_label() && metadata.first_nan_label_row() >= 0) {
-      Log::Fatal("objective=%s requires finite labels (NaN at row %d).",
-                 GetName(), metadata.first_nan_label_row());
+    if (missing == nullptr) {
+      const data_size_t nan_row = metadata.first_nan_label_row();
+      if (nan_row >= 0) {
+        Log::Fatal("objective=%s requires finite labels (NaN at row %d).", GetName(), nan_row);
+      }
     }
-    if (metadata.has_non_finite_label()) {
+    if (missing == nullptr && metadata.has_non_finite_label()) {
       Log::Fatal("objective=%s requires finite labels (NaN or +/-inf detected).", GetName());
     }
     if (metadata.has_non_finite_weight()) {
@@ -116,7 +202,8 @@ class EraObjective : public ObjectiveFunction {
         Log::Fatal("EraObjective: era[%d]=%d out of [0, %d).", i, e, num_eras_);
       }
       const double y = static_cast<double>(label_[i]);
-      if (!std::isfinite(y)) {
+      // the Dataset stores an infinite label as +/-1e38
+      if (!std::isfinite(y) || (missing != nullptr && std::fabs(y) >= static_cast<double>(1e38f))) {
         Log::Fatal("EraObjective: non-finite label at row %d.", i);
       }
       const double w = (weights_ != nullptr) ? static_cast<double>(weights_[i]) : 1.0;
@@ -209,13 +296,17 @@ class EraObjective : public ObjectiveFunction {
       }
     }
 
-    if (num_valid_eras_ < 1) {
+    if (require_valid && num_valid_eras_ < 1) {
       Log::Fatal("objective=%s requires at least 1 valid era with >= 2 positive-weight rows and non-constant labels.",
                  GetName());
     }
-    if (mode_ == Mode::kEraSharpe && num_valid_eras_ < 2) {
+    if (require_valid && mode_ == Mode::kEraSharpe && num_valid_eras_ < 2) {
       Log::Fatal("objective=era_sharpe requires at least 2 valid eras with non-constant labels (got %d).",
                  num_valid_eras_);
+    }
+
+    if (!CanTrain()) {
+      era_valid_.assign(static_cast<size_t>(num_eras_), 0u);  // gradients and Hessians are then 0
     }
 
     era_params_.assign(static_cast<size_t>(num_eras_) * 4, 0.0);
@@ -230,7 +321,8 @@ class EraObjective : public ObjectiveFunction {
     CHECK_GE(local_num_data, 0);
     CHECK_LE(local_start + local_num_data, global_num_data);
     // Compute exact global era validity, global era_wsum_, global era_ymean_/era_ystd_, and global y_hat_.
-    Init(global_metadata, global_num_data);
+    CHECK_EQ(num_target_, 1);  // Config rejects num_gpu > 1 with several targets
+    EraObjective::InitTarget(global_metadata, global_num_data, 0, true);
 
     // Slice y_hat_ and rebuild local CSR era_offsets_/era_rows_ for this rank's shard.
     std::vector<double> local_y_hat(static_cast<size_t>(local_num_data), 0.0);
@@ -268,7 +360,17 @@ class EraObjective : public ObjectiveFunction {
     era_ref_row_.assign(static_cast<size_t>(num_eras_), 0);
   }
 
+  /*! \brief Enough valid eras for this objective */
+  bool CanTrain() const { return num_valid_eras_ >= ((mode_ == Mode::kEraSharpe) ? 2 : 1); }
+
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
+    if (num_target_ > 1) {
+      for (int k = 0; k < num_target_; ++k) {
+        const size_t offset = static_cast<size_t>(k) * static_cast<size_t>(num_data_);
+        targets_[static_cast<size_t>(k)]->GetGradients(score + offset, gradients + offset, hessians + offset);
+      }
+      return;
+    }
     std::vector<double> era_sdelta_mean(static_cast<size_t>(num_eras_), 0.0);
     std::vector<double> era_svar(static_cast<size_t>(num_eras_), 0.0);
     std::vector<double> era_cov(static_cast<size_t>(num_eras_), 0.0);
@@ -353,11 +455,32 @@ class EraObjective : public ObjectiveFunction {
     ss << GetName() << " corr_eps:" << corr_eps_
        << " sharpe_eps:" << sharpe_eps_
        << " min_weight:" << sharpe_min_weight_;
+    if (num_target_ > 1) {
+      ss << " num_class:" << num_target_;
+    }
     return ss.str();
   }
 
+  int NumModelPerIteration() const override { return num_target_; }
+
+  int NumPredictOneRow() const override { return num_target_; }
+
+  bool TargetHasGradients(int target) const override { return ClassNeedTrain(target); }
+
+  bool ClassNeedTrain(int class_id) const override {
+    return num_target_ <= 1 || targets_.empty() || targets_[static_cast<size_t>(class_id)]->CanTrain();
+  }
+
  protected:
+  /*! \brief A new objective for a single label column, with default parameters */
+  virtual std::unique_ptr<EraObjective> NewTarget() const {
+    return std::unique_ptr<EraObjective>(new EraObjective(std::vector<std::string>(), mode_));
+  }
+
   void ValidateParams() const {
+    if (num_target_ < 1) {
+      Log::Fatal("Objective %s should have num_class >= 1 (got %d).", GetName(), num_target_);
+    }
     if (!std::isfinite(corr_eps_) || corr_eps_ < 1e-12 || corr_eps_ > 1e6) {
       Log::Fatal("era_corr_eps must be finite and in [1e-12, 1e6] (got %g).", corr_eps_);
     }
@@ -451,6 +574,13 @@ class EraObjective : public ObjectiveFunction {
   }
 
   Mode mode_ = Mode::kEraCorr;
+  /*! \brief Number of label columns; with more than one, ``targets_`` holds one objective per column */
+  int num_target_ = 1;
+  std::vector<std::unique_ptr<EraObjective>> targets_;
+  /*! \brief Bitmask of missing (NaN) labels of all targets, or nullptr; unused with one target */
+  const uint32_t* missing_ = nullptr;
+  /*! \brief Row weights with 0 where the label is missing; empty when no label is */
+  std::vector<label_t> masked_weights_;
   double corr_eps_ = 1e-2;
   double sharpe_eps_ = 1e-2;
   double sharpe_min_weight_ = 0.1;

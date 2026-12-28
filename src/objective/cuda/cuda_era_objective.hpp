@@ -11,6 +11,7 @@
 #include <Falcata/cuda/cuda_objective_function.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -27,7 +28,9 @@ class CUDAEraObjective : public CUDAObjectiveInterface<EraObjective> {
   explicit CUDAEraObjective(const std::vector<std::string>& strs, Mode mode);
   ~CUDAEraObjective() override;
 
-  void Init(const Metadata& metadata, data_size_t num_data) override;
+  void InitTarget(const Metadata& metadata, data_size_t num_data, int target, bool require_valid) override;
+
+  void ZeroMissingLabelNoise(score_t* gradients) const override;
 
   void InitGlobalEras(const Metadata& global_metadata,
                       data_size_t global_num_data,
@@ -35,10 +38,17 @@ class CUDAEraObjective : public CUDAObjectiveInterface<EraObjective> {
                       data_size_t local_start,
                       data_size_t local_num_data);
 
+ protected:
+  std::unique_ptr<EraObjective> NewTarget() const override;
+
  private:
+  /*! \brief Build the per-era block schedule and copy the per-era statistics to the device */
+  void UploadTarget();
+
   void LaunchGetGradientsKernel(const double* scores, score_t* gradients, score_t* hessians) const override;
 
   const data_size_t* cuda_eras_ = nullptr;
+  CUDAVector<label_t> cuda_masked_weights_;
   CUDAVector<data_size_t> cuda_era_rows_;
   CUDAVector<data_size_t> cuda_block_starts_;
   CUDAVector<data_size_t> cuda_block_ends_;

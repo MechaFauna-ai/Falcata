@@ -803,6 +803,11 @@ void Config::ResolveFalcataParams() {
   cuda_precision = precision;
 }
 
+/*! \brief Name of the per-era correlation objectives and metrics */
+bool IsEraCorrelation(const std::string& name) {
+  return name == std::string("era_corr") || name == std::string("era_sharpe");
+}
+
 bool CheckMultiClassObjective(const std::string& objective) {
   // multi_regression and multi_label ride the multiclass plumbing (num_class = target count)
   return (objective == std::string("multiclass") || objective == std::string("multiclassova")
@@ -1021,6 +1026,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   int num_class_check = num_class;
   const bool objective_is_uq = (objective == std::string("rmse_with_uncertainty"));
   bool objective_type_multiclass = CheckMultiClassObjective(objective) ||
+                                   (IsEraCorrelation(objective) && num_class_check > 1) ||
                                    (objective == std::string("custom") && num_class_check > 1);
 
   if (objective_type_multiclass) {
@@ -1044,13 +1050,20 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                                    || metric_type == std::string("multi_error")
                                    || metric_type == std::string("multi_rmse")
                                    || metric_type == std::string("auc_mu")
+                                   || (IsEraCorrelation(metric_type) && num_class_check > 1)
                                    || (metric_type == std::string("custom") && num_class_check > 1));
     if (metric_type == std::string("dist_crps") &&
         dist_family != std::string("normal") && dist_family != std::string("laplace")) {
       Log::Fatal("metric=dist_crps is only supported for dist_family=normal or laplace (got %s).",
                  dist_family.c_str());
     }
-    if (objective_is_uq) {
+    if (IsEraCorrelation(objective) && num_class_check > 1) {
+      if (!IsEraCorrelation(metric_type) && metric_type != std::string("multi_rmse") &&
+          metric_type != std::string("custom")) {
+        Log::Fatal("Multi-target %s only supports the era_corr, era_sharpe, multi_rmse (or custom) metrics, got '%s'",
+                   objective.c_str(), metric_type.c_str());
+      }
+    } else if (objective_is_uq) {
       if (!metric_is_uq && metric_type != std::string("custom")) {
         Log::Fatal("rmse_with_uncertainty objective only supports rmse_with_uncertainty (or custom) metric, got '%s'",
                    metric_type.c_str());
@@ -1106,7 +1119,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     return obj == std::string("multi_regression") || obj == std::string("multi_quantile") ||
            obj == std::string("multiclass") || obj == std::string("multiclassova") ||
            obj == std::string("multi_label") || obj == std::string("ordinal_cdf") ||
-           obj == std::string("distributional");
+           obj == std::string("distributional") || IsEraCorrelation(obj);
   };
 
   if (!target_weights.empty() && task == TaskType::kTrain) {
@@ -1140,7 +1153,8 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!multi_target && (objective != std::string("regression") || num_class != 1)) {
       Log::Fatal(
           "tree_mode=vector_leaf training supports objective=multi_regression, multi_quantile, "
-          "multiclass, multiclassova, multi_label, ordinal_cdf, or distributional with num_class>1 (vector-leaf multi-target) "
+          "multiclass, multiclassova, multi_label, ordinal_cdf, distributional, era_corr, or era_sharpe with num_class>1 "
+          "(vector-leaf multi-target) "
           "or objective=regression with num_class=1 (the T=1 plumbing milestone). Use tree_mode=scalar "
           "for the round-robin baseline.");
     }
@@ -1362,7 +1376,35 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("era_split_mode=%s does not support split_axis=sparse_oblique.", era_split_mode.c_str());
     }
     if (tree_mode == std::string("vector_leaf")) {
-      Log::Fatal("era_split_mode=%s does not support tree_mode=vector_leaf.", era_split_mode.c_str());
+      if (num_class <= 1) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf needs num_class > 1; use tree_mode=scalar for a "
+                   "single target.", era_split_mode.c_str());
+      }
+      if (device_type == std::string("metal") || num_gpu > 1) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf supports device_type=cpu, and device_type=cuda with "
+                   "num_gpu=1.", era_split_mode.c_str());
+      }
+      if (lambda_l1 > 0.0 || path_smooth > 0.0 || (max_delta_step > 0.0 && !max_delta_step_from_auto) ||
+          feature_fraction_bynode < 1.0 || post_prune_gamma > 0.0 || extra_trees) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support lambda_l1, path_smooth, "
+                   "max_delta_step, feature_fraction_bynode, post_prune_gamma or extra_trees.",
+                   era_split_mode.c_str());
+      }
+      // named here as well when the general checks of tree_mode=vector_leaf refuse them: those may be lifted for the
+      // other split searches
+      if (feature_fraction_bylevel < 1.0 || cat_random_search > 0 || !split_select_weights.empty() ||
+          !always_split_variables.empty() || !feature_groups.empty() || !feature_group_weights.empty()) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support feature_fraction_bylevel, "
+                   "cat_random_search, split_select_weights, always_split_variables, feature_groups or "
+                   "feature_group_weights.", era_split_mode.c_str());
+      }
+      // the era split search of vector leaves has no bounds on the outputs: it would ignore the constraints
+      const bool constrained = std::any_of(monotone_constraints.begin(), monotone_constraints.end(),
+                                           [](int8_t type) { return type != 0; });
+      if (constrained) {
+        Log::Fatal("era_split_mode=%s with tree_mode=vector_leaf does not support monotone_constraints.",
+                   era_split_mode.c_str());
+      }
     }
     if (linear_tree) {
       Log::Fatal("era_split_mode=%s does not support linear_tree=true.", era_split_mode.c_str());
@@ -2046,14 +2088,11 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    m.c_str(), objective.c_str(), num_class);
       }
     }
-    if (m == std::string("era_corr") || m == std::string("era_sharpe")) {
-      if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
-          objective == std::string("multi_label") || objective == std::string("multi_regression") ||
-          objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||
-          objective == std::string("ordinal_cdf") || objective == std::string("distributional")) {
-        Log::Fatal("metric=%s is only supported for single-output objectives (got objective=%s, num_class=%d).",
-                   m.c_str(), objective.c_str(), num_class);
-      }
+    if (IsEraCorrelation(m) && !IsEraCorrelation(objective) && objective != std::string("multi_regression") &&
+        (num_class > 1 || objective == std::string("ordinal_cdf") || objective == std::string("distributional"))) {
+      Log::Fatal("metric=%s with num_class > 1 needs one label column per output: objective=multi_regression, "
+                 "era_corr, or era_sharpe (got objective=%s, num_class=%d).",
+                 m.c_str(), objective.c_str(), num_class);
     }
   }
   if (!std::isfinite(era_corr_eps) || era_corr_eps < 1e-12 || era_corr_eps > 1e6) {
@@ -2065,7 +2104,7 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
   if (!std::isfinite(era_sharpe_min_weight) || era_sharpe_min_weight < 0.0 || era_sharpe_min_weight > 1e6) {
     Log::Fatal("era_sharpe_min_weight must be finite and in [0, 1e6] (got %g).", era_sharpe_min_weight);
   }
-  auto check_single_node_scalar_gbdt_or_dart = [&](const char* feat_name) {
+  auto check_single_node_gbdt_or_dart = [&](const char* feat_name) {
     if (boosting != std::string("gbdt") && boosting != std::string("dart")) {
       Log::Fatal("%s is only supported with boosting=gbdt or dart (got boosting=%s).",
                  feat_name, boosting.c_str());
@@ -2077,16 +2116,16 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
       Log::Fatal("%s is not supported with trees_per_gradient > 1 (got %d).",
                  feat_name, trees_per_gradient);
     }
-    if (tree_mode == std::string("vector_leaf")) {
-      Log::Fatal("%s is not supported with tree_mode=vector_leaf.", feat_name);
-    }
     if (bagging_by_query) {
       Log::Fatal("%s cannot be combined with bagging_by_query=true.", feat_name);
     }
   };
-  if (objective == std::string("era_corr") || objective == std::string("era_sharpe")) {
+  if (IsEraCorrelation(objective)) {
     const std::string label = std::string("objective=") + objective;
-    check_single_node_scalar_gbdt_or_dart(label.c_str());
+    check_single_node_gbdt_or_dart(label.c_str());
+    if (num_class > 1 && num_gpu > 1 && device_type == std::string("cuda")) {
+      Log::Fatal("objective=%s with num_class > 1 is not supported with num_gpu > 1.", objective.c_str());
+    }
   }
   if (!std::isfinite(feature_neutral_lambda) || feature_neutral_lambda < 0.0 || feature_neutral_lambda > 1e6) {
     Log::Fatal("feature_neutral_lambda must be finite and in [0, 1e6] (got %g).", feature_neutral_lambda);
@@ -2095,7 +2134,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     Log::Fatal("feature_neutral_max_features must be >= 0 (got %d).", feature_neutral_max_features);
   }
   if (feature_neutral_lambda > 0.0) {
-    check_single_node_scalar_gbdt_or_dart("feature_neutral_lambda > 0");
+    check_single_node_gbdt_or_dart("feature_neutral_lambda > 0");
+    if (tree_mode == std::string("vector_leaf")) {
+      Log::Fatal("feature_neutral_lambda > 0 is not supported with tree_mode=vector_leaf.");
+    }
     if (num_class > 1 || objective == std::string("multiclass") || objective == std::string("multiclassova") ||
         objective == std::string("multi_label") || objective == std::string("multi_regression") ||
         objective == std::string("multi_quantile") || objective == std::string("rmse_with_uncertainty") ||

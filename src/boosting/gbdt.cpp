@@ -69,11 +69,16 @@ void CheckSingleTargetLabels(const ObjectiveFunction* objective_function, const 
       std::string(objective_function->GetName()) == std::string("multi_label")) {
     return;
   }
+  if (objective_function->NumPredictOneRow() > 1 &&
+      (std::string(objective_function->GetName()) == std::string("era_corr") ||
+       std::string(objective_function->GetName()) == std::string("era_sharpe"))) {
+    return;  // the objective checks the number of labels
+  }
   const size_t num_labels = data->metadata().label_size();
   const size_t num_data = static_cast<size_t>(data->num_data());
   if (num_labels != num_data) {
     Log::Fatal("The %s data has %zu labels for %zu rows; objective=%s takes one label per row "
-               "(only objective=multi_regression and multi_label take num_data * num_class labels)",
+               "(only objective=multi_regression, multi_label, era_corr and era_sharpe take num_data * num_class labels)",
                what, num_labels, num_data, objective_function->GetName());
   }
 }

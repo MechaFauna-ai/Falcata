@@ -2745,8 +2745,10 @@ Tree* MetalVectorTreeLearner::Train(const score_t* gradients, const score_t* hes
   CHECK_GE(K, 2);
   CHECK_LE(K, 16);
   if (plan.labels_differ) {
-    Log::Fatal("tree_mode=vector_leaf with labels missing in different rows for different targets is not supported with "
-               "device_type=metal yet. Use tree_mode=scalar, or device_type=cpu.");
+    Log::Fatal("tree_mode=vector_leaf with %s is not supported with device_type=metal yet. Use tree_mode=scalar, or "
+               "device_type=cpu.",
+               LabelMetadata().label_missing() != nullptr ? "labels missing in different rows for different targets"
+                                                          : ("objective=" + config_->objective).c_str());
   }
 
   const data_size_t n_used = (used_data_indices_ != nullptr) ? used_data_count_ : num_data_;

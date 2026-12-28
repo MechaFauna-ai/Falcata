@@ -709,7 +709,8 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
   if ((config_->tree_growth == std::string("oblivious") ||
        config_->era_split_mode != std::string("none") ||
        config_->split_axis == std::string("sparse_oblique")) &&
-      vec_num_targets_ <= 1 && nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
+      (vec_num_targets_ <= 1 || config_->era_split_mode != std::string("none")) &&
+      nccl_communicator_ == nullptr && fp_merge_state_ == nullptr) {
     if (config_->use_quantized_grad) {
       constexpr double kFixedpointHessianRidgeQuanta = 4.0;
       constexpr double kBaggedHessianRidgeQuanta = 1.0;
@@ -725,10 +726,15 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
         cuda_gradient_discretizer_->SetBagForThisTree(nullptr, 0);
       }
       cuda_gradient_discretizer_->SetHessiansConstant(share_state_->is_constant_hessian &&
-                                                      train_data_->metadata().weights() == nullptr);
+                                                      train_data_->metadata().weights() == nullptr &&
+                                                      vec_num_targets_ <= 1);
       cuda_gradient_discretizer_->SetNextEfSlot(next_quant_ef_slot_);
       next_quant_ef_slot_ = -1;
       cuda_gradient_discretizer_->DiscretizeGradients(num_data_, gradients_, hessians_);
+      for (int k = 1; k < vec_num_targets_; ++k) {
+        cuda_gradient_discretizer_->DiscretizeGradientsForPlane(
+            k, num_data_, gradients_ + static_cast<size_t>(k) * num_data_, hessians_);
+      }
     }
     cuda_data_partition_->SetQuantizedGradHess(nullptr);
     root_sums_deferred_ = true;
@@ -2344,10 +2350,12 @@ void CUDASingleGPUTreeLearner::ResolveVectorHessianMode() {
                           obj == std::string("multi_label") ||
                           obj == std::string("ordinal_cdf") ||
                           obj == std::string("distributional") ||
+                          obj == std::string("era_corr") ||
+                          obj == std::string("era_sharpe") ||
                           (obj == std::string("multi_regression") &&
                            LabelMetadata().label_missing() != nullptr));
   vec_needs_full_refit_ = (vec_sketch_method_ != VecSketchMethod::kNone) || vec_varying_hessian_ ||
-                          !vec_target_weights_.empty();
+                          !vec_target_weights_.empty() || config_->era_split_mode != std::string("none");
   vec_single_plane_hess_ = vec_varying_hessian_;
 }
 
@@ -8723,9 +8731,14 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       era_quant.renew_leaf = config_->quant_train_renew_leaf && !honest_for_this_tree;
       era_quant_ptr = &era_quant;
     }
+    // a feature view without eras uses those of the training data
+    const Metadata& era_metadata =
+        (train_data_->metadata().eras() == nullptr) ? LabelMetadata() : train_data_->metadata();
     cuda_era_trainer_->Train(
-        train_data_, col_data, config_, &col_sampler_,
-        gradients_, hessians_, /*is_constant_hessian=*/(hessians_ == nullptr),
+        train_data_, era_metadata, col_data, config_, &col_sampler_,
+        gradients_, hessians_, std::max(1, vec_num_targets_), vec_plane_hessian_,
+        /*row_hessians=*/vec_num_targets_ > 1 && LabelMetadata().label_missing() != nullptr ? hessians_ : nullptr,
+        /*is_constant_hessian=*/(hessians_ == nullptr),
         used_idx, num_used, tree.get(),
         cuda_data_partition_->mutable_cuda_data_index_to_leaf_index(),
         cuda_data_partition_->mutable_cuda_data_indices(),
@@ -8774,6 +8787,13 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
     }
     if (honest_for_this_tree) {
       ApplyHonestReestimateCUDA(tree.get(), exec_stream);
+    }
+    if (vec_num_targets_ > 1) {
+      RefitFullVectorLeavesCUDA(tree.get());
+      tree->SyncLeafOutputFromCUDAToHost();
+      if (tree->num_leaves() > 1) {
+        tree->RecomputeInternalValuesFromLeaves();
+      }
     }
     last_tree_num_leaves_ = tree->num_leaves();
     tree_in_progress_ = false;

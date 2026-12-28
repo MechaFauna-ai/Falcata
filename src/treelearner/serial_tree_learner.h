@@ -26,6 +26,7 @@
 #include "col_sampler.hpp"
 #include "cpu_gradient_discretizer.hpp"
 #include "data_partition.hpp"
+#include "era_vector_split.hpp"
 #include "feature_histogram.hpp"
 #include "gradient_discretizer.hpp"
 #include "leaf_splits.hpp"
@@ -444,7 +445,8 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Train a leaf-wise tree with native per-node sparse oblique splits (split_axis=sparse_oblique). */
   void TrainSparseOblique(Tree* tree);
 
-  void TrainEraSplit(Tree* tree);
+  /*! \brief Era-aware tree; with ``planes`` a vector-leaf tree, whose leaf values the caller fits afterwards */
+  void TrainEraSplit(Tree* tree, const EraGradientPlanes* planes = nullptr);
 
   /*! \brief number of data */
   data_size_t num_data_;
