@@ -355,7 +355,7 @@ inline void FitGroupBalancedBlend(const double* X, const double* y, const double
       for (size_t c = 0; c < C; ++c) {
         if (standardize_members) {
           coef[s][c] *= inverse_std(moments[s].m2[c], moments[s].weight, 8.0 * kEps * moments[s].max_abs[c],
-                                    moments[s].max_abs[c],                                    static_cast<int>(s));
+                                    moments[s].max_abs[c], static_cast<int>(s));
           center[s][c] = moments[s].mean[c];
         }
         term_scale[s][col_group[c]] += std::fabs(coef[s][c]) * moments[s].max_abs[c];
