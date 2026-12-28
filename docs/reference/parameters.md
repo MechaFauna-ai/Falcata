@@ -857,7 +857,7 @@ default = `0`, type = int, constraints: `cat_random_search >= 0`
 - acts as a regularizer on high-cardinality categorical features
 - `0` means use the exact sorted search
 - has no effect on features split one-vs-other (`number of categories <= max_cat_to_onehot`)
-- supported by `device_type = cpu` and `device_type = cuda`; the two devices draw their subsets in different orders, so their models differ (as they do under `extra_trees`)
+- supported by `device_type = cpu` and `device_type = cuda`; the two devices draw their subsets in different orders, so their models differ (as they do under `extra_trees`). Multi-target vector leaves (`tree_mode=vector_leaf`) draw the same subsets on both
 
 #### top_k
 

@@ -477,8 +477,10 @@ class CUDABestSplitFinder {
   /*! \brief the tree learner draws per-node masks for the level flows (feature_fraction_bynode < 1 without
    *  interaction constraints): SupportsBatchedLevel no longer refuses select_features_by_node, and every level find
    *  reads the per-leaf row table of the last CommitLevelNodeMasks */
-  /*! \brief vector leaves with extra_trees: the node keys (vector_leaf_key) of the leaves the next search covers, the
-   *  only state its thresholds are drawn from. Per pair: the smaller and the larger leaf's. */
+  /*! \brief vector leaves: the number of trees grown before this one (random_local_imputation) */
+  void SetVectorTreeId(const uint64_t tree_id) { vec_tree_id_ = tree_id; }
+  /*! \brief vector leaves with extra_trees or cat_random_search: the node keys (vector_leaf_key) of the leaves the
+   *  next search covers, the only state its candidates are drawn from. Per pair: the smaller and the larger leaf's. */
   void SetVectorPairNodeKeys(const uint64_t smaller_key, const uint64_t larger_key) {
     vec_pair_node_keys_[0] = smaller_key;
     vec_pair_node_keys_[1] = larger_key;
@@ -1174,8 +1176,8 @@ class CUDABestSplitFinder {
     const data_size_t global_num_data_in_larger_leaf,
     const VectorQuantArgs& quant);
 
-  /*! \brief lambda_l1, max_delta_step, path_smooth, extra_trees or missing labels: the vector-leaf search takes the kernels of
-   *  cuda_best_split_finder_vector_reg.cu instead of the tuned closed-form ones */
+  /*! \brief whether the vector-leaf search takes the kernels of cuda_best_split_finder_vector_reg.cu, which cover every
+   *  option, instead of the tuned closed-form ones */
   bool VectorUsesRegSearch() const;
   void LaunchFindBestSplitsForLeafKernelVectorReg(
     const CUDALeafSplitsStruct* leaf_planes,
@@ -1543,6 +1545,7 @@ class CUDABestSplitFinder {
   std::vector<int> vec_plane_hessian_;
   const score_t* vec_row_hessians_ = nullptr;
   CUDAVector<CUDAHybridPairDescriptor> cuda_vec_count_desc_;
+  uint64_t vec_tree_id_ = 0;
   const VectorLeafBounds* vec_leaf_bounds_ = nullptr;
   double vec_pair_monotone_factor_[2] = {1.0, 1.0};
   CUDAVector<int> cuda_invalidate_leaves_;

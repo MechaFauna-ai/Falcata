@@ -146,7 +146,7 @@ By default (`missing_value_policy="default_direction"`), Falcata learns the grad
 | `"random_local_imputation"` | Samples a routing bin from the node's Hessian-weighted observed bin distribution (controlled by `missing_imputation_seed`, default `29`), adding diversity across trees and ensembles. |
 
 !!! note "Supported tree modes for local imputation"
-    `missing_value_policy="local_imputation"` and `"random_local_imputation"` require `tree_growth="leaf_wise"`, `split_axis="axis_aligned"`, and scalar-leaf trees (`tree_mode="scalar"`). Combining them with `tree_growth="oblivious"`, `split_axis="sparse_oblique"`, or `tree_mode="vector_leaf"` raises `FalcataError`.
+    `missing_value_policy="local_imputation"` and `"random_local_imputation"` require `tree_growth="leaf_wise"` and `split_axis="axis_aligned"`. Combining them with `tree_growth="oblivious"` or `split_axis="sparse_oblique"` raises `FalcataError`. Multi-target vector leaves (`tree_mode="vector_leaf"`) support them on the CPU and CUDA.
 
 ---
 

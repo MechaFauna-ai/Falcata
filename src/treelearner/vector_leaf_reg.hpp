@@ -15,6 +15,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace Falcata {
 
@@ -200,14 +201,6 @@ struct VectorLeafReg {
  *  training keeps the closed-form search. */
 inline double VectorSearchMaxDeltaStep(const Config* config) {
   return config->UserMaxDeltaStep();
-}
-
-/*! \brief Whether an option can leave the first tree unsplit although the features carry signal (a cap that saturates
- *  both children of every split, a pruned tree, ...). Boosting then starts from the average, as with scalar trees. */
-inline bool VectorLeafStumpStartsFromAverage(const Config* config) {
-  return config->lambda_l1 > 0.0 || VectorSearchMaxDeltaStep(config) > 0.0 || config->path_smooth > 0.0 ||
-         config->extra_trees || config->feature_fraction_bynode < 1.0 || config->post_prune_gamma > 0.0 ||
-         config->HasMonotoneConstraint() || !config->interaction_constraints_vector.empty();
 }
 
 /*! \brief path_smooth and monotone_constraints in the full-output leaf refit. Smoothing pulls every node's output
@@ -410,7 +403,135 @@ FLC_HOSTDEV inline int Draw(const uint64_t extra_seed_key, const uint64_t node_k
   return static_cast<int>(((z >> 32) * static_cast<uint64_t>(static_cast<uint32_t>(n))) >> 32);
 }
 
+/*! \brief cat_random_search: one trial's subset of the node's candidate categories, without a buffer. Its size is uniform
+ *  in [1, max_size]; the i-th call of Take tells whether candidate i belongs to it, until the subset is Done, and
+ *  every subset of that size is equally likely (selection sampling). */
+class CategorySubset {
+ public:
+  FLC_HOSTDEV CategorySubset(const uint64_t extra_seed_key, const uint64_t node_key, const int real_feature,
+                             const int trial, const int num_candidates, const int max_size)
+      : state_(Mix(Mix(Mix(node_key ^ extra_seed_key) ^ static_cast<uint64_t>(static_cast<uint32_t>(real_feature))) ^
+                   (static_cast<uint64_t>(static_cast<uint32_t>(trial)) + 0x510E527FADE682D1ULL))),
+        num_left_(num_candidates), num_needed_(1) {
+    num_needed_ += Next(max_size);
+  }
+  FLC_HOSTDEV bool Take() {
+    const bool take = Next(num_left_) < num_needed_;
+    --num_left_;
+    num_needed_ -= take ? 1 : 0;
+    return take;
+  }
+  /*! \brief the subset is complete */
+  FLC_HOSTDEV bool Done() const { return num_needed_ == 0; }
+
+ private:
+  /*! \brief uniform in [0, n), n > 0 */
+  FLC_HOSTDEV int Next(const int n) {
+    state_ += 0x9E3779B97F4A7C15ULL;
+    return static_cast<int>(((Mix(state_) >> 32) * static_cast<uint64_t>(static_cast<uint32_t>(n))) >> 32);
+  }
+  uint64_t state_;
+  int num_left_;
+  int num_needed_;
+};
+
+/*! \brief random_local_imputation: the uniform in [0, 1) of a node's feature, the draw of the scalar learners */
+FLC_HOSTDEV inline double ImputationUniform(const int seed, const uint64_t tree_id, const int num_data,
+                                            const int first_observed_bin, const int last_observed_bin,
+                                            const int real_feature) {
+  const uint64_t node_sig = (static_cast<uint64_t>(static_cast<uint32_t>(num_data)) << 20) ^
+    (static_cast<uint64_t>(static_cast<uint32_t>(first_observed_bin + 1)) << 10) ^
+    static_cast<uint64_t>(static_cast<uint32_t>(last_observed_bin + 1));
+  const uint64_t x = Mix((static_cast<uint64_t>(static_cast<uint32_t>(seed)) << 32) ^
+    (tree_id * 0x9E3779B97F4A7C15ULL) ^ (node_sig * 0x517CC1B727220A95ULL) ^
+    static_cast<uint64_t>(static_cast<uint32_t>(real_feature)));
+  return static_cast<double>(x >> 11) * (1.0 / static_cast<double>(1ULL << 53));
+}
+
 }  // namespace vector_leaf_key
+
+/*! \brief missing_value_policy, as an integer for the kernels */
+enum VectorMissingPolicy : int {
+  kMissingDefaultDirection = 0,
+  kMissingLocalImputation = 1,
+  kMissingRandomLocalImputation = 2,
+};
+
+inline int VectorMissingPolicyOf(const std::string& policy) {
+  return policy == std::string("local_imputation") ? kMissingLocalImputation :
+    (policy == std::string("random_local_imputation") ? kMissingRandomLocalImputation : kMissingDefaultDirection);
+}
+
+/*! \brief Whether an option needs the general split search instead of the closed-form one. A new search option has to
+ *  be listed here to have any effect on the CPU. */
+inline bool VectorLeafUsesRegSearch(const Config* config) {
+  return config->lambda_l1 > 0.0 || VectorSearchMaxDeltaStep(config) > 0.0 ||
+         config->path_smooth > static_cast<double>(kEpsilon) || config->extra_trees || config->HasMonotoneConstraint() ||
+         config->cat_random_search > 0 || VectorMissingPolicyOf(config->missing_value_policy) != kMissingDefaultDirection;
+}
+
+/*! \brief Whether an option can leave the first tree unsplit although the features carry signal (a cap that saturates
+ *  both children of every split, a pruned tree, ...). Boosting then starts from the average, as with scalar trees. */
+inline bool VectorLeafStumpStartsFromAverage(const Config* config) {
+  return VectorLeafUsesRegSearch(config) || config->feature_fraction_bynode < 1.0 || config->post_prune_gamma > 0.0 ||
+         !config->interaction_constraints_vector.empty();
+}
+
+/*! \brief local imputation: the bin that stands for a node's missing values, from its hessian per bin, which all targets
+ *  share. Missing values go left at every threshold that is not below it. False if no value is observed. */
+template <typename HESS>
+FLC_HOSTDEV inline bool ImputedBin(const HESS& bin_hess, const int num_bin, const int missing_bin, const int policy,
+                                   const int seed, const uint64_t tree_id, const int num_data, const int real_feature,
+                                   const bool quantized, double* imputed_bin, double* observed_hess) {
+  double sum = 0.0;
+  double weighted = 0.0;
+  for (int b = 0; b < num_bin; ++b) {
+    if (b == missing_bin) {
+      continue;
+    }
+    const double hess = bin_hess(b);
+    sum += hess;
+    weighted += static_cast<double>(b) * hess;
+  }
+  *observed_hess = sum;
+  if (!(sum > kEpsilon)) {
+    return false;
+  }
+  if (policy == kMissingLocalImputation) {
+    // The tolerance keeps a mean that is a whole bin on that bin, whatever the rounding of the sums. The CPU adds
+    // quantized hessians as float32 values, CUDA as integers, so there it covers the rounding of a float32.
+    const double mean = weighted / sum;
+    *imputed_bin = mean - (quantized ? 1e-9 + 2e-7 * mean : 1e-9);
+    return true;
+  }
+  // The draw depends on the first and the last bin with rows. In a bin without rows, histogram subtraction can leave a
+  // rounding error, which with very unequal row weights exceeds kEpsilon but stays far below this share of the node.
+  const double empty = sum * 1e-10 > kEpsilon ? sum * 1e-10 : kEpsilon;
+  int first = 0;
+  while (first < num_bin && (first == missing_bin || !(bin_hess(first) > empty))) {
+    ++first;
+  }
+  int last = num_bin - 1;
+  while (last > first && (last == missing_bin || !(bin_hess(last) > empty))) {
+    --last;
+  }
+  const double target =
+    vector_leaf_key::ImputationUniform(seed, tree_id, num_data, first, last, real_feature) * sum;
+  double cdf = 0.0;
+  int chosen = missing_bin == 0 ? 1 : 0;
+  for (int b = 0; b < num_bin; ++b) {
+    if (b == missing_bin) {
+      continue;
+    }
+    cdf += bin_hess(b);
+    chosen = b;
+    if (cdf >= target) {
+      break;
+    }
+  }
+  *imputed_bin = static_cast<double>(chosen);
+  return true;
+}
 
 }  // namespace Falcata
 

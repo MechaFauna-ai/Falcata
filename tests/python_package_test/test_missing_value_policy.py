@@ -439,19 +439,22 @@ def test_two_bin_zero_and_nan_blocks_pure_missingness_split_cuda(policy, quant_m
     assert int(bst.feature_importance(importance_type="split")[0]) == 0
 
 
+@cuda_only
 @pytest.mark.parametrize("policy", ["local_imputation", "random_local_imputation"])
-def test_vector_leaf_multi_target_rejects_imputation_policy(policy):
-    rng = np.random.default_rng(707)
-    X = rng.standard_normal((128, 4)).astype(np.float32)
-    y = rng.standard_normal((128, 2)).astype(np.float32)
-    params = {
-        "device": "cuda",
-        "tree_mode": "vector_leaf",
-        "objective": "multi_regression",
-        "num_class": 2,
-        "missing_value_policy": policy,
-        "quant_mode": "none",
-        "verbosity": -1,
-    }
-    with pytest.raises(flc.basic.FalcataError, match="missing_value_policy"):
-        flc.train(params, flc.Dataset(X, label=y), num_boost_round=1)
+def test_vector_leaf_multi_target_trains_with_imputation_policy(policy):
+    X, y = _make_missing_data(n=512, f=4, seed=707)
+    pred = {}
+    for device in ("cpu", "cuda"):
+        params = {
+            "device_type": device,
+            "tree_mode": "vector_leaf",
+            "objective": "multi_regression",
+            "num_class": 2,
+            "missing_value_policy": policy,
+            "quant_mode": "none",
+            "verbosity": -1,
+        }
+        bst = flc.train(params, flc.Dataset(X, label=np.column_stack([y, -2.0 * y])), num_boost_round=3)
+        assert bst.feature_importance().sum() > 0
+        pred[device] = bst.predict(X)
+    np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-4)

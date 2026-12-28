@@ -52,12 +52,12 @@ Roughly priority-ordered within groups. Measurements refer to an RTX 5090.
     validation.
 
   - Lift v1 fences on demand: GOSS/query/balanced bagging (plain per-row
-    bagging landed), categorical features (landed; cat_random_search still
-    fenced), quantized training (LANDED — one discretized gradient plane per
+    bagging landed), categorical features (landed, with cat_random_search),
+    quantized training (LANDED — one discretized gradient plane per
     target at its own scale over plane 0's shared quantized hessians, see
     docs/design/vector-leaf-plan.md §3a; categorical and
     quant_train_renew_leaf stay fenced within it),
-    L1/path-smooth/max_delta_step/extra-trees/monotone/CEGB, per-target
+    L1/path-smooth/max_delta_step/extra-trees/monotone (landed), CEGB, per-target
     boost_from_average bias, multi-GPU.
   - fp32 histograms (`cuda_precision=fp32`) for vector mode: needs the fp64
     vector finder templated on the histogram element type plus an fp32

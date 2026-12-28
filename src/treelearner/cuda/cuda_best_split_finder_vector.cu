@@ -246,7 +246,7 @@ __device__ __forceinline__ void VecWarpReduceBestThreshold(
 // output-ordering heuristic applied to the summed objective; for duplicated
 // targets it is a positive multiple of the scalar key, so the sorted order
 // (and hence the greedy structure) matches scalar training exactly.
-// USE_RAND (extra_trees) and cat_random_search are fenced off in vector mode.
+// extra_trees and cat_random_search take the search of cuda_best_split_finder_vector_reg.cu instead.
 // Reuses the caller's dynamic vec_prefix_rows and shared plane metadata so
 // zero per-thread target arrays spill to local memory.
 __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
