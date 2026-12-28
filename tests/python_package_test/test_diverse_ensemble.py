@@ -1746,10 +1746,96 @@ def test_explicit_drop_seed_is_used_alone_and_next_to_others(device):
     params = {"boosting": "dart", "num_leaves": 15, "learning_rate": 0.1}
     specs = [flc.ModelSpec(f"seed{s}", {**params, "drop_seed": s}) for s in (9, 10)]
     alone = [_seed_isolation_fit([sp], device).oof_raw_[:, 0] for sp in specs]
-    both = _seed_isolation_fit(specs, device).oof_raw_
     assert np.abs(alone[0] - alone[1]).max() > 1e-3
-    for i in range(2):
-        np.testing.assert_allclose(alone[i], both[:, i], rtol=1e-9, atol=1e-9)
+    for batch_mode in ("all_at_once", "by_family"):
+        both = _seed_isolation_fit(specs, device, batch_mode).oof_raw_
+        for i in range(2):
+            np.testing.assert_allclose(alone[i], both[:, i], rtol=1e-9, atol=1e-9, err_msg=batch_mode)
+
+    # base_params["drop_seed"] must also be respected identically alone, by_family, and packed.
+    rng = np.random.default_rng(79)
+    X = rng.normal(size=(600, 6)).astype(np.float32)
+    y = (3.0 * np.sin(X[:, 0]) * X[:, 1] + X[:, 2] + rng.normal(size=600)).astype(np.float32)
+    base_specs = [flc.ModelSpec("d0", params), flc.ModelSpec("other", {"num_leaves": 7})]
+    base_fits = {}
+    for drop_seed in (9, 10):
+        base = {"num_threads": 2, "drop_seed": drop_seed}
+        if device == "cuda":
+            base["cuda_plan"] = _DET_PLAN
+        alone_bp = flc.DiverseEnsemble(
+            specs=[base_specs[0]],
+            task="regression",
+            nfold=3,
+            num_boost_round=30,
+            early_stopping_rounds=0,
+            include_oblique=False,
+            feature_interactions=False,
+            base_params=base,
+            device_type=device,
+            seed=431,
+        ).fit(X, y)
+        base_fits[drop_seed] = alone_bp.oof_raw_[:, 0]
+        for batch_mode in ("all_at_once", "by_family"):
+            both_bp = flc.DiverseEnsemble(
+                specs=base_specs,
+                task="regression",
+                nfold=3,
+                num_boost_round=30,
+                early_stopping_rounds=0,
+                include_oblique=False,
+                feature_interactions=False,
+                base_params=base,
+                device_type=device,
+                batch_mode=batch_mode,
+                seed=431,
+            ).fit(X, y)
+            np.testing.assert_allclose(alone_bp.oof_raw_[:, 0], both_bp.oof_raw_[:, 0], rtol=1e-9, atol=1e-9)
+    assert np.abs(base_fits[9] - base_fits[10]).max() > 1e-3
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=cuda_only)])
+def test_explicit_drop_seed_preserved_with_nested_cat_ctr(device):
+    pd = pytest.importorskip("pandas")
+    rng = np.random.default_rng(1387)
+    n = 480
+    df = pd.DataFrame(
+        {
+            "c0": pd.Categorical([f"a_{v}" for v in rng.integers(0, 70, size=n)]),
+            "x0": rng.standard_normal(n).astype(np.float32),
+            "x1": rng.standard_normal(n).astype(np.float32),
+        }
+    )
+    y = (2.0 * df["x0"].to_numpy() - df["x1"].to_numpy() + 0.3 * rng.standard_normal(n)).astype(np.float32)
+    params = {"boosting": "dart", "num_leaves": 15, "learning_rate": 0.1}
+    specs = [flc.ModelSpec(f"seed{s}", {**params, "drop_seed": s}) for s in (9, 10)]
+    base = {"num_threads": 2}
+    if device == "cuda":
+        base["cuda_plan"] = _DET_PLAN
+
+    def _fit(sp_list, batch_mode="all_at_once"):
+        de = flc.DiverseEnsemble(
+            specs=sp_list,
+            task="regression",
+            nfold=3,
+            num_boost_round=25,
+            early_stopping_rounds=0,
+            include_oblique=False,
+            feature_interactions=False,
+            cat_ctr_nested=True,
+            base_params=base,
+            device_type=device,
+            batch_mode=batch_mode,
+            seed=431,
+        ).fit(df, y)
+        assert de.cat_ctr_nested_applied_ is True
+        return de
+
+    alone = [_fit([sp]).oof_raw_[:, 0] for sp in specs]
+    assert np.abs(alone[0] - alone[1]).max() > 1e-3
+    for batch_mode in ("all_at_once", "by_family"):
+        both = _fit(specs, batch_mode).oof_raw_
+        for i in range(2):
+            np.testing.assert_allclose(alone[i], both[:, i], rtol=1e-9, atol=1e-9, err_msg=batch_mode)
 
 
 def test_cpu_by_family_matches_all_at_once_with_resampled_specs_and_tomek_guard():

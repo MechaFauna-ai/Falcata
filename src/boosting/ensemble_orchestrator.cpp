@@ -670,7 +670,8 @@ SingleRepeatOutput RunSingleRepeatBatched(
           const int64_t raw_seed = ComputeMemberSeed(cfg, rep_idx, fam.spec_index, f);
           BatchedMemberInput mi;
           mi.param_override = BuildMemberOverrideString(
-              ParamMap{}, EnsembleOrchestratorSeedMode::kBatched, raw_seed, /*include_drop_seed=*/true,
+              ParamMap{}, EnsembleOrchestratorSeedMode::kBatched, raw_seed,
+              /*include_drop_seed=*/fam_merged_maps[p].count("drop_seed") == 0,
               /*strip_num_iterations=*/true);
           mi.row_policy = (fam.row_policy == RowMultPolicy::kAll) ? RowMultPolicy::kFoldMask : fam.row_policy;
           mi.fold_id = f;
@@ -756,7 +757,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
         BatchedMemberInput mi;
         mi.param_override = BuildMemberOverrideString(
             fam_ov_maps[p], EnsembleOrchestratorSeedMode::kBatched, raw_seed,
-            /*include_drop_seed=*/true, /*strip_num_iterations=*/true);
+            /*include_drop_seed=*/fam_merged_maps[p].count("drop_seed") == 0, /*strip_num_iterations=*/true);
         mi.row_policy = (fam.row_policy == RowMultPolicy::kAll) ? RowMultPolicy::kFoldMask : fam.row_policy;
         mi.fold_id = f;
         mi.row_param = fam.row_param;
@@ -921,7 +922,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
       BatchedMemberInput mi;
       mi.param_override = BuildMemberOverrideString(
           fam_ov_maps[p], EnsembleOrchestratorSeedMode::kBatched, raw_seed,
-          /*include_drop_seed=*/true, /*strip_num_iterations=*/true);
+          /*include_drop_seed=*/fam_merged_maps[p].count("drop_seed") == 0, /*strip_num_iterations=*/true);
       mi.row_policy = (fam.row_policy == RowMultPolicy::kAll) ? RowMultPolicy::kFoldMask : fam.row_policy;
       mi.fold_id = f;
       mi.row_param = fam.row_param;
