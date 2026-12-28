@@ -965,8 +965,8 @@ struct Config {
   // desc = ``auto``: resolves to ``stochastic`` if ``use_quantized_grad=true``, otherwise ``none``
   // desc = ``none``: non-quantized gradients/hessians; on CUDA, histograms built by default with whichever construct is expected to be faster for the training's shape (``cuda_plan`` key ``nonquant_hist_cost``): float atomics (the summation order, and so the last bits of the model, can change from run to run) or deterministic fixed-point accumulation with fp64 storage; ``deterministic=true`` or the ``cuda_plan`` key ``nonquant_deterministic:on`` guarantee the deterministic constructs (fixed-point, or ordered fp64 kernels; see `performance <https://github.com/MechaFauna-ai/Falcata/blob/master/docs/performance.md>`__ for precision bounds and fallbacks)
   // desc = ``stochastic``: Falcata-native quantized training (same as ``use_quantized_grad=true``): stochastic rounding into ``quant_bins`` bins; aggressive speed end of the trade-off
-  // desc = ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins
-  // desc = **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types
+  // desc = ``fixedpoint``: XGBoost-style deterministic fixed-point quantization with an outlier-robust, gap-gated gradient scale; near-lossless at the default 64 bins. On ``objective=binary`` (CPU and CUDA) when the rarer class has at most 10% of training rows with weight > 0, ``fixedpoint`` automatically disables ``robust_scale``, raises auto ``quant_bins`` to ``256`` (still capped by the CUDA int32 histogram ceiling from 8,355,968 rows upward), and enables ``quant_train_renew_leaf`` unless those settings are given explicitly
+  // desc = **Note**: ``stochastic`` and ``fixedpoint`` are supported on ``cuda``, ``metal``, and ``cpu`` device types (automatic rare-class override currently applies on ``cuda`` and ``cpu``)
   std::string quant_mode = "auto";
 
   // alias = quant_bins
@@ -974,7 +974,7 @@ struct Config {
   // desc = used only when quantized training is active (``quant_mode`` = ``stochastic`` or ``fixedpoint``)
   // desc = number of bins to quantization gradients and hessians
   // desc = with more bins, the quantized training will be closer to full precision training
-  // desc = ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint``
+  // desc = ``0`` means auto: ``4`` for ``stochastic`` (Falcata default), ``64`` for ``fixedpoint`` (``256`` on ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0, capped by ``floor(2^31 / rows) - 1`` on CUDA from 8,355,968 rows upward)
   // desc = **Note**: supported on ``cuda``, ``metal``, and ``cpu`` device types
   // desc = *New in version 4.0.0*
   int num_grad_quant_bins = 0;
@@ -982,7 +982,7 @@ struct Config {
 
   // desc = used only if ``use_quantized_grad=true``
   // desc = whether to renew the leaf values with original gradients when quantized training
-  // desc = renewing is very helpful for good quantized training accuracy for ranking objectives
+  // desc = renewing is very helpful for good quantized training accuracy for ranking objectives, and is auto-enabled for ``quant_mode=fixedpoint`` on ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0 (an explicit ``true`` or ``false`` always wins)
   // desc = **Note**: supported on both ``cuda`` and ``cpu`` device types
   // desc = *New in version 4.0.0*
   bool quant_train_renew_leaf = false;
@@ -1719,7 +1719,7 @@ struct Config {
   // desc = CUDA execution-plan override string (Falcata)
   // desc = ``auto`` resolves every shape-conditional kernel choice from the data/params via the built-in planner; the resolved plan is logged at startup
   // desc = experts can pin individual decisions with comma-separated ``key:on|off`` overrides after ``auto``, e.g. ``auto,device_tree:off,row_batch:off``
-  // desc = nearly all plan decisions preserve the trained model bit for bit. ``robust_scale`` changes the model when it fires for ``quant_mode=fixedpoint`` on extreme label imbalance. For non-quantized training, ``nonquant_deterministic:on`` requests deterministic histograms. With determinism off, ``nonquant_hist_cost`` chooses between float atomics and fixed point based on tree work and histogram footprint. Set ``nonquant_hist_cost:off`` with determinism off to use float atomics. The two constructs can give different model bits.
+  // desc = nearly all plan decisions preserve the trained model bit for bit. ``robust_scale`` changes the model when it fires for ``quant_mode=fixedpoint`` on extreme label imbalance; on ``objective=binary`` when the rarer class has at most 10% of training rows with weight > 0 it is automatically turned off unless set explicitly (``robust_scale:on`` or ``robust_scale:off``). For non-quantized training, ``nonquant_deterministic:on`` requests deterministic histograms. With determinism off, ``nonquant_hist_cost`` chooses between float atomics and fixed point based on tree work and histogram footprint. Set ``nonquant_hist_cost:off`` with determinism off to use float atomics. The two constructs can give different model bits.
   // desc = **Note**: can be used only in CUDA implementation (``device_type="cuda"``)
   std::string cuda_plan = "auto";
 
@@ -1732,8 +1732,10 @@ struct Config {
   // NOT a parameter: records whether num_grad_quant_bins was 0 ("auto")
   // before ResolveFalcataParams resolved it to a concrete default, so the
   // tree learners can distinguish "auto" (clamp to the dataset-safe ceiling,
-  // auto-raise for deterministic fixedpoint or small-leaf stochastic) from an
-  // explicit user value (including across partial parameter resets).
+  // auto-raise for deterministic fixedpoint, rare-class fixedpoint, or
+  // small-leaf stochastic) from an explicit user value. Preserved across
+  // partial parameter resets when neither quant_bins nor num_grad_quant_bins
+  // is passed.
   //
   // MUST live outside the #ifndef __NVCC__ region above. Anything declared in
   // there is invisible to nvcc, so Config would have one layout in .cu objects
@@ -1748,6 +1750,13 @@ struct Config {
   // across partial Config::Set() calls so deterministic=true does not overwrite an
   // explicit non-quantized choice on a subsequent unrelated parameter update.
   bool quant_mode_from_user = false;
+
+  // NOT a parameter: records whether quant_train_renew_leaf was left at its
+  // unset default rather than explicitly passed by the user, so rare-class
+  // fixedpoint binary training can auto-enable leaf renewal without overriding
+  // an explicit quant_train_renew_leaf=false.
+  // MUST live outside the #ifndef __NVCC__ region above (see ODR note).
+  bool quant_train_renew_leaf_from_auto = true;
 
   // Preserve the automatic step-limit policy across partial parameter resets;
   // serialize the policy (-1), not the learning-rate-specific resolved cap.

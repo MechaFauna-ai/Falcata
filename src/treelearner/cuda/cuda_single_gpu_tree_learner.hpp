@@ -60,6 +60,13 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void ResetIsConstantHessian(bool is_constant_hessian) override;
 
+  void ResetTrainFieldDependentState() override;
+
+  void SetQuantRareClassRowMult(const uint8_t* row_mult, data_size_t num_data) override;
+
+  /*! \brief Override rare-class binary detection for a batched CUDA ensemble member (-1 clears override). */
+  void SetQuantRareClassOverride(int8_t rare_override);
+
   Tree* Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) override;
 
   void SetBaggingData(const Dataset* subset, const data_size_t* used_indices, data_size_t num_data) override;
@@ -1501,8 +1508,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                                               double min_sum_hessian_in_leaf,
                                               double* out_leaf_values_vec, double* out_leaf_value_scalar);
 
-  /*! \brief resolve effective_quant_bins_ and fixedpoint_robust_scale_ for quantized training: both depend on
-   *  whether the hessians are constant (Init, ResetIsConstantHessian) */
+  /*! \brief invalidate cached label/weight rarity (Init, ResetTrainingData, field/objective change). */
+  void RefreshRareBinaryClassCache();
+  /*! \brief resolve effective_quant_bins_, fixedpoint_robust_scale_, and effective_quant_train_renew_leaf_
+   *  for quantized training using the lazy rare_binary_labels_ cache. */
   void ResolveQuantBins(bool is_constant_hessian);
   // Root init of the plane structs (BeforeTrain tail).
   void VectorInitRootPlanes(const data_size_t* leaf_splits_init_indices,
@@ -1572,8 +1581,20 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // discretizer share the same effective quant bin count.
   bool fixedpoint_quant_ = false;
   // Outlier-robust gradient scale within fixed-point mode (default ON when
-  // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off).
+  // fixedpoint_quant_ is on; disabled by cuda_plan=auto,robust_scale:off or
+  // automatically on rare binary data unless robust_scale is set explicitly).
   bool fixedpoint_robust_scale_ = false;
+  // Resolved exact leaf renewal flag (config_->quant_train_renew_leaf, or
+  // auto-enabled on rare binary fixedpoint data when not set explicitly).
+  bool effective_quant_train_renew_leaf_ = false;
+  // Lazy cache of label/weight rarity only (-1 = unknown/invalidated, 0 = not rare, 1 = rare).
+  // Invalidated on Init / ResetTrainingData / in-place field or objective changes.
+  int8_t rare_binary_labels_ = -1;
+  // Explicit per-member rarity override from CUDAEnsembleTrainer (-1 = compute from LabelMetadata).
+  int8_t rare_binary_override_ = -1;
+  // Lazy cache of stochastic 50:1 extreme binary imbalance (-1 = unknown, 0 = balanced, 1 = extreme).
+  int8_t stochastic_binary_imbalanced_ = -1;
+  bool logged_rare_distributed_ = false;
 
   /*! \brief the batched construct's saturation floor for this device (160 x SM count / 170,
    *  clamped to [10, 5120]; 0 = the plan's value), see Init */

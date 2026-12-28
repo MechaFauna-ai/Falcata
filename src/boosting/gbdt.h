@@ -1673,6 +1673,7 @@ class GBDT : public GBDTBase {
     return trainable;
   }
   bool is_constant_hessian_ = false;
+  uint64_t train_data_field_version_ = 0;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
   bool need_re_bagging_;

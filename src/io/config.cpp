@@ -715,6 +715,10 @@ void Config::Set(const std::unordered_map<std::string, std::string>& params) {
   if (names_quant_mode_set || names_use_quantized_grad) {
     quant_mode_from_user = true;
   }
+  const auto renew_it = params.find("quant_train_renew_leaf");
+  if (renew_it != params.end() && !renew_it->second.empty()) {
+    quant_train_renew_leaf_from_auto = false;
+  }
   ResolveFalcataParams();
 
   GetAucMuWeights();

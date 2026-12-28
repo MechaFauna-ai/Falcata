@@ -630,6 +630,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
                objective_function->GetName());
   }
   train_data_ = train_data;
+  train_data_field_version_ = (train_data_ != nullptr) ? train_data_->field_version() : 0;
   CheckPerFeatureParameters(*config, *train_data_);
   iter_ = 0;
   num_iteration_for_pred_ = 0;
@@ -1350,6 +1351,13 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     }
     KeepStoppedTargets();
   }
+  const uint8_t* eff_mult_for_quant = data_sample_strategy_->host_row_mult();
+  tree_learner_->SetQuantRareClassRowMult(eff_mult_for_quant, eff_mult_for_quant != nullptr ? num_data_ : 0);
+  for (auto& view_learner : feature_view_learners_) {
+    if (view_learner != nullptr) {
+      view_learner->SetQuantRareClassRowMult(eff_mult_for_quant, eff_mult_for_quant != nullptr ? num_data_ : 0);
+    }
+  }
   const bool new_const_hess = GetIsConstHessian(objective_function_);
   if (new_const_hess != is_constant_hessian_) {
     is_constant_hessian_ = new_const_hess;
@@ -1362,6 +1370,13 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
 #ifdef USE_METAL
     metal_multiclass_trainer_.reset();
 #endif
+  } else if (config_ != nullptr && config_->use_quantized_grad) {
+    tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->ResetIsConstantHessian(is_constant_hessian_);
+      }
+    }
   }
 }
 
@@ -1464,6 +1479,9 @@ void GBDT::SetFeatureViews(const std::vector<const Dataset*>& views) {
           view_cfg->tree_learner, view_cfg->device_type, view_cfg.get(), boosting_on_gpu_));
       // before Init, which sizes the planes and the quantizer by the labels that are missing
       learner->SetLabelMetadata(&train_data_->metadata());
+      if (data_sample_strategy_ != nullptr && data_sample_strategy_->host_row_mult() != nullptr) {
+        learner->SetQuantRareClassRowMult(data_sample_strategy_->host_row_mult(), num_data_);
+      }
       learner->Init(ds, is_constant_hessian_);
       learner->SetForcedSplit(forced_splits_json_.is_null() ? nullptr : &forced_splits_json_);
       if (!allowed_raw_mask_.empty()) {
@@ -2963,8 +2981,11 @@ bool GBDT::SameButLearningRate(const Config& a, const Config& b) {
     }
     return dump;
   };
-  // trees_per_gradient is not part of ToString
-  return a.trees_per_gradient == b.trees_per_gradient && without(a) == without(b);
+  // trees_per_gradient and auto-provenance flags are not part of ToString
+  return a.trees_per_gradient == b.trees_per_gradient &&
+         a.quant_bins_from_auto == b.quant_bins_from_auto &&
+         a.quant_train_renew_leaf_from_auto == b.quant_train_renew_leaf_from_auto &&
+         without(a) == without(b);
 }
 
 void GBDT::ReleaseGrowthSlots() {
@@ -4526,6 +4547,9 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   } else {
     class_need_train_.assign(static_cast<size_t>(num_tree_per_iteration_), true);
   }
+  const uint64_t new_field_version = (train_data != nullptr) ? train_data->field_version() : 0;
+  const bool train_fields_changed = !train_data_changed && (new_field_version != train_data_field_version_);
+  train_data_field_version_ = new_field_version;
   is_constant_hessian_ = GetIsConstHessian(objective_function);
 
   // push training metrics
@@ -4595,6 +4619,14 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
     tree_learner_->ResetTrainingData(train_data, is_constant_hessian_);
     data_sample_strategy_->ResetSampleConfig(config_.get(), true);
   } else {
+    if (train_fields_changed || objective_spec_changed) {
+      tree_learner_->ResetTrainFieldDependentState();
+      for (auto& view_learner : feature_view_learners_) {
+        if (view_learner != nullptr) {
+          view_learner->ResetTrainFieldDependentState();
+        }
+      }
+    }
     tree_learner_->ResetIsConstantHessian(is_constant_hessian_);
     for (auto& view_learner : feature_view_learners_) {
       if (view_learner != nullptr) {

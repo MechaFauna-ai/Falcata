@@ -372,6 +372,9 @@ FalcataPlan FalcataPlan::FromConfig(const Config& config, bool* overridden_out) 
     if (kv[0] == std::string("partition_pack_gh")) {
       plan.partition_pack_gh_forced = value;
     }
+    if (kv[0] == std::string("robust_scale")) {
+      plan.robust_scale_explicit = true;
+    }
     overridden = true;
   }
   if (overridden_out != nullptr) {

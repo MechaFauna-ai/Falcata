@@ -53,6 +53,12 @@ class TreeLearner {
 
   virtual void ResetIsConstantHessian(bool is_constant_hessian) = 0;
 
+  /*! \brief Invalidate cached label/weight-derived state (e.g. after in-place field or objective updates). */
+  virtual void ResetTrainFieldDependentState() {}
+
+  /*! \brief Record persistent row_mult mask so rare-class detection excludes masked-out rows (row_mult == 0). */
+  virtual void SetQuantRareClassRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/) {}
+
   virtual void ResetTrainingData(const Dataset* train_data,
                                  bool is_constant_hessian) = 0;
 
