@@ -523,6 +523,12 @@ class CUDATree : public Tree {
    *  like cuda_leaf_value_ so score updates and shrinkage can read it. */
   const double* cuda_leaf_values_vec() const { return cuda_leaf_values_vec_.RawData(); }
   double* cuda_leaf_values_vec_ref() { return cuda_leaf_values_vec_.RawData(); }
+  /*! \brief vector-leaf mode: while true, a refit is still to write the per-target leaf outputs, so ToHost() and
+   *  SyncPostPrunedToCUDA() leave them out of their copies */
+  void SetLeafVectorsPending(bool pending) { leaf_vectors_pending_ = pending; }
+  /*! \brief vector-leaf mode, before the first split: also keep every internal node's per-target outputs, for
+   *  Tree::PostPrune (post_prune_gamma) */
+  void RecordInternalValuesVec();
 
   /*! \brief vector-leaf mode: write both children's per-target leaf outputs
    *  from the winning split's vector payload (called right after Split()) */
@@ -696,6 +702,8 @@ class CUDATree : public Tree {
   void LaunchSetVectorLeafValuesFromSplitKernel(const int left_leaf_index,
     const int right_leaf_index, const CUDASplitInfo* cuda_split_info);
 
+  void LaunchRecordVectorInternalValuesKernel(const CUDATreeBatchSplit* splits, const int num_splits,
+                                              const int leaf_index);
   void LaunchSetVectorLeafValuesFromSplitBatchKernel(const int num_splits);
 
   /*! \brief internal_count_ of the subtree at node, bottom-up from leaf_count_ */
@@ -725,6 +733,9 @@ class CUDATree : public Tree {
   /*! \brief vector-leaf outputs [leaf * leaf_value_dim + target]; own device
    *  memory (never pooled), empty in scalar mode */
   CUDAVector<double> cuda_leaf_values_vec_;
+  bool leaf_vectors_pending_ = false;
+  /*! \brief flat [node * leaf_value_dim + target] outputs of the split nodes; empty unless RecordInternalValuesVec */
+  CUDAVector<double> cuda_internal_values_vec_;
   CUDAVector<data_size_t> cuda_leaf_count_;
   CUDAVector<double> cuda_leaf_weight_;
   CUDAVector<data_size_t> cuda_internal_count_;

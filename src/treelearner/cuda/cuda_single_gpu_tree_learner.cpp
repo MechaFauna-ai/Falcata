@@ -39,6 +39,7 @@
 #include "../../boosting/predict_device_router.hpp"
 #include "../cost_effective_gradient_boosting.hpp"
 #include "../linear_leaf_solver.h"
+#include "../serial_vector_leaf_reg.hpp"
 #ifdef FALCATA_WHOLE_MAP_ONLY_FAULT_TEST
 #include "../../../tests/cpp_tests/whole_map_only_fault_test.hpp"
 #endif
@@ -368,7 +369,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   // keep the shared-stream draws and the per-split loop
   bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && SamplesNodeFeatures(*config_) &&
     config_->interaction_constraints_vector.empty();
-  bynode_level_masks_ = bynode_keyed_ && vec_num_targets_ <= 1;
+  bynode_level_masks_ = bynode_keyed_;
   cuda_best_split_finder_->EnableLevelNodeMasks(bynode_level_masks_);
   bynode_tree_count_ = 0;
   tree_count_ = 0;
@@ -846,7 +847,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       cuda_smaller_leaf_splits_->InitValues(
         config_->lambda_l1,
         config_->lambda_l2,
-        config_->max_delta_step,
+        RootMaxDeltaStep(),
         reinterpret_cast<const int16_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians()),
         leaf_splits_init_indices,
         cuda_data_partition_->cuda_data_indices(),
@@ -876,7 +877,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
       cuda_smaller_leaf_splits_->InitValues(
         config_->lambda_l1,
         config_->lambda_l2,
-        config_->max_delta_step,
+        RootMaxDeltaStep(),
         reinterpret_cast<const int16_t*>(cuda_gradient_discretizer_->discretized_gradients_and_hessians()),
         leaf_splits_init_indices,
         cuda_data_partition_->cuda_data_indices(),
@@ -913,7 +914,7 @@ void CUDASingleGPUTreeLearner::BeforeTrain() {
     cuda_smaller_leaf_splits_->InitValues(
       config_->lambda_l1,
       config_->lambda_l2,
-      config_->max_delta_step,
+      RootMaxDeltaStep(),
       gradients_,
       hessians_,
       leaf_splits_init_indices,
@@ -1904,7 +1905,7 @@ bool CUDASingleGPUTreeLearner::LevelFlowsTakeNodeMasks() const {
   // per-node masks ride the level flows only with the batched level kernels. Both data-parallel NCCL and
   // feature-parallel share identical keyed node masks (feature-parallel intersects them with fp_feature_mask_ in
   // UploadLevelNodeMasks).
-  return bynode_level_masks_ && vec_num_targets_ <= 1 &&
+  return bynode_level_masks_ &&
          cuda_histogram_constructor_ != nullptr && cuda_best_split_finder_ != nullptr &&
          cuda_histogram_constructor_->SupportsBatchedLevel() && cuda_best_split_finder_->SupportsBatchedLevel();
 }
@@ -2287,18 +2288,10 @@ void CUDASingleGPUTreeLearner::ResolveVectorSketchConfig() {
                           obj == std::string("multi_label") ||
                           obj == std::string("ordinal_cdf") ||
                           obj == std::string("distributional"));
-  const std::string& sm = config_->sketch_method;
+  const std::string sm = config_->ResolvedSketchMethod();
   if (sm == std::string("none")) {
     vec_sketch_method_ = VecSketchMethod::kNone;
     vec_num_targets_ = vec_full_targets_;
-  } else if (sm == std::string("auto")) {
-    if (vec_full_targets_ > 16 || (config_->sketch_outputs > 0 && config_->sketch_outputs < vec_full_targets_)) {
-      vec_sketch_method_ = VecSketchMethod::kRandomProj;
-      vec_num_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
-    } else {
-      vec_sketch_method_ = VecSketchMethod::kNone;
-      vec_num_targets_ = vec_full_targets_;
-    }
   } else if (sm == std::string("top_k")) {
     vec_sketch_method_ = VecSketchMethod::kTopK;
     vec_num_targets_ = (config_->sketch_outputs > 0) ? config_->sketch_outputs : std::min(vec_full_targets_, 16);
@@ -2471,6 +2464,10 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
   CHECK_NOTNULL(vec_full_gradients_);
   CHECK_NOTNULL(vec_full_hessians_);
   cuda_data_partition_->EnsureLevelPartitioned();
+  if (config_->path_smooth > static_cast<double>(kEpsilon)) {
+    RefitFullVectorLeavesSmoothCUDA(tree);
+    return;
+  }
 #ifdef USE_NCCL
   if (nccl_communicator_ != nullptr) {
     const int n_leaves = tree->num_leaves();
@@ -2523,6 +2520,51 @@ void CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA(CUDATree* tree) {
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+void CUDASingleGPUTreeLearner::RefitFullVectorLeavesSmoothCUDA(CUDATree* tree) {
+  // path_smooth pulls every node's output toward its parent's, so the leaves need the outputs of the nodes above them.
+  // The sums and the walk stay on the device; the host tree, which the caller has completed (exact counts included),
+  // supplies the final structure.
+  const int num_leaves = tree->num_leaves();
+  const size_t elems = static_cast<size_t>(num_leaves) * static_cast<size_t>(vec_full_targets_) * 2;
+  if (cuda_vec_refit_gh_.Size() < elems) {
+    cuda_vec_refit_gh_.ResizeDiscard(elems);
+  }
+  LaunchVectorRefitFullLeafSumsKernel(
+      vec_full_gradients_, vec_full_hessians_,
+      cuda_data_partition_->cuda_data_indices(),
+      cuda_data_partition_->cuda_leaf_data_start(),
+      cuda_data_partition_->cuda_leaf_num_data(),
+      num_data_, num_leaves, vec_full_targets_,
+      cuda_vec_refit_gh_.RawData());
+#ifdef USE_NCCL
+  if (nccl_communicator_ != nullptr) {
+    NCCLAllReduce<double>(cuda_vec_refit_gh_.RawDataReadOnly(), cuda_vec_refit_gh_.RawData(),
+                          elems, ncclFloat64, ncclSum, nccl_communicator_, nullptr);
+  }
+#endif  // USE_NCCL
+  std::vector<data_size_t> leaf_count(static_cast<size_t>(num_leaves));
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    leaf_count[static_cast<size_t>(leaf)] = tree->data_count(~leaf);
+  }
+  const std::vector<int> structure = vector_leaf_cpu::SmoothRefitStructure(*tree, leaf_count);
+  if (cuda_vec_smooth_structure_.Size() < structure.size()) {
+    cuda_vec_smooth_structure_.ResizeDiscard(structure.size());
+  }
+  CopyFromHostToCUDADevice<int>(cuda_vec_smooth_structure_.RawData(), structure.data(), structure.size(),
+                                __FILE__, __LINE__);
+  const size_t scratch_size =
+    std::max<size_t>(static_cast<size_t>(num_leaves - 1) * static_cast<size_t>(vec_full_targets_) * 3, 1);
+  if (cuda_vec_smooth_scratch_.Size() < scratch_size) {
+    cuda_vec_smooth_scratch_.ResizeDiscard(scratch_size);
+  }
+  LaunchVectorSmoothRefitKernel(
+    vector_leaf_cpu::MakeSmoothRefit(config_, num_leaves, vec_full_targets_, cuda_vec_smooth_structure_.RawDataReadOnly(),
+                                     cuda_vec_refit_gh_.RawDataReadOnly(), cuda_vec_smooth_scratch_.RawData(),
+                                     tree->cuda_leaf_values_vec_ref()),
+    tree->cuda_leaf_value_ref());
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
 void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
   if (vec_num_targets_ > 16) {
     Log::Fatal("tree_mode=vector_leaf supports at most 16 split-finding planes "
@@ -2555,9 +2597,14 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
                "feature to fit %d histogram bins (reduce max_bin).",
                NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER);
   }
-  if (select_features_by_node_) {
+  if (col_sampler_.has_custom_bynode_sampling()) {
+    // Init refuses these already; a parameter reset must not get past it
+    Log::Fatal("tree_mode=vector_leaf multi-target training does not support split_select_weights, "
+               "always_split_variables, feature_groups or feature_group_weights on CUDA yet; use device_type=cpu.");
+  }
+  if (!config_->interaction_constraints_vector.empty() || config_->feature_fraction_bylevel < 1.0) {
     Log::Fatal("tree_mode=vector_leaf multi-target training does not support "
-               "interaction constraints, feature_fraction_bynode or feature_fraction_bylevel.");
+               "interaction constraints or feature_fraction_bylevel yet.");
   }
   if (!config_->forcedsplits_filename.empty() ||
       (forced_split_json_ != nullptr && !forced_split_json_->is_null())) {
@@ -2568,6 +2615,10 @@ void CUDASingleGPUTreeLearner::CheckVectorLeafSupported() const {
     Log::Fatal("tree_mode=vector_leaf multi-target training requires "
                "cuda_precision=fp64.");
   }
+}
+
+double CUDASingleGPUTreeLearner::RootMaxDeltaStep() const {
+  return vec_num_targets_ > 1 ? VectorSearchMaxDeltaStep(config_) : config_->max_delta_step;
 }
 
 void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
@@ -2591,7 +2642,7 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
       cuda_smaller_leaf_splits_->InitValues(
         config_->lambda_l1,
         config_->lambda_l2,
-        config_->max_delta_step,
+        RootMaxDeltaStep(),
         reinterpret_cast<const int16_t*>(
           cuda_gradient_discretizer_->discretized_gradients_and_hessians(t)),
         leaf_splits_init_indices,
@@ -2608,7 +2659,7 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
       cuda_smaller_leaf_splits_->InitValues(
         config_->lambda_l1,
         config_->lambda_l2,
-        config_->max_delta_step,
+        RootMaxDeltaStep(),
         gradients_ + static_cast<size_t>(t) * num_data_,
         VectorPlaneHessianPtr(t),
         leaf_splits_init_indices,
@@ -2638,6 +2689,9 @@ void CUDASingleGPUTreeLearner::EnqueuePairBestSplitSearchVector(const CUDATree* 
     const int smaller_leaf_index, const int larger_leaf_index) {
   const int num_targets = vec_num_targets_;
   CUDALeafSplitsStruct* planes = vec_plane_structs_.RawData();
+  SelectFeatureByNode(tree, smaller_leaf_index, larger_leaf_index);
+  cuda_best_split_finder_->SetVectorPairNodeKeys(
+    bynode_node_key_[smaller_leaf_index], larger_leaf_index < 0 ? 0 : bynode_node_key_[larger_leaf_index]);
   const data_size_t global_num_data_in_smaller_leaf = nccl_communicator_ != nullptr ?
     global_num_data_in_leaf_[smaller_leaf_index] : leaf_num_data_[smaller_leaf_index];
   const data_size_t global_num_data_in_larger_leaf = nccl_communicator_ != nullptr ?
@@ -3160,6 +3214,14 @@ void CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch(const CUDATree* tree,
   WaitForInFlightApply();
   if (vec_num_targets_ > 1) {
     CHECK(vec_plane_slab != nullptr);
+    if (config_->extra_trees) {
+      level_node_keys_.clear();
+      for (const CUDAHybridPairDescriptor& desc : host_hybrid_pair_descs_) {
+        level_node_keys_.push_back(bynode_node_key_[desc.smaller_leaf_index]);
+        level_node_keys_.push_back(desc.larger_leaf_index < 0 ? 0 : bynode_node_key_[desc.larger_leaf_index]);
+      }
+      cuda_best_split_finder_->SetVectorLevelNodeKeys(level_node_keys_, cuda_histogram_constructor_->hist_stream());
+    }
     EnqueueLevelHistogramsAndFindVector(num_pairs, max_local_num_data_in_smaller_leaf,
                                         any_bit_change_copy, vec_plane_slab);
     global_timer.Stop("CUDASingleGPUTreeLearner::EnqueueLevelBestSplitSearch");
@@ -8295,7 +8357,7 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   BeforeTrain();
   global_timer.Stop("CUDASingleGPUTreeLearner::BeforeTrain");
   col_sampler_.BeginTree(tree_count_++);
-  if (bynode_keyed_) {
+  if (TracksNodeKeys()) {
     // cuda_plan key level_bynode_masks: the root's node key names the tree (this learner's tree count); every
     // other node's key follows from its path (BynodeKeySplit)
     if (bynode_node_key_.size() < static_cast<size_t>(config_->num_leaves) + 2) {
@@ -8350,6 +8412,9 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
   // outputs (including leaf 0 of a stump) directly on device after growth.
   const data_size_t root_count =
       nccl_communicator_ != nullptr ? global_num_data_in_leaf_[0] : static_cast<data_size_t>(num_data_);
+  if (vec_num_targets_ > 1 && !vec_needs_full_refit_ && config_->post_prune_gamma > 0.0) {
+    tree->RecordInternalValuesVec();
+  }
   if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
     for (int t = 0; t < vec_num_targets_; ++t) {
       tree->SetLeafOutput(0, t, CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
@@ -9095,10 +9160,35 @@ Tree* CUDASingleGPUTreeLearner::Train(const score_t* gradients,
       global_timer.Stop("CUDASingleGPUTreeLearner::RenewDiscretizedTreeLeaves");
     }
   }
+  if (vec_needs_full_refit_ &&
+      (config_->post_prune_gamma > 0.0 || config_->path_smooth > static_cast<double>(kEpsilon))) {
+    // both need the host tree first: pruning decides on its gains (and the merged leaves are then refitted on all
+    // their rows), the smoothed refit walks its nodes. The per-target leaf outputs do not exist yet.
+    tree->SetLeafVectorsPending(true);
+    if (!to_host_done) {
+      tree_to_host(std::function<void()>(), false);
+      to_host_done = true;
+    }
+    if (!node_counts_synced) {
+      sync_node_counts();
+      node_counts_synced = true;
+    }
+    if (config_->min_gain_to_split != 0.0) {
+      tree->AddSplitGainOffset(config_->min_gain_to_split);
+    }
+    gain_offset_done = true;
+    if (config_->post_prune_gamma > 0.0) {
+      tree->SetInternalValuesVec(std::vector<double>(
+        static_cast<size_t>(tree->num_leaves()) * static_cast<size_t>(vec_full_targets_), 0.0));
+      ApplyPostPruneCUDA(tree.get(), nullptr, /*force_merge_windows=*/true);
+    }
+    post_prune_done = true;
+  }
   if (vec_needs_full_refit_) {
     global_timer.Start("CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA");
     RefitFullVectorLeavesCUDA(tree.get());
-    if (selective_handled) {
+    tree->SetLeafVectorsPending(false);
+    if (to_host_done) {
       tree->SyncLeafOutputFromCUDAToHost();
     }
     global_timer.Stop("CUDASingleGPUTreeLearner::RefitFullVectorLeavesCUDA");
@@ -10095,10 +10185,14 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
       vec_varying_hessian_ = old_vec_varying_hessian;
       vec_needs_full_refit_ = old_vec_needs_full_refit;
       vec_single_plane_hess_ = old_vec_single_plane_hess;
+      const std::string new_method = config->ResolvedSketchMethod();
       SerialTreeLearner::ResetConfig(old_config);
       Log::Fatal("Changing vector-leaf target count (%d -> %d), split-finding sketch planes (%d -> %d), "
-                 "or sketch_method via reset_parameter is not supported on an initialized CUDA tree learner.",
-                 old_vec_full_targets, new_full, old_vec_num_targets, new_planes);
+                 "or sketch_method (%s -> %s) via reset_parameter is not supported on an initialized CUDA tree learner. "
+                 "sketch_method=auto depends on lambda_l1 and max_delta_step: to change those, set sketch_method=top_k "
+                 "from the start.",
+                 old_vec_full_targets, new_full, old_vec_num_targets, new_planes,
+                 old_config->ResolvedSketchMethod().c_str(), new_method.c_str());
     }
   }
   // cuda_plan key leaf_map_no_zero: the verdict is re-derived by the next Train; a bagged subset set before it zeroes
@@ -10173,7 +10267,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
   }
   bynode_keyed_ = FalcataPlan::Get().level_bynode_masks && SamplesNodeFeatures(*config_) &&
     config_->interaction_constraints_vector.empty();
-  bynode_level_masks_ = bynode_keyed_ && vec_num_targets_ <= 1;
+  bynode_level_masks_ = bynode_keyed_;
   if (vec_num_targets_ > 1) {
     CheckVectorLeafSupported();
   }
@@ -10778,7 +10872,7 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
   BeforeTrain();
   col_sampler_.BeginTree(tree_count_++);
-  if (bynode_keyed_) {
+  if (TracksNodeKeys()) {
     if (bynode_node_key_.size() < static_cast<size_t>(config_->num_leaves) + 2) {
       bynode_node_key_.resize(static_cast<size_t>(config_->num_leaves) + 2, 0);
     }
@@ -12735,6 +12829,14 @@ void CUDASingleGPUTreeLearner::ApplyPostPruneCUDA(CUDATree* tree, cudaStream_t s
     cuda_data_partition_->RemapPostPrunedLeaves(
         old_to_new_leaf, new_num_leaves, /*remap_leaf_map=*/true, force_merge_windows,
         /*eager_remap_leaf_map=*/config_->linear_tree);
+  }
+  if (nccl_communicator_ != nullptr && static_cast<int>(global_num_data_in_leaf_.size()) >= orig_num_leaves) {
+    // the vector-leaf refit that follows a prune reads the merged leaves' global counts
+    std::vector<data_size_t> merged(static_cast<size_t>(orig_num_leaves), 0);
+    for (int old_l = 0; old_l < orig_num_leaves; ++old_l) {
+      merged[static_cast<size_t>(old_to_new_leaf[old_l])] += global_num_data_in_leaf_[old_l];
+    }
+    std::copy(merged.begin(), merged.end(), global_num_data_in_leaf_.begin());
   }
   if (!whole_host_leaf_cache_stale_ &&
       static_cast<int>(leaf_num_data_.size()) >= orig_num_leaves &&

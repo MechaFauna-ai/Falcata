@@ -1,0 +1,410 @@
+/*!
+ * Copyright (c) 2026 Falcata contributors. All rights reserved.
+ * Licensed under the MIT License. See LICENSE file in the project root for license information.
+ *
+ * The CPU vector-leaf split search with lambda_l1, max_delta_step, path_smooth and extra_trees. It scans the same
+ * candidates under the same gates as vector_leaf_cpu::FindBestSplitForFeature, which stays the search when none of
+ * these options is set.
+ */
+#ifndef FALCATA_SRC_TREELEARNER_SERIAL_VECTOR_LEAF_REG_HPP_
+#define FALCATA_SRC_TREELEARNER_SERIAL_VECTOR_LEAF_REG_HPP_
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <utility>
+#include <vector>
+
+#include "serial_vector_leaf.hpp"
+#include "vector_leaf_reg.hpp"
+
+namespace Falcata {
+
+namespace vector_leaf_cpu {
+
+/*! \brief What the regularized search needs to know about the node, besides its histogram and sums. */
+struct RegNode {
+  VectorLeafReg reg;
+  bool extra_trees = false;
+  uint64_t extra_seed_key = 0;
+  uint64_t node_key = 0;
+  /*! \brief the node's output for each of the K searched planes (the root's own unsmoothed output at the root) */
+  const double* parent_output = nullptr;
+};
+
+inline bool UsesRegSearch(const Config* config) {
+  return config->lambda_l1 > 0.0 || VectorSearchMaxDeltaStep(config) > 0.0 ||
+         config->path_smooth > static_cast<double>(kEpsilon) || config->extra_trees;
+}
+
+inline void FindBestSplitForFeatureReg(
+    const Dataset* train_data,
+    const Config* config,
+    const RegNode& node,
+    int inner_fidx,
+    int K,
+    const double* feat_hist,
+    const double* parent_grad,
+    double parent_hess_raw,
+    data_size_t num_data,
+    VectorSplitCandidate* out,
+    double extra_l2) {
+  out->gain = kMinScore;
+  out->inner_feature = inner_fidx;
+  out->real_feature = train_data->RealFeatureIndex(inner_fidx);
+  const BinMapper* mapper = train_data->FeatureBinMapper(inner_fidx);
+  const int num_bin = mapper->num_bin();
+  if (num_bin <= 1) {
+    return;
+  }
+  const VectorLeafReg& reg = node.reg;
+  const double eps = static_cast<double>(kEpsilon);
+  const double sum_hessians = parent_hess_raw + 2.0 * eps;
+  const double cnt_factor = static_cast<double>(num_data) / sum_hessians;
+  const data_size_t min_data_in_leaf = config->min_data_in_leaf;
+  const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
+  const double lambda_l2 = config->lambda_l2 + extra_l2;
+  const double feature_penalty =
+      (!config->feature_contri.empty() &&
+       static_cast<size_t>(out->real_feature) < config->feature_contri.size())
+          ? config->feature_contri[static_cast<size_t>(out->real_feature)]
+          : 1.0;
+  const bool is_categorical = mapper->bin_type() == BinType::CategoricalBin;
+
+  const auto bin_row = [feat_hist, K](int b) {
+    return feat_hist + static_cast<size_t>(b) * static_cast<size_t>(K + 1);
+  };
+  const auto bin_count = [cnt_factor](double hess) {
+    return static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
+  };
+  const auto draw = [&node, out](int n) {
+    return vector_leaf_key::Draw(node.extra_seed_key, node.node_key, out->real_feature, n);
+  };
+
+  double min_gain_shift = config->min_gain_to_split;
+  for (int k = 0; k < K; ++k) {
+    min_gain_shift += is_categorical ?
+      reg.CategoricalParentGain(parent_grad[k], sum_hessians, lambda_l2, num_data, node.parent_output[k]) :
+      reg.Gain(parent_grad[k], sum_hessians, lambda_l2, num_data, node.parent_output[k]);
+  }
+  // the split's gain summed over the targets, from one side's gradient sums; (h, count) are that side's
+  const auto split_gain = [&](const double* side_grad, double side_hess, data_size_t side_count, double other_hess,
+                              double l2) {
+    double gain = 0.0;
+    for (int k = 0; k < K; ++k) {
+      gain += reg.Gain(side_grad[k], side_hess, l2, side_count, node.parent_output[k]) +
+              reg.Gain(parent_grad[k] - side_grad[k], other_hess, l2, num_data - side_count, node.parent_output[k]);
+    }
+    return gain;
+  };
+
+  // best candidate so far: the sums of the scanned side (scanned_left tells which child that is)
+  double best_gain = min_gain_shift;
+  bool found = false;
+  bool scanned_left = true;
+  double winner_l2 = lambda_l2;
+  double best_side_hess = 0.0;   // with eps
+  double best_other_hess = 0.0;  // with eps
+  data_size_t best_side_count = 0;
+  std::vector<double> best_grad(static_cast<size_t>(K), 0.0);
+  std::vector<double> side_grad(static_cast<size_t>(K), 0.0);
+  const auto take = [&](double gain, const double* grad, double side_hess, double other_hess, data_size_t count,
+                        bool is_left) {
+    best_gain = gain;
+    found = true;
+    scanned_left = is_left;
+    best_side_hess = side_hess;
+    best_other_hess = other_hess;
+    best_side_count = count;
+    std::copy(grad, grad + K, best_grad.begin());
+  };
+
+  if (is_categorical && num_bin <= config->max_cat_to_onehot) {
+    const int rand_bin = node.extra_trees ? 1 + draw(num_bin - 1) : -1;
+    int best_bin = -1;
+    for (int b = 1; b < num_bin; ++b) {
+      if (node.extra_trees && b != rand_bin) {
+        continue;
+      }
+      const double* row = bin_row(b);
+      const double hess = row[0];
+      const data_size_t cnt = bin_count(hess);
+      const double other_hess = sum_hessians - hess - eps;
+      if (cnt < min_data_in_leaf || hess < min_sum_hessian_in_leaf || num_data - cnt < min_data_in_leaf ||
+          other_hess < min_sum_hessian_in_leaf) {
+        continue;
+      }
+      const double gain = split_gain(row + 1, hess + eps, cnt, other_hess, lambda_l2);
+      if (gain > best_gain) {
+        take(gain, row + 1, hess + eps, other_hess, cnt, true);
+        best_bin = b;
+      }
+    }
+    if (found) {
+      out->is_one_hot = true;
+      out->cat_threshold.assign(1, static_cast<uint32_t>(best_bin));
+    }
+  } else if (is_categorical) {
+    // many-vs-many over the bins sorted by (sum_k g_k) / (h + cat_smooth)
+    const double cat_smooth = config->cat_smooth;
+    const double l2 = lambda_l2 + config->cat_l2;
+    winner_l2 = l2;
+    std::vector<std::pair<double, int>> sorted_bins;
+    sorted_bins.reserve(static_cast<size_t>(num_bin));
+    for (int b = 1; b < num_bin; ++b) {
+      const double* row = bin_row(b);
+      const double hess = row[0];
+      if (Common::RoundInt(hess * cnt_factor) >= cat_smooth && (hess + cat_smooth) > 0.0) {
+        double grad_sum = 0.0;
+        for (int k = 0; k < K; ++k) {
+          grad_sum += row[1 + k];
+        }
+        sorted_bins.emplace_back(grad_sum / (hess + cat_smooth), b);
+      }
+    }
+    const int used_bin = static_cast<int>(sorted_bins.size());
+    if (used_bin == 0) {
+      return;
+    }
+    std::stable_sort(sorted_bins.begin(), sorted_bins.end(),
+                     [](const std::pair<double, int>& a, const std::pair<double, int>& b) {
+                       const bool an = std::isnan(a.first);
+                       const bool bn = std::isnan(b.first);
+                       return (an || bn) ? (!an && bn) : (a.first < b.first);
+                     });
+    const int num_thresholds = std::min(used_bin, std::min(config->max_cat_threshold, (used_bin + 1) / 2));
+    // as FeatureHistogram: one prefix length for both directions, and never the longest one
+    const int rand_index = node.extra_trees ? draw(num_thresholds - 1) : -1;
+    const auto sorted_bin = [&sorted_bins, used_bin](int dir, int j) {
+      return sorted_bins[static_cast<size_t>(dir == 0 ? j : used_bin - 1 - j)].second;
+    };
+    int best_dir = 0;
+    int best_idx = -1;
+    for (int dir = 0; dir < 2; ++dir) {
+      double sum_lh = eps;
+      data_size_t lc = 0;
+      data_size_t last_accepted_lc = 0;
+      std::fill(side_grad.begin(), side_grad.end(), 0.0);
+      for (int j = 0; j < num_thresholds; ++j) {
+        const double* row = bin_row(sorted_bin(dir, j));
+        sum_lh += row[0];
+        lc += bin_count(row[0]);
+        for (int k = 0; k < K; ++k) {
+          side_grad[static_cast<size_t>(k)] += row[1 + k];
+        }
+        if (lc < min_data_in_leaf || sum_lh < min_sum_hessian_in_leaf) {
+          continue;
+        }
+        const data_size_t rc = num_data - lc;
+        const double sum_rh = sum_hessians - sum_lh;
+        if (rc < min_data_in_leaf || rc < config->min_data_per_group || sum_rh < min_sum_hessian_in_leaf) {
+          break;
+        }
+        if (lc - last_accepted_lc < config->min_data_per_group) {
+          continue;
+        }
+        last_accepted_lc = lc;
+        if (node.extra_trees && j != rand_index) {
+          continue;
+        }
+        const double gain = split_gain(side_grad.data(), sum_lh, lc, sum_rh, l2);
+        if (gain > best_gain) {
+          take(gain, side_grad.data(), sum_lh, sum_rh, lc, true);
+          best_dir = dir;
+          best_idx = j;
+        }
+      }
+    }
+    if (found) {
+      out->is_one_hot = false;
+      out->cat_threshold.resize(static_cast<size_t>(best_idx + 1));
+      for (int j = 0; j <= best_idx; ++j) {
+        out->cat_threshold[static_cast<size_t>(j)] = static_cast<uint32_t>(sorted_bin(best_dir, j));
+      }
+    }
+  } else {
+    const MissingType missing_type = mapper->missing_type();
+    const int default_bin = static_cast<int>(mapper->GetDefaultBin());
+    const int rand_threshold = node.extra_trees ? draw(num_bin - 2) : -1;
+    // reverse: accumulate the right child from the last bin down (missing values go left); forward: the left child
+    const auto scan = [&](bool reverse, bool skip_default_bin, bool skip_nan_bin) {
+      double side_hess = eps;
+      data_size_t count = 0;
+      std::fill(side_grad.begin(), side_grad.end(), 0.0);
+      const int begin = reverse ? num_bin - 1 - (skip_nan_bin ? 1 : 0) : 0;
+      const int end = reverse ? 0 : num_bin - 1;
+      const int step = reverse ? -1 : 1;
+      for (int b = begin; b != end; b += step) {
+        if (skip_default_bin && b == default_bin) {
+          continue;
+        }
+        const double* row = bin_row(b);
+        side_hess += row[0];
+        count += bin_count(row[0]);
+        for (int k = 0; k < K; ++k) {
+          side_grad[static_cast<size_t>(k)] += row[1 + k];
+        }
+        if (count < min_data_in_leaf || side_hess < min_sum_hessian_in_leaf) {
+          continue;
+        }
+        const double other_hess = sum_hessians - side_hess;
+        if (num_data - count < min_data_in_leaf || other_hess < min_sum_hessian_in_leaf) {
+          break;
+        }
+        const int threshold = reverse ? b - 1 : b;
+        if (node.extra_trees && threshold != rand_threshold) {
+          continue;
+        }
+        const double gain = split_gain(side_grad.data(), side_hess, count, other_hess, lambda_l2);
+        if (gain > best_gain) {
+          take(gain, side_grad.data(), side_hess, other_hess, count, !reverse);
+          out->threshold = static_cast<uint32_t>(threshold);
+          out->default_left = reverse;
+        }
+      }
+    };
+    if (missing_type == MissingType::None) {
+      scan(/*reverse=*/true, /*skip_default_bin=*/false, /*skip_nan_bin=*/false);
+    } else if (missing_type == MissingType::Zero) {
+      scan(true, true, false);
+      scan(false, true, false);
+    } else if (num_bin == 2) {
+      // one finite bin and the missing one: a single scan from the missing side, which stays right, as in the scalar
+      // and the CUDA search
+      scan(true, false, false);
+      out->default_left = false;
+    } else {
+      scan(true, false, true);
+      scan(false, false, false);
+    }
+  }
+  if (found && reg.max_delta_step > 0.0) {
+    // with all outputs at the cap a split changes nothing, and only rounding made its gain positive
+    found = false;
+    for (int k = 0; k < K && !found; ++k) {
+      const double grad = best_grad[static_cast<size_t>(k)];
+      found = VectorLeafReg::OutputsDiffer(
+        reg.Output(grad, best_side_hess, winner_l2, best_side_count, node.parent_output[k]),
+        reg.Output(parent_grad[k] - grad, best_other_hess, winner_l2, num_data - best_side_count,
+                   node.parent_output[k]));
+    }
+  }
+  if (!found) {
+    return;
+  }
+
+  out->gain = (best_gain - min_gain_shift) * feature_penalty;
+  out->is_categorical = is_categorical;
+  if (is_categorical) {
+    out->default_left = false;
+  }
+  std::vector<double> other_grad(static_cast<size_t>(K));
+  for (int k = 0; k < K; ++k) {
+    other_grad[static_cast<size_t>(k)] = parent_grad[k] - best_grad[static_cast<size_t>(k)];
+  }
+  const double side_hess = std::max(0.0, best_side_hess - eps);
+  const double other_hess = std::max(0.0, best_other_hess - eps);
+  const data_size_t other_count = num_data - best_side_count;
+  out->left_sum_hessian = scanned_left ? side_hess : other_hess;
+  out->right_sum_hessian = scanned_left ? other_hess : side_hess;
+  out->left_count = scanned_left ? best_side_count : other_count;
+  out->right_count = scanned_left ? other_count : best_side_count;
+  out->left_sum_grad = scanned_left ? best_grad : other_grad;
+  out->right_sum_grad = scanned_left ? std::move(other_grad) : std::move(best_grad);
+}
+
+/*! \brief The tree structure VectorLeafSmoothRefit walks, as one int array: order, left children, right children, node
+ *  counts (num_leaves - 1 each), then the leaf counts (num_leaves). The tree may have been pruned. */
+inline std::vector<int> SmoothRefitStructure(const Tree& tree, const std::vector<data_size_t>& leaf_count) {
+  const int num_leaves = tree.num_leaves();
+  const size_t num_nodes = static_cast<size_t>(num_leaves - 1);
+  std::vector<int> out(num_nodes * 4 + static_cast<size_t>(num_leaves), 0);
+  int* order = out.data();
+  int* left = order + num_nodes;
+  int* right = left + num_nodes;
+  int* node_count = right + num_nodes;
+  std::copy_n(leaf_count.begin(), static_cast<size_t>(num_leaves), node_count + num_nodes);
+  // parents before children, whatever the node numbering
+  size_t size = num_nodes > 0 ? 1 : 0;
+  for (size_t i = 0; i < size; ++i) {
+    const int n = order[i];
+    left[n] = tree.left_child(n);
+    right[n] = tree.right_child(n);
+    for (const int child : {left[n], right[n]}) {
+      if (child >= 0) {
+        order[size++] = child;
+      }
+    }
+  }
+  const auto count_of = [&](int child) { return child >= 0 ? node_count[child] : leaf_count[static_cast<size_t>(~child)]; };
+  for (size_t i = num_nodes; i-- > 0;) {
+    node_count[order[i]] = count_of(left[order[i]]) + count_of(right[order[i]]);
+  }
+  return out;
+}
+
+/*! \brief Fill in what the CPU and the CUDA smoothed refit share; `structure` is SmoothRefitStructure's array and
+ *  `scratch` holds 3 * (num_leaves - 1) * num_targets values, both where the walk runs. */
+inline VectorLeafSmoothRefit MakeSmoothRefit(const Config* config, int num_leaves, int num_targets, const int* structure,
+                                             const double* leaf_sums, double* scratch, double* leaf_output) {
+  const size_t num_nodes = static_cast<size_t>(num_leaves - 1);
+  const size_t plane = num_nodes * static_cast<size_t>(num_targets);
+  return VectorLeafSmoothRefit{
+      num_leaves, num_targets, structure, structure + num_nodes, structure + 2 * num_nodes, structure + 3 * num_nodes,
+      structure + 4 * num_nodes, leaf_sums, scratch, scratch + plane, scratch + 2 * plane, leaf_output,
+      config->lambda_l1, config->lambda_l2, config->max_delta_step, config->path_smooth,
+      std::max(config->min_sum_hessian_in_leaf, static_cast<double>(kEpsilon))};
+}
+
+/*! \brief RefitFullVectorLeavesCPU with path_smooth */
+inline void RefitFullVectorLeavesSmoothCPU(
+    Tree* tree,
+    const DataPartition* data_partition,
+    const Config* config,
+    const score_t* full_gradients,
+    const score_t* full_hessians,
+    data_size_t num_data,
+    int full_targets) {
+  const int num_leaves = tree->num_leaves();
+  const size_t T = static_cast<size_t>(full_targets);
+  std::vector<data_size_t> leaf_count(static_cast<size_t>(num_leaves), 0);
+  std::vector<double> leaf_sums(static_cast<size_t>(num_leaves) * T * 2, 0.0);
+  const int64_t num_jobs = static_cast<int64_t>(num_leaves) * full_targets;
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    data_partition->GetIndexOnLeaf(leaf, &leaf_count[static_cast<size_t>(leaf)]);
+  }
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (num_jobs >= 4 && num_data >= 256)
+  for (int64_t job = 0; job < num_jobs; ++job) {
+    data_size_t cnt = 0;
+    const data_size_t* idx = data_partition->GetIndexOnLeaf(static_cast<int>(job / full_targets), &cnt);
+    const size_t offset = static_cast<size_t>(job % full_targets) * static_cast<size_t>(num_data);
+    double sum_g = 0.0;
+    double sum_h = 0.0;
+    for (data_size_t j = 0; j < cnt; ++j) {
+      sum_g += static_cast<double>(full_gradients[offset + static_cast<size_t>(idx[j])]);
+      sum_h += static_cast<double>(full_hessians[offset + static_cast<size_t>(idx[j])]);
+    }
+    leaf_sums[static_cast<size_t>(job) * 2] = sum_g;
+    leaf_sums[static_cast<size_t>(job) * 2 + 1] = sum_h;
+  }
+  const std::vector<int> structure = SmoothRefitStructure(*tree, leaf_count);
+  std::vector<double> scratch(static_cast<size_t>(num_leaves - 1) * T * 3, 0.0);
+  std::vector<double> outputs(static_cast<size_t>(num_leaves) * T, 0.0);
+  const VectorLeafSmoothRefit refit = MakeSmoothRefit(config, num_leaves, full_targets, structure.data(),
+                                                      leaf_sums.data(), scratch.data(), outputs.data());
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (outputs.size() >= 4096)
+  for (int t = 0; t < full_targets; ++t) {
+    refit.RunTarget(t);
+  }
+  for (int leaf = 0; leaf < num_leaves; ++leaf) {
+    for (int t = 0; t < full_targets; ++t) {
+      tree->SetLeafOutput(leaf, t, outputs[static_cast<size_t>(leaf) * T + static_cast<size_t>(t)]);
+    }
+  }
+}
+
+}  // namespace vector_leaf_cpu
+
+}  // namespace Falcata
+
+#endif  // FALCATA_SRC_TREELEARNER_SERIAL_VECTOR_LEAF_REG_HPP_

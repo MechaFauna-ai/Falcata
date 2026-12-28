@@ -845,6 +845,33 @@ __global__ void SetVectorLeafValuesFromSplitBatchKernel(
   }
 }
 
+// The outputs a leaf held before its split become its node's: node = the tree's leaves before the split - 1. Runs before
+// the kernels that overwrite the left child's outputs. splits == nullptr: one split of leaf_index whose right child is
+// num_splits_or_right.
+__global__ void RecordVectorInternalValuesKernel(
+  const CUDATreeBatchSplit* splits, const int num_splits_or_right, const int leaf_index, const int leaf_value_dim,
+  const double* cuda_leaf_values_vec, double* cuda_internal_values_vec) {
+  const int split_index = static_cast<int>(blockIdx.y);
+  const int target = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
+  if (target >= leaf_value_dim || (splits != nullptr && split_index >= num_splits_or_right)) {
+    return;
+  }
+  const int leaf = splits == nullptr ? leaf_index : splits[split_index].leaf_index;
+  const int right = splits == nullptr ? num_splits_or_right : splits[split_index].num_leaves_at_split;
+  cuda_internal_values_vec[static_cast<size_t>(right - 1) * leaf_value_dim + target] =
+    cuda_leaf_values_vec[static_cast<size_t>(leaf) * leaf_value_dim + target];
+}
+
+void CUDATree::LaunchRecordVectorInternalValuesKernel(const CUDATreeBatchSplit* splits, const int num_splits,
+                                                      const int leaf_index) {
+  const int num_threads_per_block = 32;
+  const dim3 grid_dim((leaf_value_dim_ + num_threads_per_block - 1) / num_threads_per_block,
+                      splits == nullptr ? 1 : num_splits);
+  RecordVectorInternalValuesKernel<<<grid_dim, num_threads_per_block, 0, cuda_stream_>>>(
+    splits, num_splits, leaf_index, leaf_value_dim_, cuda_leaf_values_vec_.RawDataReadOnly(),
+    cuda_internal_values_vec_.RawData());
+}
+
 void CUDATree::LaunchSetVectorLeafValuesFromSplitBatchKernel(const int num_splits) {
   const int num_threads_per_block = 32;
   const dim3 grid_dim((leaf_value_dim_ + num_threads_per_block - 1) / num_threads_per_block,

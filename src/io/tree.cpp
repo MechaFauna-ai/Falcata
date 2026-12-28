@@ -249,11 +249,16 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
       RebuildObliqueNodeMap();
     }
   }
-  if (leaf_value_dim_ > 1) {
-    Log::Fatal("post_prune_gamma is not supported for vector-leaf multi-target trees.");
-  }
 
   const int n_internal = orig_num_leaves - 1;
+  const size_t dim = static_cast<size_t>(leaf_value_dim_);
+  // a vector leaf's merged outputs come from the training-only node outputs; keep them only for this call
+  std::vector<double> node_values_vec;
+  node_values_vec.swap(internal_values_vec_);
+  if (dim > 1 && node_values_vec.size() < static_cast<size_t>(n_internal) * dim) {
+    Log::Fatal("Cannot prune a vector-leaf tree without its internal nodes' outputs (a tree loaded from a model does "
+               "not have them).");
+  }
 
   // Iterative post-order traversal from root 0 so children are always visited before parents.
   std::vector<int> post_order;
@@ -323,6 +328,11 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
 
     leaf_parent_.assign(1, -1);
     leaf_value_.assign(1, root_val);
+    if (dim > 1) {
+      node_values_vec.resize(dim);
+      leaf_values_vec_.swap(node_values_vec);
+      leaf_value_[0] = leaf_values_vec_[0];
+    }
     leaf_weight_.assign(1, root_weight);
     leaf_count_.assign(1, root_count);
     leaf_depth_.assign(1, 0);
@@ -399,6 +409,7 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
 
   std::vector<int> new_leaf_parent(static_cast<size_t>(new_num_leaves));
   std::vector<double> new_leaf_value(static_cast<size_t>(new_num_leaves));
+  std::vector<double> new_leaf_values_vec(dim > 1 ? static_cast<size_t>(new_num_leaves) * dim : 0);
   std::vector<double> new_leaf_weight(static_cast<size_t>(new_num_leaves));
   std::vector<int> new_leaf_count(static_cast<size_t>(new_num_leaves));
   std::vector<int> new_leaf_depth(static_cast<size_t>(new_num_leaves));
@@ -439,6 +450,10 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
     if (child_code < 0) {
       const int old_leaf = ~child_code;
       new_leaf_value[nl] = leaf_value_[old_leaf];
+      if (dim > 1) {
+        std::copy_n(leaf_values_vec_.begin() + static_cast<size_t>(old_leaf) * dim, dim,
+                    new_leaf_values_vec.begin() + static_cast<size_t>(nl) * dim);
+      }
       new_leaf_weight[nl] = leaf_weight_[old_leaf];
       new_leaf_count[nl] = leaf_count_[old_leaf];
       if (old_to_new_leaf != nullptr) {
@@ -447,6 +462,11 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
     } else {
       // Maximal pruned subtree collapses to this leaf.
       new_leaf_value[nl] = internal_value_[child_code];
+      if (dim > 1) {
+        std::copy_n(node_values_vec.begin() + static_cast<size_t>(child_code) * dim, dim,
+                    new_leaf_values_vec.begin() + static_cast<size_t>(nl) * dim);
+        new_leaf_value[nl] = new_leaf_values_vec[static_cast<size_t>(nl) * dim];
+      }
       new_leaf_weight[nl] = internal_weight_[child_code];
       new_leaf_count[nl] = internal_count_[child_code];
       if (old_to_new_leaf != nullptr) {
@@ -553,6 +573,9 @@ int Tree::PostPrune(double min_gain, std::vector<int>* old_to_new_leaf) {
 
   leaf_parent_.swap(new_leaf_parent);
   leaf_value_.swap(new_leaf_value);
+  if (dim > 1) {
+    leaf_values_vec_.swap(new_leaf_values_vec);
+  }
   leaf_weight_.swap(new_leaf_weight);
   leaf_count_.swap(new_leaf_count);
   leaf_depth_.swap(new_leaf_depth);

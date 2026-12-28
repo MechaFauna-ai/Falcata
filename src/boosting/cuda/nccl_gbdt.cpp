@@ -24,6 +24,7 @@
 
 #include "../dart.hpp"
 #include "../rf.hpp"
+#include "../../treelearner/vector_leaf_reg.hpp"
 #include "nccl_gbdt.hpp"
 #include "nccl_gbdt_component.hpp"
 
@@ -2286,7 +2287,8 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
             this->train_data_->num_features() > 0 &&
             !this->train_score_updater_->has_init_score() &&
             this->objective_function_ != nullptr &&
-            std::string(this->objective_function_->GetName()) == std::string("multi_quantile")) {
+            (std::string(this->objective_function_->GetName()) == std::string("multi_quantile") ||
+             VectorLeafStumpStartsFromAverage(this->config_.get()))) {
           need_mq_stump_init = true;
         } else {
           std::vector<double> const_vec(static_cast<size_t>(this->leaf_value_dim_), 0.0);

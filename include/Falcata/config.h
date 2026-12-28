@@ -283,7 +283,8 @@ struct Config {
   // type = enum
   // options = auto, none, top_k, random_proj, random_sample
   // desc = used only in ``tree_mode=vector_leaf`` multi-target training (CPU and CUDA)
-  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+  // desc = SketchBoost gradient-matrix sketching strategy for split scoring (when sketching is active or Hessians vary per target, exact full-output Newton leaf values are refitted on all ``num_class`` outputs; unsketched shared-Hessian ``multi_regression`` and ``multi_quantile`` keep the exact split-finder leaf values directly): ``auto`` (exact when ``num_class <= 16``, ``random_proj`` when ``num_class > 16`` or ``sketch_outputs < num_class``, but ``top_k`` there if ``lambda_l1`` or ``max_delta_step`` is set), ``none`` (exact unsketched, requires ``num_class <= 16``), ``top_k`` (top-K outputs by gradient L2 energy), ``random_proj`` (Rademacher random projection), or ``random_sample`` (uniform random subset of K outputs per round)
+  // desc = ``random_proj`` cannot be combined with ``lambda_l1`` or ``max_delta_step``: they limit each target separately, and a projection mixes the targets
   std::string sketch_method = "auto";
 
   // check = >=0
@@ -1769,6 +1770,18 @@ struct Config {
   }
   CudaPrecision ResolvedCudaPrecision() const {
     return cuda_precision == "fp32" ? CudaPrecision::kFP32 : CudaPrecision::kFP64;
+  }
+  /*! \brief max_delta_step if the user set one, else 0: the automatic cap of classification objectives does not count */
+  double UserMaxDeltaStep() const { return max_delta_step_from_auto ? 0.0 : max_delta_step; }
+  /*! \brief Whether an option limits each target of a vector leaf by an amount in that target's own units. A random
+   *         projection mixes the targets, so such a limit has no meaning on its planes. */
+  bool HasPerTargetLeafLimit() const { return lambda_l1 > 0.0 || UserMaxDeltaStep() > 0.0; }
+  /*! \brief sketch_method of multi-target vector-leaf training with "auto" resolved: none, top_k, random_proj or
+   *         random_sample (the one rule for every device) */
+  std::string ResolvedSketchMethod() const {
+    if (sketch_method != "auto") return sketch_method;
+    if (num_class <= 16 && (sketch_outputs <= 0 || sketch_outputs >= num_class)) return "none";
+    return HasPerTargetLeafLimit() ? "top_k" : "random_proj";
   }
   static const std::unordered_set<std::string>& parameter_set();
   std::vector<std::vector<double>> auc_mu_weights_matrix;

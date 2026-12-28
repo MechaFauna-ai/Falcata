@@ -32,6 +32,7 @@
 #include <utility>
 #include <vector>
 
+#include "../treelearner/vector_leaf_reg.hpp"
 #if defined(USE_CUDA) || defined(USE_METAL)
 #include "../treelearner/cost_effective_gradient_boosting.hpp"
 #endif  // USE_CUDA || USE_METAL
@@ -146,6 +147,15 @@ void CheckLeafOutputsAreFinite(const Tree* tree, int iter, int tree_id) {
           iter, tree_id, leaf, output);
       }
     }
+  }
+}
+
+/*! \brief Say once that sketch_method=auto chose top_k because of lambda_l1 or max_delta_step: at the start of training
+ *         (old_config null), or when a parameter reset makes that choice. */
+void LogSketchMethodChosenForLeafLimits(const Config* old_config, const Config& config) {
+  const auto chosen = [](const Config& c) { return c.sketch_method == "auto" && c.ResolvedSketchMethod() == "top_k"; };
+  if (chosen(config) && (old_config == nullptr || !chosen(*old_config))) {
+    Log::Info("sketch_method=auto uses top_k instead of random_proj, because lambda_l1 or max_delta_step is set.");
   }
 }
 
@@ -337,6 +347,7 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
     // score-plane sizing goes through NumOutputPerIteration().
     leaf_value_dim_ = num_tree_per_iteration_;
     num_tree_per_iteration_ = 1;
+    LogSketchMethodChosenForLeafLimits(nullptr, *config_);
   }
 
   data_sample_strategy_.reset(SampleStrategy::CreateSampleStrategy(config_.get(), train_data_, objective_function_, num_tree_per_iteration_));
@@ -3272,7 +3283,8 @@ bool GBDT::VectorTrainOneIter() {
         !config_->boost_from_average &&
         train_data_->num_features() > 0 &&
         !train_score_updater_->has_init_score() &&
-        std::string(objective_function_->GetName()) == std::string("multi_quantile")) {
+        (std::string(objective_function_->GetName()) == std::string("multi_quantile") ||
+         VectorLeafStumpStartsFromAverage(config_.get()))) {
       boost_from_average_bias_.assign(static_cast<size_t>(leaf_value_dim_), 0.0);
       for (int k = 0; k < leaf_value_dim_; ++k) {
         const double b = ObtainAutomaticInitialScore(objective_function_, k);
@@ -4249,6 +4261,7 @@ void GBDT::ResetConfig(const Config* config) {
     if (new_config->tree_mode != std::string("vector_leaf")) {
       Log::Fatal("Cannot disable tree_mode=vector_leaf on an initialized multi-target vector-leaf booster.");
     }
+    LogSketchMethodChosenForLeafLimits(config_.get(), *new_config);
   } else {
     if (new_config->tree_mode == std::string("vector_leaf") &&
         num_tree_per_iteration_ != 1) {

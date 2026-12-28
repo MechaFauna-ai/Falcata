@@ -2471,4 +2471,23 @@ void CUDASingleGPUTreeLearner::LaunchVectorRefitApplyLeafValuesKernel(
       out_leaf_values_vec, out_leaf_value_scalar);
 }
 
+__global__ void VectorSmoothRefitKernel(const VectorLeafSmoothRefit refit, double* leaf_value_scalar) {
+  const int target = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (target >= refit.num_targets) {
+    return;
+  }
+  refit.RunTarget(target);
+  if (target == 0) {
+    for (int leaf = 0; leaf < refit.num_leaves; ++leaf) {
+      leaf_value_scalar[leaf] = refit.leaf_output[refit.At(leaf, 0)];
+    }
+  }
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorSmoothRefitKernel(const VectorLeafSmoothRefit& refit,
+                                                             double* leaf_value_scalar) {
+  constexpr int kBlock = 64;
+  VectorSmoothRefitKernel<<<(refit.num_targets + kBlock - 1) / kBlock, kBlock>>>(refit, leaf_value_scalar);
+}
+
 }  // namespace Falcata

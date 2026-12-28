@@ -3243,19 +3243,21 @@ __global__ void AddPredictionToScoreKernel(
 // plane (planes are [target][row], plane stride == the dataset's FULL row
 // count -- under bagging num_data is only the bagged count, so the stride is
 // passed separately). USE_BAGGING walks the partition's index list exactly
-// like the scalar kernel above.
+// like the scalar kernel above. old_to_new (null unless the tree was pruned):
+// the pruned tree's leaf of each leaf index the row map still holds.
 template <bool USE_BAGGING>
 __global__ void AddPredictionToScoreVectorKernel(
   const data_size_t* data_indices_in_leaf,
   const double* leaf_values_vec, const int leaf_value_dim,
-  double* cuda_scores,
+  const int* old_to_new, double* cuda_scores,
   const int* cuda_data_index_to_leaf_index, const data_size_t num_data,
   const data_size_t score_plane_stride) {
   const data_size_t local_data_index = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
   if (local_data_index < num_data) {
     const data_size_t data_index = USE_BAGGING ?
       data_indices_in_leaf[local_data_index] : local_data_index;
-    const int leaf_index = cuda_data_index_to_leaf_index[data_index];
+    const int map_leaf_index = cuda_data_index_to_leaf_index[data_index];
+    const int leaf_index = old_to_new == nullptr ? map_leaf_index : old_to_new[map_leaf_index];
     for (int target = 0; target < leaf_value_dim; ++target) {
       cuda_scores[static_cast<size_t>(target) * score_plane_stride + data_index] +=
         leaf_values_vec[static_cast<size_t>(leaf_index) * leaf_value_dim + target];
@@ -3341,13 +3343,14 @@ void CUDADataPartition::LaunchAddPredictionToScoreVectorKernel(
     return;
   }
   const int num_blocks = (num_data_in_root + FILL_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) / FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
+  const int* old_to_new = post_prune_leaf_map_active_ ? cuda_post_prune_map_.RawDataReadOnly() : nullptr;
   if (use_bagging_) {
     AddPredictionToScoreVectorKernel<true><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
-      cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, cuda_scores,
+      cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, old_to_new, cuda_scores,
       cuda_data_index_to_leaf_index_.RawData(), num_data_in_root, num_data_);
   } else {
     AddPredictionToScoreVectorKernel<false><<<num_blocks, FILL_INDICES_BLOCK_SIZE_DATA_PARTITION, 0, exec_stream_>>>(
-      cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, cuda_scores,
+      cuda_data_indices_.RawData(), leaf_values_vec, leaf_value_dim, old_to_new, cuda_scores,
       cuda_data_index_to_leaf_index_.RawData(), num_data_in_root, num_data_);
   }
   if (exec_stream_ == nullptr && !AsyncTreeStart()) {

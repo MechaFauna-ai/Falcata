@@ -1128,9 +1128,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (linear_tree) {
       Log::Fatal("tree_mode=vector_leaf does not support linear_tree=true.");
     }
-    if (multi_target && post_prune_gamma > 0.0) {
-      Log::Fatal("tree_mode=vector_leaf multi-target training does not yet support post_prune_gamma > 0.");
-    }
     if (multi_target) {
       if (sketch_method == std::string("none")) {
         if (num_class > 16) {
@@ -1172,12 +1169,20 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    "plain per-row bagging only (no bagging_by_query, no "
                    "pos/neg balanced bagging).");
       }
-      // a parameter reset still holds the automatic limit of the parameters before it
-      if (lambda_l1 > 0.0 || path_smooth > 0.0 || (max_delta_step > 0.0 && !max_delta_step_from_auto) ||
-          extra_trees) {
-        Log::Fatal("tree_mode=vector_leaf multi-target training does not "
-                   "support lambda_l1, path_smooth, max_delta_step or "
-                   "extra_trees yet.");
+      if (device_type == std::string("metal") &&
+          (HasPerTargetLeafLimit() || path_smooth > 0.0 || extra_trees ||
+           feature_fraction_bynode < 1.0 || post_prune_gamma > 0.0)) {
+        Log::Fatal("tree_mode=vector_leaf multi-target training on device_type=metal does not support lambda_l1, "
+                   "path_smooth, max_delta_step, extra_trees, feature_fraction_bynode or post_prune_gamma yet; "
+                   "use device_type=cpu or cuda.");
+      }
+      if (sketch_method == std::string("random_proj") && HasPerTargetLeafLimit()) {
+        Log::Fatal("sketch_method=random_proj cannot be combined with lambda_l1 or max_delta_step: they limit each "
+                   "target separately, and a projection mixes the targets. Use sketch_method=top_k, or "
+                   "sketch_method=none with at most 16 targets.");
+      }
+      if (cat_random_search > 0) {
+        Log::Fatal("tree_mode=vector_leaf multi-target training does not support cat_random_search yet.");
       }
       if (missing_value_policy != std::string("default_direction")) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
@@ -1185,10 +1190,10 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
                    missing_value_policy.c_str());
       }
       if (!monotone_constraints.empty() || !interaction_constraints.empty() ||
-          !forcedsplits_filename.empty() || feature_fraction_bynode < 1.0 || feature_fraction_bylevel < 1.0) {
+          !forcedsplits_filename.empty() || feature_fraction_bylevel < 1.0) {
         Log::Fatal("tree_mode=vector_leaf multi-target training does not "
                    "support monotone constraints, interaction constraints, "
-                   "forced splits, feature_fraction_bynode or feature_fraction_bylevel yet.");
+                   "forced splits or feature_fraction_bylevel yet.");
       }
       if (cegb_tradeoff != 1.0 || cegb_penalty_split != 0.0 ||
           !cegb_penalty_feature_coupled.empty() ||

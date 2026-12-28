@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "cuda_best_split_finder.hpp"
+#include "../vector_leaf_reg.hpp"
 #include "cuda_leaf_splits.hpp"
 
 namespace Falcata {
@@ -49,6 +50,7 @@ CUDABestSplitFinder::CUDABestSplitFinder(
   use_smoothing_(config->path_smooth > 0),
   path_smooth_(config->path_smooth),
   max_delta_step_(config->max_delta_step),
+  vec_search_max_delta_step_(VectorSearchMaxDeltaStep(config)),
   num_total_bin_(feature_hist_offsets.empty() ? 0 : static_cast<int>(feature_hist_offsets.back())),
   select_features_by_node_(select_features_by_node),
   cuda_hist_(cuda_hist),
@@ -675,6 +677,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   use_quantized_grad_ = config->use_quantized_grad;
   path_smooth_ = config->path_smooth;
   max_delta_step_ = config->max_delta_step;
+  vec_search_max_delta_step_ = VectorSearchMaxDeltaStep(config);
   cuda_hist_ = cuda_hist;
 
   if (exec_stream_ != nullptr) {
@@ -1568,6 +1571,17 @@ void CUDABestSplitFinder::InitVectorMode(const int num_targets) {
                                cuda_vec_payload_task_.RawData(), task_slots);
   LaunchAssignVecPayloadKernel(cuda_leaf_best_split_info_.RawData(),
                                cuda_vec_payload_leaf_.RawData(), leaf_slots);
+}
+
+void CUDABestSplitFinder::SetVectorLevelNodeKeys(const std::vector<uint64_t>& keys, cudaStream_t stream) {
+  if (keys.empty()) {
+    return;
+  }
+  if (cuda_vec_level_node_keys_.Size() < keys.size()) {
+    cuda_vec_level_node_keys_.Resize(std::max(keys.size(), static_cast<size_t>(num_leaves_) + 4));
+  }
+  CopyFromHostToCUDADeviceAsync<uint64_t>(cuda_vec_level_node_keys_.RawData(), keys.data(), keys.size(), stream,
+                                          __FILE__, __LINE__);
 }
 
 void CUDABestSplitFinder::FindBestSplitsForLeafVector(

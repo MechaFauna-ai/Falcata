@@ -33,6 +33,7 @@
 #include "cuda_sparse_oblique.hpp"
 #include "cuda_wide_tree_learner.hpp"
 #include "../serial_tree_learner.h"
+#include "../vector_leaf_reg.hpp"
 
 namespace Falcata {
 
@@ -723,11 +724,16 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // level flows: draw one row per leaf (leaves < 0 skipped) and upload them with the per-leaf row table on the
   // level's histogram stream; a no-op unless bynode_level_masks_
   void UploadLevelNodeMasks(const std::vector<int>& leaves);
+  /*! \brief max_delta_step of the root's own output, the output path_smooth pulls its children toward */
+  double RootMaxDeltaStep() const;
+  // node keys also name the nodes of vector-leaf trees: extra_trees draws from them, and the tree count they start
+  // from must not depend on which options are on (the CPU learner counts every tree)
+  bool TracksNodeKeys() const { return bynode_keyed_ || vec_num_targets_ > 1; }
   // node keys: the left child keeps the parent's leaf index, the right child takes right_leaf; a child's key is the
   // parent's mixed with its side, so a node's key is a function of its path from the root (no-op unless keyed)
   void BynodeKeySplit(const int leaf, const int right_leaf) {
     col_sampler_.SplitNode(leaf, right_leaf);  // feature_fraction_bylevel: the same keys, for every flow
-    if (!bynode_keyed_) {
+    if (!TracksNodeKeys()) {
       return;
     }
     const uint64_t parent = bynode_node_key_[leaf];
@@ -1362,6 +1368,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   CUDAVector<score_t> cuda_vec_sketch_hessians_;
   CUDAVector<double> cuda_vec_target_energy_;
   CUDAVector<double> cuda_vec_refit_gh_;
+  /*! \brief path_smooth refit: SmoothRefitStructure's array, and the nodes' sums and outputs */
+  CUDAVector<int> cuda_vec_smooth_structure_;
+  CUDAVector<double> cuda_vec_smooth_scratch_;
   CUDAVector<data_size_t> cuda_vec_refit_global_cnt_;
   CUDAVector<int> cuda_vec_selected_targets_;
   CUDAVector<float> cuda_vec_proj_matrix_;
@@ -1395,6 +1404,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void ResolveVectorSketchConfig();
   void PrepareVectorSketchBeforeTrain(const data_size_t* bag_indices, data_size_t root_num_data);
   void RefitFullVectorLeavesCUDA(CUDATree* tree);
+  /*! \brief the refit under path_smooth; the host tree must be complete */
+  void RefitFullVectorLeavesSmoothCUDA(CUDATree* tree);
+  void LaunchVectorSmoothRefitKernel(const VectorLeafSmoothRefit& refit, double* leaf_value_scalar);
   const score_t* VectorPlaneHessianPtr(int plane) const {
     return vec_single_plane_hess_ ? hessians_ : (hessians_ + static_cast<size_t>(plane) * num_data_);
   }
@@ -1842,6 +1854,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   uint64_t tree_count_ = 0;
   // per leaf index: the key of the node the leaf currently is
   std::vector<uint64_t> bynode_node_key_;
+  // vector leaves with extra_trees: the keys of the level's searched leaves, two per pair
+  std::vector<uint64_t> level_node_keys_;
   // per-split loop: host rows of the keyed masks of the pair's two leaves
   std::vector<int8_t> bynode_pair_masks_[2];
   // level flows: the leaves of the level's mask rows
