@@ -6316,8 +6316,8 @@ FALCATA_C_EXPORT int FLC_BoosterFeatureImportance(BoosterHandle handle,
  *   ``i % num_tree_per_iteration``.
  * - Vector-leaf models (one tree serves all outputs; ``out_num_outputs`` is the leaf dimension): each split's gain is
  *   divided between the outputs in proportion to the squared difference of its children's (Hessian-weighted mean)
- *   outputs. That is each output's own gain for ``multi_regression`` without leaf regularization, and an
- *   approximation otherwise. ``C_API_FEATURE_IMPORTANCE_SPLIT`` is an error for these models.
+ *   outputs. That is each output's own gain for ``multi_regression`` without leaf regularization or gradient
+ *   sketching (``sketch_method``, on by default above 16 outputs), and an approximation otherwise. ``C_API_FEATURE_IMPORTANCE_SPLIT`` is an error for these models.
  * - Composite boosters: the matrices of the tree components are added. An L2 stack has a single output.
  * \param handle Handle of booster
  * \param num_iteration Number of iterations for which feature importance is calculated, <= 0 means use all

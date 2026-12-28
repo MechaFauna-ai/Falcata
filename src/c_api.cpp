@@ -2694,11 +2694,14 @@ int FLC_BoosterFeatureImportancePerOutput(BoosterHandle handle,
   CHECK_NOTNULL(out_len);
   CHECK_NOTNULL(out_num_outputs);
   const Booster* ref_booster = reinterpret_cast<const Booster*>(handle);
-  const std::vector<double> importances =
-      ref_booster->FeatureImportancePerOutput(num_iteration, importance_type, out_num_outputs);
-  *out_len = static_cast<int64_t>(importances.size());
-  if (*out_len <= buffer_len) {
+  const Boosting* boosting = ref_booster->GetBoosting();
+  *out_num_outputs = std::max(boosting->LeafValueDim(), boosting->NumModelPerIteration());
+  *out_len = static_cast<int64_t>(*out_num_outputs) * (boosting->MaxFeatureIdx() + 1);
+  if (*out_len > 0 && *out_len <= buffer_len) {
     CHECK_NOTNULL(out_results);
+    const std::vector<double> importances =
+        ref_booster->FeatureImportancePerOutput(num_iteration, importance_type, out_num_outputs);
+    CHECK_EQ(static_cast<int64_t>(importances.size()), *out_len);
     std::copy(importances.begin(), importances.end(), out_results);
   }
   API_END();

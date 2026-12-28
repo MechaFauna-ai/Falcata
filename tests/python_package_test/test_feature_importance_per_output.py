@@ -215,6 +215,17 @@ def test_vector_leaf_multiclass_adds_up_to_the_total(device, extra):
     assert got.argmax(axis=1).tolist() == list(range(6))
 
 
+def test_sketched_vector_leaf_splits_the_recorded_gain():
+    # above 16 targets the recorded gain is measured on a sketch of the gradients; identical targets still get equal parts
+    rng = np.random.default_rng(9)
+    X = rng.normal(size=(400, 3))
+    y = np.sign(X[:, 1])
+    params = _params("cpu", objective="multi_regression", num_class=17, tree_mode="vector_leaf")
+    booster = flc.train(params, flc.Dataset(X, label=np.tile(y[:, None], 17)), 2)
+    got = booster.feature_importance("gain", per_output=True)
+    np.testing.assert_allclose(got, np.tile(booster.feature_importance("gain") / 17, (17, 1)), rtol=1e-9)
+
+
 def test_vector_leaf_split_importance_per_output_is_an_error():
     rng = np.random.default_rng(7)
     X = rng.normal(size=(300, 4))
