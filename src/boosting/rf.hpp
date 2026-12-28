@@ -239,9 +239,11 @@ class RF : public GBDT {
         tmp_scores[offset + i] = init_scores_[j];
       }
     }
+    score_t* grad_ptr = (gradients_pointer_ != nullptr) ? gradients_pointer_ : gradients_.data();
+    score_t* hess_ptr = (hessians_pointer_ != nullptr) ? hessians_pointer_ : hessians_.data();
     objective_function_->
-      GetGradients(tmp_scores.data(), gradients_.data(), hessians_.data());
-    ApplyRowMultToGradients(gradients_.data(), hessians_.data());
+      GetGradients(tmp_scores.data(), grad_ptr, hess_ptr);
+    ApplyRowMultToGradients(grad_ptr, hess_ptr);
   }
 
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override {
@@ -263,7 +265,10 @@ class RF : public GBDT {
     #endif  // USE_METAL
     ScopedFeatureViewGuard feature_view_guard(this, iter_);
     // bagging logic
-    data_sample_strategy_ ->Bagging(iter_, tree_learner_.get(), gradients_.data(), hessians_.data());
+    data_sample_strategy_->Bagging(
+        iter_, tree_learner_.get(),
+        gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
+        hessians_pointer_ != nullptr ? hessians_pointer_ : hessians_.data());
     SyncBaggingToActiveFeatureView();
     const bool is_use_subset = data_sample_strategy_->is_use_subset();
     const data_size_t bag_data_cnt = data_sample_strategy_->bag_data_cnt();
@@ -850,7 +855,10 @@ class RF : public GBDT {
       ForestRound round;
       // the bag of round iter_ + r, drawn exactly as sequential training draws it (the strategy's buffer keeps the
       // last draw; bagging_freq > 1 rounds reuse it), copied: every row, in-bag first
-      data_sample_strategy_->Bagging(iter_ + r, tree_learner_.get(), gradients_.data(), hessians_.data());
+      data_sample_strategy_->Bagging(
+          iter_ + r, tree_learner_.get(),
+          gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
+          hessians_pointer_ != nullptr ? hessians_pointer_ : hessians_.data());
       round.bag_cnt = data_sample_strategy_->bag_data_cnt();
       if (round.bag_cnt < num_data_) {
         CUDAVector<data_size_t>& copy = *forest_bags_[r];
@@ -1170,7 +1178,10 @@ class RF : public GBDT {
               &round.pre_bag_rands, &round.pre_bag_rands_seed, &round.pre_bag_cnt,
               &round.pre_need_re_bagging, &round.pre_need_release_bag);
       round.prev_bag_idx = r - 1;
-      data_sample_strategy_->Bagging(iter_ + r, tree_learner_.get(), gradients_.data(), hessians_.data());
+      data_sample_strategy_->Bagging(
+          iter_ + r, tree_learner_.get(),
+          gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
+          hessians_pointer_ != nullptr ? hessians_pointer_ : hessians_.data());
       round.bag_cnt = data_sample_strategy_->bag_data_cnt();
       const auto& src_bag = data_sample_strategy_->bag_data_indices();
       if (!src_bag.empty()) {

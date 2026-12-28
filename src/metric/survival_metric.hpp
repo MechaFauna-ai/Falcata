@@ -135,13 +135,26 @@ class CoxNLLMetric : public Metric {
     name_.push_back("cox_nll");
   }
 
-  ~CoxNLLMetric() override {}
+  ~CoxNLLMetric() override {
+    #ifdef USE_METAL
+    if (metal_cox_cache_id_ != 0) {
+      metal::MetalCoxReleaseCache(metal_cox_cache_id_);
+      metal_cox_cache_id_ = 0;
+    }
+    #endif  // USE_METAL
+  }
 
   const std::vector<std::string>& GetName() const override { return name_; }
 
   double factor_to_bigger_better() const override { return -1.0; }
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
+    #ifdef USE_METAL
+    if (metal_cox_cache_id_ != 0) {
+      metal::MetalCoxReleaseCache(metal_cox_cache_id_);
+      metal_cox_cache_id_ = 0;
+    }
+    #endif  // USE_METAL
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
@@ -180,6 +193,11 @@ class CoxNLLMetric : public Metric {
       }
       r = end + 1;
     }
+    #ifdef USE_METAL
+    if (use_metal_) {
+      metal_cox_cache_id_ = metal::MetalCoxAllocateCacheId();
+    }
+    #endif  // USE_METAL
   }
 
   std::vector<double> Eval(const double* score, const ObjectiveFunction*) const override {
@@ -190,9 +208,9 @@ class CoxNLLMetric : public Metric {
     if (use_metal_) {
       double metal_nll = 0.0;
       bool metal_has_nf = false;
-      if (metal::MetalSurvivalCoxNLL(num_data_, score, weights_, sort_order_.data(),
-                                     tie_first_.data(), sorted_w_.data(), sorted_event_w_.data(),
-                                     &metal_nll, &metal_has_nf)) {
+      if (metal::MetalSurvivalCoxNLL(metal_cox_cache_id_, num_data_, score, weights_,
+                                     sort_order_.data(), tie_first_.data(), sorted_w_.data(),
+                                     sorted_event_w_.data(), &metal_nll, &metal_has_nf)) {
         if (metal_has_nf) {
           return {std::numeric_limits<double>::quiet_NaN()};
         }
@@ -253,6 +271,7 @@ class CoxNLLMetric : public Metric {
   std::vector<std::string> name_;
   #ifdef USE_METAL
   bool use_metal_ = false;
+  uint64_t metal_cox_cache_id_ = 0;
   #endif  // USE_METAL
 };
 

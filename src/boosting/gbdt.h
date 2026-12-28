@@ -35,6 +35,10 @@
 #include "flat_forest.hpp"
 #include "score_updater.hpp"
 
+#ifdef USE_METAL
+#include "metal/metal_boosting_ops.hpp"
+#endif  // USE_METAL
+
 #ifdef USE_CUDA
 namespace Falcata {
 class CUDAForestTrainer;
@@ -1389,6 +1393,11 @@ class GBDT : public GBDTBase {
   /*! \brief Buffer for scores when boosting is not on GPU but evaluation is, used only with device_type=cuda */
   mutable CUDAVector<double> cuda_score_;
   #endif  // USE_CUDA
+  #ifdef USE_METAL
+  /*! \brief Reusable UMA shared gradient/hessian buffers for zero-copy Metal boosting ops */
+  metal::MetalSharedScoreBuffer metal_gradients_;
+  metal::MetalSharedScoreBuffer metal_hessians_;
+  #endif  // USE_METAL
 
   /*! \brief Number of training data */
   data_size_t num_data_;

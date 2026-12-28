@@ -10,10 +10,35 @@
 
 #include <Falcata/meta.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Falcata {
 namespace metal {
+
+// Reusable UMA MTLResourceStorageModeShared buffer for score_t arrays (gradients/hessians).
+// Registered with MetalBoostingOps so Langevin/NegBin/AFT/Cox kernels operate zero-copy
+// for arbitrary row counts (not limited to vm_page_size multiples).
+class MetalSharedScoreBuffer {
+ public:
+  MetalSharedScoreBuffer() = default;
+  ~MetalSharedScoreBuffer();
+  MetalSharedScoreBuffer(const MetalSharedScoreBuffer&) = delete;
+  MetalSharedScoreBuffer& operator=(const MetalSharedScoreBuffer&) = delete;
+
+  bool Resize(size_t count);
+  void Clear();
+  score_t* data() { return data_; }
+  const score_t* data() const { return data_; }
+  size_t size() const { return size_; }
+  void* mtl_buffer() const { return mtl_buf_; }
+
+ private:
+  void* mtl_buf_ = nullptr;
+  score_t* data_ = nullptr;
+  size_t size_ = 0;
+  size_t capacity_ = 0;
+};
 
 enum class MetalCountMetricKind : int {
   kGammaDeviance = 0,
@@ -110,9 +135,19 @@ bool MetalSurvivalAFTNLL(data_size_t num_data,
                          double* out_sum_loss,
                          bool* out_has_nonfinite);
 
+// Allocate/release unique per-instance cache IDs for immutable Cox tables so distinct
+// objective and validation metric instances never evict each other or reuse stale pointers.
+uint64_t MetalCoxAllocateCacheId();
+void MetalCoxReleaseCache(uint64_t cache_id);
+
+// Diagnostic counters for verifying zero-copy Langevin and Cox table cache hit behavior.
+uint64_t MetalBoostingOpsGetZeroCopyLangevinCount();
+uint64_t MetalBoostingOpsGetCoxUploadCount();
+
 // Survival Cox proportional hazards (Breslow ties) gradients & hessians on Metal GPU.
 // Sets *out_has_nonfinite = true if any row has a non-finite score.
-bool MetalSurvivalCoxGetGradients(data_size_t num_data,
+bool MetalSurvivalCoxGetGradients(uint64_t cache_id,
+                                  data_size_t num_data,
                                   const double* score,
                                   const label_t* weights,
                                   const data_size_t* sort_order,
@@ -126,7 +161,8 @@ bool MetalSurvivalCoxGetGradients(data_size_t num_data,
 
 // Survival Cox Breslow negative partial log-likelihood reduction on Metal GPU.
 // Sets *out_has_nonfinite = true if any row has a non-finite score.
-bool MetalSurvivalCoxNLL(data_size_t num_data,
+bool MetalSurvivalCoxNLL(uint64_t cache_id,
+                         data_size_t num_data,
                          const double* score,
                          const label_t* weights,
                          const data_size_t* sort_order,

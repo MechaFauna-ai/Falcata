@@ -18,8 +18,10 @@ Covers:
 """
 
 import ctypes
+import gc
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
@@ -675,3 +677,244 @@ def test_metal_review_regression_edge_cases() -> None:
         {**cox_p, "device_type": "metal"}, dm, num_boost_round=3, valid_sets=[dm], callbacks=[flc.record_evaluation(em)]
     )
     np.testing.assert_allclose(em["training"]["cox_nll"], ec["training"]["cox_nll"], rtol=1e-4, atol=1e-4)
+
+
+def test_metal_issue_1296_regressions() -> None:
+    """Regression & fuzz coverage for issue #1296:
+    1) multi_quantile weighted leaves with zero-weight rows (exact reproducer + random fuzz),
+    2) Cox table cache isolation across train/valid metrics and back-to-back boosters,
+    3) zero-copy shared-buffer Langevin noise on non-page-multiple row counts."""
+
+    # 1a. Exact #1296 failing case: a leaf with residuals [0, 10, 3], weights [1, 1, 0] (and [0.5, 0.5, 0]),
+    # alpha=0.75, inside a >= 4096-row tree so Metal GPU RenewLeafQuantiles executes.
+    n_big = 4200
+    for w_pair in ((1.0, 1.0, 0.0), (0.5, 0.5, 0.0)):
+        X = np.zeros((n_big, 2), dtype=np.float32)
+        y = np.zeros(n_big, dtype=np.float32)
+        w = np.ones(n_big, dtype=np.float32)
+        # Put the 3 special rows in their own leaf via feature 0 == 1.0
+        X[:3, 0] = 1.0
+        y[:3] = np.array([0.0, 10.0, 3.0], dtype=np.float32)
+        w[:3] = np.array(w_pair, dtype=np.float32)
+        X[3:, 0] = 0.0
+        y[3:] = 1.0
+        for tree_mode in ("scalar", "vector_leaf"):
+            params = {
+                "objective": "multi_quantile",
+                "quantile_alpha": [0.75, 0.5],
+                "boost_from_average": False,
+                "learning_rate": 1.0,
+                "num_leaves": 2,
+                "min_data_in_leaf": 1,
+                "min_sum_hessian_in_leaf": 0.0,
+                "seed": 7,
+                "verbose": -1,
+            }
+            if tree_mode == "vector_leaf":
+                params["tree_mode"] = "vector_leaf"
+            bc = flc.train({**params, "device_type": "cpu"}, flc.Dataset(X, label=y, weight=w), num_boost_round=1)
+            bm = flc.train({**params, "device_type": "metal"}, flc.Dataset(X, label=y, weight=w), num_boost_round=1)
+            pc = bc.predict(X[:3], device="cpu")
+            pm = bm.predict(X[:3], device="metal")
+            np.testing.assert_allclose(pc[:, 0], 10.0, rtol=0, atol=1e-6)
+            np.testing.assert_allclose(pm, pc, rtol=0, atol=1e-5)
+
+    # 1b. Randomized zero-weight fuzzing across scalar & vector_leaf multi_quantile (n >= 4096 so BOTH
+    # scalar num_targets=1 and vector_leaf execute Metal GPU RenewLeafQuantiles across 200+ leaves).
+    # A clean discrete bucket feature guarantees identical splits so we test pure leaf-value exactness.
+    rng = np.random.default_rng(1296)
+    n_f = 4500
+    n_buckets = 32
+    checked_identical = 0
+    for seed in range(6):
+        buckets = rng.integers(0, n_buckets, size=n_f)
+        Xf = buckets.astype(np.float32).reshape(-1, 1)
+        # Strictly distinct positive-residual fractions per bucket so pinball splits separate all buckets cleanly
+        loc = (buckets.astype(np.float32) - (n_buckets - 1) * 0.5) * 0.25
+        yf = (loc + rng.normal(scale=2.0, size=n_f)).astype(np.float32)
+        wf = rng.uniform(0.1, 2.0, size=n_f).astype(np.float32)
+        # Mix heavy zero-weight rates (including leaves with 0, 1, 2, 3 active rows)
+        zero_prob = rng.uniform(0.2, 0.95, size=n_buckets)
+        wf[rng.random(n_f) < zero_prob[buckets]] = 0.0
+        for tree_mode in ("scalar", "vector_leaf"):
+            fp = {
+                "objective": "multi_quantile",
+                "quantile_alpha": [0.1, 0.5, 0.75, 0.95],
+                "boost_from_average": False,
+                "learning_rate": 1.0,
+                "num_leaves": n_buckets,
+                "min_data_in_leaf": 1,
+                "min_sum_hessian_in_leaf": 0.0,
+                "seed": seed,
+                "verbose": -1,
+            }
+            if tree_mode == "vector_leaf":
+                fp["tree_mode"] = "vector_leaf"
+            bc = flc.train({**fp, "device_type": "cpu"}, flc.Dataset(Xf, label=yf, weight=wf), num_boost_round=1)
+            bm = flc.train({**fp, "device_type": "metal"}, flc.Dataset(Xf, label=yf, weight=wf), num_boost_round=1)
+            X_probe = np.arange(n_buckets, dtype=np.float32).reshape(-1, 1)
+            # Every bucket that landed in an identical leaf on CPU and Metal must match to 1e-5
+            lc = bc.predict(X_probe, pred_leaf=True, device="cpu")
+            lm = bm.predict(X_probe, pred_leaf=True, device="metal")
+            if lc.ndim == 1:
+                lc_2d, lm_2d = lc[:, None], lm[:, None]
+            else:
+                lc_2d, lm_2d = lc, lm
+            # Compare buckets whose full-dataset leaf membership matches between CPU and Metal
+            lc_all = bc.predict(Xf, pred_leaf=True, device="cpu")
+            lm_all = bm.predict(Xf, pred_leaf=True, device="metal")
+            if lc_all.ndim == 1:
+                lc_all, lm_all = lc_all[:, None], lm_all[:, None]
+            pc = bc.predict(X_probe, device="cpu")
+            pm = bm.predict(X_probe, device="metal")
+            for t in range(lc_2d.shape[1]):
+                for b in range(n_buckets):
+                    mask_c = lc_all[:, t] == lc_2d[b, t]
+                    mask_m = lm_all[:, t] == lm_2d[b, t]
+                    if np.array_equal(mask_c, mask_m):
+                        checked_identical += 1
+                        if tree_mode == "vector_leaf":
+                            np.testing.assert_allclose(pm[b], pc[b], rtol=1e-5, atol=1e-5)
+                        else:
+                            np.testing.assert_allclose(pm[b, t], pc[b, t], rtol=1e-5, atol=1e-5)
+    assert checked_identical >= 200
+
+    # 2. Cox table cache isolation: train + valid >= 16384 rows evaluated every iter,
+    # followed by destroy + retrain on completely different survival times of the same size.
+    n_cox = 18000
+    Xc1 = rng.normal(size=(n_cox, 6)).astype(np.float32)
+    t1 = np.exp(0.5 * Xc1[:, 0] + rng.normal(scale=0.5, size=n_cox)).astype(np.float32) + 0.05
+    y1 = np.where(rng.random(n_cox) < 0.65, t1, -t1).astype(np.float32)
+    w1 = rng.uniform(0.5, 2.0, size=n_cox).astype(np.float32)
+
+    Xv = rng.normal(size=(n_cox, 6)).astype(np.float32)
+    tv = np.exp(0.5 * Xv[:, 0] + rng.normal(scale=0.5, size=n_cox)).astype(np.float32) + 0.05
+    yv = np.where(rng.random(n_cox) < 0.65, tv, -tv).astype(np.float32)
+
+    cox_p = {"objective": "survival_cox", "metric": ["cox_nll"], "num_leaves": 7, "seed": 42, "verbose": -1}
+    ec1, em1 = {}, {}
+    dc1 = flc.Dataset(Xc1, label=y1, weight=w1)
+    dv_c = flc.Dataset(Xv, label=yv, reference=dc1)
+    dm1 = flc.Dataset(Xc1, label=y1, weight=w1)
+    dv_m = flc.Dataset(Xv, label=yv, reference=dm1)
+    bc1 = flc.train(
+        {**cox_p, "device_type": "cpu"},
+        dc1,
+        num_boost_round=5,
+        valid_sets=[dc1, dv_c],
+        valid_names=["train", "valid"],
+        callbacks=[flc.record_evaluation(ec1)],
+    )
+    bm1 = flc.train(
+        {**cox_p, "device_type": "metal"},
+        dm1,
+        num_boost_round=5,
+        valid_sets=[dm1, dv_m],
+        valid_names=["train", "valid"],
+        callbacks=[flc.record_evaluation(em1)],
+    )
+    np.testing.assert_allclose(em1["train"]["cox_nll"], ec1["train"]["cox_nll"], rtol=5e-4, atol=5e-3)
+    np.testing.assert_allclose(em1["valid"]["cox_nll"], ec1["valid"]["cox_nll"], rtol=5e-4, atol=5e-3)
+    del bc1, bm1, dc1, dm1, dv_c, dv_m
+    gc.collect()
+
+    # Second Cox training with identical n_cox=18000 but inverted signal & different weights
+    Xc2 = rng.normal(size=(n_cox, 6)).astype(np.float32)
+    t2 = np.exp(-0.8 * Xc2[:, 1] + rng.normal(scale=0.4, size=n_cox)).astype(np.float32) + 0.05
+    y2 = np.where(rng.random(n_cox) < 0.75, t2, -t2).astype(np.float32)
+    w2 = rng.uniform(0.2, 3.0, size=n_cox).astype(np.float32)
+    ec2, em2 = {}, {}
+    dc2 = flc.Dataset(Xc2, label=y2, weight=w2)
+    dm2 = flc.Dataset(Xc2, label=y2, weight=w2)
+    bc2 = flc.train(
+        {**cox_p, "device_type": "cpu"},
+        dc2,
+        num_boost_round=4,
+        valid_sets=[dc2],
+        callbacks=[flc.record_evaluation(ec2)],
+    )
+    bm2 = flc.train(
+        {**cox_p, "device_type": "metal"},
+        dm2,
+        num_boost_round=4,
+        valid_sets=[dm2],
+        callbacks=[flc.record_evaluation(em2)],
+    )
+    np.testing.assert_allclose(em2["training"]["cox_nll"], ec2["training"]["cox_nll"], rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(
+        bm2.predict(Xc2[:500], device="metal"), bc2.predict(Xc2[:500], device="cpu"), rtol=1e-3, atol=1e-3
+    )
+
+    # 3. Zero-copy shared-buffer Langevin noise on non-page-multiple row count (> 65536)
+    n_lang = 70003
+    Xl = rng.normal(size=(n_lang, 6)).astype(np.float32)
+    yl = (1.5 * Xl[:, 0] - Xl[:, 1] + rng.normal(scale=0.3, size=n_lang)).astype(np.float32)
+    wl = rng.uniform(0.5, 1.5, size=n_lang).astype(np.float32)
+    wl[::17] = 0.0
+    for use_w in (False, True):
+        lp = {
+            "objective": "regression",
+            "langevin": True,
+            "diffusion_temperature": 5000.0,
+            "learning_rate": 0.1,
+            "num_leaves": 15,
+            "seed": 42,
+            "verbose": -1,
+        }
+        dl_c = flc.Dataset(Xl, label=yl, weight=wl if use_w else None)
+        dl_m = flc.Dataset(Xl, label=yl, weight=wl if use_w else None)
+        bc = flc.train({**lp, "device_type": "cpu"}, dl_c, num_boost_round=5)
+        bm = flc.train({**lp, "device_type": "metal"}, dl_m, num_boost_round=5)
+        np.testing.assert_allclose(
+            bm.predict(Xl[:500], device="metal"), bc.predict(Xl[:500], device="cpu"), rtol=2e-2, atol=2e-2
+        )
+
+    # 4. GOSS sampling + ResetTrainingData resize on Metal with shared gradient buffers
+    Xg = rng.normal(size=(6000, 8)).astype(np.float32)
+    yg = (2.0 * Xg[:, 0] - Xg[:, 1] + rng.normal(scale=0.3, size=6000)).astype(np.float32)
+    goss_p = {
+        "objective": "regression",
+        "data_sample_strategy": "goss",
+        "top_rate": 0.2,
+        "other_rate": 0.1,
+        "num_leaves": 15,
+        "seed": 42,
+        "verbose": -1,
+    }
+    ds_g_m = flc.Dataset(Xg, label=yg)
+    bc_g = flc.train({**goss_p, "device_type": "cpu"}, flc.Dataset(Xg, label=yg), num_boost_round=6)
+    bm_g = flc.train({**goss_p, "device_type": "metal"}, ds_g_m, num_boost_round=6, keep_training_booster=True)
+    np.testing.assert_allclose(
+        bm_g.predict(Xg[:500], device="metal"), bc_g.predict(Xg[:500], device="cpu"), rtol=3e-2, atol=3e-2
+    )
+    # Also verify ResetTrainingData onto a larger dataset resizes MetalSharedScoreBuffer cleanly
+    Xg2 = rng.normal(size=(9000, 8)).astype(np.float32)
+    yg2 = (2.0 * Xg2[:, 0] - Xg2[:, 1] + rng.normal(scale=0.3, size=9000)).astype(np.float32)
+    bm_g.update(train_set=flc.Dataset(Xg2, label=yg2, reference=ds_g_m).construct())
+    assert np.all(np.isfinite(bm_g.predict(Xg2[:200], device="metal")))
+
+    # 5. Concurrent Metal threads training & destroying Cox + Langevin boosters without deadlock
+    def _worker(idx: int) -> float:
+        if idx % 2 == 0:
+            ds_w = flc.Dataset(Xc2, label=y2, weight=w2)
+            b_w = flc.train({**cox_p, "device_type": "metal"}, ds_w, num_boost_round=2)
+            return float(np.mean(b_w.predict(Xc2[:64], device="metal")))
+        ds_w = flc.Dataset(Xl[:66000], label=yl[:66000])
+        b_w = flc.train(
+            {
+                "objective": "regression",
+                "langevin": True,
+                "diffusion_temperature": 5000.0,
+                "num_leaves": 7,
+                "device_type": "metal",
+                "seed": idx,
+                "verbose": -1,
+            },
+            ds_w,
+            num_boost_round=2,
+        )
+        return float(np.mean(b_w.predict(Xl[:64], device="metal")))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        outs = list(pool.map(_worker, range(6)))
+    assert all(np.isfinite(v) for v in outs)

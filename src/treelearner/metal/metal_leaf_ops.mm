@@ -870,12 +870,14 @@ kernel void leaf_radix_select_unweighted(
   }
 }
 
-// Weighted radix select (exact 64-bit fixed-point cumulative weight buckets, 3 KB TG mem).
+// Weighted radix select (exact 64-bit fixed-point cumulative weight buckets, ~9 KB TG mem).
 struct MetalWeightedSelectOut {
   ulong k1;        // max key strictly below k2 (or k2 if tied/first)
   ulong k2;        // first key where cumulative weight > threshold
   uint cnt_below;
   uint cnt_eq;
+  uint cnt_active;
+  uint pad0;
   float w_below_hi;
   float w_below_lo;
   float w_eq_hi;
@@ -895,7 +897,7 @@ kernel void leaf_radix_select_weighted(
   MetalQuantileJobDesc jd = jobs[job_id];
   if (jd.count == 0u) {
     if (tid == 0u) {
-      out_res[job_id] = {0ul, 0ul, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      out_res[job_id] = {0ul, 0ul, 0u, 0u, 0u, 0u, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     }
     return;
   }
@@ -908,6 +910,7 @@ kernel void leaf_radix_select_weighted(
   float max_w = 0.0f;
   for (uint j = tid; j < jd.count; j += 256u) {
     float w = ws[j];
+    if (jd.is_weighted == 2u && w <= 0.0f) continue;
     acc_w = dd_add(acc_w, dd_from_f(w));
     if (w > max_w) max_w = w;
   }
@@ -933,7 +936,9 @@ kernel void leaf_radix_select_weighted(
   // Quantize total threshold into uint64.
   ulong q_tot = 0ul;
   for (uint j = tid; j < jd.count; j += 256u) {
-    ulong qw = ulong(max(0.0f, rint(ws[j] * q_scale)));
+    float wv = ws[j];
+    if (jd.is_weighted == 2u && wv <= 0.0f) continue;
+    ulong qw = ulong(max(0.0f, rint(wv * q_scale)));
     q_tot += qw;
   }
   tg_max_below[tid] = q_tot;
@@ -994,11 +999,13 @@ kernel void leaf_radix_select_weighted(
   dd w_eq = {0.0f, 0.0f};
   uint c_bel = 0u;
   uint c_eq = 0u;
+  uint c_act = 0u;
   ulong max_bel = 0ul;
   bool has_bel = false;
   for (uint j = tid; j < jd.count; j += 256u) {
     float wv = ws[j];
     if (jd.is_weighted == 2u && wv <= 0.0f) continue;
+    ++c_act;
     ulong k = keys[j];
     if (k < prefix) {
       w_bel = dd_add(w_bel, dd_from_f(wv));
@@ -1015,11 +1022,13 @@ kernel void leaf_radix_select_weighted(
   dd tot_bel = tg_reduce_dd_256(w_bel, tid, sh_hi, sh_lo);
   dd tot_eq = tg_reduce_dd_256(w_eq, tid, sh_hi, sh_lo);
 
-  // Reduce c_bel, c_eq, and max_bel across 256 threads.
+  // Reduce c_bel, c_eq, c_act, and max_bel across 256 threads.
   threadgroup uint tg_cb[256];
   threadgroup uint tg_ce[256];
+  threadgroup uint tg_ca[256];
   tg_cb[tid] = c_bel;
   tg_ce[tid] = c_eq;
+  tg_ca[tid] = c_act;
   tg_max_below[tid] = has_bel ? max_bel : 0ul;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint off = 128u; off > 0u; off >>= 1) {
@@ -1031,6 +1040,7 @@ kernel void leaf_radix_select_weighted(
       }
       tg_cb[tid] += tg_cb[tid + off];
       tg_ce[tid] += tg_ce[tid + off];
+      tg_ca[tid] += tg_ca[tid + off];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -1040,6 +1050,8 @@ kernel void leaf_radix_select_weighted(
       prefix,
       tg_cb[0],
       tg_ce[0],
+      tg_ca[0],
+      0u,
       tot_bel.hi, tot_bel.lo,
       tot_eq.hi, tot_eq.lo,
       tot_w.hi, tot_w.lo
@@ -1250,6 +1262,8 @@ struct MetalWeightedSelectOutHost {
   uint64_t k2;
   uint32_t cnt_below;
   uint32_t cnt_eq;
+  uint32_t cnt_active;
+  uint32_t pad0;
   float w_below_hi;
   float w_below_lo;
   float w_eq_hi;
@@ -1257,6 +1271,8 @@ struct MetalWeightedSelectOutHost {
   float w_tot_hi;
   float w_tot_lo;
 };
+static_assert(sizeof(MetalWeightedSelectOutHost) == 56,
+              "MetalWeightedSelectOutHost layout must match MSL MetalWeightedSelectOut");
 
 void BuildPLBasisForFeature(const std::vector<int>& ancestors,
                             int cand_feat,
@@ -2425,13 +2441,14 @@ bool MetalLeafOps::RenewLeafQuantiles(const data_size_t* indices,
         const double w_eq = static_cast<double>(r.w_eq_hi) + static_cast<double>(r.w_eq_lo);
         const double thresh = w_tot * alpha_d;
         const double margin = 1e-5 * w_tot;
-        // Fast O(1) GPU acceptance only when strictly interior, untied, positive total weight,
-        // and safely away from exact CDF boundary where float32 alpha rounding could shift pos.
+        const uint32_t active_cnt = r.cnt_active;
+        // Fast O(1) GPU acceptance only when strictly interior among active rows, untied,
+        // positive total weight, and safely away from exact CDF boundary where float32 alpha
+        // rounding could shift pos.
         const bool fast_exact =
-            (cnt > 2u && r.cnt_eq == 1u && r.cnt_below > 0u &&
-             r.cnt_below + 1u < cnt && w_tot > 0.0 && alpha_d < 1.0 - 1e-6 &&
-             thresh > w_bel + margin && thresh < w_bel + w_eq - margin &&
-             (!filter_nonpositive_weights || r.cnt_below + 2u <= cnt));
+            (active_cnt > 2u && r.cnt_eq == 1u && r.cnt_below > 0u &&
+             r.cnt_below + 1u < active_cnt && w_tot > 0.0 && alpha_d < 1.0 - 1e-6 &&
+             thresh > w_bel + margin && thresh < w_bel + w_eq - margin);
         if (fast_exact) {
           const double v1 = SortableKeyToDouble(r.k1);
           const double v2 = SortableKeyToDouble(r.k2);
