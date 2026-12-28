@@ -282,10 +282,6 @@ class GBDT : public GBDTBase {
   void ResetTrainingData(const Dataset* train_data, const ObjectiveFunction* objective_function,
                          const std::vector<const Metric*>& training_metrics) override;
 
-  /*! \brief ResetTrainingData validated against an incoming config (used by Booster::ResetConfig before ResetConfig commits). */
-  void ResetTrainingDataForConfig(const Dataset* train_data, const ObjectiveFunction* objective_function,
-                                  const std::vector<const Metric*>& training_metrics, const Config* target_config);
-
   /*!
   * \brief Reset Boosting Config
   * \param gbdt_config Config for boosting

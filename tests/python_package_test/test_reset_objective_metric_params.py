@@ -5,6 +5,8 @@ built, and a reset rebuilt them only when it named ``objective``. A reset of onl
 ignored: training went on with the old value.
 """
 
+import os
+
 import numpy as np
 import pytest
 
@@ -111,3 +113,66 @@ def test_reset_metric_parameter_keeps_objective_state(objective):
         return booster.predict(x, raw_score=True)
 
     np.testing.assert_array_equal(boosted(reset=True), boosted(reset=False))
+
+
+# rf, dart and multi-GPU training have more to reset than GBDT: rf computes its gradients only here, so skipping its part
+# of the reset left the later trees on the old objective
+FOREST = {
+    "objective": "quantile",
+    "alpha": 0.5,
+    "bagging_freq": 1,
+    "bagging_fraction": 0.7,
+    "drop_rate": 0.5,
+    "skip_drop": 0.0,
+    "device_type": "cuda" if os.environ.get("TASK", "") == "cuda" else "cpu",
+    "quant_mode": "none",
+    "deterministic": True,
+    "cuda_plan": "auto,nonquant_deterministic:on",
+    "num_threads": 2,
+    "verbose": -1,
+}
+
+
+def _forest(params, resets=None, num_trees=9):
+    """Train with ``resets``, a map from the number of trees before a reset to its parameters."""
+    x, y, _ = _data()
+    booster = flc.Booster({**FOREST, **params}, flc.Dataset(x, y + 10))
+    for i in range(num_trees):
+        if resets and i in resets:
+            booster.reset_parameter(resets[i])
+        booster.update()
+    kept = booster._Booster__inner_predict(data_idx=0)
+    np.testing.assert_allclose(kept, booster.predict(x), rtol=1e-5, atol=1e-5)
+    return booster, x
+
+
+@pytest.mark.parametrize("boosting", ["gbdt", "rf", "dart"])
+def test_reset_before_the_first_tree_equals_a_new_booster(boosting):
+    changed, x = _forest({"boosting": boosting}, {0: {"alpha": 0.9}})
+    fresh, _ = _forest({"boosting": boosting, "alpha": 0.9})
+    np.testing.assert_array_equal(changed.predict(x), fresh.predict(x))
+
+
+def test_rf_trees_after_a_reset_use_the_new_objective():
+    """The trees of a forest do not depend on each other, so the later ones equal those of a forest with this alpha."""
+    params = {"boosting": "rf", "boost_from_average": False}
+    changed, x = _forest(params, {3: {"alpha": 0.9}})
+    for alpha, part in ((0.5, {"num_iteration": 3}), (0.9, {"start_iteration": 3, "num_iteration": 6})):
+        forest, _ = _forest({**params, "alpha": alpha})
+        np.testing.assert_allclose(changed.predict(x, **part), forest.predict(x, **part), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("boosting", ["gbdt", "rf", "dart"])
+def test_refused_reset_of_an_objective_parameter_changes_nothing(boosting):
+    params = {"boosting": boosting, "boost_from_average": False}
+    x, y, _ = _data()
+    boosters = [flc.Booster({**FOREST, **params}, flc.Dataset(x, y)) for _ in range(2)]
+    for i in range(8):
+        if i == 3:  # the wrong number of constraints is noticed only after the new objective is in place
+            with pytest.raises(flc.basic.FalcataError, match="monotone_constraints"):
+                boosters[0].reset_parameter({"alpha": 0.9, "monotone_constraints": [1]})
+        for booster in boosters:
+            booster.update()
+    # on CUDA dart starts with an empty cache of leaf values again, which rounds the kept scores differently
+    atol = 1e-12 if boosting == "dart" and FOREST["device_type"] == "cuda" else 0
+    np.testing.assert_allclose(boosters[0].predict(x), boosters[1].predict(x), rtol=0, atol=atol)
