@@ -132,11 +132,11 @@ class VectorHistogramBuilder {
     if (gathered_.size() < block_rows * static_cast<size_t>(width_)) {
       gathered_.resize(block_rows * static_cast<size_t>(width_));
     }
-    // features are the unit of work: threads beyond their number would only wait at the end of every block
-    const int team = static_cast<int64_t>(cnt) * num_features * width_ >= kMinParallelWork
-                         ? std::max(1, std::min(num_threads_, num_features))
-                         : 1;
-#pragma omp parallel num_threads(team) if (team > 1)
+    // The full team or none: another team size than the learner's other loops use would make libgomp end and restart
+    // threads at every split. One feature is one unit of work, for which a team would only wait.
+    const bool parallel [[maybe_unused]] = num_threads_ > 1 && num_features > 1 &&
+                                           static_cast<int64_t>(cnt) * num_features * width_ >= kMinParallelWork;
+#pragma omp parallel num_threads(num_threads_) if (parallel)
     {
       uint32_t bins[kBlockRows];
 #pragma omp for schedule(static)
