@@ -5247,7 +5247,7 @@ FALCATA_C_EXPORT int FLC_BoosterPredictPGBMForMat(BoosterHandle handle,
  * \param raw_score Non-zero for raw margin output (required for recursion), 0 for transformed response output
  * \param start_iteration First iteration (0-based)
  * \param num_iteration Number of iterations (<= 0 for all remaining iterations)
- * \param use_cuda 1 to run on GPU via ``CUDAPredictor``, 0 for CPU, -1 for automatic selection
+ * \param use_cuda 2 to run on Apple Metal, 1 to run on CUDA via ``CUDAPredictor``, 0 for CPU, -1 for automatic selection
  * \param parameter Optional prediction parameter string (e.g. ``num_threads``, ``gpu_device_id``)
  * \param out_capacity Capacity of ``out_result`` in doubles (must be >= ``num_grid_points * num_output``)
  * \param[out] out_len Number of doubles written to ``out_result`` (``num_grid_points * num_output``)
@@ -8711,7 +8711,7 @@ FALCATA_C_EXPORT int FLC_DecompressLosslessEncoding(const char* data,
  *
  * Built for gene regulatory network inference (GRNBoost2: ``boosting=gbdt``, GENIE3: ``boosting=rf``), where each of
  * thousands of genes is regressed on the same transcription factors. Splits are exact. Parameters (``key=value``):
- * ``boosting``, ``device_type`` (cpu, cuda), ``num_iterations``, ``learning_rate``, ``max_depth`` (1 to 4, gbdt only; rf
+ * ``boosting``, ``device_type`` (cpu, cuda, metal, auto), ``num_iterations``, ``learning_rate``, ``max_depth`` (1 to 4, gbdt only; rf
  * grows to purity), ``feature_fraction_bynode``, ``bagging_fraction`` (gbdt only; rf draws bootstrap samples),
  * ``oob_early_stopping_window`` (gbdt: stop a target when the mean out-of-bag improvement of its last trees is
  * negative; 0 disables), ``seed``, ``num_threads``, ``gpu_device_id``, ``max_concurrent_targets``
@@ -12228,7 +12228,7 @@ typedef void* RangerForestHandle;
  * \param respect_unordered_factors    Unordered categorical handling mode (0=ignore, 1=order, 2=partition)
  * \param seed                         Deterministic RNG seed
  * \param num_threads                  CPU OpenMP thread count (``<= 0`` for default)
- * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda
+ * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda, 3=metal
  * \param gpu_device_id                CUDA device ordinal
  * \param case_weights                 Optional non-negative row weights ``[n_rows]``
  * \param class_weights                Optional class weights ``[num_classes]``

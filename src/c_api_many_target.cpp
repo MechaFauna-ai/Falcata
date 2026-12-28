@@ -12,6 +12,12 @@
 
 #include "c_api_internal.hpp"
 #include "many_target/many_target.hpp"
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
+#ifdef USE_METAL
+#include "metal/metal_context.hpp"
+#endif
 
 namespace Common = Falcata::Common;
 using Falcata::Config;
@@ -116,11 +122,44 @@ int FLC_ManyTargetImportance(const float* features, int32_t num_rows, int32_t nu
 #else
     Log::Fatal("This Falcata build has no CUDA support");
 #endif
+  } else if (device == "metal") {
+#ifdef USE_METAL
+    (p.forest ? Falcata::many_target::ForestMetal : Falcata::many_target::BoostMetal)(x, y, p, out_importance,
+                                                                                      out_num_trees);
+#else
+    Log::Fatal("This Falcata build has no Metal support");
+#endif
+  } else if (device == "auto") {
+#ifdef USE_CUDA
+    int dev_count = 0;
+    const int64_t total_work = static_cast<int64_t>(num_rows) * static_cast<int64_t>(num_targets) *
+                               static_cast<int64_t>(p.num_repeats);
+    if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count > 0 && total_work >= 32768LL) {
+      (p.forest ? Falcata::many_target::ForestCUDA : Falcata::many_target::BoostCUDA)(x, y, p, out_importance,
+                                                                                      out_num_trees);
+    } else {
+      (p.forest ? Falcata::many_target::ForestCPU : Falcata::many_target::BoostCPU)(x, y, p, out_importance,
+                                                                                    out_num_trees);
+    }
+#elif defined(USE_METAL)
+    const int64_t total_work = static_cast<int64_t>(num_rows) * static_cast<int64_t>(num_targets) *
+                               static_cast<int64_t>(p.num_repeats);
+    if (Falcata::metal::HasMetalDevice() && total_work >= 32768LL) {
+      (p.forest ? Falcata::many_target::ForestMetal : Falcata::many_target::BoostMetal)(x, y, p, out_importance,
+                                                                                        out_num_trees);
+    } else {
+      (p.forest ? Falcata::many_target::ForestCPU : Falcata::many_target::BoostCPU)(x, y, p, out_importance,
+                                                                                    out_num_trees);
+    }
+#else
+    (p.forest ? Falcata::many_target::ForestCPU : Falcata::many_target::BoostCPU)(x, y, p, out_importance,
+                                                                                  out_num_trees);
+#endif
   } else if (device == "cpu") {
     (p.forest ? Falcata::many_target::ForestCPU : Falcata::many_target::BoostCPU)(x, y, p, out_importance,
                                                                                   out_num_trees);
   } else {
-    Log::Fatal("device_type must be cpu or cuda, got %s", device.c_str());
+    Log::Fatal("device_type must be cpu, cuda, metal, or auto, got %s", device.c_str());
   }
   API_END();
 }

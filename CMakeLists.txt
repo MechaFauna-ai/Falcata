@@ -1046,6 +1046,7 @@ set(
       src/treelearner/metal/metal_oblivious_tree.mm
       src/boosting/metal/metal_boosting_ops.mm
       src/boosting/metal/metal_predictor.mm
+      src/boosting/metal/metal_predictor_pdp.mm
       src/boosting/metal/metal_vector_predictor.mm
       src/boosting/metal/metal_ensemble_aggregate.mm
       src/isolation/metal/metal_isolation_forest.mm
@@ -1055,6 +1056,8 @@ set(
       src/catset/metal/metal_catset_forest.mm
       src/io/metal/metal_oblique_transform.mm
       src/fit_many/metal/metal_fit_many.mm
+      src/many_target/metal/metal_many_target.mm
+      src/ranger/metal/metal_ranger_forest.mm
 )
 
 if(USE_METAL)

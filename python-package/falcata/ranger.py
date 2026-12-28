@@ -58,6 +58,7 @@ _DEVICE_MAP = {
     "cpu": 1,
     "cuda": 2,
     "gpu": 2,
+    "metal": 3,
 }
 
 
