@@ -13253,12 +13253,19 @@ FALCATA_C_EXPORT int FLC_RangerForestFit(
     RangerForestHandle* out_handle);
 
 /*!
- * \brief ``FLC_RangerForestFit`` with a minimum child size and sample weights, both for ``split_rule`` 7 (geurts).
+ * \brief ``FLC_RangerForestFit`` with scikit-learn's rules, a minimum child size and sample weights.
  *
  * ``split_rule`` 7 grows Extra-Trees as published by Geurts et al. (2006) and implemented by scikit-learn: each of
  * the ``mtry`` candidates gets one threshold, uniform between the feature's smallest and largest value in the node;
  * features are redrawn while all candidates are constant in the node; a split needs no gain; there is no depth cap.
  * ``min_node_size`` is then the smallest node that is split. The CPU and CUDA models are the same.
+ *
+ * ``sklearn_rules`` applies scikit-learn's rules for splitting a node to the other split rules, which find the best
+ * threshold: more features are drawn while all drawn ones are constant in the node; the impurity rules (variance, gini,
+ * extratrees, hellinger) need no gain; ``min_node_size`` is the smallest node that is split, in distinct rows; there is
+ * no depth cap; a threshold lies halfway to the next bin with rows of the node; a missing value goes to the child with
+ * more rows if the node had none in training; a class weight of 0 leaves the rows of the class out; the normalized
+ * importances are averaged over the trees.
  *
  * \param x                            Row-major float32 feature matrix ``[n_rows, n_features]``
  * \param y                            Target array ``[n_rows]`` (class indices for classification)
@@ -13270,9 +13277,10 @@ FALCATA_C_EXPORT int FLC_RangerForestFit(
  * \param num_trees                    Number of trees in the forest
  * \param mtry                         Candidate features sampled per split
  * \param min_node_size                Minimum samples required in a split node
- * \param min_bucket                   Minimum training rows in each child (geurts only)
- * \param min_weight_fraction          Minimum share of the tree's total weight in each child, in [0, 0.5] (geurts only)
- * \param num_draws                    Rows drawn per tree when ``replace`` is set; 0 to use ``sample_fraction`` of the rows with a positive weight (geurts only)
+ * \param min_bucket                   Minimum training rows in each child (geurts or ``sklearn_rules``)
+ * \param min_weight_fraction          Minimum share of the tree's total weight in each child, in [0, 0.5] (geurts or ``sklearn_rules``)
+ * \param num_draws                    Rows drawn per tree when ``replace`` is set; 0 to use ``sample_fraction`` of the rows with a positive weight (geurts or ``sklearn_rules``)
+ * \param sklearn_rules                Non-zero for scikit-learn's rules, 0 for those of ranger, which cap the depth at 32
  * \param max_depth                    Maximum tree depth (0 for unlimited)
  * \param max_bin                      Maximum histogram bins per continuous feature
  * \param replace                      Non-zero to sample with replacement
@@ -13292,9 +13300,9 @@ FALCATA_C_EXPORT int FLC_RangerForestFit(
  * \param device_type                  Execution device: 0=auto, 1=cpu, 2=cuda
  * \param gpu_device_id                CUDA device ordinal
  * \param case_weights                 Optional row probabilities of being drawn into a tree ``[n_rows]``
- * \param sample_weights               Optional weights in the split score and leaf values ``[n_rows]``; 0 leaves a row out
+ * \param sample_weights               Optional weights in the split score and leaf values ``[n_rows]``; 0 leaves a row out (geurts only)
  * \param class_weights                Optional class weights ``[num_classes]``
- * \param per_class_sample_frac        Optional per-class sample fractions ``[num_classes]``
+ * \param per_class_sample_frac        Optional per-class sample fractions ``[num_classes]``; not with ``sklearn_rules``
  * \param split_select_weights         Optional feature sampling weights (``[n_features]`` or ``[num_trees, n_features]``)
  * \param split_select_weights_per_tree Non-zero if ``split_select_weights`` is per-tree
  * \param always_split_vars            Optional feature indices always considered at every split
@@ -13317,6 +13325,7 @@ FALCATA_C_EXPORT int FLC_RangerForestFitEx(
     int32_t min_bucket,
     double min_weight_fraction,
     int32_t num_draws,
+    int32_t sklearn_rules,
     int32_t max_depth,
     int32_t max_bin,
     int32_t replace,

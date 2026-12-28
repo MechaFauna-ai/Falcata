@@ -36,6 +36,7 @@ int FLC_RangerForestFitEx(
     int32_t min_bucket,
     double min_weight_fraction,
     int32_t num_draws,
+    int32_t sklearn_rules,
     int32_t max_depth,
     int32_t max_bin,
     int32_t replace,
@@ -77,6 +78,7 @@ int FLC_RangerForestFitEx(
   p.min_bucket = min_bucket;
   p.min_weight_fraction = min_weight_fraction;
   p.num_draws = num_draws;
+  p.sklearn_rules = sklearn_rules;
   p.max_depth = max_depth;
   p.max_bin = max_bin;
   p.replace = replace;
@@ -157,8 +159,9 @@ int FLC_RangerForestFit(
     RangerForestHandle* out_handle) {
   return FLC_RangerForestFitEx(
       x, y, n_rows, n_features, num_classes, task_type, split_rule, num_trees, mtry, min_node_size,
-      /*min_bucket=*/1, /*min_weight_fraction=*/0.0, /*num_draws=*/0, max_depth, max_bin, replace, sample_fraction, num_random_splits, alpha, minprop,
-      importance_mode, scale_permutation_importance, local_importance, quantreg, keep_inbag, holdout,
+      /*min_bucket=*/1, /*min_weight_fraction=*/0.0, /*num_draws=*/0,
+      /*sklearn_rules=*/0, max_depth, max_bin, replace, sample_fraction, num_random_splits, alpha, minprop, importance_mode,
+      scale_permutation_importance, local_importance, quantreg, keep_inbag, holdout,
       respect_unordered_factors, seed, num_threads, device_type, gpu_device_id, case_weights,
       /*sample_weights=*/nullptr, class_weights, per_class_sample_frac, split_select_weights,
       split_select_weights_per_tree, always_split_vars, n_always_split, is_categorical, out_handle);

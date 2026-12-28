@@ -162,7 +162,9 @@ def test_metal_ranger_regression_split_rules_and_determinism(split_rule):
     kw = {
         "n_estimators": 80,
         "max_depth": 6,
-        "min_samples_leaf": 8,
+        "min_samples_split": 8,
+        "rules": "ranger",
+        "max_features": "sqrt",
         "split_rule": split_rule,
         "importance": "impurity_corrected" if split_rule == "variance" else "impurity",
         "quantreg": (split_rule == "variance"),
@@ -207,7 +209,9 @@ def test_metal_ranger_classification_and_unordered_factors(n_classes, split_rule
     kw = {
         "n_estimators": 80,
         "max_depth": 6,
-        "min_samples_leaf": 5,
+        "min_samples_split": 5,
+        "rules": "ranger",
+        "max_features": "sqrt",
         "split_rule": split_rule,
         "importance": "impurity",
         "respect_unordered_factors": "order",
@@ -244,7 +248,8 @@ def test_metal_ranger_full_mtry_tight_parity(split_rule):
         kw = {
             "n_estimators": 24,
             "max_depth": 5,
-            "min_samples_leaf": 6,
+            "min_samples_split": 6,
+            "rules": "ranger",
             "max_features": 1.0,
             "split_rule": split_rule,
             "random_state": 123,
@@ -258,7 +263,8 @@ def test_metal_ranger_full_mtry_tight_parity(split_rule):
         kw = {
             "n_estimators": 24,
             "max_depth": 5,
-            "min_samples_leaf": 6,
+            "min_samples_split": 6,
+            "rules": "ranger",
             "max_features": 1.0,
             "split_rule": split_rule,
             "random_state": 123,
@@ -411,7 +417,8 @@ def test_metal_ranger_large_offset_constant_small_scale_and_boundaries():
 
     # Large target offset (1e4 +/- 2): must not suffer float32 cancellation.
     y_off = (1e4 + sig).astype(np.float32)
-    kw = {"n_estimators": 20, "max_depth": 5, "max_features": 1.0, "random_state": 7}
+    kw = {"n_estimators": 20, "max_depth": 5, "max_features": 1.0, "random_state": 7, "rules": "ranger"}
+    kw["min_samples_split"] = 5
     pm = flc.FalcataRandomForestRegressor(**kw, device="metal").fit(X, y_off).predict(X[:64])
     pc = flc.FalcataRandomForestRegressor(**kw, device="cpu").fit(X, y_off).predict(X[:64])
     assert float(np.corrcoef(pm, pc)[0, 1]) > 0.995
@@ -422,13 +429,14 @@ def test_metal_ranger_large_offset_constant_small_scale_and_boundaries():
     p_const = flc.FalcataRandomForestRegressor(**kw, device="metal").fit(X, y_const).predict(X[:32])
     np.testing.assert_allclose(p_const, 1e4, rtol=1e-6, atol=1e-4)
 
-    # Tiny-scale target (+/- 5e-6) + inclusive min_node_size boundary (8 rows, min_samples_leaf=8, no bootstrap).
+    # Tiny-scale target (+/- 5e-6) + inclusive min_node_size boundary (8 rows, min_samples_split=8, no bootstrap).
     X_tiny = np.array([[float(i // 4), float(i % 4)] for i in range(8)], dtype=np.float32)
     y_tiny = np.array([-5e-6] * 4 + [5e-6] * 4, dtype=np.float32)
     kw_tiny = {
         "n_estimators": 4,
         "max_depth": 3,
-        "min_samples_leaf": 8,
+        "min_samples_split": 8,
+        "rules": "ranger",
         "max_features": 1.0,
         "bootstrap": False,
         "max_samples": 1.0,
@@ -443,6 +451,8 @@ def test_metal_ranger_large_offset_constant_small_scale_and_boundaries():
     kw_ms = {
         "n_estimators": 8,
         "max_depth": 4,
+        "min_samples_split": 5,
+        "rules": "ranger",
         "split_rule": "maxstat",
         "alpha": 0.0,
         "max_features": 1.0,
@@ -457,7 +467,7 @@ def test_metal_ranger_large_offset_constant_small_scale_and_boundaries():
     X_hi = rng.standard_normal((280, 6)).astype(np.float32)
     y_hi = (np.arange(280) % n_cls).astype(np.int32)
     m_hi = flc.FalcataRandomForestClassifier(
-        n_estimators=8, max_depth=4, min_samples_leaf=2, random_state=5, device="metal"
+        n_estimators=8, max_depth=4, min_samples_split=2, rules="ranger", random_state=5, device="metal"
     ).fit(X_hi, y_hi)
     p_hi = m_hi.predict_proba(X_hi[:16])
     assert p_hi.shape == (16, n_cls)

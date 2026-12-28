@@ -1856,6 +1856,9 @@ std::unique_ptr<RangerForestModel> FitRangerForestMetal(const RangerFitInput& in
       params.num_draws != 0 || input.sample_weights != nullptr) {
     Log::Fatal("min_bucket, min_weight_fraction, num_draws and sample_weights need split_rule=geurts.");
   }
+  if (params.sklearn_rules != 0) {
+    Log::Fatal("FitRangerForestMetal does not support sklearn_rules.");
+  }
   auto& ctx = metal::MetalContext::Instance();
   if (!ctx.IsAvailable()) {
     Log::Fatal("FitRangerForestMetal: no usable Apple Metal GPU device found.");

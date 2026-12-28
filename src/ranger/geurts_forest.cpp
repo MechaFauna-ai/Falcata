@@ -24,6 +24,9 @@ GeurtsData PrepareGeurts(const RangerFitInput& input, const RangerParams& params
   if (input.x == nullptr || input.y == nullptr || input.n_rows <= 0 || input.n_features <= 0) {
     Log::Fatal("split_rule=geurts: x, y must be non-null and n_rows, n_features > 0.");
   }
+  if (params.sklearn_rules != 0 && input.per_class_sample_frac != nullptr) {
+    Log::Fatal("FitRangerForest: a sample fraction per class cannot be combined with sklearn_rules.");
+  }
   if (params.importance_mode == kRangerImpImpurityCorrected) {
     Log::Fatal("split_rule=geurts does not support importance=impurity_corrected.");
   }
@@ -255,23 +258,11 @@ void FinishGeurtsModel(const RangerFitInput& input, const RangerParams& params, 
   model->importance_normalized.assign(p, 0.0);
   if (params.importance_mode == kRangerImpImpurity) {
     const double scale = data.y_scale * data.y_scale * data.weight_scale / (data.unit * static_cast<double>(n_trees));
-    // As in scikit-learn, the normalized importances are those of each tree, averaged: every tree counts the same.
-    double total = 0.0;
-    for (size_t t = 0; t < n_trees; ++t) {
-      double tree_total = 0.0;
-      for (size_t f = 0; f < p; ++f) tree_total += tree_importance[t][f];
-      for (size_t f = 0; f < p; ++f) {
-        model->importance_raw[f] += tree_importance[t][f];
-        if (tree_total > 0.0) model->importance_normalized[f] += tree_importance[t][f] / tree_total;
-      }
-    }
     for (size_t f = 0; f < p; ++f) {
+      for (size_t t = 0; t < n_trees; ++t) model->importance_raw[f] += tree_importance[t][f];
       model->importance_raw[f] *= scale;
-      total += model->importance_normalized[f];
     }
-    if (total > 0.0) {
-      for (size_t f = 0; f < p; ++f) model->importance_normalized[f] /= total;
-    }
+    AverageTreeImportances(tree_importance, &model->importance_normalized);
   }
   if (!data.sampled && (params.holdout != 0 || params.keep_inbag != 0)) {
     inbag_all.assign(n * n_trees, 0u);

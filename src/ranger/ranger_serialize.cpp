@@ -107,6 +107,7 @@ void VisitModel(Archive* a, Model* m) {
   a->Scalar(p->num_trees);
   a->Scalar(p->mtry);
   a->Scalar(p->min_node_size);
+  a->Scalar(p->sklearn_rules);
   a->Scalar(p->min_bucket);
   a->Scalar(p->min_weight_fraction);
   a->Scalar(p->num_draws);

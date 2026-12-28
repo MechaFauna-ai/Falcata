@@ -54,6 +54,20 @@ RF_HD double RFUint32ToUniform01(uint32_t u) {
   return (static_cast<double>(u) + 0.5) * (1.0 / 4294967296.0);
 }
 
+// A split must score higher than this. With scikit-learn's rules, the impurity splits need no gain. Hellinger scores
+// are not negative; -1 stands for a node without two classes.
+RF_HD double RFMinSplitScore(int32_t split_rule, bool sklearn_rules) {
+  const bool impurity = split_rule == kRangerSplitVariance || split_rule == kRangerSplitGini ||
+                        split_rule == kRangerSplitExtraTrees || split_rule == kRangerSplitHellinger;
+  if (!sklearn_rules || !impurity) return 1e-12;
+  return split_rule == kRangerSplitHellinger ? -0.5 : -1e300;
+}
+
+// Smallest weight of a child. The slack keeps a child that holds exactly the fraction from failing by rounding.
+RF_HD double RFMinChildWeight(double fraction, double tree_weight) {
+  return fraction * tree_weight * (1.0 - 1e-9);
+}
+
 // ---------------------------------------------------------------------------
 // Zero-copy cycle-walking 4-round Feistel bijection over [0, n)
 // Used for zero-memory AIR (Nembrini et al. 2018) shadow feature permutations.
