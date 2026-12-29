@@ -545,17 +545,18 @@ inline void FindBestSplitForFeature(
   const bool quantized_int_hess = quant_hess_scale > 0.0;
   const double hess_scale = quantized_int_hess ? quant_hess_scale : 1.0;
   const double parent_hess_scaled = parent_hess_raw * hess_scale;
-  const double sum_hessians = parent_hess_scaled + 2.0 * static_cast<double>(kEpsilon);
+  const double eps = static_cast<double>(kEpsilon);
+  const double sum_hessians = parent_hess_scaled + 2.0 * eps;
+  const double cnt_denom = (parent_hess_scaled > eps) ? parent_hess_scaled : sum_hessians;
   const double cnt_factor_units = quantized_int_hess
       ? (parent_hess_raw > 0.0 ? static_cast<double>(num_data) / parent_hess_raw : 0.0)
-      : (static_cast<double>(num_data) / sum_hessians);
+      : (static_cast<double>(num_data) / cnt_denom);
   const auto bin_count = [cnt_factor_units](double h_units) -> data_size_t {
     return static_cast<data_size_t>(Common::RoundInt(h_units * cnt_factor_units));
   };
   const data_size_t min_data_in_leaf = config->min_data_in_leaf;
   const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
   const double lambda_l2 = config->lambda_l2 + extra_l2;
-  const double eps = static_cast<double>(kEpsilon);
   const double feature_penalty =
       (!config->feature_contri.empty() &&
        static_cast<size_t>(out->real_feature) < config->feature_contri.size())
@@ -604,7 +605,7 @@ inline void FindBestSplitForFeature(
         const double lh = lh_units * hess_scale;
         const data_size_t lc = bin_count(lh_units);
         const double rh_units = std::max(0.0, parent_hess_raw - lh_units);
-        const data_size_t rc = quantized_int_hess ? (num_data - lc) : bin_count(sum_hessians - lh);
+        const data_size_t rc = num_data - lc;
         out->gain = (best_gain - min_gain_shift) * feature_penalty;
         out->is_categorical = true;
         out->is_one_hot = true;
@@ -680,7 +681,6 @@ inline void FindBestSplitForFeature(
     for (int dir = 0; dir < 2; ++dir) {
       double sum_lh = eps;
       double sum_lh_units = 0.0;
-      data_size_t lc = 0;
       data_size_t last_accepted_lc = 0;
       for (int k = 0; k < K; ++k) {
         left_g[k] = 0.0;
@@ -692,7 +692,7 @@ inline void FindBestSplitForFeature(
         const double h_units = row[0];
         sum_lh_units += h_units;
         sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + h_units);
-        lc += bin_count(h_units);
+        const data_size_t lc = bin_count(sum_lh_units);
         for (int k = 0; k < K; ++k) {
           left_g[k] += row[1 + k];
         }
@@ -778,7 +778,6 @@ inline void FindBestSplitForFeature(
   auto run_forward = [&](bool default_left, bool skip_default_bin) {
     double sum_lh = eps;
     double sum_lh_units = 0.0;
-    data_size_t lc = 0;
     double lg[16];
     for (int k = 0; k < K; ++k) {
       lg[k] = 0.0;
@@ -791,7 +790,7 @@ inline void FindBestSplitForFeature(
       const double h_units = row[0];
       sum_lh_units += h_units;
       sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + h_units);
-      lc += bin_count(h_units);
+      const data_size_t lc = bin_count(sum_lh_units);
       for (int k = 0; k < K; ++k) {
         lg[k] += row[1 + k];
       }
@@ -834,7 +833,6 @@ inline void FindBestSplitForFeature(
   auto run_reverse = [&](bool default_left, bool skip_default_bin, bool na_as_missing) {
     double sum_rh = eps;
     double sum_rh_units = 0.0;
-    data_size_t rc = 0;
     double rg[16];
     for (int k = 0; k < K; ++k) {
       rg[k] = 0.0;
@@ -848,7 +846,7 @@ inline void FindBestSplitForFeature(
       const double h_units = row[0];
       sum_rh_units += h_units;
       sum_rh = quantized_int_hess ? (sum_rh_units * hess_scale + eps) : (sum_rh + h_units);
-      rc += bin_count(h_units);
+      const data_size_t rc = bin_count(sum_rh_units);
       for (int k = 0; k < K; ++k) {
         rg[k] += row[1 + k];
       }

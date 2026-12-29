@@ -39,18 +39,26 @@ namespace Falcata {
 // min_data_per_group` is a different rule and picked a different categorical
 // split than CPU whenever min_data_per_group landed near the per-category counts.
 //
+// Strip the 2 * kEpsilon padding added to sum_hessians only when it was not absorbed by
+// IEEE-754 rounding (so exact powers of 2 >= 32 do not drop 1 ULP).
+__device__ __forceinline__ double CUDAUnpadParentHessian(const double padded_sum_hessians) {
+  return ((padded_sum_hessians + 2.0 * kEpsilon) != padded_sum_hessians)
+             ? (padded_sum_hessians - 2.0 * kEpsilon)
+             : padded_sum_hessians;
+}
+
+// Denominator for round-once split count estimation: keep the 2 * kEpsilon floor when the
+// true parent Hessian is <= kEpsilon, otherwise use the unpadded parent Hessian.
+__device__ __forceinline__ double CUDACountDenominator(const double padded_sum_hessians) {
+  return (padded_sum_hessians > 3.0 * kEpsilon) ? CUDAUnpadParentHessian(padded_sum_hessians)
+                                                : padded_sum_hessians;
+}
+
 // Preconditions, each matching the CPU scan exactly:
-//  * `sum_left_hessian_prefix` is the inclusive prefix sum of the sorted
-//    per-category hessians with kEpsilon folded into element 0 -- CPU starts
-//    `sum_left_hessian = kEpsilon`. Both call sites satisfy this by construction:
-//    they add kEpsilon to the first entry before the prefix scan and hand this
-//    routine the very same prefix buffer the gain computation reads.
-//  * Residual count-rounding caveat: CPU accumulates left_count as the sum of
-//    per-category roundings (`left_count += RoundInt(hess * cnt_factor)`), while
-//    here -- as everywhere else in the CUDA finder -- left_count is the rounding
-//    of the summed hessian (`RoundInt(sum_left_hessian * cnt_factor)`). The two
-//    agree for unit-hessian objectives and can differ by a category otherwise.
-//    This is pre-existing CUDA behaviour, not introduced by the group check.
+//  * `sum_left_hessian_prefix` holds `raw_prefix + kEpsilon` for each threshold,
+//    matching CPU's `sum_left_hessian = sum_left_hessian_raw + kEpsilon`.
+//  * Both CPU and CUDA compute `left_count` by rounding the cumulative unseeded
+//    raw hessian once (`RoundInt(raw_prefix * cnt_factor)`).
 template <typename PREFIX_PTR_T>
 __device__ __forceinline__ bool SequentialCategoricalGroupAccepted(
   const PREFIX_PTR_T sum_left_hessian_prefix,

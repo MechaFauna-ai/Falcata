@@ -255,10 +255,12 @@ Tree* LinearTreeLearner<TREE_LEARNER_TYPE>::Train(const score_t* gradients, cons
   GetLeafMap(tree_ptr);
 
   const bool skip_first_linear = is_first_tree && !this->config_->linear_split_gain;
+  // Fit linear leaves on the original unquantized gradients and hessians (matching CUDA and Metal):
+  // BeforeTrain() redirects this->gradients_/this->hessians_ to quantized buffers for histogram split finding.
   if (has_nan) {
-    CalculateLinear<true>(tree_ptr, false, this->gradients_, this->hessians_, skip_first_linear);
+    CalculateLinear<true>(tree_ptr, false, gradients, hessians, skip_first_linear);
   } else {
-    CalculateLinear<false>(tree_ptr, false, this->gradients_, this->hessians_, skip_first_linear);
+    CalculateLinear<false>(tree_ptr, false, gradients, hessians, skip_first_linear);
   }
 
   Log::Debug("Trained a tree with leaves = %d and depth = %d", tree->num_leaves(), cur_depth);
@@ -529,10 +531,11 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
     AccumulateRowNormalEq(num_feat + 1, g_d, h_d, curr_row, leaf_xtg, leaf_xthx);
   };
 
+  const int min_data_in_leaf = is_refit ? 0 : this->config_->min_data_in_leaf;
   double tree_mean_h = 0.0;
   auto solve_leaf = [&](int leaf_num, int total_nonzero, const double* leaf_xtg, const double* leaf_xthx) {
     const int num_feat = leaf_meta_ptr[leaf_num].num_feat;
-    if (total_nonzero < num_feat + 1) {
+    if (total_nonzero < std::max(num_feat + 1, min_data_in_leaf)) {
       if (is_refit) {
         LinearLeafSolver::StoreRefitConstant(
             tree, leaf_num, leaf_features_[leaf_num], this->train_data_, decay_rate, shrinkage);
@@ -663,7 +666,7 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
         }
         const LeafMeta& meta = leaf_meta_ptr[leaf_num];
         const int num_feat = meta.num_feat;
-        if (total_nonzero < num_feat + 1) {
+        if (total_nonzero < std::max(num_feat + 1, min_data_in_leaf)) {
           solve_leaf(leaf_num, total_nonzero, nullptr, nullptr);
         } else {
           const size_t offset = meta.buf_offset;

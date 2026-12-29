@@ -138,7 +138,9 @@ def test_survival_cox_default_auto_step_limit_vs_uncapped():
         num_boost_round=1,
     )
     np.testing.assert_allclose(np.log(m_auto.predict(X))[0], 1.0, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(np.log(m_uncapped.predict(X))[0], 4.0, rtol=1e-5, atol=1e-5)
+    # With round-once count estimation, splitting row 0 alone (h=3/16 vs mean 23/48) estimates 0 rows
+    # on the left (< min_data_in_leaf=1), so the tree splits {0,1} vs {2,3} with exact Newton step 84/43.
+    np.testing.assert_allclose(np.log(m_uncapped.predict(X))[0], 84.0 / 43.0, rtol=1e-5, atol=1e-5)
 
 
 def test_survival_cox_linear_split_gain_stable():

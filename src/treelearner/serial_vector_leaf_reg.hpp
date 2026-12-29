@@ -116,9 +116,10 @@ inline void FindBestSplitForFeatureReg(
   // With quantized gradients, feat_hist[][0] and parent_hess_raw hold exact integer quantized
   // Hessian sums (matching CUDA), so bin counts are computed from exact integer ratios without
   // float32 dequantization rounding noise at .5 tie-breaking boundaries.
+  const double cnt_denom = (parent_hess_scaled > eps) ? parent_hess_scaled : sum_hessians;
   const double cnt_factor_units = quantized_int_hess
       ? (parent_hess_raw > 0.0 ? static_cast<double>(num_data) / parent_hess_raw : 0.0)
-      : (static_cast<double>(num_data) / sum_hessians);
+      : (static_cast<double>(num_data) / cnt_denom);
   const data_size_t min_data_in_leaf = config->min_data_in_leaf;
   const double min_sum_hessian_in_leaf = config->min_sum_hessian_in_leaf;
   const double lambda_l2 = config->lambda_l2 + extra_l2;
@@ -259,7 +260,6 @@ inline void FindBestSplitForFeatureReg(
       auto subset = subset_of(trial);
       double sum_lh = eps;
       double sum_lh_units = 0.0;
-      data_size_t lc = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       for (int i = 0; !subset.Done(); ++i) {
         if (!subset.Take()) {
@@ -268,11 +268,11 @@ inline void FindBestSplitForFeatureReg(
         const double* row = bin_row(candidates[static_cast<size_t>(i)]);
         sum_lh_units += row[0];
         sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + row[0]);
-        lc += bin_count(row[0]);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
         }
       }
+      const data_size_t lc = bin_count(sum_lh_units);
       const double sum_rh = sum_hessians - sum_lh;
       if (lc < min_count || num_data - lc < min_count || sum_lh < min_sum_hessian_in_leaf ||
           sum_rh < min_sum_hessian_in_leaf) {
@@ -341,14 +341,13 @@ inline void FindBestSplitForFeatureReg(
     for (int dir = 0; dir < 2; ++dir) {
       double sum_lh = eps;
       double sum_lh_units = 0.0;
-      data_size_t lc = 0;
       data_size_t last_accepted_lc = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       for (int j = 0; j < num_thresholds; ++j) {
         const double* row = bin_row(sorted_bin(dir, j));
         sum_lh_units += row[0];
         sum_lh = quantized_int_hess ? (sum_lh_units * hess_scale + eps) : (sum_lh + row[0]);
-        lc += bin_count(row[0]);
+        const data_size_t lc = bin_count(sum_lh_units);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
         }
@@ -417,7 +416,7 @@ inline void FindBestSplitForFeatureReg(
       const double left_units = missing_left ? (left_observed_units + missing_row[0]) : left_observed_units;
       const double left_hess = left_units * hess_scale + eps;
       const double right_hess = sum_hessians - left_hess;
-      const data_size_t left_count = quantized_int_hess ? bin_count(left_units) : bin_count(left_hess);
+      const data_size_t left_count = bin_count(left_units);
       if (left_count < min_data_in_leaf || num_data - left_count < min_data_in_leaf ||
           left_hess < min_sum_hessian_in_leaf || right_hess < min_sum_hessian_in_leaf) {
         continue;
@@ -441,7 +440,6 @@ inline void FindBestSplitForFeatureReg(
     const auto scan = [&](bool reverse, bool skip_default_bin, bool skip_nan_bin) {
       double side_hess = eps;
       double side_units = 0.0;
-      data_size_t count = 0;
       std::fill(side_grad.begin(), side_grad.end(), 0.0);
       const int begin = reverse ? num_bin - 1 - (skip_nan_bin ? 1 : 0) : 0;
       const int end = reverse ? 0 : num_bin - 1;
@@ -453,7 +451,7 @@ inline void FindBestSplitForFeatureReg(
         const double* row = bin_row(b);
         side_units += row[0];
         side_hess = quantized_int_hess ? (side_units * hess_scale + eps) : (side_hess + row[0]);
-        count += bin_count(row[0]);
+        const data_size_t count = bin_count(side_units);
         for (int p = 0; p < num_planes; ++p) {
           side_grad[static_cast<size_t>(p)] += row[1 + p];
         }

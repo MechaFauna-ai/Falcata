@@ -15476,11 +15476,12 @@ void CUDASingleGPUTreeLearner::CalculateLinearCUDA(
   }
   const double tree_mean_h = LinearLeafSolver::ComputeTreeMeanHessian(
       num_leaves, leaf_h_vec.data(), leaf_c_vec.data());
+  const int min_data_in_leaf = config_->min_data_in_leaf;
   for (int leaf = 0; leaf < num_leaves; ++leaf) {
     const int num_feat = host_num_feat[leaf];
     const int complete_rows = leaf_c_vec[static_cast<size_t>(leaf)];
-    if (complete_rows < num_feat + 1) {
-      // degenerate leaf: constant model (matches CPU non-refit branch)
+    if (complete_rows < std::max(num_feat + 1, min_data_in_leaf)) {
+      // degenerate or under-populated leaf: constant model (matches CPU non-refit branch)
       tree->SetLeafConst(leaf, tree->LeafOutput(leaf));
       continue;
     }

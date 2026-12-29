@@ -242,7 +242,8 @@ __global__ void __launch_bounds__(64) FindBestSplitsForLevelThreadKernel(
         sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
         max_delta_step, num_data, parent_output);
     s_min_gain_shift = parent_gain + min_gain_to_split;
-    s_cnt_factor = num_data / sum_hessians;
+    const double cnt_denom = CUDACountDenominator(sum_hessians);
+    s_cnt_factor = num_data / cnt_denom;
   }
   __syncthreads();
 

@@ -755,8 +755,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
   if (reverse) {
     if (num_bin >= 2u) {
       double acc_grad = 0.0;
-      double acc_hess = kEpsilon;
-      data_size_t acc_cnt = 0;
+      double acc_hess_raw = 0.0;
       bool prev_evaluated = false;
       const uint32_t start_pos = na_as_missing ? 1u : 0u;
       const uint32_t end_pos = num_bin - 2u;
@@ -769,12 +768,10 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
           zero_bin = (g == 0.0 && h == 0.0);
           if (pos == 0u) {
             acc_grad = g;
-            acc_hess = h + kEpsilon;
-            acc_cnt = zero_bin ? 0 : static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+            acc_hess_raw = h;
           } else if (!zero_bin) {
             acc_grad += g;
-            acc_hess += h;
-            acc_cnt += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+            acc_hess_raw += h;
           } else {
             acc_grad += g;
           }
@@ -786,8 +783,8 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
           prev_evaluated = true;
         }
         const double sr_g = acc_grad;
-        const double sr_h = acc_hess;
-        const data_size_t rc = acc_cnt;
+        const double sr_h = acc_hess_raw + kEpsilon;
+        const data_size_t rc = static_cast<data_size_t>(CUDARoundInt(acc_hess_raw * cnt_factor));
         const double sl_g = sum_gradients - sr_g;
         const double sl_h = sum_hessians - sr_h;
         const data_size_t lc = num_data - rc;
@@ -797,7 +794,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
             sum_gradients, sum_hessians, num_data,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
             min_gain_shift, can_prune, mg_f, l2_32, ps32, has_cap, m32, p32,
-            num_bin - 2u - pos, acc_grad, acc_hess, acc_cnt, &best_lo, &pend,
+            num_bin - 2u - pos, acc_grad, sr_h, rc, &best_lo, &pend,
             &best_found, &best_gain, &best_threshold,
             &best_local_grad, &best_local_hess, &best_local_cnt);
       }
@@ -805,8 +802,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
   } else if (na_missing_head) {
     if (num_bin >= 2u) {
       double acc_grad = sum_gradients;
-      double acc_hess = sum_hessians - kEpsilon;
-      data_size_t cnt_non_default = 0;
+      double acc_hess_raw = CUDAUnpadParentHessian(sum_hessians);
       uint32_t i = 1u;
       // Prefetch 4 bins at a time for higher memory-level parallelism at low occupancy while
       // strictly preserving exact sequential i = 1..num_bin-1 subtraction order for bit-identity.
@@ -817,28 +813,20 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
         ReadHistPairF64(feature_hist_ptr, i + 1u, fp32_hist, &g2, &h2);
         ReadHistPairF64(feature_hist_ptr, i + 2u, fp32_hist, &g3, &h3);
         acc_grad -= g0;
-        acc_hess -= h0;
-        if (h0 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h0 * cnt_factor));
+        acc_hess_raw -= h0;
         acc_grad -= g1;
-        acc_hess -= h1;
-        if (h1 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h1 * cnt_factor));
+        acc_hess_raw -= h1;
         acc_grad -= g2;
-        acc_hess -= h2;
-        if (h2 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h2 * cnt_factor));
+        acc_hess_raw -= h2;
         acc_grad -= g3;
-        acc_hess -= h3;
-        if (h3 != 0.0) cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h3 * cnt_factor));
+        acc_hess_raw -= h3;
       }
       for (; i < num_bin; ++i) {
         double g, h;
         ReadHistPairF64(feature_hist_ptr, i - 1u, fp32_hist, &g, &h);
         acc_grad -= g;
-        acc_hess -= h;
-        if (h != 0.0) {
-          cnt_non_default += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
-        }
+        acc_hess_raw -= h;
       }
-      data_size_t acc_cnt = num_data - cnt_non_default;
       bool prev_evaluated = false;
       const uint32_t end_pos = num_bin - 2u;
       for (uint32_t pos = 0u; pos <= end_pos; ++pos) {
@@ -849,8 +837,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
           zero_bin = (g == 0.0 && h == 0.0);
           if (!zero_bin) {
             acc_grad += g;
-            acc_hess += h;
-            acc_cnt += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+            acc_hess_raw += h;
           } else {
             acc_grad += g;
           }
@@ -863,8 +850,8 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
           prev_evaluated = true;
         }
         const double sl_g = acc_grad;
-        const double sl_h = acc_hess;
-        const data_size_t lc = acc_cnt;
+        const double sl_h = acc_hess_raw + kEpsilon;
+        const data_size_t lc = static_cast<data_size_t>(CUDARoundInt(acc_hess_raw * cnt_factor));
         const double sr_g = sum_gradients - sl_g;
         const double sr_h = sum_hessians - sl_h;
         const data_size_t rc = num_data - lc;
@@ -874,7 +861,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
             sum_gradients, sum_hessians, num_data,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
             min_gain_shift, can_prune, mg_f, l2_32, ps32, has_cap, m32, p32,
-            pos, acc_grad, acc_hess, acc_cnt, &best_lo, &pend,
+            pos, acc_grad, sl_h, lc, &best_lo, &pend,
             &best_found, &best_gain, &best_threshold,
             &best_local_grad, &best_local_hess, &best_local_cnt);
       }
@@ -882,8 +869,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
   } else {
     if (fnb >= 2u) {
       double acc_grad = 0.0;
-      double acc_hess = kEpsilon;
-      data_size_t acc_cnt = 0;
+      double acc_hess_raw = 0.0;
       bool prev_evaluated = false;
       const uint32_t end_pos = fnb - 2u;
       for (uint32_t pos = 0u; pos <= end_pos; ++pos) {
@@ -895,12 +881,10 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
           zero_bin = (g == 0.0 && h == 0.0);
           if (pos == 0u) {
             acc_grad = g;
-            acc_hess = h + kEpsilon;
-            acc_cnt = zero_bin ? 0 : static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+            acc_hess_raw = h;
           } else if (!zero_bin) {
             acc_grad += g;
-            acc_hess += h;
-            acc_cnt += static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+            acc_hess_raw += h;
           } else {
             acc_grad += g;
           }
@@ -910,8 +894,8 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
           prev_evaluated = true;
         }
         const double sl_g = acc_grad;
-        const double sl_h = acc_hess;
-        const data_size_t lc = acc_cnt;
+        const double sl_h = acc_hess_raw + kEpsilon;
+        const data_size_t lc = static_cast<data_size_t>(CUDARoundInt(acc_hess_raw * cnt_factor));
         const double sr_g = sum_gradients - sl_g;
         const double sr_h = sum_hessians - sl_h;
         const data_size_t rc = num_data - lc;
@@ -921,7 +905,7 @@ __device__ __forceinline__ void ScanNumericalTaskF64(
             sum_gradients, sum_hessians, num_data,
             lambda_l1, lambda_l2, path_smooth, max_delta_step, parent_output,
             min_gain_shift, can_prune, mg_f, l2_32, ps32, has_cap, m32, p32,
-            pos + mfb_offset, acc_grad, acc_hess, acc_cnt, &best_lo, &pend,
+            pos + mfb_offset, acc_grad, sl_h, lc, &best_lo, &pend,
             &best_found, &best_gain, &best_threshold,
             &best_local_grad, &best_local_hess, &best_local_cnt);
       }
@@ -1124,7 +1108,8 @@ __device__ void FindBestSplitsForLeafKernelInner(
   // leaf-level inputs stay double; GAIN_T = float (FALCATA_FP32_GAIN) converts
   // them ONCE per task here, so all per-bin arithmetic below runs in fp32
   const int8_t monotone_constraint = task->monotone_type;
-  const GAIN_T cnt_factor = static_cast<GAIN_T>(num_data / sum_hessians);
+  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const GAIN_T cnt_factor = static_cast<GAIN_T>(num_data / cnt_denom);
   const GAIN_T min_gain_shift = static_cast<GAIN_T>(parent_gain + min_gain_to_split);
   const GAIN_T sum_gradients_acc = static_cast<GAIN_T>(sum_gradients);
   const GAIN_T sum_hessians_acc = static_cast<GAIN_T>(sum_hessians);
@@ -1159,13 +1144,11 @@ __device__ void FindBestSplitsForLeafKernelInner(
     sizeof(GAIN_T) == sizeof(double) ? (2 * NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER) : 1];
   __shared__ GAIN_T shared_carry_grad;
   __shared__ GAIN_T shared_carry_hess;
-  __shared__ data_size_t shared_carry_cnt;
   const unsigned int threadIdx_x = threadIdx.x;
   const uint32_t num_bin = static_cast<uint32_t>(task->num_bin);
   const uint32_t feature_num_bin_minus_offset = num_bin - static_cast<uint32_t>(task->mfb_offset);
   const bool na_missing_head = (!REVERSE && task->na_as_missing && task->mfb_offset == 1);
   local_gain = kMinScore;
-  data_size_t local_cnt_prefix = 0;
   uint32_t winner_key = threadIdx_x;
 
   if (num_bin > blockDim.x) {
@@ -1177,9 +1160,8 @@ __device__ void FindBestSplitsForLeafKernelInner(
       (na_missing_head ? (num_bin - 1u) : (feature_num_bin_minus_offset - 1u));
     if (na_missing_head) {
       if (sizeof(GAIN_T) == sizeof(double)) {
-        data_size_t cnt_non_default = 0;
         GAIN_T acc_g = static_cast<GAIN_T>(sum_gradients);
-        GAIN_T acc_h = static_cast<GAIN_T>(sum_hessians) - static_cast<GAIN_T>(kEpsilon);
+        GAIN_T acc_h = static_cast<GAIN_T>(CUDAUnpadParentHessian(sum_hessians));
         for (uint32_t base = 0; base < num_bin; base += blockDim.x) {
           const uint32_t p = base + threadIdx_x;
           GAIN_T g = 0.0;
@@ -1188,13 +1170,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
             const unsigned int bin_offset = (p - 1u) << 1;
             g = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset, fp32_hist);
             h = ReadHistEntry<GAIN_T>(feature_hist_ptr, bin_offset + 1u, fp32_hist);
-          }
-          const data_size_t bcnt = static_cast<data_size_t>(
-            CUDARoundInt(static_cast<double>(h) * static_cast<double>(cnt_factor)));
-          const data_size_t chunk_cnt = ShuffleReduceSum<data_size_t>(
-            bcnt, reinterpret_cast<data_size_t*>(shared_gain_buffer), blockDim.x);
-          if (threadIdx_x == 0) {
-            cnt_non_default += chunk_cnt;
           }
           seq_prefix_buffer[2 * threadIdx_x] = g;
           seq_prefix_buffer[2 * threadIdx_x + 1] = h;
@@ -1220,7 +1195,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
           if (threadIdx_x == 0) {
             shared_carry_grad = acc_g;
             shared_carry_hess = acc_h_shfl;
-            shared_carry_cnt = num_data - cnt_non_default;
           }
         }
         __syncthreads();
@@ -1239,7 +1213,7 @@ __device__ void FindBestSplitsForLeafKernelInner(
         const GAIN_T sum_h_non_default = ShuffleReduceSum<GAIN_T>(h_acc, shared_gain_buffer, blockDim.x);
         if (threadIdx_x == 0) {
           shared_carry_grad = sum_gradients_acc - sum_g_non_default;
-          shared_carry_hess = (sum_hessians_acc - sum_h_non_default) + static_cast<GAIN_T>(kEpsilon);
+          shared_carry_hess = static_cast<GAIN_T>(CUDAUnpadParentHessian(sum_hessians)) - sum_h_non_default;
         }
         __syncthreads();
       }
@@ -1268,7 +1242,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
     winner_key = 0xffffffffu;
     GAIN_T best_grad_hist = 0.0f;
     GAIN_T best_hess_hist = 0.0f;
-    data_size_t best_cnt_prefix = 0;
 
     for (uint32_t chunk_base = 0; chunk_base < scan_len; chunk_base += blockDim.x) {
       const uint32_t pos = chunk_base + threadIdx_x;
@@ -1302,31 +1275,16 @@ __device__ void FindBestSplitsForLeafKernelInner(
         }
       }
 
-      data_size_t chunk_cnt_prefix = 0;
       if (sizeof(GAIN_T) == sizeof(double)) {
-        data_size_t chunk_bin_cnt = (na_missing_head && pos == 0u) ? shared_carry_cnt :
-          static_cast<data_size_t>(
-            CUDARoundInt(static_cast<double>(chunk_hess) * static_cast<double>(cnt_factor)));
-        if (chunk_base == 0u) {
-          if (!na_missing_head && threadIdx_x == 0) {
-            chunk_hess += kEpsilon;
-          }
-        } else if (threadIdx_x == 0) {
+        if (chunk_base > 0u && threadIdx_x == 0) {
           chunk_grad = shared_carry_grad + chunk_grad;
           chunk_hess = shared_carry_hess + chunk_hess;
-          chunk_bin_cnt += shared_carry_cnt;
         }
         const uint32_t rem = scan_len - chunk_base;
         const uint32_t chunk_len = rem < blockDim.x ? rem : blockDim.x;
-        chunk_cnt_prefix = ShufflePrefixSum<data_size_t>(
-          chunk_bin_cnt, reinterpret_cast<data_size_t*>(shared_gain_buffer));
         SequentialPrefixSumPair<GAIN_T>(&chunk_grad, &chunk_hess, seq_prefix_buffer, chunk_len);
       } else {
-        if (chunk_base == 0u) {
-          if (!na_missing_head && threadIdx_x == 0) {
-            chunk_hess += static_cast<GAIN_T>(kEpsilon);
-          }
-        } else if (threadIdx_x == 0) {
+        if (chunk_base > 0u && threadIdx_x == 0) {
           chunk_grad = shared_carry_grad + chunk_grad;
           chunk_hess = shared_carry_hess + chunk_hess;
         }
@@ -1338,7 +1296,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
       if (chunk_base + blockDim.x < scan_len && threadIdx_x == blockDim.x - 1) {
         shared_carry_grad = chunk_grad;
         shared_carry_hess = chunk_hess;
-        shared_carry_cnt = chunk_cnt_prefix;
       }
 
       bool candidate = false;
@@ -1352,10 +1309,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
       if (REVERSE) {
         if (pos >= static_cast<uint32_t>(task->na_as_missing) && pos <= num_bin - 2u && !skip_sum) {
           cand_sum_right_gradient = chunk_grad;
-          cand_sum_right_hessian = chunk_hess;
-          cand_right_count = sizeof(GAIN_T) == sizeof(double) ?
-            chunk_cnt_prefix :
-            static_cast<data_size_t>(CUDARoundInt(cand_sum_right_hessian * cnt_factor));
+          cand_sum_right_hessian = chunk_hess + static_cast<GAIN_T>(kEpsilon);
+          cand_right_count = static_cast<data_size_t>(
+            CUDARoundInt(chunk_hess * cnt_factor));
           cand_sum_left_gradient = sum_gradients_acc - cand_sum_right_gradient;
           cand_sum_left_hessian = sum_hessians_acc - cand_sum_right_hessian;
           cand_left_count = num_data - cand_right_count;
@@ -1368,10 +1324,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
         const uint32_t end = na_missing_head ? (num_bin - 2u) : (feature_num_bin_minus_offset - 2u);
         if (pos <= end && !skip_sum) {
           cand_sum_left_gradient = chunk_grad;
-          cand_sum_left_hessian = chunk_hess;
-          cand_left_count = sizeof(GAIN_T) == sizeof(double) ?
-            chunk_cnt_prefix :
-            static_cast<data_size_t>(CUDARoundInt(cand_sum_left_hessian * cnt_factor));
+          cand_sum_left_hessian = chunk_hess + static_cast<GAIN_T>(kEpsilon);
+          cand_left_count = static_cast<data_size_t>(
+            CUDARoundInt(chunk_hess * cnt_factor));
           cand_sum_right_gradient = sum_gradients_acc - cand_sum_left_gradient;
           cand_sum_right_hessian = sum_hessians_acc - cand_sum_left_hessian;
           cand_right_count = num_data - cand_left_count;
@@ -1428,7 +1383,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
             winner_key = pos;
             best_grad_hist = chunk_grad;
             best_hess_hist = chunk_hess;
-            best_cnt_prefix = chunk_cnt_prefix;
           }
         }
       }
@@ -1436,7 +1390,6 @@ __device__ void FindBestSplitsForLeafKernelInner(
     }
     local_grad_hist = best_grad_hist;
     local_hess_hist = best_hess_hist;
-    local_cnt_prefix = best_cnt_prefix;
   } else {
   const bool skip_sum = REVERSE ?
     (task->skip_default_bin && (task->num_bin - 1 - threadIdx_x) == static_cast<int>(task->default_bin)) :
@@ -1468,26 +1421,13 @@ __device__ void FindBestSplitsForLeafKernelInner(
   if (sizeof(GAIN_T) == sizeof(double)) {
     // fp64 gains: CPU-order scans (see SequentialPrefixSum) -- plateau
     // (cancellation-noise) gains rank by their low bits, so the prefix must
-    // carry CPU's exact fold order. The count prefix sums PER-BIN roundings
-    // like CPU's scan (right_count += RoundInt(hess * cnt_factor) each bin,
-    // feature_histogram.hpp) -- rounding the summed hessian instead can
-    // differ by a count, and the count feeds min_data_in_leaf gating and the
-    // stored child counts; integer addends are order-invariant, so the
-    // shuffle scan serves them bit-exactly. (Bin 0's kEpsilon shifts its
-    // product by ~1e-15, which never moves RoundInt in practice.)
-    data_size_t local_bin_cnt = static_cast<data_size_t>(
-      CUDARoundInt(static_cast<double>(local_hess_hist) * static_cast<double>(cnt_factor)));
+    // carry CPU's exact fold order. Child counts are rounded once from the
+    // cumulative raw hessian, matching CPU FeatureHistogram.
     if (na_missing_head) {
       // CPU's NaN-missing head (feature_histogram.hpp NA_AS_MISSING,
       // offset == 1): the lane-0 "missing" mass is the totals with every bin
       // SUBTRACTED in scan order -- gradient seeded from the total, hessian
-      // from total - kEpsilon (no bin-0 epsilon add in this mode) -- and its
-      // count is num_data minus the sum of per-bin roundings.
-      const data_size_t cnt_non_default = ShuffleReduceSum<data_size_t>(
-        local_bin_cnt, reinterpret_cast<data_size_t*>(shared_gain_buffer), blockDim.x);
-      if (threadIdx_x == 0) {
-        local_bin_cnt = num_data - cnt_non_default;
-      }
+      // from total - kEpsilon (no bin-0 epsilon add in this mode).
       // one chain per lane, interleaved staging (see SequentialPrefixSumPair):
       // lane 0 folds the gradient, lane 1 the hessian
       seq_prefix_buffer[2 * threadIdx_x] = local_grad_hist;
@@ -1496,7 +1436,7 @@ __device__ void FindBestSplitsForLeafKernelInner(
       if (threadIdx_x < 2) {
         GAIN_T acc = threadIdx_x == 0 ?
           static_cast<GAIN_T>(sum_gradients) :
-          static_cast<GAIN_T>(sum_hessians) - static_cast<GAIN_T>(kEpsilon);
+          static_cast<GAIN_T>(CUDAUnpadParentHessian(sum_hessians));
         const unsigned int len = static_cast<unsigned int>(task->num_bin);
         const unsigned int bound = len < blockDim.x ? len : blockDim.x;
         for (unsigned int i = 1; i < bound; ++i) {
@@ -1508,11 +1448,7 @@ __device__ void FindBestSplitsForLeafKernelInner(
           local_hess_hist = acc_h;
         }
       }
-    } else if (threadIdx_x == 0) {
-      local_hess_hist += kEpsilon;
     }
-    local_cnt_prefix = ShufflePrefixSum<data_size_t>(
-      local_bin_cnt, reinterpret_cast<data_size_t*>(shared_gain_buffer));
     SequentialPrefixSumPair<GAIN_T>(&local_grad_hist, &local_hess_hist,
       seq_prefix_buffer, static_cast<unsigned int>(task->num_bin));
   } else {
@@ -1524,11 +1460,8 @@ __device__ void FindBestSplitsForLeafKernelInner(
       const GAIN_T sum_hessians_non_default = ShuffleReduceSum<GAIN_T>(local_hess_hist, shared_gain_buffer, blockDim.x);
       if (threadIdx_x == 0) {
         local_grad_hist += (sum_gradients_acc - sum_gradients_non_default);
-        local_hess_hist += (sum_hessians_acc - sum_hessians_non_default);
+        local_hess_hist += (static_cast<GAIN_T>(CUDAUnpadParentHessian(sum_hessians)) - sum_hessians_non_default);
       }
-    }
-    if (threadIdx_x == 0) {
-      local_hess_hist += kEpsilon;
     }
     local_grad_hist = ShufflePrefixSum(local_grad_hist, shared_gain_buffer);
     __syncthreads();
@@ -1547,10 +1480,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
   if (REVERSE) {
     if (threadIdx_x >= static_cast<unsigned int>(task->na_as_missing) && threadIdx_x <= task->num_bin - 2 && !skip_sum) {
       cand_sum_right_gradient = local_grad_hist;
-      cand_sum_right_hessian = local_hess_hist;
-      cand_right_count = sizeof(GAIN_T) == sizeof(double) ?
-        local_cnt_prefix :
-        static_cast<data_size_t>(CUDARoundInt(cand_sum_right_hessian * cnt_factor));
+      cand_sum_right_hessian = local_hess_hist + static_cast<GAIN_T>(kEpsilon);
+      cand_right_count = static_cast<data_size_t>(
+        CUDARoundInt(local_hess_hist * cnt_factor));
       cand_sum_left_gradient = sum_gradients_acc - cand_sum_right_gradient;
       cand_sum_left_hessian = sum_hessians_acc - cand_sum_right_hessian;
       cand_left_count = num_data - cand_right_count;
@@ -1563,10 +1495,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
     const uint32_t end = (task->na_as_missing && task->mfb_offset == 1) ? static_cast<uint32_t>(task->num_bin - 2) : feature_num_bin_minus_offset - 2;
     if (threadIdx_x <= end && !skip_sum) {
       cand_sum_left_gradient = local_grad_hist;
-      cand_sum_left_hessian = local_hess_hist;
-      cand_left_count = sizeof(GAIN_T) == sizeof(double) ?
-        local_cnt_prefix :
-        static_cast<data_size_t>(CUDARoundInt(cand_sum_left_hessian * cnt_factor));
+      cand_sum_left_hessian = local_hess_hist + static_cast<GAIN_T>(kEpsilon);
+      cand_left_count = static_cast<data_size_t>(
+        CUDARoundInt(local_hess_hist * cnt_factor));
       cand_sum_right_gradient = sum_gradients_acc - cand_sum_left_gradient;
       cand_sum_right_hessian = sum_hessians_acc - cand_sum_left_hessian;
       cand_right_count = num_data - cand_left_count;
@@ -1657,13 +1588,12 @@ __device__ void FindBestSplitsForLeafKernelInner(
       // carry the kEpsilon seed; the stored fields subtract kEpsilon through
       // EXACTLY the CPU expression sequence, because a different rounding
       // chain leaves ulp differences in the child sums that snowball into
-      // divergent trees. In fp64 the count is the per-bin-rounding prefix.
+      // divergent trees.
       const double best_sum_left_gradient = sum_gradients - static_cast<double>(local_grad_hist);
-      const double best_sum_left_hessian = sum_hessians - static_cast<double>(local_hess_hist);
-      const data_size_t left_count = sizeof(GAIN_T) == sizeof(double) ?
-        (num_data - local_cnt_prefix) :
-        (num_data - static_cast<data_size_t>(CUDARoundInt(
-          (static_cast<double>(local_hess_hist) - kEpsilon) * static_cast<double>(cnt_factor))));
+      const double best_sum_left_hessian = sum_hessians - (static_cast<double>(local_hess_hist) + kEpsilon);
+      const data_size_t left_count =
+        num_data - static_cast<data_size_t>(CUDARoundInt(
+          local_hess_hist * cnt_factor));
       const double sum_left_gradient = best_sum_left_gradient;
       const double sum_left_hessian = best_sum_left_hessian;
       const double sum_right_gradient = sum_gradients - best_sum_left_gradient;
@@ -1708,11 +1638,9 @@ __device__ void FindBestSplitsForLeafKernelInner(
     } else {
       // CPU's output chain; see the REVERSE branch.
       const double best_sum_left_gradient = static_cast<double>(local_grad_hist);
-      const double best_sum_left_hessian = static_cast<double>(local_hess_hist);
-      const data_size_t left_count = sizeof(GAIN_T) == sizeof(double) ?
-        local_cnt_prefix :
-        static_cast<data_size_t>(CUDARoundInt(
-          (static_cast<double>(local_hess_hist) - kEpsilon) * static_cast<double>(cnt_factor)));
+      const double best_sum_left_hessian = static_cast<double>(local_hess_hist) + kEpsilon;
+      const data_size_t left_count = static_cast<data_size_t>(CUDARoundInt(
+        local_hess_hist * cnt_factor));
       const double sum_left_gradient = best_sum_left_gradient;
       const double sum_left_hessian = best_sum_left_hessian;
       const double sum_right_gradient = sum_gradients - best_sum_left_gradient;
@@ -1803,16 +1731,9 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   const CUDAAdvancedMonotoneBoundsView adv_bounds = CUDAAdvancedMonotoneBoundsView{},
   const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
-  const bool use_per_bin_cnt = USE_SPECIAL && (path_smooth > 0.0);
-  const double sum_hessians = static_cast<double>(sum_gradients_hessians & 0x00000000ffffffff) * hess_scale;
-  // leaf-level inputs converted once per task; per-bin math below runs in
-  // GAIN_T (float under FALCATA_FP32_GAIN, double otherwise)
-  const GAIN_T cnt_factor = static_cast<GAIN_T>(num_data / sum_hessians);
-  // When path_smooth > 0 (where warp-find is ineligible), match CPU
-  // FeatureHistogram::FindBestThresholdSequentially (LightGBM's rule):
-  // cnt_factor uses sum_hessians + 2 * kEpsilon, and child row counts are the sum of
-  // per-bin rounded counts rather than a single rounding of the child's total Hessian.
-  const double cnt_factor_d = use_per_bin_cnt ? (static_cast<double>(num_data) / (sum_hessians + 2 * kEpsilon)) : 0.0;
+  const double sum_hess_int = static_cast<double>(static_cast<uint32_t>(sum_gradients_hessians & 0x00000000ffffffff));
+  // Compute count factor in exact integer Hessian units (cancelling hess_scale) so .5 ties match CPU keep_int_hess.
+  const GAIN_T cnt_factor_int = (sum_hess_int != 0.0) ? static_cast<GAIN_T>(num_data / sum_hess_int) : static_cast<GAIN_T>(0.0);
   const GAIN_T min_gain_shift = static_cast<GAIN_T>(parent_gain + min_gain_to_split);
   const GAIN_T grad_scale_acc = static_cast<GAIN_T>(grad_scale);
   const GAIN_T hess_scale_acc = static_cast<GAIN_T>(hess_scale);
@@ -1821,13 +1742,6 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   const GAIN_T lambda_l2_acc = static_cast<GAIN_T>(lambda_l2);
   const GAIN_T path_smooth_acc = static_cast<GAIN_T>(path_smooth);
   const GAIN_T parent_output_acc = static_cast<GAIN_T>(parent_output);
-  const auto bin_cnt_of = [hess_scale, cnt_factor_d](const ACC_HIST_TYPE raw_gh) -> data_size_t {
-    const uint32_t bh = USE_16BIT_ACC_HIST
-        ? static_cast<uint32_t>(raw_gh & 0x0000ffff)
-        : static_cast<uint32_t>(raw_gh & 0x00000000ffffffffLL);
-    return static_cast<data_size_t>(
-        CUDARoundInt(static_cast<double>(bh) * hess_scale * cnt_factor_d));
-  };
 
   cuda_best_split_info->is_valid = false;
 
@@ -1848,9 +1762,7 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
   __shared__ GAIN_T shared_gain_buffer[WARPSIZE];
   __shared__ bool shared_bool_buffer[WARPSIZE];
   __shared__ DiscretizedScanScratch<ACC_HIST_TYPE> shared_scan_scratch;
-  __shared__ data_size_t shared_cnt_buffer[WARPSIZE];
   __shared__ ACC_HIST_TYPE shared_carry_gh;
-  __shared__ data_size_t shared_carry_cnt;
   const unsigned int threadIdx_x = threadIdx.x;
   const uint32_t num_bin = static_cast<uint32_t>(task->num_bin);
   const uint32_t feature_num_bin_minus_offset = num_bin - static_cast<uint32_t>(task->mfb_offset);
@@ -1872,7 +1784,6 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
       (na_missing_head ? (num_bin - 1u) : (feature_num_bin_minus_offset - 1u));
     if (na_missing_head) {
       ACC_HIST_TYPE acc_non_default = 0;
-      data_size_t acc_cnt_non_default = 0;
       for (uint32_t p = threadIdx_x; p < num_bin; p += blockDim.x) {
         if (p > 0u) {
           const unsigned int bin_offset = p - 1u;
@@ -1885,16 +1796,10 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
             v = feature_hist_ptr[bin_offset];
           }
           acc_non_default += v;
-          if (use_per_bin_cnt) {
-            acc_cnt_non_default += bin_cnt_of(v);
-          }
         }
       }
       const ACC_HIST_TYPE sum_non_default = ShuffleReduceSum<ACC_HIST_TYPE>(
         acc_non_default, shared_scan_scratch.acc, blockDim.x);
-      const data_size_t cnt_non_default = use_per_bin_cnt
-          ? ShuffleReduceSum<data_size_t>(acc_cnt_non_default, shared_cnt_buffer, blockDim.x)
-          : 0;
       if (threadIdx_x == 0) {
         const int64_t non_default_packed = USE_16BIT_ACC_HIST ?
           ((static_cast<int64_t>(static_cast<int16_t>(sum_non_default >> 16)) << 32) |
@@ -1906,9 +1811,6 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
             (static_cast<uint32_t>(static_cast<int32_t>(default_bin_packed >> 32)) << 16) |
             (static_cast<uint32_t>(default_bin_packed) & 0x0000ffffu))) :
           static_cast<ACC_HIST_TYPE>(default_bin_packed);
-        if (use_per_bin_cnt) {
-          shared_carry_cnt = num_data - cnt_non_default;
-        }
       }
       __syncthreads();
     }
@@ -1957,25 +1859,12 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
           }
         }
       }
-      data_size_t chunk_bin_cnt = 0;
-      if (use_per_bin_cnt) {
-        chunk_bin_cnt = (na_missing_head && pos == 0u) ? shared_carry_cnt : bin_cnt_of(chunk_gh);
-      }
       if (chunk_base > 0u && threadIdx_x == 0) {
         chunk_gh += shared_carry_gh;
-        if (use_per_bin_cnt) {
-          chunk_bin_cnt += shared_carry_cnt;
-        }
       }
       chunk_gh = ShufflePrefixSum<ACC_HIST_TYPE>(chunk_gh, shared_scan_scratch.acc);
-      const data_size_t chunk_cnt_prefix = use_per_bin_cnt
-          ? ShufflePrefixSum<data_size_t>(chunk_bin_cnt, shared_cnt_buffer)
-          : 0;
       if (chunk_base + blockDim.x < scan_len && threadIdx_x == blockDim.x - 1) {
         shared_carry_gh = chunk_gh;
-        if (use_per_bin_cnt) {
-          shared_carry_cnt = chunk_cnt_prefix;
-        }
       }
 
       if (REVERSE) {
@@ -1984,10 +1873,9 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
             (static_cast<int64_t>(static_cast<int16_t>(chunk_gh >> 16)) << 32) | static_cast<int64_t>(chunk_gh & 0x0000ffff) :
             chunk_gh;
           const GAIN_T c_sr_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sr_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
-          const GAIN_T c_sr_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sr_gh & 0x00000000ffffffff)) * hess_scale_acc;
-          const data_size_t c_rc = use_per_bin_cnt
-              ? chunk_cnt_prefix
-              : static_cast<data_size_t>(CUDARoundInt(c_sr_h * cnt_factor));
+          const GAIN_T c_sr_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(c_sr_gh & 0x00000000ffffffff));
+          const GAIN_T c_sr_h = c_sr_h_int * hess_scale_acc;
+          const data_size_t c_rc = static_cast<data_size_t>(CUDARoundInt(c_sr_h_int * cnt_factor_int));
           const int64_t c_sl_gh = sum_gradients_hessians - c_sr_gh;
           const GAIN_T c_sl_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sl_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
           const GAIN_T c_sl_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sl_gh & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2037,10 +1925,9 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
             (static_cast<int64_t>(static_cast<int16_t>(chunk_gh >> 16)) << 32) | static_cast<int64_t>(chunk_gh & 0x0000ffff) :
             chunk_gh;
           const GAIN_T c_sl_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sl_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
-          const GAIN_T c_sl_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sl_gh & 0x00000000ffffffff)) * hess_scale_acc;
-          const data_size_t c_lc = use_per_bin_cnt
-              ? chunk_cnt_prefix
-              : static_cast<data_size_t>(CUDARoundInt(c_sl_h * cnt_factor));
+          const GAIN_T c_sl_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(c_sl_gh & 0x00000000ffffffff));
+          const GAIN_T c_sl_h = c_sl_h_int * hess_scale_acc;
+          const data_size_t c_lc = static_cast<data_size_t>(CUDARoundInt(c_sl_h_int * cnt_factor_int));
           const int64_t c_sr_gh = sum_gradients_hessians - c_sl_gh;
           const GAIN_T c_sr_g = static_cast<GAIN_T>(static_cast<int32_t>((c_sr_gh & 0xffffffff00000000) >> 32)) * grad_scale_acc;
           const GAIN_T c_sr_h = static_cast<GAIN_T>(static_cast<int32_t>(c_sr_gh & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2129,7 +2016,6 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
     }
   }
   __syncthreads();
-  data_size_t local_bin_cnt = use_per_bin_cnt ? bin_cnt_of(local_grad_hess_hist) : 0;
   if (!REVERSE && task->na_as_missing && task->mfb_offset == 1) {
     // bin 0 (the unstored most-frequent bin) = leaf total - sum of stored bins.
     // Packed accumulators add field-wise, so the reduction works directly on the
@@ -2137,9 +2023,6 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
     // total, which is always packed grad32<<32 | hess32.
     const ACC_HIST_TYPE sum_non_default = ShuffleReduceSum<ACC_HIST_TYPE>(
       local_grad_hess_hist, shared_scan_scratch.acc, blockDim.x);
-    const data_size_t cnt_non_default = use_per_bin_cnt
-        ? ShuffleReduceSum<data_size_t>(local_bin_cnt, shared_cnt_buffer, blockDim.x)
-        : 0;
     if (threadIdx_x == 0) {
       const int64_t non_default_packed = USE_16BIT_ACC_HIST ?
         ((static_cast<int64_t>(static_cast<int16_t>(sum_non_default >> 16)) << 32) |
@@ -2151,26 +2034,19 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
           (static_cast<uint32_t>(static_cast<int32_t>(default_bin_packed >> 32)) << 16) |
           (static_cast<uint32_t>(default_bin_packed) & 0x0000ffffu))) :
         static_cast<ACC_HIST_TYPE>(default_bin_packed);
-      if (use_per_bin_cnt) {
-        local_bin_cnt = num_data - cnt_non_default;
-      }
     }
     __syncthreads();
   }
   local_grad_hess_hist = ShufflePrefixSum<ACC_HIST_TYPE>(local_grad_hess_hist, shared_scan_scratch.acc);
-  const data_size_t local_cnt_prefix = use_per_bin_cnt
-      ? ShufflePrefixSum<data_size_t>(local_bin_cnt, shared_cnt_buffer)
-      : 0;
   if (REVERSE) {
     if (threadIdx_x >= static_cast<unsigned int>(task->na_as_missing) && threadIdx_x <= task->num_bin - 2 && !skip_sum) {
       sum_right_gradient_hessian = USE_16BIT_ACC_HIST ?
         (static_cast<int64_t>(static_cast<int16_t>(local_grad_hess_hist >> 16)) << 32) | static_cast<int64_t>(local_grad_hess_hist & 0x0000ffff) :
         local_grad_hess_hist;
       sum_right_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_right_gradient_hessian & 0xffffffff00000000) >> 32)) * grad_scale_acc;
-      sum_right_hessian = static_cast<GAIN_T>(static_cast<int32_t>(sum_right_gradient_hessian & 0x00000000ffffffff)) * hess_scale_acc;
-      right_count = use_per_bin_cnt
-          ? local_cnt_prefix
-          : static_cast<data_size_t>(CUDARoundInt(sum_right_hessian * cnt_factor));
+      const GAIN_T sr_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(sum_right_gradient_hessian & 0x00000000ffffffff));
+      sum_right_hessian = sr_h_int * hess_scale_acc;
+      right_count = static_cast<data_size_t>(CUDARoundInt(sr_h_int * cnt_factor_int));
       sum_left_gradient_hessian = sum_gradients_hessians - sum_right_gradient_hessian;
       sum_left_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_left_gradient_hessian & 0xffffffff00000000)>> 32)) * grad_scale_acc;
       sum_left_hessian = static_cast<GAIN_T>(static_cast<int32_t>(sum_left_gradient_hessian & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2210,10 +2086,9 @@ __device__ void FindBestSplitsDiscretizedForLeafKernelInner(
         (static_cast<int64_t>(static_cast<int16_t>(local_grad_hess_hist >> 16)) << 32) | static_cast<int64_t>(local_grad_hess_hist & 0x0000ffff) :
         local_grad_hess_hist;
       sum_left_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_left_gradient_hessian & 0xffffffff00000000) >> 32)) * grad_scale_acc;
-      sum_left_hessian = static_cast<GAIN_T>(static_cast<int32_t>(sum_left_gradient_hessian & 0x00000000ffffffff)) * hess_scale_acc;
-      left_count = use_per_bin_cnt
-          ? local_cnt_prefix
-          : static_cast<data_size_t>(CUDARoundInt(sum_left_hessian * cnt_factor));
+      const GAIN_T sl_h_int = static_cast<GAIN_T>(static_cast<uint32_t>(sum_left_gradient_hessian & 0x00000000ffffffff));
+      sum_left_hessian = sl_h_int * hess_scale_acc;
+      left_count = static_cast<data_size_t>(CUDARoundInt(sl_h_int * cnt_factor_int));
       sum_right_gradient_hessian = sum_gradients_hessians - sum_left_gradient_hessian;
       sum_right_gradient = static_cast<GAIN_T>(static_cast<int32_t>((sum_right_gradient_hessian & 0xffffffff00000000) >> 32)) * grad_scale_acc;
       sum_right_hessian = static_cast<GAIN_T>(static_cast<int32_t>(sum_right_gradient_hessian & 0x00000000ffffffff)) * hess_scale_acc;
@@ -2491,7 +2366,8 @@ __device__ void FindBestSplitsNumericalLocalImputation(
     imp_bin = static_cast<double>(chosen);
   }
 
-  const double cnt_factor = static_cast<double>(num_data) / total_h;
+  const double cnt_denom = CUDACountDenominator(total_h);
+  const double cnt_factor = static_cast<double>(num_data) / cnt_denom;
   const double min_gain_shift = parent_gain + min_gain_to_split;
   double best_gain = min_gain_shift;
   int best_thr = -1;
@@ -2534,10 +2410,11 @@ __device__ void FindBestSplitsNumericalLocalImputation(
     }
     const bool go_left = (static_cast<double>(t) >= imp_bin);
     const double lg = go_left ? (obs_lg + mg) : obs_lg;
-    const double lh = (go_left ? (obs_lh + mh) : obs_lh) + kEpsilon;
+    const double lh_raw = go_left ? (obs_lh + mh) : obs_lh;
+    const double lh = lh_raw + kEpsilon;
     const double rg = total_g - lg;
     const double rh = total_h - lh;
-    const data_size_t lc = static_cast<data_size_t>(CUDARoundInt(lh * cnt_factor));
+    const data_size_t lc = static_cast<data_size_t>(CUDARoundInt(lh_raw * cnt_factor));
     const data_size_t rc = num_data - lc;
     if (lc < min_data_in_leaf || rc < min_data_in_leaf ||
         lh < min_sum_hessian_in_leaf || rh < min_sum_hessian_in_leaf) {
@@ -2754,8 +2631,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalRandom(
     uint64_t state = CatTrialSeed(node_seed, trial);
     const int subset_size = CatTrialSubsetSize(&state, max_num_cat);
     double sum_left_gradient = 0.0;
-    double sum_left_hessian = kEpsilon;
-    data_size_t left_count = 0;
+    double sum_left_hessian_raw = 0.0;
     int remaining_needed = subset_size;
     for (int k = 0; k < num_cand && remaining_needed > 0; ++k) {
       if (!CatCandidateSelected(&state, num_cand - k, remaining_needed)) {
@@ -2765,10 +2641,11 @@ __device__ void FindBestSplitsForLeafKernelCategoricalRandom(
       const int bin = static_cast<int>(candidate_bins[k]);
       const double hess = hist_reader.Hess(bin);
       sum_left_gradient += hist_reader.Grad(bin);
-      sum_left_hessian += hess;
-      // CPU rounds each category's count separately and sums the roundings.
-      left_count += static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
+      sum_left_hessian_raw += hess;
     }
+    const double sum_left_hessian = sum_left_hessian_raw + kEpsilon;
+    const data_size_t left_count = static_cast<data_size_t>(
+      CUDARoundInt(sum_left_hessian_raw * cnt_factor));
     // categories filtered by cat_smooth, and categories unseen in this node,
     // always go right
     const data_size_t right_count = num_data - left_count;
@@ -2851,13 +2728,10 @@ __device__ void FindBestSplitsForLeafKernelCategoricalRandom(
     }
     const double sum_left_gradient = best_sum_left_gradient;
     const double sum_left_hessian = best_sum_left_hessian;
-    // CPU stores the sum of per-category roundings; the child leaf inherits
-    // this count, so rounding the summed hessian here would diverge by a
-    // category and shift every child decision.
     const data_size_t left_count = best_left_count;
     const double sum_right_gradient = sum_gradients - sum_left_gradient;
     const double sum_right_hessian = sum_hessians - sum_left_hessian;
-    const data_size_t right_count = static_cast<data_size_t>(CUDARoundInt(sum_right_hessian * cnt_factor));
+    const data_size_t right_count = num_data - left_count;
     const double left_output = CategoricalLeafOutput<USE_REG, USE_MC>(sum_left_gradient,
       sum_left_hessian, lambda_l1, l2, path_smooth, max_delta_step, left_count, parent_output, bounds);
     const double right_output = CategoricalLeafOutput<USE_REG, USE_MC>(sum_right_gradient,
@@ -2921,7 +2795,8 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
   __shared__ bool shared_found_buffer[WARPSIZE];
   __shared__ uint32_t shared_thread_index_buffer[WARPSIZE];
   __shared__ uint32_t best_thread_index;
-  const double cnt_factor = num_data / sum_hessians;
+  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const double cnt_factor = num_data / cnt_denom;
   const double min_gain_shift = parent_gain + min_gain_to_split;
   double l2 = lambda_l2;
   const bool can_prune = !use_rand && !USE_MC && !use_l1 && !use_smoothing &&
@@ -3018,7 +2893,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       const data_size_t left_count = static_cast<data_size_t>(CUDARoundInt(sum_left_hessian * cnt_factor));
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = static_cast<data_size_t>(CUDARoundInt(sum_right_hessian * cnt_factor));
+      const data_size_t right_count = num_data - left_count;
       const double left_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_left_gradient,
         sum_left_hessian, lambda_l1, l2, path_smooth, max_delta_step, left_count, parent_output, bounds);
       const double right_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_right_gradient,
@@ -3149,36 +3024,18 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
         double h1 = 0.0;
         double g2 = 0.0;
         double h2 = 0.0;
-        data_size_t c1 = 0;
-        data_size_t c2 = 0;
         if (threadIdx_x < num_cat_thresholds) {
           const int bin1 = shared_index_buffer[threadIdx_x];
           g1 = hist_reader.Grad(bin1);
           h1 = hist_reader.Hess(bin1);
-          c1 = static_cast<data_size_t>(CUDARoundInt(h1 * cnt_factor));
           const int bin2 = shared_index_buffer[used_bin - 1 - threadIdx_x];
           g2 = hist_reader.Grad(bin2);
           h2 = hist_reader.Hess(bin2);
-          c2 = static_cast<data_size_t>(CUDARoundInt(h2 * cnt_factor));
-        }
-        if (lane == 0u) {
-          h1 += kEpsilon;
-          h2 += kEpsilon;
         }
         shared_value_buf.f64[4u * lane + 0u] = g1;
         shared_value_buf.f64[4u * lane + 1u] = h1;
         shared_value_buf.f64[4u * lane + 2u] = g2;
         shared_value_buf.f64[4u * lane + 3u] = h2;
-        for (uint32_t offset = 1u; offset < static_cast<uint32_t>(warpSize); offset <<= 1) {
-          const data_size_t o1 = __shfl_up_sync(mask, c1, offset);
-          const data_size_t o2 = __shfl_up_sync(mask, c2, offset);
-          if (lane >= offset) {
-            c1 += o1;
-            c2 += o2;
-          }
-        }
-        shared_count_buffer[2u * lane + 0u] = c1;
-        shared_count_buffer[2u * lane + 1u] = c2;
         __syncwarp(mask);
         if (lane < 4u) {
           double* chain = shared_value_buf.f64 + lane;
@@ -3189,6 +3046,19 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
             chain[4 * i] = acc;
           }
         }
+        __syncwarp(mask);
+        const data_size_t c1 = (threadIdx_x < num_cat_thresholds)
+            ? static_cast<data_size_t>(CUDARoundInt(shared_value_buf.f64[4u * lane + 1u] * cnt_factor))
+            : 0;
+        const data_size_t c2 = (threadIdx_x < num_cat_thresholds)
+            ? static_cast<data_size_t>(CUDARoundInt(shared_value_buf.f64[4u * lane + 3u] * cnt_factor))
+            : 0;
+        if (threadIdx_x < num_cat_thresholds) {
+          shared_value_buf.f64[4u * lane + 1u] += kEpsilon;
+          shared_value_buf.f64[4u * lane + 3u] += kEpsilon;
+        }
+        shared_count_buffer[2u * lane + 0u] = c1;
+        shared_count_buffer[2u * lane + 1u] = c2;
         __syncwarp(mask);
         uint64_t lane_mask = 0ull;
         if (lane < 2u) {
@@ -3281,35 +3151,27 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       // left to right
       double grad = 0.0f;
       double hess = 0.0f;
-      data_size_t cat_cnt = 0;
       if (threadIdx_x < used_bin && threadIdx_x < max_num_cat) {
         const int sorted_bin = shared_index_buffer[threadIdx_x];
         grad = hist_reader.Grad(sorted_bin);
         hess = hist_reader.Hess(sorted_bin);
-        // CPU rounds each category's count separately and sums the roundings;
-        // rounding the summed hessian disagrees with that by a category
-        // whenever the two roundings differ.
-        cat_cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
-      }
-      if (threadIdx_x == 0) {
-        hess += kEpsilon;
       }
       __syncthreads();
       // CPU-order scans (see SequentialPrefixSum / SequentialPrefixSumPair);
       // shared_value_buf.f64 is free scratch here -- its prefix contents are
-      // (re)stored right below. The count prefix stays a shuffle scan: integer
-      // sums are order-invariant.
+      // (re)stored right below.
       double sum_left_gradient = grad;
-      double sum_left_hessian = hess;
+      double sum_left_hessian_raw = hess;
       if (cat_prefix_fast) {
-        SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian,
+        SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian_raw,
           shared_value_buf.f64, static_cast<unsigned int>(num_cat_thresholds));
       } else {
         sum_left_gradient = SequentialPrefixSum<double>(grad, shared_value_buf.f64);
-        sum_left_hessian = SequentialPrefixSum<double>(hess, shared_value_buf.f64);
+        sum_left_hessian_raw = SequentialPrefixSum<double>(hess, shared_value_buf.f64);
       }
-      data_size_t left_count_prefix =
-        ShufflePrefixSum<data_size_t>(cat_cnt, shared_mem_buffer_cnt);
+      double sum_left_hessian = sum_left_hessian_raw + kEpsilon;
+      const data_size_t left_count_prefix =
+        static_cast<data_size_t>(CUDARoundInt(sum_left_hessian_raw * cnt_factor));
       __syncthreads();
       if (threadIdx_x < num_cat_thresholds) {
         shared_value_buf.f64[threadIdx_x] = sum_left_hessian;
@@ -3375,31 +3237,28 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       // right to left
       grad = 0.0f;
       hess = 0.0f;
-      cat_cnt = 0;
       if (threadIdx_x < used_bin && threadIdx_x < max_num_cat) {
         const int sorted_bin = shared_index_buffer[used_bin - 1 - threadIdx_x];
         grad = hist_reader.Grad(sorted_bin);
         hess = hist_reader.Hess(sorted_bin);
-        cat_cnt = static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
-      }
-      if (threadIdx_x == 0) {
-        hess += kEpsilon;
       }
       __syncthreads();
       sum_left_gradient = grad;
-      sum_left_hessian = hess;
+      double sum_left_hessian_rtl_raw = hess;
       if (cat_prefix_fast) {
-        SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian,
+        SequentialPrefixSumPair<double>(&sum_left_gradient, &sum_left_hessian_rtl_raw,
           shared_value_buf.f64, static_cast<unsigned int>(num_cat_thresholds));
       } else {
         sum_left_gradient = SequentialPrefixSum<double>(grad, shared_value_buf.f64);
-        sum_left_hessian = SequentialPrefixSum<double>(hess, shared_value_buf.f64);
+        sum_left_hessian_rtl_raw = SequentialPrefixSum<double>(hess, shared_value_buf.f64);
       }
-      left_count_prefix = ShufflePrefixSum<data_size_t>(cat_cnt, shared_mem_buffer_cnt);
+      sum_left_hessian = sum_left_hessian_rtl_raw + kEpsilon;
+      const data_size_t left_count_prefix_rtl =
+        static_cast<data_size_t>(CUDARoundInt(sum_left_hessian_rtl_raw * cnt_factor));
       __syncthreads();
       if (threadIdx_x < num_cat_thresholds) {
         shared_value_buf.f64[threadIdx_x] = sum_left_hessian;
-        shared_count_buffer[threadIdx_x] = left_count_prefix;
+        shared_count_buffer[threadIdx_x] = left_count_prefix_rtl;
       }
       __syncthreads();
       if (use_accepted_mask) {
@@ -3439,7 +3298,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
           }
         }
         if (candidate) {
-          const data_size_t left_count = left_count_prefix;
+          const data_size_t left_count = left_count_prefix_rtl;
           const double current_gain = CategoricalSplitGain<USE_SPECIAL, USE_MC>(
             sum_left_gradient, sum_left_hessian,
             sum_gradients - sum_left_gradient, sum_hessians - sum_left_hessian, lambda_l1,
@@ -3498,15 +3357,10 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner(
       cuda_best_split_info->default_left = false;
       const double sum_left_gradient = best_sum_left_gradient;
       const double sum_left_hessian = best_sum_left_hessian;
-      // CPU stores the sum of per-category roundings; the child leaf inherits
-      // this count, so rounding the summed hessian here diverges from CPU by
-      // a category and shifts every child decision. The count comes from the
-      // winning pass's register: shared_count_buffer holds only the
-      // right-to-left prefixes by now.
       const data_size_t left_count = best_left_count;
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = static_cast<data_size_t>(CUDARoundInt(sum_right_hessian * cnt_factor));
+      const data_size_t right_count = num_data - left_count;
       const double left_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_left_gradient,
         sum_left_hessian, lambda_l1, l2, path_smooth, max_delta_step, left_count, parent_output, bounds);
       const double right_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_right_gradient,
@@ -3789,7 +3643,8 @@ __global__ void __launch_bounds__(64) FindBestSplitsForLeafThreadKernel(
         sum_gradients, sum_hessians, lambda_l1, lambda_l2, path_smooth,
         max_delta_step, num_data, parent_output);
     s_min_gain_shift = parent_gain + min_gain_to_split;
-    s_cnt_factor = num_data / sum_hessians;
+    const double cnt_denom = CUDACountDenominator(sum_hessians);
+    s_cnt_factor = num_data / cnt_denom;
   }
   __syncthreads();
 
@@ -4213,8 +4068,10 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
   const uint32_t task_index = 0) {
   const bool use_rand = USE_SPECIAL && use_rand_arg;
   const int8_t monotone_constraint = task->monotone_type;
-  const double cnt_factor = num_data / sum_hessians;
+  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const double cnt_factor = num_data / cnt_denom;
   const double min_gain_shift = parent_gain + min_gain_to_split;
+  (void)hist_cnt_buffer_ptr;
 
   cuda_best_split_info->is_valid = false;
   double local_gain = 0.0f;
@@ -4249,11 +4106,9 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
   // min_data_in_leaf gating. Carried out of the staging branch because the
   // count fix-up lands after the shared per-bin count loop below.
   const bool na_missing_head = (!REVERSE && task->na_as_missing && task->mfb_offset == 1);
-  data_size_t na_cnt_non_default = 0;
   if (!REVERSE) {
     if (na_missing_head) {
       uint32_t bin_start = threadIdx_x > 0 ? threadIdx_x : blockDim.x;
-      data_size_t thread_cnt = 0;
       for (unsigned int bin = bin_start; bin < static_cast<uint32_t>(task->num_bin); bin += blockDim.x) {
         const unsigned int bin_offset = (bin - 1) << 1;
         const hist_t grad = feature_hist_ptr[bin_offset];
@@ -4267,18 +4122,10 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
           hist_grad_buffer_ptr[bin] = grad;
           hist_hess_buffer_ptr[bin] = hess;
         }
-        // Per-bin rounding, summed over every real bin (the last one has no
-        // scratch slot but still belongs to the non-default mass). Integer
-        // addends are order-invariant, so the parallel reduce is exact.
-        thread_cnt += static_cast<data_size_t>(CUDARoundInt(hess * cnt_factor));
       }
-      na_cnt_non_default = ShuffleReduceSum<data_size_t>(
-        thread_cnt, reinterpret_cast<data_size_t*>(shared_double_buffer), blockDim.x);
       // Totals minus every real bin, subtracted in CPU's ascending bin order.
-      // The hessian seed is sum_hessians - kEpsilon (CPU's), which is why the
-      // generic bin-0 kEpsilon ADD below is skipped for this head.
       double missing_grad = sum_gradients;
-      double missing_hess = sum_hessians - kEpsilon;
+      double missing_hess = CUDAUnpadParentHessian(sum_hessians);
       GlobalMemorySequentialSubtractPair(feature_hist_ptr, feature_num_bin_minus_offset,
                                          &missing_grad, &missing_hess);
       if (threadIdx_x == 0) {
@@ -4322,32 +4169,11 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
     }
   }
   __syncthreads();
-  // Per-bin count roundings summed in scan order, like CPU's
-  // right_count += RoundInt(hess * cnt_factor) per bin (see the shared-memory
-  // variant); rounding the summed hessian instead can differ by a count.
-  // Bin 0's kEpsilon (added below, after this loop reads raw values) shifts
-  // nothing at RoundInt granularity.
-  for (unsigned int bin = threadIdx_x; bin < feature_num_bin_minus_offset; bin += blockDim.x) {
-    hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
-      CUDARoundInt(hist_hess_buffer_ptr[bin] * cnt_factor));
-  }
-  __syncthreads();
-  if (threadIdx_x == 0) {
-    if (na_missing_head) {
-      // CPU's left_count seed for the missing pseudo-bin; the loop above
-      // rounded the pseudo-bin's own hessian instead, which is a different
-      // integer. The hessian already carries CPU's -kEpsilon seed.
-      hist_cnt_buffer_ptr[0] = num_data - na_cnt_non_default;
-    } else {
-      hist_hess_buffer_ptr[0] += kEpsilon;
-    }
-  }
   local_gain = kMinScore;
-  // CPU-order fp64 scans; the integer count prefix is order-invariant and
-  // keeps the parallel scan.
+  // CPU-order fp64 scans; child counts are rounded once from the cumulative
+  // unseeded raw hessian prefix below.
   GlobalMemorySequentialPrefixSum(hist_grad_buffer_ptr, static_cast<size_t>(feature_num_bin_minus_offset));
   GlobalMemorySequentialPrefixSum(hist_hess_buffer_ptr, static_cast<size_t>(feature_num_bin_minus_offset));
-  GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(feature_num_bin_minus_offset));
   if (REVERSE) {
     for (unsigned int bin = threadIdx_x; bin < feature_num_bin_minus_offset; bin += blockDim.x) {
       // na_as_missing gates the candidate independently of skip_default_bin;
@@ -4362,8 +4188,10 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
       if (bin >= static_cast<unsigned int>(task->na_as_missing) &&
           !skip_sum && static_cast<int>(bin) <= task->num_bin - 2) {
         const double sum_right_gradient = hist_grad_buffer_ptr[bin];
-        const double sum_right_hessian = hist_hess_buffer_ptr[bin];
-        const data_size_t right_count = hist_cnt_buffer_ptr[bin];
+        const double sum_right_hessian_raw = hist_hess_buffer_ptr[bin];
+        const double sum_right_hessian = sum_right_hessian_raw + kEpsilon;
+        const data_size_t right_count = static_cast<data_size_t>(
+          CUDARoundInt(sum_right_hessian_raw * cnt_factor));
         const double sum_left_gradient = sum_gradients - sum_right_gradient;
         const double sum_left_hessian = sum_hessians - sum_right_hessian;
         const data_size_t left_count = num_data - right_count;
@@ -4409,8 +4237,10 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
         (task->skip_default_bin && (bin + task->mfb_offset) == static_cast<int>(task->default_bin));
       if (!skip_sum) {
         const double sum_left_gradient = hist_grad_buffer_ptr[bin];
-        const double sum_left_hessian = hist_hess_buffer_ptr[bin];
-        const data_size_t left_count = hist_cnt_buffer_ptr[bin];
+        const double sum_left_hessian_raw = hist_hess_buffer_ptr[bin];
+        const double sum_left_hessian = sum_left_hessian_raw + kEpsilon;
+        const data_size_t left_count = static_cast<data_size_t>(
+          CUDARoundInt(sum_left_hessian_raw * cnt_factor));
         const double sum_right_gradient = sum_gradients - sum_left_gradient;
         const double sum_right_hessian = sum_hessians - sum_left_hessian;
         const data_size_t right_count = num_data - left_count;
@@ -4471,8 +4301,9 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
       // rounding prefix.
       const unsigned int best_bin = static_cast<uint32_t>(task->num_bin - 2 - threshold_value);
       const double sum_left_gradient = sum_gradients - hist_grad_buffer_ptr[best_bin];
-      const double sum_left_hessian = sum_hessians - hist_hess_buffer_ptr[best_bin];
-      const data_size_t left_count = num_data - hist_cnt_buffer_ptr[best_bin];
+      const double sum_left_hessian = sum_hessians - (hist_hess_buffer_ptr[best_bin] + kEpsilon);
+      const data_size_t left_count = num_data - static_cast<data_size_t>(
+        CUDARoundInt(hist_hess_buffer_ptr[best_bin] * cnt_factor));
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
       const data_size_t right_count = num_data - left_count;
@@ -4517,8 +4348,9 @@ __device__ void FindBestSplitsForLeafKernelInner_GlobalMemory(
       const unsigned int best_bin = (task->na_as_missing && task->mfb_offset == 1) ?
         threshold_value : static_cast<uint32_t>(threshold_value - task->mfb_offset);
       const double sum_left_gradient = hist_grad_buffer_ptr[best_bin];
-      const double sum_left_hessian = hist_hess_buffer_ptr[best_bin];
-      const data_size_t left_count = hist_cnt_buffer_ptr[best_bin];
+      const double sum_left_hessian = hist_hess_buffer_ptr[best_bin] + kEpsilon;
+      const data_size_t left_count = static_cast<data_size_t>(
+        CUDARoundInt(hist_hess_buffer_ptr[best_bin] * cnt_factor));
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
       const data_size_t right_count = num_data - left_count;
@@ -4607,7 +4439,8 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
   __shared__ bool shared_found_buffer[WARPSIZE];
   __shared__ uint32_t shared_thread_index_buffer[WARPSIZE];
   __shared__ uint32_t best_thread_index;
-  const double cnt_factor = num_data / sum_hessians;
+  const double cnt_denom = CUDACountDenominator(sum_hessians);
+  const double cnt_factor = num_data / cnt_denom;
   const double min_gain_shift = parent_gain + min_gain_to_split;
   double l2 = lambda_l2;
   const bool can_prune = !use_rand && !USE_MC && !use_l1 && !use_smoothing &&
@@ -4699,7 +4532,7 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       const data_size_t left_count = static_cast<data_size_t>(CUDARoundInt(sum_left_hessian * cnt_factor));
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = static_cast<data_size_t>(CUDARoundInt(sum_right_hessian * cnt_factor));
+      const data_size_t right_count = num_data - left_count;
       const double left_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_left_gradient,
         sum_left_hessian, lambda_l1, l2, path_smooth, max_delta_step, left_count, parent_output, bounds);
       const double right_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_right_gradient,
@@ -4873,7 +4706,6 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         double* s_hess = gcat_shared.scan.hess;
         data_size_t* s_cnt = gcat_shared.scan.cnt;
         __shared__ double s_warp_double[WARPSIZE];
-        __shared__ data_size_t s_warp_cnt[WARPSIZE];
         __shared__ uint64_t s_accepted_mask;
         const bool use_accepted_mask = num_cat_thresholds <= 64;
         float pass1_best_lo = -INFINITY;
@@ -4884,16 +4716,19 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
           const double g = hist_reader.Grad(sorted_bin);
           const double h = hist_reader.Hess(sorted_bin);
           s_grad[threadIdx_x] = g;
-          s_hess[threadIdx_x] = threadIdx_x == 0 ? (h + kEpsilon) : h;
-          s_cnt[threadIdx_x] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          s_hess[threadIdx_x] = h;
         }
         __syncthreads();
         SharedChunkedPrefixSumMatchGlobal<double>(
             s_grad, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
         SharedChunkedPrefixSumMatchGlobal<double>(
             s_hess, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
-        SharedChunkedPrefixSumMatchGlobal<data_size_t>(
-            s_cnt, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_cnt);
+        __syncthreads();
+        if (threadIdx_x < num_cat_thresholds) {
+          s_cnt[threadIdx_x] = static_cast<data_size_t>(
+            CUDARoundInt(s_hess[threadIdx_x] * cnt_factor));
+          s_hess[threadIdx_x] += kEpsilon;
+        }
         __syncthreads();
         if (use_accepted_mask) {
           if (threadIdx_x == 0) {
@@ -4956,16 +4791,19 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
           const double g = hist_reader.Grad(sorted_bin);
           const double h = hist_reader.Hess(sorted_bin);
           s_grad[threadIdx_x] = g;
-          s_hess[threadIdx_x] = threadIdx_x == 0 ? (h + kEpsilon) : h;
-          s_cnt[threadIdx_x] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
+          s_hess[threadIdx_x] = h;
         }
         __syncthreads();
         SharedChunkedPrefixSumMatchGlobal<double>(
             s_grad, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
         SharedChunkedPrefixSumMatchGlobal<double>(
             s_hess, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_double);
-        SharedChunkedPrefixSumMatchGlobal<data_size_t>(
-            s_cnt, num_cat_thresholds, static_cast<size_t>(bin_end), s_warp_cnt);
+        __syncthreads();
+        if (threadIdx_x < num_cat_thresholds) {
+          s_cnt[threadIdx_x] = static_cast<data_size_t>(
+            CUDARoundInt(s_hess[threadIdx_x] * cnt_factor));
+          s_hess[threadIdx_x] += kEpsilon;
+        }
         __syncthreads();
         if (use_accepted_mask) {
           if (threadIdx_x == 0) {
@@ -5032,18 +4870,18 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         const double h = hist_reader.Hess(sorted_bin);
         hist_grad_buffer_ptr[bin] = g;
         hist_hess_buffer_ptr[bin] = h;
-        // CPU rounds each category's count separately and sums the roundings.
-        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
-      }
-      if (threadIdx_x == 0) {
-        hist_hess_buffer_ptr[0] += kEpsilon;
       }
       __syncthreads();
       GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
       GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
-      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
+      for (int bin = static_cast<int>(threadIdx_x); bin < num_cat_thresholds; bin += static_cast<int>(blockDim.x)) {
+        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
+          CUDARoundInt(hist_hess_buffer_ptr[bin] * cnt_factor));
+        hist_hess_buffer_ptr[bin] += kEpsilon;
+      }
+      __syncthreads();
       for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
         const double sum_left_gradient = hist_grad_buffer_ptr[bin];
         const double sum_left_hessian = hist_hess_buffer_ptr[bin];
@@ -5098,17 +4936,18 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
         const double h = hist_reader.Hess(sorted_bin);
         hist_grad_buffer_ptr[bin] = g;
         hist_hess_buffer_ptr[bin] = h;
-        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(CUDARoundInt(h * cnt_factor));
-      }
-      if (threadIdx_x == 0) {
-        hist_hess_buffer_ptr[0] += kEpsilon;
       }
       __syncthreads();
       GlobalMemoryPrefixSum<double>(hist_grad_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
       GlobalMemoryPrefixSum<double>(hist_hess_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
       __syncthreads();
-      GlobalMemoryPrefixSum<data_size_t>(hist_cnt_buffer_ptr, static_cast<size_t>(num_cat_thresholds));
+      for (int bin = static_cast<int>(threadIdx_x); bin < num_cat_thresholds; bin += static_cast<int>(blockDim.x)) {
+        hist_cnt_buffer_ptr[bin] = static_cast<data_size_t>(
+          CUDARoundInt(hist_hess_buffer_ptr[bin] * cnt_factor));
+        hist_hess_buffer_ptr[bin] += kEpsilon;
+      }
+      __syncthreads();
       for (int bin = static_cast<int>(threadIdx_x); bin < used_bin && bin < max_num_cat; bin += static_cast<int>(blockDim.x)) {
         const double sum_left_gradient = hist_grad_buffer_ptr[bin];
         const double sum_left_hessian = hist_hess_buffer_ptr[bin];
@@ -5196,13 +5035,10 @@ __device__ void FindBestSplitsForLeafKernelCategoricalInner_GlobalMemory(
       cuda_best_split_info->default_left = false;
       const hist_t sum_left_gradient = best_sum_left_gradient;
       const hist_t sum_left_hessian = best_sum_left_hessian;
-      // CPU stores the sum of per-category roundings (see the shared variant).
-      // The count comes from the winning pass's register: the cnt buffer holds
-      // only the right-to-left prefixes by now.
       const data_size_t left_count = best_left_count;
       const double sum_right_gradient = sum_gradients - sum_left_gradient;
       const double sum_right_hessian = sum_hessians - sum_left_hessian;
-      const data_size_t right_count = static_cast<data_size_t>(CUDARoundInt(sum_right_hessian * cnt_factor));
+      const data_size_t right_count = num_data - left_count;
       const double left_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_left_gradient,
         sum_left_hessian, lambda_l1, l2, path_smooth, max_delta_step, left_count, parent_output, bounds);
       const double right_output = CategoricalLeafOutput<USE_SPECIAL, USE_MC>(sum_right_gradient,

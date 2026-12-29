@@ -378,42 +378,8 @@ __device__ void EvalNumFeatureWarp32(
   if (lane == 31) next_sbin = 256u;
 
   const bool is_fin_boundary = (lane < n_fin) && (lane == n_fin - 1 || sbin < next_sbin);
-  const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, is_fin_boundary);
-  const uint32_t below = bmask & ((lane == 0) ? 0u : ((1u << lane) - 1u));
-  const int prev_b = (below == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(below))));
-  const int prev_b_idx = (prev_b >= 0) ? prev_b : 0;
-  const double shfl_pg = __shfl_sync(0xFFFFFFFFu, pg, prev_b_idx);
-  const double shfl_ph = __shfl_sync(0xFFFFFFFFu, ph, prev_b_idx);
-  const double prev_pg = (prev_b >= 0) ? shfl_pg : 0.0;
-  const double prev_ph = (prev_b >= 0) ? shfl_ph : 0.0;
-  const double bin_g = is_fin_boundary ? (pg - prev_pg) : 0.0;
-  const double bin_h = is_fin_boundary ? (ph - prev_ph) : 0.0;
-  const int32_t bin_eff = (is_fin_boundary && (bin_g != 0.0 || bin_h != 0.0))
-                              ? static_cast<int32_t>(CUDARoundInt(bin_h * cnt_factor))
-                              : 0;
-  const int32_t pref_eff = WarpInclusiveScanInt32(bin_eff, lane);
-
   const double fin_tot_g = __shfl_sync(0xFFFFFFFFu, pg, n_fin - 1);
   const double fin_tot_h = __shfl_sync(0xFFFFFFFFu, ph, n_fin - 1);
-  const int32_t fin_tot_eff = __shfl_sync(0xFFFFFFFFu, pref_eff, n_fin - 1);
-
-  // When most_freq_bin == 0 (offset == 1), FeatureHistogram derives bin 0's effective count as
-  // n_rows - sum_{b >= 1} RoundInt(h_b * cnt_factor) in forward scans.
-  int32_t fwd_eff_delta = 0;
-  if (has_na_bin && na_cnt > 0 && meta.mfb_is_zero != 0u) {
-    const uint32_t bin0_bmask = __ballot_sync(0xFFFFFFFFu, is_fin_boundary && sbin == 0u);
-    const int b0_lane = (bin0_bmask != 0u) ? (__ffs(bin0_bmask) - 1) : 0;
-    const int32_t shfl_b0_eff = __shfl_sync(0xFFFFFFFFu, bin_eff, b0_lane);
-    const int32_t bin0_eff_rounded = (bin0_bmask != 0u) ? shfl_b0_eff : 0;
-    const int32_t non_zero_fin_eff = fin_tot_eff - bin0_eff_rounded;
-    const double na_g = sum_g - fin_tot_g;
-    const double na_h = (sum_h_eps - 2.0 * kEpsilon) - fin_tot_h;
-    const int32_t na_eff = (na_g != 0.0 || na_h != 0.0)
-                               ? static_cast<int32_t>(CUDARoundInt(na_h * cnt_factor))
-                               : 0;
-    const int32_t bin0_eff_true = n_rows - (non_zero_fin_eff + na_eff);
-    fwd_eff_delta = bin0_eff_true - bin0_eff_rounded;
-  }
 
   bool best_ok = false;
   double best_g = -1e300;
@@ -457,22 +423,27 @@ __device__ void EvalNumFeatureWarp32(
   // Pass 1a: Leading reverse NaN-left split when bin 0 is empty and NaNs exist (all NaNs left, all finite right).
   if (lane == 0 && has_na_bin && na_cnt > 0 && sbin > 0u) {
     const double rh_eps = fin_tot_h + kEpsilon;
-    try_eval(sbin - 1u, 1u, sum_g - fin_tot_g, sum_h_eps - rh_eps, n_rows - fin_tot_eff, na_cnt);
+    const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(fin_tot_h * cnt_factor));
+    try_eval(sbin - 1u, 1u, sum_g - fin_tot_g, sum_h_eps - rh_eps, n_rows - rc_eff, na_cnt);
   }
 
   // Pass 1b: REVERSE (default_left = 1), strictly interior finite boundaries (lane < n_fin - 1).
   if (is_fin_boundary && lane < n_fin - 1) {
     const uint32_t th = next_sbin - 1u;
     const double rg = fin_tot_g - pg;
-    const double rh_eps = (fin_tot_h - ph) + kEpsilon;
-    const int32_t rc_eff = fin_tot_eff - pref_eff;
+    const double rh_raw = fin_tot_h - ph;
+    const double rh_eps = rh_raw + kEpsilon;
+    const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
     const int32_t rc_phys = n_fin - (lane + 1);
     try_eval(th, 1u, sum_g - rg, sum_h_eps - rh_eps, n_rows - rc_eff, n_rows - rc_phys);
   }
 
-  // Pass 2: FORWARD (default_left = 0), only when NaN rows exist (includes finite-vs-NaN at lane == n_fin - 1).
-  if (has_na_bin && na_cnt > 0 && is_fin_boundary) {
-    try_eval(sbin, 0u, pg, ph + kEpsilon, pref_eff + fwd_eff_delta, lane + 1);
+  // Pass 2: FORWARD (default_left = 0) for NaN-enabled features (even when na_cnt == 0,
+  // because left-rounded vs right-rounded counts can differ at half-row ties; finite-vs-NaN
+  // at lane == n_fin - 1 requires na_cnt > 0).
+  if (has_na_bin && is_fin_boundary && (na_cnt > 0 || lane < n_fin - 1)) {
+    const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(ph * cnt_factor));
+    try_eval(sbin, 0u, pg, ph + kEpsilon, lc_eff, lane + 1);
   }
 
   WarpReduceBestNumSplit(
@@ -564,78 +535,13 @@ __device__ void EvalNumFeatureWarp64(
   const bool is_fb0 = (lane < n_fin) && (lane == n_fin - 1 || sb0 < next_sb0);
   const bool is_fb1 = (lane + 32 < n_fin) && (lane + 32 == n_fin - 1 || sb1 < next_sb1);
 
-  const uint32_t bm0 = __ballot_sync(0xFFFFFFFFu, is_fb0);
-  const uint32_t bm1 = __ballot_sync(0xFFFFFFFFu, is_fb1);
-
-  // Per-bin (g, h) & exact RoundInt(bin_h * cnt_factor) for half 0.
-  const uint32_t below0 = bm0 & ((lane == 0) ? 0u : ((1u << lane) - 1u));
-  const int pb0 = (below0 == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(below0))));
-  const int pb0_idx = (pb0 >= 0) ? pb0 : 0;
-  const double shfl_pg0 = __shfl_sync(0xFFFFFFFFu, pg0, pb0_idx);
-  const double shfl_ph0 = __shfl_sync(0xFFFFFFFFu, ph0, pb0_idx);
-  const double ppg0 = (pb0 >= 0) ? shfl_pg0 : 0.0;
-  const double pph0 = (pb0 >= 0) ? shfl_ph0 : 0.0;
-  const double bg0 = is_fb0 ? (pg0 - ppg0) : 0.0;
-  const double bh0 = is_fb0 ? (ph0 - pph0) : 0.0;
-  const int32_t be0 = (is_fb0 && (bg0 != 0.0 || bh0 != 0.0))
-                          ? static_cast<int32_t>(CUDARoundInt(bh0 * cnt_factor))
-                          : 0;
-  const int32_t pe0 = WarpInclusiveScanInt32(be0, lane);
-  const int32_t tot_e0 = __shfl_sync(0xFFFFFFFFu, pe0, 31);
-
-  // Per-bin (g, h) & exact RoundInt(bin_h * cnt_factor) for half 1.
-  const uint32_t below1 = bm1 & ((lane == 0) ? 0u : ((1u << lane) - 1u));
-  const int pb1 = (below1 == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(below1))));
-  const int last_bm0 = (bm0 == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(bm0))));
-  const int last_bm0_idx = (last_bm0 >= 0) ? last_bm0 : 0;
-  const int pb1_idx = (pb1 >= 0) ? pb1 : 0;
-  const double shfl_pg1_0 = __shfl_sync(0xFFFFFFFFu, pg0, last_bm0_idx);
-  const double shfl_ph1_0 = __shfl_sync(0xFFFFFFFFu, ph0, last_bm0_idx);
-  const double shfl_pg1_1 = __shfl_sync(0xFFFFFFFFu, pg1, pb1_idx);
-  const double shfl_ph1_1 = __shfl_sync(0xFFFFFFFFu, ph1, pb1_idx);
-  const double ppg1_from_0 = (last_bm0 >= 0) ? shfl_pg1_0 : 0.0;
-  const double pph1_from_0 = (last_bm0 >= 0) ? shfl_ph1_0 : 0.0;
-  const double ppg1_from_1 = (pb1 >= 0) ? shfl_pg1_1 : 0.0;
-  const double pph1_from_1 = (pb1 >= 0) ? shfl_ph1_1 : 0.0;
-  const double ppg1 = (pb1 >= 0) ? ppg1_from_1 : ppg1_from_0;
-  const double pph1 = (pb1 >= 0) ? pph1_from_1 : pph1_from_0;
-  const double bg1 = is_fb1 ? (pg1 - ppg1) : 0.0;
-  const double bh1 = is_fb1 ? (ph1 - pph1) : 0.0;
-  const int32_t be1 = (is_fb1 && (bg1 != 0.0 || bh1 != 0.0))
-                          ? static_cast<int32_t>(CUDARoundInt(bh1 * cnt_factor))
-                          : 0;
-  const int32_t pe1 = tot_e0 + WarpInclusiveScanInt32(be1, lane);
-
   double fin_tot_g, fin_tot_h;
-  int32_t fin_tot_eff;
   if (n_fin <= 32) {
     fin_tot_g = __shfl_sync(0xFFFFFFFFu, pg0, n_fin - 1);
     fin_tot_h = __shfl_sync(0xFFFFFFFFu, ph0, n_fin - 1);
-    fin_tot_eff = __shfl_sync(0xFFFFFFFFu, pe0, n_fin - 1);
   } else {
     fin_tot_g = __shfl_sync(0xFFFFFFFFu, pg1, n_fin - 33);
     fin_tot_h = __shfl_sync(0xFFFFFFFFu, ph1, n_fin - 33);
-    fin_tot_eff = __shfl_sync(0xFFFFFFFFu, pe1, n_fin - 33);
-  }
-
-  // mfb_is_zero forward-scan correction for bin 0 effective count.
-  int32_t fwd_eff_delta = 0;
-  if (has_na_bin && na_cnt > 0 && meta.mfb_is_zero != 0u) {
-    const uint32_t b0_m0 = __ballot_sync(0xFFFFFFFFu, is_fb0 && sb0 == 0u);
-    const uint32_t b0_m1 = __ballot_sync(0xFFFFFFFFu, is_fb1 && sb1 == 0u);
-    const int idx0 = (b0_m0 != 0u) ? (__ffs(b0_m0) - 1) : 0;
-    const int idx1 = (b0_m1 != 0u) ? (__ffs(b0_m1) - 1) : 0;
-    const int32_t shfl0 = __shfl_sync(0xFFFFFFFFu, be0, idx0);
-    const int32_t shfl1 = __shfl_sync(0xFFFFFFFFu, be1, idx1);
-    const int32_t bin0_eff_rounded = (b0_m0 != 0u) ? shfl0 : ((b0_m1 != 0u) ? shfl1 : 0);
-    const int32_t non_zero_fin_eff = fin_tot_eff - bin0_eff_rounded;
-    const double na_g = sum_g - fin_tot_g;
-    const double na_h = (sum_h_eps - 2.0 * kEpsilon) - fin_tot_h;
-    const int32_t na_eff = (na_g != 0.0 || na_h != 0.0)
-                               ? static_cast<int32_t>(CUDARoundInt(na_h * cnt_factor))
-                               : 0;
-    const int32_t bin0_eff_true = n_rows - (non_zero_fin_eff + na_eff);
-    fwd_eff_delta = bin0_eff_true - bin0_eff_rounded;
   }
 
   bool best_ok = false;
@@ -680,26 +586,29 @@ __device__ void EvalNumFeatureWarp64(
   // Pass 1a: Leading reverse NaN-left split when bin 0 is empty and NaNs exist.
   if (lane == 0 && has_na_bin && na_cnt > 0 && sb0 > 0u) {
     const double rh_eps = fin_tot_h + kEpsilon;
-    try_eval(sb0 - 1u, 1u, sum_g - fin_tot_g, sum_h_eps - rh_eps, n_rows - fin_tot_eff, na_cnt);
+    const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(fin_tot_h * cnt_factor));
+    try_eval(sb0 - 1u, 1u, sum_g - fin_tot_g, sum_h_eps - rh_eps, n_rows - rc_eff, na_cnt);
   }
 
-  auto eval_slot = [&](int32_t pos, bool is_fb, uint32_t sb, uint32_t nsb, double pg, double ph, int32_t pe) {
+  auto eval_slot = [&](int32_t pos, bool is_fb, uint32_t sb, uint32_t nsb, double pg, double ph) {
     if (!is_fb) return;
     if (pos < n_fin - 1) {
       const uint32_t th = nsb - 1u;
       const double rg = fin_tot_g - pg;
-      const double rh_eps = (fin_tot_h - ph) + kEpsilon;
-      const int32_t rc_eff = fin_tot_eff - pe;
+      const double rh_raw = fin_tot_h - ph;
+      const double rh_eps = rh_raw + kEpsilon;
+      const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
       const int32_t rc_phys = n_fin - (pos + 1);
       try_eval(th, 1u, sum_g - rg, sum_h_eps - rh_eps, n_rows - rc_eff, n_rows - rc_phys);
     }
-    if (has_na_bin && na_cnt > 0) {
-      try_eval(sb, 0u, pg, ph + kEpsilon, pe + fwd_eff_delta, pos + 1);
+    if (has_na_bin && (na_cnt > 0 || pos < n_fin - 1)) {
+      const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(ph * cnt_factor));
+      try_eval(sb, 0u, pg, ph + kEpsilon, lc_eff, pos + 1);
     }
   };
 
-  eval_slot(lane, is_fb0, sb0, next_sb0, pg0, ph0, pe0);
-  eval_slot(lane + 32, is_fb1, sb1, next_sb1, pg1, ph1, pe1);
+  eval_slot(lane, is_fb0, sb0, next_sb0, pg0, ph0);
+  eval_slot(lane + 32, is_fb1, sb1, next_sb1, pg1, ph1);
 
   WarpReduceBestNumSplit(
       best_ok, best_g, best_tk, best_th, best_dl,
@@ -792,8 +701,6 @@ __device__ void EvalFeatureHistBlock(
     const uint32_t max_num_bin = has_na_bin ? (num_bin - 1u) : num_bin;
     const uint32_t na_bin = num_bin - 1u;
     const int32_t na_cnt = has_na_bin ? s_cnt[na_bin] : 0;
-    const double na_g = has_na_bin ? s_g[na_bin] : 0.0;
-    const double na_h = has_na_bin ? s_h[na_bin] : 0.0;
     const uint32_t ub = static_cast<uint32_t>(tid);
 
     if (max_num_bin < 2u && !(has_na_bin && max_num_bin >= 1u && na_cnt > 0)) {
@@ -804,13 +711,7 @@ __device__ void EvalFeatureHistBlock(
     const double my_g = in_fin ? s_g[tid] : 0.0;
     const double my_h = in_fin ? s_h[tid] : 0.0;
     const int32_t my_c = in_fin ? s_cnt[tid] : 0;
-    const int32_t my_e = (in_fin && (my_g != 0.0 || my_h != 0.0))
-                             ? static_cast<int32_t>(CUDARoundInt(my_h * cnt_factor))
-                             : 0;
     const int32_t next_c = (ub + 1u < max_num_bin) ? s_cnt[ub + 1u] : 0;
-    const int32_t bin0_eff_rounded = (s_g[0] != 0.0 || s_h[0] != 0.0)
-                                         ? static_cast<int32_t>(CUDARoundInt(s_h[0] * cnt_factor))
-                                         : 0;
 
     // MissingType::Zero default-bin stats.
     const uint32_t def_b = static_cast<uint32_t>(meta.default_bin);
@@ -818,25 +719,19 @@ __device__ void EvalFeatureHistBlock(
     const double def_g = (is_zero_miss && def_b < max_num_bin) ? s_g[def_b] : 0.0;
     const double def_h = (is_zero_miss && def_b < max_num_bin) ? s_h[def_b] : 0.0;
     const int32_t def_c = (is_zero_miss && def_b < max_num_bin) ? s_cnt[def_b] : 0;
-    const int32_t def_e = (is_zero_miss && def_b < max_num_bin && (def_g != 0.0 || def_h != 0.0))
-                              ? static_cast<int32_t>(CUDARoundInt(def_h * cnt_factor))
-                              : 0;
 
     __shared__ double sw_g[kSmallWarps];
     __shared__ double sw_h[kSmallWarps];
-    __shared__ int32_t sw_e[kSmallWarps];
     __shared__ int32_t sw_c[kSmallWarps];
     __shared__ uint32_t s_red_tk[kSmallBlock];
 
     double wg = WarpInclusiveScanDouble(my_g, lane);
     double wh = WarpInclusiveScanDouble(my_h, lane);
-    int32_t we = WarpInclusiveScanInt32(my_e, lane);
     int32_t wc = WarpInclusiveScanInt32(my_c, lane);
 
     if (lane == 31) {
       sw_g[warp] = wg;
       sw_h[warp] = wh;
-      sw_e[warp] = we;
       sw_c[warp] = wc;
     }
     __syncthreads();
@@ -844,25 +739,21 @@ __device__ void EvalFeatureHistBlock(
     if (warp == 0) {
       double tg = (lane < kSmallWarps) ? sw_g[lane] : 0.0;
       double th = (lane < kSmallWarps) ? sw_h[lane] : 0.0;
-      int32_t te = (lane < kSmallWarps) ? sw_e[lane] : 0;
       int32_t tc = (lane < kSmallWarps) ? sw_c[lane] : 0;
 #pragma unroll
       for (int off = 1; off < kSmallWarps; off <<= 1) {
         const double ug = __shfl_up_sync(0xFFFFFFFFu, tg, off);
         const double uh = __shfl_up_sync(0xFFFFFFFFu, th, off);
-        const int32_t up_e = __shfl_up_sync(0xFFFFFFFFu, te, off);
         const int32_t uc = __shfl_up_sync(0xFFFFFFFFu, tc, off);
         if (lane >= off) {
           tg += ug;
           th += uh;
-          te += up_e;
           tc += uc;
         }
       }
       if (lane < kSmallWarps) {
         sw_g[lane] = tg;
         sw_h[lane] = th;
-        sw_e[lane] = te;
         sw_c[lane] = tc;
       }
     }
@@ -870,28 +761,14 @@ __device__ void EvalFeatureHistBlock(
 
     const double woff_g = (warp > 0) ? sw_g[warp - 1] : 0.0;
     const double woff_h = (warp > 0) ? sw_h[warp - 1] : 0.0;
-    const int32_t woff_e = (warp > 0) ? sw_e[warp - 1] : 0;
     const int32_t woff_c = (warp > 0) ? sw_c[warp - 1] : 0;
     const double pg = wg + woff_g;
     const double ph = wh + woff_h;
-    const int32_t pe = we + woff_e;
     const int32_t pc = wc + woff_c;
 
     const double fin_tot_g = sw_g[kSmallWarps - 1];
     const double fin_tot_h = sw_h[kSmallWarps - 1];
-    const int32_t fin_tot_e = sw_e[kSmallWarps - 1];
     const int32_t fin_tot_c = sw_c[kSmallWarps - 1];
-
-    // mfb_is_zero forward-scan correction for bin 0 effective count.
-    int32_t fwd_eff_delta = 0;
-    if (meta.mfb_is_zero != 0u && (has_na_bin || (is_zero_miss && def_b != 0u))) {
-      const int32_t non_zero_fin_eff = fin_tot_e - bin0_eff_rounded;
-      const int32_t na_eff = (has_na_bin && na_cnt > 0 && (na_g != 0.0 || na_h != 0.0))
-                                 ? static_cast<int32_t>(CUDARoundInt(na_h * cnt_factor))
-                                 : 0;
-      const int32_t bin0_eff_true = n_rows - (non_zero_fin_eff + na_eff);
-      fwd_eff_delta = bin0_eff_true - bin0_eff_rounded;
-    }
 
     bool my_ok = false;
     double my_gain = -1e300;
@@ -936,8 +813,9 @@ __device__ void EvalFeatureHistBlock(
       // MissingType::None: reverse scan (default_left = 1). Skip empty bin b+1!
       if (max_num_bin >= 2u && ub + 1u < max_num_bin && next_c > 0) {
         const double rg = fin_tot_g - pg;
-        const double rh_eps = (fin_tot_h - ph) + kEpsilon;
-        const int32_t rc_eff = fin_tot_e - pe;
+        const double rh_raw = fin_tot_h - ph;
+        const double rh_eps = rh_raw + kEpsilon;
+        const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
         const int32_t rc_phys = fin_tot_c - pc;
         eval_local(1u, sum_g - rg, sum_h_eps - rh_eps, n_rows - rc_eff, n_rows - rc_phys);
       }
@@ -945,31 +823,33 @@ __device__ void EvalFeatureHistBlock(
       // MissingType::NaN: Pass 1 reverse (dl=1), Pass 2 forward (dl=0, includes finite-vs-NaN at max_num_bin-1).
       if (max_num_bin >= 2u && ub + 1u < max_num_bin && next_c > 0) {
         const double rg = fin_tot_g - pg;
-        const double rh_eps = (fin_tot_h - ph) + kEpsilon;
-        const int32_t rc_eff = fin_tot_e - pe;
+        const double rh_raw = fin_tot_h - ph;
+        const double rh_eps = rh_raw + kEpsilon;
+        const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
         const int32_t rc_phys = fin_tot_c - pc;
         eval_local(1u, sum_g - rg, sum_h_eps - rh_eps, n_rows - rc_eff, n_rows - rc_phys);
       }
-      if (na_cnt > 0 && in_fin && my_c > 0) {
-        eval_local(0u, pg, ph + kEpsilon, pe + fwd_eff_delta, pc);
+      if (in_fin && my_c > 0 && (na_cnt > 0 || ub + 1u < max_num_bin)) {
+        const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(ph * cnt_factor));
+        eval_local(0u, pg, ph + kEpsilon, lc_eff, pc);
       }
     } else if (max_num_bin >= 2u && ub + 1u < max_num_bin) {
       // MissingType::Zero: Pass 1 reverse (def_b -> left, dl=1), Pass 2 forward (def_b -> right, dl=0).
       const bool def_on_right = (def_b > ub);
       const double rg = (fin_tot_g - pg) - (def_on_right ? def_g : 0.0);
-      const double rh_eps = ((fin_tot_h - ph) - (def_on_right ? def_h : 0.0)) + kEpsilon;
-      const int32_t rc_eff = (fin_tot_e - pe) - (def_on_right ? def_e : 0);
+      const double rh_raw = (fin_tot_h - ph) - (def_on_right ? def_h : 0.0);
+      const double rh_eps = rh_raw + kEpsilon;
+      const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
       const int32_t rc_phys = (fin_tot_c - pc) - (def_on_right ? def_c : 0);
       eval_local(1u, sum_g - rg, sum_h_eps - rh_eps, n_rows - rc_eff, n_rows - rc_phys);
 
-      if (def_c > 0) {
-        const bool def_on_left = (def_b <= ub);
-        const double lg = pg - (def_on_left ? def_g : 0.0);
-        const double lh_eps = (ph - (def_on_left ? def_h : 0.0)) + kEpsilon;
-        const int32_t lc_eff = (pe + fwd_eff_delta) - (def_on_left ? def_e : 0);
-        const int32_t lc_phys = pc - (def_on_left ? def_c : 0);
-        eval_local(0u, lg, lh_eps, lc_eff, lc_phys);
-      }
+      const bool def_on_left = (def_b <= ub);
+      const double lg = pg - (def_on_left ? def_g : 0.0);
+      const double lh_raw = ph - (def_on_left ? def_h : 0.0);
+      const double lh_eps = lh_raw + kEpsilon;
+      const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
+      const int32_t lc_phys = pc - (def_on_left ? def_c : 0);
+      eval_local(0u, lg, lh_eps, lc_eff, lc_phys);
     }
 
     // Parallel block reduction across 256 threads to find winning bin.
@@ -1134,28 +1014,26 @@ __device__ void EvalFeatureHistBlock(
         for (int pass = 0; pass < 2; ++pass) {
           const int dir = dirs[pass];
           int pos = starts[pass];
-          int32_t cnt_cur_group = 0;
+          int32_t last_accepted_lc = 0;
           double lg = 0.0, lh = kEpsilon;
-          int32_t lc_eff = 0, lc_phys = 0;
+          int32_t lc_phys = 0;
           for (int i = 0; i < scan_limit; ++i) {
             const uint32_t b = ctr_bins[pos];
             pos += dir;
             const double bg = s_g[b];
             const double bh = s_h[b];
-            const int32_t cnt = static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
             lg += bg;
             lh += bh;
-            lc_eff += cnt;
+            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt((lh - kEpsilon) * cnt_factor));
             lc_phys += s_cnt[b];
-            cnt_cur_group += cnt;
 
             if (lc_eff < hp.min_data_in_leaf || lh < hp.min_sum_hessian_in_leaf) continue;
             const int32_t rc_eff = n_rows - lc_eff;
             if (rc_eff < hp.min_data_in_leaf || rc_eff < hp.min_data_per_group) break;
             const double rh = sum_h_eps - lh;
             if (rh < hp.min_sum_hessian_in_leaf) break;
-            if (cnt_cur_group < hp.min_data_per_group) continue;
-            cnt_cur_group = 0;
+            if (lc_eff - last_accepted_lc < hp.min_data_per_group) continue;
+            last_accepted_lc = lc_eff;
             const int32_t rc_phys = n_rows - lc_phys;
             if (lc_phys <= 0 || rc_phys <= 0) continue;
 
@@ -1488,7 +1366,9 @@ __global__ void GrowSmallTreesBatchKernel(
         continue;
       }
 
-      const double cnt_factor = static_cast<double>(l_cnt) / l_sum_h_eps;
+      const double cnt_denom = (l_sum_h_eps > 3.0 * kEpsilon && (l_sum_h_eps + 2.0 * kEpsilon) != l_sum_h_eps)
+          ? (l_sum_h_eps - 2.0 * kEpsilon) : l_sum_h_eps;
+      const double cnt_factor = static_cast<double>(l_cnt) / cnt_denom;
       const double parent_gain = SmallLeafGain(
           l_sum_g, l_sum_h_eps, l_cnt,
           hp.lambda_l1, hp.lambda_l2, hp.max_delta_step, hp.path_smooth, l_pout);

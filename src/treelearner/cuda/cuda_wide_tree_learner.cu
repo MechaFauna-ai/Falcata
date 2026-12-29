@@ -209,7 +209,8 @@ __global__ void WideHistAndSplitKernel(
   const double sum_g = active_sum_g[slot];
   const double sum_h = active_sum_h[slot];
   const double sum_h_eps = sum_h + 2.0 * kEpsilon;
-  const double cnt_factor = (sum_h_eps > kEpsilon) ? (static_cast<double>(n_rows) / sum_h_eps) : 0.0;
+  const double cnt_denom = (sum_h > kEpsilon) ? sum_h : sum_h_eps;
+  const double cnt_factor = (sum_h_eps > kEpsilon) ? (static_cast<double>(n_rows) / cnt_denom) : 0.0;
   const double parent_out = active_parent_out[slot];
   const double parent_gain = WideLeafGain(sum_g, sum_h_eps, static_cast<int32_t>(n_rows),
                                           lambda_l1, lambda_l2, max_delta_step,
@@ -287,18 +288,17 @@ __global__ void WideHistAndSplitKernel(
   if (max_num_bin >= 2u || (has_na_bin && max_num_bin >= 1u && na_cnt > 0)) {
     if (!has_na_bin && meta.missing_type != 1u) {
       // MissingType::None: scan right-to-left (default_left=1), matching FeatureHistogram and
-      // CUDABestSplitFinder's reverse-scan threshold selection and kEpsilon Hessian seeding.
-      double rg = 0.0, rh = kEpsilon;
-      int32_t rc_eff = 0, rc_phys = 0;
+      // CUDABestSplitFinder's reverse-scan threshold selection and unseeded raw Hessian count rounding.
+      double rg = 0.0, rh_raw = 0.0;
+      int32_t rc_phys = 0;
       for (int32_t b = static_cast<int32_t>(max_num_bin) - 2; b >= 0; --b) {
         const uint32_t ub = static_cast<uint32_t>(b);
         const double bg = s_g[ub + 1u];
         const double bh = s_h[ub + 1u];
         rg += bg;
-        rh += bh;
-        if (bg != 0.0 || bh != 0.0) {
-          rc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-        }
+        rh_raw += bh;
+        const double rh = rh_raw + kEpsilon;
+        const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
         rc_phys += s_cnt[ub + 1u];
         if (ub < et_lo || ub > et_hi) continue;
         eval_split(ub, sum_g - rg, sum_h_eps - rh,
@@ -309,17 +309,16 @@ __global__ void WideHistAndSplitKernel(
       // MissingType::NaN: match CUDABestSplitFinder task order (REVERSE/default_left=1 first,
       // then FORWARD/default_left=0 including b == max_num_bin - 1 for finite-vs-NaN splits).
       if (max_num_bin >= 2u) {
-        double rg = 0.0, rh = kEpsilon;
-        int32_t rc_eff = 0, rc_phys = 0;
+        double rg = 0.0, rh_raw = 0.0;
+        int32_t rc_phys = 0;
         for (int32_t b = static_cast<int32_t>(max_num_bin) - 2; b >= 0; --b) {
           const uint32_t ub = static_cast<uint32_t>(b);
           const double bg = s_g[ub + 1u];
           const double bh = s_h[ub + 1u];
           rg += bg;
-          rh += bh;
-          if (bg != 0.0 || bh != 0.0) {
-            rc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-          }
+          rh_raw += bh;
+          const double rh = rh_raw + kEpsilon;
+          const int32_t rc_eff = static_cast<int32_t>(CUDARoundInt(rh_raw * cnt_factor));
           rc_phys += s_cnt[ub + 1u];
           if (ub < et_lo || ub > et_hi) continue;
           eval_split(ub, sum_g - rg, sum_h_eps - rh,
@@ -327,20 +326,23 @@ __global__ void WideHistAndSplitKernel(
                      static_cast<int32_t>(n_rows) - rc_phys, 1u);
         }
       }
-      if (na_cnt > 0) {
-        double lg = 0.0, lh = kEpsilon;
-        int32_t lc_eff = 0, lc_phys = 0;
-        const uint32_t fwd_limit = (extra_trees != 0 && max_num_bin >= 2u) ? (et_hi + 1u) : max_num_bin;
-        for (uint32_t b = 0u; b < max_num_bin; ++b) {
+      // Run FORWARD even when na_cnt == 0 so left-rounded counts match CPU at half-row ties
+      // (b == max_num_bin - 1 is finite-vs-NaN and only valid when na_cnt > 0).
+      {
+        double lg = 0.0, lh_raw = 0.0;
+        int32_t lc_phys = 0;
+        const uint32_t fwd_limit = (extra_trees != 0 && max_num_bin >= 2u)
+            ? (et_hi + 1u)
+            : (na_cnt > 0 ? max_num_bin : (max_num_bin > 0u ? max_num_bin - 1u : 0u));
+        for (uint32_t b = 0u; b < fwd_limit; ++b) {
           const double bg = s_g[b];
           const double bh = s_h[b];
           lg += bg;
-          lh += bh;
-          if (bg != 0.0 || bh != 0.0) {
-            lc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-          }
+          lh_raw += bh;
+          const double lh = lh_raw + kEpsilon;
+          const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
           lc_phys += s_cnt[b];
-          if (extra_trees != 0 && max_num_bin >= 2u && (b < et_lo || b >= fwd_limit)) continue;
+          if (extra_trees != 0 && max_num_bin >= 2u && b < et_lo) continue;
           eval_split(b, lg, lh, lc_eff, lc_phys, 0u);
         }
       }
@@ -348,47 +350,43 @@ __global__ void WideHistAndSplitKernel(
       // MissingType::Zero fallback (guarded in CanUse, retained for completeness).
       const double def_g = s_g[meta.default_bin];
       const double def_h = s_h[meta.default_bin];
-      const int32_t def_eff = (def_g != 0.0 || def_h != 0.0)
-                                  ? static_cast<int32_t>(CUDARoundInt(def_h * cnt_factor))
-                                  : 0;
       const int32_t def_phys = s_cnt[meta.default_bin];
-      double lg = 0.0, lh = kEpsilon;
-      int32_t lc_eff = 0, lc_phys = 0;
+      double lg = 0.0, lh_raw = 0.0;
+      int32_t lc_phys = 0;
       for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
         const double bg = s_g[b];
         const double bh = s_h[b];
         lg += bg;
-        lh += bh;
-        if (bg != 0.0 || bh != 0.0) {
-          lc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-        }
+        lh_raw += bh;
         lc_phys += s_cnt[b];
         if (b < et_lo || b > et_hi) continue;
         if (b >= meta.default_bin) {
-          eval_split(b, lg - def_g, lh - def_h, lc_eff - def_eff, lc_phys - def_phys, 0u);
+          const double lh_eff_raw = lh_raw - def_h;
+          const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_eff_raw * cnt_factor));
+          eval_split(b, lg - def_g, lh_eff_raw + kEpsilon, lc_eff, lc_phys - def_phys, 0u);
         } else {
-          eval_split(b, lg, lh, lc_eff, lc_phys, 1u);
+          const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
+          eval_split(b, lg, lh_raw + kEpsilon, lc_eff, lc_phys, 1u);
         }
       }
       if (def_phys > 0) {
         lg = 0.0;
-        lh = kEpsilon;
-        lc_eff = 0;
+        lh_raw = 0.0;
         lc_phys = 0;
         for (uint32_t b = 0u; b + 1u < max_num_bin; ++b) {
           const double bg = s_g[b];
           const double bh = s_h[b];
           lg += bg;
-          lh += bh;
-          if (bg != 0.0 || bh != 0.0) {
-            lc_eff += static_cast<int32_t>(CUDARoundInt(bh * cnt_factor));
-          }
+          lh_raw += bh;
           lc_phys += s_cnt[b];
           if (b < et_lo || b > et_hi) continue;
           if (b < meta.default_bin) {
-            eval_split(b, lg + def_g, lh + def_h, lc_eff + def_eff, lc_phys + def_phys, 1u);
+            const double lh_eff_raw = lh_raw + def_h;
+            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_eff_raw * cnt_factor));
+            eval_split(b, lg + def_g, lh_eff_raw + kEpsilon, lc_eff, lc_phys + def_phys, 1u);
           } else {
-            eval_split(b, lg, lh, lc_eff, lc_phys, 1u);
+            const int32_t lc_eff = static_cast<int32_t>(CUDARoundInt(lh_raw * cnt_factor));
+            eval_split(b, lg, lh_raw + kEpsilon, lc_eff, lc_phys, 1u);
           }
         }
       }

@@ -119,8 +119,7 @@ def test_cat_zero_regularisation_custom_objective_extremes_cuda(case):
         "objective": fobj,
         "quant_mode": "none",
         # Keep cat_smooth=0 so whole_cat_zero_hess still produces exact +-Inf sort ratios
-        # (grad / (0 + 0)) at the root while keeping leaf outputs finite; the all-zero l2
-        # case is checked separately below to verify a clean non-finite-leaf error with no fault.
+        # (grad / (0 + 0)) at the root; the all-zero l2 case is checked separately below.
         "lambda_l2": 1e-3 if case == "whole_cat_zero_hess" else 0,
     }
     bst = flc.train(params, flc.Dataset(x, y, categorical_feature=[0]), num_boost_round=8)
@@ -142,10 +141,14 @@ def test_cat_whole_cat_zero_hess_zero_l2_clean_error_no_cuda_fault():
         hess = np.where(zero_hess_cats, 0.0, 1.0).astype(np.float32)
         return grad, hess
 
-    with pytest.raises(flc.basic.FalcataError, match="non-finite leaf output"):
-        flc.train({**ZERO_REG, "objective": fobj, "quant_mode": "none"}, flc.Dataset(x, y, categorical_feature=[0]), 4)
+    # With round-once count estimation, zero-Hessian categories estimate count 0 (< min_data_in_leaf=1)
+    # and cannot be isolated into a zero-Hessian leaf, so training stays finite with no CUDA fault.
+    bst_zero = flc.train(
+        {**ZERO_REG, "objective": fobj, "quant_mode": "none"}, flc.Dataset(x, y, categorical_feature=[0]), 4
+    )
+    assert np.isfinite(bst_zero.predict(x)).all()
 
-    # Verify the CUDA context is clean (no sticky illegal memory access) after the error.
+    # Verify the CUDA context remains clean (no sticky illegal memory access) on subsequent training.
     bst = flc.train(
         {**ZERO_REG, "objective": "regression", "quant_mode": "none"},
         flc.Dataset(x, y, categorical_feature=[0]),
