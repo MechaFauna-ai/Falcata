@@ -631,6 +631,14 @@ class Booster {
   uint64_t train_data_target_version_ = 0;
   /*! \brief Number of trees when an ordinal_cdf objective took the bin means of the model before it */
   int ordinal_old_means_num_models_ = 0;
+  /*! \brief Whether ordinal_thresholds were auto-chosen from training labels rather than explicitly specified */
+  bool ordinal_thresholds_auto_ = false;
+  /*! \brief User-requested sketch_outputs before SetOrdinalNumClass clamped it to num_thresholds */
+  int ordinal_requested_sketch_outputs_ = 0;
+  /*! \brief Whether row_mult is currently active on boosting_ */
+  bool has_row_mult_ = false;
+  /*! \brief Rotating feature views attached to boosting_ (re-applied if boosting_ is rebuilt before iter 1) */
+  std::vector<const Dataset*> feature_views_;
   /*! \brief valid_data_[i]->field_version() when valid_metrics_[i] were built */
   std::vector<uint64_t> valid_data_field_versions_;
   /*! \brief train_data_->num_total_features() when the boosting was set up on it */

@@ -78,6 +78,9 @@ Booster::Booster(const Dataset* train_data,
     SHARED_LOCK(init_model->mutex_)
     AdoptOrdinalThresholds(&config_, *init_model->boosting_);
   }
+  ordinal_thresholds_auto_ =
+      (config_.objective == std::string("ordinal_cdf") && config_.ordinal_thresholds.empty());
+  ordinal_requested_sketch_outputs_ = config_.sketch_outputs;
   ResolveOrdinalThresholds(&config_, train_data_->metadata(), train_data_->num_data());
   CreateObjectiveAndMetrics();
   // initialize the boosting
@@ -197,6 +200,8 @@ void Booster::ResetTrainingData(const Dataset* train_data) {
     train_metric_ = std::move(train_metric);
     train_data_field_version_ = train_data_->field_version();
     train_data_target_version_ = train_data_->target_version();
+    has_row_mult_ = false;
+    feature_views_.clear();
   }
 }
 
@@ -404,14 +409,65 @@ void Booster::ResetConfig(const char* parameters) {
   }
   CheckDatasetResetConfig(config_, param);
   CheckOrdinalTrainFieldsUnchanged();
+  Config validated_reset_config(config_);
+  bool has_validated_reset_config = false;
+  bool rebuild_boosting_for_ordinal = false;
+  bool next_ordinal_thresholds_auto = ordinal_thresholds_auto_;
+  int next_ordinal_requested_sketch_outputs = ordinal_requested_sketch_outputs_;
   if (train_data_ != nullptr) {
     // The tree learners pick the quantized or float histogram storage, the
     // gradient discretizer and their split-search functions once, at Init:
     // ResetConfig rebuilds none of them, so a reset may not switch
     // quantization on, off, or between modes. Compare the config this reset
     // would produce (quant flags can also follow from e.g. deterministic).
+    const bool has_trees = boosting_->GetCurrentIteration() > 0 || boosting_->NumberOfTotalModel() > 0;
+    const bool was_ordinal = config_.objective == std::string("ordinal_cdf");
+    const std::string target_objective =
+        param.count("objective") > 0 ? new_config.objective : config_.objective;
+    const bool will_be_ordinal = (target_objective == std::string("ordinal_cdf"));
+    const bool sets_ordinal_thresholds = param.count("ordinal_thresholds") > 0;
+    const bool sets_ordinal_auto_param =
+        param.count("ordinal_num_thresholds") > 0 || param.count("ordinal_threshold_method") > 0;
+    bool re_resolve_ordinal_auto = false;
+
     Config reset_config(config_);
-    reset_config.Set(param);
+    if (will_be_ordinal) {
+      if (sets_ordinal_thresholds) {
+        if (!has_trees && param.count("num_class") == 0) {
+          reset_config.num_class = 1;
+          reset_config.ordinal_num_class_from_auto = false;
+        }
+        if (!has_trees && param.count("sketch_outputs") == 0) {
+          reset_config.sketch_outputs = ordinal_requested_sketch_outputs_;
+        }
+        reset_config.ordinal_thresholds.clear();
+        reset_config.Set(param);
+        if (reset_config.ordinal_thresholds.empty()) {
+          re_resolve_ordinal_auto = true;
+        }
+      } else if (!was_ordinal || (ordinal_thresholds_auto_ && sets_ordinal_auto_param)) {
+        re_resolve_ordinal_auto = true;
+        if (!has_trees) {
+          reset_config.ordinal_thresholds.clear();
+          if (param.count("num_class") == 0) {
+            reset_config.num_class = 1;
+            reset_config.ordinal_num_class_from_auto = false;
+          }
+          if (param.count("sketch_outputs") == 0) {
+            reset_config.sketch_outputs = ordinal_requested_sketch_outputs_;
+          }
+        }
+        reset_config.Set(param);
+      } else {
+        reset_config.Set(param);
+      }
+    } else {
+      reset_config.Set(param);
+    }
+    if (param.count("sketch_outputs") > 0) {
+      next_ordinal_requested_sketch_outputs = reset_config.sketch_outputs;
+    }
+
     if (reset_config.use_quantized_grad != config_.use_quantized_grad ||
         (config_.use_quantized_grad && reset_config.ResolvedQuantMode() != config_.ResolvedQuantMode())) {
       Log::Fatal("Cannot change quantized training (use_quantized_grad/quant_mode: %s/%s -> %s/%s) "
@@ -419,15 +475,11 @@ void Booster::ResetConfig(const char* parameters) {
                  config_.use_quantized_grad ? "true" : "false", config_.quant_mode.c_str(),
                  reset_config.use_quantized_grad ? "true" : "false", reset_config.quant_mode.c_str());
     }
-    if (boosting_->GetCurrentIteration() > 0 &&
+    if (has_trees &&
         reset_config.pgbm_leaf_variance != config_.pgbm_leaf_variance) {
       Log::Fatal("Cannot change pgbm_leaf_variance after training has started; construct a new Booster instead.");
     }
-    if (reset_config.num_class != config_.num_class) {
-      Log::Fatal("Cannot change num_class (%d -> %d) via ResetConfig; construct a new Booster instead.",
-                 config_.num_class, reset_config.num_class);
-    }
-    if (boosting_->GetCurrentIteration() > 0 &&
+    if (has_trees &&
         ((config_.objective == std::string("distributional")) !=
              (reset_config.objective == std::string("distributional")) ||
          (config_.objective == std::string("distributional") &&
@@ -437,13 +489,39 @@ void Booster::ResetConfig(const char* parameters) {
                  config_.objective.c_str(), config_.dist_family.c_str(),
                  reset_config.objective.c_str(), reset_config.dist_family.c_str());
     }
-    const bool was_ordinal = config_.objective == std::string("ordinal_cdf");
-    if (boosting_->GetCurrentIteration() > 0 &&
-        (was_ordinal != (reset_config.objective == std::string("ordinal_cdf")) ||
-         (was_ordinal && reset_config.ordinal_thresholds != config_.ordinal_thresholds))) {
-      Log::Fatal("Cannot change ordinal_thresholds, or the objective to or from ordinal_cdf, after training has "
-                 "started; construct a new Booster instead.");
+    if (has_trees &&
+        (was_ordinal != will_be_ordinal ||
+         (was_ordinal &&
+          (reset_config.ordinal_thresholds != config_.ordinal_thresholds ||
+           (ordinal_thresholds_auto_ &&
+            (reset_config.ordinal_num_thresholds != config_.ordinal_num_thresholds ||
+             reset_config.ordinal_threshold_method != config_.ordinal_threshold_method)))))) {
+      Log::Fatal("Cannot change ordinal_thresholds, ordinal_num_thresholds, ordinal_threshold_method, "
+                 "or the objective to or from ordinal_cdf, after training has started; "
+                 "construct a new Booster instead.");
     }
+    if (!has_trees && re_resolve_ordinal_auto) {
+      ResolveOrdinalThresholds(&reset_config, train_data_->metadata(), train_data_->num_data());
+    }
+    if (!was_ordinal && will_be_ordinal && has_row_mult_) {
+      Log::Fatal("Cannot switch to objective 'ordinal_cdf' while row_mult is active; clear row_mult first");
+    }
+    rebuild_boosting_for_ordinal =
+        !has_trees && will_be_ordinal && reset_config.num_class != config_.num_class &&
+        (re_resolve_ordinal_auto || sets_ordinal_thresholds);
+    if (reset_config.num_class != config_.num_class && !rebuild_boosting_for_ordinal) {
+      Log::Fatal("Cannot change num_class (%d -> %d) via ResetConfig; construct a new Booster instead.",
+                 config_.num_class, reset_config.num_class);
+    }
+    if (!will_be_ordinal) {
+      next_ordinal_thresholds_auto = false;
+    } else if (re_resolve_ordinal_auto) {
+      next_ordinal_thresholds_auto = true;
+    } else if (sets_ordinal_thresholds) {
+      next_ordinal_thresholds_auto = false;
+    }
+    validated_reset_config = std::move(reset_config);
+    has_validated_reset_config = true;
   }
 
   const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(boosting_->GetObjectiveFunction());
@@ -459,6 +537,8 @@ void Booster::ResetConfig(const char* parameters) {
   // config_ and were merged into every later reset (and GBDT::ResetConfig rolls its own
   // state back to the config it keeps)
   const Config previous_config(config_);
+  const bool prev_ordinal_thresholds_auto = ordinal_thresholds_auto_;
+  const int prev_ordinal_requested_sketch_outputs = ordinal_requested_sketch_outputs_;
   std::unique_ptr<ObjectiveFunction> prev_objective;
   std::vector<std::unique_ptr<Metric>> prev_train_metric;
   std::vector<std::vector<std::unique_ptr<Metric>>> prev_valid_metrics;
@@ -471,14 +551,67 @@ void Booster::ResetConfig(const char* parameters) {
   const OOBEarlyStopping prev_oob_early_stopping = gbdt != nullptr ? gbdt->oob_early_stopping() : OOBEarlyStopping();
 
   try {
-    // A loaded or cloned booster has no training data and starts with a default config_;
-    // preserve its header monotone_constraints unless this reset explicitly specifies them.
-    if (train_data_ == nullptr && gbdt != nullptr && param.count("monotone_constraints") == 0 &&
-        config_.monotone_constraints.empty() && !gbdt->monotone_constraints().empty()) {
-      config_.monotone_constraints = gbdt->monotone_constraints();
+    if (has_validated_reset_config) {
+      config_ = validated_reset_config;
+    } else {
+      // A loaded or cloned booster has no training data and starts with a default config_;
+      // preserve its header monotone_constraints unless this reset explicitly specifies them.
+      if (train_data_ == nullptr && gbdt != nullptr && param.count("monotone_constraints") == 0 &&
+          config_.monotone_constraints.empty() && !gbdt->monotone_constraints().empty()) {
+        config_.monotone_constraints = gbdt->monotone_constraints();
+      }
+      config_.Set(param);
     }
-    config_.Set(param);
     OMP_SET_NUM_THREADS(config_.num_threads);
+
+    if (rebuild_boosting_for_ordinal) {
+      vector_leaf_cpu::CheckObliviousHessians(&config_, train_data_->metadata());
+      std::unique_ptr<ObjectiveFunction> objective(
+          ObjectiveFunction::CreateObjectiveFunction(config_.objective, config_));
+      if (objective == nullptr) {
+        Log::Info("Using self-defined objective function");
+      } else {
+        objective->Init(train_data_->metadata(), train_data_->num_data());
+      }
+      auto train_metric = CreateMetrics(train_data_);
+      std::vector<std::vector<std::unique_ptr<Metric>>> valid_metrics;
+      valid_metrics.reserve(valid_data_.size());
+      for (const Dataset* valid_data : valid_data_) {
+        valid_metrics.push_back(CreateMetrics(valid_data));
+      }
+      std::unique_ptr<Boosting> new_boosting(
+          Boosting::CreateBoosting(config_.boosting, nullptr, config_.device_type, config_.num_gpu));
+      new_boosting->Init(&config_, train_data_, objective.get(),
+                         Common::ConstPtrInVectorWrapper<Metric>(train_metric));
+      for (size_t i = 0; i < valid_data_.size(); ++i) {
+        new_boosting->AddValidDataset(valid_data_[i], Common::ConstPtrInVectorWrapper<Metric>(valid_metrics[i]));
+      }
+      if (!feature_views_.empty()) {
+        new_boosting->SetFeatureViews(feature_views_);
+      }
+      // Preserve embedded transform pools in reverse execution order: Oblique -> Feature -> CatCTR.
+      if (const auto* oblique_pool = boosting_->GetObliquePool()) {
+        new_boosting->SetObliquePool(std::unique_ptr<EmbeddedObliquePool>(new EmbeddedObliquePool(*oblique_pool)));
+      }
+      if (const auto* feature_pool = boosting_->GetFeaturePool()) {
+        new_boosting->SetFeaturePool(std::unique_ptr<EmbeddedFeaturePool>(new EmbeddedFeaturePool(*feature_pool)));
+      }
+      if (const auto* ctr_pool = boosting_->GetCatCTRPool()) {
+        new_boosting->SetCatCTRPool(std::unique_ptr<EmbeddedCatCTRPool>(new EmbeddedCatCTRPool(*ctr_pool)));
+      }
+      boosting_ = std::move(new_boosting);
+      objective_fun_ = std::move(objective);
+      train_metric_ = std::move(train_metric);
+      valid_metrics_ = std::move(valid_metrics);
+      train_data_field_version_ = train_data_->field_version();
+      train_data_target_version_ = train_data_->target_version();
+      for (size_t i = 0; i < valid_data_.size(); ++i) {
+        valid_data_field_versions_[i] = valid_data_[i]->field_version();
+      }
+      ordinal_thresholds_auto_ = next_ordinal_thresholds_auto;
+      ordinal_requested_sketch_outputs_ = next_ordinal_requested_sketch_outputs;
+      return;
+    }
 
     // The objective and the metrics are built from one config: a CUDA metric converts the score only through a
     // CUDA objective, so a new objective needs new metrics (train and every valid set) when it moves between the
@@ -494,8 +627,10 @@ void Booster::ResetConfig(const char* parameters) {
         "fairness_threshold", "fairness_decision_threshold",
         "fairness_slack", "fairness_tolerance",
         "fairness_multiplier_max", "fairness_dual_mode",
-        "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing", "ordinal_thresholds",
+        "boost_from_average", "reg_sqrt", "alpha", "quantile_alpha", "quantile_non_crossing",
+        "ordinal_thresholds", "ordinal_num_thresholds", "ordinal_threshold_method",
         "fair_c", "poisson_max_delta_step", "tweedie_variance_power",
+        "negbin_dispersion", "negbin_estimate_dispersion",
         "lambdarank_truncation_level", "lambdarank_norm", "label_gain", "lambdarank_position_bias_regularization",
         "query_softmax_beta", "yetirank_permutations", "yetirank_decay",
         "aft_loss_distribution", "aft_loss_distribution_scale",
@@ -506,6 +641,7 @@ void Booster::ResetConfig(const char* parameters) {
     static const char* const kMetricParameters[] = {
         "eval_at", "multi_error_top_k", "auc_mu_weights",
         "fairness_threshold", "fairness_decision_threshold",
+        "negbin_dispersion",
         "dist_family", "distribution", "dist_type"};
     // a model-loaded booster has no objective or metrics to rebuild: its parameter resets only update config_.
     // Skipping a redundant objective="none" -> "none" reset also keeps Booster.update(fobj=...) zero-overhead.
@@ -599,8 +735,12 @@ void Booster::ResetConfig(const char* parameters) {
     if (param.count("pgbm_tree_correlation") > 0 || param.count("tree_correlation") > 0) {
       boosting_->SetPGBMTreeCorrelation(config_.pgbm_tree_correlation);
     }
+    ordinal_thresholds_auto_ = next_ordinal_thresholds_auto;
+    ordinal_requested_sketch_outputs_ = next_ordinal_requested_sketch_outputs;
   } catch (...) {
     config_ = previous_config;
+    ordinal_thresholds_auto_ = prev_ordinal_thresholds_auto;
+    ordinal_requested_sketch_outputs_ = prev_ordinal_requested_sketch_outputs;
     OMP_SET_NUM_THREADS(config_.num_threads);
     if (swapped_objective_or_metrics && train_data_ != nullptr) {
       // Restore previous objective and metrics back onto boosting_ before releasing the failed ones.
@@ -1905,6 +2045,7 @@ int FLC_BoosterResetParameter(BoosterHandle handle, const char* parameters) {
 void Booster::SetRowMult(const uint8_t* row_mult, int32_t num_data) {
   UNIQUE_LOCK(mutex_)
   boosting_->SetRowMult(row_mult, static_cast<data_size_t>(num_data));
+  has_row_mult_ = (row_mult != nullptr);
 }
 
 int FLC_BoosterSetRowMult(BoosterHandle handle, const uint8_t* row_mult, int32_t num_data) {
@@ -1917,6 +2058,7 @@ int FLC_BoosterSetRowMult(BoosterHandle handle, const uint8_t* row_mult, int32_t
 void Booster::SetFeatureViews(const std::vector<const Dataset*>& views) {
   UNIQUE_LOCK(mutex_)
   boosting_->SetFeatureViews(views);
+  feature_views_ = views;
 }
 
 int FLC_BoosterSetFeatureViews(BoosterHandle handle, const DatasetHandle* views, int num_views) {

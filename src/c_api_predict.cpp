@@ -2128,7 +2128,7 @@ struct SingleRowPredictor {
                      const int32_t num_cols,
                      const int is_row_major,
                      int predict_type,
-                     Boosting* boosting,
+                     const std::unique_ptr<Boosting>* boosting_slot,
                      int start_iter,
                      int num_iter,
                      FastConfigKind kind = FastConfigKind::kDense)
@@ -2137,17 +2137,17 @@ struct SingleRowPredictor {
         num_cols(num_cols),
         is_row_major(is_row_major != 0 ? 1 : 0),
         single_row_predictor_inner(new SingleRowPredictorInner(
-            predict_type, boosting, config, start_iter, num_iter,
+            predict_type, boosting_slot->get(), config, start_iter, num_iter,
             model_generation->load(std::memory_order_acquire), data_type, num_cols,
             is_row_major != 0 ? 1 : 0, kind == FastConfigKind::kDense)),
         booster_mutex(booster_mutex),
         model_generation_(model_generation),
-        boosting_(boosting),
+        boosting_slot_(boosting_slot),
         predict_type_(predict_type),
         start_iter_(start_iter),
         num_iter_(num_iter),
         kind_(kind) {
-    CheckPredictInputCols(boosting, num_cols, config.predict_disable_shape_check);
+    CheckPredictInputCols(boosting_slot->get(), num_cols, config.predict_disable_shape_check);
   }
 
   int64_t num_pred_in_one_row() const {
@@ -2159,11 +2159,12 @@ struct SingleRowPredictor {
     // If the booster has since mutated (training, rollback, merge, refit, leaf edit, parameter reset, shuffle),
     // rebuild the inner predictor: a rollback would otherwise leave it reading freed trees.
     // The output size the caller sized its buffer for must not change, though.
+    Boosting* boosting = boosting_slot_->get();
     if (single_row_predictor_inner->model_generation() != current_generation ||
-        !single_row_predictor_inner->IsPredictorEqual(config, start_iter_, num_iter_, boosting_)) {
-      CheckPredictInputCols(boosting_, num_cols, config.predict_disable_shape_check);
+        !single_row_predictor_inner->IsPredictorEqual(config, start_iter_, num_iter_, boosting)) {
+      CheckPredictInputCols(boosting, num_cols, config.predict_disable_shape_check);
       std::unique_ptr<SingleRowPredictorInner> fresh(
-          new SingleRowPredictorInner(predict_type_, boosting_, config, start_iter_, num_iter_,
+          new SingleRowPredictorInner(predict_type_, boosting, config, start_iter_, num_iter_,
                                       current_generation, data_type, num_cols, is_row_major,
                                       kind_ == FastConfigKind::kDense));
       if (fresh->num_pred_in_one_row != single_row_predictor_inner->num_pred_in_one_row) {
@@ -2329,7 +2330,7 @@ struct SingleRowPredictor {
   yamc::alternate::shared_mutex* booster_mutex;
   const std::atomic<uint64_t>* model_generation_;
 
-  Boosting* boosting_;
+  const std::unique_ptr<Boosting>* boosting_slot_;
   const int predict_type_;
   const int start_iter_;
   const int num_iter_;
@@ -2391,7 +2392,7 @@ std::unique_ptr<SingleRowPredictor> Booster::InitSingleRowPredictor(int predict_
 
   return std::unique_ptr<SingleRowPredictor>(new SingleRowPredictor(
       &mutex_, &model_generation_, parameters, data_type, num_cols, is_row_major,
-      predict_type, boosting_.get(), start_iteration, num_iteration, kind));
+      predict_type, &boosting_, start_iteration, num_iteration, kind));
 }
 
 void Booster::PredictSingleRow(int predict_type, int ncol,

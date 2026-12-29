@@ -290,6 +290,10 @@ inline void SetOrdinalNumClass(Config* config) {
   }
   config->num_class = num_thresholds;
   config->ordinal_num_class_from_auto = false;
+  if (!config->target_weights.empty() && static_cast<int>(config->target_weights.size()) != num_thresholds) {
+    Log::Fatal("target_weights needs one value per target: got %zu for %d ordinal_thresholds.",
+               config->target_weights.size(), num_thresholds);
+  }
   if (config->tree_mode == std::string("vector_leaf") && config->sketch_method == std::string("none") &&
       num_thresholds > 16) {
     Log::Fatal("tree_mode=vector_leaf with sketch_method=none supports at most 16 targets, not %d ordinal_thresholds. "

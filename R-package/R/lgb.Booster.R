@@ -165,6 +165,18 @@ Booster <- R6::R6Class(
         , private$handle
         , params_str
       )
+      new_num_class <- 1L
+      .Call(
+        FLC_BoosterGetNumClasses_R
+        , private$handle
+        , new_num_class
+      )
+      if (!identical(new_num_class, private$num_class)) {
+        private$num_class <- new_num_class
+        for (i in seq_along(private$is_predicted_cur_iter)) {
+          private$is_predicted_cur_iter[[i]] <- FALSE
+        }
+      }
       self$params <- params
 
       return(invisible(self))
