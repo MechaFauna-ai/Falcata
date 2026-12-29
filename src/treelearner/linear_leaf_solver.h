@@ -54,6 +54,15 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
                    bool is_refit, double decay_rate, double shrinkage,
                    const std::vector<int>& old_coeff_idx);
 
+// Refit of a leaf with too few complete rows to solve: a constant, decayed from
+// the old one. Features that the refit data lacks are dropped, so coefficients
+// and both feature lists of the leaf (inner and raw) are replaced together.
+//   features_inner: inner indices of the leaf's features in the refit data
+void StoreRefitConstant(Tree* tree, int leaf,
+                        const std::vector<int>& features_inner,
+                        const Dataset* train_data,
+                        double decay_rate, double shrinkage);
+
 }  // namespace LinearLeafSolver
 
 }  // namespace Falcata

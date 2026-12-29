@@ -270,6 +270,22 @@ void SolveAndStore(Tree* tree, int leaf, int num_feat,
   }
 }
 
+void StoreRefitConstant(Tree* tree, int leaf,
+                        const std::vector<int>& features_inner,
+                        const Dataset* train_data,
+                        double decay_rate, double shrinkage) {
+  const double old_const = tree->LeafConst(leaf);
+  tree->SetLeafConst(
+      leaf, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf) * shrinkage);
+  std::vector<int> features_raw(features_inner.size());
+  for (size_t i = 0; i < features_inner.size(); ++i) {
+    features_raw[i] = train_data->RealFeatureIndex(features_inner[i]);
+  }
+  tree->SetLeafFeaturesInner(leaf, features_inner);
+  tree->SetLeafFeatures(leaf, features_raw);
+  tree->SetLeafCoeffs(leaf, std::vector<double>(features_inner.size(), 0.0));
+}
+
 }  // namespace LinearLeafSolver
 
 }  // namespace Falcata

@@ -523,10 +523,8 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::CalculateLinear(Tree* tree, bool is_r
     const int num_feat = leaf_meta_ptr[leaf_num].num_feat;
     if (total_nonzero < num_feat + 1) {
       if (is_refit) {
-        const double old_const = tree->LeafConst(leaf_num);
-        tree->SetLeafConst(leaf_num, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf_num) * shrinkage);
-        tree->SetLeafCoeffs(leaf_num, std::vector<double>(num_feat, 0.0));
-        tree->SetLeafFeaturesInner(leaf_num, leaf_features_[leaf_num]);
+        LinearLeafSolver::StoreRefitConstant(
+            tree, leaf_num, leaf_features_[leaf_num], this->train_data_, decay_rate, shrinkage);
       } else {
         tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
       }

@@ -15422,10 +15422,7 @@ void CUDASingleGPUTreeLearner::RefitLinearCUDA(CUDATree* tree, const std::vector
     const int complete_rows = (has_nan && num_feat == 0) ? 0 : h_nonzero[leaf];
     if (complete_rows < num_feat + 1) {
       // too few complete rows: a constant leaf, decayed from the old constant (CPU refit branch)
-      const double old_const = tree->LeafConst(leaf);
-      tree->SetLeafConst(leaf, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf) * shrinkage);
-      tree->SetLeafCoeffs(leaf, std::vector<double>(num_feat, 0));
-      tree->SetLeafFeaturesInner(leaf, leaf_feat_inner[leaf]);
+      LinearLeafSolver::StoreRefitConstant(tree, leaf, leaf_feat_inner[leaf], train_data_, decay_rate, shrinkage);
       continue;
     }
     const double* xtg = h_gram.data() + gram_offset[leaf];

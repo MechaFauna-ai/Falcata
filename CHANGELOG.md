@@ -44,6 +44,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: `rollback_one_iter` with `boosting=dart` did not restore the earlier model (#1436).
 - Fixed: `refit` replaced the leaves of `rf_breiman_leaves` forests by ordinary leaves (#1435). `refit` of a boosted model
   whose first tree holds no average (for example trained on exactly 50% positives) can change too (#1468).
+- Fixed: `refit` of a `linear_tree` model on data in which a feature of the model is constant could leave coefficients on
+  the wrong features in leaves with few rows. Predictions were wrong and changed after saving and loading. 1.4.0 has the
+  same defect.
 - Changed: `random_local_imputation` can choose other splits on data with NaN, on CPU and CUDA (#1460).
 - Changed: text models with `split_axis=sparse_oblique` do not load in Falcata 1.4.0 (#1213).
 - Changed: `DiverseEnsemble(device_type=)` is unset by default: the GPU if there is one, otherwise the CPU (#1214).
