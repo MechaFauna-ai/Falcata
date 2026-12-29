@@ -1,0 +1,670 @@
+#!/usr/bin/env python3
+"""Competitor baselines on an Apple Silicon Mac (part B of the 1.5 protocol, issue #1533).
+
+``bench.py`` only knows CUDA; this is its small Mac counterpart. Everything lives under ``$FALCATA_MAC_BENCH_ROOT``
+(default ``~/Development/falcata-mac-bench``)::
+
+    envs/<name>/        one virtual environment per library (xgboost and xgboost-metal must never share one)
+    cache/<dataset>/    X_train.npy, y_train.npy, X_test.npy, y_test.npy, copied from the shared store
+    results/runs.jsonl  one record per run
+
+Commands (only ``cell`` runs inside a library's environment)::
+
+    python3 benchmarks/mac_bench.py setup                            # create the pinned environments
+    python3 benchmarks/mac_bench.py verify --catalog CATALOG.md      # check the arrays against the store's SHA-256
+    python3 benchmarks/mac_bench.py suite --datasets fraud,covtype   # resumable; one run at a time
+    python3 benchmarks/mac_bench.py report                           # markdown tables
+
+Each run is its own process: 10 warm-up trees, then one timed fit from host arrays.
+
+- ``fit_s`` (the headline) = ``construct_s`` + ``train_s``.
+- ``construct_s``: ``QuantileDMatrix`` / ``Dataset`` / ``Pool``. CatBoost bins inside ``fit``, so its binning is in
+  ``train_s``; scikit-learn has no construction step.
+- ``predict_s``: host test array to host predictions.
+- ``peak_gb``: lifetime peak physical footprint of the process, which includes Metal buffers and the host arrays.
+
+The suite interleaves the libraries, waits for a quiet machine, pauses after every run, and refuses to run on battery or
+in Low Power Mode. A crash or a timeout is recorded as a result and is not retried.
+"""
+
+import argparse
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+ROOT = Path(os.environ.get("FALCATA_MAC_BENCH_ROOT", "~/Development/falcata-mac-bench")).expanduser()
+CACHE = ROOT / "cache"
+RUNS = ROOT / "results" / "runs.jsonl"
+
+DATASETS = {
+    "fraud": "binary",
+    "covtype": "multiclass",
+    "year": "regression",
+    "higgs": "binary",
+    "epsilon": "binary",
+    "airline": "binary",
+}
+NUM_CLASS = 7  # covtype
+SETTINGS = {
+    "shallow": {"rounds": 500, "lr": 0.1, "depth": 6, "leaves": 64},
+    "deep": {"rounds": 500, "lr": 0.1, "depth": 10, "leaves": 1023},
+    "rf-deep": {"rounds": 500, "depth": 10, "leaves": 1023},
+}
+BINS = 255
+WARMUP_TREES = 10
+SEEDS = (1, 2, 3)
+LONG_RUN_S = 600  # seed 1 only above this
+
+ENVS = {
+    "xgboost-metal": ["xgboost-metal==0.1.0"],
+    "xgboost": ["xgboost==3.5.0"],
+    "lightgbm": ["lightgbm==4.7.0"],
+    "catboost": ["catboost==1.2.10"],
+    "sklearn": [],
+}
+SKLEARN_PIN = "scikit-learn==1.10.0"
+
+#: arm -> environment
+ARMS = {
+    "xgboost-metal": "xgboost-metal",
+    "xgboost-depthwise": "xgboost",
+    "xgboost-lossguide": "xgboost",
+    "lightgbm": "lightgbm",
+    "catboost-lossguide": "catboost",
+    "catboost-symmetric": "catboost",
+    "sklearn-rf": "sklearn",
+}
+RF_DATASETS = ("fraud", "covtype", "year")
+
+
+def _out(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, check=False).stdout.strip()
+
+
+# --------------------------------------------------------------------------- one run
+
+
+def _peak_footprint_gb():
+    """Lifetime peak physical footprint from ``proc_pid_rusage`` (RUSAGE_INFO_V4)."""
+    buf = (ctypes.c_uint64 * 128)()
+    if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pid_rusage(os.getpid(), 4, ctypes.byref(buf)) != 0:
+        return None
+    return buf[2 + 28] / 1e9  # 16-byte uuid, then ri_lifetime_max_phys_footprint is the 29th counter
+
+
+def _tree_shape(leaves, depths):
+    return {
+        "trees": len(leaves),
+        "leaves_mean": round(float(statistics.fmean(leaves)), 1),
+        "leaves_max": int(max(leaves)),
+        "depth_max": int(max(depths)),
+    }
+
+
+def _depth_from_children(left, right):
+    """Depth of a tree whose internal nodes have children >= 0 and whose leaves are negative or absent."""
+    depth, level = 0, [0]
+    while level:
+        level = [c for n in level for c in (left[n], right[n]) if c >= 0]
+        depth += bool(level)
+    return depth
+
+
+class _XGBoost:
+    def __init__(self, arm, task, cfg, seed, threads):
+        import xgboost
+
+        self.lib = xgboost
+        metal = arm == "xgboost-metal"
+        self.params = {
+            "device": "metal" if metal else "cpu",
+            "tree_method": "hist",
+            "grow_policy": "lossguide" if arm == "xgboost-lossguide" else "depthwise",
+            "max_depth": cfg["depth"],
+            "eta": cfg["lr"],
+            "lambda": 1.0,
+            "alpha": 0.0,
+            "min_child_weight": 1.0,
+            "max_bin": BINS,
+            "seed": seed,
+            "objective": {
+                "binary": "binary:logistic",
+                "multiclass": "multi:softprob",
+                "regression": "reg:squarederror",
+            }[task],
+        }
+        if arm == "xgboost-lossguide":
+            self.params["max_leaves"] = cfg["leaves"]
+        if task == "multiclass":
+            self.params["num_class"] = NUM_CLASS
+        if not metal:
+            self.params["nthread"] = threads
+        self.threads = {} if metal else {"nthread": threads}
+        self.version = xgboost.__version__
+        self.extra = {"build_info": xgboost.build_info()}
+
+    def construct(self, x, y):
+        return self.lib.QuantileDMatrix(x, label=y, max_bin=BINS, **self.threads)
+
+    def train(self, data, rounds):
+        return self.lib.train(self.params, data, num_boost_round=rounds)
+
+    def predict(self, model, x):
+        return model.predict(self.lib.DMatrix(x, **self.threads))
+
+    def resolved(self, model):
+        return json.loads(model.save_config())
+
+    def shape(self, model):
+        trees = json.loads(model.save_raw("json"))["learner"]["gradient_booster"]["model"]["trees"]
+        left = [t["left_children"] for t in trees]
+        depths = [_depth_from_children(t["left_children"], t["right_children"]) for t in trees]
+        return _tree_shape([(len(c) + 1) // 2 for c in left], depths)
+
+
+class _LightGBM:
+    def __init__(self, arm, task, cfg, seed, threads):
+        import lightgbm
+
+        self.lib = lightgbm
+        self.params = {
+            "device_type": "cpu",
+            "objective": task,
+            "learning_rate": cfg["lr"],
+            "num_leaves": cfg["leaves"],
+            "max_depth": cfg["depth"],
+            "min_data_in_leaf": 1,
+            "min_sum_hessian_in_leaf": 1.0,
+            "lambda_l2": 1.0,
+            "lambda_l1": 0.0,
+            "max_bin": BINS,
+            "num_threads": threads,
+            "seed": seed,
+            "verbose": -1,
+        }
+        if task == "multiclass":
+            self.params["num_class"] = NUM_CLASS
+        self.version = lightgbm.__version__
+        self.extra = {}
+
+    def construct(self, x, y):
+        return self.lib.Dataset(x, label=y, params=self.params).construct()
+
+    def train(self, data, rounds):
+        return self.lib.train(self.params, data, num_boost_round=rounds)
+
+    def predict(self, model, x):
+        return model.predict(x, num_threads=self.params["num_threads"])
+
+    def resolved(self, model):
+        return model.model_to_string(num_iteration=1).partition("\nparameters:")[2].partition("end of parameters")[0]
+
+    def shape(self, model):
+        leaves, depths, left = [], [], None
+        for line in model.model_to_string().splitlines():
+            key, _, value = line.partition("=")
+            if key == "num_leaves":
+                leaves.append(int(value))
+                if leaves[-1] == 1:
+                    depths.append(0)
+            elif key == "left_child":
+                left = [int(v) for v in value.split()]
+            elif key == "right_child" and left:
+                depths.append(_depth_from_children(left, [int(v) for v in value.split()]) + 1)
+        return _tree_shape(leaves, depths)
+
+
+class _CatBoost:
+    def __init__(self, arm, task, cfg, seed, threads):
+        import catboost
+
+        self.lib = catboost
+        self.params = {
+            "task_type": "CPU",
+            "loss_function": {"binary": "Logloss", "multiclass": "MultiClass", "regression": "RMSE"}[task],
+            "learning_rate": cfg["lr"],
+            "depth": cfg["depth"],
+            "l2_leaf_reg": 1.0,
+            "border_count": BINS - 1,  # borders, so 255 bins
+            "bootstrap_type": "No",
+            "boosting_type": "Plain",
+            "grow_policy": "SymmetricTree",
+            "thread_count": threads,
+            "random_seed": seed,
+            "allow_writing_files": False,
+            "verbose": False,
+        }
+        if arm == "catboost-lossguide":
+            self.params.update(grow_policy="Lossguide", max_leaves=cfg["leaves"], min_data_in_leaf=1)
+        self.task = task
+        self.version = catboost.__version__
+        self.extra = {"unsupported": ["minimum Hessian per leaf"]}
+
+    def construct(self, x, y):
+        return self.lib.Pool(x, label=y, thread_count=self.params["thread_count"])
+
+    def train(self, data, rounds):
+        return self.lib.CatBoost({**self.params, "iterations": rounds}).fit(data)
+
+    def predict(self, model, x):
+        kind = "RawFormulaVal" if self.task == "regression" else "Probability"
+        out = model.predict(x, prediction_type=kind, thread_count=self.params["thread_count"])
+        return out[:, 1] if self.task == "binary" else out
+
+    def resolved(self, model):
+        return model.get_all_params()
+
+    def shape(self, model):
+        leaves = [int(v) for v in model.get_tree_leaf_counts()]
+        path = RUNS.parent / f"tmp-{os.getpid()}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            model.save_model(str(path), format="json")
+            dump = json.loads(path.read_text())
+        finally:
+            path.unlink(missing_ok=True)
+
+        def depth(node):
+            return 1 + max(depth(node["left"]), depth(node["right"])) if "split" in node else 0
+
+        if "oblivious_trees" in dump:
+            depths = [len(t["splits"] or []) for t in dump["oblivious_trees"]]
+        else:
+            depths = [depth(t) for t in dump["trees"]]
+        return _tree_shape(leaves, depths)
+
+
+class _SklearnForest:
+    def __init__(self, arm, task, cfg, seed, threads):
+        import sklearn
+        from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+
+        self.cls = RandomForestRegressor if task == "regression" else RandomForestClassifier
+        self.params = {
+            "max_depth": cfg["depth"],
+            "max_leaf_nodes": cfg["leaves"],
+            "min_samples_leaf": 1,
+            "max_features": "sqrt",
+            "bootstrap": True,
+            "n_jobs": threads,
+            "random_state": seed,
+        }
+        self.task = task
+        self.version = sklearn.__version__
+        self.extra = {"unsupported": ["255 bins (exact splits)"]}
+
+    def construct(self, x, y):
+        return x, y
+
+    def train(self, data, rounds):
+        return self.cls(n_estimators=rounds, **self.params).fit(*data)
+
+    def predict(self, model, x):
+        if self.task == "regression":
+            return model.predict(x)
+        out = model.predict_proba(x)
+        return out[:, 1] if self.task == "binary" else out
+
+    def resolved(self, model):
+        return model.get_params()
+
+    def shape(self, model):
+        trees = [e.tree_ for e in model.estimators_]
+        return _tree_shape([t.n_leaves for t in trees], [t.max_depth for t in trees])
+
+
+ADAPTERS = {"xgboost": _XGBoost, "lightgbm": _LightGBM, "catboost": _CatBoost, "sklearn": _SklearnForest}
+
+
+def _quality(task, y, p):
+    import numpy as np
+    from sklearn import metrics
+
+    if not np.isfinite(p).all():
+        raise ValueError("predictions are not finite")
+    if task == "binary":
+        return {"auc": metrics.roc_auc_score(y, p), "pr_auc": metrics.average_precision_score(y, p)}
+    if task == "multiclass":
+        p = p.astype(np.float64)
+        p /= p.sum(axis=1, keepdims=True)
+        return {
+            "logloss": metrics.log_loss(y, p, labels=range(NUM_CLASS)),
+            "accuracy": metrics.accuracy_score(y, p.argmax(axis=1)),
+        }
+    return {"rmse": float(np.sqrt(metrics.mean_squared_error(y, p)))}
+
+
+def run_cell(args):
+    """Run one cell in this process and print its record as the last line."""
+    import numpy as np
+
+    task, cfg = DATASETS[args.dataset], SETTINGS[args.setting]
+    rec = {"python": platform.python_version()}
+    try:
+        lib = ADAPTERS[args.arm.split("-")[0]](args.arm, task, cfg, args.seed, args.threads)
+        rec.update(version=lib.version, params=lib.params, **lib.extra)
+        data_dir = CACHE / args.dataset
+        x, y, x_te, y_te = (np.load(data_dir / f"{n}.npy") for n in ("X_train", "y_train", "X_test", "y_test"))
+        rec["train_shape"], rec["test_shape"] = x.shape, x_te.shape
+
+        lib.train(lib.construct(x, y), WARMUP_TREES)
+
+        wall, cpu = time.time(), time.process_time()
+        t0 = time.perf_counter()
+        data = lib.construct(x, y)
+        t1 = time.perf_counter()
+        model = lib.train(data, cfg["rounds"])
+        t2 = time.perf_counter()
+        # perf_counter stops while the Mac sleeps and time() does not, so a gap means the machine slept
+        rec["slept_s"] = round(time.time() - wall - (t2 - t0), 2)
+        rec["cpu_cores_used"] = round((time.process_time() - cpu) / (t2 - t0), 2)
+        rec.update(construct_s=t1 - t0, train_s=t2 - t1, fit_s=t2 - t0)
+
+        t0 = time.perf_counter()
+        pred = np.asarray(lib.predict(model, x_te))
+        rec["predict_s"] = time.perf_counter() - t0
+        rec["peak_gb"] = _peak_footprint_gb()
+        rec["quality"] = _quality(task, y_te, pred)
+        rec["resolved"] = lib.resolved(model)
+        rec["shape"] = lib.shape(model)
+        rec["status"] = "ok"
+    except Exception as exc:  # noqa: BLE001 - a failure is a result
+        rec.update(
+            status="error", error=f"{type(exc).__name__}: {exc}"[:2000], traceback=traceback.format_exc()[-4000:]
+        )
+    print("\n@@RECORD " + json.dumps(rec, default=str), flush=True)
+
+
+# --------------------------------------------------------------------------- suite
+
+
+def machine():
+    """Describe the machine the runs are made on."""
+    gpu = json.loads(_out("system_profiler", "SPDisplaysDataType", "-json") or "{}").get("SPDisplaysDataType", [{}])
+    return {
+        "chip": _out("sysctl", "-n", "machdep.cpu.brand_string"),
+        "cpu_cores": {
+            _out("sysctl", "-n", f"hw.perflevel{i}.name"): int(_out("sysctl", "-n", f"hw.perflevel{i}.physicalcpu"))
+            for i in range(int(_out("sysctl", "-n", "hw.nperflevels")))
+        },
+        "gpu_cores": gpu[0].get("sppci_cores"),
+        "memory_gb": int(_out("sysctl", "-n", "hw.memsize")) // 2**30,
+        "macos": f"{_out('sw_vers', '-productVersion')} ({_out('sw_vers', '-buildVersion')})",
+    }
+
+
+def conditions():
+    """Power, thermal and background-load state right now."""
+    batt, custom = _out("pmset", "-g", "batt"), _out("pmset", "-g")
+    mode = re.search(r"powermode\s+(\d+)", custom)
+    limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", _out("pmset", "-g", "therm"))
+    busy = []
+    # the second sample of top is a real one-second reading; ps reports a decayed average
+    for line in reversed(
+        _out("top", "-l", "2", "-s", "1", "-n", "8", "-o", "cpu", "-stats", "cpu,command").splitlines()
+    ):
+        m = re.match(r"\s*([\d.]+)\s+(.+?)\s*$", line)
+        if not m:
+            break
+        busy.append((float(m[1]), m[2]))
+    busy = [b for b in reversed(busy) if not b[1].startswith("top")]
+    return {
+        "ac": "AC Power" in batt,
+        "battery": batt.splitlines()[-1].split("\t")[-1] if batt else None,
+        "powermode": int(mode[1]) if mode else None,
+        "cpu_speed_limit": int(limit[1]) if limit else None,
+        "background_cpu_pct": round(sum(b[0] for b in busy), 1),
+        "busiest": busy[:3],
+    }
+
+
+def _good_power(c):
+    return c["ac"] and c["powermode"] == 0
+
+
+def _wait_until_quiet(max_pct, max_wait):
+    start = time.time()
+    while True:
+        c = conditions()
+        if not _good_power(c):
+            sys.exit(f"stopping: plug the Mac in and turn Low Power Mode off ({c})")
+        c["waited_s"] = round(time.time() - start)
+        c["quiet"] = c["background_cpu_pct"] <= max_pct
+        if c["quiet"] or c["waited_s"] >= max_wait:
+            return c
+        print(f"  waiting for a quiet machine: {c['busiest']}", flush=True)
+        time.sleep(20)
+
+
+def load_runs():
+    """All records written so far."""
+    return [json.loads(s) for s in RUNS.read_text().splitlines()] if RUNS.exists() else []
+
+
+def _key(r):
+    return r["dataset"], r["setting"], r["arm"], r["threads"], r["seed"]
+
+
+def plan(datasets, settings, arms, threads, seeds):
+    """Cells in run order: libraries alternate, and every seed starts at a different library."""
+    cells = []
+    for ds in datasets:
+        for seed in seeds:
+            for setting in settings:
+                group = []
+                for arm in arms:
+                    if (arm == "sklearn-rf") != (setting == "rf-deep"):
+                        continue
+                    if arm == "sklearn-rf" and ds not in RF_DATASETS:
+                        continue
+                    group += [(ds, setting, arm, t, seed) for t in ([0] if arm == "xgboost-metal" else threads)]
+                shift = (seed - 1) * len(group) // len(SEEDS) if group else 0
+                cells += group[shift:] + group[:shift]
+    return cells
+
+
+def _sha_manifest():
+    path = ROOT / "cache" / "SHA256.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def suite(args):
+    """Run every missing cell, one at a time."""
+    RUNS.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(ROOT / "suite.lock", "w")  # noqa: SIM115 - held until exit
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("another suite is running; benchmarks must not overlap")
+    done = {_key(r): r for r in load_runs()}
+    info, shas = machine(), _sha_manifest()
+    cells = plan(args.datasets, args.settings, args.arms, args.threads, args.seeds)
+    for i, cell in enumerate(cells, 1):
+        ds, setting, arm, threads, seed = cell
+        if cell in done:
+            continue
+        first = done.get((ds, setting, arm, threads, SEEDS[0]))
+        if seed != SEEDS[0] and first and (first["status"] != "ok" or first["fit_s"] > LONG_RUN_S):
+            continue
+        before = _wait_until_quiet(args.max_background, args.max_wait)
+        print(
+            f"[{i}/{len(cells)}] {time.strftime('%H:%M:%S')} {ds} {setting} {arm} t={threads} seed={seed}", flush=True
+        )
+        env = {**os.environ, "PYTHONNOUSERSITE": "1"}
+        if threads:
+            env["OMP_NUM_THREADS"] = str(threads)
+        cmd = ["caffeinate", "-dimsu", str(ROOT / "envs" / ARMS[arm] / "bin" / "python"), os.path.abspath(__file__)]
+        cmd += ["cell", "--dataset", ds, "--setting", setting, "--arm", arm]
+        cmd += ["--threads", str(threads), "--seed", str(seed)]
+        rec = {"dataset": ds, "setting": setting, "arm": arm, "threads": threads, "seed": seed}
+        rec["started"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        t0 = time.time()
+        try:
+            p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=args.timeout, check=False)
+            tail = p.stdout.rpartition("\n@@RECORD ")[2] if "\n@@RECORD " in p.stdout else None
+            if tail:
+                rec.update(json.loads(tail))
+            else:
+                rec.update(status="crash", returncode=p.returncode, error=(p.stderr or p.stdout)[-2000:])
+            if p.stderr.strip():
+                rec["stderr"] = p.stderr[-1000:]
+        except subprocess.TimeoutExpired:
+            rec.update(status="timeout", error=f"no result after {args.timeout} s")
+        process_s = time.time() - t0
+        rec.update(process_s=process_s, before=before, after=conditions(), machine=info, data_sha256=shas.get(ds))
+        if not _good_power(rec["after"]):
+            sys.exit(f"power changed during the run, so it was discarded: {rec['after']}")
+        if rec.get("slept_s", 0) > 1:
+            sys.exit("the Mac slept during the run, so it was discarded")
+        with RUNS.open("a") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        done[cell] = rec
+        fit = (
+            f"{rec['fit_s']:.2f} s, {rec['cpu_cores_used']} cores, {rec['quality']}"
+            if rec["status"] == "ok"
+            else rec["error"][-300:]
+        )
+        print(f"    {rec['status']}: {fit}", flush=True)
+        time.sleep(min(args.max_pause, max(args.min_pause, process_s)))
+    print("suite finished", flush=True)
+
+
+# --------------------------------------------------------------------------- setup, verify, report
+
+
+def setup(_args):
+    """Create one pinned environment per library."""
+    for name, packages in ENVS.items():
+        env = ROOT / "envs" / name
+        if not env.exists():
+            subprocess.run(["uv", "venv", "-q", "--python", "3.12", str(env)], check=True)
+        cmd = ["uv", "pip", "install", "-q", "--python", str(env / "bin" / "python"), "numpy", SKLEARN_PIN, *packages]
+        subprocess.run(cmd, check=True)
+        print(f"{name}: ready")
+
+
+def verify(args):
+    """Hash the cached arrays, and compare them with the store's catalog."""
+    catalog = Path(args.catalog).read_text().lower() if args.catalog else None
+    result, bad = _sha_manifest(), False
+    for ds in args.datasets:
+        result[ds] = {}
+        for path in sorted((CACHE / ds).glob("*.npy")):
+            with path.open("rb") as fh:
+                sha = hashlib.file_digest(fh, "sha256").hexdigest()
+            result[ds][path.name] = sha
+            state = "not compared" if catalog is None else "ok" if sha in catalog else "NOT IN CATALOG"
+            bad |= state == "NOT IN CATALOG"
+            print(f"{ds}/{path.name} {sha} {state}", flush=True)
+    (CACHE / "SHA256.json").write_text(json.dumps(result, indent=1))
+    sys.exit(1 if bad else 0)
+
+
+METRICS = {
+    "binary": [("auc", "AUC"), ("pr_auc", "PR-AUC")],
+    "multiclass": [("logloss", "log loss"), ("accuracy", "accuracy")],
+    "regression": [("rmse", "RMSE")],
+}
+
+
+def report(args):
+    """Print one markdown table per dataset and setting: medians over seeds, both thread counts."""
+    groups = {}
+    for r in load_runs():
+        groups.setdefault((r["dataset"], r["setting"]), {}).setdefault((r["arm"], r["threads"]), []).append(r)
+    for ds in args.datasets:
+        for setting in SETTINGS:
+            rows = groups.get((ds, setting))
+            if not rows:
+                continue
+            metrics = METRICS[DATASETS[ds]]
+            print(f"\n### {ds}, {setting}\n")
+            print(
+                "| Library | Threads | Full fit (s) | Range (s) | Construct (s) | Train (s) | Predict (s) | Peak (GB) | "
+                + " | ".join(m[1] for m in metrics)
+                + " | Leaves (mean / max) | Depth | Runs |"
+            )
+            print("|---|" + "---:|" * (10 + len(metrics)))
+
+            def med(rs, field):
+                return statistics.median(r[field] for r in rs)
+
+            def order(item):
+                ok = [r for r in item[1] if r["status"] == "ok"]
+                return med(ok, "fit_s") if ok else float("inf")
+
+            for (arm, threads), rs in sorted(rows.items(), key=order):
+                ok = [r for r in rs if r["status"] == "ok"]
+                label = "GPU" if threads == 0 else threads
+                if not ok:
+                    print(f"| {arm} | {label} | **{rs[0]['status']}** |" + " |" * (8 + len(metrics)) + f" {len(rs)} |")
+                    continue
+                fits, s = [r["fit_s"] for r in ok], ok[0]["shape"]
+                quality = " | ".join(f"{statistics.median(r['quality'][m[0]] for r in ok):.5f}" for m in metrics)
+                print(
+                    f"| {arm} | {label} | **{med(ok, 'fit_s'):.2f}** | {min(fits):.2f}–{max(fits):.2f} | "
+                    f"{med(ok, 'construct_s'):.2f} | {med(ok, 'train_s'):.2f} | {med(ok, 'predict_s'):.3f} | "
+                    f"{med(ok, 'peak_gb'):.1f} | {quality} | {s['leaves_mean']} / {s['leaves_max']} | "
+                    f"{s['depth_max']} | {len(ok)} |"
+                )
+
+
+def main():
+    """Parse the command line and dispatch."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def names(allowed):
+        def parse(text):
+            out = text.split(",")
+            if set(out) - set(allowed):
+                raise argparse.ArgumentTypeError(f"choose from {', '.join(allowed)}")
+            return out
+
+        return parse
+
+    def ints(text):
+        return [int(v) for v in text.split(",")]
+
+    sub.add_parser("setup").set_defaults(func=setup)
+    for name, func in (("verify", verify), ("suite", suite), ("report", report)):
+        p = sub.add_parser(name)
+        p.set_defaults(func=func)
+        p.add_argument("--datasets", type=names(DATASETS), default=list(DATASETS))
+        if name == "verify":
+            p.add_argument("--catalog", help="the shared store's CATALOG.md")
+        if name == "suite":
+            p.add_argument("--settings", type=names(SETTINGS), default=list(SETTINGS))
+            p.add_argument("--arms", type=names(ARMS), default=list(ARMS))
+            p.add_argument("--threads", type=ints, default=[os.cpu_count(), 6], help="default: all cores, then 6")
+            p.add_argument("--seeds", type=ints, default=list(SEEDS))
+            p.add_argument("--timeout", type=float, default=3 * 3600)
+            p.add_argument("--min-pause", type=float, default=20)
+            p.add_argument("--max-pause", type=float, default=180)
+            p.add_argument("--max-background", type=float, default=60, help="percent of one core")
+            p.add_argument("--max-wait", type=float, default=1800)
+    p = sub.add_parser("cell")
+    p.set_defaults(func=run_cell)
+    p.add_argument("--dataset", choices=DATASETS, required=True)
+    p.add_argument("--setting", choices=SETTINGS, required=True)
+    p.add_argument("--arm", choices=ARMS, required=True)
+    p.add_argument("--threads", type=int, required=True)
+    p.add_argument("--seed", type=int, required=True)
+    args = ap.parse_args()
+    with contextlib.suppress(KeyboardInterrupt):
+        args.func(args)
+
+
+if __name__ == "__main__":
+    main()
