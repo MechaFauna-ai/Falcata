@@ -8,8 +8,9 @@ List of parameters and their descriptions in `Parameters.rst <./Parameters.rst>`
 is generated automatically from comments in `config file <https://github.com/MechaFauna-ai/Falcata/blob/master/include/Falcata/config.h>`__
 by `this script <https://github.com/MechaFauna-ai/Falcata/blob/master/.ci/parameter-generator.py>`__.
 
-Falcata does not publish hosted documentation yet; build it locally with the
-instructions below, or read the sources in this directory.
+Hosted documentation is published at `docs.mechafauna.ai/Falcata <https://docs.mechafauna.ai/Falcata/>`_
+(built from the Markdown sources with MkDocs via ``.github/workflows/docs.yml``).
+The legacy Sphinx instructions below build the older ``.rst`` sources locally.
 
 Build
 -----

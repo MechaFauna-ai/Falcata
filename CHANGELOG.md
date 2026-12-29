@@ -5,8 +5,19 @@ change, upgrade notes and measurements, are on the
 [releases page](https://github.com/MechaFauna-ai/Falcata/releases). Dates are
 the dates each version was published on [PyPI](https://pypi.org/project/falcata/#history).
 
-## Unreleased
+## [1.5.0] - RELEASE DATE NOT SET
 
+- Added: native **Apple Silicon Metal GPU backend** (`device_type="metal"` / `device="metal"`, M1–M5+ UMA) enabled by
+  default on macOS `arm64` with AppleClang (`USE_METAL=ON`), covering training, batched ensembles/CV, standalone
+  estimators, Metal TreeSHAP, and zero-copy `MTLBuffer` inference (#837, #1354, #1358, #1368, #1374, #1376).
+- Added: complete **single-node multi-GPU scaling (Linux only)** across 2–8 NVIDIA GPUs (`num_gpu > 1`, row-split NCCL
+  or feature-split) with full single-GPU CUDA feature parity (#1076, #1156, #1167, #1172, #1180, #1195; Windows CUDA
+  builds remain single-GPU only).
+- Added: new modules for many outputs and bioinformatics on CPU, CUDA, and Apple Silicon Metal (`fit_many`,
+  `falcata.grn`, `falcata.select`, `falcata.irf`, `falcata.impute`, `falcata.multilabel`), readers for PLINK and
+  packed-bit files, ultra-wide $p \gg n$ training, `objective=negative_binomial`, `objective=ordinal_cdf`,
+  `feature_fraction_bylevel`, `gbm_step`, `strict_params`, and `get_version_info()`. Retained `FitManyModelSet` objects
+  and fitted estimators serialize cleanly via `pickle` and `copy.deepcopy` (`FLFM v1`, #1492, #1516).
 - Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`
   (`device_mode=1` of `FLC_CatCTRTransformEx` and `FLC_FeaturePoolTransformEx`) (#1544).
 - Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).
@@ -45,13 +56,6 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `multiclassova` / forest blends merge natively via
   `FLC_EnsembleMergeBoostersWithClassInterceptsEx2` /
   `merge_boosters(..., softmax_output=True)` (#1462).
-
-## [1.5.0] - RELEASE DATE NOT SET
-
-- New modules for many outputs and bioinformatics on CPU and CUDA: `falcata.grn` (GRNBoost2, GENIE3), `falcata.select`
-  (Boruta, Altmann, Vita), `falcata.irf` (iterative random forests), `falcata.impute` (missForest), `falcata.multilabel`,
-  and readers for PLINK and packed-bit files. Also new: `objective=negative_binomial`, `gbm_step`, `strict_params` and
-  `get_version_info()`. Several fitted objects of these modules cannot be pickled yet; see the release notes.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
   exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435). Known issue: this training takes
   1.6 to 6.6 times the CPU time of 1.4.0 (#1520).

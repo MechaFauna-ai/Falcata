@@ -1,6 +1,8 @@
-# Multi-GPU Training in Falcata
+# Multi-GPU Training in Falcata (Linux Only)
 
-Falcata v1.5 scales from 1 to 8 GPUs on a single node with **full CUDA feature parity** across data-parallel NCCL (`tree_learner="serial"`) and single-node feature-parallel (`tree_learner="feature"`), **bit-exact measured parity** (`pred_head_max_diff = 0.0` on the quantized constant-Hessian scaling benchmarks; full `oof_max_diff = 0.0` on batched CV), and **near-linear to super-linear scaling on large datasets — even over plain PCIe without NVLink**.
+Falcata v1.5 scales from 1 to 8 NVIDIA GPUs on a single **Linux** node with **full CUDA feature parity** across data-parallel NCCL (`tree_learner="serial"`) and single-node feature-parallel (`tree_learner="feature"`), **bit-exact measured parity** (`pred_head_max_diff = 0.0` on the quantized constant-Hessian scaling benchmarks; full `oof_max_diff = 0.0` on batched CV), and **near-linear to super-linear scaling on large datasets — even over plain PCIe without NVLink**.
+
+> **Platform requirement (Linux only):** Multi-GPU training (`num_gpu > 1`) requires Linux with NVIDIA CUDA and `libnccl.so.2`. Windows CUDA builds are single-GPU only (`USE_NCCL=OFF`), and Apple Silicon macOS uses single-GPU Metal (`device_type="metal"`).
 
 - **200M rows × 64 features (100 trees, depth 8, `pred_head_max_diff = 0.0`):**
   - **8× RTX PRO 6000 Blackwell (PCIe Gen5, no NVLink):** `17.27 s → 2.10 s` (**8.21×**, super-linear scaling)

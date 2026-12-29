@@ -23,7 +23,7 @@ The prebuilt Linux x86_64 wheel is compiled with **CUDA 13** and embeds native G
 - **Driver requirement**: an NVIDIA driver supporting CUDA 13 (**R580 or newer**).
 - **Older GPUs (Pascal `sm_6x`, Volta `sm_70`)**: CUDA 13 drops support for architectures below `sm_75`. The prebuilt wheel fails fast on those devices; build from source with a CUDA 12.x toolkit instead.
 - **Python versions**: Python **3.10 through 3.14**. **`numpy>=1.21.3` is the sole required runtime dependency** (`scipy` is imported lazily only when sparse matrices are used; `narwhals` was removed in 1.4.0).
-- **Linux ARM64 support (1.4.0+)**: Source builds are verified in CI on native Linux ARM64 (`ubuntu-24.04-arm`) for both CPU and CUDA 13.5 toolkits.
+- **Linux ARM64 & Jetson support**: Source builds are verified in CI on native Linux ARM64 (`ubuntu-24.04-arm`) for both CPU and CUDA 13 toolkits, including Jetson Orin (`sm_87`) and Jetson Thor (`sm_110` with `compute_110` PTX) when supported by `nvcc`.
 
 ---
 
@@ -32,7 +32,7 @@ The prebuilt Linux x86_64 wheel is compiled with **CUDA 13** and embeds native G
 Falcata keeps its base install lightweight (only `numpy`). Install optional integrations as needed:
 
 ```bash
-pip install "falcata[multigpu]"      # nvidia-nccl-cu12 for num_gpu > 1
+pip install "falcata[multigpu]"      # nvidia-nccl-cu12 for num_gpu > 1 (Linux only)
 pip install "falcata[scikit-learn]"  # FalcataRegressor / FalcataClassifier / FalcataRanker
 pip install "falcata[pandas]"        # pandas DataFrame support
 pip install "falcata[polars]"        # polars DataFrame support
@@ -48,8 +48,8 @@ Combine multiple extras in one command, for example:
 pip install "falcata[scikit-learn,pandas,arrow,multigpu]"
 ```
 
-!!! note "Multi-GPU NCCL wheel"
-    `num_gpu > 1` dynamically loads `libnccl.so.2` via `dlopen` at runtime (it is never statically linked). Installing `falcata[multigpu]` provides `nvidia-nccl-cu12`; an NCCL 2.x wheel such as `nvidia-nccl-cu13` or a system `libnccl.so.2` on the library search path also works. If `libnccl.so.2` is missing, Falcata logs a warning and falls back to single-GPU training.
+!!! note "Multi-GPU NCCL wheel (Linux only)"
+    Single-node multi-GPU training (`num_gpu > 1`) is supported on **Linux only** (Windows CUDA builds are single-GPU only; Apple Silicon macOS uses single-GPU Metal). On Linux, `num_gpu > 1` dynamically loads `libnccl.so.2` via `dlopen` at runtime (it is never statically linked). Installing `falcata[multigpu]` provides `nvidia-nccl-cu12`; an NCCL 2.x wheel such as `nvidia-nccl-cu13` or a system `libnccl.so.2` on the library search path also works. If `libnccl.so.2` is missing, Falcata logs a warning and falls back to single-GPU training.
 
 ---
 
@@ -95,6 +95,18 @@ sh build-python.sh install --metal
 ```
 
 See the [Apple Silicon (Metal) Guide](../guides/apple-silicon-metal.md) for complete usage, feature coverage, `FALCATA_METAL_*` environment variables, and benchmarks.
+
+### Windows (CUDA, Single-GPU)
+
+CUDA builds and runs on Windows (single-GPU only; `USE_NCCL` is `OFF` on Windows because NVIDIA NCCL has no official Windows distribution). Use the Ninja generator from an *x64 Native Tools Command Prompt for VS* (so `nvcc` finds `cl.exe`), then install the Python package against the compiled DLL:
+
+```console
+cmake -B build -S . -G Ninja -DUSE_CUDA=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+sh ./build-python.sh install --precompile
+```
+
+Use Ninja rather than the Visual Studio generator; if `nvcc` rejects your MSVC version as unsupported, add `-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
 
 ### CPU-Only Build
 
@@ -174,4 +186,4 @@ Falcata follows **Intended Effort Versioning (EffVer)** (`{major}.{minor}.{patch
 - **`minor`**: may include small or targeted breaking changes (such as model-changing fixes or dependency updates).
 - **`patch`**: drop-in bug-fix releases.
 
-Unreleased builds from `master` append `.99` (e.g., `1.4.0.99`) so they sort newer than the previous release and older than the next.
+Unreleased builds from `master` append `.99` (e.g., `1.5.0.99`) so they sort newer than the previous release and older than the next.

@@ -1,6 +1,6 @@
 # Lossless Forest Compression
 
-Falcata 1.4.0 includes a unified C++ **lossless forest compression and inference optimization suite** (`falcata.compress`) that compiles any trained `Booster`, `DiverseEnsemble`, or fitted `FalcataModel` into faster runtime representations and smaller disk artifacts — without changing model predictions.
+Falcata includes a unified C++ **lossless forest compression and inference optimization suite** (`falcata.compress`) that compiles any trained `Booster`, `DiverseEnsemble`, or fitted `FalcataModel` into faster runtime representations and smaller disk artifacts — without changing model predictions.
 
 ---
 
@@ -54,6 +54,9 @@ All planning heuristics, empirical micro-benchmarking, parity checks, per-tree h
 | `"hybrid"` | — | Partitions a heterogeneous forest per tree on CPU: routes shallow trees (`<= leaf_cutoff` leaves) to AVX2 QuickScorer and deep trees (`> leaf_cutoff` leaves) to branchless `FlatForestF32`. | `leaf_cutoff=64`, `device="cpu"\|"auto"\|"cuda"`, `gpu_backend="auto"\|"compiler-fil"\|"native-cuda"\|"none"` |
 
 `AutoCompressedModel.predict()` also accepts a per-call `device="auto"|"cpu"|"cuda"` override and supports contiguous 2-D GPU device arrays (`__cuda_array_interface__` from CuPy / PyTorch) as well as host NumPy arrays and pandas DataFrames. After any call, `cm.last_device_` reports `"cpu"` or `"cuda"`, and `cm.plan` exposes the full JSON execution plan.
+
+!!! note "Platform support (CUDA vs. Apple Silicon Metal)"
+    GPU compression backends (`native-cuda` and `compiler-fil`) and CPU↔GPU auto-routing in `AutoCompressedModel` are **CUDA-only**. On Apple Silicon Macs (`USE_METAL=ON`), all CPU compression backends (`v-quickscorer`, `quickscorer`, `rapidscorer`, `hybrid`, `lossless-encoding`, `add`, `born-again`, `compiler-c`, `compiler-llvm`) work natively; for Metal GPU inference, call `booster.predict(X, device="metal")` directly (see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md)).
 
 !!! tip "Prefer `"dynamic"` over `"optimal"` when calibration data is available"
     Static `"optimal"` uses analytical heuristics that can occasionally pick a suboptimal backend on specific GPU/CPU ratios (for example `compiler-fil` on small-batch GPU). `"dynamic"` empirically measures candidates on your exact hardware and verifies parity against the native `Booster` within `parity_atol` before committing.

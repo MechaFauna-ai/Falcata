@@ -4,6 +4,7 @@ classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: GPU :: NVIDIA CUDA",
     "Environment :: GPU :: NVIDIA CUDA :: 12",
+    "Environment :: GPU :: NVIDIA CUDA :: 13",
     "Intended Audience :: Science/Research",
     "Natural Language :: English",
     "Operating System :: MacOS",
@@ -21,7 +22,7 @@ classifiers = [
 dependencies = [
     "numpy>=1.21.3"
 ]
-description = "Falcata: CUDA accelerated gradient boosted decision trees, random forests, and diverse-tree ensembles for NVIDIA GPUs"
+description = "Falcata: GPU-native gradient boosted decision trees, random forests, and diverse-tree ensembles for NVIDIA CUDA and Apple Silicon Metal GPUs"
 license = "MIT"
 license-files = [
     "LICENSE",

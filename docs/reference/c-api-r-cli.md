@@ -152,6 +152,7 @@ R CMD INSTALL falcata_*.tar.gz
 The R package keeps LightGBM-compatible function names (`lgb.*`) alongside `falcata` entry points:
 
 - **Training & CV**: `falcata()`, `lgb.train()`, `lgb.cv()`
+- **Random Forests & Bioinformatics Drop-Ins**: `falcata.ranger()` (with S3 `predict.falcata.ranger`), `falcata.treeInfo()`, `falcata.xgbtrain()`, `falcata.use_in_scDblFinder()`
 - **Datasets**: `lgb.Dataset()`, `lgb.Dataset.construct()`, `lgb.Dataset.create.valid()`, `lgb.Dataset.save()`, `lgb.Dataset.set.categorical()`, `lgb.Dataset.set.reference()`, `lgb.slice.Dataset()`, `lgb.convert_with_rules()`, `get_field()`, `set_field()`
 - **Persistence & Prediction**: `predict()` (S3 method on `lgb.Booster`), `lgb.save()`, `lgb.load()`, `lgb.dump()`, `lgb.make_serializable()`, `lgb.restore_handle()`, `lgb.drop_serialized()`, `lgb.configure_fast_predict()`
 - **Inspection & Plotting**: `lgb.importance()`, `lgb.plot.importance()`, `lgb.interpret()`, `lgb.plot.interpretation()`, `lgb.model.dt.tree()`, `lgb.get.eval.result()`

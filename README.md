@@ -12,10 +12,11 @@ forest compression for CPU and CUDA.
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.
 
-Falcata is a CUDA-native library for gradient boosted decision trees, random
-forests (`boosting="rf"`), and pure-tree / hybrid tabular AutoML
-(`DiverseEnsemble`): a leaf-wise learner whose training loop was rebuilt around
-batched, level-parallel GPU kernels rather than one split at a time.
+Falcata is a GPU-native library (NVIDIA CUDA and Apple Silicon Metal) for
+gradient boosted decision trees, random forests (`boosting="rf"`), and
+pure-tree / hybrid tabular AutoML (`DiverseEnsemble`): a leaf-wise learner whose
+training loop was rebuilt around batched, level-parallel GPU kernels rather than
+one split at a time.
 
 For the story behind the design, see [Falcata: GPU gradient boosting](https://mechafauna.ai/blog/falcata-gpu-gradient-boosting)
 on the MechaFauna blog. [Falcata 1.3.0: four months on, measured again](https://mechafauna.ai/blog/falcata-1.3.0)
@@ -23,10 +24,12 @@ benchmarks 1.3.0 against 1.0.0, XGBoost, LightGBM, CatBoost and cuML, and
 [Falcata 1.4.0: AutoML-level accuracy with microsecond inference](https://mechafauna.ai/blog/falcata-1.4.0)
 covers batched diverse ensembles, lossless compression, and multi-architecture
 GPU support.
-Full documentation — covering installation, GPU training & quantized modes,
-[multi-GPU scaling & benchmarks](MULTI_GPU.md), GPU inference, `DiverseEnsemble`,
-lossless forest compression, imbalanced learning, `cuda_plan`, parameters, and
-the Python/C/R/CLI APIs — is hosted at
+Full documentation — covering installation, CUDA & [Apple Silicon Metal](docs/guides/apple-silicon-metal.md)
+GPU training, quantized modes, [multi-GPU scaling & benchmarks (Linux only)](MULTI_GPU.md),
+GPU inference, `DiverseEnsemble`, lossless forest compression, imbalanced
+learning, many-model / bioinformatics workflows (`grn`, `select`, `irf`,
+`impute`, `multilabel`, PLINK/packed-bit I/O), `cuda_plan`, parameters, and the
+Python/C/R/CLI APIs — is hosted at
 [docs.mechafauna.ai/Falcata](https://docs.mechafauna.ai/Falcata/).
 What changed in each version is in [CHANGELOG.md](CHANGELOG.md), with the full
 notes on the [releases page](https://github.com/MechaFauna-ai/Falcata/releases).
@@ -82,16 +85,27 @@ What makes it fast
   `cuda_plan` documentation says otherwise (`robust_scale`,
   `nonquant_deterministic`, `nonquant_hist_cost`), and individually
   overridable for experiments.
-- **Single-node multi-GPU scaling with full CUDA feature parity.** Set `num_gpu=N`
-  (`tree_learner="serial"` for row-split NCCL or `tree_learner="feature"` for
-  in-process feature-parallel) to scale across 1–8 GPUs with full single-GPU CUDA
-  feature parity (every boosting type, objective, sampler, tree structure
-  including oblivious, sparse-oblique, piecewise-linear, vector-leaf, and
-  rotating `feature_views`). On 200M × 64F (depth 8, quantized fixed-point),
-  8× RTX PRO 6000 PCIe scales **8.21×** (`17.27 s → 2.10 s`, no NVLink
-  required) and 8× H100 SXM NVLink scales **6.76×** (`13.44 s → 1.99 s`), both
-  with measured `pred_head_max_diff = 0.0`. See [MULTI_GPU.md](MULTI_GPU.md)
-  for full benchmarks, wire-traffic measurements, and setup instructions.
+- **Single-node multi-GPU scaling with full CUDA feature parity (Linux only).**
+  Set `num_gpu=N` (`tree_learner="serial"` for row-split NCCL or
+  `tree_learner="feature"` for in-process feature-parallel) to scale across 1–8
+  NVIDIA GPUs on Linux with full single-GPU CUDA feature parity (every boosting
+  type, objective, sampler, tree structure including oblivious, sparse-oblique,
+  piecewise-linear, vector-leaf, and rotating `feature_views`; Windows CUDA
+  builds are single-GPU only, and macOS uses single-GPU Apple Silicon Metal). On
+  200M × 64F (depth 8, quantized fixed-point), 8× RTX PRO 6000 PCIe scales
+  **8.21×** (`17.27 s → 2.10 s`, no NVLink required) and 8× H100 SXM NVLink
+  scales **6.76×** (`13.44 s → 1.99 s`), both with measured
+  `pred_head_max_diff = 0.0`. See [MULTI_GPU.md](MULTI_GPU.md) for full
+  benchmarks, wire-traffic measurements, and setup instructions.
+- **Native Apple Silicon Metal backend.** On M1–M5+ Macs (`device_type="metal"`
+  / `device="metal"`), Falcata executes single-command-buffer device trees,
+  deterministic quantized and full-precision histograms, concurrent multiclass
+  and Random Forests, oblivious/vector-leaf/sparse/1–2-bit/ultra-wide $p \gg n$
+  trees, batched ensembles & CV, standalone estimators, Metal TreeSHAP, and
+  zero-copy `MTLBuffer` inference directly in Unified Memory (UMA) — with zero
+  Xcode IDE or offline shader toolchain required. See
+  [Apple Silicon (Metal)](#apple-silicon-metal) and the
+  [Apple Silicon (Metal) Guide](docs/guides/apple-silicon-metal.md).
 - **Native GPU inference & lossless forest compression.** `Booster.predict()`
   scores dense rows with its own CUDA predictor, faster than NVIDIA FIL's
   default configuration on all 113 benchmark cells with device input (median
@@ -149,6 +163,23 @@ What makes it fast
   boosting, `multi_label` / GPU SketchBoost, `query_softmax` & `yetirank`
   ranking, era splitting / `era_corr` / `era_sharpe` & feature-neutral boosting,
   and Nesterov-accelerated gradient boosting (`nesterov=True`).
+- **Many-model, feature-selection, scikit-learn forest & bioinformatics toolkit.**
+  Built on native `fit_many` (training hundreds to thousands of small models on
+  one shared binned matrix on CPU, CUDA, and Metal), Falcata ships `falcata.grn`
+  (GRNBoost2, GENIE3, `region_to_gene`), `falcata.select` (Boruta, Altmann,
+  Vita), `falcata.irf` (iterative random forests & Random Intersection Trees),
+  `falcata.impute` (`missforest` / `MissForestImputer`), `falcata.multilabel`
+  (multi-output classifiers/regressors, classifier chains, and single-model
+  `VectorLeafMultiLabelClassifier`), `falcata.ranger` and scikit-learn-parity
+  `FalcataRandomForest*` / `FalcataExtraTrees*`, an $O(\text{mtry})$ ultra-wide
+  $p \gg n$ tree learner, zero-expansion 1-bit & 2-bit PLINK (`.bed`/`.pgen`)
+  and packed-bit readers (`read_plink_bed`, `read_plink_pgen`,
+  `dataset_from_packed_bits`), count/ordinal objectives (`negative_binomial`,
+  `ordinal_cdf`), `feature_fraction_bylevel` (`colsample_bylevel`), `gbm_step`,
+  `partial_dependence`, `shap_explanation`, `refit_many`,
+  `paired_group_bootstrap`, `CrossFitTeacher` (`cross_fit_teacher`),
+  `SignedMagnitude`, `reconcile_hurdle`, `strict_params`, and
+  `get_version_info()`.
 - **Zero-dependency native model export & FPGA RTL compilation.** Export any
   trained `Booster` directly from C++ with zero Python export dependencies to
   **ONNX** (`export_onnx`), **Treelite v4/v5 JSON & `to_treelite`**
@@ -328,13 +359,15 @@ CUDA 13 (R580 or newer). Older GPUs (Pascal and Volta: P100, GTX 10xx, V100)
 fail fast with a message pointing at the source build below; build with CUDA
 12.x for those.
 
-**Multi-GPU training** (`num_gpu > 1`) with the prebuilt wheel loads
-`libnccl.so.2` at runtime: install it with `pip install "falcata[multigpu]"`,
+**Multi-GPU training** (`num_gpu > 1`, **Linux only**) with the prebuilt wheel
+loads `libnccl.so.2` at runtime: install it with `pip install "falcata[multigpu]"`,
 or an NCCL 2.x wheel that installs into `nvidia/nccl/lib` (e.g.
 `nvidia-nccl-cu13`), or a system `libnccl.so.2` on the loader path (without
 it, training warns and continues on one GPU). See [MULTI_GPU.md](MULTI_GPU.md)
-and `num_gpu` in [docs/Parameters.rst](docs/Parameters.rst#num_gpu) for scaling
-benchmarks and guidance.
+and `num_gpu` in the [Parameters reference](docs/reference/parameters.md#num_gpu)
+for scaling benchmarks and guidance. Linux ARM64 source builds are also
+supported for CPU and CUDA (including Jetson Orin `sm_87` and Jetson Thor
+`sm_110`).
 
 Everywhere else (and with `pip install --no-binary falcata falcata`), pip
 builds from source, which needs the **CUDA toolkit (>= 11.0)**, CMake >= 3.28,
@@ -397,10 +430,11 @@ cmake --build build -j
 sh ./build-python.sh install --precompile
 ```
 
-See [docs/Installation-Guide.rst](docs/Installation-Guide.rst) for the details —
-notably, use Ninja (not the VS generator), and if `nvcc` rejects your MSVC as an
-"unsupported Microsoft Visual Studio version" add
-`-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`.
+See the [Installation Guide](docs/getting-started/installation.md) for the
+details — notably, use Ninja (not the VS generator), and if `nvcc` rejects your
+MSVC as an "unsupported Microsoft Visual Studio version" add
+`-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler`. Multi-GPU NCCL training
+(`num_gpu > 1`) is Linux-only.
 
 ### Apple Silicon (Metal)
 

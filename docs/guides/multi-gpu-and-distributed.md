@@ -2,15 +2,18 @@
 
 Falcata supports three scaling tiers beyond a single GPU:
 
-1. **Single-node multi-GPU via NCCL** (`device_type="cuda"`, `num_gpu > 1`, `boosting="gbdt"|"rf"|"dart"`)
+1. **Single-node multi-GPU via NCCL (Linux only)** (`device_type="cuda"`, `num_gpu > 1`, `boosting="gbdt"|"rf"|"dart"`)
 2. **Multi-machine distributed learning on CPU** (`device_type="cpu"`, `tree_learner="data"|"voting"` via sockets or MPI)
 3. **Dask distributed estimators on CPU** (`DaskFalcataRegressor`, `DaskFalcataClassifier`, `DaskFalcataRanker` with `device_type="cpu"`)
 
 ---
 
-## Single-Node Multi-GPU Training (`num_gpu > 1`)
+## Single-Node Multi-GPU Training (`num_gpu > 1`, Linux Only)
 
-Partition large datasets across 2–8 GPUs on a single host with `num_gpu` (and optionally `gpu_device_id` or `gpu_device_id_list`). For full 8× H100 NVLink vs. 8× RTX PRO 6000 PCIe scaling curves, Numerai batched-ensemble numbers, and wire-traffic diagnostics, see [`MULTI_GPU.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/MULTI_GPU.md).
+!!! note "Linux only"
+    Single-node multi-GPU CUDA training (`num_gpu > 1`) is supported on **Linux only** (`USE_NCCL=ON` by default on Linux). Windows CUDA builds are single-GPU only (`USE_NCCL=OFF`, as NVIDIA NCCL has no official Windows distribution), and macOS uses single-GPU Apple Silicon Metal (`device_type="metal"`).
+
+Partition large datasets across 2–8 GPUs on a single Linux host with `num_gpu` (and optionally `gpu_device_id` or `gpu_device_id_list`). For full 8× H100 NVLink vs. 8× RTX PRO 6000 PCIe scaling curves, Numerai batched-ensemble numbers, and wire-traffic diagnostics, see [`MULTI_GPU.md`](https://github.com/MechaFauna-ai/Falcata/blob/master/MULTI_GPU.md).
 
 ```python
 import falcata as flc

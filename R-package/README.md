@@ -24,7 +24,7 @@ Falcata is not published to CRAN; install by building the CRAN-style tarball loc
 
 If you experience any issues with that, try ["Installing from Source with CMake"](#install). This can produce a more efficient version of the library on Windows systems with Visual Studio.
 
-Note: the R package supports the CPU backend only; Falcata's primary CUDA backend is currently available from the Python package and the CLI.
+Note: the R package supports the CPU backend only; Falcata's GPU backends (NVIDIA CUDA and Apple Silicon Metal) are currently available from the Python package, C API, and CLI. The R package also provides drop-in bioinformatics helpers (`falcata.ranger`, `falcata.treeInfo`, `falcata.xgbtrain`, and `falcata.use_in_scDblFinder`).
 
 If any of the above options do not work for you or do not meet your needs, please let the maintainers know by [opening an issue](https://github.com/MechaFauna-ai/Falcata/issues).
 

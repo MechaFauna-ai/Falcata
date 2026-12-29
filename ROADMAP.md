@@ -53,12 +53,12 @@ Roughly priority-ordered within groups. Measurements refer to an RTX 5090.
 
   - Lift v1 fences on demand: GOSS/query/balanced bagging (plain per-row
     bagging landed), categorical features (landed, with cat_random_search),
-    quantized training (LANDED — one discretized gradient plane per
-    target at its own scale over plane 0's shared quantized hessians, see
-    docs/design/vector-leaf-plan.md §3a; categorical and
-    quant_train_renew_leaf stay fenced within it),
-    L1/path-smooth/max_delta_step/extra-trees/monotone (landed), CEGB, per-target
-    boost_from_average bias, multi-GPU.
+    quantized training (LANDED — including categoricals and leaf renewal in 1.5),
+    L1/path-smooth/max_delta_step/extra-trees/monotone/interaction constraints
+    (landed), oblivious vector leaves (landed), multi-GPU NCCL (landed for
+    gbdt), fp32 histograms (landed for eligible single-GPU shapes),
+    SketchBoost reduced split gradients (landed), CEGB, per-target
+    boost_from_average bias.
   - fp32 histograms (`cuda_precision=fp32`) for vector mode: needs the fp64
     vector finder templated on the histogram element type plus an fp32
     dispatch in the two vector launchers. Low priority now that quantized
@@ -363,12 +363,10 @@ Documented here for reference; we do not contribute them upstream.
   so boosting stops early with fewer trees than requested. Historical
   pre-fence corpus entries with device_type=cpu + quant_mode=stochastic
   reproduced both symptoms in Falcata and upstream. FENCED 2026-08-18 in this
-  fork: configuration rejects every resolved quantized mode with
-  device_type=cpu and directs callers to
-  CUDA quantization or CPU full-precision training. The nightly fuzz now uses
-  full-precision CPU as the quality reference for quantized CUDA cells instead
-  of suppressing the inherited CPU crashes. A full fix would carry true counts
-  in the CPU quantized histogram; we do not develop that path.
+  fork, then **resolved in 1.5.0 (#1035)**: `CpuGradientDiscretizer` mirrors
+  the CUDA discretizer and feeds dequantized buffers through
+  `SerialTreeLearner`'s FP64 histogram pipeline (which keeps exact row counts),
+  enabling full CPU quantized training.
 - Latent race in the classic loop: child leaf-splits structs point into per-split
   scratch that the next split overwrites; masked only by per-split syncs (fixed here
   via point_structs_at_main + copy-event ordering).
