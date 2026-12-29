@@ -22,6 +22,11 @@ On CUDA builds:
 
 Falcata selects its execution route automatically via the built-in static planner (`cuda_plan="auto"`). Every growth route is engineered to produce the same mathematical split decisions as exact leaf-wise growth (or bit-identical models across planner optimizations).
 
+!!! note "CPU and CUDA can grow different trees with regularization"
+    In the standard CPU scalar learner, when a feature has no split in a node that clears the gain threshold (after regularization and `min_gain_to_split`, tracked via `is_splittable()`), the CPU skips that feature in descendant nodes, as LightGBM does (except for forced splits and `monotone_constraints_method="advanced"`). CUDA does not carry this ancestor skip down the tree and searches every sampled feature in each node.
+
+    With `lambda_l2 > 0` (as well as `lambda_l1 > 0` or `min_gain_to_split > 0`), a feature can fail the threshold in a parent node and still have a useful split further down, so CPU and CUDA can grow different trees. In synthetic benchmarks with `lambda_l2 > 0`, this divergence appeared mostly on small datasets with no consistent change in held-out loss.
+
 ### 1. Complete Device Trees (`device_tree`)
 
 In the **depth-limited regime** where every level before the depth cap can split all valid leaves (`max_depth > 0` and `2^max_depth <= num_leaves + 1`, e.g. `max_depth=6, num_leaves=63` or `max_depth=10, num_leaves=1023`):
