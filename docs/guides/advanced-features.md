@@ -48,6 +48,7 @@ Starting in Falcata 1.3.0, multiclass Random Forests (`boosting="rf"`, `objectiv
 - Saved models record `class_share` in their objective line.
 - `DiverseEnsemble` with multiclass forests only compares normalized shares with a softmax of the shares out of fold, and its model predicts the better one. See [the ensemble guide](diverse-ensembles-automl.md).
 - `merge_boosters` merges these forests only with each other, unless `forest_shares_as_margins=True`. The class shares are then added to the raw scores of the other members, and the merged model applies a softmax to the sum.
+- `refit` of merged forests, of any objective, equals merging the refitted forests. If the merge also has other families, `refit` treats the model as a boosted one. Forests that an earlier version merged with weights or an intercept can only be refitted with `decay_rate=1`: merge them again.
 - Models saved by Falcata 1.2.0 or earlier continue to load and predict with their original softmax semantics, though continuing training or merging across modes is rejected.
 
 ### Scikit-Learn Forests (`FalcataExtraTrees*`, `FalcataRandomForest*`, Falcata 1.5.0+)

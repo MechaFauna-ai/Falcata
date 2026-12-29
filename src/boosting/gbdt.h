@@ -204,10 +204,16 @@ class GBDT : public GBDTBase {
       }
     }
 
+    if (!other_gbdt->models_.empty() && !models_.empty() && other_gbdt->average_output_ != average_output_) {
+      Log::Fatal("Cannot merge a random forest that averages its trees with a model that adds them; "
+                 "merge_boosters does this.");
+    }
+
     // Ensure any pending lazy model_shrink_rate factors are materialized on both boosters before copying trees.
     FlushLazyShrinkage();
     other_gbdt->FlushLazyShrinkage();
 
+    forest_tree_scales_.clear();  // of other trees than the first ones from now on
     // tmp move to other vector
     auto original_models = std::move(models_);
     models_ = std::vector<std::unique_ptr<Tree>>();
@@ -244,6 +250,12 @@ class GBDT : public GBDTBase {
     FlushLazyShrinkage();
     const auto at = [this](int iter) { return models_.begin() + static_cast<int64_t>(iter) * num_tree_per_iteration_; };
     std::rotate(at(first), at(middle), at(last));
+    if (HasForestTreeScales()) {
+      const auto scale_at = [this](int iter) {
+        return forest_tree_scales_.begin() + static_cast<int64_t>(iter) * num_tree_per_iteration_;
+      };
+      std::rotate(scale_at(first), scale_at(middle), scale_at(last));
+    }
     ResetLazyShrinkage();
     InvalidateFlatForest();
   }
@@ -280,9 +292,14 @@ class GBDT : public GBDTBase {
       std::swap(indices[i], indices[j]);
     }
     models_ = std::vector<std::unique_ptr<Tree>>();
+    const auto original_scales = std::move(forest_tree_scales_);
+    forest_tree_scales_.clear();
     for (int i = 0; i < total_iter; ++i) {
       for (int j = 0; j < num_tree_per_iteration_; ++j) {
         int tree_idx = indices[i] * num_tree_per_iteration_ + j;
+        if (original_scales.size() == original_models.size()) {
+          forest_tree_scales_.push_back(original_scales[tree_idx]);
+        }
         auto new_tree = std::unique_ptr<Tree>(new Tree(*(original_models[tree_idx].get())));
         models_.push_back(std::move(new_tree));
       }
@@ -1441,6 +1458,9 @@ class GBDT : public GBDTBase {
     if (tree_unscaled_snapshots_.size() > models_.size()) {
       tree_unscaled_snapshots_.resize(models_.size());
     }
+    if (forest_tree_scales_.size() > models_.size()) {
+      forest_tree_scales_.resize(models_.size());
+    }
   }
   /*!
   * \brief Print eval result and check early stopping
@@ -1853,6 +1873,12 @@ class GBDT : public GBDTBase {
   /*! \brief Shrinkage rate for one iteration */
   double shrinkage_rate_;
   virtual double RefitTreeBias(int /*tree_id*/) const { return 0.0; }
+  /*! \brief Called before the trees are refitted, once the arguments are checked. */
+  virtual void BeginRefitTrees() {}
+  /*! \brief The tree to refit in place of models_[model_index], if that is not the tree itself. */
+  virtual std::unique_ptr<Tree> TreeToRefit(int /*model_index*/) const { return nullptr; }
+  /*! \brief Last change of a refitted tree, before it is scored. */
+  virtual void FinishRefitTree(Tree* /*new_tree*/, int /*model_index*/) const {}
   /*! \brief Optional per-tree leaf post-processing during RefitTrees (e.g. RF Breiman binary leaves).
    *  Returns true when it owns the final leaf outputs and bias (skipping RefitTreeBias). */
   virtual bool ApplyRefitTreePostProcess(const Tree* /*old_tree*/, Tree* /*new_tree*/, int /*tree_id*/) {
@@ -1901,6 +1927,30 @@ class GBDT : public GBDTBase {
   uint64_t train_data_field_version_ = 0;
   std::unique_ptr<ObjectiveFunction> loaded_objective_;
   bool average_output_;
+  /*!
+   * \brief How BuildMergedEnsemble changed a tree of a random forest: it is ``scale * (tree of the forest) + bias``.
+   */
+  struct ForestTreeScale {
+    double scale;
+    double bias;
+    bool operator==(const ForestTreeScale& other) const { return scale == other.scale && bias == other.bias; }
+    bool IsValid() const { return std::isnormal(scale) && std::isfinite(bias); }  // the scale can be divided by
+  };
+  /*! \brief One entry per tree if the model is a sum of merged random forests and nothing else. Refit needs them. */
+  std::vector<ForestTreeScale> forest_tree_scales_;
+  bool HasForestTreeScales() const {
+    return !average_output_ && !forest_tree_scales_.empty() && forest_tree_scales_.size() == models_.size();
+  }
+  /*! \brief Take over from a model whose trees were copied whether it averages them, and its forest_tree_scales_. */
+  void CopyForestStateFrom(const GBDT& other) {
+    average_output_ = other.average_output_;
+    forest_tree_scales_ = other.forest_tree_scales_;
+  }
+  std::string ForestTreeScalesToString(int start_model, int end_model) const;
+  void ParseForestTreeScales(const std::string& text);
+  /*! \brief After the trees are loaded: check forest_tree_scales_, or find them for models merged before 1.5.0. */
+  void CheckLoadedForestTreeScales();
+  bool HasForestParameters() const { return FormatLoadedParameter().find("[boosting: rf]") != std::string::npos; }
   bool need_re_bagging_;
   bool balanced_bagging_;
   std::string loaded_parameter_;

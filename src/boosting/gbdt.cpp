@@ -2380,6 +2380,13 @@ void GBDT::ApplyAffineToOutput(double scale, double bias) {
   }
   #endif  // USE_CUDA
   const size_t trees_per_iter = static_cast<size_t>(num_tree_per_iteration_);
+  if (scale == 0.0) {
+    forest_tree_scales_.clear();
+  }
+  for (size_t i = 0; i < forest_tree_scales_.size(); ++i) {
+    ForestTreeScale* tree = &forest_tree_scales_[i];
+    *tree = {scale * tree->scale, scale * tree->bias + (i < trees_per_iter ? bias : 0.0)};
+  }
   for (size_t i = 0; i < models_.size(); ++i) {
     models_[i]->Shrinkage(scale);
     // An averaged forest needs the bias in every tree, a sum only in the first iteration.
@@ -2553,6 +2560,7 @@ void GBDT::RefitTrees(
     }
   } bag_restore_guard{this};
 
+  BeginRefitTrees();
   // Reset training score cleanly to init_score (or 0) so in-place refits do not accumulate on top of prior scores.
   train_score_updater_->ResetToInitScore();
 
@@ -2609,7 +2617,8 @@ void GBDT::RefitTrees(
       size_t offset = static_cast<size_t>(tree_id) * num_data_;
       auto grad = gradients_pointer_ + offset;
       auto hess = hessians_pointer_ + offset;
-      const Tree* old_tree = models_[model_index].get();
+      const std::unique_ptr<Tree> tree_to_refit = TreeToRefit(model_index);
+      const Tree* old_tree = tree_to_refit != nullptr ? tree_to_refit.get() : models_[model_index].get();
       auto new_tree = fit_by_existing_tree(old_tree, model_index, grad, hess);
       if (iter == 0 && rebuild_first_tree[tree_id]) {
         const double init_score = init_scores[tree_id];
@@ -2644,6 +2653,7 @@ void GBDT::RefitTrees(
           new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
         }
       }
+      FinishRefitTree(new_tree, model_index);
       if (new_tree->num_leaves() <= 1 && !new_tree->is_linear()) {
         // the CPU learner skips single-leaf trees, and without their score every later tree repeats the same step
         train_score_updater_->AddScore(new_tree->LeafOutput(0), tree_id);

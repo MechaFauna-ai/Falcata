@@ -538,6 +538,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
     }
   }
 
+  this->BeginRefitTrees();
   const Dataset* global_train = this->train_data_;
   const bool fp_init = feature_parallel_;
   nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
@@ -679,7 +680,9 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
     this->Boosting();
     for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
       const int model_index = iter * this->num_tree_per_iteration_ + tree_id;
-      const Tree* old_tree = this->models_[static_cast<size_t>(model_index)].get();
+      const std::unique_ptr<Tree> tree_to_refit = this->TreeToRefit(model_index);
+      const Tree* old_tree =
+          tree_to_refit != nullptr ? tree_to_refit.get() : this->models_[static_cast<size_t>(model_index)].get();
       const bool rebuild_first = (iter == 0 && rebuild_first_tree[static_cast<size_t>(tree_id)]);
       const double init_score = init_scores[static_cast<size_t>(tree_id)];
       const double rf_bias = use_breiman_rf ? 0.0 : this->RefitTreeBias(tree_id);
@@ -694,7 +697,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
 
       nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
           &nccl_gbdt_components_,
-          [tree_leaf_prediction, ncol, model_index, tree_id, old_tree, rebuild_first,
+          [this, tree_leaf_prediction, ncol, model_index, tree_id, old_tree, rebuild_first,
            init_score, d_decay, shrinkage, fp, use_breiman_rf, is_const_class_rf,
            const_class_val, rf_bias,
            breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos](NCCLGBDTComponent* thread_data) {
@@ -755,6 +758,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
             } else if (std::fabs(rf_bias) > kEpsilon) {
               new_tree->AddBias((1.0 - d_decay) * rf_bias);
             }
+            this->FinishRefitTree(new_tree, model_index);
             thread_data->train_score_updater()->AddScore(thread_data->tree_learner(), new_tree, tree_id);
             thread_data->SetTree(new_tree);
           });
@@ -1581,10 +1585,9 @@ void NCCLGBDT<RF>::Init(
                "or use boosting=gbdt.");
   }
   CHECK_EQ(this->num_tree_per_iteration_, this->num_class_);
-  this->average_output_ = true;
   this->shrinkage_rate_ = 1.0f;
   InitNCCLComponents(gbdt_config, train_data);
-  if (this->num_init_iteration_ > 0) {
+  if (this->average_output_ && this->num_init_iteration_ > 0) {
     // Loaded RF trees are already reflected in train_data init_score (via DatasetLoader) and
     // copied into each rank's CUDAScoreUpdater during InitNCCLComponents; divide by
     // num_init_iteration_ to match single-GPU RF::Init averaging.
@@ -3520,6 +3523,7 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
   }
   CHECK_EQ(gradients, nullptr);
   CHECK_EQ(hessians, nullptr);
+  this->CheckCanAddTrees();
 
   ScopedNCCLFeatureViewGuard view_guard(this, this->iter_);
   const Dataset* birth_view = this->train_data_;
