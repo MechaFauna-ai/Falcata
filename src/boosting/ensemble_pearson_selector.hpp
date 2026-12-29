@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 #include "../metric/pooled_pearson.hpp"
@@ -574,35 +575,11 @@ struct Selection {
   std::vector<double> model_correlations;
 };
 
-inline Selection Select(const double* X, const double* y, const double* sample_weight, const uint8_t* fold_ids,
-                        int64_t n_rows, int n_models, Method method, int top_k, std::vector<double> shrinkages,
-                        bool fit_intercept, int num_threads) {
+inline Selection SelectFromFoldMoments(const FoldMoments& rows, size_t num_models, Method method, int top_k,
+                                       std::vector<double> shrinkages, bool fit_intercept) {
   const char* kName = "FLC_EnsembleSelectPearson";
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
-  if (n_rows <= 0 || n_models <= 0) {
-    Log::Fatal("%s: n_rows (%" PRId64 ") and n_models (%d) must be > 0", kName, n_rows, n_models);
-  }
-  if (method == Method::kTopK && top_k < 1) {
-    Log::Fatal("%s: top_k must be positive, got %d", kName, top_k);
-  }
-  if (method != Method::kBlend && !shrinkages.empty()) {
-    Log::Fatal("%s: shrinkage applies to the blend only", kName);
-  }
-  if (shrinkages.empty()) {
-    shrinkages.push_back(0.0);
-  }
-  for (const double s : shrinkages) {
-    if (!(s >= 0.0 && s <= 1.0)) {
-      Log::Fatal("%s: shrinkage must lie in [0, 1], got %g", kName, s);
-    }
-  }
-  const size_t num_models = static_cast<size_t>(n_models);
-  const int threads = detail::EffectiveSelectorThreads(num_threads);
-  detail::ValidateSelectorInputs(X, y, sample_weight, n_rows, num_models, threads, kName);
-
   const bool pairs = method == Method::kBlend || (method == Method::kTopK && top_k > 1);
-  const FoldMoments rows =
-      ComputeFoldMoments(X, y, sample_weight, fold_ids, n_rows, num_models, pairs, threads);
   const size_t num_folds = rows.folds.size();
   if (shrinkages.size() > 1 && num_folds < 2) {
     Log::Fatal("%s: choosing among several shrinkages needs fold_ids with at least two folds that have weight", kName);
@@ -748,6 +725,37 @@ inline Selection Select(const double* X, const double* y, const double* sample_w
                  "precision; subtract the offset from the predictions first", kName, result.intercept);
   }
   return result;
+}
+
+inline Selection Select(const double* X, const double* y, const double* sample_weight, const uint8_t* fold_ids,
+                        int64_t n_rows, int n_models, Method method, int top_k, std::vector<double> shrinkages,
+                        bool fit_intercept, int num_threads) {
+  const char* kName = "FLC_EnsembleSelectPearson";
+  if (n_rows <= 0 || n_models <= 0) {
+    Log::Fatal("%s: n_rows (%" PRId64 ") and n_models (%d) must be > 0", kName, n_rows, n_models);
+  }
+  if (method == Method::kTopK && top_k < 1) {
+    Log::Fatal("%s: top_k must be positive, got %d", kName, top_k);
+  }
+  if (method != Method::kBlend && !shrinkages.empty()) {
+    Log::Fatal("%s: shrinkage applies to the blend only", kName);
+  }
+  if (shrinkages.empty()) {
+    shrinkages.push_back(0.0);
+  }
+  for (const double s : shrinkages) {
+    if (!(s >= 0.0 && s <= 1.0)) {
+      Log::Fatal("%s: shrinkage must lie in [0, 1], got %g", kName, s);
+    }
+  }
+  const size_t num_models = static_cast<size_t>(n_models);
+  const int threads = detail::EffectiveSelectorThreads(num_threads);
+  detail::ValidateSelectorInputs(X, y, sample_weight, n_rows, num_models, threads, kName);
+
+  const bool pairs = method == Method::kBlend || (method == Method::kTopK && top_k > 1);
+  const FoldMoments rows =
+      ComputeFoldMoments(X, y, sample_weight, fold_ids, n_rows, num_models, pairs, threads);
+  return SelectFromFoldMoments(rows, num_models, method, top_k, std::move(shrinkages), fit_intercept);
 }
 
 }  // namespace pearson_selector

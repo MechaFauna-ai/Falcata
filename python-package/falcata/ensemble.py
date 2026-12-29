@@ -1367,6 +1367,162 @@ def merge_boosters(
     return merged
 
 
+def _has_cuda_array_interface(obj: Any) -> bool:
+    return obj is not None and hasattr(obj, "__cuda_array_interface__")
+
+
+def _resolve_selector_cuda(device: Optional[str], *arrays: Any) -> bool:
+    any_dev = any(_has_cuda_array_interface(a) for a in arrays)
+    if device is None:
+        return any_dev
+    key = str(device).strip().lower()
+    if key == "auto":
+        return any_dev
+    if key in ("cuda", "gpu"):
+        return True
+    if key == "cpu":
+        if any_dev:
+            raise ValueError(
+                "Cannot run ensemble selector with device='cpu' on CUDA device arrays; "
+                "pass device='cuda' or copy inputs to host memory first."
+            )
+        return False
+    raise ValueError(f"Unknown device={device!r}; expected None, 'auto', 'cpu', or 'cuda'")
+
+
+def _sync_cuda_producer_stream(obj: Any, cai: Dict[str, Any], name: str) -> None:
+    """Honor the ``__cuda_array_interface__`` producer stream before default-stream kernels consume the buffer."""
+    module = type(obj).__module__
+    raw_stream = cai.get("stream")
+    stream_id = 0
+    if raw_stream is not None:
+        stream_id = int(raw_stream)
+        if stream_id == 0:
+            raise ValueError(f"{name}: __cuda_array_interface__['stream'] must not be 0")
+        if stream_id == 1:
+            stream_id = 0  # legacy default stream already synchronizes with default-stream kernels
+    elif module.startswith("torch"):
+        import torch  # noqa: PLC0415
+
+        stream_id = int(torch.cuda.current_stream(obj.device).cuda_stream)
+    elif module.startswith("cupy"):
+        import cupy  # noqa: PLC0415
+
+        stream_id = int(cupy.cuda.get_current_stream().ptr)
+
+    if stream_id == 0:
+        return
+    if module.startswith("torch"):
+        import torch  # noqa: PLC0415
+
+        torch.cuda.ExternalStream(stream_id).synchronize()
+    elif module.startswith("cupy"):
+        import cupy  # noqa: PLC0415
+
+        cupy.cuda.ExternalStream(stream_id).synchronize()
+    else:
+        for lib_name in ("libcudart.so", "libcudart.so.13", "libcudart.so.12", "libcudart.so.11.0"):
+            try:
+                cudart = ctypes.CDLL(lib_name)
+            except OSError:
+                continue
+            cudart.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+            cudart.cudaStreamSynchronize.restype = ctypes.c_int
+            err = cudart.cudaStreamSynchronize(ctypes.c_void_p(stream_id))
+            if err != 0:
+                raise RuntimeError(f"{name}: cudaStreamSynchronize failed with CUDA error {err}")
+            return
+        raise RuntimeError(f"{name}: cannot synchronize producer CUDA stream {stream_id} (libcudart not found)")
+
+
+def _extract_cuda_array(
+    obj: Any,
+    *,
+    ndim: int,
+    expected_dtype: np.dtype[Any],
+    name: str,
+    allow_2d_col: bool = False,
+    writable: bool = False,
+) -> Tuple[ctypes.c_void_p, Tuple[int, ...]]:
+    cai = obj.__cuda_array_interface__
+    if cai.get("mask") is not None:
+        raise ValueError(f"{name}: masked CUDA arrays are not supported")
+    if writable and bool(cai["data"][1]):
+        raise ValueError(f"{name}: CUDA output buffer must be writable")
+    shape = tuple(int(s) for s in cai["shape"])
+    if allow_2d_col and ndim == 1 and len(shape) == 2 and shape[1] == 1:
+        shape = (shape[0],)
+    if len(shape) != ndim:
+        raise ValueError(f"{name}: expected {ndim}-D CUDA array, got shape {shape}")
+    dt = np.dtype(cai["typestr"])
+    if dt != expected_dtype:
+        raise ValueError(f"{name}: CUDA array must have dtype {expected_dtype}, got {dt}")
+    strides = cai.get("strides")
+    if strides is not None:
+        elem_size = int(dt.itemsize)
+        orig_shape = tuple(int(s) for s in cai["shape"])
+        expected_strides: List[int] = []
+        acc = elem_size
+        for dim in reversed(orig_shape):
+            expected_strides.append(acc)
+            acc *= max(dim, 1)
+        expected_strides.reverse()
+        if any(int(st) != exp for st, exp, dim in zip(strides, expected_strides, orig_shape, strict=True) if dim > 1):
+            raise ValueError(f"{name}: CUDA array must be C-contiguous")
+    data_ptr = int(cai["data"][0])
+    total_size = 1
+    for dim in shape:
+        total_size *= dim
+    if total_size > 0 and data_ptr == 0:
+        raise ValueError(f"{name}: CUDA array has null data pointer")
+    _sync_cuda_producer_stream(obj, cai, name)
+    return ctypes.c_void_p(data_ptr), shape
+
+
+def _bind_float64_array(
+    obj: Any,
+    *,
+    ndim: int,
+    name: str,
+    allow_ravel: bool = False,
+) -> Tuple[Any, Tuple[int, ...], Optional[np.ndarray]]:
+    if _has_cuda_array_interface(obj):
+        ptr, shape = _extract_cuda_array(
+            obj,
+            ndim=ndim,
+            expected_dtype=np.dtype(np.float64),
+            name=name,
+            allow_2d_col=allow_ravel,
+        )
+        return ctypes.cast(ptr, ctypes.POINTER(ctypes.c_double)), shape, None
+    arr = np.ascontiguousarray(obj, dtype=np.float64)
+    if allow_ravel and ndim == 1:
+        arr = arr.ravel()
+    if arr.ndim != ndim:
+        raise ValueError(f"{name} must be {ndim}-D, got shape {arr.shape}")
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), tuple(int(s) for s in arr.shape), arr
+
+
+def _bind_fold_ids_uint8(fold_ids: Optional[Any], n_rows: int) -> Tuple[Any, Optional[np.ndarray]]:
+    if fold_ids is None:
+        return None, None
+    if _has_cuda_array_interface(fold_ids):
+        ptr, shape = _extract_cuda_array(
+            fold_ids,
+            ndim=1,
+            expected_dtype=np.dtype(np.uint8),
+            name="fold_ids",
+            allow_2d_col=True,
+        )
+        if shape[0] != n_rows:
+            raise ValueError(f"fold_ids length ({shape[0]}) != rows ({n_rows})")
+        return ctypes.cast(ptr, ctypes.POINTER(ctypes.c_uint8)), None
+    arr = _validate_fold_ids_uint8(fold_ids, n_rows)
+    if arr.size == 0:
+        return None, arr
+    return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), arr
+
+
 def select_multiclass_ensemble_weights_cv(
     X: Any,
     y: Any,
@@ -1379,59 +1535,90 @@ def select_multiclass_ensemble_weights_cv(
     max_iter: int = 200,
     tol: float = 1e-8,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, np.ndarray, float, float]:
-    """Native OpenMP C++ CV multinomial logistic ensemble selector on an ``(N, M, C)`` raw OOF logit tensor."""
-    X_arr = np.ascontiguousarray(X, dtype=np.float64)
-    if X_arr.ndim != 3 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0 or X_arr.shape[2] < 2:
-        raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_arr.shape}")
-    n_rows, n_models, n_classes = X_arr.shape
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != n_rows:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({n_rows})")
+    """Native OpenMP C++ / CUDA CV multinomial logistic ensemble selector on an ``(N, M, C)`` raw OOF logit tensor."""
+    use_cuda = _resolve_selector_cuda(device, X, y, sample_weight, fold_ids)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(X, ndim=3, name="X")
+    if X_shape[0] <= 0 or X_shape[1] <= 0 or X_shape[2] < 2:
+        raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_shape}")
+    n_rows, n_models, n_classes = X_shape
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != n_rows:
+        raise ValueError(f"y length ({y_shape[0]}) != X rows ({n_rows})")
     alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
     if alpha_arr.size == 0:
         raise ValueError("alphas must be non-empty")
 
     sw_ptr: Any = None
-    sw_arr: Optional[np.ndarray] = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != n_rows:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({n_rows})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != X rows ({n_rows})")
 
-    fid_ptr: Any = None
-    fid_arr: Optional[np.ndarray] = None
-    if fold_ids is not None:
-        fid_arr = _validate_fold_ids_uint8(fold_ids, n_rows)
-        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    fid_ptr, _fid_keep = _bind_fold_ids_uint8(fold_ids, n_rows)
 
     out_w = np.empty(n_models, dtype=np.float64)
     out_cb = np.zeros(n_classes, dtype=np.float64)
     out_alpha = ctypes.c_double(0.0)
     out_cv_loss = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_SelectMulticlassEnsembleWeightsCV(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            fid_ptr,
-            ctypes.c_int64(n_rows),
-            ctypes.c_int(n_models),
-            ctypes.c_int(n_classes),
-            ctypes.c_int(1 if simplex else 0),
-            alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.c_int(int(alpha_arr.size)),
-            ctypes.c_int(1 if fit_intercept else 0),
-            ctypes.c_int(int(max_iter)),
-            ctypes.c_double(float(tol)),
-            ctypes.c_int(int(num_threads)),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_alpha),
-            ctypes.byref(out_cv_loss),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibratedExCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_models),
+                ctypes.c_int(n_classes),
+                ctypes.c_int(1 if simplex else 0),
+                alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(alpha_arr.size)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(0),
+                ctypes.c_double(0.25),
+                ctypes.c_double(4.0),
+                ctypes.c_double(1e-4),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(0),
+                ctypes.c_double(-1.0),
+                ctypes.c_int(int(gpu_device_id)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_cv_loss),
+                None,
+                None,
+                None,
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_SelectMulticlassEnsembleWeightsCV(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_models),
+                ctypes.c_int(n_classes),
+                ctypes.c_int(1 if simplex else 0),
+                alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(alpha_arr.size)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(num_threads)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_cv_loss),
+            )
+        )
     return out_w, out_cb, float(out_alpha.value), float(out_cv_loss.value)
 
 
@@ -1524,54 +1711,74 @@ def fit_multiclass_temperature_cv(
     max_iter: int = 50,
     tol: float = 1e-8,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Dict[str, Any]:
-    """Native OpenMP C++ CV-gated multiclass temperature scaling over ``(N, C)`` logits."""
-    z_arr = np.ascontiguousarray(logits, dtype=np.float64)
-    if z_arr.ndim != 2 or z_arr.shape[0] <= 0 or z_arr.shape[1] < 2:
-        raise ValueError(f"logits must be a 2-D array of shape (N>=1, C>=2), got shape {z_arr.shape}")
-    n_rows, n_classes = z_arr.shape
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != n_rows:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != logits rows ({n_rows})")
+    """Native OpenMP C++ / CUDA CV-gated multiclass temperature scaling over ``(N, C)`` logits."""
+    use_cuda = _resolve_selector_cuda(device, logits, y, sample_weight, fold_ids)
+    z_ptr, z_shape, _z_keep = _bind_float64_array(logits, ndim=2, name="logits")
+    if z_shape[0] <= 0 or z_shape[1] < 2:
+        raise ValueError(f"logits must be a 2-D array of shape (N>=1, C>=2), got shape {z_shape}")
+    n_rows, n_classes = z_shape
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != n_rows:
+        raise ValueError(f"y length ({y_shape[0]}) != logits rows ({n_rows})")
 
     sw_ptr: Any = None
-    sw_arr: Optional[np.ndarray] = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != n_rows:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != logits rows ({n_rows})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != logits rows ({n_rows})")
 
-    fid_ptr: Any = None
-    fid_arr: Optional[np.ndarray] = None
-    if fold_ids is not None:
-        fid_arr = _validate_fold_ids_uint8(fold_ids, n_rows)
-        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    fid_ptr, _fid_keep = _bind_fold_ids_uint8(fold_ids, n_rows)
 
     out_temp = ctypes.c_double(1.0)
     out_raw_cv = ctypes.c_double(0.0)
     out_cal_cv = ctypes.c_double(0.0)
     out_applied = ctypes.c_int(0)
-    _safe_call(
-        _LIB.FLC_FitMulticlassTemperatureCV(
-            z_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            fid_ptr,
-            ctypes.c_int64(n_rows),
-            ctypes.c_int(n_classes),
-            ctypes.c_double(float(min_temperature)),
-            ctypes.c_double(float(max_temperature)),
-            ctypes.c_double(float(min_rel_improve)),
-            ctypes.c_int(int(max_iter)),
-            ctypes.c_double(float(tol)),
-            ctypes.c_int(int(num_threads)),
-            ctypes.byref(out_temp),
-            ctypes.byref(out_raw_cv),
-            ctypes.byref(out_cal_cv),
-            ctypes.byref(out_applied),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_FitMulticlassTemperatureCVCUDA(
+                z_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_classes),
+                ctypes.c_double(float(min_temperature)),
+                ctypes.c_double(float(max_temperature)),
+                ctypes.c_double(float(min_rel_improve)),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(gpu_device_id)),
+                ctypes.byref(out_temp),
+                ctypes.byref(out_raw_cv),
+                ctypes.byref(out_cal_cv),
+                ctypes.byref(out_applied),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_FitMulticlassTemperatureCV(
+                z_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_classes),
+                ctypes.c_double(float(min_temperature)),
+                ctypes.c_double(float(max_temperature)),
+                ctypes.c_double(float(min_rel_improve)),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(num_threads)),
+                ctypes.byref(out_temp),
+                ctypes.byref(out_raw_cv),
+                ctypes.byref(out_cal_cv),
+                ctypes.byref(out_applied),
+            )
+        )
     return {
         "temperature": float(out_temp.value),
         "raw_cv_loss": float(out_raw_cv.value),
@@ -1598,6 +1805,8 @@ def _select_multiclass_weights_or_shares(
     num_threads: int = 0,
     forest_shares: bool = False,
     min_rel_softmax_gain: float = -1.0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool, bool]:
     """Select weights as :func:`select_multiclass_ensemble_weights_cv_calibrated`, also for blended class shares.
 
@@ -1606,30 +1815,26 @@ def _select_multiclass_weights_or_shares(
     ``True`` for the shares. The softmax must have a loss that is lower by ``min_rel_softmax_gain`` (relative; negative:
     the default of ``FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx``).
     """
-    X_arr = np.ascontiguousarray(X, dtype=np.float64)
-    if X_arr.ndim != 3 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0 or X_arr.shape[2] < 2:
-        raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_arr.shape}")
-    n_rows, n_models, n_classes = X_arr.shape
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != n_rows:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({n_rows})")
+    use_cuda = _resolve_selector_cuda(device, X, y, sample_weight, fold_ids)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(X, ndim=3, name="X")
+    if X_shape[0] <= 0 or X_shape[1] <= 0 or X_shape[2] < 2:
+        raise ValueError(f"X must be a 3-D array of shape (N, M, C>=2), got shape {X_shape}")
+    n_rows, n_models, n_classes = X_shape
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != n_rows:
+        raise ValueError(f"y length ({y_shape[0]}) != X rows ({n_rows})")
     alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
     if alpha_arr.size == 0:
         raise ValueError("alphas must be non-empty")
 
     sw_ptr: Any = None
-    sw_arr: Optional[np.ndarray] = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != n_rows:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({n_rows})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != X rows ({n_rows})")
 
-    fid_ptr: Any = None
-    fid_arr: Optional[np.ndarray] = None
-    if fold_ids is not None:
-        fid_arr = _validate_fold_ids_uint8(fold_ids, n_rows)
-        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    fid_ptr, _fid_keep = _bind_fold_ids_uint8(fold_ids, n_rows)
 
     out_w = np.empty(n_models, dtype=np.float64)
     out_cb = np.zeros(n_classes, dtype=np.float64)
@@ -1638,37 +1843,70 @@ def _select_multiclass_weights_or_shares(
     out_temp = ctypes.c_double(1.0)
     out_temp_applied = ctypes.c_int(0)
     out_class_shares = ctypes.c_int(0)
-    _safe_call(
-        _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            fid_ptr,
-            ctypes.c_int64(n_rows),
-            ctypes.c_int(n_models),
-            ctypes.c_int(n_classes),
-            ctypes.c_int(1 if simplex else 0),
-            alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.c_int(int(alpha_arr.size)),
-            ctypes.c_int(1 if fit_intercept else 0),
-            ctypes.c_int(1 if calibrate_temperature else 0),
-            ctypes.c_double(float(min_temperature)),
-            ctypes.c_double(float(max_temperature)),
-            ctypes.c_double(float(min_rel_improve)),
-            ctypes.c_int(int(max_iter)),
-            ctypes.c_double(float(tol)),
-            ctypes.c_int(int(num_threads)),
-            ctypes.c_int(int(forest_shares)),
-            ctypes.c_double(float(min_rel_softmax_gain)),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_alpha),
-            ctypes.byref(out_cv_loss),
-            ctypes.byref(out_temp),
-            ctypes.byref(out_temp_applied),
-            ctypes.byref(out_class_shares),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibratedExCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_models),
+                ctypes.c_int(n_classes),
+                ctypes.c_int(1 if simplex else 0),
+                alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(alpha_arr.size)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(1 if calibrate_temperature else 0),
+                ctypes.c_double(float(min_temperature)),
+                ctypes.c_double(float(max_temperature)),
+                ctypes.c_double(float(min_rel_improve)),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(forest_shares)),
+                ctypes.c_double(float(min_rel_softmax_gain)),
+                ctypes.c_int(int(gpu_device_id)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_cv_loss),
+                ctypes.byref(out_temp),
+                ctypes.byref(out_temp_applied),
+                ctypes.byref(out_class_shares),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_models),
+                ctypes.c_int(n_classes),
+                ctypes.c_int(1 if simplex else 0),
+                alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(int(alpha_arr.size)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(1 if calibrate_temperature else 0),
+                ctypes.c_double(float(min_temperature)),
+                ctypes.c_double(float(max_temperature)),
+                ctypes.c_double(float(min_rel_improve)),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(num_threads)),
+                ctypes.c_int(int(forest_shares)),
+                ctypes.c_double(float(min_rel_softmax_gain)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                out_cb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_cv_loss),
+                ctypes.byref(out_temp),
+                ctypes.byref(out_temp_applied),
+                ctypes.byref(out_class_shares),
+            )
+        )
     return (
         out_w,
         out_cb,
@@ -1696,6 +1934,8 @@ def select_multiclass_ensemble_weights_cv_calibrated(
     max_iter: int = 200,
     tol: float = 1e-8,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, np.ndarray, float, float, float, bool]:
     """Select multiclass ensemble weights with leak-free nested CV temperature calibration."""
     return _select_multiclass_weights_or_shares(
@@ -1713,6 +1953,8 @@ def select_multiclass_ensemble_weights_cv_calibrated(
         max_iter=max_iter,
         tol=tol,
         num_threads=num_threads,
+        device=device,
+        gpu_device_id=gpu_device_id,
     )[:6]
 
 
@@ -1727,43 +1969,65 @@ def fit_non_negative_ridge(
     max_iter: int = 2000,
     tol: float = 1e-10,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, float]:
-    """Fit Non-Negative Ridge Regression natively in C++ on an ``(N, M)`` OOF matrix.
+    """Fit Non-Negative Ridge Regression natively in C++ / CUDA on an ``(N, M)`` OOF matrix.
 
     Solves ``min_{w >= 0, b} (1/(2W)) sum_i w_i (X_i . w + b - y_i)^2 + (alpha/2) ||w||_2^2``
     with optional simplex constraint ``sum(w) == 1``.
     """
-    X_arr = np.ascontiguousarray(X, dtype=np.float64)
-    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
-        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != X_arr.shape[0]:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    use_cuda = _resolve_selector_cuda(device, X, y, sample_weight)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(X, ndim=2, name="X")
+    if X_shape[0] <= 0 or X_shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_shape}")
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != X_shape[0]:
+        raise ValueError(f"y length ({y_shape[0]}) != X rows ({X_shape[0]})")
     sw_ptr: Any = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != X_arr.shape[0]:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != X_shape[0]:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != X rows ({X_shape[0]})")
+    out_w = np.empty(X_shape[1], dtype=np.float64)
     out_b = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_FitNonNegativeRidge(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            ctypes.c_int64(X_arr.shape[0]),
-            ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_double(float(alpha)),
-            ctypes.c_int(1 if fit_intercept else 0),
-            ctypes.c_int(1 if simplex else 0),
-            ctypes.c_int(int(max_iter)),
-            ctypes.c_double(float(tol)),
-            ctypes.c_int(int(num_threads)),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_b),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_FitNonNegativeRidgeCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_double(float(alpha)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(1 if simplex else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(gpu_device_id)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_FitNonNegativeRidge(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_double(float(alpha)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(1 if simplex else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(num_threads)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+            )
+        )
     return out_w, float(out_b.value)
 
 
@@ -1778,39 +2042,61 @@ def fit_non_negative_logistic(
     max_iter: int = 500,
     tol: float = 1e-8,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, float]:
-    """Fit Non-Negative L2 Logistic Regression natively in C++ on raw-margin ``(N, M)`` OOF predictions."""
-    X_arr = np.ascontiguousarray(X, dtype=np.float64)
-    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
-        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != X_arr.shape[0]:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    """Fit Non-Negative L2 Logistic Regression natively in C++ / CUDA on raw-margin ``(N, M)`` OOF predictions."""
+    use_cuda = _resolve_selector_cuda(device, X, y, sample_weight)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(X, ndim=2, name="X")
+    if X_shape[0] <= 0 or X_shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_shape}")
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != X_shape[0]:
+        raise ValueError(f"y length ({y_shape[0]}) != X rows ({X_shape[0]})")
     sw_ptr: Any = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != X_arr.shape[0]:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != X_shape[0]:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != X rows ({X_shape[0]})")
+    out_w = np.empty(X_shape[1], dtype=np.float64)
     out_b = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_FitNonNegativeLogistic(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            ctypes.c_int64(X_arr.shape[0]),
-            ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_double(float(alpha)),
-            ctypes.c_int(1 if fit_intercept else 0),
-            ctypes.c_int(1 if simplex else 0),
-            ctypes.c_int(int(max_iter)),
-            ctypes.c_double(float(tol)),
-            ctypes.c_int(int(num_threads)),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_b),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_FitNonNegativeLogisticCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_double(float(alpha)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(1 if simplex else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(gpu_device_id)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_FitNonNegativeLogistic(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_double(float(alpha)),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(1 if simplex else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(num_threads)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+            )
+        )
     return out_w, float(out_b.value)
 
 
@@ -1836,40 +2122,60 @@ def fit_caruana_greedy(
     init_top_k: int = 0,
     sample_weight: Optional[Any] = None,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, float]:
-    """Run Caruana et al. (2004) greedy forward ensemble selection with replacement natively in C++."""
+    """Run Caruana et al. (2004) greedy forward ensemble selection with replacement natively in C++ / CUDA."""
     metric_key = metric.lower()
     if metric_key not in _CARUANA_METRIC_MAP:
         raise ValueError(f"Unsupported metric={metric!r}; expected one of {sorted(_CARUANA_METRIC_MAP)}")
-    X_arr = np.ascontiguousarray(X, dtype=np.float64)
-    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
-        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != X_arr.shape[0]:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    use_cuda = _resolve_selector_cuda(device, X, y, sample_weight)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(X, ndim=2, name="X")
+    if X_shape[0] <= 0 or X_shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_shape}")
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != X_shape[0]:
+        raise ValueError(f"y length ({y_shape[0]}) != X rows ({X_shape[0]})")
     sw_ptr: Any = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != X_arr.shape[0]:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != X_shape[0]:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != X rows ({X_shape[0]})")
+    out_w = np.empty(X_shape[1], dtype=np.float64)
     out_loss = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_FitCaruanaGreedy(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            ctypes.c_int64(X_arr.shape[0]),
-            ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_int(_CARUANA_METRIC_MAP[metric_key]),
-            ctypes.c_int(int(max_steps)),
-            ctypes.c_int(int(init_top_k)),
-            ctypes.c_int(int(num_threads)),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_loss),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_FitCaruanaGreedyCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_int(_CARUANA_METRIC_MAP[metric_key]),
+                ctypes.c_int(int(max_steps)),
+                ctypes.c_int(int(init_top_k)),
+                ctypes.c_int(int(gpu_device_id)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_loss),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_FitCaruanaGreedy(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_int(_CARUANA_METRIC_MAP[metric_key]),
+                ctypes.c_int(int(max_steps)),
+                ctypes.c_int(int(init_top_k)),
+                ctypes.c_int(int(num_threads)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_loss),
+            )
+        )
     return out_w, float(out_loss.value)
 
 
@@ -1904,55 +2210,79 @@ def select_ensemble_weights_cv(
     max_iter: int = 500,
     tol: float = 1e-8,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Tuple[np.ndarray, float, float, float]:
-    """Native C++ cross-validated alpha selection + refit (``FLC_SelectEnsembleWeightsCV``)."""
+    """Native C++ / CUDA cross-validated alpha selection + refit (``FLC_SelectEnsembleWeightsCV[CUDA]``)."""
     if method not in _SOLVER_CV_MAP:
         raise ValueError(f"Unsupported CV selector method={method!r}; expected one of {sorted(_SOLVER_CV_MAP)}")
-    X_arr = np.ascontiguousarray(X, dtype=np.float64)
-    if X_arr.ndim != 2 or X_arr.shape[0] <= 0 or X_arr.shape[1] <= 0:
-        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_arr.shape}")
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if y_arr.shape[0] != X_arr.shape[0]:
-        raise ValueError(f"y length ({y_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
+    use_cuda = _resolve_selector_cuda(device, X, y, sample_weight, fold_ids)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(X, ndim=2, name="X")
+    if X_shape[0] <= 0 or X_shape[1] <= 0:
+        raise ValueError(f"X must be a non-empty 2-D array, got shape {X_shape}")
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if y_shape[0] != X_shape[0]:
+        raise ValueError(f"y length ({y_shape[0]}) != X rows ({X_shape[0]})")
     sw_ptr: Any = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != X_arr.shape[0]:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != X rows ({X_arr.shape[0]})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    fid_ptr: Any = None
-    if fold_ids is not None:
-        fid_arr = _validate_fold_ids_uint8(fold_ids, X_arr.shape[0])
-        fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != X_shape[0]:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != X rows ({X_shape[0]})")
+    fid_ptr, _fid_keep = _bind_fold_ids_uint8(fold_ids, X_shape[0])
     alpha_arr = np.ascontiguousarray(np.asarray(list(alphas), dtype=np.float64))
     if alpha_arr.size == 0:
         raise ValueError("alphas must be non-empty")
-    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_w = np.empty(X_shape[1], dtype=np.float64)
     out_b = ctypes.c_double(0.0)
     out_alpha = ctypes.c_double(float(alpha_arr[0]))
     out_cv = ctypes.c_double(0.0)
-    _safe_call(
-        _LIB.FLC_SelectEnsembleWeightsCV(
-            X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            sw_ptr,
-            fid_ptr,
-            ctypes.c_int64(X_arr.shape[0]),
-            ctypes.c_int(X_arr.shape[1]),
-            ctypes.c_int(_SOLVER_CV_MAP[method]),
-            ctypes.c_int(int(eval_space)),
-            alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.c_int(alpha_arr.size),
-            ctypes.c_int(1 if fit_intercept else 0),
-            ctypes.c_int(int(max_iter)),
-            ctypes.c_double(float(tol)),
-            ctypes.c_int(int(num_threads)),
-            out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            ctypes.byref(out_b),
-            ctypes.byref(out_alpha),
-            ctypes.byref(out_cv),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_SelectEnsembleWeightsCVCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_int(_SOLVER_CV_MAP[method]),
+                ctypes.c_int(int(eval_space)),
+                alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(alpha_arr.size),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(gpu_device_id)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_cv),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_SelectEnsembleWeightsCV(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(X_shape[0]),
+                ctypes.c_int(X_shape[1]),
+                ctypes.c_int(_SOLVER_CV_MAP[method]),
+                ctypes.c_int(int(eval_space)),
+                alpha_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.c_int(alpha_arr.size),
+                ctypes.c_int(1 if fit_intercept else 0),
+                ctypes.c_int(int(max_iter)),
+                ctypes.c_double(float(tol)),
+                ctypes.c_int(int(num_threads)),
+                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                ctypes.byref(out_b),
+                ctypes.byref(out_alpha),
+                ctypes.byref(out_cv),
+            )
+        )
     return out_w, float(out_b.value), float(out_alpha.value), float(out_cv.value)
 
 
@@ -2177,8 +2507,10 @@ def select_and_merge_ensemble(
     soft_labels: bool = False,
     regression_guard: bool = True,
     allow_non_finite: bool = False,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> Dict[str, Any]:
-    """Single-launch native C++ meta-selection, threshold optimization, and pruned Booster compilation.
+    """Single-launch native C++ / CUDA meta-selection, threshold optimization, and pruned Booster compilation.
 
     With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``.
     ``regression_guard=True`` drops regression candidates whose positive-weight OOF predictions leave
@@ -2201,25 +2533,20 @@ def select_and_merge_ensemble(
         raise ValueError(f"Unknown selector method={method!r}")
     if method in _PEARSON_METHOD_MAP and task != "regression":
         raise ValueError(f"method={method!r} is only valid for regression")
-    X_arr = np.ascontiguousarray(oof_raw, dtype=np.float64)
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if X_arr.ndim != 2 or X_arr.shape[0] != y_arr.shape[0] or X_arr.shape[1] <= 0:
-        raise ValueError(f"oof_raw shape {X_arr.shape} incompatible with y shape {y_arr.shape}")
+    use_cuda = _resolve_selector_cuda(device, oof_raw, y, sample_weight, fold_ids)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(oof_raw, ndim=2, name="oof_raw")
+    y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+    if X_shape[0] != y_shape[0] or X_shape[1] <= 0:
+        raise ValueError(f"oof_raw shape {X_shape} incompatible with y shape {y_shape}")
 
     sw_ptr: Any = None
-    sw_arr: Optional[np.ndarray] = None
+    _sw_keep: Optional[np.ndarray] = None
     if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != y_arr.shape[0]:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != n_rows ({y_arr.shape[0]})")
-        sw_ptr = sw_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != y_shape[0]:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != n_rows ({y_shape[0]})")
 
-    fid_ptr: Any = None
-    fid_arr: Optional[np.ndarray] = None
-    if fold_ids is not None:
-        fid_arr = _validate_fold_ids_uint8(fold_ids, y_arr.shape[0])
-        if fid_arr.size > 0:
-            fid_ptr = fid_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+    fid_ptr, _fid_keep = _bind_fold_ids_uint8(fold_ids, y_shape[0])
 
     alpha_ptr: Any = None
     alpha_arr: Optional[np.ndarray] = None
@@ -2264,8 +2591,8 @@ def select_and_merge_ensemble(
         if merge:
             out_booster_ptr = ctypes.byref(out_booster_handle)
 
-    out_w = np.empty(X_arr.shape[1], dtype=np.float64)
-    out_r = np.empty(X_arr.shape[1], dtype=np.float64)
+    out_w = np.empty(X_shape[1], dtype=np.float64)
+    out_r = np.empty(X_shape[1], dtype=np.float64)
     out_b = ctypes.c_double(0.0)
     out_train, out_heldout = ctypes.c_double(float("nan")), ctypes.c_double(float("nan"))
     out_alpha = ctypes.c_double(float("nan"))
@@ -2273,72 +2600,138 @@ def select_and_merge_ensemble(
     out_space = ctypes.c_int(0)
 
     top_k_int = int(top_k)
-    top_k_c = min(top_k_int, int(X_arr.shape[1])) if top_k_int > 0 else 0
+    top_k_c = min(top_k_int, int(X_shape[1])) if top_k_int > 0 else 0
     if method in _PEARSON_METHOD_MAP:
-        _safe_call(
-            _LIB.FLC_EnsembleSelectPearson(
-                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                sw_ptr,
-                fid_ptr,
-                ctypes.c_int64(X_arr.shape[0]),
-                ctypes.c_int(X_arr.shape[1]),
-                ctypes.c_int(_PEARSON_METHOD_MAP[method]),
-                ctypes.c_int(top_k_c),
-                alpha_ptr,
-                ctypes.c_int(num_alphas),
-                ctypes.c_int(1 if fit_intercept else 0),
-                handles_ptr,
-                fids_mem_ptr,
-                niters_ptr,
-                ctypes.c_int(num_members),
-                ctypes.c_int(int(num_threads)),
-                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                ctypes.byref(out_b),
-                ctypes.byref(out_alpha) if method == "pearson_blend" else None,
-                ctypes.byref(out_train),
-                ctypes.byref(out_heldout),
-                out_r.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                out_booster_ptr,
+        if use_cuda:
+            _safe_call(
+                _LIB.FLC_EnsembleSelectPearsonCUDA(
+                    X_ptr,
+                    y_ptr,
+                    sw_ptr,
+                    fid_ptr,
+                    ctypes.c_int64(X_shape[0]),
+                    ctypes.c_int(X_shape[1]),
+                    ctypes.c_int(_PEARSON_METHOD_MAP[method]),
+                    ctypes.c_int(top_k_c),
+                    alpha_ptr,
+                    ctypes.c_int(num_alphas),
+                    ctypes.c_int(1 if fit_intercept else 0),
+                    handles_ptr,
+                    fids_mem_ptr,
+                    niters_ptr,
+                    ctypes.c_int(num_members),
+                    ctypes.c_int(int(gpu_device_id)),
+                    out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_b),
+                    ctypes.byref(out_alpha) if method == "pearson_blend" else None,
+                    ctypes.byref(out_train),
+                    ctypes.byref(out_heldout),
+                    out_r.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_booster_ptr,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_EnsembleSelectPearson(
+                    X_ptr,
+                    y_ptr,
+                    sw_ptr,
+                    fid_ptr,
+                    ctypes.c_int64(X_shape[0]),
+                    ctypes.c_int(X_shape[1]),
+                    ctypes.c_int(_PEARSON_METHOD_MAP[method]),
+                    ctypes.c_int(top_k_c),
+                    alpha_ptr,
+                    ctypes.c_int(num_alphas),
+                    ctypes.c_int(1 if fit_intercept else 0),
+                    handles_ptr,
+                    fids_mem_ptr,
+                    niters_ptr,
+                    ctypes.c_int(num_members),
+                    ctypes.c_int(int(num_threads)),
+                    out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_b),
+                    ctypes.byref(out_alpha) if method == "pearson_blend" else None,
+                    ctypes.byref(out_train),
+                    ctypes.byref(out_heldout),
+                    out_r.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    out_booster_ptr,
+                )
+            )
         out_loss = out_train if fid_ptr is None else out_heldout
     else:
-        _safe_call(
-            _LIB.FLC_EnsembleSelectAndMergeEx2(
-                X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                y_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                sw_ptr,
-                fid_ptr,
-                ctypes.c_int64(X_arr.shape[0]),
-                ctypes.c_int(X_arr.shape[1]),
-                ctypes.c_int(1 if task == "binary" else 0),
-                ctypes.c_double(float(sigmoid)),
-                ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
-                alpha_ptr,
-                ctypes.c_int(num_alphas),
-                ctypes.c_int(top_k_c),
-                ctypes.c_int(int(caruana_steps)),
-                ctypes.c_int(1 if fit_intercept else 0),
-                ctypes.c_int(thr_code),
-                ctypes.c_double(float(threshold_beta)),
-                handles_ptr,
-                fids_mem_ptr,
-                niters_ptr,
-                ctypes.c_int(num_members),
-                ctypes.c_int(int(num_threads)),
-                ctypes.c_int(1 if soft_labels else 0),
-                ctypes.c_int(1 if regression_guard else 0),
-                ctypes.c_int(1 if allow_non_finite else 0),
-                out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                ctypes.byref(out_b),
-                ctypes.byref(out_alpha),
-                ctypes.byref(out_loss),
-                ctypes.byref(out_space),
-                thr_ptr,
-                out_booster_ptr,
+        if use_cuda:
+            _safe_call(
+                _LIB.FLC_EnsembleSelectAndMergeCUDA(
+                    X_ptr,
+                    y_ptr,
+                    sw_ptr,
+                    fid_ptr,
+                    ctypes.c_int64(X_shape[0]),
+                    ctypes.c_int(X_shape[1]),
+                    ctypes.c_int(1 if task == "binary" else 0),
+                    ctypes.c_double(float(sigmoid)),
+                    ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
+                    alpha_ptr,
+                    ctypes.c_int(num_alphas),
+                    ctypes.c_int(top_k_c),
+                    ctypes.c_int(int(caruana_steps)),
+                    ctypes.c_int(1 if fit_intercept else 0),
+                    ctypes.c_int(thr_code),
+                    ctypes.c_double(float(threshold_beta)),
+                    handles_ptr,
+                    fids_mem_ptr,
+                    niters_ptr,
+                    ctypes.c_int(num_members),
+                    ctypes.c_int(1 if soft_labels else 0),
+                    ctypes.c_int(1 if regression_guard else 0),
+                    ctypes.c_int(1 if allow_non_finite else 0),
+                    ctypes.c_int(int(gpu_device_id)),
+                    out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_b),
+                    ctypes.byref(out_alpha),
+                    ctypes.byref(out_loss),
+                    ctypes.byref(out_space),
+                    thr_ptr,
+                    out_booster_ptr,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_EnsembleSelectAndMergeEx2(
+                    X_ptr,
+                    y_ptr,
+                    sw_ptr,
+                    fid_ptr,
+                    ctypes.c_int64(X_shape[0]),
+                    ctypes.c_int(X_shape[1]),
+                    ctypes.c_int(1 if task == "binary" else 0),
+                    ctypes.c_double(float(sigmoid)),
+                    ctypes.c_int(_SELECT_MERGE_METHOD_MAP[method]),
+                    alpha_ptr,
+                    ctypes.c_int(num_alphas),
+                    ctypes.c_int(top_k_c),
+                    ctypes.c_int(int(caruana_steps)),
+                    ctypes.c_int(1 if fit_intercept else 0),
+                    ctypes.c_int(thr_code),
+                    ctypes.c_double(float(threshold_beta)),
+                    handles_ptr,
+                    fids_mem_ptr,
+                    niters_ptr,
+                    ctypes.c_int(num_members),
+                    ctypes.c_int(int(num_threads)),
+                    ctypes.c_int(1 if soft_labels else 0),
+                    ctypes.c_int(1 if regression_guard else 0),
+                    ctypes.c_int(1 if allow_non_finite else 0),
+                    out_w.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.byref(out_b),
+                    ctypes.byref(out_alpha),
+                    ctypes.byref(out_loss),
+                    ctypes.byref(out_space),
+                    thr_ptr,
+                    out_booster_ptr,
+                )
+            )
 
     merged_bst: Optional[Booster] = None
     if out_booster_handle.value:
@@ -2380,8 +2773,8 @@ class GroupBlendResult:
     weights: np.ndarray
     """One weight per candidate column. ``oof_raw @ weights + intercept`` is the blend."""
     intercept: float
-    oof_prediction: np.ndarray
-    """Blend of each row; with ``fold_ids``, uses moments fitted on the other folds only."""
+    oof_prediction: Optional[Any]
+    """Blend of each row (host array, user-supplied device array, or None if ``return_oof_prediction=False``)."""
     oof_metric: Optional[float]
     """Weighted RMSE of ``oof_prediction``, or None without ``y``."""
 
@@ -2400,8 +2793,12 @@ def fit_group_balanced_blend(
     fold_ids: Optional[Any] = None,
     sample_weight: Optional[Any] = None,
     num_threads: int = 0,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
+    out_oof_pred: Optional[Any] = None,
+    return_oof_prediction: bool = True,
 ) -> GroupBlendResult:
-    """Average regression candidates within groups, then average the groups (``FLC_EnsembleFitGroupBalancedBlend``).
+    """Average regression candidates within groups, then average the groups (``FLC_EnsembleFitGroupBalancedBlend[CUDA]``).
 
     This is a fixed rule: the target never affects the weights. Every group has the same mass, however many
     members it has, and the members of a group share it equally. With both switches off this is a plain mean of
@@ -2414,9 +2811,13 @@ def fit_group_balanced_blend(
     objectives whose prediction is the raw score, such as ``regression``, ``huber`` or ``quantile``, and not for
     log-link objectives such as ``poisson``.
 
+    When ``oof_raw`` (or any array argument) exposes ``__cuda_array_interface__``, or ``device="cuda"`` is passed,
+    the fit runs on CUDA without copying ``oof_raw`` to host. Passing ``return_oof_prediction=False`` or a
+    pre-allocated device array via ``out_oof_pred`` avoids any row-sized device-to-host copy as well.
+
     Parameters
     ----------
-    oof_raw : array-like of shape (n_rows, n_candidates)
+    oof_raw : array-like or CUDA array of shape (n_rows, n_candidates)
         Predictions of each candidate, as returned by ``Booster.predict(X)``. For a merge, do not use
         ``raw_score=True`` with random forests: it returns the sum over trees, not the average.
     groups : dict
@@ -2433,15 +2834,24 @@ def fit_group_balanced_blend(
     group_weights, member_weights : dict, optional
         Non-negative relative mass of each group, and of each candidate within its group. Entries that are not
         given are 1.
-    y : array-like, optional
+    y : array-like or CUDA array, optional
         Target. Only used to report ``oof_metric``.
-    fold_ids : array-like, optional
+    fold_ids : array-like or CUDA array, optional
         Fold of each row. ``oof_prediction`` then uses, for each fold, moments fitted on the other folds.
         ``weights`` and ``intercept`` always use all rows.
-    sample_weight : array-like, optional
+    sample_weight : array-like or CUDA array, optional
         Non-negative row weights, used in every mean and standard deviation. Rows with weight 0 do not affect them.
     num_threads : int, default=0
-        Number of threads; the result does not depend on it.
+        Number of CPU threads; ignored on CUDA.
+    device : {"cpu", "cuda", "auto"} or None, optional
+        Backend to run on. ``None`` / ``"auto"`` uses CUDA automatically when any input is a CUDA device array,
+        and CPU otherwise.
+    gpu_device_id : int, default=-1
+        CUDA device ordinal (``< 0`` infers from device pointers or uses the current device).
+    out_oof_pred : CUDA array or writable float64 ndarray of shape (n_rows,), optional
+        Optional pre-allocated output buffer for ``oof_prediction``.
+    return_oof_prediction : bool, default=True
+        If ``False`` (and ``out_oof_pred is None``), skip computing/returning the row-sized prediction vector.
 
     Notes
     -----
@@ -2451,10 +2861,9 @@ def fit_group_balanced_blend(
     if candidate_ids is None:
         columns = getattr(oof_raw, "columns", None)
         candidate_ids = list(columns) if columns is not None else None
-    X_arr = np.ascontiguousarray(oof_raw, dtype=np.float64)
-    if X_arr.ndim != 2:
-        raise ValueError(f"oof_raw must be 2-D, got shape {X_arr.shape}")
-    n_rows, n_candidates = X_arr.shape
+    use_cuda = _resolve_selector_cuda(device, oof_raw, y, sample_weight, fold_ids, out_oof_pred)
+    X_ptr, X_shape, _X_keep = _bind_float64_array(oof_raw, ndim=2, name="oof_raw")
+    n_rows, n_candidates = X_shape
     ids = list(range(n_candidates)) if candidate_ids is None else list(candidate_ids)
     index = {cid: j for j, cid in enumerate(ids)}
     if len(ids) != n_candidates or len(index) != n_candidates:
@@ -2471,20 +2880,25 @@ def fit_group_balanced_blend(
         if unknown:
             raise ValueError(f"Unknown IDs in {what}: {unknown}")
 
-    def _row_array(values: Optional[Any], name: str) -> Optional[np.ndarray]:
-        if values is None:
-            return None
-        arr = np.ascontiguousarray(values, dtype=np.float64).ravel()
-        if arr.shape[0] != n_rows:
-            raise ValueError(f"{name} length ({arr.shape[0]}) != n_rows ({n_rows})")
-        return arr
+    y_ptr: Any = None
+    _y_keep: Optional[np.ndarray] = None
+    if y is not None:
+        y_ptr, y_shape, _y_keep = _bind_float64_array(y, ndim=1, name="y", allow_ravel=True)
+        if y_shape[0] != n_rows:
+            raise ValueError(f"y length ({y_shape[0]}) != n_rows ({n_rows})")
+
+    sw_ptr: Any = None
+    _sw_keep: Optional[np.ndarray] = None
+    if sample_weight is not None:
+        sw_ptr, sw_shape, _sw_keep = _bind_float64_array(sample_weight, ndim=1, name="sample_weight", allow_ravel=True)
+        if sw_shape[0] != n_rows:
+            raise ValueError(f"sample_weight length ({sw_shape[0]}) != n_rows ({n_rows})")
+
+    fid_ptr, _fid_keep = _bind_fold_ids_uint8(fold_ids, n_rows)
 
     def _ptr(arr: Optional[np.ndarray], ctype: Any) -> Any:
         return None if arr is None else arr.ctypes.data_as(ctypes.POINTER(ctype))
 
-    y_arr = _row_array(y, "y")
-    sw_arr = _row_array(sample_weight, "sample_weight")
-    fid_arr = None if fold_ids is None else _validate_fold_ids_uint8(fold_ids, n_rows)
     member_arr = np.array([index[cid] for cid, _ in pairs], dtype=np.intc)
     member_group_arr = np.array([k for _, k in pairs], dtype=np.intc)
     mw_arr = None
@@ -2495,37 +2909,119 @@ def fit_group_balanced_blend(
         gw_arr = np.array([float(group_weights.get(g, 1.0)) for g in group_index], dtype=np.float64)
 
     out_w = np.empty(n_candidates, dtype=np.float64)
-    out_pred = np.empty(n_rows, dtype=np.float64)
+    out_pred_obj: Optional[Any] = None
+    out_pred_ptr: Any = None
+    if out_oof_pred is not None:
+        if _has_cuda_array_interface(out_oof_pred):
+            p_raw, p_shape = _extract_cuda_array(
+                out_oof_pred, ndim=1, expected_dtype=np.dtype(np.float64), name="out_oof_pred", writable=True
+            )
+            if p_shape[0] != n_rows:
+                raise ValueError(f"out_oof_pred length ({p_shape[0]}) != n_rows ({n_rows})")
+            out_lo = int(p_raw.value or 0)
+            out_hi = out_lo + n_rows * 8
+            for inp_obj, inp_name in (
+                (oof_raw, "oof_raw"),
+                (y, "y"),
+                (sample_weight, "sample_weight"),
+                (fold_ids, "fold_ids"),
+            ):
+                if inp_obj is not None and _has_cuda_array_interface(inp_obj):
+                    icai = inp_obj.__cuda_array_interface__
+                    in_lo = int(icai["data"][0])
+                    in_elems = 1
+                    for d in icai["shape"]:
+                        in_elems *= int(d)
+                    in_hi = in_lo + in_elems * int(np.dtype(icai["typestr"]).itemsize)
+                    if in_lo < out_hi and out_lo < in_hi:
+                        raise ValueError(f"out_oof_pred must not overlap CUDA input buffer {inp_name}")
+            out_pred_ptr = ctypes.cast(p_raw, ctypes.POINTER(ctypes.c_double))
+            out_pred_obj = out_oof_pred
+        else:
+            if not isinstance(out_oof_pred, np.ndarray):
+                raise ValueError("out_oof_pred must be a writable NumPy ndarray or CUDA array")
+            p_arr = out_oof_pred
+            if p_arr.ndim != 1 or p_arr.shape[0] != n_rows or p_arr.dtype != np.float64 or not p_arr.flags.c_contiguous:
+                raise ValueError(
+                    f"out_oof_pred must be a C-contiguous 1-D float64 array of length {n_rows}, "
+                    f"got shape={p_arr.shape}, dtype={p_arr.dtype}"
+                )
+            if not p_arr.flags.writeable:
+                raise ValueError("out_oof_pred must be writable")
+            for inp_arr, inp_name in (
+                (_X_keep, "oof_raw"),
+                (_y_keep, "y"),
+                (_sw_keep, "sample_weight"),
+                (_fid_keep, "fold_ids"),
+                (oof_raw if isinstance(oof_raw, np.ndarray) else None, "oof_raw"),
+                (y if isinstance(y, np.ndarray) else None, "y"),
+                (sample_weight if isinstance(sample_weight, np.ndarray) else None, "sample_weight"),
+                (fold_ids if isinstance(fold_ids, np.ndarray) else None, "fold_ids"),
+            ):
+                if inp_arr is not None and np.shares_memory(p_arr, inp_arr):
+                    raise ValueError(f"out_oof_pred must not overlap input array {inp_name}")
+            out_pred_ptr = p_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            out_pred_obj = p_arr
+    elif return_oof_prediction:
+        out_pred_arr = np.empty(n_rows, dtype=np.float64)
+        out_pred_ptr = out_pred_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        out_pred_obj = out_pred_arr
+
     out_b = ctypes.c_double(0.0)
     out_loss = ctypes.c_double(float("nan"))
-    _safe_call(
-        _LIB.FLC_EnsembleFitGroupBalancedBlend(
-            _ptr(X_arr, ctypes.c_double),
-            _ptr(y_arr, ctypes.c_double),
-            _ptr(sw_arr, ctypes.c_double),
-            _ptr(fid_arr, ctypes.c_uint8),
-            ctypes.c_int64(n_rows),
-            ctypes.c_int(n_candidates),
-            _ptr(member_arr, ctypes.c_int),
-            _ptr(member_group_arr, ctypes.c_int),
-            _ptr(mw_arr, ctypes.c_double),
-            ctypes.c_int(len(pairs)),
-            _ptr(gw_arr, ctypes.c_double),
-            ctypes.c_int(len(group_index)),
-            ctypes.c_int(1 if standardize_members else 0),
-            ctypes.c_int(1 if standardize_groups else 0),
-            ctypes.c_int(int(num_threads)),
-            _ptr(out_w, ctypes.c_double),
-            ctypes.byref(out_b),
-            _ptr(out_pred, ctypes.c_double),
-            ctypes.byref(out_loss),
+    if use_cuda:
+        _safe_call(
+            _LIB.FLC_EnsembleFitGroupBalancedBlendCUDA(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_candidates),
+                _ptr(member_arr, ctypes.c_int),
+                _ptr(member_group_arr, ctypes.c_int),
+                _ptr(mw_arr, ctypes.c_double),
+                ctypes.c_int(len(pairs)),
+                _ptr(gw_arr, ctypes.c_double),
+                ctypes.c_int(len(group_index)),
+                ctypes.c_int(1 if standardize_members else 0),
+                ctypes.c_int(1 if standardize_groups else 0),
+                ctypes.c_int(int(gpu_device_id)),
+                _ptr(out_w, ctypes.c_double),
+                ctypes.byref(out_b),
+                out_pred_ptr,
+                ctypes.byref(out_loss),
+            )
         )
-    )
+    else:
+        _safe_call(
+            _LIB.FLC_EnsembleFitGroupBalancedBlend(
+                X_ptr,
+                y_ptr,
+                sw_ptr,
+                fid_ptr,
+                ctypes.c_int64(n_rows),
+                ctypes.c_int(n_candidates),
+                _ptr(member_arr, ctypes.c_int),
+                _ptr(member_group_arr, ctypes.c_int),
+                _ptr(mw_arr, ctypes.c_double),
+                ctypes.c_int(len(pairs)),
+                _ptr(gw_arr, ctypes.c_double),
+                ctypes.c_int(len(group_index)),
+                ctypes.c_int(1 if standardize_members else 0),
+                ctypes.c_int(1 if standardize_groups else 0),
+                ctypes.c_int(int(num_threads)),
+                _ptr(out_w, ctypes.c_double),
+                ctypes.byref(out_b),
+                out_pred_ptr,
+                ctypes.byref(out_loss),
+            )
+        )
     return GroupBlendResult(
         weights=out_w,
         intercept=float(out_b.value),
-        oof_prediction=out_pred,
-        oof_metric=None if y_arr is None else float(out_loss.value),
+        oof_prediction=out_pred_obj,
+        oof_metric=None if y is None else float(out_loss.value),
     )
 
 

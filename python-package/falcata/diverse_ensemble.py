@@ -1970,19 +1970,21 @@ _BINARY_ONLY_SELECTOR_METHODS = frozenset(
 
 
 def select_ensemble_weights(
-    oof_raw: np.ndarray,
-    y: np.ndarray,
+    oof_raw: Any,
+    y: Any,
     *,
     task: str = "binary",
     method: str = "nn_ridge",
-    fold_ids: Optional[np.ndarray] = None,
+    fold_ids: Optional[Any] = None,
     alphas: Optional[Sequence[float]] = None,
     top_k: int = 5,
     caruana_steps: int = 50,
     fit_intercept: bool = True,
-    sample_weight: Optional[np.ndarray] = None,
+    sample_weight: Optional[Any] = None,
     num_threads: int = 0,
     soft_labels: bool = False,
+    device: Optional[str] = None,
+    gpu_device_id: int = -1,
 ) -> SelectionResult:
     """Select non-negative ensemble weights and optional intercept from an ``(N, M)`` raw OOF matrix.
 
@@ -2016,16 +2018,12 @@ def select_ensemble_weights(
 
     With ``soft_labels=True`` (``task="binary"`` only) ``y`` holds probabilities in ``[0, 1]``, the loss
     is the cross-entropy against them, and the ranking and AUC selectors are refused.
+
+    When ``device="cuda"`` or any input array exposes ``__cuda_array_interface__``, selection runs on CUDA via
+    ``FLC_EnsembleSelectAndMergeCUDA`` (or ``FLC_EnsembleSelectPearsonCUDA`` for ``"pearson_*"``) using
+    ``gpu_device_id`` (``< 0`` infers from device inputs or uses the active CUDA device).
     """
     t0 = time.perf_counter()
-    X_raw = np.ascontiguousarray(oof_raw, dtype=np.float64)
-    y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
-    if X_raw.ndim != 2 or X_raw.shape[0] != y_arr.shape[0]:
-        raise ValueError(f"oof_raw shape {X_raw.shape} incompatible with y shape {y_arr.shape}")
-    if X_raw.shape[0] <= 0:
-        raise ValueError("oof_raw must have at least 1 row")
-    if X_raw.shape[1] <= 0:
-        raise ValueError("oof_raw must have at least 1 candidate column")
     if task not in ("binary", "regression"):
         raise ValueError(f"task must be 'binary' or 'regression', got {task!r}")
     if method in _BINARY_ONLY_SELECTOR_METHODS and task != "binary":
@@ -2035,32 +2033,66 @@ def select_ensemble_weights(
             raise ValueError(f"soft_labels=True requires task='binary', got {task!r}")
         _check_soft_label_selector(method)
 
-    sw_arr: Optional[np.ndarray] = None
-    if sample_weight is not None:
-        sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
-        if sw_arr.shape[0] != y_arr.shape[0]:
-            raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != n_rows ({y_arr.shape[0]})")
-        if not np.all(np.isfinite(sw_arr)) or np.any(sw_arr < 0.0) or not (float(np.sum(sw_arr)) > 0.0):
-            raise ValueError("sample_weight must be finite, non-negative, and have positive sum")
-
-    fids_u8: Optional[np.ndarray] = _validate_fold_ids_uint8(fold_ids, y_arr.shape[0]) if fold_ids is not None else None
-    fids_arg: Optional[np.ndarray] = fids_u8 if (fids_u8 is not None and fids_u8.size > 0) else None
+    has_cuda_input = any(
+        x is not None and hasattr(x, "__cuda_array_interface__") for x in (oof_raw, y, sample_weight, fold_ids)
+    )
+    if has_cuda_input:
+        X_in: Any = oof_raw
+        y_in: Any = y
+        sw_in: Any = sample_weight
+        fids_in: Any = fold_ids
+        if hasattr(oof_raw, "__cuda_array_interface__"):
+            shape_raw = tuple(int(s) for s in oof_raw.__cuda_array_interface__["shape"])
+            if len(shape_raw) != 2:
+                raise ValueError(f"oof_raw must be 2-D, got shape {shape_raw}")
+            n_cols = shape_raw[1]
+        else:
+            x_arr_tmp = np.asarray(oof_raw)
+            if x_arr_tmp.ndim != 2:
+                raise ValueError(f"oof_raw must be 2-D, got shape {x_arr_tmp.shape}")
+            n_cols = int(x_arr_tmp.shape[1])
+    else:
+        X_raw = np.ascontiguousarray(oof_raw, dtype=np.float64)
+        y_arr = np.ascontiguousarray(y, dtype=np.float64).ravel()
+        if X_raw.ndim != 2 or X_raw.shape[0] != y_arr.shape[0]:
+            raise ValueError(f"oof_raw shape {X_raw.shape} incompatible with y shape {y_arr.shape}")
+        if X_raw.shape[0] <= 0:
+            raise ValueError("oof_raw must have at least 1 row")
+        if X_raw.shape[1] <= 0:
+            raise ValueError("oof_raw must have at least 1 candidate column")
+        sw_arr: Optional[np.ndarray] = None
+        if sample_weight is not None:
+            sw_arr = np.ascontiguousarray(sample_weight, dtype=np.float64).ravel()
+            if sw_arr.shape[0] != y_arr.shape[0]:
+                raise ValueError(f"sample_weight length ({sw_arr.shape[0]}) != n_rows ({y_arr.shape[0]})")
+            if not np.all(np.isfinite(sw_arr)) or np.any(sw_arr < 0.0) or not (float(np.sum(sw_arr)) > 0.0):
+                raise ValueError("sample_weight must be finite, non-negative, and have positive sum")
+        fids_u8: Optional[np.ndarray] = (
+            _validate_fold_ids_uint8(fold_ids, y_arr.shape[0]) if fold_ids is not None else None
+        )
+        X_in = X_raw
+        y_in = y_arr
+        sw_in = sw_arr
+        fids_in = fids_u8 if (fids_u8 is not None and fids_u8.size > 0) else None
+        n_cols = int(X_raw.shape[1])
 
     native = select_and_merge_ensemble(
-        X_raw,
-        y_arr,
+        X_in,
+        y_in,
         task=task,
         method=method,
-        fold_ids=fids_arg,
+        fold_ids=fids_in,
         alphas=alphas,
-        top_k=max(1, min(int(top_k), int(X_raw.shape[1]))),
+        top_k=max(1, min(int(top_k), n_cols)),
         caruana_steps=caruana_steps,
         fit_intercept=fit_intercept,
-        sample_weight=sw_arr,
+        sample_weight=sw_in,
         num_threads=num_threads,
         soft_labels=soft_labels,
         regression_guard=False,
         allow_non_finite=True,
+        device=device,
+        gpu_device_id=gpu_device_id,
     )
     return SelectionResult(
         method=method,
