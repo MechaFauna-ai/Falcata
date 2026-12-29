@@ -153,8 +153,8 @@ struct CUDATreeDeviceSlab {
   CUDATreeDeviceSlab(T* adopted_data, const size_t cap)
       : data(adopted_data), capacity(cap), used(0) {}
 
-  ~CUDATreeDeviceSlab() {
-    DeallocateCUDAMemory<T>(&data, __FILE__, __LINE__);
+  ~CUDATreeDeviceSlab() noexcept {
+    DeallocateCUDAMemoryNoThrow<T>(&data, __FILE__, __LINE__);
   }
 
   CUDATreeDeviceSlab(const CUDATreeDeviceSlab&) = delete;

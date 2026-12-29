@@ -61,6 +61,7 @@ inline ncclResult_t ncclAllGather(const void*, void*, size_t, ncclDataType_t, nc
 #include <Falcata/meta.h>
 
 #include <algorithm>
+#include <atomic>
 #include <vector>
 #include <cmath>
 
@@ -89,6 +90,83 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort =
 }
 
 #define CUDASUCCESS_OR_FATAL_OUTER(ans) { gpuAssert((ans), file, line); }
+
+/*! \brief Cleanup helper for C++ destructors: never throws (so stack unwinding after an earlier
+ *  CUDA error such as OOM never triggers std::terminate). Ignores cudaSuccess and
+ *  cudaErrorCudartUnloading, consumes any thread-local CUDA error left by the failed cleanup
+ *  call, and logs a warning without allowing exceptions to escape. */
+inline void CUDACleanupNoThrow(cudaError_t code, const char* file, int line) noexcept {
+  if (code == cudaSuccess || code == cudaErrorCudartUnloading) {
+    return;
+  }
+  (void)cudaGetLastError();
+  try {
+    Falcata::Log::Warning("[CUDA] Cleanup failed (%s) at %s:%d", cudaGetErrorString(code), file, line);
+  } catch (...) {
+  }
+}
+
+#define CUDA_CLEANUP_NOTHROW(ans)                             \
+  do {                                                        \
+    try {                                                     \
+      Falcata::CUDACleanupNoThrow((ans), __FILE__, __LINE__); \
+    } catch (...) {                                           \
+    }                                                         \
+  } while (0)
+
+/*! \brief Test-only countdown for injecting cudaErrorMemoryAllocation in CUDACreate*OrFatal.
+ *  Zero (the default) disables injection with a single relaxed atomic load. */
+inline std::atomic<int>& CUDACreateFailCountdown() noexcept {
+  static std::atomic<int> countdown{0};
+  return countdown;
+}
+
+inline void MaybeInjectCUDACreateOOM(const char* file, int line) {
+  auto& counter = CUDACreateFailCountdown();
+  int cur = counter.load(std::memory_order_relaxed);
+  while (cur > 0) {
+    if (counter.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+      if (cur == 1) {
+        gpuAssert(cudaErrorMemoryAllocation, file, line);
+      }
+      return;
+    }
+  }
+}
+
+inline cudaStream_t CUDACreateStreamOrFatal(const char* file, int line) {
+  MaybeInjectCUDACreateOOM(file, line);
+  cudaStream_t stream = nullptr;
+  const cudaError_t err = cudaStreamCreate(&stream);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    gpuAssert(err, file, line);
+  }
+  return stream;
+}
+
+inline cudaStream_t CUDACreateStreamWithPriorityOrFatal(unsigned int flags, int priority,
+                                                        const char* file, int line) {
+  MaybeInjectCUDACreateOOM(file, line);
+  cudaStream_t stream = nullptr;
+  const cudaError_t err = cudaStreamCreateWithPriority(&stream, flags, priority);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    gpuAssert(err, file, line);
+  }
+  return stream;
+}
+
+inline cudaEvent_t CUDACreateEventWithFlagsOrFatal(unsigned int flags, const char* file, int line) {
+  MaybeInjectCUDACreateOOM(file, line);
+  cudaEvent_t ev = nullptr;
+  const cudaError_t err = cudaEventCreateWithFlags(&ev, flags);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    gpuAssert(err, file, line);
+  }
+  return ev;
+}
 
 #define NCCLCHECK(cmd) do {                         \
   ncclResult_t r = cmd;                             \
@@ -309,6 +387,15 @@ void DeallocateCUDAMemory(T** ptr, const char* file, const int line) {
 }
 
 template <typename T>
+void DeallocateCUDAMemoryNoThrow(T** ptr, const char* file, const int line) noexcept {
+  if (*ptr != nullptr) {
+    void* raw = reinterpret_cast<void*>(*ptr);
+    *ptr = nullptr;
+    CUDACleanupNoThrow(cudaFree(raw), file, line);
+  }
+}
+
+template <typename T>
 class CUDAVector {
  public:
   CUDAVector() {
@@ -403,6 +490,13 @@ class CUDAVector {
 
   void Clear() {
     ReleaseStorage();
+    size_ = 0;
+    capacity_ = 0;
+    owns_ = true;
+  }
+
+  void ClearNoThrow() noexcept {
+    ReleaseStorageNoThrow();
     size_ = 0;
     capacity_ = 0;
     owns_ = true;
@@ -506,8 +600,8 @@ class CUDAVector {
     std::swap(owns_, other->owns_);
   }
 
-  ~CUDAVector() {
-    ReleaseStorage();
+  ~CUDAVector() noexcept {
+    ReleaseStorageNoThrow();
   }
 
   std::vector<T> ToHost() {
@@ -550,6 +644,14 @@ class CUDAVector {
   void ReleaseStorage() {
     if (owns_) {
       DeallocateCUDAMemory<T>(&data_, __FILE__, __LINE__);
+    } else {
+      data_ = nullptr;
+    }
+  }
+
+  void ReleaseStorageNoThrow() noexcept {
+    if (owns_) {
+      DeallocateCUDAMemoryNoThrow<T>(&data_, __FILE__, __LINE__);
     } else {
       data_ = nullptr;
     }

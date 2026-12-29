@@ -1109,8 +1109,11 @@ class CUDAHistogramConstructor {
   void PrefillNextCompactView(const std::vector<int8_t>& is_feature_used_bytree,
                               bool allow_code5 = false);
 
-  /*! \brief Drop any pending prefill (config/data/bagging reset or destructor). */
+  /*! \brief Drop any pending prefill (config/data/bagging reset). */
   void InvalidateCompactPrefill();
+
+  /*! \brief No-throw prefill drain for ~CUDAHistogramConstructor(); returns false if sync failed. */
+  bool DrainCompactPrefillNoThrow() noexcept;
 
   /*! \brief Record that the previous tree's stream-0 / blocking-stream work has
    *  been queued, so the next prefill into *_alt_ buffers waits for it on the GPU. */

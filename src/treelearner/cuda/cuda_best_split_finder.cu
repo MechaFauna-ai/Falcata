@@ -1955,12 +1955,16 @@ void CUDABestSplitFinder::EnsurePinnedLeafBestSplitCapacity(const int num_leaves
   }
   if (pinned_leaf_best_split_info_ != nullptr) {
     CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_leaf_best_split_info_));
+    pinned_leaf_best_split_info_ = nullptr;
+    pinned_leaf_best_split_info_device_ = nullptr;
+    pinned_leaf_best_split_info_size_ = 0;
   }
-  pinned_leaf_best_split_info_size_ = static_cast<size_t>(num_leaves_ > num_leaves ? num_leaves_ : num_leaves);
+  const size_t new_size = static_cast<size_t>(num_leaves_ > num_leaves ? num_leaves_ : num_leaves);
   AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_leaf_best_split_info_),
-    pinned_leaf_best_split_info_size_ * sizeof(CUDASplitInfo), __FILE__, __LINE__);
+    new_size * sizeof(CUDASplitInfo), __FILE__, __LINE__);
   pinned_leaf_best_split_info_device_ =
     static_cast<CUDASplitInfo*>(MappedHostDevicePointer(pinned_leaf_best_split_info_));
+  pinned_leaf_best_split_info_size_ = new_size;
 }
 
 void CUDABestSplitFinder::ReadPrefetchedLeafBestSplits(const int num_leaves, std::vector<CUDASplitInfo>* out) const {

@@ -56,27 +56,34 @@ CUDADataPartition::CUDADataPartition(
 }
 
 CUDADataPartition::~CUDADataPartition() {
-  // Init creates the streams; if SetExecStream redirected cuda_streams_, destroy the saved owned streams
+  // Init creates the streams; if SetExecStream redirected cuda_streams_, destroy the saved owned streams.
+  // Never throw from a destructor so stack unwinding after a CUDA OOM cannot terminate the process.
   std::vector<cudaStream_t>& to_destroy = owned_cuda_streams_.empty() ? cuda_streams_ : owned_cuda_streams_;
   for (cudaStream_t stream : to_destroy) {
-    CUDASUCCESS_OR_FATAL(cudaStreamDestroy(stream));
+    if (stream != nullptr) {
+      CUDA_CLEANUP_NOTHROW(cudaStreamDestroy(stream));
+    }
   }
   owned_cuda_streams_.clear();
   cuda_streams_.clear();
   cuda_streams_.shrink_to_fit();
   if (indices_copy_done_event_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaEventDestroy(indices_copy_done_event_));
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(indices_copy_done_event_));
+    indices_copy_done_event_ = nullptr;
   }
   if (aggregate_done_event_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaEventDestroy(aggregate_done_event_));
+    CUDA_CLEANUP_NOTHROW(cudaEventDestroy(aggregate_done_event_));
+    aggregate_done_event_ = nullptr;
   }
   if (pinned_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
+    CUDA_CLEANUP_NOTHROW(FreePinnedHost(pinned_split_info_));
+    pinned_split_info_ = nullptr;
   }
   if (pinned_post_prune_map_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_map_));
+    CUDA_CLEANUP_NOTHROW(FreePinnedHost(pinned_post_prune_map_));
+    pinned_post_prune_map_ = nullptr;
   }
-  ReleaseSeqEvalStaging();
+  ReleaseSeqEvalStagingNoThrow();
 }
 
 void CUDADataPartition::Init() {
@@ -116,13 +123,13 @@ void CUDADataPartition::Init() {
   cuda_leaf_output_.Resize(static_cast<size_t>(num_leaves_));
   EnsureGenBitOrderScratch();
 
-  cuda_streams_.resize(4);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[0]), __FILE__, __LINE__);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[1]), __FILE__, __LINE__);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[2]), __FILE__, __LINE__);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[3]), __FILE__, __LINE__);
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&indices_copy_done_event_, cudaEventDisableTiming));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&aggregate_done_event_, cudaEventDisableTiming));
+  cuda_streams_.clear();
+  cuda_streams_.reserve(4);
+  for (int i = 0; i < 4; ++i) {
+    cuda_streams_.push_back(CUDACreateStreamOrFatal(__FILE__, __LINE__));
+  }
+  indices_copy_done_event_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
+  aggregate_done_event_ = CUDACreateEventWithFlagsOrFatal(cudaEventDisableTiming, __FILE__, __LINE__);
 
   cuda_num_data_.InitFromHostVector(std::vector<data_size_t>{num_data_});
   use_bagging_ = false;
@@ -311,6 +318,9 @@ void CUDADataPartition::EnsurePinnedSplitInfoCapacity(const size_t num_ints) {
   }
   if (pinned_split_info_ != nullptr) {
     CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
+    pinned_split_info_ = nullptr;
+    pinned_split_info_device_ = nullptr;
+    pinned_split_info_size_ = 0;
   }
   const size_t capacity = std::max(num_ints, static_cast<size_t>(num_leaves_ / 2 + 2) * 18);
   AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_split_info_), capacity * sizeof(int), __FILE__, __LINE__);

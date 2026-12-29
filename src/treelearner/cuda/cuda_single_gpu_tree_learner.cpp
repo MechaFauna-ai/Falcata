@@ -2205,11 +2205,14 @@ bool CUDASingleGPUTreeLearner::EnsureReadbackStaging(const size_t bytes) {
     return false;
   }
   if (readback_staging_bytes_ < bytes) {
-    if (readback_staging_ != nullptr) {
-      CUDASUCCESS_OR_FATAL(FreePinnedHost(readback_staging_));
-    }
     // sized for the largest tree-end readback up front (the tree's pooled slab), so it is allocated once
     const size_t capacity = std::max(bytes, CUDATree::PooledDeviceBufferSize(config_->num_leaves));
+    if (readback_staging_ != nullptr) {
+      CUDASUCCESS_OR_FATAL(FreePinnedHost(readback_staging_));
+      readback_staging_ = nullptr;
+      readback_staging_device_ = nullptr;
+      readback_staging_bytes_ = 0;
+    }
     AllocatePinnedMappedHost(&readback_staging_, capacity, __FILE__, __LINE__);
     readback_staging_device_ = MappedHostDevicePointer(readback_staging_);
     readback_staging_bytes_ = capacity;
@@ -8223,11 +8226,11 @@ void CUDASingleGPUTreeLearner::ReleaseSelectiveR3LiveBuffers() {
     FreePinnedHost(r3_live_final_pinned_);
     r3_live_final_pinned_ = nullptr;
   }
-  r3_live_rec_info_.Clear();
-  r3_live_rec_cat_inner_.Clear();
-  r3_live_rec_data_start_.Clear();
-  r3_live_rec_num_data_.Clear();
-  r3_live_leaf_live_.Clear();
+  r3_live_rec_info_.ClearNoThrow();
+  r3_live_rec_cat_inner_.ClearNoThrow();
+  r3_live_rec_data_start_.ClearNoThrow();
+  r3_live_rec_num_data_.ClearNoThrow();
+  r3_live_leaf_live_.ClearNoThrow();
   r3_live_final_bytes_ = 0;
   r3_live_num_leaves_ = 0;
   r3_live_record_capacity_ = 0;
@@ -11506,6 +11509,65 @@ void CUDASingleGPUTreeLearner::DisableMulticlassStream() {
   }
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
   ReleaseDeviceLevelGraphs();
+#endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
+}
+
+void CUDASingleGPUTreeLearner::DisableMulticlassStreamNoThrow() noexcept {
+  if (!multiclass_stream_active_) {
+    return;
+  }
+  bool stream_drained = true;
+  if (multiclass_exec_stream_ != nullptr) {
+    const cudaError_t sync_err = cudaStreamSynchronize(multiclass_exec_stream_);
+    if (sync_err != cudaSuccess) {
+      stream_drained = false;
+      CUDA_CLEANUP_NOTHROW(sync_err);
+    }
+  }
+  if (!stream_drained) {
+    // Quarantine pinned readback destinations that may still have async transfers in flight
+    // on multiclass_exec_stream_ so neither destructors nor a surviving learner free/reuse them.
+    if (cuda_data_partition_ != nullptr) {
+      cuda_data_partition_->QuarantinePinnedSplitInfoNoThrow();
+    }
+    if (cuda_best_split_finder_ != nullptr) {
+      cuda_best_split_finder_->QuarantinePinnedLeafBestSplitsNoThrow();
+    }
+#ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
+    pinned_device_level_journal_ = nullptr;
+    device_level_journal_size_ = 0;
+    pinned_selective_prefix_split_infos_ = nullptr;
+    pinned_selective_prefix_split_infos_count_ = 0;
+    pinned_selective_prefix_cat_inner_ = nullptr;
+    pinned_selective_prefix_cat_inner_count_ = 0;
+    pinned_device_level_flag_ = nullptr;
+    device_level_flag_device_ = nullptr;
+#endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
+  }
+  multiclass_stream_active_ = false;
+  if (cuda_smaller_leaf_splits_ != nullptr) {
+    cuda_smaller_leaf_splits_->SetStream(nullptr);
+  }
+  if (cuda_larger_leaf_splits_ != nullptr) {
+    cuda_larger_leaf_splits_->SetStream(nullptr);
+  }
+  if (cuda_histogram_constructor_ != nullptr) {
+    cuda_histogram_constructor_->SetExecStream(nullptr);
+  }
+  if (cuda_data_partition_ != nullptr) {
+    cuda_data_partition_->SetExecStream(nullptr);
+  }
+  if (cuda_best_split_finder_ != nullptr) {
+    cuda_best_split_finder_->SetExecStream(nullptr);
+  }
+  if (cuda_gradient_discretizer_ != nullptr) {
+    cuda_gradient_discretizer_->SetStream(nullptr);
+  }
+#ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
+  try {
+    ReleaseDeviceLevelGraphs();
+  } catch (...) {
+  }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 }
 
