@@ -1084,3 +1084,84 @@ def test_targets_with_opposite_signs_order_the_categories(device):
     sizes = np.bincount(x, minlength=30)
     ratio = np.bincount(x, y, minlength=30) / sizes
     assert ratio[chosen].max() < ratio[~chosen].min() or ratio[chosen].min() > ratio[~chosen].max()
+
+
+@pytest.mark.parametrize("num_saturated", [1, 2, 11, 12])
+def test_saturated_multiclass_subnormal_cat_smooth_cpu_cuda_parity(num_saturated):
+    """Zero-hessian saturated multiclass categories with subnormal cat_smooth=1e-308 overflow grad/denom to +/-inf.
+
+    Both CPU and CUDA must handle non-finite ratios deterministically with strict weak ordering and exact parity.
+    """
+    rng = np.random.default_rng(42)
+    n, num_classes, num_cats = 2000, 4, 12
+    cat = rng.integers(0, num_cats, size=n)
+    X = cat[:, None].astype(float)
+    y = (cat % num_classes).astype(int)
+    init_score = np.zeros((n, num_classes), dtype=np.float64)
+    for c in range(num_saturated):
+        mask = cat == c
+        init_score[mask, (c + 1) % num_classes] = 1000.0
+        init_score[mask, c % num_classes] = -1000.0
+
+    devices = ["cpu", "cuda"] if os.environ.get("TASK", "") == "cuda" else ["cpu"]
+    results = {}
+    for device in devices:
+        params = _params(
+            device,
+            num_classes,
+            objective="multiclass",
+            max_depth=3,
+            min_data_in_leaf=5,
+            min_data_per_group=1,
+            min_sum_hessian_in_leaf=0.0,
+            max_cat_to_onehot=2,
+            cat_smooth=1e-308,
+            cat_l2=0.0,
+        )
+        ds = lgb.Dataset(X, y, categorical_feature=[0], init_score=init_score.ravel(order="F"))
+        booster = lgb.train(params, ds, 2)
+        pred = booster.predict(X)
+        assert np.isfinite(pred).all()
+        levels = [_splits_by_level(tree) for tree in booster.dump_model()["tree_info"]]
+        results[device] = (levels, pred)
+
+    if "cuda" in results:
+        assert results["cuda"][0] == results["cpu"][0]
+        np.testing.assert_allclose(results["cuda"][1], results["cpu"][1], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.skipif(os.environ.get("TASK", "") != "cuda", reason="requires CUDA")
+@pytest.mark.parametrize("objective", ["multi_regression", "multiclass", "multi_label"])
+def test_mixed_numerical_and_categorical_cpu_cuda_parity(objective):
+    """Separating numerical and categorical GPU search paths must preserve exact CPU/CUDA parity."""
+    rng = np.random.default_rng(19)
+    n, num_targets = 2500, 4
+    X_num = rng.normal(size=(n, 8))
+    X_num[rng.random((n, 8)) < 0.05] = np.nan
+    X_cat1 = rng.integers(0, 20, size=(n, 1)).astype(float)
+    X_cat2 = rng.integers(0, 3, size=(n, 1)).astype(float)
+    X = np.hstack([X_num, X_cat1, X_cat2])
+    Y = (
+        np.nan_to_num(X_num) @ rng.normal(size=(8, num_targets))
+        + rng.normal(scale=2.0, size=(20, num_targets))[X_cat1[:, 0].astype(int)]
+        + rng.normal(scale=1.5, size=(3, num_targets))[X_cat2[:, 0].astype(int)]
+        + rng.normal(scale=0.3, size=(n, num_targets))
+    )
+    y = _labels(objective, Y)
+    models = {}
+    for device in ("cpu", "cuda"):
+        params = _params(
+            device,
+            num_targets,
+            objective=objective,
+            max_depth=4,
+            max_cat_to_onehot=4,
+            min_data_per_group=2,
+            cat_smooth=1.0,
+            cat_l2=2.0,
+        )
+        ds = lgb.Dataset(X, y, categorical_feature=[8, 9])
+        bst = lgb.train(params, ds, 4)
+        models[device] = ([_splits_by_level(t) for t in bst.dump_model()["tree_info"]], bst.predict(X))
+    assert models["cuda"][0] == models["cpu"][0]
+    np.testing.assert_allclose(models["cuda"][1], models["cpu"][1], rtol=1e-4, atol=1e-4)
