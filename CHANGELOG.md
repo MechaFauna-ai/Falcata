@@ -29,7 +29,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   and readers for PLINK and packed-bit files. Also new: `objective=negative_binomial`, `gbm_step`, `strict_params` and
   `get_version_info()`. Several fitted objects of these modules cannot be pickled yet; see the release notes.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
-  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435).
+  exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435). Known issue: this training takes
+  1.6 to 6.6 times the CPU time of 1.4.0 (#1520).
+- Changed: multiclass training on CUDA grows up to 16 class trees at the same time, now also with default settings and
+  with bagging. It is faster, with the same models, but
+  uses 2 to 6 times the GPU memory if that is free. `cuda_plan="auto,multiclass_concurrent:off"` turns it off (#1087).
 - Changed: NaN labels are an error for single-target objectives. They were trained as 0 (#1347).
 - **Models change:** GOSS (#1145), `pos_bagging_fraction`/`neg_bagging_fraction` and `bagging_by_query` (#1159) draw their rows
   on the GPU with `device_type=cuda`, so other rows are drawn. If a falling learning rate brings training
