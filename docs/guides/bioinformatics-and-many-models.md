@@ -214,8 +214,11 @@ params = {
 
 **GPU eligibility constraints (`CUDAWideTreeLearner` / `MetalWideTreeLearner`):**
 
-- Requires **numerical features only** with at most **256 bins** per feature and `zero_as_missing=False`.
-- Requires standard scalar leaf-wise trees without `linear_tree`, `tree_growth="oblivious"`, `tree_mode="vector_leaf"`, `split_axis="sparse_oblique"`, monotone constraints, forced splits, `honest=True`, `post_prune_gamma > 0`, `pgbm_leaf_variance`, `era_split_mode`, CEGB penalties, non-default `missing_value_policy`, or L1/Huber/Fair/Quantile/MAPE objectives (and on CUDA, without `nonquant_deterministic` or `use_quantized_grad` for plain `wide_bynode_histograms` runs).
+- Requires **numerical features only** with at most **256 bins** per feature (plus `zero_as_missing=False` on CUDA; Metal wide training supports `zero_as_missing=True`).
+- Requires standard scalar leaf-wise trees without `linear_tree`, `tree_growth="oblivious"`, `tree_mode="vector_leaf"`, `split_axis="sparse_oblique"`, monotone constraints, forced splits, `honest=True`, `post_prune_gamma > 0`, `pgbm_leaf_variance`, `era_split_mode`, CEGB penalties, non-default `missing_value_policy`, or L1/Huber/Fair/Quantile/MAPE objectives.
+- **Backend-specific exclusions**:
+  - **CUDA**: plain `wide_bynode_histograms` runs exclude `use_quantized_grad` and `interaction_constraints`; `nonquant_deterministic` is excluded only in `SCORE_T_USE_DOUBLE` builds (default float builds support deterministic wide histograms).
+  - **Metal**: always excludes `interaction_constraints`, quantized training (`quant_mode != "none"`), `rf_breiman_leaves=True`, and `multi_quantile`.
 - If `wide_bynode_histograms=True` is set on an ineligible GPU dataset or config (for example, one containing a categorical feature), Falcata falls back to the ordinary GPU learner instead of out-of-core wide streaming. By contrast, requesting custom per-node controls (`split_select_weights`, `always_split_variables`, `feature_groups`) on an ineligible GPU config raises an error.
 
 You can also guide feature sampling and split scoring across modalities or prior knowledge with:
@@ -223,7 +226,7 @@ You can also guide feature sampling and split scoring across modalities or prior
 - `split_select_weights` — per-feature sampling probabilities (ranger-style weighted `mtry`)
 - `always_split_variables` — feature indices always included in every node's split candidate set
 - `feature_groups` — blockForest-style grouped feature sampling across omics modalities
-- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities); requires `feature_groups` to be set with one weight per group
+- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities); requires `feature_groups` to be set with length `max(feature_groups) + 1` (prefer contiguous 0-based group IDs)
 
 ---
 
