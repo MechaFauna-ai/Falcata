@@ -303,7 +303,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
     return;  // no leaf of the level has a task: the sync writes every leaf not-found
   }
   const bool cat_prefix_fast = FalcataPlan::Get().warp_find_mixed_cat;
-  if (!extra_trees_ && missing_value_policy_ == 0 && FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled()) {
+  if (!extra_trees_ && missing_value_policy_ == 0 && FalcataPlan::Get().find_nonquant_thread && !fp32_gain_enabled_) {
     constexpr int kThreadFindBlockSize = WARPSIZE;
     const int min_blocks = NonquantThreadMinBlocks();
     if (!has_categorical_feature_) {
@@ -495,7 +495,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
       missing_value_policy_, \
       static_cast<uint32_t>(missing_imputation_seed_)
   if (use_special || cat_random_search_ > 0 || missing_value_policy_ != 0) {
-    if (FalcataFP32GainEnabled()) {
+    if (fp32_gain_enabled_) {
       FindBestSplitsForLevelKernel<true, float>
         <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
           FindBestSplitsForLevelKernel_ARGS);
@@ -504,7 +504,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernel(
         <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
           FindBestSplitsForLevelKernel_ARGS);
     }
-  } else if (FalcataFP32GainEnabled()) {
+  } else if (fp32_gain_enabled_) {
     FindBestSplitsForLevelKernel<false, float>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, 0, cuda_streams_[0]>>>(
         FindBestSplitsForLevelKernel_ARGS);

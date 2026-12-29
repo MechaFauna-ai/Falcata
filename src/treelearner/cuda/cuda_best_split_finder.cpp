@@ -57,6 +57,7 @@ CUDABestSplitFinder::CUDABestSplitFinder(
   train_data_(train_data) {
   feature_contri_ = config->feature_contri;
   use_quantized_grad_ = config->use_quantized_grad;
+  fp32_gain_enabled_ = (config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
   InitFeatureMetaInfo(train_data);
   // Build a per-inner-feature monotone constraint vector. config->monotone_constraints
   // is indexed by REAL feature index (see FeatureHistogram feature-meta init), so map
@@ -342,7 +343,7 @@ void CUDABestSplitFinder::UpdateWarpFindEligibility() {
   nonquant_has_mixed_direction_ = (n_rev > 0 && n_fwd > 0);
   nonquant_all_num_order_len_ = nonquant_num_numerical_tasks_;
   if (!use_quantized_grad_ && !use_global_memory_ &&
-      FalcataPlan::Get().find_nonquant_thread && !FalcataFP32GainEnabled() &&
+      FalcataPlan::Get().find_nonquant_thread && !fp32_gain_enabled_ &&
       (has_categorical_feature_ || nonquant_has_mixed_direction_)) {
     std::vector<int> all_tasks(static_cast<size_t>(num_tasks_));
     for (int task_index = 0; task_index < num_tasks_; ++task_index) {
@@ -700,6 +701,7 @@ void CUDABestSplitFinder::ResetConfig(const Config* config, const hist_t* cuda_h
   extra_seed_ = config->extra_seed;
   use_smoothing_ = (config->path_smooth > 0.0f);
   use_quantized_grad_ = config->use_quantized_grad;
+  fp32_gain_enabled_ = (config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
   path_smooth_ = config->path_smooth;
   max_delta_step_ = config->max_delta_step;
   vec_search_max_delta_step_ = VectorSearchMaxDeltaStep(config);
@@ -1135,7 +1137,7 @@ void CUDABestSplitFinder::BeforeTrain(const std::vector<int8_t>& is_feature_used
   nonquant_num_cat_used_ = 0;
   nonquant_task_order_len_ = 0;
   if (!use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
-      !FalcataFP32GainEnabled() && num_used_tasks_ > 0) {
+      !fp32_gain_enabled_ && num_used_tasks_ > 0) {
     if (has_categorical_feature_ || nonquant_has_mixed_direction_) {
       const bool all_tasks = (num_used_tasks_ == num_tasks_);
       if (all_tasks && nonquant_task_order_all_tasks_) {
@@ -1309,7 +1311,7 @@ bool CUDABestSplitFinder::PrecomputeBeforeTrain(
   out->update_nonquant_all_tasks_cache = false;
   out->nonquant_task_order_all_tasks = false;
   if (!use_quantized_grad_ && FalcataPlan::Get().find_nonquant_thread &&
-      !FalcataFP32GainEnabled() && out->num_used_tasks > 0) {
+      !fp32_gain_enabled_ && out->num_used_tasks > 0) {
     if (has_categorical_feature_ || nonquant_has_mixed_direction_) {
       const bool all_tasks = (out->num_used_tasks == num_tasks_);
       if (all_tasks && nonquant_task_order_all_tasks_) {

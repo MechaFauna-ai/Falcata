@@ -12,6 +12,7 @@
 #include <Falcata/cuda/cuda_column_data.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include <cmath>
 #include <cstdint>
@@ -86,7 +87,8 @@ CUDAHistogramConstructor::CUDAHistogramConstructor(
   const bool gpu_use_dp,
   const bool use_quantized_grad,
   const int num_grad_quant_bins,
-  const double feature_fraction):
+  const double feature_fraction,
+  const bool fp32_hist_requested):
   num_data_(train_data->num_data()),
   num_features_(train_data->num_features()),
   num_leaves_(num_leaves),
@@ -94,6 +96,8 @@ CUDAHistogramConstructor::CUDAHistogramConstructor(
   min_data_in_leaf_(min_data_in_leaf),
   feature_fraction_(feature_fraction),
   min_sum_hessian_in_leaf_(min_sum_hessian_in_leaf),
+  constructed_fp32_hist_requested_(fp32_hist_requested),
+  fp32_hist_requested_(fp32_hist_requested),
   gpu_device_id_(gpu_device_id),
   gpu_use_dp_(gpu_use_dp),
   use_quantized_grad_(use_quantized_grad),
@@ -3703,19 +3707,19 @@ void CUDAHistogramConstructor::InitDense8BitColPtrs(const Dataset* train_data) {
   }
 }
 
-void CUDAHistogramConstructor::DecideNonquantHistograms() {
+void CUDAHistogramConstructor::DecideNonquantHistograms(const FalcataPlan* plan_override) {
   nonquant_ordered_ = false;
   hist_fp32_ = false;
   if (use_quantized_grad_) {
     return;
   }
-  const FalcataPlan& plan = FalcataPlan::Get();
+  const FalcataPlan& plan = (plan_override != nullptr) ? *plan_override : FalcataPlan::Get();
   // Float pairs are supported for dense, numerical shared-memory histograms
   // without missing_value_policy imputation on missing-valued features (fp32
   // atomicAdd and histogram subtraction can leave O(1e-7 * total_h) residue in
   // empty bins, which local_imputation / random_local_imputation can misread as
   // occupied observed bins).
-  const bool fp32_layout = FalcataFP32HistRequested() && !gpu_use_dp_ &&
+  const bool fp32_layout = fp32_hist_requested_ && !gpu_use_dp_ &&
     !(missing_value_imputation_ && has_missing_numerical_feature_) &&
     !cuda_row_data_->is_sparse() && cuda_row_data_->NumLargeBinPartition() == 0 && !has_categorical_feature_;
   // On pre-Ampere GPUs (sm < 80, e.g. Turing T4 sm_75), shared-memory float atomicAdd is slower than
@@ -3741,9 +3745,8 @@ void CUDAHistogramConstructor::DecideNonquantHistograms() {
     nonquant_ordered_ = true;
     why = "deterministic constructs (nonquant_deterministic)";
     if (num_hist_planes_ == 1 && !nq_fixed_supported_) {
-      static bool warned = false;  // once per process, across datasets and resets
-      if (!warned) {
-        warned = true;
+      static std::atomic<bool> warned{false};  // once per process, across datasets and resets
+      if (!warned.exchange(true, std::memory_order_relaxed)) {
         Log::Warning("nonquant_deterministic: this GPU cannot give a block the fixed-point histogram construct's "
                      "shared memory (widest partition of this dataset): using the deterministic classic CUDA "
                      "training loop");
@@ -3779,10 +3782,18 @@ void CUDAHistogramConstructor::ResetConfig(const Config* config) {
   const bool new_missing_value_imputation = (config->missing_value_policy != std::string("default_direction"));
   const bool missing_value_imputation_changed = (new_missing_value_imputation != missing_value_imputation_);
   missing_value_imputation_ = new_missing_value_imputation;
+  // Downgrading fp32 -> fp64 via reset_parameter takes effect immediately, and rolling back
+  // (or switching back) to fp32 restores it when constructed in fp32 mode. Upgrading a learner
+  // constructed in fp64 to fp32 keeps double-precision histograms (see SyncHistFP32 / VectorHistFP64Cause).
+  const bool new_fp32_hist_requested =
+      constructed_fp32_hist_requested_ && (config->ResolvedCudaPrecision() == CudaPrecision::kFP32);
+  const bool fp32_hist_changed = (new_fp32_hist_requested != fp32_hist_requested_);
+  fp32_hist_requested_ = new_fp32_hist_requested;
   ResizeLeafHistograms();
   num_dirty_leaves_ = -1;
-  if (missing_value_imputation_changed && cuda_row_data_ != nullptr) {
-    DecideNonquantHistograms();
+  if ((missing_value_imputation_changed || fp32_hist_changed) && cuda_row_data_ != nullptr) {
+    const FalcataPlan config_plan = FalcataPlan::FromConfig(*config);
+    DecideNonquantHistograms(&config_plan);
     InitCountConstruct();
   }
   // (colmajor_direct: the tree learner re-chooses the regime when feature_fraction changed)

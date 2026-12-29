@@ -6123,7 +6123,7 @@ __global__ void FindBestSplitsDiscretizedForLeafKernel_GlobalMemory(
 
 template <bool USE_SPECIAL>
 void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLeafKernelInner(LaunchFindBestSplitsDiscretizedForLeafKernel_PARAMS) {
-  if (!use_global_memory_ && FalcataFP32GainEnabled()) {
+  if (!use_global_memory_ && fp32_gain_enabled_) {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner2<USE_SPECIAL, float>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);
   } else {
     LaunchFindBestSplitsDiscretizedForLeafKernelInner2<USE_SPECIAL, double>(LaunchFindBestSplitsDiscretizedForLeafKernel_ARGS);

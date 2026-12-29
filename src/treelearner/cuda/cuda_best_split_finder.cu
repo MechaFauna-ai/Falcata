@@ -135,7 +135,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernel(LaunchFindBestSplits
   const bool use_special = extra_trees_ || cat_random_search_ > 0 || missing_value_policy_ != 0 ||
                            !(lambda_l1_ <= 0.0f) || use_smoothing_ || use_monotone_constraints_;
   // Global-memory fallback stays fp64 even when cuda_precision=fp32, so route it to GAIN_T=double.
-  const bool fp32_gain = !use_global_memory_ && FalcataFP32GainEnabled();
+  const bool fp32_gain = !use_global_memory_ && fp32_gain_enabled_;
   if (!use_special) {
     if (fp32_gain) {
       LaunchFindBestSplitsForLeafKernelInner<false, float>(LaunchFindBestSplitsForLeafKernel_ARGS);
@@ -971,7 +971,7 @@ void CUDABestSplitFinder::FillDeviceTreeGraphParams(CUDADeviceTreeGraphParams* p
   int num_narrow = 0;
   int num_wide = 0;
   ComputeWarpFindCounts(&num_narrow, &num_wide);
-  const bool fp32_gain = FalcataFP32GainEnabled();
+  const bool fp32_gain = fp32_gain_enabled_;
   int& split_block_cap = fp32_gain ? warp_find_split_block_cap_fp32_ : warp_find_split_block_cap_;
   if (split_block_cap < 0 && num_wide > 0) {
     int device = 0;
@@ -1010,7 +1010,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsDiscretizedForLevelKernel(
   if (num_used_tasks_ == 0) {
     return;  // no usable feature this tree; the sync masks every lane not-found
   }
-  const bool fp32_gain = FalcataFP32GainEnabled();
+  const bool fp32_gain = fp32_gain_enabled_;
   const bool use_warp = WarpFindDiscretizedActive();
   const bool indirect = device_level_state_ != nullptr && device_tree_graph_params_ != nullptr;
   // the warp launch's order (BeforeTrain): the narrow tasks first, eight per warp, then the wide ones, one per warp
