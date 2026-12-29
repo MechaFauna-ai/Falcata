@@ -53,8 +53,11 @@ Booster::Booster(std::unique_ptr<Boosting> boosting)
 
 std::unique_ptr<Booster> Booster::Clone(int start_iteration, int num_iteration) const {
   SHARED_LOCK(mutex_)
-  return std::unique_ptr<Booster>(
+  const ScopedOmpNumThreads omp_guard(config_.num_threads);
+  std::unique_ptr<Booster> cloned(
       new Booster(boosting_->Clone(start_iteration, num_iteration)));
+  cloned->config_.num_threads = config_.num_threads;
+  return cloned;
 }
 
 Booster::Booster(const Dataset* train_data,

@@ -20,6 +20,20 @@
 
 namespace {
 
+int MaxSafeOmpTeam() {
+#ifdef _OPENMP
+  // Keep OpenMP team sizes within the process's default pool so LLVM libomp does not
+  // allocate extra thread descriptors that LeakSanitizer reports at exit on small CI runners.
+  return std::max(1, omp_get_max_threads());
+#else
+  return 1;
+#endif
+}
+
+int ClampOmpTeam(int requested, int max_team) {
+  return std::clamp(requested, 1, std::max(1, max_team));
+}
+
 std::vector<double> MakeSparseMatrix(int nrow, int ncol, uint32_t seed) {
   std::mt19937 rng(seed);
   std::uniform_real_distribution<double> u01(0.0, 1.0);
@@ -134,26 +148,29 @@ TEST(OpenMPThreadIsolation, ThreadLocalNumThreadsAndScopedGuard) {
   // Inside an OpenMP parallel region, worker threads without an explicit override see the team size
   // (when the region is actually parallel; if serialized e.g. via OMP_THREAD_LIMIT=1, omp_in_parallel()
   // is false and OMP_NUM_THREADS() returns the documented omp_get_max_threads() default).
-  std::vector<int> observed_in_par(4, -1);
-  std::vector<int> actual_team(4, -1);
-  std::vector<int> was_parallel(4, 0);
-  std::vector<int> observed_override(4, -1);
-#pragma omp parallel for num_threads(4) schedule(static, 1)
-  for (int t = 0; t < 4; ++t) {
+  const int max_team = MaxSafeOmpTeam();
+  const int par_team = ClampOmpTeam(4, max_team);
+  const int local_override = ClampOmpTeam(2, max_team);
+  std::vector<int> observed_in_par(static_cast<size_t>(par_team), -1);
+  std::vector<int> actual_team(static_cast<size_t>(par_team), -1);
+  std::vector<int> was_parallel(static_cast<size_t>(par_team), 0);
+  std::vector<int> observed_override(static_cast<size_t>(par_team), -1);
+#pragma omp parallel for num_threads(par_team) schedule(static, 1)
+  for (int t = 0; t < par_team; ++t) {
     was_parallel[static_cast<size_t>(t)] = omp_in_parallel() ? 1 : 0;
     actual_team[static_cast<size_t>(t)] = omp_get_num_threads();
     observed_in_par[static_cast<size_t>(t)] = OMP_NUM_THREADS();
-    const Falcata::ScopedOmpNumThreads local_guard(2);
+    const Falcata::ScopedOmpNumThreads local_guard(local_override);
     observed_override[static_cast<size_t>(t)] = OMP_NUM_THREADS();
   }
   const int expected_serial = omp_get_max_threads();
-  for (int t = 0; t < 4; ++t) {
+  for (int t = 0; t < par_team; ++t) {
     if (was_parallel[static_cast<size_t>(t)] != 0) {
       EXPECT_EQ(observed_in_par[static_cast<size_t>(t)], actual_team[static_cast<size_t>(t)]) << t;
     } else {
       EXPECT_EQ(observed_in_par[static_cast<size_t>(t)], expected_serial) << t;
     }
-    EXPECT_EQ(observed_override[static_cast<size_t>(t)], 2) << t;
+    EXPECT_EQ(observed_override[static_cast<size_t>(t)], local_override) << t;
   }
 
   // FLC_SetMaxThreads caps OMP_NUM_THREADS() across threads cleanly, and a ScopedOmpNumThreads
@@ -181,10 +198,19 @@ TEST(OpenMPThreadIsolation, ConcurrentSparseDatasetConstruction) {
     y[static_cast<size_t>(i)] = static_cast<float>(X[static_cast<size_t>(i) * static_cast<size_t>(ncol)]);
   }
 
-  const std::vector<int> choices = {1, 2, 3, 5, 8, 16};
+  const int max_team = MaxSafeOmpTeam();
+  const int num_workers = (max_team >= 8) ? 4 : 2;
+  const int per_worker_cap = std::max(1, max_team / num_workers);
+  std::vector<int> choices;
+  for (int candidate : {1, 2, 3, 5, 8, 16}) {
+    const int clamped = ClampOmpTeam(candidate, per_worker_cap);
+    if (choices.empty() || choices.back() != clamped) {
+      choices.push_back(clamped);
+    }
+  }
   std::atomic<int> failures{0};
   std::vector<std::thread> workers;
-  for (int w = 0; w < 4; ++w) {
+  for (int w = 0; w < num_workers; ++w) {
     workers.emplace_back([&, w]() {
       std::mt19937 rng(static_cast<uint32_t>(100 + w));
       std::uniform_int_distribution<size_t> pick(0, choices.size() - 1);
@@ -233,11 +259,15 @@ TEST(OpenMPThreadIsolation, ConcurrentTrainingAndDeterminism) {
     bool row_wise;
     std::string objective;
   };
+  const int max_team = MaxSafeOmpTeam();
+  const int t1_threads = ClampOmpTeam(2, max_team);
+  const int t2_threads = (max_team >= 8) ? ClampOmpTeam(4, max_team) : 1;
+  const int t3_threads = (max_team >= 16) ? ClampOmpTeam(8, max_team) : std::max(1, max_team / 2);
   const std::vector<CaseSpec> cases = {
       {X_sparse.data(), y_bin.data(), 1, false, "binary"},
-      {X_sparse.data(), y_reg.data(), 2, true, "regression"},
-      {X_dense.data(), y_bin.data(), 4, false, "binary"},
-      {X_dense.data(), y_reg.data(), 8, true, "regression"},
+      {X_sparse.data(), y_reg.data(), t1_threads, true, "regression"},
+      {X_dense.data(), y_bin.data(), t2_threads, false, "binary"},
+      {X_dense.data(), y_reg.data(), t3_threads, true, "regression"},
   };
 
   // Compute sequential reference predictions per configuration.
@@ -278,12 +308,18 @@ TEST(OpenMPThreadIsolation, ConcurrentTrainingAndDeterminism) {
   }
 
   // Interleave two Boosters with different num_threads on the same thread and move one across threads.
+  const std::string ds2_params = "device_type=cpu verbosity=-1 num_threads=" + std::to_string(t3_threads);
+  const std::string b2_params =
+      "device_type=cpu verbosity=-1 deterministic=true seed=42 num_leaves=15 "
+      "min_data_in_leaf=5 objective=regression force_row_wise=true num_threads=" +
+      std::to_string(t3_threads);
+  const std::string p2_params = "num_threads=" + std::to_string(t3_threads);
   DatasetHandle ds1 = nullptr, ds2 = nullptr;
   ASSERT_EQ(0, FLC_DatasetCreateFromMat(X_sparse.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
                                         "device_type=cpu verbosity=-1 num_threads=1", nullptr, &ds1));
   ASSERT_EQ(0, FLC_DatasetSetField(ds1, "label", y_bin.data(), nrow, C_API_DTYPE_FLOAT32));
   ASSERT_EQ(0, FLC_DatasetCreateFromMat(X_dense.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
-                                        "device_type=cpu verbosity=-1 num_threads=8", nullptr, &ds2));
+                                        ds2_params.c_str(), nullptr, &ds2));
   ASSERT_EQ(0, FLC_DatasetSetField(ds2, "label", y_reg.data(), nrow, C_API_DTYPE_FLOAT32));
 
   BoosterHandle b1 = nullptr, b2 = nullptr;
@@ -291,10 +327,7 @@ TEST(OpenMPThreadIsolation, ConcurrentTrainingAndDeterminism) {
                                  "device_type=cpu verbosity=-1 deterministic=true seed=42 num_leaves=15 "
                                  "min_data_in_leaf=5 objective=binary num_threads=1 force_col_wise=true",
                                  &b1));
-  ASSERT_EQ(0, FLC_BoosterCreate(ds2,
-                                 "device_type=cpu verbosity=-1 deterministic=true seed=42 num_leaves=15 "
-                                 "min_data_in_leaf=5 objective=regression num_threads=8 force_row_wise=true",
-                                 &b2));
+  ASSERT_EQ(0, FLC_BoosterCreate(ds2, b2_params.c_str(), &b2));
   for (int it = 0; it < 5; ++it) {
     int finished = 0;
     ASSERT_EQ(0, FLC_BoosterUpdateOneIter(b1, &finished));
@@ -321,7 +354,7 @@ TEST(OpenMPThreadIsolation, ConcurrentTrainingAndDeterminism) {
   ASSERT_EQ(0, FLC_BoosterPredictForMat(b1, X_sparse.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
                                         C_API_PREDICT_NORMAL, 0, -1, "num_threads=1", &len1, p1.data()));
   ASSERT_EQ(0, FLC_BoosterPredictForMat(b2, X_dense.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
-                                        C_API_PREDICT_NORMAL, 0, -1, "num_threads=8", &len2, p2.data()));
+                                        C_API_PREDICT_NORMAL, 0, -1, p2_params.c_str(), &len2, p2.data()));
   for (int i = 0; i < nrow; ++i) {
     EXPECT_EQ(p1[static_cast<size_t>(i)], refs[0][static_cast<size_t>(i)]) << i;
     EXPECT_EQ(p2[static_cast<size_t>(i)], refs[3][static_cast<size_t>(i)]) << i;
@@ -350,11 +383,15 @@ TEST(OpenMPThreadIsolation, CallerParallelRegionLeavesWorkerThreadsClean) {
   } restore_default{saved_default};
   OMP_SET_NUM_THREADS(-1);
 
-  std::vector<int> worker_default_before(4, 999);
-  std::vector<int> worker_default_after(4, 999);
-  std::vector<int> rc(4, -1);
-#pragma omp parallel for num_threads(4) schedule(static, 1)
-  for (int t = 0; t < 4; ++t) {
+  const int max_team = MaxSafeOmpTeam();
+  const int par_team = ClampOmpTeam(4, max_team);
+  const std::string sampled_params =
+      "device_type=cpu verbosity=-1 num_threads=" + std::to_string(ClampOmpTeam(2, max_team));
+  std::vector<int> worker_default_before(static_cast<size_t>(par_team), 999);
+  std::vector<int> worker_default_after(static_cast<size_t>(par_team), 999);
+  std::vector<int> rc(static_cast<size_t>(par_team), -1);
+#pragma omp parallel for num_threads(par_team) schedule(static, 1)
+  for (int t = 0; t < par_team; ++t) {
     worker_default_before[static_cast<size_t>(t)] = OMP_GET_DEFAULT_NUM_THREADS();
     DatasetHandle ds = nullptr;
     BoosterHandle booster = nullptr;
@@ -392,7 +429,7 @@ TEST(OpenMPThreadIsolation, CallerParallelRegionLeavesWorkerThreadsClean) {
       int num_per_col[1] = {nrow};
       DatasetHandle sampled = nullptr;
       r = FLC_DatasetCreateFromSampledColumn(s_ptrs, idx_ptrs, 1, num_per_col, nrow, nrow, nrow,
-                                             "device_type=cpu verbosity=-1 num_threads=2", &sampled);
+                                             sampled_params.c_str(), &sampled);
       if (sampled != nullptr) FLC_DatasetFree(sampled);
     }
     if (booster != nullptr) FLC_BoosterFree(booster);
@@ -400,15 +437,17 @@ TEST(OpenMPThreadIsolation, CallerParallelRegionLeavesWorkerThreadsClean) {
     rc[static_cast<size_t>(t)] = r;
     worker_default_after[static_cast<size_t>(t)] = OMP_GET_DEFAULT_NUM_THREADS();
   }
-  for (int t = 0; t < 4; ++t) {
+  for (int t = 0; t < par_team; ++t) {
     EXPECT_EQ(rc[static_cast<size_t>(t)], 0) << t;
     EXPECT_EQ(worker_default_after[static_cast<size_t>(t)], worker_default_before[static_cast<size_t>(t)]) << t;
   }
 
   // Subsequent high-thread sparse construction on the main thread reuses OpenMP pool workers cleanly.
+  const std::string high_thread_params =
+      "device_type=cpu verbosity=-1 num_threads=" + std::to_string(ClampOmpTeam(8, max_team));
   DatasetHandle ds = nullptr;
   ASSERT_EQ(0, FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
-                                        "device_type=cpu verbosity=-1 num_threads=8", nullptr, &ds));
+                                        high_thread_params.c_str(), nullptr, &ds));
   ASSERT_EQ(0, FLC_DatasetFree(ds));
 }
 
@@ -428,11 +467,16 @@ TEST(OpenMPThreadIsolation, ConcurrentSetMaxThreadsDuringSparseConstruct) {
     y[static_cast<size_t>(i)] = static_cast<float>(X[static_cast<size_t>(i) * ncol]);
   }
 
+  const int max_team = MaxSafeOmpTeam();
+  const int num_workers = (max_team >= 8) ? 3 : 2;
+  const int per_worker_cap = std::max(1, max_team / num_workers);
   std::atomic<bool> stop{false};
   std::atomic<int> failures{0};
-  // Hammer FLC_SetMaxThreads() across {1, 2, 4, 8, 16} while worker threads build sparse Datasets and train.
+  // Hammer FLC_SetMaxThreads() across caps within the OpenMP default pool while worker threads
+  // build sparse Datasets and train.
   std::thread cap_mutator([&]() {
-    const int caps[] = {1, 2, 4, 8, 16, -1};
+    const int caps[] = {1, ClampOmpTeam(2, max_team), ClampOmpTeam(4, max_team),
+                        ClampOmpTeam(8, max_team), max_team, -1};
     size_t idx = 0;
     while (!stop.load(std::memory_order_relaxed)) {
       FLC_SetMaxThreads(caps[idx % 6]);
@@ -441,11 +485,12 @@ TEST(OpenMPThreadIsolation, ConcurrentSetMaxThreadsDuringSparseConstruct) {
   });
 
   std::vector<std::thread> workers;
-  for (int w = 0; w < 3; ++w) {
+  for (int w = 0; w < num_workers; ++w) {
     workers.emplace_back([&, w]() {
+      const int worker_nt = (w == 0) ? ClampOmpTeam(2, per_worker_cap) : per_worker_cap;
       for (int iter = 0; iter < 25; ++iter) {
         const std::string params =
-            "device_type=cpu verbosity=-1 min_data_in_leaf=5 num_threads=" + std::to_string(w == 0 ? 8 : 16);
+            "device_type=cpu verbosity=-1 min_data_in_leaf=5 num_threads=" + std::to_string(worker_nt);
         DatasetHandle ds = nullptr;
         if (FLC_DatasetCreateFromMat(X.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
                                      params.c_str(), nullptr, &ds) != 0) {
@@ -456,11 +501,12 @@ TEST(OpenMPThreadIsolation, ConcurrentSetMaxThreadsDuringSparseConstruct) {
           failures.fetch_add(1, std::memory_order_relaxed);
         }
         if (iter % 5 == 0) {
+          const std::string b_params =
+              "device_type=cpu verbosity=-1 objective=regression num_leaves=15 min_data_in_leaf=5 "
+              "force_row_wise=true num_threads=" +
+              std::to_string(worker_nt);
           BoosterHandle b = nullptr;
-          if (FLC_BoosterCreate(ds,
-                                "device_type=cpu verbosity=-1 objective=regression num_leaves=15 min_data_in_leaf=5 "
-                                "force_row_wise=true num_threads=8",
-                                &b) == 0) {
+          if (FLC_BoosterCreate(ds, b_params.c_str(), &b) == 0) {
             int comp = 0, empty = 0;
             if (FLC_BoosterUpdateManyIters(b, 3, 0, &comp, &empty) != 0) {
               failures.fetch_add(1, std::memory_order_relaxed);
@@ -514,10 +560,12 @@ TEST(OpenMPThreadIsolation, RefitManySeparatesPredictAndRefitNumThreads) {
   int comp = 0, empty = 0;
   ASSERT_EQ(0, FLC_BoosterUpdateManyIters(src, 5, 0, &comp, &empty));
 
-  // RefitMany with predict_parameters num_threads=6 vs refit parameters num_threads=1.
+  // RefitMany with predict_parameters num_threads=pred_threads vs refit parameters num_threads=1.
+  const int pred_threads = ClampOmpTeam(6, MaxSafeOmpTeam());
+  const std::string pred_params = "num_threads=" + std::to_string(pred_threads);
   BoosterHandle refitted[2] = {nullptr, nullptr};
   ASSERT_EQ(0, FLC_BoosterRefitManyForMat(src, X.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
-                                          "num_threads=6", ds, train_params, targets.data(), 2, refitted));
+                                          pred_params.c_str(), ds, train_params, targets.data(), 2, refitted));
 
   // Compare target 1 against standalone single-threaded Refit using num_threads=1.
   ASSERT_EQ(0, FLC_DatasetSetField(ds, "label", y2.data(), nrow, C_API_DTYPE_FLOAT32));
@@ -527,7 +575,7 @@ TEST(OpenMPThreadIsolation, RefitManySeparatesPredictAndRefitNumThreads) {
   std::vector<double> leaf_d(static_cast<size_t>(nrow) * 5, 0.0);
   int64_t leaf_len = 0;
   ASSERT_EQ(0, FLC_BoosterPredictForMat(src, X.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1,
-                                        C_API_PREDICT_LEAF_INDEX, 0, -1, "num_threads=6", &leaf_len, leaf_d.data()));
+                                        C_API_PREDICT_LEAF_INDEX, 0, -1, pred_params.c_str(), &leaf_len, leaf_d.data()));
   std::vector<int32_t> leaf_i(static_cast<size_t>(leaf_len));
   for (int64_t i = 0; i < leaf_len; ++i) {
     leaf_i[static_cast<size_t>(i)] = static_cast<int32_t>(leaf_d[static_cast<size_t>(i)]);

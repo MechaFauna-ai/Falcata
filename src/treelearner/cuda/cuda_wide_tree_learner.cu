@@ -720,7 +720,7 @@ void CUDAWideTreeLearner::BuildColumnStorage(const Dataset* train_data,
   if (!streaming_mode_) {
     std::vector<uint8_t> packed(total_bytes, 0u);
     OMP_INIT_EX();
-    #pragma omp parallel for schedule(static)
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int f = 0; f < num_features_; ++f) {
       OMP_LOOP_EX_BEGIN();
       std::memcpy(packed.data() + h_feat_meta_[static_cast<size_t>(f)].col_byte_offset,
