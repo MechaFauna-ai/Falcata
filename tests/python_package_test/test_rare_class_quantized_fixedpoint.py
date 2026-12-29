@@ -1121,3 +1121,29 @@ def test_rare_binary_reset_training_data_monotone_transition(device: str):
         b_ref.update()
 
     assert _model_trees(b_auto) == _model_trees(b_ref)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
+def test_rare_binary_deterministic_all_explicit_except_bins_stays_uncapped(device: str):
+    """When deterministic=true already raises auto quant_bins to 256 and robust_scale/renew_leaf are explicit,
+    no rare-class override fires, so CPU and CUDA must both keep automatic max_delta_step uncapped (0.0)."""
+    X_tr, y_tr, _, _ = _make_rare_binary(seed=240, pos_fraction=0.001, n_train=9600, n_test=100)
+    base = {
+        **_base_params(device),
+        "num_leaves": 1023,
+        "max_depth": 10,
+        "min_data_in_leaf": 1,
+        "learning_rate": 0.1,
+        "deterministic": True,
+        "quant_mode": "fixedpoint",
+        "cuda_plan": "auto,robust_scale:off",
+        "quant_train_renew_leaf": True,
+    }
+    b_auto = _train_model(X_tr, y_tr, base, rounds=25)
+    b_zero = _train_model(X_tr, y_tr, {**base, "max_delta_step": 0.0}, rounds=25)
+    b_cap = _train_model(X_tr, y_tr, {**base, "max_delta_step": 10.0}, rounds=25)
+
+    assert _model_trees(b_auto) == _model_trees(b_zero)
+    assert _model_trees(b_auto) != _model_trees(b_cap)
+    assert _max_abs_tree_leaf(b_cap) <= 1.0 + 1e-9
+    assert _max_abs_tree_leaf(b_auto, skip_tree0=False) > 10.0

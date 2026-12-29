@@ -91,15 +91,6 @@ class CpuGradientDiscretizer {
     if (!config->use_quantized_grad) {
       return eff_bins;
     }
-    if (rare_binary_fixedpoint && config->quant_bins_from_auto && eff_bins < kRareClassQuantBins) {
-      eff_bins = kRareClassQuantBins;
-      if (out_rare_bins_override != nullptr) {
-        *out_rare_bins_override = true;
-      }
-      Log::Info("rare binary class (<=10%% of rows with weight > 0): quant_mode=fixedpoint "
-                "auto-raised quant_bins to %d (set quant_bins explicitly to override).",
-                eff_bins);
-    }
     if (!fixedpoint && config->quant_bins_from_auto) {
       const int64_t depth_leaf_cap = (config->max_depth > 0 && config->max_depth < 31)
                                          ? (1LL << config->max_depth)
@@ -165,6 +156,15 @@ class CpuGradientDiscretizer {
         Log::Info("deterministic=true: quant_bins auto-raised to %d (near-lossless "
                   "fixedpoint resolution for this dataset)", eff_bins);
       }
+    }
+    if (rare_binary_fixedpoint && config->quant_bins_from_auto && eff_bins < kRareClassQuantBins) {
+      eff_bins = kRareClassQuantBins;
+      if (out_rare_bins_override != nullptr) {
+        *out_rare_bins_override = true;
+      }
+      Log::Info("rare binary class (<=10%% of rows with weight > 0): quant_mode=fixedpoint "
+                "auto-raised quant_bins to %d (set quant_bins explicitly to override).",
+                eff_bins);
     }
     if (eff_bins < 2) {
       Log::Fatal("quant_bins=%d is invalid (at least 2 quantization bins are required).", eff_bins);
