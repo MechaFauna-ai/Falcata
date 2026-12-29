@@ -147,7 +147,9 @@ inline void FillRowMultSubsampleCPU(uint8_t* out, const data_size_t num_data,
                                     const uint32_t stream_id) {
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
   for (data_size_t i = 0; i < num_data; ++i) {
-    const RowMultU32x4 r = RowMultPhilox10Host({static_cast<uint32_t>(i), stream_id, 0u, 0u}, seed, 0x9E3779B9u);
+    // Distinct domain tag (0x53554253u, "SUBS") so Subsample draws remain independent of
+    // per-iteration bagging (domain 0u) at iter == 0 even when seeds coincide.
+    const RowMultU32x4 r = RowMultPhilox10Host({static_cast<uint32_t>(i), stream_id, 0u, 0x53554253u}, seed, 0x9E3779B9u);
     out[i] = (RowMultUniformHost(r.x) < fraction) ? 1u : 0u;
   }
 }

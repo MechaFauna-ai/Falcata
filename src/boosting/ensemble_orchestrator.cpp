@@ -253,13 +253,19 @@ std::string BuildMemberOverrideString(const ParamMap& ov_map,
     m.erase("num_iterations");
   }
   const std::string s = std::to_string(static_cast<int32_t>(raw_seed));
+  auto set_default_seed = [&](const char* key) {
+    const auto it = m.find(key);
+    if (it == m.end() || Common::Trim(it->second).empty()) {
+      m[key] = s;
+    }
+  };
   switch (seed_mode) {
     case EnsembleOrchestratorSeedMode::kBatched:
-      m.emplace("bagging_seed", s);
-      m.emplace("extra_seed", s);
-      m.emplace("feature_fraction_seed", s);
+      set_default_seed("bagging_seed");
+      set_default_seed("extra_seed");
+      set_default_seed("feature_fraction_seed");
       if (include_drop_seed) {
-        m.emplace("drop_seed", s);
+        set_default_seed("drop_seed");
       }
       break;
     case EnsembleOrchestratorSeedMode::kMulticlass:
@@ -285,11 +291,25 @@ ParamMap FamilySamplingSeeds(const ParamMap& fam_ov_map) {
   ParamMap seeds;
   for (const char* name : {"bagging_seed", "extra_seed", "feature_fraction_seed"}) {
     const auto it = fam_ov_map.find(name);
-    if (it != fam_ov_map.end()) {
+    if (it != fam_ov_map.end() && !Common::Trim(it->second).empty()) {
       seeds.insert(*it);
     }
   }
   return seeds;
+}
+
+uint32_t ResolveOrchestratorMemberSeed(const ParamMap& fam_ov_map, int64_t raw_seed) {
+  const auto it = fam_ov_map.find("bagging_seed");
+  if (it != fam_ov_map.end()) {
+    const std::string trimmed = Common::Trim(it->second);
+    if (!trimmed.empty()) {
+      int parsed = 0;
+      if (Common::AtoiAndCheck(trimmed.c_str(), &parsed)) {
+        return static_cast<uint32_t>(parsed);
+      }
+    }
+  }
+  return static_cast<uint32_t>(static_cast<uint64_t>(raw_seed) & 0xFFFFFFFFULL);
 }
 
 int BoostCostRank(const std::string& kind) {
@@ -393,6 +413,7 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
       dst.row_param = src.row_param;
       dst.row_stochastic = src.row_stochastic;
       dst.member_seed = src.member_seed;
+      dst.has_member_seed = true;
       dst.max_iterations = src.max_iterations;
       dst.allowed_features = src.allowed_features;
       dst.oof_group = src.oof_group;
@@ -434,6 +455,7 @@ BatchedWaveOutput RunSingleBatchedWave(const Dataset* ds,
     dst.row_param = src.row_param;
     dst.row_stochastic = src.row_stochastic;
     dst.member_seed = src.member_seed;
+    dst.has_member_seed = true;
     dst.max_iterations = src.max_iterations;
     dst.allowed_features = src.allowed_features;
     dst.oof_group = src.oof_group;
@@ -698,7 +720,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
           mi.fold_id = f;
           mi.row_param = fam.row_param;
           mi.row_stochastic = fam.row_stochastic;
-          mi.member_seed = static_cast<uint32_t>(static_cast<uint64_t>(raw_seed) & 0xFFFFFFFFULL);
+          mi.member_seed = ResolveOrchestratorMemberSeed(fam_ov_maps[p], raw_seed);
           mi.max_iterations = rounds;
           mi.allowed_features = fam.allowed_features;
           mi.oof_group = 0;
@@ -784,7 +806,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
         mi.fold_id = f;
         mi.row_param = fam.row_param;
         mi.row_stochastic = fam.row_stochastic;
-        mi.member_seed = static_cast<uint32_t>(static_cast<uint64_t>(raw_seed) & 0xFFFFFFFFULL);
+        mi.member_seed = ResolveOrchestratorMemberSeed(fam_ov_maps[p], raw_seed);
         mi.max_iterations = r_sp;
         if (any_masks) {
           mi.allowed_features = fam.allowed_features.empty() ? ones_mask : fam.allowed_features;
@@ -874,7 +896,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
         mi.fold_id = f;
         mi.row_param = fam.row_param;
         mi.row_stochastic = fam.row_stochastic;
-        mi.member_seed = static_cast<uint32_t>(static_cast<uint64_t>(raw_seed) & 0xFFFFFFFFULL);
+        mi.member_seed = ResolveOrchestratorMemberSeed(fam_ov_maps[p], raw_seed);
         mi.max_iterations = -1;
         mi.allowed_features = fam.allowed_features;
         mi.oof_group = 0;
@@ -952,7 +974,7 @@ SingleRepeatOutput RunSingleRepeatBatched(
       mi.fold_id = f;
       mi.row_param = fam.row_param;
       mi.row_stochastic = fam.row_stochastic;
-      mi.member_seed = static_cast<uint32_t>(static_cast<uint64_t>(raw_seed) & 0xFFFFFFFFULL);
+      mi.member_seed = ResolveOrchestratorMemberSeed(fam_ov_maps[p], raw_seed);
       mi.max_iterations = r_sp;
       if (any_masks) {
         mi.allowed_features = fam.allowed_features.empty() ? ones_mask : fam.allowed_features;

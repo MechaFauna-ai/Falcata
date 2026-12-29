@@ -53,6 +53,7 @@ struct EnsembleMemberSpec {
   double row_param = 1.0;
   bool row_stochastic = true;                      // stochastic Poisson draw when row_policy == kBalancedROS
   uint32_t member_seed = 0;                        // seed for member-level Philox row_mult generation
+  bool has_member_seed = false;                    // true when member_seed was explicitly supplied by caller
   int max_iterations = -1;                         // <= 0 uses global num_iterations
   std::vector<uint8_t> allowed_features;           // optional length num_total_features (1 = allowed, 0 = excluded)
   int oof_group = 0;                               // row index in 2-D OOF output [0..num_oof_groups-1]
@@ -483,6 +484,7 @@ class MultiGPUValidMeanBarrier {
 
     // Dynamic per-iteration BalancedRUS state (when row_policy == kBalancedRUSDynamic).
     bool is_dynamic_rus = false;
+    uint32_t row_mult_seed = 0;  // member's own bagging_seed if its overrides have one, else its member_seed
     int dynamic_rus_seed = 0;  // the member's own bagging_seed if its overrides have one, else its member_seed
     bool rus_pos_is_minority = true;
     float rus_p_maj = 1.0f;

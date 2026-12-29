@@ -59,7 +59,8 @@ struct CpuEnsembleMemberSpec {
   int fold_id = -1;
   double row_param = 1.0;
   bool row_stochastic = true;
-  uint32_t member_seed = 42u;
+  uint32_t member_seed = 0u;
+  bool has_member_seed = false;
   int max_iterations = -1;
   std::vector<uint8_t> allowed_features;
   int oof_group = 0;
@@ -798,6 +799,9 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       const auto bs_it = ov_map.find("bagging_seed");
       overrides_bagging_seed = (bs_it != ov_map.end() && !Common::Trim(bs_it->second).empty());
       for (const auto& kv : ov_map) {
+        if (kv.first == "bagging_seed" && Common::Trim(kv.second).empty()) {
+          continue;
+        }
         if (ClassifyEnsembleOverrideKey(kv.first) == C_API_ENSEMBLE_OVERRIDE_IMMUTABLE) {
           const bool compat_binary_focal =
               (kv.first == "objective" && base_is_bin && detail::IsBinaryObjectiveName(kv.second));
@@ -935,6 +939,11 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       }
     }
     const bool use_base = (base_row_mult != nullptr) && sp.apply_base_row_mult;
+    // Match CUDAEnsembleTrainer: static row policies use supplied member_seed (keeping static row_mult independent of
+    // per-iter bagging_seed), and fall back to config.bagging_seed when member_seeds is nullptr.
+    const uint32_t row_mult_seed = (sp.has_member_seed || (!overrides_bagging_seed && sp.member_seed != 0u))
+                                       ? sp.member_seed
+                                       : static_cast<uint32_t>(st.config.bagging_seed);
     bool is_dynamic_rus = false;
     double dynamic_rus_expected_prior = 0.5;
     switch (sp.row_policy) {
@@ -946,10 +955,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
           Log::Fatal("%s: member %d Subsample fraction must be in (0, 1], got %g", api_name, m, sp.row_param);
         }
         FillRowMultSubsampleCPU(row_mult.data(), num_data, static_cast<float>(sp.row_param),
-                                sp.member_seed, kStreamId);
+                                row_mult_seed, kStreamId);
         break;
       case RowMultPolicy::kBootstrap:
-        FillRowMultBootstrapCPU(row_mult.data(), num_data, sp.member_seed, kStreamId);
+        FillRowMultBootstrapCPU(row_mult.data(), num_data, row_mult_seed, kStreamId);
         break;
       case RowMultPolicy::kFoldMask:
         if (fold_ids == nullptr || sp.fold_id < 0 || sp.fold_id > 255) {
@@ -983,8 +992,8 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         const double ratio = ResolveBalanceRatio(sp.row_param, cc);
         if (rus_dyn) {
           is_dynamic_rus = true;
-          // Match CUDAEnsembleTrainer: member's own bagging_seed override wins, else non-zero member_seed, else config.
-          if (!overrides_bagging_seed && sp.member_seed != 0u) {
+          // Match CUDAEnsembleTrainer: member's own bagging_seed override wins, else supplied member_seed, else config.
+          if (!overrides_bagging_seed && (sp.has_member_seed || sp.member_seed != 0u)) {
             st.config.bagging_seed = static_cast<int>(sp.member_seed);
           }
           const double p_maj = std::min(1.0, (cc.minority() / ratio) / cc.majority());
@@ -1010,11 +1019,11 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
         } else if (rus) {
           const float p_maj = static_cast<float>(std::min(1.0, (cc.minority() / ratio) / cc.majority()));
           FillRowMultBalancedRUSRateCPU(row_mult.data(), labels, num_data, cc.pos_is_minority(), p_maj,
-                                        sp.member_seed, kStreamId);
+                                        row_mult_seed, kStreamId);
         } else {
           const double target_mult = std::min(255.0, std::max(1.0, (cc.majority() * ratio) / cc.minority()));
           FillRowMultBalancedROSMultCPU(row_mult.data(), labels, num_data, cc.pos_is_minority(), target_mult,
-                                        sp.row_stochastic, sp.member_seed, kStreamId);
+                                        sp.row_stochastic, row_mult_seed, kStreamId);
         }
         break;
       }
