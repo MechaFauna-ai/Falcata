@@ -520,19 +520,82 @@ TEST_F(SelectiveDevicePrefixOnCard, DeclinesForcedSplits) {
                         {"auto", std::string("auto") + kOff, "auto,device_levels:off"}, false);
 }
 
-TEST_F(SelectiveDevicePrefixOnCard, ByNodeFallsBackToHost) {
-  for (const std::string objective : {"binary", "multiclass"}) {
+TEST_F(SelectiveDevicePrefixOnCard, ByNodeEngagesDeviceMasksAndMatchesHost) {
+  for (const std::string objective : {"regression", "binary", "multiclass"}) {
     SCOPED_TRACE(objective);
     const Data data = MakeData(objective);
     AssertSameAcrossPlans(data, objective, 63, -1, "feature_fraction_bynode=0.5", 8,
-                          {"auto", std::string("auto") + kOff, "auto,device_levels:off"}, false);
+                          {"auto", std::string("auto") + kOff, "auto,device_levels:off",
+                           "auto,device_bynode_masks:off"},
+                          true);
+    AssertSameAcrossPlans(data, objective, 63, 10, "feature_fraction_bynode=0.5 feature_fraction_bylevel=0.75", 6,
+                          {"auto", std::string("auto") + kOff, "auto,device_levels:off"}, true);
   }
   const Data engage = MakeEngageData("regression");
   const TrainResult on =
-      TrainDiag(engage, Params("regression", 63, -1, "feature_fraction_bynode=0.5") + " cuda_plan=auto", 2);
-  EXPECT_EQ(on.err.find("selective hand-off"), std::string::npos);
-  EXPECT_NE(on.err.find("device_levels: host fallback (bynode_outside_bound)"), std::string::npos);
-  EXPECT_NE(on.err.find("device_tree: fallback (bynode_outside_bound) route=selective_two_sync\n"), std::string::npos);
+      TrainDiag(engage, Params("regression", 63, -1, "feature_fraction_bynode=0.5") + " cuda_plan=auto", 4);
+  EXPECT_NE(on.err.find("[bynode-diag] device masks:"), std::string::npos);
+  EXPECT_EQ(on.err.find("device_levels: host fallback"), std::string::npos);
+  EXPECT_EQ(on.err.find("device_tree: fallback ("), std::string::npos);
+  ASSERT_EQ(on.lines.size(), 4u);
+  for (const TreeLine& line : on.lines) {
+    EXPECT_TRUE(std::holds_alternative<DeviceR3>(line));
+  }
+  const TrainResult off = TrainDiag(
+      engage, Params("regression", 63, -1, "feature_fraction_bynode=0.5") + " cuda_plan=auto,device_bynode_masks:off",
+      2);
+  EXPECT_TRUE(off.lines.empty());
+  EXPECT_EQ(off.err.find("[bynode-diag] device masks:"), std::string::npos);
+  EXPECT_NE(off.err.find("device_levels: host fallback (bynode_host_masks)"), std::string::npos);
+}
+
+TEST_F(SelectiveDevicePrefixOnCard, CategoricalAndCombinedByNodeEngageAndMatchHost) {
+  auto make_cat_data = [](const std::string& objective, int32_t rows = 10000, uint32_t seed = 29) {
+    constexpr int32_t kCats = 4;
+    constexpr int32_t kNums = 10;
+    constexpr int32_t kCols = kCats + kNums;
+    const int cards[kCats] = {8, 33, 65, 120};
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    Data data{rows, kCols, std::vector<float>(static_cast<size_t>(rows) * kCols), {}, std::vector<float>(rows)};
+    for (int32_t r = 0; r < rows; ++r) {
+      double z = 0.0;
+      for (int32_t c = 0; c < kCats; ++c) {
+        const int v = static_cast<int>(rng() % static_cast<uint32_t>(cards[c]));
+        const bool is_nan = uniform(rng) < 0.04;
+        data.x[static_cast<size_t>(r) * kCols + c] = is_nan ? nan : static_cast<float>(v);
+        if (!is_nan) z += 0.4 * std::sin(static_cast<double>(v + c));
+      }
+      for (int32_t c = 0; c < kNums; ++c) {
+        const float v = normal(rng);
+        data.x[static_cast<size_t>(r) * kCols + kCats + c] = v;
+        if (c == 0) z += v;
+        if (c == 1) z += 0.5 * v;
+      }
+      z += 0.3 * normal(rng);
+      if (objective == "multiclass") {
+        data.y[r] = static_cast<float>((z >= -0.8) + (z >= 0.0) + (z >= 0.8));
+      } else if (objective == "binary") {
+        data.y[r] = z > 0.0 ? 1.0f : 0.0f;
+      } else {
+        data.y[r] = static_cast<float>(z);
+      }
+    }
+    return data;
+  };
+  for (const std::string objective : {"regression", "binary", "multiclass"}) {
+    const Data data = make_cat_data(objective);
+    for (const std::string& extra : {
+             std::string("categorical_feature=0,1,2,3 max_cat_to_onehot=1 max_cat_threshold=32"),
+             std::string("categorical_feature=0,1,2,3 max_cat_to_onehot=256"),
+             std::string("categorical_feature=0,1,2,3 feature_fraction_bynode=0.5 max_cat_to_onehot=4"),
+         }) {
+      SCOPED_TRACE(objective + " " + extra);
+      AssertSameAcrossPlans(data, objective, 63, -1, extra, 6);
+    }
+  }
 }
 
 TEST_F(SelectiveDevicePrefixOnCard, TrimmedLevelsMatchHost) {

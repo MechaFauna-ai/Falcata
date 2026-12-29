@@ -69,7 +69,8 @@ struct CUDASelectiveR3State {
   int num_apply;      // records created for selected frontier candidates
   int error;          // 1: a right child past num_leaves - 1, 2: record capacity, 3: more live records than the
                       // budget (rebuild), 4: a NaN gain (parallel kernel: its integer keys would not order it as the
-                      // host), 5: R1 handoff sanity check failed (journal error flag or split count past budget)
+                      // host), 5: R1 handoff sanity check failed (journal error flag or split count past budget),
+                      // 6: categorical split threshold/feature type disagreement
   // parallel R3 only
   int resumes;          // merges that ran best-first from a tie the merge's fixed order resolved differently
   int resume_at;        // the level's first such pop (-1: the merge was exact)
@@ -95,6 +96,7 @@ struct CUDASelectiveR3FinalPack {
   int* leaf_live;                 // [leaf_capacity]
   data_size_t* leaf_num_data;     // [leaf_capacity]
   data_size_t* leaf_data_start;   // [leaf_capacity]
+  uint32_t* cat_inner;            // [budget * cat_inner_stride] (nullptr when no categorical feature)
 };
 
 struct CUDASelectiveR3Config {
@@ -140,6 +142,8 @@ struct CUDASelectiveR3Config {
   data_size_t* rec_data_start = nullptr;  // [record_capacity]
   data_size_t* rec_num_data = nullptr;    // [record_capacity]
   CUDASplitInfo* rec_info = nullptr;      // [record_capacity]
+  const uint32_t* rec_cat_inner = nullptr;  // [record_capacity * cat_inner_stride]
+  int cat_inner_stride = 0;
   int* leaf_live = nullptr;               // [leaf_capacity]: 0=dead, 1=live unsynced, 2=live gap-synced across ping-pong
   int gap_copy_once = 0;                  // 1: skip re-copying leaves already synced across both ping-pong buffers
 };

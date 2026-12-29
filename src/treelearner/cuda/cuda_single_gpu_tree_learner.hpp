@@ -1009,8 +1009,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
    *  rows; device_bynode_active_ until EndDeviceBynode */
   void BeginDeviceBynode();
   void EndDeviceBynode();
-  /*! \brief the masks of the root (level < 0) or of level \p level's children on the side stream, forked off \p stream
-   *  (after the apply); JoinDeviceBynode orders the next level find after them */
+  /*! \brief the root's mask on the side stream, forked off \p stream; JoinDeviceBynode orders the root find after it */
+  void EnqueueDeviceBynodeRootMask(cudaStream_t stream);
+  /*! \brief the masks of level \p level's children (level < 0: read from state->levels_applied - 1 in relaunched
+   *  selective bodies) on the side stream, forked off \p stream (after the apply); JoinDeviceBynode orders the next
+   *  level find after them */
   void EnqueueDeviceBynodeMasks(cudaStream_t stream, const int level, const int max_splits);
   /*! \brief pair chunking: the masks of the children of level \p level's splits [chunk_base, chunk_base + count) on
    *  \p stream itself, ahead of that chunk's find (the chunk's row slots are reused by the next chunk) */
@@ -1058,7 +1061,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
                               int body_levels);
   bool LaunchSelectiveR3BodyGraph(const CUDADeviceLevelConfig& dl_cfg, const CUDASelectiveR3Config& r3_cfg,
                                   int body_levels);
-  bool TrainSelectiveDeviceR3(const CUDADeviceLevelConfig& dl_cfg, int r1_levels_enqueued, int r1_levels_applied,
+  bool TrainSelectiveDeviceR3(CUDADeviceLevelConfig dl_cfg, int r1_levels_enqueued, int r1_levels_applied,
                               int r1_total_splits);
   // the device levels' launches and stream edges (capturable: nothing on the legacy stream, nothing read back);
   // body: a selective tree's relaunched two-level body (num_levels == 2), which starts with the apply of the level
@@ -1763,6 +1766,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   CUDAVector<CUDASplitInfo> cuda_selective_prefix_split_infos_;
   void* pinned_selective_prefix_split_infos_ = nullptr;
   size_t pinned_selective_prefix_split_infos_count_ = 0;
+  // selective trees with categorical features: per-record inner threshold bin snapshots
+  CUDAVector<uint32_t> cuda_selective_prefix_cat_inner_;
+  void* pinned_selective_prefix_cat_inner_ = nullptr;
+  size_t pinned_selective_prefix_cat_inner_count_ = 0;
   bool selective_prefix_logged_ = false;
   /*! \brief selective trees: the relaunched body's flag (mapped pinned, 4 ints) and its device alias; the bodies
    *  relaunched for the current tree and whether its hand-off level was binding */
@@ -1779,6 +1786,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   char* r3_live_device_blob_ = nullptr;
   char* r3_live_par_state_ = nullptr;
   CUDAVector<CUDASplitInfo> r3_live_rec_info_;
+  CUDAVector<uint32_t> r3_live_rec_cat_inner_;
   CUDAVector<data_size_t> r3_live_rec_data_start_;
   CUDAVector<data_size_t> r3_live_rec_num_data_;
   CUDAVector<int> r3_live_leaf_live_;
@@ -1789,6 +1797,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   int* r3_live_flag_device_ = nullptr;
   int r3_live_num_leaves_ = 0;
   int r3_live_record_capacity_ = 0;
+  int r3_live_cat_inner_stride_ = 0;
   int* pinned_device_level_journal_ = nullptr;
   size_t device_level_journal_size_ = 0;
   CUDAVector<CUDAHybridGraphFeatureMeta> cuda_device_level_feature_meta_;
@@ -2046,9 +2055,10 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> host_batch_cat_feats_;
   /*! \brief per entry of the level's tree batch, whether it is categorical (CUDATree::SplitLevel) */
   std::vector<uint8_t> host_level_is_cat_;
-  /*! \brief complete device tree, categorical datasets: the apply descriptor of the level's c-th categorical split
-   *  (CUDADeviceLevelCatConfig::split_index) */
+  /*! \brief complete / selective device tree, categorical datasets: the apply descriptor (and, for selective trees,
+   *  the journal record slot) of the level's c-th categorical split (CUDADeviceLevelCatConfig::{split_index,record_index}) */
   CUDAVector<int> cuda_device_tree_cat_split_index_;
+  CUDAVector<int> cuda_device_tree_cat_record_index_;
   uint32_t* cuda_bitset_inner_;
   size_t cuda_bitset_inner_len_;
   size_t* cuda_block_bitset_len_buffer_;

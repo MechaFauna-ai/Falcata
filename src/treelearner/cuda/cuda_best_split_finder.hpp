@@ -208,6 +208,9 @@ class CUDABestSplitFinder {
    *  leaf-wise tail's FindBestFromAllSplits must not resurrect them. */
   void InvalidateLeafCandidates(const std::vector<int>& leaves);
 
+  /*! \brief maximum number of categorical bin thresholds a single split can record in the per-leaf slab */
+  int max_num_categories_in_split() const { return max_num_categories_in_split_; }
+
   /*! \brief synchronous D2H snapshot of a leaf's categorical split thresholds
    *  (inner bin values) from the per-leaf slab; valid between the leaf's search
    *  readback and the next search that reuses the leaf index */
@@ -849,7 +852,8 @@ class CUDABestSplitFinder {
       key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(
         BucketBlockTasks(MixedBlockOnlyTasks(), warp_find_num_block_tasks_))));
       key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
-      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(level_node_max_tasks_)));
+      key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
+        device_node_table_ != nullptr ? 0 : level_node_max_tasks_)));
       // cuda_plan key device_bynode_masks: the device-drawn table, lists and grid the level finders capture
       key->push_back(static_cast<const void*>(device_node_table_));
       key->push_back(static_cast<const void*>(device_node_tasks_));
@@ -906,7 +910,8 @@ class CUDABestSplitFinder {
       (warp_find_eligible_ ? 1u : 0u) | (warp_find_has_block_tasks_ ? 2u : 0u))));
     key->push_back(reinterpret_cast<const void*>(static_cast<uintptr_t>(num_block_only_used_)));
     key->push_back(static_cast<const void*>(cuda_block_only_task_indices_.RawDataReadOnly()));
-    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(level_node_max_tasks_)));
+    key->push_back(reinterpret_cast<const void*>(static_cast<intptr_t>(
+      device_node_table_ != nullptr ? 0 : level_node_max_tasks_)));
     // cuda_plan key device_bynode_masks: the device-drawn table, lists and grid the level finders capture
     key->push_back(static_cast<const void*>(device_node_table_));
     key->push_back(static_cast<const void*>(device_node_tasks_));

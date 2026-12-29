@@ -238,6 +238,13 @@ struct CUDADeviceLevelCatConfig {
   /*! \brief the learner's categorical bin -> value tables (SetRealThresholdKernel's) */
   const int* bin_to_value;
   const int* bin_offsets;
+  /*! \brief selective trees (bitset_slab == nullptr): per categorical split of the level, the record slot to snapshot
+   *  its inner threshold bins into (cat_inner_journal + record_index[c] * cat_inner_stride), so the host's
+   *  SelectiveFinalize can rebuild the tree's bitsets after later levels overwrite the per-leaf slab */
+  int* record_index;
+  uint32_t* cat_inner_journal;
+  int cat_inner_stride;
+  int padding_cat_journal_;
 };
 
 /*! \brief whether a complete tree's categorical record of record_splits splits at these bitset strides keeps its word
@@ -446,7 +453,8 @@ inline size_t DeviceBynodeSharedBytes(const int num_features) {
 /*! \brief the root's mask and task list (leaf 0) under root_key, which also becomes generation 0's key of leaf 0 */
 void LaunchDeviceBynodeRootMask(const CUDADeviceBynodeConfig& config, const uint64_t root_key, cudaStream_t stream);
 /*! \brief the masks and task lists of both children of every split level \p level applied (state->live_pairs of them,
- *  after the apply wrote the descriptors), one block per child: splits [chunk_base, chunk_base + max_splits) */
+ *  after the apply wrote the descriptors), one block per child: splits [chunk_base, chunk_base + max_splits).
+ *  level < 0 reads the applied level from state->levels_applied - 1 (relaunched selective R1/R3 bodies). */
 void LaunchDeviceBynodeLevelMasks(const CUDADeviceBynodeConfig& config, const CUDADeviceLevelState* state,
                                   const CUDAHybridApplyDescriptor* apply_descs, const int level, const int max_splits,
                                   const int chunk_base, cudaStream_t stream);

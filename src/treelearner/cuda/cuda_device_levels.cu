@@ -187,7 +187,7 @@ __device__ __forceinline__ void DeviceBynodeDrawNode(const CUDADeviceBynodeConfi
   const int N = sample[0];
   const int K = sample[1];
   const int mode = sample[2];
-  const int* candidate_inner = sample + 5 + depth * cfg.depth_stride;
+  const int* candidate_inner = sample + 5 + static_cast<size_t>(depth) * static_cast<size_t>(cfg.depth_stride);
   const int words = (N + 31) >> 5;
   for (int w = tid; w < words; w += nt) {
     uint32_t bits = 0;
@@ -281,14 +281,15 @@ __global__ void DeviceBynodeLevelMasksKernel(const CUDADeviceBynodeConfig cfg, c
   const CUDAHybridApplyDescriptor& a = apply_descs[k];
   const int left = a.left_leaf_index;
   const int leaf = blockIdx.y == 0 ? left : a.right_leaf_index;
+  const int eff_level = level >= 0 ? level : (st->levels_applied - 1);
   // CUDASingleGPUTreeLearner::BynodeKeySplit
-  const uint64_t parent = cfg.keys[static_cast<size_t>(level & 1) * cfg.num_slots + left];
+  const uint64_t parent = cfg.keys[static_cast<size_t>(eff_level & 1) * cfg.num_slots + left];
   const uint64_t key = DeviceBynodeMixKey(parent ^ (blockIdx.y == 0 ? 0x6A09E667F3BCC908ULL : 0xBB67AE8584CAA73BULL));
   if (threadIdx.x == 0) {
-    cfg.keys[static_cast<size_t>((level + 1) & 1) * cfg.num_slots + leaf] = key;
+    cfg.keys[static_cast<size_t>((eff_level + 1) & 1) * cfg.num_slots + leaf] = key;
   }
   DeviceBynodeDrawNode(cfg, key, leaf, cfg.table != nullptr ? 1 + 2 * static_cast<int>(blockIdx.x) +
-                                                                  static_cast<int>(blockIdx.y) : leaf, level + 1);
+                                                                  static_cast<int>(blockIdx.y) : leaf, eff_level + 1);
 }
 
 }  // anonymous namespace
@@ -343,7 +344,8 @@ void LaunchDeviceLevelSelect(const CUDADeviceLevelConfig& config, const int leve
         PdlLevelChainEnabled(), kFn, dim3(1),
         dim3(ClampDeviceLevelThreads(kFn, std::min(req_threads, kDeviceLevelIndirectWideSelectThreads))),
         0, stream, cfg_device, level);
-    } else if (config.whole_tree || leaves > 2 * kDeviceLevelMaxPairs || max_splits > kDeviceLevelMaxPairs) {
+    } else if (config.whole_tree || config.cat.infos != nullptr || leaves > 2 * kDeviceLevelMaxPairs ||
+               max_splits > kDeviceLevelMaxPairs) {
       constexpr auto kFn = DeviceLevelSelectIndirectKernel<kDeviceTreeSharedSplits>;
       LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
                              0, stream, cfg_device, level);
@@ -368,7 +370,8 @@ void LaunchDeviceLevelSelect(const CUDADeviceLevelConfig& config, const int leve
     constexpr auto kFn = DeviceLevelSelectKernel<kDeviceTreeSharedSplits, true>;
     LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
                            0, stream, config, level);
-  } else if (config.whole_tree || leaves > 2 * kDeviceLevelMaxPairs || max_splits > kDeviceLevelMaxPairs) {
+  } else if (config.whole_tree || config.cat.infos != nullptr || leaves > 2 * kDeviceLevelMaxPairs ||
+             max_splits > kDeviceLevelMaxPairs) {
     constexpr auto kFn = DeviceLevelSelectKernel<kDeviceTreeSharedSplits>;
     LaunchLevelChainKernel(PdlLevelChainEnabled(), kFn, dim3(1), dim3(ClampDeviceLevelThreads(kFn, req_threads)),
                            0, stream, config, level);
