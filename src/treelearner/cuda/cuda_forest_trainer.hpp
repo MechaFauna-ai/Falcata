@@ -17,6 +17,7 @@
 
 #include "../col_sampler.hpp"
 #include "cuda_single_gpu_tree_learner.hpp"
+#include "cuda_small_tree_batch_grower.hpp"
 
 namespace Falcata {
 
@@ -47,8 +48,17 @@ class CUDAForestTrainer {
 
   /*! \brief main_learner: the booster's learner (slot 0); nullptr unless it is the single-GPU CUDA learner */
   CUDAForestTrainer(const Config* config, const Dataset* train_data, bool is_constant_hessian,
-                    bool boosting_on_gpu, TreeLearner* main_learner);
+                    bool boosting_on_gpu, TreeLearner* main_learner, bool allow_small_batch = false);
   ~CUDAForestTrainer();
+
+  /*! \brief Whether the trainer is using the one-launch small-tree batched GPU grower */
+  bool using_small_batch() const { return small_grower_ != nullptr; }
+
+  /*! \brief Whether small-batch mode was enabled at construction */
+  bool allow_small_batch() const { return allow_small_batch_; }
+
+  /*! \brief Current maximum trees per GPU launch in small-batch mode */
+  int small_batch_cap() const { return small_batch_cap_; }
 
   /*! \brief Whether learner is the single-GPU CUDA learner the trainer drives */
   static bool Supports(TreeLearner* learner);
@@ -99,6 +109,9 @@ class CUDAForestTrainer {
   const Dataset* train_data_;
   bool is_constant_hessian_;
   bool boosting_on_gpu_;
+  bool allow_small_batch_ = false;
+  int small_batch_cap_ = CUDASmallTreeBatchGrower::kMaxBatchTrees;
+  std::unique_ptr<CUDASmallTreeBatchGrower> small_grower_;
   /*! \brief slot learners, slot 0 the booster's */
   std::vector<CUDASingleGPUTreeLearner*> slots_;
   /*! \brief the learners of slots 1.. */

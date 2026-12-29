@@ -133,7 +133,9 @@ class RF : public GBDT {
     GBDT::ResetConfig(config);
     #ifdef USE_CUDA
     if (forest_trainer_ != nullptr) {
-      if (ForestGrowthUsable()) {
+      const bool allow_small =
+          !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
+      if (ForestGrowthUsable() && forest_trainer_->allow_small_batch() == allow_small) {
         forest_trainer_->ResetConfig(config_.get());
       } else {
         forest_trainer_.reset();
@@ -944,7 +946,7 @@ class RF : public GBDT {
         if (use_breiman) {
           ApplyBreimanBinaryRFLeaves(learner, new_tree.get(), cur_tree_id, nullptr, round.bag_cnt, grown_slot);
         } else {
-          if (round.bag_cnt > 0 && train_data_->num_features() > 0) {
+          if (round.slots[cur_tree_id] >= 0 && round.bag_cnt > 0 && train_data_->num_features() > 0) {
             learner->RenewTreeOutputForClass(cur_tree_id, new_tree.get(), objective_function_, residual_getter,
               num_data_, nullptr, round.bag_cnt, renew_score);
           }
@@ -968,15 +970,20 @@ class RF : public GBDT {
         } else {
           FlushDeferredTrainTrees();
           MultiplyScore(cur_tree_id, num_averaged);
-          // GBDT::UpdateScore with the tree's own learner and bag
-          train_score_updater_->AddScore(learner, new_tree.get(), cur_tree_id);
-          if (round.bag != nullptr && num_data_ - round.bag_cnt > 0) {
-            // The out-of-bag traversal reads the packed per-tree column view when one is in force, taking it for this
-            // tree's own view. Here it is the view of the last tree the group grew, which under feature_fraction
-            // leaves this tree's columns null (illegal memory access): score against the original columns instead.
+          if (round.slots[cur_tree_id] >= 0) {
+            // GBDT::UpdateScore with the tree's own learner and bag
+            train_score_updater_->AddScore(learner, new_tree.get(), cur_tree_id);
+            if (round.bag != nullptr && num_data_ - round.bag_cnt > 0) {
+              // The out-of-bag traversal reads the packed per-tree column view when one is in force, taking it for this
+              // tree's own view. Here it is the view of the last tree the group grew, which under feature_fraction
+              // leaves this tree's columns null (illegal memory access): score against the original columns instead.
+              RestoreTrainOriginalColumnView();
+              train_score_updater_->AddScore(new_tree.get(), round.bag + round.bag_cnt, num_data_ - round.bag_cnt,
+                                             cur_tree_id);
+            }
+          } else {
             RestoreTrainOriginalColumnView();
-            train_score_updater_->AddScore(new_tree.get(), round.bag + round.bag_cnt, num_data_ - round.bag_cnt,
-                                           cur_tree_id);
+            train_score_updater_->AddScore(new_tree.get(), cur_tree_id);
           }
           for (auto& score_updater : valid_score_updater_) {
             score_updater->AddScore(new_tree.get(), cur_tree_id);
@@ -1035,10 +1042,20 @@ class RF : public GBDT {
     }
     rounds = std::max(1, std::min(rounds, config_->num_iterations - iter_));
     if (forest_trainer_ == nullptr) {
+      const bool allow_small =
+          !IsBreimanBinaryRF() && (objective_function_ == nullptr || !objective_function_->IsRenewTreeOutput());
       forest_trainer_.reset(new CUDAForestTrainer(config_.get(), train_data_, is_constant_hessian_, boosting_on_gpu_,
-                                                  tree_learner_.get()));
+                                                  tree_learner_.get(), allow_small));
     }
-    if (forest_trainer_->memory_low() && per_round > 0) {
+    const bool using_small = forest_trainer_->using_small_batch();
+    if (using_small && plan.forest_group == 0 && !error_feedback && per_round > 0) {
+      int max_batch_rounds = std::max(1, forest_trainer_->small_batch_cap() / per_round);
+      if (early_stopping_round_ > 0) {
+        max_batch_rounds = std::min(max_batch_rounds, std::max(1, early_stopping_round_));
+      }
+      rounds = std::max(1, std::min(max_batch_rounds, config_->num_iterations - iter_));
+    }
+    if (!using_small && forest_trainer_->memory_low() && per_round > 0) {
       // the last group left the device below the trainer's reserve: half the rounds per group, and the slots beyond
       // them freed (the model does not depend on the group size)
       const int fewer = std::max(1, std::min(rounds, forest_trainer_->num_slots() / per_round) / 2);
@@ -1052,7 +1069,7 @@ class RF : public GBDT {
       return false;
     }
     if (per_round > 0) {
-      if (auto_size && slots / per_round < rounds) {
+      if (!using_small && auto_size && slots / per_round < rounds) {
         forest_auto_rounds_ = slots / per_round;  // the memory bound: settle on what fits
         forest_auto_settled_ = true;
       }
@@ -1087,8 +1104,9 @@ class RF : public GBDT {
       for (int k = 0; k < per_round; ++k) {
         const int c = trained[k];
         const size_t offset = static_cast<size_t>(c) * num_data_;
-        round.slots[c] = r * per_round + k;
-        jobs.push_back({round.slots[c], round.bag, round.bag_cnt, gradients_pointer_ + offset,
+        const int slot_id = using_small ? -1 : (r * per_round + k);
+        round.slots[c] = slot_id;
+        jobs.push_back({slot_id, round.bag, round.bag_cnt, gradients_pointer_ + offset,
                         hessians_pointer_ + offset, c});
       }
       forest_rounds_.push_back(std::move(round));
@@ -1101,15 +1119,18 @@ class RF : public GBDT {
       // no round of a failed group may be popped (its trees are missing): drop them and rewind the counters and the
       // sampler, so a caller that catches the error and trains on gets the sequential trees
       ResetForest(true);
-      // a group that ran out of device memory with more slots than one round needs is grown again once, on one
-      // round's slots (the others freed): the trees do not depend on the group size
-      if (!forest_oom_retried_ && per_round > 0 && forest_trainer_->num_slots() > per_round &&
+      // a group that ran out of device memory with more slots than one round needs is grown again once, on a
+      // smaller batch: the trees do not depend on the group size
+      const bool can_shrink = using_small ? (forest_trainer_->small_batch_cap() > 1)
+                                          : (forest_trainer_->num_slots() > per_round);
+      if (!forest_oom_retried_ && per_round > 0 && can_shrink &&
           std::string(error.what()).find("out of memory") != std::string::npos) {
         forest_oom_retried_ = true;
-        Log::Warning("rf: a group of %d trees ran out of device memory; growing %d tree(s) per group from here on",
-                     static_cast<int>(jobs.size()), per_round);
+        const int shrunk = using_small ? std::max(1, forest_trainer_->small_batch_cap() / 2) : per_round;
+        Log::Warning("rf: a group of %d trees ran out of device memory; growing at most %d tree(s) per batch from here on",
+                     static_cast<int>(jobs.size()), shrunk);
         SynchronizeCUDADevice(__FILE__, __LINE__);
-        forest_trainer_->DropSlots(per_round);
+        forest_trainer_->DropSlots(shrunk);
         forest_auto_rounds_ = 1;
         forest_auto_settled_ = true;
         return GrowForestGroup();
@@ -1121,7 +1142,7 @@ class RF : public GBDT {
     }
     const double group_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - group_start).count();
-    if (auto_size) {
+    if (!using_small && auto_size) {
       ForestAutoSize(rounds, per_round, static_cast<int>(jobs.size()), group_ms);
     }
     if (FalcataDebug().diag) {
@@ -1130,8 +1151,8 @@ class RF : public GBDT {
       fprintf(stderr, "[forest-diag] rounds %d..%d: %d trees on %d slots in %.1f ms (%d first trees), %.0f MiB free%s, "
               "mode %s\n", iter_, iter_ + rounds - 1, static_cast<int>(jobs.size()), forest_trainer_->num_slots(),
               group_ms, forest_trainer_->last_first_trees(), free_bytes / 1048576.0,
-              auto_size ? (forest_auto_settled_ ? ", auto size settled" : ", auto size growing") : "",
-              forest_trainer_->last_solo() ? "single job (non-slot)" : "slots");
+              (!using_small && auto_size) ? (forest_auto_settled_ ? ", auto size settled" : ", auto size growing") : "",
+              using_small ? "small_batch" : (forest_trainer_->last_solo() ? "single job (non-slot)" : "slots"));
     }
     size_t next = 0;
     for (ForestRound& round : forest_rounds_) {

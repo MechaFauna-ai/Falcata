@@ -977,6 +977,7 @@ set(
       src/treelearner/cuda/cuda_ensemble_trainer.cpp
       src/treelearner/cuda/cuda_ensemble_trainer.cu
       src/treelearner/cuda/cuda_forest_trainer.cpp
+      src/treelearner/cuda/cuda_small_tree_batch_grower.cu
       src/treelearner/cuda/cuda_multiclass_trainer.cpp
       src/treelearner/cuda/cuda_histogram_constructor.cpp
       src/treelearner/cuda/cuda_leaf_splits.cpp
@@ -1656,6 +1657,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_learner_destructors.cpp
         tests/cpp_tests/test_cuda_multi_target_index.cpp
         tests/cpp_tests/test_cuda_regression_objectives_chunk256.cpp
+        tests/cpp_tests/test_cuda_small_tree_batch.cpp
         tests/cpp_tests/test_cuda_random_advance.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_query_bounds.cpp
         tests/cpp_tests/test_cuda_rank_xendcg_parity.cu
