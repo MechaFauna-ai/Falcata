@@ -1125,6 +1125,7 @@ void GBDT::ValidateLeafValueDimensions() {
 bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // use serialized string to restore this object
   models_.clear();
+  monotone_constraints_.clear();  // the header of an unconstrained model has none
   loaded_objective_.reset();
   objective_function_ = nullptr;
   cat_ctr_pool_.reset();

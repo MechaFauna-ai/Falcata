@@ -1,0 +1,111 @@
+"""Training goes on when monotone_constraints are those that the existing trees were trained with.
+
+With missing values, the methods intermediate and advanced can build trees that break the constraint. Continuing from
+them, a parameter schedule and a refit must work; only a changed or new constraint is checked against the trees.
+"""
+
+import os
+
+import numpy as np
+import pytest
+
+import falcata as flc
+from falcata.basic import FalcataError
+
+DEVICES = [
+    "cpu",
+    pytest.param("cuda", marks=pytest.mark.skipif(os.environ.get("TASK") != "cuda", reason="needs CUDA")),
+]
+CONSTRAINTS = [1, -1, 0, 0]
+CONFLICT = "violates monotone_constraints"
+
+
+@pytest.fixture(scope="module")
+def data():
+    rng = np.random.RandomState(0)
+    X = rng.randn(3000, 4)
+    y = X[:, 0] - X[:, 1] + np.sin(2 * X[:, 2]) + 0.5 * rng.randn(3000)
+    X[rng.rand(3000, 4) < 0.05] = np.nan
+    return X, y
+
+
+def _params(device, method="intermediate", constraints=CONSTRAINTS):
+    params = {"objective": "regression", "verbosity": -1, "num_threads": 2, "device_type": device}
+    if constraints is not None:
+        params.update(monotone_constraints=constraints, monotone_constraints_method=method)
+    return params
+
+
+def _train(params, data, rounds=30, **kwargs):
+    return flc.train(params, flc.Dataset(*data), rounds, **kwargs)
+
+
+def _assert_trees_break_the_constraints(booster):
+    """Setting anew the constraints that the booster was trained with is refused."""
+    copy = flc.Booster(model_str=booster.model_to_string())
+    copy.reset_parameter({"monotone_constraints": [0] * len(CONSTRAINTS)})
+    with pytest.raises(FalcataError, match=CONFLICT):
+        copy.reset_parameter({"monotone_constraints": CONSTRAINTS})
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("method", ["intermediate", "advanced"])
+def test_unchanged_constraints_are_not_refused(method, device, data):
+    params = _params(device, method)
+    first = _train(params, data)
+    if device == "cpu":
+        _assert_trees_break_the_constraints(first)  # otherwise this test shows nothing
+    schedule = flc.reset_parameter(learning_rate=lambda i: 0.1 * 0.99**i)
+
+    assert _train(params, data, 5, init_model=first).num_trees() == 35
+    assert _train(params, data, 5, init_model=flc.Booster(model_str=first.model_to_string())).num_trees() == 35
+    assert _train(params, data, callbacks=[schedule]).num_trees() == 30
+    history = flc.cv(params, flc.Dataset(*data), 30, nfold=2, stratified=False, callbacks=[schedule])
+    assert len(history["valid l2-mean"]) == 30
+    refitted = first.refit(*data)
+    assert refitted.num_trees() == 30
+    assert _train(params, data, 5, init_model=refitted).num_trees() == 35
+    live = _train(params, data, keep_training_booster=True)
+    live.reset_parameter({"lambda_l2": 1.0})
+    live.update()
+    assert live.num_trees() == 31
+    assert live.dump_model()["monotone_constraints"] == CONSTRAINTS
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_changed_constraints_are_still_refused(device, data):
+    first = _train(_params(device), data)
+    # one entry flipped, the other unchanged
+    with pytest.raises(FalcataError, match=r"violates monotone_constraints\[1\] = 1"):
+        _train(_params(device, constraints=[1, 1, 0, 0]), data, 5, init_model=first)
+    # one entry added to unchanged ones
+    with pytest.raises(FalcataError, match=r"violates monotone_constraints\[2\] = 1"):
+        _train(_params(device, constraints=[1, -1, 1, 0]), data, 5, init_model=first)
+    live = _train(_params(device), data, keep_training_booster=True)
+    with pytest.raises(FalcataError, match=r"violates monotone_constraints\[0\] = -1"):
+        live.reset_parameter({"monotone_constraints": [-1, -1, 0, 0]})
+    assert live.dump_model()["monotone_constraints"] == CONSTRAINTS
+    # constraints for a model that was trained without any
+    free = _train(_params(device, constraints=None), data)
+    with pytest.raises(FalcataError, match=CONFLICT):
+        _train(_params(device, constraints=[-1, 0, 0, 0]), data, 5, init_model=free)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_continuing_from_trees_that_break_an_unchanged_constraint_warns(device, data, capfd):
+    params = {**_params(device), "verbosity": 0}
+    message = "which the existing model was trained with"
+    falling = _train(_params(device, constraints=[-1, 0, 0, 0]), (data[0], -data[1]), 5)
+    # a header that does not fit the trees, as 1.4.0 wrote it after a reset of the constraints
+    header = "monotone_constraints=-1 0 0 0"
+    text = falling.model_to_string()
+    assert header in text
+    stale = flc.Booster(model_str=text.replace(header, "monotone_constraints=1 -1 0 0"))
+    capfd.readouterr()
+    assert _train(params, data, 5, init_model=stale).num_trees() == 10
+    captured = capfd.readouterr()
+    assert (captured.out + captured.err).count(message) == 1
+    # a parameter schedule does not repeat it
+    _train(params, data, 5, callbacks=[flc.reset_parameter(learning_rate=[0.1] * 5)])
+    captured = capfd.readouterr()
+    assert message not in captured.out + captured.err

@@ -457,7 +457,7 @@ def test_1352_loaded_model_preserves_monotone_on_unrelated_reset_and_checks_cat_
 
 
 def test_1352_advanced_monotone_non_separated_and_large_bias_and_edited_leaf() -> None:
-    """Overlap check accepts valid non-separated monotone trees and rejects large-bias or edited-leaf violations."""
+    """Overlap check accepts valid non-separated monotone trees and rejects large-bias or edited-leaf violations of a new constraint."""
     # 1. Valid non-separated advanced monotone tree: (0,0)->0, (0,1)->7, (1,0)->2, (1,1)->12.
     X = np.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]] * 40)
     y = np.array([0.0, 7.0, 2.0, 12.0] * 40)
@@ -496,7 +496,7 @@ def test_1352_advanced_monotone_non_separated_and_large_bias_and_edited_leaf() -
             init_model=old_bias,
         )
 
-    # 3. Editing a leaf output to break monotonicity must be caught on continuation even with matching metadata.
+    # 3. An edited leaf that breaks monotonicity is caught when the constraint is set, but not when it is unchanged.
     x_ed = np.repeat([0.0, 1.0], 100)[:, None]
     y_ed = x_ed[:, 0]
     pe = {
@@ -509,6 +509,8 @@ def test_1352_advanced_monotone_non_separated_and_large_bias_and_edited_leaf() -
     }
     b_ed = flc.train(pe, flc.Dataset(x_ed, y_ed, params=pe), 1)
     b_ed.set_leaf_output(0, 0, 10.0)
+    assert flc.train(pe, flc.Dataset(x_ed, y_ed, params=pe), 1, init_model=b_ed).num_trees() == 2
+    b_ed.reset_parameter({"monotone_constraints": [0]})
     with pytest.raises(FalcataError, match="violates monotone_constraints"):
         flc.train(pe, flc.Dataset(x_ed, y_ed, params=pe), 1, init_model=b_ed)
 
