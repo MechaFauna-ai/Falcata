@@ -925,7 +925,7 @@ See [Comparing Two Sets of Predictions](../guides/advanced-features.md#28-compar
 
 ---
 
-## Many Small Models & Bioinformatics
+## Many Small Models and Bioinformatics
 
 ### `falcata.fit_many`, `FitManyBinnedMatrix` & `FitManyResult`
 
@@ -1030,7 +1030,7 @@ Both modules train with `fit_many`.
 
 `falcata.grn` infers which regulators drive which genes. `grnboost2(expression_data, ...)`, `genie3(expression_data, ...)` and `diy(expression_data, regressor_type=..., ...)` take the arguments of arboreto and return a `pandas.DataFrame` with the columns `TF`, `target` and `importance`. `region_to_gene(region_data, gene_data, ...)` scores regions for each gene, as SCENIC+ does. Give `region_coords` and `gene_coords` to use only the regions near a gene, or `region_masks` to choose them yourself; without them every region is a candidate for every gene.
 
-`falcata.irf` finds features that act together, with iterative random forests. `irf.irf(X, y, *, task="binary", ...)` returns an `IRFResult` with `interactions`, `feature_importances_`, `predict(X)` and `to_records()`. `irf.IterativeRandomForest` is the estimator form, and `irf.export_decision_paths` and `irf.generalized_rit` are the single steps.
+`falcata.irf` finds features that act together, with iterative random forests. `irf.irf(X, y, *, task="binary", ...)` returns an `IRFResult` with `interactions` (a list of `InteractionResult`), `feature_importances_`, `predict(X)` and `to_records()`. `irf.IterativeRandomForest` is the estimator form, and `irf.export_decision_paths` (returning `DecisionPaths`) and `irf.generalized_rit` are the single steps.
 
 ```python
 import numpy as np
@@ -1133,6 +1133,7 @@ Requires `falcata[plotting]` (`matplotlib` and, for tree graphs, `graphviz`):
 | --- | --- |
 | `set_pickle_format(fmt)` / `get_pickle_format()` | Select `"falb"` (default) or `"text"` payload format for `pickle` serialization of `Booster`s. |
 | `get_version_info()` | Return a provenance dict (`version`, `version_source`, `version_file`, `library_path`) for the imported package (`__version__` falls back to `"unknown"` when no version file is available). |
+| `strict_params` *(config parameter)* | Pass `"strict_params": True` in `params` (or estimator kwargs) to turn unrecognized parameter names into an error instead of a warning. |
 | `register_logger(logger, info_method_name="info", warning_method_name="warning")` | Route Falcata C++ log messages into a Python logger (such as `logging.getLogger(...)`). |
 | `Sequence` | Abstract base class (`__getitem__`, `__len__`, `batch_size`) for streaming chunked data into `Dataset`. |
 | `FalcataError` *(in `falcata.basic`)* | Base exception raised for native library errors. |

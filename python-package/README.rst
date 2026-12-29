@@ -1,16 +1,18 @@
 Falcata
 =======
 
-CUDA-native gradient boosted decision trees, random forests, diverse-tree
-AutoML ensembles, and lossless forest compression for NVIDIA GPUs.
+GPU-native gradient boosted decision trees, random forests, and diverse-tree
+AutoML ensembles for NVIDIA CUDA and Apple Silicon Metal GPUs, plus lossless
+forest compression for CPU and CUDA.
 
 *Falcataria moluccana* — the falcata — is one of the fastest-growing trees on
 earth. This one grows them faster too.
 
-Falcata is a CUDA-native library for gradient boosted decision trees, random
-forests (``boosting="rf"``), and pure-tree / hybrid tabular AutoML
-(``DiverseEnsemble``): a leaf-wise learner whose training loop was rebuilt
-around batched, level-parallel GPU kernels rather than one split at a time.
+Falcata is a GPU-native library (NVIDIA CUDA and Apple Silicon Metal) for
+gradient boosted decision trees, random forests (``boosting="rf"``), and
+pure-tree / hybrid tabular AutoML (``DiverseEnsemble``): a leaf-wise learner
+whose training loop was rebuilt around batched, level-parallel GPU kernels
+rather than one split at a time.
 
 Full documentation is hosted at `docs.mechafauna.ai/Falcata <https://docs.mechafauna.ai/Falcata/>`_.
 See the `MechaFauna blog <https://mechafauna.ai/blog>`_ for architecture and
@@ -51,6 +53,24 @@ What makes it fast
   from the data and parameters (``cuda_plan=auto``), bit-identical except where
   documented (``robust_scale``, ``nonquant_deterministic``,
   ``nonquant_hist_cost``), and individually overridable.
+- **Single-node multi-GPU scaling (Linux only)** — set ``num_gpu=N``
+  (``tree_learner="serial"`` for row-split NCCL or ``tree_learner="feature"``
+  for in-process feature-parallel) to scale across 1–8 NVIDIA GPUs on Linux
+  with near-complete single-GPU CUDA feature parity (see ``MULTI_GPU.md`` for
+  the remaining single-GPU-only exceptions; Windows CUDA builds are single-GPU
+  only, and macOS uses single-GPU Apple Silicon Metal). On 200M × 64F, 8× RTX
+  PRO 6000 PCIe scales **8.21×** (no NVLink required) and 8× H100 SXM NVLink
+  scales **6.76×**, both with measured ``pred_head_max_diff = 0.0``.
+- **Native Apple Silicon Metal GPU backend** — on M1–M5+ Macs
+  (``device_type="metal"`` / ``device="metal"``), runs single-command-buffer
+  device trees, quantized and full-precision integer histograms, concurrent
+  multiclass and Random Forests, oblivious / vector-leaf / sparse / 1–2-bit /
+  ultra-wide ``p >> n`` trees, batched ensembles and CV, standalone estimators
+  (``FalcataRandomForest*``, ``FalcataExtraTrees*``, ``RandomSurvivalForest``,
+  ``IsolationForest``, ``CausalForest``, ``EBMRegressor`` / ``EBMClassifier``,
+  ``CatSetForest``, ``NeuralTabularModel``, ``fit_many``, Tomek Links), Metal
+  TreeSHAP, and zero-copy ``MTLBuffer`` inference directly in Unified Memory
+  with zero Xcode IDE or offline shader toolchain needed.
 - **Native GPU inference & lossless forest compression** — ``Booster.predict()``
   scores dense rows on the GPU with zero extra dependencies, with fast pairwise
   summation (default on CUDA, ~1e-13 rounding vs CPU) and ``deterministic=True``
@@ -73,17 +93,25 @@ What makes it fast
   budgeting, plus 2-stage GPU successive halving, native C++/CUDA TabM-mini
   neural zoo, multi-scale ``RFFKernelModel`` v2, and L2 residual stacking in
   ``preset="max"``.
-- **Broad tabular ML & zero-dependency export** — first-class imbalanced
-  learning (``row_mult`` RUS/ROS, Tomek Links, Focal/ASL/LDAM, tail binning,
-  Elkan prior recalibration), GPU ``IsolationForest``, ``survival_aft`` /
-  ``survival_cox`` & ``RandomSurvivalForest``, ``CausalForest`` /
-  ``UpliftForest``, glass-box ``EBMRegressor`` / ``EBMClassifier`` (GA2M),
-  ``CatSetForest``, ``ConformalRegressor`` / ``ConformalClassifier``,
-  probabilistic uncertainty (``distributional``, PGBM, ``IBUGRegressor``,
-  ``multi_quantile``, virtual ensembles), ``fairgbm``, era splitting/objectives
-  & feature-neutral boosting, Nesterov AGB, and zero-dependency native C++
-  exporters for **ONNX**, **Treelite v4/v5 JSON / ``to_treelite``**, **PMML
-  4.4**, and synthesisable **FPGA Verilog RTL** (``export_fpga``).
+- **Broad tabular ML, bioinformatics & zero-dependency export** — first-class
+  imbalanced learning (``row_mult`` RUS/ROS, Tomek Links, Focal/ASL/LDAM, tail
+  binning, Elkan prior recalibration), GPU ``IsolationForest``,
+  ``survival_aft`` / ``survival_cox`` & ``RandomSurvivalForest``,
+  ``CausalForest`` / ``UpliftForest``, glass-box ``EBMRegressor`` /
+  ``EBMClassifier`` (GA2M), ``CatSetForest``, ``ConformalRegressor`` /
+  ``ConformalClassifier``, probabilistic uncertainty (``distributional``, PGBM,
+  ``IBUGRegressor``, ``multi_quantile``, virtual ensembles), ``fairgbm``, era
+  splitting/objectives & feature-neutral boosting, Nesterov AGB,
+  ``feature_fraction_bylevel``, ``ordinal_cdf`` & ``negative_binomial``,
+  scikit-learn-parity ``FalcataRandomForest*`` / ``FalcataExtraTrees*`` &
+  ``falcata.ranger``, native ``fit_many`` & bioinformatics modules
+  (``falcata.grn`` GRNBoost2/GENIE3, ``falcata.select`` Boruta/Altmann/Vita,
+  ``falcata.irf``, ``falcata.impute`` MissForest, ``falcata.multilabel``,
+  ultra-wide ``p >> n``, zero-expansion PLINK ``.bed``/``.pgen`` & 1/2-bit
+  packed-bit readers, ``gbm_step``, ``partial_dependence``,
+  ``shap_explanation``, ``refit_many``, ``strict_params``), and zero-dependency
+  native C++ exporters for **ONNX**, **Treelite v4/v5 JSON / ``to_treelite``**,
+  **PMML 4.4**, and synthesisable **FPGA Verilog RTL** (``export_fpga``).
 
 Every training optimization is enforced by a local GPU regression-gate suite
 (496-cell config × shape lattice: 148 md5-fingerprinted, 345 plan-flip
@@ -121,12 +149,20 @@ There is a CPU build, though it is not what this library is for:
 
     pip install falcata --config-settings=cmake.define.USE_CUDA=OFF
 
-Multi-GPU training (``num_gpu > 1``) is enabled by default on Linux — source
-builds use the vendored NCCL header and load ``libnccl.so.2`` at runtime, so no
-build-time NCCL headers are needed. At runtime, install ``libnccl.so.2`` via
-``pip install "falcata[multigpu]"``, an NCCL 2.x wheel (e.g.
-``nvidia-nccl-cu13``), system ``libnccl2``, or
-``conda install -c conda-forge nccl``.
+Multi-GPU training (``num_gpu > 1``) is **Linux only** and enabled by default
+on Linux — both the prebuilt wheel and source builds load ``libnccl.so.2`` at
+runtime via ``dlopen`` (no build-time NCCL headers are needed). At runtime,
+install ``libnccl.so.2`` via ``pip install "falcata[multigpu]"``, an NCCL 2.x
+wheel (e.g. ``nvidia-nccl-cu13``), system ``libnccl2``, or
+``conda install -c conda-forge nccl``. Windows CUDA builds are single-GPU only.
+
+On **Apple Silicon macOS (M1 or newer)**, CMake enables the native Metal GPU
+backend (``USE_METAL=ON``) by default with AppleClang (only macOS Command Line
+Tools and Homebrew ``cmake``/``libomp``/``ninja`` are required; Intel Macs are
+not supported). Select Metal with ``device_type="metal"`` for training and
+``device="metal"`` (or omit ``device`` for automatic CPU/Metal routing) for
+inference. Linux ARM64 source builds also support CPU and CUDA (including
+Jetson Orin ``sm_87`` and Jetson Thor ``sm_110``).
 
 Falcata installs under its own name only, so it coexists with stock LightGBM in
 one environment; ``import lightgbm`` keeps resolving to LightGBM.
@@ -163,10 +199,14 @@ Falcata began as a fork of LightGBM and deliberately stays interoperable at the
 data boundaries:
 
 - **Models** with scalar leaves (without Falcata-specific extensions such as
-  vector leaves, multiclass RF ``class_share``, per-node sparse-oblique splits,
-  or embedded feature pools) written by Falcata load in stock LightGBM (and
-  vice versa) with bit-identical predictions, asserted by a production deploy
-  gate.
+  vector leaves, linear leaves, multiclass RF ``class_share``, per-node
+  sparse-oblique splits, embedded feature pools, or objectives LightGBM lacks)
+  written by Falcata load in stock LightGBM (and vice versa) with bit-identical
+  predictions. ``Booster.to_lightgbm()`` returns a ``lightgbm.Booster`` (and
+  refuses incompatible extensions), and ``sys.modules["lightgbm"] = falcata``
+  works with tools such as Optuna and MLflow (for MLflow autologging, pass
+  ``log_models=False`` and log models separately — see
+  `Using Falcata with Other Tools <https://docs.mechafauna.ai/Falcata/guides/other-tools/>`_).
 - **Binary datasets** (``.dataset``) interchange in both directions.
 - **Parameter names** are unchanged; Falcata's additions (``quant_mode``,
   ``cuda_precision``, ``cuda_plan``) are new names upstream simply ignores.

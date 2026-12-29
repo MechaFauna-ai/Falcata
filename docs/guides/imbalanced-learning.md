@@ -82,7 +82,7 @@ booster.set_row_mult(None)       # clear and restore all rows
 !!! note "Zero Leakage, Scope & Composing with Per-Iteration Bagging"
     - Excluded rows (`row_mult[i] == 0`) are omitted from `boost_from_average` and replaced with active-row fill values prior to quantized gradient min/max reduction, so held-out or dropped rows never leak into initial scores or quantization scales.
     - When `bagging_fraction < 1.0` and `bagging_freq > 0` are also configured alongside `row_mult`, Falcata composes the static `row_mult` with each iteration's bagging draw on the fly (`effective_mult[i] = bag_keep[i] ? row_mult[i] : 0`).
-    - `row_mult` is supported on CUDA (single- and multi-GPU) and CPU learners with `data_sample_strategy="bagging"`. Objectives that renew leaf outputs from raw residuals (`regression_l1`, `quantile`, `mape`) support `{0, 1}` masks (e.g. CV folds, RUS, Tomek links) and reject multiplicities `> 1`.
+    - `row_mult` is supported on CUDA (single- and multi-GPU), Apple Silicon Metal, and CPU learners with `data_sample_strategy="bagging"`. Objectives that renew leaf outputs from raw residuals (`regression_l1`, `quantile`, `mape`) support `{0, 1}` masks (e.g. CV folds, RUS, Tomek links) and reject multiplicities `> 1`.
 
 ---
 

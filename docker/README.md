@@ -4,7 +4,7 @@ This directory contains `Dockerfile`s to make it easy to build and run Falcata v
 
 Note that these images build the CPU-only library. Falcata's CUDA backend is
 not yet packaged as an image; build it from source per the
-[installation guide](../docs/Installation-Guide.rst).
+[installation guide](../docs/getting-started/installation.md).
 
 ## Installing Docker
 
