@@ -1537,6 +1537,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
 
   double BoostFromScoreWithOffset(int class_id, const double* offset,
                                   const uint8_t* row_mult) const override {
+    SyncInitialDispersion();  // the machines add up gradients of the same loss below
     double c = RegressionPoissonLoss::BoostFromScoreWithOffset(class_id, offset, row_mult);
     if (offset == nullptr || num_data_ <= 0) {
       return c;

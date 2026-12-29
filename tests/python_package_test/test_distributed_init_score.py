@@ -125,6 +125,7 @@ _COUNT_PARAMS = {
     "gamma_offset": {"objective": "gamma"},
     "tweedie_offset": {"objective": "tweedie"},
     "negbin_offset": {"objective": "negative_binomial"},
+    "negbin_dispersion_offset": {"objective": "negative_binomial", "negbin_estimate_dispersion": True},
     "negbin_dispersion": {"objective": "negative_binomial", "negbin_estimate_dispersion": True},
     "negbin_dispersion_late": {"objective": "negative_binomial", "negbin_estimate_dispersion": False},
     "negbin_dispersion_batches": {
