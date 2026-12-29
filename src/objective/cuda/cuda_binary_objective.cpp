@@ -49,12 +49,69 @@ void CUDABinaryLogloss::Init(const Metadata& metadata, data_size_t num_data) {
   // order-free exact accumulators for the init score's label and weight sums
   cuda_init_exact_sums_.Resize(2);
   cuda_init_pos_count_.Resize(1);
-  if (label_weights_[0] != 1.0f || label_weights_[1] != 1.0f) {
+  nccl_init_weights_synced_ = false;
+  SyncCUDALabelWeights();
+}
+
+void CUDABinaryLogloss::SyncCUDALabelWeights() const {
+  if (label_weights_[0] != 1.0 || label_weights_[1] != 1.0) {
     cuda_label_weights_.Resize(2);
     CopyFromHostToCUDADevice<double>(cuda_label_weights_.RawData(), label_weights_, 2, __FILE__, __LINE__);
   } else {
     cuda_label_weights_.Clear();
   }
+}
+
+void CUDABinaryLogloss::RestoreInitLabelWeightsCUDA() const {
+  RestoreInitLabelWeights();
+  SyncCUDALabelWeights();
+}
+
+void CUDABinaryLogloss::ApplyCountedLabelWeightsCUDA(int64_t cnt_positive, int64_t cnt_negative,
+                                                     bool is_full_init, const void* owner, uint64_t version) const {
+  ApplyCountedLabelWeights(cnt_positive, cnt_negative, is_full_init, owner, version);
+  if (is_full_init && nccl_communicator_ != nullptr) {
+    nccl_init_weights_synced_ = true;
+  }
+  SyncCUDALabelWeights();
+}
+
+void CUDABinaryLogloss::UpdateRowMult(const uint8_t* host_row_mult,
+                                      const uint8_t* cuda_row_mult,
+                                      const void* owner,
+                                      uint64_t version) const {
+  if (!is_unbalance_) {
+    return;
+  }
+  const bool is_unmasked = (host_row_mult == nullptr && cuda_row_mult == nullptr);
+  if (is_unmasked && (nccl_communicator_ == nullptr || nccl_init_weights_synced_)) {
+    if (!rm_is_full_dataset_) {
+      RestoreInitLabelWeightsCUDA();
+    }
+    return;
+  }
+  if (!is_unmasked && owner != nullptr && !rm_is_full_dataset_ &&
+      last_rm_owner_ == owner && last_rm_version_ == version) {
+    return;
+  }
+  int64_t cnt_positive = 0;
+  int64_t cnt_negative = 0;
+  if (cuda_label_ != nullptr && (cuda_row_mult != nullptr || host_row_mult == nullptr)) {
+    LaunchCountActivePosNegKernel(cuda_row_mult, &cnt_positive, &cnt_negative);
+  } else {
+    CountPosNegWithRowMult(host_row_mult, &cnt_positive, &cnt_negative);
+    if (nccl_communicator_ != nullptr) {
+      cnt_positive = NCCLAllReduce<int64_t>(cnt_positive, ncclInt64, ncclSum, nccl_communicator_);
+      cnt_negative = NCCLAllReduce<int64_t>(cnt_negative, ncclInt64, ncclSum, nccl_communicator_);
+    }
+  }
+  if (Network::num_machines() > 1) {
+    std::vector<int64_t> counts = {cnt_positive, cnt_negative};
+    counts = Network::GlobalSum(&counts);
+    cnt_positive = counts[0];
+    cnt_negative = counts[1];
+  }
+  ApplyCountedLabelWeightsCUDA(cnt_positive, cnt_negative, /*is_full_init=*/is_unmasked, owner, version);
 }
 
 CUDACrossEntropy::CUDACrossEntropy(const Config& config) : CUDAObjectiveInterface<CrossEntropy>(config) {}

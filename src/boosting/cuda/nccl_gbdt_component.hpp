@@ -156,6 +156,9 @@ class NCCLGBDTComponent: public NCCLInfo {
             cox_obj->InitGlobalTimeGrid(train_data->metadata(), train_data->num_data(),
                                         data_start_index_, num_data_in_gpu_);
           }
+          // Synchronize full-dataset is_unbalance weights globally across data-parallel shards so
+          // initial weights match set_row_mult(None) and single-GPU training.
+          objective_function_->UpdateRowMult(nullptr, nullptr);
         }
       } else {
         objective_function_->Init(dataset_->metadata(), dataset_->num_data());
@@ -372,6 +375,11 @@ class NCCLGBDTComponent: public NCCLInfo {
         auto vcfg = MakeSaltedViewConfig(base_config, i);
         auto vlearner = std::unique_ptr<CUDASingleGPUTreeLearner>(
             new CUDASingleGPUTreeLearner(vcfg.get(), boosting_on_gpu_));
+        vlearner->SetLabelMetadata(global_metadata_);
+        if (has_row_mult_) {
+          vlearner->SetQuantRareClassRowMult(host_row_mult_.data(), num_data_in_gpu_);
+          vlearner->SetQuantGlobalActiveRows(global_active_rows_, global_binary_imbalanced_);
+        }
         if (fp_state_ == nullptr) {
           vlearner->SetNCCLInfo(nccl_communicator_, nccl_gpu_rank_, local_gpu_rank_, gpu_device_id_, global_num_data_);
           vlearner->SetGlobalDataStartIndex(data_start_index_);
@@ -546,23 +554,30 @@ class NCCLGBDTComponent: public NCCLInfo {
   CUDAScoreUpdater* nesterov_f_prev_train() { return nesterov_f_prev_train_.get(); }
   const score_t* nesterov_raw_grad() const { return nesterov_raw_grad_.RawDataReadOnly(); }
 
-  data_size_t SetRowMult(const uint8_t* local_row_mult) {
+  data_size_t SetRowMult(const uint8_t* local_row_mult, const data_size_t global_active_rows = -1,
+                         const int8_t global_binary_imbalanced = -1) {
     if (local_row_mult == nullptr) {
       has_row_mult_ = false;
       row_mult_has_gt1_ = false;
       row_mult_first_active_ = 0;
+      global_active_rows_ = -1;
+      global_binary_imbalanced_ = -1;
       host_row_mult_.clear();
       host_row_mult_eff_.clear();
       cuda_row_mult_.Clear();
       cuda_row_mult_eff_.Clear();
       if (objective_function_ != nullptr) {
         objective_function_->InvalidateConstHessCache();
+        objective_function_->UpdateRowMult(nullptr, nullptr);
       }
+      PropagateQuantRowMultToLearners(nullptr, 0, -1, -1);
       return num_data_in_gpu_;
     }
     has_row_mult_ = true;
     row_mult_has_gt1_ = false;
     row_mult_first_active_ = 0;
+    global_active_rows_ = global_active_rows;
+    global_binary_imbalanced_ = global_binary_imbalanced;
     host_row_mult_.assign(local_row_mult, local_row_mult + num_data_in_gpu_);
     host_row_mult_eff_.clear();
     data_size_t active = 0;
@@ -586,8 +601,37 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
     if (objective_function_ != nullptr) {
       objective_function_->InvalidateConstHessCache();
+      objective_function_->UpdateRowMult(host_row_mult_.data(), cuda_row_mult_.RawDataReadOnly());
     }
+    PropagateQuantRowMultToLearners(host_row_mult_.data(), num_data_in_gpu_,
+                                    global_active_rows_, global_binary_imbalanced_);
     return active;
+  }
+
+  void PropagateQuantRowMultToLearners(const uint8_t* host_rm, const data_size_t len,
+                                       const data_size_t global_active_rows,
+                                       const int8_t global_binary_imbalanced) {
+    if (tree_learner_ != nullptr) {
+      tree_learner_->SetQuantGlobalActiveRows(global_active_rows, global_binary_imbalanced);
+      tree_learner_->SetQuantRareClassRowMult(host_rm, len);
+    }
+    for (auto& vl : view_tree_learners_) {
+      if (vl != nullptr) {
+        vl->SetQuantGlobalActiveRows(global_active_rows, global_binary_imbalanced);
+        vl->SetQuantRareClassRowMult(host_rm, len);
+      }
+    }
+  }
+
+  void SyncObjectiveRowMultForRefit(const bool use_full_dataset) {
+    if (objective_function_ == nullptr) {
+      return;
+    }
+    if (use_full_dataset || !has_row_mult_) {
+      objective_function_->UpdateRowMult(nullptr, nullptr);
+    } else {
+      objective_function_->UpdateRowMult(host_row_mult_.data(), cuda_row_mult_.RawDataReadOnly());
+    }
   }
 
   void SetEffectiveRowMult(const std::vector<uint8_t>& eff_mult, const data_size_t first_active) {
@@ -737,7 +781,8 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
   }
 
-  void ResetObjective(const Config* config, const Dataset* global_train_data, const bool feature_parallel) {
+  void ResetObjective(const Config* config, const Dataset* global_train_data, const bool feature_parallel,
+                      const bool sync_nccl_weights = true) {
     if (config->objective == std::string("none") || config->objective == std::string("custom")) {
       objective_function_.reset(nullptr);
       return;
@@ -766,6 +811,13 @@ class NCCLGBDTComponent: public NCCLInfo {
       }
       if (prev_obj != nullptr) {
         objective_function_->TransferStateFrom(prev_obj.get());
+      }
+      if (sync_nccl_weights) {
+        if (has_row_mult_) {
+          objective_function_->UpdateRowMult(host_row_mult_.data(), cuda_row_mult_.RawDataReadOnly());
+        } else if (!feature_parallel) {
+          objective_function_->UpdateRowMult(nullptr, nullptr);
+        }
       }
     }
   }
@@ -933,6 +985,8 @@ class NCCLGBDTComponent: public NCCLInfo {
   CUDAVector<score_t> cuda_row_mult_fill_scratch_;
   std::vector<uint8_t> host_row_mult_;
   std::vector<uint8_t> host_row_mult_eff_;
+  data_size_t global_active_rows_ = -1;
+  int8_t global_binary_imbalanced_ = -1;
   bool has_row_mult_ = false;
   bool row_mult_has_gt1_ = false;
   bool hessian_modified_in_place_ = false;

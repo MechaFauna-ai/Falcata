@@ -170,7 +170,7 @@ class RF : public GBDT {
       Log::Fatal("Cannot change row_mult on boosting=rf after trees have already been trained");
     }
     GBDT::SetRowMult(row_mult, num_data);
-    breiman_stats_cached_ = false;
+    InvalidateConstClassCache();
     ResetForest(true);
     Boosting();
   }
@@ -199,7 +199,7 @@ class RF : public GBDT {
     SyncTrainScore();
     if (need_reboost) {
       ResetForest();
-      breiman_stats_cached_ = false;
+      InvalidateConstClassCache();
     }
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
     if (train_data_changed && iter_ + num_init_iteration_ > 0) {
@@ -222,6 +222,8 @@ class RF : public GBDT {
     if (objective_function_ == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
+    InvalidateRFConstClassCache();
+    SyncObjectiveRowMult();
     const Config* active_config = ActiveResetConfig();
     const int num_outputs = NumOutputPerIteration();
     init_scores_.resize(num_outputs, 0.0);
@@ -442,7 +444,7 @@ class RF : public GBDT {
         // of its trees, so every round's tree carries the class's constant: a 0-output tree
         // after the first round pulled the average toward 0 (an absent class's probability
         // grew with num_iterations).
-        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        new_tree->AsConstantTree(RFConstClassScore(cur_tree_id), num_data_);
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
@@ -977,7 +979,7 @@ class RF : public GBDT {
         }
       } else {
         // As TrainOneIter: every round carries the absent/constant class's constant so the forest average does not drift.
-        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        new_tree->AsConstantTree(RFConstClassScore(cur_tree_id), num_data_);
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
@@ -1300,7 +1302,7 @@ class RF : public GBDT {
           MultiplyScore(cur_tree_id, 1.0 / (num_averaged + 1));
         }
       } else {
-        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        new_tree->AsConstantTree(RFConstClassScore(cur_tree_id), num_data_);
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
@@ -1573,6 +1575,41 @@ class RF : public GBDT {
   mutable double breiman_w_pos_ = 1.0;
   mutable double breiman_prior_ = 0.5;
   mutable bool breiman_const_class_ = false;
+  mutable std::vector<double> rf_const_class_scores_;
+  mutable std::vector<uint8_t> rf_const_class_valid_;
+
+  void InvalidateRFConstClassCache() const {
+    rf_const_class_scores_.clear();
+    rf_const_class_valid_.clear();
+  }
+
+  void InvalidateConstClassCache() override {
+    InvalidateRFConstClassCache();
+    breiman_stats_cached_ = false;
+  }
+
+  double RFConstClassScore(int class_id) const {
+    if (objective_function_ == nullptr) {
+      return 0.0;
+    }
+    if (class_id >= 0) {
+      const size_t idx = static_cast<size_t>(class_id);
+      if (idx >= rf_const_class_valid_.size()) {
+        rf_const_class_scores_.resize(idx + 1, 0.0);
+        rf_const_class_valid_.resize(idx + 1, 0u);
+      }
+      if (!rf_const_class_valid_[idx]) {
+        rf_const_class_scores_[idx] = ComputeAutomaticInitialScore(class_id);
+        rf_const_class_valid_[idx] = 1u;
+      }
+      return rf_const_class_scores_[idx];
+    }
+    return ComputeAutomaticInitialScore(class_id);
+  }
+
+  double ConstantClassScore(int class_id) const override {
+    return RFConstClassScore(class_id);
+  }
 
  protected:
   double RefitTreeBias(int tree_id) const override {
@@ -1583,19 +1620,24 @@ class RF : public GBDT {
   }
 
   bool ApplyRefitTreePostProcess(const Tree* old_tree, Tree* new_tree, int tree_id) override {
-    if (!IsBreimanBinaryRF() || new_tree == nullptr || new_tree->num_leaves() <= 0) {
+    if (new_tree == nullptr || new_tree->num_leaves() <= 0) {
       return false;
     }
-    EnsureBreimanStats();
-    const double d = config_->refit_decay_rate;
-    const bool const_class =
-        breiman_const_class_ ||
+    const bool skipped_class =
         (tree_id >= 0 && static_cast<size_t>(tree_id) < class_need_train_.size() && !class_need_train_[tree_id]);
+    const bool breiman = IsBreimanBinaryRF();
+    if (!breiman && !skipped_class) {
+      return false;
+    }
+    if (breiman) {
+      EnsureBreimanStats();
+    }
+    const double d = config_->refit_decay_rate;
+    const bool const_class = skipped_class || (breiman && breiman_const_class_);
     if (const_class) {
-      // Mirror RF::TrainOneIter constant-class handling: a single-class dataset carries BoostFromScore
-      // rather than the Breiman probability clamp.
-      const double const_val =
-          (objective_function_ != nullptr) ? objective_function_->BoostFromScore(tree_id) : 0.0;
+      // Mirror RF::TrainOneIter constant-class handling: an absent or single-class output carries
+      // its active-row constant score across refit rather than fitting a step on stale gradients.
+      const double const_val = RFConstClassScore(tree_id);
       for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
         new_tree->SetLeafOutput(leaf, d * old_tree->LeafOutput(leaf) + (1.0 - d) * const_val);
       }

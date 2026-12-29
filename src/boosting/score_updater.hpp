@@ -102,17 +102,32 @@ class ScoreUpdater {
     }
   }
 
-  /*! \brief Compute sum_i gradients[i] * (this->score[i] - prev_f[i]) for O'Donoghue-Candes restart. */
-  virtual double NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients) const {
+  /*! \brief Compute sum_i m_i * gradients[i] * (this->score[i] - prev_f[i]) for O'Donoghue-Candes restart.
+   *         When row_mult != nullptr, rows with m_i == 0 are skipped and active rows are weighted by m_i. */
+  virtual double NesterovGradDot(const ScoreUpdater& prev_f,
+                                 const score_t* gradients,
+                                 const uint8_t* row_mult = nullptr) const {
     const int64_t total_size = static_cast<int64_t>(score_.size());
     CHECK_EQ(prev_f.score_.size(), score_.size());
     CHECK_NOTNULL(gradients);
     const double* cf = score_.data();
     const double* pf = prev_f.score_.data();
     double dot = 0.0;
+    if (row_mult == nullptr) {
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(+:dot) if (total_size >= 1024)
-    for (int64_t i = 0; i < total_size; ++i) {
-      dot += static_cast<double>(gradients[i]) * (cf[i] - pf[i]);
+      for (int64_t i = 0; i < total_size; ++i) {
+        dot += static_cast<double>(gradients[i]) * (cf[i] - pf[i]);
+      }
+    } else if (num_data_ > 0) {
+      const int64_t n = static_cast<int64_t>(num_data_);
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) reduction(+:dot) if (total_size >= 1024)
+      for (int64_t i = 0; i < total_size; ++i) {
+        const uint8_t m = row_mult[i % n];
+        if (m == 0u) {
+          continue;
+        }
+        dot += static_cast<double>(m) * static_cast<double>(gradients[i]) * (cf[i] - pf[i]);
+      }
     }
     return dot;
   }

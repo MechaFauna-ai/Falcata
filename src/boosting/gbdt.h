@@ -1861,6 +1861,12 @@ class GBDT : public GBDTBase {
   /*! \brief Optional post-refit score adjustment once all iterations have been refitted (e.g. RF score averaging). */
   virtual void FinalizeRefitTrees(int /*num_iterations*/) {}
   double ComputeAutomaticInitialScore(int class_id) const;
+  virtual double ConstantClassScore(int class_id) const { return ComputeAutomaticInitialScore(class_id); }
+  virtual void InvalidateConstClassCache() {}
+  static uint64_t NextRowMultVersion();
+  void SyncObjectiveRowMult(bool allow_cuda_row_mult = true) const;
+  uint64_t row_mult_version_ = 0;
+  bool in_gbdt_refit_ = false;
   void CheckResetObliviousHessians(const Dataset* train_data) const;
   static void ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,
                                          const Dataset* data, const char* what);
