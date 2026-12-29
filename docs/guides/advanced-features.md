@@ -72,7 +72,7 @@ Differences from scikit-learn's extra-trees:
 - **Sample weights** always weight the split score and the leaves. With `bootstrap=True`, scikit-learn 1.9 and later use them as drawing probabilities instead. A weight below roughly 1e-9 of the largest counts as that much.
 - **`random_state=None`** is a fixed seed, as in the other Falcata estimators.
 - **Not available:** `criterion` (Gini and squared error only), `max_leaf_nodes`, `min_impurity_decrease`, `ccp_alpha`, `monotonic_cst`, `oob_score`, `warm_start`, `class_weight="balanced_subsample"` and targets with several outputs. With `bootstrap=True`, `oob_predictions_` and `oob_prediction_error_` are always set.
-- Prediction, the bootstrap draw and out-of-bag results run on the CPU for all devices ([#1289](https://github.com/MechaFauna-ai/Falcata/issues/1289)). On Apple Silicon, `device="metal"` trains `geurts` extra-trees natively on the GPU (up to 512 classes), and `device="auto"` routes to Metal above the GPU crossover (`n_classes <= 8` and `n * n_trees >= 15M` for `n >= 65536` or `>= 20M`).
+- With `device="cuda"`, row sampling, tree growth, out-of-bag predictions and permutation/local importances, and prediction (`predict`, `predict_proba`, `apply`, `predict_quantiles`, and jackknife/infjack SEs) all run natively on the GPU. On Apple Silicon, `device="metal"` trains `geurts` extra-trees natively on the GPU (up to 512 classes), and `device="auto"` routes to Metal above the GPU crossover (`n_classes <= 8` and `n * n_trees >= 15M` for `n >= 65536` or `>= 20M`).
 
 `FalcataRandomForestClassifier` and `FalcataRandomForestRegressor` replace `sklearn.ensemble.RandomForest*` in the same way. They differ from scikit-learn's in this:
 

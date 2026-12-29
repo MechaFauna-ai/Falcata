@@ -19,6 +19,7 @@
 
 #include "../geurts_math.hpp"
 #include "cuda_ranger_buffer.hpp"
+#include "cuda_ranger_device_ops.hpp"
 
 // Level-wise CUDA grower of split_rule=geurts. A node is handled by one team of threads (one block): 32 threads for
 // small nodes, 256 for the rest. The team sums the node, tries its candidate features one after the other, and
@@ -609,7 +610,19 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
   g.feistel_bits = RFComputeFeistelBits(input.n_features);
 
   std::vector<uint16_t> inbag_all;
-  if (data.sampled) inbag_all.assign(n * static_cast<size_t>(n_trees), 0u);
+  if (data.sampled && params.keep_inbag != 0) inbag_all.assign(n * static_cast<size_t>(n_trees), 0u);
+  RangerRowSamplerCUDA row_sampler;
+  CudaBuf<int32_t> d_root_len;
+  if (data.sampled) {
+    RangerFitInput draw_in = input;
+    draw_in.case_weights = data.draw_weight.data();
+    RangerParams draw_p = params;
+    draw_p.sample_fraction = data.sample_fraction;
+    row_sampler.Init(draw_in, draw_p, n_trees);
+    d_inbag.Alloc(static_cast<size_t>(batch) * n);
+    d_root_len.Alloc(static_cast<size_t>(batch));
+    g.inbag = d_inbag.ptr;
+  }
   std::vector<std::vector<double>> importance(static_cast<size_t>(n_trees),
                                               std::vector<double>(static_cast<size_t>(input.n_features), 0.0));
 
@@ -649,24 +662,11 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
     std::vector<int32_t> n_rows_of(static_cast<size_t>(slots), static_cast<int32_t>(data.pool.size()));
     std::vector<int64_t> min_weight(static_cast<size_t>(slots), data.sampled ? 1 : GeurtsMinWeight(data, data.pool, {}));
     if (data.sampled) {
-      std::vector<uint16_t> h_inbag(static_cast<size_t>(slots) * n);
-      std::vector<int32_t> h_rows(static_cast<size_t>(slots) * n, 0);
-      #pragma omp parallel for num_threads(data.n_threads) schedule(static)
-      for (int32_t s = 0; s < slots; ++s) {
-        std::vector<uint16_t> inbag;
-        std::vector<int32_t> rows;
-        SampleGeurtsRows(input, params, data, t0 + s, &inbag, &rows);
-        min_weight[s] = GeurtsMinWeight(data, rows, inbag);
-        n_rows_of[s] = static_cast<int32_t>(rows.size());
-        std::copy(inbag.begin(), inbag.end(), h_inbag.begin() + static_cast<size_t>(s) * n);
-        std::copy(rows.begin(), rows.end(), h_rows.begin() + static_cast<size_t>(s) * n);
-        for (size_t r = 0; r < n; ++r) {
-          inbag_all[r * static_cast<size_t>(n_trees) + static_cast<size_t>(t0 + s)] = inbag[r];
-        }
-      }
-      d_inbag.Upload(h_inbag.data(), h_inbag.size());
-      d_rows.Upload(h_rows.data(), h_rows.size());
-      g.inbag = d_inbag.ptr;
+      row_sampler.SampleBatch(
+          t0, slots, d_inbag.ptr, d_rows.ptr, d_root_len.ptr, &n_rows_of,
+          params.keep_inbag != 0 ? inbag_all.data() : nullptr, n_trees, data.n_threads);
+      row_sampler.ComputeGeurtsMinWeightBatch(
+          slots, d_inbag.ptr, d_q_weight.ptr, static_cast<int64_t>(data.unit), data.min_weight_fraction, &min_weight);
     } else {
       for (int32_t s = 0; s < slots; ++s) {
         RF_CUDA_CHECK(cudaMemcpyAsync(d_rows.ptr + static_cast<size_t>(s) * n, d_pool.ptr,
@@ -818,7 +818,44 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
     }
   }
 
-  FinishGeurtsModel(input, params, data, importance, std::move(inbag_all), model.get());
+  // Free grower device buffers before OOB/permutation evaluation so peak VRAM stays bounded.
+  d_bins.Free();
+  d_value_offsets.Free();
+  d_bin_lo.Free();
+  d_bin_hi.Free();
+  d_q_target.Free();
+  d_q_rest.Free();
+  d_q_weight.Free();
+  d_cls.Free();
+  d_rows.Free();
+  d_rows_tmp.Free();
+  d_order.Free();
+  d_inbag.Free();
+  d_nodes.Free();
+  d_scored.Free();
+  d_out.Free();
+  d_out_cls.Free();
+  d_const_cur.Free();
+  d_const_next.Free();
+  d_cnt_cur.Free();
+  d_cnt_next.Free();
+  d_parent_info.Free();
+  d_root_len.Free();
+
+  bool oob_done_on_gpu = false;
+  if (data.sampled) {
+    row_sampler.ReleaseScratch();
+    ComputeOOBAndPermImportanceCUDA(input, params, nullptr, d_y.ptr, row_sampler.inbag_bits_tm(), model.get());
+    oob_done_on_gpu = true;
+  } else if (params.holdout != 0) {
+    CudaBuf<uint32_t> d_holdout_bits;
+    BuildPoolInbagBitsCUDA(d_pool.ptr, static_cast<int32_t>(data.pool.size()), input.n_rows, n_trees, &d_holdout_bits);
+    d_pool.Free();
+    ComputeOOBAndPermImportanceCUDA(input, params, nullptr, d_y.ptr, d_holdout_bits.ptr, model.get());
+    oob_done_on_gpu = true;
+  }
+
+  FinishGeurtsModel(input, params, data, importance, std::move(inbag_all), model.get(), oob_done_on_gpu);
   return model;
 }
 

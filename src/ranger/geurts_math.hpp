@@ -173,7 +173,8 @@ int64_t GeurtsMinWeight(const GeurtsData& data, const std::vector<int32_t>& rows
 // Importances (sum over trees, in tree order, of data-unit gains), OOB predictions and in-bag counts.
 void FinishGeurtsModel(const RangerFitInput& input, const RangerParams& params, const GeurtsData& data,
                        const std::vector<std::vector<double>>& tree_importance,
-                       std::vector<uint16_t>&& inbag_all, RangerForestModel* model);
+                       std::vector<uint16_t>&& inbag_all, RangerForestModel* model,
+                       bool oob_already_computed = false);
 
 }  // namespace ranger_detail
 }  // namespace Falcata

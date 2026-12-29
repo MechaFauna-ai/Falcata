@@ -24,6 +24,7 @@
 #include "../ranger_internal.hpp"
 #include "../ranger_math.hpp"
 #include "cuda_ranger_buffer.hpp"
+#include "cuda_ranger_device_ops.hpp"
 
 namespace Falcata {
 namespace {
@@ -3088,7 +3089,12 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   model->is_categorical = binned.is_categorical;
   model->trees.resize(static_cast<size_t>(T));
 
-  std::vector<uint16_t> inbag_all(static_cast<size_t>(n) * static_cast<size_t>(T), 0u);
+  std::vector<uint16_t> inbag_all;
+  if (params.keep_inbag != 0) {
+    inbag_all.assign(static_cast<size_t>(n) * static_cast<size_t>(T), 0u);
+  }
+  ranger_detail::RangerRowSamplerCUDA row_sampler;
+  row_sampler.Init(input, params, T);
   std::vector<double> imp_real(static_cast<size_t>(P), 0.0);
   std::vector<double> imp_shadow(static_cast<size_t>(P), 0.0);
   std::vector<std::vector<double>> tree_imp;  // the normalized importances of scikit-learn need them per tree
@@ -3165,9 +3171,6 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
     if (sklearn_rules) d_max_width.Alloc(1);
   }
 
-  std::vector<uint16_t> h_inbag_batch;
-  std::vector<int32_t> h_row_idx_batch;
-
   auto add_node = [&](RangerTree* tree) -> int32_t {
     const int32_t id = static_cast<int32_t>(tree->left_child.size());
     tree->left_child.push_back(-1);
@@ -3185,34 +3188,20 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
 
   for (int32_t t0 = 0; t0 < T; t0 += batch_size) {
     const int32_t B = std::min<int32_t>(batch_size, T - t0);
-    h_inbag_batch.assign(static_cast<size_t>(B) * static_cast<size_t>(n), 0u);
-    h_row_idx_batch.assign(static_cast<size_t>(B) * static_cast<size_t>(n), 0);
+    const size_t batch_elems = static_cast<size_t>(B) * static_cast<size_t>(n);
+
+    d_inbag.Alloc(batch_elems);
+    d_row_idx.Alloc(batch_elems);
+    d_row_tmp.Alloc(batch_elems);
+    d_root_len.Alloc(static_cast<size_t>(B));
 
     std::vector<int32_t> root_len(static_cast<size_t>(B), 0);
-    #pragma omp parallel for num_threads(n_threads) schedule(static)
-    for (int32_t b = 0; b < B; ++b) {
-      std::vector<uint16_t> t_inbag;
-      std::vector<int32_t> t_rows;
-      ranger_detail::SampleTreeRows(input, params, t0 + b, &t_inbag, &t_rows);
-      std::memcpy(h_inbag_batch.data() + static_cast<size_t>(b) * static_cast<size_t>(n),
-                  t_inbag.data(), static_cast<size_t>(n) * sizeof(uint16_t));
-      if (!t_rows.empty()) {
-        std::memcpy(h_row_idx_batch.data() + static_cast<size_t>(b) * static_cast<size_t>(n),
-                    t_rows.data(), t_rows.size() * sizeof(int32_t));
-      }
-      root_len[static_cast<size_t>(b)] = static_cast<int32_t>(t_rows.size());
-      for (int32_t r = 0; r < n; ++r) {
-        inbag_all[static_cast<size_t>(r) * static_cast<size_t>(T) + static_cast<size_t>(t0 + b)] =
-            t_inbag[static_cast<size_t>(r)];
-      }
-    }
+    row_sampler.SampleBatch(
+        t0, B, d_inbag.ptr, d_row_idx.ptr, d_root_len.ptr, &root_len,
+        params.keep_inbag != 0 ? inbag_all.data() : nullptr, T, n_threads);
 
-    d_inbag.Upload(h_inbag_batch.data(), h_inbag_batch.size());
-    d_row_idx.Upload(h_row_idx_batch.data(), h_row_idx_batch.size());
-    d_row_tmp.Alloc(h_row_idx_batch.size());
     d_min_weight.Alloc(static_cast<size_t>(B));
     if (params.min_weight_fraction > 0.0) {
-      d_root_len.Upload(root_len.data(), root_len.size());
       RangerComputeRootMinWeightKernel<<<static_cast<uint32_t>(B), 256>>>(
           d_root_len.ptr, B, n, C, is_reg ? 1 : 0, params.min_weight_fraction,
           d_row_idx.ptr, d_inbag.ptr, d_y.ptr, d_class_w.ptr, d_min_weight.ptr);
@@ -3725,32 +3714,53 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
       }
     }
 
-    // Populate quantile regression leaf observation tables if quantreg == 1.
+    // Populate quantile regression leaf observation tables on device if quantreg == 1.
     if (params.quantreg != 0 && is_reg) {
-      RF_CUDA_CHECK(cudaMemcpy(h_row_idx_batch.data(), d_row_idx.ptr,
-                               h_row_idx_batch.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
-      for (int32_t b = 0; b < B; ++b) {
-        RangerTree& tree = model->trees[static_cast<size_t>(t0 + b)];
-        const int32_t n_nodes = static_cast<int32_t>(tree.left_child.size());
-        std::vector<std::pair<int32_t, int32_t>> node_range(static_cast<size_t>(n_nodes), {0, 0});
-        for (const auto& kv : quant_leaf_ranges[static_cast<size_t>(b)]) {
-          node_range[static_cast<size_t>(kv.first)] = kv.second;
-        }
-        const int32_t* rows_b = h_row_idx_batch.data() + static_cast<size_t>(b) * static_cast<size_t>(n);
-        const uint16_t* inbag_b = h_inbag_batch.data() + static_cast<size_t>(b) * static_cast<size_t>(n);
-        tree.leaf_y_offsets.assign(static_cast<size_t>(n_nodes) + 1, 0);
-        for (int32_t nid = 0; nid < n_nodes; ++nid) {
-          const auto rg = node_range[static_cast<size_t>(nid)];
-          for (int32_t i = rg.first; i < rg.second; ++i) {
-            const int32_t r = rows_b[i];
-            tree.leaf_y_vals.push_back(input.y[r]);
-            tree.leaf_y_weights.push_back(static_cast<float>(inbag_b[r]));
-          }
-          tree.leaf_y_offsets[static_cast<size_t>(nid) + 1] = static_cast<int32_t>(tree.leaf_y_vals.size());
-        }
-      }
+      ranger_detail::RangerGatherQuantLeafObsCUDA(
+          d_row_idx.ptr, d_inbag.ptr, d_y.ptr, n, B, quant_leaf_ranges,
+          model->trees.data() + static_cast<size_t>(t0));
     }
   }
+
+  row_sampler.ReleaseScratch();
+  // Free training scratch buffers before OOB/permutation evaluation so peak VRAM stays bounded.
+  d_inbag.Free();
+  d_row_idx.Free();
+  d_row_tmp.Free();
+  d_active.Free();
+  d_spl_nodes.Free();
+  d_spl_orig_idx.Free();
+  d_stats.Free();
+  d_node_cls.Free();
+  d_cands.Free();
+  d_cand_out.Free();
+  d_best_split.Free();
+  d_mid.Free();
+  d_open_nodes.Free();
+  d_open_orig.Free();
+  d_open_best.Free();
+  d_min_weight.Free();
+  d_root_len.Free();
+  d_const_cur.Free();
+  d_const_next.Free();
+  d_cnt_cur.Free();
+  d_cnt_next.Free();
+  d_parent_const.Free();
+  d_always_list_dev.Free();
+  d_non_always_pool_dev.Free();
+  d_cursor.Free();
+  d_open_idx.Free();
+  d_max_width.Free();
+  d_small_roots.Free();
+  d_sub_out.Free();
+  d_sub_cls.Free();
+  d_sub_node_cnt.Free();
+  d_num_bins.Free();
+  d_is_cat.Free();
+  d_y_log.Free();
+  d_y_log1m.Free();
+  d_class_w.Free();
+  if (sklearn_rules) d_bins.Free();
 
   model->importance_raw.assign(static_cast<size_t>(P), 0.0);
   model->importance_normalized.assign(static_cast<size_t>(P), 0.0);
@@ -3770,7 +3780,8 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
     if (sklearn_rules && !air_mode) ranger_detail::AverageTreeImportances(tree_imp, &model->importance_normalized);
   }
 
-  ranger_detail::ComputeOOBAndPermImportance(input, params, binned, inbag_all, model.get());
+  ranger_detail::ComputeOOBAndPermImportanceCUDA(
+      input, params, d_bins.ptr, d_y.ptr, row_sampler.inbag_bits_tm(), model.get());
 
   if (params.keep_inbag != 0) {
     model->inbag_counts = std::move(inbag_all);

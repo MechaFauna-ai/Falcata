@@ -250,12 +250,15 @@ int64_t GeurtsMinWeight(const GeurtsData& data, const std::vector<int32_t>& rows
 
 void FinishGeurtsModel(const RangerFitInput& input, const RangerParams& params, const GeurtsData& data,
                        const std::vector<std::vector<double>>& tree_importance,
-                       std::vector<uint16_t>&& inbag_all, RangerForestModel* model) {
+                       std::vector<uint16_t>&& inbag_all, RangerForestModel* model,
+                       bool oob_already_computed) {
   const size_t p = static_cast<size_t>(input.n_features);
   const size_t n = static_cast<size_t>(input.n_rows);
   const size_t n_trees = model->trees.size();
-  model->importance_raw.assign(p, 0.0);
-  model->importance_normalized.assign(p, 0.0);
+  if (!oob_already_computed || params.importance_mode != kRangerImpPermutation) {
+    model->importance_raw.assign(p, 0.0);
+    model->importance_normalized.assign(p, 0.0);
+  }
   if (params.importance_mode == kRangerImpImpurity) {
     const double scale = data.y_scale * data.y_scale * data.weight_scale / (data.unit * static_cast<double>(n_trees));
     for (size_t f = 0; f < p; ++f) {
@@ -264,17 +267,19 @@ void FinishGeurtsModel(const RangerFitInput& input, const RangerParams& params, 
     }
     AverageTreeImportances(tree_importance, &model->importance_normalized);
   }
-  if (!data.sampled && (params.holdout != 0 || params.keep_inbag != 0)) {
+  if (!data.sampled && ((!oob_already_computed && params.holdout != 0) || params.keep_inbag != 0)) {
     inbag_all.assign(n * n_trees, 0u);
     for (const int32_t r : data.pool) {
       std::fill_n(inbag_all.begin() + static_cast<size_t>(r) * n_trees, n_trees, static_cast<uint16_t>(1));
     }
   }
-  if (data.sampled || params.holdout != 0) {
-    ComputeOOBAndPermImportance(input, params, data.binned, inbag_all, model);
-  } else {  // no row is out of bag
-    model->oob_predictions.assign(n * static_cast<size_t>(data.n_classes), std::numeric_limits<double>::quiet_NaN());
-    model->oob_error = std::numeric_limits<double>::quiet_NaN();
+  if (!oob_already_computed) {
+    if (data.sampled || params.holdout != 0) {
+      ComputeOOBAndPermImportance(input, params, data.binned, inbag_all, model);
+    } else {  // no row is out of bag
+      model->oob_predictions.assign(n * static_cast<size_t>(data.n_classes), std::numeric_limits<double>::quiet_NaN());
+      model->oob_error = std::numeric_limits<double>::quiet_NaN();
+    }
   }
   if (params.keep_inbag != 0) {
     model->inbag_counts = std::move(inbag_all);

@@ -794,7 +794,7 @@ _RANDOM_FOREST_DOC = """Random forest {kind} with scikit-learn's parameters and 
         Number of CPU threads. ``None`` and values below 1 use all of them.
     device : str, optional (default="auto")
         ``"cpu"``, ``"cuda"``, ``"metal"``, or ``"auto"`` for CUDA or Metal when available and above the GPU crossover.
-        Prediction runs on the CPU.
+        Models trained on CUDA also run row sampling, out-of-bag evaluation, and prediction on CUDA.
     gpu_device_id : int, optional (default=0)
         CUDA device to train on.
     rules : str, optional (default="sklearn")
@@ -1215,7 +1215,8 @@ _EXTRA_TREES_DOC = """Extremely randomized trees {kind} with scikit-learn's para
     n_jobs : int or None, optional (default=None)
         Number of CPU threads. ``None`` and values below 1 use all of them.
     device : str, optional (default="auto")
-        ``"cpu"``, ``"cuda"``, or ``"auto"`` for CUDA when it is available. Prediction runs on the CPU.
+        ``"cpu"``, ``"cuda"``, or ``"auto"`` for CUDA when it is available. Models trained on CUDA also run row
+        sampling, out-of-bag evaluation, and prediction on CUDA.
     gpu_device_id : int, optional (default=0)
         CUDA device to train on.
 

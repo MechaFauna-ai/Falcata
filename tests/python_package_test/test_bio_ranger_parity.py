@@ -520,3 +520,113 @@ def test_ranger_ignore_highcard_sklearn_wrappers_unseen_nan_and_holdout(device: 
         routed = np.bincount(et_leaves[:, t], minlength=len(tree["left_child"]))
         leaf_mask = tree["left_child"] < 0
         assert np.array_equal(routed[leaf_mask], tree["leaf_count"][leaf_mask])
+
+
+@pytest.mark.skipif(not HAS_CUDA, reason="Requires TASK=cuda")
+def test_ranger_cuda_device_ops_parity_and_no_cpu_fallback_warning(capfd) -> None:
+    """Issue #1289: CUDA row draw, OOB, permutation/local importance, predict/SE/quantiles match CPU with no warning."""
+    rng = np.random.default_rng(1289)
+    n, p = 500, 10
+    X = rng.normal(size=(n, p)).astype(np.float32)
+    X[::25, 1] = np.nan
+    y_reg = (2.5 * X[:, 0] - 1.2 * np.nan_to_num(X[:, 1]) + 0.7 * X[:, 2] + rng.normal(scale=0.3, size=n)).astype(
+        np.float32
+    )
+    y_cls = (y_reg > 0.0).astype(np.int32)
+    cw = rng.uniform(0.5, 3.0, size=n).astype(np.float32)
+    cw[:50] = 0.0
+
+    # 1. Exact bit-identical inbag_counts_ across all sampling modes (replace=True/False, uniform/weighted, per-class).
+    sampling_cases = [
+        {"replace": True, "sample_fraction": 1.0, "case_weights": None},
+        {"replace": True, "sample_fraction": 0.8, "case_weights": cw, "holdout": True},
+        {"replace": False, "sample_fraction": 1.0, "case_weights": None},
+        {"replace": False, "sample_fraction": 0.632, "case_weights": None},
+        {"replace": False, "sample_fraction": 0.6, "case_weights": cw},
+    ]
+    for idx, sc in enumerate(sampling_cases):
+        m_cpu = flc.ranger(X, y_reg, num_trees=16, max_depth=4, keep_inbag=True, seed=70 + idx, device="cpu", **sc)
+        m_gpu = flc.ranger(X, y_reg, num_trees=16, max_depth=4, keep_inbag=True, seed=70 + idx, device="cuda", **sc)
+        np.testing.assert_array_equal(m_gpu.inbag_counts_, m_cpu.inbag_counts_)
+
+    # Per-class sample_fraction without replacement.
+    m_pc_cpu = flc.ranger(
+        X,
+        y_cls,
+        num_trees=16,
+        probability=True,
+        replace=False,
+        sample_fraction=[0.5, 0.7],
+        keep_inbag=True,
+        seed=80,
+        device="cpu",
+    )
+    m_pc_gpu = flc.ranger(
+        X,
+        y_cls,
+        num_trees=16,
+        probability=True,
+        replace=False,
+        sample_fraction=[0.5, 0.7],
+        keep_inbag=True,
+        seed=80,
+        device="cuda",
+    )
+    np.testing.assert_array_equal(m_pc_gpu.inbag_counts_, m_pc_cpu.inbag_counts_)
+
+    # 2. Full Geurts (identical trees CPU vs CUDA) with bootstrap + permutation + local importance + SE + apply.
+    et_cpu = flc.ranger(
+        X,
+        y_reg,
+        splitrule="geurts",
+        num_trees=32,
+        max_depth=6,
+        replace=True,
+        importance="permutation",
+        scale_permutation_importance=True,
+        local_importance=True,
+        keep_inbag=True,
+        seed=91,
+        device="cpu",
+    )
+    et_gpu = flc.ranger(
+        X,
+        y_reg,
+        splitrule="geurts",
+        num_trees=32,
+        max_depth=6,
+        replace=True,
+        importance="permutation",
+        scale_permutation_importance=True,
+        local_importance=True,
+        keep_inbag=True,
+        seed=91,
+        device="cuda",
+    )
+    np.testing.assert_array_equal(et_gpu.inbag_counts_, et_cpu.inbag_counts_)
+    np.testing.assert_array_equal(et_gpu.oob_predictions_, et_cpu.oob_predictions_)
+    np.testing.assert_allclose(et_gpu.oob_prediction_error_, et_cpu.oob_prediction_error_, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(et_gpu.variable_importance_, et_cpu.variable_importance_, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(et_gpu.feature_importances_, et_cpu.feature_importances_, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(et_gpu.local_importance_, et_cpu.local_importance_, rtol=0, atol=1e-10)
+    np.testing.assert_array_equal(et_gpu.predict(X), et_cpu.predict(X))
+    for se_mode in ("jack", "infjack"):
+        p_c, s_c = et_cpu.predict(X[:60], se=se_mode)
+        p_g, s_g = et_gpu.predict(X[:60], se=se_mode)
+        np.testing.assert_array_equal(p_g, p_c)
+        np.testing.assert_allclose(s_g, s_c, rtol=1e-10, atol=1e-10)
+
+    # 3. Quantile regression predict_quantiles + pickle round-trip parity.
+    qr_gpu = flc.ranger(X, y_reg, num_trees=40, max_depth=6, quantreg=True, keep_inbag=True, seed=92, device="cuda")
+    qs_gpu = qr_gpu.predict_quantiles(X[:80], quantiles=[0.1, 0.5, 0.9])
+    assert qs_gpu.shape == (80, 3)
+    assert np.all(qs_gpu[:, 0] <= qs_gpu[:, 1] + 1e-12)
+    assert np.all(qs_gpu[:, 1] <= qs_gpu[:, 2] + 1e-12)
+    restored = pickle.loads(pickle.dumps(qr_gpu))
+    np.testing.assert_array_equal(restored.predict_quantiles(X[:80], quantiles=[0.1, 0.5, 0.9]), qs_gpu)
+
+    # 4. No CPU-fallback warning (#1289) was emitted.
+    captured = capfd.readouterr()
+    combined = captured.out + captured.err
+    assert "issues/1289" not in combined
+    assert "still run on the CPU" not in combined
