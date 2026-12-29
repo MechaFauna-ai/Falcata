@@ -7,6 +7,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 
 ## Unreleased
 
+- Fixed: labels of rows with `weight == 0` could still affect `regression_l1`,
+  `quantile`, `mape`, and distributed/honest `multi_quantile` initial scores
+  and renewed leaf outputs on CPU, CUDA, multi-GPU NCCL, and Metal. Weighted
+  percentile calculations and honest-tree estimation bucketing now exclude
+  non-positive weight rows before sorting and interpolation (#1495).
 - Fixed: `DiverseEnsemble` with `multiclassova` families (or mixed multiclass
   families where only `multiclassova` members receive weight) scored and selected
   weights for a softmax, while the merged booster kept `objective=multiclassova`

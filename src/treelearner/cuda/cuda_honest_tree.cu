@@ -719,6 +719,19 @@ void CUDAHonestTreeHelper::AddEstimationPredictionToScore(
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 
+__global__ void HonestFilterNonPositiveWeightKernel(
+    const data_size_t* __restrict__ est_indices,
+    const label_t* __restrict__ weights,
+    const data_size_t num_est,
+    const int32_t* __restrict__ est_leaf_ids,
+    int32_t* __restrict__ out_leaf_ids) {
+  const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (i < num_est) {
+    const data_size_t row = est_indices[i];
+    out_leaf_ids[i] = (weights[row] > static_cast<label_t>(0)) ? est_leaf_ids[i] : -1;
+  }
+}
+
 void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     const Tree* tree,
     const ObjectiveFunction* obj,
@@ -728,10 +741,11 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
     std::vector<data_size_t>* out_bucket_starts,
     std::vector<data_size_t>* out_bucket_counts,
     std::vector<int>* out_leaf_to_bucket,
-    std::vector<std::vector<int>>* out_disjoint_batches
+    std::vector<std::vector<int>>* out_disjoint_batches,
 #ifdef USE_NCCL
-    , ncclComm_t nccl_comm
+    ncclComm_t nccl_comm,
 #endif
+    const label_t* cuda_weights
 ) {
   const int num_leaves = (tree != nullptr) ? tree->num_leaves() : 0;
   out_host_sorted_indices->clear();
@@ -745,12 +759,27 @@ void CUDAHonestTreeHelper::BuildEstimationRenewalWindows(
   std::vector<data_size_t> h_est_idx(static_cast<size_t>(std::max<data_size_t>(0, num_est_)));
   std::vector<int32_t> h_est_leaf(static_cast<size_t>(std::max<data_size_t>(0, num_est_)));
   if (num_est_ > 0) {
+    const bool filter_weights_on_device =
+        obj->HasRenewalRowFilter() && !obj->HasMissingLabels() &&
+        bagging_mapper == nullptr && cuda_weights != nullptr;
+    const int32_t* d_leaf_src = d_est_leaf_ids_.RawDataReadOnly();
+    if (filter_weights_on_device) {
+      if (d_est_leaf_filtered_.Size() < static_cast<size_t>(num_est_)) {
+        d_est_leaf_filtered_.Resize(static_cast<size_t>(num_est_));
+      }
+      const int n_blocks = std::max<int>(1, CUDABlockCount(num_est_, kHonestBlockSize));
+      HonestFilterNonPositiveWeightKernel<<<n_blocks, kHonestBlockSize, 0, stream>>>(
+          d_est_indices_.RawDataReadOnly(), cuda_weights, num_est_,
+          d_est_leaf_ids_.RawDataReadOnly(), d_est_leaf_filtered_.RawData());
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      d_leaf_src = d_est_leaf_filtered_.RawDataReadOnly();
+    }
     CopyFromCUDADeviceToHostAsync<data_size_t>(
         h_est_idx.data(), d_est_indices_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
     CopyFromCUDADeviceToHostAsync<int32_t>(
-        h_est_leaf.data(), d_est_leaf_ids_.RawDataReadOnly(), static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
+        h_est_leaf.data(), d_leaf_src, static_cast<size_t>(num_est_), stream, __FILE__, __LINE__);
     SynchronizeCUDAStream(stream, __FILE__, __LINE__);
-    if (obj->HasMissingLabels()) {
+    if (obj->HasRenewalRowFilter() && !filter_weights_on_device) {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_est_; ++i) {
         if (!obj->HasLabelledRow(&h_est_idx[static_cast<size_t>(i)], bagging_mapper, 1)) {

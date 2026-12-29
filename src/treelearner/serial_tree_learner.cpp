@@ -1901,19 +1901,12 @@ void SerialTreeLearner::RenewTreeOutputForClass(int class_id, Tree* tree, const 
             while (!stack.empty()) {
               const int u = stack.back();
               stack.pop_back();
-              const int lc = tree->left_child(u);
-              const int rc = tree->right_child(u);
-              if (lc >= 0) {
-                stack.push_back(lc);
-              } else {
-                const auto& r = est_by_leaf[static_cast<size_t>(~lc)];
+              if (u < 0) {
+                const auto& r = est_by_leaf[static_cast<size_t>(~u)];
                 ancestor_rows.insert(ancestor_rows.end(), r.begin(), r.end());
-              }
-              if (rc >= 0) {
-                stack.push_back(rc);
               } else {
-                const auto& r = est_by_leaf[static_cast<size_t>(~rc)];
-                ancestor_rows.insert(ancestor_rows.end(), r.begin(), r.end());
+                stack.push_back(tree->right_child(u));
+                stack.push_back(tree->left_child(u));
               }
             }
             if (!ancestor_rows.empty()) {

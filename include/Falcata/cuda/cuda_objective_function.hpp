@@ -87,6 +87,8 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
 
   bool IsCUDAObjective() const override { return true; }
 
+  const label_t* GetCUDAWeights() const override { return cuda_weights_; }
+
   void GetGradients(const double* scores, score_t* gradients, score_t* hessians) const override {
     ClearPrecomputedGradMinMax();
     LaunchGetGradientsKernel(scores, gradients, hessians);
@@ -201,8 +203,8 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
     return false;
   }
 
-  const label_t* cuda_labels_;
-  const label_t* cuda_weights_;
+  const label_t* cuda_labels_ = nullptr;
+  const label_t* cuda_weights_ = nullptr;
   /*! \brief Device bitmask of missing (NaN) labels, or nullptr; only the multi-target objectives read it */
   const uint32_t* cuda_label_missing_ = nullptr;
   mutable CUDAVector<score_t> cuda_block_minmax_;

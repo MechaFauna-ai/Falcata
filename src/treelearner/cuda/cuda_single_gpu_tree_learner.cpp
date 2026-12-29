@@ -13086,14 +13086,14 @@ void CUDASingleGPUTreeLearner::SetBaggingData(const Dataset* /*subset*/,
   cuda_data_partition_->SetUsedDataIndices(used_indices, num_data);
 }
 
-void CUDASingleGPUTreeLearner::EnsureObliviousPartitionMaterialized() const {
+void CUDASingleGPUTreeLearner::EnsureObliviousPartitionMaterialized(bool force_row_order) const {
   if (!oblivious_partition_deferred_) {
     return;
   }
   cudaStream_t exec_stream = multiclass_stream_active_ ? multiclass_exec_stream_ : nullptr;
   const bool keep_row_order =
       GrowsObliviousVectorTrees() ||
-      ((config_->deterministic || FalcataPlan::Get().nonquant_deterministic) &&
+      ((force_row_order || config_->deterministic || FalcataPlan::Get().nonquant_deterministic) &&
        oblivious_partition_num_leaves_ <= (1 << 16));
   cuda_data_partition_->PartitionFromLeafMap(
       oblivious_partition_num_leaves_, exec_stream, &leaf_num_data_, &leaf_data_start_,
@@ -13124,13 +13124,25 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
       std::vector<data_size_t> bucket_counts;
       std::vector<int> leaf_to_bucket;
       std::vector<std::vector<int>> disjoint_batches;
+      // Prefer the objective's rank-local device weights (safe under multi-GPU NCCL shards and
+      // rotating feature views); fall back to LabelMetadata on single-GPU host objectives (e.g. RF+GOSS).
+      const label_t* cuda_weights = obj->GetCUDAWeights();
+#ifdef USE_NCCL
+      const bool single_rank = (nccl_communicator_ == nullptr);
+#else
+      const bool single_rank = true;
+#endif
+      if (cuda_weights == nullptr && single_rank &&
+          train_data_ != nullptr && LabelMetadata().cuda_metadata() != nullptr) {
+        cuda_weights = LabelMetadata().cuda_metadata()->cuda_weights();
+      }
       cuda_honest_helper_->BuildEstimationRenewalWindows(
           cuda_tree, obj, total_num_data != num_data_ ? bag_indices : nullptr, nullptr, &est_sorted, &bucket_starts, &bucket_counts, &leaf_to_bucket,
+          &disjoint_batches,
 #ifdef USE_NCCL
-          &disjoint_batches, nccl_communicator_);
-#else
-          &disjoint_batches);
+          nccl_communicator_,
 #endif
+          cuda_weights);
       const int n_buckets = static_cast<int>(bucket_starts.size());
       if (boosting_on_cuda_) {
         if (n_buckets > 0) {
@@ -13191,7 +13203,11 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputForClass(
       }
       return;
     }
-    EnsureObliviousPartitionMaterialized();
+    const bool needs_stable_leaf_order =
+        (obj->GetCUDAWeights() != nullptr) ||
+        (train_data_ != nullptr && LabelMetadata().weights() != nullptr) ||
+        (obj->GetName() != nullptr && std::strcmp(obj->GetName(), "mape") == 0);
+    EnsureObliviousPartitionMaterialized(/*force_row_order=*/needs_stable_leaf_order);
     cuda_data_partition_->EnsureLevelPartitioned();  // cuda_plan key final_map_only: reads the leaf windows
     if (boosting_on_cuda_) {
       obj->RenewTreeOutputCUDAForClass(class_id, train_score, cuda_data_partition_->cuda_data_indices(),
@@ -13252,7 +13268,11 @@ void CUDASingleGPUTreeLearner::RenewTreeOutputVector(Tree* tree, const Objective
   if (obj != nullptr && obj->IsRenewTreeOutput() && cuda_tree->leaf_value_dim() > 1) {
     CHECK(boosting_on_cuda_);
     CHECK_LE(cuda_tree->num_leaves(), data_partition_->num_leaves());
-    EnsureObliviousPartitionMaterialized();
+    const bool needs_stable_leaf_order =
+        (obj->GetCUDAWeights() != nullptr) ||
+        (train_data_ != nullptr && LabelMetadata().weights() != nullptr) ||
+        (obj->GetName() != nullptr && std::strcmp(obj->GetName(), "mape") == 0);
+    EnsureObliviousPartitionMaterialized(/*force_row_order=*/needs_stable_leaf_order);
     cuda_data_partition_->EnsureLevelPartitioned();
     obj->RenewTreeOutputVectorCUDA(train_score,
                                    cuda_data_partition_->cuda_data_indices(),

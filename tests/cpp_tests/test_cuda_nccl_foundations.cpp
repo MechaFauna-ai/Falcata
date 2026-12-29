@@ -1869,6 +1869,38 @@ TEST(CUDANCCLFoundations, SingleRankNCCLRadixQuantileRenewParity) {
           << "weighted_det(skip0) alpha=" << alpha << " leaf=" << l;
     }
   }
+
+  // Tied residuals with unequal weights and non-monotonic leaf window order [0, 1, 4, 2, 3]:
+  // residuals [1, 1, 2, 2, 2], weights [2, 2, 1, 2, 3], alpha=0.5 -> total=10, threshold=5.
+  // In leaf window order, the first tied row at v2=2 is row 4 (weight 3), so crossing occurs at
+  // (5 - 4) / 3 * (2 - 1) + 1 = 4/3 (distinct from both average weight 2 -> 1.5 and row-ID order
+  // row 2 weight 1 -> 2.0), matching CPU std::stable_sort and single-GPU PercentileDevice.
+  {
+    const std::vector<double> t_score(5, 0.0);
+    const std::vector<Falcata::label_t> t_label = {1.0f, 1.0f, 2.0f, 2.0f, 2.0f};
+    const std::vector<Falcata::label_t> t_weight = {2.0f, 2.0f, 1.0f, 2.0f, 3.0f};
+    const std::vector<data_size_t> t_indices = {0, 1, 4, 2, 3};
+    const std::vector<data_size_t> t_starts = {0};
+    const std::vector<data_size_t> t_counts = {5};
+    CUDAVector<double> dt_score(5), dt_out(1);
+    CUDAVector<Falcata::label_t> dt_label(5), dt_weight(5);
+    CUDAVector<data_size_t> dt_indices(5), dt_starts(1), dt_counts(1);
+    CopyFromHostToCUDADevice<double>(dt_score.RawData(), t_score.data(), 5, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<Falcata::label_t>(dt_label.RawData(), t_label.data(), 5, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<Falcata::label_t>(dt_weight.RawData(), t_weight.data(), 5, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(dt_indices.RawData(), t_indices.data(), 5, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(dt_starts.RawData(), t_starts.data(), 1, __FILE__, __LINE__);
+    CopyFromHostToCUDADevice<data_size_t>(dt_counts.RawData(), t_counts.data(), 1, __FILE__, __LINE__);
+    Falcata::NCCLRenewTreeOutputQuantileCUDA(
+        comm, dt_score.RawDataReadOnly(), dt_label.RawDataReadOnly(), dt_weight.RawDataReadOnly(),
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/true,
+        dt_indices.RawDataReadOnly(), dt_counts.RawDataReadOnly(), dt_starts.RawDataReadOnly(),
+        1, 0.5, dt_out.RawData(), 1, 0, nullptr, /*deterministic=*/true,
+        /*preserve_zero_row_leaves=*/true, /*nccl_rank=*/0);
+    double tied_val = 0.0;
+    CopyFromCUDADeviceToHost<double>(&tied_val, dt_out.RawDataReadOnly(), 1, __FILE__, __LINE__);
+    EXPECT_NEAR(tied_val, 4.0 / 3.0, 1e-12);
+  }
 }
 
 TEST(CUDANCCLFoundations, WeightedQuantileRenewDeterministicIdenticalAcrossRuns) {

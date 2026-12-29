@@ -7345,7 +7345,9 @@ void MetalTreeLearner::RenewTreeOutputForClass(
       const int n_leaves = tree->num_leaves();
       std::vector<std::vector<data_size_t>> est_by_leaf(static_cast<size_t>(n_leaves));
       for (size_t k = 0; k < honest_est_indices_.size(); ++k) {
-        est_by_leaf[static_cast<size_t>(honest_est_leaf_ids_[k])].push_back(honest_est_indices_[k]);
+        if (obj->HasLabelledRow(&honest_est_indices_[k], bag_mapper, 1)) {
+          est_by_leaf[static_cast<size_t>(honest_est_leaf_ids_[k])].push_back(honest_est_indices_[k]);
+        }
       }
       std::vector<double> renewed_outputs(static_cast<size_t>(n_leaves), 0.0);
       std::vector<uint8_t> has_est(static_cast<size_t>(n_leaves), 0u);
@@ -7460,12 +7462,12 @@ void MetalTreeLearner::RenewTreeOutputForClass(
         // GBDT::TrainOneIter already passes the class-offset score plane pointer.
         const double* class_score = train_score;
         std::vector<double> renewed_vals;
-        const bool is_mq_filter = is_mq;
+        const bool filter_nonpositive_weights = true;
         if (alpha_ok && labels != nullptr &&
             leaf_ops_->RenewLeafQuantiles(
                 indices, leaf_begin_, leaf_count_, n_leaves, /*num_targets=*/1,
                 &alpha_val, is_mape, labels, weights, class_score, total_num_data,
-                bag_mapper, total_num_data, &renewed_vals, is_mq_filter)) {
+                bag_mapper, total_num_data, &renewed_vals, filter_nonpositive_weights)) {
           for (int i = 0; i < n_leaves; ++i) {
             if (leaf_count_[i] > 0) {
               tree->SetLeafOutput(i, renewed_vals[static_cast<size_t>(i)]);

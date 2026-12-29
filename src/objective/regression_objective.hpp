@@ -63,28 +63,40 @@ namespace Falcata {
 
 #define WeightedPercentileFun(T, data_reader, weight_reader, cnt_data, alpha) \
   {                                                                           \
-    if (cnt_data <= 1) {                                                      \
-      return data_reader(0);                                                  \
+    if (cnt_data <= 0) {                                                      \
+      return static_cast<T>(0);                                               \
     }                                                                         \
-    std::vector<data_size_t> sorted_idx(cnt_data);                            \
+    std::vector<data_size_t> sorted_idx;                                      \
+    sorted_idx.reserve(static_cast<size_t>(cnt_data));                        \
     for (data_size_t i = 0; i < cnt_data; ++i) {                              \
-      sorted_idx[i] = i;                                                      \
+      if (static_cast<double>(weight_reader(i)) > 0.0) {                      \
+        sorted_idx.push_back(i);                                              \
+      }                                                                       \
+    }                                                                         \
+    const data_size_t active_cnt = static_cast<data_size_t>(sorted_idx.size()); \
+    if (active_cnt == 0) {                                                    \
+      return static_cast<T>(0);                                               \
+    }                                                                         \
+    if (active_cnt == 1) {                                                    \
+      return data_reader(sorted_idx[0]);                                      \
     }                                                                         \
     std::stable_sort(sorted_idx.begin(), sorted_idx.end(),                    \
                      [&](data_size_t a, data_size_t b) {                      \
                        return data_reader(a) < data_reader(b);                \
                      });                                                      \
-    std::vector<double> weighted_cdf(cnt_data);                               \
-    weighted_cdf[0] = weight_reader(sorted_idx[0]);                           \
-    for (data_size_t i = 1; i < cnt_data; ++i) {                              \
-      weighted_cdf[i] = weighted_cdf[i - 1] + weight_reader(sorted_idx[i]);   \
+    std::vector<double> weighted_cdf(static_cast<size_t>(active_cnt));        \
+    weighted_cdf[0] = static_cast<double>(weight_reader(sorted_idx[0]));      \
+    for (data_size_t i = 1; i < active_cnt; ++i) {                            \
+      weighted_cdf[i] =                                                       \
+          weighted_cdf[i - 1] + static_cast<double>(weight_reader(sorted_idx[i])); \
     }                                                                         \
-    double threshold = weighted_cdf[cnt_data - 1] * alpha;                    \
-    size_t pos = std::upper_bound(weighted_cdf.begin(), weighted_cdf.end(),   \
-                                  threshold) -                                \
-                 weighted_cdf.begin();                                        \
-    pos = std::min(pos, static_cast<size_t>(cnt_data - 1));                   \
-    if (pos == 0 || pos == static_cast<size_t>(cnt_data - 1)) {               \
+    const double threshold = weighted_cdf[active_cnt - 1] * (alpha);          \
+    size_t pos = static_cast<size_t>(                                         \
+        std::upper_bound(weighted_cdf.begin(), weighted_cdf.end(),            \
+                         threshold) -                                         \
+        weighted_cdf.begin());                                                \
+    pos = std::min(pos, static_cast<size_t>(active_cnt - 1));                 \
+    if (pos == 0 || pos == static_cast<size_t>(active_cnt - 1)) {             \
       return data_reader(sorted_idx[pos]);                                    \
     }                                                                         \
     CHECK_GE(threshold, weighted_cdf[pos - 1]);                               \
@@ -271,6 +283,19 @@ class RegressionL1loss: public RegressionL2loss {
 
   ~RegressionL1loss() {}
 
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    RegressionL2loss::Init(metadata, num_data);
+    any_nonpositive_weight_ = false;
+    if (weights_ != nullptr) {
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (!(static_cast<double>(weights_[i]) > 0.0)) {
+          any_nonpositive_weight_ = true;
+          break;
+        }
+      }
+    }
+  }
+
   void GetGradients(const double* score, score_t* gradients,
                     score_t* hessians) const override {
     if (weights_ == nullptr) {
@@ -292,17 +317,37 @@ class RegressionL1loss: public RegressionL2loss {
 
   double BoostFromScore(int) const override {
     const double alpha = 0.5;
+    bool has_active = false;
+    double score = 0.0;
     if (weights_ != nullptr) {
-      #define data_reader(i) (label_[i])
-      #define weight_reader(i) (weights_[i])
-      WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha);
-      #undef data_reader
-      #undef weight_reader
-    } else {
-      #define data_reader(i) (label_[i])
-      PercentileFun(label_t, data_reader, num_data_, alpha);
-      #undef data_reader
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (static_cast<double>(weights_[i]) > 0.0) {
+          has_active = true;
+          break;
+        }
+      }
+      if (has_active) {
+        score = [&]() -> double {
+          #define data_reader(i) (label_[i])
+          #define weight_reader(i) (weights_[i])
+          WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha);
+          #undef data_reader
+          #undef weight_reader
+        }();
+      }
+    } else if (num_data_ > 0) {
+      has_active = true;
+      score = [&]() -> double {
+        #define data_reader(i) (label_[i])
+        PercentileFun(label_t, data_reader, num_data_, alpha);
+        #undef data_reader
+      }();
     }
+    if (Network::num_machines() > 1) {
+      const double num_active = Network::GlobalSyncUpBySum(has_active ? 1.0 : 0.0);
+      return (has_active && num_active > 0.0) ? score * Network::num_machines() / num_active : 0.0;
+    }
+    return score;
   }
 
   double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
@@ -313,29 +358,55 @@ class RegressionL1loss: public RegressionL2loss {
     active.reserve(static_cast<size_t>(num_data_));
     bool has_gt1 = false;
     for (data_size_t i = 0; i < num_data_; ++i) {
-      if (row_mult[i] > 0u) {
+      if (row_mult[i] > 0u && (weights_ == nullptr || static_cast<double>(weights_[i]) > 0.0)) {
         active.push_back(i);
         if (row_mult[i] > 1u) {
           has_gt1 = true;
         }
       }
     }
-    if (active.empty()) {
-      return 0.0;
+    const bool has_active = !active.empty();
+    double score = 0.0;
+    if (has_active) {
+      const double alpha = 0.5;
+      const data_size_t n_active = static_cast<data_size_t>(active.size());
+      if (weights_ == nullptr && !has_gt1) {
+        score = [&]() -> double {
+          #define data_reader(k) (label_[active[(k)]])
+          PercentileFun(label_t, data_reader, n_active, alpha);
+          #undef data_reader
+        }();
+      } else {
+        score = [&]() -> double {
+          #define data_reader(k) (label_[active[(k)]])
+          #define weight_reader(k) ((weights_ != nullptr ? static_cast<double>(weights_[active[(k)]]) : 1.0) * static_cast<double>(row_mult[active[(k)]]))
+          WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha);
+          #undef data_reader
+          #undef weight_reader
+        }();
+      }
     }
-    const double alpha = 0.5;
-    const data_size_t n_active = static_cast<data_size_t>(active.size());
-    if (weights_ == nullptr && !has_gt1) {
-      #define data_reader(k) (label_[active[(k)]])
-      PercentileFun(label_t, data_reader, n_active, alpha);
-      #undef data_reader
-    } else {
-      #define data_reader(k) (label_[active[(k)]])
-      #define weight_reader(k) ((weights_ != nullptr ? static_cast<double>(weights_[active[(k)]]) : 1.0) * static_cast<double>(row_mult[active[(k)]]))
-      WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha);
-      #undef data_reader
-      #undef weight_reader
+    if (Network::num_machines() > 1) {
+      const double num_active = Network::GlobalSyncUpBySum(has_active ? 1.0 : 0.0);
+      return (has_active && num_active > 0.0) ? score * Network::num_machines() / num_active : 0.0;
     }
+    return score;
+  }
+
+  bool HasRenewalRowFilter() const override { return any_nonpositive_weight_; }
+
+  bool HasLabelledRow(const data_size_t* index_mapper, const data_size_t* bagging_mapper,
+                      data_size_t num_data_in_leaf) const override {
+    if (weights_ == nullptr) {
+      return num_data_in_leaf > 0;
+    }
+    for (data_size_t i = 0; i < num_data_in_leaf; ++i) {
+      const data_size_t row = (bagging_mapper == nullptr) ? index_mapper[i] : bagging_mapper[index_mapper[i]];
+      if (weights_[row] > static_cast<label_t>(0)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool IsRenewTreeOutput() const override { return true; }
@@ -382,6 +453,9 @@ class RegressionL1loss: public RegressionL2loss {
   const char* GetName() const override {
     return "regression_l1";
   }
+
+ protected:
+  bool any_nonpositive_weight_ = false;
 };
 
 /*!
@@ -655,6 +729,19 @@ class RegressionQuantileloss : public RegressionL2loss {
 
   ~RegressionQuantileloss() {}
 
+  void Init(const Metadata& metadata, data_size_t num_data) override {
+    RegressionL2loss::Init(metadata, num_data);
+    any_nonpositive_weight_ = false;
+    if (weights_ != nullptr) {
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (!(static_cast<double>(weights_[i]) > 0.0)) {
+          any_nonpositive_weight_ = true;
+          break;
+        }
+      }
+    }
+  }
+
   void GetGradients(const double* score, score_t* gradients,
                     score_t* hessians) const override {
     if (weights_ == nullptr) {
@@ -695,17 +782,37 @@ class RegressionQuantileloss : public RegressionL2loss {
   }
 
   double BoostFromScore(int) const override {
+    bool has_active = false;
+    double score = 0.0;
     if (weights_ != nullptr) {
-      #define data_reader(i) (label_[i])
-      #define weight_reader(i) (weights_[i])
-      WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha_);
-      #undef data_reader
-      #undef weight_reader
-    } else {
-      #define data_reader(i) (label_[i])
-      PercentileFun(label_t, data_reader, num_data_, alpha_);
-      #undef data_reader
+      for (data_size_t i = 0; i < num_data_; ++i) {
+        if (static_cast<double>(weights_[i]) > 0.0) {
+          has_active = true;
+          break;
+        }
+      }
+      if (has_active) {
+        score = [&]() -> double {
+          #define data_reader(i) (label_[i])
+          #define weight_reader(i) (weights_[i])
+          WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha_);
+          #undef data_reader
+          #undef weight_reader
+        }();
+      }
+    } else if (num_data_ > 0) {
+      has_active = true;
+      score = [&]() -> double {
+        #define data_reader(i) (label_[i])
+        PercentileFun(label_t, data_reader, num_data_, alpha_);
+        #undef data_reader
+      }();
     }
+    if (Network::num_machines() > 1) {
+      const double num_active = Network::GlobalSyncUpBySum(has_active ? 1.0 : 0.0);
+      return (has_active && num_active > 0.0) ? score * Network::num_machines() / num_active : 0.0;
+    }
+    return score;
   }
 
   double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
@@ -716,28 +823,54 @@ class RegressionQuantileloss : public RegressionL2loss {
     active.reserve(static_cast<size_t>(num_data_));
     bool has_gt1 = false;
     for (data_size_t i = 0; i < num_data_; ++i) {
-      if (row_mult[i] > 0u) {
+      if (row_mult[i] > 0u && (weights_ == nullptr || static_cast<double>(weights_[i]) > 0.0)) {
         active.push_back(i);
         if (row_mult[i] > 1u) {
           has_gt1 = true;
         }
       }
     }
-    if (active.empty()) {
-      return 0.0;
+    const bool has_active = !active.empty();
+    double score = 0.0;
+    if (has_active) {
+      const data_size_t n_active = static_cast<data_size_t>(active.size());
+      if (weights_ == nullptr && !has_gt1) {
+        score = [&]() -> double {
+          #define data_reader(k) (label_[active[(k)]])
+          PercentileFun(label_t, data_reader, n_active, alpha_);
+          #undef data_reader
+        }();
+      } else {
+        score = [&]() -> double {
+          #define data_reader(k) (label_[active[(k)]])
+          #define weight_reader(k) ((weights_ != nullptr ? static_cast<double>(weights_[active[(k)]]) : 1.0) * static_cast<double>(row_mult[active[(k)]]))
+          WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha_);
+          #undef data_reader
+          #undef weight_reader
+        }();
+      }
     }
-    const data_size_t n_active = static_cast<data_size_t>(active.size());
-    if (weights_ == nullptr && !has_gt1) {
-      #define data_reader(k) (label_[active[(k)]])
-      PercentileFun(label_t, data_reader, n_active, alpha_);
-      #undef data_reader
-    } else {
-      #define data_reader(k) (label_[active[(k)]])
-      #define weight_reader(k) ((weights_ != nullptr ? static_cast<double>(weights_[active[(k)]]) : 1.0) * static_cast<double>(row_mult[active[(k)]]))
-      WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha_);
-      #undef data_reader
-      #undef weight_reader
+    if (Network::num_machines() > 1) {
+      const double num_active = Network::GlobalSyncUpBySum(has_active ? 1.0 : 0.0);
+      return (has_active && num_active > 0.0) ? score * Network::num_machines() / num_active : 0.0;
     }
+    return score;
+  }
+
+  bool HasRenewalRowFilter() const override { return any_nonpositive_weight_; }
+
+  bool HasLabelledRow(const data_size_t* index_mapper, const data_size_t* bagging_mapper,
+                      data_size_t num_data_in_leaf) const override {
+    if (weights_ == nullptr) {
+      return num_data_in_leaf > 0;
+    }
+    for (data_size_t i = 0; i < num_data_in_leaf; ++i) {
+      const data_size_t row = (bagging_mapper == nullptr) ? index_mapper[i] : bagging_mapper[index_mapper[i]];
+      if (weights_[row] > static_cast<label_t>(0)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   bool IsRenewTreeOutput() const override { return true; }
@@ -775,6 +908,7 @@ class RegressionQuantileloss : public RegressionL2loss {
 
  protected:
   score_t alpha_;
+  bool any_nonpositive_weight_ = false;
 };
 
 
@@ -792,8 +926,11 @@ class RegressionMAPELOSS : public RegressionL1loss {
   ~RegressionMAPELOSS() {}
 
   void Init(const Metadata& metadata, data_size_t num_data) override {
-    RegressionL2loss::Init(metadata, num_data);
+    RegressionL1loss::Init(metadata, num_data);
     for (data_size_t i = 0; i < num_data_; ++i) {
+      if (weights_ != nullptr && weights_[i] <= static_cast<label_t>(0)) {
+        continue;
+      }
       if (std::fabs(label_[i]) < 1) {
         Log::Warning(
           "Some label values are < 1 in absolute value. MAPE is unstable with such values, "
@@ -805,12 +942,18 @@ class RegressionMAPELOSS : public RegressionL1loss {
     if (weights_ == nullptr) {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
-        label_weight_[i] = 1.0f / std::max(1.0f, std::fabs(label_[i]));
+        const label_t lw = static_cast<label_t>(1.0f / std::max(1.0f, std::fabs(label_[i])));
+        label_weight_[i] = (lw > static_cast<label_t>(0)) ? lw : std::numeric_limits<label_t>::denorm_min();
       }
     } else {
       #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
       for (data_size_t i = 0; i < num_data_; ++i) {
-        label_weight_[i] = 1.0f / std::max(1.0f, std::fabs(label_[i])) * weights_[i];
+        if (weights_[i] > static_cast<label_t>(0)) {
+          const label_t lw = static_cast<label_t>(1.0f / std::max(1.0f, std::fabs(label_[i])) * weights_[i]);
+          label_weight_[i] = (lw > static_cast<label_t>(0)) ? lw : std::numeric_limits<label_t>::denorm_min();
+        } else {
+          label_weight_[i] = static_cast<label_t>(0);
+        }
       }
     }
   }
@@ -836,11 +979,28 @@ class RegressionMAPELOSS : public RegressionL1loss {
 
   double BoostFromScore(int) const override {
     const double alpha = 0.5;
-    #define data_reader(i) (label_[i])
-    #define weight_reader(i) (label_weight_[i])
-    WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha);
-    #undef data_reader
-    #undef weight_reader
+    bool has_active = false;
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      if (static_cast<double>(label_weight_[i]) > 0.0) {
+        has_active = true;
+        break;
+      }
+    }
+    double score = 0.0;
+    if (has_active) {
+      score = [&]() -> double {
+        #define data_reader(i) (label_[i])
+        #define weight_reader(i) (label_weight_[i])
+        WeightedPercentileFun(label_t, data_reader, weight_reader, num_data_, alpha);
+        #undef data_reader
+        #undef weight_reader
+      }();
+    }
+    if (Network::num_machines() > 1) {
+      const double num_active = Network::GlobalSyncUpBySum(has_active ? 1.0 : 0.0);
+      return (has_active && num_active > 0.0) ? score * Network::num_machines() / num_active : 0.0;
+    }
+    return score;
   }
 
   double BoostFromScoreWithRowMult(int class_id, const uint8_t* row_mult) const override {
@@ -850,20 +1010,28 @@ class RegressionMAPELOSS : public RegressionL1loss {
     std::vector<data_size_t> active;
     active.reserve(static_cast<size_t>(num_data_));
     for (data_size_t i = 0; i < num_data_; ++i) {
-      if (row_mult[i] > 0u) {
+      if (row_mult[i] > 0u && static_cast<double>(label_weight_[i]) > 0.0) {
         active.push_back(i);
       }
     }
-    if (active.empty()) {
-      return 0.0;
+    const bool has_active = !active.empty();
+    double score = 0.0;
+    if (has_active) {
+      const double alpha = 0.5;
+      const data_size_t n_active = static_cast<data_size_t>(active.size());
+      score = [&]() -> double {
+        #define data_reader(k) (label_[active[(k)]])
+        #define weight_reader(k) (static_cast<double>(label_weight_[active[(k)]]) * static_cast<double>(row_mult[active[(k)]]))
+        WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha);
+        #undef data_reader
+        #undef weight_reader
+      }();
     }
-    const double alpha = 0.5;
-    const data_size_t n_active = static_cast<data_size_t>(active.size());
-    #define data_reader(k) (label_[active[(k)]])
-    #define weight_reader(k) (static_cast<double>(label_weight_[active[(k)]]) * static_cast<double>(row_mult[active[(k)]]))
-    WeightedPercentileFun(label_t, data_reader, weight_reader, n_active, alpha);
-    #undef data_reader
-    #undef weight_reader
+    if (Network::num_machines() > 1) {
+      const double num_active = Network::GlobalSyncUpBySum(has_active ? 1.0 : 0.0);
+      return (has_active && num_active > 0.0) ? score * Network::num_machines() / num_active : 0.0;
+    }
+    return score;
   }
 
   bool IsRenewTreeOutput() const override { return true; }
