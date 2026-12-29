@@ -249,8 +249,8 @@ int FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
     if (out_class_shares == nullptr) {
       Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx: out_class_shares must not be null with forest_shares.");
     }
-    if (!(min_rel_softmax_gain < 1.0)) {
-      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx: min_rel_softmax_gain (%g) must be below 1.",
+    if (!std::isfinite(min_rel_softmax_gain) || !(min_rel_softmax_gain < 1.0)) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx: min_rel_softmax_gain (%g) must be finite and below 1.",
                  min_rel_softmax_gain);
     }
     Falcata::SelectMulticlassForestWeightsCV(

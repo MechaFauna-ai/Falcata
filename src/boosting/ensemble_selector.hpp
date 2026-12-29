@@ -3020,9 +3020,18 @@ inline void FitMulticlassNonNegativeLogisticCore(
 
 /*! \brief Log loss of one row of blended class shares, converted as a forest does it: clipped at 0, divided by their sum. */
 inline double ClassShareLogLoss(const double* z, size_t C, size_t y_cls) {
-  double sum = 0.0;
-  for (size_t c = 0; c < C; ++c) sum += std::max(0.0, z[c]);
-  const double p = (sum > 0.0) ? (std::max(0.0, z[y_cls]) / sum) : (1.0 / static_cast<double>(C));
+  double max_pos = 0.0;
+  for (size_t c = 0; c < C; ++c) {
+    if (z[c] > max_pos) max_pos = z[c];
+  }
+  double p = 1.0 / static_cast<double>(C);
+  if (max_pos > 0.0) {
+    double sum = 0.0;
+    for (size_t c = 0; c < C; ++c) {
+      if (z[c] > 0.0) sum += z[c] / max_pos;
+    }
+    p = (z[y_cls] > 0.0) ? ((z[y_cls] / max_pos) / sum) : 0.0;
+  }
   return -std::log(std::max(p, 1e-15));
 }
 
@@ -3158,16 +3167,39 @@ inline void FitClassShareWeightsCore(
     return total[0] + 0.5 * alpha * reg_w + 0.5 * alpha_b * reg_b + extra_loss;
   };
 
-  std::vector<double> dw(M), db(b.size()), reg_grad_b(b.size()), w_try, b_try;
+  std::vector<double> dw(M), db(b.size()), gw(M), gb(b.size()), reg_grad_b(b.size()), w_try, b_try;
+  auto try_line_search = [&](const std::vector<double>& dir_w, const std::vector<double>& dir_b,
+                             double cur_obj, int max_ls, double* out_obj) {
+    double step = 1.0;
+    for (int ls = 0; ls < max_ls; ++ls, step *= 0.5) {
+      w_try = w;
+      b_try = b;
+      for (size_t m = 0; m < M; ++m) {
+        w_try[m] = std::max(0.0, w[m] + step * dir_w[m]);
+      }
+      if (*std::max_element(w_try.begin(), w_try.end()) <= 0.0) w_try = w;  // the intercepts can still improve
+      for (size_t c = 0; c < b.size(); ++c) b_try[c] = std::max(0.1 * b[c], b[c] + step * dir_b[c]);
+      if (rescale(&w_try, &b_try)) {
+        const double cand_obj = evaluate(w_try, b_try, false);
+        if (std::isfinite(cand_obj) && cand_obj < cur_obj) {
+          *out_obj = cand_obj;
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   for (int it = 0; it < max_iter && (M > 1 || fit_intercept); ++it) {
     const double cur_obj = evaluate(w, b, true);
     std::fill(dw.begin(), dw.end(), 0.0);
+    std::fill(gw.begin(), gw.end(), 0.0);
     const double sum_b = std::accumulate(b.begin(), b.end(), 0.0);
     for (size_t c = 0; c < b.size(); ++c) {
       const double extra_hit = 1.0 / b[c];
       reg_grad_b[c] = alpha_b * b[c] + extra_row * (1.0 / (1.0 + sum_b) - extra_hit / static_cast<double>(C));
+      gb[c] = total[grad_b + c] + reg_grad_b[c];
       const double hess = total[hess_b + c] + alpha_b + extra_row * extra_hit * extra_hit / static_cast<double>(C);
-      db[c] = -(total[grad_b + c] + reg_grad_b[c]) / hess;
+      db[c] = -gb[c] / hess;
     }
     if (M > 1) {
       // derivative of the terms next to the log loss along the common scale, which the rescaling removes
@@ -3178,6 +3210,7 @@ inline void FitClassShareWeightsCore(
       std::vector<double> rhs;
       for (size_t m = 0; m < M; ++m) {
         const double g = total[grad_w + m] + alpha * (w[m] - equal) - along_scale;
+        gw[m] = g;
         if (w[m] > 0.0 || g < 0.0) {
           free_idx.push_back(m);
           rhs.push_back(-g);
@@ -3196,28 +3229,61 @@ inline void FitClassShareWeightsCore(
       }
       for (size_t r = 0; r < F; ++r) dw[free_idx[r]] = sol[r];
     }
-    bool accepted = false;
-    double step = 1.0;
-    for (int ls = 0; ls < 25 && !accepted; ++ls, step *= 0.5) {
-      w_try = w;
-      b_try = b;
-      for (size_t m = 0; m < M; ++m) w_try[m] = std::max(0.0, w[m] + step * dw[m]);
-      if (*std::max_element(w_try.begin(), w_try.end()) <= 0.0) w_try = w;  // the intercepts can still improve
-      for (size_t c = 0; c < b.size(); ++c) b_try[c] = std::max(0.1 * b[c], b[c] + step * db[c]);
-      accepted = rescale(&w_try, &b_try) && evaluate(w_try, b_try, false) < cur_obj;
+    double next_obj = cur_obj;
+    bool accepted = try_line_search(dw, db, cur_obj, 40, &next_obj);
+    if (!accepted) {
+      // Fallback to projected steepest descent (log-scaled on b) when the approximate Newton step
+      // is not a descent direction or stalls along the simplex boundary.
+      std::vector<double> sd_w(M, 0.0), sd_b(b.size(), 0.0);
+      double max_dir = 0.0;
+      if (M > 1) {
+        for (size_t m = 0; m < M; ++m) {
+          if (w[m] > 0.0 || gw[m] < 0.0) {
+            sd_w[m] = -gw[m];
+            max_dir = std::max(max_dir, std::fabs(sd_w[m]));
+          }
+        }
+      }
+      for (size_t c = 0; c < b.size(); ++c) {
+        sd_b[c] = -b[c] * gb[c];
+        max_dir = std::max(max_dir, std::fabs(sd_b[c]) / std::max(b[c], kMinIntercept));
+      }
+      if (max_dir > 0.0 && std::isfinite(max_dir)) {
+        for (double& v : sd_w) v /= max_dir;
+        for (double& v : sd_b) v /= max_dir;
+        accepted = try_line_search(sd_w, sd_b, cur_obj, 40, &next_obj);
+      }
     }
     if (!accepted) break;
     double max_delta = 0.0;
     for (size_t m = 0; m < M; ++m) max_delta = std::max(max_delta, std::fabs(w_try[m] - w[m]));
-    for (size_t c = 0; c < b.size(); ++c) max_delta = std::max(max_delta, std::fabs(b_try[c] - b[c]));
+    for (size_t c = 0; c < b.size(); ++c) {
+      const double denom = std::max(kMinIntercept, std::max(b[c], b_try[c]));
+      max_delta = std::max(max_delta, std::fabs(b_try[c] - b[c]) / denom);
+    }
     w.swap(w_try);
     b.swap(b_try);
     if (max_delta <= tol) break;
   }
-  for (double& v : w) {
-    if (v < 1e-6) v = 0.0;
+  {
+    std::vector<double> w_pruned = w;
+    std::vector<double> b_pruned = b;
+    bool changed = false;
+    for (double& v : w_pruned) {
+      if (v > 0.0 && v < 1e-6) {
+        v = 0.0;
+        changed = true;
+      }
+    }
+    if (changed && rescale(&w_pruned, &b_pruned)) {
+      const double obj_before = evaluate(w, b, false);
+      const double obj_after = evaluate(w_pruned, b_pruned, false);
+      if (std::isfinite(obj_after) && obj_after <= obj_before + 1e-9) {
+        w.swap(w_pruned);
+        b.swap(b_pruned);
+      }
+    }
   }
-  rescale(&w, &b);
   std::copy(w.begin(), w.end(), out_weights);
   if (out_class_intercepts != nullptr) {
     std::fill_n(out_class_intercepts, C, 0.0);
@@ -4049,8 +4115,11 @@ inline void SelectMulticlassForestWeightsCV(
     int* out_temp_applied,
     int* out_class_shares) {
   double fold_w[256] = {0.0};
-  if (fold_ids != nullptr) {
-    for (int64_t i = 0; i < n_rows; ++i) fold_w[fold_ids[i]] += (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+  if (fold_ids != nullptr && n_rows > 0) {
+    for (int64_t i = 0; i < n_rows; ++i) {
+      const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+      if (std::isfinite(wi) && wi > 0.0) fold_w[fold_ids[i]] += wi;
+    }
   }
   const bool has_cv = std::count_if(fold_w, fold_w + 256, [](double fw) { return fw > 0.0; }) >= 2;
   double share_alpha = 0.0;
@@ -4165,8 +4234,6 @@ inline void ScoreStage1OOF(const double* oof,
       double loss_sum = 0.0;
       bool ok = true;
       for (int64_t i = 0; i < n_rows; ++i) {
-        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
-        if (wi == 0.0) continue;
         const double* row = oof + (static_cast<size_t>(i) * M + ms) * C;
         double z_max = row[0];
         if (!std::isfinite(z_max)) {
@@ -4181,6 +4248,8 @@ inline void ScoreStage1OOF(const double* oof,
           if (row[c] > z_max) z_max = row[c];
         }
         if (!ok) break;
+        const double wi = (sample_weight != nullptr) ? sample_weight[i] : 1.0;
+        if (wi == 0.0) continue;
         if (metric_kind == 6) {
           loss_sum += wi * detail::ClassShareLogLoss(row, C, static_cast<size_t>(y_cls[static_cast<size_t>(i)]));
           continue;

@@ -2615,9 +2615,9 @@ FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
 /*!
  * \brief ``FLC_SelectMulticlassEnsembleWeightsCVCalibrated`` that can also select for the class shares of forests.
  *
- * The raw outputs of a multiclass random forest, averaged over its iterations, are class shares. If all members are such forests, two formulas can
- * turn the blended shares into probabilities. With ``forest_shares != 0`` both are fitted and compared on the held-out
- * folds, and the outputs describe the better one:
+ * The raw outputs of a multiclass random forest, averaged over its iterations, are class shares. If all members are
+ * such forests, two formulas can turn the blended shares into probabilities. With ``forest_shares != 0`` both are
+ * fitted and compared on the held-out folds, and the outputs describe the better one:
  * - ``*out_class_shares == 0``: ``softmax(out_class_intercepts + sum_m out_weights[m] * X[:, m, :])``. Merge the members
  *   with ``forest_shares_as_margins=1`` of ``FLC_EnsembleMergeBoostersWithClassInterceptsEx``.
  * - ``*out_class_shares == 1``: ``out_class_intercepts + sum_m out_weights[m] * X[:, m, :]``, clipped at 0 and divided

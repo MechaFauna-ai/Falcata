@@ -1,6 +1,7 @@
 # coding: utf-8
 """Multiclass ensembles of random forests (class shares) and other families (softmax margins)."""
 
+import ctypes
 import itertools
 import os
 import pickle
@@ -498,3 +499,119 @@ def test_ensembles_without_a_selected_forest_merge_as_usual():
     ).fit(X, y)
     assert ens.selection_.weights[1] == 0
     assert _logloss(y, ens.predict_proba(X)) < np.log(3)
+
+
+def test_share_optimizer_hard_edge_cases():
+    """Verify no-intercept one-hot shares, correlated shares, tiny intercepts, overflow, zero-weight NaN, and -inf."""
+    # 1. fit_intercept=False with one-hot shares must not stall when a weight approaches 0
+    for seed in (5, 7, 11, 17):
+        rng = np.random.default_rng(seed)
+        n, m, c = 300, 4, 3
+        y = rng.integers(0, c, size=n)
+        X = np.zeros((n, m, c), dtype=np.float64)
+        for j in range(m):
+            acc = 0.55 + 0.1 * j
+            pred = np.where(rng.random(n) < acc, y, (y + rng.integers(1, c, size=n)) % c)
+            X[np.arange(n), j, pred] = 1.0
+        w, b, _, loss, _, _, is_shares = _select_multiclass_weights_or_shares(
+            X, y, alphas=(0.0,), fit_intercept=False, forest_shares=True
+        )
+        assert is_shares
+        np.testing.assert_array_equal(b, 0.0)
+        rand_w = rng.dirichlet(np.ones(m), size=400)
+        best_rand = min(_loss(X, y, rw, np.zeros(c), _normalize) for rw in rand_w)
+        assert loss <= best_rand * 1.02
+
+    # 2. Correlated shares with CV folds must not stall after 25 line-search halvings
+    n = 300
+    y = np.arange(n) % 3
+    folds = (np.arange(n) % 5).astype(np.uint8)
+    X_corr = np.zeros((n, 3, 3), dtype=np.float64)
+    patterns = [(0.37, 0.90, 0.39), (0.16, 0.90, 0.17)]
+    for i in range(n):
+        pat = patterns[i % 2]
+        for m, p_true in enumerate(pat):
+            for c in range(3):
+                X_corr[i, m, c] = p_true if c == y[i] else (1.0 - p_true) / 2.0
+    w, _, _, loss, _, _, is_shares = _select_multiclass_weights_or_shares(
+        X_corr, y, fold_ids=folds, alphas=(0.0,), simplex=True, calibrate_temperature=False, forest_shares=True
+    )
+    assert is_shares
+    assert loss < 0.15
+
+    # 3. Tiny intercepts must not falsely converge before intercepts grow
+    X_tiny = np.zeros((n, 3, 3), dtype=np.float64)
+    for i in range(n):
+        for m, p_true in enumerate((0.10, 0.19, 0.20)):
+            for c in range(3):
+                X_tiny[i, m, c] = p_true if c == y[i] else (1.0 - p_true) / 2.0
+    _, _, _, loss_tiny, _, _, is_shares_tiny = _select_multiclass_weights_or_shares(
+        X_tiny, y, alphas=(0.0,), forest_shares=True
+    )
+    assert is_shares_tiny
+    assert loss_tiny < 1.15
+
+    # 4. Large finite shares rescale by max_pos instead of overflowing to +inf
+    raw_big = np.array([[1e308, 1e308, 0.0, -5.0]], dtype=np.float64)
+    loss_big = eval_oof_loss(raw_big, np.array([0.0]), task="multiclass", metric="class_share_logloss")
+    assert loss_big == pytest.approx(np.log(2.0), rel=1e-12)
+
+    # 5. Stage-1 screening must reject non-finite entries even on zero-weight rows
+    oof_nan = np.array([[[1.0, 0.0]], [[np.nan, 0.0]]], dtype=np.float64)
+    y_nan = np.array([0.0, 1.0], dtype=np.float64)
+    sw_nan = np.array([1.0, 0.0], dtype=np.float64)
+    out_s1 = np.empty(1, dtype=np.float64)
+    flc.basic._safe_call(
+        flc.basic._LIB.FLC_EnsembleScoreStage1OOF(
+            oof_nan.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            y_nan.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            sw_nan.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(2),
+            ctypes.c_int(1),
+            ctypes.c_int(2),
+            ctypes.c_int(6),
+            ctypes.c_double(1.0),
+            ctypes.c_int(1),
+            out_s1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+    )
+    assert np.isinf(out_s1[0])
+    assert out_s1[0] > 0
+
+    # 6. -inf min_rel_softmax_gain is rejected cleanly
+    with pytest.raises(flc.basic.FalcataError, match="min_rel_softmax_gain"):
+        _select_multiclass_weights_or_shares(
+            X_tiny, y, fold_ids=folds, forest_shares=True, min_rel_softmax_gain=float("-inf")
+        )
+
+
+def test_screening_and_ova_output_label():
+    """Screening out a non-forest candidate keeps softmax; multiclassova reports sigmoid."""
+    X, y = _data(n=600)
+    specs = [
+        ModelSpec("rf0", FAMILIES["rf"], archetype=0),
+        ModelSpec("rf1", FAMILIES["rf_deep"], archetype=0),
+        ModelSpec("gbdt0", {**FAMILIES["gbdt"], "num_leaves": 2, "learning_rate": 0.001}, archetype=0),
+    ]
+    ens = DiverseEnsemble(
+        specs=specs,
+        task="multiclass",
+        device_type="cpu",
+        nfold=3,
+        num_boost_round=15,
+        early_stopping_rounds=0,
+        successive_halving=True,
+        stage2_top_k=2,
+        stage1_rounds=10,
+        include_oblique=False,
+        feature_interactions=False,
+        groupby_aggs=False,
+        rff_kernel=False,
+        neural_tabular=False,
+    ).fit(X, y)
+    assert ens.multiclass_output_ == "softmax"
+    ens.select("nn_logistic_simplex")
+    assert ens.multiclass_output_ == "softmax"
+
+    ens_ova = _fit(["gbdt"], X=X, y=y, base_params={"objective": "multiclassova"})
+    assert ens_ova.multiclass_output_ == "sigmoid"

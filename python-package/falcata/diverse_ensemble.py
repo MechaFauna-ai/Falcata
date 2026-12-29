@@ -679,6 +679,7 @@ def _score_stage1_oof_native(
     selector: str,
     sigmoid: float = 1.0,
     num_threads: int = 0,
+    class_shares: bool = False,
 ) -> np.ndarray:
     """Evaluate Stage-1 OOF losses across all M candidate families natively in OpenMP C++."""
     oof_arr = np.ascontiguousarray(oof, dtype=np.float64)
@@ -687,7 +688,7 @@ def _score_stage1_oof_native(
         if oof_arr.ndim != 3:
             raise ValueError(f"multiclass Stage-1 OOF must be 3-D, got {oof_arr.shape}")
         n_rows, n_models, n_classes = oof_arr.shape
-        metric_kind = 4
+        metric_kind = 6 if class_shares else 4
     else:
         if oof_arr.ndim != 2:
             raise ValueError(f"scalar Stage-1 OOF must be 2-D, got {oof_arr.shape}")
@@ -2541,9 +2542,9 @@ class DiverseEnsemble:
         self._l2_neural_entries: List[Tuple[int, List[NeuralTabularModel]]] = []
         self.multiclass_temperature_: float = 1.0
         self.multiclass_temperature_applied_: bool = False
-        # "softmax" or "class_shares" (random forests only): how the selection turns raw scores into probabilities
-        # how the selector made probabilities from the blend: "softmax" or, for forests only, maybe "class_shares"
+        # how the selector made probabilities from the blend: "softmax", "sigmoid" (OVA), or "class_shares" (forests only)
         self.multiclass_output_: Optional[str] = None
+        self._candidates_only_forests_: Optional[bool] = None
         self.n_repeats_: int = 1
         self.repeated_cv_mode_: str = "single"
         self.repeated_fold_ids_: Optional[np.ndarray] = None
@@ -4673,6 +4674,30 @@ class DiverseEnsemble:
                     nested_fold_datasets.append(ds_f)
             self.cat_ctr_nested_applied_ = True
 
+        rff_cand_eligible = (
+            self.rff_kernel is True
+            and rff_obj_ok_upfront
+            and not _is_scipy_spmatrix(X)
+            and orig_num_cols is not None
+            and len(orig_num_cols) >= 1
+            and 1 + len(orig_num_cols) + self.rff_n_features <= 4096
+            and n_rows >= max(2, self.nfold_)
+        )
+        nt_cand_eligible = (
+            self.neural_tabular is True
+            and rff_obj_ok_upfront
+            and not _is_scipy_spmatrix(X)
+            and ((len(orig_num_cols) if orig_num_cols is not None else 0) + len(cat_indices)) >= 1
+            and n_rows >= max(4, self.nfold_)
+        )
+        self._candidates_only_forests_ = (
+            self.task == "multiclass"
+            and bool(self.specs_)
+            and not rff_cand_eligible
+            and not nt_cand_eligible
+            and all(_is_multiclass_forest_spec(sp, base_params) for sp in self.specs_)
+        )
+
         # Optional Stage-1 GPU batched successive-halving screening wave (preset="max"/"tabarena" or opt-in).
         has_fold_oof_encoder = self.cat_ctr_applied_ or (
             self.feature_pool_ is not None
@@ -4741,12 +4766,7 @@ class DiverseEnsemble:
             s1_use_fm = self.task == "multiclass"
             s1_nc = self.num_class_ if s1_use_fm else 1
             if s1_use_fm:
-                only_forests = (
-                    self.rff_kernel is not True
-                    and self.neural_tabular is not True
-                    and all(_is_multiclass_forest_spec(sp, base_params) for sp in self.specs_)
-                )
-                s1_metric_kind = 6 if only_forests else 4
+                s1_metric_kind = 6 if self._candidates_only_forests_ else 4
             elif self._soft_labels:
                 s1_metric_kind = 5
             elif self.task == "regression":
@@ -6900,6 +6920,8 @@ class DiverseEnsemble:
         Only then can a selection predict the normalized shares. With other candidates it always uses the softmax, also
         if it keeps only forests.
         """
+        if getattr(self, "_candidates_only_forests_", None) is False:
+            return False
         # RFF and neural candidates have no boosters
         n_forests = sum(boosters[0]._outputs_class_shares() for boosters in self.family_boosters_ if boosters)
         return 0 < n_forests == len(self.specs_)
@@ -6998,7 +7020,13 @@ class DiverseEnsemble:
                     forest_shares=self._has_only_forests(),
                 )
             )
-            self.multiclass_output_ = "class_shares" if class_shares else "softmax"
+            if class_shares:
+                self.multiclass_output_ = "class_shares"
+            else:
+                obj_mc = str(_canonicalize_params(self.base_params).get("objective", "multiclass")).strip().lower()
+                self.multiclass_output_ = (
+                    "sigmoid" if obj_mc in ("multiclassova", "multiclass_ova", "ova", "ovr") else "softmax"
+                )
             self.multiclass_temperature_ = float(mc_temp)
             self.multiclass_temperature_applied_ = bool(mc_temp_applied)
             dt_sel = float(time.perf_counter() - t0)
@@ -8126,6 +8154,7 @@ class DiverseEnsemble:
         state.setdefault("multiclass_temperature_", 1.0)
         state.setdefault("multiclass_temperature_applied_", False)
         state.setdefault("multiclass_output_", None)
+        state.setdefault("_candidates_only_forests_", None)
         state.setdefault("successive_halving", "auto")
         state.setdefault("stage1_nfold", 3)
         state.setdefault("stage1_rounds", 200)
