@@ -895,6 +895,8 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
             }
           }
         }
+        const std::vector<double> kept_means =
+            this->KeptMeansOfLaterTrees(m_rebuild_first, span_start, span_end, true);
         for (int iter = span_start; iter < span_end; ++iter) {
           this->Boosting();
           for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
@@ -904,10 +906,11 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
             const uint8_t rb = (iter == span_start) ? m_rebuild_first[static_cast<size_t>(tree_id)] : 0;
             const double isc = m_init_scores[static_cast<size_t>(tree_id)];
             const double m_shrink = (entry.learning_rate > 0.0) ? entry.learning_rate : shrinkage;
+            const double kept_mean_change = this->KeptMeanChange(kept_means, model_index, iter == span_start);
             nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
                 &nccl_gbdt_components_,
                 [&merged_scores, &rank_leaf_bufs, tree_leaf_prediction, ncol, fp, model_index, tree_id, &old_tree,
-                 entry, rb, isc, m_shrink, d_decay](NCCLGBDTComponent* thread_data) {
+                 entry, rb, isc, m_shrink, kept_mean_change, d_decay](NCCLGBDTComponent* thread_data) {
                   const data_size_t n_loc = thread_data->num_data_in_gpu();
                   const data_size_t start = fp ? 0 : thread_data->data_start_index();
                   auto& local_leaf_pred = rank_leaf_bufs[static_cast<size_t>(thread_data->local_gpu_rank())];
@@ -944,6 +947,9 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                       thread_data->train_score_updater()->AddScore(-isc, tree_id);
                     }
                   }
+                  if (kept_mean_change != 0.0) {
+                    thread_data->train_score_updater()->AddScore(kept_mean_change, tree_id);
+                  }
                   thread_data->train_score_updater()->AddScore(thread_data->tree_learner(), new_tree, tree_id);
                   new_tree->Shrinkage(entry.scale);
                   if (entry.bias != 0.0) {
@@ -979,6 +985,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
           thread_data->train_score_updater()->CopyFrom(*merged_scores[static_cast<size_t>(thread_data->local_gpu_rank())]);
         });
   } else {
+  const std::vector<double> kept_means = this->KeptMeansOfLaterTrees(rebuild_first_tree, 0, num_iterations, false);
   for (int iter = 0; iter < num_iterations; ++iter) {
     this->Boosting();
     for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
@@ -998,9 +1005,10 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
               ? this->ConstantClassScore(tree_id)
               : 0.0;
 
+      const double kept_mean_change = this->KeptMeanChange(kept_means, model_index, iter == 0);
       nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
           &nccl_gbdt_components_,
-          [this, &rank_leaf_bufs, tree_leaf_prediction, ncol, fp, model_index, tree_id, old_tree, rebuild_first,
+          [this, &rank_leaf_bufs, tree_leaf_prediction, ncol, fp, model_index, tree_id, old_tree, kept_mean_change, rebuild_first,
            init_score, d_decay, shrinkage, use_breiman_rf, is_const_class_rf,
            const_class_val, rf_bias,
            breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos](NCCLGBDTComponent* thread_data) {
@@ -1068,6 +1076,9 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
               new_tree->AddBias((1.0 - d_decay) * rf_bias);
             }
             this->FinishRefitTree(new_tree, model_index);
+            if (kept_mean_change != 0.0) {
+              thread_data->train_score_updater()->AddScore(kept_mean_change, tree_id);
+            }
             thread_data->train_score_updater()->AddScore(thread_data->tree_learner(), new_tree, tree_id);
             thread_data->SetTree(new_tree);
           });
