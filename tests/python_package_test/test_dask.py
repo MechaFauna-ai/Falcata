@@ -2,9 +2,11 @@
 """Tests for falcata.dask module"""
 
 import inspect
+import pickle
 import re
 import socket
 import time
+from collections import defaultdict
 from contextlib import nullcontext
 from itertools import groupby
 from sys import platform
@@ -1691,6 +1693,80 @@ def test_first_cause_of_a_failed_fit_is_found_with_another_default_client(cluste
         ]
         with pytest.raises(KeyError, match="the real cause"):
             lgb.dask._raise_first_cause(client, futures)
+
+
+@pytest.mark.parametrize("compression", ["quickscorer", "add"])
+def test_compressed_estimator_predicts_and_can_be_pickled(compression, cluster, rng):
+    X = rng.normal(size=(400, 3))
+    dX, dy = da.from_array(X, chunks=(200, 3)), da.from_array((X[:, 0] > 0).astype(int), chunks=200)
+    with Client(cluster) as client:
+        model = lgb.DaskFalcataClassifier(client=client, n_estimators=3, verbose=-1, compression=compression)
+        model.fit(dX, dy)
+        expected = model.to_local().predict_proba(X)
+        np.testing.assert_allclose(model.predict_proba(dX).compute(), expected)
+        assert model.client is client
+        for restored in (pickle.loads(pickle.dumps(model)), pickle.loads(pickle.dumps(model.to_local()))):
+            assert type(restored._compressed_model) is type(model._compressed_model)
+            local = restored.to_local() if isinstance(restored, lgb.DaskFalcataClassifier) else restored
+            np.testing.assert_allclose(local.predict_proba(X), expected)
+
+
+@pytest.mark.parametrize("labels", [np.array([3, 5, 9]), np.array(["a", "b", "c"])])
+def test_balanced_class_weight_is_computed_from_the_rows_of_all_workers(labels, cluster):
+    y = [np.repeat([0, 1], [90, 10]), np.repeat([1, 2], [20, 80])]
+    eval_y = [np.repeat([0, 2], [30, 10]), np.repeat([0], 20)]
+    with Client(cluster) as client:
+        worker_map = {}
+        for worker, codes, eval_codes in zip(client.scheduler_info(n_workers=-1)["workers"], y, eval_y, strict=True):
+            part = {"label": labels[codes], "eval_set": [(None, [labels[eval_codes]])]}
+            worker_map[worker] = client.scatter([part], workers=[worker])
+        classes, train_weight, eval_weight = lgb.dask._find_classes(
+            client=client, worker_map=worker_map, class_weight="balanced", eval_class_weight=["balanced"]
+        )
+        unchanged = lgb.dask._find_classes(
+            client=client, worker_map=worker_map, class_weight={labels[0]: 2.0}, eval_class_weight=[None]
+        )
+    np.testing.assert_array_equal(classes, labels)
+    # scikit-learn's formula: rows / (classes with rows * rows of the class)
+    assert train_weight == pytest.approx({labels[0]: 200 / 270, labels[1]: 200 / 90, labels[2]: 200 / 240})
+    assert eval_weight == [pytest.approx({labels[0]: 60 / 100, labels[2]: 60 / 20})]
+    assert unchanged[1:] == ({labels[0]: 2.0}, [None])
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_balanced_eval_class_weight_on_the_training_data(as_dict, cluster, rng):
+    X = rng.normal(size=(1000, 2))
+    y = (np.arange(1000) % 10 == 0).astype(int)
+    weights = ["balanced", {0: 1000 / 1800, 1: 1000 / 200}, None]
+    if as_dict:
+        weights = defaultdict(lambda: None, {0: weights[0], 1: weights[1]})
+    with Client(cluster):
+        dX, dy = da.from_array(X, chunks=(500, 2)), da.from_array(y, chunks=500)
+        model = lgb.DaskFalcataClassifier(n_estimators=2, num_leaves=3, verbose=-1)
+        # one fit, because the metrics of a fit are those of one worker
+        model.fit(dX, dy, eval_X=(dX, dX, dX), eval_y=(dy, dy, dy), eval_class_weight=weights)
+    balanced, explicit, unweighted = (m["binary_logloss"][-1] for m in model.evals_result_.values())
+    assert balanced == pytest.approx(explicit)
+    assert balanced > 2 * unweighted
+
+
+def test_balanced_class_weight_trains_like_the_weights_of_the_whole_data(cluster, rng):
+    n = 1200
+    X = rng.integers(0, 5, size=(n, 3)).astype(np.float64)
+    y = np.digitize(X[:, 0] + 3 * rng.normal(size=n), [1.0, 5.0])
+    order = np.argsort(y, kind="stable")
+    X, y = X[order], y[order]
+    weights = {i: n / (3 * np.sum(y == i)) for i in range(3)}
+    models = []
+    with Client(cluster):
+        for class_weight in ("balanced", weights):
+            model = lgb.DaskFalcataClassifier(class_weight=class_weight, n_estimators=5, num_leaves=7, verbose=-1)
+            dX, dy = da.from_array(X, chunks=(n // 2, 3)), da.from_array(y, chunks=n // 2)
+            model.fit(dX, dy, eval_X=dX, eval_y=dy, eval_class_weight=["balanced"])
+            assert model.get_params()["class_weight"] == class_weight
+            models.append(model.to_local())
+    # Dask may place the partitions differently in the second fit, which changes the bins a little
+    np.testing.assert_allclose(models[0].predict_proba(X), models[1].predict_proba(X), atol=0.03)
 
 
 def _fails_on_one_worker(y_true, y_pred):
