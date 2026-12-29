@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -37,6 +38,20 @@ def _expected_failed_checks(estimator):
 )
 def test_isolation_forest_sklearn_check_estimator(estimator, check):
     check(estimator)
+
+
+@pytest.mark.parametrize("estimator", [flc.IsolationForest, flc.FalcataIsolationForest])
+def test_isolation_forest_warns_that_sample_weight_is_ignored(estimator):
+    X = np.random.default_rng(0).normal(size=(100, 3))
+    model = estimator(n_estimators=5, random_state=0, device_type="cpu")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        plain = model.fit(X).score_samples(X)
+    with pytest.warns(UserWarning, match="ignores sample_weight") as caught:
+        weighted = model.fit(X, sample_weight=np.arange(100)).score_samples(X)
+    assert len(caught) == 1
+    assert caught[0].filename == __file__
+    np.testing.assert_array_equal(plain, weighted)
 
 
 @pytest.mark.parametrize("device", DEVICES)

@@ -374,3 +374,36 @@ def test_gbm_step_selects_trees_and_refits(objective, device):
     assert np.all(np.isfinite(preds))
     pdp = res.booster.partial_dependence(0, X, grid_resolution=15, method="brute", raw_score=False, device=device)
     assert pdp["average"].shape == (1, 15)
+
+
+@pytest.mark.parametrize(
+    ("metric", "higher_better"),
+    [("auc", True), ("average_precision", True), ("binary_logloss", False), ("binary_error", False)],
+)
+@pytest.mark.parametrize("device", DEVICES)
+def test_gbm_step_follows_the_direction_of_the_metric(metric, higher_better, device):
+    curves_with_a_choice = 0
+    for seed in range(6):
+        rng = np.random.default_rng(seed)
+        X = rng.standard_normal((int(rng.integers(200, 500)), 5))
+        y = (X[:, 0] + rng.standard_normal(len(X)) > 0).astype(np.float64)
+        res = flc.gbm_step(
+            X,
+            y,
+            params={"metric": metric, "learning_rate": 0.05, "max_depth": int(rng.integers(2, 5))},
+            n_folds=int(rng.integers(3, 6)),
+            init_trees=5,
+            step_size=int(rng.integers(5, 15)),
+            max_trees=150,
+            seed=seed,
+            device_type=device,
+        )
+        assert res.metric_name == f"valid {metric}"
+        best = res.cv_mean.argmax() if higher_better else res.cv_mean.argmin()
+        assert res.best_iteration == res.cv_trees[best] == res.booster.num_trees()
+        assert res.best_cv_score == res.cv_mean[best]
+        assert res.best_cv_se == res.cv_se[best]
+        distance = np.abs(res.cv_mean - res.best_cv_score)
+        assert res.one_se_iteration == res.cv_trees[distance <= res.best_cv_se + 1e-12].min()
+        curves_with_a_choice += np.ptp(res.cv_mean) > 0
+    assert curves_with_a_choice >= 3

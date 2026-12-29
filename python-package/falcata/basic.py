@@ -727,6 +727,13 @@ def _cint64_array_to_numpy(*, cptr: "ctypes._Pointer", length: int) -> np.ndarra
         raise RuntimeError("Expected int64 pointer")
 
 
+def _is_higher_better(metric_name: str) -> bool:
+    """Whether a higher value of a built-in metric is better."""
+    return metric_name in ("r2", "pearson") or metric_name.startswith(
+        ("auc", "ndcg@", "map@", "average_precision", "c_index", "era_corr", "era_sharpe")
+    )
+
+
 def _c_str(string: str) -> ctypes.c_char_p:
     """Convert a Python string to C string."""
     return ctypes.c_char_p(string.encode("utf-8"))
@@ -12957,13 +12964,7 @@ class Booster:
                         )
                     )
                 self.__name_inner_eval = [string_buffers[i].value.decode("utf-8") for i in range(self.__num_inner_eval)]
-                self.__higher_better_inner_eval = [
-                    name in ("r2", "pearson")
-                    or name.startswith(
-                        ("auc", "ndcg@", "map@", "average_precision", "c_index", "era_corr", "era_sharpe")
-                    )
-                    for name in self.__name_inner_eval
-                ]
+                self.__higher_better_inner_eval = [_is_higher_better(name) for name in self.__name_inner_eval]
 
 
 def predict_many(
