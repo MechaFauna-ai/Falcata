@@ -199,7 +199,7 @@ For general dense float inputs with low-cardinality features, setting `FALCATA_M
 
 For wide matrices with far more features than rows ($p \gg n$, e.g. gene expression or GWAS matrices), Falcata provides an opt-in $O(\text{mtry})$ ultra-wide tree learner on CPU, CUDA (with out-of-core GPU column streaming when columns exceed VRAM), and Apple Silicon Metal (`MetalWideTreeLearner`, tunable via `FALCATA_WIDE_GPU_COL_BUDGET_MB`).
 
-Activate it by setting **`wide_bynode_histograms=True`** together with `feature_fraction_bynode < 0.5` on datasets with at least `1024` features (see [`wide_bynode_histograms`](../reference/parameters.md#wide_bynode_histograms) for constraints). It also activates automatically when any of the custom per-node feature controls below is configured:
+Activate it by setting **`wide_bynode_histograms=True`** together with `feature_fraction_bynode < 0.5` on datasets with at least `1024` features (see [`wide_bynode_histograms`](../reference/parameters.md#wide_bynode_histograms)). It also activates automatically when custom per-node feature controls (`split_select_weights`, `always_split_variables`, or `feature_groups`) are configured:
 
 ```python
 params = {
@@ -212,12 +212,18 @@ params = {
 }
 ```
 
+**GPU eligibility constraints (`CUDAWideTreeLearner` / `MetalWideTreeLearner`):**
+
+- Requires **numerical features only** with at most **256 bins** per feature and `zero_as_missing=False`.
+- Requires standard scalar leaf-wise trees without `linear_tree`, `tree_growth="oblivious"`, `tree_mode="vector_leaf"`, `split_axis="sparse_oblique"`, monotone constraints, forced splits, `honest=True`, `post_prune_gamma > 0`, `pgbm_leaf_variance`, `era_split_mode`, CEGB penalties, non-default `missing_value_policy`, or L1/Huber/Fair/Quantile/MAPE objectives (and on CUDA, without `nonquant_deterministic` or `use_quantized_grad` for plain `wide_bynode_histograms` runs).
+- If `wide_bynode_histograms=True` is set on an ineligible GPU dataset or config (for example, one containing a categorical feature), Falcata falls back to the ordinary GPU learner instead of out-of-core wide streaming. By contrast, requesting custom per-node controls (`split_select_weights`, `always_split_variables`, `feature_groups`) on an ineligible GPU config raises an error.
+
 You can also guide feature sampling and split scoring across modalities or prior knowledge with:
 
 - `split_select_weights` — per-feature sampling probabilities (ranger-style weighted `mtry`)
 - `always_split_variables` — feature indices always included in every node's split candidate set
 - `feature_groups` — blockForest-style grouped feature sampling across omics modalities
-- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities)
+- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities); requires `feature_groups` to be set with one weight per group
 
 ---
 

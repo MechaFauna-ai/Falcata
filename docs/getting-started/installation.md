@@ -23,7 +23,7 @@ The prebuilt Linux x86_64 wheel is compiled with **CUDA 13** and embeds native G
 - **Driver requirement**: an NVIDIA driver supporting CUDA 13 (**R580 or newer**).
 - **Older GPUs (Pascal `sm_6x`, Volta `sm_70`)**: CUDA 13 drops support for architectures below `sm_75`. The prebuilt wheel fails fast on those devices; build from source with a CUDA 12.x toolkit instead.
 - **Python versions**: Python **3.10 through 3.14**. **`numpy>=1.21.3` is the sole required runtime dependency** (`scipy` is imported lazily only when sparse matrices are used; `narwhals` was removed in 1.4.0).
-- **Linux ARM64 & Jetson support**: Source builds support Linux ARM64 for CPU and CUDA, including Jetson Orin (`sm_87`) and Jetson Thor (`sm_110` with `compute_110` PTX via `CMakeLists.txt` / `tools/build-release-wheel.sh` when supported by `nvcc`). Compile-only CI jobs on native `ubuntu-24.04-arm` verify CPU and CUDA 13 builds targeting `sm_110` (`110-real`) and `sm_120` (`120-real`); `sm_87` and `compute_110` PTX are supported by the build scripts but not compiled in CI.
+- **Linux ARM64 & Jetson support**: Source builds support Linux ARM64 for CPU and CUDA, including Jetson Orin (`sm_87`) and Jetson Thor (`sm_110` with `compute_110` PTX via `CMakeLists.txt` / `tools/build-release-wheel.sh` when supported by `nvcc`). On native `ubuntu-24.04-arm`, CI runs the Python, C API, C++, and distributed test suites on CPU, and runs compile-only CUDA 13 checks targeting `sm_110` (`110-real`) and `sm_120` (`120-real`); `sm_87` and `compute_110` PTX are supported by the build scripts but not compiled in CI.
 
 ---
 

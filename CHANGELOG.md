@@ -487,7 +487,7 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   RF/multiclass trainers now enforce allowed-feature masks (#965); `num_gpu > 1`
   now runs RF/DART via NCCL, enables NCCL P2P by default, activates previously
   ignored NCCL GBDT row bagging, fixes NCCL validation double bias (#964), and
-  reaches full single-GPU CUDA feature parity across data-parallel NCCL and
+  expands to near-complete single-GPU CUDA feature parity across data-parallel NCCL and
   single-node feature-parallel modes (including `goss`, `mvs`,
   `rf_breiman_leaves`, `bagging_by_query`, `mape`/leaf renewal, `oblivious`,
   `honest`, `distributional`, `fairgbm`, `era_*`, `feature_neutral_lambda`,

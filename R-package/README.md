@@ -24,7 +24,7 @@ Falcata is not published to CRAN; install by building the CRAN-style tarball loc
 
 If you experience any issues with that, try ["Installing from Source with CMake"](#install). This can produce a more efficient version of the library on Windows systems with Visual Studio.
 
-Note: the CRAN-style tarball build (`build-cran-package.sh` / `Makevars.in`) compiles the CPU backend only; building from source with CMake (`build_r.R`) or linking a precompiled `lib_falcata` enables Apple Silicon Metal (`USE_METAL=ON` by default with AppleClang on macOS `arm64`) or CUDA when configured (see `device` in `falcata.xgbtrain` and `falcata.use_in_scDblFinder`). The R package also provides drop-in bioinformatics helpers (`falcata.ranger`, `falcata.treeInfo`, `falcata.xgbtrain`, and `falcata.use_in_scDblFinder`).
+Note: the CRAN-style tarball build (`build-cran-package.sh` / `Makevars.in`) compiles the CPU backend only. Building from source with CMake (`Rscript build_r.R`) enables Apple Silicon Metal (`USE_METAL=ON`) by default with AppleClang on macOS `arm64`, while `build_r.R` has no CUDA switch (`USE_CUDA` defaults to `OFF` in `CMakeLists.txt`). The R package also provides drop-in bioinformatics helpers (`falcata.ranger`, `falcata.treeInfo`, `falcata.xgbtrain`, and `falcata.use_in_scDblFinder`).
 
 If any of the above options do not work for you or do not meet your needs, please let the maintainers know by [opening an issue](https://github.com/MechaFauna-ai/Falcata/issues).
 

@@ -152,6 +152,8 @@ As of Falcata v1.5, **nearly every single-GPU CUDA training mode, objective, sam
 The following combinations are explicitly rejected when `num_gpu > 1` (use `num_gpu=1` instead):
 
 - `oob_early_stopping_window > 0`
+- Missing (`NaN`) training labels in `multi_regression`, `multi_label`, and `multi_quantile`
+- Custom per-node feature sampling/gain controls (`split_select_weights`, `always_split_variables`, `feature_groups`, `feature_group_weights`)
 - Multi-target `tree_mode="vector_leaf"` with `boosting="rf"` or `"dart"`
 - `tree_mode="vector_leaf"` with `tree_growth="oblivious"`
 - `tree_mode="vector_leaf"` with `era_split_mode`
