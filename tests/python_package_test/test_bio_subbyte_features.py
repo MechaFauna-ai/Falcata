@@ -76,11 +76,12 @@ def _encode_pgen_difflist(n_samples: int, diff_rows: list[int], diff_vals: list[
     out = bytearray(_encode_varint(L))
     if L == 0:
         return bytes(out)
-    sid_bytes = 1 if n_samples <= 256 else (2 if n_samples <= 65536 else 4)
+    # Per PLINK 2 spec: width is bytes needed to represent N itself (N=256 requires 2 bytes).
+    sid_bytes = 1 if n_samples < 256 else (2 if n_samples < 65536 else (3 if n_samples < 16777216 else 4))
     group_ct = (L + 63) // 64
     for g in range(group_ct):
         out.extend(int(diff_rows[g * 64]).to_bytes(sid_bytes, "little"))
-    # group byte lengths (group_ct - 1 bytes) — only needed when group_ct > 1
+    # group byte lengths (group_ct - 1 bytes), each stored as (byte_len - 63)
     deltas_per_group = []
     for g in range(group_ct):
         g_start = g * 64
@@ -92,7 +93,7 @@ def _encode_pgen_difflist(n_samples: int, diff_rows: list[int], diff_vals: list[
             prev = diff_rows[idx]
         deltas_per_group.append(bytes(gb))
     for g in range(group_ct - 1):
-        out.append(len(deltas_per_group[g]))
+        out.append(len(deltas_per_group[g]) - 63)
     # packed 2-bit values
     vbytes = bytearray((L + 3) // 4)
     for i, v in enumerate(diff_vals):
@@ -103,34 +104,66 @@ def _encode_pgen_difflist(n_samples: int, diff_rows: list[int], diff_vals: list[
     return bytes(out)
 
 
-def _write_plink_pgen_mode10(prefix: Path, G: np.ndarray) -> None:
-    """Write a PLINK 2 mode-0x10 .pgen mixing vtype=0 (2-bit), vtype=1 (1-bit), vtype=2 (LD), vtype=4 (sparse)."""
+def _write_plink_pgen_mode10(prefix: Path, G: np.ndarray, *, vtype_8bit: bool = True, len_bytes: int = 2) -> list[int]:
+    """Write a spec-compliant PLINK 2 mode-0x10 .pgen mixing vtypes 0, 1 (1-bit+difflist), 2/3 (LD), 4/5/6/7."""
     n, m = G.shape
     codes = np.where(np.isnan(G), 3, G).astype(np.uint8)
+    max_diff = n // 8
 
     vtypes = []
     records = []
     prev_ref = None
     for v in range(m):
         col = codes[:, v]
-        if v % 4 == 1 and np.all(col <= 1):
-            # vtype 1: 1-bit biallelic
+        if v % 8 == 1 and np.all(col <= 1):
+            # vtype 1: 1-bit pair_code=1 ({0, 1}) + ceil(N/8) bitarray + empty difflist (0x00)
             vtypes.append(1)
             buf = np.zeros((n + 7) // 8, dtype=np.uint8)
             for r in range(n):
                 if col[r]:
                     buf[r >> 3] |= 1 << (r & 7)
-            records.append(buf.tobytes())
+            records.append(bytes([1]) + buf.tobytes() + bytes([0]))
             prev_ref = col.copy()
-        elif v % 4 == 2 and prev_ref is not None:
+        elif v % 8 == 2 and prev_ref is not None and len(np.flatnonzero(col != prev_ref)) <= max_diff:
             # vtype 2: LD-compressed difflist vs prev_ref
             vtypes.append(2)
             diffs = np.flatnonzero(col != prev_ref)
             records.append(_encode_pgen_difflist(n, diffs.tolist(), col[diffs].tolist()))
-        elif v % 4 == 3:
+        elif v % 8 == 3 and prev_ref is not None:
+            # vtype 3: LD-compressed inverted (0<->2 applied AFTER difflist)
+            inv_col = np.where(col == 0, 2, np.where(col == 2, 0, col)).astype(np.uint8)
+            diffs = np.flatnonzero(inv_col != prev_ref)
+            if len(diffs) <= max_diff:
+                vtypes.append(3)
+                records.append(_encode_pgen_difflist(n, diffs.tolist(), inv_col[diffs].tolist()))
+            else:
+                vtypes.append(0)
+                buf = np.zeros((n + 3) // 4, dtype=np.uint8)
+                for r in range(n):
+                    buf[r >> 2] |= (col[r] & 3) << ((r & 3) << 1)
+                records.append(buf.tobytes())
+                prev_ref = col.copy()
+        elif v % 8 == 4 and len(np.flatnonzero(col != 0)) <= max_diff:
             # vtype 4: sparse difflist with majority genotype 0
             vtypes.append(4)
             diffs = np.flatnonzero(col != 0)
+            records.append(_encode_pgen_difflist(n, diffs.tolist(), col[diffs].tolist()))
+            prev_ref = col.copy()
+        elif v % 8 == 5 and np.all(col == 0):
+            # vtype 5: all category 0 (0-byte main track)
+            vtypes.append(5)
+            records.append(b"")
+            prev_ref = col.copy()
+        elif v % 8 == 6 and len(np.flatnonzero(col != 2)) <= max_diff:
+            # vtype 6: sparse difflist with majority genotype 2
+            vtypes.append(6)
+            diffs = np.flatnonzero(col != 2)
+            records.append(_encode_pgen_difflist(n, diffs.tolist(), col[diffs].tolist()))
+            prev_ref = col.copy()
+        elif v % 8 == 7 and len(np.flatnonzero(col != 3)) <= max_diff:
+            # vtype 7: sparse difflist with majority genotype 3 (missing)
+            vtypes.append(7)
+            diffs = np.flatnonzero(col != 3)
             records.append(_encode_pgen_difflist(n, diffs.tolist(), col[diffs].tolist()))
             prev_ref = col.copy()
         else:
@@ -142,17 +175,26 @@ def _write_plink_pgen_mode10(prefix: Path, G: np.ndarray) -> None:
             records.append(buf.tobytes())
             prev_ref = col.copy()
 
-    # Header: magic 0x6C 0x1B 0x10, M (u32), N (u32), ctrl=0x06 (8-bit vtype + 2-byte vlen)
+    # Spec control byte: bits 0..3 = (4 if 8-bit else 0) + (len_bytes - 1); bit 6 = 0x40 (trusted REF)
+    ctrl = 0x40 | ((4 if vtype_8bit else 0) + (len_bytes - 1))
     with open(prefix.with_suffix(".pgen"), "wb") as f:
         f.write(bytes([0x6C, 0x1B, 0x10]))
-        f.write(struct.pack("<IIB", m, n, 0x06))
+        f.write(struct.pack("<IIB", m, n, ctrl))
         num_blocks = (m + 65535) // 65536
-        # block offset table (8 bytes * num_blocks)
-        meta_end = 12 + num_blocks * 8 + m + m * 2
+        vt_bytes = m if vtype_8bit else (m + 1) // 2
+        meta_end = 12 + num_blocks * 8 + vt_bytes + m * len_bytes
         f.write(struct.pack("<Q", meta_end) * num_blocks)
-        f.write(bytes(vtypes))
-        f.writelines(struct.pack("<H", len(rec)) for rec in records)
+        if vtype_8bit:
+            f.write(bytes(vtypes))
+        else:
+            packed_vt = bytearray((m + 1) // 2)
+            for i, vt in enumerate(vtypes):
+                packed_vt[i >> 1] |= (vt & 0x0F) << ((i & 1) << 2)
+            f.write(packed_vt)
+        for rec in records:
+            f.write(len(rec).to_bytes(len_bytes, "little"))
         f.writelines(records)
+    return vtypes
 
 
 def _train_tree_dump_and_preds(X_or_ds, y, X_te, device: str, min_bits: int | None = None, **extra):
@@ -323,27 +365,57 @@ def test_read_plink_bed_zero_expansion_parity(tmp_path: Path, device: str, snp_m
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_read_plink_pgen_mode10_zero_expansion_parity(tmp_path: Path, device: str) -> None:
-    """PLINK 2 .pgen mode-0x10 reader (2-bit, 1-bit, LD, sparse difflist) matches expanded float32 bit-identically."""
+    """PLINK 2 .pgen mode-0x10 reader (vtypes 0..7) matches expanded float32 bit-identically."""
     rng = np.random.default_rng(88)
-    n, m = 290, 36
+    n, m = 320, 40
     G = rng.choice([0.0, 1.0, 2.0], size=(n, m), p=[0.6, 0.3, 0.1]).astype(np.float32)
-    # Make v % 4 == 1 strictly binary {0, 1} so vtype=1 (1-bit) is exercised.
-    for v in range(1, m, 4):
-        G[:, v] = (rng.random(n) < 0.25).astype(np.float32)
-    # Add missing values to 2-bit / LD / sparse variants.
-    for v in range(0, m, 4):
-        G[rng.random(n) < 0.05, v] = np.nan
+    for v in range(m):
+        if v % 8 == 0:
+            G[rng.random(n) < 0.05, v] = np.nan
+        elif v % 8 == 1:
+            # Strictly {0, 1} -> exercises vtype=1 and 1-bit downpack.
+            G[:, v] = (rng.random(n) < 0.25).astype(np.float32)
+        elif v % 8 == 2:
+            # Close to previous variant -> exercises vtype=2 (LD).
+            G[:, v] = G[:, v - 1].copy()
+            G[:10, v] = 2.0
+        elif v % 8 == 3:
+            # Inverted close to v-2 (last non-LD ref!) -> exercises vtype=3 (LD inverted).
+            ref = G[:, v - 2]
+            inv = np.where(ref == 0.0, 2.0, np.where(ref == 2.0, 0.0, ref))
+            inv[5:15] = 0.0
+            G[:, v] = inv
+        elif v % 8 == 4:
+            # Sparse maj 0 -> exercises vtype=4.
+            G[:, v] = 0.0
+            G[rng.choice(n, size=15, replace=False), v] = rng.choice([1.0, 2.0], size=15)
+        elif v % 8 == 5:
+            # All 0 -> exercises vtype=5 (empty 0-byte record).
+            G[:, v] = 0.0
+        elif v % 8 == 6:
+            # Sparse maj 2 -> exercises vtype=6.
+            G[:, v] = 2.0
+            G[rng.choice(n, size=15, replace=False), v] = rng.choice([0.0, 1.0], size=15)
+        elif v % 8 == 7:
+            # Sparse maj 3 (NaN) -> exercises vtype=7.
+            G[:, v] = np.nan
+            G[rng.choice(n, size=15, replace=False), v] = rng.choice([0.0, 1.0, 2.0], size=15)
     y = (
-        2.0 * np.nan_to_num(G[:, 0]) + 1.5 * G[:, 1] - 1.2 * np.nan_to_num(G[:, 2]) + 0.25 * rng.normal(size=n)
+        2.0 * np.nan_to_num(G[:, 0])
+        + 1.5 * G[:, 1]
+        - 1.2 * np.nan_to_num(G[:, 2])
+        + 0.9 * np.nan_to_num(G[:, 3])
+        + 0.25 * rng.normal(size=n)
     ).astype(np.float32)
 
     prefix = tmp_path / "toy_pgen"
-    _write_plink_pgen_mode10(prefix, G)
+    written_vtypes = _write_plink_pgen_mode10(prefix, G)
+    assert written_vtypes == [v % 8 for v in range(m)], f"Unexpected vtype fallback: {written_vtypes}"
 
     ds_pgen = flc.read_plink_pgen(prefix, label=y, params={"device_type": device})
     bw, _ = flc.dataset_bit_widths(ds_pgen)
-    assert np.all(bw[1::4] == 1)
-    assert np.all(bw[0::4] == 2)
+    assert np.all(bw[1::8] == 1)
+    assert np.all(bw[0::8] == 2)
 
     trees_pg, preds_pg, _ = _train_tree_dump_and_preds(ds_pgen, y, G, device)
     trees_ref, preds_ref, _ = _train_tree_dump_and_preds(G, y, G, device, min_bits=8)
@@ -352,24 +424,175 @@ def test_read_plink_pgen_mode10_zero_expansion_parity(tmp_path: Path, device: st
         assert t1["tree_structure"] == t2["tree_structure"]
 
 
+@pytest.mark.parametrize("device", DEVICES)
+def test_read_plink_pgen_1bit_all_pairs_and_multigroup_difflist(tmp_path: Path, device: str) -> None:
+    """Verify all 6 PLINK 2 1-bit pair codes with non-empty difflists, N=255/256 width, and multi-group difflists."""
+    rng = np.random.default_rng(15210)
+    # 1. All 6 1-bit pair codes {1:(0,1), 2:(0,2), 3:(0,3), 5:(1,2), 6:(1,3), 9:(2,3)} with non-empty difflists,
+    #    plus a multi-group (L=70 > 64) vtype=4 difflist at N=600 (exercises delta_bytes - 63!).
+    n = 600
+    pair_specs = [(1, 0, 1), (2, 0, 2), (3, 0, 3), (5, 1, 2), (6, 1, 3), (9, 2, 3)]
+    cols = []
+    vtypes = []
+    records = []
+    for pair_code, lo, hi in pair_specs:
+        bits = rng.integers(0, 2, size=n, dtype=np.uint8)
+        col = np.where(bits == 1, hi, lo).astype(np.uint8)
+        rare_vals = [c for c in (0, 1, 2, 3) if c not in (lo, hi)]
+        # 20 < floor(600 / 16) = 37 exceptions
+        diff_rows = sorted(rng.choice(n, size=20, replace=False).tolist())
+        diff_vals = [int(rare_vals[i % 2]) for i in range(len(diff_rows))]
+        for r, v in zip(diff_rows, diff_vals, strict=True):
+            col[r] = v
+        bitarr = np.zeros((n + 7) // 8, dtype=np.uint8)
+        for r in range(n):
+            if bits[r]:
+                bitarr[r >> 3] |= 1 << (r & 7)
+        rec = bytes([pair_code]) + bitarr.tobytes() + _encode_pgen_difflist(n, diff_rows, diff_vals)
+        cols.append(col)
+        vtypes.append(1)
+        records.append(rec)
+
+    # Variant 6: multi-group difflist (L=70 > 64, 2 groups, N=600 -> 2B sample IDs & (delta_bytes - 63))
+    mg_col = np.zeros(n, dtype=np.uint8)
+    mg_rows = [i * 8 + (i % 3) for i in range(70)]
+    mg_vals = [(i % 3) + 1 for i in range(70)]
+    for r, v in zip(mg_rows, mg_vals, strict=True):
+        mg_col[r] = v
+    cols.append(mg_col)
+    vtypes.append(4)
+    records.append(_encode_pgen_difflist(n, mg_rows, mg_vals))
+
+    m = len(cols)
+    G_u8 = np.column_stack(cols)
+    G_f32 = np.where(G_u8 == 3, np.nan, G_u8).astype(np.float32)
+
+    fpath = tmp_path / "all_1bit_and_mg.pgen"
+    meta = bytes(vtypes) + b"".join(len(rec).to_bytes(2, "little") for rec in records)
+    with open(fpath, "wb") as f:
+        f.write(bytes([0x6C, 0x1B, 0x10]))
+        f.write(struct.pack("<IIB", m, n, 0x45))  # 8-bit vtype, 2-byte vlen
+        f.write(struct.pack("<Q", 12 + 8 + len(meta)))
+        f.write(meta)
+        f.writelines(records)
+
+    params = {
+        "objective": "regression",
+        "verbosity": -1,
+        "learning_rate": 1.0,
+        "min_data_in_leaf": 1,
+        "max_depth": 4,
+        "num_leaves": 16,
+        "device_type": device,
+        "enable_bundle": False,
+    }
+    for j in range(m):
+        lbl = np.where(np.isnan(G_f32[:, j]), -5.0, G_f32[:, j]).astype(np.float64)
+        ds = flc.read_plink_pgen(fpath, label=lbl, params={"device_type": device, "enable_bundle": False})
+        pred = flc.train(params, ds, 1).predict(G_f32, device="cpu")
+        assert float(np.max(np.abs(pred - lbl))) < 1e-4, f"Mismatch on variant {j} (vtype={vtypes[j]})"
+
+    # 2. Sample-ID byte width boundary at N=255 (1B) vs N=256 (2B) with difflists.
+    for n_b in (255, 256):
+        col = np.zeros(n_b, dtype=np.uint8)
+        drows = [0, 31, 128, n_b - 1]
+        dvals = [1, 2, 3, 2]
+        for r, v in zip(drows, dvals, strict=True):
+            col[r] = v
+        rec = _encode_pgen_difflist(n_b, drows, dvals)
+        bp = tmp_path / f"sid_width_{n_b}.pgen"
+        meta_b = bytes([4]) + len(rec).to_bytes(1, "little")
+        bp.write_bytes(
+            bytes([0x6C, 0x1B, 0x10])
+            + struct.pack("<IIB", 1, n_b, 0x44)
+            + struct.pack("<Q", 12 + 8 + len(meta_b))
+            + meta_b
+            + rec
+        )
+        X_b = np.where(col == 3, np.nan, col).astype(np.float32)[:, None]
+        lbl_b = np.where(col == 3, -5.0, col).astype(np.float64)
+        ds_b = flc.read_plink_pgen(bp, label=lbl_b, params={"device_type": device, "enable_bundle": False})
+        pred_b = flc.train(params, ds_b, 1).predict(X_b, device="cpu")
+        assert float(np.max(np.abs(pred_b - lbl_b))) < 1e-4
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_read_plink_pgen_spec_storage_modes_and_mode02(tmp_path: Path, device: str) -> None:
+    """Issue #1521: standard PLINK 2 control bytes (4-bit/8-bit vtypes x 1..4B vlens) and mode 0x02 read exact genotypes."""
+    rng = np.random.default_rng(1521)
+    params = {
+        "objective": "regression",
+        "verbosity": -1,
+        "learning_rate": 1.0,
+        "min_data_in_leaf": 1,
+        "device_type": device,
+        "enable_bundle": False,
+    }
+    # 1. Exact reproducer matrix from #1521 (4-bit vtypes with 1..4-byte vlens) + 8-bit vtypes (4..7).
+    for n, lb, v8 in (
+        (1000, 1, False),
+        (3000, 2, False),
+        (3000, 3, False),
+        (400, 2, False),
+        (1000, 3, False),
+        (1000, 4, False),
+        (256, 1, True),
+        (600, 2, True),
+        (500, 3, True),
+        (500, 4, True),
+    ):
+        g = rng.integers(0, 3, (12, n)).astype(np.uint8)
+        p = np.zeros((12, -(-n // 4) * 4), np.uint8)
+        p[:, :n] = g
+        rec = (p.reshape(12, -1, 4) << np.array([0, 2, 4, 6], np.uint8)).sum(2, dtype=np.uint8)
+        fmt = (4 if v8 else 0) + (lb - 1)
+        head = b"\x6c\x1b\x10" + np.array([12, n], "<u4").tobytes() + bytes([0x40 | fmt])
+        vt = bytes(12 if v8 else (12 + 1) // 2)
+        vl = b"".join(int(rec.shape[1]).to_bytes(lb, "little") for _ in range(12))
+        meta = vt + vl
+        off = (len(head) + 8 + len(meta)).to_bytes(8, "little")
+        fpath = tmp_path / f"spec_{n}_{lb}_{int(v8)}.pgen"
+        fpath.write_bytes(head + off + meta + rec.tobytes())
+        X_ref = g.T.astype(np.float64)
+        for j in (0, 5, 11):
+            ds = flc.read_plink_pgen(fpath, label=g[j].astype(float), params={"device_type": device})
+            pred = flc.train(params, ds, 1).predict(X_ref)
+            assert np.max(np.abs(pred - g[j])) < 1e-3, f"Mismatch for n={n}, lb={lb}, v8={v8}, j={j}"
+
+    # 2. Mode 0x02 fixed-width 2-bit hardcalls: 12-byte header must be skipped (not read as genotypes).
+    n2, m2 = 257, 10
+    g2 = rng.integers(0, 3, (m2, n2)).astype(np.uint8)
+    p2 = np.zeros((m2, -(-n2 // 4) * 4), np.uint8)
+    p2[:, :n2] = g2
+    rec2 = (p2.reshape(m2, -1, 4) << np.array([0, 2, 4, 6], np.uint8)).sum(2, dtype=np.uint8)
+    head2 = b"\x6c\x1b\x02" + np.array([m2, n2], "<u4").tobytes() + bytes([0x40])
+    f02 = tmp_path / "mode02.pgen"
+    f02.write_bytes(head2 + rec2.tobytes())
+    X_ref2 = g2.T.astype(np.float64)
+    for j in range(m2):
+        ds = flc.read_plink_pgen(f02, label=g2[j].astype(float), params={"device_type": device})
+        pred = flc.train(params, ds, 1).predict(X_ref2)
+        assert np.max(np.abs(pred - g2[j])) < 1e-3
+
+
 def test_read_plink_pgen_damaged_headers_and_varints_reject_fast(tmp_path: Path) -> None:
     """Damaged 12-byte .pgen headers and malformed difflist varints fail fast without huge allocations (#1511)."""
     # 1. All three reproducer headers from issue #1511 must fail immediately (< 0.5 s) without allocating GiBs.
     for idx, (variants, samples) in enumerate(((2**31 - 1, 100), (100, 2**31 - 1), (2**30, 2**30))):
         prefix = tmp_path / f"damaged_hdr_{idx}"
         prefix.with_suffix(".pgen").write_bytes(
-            bytes([0x6C, 0x1B, 0x10]) + struct.pack("<IIB", variants, samples, 0x06)
+            bytes([0x6C, 0x1B, 0x10]) + struct.pack("<IIB", variants, samples, 0x45)
         )
         t0 = time.perf_counter()
         with pytest.raises(flc.basic.FalcataError, match="truncated mode-0x10"):
             flc.read_plink_pgen(prefix, label=np.zeros(100), params={"verbose": -1})
         assert time.perf_counter() - t0 < 0.5
 
-    # 2. Mode 0x03 truncated 11-byte file with huge header counts.
+    # 2. Mode 0x03 (fixed-width unphased dosages) cleanly rejected.
     prefix_03 = tmp_path / "damaged_mode03"
-    prefix_03.with_suffix(".pgen").write_bytes(bytes([0x6C, 0x1B, 0x03]) + struct.pack("<II", 2**31 - 1, 100))
+    prefix_03.with_suffix(".pgen").write_bytes(bytes([0x6C, 0x1B, 0x03]) + struct.pack("<IIB", 1, 100, 0x40))
     t0 = time.perf_counter()
-    with pytest.raises(flc.basic.FalcataError, match="truncated mode-0x03"):
+    with pytest.raises(flc.basic.FalcataError, match="fixed-width dosage PGEN mode 0x03"):
         flc.read_plink_pgen(prefix_03, label=np.zeros(100), params={"verbose": -1})
     assert time.perf_counter() - t0 < 0.5
 
@@ -378,7 +601,7 @@ def test_read_plink_pgen_damaged_headers_and_varints_reject_fast(tmp_path: Path)
     prefix_vi = tmp_path / "damaged_varint"
     prefix_vi.with_suffix(".pgen").write_bytes(
         bytes([0x6C, 0x1B, 0x10])
-        + struct.pack("<IIB", 1, 32, 0x06)
+        + struct.pack("<IIB", 1, 32, 0x45)
         + struct.pack("<Q", 23)
         + bytes([4])
         + struct.pack("<H", len(bad_rec))
@@ -391,7 +614,7 @@ def test_read_plink_pgen_damaged_headers_and_varints_reject_fast(tmp_path: Path)
     prefix_huge_n = tmp_path / "damaged_huge_n_difflist"
     prefix_huge_n.with_suffix(".pgen").write_bytes(
         bytes([0x6C, 0x1B, 0x10])
-        + struct.pack("<IIB", 1, 2**31 - 1, 0x06)
+        + struct.pack("<IIB", 1, 2**31 - 1, 0x45)
         + struct.pack("<Q", 23)
         + bytes([4])
         + struct.pack("<H", 1)

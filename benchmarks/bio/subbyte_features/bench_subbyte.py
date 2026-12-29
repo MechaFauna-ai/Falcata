@@ -318,13 +318,13 @@ def _bench_workloads() -> List[Dict[str, Any]]:
             f.write(bytes([0x6C, 0x1B, 0x01]))
             f.write(np.ascontiguousarray(packed_bed).tobytes())
 
-        # Fast mode-0x03 .pgen writer (0->00, 1->01, 2->10, 3->11)
+        # Fast PLINK 2 mode-0x02 fixed-width 2-bit hardcall writer (0->00, 1->01, 2->10, 3->11)
         G_pad2 = np.vstack([G_code, np.zeros((pad, p2), dtype=np.uint8)]) if pad else G_code
         G2_4 = G_pad2.reshape(-1, 4, p2)
         packed_pgen = (G2_4[:, 0, :] | (G2_4[:, 1, :] << 2) | (G2_4[:, 2, :] << 4) | (G2_4[:, 3, :] << 6)).T
         with open(bed_prefix.with_suffix(".pgen"), "wb") as f:
-            f.write(bytes([0x6C, 0x1B, 0x03]))
-            f.write(struct.pack("<II", p2, n2))
+            f.write(bytes([0x6C, 0x1B, 0x02]))
+            f.write(struct.pack("<IIB", p2, n2, 0x40))
             f.write(np.ascontiguousarray(packed_pgen).tobytes())
 
         w2: Dict[str, Any] = {
