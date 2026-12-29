@@ -939,3 +939,235 @@ TEST(RangerCompactPredictCPU, EdgeBatchSizesImpureLeavesSEAndRootLeaf) {
     EXPECT_EQ(lb1, lb4);
   }
 }
+
+namespace {
+
+void BuildWideOneHotData(int32_t n_rows, int32_t n_cols, uint64_t seed,
+                         std::vector<float>* X, std::vector<float>* y_cls, std::vector<float>* y_reg) {
+  std::mt19937_64 rng(seed);
+  std::uniform_int_distribution<int32_t> col_dist(0, n_cols - 1);
+  std::uniform_real_distribution<float> u01(0.0f, 1.0f);
+  X->assign(static_cast<size_t>(n_rows) * static_cast<size_t>(n_cols), 0.0f);
+  y_cls->resize(static_cast<size_t>(n_rows));
+  y_reg->resize(static_cast<size_t>(n_rows));
+  for (int32_t r = 0; r < n_rows; ++r) {
+    float score = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+      const int32_t c = col_dist(rng);
+      (*X)[static_cast<size_t>(r) * static_cast<size_t>(n_cols) + static_cast<size_t>(c)] = 1.0f;
+      if (c < 20) score += 1.0f;
+    }
+    // Inject special columns: col 0 globally constant (0), col 1 all-NaN, col 2 single value + NaN.
+    (*X)[static_cast<size_t>(r) * static_cast<size_t>(n_cols) + 0] = 0.0f;
+    (*X)[static_cast<size_t>(r) * static_cast<size_t>(n_cols) + 1] = std::numeric_limits<float>::quiet_NaN();
+    (*X)[static_cast<size_t>(r) * static_cast<size_t>(n_cols) + 2] =
+        (r % 7 == 0) ? std::numeric_limits<float>::quiet_NaN() : 3.5f;
+    if (u01(rng) < 0.02f) {
+      (*X)[static_cast<size_t>(r) * static_cast<size_t>(n_cols) + 3] = std::numeric_limits<float>::quiet_NaN();
+    }
+    (*y_reg)[static_cast<size_t>(r)] = score + 0.5f * static_cast<float>(r % 5);
+    (*y_cls)[static_cast<size_t>(r)] = static_cast<float>((static_cast<int32_t>(score) + (r % 3)) % 3);
+  }
+}
+
+void AssertSameTreesBitwise(const RangerForestModel& a, const RangerForestModel& b) {
+  ASSERT_EQ(a.trees.size(), b.trees.size());
+  for (size_t t = 0; t < a.trees.size(); ++t) {
+    const RangerTree& ta = a.trees[t];
+    const RangerTree& tb = b.trees[t];
+    ASSERT_EQ(ta.left_child.size(), tb.left_child.size()) << "tree=" << t;
+    std::vector<std::pair<int32_t, int32_t>> stack = {{0, 0}};
+    while (!stack.empty()) {
+      const auto [ia, ib] = stack.back();
+      stack.pop_back();
+      EXPECT_EQ(ta.split_feature[static_cast<size_t>(ia)], tb.split_feature[static_cast<size_t>(ib)]);
+      EXPECT_DOUBLE_EQ(ta.split_threshold[static_cast<size_t>(ia)], tb.split_threshold[static_cast<size_t>(ib)]);
+      EXPECT_EQ(ta.default_left[static_cast<size_t>(ia)], tb.default_left[static_cast<size_t>(ib)]);
+      EXPECT_EQ(ta.leaf_count[static_cast<size_t>(ia)], tb.leaf_count[static_cast<size_t>(ib)]);
+      const bool la = ta.left_child[static_cast<size_t>(ia)] < 0;
+      const bool lb = tb.left_child[static_cast<size_t>(ib)] < 0;
+      ASSERT_EQ(la, lb);
+      if (!la) {
+        stack.emplace_back(ta.left_child[static_cast<size_t>(ia)], tb.left_child[static_cast<size_t>(ib)]);
+        stack.emplace_back(ta.right_child[static_cast<size_t>(ia)], tb.right_child[static_cast<size_t>(ib)]);
+      }
+    }
+  }
+}
+
+}  // namespace
+
+TEST(RangerKnownConstantCPU, WideOneHotMissingAndSpecialModes) {
+  const int32_t n_rows = 400;
+  const int32_t n_cols = 200;
+  std::vector<float> X, y_cls, y_reg;
+  BuildWideOneHotData(n_rows, n_cols, 77ULL, &X, &y_cls, &y_reg);
+
+  std::vector<double> split_w(static_cast<size_t>(n_cols), 1.0);
+  split_w[0] = 0.0;
+  split_w[4] = 3.0;
+  const int32_t always_vars[2] = {0, 2};
+
+  // Exercise RF (gini + variance), ExtraTrees (geurts + ranger extratrees), AIR mode, always_split, weighted select.
+  for (int32_t split_rule : {Falcata::kRangerSplitGini, Falcata::kRangerSplitVariance,
+                             Falcata::kRangerSplitExtraTrees, Falcata::kRangerSplitGeurts}) {
+    const bool is_reg = (split_rule == Falcata::kRangerSplitVariance);
+    RangerParams p;
+    p.task_type = is_reg ? kRangerTaskRegression : kRangerTaskProbability;
+    p.split_rule = split_rule;
+    p.sklearn_rules = 1;
+    p.num_trees = 4;
+    p.mtry = 12;
+    p.min_node_size = 2;
+    p.replace = 0;
+    p.sample_fraction = 1.0;
+    p.seed = 123u;
+    p.num_threads = 4;
+
+    RangerFitInput in;
+    in.x = X.data();
+    in.y = is_reg ? y_reg.data() : y_cls.data();
+    in.n_rows = n_rows;
+    in.n_features = n_cols;
+    in.num_classes = is_reg ? 1 : 3;
+
+    auto m4 = FitRangerForestCPU(in, p);
+    VerifyTrainingLeafRoutingExact(*m4, X, is_reg ? y_reg : y_cls, n_rows);
+
+    // Multi-thread vs single-thread must be bit-identical.
+    RangerParams p1 = p;
+    p1.num_threads = 1;
+    auto m1 = FitRangerForestCPU(in, p1);
+    AssertSameTreesBitwise(*m1, *m4);
+
+    if (split_rule != Falcata::kRangerSplitGeurts) {
+      // AIR mode + always_split_vars + split_select_weights: verify thread-invariance and non-degenerate splits.
+      RangerParams p_air = p;
+      p_air.importance_mode = Falcata::kRangerImpImpurityCorrected;
+      RangerFitInput in_w = in;
+      in_w.always_split_vars = always_vars;
+      in_w.n_always_split = 2;
+      in_w.split_select_weights = split_w.data();
+      auto m_air4 = FitRangerForestCPU(in_w, p_air);
+      RangerParams p_air1 = p_air;
+      p_air1.num_threads = 1;
+      auto m_air1 = FitRangerForestCPU(in_w, p_air1);
+      AssertSameTreesBitwise(*m_air1, *m_air4);
+      EXPECT_EQ(m_air4->importance_raw.size(), static_cast<size_t>(n_cols));
+      // Verify feature 0 (weight 0, always_split, globally constant) is never chosen as a split feature.
+      for (const auto& t : m_air4->trees) {
+        for (int32_t sf : t.split_feature) {
+          EXPECT_NE(sf, 0);
+          EXPECT_NE(sf, 1);
+        }
+      }
+    }
+  }
+}
+
+#ifdef USE_CUDA
+TEST(RangerKnownConstantCUDA, WideOneHotMissingAndCPUParity) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  const int32_t n_rows = 400;
+  const int32_t n_cols = 200;
+  std::vector<float> X, y_cls, y_reg;
+  BuildWideOneHotData(n_rows, n_cols, 77ULL, &X, &y_cls, &y_reg);
+
+  std::vector<double> split_w(static_cast<size_t>(n_cols), 1.0);
+  split_w[0] = 0.0;
+  split_w[4] = 3.0;
+  const int32_t always_vars[2] = {0, 2};
+
+  for (int32_t split_rule : {Falcata::kRangerSplitGini, Falcata::kRangerSplitVariance,
+                             Falcata::kRangerSplitExtraTrees, Falcata::kRangerSplitGeurts}) {
+    const bool is_reg = (split_rule == Falcata::kRangerSplitVariance);
+    RangerParams p;
+    p.task_type = is_reg ? kRangerTaskRegression : kRangerTaskProbability;
+    p.split_rule = split_rule;
+    p.sklearn_rules = 1;
+    p.num_trees = 4;
+    p.mtry = 12;
+    p.min_node_size = 2;
+    p.replace = 0;
+    p.sample_fraction = 1.0;
+    p.seed = 123u;
+    p.num_threads = 4;
+
+    RangerFitInput in;
+    in.x = X.data();
+    in.y = is_reg ? y_reg.data() : y_cls.data();
+    in.n_rows = n_rows;
+    in.n_features = n_cols;
+    in.num_classes = is_reg ? 1 : 3;
+
+    auto cpu_m = FitRangerForestCPU(in, p);
+    auto gpu_m = FitRangerForestCUDA(in, p);
+    ASSERT_TRUE(gpu_m->used_cuda);
+    VerifyTrainingLeafRoutingExact(*gpu_m, X, is_reg ? y_reg : y_cls, n_rows);
+
+    // Geurts is guaranteed bit-exact CPU == CUDA.
+    if (split_rule == Falcata::kRangerSplitGeurts) {
+      AssertSameTreesBitwise(*cpu_m, *gpu_m);
+    } else {
+      // Also exercise weighted split_select_weights + always_split_vars + AIR mode on CUDA, verifying determinism and
+      // that globally constant/all-NaN features (0, 1) are never selected.
+      RangerParams p_air = p;
+      p_air.importance_mode = Falcata::kRangerImpImpurityCorrected;
+      RangerFitInput in_w = in;
+      in_w.always_split_vars = always_vars;
+      in_w.n_always_split = 2;
+      in_w.split_select_weights = split_w.data();
+      auto gpu_air1 = FitRangerForestCUDA(in_w, p_air);
+      auto gpu_air2 = FitRangerForestCUDA(in_w, p_air);
+      AssertSameTreesBitwise(*gpu_air1, *gpu_air2);
+      for (const auto& t : gpu_air1->trees) {
+        for (int32_t sf : t.split_feature) {
+          EXPECT_NE(sf, 0);
+          EXPECT_NE(sf, 1);
+        }
+      }
+    }
+  }
+
+  // Exercise GeurtsCandidateKernel (>8192 rows) with many constant columns and large mtry: CPU == CUDA must be
+  // bit-identical and race-free across warps.
+  {
+    const int32_t n_large = 10000;
+    const int32_t p_large = 64;
+    std::vector<float> Xl, ycl, yrl;
+    BuildWideOneHotData(n_large, p_large, 31415ULL, &Xl, &ycl, &yrl);
+    // Make half of the columns globally constant so many pre-scored candidates in GeurtsCandidateKernel have varies==0.
+    for (int32_t r = 0; r < n_large; ++r) {
+      for (int32_t f = 0; f < 32; ++f) {
+        Xl[static_cast<size_t>(r) * static_cast<size_t>(p_large) + static_cast<size_t>(f)] = 0.0f;
+      }
+    }
+    RangerParams pl;
+    pl.task_type = kRangerTaskProbability;
+    pl.split_rule = Falcata::kRangerSplitGeurts;
+    pl.sklearn_rules = 1;
+    pl.num_trees = 3;
+    pl.mtry = 32;
+    pl.min_node_size = 2;
+    pl.max_depth = 6;
+    pl.replace = 0;
+    pl.sample_fraction = 1.0;
+    pl.seed = 2026u;
+    pl.num_threads = 4;
+
+    RangerFitInput inl;
+    inl.x = Xl.data();
+    inl.y = ycl.data();
+    inl.n_rows = n_large;
+    inl.n_features = p_large;
+    inl.num_classes = 3;
+
+    auto cpu_l = FitRangerForestCPU(inl, pl);
+    auto gpu_l = FitRangerForestCUDA(inl, pl);
+    AssertSameTreesBitwise(*cpu_l, *gpu_l);
+  }
+}
+#endif

@@ -1461,3 +1461,71 @@ for cls in (flc.FalcataExtraTreesClassifier, flc.FalcataRandomForestClassifier,
         raise AssertionError("bad input was accepted")
 """
     subprocess.run([sys.executable, "-W", "ignore", "-c", code], check=True)
+
+
+@pytest.mark.parametrize("cls", FORESTS)
+@pytest.mark.parametrize("max_features", [1, "sqrt", 1.0])
+def test_known_constant_onehot_and_missing(cls, max_features):
+    """Wide one-hot features with constant and NaN columns: audit trees and verify CPU/CUDA/thread parity."""
+    rng = np.random.default_rng(1324)
+    n_rows, n_cols = 250, 180
+    X = np.zeros((n_rows, n_cols), dtype=np.float32)
+    cols = rng.integers(0, n_cols, size=(n_rows, 3))
+    X[np.repeat(np.arange(n_rows), 3), cols.ravel()] = 1.0
+    X[:, :15] = 0.0  # globally constant
+    X[:, 15:20] = np.nan  # all missing
+    X[::5, 20:25] = np.nan  # single value + missing
+    X[rng.random(X.shape) < 0.02] = np.nan
+    is_clf = cls in (flc.FalcataExtraTreesClassifier, flc.FalcataRandomForestClassifier)
+    signal = X[:, 25:55]
+    signal_sum = np.nan_to_num(signal, nan=0.0).sum(axis=1)
+    y = (
+        ((signal_sum > 0.5).astype(np.int32) + (rng.integers(0, 2, size=n_rows))) % 3
+        if is_clf
+        else (signal_sum + rng.normal(0.0, 0.3, size=n_rows)).astype(np.float32)
+    )
+    is_rf = cls in RANDOM_FORESTS
+    n_classes = 3 if is_clf else None
+    mtry = _resolve_max_features(max_features, n_cols)
+
+    models = {}
+    for device in DEVICES:
+        model = cls(
+            n_estimators=4,
+            max_features=max_features,
+            bootstrap=False,
+            random_state=17,
+            n_jobs=4,
+            device=device,
+        ).fit(X, y)
+        models[device] = model
+        for t in range(model._num_trees_fit):
+            audit_tree(
+                model.tree_info(t),
+                X,
+                y,
+                np.ones(n_rows, dtype=np.int64),
+                np.ones(n_rows, dtype=np.float64),
+                n_classes,
+                mtry=mtry,
+                min_split=2,
+                min_leaf=1,
+                min_weight=0.0,
+                max_depth=None,
+                best=is_rf,
+            )
+
+    # Single-thread vs multi-thread CPU must be bit-identical.
+    cpu_1 = cls(
+        n_estimators=4,
+        max_features=max_features,
+        bootstrap=False,
+        random_state=17,
+        n_jobs=1,
+        device="cpu",
+    ).fit(X, y)
+    assert_same_model(cpu_1, models["cpu"], X)
+
+    # Extra-Trees must be bit-identical across CPU and CUDA.
+    if not is_rf and "cuda" in models:
+        assert_same_model(models["cpu"], models["cuda"], X)

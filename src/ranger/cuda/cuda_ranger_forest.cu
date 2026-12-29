@@ -63,11 +63,213 @@ struct CandSplitDev {
   uint8_t bin_thr;
   uint8_t default_left;
   uint8_t is_cat;
-  uint8_t varies;    // the feature is not constant in the node
-  uint8_t next_bin;  // next occupied bin of the node, or missing
+  uint8_t varies;       // the feature is not constant in the node
+  uint8_t next_bin;     // next occupied bin of the node, or missing
   uint8_t has_missing;  // the feature has missing values in the node
+  uint8_t child_const;  // bit 0: feat_id constant in left child; bit 1: in right child
   uint64_t cat_mask[4];
 };
+
+struct RangerParentConstDev {
+  int32_t parent_orig;
+  int32_t extra_feat;
+};
+
+// Propagate parent known-constant bitsets to children on device and set any split feature made constant.
+__global__ void RangerCopyConstKernel(
+    const uint32_t* src_bits,
+    const int32_t* src_cnt,
+    const RangerParentConstDev* parent_info,
+    int32_t n_children,
+    int32_t const_words,
+    uint32_t* dst_bits,
+    int32_t* dst_cnt) {
+  const int32_t cid = static_cast<int32_t>(blockIdx.x);
+  if (cid >= n_children) return;
+  const RangerParentConstDev info = parent_info[cid];
+  const uint32_t* src = src_bits + static_cast<size_t>(info.parent_orig) * static_cast<size_t>(const_words);
+  uint32_t* dst = dst_bits + static_cast<size_t>(cid) * static_cast<size_t>(const_words);
+  for (int32_t w = static_cast<int32_t>(threadIdx.x); w < const_words; w += static_cast<int32_t>(blockDim.x)) {
+    dst[w] = src[w];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int32_t cnt = src_cnt[info.parent_orig];
+    const int32_t ef = info.extra_feat;
+    if (ef >= 0) {
+      const uint32_t mask = 1u << (ef & 31);
+      if ((dst[ef >> 5] & mask) == 0u) {
+        dst[ef >> 5] |= mask;
+        ++cnt;
+      }
+    }
+    dst_cnt[cid] = cnt;
+  }
+}
+
+// Device-side Round 0 uniform candidate generation for sklearn_rules (one 128-thread block per node).
+// Preserves exact candidate set (Round 0 tie-breaks by feat_id, independent of slot order).
+__global__ void RangerDrawRound0Kernel(
+    const ActiveNodeDev* spl_nodes,
+    const int32_t* spl_orig_idx,
+    const uint32_t* d_const_bits,
+    const int32_t* d_const_cnt,
+    const int32_t* d_always_list,
+    int32_t n_always,
+    const int32_t* d_non_always_pool,
+    int32_t pool_n,
+    int32_t total_pool,
+    int32_t pool_feistel_bits,
+    int32_t n_spl,
+    int32_t n_features,
+    int32_t total_feats,
+    int32_t mtry,
+    int32_t air_mode,
+    int32_t const_words,
+    int32_t cands_stride,
+    int32_t* d_cands,
+    int32_t* d_cursor,
+    int32_t* d_max_width) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  if (i >= n_spl) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t nt = static_cast<int32_t>(blockDim.x);
+  if (tid == 0) d_cursor[i] = mtry;
+  const int32_t orig = spl_orig_idx[i];
+  if (d_const_cnt[orig] >= total_feats) return;
+
+  __shared__ int32_t s_cnt;
+  if (tid == 0) s_cnt = 0;
+  __syncthreads();
+
+  const uint32_t* cbits = d_const_bits + static_cast<size_t>(orig) * static_cast<size_t>(const_words);
+  int32_t* dst = d_cands + static_cast<size_t>(i) * static_cast<size_t>(cands_stride);
+  const auto push_if_active = [cbits, dst](int32_t fid) {
+    if (((cbits[fid >> 5] >> (fid & 31)) & 1u) == 0u) {
+      const int32_t pos = atomicAdd(&s_cnt, 1);
+      dst[pos] = fid;
+    }
+  };
+
+  for (int32_t a = tid; a < n_always; a += nt) {
+    const int32_t f = d_always_list[a];
+    push_if_active(f);
+    if (air_mode != 0) push_if_active(f + n_features);
+  }
+  if (total_pool > 0 && mtry > 0) {
+    if (mtry >= total_pool) {
+      for (int32_t s = tid; s < pool_n; s += nt) {
+        const int32_t f = d_non_always_pool[s];
+        push_if_active(f);
+        if (air_mode != 0) push_if_active(f + n_features);
+      }
+    } else {
+      const uint64_t key = spl_nodes[i].key;
+      const int32_t rot = (total_pool <= 32) ? 0 : UniformBijectionRotation(key, total_pool);
+      for (int32_t k = tid; k < mtry; k += nt) {
+        const int32_t slot = UniformBijectionPermuteWithRot(key, k, total_pool, pool_feistel_bits, rot);
+        const int32_t fid = (slot < pool_n) ? d_non_always_pool[slot]
+                                            : (d_non_always_pool[slot - pool_n] + n_features);
+        push_if_active(fid);
+      }
+    }
+  }
+  __syncthreads();
+  if (tid == 0 && s_cnt > 0) atomicMax(d_max_width, s_cnt);
+}
+
+// Device-side retry candidate generation for open sklearn_rules nodes (one 128-thread block per node).
+// Strictly preserves permutation order so first_only reduction picks the exact first varying feature.
+__global__ void RangerDrawOpenKernel(
+    const ActiveNodeDev* spl_nodes,
+    const int32_t* spl_orig_idx,
+    const int32_t* d_open_idx,
+    const uint32_t* d_const_bits,
+    const int32_t* d_const_cnt,
+    const int32_t* d_non_always_pool,
+    int32_t pool_n,
+    int32_t total_pool,
+    int32_t pool_feistel_bits,
+    int32_t n_open,
+    int32_t n_features,
+    int32_t total_feats,
+    int32_t const_words,
+    int32_t cap_width,
+    ActiveNodeDev* d_open_nodes,
+    int32_t* d_open_orig,
+    int32_t* d_cursor,
+    int32_t* d_cands,
+    int32_t* d_max_width) {
+  const int32_t oi = static_cast<int32_t>(blockIdx.x);
+  if (oi >= n_open) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  constexpr int32_t kBlock = 128;
+
+  const int32_t node_i = d_open_idx[oi];
+  const ActiveNodeDev node = spl_nodes[node_i];
+  const int32_t orig = spl_orig_idx[node_i];
+  if (tid == 0) {
+    d_open_nodes[oi] = node;
+    d_open_orig[oi] = orig;
+  }
+  if (d_const_cnt[orig] >= total_feats) {
+    if (tid == 0) d_cursor[node_i] = total_pool;
+    return;
+  }
+  int32_t k_base = d_cursor[node_i];
+  if (k_base >= total_pool) return;
+
+  const uint32_t* cbits = d_const_bits + static_cast<size_t>(orig) * static_cast<size_t>(const_words);
+  int32_t* dst = d_cands + static_cast<size_t>(oi) * static_cast<size_t>(cap_width);
+  const int32_t rot = (total_pool <= 32) ? 0 : UniformBijectionRotation(node.key, total_pool);
+
+  __shared__ int32_t s_fids[kBlock];
+  __shared__ int32_t s_keep[kBlock];
+  __shared__ int32_t s_written;
+  __shared__ int32_t s_next_k;
+  if (tid == 0) {
+    s_written = 0;
+    s_next_k = k_base;
+  }
+  __syncthreads();
+
+  while (s_next_k < total_pool && s_written < cap_width) {
+    const int32_t k = s_next_k + tid;
+    int32_t fid = -1;
+    int32_t keep = 0;
+    if (k < total_pool) {
+      const int32_t slot = UniformBijectionPermuteWithRot(node.key, k, total_pool, pool_feistel_bits, rot);
+      fid = (slot < pool_n) ? d_non_always_pool[slot]
+                            : (d_non_always_pool[slot - pool_n] + n_features);
+      keep = (((cbits[fid >> 5] >> (fid & 31)) & 1u) == 0u) ? 1 : 0;
+    }
+    s_fids[tid] = fid;
+    s_keep[tid] = keep;
+    __syncthreads();
+    if (tid == 0) {
+      int32_t w = s_written;
+      const int32_t rem = total_pool - s_next_k;
+      const int32_t lim = (rem < kBlock) ? rem : kBlock;
+      int32_t consumed = lim;
+      for (int32_t j = 0; j < lim; ++j) {
+        if (s_keep[j] != 0) {
+          dst[w++] = s_fids[j];
+          if (w == cap_width) {
+            consumed = j + 1;
+            break;
+          }
+        }
+      }
+      s_next_k += consumed;
+      s_written = w;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    d_cursor[node_i] = s_next_k;
+    if (s_written > 0) atomicMax(d_max_width, s_written);
+  }
+}
 
 __host__ inline double ComputeFixedPointScaleHost(double max_abs_val, int64_t max_total_weight) {
   const double bound = std::max(max_abs_val, 1e-12) * static_cast<double>(std::max<int64_t>(1, max_total_weight));
@@ -285,6 +487,7 @@ __global__ void RangerHistAndSplitKernel(
     const int32_t* d_cands,
     int32_t n_spl,
     int32_t max_cands,
+    int32_t cands_stride,
     int32_t n_rows,
     int32_t n_features,
     int32_t num_classes,
@@ -312,19 +515,26 @@ __global__ void RangerHistAndSplitKernel(
     const double* d_y_log,
     const double* d_y_log1m,
     const double* d_class_w,
+    const uint32_t* d_const_bits,
+    int32_t const_words,
     CandSplitDev* d_cand_out) {
   const int32_t ck = static_cast<int32_t>(blockIdx.x);
   const int32_t s_idx = static_cast<int32_t>(blockIdx.y);
   if (s_idx >= n_spl || ck >= max_cands) return;
 
   const int32_t out_idx = s_idx * max_cands + ck;
-  const int32_t feat_id = d_cands[out_idx];
-  if (feat_id < 0) {
+  const int32_t feat_id = d_cands[s_idx * cands_stride + ck];
+  const int32_t orig_s = spl_orig_idx[s_idx];
+  if (feat_id < 0 ||
+      (d_const_bits != nullptr &&
+       ((d_const_bits[static_cast<size_t>(orig_s) * static_cast<size_t>(const_words) + (feat_id >> 5)] >>
+         (feat_id & 31)) & 1u) != 0u)) {
     if (threadIdx.x == 0) {
       d_cand_out[out_idx].score = -1e300;
       d_cand_out[out_idx].imp_gain = 0.0;
       d_cand_out[out_idx].feat_id = -1;
       d_cand_out[out_idx].varies = 0u;
+      d_cand_out[out_idx].child_const = 0u;
     }
     return;
   }
@@ -338,12 +548,12 @@ __global__ void RangerHistAndSplitKernel(
       d_cand_out[out_idx].imp_gain = 0.0;
       d_cand_out[out_idx].feat_id = -1;
       d_cand_out[out_idx].varies = 0u;
+      d_cand_out[out_idx].child_const = 0u;
     }
     return;
   }
 
   const ActiveNodeDev node = spl_nodes[s_idx];
-  const int32_t orig_s = spl_orig_idx[s_idx];
   const NodeStatDev pstat = d_stats[orig_s];
   const size_t b_off = static_cast<size_t>(node.b) * static_cast<size_t>(n_rows);
   const int32_t* rows_b = d_row_idx + b_off;
@@ -470,6 +680,13 @@ __global__ void RangerHistAndSplitKernel(
       }
       best.varies = 1u;
       best.has_missing = (s_w[kRangerMissingBin] > 0.0) ? 1u : 0u;
+      const auto child_const_bits = [&](int32_t pos, bool m_left) -> uint8_t {
+        uint8_t cc = 0u;
+        const bool hm = (best.has_missing != 0u);
+        if (pos == 0 && !(hm && m_left)) cc |= 1u;
+        if ((pos == n_act - 2 && !(hm && !m_left)) || pos == n_act - 1) cc |= 2u;
+        return cc;
+      };
 
       // Extra-trees random cutpoint selection matching CPU Philox draws.
       uint8_t et_mask[255];
@@ -593,6 +810,7 @@ __global__ void RangerHistAndSplitKernel(
             best.is_cat = is_cat_order ? 1u : 0u;
             best.bin_thr = static_cast<uint8_t>(order_bins[pos]);
             best.next_bin = (pos + 1 < n_act) ? static_cast<uint8_t>(order_bins[pos + 1]) : kRangerMissingBin;
+            best.child_const = child_const_bits(pos, m_left);
             if (is_cat_order) {
               for (int k = 0; k < 4; ++k) best.cat_mask[k] = 0ULL;
               for (int32_t k = 0; k <= pos; ++k) {
@@ -614,6 +832,7 @@ __global__ void RangerHistAndSplitKernel(
           best.bin_thr = static_cast<uint8_t>(order_bins[feat_best_pos]);
           best.next_bin =
               (feat_best_pos + 1 < n_act) ? static_cast<uint8_t>(order_bins[feat_best_pos + 1]) : kRangerMissingBin;
+          best.child_const = child_const_bits(feat_best_pos, feat_best_def_left != 0u);
           if (is_cat_order) {
             for (int k = 0; k < 4; ++k) best.cat_mask[k] = 0ULL;
             for (int32_t k = 0; k <= feat_best_pos; ++k) {
@@ -734,6 +953,7 @@ __global__ void RangerHistAndSplitKernel(
         d_cand_out[out_idx].imp_gain = 0.0;
         d_cand_out[out_idx].feat_id = -1;
         d_cand_out[out_idx].varies = 0u;
+        d_cand_out[out_idx].child_const = 0u;
       }
       return;
     }
@@ -857,6 +1077,13 @@ __global__ void RangerHistAndSplitKernel(
             best.is_cat = is_cat_order ? 1u : 0u;
             best.bin_thr = static_cast<uint8_t>(b);
             best.next_bin = (pos + 1 < n_act) ? static_cast<uint8_t>(s_order_bins[pos + 1]) : kRangerMissingBin;
+            {
+              const bool hm = (best.has_missing != 0u);
+              uint8_t cc = 0u;
+              if (pos == 0 && !(hm && m_left)) cc |= 1u;
+              if ((pos == n_act - 2 && !(hm && !m_left)) || pos == n_act - 1) cc |= 2u;
+              best.child_const = cc;
+            }
             if (is_cat_order) {
               for (int k = 0; k < 4; ++k) best.cat_mask[k] = 0ULL;
               for (int32_t k = 0; k <= pos; ++k) {
@@ -871,26 +1098,51 @@ __global__ void RangerHistAndSplitKernel(
   }
 }
 
-// Deterministic reduction across candidates for each splittable node.
+// Deterministic reduction across candidates for each splittable node; updates device known-constant bitsets in-place.
 __global__ void RangerReduceBestSplitKernel(
     const CandSplitDev* d_cand_out,
+    const int32_t* d_cands,
+    const int32_t* d_orig_idx,
     int32_t n_spl,
     int32_t max_cands,
+    int32_t cands_stride,
     int32_t first_only,  // take the first candidate that varies in the node instead of the best one
+    int32_t const_words,
+    uint32_t* d_const_bits,
+    int32_t* d_const_cnt,
     CandSplitDev* d_best_split) {
   const int32_t s_idx = static_cast<int32_t>(blockIdx.x);
   if (s_idx >= n_spl || threadIdx.x != 0) return;
   const int32_t base = s_idx * max_cands;
+  const int32_t cand_base = s_idx * cands_stride;
+  uint32_t* cbits = (d_const_bits != nullptr)
+                        ? (d_const_bits + static_cast<size_t>(d_orig_idx[s_idx]) * static_cast<size_t>(const_words))
+                        : nullptr;
+  int32_t ccnt = (d_const_cnt != nullptr) ? d_const_cnt[d_orig_idx[s_idx]] : 0;
   CandSplitDev best{};
   best.score = -1e300;
   best.imp_gain = 0.0;
   best.feat_id = -1;
+  bool first_found = false;
   for (int32_t ck = 0; ck < max_cands; ++ck) {
     const CandSplitDev c = d_cand_out[base + ck];
+    if (cbits != nullptr && c.varies == 0u) {
+      const int32_t fid = d_cands[cand_base + ck];
+      if (fid >= 0) {
+        const uint32_t mask = 1u << (fid & 31);
+        if ((cbits[fid >> 5] & mask) == 0u) {
+          cbits[fid >> 5] |= mask;
+          ++ccnt;
+        }
+      }
+    }
     if (first_only != 0) {
-      if (c.varies == 0u) continue;
-      best = c;
-      break;
+      if (!first_found && c.varies != 0u) {
+        best = c;
+        first_found = true;
+        if (cbits == nullptr) break;
+      }
+      continue;
     }
     const uint8_t varies = best.varies | c.varies;
     best.varies = varies;
@@ -901,6 +1153,7 @@ __global__ void RangerReduceBestSplitKernel(
       best.varies = varies;
     }
   }
+  if (d_const_cnt != nullptr) d_const_cnt[d_orig_idx[s_idx]] = ccnt;
   d_best_split[s_idx] = best;
 }
 
@@ -1140,8 +1393,18 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   std::vector<std::vector<double>> tree_imp;  // the normalized importances of scikit-learn need them per tree
   if (sklearn_rules) tree_imp.assign(static_cast<size_t>(T), std::vector<double>(static_cast<size_t>(P), 0.0));
 
-  // Batch trees to maximize SM occupancy while bounding per-batch row buffers to <= 256 MiB.
-  const int32_t max_b_by_mem = std::max<int32_t>(1, static_cast<int32_t>((32 * 1024 * 1024) / std::max<int32_t>(1, n)));
+  // Batch trees to maximize SM occupancy while bounding per-batch row and device bitset buffers to <= 256 MiB.
+  const int32_t total_feats = air_mode ? (2 * P) : P;
+  const int32_t const_words = sklearn_rules ? ((total_feats + 31) / 32) : 0;
+  int32_t max_b_by_mem = std::max<int32_t>(1, static_cast<int32_t>((32 * 1024 * 1024) / std::max<int32_t>(1, n)));
+  if (sklearn_rules && const_words > 0) {
+    // Both current level (<= n/2 splittable parents) and next level (<= n children) coexist during copy: budget 2 * n.
+    const size_t bytes_per_tree =
+        std::max<size_t>(1, static_cast<size_t>(std::max(1, n)) * 2u * static_cast<size_t>(const_words) * sizeof(uint32_t));
+    const int32_t max_b_by_const =
+        std::max<int32_t>(1, static_cast<int32_t>((256ULL * 1024ULL * 1024ULL) / bytes_per_tree));
+    max_b_by_mem = std::min(max_b_by_mem, max_b_by_const);
+  }
   const int32_t batch_size = std::min<int32_t>(T, std::min<int32_t>(64, max_b_by_mem));
 
   CudaBuf<uint16_t> d_inbag;
@@ -1160,10 +1423,24 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   CudaBuf<int32_t> d_open_orig;
   CudaBuf<CandSplitDev> d_open_best;
   CudaBuf<double> d_min_weight;
+  CudaBuf<uint32_t> d_const_cur, d_const_next;
+  CudaBuf<int32_t> d_cnt_cur, d_cnt_next;
+  CudaBuf<RangerParentConstDev> d_parent_const;
+  CudaBuf<int32_t> d_always_list_dev, d_non_always_pool_dev;
+  CudaBuf<int32_t> d_cursor, d_open_idx, d_max_width;
 
+  const int32_t pool_n = static_cast<int32_t>(non_always_pool.size());
+  const int32_t total_pool = air_mode ? (2 * pool_n) : pool_n;
+  const int32_t pool_feistel_bits = RFComputeFeistelBits(total_pool);
+  const bool uniform_select = (input.split_select_weights == nullptr);
   const int32_t max_cands =
       std::max<int32_t>(1, (air_mode ? 2 : 1) * static_cast<int32_t>(always_list.size()) +
-                               std::min<int32_t>(mtry, (air_mode ? 2 : 1) * static_cast<int32_t>(non_always_pool.size())));
+                               std::min<int32_t>(mtry, total_pool));
+  if (sklearn_rules && uniform_select) {
+    if (!always_list.empty()) d_always_list_dev.Upload(always_list.data(), always_list.size());
+    if (!non_always_pool.empty()) d_non_always_pool_dev.Upload(non_always_pool.data(), non_always_pool.size());
+    d_max_width.Alloc(1);
+  }
 
   std::vector<uint16_t> h_inbag_batch;
   std::vector<int32_t> h_row_idx_batch;
@@ -1217,6 +1494,13 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
       const int32_t root_id = add_node(&model->trees[static_cast<size_t>(t0 + b)]);
       active.push_back(ActiveNodeDev{b, t0 + b, root_id, 0, root_len[static_cast<size_t>(b)],
                                     sklearn_rules ? GeurtsRootKey(params.seed, t0 + b) : 0u});
+    }
+    if (sklearn_rules) {
+      d_const_cur.Alloc(active.size() * static_cast<size_t>(const_words));
+      d_cnt_cur.Alloc(active.size());
+      RF_CUDA_CHECK(cudaMemsetAsync(d_const_cur.ptr, 0,
+                                    active.size() * static_cast<size_t>(const_words) * sizeof(uint32_t), nullptr));
+      RF_CUDA_CHECK(cudaMemsetAsync(d_cnt_cur.ptr, 0, active.size() * sizeof(int32_t), nullptr));
     }
 
     std::vector<std::vector<std::pair<int32_t, std::pair<int32_t, int32_t>>>> quant_leaf_ranges(static_cast<size_t>(B));
@@ -1285,115 +1569,213 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
       constexpr int32_t kMaxChunk = 4096;
       std::vector<ActiveNodeDev> next_active;
       next_active.reserve(spl_nodes.size() * 2);
+      std::vector<RangerParentConstDev> next_parent_const;
+      if (sklearn_rules) next_parent_const.reserve(spl_nodes.size() * 2);
+
+      const auto search = [&](const ActiveNodeDev* nodes, const int32_t* orig_idx, int32_t n_nodes, int32_t n_cands,
+                              int32_t cands_stride, bool first_only, CandSplitDev* out, bool check_const_in_hist) {
+        const dim3 grid_hist(static_cast<uint32_t>(n_cands), static_cast<uint32_t>(n_nodes), 1u);
+        const auto kernel = is_reg ? RangerHistAndSplitKernel<true> : RangerHistAndSplitKernel<false>;
+        kernel<<<grid_hist, 256>>>(
+            nodes, orig_idx, d_stats.ptr, d_node_cls.ptr, d_cands.ptr,
+            n_nodes, n_cands, cands_stride, n, P, C, params.split_rule, params.sklearn_rules, min_bucket,
+            d_min_weight.ptr, params.num_random_splits,
+            params.alpha, params.minprop, params.respect_unordered_factors, params.seed, feistel_bits,
+            scale_y, scale_y2, scale_logy, scale_log1my, scale_cw,
+            d_bins.ptr, d_num_bins.ptr, d_is_cat.ptr, d_row_idx.ptr, d_inbag.ptr,
+            d_y.ptr, d_y_log.ptr, d_y_log1m.ptr, d_class_w.ptr,
+            check_const_in_hist ? d_const_cur.ptr : nullptr, const_words, d_cand_out.ptr);
+        RF_CUDA_CHECK(cudaGetLastError());
+        RangerReduceBestSplitKernel<<<n_nodes, 1>>>(
+            d_cand_out.ptr, d_cands.ptr, orig_idx, n_nodes, n_cands, cands_stride, first_only ? 1 : 0,
+            const_words, sklearn_rules ? d_const_cur.ptr : nullptr, sklearn_rules ? d_cnt_cur.ptr : nullptr, out);
+        RF_CUDA_CHECK(cudaGetLastError());
+      };
 
       for (int32_t c0 = 0; c0 < static_cast<int32_t>(spl_nodes.size()); c0 += kMaxChunk) {
         const int32_t n_spl = std::min<int32_t>(kMaxChunk, static_cast<int32_t>(spl_nodes.size()) - c0);
-        std::vector<int32_t> h_cands(static_cast<size_t>(n_spl) * static_cast<size_t>(max_cands), -1);
-
-        #pragma omp parallel num_threads(n_threads)
-        {
-          std::vector<int32_t> local_cands;
-          local_cands.reserve(static_cast<size_t>(max_cands));
-          #pragma omp for schedule(static)
-          for (int32_t i = 0; i < n_spl; ++i) {
-            const ActiveNodeDev& node = spl_nodes[static_cast<size_t>(c0 + i)];
-            ranger_detail::SampleCandidateFeatures(input, params, node.tree_id, node.key, mtry, air_mode,
-                                                   always_mask, always_list, non_always_pool, &local_cands);
-            const int32_t cnt = std::min<int32_t>(max_cands, static_cast<int32_t>(local_cands.size()));
-            for (int32_t k = 0; k < cnt; ++k) {
-              h_cands[static_cast<size_t>(i) * static_cast<size_t>(max_cands) + static_cast<size_t>(k)] =
-                  local_cands[static_cast<size_t>(k)];
-            }
-          }
+        std::vector<CandSplitDev> h_best(static_cast<size_t>(n_spl));
+        for (auto& b_out : h_best) {
+          b_out = CandSplitDev{};
+          b_out.score = -1e300;
+          b_out.feat_id = -1;
         }
+        bool best_on_device = false;
 
         d_spl_nodes.Upload(spl_nodes.data() + c0, static_cast<size_t>(n_spl));
         d_spl_orig_idx.Upload(spl_orig_idx.data() + c0, static_cast<size_t>(n_spl));
-        d_cands.Upload(h_cands.data(), h_cands.size());
-        d_cand_out.Alloc(h_cands.size());
         d_best_split.Alloc(static_cast<size_t>(n_spl));
         d_mid.Alloc(static_cast<size_t>(n_spl));
 
-        const auto search = [&](const ActiveNodeDev* nodes, const int32_t* orig_idx, int32_t n_nodes, int32_t n_cands,
-                                bool first_only, CandSplitDev* out) {
-          const dim3 grid_hist(static_cast<uint32_t>(n_cands), static_cast<uint32_t>(n_nodes), 1u);
-          const auto kernel = is_reg ? RangerHistAndSplitKernel<true> : RangerHistAndSplitKernel<false>;
-          kernel<<<grid_hist, 256>>>(
-              nodes, orig_idx, d_stats.ptr, d_node_cls.ptr, d_cands.ptr,
-              n_nodes, n_cands, n, P, C, params.split_rule, params.sklearn_rules, min_bucket, d_min_weight.ptr,
-              params.num_random_splits,
-              params.alpha, params.minprop, params.respect_unordered_factors, params.seed, feistel_bits,
-              scale_y, scale_y2, scale_logy, scale_log1my, scale_cw,
-              d_bins.ptr, d_num_bins.ptr, d_is_cat.ptr, d_row_idx.ptr, d_inbag.ptr,
-              d_y.ptr, d_y_log.ptr, d_y_log1m.ptr, d_class_w.ptr, d_cand_out.ptr);
-          RF_CUDA_CHECK(cudaGetLastError());
-          RangerReduceBestSplitKernel<<<n_nodes, 1>>>(d_cand_out.ptr, n_nodes, n_cands, first_only ? 1 : 0, out);
-          RF_CUDA_CHECK(cudaGetLastError());
-        };
-        search(d_spl_nodes.ptr, d_spl_orig_idx.ptr, n_spl, max_cands, false, d_best_split.ptr);
-        std::vector<CandSplitDev> h_best(static_cast<size_t>(n_spl));
-        RF_CUDA_CHECK(cudaMemcpy(h_best.data(), d_best_split.ptr, h_best.size() * sizeof(CandSplitDev), cudaMemcpyDeviceToHost));
+        if (!sklearn_rules || !uniform_select) {
+          // Non-sklearn_rules or weighted split_select_weights: draw bounded slices on host; when sklearn_rules,
+          // RangerHistAndSplitKernel skips known-constant features in O(1) on device and RangerReduceBestSplitKernel
+          // updates d_const_cur in-place without D2H candidate-flag transfers.
+          std::vector<int32_t> h_cands(static_cast<size_t>(n_spl) * static_cast<size_t>(max_cands), -1);
+          #pragma omp parallel num_threads(n_threads) if (n_spl >= 64)
+          {
+            std::vector<int32_t> local_cands;
+            local_cands.reserve(static_cast<size_t>(max_cands));
+            #pragma omp for schedule(static)
+            for (int32_t i = 0; i < n_spl; ++i) {
+              const ActiveNodeDev& node = spl_nodes[static_cast<size_t>(c0 + i)];
+              ranger_detail::SampleCandidateFeatures(input, params, node.tree_id, node.key, mtry, air_mode,
+                                                     always_mask, always_list, non_always_pool, &local_cands);
+              const int32_t cnt = std::min<int32_t>(max_cands, static_cast<int32_t>(local_cands.size()));
+              for (int32_t k = 0; k < cnt; ++k) {
+                h_cands[static_cast<size_t>(i) * static_cast<size_t>(max_cands) + static_cast<size_t>(k)] =
+                    local_cands[static_cast<size_t>(k)];
+              }
+            }
+          }
+          d_cands.Upload(h_cands.data(), h_cands.size());
+          d_cand_out.Alloc(h_cands.size());
+          search(d_spl_nodes.ptr, d_spl_orig_idx.ptr, n_spl, max_cands, max_cands, false, d_best_split.ptr,
+                 sklearn_rules);
+          RF_CUDA_CHECK(cudaMemcpy(h_best.data(), d_best_split.ptr, h_best.size() * sizeof(CandSplitDev),
+                                   cudaMemcpyDeviceToHost));
+          best_on_device = true;
 
-        if (sklearn_rules && mtry < static_cast<int32_t>(non_always_pool.size()) * (air_mode ? 2 : 1)) {
-          // Nodes in which every candidate is constant try the next features of their random order until one varies.
-          // Each round tries twice as many as the last; the result does not depend on that.
-          std::vector<int32_t> open;
-          for (int32_t i = 0; i < n_spl; ++i) {
-            if (h_best[static_cast<size_t>(i)].varies == 0u) open.push_back(i);
-          }
-          const bool any_open = !open.empty();
-          const int32_t n_pool = static_cast<int32_t>(non_always_pool.size()) * (air_mode ? 2 : 1);
-          for (int32_t skip = mtry, width = mtry; !open.empty() && skip < n_pool; skip += width, width *= 2) {
-            const int32_t n_open = static_cast<int32_t>(open.size());
-            // at most 2^22 candidates at a time
-            width = std::max(1, std::min({width, n_pool - skip, (1 << 22) / n_open}));
-            std::vector<int32_t> more(static_cast<size_t>(n_open) * static_cast<size_t>(width), -1);
-            std::vector<ActiveNodeDev> open_nodes(static_cast<size_t>(n_open));
-            std::vector<int32_t> open_orig(static_cast<size_t>(n_open));
-            #pragma omp parallel num_threads(n_threads)
-            {
-              std::vector<int32_t> local_cands;
-              #pragma omp for schedule(static)
+          if (sklearn_rules && mtry < total_pool) {
+            std::vector<int32_t> open;
+            for (int32_t i = 0; i < n_spl; ++i) {
+              if (h_best[static_cast<size_t>(i)].varies == 0u) open.push_back(i);
+            }
+            const bool any_open = !open.empty();
+            for (int32_t skip = mtry, width = mtry; !open.empty() && skip < total_pool; skip += width, width *= 2) {
+              const int32_t n_open = static_cast<int32_t>(open.size());
+              width = std::max(1, std::min({width, total_pool - skip, (1 << 22) / n_open}));
+              std::vector<int32_t> more(static_cast<size_t>(n_open) * static_cast<size_t>(width), -1);
+              std::vector<ActiveNodeDev> open_nodes(static_cast<size_t>(n_open));
+              std::vector<int32_t> open_orig(static_cast<size_t>(n_open));
+              #pragma omp parallel num_threads(n_threads) if (n_open >= 64)
+              {
+                std::vector<int32_t> local_cands;
+                #pragma omp for schedule(static)
+                for (int32_t i = 0; i < n_open; ++i) {
+                  const size_t src = static_cast<size_t>(c0 + open[static_cast<size_t>(i)]);
+                  open_nodes[static_cast<size_t>(i)] = spl_nodes[src];
+                  open_orig[static_cast<size_t>(i)] = spl_orig_idx[src];
+                  ranger_detail::SampleCandidateFeatures(input, params, spl_nodes[src].tree_id, spl_nodes[src].key,
+                                                         width, air_mode, always_mask, always_list, non_always_pool,
+                                                         &local_cands, skip);
+                  std::copy(local_cands.begin(), local_cands.end(),
+                            more.begin() + static_cast<size_t>(i) * static_cast<size_t>(width));
+                }
+              }
+              d_open_nodes.Upload(open_nodes.data(), open_nodes.size());
+              d_open_orig.Upload(open_orig.data(), open_orig.size());
+              d_cands.Upload(more.data(), more.size());
+              d_cand_out.Alloc(more.size());
+              d_open_best.Alloc(open.size());
+              search(d_open_nodes.ptr, d_open_orig.ptr, n_open, width, width, true, d_open_best.ptr, true);
+              std::vector<CandSplitDev> h_open(open.size());
+              RF_CUDA_CHECK(cudaMemcpy(h_open.data(), d_open_best.ptr, h_open.size() * sizeof(CandSplitDev),
+                                       cudaMemcpyDeviceToHost));
+              std::vector<int32_t> still_open;
               for (int32_t i = 0; i < n_open; ++i) {
-                const size_t src = static_cast<size_t>(c0 + open[static_cast<size_t>(i)]);
-                open_nodes[static_cast<size_t>(i)] = spl_nodes[src];
-                open_orig[static_cast<size_t>(i)] = spl_orig_idx[src];
-                ranger_detail::SampleCandidateFeatures(input, params, spl_nodes[src].tree_id, spl_nodes[src].key, width,
-                                                       air_mode, always_mask, always_list, non_always_pool, &local_cands,
-                                                       skip);
-                std::copy(local_cands.begin(), local_cands.end(),
-                          more.begin() + static_cast<size_t>(i) * static_cast<size_t>(width));
+                const int32_t node_i = open[static_cast<size_t>(i)];
+                if (h_open[static_cast<size_t>(i)].varies != 0u) {
+                  h_best[static_cast<size_t>(node_i)] = h_open[static_cast<size_t>(i)];
+                } else {
+                  still_open.push_back(node_i);
+                }
               }
+              open.swap(still_open);
             }
-            d_open_nodes.Upload(open_nodes.data(), open_nodes.size());
-            d_open_orig.Upload(open_orig.data(), open_orig.size());
-            d_cands.Upload(more.data(), more.size());
-            d_cand_out.Alloc(more.size());
-            d_open_best.Alloc(open.size());
-            search(d_open_nodes.ptr, d_open_orig.ptr, n_open, width, true, d_open_best.ptr);
-            std::vector<CandSplitDev> h_open(open.size());
-            RF_CUDA_CHECK(cudaMemcpy(h_open.data(), d_open_best.ptr, h_open.size() * sizeof(CandSplitDev), cudaMemcpyDeviceToHost));
-            std::vector<int32_t> still_open;
-            for (int32_t i = 0; i < n_open; ++i) {
-              const int32_t node_i = open[static_cast<size_t>(i)];
-              if (h_open[static_cast<size_t>(i)].varies != 0u) {
-                h_best[static_cast<size_t>(node_i)] = h_open[static_cast<size_t>(i)];
-              } else {
-                still_open.push_back(node_i);
-              }
-            }
-            open.swap(still_open);
+            if (any_open) best_on_device = false;
           }
-          if (any_open) d_best_split.Upload(h_best.data(), h_best.size());
+        } else {
+          // sklearn_rules + uniform feature selection: draw candidates, skip known-constant features, and update
+          // d_const_cur / d_cnt_cur entirely on the device (zero D2H candidate-flag transfers, zero H2D cand uploads).
+          const size_t round0_slots = static_cast<size_t>(n_spl) * static_cast<size_t>(max_cands);
+          d_cands.Alloc(round0_slots);
+          d_cursor.Alloc(static_cast<size_t>(n_spl));
+          RF_CUDA_CHECK(cudaMemsetAsync(d_cands.ptr, 0xFF, round0_slots * sizeof(int32_t), nullptr));
+          RF_CUDA_CHECK(cudaMemsetAsync(d_max_width.ptr, 0, sizeof(int32_t), nullptr));
+          RangerDrawRound0Kernel<<<static_cast<uint32_t>(n_spl), 128>>>(
+              d_spl_nodes.ptr, d_spl_orig_idx.ptr, d_const_cur.ptr, d_cnt_cur.ptr,
+              d_always_list_dev.ptr, static_cast<int32_t>(always_list.size()),
+              d_non_always_pool_dev.ptr, pool_n, total_pool, pool_feistel_bits,
+              n_spl, P, total_feats, mtry, air_mode ? 1 : 0, const_words, max_cands,
+              d_cands.ptr, d_cursor.ptr, d_max_width.ptr);
+          RF_CUDA_CHECK(cudaGetLastError());
+          int32_t round0_width = 0;
+          RF_CUDA_CHECK(cudaMemcpy(&round0_width, d_max_width.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+          if (round0_width > 0) {
+            d_cand_out.Alloc(static_cast<size_t>(n_spl) * static_cast<size_t>(round0_width));
+            search(d_spl_nodes.ptr, d_spl_orig_idx.ptr, n_spl, round0_width, max_cands, false, d_best_split.ptr, false);
+            RF_CUDA_CHECK(cudaMemcpy(h_best.data(), d_best_split.ptr, h_best.size() * sizeof(CandSplitDev),
+                                     cudaMemcpyDeviceToHost));
+            best_on_device = true;
+          }
+
+          if (mtry < total_pool) {
+            std::vector<int32_t> open;
+            for (int32_t i = 0; i < n_spl; ++i) {
+              if (h_best[static_cast<size_t>(i)].varies == 0u) open.push_back(i);
+            }
+            bool any_updated = false;
+            for (int32_t width = mtry; !open.empty(); width = std::min(width * 2, total_pool)) {
+              const int32_t n_open = static_cast<int32_t>(open.size());
+              const int32_t cap_width = std::max(1, std::min(width, (1 << 22) / n_open));
+              const size_t open_slots = static_cast<size_t>(n_open) * static_cast<size_t>(cap_width);
+              d_open_idx.Upload(open.data(), open.size());
+              d_open_nodes.Alloc(static_cast<size_t>(n_open));
+              d_open_orig.Alloc(static_cast<size_t>(n_open));
+              d_cands.Alloc(open_slots);
+              RF_CUDA_CHECK(cudaMemsetAsync(d_cands.ptr, 0xFF, open_slots * sizeof(int32_t), nullptr));
+              RF_CUDA_CHECK(cudaMemsetAsync(d_max_width.ptr, 0, sizeof(int32_t), nullptr));
+              RangerDrawOpenKernel<<<static_cast<uint32_t>(n_open), 128>>>(
+                  d_spl_nodes.ptr, d_spl_orig_idx.ptr, d_open_idx.ptr, d_const_cur.ptr, d_cnt_cur.ptr,
+                  d_non_always_pool_dev.ptr, pool_n, total_pool, pool_feistel_bits,
+                  n_open, P, total_feats, const_words, cap_width,
+                  d_open_nodes.ptr, d_open_orig.ptr, d_cursor.ptr, d_cands.ptr, d_max_width.ptr);
+              RF_CUDA_CHECK(cudaGetLastError());
+              int32_t actual_width = 0;
+              RF_CUDA_CHECK(cudaMemcpy(&actual_width, d_max_width.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost));
+              if (actual_width <= 0) break;
+
+              d_cand_out.Alloc(static_cast<size_t>(n_open) * static_cast<size_t>(actual_width));
+              d_open_best.Alloc(static_cast<size_t>(n_open));
+              search(d_open_nodes.ptr, d_open_orig.ptr, n_open, actual_width, cap_width, true, d_open_best.ptr, false);
+              std::vector<CandSplitDev> h_open(static_cast<size_t>(n_open));
+              RF_CUDA_CHECK(cudaMemcpy(h_open.data(), d_open_best.ptr, h_open.size() * sizeof(CandSplitDev),
+                                       cudaMemcpyDeviceToHost));
+
+              std::vector<int32_t> still_open;
+              for (int32_t oi = 0; oi < n_open; ++oi) {
+                const int32_t node_i = open[static_cast<size_t>(oi)];
+                if (h_open[static_cast<size_t>(oi)].varies != 0u) {
+                  h_best[static_cast<size_t>(node_i)] = h_open[static_cast<size_t>(oi)];
+                  any_updated = true;
+                } else {
+                  still_open.push_back(node_i);
+                }
+              }
+              open.swap(still_open);
+            }
+            if (any_updated) best_on_device = false;
+          }
         }
 
-        RangerPartitionNodeKernel<<<n_spl, 256>>>(
-            d_spl_nodes.ptr, d_best_split.ptr, n_spl, n, P, params.seed, feistel_bits,
-            d_bins.ptr, d_row_idx.ptr, d_row_tmp.ptr, d_mid.ptr);
-        RF_CUDA_CHECK(cudaGetLastError());
-
-        std::vector<int32_t> h_mid(static_cast<size_t>(n_spl));
-        RF_CUDA_CHECK(cudaMemcpy(h_mid.data(), d_mid.ptr, h_mid.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        bool any_split = false;
+        for (int32_t i = 0; i < n_spl; ++i) {
+          if (h_best[static_cast<size_t>(i)].feat_id >= 0) {
+            any_split = true;
+            break;
+          }
+        }
+        std::vector<int32_t> h_mid(static_cast<size_t>(n_spl), -1);
+        if (any_split) {
+          if (!best_on_device) d_best_split.Upload(h_best.data(), h_best.size());
+          RangerPartitionNodeKernel<<<n_spl, 256>>>(
+              d_spl_nodes.ptr, d_best_split.ptr, n_spl, n, P, params.seed, feistel_bits,
+              d_bins.ptr, d_row_idx.ptr, d_row_tmp.ptr, d_mid.ptr);
+          RF_CUDA_CHECK(cudaGetLastError());
+          RF_CUDA_CHECK(cudaMemcpy(h_mid.data(), d_mid.ptr, h_mid.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
 
         for (int32_t i = 0; i < n_spl; ++i) {
           const ActiveNodeDev& node = spl_nodes[static_cast<size_t>(c0 + i)];
@@ -1441,9 +1823,30 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
                                               child_key(left_id, false)});
           next_active.push_back(ActiveNodeDev{node.b, node.tree_id, right_id, mid, node.end,
                                               child_key(right_id, true)});
+          if (sklearn_rules) {
+            const int32_t parent_orig = spl_orig_idx[static_cast<size_t>(c0 + i)];
+            next_parent_const.push_back(
+                RangerParentConstDev{parent_orig, (best.child_const & 1u) != 0u ? best.feat_id : -1});
+            next_parent_const.push_back(
+                RangerParentConstDev{parent_orig, (best.child_const & 2u) != 0u ? best.feat_id : -1});
+          }
         }
       }
 
+      if (sklearn_rules && !next_active.empty()) {
+        const size_t n_next = next_active.size();
+        d_parent_const.Upload(next_parent_const.data(), n_next);
+        d_const_next.Alloc(n_next * static_cast<size_t>(const_words));
+        d_cnt_next.Alloc(n_next);
+        RangerCopyConstKernel<<<static_cast<uint32_t>(n_next), 128>>>(
+            d_const_cur.ptr, d_cnt_cur.ptr, d_parent_const.ptr, static_cast<int32_t>(n_next), const_words,
+            d_const_next.ptr, d_cnt_next.ptr);
+        RF_CUDA_CHECK(cudaGetLastError());
+        std::swap(d_const_cur.ptr, d_const_next.ptr);
+        std::swap(d_const_cur.count, d_const_next.count);
+        std::swap(d_cnt_cur.ptr, d_cnt_next.ptr);
+        std::swap(d_cnt_cur.count, d_cnt_next.count);
+      }
       active = std::move(next_active);
     }
 

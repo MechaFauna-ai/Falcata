@@ -291,7 +291,10 @@ class GeurtsGrower {
         weighted_(data.sampled || !data.q_weight.empty()),
         feistel_bits_(RFComputeFeistelBits(input.n_features)),
         seed_(params.seed),
-        class_slot_(static_cast<size_t>(data.n_classes), -1) {}
+        class_slot_(static_cast<size_t>(data.n_classes), -1),
+        known_const_(static_cast<size_t>((input.n_features + 63) / 64), 0ULL) {
+    const_trail_.reserve(static_cast<size_t>(input.n_features));
+  }
 
   void Grow(int32_t tree_id, const std::vector<int32_t>& rows, const std::vector<uint16_t>& inbag, RangerTree* tree,
             std::vector<double>* importance) {
@@ -322,19 +325,26 @@ class GeurtsGrower {
         class_[i] = data_.cls[r];
       }
     }
+    UnwindConst(0u);
     stack_.clear();
-    stack_.push_back({AddNode(), 0, static_cast<int32_t>(n), 0, GeurtsRootKey(seed_, tree_id)});
+    stack_.push_back({AddNode(), 0, static_cast<int32_t>(n), 0, GeurtsRootKey(seed_, tree_id), -1});
     while (!stack_.empty()) {
       const Node node = stack_.back();
       stack_.pop_back();
+      if (node.id < 0) {
+        UnwindConst(static_cast<size_t>(node.start));
+        continue;
+      }
       GrowNode(node);
     }
+    UnwindConst(0u);
   }
 
  private:
   struct Node {
     int32_t id, start, end, depth;
     uint64_t key;
+    int32_t extra_const_feat;
   };
   struct Split {
     double gain = -1.0;
@@ -342,7 +352,30 @@ class GeurtsGrower {
     int32_t bin = 0;
     double threshold = 0.0;
     bool missing_left = false;
+    bool left_const = false;
+    bool right_const = false;
   };
+
+  bool IsKnownConst(int32_t f) const {
+    return ((known_const_[static_cast<size_t>(f) >> 6] >> (f & 63)) & 1ULL) != 0ULL;
+  }
+
+  void MarkKnownConst(int32_t f) {
+    const size_t w = static_cast<size_t>(f) >> 6;
+    const uint64_t mask = 1ULL << (f & 63);
+    if ((known_const_[w] & mask) == 0ULL) {
+      known_const_[w] |= mask;
+      const_trail_.push_back(f);
+    }
+  }
+
+  void UnwindConst(size_t target) {
+    while (const_trail_.size() > target) {
+      const int32_t f = const_trail_.back();
+      const_trail_.pop_back();
+      known_const_[static_cast<size_t>(f) >> 6] &= ~(1ULL << (f & 63));
+    }
+  }
 
   int64_t RowUnit() const { return static_cast<int64_t>(data_.unit); }
 
@@ -525,6 +558,13 @@ class GeurtsGrower {
         own.threshold = cut.threshold;
         // Without missing values in the node, a missing value met later follows the larger child.
         own.missing_left = (missing > 0) ? (side == 1) : (ln > n - ln);
+        if (lo < hi) {
+          own.left_const = (lo == cut.bin && !(missing > 0 && own.missing_left));
+          own.right_const = (cut.bin + 1 == hi && !(missing > 0 && !own.missing_left));
+        } else {
+          own.left_const = !own.missing_left;
+          own.right_const = !own.missing_left;
+        }
       }
     }
     if (own.feature >= 0 && GeurtsBetter(own.gain, best->gain, node_weight_)) *best = own;
@@ -555,13 +595,31 @@ class GeurtsGrower {
   }
 
   void GrowNode(const Node& node) {
-    if (!Summarize(node)) return;
+    const size_t entry_mark = const_trail_.size();
+    if (node.extra_const_feat >= 0) MarkKnownConst(node.extra_const_feat);
+    if (!Summarize(node)) {
+      UnwindConst(entry_mark);
+      return;
+    }
     Split best;
     bool varies = false;
-    for (int32_t k = 0; k < input_.n_features && (k < data_.mtry || !varies); ++k) {
-      varies |= TryFeature(node, GeurtsFeature(node.key, k, input_.n_features, feistel_bits_), &best);
+    if (static_cast<int32_t>(const_trail_.size()) < input_.n_features) {
+      const int32_t rot = (input_.n_features <= 32) ? 0 : UniformBijectionRotation(node.key, input_.n_features);
+      for (int32_t k = 0; k < input_.n_features && (k < data_.mtry || !varies); ++k) {
+        const int32_t f = UniformBijectionPermuteWithRot(node.key, k, input_.n_features, feistel_bits_, rot);
+        if (IsKnownConst(f)) continue;
+        if (TryFeature(node, f, &best)) {
+          varies = true;
+        } else {
+          MarkKnownConst(f);
+          if (static_cast<int32_t>(const_trail_.size()) == input_.n_features) break;
+        }
+      }
     }
-    if (best.feature < 0) return;
+    if (best.feature < 0) {
+      UnwindConst(entry_mark);
+      return;
+    }
     (*importance_)[best.feature] += best.gain;
     const int32_t mid = Partition(node, best);
     const int32_t left = AddNode();
@@ -572,8 +630,11 @@ class GeurtsGrower {
     tree_->split_bin[node.id] = static_cast<uint8_t>(best.bin);
     tree_->split_threshold[node.id] = best.threshold;
     tree_->default_left[node.id] = best.missing_left ? 1u : 0u;
-    stack_.push_back({right, mid, node.end, node.depth + 1, GeurtsChildKey(node.key, true)});
-    stack_.push_back({left, node.start, mid, node.depth + 1, GeurtsChildKey(node.key, false)});
+    stack_.push_back({-1, static_cast<int32_t>(entry_mark), 0, 0, 0ull, -1});
+    stack_.push_back({right, mid, node.end, node.depth + 1, GeurtsChildKey(node.key, true),
+                      best.right_const ? best.feature : -1});
+    stack_.push_back({left, node.start, mid, node.depth + 1, GeurtsChildKey(node.key, false),
+                      best.left_const ? best.feature : -1});
   }
 
   const RangerFitInput& input_;
@@ -601,6 +662,8 @@ class GeurtsGrower {
   std::vector<int32_t> present_;
   std::vector<int64_t> node_class_, left_class_, miss_class_;
   std::vector<int32_t> class_slot_;
+  std::vector<uint64_t> known_const_;
+  std::vector<int32_t> const_trail_;
 };
 
 }  // namespace
