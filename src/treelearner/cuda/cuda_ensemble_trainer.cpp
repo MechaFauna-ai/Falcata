@@ -5401,16 +5401,13 @@ EnsembleTrainResult CUDAEnsembleTrainer::TrainMultiGPUOnDevices(
       IsRegressionL2Objective(base_cfg.objective) &&
       (train_data->metadata().weights() == nullptr) && !any_mult_gt1;
 
-  // Initialize process-global CUDA plan, FP32 flags, saturation floor, current_device, and
+  // Initialize process-global CUDA plan, saturation floor, current_device, and
   // ranking DCG tables ONCE on the caller thread before launching concurrent GPU workers.
   if (FLC_config_::current_device != lgbm_device_cuda) {
     FLC_config_::current_device = lgbm_device_cuda;
   }
   FalcataPlan::ResolveFromConfig(base_cfg);
   {
-    const bool fp32 = (base_cfg.ResolvedCudaPrecision() == CudaPrecision::kFP32);
-    FalcataFP32HistRequestedFlag() = fp32;
-    FalcataFP32GainEnabledFlag() = fp32;
     int min_sm = std::numeric_limits<int>::max();
     for (int g = 0; g < G; ++g) {
       const int dev_id = gpu_ids[static_cast<size_t>(g)];

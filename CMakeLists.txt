@@ -1661,6 +1661,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_vector_capacity.cpp
         tests/cpp_tests/test_cuda_hist_slab_size.cpp
         tests/cpp_tests/test_cuda_learner_destructors.cpp
+        tests/cpp_tests/test_cuda_precision_isolation.cpp
         tests/cpp_tests/test_cuda_multi_target_index.cpp
         tests/cpp_tests/test_cuda_regression_objectives_chunk256.cpp
         tests/cpp_tests/test_cuda_small_tree_batch.cpp

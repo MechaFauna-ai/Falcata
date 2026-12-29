@@ -258,14 +258,9 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     }
   }
   // cuda_precision=fp32 engages both fp32 switches (histogram storage + gain
-  // math). They were only ever measured -- and only ever win -- together, so
-  // one knob. Must be set before the histogram constructor / best split finder
-  // below read the process-global flags.
-  if (!skip_global_plan) {
-    const bool fp32 = (config_->ResolvedCudaPrecision() == CudaPrecision::kFP32);
-    FalcataFP32HistRequestedFlag() = fp32;
-    FalcataFP32GainEnabledFlag() = fp32;
-  }
+  // math) per learner (stored on CUDAHistogramConstructor and
+  // CUDABestSplitFinder so multiple boosters in one process stay isolated).
+  const bool fp32_precision = (config_->ResolvedCudaPrecision() == CudaPrecision::kFP32);
   // vector-leaf (multi-target) mode: T = num_class when tree_mode=vector_leaf,
   // with SketchBoost gradient sketching reducing T -> K <= 16 for split scoring
   // and exact full-T GPU leaf refit when K < T or Hessians vary across targets.
@@ -281,7 +276,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   cuda_histogram_constructor_.reset(new CUDAHistogramConstructor(train_data_, config_->num_leaves, num_threads_,
     share_state_->feature_hist_offsets(),
     config_->min_data_in_leaf, config_->min_sum_hessian_in_leaf, gpu_device_id_, config_->gpu_use_dp,
-    config_->use_quantized_grad, effective_quant_bins_, config_->feature_fraction));
+    config_->use_quantized_grad, effective_quant_bins_, config_->feature_fraction, fp32_precision));
   if (vec_num_targets_ > 1) {
     // one (grad, hess)-pair histogram plane per target within each leaf slot
     cuda_histogram_constructor_->SetNumHistPlanes(vec_num_targets_);
@@ -395,7 +390,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   cuda_best_split_finder_->SetHistogramEvents(
     cuda_histogram_constructor_->subtract_done_events());
   SyncHistFP32();
-  if (FalcataFP32HistRequested() && !config_->use_quantized_grad) {
+  if (cuda_histogram_constructor_->fp32_hist_requested() && !config_->use_quantized_grad) {
     Log::Debug("CUDAHistogramConstructor: fp32 histogram mode %s",
                cuda_histogram_constructor_->hist_fp32() ? "engaged" : "unsupported for this training, using fp64");
   }
