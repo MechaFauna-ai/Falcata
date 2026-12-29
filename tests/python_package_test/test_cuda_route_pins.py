@@ -85,12 +85,11 @@ ROUTES_EXPECTED = {
     "route/r04a-nq-l15": [_COMPLETE],
     "route/r04b-nq-onesync": [_COMPLETE],
     "route/r05-nq-selective": [("nonquant_selective", "selective_one_sync")],
-    # quantized categorical datasets take the complete device tree (P5; same md5); the selective shapes keep the host
-    # selective loop, whose device prefix refuses categorical splits
+    # quantized categorical datasets take the complete device tree (P5) or selective device tree + R3 (same md5)
     "route/r06a-cat": [_COMPLETE],
     "route/r06b-cat-mc": [_COMPLETE],
-    "route/r06c-cat-unbounded": [("selective_unbounded", "selective_two_sync", "categorical")],
-    "route/r07a-bynode-sel": [("bynode_outside_bound", "selective_two_sync")],
+    "route/r06c-cat-unbounded": [_DEVICE_R3],
+    "route/r07a-bynode-sel": [_DEVICE_R3],
     # in the depth bound now that it has no depth limit (P4): the device draws the keyed masks
     "route/r07b-bynode-d13": [_COMPLETE],
     "route/r08a-ic": [("interaction_constraints", _CLASSIC)],
@@ -142,6 +141,8 @@ ROUTES_EXPECTED_KEY_OFF = {
     # the host's selective loop grows the trees from their first binding level
     "route/r03a-budget": (_R3_KEY, [_BINDING, (_HANDOFF, "complete")]),
     "route/r03b-unbounded": (_R3_KEY, [_BINDING]),
+    "route/r06c-cat-unbounded": (_R3_KEY, [_BINDING]),
+    "route/r07a-bynode-sel": (_R3_KEY, [_BINDING]),
     "route/r24-churn": (_R3_KEY, [_BINDING]),
 }
 

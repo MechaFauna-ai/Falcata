@@ -121,16 +121,22 @@ def test_device_bynode_plan_variants_same_model_cuda(plan):
     assert _model_md5({**params, "cuda_plan": plan}, X, y) == host
 
 
-def test_device_bynode_outside_bound_keeps_host_draws_cuda():
-    # 2^6 > 31 + 1: outside the complete tree's bound; the device_levels prefix does not take per-node masks, so the
-    # host level loop grows these trees with host draws, key on or off
+def test_device_bynode_selective_engages_device_masks_cuda():
+    # 2^6 > 31 + 1 and max_depth=-1: selective device trees draw keyed per-node masks on the device across both
+    # dynamic R1 and live device R3, matching host draws bit for bit; device_bynode_masks:off keeps host draws
     X, y = _data("binary")
-    params = _params("binary", 0.5, num_leaves=31, max_depth=6)
-    off = _model_md5({**params, "cuda_plan": "auto,device_bynode_masks:off"}, X, y)
-    assert _model_md5({**params, "cuda_plan": "auto"}, X, y) == off
-    err = _diag("auto", num_leaves=31, max_depth=6)
-    assert "device masks" not in err
-    assert "device_tree: complete" not in err
+    for depth in (6, -1):
+        params = _params("binary", 0.5, num_leaves=31, max_depth=depth)
+        off = _model_md5({**params, "cuda_plan": "auto,device_bynode_masks:off"}, X, y)
+        assert _model_md5({**params, "cuda_plan": "auto,device_levels:off"}, X, y) == off
+        assert _model_md5({**params, "cuda_plan": "auto,selective_r3_device:off"}, X, y) == off
+        assert _model_md5({**params, "cuda_plan": "auto"}, X, y) == off
+        err = _diag("auto", num_leaves=31, max_depth=depth)
+        assert "[bynode-diag] device masks:" in err
+        assert "selective_r3_device: complete" in err
+        err_off = _diag("auto,device_bynode_masks:off", num_leaves=31, max_depth=depth)
+        assert "device masks" not in err_off
+        assert "selective_r3_device: complete" not in err_off
 
 
 def test_device_bynode_rf_unchanged_cuda():

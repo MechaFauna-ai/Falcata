@@ -856,6 +856,7 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
   __shared__ int scratch[kThreads / 32 + 1];
   __shared__ int s_flag[4];
   __shared__ int s_nan;
+  __shared__ int s_cat_err;
   const int tid = threadIdx.x;
   if constexpr (kLive) {
     CUDADeviceLevelState* dls = cfg.dl_cfg->state;
@@ -1189,11 +1190,28 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
     for (int l = tid; l < pre_num_allocated; l += kThreads) {
       is_split[l] = 0;
     }
+    if (tid == 0) {
+      s_cat_err = 0;
+    }
     __syncthreads();
     const CUDADeviceLevelConfig dl = *cfg.dl_cfg;
     const int split_chunk = (num_created + kThreads - 1) / kThreads;
     const int k_begin = min(tid * split_chunk, num_created);
     const int k_end = min(k_begin + split_chunk, num_created);
+    const bool cat_enabled = dl.cat.infos != nullptr;
+    int cat_seen = 0;
+    int num_cat = 0;
+    if (cat_enabled) {
+      int my_cat = 0;
+      for (int ci = k_begin; ci < k_end; ++ci) {
+        const int leaf = records[num_records + ci].left_leaf;
+        if (cfg.leaf_best[leaf].num_cat_threshold > 0) {
+          ++my_cat;
+        }
+      }
+      cat_seen = R3BlockScanExclusive<kThreads>(my_cat, scratch, s_flag + 3);
+      num_cat = s_flag[3];
+    }
     int my_slots = 0;
     int my_flat = 0;
     for (int ci = k_begin; ci < k_end; ++ci) {
@@ -1219,6 +1237,10 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
       const uint32_t threshold = info->threshold;
       const CUDAHybridGraphFeatureMeta m = dl.feature_meta[inner_feature];
       const CUDAHybridGraphFeatureSource src = dl.feature_source[inner_feature];
+      const bool is_cat = cat_enabled && info->num_cat_threshold > 0;
+      if (cat_enabled && is_cat != (m.is_categorical != 0)) {
+        atomicOr(&s_cat_err, 1);
+      }
       uint32_t th = threshold + m.min_bin;
       uint32_t t_zero_bin = m.min_bin + m.default_bin;
       if (m.most_freq_bin == 0) {
@@ -1267,6 +1289,19 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
       d.mfb_is_na = m.mfb_is_na;
       d.max_bin_to_left = (m.max_bin <= th) ? 1 : 0;
       d.use_min_bin = m.use_min_bin;
+      if (is_cat) {
+        const uint32_t mfb_offset = m.most_freq_bin == 0 ? 1u : 0u;
+        d.cat_bitset_len = static_cast<int>((m.max_bin - m.min_bin + mfb_offset) / 32 + 1);
+        d.cat_bitset = dl.cat.bitset_inner_slab + static_cast<size_t>(cat_seen) * dl.cat.bitset_inner_stride;
+        d.cat_mfb_offset = static_cast<int8_t>(mfb_offset);
+        dl.cat.infos[cat_seen] = info;
+        dl.cat.inner_features[cat_seen] = inner_feature;
+        dl.cat.split_index[cat_seen] = ci;
+        if (dl.cat.record_index != nullptr) {
+          dl.cat.record_index[cat_seen] = id;
+        }
+        ++cat_seen;
+      }
       dl.apply_descs[ci] = d;
       my_slots += d.num_blocks + 1;
       my_flat += d.num_blocks;
@@ -1331,17 +1366,30 @@ __global__ void __launch_bounds__(kR3ParThreads) SelectiveR3ParallelKernel(const
     }
     if (tid == 0) {
       CUDADeviceLevelState* dls = dl.state;
-      st->num_children = 2 * num_created;
-      dls->live_splits = num_created;
-      dls->live_num_splits = num_created;
-      dls->live_cat_splits = 0;
-      dls->total_flat_blocks = total_flat_blocks;
-      dls->num_gaps = num_gaps;
-      dls->gap_flat_blocks = gap_flat_blocks;
-      dls->split_info_base = 0;
-      dls->num_leaves = new_num_allocated;
-      dls->levels_applied = dls->levels_applied + 1;
-      dls->done = 0;
+      if (s_cat_err != 0) {
+        st->error = 6;
+        st->num_children = 0;
+        st->num_freed = 0;
+        dls->done = 1;
+        dls->live_splits = 0;
+        dls->live_num_splits = 0;
+        dls->live_cat_splits = 0;
+        dls->total_flat_blocks = 0;
+        dls->num_gaps = 0;
+        dls->gap_flat_blocks = 0;
+      } else {
+        st->num_children = 2 * num_created;
+        dls->live_splits = num_created;
+        dls->live_num_splits = num_created - num_cat;
+        dls->live_cat_splits = num_cat;
+        dls->total_flat_blocks = total_flat_blocks;
+        dls->num_gaps = num_gaps;
+        dls->gap_flat_blocks = gap_flat_blocks;
+        dls->split_info_base = 0;
+        dls->num_leaves = new_num_allocated;
+        dls->levels_applied = dls->levels_applied + 1;
+        dls->done = 0;
+      }
     }
   }
 }
@@ -1491,6 +1539,18 @@ __global__ void __launch_bounds__(kR3Threads) SelectiveR3PackFinalKernel(const C
     pack.leaf_live[l] = cfg.leaf_live[l] != 0 ? 1 : 0;
     pack.leaf_num_data[l] = cfg.leaf_num_data[l];
     pack.leaf_data_start[l] = cfg.leaf_data_start[l];
+  }
+  if (pack.cat_inner != nullptr && cfg.rec_cat_inner != nullptr && cfg.cat_inner_stride > 0) {
+    const size_t stride = static_cast<size_t>(cfg.cat_inner_stride);
+    const size_t total = static_cast<size_t>(num_order) * stride;
+    for (size_t idx = static_cast<size_t>(tid); idx < total; idx += kR3Threads) {
+      const int t = static_cast<int>(idx / stride);
+      const size_t j = idx - static_cast<size_t>(t) * stride;
+      const int id = cfg.order_id[t];
+      if (static_cast<int>(j) < cfg.rec_info[id].num_cat_threshold) {
+        pack.cat_inner[idx] = cfg.rec_cat_inner[static_cast<size_t>(id) * stride + j];
+      }
+    }
   }
 }
 

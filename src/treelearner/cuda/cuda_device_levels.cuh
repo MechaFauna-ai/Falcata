@@ -428,6 +428,9 @@ __device__ __forceinline__ void DeviceLevelSelectBlock(const CUDADeviceLevelConf
       cfg.cat.infos[cat_seen] = info;
       cfg.cat.inner_features[cat_seen] = inner_feature;
       cfg.cat.split_index[cat_seen] = k;
+      if (cfg.cat.record_index != nullptr) {
+        cfg.cat.record_index[cat_seen] = split_cursor + k;
+      }
       ++cat_seen;
     }
     cfg.apply_descs[k] = d;

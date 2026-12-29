@@ -1009,8 +1009,33 @@ __device__ __forceinline__ void DeviceLevelCatBitsetsBody(const CUDADeviceLevelC
   }
   const CUDADeviceLevelCatConfig& cat = cfg.cat;
   const int inner_feature = cat.inner_features[c];
-  ConstructCatBitsetsBlock(cat.infos[c], inner_feature, c, cat.bin_to_value, cat.bin_offsets, cat.bitset_slab,
-                           cat.bitset_stride, cat.bitset_inner_slab, cat.bitset_inner_stride, cat.lens);
+  const CUDASplitInfo* info = cat.infos[c];
+  if (cat.bitset_slab != nullptr) {
+    ConstructCatBitsetsBlock(info, inner_feature, c, cat.bin_to_value, cat.bin_offsets, cat.bitset_slab,
+                             cat.bitset_stride, cat.bitset_inner_slab, cat.bitset_inner_stride, cat.lens);
+  } else {
+    // Selective device tree (skip_tree_record == 1): build only the inner bitset needed by partitioning and snapshot
+    // the inner threshold bins into the per-record journal so host SelectiveFinalize can rebuild both bitsets for
+    // surviving splits after later levels overwrite the per-leaf slab.
+    const int n = info->num_cat_threshold;
+    const uint32_t* cat_threshold = info->cat_threshold;
+    uint32_t* bitset_inner = cat.bitset_inner_slab + static_cast<size_t>(c) * cat.bitset_inner_stride;
+    for (int w = static_cast<int>(threadIdx.x); w < cat.bitset_inner_stride; w += static_cast<int>(blockDim.x)) {
+      bitset_inner[w] = 0;
+    }
+    __syncthreads();
+    uint32_t* journal_dst = (cat.cat_inner_journal != nullptr && cat.record_index != nullptr)
+                                ? (cat.cat_inner_journal +
+                                   static_cast<size_t>(cat.record_index[c]) * static_cast<size_t>(cat.cat_inner_stride))
+                                : nullptr;
+    for (int i = static_cast<int>(threadIdx.x); i < n; i += static_cast<int>(blockDim.x)) {
+      const uint32_t inner = cat_threshold[i];
+      atomicOr(bitset_inner + (inner >> 5), 1u << (inner & 31));
+      if (journal_dst != nullptr) {
+        journal_dst[i] = inner;
+      }
+    }
+  }
   __syncthreads();
   if (threadIdx.x == 0) {
     CUDAHybridApplyDescriptor* d = cfg.apply_descs + cat.split_index[c];
