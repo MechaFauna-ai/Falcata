@@ -187,7 +187,9 @@ def _train_oblique():
         "seed": 17,
         "verbosity": -1,
     }
-    ds = flc.Dataset(x, label=y, params={"min_data_in_leaf": 10, "split_axis": "sparse_oblique"}).construct()
+    # Constructed before training, so it must name the device: unset, it is laid out for CUDA where a GPU is present.
+    ds_params = {"device_type": "cpu", "min_data_in_leaf": 10, "split_axis": "sparse_oblique"}
+    ds = flc.Dataset(x, label=y, params=ds_params).construct()
     return flc.train(params, ds, num_boost_round=2), x
 
 
