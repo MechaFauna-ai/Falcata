@@ -6073,6 +6073,126 @@ FALCATA_C_EXPORT int FLC_BoosterOrdinalExpectedValue(BoosterHandle handle,
                                                      double* out_result);
 
 /*!
+ * \brief Predict the expected value ``E[y | x]`` of an ``objective=ordinal_cdf`` Booster on a dense matrix using
+ *        the native CUDA predictor. With ``deterministic=0`` each row chunk is converted and reduced on the device
+ *        before copying back one double per row; with ``deterministic=1`` raw chunk scores are converted on the host
+ *        using host libm ``exp`` and reduced per chunk for bit-identity with CPU prediction.
+ * \param handle Handle of booster (must have the ordinal_cdf objective)
+ * \param data Pointer to dense feature matrix (host or CUDA device pointer)
+ * \param data_type Type of ``data`` elements: ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows (``>= 0``)
+ * \param ncol Number of columns (``>= 0``)
+ * \param row_stride Stride between consecutive rows in elements
+ * \param col_stride Stride between consecutive columns in elements
+ * \param data_on_device 1 when ``data`` and ``out_result`` are CUDA device pointers, 0 for host memory
+ * \param stream ``cudaStream_t`` for device inputs (nullptr for the legacy default stream); ignored for host inputs
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, ``<= 0`` means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for in-order tree summation (CPU bit-identity), 0 for default pairwise order
+ * \param[out] out_len Number of output elements written (equals ``nrow``)
+ * \param[out] out_result Caller-allocated buffer of ``nrow`` doubles in the same memory as ``data``
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictOrdinalMeanForMatCUDA(BoosterHandle handle,
+                                                             const void* data,
+                                                             int data_type,
+                                                             int64_t nrow,
+                                                             int32_t ncol,
+                                                             int64_t row_stride,
+                                                             int64_t col_stride,
+                                                             int data_on_device,
+                                                             void* stream,
+                                                             int start_iteration,
+                                                             int num_iteration,
+                                                             const char* parameter,
+                                                             int deterministic,
+                                                             int64_t* out_len,
+                                                             double* out_result,
+                                                             int64_t* out_stats);
+
+/*!
+ * \brief Predict the expected value ``E[y | x]`` of an ``objective=ordinal_cdf`` Booster on a CSR sparse matrix
+ *        using the native CUDA predictor. With ``deterministic=0`` each row chunk is reduced on the device before
+ *        copying back one double per row; with ``deterministic=1`` raw chunk scores are converted on the host for
+ *        CPU bit-identity.
+ * \param handle Handle of booster (must have the ordinal_cdf objective)
+ * \param indptr Pointer to row headers (length ``nindptr``)
+ * \param indptr_type Type of ``indptr``: ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to column indices (length ``nelem``)
+ * \param data Pointer to nonzero values (length ``nelem``)
+ * \param data_type Type of ``data``: ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nindptr Number of entries in ``indptr`` (``nrow + 1``)
+ * \param nelem Number of nonzero elements
+ * \param num_col Number of columns
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, ``<= 0`` means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for in-order tree summation (CPU bit-identity), 0 for default pairwise order
+ * \param[out] out_len Number of output elements written (equals ``nrow``)
+ * \param[out] out_result Caller-allocated host buffer of ``nrow`` doubles
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictOrdinalMeanForCSRCUDA(BoosterHandle handle,
+                                                             const void* indptr,
+                                                             int indptr_type,
+                                                             const int32_t* indices,
+                                                             const void* data,
+                                                             int data_type,
+                                                             int64_t nindptr,
+                                                             int64_t nelem,
+                                                             int64_t num_col,
+                                                             int start_iteration,
+                                                             int num_iteration,
+                                                             const char* parameter,
+                                                             int deterministic,
+                                                             int64_t* out_len,
+                                                             double* out_result,
+                                                             int64_t* out_stats);
+
+/*!
+ * \brief Predict the expected value ``E[y | x]`` of an ``objective=ordinal_cdf`` Booster on a CSC sparse matrix
+ *        using the native CUDA predictor. With ``deterministic=0`` each row chunk is reduced on the device before
+ *        copying back one double per row; with ``deterministic=1`` raw chunk scores are converted on the host for
+ *        CPU bit-identity.
+ * \param handle Handle of booster (must have the ordinal_cdf objective)
+ * \param col_ptr Pointer to column headers (length ``ncol_ptr``)
+ * \param col_ptr_type Type of ``col_ptr``: ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to row indices sorted ascending per column (length ``nelem``)
+ * \param data Pointer to nonzero values (length ``nelem``)
+ * \param data_type Type of ``data``: ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param ncol_ptr Number of entries in ``col_ptr`` (``ncol + 1``)
+ * \param nelem Number of nonzero elements
+ * \param num_row Number of rows
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, ``<= 0`` means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for in-order tree summation (CPU bit-identity), 0 for default pairwise order
+ * \param[out] out_len Number of output elements written (equals ``num_row``)
+ * \param[out] out_result Caller-allocated host buffer of ``num_row`` doubles
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictOrdinalMeanForCSCCUDA(BoosterHandle handle,
+                                                             const void* col_ptr,
+                                                             int col_ptr_type,
+                                                             const int32_t* indices,
+                                                             const void* data,
+                                                             int data_type,
+                                                             int64_t ncol_ptr,
+                                                             int64_t nelem,
+                                                             int64_t num_row,
+                                                             int start_iteration,
+                                                             int num_iteration,
+                                                             const char* parameter,
+                                                             int deterministic,
+                                                             int64_t* out_len,
+                                                             double* out_result,
+                                                             int64_t* out_stats);
+
+/*!
  * \brief Thresholds and expected-value weights of an ``objective=ordinal_cdf`` Booster.
  *        Call it with ``capacity`` 0 to get the number of thresholds first.
  * \param handle Handle of booster
@@ -6421,6 +6541,32 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForArrowStreamCUDA(BoosterHandle handle,
                                                             int64_t* out_len,
                                                             void* out_result,
                                                             int64_t* out_stats);
+
+/*!
+ * \brief Predict the expected value ``E[y | x]`` of an ``objective=ordinal_cdf`` Booster on an Arrow C Stream
+ *        using the native CUDA predictor. With ``deterministic=0`` each chunk is reduced on the device before copying
+ *        back one double per row; with ``deterministic=1`` raw chunk scores are converted on the host for CPU
+ *        bit-identity.
+ * \param handle Handle of booster (must have the ordinal_cdf objective)
+ * \param stream Arrow stream pointer
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, ``<= 0`` means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for in-order tree summation (CPU bit-identity), 0 for default pairwise order
+ * \param[out] out_len Number of output elements written (equals total rows in ``stream``)
+ * \param[out] out_result Caller-allocated host buffer of ``nrow`` doubles
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA(BoosterHandle handle,
+                                                                     struct ArrowArrayStream* stream,
+                                                                     int start_iteration,
+                                                                     int num_iteration,
+                                                                     const char* parameter,
+                                                                     int deterministic,
+                                                                     int64_t* out_len,
+                                                                     double* out_result,
+                                                                     int64_t* out_stats);
 
 /*!
  * \brief Make prediction directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).

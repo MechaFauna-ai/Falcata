@@ -63,6 +63,32 @@ inline void CheckOrdinalLabels(const char* name, const Metadata& metadata, data_
   }
 }
 
+namespace ordinal_cdf_detail {
+
+struct DoubleDouble {
+  double hi = 0.0;
+  double lo = 0.0;
+};
+
+inline DoubleDouble TwoSum(double a, double b) {
+  const double s = a + b;
+  const double bb = s - a;
+  const double e = (a - (s - bb)) + (b - bb);
+  return {s, e};
+}
+
+inline DoubleDouble DDAdd(DoubleDouble a, double b) {
+  const DoubleDouble s = TwoSum(a.hi, b);
+  return TwoSum(s.hi, s.lo + a.lo);
+}
+
+inline DoubleDouble DDAddDD(DoubleDouble a, DoubleDouble b) {
+  const DoubleDouble s = TwoSum(a.hi, b.hi);
+  return TwoSum(s.hi, s.lo + a.lo + b.lo);
+}
+
+}  // namespace ordinal_cdf_detail
+
 /*!
  * \brief Lower the weights of heavy labels until none is more than 1 / num_steps of the new total
  *
@@ -75,14 +101,14 @@ inline void CapLabelWeights(std::vector<double>* weights, size_t num_steps) {
   }
   std::vector<double> sorted(*weights);
   std::sort(sorted.begin(), sorted.end(), std::greater<double>());
-  // light_weight[i]: total weight without the i heaviest labels. Summed from the light end, because subtracting a
-  // spike with nearly all the weight would lose the others.
+  // light_weight[i]: total weight without the i heaviest labels. Summed from the light end with compensated
+  // summation so spikes with nearly all the weight do not lose light labels and CPU/CUDA match across sum orders.
   std::vector<double> light_weight(num_steps, 0.0);
-  double sum = 0.0;
+  ordinal_cdf_detail::DoubleDouble sum;
   for (size_t i = sorted.size(); i > 0; --i) {
-    sum += sorted[i - 1];
+    sum = ordinal_cdf_detail::DDAdd(sum, sorted[i - 1]);
     if (i <= num_steps) {
-      light_weight[i - 1] = sum;
+      light_weight[i - 1] = sum.hi + sum.lo;
     }
   }
   size_t num_heavy = 0;
@@ -173,11 +199,17 @@ inline std::vector<double> ChooseOrdinalThresholds(const label_t* label, const l
     }
   }
   CapLabelWeights(&label_weights, limit);
-  double negative_weight = 0.0;
-  double positive_weight = 0.0;
+  ordinal_cdf_detail::DoubleDouble neg_dd;
+  ordinal_cdf_detail::DoubleDouble pos_dd;
   for (size_t i = 0; i < label_weights.size(); ++i) {
-    (i < num_negative ? negative_weight : positive_weight) += label_weights[i];
+    if (i < num_negative) {
+      neg_dd = ordinal_cdf_detail::DDAdd(neg_dd, label_weights[i]);
+    } else {
+      pos_dd = ordinal_cdf_detail::DDAdd(pos_dd, label_weights[i]);
+    }
   }
+  const double negative_weight = neg_dd.hi + neg_dd.lo;
+  const double positive_weight = pos_dd.hi + pos_dd.lo;
   int num_lower = static_cast<int>(std::lround(
       static_cast<double>(max_thresholds) * negative_weight / (negative_weight + positive_weight)));
   if (negative_weight > 0.0 && positive_weight > 0.0) {
@@ -195,10 +227,11 @@ inline std::vector<double> ChooseOrdinalThresholds(const label_t* label, const l
       side[i] = values[index_of(i)].second;
     }
     CapLabelWeights(&side, static_cast<size_t>(has_inner_gap ? count : count + 1));
-    double side_weight = 0.0;
+    ordinal_cdf_detail::DoubleDouble side_dd;
     for (const double weight : side) {
-      side_weight += weight;
+      side_dd = ordinal_cdf_detail::DDAdd(side_dd, weight);
     }
+    const double side_weight = side_dd.hi + side_dd.lo;
     double seen = 0.0;  // weight between zero and the current label, exclusive
     int step = 0;
     for (size_t i = 0; i < num_side && step < count; ++i) {
@@ -274,6 +307,11 @@ inline void SetOrdinalNumClass(Config* config) {
   }
 }
 
+#ifdef USE_CUDA
+std::vector<double> ChooseOrdinalThresholdsCUDA(const Metadata& metadata, data_size_t num_data,
+                                                const std::string& method, int max_thresholds, int gpu_device_id);
+#endif  // USE_CUDA
+
 /*!
  * \brief Fill config->ordinal_thresholds from the training labels when objective=ordinal_cdf has none.
  *
@@ -290,11 +328,18 @@ inline void ResolveOrdinalThresholds(Config* config, const Metadata& metadata, d
   if (metadata.label() == nullptr) {
     Log::Fatal("objective=ordinal_cdf needs labels to choose ordinal_thresholds");
   }
-  CheckOrdinalLabels("objective=ordinal_cdf", metadata, num_data);
+#ifdef USE_CUDA
   if (config->device_type == std::string("cuda")) {
-    Log::Warning("ordinal_cdf chooses its thresholds from the labels on the CPU, once per Booster. "
-                 "Pass ordinal_thresholds to skip this.");
+    config->ordinal_thresholds = ChooseOrdinalThresholdsCUDA(
+        metadata, num_data, config->ordinal_threshold_method, config->ordinal_num_thresholds,
+        config->gpu_device_id);
+    SetOrdinalNumClass(config);
+    Log::Info("ordinal_cdf: chose %d thresholds between %g and %g", config->num_class,
+              config->ordinal_thresholds.front(), config->ordinal_thresholds.back());
+    return;
   }
+#endif  // USE_CUDA
+  CheckOrdinalLabels("objective=ordinal_cdf", metadata, num_data);
   config->ordinal_thresholds = ChooseOrdinalThresholds(metadata.label(), metadata.weights(), num_data,
                                                        config->ordinal_threshold_method,
                                                        config->ordinal_num_thresholds);
@@ -364,8 +409,7 @@ class OrdinalCDFLoss : public ObjectiveFunction {
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
-    CheckOrdinalLabels("objective=ordinal_cdf", metadata, num_data);
-    InitBinStatistics();
+    InitLabelsAndBinStatistics(metadata, num_data);
   }
 
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
@@ -526,33 +570,48 @@ class OrdinalCDFLoss : public ObjectiveFunction {
     return b;
   }
 
+  /*! \brief Validate labels/weights and compute bin statistics (overridden on CUDA) */
+  virtual void InitLabelsAndBinStatistics(const Metadata& metadata, data_size_t num_data) {
+    CheckOrdinalLabels("objective=ordinal_cdf", metadata, num_data);
+    InitBinStatistics();
+  }
+
   /*! \brief Weight and weighted mean label of every bin, over all machines */
   void InitBinStatistics() {
     const size_t num_bins = thresholds_.size() + 1;
-    // fixed blocks, added in order: the result does not depend on the number of threads
+    // fixed blocks with compensated summation, added in order: thread-count independent and cancellation-resistant
     constexpr data_size_t kBlockRows = 1 << 16;
     const int num_blocks = static_cast<int>((static_cast<int64_t>(num_data_) + kBlockRows - 1) / kBlockRows);
-    std::vector<std::vector<double>> block_sums(static_cast<size_t>(num_blocks));
+    std::vector<std::vector<ordinal_cdf_detail::DoubleDouble>> block_sums(static_cast<size_t>(num_blocks));
     #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static)
     for (int block = 0; block < num_blocks; ++block) {
-      std::vector<double> sums(2 * num_bins, 0.0);
+      std::vector<ordinal_cdf_detail::DoubleDouble> sums(2 * num_bins);
       const int64_t begin = static_cast<int64_t>(block) * kBlockRows;
       const int64_t end = std::min<int64_t>(begin + kBlockRows, num_data_);
       for (int64_t i = begin; i < end; ++i) {
         const double y = static_cast<double>(label_[i]);
         const double w = weights_ == nullptr ? 1.0 : static_cast<double>(weights_[i]);
         const size_t b = BinOf(y);
-        sums[b] += w * y;
-        sums[num_bins + b] += w;
+        sums[b] = ordinal_cdf_detail::DDAdd(sums[b], w * y);
+        sums[num_bins + b] = ordinal_cdf_detail::DDAdd(sums[num_bins + b], w);
       }
       block_sums[static_cast<size_t>(block)] = std::move(sums);
     }
-    std::vector<double> sums(2 * num_bins, 0.0);  // weighted labels, then weights
+    std::vector<ordinal_cdf_detail::DoubleDouble> dd_sums(2 * num_bins);
     for (const auto& block : block_sums) {
-      for (size_t i = 0; i < sums.size(); ++i) {
-        sums[i] += block[i];
+      for (size_t i = 0; i < dd_sums.size(); ++i) {
+        dd_sums[i] = ordinal_cdf_detail::DDAddDD(dd_sums[i], block[i]);
       }
     }
+    std::vector<double> sums(2 * num_bins, 0.0);  // weighted labels, then weights
+    for (size_t i = 0; i < sums.size(); ++i) {
+      sums[i] = dd_sums[i].hi + dd_sums[i].lo;
+    }
+    FinalizeBinStatistics(std::move(sums));
+  }
+
+  void FinalizeBinStatistics(std::vector<double> sums) {
+    const size_t num_bins = thresholds_.size() + 1;
     if (Network::num_machines() > 1) {
       sums = Network::GlobalSum(&sums);
     }

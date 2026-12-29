@@ -8,6 +8,7 @@
 #include "../../io/cuda/cuda_cat_ctr_device.hpp"
 #include "../../io/cuda/cuda_feature_pool_device.hpp"
 #include "../../io/cuda/cuda_oblique_device.hpp"
+#include "../../objective/ordinal_cdf_objective.hpp"
 
 #ifdef USE_CUDA
 
@@ -1724,6 +1725,22 @@ ScalarOutputConversion MakeScalarOutputConversion(const Boosting::OutputConversi
   return s;
 }
 
+const OrdinalCDFLoss* RequireOrdinalObjective(const Boosting* boosting, const char* caller) {
+  const auto* ordinal = dynamic_cast<const OrdinalCDFLoss*>(boosting->GetObjectiveFunction());
+  if (ordinal == nullptr) {
+    Log::Fatal("%s: ordinal mean prediction requires a Booster with objective=ordinal_cdf.", caller);
+  }
+  return ordinal;
+}
+
+void ReduceHostProbsToOrdinalMean(const OrdinalCDFLoss& ordinal, const double* probs, int64_t nr, int num_output,
+                                  double* out_mean) {
+  #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) if (nr >= 1024)
+  for (int64_t i = 0; i < nr; ++i) {
+    out_mean[i] = ordinal.ExpectedValue(probs + i * static_cast<int64_t>(num_output), 1);
+  }
+}
+
 }  // namespace
 
 void CUDAPredictor::ApplyOffset(const Boosting* boosting, const Boosting::PredictRange& range, int num_output,
@@ -1858,6 +1875,13 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   const bool contrib = req.predict_type == C_API_PREDICT_CONTRIB;
   const bool inter = req.predict_type == C_API_PREDICT_INTERACTIONS;
   const bool shap_mode = contrib || inter;
+  const OrdinalCDFLoss* ordinal = nullptr;
+  if (req.ordinal_mean) {
+    if (req.predict_type != C_API_PREDICT_NORMAL) {
+      Log::Fatal("CUDA predictor: ordinal_mean requires C_API_PREDICT_NORMAL");
+    }
+    ordinal = RequireOrdinalObjective(boosting, "CUDA predictor");
+  }
   if (contrib && boosting->IsLinear()) {
     Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
   }
@@ -2010,16 +2034,27 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   Scratch scratch(this, device_id);
   ctx.scratch = &scratch;
 
+  CUDAVector<double> d_ord_coef;
+  const double ord_avg_div = conv.average_divisor > 1 ? static_cast<double>(conv.average_divisor) : 1.0;
+  if (req.ordinal_mean) {
+    d_ord_coef.InitFromHostVector(ordinal->coefficients());
+    // InitFromHostVector copies on stream 0; ensure non-blocking streams / caller's stream see it.
+    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
+  }
+
   if (req.on_device) {
     cudaStream_t stream = req.stream;
-    if (dev_cat_ctr != nullptr || dev_fp != nullptr || dev_oblique != nullptr) {
+    if (dev_cat_ctr != nullptr || dev_fp != nullptr || dev_oblique != nullptr || req.ordinal_mean) {
       const size_t ctr_row_bytes =
           (dev_cat_ctr != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(ctr_cols)) * elem) : size_t(0);
       const size_t fp_row_bytes =
           (dev_fp != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(fp_cols)) * elem) : size_t(0);
       const size_t ob_row_bytes =
           (dev_oblique != nullptr) ? (std::max<size_t>(1, static_cast<size_t>(aug_cols)) * elem) : size_t(0);
-      const size_t total_aug_row_bytes = std::max<size_t>(1, ctr_row_bytes + fp_row_bytes + ob_row_bytes);
+      const size_t ord_prob_row_bytes =
+          req.ordinal_mean ? (static_cast<size_t>(num_output) * sizeof(double)) : size_t(0);
+      const size_t total_aug_row_bytes =
+          std::max<size_t>(1, ctr_row_bytes + fp_row_bytes + ob_row_bytes + ord_prob_row_bytes);
       constexpr size_t kMaxDeviceObliqueChunkBytes = size_t(128) << 20;
       int64_t dev_chunk_rows = std::max<int64_t>(
           1, std::min<int64_t>(req.num_row,
@@ -2045,6 +2080,18 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
         aug_buf = reinterpret_cast<char*>(scratch.Get(aug_bytes, 0, stream, 4));
         stats->scratch_bytes += static_cast<int64_t>(aug_bytes);
       }
+      double* ord_prob_buf = nullptr;
+      std::vector<double> h_ord_raw;
+      std::vector<double> h_ord_mean;
+      if (req.ordinal_mean) {
+        const size_t prob_bytes = static_cast<size_t>(dev_chunk_rows) * ord_prob_row_bytes + 1;
+        ord_prob_buf = reinterpret_cast<double*>(scratch.Get(prob_bytes, 0, stream, 9));
+        stats->scratch_bytes += static_cast<int64_t>(prob_bytes);
+        if (host_convert) {
+          h_ord_raw.resize(static_cast<size_t>(dev_chunk_rows) * static_cast<size_t>(num_output));
+          h_ord_mean.resize(static_cast<size_t>(dev_chunk_rows));
+        }
+      }
       if (shap_mode) {
         ctx.contrib_plan = ChooseContribPlan(device_id, forest->max_depth(), view.num_feature, inter);
         if (ctx.contrib_plan.smem_path) {
@@ -2061,14 +2108,18 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       for (int64_t r0 = 0; r0 < req.num_row; r0 += dev_chunk_rows) {
         const int64_t nr = std::min<int64_t>(dev_chunk_rows, req.num_row - r0);
         const char* src_part = reinterpret_cast<const char*>(req.data) + r0 * req.row_stride * static_cast<int64_t>(elem);
-        char* out_part = reinterpret_cast<char*>(req.out) + r0 * num_output * static_cast<int64_t>(out_elem);
+        char* out_part = req.ordinal_mean
+                             ? reinterpret_cast<char*>(ord_prob_buf)
+                             : (reinterpret_cast<char*>(req.out) + r0 * num_output * static_cast<int64_t>(out_elem));
         const void* stage_in = src_part;
+        int32_t stage_cols = req.num_col;
         int64_t stage_rs = req.row_stride;
         int64_t stage_cs = req.col_stride;
         if (dev_cat_ctr != nullptr) {
           LaunchEmbeddedCatCTRTransformCUDA(*dev_cat_ctr, stage_in, req.data_type, nr, stage_rs, stage_cs,
                                             ctr_buf, stream);
           stage_in = ctr_buf;
+          stage_cols = ctr_cols;
           stage_rs = ctr_cols;
           stage_cs = 1;
         }
@@ -2076,6 +2127,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
           LaunchEmbeddedFeaturePoolTransformCUDA(*dev_fp, stage_in, req.data_type, nr, stage_rs, stage_cs,
                                                  fp_buf, stream);
           stage_in = fp_buf;
+          stage_cols = fp_cols;
           stage_rs = fp_cols;
           stage_cs = 1;
         }
@@ -2083,25 +2135,51 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
           LaunchEmbeddedObliqueTransformCUDA(*dev_oblique, stage_in, req.data_type, nr, stage_rs, stage_cs,
                                              aug_buf, stream);
           stage_in = aug_buf;
+          stage_cols = aug_cols;
+          stage_rs = aug_cols;
+          stage_cs = 1;
         }
         if (is_double) {
-          DeviceRows<double> rows{reinterpret_cast<const double*>(stage_in), nr, aug_cols, aug_cols, 1, req.snap_zero};
+          DeviceRows<double> rows{reinterpret_cast<const double*>(stage_in), nr, stage_cols, stage_rs, stage_cs,
+                                  req.snap_zero};
           RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_part, stream, ctx);
         } else {
-          DeviceRows<float> rows{reinterpret_cast<const float*>(stage_in), nr, aug_cols, aug_cols, 1, req.snap_zero};
+          DeviceRows<float> rows{reinterpret_cast<const float*>(stage_in), nr, stage_cols, stage_rs, stage_cs,
+                                 req.snap_zero};
           RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, out_part, stream, ctx);
+        }
+        if (req.ordinal_mean) {
+          double* mean_dst = reinterpret_cast<double*>(req.out) + r0;
+          if (!host_convert) {
+            LaunchConvertOrdinalCDFToMeanKernel(ord_prob_buf, nr, static_cast<int>(num_output),
+                                                static_cast<int>(conv.param), ord_avg_div,
+                                                d_ord_coef.RawDataReadOnly(), ordinal->center(), mean_dst, stream);
+          } else {
+            const size_t n_chunk = static_cast<size_t>(nr) * static_cast<size_t>(num_output);
+            CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_ord_raw.data(), ord_prob_buf, n_chunk * sizeof(double),
+                                                 cudaMemcpyDeviceToHost, stream));
+            CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+            ConvertOnHost(boosting, range, h_ord_raw.data(), nr, static_cast<int>(num_output));
+            ReduceHostProbsToOrdinalMean(*ordinal, h_ord_raw.data(), nr, static_cast<int>(num_output),
+                                         h_ord_mean.data());
+            CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(mean_dst, h_ord_mean.data(),
+                                                 static_cast<size_t>(nr) * sizeof(double),
+                                                 cudaMemcpyHostToDevice, stream));
+          }
         }
         ++n_dev_chunks;
       }
-      if (post_device_convert) {
-        LaunchConvertOutputKernel(reinterpret_cast<double*>(req.out), req.num_row, num_output, conv, stream);
-      } else if (host_convert) {
-        const size_t n = static_cast<size_t>(req.num_row) * num_output;
-        std::vector<double> host(n);
-        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host.data(), req.out, n * sizeof(double), cudaMemcpyDeviceToHost, stream));
-        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
-        ConvertOnHost(boosting, range, host.data(), req.num_row, num_output);
-        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(req.out, host.data(), n * sizeof(double), cudaMemcpyHostToDevice, stream));
+      if (!req.ordinal_mean) {
+        if (post_device_convert) {
+          LaunchConvertOutputKernel(reinterpret_cast<double*>(req.out), req.num_row, num_output, conv, stream);
+        } else if (host_convert) {
+          const size_t n = static_cast<size_t>(req.num_row) * num_output;
+          std::vector<double> host(n);
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host.data(), req.out, n * sizeof(double), cudaMemcpyDeviceToHost, stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          ConvertOnHost(boosting, range, host.data(), req.num_row, num_output);
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(req.out, host.data(), n * sizeof(double), cudaMemcpyHostToDevice, stream));
+        }
       }
       CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
       stats->num_chunks = n_dev_chunks;
@@ -2160,7 +2238,9 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       (dev_fp != nullptr) ? (static_cast<size_t>(fp_cols) * elem) : size_t(0);
   const size_t aug_in_row_bytes =
       (dev_oblique != nullptr) ? (static_cast<size_t>(aug_cols) * elem) : size_t(0);
-  const size_t row_bytes = raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes + num_output * out_elem;
+  const size_t mean_row_bytes = (req.ordinal_mean && !host_convert) ? sizeof(double) : size_t(0);
+  const size_t row_bytes =
+      raw_in_row_bytes + ctr_in_row_bytes + fp_in_row_bytes + aug_in_row_bytes + num_output * out_elem + mean_row_bytes;
   // two chunks in flight: the next chunk is copied while the kernel runs on the current one; an input of at most
   // 32 MiB is one chunk without asking the device for its free memory
   size_t budget = size_t(32) << 20;
@@ -2181,10 +2261,13 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   char* fp_buf[2] = {};
   char* aug_buf[2] = {};
   char* out_buf[2] = {};
+  double* mean_buf[2] = {};
+  std::vector<double> host_ord_raw[2];
   cudaStream_t streams[2] = {};
   const bool out_on_device = req.out_on_device;
   if (out_on_device) {
-    if (req.predict_type != C_API_PREDICT_RAW_SCORE && req.predict_type != C_API_PREDICT_LEAF_INDEX) {
+    if (req.ordinal_mean ||
+        (req.predict_type != C_API_PREDICT_RAW_SCORE && req.predict_type != C_API_PREDICT_LEAF_INDEX)) {
       Log::Fatal("CUDA predictor: out_on_device with host input only supports C_API_PREDICT_RAW_SCORE and "
                  "C_API_PREDICT_LEAF_INDEX");
     }
@@ -2213,6 +2296,13 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       const size_t out_bytes = static_cast<size_t>(chunk_rows) * num_output * out_elem + 1;
       out_buf[l] = reinterpret_cast<char*>(scratch.Get(out_bytes, l, streams[l], 2));
       stats->scratch_bytes += static_cast<int64_t>(out_bytes);
+      if (req.ordinal_mean && !host_convert) {
+        const size_t mean_bytes = static_cast<size_t>(chunk_rows) * sizeof(double) + 1;
+        mean_buf[l] = reinterpret_cast<double*>(scratch.Get(mean_bytes, l, streams[l], 8));
+        stats->scratch_bytes += static_cast<int64_t>(mean_bytes);
+      } else if (req.ordinal_mean && host_convert) {
+        host_ord_raw[l].resize(static_cast<size_t>(chunk_rows) * static_cast<size_t>(num_output));
+      }
     }
   }
   // each lane keeps its own persistent TreeSHAP scratch buffer when global scratch is needed
@@ -2245,9 +2335,23 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
     const int l = static_cast<int>(c % lanes);
     const int64_t r0 = c * chunk_rows;
     const int64_t nr = std::min<int64_t>(chunk_rows, req.num_row - r0);
-    CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst + r0 * num_output * out_elem, out_buf[l],
-                                         static_cast<size_t>(nr) * num_output * out_elem, cudaMemcpyDeviceToHost,
-                                         streams[l]));
+    if (req.ordinal_mean && !host_convert) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(reinterpret_cast<double*>(dst) + r0, mean_buf[l],
+                                           static_cast<size_t>(nr) * sizeof(double), cudaMemcpyDeviceToHost,
+                                           streams[l]));
+    } else if (req.ordinal_mean && host_convert) {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host_ord_raw[l].data(), out_buf[l],
+                                           static_cast<size_t>(nr) * num_output * sizeof(double),
+                                           cudaMemcpyDeviceToHost, streams[l]));
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(streams[l]));
+      ConvertOnHost(boosting, range, host_ord_raw[l].data(), nr, static_cast<int>(num_output));
+      ReduceHostProbsToOrdinalMean(*ordinal, host_ord_raw[l].data(), nr, static_cast<int>(num_output),
+                                   reinterpret_cast<double*>(dst) + r0);
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst + r0 * num_output * out_elem, out_buf[l],
+                                           static_cast<size_t>(nr) * num_output * out_elem, cudaMemcpyDeviceToHost,
+                                           streams[l]));
+    }
   };
   for (int64_t c = 0; c < num_chunks; ++c) {
     const int l = static_cast<int>(c % lanes);
@@ -2310,7 +2414,11 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
       RunRows(*forest, view, tree_begin, range.num_iteration, req.predict_type, rows, chunk_out, stream,
               lane_ctx[l]);
     }
-    if (post_device_convert) {
+    if (req.ordinal_mean && !host_convert) {
+      LaunchConvertOrdinalCDFToMeanKernel(reinterpret_cast<double*>(chunk_out), nr, static_cast<int>(num_output),
+                                          static_cast<int>(conv.param), ord_avg_div, d_ord_coef.RawDataReadOnly(),
+                                          ordinal->center(), mean_buf[l], stream);
+    } else if (post_device_convert) {
       LaunchConvertOutputKernel(reinterpret_cast<double*>(chunk_out), nr, num_output, conv, stream);
     }
     // the previous chunk's result is read back only now, so its kernel overlapped this chunk's copy
@@ -2320,7 +2428,7 @@ void CUDAPredictor::Predict(const Boosting* boosting, const Boosting::PredictRan
   }
   copy_out(num_chunks - 1);
   scratch.SynchronizeStreams();
-  if (host_convert) {
+  if (host_convert && !req.ordinal_mean) {
     if (out_on_device) {
       const size_t n = static_cast<size_t>(req.num_row) * num_output;
       std::vector<double> host(n);
@@ -3346,16 +3454,16 @@ void CUDAPredictor::PartialDependence(const Boosting* boosting,
   }
 
   const bool rowwise_conv = (brute && !raw_score && conv.is_rowwise());
-  const bool unsupported_conv =
-      (brute && !raw_score &&
-       (conv.kind == Boosting::OutputConversion::kHostOnly ||
-        (rowwise_conv && conv.kind != Boosting::OutputConversion::kSoftmax &&
-         conv.kind != Boosting::OutputConversion::kNormalize)));
+  const bool unsupported_conv = (brute && !raw_score && conv.kind == Boosting::OutputConversion::kHostOnly);
   const bool unsupported_shape =
       (num_target_features > 8 || (brute && num_output > 64) || boosting->IsLinear() || has_embed ||
        (brute && data_type != C_API_DTYPE_FLOAT32 && data_type != C_API_DTYPE_FLOAT64) || unsupported_conv);
 
   if (unsupported_shape) {
+    Log::Warning("CUDA partial dependence: falling back to CPU for unsupported model/shape "
+                 "(brute=%d, num_target_features=%d, num_output=%d, linear=%d, embedded_pool=%d, host_only_conv=%d).",
+                 brute ? 1 : 0, num_target_features, num_output, boosting->IsLinear() ? 1 : 0, has_embed ? 1 : 0,
+                 unsupported_conv ? 1 : 0);
     if (brute) {
       boosting->PartialDependenceBrute(target_features, num_target_features, grid_values, num_grid_points, data,
                                        data_type, num_row, num_col, row_stride, col_stride, sample_weight, raw_score,
@@ -3904,6 +4012,13 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
   const int l2_width = (kind == CompositeKind::kL2ResidualStack) ? (5 + K_l2 + n_top_l2) : 0;
 
   const bool is_normal = (req.predict_type == C_API_PREDICT_NORMAL);
+  const OrdinalCDFLoss* ordinal = nullptr;
+  if (req.ordinal_mean) {
+    if (!is_normal) {
+      Log::Fatal("CUDA composite predictor: ordinal_mean requires C_API_PREDICT_NORMAL");
+    }
+    ordinal = RequireOrdinalObjective(boosting, "CUDA composite predictor");
+  }
   const Boosting::OutputConversion obj_conv =
       is_normal ? DescribeObjectiveOnlyConversion(comp->objective_function()) : Boosting::OutputConversion{};
   const bool has_temp = (kind == CompositeKind::kHybridAdditive && comp->temperature() != 1.0);
@@ -3919,8 +4034,10 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
 
   // Estimate per-row device bytes for chunking.
   const bool need_in_buf = (!req.on_device || need_pad);
+  const bool need_out_buf = (!req.on_device && !req.out_on_device) || req.ordinal_mean;
   const size_t in_row_bytes = need_in_buf ? (std::max<size_t>(1, static_cast<size_t>(effective_in_cols)) * elem) : size_t(0);
-  const size_t out_row_bytes = (req.on_device || req.out_on_device) ? size_t(0) : (static_cast<size_t>(C) * sizeof(double));
+  const size_t out_row_bytes = need_out_buf ? (static_cast<size_t>(C) * sizeof(double)) : size_t(0);
+  const size_t mean_row_bytes = (req.ordinal_mean && !req.on_device && !req.out_on_device) ? sizeof(double) : size_t(0);
   // widest signed magnitude term: its two heads each write one value per model pair
   int signed_pairs = 0;
   for (const auto& st : comp->hybrid_signed_terms()) {
@@ -3931,7 +4048,8 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
   const size_t l2_row_bytes = (kind == CompositeKind::kL2ResidualStack)
                                   ? (sizeof(double) + static_cast<size_t>(l2_width) * sizeof(float) + sizeof(double))
                                   : size_t(0);
-  const size_t row_bytes = std::max<size_t>(1, in_row_bytes + out_row_bytes + tmp_row_bytes + l2_row_bytes +
+  const size_t row_bytes = std::max<size_t>(1, in_row_bytes + out_row_bytes + mean_row_bytes + tmp_row_bytes +
+                                                        l2_row_bytes +
                                                         static_cast<size_t>(signed_pairs) * sizeof(double));
 
   size_t budget = size_t(32) << 20;
@@ -3963,9 +4081,23 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
     d_in_buf.ResizeDiscard(in_bytes);
   }
   CUDAVector<double> d_out_buf;
-  if (!req.on_device && !req.out_on_device) {
+  if (need_out_buf) {
     const size_t out_elems_chunk = std::max<size_t>(1, static_cast<size_t>(chunk_rows) * static_cast<size_t>(C));
     d_out_buf.ResizeDiscard(out_elems_chunk);
+  }
+  CUDAVector<double> d_mean_buf;
+  CUDAVector<double> d_ord_coef;
+  std::vector<double> h_ord_mean;
+  if (req.ordinal_mean) {
+    if (!req.on_device && !req.out_on_device && !host_convert) {
+      d_mean_buf.ResizeDiscard(std::max<size_t>(1, static_cast<size_t>(chunk_rows)));
+    }
+    if (!host_convert) {
+      d_ord_coef.InitFromHostVector(ordinal->coefficients());
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
+    } else if (req.on_device || req.out_on_device) {
+      h_ord_mean.resize(static_cast<size_t>(chunk_rows));
+    }
   }
   CUDAVector<double> d_tmp_buf(std::max<size_t>(1, static_cast<size_t>(chunk_rows) * tmp_width));
 
@@ -4129,7 +4261,7 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
       }
       chunk_d_in = d_in_buf.RawData();
     }
-    double* chunk_d_out = (req.on_device || req.out_on_device)
+    double* chunk_d_out = (!need_out_buf)
                               ? (final_dst + r0 * static_cast<int64_t>(C))
                               : d_out_buf.RawData();
 
@@ -4379,7 +4511,39 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
       }
     }
 
-    if (!req.on_device && !req.out_on_device) {
+    if (req.ordinal_mean) {
+      if (!req.on_device && !req.out_on_device) {
+        if (!host_convert) {
+          LaunchOrdinalExpectedValueKernel(chunk_d_out, nr, C, d_ord_coef.RawDataReadOnly(), ordinal->center(),
+                                           d_mean_buf.RawData(), stream);
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(final_dst + r0, d_mean_buf.RawData(),
+                                               static_cast<size_t>(nr) * sizeof(double), cudaMemcpyDeviceToHost,
+                                               stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        } else {
+          h_conv_buf.resize(n_elems);
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_conv_buf.data(), chunk_d_out, n_elems * sizeof(double),
+                                               cudaMemcpyDeviceToHost, stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          ConvertOnHost(boosting, range, h_conv_buf.data(), nr, C);
+          ReduceHostProbsToOrdinalMean(*ordinal, h_conv_buf.data(), nr, C, final_dst + r0);
+        }
+      } else if (!host_convert) {
+        LaunchOrdinalExpectedValueKernel(chunk_d_out, nr, C, d_ord_coef.RawDataReadOnly(), ordinal->center(),
+                                         final_dst + r0, stream);
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      } else {
+        h_conv_buf.resize(n_elems);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_conv_buf.data(), chunk_d_out, n_elems * sizeof(double),
+                                             cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        ConvertOnHost(boosting, range, h_conv_buf.data(), nr, C);
+        ReduceHostProbsToOrdinalMean(*ordinal, h_conv_buf.data(), nr, C, h_ord_mean.data());
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(final_dst + r0, h_ord_mean.data(),
+                                             static_cast<size_t>(nr) * sizeof(double), cudaMemcpyHostToDevice, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      }
+    } else if (!req.on_device && !req.out_on_device) {
       double* host_out_ptr = final_dst + r0 * static_cast<int64_t>(C);
       CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(host_out_ptr, chunk_d_out, n_elems * sizeof(double),
                                            cudaMemcpyDeviceToHost, stream));
@@ -4401,7 +4565,8 @@ void CUDAPredictor::PredictComposite(const Boosting* boosting, const Boosting::P
     }
   }
   const int64_t parent_scratch_bytes =
-      VectorBytes(d_in_buf) + VectorBytes(d_out_buf) + VectorBytes(d_tmp_buf) + VectorBytes(d_direction_buf) +
+      VectorBytes(d_in_buf) + VectorBytes(d_out_buf) + VectorBytes(d_mean_buf) + VectorBytes(d_ord_coef) +
+      VectorBytes(d_tmp_buf) + VectorBytes(d_direction_buf) +
       VectorBytes(d_l2_weights) + VectorBytes(d_l2_top_cols) + VectorBytes(d_l2_z_l1) +
       VectorBytes(d_l2_meta) + VectorBytes(d_l2_delta) + VectorBytes(d_class_intercepts) +
       VectorBytes(d_rff_cols) + VectorBytes(d_rff_mu) + VectorBytes(d_rff_inv_sd) +
@@ -4429,6 +4594,13 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
   const bool contrib = (req.predict_type == C_API_PREDICT_CONTRIB);
   const bool inter = (req.predict_type == C_API_PREDICT_INTERACTIONS);
   const bool shap_mode = contrib || inter;
+  const OrdinalCDFLoss* ordinal = nullptr;
+  if (req.ordinal_mean) {
+    if (req.predict_type != C_API_PREDICT_NORMAL) {
+      Log::Fatal("CUDA CSR predictor: ordinal_mean requires C_API_PREDICT_NORMAL");
+    }
+    ordinal = RequireOrdinalObjective(boosting, "CUDA CSR predictor");
+  }
   if (contrib && boosting->IsLinear()) {
     Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
   }
@@ -4530,6 +4702,14 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
     CUDAVector<int32_t> d_indices;
     CUDAVector<char> d_data;
     CUDAVector<char> d_out;
+    CUDAVector<double> d_ord_coef;
+    CUDAVector<double> d_ord_mean;
+    std::vector<double> h_ord_raw;
+    const double ord_avg_div = conv.average_divisor > 1 ? static_cast<double>(conv.average_divisor) : 1.0;
+    if (req.ordinal_mean && !host_convert) {
+      d_ord_coef.InitFromHostVector(ordinal->coefficients());
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(0));
+    }
     ScopedStreamSync stream_drain{stream};
 
     int64_t num_chunks = 0;
@@ -4657,22 +4837,51 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
             range.num_iteration, view.num_tree_per_iteration, view.num_output, req.predict_type, view.vector_leaf,
             req.deterministic, active_es, scalar_conv, d_out.RawData(), stream);
       }
-      if (post_device_convert) {
-        LaunchConvertOutputKernel(reinterpret_cast<double*>(d_out.RawData()), nr, view.num_output, conv, stream);
-      }
-      char* dst_chunk = host_out_base + r0 * per_row * static_cast<int64_t>(out_elem);
-      if (per_row > 0) {
-        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst_chunk, d_out.RawData(),
-                                             static_cast<size_t>(nr) * static_cast<size_t>(per_row) * out_elem,
-                                             cudaMemcpyDeviceToHost, stream));
-      }
-      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
-      if (host_convert) {
-        ConvertOnHost(boosting, range, reinterpret_cast<double*>(dst_chunk), nr, view.num_output);
+      if (req.ordinal_mean) {
+        if (!host_convert) {
+          if (d_ord_mean.Size() < static_cast<size_t>(nr)) {
+            d_ord_mean.ResizeDiscard(static_cast<size_t>(nr));
+          }
+          LaunchConvertOrdinalCDFToMeanKernel(reinterpret_cast<double*>(d_out.RawData()), nr, view.num_output,
+                                              static_cast<int>(conv.param), ord_avg_div,
+                                              d_ord_coef.RawDataReadOnly(), ordinal->center(), d_ord_mean.RawData(),
+                                              stream);
+          double* dst_chunk = reinterpret_cast<double*>(host_out_base) + r0;
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst_chunk, d_ord_mean.RawData(),
+                                               static_cast<size_t>(nr) * sizeof(double), cudaMemcpyDeviceToHost,
+                                               stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        } else {
+          const size_t n_chunk = static_cast<size_t>(nr) * static_cast<size_t>(view.num_output);
+          if (h_ord_raw.size() < n_chunk) {
+            h_ord_raw.resize(n_chunk);
+          }
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_ord_raw.data(), d_out.RawData(), n_chunk * sizeof(double),
+                                               cudaMemcpyDeviceToHost, stream));
+          CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+          ConvertOnHost(boosting, range, h_ord_raw.data(), nr, view.num_output);
+          ReduceHostProbsToOrdinalMean(*ordinal, h_ord_raw.data(), nr, view.num_output,
+                                       reinterpret_cast<double*>(host_out_base) + r0);
+        }
+      } else {
+        if (post_device_convert) {
+          LaunchConvertOutputKernel(reinterpret_cast<double*>(d_out.RawData()), nr, view.num_output, conv, stream);
+        }
+        char* dst_chunk = host_out_base + r0 * per_row * static_cast<int64_t>(out_elem);
+        if (per_row > 0) {
+          CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst_chunk, d_out.RawData(),
+                                               static_cast<size_t>(nr) * static_cast<size_t>(per_row) * out_elem,
+                                               cudaMemcpyDeviceToHost, stream));
+        }
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        if (host_convert) {
+          ConvertOnHost(boosting, range, reinterpret_cast<double*>(dst_chunk), nr, view.num_output);
+        }
       }
       r0 = r1;
     }
-    stats->scratch_bytes = VectorBytes(d_indptr) + VectorBytes(d_indices) + VectorBytes(d_data) + VectorBytes(d_out);
+    stats->scratch_bytes = VectorBytes(d_indptr) + VectorBytes(d_indices) + VectorBytes(d_data) + VectorBytes(d_out) +
+                           VectorBytes(d_ord_coef) + VectorBytes(d_ord_mean);
     stats->num_chunks = num_chunks;
     stats->chunk_rows = max_chunk_rows;
     return;
@@ -4696,8 +4905,9 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
       outer_host_convert = !conv.is_noop() && !CanConvertOnDevice(conv, req.deterministic);
     }
   }
+  const int64_t dev_out_per_row = (req.ordinal_mean && !outer_host_convert) ? 1 : per_row;
   const size_t dense_row_bytes = std::max<size_t>(1, static_cast<size_t>(effective_cols) * elem);
-  const size_t out_row_bytes = static_cast<size_t>(per_row) * out_elem;
+  const size_t out_row_bytes = static_cast<size_t>(dev_out_per_row) * out_elem;
   const size_t row_bytes = std::max<size_t>(1, dense_row_bytes + out_row_bytes);
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.num_row) * row_bytes > budget) {
@@ -4720,6 +4930,10 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
   CUDAVector<char> d_indptr(static_cast<size_t>(chunk_rows + 1) * indptr_elem);
   CUDAVector<int32_t> d_indices;
   CUDAVector<char> d_data;
+  std::vector<double> h_ord_raw_chunk;
+  if (req.ordinal_mean && outer_host_convert) {
+    h_ord_raw_chunk.resize(static_cast<size_t>(chunk_rows) * static_cast<size_t>(per_row));
+  }
   ScopedStreamSync stream_drain{stream};
 
   char* host_out_base = reinterpret_cast<char*>(req.out);
@@ -4794,6 +5008,7 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
     dev_req.device_id = device_id;
     dev_req.deterministic = req.deterministic;
     dev_req.snap_zero = SnapSparseZeros(boosting);
+    dev_req.ordinal_mean = req.ordinal_mean && !outer_host_convert;
     dev_req.early_stop = req.early_stop;
     dev_req.out = d_out.RawData();
 
@@ -4802,14 +5017,22 @@ void CUDAPredictor::PredictCSR(const Boosting* boosting, const Boosting::Predict
     forest_bytes = inner_stats.forest_bytes;
     max_inner_scratch = std::max(max_inner_scratch, inner_stats.scratch_bytes);
 
-    if (per_row > 0) {
-      char* dst_chunk = host_out_base + r0 * per_row * static_cast<int64_t>(out_elem);
+    if (req.ordinal_mean && outer_host_convert) {
+      const size_t n_chunk = static_cast<size_t>(nr) * static_cast<size_t>(per_row);
+      CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_ord_raw_chunk.data(), d_out.RawData(), n_chunk * sizeof(double),
+                                           cudaMemcpyDeviceToHost, stream));
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      ConvertOnHost(boosting, range, h_ord_raw_chunk.data(), nr, static_cast<int>(per_row));
+      ReduceHostProbsToOrdinalMean(*ordinal, h_ord_raw_chunk.data(), nr, static_cast<int>(per_row),
+                                   reinterpret_cast<double*>(host_out_base) + r0);
+    } else if (dev_out_per_row > 0) {
+      char* dst_chunk = host_out_base + r0 * dev_out_per_row * static_cast<int64_t>(out_elem);
       CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst_chunk, d_out.RawData(),
-                                           static_cast<size_t>(nr) * static_cast<size_t>(per_row) * out_elem,
+                                           static_cast<size_t>(nr) * static_cast<size_t>(dev_out_per_row) * out_elem,
                                            cudaMemcpyDeviceToHost, stream));
       CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
       if (outer_host_convert) {
-        ConvertOnHost(boosting, range, reinterpret_cast<double*>(dst_chunk), nr, static_cast<int>(per_row));
+        ConvertOnHost(boosting, range, reinterpret_cast<double*>(dst_chunk), nr, static_cast<int>(dev_out_per_row));
       }
     }
   }
@@ -5082,6 +5305,13 @@ void CUDAPredictor::PredictArrow(const Boosting* boosting, const Boosting::Predi
   const bool contrib = (req.predict_type == C_API_PREDICT_CONTRIB);
   const bool inter = (req.predict_type == C_API_PREDICT_INTERACTIONS);
   const bool shap_mode = contrib || inter;
+  const OrdinalCDFLoss* ordinal = nullptr;
+  if (req.ordinal_mean) {
+    if (req.predict_type != C_API_PREDICT_NORMAL) {
+      Log::Fatal("CUDA Arrow predictor: ordinal_mean requires C_API_PREDICT_NORMAL");
+    }
+    ordinal = RequireOrdinalObjective(boosting, "CUDA Arrow predictor");
+  }
   if (contrib && boosting->IsLinear()) {
     Log::Fatal("Predicting SHAP feature contributions is not implemented for linear trees.");
   }
@@ -5161,8 +5391,9 @@ void CUDAPredictor::PredictArrow(const Boosting* boosting, const Boosting::Predi
   const bool is_double = (target_dtype == C_API_DTYPE_FLOAT64);
   const size_t elem = is_double ? sizeof(double) : sizeof(float);
 
+  const int64_t dev_out_per_row = (req.ordinal_mean && !outer_host_convert) ? 1 : per_row;
   const size_t col_in_row_bytes = std::max<size_t>(1, static_cast<size_t>(target_cols) * elem);
-  const size_t out_row_bytes = static_cast<size_t>(per_row) * out_elem;
+  const size_t out_row_bytes = static_cast<size_t>(dev_out_per_row) * out_elem;
   const size_t row_bytes = std::max<size_t>(1, col_in_row_bytes + out_row_bytes + 10);
   size_t budget = size_t(32) << 20;
   if (static_cast<size_t>(req.total_rows) * row_bytes > budget) {
@@ -5183,6 +5414,10 @@ void CUDAPredictor::PredictArrow(const Boosting* boosting, const Boosting::Predi
   CUDAVector<char> d_out(std::max<size_t>(1, static_cast<size_t>(max_chunk_rows) * out_row_bytes));
   CUDAVector<char> d_raw_col(std::max<size_t>(1, static_cast<size_t>(max_chunk_rows) * sizeof(double)));
   CUDAVector<uint8_t> d_valid_col(std::max<size_t>(1, static_cast<size_t>((max_chunk_rows + 15) / 8)));
+  std::vector<double> h_ord_raw_chunk;
+  if (req.ordinal_mean && outer_host_convert) {
+    h_ord_raw_chunk.resize(static_cast<size_t>(max_chunk_rows) * static_cast<size_t>(per_row));
+  }
   ScopedStreamSync stream_drain{stream};
 
   char* host_out_base = reinterpret_cast<char*>(req.out);
@@ -5267,6 +5502,7 @@ void CUDAPredictor::PredictArrow(const Boosting* boosting, const Boosting::Predi
       dev_req.device_id = device_id;
       dev_req.deterministic = req.deterministic;
       dev_req.snap_zero = SnapSparseZeros(boosting);
+      dev_req.ordinal_mean = req.ordinal_mean && !outer_host_convert;
       dev_req.early_stop = req.early_stop;
       dev_req.out = d_out.RawData();
 
@@ -5275,15 +5511,24 @@ void CUDAPredictor::PredictArrow(const Boosting* boosting, const Boosting::Predi
       forest_bytes = inner_stats.forest_bytes;
       max_inner_scratch = std::max(max_inner_scratch, inner_stats.scratch_bytes);
 
-      if (per_row > 0) {
+      if (req.ordinal_mean && outer_host_convert) {
         const int64_t global_row = sc.row_offset + local_start;
-        char* dst_chunk = host_out_base + global_row * per_row * static_cast<int64_t>(out_elem);
+        const size_t n_chunk = static_cast<size_t>(nr) * static_cast<size_t>(per_row);
+        CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(h_ord_raw_chunk.data(), d_out.RawData(), n_chunk * sizeof(double),
+                                             cudaMemcpyDeviceToHost, stream));
+        CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+        ConvertOnHost(boosting, range, h_ord_raw_chunk.data(), nr, static_cast<int>(per_row));
+        ReduceHostProbsToOrdinalMean(*ordinal, h_ord_raw_chunk.data(), nr, static_cast<int>(per_row),
+                                     reinterpret_cast<double*>(host_out_base) + global_row);
+      } else if (dev_out_per_row > 0) {
+        const int64_t global_row = sc.row_offset + local_start;
+        char* dst_chunk = host_out_base + global_row * dev_out_per_row * static_cast<int64_t>(out_elem);
         CUDASUCCESS_OR_FATAL(cudaMemcpyAsync(dst_chunk, d_out.RawData(),
-                                             static_cast<size_t>(nr) * static_cast<size_t>(per_row) * out_elem,
+                                             static_cast<size_t>(nr) * static_cast<size_t>(dev_out_per_row) * out_elem,
                                              cudaMemcpyDeviceToHost, stream));
         CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
         if (outer_host_convert) {
-          ConvertOnHost(boosting, range, reinterpret_cast<double*>(dst_chunk), nr, static_cast<int>(per_row));
+          ConvertOnHost(boosting, range, reinterpret_cast<double*>(dst_chunk), nr, static_cast<int>(dev_out_per_row));
         }
       }
     }

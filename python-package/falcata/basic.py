@@ -8509,6 +8509,7 @@ class Booster:
         kwargs: Dict[str, Any],
         cai: Optional[Dict[str, Any]],
         deterministic: bool = False,
+        ordinal_mean: bool = False,
     ) -> Any:
         """Predict a dense 2-D numpy or device array with the native CUDA predictor; the result is where the input is."""
         on_device = cai is not None
@@ -8536,7 +8537,10 @@ class Booster:
                 row_stride, col_stride = 1, nrow
             ptr = data.ctypes.data
             dtype_code = _C_API_DTYPE_FLOAT32 if data.dtype == np.float32 else _C_API_DTYPE_FLOAT64
-        if predict_type == _C_API_PREDICT_LEAF_INDEX:
+        if ordinal_mean:
+            out_dtype: Any = np.float64
+            width = 1
+        elif predict_type == _C_API_PREDICT_LEAF_INDEX:
             # resolve the range here and pass it explicitly: the C++ side never predicts more iterations than an
             # explicit num_iteration, so the buffer stays large enough if another thread trains meanwhile
             num_class = self.num_model_per_iteration()
@@ -8549,7 +8553,7 @@ class Booster:
                 if on_device:
                     return _empty_like_device(data, out_shape, np.int32, ptr)
                 return np.empty(out_shape, dtype=np.int32)
-            out_dtype: Any = np.int32
+            out_dtype = np.int32
         else:
             out_dtype = np.float64
             per_row = ctypes.c_int64(0)
@@ -8585,27 +8589,49 @@ class Booster:
         out_len = ctypes.c_int64(0)
         stats = (ctypes.c_int64 * 4)()
         param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
-        _safe_call(
-            _LIB.FLC_BoosterPredictForMatCUDA(
-                self._handle,
-                ctypes.c_void_p(ptr),
-                ctypes.c_int(dtype_code),
-                ctypes.c_int64(nrow),
-                ctypes.c_int32(ncol),
-                ctypes.c_int64(row_stride),
-                ctypes.c_int64(col_stride),
-                ctypes.c_int(1 if on_device else 0),
-                ctypes.c_void_p(stream),
-                ctypes.c_int(predict_type),
-                ctypes.c_int(start_iteration),
-                ctypes.c_int(num_iteration),
-                param_cstr,
-                ctypes.c_int(1 if deterministic else 0),
-                ctypes.byref(out_len),
-                ctypes.c_void_p(out_ptr),
-                stats,
+        if ordinal_mean:
+            _safe_call(
+                _LIB.FLC_BoosterPredictOrdinalMeanForMatCUDA(
+                    self._handle,
+                    ctypes.c_void_p(ptr),
+                    ctypes.c_int(dtype_code),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int64(row_stride),
+                    ctypes.c_int64(col_stride),
+                    ctypes.c_int(1 if on_device else 0),
+                    ctypes.c_void_p(stream),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterPredictForMatCUDA(
+                    self._handle,
+                    ctypes.c_void_p(ptr),
+                    ctypes.c_int(dtype_code),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int64(row_stride),
+                    ctypes.c_int64(col_stride),
+                    ctypes.c_int(1 if on_device else 0),
+                    ctypes.c_void_p(stream),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out_ptr),
+                    stats,
+                )
+            )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA predictor wrote {out_len.value} values, expected {nrow * width}")
         self.cuda_predict_stats = {
@@ -8783,6 +8809,7 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
         deterministic: bool = False,
+        ordinal_mean: bool = False,
     ) -> Any:
         """Predict a SciPy CSR sparse matrix natively on CUDA without host densification."""
         csr = _canonical_sparse(csr)
@@ -8791,11 +8818,15 @@ class Booster:
         if predict_type == _C_API_PREDICT_CONTRIB:
             return self._cuda_predict_sparse_contrib(csr, True, start_iteration, num_iteration, kwargs, deterministic)
         nrow = len(csr.indptr) - 1
-        num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
-            nrow, start_iteration, num_iteration, predict_type
-        )
-        if empty_leaf:
-            return out
+        if ordinal_mean:
+            width = 1
+            out = np.empty((nrow,), dtype=np.float64)
+        else:
+            num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
+                nrow, start_iteration, num_iteration, predict_type
+            )
+            if empty_leaf:
+                return out
         csr_data = csr.data if csr.data.dtype in (np.float32, np.float64) else csr.data.astype(np.float32)
         ptr_indptr, type_ptr_indptr, _indptr_ref = _c_int_array(csr.indptr)
         ptr_data, type_ptr_data, _data_ref = _c_float_array(csr_data)
@@ -8803,27 +8834,49 @@ class Booster:
         out_len = ctypes.c_int64(0)
         stats = (ctypes.c_int64 * 4)()
         param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
-        _safe_call(
-            _LIB.FLC_BoosterPredictForCSRCUDA(
-                self._handle,
-                ptr_indptr,
-                ctypes.c_int(type_ptr_indptr),
-                csr_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ptr_data,
-                ctypes.c_int(type_ptr_data),
-                ctypes.c_int64(len(csr.indptr)),
-                ctypes.c_int64(len(csr_data)),
-                ctypes.c_int64(csr.shape[1]),
-                ctypes.c_int(predict_type),
-                ctypes.c_int(start_iteration),
-                ctypes.c_int(num_iteration),
-                param_cstr,
-                ctypes.c_int(1 if deterministic else 0),
-                ctypes.byref(out_len),
-                ctypes.c_void_p(out.ctypes.data),
-                stats,
+        if ordinal_mean:
+            _safe_call(
+                _LIB.FLC_BoosterPredictOrdinalMeanForCSRCUDA(
+                    self._handle,
+                    ptr_indptr,
+                    ctypes.c_int(type_ptr_indptr),
+                    csr_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int64(len(csr.indptr)),
+                    ctypes.c_int64(len(csr_data)),
+                    ctypes.c_int64(csr.shape[1]),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterPredictForCSRCUDA(
+                    self._handle,
+                    ptr_indptr,
+                    ctypes.c_int(type_ptr_indptr),
+                    csr_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int64(len(csr.indptr)),
+                    ctypes.c_int64(len(csr_data)),
+                    ctypes.c_int64(csr.shape[1]),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out.ctypes.data),
+                    stats,
+                )
+            )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA CSR predictor wrote {out_len.value} values, expected {nrow * width}")
         self.cuda_predict_stats = {
@@ -8844,21 +8897,32 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
         deterministic: bool = False,
+        ordinal_mean: bool = False,
     ) -> Any:
         """Predict a SciPy CSC sparse matrix natively on CUDA without host densification."""
         csc = _canonical_sparse(csc)
         nrow = csc.shape[0]
         if nrow > _MAX_INT32:
             return self._cuda_predict_csr(
-                csc.tocsr(), start_iteration, num_iteration, predict_type, kwargs, deterministic
+                csc.tocsr(),
+                start_iteration,
+                num_iteration,
+                predict_type,
+                kwargs,
+                deterministic,
+                ordinal_mean=ordinal_mean,
             )
         if predict_type == _C_API_PREDICT_CONTRIB:
             return self._cuda_predict_sparse_contrib(csc, False, start_iteration, num_iteration, kwargs, deterministic)
-        num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
-            nrow, start_iteration, num_iteration, predict_type
-        )
-        if empty_leaf:
-            return out
+        if ordinal_mean:
+            width = 1
+            out = np.empty((nrow,), dtype=np.float64)
+        else:
+            num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
+                nrow, start_iteration, num_iteration, predict_type
+            )
+            if empty_leaf:
+                return out
         csc_data = csc.data if csc.data.dtype in (np.float32, np.float64) else csc.data.astype(np.float32)
         ptr_colptr, type_ptr_colptr, _colptr_ref = _c_int_array(csc.indptr)
         ptr_data, type_ptr_data, _data_ref = _c_float_array(csc_data)
@@ -8866,27 +8930,49 @@ class Booster:
         out_len = ctypes.c_int64(0)
         stats = (ctypes.c_int64 * 4)()
         param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
-        _safe_call(
-            _LIB.FLC_BoosterPredictForCSCCUDA(
-                self._handle,
-                ptr_colptr,
-                ctypes.c_int(type_ptr_colptr),
-                csc_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ptr_data,
-                ctypes.c_int(type_ptr_data),
-                ctypes.c_int64(len(csc.indptr)),
-                ctypes.c_int64(len(csc_data)),
-                ctypes.c_int64(nrow),
-                ctypes.c_int(predict_type),
-                ctypes.c_int(start_iteration),
-                ctypes.c_int(num_iteration),
-                param_cstr,
-                ctypes.c_int(1 if deterministic else 0),
-                ctypes.byref(out_len),
-                ctypes.c_void_p(out.ctypes.data),
-                stats,
+        if ordinal_mean:
+            _safe_call(
+                _LIB.FLC_BoosterPredictOrdinalMeanForCSCCUDA(
+                    self._handle,
+                    ptr_colptr,
+                    ctypes.c_int(type_ptr_colptr),
+                    csc_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int64(len(csc.indptr)),
+                    ctypes.c_int64(len(csc_data)),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterPredictForCSCCUDA(
+                    self._handle,
+                    ptr_colptr,
+                    ctypes.c_int(type_ptr_colptr),
+                    csc_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int64(len(csc.indptr)),
+                    ctypes.c_int64(len(csc_data)),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out.ctypes.data),
+                    stats,
+                )
+            )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA CSC predictor wrote {out_len.value} values, expected {nrow * width}")
         self.cuda_predict_stats = {
@@ -8907,34 +8993,54 @@ class Booster:
         predict_type: int,
         kwargs: Dict[str, Any],
         deterministic: bool = False,
+        ordinal_mean: bool = False,
     ) -> np.ndarray:
         """Predict an Arrow-compatible Table/RecordBatch/DataFrame natively on CUDA via Arrow C Stream."""
         shape = _arrow_dataframe_shape(data)
         assert shape is not None
         nrow = shape[0]
-        num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
-            nrow, start_iteration, num_iteration, predict_type
-        )
-        if empty_leaf:
-            return out
+        if ordinal_mean:
+            width = 1
+            out = np.empty((nrow,), dtype=np.float64)
+        else:
+            num_iteration, width, out, empty_leaf = self._cuda_alloc_host_output(
+                nrow, start_iteration, num_iteration, predict_type
+            )
+            if empty_leaf:
+                return out
         pycapsule = _export_arrow_c_stream(data)
         out_len = ctypes.c_int64(0)
         stats = (ctypes.c_int64 * 4)()
         param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
-        _safe_call(
-            _LIB.FLC_BoosterPredictForArrowStreamCUDA(
-                self._handle,
-                _extract_arrow_stream_capsule_pointer(pycapsule),
-                ctypes.c_int(predict_type),
-                ctypes.c_int(start_iteration),
-                ctypes.c_int(num_iteration),
-                param_cstr,
-                ctypes.c_int(1 if deterministic else 0),
-                ctypes.byref(out_len),
-                ctypes.c_void_p(out.ctypes.data),
-                stats,
+        if ordinal_mean:
+            _safe_call(
+                _LIB.FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA(
+                    self._handle,
+                    _extract_arrow_stream_capsule_pointer(pycapsule),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
             )
-        )
+        else:
+            _safe_call(
+                _LIB.FLC_BoosterPredictForArrowStreamCUDA(
+                    self._handle,
+                    _extract_arrow_stream_capsule_pointer(pycapsule),
+                    ctypes.c_int(predict_type),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    ctypes.byref(out_len),
+                    ctypes.c_void_p(out.ctypes.data),
+                    stats,
+                )
+            )
         if out_len.value != nrow * width:
             raise FalcataError(f"CUDA Arrow predictor wrote {out_len.value} values, expected {nrow * width}")
         self.cuda_predict_stats = {
@@ -10709,6 +10815,85 @@ class Booster:
             raise TypeError("predict_ordinal_mean does not support MPS tensors. Pass data.cpu().numpy() instead.")
         if hasattr(data, "__cuda_array_interface__") and any(kwargs.get(k) is not None for k in ("offset", "exposure")):
             raise TypeError("predict_ordinal_mean supports offset and exposure only with host data.")
+        if kwargs.get("offset") is None and kwargs.get("exposure") is None and not isinstance(data, (str, Path)):
+            native_kwargs = dict(kwargs)
+            start_iteration = native_kwargs.pop("start_iteration", 0)
+            num_iteration = native_kwargs.pop("num_iteration", None)
+            if num_iteration is None:
+                num_iteration = self.best_iteration if start_iteration <= 0 else -1
+            validate_features = native_kwargs.pop("validate_features", False)
+            device = native_kwargs.pop("device", None)
+            deterministic = native_kwargs.pop("deterministic", None)
+            native_kwargs.pop("data_has_header", None)
+            if "use_fil" in native_kwargs:
+                raise TypeError(
+                    "predict() no longer takes use_fil: the Forest Inference Library path was removed; Falcata predicts "
+                    "on the GPU with its own CUDA predictor (see the device argument)"
+                )
+            src = data
+            if _is_anndata(src):
+                ad_layer = native_kwargs.pop("layer", None)
+                src, _ = _extract_anndata_matrix(src, layer=ad_layer)
+            if device == "auto":
+                device = None
+            cai = getattr(src, "__cuda_array_interface__", None)
+            chosen = self._predict_device(
+                src, device, native_kwargs, cai is not None, start_iteration, num_iteration, _C_API_PREDICT_NORMAL
+            )
+            if chosen == "cuda":
+                if cai is None and isinstance(src, pd_DataFrame):
+                    if validate_features:
+                        _validate_dataframe_feature_names(self._handle, src)
+                    src = _data_from_pandas(
+                        data=src,
+                        feature_name=[],
+                        categorical_feature=[],
+                        pandas_categorical=self.pandas_categorical,
+                    )[0]
+                if deterministic is None:
+                    deterministic = device is None and cai is None and not _is_mps_tensor(src)
+                if cai is None and _is_scipy_csr(src):
+                    return self._cuda_predict_csr(
+                        csr=src,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=_C_API_PREDICT_NORMAL,
+                        kwargs=native_kwargs,
+                        deterministic=deterministic,
+                        ordinal_mean=True,
+                    )
+                if cai is None and _is_scipy_csc(src):
+                    return self._cuda_predict_csc(
+                        csc=src,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=_C_API_PREDICT_NORMAL,
+                        kwargs=native_kwargs,
+                        deterministic=deterministic,
+                        ordinal_mean=True,
+                    )
+                if cai is None and _is_arrow_dataframe(src):
+                    return self._cuda_predict_arrow(
+                        data=src,
+                        start_iteration=start_iteration,
+                        num_iteration=num_iteration,
+                        predict_type=_C_API_PREDICT_NORMAL,
+                        kwargs=native_kwargs,
+                        deterministic=deterministic,
+                        ordinal_mean=True,
+                    )
+                return self._cuda_predict(
+                    data=src,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    predict_type=_C_API_PREDICT_NORMAL,
+                    kwargs=native_kwargs,
+                    cai=cai,
+                    deterministic=deterministic,
+                    ordinal_mean=True,
+                )
+            if device is None:
+                kwargs = {**kwargs, "device": chosen}
         return self._ordinal_expected_value(self.predict(data, **kwargs))
 
     def predict_dist_interval(

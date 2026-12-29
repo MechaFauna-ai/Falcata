@@ -511,7 +511,8 @@ class Booster {
                       int64_t nrow, int32_t ncol,
                       const void* col_ptr, int col_ptr_type, const int32_t* indices,
                       const void* data, int data_type, const Config& config,
-                      bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats) const;
+                      bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats,
+                      bool ordinal_mean = false) const;
 
   void PredictSparseOutputCUDA(int start_iteration, int num_iteration, int predict_type,
                                int matrix_type, int64_t nrow, int32_t ncol,
@@ -524,7 +525,8 @@ class Booster {
 #ifndef LGB_R_BUILD
   void PredictArrowCUDA(int start_iteration, int num_iteration, int predict_type,
                         const ArrowChunkedArray& chunked_array, const Config& config,
-                        bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats) const;
+                        bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats,
+                        bool ordinal_mean = false) const;
 #endif  // LGB_R_BUILD
 
   CUDAPredictJob CUDAJob(int start_iteration, int num_iteration, const Config& config, int predict_type,

@@ -3,6 +3,8 @@
 
 import ctypes
 import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -825,3 +827,168 @@ def test_differential_fuzz():
         )
         loaded = flc.Booster(model_str=bst.model_to_string())
         np.testing.assert_array_equal(loaded.predict_ordinal_mean(X[:1]), bst.predict_ordinal_mean(X)[:1])
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("method", ["auto", "tick", "quantile"])
+@pytest.mark.parametrize("weighted", [False, True])
+def test_cuda_threshold_and_bin_mean_parity_no_warning(method, weighted, capfd):
+    X, y = _make_data(n=2500, seed=31, tick=0.5 if method == "tick" else None)
+    w = np.random.default_rng(32).uniform(0.0, 3.0, len(y)).astype(np.float32) if weighted else None
+    params_cpu = _params("cpu", ordinal_threshold_method=method, ordinal_num_thresholds=12)
+    # verbose=0 enables Warning-level logs so a CPU-fallback warning would be captured
+    params_gpu = _params("cuda", ordinal_threshold_method=method, ordinal_num_thresholds=12, verbose=0)
+    bst_cpu = flc.Booster(params_cpu, flc.Dataset(X, y, weight=w, params={"device_type": "cpu"}).construct())
+    capfd.readouterr()
+    bst_gpu = flc.Booster(params_gpu, flc.Dataset(X, y, weight=w, params={"device_type": "cuda"}).construct())
+    out_err = capfd.readouterr()
+    assert "chooses its thresholds from the labels on the CPU" not in (out_err.out + out_err.err)
+    info_cpu = bst_cpu.ordinal_info()
+    info_gpu = bst_gpu.ordinal_info()
+    np.testing.assert_array_equal(info_gpu["thresholds"], info_cpu["thresholds"])
+    np.testing.assert_allclose(info_gpu["coefficients"], info_cpu["coefficients"], rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(info_gpu["center"], info_cpu["center"], rtol=1e-11, atol=1e-12)
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("tree_mode", ["scalar", "vector_leaf"])
+@pytest.mark.parametrize("num_thresholds", [8, 72])
+def test_cuda_predict_ordinal_mean_host_sparse_and_device_parity(tree_mode, num_thresholds):
+    if tree_mode == "vector_leaf" and num_thresholds > 16:
+        pytest.skip("vector_leaf without sketch supports at most 16 targets")
+    X, y = _make_data(n=1200, seed=41, tick=None)
+    bst = _train(X, y, rounds=8, device="cuda", tree_mode=tree_mode, ordinal_num_thresholds=num_thresholds)
+    ref = bst.predict_ordinal_mean(X, device="cpu")
+    np.testing.assert_allclose(bst.predict_ordinal_mean(X, device="cuda"), ref, rtol=1e-11, atol=1e-12)
+    np.testing.assert_array_equal(bst.predict_ordinal_mean(X, device="cuda", deterministic=True), ref)
+    np.testing.assert_allclose(
+        bst.predict_ordinal_mean(X.astype(np.float64), device="cuda"), ref, rtol=1e-11, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        bst.predict_ordinal_mean(np.asfortranarray(X), device="cuda"), ref, rtol=1e-11, atol=1e-12
+    )
+    csr = scipy.sparse.csr_matrix(X)
+    csc = scipy.sparse.csc_matrix(X)
+    np.testing.assert_allclose(bst.predict_ordinal_mean(csr, device="cuda"), ref, rtol=1e-11, atol=1e-12)
+    np.testing.assert_array_equal(bst.predict_ordinal_mean(csr, device="cuda", deterministic=True), ref)
+    np.testing.assert_allclose(bst.predict_ordinal_mean(csc, device="cuda"), ref, rtol=1e-11, atol=1e-12)
+    try:
+        import pyarrow as pa  # noqa: PLC0415
+    except ImportError:
+        pa = None
+    if pa is not None:
+        tbl = pa.table({f"f{i}": X[:, i] for i in range(X.shape[1])})
+        np.testing.assert_allclose(bst.predict_ordinal_mean(tbl, device="cuda"), ref, rtol=1e-11, atol=1e-12)
+        np.testing.assert_array_equal(bst.predict_ordinal_mean(tbl, device="cuda", deterministic=True), ref)
+    try:
+        import torch  # noqa: PLC0415
+    except ImportError:
+        torch = None
+    if torch is not None and torch.cuda.is_available():
+        tx = torch.as_tensor(X, device="cuda")
+        t_out = bst.predict_ordinal_mean(tx)
+        assert t_out.is_cuda
+        np.testing.assert_allclose(t_out.cpu().numpy(), ref, rtol=1e-11, atol=1e-12)
+    # FalcataRegressor routes to fused predict_ordinal_mean on CUDA (and preserves offset on device arrays)
+    reg = flc.FalcataRegressor(
+        objective="ordinal_cdf",
+        device_type="cuda",
+        tree_mode=tree_mode,
+        ordinal_num_thresholds=min(num_thresholds, 12),
+        n_estimators=6,
+        verbose=-1,
+    ).fit(X, y)
+    np.testing.assert_allclose(reg.predict(X, device="cuda"), reg.predict(X, device="cpu"), rtol=1e-11, atol=1e-12)
+    if torch is not None and torch.cuda.is_available():
+        tx = torch.as_tensor(X, device="cuda")
+        to = torch.full((len(X),), 0.25, dtype=torch.float64, device="cuda")
+        reg_off_dev = reg.predict(tx, offset=to)
+        reg_off_host = reg.predict(X, offset=np.full(len(X), 0.25), device="cpu")
+        np.testing.assert_allclose(reg_off_dev.cpu().numpy(), reg_off_host, rtol=1e-10, atol=1e-11)
+
+
+@_REQUIRES_CUDA
+def test_cuda_predict_ordinal_mean_multichunk_subprocess():
+    """Verify multi-chunk lane pipelining using the real FALCATA_DEBUG=predict_chunk_rows knob."""
+    code = (
+        "import numpy as np, scipy.sparse, falcata as flc\n"
+        "rng = np.random.default_rng(77)\n"
+        "X = rng.normal(size=(1200, 6)).astype(np.float32)\n"
+        "y = rng.standard_t(df=3.0, size=1200).astype(np.float32)\n"
+        "bst = flc.train({'objective': 'ordinal_cdf', 'device_type': 'cuda', 'ordinal_num_thresholds': 10, 'verbose': -1, 'seed': 1}, "
+        "flc.Dataset(X, y, params={'device_type': 'cuda'}), 5)\n"
+        "ref = bst.predict_ordinal_mean(X, device='cpu')\n"
+        "got = bst.predict_ordinal_mean(X, device='cuda')\n"
+        "assert bst.cuda_predict_stats['num_chunks'] > 1, bst.cuda_predict_stats\n"
+        "np.testing.assert_allclose(got, ref, rtol=1e-11, atol=1e-12)\n"
+        "got_det = bst.predict_ordinal_mean(X, device='cuda', deterministic=True)\n"
+        "assert bst.cuda_predict_stats['num_chunks'] > 1, bst.cuda_predict_stats\n"
+        "np.testing.assert_array_equal(got_det, ref)\n"
+        "got_csr = bst.predict_ordinal_mean(scipy.sparse.csr_matrix(X), device='cuda', deterministic=True)\n"
+        "assert bst.cuda_predict_stats['num_chunks'] > 1, bst.cuda_predict_stats\n"
+        "np.testing.assert_array_equal(got_csr, ref)\n"
+    )
+    env = {**os.environ, "FALCATA_DEBUG": "predict_chunk_rows=173"}
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+
+@_REQUIRES_CUDA
+@pytest.mark.parametrize("tree_mode", ["scalar", "vector_leaf"])
+def test_cuda_pdp_brute_raw_score_false_ordinal_and_rowwise_objectives(tree_mode):
+    X, y = _make_data(n=1000, seed=51, tick=None)
+    w = np.random.default_rng(52).uniform(0.2, 3.0, len(y)).astype(np.float64)
+    grid_1d = [np.linspace(-2.0, 2.0, 7)]
+    grid_2d = [np.linspace(-1.5, 1.5, 4), np.linspace(-1.5, 1.5, 3)]
+
+    bst_ord = _train(X, y, rounds=8, device="cuda", tree_mode=tree_mode, ordinal_num_thresholds=10)
+    for feats, grid, sw in [([0], grid_1d, None), ([0, 1], grid_2d, w)]:
+        pdp_cpu = flc.partial_dependence(
+            bst_ord, feats, X=X, grid_values=grid, sample_weight=sw, method="brute", raw_score=False, device="cpu"
+        )
+        pdp_gpu = flc.partial_dependence(
+            bst_ord, feats, X=X, grid_values=grid, sample_weight=sw, method="brute", raw_score=False, device="cuda"
+        )
+        np.testing.assert_allclose(pdp_gpu["average"], pdp_cpu["average"], rtol=1e-11, atol=1e-12)
+
+    # multi_quantile with quantile_non_crossing=True (kSortQuantiles)
+    bst_mq = flc.train(
+        {
+            "objective": "multi_quantile",
+            "quantile_alpha": [0.1, 0.25, 0.5, 0.75, 0.9],
+            "quantile_non_crossing": True,
+            "tree_mode": tree_mode,
+            "device_type": "cuda",
+            "num_leaves": 15,
+            "verbose": -1,
+            "seed": 53,
+        },
+        flc.Dataset(X, y, params={"device_type": "cuda"}),
+        8,
+    )
+    mq_cpu = flc.partial_dependence(
+        bst_mq, [0], X=X, grid_values=grid_1d, method="brute", raw_score=False, device="cpu"
+    )
+    mq_gpu = flc.partial_dependence(
+        bst_mq, [0], X=X, grid_values=grid_1d, method="brute", raw_score=False, device="cuda"
+    )
+    np.testing.assert_allclose(mq_gpu["average"], mq_cpu["average"], rtol=1e-11, atol=1e-12)
+
+    if tree_mode == "scalar":
+        # distributional (kDistributional) & rmse_with_uncertainty (kMeanVariance)
+        for extra in (
+            {"objective": "distributional", "dist_family": "student_t"},
+            {"objective": "rmse_with_uncertainty"},
+        ):
+            bst_other = flc.train(
+                {**extra, "device_type": "cuda", "num_leaves": 15, "verbose": -1, "seed": 54},
+                flc.Dataset(X, y, params={"device_type": "cuda"}),
+                6,
+            )
+            c_res = flc.partial_dependence(
+                bst_other, [0], X=X, grid_values=grid_1d, method="brute", raw_score=False, device="cpu"
+            )
+            g_res = flc.partial_dependence(
+                bst_other, [0], X=X, grid_values=grid_1d, method="brute", raw_score=False, device="cuda"
+            )
+            np.testing.assert_allclose(g_res["average"], c_res["average"], rtol=1e-10, atol=1e-10)

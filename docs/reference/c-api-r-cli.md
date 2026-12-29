@@ -69,7 +69,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictVirtualEnsembleForMat`, `FLC_BoosterPredictVirtualEnsembleForMatEx`, `FLC_BoosterVirtualEnsembleOutputWidth` — Single-pass virtual-ensemble mean & uncertainty scoring (CPU, CUDA & hybrid Metal traversal).
   - `FLC_BoosterPredictPGBMForMat`, `FLC_BoosterPredictPGBMForMatEx`, `FLC_BoosterCalibratePGBM`, `FLC_BoosterCalibratePGBMEx`, `FLC_BoosterPGBMIntervals` — PGBM leaf variance propagation (CPU, CUDA & hybrid Metal traversal), NLL `tree_correlation` calibration, and two-sided Normal prediction intervals.
   - `FLC_BoosterDistributionalIntervals` — Analytical prediction intervals for `distributional` boosters.
-  - `FLC_BoosterOrdinalExpectedValue`, `FLC_BoosterGetOrdinalInfo` — Expected value, thresholds and interval widths of `ordinal_cdf` boosters.
+  - `FLC_BoosterOrdinalExpectedValue`, `FLC_BoosterPredictOrdinalMeanForMatCUDA`, `FLC_BoosterPredictOrdinalMeanForCSRCUDA`, `FLC_BoosterPredictOrdinalMeanForCSCCUDA`, `FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA`, `FLC_BoosterGetOrdinalInfo` — Expected value (including fused GPU-reduced dense/CSR/CSC/Arrow prediction), thresholds and interval widths of `ordinal_cdf` boosters.
 
 ### Model Serialization, Native Export & Inspection
 
