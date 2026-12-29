@@ -1209,8 +1209,6 @@ bool CUDABestSplitFinder::VectorUsesRegSearch() const {
          // search breaks such ties as the CPU search does.
          (select_features_by_node_ && has_categorical_feature_) ||
          (cat_random_search_ > 0 && has_categorical_feature_) || missing_value_policy_ != 0 ||
-         // the tuned kernels read fp64 or quantized histograms
-         hist_fp32_ ||
          // the tuned quantized kernels scan numerical features only
          (use_quantized_grad_ && has_categorical_feature_);
 }

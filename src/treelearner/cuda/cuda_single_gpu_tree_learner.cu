@@ -173,6 +173,144 @@ void CUDASingleGPUTreeLearner::LaunchVectorLevelPlaneFanOutKernel(const int num_
     config_->use_quantized_grad);
 }
 
+template <bool USE_INDICES>
+__global__ void VectorInitRootGradPartialKernel(
+    const score_t* __restrict__ gradients,
+    const data_size_t* __restrict__ indices,
+    const data_size_t root_num_data,
+    const data_size_t num_data,
+    const int num_blocks_x,
+    double* __restrict__ partial_sums) {
+  __shared__ double shared_buf[WARPSIZE];
+  const int plane_offset = static_cast<int>(blockIdx.y);  // 0 -> plane 1, ..., T-2 -> plane T-1
+  const int plane = plane_offset + 1;
+  const score_t* g_ptr = gradients + static_cast<size_t>(plane) * static_cast<size_t>(num_data);
+  const data_size_t idx = static_cast<data_size_t>(threadIdx.x + blockIdx.x * blockDim.x);
+  double val = 0.0;
+  if (idx < root_num_data) {
+    const data_size_t row = USE_INDICES ? indices[idx] : idx;
+    val = static_cast<double>(g_ptr[row]);
+  }
+  const double block_sum = ShuffleReduceSum<double>(val, shared_buf, blockDim.x);
+  if (threadIdx.x == 0) {
+    partial_sums[static_cast<size_t>(plane_offset) * static_cast<size_t>(num_blocks_x) + blockIdx.x] = block_sum;
+  }
+}
+
+__global__ void VectorInitRootFinalizeKernel(
+    const CUDALeafSplitsStruct* __restrict__ primary_smaller,
+    const CUDALeafSplitsStruct* __restrict__ primary_larger,
+    const double* __restrict__ partial_sums,
+    const int num_blocks_x,
+    const int num_targets,
+    const int sketch_targets,
+    const float* __restrict__ plane_scales,
+    const double lambda_l1,
+    const double lambda_l2,
+    const double max_delta_step,
+    const double path_smooth,
+    const size_t plane_hist_stride,
+    CUDALeafSplitsStruct* __restrict__ planes,
+    double* __restrict__ out_grad_sums) {
+  __shared__ double shared_buf[WARPSIZE];
+  const int t = static_cast<int>(blockIdx.x);
+  if (t == 0) {
+    if (threadIdx.x == 0) {
+      planes[0] = *primary_smaller;
+      planes[num_targets] = *primary_larger;
+    }
+    return;
+  }
+  const double* row_partials = partial_sums + static_cast<size_t>(t - 1) * static_cast<size_t>(num_blocks_x);
+  double local_sum = 0.0;
+  for (int b = static_cast<int>(threadIdx.x); b < num_blocks_x; b += static_cast<int>(blockDim.x)) {
+    local_sum += row_partials[b];
+  }
+  const double sum_of_gradients = ShuffleReduceSum<double>(local_sum, shared_buf, blockDim.x);
+  if (threadIdx.x == 0) {
+    CUDALeafSplitsStruct s = *primary_smaller;
+    const double sum_of_hessians = s.sum_of_hessians;
+    s.sum_of_gradients = sum_of_gradients;
+    VectorLeafReg reg{0.0, 0.0, 0.0};
+    if (t < sketch_targets) {
+      const double scale = (plane_scales != nullptr) ? static_cast<double>(plane_scales[t]) : 1.0;
+      reg = VectorLeafReg{lambda_l1, max_delta_step, path_smooth}.ForPlane(scale);
+    }
+    if (reg.lambda_l1 > 0.0) {
+      s.gain = CUDALeafSplits::GetLeafGain<true, false>(
+          sum_of_gradients, sum_of_hessians, reg.lambda_l1, lambda_l2, 0.0, reg.max_delta_step, 0, 0.0);
+      s.leaf_value = CUDALeafSplits::CalculateSplittedLeafOutput<true, false>(
+          sum_of_gradients, sum_of_hessians, reg.lambda_l1, lambda_l2, 0.0, reg.max_delta_step, 0, 0.0);
+    } else {
+      s.gain = CUDALeafSplits::GetLeafGain<false, false>(
+          sum_of_gradients, sum_of_hessians, 0.0, lambda_l2, 0.0, reg.max_delta_step, 0, 0.0);
+      s.leaf_value = CUDALeafSplits::CalculateSplittedLeafOutput<false, false>(
+          sum_of_gradients, sum_of_hessians, 0.0, lambda_l2, 0.0, reg.max_delta_step, 0, 0.0);
+    }
+    s.hist_in_leaf = primary_smaller->hist_in_leaf + static_cast<size_t>(t) * plane_hist_stride;
+    planes[t] = s;
+    planes[num_targets + t] = *primary_larger;
+    if (out_grad_sums != nullptr) {
+      out_grad_sums[t - 1] = sum_of_gradients;
+    }
+  }
+}
+
+void CUDASingleGPUTreeLearner::LaunchVectorInitRootPlanesKernel(
+    const data_size_t* leaf_splits_init_indices,
+    const data_size_t root_num_data,
+    const bool copy_sums_to_host) {
+  const int num_targets = vec_num_targets_;
+  CHECK_GT(num_targets, 1);
+  constexpr int kBlockSize = 1024;
+  const int num_blocks_x = (root_num_data > 0) ? ((root_num_data + kBlockSize - 1) / kBlockSize) : 0;
+  const size_t total_partials = static_cast<size_t>(num_targets - 1) * static_cast<size_t>(std::max(1, num_blocks_x));
+  if (cuda_vec_root_partials_.Size() < total_partials) {
+    cuda_vec_root_partials_.ResizeDiscard(total_partials);
+  }
+  if (copy_sums_to_host && cuda_vec_root_sums_.Size() < static_cast<size_t>(num_targets - 1)) {
+    cuda_vec_root_sums_.ResizeDiscard(static_cast<size_t>(num_targets - 1));
+  }
+  if (num_blocks_x > 0) {
+    const dim3 grid(static_cast<unsigned int>(num_blocks_x), static_cast<unsigned int>(num_targets - 1));
+    if (leaf_splits_init_indices != nullptr) {
+      VectorInitRootGradPartialKernel<true><<<grid, kBlockSize>>>(
+          gradients_, leaf_splits_init_indices, root_num_data, num_data_, num_blocks_x,
+          cuda_vec_root_partials_.RawData());
+    } else {
+      VectorInitRootGradPartialKernel<false><<<grid, kBlockSize>>>(
+          gradients_, nullptr, root_num_data, num_data_, num_blocks_x,
+          cuda_vec_root_partials_.RawData());
+    }
+  }
+  const float* plane_scales = vec_target_weights_.empty() ? nullptr : cuda_vec_plane_scales_.RawDataReadOnly();
+  VectorInitRootFinalizeKernel<<<num_targets, 256>>>(
+      cuda_smaller_leaf_splits_->GetCUDAStruct(),
+      cuda_larger_leaf_splits_->GetCUDAStruct(),
+      cuda_vec_root_partials_.RawDataReadOnly(),
+      num_blocks_x,
+      num_targets,
+      vec_sketch_targets_,
+      plane_scales,
+      config_->lambda_l1,
+      config_->lambda_l2,
+      VectorSearchMaxDeltaStep(config_),
+      config_->path_smooth,
+      static_cast<size_t>(2) * static_cast<size_t>(num_total_bin_),
+      vec_plane_structs_.RawData(),
+      copy_sums_to_host ? cuda_vec_root_sums_.RawData() : nullptr);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+  if (copy_sums_to_host) {
+    CopyFromCUDADeviceToHost<double>(
+        vec_root_sum_gradients_.data() + 1,
+        cuda_vec_root_sums_.RawDataReadOnly(),
+        static_cast<size_t>(num_targets - 1), __FILE__, __LINE__);
+    for (int t = 1; t < num_targets; ++t) {
+      vec_root_sum_hessians_[t] = vec_root_sum_hessians_[0];
+    }
+  }
+}
+
 __global__ void ReduceLeafStatKernel_SharedMemory(
   const score_t* gradients,
   const score_t* hessians,

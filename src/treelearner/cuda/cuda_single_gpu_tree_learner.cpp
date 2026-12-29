@@ -2939,15 +2939,34 @@ void CUDASingleGPUTreeLearner::VectorInitRootPlanes(
     const data_size_t* leaf_splits_init_indices, const data_size_t root_num_data) {
   const int num_targets = vec_num_targets_;
   CUDALeafSplitsStruct* planes = vec_plane_structs_.RawData();
-  // plane 0 is exactly the primary init BeforeTrain just ran
-  CopyFromCUDADeviceToCUDADeviceAsync<CUDALeafSplitsStruct>(
-    planes, cuda_smaller_leaf_splits_->GetCUDAStruct(), 1, __FILE__, __LINE__);
   vec_root_sum_gradients_[0] = leaf_sum_gradients_[0];
   vec_root_sum_hessians_[0] = leaf_sum_hessians_[0];
   // When full refit runs after tree growth (SketchBoost or varying-Hessian vector leaves),
   // RefitFullVectorLeavesCUDA computes exact T-dim leaf outputs directly on device (even
   // for a 1-leaf stump), so planes 1..K-1 never need synchronous host readbacks here.
   const bool defer_plane_readback = vec_needs_full_refit_;
+  if (!config_->use_quantized_grad && nccl_communicator_ == nullptr) {
+    // Batched non-quantized single-GPU / feature-parallel root init: 2 kernels fill all 2*T
+    // structs directly on device with zero D2D memcpys and at most one batched D2H readback.
+    // Multi-GPU NCCL keeps the InitValues loop below so each plane's root sum is all-reduced.
+    LaunchVectorInitRootPlanesKernel(leaf_splits_init_indices, root_num_data, !defer_plane_readback);
+    if (vec_hessian_planes_ > 0 && vector_leaf_cpu::UsesRefitWalk(config_)) {
+      LaunchVectorRootOutputKernel(planes);
+    }
+    if (config_->HasMonotoneConstraint()) {
+      const std::vector<VectorLeafBounds> root_bounds(static_cast<size_t>(num_targets), VectorLeafBounds::Unbounded());
+      const size_t size = static_cast<size_t>(config_->num_leaves) * static_cast<size_t>(num_targets);
+      if (cuda_vec_leaf_bounds_.Size() < size) {
+        cuda_vec_leaf_bounds_.ResizeDiscard(size);
+      }
+      CopyFromHostToCUDADevice<VectorLeafBounds>(cuda_vec_leaf_bounds_.RawData(), root_bounds.data(), root_bounds.size(),
+                                                 __FILE__, __LINE__);
+    }
+    return;
+  }
+  // plane 0 is exactly the primary init BeforeTrain just ran
+  CopyFromCUDADeviceToCUDADeviceAsync<CUDALeafSplitsStruct>(
+    planes, cuda_smaller_leaf_splits_->GetCUDAStruct(), 1, __FILE__, __LINE__);
   // planes 1..T-1: rerun the root reduction on each target's gradient slice
   // into the primary struct, snapshot it into the plane slab, then restore
   // plane 0 as the primary contents
@@ -3318,10 +3337,29 @@ void CUDASingleGPUTreeLearner::EnqueueLevelHistogramsAndFindVector(
     } else {
       cuda_histogram_constructor_->JoinPipelinesToPrimary(0);
     }
+  } else if (cuda_histogram_constructor_->SupportsVectorBatchedLevel()) {
+    bool any_valid = false;
+    for (int i = 0; i < num_pairs; ++i) {
+      if (host_hybrid_pair_descs_[i].construct_valid != 0) {
+        any_valid = true;
+        break;
+      }
+    }
+    if (!any_valid) {
+      cuda_histogram_constructor_->RecordSubtractDone();
+    } else {
+      upload_plane_descs();
+      const data_size_t* root_used_indices =
+          cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
+      cuda_histogram_constructor_->ConstructHistogramsForLevelVector(
+          cuda_vec_plane_pair_descs_.RawDataReadOnly(),
+          num_pairs, num_targets, max_num_data_in_smaller_leaf,
+          gradients_, hessians_,
+          root_used_indices, cuda_data_partition_->root_num_data());
+    }
   } else {
-    // Non-quantized single-GPU / feature-parallel vector-leaf: keep all T planes of each pair
-    // back-to-back on the primary stream so deterministic dense constructs reuse the single
-    // L2-resident det_slots slab.
+    // Non-quantized single-GPU / feature-parallel fallback (sparse, large-bin, or low-SMEM GPUs):
+    // keep all T planes of each pair back-to-back on the primary stream.
     int launched = 0;
     for (int i = 0; i < num_pairs; ++i) {
       const CUDAHybridPairDescriptor& desc = host_hybrid_pair_descs_[i];
@@ -7222,10 +7260,12 @@ int CUDASingleGPUTreeLearner::RunSelectiveLevel() {
     node.data_start = leaf_data_start_[f.leaf];
     node.num_data = leaf_num_data_[f.leaf];
     node.info = host_leaf_best_splits_[f.leaf];
-    if (vec_num_targets_ > 1) {
+    if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
       // snapshot the per-target child sums/outputs now, for the same reason
       // the categorical thresholds are snapshotted: the leaf's payload slot is
-      // reused as soon as the (possibly recycled) leaf index is searched again
+      // reused as soon as the (possibly recycled) leaf index is searched again.
+      // When vec_needs_full_refit_ is true, RefitFullVectorLeavesCUDA writes
+      // all leaf values on device and SelectiveFinalize never reads vec_payload.
       const size_t fields = static_cast<size_t>(kNumVecPayloadFields) *
         static_cast<size_t>(vec_num_targets_);
       const size_t base = static_cast<size_t>(f.leaf) * fields;
@@ -7781,7 +7821,7 @@ void CUDASingleGPUTreeLearner::TrainSelectiveTwoSync(CUDATree* tree) {
       }
       SelectiveR3ShadowMark(0);
       cuda_best_split_finder_->SyncAllLeafBestSplitsToHost(sel_num_allocated_, &host_leaf_best_splits_);
-      if (vec_num_targets_ > 1) {
+      if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
         cuda_best_split_finder_->CopyLeafVecPayloadsToHost(sel_num_allocated_, &sel_leaf_vec_payloads_);
       }
     }

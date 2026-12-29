@@ -1491,6 +1491,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int> host_vec_fanout_left_leaves_;
   CUDAVector<const CUDASplitInfo*> cuda_vec_fanout_infos_;
   CUDAVector<int> cuda_vec_fanout_left_leaves_;
+  CUDAVector<double> cuda_vec_root_partials_;
+  CUDAVector<double> cuda_vec_root_sums_;
   // Quantized vector-leaf batched level descriptors: T contiguous blocks of num_pairs descriptors,
   // where plane t points smaller_struct/larger_struct at plane t of each pair's slab.
   std::vector<CUDAHybridPairDescriptor> host_vec_plane_pair_descs_;
@@ -1510,6 +1512,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief the refit under path_smooth; the host tree must be complete */
   void RefitFullVectorLeavesSmoothCUDA(CUDATree* tree, double min_sum_hessian);
   void LaunchVectorRootOutputKernel(CUDALeafSplitsStruct* planes);
+  void LaunchVectorInitRootPlanesKernel(const data_size_t* leaf_splits_init_indices,
+                                        data_size_t root_num_data,
+                                        bool copy_sums_to_host);
   /*! \brief Size the per-plane buffers for vec_sketch_targets_ + vec_hessian_planes_ planes */
   void ResizeVectorPlanes();
   void LaunchVectorLeafLabelCountKernel(const uint32_t* label_missing, int num_leaves, data_size_t* out_label_count);

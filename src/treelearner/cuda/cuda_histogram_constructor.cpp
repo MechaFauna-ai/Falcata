@@ -234,6 +234,11 @@ void CUDAHistogramConstructor::BeforeTrain(const score_t* gradients, const score
   // (or legacy default stream), so it orders before the construct kernels; ~0.05ms at 5M rows.
   gh_interleave_valid_ = false;
   nq_fixed_prescale_valid_ = false;
+  nq_vec_fixed_valid_ = false;
+  nq_vec_prescale_valid_ = false;
+  if ((use_quantized_grad_ || hist_fp32_ || num_hist_planes_ <= 1) && cuda_nq_vec_fixed_g_.Size() > 0) {
+    cuda_nq_vec_fixed_g_.Clear();
+  }
   // cuda_plan key nonquant_deterministic: the fixed-point batched construct scales this tree's gradients and
   // hessians by powers of two from their max |value| (the interleave pass below collects it when it runs, else
   // LaunchNonquantFixedScale does)

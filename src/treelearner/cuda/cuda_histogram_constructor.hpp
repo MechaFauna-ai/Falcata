@@ -619,6 +619,39 @@ class CUDAHistogramConstructor {
    *  scratch, no event, no fix/subtract); the caller runs SubtractHistogramsForLevel per pair chunk after it */
   void ConstructHistogramsForLevelOnly(const CUDAHybridPairDescriptor* pair_descs, const int num_pairs);
 
+  /*! \brief whether non-quantized multi-plane vector-leaf level construction can run in batched mode
+   *  (covering all pairs and all T gradient planes in a handful of level launches instead of per-pair/plane). */
+  bool SupportsVectorBatchedLevel() const {
+    if (use_quantized_grad_ || num_hist_planes_ <= 1 || cuda_row_data_ == nullptr ||
+        subbyte_col_direct_ || cuda_row_data_->subbyte_columns_only() ||
+        cuda_row_data_->is_sparse() || cuda_row_data_->NumLargeBinPartition() != 0 ||
+        cuda_row_data_->dense_wide_hist() || cuda_row_data_->dense_row_stride() != 0) {
+      return false;
+    }
+    const int cols = use_compact_view_ ? max_num_compact_cols_per_partition_
+                                       : cuda_row_data_->max_num_column_per_partition();
+    if (cols > NUM_THREADS_PER_BLOCK) {
+      return false;
+    }
+    return hist_fp32_ || nq_fixed_supported_;
+  }
+
+  /*! \brief Batched multi-plane dense construct + convert + fix/subtract for non-quantized vector leaves. */
+  void ConstructHistogramsForLevelVector(
+    const CUDAHybridPairDescriptor* pair_descs,
+    const int num_pairs,
+    const int num_planes,
+    const data_size_t max_num_data_in_smaller_leaf,
+    const score_t* gradients,
+    const score_t* hessians,
+    const data_size_t* root_used_indices,
+    const data_size_t root_num_data);
+
+  /*! \brief Record subtract_done_events_[0] on cuda_stream_ (for empty/all-skipped levels). */
+  void RecordSubtractDone() {
+    CUDASUCCESS_OR_FATAL(cudaEventRecord(subtract_done_events_[0], cuda_stream_));
+  }
+
   /*! \brief the deferred fix+subtract tail of ConstructHistogramsForLevel
    *  (defer_subtract=true). Multi-GPU inserts the level all-reduce of the
    *  smaller-leaf histograms between construct and this call: the mfb fix
@@ -1335,6 +1368,10 @@ class CUDAHistogramConstructor {
   /*! \brief dynamic shared bytes for a non-quantized batched construct launch: widest partition's (grad, hess)
    *  items x elem_bytes, raising the kernel's max-dynamic-shared attribute when > 48 KB */
   size_t NqBatchedSmem(const void* kernel, size_t elem_bytes);
+  size_t NqVecBatchedSmem(const void* kernel, size_t elem_bytes, bool grad_only);
+  void PrepareNonquantFixedVector(const score_t* gradients, const score_t* hessians,
+                                  const data_size_t* used_indices, data_size_t num_used,
+                                  cudaStream_t stream);
 
   /*! \brief dynamic shared bytes for quantized dense_wide_hist_96k launches (widest partition's packed bins * 4 B,
    *  raising the kernel's max-dynamic-shared attribute when > 48 KB) */
@@ -2013,6 +2050,14 @@ class CUDAHistogramConstructor {
   bool nq_fixed_prescale_valid_ = false;
   bool nq_fixed_prescale_oom_warned_ = false;
   bool nq_fixed_prescale_diag_logged_ = false;
+  // Multi-plane fixed-point state for non-quantized vector-leaf batched level construct:
+  // entries [0..T-1] are per-target gradient scales/prescaled arrays; entry [T] is plane-0 hessian.
+  CUDAVector<uint32_t> nq_vec_absmax_bits_;
+  CUDAVector<int> nq_vec_scale_;
+  CUDAVector<double> nq_vec_inv_scale_;
+  CUDAVector<int64_t> cuda_nq_vec_fixed_g_;
+  bool nq_vec_fixed_valid_ = false;
+  bool nq_vec_prescale_valid_ = false;
   // set while the batched construct launches its fixed-point instantiation: the kernel applies the exponents,
   // and the launch sites pass the fixed table's dynamic shared memory
   bool nq_fixed_launch_ = false;

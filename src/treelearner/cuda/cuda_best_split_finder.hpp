@@ -265,14 +265,10 @@ class CUDABestSplitFinder {
       static_cast<size_t>(kNumVecPayloadFields) * static_cast<size_t>(vec_num_targets_);
     CHECK_LE(count, cuda_vec_payload_leaf_.Size());
     out->resize(count);
-    if (exec_stream_ != nullptr) {
-      CopyFromCUDADeviceToHostAsync<double>(out->data(),
-        cuda_vec_payload_leaf_.RawDataReadOnly(), count, exec_stream_, __FILE__, __LINE__);
-      SynchronizeCUDAStream(exec_stream_, __FILE__, __LINE__);
-    } else {
-      CopyFromCUDADeviceToHost<double>(out->data(),
-        cuda_vec_payload_leaf_.RawDataReadOnly(), count, __FILE__, __LINE__);
-    }
+    cudaStream_t copy_stream = (exec_stream_ != nullptr) ? exec_stream_ : cuda_streams_[0];
+    CopyFromCUDADeviceToHostAsync<double>(out->data(),
+      cuda_vec_payload_leaf_.RawDataReadOnly(), count, copy_stream, __FILE__, __LINE__);
+    SynchronizeCUDAStream(copy_stream, __FILE__, __LINE__);
   }
 
   void CopyLeafVecPayloadToHost(const int leaf_index, std::vector<double>* out) const {

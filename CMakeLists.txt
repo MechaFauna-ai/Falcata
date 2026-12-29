@@ -1008,6 +1008,7 @@ set(
       src/treelearner/cuda/cuda_histogram_constructor_bin8_quant.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin16.cu
       src/treelearner/cuda/cuda_histogram_constructor_bin32.cu
+      src/treelearner/cuda/cuda_histogram_constructor_vector.cu
       src/treelearner/cuda/cuda_best_split_finder.cu
       src/treelearner/cuda/cuda_best_split_finder_warp_fp32.cu
       src/treelearner/cuda/cuda_device_levels.cu
