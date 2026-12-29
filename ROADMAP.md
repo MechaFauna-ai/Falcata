@@ -56,15 +56,10 @@ Roughly priority-ordered within groups. Measurements refer to an RTX 5090.
     quantized training (LANDED — including categoricals and leaf renewal in 1.5),
     L1/path-smooth/max_delta_step/extra-trees/monotone/interaction constraints
     (landed), oblivious vector leaves (landed), multi-GPU NCCL (landed for
-    gbdt), fp32 histograms (landed for eligible single-GPU shapes),
-    SketchBoost reduced split gradients (landed), CEGB, per-target
-    boost_from_average bias.
-  - fp32 histograms (`cuda_precision=fp32`) for vector mode: needs the fp64
-    vector finder templated on the histogram element type plus an fp32
-    dispatch in the two vector launchers. Low priority now that quantized
-    landed — fp32 halves histogram bandwidth non-deterministically where
-    quantized quarters it (16-byte fp64 pair vs 4-byte packed int32) and is
-    bit-reproducible.
+    gbdt), fp32 histograms (landed for eligible single-GPU shapes; missing
+    labels, missing_value_policy, monotone_constraints, era_split_mode, and
+    multi-GPU keep fp64 histograms), SketchBoost reduced split gradients
+    (landed), CEGB, per-target boost_from_average bias.
   - T > 16: the binding constraint is the fp64 finder's `(T+1) x 256 x 8B`
     dynamic shared prefix slab against the 48KB default per-block limit, which
     runs out at T = 21. Raising the cap means opting those kernels into
@@ -365,8 +360,8 @@ Documented here for reference; we do not contribute them upstream.
   reproduced both symptoms in Falcata and upstream. FENCED 2026-08-18 in this
   fork, then **resolved in 1.5.0 (#1035)**: `CpuGradientDiscretizer` mirrors
   the CUDA discretizer and feeds dequantized buffers through
-  `SerialTreeLearner`'s FP64 histogram pipeline (which keeps exact row counts),
-  enabling full CPU quantized training.
+  `SerialTreeLearner`'s FP64 histogram pipeline, enabling CPU quantized
+  training (exact row counts for CPU oblivious trees were also added in #1435).
 - Latent race in the classic loop: child leaf-splits structs point into per-split
   scratch that the next split overwrites; masked only by per-split syncs (fixed here
   via point_structs_at_main + copy-event ordering).

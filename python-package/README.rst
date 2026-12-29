@@ -56,10 +56,11 @@ What makes it fast
 - **Single-node multi-GPU scaling (Linux only)** — set ``num_gpu=N``
   (``tree_learner="serial"`` for row-split NCCL or ``tree_learner="feature"``
   for in-process feature-parallel) to scale across 1–8 NVIDIA GPUs on Linux
-  with full single-GPU CUDA feature parity (Windows CUDA builds are single-GPU
-  only; macOS uses single-GPU Apple Silicon Metal). On 200M × 64F, 8× RTX PRO
-  6000 PCIe scales **8.21×** (no NVLink required) and 8× H100 SXM NVLink scales
-  **6.76×**, both with measured ``pred_head_max_diff = 0.0``.
+  with near-complete single-GPU CUDA feature parity (see ``MULTI_GPU.md`` for
+  the remaining single-GPU-only exceptions; Windows CUDA builds are single-GPU
+  only, and macOS uses single-GPU Apple Silicon Metal). On 200M × 64F, 8× RTX
+  PRO 6000 PCIe scales **8.21×** (no NVLink required) and 8× H100 SXM NVLink
+  scales **6.76×**, both with measured ``pred_head_max_diff = 0.0``.
 - **Native Apple Silicon Metal GPU backend** — on M1–M5+ Macs
   (``device_type="metal"`` / ``device="metal"``), runs single-command-buffer
   device trees, quantized and full-precision integer histograms, concurrent
@@ -203,7 +204,9 @@ data boundaries:
   written by Falcata load in stock LightGBM (and vice versa) with bit-identical
   predictions. ``Booster.to_lightgbm()`` returns a ``lightgbm.Booster`` (and
   refuses incompatible extensions), and ``sys.modules["lightgbm"] = falcata``
-  works with tools such as Optuna and MLflow.
+  works with tools such as Optuna and MLflow (for MLflow autologging, pass
+  ``log_models=False`` and log models separately — see
+  `Using Falcata with Other Tools <https://docs.mechafauna.ai/Falcata/guides/other-tools/>`_).
 - **Binary datasets** (``.dataset``) interchange in both directions.
 - **Parameter names** are unchanged; Falcata's additions (``quant_mode``,
   ``cuda_precision``, ``cuda_plan``) are new names upstream simply ignores.

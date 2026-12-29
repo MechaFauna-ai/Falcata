@@ -10,9 +10,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Added: native **Apple Silicon Metal GPU backend** (`device_type="metal"` / `device="metal"`, M1–M5+ UMA) enabled by
   default on macOS `arm64` with AppleClang (`USE_METAL=ON`), covering training, batched ensembles/CV, standalone
   estimators, Metal TreeSHAP, and zero-copy `MTLBuffer` inference (#837, #1354, #1358, #1368, #1374, #1376).
-- Added: complete **single-node multi-GPU scaling (Linux only)** across 2–8 NVIDIA GPUs (`num_gpu > 1`, row-split NCCL
-  or feature-split) with full single-GPU CUDA feature parity (#1076, #1156, #1167, #1172, #1180, #1195; Windows CUDA
-  builds remain single-GPU only).
+- Added: **single-node multi-GPU scaling (Linux only)** across 2–8 NVIDIA GPUs (`num_gpu > 1`, row-split NCCL
+  or feature-split) with near-complete single-GPU CUDA feature parity (#1076, #1156, #1167, #1172, #1180, #1195; see
+  `MULTI_GPU.md` for the remaining single-GPU-only exceptions; Windows CUDA builds remain single-GPU for single-booster
+  training).
 - Added: new modules for many outputs and bioinformatics on CPU, CUDA, and Apple Silicon Metal (`fit_many`,
   `falcata.grn`, `falcata.select`, `falcata.irf`, `falcata.impute`, `falcata.multilabel`), readers for PLINK and
   packed-bit files, ultra-wide $p \gg n$ training, `objective=negative_binomial`, `objective=ordinal_cdf`,

@@ -43,7 +43,7 @@ For lightweight importance-only extraction (returning only `(importance, n_trees
 
 ## 2. Gene Regulatory Networks (`falcata.grn`)
 
-`falcata.grn` provides arboreto- and SCENIC+-compatible gene regulatory network inference backed by `fit_many`:
+`falcata.grn` requires `pandas` (`pip install "falcata[pandas]"`) even when passing NumPy arrays, and provides arboreto- and SCENIC+-compatible gene regulatory network inference backed by `fit_many`:
 
 - `grn.grnboost2(expression_data, ...)` — GBDT-based regulator-to-target scoring.
 - `grn.genie3(expression_data, ...)` — Random-Forest-based regulator-to-target scoring.
@@ -148,7 +148,7 @@ X_new_imputed = res.imputer.transform(X[:20])
 
 - **`MultiOutputFalcataClassifier` / `MultiOutputFalcataRegressor`**: trains one model per output column in a single `fit_many` call.
 - **`FalcataClassifierChain` / `FalcataClassifierChainEnsemble`**: conditions each label on preceding labels in chain order (or averages `n_chains` random chains).
-- **`VectorLeafMultiLabelClassifier`**: trains a single shared-structure `tree_mode="vector_leaf"` model emitting all labels per leaf.
+- **`VectorLeafMultiLabelClassifier`**: trains a single shared-structure `tree_mode="vector_leaf"` model emitting all labels per leaf. Note that `VectorLeafMultiLabelClassifier(device="auto")` routes to `"metal"` on Apple Silicon and `"cpu"` on non-Metal hosts (pass `device="cuda"` explicitly to train it on CUDA).
 
 ```python
 import numpy as np
@@ -197,19 +197,33 @@ For general dense float inputs with low-cardinality features, setting `FALCATA_M
 
 ### Ultra-Wide $p \gg n$ Training & Feature Grouping
 
-When feature count greatly exceeds row count ($p \gg n$, e.g. gene expression or GWAS matrices), Falcata automatically switches to an $O(\text{mtry})$ ultra-wide tree learner on CPU, CUDA (with out-of-core GPU column streaming when columns exceed VRAM), and Apple Silicon Metal (`MetalWideTreeLearner`, tunable via `FALCATA_WIDE_GPU_COL_BUDGET_MB`).
+For wide matrices with far more features than rows ($p \gg n$, e.g. gene expression or GWAS matrices), Falcata provides an opt-in $O(\text{mtry})$ ultra-wide tree learner on CPU, CUDA (with out-of-core GPU column streaming when columns exceed VRAM), and Apple Silicon Metal (`MetalWideTreeLearner`, tunable via `FALCATA_WIDE_GPU_COL_BUDGET_MB`).
 
-You can also guide feature sampling across modalities or prior knowledge with:
+Activate it by setting **`wide_bynode_histograms=True`** together with `feature_fraction_bynode < 0.5` on datasets with at least `1024` features (see [`wide_bynode_histograms`](../reference/parameters.md#wide_bynode_histograms) for constraints). It also activates automatically when any of the custom per-node feature controls below is configured:
+
+```python
+params = {
+    "objective": "binary",
+    "device_type": "cuda",          # or "metal" / "cpu"
+    "wide_bynode_histograms": True,
+    "feature_fraction_bynode": 0.05,  # must be < 0.5 with >= 1024 features
+    "max_depth": 6,
+    "num_leaves": 63,
+}
+```
+
+You can also guide feature sampling and split scoring across modalities or prior knowledge with:
 
 - `split_select_weights` — per-feature sampling probabilities (ranger-style weighted `mtry`)
-- `always_split_variables` — feature indices always included at every split candidate set
-- `feature_groups` and `feature_group_weights` — blockForest-style grouped feature sampling across omics modalities
+- `always_split_variables` — feature indices always included in every node's split candidate set
+- `feature_groups` — blockForest-style grouped feature sampling across omics modalities
+- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities)
 
 ---
 
 ## 8. Count Modeling, `gbm_step`, Ranger Parity & `strict_params`
 
-- **Negative Binomial count objective (`objective="negative_binomial"`)**: models overdispersed count targets (with dispersion parameter `negbin_r` and optional `init_score` log-exposure offsets), alongside Poisson, Tweedie, Gamma, and deviance metrics.
+- **Negative Binomial count objective (`objective="negative_binomial"`)**: models overdispersed count targets with size/dispersion parameter `negbin_dispersion` (aliases `negbin_theta`, `negbin_size`, `nb_dispersion`; set `negbin_estimate_dispersion=True` to estimate it via profile MLE during training) and optional `init_score` log-exposure offsets, alongside Poisson, Tweedie, Gamma, and deviance metrics.
 - **Stagewise CV tree selection (`falcata.gbm_step`)**: replicates R `dismo::gbm.step`, growing trees in increments of `step_size` under $K$-fold CV and choosing the best iteration (maximizing metrics like `auc` or minimizing losses) plus the `one_se_iteration` 1-SE rule.
 - **Ranger parity (`falcata.ranger` & R bindings)**: `falcata.ranger(...)` mirrors R's `ranger` split rules, OOB error, and importance modes on CPU, CUDA, and Metal; the R package also exports `falcata.ranger()`, `falcata.treeInfo()`, `falcata.xgbtrain()`, and `falcata.use_in_scDblFinder()`.
 - **Strict parameter validation (`strict_params=True`)**: turns unrecognized parameter names into an error instead of a warning (available in `train`, `cv`, `Dataset`, and estimators).
@@ -218,6 +232,6 @@ You can also guide feature sampling across modalities or prior knowledge with:
 
 ## See Also
 
-- [Python API Reference](../reference/python-api.md#many-small-models-bioinformatics) — Full signatures for `fit_many`, `grn`, `select`, `irf`, `impute`, `multilabel`, `gbm_step`, and PLINK readers.
+- [Python API Reference](../reference/python-api.md#many-small-models-and-bioinformatics) — Full signatures for `fit_many`, `grn`, `select`, `irf`, `impute`, `multilabel`, `gbm_step`, and PLINK readers.
 - [Random Forests, Vector Leaves & Linear Trees](advanced-features.md) — `FalcataRandomForest*`, `FalcataExtraTrees*`, `RandomSurvivalForest`, `shap_explanation`, and `ordinal_cdf`.
 - [Apple Silicon (Metal) Guide](apple-silicon-metal.md) — Metal coverage for `fit_many`, wide $p \gg n$ streaming, and 1/2-bit packed columns.

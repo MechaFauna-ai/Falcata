@@ -925,7 +925,7 @@ See [Comparing Two Sets of Predictions](../guides/advanced-features.md#28-compar
 
 ---
 
-## Many Small Models & Bioinformatics
+## Many Small Models and Bioinformatics
 
 ### `falcata.fit_many`, `FitManyBinnedMatrix` & `FitManyResult`
 

@@ -85,13 +85,14 @@ What makes it fast
   `cuda_plan` documentation says otherwise (`robust_scale`,
   `nonquant_deterministic`, `nonquant_hist_cost`), and individually
   overridable for experiments.
-- **Single-node multi-GPU scaling with full CUDA feature parity (Linux only).**
+- **Single-node multi-GPU scaling with near-complete CUDA feature parity (Linux only).**
   Set `num_gpu=N` (`tree_learner="serial"` for row-split NCCL or
   `tree_learner="feature"` for in-process feature-parallel) to scale across 1–8
-  NVIDIA GPUs on Linux with full single-GPU CUDA feature parity (every boosting
-  type, objective, sampler, tree structure including oblivious, sparse-oblique,
-  piecewise-linear, vector-leaf, and rotating `feature_views`; Windows CUDA
-  builds are single-GPU only, and macOS uses single-GPU Apple Silicon Metal). On
+  NVIDIA GPUs on Linux with near-complete single-GPU CUDA feature parity
+  (`gbdt`, `rf`, `dart`, oblivious, sparse-oblique, piecewise-linear,
+  vector-leaf, and rotating `feature_views`; see [MULTI_GPU.md](MULTI_GPU.md)
+  for the remaining single-GPU-only exceptions; Windows CUDA builds are
+  single-GPU only, and macOS uses single-GPU Apple Silicon Metal). On
   200M × 64F (depth 8, quantized fixed-point), 8× RTX PRO 6000 PCIe scales
   **8.21×** (`17.27 s → 2.10 s`, no NVLink required) and 8× H100 SXM NVLink
   scales **6.76×** (`13.44 s → 1.99 s`), both with measured
@@ -177,7 +178,7 @@ What makes it fast
   `dataset_from_packed_bits`), count/ordinal objectives (`negative_binomial`,
   `ordinal_cdf`), `feature_fraction_bylevel` (`colsample_bylevel`), `gbm_step`,
   `partial_dependence`, `shap_explanation`, `refit_many`,
-  `paired_group_bootstrap`, `CrossFitTeacher` (`cross_fit_teacher`),
+  `paired_group_bootstrap`, `cross_fit_teacher` / `CrossFitTeacherResult`,
   `SignedMagnitude`, `reconcile_hurdle`, `strict_params`, and
   `get_version_info()`.
 - **Zero-dependency native model export & FPGA RTL compilation.** Export any

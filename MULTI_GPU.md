@@ -1,8 +1,8 @@
 # Multi-GPU Training in Falcata (Linux Only)
 
-Falcata v1.5 scales from 1 to 8 NVIDIA GPUs on a single **Linux** node with **full CUDA feature parity** across data-parallel NCCL (`tree_learner="serial"`) and single-node feature-parallel (`tree_learner="feature"`), **bit-exact measured parity** (`pred_head_max_diff = 0.0` on the quantized constant-Hessian scaling benchmarks; full `oof_max_diff = 0.0` on batched CV), and **near-linear to super-linear scaling on large datasets — even over plain PCIe without NVLink**.
+Falcata v1.5 scales from 1 to 8 NVIDIA GPUs on a single **Linux** node with **near-complete CUDA feature parity** across data-parallel NCCL (`tree_learner="serial"`) and single-node feature-parallel (`tree_learner="feature"`), **bit-exact measured parity** (`pred_head_max_diff = 0.0` on the quantized constant-Hessian scaling benchmarks; full `oof_max_diff = 0.0` on batched CV), and **near-linear to super-linear scaling on large datasets — even over plain PCIe without NVLink**.
 
-> **Platform requirement (Linux only):** Multi-GPU training (`num_gpu > 1`) requires Linux with NVIDIA CUDA and `libnccl.so.2`. Windows CUDA builds are single-GPU only (`USE_NCCL=OFF`), and Apple Silicon macOS uses single-GPU Metal (`device_type="metal"`).
+> **Platform requirement (Linux only for single-booster NCCL):** Multi-GPU training of a single `Booster` (`num_gpu > 1`) uses NCCL collectives (`libnccl.so.2`) and is supported on **Linux only** (Windows CUDA builds are single-GPU for single-booster training because `USE_NCCL=OFF`, and Apple Silicon macOS uses single-GPU Metal via `device_type="metal"`). By contrast, batched multi-GPU ensemble/CV sharding (`flc.cv(..., batched=True)` / `FLC_EnsembleTrainCUDAEx3`) shards independent fold/member workers across CUDA devices under `USE_CUDA` without requiring NCCL.
 
 - **200M rows × 64 features (100 trees, depth 8, `pred_head_max_diff = 0.0`):**
   - **8× RTX PRO 6000 Blackwell (PCIe Gen5, no NVLink):** `17.27 s → 2.10 s` (**8.21×**, super-linear scaling)
@@ -133,9 +133,9 @@ FALCATA_NCCL_STATS=1 python train.py
 
 ---
 
-## Complete Feature Parity (`num_gpu > 1`)
+## Feature Parity & Exceptions (`num_gpu > 1`)
 
-As of Falcata v1.5, **every single-GPU CUDA training mode, objective, sampling strategy, tree family, and `Booster` API works on `num_gpu > 1`** (both data-parallel `tree_learner="serial"` and single-node feature-parallel `tree_learner="feature"`):
+As of Falcata v1.5, **nearly every single-GPU CUDA training mode, objective, sampling strategy, tree family, and `Booster` API works on `num_gpu > 1`** (both data-parallel `tree_learner="serial"` and single-node feature-parallel `tree_learner="feature"`):
 
 | Category | Multi-GPU (`num_gpu > 1`) Support |
 | --- | --- |
@@ -146,6 +146,18 @@ As of Falcata v1.5, **every single-GPU CUDA training mode, objective, sampling s
 | **Objectives & regularization** | All built-in CUDA objectives (regression, L1/quantile/MAPE/multi-quantile via cross-rank GPU radix selection, binary, multiclass, `multi_regression`, ranking, `survival_cox`, `distributional`, `fairgbm`, `era_corr`, `era_sharpe`), custom Python/C `fobj`, `langevin=True`, `model_shrink_rate > 0`, `nesterov=True`, `trees_per_gradient > 1`, `pgbm_leaf_variance=True`, `era_split_mode`, `feature_neutral_lambda > 0` |
 | **GPU metrics & early stopping** | All built-in CUDA metrics — including GPU radix-sort AUC, PR-AUC, ranking metrics, fairness metrics, era metrics, and `cox_nll`/`c_index` — compute on GPU (feature-parallel training metrics and validation metrics stay device-resident; row-partitioned `tree_learner="serial"` training metrics gather per-rank scores through host memory before GPU evaluation) |
 | **Booster lifecycle & views** | Python `Booster`: `set_feature_views(...)` (rotating multi-view training, bagging sync, CEGB sync, rollback), `refit(...)` *(same constraints as 1-GPU: rejects vector-leaf models and active feature views)*, `rollback_one_iter()`, `reset_parameter(...)`, `update(train_set=...)` (including switching Datasets), `shuffle_models()`; C++ `Boosting`: `SetAllowedFeatures()`, `MergeFrom()`, `GetTrainingScore()` |
+
+### Remaining Single-GPU-Only Exceptions
+
+The following combinations are explicitly rejected when `num_gpu > 1` (use `num_gpu=1` instead):
+
+- `oob_early_stopping_window > 0`
+- Multi-target `tree_mode="vector_leaf"` with `boosting="rf"` or `"dart"`
+- `tree_mode="vector_leaf"` with `tree_growth="oblivious"`
+- `tree_mode="vector_leaf"` with `era_split_mode`
+- `objective="era_corr"` or `"era_sharpe"` with `num_class > 1`
+
+*(Additionally, `feature_fraction_bylevel` is expected to work with `num_gpu > 1`, but has not yet been verified on multi-GPU hardware.)*
 
 ### 1-GPU Parity Notes (Measured Behavior)
 - **Quantized constant-Hessian objectives** (e.g., data-parallel L2 regression, `multi_regression`, RF, DART, bagging, and axis-aligned feature-parallel leaf-wise): measured `pred_head_max_diff = 0.0` (and full `oof_max_diff = 0.0` on CV) across 2, 4, and 8 GPUs because integer histogram sums are order-invariant. Note that root statistics and `quant_train_renew_leaf=True` still use FP64 reductions, and feature-parallel with categoricals plus by-node sampling differed by `0.0736` on the pre-PR-#1167 8-GPU run.
