@@ -51,9 +51,15 @@ TEST(HostQuantization, FactoryCreatesQuantizedLearnerForEveryCpuFamily) {
         SCOPED_TRACE(family + (linear ? "/linear/" : "/plain/") + qmode);
         Config config({{"device_type", "cpu"}, {"quant_mode", qmode}, {"verbosity", "-1"}});
         config.linear_tree = linear;
-        std::unique_ptr<TreeLearner> learner(
-            TreeLearner::CreateTreeLearner(family, "cpu", &config, false));
-        ASSERT_NE(nullptr, learner);
+        if (linear && family != "serial") {
+          EXPECT_THROW(
+              std::unique_ptr<TreeLearner>(TreeLearner::CreateTreeLearner(family, "cpu", &config, false)),
+              std::runtime_error);
+        } else {
+          std::unique_ptr<TreeLearner> learner(
+              TreeLearner::CreateTreeLearner(family, "cpu", &config, false));
+          ASSERT_NE(nullptr, learner);
+        }
       }
     }
   }

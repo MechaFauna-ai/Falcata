@@ -61,6 +61,7 @@ Booster::Booster(const Dataset* train_data,
         const char* parameters, const Booster* init_model, bool continued_from_init_score) {
   auto param = Config::Str2Map(parameters);
   config_.Set(param);
+  CheckDistributedLinearTree();
   OMP_SET_NUM_THREADS(config_.num_threads);
   // create boosting
   if (config_.input_model.size() > 0) {
@@ -796,6 +797,7 @@ bool Booster::TrainOneIter() {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
   RequireTrainData("train");
+  CheckDistributedLinearTree();
   CheckTrainDataUnchanged();
   RebuildObjectiveIfTrainFieldsChanged();
   return boosting_->TrainOneIter(nullptr, nullptr);
@@ -827,6 +829,7 @@ void Booster::TrainManyIters(int num_iters,
     UNIQUE_LOCK(mutex_)
     InvalidateDevicePredictor();
     RequireTrainData("train");
+    CheckDistributedLinearTree();
     CheckTrainDataUnchanged();
     RebuildObjectiveIfTrainFieldsChanged();
     if (!boosting_->TryTrainManyItersDecoupled(num_iters, stop_on_empty_tree, &completed, &produced_empty)) {
@@ -1022,6 +1025,7 @@ void Booster::TrainManyItersWithEval(
     UNIQUE_LOCK(mutex_)
     InvalidateDevicePredictor();
     RequireTrainData("train");
+    CheckDistributedLinearTree();
     CheckTrainDataUnchanged();
     RebuildObjectiveIfTrainFieldsChanged();
 
@@ -1289,6 +1293,7 @@ void Booster::TrainCVManyItersWithEval(
     const int global_iter = init_iteration + step;
 
     for (int f = 0; f < num_folds; ++f) {
+      boosters[static_cast<size_t>(f)]->CheckDistributedLinearTree();
       boosters[static_cast<size_t>(f)]->boosting_->TrainOneIter(nullptr, nullptr);
     }
     ++completed_iters;
@@ -1466,9 +1471,18 @@ bool Booster::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   UNIQUE_LOCK(mutex_)
   InvalidateDevicePredictor();
   RequireTrainData("train");
+  CheckDistributedLinearTree();
   CheckTrainDataUnchanged();
   RebuildObjectiveIfTrainFieldsChanged();
   return boosting_->TrainOneIter(gradients, hessians);
+}
+
+void Booster::CheckDistributedLinearTree() const {
+  if (config_.linear_tree && Network::num_machines() > 1) {
+    Log::Fatal("linear_tree=true is not supported with distributed training "
+               "(got num_machines=%d, tree_learner=%s).",
+               Network::num_machines(), config_.tree_learner.c_str());
+  }
 }
 
 // The tree learner sized itself for the training Dataset's features when it was set up; features added to that
