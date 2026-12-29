@@ -1044,6 +1044,7 @@ class FeatureHistogram {
 
     if (REVERSE) {
       double sum_right_gradient = 0.0f;
+      double sum_right_hessian = kEpsilon;
       double sum_right_hessian_raw = 0.0;
 
       int t = num_bin - 1 - offset - NA_AS_MISSING;
@@ -1060,8 +1061,8 @@ class FeatureHistogram {
         const auto grad = GET_GRAD(data, t);
         const auto hess = GET_HESS(data, t);
         sum_right_gradient += grad;
+        sum_right_hessian += hess;
         sum_right_hessian_raw += hess;
-        const double sum_right_hessian = sum_right_hessian_raw + kEpsilon;
         const data_size_t right_count = static_cast<data_size_t>(
             Common::RoundInt(sum_right_hessian_raw * cnt_factor));
         // if data not enough, or sum hessian too small
@@ -1129,6 +1130,7 @@ class FeatureHistogram {
       }
     } else {
       double sum_left_gradient = 0.0f;
+      double sum_left_hessian = kEpsilon;
       double sum_left_hessian_raw = 0.0;
 
       int t = 0;
@@ -1137,11 +1139,13 @@ class FeatureHistogram {
       if (NA_AS_MISSING) {
         if (offset == 1) {
           sum_left_gradient = sum_gradient;
+          sum_left_hessian = sum_hessian - kEpsilon;
           sum_left_hessian_raw = UnpadParentHessian(sum_hessian);
           for (int i = visit(0); i < num_bin - offset; i = visit(i + 1)) {
             const auto grad = GET_GRAD(data, i);
             const auto hess = GET_HESS(data, i);
             sum_left_gradient -= grad;
+            sum_left_hessian -= hess;
             sum_left_hessian_raw -= hess;
           }
           t = -1;
@@ -1159,9 +1163,9 @@ class FeatureHistogram {
           const auto grad = GET_GRAD(data, t);
           const auto hess = GET_HESS(data, t);
           sum_left_gradient += grad;
+          sum_left_hessian += hess;
           sum_left_hessian_raw += hess;
         }
-        const double sum_left_hessian = sum_left_hessian_raw + kEpsilon;
         const data_size_t left_count = static_cast<data_size_t>(
             Common::RoundInt(sum_left_hessian_raw * cnt_factor));
         // if data not enough, or sum hessian too small

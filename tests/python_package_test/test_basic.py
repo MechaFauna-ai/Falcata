@@ -54,9 +54,9 @@ def test_basic(tmp_path):
     assert bst.num_trees() == 20
     assert bst.num_model_per_iteration() == 1
     if not BuildInfo.has_cuda:
-        # CPU-derived reference bounds; CUDA trees differ slightly
-        assert bst.lower_bound() == pytest.approx(-2.9040190126976606)
-        assert bst.upper_bound() == pytest.approx(3.3182142872462883)
+        # CPU-derived reference bounds under round-once split count estimation (matching non-quantized CUDA)
+        assert bst.lower_bound() == pytest.approx(-2.9365080450975101)
+        assert bst.upper_bound() == pytest.approx(3.3263967622856772)
 
     tname = tmp_path / "svm_light.dat"
     model_file = tmp_path / "model.txt"
