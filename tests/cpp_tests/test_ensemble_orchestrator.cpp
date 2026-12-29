@@ -877,3 +877,265 @@ TEST(EnsembleOrchestrator, CUDAGroupTrainingAndStage1Parity) {
   for (double l : pilot_losses) EXPECT_TRUE(std::isfinite(l));
 }
 #endif  // USE_CUDA
+
+namespace {
+
+DatasetGuard MakeImbalancedBinaryDataset(int32_t n_rows, int32_t n_cols, std::vector<float>* out_X) {
+  std::vector<float> X(static_cast<size_t>(n_rows) * static_cast<size_t>(n_cols));
+  std::vector<float> y(static_cast<size_t>(n_rows));
+  for (int32_t i = 0; i < n_rows; ++i) {
+    for (int32_t j = 0; j < n_cols; ++j) {
+      const double v = std::sin(static_cast<double>(i + 1) * (0.19 * (j + 1))) +
+                       0.35 * std::cos(static_cast<double>(i * 5 + j * 11) * 0.13);
+      X[static_cast<size_t>(i) * static_cast<size_t>(n_cols) + static_cast<size_t>(j)] = static_cast<float>(v);
+    }
+    const double x0 = X[static_cast<size_t>(i) * static_cast<size_t>(n_cols) + 0];
+    const double x1 = X[static_cast<size_t>(i) * static_cast<size_t>(n_cols) + 1];
+    // ~15-20% positives so both BalancedRUS and BalancedROS resample non-trivially.
+    y[static_cast<size_t>(i)] = (x0 * x1 + 0.35 * x0 > 0.65) ? 1.0f : 0.0f;
+  }
+  if (out_X != nullptr) *out_X = X;
+  DatasetGuard g;
+  EXPECT_EQ(FLC_DatasetCreateFromMat(
+                X.data(), C_API_DTYPE_FLOAT32, n_rows, n_cols, 1,
+                "max_bin=63 min_data_in_bin=1 verbose=-1", nullptr, &g.h),
+            0);
+  EXPECT_EQ(FLC_DatasetSetField(g.h, "label", y.data(), n_rows, C_API_DTYPE_FLOAT32), 0);
+  return g;
+}
+
+std::vector<double> PredictRaw(BoosterHandle booster, const std::vector<float>& X, int32_t n_rows, int32_t n_cols) {
+  std::vector<double> out(static_cast<size_t>(n_rows), 0.0);
+  int64_t out_len = 0;
+  EXPECT_EQ(FLC_BoosterPredictForMat(
+                booster, X.data(), C_API_DTYPE_FLOAT32, n_rows, n_cols, 1,
+                C_API_PREDICT_RAW_SCORE, 0, -1, "num_threads=2", &out_len, out.data()),
+            0);
+  EXPECT_EQ(out_len, static_cast<int64_t>(n_rows));
+  return out;
+}
+
+double MaxAbsDiff(const std::vector<double>& a, const std::vector<double>& b) {
+  EXPECT_EQ(a.size(), b.size());
+  double m = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    m = std::max(m, std::fabs(a[i] - b[i]));
+  }
+  return m;
+}
+
+void VerifyRowPolicyBaggingSeedPrecedence(bool use_cuda) {
+  constexpr int32_t kRows = 1200;
+  constexpr int32_t kCols = 6;
+  std::vector<float> X;
+  DatasetGuard ds = MakeImbalancedBinaryDataset(kRows, kCols, &X);
+
+  const std::string base_params =
+      use_cuda
+          ? "objective=binary device_type=cuda num_leaves=7 learning_rate=0.1 min_data_in_leaf=5 "
+            "bagging_seed=77 cuda_plan=auto,nonquant_deterministic:on verbose=-1"
+          : "objective=binary device_type=cpu num_leaves=7 learning_rate=0.1 min_data_in_leaf=5 "
+            "bagging_seed=77 num_threads=2 verbose=-1";
+
+  const int policies[] = {
+      static_cast<int>(Falcata::RowMultPolicy::kSubsample),
+      static_cast<int>(Falcata::RowMultPolicy::kBootstrap),
+      static_cast<int>(Falcata::RowMultPolicy::kBalancedRUS),
+      static_cast<int>(Falcata::RowMultPolicy::kBalancedROS),
+      static_cast<int>(Falcata::RowMultPolicy::kBalancedRUSDynamic),
+  };
+  const double row_params[] = {0.5, 1.0, 1.0, 1.0, 1.0};
+
+  auto run_pair = [&](int policy, double row_param, const char* ov0, const char* ov1,
+                      const uint32_t* seeds_ptr) -> std::pair<std::vector<double>, std::vector<double>> {
+    const char* ovs[2] = {ov0, ov1};
+    const int rps[2] = {policy, policy};
+    const int fids[2] = {-1, -1};
+    const double rparams[2] = {row_param, row_param};
+    const int rstoch[2] = {1, 1};
+    const int max_iters[2] = {-1, -1};
+    BoosterVecGuard boosters(2);
+    int best_iters[2] = {};
+    int global_best = 0;
+    int completed = 0;
+    int rc = -1;
+    if (use_cuda) {
+#ifdef USE_CUDA
+      rc = FLC_EnsembleTrainCUDAEx3(
+          ds.h, base_params.c_str(), 2, ovs, rps, fids, rparams, rstoch, seeds_ptr, max_iters,
+          nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, 0, 10, 0, 0, 0, 0, 2, 0.0,
+          boosters.handles.data(), best_iters, &global_best, &completed,
+          nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr);
+#else
+      ADD_FAILURE() << "CUDA requested in CPU-only build";
+      return {};
+#endif
+    } else {
+      rc = FLC_EnsembleTrainCPUEx3(
+          ds.h, base_params.c_str(), 2, ovs, rps, fids, rparams, rstoch, seeds_ptr, max_iters,
+          nullptr, nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr,
+          nullptr, nullptr, nullptr, 0, 10, 0, 0, 0, 0, 2, 0.0,
+          boosters.handles.data(), best_iters, &global_best, &completed,
+          nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr);
+    }
+    if (rc != 0 || boosters.handles[0] == nullptr || boosters.handles[1] == nullptr) {
+      ADD_FAILURE() << "Ensemble train failed (rc=" << rc << "): " << FLC_GetLastError();
+      return {};
+    }
+    return {PredictRaw(boosters.handles[0], X, kRows, kCols),
+            PredictRaw(boosters.handles[1], X, kRows, kCols)};
+  };
+
+  for (size_t idx = 0; idx < 5; ++idx) {
+    const int policy = policies[idx];
+    const double rparam = row_params[idx];
+    const bool is_dyn_rus = (policy == static_cast<int>(Falcata::RowMultPolicy::kBalancedRUSDynamic));
+
+    // 1. Without bagging_seed overrides, distinct member_seeds (including 0) select distinct rows
+    //    and are NOT collapsed by base_params' bagging_seed=77.
+    const uint32_t seeds_0_9[2] = {0u, 9u};
+    const auto base_pair = run_pair(policy, rparam, "", "", seeds_0_9);
+    ASSERT_FALSE(base_pair.first.empty());
+    EXPECT_GT(MaxAbsDiff(base_pair.first, base_pair.second), 1e-3) << "policy=" << policy;
+
+    // 2. Empty/whitespace bagging_seed overrides (including alias) count as unset.
+    const auto empty_pair = run_pair(policy, rparam, "bagging_seed=", "bagging_fraction_seed= ", seeds_0_9);
+    ASSERT_FALSE(empty_pair.first.empty());
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(base_pair.first, empty_pair.first), 0.0) << "policy=" << policy;
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(base_pair.second, empty_pair.second), 0.0) << "policy=" << policy;
+
+    // 3. When member_seeds == nullptr, explicit bagging_seed (and alias) selects the rows,
+    //    and omitted overrides fall back to base_params' bagging_seed=77 identically on CPU and CUDA.
+    const auto null_ov_0_9 = run_pair(policy, rparam, "bagging_seed=0", "bagging_fraction_seed=9", nullptr);
+    ASSERT_FALSE(null_ov_0_9.first.empty());
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(null_ov_0_9.first, base_pair.first), 0.0) << "policy=" << policy;
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(null_ov_0_9.second, base_pair.second), 0.0) << "policy=" << policy;
+
+    const auto null_base_77 = run_pair(policy, rparam, "", "", nullptr);
+    const uint32_t seeds_77[2] = {77u, 77u};
+    const auto explicit_77 = run_pair(policy, rparam, "", "", seeds_77);
+    ASSERT_FALSE(null_base_77.first.empty());
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(null_base_77.first, explicit_77.first), 0.0) << "policy=" << policy;
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(null_base_77.second, explicit_77.second), 0.0) << "policy=" << policy;
+
+    // 4. Signed negative bagging_seed (with member_seeds=nullptr) matches bit-cast uint32 member_seed.
+    const uint32_t seeds_hi[2] = {0xFFFFFFFFu, 0x80000000u};
+    const auto hi_ms = run_pair(policy, rparam, "", "", seeds_hi);
+    const auto hi_ov = run_pair(policy, rparam, "bagging_seed=-1", "bagging_seed=-2147483648", nullptr);
+    ASSERT_FALSE(hi_ms.first.empty());
+    ASSERT_FALSE(hi_ov.first.empty());
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(hi_ms.first, hi_ov.first), 0.0) << "policy=" << policy;
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(hi_ms.second, hi_ov.second), 0.0) << "policy=" << policy;
+    EXPECT_GT(MaxAbsDiff(hi_ms.first, hi_ms.second), 1e-3) << "policy=" << policy;
+
+    // 5. Dynamic RUS gives explicit bagging_seed override precedence over member_seeds;
+    //    static policies keep member_seeds independent of per-iteration bagging_seed when supplied.
+    const uint32_t seeds_11_12[2] = {11u, 12u};
+    const auto both_pair = run_pair(policy, rparam, "bagging_seed=0", "bagging_fraction_seed=9", seeds_11_12);
+    ASSERT_FALSE(both_pair.first.empty());
+    if (is_dyn_rus) {
+      EXPECT_DOUBLE_EQ(MaxAbsDiff(both_pair.first, base_pair.first), 0.0);
+      EXPECT_DOUBLE_EQ(MaxAbsDiff(both_pair.second, base_pair.second), 0.0);
+    } else {
+      const auto ref_11_12 = run_pair(policy, rparam, "", "", seeds_11_12);
+      ASSERT_FALSE(ref_11_12.first.empty());
+      EXPECT_DOUBLE_EQ(MaxAbsDiff(both_pair.first, ref_11_12.first), 0.0) << "policy=" << policy;
+      EXPECT_DOUBLE_EQ(MaxAbsDiff(both_pair.second, ref_11_12.second), 0.0) << "policy=" << policy;
+    }
+  }
+}
+
+void VerifyTrainGroupRowPolicyBaggingSeed(bool use_cuda) {
+  constexpr int32_t kRows = 1200;
+  constexpr int32_t kCols = 6;
+  constexpr int kFolds = 3;
+  std::vector<float> X;
+  DatasetGuard ds = MakeImbalancedBinaryDataset(kRows, kCols, &X);
+  std::vector<uint8_t> fids(static_cast<size_t>(kRows));
+  for (int32_t i = 0; i < kRows; ++i) fids[static_cast<size_t>(i)] = static_cast<uint8_t>(i % kFolds);
+
+  const std::string base_params =
+      use_cuda
+          ? "objective=binary device_type=cuda verbose=-1 min_data_in_leaf=5 bagging_seed=77 "
+            "cuda_plan=auto,nonquant_deterministic:on"
+          : "objective=binary device_type=cpu verbose=-1 num_threads=2 min_data_in_leaf=5 bagging_seed=77";
+
+  const int policies[] = {
+      static_cast<int>(Falcata::RowMultPolicy::kSubsample),
+      static_cast<int>(Falcata::RowMultPolicy::kBootstrap),
+      static_cast<int>(Falcata::RowMultPolicy::kBalancedRUS),
+      static_cast<int>(Falcata::RowMultPolicy::kBalancedROS),
+      static_cast<int>(Falcata::RowMultPolicy::kBalancedRUSDynamic),
+  };
+  const double row_params[] = {0.5, 1.0, 1.0, 1.0, 1.0};
+
+  auto run_group = [&](int policy, double rparam, const char* fam0_ov, int batch_mode,
+                       int ens_seed, bool packed) -> std::vector<double> {
+    const int n_fam = packed ? 2 : 1;
+    const char* ovs[2] = {fam0_ov, "num_leaves=5 learning_rate=0.1"};
+    const int32_t arch_ids[2] = {0, 0};
+    const int rps[2] = {policy, static_cast<int>(Falcata::RowMultPolicy::kAll)};
+    const double rps_param[2] = {rparam, 1.0};
+    const int rps_stoch[2] = {1, 1};
+    BoosterVecGuard boosters(static_cast<size_t>(n_fam) * kFolds);
+    std::vector<double> oof(static_cast<size_t>(kRows) * static_cast<size_t>(n_fam), 0.0);
+    EXPECT_EQ(FLC_EnsembleTrainGroup(
+                  ds.h, nullptr, 0, nullptr, base_params.c_str(),
+                  n_fam, ovs, nullptr, nullptr, nullptr, arch_ids, nullptr,
+                  rps, rps_param, rps_stoch, nullptr, nullptr, nullptr, 0,
+                  kFolds, 1, fids.data(), kRows,
+                  nullptr, nullptr, 0, nullptr, 0, 0,
+                  batch_mode, /*is_cuda=*/use_cuda ? 1 : 0, /*use_fold_members=*/0, /*num_class=*/1,
+                  10, 0, ens_seed, 0, /*seed_mode=*/0, 0.0, 1.0, 0, nullptr,
+                  boosters.handles.data(), nullptr, nullptr,
+                  oof.data(), static_cast<int64_t>(oof.size()),
+                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr),
+              0);
+    std::vector<double> fam0(static_cast<size_t>(kRows));
+    for (int32_t i = 0; i < kRows; ++i) {
+      fam0[static_cast<size_t>(i)] = oof[static_cast<size_t>(i) * static_cast<size_t>(n_fam)];
+    }
+    return fam0;
+  };
+
+  for (size_t idx = 0; idx < 5; ++idx) {
+    const int policy = policies[idx];
+    const double rparam = row_params[idx];
+
+    // Family's own bagging_seed changes OOF and is identical across alone / packed / by_family.
+    const auto s9_alone = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1 bagging_seed=9", 0, 1, false);
+    const auto s9_packed = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1 bagging_seed=9", 0, 1, true);
+    const auto s9_byfam = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1 bagging_seed=9", 1, 1, true);
+    const auto s10_alone = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1 bagging_seed=10", 0, 1, false);
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(s9_alone, s9_packed), 0.0) << "policy=" << policy;
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(s9_alone, s9_byfam), 0.0) << "policy=" << policy;
+    EXPECT_GT(MaxAbsDiff(s9_alone, s10_alone), 1e-3) << "policy=" << policy;
+
+    // Without family bagging_seed (or with empty bagging_seed), OOF still varies with ensemble seed.
+    const auto def_s1 = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1", 0, 1, false);
+    const auto def_s1_empty = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1 bagging_seed=", 0, 1, false);
+    const auto def_s2 = run_group(policy, rparam, "num_leaves=7 learning_rate=0.1", 0, 2, false);
+    EXPECT_DOUBLE_EQ(MaxAbsDiff(def_s1, def_s1_empty), 0.0) << "policy=" << policy;
+    EXPECT_GT(MaxAbsDiff(def_s1, def_s2), 1e-3) << "policy=" << policy;
+  }
+}
+
+}  // namespace
+
+TEST(EnsembleOrchestrator, RowPolicyBaggingSeedPrecedenceCPU) {
+  VerifyRowPolicyBaggingSeedPrecedence(/*use_cuda=*/false);
+  VerifyTrainGroupRowPolicyBaggingSeed(/*use_cuda=*/false);
+}
+
+#ifdef USE_CUDA
+TEST(EnsembleOrchestrator, RowPolicyBaggingSeedPrecedenceCUDA) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  VerifyRowPolicyBaggingSeedPrecedence(/*use_cuda=*/true);
+  VerifyTrainGroupRowPolicyBaggingSeed(/*use_cuda=*/true);
+}
+#endif  // USE_CUDA

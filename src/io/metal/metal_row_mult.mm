@@ -147,7 +147,8 @@ kernel void build_row_mult_kernel(
   if (p.policy == 0u) {
     out_mult[gid] = uchar(1u);
   } else if (p.policy == 1u) {
-    uint4 r = philox10(uint4(gid, p.stream_id, 0u, 0u), p.seed, 0x9E3779B9u);
+    // Distinct domain tag (0x53554253u, "SUBS") matching CPU/CUDA so Subsample stays independent of iter-0 bagging.
+    uint4 r = philox10(uint4(gid, p.stream_id, 0u, 0x53554253u), p.seed, 0x9E3779B9u);
     out_mult[gid] = (uniform_u32(r.x) < p.param_f) ? uchar(1u) : uchar(0u);
   } else if (p.policy == 2u) {
     out_mult[gid] = poisson1(p.seed, p.stream_id, gid);

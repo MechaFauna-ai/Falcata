@@ -236,7 +236,7 @@ __global__ void RowMultBalancedBagBlockCountKernel(const data_size_t num_data,
       if (bm > 0u) {
         const float frac = (labels[i64] > 0) ? pos_bagging_fraction : neg_bagging_fraction;
         // Distinct domain tag (0x42414C42u) so balanced bagging draws remain independent of
-        // GenerateRowMultSubsampleKernel (domain 0u) even when seeds and stream_id/iter coincide.
+        // plain per-iteration bagging (domain 0u) even when seeds and iter coincide.
         const uint4 r = RowMultPhilox10Dev(
             make_uint4(static_cast<uint32_t>(i64), static_cast<uint32_t>(iter), 0u, 0x42414C42u),
             make_uint2(seed, 0x9E3779B9u));
@@ -540,7 +540,9 @@ __global__ void GenerateRowMultSubsampleKernel(uint8_t* __restrict__ out,
                                                const uint32_t stream_id) {
   const data_size_t i = static_cast<data_size_t>(blockIdx.x * blockDim.x + threadIdx.x);
   if (i >= num_data) return;
-  const uint4 r = RowMultPhilox10Dev(make_uint4(static_cast<uint32_t>(i), stream_id, 0u, 0u),
+  // Distinct domain tag (0x53554253u, "SUBS") so Subsample draws remain independent of
+  // per-iteration bagging (domain 0u) at iter == 0 even when seeds coincide.
+  const uint4 r = RowMultPhilox10Dev(make_uint4(static_cast<uint32_t>(i), stream_id, 0u, 0x53554253u),
                                      make_uint2(seed, 0x9E3779B9u));
   out[i] = (RowMultUniformDev(r.x) < fraction) ? 1u : 0u;
 }

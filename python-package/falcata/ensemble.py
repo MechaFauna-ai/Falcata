@@ -2514,8 +2514,8 @@ class Ensemble:
 
     def _resolve_overrides(
         self, dynamic_rus_seeds: Optional[Mapping[int, int]] = None
-    ) -> Tuple[List[Dict[str, Any]], Dict[str, str]]:
-        """Return the parameters of every member and the class of every overridden key.
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, str], List[Optional[int]]]:
+        """Return per-member parameters, override classes, and any explicit per-member ``bagging_seed``.
 
         ``dynamic_rus_seeds`` maps a member to its seed for ``BalancedRUS(dynamic=True)``, which draws its rows from
         ``bagging_seed``. The member's own ``bagging_seed`` has precedence.
@@ -2572,9 +2572,19 @@ class Ensemble:
             for i in range(k):
                 per_member[i][key] = vals[i]
 
-        # Seed policy
+        # Seed policy: capture explicit user-supplied bagging_seed before filling defaults so static row policies
+        # honor an explicit bagging_seed without reseeding ordinary per-iteration bagging when member_seeds is passed.
+        explicit_bagging_seeds: List[Optional[int]] = []
         base_seed = self.members_spec.base_seed
         for i in range(k):
+            explicit_bs = _get_param_by_aliases(per_member[i], "bagging_seed")
+            if explicit_bs is None or (isinstance(explicit_bs, str) and not explicit_bs.strip()):
+                explicit_bagging_seeds.append(None)
+            else:
+                try:
+                    explicit_bagging_seeds.append(int(str(explicit_bs).strip()))
+                except ValueError:
+                    explicit_bagging_seeds.append(None)
             s = base_seed if self.members_spec.seeds == "shared" else (base_seed + i)
             seeds = {
                 "bagging_seed": (dynamic_rus_seeds or {}).get(i, s),
@@ -2592,7 +2602,7 @@ class Ensemble:
                         ):
                             per_member[i].pop(alias, None)
                     per_member[i][key] = seed
-        return per_member, classes
+        return per_member, classes, explicit_bagging_seeds
 
     def _resolve_valid_metric_kind(self, require_supported: bool = False) -> int:
         metric_param = _get_param_by_aliases(self.params, "metric", None)
@@ -2746,7 +2756,7 @@ class Ensemble:
                 if isinstance(rows_i, BalancedRUS) and rows_i.dynamic:
                     # the C API takes 32-bit unsigned seeds and bagging_seed is a 32-bit signed parameter
                     dynamic_rus_seeds[i] = ((int(seed) + 2**31) & 0xFFFFFFFF) - 2**31
-        per_member_ov, override_classes = self._resolve_overrides(dynamic_rus_seeds)
+        per_member_ov, override_classes, explicit_bagging_seeds = self._resolve_overrides(dynamic_rus_seeds)
         # an unset device_type means auto, as in train()
         requested_dev = _get_param_by_aliases(self.params, "device_type")
         raw_dev = "auto" if requested_dev is None else str(requested_dev).strip().lower()
@@ -2875,13 +2885,18 @@ class Ensemble:
             row_policies.append(policy)
             row_params.append(param)
             row_stoch.append(stochastic)
+            exp_bs = explicit_bagging_seeds[i]
             m_seeds.append(
-                int(member_seeds[i])
-                if member_seeds is not None
+                exp_bs
+                if exp_bs is not None
                 else (
-                    self.members_spec.base_seed
-                    if self.members_spec.seeds == "shared"
-                    else (self.members_spec.base_seed + i)
+                    int(member_seeds[i])
+                    if member_seeds is not None
+                    else (
+                        self.members_spec.base_seed
+                        if self.members_spec.seeds == "shared"
+                        else (self.members_spec.base_seed + i)
+                    )
                 )
             )
             mi_val = _get_param_by_aliases(per_member_ov[i], "num_iterations", -1)

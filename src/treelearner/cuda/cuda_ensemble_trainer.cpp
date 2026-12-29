@@ -470,15 +470,24 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
       const auto bs_it = ov.find("bagging_seed");
       overrides_bagging_seed = (bs_it != ov.end() && !Common::Trim(bs_it->second).empty());
       for (const auto& kv : ov) {
+        if (kv.first == "bagging_seed" && Common::Trim(kv.second).empty()) {
+          continue;
+        }
         m_map[kv.first] = kv.second;
       }
     }
     ms.spec = members[k];
     ms.config.Set(m_map);
+    // Static row policies use explicit member_seed when supplied (keeping static row_mult independent of per-iter
+    // bagging_seed), and otherwise fall back to config.bagging_seed (matching CPU/Metal when member_seeds is null).
+    const bool has_explicit_member_seed = ms.spec.has_member_seed || ms.spec.member_seed != 0u;
+    ms.row_mult_seed = (ms.spec.has_member_seed || (!overrides_bagging_seed && ms.spec.member_seed != 0u))
+                           ? ms.spec.member_seed
+                           : static_cast<uint32_t>(ms.config.bagging_seed);
     // A bagging_seed in the base parameters is shared by all members, which must still draw different rows.
-    ms.dynamic_rus_seed = (overrides_bagging_seed || ms.spec.member_seed == 0u)
-                              ? ms.config.bagging_seed
-                              : static_cast<int>(ms.spec.member_seed);
+    ms.dynamic_rus_seed = (!overrides_bagging_seed && has_explicit_member_seed)
+                              ? static_cast<int>(ms.spec.member_seed)
+                              : ms.config.bagging_seed;
     ms.needs_serial_multiclass = MemberNeedsSerialMulticlass(ms.config);
     ms.tree_learner_config_key = BuildTreeLearnerConfigKey(m_map, ms.config, k);
     if (ms.config.use_quantized_grad != base_config_.use_quantized_grad ||
@@ -1456,11 +1465,11 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
           case RowMultPolicy::kSubsample:
             CUDAGenerateRowMultSubsample(m.d_row_mult.RawData(), num_data_,
                                          static_cast<float>(m.spec.row_param),
-                                         m.spec.member_seed, 0u, nullptr);
+                                         m.row_mult_seed, 0u, nullptr);
             break;
           case RowMultPolicy::kBootstrap:
             CUDAGenerateRowMultBootstrap(m.d_row_mult.RawData(), num_data_,
-                                         m.spec.member_seed, 0u, nullptr);
+                                         m.row_mult_seed, 0u, nullptr);
             break;
           case RowMultPolicy::kBalancedRUS:
           case RowMultPolicy::kBalancedROS: {
@@ -1475,12 +1484,12 @@ void CUDAEnsembleTrainer::InitMembers(const uint8_t* fold_ids,
             if (m.spec.row_policy == RowMultPolicy::kBalancedRUS) {
               const float p_maj = static_cast<float>(std::min(1.0, (n_min / ratio) / n_maj));
               CUDAGenerateRowMultBalancedRUS(m.d_row_mult.RawData(), cuda_labels_.RawDataReadOnly(), num_data_,
-                                             cc.pos_is_minority(), p_maj, m.spec.member_seed, 0u, nullptr);
+                                             cc.pos_is_minority(), p_maj, m.row_mult_seed, 0u, nullptr);
             } else {
               const double target_mult = std::min(255.0, std::max(1.0, (n_maj * ratio) / n_min));
               CUDAGenerateRowMultBalancedROS(m.d_row_mult.RawData(), cuda_labels_.RawDataReadOnly(), num_data_,
                                              cc.pos_is_minority(), target_mult, m.spec.row_stochastic,
-                                             m.spec.member_seed, 0u, nullptr);
+                                             m.row_mult_seed, 0u, nullptr);
             }
             break;
           }

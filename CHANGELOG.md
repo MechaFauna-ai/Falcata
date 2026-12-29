@@ -189,6 +189,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   alone or with `batch_mode="by_family"` than next to other families. It now gets the
   seeds of the latter, so DART families trained alone give different models, unless
   `drop_seed` is set.
+- Fixed: a family's or member's own `bagging_seed` had no effect on the rows drawn by
+  `BalancedRUS()`, `BalancedROS()`, `Bootstrap()`, and `Subsample()` in `DiverseEnsemble`
+  and `Ensemble` on CPU, CUDA, and Metal (#1442). `Subsample()` now uses its own Philox
+  domain tag so combining `Subsample()` with per-iteration `bagging_fraction` on CUDA no
+  longer collides with round-0 bagging when seeds coincide. Direct C API calls with
+  `member_seeds=nullptr` now fall back to `bagging_seed` consistently on CPU, Metal, and
+  CUDA, and an explicit `member_seeds[k] = 0` is no longer treated as unset for dynamic
+  `BalancedRUS`.
 - Fixed: on CUDA, a family's or member's own `bagging_seed` had no effect with
   `BalancedRUS(dynamic=True)`. On the CPU, `Ensemble.fit(member_seeds=...)` had no effect
   there, and on both devices an `Ensemble` ignored a member's seeds under an alias such as

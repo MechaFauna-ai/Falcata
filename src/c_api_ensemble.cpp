@@ -1175,6 +1175,7 @@ int FLC_EnsembleTrainCUDAEx3(
     }
     if (member_seeds != nullptr) {
       sp.member_seed = member_seeds[k];
+      sp.has_member_seed = true;
     }
     if (member_max_iterations != nullptr) {
       sp.max_iterations = member_max_iterations[k];
@@ -1739,6 +1740,7 @@ int EnsembleTrainHostOrMetalEx3(
     }
     if (member_seeds != nullptr) {
       sp.member_seed = member_seeds[k];
+      sp.has_member_seed = true;
     }
     if (member_max_iterations != nullptr) {
       sp.max_iterations = member_max_iterations[k];
