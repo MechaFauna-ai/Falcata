@@ -74,6 +74,19 @@ if [ "$PRINT_ARCHS" -eq 1 ]; then
   printf '%s\n' "$ARCHS"
   exit 0
 fi
+# The last step lists the device code of the finished wheel with cuobjdump. Look for it before the build. It must come
+# from the CUDA 13 toolkit that builds the library: older ones cannot read compressed fatbins.
+if [ -z "$NVCC_BIN" ]; then
+  echo "ERROR: nvcc not found (set CUDACXX or PATH)" >&2
+  exit 1
+fi
+NVCC_RESOLVED="$(command -v "$NVCC_BIN" 2>/dev/null || printf '%s' "$NVCC_BIN")"
+CUOBJDUMP="$(dirname "$NVCC_RESOLVED")/cuobjdump"
+if [ ! -x "$CUOBJDUMP" ]; then
+  echo "ERROR: cuobjdump not found at ${CUOBJDUMP}; it is needed to check the wheel's device code." >&2
+  echo "Install it from the same CUDA toolkit as nvcc (package cuda-cuobjdump-13-3 for CUDA 13.3)." >&2
+  exit 1
+fi
 RAW_DIST_DIR="${FALCATA_DIST_DIR:-$HERE/dist}"
 mkdir -p "$RAW_DIST_DIR"
 DIST_DIR="$(cd "$RAW_DIST_DIR" && pwd)"
@@ -154,14 +167,16 @@ PY
 
 # Refuse to hand over a wheel that lacks SASS for any listed architecture (or
 # the PTX of a -virtual entry): a build that quietly fell back to the build
-# host's GPU would otherwise ship sm_120 only. cuobjdump must come from the
-# CUDA 13 toolkit that built the library; older ones cannot read compressed
-# fatbins.
-NVCC_RESOLVED="$(command -v "$NVCC_BIN" 2>/dev/null || printf '%s' "$NVCC_BIN")"
-CUOBJDUMP="$(dirname "$NVCC_RESOLVED")/cuobjdump"
+# host's GPU would otherwise ship sm_120 only.
 python -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("falcata/lib/lib_falcata.so", sys.argv[2])' "$FINAL" "$CHECK_DIR"
-ELF=$("$CUOBJDUMP" --list-elf "$CHECK_DIR/falcata/lib/lib_falcata.so" 2>/dev/null || true)
-PTX=$("$CUOBJDUMP" --list-ptx "$CHECK_DIR/falcata/lib/lib_falcata.so" 2>/dev/null || true)
+ELF=$("$CUOBJDUMP" --list-elf "$CHECK_DIR/falcata/lib/lib_falcata.so") || {
+  echo "ERROR: ${CUOBJDUMP} --list-elf failed on the library of $FINAL" >&2
+  exit 1
+}
+PTX=$("$CUOBJDUMP" --list-ptx "$CHECK_DIR/falcata/lib/lib_falcata.so") || {
+  echo "ERROR: ${CUOBJDUMP} --list-ptx failed on the library of $FINAL" >&2
+  exit 1
+}
 MISSING=""
 for a in $(echo "$ARCHS" | tr ';' ' '); do
   n="${a%%-*}"
