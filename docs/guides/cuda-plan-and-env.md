@@ -77,7 +77,7 @@ All boolean keys default to `on` (`true`) unless noted otherwise.
 | `device_level_graph_update` | `on` | Update cached `cudaGraphExec` in place via `cudaGraphExecUpdate` when keys churn. |
 | `device_graph_indirect` | `on` | Pass per-tree scalars in a device parameter block and bucket launch shapes so feature-sampled/GOSS trees hit one cached graph. |
 | `index_parity_canonical` | `on` | Canonicalize ping-pong index buffer pointer order at each tree start so odd-depth trees don't double graph cache entries. |
-| `multiclass_concurrent` | `on` | Grow up to `min(num_class, 8)` class trees concurrently on non-blocking CUDA streams per multiclass GBDT round (leaf-wise and whole-device zero-sync oblivious trees). |
+| `multiclass_concurrent` | `on` | Grow up to `min(num_class, 16)` class trees concurrently on non-blocking CUDA streams per multiclass GBDT round (leaf-wise and whole-device zero-sync oblivious trees). |
 | `skip_unsplittable` | `on` | Skip split search and histogram construction for leaves/pairs too small to satisfy `min_data_in_leaf` on both sides. |
 | `skip_empty_tail` | `on` | Skip the leaf-wise tail search when the final batched level already completed all leaves at `max_depth`. |
 | `level_bynode_masks` | `on` | Keyed per-node RNG enabling `feature_fraction_bynode < 1` in level-batched flows *(changes RNG draw stream)*. |
