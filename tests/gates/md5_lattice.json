@@ -228,8 +228,8 @@
    "metric_name": "auc"
   },
   "imbalanced/fixedpoint": {
-   "md5": "6eb04d9f8e18adb1cc3a1006c905ba40",
-   "metric": 0.953177,
+   "md5": "7b3194d545e1bc5981de208be5bca42a",
+   "metric": 0.975137,
    "metric_name": "auc"
   },
   "imbalanced/nonquant": {
