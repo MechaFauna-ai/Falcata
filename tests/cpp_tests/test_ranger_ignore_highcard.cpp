@@ -17,6 +17,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -551,3 +552,390 @@ TEST(RangerIgnoreHighCardCUDA, ExactLeafRoutingAndCPUParity) {
   }
 }
 #endif
+
+TEST(RangerCompactPredictCPU, ExactDoubleThresholdBoundaryParity) {
+  // Verify that compact float-floor thresholds route every float value (including midpoints between
+  // adjacent floats, subnormals, +-0.0, +-FLT_MAX, +-inf, NaN) identically to double comparison.
+  const float f_one = 1.0f;
+  const float f_one_next = std::nextafter(f_one, 2.0f);
+  const float f_neg = -3.25f;
+  const float f_neg_next = std::nextafter(f_neg, 0.0f);
+  const float f_sub = std::numeric_limits<float>::denorm_min();
+  const float f_max = std::numeric_limits<float>::max();
+  const double d_inf = std::numeric_limits<double>::infinity();
+  const double d_nan = std::numeric_limits<double>::quiet_NaN();
+
+  const std::vector<double> thresholds = {
+      0.5 * (static_cast<double>(f_one) + static_cast<double>(f_one_next)),
+      static_cast<double>(f_one),
+      static_cast<double>(f_one_next),
+      0.5 * (static_cast<double>(f_neg) + static_cast<double>(f_neg_next)),
+      0.0,
+      -0.0,
+      1e-50,
+      -1e-50,
+      static_cast<double>(f_sub),
+      -static_cast<double>(f_sub),
+      static_cast<double>(f_max),
+      -static_cast<double>(f_max),
+      1e40,
+      -1e40,
+      d_inf,
+      -d_inf,
+      d_nan,
+  };
+
+  const std::vector<float> probes = {
+      std::nextafter(f_one, 0.0f),
+      f_one,
+      f_one_next,
+      std::nextafter(f_one_next, 2.0f),
+      std::nextafter(f_neg, -10.0f),
+      f_neg,
+      f_neg_next,
+      -f_sub,
+      -0.0f,
+      0.0f,
+      f_sub,
+      -f_max,
+      f_max,
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  };
+
+  for (uint8_t def_left : {uint8_t{0u}, uint8_t{1u}}) {
+    for (double thr : thresholds) {
+      RangerForestModel m;
+      m.params.task_type = kRangerTaskRegression;
+      m.params.num_trees = 1;
+      m.n_rows = 2;
+      m.n_features = 1;
+      m.num_classes = 1;
+      m.num_bins = {2};
+      m.bin_offsets = {0, 1};
+      m.bin_bounds = {0.0};
+      m.is_categorical = {0u};
+      m.importance_raw = {0.0};
+      m.importance_normalized = {0.0};
+      m.oob_predictions = {0.0, 0.0};
+
+      RangerTree t;
+      t.left_child = {1, -1, -1};
+      t.right_child = {2, -1, -1};
+      t.split_feature = {0, -1, -1};
+      t.split_threshold = {thr, 0.0, 0.0};
+      t.split_bin = {0u, 0u, 0u};
+      t.default_left = {def_left, 1u, 1u};
+      t.is_cat_split = {0u, 0u, 0u};
+      t.cat_mask_offset = {-1, -1, -1};
+      t.leaf_count = {2, 1, 1};
+      t.node_values = {0.0, -10.0, 20.0};
+      m.trees.push_back(std::move(t));
+
+      const int32_t n_p = static_cast<int32_t>(probes.size());
+      std::vector<double> preds(static_cast<size_t>(n_p), 0.0);
+      std::vector<int32_t> leaves(static_cast<size_t>(n_p), -1);
+      m.Predict(probes.data(), n_p, kRangerSENone, 2, preds.data(), nullptr);
+      m.PredictTerminalNodes(probes.data(), n_p, 2, leaves.data());
+
+      for (int32_t i = 0; i < n_p; ++i) {
+        const float v = probes[static_cast<size_t>(i)];
+        const bool go_left = std::isfinite(v) ? (static_cast<double>(v) <= thr) : (def_left != 0u);
+        const int32_t expected_leaf = go_left ? 1 : 2;
+        const double expected_pred = go_left ? -10.0 : 20.0;
+        EXPECT_EQ(leaves[static_cast<size_t>(i)], expected_leaf) << "thr=" << thr << " v=" << v;
+        EXPECT_DOUBLE_EQ(preds[static_cast<size_t>(i)], expected_pred) << "thr=" << thr << " v=" << v;
+      }
+
+      // Also test finite-only subset (no NaN/Inf in block -> exercises kFiniteOnly=true fast path).
+      std::vector<float> finite_probes;
+      for (float v : probes) {
+        if (std::isfinite(v)) finite_probes.push_back(v);
+      }
+      const int32_t n_f = static_cast<int32_t>(finite_probes.size());
+      std::vector<double> f_preds(static_cast<size_t>(n_f), 0.0);
+      m.Predict(finite_probes.data(), n_f, kRangerSENone, 1, f_preds.data(), nullptr);
+      for (int32_t i = 0; i < n_f; ++i) {
+        const float v = finite_probes[static_cast<size_t>(i)];
+        const bool go_left = (static_cast<double>(v) <= thr);
+        EXPECT_DOUBLE_EQ(f_preds[static_cast<size_t>(i)], go_left ? -10.0 : 20.0)
+            << "finite fast path thr=" << thr << " v=" << v;
+      }
+    }
+  }
+}
+
+TEST(RangerCompactPredictCPU, CopyMutateCacheResetAndConcurrentPredict) {
+  const int32_t n_rows = 400;
+  const int32_t n_feats = 10;
+  std::mt19937_64 rng(20261319ULL);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::vector<float> X(static_cast<size_t>(n_rows) * static_cast<size_t>(n_feats));
+  std::vector<float> y(static_cast<size_t>(n_rows));
+  for (int32_t r = 0; r < n_rows; ++r) {
+    float acc = 0.0f;
+    for (int32_t f = 0; f < n_feats; ++f) {
+      const float v = norm(rng);
+      X[static_cast<size_t>(r) * static_cast<size_t>(n_feats) + static_cast<size_t>(f)] = v;
+      if (f < 3) acc += v * static_cast<float>(f + 1);
+    }
+    y[static_cast<size_t>(r)] = acc;
+  }
+
+  RangerParams p;
+  p.task_type = kRangerTaskRegression;
+  p.split_rule = kRangerSplitVariance;
+  p.num_trees = 16;
+  p.mtry = 4;
+  p.min_node_size = 2;
+  p.quantreg = 1;
+  p.keep_inbag = 1;
+  p.sklearn_rules = 1;
+  p.seed = 99u;
+  p.num_threads = 4;
+
+  RangerFitInput in;
+  in.x = X.data();
+  in.y = y.data();
+  in.n_rows = n_rows;
+  in.n_features = n_feats;
+  in.num_classes = 1;
+
+  auto model = FitRangerForestCPU(in, p);
+
+  std::vector<double> base_preds(static_cast<size_t>(n_rows));
+  model->Predict(X.data(), n_rows, kRangerSENone, 4, base_preds.data(), nullptr);
+
+  // Copy must reset the compiled predict cache so mutating node_values takes effect.
+  RangerForestModel copy = *model;
+  for (auto& tree : copy.trees) {
+    for (double& v : tree.node_values) v += 100.0;
+  }
+  std::vector<double> copy_preds(static_cast<size_t>(n_rows));
+  std::vector<double> orig_again(static_cast<size_t>(n_rows));
+  copy.Predict(X.data(), n_rows, kRangerSENone, 2, copy_preds.data(), nullptr);
+  model->Predict(X.data(), n_rows, kRangerSENone, 2, orig_again.data(), nullptr);
+  for (int32_t r = 0; r < n_rows; ++r) {
+    EXPECT_DOUBLE_EQ(orig_again[static_cast<size_t>(r)], base_preds[static_cast<size_t>(r)]);
+    EXPECT_NEAR(copy_preds[static_cast<size_t>(r)], base_preds[static_cast<size_t>(r)] + 100.0, 1e-9);
+  }
+
+  // Move preserves predictions cleanly.
+  RangerForestModel moved = std::move(copy);
+  std::vector<double> moved_preds(static_cast<size_t>(n_rows));
+  moved.Predict(X.data(), n_rows, kRangerSENone, 2, moved_preds.data(), nullptr);
+  for (int32_t r = 0; r < n_rows; ++r) {
+    EXPECT_EQ(moved_preds[static_cast<size_t>(r)], copy_preds[static_cast<size_t>(r)]);
+  }
+
+  // In-place mutation of an already-warm model takes effect immediately after InvalidatePredictCache().
+  for (auto& tree : moved.trees) {
+    for (double& v : tree.node_values) v += 50.0;
+  }
+  moved.InvalidatePredictCache();
+  std::vector<double> invalidated_preds(static_cast<size_t>(n_rows));
+  moved.Predict(X.data(), n_rows, kRangerSENone, 2, invalidated_preds.data(), nullptr);
+  for (int32_t r = 0; r < n_rows; ++r) {
+    EXPECT_NEAR(invalidated_preds[static_cast<size_t>(r)], copy_preds[static_cast<size_t>(r)] + 50.0, 1e-9);
+  }
+
+  // Cold-cache small batch (< 32 rows, raw path) vs warm-cache compact path must match bit-for-bit.
+  {
+    std::string raw_bytes;
+    SerializeRangerForest(*model, &raw_bytes);
+    std::unique_ptr<RangerForestModel> cold_small;
+    DeserializeRangerForest(raw_bytes.data(), raw_bytes.size(), &cold_small);
+    std::vector<double> p_cold_small(12), p_warm_all(static_cast<size_t>(n_rows));
+    std::vector<int32_t> l_cold_small(12 * 16), l_warm_all(static_cast<size_t>(n_rows) * 16);
+    cold_small->Predict(X.data(), 12, kRangerSENone, 2, p_cold_small.data(), nullptr);
+    cold_small->PredictTerminalNodes(X.data(), 12, 2, l_cold_small.data());
+    cold_small->Predict(X.data(), n_rows, kRangerSENone, 2, p_warm_all.data(), nullptr);
+    cold_small->PredictTerminalNodes(X.data(), n_rows, 2, l_warm_all.data());
+    for (int32_t r = 0; r < 12; ++r) {
+      EXPECT_EQ(p_cold_small[static_cast<size_t>(r)], p_warm_all[static_cast<size_t>(r)]);
+      for (int32_t t = 0; t < 16; ++t) {
+        EXPECT_EQ(l_cold_small[static_cast<size_t>(r) * 16 + static_cast<size_t>(t)],
+                  l_warm_all[static_cast<size_t>(r) * 16 + static_cast<size_t>(t)]);
+      }
+    }
+  }
+
+  // Concurrent Predict / PredictTerminalNodes / PredictQuantiles on a freshly deserialized cold-cache model.
+  std::string bytes;
+  SerializeRangerForest(*model, &bytes);
+  std::unique_ptr<RangerForestModel> cold;
+  DeserializeRangerForest(bytes.data(), bytes.size(), &cold);
+
+  const double qs[3] = {0.1, 0.5, 0.9};
+  std::vector<int32_t> ref_leaves(static_cast<size_t>(n_rows) * 16);
+  std::vector<double> ref_quant(static_cast<size_t>(n_rows) * 3);
+  model->PredictTerminalNodes(X.data(), n_rows, 1, ref_leaves.data());
+  model->PredictQuantiles(X.data(), n_rows, qs, 3, 1, ref_quant.data());
+
+  constexpr int kThreads = 8;
+  std::vector<std::vector<double>> thr_preds(kThreads, std::vector<double>(static_cast<size_t>(n_rows)));
+  std::vector<std::vector<int32_t>> thr_leaves(kThreads, std::vector<int32_t>(static_cast<size_t>(n_rows) * 16));
+  std::vector<std::vector<double>> thr_quant(kThreads, std::vector<double>(static_cast<size_t>(n_rows) * 3));
+  std::vector<std::thread> workers;
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      cold->Predict(X.data(), n_rows, kRangerSENone, 2, thr_preds[static_cast<size_t>(t)].data(), nullptr);
+      cold->PredictTerminalNodes(X.data(), n_rows, 2, thr_leaves[static_cast<size_t>(t)].data());
+      cold->PredictQuantiles(X.data(), n_rows, qs, 3, 2, thr_quant[static_cast<size_t>(t)].data());
+    });
+  }
+  for (auto& w : workers) w.join();
+
+  for (int t = 0; t < kThreads; ++t) {
+    EXPECT_EQ(thr_leaves[static_cast<size_t>(t)], ref_leaves);
+    for (int32_t r = 0; r < n_rows; ++r) {
+      EXPECT_DOUBLE_EQ(thr_preds[static_cast<size_t>(t)][static_cast<size_t>(r)], base_preds[static_cast<size_t>(r)]);
+    }
+    for (size_t i = 0; i < ref_quant.size(); ++i) {
+      EXPECT_DOUBLE_EQ(thr_quant[static_cast<size_t>(t)][i], ref_quant[i]);
+    }
+  }
+}
+
+TEST(RangerCompactPredictCPU, EdgeBatchSizesImpureLeavesSEAndRootLeaf) {
+  // Single-node root-leaf tree + impure leaves + edge batch sizes (0, 1, 2, 7, 8, 9, 17, 65) + jack/infjack SE.
+  const int32_t n_rows = 200;
+  const int32_t n_feats = 6;
+  std::mt19937_64 rng(777ULL);
+  std::normal_distribution<float> norm(0.0f, 1.0f);
+  std::vector<float> X(static_cast<size_t>(n_rows) * static_cast<size_t>(n_feats));
+  std::vector<float> y_cls(static_cast<size_t>(n_rows));
+  std::vector<float> y_const(static_cast<size_t>(n_rows), 3.5f);
+  for (int32_t r = 0; r < n_rows; ++r) {
+    for (int32_t f = 0; f < n_feats; ++f) {
+      X[static_cast<size_t>(r) * static_cast<size_t>(n_feats) + static_cast<size_t>(f)] = norm(rng);
+    }
+    if (r % 19 == 0) {
+      X[static_cast<size_t>(r) * static_cast<size_t>(n_feats) + (r % n_feats)] =
+          std::numeric_limits<float>::quiet_NaN();
+    }
+    y_cls[static_cast<size_t>(r)] = static_cast<float>(r % 4);
+  }
+
+  // Constant target produces single-node root-leaf trees.
+  {
+    RangerParams p;
+    p.task_type = kRangerTaskRegression;
+    p.num_trees = 5;
+    p.seed = 1u;
+    RangerFitInput in;
+    in.x = X.data();
+    in.y = y_const.data();
+    in.n_rows = n_rows;
+    in.n_features = n_feats;
+    in.num_classes = 1;
+    auto m = FitRangerForestCPU(in, p);
+    for (int32_t sz : {0, 1, 2, 7, 8, 9, 17, 65}) {
+      std::vector<double> out(static_cast<size_t>(std::max(1, sz)), -99.0);
+      std::vector<int32_t> nodes(static_cast<size_t>(std::max(1, sz)) * 5, -99);
+      m->Predict(X.data(), sz, kRangerSENone, 4, out.data(), nullptr);
+      m->PredictTerminalNodes(X.data(), sz, 4, nodes.data());
+      for (int32_t r = 0; r < sz; ++r) {
+        EXPECT_DOUBLE_EQ(out[static_cast<size_t>(r)], 3.5);
+        for (int32_t t = 0; t < 5; ++t) EXPECT_EQ(nodes[static_cast<size_t>(r) * 5 + static_cast<size_t>(t)], 0);
+      }
+    }
+  }
+
+  // Shallow probability & hard-vote classification (impure leaves!) + SE jack/infjack + thread invariance.
+  for (int32_t task : {kRangerTaskProbability, kRangerTaskClassification}) {
+    RangerParams p;
+    p.task_type = task;
+    p.split_rule = kRangerSplitGini;
+    p.num_trees = 20;
+    p.max_depth = 3;  // guarantees impure leaves
+    p.keep_inbag = 1;
+    p.sklearn_rules = 1;
+    p.seed = 13u;
+    p.num_threads = 4;
+
+    RangerFitInput in;
+    in.x = X.data();
+    in.y = y_cls.data();
+    in.n_rows = n_rows;
+    in.n_features = n_feats;
+    in.num_classes = 4;
+    auto m = FitRangerForestCPU(in, p);
+
+    for (int32_t sz : {1, 2, 7, 8, 9, 17, 65, n_rows}) {
+      std::vector<double> p1(static_cast<size_t>(sz) * 4), p4(static_cast<size_t>(sz) * 4);
+      std::vector<double> se_j(static_cast<size_t>(sz) * 4), se_ij(static_cast<size_t>(sz) * 4);
+      std::vector<double> p_se_j(static_cast<size_t>(sz) * 4), p_se_ij(static_cast<size_t>(sz) * 4);
+      m->Predict(X.data(), sz, kRangerSENone, 1, p1.data(), nullptr);
+      m->Predict(X.data(), sz, kRangerSENone, 4, p4.data(), nullptr);
+      m->Predict(X.data(), sz, Falcata::kRangerSEJack, 4, p_se_j.data(), se_j.data());
+      m->Predict(X.data(), sz, Falcata::kRangerSEInfJack, 4, p_se_ij.data(), se_ij.data());
+      for (size_t i = 0; i < p1.size(); ++i) {
+        EXPECT_EQ(p1[i], p4[i]);
+        EXPECT_EQ(p1[i], p_se_j[i]);
+        EXPECT_EQ(p1[i], p_se_ij[i]);
+        EXPECT_TRUE(std::isfinite(se_j[i]) && se_j[i] >= 0.0);
+        EXPECT_TRUE(std::isfinite(se_ij[i]) && se_ij[i] >= 0.0);
+      }
+    }
+  }
+
+  // Exercise multi-chunk loop (>= 2 chunks on 1 thread) and raw holdout OOB path.
+  {
+    const int32_t n_wide = 512;
+    const int32_t n_fit = 80;
+    const int32_t n_big = 9000;  // 9000 * 512 * 4 = 18.4 MB > 16 MB chunk cap -> forces 2+ chunks
+    std::vector<float> Xf(static_cast<size_t>(n_fit) * static_cast<size_t>(n_wide), 0.0f);
+    std::vector<float> yf(static_cast<size_t>(n_fit));
+    std::vector<float> cw(static_cast<size_t>(n_fit), 1.0f);
+    for (int32_t r = 0; r < n_fit; ++r) {
+      Xf[static_cast<size_t>(r) * static_cast<size_t>(n_wide) + 0] = static_cast<float>(r % 10);
+      Xf[static_cast<size_t>(r) * static_cast<size_t>(n_wide) + 1] = static_cast<float>(r % 7);
+      yf[static_cast<size_t>(r)] = static_cast<float>((r % 10) + 2 * (r % 7));
+      if (r < 12) cw[static_cast<size_t>(r)] = 0.0f;  // holdout rows
+    }
+    RangerParams pw;
+    pw.task_type = kRangerTaskRegression;
+    pw.split_rule = kRangerSplitVariance;
+    pw.num_trees = 4;
+    pw.mtry = 16;
+    pw.min_node_size = 2;
+    pw.replace = 0;
+    pw.sample_fraction = 1.0;
+    pw.holdout = 1;
+    pw.sklearn_rules = 1;
+    pw.seed = 41u;
+    pw.num_threads = 2;
+    RangerFitInput inw;
+    inw.x = Xf.data();
+    inw.y = yf.data();
+    inw.n_rows = n_fit;
+    inw.n_features = n_wide;
+    inw.num_classes = 1;
+    inw.case_weights = cw.data();
+    auto mw = FitRangerForestCPU(inw, pw);
+
+    // Holdout OOB rows must exactly match Predict() on those rows.
+    std::vector<double> holdout_preds(12);
+    mw->Predict(Xf.data(), 12, kRangerSENone, 1, holdout_preds.data(), nullptr);
+    for (int32_t r = 0; r < 12; ++r) {
+      EXPECT_EQ(holdout_preds[static_cast<size_t>(r)], mw->oob_predictions[static_cast<size_t>(r)]);
+    }
+
+    // Multi-chunk Predict and PredictTerminalNodes parity between 1 thread and 4 threads.
+    std::vector<float> Xb(static_cast<size_t>(n_big) * static_cast<size_t>(n_wide), 0.0f);
+    for (int32_t r = 0; r < n_big; ++r) {
+      Xb[static_cast<size_t>(r) * static_cast<size_t>(n_wide) + 0] = static_cast<float>(r % 11);
+      Xb[static_cast<size_t>(r) * static_cast<size_t>(n_wide) + 1] = static_cast<float>(r % 9);
+    }
+    std::vector<double> pb1(static_cast<size_t>(n_big)), pb4(static_cast<size_t>(n_big));
+    std::vector<int32_t> lb1(static_cast<size_t>(n_big) * 4), lb4(static_cast<size_t>(n_big) * 4);
+    mw->Predict(Xb.data(), n_big, kRangerSENone, 1, pb1.data(), nullptr);
+    mw->Predict(Xb.data(), n_big, kRangerSENone, 4, pb4.data(), nullptr);
+    mw->PredictTerminalNodes(Xb.data(), n_big, 1, lb1.data());
+    mw->PredictTerminalNodes(Xb.data(), n_big, 4, lb4.data());
+    EXPECT_EQ(pb1, pb4);
+    EXPECT_EQ(lb1, lb4);
+  }
+}
