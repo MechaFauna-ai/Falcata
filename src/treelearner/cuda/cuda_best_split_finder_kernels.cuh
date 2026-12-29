@@ -1081,7 +1081,7 @@ __device__ __forceinline__ CUDAAdvancedMonotoneBounds GetMonotoneBoundsForThresh
     const double leaf_min,
     const double leaf_max) {
   if (adv.task_const_bounds == nullptr) {
-    return CUDAAdvancedMonotoneBounds{leaf_min, leaf_max, leaf_min, leaf_max};
+    return CUDAAdvancedMonotoneBounds{leaf_min, leaf_max, leaf_min, leaf_max, -DBL_MAX, DBL_MAX};
   }
   const int off = adv.task_bin_offset[task_index];
   if (off >= 0) {
@@ -2549,15 +2549,19 @@ __device__ void FindBestSplitsNumericalLocalImputation(
     if constexpr (USE_MC) {
       const CUDAAdvancedMonotoneBounds b = GetMonotoneBoundsForThreshold(
           adv_bounds, task_index, static_cast<uint32_t>(t), leaf_constraint_min, leaf_constraint_max);
+      const double lmin = go_left ? fmax(b.left_min, b.missing_min) : b.left_min;
+      const double lmax = go_left ? fmin(b.left_max, b.missing_max) : b.left_max;
+      const double rmin = go_left ? b.right_min : fmax(b.right_min, b.missing_min);
+      const double rmax = go_left ? b.right_max : fmin(b.right_max, b.missing_max);
       gain = CUDALeafSplits::GetSplitGainsMCBoundsReg<USE_REG>(
           lg, lh, rg, rh, lambda_l1, lambda_l2, path_smooth, max_delta_step,
-          lc, rc, parent_output, b.left_min, b.left_max, b.right_min, b.right_max, task->monotone_type);
+          lc, rc, parent_output, lmin, lmax, rmin, rmax, task->monotone_type);
       lout = CUDALeafSplits::CalculateSplittedLeafOutputMCReg<USE_REG>(
           lg, lh, lambda_l1, lambda_l2, path_smooth, max_delta_step, lc, parent_output,
-          b.left_min, b.left_max);
+          lmin, lmax);
       rout = CUDALeafSplits::CalculateSplittedLeafOutputMCReg<USE_REG>(
           rg, rh, lambda_l1, lambda_l2, path_smooth, max_delta_step, rc, parent_output,
-          b.right_min, b.right_max);
+          rmin, rmax);
     } else {
       gain = CUDALeafSplits::GetSplitGainsReg<USE_REG>(
           lg, lh, rg, rh, lambda_l1, lambda_l2, path_smooth, max_delta_step, lc, rc, parent_output);

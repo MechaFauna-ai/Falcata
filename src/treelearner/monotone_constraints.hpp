@@ -7,6 +7,7 @@
 #ifndef FALCATA_SRC_TREELEARNER_MONOTONE_CONSTRAINTS_HPP_
 #define FALCATA_SRC_TREELEARNER_MONOTONE_CONSTRAINTS_HPP_
 
+#include <Falcata/dataset.h>
 #include <Falcata/tree.h>
 
 #include <algorithm>
@@ -32,10 +33,12 @@ struct BasicConstraint {
 };
 
 struct FeatureConstraint {
-  virtual void InitCumulativeConstraints(bool) const {}
+  virtual void InitCumulativeConstraints(bool /*REVERSE*/, int /*missing_dir*/ = 0) const {}
+  virtual void SetMissingDirection(int /*missing_dir*/) const {}
   virtual void Update(int) const {}
   virtual BasicConstraint LeftToBasicConstraint() const = 0;
   virtual BasicConstraint RightToBasicConstraint() const = 0;
+  virtual BasicConstraint GetMissingConstraint() const { return LeftToBasicConstraint(); }
   virtual bool ConstraintDifferentDependingOnThreshold() const = 0;
   virtual ~FeatureConstraint() {}
 };
@@ -50,7 +53,8 @@ struct ConstraintEntry {
   virtual ConstraintEntry *clone() const = 0;
 
   virtual void RecomputeConstraintsIfNeeded(LeafConstraintsBase *, int, int,
-                                            uint32_t) {}
+                                            uint32_t,
+                                            MissingType = MissingType::None) {}
 
   virtual FeatureConstraint *GetFeatureConstraint(int feature_index) = 0;
 };
@@ -104,6 +108,9 @@ struct FeatureMinOrMaxConstraints {
   // if threshold[i+1] does not exist, then it is valid for thresholds following
   // threshold[i]
   std::vector<uint32_t> thresholds;
+  // Extremum from constraining leaves that can receive this feature's special
+  // missing value (NaN for MissingType::NaN, or Zero/NaN for MissingType::Zero).
+  double missing_constraint = 0.0;
 
   FeatureMinOrMaxConstraints() {
     constraints.reserve(32);
@@ -112,7 +119,8 @@ struct FeatureMinOrMaxConstraints {
 
   size_t Size() const { return thresholds.size(); }
 
-  explicit FeatureMinOrMaxConstraints(double extremum) {
+  explicit FeatureMinOrMaxConstraints(double extremum)
+      : missing_constraint(extremum) {
     constraints.reserve(32);
     thresholds.reserve(32);
 
@@ -125,6 +133,7 @@ struct FeatureMinOrMaxConstraints {
     constraints[0] = extremum;
     thresholds.resize(1);
     thresholds[0] = 0;
+    missing_constraint = extremum;
   }
 
   void UpdateMin(double min) {
@@ -133,12 +142,30 @@ struct FeatureMinOrMaxConstraints {
         constraints[j] = min;
       }
     }
+    if (min > missing_constraint) {
+      missing_constraint = min;
+    }
   }
 
   void UpdateMax(double max) {
     for (size_t j = 0; j < constraints.size(); ++j) {
       if (max < constraints[j]) {
         constraints[j] = max;
+      }
+    }
+    if (max < missing_constraint) {
+      missing_constraint = max;
+    }
+  }
+
+  void UpdateMissing(double extremum, bool use_max_operator) {
+    if (use_max_operator) {
+      if (extremum > missing_constraint) {
+        missing_constraint = extremum;
+      }
+    } else {
+      if (extremum < missing_constraint) {
+        missing_constraint = extremum;
       }
     }
   }
@@ -155,6 +182,10 @@ struct CumulativeFeatureConstraint {
   size_t index_min_constraints_right_to_left;
   size_t index_max_constraints_left_to_right;
   size_t index_max_constraints_right_to_left;
+  double missing_min_constraint = -std::numeric_limits<double>::max();
+  double missing_max_constraint = std::numeric_limits<double>::max();
+  // 0: no special missing routing, -1: missing goes left, +1: missing goes right
+  int missing_dir_ = 0;
   bool is_reverse_ = true;
 
   static void CumulativeExtremum(
@@ -184,13 +215,17 @@ struct CumulativeFeatureConstraint {
 
   CumulativeFeatureConstraint(FeatureMinOrMaxConstraints min_constraints,
                               FeatureMinOrMaxConstraints max_constraints,
-                              bool REVERSE) {
+                              bool REVERSE,
+                              int missing_dir = 0) {
     thresholds_min_constraints = min_constraints.thresholds;
     thresholds_max_constraints = max_constraints.thresholds;
     cumulative_min_constraints_left_to_right = min_constraints.constraints;
     cumulative_min_constraints_right_to_left = min_constraints.constraints;
     cumulative_max_constraints_left_to_right = max_constraints.constraints;
     cumulative_max_constraints_right_to_left = max_constraints.constraints;
+    missing_min_constraint = min_constraints.missing_constraint;
+    missing_max_constraint = max_constraints.missing_constraint;
+    missing_dir_ = missing_dir;
 
     const double &(*min)(const double &, const double &) = std::min<double>;
     const double &(*max)(const double &, const double &) = std::max<double>;
@@ -215,6 +250,10 @@ struct CumulativeFeatureConstraint {
       index_max_constraints_left_to_right = 0;
       index_max_constraints_right_to_left = 0;
     }
+  }
+
+  void SetMissingDirection(int missing_dir) {
+    missing_dir_ = missing_dir;
   }
 
   // Called from either the REVERSE (right-to-left) or forward (left-to-right) threshold sweep
@@ -286,20 +325,24 @@ struct CumulativeFeatureConstraint {
   }
 
   double GetRightMin() const {
-    return cumulative_min_constraints_right_to_left
+    const double base = cumulative_min_constraints_right_to_left
         [index_min_constraints_right_to_left];
+    return (missing_dir_ > 0) ? std::max(base, missing_min_constraint) : base;
   }
   double GetRightMax() const {
-    return cumulative_max_constraints_right_to_left
+    const double base = cumulative_max_constraints_right_to_left
         [index_max_constraints_right_to_left];
+    return (missing_dir_ > 0) ? std::min(base, missing_max_constraint) : base;
   }
   double GetLeftMin() const {
-    return cumulative_min_constraints_left_to_right
+    const double base = cumulative_min_constraints_left_to_right
         [index_min_constraints_left_to_right];
+    return (missing_dir_ < 0) ? std::max(base, missing_min_constraint) : base;
   }
   double GetLeftMax() const {
-    return cumulative_max_constraints_left_to_right
+    const double base = cumulative_max_constraints_left_to_right
         [index_max_constraints_left_to_right];
+    return (missing_dir_ < 0) ? std::min(base, missing_max_constraint) : base;
   }
 };
 
@@ -310,9 +353,13 @@ struct AdvancedFeatureConstraints : FeatureConstraint {
   bool min_constraints_to_be_recomputed = false;
   bool max_constraints_to_be_recomputed = false;
 
-  void InitCumulativeConstraints(bool REVERSE) const final {
+  void InitCumulativeConstraints(bool REVERSE, int missing_dir = 0) const final {
     cumulative_feature_constraint =
-        CumulativeFeatureConstraint(min_constraints, max_constraints, REVERSE);
+        CumulativeFeatureConstraint(min_constraints, max_constraints, REVERSE, missing_dir);
+  }
+
+  void SetMissingDirection(int missing_dir) const final {
+    cumulative_feature_constraint.SetMissingDirection(missing_dir);
   }
 
   void Update(int threshold) const final {
@@ -335,6 +382,11 @@ struct AdvancedFeatureConstraints : FeatureConstraint {
   BasicConstraint LeftToBasicConstraint() const final {
     return BasicConstraint(cumulative_feature_constraint.GetLeftMin(),
                            cumulative_feature_constraint.GetLeftMax());
+  }
+
+  BasicConstraint GetMissingConstraint() const final {
+    return BasicConstraint(min_constraints.missing_constraint,
+                           max_constraints.missing_constraint);
   }
 
   void Reset() {
@@ -384,17 +436,17 @@ class LeafConstraintsBase {
       double left_output, int split_feature, const SplitInfo& split_info,
       const std::vector<SplitInfo>& best_split_per_leaf) = 0;
 
-  virtual void GoUpToFindConstrainingLeaves(
-      int, int,
-      std::vector<int>*,
-      std::vector<uint32_t>*,
-      std::vector<bool>*,
-      FeatureMinOrMaxConstraints*, bool ,
-      uint32_t, uint32_t, uint32_t) {}
+  virtual void RecomputeFeatureConstraints(
+      int /*feature_for_constraint*/, int /*leaf_idx*/,
+      FeatureMinOrMaxConstraints* /*feature_constraint*/,
+      bool /*min_constraints_to_be_updated*/,
+      uint32_t /*last_threshold*/,
+      MissingType /*feature_missing_type*/) {}
 
   virtual void RecomputeConstraintsIfNeeded(
       LeafConstraintsBase *constraints_,
-      int feature_for_constraint, int leaf_idx, uint32_t it_end) = 0;
+      int feature_for_constraint, int leaf_idx, uint32_t it_end,
+      MissingType feature_missing_type = MissingType::None) = 0;
 
   virtual bool IsInMonotoneSubtree(int /*leaf_idx*/) const { return false; }
 
@@ -415,8 +467,39 @@ class LeafConstraintsBase {
     tree_ = tree;
   }
 
+  void SetFeatureMeta(const Dataset* train_data) {
+    if (train_data == nullptr) {
+      feature_max_non_missing_bin_.clear();
+      feature_has_empty_non_missing_.clear();
+      return;
+    }
+    const int n_feat = train_data->num_features();
+    feature_max_non_missing_bin_.assign(static_cast<size_t>(n_feat),
+                                        std::numeric_limits<uint32_t>::max());
+    feature_has_empty_non_missing_.assign(static_cast<size_t>(n_feat), false);
+    for (int f = 0; f < n_feat; ++f) {
+      const auto* mapper = train_data->FeatureBinMapper(f);
+      if (mapper != nullptr && mapper->bin_type() == BinType::NumericalBin) {
+        const uint32_t nb = static_cast<uint32_t>(train_data->FeatureNumBin(f));
+        if (mapper->missing_type() == MissingType::NaN) {
+          if (nb >= 2) {
+            feature_max_non_missing_bin_[static_cast<size_t>(f)] = nb - 2;
+          } else {
+            feature_has_empty_non_missing_[static_cast<size_t>(f)] = true;
+          }
+        } else if (nb >= 1) {
+          feature_max_non_missing_bin_[static_cast<size_t>(f)] = nb - 1;
+        } else {
+          feature_has_empty_non_missing_[static_cast<size_t>(f)] = true;
+        }
+      }
+    }
+  }
+
  protected:
   const Tree* tree_;
+  std::vector<uint32_t> feature_max_non_missing_bin_;
+  std::vector<bool> feature_has_empty_non_missing_;
 };
 
 // used by AdvancedLeafConstraints
@@ -429,36 +512,27 @@ struct AdvancedConstraintEntry : ConstraintEntry {
 
   void RecomputeConstraintsIfNeeded(LeafConstraintsBase *constraints_,
                                     int feature_for_constraint, int leaf_idx,
-                                    uint32_t it_end) final {
-    if (constraints[feature_for_constraint]
-            .FeatureMinConstraintsToBeUpdated() ||
-        constraints[feature_for_constraint]
-            .FeatureMaxConstraintsToBeUpdated()) {
-      FeatureMinOrMaxConstraints &constraints_to_be_updated =
-          constraints[feature_for_constraint].FeatureMinConstraintsToBeUpdated()
-              ? constraints[feature_for_constraint].GetMinConstraints()
-              : constraints[feature_for_constraint].GetMaxConstraints();
-
-      constraints_to_be_updated.Reset(
-          constraints[feature_for_constraint].FeatureMinConstraintsToBeUpdated()
-              ? -std::numeric_limits<double>::max()
-              : std::numeric_limits<double>::max());
-
-      std::vector<int> features_of_splits_going_up_from_original_leaf =
-          std::vector<int>();
-      std::vector<uint32_t> thresholds_of_splits_going_up_from_original_leaf =
-          std::vector<uint32_t>();
-      std::vector<bool> was_original_leaf_right_child_of_split =
-          std::vector<bool>();
-      constraints_->GoUpToFindConstrainingLeaves(
-          feature_for_constraint, leaf_idx,
-          &features_of_splits_going_up_from_original_leaf,
-          &thresholds_of_splits_going_up_from_original_leaf,
-          &was_original_leaf_right_child_of_split, &constraints_to_be_updated,
-          constraints[feature_for_constraint]
-              .FeatureMinConstraintsToBeUpdated(),
-          0, it_end, it_end);
-      constraints[feature_for_constraint].ResetUpdates();
+                                    uint32_t it_end,
+                                    MissingType feature_missing_type = MissingType::None) final {
+    auto& fc = constraints[feature_for_constraint];
+    const bool update_min = fc.FeatureMinConstraintsToBeUpdated();
+    const bool update_max = fc.FeatureMaxConstraintsToBeUpdated();
+    if (update_min) {
+      FeatureMinOrMaxConstraints& min_c = fc.GetMinConstraints();
+      min_c.Reset(-std::numeric_limits<double>::max());
+      constraints_->RecomputeFeatureConstraints(
+          feature_for_constraint, leaf_idx, &min_c, /*min_constraints_to_be_updated=*/true,
+          it_end, feature_missing_type);
+    }
+    if (update_max) {
+      FeatureMinOrMaxConstraints& max_c = fc.GetMaxConstraints();
+      max_c.Reset(std::numeric_limits<double>::max());
+      constraints_->RecomputeFeatureConstraints(
+          feature_for_constraint, leaf_idx, &max_c, /*min_constraints_to_be_updated=*/false,
+          it_end, feature_missing_type);
+    }
+    if (update_min || update_max) {
+      fc.ResetUpdates();
     }
   }
 
@@ -524,8 +598,10 @@ class BasicLeafConstraints : public LeafConstraintsBase {
 
   void RecomputeConstraintsIfNeeded(
       LeafConstraintsBase* constraints_,
-      int feature_for_constraint, int leaf_idx, uint32_t it_end) override {
-    entries_[~leaf_idx]->RecomputeConstraintsIfNeeded(constraints_, feature_for_constraint, leaf_idx, it_end);
+      int feature_for_constraint, int leaf_idx, uint32_t it_end,
+      MissingType feature_missing_type = MissingType::None) override {
+    entries_[~leaf_idx]->RecomputeConstraintsIfNeeded(
+        constraints_, feature_for_constraint, leaf_idx, it_end, feature_missing_type);
   }
 
   void BeforeSplit(int, int, int8_t) override {}
@@ -608,6 +684,171 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
     }
   }
 
+  struct PathFeatureDomain {
+    int inner_feature = -1;
+    uint32_t min_bin = 0;
+    uint32_t max_bin = std::numeric_limits<uint32_t>::max();
+    bool has_missing_type = false;
+    bool can_be_missing = false;
+  };
+
+  struct SeenUpSides {
+    int inner_feature = -1;
+    bool seen_left_side = false;
+    bool seen_right_side = false;
+  };
+
+  PathFeatureDomain FullDomainForFeature(int inner_feature,
+                                         bool has_missing_type) const {
+    PathFeatureDomain d;
+    d.inner_feature = inner_feature;
+    d.has_missing_type = has_missing_type;
+    d.can_be_missing = has_missing_type;
+    if (inner_feature >= 0 &&
+        static_cast<size_t>(inner_feature) < feature_max_non_missing_bin_.size()) {
+      if (feature_has_empty_non_missing_[static_cast<size_t>(inner_feature)]) {
+        d.min_bin = 1;
+        d.max_bin = 0;
+      } else {
+        d.min_bin = 0;
+        d.max_bin = feature_max_non_missing_bin_[static_cast<size_t>(inner_feature)];
+      }
+    } else {
+      d.min_bin = 0;
+      d.max_bin = std::numeric_limits<uint32_t>::max();
+    }
+    return d;
+  }
+
+  static PathFeatureDomain IntersectBranch(const PathFeatureDomain& d,
+                                           uint32_t threshold,
+                                           bool is_right_child,
+                                           bool has_missing_type,
+                                           bool default_left) {
+    PathFeatureDomain out = d;
+    if (is_right_child) {
+      if (threshold == std::numeric_limits<uint32_t>::max()) {
+        out.min_bin = std::numeric_limits<uint32_t>::max();
+        out.max_bin = 0;
+      } else {
+        out.min_bin = std::max(out.min_bin, threshold + 1);
+      }
+    } else {
+      out.max_bin = std::min(out.max_bin, threshold);
+    }
+    if (has_missing_type) {
+      if (!out.has_missing_type) {
+        out.has_missing_type = true;
+        out.can_be_missing = true;
+      }
+      const bool branch_accepts_missing = is_right_child ? !default_left : default_left;
+      out.can_be_missing = out.can_be_missing && branch_accepts_missing;
+    }
+    return out;
+  }
+
+  static bool DomainsOverlap(const PathFeatureDomain& a, const PathFeatureDomain& b) {
+    const bool non_missing_overlap =
+        (a.min_bin <= a.max_bin) && (b.min_bin <= b.max_bin) &&
+        (std::max(a.min_bin, b.min_bin) <= std::min(a.max_bin, b.max_bin));
+    if (non_missing_overlap) {
+      return true;
+    }
+    return a.has_missing_type && b.has_missing_type && a.can_be_missing && b.can_be_missing;
+  }
+
+  static const PathFeatureDomain* FindDomain(const std::vector<PathFeatureDomain>& domains,
+                                             int inner_feature) {
+    for (const auto& d : domains) {
+      if (d.inner_feature == inner_feature) {
+        return &d;
+      }
+    }
+    return nullptr;
+  }
+
+  static void RecordSeenSide(std::vector<SeenUpSides>* seen,
+                             int inner_feature,
+                             bool is_right_child) {
+    for (auto& s : *seen) {
+      if (s.inner_feature == inner_feature) {
+        if (is_right_child) {
+          s.seen_right_side = true;
+        } else {
+          s.seen_left_side = true;
+        }
+        return;
+      }
+    }
+    SeenUpSides entry;
+    entry.inner_feature = inner_feature;
+    entry.seen_left_side = !is_right_child;
+    entry.seen_right_side = is_right_child;
+    seen->push_back(entry);
+  }
+
+  // Compute the exact root-to-node domain for every numerical feature split on the path
+  // from the root to node_idx (node_idx < 0 denotes leaf ~node_idx, >= 0 internal node).
+  // Because any split above an LCA v restricts both children of v identically (A & B_u) & (A & B_w) = (A & B_u) & B_w,
+  // intersecting against global_domains automatically enforces all interval and missing-routing
+  // restrictions above v as well as between v and node_idx.
+  void ComputeGlobalDomains(int node_idx, std::vector<PathFeatureDomain>* out) const {
+    out->clear();
+    int cur = node_idx;
+    int parent_idx = (cur < 0) ? tree_->leaf_parent(~cur) : node_parent_[cur];
+    while (parent_idx != -1) {
+      if (tree_->IsNumericalSplit(parent_idx)) {
+        const int inner_f = tree_->split_feature_inner(parent_idx);
+        const bool is_right = (tree_->right_child(parent_idx) == cur);
+        const uint32_t thr = tree_->threshold_in_bin(parent_idx);
+        const int8_t dt = tree_->decision_type(parent_idx);
+        const bool node_has_miss = (Tree::GetMissingType(dt) != MissingType::None);
+        const bool def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+        bool found = false;
+        for (auto& d : *out) {
+          if (d.inner_feature == inner_f) {
+            d = IntersectBranch(d, thr, is_right, node_has_miss, def_left);
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          PathFeatureDomain fresh = FullDomainForFeature(inner_f, node_has_miss);
+          out->push_back(IntersectBranch(fresh, thr, is_right, node_has_miss, def_left));
+        }
+      }
+      cur = parent_idx;
+      parent_idx = node_parent_[cur];
+    }
+  }
+
+  // Check whether descending into the opposite child of an ancestor split on inner_feature
+  // can be skipped via transitivity. When missing values follow default_left, an intervening
+  // split on the same feature can have an empty non-missing interval (e.g. a NaN-only split),
+  // breaking transitivity, so we never skip when missing_type != MissingType::None.
+  static bool OppositeChildShouldBeUpdated(
+      bool is_split_numerical,
+      bool has_missing_type,
+      const std::vector<SeenUpSides>& seen_below,
+      int inner_feature,
+      bool is_in_right_child) {
+    if (!is_split_numerical) {
+      return false;
+    }
+    if (has_missing_type) {
+      return true;
+    }
+    for (const auto& s : seen_below) {
+      if (s.inner_feature == inner_feature) {
+        if (is_in_right_child ? s.seen_right_side : s.seen_left_side) {
+          return false;
+        }
+        break;
+      }
+    }
+    return true;
+  }
+
   std::vector<int> Update(bool is_numerical_split, int leaf,
                           int new_leaf, int8_t monotone_type,
                           double right_output, double left_output,
@@ -618,66 +859,57 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
       UpdateConstraintsWithOutputs(is_numerical_split, leaf, new_leaf,
                                    monotone_type, right_output, left_output);
 
-      // Initialize variables to store information while going up the tree
-      int depth = tree_->leaf_depth(new_leaf) - 1;
+      const int split_node = tree_->leaf_parent(new_leaf);
+      const int depth = tree_->leaf_depth(new_leaf) - 1;
 
-      std::vector<int> features_of_splits_going_up_from_original_leaf;
-      std::vector<uint32_t> thresholds_of_splits_going_up_from_original_leaf;
-      std::vector<bool> was_original_leaf_right_child_of_split;
+      std::vector<PathFeatureDomain> global_domains;
+      global_domains.reserve(static_cast<size_t>(std::max(0, depth)));
+      ComputeGlobalDomains(split_node, &global_domains);
 
-      features_of_splits_going_up_from_original_leaf.reserve(depth);
-      thresholds_of_splits_going_up_from_original_leaf.reserve(depth);
-      was_original_leaf_right_child_of_split.reserve(depth);
+      PathFeatureDomain split_left_dom;
+      PathFeatureDomain split_right_dom;
+      bool split_has_miss = false;
+      if (is_numerical_split) {
+        const int8_t dt = tree_->decision_type(split_node);
+        split_has_miss = (Tree::GetMissingType(dt) != MissingType::None);
+        const bool split_def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+        const uint32_t split_thr = tree_->threshold_in_bin(split_node);
+        const PathFeatureDomain* existing = FindDomain(global_domains, split_feature);
+        const PathFeatureDomain base_dom =
+            (existing != nullptr) ? *existing : FullDomainForFeature(split_feature, split_has_miss);
+        split_left_dom = IntersectBranch(base_dom, split_thr, false, split_has_miss, split_def_left);
+        split_right_dom = IntersectBranch(base_dom, split_thr, true, split_has_miss, split_def_left);
+      }
 
-      GoUpToFindLeavesToUpdate(tree_->leaf_parent(new_leaf),
-                               &features_of_splits_going_up_from_original_leaf,
-                               &thresholds_of_splits_going_up_from_original_leaf,
-                               &was_original_leaf_right_child_of_split,
-                               split_feature, split_info, split_info.threshold,
+      std::vector<SeenUpSides> seen_below;
+      seen_below.reserve(static_cast<size_t>(std::max(0, depth)));
+
+      GoUpToFindLeavesToUpdate(split_node,
+                               global_domains,
+                               &seen_below,
+                               is_numerical_split,
+                               split_feature,
+                               split_has_miss,
+                               split_left_dom,
+                               split_right_dom,
+                               split_info,
                                best_split_per_leaf);
     }
     return leaves_to_update_;
-  }
-
-  bool OppositeChildShouldBeUpdated(
-      bool is_split_numerical,
-      const std::vector<int>& features_of_splits_going_up_from_original_leaf,
-      int inner_feature,
-      const std::vector<bool>& was_original_leaf_right_child_of_split,
-      bool is_in_right_child) {
-    // if the split is categorical, it is not handled by this optimisation,
-    // so the code will have to go down in the other child subtree to see if
-    // there are leaves to update
-    // even though it may sometimes be unnecessary
-    if (is_split_numerical) {
-      // only branches containing leaves that are contiguous to the original
-      // leaf need to be updated
-      // therefore, for the same feature, there is no use going down from the
-      // second time going up on the right (or on the left)
-      for (size_t split_idx = 0;
-           split_idx < features_of_splits_going_up_from_original_leaf.size();
-           ++split_idx) {
-        if (features_of_splits_going_up_from_original_leaf[split_idx] ==
-                inner_feature &&
-            (was_original_leaf_right_child_of_split[split_idx] ==
-             is_in_right_child)) {
-          return false;
-        }
-      }
-      return true;
-    } else {
-      return false;
-    }
   }
 
   // Recursive function that goes up the tree, and then down to find leaves that
   // have constraints to be updated
   void GoUpToFindLeavesToUpdate(
       int node_idx,
-      std::vector<int>* features_of_splits_going_up_from_original_leaf,
-      std::vector<uint32_t>* thresholds_of_splits_going_up_from_original_leaf,
-      std::vector<bool>* was_original_leaf_right_child_of_split,
-      int split_feature, const SplitInfo& split_info, uint32_t split_threshold,
+      const std::vector<PathFeatureDomain>& global_domains,
+      std::vector<SeenUpSides>* seen_below,
+      bool is_new_split_numerical,
+      int split_feature,
+      bool split_has_miss,
+      const PathFeatureDomain& split_left_dom,
+      const PathFeatureDomain& split_right_dom,
+      const SplitInfo& split_info,
       const std::vector<SplitInfo>& best_split_per_leaf) {
 #ifdef DEBUG
     CHECK_GE(node_idx, 0);
@@ -691,71 +923,104 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
       int8_t monotone_type = config_->monotone_constraints[feature];
       bool is_in_right_child = tree_->right_child(parent_idx) == node_idx;
       bool is_split_numerical = tree_->IsNumericalSplit(parent_idx);
+      const int8_t dt = tree_->decision_type(parent_idx);
+      const bool has_miss = is_split_numerical && (Tree::GetMissingType(dt) != MissingType::None);
 
-      // this is just an optimisation not to waste time going down in subtrees
-      // where there won't be any leaf to update
       bool opposite_child_should_be_updated = OppositeChildShouldBeUpdated(
-          is_split_numerical, *features_of_splits_going_up_from_original_leaf,
-          inner_feature, *was_original_leaf_right_child_of_split,
-          is_in_right_child);
+          is_split_numerical, has_miss, *seen_below, inner_feature, is_in_right_child);
 
-      if (opposite_child_should_be_updated) {
-        // if there is no monotone constraint on a split,
-        // then there is no relationship between its left and right leaves' values
-        if (monotone_type != 0) {
-          // these variables correspond to the current split we encounter going
-          // up the tree
-          int left_child_idx = tree_->left_child(parent_idx);
-          int right_child_idx = tree_->right_child(parent_idx);
-          bool left_child_is_curr_idx = (left_child_idx == node_idx);
-          int opposite_child_idx =
-              (left_child_is_curr_idx) ? right_child_idx : left_child_idx;
-          bool update_max_constraints_in_opposite_child_leaves =
-              (monotone_type < 0) ? left_child_is_curr_idx
-                                  : !left_child_is_curr_idx;
+      if (opposite_child_should_be_updated && monotone_type != 0) {
+        int left_child_idx = tree_->left_child(parent_idx);
+        int right_child_idx = tree_->right_child(parent_idx);
+        bool left_child_is_curr_idx = (left_child_idx == node_idx);
+        int opposite_child_idx =
+            (left_child_is_curr_idx) ? right_child_idx : left_child_idx;
+        bool update_max_constraints_in_opposite_child_leaves =
+            (monotone_type < 0) ? left_child_is_curr_idx
+                                : !left_child_is_curr_idx;
 
-          // the opposite child needs to be updated
-          // so the code needs to go down in the the opposite child
-          // to see which leaves' constraints need to be updated
-          GoDownToFindLeavesToUpdate(
-              opposite_child_idx,
-              *features_of_splits_going_up_from_original_leaf,
-              *thresholds_of_splits_going_up_from_original_leaf,
-              *was_original_leaf_right_child_of_split,
-              update_max_constraints_in_opposite_child_leaves, split_feature,
-              split_info, true, true, split_threshold, best_split_per_leaf);
-        }
+        std::vector<PathFeatureDomain> down_domains;
+        down_domains.reserve(global_domains.size() + 1);
+        PathFeatureDomain down_split_dom = FullDomainForFeature(split_feature, split_has_miss);
 
-        // if opposite_child_should_be_updated, then it means the path to come up there was relevant,
-        // i.e. that it will be helpful going down to determine which leaf
-        // is actually contiguous to the original 2 leaves and should be updated
-        // so the variables associated with the split need to be recorded
-        was_original_leaf_right_child_of_split->push_back(
-            tree_->right_child(parent_idx) == node_idx);
-        thresholds_of_splits_going_up_from_original_leaf->push_back(
-            tree_->threshold_in_bin(parent_idx));
-        features_of_splits_going_up_from_original_leaf->push_back(
-            tree_->split_feature_inner(parent_idx));
+        GoDownToFindLeavesToUpdate(
+            opposite_child_idx,
+            inner_feature,
+            global_domains,
+            &down_domains,
+            update_max_constraints_in_opposite_child_leaves,
+            is_new_split_numerical,
+            split_feature,
+            split_left_dom,
+            split_right_dom,
+            down_split_dom,
+            split_info,
+            best_split_per_leaf);
+      }
+
+      if (is_split_numerical) {
+        RecordSeenSide(seen_below, inner_feature, is_in_right_child);
       }
 
       // since current node is not the root, keep going up
       GoUpToFindLeavesToUpdate(
-          parent_idx, features_of_splits_going_up_from_original_leaf,
-          thresholds_of_splits_going_up_from_original_leaf,
-          was_original_leaf_right_child_of_split, split_feature, split_info,
-          split_threshold, best_split_per_leaf);
+          parent_idx, global_domains, seen_below, is_new_split_numerical, split_feature,
+          split_has_miss, split_left_dom, split_right_dom, split_info,
+          best_split_per_leaf);
     }
+  }
+
+  std::pair<bool, bool> ShouldKeepGoingLeftRight(
+      int node_idx,
+      int root_monotone_feature,
+      const std::vector<PathFeatureDomain>& global_domains,
+      const std::vector<PathFeatureDomain>& down_domains) const {
+    if (!tree_->IsNumericalSplit(node_idx)) {
+      return std::pair<bool, bool>(true, true);
+    }
+    const int inner_feature = tree_->split_feature_inner(node_idx);
+    // Never prune on the LCA's constrained feature itself: the compared inputs
+    // have different values on root_monotone_feature (x_c < x'_c).
+    if (inner_feature == root_monotone_feature) {
+      return std::pair<bool, bool>(true, true);
+    }
+    const PathFeatureDomain* up_dom = FindDomain(global_domains, inner_feature);
+    if (up_dom == nullptr) {
+      return std::pair<bool, bool>(true, true);
+    }
+    const uint32_t threshold = tree_->threshold_in_bin(node_idx);
+    const int8_t dt = tree_->decision_type(node_idx);
+    const bool has_miss = (Tree::GetMissingType(dt) != MissingType::None);
+    const bool def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+
+    const PathFeatureDomain* existing_down = FindDomain(down_domains, inner_feature);
+    const PathFeatureDomain cur_down =
+        (existing_down != nullptr)
+            ? *existing_down
+            : FullDomainForFeature(inner_feature, has_miss);
+
+    const PathFeatureDomain left_down =
+        IntersectBranch(cur_down, threshold, false, has_miss, def_left);
+    const PathFeatureDomain right_down =
+        IntersectBranch(cur_down, threshold, true, has_miss, def_left);
+
+    return std::pair<bool, bool>(
+        DomainsOverlap(*up_dom, left_down),
+        DomainsOverlap(*up_dom, right_down));
   }
 
   void GoDownToFindLeavesToUpdate(
       int node_idx,
-      const std::vector<int>& features_of_splits_going_up_from_original_leaf,
-      const std::vector<uint32_t>&
-          thresholds_of_splits_going_up_from_original_leaf,
-      const std::vector<bool>& was_original_leaf_right_child_of_split,
-      bool update_max_constraints, int split_feature,
-      const SplitInfo& split_info, bool use_left_leaf, bool use_right_leaf,
-      uint32_t split_threshold,
+      int root_monotone_feature,
+      const std::vector<PathFeatureDomain>& global_domains,
+      std::vector<PathFeatureDomain>* down_domains,
+      bool update_max_constraints,
+      bool is_new_split_numerical,
+      int split_feature,
+      const PathFeatureDomain& split_left_dom,
+      const PathFeatureDomain& split_right_dom,
+      const PathFeatureDomain& down_split_dom,
+      const SplitInfo& split_info,
       const std::vector<SplitInfo>& best_split_per_leaf) {
     // if leaf
     if (node_idx < 0) {
@@ -767,12 +1032,18 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
         return;
       }
 
+      bool use_left_leaf = true;
+      bool use_right_leaf = true;
+      if (is_new_split_numerical && split_feature != root_monotone_feature) {
+        use_left_leaf = DomainsOverlap(split_left_dom, down_split_dom);
+        use_right_leaf = DomainsOverlap(split_right_dom, down_split_dom);
+        if (!use_left_leaf && !use_right_leaf) {
+          return;
+        }
+      }
+
       std::pair<double, double> min_max_constraints;
       bool something_changed = false;
-      // if the current leaf is contiguous with both the new right leaf and the new left leaf
-      // then it may need to be greater than the max of the 2 or smaller than the min of the 2
-      // otherwise, if the current leaf is contiguous with only one of the 2 new leaves,
-      // then it may need to be greater or smaller than it
       if (use_right_leaf && use_left_leaf) {
         min_max_constraints =
             std::minmax(split_info.right_output, split_info.left_output);
@@ -791,8 +1062,6 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
         CHECK_LE(min_max_constraints.second, tree_->LeafOutput(leaf_idx));
       }
 #endif
-      // depending on which split made the current leaf and the original leaves contiguous,
-      // either the min constraint or the max constraint of the current leaf need to be updated
       if (!update_max_constraints) {
         something_changed = entries_[leaf_idx]->UpdateMinAndReturnBoolIfChanged(
             min_max_constraints.second);
@@ -800,101 +1069,84 @@ class IntermediateLeafConstraints : public BasicLeafConstraints {
         something_changed = entries_[leaf_idx]->UpdateMaxAndReturnBoolIfChanged(
             min_max_constraints.first);
       }
-      // If constraints were not updated, then there is no need to update the leaf
       if (!something_changed) {
         return;
       }
       leaves_to_update_.push_back(leaf_idx);
 
     } else {  // if node
-      // check if the children are contiguous with the original leaf
       std::pair<bool, bool> keep_going_left_right = ShouldKeepGoingLeftRight(
-          node_idx, features_of_splits_going_up_from_original_leaf,
-          thresholds_of_splits_going_up_from_original_leaf,
-          was_original_leaf_right_child_of_split);
-      int inner_feature = tree_->split_feature_inner(node_idx);
-      uint32_t threshold = tree_->threshold_in_bin(node_idx);
-      bool is_split_numerical = tree_->IsNumericalSplit(node_idx);
-      bool use_left_leaf_for_update_right = true;
-      bool use_right_leaf_for_update_left = true;
-      // if the split is on the same feature (categorical variables not supported)
-      // then depending on the threshold,
-      // the current left child may not be contiguous with the original right leaf,
-      // or the current right child may not be contiguous with the original left leaf
-      if (is_split_numerical && inner_feature == split_feature) {
-        if (threshold >= split_threshold) {
-          use_left_leaf_for_update_right = false;
+          node_idx, root_monotone_feature, global_domains, *down_domains);
+      const bool is_split_numerical = tree_->IsNumericalSplit(node_idx);
+      const int inner_feature = tree_->split_feature_inner(node_idx);
+      const uint32_t threshold = tree_->threshold_in_bin(node_idx);
+      const int8_t dt = tree_->decision_type(node_idx);
+      const bool has_miss = is_split_numerical && (Tree::GetMissingType(dt) != MissingType::None);
+      const bool def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+
+      const bool track_in_down =
+          is_split_numerical && inner_feature != root_monotone_feature &&
+          FindDomain(global_domains, inner_feature) != nullptr;
+      const bool track_split_feat =
+          is_new_split_numerical && is_split_numerical &&
+          inner_feature == split_feature && split_feature != root_monotone_feature;
+
+      // Save/restore any mutated entry in down_domains to avoid heap copies during DFS.
+      size_t saved_idx = down_domains->size();
+      PathFeatureDomain saved_dom;
+      bool had_existing = false;
+      if (track_in_down) {
+        for (size_t i = 0; i < down_domains->size(); ++i) {
+          if ((*down_domains)[i].inner_feature == inner_feature) {
+            saved_idx = i;
+            saved_dom = (*down_domains)[i];
+            had_existing = true;
+            break;
+          }
         }
-        if (threshold <= split_threshold) {
-          use_right_leaf_for_update_left = false;
+        if (!had_existing) {
+          saved_dom = FullDomainForFeature(inner_feature, has_miss);
+          down_domains->push_back(saved_dom);
         }
       }
 
-      // go down left
       if (keep_going_left_right.first) {
+        if (track_in_down) {
+          (*down_domains)[saved_idx] = IntersectBranch(saved_dom, threshold, false, has_miss, def_left);
+        }
+        const PathFeatureDomain next_split_dom =
+            track_split_feat
+                ? IntersectBranch(down_split_dom, threshold, false, has_miss, def_left)
+                : down_split_dom;
         GoDownToFindLeavesToUpdate(
-            tree_->left_child(node_idx),
-            features_of_splits_going_up_from_original_leaf,
-            thresholds_of_splits_going_up_from_original_leaf,
-            was_original_leaf_right_child_of_split, update_max_constraints,
-            split_feature, split_info, use_left_leaf,
-            use_right_leaf_for_update_left && use_right_leaf, split_threshold,
-            best_split_per_leaf);
+            tree_->left_child(node_idx), root_monotone_feature, global_domains,
+            down_domains, update_max_constraints, is_new_split_numerical,
+            split_feature, split_left_dom, split_right_dom, next_split_dom,
+            split_info, best_split_per_leaf);
       }
-      // go down right
       if (keep_going_left_right.second) {
+        if (track_in_down) {
+          (*down_domains)[saved_idx] = IntersectBranch(saved_dom, threshold, true, has_miss, def_left);
+        }
+        const PathFeatureDomain next_split_dom =
+            track_split_feat
+                ? IntersectBranch(down_split_dom, threshold, true, has_miss, def_left)
+                : down_split_dom;
         GoDownToFindLeavesToUpdate(
-            tree_->right_child(node_idx),
-            features_of_splits_going_up_from_original_leaf,
-            thresholds_of_splits_going_up_from_original_leaf,
-            was_original_leaf_right_child_of_split, update_max_constraints,
-            split_feature, split_info,
-            use_left_leaf_for_update_right && use_left_leaf, use_right_leaf,
-            split_threshold, best_split_per_leaf);
+            tree_->right_child(node_idx), root_monotone_feature, global_domains,
+            down_domains, update_max_constraints, is_new_split_numerical,
+            split_feature, split_left_dom, split_right_dom, next_split_dom,
+            split_info, best_split_per_leaf);
       }
-    }
-  }
 
-  std::pair<bool, bool> ShouldKeepGoingLeftRight(
-      int node_idx,
-      const std::vector<int>& features_of_splits_going_up_from_original_leaf,
-      const std::vector<uint32_t>&
-          thresholds_of_splits_going_up_from_original_leaf,
-      const std::vector<bool>& was_original_leaf_right_child_of_split) {
-    int inner_feature = tree_->split_feature_inner(node_idx);
-    uint32_t threshold = tree_->threshold_in_bin(node_idx);
-    bool is_split_numerical = tree_->IsNumericalSplit(node_idx);
-
-    bool keep_going_right = true;
-    bool keep_going_left = true;
-    // left and right nodes are checked to find out if they are contiguous with
-    // the original leaves if so the algorithm should keep going down these nodes
-    // to update constraints
-    if (is_split_numerical) {
-      for (size_t i = 0;
-           i < features_of_splits_going_up_from_original_leaf.size(); ++i) {
-        if (features_of_splits_going_up_from_original_leaf[i] ==
-            inner_feature) {
-          if (threshold >=
-                  thresholds_of_splits_going_up_from_original_leaf[i] &&
-              !was_original_leaf_right_child_of_split[i]) {
-            keep_going_right = false;
-            if (!keep_going_left) {
-              break;
-            }
-          }
-          if (threshold <=
-                  thresholds_of_splits_going_up_from_original_leaf[i] &&
-              was_original_leaf_right_child_of_split[i]) {
-            keep_going_left = false;
-            if (!keep_going_right) {
-              break;
-            }
-          }
+      if (track_in_down) {
+        if (had_existing) {
+          (*down_domains)[saved_idx] = saved_dom;
+        } else {
+          down_domains->pop_back();
         }
       }
     }
-    return std::pair<bool, bool>(keep_going_left, keep_going_right);
   }
 
  protected:
@@ -1051,173 +1303,232 @@ class AdvancedLeafConstraints : public IntermediateLeafConstraints {
   // this function goes down in a subtree to find the
   // constraints that would apply on the original leaf
   void GoDownToFindConstrainingLeaves(
-      int feature_for_constraint, int root_monotone_feature, int node_idx,
-      bool min_constraints_to_be_updated, uint32_t it_start, uint32_t it_end,
-      const std::vector<int> &features_of_splits_going_up_from_original_leaf,
-      const std::vector<uint32_t> &
-          thresholds_of_splits_going_up_from_original_leaf,
-      const std::vector<bool> &was_original_leaf_right_child_of_split,
-      FeatureMinOrMaxConstraints* feature_constraint, uint32_t last_threshold) {
-    double extremum;
-    // if leaf, then constraints need to be updated according to its value
+      int feature_for_constraint,
+      int root_monotone_feature,
+      int node_idx,
+      bool min_constraints_to_be_updated,
+      const PathFeatureDomain& u_target_domain,
+      const PathFeatureDomain& w_target_domain,
+      const std::vector<PathFeatureDomain>& global_domains,
+      std::vector<PathFeatureDomain>* down_domains,
+      FeatureMinOrMaxConstraints* feature_constraint,
+      uint32_t last_threshold,
+      bool target_is_nan_missing) {
     if (node_idx < 0) {
-      extremum = tree_->LeafOutput(~node_idx);
-#ifdef DEBUG
-      CHECK(it_start < it_end);
-#endif
-      UpdateConstraints(feature_constraint, extremum, it_start, it_end,
-                        min_constraints_to_be_updated, last_threshold);
-    } else {  // if node, keep going down the tree
-      // check if the children are contiguous to the original leaf and therefore
-      // potentially constraining
-      std::pair<bool, bool> keep_going_left_right = ShouldKeepGoingLeftRight(
-          node_idx, features_of_splits_going_up_from_original_leaf,
-          thresholds_of_splits_going_up_from_original_leaf,
-          was_original_leaf_right_child_of_split);
-      int inner_feature = tree_->split_feature_inner(node_idx);
-      int feature = tree_->split_feature(node_idx);
-      uint32_t threshold = tree_->threshold_in_bin(node_idx);
-
-      bool split_feature_is_inner_feature =
-          (inner_feature == feature_for_constraint);
-      bool split_feature_is_monotone_feature =
-          (root_monotone_feature == feature_for_constraint);
-      // make sure that both children contain values that could
-      // potentially help determine the true constraints for the original leaf
-      std::pair<bool, bool> left_right_contain_relevant_information =
-          LeftRightContainsRelevantInformation(
-              min_constraints_to_be_updated, feature,
-              split_feature_is_inner_feature &&
-                  !split_feature_is_monotone_feature);
-      // if both children are contiguous to the original leaf
-      // but one contains values greater than the other
-      // then no need to go down in both
-      if (keep_going_left_right.first &&
-          (left_right_contain_relevant_information.first ||
-           !keep_going_left_right.second)) {
-        // update thresholds based on going left
-        uint32_t new_it_end = split_feature_is_inner_feature
-                                  ? std::min(threshold + 1, it_end)
-                                  : it_end;
-        GoDownToFindConstrainingLeaves(
-            feature_for_constraint, root_monotone_feature,
-            tree_->left_child(node_idx), min_constraints_to_be_updated,
-            it_start, new_it_end,
-            features_of_splits_going_up_from_original_leaf,
-            thresholds_of_splits_going_up_from_original_leaf,
-            was_original_leaf_right_child_of_split, feature_constraint,
-            last_threshold);
+      const double extremum = tree_->LeafOutput(~node_idx);
+      if (feature_for_constraint == root_monotone_feature) {
+        // Every value reaching this constraining leaf is strictly ordered against
+        // every value reaching the target leaf along root_monotone_feature, so
+        // the constraint applies uniformly to all bins and missing values.
+        if (last_threshold > 0) {
+          UpdateConstraints(feature_constraint, extremum, 0, last_threshold,
+                            min_constraints_to_be_updated, last_threshold);
+        }
+        feature_constraint->UpdateMissing(extremum, min_constraints_to_be_updated);
+      } else {
+        const bool updates_missing =
+            u_target_domain.has_missing_type && u_target_domain.can_be_missing &&
+            w_target_domain.has_missing_type && w_target_domain.can_be_missing;
+        if (u_target_domain.min_bin <= u_target_domain.max_bin &&
+            w_target_domain.min_bin <= w_target_domain.max_bin) {
+          const uint32_t lo = std::max(u_target_domain.min_bin, w_target_domain.min_bin);
+          const uint32_t hi = std::min(u_target_domain.max_bin, w_target_domain.max_bin);
+          if (lo <= hi && hi < last_threshold) {
+            uint32_t end_excl = hi + 1;
+            // Preserve the constant-bound fast path for NaN-bearing features when
+            // the excluded NaN bin (last_threshold - 1) carries the same bound
+            // (because missing values are also constrained, or cannot reach u).
+            if (target_is_nan_missing && end_excl + 1 == last_threshold &&
+                (updates_missing || !u_target_domain.can_be_missing)) {
+              end_excl = last_threshold;
+            }
+            UpdateConstraints(feature_constraint, extremum, lo, end_excl,
+                              min_constraints_to_be_updated, last_threshold);
+          }
+        }
+        if (updates_missing) {
+          feature_constraint->UpdateMissing(extremum, min_constraints_to_be_updated);
+        }
       }
-      if (keep_going_left_right.second &&
-          (left_right_contain_relevant_information.second ||
-           !keep_going_left_right.first)) {
-        // update thresholds based on going right
-        uint32_t new_it_start = split_feature_is_inner_feature
-                                    ? std::max(threshold + 1, it_start)
-                                    : it_start;
-        GoDownToFindConstrainingLeaves(
-            feature_for_constraint, root_monotone_feature,
-            tree_->right_child(node_idx), min_constraints_to_be_updated,
-            new_it_start, it_end,
-            features_of_splits_going_up_from_original_leaf,
-            thresholds_of_splits_going_up_from_original_leaf,
-            was_original_leaf_right_child_of_split, feature_constraint,
-            last_threshold);
+      return;
+    }
+
+    std::pair<bool, bool> keep_going_left_right = ShouldKeepGoingLeftRight(
+        node_idx, root_monotone_feature, global_domains, *down_domains);
+    const bool is_split_numerical = tree_->IsNumericalSplit(node_idx);
+    const int inner_feature = tree_->split_feature_inner(node_idx);
+    const int feature = tree_->split_feature(node_idx);
+    const uint32_t threshold = tree_->threshold_in_bin(node_idx);
+    const int8_t dt = tree_->decision_type(node_idx);
+    const bool has_miss = is_split_numerical && (Tree::GetMissingType(dt) != MissingType::None);
+    const bool def_left = Tree::GetDecisionType(dt, kDefaultLeftMask);
+
+    const bool split_feature_is_inner_feature =
+        is_split_numerical && (inner_feature == feature_for_constraint);
+    const bool split_feature_is_monotone_feature =
+        (root_monotone_feature == feature_for_constraint);
+    const bool track_target_domain =
+        split_feature_is_inner_feature && !split_feature_is_monotone_feature;
+
+    // Only apply the monotone dominance skip on numerical splits without special
+    // missing-value routing; when missing values follow default_left, visit both
+    // overlapping children so missing-routed leaves are never dropped.
+    std::pair<bool, bool> left_right_contain_relevant_information(true, true);
+    if (is_split_numerical && !has_miss) {
+      left_right_contain_relevant_information = LeftRightContainsRelevantInformation(
+          min_constraints_to_be_updated, feature, track_target_domain);
+    }
+
+    PathFeatureDomain left_target_dom = w_target_domain;
+    PathFeatureDomain right_target_dom = w_target_domain;
+    if (track_target_domain) {
+      left_target_dom = IntersectBranch(w_target_domain, threshold, false, has_miss, def_left);
+      right_target_dom = IntersectBranch(w_target_domain, threshold, true, has_miss, def_left);
+      if (!DomainsOverlap(u_target_domain, left_target_dom)) {
+        keep_going_left_right.first = false;
+      }
+      if (!DomainsOverlap(u_target_domain, right_target_dom)) {
+        keep_going_left_right.second = false;
+      }
+    }
+
+    const bool track_in_down =
+        is_split_numerical && inner_feature != root_monotone_feature &&
+        FindDomain(global_domains, inner_feature) != nullptr;
+    size_t saved_idx = down_domains->size();
+    PathFeatureDomain saved_dom;
+    bool had_existing = false;
+    if (track_in_down) {
+      for (size_t i = 0; i < down_domains->size(); ++i) {
+        if ((*down_domains)[i].inner_feature == inner_feature) {
+          saved_idx = i;
+          saved_dom = (*down_domains)[i];
+          had_existing = true;
+          break;
+        }
+      }
+      if (!had_existing) {
+        saved_dom = FullDomainForFeature(inner_feature, has_miss);
+        down_domains->push_back(saved_dom);
+      }
+    }
+
+    if (keep_going_left_right.first &&
+        (left_right_contain_relevant_information.first ||
+         !keep_going_left_right.second)) {
+      if (track_in_down) {
+        (*down_domains)[saved_idx] = IntersectBranch(saved_dom, threshold, false, has_miss, def_left);
+      }
+      GoDownToFindConstrainingLeaves(
+          feature_for_constraint, root_monotone_feature,
+          tree_->left_child(node_idx), min_constraints_to_be_updated,
+          u_target_domain, left_target_dom, global_domains, down_domains,
+          feature_constraint, last_threshold, target_is_nan_missing);
+    }
+    if (keep_going_left_right.second &&
+        (left_right_contain_relevant_information.second ||
+         !keep_going_left_right.first)) {
+      if (track_in_down) {
+        (*down_domains)[saved_idx] = IntersectBranch(saved_dom, threshold, true, has_miss, def_left);
+      }
+      GoDownToFindConstrainingLeaves(
+          feature_for_constraint, root_monotone_feature,
+          tree_->right_child(node_idx), min_constraints_to_be_updated,
+          u_target_domain, right_target_dom, global_domains, down_domains,
+          feature_constraint, last_threshold, target_is_nan_missing);
+    }
+
+    if (track_in_down) {
+      if (had_existing) {
+        (*down_domains)[saved_idx] = saved_dom;
+      } else {
+        down_domains->pop_back();
       }
     }
   }
 
-  // this function is only used if the monotone precise mode is enabled
-  // it recursively goes up the tree then down to find leaf that
-  // are constraining the current leaf
-  void GoUpToFindConstrainingLeaves(
-      int feature_for_constraint, int node_idx,
-      std::vector<int>* features_of_splits_going_up_from_original_leaf,
-      std::vector<uint32_t>* thresholds_of_splits_going_up_from_original_leaf,
-      std::vector<bool>* was_original_leaf_right_child_of_split,
+  // Recompute min or max threshold-dependent constraints for leaf_idx (< 0) on
+  // feature_for_constraint by walking up from leaf_idx to the root and descending
+  // opposite subtrees of ancestor monotone splits.
+  void RecomputeFeatureConstraints(
+      int feature_for_constraint,
+      int leaf_idx,
       FeatureMinOrMaxConstraints* feature_constraint,
-      bool min_constraints_to_be_updated, uint32_t it_start, uint32_t it_end,
-      uint32_t last_threshold) final {
-    int parent_idx =
-        (node_idx < 0) ? tree_->leaf_parent(~node_idx) : node_parent_[node_idx];
-    // if not at the root
-    if (parent_idx != -1) {
-      int inner_feature = tree_->split_feature_inner(parent_idx);
-      int feature = tree_->split_feature(parent_idx);
-      int8_t monotone_type = config_->monotone_constraints[feature];
-      bool is_in_right_child = tree_->right_child(parent_idx) == node_idx;
-      bool is_split_numerical = tree_->IsNumericalSplit(parent_idx);
-      uint32_t threshold = tree_->threshold_in_bin(parent_idx);
+      bool min_constraints_to_be_updated,
+      uint32_t last_threshold,
+      MissingType feature_missing_type) final {
+    const bool f_has_miss = (feature_missing_type != MissingType::None);
+    const bool target_is_nan_missing = (feature_missing_type == MissingType::NaN);
+    PathFeatureDomain full_target_domain;
+    full_target_domain.inner_feature = feature_for_constraint;
+    full_target_domain.has_missing_type = f_has_miss;
+    full_target_domain.can_be_missing = f_has_miss;
+    if (last_threshold == 0 ||
+        (target_is_nan_missing && last_threshold <= 1)) {
+      full_target_domain.min_bin = 1;
+      full_target_domain.max_bin = 0;
+    } else {
+      full_target_domain.min_bin = 0;
+      full_target_domain.max_bin =
+          target_is_nan_missing ? (last_threshold - 2) : (last_threshold - 1);
+    }
 
-      // by going up, more information about the position of the
-      // original leaf are gathered so the starting and ending
-      // thresholds can be updated, which will save some time later
-      if ((feature_for_constraint == inner_feature) && is_split_numerical) {
-        if (is_in_right_child) {
-          it_start = std::max(threshold, it_start);
-        } else {
-          it_end = std::min(threshold + 1, it_end);
+    std::vector<PathFeatureDomain> global_domains;
+    global_domains.reserve(static_cast<size_t>(std::max(0, tree_->leaf_depth(~leaf_idx))));
+    ComputeGlobalDomains(leaf_idx, &global_domains);
+
+    const PathFeatureDomain* existing_target = FindDomain(global_domains, feature_for_constraint);
+    PathFeatureDomain u_target_domain = full_target_domain;
+    if (existing_target != nullptr) {
+      u_target_domain.min_bin = std::max(u_target_domain.min_bin, existing_target->min_bin);
+      u_target_domain.max_bin = std::min(u_target_domain.max_bin, existing_target->max_bin);
+      if (f_has_miss && existing_target->has_missing_type) {
+        u_target_domain.can_be_missing = existing_target->can_be_missing;
+      }
+    }
+
+    std::vector<SeenUpSides> seen_below;
+    seen_below.reserve(global_domains.size());
+    std::vector<PathFeatureDomain> down_domains;
+
+    int cur_node = leaf_idx;
+    int parent_idx = tree_->leaf_parent(~cur_node);
+    while (parent_idx != -1) {
+      const int inner_feature = tree_->split_feature_inner(parent_idx);
+      const int feature = tree_->split_feature(parent_idx);
+      const int8_t monotone_type = config_->monotone_constraints[feature];
+      const bool is_in_right_child = (tree_->right_child(parent_idx) == cur_node);
+      const bool is_split_numerical = tree_->IsNumericalSplit(parent_idx);
+      const int8_t dt = tree_->decision_type(parent_idx);
+      const bool has_miss = is_split_numerical && (Tree::GetMissingType(dt) != MissingType::None);
+
+      const bool opposite_child_necessary = OppositeChildShouldBeUpdated(
+          is_split_numerical, has_miss, seen_below, inner_feature, is_in_right_child);
+
+      if (opposite_child_necessary && monotone_type != 0) {
+        const int left_child_idx = tree_->left_child(parent_idx);
+        const int right_child_idx = tree_->right_child(parent_idx);
+        const bool left_child_is_curr_idx = (left_child_idx == cur_node);
+        const bool update_min_in_curr =
+            (monotone_type < 0) ? left_child_is_curr_idx : !left_child_is_curr_idx;
+        if (update_min_in_curr == min_constraints_to_be_updated) {
+          const int opposite_child_idx =
+              left_child_is_curr_idx ? right_child_idx : left_child_idx;
+          down_domains.clear();
+          GoDownToFindConstrainingLeaves(
+              feature_for_constraint, inner_feature, opposite_child_idx,
+              min_constraints_to_be_updated, u_target_domain, full_target_domain,
+              global_domains, &down_domains, feature_constraint, last_threshold,
+              target_is_nan_missing);
         }
-#ifdef DEBUG
-        CHECK(it_start < it_end);
-#endif
       }
 
-      // this is just an optimisation not to waste time going down in subtrees
-      // where there won't be any new constraining leaf
-      bool opposite_child_necessary_to_update_constraints =
-          OppositeChildShouldBeUpdated(
-              is_split_numerical,
-              *features_of_splits_going_up_from_original_leaf, inner_feature,
-              *was_original_leaf_right_child_of_split, is_in_right_child);
-
-      if (opposite_child_necessary_to_update_constraints) {
-        // if there is no monotone constraint on a split,
-        // then there is no relationship between its left and right leaves'
-        // values
-        if (monotone_type != 0) {
-          int left_child_idx = tree_->left_child(parent_idx);
-          int right_child_idx = tree_->right_child(parent_idx);
-          bool left_child_is_curr_idx = (left_child_idx == node_idx);
-
-          bool update_min_constraints_in_curr_child_leaf =
-              (monotone_type < 0) ? left_child_is_curr_idx
-                                  : !left_child_is_curr_idx;
-          if (update_min_constraints_in_curr_child_leaf ==
-              min_constraints_to_be_updated) {
-            int opposite_child_idx =
-                (left_child_is_curr_idx) ? right_child_idx : left_child_idx;
-
-            // go down in the opposite branch to find potential
-            // constraining leaves
-            GoDownToFindConstrainingLeaves(
-                feature_for_constraint, inner_feature, opposite_child_idx,
-                min_constraints_to_be_updated, it_start, it_end,
-                *features_of_splits_going_up_from_original_leaf,
-                *thresholds_of_splits_going_up_from_original_leaf,
-                *was_original_leaf_right_child_of_split, feature_constraint,
-                last_threshold);
-          }
-        }
-        // if opposite_child_should_be_updated, then it means the path to come
-        // up there was relevant,
-        // i.e. that it will be helpful going down to determine which leaf
-        // is actually contiguous to the original leaf and constraining
-        // so the variables associated with the split need to be recorded
-        was_original_leaf_right_child_of_split->push_back(is_in_right_child);
-        thresholds_of_splits_going_up_from_original_leaf->push_back(threshold);
-        features_of_splits_going_up_from_original_leaf->push_back(inner_feature);
+      if (is_split_numerical) {
+        RecordSeenSide(&seen_below, inner_feature, is_in_right_child);
       }
 
-      // since current node is not the root, keep going up
-      if (parent_idx != 0) {
-        GoUpToFindConstrainingLeaves(
-            feature_for_constraint, parent_idx,
-            features_of_splits_going_up_from_original_leaf,
-            thresholds_of_splits_going_up_from_original_leaf,
-            was_original_leaf_right_child_of_split, feature_constraint,
-            min_constraints_to_be_updated, it_start, it_end, last_threshold);
-      }
+      cur_node = parent_idx;
+      parent_idx = node_parent_[cur_node];
     }
   }
 };

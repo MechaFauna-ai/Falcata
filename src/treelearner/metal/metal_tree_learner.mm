@@ -622,6 +622,7 @@ void MetalTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian)
 
   best_split_per_leaf_.resize(config_->num_leaves);
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, num_features_));
+  constraints_->SetFeatureMeta(train_data_);
   col_sampler_.SetTrainingData(train_data_);
   wide_mode_requested_ = (shared_dataset_src_ == nullptr) &&
                          MetalWideTreeLearner::CanUse(train_data_, config_, col_sampler_);
@@ -1023,6 +1024,9 @@ void MetalTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, num_features_));
     allocated_num_leaves_ = config_->num_leaves;
   }
+  if (constraints_ != nullptr) {
+    constraints_->SetFeatureMeta(train_data_);
+  }
   const bool donor_sparse_ok =
       (shared_dataset_src_ != nullptr) &&
       ((!shared_dataset_src_->has_sparse_cols_ && !shared_dataset_src_->has_subbyte_cols_) ||
@@ -1168,6 +1172,7 @@ void MetalTreeLearner::ResetConfig(const Config* config) {
     oblivious_cegb_.Reset();
   }
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, num_features_));
+  constraints_->SetFeatureMeta(train_data_);
   honest_fixed_cache_valid_ = false;
   if (!config_->honest && honest_est_active_) {
     honest_est_active_ = false;
@@ -5090,7 +5095,8 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           }
 
           if (host_feat_metas_[inner_f].bin_type == BinType::NumericalBin && use_mc) {
-            constraints_->RecomputeConstraintsIfNeeded(constraints_.get(), inner_f, ~leaf, nb);
+            constraints_->RecomputeConstraintsIfNeeded(
+                constraints_.get(), inner_f, ~leaf, nb, host_feat_metas_[inner_f].missing_type);
           }
           scratch.ResetAll();
           double sg_use = is_stoch ? sum_g_hist : lst.sum_grad;
@@ -5169,7 +5175,8 @@ void MetalTreeLearner::EvaluateCpuAndReduceSplits(
           fh.Init(wide_hist.data(), &host_feat_metas_[inner_f]);
         }
         if (host_feat_metas_[inner_f].bin_type == BinType::NumericalBin && use_mc) {
-          constraints_->RecomputeConstraintsIfNeeded(constraints_.get(), inner_f, ~leaf, nb);
+          constraints_->RecomputeConstraintsIfNeeded(
+              constraints_.get(), inner_f, ~leaf, nb, host_feat_metas_[inner_f].missing_type);
         }
         SplitInfo scratch;
         scratch.ResetAll();
@@ -5959,7 +5966,8 @@ void MetalTreeLearner::ApplyForcedSplits(Tree* tree_ptr,
     if (!config_->monotone_constraints.empty() && constraints_ != nullptr) {
       if (host_feat_metas_[inner_f].bin_type == BinType::NumericalBin) {
         constraints_->RecomputeConstraintsIfNeeded(
-            constraints_.get(), inner_f, ~leaf, static_cast<uint32_t>(nb));
+            constraints_.get(), inner_f, ~leaf, static_cast<uint32_t>(nb),
+            host_feat_metas_[inner_f].missing_type);
       }
       feat_constraint = constraints_->GetFeatureConstraint(leaf, inner_f);
     }

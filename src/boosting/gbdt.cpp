@@ -153,6 +153,16 @@ bool NumericBoxesOverlap(const MonotoneBoxConstraint& a, const MonotoneBoxConstr
   if (a.allows_zero && b.allows_zero) {
     return true;
   }
+  // Empty finite interval (e.g. NaN-only right child with lo == +inf, or lo >= hi)
+  // has no finite values in common with any box.
+  const double inf = std::numeric_limits<double>::infinity();
+  const bool a_has_finite =
+      (!a.has_lo || a.lo < inf) && (!a.has_hi || a.hi > -inf) && (!a.has_lo || !a.has_hi || a.lo < a.hi);
+  const bool b_has_finite =
+      (!b.has_lo || b.lo < inf) && (!b.has_hi || b.hi > -inf) && (!b.has_lo || !b.has_hi || b.lo < b.hi);
+  if (!a_has_finite || !b_has_finite) {
+    return false;
+  }
   // Finite intervals (lo_a, hi_a] and (lo_b, hi_b] overlap iff max(lo) < min(hi).
   if (a.has_lo && b.has_hi && !(a.lo < b.hi)) {
     return false;
