@@ -5,6 +5,8 @@
  */
 #include "linear_tree_learner.h"
 
+#include <Falcata/network.h>
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -153,6 +155,11 @@ void LinearTreeLearner<TREE_LEARNER_TYPE>::InitLinear(const Dataset* train_data,
 template <typename TREE_LEARNER_TYPE>
 Tree* LinearTreeLearner<TREE_LEARNER_TYPE>::Train(const score_t* gradients, const score_t *hessians, bool is_first_tree) {
   Common::FunctionTimer fun_timer("SerialTreeLearner::Train", global_timer);
+  if (Network::num_machines() > 1) {
+    Log::Fatal("linear_tree=true is not supported with distributed training "
+               "(got num_machines=%d, tree_learner=%s).",
+               Network::num_machines(), this->config_->tree_learner.c_str());
+  }
   this->gradients_ = gradients;
   this->hessians_ = hessians;
   int num_threads = OMP_NUM_THREADS();

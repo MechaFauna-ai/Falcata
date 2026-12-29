@@ -1580,6 +1580,12 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     }
   }
 
+  if (linear_tree && num_machines > 1) {
+    Log::Fatal("linear_tree=true is not supported with distributed training "
+               "(got num_machines=%d, tree_learner=%s).",
+               num_machines, tree_learner.c_str());
+  }
+
   if (num_machines > 1) {
     is_parallel = true;
   } else {
@@ -1803,9 +1809,6 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (!linear_tree) {
       Log::Fatal("linear_split_gain=true requires linear_tree=true.");
     }
-    if (num_machines > 1) {
-      Log::Fatal("linear_split_gain=true currently requires single-machine training.");
-    }
     if (!forcedsplits_filename.empty()) {
       Log::Fatal("linear_split_gain=true does not support forcedsplits_filename.");
     }
@@ -1867,8 +1870,9 @@ void Config::CheckParamConflict(const std::unordered_map<std::string, std::strin
     if (tree_learner != std::string("serial") &&
         !(device_type == std::string("cuda") && num_gpu > 1 &&
           tree_learner == std::string("feature"))) {
-      tree_learner = "serial";
-      Log::Warning("Linear tree learner must be serial.");
+      Log::Fatal("linear_tree=true requires tree_learner=serial (or tree_learner=feature with "
+                 "device_type=cuda and num_gpu>1); got tree_learner=%s.",
+                 tree_learner.c_str());
     }
     if (zero_as_missing) {
       Log::Fatal("zero_as_missing must be false when fitting linear trees.");

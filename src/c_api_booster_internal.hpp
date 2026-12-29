@@ -227,6 +227,8 @@ class Booster {
 
   void CheckTrainDataUnchanged() const;
 
+  void CheckDistributedLinearTree() const;
+
   void RebuildObjectiveIfTrainFieldsChanged();
   /*! \brief Fatal if an ordinal_cdf objective that cannot be rebuilt has seen its labels or weights change */
   void CheckOrdinalTrainFieldsUnchanged() const;

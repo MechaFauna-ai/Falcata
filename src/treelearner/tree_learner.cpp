@@ -3,8 +3,10 @@
  * Copyright (c) 2026 The LightGBM developers. All rights reserved.
  * Licensed under the MIT License. See LICENSE file in the project root for license information.
  */
+#include <Falcata/network.h>
 #include <Falcata/tree_learner.h>
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -31,7 +33,12 @@ TreeLearner* MakeSerialFamily(const std::string& learner_type, const Config* con
       return new LinearTreeLearner<Base>(config);
     }
     return new Base(config);
-  } else if (learner_type == std::string("feature")) {
+  }
+  if (config->linear_tree) {
+    Log::Fatal("linear_tree=true requires tree_learner=serial on CPU (got tree_learner=%s).",
+               learner_type.c_str());
+  }
+  if (learner_type == std::string("feature")) {
     return new FeatureParallelTreeLearner<Base>(config);
   } else if (learner_type == std::string("data")) {
     return new DataParallelTreeLearner<Base>(config);
@@ -45,6 +52,12 @@ TreeLearner* MakeSerialFamily(const std::string& learner_type, const Config* con
 
 TreeLearner* TreeLearner::CreateTreeLearner(const std::string& learner_type, const std::string& device_type,
                                             const Config* config, const bool boosting_on_cuda) {
+  if (config != nullptr && config->linear_tree &&
+      (config->num_machines > 1 || Network::num_machines() > 1)) {
+    Log::Fatal("linear_tree=true is not supported with distributed training "
+               "(got num_machines=%d, tree_learner=%s).",
+               std::max(config->num_machines, Network::num_machines()), learner_type.c_str());
+  }
   // Backend SPI. Each entry maps a device_type to a factory that produces a
   // TreeLearner (the backend interface). Adding a new backend is a one-line
   // registration here plus an implementation of the TreeLearner interface --
