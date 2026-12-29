@@ -36,7 +36,6 @@
     "tests/python_package_test/test_cuda_cat_random_search.py": 4,
     "tests/python_package_test/test_cuda_cat_split_fast_parity.py": 10,
     "tests/python_package_test/test_cuda_cat_zero_reg.py": 4,
-    "tests/python_package_test/test_cuda_categorical_record.py": 30,
     "tests/python_package_test/test_cuda_compact_prefill_dt.py": 16,
     "tests/python_package_test/test_cuda_correctness_fixes.py": 4,
     "tests/python_package_test/test_cuda_dense_binner_f32_tile.py": 10,
