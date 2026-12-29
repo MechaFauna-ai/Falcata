@@ -285,6 +285,13 @@ class CUDATree : public Tree {
 
   explicit CUDATree(const Tree* host_tree);
 
+  /*!
+   * \brief Wrap an already-built host Tree as a finalized GPU-scorable CUDATree using a pre-uploaded
+   *        leaf-value view from a shared leaf slab (zero per-tree cudaMalloc; AddPredictionToScore uses
+   *        oob_node_table or restores structure on demand).
+   */
+  CUDATree(Tree&& host_tree, double* dev_leaf_values, std::shared_ptr<CUDATreeLeafSlab> leaf_slab);
+
   ~CUDATree() noexcept;
 
   int Split(const int leaf_index,

@@ -28,14 +28,29 @@
 namespace Falcata {
 
 CUDAForestTrainer::CUDAForestTrainer(const Config* config, const Dataset* train_data, const bool is_constant_hessian,
-                                     const bool boosting_on_gpu, TreeLearner* main_learner)
+                                     const bool boosting_on_gpu, TreeLearner* main_learner,
+                                     const bool allow_small_batch)
   : config_(config), train_data_(train_data), is_constant_hessian_(is_constant_hessian),
-    boosting_on_gpu_(boosting_on_gpu) {
+    boosting_on_gpu_(boosting_on_gpu), allow_small_batch_(allow_small_batch) {
   CHECK(Supports(main_learner));
   CUDASingleGPUTreeLearner* main = static_cast<CUDASingleGPUTreeLearner*>(main_learner);
   // slot 0 keeps the dataset's column view: nothing else installs one while the group trains
   main->EnableForestSlot(false);
-  main->PresizeLevelBuffers();
+  try {
+    if (allow_small_batch_ && CUDASmallTreeBatchGrower::CanUse(train_data_, config_, *main->mutable_col_sampler())) {
+      small_grower_.reset(new CUDASmallTreeBatchGrower(
+          config_, train_data_, *main->mutable_col_sampler(), main->gpu_device_id()));
+      if (FalcataDebug().diag) {
+        fprintf(stderr, "[forest-diag] using CUDASmallTreeBatchGrower (n=%d, f=%d, leaves=%d)\n",
+                train_data_->num_data(), train_data_->num_features(), config_->num_leaves);
+      }
+    } else {
+      main->PresizeLevelBuffers();
+    }
+  } catch (...) {
+    main->LeaveForest();
+    throw;
+  }
   slots_.push_back(main);
   slot_trained_.push_back(true);
 }
@@ -61,6 +76,23 @@ size_t CUDAForestTrainer::Reserve(const size_t total) const {
 
 int CUDAForestTrainer::EnsureSlots(const int wanted) {
   SetCUDADevice(slots_[0]->gpu_device_id(), __FILE__, __LINE__);
+  if (small_grower_ != nullptr) {
+    size_t avail = 0, total = 0;
+    CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail, &total));
+    const size_t reserve = Reserve(total);
+    const size_t per_tree =
+        CUDASmallTreeBatchGrower::EstimateBytesPerTree(train_data_->num_data(), config_->num_leaves);
+    if (per_tree > 0) {
+      const int mem_fit = (avail > reserve)
+                              ? static_cast<int>(std::min<size_t>(
+                                    static_cast<size_t>(CUDASmallTreeBatchGrower::kMaxBatchTrees),
+                                    (avail - reserve) / per_tree))
+                              : 1;
+      small_batch_cap_ = std::max(1, std::min(small_batch_cap_, std::max(1, mem_fit)));
+    }
+    // Train() chunks batches > small_batch_cap_ cleanly, so even per_round > 256 stays batched.
+    return std::max(1, wanted);
+  }
   while (num_slots() < wanted && !memory_bound_) {
     size_t avail_before = 0, free_before = 0, total = 0;
     CUDASUCCESS_OR_FATAL(QueryAvailableGPUMemory(&avail_before, &total, &free_before));
@@ -131,6 +163,87 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
   const uint64_t oblique_step = (config_->split_axis == "sparse_oblique") ? 1ULL : 0ULL;
   const bool has_features = train_data_->num_features() > 0;
   const auto job_grows = [has_features](const Job& job) { return job.bag_cnt > 0 && has_features; };
+
+  if (small_grower_ != nullptr) {
+    last_solo_ = false;
+    last_first_trees_ = 0;
+    memory_low_ = false;
+    std::vector<CUDASmallTreeBatchGrower::Job> small_jobs;
+    std::vector<int> small_job_map;
+    std::vector<int32_t> flat_cands;
+    std::vector<int> cand_tmp;
+    ColSampler::KeyedNodeSample shape{};
+    bool shape_init = false;
+    const bool bytree = sampler->need_reset_bytree();
+    if (!bytree && has_features) {
+      shape = sampler->GetByNodeKeyedShape(&cand_tmp);
+      shape_init = true;
+      flat_cands.assign(cand_tmp.begin(), cand_tmp.end());
+    }
+    uint64_t grown = 0;
+    for (int k = 0; k < num_jobs; ++k) {
+      const Job& job = jobs[k];
+      CUDASingleGPUTreeLearner::TreeCounters counters;
+      counters.trees = base.trees + grown;
+      counters.bynode = base.bynode + grown;
+      counters.discretizer = base.discretizer + static_cast<int>(grown);
+      counters.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(grown);
+      counters.oblivious = base.oblivious + oblivious_step * grown;
+      counters.honest = base.honest + honest_step * grown;
+      counters.sparse_oblique = base.sparse_oblique + oblique_step * grown;
+      job_counters_[k] = counters;
+      if (bytree) {
+        job_samplers_[k].reset(new ColSampler(*sampler));
+      }
+      if (job_grows(job)) {
+        int32_t cand_off = 0;
+        if (bytree) {
+          sampler->ResetByTree();
+          shape = sampler->GetByNodeKeyedShape(&cand_tmp);
+          shape_init = true;
+          cand_off = static_cast<int32_t>(flat_cands.size());
+          flat_cands.insert(flat_cands.end(), cand_tmp.begin(), cand_tmp.end());
+        }
+        CUDASmallTreeBatchGrower::Job sj;
+        sj.bag = job.bag;
+        sj.bag_cnt = job.bag_cnt;
+        sj.gradients = job.gradients;
+        sj.hessians = job.hessians;
+        sj.bynode_tree_id = counters.bynode;
+        sj.cand_offset = cand_off;
+        small_jobs.push_back(sj);
+        small_job_map.push_back(k);
+        ++grown;
+      } else {
+        (*trees)[k].reset(new Tree(2, false, false));
+      }
+    }
+    if (!small_jobs.empty() && shape_init) {
+      const size_t chunk_cap = static_cast<size_t>(std::max(1, small_batch_cap_));
+      for (size_t start = 0; start < small_jobs.size(); start += chunk_cap) {
+        const size_t len = std::min(chunk_cap, small_jobs.size() - start);
+        std::vector<CUDASmallTreeBatchGrower::Job> sub_jobs(
+            small_jobs.begin() + static_cast<std::ptrdiff_t>(start),
+            small_jobs.begin() + static_cast<std::ptrdiff_t>(start + len));
+        std::vector<std::unique_ptr<Tree>> grown_trees;
+        small_grower_->TrainBatch(sub_jobs, flat_cands, shape, &grown_trees);
+        for (size_t i = 0; i < len; ++i) {
+          (*trees)[small_job_map[start + i]] = std::move(grown_trees[i]);
+        }
+      }
+    }
+    CUDASingleGPUTreeLearner::TreeCounters next;
+    next.trees = base.trees + grown;
+    next.bynode = base.bynode + grown;
+    next.discretizer = base.discretizer + static_cast<int>(grown);
+    next.extra_trees = base.extra_trees + extra_step * static_cast<uint32_t>(grown);
+    next.oblivious = base.oblivious + oblivious_step * grown;
+    next.honest = base.honest + honest_step * grown;
+    next.sparse_oblique = base.sparse_oblique + oblique_step * grown;
+    main->SetTreeCounters(next);
+    return;
+  }
+
   uint64_t grown = 0;  // jobs so far whose bag has rows: sequential training grows no tree on an empty bag
   for (int k = 0; k < num_jobs; ++k) {
     const Job& job = jobs[k];
@@ -263,6 +376,12 @@ void CUDAForestTrainer::Train(const std::vector<Job>& jobs, std::vector<std::uni
 
 void CUDAForestTrainer::DropSlots(const int keep) {
   SetCUDADevice(slots_[0]->gpu_device_id(), __FILE__, __LINE__);
+  if (small_grower_ != nullptr) {
+    small_batch_cap_ = std::max(1, std::min(small_batch_cap_, keep));
+    small_grower_->ReleaseBatchScratch();
+    memory_low_ = false;
+    return;
+  }
   const int target = std::max(1, keep);
   while (num_slots() > target) {
     owned_.pop_back();  // the learner of the last slot, with its device memory
@@ -291,12 +410,34 @@ void CUDAForestTrainer::RewindTo(const int job_index) {
 
 void CUDAForestTrainer::ResetConfig(const Config* config) {
   config_ = config;
+  const bool can_small =
+      allow_small_batch_ && CUDASmallTreeBatchGrower::CanUse(train_data_, config_, *slots_[0]->mutable_col_sampler());
+  if (can_small) {
+    if (small_grower_ != nullptr) {
+      small_grower_->ResetConfig(config_, *slots_[0]->mutable_col_sampler());
+    } else {
+      DropSlots(1);
+      memory_bound_ = false;
+      small_batch_cap_ = CUDASmallTreeBatchGrower::kMaxBatchTrees;
+      small_grower_.reset(new CUDASmallTreeBatchGrower(
+          config_, train_data_, *slots_[0]->mutable_col_sampler(), slots_[0]->gpu_device_id()));
+    }
+    return;
+  }
+  if (small_grower_ != nullptr) {
+    small_grower_.reset();
+    slots_[0]->PresizeLevelBuffers();
+  }
   for (int slot = 1; slot < num_slots(); ++slot) {
     slots_[slot]->ResetConfig(config);
   }
 }
 
 void CUDAForestTrainer::SetAllowedFeatures(const std::vector<uint8_t>& allowed_raw_mask) {
+  if (small_grower_ != nullptr) {
+    small_grower_->ResetConfig(config_, *slots_[0]->mutable_col_sampler());
+    return;
+  }
   for (int slot = 1; slot < num_slots(); ++slot) {
     slots_[slot]->SetAllowedFeatures(allowed_raw_mask);
   }

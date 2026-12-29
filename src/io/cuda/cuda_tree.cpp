@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,19 @@ CUDATree::CUDATree(const Tree* host_tree):
   num_threads_per_block_add_prediction_to_score_(1024) {
   is_cuda_tree_ = true;
   InitCUDA();
+}
+
+CUDATree::CUDATree(Tree&& host_tree, double* dev_leaf_values, std::shared_ptr<CUDATreeLeafSlab> leaf_slab):
+  Tree(std::move(host_tree)),
+  retained_leaf_slab_(std::move(leaf_slab)),
+  num_threads_per_block_add_prediction_to_score_(1024) {
+  is_cuda_tree_ = true;
+  cuda_stream_ = nullptr;
+  owns_cuda_stream_ = false;
+  root_initialized_ = true;
+  if (dev_leaf_values != nullptr && num_leaves_ > 0) {
+    cuda_leaf_value_.SetView(dev_leaf_values, static_cast<size_t>(num_leaves_));
+  }
 }
 
 CUDATree::~CUDATree() {
