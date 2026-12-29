@@ -19,6 +19,25 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   packed-bit files, ultra-wide $p \gg n$ training, `objective=negative_binomial`, `objective=ordinal_cdf`,
   `feature_fraction_bylevel`, `gbm_step`, `strict_params`, and `get_version_info()`. Retained `FitManyModelSet` objects
   and fitted estimators serialize cleanly via `pickle` and `copy.deepcopy` (`FLFM v1`, #1492, #1516).
+- Changed: training on several GPUs without a depth limit now grows a whole level of the tree at a time, as one GPU
+  already does, with the same trees as before. On 2 L40S GPUs, 100 trees on 3 million rows take 0.56 s instead of
+  3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
+  With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
+  from run to run; `deterministic=true` prevents it.
+- Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
+  rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
+  same for zero weights.
+- **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
+  each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
+  34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on
+  several GPUs also use the refined dispersion instead of the first estimate, and `boosting=dart` on several GPUs
+  refines it at all.
+- **Models change:** `poisson`, `gamma`, `tweedie` and `negative_binomial` with an `offset` or `exposure` on several
+  machines started from the average of the machines' own starting scores instead of the score of all rows.
+- **Models change:** when two leaves have exactly the same gain, leaf-wise growth on CUDA splits the one with the lower
+  index first, as the CPU does. It could take the other one, which changes the tree if `num_leaves` is reached first.
+- Fixed: CUDA training with more than 4,096 leaves could stop with "a device level left the gated regime", depending on
+  the data, and with 65,536 leaves or more it stopped with "invalid argument".
 - Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`
   (`device_mode=1` of `FLC_CatCTRTransformEx` and `FLC_FeaturePoolTransformEx`) (#1544).
 - Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).

@@ -7,7 +7,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <array>
 #include <queue>
 #include <random>
 #include <vector>
@@ -44,42 +43,12 @@ class DeviceBuffer {
   T* data_ = nullptr;
 };
 
-// ---- the host reference: CUDASingleGPUTreeLearner::SelectiveTieBreak and RunSelectiveLevel's three steps (the 256-lane
-// emulation, std::priority_queue with the tied-set resolution). One difference in form: step 3 reads a created record's
+// ---- the host reference: CUDASingleGPUTreeLearner::SelectiveTieBreak and RunSelectiveLevel's three steps
+// (std::priority_queue with the tied-set resolution). One difference in form: step 3 reads a created record's
 // parent from the post-collapse leaf_parent where the learner uses the parent noted at discovery; they agree, since a
 // selected candidate's parent is selected and so never collapsed. ----
 int HostTieBreak(const std::vector<int>& tied_classic_leaves) {
-  constexpr int kThreads = 256;
-  std::array<int, kThreads> thread_winner;
-  thread_winner.fill(-1);
-  for (const int leaf : tied_classic_leaves) {
-    const int t = leaf % kThreads;
-    if (thread_winner[t] < 0 || leaf < thread_winner[t]) {
-      thread_winner[t] = leaf;
-    }
-  }
-  const auto reduce32 = [](std::array<int, 32> lanes) {
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      std::array<int, 32> next = lanes;
-      for (int i = 0; i + offset < 32; ++i) {
-        if (lanes[i] < 0 && lanes[i + offset] >= 0) {
-          next[i] = lanes[i + offset];
-        }
-      }
-      lanes = next;
-    }
-    return lanes[0];
-  };
-  std::array<int, 32> lanes;
-  std::array<int, 32> warp_winner_lanes;
-  warp_winner_lanes.fill(-1);
-  for (int w = 0; w < kThreads / 32; ++w) {
-    for (int l = 0; l < 32; ++l) {
-      lanes[l] = thread_winner[w * 32 + l];
-    }
-    warp_winner_lanes[w] = reduce32(lanes);
-  }
-  return reduce32(warp_winner_lanes);
+  return *std::min_element(tied_classic_leaves.begin(), tied_classic_leaves.end());
 }
 
 struct HostRecord {

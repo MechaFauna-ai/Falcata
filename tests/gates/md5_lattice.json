@@ -16,12 +16,12 @@
    "metric_name": "rmse"
   },
   "boundwidth/quant-deep": {
-   "md5": "7fae492fb06674ec3db53e4e7914d6ab",
+   "md5": "859d1f61df0d1f100aea0435dcc95d70",
    "metric": 2.287023,
    "metric_name": "rmse"
   },
   "categorical-mc/quant-bagged": {
-   "md5": "de82daba15be5eade7166c0c24cf7e6f",
+   "md5": "c89e0b96614d56690d56e5a9e9f299ba",
    "metric": 0.263751,
    "metric_name": "mlogloss"
   },
@@ -128,7 +128,7 @@
    "metric_name": "rmse"
   },
   "dense/quant-deep": {
-   "md5": "24687819e872256b88d806643a8b222f",
+   "md5": "33bdef527ee354b37879389e6f721ddb",
    "metric": 1.6693,
    "metric_name": "rmse"
   },
@@ -138,7 +138,7 @@
    "metric_name": "rmse"
   },
   "dense/quant-deep2047": {
-   "md5": "302350208d77b2e440c6c26a81fdadcb",
+   "md5": "d0c655b6eb729fc95f1ba66fc71f28cb",
    "metric": 1.860048,
    "metric_name": "rmse"
   },
@@ -148,7 +148,7 @@
    "metric_name": "rmse"
   },
   "dense/rf-l1-bagged": {
-   "md5": "526a5c5b627f944f6033e1e0365cfd5e",
+   "md5": "eaa4cb8fea2dbd1fab353899db4eb79e",
    "metric": 2.543691,
    "metric_name": "rmse"
   },
@@ -203,8 +203,8 @@
    "metric_name": "ova_logloss"
   },
   "graph/rf-fixedpoint-bagged": {
-   "md5": "2c2280fec11d443cec760d52d78e1a43",
-   "metric": 0.872328,
+   "md5": "07a6e5fedc9d834dec0bbb77408051f1",
+   "metric": 0.872333,
    "metric_name": "mlogloss"
   },
   "graph12/quant": {
@@ -228,8 +228,8 @@
    "metric_name": "auc"
   },
   "imbalanced/fixedpoint": {
-   "md5": "6eb04d9f8e18adb1cc3a1006c905ba40",
-   "metric": 0.953177,
+   "md5": "7b3194d545e1bc5981de208be5bca42a",
+   "metric": 0.975137,
    "metric_name": "auc"
   },
   "imbalanced/nonquant": {
@@ -277,7 +277,7 @@
    "metric_name": "rmse"
   },
   "int8wide/quant-deep": {
-   "md5": "9f51299a051ddc40747fb6149e44596f",
+   "md5": "163045c9ceea3035b0151c9935e64f7d",
    "metric": 70.744453,
    "metric_name": "rmse"
   },
@@ -287,7 +287,7 @@
    "metric_name": "rmse"
   },
   "missing-mfb0-dense/quant-deep": {
-   "md5": "5e67d186ee95009251ec8aadc9b60d7c",
+   "md5": "1ffe4de46b28a8ba4c10aadc7af40718",
    "metric": 4.597091,
    "metric_name": "rmse"
   },
@@ -317,7 +317,7 @@
    "metric_name": "rmse"
   },
   "missing-mfb0/quant-deep": {
-   "md5": "867060fab55b182bab727fd558df3d0d",
+   "md5": "1d68066a2b082c6db5d5492d30c556cf",
    "metric": 4.038961,
    "metric_name": "rmse"
   },
@@ -347,7 +347,7 @@
    "metric_name": "rmse"
   },
   "mixwidth/quant-deep": {
-   "md5": "d639f255ca449d280e6c646ce44253dd",
+   "md5": "4b1e1a6b006b89002d75e8e36253c6a9",
    "metric": 2.048681,
    "metric_name": "rmse"
   },
@@ -357,13 +357,13 @@
    "metric_name": "rmse"
   },
   "rare-mc-b/fixedpoint-deep": {
-   "md5": "049c777e22119ec2ef6d5549e2f06b7e",
+   "md5": "e22c5514c88ce7efc3970d4456aef4ac",
    "metric": 0.458682,
    "metric_name": "mlogloss"
   },
   "rare-mc-c/fixedpoint-deep": {
-   "md5": "1d244e0b8dc0ea38e8e4f64ddc53df8c",
-   "metric": 0.495432,
+   "md5": "d747502ef9015e0481eb42c7c6046ccf",
+   "metric": 0.49928,
    "metric_name": "mlogloss"
   },
   "route/r01-depth13": {
@@ -382,7 +382,7 @@
    "metric_name": "rmse"
   },
   "route/r03b-unbounded": {
-   "md5": "5f873a4780547ae71406c68d7c5274a1",
+   "md5": "59522853b819d254e37bab8426757e23",
    "metric": 1.681626,
    "metric_name": "rmse"
   },
@@ -602,7 +602,7 @@
    "metric_name": "rmse"
   },
   "sampled/quant-deep": {
-   "md5": "c0ca85053c56f3fb99f3bfd021e6f9c9",
+   "md5": "14f78744700cb9bda71c3e30536b27db",
    "metric": 38.544012,
    "metric_name": "rmse"
   },
@@ -692,7 +692,7 @@
    "metric_name": "rmse"
   },
   "sampledwide/quant-ff30-deep": {
-   "md5": "46a1b3cb6929a256197a34bd78d7fac1",
+   "md5": "b38b6a557cf992a9b5c37ece740d1074",
    "metric": 8.958093,
    "metric_name": "rmse"
   },
@@ -712,7 +712,7 @@
    "metric_name": "rmse"
   },
   "sampledwide5/quant-deep": {
-   "md5": "33fff6642df3a37690ec363d274d094a",
+   "md5": "c4641cf13256bfe40267b0b81dac4a25",
    "metric": 7.219279,
    "metric_name": "rmse"
   },
@@ -727,7 +727,7 @@
    "metric_name": "rmse"
   },
   "sparse-mc/quant-deep": {
-   "md5": "013bde1d7c06085d9d5c544f7fdb9bb7",
+   "md5": "c9b53ea6de897ee484dbb556f1b50bae",
    "metric": 0.079057,
    "metric_name": "mlogloss"
   },

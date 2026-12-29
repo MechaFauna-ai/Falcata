@@ -2231,6 +2231,9 @@ void CUDADataPartition::CollapseLeafWindows(const std::vector<CUDACollapseWindow
   for (const CUDACollapseWindow& w : windows) {
     max_count = std::max(max_count, w.count);
   }
+  if (max_count <= 0) {
+    return;  // multi-GPU: none of the collapsed leaves' rows are on this rank
+  }
   const int max_blocks = (max_count + SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION - 1) /
     SPLIT_INDICES_BLOCK_SIZE_DATA_PARTITION;
   const dim3 grid(static_cast<unsigned int>(max_blocks), static_cast<unsigned int>(num_windows));
@@ -3208,18 +3211,18 @@ void CUDADataPartition::RemapPostPrunedLeaves(
 
 // One pass per tree: write the row -> leaf map from the final leaf windows
 // (sequential window reads + one 4-byte scatter per row, instead of the same
-// scatter at EVERY level of the batched apply). blockIdx.y = leaf; grid-stride
-// over the leaf's window.
+// scatter at EVERY level of the batched apply). blockIdx.x = leaf (grid y holds
+// at most 65535 blocks, a tree more leaves); grid-stride over the leaf's window.
 __global__ void MaterializeLeafMapKernel(
   const data_size_t* cuda_data_indices,
   const data_size_t* cuda_leaf_data_start,
   const data_size_t* cuda_leaf_num_data,
   int* cuda_data_index_to_leaf_index) {
-  const int leaf = static_cast<int>(blockIdx.y);
+  const int leaf = static_cast<int>(blockIdx.x);
   const data_size_t start = cuda_leaf_data_start[leaf];
   const data_size_t num = cuda_leaf_num_data[leaf];
-  const data_size_t stride = static_cast<data_size_t>(gridDim.x) * blockDim.x;
-  for (data_size_t j = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const data_size_t stride = static_cast<data_size_t>(gridDim.y) * blockDim.x;
+  for (data_size_t j = static_cast<data_size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
        j < num; j += stride) {
     cuda_data_index_to_leaf_index[cuda_data_indices[start + j]] = leaf;
   }
@@ -3231,11 +3234,11 @@ __global__ void MaterializeLeafMapSubsetKernel(
   const data_size_t* cuda_leaf_num_data,
   const int* leaf_list,
   int* cuda_data_index_to_leaf_index) {
-  const int leaf = leaf_list[blockIdx.y];
+  const int leaf = leaf_list[blockIdx.x];
   const data_size_t start = cuda_leaf_data_start[leaf];
   const data_size_t num = cuda_leaf_num_data[leaf];
-  const data_size_t stride = static_cast<data_size_t>(gridDim.x) * blockDim.x;
-  for (data_size_t j = static_cast<data_size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const data_size_t stride = static_cast<data_size_t>(gridDim.y) * blockDim.x;
+  for (data_size_t j = static_cast<data_size_t>(blockIdx.y) * blockDim.x + threadIdx.x;
        j < num; j += stride) {
     cuda_data_index_to_leaf_index[cuda_data_indices[start + j]] = leaf;
   }
@@ -3255,7 +3258,7 @@ void CUDADataPartition::MaterializeHybridLeafMapSubset(const std::vector<int>& l
   } else {
     UploadTreeStartMeta<int>(cuda_materialize_leaf_list_.RawData(), leaves.data(), leaves.size());
   }
-  dim3 grid(64, static_cast<unsigned int>(leaves.size()));
+  dim3 grid(static_cast<unsigned int>(leaves.size()), 64);
   // cuda_plan key leaf_map_small_blocks: same grid, quarter-size blocks (see the key)
   const int block_dim = FalcataPlan::Get().leaf_map_small_blocks ? 256 : FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   MaterializeLeafMapSubsetKernel<<<grid, block_dim, 0, exec_stream_>>>(
@@ -3276,8 +3279,7 @@ void CUDADataPartition::MaterializeHybridLeafMap(const int num_leaves) {
     return;
   }
   global_timer.Start("CUDADataPartition::MaterializeHybridLeafMap");
-  const int blocks_x = 64;
-  dim3 grid(blocks_x, num_leaves);
+  dim3 grid(num_leaves, 64);
   const int block_dim = FalcataPlan::Get().leaf_map_small_blocks ? 256 : FILL_INDICES_BLOCK_SIZE_DATA_PARTITION;
   MaterializeLeafMapKernel<<<grid, block_dim, 0, exec_stream_>>>(
     cuda_data_indices_.RawData(), cuda_leaf_data_start_.RawData(),

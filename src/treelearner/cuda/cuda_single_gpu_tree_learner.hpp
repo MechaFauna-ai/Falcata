@@ -1129,7 +1129,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
     bool selected;          // in the current greedy selection (scratch)
     double gain;
     data_size_t data_start;  // the split node's window in the main index array
-    data_size_t num_data;
+    data_size_t num_data;    // this rank's rows
+    data_size_t global_num_data;  // the rows of all ranks (num_data on a single GPU)
     // captured host copy of the device CUDASplitInfo at apply time (categorical
     // pointers scrubbed by SyncAllLeafBestSplitsToHost)
     CUDASplitInfo info;
@@ -1158,10 +1159,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   const char* VectorHistFP64Cause() const;
   // Whether the budget-limited selective mode governs this tree's growth.
   bool UseSelectiveGrowth() const;
-  // Exact host replica of FindBestFromAllSplitsKernel's equal-gain tie-break:
-  // the winner among equal-gain candidates is decided by the kernel's
-  // strided per-thread scan + shuffle-down reductions (keep-current-on-tie),
-  // NOT by the smallest leaf index. Returns the winning classic leaf index.
+  // The equal-gain tie-break of FindBestFromAllSplitsKernel and of the CPU's scan: the lowest classic leaf index.
   int SelectiveTieBreak(const std::vector<int>& tied_classic_leaves) const;
   // Enqueue the root level's batched search of the single-sync flow (descriptor
   // with device-derived gating, exact host-known construct grid). Shared by the

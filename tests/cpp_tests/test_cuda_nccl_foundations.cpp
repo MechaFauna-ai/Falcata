@@ -1996,7 +1996,8 @@ TEST(CUDANCCLFoundations, WeightedQuantileRenewDeterministicIdenticalAcrossRuns)
   //    exact bucket-0 weight is 1 + 3*2^-54 -> rounds once to 1 + 2^-52 > threshold (1 + 2^-53),
   //    selecting 0.0 (double-rounding across limbs would give 1.0 and return 2.0).
   // 2) Weights [1, 2^-55, 2^-52, 1] with residuals [0, 0, 0, 2] at alpha=0.5:
-  //    reversing/swapping row order must yield bit-identical 0.0.
+  //    the total rounds once to 2 + 2^-51, so the threshold is 1 + 2^-52, which bucket 0's weight (1 + 2^-52 once
+  //    rounded) equals but does not exceed: 2.0, in every row order.
   auto run_boundary = [&](const std::vector<Falcata::label_t>& b_lbl,
                           const std::vector<Falcata::label_t>& b_w,
                           const std::vector<data_size_t>& b_idx) -> double {
@@ -2036,9 +2037,9 @@ TEST(CUDANCCLFoundations, WeightedQuantileRenewDeterministicIdenticalAcrossRuns)
       static_cast<Falcata::label_t>(std::ldexp(1.0f, -55)),
       static_cast<Falcata::label_t>(std::ldexp(1.0f, -52)),
       1.0f};
-  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {0, 1, 2, 3}), 0.0);
-  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {0, 1, 3, 2}), 0.0);
-  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {3, 2, 1, 0}), 0.0);
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {0, 1, 2, 3}), 2.0);
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {0, 1, 3, 2}), 2.0);
+  EXPECT_DOUBLE_EQ(run_boundary(b_lbl, b_w2, {3, 2, 1, 0}), 2.0);
 }
 
 TEST(CUDANCCLFoundations, SingleRankNCCLGBDTCoreRegressions) {

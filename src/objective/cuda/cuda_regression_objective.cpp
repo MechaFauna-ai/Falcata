@@ -161,6 +161,16 @@ void CUDARegressionNegBinLoss::Init(const Metadata& metadata, data_size_t num_da
   }
 }
 
+void CUDARegressionNegBinLoss::SumOverShards(double* values, int count) const {
+  if (nccl_communicator_ == nullptr) {
+    RegressionNegBinLoss::SumOverShards(values, count);
+    return;
+  }
+  for (int i = 0; i < count; ++i) {
+    values[i] = NCCLAllReduce<double>(values[i], ncclFloat64, ncclSum, nccl_communicator_);
+  }
+}
+
 double CUDARegressionNegBinLoss::LaunchCalcInitScoreKernel(const int class_id) const {
   return Common::SafeLog(CUDARegressionObjectiveInterface<RegressionNegBinLoss>::LaunchCalcInitScoreKernel(class_id));
 }

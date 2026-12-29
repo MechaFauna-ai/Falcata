@@ -251,6 +251,26 @@ def test_rf_with_an_empty_local_bag(executable):
     assert np.all(np.isfinite(y_pred))
 
 
+@pytest.mark.parametrize("objective", ["poisson", "cross_entropy"])
+def test_machine_whose_labels_or_weights_are_all_zero_trains(executable, objective):
+    """A sum over all rows is what has to be positive: one machine can hold only zero labels (or zero weights)."""
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((2000, 4))
+    label = np.zeros(2000)
+    label[1000:] = rng.poisson(1.5, size=1000) if objective == "poisson" else rng.uniform(size=1000)
+    columns = [label, X]
+    # (the metric is created with the training data's labels and weights too)
+    train_params = {"objective": objective, "num_machines": 2, "is_provide_training_metric": True}
+    if objective == "cross_entropy":
+        weight = np.zeros(2000)
+        weight[1000:] = 1.0
+        columns.append(weight)
+        train_params["weight_column"] = 4  # counted without the label column
+    reg = DistributedMockup(executable)
+    reg.fit(np.array_split(np.column_stack(columns), 2), train_params)
+    assert np.all(np.isfinite(reg.predict(predict_config={})))
+
+
 def test_port_taken_before_the_worker_binds_is_retried(executable, monkeypatch):
     """Another process takes a worker's port between discovery and bind: training retries with fresh ports."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as thief:
