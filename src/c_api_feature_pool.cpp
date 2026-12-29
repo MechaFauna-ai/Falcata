@@ -17,6 +17,9 @@
 #include "c_api_internal.hpp"
 #include "io/datetime_parser.hpp"
 #include "io/feature_pool_transform.hpp"
+#ifdef USE_CUDA
+#include "io/cuda/cuda_pool_transform.hpp"
+#endif  // USE_CUDA
 #ifdef USE_METAL
 #include "io/metal/metal_feature_pool.hpp"
 #include "metal/metal_context.hpp"
@@ -108,9 +111,14 @@ int FLC_FeaturePoolTransformEx(FeaturePoolHandle pool_handle,
   }
   const auto* pool = reinterpret_cast<const Falcata::EmbeddedFeaturePool*>(pool_handle);
   if (device_mode == 1) {
+#ifdef USE_CUDA
+    Falcata::TransformFeaturePoolCUDA(*pool, data, data_type, nrow, ncol, is_row_major, copy_orig, out_dtype, out,
+        out_len, num_threads, gpu_device_id);
+    return 0;
+#else
     (void)gpu_device_id;
-    Falcata::Log::Fatal(
-        "FLC_FeaturePoolTransformEx: standalone CUDA transform is not supported; use device_mode=0 (CPU), 2 (Metal), or -1 (auto).");
+    Falcata::Log::Fatal("FLC_FeaturePoolTransformEx: device_mode=1 (CUDA) requires a CUDA-enabled Falcata build.");
+#endif  // USE_CUDA
   }
   if (device_mode == 2) {
 #ifdef USE_METAL

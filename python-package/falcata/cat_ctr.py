@@ -245,6 +245,8 @@ def _validate_ctr_device(device: str, gpu_device_id: int) -> Tuple[str, int]:
     dev_id = int(gpu_device_id)
     if dev_id < 0:
         raise ValueError(f"gpu_device_id must be >= 0, got {dev_id}")
+    if dev_id > 2147483647:  # ctypes would wrap it around to another device
+        raise ValueError(f"gpu_device_id must be <= 2147483647, got {dev_id}")
     return dev, dev_id
 
 
@@ -1035,7 +1037,11 @@ class CatCTRPool:
         device: Optional[str] = None,
         gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++/Metal."""
+        """Transform rows using the fitted full-dataset CTR lookup tables natively in C++, CUDA or Metal.
+
+        ``device`` is ``"cpu"``, ``"cuda"``, ``"metal"`` or ``"auto"`` (CPU or Metal). ``None`` uses the device of the
+        pool, except that a pool fitted on CUDA transforms on the CPU, so that it works on machines without a GPU.
+        """
         if self._handle is None:
             raise FalcataError("CatCTRPool must be fitted before calling transform().")
         eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id

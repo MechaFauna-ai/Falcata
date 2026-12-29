@@ -716,7 +716,11 @@ class FeaturePool:
         device: Optional[str] = None,
         gpu_device_id: Optional[int] = None,
     ) -> Any:
-        """Transform rows natively in C++/Metal using this fitted FeaturePool."""
+        """Transform rows natively in C++, CUDA or Metal using this fitted FeaturePool.
+
+        ``device`` is ``"cpu"``, ``"cuda"``, ``"metal"`` or ``"auto"`` (CPU or Metal). ``None`` uses the device of the
+        pool, except that a pool fitted on CUDA transforms on the CPU, so that it works on machines without a GPU.
+        """
         if self._handle is None:
             raise FalcataError("FeaturePool must be fitted before calling transform().")
         eff_gpu_id = self.gpu_device_id if gpu_device_id is None else gpu_device_id
