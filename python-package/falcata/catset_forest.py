@@ -302,6 +302,8 @@ def _encode_set_column(
         vmap: Dict[str, int] = {}
         for tok in raw_uniq:
             s = str(tok)
+            if "\x00" in s:
+                raise ValueError("Categorical-set string tokens must not contain embedded NUL bytes.")
             if s not in vmap:
                 vmap[s] = len(str_uniq)
                 str_uniq.append(s)
@@ -446,16 +448,20 @@ class CatSetForest:
             return 3
         raise ValueError(f"Unknown device={self.device!r}; expected 'auto', 'cpu', 'cuda', or 'metal'")
 
-    def _set_handle(self, handle: ctypes.c_void_p) -> None:
-        if self._finalizer is not None:
-            self._finalizer()
-        self._handle = handle
-        self._finalizer = weakref.finalize(self, _free_handle, int(handle.value or 0))
-        self._refresh_metadata()
-
-    def _refresh_metadata(self) -> None:
-        if self._handle is None:
-            return
+    @staticmethod
+    def _read_metadata_from_handle(
+        handle: ctypes.c_void_p,
+    ) -> Tuple[
+        int,
+        int,
+        int,
+        int,
+        str,
+        List[int],
+        np.ndarray,
+        List[Optional[Dict[str, int]]],
+        List[bool],
+    ]:
         n_trees = ctypes.c_int32(0)
         n_num = ctypes.c_int32(0)
         n_set = ctypes.c_int32(0)
@@ -463,7 +469,7 @@ class CatSetForest:
         n_leaves = ctypes.c_int32(0)
         _safe_call(
             _FLC_CS_GET_INFO(
-                self._handle,
+                handle,
                 ctypes.byref(n_trees),
                 ctypes.byref(n_num),
                 ctypes.byref(n_set),
@@ -473,15 +479,15 @@ class CatSetForest:
                 None,
             )
         )
-        self.n_num_features_ = int(n_num.value)
-        self.n_set_features_ = int(n_set.value)
-        self.num_class_ = int(n_cls.value)
-        self.num_leaves_total_ = int(n_leaves.value)
+        n_num_val = int(n_num.value)
+        n_set_val = int(n_set.value)
+        n_cls_val = int(n_cls.value)
+        n_leaves_val = int(n_leaves.value)
 
         obj_code = ctypes.c_int32(0)
         _safe_call(
             _FLC_CS_GET_CONFIG(
-                self._handle,
+                handle,
                 ctypes.byref(obj_code),
                 None,
                 None,
@@ -504,35 +510,38 @@ class CatSetForest:
                 None,
             )
         )
-        self._fitted_objective_ = _INV_OBJECTIVE_MAP[int(obj_code.value)]
+        obj_int = int(obj_code.value)
+        if obj_int not in _INV_OBJECTIVE_MAP:
+            raise FalcataError(f"Unknown serialized objective code {obj_int}.")
+        fitted_objective = _INV_OBJECTIVE_MAP[obj_int]
 
-        voc_buf = np.zeros(max(1, self.n_set_features_), dtype=np.int32)
-        imp_buf = np.zeros(max(1, self.n_num_features_ + self.n_set_features_), dtype=np.float64)
+        voc_buf = np.zeros(max(1, n_set_val), dtype=np.int32)
+        imp_buf = np.zeros(max(1, n_num_val + n_set_val), dtype=np.float64)
         _safe_call(
             _FLC_CS_GET_INFO(
-                self._handle,
+                handle,
                 None,
                 None,
                 None,
                 None,
                 None,
-                ctypes.c_void_p(voc_buf.ctypes.data) if self.n_set_features_ > 0 else None,
+                ctypes.c_void_p(voc_buf.ctypes.data) if n_set_val > 0 else None,
                 ctypes.c_void_p(imp_buf.ctypes.data),
             )
         )
-        self.vocab_sizes_ = voc_buf[: self.n_set_features_].tolist()
-        self.feature_importances_ = imp_buf[: self.n_num_features_ + self.n_set_features_].copy()
+        vocab_sizes = voc_buf[:n_set_val].tolist()
+        feature_importances = imp_buf[: n_num_val + n_set_val].copy()
 
         # Restore persisted string vocabularies from native handle.
         vmaps: List[Optional[Dict[str, int]]] = []
         col_strs: List[bool] = []
-        for c in range(self.n_set_features_):
+        for c in range(n_set_val):
             is_str = ctypes.c_int32(0)
             n_tok = ctypes.c_int32(0)
             req_len = ctypes.c_int64(0)
             _safe_call(
                 _FLC_CS_GET_VOCAB(
-                    self._handle,
+                    handle,
                     ctypes.c_int32(c),
                     ctypes.byref(is_str),
                     ctypes.byref(n_tok),
@@ -544,11 +553,13 @@ class CatSetForest:
             is_s = bool(is_str.value)
             col_strs.append(is_s)
             if is_s:
-                if int(n_tok.value) > 0 and int(req_len.value) > 0:
-                    buf = ctypes.create_string_buffer(int(req_len.value))
+                n_tok_val = int(n_tok.value)
+                req_len_val = int(req_len.value)
+                if n_tok_val > 0 and req_len_val > 0:
+                    buf = ctypes.create_string_buffer(req_len_val)
                     _safe_call(
                         _FLC_CS_GET_VOCAB(
-                            self._handle,
+                            handle,
                             ctypes.c_int32(c),
                             None,
                             None,
@@ -557,14 +568,80 @@ class CatSetForest:
                             ctypes.byref(req_len),
                         )
                     )
-                    raw_parts = buf.raw[: int(req_len.value)].split(b"\x00")[: int(n_tok.value)]
-                    vmaps.append({p.decode("utf-8"): idx for idx, p in enumerate(raw_parts)})
+                    raw_parts = buf.raw[:req_len_val].split(b"\x00")
+                    if len(raw_parts) != n_tok_val + 1 or raw_parts[-1] != b"":
+                        raise FalcataError("Corrupted CatSetForest vocabulary table (unexpected NUL byte).")
+                    vmaps.append({p.decode("utf-8"): idx for idx, p in enumerate(raw_parts[:n_tok_val])})
                 else:
                     vmaps.append({})
             else:
                 vmaps.append(None)
-        self._vocab_maps = vmaps
-        self._col_is_string = col_strs
+        return (
+            n_num_val,
+            n_set_val,
+            n_cls_val,
+            n_leaves_val,
+            fitted_objective,
+            vocab_sizes,
+            feature_importances,
+            vmaps,
+            col_strs,
+        )
+
+    def _set_handle(self, handle: ctypes.c_void_p) -> None:
+        # Read and validate all metadata BEFORE taking ownership of ``handle`` or
+        # registering a finalizer.  If decoding fails (e.g. invalid UTF-8 in a
+        # corrupted vocabulary) or a subclass __setattr__ raises, ``self`` stays
+        # untouched and the caller's cleanup frees ``handle`` exactly once.
+        meta = self._read_metadata_from_handle(handle)
+        raw_ptr = int(handle.value or 0)
+        new_finalizer = weakref.finalize(self, _free_handle, raw_ptr) if raw_ptr else None
+        old_finalizer = self._finalizer
+        old_handle = self._handle
+        old_meta = (
+            self.n_num_features_,
+            self.n_set_features_,
+            self.num_class_,
+            self.num_leaves_total_,
+            self._fitted_objective_,
+            self.vocab_sizes_,
+            self.feature_importances_,
+            self._vocab_maps,
+            self._col_is_string,
+        )
+        try:
+            (
+                self.n_num_features_,
+                self.n_set_features_,
+                self.num_class_,
+                self.num_leaves_total_,
+                self._fitted_objective_,
+                self.vocab_sizes_,
+                self.feature_importances_,
+                self._vocab_maps,
+                self._col_is_string,
+            ) = meta
+            self._handle = handle
+            self._finalizer = new_finalizer
+        except BaseException:
+            if new_finalizer is not None:
+                new_finalizer.detach()
+            self._handle = old_handle
+            self._finalizer = old_finalizer
+            (
+                self.n_num_features_,
+                self.n_set_features_,
+                self.num_class_,
+                self.num_leaves_total_,
+                self._fitted_objective_,
+                self.vocab_sizes_,
+                self.feature_importances_,
+                self._vocab_maps,
+                self._col_is_string,
+            ) = old_meta
+            raise
+        if old_finalizer is not None:
+            old_finalizer()
 
     def _persist_vocabs_to_handle(
         self,
@@ -581,6 +658,8 @@ class CatSetForest:
             for tok_str, idx in vmap_use.items():
                 ordered[idx] = tok_str
             enc_bytes = [s.encode("utf-8") for s in ordered]
+            if any(b"\x00" in b for b in enc_bytes):
+                raise ValueError("Categorical-set string tokens must not contain embedded NUL bytes.")
             c_arr = (ctypes.c_char_p * len(enc_bytes))(*enc_bytes) if enc_bytes else None
             _safe_call(
                 _FLC_CS_SET_VOCAB(
@@ -701,13 +780,14 @@ class CatSetForest:
                 ctypes.byref(out_handle),
             )
         )
+        owned = True
         try:
             self._persist_vocabs_to_handle(out_handle, vmaps, col_strs)
             self._set_handle(out_handle)
-        except Exception:
-            if self._handle is not out_handle:
+            owned = False
+        finally:
+            if owned:
                 _free_handle(int(out_handle.value or 0))
-            raise
         return self
 
     def _predict_impl(
@@ -990,6 +1070,7 @@ class CatSetForest:
         }
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
+        old_finalizer = getattr(self, "_finalizer", None)
         raw = state.get("bytes")
         if raw is not None:
             restored = self.from_bytes(
@@ -1000,13 +1081,16 @@ class CatSetForest:
             )
             handle = restored._handle
             raw_ptr = int(handle.value or 0) if handle is not None else 0
+            new_finalizer = weakref.finalize(self, _free_handle, raw_ptr) if raw_ptr else None
             if restored._finalizer is not None:
                 restored._finalizer.detach()
             restored._handle = None
             restored._finalizer = None
             self.__dict__.update(restored.__dict__)
             self._handle = handle
-            self._finalizer = weakref.finalize(self, _free_handle, raw_ptr) if raw_ptr else None
+            self._finalizer = new_finalizer
         else:
             fresh = self.__class__(**(state.get("init_params") or {}))
             self.__dict__.update(fresh.__dict__)
+        if old_finalizer is not None:
+            old_finalizer()
