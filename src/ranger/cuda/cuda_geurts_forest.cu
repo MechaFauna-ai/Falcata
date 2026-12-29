@@ -49,7 +49,8 @@ struct SplitDev {
   int32_t feature;
   int32_t bin;
   int32_t missing_left;
-  int32_t varies;  // the feature is not constant in the node
+  int32_t varies;       // the feature is not constant in the node
+  uint8_t child_const;  // bit 0: feature constant in left child; bit 1: in right child
 };
 
 struct NodeOutDev {
@@ -63,7 +64,12 @@ struct NodeOutDev {
   uint8_t bin;
   uint8_t missing_left;
   uint8_t pure;
-  uint8_t pad;
+  uint8_t child_const;
+};
+
+struct ParentConstDev {
+  int32_t parent_idx;
+  int32_t extra_feat;
 };
 
 struct ForestDev {
@@ -79,10 +85,13 @@ struct ForestDev {
   const uint16_t* inbag;    // [slot][row], may be null
   int32_t* rows;            // [slot][n_rows]
   int32_t* rows_tmp;
+  uint32_t* const_bits;     // [n_level][const_words] known-constant feature bitset per active node
+  int32_t* const_cnt;       // [n_level] count of set bits in const_bits
   double rest_scale;
   int64_t unit;
   int32_t n_rows;
   int32_t n_features;
+  int32_t const_words;
   int32_t n_classes;
   int32_t mtry;
   int32_t min_split;
@@ -180,6 +189,7 @@ __device__ SplitDev TryFeature(const ForestDev& g, const Team& team, const Total
   best.bin = 0;
   best.missing_left = 0;
   best.varies = 0;
+  best.child_const = 0u;
 
   __syncthreads();
   if (tid == 0) {
@@ -296,6 +306,14 @@ __device__ SplitDev TryFeature(const ForestDev& g, const Team& team, const Total
       best.bin = cut.bin;
       best.threshold = cut.threshold;
       best.missing_left = (missing > 0) ? side : (ln > rn ? 1 : 0);
+      uint8_t cc = 0u;
+      if (lo < hi) {
+        if (lo == cut.bin && !(missing > 0 && best.missing_left != 0)) cc |= 1u;
+        if (cut.bin + 1 == hi && !(missing > 0 && best.missing_left == 0)) cc |= 2u;
+      } else if (best.missing_left == 0) {
+        cc = 3u;
+      }
+      best.child_const = cc;
     }
   }
   return best;
@@ -315,6 +333,33 @@ __device__ __forceinline__ Team MakeTeam(const ForestDev& g, const NodeDev& node
   return team;
 }
 
+// Copy parent known-constant bitsets into children and mark any feature made constant by the parent's split.
+__global__ void GeurtsCopyConstKernel(const uint32_t* src_bits, const int32_t* src_cnt,
+                                      const ParentConstDev* parent_info, int32_t n_children, int32_t const_words,
+                                      uint32_t* dst_bits, int32_t* dst_cnt) {
+  const int32_t cid = static_cast<int32_t>(blockIdx.x);
+  if (cid >= n_children) return;
+  const ParentConstDev info = parent_info[cid];
+  const uint32_t* src = src_bits + static_cast<size_t>(info.parent_idx) * static_cast<size_t>(const_words);
+  uint32_t* dst = dst_bits + static_cast<size_t>(cid) * static_cast<size_t>(const_words);
+  for (int32_t w = static_cast<int32_t>(threadIdx.x); w < const_words; w += static_cast<int32_t>(blockDim.x)) {
+    dst[w] = src[w];
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int32_t cnt = src_cnt[info.parent_idx];
+    const int32_t ef = info.extra_feat;
+    if (ef >= 0) {
+      const uint32_t mask = 1u << (ef & 31);
+      if ((dst[ef >> 5] & mask) == 0u) {
+        dst[ef >> 5] |= mask;
+        ++cnt;
+      }
+    }
+    dst_cnt[cid] = cnt;
+  }
+}
+
 // One block per (large node, one of its first mtry candidates).
 template <bool REG>
 __global__ void GeurtsCandidateKernel(const ForestDev g, const NodeDev* nodes, const int32_t* order, SplitDev* out) {
@@ -322,11 +367,27 @@ __global__ void GeurtsCandidateKernel(const ForestDev g, const NodeDev* nodes, c
   __shared__ TeamShared shared;
   const int32_t which = static_cast<int32_t>(blockIdx.x) / g.mtry;
   const int32_t k = static_cast<int32_t>(blockIdx.x) % g.mtry;
-  const NodeDev node = nodes[order[which]];
+  const int32_t id = order[which];
+  const NodeDev node = nodes[id];
+  const int32_t f = GeurtsFeature(node.key, k, g.n_features, g.feistel_bits);
+  const uint32_t* my_const = g.const_bits + static_cast<size_t>(id) * static_cast<size_t>(g.const_words);
+  if (((my_const[f >> 5] >> (f & 31)) & 1u) != 0u) {
+    if (threadIdx.x == 0) {
+      SplitDev empty;
+      empty.gain = -1.0;
+      empty.threshold = 0.0;
+      empty.feature = -1;
+      empty.bin = 0;
+      empty.missing_left = 0;
+      empty.varies = 0;
+      empty.child_const = 0u;
+      out[blockIdx.x] = empty;
+    }
+    return;
+  }
   const Team team = MakeTeam(g, node, &shared, dyn);
   const Totals total = SumNode<REG>(g, team);
-  const SplitDev split =
-      TryFeature<REG>(g, team, total, node.key, GeurtsFeature(node.key, k, g.n_features, g.feistel_bits));
+  const SplitDev split = TryFeature<REG>(g, team, total, node.key, f);
   if (threadIdx.x == 0) out[blockIdx.x] = split;
 }
 
@@ -377,7 +438,7 @@ __global__ void GeurtsNodeKernel(const ForestDev g, const NodeDev* nodes, const 
   res.bin = 0;
   res.missing_left = 1;
   res.pure = impure ? 0 : 1;
-  res.pad = 0;
+  res.child_const = 0u;
   if constexpr (!REG) {
     int64_t* dst = out_cls + static_cast<size_t>(id) * static_cast<size_t>(g.n_classes);
     for (int32_t c = tid; c < g.n_classes; c += nt) dst[c] = static_cast<int64_t>(team.node_cls[c]);
@@ -389,17 +450,32 @@ __global__ void GeurtsNodeKernel(const ForestDev g, const NodeDev* nodes, const 
   best.threshold = 0.0;
   best.bin = 0;
   best.missing_left = 0;
+  best.child_const = 0u;
+  uint32_t* my_const = g.const_bits + static_cast<size_t>(id) * static_cast<size_t>(g.const_words);
+  int32_t known_cnt = g.const_cnt[id];
   if (impure && can_go_deeper != 0 && team.n >= g.min_split && team.n / 2 >= g.min_bucket &&
-      total.w >= 2 * node.min_weight) {
+      total.w >= 2 * node.min_weight && known_cnt < g.n_features) {
+    const int32_t rot = (g.n_features <= 32) ? 0 : UniformBijectionRotation(node.key, g.n_features);
     bool varies = false;
     for (int32_t k = 0; k < g.n_features && (k < g.mtry || !varies); ++k) {
+      const int32_t f = UniformBijectionPermuteWithRot(node.key, k, g.n_features, g.feistel_bits, rot);
+      if (((my_const[f >> 5] >> (f & 31)) & 1u) != 0u) continue;
       const SplitDev split =
           (scored != nullptr && k < g.mtry)
               ? scored[static_cast<size_t>(blockIdx.x) * static_cast<size_t>(g.mtry) + static_cast<size_t>(k)]
-              : TryFeature<REG>(g, team, total, node.key, GeurtsFeature(node.key, k, g.n_features, g.feistel_bits));
-      varies = varies || split.varies != 0;
-      if (split.feature >= 0 && GeurtsBetter(split.gain, best.gain, total.w)) best = split;
+              : TryFeature<REG>(g, team, total, node.key, f);
+      if (split.varies != 0) {
+        varies = true;
+        if (split.feature >= 0 && GeurtsBetter(split.gain, best.gain, total.w)) best = split;
+      } else {
+        __syncthreads();  // ensure all threads finished reading my_const before tid 0 updates it
+        if (tid == 0) my_const[f >> 5] |= (1u << (f & 31));
+        __syncthreads();
+        ++known_cnt;
+        if (known_cnt == g.n_features) break;
+      }
     }
+    if (tid == 0) g.const_cnt[id] = known_cnt;
   }
 
   if (best.feature >= 0) {
@@ -445,6 +521,7 @@ __global__ void GeurtsNodeKernel(const ForestDev g, const NodeDev* nodes, const 
     res.mid = node.start + all;
     res.bin = static_cast<uint8_t>(best.bin);
     res.missing_left = static_cast<uint8_t>(best.missing_left);
+    res.child_const = best.child_const;
   }
   if (tid == 0) out[id] = res;
 }
@@ -478,6 +555,9 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
   CudaBuf<NodeDev> d_nodes;
   CudaBuf<SplitDev> d_scored;
   CudaBuf<NodeOutDev> d_out;
+  CudaBuf<uint32_t> d_const_cur, d_const_next;
+  CudaBuf<int32_t> d_cnt_cur, d_cnt_next;
+  CudaBuf<ParentConstDev> d_parent_info;
   d_bins.Upload(data.binned.bins.data(), data.binned.bins.size());
   d_value_offsets.Upload(data.value_offsets.data(), data.value_offsets.size());
   d_bin_lo.Upload(data.bin_lo.data(), data.bin_lo.size());
@@ -492,9 +572,11 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
   if (!data.q_weight.empty()) d_q_weight.Upload(data.q_weight.data(), n);
   if (!data.sampled) d_pool.Upload(data.pool.data(), data.pool.size());
 
-  // Trees grown together share 1 GB: per row, 8 bytes of row lists, and the class sums of a node, because a level can
-  // have as many nodes as rows.
-  const size_t row_bytes = 2 * sizeof(int32_t) + (is_reg ? 0 : n_classes * sizeof(int64_t));
+  // Trees grown together share 1 GB: per row, 8 bytes of row lists, the class sums of a node, and known-constant
+  // bitsets (current + next level), because a level can have up to n nodes.
+  const int32_t const_words = (input.n_features + 31) / 32;
+  const size_t row_bytes = 2 * sizeof(int32_t) + (is_reg ? 0 : n_classes * sizeof(int64_t)) +
+                           2 * static_cast<size_t>(const_words) * sizeof(uint32_t);
   const size_t fits = std::max<size_t>(1, (size_t{1} << 30) / row_bytes / n);
   const int32_t batch = static_cast<int32_t>(std::min<size_t>(fits, static_cast<size_t>(std::min(n_trees, 64))));
   d_rows.Alloc(static_cast<size_t>(batch) * n);
@@ -514,9 +596,12 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
   g.inbag = nullptr;
   g.rows = d_rows.ptr;
   g.rows_tmp = d_rows_tmp.ptr;
+  g.const_bits = nullptr;
+  g.const_cnt = nullptr;
   g.unit = static_cast<int64_t>(data.unit);
   g.n_rows = input.n_rows;
   g.n_features = input.n_features;
+  g.const_words = const_words;
   g.n_classes = data.n_classes;
   g.mtry = data.mtry;
   g.min_split = data.min_split;
@@ -532,11 +617,14 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
   struct Pending {
     NodeDev dev;
     int32_t id;
+    int32_t parent_flat;
+    int32_t extra_feat;
   };
   std::vector<std::vector<double>> gains(static_cast<size_t>(n_trees));  // per node
   std::vector<std::vector<Pending>> level(static_cast<size_t>(batch)), next(static_cast<size_t>(batch));
   std::vector<size_t> level_offset(static_cast<size_t>(batch) + 1, 0);
   std::vector<NodeDev> h_nodes;
+  std::vector<ParentConstDev> h_parent_info;
   std::vector<int32_t> h_order[3];
   std::vector<NodeOutDev> h_out;
   std::vector<int64_t> h_cls;
@@ -588,17 +676,47 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
 
     for (int32_t s = 0; s < slots; ++s) {
       level[s].assign(1, Pending{NodeDev{GeurtsRootKey(params.seed, t0 + s), min_weight[s], s, 0, n_rows_of[s]},
-                                 add_node(&model->trees[t0 + s])});
+                                 add_node(&model->trees[t0 + s]), -1, -1});
     }
     for (int32_t depth = 0;; ++depth) {
       for (int32_t s = 0; s < slots; ++s) level_offset[s + 1] = level_offset[s] + level[s].size();
       const size_t n_level = level_offset[slots];
       if (n_level == 0) break;
       h_nodes.resize(n_level);
+      if (depth == 0) {
+        d_const_cur.Alloc(n_level * static_cast<size_t>(const_words));
+        d_cnt_cur.Alloc(n_level);
+        RF_CUDA_CHECK(cudaMemsetAsync(d_const_cur.ptr, 0,
+                                      n_level * static_cast<size_t>(const_words) * sizeof(uint32_t), nullptr));
+        RF_CUDA_CHECK(cudaMemsetAsync(d_cnt_cur.ptr, 0, n_level * sizeof(int32_t), nullptr));
+      } else {
+        h_parent_info.resize(n_level);
+      }
       #pragma omp parallel for num_threads(data.n_threads) schedule(static)
       for (int32_t s = 0; s < slots; ++s) {
-        for (size_t i = 0; i < level[s].size(); ++i) h_nodes[level_offset[s] + i] = level[s][i].dev;
+        for (size_t i = 0; i < level[s].size(); ++i) {
+          const size_t dst_i = level_offset[s] + i;
+          h_nodes[dst_i] = level[s][i].dev;
+          if (depth > 0) {
+            h_parent_info[dst_i] = ParentConstDev{level[s][i].parent_flat, level[s][i].extra_feat};
+          }
+        }
       }
+      if (depth > 0) {
+        d_parent_info.Upload(h_parent_info.data(), n_level);
+        d_const_next.Alloc(n_level * static_cast<size_t>(const_words));
+        d_cnt_next.Alloc(n_level);
+        GeurtsCopyConstKernel<<<static_cast<uint32_t>(n_level), 128>>>(
+            d_const_cur.ptr, d_cnt_cur.ptr, d_parent_info.ptr, static_cast<int32_t>(n_level), const_words,
+            d_const_next.ptr, d_cnt_next.ptr);
+        RF_CUDA_CHECK(cudaGetLastError());
+        std::swap(d_const_cur.ptr, d_const_next.ptr);
+        std::swap(d_const_cur.count, d_const_next.count);
+        std::swap(d_cnt_cur.ptr, d_cnt_next.ptr);
+        std::swap(d_cnt_cur.count, d_cnt_next.count);
+      }
+      g.const_bits = d_const_cur.ptr;
+      g.const_cnt = d_cnt_cur.ptr;
       for (auto& o : h_order) o.clear();
       for (size_t i = 0; i < n_level; ++i) {
         const int32_t rows = h_nodes[i].end - h_nodes[i].start;
@@ -674,8 +792,11 @@ std::unique_ptr<RangerForestModel> FitGeurtsForestCUDA(const RangerFitInput& inp
           tree->split_bin[id] = o.bin;
           tree->split_threshold[id] = o.threshold;
           tree->default_left[id] = o.missing_left;
-          next[s].push_back(Pending{NodeDev{GeurtsChildKey(p.dev.key, false), p.dev.min_weight, s, p.dev.start, o.mid}, left});
-          next[s].push_back(Pending{NodeDev{GeurtsChildKey(p.dev.key, true), p.dev.min_weight, s, o.mid, p.dev.end}, right});
+          const int32_t parent_flat = static_cast<int32_t>(level_offset[s] + i);
+          next[s].push_back(Pending{NodeDev{GeurtsChildKey(p.dev.key, false), p.dev.min_weight, s, p.dev.start, o.mid},
+                                    left, parent_flat, (o.child_const & 1u) != 0u ? o.feature : -1});
+          next[s].push_back(Pending{NodeDev{GeurtsChildKey(p.dev.key, true), p.dev.min_weight, s, o.mid, p.dev.end},
+                                    right, parent_flat, (o.child_const & 2u) != 0u ? o.feature : -1});
         }
         level[s].swap(next[s]);
       }
