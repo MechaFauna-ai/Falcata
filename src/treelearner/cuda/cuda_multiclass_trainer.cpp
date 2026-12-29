@@ -49,23 +49,19 @@ CUDAMulticlassTrainer::CUDAMulticlassTrainer(const Config* config, const Dataset
 
 CUDAMulticlassTrainer::~CUDAMulticlassTrainer() {
   if (!slots_.empty() && slots_[0] != nullptr) {
-    SetCUDADevice(slots_[0]->gpu_device_id(), __FILE__, __LINE__);
-    (void)cudaDeviceSynchronize();
+    CUDACleanupNoThrow(cudaSetDevice(slots_[0]->gpu_device_id()));
+    CUDACleanupNoThrow(cudaDeviceSynchronize());
     for (auto& staging : slot_score_staging_) {
       staging.Release();
     }
     for (CUDASingleGPUTreeLearner* slot : slots_) {
-      slot->DisableMulticlassStream();
+      slot->DisableMulticlassStream(/*no_throw=*/true);
     }
   }
-  for (cudaEvent_t ev : score_done_events_) {
-    if (ev != nullptr) {
-      cudaEventDestroy(ev);
-    }
+  for (cudaEvent_t& ev : score_done_events_) {
+    DestroyCUDAEventNoThrow(&ev);
   }
-  if (grad_ready_event_ != nullptr) {
-    cudaEventDestroy(grad_ready_event_);
-  }
+  DestroyCUDAEventNoThrow(&grad_ready_event_);
 }
 
 bool CUDAMulticlassTrainer::Supports(TreeLearner* learner) {

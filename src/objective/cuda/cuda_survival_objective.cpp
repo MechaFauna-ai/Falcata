@@ -37,18 +37,9 @@ CUDASurvivalCoxLoss::CUDASurvivalCoxLoss(const std::vector<std::string>& strs)
     : CUDAObjectiveInterface<SurvivalCoxLoss>(strs) {}
 
 CUDASurvivalCoxLoss::~CUDASurvivalCoxLoss() {
-  if (nccl_done_event_ != nullptr) {
-    (void)cudaEventDestroy(nccl_done_event_);
-    nccl_done_event_ = nullptr;
-  }
-  if (nccl_ready_event_ != nullptr) {
-    (void)cudaEventDestroy(nccl_ready_event_);
-    nccl_ready_event_ = nullptr;
-  }
-  if (nccl_cox_stream_ != nullptr) {
-    CUDAStreamDestroy(nccl_cox_stream_);
-    nccl_cox_stream_ = nullptr;
-  }
+  DestroyCUDAEventNoThrow(&nccl_done_event_);
+  DestroyCUDAEventNoThrow(&nccl_ready_event_);
+  DestroyCUDAStreamNoThrow(&nccl_cox_stream_);
 }
 
 void CUDASurvivalCoxLoss::Init(const Metadata& metadata, data_size_t num_data) {

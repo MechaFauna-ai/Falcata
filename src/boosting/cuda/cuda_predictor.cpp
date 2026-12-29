@@ -794,11 +794,11 @@ class CUDAPredictor::Scratch {
             kv.second->Size() > kMaxRetainedContribBytes) {
           if (!synced_contrib) {
             for (cudaStream_t st : contrib_streams_) {
-              cudaStreamSynchronize(st);
+              (void)cudaStreamSynchronize(st);
             }
             synced_contrib = true;
           }
-          kv.second->Clear();
+          kv.second->ClearNoThrow();
         }
       }
     }

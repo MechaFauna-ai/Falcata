@@ -171,7 +171,7 @@ struct CHAllocator {
             return;
         }
         if (attributes.type == cudaMemoryTypeHost) {
-          CUDASUCCESS_OR_FATAL(FreePinnedHost(p));
+          CUDACleanupNoThrow(FreePinnedHost(p));
         } else {
           _mm_free(p);
         }

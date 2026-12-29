@@ -378,6 +378,10 @@ class CUDAHistogramConstructor {
 
   void Init(const Dataset* train_data, TrainingShareStates* share_state);
 
+  /*! \brief Test-only fault injection: fail the Nth (0-indexed) stream/event creation inside Init()
+   *  with cudaErrorMemoryAllocation, or disable when < 0. */
+  static void SetInitResourceFailPointForTest(int fail_index);
+
   /*! \brief cuda_plan key multiclass_concurrent: route all histogram launches, memsets, and copies through a
    *  caller-owned non-blocking stream (nullptr restores the owned streams created in Init). */
   void SetExecStream(cudaStream_t stream) {
@@ -1111,6 +1115,8 @@ class CUDAHistogramConstructor {
 
   /*! \brief Drop any pending prefill (config/data/bagging reset or destructor). */
   void InvalidateCompactPrefill();
+  /*! \brief Non-throwing variant of InvalidateCompactPrefill() for destructor teardown. */
+  void InvalidateCompactPrefillNoThrow() noexcept;
 
   /*! \brief Record that the previous tree's stream-0 / blocking-stream work has
    *  been queued, so the next prefill into *_alt_ buffers waits for it on the GPU. */

@@ -56,26 +56,18 @@ CUDADataPartition::CUDADataPartition(
 }
 
 CUDADataPartition::~CUDADataPartition() {
-  // Init creates the streams; if SetExecStream redirected cuda_streams_, destroy the saved owned streams
+  // Never throw from a destructor during stack unwinding.
   std::vector<cudaStream_t>& to_destroy = owned_cuda_streams_.empty() ? cuda_streams_ : owned_cuda_streams_;
-  for (cudaStream_t stream : to_destroy) {
-    CUDASUCCESS_OR_FATAL(cudaStreamDestroy(stream));
+  for (cudaStream_t& stream : to_destroy) {
+    DestroyCUDAStreamNoThrow(&stream);
   }
   owned_cuda_streams_.clear();
   cuda_streams_.clear();
   cuda_streams_.shrink_to_fit();
-  if (indices_copy_done_event_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaEventDestroy(indices_copy_done_event_));
-  }
-  if (aggregate_done_event_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaEventDestroy(aggregate_done_event_));
-  }
-  if (pinned_split_info_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_split_info_));
-  }
-  if (pinned_post_prune_map_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(FreePinnedHost(pinned_post_prune_map_));
-  }
+  DestroyCUDAEventNoThrow(&indices_copy_done_event_);
+  DestroyCUDAEventNoThrow(&aggregate_done_event_);
+  FreePinnedHostNoThrow(&pinned_split_info_);
+  FreePinnedHostNoThrow(&pinned_post_prune_map_);
   ReleaseSeqEvalStaging();
 }
 
@@ -116,13 +108,22 @@ void CUDADataPartition::Init() {
   cuda_leaf_output_.Resize(static_cast<size_t>(num_leaves_));
   EnsureGenBitOrderScratch();
 
-  cuda_streams_.resize(4);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[0]), __FILE__, __LINE__);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[1]), __FILE__, __LINE__);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[2]), __FILE__, __LINE__);
-  gpuAssert(cudaStreamCreate(&cuda_streams_[3]), __FILE__, __LINE__);
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&indices_copy_done_event_, cudaEventDisableTiming));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&aggregate_done_event_, cudaEventDisableTiming));
+  cuda_streams_.assign(4, nullptr);
+  for (int i = 0; i < 4; ++i) {
+    cudaStream_t tmp = nullptr;
+    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&tmp));
+    cuda_streams_[i] = tmp;
+  }
+  {
+    cudaEvent_t tmp = nullptr;
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&tmp, cudaEventDisableTiming));
+    indices_copy_done_event_ = tmp;
+  }
+  {
+    cudaEvent_t tmp = nullptr;
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&tmp, cudaEventDisableTiming));
+    aggregate_done_event_ = tmp;
+  }
 
   cuda_num_data_.InitFromHostVector(std::vector<data_size_t>{num_data_});
   use_bagging_ = false;

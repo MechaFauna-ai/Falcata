@@ -385,7 +385,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
   void EnableMulticlassStream();
   /*! \brief Restore this learner's subcomponents to their default streams. */
-  void DisableMulticlassStream();
+  void DisableMulticlassStream(bool no_throw = false);
   /*! \brief Permanently disable pointer-keyed RF count-hist caching on slots whose gradient buffers
    *  are overwritten across members or dynamic bags (e.g. CUDAEnsembleTrainer). */
   void DisableCountHistCache() { count_hist_cache_.reset(); }

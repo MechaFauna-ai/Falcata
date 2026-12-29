@@ -245,22 +245,28 @@ class PinnedStagingPool {
                                             cudaHostAllocDefault, unified_memory));
     if (pooled) {
       blocks_[static_cast<uint8_t*>(ptr)] = Block{bytes, unified_memory};
+      free_.reserve(blocks_.size());
     }
     return static_cast<uint8_t*>(ptr);
   }
 
   // back to the pool if it came from there, else freed; the caller made sure
-  // no copy still uses it
-  void Release(uint8_t* ptr) {
+  // no copy still uses it. Never throws: called from ~CUDADenseBinnerCtx().
+  void Release(uint8_t* ptr) noexcept {
     if (ptr == nullptr) {
       return;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    if (blocks_.count(ptr) != 0) {
-      free_.push_back(ptr);
-    } else {
-      CUDASUCCESS_OR_FATAL(FreePinnedHost(ptr));
+    auto it = blocks_.find(ptr);
+    if (it != blocks_.end()) {
+      try {
+        free_.push_back(ptr);
+        return;
+      } catch (...) {
+        blocks_.erase(it);
+      }
     }
+    FreePinnedHostNoThrow(&ptr);
   }
 
  private:
@@ -965,71 +971,39 @@ void CUDADenseBinnerCtx::Finalize() {
 }
 
 CUDADenseBinnerCtx::~CUDADenseBinnerCtx() {
+  // Never throw from a destructor during stack unwinding.
   // BinChunk returns with its streams idle, but one that threw may have left
-  // copies in flight: a staging block goes back to the pool only once idle
+  // copies in flight: a staging block goes back to the pool only once idle.
   for (cudaStream_t stream : {h2d_stream_, stream_, d2h_stream_}) {
     if (stream != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(stream));
+      CUDACleanupNoThrow(cudaStreamSynchronize(stream));
     }
   }
   for (int b = 0; b < 2; ++b) {
     PinnedStagingPool::Get().Release(h_in_[b]);
     PinnedStagingPool::Get().Release(h_out_[b]);
-    if (d_in_[b] != nullptr) {
-      DeallocateCUDAMemory<uint8_t>(&d_in_[b], __FILE__, __LINE__);
-    }
-    if (d_out_[b] != nullptr) {
-      DeallocateCUDAMemory<uint8_t>(&d_out_[b], __FILE__, __LINE__);
-    }
-    if (kernel_done_[b] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaEventDestroy(kernel_done_[b]));
-    }
-    if (d2h_done_[b] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaEventDestroy(d2h_done_[b]));
-    }
-    if (h2d_done_[b] != nullptr) {
-      CUDASUCCESS_OR_FATAL(cudaEventDestroy(h2d_done_[b]));
-    }
+    DeallocateCUDAMemoryNoThrow<uint8_t>(&d_in_[b]);
+    DeallocateCUDAMemoryNoThrow<uint8_t>(&d_out_[b]);
+    DestroyCUDAEventNoThrow(&kernel_done_[b]);
+    DestroyCUDAEventNoThrow(&d2h_done_[b]);
+    DestroyCUDAEventNoThrow(&h2d_done_[b]);
   }
-  if (h2d_stream_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaStreamDestroy(h2d_stream_));
-  }
-  if (stream_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaStreamDestroy(stream_));
-  }
-  if (d2h_stream_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaStreamDestroy(d2h_stream_));
-  }
-  DeallocateCUDAMemory<int>(&d_group_col_ptr_, __FILE__, __LINE__);
-  DeallocateCUDAMemory<int>(&d_group_cols_, __FILE__, __LINE__);
-  if (d_col_group_ != nullptr) {
-    DeallocateCUDAMemory<int>(&d_col_group_, __FILE__, __LINE__);
-  }
-  DeallocateCUDAMemory<uint8_t>(&d_group_width_, __FILE__, __LINE__);
-  DeallocateCUDAMemory<int64_t>(&d_group_pair_off_, __FILE__, __LINE__);
-  DeallocateCUDAMemory<uint8_t*>(&d_group_direct_, __FILE__, __LINE__);
-  if (d_group_collided_ != nullptr) {
-    DeallocateCUDAMemory<uint32_t>(&d_group_collided_, __FILE__, __LINE__);
-  }
-  if (d_lut_ != nullptr) {
-    DeallocateCUDAMemory<uint32_t>(&d_lut_, __FILE__, __LINE__);
-  }
-  if (d_col_lut_off_ != nullptr) {
-    DeallocateCUDAMemory<int64_t>(&d_col_lut_off_, __FILE__, __LINE__);
-  }
-  if (d_bounds_ != nullptr) {
-    DeallocateCUDAMemory<double>(&d_bounds_, __FILE__, __LINE__);
-  }
-  if (d_bounds_f32_ != nullptr) {
-    DeallocateCUDAMemory<float>(&d_bounds_f32_, __FILE__, __LINE__);
-  }
-  if (d_cat_bins_ != nullptr) {
-    DeallocateCUDAMemory<uint32_t>(&d_cat_bins_, __FILE__, __LINE__);
-  }
-  if (d_col_meta_ != nullptr) {
-    DeallocateCUDAMemory<CUDADenseBinnerColMeta>(&d_col_meta_, __FILE__,
-                                                 __LINE__);
-  }
+  DestroyCUDAStreamNoThrow(&h2d_stream_);
+  DestroyCUDAStreamNoThrow(&stream_);
+  DestroyCUDAStreamNoThrow(&d2h_stream_);
+  DeallocateCUDAMemoryNoThrow<int>(&d_group_col_ptr_);
+  DeallocateCUDAMemoryNoThrow<int>(&d_group_cols_);
+  DeallocateCUDAMemoryNoThrow<int>(&d_col_group_);
+  DeallocateCUDAMemoryNoThrow<uint8_t>(&d_group_width_);
+  DeallocateCUDAMemoryNoThrow<int64_t>(&d_group_pair_off_);
+  DeallocateCUDAMemoryNoThrow<uint8_t*>(&d_group_direct_);
+  DeallocateCUDAMemoryNoThrow<uint32_t>(&d_group_collided_);
+  DeallocateCUDAMemoryNoThrow<uint32_t>(&d_lut_);
+  DeallocateCUDAMemoryNoThrow<int64_t>(&d_col_lut_off_);
+  DeallocateCUDAMemoryNoThrow<double>(&d_bounds_);
+  DeallocateCUDAMemoryNoThrow<float>(&d_bounds_f32_);
+  DeallocateCUDAMemoryNoThrow<uint32_t>(&d_cat_bins_);
+  DeallocateCUDAMemoryNoThrow<CUDADenseBinnerColMeta>(&d_col_meta_);
 }
 
 bool Dataset::GPUBinDenseRows(const void* data, DenseBinnerDType dtype,

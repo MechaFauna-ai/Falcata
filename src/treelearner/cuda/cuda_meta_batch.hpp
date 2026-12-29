@@ -177,19 +177,13 @@ inline void FlushTreeStartMetaBatch() {
 class PrefillMetaBatch {
  public:
   PrefillMetaBatch() { segments_.count = 0; }
-  ~PrefillMetaBatch() {
-    Drain();
-    if (h2d_done_event_ != nullptr) {
-      gpuAssert(cudaEventDestroy(h2d_done_event_), __FILE__, __LINE__);
-    }
+  ~PrefillMetaBatch() noexcept {
+    DrainNoThrow();
+    DestroyCUDAEventNoThrow(&h2d_done_event_);
     for (int i = 0; i < 2; ++i) {
-      if (scatter_done_event_[i] != nullptr) {
-        gpuAssert(cudaEventDestroy(scatter_done_event_[i]), __FILE__, __LINE__);
-      }
+      DestroyCUDAEventNoThrow(&scatter_done_event_[i]);
     }
-    if (pinned_host_ != nullptr) {
-      gpuAssert(FreePinnedHost(pinned_host_), __FILE__, __LINE__);
-    }
+    FreePinnedHostNoThrow(&pinned_host_);
   }
 
   void BeginPrepare() {
@@ -307,6 +301,21 @@ class PrefillMetaBatch {
     for (int i = 0; i < 2; ++i) {
       if (scatter_pending_[i] && scatter_done_event_[i] != nullptr) {
         CUDASUCCESS_OR_FATAL(cudaEventSynchronize(scatter_done_event_[i]));
+        scatter_pending_[i] = false;
+      }
+    }
+    host_size_ = 0;
+    segments_.count = 0;
+  }
+
+  void DrainNoThrow() noexcept {
+    if (h2d_pending_ && h2d_done_event_ != nullptr) {
+      CUDACleanupNoThrow(cudaEventSynchronize(h2d_done_event_));
+      h2d_pending_ = false;
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (scatter_pending_[i] && scatter_done_event_[i] != nullptr) {
+        CUDACleanupNoThrow(cudaEventSynchronize(scatter_done_event_[i]));
         scatter_pending_[i] = false;
       }
     }

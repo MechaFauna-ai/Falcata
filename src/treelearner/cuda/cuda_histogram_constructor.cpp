@@ -12,7 +12,7 @@
 #include <Falcata/cuda/cuda_column_data.hpp>
 
 #include <algorithm>
-#include <mutex>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +20,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <tuple>
@@ -29,6 +30,19 @@
 namespace Falcata {
 
 namespace {
+
+std::atomic<int> g_test_init_resource_fail_countdown{-1};
+
+bool ShouldFailInitResourceForTest() {
+  int expected = g_test_init_resource_fail_countdown.load(std::memory_order_relaxed);
+  while (expected >= 0) {
+    if (g_test_init_resource_fail_countdown.compare_exchange_weak(
+            expected, expected - 1, std::memory_order_relaxed)) {
+      return expected == 0;
+    }
+  }
+  return false;
+}
 
 constexpr bool RegisterHistogramEligible(bool enabled, bool has_features, uint32_t max_bins) {
   return enabled && has_features && max_bins <= 8;
@@ -105,42 +119,30 @@ CUDAHistogramConstructor::CUDAHistogramConstructor(
   cuda_row_data_.reset();
 }
 
+void CUDAHistogramConstructor::SetInitResourceFailPointForTest(const int fail_index) {
+  g_test_init_resource_fail_countdown.store(fail_index, std::memory_order_relaxed);
+}
+
 CUDAHistogramConstructor::~CUDAHistogramConstructor() {
-  // Drain any in-flight non-blocking prefill before destroying streams, events, or buffers it reads/writes.
-  InvalidateCompactPrefill();
-  // Init created every pipeline's stream and events; pipeline_streams_[0] is the stream it created as cuda_stream_
-  // (cuda_stream_ itself may be on loan to the device levels, see ExchangeHistStream). Nothing to release when Init
-  // never ran.
+  // Never throw from a destructor: stack unwinding after an earlier CUDA OOM or runtime error
+  // must preserve the original exception instead of calling std::terminate().
+  InvalidateCompactPrefillNoThrow();
+  // Init sets pipeline_streams_[0] = cuda_stream_ immediately upon creation (and SetExecStream
+  // saves the owned streams in owned_pipeline_streams_). Destroying via pipeline_streams_ /
+  // owned_pipeline_streams_ cleanly frees every owned stream without ever touching a borrowed stream.
   for (int p = 0; p < kNumHistPipelines; ++p) {
-    if (construct_done_events_[p] != nullptr) {
-      gpuAssert(cudaEventDestroy(construct_done_events_[p]), __FILE__, __LINE__);
-    }
-    if (subtract_done_events_[p] != nullptr) {
-      gpuAssert(cudaEventDestroy(subtract_done_events_[p]), __FILE__, __LINE__);
-    }
-    cudaStream_t to_destroy = exec_stream_active_ ? owned_pipeline_streams_[p] : pipeline_streams_[p];
-    if (to_destroy != nullptr) {
-      gpuAssert(cudaStreamDestroy(to_destroy), __FILE__, __LINE__);
-    }
+    DestroyCUDAEventNoThrow(&construct_done_events_[p]);
+    DestroyCUDAEventNoThrow(&subtract_done_events_[p]);
+    cudaStream_t& to_destroy = exec_stream_active_ ? owned_pipeline_streams_[p] : pipeline_streams_[p];
+    DestroyCUDAStreamNoThrow(&to_destroy);
   }
-  if (pipeline_fanout_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(pipeline_fanout_event_), __FILE__, __LINE__);
-  }
-  if (prefetch_stream_ != nullptr) {
-    gpuAssert(cudaStreamDestroy(prefetch_stream_), __FILE__, __LINE__);
-  }
-  if (fill_done_event_alt_ != nullptr) {
-    gpuAssert(cudaEventDestroy(fill_done_event_alt_), __FILE__, __LINE__);
-  }
-  if (prefill_meta_done_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(prefill_meta_done_event_), __FILE__, __LINE__);
-  }
-  if (prev_tree_done_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(prev_tree_done_event_), __FILE__, __LINE__);
-  }
-  if (prefill_pinned_ != nullptr) {
-    gpuAssert(FreePinnedHost(prefill_pinned_), __FILE__, __LINE__);
-  }
+  cuda_stream_ = nullptr;
+  DestroyCUDAEventNoThrow(&pipeline_fanout_event_);
+  DestroyCUDAStreamNoThrow(&prefetch_stream_);
+  DestroyCUDAEventNoThrow(&fill_done_event_alt_);
+  DestroyCUDAEventNoThrow(&prefill_meta_done_event_);
+  DestroyCUDAEventNoThrow(&prev_tree_done_event_);
+  FreePinnedHostNoThrow(&prefill_pinned_);
 }
 
 void CUDAHistogramConstructor::InitFeatureMetaInfo(const Dataset* train_data, const std::vector<uint32_t>& feature_hist_offsets) {
@@ -2547,6 +2549,19 @@ void CUDAHistogramConstructor::InvalidateCompactPrefill() {
   compact_view_from_prefill_ = false;
 }
 
+void CUDAHistogramConstructor::InvalidateCompactPrefillNoThrow() noexcept {
+  if (prefill_in_flight_ && fill_done_event_alt_ != nullptr) {
+    CUDACleanupNoThrow(cudaEventSynchronize(fill_done_event_alt_));
+    prefill_in_flight_ = false;
+    prefill_meta_pending_ = false;
+  } else if (prefill_meta_pending_ && prefill_meta_done_event_ != nullptr) {
+    CUDACleanupNoThrow(cudaEventSynchronize(prefill_meta_done_event_));
+    prefill_meta_pending_ = false;
+  }
+  prefill_valid_ = false;
+  compact_view_from_prefill_ = false;
+}
+
 void CUDAHistogramConstructor::RecordPrevTreeDone() {
   if (prev_tree_done_event_ == nullptr) return;
   CUDASUCCESS_OR_FATAL(cudaEventRecord(prev_tree_done_event_, 0));
@@ -2680,33 +2695,53 @@ void CUDAHistogramConstructor::Init(const Dataset* train_data, TrainingShareStat
       }
     }
   }
+  auto create_stream_safe = [](cudaStream_t* out, bool use_prio, unsigned int flags, int prio) {
+    if (ShouldFailInitResourceForTest()) {
+      CUDASUCCESS_OR_FATAL(cudaErrorMemoryAllocation);
+    }
+    cudaStream_t tmp = nullptr;
+    if (use_prio) {
+      CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&tmp, flags, prio));
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaStreamCreate(&tmp));
+    }
+    *out = tmp;
+  };
+  auto create_event_safe = [](cudaEvent_t* out) {
+    if (ShouldFailInitResourceForTest()) {
+      CUDASUCCESS_OR_FATAL(cudaErrorMemoryAllocation);
+    }
+    cudaEvent_t tmp = nullptr;
+    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&tmp, cudaEventDisableTiming));
+    *out = tmp;
+  };
   int low_prio = 0, high_prio = 0;
   CUDASUCCESS_OR_FATAL(cudaDeviceGetStreamPriorityRange(&low_prio, &high_prio));
   if (FalcataPlan::Get().compact_prefill_dt && low_prio > high_prio) {
     // Higher scheduling priority for active histogram constructs than low-priority background prefill.
-    CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&cuda_stream_, cudaStreamDefault, low_prio - 1));
+    create_stream_safe(&cuda_stream_, true, cudaStreamDefault, low_prio - 1);
   } else {
-    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_stream_));
+    create_stream_safe(&cuda_stream_, false, cudaStreamDefault, 0);
   }
+  pipeline_streams_[0] = cuda_stream_;
   // Low-priority non-blocking side stream for the next-tree compact-view prefill: must not
   // synchronize with the legacy default stream or starve active tree kernels.
-  CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&prefetch_stream_, cudaStreamNonBlocking, low_prio));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&fill_done_event_alt_, cudaEventDisableTiming));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&prefill_meta_done_event_, cudaEventDisableTiming));
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&prev_tree_done_event_, cudaEventDisableTiming));
+  create_stream_safe(&prefetch_stream_, true, cudaStreamNonBlocking, low_prio);
+  create_event_safe(&fill_done_event_alt_);
+  create_event_safe(&prefill_meta_done_event_);
+  create_event_safe(&prev_tree_done_event_);
   compact_partition_hist_offsets_uploaded_ = false;
   // Lightweight (timing-disabled) events used to order the best split finder's
   // per-leaf kernels after histogram construction/subtraction without a device sync.
   // One (stream, event-pair) pipeline per concurrently-processed sibling pair.
-  pipeline_streams_[0] = cuda_stream_;
   for (int p = 1; p < kNumHistPipelines; ++p) {
-    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&pipeline_streams_[p]));
+    create_stream_safe(&pipeline_streams_[p], false, cudaStreamDefault, 0);
   }
   for (int p = 0; p < kNumHistPipelines; ++p) {
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&construct_done_events_[p], cudaEventDisableTiming));
-    CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&subtract_done_events_[p], cudaEventDisableTiming));
+    create_event_safe(&construct_done_events_[p]);
+    create_event_safe(&subtract_done_events_[p]);
   }
-  CUDASUCCESS_OR_FATAL(cudaEventCreateWithFlags(&pipeline_fanout_event_, cudaEventDisableTiming));
+  create_event_safe(&pipeline_fanout_event_);
 
   cuda_need_fix_histogram_features_.InitFromHostVector(need_fix_histogram_features_);
   cuda_need_fix_histogram_features_num_bin_aligned_.InitFromHostVector(need_fix_histogram_features_num_bin_aligend_);

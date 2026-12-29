@@ -1693,6 +1693,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_survival_forest.cpp
         tests/cpp_tests/test_cuda_oblique_adaptive_mhld.cpp
         tests/cpp_tests/test_cuda_catset_forest.cpp
+        tests/cpp_tests/test_cuda_destructor_noexcept.cpp
         tests/cpp_tests/test_cuda_era_objectives.cpp
         tests/cpp_tests/test_cuda_goss_pl_era_oblique.cpp
         tests/cpp_tests/test_cuda_piecewise_linear_tree.cpp

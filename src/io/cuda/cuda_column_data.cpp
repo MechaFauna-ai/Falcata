@@ -184,7 +184,7 @@ void CUDAColumnData::ScoreNodeStaging::Release() {
       host_pinned[i] = false;
     }
   }
-  device_scratch.Clear();
+  device_scratch.ClearNoThrow();
   any_allocated = false;
   used_custom_stream = false;
   next_slot = 0;

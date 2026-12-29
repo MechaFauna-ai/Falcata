@@ -73,35 +73,25 @@ CUDABestSplitFinder::CUDABestSplitFinder(
 }
 
 CUDABestSplitFinder::~CUDABestSplitFinder() {
-  // Init creates the streams; if SetExecStream redirected cuda_streams_, destroy the saved owned streams
+  // Never throw from a destructor during stack unwinding.
   std::vector<cudaStream_t>& to_destroy = owned_cuda_streams_.empty() ? cuda_streams_ : owned_cuda_streams_;
-  for (cudaStream_t stream : to_destroy) {
-    gpuAssert(cudaStreamDestroy(stream), __FILE__, __LINE__);
+  for (cudaStream_t& stream : to_destroy) {
+    DestroyCUDAStreamNoThrow(&stream);
   }
   owned_cuda_streams_.clear();
   cuda_streams_.clear();
   cuda_streams_.shrink_to_fit();
-  if (pinned_leaf_best_split_info_ != nullptr) {
-    gpuAssert(FreePinnedHost(pinned_leaf_best_split_info_), __FILE__, __LINE__);
-  }
+  FreePinnedHostNoThrow(&pinned_leaf_best_split_info_);
   if (level_node_masks_copied_ != nullptr) {
-    gpuAssert(cudaEventSynchronize(level_node_masks_copied_), __FILE__, __LINE__);
-    gpuAssert(cudaEventDestroy(level_node_masks_copied_), __FILE__, __LINE__);
+    CUDACleanupNoThrow(cudaEventSynchronize(level_node_masks_copied_));
+    DestroyCUDAEventNoThrow(&level_node_masks_copied_);
   }
-  if (host_level_node_masks_ != nullptr) {
-    gpuAssert(FreePinnedHost(host_level_node_masks_), __FILE__, __LINE__);
-  }
-  if (host_level_node_tasks_ != nullptr) {
-    gpuAssert(FreePinnedHost(host_level_node_tasks_), __FILE__, __LINE__);
-  }
+  FreePinnedHostNoThrow(&host_level_node_masks_);
+  FreePinnedHostNoThrow(&host_level_node_tasks_);
   for (int i = 0; i < 2; ++i) {
-    if (cegb_nccl_ready_events_[i] != nullptr) {
-      gpuAssert(cudaEventDestroy(cegb_nccl_ready_events_[i]), __FILE__, __LINE__);
-    }
+    DestroyCUDAEventNoThrow(&cegb_nccl_ready_events_[i]);
   }
-  if (cegb_nccl_done_event_ != nullptr) {
-    gpuAssert(cudaEventDestroy(cegb_nccl_done_event_), __FILE__, __LINE__);
-  }
+  DestroyCUDAEventNoThrow(&cegb_nccl_done_event_);
 }
 
 void CUDABestSplitFinder::InitFeatureMetaInfo(const Dataset* train_data) {
@@ -164,11 +154,17 @@ void CUDABestSplitFinder::Init() {
     // Higher priority than the low-priority non-blocking compact_prefill_dt stream so
     // device_tree / find kernels are never starved by background next-tree prefills.
     const int prio = low_prio - 1;
-    CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&cuda_streams_[0], cudaStreamDefault, prio));
-    CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&cuda_streams_[1], cudaStreamDefault, prio));
+    for (int i = 0; i < 2; ++i) {
+      cudaStream_t tmp = nullptr;
+      CUDASUCCESS_OR_FATAL(cudaStreamCreateWithPriority(&tmp, cudaStreamDefault, prio));
+      cuda_streams_[i] = tmp;
+    }
   } else {
-    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[0]));
-    CUDASUCCESS_OR_FATAL(cudaStreamCreate(&cuda_streams_[1]));
+    for (int i = 0; i < 2; ++i) {
+      cudaStream_t tmp = nullptr;
+      CUDASUCCESS_OR_FATAL(cudaStreamCreate(&tmp));
+      cuda_streams_[i] = tmp;
+    }
   }
   cuda_best_split_info_buffer_.ResizeDiscard(8);
   SetCUDAMemory<int>(cuda_best_split_info_buffer_.RawData(), 0, 8, __FILE__, __LINE__);

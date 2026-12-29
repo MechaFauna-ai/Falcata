@@ -150,6 +150,45 @@ cudaError_t AllocatePinnedHost(T** host_ptr, size_t size_in_bytes, unsigned int 
 /*! \brief free a block of AllocatePinnedHost (or cudaHostAlloc) */
 cudaError_t FreePinnedHost(void* host_ptr);
 
+/*! \brief Consume a CUDA error during destructor / teardown cleanup without throwing.
+ *  Clears any sticky per-thread CUDA error so a failed cleanup never calls std::terminate()
+ *  during stack unwinding or poisons subsequent operations. */
+inline void CUDACleanupNoThrow(cudaError_t err) noexcept {
+  if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+    (void)cudaGetLastError();
+  }
+}
+
+template <typename T>
+inline void DeallocateCUDAMemoryNoThrow(T** ptr) noexcept {
+  if (ptr != nullptr && *ptr != nullptr) {
+    CUDACleanupNoThrow(cudaFree(reinterpret_cast<void*>(*ptr)));
+    *ptr = nullptr;
+  }
+}
+
+inline void DestroyCUDAStreamNoThrow(cudaStream_t* stream) noexcept {
+  if (stream != nullptr && *stream != nullptr) {
+    CUDACleanupNoThrow(cudaStreamDestroy(*stream));
+    *stream = nullptr;
+  }
+}
+
+inline void DestroyCUDAEventNoThrow(cudaEvent_t* event) noexcept {
+  if (event != nullptr && *event != nullptr) {
+    CUDACleanupNoThrow(cudaEventDestroy(*event));
+    *event = nullptr;
+  }
+}
+
+template <typename T>
+inline void FreePinnedHostNoThrow(T** ptr) noexcept {
+  if (ptr != nullptr && *ptr != nullptr) {
+    CUDACleanupNoThrow(FreePinnedHost(reinterpret_cast<void*>(*ptr)));
+    *ptr = nullptr;
+  }
+}
+
 /*! \brief On Jetson AGX Thor (CUDAHardware::ats_bandwidth_cliff), allocate and immediately free a
  *  48 MiB cudaHostAllocDefault block to clear the persistent ATS memory-bandwidth degradation left by
  *  large unpinned/registered H2D transfers. No-op on all other devices or under unified_memory:off. */
@@ -506,8 +545,16 @@ class CUDAVector {
     std::swap(owns_, other->owns_);
   }
 
-  ~CUDAVector() {
-    ReleaseStorage();
+  ~CUDAVector() noexcept {
+    ReleaseStorageNoThrow();
+  }
+
+  /*! \brief Release storage without throwing (safe to call from destructors during stack unwinding). */
+  void ClearNoThrow() noexcept {
+    ReleaseStorageNoThrow();
+    size_ = 0;
+    capacity_ = 0;
+    owns_ = true;
   }
 
   std::vector<T> ToHost() {
@@ -550,6 +597,14 @@ class CUDAVector {
   void ReleaseStorage() {
     if (owns_) {
       DeallocateCUDAMemory<T>(&data_, __FILE__, __LINE__);
+    } else {
+      data_ = nullptr;
+    }
+  }
+
+  void ReleaseStorageNoThrow() noexcept {
+    if (owns_) {
+      DeallocateCUDAMemoryNoThrow<T>(&data_);
     } else {
       data_ = nullptr;
     }

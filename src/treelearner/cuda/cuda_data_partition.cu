@@ -3589,20 +3589,16 @@ void CUDADataPartition::ReleaseSeqEvalStaging() {
   for (int i = 0; i < kSeqEvalStagingSlots; ++i) {
     if (seq_eval_events_[i] != nullptr) {
       if (seq_eval_event_pending_[i]) {
-        (void)cudaEventSynchronize(seq_eval_events_[i]);
+        CUDACleanupNoThrow(cudaEventSynchronize(seq_eval_events_[i]));
         seq_eval_event_pending_[i] = false;
       }
-      CUDASUCCESS_OR_FATAL(cudaEventDestroy(seq_eval_events_[i]));
-      seq_eval_events_[i] = nullptr;
+      DestroyCUDAEventNoThrow(&seq_eval_events_[i]);
     }
-    if (seq_eval_host_slots_[i] != nullptr) {
-      CUDASUCCESS_OR_FATAL(FreePinnedHost(seq_eval_host_slots_[i]));
-      seq_eval_host_slots_[i] = nullptr;
-    }
+    FreePinnedHostNoThrow(&seq_eval_host_slots_[i]);
     seq_eval_host_caps_[i] = 0;
   }
   seq_eval_next_slot_ = 0;
-  cuda_seq_eval_nodes_.Clear();
+  cuda_seq_eval_nodes_.ClearNoThrow();
 }
 
 bool CUDADataPartition::UpdateTrainScoreSeqEval(

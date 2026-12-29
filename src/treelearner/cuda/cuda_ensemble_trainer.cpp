@@ -732,7 +732,7 @@ CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
   }
   for (CUDASingleGPUTreeLearner* slot : slots_) {
     if (slot != nullptr) {
-      slot->DisableMulticlassStream();
+      slot->DisableMulticlassStream(/*no_throw=*/true);
     }
   }
   for (cudaEvent_t ev : slot_bag_done_events_) {

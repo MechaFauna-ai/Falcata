@@ -8206,27 +8206,15 @@ bool CUDASingleGPUTreeLearner::SelectiveR3DeviceUsable() const {
 }
 
 void CUDASingleGPUTreeLearner::ReleaseSelectiveR3LiveBuffers() {
-  if (r3_live_device_blob_ != nullptr) {
-    cudaFree(r3_live_device_blob_);
-    r3_live_device_blob_ = nullptr;
-  }
-  if (r3_live_par_state_ != nullptr) {
-    cudaFree(r3_live_par_state_);
-    r3_live_par_state_ = nullptr;
-  }
-  if (r3_live_final_device_ != nullptr) {
-    cudaFree(r3_live_final_device_);
-    r3_live_final_device_ = nullptr;
-  }
-  if (r3_live_final_pinned_ != nullptr) {
-    FreePinnedHost(r3_live_final_pinned_);
-    r3_live_final_pinned_ = nullptr;
-  }
-  r3_live_rec_info_.Clear();
-  r3_live_rec_cat_inner_.Clear();
-  r3_live_rec_data_start_.Clear();
-  r3_live_rec_num_data_.Clear();
-  r3_live_leaf_live_.Clear();
+  DeallocateCUDAMemoryNoThrow(&r3_live_device_blob_);
+  DeallocateCUDAMemoryNoThrow(&r3_live_par_state_);
+  DeallocateCUDAMemoryNoThrow(&r3_live_final_device_);
+  FreePinnedHostNoThrow(&r3_live_final_pinned_);
+  r3_live_rec_info_.ClearNoThrow();
+  r3_live_rec_cat_inner_.ClearNoThrow();
+  r3_live_rec_data_start_.ClearNoThrow();
+  r3_live_rec_num_data_.ClearNoThrow();
+  r3_live_leaf_live_.ClearNoThrow();
   r3_live_final_bytes_ = 0;
   r3_live_num_leaves_ = 0;
   r3_live_record_capacity_ = 0;
@@ -11468,12 +11456,16 @@ void CUDASingleGPUTreeLearner::EnableMulticlassStream() {
   multiclass_stream_active_ = true;
 }
 
-void CUDASingleGPUTreeLearner::DisableMulticlassStream() {
+void CUDASingleGPUTreeLearner::DisableMulticlassStream(bool no_throw) {
   if (!multiclass_stream_active_) {
     return;
   }
   if (multiclass_exec_stream_ != nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(multiclass_exec_stream_));
+    if (no_throw) {
+      CUDACleanupNoThrow(cudaStreamSynchronize(multiclass_exec_stream_));
+    } else {
+      CUDASUCCESS_OR_FATAL(cudaStreamSynchronize(multiclass_exec_stream_));
+    }
   }
   multiclass_stream_active_ = false;
   cuda_smaller_leaf_splits_->SetStream(nullptr);

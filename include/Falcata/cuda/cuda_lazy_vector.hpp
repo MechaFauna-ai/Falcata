@@ -27,7 +27,7 @@ class CUDALazyVector {
   CUDALazyVector(CUDALazyVector&&) = delete;
   CUDALazyVector& operator=(CUDALazyVector&&) = delete;
 
-  ~CUDALazyVector() { ClearDevice(); }
+  ~CUDALazyVector() noexcept { ClearDeviceNoThrow(); }
 
   void Set(const T* values, size_t size, int device_id) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -62,9 +62,9 @@ class CUDALazyVector {
         CUDASUCCESS_OR_FATAL(cudaSetDevice(device_id_));
       }
     }
-    ~DeviceScope() {
+    ~DeviceScope() noexcept {
       if (previous_ != device_id_) {
-        CUDASUCCESS_OR_FATAL(cudaSetDevice(previous_));
+        CUDACleanupNoThrow(cudaSetDevice(previous_));
       }
     }
 
@@ -77,6 +77,24 @@ class CUDALazyVector {
     if (device_.Size() != 0) {
       DeviceScope scope(device_id_);
       device_.Clear();
+    }
+  }
+
+  void ClearDeviceNoThrow() noexcept {
+    if (device_.Size() != 0) {
+      int prev = -1;
+      const bool got_dev = (cudaGetDevice(&prev) == cudaSuccess);
+      bool switched = false;
+      if (got_dev && prev != device_id_) {
+        switched = (cudaSetDevice(device_id_) == cudaSuccess);
+        if (!switched) {
+          (void)cudaGetLastError();
+        }
+      }
+      device_.ClearNoThrow();
+      if (switched) {
+        CUDACleanupNoThrow(cudaSetDevice(prev));
+      }
     }
   }
 

@@ -77,16 +77,16 @@ CUDATree::CUDATree(Tree&& host_tree, double* dev_leaf_values, std::shared_ptr<CU
   }
 }
 
-CUDATree::~CUDATree() {
+CUDATree::~CUDATree() noexcept {
   // CUDAVector members handle their own deallocation. ToHost() may have
   // already released the stream — guard against double-destroy and never
   // destroy a stream borrowed from the tree learner.
-  if (cuda_stream_ != nullptr && owns_cuda_stream_) {
-    gpuAssert(cudaStreamDestroy(cuda_stream_), __FILE__, __LINE__);
+  if (owns_cuda_stream_) {
+    DestroyCUDAStreamNoThrow(&cuda_stream_);
+  } else {
+    cuda_stream_ = nullptr;
   }
-  if (prepared_leaf_value_ != nullptr) {
-    gpuAssert(cudaFree(prepared_leaf_value_), __FILE__, __LINE__);
-  }
+  DeallocateCUDAMemoryNoThrow(&prepared_leaf_value_);
 }
 
 void CUDATree::PrepareRetainedLeafValues(const int num_leaves) {
