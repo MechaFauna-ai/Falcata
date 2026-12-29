@@ -651,7 +651,7 @@ nn = falcata.NeuralTabularModel(
     learning_rate=2e-3,
     weight_decay=1e-3,
     dropout=0.10,
-    device_type="cuda",       # "cuda" | "cpu"
+    device_type="auto",       # "auto" | "cuda" | "metal" | "cpu"
     seed=42,
     num_threads=0,
     time_limit=None,          # optional wall-clock budget in seconds
@@ -660,7 +660,7 @@ nn.fit_cv(X_num_train, X_cat_train, y_train, fold_ids)
 preds = nn.predict(X_num_test, X_cat_test)
 ```
 
-Zero-dependency native C++/CUDA TabM-mini BatchEnsemble MLP with per-fold 64-knot RankGauss numeric preprocessing, Periodic Sinusoidal Embeddings (PLR), and learned categorical embeddings (`FLC_NeuralTabularFitCVEx` / `FLC_NeuralTabularPredictEx`). See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
+Zero-dependency native C++/CUDA/Metal TabM-mini BatchEnsemble MLP with per-fold 64-knot RankGauss numeric preprocessing, Periodic Sinusoidal Embeddings (PLR), and learned categorical embeddings (`FLC_NeuralTabularFitCVEx2` / `FLC_NeuralTabularPredictEx2`). See [Diverse Ensembles & AutoML](../guides/diverse-ensembles-automl.md).
 
 ---
 
