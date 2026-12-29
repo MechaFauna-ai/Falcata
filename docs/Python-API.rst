@@ -23,6 +23,11 @@ Training API
     train
     cv
     many_target_importance
+    fit_many
+    FitManyBinnedMatrix
+    FitManyResult
+    gbm_step
+    GbmStepResult
     paired_group_bootstrap
     PairedBootstrapResult
     cross_fit_teacher
@@ -41,6 +46,40 @@ Scikit-learn API
     FalcataExtraTreesRegressor
     FalcataRandomForestClassifier
     FalcataRandomForestRegressor
+    FalcataIsolationForest
+
+Survival Analysis
+-----------------
+
+.. autosummary::
+    :toctree: pythonapi/
+
+    uno_concordance_index
+    cox_predict_survival_function
+
+Genotype and Packed-Bit Data
+----------------------------
+
+.. autosummary::
+    :toctree: pythonapi/
+
+    read_plink_bed
+    read_plink_pgen
+    dataset_from_packed_bits
+    dataset_bit_widths
+
+Gene Networks and Feature Interactions
+--------------------------------------
+
+.. autosummary::
+    :toctree: pythonapi/
+
+    grn.grnboost2
+    grn.genie3
+    grn.diy
+    grn.region_to_gene
+    irf.irf
+    irf.IterativeRandomForest
 
 Dask API
 --------

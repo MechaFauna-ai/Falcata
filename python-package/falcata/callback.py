@@ -64,6 +64,25 @@ class EarlyStopException(Exception):
 # Callback environment used by callbacks
 @dataclass
 class CallbackEnv:
+    """State of the training loop, passed to every callback.
+
+    Attributes
+    ----------
+    model : Booster or CVBooster
+        The model in training (a ``CVBooster`` in ``cv()``).
+    params : dict
+        Training parameters.
+    iteration : int
+        Current iteration, starting at ``begin_iteration``.
+    begin_iteration : int
+        First iteration of this training run.
+    end_iteration : int
+        End of this training run (exclusive).
+    evaluation_result_list : list of tuple or None
+        ``(dataset_name, metric_name, metric_value, maximize)`` for each metric, with the standard deviation
+        over the folds as a fifth item in ``cv()``. None before an iteration.
+    """
+
     model: Union[Booster, "CVBooster"]
     params: Dict[str, Any]
     iteration: int

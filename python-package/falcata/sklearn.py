@@ -2938,6 +2938,22 @@ class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
         return hasattr(self, "_impl_") and self._impl_.__sklearn_is_fitted__()
 
     def fit(self, X: Any, y: Any = None, sample_weight: Any = None) -> "FalcataIsolationForest":
+        """Fit the forest.
+
+        Parameters
+        ----------
+        X : array-like or sparse matrix of shape = [n_samples, n_features]
+            Training samples, at least two. NaN is allowed.
+        y : None
+            Not used, there for the scikit-learn API.
+        sample_weight : array-like of shape = [n_samples] or None, optional (default=None)
+            Checked but not used: every sample counts the same.
+
+        Returns
+        -------
+        self : FalcataIsolationForest
+            Fitted estimator.
+        """
         del y
         X_val = _FalcataValidateData(
             self,
@@ -2989,14 +3005,50 @@ class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
         )
 
     def score_samples(self, X: Any) -> np.ndarray:
+        """Return the negated anomaly score of each sample.
+
+        Parameters
+        ----------
+        X : array-like or sparse matrix of shape = [n_samples, n_features]
+            Input samples. NaN is allowed.
+
+        Returns
+        -------
+        scores : numpy array of shape = [n_samples]
+            Scores in [-1, 0). Lower means more anomalous.
+        """
         X_val = self._validate_score_input(X)
         return self._impl_.score_samples(X_val)
 
     def decision_function(self, X: Any) -> np.ndarray:
+        """Return ``score_samples(X) - offset_``.
+
+        Parameters
+        ----------
+        X : array-like or sparse matrix of shape = [n_samples, n_features]
+            Input samples. NaN is allowed.
+
+        Returns
+        -------
+        scores : numpy array of shape = [n_samples]
+            Negative for outliers, zero or positive for inliers.
+        """
         X_val = self._validate_score_input(X)
         return self._impl_.decision_function(X_val)
 
     def predict(self, X: Any) -> np.ndarray:
+        """Label each sample as inlier or outlier.
+
+        Parameters
+        ----------
+        X : array-like or sparse matrix of shape = [n_samples, n_features]
+            Input samples. NaN is allowed.
+
+        Returns
+        -------
+        labels : numpy array of shape = [n_samples]
+            1 for inliers, -1 for outliers.
+        """
         X_val = self._validate_score_input(X)
         return self._impl_.predict(X_val)
 
