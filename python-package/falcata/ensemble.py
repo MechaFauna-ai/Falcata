@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import ctypes
 import math
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from os import environ
+from pathlib import Path
 from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -16,15 +18,19 @@ from .basic import (
     _C_API_DTYPE_FLOAT32,
     _C_API_DTYPE_FLOAT64,
     _LIB,
+    _NUMERIC_TYPES,
     Booster,
     Dataset,
     FalcataError,
     _c_str,
     _ConfigAliases,
+    _is_numeric,
+    _is_numpy_1d_array,
     _log_info,
     _param_dict_to_str,
     _resolve_device_type,
     _safe_call,
+    _to_string,
     _validate_params_if_strict,
 )
 from .compat import PANDAS_INSTALLED, pd_DataFrame
@@ -445,6 +451,70 @@ def _average_normalized_ranks(vals: np.ndarray) -> np.ndarray:
         is_binary=False,
         raw_score=True,
     )
+
+
+_INT32_RE = re.compile(r"^([+-]?)0*([0-9]+)$")
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
+_CPP_TRIM_CHARS = " \f\n\r\t\v"
+
+
+def _format_override_value(val: Any) -> Tuple[bool, str]:
+    """Format a single parameter override value the same way ``_param_dict_to_str`` does.
+
+    Returns ``(is_unset, text)`` where ``is_unset`` is True when the value is omitted or serializes to an
+    empty/whitespace parameter string (e.g. ``None``, ``""``, ``" "``, ``[]``, ``[""]``). Unsupported types
+    return ``(False, "")`` so ``_param_dict_to_str`` still raises ``TypeError``.
+    """
+    if val is None:
+        return True, ""
+    if isinstance(val, (list, tuple, set)) or _is_numpy_1d_array(val):
+        text = ",".join(map(_to_string, val))
+        return not text.strip(_CPP_TRIM_CHARS), text
+    if isinstance(val, str):
+        return not val.strip(_CPP_TRIM_CHARS), val
+    if isinstance(val, (Path, _NUMERIC_TYPES)) or _is_numeric(val):
+        text = f"{val}"
+        return not text.strip(_CPP_TRIM_CHARS), text
+    return False, ""
+
+
+def _parse_int32_token(token: str) -> Optional[int]:
+    m = _INT32_RE.match(token)
+    if m is None:
+        return None
+    sign, digits = m.groups()
+    if len(digits) > 10:
+        return None
+    parsed = int(sign + digits)
+    if parsed < _INT32_MIN or parsed > _INT32_MAX:
+        return None
+    return parsed
+
+
+def _parse_explicit_int32_seed(val: Any) -> Tuple[Optional[int], bool]:
+    r"""Parse an explicit seed override consistently with ``_param_dict_to_str`` and C++ ``Config::Str2Map``.
+
+    Returns ``(parsed_seed, needs_normalize)`` where ``needs_normalize`` is True when leading ``[ \t\n\r]``
+    surrounded an otherwise clean integer token (e.g. ``" 9"``) so the caller should store the normalized integer
+    in the member override dict for C++ parity.
+    """
+    is_unset, text = _format_override_value(val)
+    if is_unset:
+        return None, False
+    # Exact C++ Config::Str2Map + KV2MapCollect sequence: split on [ \t\n\r], Common::Trim, RemoveQuotationSymbol.
+    first_tok = re.split(r"[ \t\n\r]+", text, maxsplit=1)[0]
+    cleaned = first_tok.strip(_CPP_TRIM_CHARS).strip("'\"")
+    parsed = _parse_int32_token(cleaned)
+    if parsed is not None:
+        return parsed, False
+    # Preserve compatibility for whitespace-padded integer strings like " 9" / "\t9" by normalizing both paths.
+    if text and text[0] in " \t\n\r":
+        stripped = text.strip(_CPP_TRIM_CHARS).strip("'\"")
+        parsed_ws = _parse_int32_token(stripped)
+        if parsed_ws is not None:
+            return parsed_ws, True
+    return None, False
 
 
 def _get_param_by_aliases(params: Dict[str, Any], main_param_name: str, default: Any = None) -> Any:
@@ -2629,13 +2699,12 @@ class Ensemble:
         base_seed = self.members_spec.base_seed
         for i in range(k):
             explicit_bs = _get_param_by_aliases(per_member[i], "bagging_seed")
-            if explicit_bs is None or (isinstance(explicit_bs, str) and not explicit_bs.strip()):
-                explicit_bagging_seeds.append(None)
-            else:
-                try:
-                    explicit_bagging_seeds.append(int(str(explicit_bs).strip()))
-                except ValueError:
-                    explicit_bagging_seeds.append(None)
+            parsed_bs, needs_norm = _parse_explicit_int32_seed(explicit_bs)
+            if needs_norm and parsed_bs is not None:
+                for alias in _ConfigAliases.get("bagging_seed"):
+                    per_member[i].pop(alias, None)
+                per_member[i]["bagging_seed"] = parsed_bs
+            explicit_bagging_seeds.append(parsed_bs)
             s = base_seed if self.members_spec.seeds == "shared" else (base_seed + i)
             seeds = {
                 "bagging_seed": (dynamic_rus_seeds or {}).get(i, s),
@@ -2643,14 +2712,11 @@ class Ensemble:
                 "feature_fraction_seed": s if self.feature_sampling == "per_member" else base_seed,
             }
             for key, seed in seeds.items():
-                # a seed that is set under an alias must not be replaced by the default; empty strings count as unset
+                # a seed that is set under an alias must not be replaced by the default; empty values count as unset
                 cur_val = _get_param_by_aliases(per_member[i], key)
-                if cur_val is None or (isinstance(cur_val, str) and not cur_val.strip()):
+                if _format_override_value(cur_val)[0]:
                     for alias in _ConfigAliases.get(key):
-                        if alias in per_member[i] and (
-                            per_member[i][alias] is None
-                            or (isinstance(per_member[i][alias], str) and not per_member[i][alias].strip())
-                        ):
+                        if alias in per_member[i] and _format_override_value(per_member[i][alias])[0]:
                             per_member[i].pop(alias, None)
                     per_member[i][key] = seed
         return per_member, classes, explicit_bagging_seeds

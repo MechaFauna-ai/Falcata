@@ -2,6 +2,7 @@
 """bagging_seed selects the rows drawn by BalancedRUS, BalancedROS, Bootstrap, and Subsample (#1442)."""
 
 import os
+from enum import IntEnum
 
 import numpy as np
 import pytest
@@ -357,3 +358,92 @@ def test_cpu_cuda_parity_for_bagging_seed_row_policies(rows, policy_code, row_pa
         return ens.fit(X, y).oof_raw_[:, 0]
 
     np.testing.assert_allclose(fit("cpu"), fit("cuda"), rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=skip_unless_cuda)])
+@pytest.mark.parametrize(("rows", "policy_code", "row_param"), STATIC_ROW_POLICIES)
+def test_ensemble_bagging_seed_single_element_containers_and_col_arrays(rows, policy_code, row_param, device):
+    """One-element lists/tuples/sets and (k, 1) arrays for bagging_seed and aliases select static row policy seeds (#1458)."""
+    del policy_code, row_param
+    X, y = _binary_data(n=2400)
+    params = {"objective": "binary", "num_leaves": 5, "verbosity": -1, "device_type": device}
+    if device == "cuda":
+        params.update(DETERMINISTIC)
+    ds = flc.Dataset(X, y, params=params).construct()
+
+    def fit_preds(overrides, *, member_seeds=None):
+        ens = flc.Ensemble(
+            params=params,
+            members=flc.Bags(k=2, rows=rows, base_seed=5),
+            overrides=overrides,
+            num_boost_round=5,
+        ).fit(ds, member_seeds=member_seeds)
+        return [b.predict(X[:200]) for b in ens.boosters_], [
+            b.dump_model()["tree_info"][0]["tree_structure"]["internal_count"] for b in ens.boosters_
+        ]
+
+    ref_preds, ref_counts = fit_preds({"bagging_seed": [9, 10]})
+    expected_counts = [int(np.count_nonzero(flc.build_row_mult(y, rows=rows, seed=s, device=device))) for s in (9, 10)]
+    if isinstance(rows, (flc.Subsample, flc.BalancedRUS)):
+        assert ref_counts == expected_counts
+
+    class _SeedEnum(IntEnum):
+        A = 9
+        B = 10
+
+    for override in (
+        {"bagging_seed": [[9], [10]]},
+        {"bagging_seed": np.array([[9], [10]])},
+        {"bagging_seed": [(9,), (10,)]},
+        {"bagging_seed": [{9}, {10}]},
+        {"bagging_seed": [["9"], ["10"]]},
+        {"bagging_seed": np.array([[9], [10]], dtype=np.int32)},
+        {"bagging_fraction_seed": [[9], [10]]},
+        {"bagging_fraction_seed": np.array([[9], [10]])},
+        {"bagging_seed": [" 9", "\t10"]},
+        {"bagging_seed": ["9\f", "\v10"]},
+        {"bagging_seed": ["'9'", ['"10"']]},
+        {"bagging_seed": ["0" * 4500 + "9", "00010"]},
+        {"bagging_seed": [_SeedEnum.A, _SeedEnum.B]},
+    ):
+        preds, counts = fit_preds(override)
+        assert counts == ref_counts
+        np.testing.assert_array_equal(preds, ref_preds)
+
+    # Empty containers count as unset, falling back to member_seeds (matching None / "").
+    unset_preds, unset_counts = fit_preds({"bagging_seed": [[], [""]]}, member_seeds=[9, 10])
+    assert unset_counts == ref_counts
+    np.testing.assert_array_equal(unset_preds, ref_preds)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=skip_unless_cuda)])
+@pytest.mark.parametrize(
+    "bad_seeds",
+    [
+        [9.0, 10.0],
+        [[9.0], [10.0]],
+        ["9x", "10"],
+        [["9x"], ["10"]],
+        [True, False],
+        [[True], [False]],
+        [[9, 10], [11, 12]],
+        [np.array([9, 10]), np.array([11, 12])],
+        [[[9]], [[10]]],
+        ["9_0", "10"],
+        [2**31, 10],
+        ["9" * 4500, "10"],
+    ],
+)
+def test_ensemble_bagging_seed_invalid_values_still_rejected(bad_seeds, device):
+    """Invalid bagging_seed values (floats, bools, malformed strings, multi-element lists, overflow) are rejected."""
+    X, y = _binary_data(n=500)
+    params = {"objective": "binary", "num_leaves": 5, "verbosity": -1, "device_type": device}
+    ds = flc.Dataset(X, y, params=params).construct()
+    ens = flc.Ensemble(
+        params=params,
+        members=flc.Bags(k=2, rows=flc.Subsample(0.5), base_seed=5),
+        overrides={"bagging_seed": bad_seeds},
+        num_boost_round=1,
+    )
+    with pytest.raises(flc.basic.FalcataError, match="bagging_seed"):
+        ens.fit(ds)
