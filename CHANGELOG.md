@@ -204,6 +204,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `member_seeds=nullptr` now fall back to `bagging_seed` consistently on CPU, Metal, and
   CUDA, and an explicit `member_seeds[k] = 0` is no longer treated as unset for dynamic
   `BalancedRUS`.
+- Fixed: `DiverseEnsemble` with `task="multiclass"` silently ignored `rows=Bootstrap()`
+  and `rows=Subsample(...)` on CPU and CUDA (#1446).
 - Fixed: on CUDA, a family's or member's own `bagging_seed` had no effect with
   `BalancedRUS(dynamic=True)`. On the CPU, `Ensemble.fit(member_seeds=...)` had no effect
   there, and on both devices an `Ensemble` ignored a member's seeds under an alias such as
