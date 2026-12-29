@@ -380,7 +380,7 @@ __device__ void EvalNumFeatureWarp32(
   const bool is_fin_boundary = (lane < n_fin) && (lane == n_fin - 1 || sbin < next_sbin);
   const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, is_fin_boundary);
   const uint32_t below = bmask & ((lane == 0) ? 0u : ((1u << lane) - 1u));
-  const int prev_b = (below == 0u) ? -1 : (31 - __clz(below));
+  const int prev_b = (below == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(below))));
   const int prev_b_idx = (prev_b >= 0) ? prev_b : 0;
   const double shfl_pg = __shfl_sync(0xFFFFFFFFu, pg, prev_b_idx);
   const double shfl_ph = __shfl_sync(0xFFFFFFFFu, ph, prev_b_idx);
@@ -569,7 +569,7 @@ __device__ void EvalNumFeatureWarp64(
 
   // Per-bin (g, h) & exact RoundInt(bin_h * cnt_factor) for half 0.
   const uint32_t below0 = bm0 & ((lane == 0) ? 0u : ((1u << lane) - 1u));
-  const int pb0 = (below0 == 0u) ? -1 : (31 - __clz(below0));
+  const int pb0 = (below0 == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(below0))));
   const int pb0_idx = (pb0 >= 0) ? pb0 : 0;
   const double shfl_pg0 = __shfl_sync(0xFFFFFFFFu, pg0, pb0_idx);
   const double shfl_ph0 = __shfl_sync(0xFFFFFFFFu, ph0, pb0_idx);
@@ -585,8 +585,8 @@ __device__ void EvalNumFeatureWarp64(
 
   // Per-bin (g, h) & exact RoundInt(bin_h * cnt_factor) for half 1.
   const uint32_t below1 = bm1 & ((lane == 0) ? 0u : ((1u << lane) - 1u));
-  const int pb1 = (below1 == 0u) ? -1 : (31 - __clz(below1));
-  const int last_bm0 = (bm0 == 0u) ? -1 : (31 - __clz(bm0));
+  const int pb1 = (below1 == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(below1))));
+  const int last_bm0 = (bm0 == 0u) ? -1 : (31 - static_cast<int>(__clz(static_cast<int>(bm0))));
   const int last_bm0_idx = (last_bm0 >= 0) ? last_bm0 : 0;
   const int pb1_idx = (pb1 >= 0) ? pb1 : 0;
   const double shfl_pg1_0 = __shfl_sync(0xFFFFFFFFu, pg0, last_bm0_idx);
