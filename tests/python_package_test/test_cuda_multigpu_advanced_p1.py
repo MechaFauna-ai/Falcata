@@ -416,3 +416,36 @@ def test_negative_binomial_dispersion_follows_the_booster_on_two_gpus():
     for step, ((disp_one, pred_one), (disp_two, pred_two)) in enumerate(zip(run(1), run(2), strict=True)):
         assert disp_two == pytest.approx(disp_one, rel=1e-8), step
         np.testing.assert_allclose(pred_two, pred_one, rtol=1e-6, err_msg=str(step))
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+def test_random_forest_follows_new_labels_on_two_gpus(tree_learner):
+    """The forest kept the gradients of the old labels on the GPUs."""
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(6000, 5))
+    y = X[:, 0] + rng.normal(size=6000) * 0.1
+
+    def fit(num_gpu):
+        params = {
+            "objective": "regression",
+            "boosting": "rf",
+            "bagging_fraction": 0.6,
+            "bagging_freq": 1,
+            "device_type": "cuda",
+            "num_leaves": 15,
+            "deterministic": True,
+            "verbosity": -1,
+            "num_gpu": num_gpu,
+        }
+        if num_gpu > 1:
+            params["tree_learner"] = tree_learner
+        train = flc.Dataset(X, label=y, params=params, free_raw_data=False)
+        booster = flc.Booster(params, train)
+        for _ in range(3):
+            booster.update()
+        train.set_label(3.0 - y)
+        for _ in range(3):
+            booster.update()
+        return booster.predict(X)
+
+    np.testing.assert_allclose(fit(2), fit(1), rtol=0, atol=1e-5)

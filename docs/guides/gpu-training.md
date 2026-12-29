@@ -38,6 +38,9 @@ In the **depth-limited regime** where every level before the depth cap can split
 
 For **non-quantized** training (`quant_mode="none"`), depth-limited trees at any depth (`max_depth >= 1` with `2^max_depth <= num_leaves + 1`; single GPU, scalar leaves, including categorical features, L1/path smoothing, and device per-node feature masks) also execute as complete device trees, using global bitonic select past depth 12 and pair chunking under tight VRAM.
 
+!!! note "One leaf short of a full tree"
+    With `num_leaves = 2^max_depth - 1`, one split of a full tree has to be left out. Complete device trees leave out the smallest gain of the last level. The CPU leaves out the split that leaf-wise growth would reach last, which can be another one when a child gains more than its parent. In a test built from such interactions, 1 of 50 trees differed from the CPU's. With `num_leaves = 2^max_depth`, nothing is left out.
+
 ### 2. Selective Leaf-Wise Growth on the Device (`selective_r3_device`)
 
 When the leaf budget binds before `max_depth` (`2^max_depth > num_leaves + 1`, or `max_depth=-1`), greedy leaf-wise growth cannot split every leaf at a level:

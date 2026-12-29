@@ -2462,6 +2462,10 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
         }
         thread_data->ResetIsConstantHessian(is_const_hess);
       });
+  if (std::is_same<GBDT_T, RF>::value && reset_obj) {
+    // a forest keeps its gradients for all trees: compute them again now that the GPUs hold the new labels
+    this->Boosting();
+  }
   InitNCCLFeatureNeutralizers();
   nccl_grad_batch_remaining_ = 0;
   this->InvalidateFlatForest();
