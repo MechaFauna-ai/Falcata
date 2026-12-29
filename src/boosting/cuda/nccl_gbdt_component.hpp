@@ -781,6 +781,13 @@ class NCCLGBDTComponent: public NCCLInfo {
     }
   }
 
+  void ZeroTrainScore() {
+    if (train_score_updater_ == nullptr) {
+      return;
+    }
+    train_score_updater_->ZeroScores();
+  }
+
   void ResetObjective(const Config* config, const Dataset* global_train_data, const bool feature_parallel,
                       const bool sync_nccl_weights = true) {
     if (config->objective == std::string("none") || config->objective == std::string("custom")) {

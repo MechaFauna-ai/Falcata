@@ -355,6 +355,33 @@ void CUDAScoreUpdater::ResetToInitScore() {
   }
 }
 
+void CUDAScoreUpdater::ZeroScores() {
+  const size_t total_size = cuda_score_.Size();
+  if (total_size == 0) {
+    return;
+  }
+  SetCUDAMemory<double>(cuda_score_.RawData(), 0, total_size, __FILE__, __LINE__);
+  if (!boosting_on_cuda_) {
+    CHECK_EQ(score_.size(), total_size);
+    ScoreUpdater::ZeroScores();
+  }
+}
+
+void CUDAScoreUpdater::AddHostScoreDelta(const double* delta, size_t total_size) {
+  CHECK_EQ(total_size, cuda_score_.Size());
+  if (total_size == 0) {
+    return;
+  }
+  CUDAVector<double> device_delta(total_size);
+  CopyFromHostToCUDADevice<double>(device_delta.RawData(), delta, total_size, __FILE__, __LINE__);
+  LaunchAddScoreVectorKernel(device_delta.RawData(), total_size);
+  SynchronizeCUDADevice(__FILE__, __LINE__);
+  if (!boosting_on_cuda_) {
+    CHECK_EQ(score_.size(), total_size);
+    ScoreUpdater::AddHostScoreDelta(delta, total_size);
+  }
+}
+
 }  // namespace Falcata
 
 #endif  // USE_CUDA

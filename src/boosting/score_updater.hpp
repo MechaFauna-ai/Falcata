@@ -72,6 +72,18 @@ class ScoreUpdater {
     }
   }
 
+  /*! \brief Add a host-side per-row score delta vector across all output planes (size == score_size()). */
+  virtual void AddHostScoreDelta(const double* delta, size_t total_size) {
+    CHECK_EQ(total_size, score_.size());
+    if (total_size == 0) {
+      return;
+    }
+#pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (total_size >= 1024)
+    for (int64_t i = 0; i < static_cast<int64_t>(total_size); ++i) {
+      score_[static_cast<size_t>(i)] += delta[static_cast<size_t>(i)];
+    }
+  }
+
   virtual inline void MultiplyScore(double val, int cur_tree_id) {
     const size_t offset = static_cast<size_t>(num_data_) * cur_tree_id;
 #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 512) if (num_data_ >= 1024)
@@ -142,6 +154,13 @@ class ScoreUpdater {
     if (init_score != nullptr && data_->metadata().num_init_score() != total_size) {
       Log::Fatal("ResetToInitScore: Dataset init_score size (%" PRId64 ") does not match expected score size (%" PRId64 ").",
                  data_->metadata().num_init_score(), total_size);
+    }
+  }
+
+  /*! \brief Reset scores to 0.0 unconditionally (ignoring Dataset init_score). */
+  virtual void ZeroScores() {
+    if (!score_.empty()) {
+      std::memset(score_.data(), 0, score_.size() * sizeof(double));
     }
   }
 

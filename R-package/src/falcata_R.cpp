@@ -830,6 +830,17 @@ SEXP FLC_BoosterGetCurrentIteration_R(SEXP handle, SEXP out) {
   R_API_END();
 }
 
+SEXP FLC_BoosterNormalizeInitScore_R(SEXP handle, SEXP scores) {
+  R_API_BEGIN();
+  _AssertBoosterHandleNotNull(handle);
+  SEXP out = PROTECT(Rf_duplicate(Rf_coerceVector(scores, REALSXP)));
+  const R_xlen_t n = Rf_xlength(out);
+  CHECK_CALL(FLC_BoosterNormalizeInitScore(R_ExternalPtrAddr(handle), REAL(out), static_cast<int64_t>(n)));
+  UNPROTECT(1);
+  return out;
+  R_API_END();
+}
+
 SEXP FLC_BoosterNumModelPerIteration_R(SEXP handle, SEXP out) {
   R_API_BEGIN();
   _AssertBoosterHandleNotNull(handle);
@@ -1873,6 +1884,7 @@ static const R_CallMethodDef CallEntries[] = {
   {"FLC_BoosterUpdateOneIterCustom_R"           , (DL_FUNC) &FLC_BoosterUpdateOneIterCustom_R           , 4},
   {"FLC_BoosterRollbackOneIter_R"               , (DL_FUNC) &FLC_BoosterRollbackOneIter_R               , 1},
   {"FLC_BoosterGetCurrentIteration_R"           , (DL_FUNC) &FLC_BoosterGetCurrentIteration_R           , 2},
+  {"FLC_BoosterNormalizeInitScore_R"            , (DL_FUNC) &FLC_BoosterNormalizeInitScore_R            , 2},
   {"FLC_BoosterGetOOBStopIterations_R"          , (DL_FUNC) &FLC_BoosterGetOOBStopIterations_R          , 1},
   {"FLC_BoosterNumModelPerIteration_R"          , (DL_FUNC) &FLC_BoosterNumModelPerIteration_R          , 2},
   {"FLC_BoosterNumberOfTotalModel_R"            , (DL_FUNC) &FLC_BoosterNumberOfTotalModel_R            , 2},

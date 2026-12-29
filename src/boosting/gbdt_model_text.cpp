@@ -695,9 +695,13 @@ std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, i
   const int start_model = model_range.first;
   const int num_used_model = model_range.second;
   const int num_trees = std::max(0, num_used_model - start_model);
-  if (HasForestTreeScales() && num_trees > 0) {
+  if (HasForestTreeScalesForRange(start_model, num_used_model)) {
     header.append("merged_forest=");
     header.append(ForestTreeScalesToString(start_model, num_used_model));
+    header.push_back('\n');
+  } else if (HasMergedMemberTreesForRange(start_model, num_used_model)) {
+    header.append("merged_members=");
+    header.append(MergedMemberTreesToString(start_model, num_used_model));
     header.push_back('\n');
   }
 
@@ -1235,8 +1239,12 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   // (assigned in both cases: an RF starts with true, and a merged forest is a plain sum)
   average_output_ = key_vals.count("average_output") > 0;
   forest_tree_scales_.clear();
+  merged_member_trees_.clear();
   if (key_vals.count("merged_forest")) {
     ParseForestTreeScales(key_vals["merged_forest"]);
+  }
+  if (key_vals.count("merged_members")) {
+    ParseMergedMemberTrees(key_vals["merged_members"]);
   }
 
   // get feature names
@@ -1389,6 +1397,10 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   InvalidateFlatForest();
   num_iteration_for_pred_ = static_cast<int>(models_.size()) / num_tree_per_iteration_;
   num_init_iteration_ = num_iteration_for_pred_;
+  init_iterations_need_scoring_ = false;
+  continued_from_averaged_rf_ = false;
+  continued_from_init_score_ = false;
+  refitted_dropped_init_score_ = false;
   boost_from_average_bias_.clear();
   shrink_factors_.clear();
   iter_ = 0;
@@ -1561,10 +1573,20 @@ void GBDT::CheckLoadedForestTreeScales() {
   if (models_.empty()) {
     return;  // also the header of a binary model, whose trees follow
   }
+  if (!forest_tree_scales_.empty() && !merged_member_trees_.empty()) {
+    Log::Fatal("Model file cannot specify both merged_forest and merged_members");
+  }
   if (!forest_tree_scales_.empty()) {
     if (average_output_ || forest_tree_scales_.size() != models_.size()) {
       Log::Fatal("Model file has an invalid merged_forest entry: %zu trees, but the model %s %zu",
                  forest_tree_scales_.size(), average_output_ ? "averages its" : "has", models_.size());
+    }
+    return;
+  }
+  if (!merged_member_trees_.empty()) {
+    if (average_output_ || merged_member_trees_.size() != models_.size()) {
+      Log::Fatal("Model file has an invalid merged_members entry: %zu trees, but the model %s %zu",
+                 merged_member_trees_.size(), average_output_ ? "averages its" : "has", models_.size());
     }
     return;
   }
@@ -1581,6 +1603,145 @@ void GBDT::CheckLoadedForestTreeScales() {
     }
   }
   forest_tree_scales_.assign(models_.size(), {1.0 / num_iterations, 0.0});
+}
+
+std::string GBDT::MergedMemberTreesToString(int start_model, int end_model) const {
+  std::stringstream buf;
+  Common::C_stringstream(buf);
+  buf << std::setprecision(std::numeric_limits<double>::max_digits10);
+  // runs of equal entries, as count:member_id:kind:scale:bias:learning_rate:orig_shrinkage
+  for (int i = start_model; i < end_model;) {
+    int next = i + 1;
+    while (next < end_model && merged_member_trees_[next] == merged_member_trees_[i]) ++next;
+    const MergedMemberTree& m = merged_member_trees_[i];
+    const char kind_ch = (m.kind == MergedMemberKind::kForestBreiman) ? 'b'
+                       : (m.kind == MergedMemberKind::kForestNoAvg)   ? 'o'
+                       : (m.kind == MergedMemberKind::kForest)        ? 'f'
+                       : (m.kind == MergedMemberKind::kDART)          ? 'd'
+                       : (m.kind == MergedMemberKind::kGBDTNoAvg)     ? 'n'
+                                                                      : 'g';
+    buf << (i == start_model ? "" : " ") << (next - i) << ":" << m.member_id << ":" << kind_ch << ":" << m.scale
+        << ":" << m.bias << ":" << m.learning_rate << ":" << m.orig_shrinkage;
+    i = next;
+  }
+  return buf.str();
+}
+
+void GBDT::ParseMergedMemberTrees(const std::string& text) {
+  constexpr int64_t kMaxTrees = 1 << 24;
+  for (const auto& run : Common::Split(text.c_str(), ' ')) {
+    const auto parts = Common::Split(run.c_str(), ':');
+    int count = 0;
+    MergedMemberTree entry;
+    bool kind_ok = false;
+    if (parts.size() == 7 && parts[2].size() == 1) {
+      if (parts[2][0] == 'g') {
+        entry.kind = MergedMemberKind::kGBDT;
+        kind_ok = true;
+      } else if (parts[2][0] == 'n') {
+        entry.kind = MergedMemberKind::kGBDTNoAvg;
+        kind_ok = true;
+      } else if (parts[2][0] == 'd') {
+        entry.kind = MergedMemberKind::kDART;
+        kind_ok = true;
+      } else if (parts[2][0] == 'f') {
+        entry.kind = MergedMemberKind::kForest;
+        kind_ok = true;
+      } else if (parts[2][0] == 'o') {
+        entry.kind = MergedMemberKind::kForestNoAvg;
+        kind_ok = true;
+      } else if (parts[2][0] == 'b') {
+        entry.kind = MergedMemberKind::kForestBreiman;
+        kind_ok = true;
+      }
+    }
+    if (!kind_ok || !Common::AtoiAndCheck(parts[0].c_str(), &count) ||
+        !Common::AtoiAndCheck(parts[1].c_str(), &entry.member_id) ||
+        *Common::AtofPrecise(parts[3].c_str(), &entry.scale) != '\0' ||
+        *Common::AtofPrecise(parts[4].c_str(), &entry.bias) != '\0' ||
+        *Common::AtofPrecise(parts[5].c_str(), &entry.learning_rate) != '\0' ||
+        *Common::AtofPrecise(parts[6].c_str(), &entry.orig_shrinkage) != '\0' ||
+        count <= 0 || !entry.IsValid() ||
+        static_cast<int64_t>(merged_member_trees_.size()) + count > kMaxTrees) {
+      Log::Fatal("Model file has an invalid merged_members entry '%s'", run.substr(0, 64).c_str());
+    }
+    merged_member_trees_.insert(merged_member_trees_.end(), static_cast<size_t>(count), entry);
+  }
+}
+
+bool GBDT::HasBreimanForestParameters(double* out_smoothing) const {
+  bool is_breiman = false;
+  double smoothing = 1.0;
+  if (config_ != nullptr) {
+    is_breiman = config_->rf_breiman_leaves && num_tree_per_iteration_ == 1 &&
+                 (config_->objective == std::string("binary") ||
+                  config_->objective == std::string("binary_logloss")) &&
+                 config_->focal_gamma <= 0.0 && config_->focal_alpha < 0.0 &&
+                 config_->asl_gamma_neg <= 0.0 && config_->binary_pos_margin <= 0.0;
+    smoothing = config_->rf_leaf_smoothing;
+  } else {
+    const std::string param_str = FormatLoadedParameter();
+    const bool obj_bin = (objective_function_ != nullptr &&
+                          std::string(objective_function_->GetName()) == std::string("binary"));
+    is_breiman = (num_tree_per_iteration_ == 1) && obj_bin &&
+                 param_str.find("[rf_breiman_leaves: 1]") != std::string::npos;
+    if (is_breiman) {
+      const std::string key = "[rf_leaf_smoothing: ";
+      const size_t pos = param_str.find(key);
+      if (pos != std::string::npos) {
+        const size_t val_start = pos + key.size();
+        const size_t val_end = param_str.find(']', val_start);
+        if (val_end != std::string::npos) {
+          double parsed = 1.0;
+          const std::string val = param_str.substr(val_start, val_end - val_start);
+          if (*Common::AtofPrecise(val.c_str(), &parsed) == '\0' && std::isfinite(parsed) && parsed >= 0.0) {
+            smoothing = parsed;
+          }
+        }
+      }
+    }
+  }
+  if (out_smoothing != nullptr) {
+    *out_smoothing = (std::isfinite(smoothing) && smoothing >= 0.0) ? smoothing : 1.0;
+  }
+  return is_breiman;
+}
+
+double GBDT::MemberLearningRate() const {
+  if (config_ != nullptr && config_->learning_rate > 0.0 && std::isfinite(config_->learning_rate)) {
+    return TreeShrinkage();
+  }
+  const std::string param_str = FormatLoadedParameter();
+  auto parse_param = [&](const std::string& name, double* out) -> bool {
+    const std::string key = "[" + name + ": ";
+    const size_t pos = param_str.find(key);
+    if (pos == std::string::npos) {
+      return false;
+    }
+    const size_t val_start = pos + key.size();
+    const size_t val_end = param_str.find(']', val_start);
+    if (val_end == std::string::npos) {
+      return false;
+    }
+    const std::string val = param_str.substr(val_start, val_end - val_start);
+    return *Common::AtofPrecise(val.c_str(), out) == '\0' && std::isfinite(*out);
+  };
+  double lr = 0.0;
+  if (parse_param("learning_rate", &lr) && lr > 0.0) {
+    double tpg = 1.0;
+    int trees_per_gradient = 1;
+    if (parse_param("trees_per_gradient", &tpg) && tpg >= 2.0) {
+      trees_per_gradient = static_cast<int>(tpg);
+    }
+    return BatchedShrinkage(lr, trees_per_gradient);
+  }
+  if (num_tree_per_iteration_ > 0 && models_.size() > static_cast<size_t>(num_tree_per_iteration_)) {
+    const double s = models_[static_cast<size_t>(num_tree_per_iteration_)]->shrinkage();
+    if (s > 0.0 && std::isfinite(s)) {
+      return s;
+    }
+  }
+  return 0.0;
 }
 
 std::string GBDT::FormatLoadedParameter() const {
@@ -1680,8 +1841,12 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   }
   const int num_trees = std::max(0, end_model - start_model);
   cloned->models_.resize(static_cast<size_t>(num_trees));
-  if (HasForestTreeScales() && num_trees > 0) {
+  if (HasForestTreeScalesForRange(start_model, end_model)) {
     cloned->forest_tree_scales_.assign(forest_tree_scales_.begin() + start_model, forest_tree_scales_.begin() + end_model);
+  }
+  if (HasMergedMemberTreesForRange(start_model, end_model)) {
+    cloned->merged_member_trees_.assign(merged_member_trees_.begin() + start_model,
+                                        merged_member_trees_.begin() + end_model);
   }
 
   // Compute the target log-scale for the cloned range directly in log-space:
@@ -2136,6 +2301,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         }
       }
       merged->models_.resize(jobs.size());
+      bool member_scales_known = !forest_shares_as_margins;
       if (only_forests && scales_known) {
         merged->forest_tree_scales_.reserve(jobs.size());
         for (const MergeJob& job : jobs) {
@@ -2156,6 +2322,18 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
             break;
           }
         }
+      } else if (!only_forests && member_scales_known) {
+        for (int k = 0; k < K; ++k) {
+          if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
+            const GBDT* m = members[k];
+            if (!m->average_output_ && !m->HasForestTreeScales() && !m->HasMergedMemberTrees() &&
+                m->HasForestParameters()) {
+              // Pre-1.5.0 merged forest without recorded scales: cannot safely invert its scale.
+              member_scales_known = false;
+              break;
+            }
+          }
+        }
       }
       const int nthreads = (jobs.size() >= 256) ? OMP_NUM_THREADS() : 1;
       OMP_INIT_EX();
@@ -2171,6 +2349,99 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
+      if (!only_forests && member_scales_known) {
+        merged->merged_member_trees_.reserve(jobs.size());
+        int next_member_id = 0;
+        int cur_k = -1;
+        int cur_base_id = 0;
+        std::unordered_map<int, int> inner_id_map;
+        double cur_member_lr = 0.0;
+        MergedMemberKind cur_kind = MergedMemberKind::kGBDT;
+        for (size_t idx = 0; idx < jobs.size(); ++idx) {
+          const MergeJob& job = jobs[idx];
+          const GBDT* member = members[job.member_idx];
+          if (job.member_idx != cur_k) {
+            cur_k = job.member_idx;
+            inner_id_map.clear();
+            if (!member->HasMergedMemberTrees()) {
+              cur_base_id = next_member_id++;
+              if (member->average_output_ || member->HasForestTreeScales()) {
+                double breiman_smooth = 1.0;
+                if (member->HasBreimanForestParameters(&breiman_smooth)) {
+                  cur_kind = MergedMemberKind::kForestBreiman;
+                  cur_member_lr = breiman_smooth;
+                } else {
+                  cur_kind = member->HasBoostFromAverage() ? MergedMemberKind::kForest : MergedMemberKind::kForestNoAvg;
+                  cur_member_lr = 0.0;
+                }
+              } else if (member->HasDartParameters()) {
+                cur_kind = MergedMemberKind::kDART;
+                cur_member_lr = member->MemberLearningRate();
+              } else {
+                cur_kind = member->HasBoostFromAverage() ? MergedMemberKind::kGBDT : MergedMemberKind::kGBDTNoAvg;
+                cur_member_lr = member->MemberLearningRate();
+              }
+            }
+          }
+          MergedMemberTree entry;
+          if (member->HasMergedMemberTrees()) {
+            const MergedMemberTree& inner = member->merged_member_trees_[job.tree_idx];
+            auto it = inner_id_map.find(inner.member_id);
+            if (it == inner_id_map.end()) {
+              const int mapped = next_member_id++;
+              inner_id_map[inner.member_id] = mapped;
+              entry.member_id = mapped;
+            } else {
+              entry.member_id = it->second;
+            }
+            entry.kind = inner.kind;
+            entry.scale = job.eff_w * inner.scale;
+            entry.bias = job.eff_w * inner.bias;
+            entry.learning_rate = inner.learning_rate;
+            entry.orig_shrinkage = inner.orig_shrinkage;
+          } else if (member->HasForestTreeScales()) {
+            const ForestTreeScale& inner = member->forest_tree_scales_[job.tree_idx];
+            entry.member_id = cur_base_id;
+            entry.kind = cur_kind;
+            entry.scale = job.eff_w * inner.scale;
+            entry.bias = job.eff_w * inner.bias;
+            entry.learning_rate = cur_member_lr;
+            entry.orig_shrinkage = 1.0;
+          } else {
+            entry.member_id = cur_base_id;
+            entry.kind = cur_kind;
+            entry.scale = job.eff_w;
+            entry.bias = 0.0;
+            entry.learning_rate = cur_member_lr;
+            if (IsForestMemberKind(cur_kind)) {
+              entry.orig_shrinkage = 1.0;
+            } else {
+              const double src_shrink = member->models_[job.tree_idx]->shrinkage();
+              entry.orig_shrinkage = (std::isfinite(src_shrink) && src_shrink > 0.0) ? src_shrink : 0.0;
+            }
+          }
+          merged->merged_member_trees_.push_back(entry);
+        }
+        for (size_t c = 0; c < C; ++c) {
+          const double b_c = !class_intercepts.empty() ? class_intercepts[c] : intercept;
+          if (b_c != 0.0) {
+            MergedMemberTree& entry = merged->merged_member_trees_[c];
+            if (entry.orig_shrinkage == 0.0 && entry.IsValid()) {
+              const double inferred = merged->models_[c]->shrinkage() / entry.scale;
+              if (std::isfinite(inferred) && inferred > 0.0) {
+                entry.orig_shrinkage = inferred;
+              }
+            }
+            entry.bias += b_c;
+          }
+        }
+        for (const MergedMemberTree& entry : merged->merged_member_trees_) {
+          if (!entry.IsValid()) {
+            merged->merged_member_trees_.clear();
+            break;
+          }
+        }
+      }
       if (!class_intercepts.empty()) {
         for (size_t c = 0; c < C; ++c) {
           if (class_intercepts[c] != 0.0) {

@@ -74,6 +74,8 @@ inline int LGBM_DatasetGetNumFeature(DatasetHandle handle, int* out) { return FL
 inline int LGBM_DatasetGetFeatureNumBin(DatasetHandle handle, int feature, int* out) { return FLC_DatasetGetFeatureNumBin(handle, feature, out); }
 inline int LGBM_DatasetAddFeaturesFrom(DatasetHandle target, DatasetHandle source) { return FLC_DatasetAddFeaturesFrom(target, source); }
 inline int LGBM_BoosterGetLinear(BoosterHandle handle, int* out) { return FLC_BoosterGetLinear(handle, out); }
+inline int LGBM_BoosterGetAverageOutput(BoosterHandle handle, int* out) { return FLC_BoosterGetAverageOutput(handle, out); }
+inline int LGBM_BoosterNormalizeInitScore(BoosterHandle handle, double* scores, int64_t num_scores) { return FLC_BoosterNormalizeInitScore(handle, scores, num_scores); }
 inline int LGBM_BoosterGetLeafValueDim(BoosterHandle handle, int* out) { return FLC_BoosterGetLeafValueDim(handle, out); }
 inline int LGBM_BoosterOutputsClassShares(BoosterHandle handle, int* out) { return FLC_BoosterOutputsClassShares(handle, out); }
 inline int LGBM_BoosterConvertOutput(BoosterHandle handle, int64_t num_rows, const double* raw_scores, double* out_scores) { return FLC_BoosterConvertOutput(handle, num_rows, raw_scores, out_scores); }

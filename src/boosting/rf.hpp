@@ -1733,6 +1733,9 @@ class RF : public GBDT {
       const double scale = 1.0 / static_cast<double>(num_iterations);
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         ScaleTreeScore(train_score_updater_.get(), cur_tree_id, scale);
+        for (auto& score_updater : valid_score_updater_) {
+          ScaleTreeScore(score_updater.get(), cur_tree_id, scale);
+        }
       }
     }
   }

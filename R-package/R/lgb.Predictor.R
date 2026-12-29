@@ -62,6 +62,15 @@ Predictor <- R6::R6Class(
 
     },
 
+    # Normalize raw scores into starting margins for continued training (e.g. averaged RF -> sum)
+    normalize_init_score = function(scores) {
+      return(.Call(
+        FLC_BoosterNormalizeInitScore_R
+        , private$handle
+        , as.numeric(scores)
+      ))
+    },
+
     # Predict from data
     predict = function(data,
                        start_iteration = NULL,

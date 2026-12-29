@@ -405,6 +405,17 @@ FALCATA_C_EXPORT SEXP FLC_BoosterGetCurrentIteration_R(
 );
 
 /*!
+* \brief Normalize raw scores of init_model into starting margins for continued training
+* \param handle Booster handle of init_model
+* \param scores Numeric vector of raw scores (modified in copy and returned)
+* \return Normalized numeric vector
+*/
+FALCATA_C_EXPORT SEXP FLC_BoosterNormalizeInitScore_R(
+  SEXP handle,
+  SEXP scores
+);
+
+/*!
 * \brief Get when oob_early_stopping_window stopped each output of the model
 * \param handle Booster handle
 * \return Integer vector: per output, the number of iterations when it stopped, 0 if it has not; empty when it is off

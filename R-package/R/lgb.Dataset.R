@@ -340,6 +340,7 @@ Dataset <- R6::R6Class(
 
         # Not needed to transpose, for is col_marjor
         init_score <- as.vector(init_score)
+        init_score <- private$predictor$normalize_init_score(init_score)
         private$info$init_score <- init_score
 
       }
