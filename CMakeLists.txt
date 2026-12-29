@@ -1462,6 +1462,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_arrow.cpp
       tests/cpp_tests/test_arrow_deprecated.cpp
       tests/cpp_tests/test_bin_mapper_serialize.cpp
+      tests/cpp_tests/test_bio_packed_io.cpp
       tests/cpp_tests/test_binary_default_predicate.cpp
       tests/cpp_tests/test_binary_ranking_metrics_radix.cpp
       tests/cpp_tests/test_booster_clone.cpp
