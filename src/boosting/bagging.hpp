@@ -69,7 +69,7 @@ class BaggingSampleStrategy : public SampleStrategy {
       cuda_row_mult_.Resize(static_cast<size_t>(num_data_));
       CopyFromHostToCUDADevice<uint8_t>(cuda_row_mult_.RawData(), host_row_mult_.data(),
                                         static_cast<size_t>(num_data_), __FILE__, __LINE__);
-      cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+      cuda_bag_data_indices_.Clear();
     }
     #endif  // USE_CUDA
   }
@@ -443,6 +443,9 @@ class BaggingSampleStrategy : public SampleStrategy {
         #ifdef USE_CUDA
         if (config_->device_type == std::string("cuda")) {
           if (tree_learner != nullptr) {
+            if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+              cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+            }
             CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
             tree_learner->SetBaggingData(nullptr, cuda_bag_data_indices_.RawData(), bag_data_cnt_);
           }
@@ -462,6 +465,9 @@ class BaggingSampleStrategy : public SampleStrategy {
         #ifdef USE_CUDA
         if (config_->device_type == std::string("cuda")) {
           if (tree_learner != nullptr) {
+            if (cuda_bag_data_indices_.Size() < static_cast<size_t>(num_data_)) {
+              cuda_bag_data_indices_.Resize(static_cast<size_t>(num_data_));
+            }
             CopyFromHostToCUDADevice<data_size_t>(cuda_bag_data_indices_.RawData(), bag_data_indices_.data(), static_cast<size_t>(num_data_), __FILE__, __LINE__);
             tree_learner->SetBaggingData(tmp_subset_.get(), cuda_bag_data_indices_.RawData(),
                                          bag_data_cnt_);
@@ -540,7 +546,9 @@ class BaggingSampleStrategy : public SampleStrategy {
       bag_data_indices_.resize(num_data_);
       #ifdef USE_CUDA
       if (config_->device_type == std::string("cuda")) {
-        cuda_bag_data_indices_.Resize(num_data_);
+        // Leave empty until Bagging() writes valid row indices; HandBagToTreeLearner() checks Size()
+        // and would otherwise hand uninitialized GPU memory to SetBaggingData (e.g. after RefitTrees).
+        cuda_bag_data_indices_.Clear();
       }
       #endif  // USE_CUDA
       if (!config_->bagging_by_query) {

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 import falcata as flc
+from falcata import DiverseEnsemble, ModelSpec
 
 DEVICES = [
     "cpu",
@@ -94,10 +95,13 @@ def test_refit_many_and_a_second_refit(device):
         _assert_same(again, merged.refit(X, targets[:, t], decay_rate=0.0), X)
 
 
+@pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("extra", [{"rf_breiman_leaves": True}, {"linear_tree": True}, {"extra_trees": True}])
-def test_refit_with_options_of_the_forest(extra):
+def test_refit_with_options_of_the_forest(extra, device):
+    if "linear_tree" in extra and device == "cuda":
+        pytest.skip("CUDA linear_tree RF is unsupported")
     objective = "regression" if "linear_tree" in extra else "binary"
-    forest = _forest(objective, 8, **extra)
+    forest = _forest(objective, 8, device, **extra)
     X, y = _data(objective, seed=5, shift=0.4)
     merged = flc.merge_boosters([forest], weights=[0.7], intercept=0.2)
     for decay_rate in (0.0, 0.6, 1.0):
@@ -209,3 +213,97 @@ def test_a_corrupt_entry_is_an_error(entry):
         flc.Booster(model_str=text.replace(line, f"merged_forest={entry}"))
     with pytest.raises(flc.basic.FalcataError, match="invalid merged_forest entry"):
         flc.Booster(model_str=text.replace(line, f"average_output\n{line}"))
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_intercept_only_and_negative_weight_forest_merges(device):
+    forests = [_forest("regression", 6, device, seed=1), _forest("regression", 4, device, seed=2)]
+    X, y = _data("regression", seed=5, shift=0.5)
+    # All-zero weights (intercept-only constant forest merge) must refit cleanly for all decay rates.
+    const_merged = flc.merge_boosters(forests[:1], weights=[0.0], intercept=3.5)
+    for decay_rate in (0.0, 0.5, 1.0):
+        refitted = const_merged.refit(X, y, decay_rate=decay_rate)
+        expected_val = decay_rate * 3.5 + (1.0 - decay_rate) * float(np.mean(y))
+        np.testing.assert_allclose(refitted.predict(X), expected_val, rtol=1e-6, atol=1e-6)
+    # Negative weights preserve exact refit equivalence.
+    neg_merged = flc.merge_boosters(forests, weights=[1.2, -0.3], intercept=0.1)
+    for decay_rate in (0.0, 0.4, 1.0):
+        parts = [m.refit(X, y, decay_rate=decay_rate) for m in forests]
+        expected = flc.merge_boosters(parts, weights=[1.2, -0.3], intercept=0.1)
+        _assert_same(neg_merged.refit(X, y, decay_rate=decay_rate), expected, X)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("order", [("rf", "gbdt"), ("gbdt", "rf")])
+def test_mixed_poisson_large_labels_refit_stays_finite(order, device):
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(500, 5))
+    y = np.full(500, 10000.0) * np.exp(0.1 * X[:, 0])
+    members = {
+        "rf": flc.train(_params("poisson", device, **FOREST), flc.Dataset(X, y), 10),
+        "gbdt": flc.train(_params("poisson", device), flc.Dataset(X, y), 10),
+    }
+    merged = flc.merge_boosters([members[name] for name in order], weights=[0.5, 0.5])
+    for decay_rate in (0.0, 0.5, 1.0):
+        pred = merged.refit(X, y, decay_rate=decay_rate).predict(X)
+        assert np.isfinite(pred).all()
+        assert (pred > 0).all()
+        if decay_rate in (0.0, 1.0):
+            assert np.median(pred) == pytest.approx(np.median(y), rel=0.25)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_eval_train_and_valid_scores_after_refit_of_merged_forest(device):
+    forest = _forest("regression", 8, device)
+    X, y = _data("regression", seed=5, shift=0.5)
+    X_val, y_val = _data("regression", seed=6, shift=0.5)
+    merged = flc.merge_boosters([forest], weights=[0.8], intercept=0.2)
+    refitted = merged.refit(X, y, decay_rate=0.3, dataset_params={"metric": "l2"})
+    train_l2 = refitted.eval_train()[0][2]
+    expected_train_l2 = float(np.mean((refitted.predict(X) - y) ** 2))
+    assert train_l2 == pytest.approx(expected_train_l2, rel=1e-5)
+    refitted.add_valid(
+        flc.Dataset(X_val, y_val, init_score=refitted.predict(X_val, raw_score=True), reference=refitted.train_set),
+        "val",
+    )
+    val_l2 = refitted.eval_valid()[0][2]
+    expected_val_l2 = float(np.mean((refitted.predict(X_val) - y_val) ** 2))
+    assert val_l2 == pytest.approx(expected_val_l2, rel=1e-5)
+
+
+def test_strided_forests_do_not_gain_merged_forest_on_reload():
+    forests = [_forest("regression", 5, seed=1), _forest("regression", 5, seed=2)]
+    strided = flc.merge_boosters(forests, strided_members=True)
+    text1 = strided.model_to_string()
+    assert "merged_forest=" not in text1
+    reloaded = flc.Booster(model_str=text1)
+    assert "merged_forest=" not in reloaded.model_to_string()
+
+
+def test_diverse_ensemble_to_booster_refit_regression_and_multiclass():
+    X, y_reg = _data("regression")
+    for specs in (
+        [ModelSpec("rf0", {**FOREST, "num_leaves": 15})],
+        [ModelSpec("rf0", {**FOREST, "num_leaves": 15}), ModelSpec("gbdt0", {"num_leaves": 15})],
+    ):
+        ens = DiverseEnsemble(
+            specs=specs,
+            task="regression",
+            device_type="cpu",
+            nfold=3,
+            num_boost_round=15,
+            seed=0,
+            include_oblique=False,
+            feature_interactions=False,
+            groupby_aggs=False,
+            rff_kernel=False,
+            neural_tabular=False,
+            base_params={"num_threads": 2, "verbosity": -1},
+        ).fit(X, y_reg)
+        bst = ens.to_booster()
+        rmse0 = float(np.sqrt(np.mean((bst.predict(X) - y_reg) ** 2)))
+        np.testing.assert_allclose(
+            bst.refit(X, y_reg, decay_rate=1.0).predict(X), bst.predict(X), rtol=1e-12, atol=1e-12
+        )
+        rmse09 = float(np.sqrt(np.mean((bst.refit(X, y_reg, decay_rate=0.9).predict(X) - y_reg) ** 2)))
+        assert rmse09 < 1.2 * rmse0

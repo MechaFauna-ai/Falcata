@@ -1571,7 +1571,8 @@ void GBDT::CheckLoadedForestTreeScales() {
   // Models merged before 1.5.0 do not have the entry. Trees of equal weights with sum 1 are the average of forests of
   // one size without an intercept, such as a single forest. One tree of weight 1 can also have an intercept.
   const int num_iterations = static_cast<int>(models_.size()) / num_tree_per_iteration_;
-  if (average_output_ || num_iterations < 2 || !HasForestParameters()) {
+  if (average_output_ || num_iterations < 2 || objective_function_ == nullptr ||
+      !strided_member_objectives_.empty() || !HasForestParameters()) {
     return;
   }
   for (const auto& tree : models_) {
@@ -2028,7 +2029,7 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   if (only_forests && first_used != nullptr) {
     merged->loaded_parameter_ = first_used->FormatLoadedParameter();  // the first member can be a boosted one of weight 0
   }
-  if (!strided_members && !only_forests) {
+  if (!only_forests) {
     // With boosting=rf, refit would average the sum again and create an objective for class shares.
     const std::string from = "[boosting: rf]";
     const size_t pos = merged->loaded_parameter_.find(from);
@@ -2078,6 +2079,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         std::unique_ptr<Tree> bias_tree(new Tree(2, false, false));
         bias_tree->AsConstantTree(b_c, 1);
         merged->models_.push_back(std::move(bias_tree));
+      }
+      if (only_forests) {
+        merged->forest_tree_scales_.assign(C, ForestTreeScale{1.0, 0.0});
       }
     } else {
       std::vector<MergeJob> jobs;

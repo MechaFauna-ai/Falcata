@@ -1265,8 +1265,9 @@ def merge_boosters(
     for that formula. It needs ``strided_members=False``.
 
     ``refit`` of merged random forests gives the same model as merging the refitted forests with the same weights and
-    intercepts, if the forests have the same parameters (it uses those of the first one). A model that also has other
-    members is refitted as a boosted model, tree after tree.
+    intercepts, if the forests have the same parameters (it uses those of the first one) and a stateless objective.
+    Models with ``forest_shares_as_margins=True`` or with non-forest members are refitted as boosted models, tree
+    after tree.
     """
     k = len(boosters)
     if k == 0:

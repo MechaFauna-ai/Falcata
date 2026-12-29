@@ -213,7 +213,21 @@ class GBDT : public GBDTBase {
     FlushLazyShrinkage();
     other_gbdt->FlushLazyShrinkage();
 
-    forest_tree_scales_.clear();  // of other trees than the first ones from now on
+    // Preserve forest_tree_scales_ when prepending another merged forest or when other is empty.
+    if (!other_gbdt->models_.empty()) {
+      if (models_.empty()) {
+        forest_tree_scales_ = other_gbdt->forest_tree_scales_;
+      } else if (HasForestTreeScales() && other_gbdt->HasForestTreeScales()) {
+        std::vector<ForestTreeScale> combined;
+        combined.reserve(other_gbdt->forest_tree_scales_.size() + forest_tree_scales_.size());
+        combined.insert(combined.end(), other_gbdt->forest_tree_scales_.begin(),
+                        other_gbdt->forest_tree_scales_.end());
+        combined.insert(combined.end(), forest_tree_scales_.begin(), forest_tree_scales_.end());
+        forest_tree_scales_ = std::move(combined);
+      } else {
+        forest_tree_scales_.clear();
+      }
+    }
     // tmp move to other vector
     auto original_models = std::move(models_);
     models_ = std::vector<std::unique_ptr<Tree>>();
