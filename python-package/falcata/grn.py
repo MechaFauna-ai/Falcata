@@ -109,6 +109,7 @@ def diy(
     """Drop-in replacement for ``arboreto.algo.diy`` backed by Falcata's batched ``fit_many`` engine.
 
     Matches ``arboreto/core.py`` semantics:
+
     - Excludes each target gene from its own candidate regulators (no self-regulation edges).
     - For stochastic GBM (``subsample < 1``), stops each target independently when the mean
       OOB loss improvement over the last ``early_stop_window_length`` (default 25) rounds turns

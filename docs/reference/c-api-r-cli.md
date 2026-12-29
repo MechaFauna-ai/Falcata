@@ -14,6 +14,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 - `FLC_GetLastError`, `FLC_SetLastError`, `FLC_RegisterLogCallback`
 - `FLC_DumpParamAliases`
+- `FLC_ValidateParameters` — Reject unknown names in a parameter string that sets `strict_params=true`; `FLC_ValidateParameterKeys` — the same for an array of names, when its `strict_flag` argument is non-zero.
 - `FLC_SetMaxThreads`, `FLC_GetMaxThreads`
 - `FLC_FreeOwnedBuffer`, `FLC_FreeOwnedDoubleBuffer`, `FLC_ByteBufferGetAt`, `FLC_ByteBufferFree`
 - `FLC_GetSampleCount`, `FLC_SampleIndices`
@@ -23,6 +24,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 - **Host inputs**: `FLC_DatasetCreateFromFile`, `FLC_DatasetCreateFromMat`, `FLC_DatasetCreateFromMats`, `FLC_DatasetCreateFromCSR`, `FLC_DatasetCreateFromCSRFunc`, `FLC_DatasetCreateFromCSC`, `FLC_DatasetCreateFromSampledColumn`, `FLC_DatasetCreateByReference`, `FLC_DatasetCreateByReferenceEx`, `FLC_DatasetCreateFromSerializedReference`, `FLC_DatasetGetSubset`
 - **Columnar / Arrow zero-copy**: `FLC_DatasetCreateFromArrowStream`, `FLC_DatasetCreateFromColumnArrays`, `FLC_DatasetSetFieldFromArrowStream`
+- **Packed bits & PLINK genotypes**: `FLC_DatasetCreateFromPackedBits`, `FLC_DatasetCreateFromPlinkBed`, `FLC_DatasetCreateFromPlinkPgen` — Read 1-bit and 2-bit values without expanding them to bytes on the host; `FLC_DatasetGetFeatureBitWidths` returns the bits per bin of each feature and the host memory of the bins. **Known problem** ([#1521](https://github.com/MechaFauna-ai/Falcata/issues/1521)): with `FLC_DatasetCreateFromPlinkPgen`, valid `.pgen` files can load with wrong genotypes and no error; others are rejected. Convert them with `plink2 --make-bed` and use `FLC_DatasetCreateFromPlinkBed` with `a1_dosage` 1, which then counts ALT alleles as a `.pgen` file does.
 - **Streaming push**: `FLC_DatasetInitStreaming`, `FLC_DatasetPushRows`, `FLC_DatasetPushRowsWithMetadata`, `FLC_DatasetPushRowsByCSR`, `FLC_DatasetPushRowsByCSRWithMetadata`, `FLC_DatasetSetWaitForManualFinish`, `FLC_DatasetMarkFinished`
 - **GPU device-resident inputs (Falcata CUDA)**:
   - `FLC_DatasetCreateFromMatDevice`, `FLC_DatasetCreateFromMatsDevice`
@@ -35,7 +37,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Creation & cloning**: `FLC_BoosterCreate`, `FLC_BoosterCreateContinued`, `FLC_BoosterCreateFromModelfile`, `FLC_BoosterLoadModelFromString`, `FLC_BoosterCreateFromBinary`, `FLC_BoosterClone`, `FLC_BoosterFree`
 - **Foreign importers (Falcata)**: `FLC_BoosterCreateFromXGBoostJson`, `FLC_BoosterCreateFromXGBoostFile`, `FLC_BoosterCreateFromCatBoostJson`, `FLC_BoosterCreateFromCatBoostFile`
 - **Training iterations**: `FLC_BoosterUpdateOneIter`, `FLC_BoosterUpdateOneIterCustom`, `FLC_BoosterUpdateManyIters`, `FLC_BoosterUpdateManyItersWithEval`, `FLC_CVBoostersUpdateManyItersWithEval`, `FLC_BoosterRollbackOneIter`, `FLC_BoosterRollbackToIteration`, `FLC_BoosterNeedsPrefixRollback`, `FLC_BoosterRefit`, `FLC_BoosterRefitMany`, `FLC_BoosterRefitManyForMat`
-- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterSetRowMult`, `FLC_BoosterSetFeatureViews`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterGetOOBStopIterations`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterOutputsClassShares`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterFeatureImportancePerOutput`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
+- **Structure & state**: `FLC_BoosterAddValidData`, `FLC_BoosterResetTrainingData`, `FLC_BoosterResetParameter`, `FLC_BoosterSetRowMult`, `FLC_BoosterSetFeatureViews`, `FLC_BoosterMerge`, `FLC_BoosterShuffleModels`, `FLC_BoosterGetCurrentIteration`, `FLC_BoosterGetOOBStopIterations`, `FLC_BoosterNumModelPerIteration`, `FLC_BoosterNumberOfTotalModel`, `FLC_BoosterGetNumClasses`, `FLC_BoosterGetNumFeature`, `FLC_BoosterGetFeatureNames`, `FLC_BoosterValidateFeatureNames`, `FLC_BoosterGetLinear`, `FLC_BoosterGetLeafValueDim`, `FLC_BoosterGetAverageOutput`, `FLC_BoosterHasOutputTransform`, `FLC_BoosterOutputsClassShares`, `FLC_BoosterGetLoadedParam`, `FLC_BoosterGetEvalCounts`, `FLC_BoosterGetEvalNames`, `FLC_BoosterGetEval`, `FLC_BoosterGetNumPredict`, `FLC_BoosterGetPredict`, `FLC_BoosterGetLeafValue`, `FLC_BoosterSetLeafValue`, `FLC_BoosterFeatureImportance`, `FLC_BoosterFeatureImportancePerOutput`, `FLC_BoosterGetUpperBoundValue`, `FLC_BoosterGetLowerBoundValue`
 
 ### Prediction (GPU & CPU)
 
@@ -62,6 +64,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictForCSR`, `FLC_BoosterPredictForCSRSingleRow`, `FLC_BoosterPredictForCSRFastInit`, `FLC_BoosterPredictForCSRFast`, `FLC_BoosterPredictForCSRSingleRowFastInit`, `FLC_BoosterPredictForCSRSingleRowFast`, `FLC_BoosterPredictForCSC`, `FLC_BoosterPredictSparseOutput`, `FLC_BoosterFreePredictSparse`
   - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`
   - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`, `FLC_BoosterConvertRawScores`
+- **Raw scores & offsets**: `FLC_BoosterConvertOutput` (the objective's transform; it does not average the raw scores of a random forest, `FLC_BoosterConvertRawScores` does), `FLC_BoosterApplyOffset` (add an offset once, then convert), `FLC_BoosterNormalizeInitScore` (raw scores of a random forest to an `init_score` for continued training)
 
 - **Feature contributions per input column**: `FLC_BoosterContribToInput` — turns `C_API_PREDICT_CONTRIB` values into contributions of the input columns (embedded pools) on the scale of the averaged margin (random forests); `FLC_BoosterPredictContribToInputForMatCUDA`, `FLC_BoosterPredictContribToInputForCSRCUDA`, `FLC_BoosterPredictContribToInputForCSCCUDA`, and `FLC_BoosterPredictContribToInputForArrowStreamCUDA` compute and fold exact TreeSHAP contributions onto input columns (including optional `column_sources`, RF averaging, and hybrid composite temperature scaling) directly on the GPU per chunk before copying the folded matrix to host or device memory.
 
@@ -78,7 +81,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Stock LightGBM model text**: `FLC_BoosterExportLightGBMOwned` — fails for every model LightGBM would predict differently
 - **Model inspection**: `FLC_BoosterDumpModel`, `FLC_BoosterDumpModelOwned`, `FLC_BoosterDumpSingleTreeOwned`, `FLC_BoosterGetTreesToDataFrameSizes`, `FLC_BoosterTreesToDataFrame`, `FLC_BoosterGetTreesToDataFrameVectorSizes`, `FLC_BoosterTreesToDataFrameVector`, `FLC_BoosterGetSplitThresholdsOwned`, `FLC_BoosterInspectStructure`, `FLC_BoosterExtractTreeSubset`
 
-*(Note: `*_Owned` functions allocate exact-sized buffers inside `lib_falcata` so callers avoid double-pass size queries; free them with `FLC_FreeOwnedBuffer` or `FLC_FreeOwnedDoubleBuffer`.)*
+*(Note: `*Owned` functions allocate exact-sized buffers inside `lib_falcata` so callers avoid double-pass size queries; free them with `FLC_FreeOwnedBuffer` or `FLC_FreeOwnedDoubleBuffer`.)*
 
 ### Batched Ensembles, AutoML Selection & Imbalanced Learning
 
@@ -98,7 +101,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 
 ### Isolation Forest
 
-- **Native CPU/CUDA/Metal Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestSaveToFile`, `FLC_IsolationForestSaveToBuffer`, `FLC_IsolationForestLoadFromFile`, `FLC_IsolationForestLoadFromBuffer`, `FLC_IsolationForestGetMetadata`, `FLC_IsolationForestFree`
+- **Native CPU/CUDA/Metal Isolation Forest**: `FLC_IsolationForestFit`, `FLC_IsolationForestFitEx` (feature subsampling and bootstrap), `FLC_IsolationForestScore`, `FLC_IsolationForestComputeOffset`, `FLC_IsolationForestSaveToFile`, `FLC_IsolationForestSaveToBuffer`, `FLC_IsolationForestLoadFromFile`, `FLC_IsolationForestLoadFromBuffer`, `FLC_IsolationForestGetMetadata`, `FLC_IsolationForestFree`
 
 ### Specialized Native Models & Conformal Uncertainty
 
@@ -108,9 +111,10 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
 - **Comparison of predictions (CPU, CUDA & Metal)**: `FLC_PairedGroupBootstrap`, `FLC_GroupBootstrapDraw`
 - **IBUG (Instance-Based Tree Uncertainty; CPU, CUDA & Metal)**: `FLC_IBUGCreate`, `FLC_IBUGFree`, `FLC_IBUGPredict`, `FLC_IBUGPredictEx`, `FLC_IBUGCalibrate`, `FLC_IBUGCalibrateEx`
 - **Explainable Boosting Machines (EBM / GA2M)**: `FLC_EBMFit`, `FLC_EBMFree`, `FLC_EBMPredict`, `FLC_EBMExplainLocal`, `FLC_EBMGetMetadata`, `FLC_EBMGetFeatureBinning`, `FLC_EBMGetTerm`, `FLC_EBMSaveToFile`, `FLC_EBMSaveToBuffer`, `FLC_EBMLoadFromFile`, `FLC_EBMLoadFromBuffer`, `FLC_EBMSetMetadataStrings`, `FLC_EBMGetMetadataStrings`
-- **Random Survival Forests**: `FLC_SurvivalForestFit`, `FLC_SurvivalForestFree`, `FLC_SurvivalForestPredictRisk`, `FLC_SurvivalForestPredictCHF`, `FLC_SurvivalForestPredictSurvival`, `FLC_SurvivalForestGetInfo`, `FLC_SurvivalForestGetConfig`, `FLC_SurvivalForestSetFeatureNames`, `FLC_SurvivalForestGetFeatureNames`, `FLC_SurvivalForestSaveToFile`, `FLC_SurvivalForestSaveToBuffer`, `FLC_SurvivalForestLoadFromFile`, `FLC_SurvivalForestLoadFromBuffer`, `FLC_SurvivalConcordanceIndex`, `FLC_SurvivalIntegratedBrierScore`
+- **Random Survival Forests**: `FLC_SurvivalForestFit`, `FLC_SurvivalForestFitEx` (maxstat options and feature blocks), `FLC_SurvivalForestFree`, `FLC_SurvivalForestPredictRisk`, `FLC_SurvivalForestPredictCHF`, `FLC_SurvivalForestPredictSurvival`, `FLC_SurvivalForestGetInfo`, `FLC_SurvivalForestGetConfig`, `FLC_SurvivalForestSetFeatureNames`, `FLC_SurvivalForestGetFeatureNames`, `FLC_SurvivalForestSaveToFile`, `FLC_SurvivalForestSaveToBuffer`, `FLC_SurvivalForestLoadFromFile`, `FLC_SurvivalForestLoadFromBuffer`, `FLC_SurvivalConcordanceIndex`, `FLC_SurvivalIntegratedBrierScore`
 - **Categorical-Set Decision Forests (`CatSetForest`)**: `FLC_CatSetForestFit`, `FLC_CatSetForestFree`, `FLC_CatSetForestPredict`, `FLC_CatSetForestGetInfo`, `FLC_CatSetForestGetConfig`, `FLC_CatSetForestSaveToFile`, `FLC_CatSetForestSaveToBuffer`, `FLC_CatSetForestLoadFromFile`, `FLC_CatSetForestLoadFromBuffer`, `FLC_CatSetForestSetVocab`, `FLC_CatSetForestGetVocab`
 - **Batched Multi-Model Training (`fit_many` & iRF)**: `FLC_FitManyBinnedCreate`, `FLC_FitManyBinnedFree`, `FLC_FitManyRun`, `FLC_FitManyRunWeighted`, `FLC_FitManyModelPredict`, `FLC_FitManyModelSaveToBuffer`, `FLC_FitManyModelLoadFromBuffer`, `FLC_FitManyModelGetInfo`, `FLC_FitManyModelFree`, `FLC_FitManyExportPaths`, `FLC_GeneralizedRIT`
+- **Ranger-style Random Forests (`falcata.ranger`)**: `FLC_RangerForestFit`, `FLC_RangerForestFitEx` (scikit-learn's rules, minimum child size and sample weights), `FLC_RangerForestFree`, `FLC_RangerForestPredict`, `FLC_RangerForestPredictQuantiles`, `FLC_RangerForestPredictTerminalNodes`, `FLC_RangerForestGetMeta`, `FLC_RangerForestGetOutputs`, `FLC_RangerForestGetTreeInfo`, `FLC_RangerForestSaveToBuffer`, `FLC_RangerForestLoadFromBuffer`
 
 ### Lossless Forest Compression & Native Compilers
 

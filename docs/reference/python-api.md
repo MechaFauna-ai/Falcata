@@ -248,8 +248,11 @@ All estimators are lazily imported when accessed on `falcata` (requires `falcata
 - `FalcataRegressor` (alias `LGBMRegressor`) — Regression estimator
 - `FalcataClassifier` (alias `LGBMClassifier`) — Binary & multiclass classification (`predict`, `predict_proba`, `decision_function`, `classes_`, `n_classes_`)
 - `FalcataRanker` (alias `LGBMRanker`) — Learning-to-rank (`fit(..., group=..., eval_at=(1, 2, 3, 4, 5))`)
+- `FalcataIsolationForest` — Outlier detection, see [Anomaly Detection](#falcatafalcataisolationforest)
 
 ### Shared Constructor Parameters
+
+These apply to all estimators above except `FalcataIsolationForest`.
 
 ```python
 FalcataRegressor(
@@ -696,6 +699,24 @@ clf.close()
 
 See [GPU-Native Isolation Forests](../guides/advanced-features.md#7-gpu-native-isolation-forests-isolationforest).
 
+### `falcata.FalcataIsolationForest`
+
+The same forest as a scikit-learn estimator, for use in a `Pipeline` or `GridSearchCV` (requires `falcata[scikit-learn]`). It takes the parameters of `sklearn.ensemble.IsolationForest` plus `max_depth`, `min_samples_leaf`, `split_axis`, `oblique_num_features`, `device_type` (default `"cpu"`) and `gpu_device_id`. `fit` accepts `sample_weight` but does not use it.
+
+```python
+import numpy as np
+import falcata
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+X = np.random.default_rng(0).normal(size=(500, 4))
+X[:5] += 8.0  # five outliers
+
+model = make_pipeline(StandardScaler(), falcata.FalcataIsolationForest(contamination=0.01, random_state=0))
+labels = model.fit(X).predict(X)     # +1 inlier, -1 outlier
+scores = model.decision_function(X)  # negative for outliers
+```
+
 ---
 
 ## Specialized Native Models & Uncertainty Quantification
@@ -744,7 +765,7 @@ rsf = falcata.RandomSurvivalForest(
     max_time_grid=256,
     min_samples_leaf=10,
     min_events_leaf=3,
-    criterion="logrank",      # "logrank" | "logrank_score"
+    criterion="logrank",      # "logrank" | "logrank_score" | "breslow" | "c_index" | "maxstat"
     bootstrap=True,
     subsample_fraction=0.632,
     colsample_fraction=None,
@@ -755,10 +776,39 @@ rsf = falcata.RandomSurvivalForest(
     gpu_device_id=0,
     random_state=42,
     n_jobs=0,
+    maxstat_minprop=0.1,      # criterion="maxstat" only
+    maxstat_alpha=0.5,        # criterion="maxstat" only
+    feature_blocks=None,      # block id of each feature
+    block_weights=None,
+    block_mtry=None,
 )
 ```
 
 Key methods/helpers: `fit(X, time, event)`, `predict(X)` (risk), `predict_cumulative_hazard_function(X)`, `predict_survival_function(X)`, `score(X, time, event)`, `save_model()`, `load_model()`, plus metrics `concordance_index(time, event, risk_score, sample_weight=None)` and `integrated_brier_score(train_time, train_event, test_time, test_event, survival_probs, time_grid)`.
+
+Two more helpers work with the risk scores of any model:
+
+- `uno_concordance_index(train_time, train_event, test_time, test_event, risk_score, tau=None)` — Uno's concordance index, which corrects for censoring with the training data. With a positive `tau`, only events before that time count.
+- `cox_predict_survival_function(train_time, train_event, train_log_risk, test_log_risk=None, sample_weight=None, max_time_grid=0)` — Turns the raw scores of a Cox model into survival curves. It returns `(time_grid, chf, survival_probs)`; the last two have one row per test row and one column per time.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(600, 5))
+time = rng.exponential(np.exp(-X[:, 0]))
+event = rng.random(600) < 0.7
+label = np.where(event, time, -time)  # survival_cox: a negative label is a censored time
+
+params = {"objective": "survival_cox", "verbosity": -1}
+booster = falcata.train(params, falcata.Dataset(X[:400], label=label[:400]), num_boost_round=50)
+train_risk = booster.predict(X[:400], raw_score=True)
+test_risk = booster.predict(X[400:], raw_score=True)
+
+c_index = falcata.uno_concordance_index(time[:400], event[:400], time[400:], event[400:], test_risk)
+time_grid, chf, survival = falcata.cox_predict_survival_function(time[:400], event[:400], train_risk, test_risk)
+```
 
 ### Causal & Uplift Forests (`CausalForest` & `UpliftForest`)
 
@@ -849,6 +899,105 @@ See [Random Forests, Advanced Trees & Feature Pools](../guides/advanced-features
 | `PairedBootstrapResult` | — | Frozen dataclass: `score_a`, `score_b`, `difference` (B - A), `standard_error`, `lower`, `upper`, group counts, and the numbers of valid and excluded replicates. |
 
 See [Comparing Two Sets of Predictions](../guides/advanced-features.md#28-comparing-two-sets-of-predictions-paired_group_bootstrap).
+
+---
+
+## Many Small Models & Bioinformatics
+
+### `falcata.fit_many`, `FitManyBinnedMatrix` & `FitManyResult`
+
+`fit_many(X, Y, *, learner="gbdt", ...)` trains one model per column of `Y` on the same features, in one call. `learner` is `"gbdt"`, `"rf"` or `"extra_trees"`; `device` is `"auto"` (default), `"cpu"`, `"cuda"` or `"metal"`.
+
+- `FitManyBinnedMatrix(X, max_bin=254, num_threads=0)` bins the features once. Pass it as `X` to reuse the bins in several calls. `close()` frees it.
+- `FitManyResult` holds `importances_gain` (normalized), `importances_gain_raw` and `importances_split`, each with one row per model and one column per feature, and `n_iters`, the number of iterations of each model. `oob_predictions`, `train_predictions` and `test_predictions` are `None` unless you asked for them. With `keep_models=True`, `predict(X)` returns one column per model; `close()` frees the models.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(300, 10)).astype(np.float32)
+Y = np.column_stack([X[:, 0], X[:, 1] * X[:, 2], X[:, 3] ** 2])
+
+binned = falcata.FitManyBinnedMatrix(X)
+result = falcata.fit_many(binned, Y, n_estimators=50, keep_models=True)
+top_feature = result.importances_gain.argmax(axis=1)
+pred = result.predict(X)  # shape (300, 3)
+result.close()
+binned.close()
+```
+
+### `falcata.gbm_step` & `GbmStepResult`
+
+`gbm_step(X, y, params=None, *, n_folds=10, init_trees=50, step_size=50, max_trees=10000, ...)` chooses the number of trees by cross-validation, like `gbm.step` of the R package dismo, and trains a final model on all rows. The default objective is `binary`. The metric must be one where lower is better.
+
+`GbmStepResult` holds the final `booster`, its `best_iteration`, `best_cv_score` and `best_cv_se`, and `one_se_iteration`, the first evaluated step within one standard error of the best score. `cv_trees`, `cv_mean`, `cv_std` and `cv_se` hold the evaluated steps: `init_trees`, then every `step_size` trees, and the last iteration (only that one if early stopping leaves fewer than `init_trees`).
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(500, 5))
+y = (X[:, 0] + rng.normal(size=500) > 0).astype(int)
+
+result = falcata.gbm_step(X, y, {"learning_rate": 0.05}, n_folds=5, max_trees=300)
+print(result.best_iteration, result.best_cv_score)
+pred = result.booster.predict(X)
+```
+
+### Gene Networks (`falcata.grn`) & Feature Interactions (`falcata.irf`)
+
+Both modules train with `fit_many`.
+
+`falcata.grn` infers which regulators drive which genes. `grnboost2(expression_data, ...)`, `genie3(expression_data, ...)` and `diy(expression_data, regressor_type=..., ...)` take the arguments of arboreto and return a `pandas.DataFrame` with the columns `TF`, `target` and `importance`. `region_to_gene(region_data, gene_data, ...)` scores regions for each gene, as SCENIC+ does. Give `region_coords` and `gene_coords` to use only the regions near a gene, or `region_masks` to choose them yourself; without them every region is a candidate for every gene.
+
+`falcata.irf` finds features that act together, with iterative random forests. `irf.irf(X, y, *, task="binary", ...)` returns an `IRFResult` with `interactions`, `feature_importances_`, `predict(X)` and `to_records()`. `irf.IterativeRandomForest` is the estimator form, and `irf.export_decision_paths` and `irf.generalized_rit` are the single steps.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+genes = rng.normal(size=(200, 6)).astype(np.float32)
+genes[:, 5] = genes[:, 0] + 0.1 * rng.normal(size=200)
+names = [f"g{i}" for i in range(6)]
+edges = falcata.grn.grnboost2(genes, gene_names=names, tf_names=["g0", "g1", "g2"], n_estimators=100)
+print(edges.head())
+
+X = rng.random((500, 8))
+y = ((X[:, 0] > 0.5) & (X[:, 1] > 0.5)).astype(int)
+found = falcata.irf.irf(X, y, n_iter=3, n_estimators=50, n_bootstrap=5)
+print(found.interactions[0].features, found.interactions[0].stability)
+```
+
+### Genotype & Packed-Bit Datasets
+
+These functions build a `Dataset` from 1-bit or 2-bit values without expanding them to bytes on the host:
+
+- `read_plink_bed(prefix_or_bed, *, bim_path=None, fam_path=None, n_samples=0, n_variants=0, a1_dosage=False, load_fam_label=True, label=None, weight=None, params=None)` reads a PLINK 1 `.bed` file. The `.bim` and `.fam` files with the same prefix are found by themselves, unless the prefix has a dot (`study.v1`): then give all paths.
+- `read_plink_pgen(prefix_or_pgen, *, pvar_path=None, psam_path=None, n_samples=0, n_variants=0, label=None, weight=None, params=None)` reads a PLINK 2 `.pgen` file. A `.pvar` or `.bim` and a `.psam` or `.fam` file with the same prefix are found by themselves, with the same limit for a prefix with a dot. **Known problem** ([#1521](https://github.com/MechaFauna-ai/Falcata/issues/1521)): valid `.pgen` files can load with wrong genotypes and no error; others are rejected. Convert them with `plink2 --pfile study --make-bed --out study` and use `read_plink_bed(..., a1_dosage=True)`: PLINK 2 writes the ALT allele as A1, so this counts ALT alleles as a `.pgen` file does.
+- `dataset_from_packed_bits(packed, *, n_rows, n_cols, bits_per_value=1, ...)` takes the output of `np.packbits` for 0/1 values. With `bits_per_value=2`, pack four values (0 to 3) per byte yourself, the first one in the highest bits: `v0 << 6 | v1 << 4 | v2 << 2 | v3`.
+- `dataset_bit_widths(dataset)` returns `(bit_widths, host_bin_bytes)`: the bits per bin of each feature (0 for sparse or unused features) and the host memory of the bins.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+bits = rng.integers(0, 2, size=(1000, 16), dtype=np.uint8)
+y = bits[:, 0] ^ bits[:, 1]
+
+train_set = falcata.dataset_from_packed_bits(np.packbits(bits, axis=1), n_rows=1000, n_cols=16, label=y)
+bit_widths, host_bytes = falcata.dataset_bit_widths(train_set)  # 1 bit per feature
+booster = falcata.train({"objective": "binary", "verbosity": -1}, train_set, num_boost_round=10)
+```
+
+With the files `study.bed`, `study.bim` and `study.fam` and one label per sample in `y`:
+
+```python
+train_set = falcata.read_plink_bed("study", label=y)
+```
 
 ---
 
