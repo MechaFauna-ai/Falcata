@@ -100,8 +100,6 @@
     "tests/python_package_test/test_cuda_tree_boundary_fuse.py": 16,
     "tests/python_package_test/test_cuda_tree_lifecycle.py": 3,
     "tests/python_package_test/test_cuda_tree_oob_val_scoring.py": 8,
-    "tests/python_package_test/test_cuda_warp_find_fp32.py": 8,
-    "tests/python_package_test/test_cuda_warp_find_mixed_cat.py": 13,
     "tests/python_package_test/test_cuda_warp_fix_subtract.py": 5,
     "tests/python_package_test/test_dataset_loader_input_checks.py": 4,
     "tests/python_package_test/test_dense_level_row_blocks.py": 2,

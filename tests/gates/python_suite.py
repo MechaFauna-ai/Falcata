@@ -316,7 +316,8 @@ class Groups(list):
         self.stopping = True
         for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             signal.signal(s, signal.SIG_IGN)
-        end_sessions(self, timeout=STOP_SECONDS)
+        pending = [g for g in self if g.seconds is None or not g.ended]
+        end_sessions(pending, timeout=STOP_SECONDS)
         for g in self:
             g.show()
         sys.exit(128 + signum)
