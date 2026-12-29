@@ -701,7 +701,7 @@ __device__ void FindBestSplitsForLeafKernelVectorCategoricalInner(
 // two flows produce identical split decisions.
 // HAS_CAT=false omits categorical code and its static shared buffers for
 // numerical-only datasets.
-template <bool HAS_CAT>
+template <bool HAS_CAT, bool HIST_FP32 = false>
 __device__ void FindBestSplitsVectorInner(
   const CUDALeafSplitsStruct* leaf_splits_planes,
   const int num_targets,
@@ -798,11 +798,14 @@ __device__ void FindBestSplitsVectorInner(
   if (read_bin >= 0) {
     const unsigned int elem_offset =
       (task->hist_offset << 1) + (static_cast<unsigned int>(read_bin) << 1);
-    local_hess = shared_plane_hist[0][elem_offset + 1];
+    local_hess = HIST_FP32
+      ? static_cast<double>(reinterpret_cast<const float*>(shared_plane_hist[0])[elem_offset + 1])
+      : shared_plane_hist[0][elem_offset + 1];
     #pragma unroll 1
     for (int t = 0; t < num_targets; ++t) {
-      vec_prefix_rows[(1 + t) * kVecPrefixStride + threadIdx_x] =
-        shared_plane_hist[t][elem_offset];
+      vec_prefix_rows[(1 + t) * kVecPrefixStride + threadIdx_x] = HIST_FP32
+        ? static_cast<double>(reinterpret_cast<const float*>(shared_plane_hist[t])[elem_offset])
+        : shared_plane_hist[t][elem_offset];
     }
   } else {
     #pragma unroll 1
@@ -833,8 +836,11 @@ __device__ void FindBestSplitsVectorInner(
       }
       if (len > blockDim.x) {
         const unsigned int tail_off = (task->hist_offset << 1) + ((len - 2u) << 1);
-        acc0 -= (row == 0) ? shared_plane_hist[0][tail_off + 1u]
-                           : shared_plane_hist[row - 1][tail_off];
+        const hist_t* tail_hist = (row == 0) ? shared_plane_hist[0] : shared_plane_hist[row - 1];
+        const unsigned int tail_idx = (row == 0) ? (tail_off + 1u) : tail_off;
+        acc0 -= HIST_FP32
+          ? static_cast<double>(reinterpret_cast<const float*>(tail_hist)[tail_idx])
+          : tail_hist[tail_idx];
       }
       row_buffer[0] = acc0;
       if (task->skip_default_bin && task->default_bin > 0 && task->default_bin < bound) {
@@ -1849,7 +1855,7 @@ FindBestSplitsDiscretizedForLevelKernelVectorWarp(
 // exact CPU-order sequential fp64 prefix folds (lanes 0..T fold rows 0..T in
 // parallel inside the warp) with zero __syncthreads(), certified FP32 gain-
 // bound pruning, and parallel-across-targets survivor evaluation.
-template <int PPL>
+template <int PPL, bool HIST_FP32 = false>
 __device__ void FindBestSplitsVectorWarpInner(
   const CUDALeafSplitsStruct* leaf_splits_planes,
   const int num_targets,
@@ -1923,10 +1929,14 @@ __device__ void FindBestSplitsVectorWarpInner(
     double h_val = 0.0;
     if (read_bin >= 0) {
       const uint32_t elem_offset = feat_base + (static_cast<uint32_t>(read_bin) << 1);
-      h_val = s_hist[0][elem_offset + 1u];
+      h_val = HIST_FP32
+        ? static_cast<double>(reinterpret_cast<const float*>(s_hist[0])[elem_offset + 1u])
+        : s_hist[0][elem_offset + 1u];
       #pragma unroll 1
       for (int t = 0; t < num_targets; ++t) {
-        warp_rows[static_cast<uint32_t>(1 + t) * kRowStride + pos] = s_hist[t][elem_offset];
+        warp_rows[static_cast<uint32_t>(1 + t) * kRowStride + pos] = HIST_FP32
+          ? static_cast<double>(reinterpret_cast<const float*>(s_hist[t])[elem_offset])
+          : s_hist[t][elem_offset];
       }
     } else {
       #pragma unroll 1
@@ -1957,7 +1967,11 @@ __device__ void FindBestSplitsVectorWarpInner(
       }
       if (num_bin > kScanCap) {
         const uint32_t tail_off = feat_base + ((num_bin - 2u) << 1);
-        acc0 -= (row == 0) ? s_hist[0][tail_off + 1u] : s_hist[row - 1][tail_off];
+        const hist_t* tail_hist = (row == 0) ? s_hist[0] : s_hist[row - 1];
+        const uint32_t tail_idx = (row == 0) ? (tail_off + 1u) : tail_off;
+        acc0 -= HIST_FP32
+          ? static_cast<double>(reinterpret_cast<const float*>(tail_hist)[tail_idx])
+          : tail_hist[tail_idx];
       }
       row_buffer[0] = acc0;
       if (skip_default && default_bin > 0 && static_cast<uint32_t>(default_bin) < bound) {
@@ -2250,7 +2264,7 @@ __device__ void FindBestSplitsVectorWarpInner(
   }
 }
 
-template <int PPL>
+template <int PPL, bool HIST_FP32 = false>
 __global__ void __launch_bounds__(128, (PPL == 1 ? 4 : 2))
 FindBestSplitsForLeafKernelVectorWarp(
   const int8_t* is_feature_used_bytree,
@@ -2287,13 +2301,13 @@ FindBestSplitsForLeafKernelVectorWarp(
   }
   double* warp_rows = vec_warp_rows +
     static_cast<size_t>(warp_id) * static_cast<size_t>(num_targets + 1) * kRowStride;
-  FindBestSplitsVectorWarpInner<PPL>(
+  FindBestSplitsVectorWarpInner<PPL, HIST_FP32>(
     leaf_splits_planes, num_targets, task, min_data_in_leaf, min_sum_hessian_in_leaf,
     min_gain_to_split, lambda_l2, global_num_data_in_leaf,
     s_parent_grad[warp_id], s_hist[warp_id], warp_rows, out);
 }
 
-template <int PPL>
+template <int PPL, bool HIST_FP32 = false>
 __global__ void __launch_bounds__(128, (PPL == 1 ? 4 : 2))
 FindBestSplitsForLevelKernelVectorWarp(
   const int8_t* is_feature_used_bytree,
@@ -2351,13 +2365,13 @@ FindBestSplitsForLevelKernelVectorWarp(
   }
   double* warp_rows = vec_warp_rows +
     static_cast<size_t>(warp_id) * static_cast<size_t>(num_targets + 1) * kRowStride;
-  FindBestSplitsVectorWarpInner<PPL>(
+  FindBestSplitsVectorWarpInner<PPL, HIST_FP32>(
     leaf_splits_planes, num_targets, task, min_data_in_leaf, min_sum_hessian_in_leaf,
     min_gain_to_split, lambda_l2, num_data,
     s_parent_grad[warp_id], s_hist[warp_id], warp_rows, out);
 }
 
-template <bool HAS_CAT>
+template <bool HAS_CAT, bool HIST_FP32 = false>
 __global__ void FindBestSplitsForLeafKernelVector(
   const int8_t* is_feature_used_bytree,
   const int num_tasks,
@@ -2385,7 +2399,7 @@ __global__ void FindBestSplitsForLeafKernelVector(
     }
     return;
   }
-  FindBestSplitsVectorInner<HAS_CAT>(leaf_splits_planes, num_targets, task,
+  FindBestSplitsVectorInner<HAS_CAT, HIST_FP32>(leaf_splits_planes, num_targets, task,
     min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split, lambda_l2,
     cat_smooth, cat_l2, max_cat_threshold, min_data_per_group,
     global_num_data_in_leaf, out);
@@ -2397,7 +2411,7 @@ __global__ void FindBestSplitsForLeafKernelVector(
 // contiguous leaf-splits planes from the level plane slab
 // (slab[(2 * pair + role) * T + t] carries target t's gradient sums and
 // histogram plane) and writes its own region of the task output buffer.
-template <bool HAS_CAT>
+template <bool HAS_CAT, bool HIST_FP32 = false>
 __global__ void FindBestSplitsForLevelKernelVector(
   const int8_t* is_feature_used_bytree,
   const int8_t* const* node_masks,
@@ -2449,7 +2463,7 @@ __global__ void FindBestSplitsForLevelKernelVector(
     }
     return;
   }
-  FindBestSplitsVectorInner<HAS_CAT>(leaf_splits_planes, num_targets, task,
+  FindBestSplitsVectorInner<HAS_CAT, HIST_FP32>(leaf_splits_planes, num_targets, task,
     min_data_in_leaf, min_sum_hessian_in_leaf, min_gain_to_split, lambda_l2,
     cat_smooth, cat_l2, max_cat_threshold, min_data_per_group,
     num_data, out);
@@ -2509,13 +2523,14 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVector(
     return;
   }
   if (!has_categorical_feature_ && vec_max_scan_len_ <= 64) {
-    auto launch_fp64_warp = [&](auto ppl_tag) {
+    auto launch_fp64_warp = [&](auto ppl_tag, auto fp32_tag) {
       constexpr int kPpl = decltype(ppl_tag)::value;
+      constexpr bool kFp32 = decltype(fp32_tag)::value;
       constexpr int kWarpsPerBlock = 4;
       const dim3 wgrid((num_active_tasks + kWarpsPerBlock - 1) / kWarpsPerBlock, num_pairs, 2);
       const size_t smem_bytes = static_cast<size_t>(kWarpsPerBlock) *
         static_cast<size_t>(vec_num_targets_ + 1) * static_cast<size_t>(32 * kPpl + 1) * sizeof(double);
-      FindBestSplitsForLevelKernelVectorWarp<kPpl>
+      FindBestSplitsForLevelKernelVectorWarp<kPpl, kFp32>
         <<<wgrid, kWarpsPerBlock * 32, smem_bytes, cuda_streams_[0]>>>(
           cuda_is_feature_used_bytree_.RawData(),
           LevelNodeMaskTable(),
@@ -2532,18 +2547,27 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVector(
           lambda_l2_,
           cuda_best_split_info_.RawData());
     };
-    if (vec_max_scan_len_ <= 32) {
-      launch_fp64_warp(std::integral_constant<int, 1>{});
+    if (hist_fp32_) {
+      if (vec_max_scan_len_ <= 32) {
+        launch_fp64_warp(std::integral_constant<int, 1>{}, std::true_type{});
+      } else {
+        launch_fp64_warp(std::integral_constant<int, 2>{}, std::true_type{});
+      }
     } else {
-      launch_fp64_warp(std::integral_constant<int, 2>{});
+      if (vec_max_scan_len_ <= 32) {
+        launch_fp64_warp(std::integral_constant<int, 1>{}, std::false_type{});
+      } else {
+        launch_fp64_warp(std::integral_constant<int, 2>{}, std::false_type{});
+      }
     }
     return;
   }
   const size_t shared_bytes = static_cast<size_t>(vec_num_targets_ + 1) *
     kVecPrefixStride * sizeof(double);
-  auto launch_fp64 = [&](auto tag) {
-    constexpr bool kHasCat = decltype(tag)::value;
-    FindBestSplitsForLevelKernelVector<kHasCat>
+  auto launch_fp64 = [&](auto cat_tag, auto fp32_tag) {
+    constexpr bool kHasCat = decltype(cat_tag)::value;
+    constexpr bool kFp32 = decltype(fp32_tag)::value;
+    FindBestSplitsForLevelKernelVector<kHasCat, kFp32>
       <<<grid_dim, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, cuda_streams_[0]>>>(
         cuda_is_feature_used_bytree_.RawData(),
         LevelNodeMaskTable(),
@@ -2564,9 +2588,11 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLevelKernelVector(
         cuda_best_split_info_.RawData());
   };
   if (has_categorical_feature_) {
-    launch_fp64(std::true_type{});
+    launch_fp64(std::true_type{}, std::false_type{});
+  } else if (hist_fp32_) {
+    launch_fp64(std::false_type{}, std::true_type{});
   } else {
-    launch_fp64(std::false_type{});
+    launch_fp64(std::false_type{}, std::false_type{});
   }
 }
 
@@ -2651,28 +2677,45 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelVector(
   auto launch_fp64_leaf = [&](const CUDALeafSplitsStruct* planes, const bool is_larger,
                               const data_size_t leaf_num_data, cudaStream_t stream) {
     if (!has_categorical_feature_ && vec_max_scan_len_ <= 64) {
-      auto dispatch_fp64_warp = [&](auto ppl_tag) {
+      auto dispatch_fp64_warp = [&](auto ppl_tag, auto fp32_tag) {
         constexpr int kPpl = decltype(ppl_tag)::value;
+        constexpr bool kFp32 = decltype(fp32_tag)::value;
         constexpr int kWarpsPerBlock = 4;
         const int blocks = (num_tasks_ + kWarpsPerBlock - 1) / kWarpsPerBlock;
         const size_t smem_bytes = static_cast<size_t>(kWarpsPerBlock) *
           static_cast<size_t>(vec_num_targets_ + 1) * static_cast<size_t>(32 * kPpl + 1) * sizeof(double);
-        FindBestSplitsForLeafKernelVectorWarp<kPpl>
+        FindBestSplitsForLeafKernelVectorWarp<kPpl, kFp32>
           <<<blocks, kWarpsPerBlock * 32, smem_bytes, stream>>>(
             VectorLeafFeatureMask(is_larger), num_tasks_, cuda_split_find_tasks_.RawData(),
             planes, vec_num_targets_, is_larger,
             min_data_in_leaf_, min_sum_hessian_in_leaf_, min_gain_to_split_, lambda_l2_,
             cuda_best_split_info_.RawData(), leaf_num_data);
       };
-      if (vec_max_scan_len_ <= 32) {
-        dispatch_fp64_warp(std::integral_constant<int, 1>{});
+      if (hist_fp32_) {
+        if (vec_max_scan_len_ <= 32) {
+          dispatch_fp64_warp(std::integral_constant<int, 1>{}, std::true_type{});
+        } else {
+          dispatch_fp64_warp(std::integral_constant<int, 2>{}, std::true_type{});
+        }
       } else {
-        dispatch_fp64_warp(std::integral_constant<int, 2>{});
+        if (vec_max_scan_len_ <= 32) {
+          dispatch_fp64_warp(std::integral_constant<int, 1>{}, std::false_type{});
+        } else {
+          dispatch_fp64_warp(std::integral_constant<int, 2>{}, std::false_type{});
+        }
       }
       return;
     }
     if (has_categorical_feature_) {
-      FindBestSplitsForLeafKernelVector<true>
+      FindBestSplitsForLeafKernelVector<true, false>
+        <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, stream>>>(
+        VectorLeafFeatureMask(is_larger), num_tasks_, cuda_split_find_tasks_.RawData(),
+        planes, vec_num_targets_, is_larger,
+        min_data_in_leaf_, min_sum_hessian_in_leaf_, min_gain_to_split_, lambda_l2_,
+        cat_smooth_, cat_l2_, max_cat_threshold_, min_data_per_group_,
+        cuda_best_split_info_.RawData(), leaf_num_data);
+    } else if (hist_fp32_) {
+      FindBestSplitsForLeafKernelVector<false, true>
         <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, stream>>>(
         VectorLeafFeatureMask(is_larger), num_tasks_, cuda_split_find_tasks_.RawData(),
         planes, vec_num_targets_, is_larger,
@@ -2680,7 +2723,7 @@ void CUDABestSplitFinder::LaunchFindBestSplitsForLeafKernelVector(
         cat_smooth_, cat_l2_, max_cat_threshold_, min_data_per_group_,
         cuda_best_split_info_.RawData(), leaf_num_data);
     } else {
-      FindBestSplitsForLeafKernelVector<false>
+      FindBestSplitsForLeafKernelVector<false, false>
         <<<num_tasks_, NUM_THREADS_PER_BLOCK_BEST_SPLIT_FINDER, shared_bytes, stream>>>(
         VectorLeafFeatureMask(is_larger), num_tasks_, cuda_split_find_tasks_.RawData(),
         planes, vec_num_targets_, is_larger,
