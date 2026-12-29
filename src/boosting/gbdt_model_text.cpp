@@ -1848,7 +1848,8 @@ std::unique_ptr<GBDT> GBDT::BuildFromTrainedTrees(
 std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const std::vector<const GBDT*>& members, const std::vector<double>& weights, const bool strided_members,
     const std::vector<int>& num_iterations, const double intercept,
-    const std::vector<double>& class_intercepts, const bool forest_shares_as_margins) {
+    const std::vector<double>& class_intercepts, const bool forest_shares_as_margins,
+    const bool multiclass_softmax_output) {
   CHECK(!members.empty());
   const int K = static_cast<int>(members.size());
   CHECK_EQ(static_cast<int>(weights.size()), K);
@@ -1888,10 +1889,25 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   if (forest_shares_as_margins && strided_members) {
     Log::Fatal("BuildMergedEnsemble: forest_shares_as_margins is only supported when strided_members == false.");
   }
-  auto objective_string = [forest_shares_as_margins](const ObjectiveFunction* obj) {
+  if (multiclass_softmax_output && strided_members) {
+    Log::Fatal("BuildMergedEnsemble: multiclass_softmax_output is only supported when strided_members == false.");
+  }
+  if (multiclass_softmax_output && intercept != 0.0) {
+    Log::Fatal("BuildMergedEnsemble: multiclass_softmax_output does not support non-zero scalar intercept; "
+               "use class_intercepts instead.");
+  }
+  auto objective_string = [forest_shares_as_margins, multiclass_softmax_output, ref_num_class](
+      const ObjectiveFunction* obj) {
     std::string str = (obj != nullptr) ? obj->ToString() : std::string();
+    if (obj == nullptr) {
+      return str;
+    }
+    const std::string name(obj->GetName());
+    if (multiclass_softmax_output && (name == "multiclass" || name == "multiclassova")) {
+      return std::string("multiclass num_class:") + std::to_string(ref_num_class);
+    }
     static const std::string kClassShare = " class_share";
-    if (forest_shares_as_margins && obj != nullptr && std::string(obj->GetName()) == "multiclass" &&
+    if (forest_shares_as_margins && name == "multiclass" &&
         str.size() > kClassShare.size() &&
         str.compare(str.size() - kClassShare.size(), kClassShare.size(), kClassShare) == 0) {
       str.resize(str.size() - kClassShare.size());
@@ -1901,7 +1917,14 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   const std::string ref_obj_str = objective_string(ref->objective_function_);
   const std::string ref_obj_name =
       (ref->objective_function_ != nullptr) ? std::string(ref->objective_function_->GetName()) : std::string();
-  if (forest_shares_as_margins && ref_obj_name != "multiclass") {
+  if (multiclass_softmax_output) {
+    if ((ref_obj_name != "multiclass" && ref_obj_name != "multiclassova") ||
+        ref_num_class < 2 || ref_num_tree_per_iter != ref_num_class) {
+      Log::Fatal("BuildMergedEnsemble: multiclass_softmax_output needs multiclass/multiclassova members with "
+                 "num_class >= 2, got '%s' (num_class=%d, num_tree_per_iteration=%d).",
+                 ref_obj_name.c_str(), ref_num_class, ref_num_tree_per_iter);
+    }
+  } else if (forest_shares_as_margins && ref_obj_name != "multiclass") {
     Log::Fatal("BuildMergedEnsemble: forest_shares_as_margins needs members with objective=multiclass, got '%s'.",
                ref_obj_name.c_str());
   }
@@ -2014,8 +2037,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
   // The trees of merged forests carry the weight of their forest, divided by its number of trees, so the merged model is
   // a sum and no average. Refit treats it as forests only if every member is one: the scales recorded below undo the
-  // division. With other members it is a boosted model. Forests merged before 1.5.0 can lack the scales.
-  bool only_forests = !strided_members && !forest_shares_as_margins;
+  // division. With other members (or softmax-margin merges) it is a boosted model. Forests merged before 1.5.0 can lack
+  // the scales.
+  bool only_forests = !strided_members && !forest_shares_as_margins && !multiclass_softmax_output;
   bool scales_known = true;
   const GBDT* first_used = nullptr;
   for (int k = 0; k < K; ++k) {
@@ -2035,6 +2059,17 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     const size_t pos = merged->loaded_parameter_.find(from);
     if (pos != std::string::npos) {
       merged->loaded_parameter_.replace(pos, from.size(), "[boosting: gbdt]");
+    }
+    if (multiclass_softmax_output) {
+      for (const char* ova_tag : {"[objective: multiclassova]", "[objective: multiclass_ova]",
+                                  "[objective: ova]", "[objective: ovr]"}) {
+        const std::string from_obj(ova_tag);
+        const size_t pos_obj = merged->loaded_parameter_.find(from_obj);
+        if (pos_obj != std::string::npos) {
+          merged->loaded_parameter_.replace(pos_obj, from_obj.size(), "[objective: multiclass]");
+          break;
+        }
+      }
     }
   }
   if (strided_members) {

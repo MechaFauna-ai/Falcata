@@ -130,6 +130,15 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   again, for example 0.594 instead of 5.941. This includes forests merged with other
   families, if a forest came first. Refit of merged forests now equals merging the
   refitted forests. Also in 1.4.0; predictions of merged models were correct (#1463).
+- Fixed: `DiverseEnsemble` with `multiclassova` families (or mixed multiclass
+  families where only `multiclassova` members receive weight) scored and selected
+  weights for a softmax, while the merged booster kept `objective=multiclassova`
+  and predicted independent per-class sigmoids (rows did not sum to 1 and held-out
+  log loss diverged from `selection_.oof_metric`). The merged booster now uses
+  `objective=multiclass` (softmax) matching the selector, and mixed `multiclass` /
+  `multiclassova` / forest blends merge natively via
+  `FLC_EnsembleMergeBoostersWithClassInterceptsEx2` /
+  `merge_boosters(..., softmax_output=True)` (#1462).
 - Fixed: `refit` and `refit_many` on the CPU ignored the score of trees without
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models

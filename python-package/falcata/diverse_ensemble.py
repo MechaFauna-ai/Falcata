@@ -2542,7 +2542,7 @@ class DiverseEnsemble:
         self._l2_neural_entries: List[Tuple[int, List[NeuralTabularModel]]] = []
         self.multiclass_temperature_: float = 1.0
         self.multiclass_temperature_applied_: bool = False
-        # how the selector made probabilities from the blend: "softmax", "sigmoid" (OVA), or "class_shares" (forests only)
+        # how the selector made probabilities from the blend: "softmax" or "class_shares" (forests only)
         self.multiclass_output_: Optional[str] = None
         self._candidates_only_forests_: Optional[bool] = None
         self.n_repeats_: int = 1
@@ -7020,13 +7020,7 @@ class DiverseEnsemble:
                     forest_shares=self._has_only_forests(),
                 )
             )
-            if class_shares:
-                self.multiclass_output_ = "class_shares"
-            else:
-                obj_mc = str(_canonicalize_params(self.base_params).get("objective", "multiclass")).strip().lower()
-                self.multiclass_output_ = (
-                    "sigmoid" if obj_mc in ("multiclassova", "multiclass_ova", "ova", "ovr") else "softmax"
-                )
+            self.multiclass_output_ = "class_shares" if class_shares else "softmax"
             self.multiclass_temperature_ = float(mc_temp)
             self.multiclass_temperature_applied_ = bool(mc_temp_applied)
             dt_sel = float(time.perf_counter() - t0)
@@ -7084,8 +7078,10 @@ class DiverseEnsemble:
                     use_best_iteration=True,
                     strided_members=False,
                     class_intercepts=cb_mc,
-                    # without a selected forest there are no shares, and the other families merge as usual
-                    forest_shares_as_margins=not class_shares and any(b._outputs_class_shares() for b in sel_bsts),
+                    # When the selector chose softmax (all non-class_shares multiclass ensembles),
+                    # emit objective=multiclass so multiclassova and mixed forest/OVA blends predict
+                    # the exact softmax formula scored during selection.
+                    softmax_output=not class_shares,
                 )
                 selected_trees += self.unified_booster_.num_trees()
                 na_blocks = int(getattr(self, "na_summary_blocks_", 0))

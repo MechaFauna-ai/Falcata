@@ -586,7 +586,7 @@ def test_share_optimizer_hard_edge_cases():
 
 
 def test_screening_and_ova_output_label():
-    """Screening out a non-forest candidate keeps softmax; multiclassova reports sigmoid."""
+    """Screening out a non-forest candidate keeps softmax; multiclassova also predicts softmax."""
     X, y = _data(n=600)
     specs = [
         ModelSpec("rf0", FAMILIES["rf"], archetype=0),
@@ -614,4 +614,8 @@ def test_screening_and_ova_output_label():
     assert ens.multiclass_output_ == "softmax"
 
     ens_ova = _fit(["gbdt"], X=X, y=y, base_params={"objective": "multiclassova"})
-    assert ens_ova.multiclass_output_ == "sigmoid"
+    assert ens_ova.multiclass_output_ == "softmax"
+    p_ova = ens_ova.predict_proba(X)
+    raw_ova = ens_ova.predict(X, raw_score=True)
+    np.testing.assert_allclose(p_ova.sum(axis=1), 1.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(p_ova, _softmax(raw_ova), rtol=1e-12, atol=1e-12)
