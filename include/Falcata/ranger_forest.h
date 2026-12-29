@@ -6,9 +6,12 @@
 #ifndef FALCATA_INCLUDE_FALCATA_RANGER_FOREST_H_
 #define FALCATA_INCLUDE_FALCATA_RANGER_FOREST_H_
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Falcata {
@@ -136,6 +139,38 @@ struct RangerTree {
   std::vector<float> leaf_y_weights;
 };
 
+struct RangerPredictCache;
+
+// Copy-resetting, thread-safe lazy cache slot for compiled CPU prediction trees.
+// Copying a RangerForestModel resets the slot so mutating a copied model never observes stale compiled nodes.
+struct RangerPredictCacheSlot {
+  mutable std::mutex mu;
+  mutable std::atomic<const RangerPredictCache*> fast_ptr{nullptr};
+  mutable std::shared_ptr<const RangerPredictCache> owner;
+
+  RangerPredictCacheSlot() = default;
+  ~RangerPredictCacheSlot();
+  RangerPredictCacheSlot(const RangerPredictCacheSlot&) {}
+  RangerPredictCacheSlot& operator=(const RangerPredictCacheSlot&) {
+    fast_ptr.store(nullptr, std::memory_order_release);
+    owner.reset();
+    return *this;
+  }
+  RangerPredictCacheSlot(RangerPredictCacheSlot&& other) noexcept
+      : owner(std::move(other.owner)) {
+    fast_ptr.store(owner.get(), std::memory_order_release);
+    other.fast_ptr.store(nullptr, std::memory_order_release);
+  }
+  RangerPredictCacheSlot& operator=(RangerPredictCacheSlot&& other) noexcept {
+    if (this != &other) {
+      owner = std::move(other.owner);
+      fast_ptr.store(owner.get(), std::memory_order_release);
+      other.fast_ptr.store(nullptr, std::memory_order_release);
+    }
+    return *this;
+  }
+};
+
 struct RangerForestModel {
   RangerParams params;
   int32_t n_rows = 0;
@@ -183,6 +218,14 @@ struct RangerForestModel {
   void PredictQuantiles(const float* x, int32_t n_test,
                         const double* quantiles, int32_t n_quantiles,
                         int32_t num_threads, double* out_quantiles) const;
+
+  // Releases the lazily compiled compact CPU prediction cache.
+  // Call this after mutating trees or binning metadata in place on an already-used model
+  // (copying a RangerForestModel resets the cache automatically).
+  void InvalidatePredictCache() const;
+
+  // Lazily compiled compact traversal layout for fast CPU prediction, apply, quantiles, and OOB.
+  RangerPredictCacheSlot predict_cache_;
 };
 
 // Entrypoints (CPU baseline + optimized CUDA backend).
