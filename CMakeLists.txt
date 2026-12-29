@@ -1028,6 +1028,7 @@ set(
       src/causal/cuda/cuda_causal_forest.cu
       src/survival/cuda/cuda_survival_forest.cu
       src/ranger/cuda/cuda_geurts_forest.cu
+      src/ranger/cuda/cuda_ranger_device_ops.cu
       src/ranger/cuda/cuda_ranger_forest.cu
       src/treelearner/cuda/cuda_wide_tree_learner.cu
       src/catset/cuda/cuda_catset_forest.cu
@@ -1689,6 +1690,7 @@ if(BUILD_CPP_TEST)
         tests/cpp_tests/test_cuda_iforest_catctr_fp.cpp
         tests/cpp_tests/test_cuda_ordinal_cdf.cpp
         tests/cpp_tests/test_cuda_predict_parity.cpp
+        tests/cpp_tests/test_cuda_ranger_device_ops.cpp
     )
     set_target_properties(
       testfalcata

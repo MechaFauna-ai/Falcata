@@ -34,6 +34,20 @@ struct CudaBuf {
   ~CudaBuf() { Free(); }
   CudaBuf(const CudaBuf&) = delete;
   CudaBuf& operator=(const CudaBuf&) = delete;
+  CudaBuf(CudaBuf&& other) noexcept : ptr(other.ptr), count(other.count) {
+    other.ptr = nullptr;
+    other.count = 0;
+  }
+  CudaBuf& operator=(CudaBuf&& other) noexcept {
+    if (this != &other) {
+      Free();
+      ptr = other.ptr;
+      count = other.count;
+      other.ptr = nullptr;
+      other.count = 0;
+    }
+    return *this;
+  }
 
   void Alloc(size_t n) {
     if (n <= count && ptr != nullptr) return;

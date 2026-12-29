@@ -140,6 +140,7 @@ struct RangerTree {
 };
 
 struct RangerPredictCache;
+struct RangerCUDAPredictCache;
 
 // Copy-resetting, thread-safe lazy cache slot for compiled CPU prediction trees.
 // Copying a RangerForestModel resets the slot so mutating a copied model never observes stale compiled nodes.
@@ -166,6 +167,30 @@ struct RangerPredictCacheSlot {
       owner = std::move(other.owner);
       fast_ptr.store(owner.get(), std::memory_order_release);
       other.fast_ptr.store(nullptr, std::memory_order_release);
+    }
+    return *this;
+  }
+};
+
+// Copy-resetting, thread-safe lazy cache slot for compiled CUDA prediction trees.
+struct RangerCUDAPredictCacheSlot {
+  mutable std::mutex mu;
+  mutable std::shared_ptr<const RangerCUDAPredictCache> owner;
+
+  RangerCUDAPredictCacheSlot() = default;
+  ~RangerCUDAPredictCacheSlot();
+  RangerCUDAPredictCacheSlot(const RangerCUDAPredictCacheSlot&) {}
+  RangerCUDAPredictCacheSlot& operator=(const RangerCUDAPredictCacheSlot&) {
+    std::lock_guard<std::mutex> lock(mu);
+    owner.reset();
+    return *this;
+  }
+  RangerCUDAPredictCacheSlot(RangerCUDAPredictCacheSlot&& other) noexcept
+      : owner(std::move(other.owner)) {}
+  RangerCUDAPredictCacheSlot& operator=(RangerCUDAPredictCacheSlot&& other) noexcept {
+    if (this != &other) {
+      std::lock_guard<std::mutex> lock(mu);
+      owner = std::move(other.owner);
     }
     return *this;
   }
@@ -224,8 +249,9 @@ struct RangerForestModel {
   // (copying a RangerForestModel resets the cache automatically).
   void InvalidatePredictCache() const;
 
-  // Lazily compiled compact traversal layout for fast CPU prediction, apply, quantiles, and OOB.
+  // Lazily compiled compact traversal layouts for fast CPU and CUDA prediction, apply, quantiles, and OOB.
   RangerPredictCacheSlot predict_cache_;
+  RangerCUDAPredictCacheSlot cuda_predict_cache_;
 };
 
 // Entrypoints (CPU baseline + optimized CUDA backend).

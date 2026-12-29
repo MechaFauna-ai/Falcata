@@ -22,6 +22,9 @@
 #include "geurts_math.hpp"
 #include "ranger_internal.hpp"
 #include "ranger_math.hpp"
+#ifdef USE_CUDA
+#include "cuda/cuda_ranger_device_ops.hpp"
+#endif
 #ifdef USE_METAL
 #include "../metal/metal_context.hpp"
 #endif
@@ -374,7 +377,9 @@ void SampleTreeRows(const RangerFitInput& input,
           keys.emplace_back(key, pool[static_cast<size_t>(i)]);
         }
         std::nth_element(keys.begin(), keys.begin() + k_eff, keys.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+                         [](const auto& a, const auto& b) {
+                           return a.first > b.first || (a.first == b.first && a.second < b.second);
+                         });
         for (int32_t i = 0; i < k_eff; ++i) {
           (*out_inbag)[static_cast<size_t>(keys[static_cast<size_t>(i)].second)] = 1u;
         }
@@ -803,6 +808,7 @@ struct RangerPredictCache {
 };
 
 RangerPredictCacheSlot::~RangerPredictCacheSlot() = default;
+RangerCUDAPredictCacheSlot::~RangerCUDAPredictCacheSlot() = default;
 
 namespace {
 
@@ -1428,9 +1434,15 @@ inline bool ShouldCheckBlockFinite(int32_t n_features, int32_t n_trees) {
 }  // namespace
 
 void RangerForestModel::InvalidatePredictCache() const {
-  std::lock_guard<std::mutex> lock(predict_cache_.mu);
-  predict_cache_.fast_ptr.store(nullptr, std::memory_order_release);
-  predict_cache_.owner.reset();
+  {
+    std::lock_guard<std::mutex> lock(predict_cache_.mu);
+    predict_cache_.fast_ptr.store(nullptr, std::memory_order_release);
+    predict_cache_.owner.reset();
+  }
+  {
+    std::lock_guard<std::mutex> lock(cuda_predict_cache_.mu);
+    cuda_predict_cache_.owner.reset();
+  }
 }
 
 namespace ranger_detail {
@@ -2710,6 +2722,14 @@ void RangerForestModel::Predict(const float* x, int32_t n_test, int32_t se_mode,
     return;
   }
 
+#ifdef USE_CUDA
+  if (used_cuda || params.device_type == kRangerDeviceCUDA) {
+    if (ranger_detail::RangerPredictCUDA(*this, x, n_test, se_mode, out_preds, out_se)) {
+      return;
+    }
+  }
+#endif
+
   const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
   const RangerPredictCache* cache_ptr = GetPredictCacheIfWorthwhile(*this, n_test, n_thr);
   const double inv_t = 1.0 / static_cast<double>(T);
@@ -2972,6 +2992,13 @@ void RangerForestModel::Predict(const float* x, int32_t n_test, int32_t se_mode,
 void RangerForestModel::PredictTerminalNodes(const float* x, int32_t n_test, int32_t num_threads,
                                              int32_t* out_nodes) const {
   if (x == nullptr || out_nodes == nullptr || n_test <= 0 || trees.empty()) return;
+#ifdef USE_CUDA
+  if (used_cuda || params.device_type == kRangerDeviceCUDA) {
+    if (ranger_detail::RangerPredictTerminalNodesCUDA(*this, x, n_test, out_nodes)) {
+      return;
+    }
+  }
+#endif
   const int32_t T = static_cast<int32_t>(trees.size());
   const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
   const RangerPredictCache* cache_ptr = GetPredictCacheIfWorthwhile(*this, n_test, n_thr);
@@ -3092,6 +3119,14 @@ void RangerForestModel::PredictQuantiles(const float* x, int32_t n_test,
               std::numeric_limits<double>::quiet_NaN());
     return;
   }
+
+#ifdef USE_CUDA
+  if (used_cuda || params.device_type == kRangerDeviceCUDA) {
+    if (ranger_detail::RangerPredictQuantilesCUDA(*this, x, n_test, quantiles, n_quantiles, out_quantiles)) {
+      return;
+    }
+  }
+#endif
 
   const int32_t n_thr = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
   const RangerPredictCache* cache_ptr = GetPredictCacheIfWorthwhile(*this, n_test, n_thr);
@@ -3248,13 +3283,7 @@ std::unique_ptr<RangerForestModel> FitRangerForest(const RangerFitInput& input,
 #ifdef USE_CUDA
   if (params.device_type == kRangerDeviceCUDA || params.device_type == kRangerDeviceAuto) {
     try {
-      auto model = FitRangerForestCUDA(input, params);
-      static std::atomic<bool> warned{false};
-      if (!warned.exchange(true)) {
-        Log::Warning("The forest was trained on CUDA, but drawing the rows of each tree, out-of-bag results and "
-                     "prediction still run on the CPU (https://github.com/MechaFauna-ai/Falcata/issues/1289).");
-      }
-      return model;
+      return FitRangerForestCUDA(input, params);
     } catch (const std::exception& e) {
       if (params.device_type == kRangerDeviceCUDA) {
         throw;
