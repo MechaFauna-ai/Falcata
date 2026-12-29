@@ -1595,6 +1595,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp
       tests/cpp_tests/test_trees_to_dataframe.cpp
       tests/cpp_tests/test_update_many_iters.cpp
+      tests/cpp_tests/test_row_mult_mask_isolation.cpp
       tests/cpp_tests/test_xentropy_lambda.cpp
       tests/cpp_tests/test_zlib_codec.cpp
       tests/cpp_tests/testutils.cpp

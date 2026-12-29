@@ -80,6 +80,15 @@ class CUDAObjectiveInterface: public HOST_OBJECTIVE, public NCCLInfo {
     return HOST_OBJECTIVE::ClassNeedTrainWithRowMult(class_id, row_mult);
   }
 
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data,
+                  uint64_t version = 0, const uint8_t* cuda_row_mult = nullptr) const override {
+    HOST_OBJECTIVE::SetRowMult(row_mult, num_data, version, cuda_row_mult);
+  }
+
+  void CopyRowMultStateFrom(const ObjectiveFunction* src) const override {
+    HOST_OBJECTIVE::CopyRowMultStateFrom(src);
+  }
+
   void InvalidateConstHessCache() const override {
     const_hess_filled_ptr_ = nullptr;
     const_hess_filled_count_ = 0;

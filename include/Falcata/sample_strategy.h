@@ -16,6 +16,7 @@
 #include <Falcata/tree_learner.h>
 #include <Falcata/objective_function.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -154,6 +155,17 @@ class SampleStrategy {
 
   bool RowMultHasGt1() const { return row_mult_has_gt1_; }
 
+  uint64_t row_mult_version() const { return row_mult_active_ ? row_mult_version_ : 0; }
+
+  static uint64_t NextRowMultVersion() {
+    static std::atomic<uint64_t> counter{1};
+    uint64_t v = counter.fetch_add(1, std::memory_order_relaxed);
+    if (v == 0) {
+      v = counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    return v;
+  }
+
   data_size_t effective_first_active() const { return effective_first_active_; }
 
   const uint8_t* host_row_mult() const {
@@ -240,6 +252,7 @@ class SampleStrategy {
   bool row_mult_active_ = false;
   bool row_mult_has_gt1_ = false;
   bool row_mult_using_effective_buf_ = false;
+  uint64_t row_mult_version_ = 0;
   data_size_t effective_first_active_ = 0;
   std::vector<uint8_t> host_row_mult_;
   mutable std::vector<uint8_t> host_effective_row_mult_;

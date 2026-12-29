@@ -149,13 +149,24 @@ __global__ void NesterovGradDotStage1Kernel(const double* __restrict__ cur_f,
                                             const double* __restrict__ prev_f,
                                             const score_t* __restrict__ gradients,
                                             const size_t total_size,
+                                            const uint8_t* __restrict__ row_mult,
+                                            const size_t num_data,
                                             double* __restrict__ block_out) {
   __shared__ double smem[256];
   double acc = 0.0;
   const size_t idx = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(blockIdx.x) * blockDim.x;
   const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
-  for (size_t i = idx; i < total_size; i += stride) {
-    acc += static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+  if (row_mult != nullptr && num_data > 0) {
+    for (size_t i = idx; i < total_size; i += stride) {
+      const uint8_t m = row_mult[i % num_data];
+      if (m != 0u) {
+        acc += static_cast<double>(m) * static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+      }
+    }
+  } else {
+    for (size_t i = idx; i < total_size; i += stride) {
+      acc += static_cast<double>(gradients[i]) * (cur_f[i] - prev_f[i]);
+    }
   }
   smem[threadIdx.x] = acc;
   __syncthreads();
@@ -194,7 +205,9 @@ __global__ void NesterovGradDotStage2Kernel(const double* __restrict__ block_in,
 double CUDAScoreUpdater::LaunchNesterovGradDotKernel(const double* cur_f,
                                                      const double* prev_f,
                                                      const score_t* gradients,
-                                                     const size_t total_size) const {
+                                                     const size_t total_size,
+                                                     const uint8_t* row_mult,
+                                                     const size_t num_data) const {
   if (total_size == 0) {
     return 0.0;
   }
@@ -207,7 +220,7 @@ double CUDAScoreUpdater::LaunchNesterovGradDotKernel(const double* cur_f,
     cuda_dot_out_.Resize(1u);
   }
   NesterovGradDotStage1Kernel<<<num_blocks, threads>>>(cur_f, prev_f, gradients, total_size,
-                                                       cuda_dot_partial_.RawData());
+                                                       row_mult, num_data, cuda_dot_partial_.RawData());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
   NesterovGradDotStage2Kernel<<<1, threads>>>(cuda_dot_partial_.RawData(), num_blocks, cuda_dot_out_.RawData());
   CUDASUCCESS_OR_FATAL(cudaGetLastError());

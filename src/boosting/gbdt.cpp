@@ -61,6 +61,33 @@ namespace Falcata {
 
 namespace {
 
+#ifdef USE_CUDA
+class ScopedGBDTCUDADeviceGuard {
+ public:
+  explicit ScopedGBDTCUDADeviceGuard(int target_device) : prev_device_(-1), switched_(false) {
+    int cur = -1;
+    if (cudaGetDevice(&cur) == cudaSuccess) {
+      prev_device_ = cur;
+    }
+    if (cur != target_device) {
+      CUDASUCCESS_OR_FATAL(cudaSetDevice(target_device));
+      switched_ = true;
+    }
+  }
+  ~ScopedGBDTCUDADeviceGuard() noexcept {
+    if (switched_ && prev_device_ >= 0) {
+      (void)cudaSetDevice(prev_device_);
+    }
+  }
+  ScopedGBDTCUDADeviceGuard(const ScopedGBDTCUDADeviceGuard&) = delete;
+  ScopedGBDTCUDADeviceGuard& operator=(const ScopedGBDTCUDADeviceGuard&) = delete;
+
+ private:
+  int prev_device_;
+  bool switched_;
+};
+#endif  // USE_CUDA
+
 // Metadata accepts any multiple of #data labels (column-major, for multi-target objectives), but every objective
 // other than multi_regression reads only the first #data of them: a 2-D y passed by mistake silently trained on its
 // first column. Custom objectives (nullptr) get the labels through their own code and are left alone.
@@ -527,29 +554,66 @@ void GBDT::CheckGradientNormForDivergence(const score_t* gradients) {
     return;
   }
   const size_t total = static_cast<size_t>(num_data_) * NumOutputPerIteration();
+  const uint8_t* host_rm =
+      (data_sample_strategy_ != nullptr && data_sample_strategy_->HasRowMult())
+          ? data_sample_strategy_->host_row_mult()
+          : nullptr;
   size_t sample_count = 0;
   double sample_sum = 0.0;
 #ifdef USE_CUDA
   if (boosting_on_gpu_) {
-    // Device-side gradients: pull a capped prefix. The copy synchronizes the
-    // stream, which the check interval keeps to noise; on its own failure the
-    // monitor stands down rather than breaking training.
-    const size_t cap = std::min(total, kDivergenceSampleCap);
+    // Device-side gradients: pull a capped window starting at the first active row (so masking out
+    // the leading rows does not disable divergence detection). The copy synchronizes the stream,
+    // which the check interval keeps to noise; on its own failure the monitor stands down.
+    const size_t start_off = (host_rm != nullptr && data_sample_strategy_ != nullptr)
+        ? std::min(total, static_cast<size_t>(data_sample_strategy_->effective_first_active()))
+        : size_t{0};
+    const size_t cap = std::min(total - start_off, kDivergenceSampleCap);
+    if (cap == 0) {
+      return;
+    }
     std::vector<score_t> host_copy(cap);
-    if (cudaMemcpy(host_copy.data(), gradients, cap * sizeof(score_t),
+    if (cudaMemcpy(host_copy.data(), gradients + start_off, cap * sizeof(score_t),
                    cudaMemcpyDeviceToHost) != cudaSuccess) {
       return;
     }
-    for (size_t i = 0; i < cap; ++i) {
-      sample_sum += std::fabs(static_cast<double>(host_copy[i]));
+    for (size_t j = 0; j < cap; ++j) {
+      const size_t idx = start_off + j;
+      const uint8_t m = (host_rm != nullptr) ? host_rm[idx % static_cast<size_t>(num_data_)] : 1u;
+      if (m == 0u) continue;
+      sample_sum += static_cast<double>(m) * std::fabs(static_cast<double>(host_copy[j]));
+      sample_count += static_cast<size_t>(m);
     }
-    sample_count = cap;
   } else {
 #endif  // USE_CUDA
-    const size_t stride = std::max<size_t>(1, total / kDivergenceSampleCap);
-    for (size_t i = 0; i < total; i += stride) {
-      sample_sum += std::fabs(static_cast<double>(gradients[i]));
-      ++sample_count;
+    if (host_rm != nullptr) {
+      // Sample evenly across active rows so periodic masks (e.g. odd-indexed rows) are never skipped.
+      size_t active_rows = 0;
+      for (data_size_t r = 0; r < num_data_; ++r) {
+        if (host_rm[r] != 0u) ++active_rows;
+      }
+      const size_t num_planes = static_cast<size_t>(NumOutputPerIteration());
+      const size_t total_active = active_rows * num_planes;
+      const size_t active_stride = std::max<size_t>(1, total_active / kDivergenceSampleCap);
+      size_t seen = 0;
+      for (size_t p = 0; p < num_planes; ++p) {
+        const size_t base = p * static_cast<size_t>(num_data_);
+        for (data_size_t r = 0; r < num_data_; ++r) {
+          const uint8_t m = host_rm[r];
+          if (m == 0u) continue;
+          if (seen % active_stride == 0) {
+            sample_sum += static_cast<double>(m) * std::fabs(static_cast<double>(gradients[base + r]));
+            sample_count += static_cast<size_t>(m);
+          }
+          ++seen;
+        }
+      }
+    } else {
+      const size_t stride = std::max<size_t>(1, total / kDivergenceSampleCap);
+      for (size_t i = 0; i < total; i += stride) {
+        sample_sum += std::fabs(static_cast<double>(gradients[i]));
+        ++sample_count;
+      }
     }
 #ifdef USE_CUDA
   }
@@ -1068,9 +1132,10 @@ void GBDT::ResetOOBEarlyStopping() {
     }
   }
   const bool skips_empty = !vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass();
+  const uint8_t* eff_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
   bool resumed = false;
   for (int k = 0; k < num_tree_per_iteration_; ++k) {
-    const bool need_train = !skips_empty || objective_function_->ClassNeedTrain(k);
+    const bool need_train = !skips_empty || objective_function_->ClassNeedTrainWithRowMult(k, eff_mult);
     resumed = resumed || (need_train && !class_need_train_[k]);
     class_need_train_[k] = need_train;
   }
@@ -1246,6 +1311,7 @@ void GBDT::Boosting() {
   }
   // stopped targets need no gradients. Set for every call: the objective may serve another booster too. Not with
   // langevin, which adds its noise to every plane and would pile it up in one that is not written anew
+  SyncObjectiveRowMultState();
   objective_function_->SetActiveTargets(
       oob_early_stopping_.enabled() && !config_->langevin ? class_need_train_ : std::vector<bool>());
   // objective function will calculate gradients and hessians
@@ -1310,6 +1376,12 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
     Log::Fatal("row_mult is not supported with objective=ordinal_cdf (its thresholds and interval widths come from the "
                "labels of all rows); use Dataset.subset(...) or Dataset weights instead");
   }
+  if (row_mult != nullptr && objective_function_ != nullptr && config_ != nullptr &&
+      config_->negbin_estimate_dispersion &&
+      std::string(objective_function_->GetName()) == std::string("negative_binomial")) {
+    Log::Fatal("row_mult is not supported with objective=negative_binomial and negbin_estimate_dispersion=true "
+               "(dispersion estimation uses all rows); set negbin_estimate_dispersion=false or use Dataset.subset(...)");
+  }
   if (row_mult != nullptr && config_ != nullptr && config_->feature_neutral_lambda > 0.0) {
     Log::Fatal("row_mult is not supported with feature_neutral_lambda > 0 (feature exposure projection depends on active rows); "
                "use Dataset.subset(...) or Dataset weights instead");
@@ -1336,12 +1408,21 @@ void GBDT::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (row_mult != nullptr && oob_early_stopping_.enabled()) {
     Log::Fatal("row_mult is not supported with oob_early_stopping_window > 0: the rows it masks would count as left out");
   }
+  #ifdef USE_CUDA
+  std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+  if (config_ != nullptr && config_->device_type == std::string("cuda")) {
+    cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+  }
+  #endif  // USE_CUDA
   InvalidateGradientBatch();
+  divergence_grad_floor_ = 0.0;
   data_sample_strategy_->SetRowMult(row_mult, num_data);
   if (objective_function_ != nullptr) {
     // Changing or clearing row_mult after in-place multiplicity scaling must invalidate any
-    // cached constant-hessian buffer so the next Boosting() restores unit hessians.
+    // cached constant-hessian buffer so the next Boosting() restores unit hessians, and
+    // update row-multiplicity-dependent objective state (such as is_unbalance class weights).
     objective_function_->InvalidateConstHessCache();
+    SyncObjectiveRowMultState();
   }
   if (!vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);
@@ -1742,37 +1823,6 @@ void GBDT::ApplyLangevinNoise(score_t* gradients) {
     gradients[idx] += static_cast<score_t>(noise_std * z);
   }
 }
-
-namespace {
-
-#ifdef USE_CUDA
-class ScopedGBDTCUDADeviceGuard {
- public:
-  explicit ScopedGBDTCUDADeviceGuard(int target_device) : prev_device_(-1), switched_(false) {
-    int cur = -1;
-    if (cudaGetDevice(&cur) == cudaSuccess) {
-      prev_device_ = cur;
-    }
-    if (cur != target_device) {
-      CUDASUCCESS_OR_FATAL(cudaSetDevice(target_device));
-      switched_ = true;
-    }
-  }
-  ~ScopedGBDTCUDADeviceGuard() noexcept {
-    if (switched_ && prev_device_ >= 0) {
-      (void)cudaSetDevice(prev_device_);
-    }
-  }
-  ScopedGBDTCUDADeviceGuard(const ScopedGBDTCUDADeviceGuard&) = delete;
-  ScopedGBDTCUDADeviceGuard& operator=(const ScopedGBDTCUDADeviceGuard&) = delete;
-
- private:
-  int prev_device_;
-  bool switched_;
-};
-#endif  // USE_CUDA
-
-}  // namespace
 
 void GBDT::RestoreVectorLeafLazyBias(Tree* tree, double ratio) const {
   if (boost_from_average_bias_.size() != static_cast<size_t>(leaf_value_dim_)) {
@@ -3245,9 +3295,17 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
         #endif  // USE_CUDA
       }
       double grad_dot = 0.0;
+      const uint8_t* rm_for_dot = nullptr;
+      if (data_sample_strategy_->HasRowMult()) {
+        #ifdef USE_CUDA
+        rm_for_dot = boosting_on_gpu_ ? data_sample_strategy_->cuda_row_mult() : data_sample_strategy_->host_row_mult();
+        #else
+        rm_for_dot = data_sample_strategy_->host_row_mult();
+        #endif  // USE_CUDA
+      }
       bool metal_dot_done = false;
       #ifdef USE_METAL
-      if (config_->device_type == std::string("metal")) {
+      if (config_->device_type == std::string("metal") && rm_for_dot == nullptr) {
         metal_dot_done = metal::MetalNesterovGradDot(
             static_cast<int64_t>(train_score_updater_->score_size()),
             train_score_updater_->score(),
@@ -3257,7 +3315,7 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
       }
       #endif  // USE_METAL
       if (!metal_dot_done) {
-        grad_dot = train_score_updater_->NesterovGradDot(*nesterov_f_prev_train_, raw_grad_ptr);
+        grad_dot = train_score_updater_->NesterovGradDot(*nesterov_f_prev_train_, raw_grad_ptr, rm_for_dot);
       }
       if (!std::isfinite(grad_dot) || grad_dot > 0.0) {
         nesterov_k_ = 0;
@@ -4970,7 +5028,30 @@ double GBDT::GetLowerBoundValue() const {
   return min_value;
 }
 
+void GBDT::SyncObjectiveRowMultState() const {
+  if (objective_function_ == nullptr) {
+    return;
+  }
+  const uint8_t* host_rm = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
+  const uint64_t ver = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->row_mult_version() : 0;
+  const data_size_t n_rows = (host_rm != nullptr && train_data_ != nullptr) ? train_data_->num_data() : 0;
+  #ifdef USE_CUDA
+  const uint8_t* cuda_rm =
+      (host_rm != nullptr && data_sample_strategy_ != nullptr && objective_function_->IsCUDAObjective())
+          ? data_sample_strategy_->cuda_row_mult()
+          : nullptr;
+  std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+  if (config_ != nullptr && config_->device_type == std::string("cuda") && objective_function_->IsCUDAObjective()) {
+    cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+  }
+  objective_function_->SetRowMult(host_rm, n_rows, ver, cuda_rm);
+  #else
+  objective_function_->SetRowMult(host_rm, n_rows, ver, nullptr);
+  #endif  // USE_CUDA
+}
+
 double GBDT::ComputeAutomaticInitialScore(int class_id) const {
+  SyncObjectiveRowMultState();
   const uint8_t* row_mult = (data_sample_strategy_ != nullptr) ? data_sample_strategy_->host_row_mult() : nullptr;
   return ObtainAutomaticInitialScore(objective_function_, class_id, row_mult);
 }
@@ -5140,9 +5221,27 @@ void GBDT::ResetTrainingData(const Dataset* train_data, const ObjectiveFunction*
   data_sample_strategy_->UpdateObjectiveFunction(objective_function);
   if (train_data != train_data_) {
     data_sample_strategy_->ClearRowMult();
+    divergence_grad_floor_ = 0.0;
     if (objective_function_ != nullptr) {
       objective_function_->InvalidateConstHessCache();
     }
+  }
+  if (objective_function_ != nullptr) {
+    const uint8_t* eff_mult = data_sample_strategy_->host_row_mult();
+    const uint64_t ver = data_sample_strategy_->row_mult_version();
+    #ifdef USE_CUDA
+    const uint8_t* cuda_rm =
+        (eff_mult != nullptr && objective_function_->IsCUDAObjective())
+            ? data_sample_strategy_->cuda_row_mult()
+            : nullptr;
+    std::unique_ptr<ScopedGBDTCUDADeviceGuard> cuda_guard;
+    if (config_ != nullptr && config_->device_type == std::string("cuda") && objective_function_->IsCUDAObjective()) {
+      cuda_guard.reset(new ScopedGBDTCUDADeviceGuard(cuda_device_id_));
+    }
+    objective_function_->SetRowMult(eff_mult, eff_mult != nullptr ? train_data->num_data() : 0, ver, cuda_rm);
+    #else
+    objective_function_->SetRowMult(eff_mult, eff_mult != nullptr ? train_data->num_data() : 0, ver, nullptr);
+    #endif  // USE_CUDA
   }
   if (!vector_leaf_mode_ && objective_function_ != nullptr && objective_function_->SkipEmptyClass()) {
     CHECK_EQ(num_tree_per_iteration_, num_class_);

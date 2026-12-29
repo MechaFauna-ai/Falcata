@@ -139,24 +139,59 @@ class BinaryLogloss: public ObjectiveFunction {
     // use -1 for negative class, and 1 for positive class
     label_val_[0] = -1;
     label_val_[1] = 1;
-    // weight for label
-    label_weights_[0] = 1.0f;
-    label_weights_[1] = 1.0f;
-    // if using unbalance, change the labels weight
-    if (is_unbalance_ && cnt_positive > 0 && cnt_negative > 0) {
-      if (cnt_positive > cnt_negative) {
-        label_weights_[1] = 1.0f;
-        label_weights_[0] = static_cast<double>(cnt_positive) / cnt_negative;
+    UpdateLabelWeights(static_cast<int64_t>(cnt_positive), static_cast<int64_t>(cnt_negative));
+    init_label_weights_[0] = label_weights_[0];
+    init_label_weights_[1] = label_weights_[1];
+    cached_row_mult_version_ = 0;
+  }
+
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data,
+                  uint64_t version = 0, const uint8_t* /*cuda_row_mult*/ = nullptr) const override {
+    if (!is_unbalance_ || label_ == nullptr || num_data_ <= 0) {
+      return;
+    }
+    if (row_mult == nullptr) {
+      if (cached_row_mult_version_ == 0) {
+        return;
+      }
+      label_weights_[0] = init_label_weights_[0];
+      label_weights_[1] = init_label_weights_[1];
+      cached_row_mult_version_ = 0;
+      return;
+    }
+    if (version != 0 && version == cached_row_mult_version_) {
+      return;
+    }
+    CHECK_EQ(num_data, num_data_);
+    int64_t cnt_positive = 0;
+    int64_t cnt_negative = 0;
+    #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static) \
+      reduction(+:cnt_positive, cnt_negative)
+    for (data_size_t i = 0; i < num_data_; ++i) {
+      const uint8_t m = row_mult[i];
+      if (m == 0u) continue;
+      if (is_pos_(label_[i])) {
+        cnt_positive += static_cast<int64_t>(m);
       } else {
-        label_weights_[1] = static_cast<double>(cnt_negative) / cnt_positive;
-        label_weights_[0] = 1.0f;
+        cnt_negative += static_cast<int64_t>(m);
       }
     }
-    label_weights_[1] *= scale_pos_weight_;
-    if (focal_alpha_ >= 0.0) {
-      label_weights_[1] = focal_alpha_;
-      label_weights_[0] = 1.0 - focal_alpha_;
+    if (Network::num_machines() > 1) {
+      cnt_positive = Network::GlobalSyncUpBySum(cnt_positive);
+      cnt_negative = Network::GlobalSyncUpBySum(cnt_negative);
     }
+    UpdateLabelWeights(cnt_positive, cnt_negative);
+    cached_row_mult_version_ = version;
+  }
+
+  void CopyRowMultStateFrom(const ObjectiveFunction* src) const override {
+    const auto* other = dynamic_cast<const BinaryLogloss*>(src);
+    if (other == nullptr) {
+      return;
+    }
+    label_weights_[0] = other->label_weights_[0];
+    label_weights_[1] = other->label_weights_[1];
+    cached_row_mult_version_ = other->cached_row_mult_version_;
   }
 
   // Exact analytical first derivative and convex-floored second derivative of Asymmetric Focal / LDAM Binary Loss.
@@ -496,8 +531,31 @@ class BinaryLogloss: public ObjectiveFunction {
   double sigmoid_;
   /*! \brief Values for positive and negative labels */
   int label_val_[2];
+  void UpdateLabelWeights(int64_t cnt_positive, int64_t cnt_negative) const {
+    label_weights_[0] = 1.0;
+    label_weights_[1] = 1.0;
+    if (is_unbalance_ && cnt_positive > 0 && cnt_negative > 0) {
+      if (cnt_positive > cnt_negative) {
+        label_weights_[1] = 1.0;
+        label_weights_[0] = static_cast<double>(cnt_positive) / static_cast<double>(cnt_negative);
+      } else {
+        label_weights_[1] = static_cast<double>(cnt_negative) / static_cast<double>(cnt_positive);
+        label_weights_[0] = 1.0;
+      }
+    }
+    label_weights_[1] *= scale_pos_weight_;
+    if (focal_alpha_ >= 0.0) {
+      label_weights_[1] = focal_alpha_;
+      label_weights_[0] = 1.0 - focal_alpha_;
+    }
+  }
+
   /*! \brief Weights for positive and negative labels */
-  double label_weights_[2];
+  mutable double label_weights_[2];
+  /*! \brief Unmasked Init label weights for O(1) reset on SetRowMult(nullptr) */
+  double init_label_weights_[2] = {1.0, 1.0};
+  /*! \brief Version key of the currently applied row_mult (0 = unmasked) */
+  mutable uint64_t cached_row_mult_version_ = 0;
   /*! \brief Weights for data */
   const label_t* weights_;
   double scale_pos_weight_;

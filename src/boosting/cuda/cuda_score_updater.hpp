@@ -41,7 +41,8 @@ class CUDAScoreUpdater: public ScoreUpdater {
 
   void NesterovUpdateLookahead(const ScoreUpdater& cur_f, const ScoreUpdater& prev_f, double beta) override;
 
-  double NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients) const override;
+  double NesterovGradDot(const ScoreUpdater& prev_f, const score_t* gradients,
+                         const uint8_t* row_mult = nullptr) const override;
 
   void ResetToInitScore() override;
 
@@ -103,7 +104,8 @@ class CUDAScoreUpdater: public ScoreUpdater {
   void LaunchNesterovLookaheadKernel(const double* cur_f, const double* prev_f, double beta, size_t total_size);
 
   double LaunchNesterovGradDotKernel(const double* cur_f, const double* prev_f,
-                                     const score_t* gradients, size_t total_size) const;
+                                     const score_t* gradients, size_t total_size,
+                                     const uint8_t* row_mult, size_t num_data) const;
 
   CUDAVector<double> cuda_score_;
   mutable CUDAVector<double> cuda_dot_partial_;

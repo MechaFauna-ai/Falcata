@@ -77,6 +77,23 @@ class CUDAMulticlassOVA: public CUDAObjectiveInterface<MulticlassOVA> {
     return cuda_binary_loss_[class_id]->ClassNeedTrainWithRowMult(0, row_mult);
   }
 
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data,
+                  uint64_t version = 0, const uint8_t* cuda_row_mult = nullptr) const override {
+    for (int i = 0; i < num_class_; ++i) {
+      cuda_binary_loss_[i]->SetRowMult(row_mult, num_data, version, cuda_row_mult);
+    }
+  }
+
+  void CopyRowMultStateFrom(const ObjectiveFunction* src) const override {
+    const auto* other = dynamic_cast<const CUDAMulticlassOVA*>(src);
+    if (other == nullptr || other->cuda_binary_loss_.size() != cuda_binary_loss_.size()) {
+      return;
+    }
+    for (int i = 0; i < num_class_; ++i) {
+      cuda_binary_loss_[i]->CopyRowMultStateFrom(other->cuda_binary_loss_[i].get());
+    }
+  }
+
   ~CUDAMulticlassOVA();
 
   bool IsCUDAObjective() const override { return true; }

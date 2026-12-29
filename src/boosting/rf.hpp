@@ -222,11 +222,39 @@ class RF : public GBDT {
     if (objective_function_ == nullptr) {
       Log::Fatal("RF mode do not support custom objective function, please use built-in objectives.");
     }
+    #ifdef USE_CUDA
+    int prev_cuda_device = -1;
+    bool switched_cuda_device = false;
+    if (boosting_on_gpu_) {
+      int cur_dev = -1;
+      if (cudaGetDevice(&cur_dev) == cudaSuccess) {
+        prev_cuda_device = cur_dev;
+      }
+      if (cur_dev != cuda_device_id_) {
+        CUDASUCCESS_OR_FATAL(cudaSetDevice(cuda_device_id_));
+        switched_cuda_device = true;
+      }
+    }
+    struct RestoreCUDADeviceGuard {
+      int prev_dev;
+      bool switched;
+      ~RestoreCUDADeviceGuard() noexcept {
+        if (switched && prev_dev >= 0) {
+          (void)cudaSetDevice(prev_dev);
+        }
+      }
+    } cuda_dev_guard{prev_cuda_device, switched_cuda_device};
+    #endif  // USE_CUDA
+    SyncObjectiveRowMultState();
     const Config* active_config = ActiveResetConfig();
     const int num_outputs = NumOutputPerIteration();
     init_scores_.resize(num_outputs, 0.0);
+    absent_class_scores_.assign(static_cast<size_t>(num_outputs), 0.0);
     for (int cur_tree_id = 0; cur_tree_id < num_outputs; ++cur_tree_id) {
       init_scores_[cur_tree_id] = RFInitScore(cur_tree_id);
+      if (static_cast<size_t>(cur_tree_id) < class_need_train_.size() && !class_need_train_[cur_tree_id]) {
+        absent_class_scores_[cur_tree_id] = ComputeAutomaticInitialScore(cur_tree_id);
+      }
     }
     has_boosting_state_ = true;
     last_boosting_boost_from_average_ = (active_config != nullptr) ? active_config->boost_from_average : false;
@@ -442,7 +470,7 @@ class RF : public GBDT {
         // of its trees, so every round's tree carries the class's constant: a 0-output tree
         // after the first round pulled the average toward 0 (an absent class's probability
         // grew with num_iterations).
-        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        new_tree->AsConstantTree(AbsentClassScore(cur_tree_id), num_data_);
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
@@ -977,7 +1005,7 @@ class RF : public GBDT {
         }
       } else {
         // As TrainOneIter: every round carries the absent/constant class's constant so the forest average does not drift.
-        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        new_tree->AsConstantTree(AbsentClassScore(cur_tree_id), num_data_);
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
@@ -1300,7 +1328,7 @@ class RF : public GBDT {
           MultiplyScore(cur_tree_id, 1.0 / (num_averaged + 1));
         }
       } else {
-        new_tree->AsConstantTree(objective_function_->BoostFromScore(cur_tree_id), num_data_);
+        new_tree->AsConstantTree(AbsentClassScore(cur_tree_id), num_data_);
         CheckTreeOutputsAreFinite(new_tree.get(), iter_, cur_tree_id);
         FlushDeferredTrainTrees();
         AddTreeToAveragedScores(new_tree.get(), cur_tree_id, iter_ + num_init_iteration_);
@@ -1487,10 +1515,10 @@ class RF : public GBDT {
           double w = (weights != nullptr) ? static_cast<double>(weights[i]) : 1.0;
           if (rm > 1u) w *= static_cast<double>(rm);
           if (labels[i] > 0) {
-            cnt_pos += 1.0;
+            cnt_pos += static_cast<double>(rm);
             sum_pos += w;
           } else {
-            cnt_neg += 1.0;
+            cnt_neg += static_cast<double>(rm);
             sum_neg += w;
           }
         }
@@ -1595,7 +1623,7 @@ class RF : public GBDT {
       // Mirror RF::TrainOneIter constant-class handling: a single-class dataset carries BoostFromScore
       // rather than the Breiman probability clamp.
       const double const_val =
-          (objective_function_ != nullptr) ? objective_function_->BoostFromScore(tree_id) : 0.0;
+          (objective_function_ != nullptr) ? ComputeAutomaticInitialScore(tree_id) : 0.0;
       for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
         new_tree->SetLeafOutput(leaf, d * old_tree->LeafOutput(leaf) + (1.0 - d) * const_val);
       }
@@ -1661,7 +1689,16 @@ class RF : public GBDT {
     return 0.0;
   }
 
+  double AbsentClassScore(int class_id) const {
+    if (class_id >= 0 && static_cast<size_t>(class_id) < absent_class_scores_.size()) {
+      return absent_class_scores_[static_cast<size_t>(class_id)];
+    }
+    return ComputeAutomaticInitialScore(class_id);
+  }
+
   std::vector<double> init_scores_;
+  /*! \brief Cached constant-tree score per skipped/absent class (updated in Boosting()) */
+  std::vector<double> absent_class_scores_;
   /*! \brief CPU vector-leaf trees only: init_scores_ per row, the residual base of leaf renewal */
   std::vector<double> host_init_score_;
   bool has_boosting_state_ = false;

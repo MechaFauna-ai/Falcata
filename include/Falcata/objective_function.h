@@ -191,6 +191,19 @@ class ObjectiveFunction {
     return ClassNeedTrain(class_id);
   }
 
+  /*!
+  * \brief Update row-multiplicity-dependent objective state (such as ``is_unbalance`` class weights).
+  * \param row_mult Optional per-row host multiplicity array of length ``num_data`` (nullptr resets to all rows = 1)
+  * \param num_data Number of rows (must match training dataset size when ``row_mult != nullptr``)
+  * \param version Monotonic version key (0 for unmasked; non-zero identifies a specific mask state for O(1) fast-path)
+  * \param cuda_row_mult Optional device multiplicity array (for CUDA objectives to count on-device without CPU fallback)
+  */
+  virtual void SetRowMult(const uint8_t* /*row_mult*/, data_size_t /*num_data*/,
+                          uint64_t /*version*/ = 0, const uint8_t* /*cuda_row_mult*/ = nullptr) const {}
+
+  /*! \brief Copy row-multiplicity-dependent state (such as ``is_unbalance`` class weights) from a master objective. */
+  virtual void CopyRowMultStateFrom(const ObjectiveFunction* /*src*/) const {}
+
   virtual bool SkipEmptyClass() const { return false; }
 
   virtual int NumModelPerIteration() const { return 1; }

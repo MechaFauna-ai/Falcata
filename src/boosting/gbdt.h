@@ -1861,6 +1861,7 @@ class GBDT : public GBDTBase {
   /*! \brief Optional post-refit score adjustment once all iterations have been refitted (e.g. RF score averaging). */
   virtual void FinalizeRefitTrees(int /*num_iterations*/) {}
   double ComputeAutomaticInitialScore(int class_id) const;
+  void SyncObjectiveRowMultState() const;
   void CheckResetObliviousHessians(const Dataset* train_data) const;
   static void ValidateSingleTargetLabels(const ObjectiveFunction* objective_function,
                                          const Dataset* data, const char* what);

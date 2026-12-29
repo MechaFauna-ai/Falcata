@@ -49,11 +49,58 @@ void CUDABinaryLogloss::Init(const Metadata& metadata, data_size_t num_data) {
   // order-free exact accumulators for the init score's label and weight sums
   cuda_init_exact_sums_.Resize(2);
   cuda_init_pos_count_.Resize(1);
-  if (label_weights_[0] != 1.0f || label_weights_[1] != 1.0f) {
+  SyncCUDALabelWeights();
+}
+
+void CUDABinaryLogloss::SyncCUDALabelWeights() const {
+  if (label_weights_[0] != 1.0 || label_weights_[1] != 1.0) {
     cuda_label_weights_.Resize(2);
     CopyFromHostToCUDADevice<double>(cuda_label_weights_.RawData(), label_weights_, 2, __FILE__, __LINE__);
   } else {
     cuda_label_weights_.Clear();
+  }
+}
+
+void CUDABinaryLogloss::SetRowMult(const uint8_t* row_mult, data_size_t num_data,
+                                   uint64_t version, const uint8_t* cuda_row_mult) const {
+  if (!is_unbalance_ || label_ == nullptr || num_data_ <= 0) {
+    return;
+  }
+  if (row_mult == nullptr && cuda_row_mult == nullptr) {
+    if (cached_row_mult_version_ == 0) {
+      return;
+    }
+    label_weights_[0] = init_label_weights_[0];
+    label_weights_[1] = init_label_weights_[1];
+    cached_row_mult_version_ = 0;
+    SyncCUDALabelWeights();
+    return;
+  }
+  if (version != 0 && version == cached_row_mult_version_) {
+    return;
+  }
+  if (cuda_row_mult != nullptr && cuda_label_ != nullptr) {
+    CHECK_EQ(num_data, num_data_);
+    int64_t cnt_positive = 0;
+    int64_t cnt_negative = 0;
+    LaunchCountRowMultPosNegKernel(cuda_row_mult, &cnt_positive, &cnt_negative);
+    if (Network::num_machines() > 1) {
+      cnt_positive = Network::GlobalSyncUpBySum(cnt_positive);
+      cnt_negative = Network::GlobalSyncUpBySum(cnt_negative);
+    }
+    UpdateLabelWeights(cnt_positive, cnt_negative);
+    cached_row_mult_version_ = version;
+    SyncCUDALabelWeights();
+    return;
+  }
+  CUDAObjectiveInterface<BinaryLogloss>::SetRowMult(row_mult, num_data, version, cuda_row_mult);
+  SyncCUDALabelWeights();
+}
+
+void CUDABinaryLogloss::CopyRowMultStateFrom(const ObjectiveFunction* src) const {
+  CUDAObjectiveInterface<BinaryLogloss>::CopyRowMultStateFrom(src);
+  if (is_unbalance_) {
+    SyncCUDALabelWeights();
   }
 }
 

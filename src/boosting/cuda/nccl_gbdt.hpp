@@ -195,6 +195,8 @@ class NCCLGBDT: public GBDT_T {
 
   std::vector<double> EvalOneMetric(const Metric* metric, const double* score, const data_size_t num_data) const override;
 
+  void SyncNCCLObjectiveRowMult() const;
+
 
   int num_threads_;
   std::unique_ptr<NCCLTopology> nccl_topology_;

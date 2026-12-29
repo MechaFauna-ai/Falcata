@@ -57,6 +57,7 @@ class BaggingSampleStrategy : public SampleStrategy {
     row_mult_active_ = true;
     row_mult_has_gt1_ = has_gt1;
     row_mult_using_effective_buf_ = false;
+    row_mult_version_ = NextRowMultVersion();
     effective_first_active_ = first_active;
     bag_data_cnt_ = active_cnt;
     is_use_subset_ = false;
@@ -81,6 +82,7 @@ class BaggingSampleStrategy : public SampleStrategy {
     row_mult_active_ = false;
     row_mult_has_gt1_ = false;
     row_mult_using_effective_buf_ = false;
+    row_mult_version_ = 0;
     effective_first_active_ = 0;
     host_row_mult_.clear();
     host_effective_row_mult_.clear();

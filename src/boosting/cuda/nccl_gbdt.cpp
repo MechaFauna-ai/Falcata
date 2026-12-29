@@ -640,7 +640,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
            (static_cast<size_t>(tree_id) < this->class_need_train_.size() && !this->class_need_train_[tree_id]));
       const double const_class_val =
           (is_const_class_breiman && this->objective_function_ != nullptr)
-              ? this->objective_function_->BoostFromScore(tree_id)
+              ? this->ComputeAutomaticInitialScore(tree_id)
               : 0.0;
 
       nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
@@ -1945,6 +1945,7 @@ void NCCLGBDT<GBDT_T>::ResetTrainingData(const Dataset* train_data, const Object
         thread_data->ResetIsConstantHessian(is_const_hess);
       });
   InitNCCLFeatureNeutralizers();
+  SyncNCCLObjectiveRowMult();
   nccl_grad_batch_remaining_ = 0;
   this->InvalidateFlatForest();
 }
@@ -2034,6 +2035,7 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
           thread_data->ResetConfig(cfg_ptr, old_cfg_ptr);
           thread_data->ResetIsConstantHessian(is_const_hess);
         });
+    SyncNCCLObjectiveRowMult();
   } catch (...) {
     // Restore sampler and all rank learners back to old_cfg_ptr before destroying failed config_.
     const bool prev_const_hess = this->is_constant_hessian_;
@@ -2053,6 +2055,9 @@ void NCCLGBDT<GBDT_T>::ResetConfig(const Config* gbdt_config) {
     } catch (...) {}
     this->ridge_free_configs_.clear();
     this->config_ = std::move(old_config);
+    try {
+      SyncNCCLObjectiveRowMult();
+    } catch (...) {}
     this->RefreshFeatureNeutralizer();
     throw;
   }
@@ -2175,6 +2180,22 @@ void NCCLGBDT<GBDT_T>::InitNCCLNesterovBuffers() {
 }
 
 template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::SyncNCCLObjectiveRowMult() const {
+  if (this->objective_function_ == nullptr) {
+    return;
+  }
+  this->SyncObjectiveRowMultState();
+  const ObjectiveFunction* master_obj = this->objective_function_;
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [master_obj](NCCLGBDTComponent* thread_data) {
+        if (thread_data->objective_function() != nullptr) {
+          thread_data->objective_function()->CopyRowMultStateFrom(master_obj);
+        }
+      });
+}
+
+template <typename GBDT_T>
 void NCCLGBDT<GBDT_T>::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
   if (this->train_data_ == nullptr || this->data_sample_strategy_ == nullptr) {
     Log::Fatal("Cannot set row_mult on a Booster without training data");
@@ -2198,6 +2219,12 @@ void NCCLGBDT<GBDT_T>::SetRowMult(const uint8_t* row_mult, data_size_t num_data)
       std::string(this->objective_function_->GetName()) == std::string("ordinal_cdf")) {
     Log::Fatal("row_mult is not supported with objective=ordinal_cdf (its thresholds and interval widths come from the "
                "labels of all rows); use Dataset.subset(...) or Dataset weights instead");
+  }
+  if (row_mult != nullptr && this->objective_function_ != nullptr && this->config_ != nullptr &&
+      this->config_->negbin_estimate_dispersion &&
+      std::string(this->objective_function_->GetName()) == std::string("negative_binomial")) {
+    Log::Fatal("row_mult is not supported with objective=negative_binomial and negbin_estimate_dispersion=true "
+               "(dispersion estimation uses all rows); set negbin_estimate_dispersion=false or use Dataset.subset(...)");
   }
   if (row_mult != nullptr && this->objective_function_ != nullptr &&
       (std::string(this->objective_function_->GetName()) == std::string("era_corr") ||
@@ -2246,6 +2273,7 @@ void NCCLGBDT<GBDT_T>::SetRowMult(const uint8_t* row_mult, data_size_t num_data)
           thread_data->ResetIsConstantHessian(new_const_hess);
         }
       });
+  SyncNCCLObjectiveRowMult();
   if (!this->vector_leaf_mode_ && this->objective_function_ != nullptr &&
       this->objective_function_->SkipEmptyClass()) {
     CHECK_EQ(this->num_tree_per_iteration_, this->num_class_);
@@ -2283,6 +2311,12 @@ void NCCLGBDT<RF>::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
       std::string(this->objective_function_->GetName()) == std::string("ordinal_cdf")) {
     Log::Fatal("row_mult is not supported with objective=ordinal_cdf (its thresholds and interval widths come from the "
                "labels of all rows); use Dataset.subset(...) or Dataset weights instead");
+  }
+  if (row_mult != nullptr && this->objective_function_ != nullptr && this->config_ != nullptr &&
+      this->config_->negbin_estimate_dispersion &&
+      std::string(this->objective_function_->GetName()) == std::string("negative_binomial")) {
+    Log::Fatal("row_mult is not supported with objective=negative_binomial and negbin_estimate_dispersion=true "
+               "(dispersion estimation uses all rows); set negbin_estimate_dispersion=false or use Dataset.subset(...)");
   }
   if (row_mult != nullptr && this->objective_function_ != nullptr &&
       (std::string(this->objective_function_->GetName()) == std::string("era_corr") ||
@@ -2325,6 +2359,7 @@ void NCCLGBDT<RF>::SetRowMult(const uint8_t* row_mult, data_size_t num_data) {
           thread_data->ResetIsConstantHessian(new_const_hess);
         }
       });
+  SyncNCCLObjectiveRowMult();
   if (!this->vector_leaf_mode_ && this->objective_function_ != nullptr &&
       this->objective_function_->SkipEmptyClass()) {
     CHECK_EQ(this->num_tree_per_iteration_, this->num_class_);
@@ -3107,12 +3142,9 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
     if (need_mq_stump_init) {
       this->boost_from_average_bias_.assign(static_cast<size_t>(this->leaf_value_dim_), 0.0);
       for (int k = 0; k < this->leaf_value_dim_; ++k) {
-        double b = (this->objective_function_ != nullptr)
-            ? this->objective_function_->BoostFromScore(k)
+        const double b = (this->objective_function_ != nullptr)
+            ? this->ComputeAutomaticInitialScore(k)
             : 0.0;
-        if (Network::num_machines() > 1) {
-          b = Network::GlobalSyncUpByMean(b);
-        }
         init_scores[static_cast<size_t>(k)] = b;
         this->boost_from_average_bias_[static_cast<size_t>(k)] = b;
         if (std::fabs(b) > kEpsilon) {
@@ -3201,8 +3233,9 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
           nccl_gbdt_components_,
           [&rank_dots, used_snapshot](NCCLGBDTComponent* thread_data) {
             const score_t* raw_g = used_snapshot ? thread_data->nesterov_raw_grad() : thread_data->gradients();
+            const uint8_t* rm_ptr = thread_data->has_row_mult() ? thread_data->cuda_row_mult() : nullptr;
             rank_dots[static_cast<size_t>(thread_data->local_gpu_rank())] =
-                thread_data->train_score_updater()->NesterovGradDot(*thread_data->nesterov_f_prev_train(), raw_g);
+                thread_data->train_score_updater()->NesterovGradDot(*thread_data->nesterov_f_prev_train(), raw_g, rm_ptr);
           });
       double grad_dot = 0.0;
       if (feature_parallel_) {
@@ -3426,7 +3459,7 @@ bool NCCLGBDT<RF>::TrainOneIter(const score_t* gradients, const score_t* hessian
           nccl_gbdt_components_,
           [](NCCLGBDTComponent* thread_data) { thread_data->clear_new_tree(); });
     } else {
-      const double c_val = this->objective_function_->BoostFromScore(cur_tree_id);
+      const double c_val = this->AbsentClassScore(cur_tree_id);
       std::unique_ptr<Tree> new_tree(new Tree(2, false, false));
       new_tree->AsConstantTree(c_val, this->num_data_);
       this->CheckTreeOutputsAreFinite(new_tree.get(), this->iter_, cur_tree_id);

@@ -35,6 +35,11 @@ class CUDABinaryLogloss : public CUDAObjectiveInterface<BinaryLogloss> {
 
   void Init(const Metadata& metadata, data_size_t num_data) override;
 
+  void SetRowMult(const uint8_t* row_mult, data_size_t num_data,
+                  uint64_t version = 0, const uint8_t* cuda_row_mult = nullptr) const override;
+
+  void CopyRowMultStateFrom(const ObjectiveFunction* src) const override;
+
   bool NeedConvertOutputCUDA() const override { return true; }
 
   CUDAOutputTransform GetCUDAOutputTransform(double* param) const override {
@@ -53,6 +58,10 @@ class CUDABinaryLogloss : public CUDAObjectiveInterface<BinaryLogloss> {
 
   void LaunchResetOVACUDALabelKernel() const;
 
+  void LaunchCountRowMultPosNegKernel(const uint8_t* cuda_row_mult, int64_t* out_pos, int64_t* out_neg) const;
+
+  void SyncCUDALabelWeights() const;
+
   // CUDA memory, held by other objects
   const label_t* cuda_label_;
   CUDAVector<label_t> cuda_ova_label_;
@@ -64,7 +73,8 @@ class CUDABinaryLogloss : public CUDAObjectiveInterface<BinaryLogloss> {
   // order-free exact accumulators for the init score's label and weight sums
   CUDAVector<ExactDoubleAccum> cuda_init_exact_sums_;
   CUDAVector<unsigned long long> cuda_init_pos_count_;  // NOLINT(runtime/int)
-  CUDAVector<double> cuda_label_weights_;
+  mutable CUDAVector<unsigned long long> cuda_row_mult_counts_;  // NOLINT(runtime/int)
+  mutable CUDAVector<double> cuda_label_weights_;
   const int ova_class_id_ = -1;
 };
 
