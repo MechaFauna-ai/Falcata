@@ -75,13 +75,20 @@ def test_shared_input_and_views(boosters):
 
 
 def test_num_threads_stays_local_to_the_call(boosters):
+    get_default = getattr(_LIB, "OMP_GET_DEFAULT_NUM_THREADS", None)
+    set_threads = getattr(_LIB, "OMP_SET_NUM_THREADS", None)
+    if get_default is None or set_threads is None:
+        pytest.skip("this build does not export OMP_GET_DEFAULT_NUM_THREADS")
+    get_default.restype = ctypes.c_int
+    set_threads.argtypes = [ctypes.c_int]
+    prev = get_default()
     try:
-        default = ctypes.c_int.in_dll(_LIB, "FLC_DEFAULT_NUM_THREADS")
-    except ValueError:
-        pytest.skip("this build does not export FLC_DEFAULT_NUM_THREADS")
-    before = default.value
-    flc.predict_many(boosters, np.zeros((8, 5)), device="cpu", num_threads=before % 7 + 3)
-    assert default.value == before
+        set_threads(2)
+        assert get_default() == 2
+        flc.predict_many(boosters, np.zeros((8, 5)), device="cpu", num_threads=5)
+        assert get_default() == 2
+    finally:
+        set_threads(prev)
 
 
 def test_default_device_falls_back_to_cpu(boosters, monkeypatch):

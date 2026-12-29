@@ -187,15 +187,7 @@ void VerifyBothMetricsBitIdentical(
   ExpectBitIdentical(ap.Eval(scores.data(), nullptr)[0], ref_ap);
 }
 
-struct ScopedOmpThreads {
-  explicit ScopedOmpThreads(int n) : prev_default_(FLC_DEFAULT_NUM_THREADS) {
-    OMP_SET_NUM_THREADS(n);
-  }
-  ~ScopedOmpThreads() {
-    OMP_SET_NUM_THREADS(prev_default_);
-  }
-  int prev_default_;
-};
+using ScopedOmpThreads = Falcata::ScopedOmpNumThreads;
 
 }  // namespace
 

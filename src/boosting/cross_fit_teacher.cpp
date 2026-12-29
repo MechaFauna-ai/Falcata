@@ -186,7 +186,7 @@ class Trainer {
     if (!weight.empty() && !(weight_sum > 0.0)) {
       Log::Fatal("Cross-fitted teacher: the training rows of one split all have zero weight");
     }
-    OMP_SET_NUM_THREADS(params.num_threads);  // the row copies follow the model's num_threads as well
+    const ScopedOmpNumThreads omp_guard(params.num_threads);  // the row copies follow the model's num_threads as well
     auto start = Clock::now();
     DatasetHandle raw_dataset = nullptr;
     {
@@ -224,7 +224,7 @@ class Trainer {
 
   std::vector<double> Predict(const ModelParams& params, const BoosterPtr& model,
                               const std::vector<DenseMatrixView>& matrices, const std::vector<int32_t>& rows) {
-    OMP_SET_NUM_THREADS(params.num_threads);
+    const ScopedOmpNumThreads omp_guard(params.num_threads);
     const auto start = Clock::now();
     const RowBuffer buffer({RowBlock{matrices, &rows}});
     std::vector<double> predictions(rows.size());

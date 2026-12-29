@@ -149,8 +149,9 @@ HurdleExcessStats HurdleReconcile(const HurdleInputs& in, int policy, int is_dev
 #endif
   }
   int threads = num_threads > 0 ? num_threads : OMP_NUM_THREADS();
-  if (FLC_MAX_NUM_THREADS > 0) {
-    threads = std::min(threads, FLC_MAX_NUM_THREADS);
+  const int max_cap = OMP_GET_MAX_NUM_THREADS();
+  if (max_cap > 0) {
+    threads = std::min(threads, max_cap);
   }
   threads = static_cast<int>(std::min<int64_t>(threads, std::max<int64_t>(1, in.nrow / kMinRowsPerThread)));
   return in.data_type == C_API_DTYPE_FLOAT32 ? ReconcileCPU<float>(in, policy, threads, out)

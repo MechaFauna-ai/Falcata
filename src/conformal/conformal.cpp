@@ -30,8 +30,9 @@ inline int ResolveOmpThreads(int32_t num_threads) {
     return default_t;
   }
   int req = static_cast<int>(num_threads);
-  if (FLC_MAX_NUM_THREADS > 0 && req > FLC_MAX_NUM_THREADS) {
-    req = FLC_MAX_NUM_THREADS;
+  const int max_cap = OMP_GET_MAX_NUM_THREADS();
+  if (max_cap > 0 && req > max_cap) {
+    req = max_cap;
   }
   return req;
 }

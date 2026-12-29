@@ -332,7 +332,8 @@ inline bool AreMetalSharedDatasetConfigsCompatible(const Config& a, const Config
 // Persistent worker pool for concurrent Metal ensemble training & dataset init.
 class MetalEnsembleWorkerPool {
  public:
-  explicit MetalEnsembleWorkerPool(int num_workers) : num_workers_(std::max(1, num_workers)) {
+  explicit MetalEnsembleWorkerPool(int num_workers, int worker_omp_threads = -1)
+      : num_workers_(std::max(1, num_workers)), worker_omp_threads_(worker_omp_threads) {
     if (num_workers_ <= 1) return;
     threads_.reserve(static_cast<size_t>(num_workers_));
     try {
@@ -402,6 +403,7 @@ class MetalEnsembleWorkerPool {
 
  private:
   void WorkerLoop() {
+    OMP_SET_NUM_THREADS(worker_omp_threads_);
     uint64_t seen_gen = 0;
     while (true) {
       {
@@ -439,6 +441,7 @@ class MetalEnsembleWorkerPool {
   }
 
   int num_workers_ = 1;
+  int worker_omp_threads_ = -1;
   std::vector<std::thread> threads_;
   std::mutex mtx_;
   std::mutex err_mtx_;
@@ -453,11 +456,6 @@ class MetalEnsembleWorkerPool {
   std::exception_ptr first_err_;
 };
 
-struct OmpThreadRestoreGuard {
-  int prev_threads = 0;
-  explicit OmpThreadRestoreGuard(int orig_threads) : prev_threads(orig_threads) {}
-  ~OmpThreadRestoreGuard() { OMP_SET_NUM_THREADS(prev_threads); }
-};
 #endif  // USE_METAL
 
 // Same list as CUDAEnsembleTrainer's IsRankingObjective.
@@ -649,7 +647,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
     Log::Fatal("%s: valid_metric_kind=8 (ndcg) requires a ranking objective; got '%s'",
                api_name, base_config.objective.c_str());
   }
-  OMP_SET_NUM_THREADS(base_config.num_threads);
+  const ScopedOmpNumThreads base_omp_guard(base_config.num_threads);
 
   struct MemberState {
     Config config;
@@ -1608,10 +1606,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       reported_slots = metal_slots;
       reported_waves = (num_members + metal_slots - 1) / metal_slots;
       const int eff_omp = (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS();
-      detail::OmpThreadRestoreGuard omp_guard(base_config.num_threads);
-      OMP_SET_NUM_THREADS(std::max(1, eff_omp / metal_slots));
+      const int worker_omp = std::max(1, eff_omp / metal_slots);
+      const ScopedOmpNumThreads omp_guard(worker_omp);
 
-      detail::MetalEnsembleWorkerPool pool(metal_slots);
+      detail::MetalEnsembleWorkerPool pool(metal_slots, worker_omp);
       std::vector<int> donor_for_member;
       std::vector<uint8_t> is_donor;
       std::vector<int> donor_list;
@@ -1925,10 +1923,10 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       reported_slots = metal_slots;
       reported_waves = (num_members + metal_slots - 1) / metal_slots;
       const int eff_omp = (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS();
-      detail::OmpThreadRestoreGuard omp_guard(base_config.num_threads);
-      OMP_SET_NUM_THREADS(std::max(1, eff_omp / metal_slots));
+      const int worker_omp = std::max(1, eff_omp / metal_slots);
+      const ScopedOmpNumThreads omp_guard(worker_omp);
 
-      detail::MetalEnsembleWorkerPool pool(metal_slots);
+      detail::MetalEnsembleWorkerPool pool(metal_slots, worker_omp);
       std::vector<int> donor_for_member;
       std::vector<uint8_t> is_donor;
       std::vector<int> donor_list;

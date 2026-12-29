@@ -1145,19 +1145,22 @@ int FLC_DatasetCreateFromFile(const char* filename,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   CheckNoMissingSentinel(config, "file");
   DatasetLoader loader(config, nullptr, 1, filename);
+  Dataset* dataset = nullptr;
   if (reference == nullptr) {
     if (Network::num_machines() == 1) {
-      *out = loader.LoadFromFile(filename);
+      dataset = loader.LoadFromFile(filename);
     } else {
-      *out = loader.LoadFromFile(filename, Network::rank(), Network::num_machines());
+      dataset = loader.LoadFromFile(filename, Network::rank(), Network::num_machines());
     }
   } else {
-    *out = loader.LoadFromFileAlignWithOtherDataset(filename,
-                                                    reinterpret_cast<const Dataset*>(reference));
+    dataset = loader.LoadFromFileAlignWithOtherDataset(filename,
+                                                       reinterpret_cast<const Dataset*>(reference));
   }
+  dataset->set_num_threads(config.num_threads);
+  *out = dataset;
   API_END();
 }
 
@@ -1174,15 +1177,17 @@ int FLC_DatasetCreateFromSampledColumn(double** sample_data,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   DatasetLoader loader(config, nullptr, 1, nullptr);
-  *out = loader.ConstructFromSampleData(sample_data,
-                                        sample_indices,
-                                        ncol,
-                                        num_per_col,
-                                        num_sample_row,
-                                        static_cast<data_size_t>(num_local_row),
-                                        num_dist_row);
+  Dataset* dataset = loader.ConstructFromSampleData(sample_data,
+                                                    sample_indices,
+                                                    ncol,
+                                                    num_per_col,
+                                                    num_sample_row,
+                                                    static_cast<data_size_t>(num_local_row),
+                                                    num_dist_row);
+  dataset->set_num_threads(config.num_threads);
+  *out = dataset;
   API_END();
 }
 
@@ -1196,9 +1201,10 @@ int FLC_DatasetCreateByReferenceEx(const DatasetHandle reference,
   ret.reset(new Dataset(nrows));
   const Dataset* reference_dataset = reinterpret_cast<const Dataset*>(reference);
   int zc_override = -1;
+  int ds_num_threads = reference_dataset->num_threads();
   if (parameters != nullptr && parameters[0] != '\0') {
-    // Parse only cuda_plan without calling Config::Str2Map() so unrelated parameters
-    // (e.g. verbosity, strict_params, training keys) have zero side effects or validation errors.
+    // Parse only cuda_plan and num_threads aliases without calling Config::Str2Map() so unrelated
+    // parameters (e.g. verbosity, strict_params, training keys) have zero side effects or validation errors.
     const auto args = Falcata::Common::Split(parameters, " \t\n\r");
     for (const auto& arg : args) {
       const std::string trimmed = Falcata::Common::Trim(arg);
@@ -1207,18 +1213,27 @@ int FLC_DatasetCreateByReferenceEx(const DatasetHandle reference,
         continue;
       }
       const std::string key = Falcata::Common::RemoveQuotationSymbol(Falcata::Common::Trim(trimmed.substr(0, eq_pos)));
+      const std::string val = Falcata::Common::RemoveQuotationSymbol(Falcata::Common::Trim(trimmed.substr(eq_pos + 1)));
       if (key == std::string("cuda_plan")) {
         Config config;
-        config.cuda_plan = Falcata::Common::RemoveQuotationSymbol(Falcata::Common::Trim(trimmed.substr(eq_pos + 1)));
+        config.cuda_plan = val;
         const Falcata::FalcataPlan local_plan = Falcata::FalcataPlan::FromConfig(config);
         if (local_plan.zerocopy_cols_explicit) {
           zc_override = local_plan.zerocopy_cols;
         }
-        break;
+      } else if (key == std::string("num_threads") || key == std::string("num_thread") ||
+                 key == std::string("nthread") || key == std::string("nthreads") ||
+                 key == std::string("n_jobs")) {
+        int parsed = 0;
+        if (Falcata::Common::AtoiAndCheck(val.c_str(), &parsed)) {
+          ds_num_threads = parsed;
+        }
       }
     }
   }
+  const Falcata::ScopedOmpNumThreads omp_guard(ds_num_threads);
   ret->CreateValid(reference_dataset, /*force_dense=*/false, zc_override);
+  ret->set_num_threads(ds_num_threads);
   ret->InitByReference(nrows, reference_dataset);
   if (ret->has_raw()) {
     // size it once here: the push functions then resize to the same size, a
@@ -1245,12 +1260,14 @@ int FLC_DatasetCreateFromSerializedReference(const void* ref_buffer,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   DatasetLoader loader(config, nullptr, 1, nullptr);
-  *out = loader.LoadFromSerializedReference(static_cast<const char*>(ref_buffer),
+  Dataset* dataset = loader.LoadFromSerializedReference(static_cast<const char*>(ref_buffer),
     static_cast<size_t>(ref_buffer_size),
     static_cast<data_size_t>(num_row),
     num_classes);
+  dataset->set_num_threads(config.num_threads);
+  *out = dataset;
   API_END();
 }
 
@@ -1263,6 +1280,7 @@ int FLC_DatasetInitStreaming(DatasetHandle dataset,
                               int32_t omp_max_threads) {
   API_BEGIN();
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
+  const Falcata::ScopedOmpNumThreads omp_guard(p_dataset->num_threads());
   auto num_data = p_dataset->num_data();
   p_dataset->InitStreaming(num_data, has_weights, has_init_scores, has_queries, nclasses, nthreads, omp_max_threads);
   if (p_dataset->has_raw()) {
@@ -1282,6 +1300,7 @@ int FLC_DatasetPushRows(DatasetHandle dataset,
                          int32_t start_row) {
   API_BEGIN();
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
+  const Falcata::ScopedOmpNumThreads omp_guard(p_dataset->num_threads());
   CheckPushRowRange(p_dataset, start_row, nrow);
   auto get_row_fun = RowFunctionFromDenseMatrix(data, nrow, ncol, data_type, 1);
   if (p_dataset->has_raw()) {
@@ -1323,6 +1342,7 @@ int FLC_DatasetPushRowsWithMetadata(DatasetHandle dataset,
     Log::Fatal("data cannot be null.");
   }
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
+  const Falcata::ScopedOmpNumThreads omp_guard(p_dataset->num_threads());
   CheckPushRowRange(p_dataset, start_row, nrow);
   auto get_row_fun = RowFunctionFromDenseMatrix(data, nrow, ncol, data_type, 1);
   if (p_dataset->has_raw()) {
@@ -1365,6 +1385,7 @@ int FLC_DatasetPushRowsByCSR(DatasetHandle dataset,
                               int64_t start_row) {
   API_BEGIN();
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
+  const Falcata::ScopedOmpNumThreads omp_guard(p_dataset->num_threads());
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "CSR rows to push");
   Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
@@ -1404,6 +1425,7 @@ int FLC_DatasetPushRowsByCSRWithMetadata(DatasetHandle dataset,
     Log::Fatal("data cannot be null.");
   }
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
+  const Falcata::ScopedOmpNumThreads omp_guard(p_dataset->num_threads());
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
   int32_t nrow = CheckedRowCount(nindptr - 1, "CSR rows to push");
   Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
@@ -1438,6 +1460,7 @@ int FLC_DatasetSetWaitForManualFinish(DatasetHandle dataset, int wait) {
 int FLC_DatasetMarkFinished(DatasetHandle dataset) {
   API_BEGIN();
   auto p_dataset = reinterpret_cast<Dataset*>(dataset);
+  const Falcata::ScopedOmpNumThreads omp_guard(p_dataset->num_threads());
   p_dataset->FinishLoad();
   API_END();
 }
@@ -1573,7 +1596,7 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
 #ifdef USE_CUDA
   const CUDAContextWarmup cuda_warmup(config);
 #endif  // USE_CUDA
@@ -1755,6 +1778,7 @@ int FLC_DatasetCreateFromMats(int32_t nmat,
     }
     start_row += nrow[j];
   }
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
   API_END();
@@ -1942,7 +1966,7 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   if (config.device_type != std::string("cuda")) {
     Log::Fatal("FLC_DatasetCreateFromMatDevice requires device_type=cuda");
   }
@@ -2058,6 +2082,7 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
     PushDeviceMatrixViaHost(ret.get(), data, data_type, elem_size, nrow, ncol,
                             is_row_major, /*base_row=*/0, missing_sentinel);
   }
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
 #endif  // USE_CUDA
@@ -2275,7 +2300,7 @@ class DeviceDatasetBuilder {
     auto param = Config::Str2Map(parameters);
     has_cuda_plan_override_ = param.find("cuda_plan") != param.end();
     config_.Set(param);
-    OMP_SET_NUM_THREADS(config_.num_threads);
+    const Falcata::ScopedOmpNumThreads omp_guard(config_.num_threads);
     if (config_.device_type != std::string("cuda")) {
       Log::Fatal("FLC_DatasetDeviceBuilderCreate requires device_type=cuda");
     }
@@ -2298,7 +2323,7 @@ class DeviceDatasetBuilder {
 
   void SampleChunk(const void* data, int32_t nrow, bool is_row_major,
                    bool is_device) {
-    OMP_SET_NUM_THREADS(config_.num_threads);
+    const Falcata::ScopedOmpNumThreads omp_guard(config_.num_threads);
     if (reference_ != nullptr) {
       Log::Fatal("the sampling phase is not used when a reference dataset "
                  "is given; push chunks directly");
@@ -2353,7 +2378,7 @@ class DeviceDatasetBuilder {
 
   void PushChunk(const void* data, int32_t nrow, bool is_row_major,
                  bool is_device) {
-    OMP_SET_NUM_THREADS(config_.num_threads);
+    const Falcata::ScopedOmpNumThreads omp_guard(config_.num_threads);
     if (nrow <= 0) {
       Log::Fatal("chunks must have at least one row");
     }
@@ -2414,7 +2439,7 @@ class DeviceDatasetBuilder {
   }
 
   Dataset* Finish() {
-    OMP_SET_NUM_THREADS(config_.num_threads);
+    const Falcata::ScopedOmpNumThreads omp_guard(config_.num_threads);
     if (push_cursor_ != total_nrow_) {
       Log::Fatal("FLC_DatasetDeviceBuilderFinish: only %d of the declared %d "
                  "rows were pushed", push_cursor_, total_nrow_);
@@ -2422,6 +2447,7 @@ class DeviceDatasetBuilder {
     if (binner_ != nullptr) {
       binner_->Finalize();
     }
+    dataset_->set_num_threads(config_.num_threads);
     dataset_->FinishLoad();
     return dataset_.release();
   }
@@ -2755,7 +2781,7 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   CheckNoMissingSentinel(config, "CSR");
   std::unique_ptr<Dataset> ret;
   Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
@@ -2795,6 +2821,7 @@ int FLC_DatasetCreateFromCSR(const void* indptr,
   }
   PushCSRToDataset(ret.get(), indptr, indptr_type, indices, data, data_type,
                    nrow, 0, OMP_NUM_THREADS());
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
   API_END();
@@ -2816,7 +2843,7 @@ int FLC_DatasetCreateFromCSRFunc(void* get_row_funptr,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   CheckNoMissingSentinel(config, "CSR");
   std::unique_ptr<Dataset> ret;
   int32_t nrow = num_rows;
@@ -2881,6 +2908,7 @@ int FLC_DatasetCreateFromCSRFunc(void* get_row_funptr,
     }
   }
   OMP_THROW_EX();
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
   API_END();
@@ -2901,7 +2929,7 @@ int FLC_DatasetCreateFromCSC(const void* col_ptr,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   CheckNoMissingSentinel(config, "CSC");
   std::unique_ptr<Dataset> ret;
   int32_t nrow = CheckedRowCount(num_row, "FLC_DatasetCreateFromCSC");
@@ -2943,6 +2971,7 @@ int FLC_DatasetCreateFromCSC(const void* col_ptr,
     }
   }
   PushCSCToDataset(ret.get(), col_ptr, col_ptr_type, indices, data, data_type, ncol_ptr, nrow);
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
   API_END();
@@ -2956,7 +2985,7 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   CheckNoMissingSentinel(config, "Arrow");
 
   std::unique_ptr<Dataset> ret;
@@ -3336,6 +3365,7 @@ void DatasetCreateFromArrowChunkedArray(ArrowChunkedArray& chunked_array,
     }
   }
 
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
 }
@@ -3379,7 +3409,7 @@ int FLC_DatasetCreateFromColumnArrays(int32_t nrow,
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
 #ifdef USE_CUDA
   const CUDAContextWarmup cuda_warmup(config);
 #endif  // USE_CUDA
@@ -3577,6 +3607,7 @@ int FLC_DatasetCreateFromColumnArrays(int32_t nrow,
     }
   }
 
+  ret->set_num_threads(config.num_threads);
   ret->FinishLoad();
   *out = ret.release();
   API_END();
@@ -3592,7 +3623,7 @@ int FLC_DatasetGetSubset(
   auto param = Config::Str2Map(parameters);
   Config config;
   config.Set(param);
-  OMP_SET_NUM_THREADS(config.num_threads);
+  const Falcata::ScopedOmpNumThreads omp_guard(config.num_threads);
   auto full_dataset = reinterpret_cast<const Dataset*>(handle);
   CheckDatasetFinished(full_dataset, "take a subset of the Dataset");
   if (num_used_row_indices <= 0) {
@@ -3615,6 +3646,7 @@ int FLC_DatasetGetSubset(
   }
   ret->CopySubrow(full_dataset, used_row_indices, num_used_row_indices, true, zc_override);
   ret->mutable_metadata()->DropEmptyLabelMask();
+  ret->set_num_threads(config.num_threads > 0 ? config.num_threads : full_dataset->num_threads());
   *out = ret.release();
   API_END();
 }
@@ -3675,6 +3707,7 @@ int FLC_DatasetSaveBinary(DatasetHandle handle,
                            const char* filename) {
   API_BEGIN();
   auto dataset = reinterpret_cast<Dataset*>(handle);
+  const Falcata::ScopedOmpNumThreads omp_guard(dataset->num_threads());
   CheckDatasetFinished(dataset, "save the Dataset");
   dataset->SaveBinaryFile(filename);
   API_END();
@@ -3708,6 +3741,7 @@ int FLC_DatasetSetField(DatasetHandle handle,
                          int type) {
   API_BEGIN();
   auto dataset = reinterpret_cast<Dataset*>(handle);
+  const Falcata::ScopedOmpNumThreads omp_guard(dataset->num_threads());
   bool is_success = false;
   if (type == C_API_DTYPE_FLOAT32) {
     is_success = dataset->SetFloatField(field_name, reinterpret_cast<const float*>(field_data), static_cast<int32_t>(num_element));
@@ -3732,6 +3766,7 @@ int FLC_DatasetSetFieldFromArrow(DatasetHandle handle,
   API_BEGIN();
   Log::Warning("FLC_DatasetSetFieldFromArrow is deprecated. Please use FLC_DatasetSetFieldFromArrowStream instead.");
   auto dataset = reinterpret_cast<Dataset*>(handle);
+  const Falcata::ScopedOmpNumThreads omp_guard(dataset->num_threads());
   auto is_success = dataset->SetFieldFromArrow(field_name, n_chunks, chunks, schema);
   if (!is_success) {
     Log::Fatal("Input field is not supported");
@@ -3744,6 +3779,7 @@ int FLC_DatasetSetFieldFromArrowStream(DatasetHandle handle,
                                         ArrowArrayStream* stream) {
   API_BEGIN();
   auto dataset = reinterpret_cast<Dataset*>(handle);
+  const Falcata::ScopedOmpNumThreads omp_guard(dataset->num_threads());
   auto is_success = dataset->SetFieldFromArrow(field_name, stream);
   if (!is_success) {
     Log::Fatal("Input field is not supported");
@@ -3828,6 +3864,7 @@ int FLC_DatasetAddFeaturesFrom(DatasetHandle target,
                                 DatasetHandle source) {
   API_BEGIN();
   auto target_d = reinterpret_cast<Dataset*>(target);
+  const Falcata::ScopedOmpNumThreads omp_guard(target_d->num_threads());
   auto source_d = reinterpret_cast<Dataset*>(source);
   target_d->AddFeaturesFrom(source_d);
   API_END();

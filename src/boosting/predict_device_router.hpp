@@ -225,8 +225,9 @@ inline int ResolveEffectiveCpuPredictThreads(int requested_threads) {
     threads = 1;
 #endif
   }
-  if (FLC_MAX_NUM_THREADS > 0 && threads > FLC_MAX_NUM_THREADS) {
-    threads = FLC_MAX_NUM_THREADS;
+  const int max_cap = OMP_GET_MAX_NUM_THREADS();
+  if (max_cap > 0 && threads > max_cap) {
+    threads = max_cap;
   }
   return std::max(1, threads);
 }

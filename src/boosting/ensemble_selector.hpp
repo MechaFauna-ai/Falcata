@@ -26,8 +26,9 @@ namespace detail {
 
 inline int EffectiveSelectorThreads(int num_threads) {
   int nt = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
-  if (FLC_MAX_NUM_THREADS > 0 && nt > FLC_MAX_NUM_THREADS) {
-    nt = FLC_MAX_NUM_THREADS;
+  const int max_cap = OMP_GET_MAX_NUM_THREADS();
+  if (max_cap > 0 && nt > max_cap) {
+    nt = max_cap;
   }
   return std::max(1, nt);
 }
