@@ -563,6 +563,8 @@ class SerialTreeLearner: public TreeLearner {
   SmallNodeSearch small_node_search_;
   /*! \brief SmallNodeSearch may be used in this tree */
   bool small_nodes_enabled_ = false;
+  /*! \brief True if row Hessians vary across this tree (disables unsplittable-parent feature pruning) */
+  bool has_varying_hessian_ = false;
   /*! \brief SmallNodeSearchHandlesBins, once known for the training data; -1 before */
   int small_node_bins_ok_ = -1;
   /*! \brief Largest number of bins of a feature */

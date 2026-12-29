@@ -1560,6 +1560,15 @@ inline dd dd_div(dd a, dd b) {
   return dd_add(s, {q3, 0.0f});
 }
 
+// Round a non-negative double-double to uint with ~48-bit precision (exact across all int32 row counts).
+inline uint round_dd_nonneg(dd x) {
+  if (x.hi <= 0.0f && (x.hi + x.lo) <= 0.0f) return 0u;
+  long hi_i = (long)x.hi;
+  float rem = (x.hi - (float)hi_i) + x.lo;
+  long r = hi_i + (long)floor(rem + 0.5f);
+  return (r > 0L) ? (uint)r : 0u;
+}
+
 inline bool dd_gt(dd a, dd b) {
   return (a.hi > b.hi) || (a.hi == b.hi && a.lo > b.lo);
 }
@@ -1751,39 +1760,20 @@ inline void eval_numerical_split_sg_i32(
 
   float inv_g_f = p.inv_scale_g_hi;
   float inv_h_f = p.inv_scale_h_hi;
-  float tot_h_raw_f = (float)tot_h_i * inv_h_f;
-  float tot_h_f = max(tot_h_raw_f, 1e-15f);
-  float cnt_factor = (float)ld.num_data / tot_h_f;
-
-  uint c_bin[8];
-  uint lc_sum = 0u;
-  for (uint k = 0u; k < 8u; ++k) {
-    uint b = lane * 8u + k;
-    if (b < fm.num_bin) {
-      float prod = ((float)h[k] * inv_h_f) * cnt_factor;
-      uint c = (prod >= 0.0f) ? (uint)(prod + 0.5f) : 0u;
-      c_bin[k] = c;
-      lc_sum += c;
-    } else {
-      c_bin[k] = 0u;
-    }
-  }
-  uint ex_cnt = simd_prefix_exclusive_sum(lc_sum);
+  dd cnt_factor_dd = (tot_h_i > 0L)
+      ? dd_div(dd_from_long((long)ld.num_data), dd_from_long(tot_h_i))
+      : dd{0.0f, 0.0f};
 
   uint special_bin = (fm.missing_mode == 0u) ? fm.default_bin : (fm.num_bin - 1u);
   ushort sp_lane = (ushort)(special_bin >> 3);
   uint sp_k = special_bin & 7u;
   int sp_g_cand = 0, sp_h_cand = 0;
-  uint sp_c_cand = 0u;
   if (lane == sp_lane) {
     sp_g_cand = g[sp_k];
     sp_h_cand = h[sp_k];
-    sp_c_cand = c_bin[sp_k];
   }
   long sp_g = (long)simd_shuffle(sp_g_cand, sp_lane);
   long sp_h = (long)simd_shuffle(sp_h_cand, sp_lane);
-  uint sp_c = simd_shuffle(sp_c_cand, sp_lane);
-  const bool sp_nonzero = (sp_g != 0L || sp_h != 0L);
 
   const bool l2_only = (p.lambda_l1 <= 0.0f && p.max_delta_step <= 0.0f && p.path_smooth <= 1e-15f);
   const float par_out_f = ld.parent_out_hi;
@@ -1817,23 +1807,21 @@ inline void eval_numerical_split_sg_i32(
 
   long run_g = (long)ex_g;
   long run_h = (long)ex_h;
-  uint run_cnt = ex_cnt;
 
   for (uint k = 0u; k < 8u; ++k) {
     run_g += (long)g[k];
     run_h += (long)h[k];
-    run_cnt += c_bin[k];
     uint bin = lane * 8u + k;
     if (bin + 1u >= fm.num_bin) continue;
     if (use_et && bin != rand_bin) continue;
 
-    uint num_dirs = (fm.missing_mode <= 1u &&
-                     (sp_nonzero || (fm.missing_mode == 0u && bin + 1u == fm.default_bin))) ? 2u : 1u;
+    // Evaluate both directions for missing_mode <= 1 even when the missing bin is empty,
+    // because reverse (right-rounded) and forward (left-rounded) counts can differ at half-row ties.
+    uint num_dirs = (fm.missing_mode <= 1u) ? 2u : 1u;
     for (uint dir = 0u; dir < num_dirs; ++dir) {
       bool def_left = (fm.missing_mode <= 1u) ? (dir == 0u) : (fm.missing_mode == 2u);
       long lg_cand = run_g;
       long lh_cand = run_h;
-      uint lcnt_cand = run_cnt;
 
       if (fm.missing_mode == 0u) {
         if (def_left) {
@@ -1841,14 +1829,12 @@ inline void eval_numerical_split_sg_i32(
           if (bin < fm.default_bin) {
             lg_cand += sp_g;
             lh_cand += sp_h;
-            lcnt_cand += sp_c;
           }
         } else {
           if (bin == fm.default_bin) continue;
           if (bin > fm.default_bin) {
             lg_cand -= sp_g;
             lh_cand -= sp_h;
-            lcnt_cand = (lcnt_cand >= sp_c) ? (lcnt_cand - sp_c) : 0u;
           }
         }
       } else if (fm.missing_mode == 1u) {
@@ -1856,18 +1842,23 @@ inline void eval_numerical_split_sg_i32(
         if (def_left) {
           lg_cand += sp_g;
           lh_cand += sp_h;
-          lcnt_cand += sp_c;
         }
       } else if (fm.missing_mode == 3u) {
         if (bin + 1u >= fm.num_bin) continue;
       }
 
-      if (lcnt_cand < p.min_data_in_leaf) continue;
-      uint rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
-      if (rcnt_cand < p.min_data_in_leaf) continue;
-
       long rg_cand = tot_g_i - lg_cand;
       long rh_cand = tot_h_i - lh_cand;
+      uint lcnt_cand, rcnt_cand;
+      // Match CPU scan direction: REVERSE (right-rounded) for def_left or missing_mode==3.
+      if (def_left || fm.missing_mode == 3u) {
+        rcnt_cand = round_dd_nonneg(dd_mul(dd_from_long(rh_cand), cnt_factor_dd));
+        lcnt_cand = (ld.num_data > rcnt_cand) ? (ld.num_data - rcnt_cand) : 0u;
+      } else {
+        lcnt_cand = round_dd_nonneg(dd_mul(dd_from_long(lh_cand), cnt_factor_dd));
+        rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
+      }
+      if (lcnt_cand < p.min_data_in_leaf || rcnt_cand < p.min_data_in_leaf) continue;
       float lh_f = (float)lh_cand * inv_h_f + 1e-15f;
       float rh_f = (float)rh_cand * inv_h_f + 1e-15f;
       if (lh_f < p.min_sum_hessian || rh_f < p.min_sum_hessian) continue;
@@ -2246,37 +2237,20 @@ kernel void split_find_numerical_simdgroup_long(
                              ld.leaf_id, fm.inner_feat, (fm.num_bin > 2u) ? (fm.num_bin - 2u) : 1u)
       : 0u;
 
-  float tot_h_f = max(tot_h_d.hi, 1e-15f);
-  float cnt_factor = (float)ld.num_data / tot_h_f;
-  uint c_bin[8];
-  uint lc_sum = 0u;
-  for (uint k = 0u; k < 8u; ++k) {
-    uint b = lane * 8u + k;
-    if (b < fm.num_bin) {
-      float bh = (float)h[k] * p.inv_scale_h_hi;
-      float prod = bh * cnt_factor;
-      uint c = (prod >= 0.0f) ? (uint)(prod + 0.5f) : 0u;
-      c_bin[k] = c;
-      lc_sum += c;
-    } else {
-      c_bin[k] = 0u;
-    }
-  }
-  uint ex_cnt = simd_prefix_exclusive_sum(lc_sum);
+  dd cnt_factor_dd = (tot_h_i > 0L)
+      ? dd_div(dd_from_long((long)ld.num_data), dd_from_long(tot_h_i))
+      : dd{0.0f, 0.0f};
 
   uint special_bin = (fm.missing_mode == 0u) ? fm.default_bin : (fm.num_bin - 1u);
   ushort sp_lane = (ushort)(special_bin >> 3);
   uint sp_k = special_bin & 7u;
   long sp_g_cand = 0L, sp_h_cand = 0L;
-  uint sp_c_cand = 0u;
   if (lane == sp_lane) {
     sp_g_cand = g[sp_k];
     sp_h_cand = h[sp_k];
-    sp_c_cand = c_bin[sp_k];
   }
   long sp_g = sg_shuffle_long(sp_g_cand, sp_lane);
   long sp_h = sg_shuffle_long(sp_h_cand, sp_lane);
-  uint sp_c = simd_shuffle(sp_c_cand, sp_lane);
 
   dd min_gain_shift = dd_add(
       dd_leaf_gain(tot_g_d, tot_h_eff, p.lambda_l1, p.lambda_l2,
@@ -2294,12 +2268,10 @@ kernel void split_find_numerical_simdgroup_long(
 
   long run_g = ex_g;
   long run_h = ex_h;
-  uint run_cnt = ex_cnt;
 
   for (uint k = 0u; k < 8u; ++k) {
     run_g += g[k];
     run_h += h[k];
-    run_cnt += c_bin[k];
     uint bin = lane * 8u + k;
     if (bin + 1u >= fm.num_bin) continue;
     if (use_et && bin != rand_bin) continue;
@@ -2309,7 +2281,6 @@ kernel void split_find_numerical_simdgroup_long(
       bool def_left = (fm.missing_mode <= 1u) ? (dir == 0u) : (fm.missing_mode == 2u);
       long lg_cand = run_g;
       long lh_cand = run_h;
-      uint lcnt_cand = run_cnt;
 
       if (fm.missing_mode == 0u) {
         if (def_left) {
@@ -2317,14 +2288,12 @@ kernel void split_find_numerical_simdgroup_long(
           if (bin < fm.default_bin) {
             lg_cand += sp_g;
             lh_cand += sp_h;
-            lcnt_cand += sp_c;
           }
         } else {
           if (bin == fm.default_bin) continue;
           if (bin > fm.default_bin) {
             lg_cand -= sp_g;
             lh_cand -= sp_h;
-            lcnt_cand = (lcnt_cand >= sp_c) ? (lcnt_cand - sp_c) : 0u;
           }
         }
       } else if (fm.missing_mode == 1u) {
@@ -2332,18 +2301,23 @@ kernel void split_find_numerical_simdgroup_long(
         if (def_left) {
           lg_cand += sp_g;
           lh_cand += sp_h;
-          lcnt_cand += sp_c;
         }
       } else if (fm.missing_mode == 3u) {
         if (bin + 1u >= fm.num_bin) continue;
       }
 
-      if (lcnt_cand < p.min_data_in_leaf) continue;
-      uint rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
-      if (rcnt_cand < p.min_data_in_leaf) continue;
-
       long rg_cand = tot_g_i - lg_cand;
       long rh_cand = tot_h_i - lh_cand;
+      uint lcnt_cand, rcnt_cand;
+      // Match CPU scan direction: REVERSE (right-rounded) for def_left or missing_mode==3.
+      if (def_left || fm.missing_mode == 3u) {
+        rcnt_cand = round_dd_nonneg(dd_mul(dd_from_long(rh_cand), cnt_factor_dd));
+        lcnt_cand = (ld.num_data > rcnt_cand) ? (ld.num_data - rcnt_cand) : 0u;
+      } else {
+        lcnt_cand = round_dd_nonneg(dd_mul(dd_from_long(lh_cand), cnt_factor_dd));
+        rcnt_cand = (ld.num_data > lcnt_cand) ? (ld.num_data - lcnt_cand) : 0u;
+      }
+      if (lcnt_cand < p.min_data_in_leaf || rcnt_cand < p.min_data_in_leaf) continue;
       dd lh_d = dd_add(dd_mul(dd_from_long(lh_cand), inv_h), {0.0f, 1e-15f});
       dd rh_d = dd_add(dd_mul(dd_from_long(rh_cand), inv_h), {0.0f, 1e-15f});
       if (!dd_ge(lh_d, min_h_dd) || !dd_ge(rh_d, min_h_dd)) continue;
@@ -2468,7 +2442,6 @@ kernel void split_find_categorical_i32(
   threadgroup float tg_ctr[256];
   threadgroup int tg_orig_g[256];
   threadgroup int tg_orig_h[256];
-  threadgroup uint tg_orig_cnt[256];
   threadgroup float tg_d1_gain;
   threadgroup uint tg_d1_k;
   threadgroup uint tg_d1_lcnt;
@@ -2529,15 +2502,15 @@ kernel void split_find_categorical_i32(
   float tot_g_f = (float)tot_g_i * inv_g_f;
   float tot_h_raw_f = (float)tot_h_i * inv_h_f;
   float tot_h_eff_f = tot_h_raw_f + 1e-15f;
-  float tot_h_f = max(tot_h_raw_f, 1e-15f);
-  float cnt_factor = (float)ld.num_data / tot_h_f;
+  dd cnt_factor_dd = (tot_h_i > 0L)
+      ? dd_div(dd_from_long((long)ld.num_data), dd_from_long(tot_h_i))
+      : dd{0.0f, 0.0f};
 
   float g_f = (float)g_b * inv_g_f;
   float h_f = (float)h_b * inv_h_f;
   uint cnt_b = 0u;
   if (tid >= 1u && tid < fm.num_bin) {
-    float prod = h_f * cnt_factor;
-    cnt_b = (prod >= 0.0f) ? (uint)(prod + 0.5f) : 0u;
+    cnt_b = round_dd_nonneg(dd_mul(dd_from_long((long)h_b), cnt_factor_dd));
   }
 
   const bool use_onehot = (fm.num_bin <= p.max_cat_to_onehot);
@@ -2712,7 +2685,6 @@ kernel void split_find_categorical_i32(
   if (lane == 0u) tg_sg_cnt[sg] = act_cnt_sg;
   tg_orig_g[tid] = g_b;
   tg_orig_h[tid] = h_b;
-  tg_orig_cnt[tid] = cnt_b;
   tg_act_bin[tid] = ((active ? 1u : 0u) << 8) | tid;
   tg_ctr[tid] = active ? (g_f / (h_f + p.cat_smooth)) : 0.0f;
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2782,7 +2754,6 @@ kernel void split_find_categorical_i32(
 
       long run_g = 0L;
       long run_h = 0L;
-      uint run_cnt = 0u;
       uint rem = subset_size;
       for (uint k = 0u; k < used_bin && rem > 0u; ++k) {
         st += 0x9E3779B97F4A7C15ul;
@@ -2792,10 +2763,10 @@ kernel void split_find_categorical_i32(
           uint b = tg_act_bin[k];
           run_g += (long)tg_orig_g[b];
           run_h += (long)tg_orig_h[b];
-          run_cnt += tg_orig_cnt[b];
           --rem;
         }
       }
+      uint run_cnt = round_dd_nonneg(dd_mul(dd_from_long(run_h), cnt_factor_dd));
       if (run_cnt < p.min_data_in_leaf || run_cnt < p.min_data_per_group || run_cnt >= ld.num_data) {
         continue;
       }
@@ -3026,10 +2997,9 @@ kernel void split_find_categorical_i32(
   // Threads 0 (dir=+1) and 1 (dir=-1) scan up to scan_limit (<= 32 default) in parallel
   if (tid <= 1u) {
     float l2_cat = p.lambda_l2 + p.cat_l2;
-    uint cnt_cur_group = 0u;
+    uint last_accepted_cnt = 0u;
     long run_g = 0L;
     long run_h = 0L;
-    uint run_cnt = 0u;
 
     float best_g = -1e30f;
     uint best_k = 0u;
@@ -3043,12 +3013,10 @@ kernel void split_find_categorical_i32(
       uint bin = tg_act_bin[sorted_pos] & 0xFFu;
       int gb = tg_orig_g[bin];
       int hb = tg_orig_h[bin];
-      uint cb = tg_orig_cnt[bin];
 
       run_g += (long)gb;
       run_h += (long)hb;
-      run_cnt += cb;
-      cnt_cur_group += cb;
+      uint run_cnt = round_dd_nonneg(dd_mul(dd_from_long(run_h), cnt_factor_dd));
 
       float lh_f = (float)run_h * inv_h_f + 1e-15f;
       if (run_cnt < p.min_data_in_leaf || lh_f < p.min_sum_hessian) {
@@ -3063,10 +3031,10 @@ kernel void split_find_categorical_i32(
       if (rh_f < p.min_sum_hessian) {
         break;
       }
-      if (cnt_cur_group < p.min_data_per_group) {
+      if (run_cnt < last_accepted_cnt + p.min_data_per_group) {
         continue;
       }
-      cnt_cur_group = 0u;
+      last_accepted_cnt = run_cnt;
       if (use_et && i != rand_cat_k) {
         continue;
       }

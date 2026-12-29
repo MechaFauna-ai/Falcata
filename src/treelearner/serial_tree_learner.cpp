@@ -845,6 +845,25 @@ void SerialTreeLearner::BeforeTrain() {
   }
   histogram_pool_.SetExtraL2(quant_hessian_ridge_);
 
+  // Check whether Hessians actually vary across rows in this tree (short-circuits on row 1
+  // whenever they do). Objective::IsConstantHessian() returns false whenever a weight array is
+  // attached even if all weights are identical, so checking the values keeps parent-feature
+  // pruning consistent for equivalent uniform-weight datasets.
+  has_varying_hessian_ = false;
+  if (!share_state_->is_constant_hessian) {
+    if (Network::num_machines() > 1) {
+      has_varying_hessian_ = true;
+    } else if (hessians_ != nullptr && num_data_ > 1) {
+      const score_t h0 = hessians_[0];
+      for (data_size_t i = 1; i < num_data_; ++i) {
+        if (hessians_[i] != h0) {
+          has_varying_hessian_ = true;
+          break;
+        }
+      }
+    }
+  }
+
   constraints_->Reset();
 
   // reset the splits for leaves
@@ -1002,8 +1021,8 @@ bool SerialTreeLearner::StartSmallNodes() {
     return false;
   }
   small_node_search_.BeginTree(train_data_, histogram_pool_.feature_metas().data(), gradients_, hessians_, constant_hessian,
-                               !UseByNodeOnlyHistograms(), config_->num_leaves, share_state_->num_threads,
-                               small_node_max_bin_);
+                               !UseByNodeOnlyHistograms(), config_->num_leaves,
+                               share_state_->num_threads, small_node_max_bin_, has_varying_hessian_);
   return true;
 }
 
@@ -1279,8 +1298,10 @@ void SerialTreeLearner::FindBestSplits(const Tree* tree, const std::set<int>* fo
   is_feature_used_scratch_.assign(num_features_, 0);
   int8_t* is_feature_used_data = is_feature_used_scratch_.data();
   const int8_t* is_feature_used_bytree = col_sampler_.is_feature_used_bytree().data();
-  const bool allow_relax = !config_->monotone_constraints.empty() &&
-                           config_->monotone_constraints_method == std::string("advanced");
+  const bool allow_relax =
+      has_varying_hessian_ ||
+      (!config_->monotone_constraints.empty() &&
+       config_->monotone_constraints_method == std::string("advanced"));
   #pragma omp parallel for num_threads(OMP_NUM_THREADS()) schedule(static, 256) if (num_features_ >= 512)
   for (int feature_index = 0; feature_index < num_features_; ++feature_index) {
     const bool is_forced = force_features != nullptr && force_features->find(feature_index) != force_features->end();
@@ -2259,7 +2280,9 @@ void SerialTreeLearner::RecomputeBestSplitForLeaf(Tree* tree, int leaf, SplitInf
   const std::vector<int8_t>& node_used_features =
       col_sampler_.GetByNode(tree, leaf, &smaller_node_used_features_scratch_);
   const int8_t* node_used_ptr = node_used_features.data();
-  const bool allow_relax = config_->monotone_constraints_method == std::string("advanced");
+  const bool allow_relax =
+      !share_state_->is_constant_hessian ||
+      config_->monotone_constraints_method == std::string("advanced");
   if (cegb_ != nullptr) {
     cegb_->MarkLeafFullCache(leaf);
   }

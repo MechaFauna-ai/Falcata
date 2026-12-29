@@ -102,13 +102,15 @@ class SmallNodeSearch {
    * \param max_bin Largest number of bins of a feature
    */
   void BeginTree(const Dataset* data, const FeatureMetainfo* metas, const score_t* gradients, const score_t* hessians,
-                 bool is_constant_hessian, bool chained, int num_leaves, int num_threads, int max_bin) {
+                 bool is_constant_hessian, bool chained, int num_leaves, int num_threads, int max_bin,
+                 bool relax_splittable = false) {
     data_ = data;
     metas_ = metas;
     gradients_ = gradients;
     hessians_ = hessians;
     is_constant_hessian_ = is_constant_hessian;
     chained_ = chained;
+    relax_splittable_ = relax_splittable;
     num_features_ = data->num_features();
     const size_t column_rows = static_cast<size_t>(data->num_data());
     if (columns_.size() != static_cast<size_t>(num_features_) || column_rows > column_capacity_) {
@@ -243,7 +245,9 @@ class SmallNodeSearch {
 
   bool SearchesFeature(int node, int feature, int tid) {
     const int parent = nodes_[node].parent;
-    return !chained_ || parent < 0 || IsSplittable(parent, feature, tid);
+    // With varying Hessians, estimated counts can rise in a child after removing
+    // high-Hessian rows, so an unsplittable parent does not imply an unsplittable child.
+    return !chained_ || relax_splittable_ || parent < 0 || IsSplittable(parent, feature, tid);
   }
 
   /*!
@@ -482,6 +486,7 @@ class SmallNodeSearch {
   const score_t* hessians_ = nullptr;
   bool is_constant_hessian_ = false;
   bool chained_ = true;
+  bool relax_splittable_ = false;
   int num_features_ = 0;
   int max_bin_ = 1;
   /*! \brief Bins by feature and row, filled once enough rows of a feature were read */

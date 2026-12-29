@@ -236,7 +236,8 @@ void DataParallelTreeLearner<TREELEARNER_T>::FindBestSplitsFromHistograms(const 
     // best split then differed from serial training's whenever a child found a positive gain on it, e.g. with
     // lambda_l2). This machine owns the feature, so it holds the parent's flag; the larger leaf's histogram is the
     // parent's, which keeps the flag. Forced splits read every histogram, as in SerialTreeLearner::FindBestSplits.
-    if (this->forced_split_json_ == nullptr && this->parent_leaf_histogram_array_ != nullptr &&
+    if (this->forced_split_json_ == nullptr && !this->has_varying_hessian_ &&
+        this->parent_leaf_histogram_array_ != nullptr &&
         !this->parent_leaf_histogram_array_[feature_index].is_splittable()) {
       this->smaller_leaf_histogram_array_[feature_index].set_is_splittable(false);
       continue;

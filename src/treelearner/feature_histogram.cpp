@@ -245,7 +245,8 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
   const bool use_random_search = !use_onehot && config->cat_random_search > 0;
   int best_threshold = -1;
   int best_dir = 1;
-  const double cnt_factor = num_data / sum_hessian;
+  const double cnt_denom = CountDenominator(sum_hessian);
+  const double cnt_factor = num_data / cnt_denom;
   int rand_threshold = 0;
   bool found_split = false;
 
@@ -335,16 +336,16 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
       DrawSubset(&rand_state, subset_size, &pool);
 
       double sum_left_gradient = 0.0;
-      double sum_left_hessian = kEpsilon;
-      data_size_t left_count = 0;
+      double sum_left_hessian_raw = 0.0;
       for (int j = 0; j < subset_size; ++j) {
         const int t = pool[j];
         const auto hess = GET_HESS(data, t);
         sum_left_gradient += GET_GRAD(data, t);
-        sum_left_hessian += hess;
-        left_count +=
-            static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
+        sum_left_hessian_raw += hess;
       }
+      const double sum_left_hessian = sum_left_hessian_raw + kEpsilon;
+      const data_size_t left_count = static_cast<data_size_t>(
+          Common::RoundInt(sum_left_hessian_raw * cnt_factor));
       // categories filtered by cat_smooth, and categories unseen in this node,
       // always go right
       const data_size_t right_count = num_data - left_count;
@@ -409,22 +410,20 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
     for (int out_i = 0; out_i < 2; ++out_i) {
       const int dir = find_direction[out_i];
       int start_pos = start_position[out_i];
-      data_size_t cnt_cur_group = 0;
+      data_size_t last_accepted_left_count = 0;
       double sum_left_gradient = 0.0f;
-      double sum_left_hessian = kEpsilon;
-      data_size_t left_count = 0;
+      double sum_left_hessian_raw = 0.0;
       for (int i = 0; i < scan_limit; ++i) {
         const int t = cat_sort_buf[start_pos].idx;
         start_pos += dir;
         const auto grad = GET_GRAD(data, t);
         const auto hess = GET_HESS(data, t);
-        data_size_t cnt =
-            static_cast<data_size_t>(Common::RoundInt(hess * cnt_factor));
 
         sum_left_gradient += grad;
-        sum_left_hessian += hess;
-        left_count += cnt;
-        cnt_cur_group += cnt;
+        sum_left_hessian_raw += hess;
+        const double sum_left_hessian = sum_left_hessian_raw + kEpsilon;
+        const data_size_t left_count = static_cast<data_size_t>(
+            Common::RoundInt(sum_left_hessian_raw * cnt_factor));
 
         if (left_count < min_data_in_leaf ||
             sum_left_hessian < min_sum_hessian_in_leaf) {
@@ -441,11 +440,11 @@ void FeatureHistogram::FindBestThresholdCategoricalInner(double sum_gradient,
           break;
         }
 
-        if (cnt_cur_group < min_data_per_group) {
+        if (left_count - last_accepted_left_count < min_data_per_group) {
           continue;
         }
 
-        cnt_cur_group = 0;
+        last_accepted_left_count = left_count;
 
         double sum_right_gradient = sum_gradient - sum_left_gradient;
         if (USE_RAND) {

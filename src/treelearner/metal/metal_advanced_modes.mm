@@ -904,7 +904,8 @@ inline void split_find_local_imputation_body(
   const dd max_out = {ld.max_out_hi, ld.max_out_lo};
   const dd obs_h = {sh_obs_h_hi, sh_obs_h_lo};
   const dd imp_bin = {sh_imp_hi, sh_imp_lo};
-  const dd cnt_factor = dd_div(dd_make((float)ld.num_data), tot_h);
+  const dd cnt_denom = dd_gt(tot_h_raw, kEps) ? tot_h_raw : tot_h;
+  const dd cnt_factor = dd_div(dd_make((float)ld.num_data), cnt_denom);
   const dd par_out_eval = dd_leaf_output(tot_g, tot_h, p.lambda_l1, p.lambda_l2,
                                          p.max_delta_step, p.path_smooth, ld.num_data, parent_out);
   const dd par_gain = dd_leaf_gain_given_output(tot_g, tot_h, p.lambda_l1, p.lambda_l2, par_out_eval);
@@ -935,13 +936,16 @@ inline void split_find_local_imputation_body(
     long lh_i = (has_missing && go_left) ? (obs_lh_i + sh_mh) : obs_lh_i;
 
     dd lg = dd_mul(dd_from_long(lg_i), inv_sg);
-    dd lh = dd_add(dd_mul(dd_from_long(lh_i), inv_sh), kEps);
+    dd lh_raw = dd_mul(dd_from_long(lh_i), inv_sh);
+    dd lh = dd_add(lh_raw, kEps);
     dd rg = dd_sub(tot_g, lg);
     dd rh = dd_sub(tot_h, lh);
 
-    dd lc_f = dd_mul(lh, cnt_factor);
-    int lc_int = (lc_f.hi >= 0.0f) ? (int)(lc_f.hi + lc_f.lo + 0.5f) : 0;
-    uint lc = (lc_int < 0) ? 0u : ((uint)lc_int > ld.num_data ? ld.num_data : (uint)lc_int);
+    dd lc_f = dd_mul(lh_raw, cnt_factor);
+    long lc_hi = (lc_f.hi > 0.0f || (lc_f.hi + lc_f.lo) > 0.0f) ? (long)lc_f.hi : 0L;
+    float lc_rem = (lc_f.hi - (float)lc_hi) + lc_f.lo;
+    long lc_long = (lc_f.hi > 0.0f || (lc_f.hi + lc_f.lo) > 0.0f) ? (lc_hi + (long)floor(lc_rem + 0.5f)) : 0L;
+    uint lc = (lc_long < 0L) ? 0u : ((ulong)lc_long > (ulong)ld.num_data ? ld.num_data : (uint)lc_long);
     uint rc = ld.num_data - lc;
     if (lc < p.min_data_in_leaf || rc < p.min_data_in_leaf ||
         dd_gt(min_hess_dd, lh) || dd_gt(min_hess_dd, rh)) {
@@ -2597,6 +2601,7 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
       impl_->linear_feature_scales.empty() ? nullptr : impl_->linear_feature_scales.data();
   const int num_feature_scales = static_cast<int>(impl_->linear_feature_scales.size());
 
+  const int min_data_in_leaf = is_refit ? 0 : config->min_data_in_leaf;
   {
     OMP_INIT_EX();
     #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 1) if (num_leaves > 1 && nthreads > 1)
@@ -2604,7 +2609,7 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
       OMP_LOOP_EX_BEGIN();
       const int num_feat = static_cast<int>(leaf_features[static_cast<size_t>(leaf_num)].size());
       const int total_nonzero = leaf_nonzero[static_cast<size_t>(leaf_num)];
-      if (total_nonzero < num_feat + 1) {
+      if (total_nonzero < std::max(num_feat + 1, min_data_in_leaf)) {
         if (is_refit) {
           LinearLeafSolver::StoreRefitConstant(
               tree, leaf_num, leaf_features[static_cast<size_t>(leaf_num)], train_data, decay_rate, shrinkage);
