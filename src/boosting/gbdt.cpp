@@ -1397,7 +1397,7 @@ void GBDT::Boosting() {
       (nesterov_use_lookahead_for_grad_ && nesterov_initialized_ && nesterov_g_train_ != nullptr)
           ? nesterov_g_train_->score()
           : GetTrainingScore(&num_score);
-  if (config_->bagging_by_query) {
+  if (config_->bagging_by_query && !in_refit_) {
     data_sample_strategy_->Bagging(
         iter_, tree_learner_.get(),
         gradients_pointer_ != nullptr ? gradients_pointer_ : gradients_.data(),
@@ -2955,6 +2955,33 @@ void GBDT::RefitMergedMembers(
 void GBDT::RefitTrees(
     const std::function<Tree*(const Tree*, int, const score_t*, const score_t*)>& fit_by_existing_tree) {
   int num_iterations = static_cast<int>(models_.size() / num_tree_per_iteration_);
+
+  // Restore the full training dataset/partition before InitLinear and refitting so InitLinear
+  // and ResetByLeafPred always see all num_data_ rows even when CPU subset bagging was active
+  // (or was just turned off / switched to index bagging by ResetConfig before the next Bagging
+  // call). Restore the active bag on exit so mid-window continued training after an in-place
+  // refit keeps using the sampler's active bag.
+  if (tree_learner_ != nullptr) {
+    tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
+  }
+  struct RefitBagRestoreGuard {
+    GBDT* self;
+    ~RefitBagRestoreGuard() noexcept {
+      try {
+        if (self->data_sample_strategy_ == nullptr || self->tree_learner_ == nullptr) {
+          return;
+        }
+        if (self->config_ != nullptr && self->config_->device_type == std::string("cuda")) {
+          self->HandBagToTreeLearner();
+        } else {
+          self->data_sample_strategy_->SyncLearnerBag(self->tree_learner_.get());
+        }
+      } catch (...) {
+        // Never throw during stack unwinding.
+      }
+    }
+  } bag_restore_guard{this};
+
   if (linear_tree_) {
     // Refit visits every model leaf, even leaves reached by no refit rows.
     // The current training limit and largest predicted leaf can both be smaller.
@@ -2968,30 +2995,15 @@ void GBDT::RefitTrees(
     tree_learner_->InitLinear(train_data_, max_leaves);
   }
 
-  // If CPU subset bagging had swapped the learner to a smaller subset dataset, restore the full
-  // training dataset/partition before refitting so ResetByLeafPred sees all num_data_ rows.
-  // Restore the active bag (both CUDA index-bagging and CPU subset-bagging) on exit so mid-window
-  // continued training after an in-place refit keeps using the sampler's active bag.
-  if (data_sample_strategy_ != nullptr && data_sample_strategy_->is_use_subset()) {
-    tree_learner_->SetBaggingData(nullptr, nullptr, num_data_);
-  }
-  struct RefitBagRestoreGuard {
+  // Refit evaluates gradients on every row of the refit dataset rather than drawing a query bag
+  // inside GBDT::Boosting() (which would also swap CPU subset bagging back onto the learner or
+  // leave out-of-bag queries with stale/zero gradients).
+  struct RefitScopeGuard {
     GBDT* self;
-    ~RefitBagRestoreGuard() noexcept {
-      try {
-        if (self->data_sample_strategy_ == nullptr || self->tree_learner_ == nullptr) {
-          return;
-        }
-        if (self->data_sample_strategy_->is_use_subset()) {
-          self->data_sample_strategy_->SyncLearnerBag(self->tree_learner_.get());
-        } else if (self->config_ != nullptr && self->config_->device_type == std::string("cuda")) {
-          self->HandBagToTreeLearner();
-        }
-      } catch (...) {
-        // Never throw during stack unwinding.
-      }
-    }
-  } bag_restore_guard{this};
+    bool prev;
+    ~RefitScopeGuard() noexcept { self->in_refit_ = prev; }
+  } refit_scope_guard{this, in_refit_};
+  in_refit_ = true;
 
   BeginRefitTrees();
   // When this booster was continued from an init_model, train_data_'s init_score holds the
