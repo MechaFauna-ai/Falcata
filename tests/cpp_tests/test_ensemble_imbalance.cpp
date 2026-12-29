@@ -7,6 +7,7 @@
 
 #include <Falcata/c_api.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -468,6 +469,29 @@ TEST(EnsembleImbalance, NeuralEnsembleConfigsCAPI) {
   ASSERT_EQ(FLC_EnsembleNeuralConfigs("binary", "standard", 1000, 10, 0, 1, 8, 0, 120, 4, &req_len, tiny), 0);
   EXPECT_GT(req_len, 4);
   EXPECT_EQ(tiny[0], 'X');
+}
+
+TEST(EnsembleImbalance, SubsamplePhiloxDomainIndependentOfBagging) {
+  constexpr Falcata::data_size_t kN = 8000;
+  constexpr float kFrac = 0.5f;
+  const double expected = static_cast<double>(kN) * 0.25;
+  const double bound = 5.0 * std::sqrt(static_cast<double>(kN) * 0.25 * 0.75);
+  std::vector<uint8_t> sub(static_cast<size_t>(kN));
+  for (const uint32_t seed : {0u, 3u, 42u}) {
+    for (const uint32_t stream_id : {0u, 2u}) {
+      Falcata::FillRowMultSubsampleCPU(sub.data(), kN, kFrac, seed, stream_id);
+      int both = 0;
+      for (Falcata::data_size_t i = 0; i < kN; ++i) {
+        const Falcata::RowMultU32x4 r =
+            Falcata::RowMultPhilox10Host({static_cast<uint32_t>(i), stream_id, 0u, 0u}, seed, 0x9E3779B9u);
+        if (sub[static_cast<size_t>(i)] > 0u && Falcata::RowMultUniformHost(r.x) < kFrac) {
+          ++both;
+        }
+      }
+      EXPECT_LT(std::fabs(static_cast<double>(both) - expected), bound)
+          << "seed=" << seed << " stream_id=" << stream_id << " both=" << both;
+    }
+  }
 }
 
 }  // namespace
