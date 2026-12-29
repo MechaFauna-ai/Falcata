@@ -1065,7 +1065,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                 }
               }
             } else if (std::fabs(rf_bias) > kEpsilon) {
-              new_tree->AddBias((1.0 - d_decay) * rf_bias);
+              new_tree->AddBiasToLeaves((1.0 - d_decay) * rf_bias);
             }
             this->FinishRefitTree(new_tree, model_index);
             thread_data->train_score_updater()->AddScore(thread_data->tree_learner(), new_tree, tree_id);

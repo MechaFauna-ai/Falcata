@@ -3108,7 +3108,7 @@ void GBDT::RefitTrees(
       if (!ApplyRefitTreePostProcess(old_tree, new_tree, tree_id)) {
         const double rf_bias = RefitTreeBias(tree_id);
         if (std::fabs(rf_bias) > kEpsilon) {
-          new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
+          new_tree->AddBiasToLeaves((1.0 - config_->refit_decay_rate) * rf_bias);
         }
       }
       FinishRefitTree(new_tree, model_index);
