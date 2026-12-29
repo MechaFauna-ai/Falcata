@@ -286,6 +286,145 @@ __device__ __forceinline__ bool CatBitsetTestDev(const uint64_t* words, uint8_t 
   return ((words[b >> 6] >> (b & 63)) & 1ULL) != 0ULL;
 }
 
+__device__ __forceinline__ double WarpSumDouble(double val) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, offset);
+  }
+  return val;
+}
+
+__device__ __forceinline__ int64_t WarpSumInt64(int64_t val) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, offset);
+  }
+  return val;
+}
+
+__device__ __forceinline__ int32_t WarpSumInt(int32_t val) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val += __shfl_xor_sync(0xFFFFFFFFu, val, offset);
+  }
+  return val;
+}
+
+__device__ __forceinline__ float WarpMinFloat(float val) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val = fminf(val, __shfl_xor_sync(0xFFFFFFFFu, val, offset));
+  }
+  return val;
+}
+
+__device__ __forceinline__ float WarpMaxFloat(float val) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    val = fmaxf(val, __shfl_xor_sync(0xFFFFFFFFu, val, offset));
+  }
+  return val;
+}
+
+__device__ __forceinline__ double WarpInclusiveScanDouble(double val) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  #pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const double other = __shfl_up_sync(0xFFFFFFFFu, val, offset);
+    if (lane >= offset) val += other;
+  }
+  return val;
+}
+
+__device__ __forceinline__ int32_t WarpInclusiveScanInt(int32_t val) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  #pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t other = __shfl_up_sync(0xFFFFFFFFu, val, offset);
+    if (lane >= offset) val += other;
+  }
+  return val;
+}
+
+__device__ __forceinline__ int64_t WarpInclusiveScanInt64(int64_t val) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  #pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int64_t other = __shfl_up_sync(0xFFFFFFFFu, val, offset);
+    if (lane >= offset) val += other;
+  }
+  return val;
+}
+
+__device__ __forceinline__ double BlockInclusiveScan256Double(double val, double* s_warp_totals, double* out_total) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  val = WarpInclusiveScanDouble(val);
+  if (lane == 31) s_warp_totals[warp] = val;
+  __syncthreads();
+  if (warp == 0) {
+    double wt = (lane < 8) ? s_warp_totals[lane] : 0.0;
+    wt = WarpInclusiveScanDouble(wt);
+    if (lane < 8) s_warp_totals[lane] = wt;
+  }
+  __syncthreads();
+  if (warp > 0) val += s_warp_totals[warp - 1];
+  if (out_total != nullptr) *out_total = s_warp_totals[7];
+  __syncthreads();
+  return val;
+}
+
+__device__ __forceinline__ int32_t BlockInclusiveScan256Int(int32_t val, int32_t* s_warp_totals, int32_t* out_total) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  val = WarpInclusiveScanInt(val);
+  if (lane == 31) s_warp_totals[warp] = val;
+  __syncthreads();
+  if (warp == 0) {
+    int32_t wt = (lane < 8) ? s_warp_totals[lane] : 0;
+    wt = WarpInclusiveScanInt(wt);
+    if (lane < 8) s_warp_totals[lane] = wt;
+  }
+  __syncthreads();
+  if (warp > 0) val += s_warp_totals[warp - 1];
+  if (out_total != nullptr) *out_total = s_warp_totals[7];
+  __syncthreads();
+  return val;
+}
+
+__device__ __forceinline__ int32_t BlockSuffixMin256Int(int32_t val, int32_t* s_warp_min) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int offset = 1; offset < 32; offset <<= 1) {
+    const int32_t other = __shfl_down_sync(0xFFFFFFFFu, val, offset);
+    if (lane + offset < 32) val = min(val, other);
+  }
+  if (lane == 0) s_warp_min[warp] = val;
+  __syncthreads();
+  for (int w = warp + 1; w < 8; ++w) {
+    val = min(val, s_warp_min[w]);
+  }
+  __syncthreads();
+  return val;
+}
+
+__device__ __forceinline__ void WarpReduceBestCut(double& bs, double& bimp, uint32_t& bpack, int32_t& bhave) {
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const double os = __shfl_xor_sync(0xFFFFFFFFu, bs, offset);
+    const double oimp = __shfl_xor_sync(0xFFFFFFFFu, bimp, offset);
+    const uint32_t opack = __shfl_xor_sync(0xFFFFFFFFu, bpack, offset);
+    const int32_t ohave = __shfl_xor_sync(0xFFFFFFFFu, bhave, offset);
+    if (ohave != 0 && (bhave == 0 || os > bs || (os == bs && opack < bpack))) {
+      bs = os;
+      bimp = oimp;
+      bpack = opack;
+      bhave = ohave;
+    }
+  }
+}
+
 __device__ __forceinline__ void CatBitsetSetDev(uint64_t* words, uint8_t b) {
   words[b >> 6] |= (1ULL << (b & 63));
 }
@@ -433,28 +572,50 @@ __global__ void RangerComputeNodeStatsKernel(
       __syncthreads();
     }
 
-    // Per-class weighted sums via deterministic block reduction per class.
-    for (int32_t c = 0; c < num_classes; ++c) {
-      double tc = 0.0;
-      const double cw = d_class_w[c];
+    // Per-class weighted sums: single-pass exact integer multiplicity histogram for num_classes <= 64
+    // (avoids num_classes separate row scans and preserves arbitrary small/large class weights without quantization).
+    if (num_classes <= 64) {
+      __shared__ cuda_ull_t s_cls_cnt[64];
+      if (threadIdx.x < static_cast<uint32_t>(num_classes)) {
+        s_cls_cnt[threadIdx.x] = 0ULL;
+      }
+      __syncthreads();
       for (int32_t i = st + static_cast<int32_t>(threadIdx.x); i < en; i += static_cast<int32_t>(blockDim.x)) {
         const int32_t r = rows_b[i];
-        if (static_cast<int32_t>(d_y[r]) == c) {
-          tc += static_cast<double>(inbag_b[r]) * cw;
+        const int32_t c = static_cast<int32_t>(d_y[r]);
+        if (c >= 0 && c < num_classes) {
+          atomicAdd(&s_cls_cnt[c], static_cast<cuda_ull_t>(inbag_b[r]));
         }
       }
-      s_buf1[threadIdx.x] = tc;
       __syncthreads();
-      for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
-        if (threadIdx.x < stride) {
-          s_buf1[threadIdx.x] += s_buf1[threadIdx.x + stride];
+      if (threadIdx.x < static_cast<uint32_t>(num_classes)) {
+        cls_dst[threadIdx.x] = static_cast<double>(s_cls_cnt[threadIdx.x]) * d_class_w[threadIdx.x];
+      }
+      __syncthreads();
+    } else {
+      // Deterministic block reduction per class for > 64 classes.
+      for (int32_t c = 0; c < num_classes; ++c) {
+        double tc = 0.0;
+        const double cw = d_class_w[c];
+        for (int32_t i = st + static_cast<int32_t>(threadIdx.x); i < en; i += static_cast<int32_t>(blockDim.x)) {
+          const int32_t r = rows_b[i];
+          if (static_cast<int32_t>(d_y[r]) == c) {
+            tc += static_cast<double>(inbag_b[r]) * cw;
+          }
+        }
+        s_buf1[threadIdx.x] = tc;
+        __syncthreads();
+        for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
+          if (threadIdx.x < stride) {
+            s_buf1[threadIdx.x] += s_buf1[threadIdx.x + stride];
+          }
+          __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+          cls_dst[c] = s_buf1[0];
         }
         __syncthreads();
       }
-      if (threadIdx.x == 0) {
-        cls_dst[c] = s_buf1[0];
-      }
-      __syncthreads();
     }
 
     if (threadIdx.x == 0) {
@@ -599,47 +760,257 @@ __global__ void RangerHistAndSplitKernel(
     __shared__ double s_slogy[256];
     __shared__ double s_slog1my[256];
 
-    s_w_u[threadIdx.x] = 0ULL;
-    s_sy_u[threadIdx.x] = 0ULL;
-    if (split_rule == kRangerSplitBeta) {
-      s_sy2_u[threadIdx.x] = 0ULL;
-      s_slogy_u[threadIdx.x] = 0ULL;
-      s_slog1my_u[threadIdx.x] = 0ULL;
-    }
-    __syncthreads();
-
-    for (int32_t i = node.start + static_cast<int32_t>(threadIdx.x); i < node.end;
-         i += static_cast<int32_t>(blockDim.x)) {
-      const int32_t r = rows_b[i];
-      const int32_t src_r = is_shadow
-                                ? RFFeistelPermute(r, n_rows, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f))
-                                : r;
-      const uint8_t bin = col_bins[src_r];
-      const uint32_t mult = static_cast<uint32_t>(inbag_b[r]);
-      const double w = static_cast<double>(mult);
-      const double yv = static_cast<double>(d_y[r]);
-      atomicAdd(&s_w_u[bin], static_cast<cuda_ull_t>(mult));
-      const int64_t qsy = static_cast<int64_t>(llrint(w * yv * scale_y));
-      atomicAdd(&s_sy_u[bin], static_cast<cuda_ull_t>(qsy));
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    if (tid < nbins || tid == kRangerMissingBin) {
+      s_w_u[tid] = 0ULL;
+      s_sy_u[tid] = 0ULL;
       if (split_rule == kRangerSplitBeta) {
-        const int64_t qsy2 = static_cast<int64_t>(llrint(w * yv * yv * scale_y2));
-        const int64_t qsl = static_cast<int64_t>(llrint(w * d_y_log[r] * scale_logy));
-        const int64_t qsl1 = static_cast<int64_t>(llrint(w * d_y_log1m[r] * scale_log1my));
-        atomicAdd(&s_sy2_u[bin], static_cast<cuda_ull_t>(qsy2));
-        atomicAdd(&s_slogy_u[bin], static_cast<cuda_ull_t>(qsl));
-        atomicAdd(&s_slog1my_u[bin], static_cast<cuda_ull_t>(qsl1));
+        s_sy2_u[tid] = 0ULL;
+        s_slogy_u[tid] = 0ULL;
+        s_slog1my_u[tid] = 0ULL;
       }
     }
     __syncthreads();
 
-    s_w[threadIdx.x] = static_cast<double>(s_w_u[threadIdx.x]);
-    s_sy[threadIdx.x] = static_cast<double>(static_cast<int64_t>(s_sy_u[threadIdx.x])) / scale_y;
-    if (split_rule == kRangerSplitBeta) {
-      s_sy2[threadIdx.x] = static_cast<double>(static_cast<int64_t>(s_sy2_u[threadIdx.x])) / scale_y2;
-      s_slogy[threadIdx.x] = static_cast<double>(static_cast<int64_t>(s_slogy_u[threadIdx.x])) / scale_logy;
-      s_slog1my[threadIdx.x] = static_cast<double>(static_cast<int64_t>(s_slog1my_u[threadIdx.x])) / scale_log1my;
+    if (nbins == 2 && split_rule != kRangerSplitBeta) {
+      // Binary feature fast path: register accumulation + single warp reduction eliminates 256-way SMEM atomic
+      // serialization on one-hot / indicator columns.
+      int64_t lw0 = 0, lw1 = 0, lwm = 0;
+      int64_t lsy0 = 0, lsy1 = 0, lsym = 0;
+      for (int32_t i = node.start + tid; i < node.end; i += static_cast<int32_t>(blockDim.x)) {
+        const int32_t r = rows_b[i];
+        const int32_t src_r =
+            is_shadow ? RFFeistelPermute(r, n_rows, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f)) : r;
+        const uint8_t bin = col_bins[src_r];
+        const int64_t mult = static_cast<int64_t>(inbag_b[r]);
+        const int64_t qsy = static_cast<int64_t>(llrint(static_cast<double>(mult) * static_cast<double>(d_y[r]) * scale_y));
+        if (bin == 0u) {
+          lw0 += mult;
+          lsy0 += qsy;
+        } else if (bin == 1u) {
+          lw1 += mult;
+          lsy1 += qsy;
+        } else {
+          lwm += mult;
+          lsym += qsy;
+        }
+      }
+      lw0 = WarpSumInt64(lw0);
+      lw1 = WarpSumInt64(lw1);
+      lwm = WarpSumInt64(lwm);
+      lsy0 = WarpSumInt64(lsy0);
+      lsy1 = WarpSumInt64(lsy1);
+      lsym = WarpSumInt64(lsym);
+      if ((tid & 31) == 0) {
+        if (lw0 != 0) {
+          atomicAdd(&s_w_u[0], static_cast<cuda_ull_t>(lw0));
+          atomicAdd(&s_sy_u[0], static_cast<cuda_ull_t>(lsy0));
+        }
+        if (lw1 != 0) {
+          atomicAdd(&s_w_u[1], static_cast<cuda_ull_t>(lw1));
+          atomicAdd(&s_sy_u[1], static_cast<cuda_ull_t>(lsy1));
+        }
+        if (lwm != 0) {
+          atomicAdd(&s_w_u[kRangerMissingBin], static_cast<cuda_ull_t>(lwm));
+          atomicAdd(&s_sy_u[kRangerMissingBin], static_cast<cuda_ull_t>(lsym));
+        }
+      }
+    } else {
+      for (int32_t i = node.start + tid; i < node.end; i += static_cast<int32_t>(blockDim.x)) {
+        const int32_t r = rows_b[i];
+        const int32_t src_r = is_shadow
+                                  ? RFFeistelPermute(r, n_rows, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f))
+                                  : r;
+        const uint8_t bin = col_bins[src_r];
+        const uint32_t mult = static_cast<uint32_t>(inbag_b[r]);
+        const double w = static_cast<double>(mult);
+        const double yv = static_cast<double>(d_y[r]);
+        atomicAdd(&s_w_u[bin], static_cast<cuda_ull_t>(mult));
+        const int64_t qsy = static_cast<int64_t>(llrint(w * yv * scale_y));
+        atomicAdd(&s_sy_u[bin], static_cast<cuda_ull_t>(qsy));
+        if (split_rule == kRangerSplitBeta) {
+          const int64_t qsy2 = static_cast<int64_t>(llrint(w * yv * yv * scale_y2));
+          const int64_t qsl = static_cast<int64_t>(llrint(w * d_y_log[r] * scale_logy));
+          const int64_t qsl1 = static_cast<int64_t>(llrint(w * d_y_log1m[r] * scale_log1my));
+          atomicAdd(&s_sy2_u[bin], static_cast<cuda_ull_t>(qsy2));
+          atomicAdd(&s_slogy_u[bin], static_cast<cuda_ull_t>(qsl));
+          atomicAdd(&s_slog1my_u[bin], static_cast<cuda_ull_t>(qsl1));
+        }
+      }
     }
     __syncthreads();
+
+    if (tid < nbins || tid == kRangerMissingBin) {
+      s_w[tid] = static_cast<double>(s_w_u[tid]);
+      s_sy[tid] = static_cast<double>(static_cast<int64_t>(s_sy_u[tid])) / scale_y;
+      if (split_rule == kRangerSplitBeta) {
+        s_sy2[tid] = static_cast<double>(static_cast<int64_t>(s_sy2_u[tid])) / scale_y2;
+        s_slogy[tid] = static_cast<double>(static_cast<int64_t>(s_slogy_u[tid])) / scale_logy;
+        s_slog1my[tid] = static_cast<double>(static_cast<int64_t>(s_slog1my_u[tid])) / scale_log1my;
+      }
+    } else {
+      s_w[tid] = 0.0;
+      s_sy[tid] = 0.0;
+    }
+    __syncthreads();
+
+    // Parallel 256-thread scan & scoring for standard ordered regression rules (variance / extratrees / poisson).
+    if (!is_cat_order && split_rule != kRangerSplitBeta && split_rule != kRangerSplitMaxstat) {
+      __shared__ double s_warp_d[8];
+      __shared__ int32_t s_warp_i[8];
+      __shared__ double s_red_s[8];
+      __shared__ double s_red_imp[8];
+      __shared__ uint32_t s_red_pack[8];
+      __shared__ int32_t s_red_have[8];
+      __shared__ uint8_t s_et_mask[256];
+      __shared__ uint8_t s_first_occ;
+      __shared__ uint8_t s_last_occ;
+
+      const double bin_w = (tid < nbins) ? s_w[tid] : 0.0;
+      const double bin_sy = (tid < nbins) ? s_sy[tid] : 0.0;
+      const int32_t occ = (tid < nbins && bin_w > 0.0) ? 1 : 0;
+      int32_t n_act = 0;
+      const int32_t rank = BlockInclusiveScan256Int(occ, s_warp_i, &n_act);
+      if (occ != 0) {
+        if (rank == 1) s_first_occ = static_cast<uint8_t>(tid);
+        if (rank == n_act) s_last_occ = static_cast<uint8_t>(tid);
+      }
+      const double miss_w = s_w[kRangerMissingBin];
+      const bool has_miss = (miss_w > 0.0);
+      const bool split_missing = (sklearn_rules != 0 && n_act >= 1 && has_miss);
+      if (n_act <= 1 && !split_missing) {
+        if (tid == 0) {
+          CandSplitDev empty{};
+          empty.score = -1e300;
+          empty.imp_gain = 0.0;
+          empty.feat_id = -1;
+          empty.varies = 0u;
+          d_cand_out[out_idx] = empty;
+        }
+        return;
+      }
+
+      if (split_rule == kRangerSplitExtraTrees) {
+        s_et_mask[tid] = 0u;
+        __syncthreads();
+        if (tid == 0) {
+          if (n_act == 1) {
+            s_et_mask[0] = 1u;
+          } else {
+            const int32_t n_rs = (num_random_splits > 1) ? num_random_splits : 1;
+            for (int32_t k = 0; k < n_rs; ++k) {
+              const uint32_t u = RFCutBits(sklearn_rules != 0, node.key, node.tree_id, feat_id, k, seed);
+              s_et_mask[static_cast<int32_t>(u % static_cast<uint32_t>(n_act - 1))] = 1u;
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      double total_valid_w = 0.0;
+      const double pref_w = BlockInclusiveScan256Double(bin_w, s_warp_d, &total_valid_w);
+      const double pw_eff = total_valid_w + miss_w;
+      double total_valid_sy = 0.0;
+      const double pref_sy = BlockInclusiveScan256Double(bin_sy, s_warp_d, &total_valid_sy);
+      const double miss_sy = s_sy[kRangerMissingBin];
+      const double psy_eff = total_valid_sy + miss_sy;
+      int32_t pref_rows = 0;
+      if (min_bucket > 1) {
+        pref_rows = BlockInclusiveScan256Int((tid < nbins) ? s_rows[tid] : 0, s_warp_i, nullptr);
+      }
+      const int32_t next_act_idx =
+          BlockSuffixMin256Int((tid + 1 < nbins && s_w[tid + 1] > 0.0) ? (tid + 1) : 256, s_warp_i);
+
+      const double parent_var_s = (pw_eff > 0.0) ? (psy_eff * psy_eff / pw_eff) : 0.0;
+      const double parent_pois = (split_rule == kRangerSplitPoisson) ? RFPoissonNodeTerm(pw_eff, psy_eff) : 0.0;
+      const int32_t pos = rank - 1;
+      const bool is_cut =
+          (occ != 0) && (pos < n_act - 1 + (split_missing ? 1 : 0)) &&
+          (split_rule != kRangerSplitExtraTrees || s_et_mask[pos] != 0u);
+      const uint8_t nb_out = (next_act_idx < nbins) ? static_cast<uint8_t>(next_act_idx) : kRangerMissingBin;
+
+      double bs = -1e300;
+      double bimp = 0.0;
+      uint32_t bpack = 0xFFFFFFFFu;
+      int32_t bhave = 0;
+      if (is_cut) {
+        const int32_t n_miss_dirs = has_miss ? 2 : 1;
+        const int32_t md_lim = (pos == n_act - 1) ? 1 : n_miss_dirs;
+        for (int32_t md = 0; md < md_lim; ++md) {
+          const bool m_left = (md == 1);
+          const double lw = pref_w + (m_left ? miss_w : 0.0);
+          const double rw = (pos == n_act - 1) ? miss_w : (pw_eff - lw);
+          const int32_t l_rows = pref_rows + ((m_left && min_bucket > 1) ? s_rows[kRangerMissingBin] : 0);
+          if (!sizes_ok(lw, rw, l_rows)) continue;
+          const double lsy = pref_sy + (m_left ? miss_sy : 0.0);
+          const double rsy = psy_eff - lsy;
+          double cand_score = -1e300;
+          double cand_imp = 0.0;
+          if (split_rule == kRangerSplitPoisson) {
+            cand_score = RFPoissonNodeTerm(lw, lsy) + RFPoissonNodeTerm(rw, rsy) - parent_pois;
+            cand_imp = (cand_score > 0.0) ? cand_score : 0.0;
+          } else {
+            const double var_gain = (lsy * lsy / lw + rsy * rsy / rw) - parent_var_s;
+            cand_score = var_gain;
+            cand_imp = (var_gain > 0.0) ? var_gain : 0.0;
+          }
+          if (cand_score > min_score && (bhave == 0 || cand_score > bs)) {
+            bs = cand_score;
+            bimp = cand_imp;
+            bpack = (static_cast<uint32_t>(tid) << 9) | (static_cast<uint32_t>(m_left ? 1u : 0u) << 8) |
+                    static_cast<uint32_t>(nb_out);
+            bhave = 1;
+          }
+        }
+      }
+
+      WarpReduceBestCut(bs, bimp, bpack, bhave);
+      const int warp = tid >> 5;
+      const int lane = tid & 31;
+      if (lane == 0) {
+        s_red_s[warp] = bs;
+        s_red_imp[warp] = bimp;
+        s_red_pack[warp] = bpack;
+        s_red_have[warp] = bhave;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        CandSplitDev best{};
+        best.score = -1e300;
+        best.imp_gain = 0.0;
+        best.feat_id = -1;
+        best.varies = 1u;
+        best.has_missing = has_miss ? 1u : 0u;
+        uint32_t win_pack = 0xFFFFFFFFu;
+        int32_t win_have = 0;
+        for (int w = 0; w < 8; ++w) {
+          if (s_red_have[w] != 0 &&
+              (win_have == 0 || s_red_s[w] > best.score ||
+               (s_red_s[w] == best.score && s_red_pack[w] < win_pack))) {
+            best.score = s_red_s[w];
+            best.imp_gain = s_red_imp[w];
+            win_pack = s_red_pack[w];
+            win_have = 1;
+          }
+        }
+        if (win_have != 0) {
+          best.feat_id = feat_id;
+          best.bin_thr = static_cast<uint8_t>((win_pack >> 9) & 0xFFu);
+          best.default_left = static_cast<uint8_t>((win_pack >> 8) & 1u);
+          best.next_bin = static_cast<uint8_t>(win_pack & 0xFFu);
+          best.is_cat = 0u;
+          uint8_t cc = 0u;
+          if (best.bin_thr == s_first_occ && !(has_miss && best.default_left != 0u)) cc |= 1u;
+          if (best.next_bin == kRangerMissingBin ||
+              (best.next_bin == s_last_occ && !(has_miss && best.default_left == 0u))) {
+            cc |= 2u;
+          }
+          best.child_const = cc;
+        }
+        d_cand_out[out_idx] = best;
+      }
+      return;
+    }
 
     if (threadIdx.x == 0) {
       CandSplitDev best{};
@@ -847,6 +1218,257 @@ __global__ void RangerHistAndSplitKernel(
     // Classification / Probability: tile classes in chunks of 8 in SMEM (16 KiB) -> arbitrary C, < 36 KiB total SMEM!
     constexpr int32_t kTileC = 8;
     __shared__ cuda_ull_t s_cls_u[256 * kTileC];
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+
+    // Fast path for non-cat-order with num_classes <= 8 (covers binary, covtype 7-class, etc.):
+    // single pass over rows (no Pass 0), zero only nbins + missing slots, register-accumulate binary features,
+    // and run parallel 256-thread prefix sum + split evaluation instead of serial thread-0 scanning.
+    if (!is_cat_order && num_classes <= kTileC) {
+      __shared__ double s_warp_d[8];
+      __shared__ int32_t s_warp_i[8];
+      __shared__ double s_red_s[8];
+      __shared__ double s_red_imp[8];
+      __shared__ uint32_t s_red_pack[8];
+      __shared__ int32_t s_red_have[8];
+      __shared__ uint8_t s_et_mask[256];
+
+      if (tid < nbins || tid == kRangerMissingBin) {
+        for (int32_t c = 0; c < num_classes; ++c) {
+          s_cls_u[tid * num_classes + c] = 0ULL;
+        }
+      }
+      __syncthreads();
+
+      if (nbins == 2) {
+        // Binary feature fast path: accumulate exact integer multiplicities in registers + 1 warp-reduce per class
+        // (eliminates 256-way SMEM atomic serialization and preserves arbitrary class weights without quantization).
+        int64_t r0[kTileC];
+        int64_t r1[kTileC];
+        int64_t rm[kTileC];
+        #pragma unroll
+        for (int32_t c = 0; c < kTileC; ++c) {
+          r0[c] = 0;
+          r1[c] = 0;
+          rm[c] = 0;
+        }
+        for (int32_t i = node.start + tid; i < node.end; i += static_cast<int32_t>(blockDim.x)) {
+          const int32_t r = rows_b[i];
+          const int32_t c = static_cast<int32_t>(d_y[r]);
+          if (c < 0 || c >= num_classes) continue;
+          const int32_t src_r =
+              is_shadow ? RFFeistelPermute(r, n_rows, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f)) : r;
+          const uint8_t bin = col_bins[src_r];
+          const int64_t mult = static_cast<int64_t>(inbag_b[r]);
+          if (bin == 0u) {
+            r0[c] += mult;
+          } else if (bin == 1u) {
+            r1[c] += mult;
+          } else {
+            rm[c] += mult;
+          }
+        }
+        for (int32_t c = 0; c < num_classes; ++c) {
+          const int64_t s0 = WarpSumInt64(r0[c]);
+          const int64_t s1 = WarpSumInt64(r1[c]);
+          const int64_t sm = WarpSumInt64(rm[c]);
+          if ((tid & 31) == 0) {
+            if (s0 != 0) atomicAdd(&s_cls_u[0 * num_classes + c], static_cast<cuda_ull_t>(s0));
+            if (s1 != 0) atomicAdd(&s_cls_u[1 * num_classes + c], static_cast<cuda_ull_t>(s1));
+            if (sm != 0) atomicAdd(&s_cls_u[kRangerMissingBin * num_classes + c], static_cast<cuda_ull_t>(sm));
+          }
+        }
+      } else {
+        for (int32_t i = node.start + tid; i < node.end; i += static_cast<int32_t>(blockDim.x)) {
+          const int32_t r = rows_b[i];
+          const int32_t c = static_cast<int32_t>(d_y[r]);
+          if (c < 0 || c >= num_classes) continue;
+          const int32_t src_r =
+              is_shadow ? RFFeistelPermute(r, n_rows, feistel_bits, air_perm_seed, static_cast<uint32_t>(real_f)) : r;
+          const uint8_t bin = col_bins[src_r];
+          atomicAdd(&s_cls_u[static_cast<int32_t>(bin) * num_classes + c], static_cast<cuda_ull_t>(inbag_b[r]));
+        }
+      }
+      __syncthreads();
+
+      double bin_w = 0.0;
+      if (tid < nbins || tid == kRangerMissingBin) {
+        for (int32_t c = 0; c < num_classes; ++c) {
+          bin_w += static_cast<double>(s_cls_u[tid * num_classes + c]) * d_class_w[c];
+        }
+      }
+      s_w[tid] = bin_w;
+      __syncthreads();
+
+      __shared__ uint8_t s_first_occ_c;
+      __shared__ uint8_t s_last_occ_c;
+      const double act_w = (tid < nbins) ? bin_w : 0.0;
+      const int32_t occ = (tid < nbins && act_w > 0.0) ? 1 : 0;
+      int32_t n_act = 0;
+      const int32_t rank = BlockInclusiveScan256Int(occ, s_warp_i, &n_act);
+      if (occ != 0) {
+        if (rank == 1) s_first_occ_c = static_cast<uint8_t>(tid);
+        if (rank == n_act) s_last_occ_c = static_cast<uint8_t>(tid);
+      }
+      const double miss_w = s_w[kRangerMissingBin];
+      const bool has_miss = (miss_w > 0.0);
+      const bool split_missing = (sklearn_rules != 0 && n_act >= 1 && has_miss);
+      if (n_act <= 1 && !split_missing) {
+        if (tid == 0) {
+          CandSplitDev empty{};
+          empty.score = -1e300;
+          empty.imp_gain = 0.0;
+          empty.feat_id = -1;
+          empty.varies = 0u;
+          d_cand_out[out_idx] = empty;
+        }
+        return;
+      }
+
+      if (split_rule == kRangerSplitExtraTrees) {
+        s_et_mask[tid] = 0u;
+        __syncthreads();
+        if (tid == 0) {
+          if (n_act == 1) {
+            s_et_mask[0] = 1u;
+          } else {
+            const int32_t n_rs = (num_random_splits > 1) ? num_random_splits : 1;
+            for (int32_t k = 0; k < n_rs; ++k) {
+              const uint32_t u = RFCutBits(sklearn_rules != 0, node.key, node.tree_id, feat_id, k, seed);
+              s_et_mask[static_cast<int32_t>(u % static_cast<uint32_t>(n_act - 1))] = 1u;
+            }
+          }
+        }
+        __syncthreads();
+      }
+
+      double total_valid_w = 0.0;
+      const double pref_w = BlockInclusiveScan256Double(act_w, s_warp_d, &total_valid_w);
+      const double pw_eff = total_valid_w + miss_w;
+      int32_t pref_rows = 0;
+      if (min_bucket > 1) {
+        pref_rows = BlockInclusiveScan256Int((tid < nbins) ? s_rows[tid] : 0, s_warp_i, nullptr);
+      }
+      const int32_t next_act_idx =
+          BlockSuffixMin256Int((tid + 1 < nbins && s_w[tid + 1] > 0.0) ? (tid + 1) : 256, s_warp_i);
+
+      double l_sq_m0 = 0.0, r_sq_m0 = 0.0, l_sq_m1 = 0.0, r_sq_m1 = 0.0;
+      double lc0_h = 0.0, lc1_h = 0.0, miss_c0_h = 0.0, miss_c1_h = 0.0;
+      for (int32_t c = 0; c < num_classes; ++c) {
+        const double cw = d_class_w[c];
+        const double bin_c = (tid < nbins) ? (static_cast<double>(s_cls_u[tid * num_classes + c]) * cw) : 0.0;
+        const double miss_c = static_cast<double>(s_cls_u[kRangerMissingBin * num_classes + c]) * cw;
+        double valid_c = 0.0;
+        const double pref_c = BlockInclusiveScan256Double(bin_c, s_warp_d, &valid_c);
+        const double pc = valid_c + miss_c;
+        const double rc0 = pc - pref_c;
+        l_sq_m0 += pref_c * pref_c;
+        r_sq_m0 += rc0 * rc0;
+        if (has_miss) {
+          const double lc1 = pref_c + miss_c;
+          const double rc1 = pc - lc1;
+          l_sq_m1 += lc1 * lc1;
+          r_sq_m1 += rc1 * rc1;
+        }
+        if (split_rule == kRangerSplitHellinger && num_classes == 2) {
+          if (c == 0) {
+            lc0_h = pref_c;
+            miss_c0_h = miss_c;
+          } else {
+            lc1_h = pref_c;
+            miss_c1_h = miss_c;
+          }
+        }
+      }
+
+      const double* parent_cls = d_node_cls + static_cast<size_t>(orig_s) * static_cast<size_t>(num_classes);
+      const double parent_gini_s = pstat.parent_gini_s;
+      const int32_t pos = rank - 1;
+      const bool is_cut =
+          (occ != 0) && (pos < n_act - 1 + (split_missing ? 1 : 0)) &&
+          (split_rule != kRangerSplitExtraTrees || s_et_mask[pos] != 0u);
+      const uint8_t nb_out = (next_act_idx < nbins) ? static_cast<uint8_t>(next_act_idx) : kRangerMissingBin;
+
+      double bs = -1e300;
+      double bimp = 0.0;
+      uint32_t bpack = 0xFFFFFFFFu;
+      int32_t bhave = 0;
+      if (is_cut) {
+        const int32_t n_miss_dirs = has_miss ? 2 : 1;
+        const int32_t md_lim = (pos == n_act - 1) ? 1 : n_miss_dirs;
+        for (int32_t md = 0; md < md_lim; ++md) {
+          const bool m_left = (md == 1);
+          const double lw = pref_w + (m_left ? miss_w : 0.0);
+          const double rw = (pos == n_act - 1) ? miss_w : (pw_eff - lw);
+          const int32_t l_rows = pref_rows + ((m_left && min_bucket > 1) ? s_rows[kRangerMissingBin] : 0);
+          if (!sizes_ok(lw, rw, l_rows)) continue;
+          const double l_sq = m_left ? l_sq_m1 : l_sq_m0;
+          const double r_sq = m_left ? r_sq_m1 : r_sq_m0;
+          const double gini_gain = (l_sq / lw + r_sq / rw) - parent_gini_s;
+          double cand_score = gini_gain;
+          const double cand_imp = (gini_gain > 0.0) ? gini_gain : 0.0;
+          if (split_rule == kRangerSplitHellinger && num_classes == 2) {
+            const double l0 = lc0_h + (m_left ? miss_c0_h : 0.0);
+            const double l1 = lc1_h + (m_left ? miss_c1_h : 0.0);
+            cand_score = RFHellingerScore(l0, l1, parent_cls[0], parent_cls[1]);
+          }
+          if (cand_score > min_score && (bhave == 0 || cand_score > bs)) {
+            bs = cand_score;
+            bimp = cand_imp;
+            bpack = (static_cast<uint32_t>(tid) << 9) | (static_cast<uint32_t>(m_left ? 1u : 0u) << 8) |
+                    static_cast<uint32_t>(nb_out);
+            bhave = 1;
+          }
+        }
+      }
+
+      WarpReduceBestCut(bs, bimp, bpack, bhave);
+      const int warp = tid >> 5;
+      const int lane = tid & 31;
+      if (lane == 0) {
+        s_red_s[warp] = bs;
+        s_red_imp[warp] = bimp;
+        s_red_pack[warp] = bpack;
+        s_red_have[warp] = bhave;
+      }
+      __syncthreads();
+      if (tid == 0) {
+        CandSplitDev best{};
+        best.score = -1e300;
+        best.imp_gain = 0.0;
+        best.feat_id = -1;
+        best.varies = 1u;
+        best.has_missing = has_miss ? 1u : 0u;
+        uint32_t win_pack = 0xFFFFFFFFu;
+        int32_t win_have = 0;
+        for (int w = 0; w < 8; ++w) {
+          if (s_red_have[w] != 0 &&
+              (win_have == 0 || s_red_s[w] > best.score ||
+               (s_red_s[w] == best.score && s_red_pack[w] < win_pack))) {
+            best.score = s_red_s[w];
+            best.imp_gain = s_red_imp[w];
+            win_pack = s_red_pack[w];
+            win_have = 1;
+          }
+        }
+        if (win_have != 0) {
+          best.feat_id = feat_id;
+          best.bin_thr = static_cast<uint8_t>((win_pack >> 9) & 0xFFu);
+          best.default_left = static_cast<uint8_t>((win_pack >> 8) & 1u);
+          best.next_bin = static_cast<uint8_t>(win_pack & 0xFFu);
+          best.is_cat = 0u;
+          uint8_t cc = 0u;
+          if (best.bin_thr == s_first_occ_c && !(has_miss && best.default_left != 0u)) cc |= 1u;
+          if (best.next_bin == kRangerMissingBin ||
+              (best.next_bin == s_last_occ_c && !(has_miss && best.default_left == 0u))) {
+            cc |= 2u;
+          }
+          best.child_const = cc;
+        }
+        d_cand_out[out_idx] = best;
+      }
+      return;
+    }
+
     __shared__ double s_l_sq_m0[256];
     __shared__ double s_r_sq_m0[256];
     __shared__ double s_l_sq_m1[256];
@@ -1263,6 +1885,1085 @@ __global__ void RangerPartitionNodeKernel(
   }
 }
 
+// Device-side candidate feature generation for large-node uniform selection (avoids host loops & H2D copies).
+__global__ void RangerFillCandsKernel(
+    const ActiveNodeDev* spl_nodes,
+    const int32_t* d_always_list,
+    int32_t n_always,
+    const int32_t* d_non_always_pool,
+    int32_t pool_n,
+    int32_t total_pool,
+    int32_t pool_feistel_bits,
+    int32_t n_spl,
+    int32_t n_features,
+    int32_t mtry,
+    int32_t skip,
+    int32_t max_cands,
+    int32_t air_mode,
+    int32_t sklearn_rules,
+    uint32_t seed,
+    int32_t* d_cands) {
+  const int32_t i = static_cast<int32_t>(blockIdx.x);
+  if (i >= n_spl) return;
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t nt = static_cast<int32_t>(blockDim.x);
+  int32_t* dst = d_cands + static_cast<size_t>(i) * static_cast<size_t>(max_cands);
+  const int32_t always_slots = (skip == 0) ? (n_always * (air_mode != 0 ? 2 : 1)) : 0;
+  if (skip == 0) {
+    for (int32_t a = tid; a < n_always; a += nt) {
+      const int32_t f = d_always_list[a];
+      if (air_mode != 0) {
+        if (2 * a < max_cands) dst[2 * a] = f;
+        if (2 * a + 1 < max_cands) dst[2 * a + 1] = f + n_features;
+      } else {
+        if (a < max_cands) dst[a] = f;
+      }
+    }
+  }
+  const int32_t k_draw = (skip < total_pool) ? min(mtry, total_pool - skip) : 0;
+  if (k_draw > 0) {
+    if (k_draw >= total_pool) {
+      for (int32_t s = tid; s < pool_n; s += nt) {
+        const int32_t f = d_non_always_pool[s];
+        if (air_mode != 0) {
+          const int32_t idx = always_slots + 2 * s;
+          if (idx < max_cands) dst[idx] = f;
+          if (idx + 1 < max_cands) dst[idx + 1] = f + n_features;
+        } else {
+          const int32_t idx = always_slots + s;
+          if (idx < max_cands) dst[idx] = f;
+        }
+      }
+    } else {
+      const ActiveNodeDev node = spl_nodes[i];
+      const uint64_t draw_key =
+          (sklearn_rules != 0)
+              ? node.key
+              : GeurtsMix(GeurtsRootKey(seed, node.tree_id) ^
+                          ((node.key + 1ull) * 0x9FB21C651E98DF25ull));
+      const int32_t rot = (total_pool <= 32) ? 0 : UniformBijectionRotation(draw_key, total_pool);
+      for (int32_t off = tid; off < k_draw; off += nt) {
+        const int32_t idx = always_slots + off;
+        if (idx >= max_cands) break;
+        const int32_t slot = UniformBijectionPermuteWithRot(draw_key, skip + off, total_pool, pool_feistel_bits, rot);
+        dst[idx] = (slot < pool_n) ? d_non_always_pool[slot]
+                                   : (d_non_always_pool[slot - pool_n] + n_features);
+      }
+    }
+  }
+  const int32_t written = always_slots + k_draw;
+  for (int32_t pos = written + tid; pos < max_cands; pos += nt) {
+    dst[pos] = -1;
+  }
+}
+
+// ===========================================================================
+// Device-side Warp Subtree Grower for small deep nodes (len <= 64 rows).
+// One 32-thread warp owns an entire small root node and grows its complete
+// subtree to leaves in registers + ~1.7 KiB/warp shared memory, eliminating
+// 256-bin histogram zeroing/scans and per-level host round-trips on deep trees.
+// ===========================================================================
+constexpr int32_t kSmallSubtreeMaxRows = 64;
+constexpr int32_t kSubtreeWarpsPerBlock = 4;
+
+struct SmallRootDev {
+  int32_t b;
+  int32_t tree_id;
+  int32_t nid;
+  int32_t start;
+  int32_t end;
+  int32_t depth;
+  uint64_t key;
+};
+
+struct SubNodeOutDev {
+  int32_t left_slot;      // compacted output slot in [0, total_used), or -1 for leaf
+  int32_t right_slot;     // compacted output slot in [0, total_used), or -1 for leaf
+  int32_t split_feature;  // -1 for leaf
+  int32_t leaf_count;     // total_inbag_cnt
+  int32_t n_left;         // training rows sent left (for MissingSide)
+  int32_t n_right;        // training rows sent right
+  double imp_gain;
+  double mean_y;          // regression prediction
+  uint8_t bin_thr;
+  uint8_t next_bin;
+  uint8_t default_left;
+  uint8_t has_missing;
+};
+
+struct WarpSubtreeSmem {
+  int32_t rows[64];
+  uint16_t mult[64];
+  float y[64];
+  int32_t cls[64];
+  double w[64];
+  // Pushing larger child first bounds DFS stack height to <= log2(64) + 1 = 7 frames (16 gives ample headroom).
+  int8_t stk_start[16];
+  int8_t stk_end[16];
+  int32_t stk_depth[16];
+  int32_t stk_slot[16];
+  uint64_t stk_key[16];
+};
+
+__device__ __forceinline__ void WarpBitonicSort32Asc(uint32_t& key, int lane) {
+  #pragma unroll
+  for (int size = 2; size <= 32; size <<= 1) {
+    const bool dir = ((lane & size) != 0);
+    #pragma unroll
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, key, stride);
+      const bool up = ((lane & stride) == 0) ^ dir;
+      if (up ? (key > other) : (key < other)) key = other;
+    }
+  }
+}
+
+__device__ __forceinline__ void WarpBitonicSort32Desc(uint32_t& key, int lane) {
+  #pragma unroll
+  for (int size = 2; size <= 32; size <<= 1) {
+    const bool dir = ((lane & size) != 0);
+    #pragma unroll
+    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+      const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, key, stride);
+      const bool up = ((lane & stride) == 0) ^ dir;
+      if (up ? (key < other) : (key > other)) key = other;
+    }
+  }
+}
+
+__device__ __forceinline__ void WarpBitonicMerge32Asc(uint32_t& key, int lane) {
+  #pragma unroll
+  for (int stride = 16; stride > 0; stride >>= 1) {
+    const uint32_t other = __shfl_xor_sync(0xFFFFFFFFu, key, stride);
+    const bool up = ((lane & stride) == 0);
+    if (up ? (key > other) : (key < other)) key = other;
+  }
+}
+
+struct WarpFeatSplit {
+  double score;
+  double imp_gain;
+  int32_t feat_id;
+  uint8_t bin_thr;
+  uint8_t next_bin;
+  uint8_t default_left;
+  uint8_t has_missing;
+  uint8_t varies;
+};
+
+// Compute per-tree min child weight on GPU when min_weight_fraction > 0 (avoids extra CPU pass over sampled rows).
+__global__ void RangerComputeRootMinWeightKernel(
+    const int32_t* d_root_len,
+    int32_t B,
+    int32_t n_rows,
+    int32_t num_classes,
+    int32_t is_reg,
+    double min_weight_fraction,
+    const int32_t* d_row_idx,
+    const uint16_t* d_inbag,
+    const float* d_y,
+    const double* d_class_w,
+    double* d_min_weight) {
+  const int32_t b = static_cast<int32_t>(blockIdx.x);
+  if (b >= B) return;
+  const int32_t len = d_root_len[b];
+  const size_t b_off = static_cast<size_t>(b) * static_cast<size_t>(n_rows);
+  const int32_t* rows_b = d_row_idx + b_off;
+  const uint16_t* inbag_b = d_inbag + b_off;
+  __shared__ double s_w[256];
+  double tw = 0.0;
+  for (int32_t i = static_cast<int32_t>(threadIdx.x); i < len; i += static_cast<int32_t>(blockDim.x)) {
+    const int32_t r = rows_b[i];
+    const double mult = static_cast<double>(inbag_b[r]);
+    if (is_reg != 0) {
+      tw += mult;
+    } else {
+      const int32_t c = static_cast<int32_t>(d_y[r]);
+      if (c >= 0 && c < num_classes) tw += mult * d_class_w[c];
+    }
+  }
+  s_w[threadIdx.x] = tw;
+  __syncthreads();
+  for (uint32_t stride = blockDim.x >> 1; stride > 0u; stride >>= 1) {
+    if (threadIdx.x < stride) s_w[threadIdx.x] += s_w[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    d_min_weight[b] = RFMinChildWeight(min_weight_fraction, s_w[0]);
+  }
+}
+
+// Evaluate one feature on a node with n <= 32 rows entirely in warp registers (0 shared-memory writes).
+template <bool IS_REG>
+__device__ WarpFeatSplit EvalFeatureWarp32(
+    const WarpSubtreeSmem& sm,
+    int32_t st,
+    int32_t n,
+    int32_t feat_id,
+    int32_t n_rows,
+    int32_t num_classes,
+    int32_t split_rule,
+    int32_t sklearn_rules,
+    int32_t min_bucket,
+    double min_weight,
+    double min_score,
+    int32_t num_random_splits,
+    uint32_t seed,
+    int32_t tree_id,
+    uint64_t node_key,
+    double parent_w,
+    double parent_sy,
+    double parent_var_s,
+    double parent_pois,
+    double parent_gini_s,
+    const double* d_class_w,
+    const uint8_t* col_bins) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  WarpFeatSplit out{};
+  out.score = -1e300;
+  out.imp_gain = 0.0;
+  out.feat_id = -1;
+  out.bin_thr = 0u;
+  out.next_bin = kRangerMissingBin;
+  out.default_left = 1u;
+  out.has_missing = 0u;
+  out.varies = 0u;
+
+  // Exclude zero-weight rows (e.g. ranger rules with zero class weight or invalid label) so occupied bins match h_w[b] > 0.
+  const bool row_active = (lane < n) && (sm.w[st + lane] > 0.0);
+  const uint8_t b = row_active ? col_bins[sm.rows[st + lane]] : kRangerMissingBin;
+  const uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, row_active);
+  const uint32_t miss_mask = __ballot_sync(0xFFFFFFFFu, row_active && b == kRangerMissingBin);
+  const uint32_t valid_mask = active_mask & ~miss_mask;
+  if (valid_mask == 0u) return out;
+  const int first_valid = __ffs(valid_mask) - 1;
+  const uint32_t b0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b), first_valid);
+  const uint32_t diff_mask =
+      __ballot_sync(0xFFFFFFFFu, row_active && b != kRangerMissingBin && static_cast<uint32_t>(b) != b0);
+  const bool has_miss = (miss_mask != 0u);
+  const bool split_missing = (sklearn_rules != 0 && has_miss);
+  if (diff_mask == 0u && !split_missing) return out;
+
+  out.varies = 1u;
+  out.has_missing = has_miss ? 1u : 0u;
+
+  uint32_t key = row_active ? ((static_cast<uint32_t>(b) << 6) | static_cast<uint32_t>(lane)) : 0xFFFFFFFFu;
+  WarpBitonicSort32Asc(key, lane);
+
+  const int32_t n_pos = __popc(active_mask);
+  const int32_t n_miss = __popc(miss_mask);
+  const int32_t n_valid = n_pos - n_miss;
+  const uint32_t sbin = (lane < n_pos) ? (key >> 6) : 256u;
+  const int32_t sloc = static_cast<int32_t>(key & 63u);
+  uint32_t next_sbin = __shfl_down_sync(0xFFFFFFFFu, sbin, 1);
+  if (lane == 31) next_sbin = 256u;
+
+  const bool is_boundary = (lane < n_valid) && (lane == n_valid - 1 || sbin < next_sbin);
+  const uint32_t bmask = __ballot_sync(0xFFFFFFFFu, is_boundary);
+  const int32_t n_act = __popc(bmask);
+  const int32_t pos = __popc(bmask & ((1u << lane) - 1u));
+
+  bool is_cut = is_boundary && ((lane < n_valid - 1) || split_missing);
+  if (split_rule == kRangerSplitExtraTrees) {
+    uint32_t et_mask = 0u;
+    if (n_act == 1) {
+      et_mask = 1u;
+    } else {
+      const int32_t n_rs = (num_random_splits > 1) ? num_random_splits : 1;
+      for (int32_t k = 0; k < n_rs; ++k) {
+        const uint32_t u = RFCutBits(sklearn_rules != 0, node_key, tree_id, feat_id, k, seed);
+        et_mask |= (1u << (u % static_cast<uint32_t>(n_act - 1)));
+      }
+    }
+    is_cut = is_cut && (((et_mask >> pos) & 1u) != 0u);
+  }
+
+  const double my_w = (lane < n_pos) ? sm.w[st + sloc] : 0.0;
+  const double pref_w = WarpInclusiveScanDouble(my_w);
+  const double miss_w = has_miss ? WarpSumDouble((lane >= n_valid && lane < n_pos) ? my_w : 0.0) : 0.0;
+
+  const auto sizes_ok = [&](double lw, double rw, int32_t l_rows) -> bool {
+    if (sklearn_rules == 0) return lw >= 1.0 && rw >= 1.0;
+    return lw > 0.0 && rw > 0.0 && lw >= min_weight && rw >= min_weight &&
+           (min_bucket <= 1 || (l_rows >= min_bucket && n - l_rows >= min_bucket));
+  };
+
+  double bs = -1e300;
+  double bimp = 0.0;
+  uint32_t bpack = 0xFFFFFFFFu;
+  int32_t bhave = 0;
+  const int32_t n_miss_dirs = has_miss ? 2 : 1;
+  const uint8_t nb_out = (lane < n_valid - 1) ? static_cast<uint8_t>(next_sbin) : kRangerMissingBin;
+
+  if constexpr (IS_REG) {
+    const double my_sy = (lane < n_pos) ? (my_w * static_cast<double>(sm.y[st + sloc])) : 0.0;
+    const double pref_sy = WarpInclusiveScanDouble(my_sy);
+    const double miss_sy = has_miss ? WarpSumDouble((lane >= n_valid && lane < n_pos) ? my_sy : 0.0) : 0.0;
+
+    if (is_cut) {
+      const int32_t md_lim = (lane == n_valid - 1) ? 1 : n_miss_dirs;
+      for (int32_t md = 0; md < md_lim; ++md) {
+        const bool m_left = (md == 1);
+        const double lw = pref_w + (m_left ? miss_w : 0.0);
+        const double rw = (lane == n_valid - 1) ? miss_w : (parent_w - lw);
+        const int32_t l_rows = (lane + 1) + (m_left ? n_miss : 0);
+        if (!sizes_ok(lw, rw, l_rows)) continue;
+        const double lsy = pref_sy + (m_left ? miss_sy : 0.0);
+        const double rsy = parent_sy - lsy;
+        double cand_score = -1e300;
+        double cand_imp = 0.0;
+        if (split_rule == kRangerSplitPoisson) {
+          cand_score = RFPoissonNodeTerm(lw, lsy) + RFPoissonNodeTerm(rw, rsy) - parent_pois;
+          cand_imp = (cand_score > 0.0) ? cand_score : 0.0;
+        } else {
+          const double var_gain = (lsy * lsy / lw + rsy * rsy / rw) - parent_var_s;
+          cand_score = var_gain;
+          cand_imp = (var_gain > 0.0) ? var_gain : 0.0;
+        }
+        if (cand_score > min_score && (bhave == 0 || cand_score > bs)) {
+          bs = cand_score;
+          bimp = cand_imp;
+          bpack = (sbin << 9) | (static_cast<uint32_t>(m_left ? 1u : 0u) << 8) | static_cast<uint32_t>(nb_out);
+          bhave = 1;
+        }
+      }
+    }
+  } else {
+    // Accumulate exact integer multiplicities per present class so class sums are order-independent and >= 0.
+    const int32_t my_c = (lane < n_pos) ? sm.cls[st + sloc] : -1;
+    const int64_t my_m = (lane < n_pos) ? static_cast<int64_t>(sm.mult[st + sloc]) : 0;
+    double l_sq_m0 = 0.0, r_sq_m0 = 0.0, l_sq_m1 = 0.0, r_sq_m1 = 0.0;
+    double l_c0 = 0.0, l_c1 = 0.0, miss_c0 = 0.0, miss_c1 = 0.0, p_c0 = 0.0, p_c1 = 0.0;
+
+    uint32_t rem = (n_pos == 32) ? 0xFFFFFFFFu : ((1u << n_pos) - 1u);
+    while (rem != 0u) {
+      const int fl = __ffs(rem) - 1;
+      const int32_t c = __shfl_sync(0xFFFFFFFFu, my_c, fl);
+      const uint32_t same = __ballot_sync(0xFFFFFFFFu, lane < n_pos && my_c == c);
+      rem &= ~same;
+      if (c < 0) continue;
+      const double cw = d_class_w[c];
+      const int64_t qm_lane = (lane < n_pos && my_c == c) ? my_m : 0;
+      const int64_t qpref = WarpInclusiveScanInt64(qm_lane);
+      const int64_t qpc = __shfl_sync(0xFFFFFFFFu, qpref, n_pos - 1);
+      const int64_t qvc = __shfl_sync(0xFFFFFFFFu, qpref, n_valid - 1);
+      const int64_t qmc = has_miss ? (qpc - qvc) : 0;
+      const double lc0 = static_cast<double>(qpref) * cw;
+      const double rc0 = static_cast<double>(qpc - qpref) * cw;
+      l_sq_m0 += lc0 * lc0;
+      r_sq_m0 += rc0 * rc0;
+      if (has_miss) {
+        const double lc1 = static_cast<double>(qpref + qmc) * cw;
+        const double rc1 = static_cast<double>(qpc - qpref - qmc) * cw;
+        l_sq_m1 += lc1 * lc1;
+        r_sq_m1 += rc1 * rc1;
+      }
+      if (split_rule == kRangerSplitHellinger && num_classes == 2) {
+        const double pc = static_cast<double>(qpc) * cw;
+        const double mc = static_cast<double>(qmc) * cw;
+        if (c == 0) {
+          l_c0 = lc0;
+          miss_c0 = mc;
+          p_c0 = pc;
+        } else if (c == 1) {
+          l_c1 = lc0;
+          miss_c1 = mc;
+          p_c1 = pc;
+        }
+      }
+    }
+
+    if (is_cut) {
+      const int32_t md_lim = (lane == n_valid - 1) ? 1 : n_miss_dirs;
+      for (int32_t md = 0; md < md_lim; ++md) {
+        const bool m_left = (md == 1);
+        const double lw = pref_w + (m_left ? miss_w : 0.0);
+        const double rw = (lane == n_valid - 1) ? miss_w : (parent_w - lw);
+        const int32_t l_rows = (lane + 1) + (m_left ? n_miss : 0);
+        if (!sizes_ok(lw, rw, l_rows)) continue;
+        const double l_sq = m_left ? l_sq_m1 : l_sq_m0;
+        const double r_sq = m_left ? r_sq_m1 : r_sq_m0;
+        const double gini_gain = (l_sq / lw + r_sq / rw) - parent_gini_s;
+        double cand_score = gini_gain;
+        const double cand_imp = (gini_gain > 0.0) ? gini_gain : 0.0;
+        if (split_rule == kRangerSplitHellinger && num_classes == 2) {
+          const double l0 = l_c0 + (m_left ? miss_c0 : 0.0);
+          const double l1 = l_c1 + (m_left ? miss_c1 : 0.0);
+          cand_score = RFHellingerScore(l0, l1, p_c0, p_c1);
+        }
+        if (cand_score > min_score && (bhave == 0 || cand_score > bs)) {
+          bs = cand_score;
+          bimp = cand_imp;
+          bpack = (sbin << 9) | (static_cast<uint32_t>(m_left ? 1u : 0u) << 8) | static_cast<uint32_t>(nb_out);
+          bhave = 1;
+        }
+      }
+    }
+  }
+
+  WarpReduceBestCut(bs, bimp, bpack, bhave);
+  if (bhave != 0) {
+    out.score = bs;
+    out.imp_gain = bimp;
+    out.feat_id = feat_id;
+    out.bin_thr = static_cast<uint8_t>((bpack >> 9) & 0xFFu);
+    out.default_left = static_cast<uint8_t>((bpack >> 8) & 1u);
+    out.next_bin = static_cast<uint8_t>(bpack & 0xFFu);
+  }
+  return out;
+}
+
+// Evaluate one feature on a node with 33 <= n <= 64 rows in warp registers (64-element bitonic sort, 0 SMEM writes).
+template <bool IS_REG>
+__device__ WarpFeatSplit EvalFeatureWarp64(
+    const WarpSubtreeSmem& sm,
+    int32_t st,
+    int32_t n,
+    int32_t feat_id,
+    int32_t n_rows,
+    int32_t num_classes,
+    int32_t split_rule,
+    int32_t sklearn_rules,
+    int32_t min_bucket,
+    double min_weight,
+    double min_score,
+    int32_t num_random_splits,
+    uint32_t seed,
+    int32_t tree_id,
+    uint64_t node_key,
+    double parent_w,
+    double parent_sy,
+    double parent_var_s,
+    double parent_pois,
+    double parent_gini_s,
+    const double* d_class_w,
+    const uint8_t* col_bins) {
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  WarpFeatSplit out{};
+  out.score = -1e300;
+  out.imp_gain = 0.0;
+  out.feat_id = -1;
+  out.bin_thr = 0u;
+  out.next_bin = kRangerMissingBin;
+  out.default_left = 1u;
+  out.has_missing = 0u;
+  out.varies = 0u;
+
+  const bool act0 = (sm.w[st + lane] > 0.0);
+  const bool act1 = (lane + 32 < n) && (sm.w[st + lane + 32] > 0.0);
+  const uint8_t b0 = act0 ? col_bins[sm.rows[st + lane]] : kRangerMissingBin;
+  const uint8_t b1 = act1 ? col_bins[sm.rows[st + lane + 32]] : kRangerMissingBin;
+  const uint32_t active0 = __ballot_sync(0xFFFFFFFFu, act0);
+  const uint32_t active1 = __ballot_sync(0xFFFFFFFFu, act1);
+  const uint32_t miss0 = __ballot_sync(0xFFFFFFFFu, act0 && b0 == kRangerMissingBin);
+  const uint32_t miss1 = __ballot_sync(0xFFFFFFFFu, act1 && b1 == kRangerMissingBin);
+  const uint32_t valid0 = active0 & ~miss0;
+  const uint32_t valid1 = active1 & ~miss1;
+  if ((valid0 | valid1) == 0u) return out;
+  const uint32_t first_b = (valid0 != 0u)
+                               ? __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b0), __ffs(valid0) - 1)
+                               : __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(b1), __ffs(valid1) - 1);
+  const uint32_t diff0 = __ballot_sync(0xFFFFFFFFu, act0 && b0 != kRangerMissingBin && static_cast<uint32_t>(b0) != first_b);
+  const uint32_t diff1 = __ballot_sync(0xFFFFFFFFu, act1 && b1 != kRangerMissingBin && static_cast<uint32_t>(b1) != first_b);
+  const bool has_miss = ((miss0 | miss1) != 0u);
+  const bool split_missing = (sklearn_rules != 0 && has_miss);
+  if ((diff0 | diff1) == 0u && !split_missing) return out;
+
+  out.varies = 1u;
+  out.has_missing = has_miss ? 1u : 0u;
+
+  uint32_t k0 = act0 ? ((static_cast<uint32_t>(b0) << 6) | static_cast<uint32_t>(lane)) : 0xFFFFFFFFu;
+  uint32_t k1 = act1 ? ((static_cast<uint32_t>(b1) << 6) | static_cast<uint32_t>(lane + 32)) : 0xFFFFFFFFu;
+  WarpBitonicSort32Asc(k0, lane);
+  WarpBitonicSort32Desc(k1, lane);
+  if (k0 > k1) {
+    const uint32_t tmp = k0;
+    k0 = k1;
+    k1 = tmp;
+  }
+  WarpBitonicMerge32Asc(k0, lane);
+  WarpBitonicMerge32Asc(k1, lane);
+
+  const int32_t n_pos = __popc(active0) + __popc(active1);
+  const int32_t n_miss = __popc(miss0) + __popc(miss1);
+  const int32_t n_valid = n_pos - n_miss;
+  const bool pos0_ok = (lane < n_pos);
+  const bool pos1_ok = (lane + 32 < n_pos);
+  const uint32_t sbin0 = pos0_ok ? (k0 >> 6) : 256u;
+  const int32_t sloc0 = static_cast<int32_t>(k0 & 63u);
+  const uint32_t sbin1 = pos1_ok ? (k1 >> 6) : 256u;
+  const int32_t sloc1 = static_cast<int32_t>(k1 & 63u);
+
+  const uint32_t sbin1_lane0 = __shfl_sync(0xFFFFFFFFu, sbin1, 0);
+  uint32_t next_sbin0 = __shfl_down_sync(0xFFFFFFFFu, sbin0, 1);
+  if (lane == 31) next_sbin0 = sbin1_lane0;
+  uint32_t next_sbin1 = __shfl_down_sync(0xFFFFFFFFu, sbin1, 1);
+  if (lane == 31) next_sbin1 = 256u;
+
+  const bool is_b0 = (lane < n_valid) && (lane == n_valid - 1 || sbin0 < next_sbin0);
+  const bool is_b1 = (lane + 32 < n_valid) && (lane + 32 == n_valid - 1 || sbin1 < next_sbin1);
+  const uint32_t bm0 = __ballot_sync(0xFFFFFFFFu, is_b0);
+  const uint32_t bm1 = __ballot_sync(0xFFFFFFFFu, is_b1);
+  const int32_t n_act = __popc(bm0) + __popc(bm1);
+  const int32_t pos0 = __popc(bm0 & ((1u << lane) - 1u));
+  const int32_t pos1 = __popc(bm0) + __popc(bm1 & ((1u << lane) - 1u));
+
+  bool is_cut0 = is_b0 && ((lane < n_valid - 1) || split_missing);
+  bool is_cut1 = is_b1 && ((lane + 32 < n_valid - 1) || split_missing);
+  if (split_rule == kRangerSplitExtraTrees) {
+    uint64_t et_mask = 0ULL;
+    if (n_act == 1) {
+      et_mask = 1ULL;
+    } else {
+      const int32_t n_rs = (num_random_splits > 1) ? num_random_splits : 1;
+      for (int32_t k = 0; k < n_rs; ++k) {
+        const uint32_t u = RFCutBits(sklearn_rules != 0, node_key, tree_id, feat_id, k, seed);
+        et_mask |= (1ULL << (u % static_cast<uint32_t>(n_act - 1)));
+      }
+    }
+    is_cut0 = is_cut0 && (((et_mask >> pos0) & 1ULL) != 0ULL);
+    is_cut1 = is_cut1 && (((et_mask >> pos1) & 1ULL) != 0ULL);
+  }
+
+  const double w0 = pos0_ok ? sm.w[st + sloc0] : 0.0;
+  const double w1 = pos1_ok ? sm.w[st + sloc1] : 0.0;
+  const double pref_w0 = WarpInclusiveScanDouble(w0);
+  const double base_w = __shfl_sync(0xFFFFFFFFu, pref_w0, 31);
+  const double pref_w1 = base_w + WarpInclusiveScanDouble(w1);
+  const int32_t vend = n_valid - 1;
+  const double miss_w =
+      has_miss ? WarpSumDouble(((pos0_ok && lane >= n_valid) ? w0 : 0.0) +
+                               ((pos1_ok && lane + 32 >= n_valid) ? w1 : 0.0))
+               : 0.0;
+
+  const auto sizes_ok = [&](double lw, double rw, int32_t l_rows) -> bool {
+    if (sklearn_rules == 0) return lw >= 1.0 && rw >= 1.0;
+    return lw > 0.0 && rw > 0.0 && lw >= min_weight && rw >= min_weight &&
+           (min_bucket <= 1 || (l_rows >= min_bucket && n - l_rows >= min_bucket));
+  };
+
+  double bs = -1e300;
+  double bimp = 0.0;
+  uint32_t bpack = 0xFFFFFFFFu;
+  int32_t bhave = 0;
+  const int32_t n_miss_dirs = has_miss ? 2 : 1;
+
+  if constexpr (IS_REG) {
+    const double sy0 = pos0_ok ? (w0 * static_cast<double>(sm.y[st + sloc0])) : 0.0;
+    const double sy1 = pos1_ok ? (w1 * static_cast<double>(sm.y[st + sloc1])) : 0.0;
+    const double pref_sy0 = WarpInclusiveScanDouble(sy0);
+    const double base_sy = __shfl_sync(0xFFFFFFFFu, pref_sy0, 31);
+    const double pref_sy1 = base_sy + WarpInclusiveScanDouble(sy1);
+    const double miss_sy =
+        has_miss ? WarpSumDouble(((pos0_ok && lane >= n_valid) ? sy0 : 0.0) +
+                                 ((pos1_ok && lane + 32 >= n_valid) ? sy1 : 0.0))
+                 : 0.0;
+
+    const auto eval_half = [&](bool cut, int32_t idx, uint32_t sb, uint32_t nsb, double pw, double psy) {
+      if (!cut) return;
+      const uint8_t nb_out = (idx < n_valid - 1) ? static_cast<uint8_t>(nsb) : kRangerMissingBin;
+      const int32_t md_lim = (idx == n_valid - 1) ? 1 : n_miss_dirs;
+      for (int32_t md = 0; md < md_lim; ++md) {
+        const bool m_left = (md == 1);
+        const double lw = pw + (m_left ? miss_w : 0.0);
+        const double rw = (idx == n_valid - 1) ? miss_w : (parent_w - lw);
+        const int32_t l_rows = (idx + 1) + (m_left ? n_miss : 0);
+        if (!sizes_ok(lw, rw, l_rows)) continue;
+        const double lsy = psy + (m_left ? miss_sy : 0.0);
+        const double rsy = parent_sy - lsy;
+        double cand_score = -1e300;
+        double cand_imp = 0.0;
+        if (split_rule == kRangerSplitPoisson) {
+          cand_score = RFPoissonNodeTerm(lw, lsy) + RFPoissonNodeTerm(rw, rsy) - parent_pois;
+          cand_imp = (cand_score > 0.0) ? cand_score : 0.0;
+        } else {
+          const double var_gain = (lsy * lsy / lw + rsy * rsy / rw) - parent_var_s;
+          cand_score = var_gain;
+          cand_imp = (var_gain > 0.0) ? var_gain : 0.0;
+        }
+        const uint32_t pack = (sb << 9) | (static_cast<uint32_t>(m_left ? 1u : 0u) << 8) | static_cast<uint32_t>(nb_out);
+        if (cand_score > min_score && (bhave == 0 || cand_score > bs || (cand_score == bs && pack < bpack))) {
+          bs = cand_score;
+          bimp = cand_imp;
+          bpack = pack;
+          bhave = 1;
+        }
+      }
+    };
+    eval_half(is_cut0, lane, sbin0, next_sbin0, pref_w0, pref_sy0);
+    eval_half(is_cut1, lane + 32, sbin1, next_sbin1, pref_w1, pref_sy1);
+  } else {
+    // Accumulate exact integer multiplicities per present class so class sums are order-independent and >= 0.
+    const int32_t c0 = pos0_ok ? sm.cls[st + sloc0] : -1;
+    const int32_t c1 = pos1_ok ? sm.cls[st + sloc1] : -1;
+    const int64_t m0_q = pos0_ok ? static_cast<int64_t>(sm.mult[st + sloc0]) : 0;
+    const int64_t m1_q = pos1_ok ? static_cast<int64_t>(sm.mult[st + sloc1]) : 0;
+    double l_sq0_m0 = 0.0, r_sq0_m0 = 0.0, l_sq0_m1 = 0.0, r_sq0_m1 = 0.0;
+    double l_sq1_m0 = 0.0, r_sq1_m0 = 0.0, l_sq1_m1 = 0.0, r_sq1_m1 = 0.0;
+    double lc0_h0 = 0.0, lc1_h0 = 0.0, lc0_h1 = 0.0, lc1_h1 = 0.0;
+    double miss_c0 = 0.0, miss_c1 = 0.0, p_c0 = 0.0, p_c1 = 0.0;
+
+    uint64_t rem = (n_pos == 64) ? ~0ULL : ((1ULL << n_pos) - 1ULL);
+    const int32_t pend = n_pos - 1;
+    while (rem != 0ULL) {
+      const int fl = __ffsll(static_cast<long long>(rem)) - 1;  // NOLINT(runtime/int)
+      const int32_t c = (fl < 32) ? __shfl_sync(0xFFFFFFFFu, c0, fl)
+                                  : __shfl_sync(0xFFFFFFFFu, c1, fl - 32);
+      const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, pos0_ok && c0 == c);
+      const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, pos1_ok && c1 == c);
+      rem &= ~(static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32));
+      if (c < 0) continue;
+      const double cw = d_class_w[c];
+      const int64_t qv0 = (pos0_ok && c0 == c) ? m0_q : 0;
+      const int64_t qv1 = (pos1_ok && c1 == c) ? m1_q : 0;
+      const int64_t qpc0 = WarpInclusiveScanInt64(qv0);
+      const int64_t qbase = __shfl_sync(0xFFFFFFFFu, qpc0, 31);
+      const int64_t qpc1 = qbase + WarpInclusiveScanInt64(qv1);
+      const int64_t qpc = (pend < 32) ? __shfl_sync(0xFFFFFFFFu, qpc0, pend)
+                                      : __shfl_sync(0xFFFFFFFFu, qpc1, pend - 32);
+      const int64_t qvc = (vend < 32) ? __shfl_sync(0xFFFFFFFFu, qpc0, vend)
+                                      : __shfl_sync(0xFFFFFFFFu, qpc1, vend - 32);
+      const int64_t qmc = has_miss ? (qpc - qvc) : 0;
+      const double pc0 = static_cast<double>(qpc0) * cw;
+      const double pc1 = static_cast<double>(qpc1) * cw;
+      const double rc0_h0 = static_cast<double>(qpc - qpc0) * cw;
+      const double rc0_h1 = static_cast<double>(qpc - qpc1) * cw;
+      l_sq0_m0 += pc0 * pc0;
+      r_sq0_m0 += rc0_h0 * rc0_h0;
+      l_sq1_m0 += pc1 * pc1;
+      r_sq1_m0 += rc0_h1 * rc0_h1;
+      if (has_miss) {
+        const double l1_h0 = static_cast<double>(qpc0 + qmc) * cw;
+        const double r1_h0 = static_cast<double>(qpc - qpc0 - qmc) * cw;
+        const double l1_h1 = static_cast<double>(qpc1 + qmc) * cw;
+        const double r1_h1 = static_cast<double>(qpc - qpc1 - qmc) * cw;
+        l_sq0_m1 += l1_h0 * l1_h0;
+        r_sq0_m1 += r1_h0 * r1_h0;
+        l_sq1_m1 += l1_h1 * l1_h1;
+        r_sq1_m1 += r1_h1 * r1_h1;
+      }
+      if (split_rule == kRangerSplitHellinger && num_classes == 2) {
+        const double pc = static_cast<double>(qpc) * cw;
+        const double mc = static_cast<double>(qmc) * cw;
+        if (c == 0) {
+          lc0_h0 = pc0;
+          lc0_h1 = pc1;
+          miss_c0 = mc;
+          p_c0 = pc;
+        } else if (c == 1) {
+          lc1_h0 = pc0;
+          lc1_h1 = pc1;
+          miss_c1 = mc;
+          p_c1 = pc;
+        }
+      }
+    }
+
+    const auto eval_half = [&](bool cut, int32_t idx, uint32_t sb, uint32_t nsb, double pw,
+                               double lsq0, double rsq0, double lsq1, double rsq1, double hc0, double hc1) {
+      if (!cut) return;
+      const uint8_t nb_out = (idx < n_valid - 1) ? static_cast<uint8_t>(nsb) : kRangerMissingBin;
+      const int32_t md_lim = (idx == n_valid - 1) ? 1 : n_miss_dirs;
+      for (int32_t md = 0; md < md_lim; ++md) {
+        const bool m_left = (md == 1);
+        const double lw = pw + (m_left ? miss_w : 0.0);
+        const double rw = (idx == n_valid - 1) ? miss_w : (parent_w - lw);
+        const int32_t l_rows = (idx + 1) + (m_left ? n_miss : 0);
+        if (!sizes_ok(lw, rw, l_rows)) continue;
+        const double l_sq = m_left ? lsq1 : lsq0;
+        const double r_sq = m_left ? rsq1 : rsq0;
+        const double gini_gain = (l_sq / lw + r_sq / rw) - parent_gini_s;
+        double cand_score = gini_gain;
+        const double cand_imp = (gini_gain > 0.0) ? gini_gain : 0.0;
+        if (split_rule == kRangerSplitHellinger && num_classes == 2) {
+          const double l0 = hc0 + (m_left ? miss_c0 : 0.0);
+          const double l1 = hc1 + (m_left ? miss_c1 : 0.0);
+          cand_score = RFHellingerScore(l0, l1, p_c0, p_c1);
+        }
+        const uint32_t pack = (sb << 9) | (static_cast<uint32_t>(m_left ? 1u : 0u) << 8) | static_cast<uint32_t>(nb_out);
+        if (cand_score > min_score && (bhave == 0 || cand_score > bs || (cand_score == bs && pack < bpack))) {
+          bs = cand_score;
+          bimp = cand_imp;
+          bpack = pack;
+          bhave = 1;
+        }
+      }
+    };
+    eval_half(is_cut0, lane, sbin0, next_sbin0, pref_w0, l_sq0_m0, r_sq0_m0, l_sq0_m1, r_sq0_m1, lc0_h0, lc1_h0);
+    eval_half(is_cut1, lane + 32, sbin1, next_sbin1, pref_w1, l_sq1_m0, r_sq1_m0, l_sq1_m1, r_sq1_m1, lc0_h1, lc1_h1);
+  }
+
+  WarpReduceBestCut(bs, bimp, bpack, bhave);
+  if (bhave != 0) {
+    out.score = bs;
+    out.imp_gain = bimp;
+    out.feat_id = feat_id;
+    out.bin_thr = static_cast<uint8_t>((bpack >> 9) & 0xFFu);
+    out.default_left = static_cast<uint8_t>((bpack >> 8) & 1u);
+    out.next_bin = static_cast<uint8_t>(bpack & 0xFFu);
+  }
+  return out;
+}
+
+template <bool IS_REG>
+__global__ void RangerSmallSubtreeKernel(
+    const SmallRootDev* d_roots,
+    int32_t n_roots,
+    int32_t n_rows,
+    int32_t n_features,
+    int32_t num_classes,
+    int32_t split_rule,
+    int32_t sklearn_rules,
+    int32_t min_node_size,
+    int32_t min_bucket,
+    int32_t max_depth,
+    int32_t mtry,
+    int32_t num_random_splits,
+    uint32_t seed,
+    const int32_t* d_always_list,
+    int32_t n_always,
+    const int32_t* d_non_always_pool,
+    int32_t pool_n,
+    int32_t pool_feistel_bits,
+    const double* d_min_weight,
+    const uint8_t* d_bins,
+    const int32_t* d_num_bins,
+    const int32_t* d_row_idx,
+    const uint16_t* d_inbag,
+    const float* d_y,
+    const double* d_class_w,
+    SubNodeOutDev* d_sub_out,
+    double* d_sub_cls,
+    int32_t* d_global_node_cnt) {
+  __shared__ WarpSubtreeSmem sm_all[kSubtreeWarpsPerBlock];
+  const int warp_in_blk = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const int32_t root_idx = static_cast<int32_t>(blockIdx.x) * kSubtreeWarpsPerBlock + warp_in_blk;
+  if (root_idx >= n_roots) return;
+
+  const SmallRootDev root = d_roots[root_idx];
+  const int32_t root_len = root.end - root.start;
+  if (root_len <= 0) {
+    if constexpr (!IS_REG) {
+      double* cls_dst = d_sub_cls + static_cast<size_t>(root_idx) * static_cast<size_t>(num_classes);
+      const double unif = 1.0 / static_cast<double>(num_classes);
+      for (int32_t c = lane; c < num_classes; c += 32) cls_dst[c] = unif;
+    }
+    if (lane == 0) {
+      SubNodeOutDev empty{};
+      empty.left_slot = -1;
+      empty.right_slot = -1;
+      empty.split_feature = -1;
+      d_sub_out[root_idx] = empty;
+    }
+    return;
+  }
+
+  WarpSubtreeSmem& sm = sm_all[warp_in_blk];
+  const size_t b_off = static_cast<size_t>(root.b) * static_cast<size_t>(n_rows);
+  const int32_t* rows_b = d_row_idx + b_off + root.start;
+  const uint16_t* inbag_b = d_inbag + b_off;
+
+  for (int32_t i = lane; i < root_len; i += 32) {
+    const int32_t r = rows_b[i];
+    const uint16_t m = inbag_b[r];
+    sm.rows[i] = r;
+    sm.mult[i] = m;
+    if constexpr (IS_REG) {
+      sm.y[i] = d_y[r];
+      sm.w[i] = static_cast<double>(m);
+    } else {
+      const int32_t c = static_cast<int32_t>(d_y[r]);
+      sm.cls[i] = (c >= 0 && c < num_classes) ? c : -1;
+      sm.w[i] = (sm.cls[i] >= 0) ? (static_cast<double>(m) * d_class_w[sm.cls[i]]) : 0.0;
+    }
+  }
+  __syncwarp();
+
+  const double min_weight = d_min_weight[root.b];
+  const double min_score = RFMinSplitScore(split_rule, sklearn_rules != 0);
+
+  int32_t stk_top = 0;
+  int32_t local_child_seq = 1;
+  if (lane == 0) {
+    sm.stk_start[0] = 0;
+    sm.stk_end[0] = static_cast<int8_t>(root_len);
+    sm.stk_depth[0] = root.depth;
+    sm.stk_slot[0] = root_idx;
+    sm.stk_key[0] = root.key;
+  }
+  stk_top = 1;
+  __syncwarp();
+
+  while (stk_top > 0) {
+    --stk_top;
+    const int32_t st = static_cast<int32_t>(sm.stk_start[stk_top]);
+    const int32_t en = static_cast<int32_t>(sm.stk_end[stk_top]);
+    const int32_t depth = sm.stk_depth[stk_top];
+    const int32_t out_slot = sm.stk_slot[stk_top];
+    const uint64_t cur_key = sm.stk_key[stk_top];
+    const int32_t n = en - st;
+
+    // 1. Compute parent stats in warp registers.
+    int32_t l_cnt = 0;
+    double l_w = 0.0;
+    double l_sy = 0.0;
+    double l_sy2 = 0.0;
+    float l_lo = FLT_MAX;
+    float l_hi = -FLT_MAX;
+    for (int32_t j = lane; j < n; j += 32) {
+      l_cnt += static_cast<int32_t>(sm.mult[st + j]);
+      const double wv = sm.w[st + j];
+      l_w += wv;
+      if constexpr (IS_REG) {
+        const float yf = sm.y[st + j];
+        const double yd = static_cast<double>(yf);
+        l_lo = fminf(l_lo, yf);
+        l_hi = fmaxf(l_hi, yf);
+        l_sy += wv * yd;
+        l_sy2 += wv * yd * yd;
+      }
+    }
+    const int32_t total_cnt = WarpSumInt(l_cnt);
+    const double parent_w = WarpSumDouble(l_w);
+    double parent_sy = 0.0;
+    double mean_y = 0.0;
+    double parent_var_s = 0.0;
+    double parent_pois = 0.0;
+    double parent_gini_s = 0.0;
+    bool pure = true;
+
+    if constexpr (IS_REG) {
+      parent_sy = WarpSumDouble(l_sy);
+      const double parent_sy2 = WarpSumDouble(l_sy2);
+      const float lo = WarpMinFloat(l_lo);
+      const float hi = WarpMaxFloat(l_hi);
+      mean_y = (parent_w > 0.0) ? (parent_sy / parent_w) : 0.0;
+      const double var = (parent_w > 0.0) ? (parent_sy2 / parent_w - mean_y * mean_y) : 0.0;
+      pure = (sklearn_rules != 0) ? (lo >= hi) : (var <= 1e-12);
+      parent_var_s = (parent_w > 0.0) ? (parent_sy * parent_sy / parent_w) : 0.0;
+      parent_pois = (split_rule == kRangerSplitPoisson) ? RFPoissonNodeTerm(parent_w, parent_sy) : 0.0;
+    } else {
+      double* cls_dst = d_sub_cls + static_cast<size_t>(out_slot) * static_cast<size_t>(num_classes);
+      const double def_val = (parent_w > 0.0) ? 0.0 : (1.0 / static_cast<double>(num_classes));
+      for (int32_t c = lane; c < num_classes; c += 32) cls_dst[c] = def_val;
+      __syncwarp();  // ensure all lanes finish default-filling cls_dst before lane 0 writes observed classes
+      const double inv_w = (parent_w > 0.0) ? (1.0 / parent_w) : 0.0;
+      const bool has1 = (lane + 32 < n);
+      const int32_t c0 = (lane < n) ? sm.cls[st + lane] : -1;
+      const int32_t c1 = has1 ? sm.cls[st + lane + 32] : -1;
+      const int64_t m0_q = (lane < n) ? static_cast<int64_t>(sm.mult[st + lane]) : 0;
+      const int64_t m1_q = has1 ? static_cast<int64_t>(sm.mult[st + lane + 32]) : 0;
+      uint64_t rem = (n == 64) ? ~0ULL : ((1ULL << n) - 1ULL);
+      int32_t non_zero = 0;
+      double sq_sum = 0.0;
+      while (rem != 0ULL) {
+        const int fl = __ffsll(static_cast<long long>(rem)) - 1;  // NOLINT(runtime/int)
+        const int32_t c = (fl < 32) ? __shfl_sync(0xFFFFFFFFu, c0, fl)
+                                    : __shfl_sync(0xFFFFFFFFu, c1, fl - 32);
+        const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, lane < n && c0 == c);
+        const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, has1 && c1 == c);
+        rem &= ~(static_cast<uint64_t>(m0) | (static_cast<uint64_t>(m1) << 32));
+        if (c < 0) continue;
+        const int64_t qsum = WarpSumInt64(((lane < n && c0 == c) ? m0_q : 0) + ((has1 && c1 == c) ? m1_q : 0));
+        const double cw = static_cast<double>(qsum) * d_class_w[c];
+        if (cw > 0.0) ++non_zero;
+        sq_sum += cw * cw;
+        if (lane == 0 && parent_w > 0.0) {
+          cls_dst[c] = (sklearn_rules != 0) ? (cw / parent_w) : (cw * inv_w);
+        }
+      }
+      pure = (non_zero <= 1);
+      parent_gini_s = (parent_w > 0.0) ? (sq_sum / parent_w) : 0.0;
+    }
+
+    const bool large_enough =
+        (n >= 2) && (sklearn_rules != 0 ? (n >= min_node_size && n / 2 >= min_bucket) : (total_cnt > min_node_size));
+    const bool can_split = (!pure && depth < max_depth && large_enough &&
+                            (sklearn_rules == 0 || parent_w >= 2.0 * min_weight));
+
+    WarpFeatSplit best{};
+    best.score = -1e300;
+    best.imp_gain = 0.0;
+    best.feat_id = -1;
+    best.bin_thr = 0u;
+    best.next_bin = kRangerMissingBin;
+    best.default_left = 1u;
+    best.has_missing = 0u;
+    best.varies = 0u;
+
+    if (can_split) {
+      bool varies = false;
+      const auto try_feat = [&](int32_t f, bool first_only) {
+        if (d_num_bins[f] <= 1 && sklearn_rules == 0) return;
+        const uint8_t* col_bins = d_bins + static_cast<size_t>(f) * static_cast<size_t>(n_rows);
+        const WarpFeatSplit cand =
+            (n <= 32)
+                ? EvalFeatureWarp32<IS_REG>(sm, st, n, f, n_rows, num_classes, split_rule, sklearn_rules,
+                                            min_bucket, min_weight, min_score, num_random_splits, seed,
+                                            root.tree_id, cur_key, parent_w, parent_sy, parent_var_s,
+                                            parent_pois, parent_gini_s, d_class_w, col_bins)
+                : EvalFeatureWarp64<IS_REG>(sm, st, n, f, n_rows, num_classes, split_rule, sklearn_rules,
+                                            min_bucket, min_weight, min_score, num_random_splits, seed,
+                                            root.tree_id, cur_key, parent_w, parent_sy, parent_var_s,
+                                            parent_pois, parent_gini_s, d_class_w, col_bins);
+        if (cand.varies != 0u) {
+          varies = true;
+          if (first_only) {
+            best = cand;
+          } else if (cand.feat_id >= 0 &&
+                     (cand.score > best.score ||
+                      (cand.score == best.score && (best.feat_id < 0 || cand.feat_id < best.feat_id)))) {
+            best = cand;
+          }
+        }
+      };
+
+      for (int32_t a = 0; a < n_always; ++a) {
+        try_feat(d_always_list[a], false);
+      }
+      if (pool_n > 0 && mtry > 0) {
+        if (mtry >= pool_n) {
+          for (int32_t s = 0; s < pool_n; ++s) {
+            try_feat((d_non_always_pool != nullptr) ? d_non_always_pool[s] : s, false);
+          }
+        } else {
+          const uint64_t draw_key =
+              (sklearn_rules != 0)
+                  ? cur_key
+                  : GeurtsMix(GeurtsRootKey(seed, root.tree_id) ^
+                              ((cur_key + 1ull) * 0x9FB21C651E98DF25ull));
+          const int32_t rot = (pool_n <= 32) ? 0 : UniformBijectionRotation(draw_key, pool_n);
+          for (int32_t k = 0; k < pool_n && (k < mtry || (sklearn_rules != 0 && !varies)); ++k) {
+            const int32_t slot = UniformBijectionPermuteWithRot(draw_key, k, pool_n, pool_feistel_bits, rot);
+            const int32_t f = (d_non_always_pool != nullptr) ? d_non_always_pool[slot] : slot;
+            try_feat(f, k >= mtry);
+          }
+        }
+      }
+    }
+
+    int32_t n_left = 0;
+    int32_t n_right = 0;
+    int32_t left_slot = -1;
+    int32_t right_slot = -1;
+    if (best.feat_id >= 0) {
+      const uint8_t* col_bins = d_bins + static_cast<size_t>(best.feat_id) * static_cast<size_t>(n_rows);
+      const bool has0 = (lane < n);
+      const bool has1 = (lane + 32 < n);
+      const int32_t r0 = has0 ? sm.rows[st + lane] : 0;
+      const int32_t r1 = has1 ? sm.rows[st + lane + 32] : 0;
+      const uint16_t m0 = has0 ? sm.mult[st + lane] : 0u;
+      const uint16_t m1 = has1 ? sm.mult[st + lane + 32] : 0u;
+      const float y0 = (IS_REG && has0) ? sm.y[st + lane] : 0.0f;
+      const float y1 = (IS_REG && has1) ? sm.y[st + lane + 32] : 0.0f;
+      const int32_t c0 = (!IS_REG && has0) ? sm.cls[st + lane] : -1;
+      const int32_t c1 = (!IS_REG && has1) ? sm.cls[st + lane + 32] : -1;
+      const double w0 = has0 ? sm.w[st + lane] : 0.0;
+      const double w1 = has1 ? sm.w[st + lane + 32] : 0.0;
+
+      const uint8_t b0 = has0 ? col_bins[r0] : kRangerMissingBin;
+      const uint8_t b1 = has1 ? col_bins[r1] : kRangerMissingBin;
+      const bool gl0 = has0 && ((b0 == kRangerMissingBin) ? (best.default_left != 0u) : (b0 <= best.bin_thr));
+      const bool gl1 = has1 && ((b1 == kRangerMissingBin) ? (best.default_left != 0u) : (b1 <= best.bin_thr));
+      const uint32_t lm0 = __ballot_sync(0xFFFFFFFFu, gl0);
+      const uint32_t lm1 = __ballot_sync(0xFFFFFFFFu, gl1);
+      const int32_t nl0 = __popc(lm0);
+      n_left = nl0 + __popc(lm1);
+      n_right = n - n_left;
+
+      if (n_left > 0 && n_right > 0) {
+        __syncwarp();
+        if (has0) {
+          const int32_t lb0 = __popc(lm0 & ((1u << lane) - 1u));
+          const int32_t dst0 = st + (gl0 ? lb0 : (n_left + (lane - lb0)));
+          sm.rows[dst0] = r0;
+          sm.mult[dst0] = m0;
+          if constexpr (IS_REG) sm.y[dst0] = y0;
+          else sm.cls[dst0] = c0;
+          sm.w[dst0] = w0;
+        }
+        if (has1) {
+          const int32_t lb1 = nl0 + __popc(lm1 & ((1u << lane) - 1u));
+          const int32_t dst1 = st + (gl1 ? lb1 : (n_left + (lane + 32 - lb1)));
+          sm.rows[dst1] = r1;
+          sm.mult[dst1] = m1;
+          if constexpr (IS_REG) sm.y[dst1] = y1;
+          else sm.cls[dst1] = c1;
+          sm.w[dst1] = w1;
+        }
+        __syncwarp();
+
+        int32_t pair_base = 0;
+        if (lane == 0) pair_base = atomicAdd(d_global_node_cnt, 2);
+        pair_base = __shfl_sync(0xFFFFFFFFu, pair_base, 0);
+        left_slot = pair_base;
+        right_slot = pair_base + 1;
+        const int32_t l_seq = local_child_seq++;
+        const int32_t r_seq = local_child_seq++;
+        // Under ranger rules (sklearn_rules == 0), set bit 31 so subtree descendant keys never collide with
+        // ordinary 32-bit node IDs in either SampleCandidateFeatures or RFCutBits (which reads low 32 bits).
+        const auto ranger_sub_key = [&](int32_t seq) -> uint64_t {
+          const uint64_t h = GeurtsMix((static_cast<uint64_t>(root.nid) << 32) ^
+                                       (static_cast<uint64_t>(seq) * 0x9E3779B97F4A7C15ull) ^
+                                       0xD1B54A32D192ED03ull);
+          return 0x80000000ULL | (static_cast<uint32_t>(h) & 0x7FFFFFFFu);
+        };
+        const uint64_t l_key = (sklearn_rules != 0) ? GeurtsChildKey(cur_key, false) : ranger_sub_key(l_seq);
+        const uint64_t r_key = (sklearn_rules != 0) ? GeurtsChildKey(cur_key, true) : ranger_sub_key(r_seq);
+        const int32_t mid = st + n_left;
+        // Push larger child first so DFS stack height is strictly <= log2(64) + 1 = 7.
+        if (lane == 0) {
+          if (n_left >= n_right) {
+            sm.stk_start[stk_top] = static_cast<int8_t>(st);
+            sm.stk_end[stk_top] = static_cast<int8_t>(mid);
+            sm.stk_depth[stk_top] = depth + 1;
+            sm.stk_slot[stk_top] = left_slot;
+            sm.stk_key[stk_top] = l_key;
+            sm.stk_start[stk_top + 1] = static_cast<int8_t>(mid);
+            sm.stk_end[stk_top + 1] = static_cast<int8_t>(en);
+            sm.stk_depth[stk_top + 1] = depth + 1;
+            sm.stk_slot[stk_top + 1] = right_slot;
+            sm.stk_key[stk_top + 1] = r_key;
+          } else {
+            sm.stk_start[stk_top] = static_cast<int8_t>(mid);
+            sm.stk_end[stk_top] = static_cast<int8_t>(en);
+            sm.stk_depth[stk_top] = depth + 1;
+            sm.stk_slot[stk_top] = right_slot;
+            sm.stk_key[stk_top] = r_key;
+            sm.stk_start[stk_top + 1] = static_cast<int8_t>(st);
+            sm.stk_end[stk_top + 1] = static_cast<int8_t>(mid);
+            sm.stk_depth[stk_top + 1] = depth + 1;
+            sm.stk_slot[stk_top + 1] = left_slot;
+            sm.stk_key[stk_top + 1] = l_key;
+          }
+        }
+        stk_top += 2;
+        __syncwarp();
+      } else {
+        best.feat_id = -1;
+      }
+    }
+
+    if (lane == 0) {
+      SubNodeOutDev node_out{};
+      node_out.left_slot = left_slot;
+      node_out.right_slot = right_slot;
+      node_out.split_feature = best.feat_id;
+      node_out.leaf_count = total_cnt;
+      node_out.n_left = n_left;
+      node_out.n_right = n_right;
+      node_out.imp_gain = (best.feat_id >= 0) ? best.imp_gain : 0.0;
+      node_out.mean_y = mean_y;
+      node_out.bin_thr = best.bin_thr;
+      node_out.next_bin = best.next_bin;
+      node_out.default_left = best.default_left;
+      node_out.has_missing = best.has_missing;
+      d_sub_out[out_slot] = node_out;
+    }
+  }
+}
+
 }  // namespace
 
 std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& input,
@@ -1405,7 +3106,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
         std::max<int32_t>(1, static_cast<int32_t>((256ULL * 1024ULL * 1024ULL) / bytes_per_tree));
     max_b_by_mem = std::min(max_b_by_mem, max_b_by_const);
   }
-  const int32_t batch_size = std::min<int32_t>(T, std::min<int32_t>(64, max_b_by_mem));
+  const int32_t batch_size = std::min<int32_t>(T, std::min<int32_t>(128, max_b_by_mem));
 
   CudaBuf<uint16_t> d_inbag;
   CudaBuf<int32_t> d_row_idx;
@@ -1423,23 +3124,45 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
   CudaBuf<int32_t> d_open_orig;
   CudaBuf<CandSplitDev> d_open_best;
   CudaBuf<double> d_min_weight;
+  CudaBuf<int32_t> d_root_len;
   CudaBuf<uint32_t> d_const_cur, d_const_next;
   CudaBuf<int32_t> d_cnt_cur, d_cnt_next;
   CudaBuf<RangerParentConstDev> d_parent_const;
   CudaBuf<int32_t> d_always_list_dev, d_non_always_pool_dev;
   CudaBuf<int32_t> d_cursor, d_open_idx, d_max_width;
+  CudaBuf<SmallRootDev> d_small_roots;
+  CudaBuf<SubNodeOutDev> d_sub_out;
+  CudaBuf<double> d_sub_cls;
+  CudaBuf<int32_t> d_sub_node_cnt;
+  const bool want_impurity_imp =
+      (params.importance_mode == kRangerImpImpurity || params.importance_mode == kRangerImpImpurityCorrected);
 
   const int32_t pool_n = static_cast<int32_t>(non_always_pool.size());
   const int32_t total_pool = air_mode ? (2 * pool_n) : pool_n;
   const int32_t pool_feistel_bits = RFComputeFeistelBits(total_pool);
   const bool uniform_select = (input.split_select_weights == nullptr);
+  bool has_cat_order = false;
+  if (params.respect_unordered_factors == kRangerFactorOrder) {
+    for (int32_t f = 0; f < P; ++f) {
+      if (binned.is_categorical[static_cast<size_t>(f)] != 0u) {
+        has_cat_order = true;
+        break;
+      }
+    }
+  }
+  const bool split_rule_supports_warp =
+      (params.split_rule == kRangerSplitVariance || params.split_rule == kRangerSplitGini ||
+       params.split_rule == kRangerSplitExtraTrees || params.split_rule == kRangerSplitHellinger ||
+       params.split_rule == kRangerSplitPoisson);
+  const bool use_small_subtree =
+      uniform_select && !air_mode && params.quantreg == 0 && !has_cat_order && split_rule_supports_warp && C <= 64;
   const int32_t max_cands =
       std::max<int32_t>(1, (air_mode ? 2 : 1) * static_cast<int32_t>(always_list.size()) +
                                std::min<int32_t>(mtry, total_pool));
-  if (sklearn_rules && uniform_select) {
+  if (uniform_select) {
     if (!always_list.empty()) d_always_list_dev.Upload(always_list.data(), always_list.size());
     if (!non_always_pool.empty()) d_non_always_pool_dev.Upload(non_always_pool.data(), non_always_pool.size());
-    d_max_width.Alloc(1);
+    if (sklearn_rules) d_max_width.Alloc(1);
   }
 
   std::vector<uint16_t> h_inbag_batch;
@@ -1487,15 +3210,31 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
     d_inbag.Upload(h_inbag_batch.data(), h_inbag_batch.size());
     d_row_idx.Upload(h_row_idx_batch.data(), h_row_idx_batch.size());
     d_row_tmp.Alloc(h_row_idx_batch.size());
+    d_min_weight.Alloc(static_cast<size_t>(B));
+    if (params.min_weight_fraction > 0.0) {
+      d_root_len.Upload(root_len.data(), root_len.size());
+      RangerComputeRootMinWeightKernel<<<static_cast<uint32_t>(B), 256>>>(
+          d_root_len.ptr, B, n, C, is_reg ? 1 : 0, params.min_weight_fraction,
+          d_row_idx.ptr, d_inbag.ptr, d_y.ptr, d_class_w.ptr, d_min_weight.ptr);
+      RF_CUDA_CHECK(cudaGetLastError());
+    } else {
+      RF_CUDA_CHECK(cudaMemsetAsync(d_min_weight.ptr, 0, static_cast<size_t>(B) * sizeof(double), nullptr));
+    }
 
     std::vector<ActiveNodeDev> active;
     active.reserve(static_cast<size_t>(B));
+    std::vector<SmallRootDev> pending_small_roots;
     for (int32_t b = 0; b < B; ++b) {
       const int32_t root_id = add_node(&model->trees[static_cast<size_t>(t0 + b)]);
-      active.push_back(ActiveNodeDev{b, t0 + b, root_id, 0, root_len[static_cast<size_t>(b)],
-                                    sklearn_rules ? GeurtsRootKey(params.seed, t0 + b) : 0u});
+      const uint64_t rkey = sklearn_rules ? GeurtsRootKey(params.seed, t0 + b) : 0u;
+      if (use_small_subtree && root_len[static_cast<size_t>(b)] <= kSmallSubtreeMaxRows) {
+        pending_small_roots.push_back(
+            SmallRootDev{b, t0 + b, root_id, 0, root_len[static_cast<size_t>(b)], 0, rkey});
+      } else {
+        active.push_back(ActiveNodeDev{b, t0 + b, root_id, 0, root_len[static_cast<size_t>(b)], rkey});
+      }
     }
-    if (sklearn_rules) {
+    if (sklearn_rules && !active.empty()) {
       d_const_cur.Alloc(active.size() * static_cast<size_t>(const_words));
       d_cnt_cur.Alloc(active.size());
       RF_CUDA_CHECK(cudaMemsetAsync(d_const_cur.ptr, 0,
@@ -1521,13 +3260,6 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
 
       std::vector<NodeStatDev> h_stats(active.size());
       RF_CUDA_CHECK(cudaMemcpy(h_stats.data(), d_stats.ptr, active.size() * sizeof(NodeStatDev), cudaMemcpyDeviceToHost));
-      if (depth == 0) {  // the roots, in the order of the batch
-        std::vector<double> min_weight(h_stats.size());
-        for (size_t b = 0; b < h_stats.size(); ++b) {
-          min_weight[b] = RFMinChildWeight(params.min_weight_fraction, h_stats[b].parent_w);
-        }
-        d_min_weight.Upload(min_weight.data(), min_weight.size());
-      }
       std::vector<double> h_node_cls;
       if (!is_reg) {
         h_node_cls.resize(active.size() * static_cast<size_t>(C));
@@ -1594,6 +3326,7 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
 
       for (int32_t c0 = 0; c0 < static_cast<int32_t>(spl_nodes.size()); c0 += kMaxChunk) {
         const int32_t n_spl = std::min<int32_t>(kMaxChunk, static_cast<int32_t>(spl_nodes.size()) - c0);
+        const size_t n_cand_slots = static_cast<size_t>(n_spl) * static_cast<size_t>(max_cands);
         std::vector<CandSplitDev> h_best(static_cast<size_t>(n_spl));
         for (auto& b_out : h_best) {
           b_out = CandSplitDev{};
@@ -1608,28 +3341,38 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
         d_mid.Alloc(static_cast<size_t>(n_spl));
 
         if (!sklearn_rules || !uniform_select) {
-          // Non-sklearn_rules or weighted split_select_weights: draw bounded slices on host; when sklearn_rules,
-          // RangerHistAndSplitKernel skips known-constant features in O(1) on device and RangerReduceBestSplitKernel
-          // updates d_const_cur in-place without D2H candidate-flag transfers.
-          std::vector<int32_t> h_cands(static_cast<size_t>(n_spl) * static_cast<size_t>(max_cands), -1);
-          #pragma omp parallel num_threads(n_threads) if (n_spl >= 64)
-          {
-            std::vector<int32_t> local_cands;
-            local_cands.reserve(static_cast<size_t>(max_cands));
-            #pragma omp for schedule(static)
-            for (int32_t i = 0; i < n_spl; ++i) {
-              const ActiveNodeDev& node = spl_nodes[static_cast<size_t>(c0 + i)];
-              ranger_detail::SampleCandidateFeatures(input, params, node.tree_id, node.key, mtry, air_mode,
-                                                     always_mask, always_list, non_always_pool, &local_cands);
-              const int32_t cnt = std::min<int32_t>(max_cands, static_cast<int32_t>(local_cands.size()));
-              for (int32_t k = 0; k < cnt; ++k) {
-                h_cands[static_cast<size_t>(i) * static_cast<size_t>(max_cands) + static_cast<size_t>(k)] =
-                    local_cands[static_cast<size_t>(k)];
+          if (uniform_select) {
+            // Non-sklearn_rules with uniform feature selection: generate candidates directly on device.
+            d_cands.Alloc(n_cand_slots);
+            RangerFillCandsKernel<<<static_cast<uint32_t>(n_spl), 128>>>(
+                d_spl_nodes.ptr, d_always_list_dev.ptr, static_cast<int32_t>(always_list.size()),
+                d_non_always_pool_dev.ptr, pool_n, total_pool, pool_feistel_bits,
+                n_spl, P, mtry, 0, max_cands, air_mode ? 1 : 0, params.sklearn_rules, params.seed, d_cands.ptr);
+            RF_CUDA_CHECK(cudaGetLastError());
+          } else {
+            // Weighted split_select_weights: draw bounded slices on host; when sklearn_rules,
+            // RangerHistAndSplitKernel skips known-constant features in O(1) on device and RangerReduceBestSplitKernel
+            // updates d_const_cur in-place without D2H candidate-flag transfers.
+            std::vector<int32_t> h_cands(n_cand_slots, -1);
+            #pragma omp parallel num_threads(n_threads) if (n_spl >= 64)
+            {
+              std::vector<int32_t> local_cands;
+              local_cands.reserve(static_cast<size_t>(max_cands));
+              #pragma omp for schedule(static)
+              for (int32_t i = 0; i < n_spl; ++i) {
+                const ActiveNodeDev& node = spl_nodes[static_cast<size_t>(c0 + i)];
+                ranger_detail::SampleCandidateFeatures(input, params, node.tree_id, node.key, mtry, air_mode,
+                                                       always_mask, always_list, non_always_pool, &local_cands);
+                const int32_t cnt = std::min<int32_t>(max_cands, static_cast<int32_t>(local_cands.size()));
+                for (int32_t k = 0; k < cnt; ++k) {
+                  h_cands[static_cast<size_t>(i) * static_cast<size_t>(max_cands) + static_cast<size_t>(k)] =
+                      local_cands[static_cast<size_t>(k)];
+                }
               }
             }
+            d_cands.Upload(h_cands.data(), h_cands.size());
           }
-          d_cands.Upload(h_cands.data(), h_cands.size());
-          d_cand_out.Alloc(h_cands.size());
+          d_cand_out.Alloc(n_cand_slots);
           search(d_spl_nodes.ptr, d_spl_orig_idx.ptr, n_spl, max_cands, max_cands, false, d_best_split.ptr,
                  sklearn_rules);
           RF_CUDA_CHECK(cudaMemcpy(h_best.data(), d_best_split.ptr, h_best.size() * sizeof(CandSplitDev),
@@ -1688,10 +3431,9 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
         } else {
           // sklearn_rules + uniform feature selection: draw candidates, skip known-constant features, and update
           // d_const_cur / d_cnt_cur entirely on the device (zero D2H candidate-flag transfers, zero H2D cand uploads).
-          const size_t round0_slots = static_cast<size_t>(n_spl) * static_cast<size_t>(max_cands);
-          d_cands.Alloc(round0_slots);
+          d_cands.Alloc(n_cand_slots);
           d_cursor.Alloc(static_cast<size_t>(n_spl));
-          RF_CUDA_CHECK(cudaMemsetAsync(d_cands.ptr, 0xFF, round0_slots * sizeof(int32_t), nullptr));
+          RF_CUDA_CHECK(cudaMemsetAsync(d_cands.ptr, 0xFF, n_cand_slots * sizeof(int32_t), nullptr));
           RF_CUDA_CHECK(cudaMemsetAsync(d_max_width.ptr, 0, sizeof(int32_t), nullptr));
           RangerDrawRound0Kernel<<<static_cast<uint32_t>(n_spl), 128>>>(
               d_spl_nodes.ptr, d_spl_orig_idx.ptr, d_const_cur.ptr, d_cnt_cur.ptr,
@@ -1819,16 +3561,30 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
           const auto child_key = [&](int32_t id, bool right) {
             return sklearn_rules ? GeurtsChildKey(node.key, right) : static_cast<uint64_t>(id);
           };
-          next_active.push_back(ActiveNodeDev{node.b, node.tree_id, left_id, node.start, mid,
-                                              child_key(left_id, false)});
-          next_active.push_back(ActiveNodeDev{node.b, node.tree_id, right_id, mid, node.end,
-                                              child_key(right_id, true)});
-          if (sklearn_rules) {
-            const int32_t parent_orig = spl_orig_idx[static_cast<size_t>(c0 + i)];
-            next_parent_const.push_back(
-                RangerParentConstDev{parent_orig, (best.child_const & 1u) != 0u ? best.feat_id : -1});
-            next_parent_const.push_back(
-                RangerParentConstDev{parent_orig, (best.child_const & 2u) != 0u ? best.feat_id : -1});
+          const int32_t l_len = mid - node.start;
+          const int32_t r_len = node.end - mid;
+          const uint64_t l_key = child_key(left_id, false);
+          const uint64_t r_key = child_key(right_id, true);
+          const int32_t parent_orig = spl_orig_idx[static_cast<size_t>(c0 + i)];
+          if (use_small_subtree && l_len <= kSmallSubtreeMaxRows) {
+            pending_small_roots.push_back(
+                SmallRootDev{node.b, node.tree_id, left_id, node.start, mid, depth + 1, l_key});
+          } else {
+            next_active.push_back(ActiveNodeDev{node.b, node.tree_id, left_id, node.start, mid, l_key});
+            if (sklearn_rules) {
+              next_parent_const.push_back(
+                  RangerParentConstDev{parent_orig, (best.child_const & 1u) != 0u ? best.feat_id : -1});
+            }
+          }
+          if (use_small_subtree && r_len <= kSmallSubtreeMaxRows) {
+            pending_small_roots.push_back(
+                SmallRootDev{node.b, node.tree_id, right_id, mid, node.end, depth + 1, r_key});
+          } else {
+            next_active.push_back(ActiveNodeDev{node.b, node.tree_id, right_id, mid, node.end, r_key});
+            if (sklearn_rules) {
+              next_parent_const.push_back(
+                  RangerParentConstDev{parent_orig, (best.child_const & 2u) != 0u ? best.feat_id : -1});
+            }
           }
         }
       }
@@ -1848,6 +3604,125 @@ std::unique_ptr<RangerForestModel> FitRangerForestCUDA(const RangerFitInput& inp
         std::swap(d_cnt_cur.count, d_cnt_next.count);
       }
       active = std::move(next_active);
+    }
+
+    // Grow all collected small subtrees (len <= kSmallSubtreeMaxRows) completely on the GPU in bounded chunks,
+    // compacting emitted nodes on device so D2H transfers only actual emitted nodes (no worst-case padding),
+    // then splice the resulting subtrees into model->trees in parallel across CPU threads.
+    if (!pending_small_roots.empty()) {
+      const size_t bytes_per_node =
+          sizeof(SubNodeOutDev) + (is_reg ? 0u : static_cast<size_t>(C) * sizeof(double));
+      const size_t max_slots_per_chunk =
+          std::max<size_t>(256u, (192ULL * 1024ULL * 1024ULL) / std::max<size_t>(1u, bytes_per_node));
+
+      std::vector<std::vector<double>> batch_imp;
+      if (want_impurity_imp) {
+        batch_imp.assign(static_cast<size_t>(B), std::vector<double>(static_cast<size_t>(P), 0.0));
+      }
+      std::vector<std::vector<int32_t>> roots_by_tree(static_cast<size_t>(B));
+
+      d_sub_node_cnt.Alloc(1);
+      size_t r0 = 0;
+      while (r0 < pending_small_roots.size()) {
+        size_t r1 = r0;
+        size_t chunk_slots = 0;
+        while (r1 < pending_small_roots.size()) {
+          const int32_t len = pending_small_roots[r1].end - pending_small_roots[r1].start;
+          const size_t slots = static_cast<size_t>((len <= 1) ? 1 : (2 * len - 1));
+          if (r1 > r0 && chunk_slots + slots > max_slots_per_chunk) break;
+          chunk_slots += slots;
+          ++r1;
+        }
+        const int32_t n_sub = static_cast<int32_t>(r1 - r0);
+        d_small_roots.Upload(pending_small_roots.data() + r0, static_cast<size_t>(n_sub));
+        d_sub_out.Alloc(chunk_slots);
+        if (!is_reg) d_sub_cls.Alloc(chunk_slots * static_cast<size_t>(C));
+        RF_CUDA_CHECK(cudaMemcpy(d_sub_node_cnt.ptr, &n_sub, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        const uint32_t grid_sub =
+            static_cast<uint32_t>((n_sub + kSubtreeWarpsPerBlock - 1) / kSubtreeWarpsPerBlock);
+        const uint32_t blk_sub = static_cast<uint32_t>(kSubtreeWarpsPerBlock * 32);
+        const auto sub_kernel = is_reg ? RangerSmallSubtreeKernel<true> : RangerSmallSubtreeKernel<false>;
+        sub_kernel<<<grid_sub, blk_sub>>>(
+            d_small_roots.ptr, n_sub, n, P, C, params.split_rule, params.sklearn_rules,
+            min_node_size, min_bucket, max_depth, mtry, params.num_random_splits, params.seed,
+            d_always_list_dev.ptr, static_cast<int32_t>(always_list.size()),
+            d_non_always_pool_dev.ptr, pool_n, pool_feistel_bits,
+            d_min_weight.ptr, d_bins.ptr, d_num_bins.ptr, d_row_idx.ptr, d_inbag.ptr,
+            d_y.ptr, d_class_w.ptr, d_sub_out.ptr, d_sub_cls.ptr, d_sub_node_cnt.ptr);
+        RF_CUDA_CHECK(cudaGetLastError());
+
+        int32_t total_used = n_sub;
+        RF_CUDA_CHECK(cudaMemcpy(&total_used, d_sub_node_cnt.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        const size_t used_sz = static_cast<size_t>(total_used);
+        std::vector<SubNodeOutDev> h_sub_out(used_sz);
+        RF_CUDA_CHECK(cudaMemcpy(h_sub_out.data(), d_sub_out.ptr, used_sz * sizeof(SubNodeOutDev),
+                                 cudaMemcpyDeviceToHost));
+        std::vector<double> h_sub_cls;
+        if (!is_reg) {
+          h_sub_cls.resize(used_sz * static_cast<size_t>(C));
+          RF_CUDA_CHECK(cudaMemcpy(h_sub_cls.data(), d_sub_cls.ptr, h_sub_cls.size() * sizeof(double),
+                                   cudaMemcpyDeviceToHost));
+        }
+
+        for (int32_t b = 0; b < B; ++b) roots_by_tree[static_cast<size_t>(b)].clear();
+        for (int32_t idx = 0; idx < n_sub; ++idx) {
+          roots_by_tree[static_cast<size_t>(pending_small_roots[r0 + static_cast<size_t>(idx)].b)].push_back(idx);
+        }
+
+        #pragma omp parallel for num_threads(n_threads) schedule(dynamic, 1) if (B >= 2)
+        for (int32_t b = 0; b < B; ++b) {
+          const auto& my_roots = roots_by_tree[static_cast<size_t>(b)];
+          if (my_roots.empty()) continue;
+          RangerTree& tree = model->trees[static_cast<size_t>(t0 + b)];
+          double* imp_b = want_impurity_imp ? batch_imp[static_cast<size_t>(b)].data() : nullptr;
+          std::vector<std::pair<int32_t, int32_t>> stk;  // (slot in h_sub_out, target nid in tree)
+          stk.reserve(128);
+          for (int32_t idx : my_roots) {
+            const SmallRootDev& sr = pending_small_roots[r0 + static_cast<size_t>(idx)];
+            stk.clear();
+            stk.emplace_back(idx, sr.nid);
+            while (!stk.empty()) {
+              const auto [slot, nid] = stk.back();
+              stk.pop_back();
+              const SubNodeOutDev& o = h_sub_out[static_cast<size_t>(slot)];
+              tree.leaf_count[static_cast<size_t>(nid)] = o.leaf_count;
+              if (is_reg) {
+                tree.node_values[static_cast<size_t>(nid)] = o.mean_y;
+              } else {
+                const double* src_cls = h_sub_cls.data() + static_cast<size_t>(slot) * static_cast<size_t>(C);
+                std::memcpy(tree.node_values.data() + static_cast<size_t>(nid) * static_cast<size_t>(C),
+                            src_cls, static_cast<size_t>(C) * sizeof(double));
+              }
+              if (o.split_feature >= 0) {
+                const int32_t left_id = add_node(&tree);
+                const int32_t right_id = add_node(&tree);
+                tree.left_child[static_cast<size_t>(nid)] = left_id;
+                tree.right_child[static_cast<size_t>(nid)] = right_id;
+                tree.split_feature[static_cast<size_t>(nid)] = o.split_feature;
+                tree.default_left[static_cast<size_t>(nid)] = ranger_detail::MissingSide(
+                    params, o.has_missing != 0u, o.default_left, o.n_left, o.n_right);
+                tree.is_cat_split[static_cast<size_t>(nid)] = 0u;
+                binned.SetNumericSplit(o.split_feature, o.bin_thr, o.next_bin, nid, &tree);
+                if (imp_b != nullptr) imp_b[static_cast<size_t>(o.split_feature)] += o.imp_gain;
+                stk.emplace_back(o.right_slot, right_id);
+                stk.emplace_back(o.left_slot, left_id);
+              }
+            }
+          }
+        }
+        r0 = r1;
+      }
+
+      if (want_impurity_imp) {
+        for (int32_t b = 0; b < B; ++b) {
+          const auto& imp_b = batch_imp[static_cast<size_t>(b)];
+          for (int32_t f = 0; f < P; ++f) {
+            imp_real[static_cast<size_t>(f)] += imp_b[static_cast<size_t>(f)];
+            if (sklearn_rules) tree_imp[static_cast<size_t>(t0 + b)][static_cast<size_t>(f)] += imp_b[static_cast<size_t>(f)];
+          }
+        }
+      }
     }
 
     // Populate quantile regression leaf observation tables if quantreg == 1.
