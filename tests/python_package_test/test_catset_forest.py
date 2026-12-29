@@ -1,6 +1,7 @@
 # coding: utf-8
 """CPU & CUDA tests for native Categorical-Set Decision Forests (arXiv:2009.09991)."""
 
+import gc
 import os
 import pickle
 
@@ -313,3 +314,69 @@ def test_catset_forest_edge_cases_and_review_regressions(device):
     # 9. Out-of-range and negative integer tokens at predict time on CPU and CUDA.
     p_oov = m_l2.predict([[[-99, 100000, 1], []]], device=device)
     assert np.all(np.isfinite(p_oov))
+
+
+def test_catset_from_bytes_malformed_vocab_no_double_free(tmp_path):
+    """Corrupted UTF-8 or NUL bytes in serialized vocabulary must raise cleanly without double-free (#1510)."""
+    y = np.arange(60.0) % 7
+    sets = [["alpha"] if v > 3 else ["omega"] for v in y]
+    orig = flc.CatSetForest(n_estimators=2, device="cpu").fit([sets], y)
+    orig_preds = orig.predict([sets])
+    raw = orig.to_bytes()
+    assert b"alpha" in raw
+
+    # 1. Invalid UTF-8 in vocabulary entry: repeated from_bytes + gc.collect must not abort.
+    damaged_utf8 = raw.replace(b"alpha", b"\xfflpha")
+    for _ in range(5):
+        with pytest.raises(UnicodeDecodeError, match="utf-8"):
+            flc.CatSetForest.from_bytes(damaged_utf8, device="cpu")
+        gc.collect()
+
+    # 2. Same via load_model from disk.
+    bad_path = tmp_path / "damaged_utf8.flcs"
+    bad_path.write_bytes(damaged_utf8)
+    for _ in range(3):
+        with pytest.raises(UnicodeDecodeError, match="utf-8"):
+            flc.CatSetForest.load_model(bad_path, device="cpu")
+        gc.collect()
+
+    # 3. Embedded NUL byte inside serialized string vocabulary token.
+    damaged_nul = raw.replace(b"alpha", b"al\x00ha")
+    for _ in range(3):
+        with pytest.raises(flc.basic.FalcataError, match="NUL"):
+            flc.CatSetForest.from_bytes(damaged_nul, device="cpu")
+        gc.collect()
+
+    # 4. Truncated payloads at multiple offsets must raise FalcataError cleanly.
+    for cut in (0, 4, 8, len(raw) // 2, len(raw) - 1):
+        with pytest.raises(flc.basic.FalcataError, match="DeserializeCatSetForest"):
+            flc.CatSetForest.from_bytes(raw[:cut], device="cpu")
+    gc.collect()
+
+    # 5. Valid payload still round-trips identically after repeated failed loads.
+    restored = flc.CatSetForest.from_bytes(raw, device="cpu")
+    np.testing.assert_array_equal(restored.predict([sets]), orig_preds)
+
+    # 6. Failed __setstate__ and failed refit keep an already-fitted model intact.
+    state = restored.__getstate__()
+    with pytest.raises(UnicodeDecodeError, match="utf-8"):
+        restored.__setstate__(dict(state, bytes=damaged_utf8))
+    gc.collect()
+    np.testing.assert_array_equal(restored.predict([sets]), orig_preds)
+
+    with pytest.raises(UnicodeEncodeError, match="surrogates"):
+        restored.fit([[["\ud800"] if v > 3 else ["omega"] for v in y]], y)
+    gc.collect()
+    np.testing.assert_array_equal(restored.predict([sets]), orig_preds)
+
+    # 7. Repeated valid __setstate__, refit, and unfitted reset cleanly release old handles.
+    restored.__setstate__(state)
+    np.testing.assert_array_equal(restored.predict([sets]), orig_preds)
+    restored.fit([sets], y)
+    np.testing.assert_array_equal(restored.predict([sets]), orig_preds)
+    restored.__setstate__(flc.CatSetForest(device="cpu").__getstate__())
+    gc.collect()
+
+    # 8. Embedded NUL bytes in string tokens are rejected during fit before native persistence.
+    with pytest.raises(ValueError, match="NUL"):
+        flc.CatSetForest(n_estimators=2, device="cpu").fit([[["a\x00b"] if v > 3 else ["a"] for v in y]], y)
