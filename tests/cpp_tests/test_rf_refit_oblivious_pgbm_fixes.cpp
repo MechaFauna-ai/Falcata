@@ -349,9 +349,83 @@ void RunRefitBeforeFirstBag(const char* device_type, const char* bagging) {
     preds.push_back(PredictVector(refit, x, kN, kP, C_API_PREDICT_RAW_SCORE));
     ASSERT_EQ(FLC_BoosterUpdateOneIter(refit, &is_finished), 0);  // draws the first bag
     ASSERT_EQ(FLC_BoosterFree(refit), 0);
+
+    // Also verify unrelated ResetParameter (learning_rate/refit_decay_rate) before refit keeps HasDrawnBag() == false,
+    // and that FLC_BoosterRefitMany succeeds cleanly on CUDA/CPU without reading undrawn bag memory.
+    BoosterHandle refit_reset = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, params.c_str(), &refit_reset), 0);
+    ASSERT_EQ(FLC_BoosterResetParameter(refit_reset, "learning_rate=0.05 refit_decay_rate=0.8"), 0);
+    ASSERT_EQ(FLC_BoosterMerge(refit_reset, trained), 0);
+    ASSERT_EQ(FLC_BoosterRefit(refit_reset, leaves.data(), kN, n_trees), 0);
+    #ifdef USE_CUDA
+    if (device_type == std::string("cuda")) {
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    }
+    #endif  // USE_CUDA
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(refit_reset, &is_finished), 0);
+    ASSERT_EQ(FLC_BoosterFree(refit_reset), 0);
   }
   for (int32_t i = 0; i < kN; ++i) {
     ASSERT_NEAR(preds[0][i], preds[1][i], 1e-9);  // refit uses every row
+  }
+
+  // Turning bagging off before the first update must clear need_re_bagging_ and train on all rows without OOB writes.
+  {
+    const std::string det_suffix =
+        (device_type == std::string("cuda")) ? " cuda_plan=auto,nonquant_deterministic:on" : "";
+    const std::string det_base = base + det_suffix;
+    const std::string det_bagged = bagged + det_suffix;
+    BoosterHandle b_off = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, det_bagged.c_str(), &b_off), 0);
+    ASSERT_EQ(FLC_BoosterResetParameter(b_off, "bagging_freq=0"), 0);
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(b_off, &is_finished), 0);
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(b_off, &is_finished), 0);
+    const std::vector<double> p_off = PredictVector(b_off, x, kN, kP, C_API_PREDICT_RAW_SCORE);
+    ASSERT_EQ(FLC_BoosterFree(b_off), 0);
+
+    BoosterHandle b_ref = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, det_base.c_str(), &b_ref), 0);
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(b_ref, &is_finished), 0);
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(b_ref, &is_finished), 0);
+    const std::vector<double> p_ref = PredictVector(b_ref, x, kN, kP, C_API_PREDICT_RAW_SCORE);
+    ASSERT_EQ(FLC_BoosterFree(b_ref), 0);
+    for (int32_t i = 0; i < kN; ++i) {
+      ASSERT_NEAR(p_off[i], p_ref[i], 1e-9);
+    }
+  }
+
+  // Switching objective regression -> binary with pos_bagging_fraction < 1 must allocate bagging buffers cleanly.
+  if (device_type == std::string("cpu")) {
+    const std::string reg_pos_bag =
+        "objective=regression verbosity=-1 seed=1 num_threads=2 device_type=cpu "
+        "pos_bagging_fraction=0.5 bagging_freq=1";
+    BoosterHandle b_switch = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, reg_pos_bag.c_str(), &b_switch), 0);
+    ASSERT_EQ(FLC_BoosterResetParameter(b_switch, "objective=binary"), 0);
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(b_switch, &is_finished), 0);
+    ASSERT_EQ(FLC_BoosterFree(b_switch), 0);
+  }
+
+  // FLC_BoosterRefitMany on a bagged model must not read undrawn bag memory.
+  {
+    std::vector<float> flat_targets(static_cast<size_t>(2) * static_cast<size_t>(kN));
+    for (int32_t i = 0; i < kN; ++i) {
+      flat_targets[static_cast<size_t>(i)] = y[static_cast<size_t>(i)];
+      flat_targets[static_cast<size_t>(kN + i)] = 1.0f - y[static_cast<size_t>(i)];
+    }
+    BoosterHandle out_handles[2] = {nullptr, nullptr};
+    ASSERT_EQ(FLC_BoosterRefitMany(trained, leaves.data(), kN, n_trees, ds, bagged.c_str(),
+                                   flat_targets.data(), 2, out_handles),
+              0);
+    #ifdef USE_CUDA
+    if (device_type == std::string("cuda")) {
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    }
+    #endif  // USE_CUDA
+    for (int k = 0; k < 2; ++k) {
+      ASSERT_NE(out_handles[k], nullptr);
+      ASSERT_EQ(FLC_BoosterFree(out_handles[k]), 0);
+    }
   }
   ASSERT_EQ(FLC_BoosterFree(trained), 0);
   ASSERT_EQ(FLC_DatasetFree(ds), 0);

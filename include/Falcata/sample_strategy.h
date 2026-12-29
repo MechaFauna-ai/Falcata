@@ -94,6 +94,8 @@ class SampleStrategy {
    *         only sized for the next one: the count is an estimate and the device buffer is uninitialized memory. */
   virtual bool HasDrawnBag() const { return true; }
 
+  /*! \brief Sync host bag indices (or subset) into a CPU/Metal tree learner.
+   *         CUDA learners use GBDT::HandBagToTreeLearner() with device indices instead. */
   virtual void SyncLearnerBag(TreeLearner* tree_learner) {
     if (tree_learner == nullptr) {
       return;
