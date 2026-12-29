@@ -225,8 +225,8 @@ You can also guide feature sampling and split scoring across modalities or prior
 
 - `split_select_weights` — per-feature sampling probabilities (ranger-style weighted `mtry`)
 - `always_split_variables` — feature indices always included in every node's split candidate set
-- `feature_groups` — blockForest-style grouped feature sampling across omics modalities
-- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities); requires `feature_groups` to be set with length `max(feature_groups) + 1` (prefer contiguous 0-based group IDs)
+- `feature_groups` — blockForest-style grouped feature sampling across omics modalities (one non-negative group ID per input feature; prefer contiguous 0-based IDs)
+- `feature_group_weights` — per-group split-gain multipliers applied when scoring splits (not sampling probabilities); requires `feature_groups` to be set, and `feature_group_weights` itself must have length `max(feature_groups) + 1`
 
 ---
 
