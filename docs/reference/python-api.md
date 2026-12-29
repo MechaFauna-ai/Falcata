@@ -701,7 +701,7 @@ See [GPU-Native Isolation Forests](../guides/advanced-features.md#7-gpu-native-i
 
 ### `falcata.FalcataIsolationForest`
 
-The same forest as a scikit-learn estimator, for use in a `Pipeline` or `GridSearchCV` (requires `falcata[scikit-learn]`). It takes the parameters of `sklearn.ensemble.IsolationForest` plus `max_depth`, `min_samples_leaf`, `split_axis`, `oblique_num_features`, `device_type` (default `"cpu"`) and `gpu_device_id`. `fit` accepts `sample_weight` but does not use it.
+The same forest as a scikit-learn estimator, for use in a `Pipeline` or `GridSearchCV` (requires `falcata[scikit-learn]`). It takes the parameters of `sklearn.ensemble.IsolationForest` plus `max_depth`, `min_samples_leaf`, `split_axis`, `oblique_num_features`, `device_type` (default `"cpu"`) and `gpu_device_id`. `fit` accepts `sample_weight` but ignores it, with a warning.
 
 ```python
 import numpy as np
@@ -929,7 +929,7 @@ binned.close()
 
 ### `falcata.gbm_step` & `GbmStepResult`
 
-`gbm_step(X, y, params=None, *, n_folds=10, init_trees=50, step_size=50, max_trees=10000, ...)` chooses the number of trees by cross-validation, like `gbm.step` of the R package dismo, and trains a final model on all rows. The default objective is `binary`. The metric must be one where lower is better.
+`gbm_step(X, y, params=None, *, n_folds=10, init_trees=50, step_size=50, max_trees=10000, ...)` chooses the number of trees by cross-validation, like `gbm.step` of the R package dismo, and trains a final model on all rows. The default objective is `binary`. It takes the best value of the metric: the highest for metrics such as `auc`, the lowest for losses.
 
 `GbmStepResult` holds the final `booster`, its `best_iteration`, `best_cv_score` and `best_cv_se`, and `one_se_iteration`, the first evaluated step within one standard error of the best score. `cv_trees`, `cv_mean`, `cv_std` and `cv_se` hold the evaluated steps: `init_trees`, then every `step_size` trees, and the last iteration (only that one if early stopping leaves fewer than `init_trees`).
 

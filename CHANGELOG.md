@@ -20,6 +20,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `CUDABestSplitFinder`, `CUDADataPartition`, `PrefillMetaBatch`, `CUDATree`,
   and `CUDADenseBinnerCtx` assigns member handles only after `cudaSuccess`
   (#1513).
+- Fixed: `gbm_step` returned the worst number of trees for metrics where a
+  higher value is better, such as `auc`. It now follows the direction of the
+  metric; results for losses do not change. `FalcataIsolationForest.fit` now
+  warns that it ignores `sample_weight`, like `IsolationForest` (#1522).
 - Fixed: labels of rows with `weight == 0` could still affect `regression_l1`,
   `quantile`, `mape`, and distributed/honest `multi_quantile` initial scores
   and renewed leaf outputs on CPU, CUDA, multi-GPU NCCL, and Metal. Weighted

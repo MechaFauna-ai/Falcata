@@ -2947,7 +2947,7 @@ class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
         y : None
             Not used, there for the scikit-learn API.
         sample_weight : array-like of shape = [n_samples] or None, optional (default=None)
-            Checked but not used: every sample counts the same.
+            Checked but not used, with a warning: every sample counts the same.
 
         Returns
         -------
@@ -2966,6 +2966,11 @@ class FalcataIsolationForest(_FalcataOutlierBase, _FalcataModelBase):
         )
         if sample_weight is not None:
             _FalcataCheckSampleWeight(sample_weight, X_val)
+            warnings.warn(
+                "FalcataIsolationForest ignores sample_weight during tree construction.",
+                UserWarning,
+                stacklevel=2,
+            )
         from .isolation import IsolationForest as _NativeIsolationForest  # noqa: PLC0415
 
         impl = _NativeIsolationForest(
