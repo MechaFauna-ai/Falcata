@@ -782,21 +782,37 @@ template<typename _RanIt, typename _Pr, typename _VTRanIt> inline
 static void ParallelSort(_RanIt _First, _RanIt _Last, _Pr _Pred, _VTRanIt*) {
   size_t len = _Last - _First;
   const size_t kMinInnerLen = 1024;
-  int num_threads = OMP_NUM_THREADS();
-  if (len <= kMinInnerLen || num_threads <= 1) {
+  int max_threads = OMP_NUM_THREADS();
+  if (len <= kMinInnerLen || max_threads <= 1) {
     std::sort(_First, _Last, _Pred);
     return;
   }
-  size_t inner_size = (len + num_threads - 1) / num_threads;
+  size_t inner_size = (len + max_threads - 1) / max_threads;
   inner_size = std::max(inner_size, kMinInnerLen);
-  num_threads = static_cast<int>((len + inner_size - 1) / inner_size);
-#pragma omp parallel for num_threads(num_threads) schedule(static, 1)
-  for (int i = 0; i < num_threads; ++i) {
-    size_t left = inner_size*i;
-    size_t right = left + inner_size;
-    right = std::min(right, len);
-    if (right > left) {
-      std::sort(_First + left, _First + right, _Pred);
+  int num_chunks = static_cast<int>((len + inner_size - 1) / inner_size);
+  // Only enter OpenMP when every thread in the full OMP_NUM_THREADS() team has
+  // at least kMinInnerLen elements. Shrinking num_threads(...) causes libgomp to
+  // tear down and re-create pool threads (#752), while waking the full team for
+  // underfilled small sorts (e.g. pairwise AucMuMetric::Eval) adds wakeup
+  // overhead. Executing the same chunk-and-merge serially preserves exact tie
+  // ordering with the parallel path.
+  const bool run_parallel = (len >= static_cast<size_t>(max_threads) * kMinInnerLen);
+  if (run_parallel) {
+#pragma omp parallel for num_threads(max_threads) schedule(static, 1)
+    for (int i = 0; i < num_chunks; ++i) {
+      size_t left = inner_size * i;
+      size_t right = std::min(left + inner_size, len);
+      if (right > left) {
+        std::sort(_First + left, _First + right, _Pred);
+      }
+    }
+  } else {
+    for (int i = 0; i < num_chunks; ++i) {
+      size_t left = inner_size * i;
+      size_t right = std::min(left + inner_size, len);
+      if (right > left) {
+        std::sort(_First + left, _First + right, _Pred);
+      }
     }
   }
   // Buffer for merge.
@@ -806,17 +822,29 @@ static void ParallelSort(_RanIt _First, _RanIt _Last, _Pr _Pred, _VTRanIt*) {
   // Recursive merge
   while (s < len) {
     int loop_size = static_cast<int>((len + s * 2 - 1) / (s * 2));
-    #pragma omp parallel for num_threads(num_threads) schedule(static, 1)
-    for (int i = 0; i < loop_size; ++i) {
-      size_t left = i * 2 * s;
-      size_t mid = left + s;
-      size_t right = mid + s;
-      right = std::min(len, right);
-      if (mid >= right) {
-        continue;
+    if (!run_parallel || loop_size <= 1) {
+      for (int i = 0; i < loop_size; ++i) {
+        size_t left = i * 2 * s;
+        size_t mid = left + s;
+        size_t right = std::min(len, mid + s);
+        if (mid >= right) {
+          continue;
+        }
+        std::copy(_First + left, _First + mid, buf + left);
+        std::merge(buf + left, buf + mid, _First + mid, _First + right, _First + left, _Pred);
       }
-      std::copy(_First + left, _First + mid, buf + left);
-      std::merge(buf + left, buf + mid, _First + mid, _First + right, _First + left, _Pred);
+    } else {
+      #pragma omp parallel for num_threads(max_threads) schedule(static, 1)
+      for (int i = 0; i < loop_size; ++i) {
+        size_t left = i * 2 * s;
+        size_t mid = left + s;
+        size_t right = std::min(len, mid + s);
+        if (mid >= right) {
+          continue;
+        }
+        std::copy(_First + left, _First + mid, buf + left);
+        std::merge(buf + left, buf + mid, _First + mid, _First + right, _First + left, _Pred);
+      }
     }
     s *= 2;
   }

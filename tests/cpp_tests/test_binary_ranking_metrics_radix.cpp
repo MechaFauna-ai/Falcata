@@ -454,17 +454,18 @@ TEST(BinaryRankingMetricsRadix, LargeScale500KSingleAndMultiThread) {
   }
 }
 
-// The radix sort must ask libgomp for the same team as Common::ParallelSort, whose
-// chunks hold at least 1,024 rows; a different team size retires or re-creates pool threads.
+// ComparisonSortTeamSize must never shrink the OpenMP team: it returns 1
+// (serial, no OpenMP region) while underfilled (< 1,024 rows/thread) and the
+// full OMP_NUM_THREADS() team once every thread has >= 1,024 rows (#752).
 TEST(BinaryRankingMetricsRadix, TeamSizeMatchesComparisonSort) {
   using Falcata::binary_metric_detail::ComparisonSortTeamSize;
 #ifdef _OPENMP
   {
     ScopedOmpThreads guard(23);
     EXPECT_EQ(ComparisonSortTeamSize(1024), 1);
-    EXPECT_EQ(ComparisonSortTeamSize(1025), 2);
-    EXPECT_EQ(ComparisonSortTeamSize(8192), 8);
-    EXPECT_EQ(ComparisonSortTeamSize(8193), 9);
+    EXPECT_EQ(ComparisonSortTeamSize(1025), 1);
+    EXPECT_EQ(ComparisonSortTeamSize(8192), 1);
+    EXPECT_EQ(ComparisonSortTeamSize(23 * 1024 - 1), 1);
     EXPECT_EQ(ComparisonSortTeamSize(23 * 1024), 23);
     EXPECT_EQ(ComparisonSortTeamSize(5000000), 23);
   }
@@ -591,4 +592,115 @@ TEST(BinaryRankingMetricsRadix, ConcurrentEvalOnConstMetricIsThreadSafe) {
   ExpectBitIdentical(got_auc_b, ref_auc_b);
   ExpectBitIdentical(got_ap_a, ref_ap_a);
   ExpectBitIdentical(got_ap_b, ref_ap_b);
+}
+
+// Verifies Common::ParallelSort preserves the exact chunk-and-merge element
+// ordering (including tie order, such as order-dependent extreme weights) across
+// both underfilled serial crossover and full-team parallel sizes, and verifies
+// end-to-end Eval parity across serial crossover and full-team thresholds.
+TEST(BinaryRankingMetricsRadix, ParallelSortFullTeamExactOrderAndTiePreservation) {
+  const int max_team = std::max(1, OMP_NUM_THREADS());
+  std::mt19937_64 rng(202611);
+  std::normal_distribution<double> dist(0.0, 1.0);
+
+  // Independent non-overlapping chunk-and-merge reference (matches ParallelSort's
+  // chunk boundaries and std::merge tie semantics without overlapping ranges).
+  auto serial_reference = [](std::vector<data_size_t>* arr,
+                             const std::vector<double>& scores,
+                             int threads) {
+    const size_t len = arr->size();
+    const size_t kMinInnerLen = 1024;
+    auto pred = [&scores](data_size_t a, data_size_t b) { return scores[a] > scores[b]; };
+    if (len <= kMinInnerLen || threads <= 1) {
+      std::sort(arr->begin(), arr->end(), pred);
+      return;
+    }
+    const size_t inner_size = std::max((len + threads - 1) / threads, kMinInnerLen);
+    const int num_chunks = static_cast<int>((len + inner_size - 1) / inner_size);
+    for (int i = 0; i < num_chunks; ++i) {
+      const size_t left = inner_size * i;
+      const size_t right = std::min(left + inner_size, len);
+      if (right > left) {
+        std::sort(arr->begin() + left, arr->begin() + right, pred);
+      }
+    }
+    std::vector<data_size_t> merged(len);
+    for (size_t s = inner_size; s < len; s *= 2) {
+      const int loop_size = static_cast<int>((len + s * 2 - 1) / (s * 2));
+      for (int i = 0; i < loop_size; ++i) {
+        const size_t left = i * 2 * s;
+        const size_t mid = left + s;
+        const size_t right = std::min(len, mid + s);
+        if (mid >= right) {
+          continue;
+        }
+        std::merge(arr->begin() + left, arr->begin() + mid,
+                   arr->begin() + mid, arr->begin() + right,
+                   merged.begin() + left, pred);
+        std::copy(merged.begin() + left, merged.begin() + right, arr->begin() + left);
+      }
+    }
+  };
+
+  for (int threads : {1, std::min(4, max_team), std::min(8, max_team), max_team}) {
+    ScopedOmpThreads guard(threads);
+    for (data_size_t n : {0, 1, 1024, 1025, 2048, 2049, 4000, 4096, 4097, 8191, 10000, 20000, 30000}) {
+      std::vector<double> scores(n);
+      for (data_size_t i = 0; i < n; ++i) {
+        scores[i] = (i % 7 == 0) ? 0.0 : dist(rng);
+      }
+      std::vector<data_size_t> idx(n);
+      std::iota(idx.begin(), idx.end(), 0);
+      std::vector<data_size_t> expected = idx;
+      Common::ParallelSort(idx.begin(), idx.end(),
+                           [&scores](data_size_t a, data_size_t b) { return scores[a] > scores[b]; });
+      serial_reference(&expected, scores, threads);
+      EXPECT_EQ(idx, expected) << "threads=" << threads << " n=" << n;
+    }
+  }
+
+#ifdef _OPENMP
+  // Adversarial order-dependent extreme-weight tie case (4,096 tied scores with
+  // 2^53 weight at row 0): with >= 5 threads, ParallelSort runs its underfilled
+  // serial chunk-and-merge path in 1,024-row chunks, preserving exact tie order
+  // and keeping AUC = 0.5 (skip when the host exposes < 5 threads so we do not
+  // exceed the default OpenMP pool on small LSan CI runners).
+  if (max_team >= 5) {
+    const data_size_t n = 4096;
+    std::vector<double> scores(n, 0.0);
+    std::vector<label_t> labels(n, 1.0f);
+    std::vector<label_t> weights(n, 1.0f);
+    weights[0] = static_cast<label_t>(9007199254740992.0f);  // 2^53
+    for (data_size_t i = 1; i < 1024; ++i) {
+      labels[i] = 0.0f;
+      weights[i] = 4.0f;
+    }
+    ScopedOmpThreads guard(std::min(8, max_team));
+    Metadata metadata;
+    metadata.Init(n, -1, -1);
+    metadata.SetLabel(labels.data(), n);
+    metadata.SetWeights(weights.data(), n);
+    Config config;
+    AUCMetric auc(config);
+    auc.Init(metadata, n);
+    EXPECT_DOUBLE_EQ(auc.Eval(scores.data(), nullptr)[0], 0.5);
+  }
+#endif
+
+  // End-to-end Eval parity across underfilled serial crossover and full-team sizes.
+  {
+    ScopedOmpThreads guard(max_team);
+    for (data_size_t n : {4000, 10000, 16384, 30000}) {
+      std::vector<double> scores(n);
+      std::vector<label_t> labels(n);
+      std::vector<label_t> weights(n);
+      for (data_size_t i = 0; i < n; ++i) {
+        scores[i] = (i % 7 == 0) ? 0.25 : dist(rng);
+        labels[i] = static_cast<label_t>((i * 3) & 1);
+        weights[i] = static_cast<label_t>(1 + (i % 4));
+      }
+      VerifyBothMetricsBitIdentical(scores, labels, nullptr);
+      VerifyBothMetricsBitIdentical(scores, labels, &weights);
+    }
+  }
 }
