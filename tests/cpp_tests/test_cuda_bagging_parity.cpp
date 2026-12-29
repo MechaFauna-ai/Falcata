@@ -7,6 +7,7 @@
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/falcata_plan.h>
 
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <utility>
@@ -14,6 +15,7 @@
 
 #include <Falcata/cuda/cuda_bagging.hpp>
 #include <Falcata/cuda/cuda_row_mult.hpp>
+#include <Falcata/utils/row_mult.hpp>
 
 namespace {
 
@@ -387,4 +389,77 @@ TEST(CUDABagging, BalancedAndQueryBaggingMatchHostReferenceBitForBit) {
   }
 
   EXPECT_EQ(Falcata::FreePinnedHost(pinned_cnt), cudaSuccess);
+}
+
+TEST(CUDABagging, SubsampleAndIter0BaggingUseIndependentDomains) {
+  constexpr Falcata::data_size_t n = 8000;
+  constexpr float sub_frac = 0.5f;
+  constexpr double bag_frac = 0.5;
+  const double expected = static_cast<double>(n) * static_cast<double>(sub_frac) * bag_frac;
+  const double bound = 5.0 * std::sqrt(static_cast<double>(n) * 0.25 * 0.75);
+
+  Falcata::CUDAVector<uint8_t> d_sub(static_cast<size_t>(n));
+  Falcata::CUDAVector<uint8_t> d_eff(static_cast<size_t>(n));
+  Falcata::CUDAVector<Falcata::data_size_t> scratch;
+  Falcata::CUDAVector<Falcata::data_size_t> block_buffer;
+  Falcata::CUDAVector<Falcata::data_size_t> out_indices(static_cast<size_t>(n));
+
+  Falcata::data_size_t* pinned_meta = nullptr;
+  Falcata::AllocatePinnedMappedHost(reinterpret_cast<void**>(&pinned_meta), 2 * sizeof(Falcata::data_size_t),
+                                    __FILE__, __LINE__);
+  Falcata::data_size_t* mapped_meta =
+      static_cast<Falcata::data_size_t*>(Falcata::MappedHostDevicePointer(pinned_meta));
+
+  for (const uint32_t seed : {0u, 3u, 42u}) {
+    for (const int iter : {0, 2}) {
+      const uint32_t stream_id = static_cast<uint32_t>(iter);
+      std::vector<uint8_t> cpu_sub(static_cast<size_t>(n));
+      Falcata::FillRowMultSubsampleCPU(cpu_sub.data(), n, sub_frac, seed, stream_id);
+      Falcata::CUDAGenerateRowMultSubsample(d_sub.RawData(), n, sub_frac, seed, stream_id, nullptr);
+      ASSERT_EQ(d_sub.ToHost(), cpu_sub) << "CPU/CUDA Subsample parity failed for seed=" << seed << " stream=" << stream_id;
+
+      std::vector<uint8_t> ref_eff(static_cast<size_t>(n), 0u);
+      std::vector<Falcata::data_size_t> ref_indices(static_cast<size_t>(n));
+      Falcata::data_size_t left = 0;
+      Falcata::data_size_t right = n;
+      Falcata::data_size_t ref_first = 0;
+      for (Falcata::data_size_t i = 0; i < n; ++i) {
+        if (cpu_sub[static_cast<size_t>(i)] > 0u &&
+            HostBagKeep(i, static_cast<float>(bag_frac), iter, seed, /*domain=*/0u)) {
+          ref_eff[static_cast<size_t>(i)] = 1u;
+          if (left == 0) ref_first = i;
+          ref_indices[static_cast<size_t>(left++)] = i;
+        } else {
+          ref_indices[static_cast<size_t>(--right)] = i;
+        }
+      }
+
+      Falcata::data_size_t first_active = -1;
+      const Falcata::data_size_t got_cnt = Falcata::CUDACompactRowMultWithBagging(
+          d_sub.RawDataReadOnly(), n, bag_frac, iter, static_cast<int>(seed), d_eff.RawData(),
+          &scratch, &block_buffer, out_indices.RawData(), pinned_meta, mapped_meta, &first_active);
+      ASSERT_EQ(got_cnt, left) << "seed=" << seed << " iter=" << iter;
+      ASSERT_EQ(first_active, ref_first) << "seed=" << seed << " iter=" << iter;
+      ASSERT_EQ(d_eff.ToHost(), ref_eff) << "seed=" << seed << " iter=" << iter;
+      ASSERT_EQ(out_indices.ToHost(), ref_indices) << "seed=" << seed << " iter=" << iter;
+      EXPECT_LT(std::fabs(static_cast<double>(got_cnt) - expected), bound)
+          << "seed=" << seed << " iter=" << iter << " got=" << got_cnt << " expected=" << expected;
+    }
+  }
+
+  // Subsample(1.0) composed with iter-0 bagging must match plain (nullptr) bagging bit-for-bit.
+  Falcata::CUDAGenerateRowMultSubsample(d_sub.RawData(), n, 1.0f, /*seed=*/7u, /*stream_id=*/0u, nullptr);
+  Falcata::CUDAVector<uint8_t> d_eff_plain(static_cast<size_t>(n));
+  Falcata::CUDAVector<Falcata::data_size_t> out_plain(static_cast<size_t>(n));
+  const Falcata::data_size_t cnt_sub1 = Falcata::CUDACompactRowMultWithBagging(
+      d_sub.RawDataReadOnly(), n, bag_frac, /*iter=*/0, /*seed=*/7, d_eff.RawData(),
+      &scratch, &block_buffer, out_indices.RawData(), pinned_meta, mapped_meta, nullptr);
+  const Falcata::data_size_t cnt_plain = Falcata::CUDACompactRowMultWithBagging(
+      nullptr, n, bag_frac, /*iter=*/0, /*seed=*/7, d_eff_plain.RawData(),
+      &scratch, &block_buffer, out_plain.RawData(), pinned_meta, mapped_meta, nullptr);
+  ASSERT_EQ(cnt_sub1, cnt_plain);
+  ASSERT_EQ(d_eff.ToHost(), d_eff_plain.ToHost());
+  ASSERT_EQ(out_indices.ToHost(), out_plain.ToHost());
+
+  EXPECT_EQ(Falcata::FreePinnedHost(pinned_meta), cudaSuccess);
 }
