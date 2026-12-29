@@ -363,6 +363,17 @@ class EraObjective : public ObjectiveFunction {
   /*! \brief Enough valid eras for this objective */
   bool CanTrain() const { return num_valid_eras_ >= ((mode_ == Mode::kEraSharpe) ? 2 : 1); }
 
+  int32_t num_eras() const { return num_eras_; }
+  int32_t num_valid_eras() const { return num_valid_eras_; }
+  double total_valid_weight() const { return total_valid_weight_; }
+  const std::vector<data_size_t>& era_offsets() const { return era_offsets_; }
+  const std::vector<data_size_t>& era_rows() const { return era_rows_; }
+  const std::vector<double>& era_wsum() const { return era_wsum_; }
+  const std::vector<uint8_t>& era_valid() const { return era_valid_; }
+  const std::vector<data_size_t>& era_ref_row() const { return era_ref_row_; }
+  const std::vector<double>& y_hat() const { return y_hat_; }
+  const std::vector<label_t>& masked_weights() const { return masked_weights_; }
+
   void GetGradients(const double* score, score_t* gradients, score_t* hessians) const override {
     if (num_target_ > 1) {
       for (int k = 0; k < num_target_; ++k) {
@@ -503,7 +514,8 @@ class EraObjective : public ObjectiveFunction {
     out_params->assign(static_cast<size_t>(num_eras_) * 4, 0.0);
     std::vector<double> era_r(static_cast<size_t>(num_eras_), 0.0);
     std::vector<double> era_inv_sstd(static_cast<size_t>(num_eras_), 0.0);
-    double sum_r = 0.0;
+    double r_ref = 0.0;
+    bool has_r_ref = false;
 
     for (int32_t e = 0; e < num_eras_; ++e) {
       if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
@@ -515,7 +527,10 @@ class EraObjective : public ObjectiveFunction {
       if (r_e < -1.0) r_e = -1.0;
       era_r[static_cast<size_t>(e)] = r_e;
       era_inv_sstd[static_cast<size_t>(e)] = inv_sstd;
-      sum_r += r_e;
+      if (!has_r_ref) {
+        r_ref = r_e;
+        has_r_ref = true;
+      }
     }
 
     std::vector<double> era_u(static_cast<size_t>(num_eras_), 0.0);
@@ -524,7 +539,13 @@ class EraObjective : public ObjectiveFunction {
         if (era_valid_[static_cast<size_t>(e)] != 0u) era_u[static_cast<size_t>(e)] = 1.0;
       }
     } else {
-      const double mu_r = sum_r / static_cast<double>(num_valid_eras_);
+      // Shift by r_ref so identical per-era correlations give exact mu_r == r_ref and zero residual.
+      double sum_dr_ref = 0.0;
+      for (int32_t e = 0; e < num_eras_; ++e) {
+        if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
+        sum_dr_ref += era_r[static_cast<size_t>(e)] - r_ref;
+      }
+      const double mu_r = r_ref + sum_dr_ref / static_cast<double>(num_valid_eras_);
       double var_r = 0.0;
       for (int32_t e = 0; e < num_eras_; ++e) {
         if (era_valid_[static_cast<size_t>(e)] == 0u) continue;
@@ -545,9 +566,15 @@ class EraObjective : public ObjectiveFunction {
         era_u[static_cast<size_t>(e)] = clamped_u;
         sum_u += clamped_u;
       }
-      const double norm_u = (sum_u > 0.0) ? (static_cast<double>(num_valid_eras_) / sum_u) : 1.0;
-      for (int32_t e = 0; e < num_eras_; ++e) {
-        if (era_valid_[static_cast<size_t>(e)] != 0u) era_u[static_cast<size_t>(e)] *= norm_u;
+      if (sum_u > 0.0) {
+        const double norm_u = static_cast<double>(num_valid_eras_) / sum_u;
+        for (int32_t e = 0; e < num_eras_; ++e) {
+          if (era_valid_[static_cast<size_t>(e)] != 0u) era_u[static_cast<size_t>(e)] *= norm_u;
+        }
+      } else {
+        for (int32_t e = 0; e < num_eras_; ++e) {
+          if (era_valid_[static_cast<size_t>(e)] != 0u) era_u[static_cast<size_t>(e)] = 1.0;
+        }
       }
     }
 
