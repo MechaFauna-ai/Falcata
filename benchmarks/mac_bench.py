@@ -41,6 +41,8 @@ import subprocess
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from importlib import metadata
 from pathlib import Path
 
 ROOT = Path(os.environ.get("FALCATA_MAC_BENCH_ROOT", "~/Development/falcata-mac-bench")).expanduser()
@@ -68,6 +70,10 @@ LONG_RUN_S = 600  # seed 1 only above this
 
 ENVS = {
     "xgboost-metal": ["xgboost-metal==0.1.0"],
+    # newer than the protocol's pin, and published on GitHub only
+    "xgboost-metal-0.1.5": [
+        "https://github.com/tabulai/xgboost-metal/releases/download/v0.1.5/xgboost_metal-0.1.5-py3-none-macosx_14_0_arm64.whl"
+    ],
     "xgboost": ["xgboost==3.5.0"],
     "lightgbm": ["lightgbm==4.7.0"],
     "catboost": ["catboost==1.2.10"],
@@ -78,6 +84,7 @@ SKLEARN_PIN = "scikit-learn==1.10.0"
 #: arm -> environment
 ARMS = {
     "xgboost-metal": "xgboost-metal",
+    "xgboost-metal-0.1.5": "xgboost-metal-0.1.5",
     "xgboost-depthwise": "xgboost",
     "xgboost-lossguide": "xgboost",
     "lightgbm": "lightgbm",
@@ -126,7 +133,7 @@ class _XGBoost:
         import xgboost
 
         self.lib = xgboost
-        metal = arm == "xgboost-metal"
+        metal = arm.startswith("xgboost-metal")
         self.params = {
             "device": "metal" if metal else "cpu",
             "tree_method": "hist",
@@ -144,6 +151,11 @@ class _XGBoost:
                 "regression": "reg:squarederror",
             }[task],
         }
+        self.metrics = {
+            "binary": ["auc", "aucpr", "logloss"],
+            "multiclass": ["mlogloss", "merror"],
+            "regression": ["rmse"],
+        }[task]
         if arm == "xgboost-lossguide":
             self.params["max_leaves"] = cfg["leaves"]
         if task == "multiclass":
@@ -151,7 +163,8 @@ class _XGBoost:
         if not metal:
             self.params["nthread"] = threads
         self.threads = {} if metal else {"nthread": threads}
-        self.version = xgboost.__version__
+        # from 0.1.1 on, xgboost-metal's __version__ is that of the XGBoost it follows
+        self.version = metadata.version("xgboost-metal") if metal else xgboost.__version__
         self.extra = {"build_info": xgboost.build_info()}
 
     def construct(self, x, y):
@@ -162,6 +175,12 @@ class _XGBoost:
 
     def predict(self, model, x):
         return model.predict(self.lib.DMatrix(x, **self.threads))
+
+    def own_metrics(self, model, x, y):
+        """Score with the library's own (for xgboost-metal: GPU) metrics, to cross-check them with scikit-learn."""
+        model.set_param([("eval_metric", m) for m in self.metrics])
+        text = model.eval_set([(self.lib.DMatrix(x, label=y, **self.threads), "test")])
+        return {k: float(v) for k, v in re.findall(r"test-(\w+):(\S+)", text)}
 
     def resolved(self, model):
         return json.loads(model.save_config())
@@ -334,7 +353,11 @@ def _quality(task, y, p):
     if not np.isfinite(p).all():
         raise ValueError("predictions are not finite")
     if task == "binary":
-        return {"auc": metrics.roc_auc_score(y, p), "pr_auc": metrics.average_precision_score(y, p)}
+        return {
+            "auc": metrics.roc_auc_score(y, p),
+            "pr_auc": metrics.average_precision_score(y, p),
+            "logloss": metrics.log_loss(y, p.astype(np.float64)),
+        }
     if task == "multiclass":
         p = p.astype(np.float64)
         p /= p.sum(axis=1, keepdims=True)
@@ -350,7 +373,10 @@ def run_cell(args):
     import numpy as np
 
     task, cfg = DATASETS[args.dataset], SETTINGS[args.setting]
-    rec = {"python": platform.python_version()}
+    rec = {
+        "python": f"{platform.python_version()} ({platform.python_compiler()})",
+        "packages": {d.metadata["Name"]: d.version for d in metadata.distributions()},
+    }
     try:
         lib = ADAPTERS[args.arm.split("-")[0]](args.arm, task, cfg, args.seed, args.threads)
         rec.update(version=lib.version, params=lib.params, **lib.extra)
@@ -378,6 +404,11 @@ def run_cell(args):
         rec["quality"] = _quality(task, y_te, pred)
         rec["resolved"] = lib.resolved(model)
         rec["shape"] = lib.shape(model)
+        if hasattr(lib, "own_metrics"):
+            try:
+                rec["own_metrics"] = lib.own_metrics(model, x_te, y_te)
+            except Exception as exc:  # noqa: BLE001 - must not spoil a good timing
+                rec["own_metrics_error"] = str(exc)[:1000]
         rec["status"] = "ok"
     except Exception as exc:  # noqa: BLE001 - a failure is a result
         rec.update(
@@ -400,6 +431,8 @@ def machine():
         },
         "gpu_cores": gpu[0].get("sppci_cores"),
         "memory_gb": int(_out("sysctl", "-n", "hw.memsize")) // 2**30,
+        "kernel": platform.release(),
+        "runner_commit": _out("git", "-C", str(Path(__file__).resolve().parent), "describe", "--always", "--dirty"),
         "macos": f"{_out('sw_vers', '-productVersion')} ({_out('sw_vers', '-buildVersion')})",
     }
 
@@ -468,7 +501,9 @@ def plan(datasets, settings, arms, threads, seeds):
                         continue
                     if arm == "sklearn-rf" and ds not in RF_DATASETS:
                         continue
-                    group += [(ds, setting, arm, t, seed) for t in ([0] if arm == "xgboost-metal" else threads)]
+                    group += [
+                        (ds, setting, arm, t, seed) for t in ([0] if arm.startswith("xgboost-metal") else threads)
+                    ]
                 shift = (seed - 1) * len(group) // len(SEEDS) if group else 0
                 cells += group[shift:] + group[:shift]
     return cells
@@ -556,17 +591,23 @@ def setup(_args):
 
 def verify(args):
     """Hash the cached arrays, and compare them with the store's catalog."""
-    catalog = Path(args.catalog).read_text().lower() if args.catalog else None
+    catalog = None
+    if args.catalog:
+        rows = re.findall(r"`gbm-bench/cache/([^`]+)`.*`([0-9a-f]{64})`", Path(args.catalog).read_text())
+        catalog = dict(rows)
     result, bad = _sha_manifest(), False
-    for ds in args.datasets:
-        result[ds] = {}
-        for path in sorted((CACHE / ds).glob("*.npy")):
-            with path.open("rb") as fh:
-                sha = hashlib.file_digest(fh, "sha256").hexdigest()
-            result[ds][path.name] = sha
-            state = "not compared" if catalog is None else "ok" if sha in catalog else "NOT IN CATALOG"
-            bad |= state == "NOT IN CATALOG"
-            print(f"{ds}/{path.name} {sha} {state}", flush=True)
+    files = [(ds, f"{n}.npy") for ds in args.datasets for n in ("X_train", "y_train", "X_test", "y_test")]
+
+    def digest(item):
+        with (CACHE / item[0] / item[1]).open("rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
+
+    with ThreadPoolExecutor(4) as pool:
+        for (ds, name), sha in zip(files, pool.map(digest, files), strict=True):
+            result.setdefault(ds, {})[name] = sha
+            state = "not compared" if catalog is None else "ok" if catalog.get(f"{ds}/{name}") == sha else "MISMATCH"
+            bad |= state == "MISMATCH"
+            print(f"{ds}/{name} {sha} {state}", flush=True)
     (CACHE / "SHA256.json").write_text(json.dumps(result, indent=1))
     sys.exit(1 if bad else 0)
 
