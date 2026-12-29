@@ -726,7 +726,7 @@ CUDAEnsembleTrainer::CUDAEnsembleTrainer(const Dataset* train_data, const std::s
 CUDAEnsembleTrainer::~CUDAEnsembleTrainer() {
   // Never throw from a destructor: stack unwinding after an earlier CUDA error must not terminate.
   (void)cudaSetDevice(gpu_device_id_);
-  (void)cudaDeviceSynchronize();
+  (void)SynchronizeCUDADeviceNoThrow();
   for (auto& staging : slot_score_staging_) {
     staging.Release();
   }

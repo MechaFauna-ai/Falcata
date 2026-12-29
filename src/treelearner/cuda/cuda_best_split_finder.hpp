@@ -696,6 +696,13 @@ class CUDABestSplitFinder {
   int num_tasks() const { return num_tasks_; }
 
   cudaStream_t find_stream() const { return cuda_streams_[0]; }
+  /*! \brief cuda_plan key device_level_graph: temporarily redirect find_stream (cuda_streams_[0]) to a
+   *  non-blocking capture stream during CUDA graph recording; returns the replaced stream */
+  cudaStream_t ExchangeFindStream(cudaStream_t stream) {
+    cudaStream_t old = cuda_streams_[0];
+    cuda_streams_[0] = stream;
+    return old;
+  }
   void QuarantinePinnedLeafBestSplitsNoThrow() noexcept {
     pinned_leaf_best_split_info_ = nullptr;
     pinned_leaf_best_split_info_device_ = nullptr;

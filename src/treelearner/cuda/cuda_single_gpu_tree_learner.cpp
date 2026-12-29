@@ -128,6 +128,14 @@ CUDASingleGPUTreeLearner::~CUDASingleGPUTreeLearner() {
   if (bynode_stream_ != nullptr) {
     cudaStreamDestroy(bynode_stream_);
   }
+  if (device_level_capture_tree_stream_ != nullptr) {
+    CUDA_CLEANUP_NOTHROW(cudaStreamDestroy(device_level_capture_tree_stream_));
+    device_level_capture_tree_stream_ = nullptr;
+  }
+  if (device_level_capture_stream_ != nullptr) {
+    CUDA_CLEANUP_NOTHROW(cudaStreamDestroy(device_level_capture_stream_));
+    device_level_capture_stream_ = nullptr;
+  }
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
   if (cuda_tree_stream_ != nullptr) {
     cudaStreamDestroy(cuda_tree_stream_);
@@ -1714,7 +1722,7 @@ void CUDASingleGPUTreeLearner::BuildCompactColumnView() {
       num_data,
       gather_src_is_4bit);
   if (gather_stream == nullptr) {
-    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+    SynchronizeCUDADevice(__FILE__, __LINE__);
   }
 
   // Update CUDAColumnData's data_by_column_ pointers to slots in compact buffer.
@@ -1857,7 +1865,7 @@ void CUDASingleGPUTreeLearner::EnsureClassicColumnView() {
       num_compact_cols,
       num_data,
       compact_gather_src_is_4bit_);
-  CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+  SynchronizeCUDADevice(__FILE__, __LINE__);
   col_data->SetCompactColumnView(orig_column_to_compact_slot_,
                                  compact_column_buffer_.RawData(),
                                  static_cast<size_t>(num_data));
@@ -4929,6 +4937,15 @@ int CUDASingleGPUTreeLearner::TrainLevelWisePrefixOneSync(CUDATree* tree) {
 
 #ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
 
+void CUDASingleGPUTreeLearner::EnsureDeviceLevelCaptureStreams() {
+  if (device_level_capture_stream_ == nullptr) {
+    device_level_capture_stream_ = CUDACreateStreamWithFlagsOrFatal(cudaStreamNonBlocking, __FILE__, __LINE__);
+  }
+  if (device_level_capture_tree_stream_ == nullptr) {
+    device_level_capture_tree_stream_ = CUDACreateStreamWithFlagsOrFatal(cudaStreamNonBlocking, __FILE__, __LINE__);
+  }
+}
+
 void CUDASingleGPUTreeLearner::ReleaseDeviceLevelGraphs() {
   // ResetConfig / ResetTrainingData can replace every pointer and static feature table captured by the prefix.
   device_level_graphs_.clear();
@@ -6316,22 +6333,43 @@ bool CUDASingleGPUTreeLearner::LaunchDeviceLevelGraph(CUDATree* tree, const CUDA
     selective_graph_candidates_.push_back(std::move(key));
     return false;
   }
-  // Capture this tree's enqueue (its host halves run now; the graph runs right after).
+  // Capture this tree's enqueue on dedicated non-blocking streams with thread-local capture mode so
+  // sibling threads submitting work to the legacy default stream 0 never trigger
+  // cudaErrorStreamCaptureImplicit ("operation would make the legacy stream depend on a capturing
+  // blocking stream", #1534). The instantiated graph is uploaded and launched on find_stream below.
+  EnsureDeviceLevelCaptureStreams();
   std::unique_ptr<DeviceLevelGraph> graph(new DeviceLevelGraph());
   graph->key = key;
-  CUDASUCCESS_OR_FATAL(cudaStreamBeginCapture(find_stream, cudaStreamCaptureModeThreadLocal));
-  try {
-    EnqueueDeviceLevels(tree, cfg, num_levels, inline_all_map, final_map_only, body, skip_final_leaf_map);
-  } catch (...) {
-    // End even an invalidated capture before the next tree can use these streams.
-    cudaGraph_t abandoned = nullptr;
-    cudaStreamEndCapture(find_stream, &abandoned);
-    if (abandoned != nullptr) {
-      cudaGraphDestroy(abandoned);
+  {
+    cudaStream_t capture_stream = device_level_capture_stream_;
+    cudaStream_t capture_tree_stream = device_level_capture_tree_stream_;
+    cudaStream_t saved_find_stream = cuda_best_split_finder_->ExchangeFindStream(capture_stream);
+    cudaStream_t saved_tree_stream = tree->ExchangeTreeStream(capture_tree_stream);
+    struct RestoreCaptureStreams {
+      CUDABestSplitFinder* finder;
+      CUDATree* tree_ptr;
+      cudaStream_t find;
+      cudaStream_t tree_s;
+      ~RestoreCaptureStreams() {
+        finder->ExchangeFindStream(find);
+        tree_ptr->ExchangeTreeStream(tree_s);
+      }
+    } restore_capture{cuda_best_split_finder_.get(), tree, saved_find_stream, saved_tree_stream};
+    ScopedCUDAGraphCaptureLock capture_lock(gpu_device_id_);
+    CUDASUCCESS_OR_FATAL(cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeThreadLocal));
+    try {
+      EnqueueDeviceLevels(tree, cfg, num_levels, inline_all_map, final_map_only, body, skip_final_leaf_map);
+    } catch (...) {
+      // End even an invalidated capture before the next tree can use these streams.
+      cudaGraph_t abandoned = nullptr;
+      (void)cudaStreamEndCapture(capture_stream, &abandoned);
+      if (abandoned != nullptr) {
+        (void)cudaGraphDestroy(abandoned);
+      }
+      throw;
     }
-    throw;
+    CUDASUCCESS_OR_FATAL(cudaStreamEndCapture(capture_stream, &graph->graph));
   }
-  CUDASUCCESS_OR_FATAL(cudaStreamEndCapture(find_stream, &graph->graph));
   if (FalcataDebug().diag && cfg.whole_tree && inline_all_map && !skip_final_leaf_map) {
     // Validate the actual captured memset extent and FULL-completion edges, including with PDL enabled.
     // Graph support already requires CUDA>=12.4, including the edge-data query API (no lossy legacy query).
@@ -7800,7 +7838,7 @@ bool CUDASingleGPUTreeLearner::SelectiveR3ShadowCompare(const int path) {
 
 void CUDASingleGPUTreeLearner::SelectiveR3ShadowTreeEnd() {
   if (FalcataDebug().r3shadow && !r3_levels_.empty()) {
-    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+    SynchronizeCUDADevice(__FILE__, __LINE__);
     const auto elapsed_us = [this](const int a, const int b) {
       float ms = 0.0f;
       CUDASUCCESS_OR_FATAL(cudaEventElapsedTime(&ms, r3_events_[a], r3_events_[b]));
@@ -8579,20 +8617,33 @@ bool CUDASingleGPUTreeLearner::LaunchSelectiveR3BodyGraph(const CUDADeviceLevelC
     selective_graph_candidates_.push_back(std::move(key));
     return false;
   }
+  EnsureDeviceLevelCaptureStreams();
   std::unique_ptr<DeviceLevelGraph> graph(new DeviceLevelGraph());
   graph->key = key;
-  CUDASUCCESS_OR_FATAL(cudaStreamBeginCapture(find_stream, cudaStreamCaptureModeThreadLocal));
-  try {
-    EnqueueSelectiveR3Body(dl_cfg, r3_cfg, body_levels);
-  } catch (...) {
-    cudaGraph_t abandoned = nullptr;
-    cudaStreamEndCapture(find_stream, &abandoned);
-    if (abandoned != nullptr) {
-      cudaGraphDestroy(abandoned);
+  {
+    cudaStream_t capture_stream = device_level_capture_stream_;
+    cudaStream_t saved_find_stream = cuda_best_split_finder_->ExchangeFindStream(capture_stream);
+    struct RestoreCaptureStream {
+      CUDABestSplitFinder* finder;
+      cudaStream_t find;
+      ~RestoreCaptureStream() {
+        finder->ExchangeFindStream(find);
+      }
+    } restore_capture{cuda_best_split_finder_.get(), saved_find_stream};
+    ScopedCUDAGraphCaptureLock capture_lock(gpu_device_id_);
+    CUDASUCCESS_OR_FATAL(cudaStreamBeginCapture(capture_stream, cudaStreamCaptureModeThreadLocal));
+    try {
+      EnqueueSelectiveR3Body(dl_cfg, r3_cfg, body_levels);
+    } catch (...) {
+      cudaGraph_t abandoned = nullptr;
+      (void)cudaStreamEndCapture(capture_stream, &abandoned);
+      if (abandoned != nullptr) {
+        (void)cudaGraphDestroy(abandoned);
+      }
+      throw;
     }
-    throw;
+    CUDASUCCESS_OR_FATAL(cudaStreamEndCapture(capture_stream, &graph->graph));
   }
-  CUDASUCCESS_OR_FATAL(cudaStreamEndCapture(find_stream, &graph->graph));
   CUDASUCCESS_OR_FATAL(cudaGraphInstantiate(&graph->exec, graph->graph, 0));
   CUDASUCCESS_OR_FATAL(cudaGraphUpload(graph->exec, find_stream));
   CUDASUCCESS_OR_FATAL(cudaGraphLaunch(graph->exec, find_stream));

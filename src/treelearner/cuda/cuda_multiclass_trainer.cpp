@@ -66,7 +66,7 @@ CUDAMulticlassTrainer::~CUDAMulticlassTrainer() {
       }
     }
     if (on_target_device) {
-      (void)cudaDeviceSynchronize();
+      (void)SynchronizeCUDADeviceNoThrow();
     }
     for (auto& staging : slot_score_staging_) {
       staging.Release();

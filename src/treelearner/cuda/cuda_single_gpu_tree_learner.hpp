@@ -967,6 +967,9 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   void MaybeInjectTreeFailure(int num_leaves);
   // ResetConfig / ResetTrainingData: drop the cached device level graphs and the per-learner device level decisions
   void ReleaseDeviceLevelGraphs();
+  // Lazily create dedicated cudaStreamNonBlocking streams used exclusively for CUDA graph capture
+  // so concurrent threads submitting work on legacy stream 0 never hit cudaErrorStreamCaptureImplicit (#1534).
+  void EnsureDeviceLevelCaptureStreams();
   // ---- cuda_plan key device_levels (cuda_device_levels.hpp) ----
   /*! \brief cuda_plan key device_tree (with device_levels): the complete device tree runs for this config, i.e. its
    *  depth bound holds (positive max_depth and 2^max_depth <= num_leaves + 1) */
@@ -1856,6 +1859,11 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   cudaEvent_t bynode_fork_event_ = nullptr;
   cudaEvent_t bynode_join_event_ = nullptr;
   bool bynode_join_pending_ = false;
+  // dedicated non-blocking streams for device_level_graph capture (#1534): graphs are captured on
+  // these streams (so sibling threads on legacy stream 0 never depend on a capturing blocking stream)
+  // and launched on find_stream.
+  cudaStream_t device_level_capture_stream_ = nullptr;
+  cudaStream_t device_level_capture_tree_stream_ = nullptr;
 #endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
   std::vector<SelectiveApplied> sel_applied_;
   std::vector<SelectiveFrontier> sel_frontier_;

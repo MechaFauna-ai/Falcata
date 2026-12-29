@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/objective_function.h>
 #include <Falcata/tree.h>
 #include <Falcata/utils/log.h>
@@ -491,7 +492,7 @@ double FilGpuModel::BenchmarkDeviceKernelMs(const float* host_data,
                     num_features_, constant_bias_, 1.0 / average_divisor_, sigmoid_scale_,
                     kernel_raw, d_out_);
   }
-  CudaCheck(cudaDeviceSynchronize(), "warmup sync");
+  CudaCheck(Falcata::SynchronizeCUDADeviceNoThrow(), "warmup sync");
 
   cudaEvent_t ev0, ev1;
   cudaEventCreate(&ev0);

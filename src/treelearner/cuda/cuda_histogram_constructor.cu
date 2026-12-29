@@ -1053,7 +1053,7 @@ void LaunchTransposeToColMajorNibbleKernel(
   CUDATransposeToColMajorNibbleKernel<<<grid_dim, block_dim>>>(
     src_data, colmajor_data, col_src_nib_base, col_src_stride_nib,
     num_columns, num_data, num_data_pad);
-  CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+  SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 
 void LaunchFillCompactCodecKernel(
