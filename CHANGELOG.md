@@ -239,6 +239,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - Fixed: on CUDA, resetting `max_cat_to_onehot` during training had no effect.
 - Fixed: a multiclass `DiverseEnsemble` with random forests next to other families raised
   an error in `fit`. `merge_boosters` has the option `forest_shares_as_margins`.
+- Fixed (**predictions change**): a multiclass `DiverseEnsemble` of random forests only
+  fitted its weights and out-of-fold metric for a softmax, but predicted normalized
+  class shares. It now fits both formulas, and scores and predicts with the one that is
+  better out of fold (`multiclass_output_`). Saved models predict as before (#1413).
 - Faster CPU training with `tree_mode="vector_leaf"`, with byte-identical models.
 - New `oob_early_stopping_window`: stop training on the rows bagging leaves out,
   without a validation set; `multi_regression` and `multi_label` stop each target

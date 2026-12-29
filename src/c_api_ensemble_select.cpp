@@ -216,6 +216,62 @@ int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
   API_END();
 }
 
+int FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx(
+    const double* X,
+    const double* y,
+    const double* sample_weight,
+    const uint8_t* fold_ids,
+    int64_t n_rows,
+    int n_models,
+    int n_classes,
+    int simplex,
+    const double* alphas,
+    int num_alphas,
+    int fit_intercept,
+    int calibrate_temperature,
+    double min_temperature,
+    double max_temperature,
+    double min_rel_improve,
+    int max_iter,
+    double tol,
+    int num_threads,
+    int forest_shares,
+    double min_rel_softmax_gain,
+    double* out_weights,
+    double* out_class_intercepts,
+    double* out_best_alpha,
+    double* out_cv_loss,
+    double* out_temperature,
+    int* out_temp_applied,
+    int* out_class_shares) {
+  API_BEGIN();
+  if (forest_shares != 0) {
+    if (out_class_shares == nullptr) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx: out_class_shares must not be null with forest_shares.");
+    }
+    if (!std::isfinite(min_rel_softmax_gain) || !(min_rel_softmax_gain < 1.0)) {
+      Log::Fatal("FLC_SelectMulticlassEnsembleWeightsCVCalibratedEx: min_rel_softmax_gain (%g) must be finite and below 1.",
+                 min_rel_softmax_gain);
+    }
+    Falcata::SelectMulticlassForestWeightsCV(
+        X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+        alphas, num_alphas, fit_intercept != 0, calibrate_temperature != 0,
+        min_temperature, max_temperature, min_rel_improve,
+        (min_rel_softmax_gain < 0.0) ? 0.005 : min_rel_softmax_gain, max_iter, tol, num_threads,
+        out_weights, out_class_intercepts, out_best_alpha, out_cv_loss,
+        out_temperature, out_temp_applied, out_class_shares);
+  } else {
+    Falcata::SelectMulticlassEnsembleWeightsCVCalibrated(
+        X, y, sample_weight, fold_ids, n_rows, n_models, n_classes, simplex != 0,
+        alphas, num_alphas, fit_intercept != 0, calibrate_temperature != 0,
+        min_temperature, max_temperature, min_rel_improve, max_iter, tol, num_threads,
+        out_weights, out_class_intercepts, out_best_alpha, out_cv_loss,
+        out_temperature, out_temp_applied);
+    if (out_class_shares != nullptr) *out_class_shares = 0;
+  }
+  API_END();
+}
+
 int FLC_RFFKernelFitCV(
     const float* X,
     int64_t n_rows,
