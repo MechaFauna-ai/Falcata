@@ -2802,6 +2802,17 @@ class _InnerPredictor:
         _safe_call(_LIB.FLC_BoosterGetAverageOutput(self._handle, ctypes.byref(out_avg)))
         return out_avg.value != 0
 
+    def _normalize_init_score(self, init_score: np.ndarray) -> None:
+        """Normalize raw scores in place for continuation into a summing booster."""
+        if init_score.size > 0 and self._handle is not None:
+            _safe_call(
+                _LIB.FLC_BoosterNormalizeInitScore(
+                    self._handle,
+                    init_score.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    ctypes.c_int64(init_score.size),
+                )
+            )
+
     @property
     def has_cat_ctr_pool(self) -> bool:
         """Return True if this predictor has an embedded CatBoost CTR pool."""
@@ -3210,14 +3221,8 @@ class Dataset:
                 data_has_header=data_has_header,
             )
             init_score = np.ascontiguousarray(init_score.ravel(), dtype=np.float64)
-            if init_score.size > 0:
-                _safe_call(
-                    _LIB.FLC_BoosterNormalizeInitScore(
-                        predictor._handle,
-                        init_score.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                        ctypes.c_int64(init_score.size),
-                    )
-                )
+            if init_score.size > 0 and isinstance(predictor, _InnerPredictor):
+                predictor._normalize_init_score(init_score)
             if used_indices is not None:
                 assert not self._need_slice
                 if isinstance(data, (str, Path)):
