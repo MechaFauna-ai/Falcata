@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -493,6 +494,9 @@ std::unique_ptr<Dataset> CreateFromPlinkBedImpl(
     if (!ReadLinesTokens(bim_path, &variant_names, 1, false)) {
       Log::Fatal("FLC_DatasetCreateFromPlinkBed: failed to open bim file: %s", bim_path);
     }
+    if (variant_names.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkBed: bim variant count exceeds int32 max.");
+    }
     if (n_variants <= 0) {
       n_variants = static_cast<int32_t>(variant_names.size());
     }
@@ -504,6 +508,9 @@ std::unique_ptr<Dataset> CreateFromPlinkBedImpl(
                          load_fam_label ? &fam_pheno : nullptr, load_fam_label ? 5 : -1)) {
       Log::Fatal("FLC_DatasetCreateFromPlinkBed: failed to open fam file: %s", fam_path);
     }
+    if (fam_ids.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkBed: fam sample count exceeds int32 max.");
+    }
     if (n_samples <= 0) {
       n_samples = static_cast<int32_t>(fam_ids.size());
     }
@@ -513,38 +520,52 @@ std::unique_ptr<Dataset> CreateFromPlinkBedImpl(
   if (!fin.is_open()) {
     Log::Fatal("FLC_DatasetCreateFromPlinkBed: failed to open bed file: %s", bed_path);
   }
-  const std::streamsize file_size = fin.tellg();
-  if (file_size < 3) {
+  const std::streamoff raw_file_size = fin.tellg();
+  if (raw_file_size < 3) {
     Log::Fatal("FLC_DatasetCreateFromPlinkBed: truncated bed file (< 3 bytes): %s", bed_path);
   }
   fin.seekg(0, std::ios::beg);
   uint8_t hdr[3] = {0, 0, 0};
   fin.read(reinterpret_cast<char*>(hdr), 3);
+  if (!fin) {
+    Log::Fatal("FLC_DatasetCreateFromPlinkBed: failed to read bed header: %s", bed_path);
+  }
   if (hdr[0] != 0x6Cu || hdr[1] != 0x1Bu || (hdr[2] != 0x01u && hdr[2] != 0x00u)) {
     Log::Fatal("FLC_DatasetCreateFromPlinkBed: invalid PLINK .bed magic/mode bytes in %s", bed_path);
   }
   const bool snp_major = (hdr[2] == 0x01u);
-  const size_t payload_bytes = static_cast<size_t>(file_size - 3);
+  const uint64_t payload_bytes = static_cast<uint64_t>(raw_file_size - 3);
 
   if (snp_major) {
     if (n_samples <= 0) {
       Log::Fatal("FLC_DatasetCreateFromPlinkBed: n_samples must be provided or inferred from .fam.");
     }
-    const size_t bytes_per_snp = DenseSubByteBin<2>::PackedBytes(n_samples);
+    const uint64_t bytes_per_snp = static_cast<uint64_t>(DenseSubByteBin<2>::PackedBytes(n_samples));
     if (n_variants <= 0) {
-      if (bytes_per_snp == 0 || (payload_bytes % bytes_per_snp) != 0) {
-        Log::Fatal("FLC_DatasetCreateFromPlinkBed: bed payload size %zu not divisible by %zu.",
+      if (bytes_per_snp == 0ULL || (payload_bytes % bytes_per_snp) != 0ULL) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkBed: bed payload size %" PRIu64 " not divisible by %" PRIu64 ".",
                    payload_bytes, bytes_per_snp);
       }
-      n_variants = static_cast<int32_t>(payload_bytes / bytes_per_snp);
+      const uint64_t inferred_variants = payload_bytes / bytes_per_snp;
+      if (inferred_variants == 0ULL ||
+          inferred_variants > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkBed: invalid inferred variant count %" PRIu64 ".", inferred_variants);
+      }
+      n_variants = static_cast<int32_t>(inferred_variants);
     }
-    if (static_cast<size_t>(n_variants) * bytes_per_snp > payload_bytes) {
-      Log::Fatal("FLC_DatasetCreateFromPlinkBed: truncated bed file (expected %zu bytes, got %zu).",
-                 static_cast<size_t>(n_variants) * bytes_per_snp, payload_bytes);
+    if (bytes_per_snp == 0ULL || static_cast<uint64_t>(n_variants) > payload_bytes / bytes_per_snp) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkBed: truncated bed file (expected %" PRIu64 " bytes, got %" PRIu64 ").",
+                 static_cast<uint64_t>(n_variants) * bytes_per_snp, payload_bytes);
     }
   } else {
     if (n_samples <= 0 || n_variants <= 0) {
       Log::Fatal("FLC_DatasetCreateFromPlinkBed: individual-major .bed requires both n_samples and n_variants.");
+    }
+    const uint64_t row_bytes = static_cast<uint64_t>(DenseSubByteBin<2>::PackedBytes(n_variants));
+    if (row_bytes == 0ULL || static_cast<uint64_t>(n_samples) > payload_bytes / row_bytes) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkBed: truncated individual-major bed file "
+                 "(expected %" PRIu64 " bytes, got %" PRIu64 ").",
+                 static_cast<uint64_t>(n_samples) * row_bytes, payload_bytes);
     }
   }
 
@@ -585,8 +606,9 @@ std::unique_ptr<Dataset> CreateFromPlinkBedImpl(
     // Stream variants in compact packed chunks (never expand to bytes on host!).
     constexpr int32_t kChunkVariants = 4096;
     std::vector<uint8_t> chunk_buf(static_cast<size_t>(std::min(n_variants, kChunkVariants)) * col_bytes);
-    for (int32_t v0 = 0; v0 < n_variants; v0 += kChunkVariants) {
-      const int32_t v_cnt = std::min(kChunkVariants, n_variants - v0);
+    for (int64_t v0 = 0; v0 < static_cast<int64_t>(n_variants);) {
+      const int32_t v_cnt = static_cast<int32_t>(
+          std::min<int64_t>(kChunkVariants, static_cast<int64_t>(n_variants) - v0));
       const size_t read_bytes = static_cast<size_t>(v_cnt) * col_bytes;
       fin.read(reinterpret_cast<char*>(chunk_buf.data()), static_cast<std::streamsize>(read_bytes));
       if (!fin) {
@@ -594,7 +616,7 @@ std::unique_ptr<Dataset> CreateFromPlinkBedImpl(
       }
       #pragma omp parallel for num_threads(n_threads) schedule(static)
       for (int32_t dv = 0; dv < v_cnt; ++dv) {
-        const int32_t v = v0 + dv;
+        const int32_t v = static_cast<int32_t>(v0) + dv;
         const uint8_t* src = chunk_buf.data() + static_cast<size_t>(dv) * col_bytes;
         auto bin = std::make_unique<DenseSubByteBin<2>>(n_samples, false);
         uint8_t* dst = reinterpret_cast<uint8_t*>(bin->get_data());
@@ -608,12 +630,15 @@ std::unique_ptr<Dataset> CreateFromPlinkBedImpl(
         int64_t counts[4];
         Count2BitBytes(dst, n_samples, counts);
         mappers[static_cast<size_t>(v)] = Build2BitMapper(n_samples, counts[0], counts[1], counts[2], counts[3], true);
-        if (counts[2] == 0 && counts[3] == 0 && !mappers[static_cast<size_t>(v)]->is_trivial()) {
+        if (mappers[static_cast<size_t>(v)]->is_trivial()) {
+          bins[static_cast<size_t>(v)].reset();
+        } else if (counts[2] == 0 && counts[3] == 0) {
           bins[static_cast<size_t>(v)] = Downpack2BitTo1Bit(dst, n_samples);
         } else {
           bins[static_cast<size_t>(v)] = std::move(bin);
         }
       }
+      v0 += v_cnt;
     }
   } else {
     // Individual-major .bed: read compact packed payload and bit-transpose directly into 2-bit columns.
@@ -691,61 +716,87 @@ inline uint8_t Get2BitInPacked(const uint8_t* src, int32_t row) {
 //       4) first_sample_ids[group_ct] (each sample_id_byte_ct bytes LE, where sample_id_byte_ct = 1 if N<=256, 2 if N<=65536, 3 if N<=16777216, 4 else)
 //       5) packed 2-bit values array: ceil(L / 4) bytes (for non-LD difflist: 2-bit replacement genotype; for LD difflist: 2-bit replacement genotype)
 //       6) sample_id_deltas: for each group, L_g - 1 varints (delta from previous sample id in group)
-inline void ApplyPgenDifflistTo2Bit(const uint8_t* rec, size_t rec_len,
-                                    int32_t n_samples, uint8_t* dst) {
+// Validate (when dst == nullptr) or decode (when dst != nullptr) a PLINK 2 PGEN difflist record.
+// Returns the number of differing samples.
+inline uint32_t ApplyPgenDifflistTo2Bit(const uint8_t* rec, size_t rec_len,
+                                        int32_t n_samples, uint8_t* dst) {
   size_t pos = 0;
   auto read_varint = [&]() -> uint32_t {
     uint32_t val = 0;
-    int shift = 0;
-    while (pos < rec_len) {
+    for (int byte_idx = 0; byte_idx < 5; ++byte_idx) {
+      if (pos >= rec_len) {
+        Log::Fatal("PLINK 2 .pgen: truncated varint in difflist record.");
+      }
       const uint8_t b = rec[pos++];
-      val |= static_cast<uint32_t>(b & 0x7fu) << shift;
-      if ((b & 0x80u) == 0u) break;
-      shift += 7;
+      if (byte_idx == 4 && (b & 0xf0u) != 0u) {
+        Log::Fatal("PLINK 2 .pgen: malformed varint in difflist record (exceeds 32 bits).");
+      }
+      val |= static_cast<uint32_t>(b & 0x7fu) << (byte_idx * 7);
+      if ((b & 0x80u) == 0u) {
+        return val;
+      }
     }
-    return val;
+    Log::Fatal("PLINK 2 .pgen: malformed varint in difflist record (> 5 bytes).");
+    return 0u;
   };
   const uint32_t diff_cnt = read_varint();
-  if (diff_cnt == 0u) return;
+  if (diff_cnt == 0u) return 0u;
+  if (diff_cnt > static_cast<uint32_t>(n_samples)) {
+    Log::Fatal("PLINK 2 .pgen: difflist count %u exceeds n_samples %d.", diff_cnt, n_samples);
+  }
   const int sample_id_bytes = (n_samples <= 256) ? 1 : ((n_samples <= 65536) ? 2 : ((n_samples <= 16777216) ? 3 : 4));
-  const uint32_t group_ct = (diff_cnt + 63u) / 64u;
-  if (pos + static_cast<size_t>(group_ct) * static_cast<size_t>(sample_id_bytes) > rec_len) {
+  const uint64_t group_ct64 = (static_cast<uint64_t>(diff_cnt) + 63ULL) / 64ULL;
+  const uint64_t group_hdr_bytes = group_ct64 * static_cast<uint64_t>(sample_id_bytes);
+  if (group_hdr_bytes > static_cast<uint64_t>(rec_len - pos)) {
     Log::Fatal("PLINK 2 .pgen: truncated difflist group header.");
   }
-  std::vector<uint32_t> group_first(group_ct);
+  const uint32_t group_ct = static_cast<uint32_t>(group_ct64);
+  std::vector<uint32_t> group_first(static_cast<size_t>(group_ct));
   for (uint32_t g = 0; g < group_ct; ++g) {
     group_first[g] = static_cast<uint32_t>(ReadLittleEndianUInt(rec + pos, sample_id_bytes));
     pos += static_cast<size_t>(sample_id_bytes);
   }
   // Skip (group_ct - 1) byte-length entries (1 byte each) if present.
   if (group_ct > 1u) {
-    pos += static_cast<size_t>(group_ct - 1u);
+    const uint64_t glen_bytes = static_cast<uint64_t>(group_ct - 1u);
+    if (glen_bytes > static_cast<uint64_t>(rec_len - pos)) {
+      Log::Fatal("PLINK 2 .pgen: truncated difflist group lengths.");
+    }
+    pos += static_cast<size_t>(glen_bytes);
   }
-  const size_t vals_bytes = (static_cast<size_t>(diff_cnt) + 3u) >> 2;
-  if (pos + vals_bytes > rec_len) {
+  const uint64_t vals_bytes = (static_cast<uint64_t>(diff_cnt) + 3ULL) >> 2;
+  if (vals_bytes > static_cast<uint64_t>(rec_len - pos)) {
     Log::Fatal("PLINK 2 .pgen: truncated difflist values.");
   }
   const uint8_t* diff_vals = rec + pos;
-  pos += vals_bytes;
+  pos += static_cast<size_t>(vals_bytes);
 
+  const uint64_t n_samples_u64 = static_cast<uint64_t>(n_samples);
   uint32_t entry = 0;
   for (uint32_t g = 0; g < group_ct; ++g) {
-    uint32_t sid = group_first[g];
+    uint64_t sid = static_cast<uint64_t>(group_first[g]);
     const uint32_t g_lim = std::min<uint32_t>(diff_cnt, (g + 1u) * 64u);
-    if (sid < static_cast<uint32_t>(n_samples)) {
+    if (sid >= n_samples_u64) {
+      Log::Fatal("PLINK 2 .pgen: difflist sample index %" PRIu64 " out of range [0, %d).", sid, n_samples);
+    }
+    if (dst != nullptr) {
       const uint8_t gv = static_cast<uint8_t>((diff_vals[entry >> 2] >> ((entry & 3u) << 1)) & 3u);
       Set2BitInPacked(dst, static_cast<int32_t>(sid), gv);
     }
     ++entry;
     while (entry < g_lim) {
-      sid += read_varint();
-      if (sid < static_cast<uint32_t>(n_samples)) {
+      sid += static_cast<uint64_t>(read_varint());
+      if (sid >= n_samples_u64) {
+        Log::Fatal("PLINK 2 .pgen: difflist sample index %" PRIu64 " out of range [0, %d).", sid, n_samples);
+      }
+      if (dst != nullptr) {
         const uint8_t gv = static_cast<uint8_t>((diff_vals[entry >> 2] >> ((entry & 3u) << 1)) & 3u);
         Set2BitInPacked(dst, static_cast<int32_t>(sid), gv);
       }
       ++entry;
     }
   }
+  return diff_cnt;
 }
 
 std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
@@ -761,6 +812,9 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
   std::vector<std::string> variant_names;
   if (pvar_path != nullptr && pvar_path[0] != '\0') {
     ReadLinesTokens(pvar_path, &variant_names, 2, true);
+    if (variant_names.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkPgen: pvar variant count exceeds int32 max.");
+    }
     if (n_variants <= 0 && !variant_names.empty()) {
       n_variants = static_cast<int32_t>(variant_names.size());
     }
@@ -768,6 +822,9 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
   if (psam_path != nullptr && psam_path[0] != '\0' && n_samples <= 0) {
     std::vector<std::string> sample_ids;
     if (ReadLinesTokens(psam_path, &sample_ids, 0, true)) {
+      if (sample_ids.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkPgen: psam sample count exceeds int32 max.");
+      }
       n_samples = static_cast<int32_t>(sample_ids.size());
     }
   }
@@ -776,13 +833,17 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
   if (!fin.is_open()) {
     Log::Fatal("FLC_DatasetCreateFromPlinkPgen: failed to open pgen file: %s", pgen_path);
   }
-  const size_t file_size = static_cast<size_t>(fin.tellg());
-  if (file_size < 3) {
+  const std::streamoff raw_file_size = fin.tellg();
+  if (raw_file_size < 3) {
     Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated pgen file (< 3 bytes): %s", pgen_path);
   }
+  const uint64_t file_size = static_cast<uint64_t>(raw_file_size);
   fin.seekg(0, std::ios::beg);
   uint8_t magic[3] = {0, 0, 0};
   fin.read(reinterpret_cast<char*>(magic), 3);
+  if (!fin) {
+    Log::Fatal("FLC_DatasetCreateFromPlinkPgen: failed to read pgen header: %s", pgen_path);
+  }
   if (magic[0] != 0x6Cu || magic[1] != 0x1Bu) {
     Log::Fatal("FLC_DatasetCreateFromPlinkPgen: invalid PLINK 2 .pgen magic bytes in %s", pgen_path);
   }
@@ -795,25 +856,41 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
   if (mode == 0x02u || mode == 0x03u) {
     // Basic fixed-width 2-bit PGEN hardcall format (00=0, 01=1, 10=2, 11=NaN).
     if (mode == 0x03u) {
-      if (file_size < 11) {
+      if (file_size < 11ULL) {
         Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x03 header.");
       }
       uint8_t hdr8[8];
       fin.read(reinterpret_cast<char*>(hdr8), 8);
-      n_variants = static_cast<int32_t>(ReadLittleEndianUInt(hdr8, 4));
-      n_samples = static_cast<int32_t>(ReadLittleEndianUInt(hdr8 + 4, 4));
+      if (!fin) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x03 header.");
+      }
+      const uint64_t raw_m = ReadLittleEndianUInt(hdr8, 4);
+      const uint64_t raw_n = ReadLittleEndianUInt(hdr8 + 4, 4);
+      if (raw_m == 0ULL || raw_m > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+          raw_n == 0ULL || raw_n > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkPgen: invalid mode-0x03 header dimensions M=%" PRIu64 ", N=%" PRIu64 ".",
+                   raw_m, raw_n);
+      }
+      n_variants = static_cast<int32_t>(raw_m);
+      n_samples = static_cast<int32_t>(raw_n);
     }
     if (n_samples <= 0 || n_variants <= 0) {
       Log::Fatal("FLC_DatasetCreateFromPlinkPgen: mode 0x02 requires n_samples and n_variants.");
     }
+    const uint64_t header_bytes = (mode == 0x03u) ? 11ULL : 3ULL;
+    const uint64_t payload_bytes = file_size - header_bytes;
     const size_t col_bytes = DenseSubByteBin<2>::PackedBytes(n_samples);
+    if (col_bytes == 0 || static_cast<uint64_t>(n_variants) > payload_bytes / static_cast<uint64_t>(col_bytes)) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x%02x payload.", mode);
+    }
     std::vector<std::unique_ptr<BinMapper>> mappers(static_cast<size_t>(n_variants));
     std::vector<std::unique_ptr<Bin>> bins(static_cast<size_t>(n_variants));
     constexpr int32_t kChunkVariants = 4096;
     std::vector<uint8_t> chunk_buf(static_cast<size_t>(std::min(n_variants, kChunkVariants)) * col_bytes);
     const int n_threads = OMP_NUM_THREADS();
-    for (int32_t v0 = 0; v0 < n_variants; v0 += kChunkVariants) {
-      const int32_t v_cnt = std::min(kChunkVariants, n_variants - v0);
+    for (int64_t v0 = 0; v0 < static_cast<int64_t>(n_variants);) {
+      const int32_t v_cnt = static_cast<int32_t>(
+          std::min<int64_t>(kChunkVariants, static_cast<int64_t>(n_variants) - v0));
       fin.read(reinterpret_cast<char*>(chunk_buf.data()),
                static_cast<std::streamsize>(static_cast<size_t>(v_cnt) * col_bytes));
       if (!fin) {
@@ -821,7 +898,7 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
       }
       #pragma omp parallel for num_threads(n_threads) schedule(static)
       for (int32_t dv = 0; dv < v_cnt; ++dv) {
-        const int32_t v = v0 + dv;
+        const int32_t v = static_cast<int32_t>(v0) + dv;
         const uint8_t* src = chunk_buf.data() + static_cast<size_t>(dv) * col_bytes;
         auto bin = std::make_unique<DenseSubByteBin<2>>(n_samples, false);
         uint8_t* dst = reinterpret_cast<uint8_t*>(bin->get_data());
@@ -833,12 +910,15 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
         int64_t counts[4];
         Count2BitBytes(dst, n_samples, counts);
         mappers[static_cast<size_t>(v)] = Build2BitMapper(n_samples, counts[0], counts[1], counts[2], counts[3], true);
-        if (counts[2] == 0 && counts[3] == 0 && !mappers[static_cast<size_t>(v)]->is_trivial()) {
+        if (mappers[static_cast<size_t>(v)]->is_trivial()) {
+          bins[static_cast<size_t>(v)].reset();
+        } else if (counts[2] == 0 && counts[3] == 0) {
           bins[static_cast<size_t>(v)] = Downpack2BitTo1Bit(dst, n_samples);
         } else {
           bins[static_cast<size_t>(v)] = std::move(bin);
         }
       }
+      v0 += v_cnt;
     }
     auto ds = std::make_unique<Dataset>();
     ds->ConstructFromPreloadedSubByte(n_samples, n_variants, std::move(mappers), std::move(bins),
@@ -850,71 +930,131 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
     Log::Fatal("FLC_DatasetCreateFromPlinkPgen: unsupported PGEN mode byte 0x%02x (supported: 0x02, 0x03, 0x10).",
                mode);
   }
-  if (file_size < 12) {
+  if (file_size < 12ULL) {
     Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x10 header.");
   }
   uint8_t hdr9[9];
   fin.read(reinterpret_cast<char*>(hdr9), 9);
-  const int32_t hdr_variants = static_cast<int32_t>(ReadLittleEndianUInt(hdr9, 4));
-  const int32_t hdr_samples = static_cast<int32_t>(ReadLittleEndianUInt(hdr9 + 4, 4));
-  const uint8_t hdr_ctrl = hdr9[8];
-  n_variants = hdr_variants;
-  n_samples = hdr_samples;
-  if (n_samples <= 0 || n_variants <= 0) {
-    Log::Fatal("FLC_DatasetCreateFromPlinkPgen: invalid header dimensions M=%d, N=%d.", n_variants, n_samples);
+  if (!fin) {
+    Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x10 header.");
   }
+  const uint64_t raw_variants = ReadLittleEndianUInt(hdr9, 4);
+  const uint64_t raw_samples = ReadLittleEndianUInt(hdr9 + 4, 4);
+  const uint8_t hdr_ctrl = hdr9[8];
+  if (raw_variants == 0ULL || raw_variants > static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) ||
+      raw_samples == 0ULL || raw_samples > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+    Log::Fatal("FLC_DatasetCreateFromPlinkPgen: invalid header dimensions M=%" PRIu64 ", N=%" PRIu64 ".",
+               raw_variants, raw_samples);
+  }
+  n_variants = static_cast<int32_t>(raw_variants);
+  n_samples = static_cast<int32_t>(raw_samples);
 
   // Decode header control byte (bits 0..3: variant-type & record-length storage).
+  // Validate remaining file size BEFORE allocating metadata or variant buffers so damaged
+  // headers cannot trigger multi-gigabyte allocations.
   const uint8_t fmt = hdr_ctrl & 0x0fu;
-  const int32_t num_blocks = (n_variants + 65535) / 65536;
-  // Block offset table (num_blocks * 8 bytes uint64) when fmt != 0.
-  std::vector<uint8_t> vtypes(static_cast<size_t>(n_variants), 0u);
-  std::vector<uint32_t> vlens(static_cast<size_t>(n_variants), 0u);
+  const uint64_t remaining_after_hdr = file_size - 12ULL;
   const size_t col_bytes2 = DenseSubByteBin<2>::PackedBytes(n_samples);
+  const size_t col_bytes1 = DenseSubByteBin<1>::PackedBytes(n_samples);
+
+  std::vector<uint8_t> vtypes;
+  std::vector<uint32_t> vlens;
+  uint64_t payload_remaining = remaining_after_hdr;
 
   if (fmt == 0u) {
     // Fixed 2-bit hardcall payload right after header.
-    std::fill(vlens.begin(), vlens.end(), static_cast<uint32_t>(col_bytes2));
+    if (col_bytes2 == 0 ||
+        static_cast<uint64_t>(n_variants) > remaining_after_hdr / static_cast<uint64_t>(col_bytes2)) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x10 payload.");
+    }
+    vtypes.assign(static_cast<size_t>(n_variants), 0u);
+    vlens.assign(static_cast<size_t>(n_variants), static_cast<uint32_t>(col_bytes2));
   } else {
-    const bool vtype_is_8bit = (fmt >= 5u && fmt <= 8u);
-    const int len_bytes = vtype_is_8bit ? static_cast<int>(fmt - 4u) : static_cast<int>(fmt);
-    if (len_bytes < 1 || len_bytes > 4) {
+    if (fmt > 8u) {
       Log::Fatal("FLC_DatasetCreateFromPlinkPgen: unsupported header control format 0x%02x.", hdr_ctrl);
     }
+    const bool vtype_is_8bit = (fmt >= 5u);
+    const int len_bytes = vtype_is_8bit ? static_cast<int>(fmt - 4u) : static_cast<int>(fmt);
+    const uint64_t num_blocks = (static_cast<uint64_t>(n_variants) + 65535ULL) / 65536ULL;
+    const uint64_t block_offsets_bytes = num_blocks * 8ULL;
+    const uint64_t vt_bytes = vtype_is_8bit
+                                  ? static_cast<uint64_t>(n_variants)
+                                  : ((static_cast<uint64_t>(n_variants) + 1ULL) >> 1);
+    const uint64_t vl_bytes = static_cast<uint64_t>(n_variants) * static_cast<uint64_t>(len_bytes);
+    const uint64_t nonref_bytes =
+        ((hdr_ctrl & 0xc0u) == 0xc0u) ? ((static_cast<uint64_t>(n_variants) + 7ULL) >> 3) : 0ULL;
+    const uint64_t meta_bytes = block_offsets_bytes + vt_bytes + vl_bytes + nonref_bytes;
+    if (meta_bytes > remaining_after_hdr) {
+      Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x10 metadata arrays.");
+    }
+    payload_remaining = remaining_after_hdr - meta_bytes;
+
+    vtypes.assign(static_cast<size_t>(n_variants), 0u);
+    vlens.assign(static_cast<size_t>(n_variants), 0u);
+
     // Skip block file-offset array (8 bytes * num_blocks).
-    fin.seekg(static_cast<std::streamoff>(static_cast<size_t>(num_blocks) * 8u), std::ios::cur);
+    fin.seekg(static_cast<std::streamoff>(block_offsets_bytes), std::ios::cur);
     // Read variant-type array.
     if (vtype_is_8bit) {
-      fin.read(reinterpret_cast<char*>(vtypes.data()), n_variants);
+      fin.read(reinterpret_cast<char*>(vtypes.data()), static_cast<std::streamsize>(n_variants));
     } else {
-      const size_t vt_bytes = (static_cast<size_t>(n_variants) + 1u) >> 1;
-      std::vector<uint8_t> vt_raw(vt_bytes);
+      std::vector<uint8_t> vt_raw(static_cast<size_t>(vt_bytes));
       fin.read(reinterpret_cast<char*>(vt_raw.data()), static_cast<std::streamsize>(vt_bytes));
       for (int32_t v = 0; v < n_variants; ++v) {
-        vtypes[static_cast<size_t>(v)] = static_cast<uint8_t>((vt_raw[static_cast<size_t>(v) >> 1] >> ((v & 1) << 2)) & 0x0fu);
+        vtypes[static_cast<size_t>(v)] =
+            static_cast<uint8_t>((vt_raw[static_cast<size_t>(v) >> 1] >> ((v & 1) << 2)) & 0x0fu);
       }
     }
     // Read record-length array.
-    std::vector<uint8_t> vl_raw(static_cast<size_t>(n_variants) * static_cast<size_t>(len_bytes));
-    fin.read(reinterpret_cast<char*>(vl_raw.data()), static_cast<std::streamsize>(vl_raw.size()));
+    std::vector<uint8_t> vl_raw(static_cast<size_t>(vl_bytes));
+    fin.read(reinterpret_cast<char*>(vl_raw.data()), static_cast<std::streamsize>(vl_bytes));
     for (int32_t v = 0; v < n_variants; ++v) {
       vlens[static_cast<size_t>(v)] = static_cast<uint32_t>(
           ReadLittleEndianUInt(vl_raw.data() + static_cast<size_t>(v) * static_cast<size_t>(len_bytes), len_bytes));
     }
     // Optional nonref flags bitvector (bits 6..7 == 0b11 -> explicit ceil(M/8) bytes).
-    if ((hdr_ctrl & 0xc0u) == 0xc0u) {
-      fin.seekg(static_cast<std::streamoff>((static_cast<size_t>(n_variants) + 7u) >> 3), std::ios::cur);
+    if (nonref_bytes > 0ULL) {
+      fin.seekg(static_cast<std::streamoff>(nonref_bytes), std::ios::cur);
     }
     if (!fin) {
       Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated mode-0x10 metadata arrays.");
+    }
+    // Validate that all variant record lengths fit in the remaining payload and that
+    // uncompressed hardcall variants carry enough bytes BEFORE allocating output buffers.
+    uint64_t total_rec_bytes = 0ULL;
+    for (int32_t v = 0; v < n_variants; ++v) {
+      const uint64_t rlen = static_cast<uint64_t>(vlens[static_cast<size_t>(v)]);
+      const uint8_t vt = vtypes[static_cast<size_t>(v)] & 0x07u;
+      if (vt == 0u && rlen < static_cast<uint64_t>(col_bytes2)) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated 2-bit record for variant %d.", v);
+      }
+      if (vt == 1u && rlen < static_cast<uint64_t>(col_bytes1)) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated 1-bit record for variant %d.", v);
+      }
+      if (rlen > payload_remaining - total_rec_bytes) {
+        Log::Fatal("FLC_DatasetCreateFromPlinkPgen: truncated variant %d record.", v);
+      }
+      total_rec_bytes += rlen;
+    }
+  }
+
+  bool has_ld_variant = false;
+  for (int32_t v = 0; v < n_variants; ++v) {
+    const uint8_t vt = vtypes[static_cast<size_t>(v)] & 0x07u;
+    if (vt == 2u || vt == 3u) {
+      has_ld_variant = true;
+      break;
     }
   }
 
   std::vector<std::unique_ptr<BinMapper>> mappers(static_cast<size_t>(n_variants));
   std::vector<std::unique_ptr<Bin>> bins(static_cast<size_t>(n_variants));
   std::vector<uint8_t> rec_buf;
-  std::vector<uint8_t> prev_ref_2bit(col_bytes2, 0u);
-  const size_t col_bytes1 = DenseSubByteBin<1>::PackedBytes(n_samples);
+  // Allocate prev_ref_2bit lazily only when the file contains LD-compressed variants (vt == 2/3)
+  // and a preceding non-constant variant needs to be retained.
+  std::vector<uint8_t> prev_ref_2bit;
+  bool prev_ref_is_const = true;
+  uint8_t prev_ref_const_val = 0u;
   const uint8_t maj_fill[4] = {0x00u, 0x55u, 0xAAu, 0xFFu};
 
   for (int32_t v = 0; v < n_variants; ++v) {
@@ -940,23 +1080,68 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
       int64_t c0 = 0, c1 = 0;
       Count1BitBytes(dst, n_samples, &c0, &c1);
       mappers[static_cast<size_t>(v)] = Build1BitMapper(n_samples, c0, c1);
-      bins[static_cast<size_t>(v)] = std::move(bin1);
-      // Also update prev_ref_2bit in case the next variant is LD-compressed against this one.
-      std::memset(prev_ref_2bit.data(), 0, col_bytes2);
-      for (int32_t r = 0; r < n_samples; ++r) {
-        const uint8_t b1 = (dst[static_cast<size_t>(r) >> 3] >> (r & 7)) & 1u;
-        if (b1 != 0u) Set2BitInPacked(prev_ref_2bit.data(), r, 1u);
+      if (has_ld_variant) {
+        if (c0 == n_samples || c1 == n_samples) {
+          prev_ref_is_const = true;
+          prev_ref_const_val = (c1 == n_samples) ? 1u : 0u;
+        } else {
+          prev_ref_2bit.assign(col_bytes2, 0u);
+          for (int32_t r = 0; r < n_samples; ++r) {
+            const uint8_t b1 = (dst[static_cast<size_t>(r) >> 3] >> (r & 7)) & 1u;
+            if (b1 != 0u) Set2BitInPacked(prev_ref_2bit.data(), r, 1u);
+          }
+          prev_ref_is_const = false;
+        }
+      }
+      if (!mappers[static_cast<size_t>(v)]->is_trivial()) {
+        bins[static_cast<size_t>(v)] = std::move(bin1);
       }
     } else {
+      if (vt >= 2u) {
+        // Validate the difflist BEFORE allocating a full n_samples 2-bit column buffer so
+        // malformed tiny records with huge header n_samples fail without allocating hundreds of MiB.
+        const uint32_t diff_cnt = ApplyPgenDifflistTo2Bit(rec_buf.data(), rlen, n_samples, nullptr);
+        if (vt >= 4u && diff_cnt == 0u) {
+          const uint8_t maj = static_cast<uint8_t>(vt - 4u);
+          int64_t counts[4] = {0, 0, 0, 0};
+          counts[maj] = static_cast<int64_t>(n_samples);
+          mappers[static_cast<size_t>(v)] =
+              Build2BitMapper(n_samples, counts[0], counts[1], counts[2], counts[3], true);
+          prev_ref_is_const = true;
+          prev_ref_const_val = maj;
+          continue;
+        }
+        if ((vt == 2u || vt == 3u) && diff_cnt == 0u && prev_ref_is_const) {
+          const uint8_t base_val =
+              (vt == 3u && (prev_ref_const_val == 0u || prev_ref_const_val == 2u))
+                  ? static_cast<uint8_t>(2u - prev_ref_const_val)
+                  : prev_ref_const_val;
+          int64_t counts[4] = {0, 0, 0, 0};
+          counts[base_val] = static_cast<int64_t>(n_samples);
+          mappers[static_cast<size_t>(v)] =
+              Build2BitMapper(n_samples, counts[0], counts[1], counts[2], counts[3], true);
+          continue;
+        }
+      }
       auto bin2 = std::make_unique<DenseSubByteBin<2>>(n_samples, false);
       uint8_t* dst = reinterpret_cast<uint8_t*>(bin2->get_data());
       if (vt == 0u) {
         std::memset(dst, 0, col_bytes2);
         std::memcpy(dst, rec_buf.data(), std::min<size_t>(rlen, col_bytes2));
-        std::memcpy(prev_ref_2bit.data(), dst, col_bytes2);
+        if (has_ld_variant) {
+          prev_ref_2bit.resize(col_bytes2);
+          std::memcpy(prev_ref_2bit.data(), dst, col_bytes2);
+          prev_ref_is_const = false;
+        }
       } else if (vt == 2u || vt == 3u) {
-        // LD-compressed relative to prev_ref_2bit (vt == 3 inverts 0<->2 first).
-        if (vt == 2u) {
+        // LD-compressed relative to previous reference (vt == 3 inverts 0<->2 first).
+        if (prev_ref_is_const) {
+          const uint8_t base_val =
+              (vt == 3u && (prev_ref_const_val == 0u || prev_ref_const_val == 2u))
+                  ? static_cast<uint8_t>(2u - prev_ref_const_val)
+                  : prev_ref_const_val;
+          std::memset(dst, maj_fill[base_val], col_bytes2);
+        } else if (vt == 2u) {
           std::memcpy(dst, prev_ref_2bit.data(), col_bytes2);
         } else {
           for (int32_t r = 0; r < n_samples; ++r) {
@@ -970,7 +1155,11 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
         const uint8_t maj = static_cast<uint8_t>(vt - 4u);
         std::memset(dst, maj_fill[maj], col_bytes2);
         ApplyPgenDifflistTo2Bit(rec_buf.data(), rlen, n_samples, dst);
-        std::memcpy(prev_ref_2bit.data(), dst, col_bytes2);
+        if (has_ld_variant) {
+          prev_ref_2bit.resize(col_bytes2);
+          std::memcpy(prev_ref_2bit.data(), dst, col_bytes2);
+          prev_ref_is_const = false;
+        }
       }
       const int rem = n_samples & 3;
       if (rem != 0) {
@@ -979,7 +1168,9 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
       int64_t counts[4];
       Count2BitBytes(dst, n_samples, counts);
       mappers[static_cast<size_t>(v)] = Build2BitMapper(n_samples, counts[0], counts[1], counts[2], counts[3], true);
-      if (counts[2] == 0 && counts[3] == 0 && !mappers[static_cast<size_t>(v)]->is_trivial()) {
+      if (mappers[static_cast<size_t>(v)]->is_trivial()) {
+        bins[static_cast<size_t>(v)].reset();
+      } else if (counts[2] == 0 && counts[3] == 0) {
         bins[static_cast<size_t>(v)] = Downpack2BitTo1Bit(dst, n_samples);
       } else {
         bins[static_cast<size_t>(v)] = std::move(bin2);

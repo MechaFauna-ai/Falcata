@@ -2,6 +2,7 @@
 
 import os
 import struct
+import time
 from pathlib import Path
 
 import numpy as np
@@ -349,6 +350,63 @@ def test_read_plink_pgen_mode10_zero_expansion_parity(tmp_path: Path, device: st
     np.testing.assert_array_equal(preds_pg, preds_ref)
     for t1, t2 in zip(trees_pg, trees_ref, strict=True):
         assert t1["tree_structure"] == t2["tree_structure"]
+
+
+def test_read_plink_pgen_damaged_headers_and_varints_reject_fast(tmp_path: Path) -> None:
+    """Damaged 12-byte .pgen headers and malformed difflist varints fail fast without huge allocations (#1511)."""
+    # 1. All three reproducer headers from issue #1511 must fail immediately (< 0.5 s) without allocating GiBs.
+    for idx, (variants, samples) in enumerate(((2**31 - 1, 100), (100, 2**31 - 1), (2**30, 2**30))):
+        prefix = tmp_path / f"damaged_hdr_{idx}"
+        prefix.with_suffix(".pgen").write_bytes(
+            bytes([0x6C, 0x1B, 0x10]) + struct.pack("<IIB", variants, samples, 0x06)
+        )
+        t0 = time.perf_counter()
+        with pytest.raises(flc.basic.FalcataError, match="truncated mode-0x10"):
+            flc.read_plink_pgen(prefix, label=np.zeros(100), params={"verbose": -1})
+        assert time.perf_counter() - t0 < 0.5
+
+    # 2. Mode 0x03 truncated 11-byte file with huge header counts.
+    prefix_03 = tmp_path / "damaged_mode03"
+    prefix_03.with_suffix(".pgen").write_bytes(bytes([0x6C, 0x1B, 0x03]) + struct.pack("<II", 2**31 - 1, 100))
+    t0 = time.perf_counter()
+    with pytest.raises(flc.basic.FalcataError, match="truncated mode-0x03"):
+        flc.read_plink_pgen(prefix_03, label=np.zeros(100), params={"verbose": -1})
+    assert time.perf_counter() - t0 < 0.5
+
+    # 3. Malformed difflist varint with >5 continuation bytes (would shift uint32 by >=32).
+    bad_rec = bytes([0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
+    prefix_vi = tmp_path / "damaged_varint"
+    prefix_vi.with_suffix(".pgen").write_bytes(
+        bytes([0x6C, 0x1B, 0x10])
+        + struct.pack("<IIB", 1, 32, 0x06)
+        + struct.pack("<Q", 23)
+        + bytes([4])
+        + struct.pack("<H", len(bad_rec))
+        + bad_rec
+    )
+    with pytest.raises(flc.basic.FalcataError, match="malformed varint"):
+        flc.read_plink_pgen(prefix_vi, label=np.zeros(32), params={"verbose": -1})
+
+    # 4. Tiny 24-byte file with N=2^31-1, vt=4, and truncated varint must fail fast without allocating 512 MiB.
+    prefix_huge_n = tmp_path / "damaged_huge_n_difflist"
+    prefix_huge_n.with_suffix(".pgen").write_bytes(
+        bytes([0x6C, 0x1B, 0x10])
+        + struct.pack("<IIB", 1, 2**31 - 1, 0x06)
+        + struct.pack("<Q", 23)
+        + bytes([4])
+        + struct.pack("<H", 1)
+        + bytes([0x80])
+    )
+    t0 = time.perf_counter()
+    with pytest.raises(flc.basic.FalcataError, match="truncated varint"):
+        flc.read_plink_pgen(prefix_huge_n, params={"verbose": -1})
+    assert time.perf_counter() - t0 < 0.5
+
+    # 5. Individual-major truncated .bed file with huge dimensions.
+    prefix_bed = tmp_path / "damaged_bed"
+    prefix_bed.with_suffix(".bed").write_bytes(bytes([0x6C, 0x1B, 0x00]))
+    with pytest.raises(flc.basic.FalcataError, match="truncated individual-major bed"):
+        flc.read_plink_bed(prefix_bed, n_samples=1_000_000, n_variants=1_000_000, params={"verbose": -1})
 
 
 def test_ordinary_datasets_keep_4bit_storage(monkeypatch) -> None:
