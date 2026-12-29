@@ -678,6 +678,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
     }
   }
 
+  const std::vector<double> kept_means = this->KeptMeansOfLaterTrees(rebuild_first_tree);
   for (int iter = 0; iter < num_iterations; ++iter) {
     this->Boosting();
     for (int tree_id = 0; tree_id < this->num_tree_per_iteration_; ++tree_id) {
@@ -697,9 +698,10 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
               ? this->ConstantClassScore(tree_id)
               : 0.0;
 
+      const double kept_mean_change = this->KeptMeanChange(kept_means, model_index, iter == 0);
       nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
           &nccl_gbdt_components_,
-          [this, tree_leaf_prediction, ncol, model_index, tree_id, old_tree, rebuild_first,
+          [this, tree_leaf_prediction, ncol, model_index, tree_id, old_tree, kept_mean_change, rebuild_first,
            init_score, d_decay, shrinkage, fp, use_breiman_rf, is_const_class_rf,
            const_class_val, rf_bias,
            breiman_prior, breiman_alpha, breiman_sig, breiman_w_neg, breiman_w_pos](NCCLGBDTComponent* thread_data) {
@@ -767,6 +769,9 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
               new_tree->AddBias((1.0 - d_decay) * rf_bias);
             }
             this->FinishRefitTree(new_tree, model_index);
+            if (kept_mean_change != 0.0) {
+              thread_data->train_score_updater()->AddScore(kept_mean_change, tree_id);
+            }
             thread_data->train_score_updater()->AddScore(thread_data->tree_learner(), new_tree, tree_id);
             thread_data->SetTree(new_tree);
           });

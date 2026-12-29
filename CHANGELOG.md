@@ -130,6 +130,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   again, for example 0.594 instead of 5.941. This includes forests merged with other
   families, if a forest came first. Refit of merged forests now equals merging the
   refitted forests. Also in 1.4.0; predictions of merged models were correct (#1463).
+- Fixed: `refit` of merged boosted models saved by 1.4.0 was poor if the labels have a
+  large mean, for example RMSE 0.47 before and 2.5 after refit at mean 50, and NaN for
+  Poisson with large counts. The loss now stays close to that of the merged model.
 - Fixed: `refit` and `refit_many` on the CPU ignored the score of trees without
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models

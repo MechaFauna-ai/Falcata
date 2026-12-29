@@ -2525,6 +2525,36 @@ void GBDT::RefitTreeShared(RefitLeaves* leaves) {
   });
 }
 
+std::vector<double> GBDT::KeptMeansOfLaterTrees(const std::vector<uint8_t>& rebuild_first_tree) const {
+  std::vector<double> kept_means(models_.size(), 0.0);
+  // all outputs or none: they share their gradients (softmax)
+  if (std::find(rebuild_first_tree.begin(), rebuild_first_tree.end(), 2) == rebuild_first_tree.end()) {
+    return kept_means;
+  }
+  for (size_t i = num_tree_per_iteration_; i < models_.size(); ++i) {
+    const Tree& tree = *models_[i];
+    double weighted_sum = 0.0, count = 0.0, plain_sum = 0.0;
+    for (int leaf = 0; leaf < tree.num_leaves(); ++leaf) {
+      weighted_sum += tree.LeafOutput(leaf) * tree.data_count(~leaf);
+      count += tree.data_count(~leaf);
+      plain_sum += tree.LeafOutput(leaf);
+    }
+    // a binary model can be saved without counts
+    kept_means[i] = config_->refit_decay_rate * (count > 0.0 ? weighted_sum / count : plain_sum / tree.num_leaves());
+  }
+  return kept_means;
+}
+
+double GBDT::KeptMeanChange(const std::vector<double>& kept_means, int model_index, bool is_first_iteration) const {
+  double change = -kept_means[model_index];  // the tree itself follows
+  if (is_first_iteration) {
+    for (size_t i = model_index + num_tree_per_iteration_; i < kept_means.size(); i += num_tree_per_iteration_) {
+      change += kept_means[i];
+    }
+  }
+  return change;
+}
+
 void GBDT::RefitTrees(
     const std::function<Tree*(const Tree*, int, const score_t*, const score_t*)>& fit_by_existing_tree) {
   int num_iterations = static_cast<int>(models_.size() / num_tree_per_iteration_);
@@ -2617,6 +2647,7 @@ void GBDT::RefitTrees(
 
   ResetOOBEarlyStopping();
   InvalidateGradientBatch();  // refit computes its own gradients, iteration by iteration
+  const std::vector<double> kept_means = KeptMeansOfLaterTrees(rebuild_first_tree);
   for (int iter = 0; iter < num_iterations; ++iter) {
     Boosting();
     for (int tree_id = 0; tree_id < num_tree_per_iteration_; ++tree_id) {
@@ -2672,6 +2703,10 @@ void GBDT::RefitTrees(
         train_score_updater_->AddScore(new_tree->LeafOutput(0), tree_id);
       } else {
         train_score_updater_->AddScore(tree_learner_.get(), new_tree, tree_id);
+      }
+      const double kept_mean_change = KeptMeanChange(kept_means, model_index, iter == 0);
+      if (kept_mean_change != 0.0) {
+        train_score_updater_->AddScore(kept_mean_change, tree_id);
       }
       models_[model_index].reset(new_tree);
     }
