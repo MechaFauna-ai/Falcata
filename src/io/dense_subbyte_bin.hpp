@@ -247,6 +247,30 @@ class DenseSubByteBin : public Bin {
   //   BITS=1: bitmask + popcount + masked ascending gradient sums (exact bit-identity)
   //   BITS=2: 4-bin register accumulators, 4 rows/byte (exact bit-identity)
   // -------------------------------------------------------------------------
+
+  /*!
+   * \brief Add the sums of one bin to the histogram, unless the bin is empty.
+   *        A column can have fewer bins than its bit width allows (genotypes without missing values use 3 of 4), and
+   *        its histogram has only those bins: the entry behind them belongs to the next feature, which another thread
+   *        may be building, or lies past the buffer. Such bins hold no rows. Adding an all-zero bin changes nothing.
+   */
+  template <bool USE_HESSIAN, bool DOUBLE_COUNT>
+  static inline void AddBinToHistogram(int bin, hist_t grad, hist_t hess, hist_cnt_t cnt, hist_t* out) {
+    if constexpr (USE_HESSIAN) {
+      if (grad != 0.0 || hess != 0.0) {
+        out[bin * 2] += grad;
+        out[bin * 2 + 1] += hess;
+      }
+    } else if (cnt != 0) {
+      out[bin * 2] += grad;
+      if constexpr (DOUBLE_COUNT) {
+        out[bin * 2 + 1] += static_cast<hist_t>(cnt);
+      } else {
+        reinterpret_cast<hist_cnt_t*>(out + 1)[bin * 2] += cnt;
+      }
+    }
+  }
+
   template <bool USE_INDICES, bool USE_HESSIAN, bool DOUBLE_COUNT = false>
   void ConstructHistogramInner(const data_size_t* data_indices,
                                data_size_t start, data_size_t end,
@@ -256,7 +280,6 @@ class DenseSubByteBin : public Bin {
     const uint8_t* FALCATA_SB_RESTRICT data_ptr = data_.data();
     const score_t* FALCATA_SB_RESTRICT grad_ptr = ordered_gradients;
     const score_t* FALCATA_SB_RESTRICT hess_ptr = ordered_hessians;
-    hist_cnt_t* cnt_out = reinterpret_cast<hist_cnt_t*>(out + 1);
 
     if constexpr (BITS == 1) {
       hist_t g0 = 0.0;
@@ -398,18 +421,8 @@ class DenseSubByteBin : public Bin {
         }
       }
 
-      out[0] += g0;
-      out[2] += g1;
-      if constexpr (USE_HESSIAN) {
-        out[1] += h0;
-        out[3] += h1;
-      } else if constexpr (DOUBLE_COUNT) {
-        out[1] += static_cast<hist_t>(c0);
-        out[3] += static_cast<hist_t>(c1);
-      } else {
-        cnt_out[0] += c0;
-        cnt_out[2] += c1;
-      }
+      AddBinToHistogram<USE_HESSIAN, DOUBLE_COUNT>(0, g0, h0, c0, out);
+      AddBinToHistogram<USE_HESSIAN, DOUBLE_COUNT>(1, g1, h1, c1, out);
       return;
     } else {
       // BITS == 2: 4-bin register accumulators (genotypes 0/1/2/missing).
@@ -488,14 +501,7 @@ class DenseSubByteBin : public Bin {
       }
 
       for (int b = 0; b < 4; ++b) {
-        out[b * 2] += g[b];
-        if constexpr (USE_HESSIAN) {
-          out[b * 2 + 1] += h[b];
-        } else if constexpr (DOUBLE_COUNT) {
-          out[b * 2 + 1] += static_cast<hist_t>(c[b]);
-        } else {
-          cnt_out[b * 2] += c[b];
-        }
+        AddBinToHistogram<USE_HESSIAN, DOUBLE_COUNT>(b, g[b], h[b], c[b], out);
       }
     }
   }

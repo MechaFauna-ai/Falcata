@@ -77,6 +77,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   agree to about 1e-12 now count as equal and go to the first candidate. New pools
   can store another of two equal operators or group-by columns, and CUDA group-by
   statistics can change in the last digits. Saved pools and models are unaffected.
+- Fixed: CPU training on 2-bit packed columns with fewer than 4 used bins, such as genotypes without missing values,
+  accessed memory past the end of the histogram. Models do not change. Only development versions after 1.4.0 were affected.
 - Fixed: with `device_type=cuda` and `deterministic=true`, an explicit
   `use_quantized_grad=false` was ignored and the model was trained with
   `quant_mode=fixedpoint`. It now trains without quantization, on the deterministic
