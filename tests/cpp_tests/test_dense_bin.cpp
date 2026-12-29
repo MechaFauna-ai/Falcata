@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace {
@@ -648,6 +649,90 @@ TEST(DenseBin, SplitCategoricalMatchesReferenceAcrossWidthsBitsetsAndInPlace) {
             }
           }
         }
+      }
+    }
+  }
+}
+
+// A packed column can have fewer bins than its width allows (genotypes without
+// missing values use 3 of 4). Its histogram ends there, and the kernels added
+// 0.0 to the bins behind it: those of the next feature, which another thread
+// may be building, or memory past the buffer. The guard bins hold -0.0, which
+// adding 0.0 turns into +0.0.
+TEST(DenseSubByteBin, HistogramKernelsTouchOnlyBinsWithRows) {
+  using Falcata::hist_t;
+  using Falcata::score_t;
+  const data_size_t num_data = 203;
+  std::vector<score_t> grad(num_data), hess(num_data), ones(num_data, 1.0f);
+  std::vector<int8_t> packed_gh(2 * num_data);
+  std::vector<data_size_t> rows;
+  for (data_size_t i = 0; i < num_data; ++i) {
+    grad[i] = static_cast<score_t>(i % 7) - 3.25f;
+    hess[i] = 0.5f + static_cast<score_t>(i % 3);
+    packed_gh[2 * i] = static_cast<int8_t>(i % 3);
+    packed_gh[2 * i + 1] = static_cast<int8_t>(i % 5);
+    if (i % 4 != 1) {
+      rows.push_back(i);
+    }
+  }
+  const auto* quant = reinterpret_cast<const score_t*>(packed_gh.data());
+  const data_size_t num_rows = static_cast<data_size_t>(rows.size());
+  std::vector<score_t> row_grad(num_rows), row_hess(num_rows);
+  for (data_size_t i = 0; i < num_rows; ++i) {
+    row_grad[i] = grad[rows[i]];
+    row_hess[i] = hess[rows[i]];
+  }
+
+  for (const int bits : {1, 2}) {
+    for (int num_bin = 1; num_bin <= (1 << bits); ++num_bin) {
+      std::unique_ptr<Bin> bin(Bin::CreateSubByteDenseBin(num_data, bits, true));
+      std::unique_ptr<Bin> reference(Bin::CreateDenseBin(num_data, 256));  // one byte per row
+      for (data_size_t i = 0; i < num_data; ++i) {
+        const uint32_t value = static_cast<uint32_t>((i * 5 + i / 9) % num_bin);
+        bin->Push(0, i, value);
+        reference->Push(0, i, value);
+      }
+      bin->FinishLoad();
+      reference->FinishLoad();
+      constexpr int kEntries = 8;  // gradient and Hessian of the 4 bins that 2 bits can hold
+      for (int kernel = 0; kernel < 12; ++kernel) {
+        SCOPED_TRACE("bits=" + std::to_string(bits) + " num_bin=" + std::to_string(num_bin) +
+                     " kernel=" + std::to_string(kernel));
+        const auto build = [&](const Bin& b, hist_t* out) {
+          switch (kernel) {
+            case 0: b.ConstructHistogram(0, num_data, grad.data(), hess.data(), out); break;
+            case 1: b.ConstructHistogram(rows.data(), 0, num_rows, row_grad.data(), row_hess.data(), out); break;
+            case 2: b.ConstructHistogram(0, num_data, grad.data(), out); break;
+            case 3: b.ConstructHistogram(rows.data(), 0, num_rows, row_grad.data(), out); break;
+            // counts as doubles: optional in DenseBin, which gives the same sums with a Hessian of 1
+            case 4:
+              if (&b == reference.get()) {
+                b.ConstructHistogram(0, num_data, grad.data(), ones.data(), out);
+              } else {
+                EXPECT_TRUE(b.ConstructHistogramDoubleCount(0, num_data, grad.data(), out));
+              }
+              break;
+            case 5:
+              if (&b == reference.get()) {
+                b.ConstructHistogram(rows.data(), 0, num_rows, row_grad.data(), ones.data(), out);
+              } else {
+                EXPECT_TRUE(b.ConstructHistogramDoubleCount(rows.data(), 0, num_rows, row_grad.data(), out));
+              }
+              break;
+            case 6: b.ConstructHistogramInt8(0, num_data, quant, quant, out); break;
+            case 7: b.ConstructHistogramInt8(rows.data(), 0, num_rows, quant, quant, out); break;
+            case 8: b.ConstructHistogramInt16(0, num_data, quant, quant, out); break;
+            case 9: b.ConstructHistogramInt16(rows.data(), 0, num_rows, quant, out); break;
+            case 10: b.ConstructHistogramInt32(0, num_data, quant, quant, out); break;
+            default: b.ConstructHistogramInt32(rows.data(), 0, num_rows, quant, out); break;
+          }
+        };
+        std::vector<hist_t> got(kEntries, 0.0), want(kEntries, 0.0);
+        std::fill(got.begin() + 2 * num_bin, got.end(), -0.0);
+        std::fill(want.begin() + 2 * num_bin, want.end(), -0.0);
+        build(*bin, got.data());
+        build(*reference, want.data());
+        EXPECT_EQ(std::memcmp(got.data(), want.data(), kEntries * sizeof(hist_t)), 0);
       }
     }
   }
