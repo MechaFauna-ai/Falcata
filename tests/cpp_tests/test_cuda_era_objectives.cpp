@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -605,6 +606,293 @@ TEST(CUDAEraObjectives, MetricOfEraObjectiveStaysOnDevice) {
   EXPECT_EQ(objective.num_calls, 0);
   EXPECT_NEAR(metric.Eval(device_scores.RawDataReadOnly(), &host_only)[0], raw, 1e-12);
   EXPECT_GT(host_only.num_calls, 0);
+}
+
+TEST(CUDAEraObjectives, SingleTargetManyErasGPUCombineParityAndDeterminism) {
+  // Exercises num_eras > kCombineBlockSize (600 > 256) so EraComputeGradParamsKernel runs multiple stride passes.
+  const int32_t n_eras = 600;
+  const int32_t n_rows = n_eras * 8;
+  for (bool with_weights : {false, true}) {
+    auto ds = MakeSyntheticEraDataset(n_rows, 4, n_eras, with_weights, true, 2026u + (with_weights ? 1u : 0u));
+    std::mt19937 rng(404u);
+    std::normal_distribution<double> ndist(0.0, 1.0);
+    std::vector<double> scores(static_cast<size_t>(n_rows));
+    for (int32_t i = 0; i < n_rows; ++i) {
+      const int32_t e = ds->metadata().eras()[i];
+      // Era 0 constant scores (zero prediction variance), era 1 large offset, others varied correlation.
+      if (e == 0) {
+        scores[static_cast<size_t>(i)] = 5.0;
+      } else if (e == 1) {
+        scores[static_cast<size_t>(i)] = 1e5 + 0.5 * static_cast<double>(ds->metadata().label()[i]);
+      } else {
+        const double sign = (e % 3 == 0) ? -0.4 : 0.6;
+        scores[static_cast<size_t>(i)] = sign * static_cast<double>(ds->metadata().label()[i]) + ndist(rng);
+      }
+    }
+    CUDAVector<double> d_scores;
+    d_scores.InitFromHostVector(scores);
+
+    for (const char* obj_name : {"era_corr", "era_sharpe"}) {
+      Config cfg;
+      cfg.objective = obj_name;
+      std::unique_ptr<EraObjective> cpu_obj(
+          std::string(obj_name) == "era_sharpe"
+              ? static_cast<EraObjective*>(new EraSharpeObjective(cfg))
+              : static_cast<EraObjective*>(new EraCorrObjective(cfg)));
+      std::unique_ptr<CUDAEraObjective> gpu_obj(
+          std::string(obj_name) == "era_sharpe"
+              ? static_cast<CUDAEraObjective*>(new CUDAEraSharpeObjective(cfg))
+              : static_cast<CUDAEraObjective*>(new CUDAEraCorrObjective(cfg)));
+      cpu_obj->Init(ds->metadata(), n_rows);
+      gpu_obj->Init(ds->metadata(), n_rows);
+
+      std::vector<score_t> cg(static_cast<size_t>(n_rows)), ch(static_cast<size_t>(n_rows));
+      cpu_obj->GetGradients(scores.data(), cg.data(), ch.data());
+
+      CUDAVector<score_t> dg1(static_cast<size_t>(n_rows)), dh1(static_cast<size_t>(n_rows));
+      CUDAVector<score_t> dg2(static_cast<size_t>(n_rows)), dh2(static_cast<size_t>(n_rows));
+      gpu_obj->GetGradients(d_scores.RawDataReadOnly(), dg1.RawData(), dh1.RawData());
+      gpu_obj->GetGradients(d_scores.RawDataReadOnly(), dg2.RawData(), dh2.RawData());
+
+      std::vector<score_t> gg1(static_cast<size_t>(n_rows)), gh1(static_cast<size_t>(n_rows));
+      std::vector<score_t> gg2(static_cast<size_t>(n_rows)), gh2(static_cast<size_t>(n_rows));
+      CopyFromCUDADeviceToHost<score_t>(gg1.data(), dg1.RawDataReadOnly(), gg1.size(), __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(gh1.data(), dh1.RawDataReadOnly(), gh1.size(), __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(gg2.data(), dg2.RawDataReadOnly(), gg2.size(), __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(gh2.data(), dh2.RawDataReadOnly(), gh2.size(), __FILE__, __LINE__);
+
+      double max_dg = 0.0, max_dh = 0.0;
+      for (int32_t i = 0; i < n_rows; ++i) {
+        ASSERT_EQ(gg1[i], gg2[i]);
+        ASSERT_EQ(gh1[i], gh2[i]);
+        ASSERT_TRUE(std::isfinite(gg1[i]) && std::isfinite(gh1[i]));
+        max_dg = std::max(max_dg, std::fabs(static_cast<double>(cg[i]) - static_cast<double>(gg1[i])));
+        max_dh = std::max(max_dh, std::fabs(static_cast<double>(ch[i]) - static_cast<double>(gh1[i])));
+      }
+      EXPECT_LT(max_dg, 1e-4) << "obj=" << obj_name << " with_weights=" << with_weights;
+      EXPECT_LT(max_dh, 1e-4) << "obj=" << obj_name << " with_weights=" << with_weights;
+    }
+  }
+}
+
+TEST(CUDAEraObjectives, MultiTargetPackedGPUCombineParityAndDeterminism) {
+  // Multi-target (K=8, 320 eras > 256) with missing labels, 1-row era, constant-label era,
+  // zero-variance predictions, weighted/unweighted rows, and an untrainable target.
+  const int32_t n_eras = 320;
+  const int32_t n_rows = n_eras * 6;
+  const int K = 8;
+  for (bool with_weights : {false, true}) {
+    auto ds = MakeSyntheticEraDataset(n_rows, 4, n_eras, with_weights, false, 505u + (with_weights ? 1u : 0u));
+    std::mt19937 rng(707u);
+    std::normal_distribution<double> ndist(0.0, 1.0);
+    std::uniform_real_distribution<double> u01(0.0, 1.0);
+
+    // Override eras to include a 1-row era (last era) and build column-major [K, n_rows] labels with NaNs.
+    std::vector<int32_t> eras(static_cast<size_t>(n_rows));
+    for (int32_t i = 0; i < n_rows; ++i) {
+      eras[static_cast<size_t>(i)] = (i == 0) ? (n_eras - 1) : (i % (n_eras - 1));
+    }
+    ds->SetIntField("era", eras.data(), n_rows);
+
+    std::vector<label_t> labels(static_cast<size_t>(K) * static_cast<size_t>(n_rows), 0.0f);
+    std::vector<double> scores(static_cast<size_t>(K) * static_cast<size_t>(n_rows), 0.0);
+    for (int k = 0; k < K; ++k) {
+      for (int32_t i = 0; i < n_rows; ++i) {
+        const size_t idx = static_cast<size_t>(k) * static_cast<size_t>(n_rows) + static_cast<size_t>(i);
+        const int32_t e = eras[static_cast<size_t>(i)];
+        if (k == K - 1) {
+          // Untrainable target: all NaN labels.
+          labels[idx] = std::numeric_limits<label_t>::quiet_NaN();
+        } else if (e == n_eras - 2) {
+          // Constant label era.
+          labels[idx] = 3.0f;
+        } else if (k > 0 && u01(rng) < 0.25) {
+          labels[idx] = std::numeric_limits<label_t>::quiet_NaN();
+        } else {
+          labels[idx] = static_cast<label_t>(ndist(rng));
+        }
+        scores[idx] = (e == 0) ? 4.0 : (0.3 * static_cast<double>(std::isfinite(labels[idx]) ? labels[idx] : 0.0f) + ndist(rng));
+      }
+    }
+    ds->SetFloatField("label", labels.data(), static_cast<int>(labels.size()));
+    CUDAVector<double> d_scores;
+    d_scores.InitFromHostVector(scores);
+
+    for (const char* obj_name : {"era_corr", "era_sharpe"}) {
+      Config cfg;
+      cfg.objective = obj_name;
+      cfg.num_class = K;
+      std::unique_ptr<EraObjective> cpu_obj(
+          std::string(obj_name) == "era_sharpe"
+              ? static_cast<EraObjective*>(new EraSharpeObjective(cfg))
+              : static_cast<EraObjective*>(new EraCorrObjective(cfg)));
+      std::unique_ptr<CUDAEraObjective> gpu_obj(
+          std::string(obj_name) == "era_sharpe"
+              ? static_cast<CUDAEraObjective*>(new CUDAEraSharpeObjective(cfg))
+              : static_cast<CUDAEraObjective*>(new CUDAEraCorrObjective(cfg)));
+      cpu_obj->Init(ds->metadata(), n_rows);
+      gpu_obj->Init(ds->metadata(), n_rows);
+
+      const size_t total = static_cast<size_t>(K) * static_cast<size_t>(n_rows);
+      std::vector<score_t> cg(total, 0.0f), ch(total, 0.0f);
+      cpu_obj->GetGradients(scores.data(), cg.data(), ch.data());
+
+      CUDAVector<score_t> dg1(total), dh1(total), dg2(total), dh2(total);
+      gpu_obj->GetGradients(d_scores.RawDataReadOnly(), dg1.RawData(), dh1.RawData());
+      gpu_obj->GetGradients(d_scores.RawDataReadOnly(), dg2.RawData(), dh2.RawData());
+
+      std::vector<score_t> gg1(total), gh1(total), gg2(total), gh2(total);
+      CopyFromCUDADeviceToHost<score_t>(gg1.data(), dg1.RawDataReadOnly(), total, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(gh1.data(), dh1.RawDataReadOnly(), total, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(gg2.data(), dg2.RawDataReadOnly(), total, __FILE__, __LINE__);
+      CopyFromCUDADeviceToHost<score_t>(gh2.data(), dh2.RawDataReadOnly(), total, __FILE__, __LINE__);
+
+      double max_dg = 0.0, max_dh = 0.0;
+      for (size_t idx = 0; idx < total; ++idx) {
+        ASSERT_EQ(gg1[idx], gg2[idx]);
+        ASSERT_EQ(gh1[idx], gh2[idx]);
+        ASSERT_TRUE(std::isfinite(gg1[idx]) && std::isfinite(gh1[idx]));
+        max_dg = std::max(max_dg, std::fabs(static_cast<double>(cg[idx]) - static_cast<double>(gg1[idx])));
+        max_dh = std::max(max_dh, std::fabs(static_cast<double>(ch[idx]) - static_cast<double>(gh1[idx])));
+      }
+      // Untrainable target (k = K - 1) must emit exact zeros.
+      for (int32_t i = 0; i < n_rows; ++i) {
+        const size_t idx = static_cast<size_t>(K - 1) * static_cast<size_t>(n_rows) + static_cast<size_t>(i);
+        EXPECT_FLOAT_EQ(gg1[idx], 0.0f);
+        EXPECT_FLOAT_EQ(gh1[idx], 0.0f);
+      }
+      EXPECT_LT(max_dg, 1e-4) << "obj=" << obj_name << " with_weights=" << with_weights;
+      EXPECT_LT(max_dh, 1e-4) << "obj=" << obj_name << " with_weights=" << with_weights;
+    }
+  }
+}
+
+TEST(CUDAEraObjectives, SharpeIdenticalEraCorrelationsRemainNonZeroAndMatchCPU) {
+  // Regression for 19 identical unweighted eras where r_e == 0.8 and a naive unshifted sum
+  // can round mu_r 1 ULP below r_e, amplifying dr / sharpe_eps^2 and zeroing all Sharpe weights.
+  const int32_t n_eras = 19;
+  const int32_t n_rows = n_eras * 2;
+  auto ds = MakeSyntheticEraDataset(n_rows, 2, n_eras, false, false, 1919u);
+  std::vector<int32_t> eras(static_cast<size_t>(n_rows));
+  std::vector<label_t> labels(static_cast<size_t>(n_rows));
+  std::vector<double> scores(static_cast<size_t>(n_rows));
+  for (int32_t e = 0; e < n_eras; ++e) {
+    eras[static_cast<size_t>(2 * e)] = e;
+    eras[static_cast<size_t>(2 * e + 1)] = e;
+    labels[static_cast<size_t>(2 * e)] = -1.0f;
+    labels[static_cast<size_t>(2 * e + 1)] = 1.0f;
+    scores[static_cast<size_t>(2 * e)] = -4.0;
+    scores[static_cast<size_t>(2 * e + 1)] = 4.0;
+  }
+  ds->SetIntField("era", eras.data(), n_rows);
+  ds->SetFloatField("label", labels.data(), n_rows);
+
+  Config cfg;
+  cfg.objective = "era_sharpe";
+  cfg.era_corr_eps = 3.0;
+  cfg.era_sharpe_eps = 1e-12;
+  cfg.era_sharpe_min_weight = 0.0;
+
+  EraSharpeObjective cpu_obj(cfg);
+  CUDAEraSharpeObjective gpu_obj(cfg);
+  cpu_obj.Init(ds->metadata(), n_rows);
+  gpu_obj.Init(ds->metadata(), n_rows);
+
+  std::vector<score_t> cg(static_cast<size_t>(n_rows)), ch(static_cast<size_t>(n_rows));
+  cpu_obj.GetGradients(scores.data(), cg.data(), ch.data());
+
+  CUDAVector<double> d_scores;
+  d_scores.InitFromHostVector(scores);
+  CUDAVector<score_t> dg(static_cast<size_t>(n_rows)), dh(static_cast<size_t>(n_rows));
+  gpu_obj.GetGradients(d_scores.RawDataReadOnly(), dg.RawData(), dh.RawData());
+  std::vector<score_t> gg(static_cast<size_t>(n_rows)), gh(static_cast<size_t>(n_rows));
+  CopyFromCUDADeviceToHost<score_t>(gg.data(), dg.RawDataReadOnly(), gg.size(), __FILE__, __LINE__);
+  CopyFromCUDADeviceToHost<score_t>(gh.data(), dh.RawDataReadOnly(), gh.size(), __FILE__, __LINE__);
+
+  for (int32_t i = 0; i < n_rows; ++i) {
+    EXPECT_NEAR(static_cast<double>(ch[i]), 1.0, 1e-5);
+    EXPECT_NEAR(static_cast<double>(gh[i]), 1.0, 1e-5);
+    EXPECT_NEAR(static_cast<double>(cg[i]), static_cast<double>(gg[i]), 1e-5);
+    EXPECT_NE(gg[i], 0.0f);
+  }
+}
+
+TEST(CUDAEraObjectives, MultiStrideWarpCombineOver32BlocksPerEraAndZeroWeights) {
+  // 40,000 rows per era -> 40 stats blocks per era (> kWarpSize = 32), exercising multiple warp strides
+  // in EraCombineMeanKernel and EraCombineVarCovKernel, with K=2 targets, explicit zero weights,
+  // and one target having only 1 valid era (untrainable for era_sharpe).
+  const int32_t rows_per_era = 40000;
+  const int32_t n_eras = 2;
+  const int32_t n_rows = rows_per_era * n_eras;
+  const int K = 2;
+  auto ds = MakeSyntheticEraDataset(n_rows, 2, n_eras, true, false, 4040u);
+
+  std::mt19937 rng(4242u);
+  std::normal_distribution<double> ndist(0.0, 1.0);
+  std::vector<label_t> weights(static_cast<size_t>(n_rows));
+  std::vector<label_t> labels(static_cast<size_t>(K) * static_cast<size_t>(n_rows));
+  std::vector<double> scores(static_cast<size_t>(K) * static_cast<size_t>(n_rows));
+  for (int32_t i = 0; i < n_rows; ++i) {
+    weights[static_cast<size_t>(i)] = (i % 7 == 0) ? 0.0f : static_cast<label_t>(0.5 + (i % 5) * 0.25);
+    const int32_t e = ds->metadata().eras()[i];
+    const double y0 = ndist(rng);
+    labels[static_cast<size_t>(i)] = static_cast<label_t>(y0);
+    // Target 1: era 1 has constant labels -> only 1 valid era (trainable for era_corr, untrainable for era_sharpe).
+    labels[static_cast<size_t>(n_rows) + static_cast<size_t>(i)] =
+        (e == 1) ? 5.0f : static_cast<label_t>(ndist(rng));
+    scores[static_cast<size_t>(i)] = 0.25 * y0 + ndist(rng);
+    scores[static_cast<size_t>(n_rows) + static_cast<size_t>(i)] = ndist(rng);
+  }
+  ds->SetFloatField("weight", weights.data(), n_rows);
+  ds->SetFloatField("label", labels.data(), static_cast<int>(labels.size()));
+  CUDAVector<double> d_scores;
+  d_scores.InitFromHostVector(scores);
+
+  for (const char* obj_name : {"era_corr", "era_sharpe"}) {
+    Config cfg;
+    cfg.objective = obj_name;
+    cfg.num_class = K;
+    std::unique_ptr<EraObjective> cpu_obj(
+        std::string(obj_name) == "era_sharpe"
+            ? static_cast<EraObjective*>(new EraSharpeObjective(cfg))
+            : static_cast<EraObjective*>(new EraCorrObjective(cfg)));
+    std::unique_ptr<CUDAEraObjective> gpu_obj(
+        std::string(obj_name) == "era_sharpe"
+            ? static_cast<CUDAEraObjective*>(new CUDAEraSharpeObjective(cfg))
+            : static_cast<CUDAEraObjective*>(new CUDAEraCorrObjective(cfg)));
+    cpu_obj->Init(ds->metadata(), n_rows);
+    gpu_obj->Init(ds->metadata(), n_rows);
+
+    const size_t total = static_cast<size_t>(K) * static_cast<size_t>(n_rows);
+    std::vector<score_t> cg(total), ch(total);
+    cpu_obj->GetGradients(scores.data(), cg.data(), ch.data());
+
+    CUDAVector<score_t> dg(total), dh(total);
+    gpu_obj->GetGradients(d_scores.RawDataReadOnly(), dg.RawData(), dh.RawData());
+    std::vector<score_t> gg(total), gh(total);
+    CopyFromCUDADeviceToHost<score_t>(gg.data(), dg.RawDataReadOnly(), total, __FILE__, __LINE__);
+    CopyFromCUDADeviceToHost<score_t>(gh.data(), dh.RawDataReadOnly(), total, __FILE__, __LINE__);
+
+    double max_dg = 0.0, max_dh = 0.0;
+    for (size_t idx = 0; idx < total; ++idx) {
+      ASSERT_TRUE(std::isfinite(gg[idx]) && std::isfinite(gh[idx]));
+      const int32_t row = static_cast<int32_t>(idx % static_cast<size_t>(n_rows));
+      if (weights[static_cast<size_t>(row)] == 0.0f) {
+        EXPECT_FLOAT_EQ(gg[idx], 0.0f);
+        EXPECT_FLOAT_EQ(gh[idx], 0.0f);
+      }
+      max_dg = std::max(max_dg, std::fabs(static_cast<double>(cg[idx]) - static_cast<double>(gg[idx])));
+      max_dh = std::max(max_dh, std::fabs(static_cast<double>(ch[idx]) - static_cast<double>(gh[idx])));
+    }
+    if (std::string(obj_name) == "era_sharpe") {
+      for (int32_t i = 0; i < n_rows; ++i) {
+        EXPECT_FLOAT_EQ(gg[static_cast<size_t>(n_rows) + static_cast<size_t>(i)], 0.0f);
+        EXPECT_FLOAT_EQ(gh[static_cast<size_t>(n_rows) + static_cast<size_t>(i)], 0.0f);
+      }
+    }
+    EXPECT_LT(max_dg, 1e-4) << "obj=" << obj_name;
+    EXPECT_LT(max_dh, 1e-4) << "obj=" << obj_name;
+  }
 }
 
 }  // namespace
