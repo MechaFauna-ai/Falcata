@@ -1015,6 +1015,23 @@ __global__ void FoldContribKernel(const double* contrib, int32_t num_model_featu
   dst[num_input_features] = __dadd_rn(dst[num_input_features], __dmul_rn(weight, src[num_model_features]));
 }
 
+__global__ void ScaleContribInPlaceKernel(double* contrib, int32_t num_features, double weight,
+                                          int64_t num_output_row) {
+  const int64_t stride = static_cast<int64_t>(num_features) + 1;
+  const int64_t total = num_output_row * stride;
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total) {
+    return;
+  }
+  const int64_t col = idx % stride;
+  const double v = contrib[idx];
+  if (col < num_features) {
+    contrib[idx] = (v == 0.0) ? 0.0 : __dadd_rn(0.0, __dmul_rn(weight, v));
+  } else {
+    contrib[idx] = __dadd_rn(0.0, __dmul_rn(weight, v));
+  }
+}
+
 __global__ void DivDoubleKernel(double* out, int64_t n, double denom) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) {
@@ -1206,6 +1223,16 @@ void LaunchFoldContribKernel(const double* contrib, int32_t num_model_features, 
   if (total <= 0) return;
   FoldContribKernel<<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
       contrib, num_model_features, num_input_features, offsets, cols, shares, weight, total, out);
+  CUDASUCCESS_OR_FATAL(cudaGetLastError());
+}
+
+void LaunchScaleContribInPlaceKernel(double* contrib, int32_t num_features, double weight,
+                                     int64_t num_row, int num_class, cudaStream_t stream) {
+  const int64_t total_rows = num_row * static_cast<int64_t>(num_class);
+  const int64_t total = total_rows * (static_cast<int64_t>(num_features) + 1);
+  if (total <= 0) return;
+  ScaleContribInPlaceKernel<<<Blocks(total, kRowBlockSize), kRowBlockSize, 0, stream>>>(
+      contrib, num_features, weight, total_rows);
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
 }
 

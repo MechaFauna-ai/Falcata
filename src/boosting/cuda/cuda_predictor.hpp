@@ -315,6 +315,9 @@ void LaunchAddClassInterceptsKernel(double* acc, const double* class_intercepts,
 void LaunchFoldContribKernel(const double* contrib, int32_t num_model_features, int32_t num_input_features,
                              const int64_t* offsets, const int32_t* cols, const double* shares, double weight,
                              int64_t num_row, int num_class, double* out, cudaStream_t stream);
+/*! \brief In-place identity-map scaling matching InputContribMap::AddFolded when no pools or column_sources apply */
+void LaunchScaleContribInPlaceKernel(double* contrib, int32_t num_features, double weight,
+                                     int64_t num_row, int num_class, cudaStream_t stream);
 void LaunchDivDoubleKernel(double* out, int64_t n, double denom, cudaStream_t stream);
 template <typename TIn>
 void LaunchGatherFloatColsKernel(const TIn* raw_data, int32_t raw_num_col, int64_t raw_row_stride,
@@ -375,6 +378,9 @@ struct CUDACSRPredictRequest {
   int device_id = -1;
   bool deterministic = false;
   bool ordinal_mean = false;
+  bool fold_contrib_to_input = false;
+  const int32_t* column_sources = nullptr;
+  int32_t num_source_columns = 0;
   EarlyStopConfig early_stop;
   void* out = nullptr;
 };
@@ -387,6 +393,9 @@ struct CUDAArrowPredictRequest {
   int device_id = -1;
   bool deterministic = false;
   bool ordinal_mean = false;
+  bool fold_contrib_to_input = false;
+  const int32_t* column_sources = nullptr;
+  int32_t num_source_columns = 0;
   EarlyStopConfig early_stop;
   void* out = nullptr;
 };
@@ -569,6 +578,7 @@ size_t TileWsSharedBytes(const PredictPlan& plan, int num_col, size_t input_elem
 size_t MaxSharedBytesPerBlock();
 
 class CUDADeviceCatCTRPool;
+class CUDADeviceContribMap;
 class CUDADeviceFeaturePool;
 class CUDADeviceObliquePool;
 class CUDAPackedForest;
@@ -597,13 +607,18 @@ struct CUDAPredictRequest {
   int64_t row_stride = 0;       // in elements; host inputs must be C or F contiguous
   int64_t col_stride = 0;
   bool on_device = false;       // data and out are device pointers (else host pointers)
-  bool out_on_device = false;   // when !on_device, write raw scores or leaf indices directly to a device pointer (no D2H copy)
+  bool out_on_device = false;   // when !on_device, write raw scores, leaf indices, or folded contribs directly to a device pointer
+  bool out_on_host = false;     // when on_device && fold_contrib_to_input, copy folded contribs directly to host out
   int predict_type = 0;         // C_API_PREDICT_NORMAL, _RAW_SCORE or _LEAF_INDEX
   int device_id = -1;           // host inputs: the device to use (-1: the current device)
   cudaStream_t stream = nullptr;  // device inputs: the stream the input was written on
   bool deterministic = false;   // raw scores: sum in tree order (bit-identical to the CPU), else the pairwise sum
   bool snap_zero = true;        // snap |x| <= 1e-35f to 0.0 (true for dense matrices, false for CSR/Arrow)
   bool ordinal_mean = false;    // when predict_type == NORMAL on ordinal_cdf, reduce each chunk to E[y|x] on device
+  bool fold_contrib_to_input = false;  // C_API_PREDICT_CONTRIB: fold internal features to input columns + RF/temp scale on GPU
+  const int32_t* column_sources = nullptr;  // optional [expected_input_cols * 2], as FLC_BoosterContribToInput
+  int32_t num_source_columns = 0;           // number of columns column_sources refers to
+  std::shared_ptr<const CUDADeviceContribMap> prebuilt_contrib_map;  // optional pre-uploaded map reused across outer chunks
   EarlyStopConfig early_stop;
   void* out = nullptr;          // doubles [num_row][num_output], [num_row] for ordinal_mean, or int32 [num_row][num_tree]
 };
@@ -687,6 +702,7 @@ class CUDAPredictor {
   std::shared_ptr<const CUDAPackedForest> GetForest(const Boosting* boosting, int device_id, bool double_thresholds,
                                                     bool compact);
   std::shared_ptr<const CUDADeviceCatCTRPool> GetCatCTRPool(const Boosting* boosting, int device_id);
+  std::shared_ptr<const CUDADeviceContribMap> GetContribMap(const Boosting* boosting, int device_id);
   std::shared_ptr<const CUDADeviceFeaturePool> GetFeaturePool(const Boosting* boosting, int device_id);
   std::shared_ptr<const CUDADeviceObliquePool> GetObliquePool(const Boosting* boosting, int device_id);
   std::mutex mutex_;
@@ -696,6 +712,8 @@ class CUDAPredictor {
   std::map<const Boosting*, std::unique_ptr<CUDAPredictor>> sub_predictors_;
   // device -> cached device-resident copy of boosting's EmbeddedCatCTRPool
   std::map<int, std::shared_ptr<const CUDADeviceCatCTRPool>> cat_ctr_pools_;
+  // device -> cached device-resident default InputContribMap (when column_sources == nullptr)
+  std::map<int, std::shared_ptr<const CUDADeviceContribMap>> contrib_maps_;
   // device -> cached device-resident copy of boosting's EmbeddedFeaturePool
   std::map<int, std::shared_ptr<const CUDADeviceFeaturePool>> feature_pools_;
   // device -> cached device-resident copy of boosting's EmbeddedObliquePool
@@ -703,7 +721,8 @@ class CUDAPredictor {
   std::mutex scratch_mutex_;
   // (device, stream lane, use): 0=pairwise span sums, 1=host input chunk, 2=host output chunk,
   // 3=TreeSHAP scratch, 4=augmented oblique input chunk, 5=augmented CatCTR input chunk,
-  // 6=augmented FeaturePool input chunk
+  // 6=augmented FeaturePool input chunk, 7=VE/PGBM temp, 10=unfolded TreeSHAP chunk,
+  // 11=device-input folded contrib host-staging chunk
   std::map<std::tuple<int, int, int>, std::unique_ptr<CUDAVector<char>>> scratch_;
   std::map<std::pair<int, int>, cudaStream_t> streams_;   // (device, lane): the chunk streams of host inputs
 };

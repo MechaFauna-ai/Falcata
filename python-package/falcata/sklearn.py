@@ -1853,6 +1853,83 @@ class FalcataModel(_FalcataModelBase):
 
         return _partial_dependence(self, features, X=X, **kwargs)
 
+    def _predict_contrib_to_input_cuda(
+        self,
+        X: Any,
+        *,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        derived_from: Optional[np.ndarray] = None,
+        num_source_columns: int = 0,
+        validate_features: bool = False,
+        **kwargs: Any,
+    ) -> Optional[np.ndarray]:
+        if not self.__sklearn_is_fitted__():
+            raise FalcataNotFittedError("Estimator not fitted, call fit before exploiting the model.")
+        if getattr(type(X), "__module__", "").startswith("dask.") or hasattr(self, "client"):
+            return None
+        is_host_known = (
+            type(X) is np.ndarray or isinstance(X, pd_DataFrame) or type(X).__module__.startswith("scipy.sparse")
+        )
+        cai = None if is_host_known else getattr(X, "__cuda_array_interface__", None)
+        device = kwargs.get("device")
+        if device == "auto":
+            device = None
+        # For C_API_PREDICT_CONTRIB, host inputs only run on CUDA when device="cuda" is explicitly requested.
+        # Returning early here avoids duplicate _get_base_predict_params() / RNG draws / validation on CPU.
+        if cai is None and device != "cuda":
+            return None
+        predict_params = self._get_base_predict_params()
+        if kwargs:
+            for alias in _ConfigAliases.get_by_alias(*kwargs.keys()):
+                predict_params.pop(alias, None)
+            predict_params.update(kwargs)
+        if cai is not None:
+            shape = cai.get("shape")
+            if not isinstance(shape, tuple) or len(shape) != 2:
+                ndim = len(shape) if isinstance(shape, tuple) else "invalid"
+                raise ValueError(f"Expected 2D array, got {ndim}D array instead.")
+            if shape[0] < 1:
+                raise ValueError(
+                    f"Found array with {shape[0]} sample(s) (shape={shape}) while a minimum of 1 is required."
+                )
+            disable_shape_check = any(bool(predict_params.get(a)) for a in _disable_shape_check_aliases())
+            expected_features = getattr(self, "n_features_in_", self._n_features)
+            if not disable_shape_check and shape[1] != expected_features:
+                raise ValueError(
+                    f"X has {shape[1]} features, but {type(self).__name__} is expecting "
+                    f"{expected_features} features as input."
+                )
+        elif (
+            type(X) is np.ndarray
+            and X.ndim == 2
+            and X.shape[0] >= 1
+            and X.dtype.kind in ("f", "i", "u", "b")
+            and X.shape[1] == getattr(self, "n_features_in_", self._n_features)
+            and not hasattr(self, "feature_names_in_")
+        ):
+            pass
+        elif not isinstance(X, pd_DataFrame) and not _is_arrow_dataframe(X):
+            X = _FalcataValidateData(
+                self,
+                X,
+                reset=False,
+                accept_sparse=True,
+                ensure_all_finite=False,
+                ensure_min_samples=1,
+            )
+        predict_params = _choose_param_value("num_threads", predict_params, self.n_jobs)
+        predict_params["num_threads"] = self._process_n_jobs(predict_params["num_threads"])
+        return self._Booster._predict_contrib_to_input_cuda(  # type: ignore[union-attr]
+            X,
+            start_iteration=start_iteration,
+            num_iteration=num_iteration,
+            derived_from=derived_from,
+            num_source_columns=num_source_columns,
+            validate_features=validate_features,
+            **predict_params,
+        )
+
     def shap_explanation(
         self,
         X: Any,
@@ -1882,6 +1959,7 @@ class FalcataModel(_FalcataModelBase):
             booster,
             X,
             predict=self.predict,
+            cuda_predict=self._predict_contrib_to_input_cuda,
             start_iteration=start_iteration,
             num_iteration=num_iteration,
             **kwargs,

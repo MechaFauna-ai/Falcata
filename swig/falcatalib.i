@@ -260,6 +260,10 @@
 %ignore FLC_BoosterPredictForCSCCUDA;
 %ignore FLC_BoosterPredictSparseOutputCUDA;
 %ignore FLC_BoosterPredictForArrowStreamCUDA;
+%ignore FLC_BoosterPredictContribToInputForMatCUDA;
+%ignore FLC_BoosterPredictContribToInputForCSRCUDA;
+%ignore FLC_BoosterPredictContribToInputForCSCCUDA;
+%ignore FLC_BoosterPredictContribToInputForArrowStreamCUDA;
 %ignore FLC_PairedGroupBootstrap;
 %ignore FLC_GroupBootstrapDraw;
 %ignore FLC_NeuralTabularFitCVEx2;
