@@ -45,7 +45,7 @@ void ComputeCpuReference(
     bool bad = false;
     for (int f = 0; f < nf; ++f) {
       const float v = raw_data[static_cast<size_t>(feat_cols[f]) * num_data_stride + idx];
-      if (std::isnan(v)) {
+      if (!std::isfinite(v)) {
         bad = true;
         break;
       }
@@ -298,9 +298,14 @@ TEST(CUDALinearGramOzaki2, HandlesNaNMaskingAllNaNAndNonFiniteFallback) {
   EXPECT_EQ(got_nz, ref_nz);
   EXPECT_LT(RelativeL2Error(ref_gram, got_gram, 0, ref_gram.size()), 1e-13);
 
-  // Non-finite x on a complete row must trigger clean fallback (return false).
+  // Non-finite x (Inf) is masked like NaN when has_nan=true (matching CPU !isfinite),
+  // and triggers clean fallback (return false) when has_nan=false.
   raw[static_cast<size_t>(3) * n + 1] = pinf;
-  EXPECT_FALSE(RunOzaki2Case(nf, n, true, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
+  ComputeCpuReference(nf, n, indices, raw, n, g, h, cols, &ref_gram, &ref_nz);
+  ASSERT_TRUE(RunOzaki2Case(nf, n, true, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
+  EXPECT_EQ(got_nz, ref_nz);
+  EXPECT_LT(RelativeL2Error(ref_gram, got_gram, 0, ref_gram.size()), 1e-13);
+  EXPECT_FALSE(RunOzaki2Case(nf, n, false, false, indices, raw, n, g, h, cols, &ws, &got_gram, &got_nz));
 
   // Restore finite x, poison g on a complete row -> must return false.
   raw[static_cast<size_t>(3) * n + 1] = 1.0f;

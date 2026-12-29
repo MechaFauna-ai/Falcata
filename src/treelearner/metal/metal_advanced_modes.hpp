@@ -260,7 +260,8 @@ class MetalAdvancedModes {
                        bool is_first_tree,
                        const data_size_t* indices,
                        const std::vector<data_size_t>& leaf_begin,
-                       const std::vector<data_size_t>& leaf_count) const;
+                       const std::vector<data_size_t>& leaf_count,
+                       bool is_constant_hessian = false) const;
 
   /*! \brief Add piecewise-linear leaf predictions to out_score for partitioned rows. */
   void AddLinearPredictionToScore(const Tree* tree,

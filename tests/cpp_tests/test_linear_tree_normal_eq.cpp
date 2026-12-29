@@ -125,33 +125,56 @@ void ReferenceCalculateLinear(Falcata::Tree* tree,
     }
   }
 
+  std::vector<std::vector<double>> leaf_xthx(num_leaves);
+  std::vector<std::vector<double>> leaf_xtg(num_leaves);
+  std::vector<int> leaf_nz(num_leaves, 0);
+  double sum_h_all = 0.0;
+  int64_t cnt_all = 0;
   for (int l = 0; l < num_leaves; ++l) {
     const int nf = static_cast<int>(leaf_features[l].size());
-    std::vector<double> xthx((nf + 1) * (nf + 2) / 2, 0.0);
-    std::vector<double> xtg(nf + 1, 0.0);
+    leaf_xthx[l].assign((nf + 1) * (nf + 2) / 2, 0.0);
+    leaf_xtg[l].assign(nf + 1, 0.0);
     int total_nz = 0;
     for (int t = 0; t < num_threads; ++t) {
-      for (size_t j = 0; j < xthx.size(); ++j) xthx[j] += xthx_t[t][l][j];
-      for (size_t j = 0; j < xtg.size(); ++j) xtg[j] += xtg_t[t][l][j];
+      for (size_t j = 0; j < leaf_xthx[l].size(); ++j) leaf_xthx[l][j] += xthx_t[t][l][j];
+      for (size_t j = 0; j < leaf_xtg[l].size(); ++j) leaf_xtg[l][j] += xtg_t[t][l][j];
       if constexpr (HAS_NAN) total_nz += nonzero_t[t][l];
     }
     if constexpr (!HAS_NAN) total_nz = leaf_counts[l];
+    leaf_nz[l] = total_nz;
+    if (total_nz > 0) {
+      const double leaf_h = leaf_xthx[l].back();
+      if (std::isfinite(leaf_h) && leaf_h > 0.0) {
+        sum_h_all += leaf_h;
+        cnt_all += total_nz;
+      }
+    }
+  }
+  const double tree_mean_h = (cnt_all > 0) ? (sum_h_all / static_cast<double>(cnt_all)) : 0.0;
 
+  for (int l = 0; l < num_leaves; ++l) {
+    const int nf = static_cast<int>(leaf_features[l].size());
+    const int total_nz = leaf_nz[l];
     if (total_nz < nf + 1) {
       if (is_refit) {
-        const double old_const = tree->LeafConst(l);
-        tree->SetLeafConst(l, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(l) * tree->shrinkage());
-        tree->SetLeafCoeffs(l, std::vector<double>(nf, 0.0));
-        tree->SetLeafFeaturesInner(l, leaf_features[l]);
+        Falcata::LinearLeafSolver::StoreRefitConstant(
+            tree, l, leaf_features[l], dataset, decay_rate, tree->shrinkage());
       } else {
         tree->SetLeafConst(l, tree->LeafOutput(l));
       }
       continue;
     }
+    Falcata::LinearLeafSolver::SolveOptions solve_opts;
+    solve_opts.stabilize = true;
+    solve_opts.use_hessian_prior = false;
+    solve_opts.leaf_count = total_nz;
+    solve_opts.tree_mean_h = tree_mean_h;
+    solve_opts.max_delta_step = 0.0;
     Falcata::LinearLeafSolver::SolveAndStore(
-        tree, l, nf, xthx.data(), xtg.data(),
+        tree, l, nf, leaf_xthx[l].data(), leaf_xtg[l].data(),
         leaf_features[l], dataset, linear_lambda,
-        is_refit, decay_rate, tree->shrinkage(), leaf_old_coeff_idx[l]);
+        is_refit, decay_rate, tree->shrinkage(), leaf_old_coeff_idx[l],
+        solve_opts);
   }
 }
 

@@ -147,6 +147,7 @@ def test_cox_shift_invariance_and_edge_cases():
                 "min_data_in_leaf": 1,
                 "min_sum_hessian_in_leaf": 0.0,
                 "lambda_l2": 0.0,
+                "max_delta_step": 0.0,
                 "learning_rate": 1.0,
                 "verbose": -1,
             },

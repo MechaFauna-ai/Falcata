@@ -2159,6 +2159,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   std::vector<int8_t> linear_contains_nan_;
   // per numeric column (cuda_raw_data_ slot) whether its raw values hold a NaN
   std::vector<int8_t> linear_col_contains_nan_;
+  // cached per-inner-feature robust scales for stabilized leaf fits
+  std::vector<double> linear_feature_scales_;
   // grow-only scratch for Ozaki II INT8 Tensor Core wide-leaf Gram computation (allocated lazily)
   mutable std::unique_ptr<CUDALinearGramOzaki2Workspace> cuda_linear_ozaki2_ws_;
   // device copies of the fitted per-leaf linear model, used by the score kernel.
