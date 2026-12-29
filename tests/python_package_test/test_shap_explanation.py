@@ -520,3 +520,200 @@ def test_permutation_explainer_covers_the_refused_models(rng_fixed_seed):
     model = flc.FalcataRegressor(n_estimators=5, linear_tree=True, verbose=-1).fit(X, X[:, 0] + X[:, 1] * X[:, 2])
     explanation = shap.PermutationExplainer(model.predict, X[:50])(X[50:60])
     np.testing.assert_allclose(explanation.values.sum(axis=1) + explanation.base_values, model.predict(X[50:60]))
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires TASK=cuda")
+@pytest.mark.parametrize("pools", [(), ("ctr",), ("features",), ("oblique",), ("ctr", "features", "oblique")])
+@pytest.mark.parametrize("objective", ["regression", "binary", "multiclass"])
+@pytest.mark.parametrize("forest", [False, True])
+def test_cuda_gpu_fold_matches_cpu_bit_exact_across_layouts_and_formats(rng_fixed_seed, objective, pools, forest):
+    sparse = pytest.importorskip("scipy.sparse")
+    booster, X, _ = _train(rng_fixed_seed, objective, forest=forest, pools=pools, rounds=6)
+    cpu_f64 = booster.shap_explanation(X, device="cpu")
+    cpu_f32 = booster.shap_explanation(X.astype(np.float32), device="cpu")
+
+    for det in (False, True):
+        gpu_c64 = booster.shap_explanation(X, device="cuda", deterministic=det)
+        np.testing.assert_array_equal(gpu_c64.values, cpu_f64.values)
+        np.testing.assert_array_equal(gpu_c64.base_values, cpu_f64.base_values)
+
+    gpu_f64 = booster.shap_explanation(np.asfortranarray(X), device="cuda")
+    np.testing.assert_array_equal(gpu_f64.values, cpu_f64.values)
+    np.testing.assert_array_equal(gpu_f64.base_values, cpu_f64.base_values)
+
+    gpu_c32 = booster.shap_explanation(X.astype(np.float32), device="cuda")
+    np.testing.assert_array_equal(gpu_c32.values, cpu_f32.values)
+    np.testing.assert_array_equal(gpu_c32.base_values, cpu_f32.base_values)
+
+    # Sparse CSR & CSC (exact parity against CPU sparse)
+    for convert in (sparse.csr_matrix, sparse.csc_matrix):
+        sp = convert(X)
+        cpu_sp = booster.shap_explanation(sp, device="cpu")
+        gpu_sp = booster.shap_explanation(sp, device="cuda")
+        np.testing.assert_array_equal(gpu_sp.values, cpu_sp.values)
+        np.testing.assert_array_equal(gpu_sp.base_values, cpu_sp.base_values)
+
+    # Arrow table (when pyarrow is installed)
+    if importlib.util.find_spec("pyarrow") is not None:
+        import pyarrow as pa  # noqa: PLC0415
+
+        table = pa.table({f"c{i}": X[:, i] for i in range(X.shape[1])})
+        cpu_arrow = booster.shap_explanation(table, device="cpu")
+        gpu_arrow = booster.shap_explanation(table, device="cuda")
+        np.testing.assert_array_equal(gpu_arrow.values, cpu_arrow.values)
+        np.testing.assert_array_equal(gpu_arrow.base_values, cpu_arrow.base_values)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires TASK=cuda")
+def test_cuda_gpu_fold_device_array_sklearn_and_diverse_ensemble(rng_fixed_seed):
+    pd = pytest.importorskip("pandas")
+    rng = rng_fixed_seed
+    booster, X, _ = _train(rng, "regression", pools=("oblique",), rounds=6)
+    cpu = booster.shap_explanation(X, device="cpu")
+
+    # Zero-copy GPU tensor input -> host folded Explanation (when torch+CUDA is available)
+    torch_spec = importlib.util.find_spec("torch")
+    if torch_spec is not None:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            X_gpu = torch.as_tensor(X, device="cuda", dtype=torch.float64)
+            gpu_from_dev = booster.shap_explanation(X_gpu)
+            np.testing.assert_array_equal(gpu_from_dev.values, cpu.values)
+            np.testing.assert_array_equal(gpu_from_dev.base_values, cpu.base_values)
+            assert isinstance(gpu_from_dev.values, np.ndarray)
+
+    # Sklearn FalcataClassifier on CUDA with pandas categorical DataFrame
+    n = 250
+    df = pd.DataFrame(
+        {
+            "num": rng.normal(size=n),
+            "cat": pd.Categorical(rng.choice(["a", "b", "c"], n)),
+            "small": rng.integers(0, 7, n).astype(np.float64),
+        }
+    )
+    y = ((df["cat"] == "b") * 2.0 + df["num"] > 0.3).astype(int)
+    clf = flc.FalcataClassifier(n_estimators=6, device_type="cuda", verbose=-1).fit(df, y)
+    cpu_clf = clf.shap_explanation(df, device="cpu")
+    gpu_clf = clf.shap_explanation(df, device="cuda")
+    np.testing.assert_array_equal(gpu_clf.values, cpu_clf.values)
+    np.testing.assert_array_equal(gpu_clf.base_values, cpu_clf.base_values)
+
+    # DiverseEnsemble with parsed datetimes (exercises column_sources / derived_from on CUDA)
+    X_de, margin = _data(rng, 400)
+    df_de = pd.DataFrame(X_de, columns=list("abcdefg"))
+    start = pd.Timestamp("2024-01-01")
+    days = rng.integers(0, 500, len(df_de))
+    df_de["when"] = [(start + pd.Timedelta(days=int(d))).strftime("%Y-%m-%d") for d in days]
+    y_de = (margin + days / 250 > np.median(margin + days / 250)).astype(int)
+    ens = flc.DiverseEnsemble(
+        task="binary", base_params={"verbosity": -1, "num_threads": 2}, preset="fast", num_boost_round=10, nfold=2
+    )
+    ens.fit(df_de, y_de)
+    cpu_ens = ens.shap_explanation(df_de, device="cpu")
+    gpu_ens = ens.shap_explanation(df_de, device="cuda")
+    np.testing.assert_array_equal(gpu_ens.values, cpu_ens.values)
+    np.testing.assert_array_equal(gpu_ens.base_values, cpu_ens.base_values)
+
+
+@pytest.mark.skipif("cuda" not in DEVICES, reason="requires TASK=cuda")
+def test_cuda_gpu_fold_multi_chunk_parity_subprocess():
+    import subprocess  # noqa: PLC0415
+
+    code = """
+import sys, types, numpy as np, scipy.sparse as sp, falcata as flc
+stub = types.ModuleType("shap")
+class _E:
+    def __init__(self, values, base_values=None, **kw):
+        self.values, self.base_values = values, base_values
+stub.Explanation = _E
+sys.modules["shap"] = stub
+
+rng = np.random.default_rng(7)
+X = rng.normal(size=(215, 8)).astype(np.float64)
+ob = flc.ObliquePool(num_projections=24, seed=11)
+X_aug = ob.fit_transform(X, np.float64)
+y = X[:, 0] * X[:, 1] - X[:, 2]
+b = flc.train({"objective": "regression", "num_leaves": 15, "min_data_in_leaf": 5, "verbose": -1}, flc.Dataset(X_aug, label=y), 6)
+b.set_oblique_pool(ob, num_raw_features=8)
+
+called = []
+orig = flc.Booster._predict_contrib_to_input_cuda
+def spy(self, *args, **kwargs):
+    res = orig(self, *args, **kwargs)
+    called.append(res is not None)
+    return res
+flc.Booster._predict_contrib_to_input_cuda = spy
+
+for inp in (X, sp.csr_matrix(X), sp.csc_matrix(X)):
+    cpu = b.shap_explanation(inp, device="cpu")
+    gpu = b.shap_explanation(inp, device="cuda")
+    assert b.cuda_predict_stats["num_chunks"] > 1, b.cuda_predict_stats
+    np.testing.assert_array_equal(gpu.values, cpu.values)
+    np.testing.assert_array_equal(gpu.base_values, cpu.base_values)
+assert called.count(True) == 3, called
+
+# Composite with temperature != 1.0 under multi-chunking
+b2 = flc.train({"objective": "regression", "num_leaves": 10, "min_data_in_leaf": 5, "verbose": -1}, flc.Dataset(X, label=y), 4)
+hyb = flc.Booster.create_composite_hybrid(primary=b, linear=b2, linear_weight=0.5, scalar_intercept=0.75, temperature=2.0)
+cpu_h = hyb.shap_explanation(X, device="cpu")
+gpu_h = hyb.shap_explanation(X, device="cuda")
+assert hyb.cuda_predict_stats["num_chunks"] > 1, hyb.cuda_predict_stats
+np.testing.assert_array_equal(gpu_h.values, cpu_h.values)
+np.testing.assert_array_equal(gpu_h.base_values, cpu_h.base_values)
+"""
+    env = dict(os.environ)
+    env["FALCATA_DEBUG"] = "predict_chunk_rows=37"
+    proc = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
+def test_shap_explanation_dispatch_edge_cases(rng_fixed_seed, monkeypatch):
+    pd = pytest.importorskip("pandas")
+    rng = rng_fixed_seed
+    X = rng.normal(size=(120, 4))
+    y = X[:, 0] - 0.5 * X[:, 1]
+
+    # DataFrame column literally named "__cuda_array_interface__" must stay a host DataFrame
+    df = pd.DataFrame(X, columns=["a", "__cuda_array_interface__", "c", "d"])
+    booster = flc.train({"objective": "regression", "verbose": -1}, flc.Dataset(df, label=y), 4)
+    exp_cpu = booster.shap_explanation(df, device="cpu")
+    assert exp_cpu.values.shape == df.shape
+
+    # Sklearn estimator with random_state Generator must not double-draw RNG on CPU
+    gen1 = np.random.default_rng(12345)
+    reg1 = flc.FalcataRegressor(n_estimators=4, random_state=gen1, verbose=-1).fit(X, y)
+    state_before = gen1.bit_generator.state
+    reg1.shap_explanation(X, device="cpu")
+    after_shap = gen1.random()
+
+    gen2 = np.random.default_rng(12345)
+    reg2 = flc.FalcataRegressor(n_estimators=4, random_state=gen2, verbose=-1).fit(X, y)
+    gen2.bit_generator.state = state_before
+    reg2.predict(X, pred_contrib=True, device="cpu")
+    after_pred = gen2.random()
+    assert after_shap == after_pred
+
+    if "cuda" in DEVICES:
+        # Spy proves GPU-folded path runs and rejects use_fil & mismatched width
+        called = []
+        orig = flc.Booster._predict_contrib_to_input_cuda
+
+        def _spy(self, *args, **kwargs):
+            res = orig(self, *args, **kwargs)
+            called.append(res is not None)
+            return res
+
+        monkeypatch.setattr(flc.Booster, "_predict_contrib_to_input_cuda", _spy)
+        exp_gpu = booster.shap_explanation(df, device="cuda")
+        assert called == [True]
+        np.testing.assert_array_equal(exp_gpu.values, exp_cpu.values)
+        np.testing.assert_array_equal(exp_gpu.base_values, exp_cpu.base_values)
+
+        with pytest.raises(TypeError, match="use_fil"):
+            booster.shap_explanation(X, device="cuda", use_fil=True)
+
+        reg_nocheck = flc.FalcataRegressor(n_estimators=4, predict_disable_shape_check=True, verbose=-1).fit(X, y)
+        short_df = pd.DataFrame(X[:, :3], columns=["a", "b", "c"])
+        with pytest.raises(ValueError, match="cannot reshape"):
+            reg_nocheck.shap_explanation(short_df, device="cuda")

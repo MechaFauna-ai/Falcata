@@ -369,6 +369,7 @@ def _shap_explanation(
     X: Any,
     *,
     predict: Callable[..., Any],
+    cuda_predict: Optional[Callable[..., Optional[np.ndarray]]] = None,
     start_iteration: int = 0,
     num_iteration: Optional[int] = None,
     output_names: Optional[Iterable[Any]] = None,
@@ -404,39 +405,82 @@ def _shap_explanation(
     if _is_scipy_spmatrix(X) or hasattr(X, "tocsr"):
         X = X if getattr(X, "format", "") in ("csr", "csc") else X.tocsr()
         X = _canonical_sparse(X).astype(np.float64)  # sparse contributions have the type of the input
-    try:
-        contrib = predict(X, start_iteration=start_iteration, num_iteration=num_iteration, pred_contrib=True, **kwargs)
-    except FalcataError as err:
-        message = str(err)
-        if "SHAP" not in message and "pred_contrib" not in message:
-            raise
-        raise FalcataError(
-            f"{message} For numeric input, a model-agnostic explainer works instead, for example "
-            "shap.PermutationExplainer(model.predict, background)(X), or predict_proba for a classifier."
-        ) from err
-    if isinstance(contrib, list):  # one sparse matrix per output
-        contrib = np.stack([_to_host(matrix) for matrix in contrib], axis=1)
-    contrib = np.ascontiguousarray(_to_host(contrib), dtype=np.float64)
 
-    nrow = contrib.shape[0]
-    out_len = ctypes.c_int64(0)
-    args: Tuple[Any, ...] = (
-        booster._handle,
-        contrib.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        ctypes.c_int64(contrib.size),
-        ctypes.c_int64(nrow),
-        ctypes.c_int(start_iteration),
-        ctypes.c_int(num_iteration),
-        None if derived_from is None else derived_from.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-        ctypes.c_int32(0 if display_X is None else display_X.shape[1]),
-    )
-    _safe_call(_LIB.FLC_BoosterContribToInput(*args, ctypes.c_int64(0), ctypes.byref(out_len), None))
-    buffer = np.empty(out_len.value, dtype=np.float64)
-    out_ptr = buffer.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
-    _safe_call(_LIB.FLC_BoosterContribToInput(*args, ctypes.c_int64(buffer.size), ctypes.byref(out_len), out_ptr))
+    folded: Optional[np.ndarray] = None
+    num_source_cols = 0 if display_X is None else display_X.shape[1]
+    if cuda_predict is not None or predict == booster.predict:
+        try:
+            if cuda_predict is not None:
+                folded = cuda_predict(
+                    X,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    derived_from=derived_from,
+                    num_source_columns=num_source_cols,
+                    **kwargs,
+                )
+            else:
+                folded = booster._predict_contrib_to_input_cuda(
+                    X,
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    derived_from=derived_from,
+                    num_source_columns=num_source_cols,
+                    **kwargs,
+                )
+        except FalcataError as err:
+            message = str(err)
+            if "SHAP" not in message and "pred_contrib" not in message:
+                raise
+            raise FalcataError(
+                f"{message} For numeric input, a model-agnostic explainer works instead, for example "
+                "shap.PermutationExplainer(model.predict, background)(X), or predict_proba for a classifier."
+            ) from err
+
     num_outputs = booster.num_model_per_iteration()
-    data, display_data, feature_names = _explanation_data(booster, X)
-    folded = buffer.reshape(nrow, num_outputs, (data if display_X is None else display_X).shape[1] + 1)
+    if folded is not None:
+        nrow = folded.shape[0]
+        data, display_data, feature_names = _explanation_data(booster, X)
+        expected_cols = (data if display_X is None else display_X).shape[1] + 1
+        if folded.shape[2] != expected_cols:
+            raise ValueError(
+                f"cannot reshape array of size {folded.size} into shape ({nrow},{num_outputs},{expected_cols})"
+            )
+    else:
+        try:
+            contrib = predict(
+                X, start_iteration=start_iteration, num_iteration=num_iteration, pred_contrib=True, **kwargs
+            )
+        except FalcataError as err:
+            message = str(err)
+            if "SHAP" not in message and "pred_contrib" not in message:
+                raise
+            raise FalcataError(
+                f"{message} For numeric input, a model-agnostic explainer works instead, for example "
+                "shap.PermutationExplainer(model.predict, background)(X), or predict_proba for a classifier."
+            ) from err
+        if isinstance(contrib, list):  # one sparse matrix per output
+            contrib = np.stack([_to_host(matrix) for matrix in contrib], axis=1)
+        contrib = np.ascontiguousarray(_to_host(contrib), dtype=np.float64)
+
+        nrow = contrib.shape[0]
+        out_len = ctypes.c_int64(0)
+        args: Tuple[Any, ...] = (
+            booster._handle,
+            contrib.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            ctypes.c_int64(contrib.size),
+            ctypes.c_int64(nrow),
+            ctypes.c_int(start_iteration),
+            ctypes.c_int(num_iteration),
+            None if derived_from is None else derived_from.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_int32(num_source_cols),
+        )
+        _safe_call(_LIB.FLC_BoosterContribToInput(*args, ctypes.c_int64(0), ctypes.byref(out_len), None))
+        buffer = np.empty(out_len.value, dtype=np.float64)
+        out_ptr = buffer.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        _safe_call(_LIB.FLC_BoosterContribToInput(*args, ctypes.c_int64(buffer.size), ctypes.byref(out_len), out_ptr))
+        data, display_data, feature_names = _explanation_data(booster, X)
+        folded = buffer.reshape(nrow, num_outputs, (data if display_X is None else display_X).shape[1] + 1)
     values, base_values = folded[:, :, :-1], folded[:, :, -1]
     if num_outputs == 1:
         values, base_values, output_names = values[:, 0], base_values[:, 0], None

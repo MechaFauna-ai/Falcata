@@ -63,7 +63,7 @@ Most C API functions return `0` on success and `-1` on failure; call `FLC_GetLas
   - `FLC_BoosterPredictForArrowStream`, `FLC_BoosterPredictForColumnArrays`, `FLC_BoosterPredictForColumnArraysFastInit`, `FLC_BoosterPredictForColumnArraysFast`
   - `FLC_BoosterPredictForFile`, `FLC_BoosterPredictForFileToArray`, `FLC_BoosterFreePredictForFileResult`, `FLC_BoosterCalcNumPredict`, `FLC_FastConfigFree`, `FLC_BoosterConvertRawScores`
 
-- **Feature contributions per input column**: `FLC_BoosterContribToInput` — turns `C_API_PREDICT_CONTRIB` values into contributions of the input columns (embedded pools) on the scale of the averaged margin (random forests).
+- **Feature contributions per input column**: `FLC_BoosterContribToInput` — turns `C_API_PREDICT_CONTRIB` values into contributions of the input columns (embedded pools) on the scale of the averaged margin (random forests); `FLC_BoosterPredictContribToInputForMatCUDA`, `FLC_BoosterPredictContribToInputForCSRCUDA`, `FLC_BoosterPredictContribToInputForCSCCUDA`, and `FLC_BoosterPredictContribToInputForArrowStreamCUDA` compute and fold exact TreeSHAP contributions onto input columns (including optional `column_sources`, RF averaging, and hybrid composite temperature scaling) directly on the GPU per chunk before copying the folded matrix to host or device memory.
 
 - **Uncertainty, PGBM & Distributional Prediction**:
   - `FLC_BoosterPredictVirtualEnsembleForMat`, `FLC_BoosterPredictVirtualEnsembleForMatEx`, `FLC_BoosterVirtualEnsembleOutputWidth` — Single-pass virtual-ensemble mean & uncertainty scoring (CPU, CUDA & hybrid Metal traversal).

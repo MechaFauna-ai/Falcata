@@ -9053,6 +9053,249 @@ class Booster:
             out = _reshape_interactions(out, nrow, self.num_model_per_iteration(), self.num_feature())
         return out
 
+    def _predict_contrib_to_input_cuda(
+        self,
+        data: Any,
+        *,
+        start_iteration: int = 0,
+        num_iteration: Optional[int] = None,
+        derived_from: Optional[np.ndarray] = None,
+        num_source_columns: int = 0,
+        validate_features: bool = False,
+        device: Optional[str] = None,
+        deterministic: Optional[bool] = None,
+        data_has_header: bool = False,
+        **kwargs: Any,
+    ) -> Optional[np.ndarray]:
+        """Predict exact TreeSHAP contributions folded onto input columns on CUDA, or return None if not CUDA."""
+        _ = data_has_header
+        if num_iteration is None:
+            num_iteration = self.best_iteration if start_iteration <= 0 else -1
+        if kwargs and "use_fil" in kwargs:
+            raise TypeError(
+                "predict() no longer takes use_fil: the Forest Inference Library path was removed; Falcata predicts "
+                "on the GPU with its own CUDA predictor (see the device argument)"
+            )
+        if _is_anndata(data):
+            ad_layer = kwargs.pop("layer", None)
+            data, _ = _extract_anndata_matrix(data, layer=ad_layer)
+        if device == "auto":
+            device = None
+        is_host_known = (
+            type(data) is np.ndarray
+            or isinstance(data, pd_DataFrame)
+            or (_is_scipy_csr(data) and type(data).__module__.startswith("scipy.sparse"))
+            or (_is_scipy_csc(data) and type(data).__module__.startswith("scipy.sparse"))
+        )
+        cai = None if is_host_known else getattr(data, "__cuda_array_interface__", None)
+        if cai is None and device == "cpu":
+            return None
+        if cai is None and device is None and not self._trained_on_cuda() and not self._trained_on_metal():
+            return None
+        chosen = self._predict_device(
+            data, device, kwargs, cai is not None, start_iteration, num_iteration, _C_API_PREDICT_CONTRIB
+        )
+        if chosen != "cuda":
+            return None
+
+        if cai is None and isinstance(data, pd_DataFrame):
+            if validate_features:
+                _validate_dataframe_feature_names(self._handle, data)
+            data = _data_from_pandas(
+                data=data,
+                feature_name=[],
+                categorical_feature=[],
+                pandas_categorical=self.pandas_categorical,
+            )[0]
+        if deterministic is None:
+            deterministic = device is None and cai is None and not _is_mps_tensor(data)
+
+        derived_arr: Optional[np.ndarray] = None
+        if derived_from is not None:
+            derived_arr = np.ascontiguousarray(derived_from, dtype=np.int32)
+            src_ptr: Any = derived_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            n_src = int(num_source_columns)
+        else:
+            src_ptr = None
+            n_src = 0
+
+        per_row = ctypes.c_int64(0)
+        _safe_call(
+            _LIB.FLC_BoosterContribToInput(
+                self._handle,
+                None,
+                ctypes.c_int64(0),
+                ctypes.c_int64(1),
+                ctypes.c_int(start_iteration),
+                ctypes.c_int(num_iteration),
+                src_ptr,
+                ctypes.c_int32(n_src),
+                ctypes.c_int64(0),
+                ctypes.byref(per_row),
+                None,
+            )
+        )
+        width = int(per_row.value)
+        num_outputs = self.num_model_per_iteration()
+        param_cstr = _c_str(_param_dict_to_str(kwargs)) if kwargs else _EMPTY_C_STR
+        out_len = ctypes.c_int64(0)
+        stats = (ctypes.c_int64 * 4)()
+
+        if cai is None and _is_scipy_csr(data):
+            csr = _canonical_sparse(data)
+            nrow = len(csr.indptr) - 1
+            ncol = csr.shape[1]
+            out = np.empty(nrow * width, dtype=np.float64)
+            csr_data = csr.data if csr.data.dtype in (np.float32, np.float64) else csr.data.astype(np.float32)
+            ptr_indptr, type_ptr_indptr, _indptr_ref = _c_int_array(csr.indptr)
+            ptr_data, type_ptr_data, _data_ref = _c_float_array(csr_data)
+            csr_indices = np.ascontiguousarray(csr.indices, dtype=np.int32)
+            _safe_call(
+                _LIB.FLC_BoosterPredictContribToInputForCSRCUDA(
+                    self._handle,
+                    ptr_indptr,
+                    ctypes.c_int(type_ptr_indptr),
+                    csr_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int64(len(csr.indptr)),
+                    ctypes.c_int64(len(csr_data)),
+                    ctypes.c_int64(ncol),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    src_ptr,
+                    ctypes.c_int32(n_src),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
+            )
+        elif cai is None and _is_scipy_csc(data):
+            csc = _canonical_sparse(data)
+            nrow = csc.shape[0]
+            if nrow > _MAX_INT32:
+                return self._predict_contrib_to_input_cuda(
+                    csc.tocsr(),
+                    start_iteration=start_iteration,
+                    num_iteration=num_iteration,
+                    derived_from=derived_arr,
+                    num_source_columns=n_src,
+                    validate_features=validate_features,
+                    device="cuda",
+                    deterministic=deterministic,
+                    **kwargs,
+                )
+            out = np.empty(nrow * width, dtype=np.float64)
+            csc_data = csc.data if csc.data.dtype in (np.float32, np.float64) else csc.data.astype(np.float32)
+            ptr_colptr, type_ptr_colptr, _colptr_ref = _c_int_array(csc.indptr)
+            ptr_data, type_ptr_data, _data_ref = _c_float_array(csc_data)
+            csc_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
+            _safe_call(
+                _LIB.FLC_BoosterPredictContribToInputForCSCCUDA(
+                    self._handle,
+                    ptr_colptr,
+                    ctypes.c_int(type_ptr_colptr),
+                    csc_indices.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ptr_data,
+                    ctypes.c_int(type_ptr_data),
+                    ctypes.c_int64(len(csc.indptr)),
+                    ctypes.c_int64(len(csc_data)),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    src_ptr,
+                    ctypes.c_int32(n_src),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
+            )
+        elif cai is None and _is_arrow_dataframe(data):
+            shape = _arrow_dataframe_shape(data)
+            assert shape is not None
+            nrow = int(shape[0])
+            out = np.empty(nrow * width, dtype=np.float64)
+            pycapsule = _export_arrow_c_stream(data)
+            _safe_call(
+                _LIB.FLC_BoosterPredictContribToInputForArrowStreamCUDA(
+                    self._handle,
+                    _extract_arrow_stream_capsule_pointer(pycapsule),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    src_ptr,
+                    ctypes.c_int32(n_src),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
+            )
+        else:
+            on_device = cai is not None
+            stream = 0
+            if cai is not None:
+                data, ptr, dtype_code, nrow, ncol, row_stride, col_stride, cai = _cuda_array_parts(data, cai)
+                stream = _cuda_array_stream(data, cai)
+            else:
+                if not isinstance(data, np.ndarray):
+                    raise TypeError(
+                        "The CUDA predictor takes a 2-D numpy array, pandas DataFrame, SciPy CSR/CSC matrix, "
+                        "Arrow table/RecordBatch, or a device array (__cuda_array_interface__), "
+                        f"got {type(data).__name__}"
+                    )
+                if data.ndim != 2:
+                    raise ValueError("Input numpy.ndarray or list must be 2 dimensional")
+                if data.dtype not in (np.float32, np.float64):
+                    data = data.astype(np.float32)
+                if not (data.flags["C_CONTIGUOUS"] or data.flags["F_CONTIGUOUS"]):
+                    data = np.ascontiguousarray(data)
+                nrow, ncol = data.shape
+                if data.flags["C_CONTIGUOUS"]:
+                    row_stride, col_stride = ncol, 1
+                else:
+                    row_stride, col_stride = 1, nrow
+                ptr = data.ctypes.data
+                dtype_code = _C_API_DTYPE_FLOAT32 if data.dtype == np.float32 else _C_API_DTYPE_FLOAT64
+            out = np.empty(nrow * width, dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_BoosterPredictContribToInputForMatCUDA(
+                    self._handle,
+                    ctypes.c_void_p(ptr),
+                    ctypes.c_int(dtype_code),
+                    ctypes.c_int64(nrow),
+                    ctypes.c_int32(ncol),
+                    ctypes.c_int64(row_stride),
+                    ctypes.c_int64(col_stride),
+                    ctypes.c_int(1 if on_device else 0),
+                    ctypes.c_void_p(stream),
+                    ctypes.c_int(start_iteration),
+                    ctypes.c_int(num_iteration),
+                    param_cstr,
+                    ctypes.c_int(1 if deterministic else 0),
+                    src_ptr,
+                    ctypes.c_int32(n_src),
+                    ctypes.c_int(0),
+                    ctypes.byref(out_len),
+                    out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    stats,
+                )
+            )
+
+        if out_len.value != nrow * width:
+            raise FalcataError(f"CUDA contrib-fold predictor wrote {out_len.value} values, expected {nrow * width}")
+        self.cuda_predict_stats = {
+            "model_device_bytes": int(stats[0]),
+            "buffer_device_bytes": int(stats[1]),
+            "num_chunks": int(stats[2]),
+            "chunk_rows": int(stats[3]),
+        }
+        return out.reshape(nrow, num_outputs, width // num_outputs)
+
     def _metal_predict(  # noqa: PLR0911
         self,
         *,

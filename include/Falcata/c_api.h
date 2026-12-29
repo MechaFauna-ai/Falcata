@@ -3817,6 +3817,60 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForMatCUDA(BoosterHandle handle,
                                                     int64_t* out_stats);
 
 /*!
+ * \brief Predict exact TreeSHAP feature contributions and fold them onto the input columns on the GPU before
+ *        copying the result to the host (or writing directly to device memory), matching
+ *        ``FLC_BoosterPredictForMatCUDA(..., C_API_PREDICT_CONTRIB)`` followed by ``FLC_BoosterContribToInput``.
+ * \note
+ * For models with embedded pools (``CatCTRPool``, ``FeaturePool``, ``ObliquePool``) or custom ``column_sources``,
+ * folding happens per row chunk on the GPU so only ``nrow * num_outputs * (num_input_cols + 1)`` doubles are
+ * transferred to host memory instead of ``nrow * num_outputs * (num_model_features + 1)``. Random-forest averaging
+ * and hybrid composite temperature scaling are applied on the GPU identically to ``FLC_BoosterContribToInput``.
+ * To query the required output length before allocating ``out_result``, call ``FLC_BoosterContribToInput`` with
+ * ``contrib = NULL``, ``contrib_len = 0``, ``out_capacity = 0``, ``out = NULL``, and the same ``nrow``,
+ * ``start_iteration``, ``num_iteration``, ``column_sources``, and ``num_source_columns``.
+ * \param handle Handle of booster
+ * \param data Pointer to dense input matrix (host C/F-contiguous or device pointer when ``data_on_device != 0``)
+ * \param data_type Type of ``data``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nrow Number of rows
+ * \param ncol Number of columns
+ * \param row_stride Element stride between consecutive rows
+ * \param col_stride Element stride between consecutive columns
+ * \param data_on_device 1 if ``data`` is a CUDA device/managed pointer, 0 if host memory
+ * \param stream CUDA stream pointer (``cudaStream_t``) for device inputs/outputs; NULL for default stream
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, <= 0 means no limit
+ * \param parameter Other parameters for prediction (``gpu_device_id``, ``predict_disable_shape_check``, etc.)
+ * \param deterministic 1 for deterministic mode, 0 for default
+ * \param column_sources Optional (NULL: none) ``2 * expected_input_cols`` array mapping each model input column to
+ *        two source columns in ``[0, num_source_columns)``, with the same semantics as ``FLC_BoosterContribToInput``
+ * \param num_source_columns Number of columns ``column_sources`` refers to (ignored when ``column_sources == NULL``)
+ * \param out_on_device 1 if ``out_result`` is a CUDA device/managed pointer, 0 if host memory
+ * \param[out] out_len Number of doubles written: ``nrow * num_outputs * (out_cols + 1)``
+ * \param[out] out_result Pre-allocated buffer of ``*out_len`` doubles (host or device per ``out_on_device``)
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictContribToInputForMatCUDA(BoosterHandle handle,
+                                                                const void* data,
+                                                                int data_type,
+                                                                int64_t nrow,
+                                                                int32_t ncol,
+                                                                int64_t row_stride,
+                                                                int64_t col_stride,
+                                                                int data_on_device,
+                                                                void* stream,
+                                                                int start_iteration,
+                                                                int num_iteration,
+                                                                const char* parameter,
+                                                                int deterministic,
+                                                                const int32_t* column_sources,
+                                                                int32_t num_source_columns,
+                                                                int out_on_device,
+                                                                int64_t* out_len,
+                                                                double* out_result,
+                                                                int64_t* out_stats);
+
+/*!
  * \brief Make predictions for a CSR sparse matrix using the native CUDA predictor.
  * \note
  * Transfers only the sparse nonzero slices of each row chunk to the GPU and evaluates on device (using
@@ -3867,6 +3921,53 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForCSRCUDA(BoosterHandle handle,
                                                     int64_t* out_stats);
 
 /*!
+ * \brief Predict exact TreeSHAP feature contributions for a CSR sparse matrix and fold them onto the input columns
+ *        on the GPU before copying the result to host memory, matching ``FLC_BoosterContribToInput``.
+ * \note
+ * To query the required output length before allocating ``out_result``, call ``FLC_BoosterContribToInput`` with
+ * ``contrib = NULL``, ``contrib_len = 0``, ``out_capacity = 0``, ``out = NULL``, and the same ``nrow``,
+ * ``start_iteration``, ``num_iteration``, ``column_sources``, and ``num_source_columns``.
+ * \param handle Handle of booster
+ * \param indptr Pointer to row headers (length ``nindptr``)
+ * \param indptr_type Type of ``indptr``, ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to column indices (length ``nelem``)
+ * \param data Pointer to nonzero values (length ``nelem``)
+ * \param data_type Type of ``data``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param nindptr Number of entries in ``indptr`` (``nrow + 1``)
+ * \param nelem Number of nonzero elements
+ * \param num_col Number of columns in the sparse matrix
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, <= 0 means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for deterministic mode, 0 for default
+ * \param column_sources Optional (NULL: none) ``2 * expected_input_cols`` array mapping each model input column to
+ *        two source columns in ``[0, num_source_columns)``, as in ``FLC_BoosterContribToInput``
+ * \param num_source_columns Number of columns ``column_sources`` refers to (ignored when ``column_sources == NULL``)
+ * \param[out] out_len Number of doubles written: ``nrow * num_outputs * (out_cols + 1)``
+ * \param[out] out_result Pointer to pre-allocated host buffer of ``*out_len`` doubles
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictContribToInputForCSRCUDA(BoosterHandle handle,
+                                                                const void* indptr,
+                                                                int indptr_type,
+                                                                const int32_t* indices,
+                                                                const void* data,
+                                                                int data_type,
+                                                                int64_t nindptr,
+                                                                int64_t nelem,
+                                                                int64_t num_col,
+                                                                int start_iteration,
+                                                                int num_iteration,
+                                                                const char* parameter,
+                                                                int deterministic,
+                                                                const int32_t* column_sources,
+                                                                int32_t num_source_columns,
+                                                                int64_t* out_len,
+                                                                double* out_result,
+                                                                int64_t* out_stats);
+
+/*!
  * \brief Make predictions for a CSC sparse matrix using the native CUDA predictor.
  * \note
  * Converts the CSC columns to sparse CSR in O(nnz) host memory without densification and evaluates on the GPU.
@@ -3908,6 +4009,53 @@ FALCATA_C_EXPORT int FLC_BoosterPredictForCSCCUDA(BoosterHandle handle,
                                                     int64_t* out_len,
                                                     void* out_result,
                                                     int64_t* out_stats);
+
+/*!
+ * \brief Predict exact TreeSHAP feature contributions for a CSC sparse matrix and fold them onto the input columns
+ *        on the GPU before copying the result to host memory, matching ``FLC_BoosterContribToInput``.
+ * \note
+ * To query the required output length before allocating ``out_result``, call ``FLC_BoosterContribToInput`` with
+ * ``contrib = NULL``, ``contrib_len = 0``, ``out_capacity = 0``, ``out = NULL``, and the same ``num_row``,
+ * ``start_iteration``, ``num_iteration``, ``column_sources``, and ``num_source_columns``.
+ * \param handle Handle of booster
+ * \param col_ptr Pointer to column headers (length ``ncol_ptr``)
+ * \param col_ptr_type Type of ``col_ptr``, ``C_API_DTYPE_INT32`` or ``C_API_DTYPE_INT64``
+ * \param indices Pointer to sorted row indices within each column (length ``nelem``)
+ * \param data Pointer to nonzero values (length ``nelem``)
+ * \param data_type Type of ``data``, ``C_API_DTYPE_FLOAT32`` or ``C_API_DTYPE_FLOAT64``
+ * \param ncol_ptr Number of entries in ``col_ptr`` (``ncol + 1``)
+ * \param nelem Number of nonzero elements
+ * \param num_row Number of rows in the sparse matrix
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, <= 0 means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for deterministic mode, 0 for default
+ * \param column_sources Optional (NULL: none) ``2 * expected_input_cols`` array mapping each model input column to
+ *        two source columns in ``[0, num_source_columns)``, as in ``FLC_BoosterContribToInput``
+ * \param num_source_columns Number of columns ``column_sources`` refers to (ignored when ``column_sources == NULL``)
+ * \param[out] out_len Number of doubles written: ``num_row * num_outputs * (out_cols + 1)``
+ * \param[out] out_result Pointer to pre-allocated host buffer of ``*out_len`` doubles
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictContribToInputForCSCCUDA(BoosterHandle handle,
+                                                                const void* col_ptr,
+                                                                int col_ptr_type,
+                                                                const int32_t* indices,
+                                                                const void* data,
+                                                                int data_type,
+                                                                int64_t ncol_ptr,
+                                                                int64_t nelem,
+                                                                int64_t num_row,
+                                                                int start_iteration,
+                                                                int num_iteration,
+                                                                const char* parameter,
+                                                                int deterministic,
+                                                                const int32_t* column_sources,
+                                                                int32_t num_source_columns,
+                                                                int64_t* out_len,
+                                                                double* out_result,
+                                                                int64_t* out_stats);
 
 /*!
  * \brief Make sparse feature-contribution (TreeSHAP) predictions for a CSR or CSC sparse matrix using the
@@ -6567,6 +6715,39 @@ FALCATA_C_EXPORT int FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA(BoosterHand
                                                                      int64_t* out_len,
                                                                      double* out_result,
                                                                      int64_t* out_stats);
+
+/*!
+ * \brief Predict exact TreeSHAP feature contributions for an Arrow C Data Stream and fold them onto the input
+ *        columns on the GPU before copying the result to host memory, matching ``FLC_BoosterContribToInput``.
+ * \note
+ * To query the required output length before allocating ``out_result``, call ``FLC_BoosterContribToInput`` with
+ * ``contrib = NULL``, ``contrib_len = 0``, ``out_capacity = 0``, ``out = NULL``, and the same row count,
+ * ``start_iteration``, ``num_iteration``, ``column_sources``, and ``num_source_columns``.
+ * \param handle Handle of booster
+ * \param stream Arrow stream pointer
+ * \param start_iteration Start index of the iteration to predict
+ * \param num_iteration Number of iterations to predict, <= 0 means no limit
+ * \param parameter Other parameters for prediction
+ * \param deterministic 1 for deterministic mode, 0 for default
+ * \param column_sources Optional (NULL: none) ``2 * expected_input_cols`` array mapping each model input column to
+ *        two source columns in ``[0, num_source_columns)``, as in ``FLC_BoosterContribToInput``
+ * \param num_source_columns Number of columns ``column_sources`` refers to (ignored when ``column_sources == NULL``)
+ * \param[out] out_len Number of doubles written: ``nrow * num_outputs * (out_cols + 1)``
+ * \param[out] out_result Pointer to pre-allocated host buffer of ``*out_len`` doubles
+ * \param[out] out_stats Optional 4-element stats array (forest bytes, scratch bytes, chunks, chunk rows)
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_BoosterPredictContribToInputForArrowStreamCUDA(BoosterHandle handle,
+                                                                        struct ArrowArrayStream* stream,
+                                                                        int start_iteration,
+                                                                        int num_iteration,
+                                                                        const char* parameter,
+                                                                        int deterministic,
+                                                                        const int32_t* column_sources,
+                                                                        int32_t num_source_columns,
+                                                                        int64_t* out_len,
+                                                                        double* out_result,
+                                                                        int64_t* out_stats);
 
 /*!
  * \brief Make prediction directly from per-column typed host buffers (e.g. mixed-dtype / categorical pandas DataFrames).

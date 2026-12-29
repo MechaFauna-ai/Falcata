@@ -4604,11 +4604,23 @@ void Booster::PredictCUDA(int start_iteration, int num_iteration, const Config& 
   // with contributions/interactions this also checks the model (vector leaves, a FALB model without counts)
   // and sets every tree's depth, as for the CPU predictor
   const Boosting::PredictRange range = boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib || is_inter);
-  const int64_t per_row =
+  int64_t per_row =
       request.ordinal_mean
           ? 1
           : boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
-  const int64_t total_out = CheckedMulI64(per_row, request.num_row, "FLC_BoosterPredictForMatCUDA");
+  if (request.fold_contrib_to_input) {
+    if (request.column_sources != nullptr && request.num_source_columns < 0) {
+      Log::Fatal("FLC_BoosterPredictContribToInputForMatCUDA: num_source_columns (%d) must not be negative",
+                 request.num_source_columns);
+    }
+    const int32_t out_cols = (request.column_sources == nullptr) ? boosting_->ExpectedInputNumFeatures()
+                                                                 : request.num_source_columns;
+    per_row = CheckedMulI64(static_cast<int64_t>(boosting_->NumModelPerIteration()),
+                            static_cast<int64_t>(out_cols) + 1, "FLC_BoosterPredictContribToInputForMatCUDA");
+  }
+  const int64_t total_out = CheckedMulI64(per_row, request.num_row,
+                                          request.fold_contrib_to_input ? "FLC_BoosterPredictContribToInputForMatCUDA"
+                                                                        : "FLC_BoosterPredictForMatCUDA");
   cuda_predictor_->Predict(boosting_.get(), range, request, stats);
   int active_dev = -1;
   if (cudaGetDevice(&active_dev) != cudaSuccess) {
@@ -4633,11 +4645,23 @@ void Booster::PredictCSRCUDA(int start_iteration, int num_iteration, const Confi
   const bool is_inter = request.predict_type == C_API_PREDICT_INTERACTIONS;
   const Boosting::PredictRange range =
       boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib || is_inter);
-  const int64_t per_row =
+  int64_t per_row =
       request.ordinal_mean
           ? 1
           : boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
-  const int64_t total_out = CheckedMulI64(per_row, request.num_row, "FLC_BoosterPredictForCSRCUDA");
+  if (request.fold_contrib_to_input) {
+    if (request.column_sources != nullptr && request.num_source_columns < 0) {
+      Log::Fatal("FLC_BoosterPredictContribToInputForCSRCUDA: num_source_columns (%d) must not be negative",
+                 request.num_source_columns);
+    }
+    const int32_t out_cols = (request.column_sources == nullptr) ? boosting_->ExpectedInputNumFeatures()
+                                                                 : request.num_source_columns;
+    per_row = CheckedMulI64(static_cast<int64_t>(boosting_->NumModelPerIteration()),
+                            static_cast<int64_t>(out_cols) + 1, "FLC_BoosterPredictContribToInputForCSRCUDA");
+  }
+  const int64_t total_out = CheckedMulI64(per_row, request.num_row,
+                                          request.fold_contrib_to_input ? "FLC_BoosterPredictContribToInputForCSRCUDA"
+                                                                        : "FLC_BoosterPredictForCSRCUDA");
   cuda_predictor_->PredictCSR(boosting_.get(), range, request, stats);
   int active_dev = -1;
   if (cudaGetDevice(&active_dev) != cudaSuccess) {
@@ -4653,7 +4677,8 @@ void Booster::PredictCSCCUDA(int start_iteration, int num_iteration, int predict
                              const void* col_ptr, int col_ptr_type, const int32_t* indices,
                              const void* data, int data_type, const Config& config,
                              bool deterministic, void* out_result, int64_t* out_len, CUDAPredictStats* stats,
-                             bool ordinal_mean) const {
+                             bool ordinal_mean, bool fold_contrib_to_input, const int32_t* column_sources,
+                             int32_t num_source_columns) const {
   SHARED_LOCK(mutex_);
   CheckPredictType(predict_type);
   CheckPredictInputCols(boosting_.get(), ncol, config.predict_disable_shape_check);
@@ -4662,11 +4687,23 @@ void Booster::PredictCSCCUDA(int start_iteration, int num_iteration, int predict
   const bool is_inter = (predict_type == C_API_PREDICT_INTERACTIONS);
   const Boosting::PredictRange range =
       boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib || is_inter);
-  const int64_t per_row =
+  int64_t per_row =
       ordinal_mean ? 1 : boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
-  const int64_t total_out = CheckedMulI64(per_row, nrow, "FLC_BoosterPredictForCSCCUDA");
+  if (fold_contrib_to_input) {
+    if (column_sources != nullptr && num_source_columns < 0) {
+      Log::Fatal("FLC_BoosterPredictContribToInputForCSCCUDA: num_source_columns (%d) must not be negative",
+                 num_source_columns);
+    }
+    const int32_t out_cols = (column_sources == nullptr) ? boosting_->ExpectedInputNumFeatures() : num_source_columns;
+    per_row = CheckedMulI64(static_cast<int64_t>(boosting_->NumModelPerIteration()),
+                            static_cast<int64_t>(out_cols) + 1, "FLC_BoosterPredictContribToInputForCSCCUDA");
+  }
+  const int64_t total_out = CheckedMulI64(per_row, nrow,
+                                          fold_contrib_to_input ? "FLC_BoosterPredictContribToInputForCSCCUDA"
+                                                                : "FLC_BoosterPredictForCSCCUDA");
 
-  const int32_t nrow32 = CheckedRowCount(nrow, "FLC_BoosterPredictForCSCCUDA");
+  const int32_t nrow32 = CheckedRowCount(nrow, fold_contrib_to_input ? "FLC_BoosterPredictContribToInputForCSCCUDA"
+                                                                     : "FLC_BoosterPredictForCSCCUDA");
   const EmbeddedCatCTRPool* ctr = boosting_->IsComposite() ? nullptr : boosting_->GetCatCTRPool();
   const EmbeddedFeaturePool* fp = boosting_->IsComposite() ? nullptr : boosting_->GetFeaturePool();
   const EmbeddedObliquePool* ob = boosting_->IsComposite() ? nullptr : boosting_->GetObliquePool();
@@ -4723,6 +4760,9 @@ void Booster::PredictCSCCUDA(int start_iteration, int num_iteration, int predict
   req.device_id = config.gpu_device_id;
   req.deterministic = deterministic;
   req.ordinal_mean = ordinal_mean;
+  req.fold_contrib_to_input = fold_contrib_to_input;
+  req.column_sources = column_sources;
+  req.num_source_columns = num_source_columns;
   req.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, predict_type);
   req.out = out_result;
 
@@ -4900,14 +4940,18 @@ static CUDAArrowColType ToCUDAArrowColType(ArrowType t) {
 void Booster::PredictArrowCUDA(int start_iteration, int num_iteration, int predict_type,
                                const ArrowChunkedArray& chunked_array, const Config& config,
                                bool deterministic, void* out_result, int64_t* out_len,
-                               CUDAPredictStats* stats, bool ordinal_mean) const {
+                               CUDAPredictStats* stats, bool ordinal_mean, bool fold_contrib_to_input,
+                               const int32_t* column_sources, int32_t num_source_columns) const {
   std::vector<ArrowType> col_types;
   std::vector<ArrowChunkedArray::StructChunk> chunks;
   chunked_array.ExtractStructChunks(&col_types, &chunks);
   const int32_t ncol = static_cast<int32_t>(col_types.size());
   const int64_t total_rows = chunked_array.get_length();
   if (total_rows < 0) {
-    Log::Fatal("FLC_BoosterPredictForArrowStreamCUDA: negative row count (%" PRId64 ")", total_rows);
+    Log::Fatal("%s: negative row count (%" PRId64 ")",
+               fold_contrib_to_input ? "FLC_BoosterPredictContribToInputForArrowStreamCUDA"
+                                     : "FLC_BoosterPredictForArrowStreamCUDA",
+               total_rows);
   }
 
   SHARED_LOCK(mutex_);
@@ -4918,9 +4962,20 @@ void Booster::PredictArrowCUDA(int start_iteration, int num_iteration, int predi
   const bool is_inter = (predict_type == C_API_PREDICT_INTERACTIONS);
   const Boosting::PredictRange range =
       boosting_->ResolvePredictRange(start_iteration, num_iteration, is_contrib || is_inter);
-  const int64_t per_row =
+  int64_t per_row =
       ordinal_mean ? 1 : boosting_->NumPredictOneRow64(start_iteration, num_iteration, is_leaf, is_contrib, is_inter);
-  const int64_t total_out = CheckedMulI64(per_row, total_rows, "FLC_BoosterPredictForArrowStreamCUDA");
+  if (fold_contrib_to_input) {
+    if (column_sources != nullptr && num_source_columns < 0) {
+      Log::Fatal("FLC_BoosterPredictContribToInputForArrowStreamCUDA: num_source_columns (%d) must not be negative",
+                 num_source_columns);
+    }
+    const int32_t out_cols = (column_sources == nullptr) ? boosting_->ExpectedInputNumFeatures() : num_source_columns;
+    per_row = CheckedMulI64(static_cast<int64_t>(boosting_->NumModelPerIteration()),
+                            static_cast<int64_t>(out_cols) + 1, "FLC_BoosterPredictContribToInputForArrowStreamCUDA");
+  }
+  const int64_t total_out = CheckedMulI64(per_row, total_rows,
+                                          fold_contrib_to_input ? "FLC_BoosterPredictContribToInputForArrowStreamCUDA"
+                                                                : "FLC_BoosterPredictForArrowStreamCUDA");
 
   std::vector<CUDAArrowColType> cuda_col_types(col_types.size());
   for (size_t j = 0; j < col_types.size(); ++j) {
@@ -4950,6 +5005,9 @@ void Booster::PredictArrowCUDA(int start_iteration, int num_iteration, int predi
   req.device_id = config.gpu_device_id;
   req.deterministic = deterministic;
   req.ordinal_mean = ordinal_mean;
+  req.fold_contrib_to_input = fold_contrib_to_input;
+  req.column_sources = column_sources;
+  req.num_source_columns = num_source_columns;
   req.early_stop = BuildCUDAEarlyStopConfig(boosting_.get(), config, predict_type);
   req.out = out_result;
 
@@ -7726,6 +7784,93 @@ int FLC_BoosterPredictForMatCUDA(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterPredictContribToInputForMatCUDA(BoosterHandle handle,
+                                               const void* data,
+                                               int data_type,
+                                               int64_t nrow,
+                                               int32_t ncol,
+                                               int64_t row_stride,
+                                               int64_t col_stride,
+                                               int data_on_device,
+                                               void* stream,
+                                               int start_iteration,
+                                               int num_iteration,
+                                               const char* parameter,
+                                               int deterministic,
+                                               const int32_t* column_sources,
+                                               int32_t num_source_columns,
+                                               int out_on_device,
+                                               int64_t* out_len,
+                                               double* out_result,
+                                               int64_t* out_stats) {
+  API_BEGIN();
+#ifndef USE_CUDA
+  (void)handle;
+  (void)data;
+  (void)data_type;
+  (void)nrow;
+  (void)ncol;
+  (void)row_stride;
+  (void)col_stride;
+  (void)data_on_device;
+  (void)stream;
+  (void)start_iteration;
+  (void)num_iteration;
+  (void)parameter;
+  (void)deterministic;
+  (void)column_sources;
+  (void)num_source_columns;
+  (void)out_on_device;
+  (void)out_len;
+  (void)out_result;
+  (void)out_stats;
+  Log::Fatal("The CUDA predictor requires a CUDA build of Falcata");
+#else
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  if (nrow < 0 || ncol < 0) {
+    Log::Fatal("FLC_BoosterPredictContribToInputForMatCUDA: negative shape (%s rows, %d columns)",
+               std::to_string(nrow).c_str(), ncol);
+  }
+  if (nrow > 0 && ncol > 0 && data == nullptr) {
+    Log::Fatal("FLC_BoosterPredictContribToInputForMatCUDA: data cannot be null");
+  }
+  if (nrow > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictContribToInputForMatCUDA: out_result cannot be null");
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  Falcata::CUDAPredictRequest request;
+  request.data = data;
+  request.data_type = data_type;
+  request.num_row = nrow;
+  request.num_col = ncol;
+  request.row_stride = row_stride;
+  request.col_stride = col_stride;
+  request.on_device = data_on_device != 0;
+  request.out_on_device = (data_on_device == 0) && (out_on_device != 0);
+  request.out_on_host = (data_on_device != 0) && (out_on_device == 0);
+  request.stream = reinterpret_cast<cudaStream_t>(stream);
+  request.predict_type = C_API_PREDICT_CONTRIB;
+  request.deterministic = deterministic != 0;
+  request.fold_contrib_to_input = true;
+  request.column_sources = column_sources;
+  request.num_source_columns = num_source_columns;
+  request.out = out_result;
+  Falcata::CUDAPredictStats stats;
+  ref_booster->PredictCUDA(start_iteration, num_iteration, config, request, out_len, &stats);
+  if (out_stats != nullptr) {
+    out_stats[0] = stats.forest_bytes;
+    out_stats[1] = stats.scratch_bytes;
+    out_stats[2] = stats.num_chunks;
+    out_stats[3] = stats.chunk_rows;
+  }
+#endif  // USE_CUDA
+  API_END();
+}
+
 int FLC_BoosterPredictForCSRCUDA(BoosterHandle handle,
                                  const void* indptr,
                                  int indptr_type,
@@ -7800,6 +7945,91 @@ int FLC_BoosterPredictForCSRCUDA(BoosterHandle handle,
   API_END();
 }
 
+int FLC_BoosterPredictContribToInputForCSRCUDA(BoosterHandle handle,
+                                               const void* indptr,
+                                               int indptr_type,
+                                               const int32_t* indices,
+                                               const void* data,
+                                               int data_type,
+                                               int64_t nindptr,
+                                               int64_t nelem,
+                                               int64_t num_col,
+                                               int start_iteration,
+                                               int num_iteration,
+                                               const char* parameter,
+                                               int deterministic,
+                                               const int32_t* column_sources,
+                                               int32_t num_source_columns,
+                                               int64_t* out_len,
+                                               double* out_result,
+                                               int64_t* out_stats) {
+  API_BEGIN();
+#ifndef USE_CUDA
+  (void)handle;
+  (void)indptr;
+  (void)indptr_type;
+  (void)indices;
+  (void)data;
+  (void)data_type;
+  (void)nindptr;
+  (void)nelem;
+  (void)num_col;
+  (void)start_iteration;
+  (void)num_iteration;
+  (void)parameter;
+  (void)deterministic;
+  (void)column_sources;
+  (void)num_source_columns;
+  (void)out_len;
+  (void)out_result;
+  (void)out_stats;
+  Log::Fatal("The CUDA predictor requires a CUDA build of Falcata");
+#else
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  if (num_col <= 0) {
+    Log::Fatal("The number of columns should be greater than zero.");
+  } else if (num_col >= INT32_MAX) {
+    Log::Fatal("The number of columns should be smaller than INT32_MAX.");
+  }
+  Falcata::CheckCSRDataTypes(indptr_type, data_type, "Unknown data type in RowFunctionFromCSR");
+  Falcata::ValidateCompressedPtrs(indptr, indptr_type, indices, data, nindptr, nelem,
+                                  "FLC_BoosterPredictContribToInputForCSRCUDA");
+  const int64_t nrow = nindptr - 1;
+  if (nrow > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictContribToInputForCSRCUDA: out_result cannot be null");
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  Falcata::CUDACSRPredictRequest request;
+  request.indptr = indptr;
+  request.indptr_type = indptr_type;
+  request.indices = indices;
+  request.data = data;
+  request.data_type = data_type;
+  request.num_row = nrow;
+  request.num_col = static_cast<int32_t>(num_col);
+  request.nelem = nelem;
+  request.predict_type = C_API_PREDICT_CONTRIB;
+  request.deterministic = deterministic != 0;
+  request.fold_contrib_to_input = true;
+  request.column_sources = column_sources;
+  request.num_source_columns = num_source_columns;
+  request.out = out_result;
+  Falcata::CUDAPredictStats stats;
+  ref_booster->PredictCSRCUDA(start_iteration, num_iteration, config, request, out_len, &stats);
+  if (out_stats != nullptr) {
+    out_stats[0] = stats.forest_bytes;
+    out_stats[1] = stats.scratch_bytes;
+    out_stats[2] = stats.num_chunks;
+    out_stats[3] = stats.chunk_rows;
+  }
+#endif  // USE_CUDA
+  API_END();
+}
+
 int FLC_BoosterPredictForCSCCUDA(BoosterHandle handle,
                                  const void* col_ptr,
                                  int col_ptr_type,
@@ -7850,6 +8080,77 @@ int FLC_BoosterPredictForCSCCUDA(BoosterHandle handle,
   ref_booster->PredictCSCCUDA(start_iteration, num_iteration, predict_type, num_row, ncol,
                               col_ptr, col_ptr_type, indices, data, data_type, config,
                               deterministic != 0, out_result, out_len, &stats);
+  if (out_stats != nullptr) {
+    out_stats[0] = stats.forest_bytes;
+    out_stats[1] = stats.scratch_bytes;
+    out_stats[2] = stats.num_chunks;
+    out_stats[3] = stats.chunk_rows;
+  }
+#endif  // USE_CUDA
+  API_END();
+}
+
+int FLC_BoosterPredictContribToInputForCSCCUDA(BoosterHandle handle,
+                                               const void* col_ptr,
+                                               int col_ptr_type,
+                                               const int32_t* indices,
+                                               const void* data,
+                                               int data_type,
+                                               int64_t ncol_ptr,
+                                               int64_t nelem,
+                                               int64_t num_row,
+                                               int start_iteration,
+                                               int num_iteration,
+                                               const char* parameter,
+                                               int deterministic,
+                                               const int32_t* column_sources,
+                                               int32_t num_source_columns,
+                                               int64_t* out_len,
+                                               double* out_result,
+                                               int64_t* out_stats) {
+  API_BEGIN();
+#ifndef USE_CUDA
+  (void)handle;
+  (void)col_ptr;
+  (void)col_ptr_type;
+  (void)indices;
+  (void)data;
+  (void)data_type;
+  (void)ncol_ptr;
+  (void)nelem;
+  (void)num_row;
+  (void)start_iteration;
+  (void)num_iteration;
+  (void)parameter;
+  (void)deterministic;
+  (void)column_sources;
+  (void)num_source_columns;
+  (void)out_len;
+  (void)out_result;
+  (void)out_stats;
+  Log::Fatal("The CUDA predictor requires a CUDA build of Falcata");
+#else
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  Falcata::CheckCSRDataTypes(col_ptr_type, data_type, "Unknown data type in CSC matrix");
+  Falcata::ValidateCompressedPtrs(col_ptr, col_ptr_type, indices, data, ncol_ptr, nelem,
+                                  "FLC_BoosterPredictContribToInputForCSCCUDA");
+  const int32_t ncol = static_cast<int32_t>(ncol_ptr - 1);
+  CheckCSCRowIndicesSorted(col_ptr, col_ptr_type, indices, ncol_ptr, nelem,
+                           "FLC_BoosterPredictContribToInputForCSCCUDA");
+  if (num_row > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictContribToInputForCSCCUDA: out_result cannot be null");
+  }
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  Falcata::CUDAPredictStats stats;
+  ref_booster->PredictCSCCUDA(start_iteration, num_iteration, C_API_PREDICT_CONTRIB, num_row, ncol,
+                              col_ptr, col_ptr_type, indices, data, data_type, config,
+                              deterministic != 0, out_result, out_len, &stats,
+                              /*ordinal_mean=*/false, /*fold_contrib_to_input=*/true, column_sources,
+                              num_source_columns);
   if (out_stats != nullptr) {
     out_stats[0] = stats.forest_bytes;
     out_stats[1] = stats.scratch_bytes;
@@ -9696,6 +9997,57 @@ int FLC_BoosterPredictOrdinalMeanForArrowStreamCUDA(BoosterHandle handle,
   Falcata::CUDAPredictStats stats;
   ref_booster->PredictArrowCUDA(start_iteration, num_iteration, C_API_PREDICT_NORMAL, chunked_array,
                                 config, deterministic != 0, out_result, out_len, &stats, /*ordinal_mean=*/true);
+  if (out_stats != nullptr) {
+    out_stats[0] = stats.forest_bytes;
+    out_stats[1] = stats.scratch_bytes;
+    out_stats[2] = stats.num_chunks;
+    out_stats[3] = stats.chunk_rows;
+  }
+#endif  // USE_CUDA
+  API_END();
+}
+
+int FLC_BoosterPredictContribToInputForArrowStreamCUDA(BoosterHandle handle,
+                                                       ArrowArrayStream* stream,
+                                                       int start_iteration,
+                                                       int num_iteration,
+                                                       const char* parameter,
+                                                       int deterministic,
+                                                       const int32_t* column_sources,
+                                                       int32_t num_source_columns,
+                                                       int64_t* out_len,
+                                                       double* out_result,
+                                                       int64_t* out_stats) {
+  API_BEGIN();
+#ifndef USE_CUDA
+  (void)handle;
+  (void)stream;
+  (void)start_iteration;
+  (void)num_iteration;
+  (void)parameter;
+  (void)deterministic;
+  (void)column_sources;
+  (void)num_source_columns;
+  (void)out_len;
+  (void)out_result;
+  (void)out_stats;
+  Log::Fatal("The CUDA predictor requires a CUDA build of Falcata");
+#else
+  CHECK_NOTNULL(handle);
+  CHECK_NOTNULL(out_len);
+  std::unique_ptr<Config> owned_config;
+  const Config& config = Falcata::GetPredictionConfig(parameter, &owned_config);
+  OMP_SET_NUM_THREADS(config.num_threads);
+  ArrowChunkedArray chunked_array(stream);
+  if (chunked_array.get_length() > 0 && out_result == nullptr) {
+    Log::Fatal("FLC_BoosterPredictContribToInputForArrowStreamCUDA: out_result cannot be null");
+  }
+  Booster* ref_booster = reinterpret_cast<Booster*>(handle);
+  Falcata::CUDAPredictStats stats;
+  ref_booster->PredictArrowCUDA(start_iteration, num_iteration, C_API_PREDICT_CONTRIB, chunked_array,
+                                config, deterministic != 0, out_result, out_len, &stats,
+                                /*ordinal_mean=*/false, /*fold_contrib_to_input=*/true, column_sources,
+                                num_source_columns);
   if (out_stats != nullptr) {
     out_stats[0] = stats.forest_bytes;
     out_stats[1] = stats.scratch_bytes;
