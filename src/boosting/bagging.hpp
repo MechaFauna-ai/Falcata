@@ -619,6 +619,8 @@ class BaggingSampleStrategy : public SampleStrategy {
     }
   }
 
+  bool HasDrawnBag() const override { return !need_re_bagging_; }
+
   bool IsHessianChange() const override {
     return false;
   }

@@ -90,8 +90,16 @@ class SampleStrategy {
 
   virtual void RestoreBaggingState(const BaggingStateSnapshot& /*snap*/, TreeLearner* /*tree_learner*/) {}
 
+  /*! \brief Whether bag_data_cnt() and the index buffers describe a drawn bag. After a (re)configuration they are
+   *         only sized for the next one: the count is an estimate and the device buffer is uninitialized memory. */
+  virtual bool HasDrawnBag() const { return true; }
+
   virtual void SyncLearnerBag(TreeLearner* tree_learner) {
     if (tree_learner == nullptr) {
+      return;
+    }
+    if (!HasDrawnBag()) {
+      tree_learner->SetBaggingData(nullptr, nullptr, num_data_);  // the next Bagging call hands over its bag
       return;
     }
     if (!is_use_subset_) {

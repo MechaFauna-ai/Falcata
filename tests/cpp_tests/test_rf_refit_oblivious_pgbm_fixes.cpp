@@ -290,6 +290,78 @@ void RunRFInPlaceRefitMidBagWindow(const char* device_type) {
   ASSERT_EQ(FLC_DatasetFree(dtrain), 0);
 }
 
+// Booster.refit makes a new Booster with the model's bagging parameters and refits it before it trains: no bag exists
+// yet, and the learner must get all rows rather than the index buffer that is only allocated.
+void RunRefitBeforeFirstBag(const char* device_type, const char* bagging) {
+  constexpr int32_t kN = 1000;
+  constexpr int32_t kP = 4;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  uint64_t state = 0x2B7E151628AED2A6ULL;
+  for (double& v : x) {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    v = static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5;
+  }
+  for (int32_t i = 0; i < kN; ++i) {
+    y[i] = x[static_cast<size_t>(i) * kP] + 0.5 * x[static_cast<size_t>(i) * kP + 1] > 0.0 ? 1.0f : 0.0f;
+  }
+  const std::string base = std::string("objective=binary verbosity=-1 seed=1 num_threads=2 device_type=") + device_type;
+  const std::string bagged = base + " " + bagging;
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, base.c_str(), nullptr, &ds), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+  BoosterHandle trained = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds, base.c_str(), &trained), 0);
+  int is_finished = 0;
+  for (int it = 0; it < 3; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(trained, &is_finished), 0);
+  }
+  int32_t n_trees = 0;
+  const std::vector<int32_t> leaves = PredictLeafMatrix(trained, x, kN, kP, &n_trees);
+
+  std::vector<std::vector<double>> preds;
+  for (const std::string& params : {base, bagged}) {
+    #ifdef USE_CUDA
+    if (device_type == std::string("cuda")) {
+      // Leave freed device memory full of large values, as in a long-running process: read as row indices, they
+      // point outside of every allocation.
+      std::vector<void*> blocks(64, nullptr);
+      for (void*& block : blocks) {
+        ASSERT_EQ(cudaMalloc(&block, size_t{1} << 20), cudaSuccess);
+        ASSERT_EQ(cudaMemset(block, 0x7F, size_t{1} << 20), cudaSuccess);
+      }
+      for (void* block : blocks) {
+        ASSERT_EQ(cudaFree(block), cudaSuccess);
+      }
+    }
+    #endif  // USE_CUDA
+    BoosterHandle refit = nullptr;
+    ASSERT_EQ(FLC_BoosterCreate(ds, params.c_str(), &refit), 0);
+    ASSERT_EQ(FLC_BoosterMerge(refit, trained), 0);
+    ASSERT_EQ(FLC_BoosterRefit(refit, leaves.data(), kN, n_trees), 0);
+    #ifdef USE_CUDA
+    if (device_type == std::string("cuda")) {
+      ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);  // a kernel that failed after the call returned
+    }
+    #endif  // USE_CUDA
+    preds.push_back(PredictVector(refit, x, kN, kP, C_API_PREDICT_RAW_SCORE));
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(refit, &is_finished), 0);  // draws the first bag
+    ASSERT_EQ(FLC_BoosterFree(refit), 0);
+  }
+  for (int32_t i = 0; i < kN; ++i) {
+    ASSERT_NEAR(preds[0][i], preds[1][i], 1e-9);  // refit uses every row
+  }
+  ASSERT_EQ(FLC_BoosterFree(trained), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
+TEST(RefitBeforeFirstBag, AllRowsCPU) {
+  RunRefitBeforeFirstBag("cpu", "bagging_fraction=0.8 bagging_freq=1");
+  RunRefitBeforeFirstBag("cpu", "bagging_fraction=0.3 bagging_freq=1");  // trains on a copied subset
+}
+
 TEST(RFRefitFixes, AveragedTrainScoreAfterRefitAndUpdateCPU) {
   RunRFRefitAveragedTrainScore("cpu");
   RunRFInPlaceRefitMidBagWindow("cpu");
@@ -369,6 +441,12 @@ TEST(ObliviousWeightedExactCounts, CPUScalarObliviousMatchesNoMinimumsAccuracy) 
 }
 
 #ifdef USE_CUDA
+TEST(RefitBeforeFirstBag, AllRowsCUDA) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  RunRefitBeforeFirstBag("cuda", "bagging_fraction=0.8 bagging_freq=1");
+  RunRefitBeforeFirstBag("cuda", "pos_bagging_fraction=0.7 neg_bagging_fraction=0.5 bagging_freq=1");
+}
+
 TEST(RFRefitFixes, AveragedTrainScoreAfterRefitAndUpdateCUDA) {
   if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
   RunRFRefitAveragedTrainScore("cuda");
