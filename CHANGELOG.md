@@ -196,6 +196,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   alone or with `batch_mode="by_family"` than next to other families. It now gets the
   seeds of the latter, so DART families trained alone give different models, unless
   `drop_seed` is set.
+- Fixed: on CUDA with `cuda_precision=fp32` and `missing_value_policy` set to
+  `local_imputation` or `random_local_imputation`, weighted scalar trees could split
+  observed from missing rows due to single-precision histogram rounding in empty bins
+  (#1448). Scalar CUDA trees now keep `fp64` histograms under imputation policies and
+  scale the non-quantized empty-bin floor with the node Hessian sum.
 - Fixed: a family's or member's own `bagging_seed` had no effect on the rows drawn by
   `BalancedRUS()`, `BalancedROS()`, `Bootstrap()`, and `Subsample()` in `DiverseEnsemble`
   and `Ensemble` on CPU, CUDA, and Metal (#1442). `Subsample()` now uses its own Philox

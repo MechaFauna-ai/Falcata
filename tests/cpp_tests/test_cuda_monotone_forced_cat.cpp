@@ -51,7 +51,8 @@ std::unique_ptr<Dataset> BuildDataset(
     const int num_data,
     const int num_features,
     const Config& cfg,
-    const bool create_cuda_meta) {
+    const bool create_cuda_meta,
+    const std::vector<label_t>* weights = nullptr) {
   DatasetLoader loader(cfg, nullptr, 1, nullptr);
   std::vector<std::vector<double>> sample_values(static_cast<size_t>(num_features));
   std::vector<std::vector<int>> sample_indices(static_cast<size_t>(num_features));
@@ -80,6 +81,9 @@ std::unique_ptr<Dataset> BuildDataset(
   }
   ds->FinishLoad();
   ds->SetFloatField("label", y.data(), num_data);
+  if (weights != nullptr && !weights->empty()) {
+    ds->SetFloatField("weight", weights->data(), num_data);
+  }
   if (create_cuda_meta) {
     const_cast<Metadata&>(ds->metadata()).CreateCUDAMetadata(0);
   }
@@ -95,11 +99,12 @@ std::vector<double> TrainAndPredict(
     const int num_eval,
     const std::unordered_map<std::string, std::string>& params,
     const int num_rounds,
-    std::string* out_model_str = nullptr) {
+    std::string* out_model_str = nullptr,
+    const std::vector<label_t>* weights = nullptr) {
   Config cfg;
   cfg.Set(params);
   const bool is_cuda = (cfg.device_type == std::string("cuda"));
-  auto ds = BuildDataset(X, y, num_data, num_features, cfg, is_cuda);
+  auto ds = BuildDataset(X, y, num_data, num_features, cfg, is_cuda, weights);
   std::unique_ptr<ObjectiveFunction> obj(ObjectiveFunction::CreateObjectiveFunction(cfg.objective, cfg));
   obj->Init(ds->metadata(), num_data);
   std::unique_ptr<Boosting> booster(
@@ -797,6 +802,65 @@ TEST(CUDAMonotoneForcedCat, ForcedSplitEdgeCasesAndAdvancedExtendedCoverage) {
     for (int g = 1; g < G; ++g) {
       ASSERT_TRUE(std::isfinite(p_gpu[g]));
       EXPECT_GE(p_gpu[g] - p_gpu[g - 1], -1e-6);
+    }
+  }
+}
+
+// 7. Regression test for #1448: scalar CUDA with cuda_precision=fp32, local_imputation /
+//    random_local_imputation, and row weights must never split observed from missing rows
+//    when all observed values are identical (nor diverge on empty-bin node_sig).
+TEST(CUDAMonotoneForcedCat, LocalImputationFP32WeightedConstantObservedNoSpuriousSplit) {
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> X_base = {-1.0, -1.0, kNaN, kNaN};
+  const std::vector<label_t> y_base = {1.0f, 1.0f, -1.0f, -1.0f};
+  const std::vector<label_t> w_base = {0.4f, 0.6f, 0.5f, 0.5f};
+
+  for (const int repeat : {1, 8}) {
+    for (const float scale : {1.0f, 1e8f}) {
+      std::vector<double> X;
+      std::vector<label_t> y, w;
+      for (int r = 0; r < repeat; ++r) {
+        X.insert(X.end(), X_base.begin(), X_base.end());
+        y.insert(y.end(), y_base.begin(), y_base.end());
+        for (const float wi : w_base) {
+          w.push_back(wi * scale);
+        }
+      }
+      const int n = static_cast<int>(y.size());
+      for (const std::string policy : {"local_imputation", "random_local_imputation"}) {
+        for (const std::string prec : {"fp64", "fp32"}) {
+          for (const std::string plan : {"auto", "auto,nonquant_hist_cost:off"}) {
+            for (const int max_depth : {-1, 2}) {
+              std::unordered_map<std::string, std::string> p = {
+                  {"objective", "regression"},
+                  {"device_type", "cuda"},
+                  {"cuda_precision", prec},
+                  {"quant_mode", "none"},
+                  {"cuda_plan", plan},
+                  {"missing_value_policy", policy},
+                  {"boost_from_average", "false"},
+                  {"num_leaves", max_depth > 0 ? "4" : "31"},
+                  {"max_depth", std::to_string(max_depth)},
+                  {"min_data_in_leaf", "1"},
+                  {"min_data_in_bin", "1"},
+                  {"min_sum_hessian_in_leaf", "0"},
+                  {"feature_pre_filter", "false"},
+                  {"learning_rate", "1.0"},
+                  {"verbose", "-1"},
+              };
+              std::string model_str;
+              const auto preds = TrainAndPredict(X, y, n, 1, X, n, p, 1, &model_str, &w);
+              EXPECT_NE(model_str.find("num_leaves=1"), std::string::npos)
+                  << "spurious split for repeat=" << repeat << " scale=" << scale
+                  << " policy=" << policy << " prec=" << prec << " plan=" << plan
+                  << " max_depth=" << max_depth;
+              for (const double v : preds) {
+                EXPECT_NEAR(v, 0.0, 1e-5);
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

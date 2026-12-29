@@ -2431,6 +2431,14 @@ __device__ void FindBestSplitsNumericalLocalImputation(
   const double mh = get_h(mbin);
   const int64_t mp = get_p(mbin);
 
+  // For non-quantized histograms, FixHistogram / offset==1 reconstruction and parent-minus-child
+  // subtraction can leave O(ulp * total_h) positive rounding residue in empty bins, which exceeds
+  // absolute kEpsilon (1e-15) when total_h is large or weights vary widely. Scale the empty-bin
+  // floor with total_h_raw while keeping quantized integer histograms on exact kEpsilon.
+  const double empty_h = HIST_READER::kQuant
+                             ? static_cast<double>(kEpsilon)
+                             : max(static_cast<double>(kEpsilon), total_h_raw * 1e-11);
+
   double obs_h = 0.0;
   double weighted_bin_sum = 0.0;
   int first_obs_bin = -1;
@@ -2438,14 +2446,14 @@ __device__ void FindBestSplitsNumericalLocalImputation(
   for (int b = 0; b < num_bin; ++b) {
     if (b == mbin) continue;
     const double hb = get_h(b);
-    if (hb > kEpsilon) {
+    if (hb > empty_h) {
       if (first_obs_bin < 0) first_obs_bin = b;
       last_obs_bin = b;
+      obs_h += hb;
+      weighted_bin_sum += static_cast<double>(b) * hb;
     }
-    obs_h += hb;
-    weighted_bin_sum += static_cast<double>(b) * hb;
   }
-  if (!(obs_h > kEpsilon)) {
+  if (!(obs_h > empty_h)) {
     return;
   }
 
@@ -2469,10 +2477,12 @@ __device__ void FindBestSplitsNumericalLocalImputation(
     const double u = static_cast<double>((x >> 11) & ((1ULL << 53) - 1)) * (1.0 / static_cast<double>(1ULL << 53));
     const double target = u * obs_h;
     double cdf = 0.0;
-    int chosen = (mbin == 0) ? 1 : 0;
-    for (int b = 0; b < num_bin; ++b) {
+    int chosen = first_obs_bin;
+    for (int b = first_obs_bin; b <= last_obs_bin; ++b) {
       if (b == mbin) continue;
-      cdf += get_h(b);
+      const double hb = get_h(b);
+      if (!(hb > empty_h)) continue;
+      cdf += hb;
       chosen = b;
       if (cdf >= target) {
         break;
@@ -2493,6 +2503,7 @@ __device__ void FindBestSplitsNumericalLocalImputation(
 
   double obs_lg = 0.0;
   double obs_lh = 0.0;
+  double occ_lh = 0.0;
   int64_t obs_lp = 0;
   const int last_thr = task->na_as_missing ? (num_bin - 3) : (num_bin - 2);
   if (last_thr < 0) {
@@ -2504,17 +2515,21 @@ __device__ void FindBestSplitsNumericalLocalImputation(
   }
   for (int t = 0; t <= last_thr; ++t) {
     if (t != mbin) {
+      const double ht = get_h(t);
       obs_lg += get_g(t);
-      obs_lh += get_h(t);
+      obs_lh += ht;
       if constexpr (HIST_READER::kQuant) {
         obs_lp += get_p(t);
+      }
+      if (ht > empty_h) {
+        occ_lh += ht;
       }
     }
     if (use_rand && t != rand_thr) {
       continue;
     }
-    const double obs_rh = obs_h - obs_lh;
-    if (!(obs_lh > kEpsilon) || !(obs_rh > kEpsilon)) {
+    const double occ_rh = obs_h - occ_lh;
+    if (!(occ_lh > empty_h) || !(occ_rh > empty_h)) {
       continue;
     }
     const bool go_left = (static_cast<double>(t) >= imp_bin);

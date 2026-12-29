@@ -303,6 +303,7 @@ class FeatureHistogram {
       bin_h[0] = std::max(0.0, total_h_raw - stored_h);
     }
 
+    const double empty_h = std::max(static_cast<double>(kEpsilon), total_h_raw * 1e-11);
     const double mg = bin_g[static_cast<size_t>(mbin)];
     const double mh = bin_h[static_cast<size_t>(mbin)];
     double obs_h = 0.0;
@@ -312,14 +313,14 @@ class FeatureHistogram {
     for (int b = 0; b < num_bin; ++b) {
       if (b == mbin) continue;
       const double hb = bin_h[static_cast<size_t>(b)];
-      if (hb > kEpsilon) {
+      if (hb > empty_h) {
         if (first_obs_bin < 0) first_obs_bin = b;
         last_obs_bin = b;
+        obs_h += hb;
+        weighted_bin_sum += static_cast<double>(b) * hb;
       }
-      obs_h += hb;
-      weighted_bin_sum += static_cast<double>(b) * hb;
     }
-    if (!(obs_h > kEpsilon)) {
+    if (!(obs_h > empty_h)) {
       return;
     }
 
@@ -344,10 +345,12 @@ class FeatureHistogram {
       const double u = static_cast<double>((x >> 11) & ((1ULL << 53) - 1)) * (1.0 / static_cast<double>(1ULL << 53));
       const double target = u * obs_h;
       double cdf = 0.0;
-      int chosen = (mbin == 0) ? 1 : 0;
-      for (int b = 0; b < num_bin; ++b) {
+      int chosen = first_obs_bin;
+      for (int b = first_obs_bin; b <= last_obs_bin; ++b) {
         if (b == mbin) continue;
-        cdf += bin_h[static_cast<size_t>(b)];
+        const double hb = bin_h[static_cast<size_t>(b)];
+        if (!(hb > empty_h)) continue;
+        cdf += hb;
         chosen = b;
         if (cdf >= target) {
           break;
@@ -403,15 +406,22 @@ class FeatureHistogram {
     // (required by AdvancedFeatureConstraints / CumulativeFeatureConstraint).
     std::vector<double> prefix_obs_g(static_cast<size_t>(last_thr + 1), 0.0);
     std::vector<double> prefix_obs_h(static_cast<size_t>(last_thr + 1), 0.0);
+    std::vector<double> prefix_occ_h(static_cast<size_t>(last_thr + 1), 0.0);
     double run_g = 0.0;
     double run_h = 0.0;
+    double run_occ_h = 0.0;
     for (int t = 0; t <= last_thr; ++t) {
       if (t != mbin) {
+        const double ht = bin_h[static_cast<size_t>(t)];
         run_g += bin_g[static_cast<size_t>(t)];
-        run_h += bin_h[static_cast<size_t>(t)];
+        run_h += ht;
+        if (ht > empty_h) {
+          run_occ_h += ht;
+        }
       }
       prefix_obs_g[static_cast<size_t>(t)] = run_g;
       prefix_obs_h[static_cast<size_t>(t)] = run_h;
+      prefix_occ_h[static_cast<size_t>(t)] = run_occ_h;
     }
 
     const bool use_mc =
@@ -427,8 +437,9 @@ class FeatureHistogram {
       }
       const double obs_lg = prefix_obs_g[static_cast<size_t>(t)];
       const double obs_lh = prefix_obs_h[static_cast<size_t>(t)];
-      const double obs_rh = obs_h - obs_lh;
-      if (!(obs_lh > kEpsilon) || !(obs_rh > kEpsilon)) {
+      const double occ_lh = prefix_occ_h[static_cast<size_t>(t)];
+      const double occ_rh = obs_h - occ_lh;
+      if (!(occ_lh > empty_h) || !(occ_rh > empty_h)) {
         continue;
       }
       const bool go_left = (static_cast<double>(t) >= imp_bin);
