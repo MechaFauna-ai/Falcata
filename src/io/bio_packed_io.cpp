@@ -156,10 +156,13 @@ inline std::unique_ptr<Bin> Downpack2BitTo1Bit(const uint8_t* src2, data_size_t 
   return bin1;
 }
 
+// Read one column (and optionally a phenotype) of a PLINK text file. With plink2_header, lines that start with '#'
+// are comments or the column header ("#CHROM", "#FID", "#IID"). The header moves target_col to its "ID" column, if
+// it has one; without a header the columns are those of a .bim or .fam file.
 inline bool ReadLinesTokens(const std::string& path,
                             std::vector<std::string>* out_col,
                             int target_col,
-                            bool skip_comments,
+                            bool plink2_header,
                             std::vector<float>* out_pheno = nullptr,
                             int pheno_col = -1) {
   std::ifstream fin(path);
@@ -167,20 +170,18 @@ inline bool ReadLinesTokens(const std::string& path,
     return false;
   }
   std::string line;
-  bool header_skipped = false;
   while (std::getline(fin, line)) {
     if (line.empty()) continue;
-    if (skip_comments) {
-      if (line.size() >= 2 && line[0] == '#' && line[1] == '#') continue;
-      if (line[0] == '#') {
-        header_skipped = true;
-        continue;
+    if (plink2_header && line[0] == '#') {
+      std::istringstream header(line);
+      std::string name;
+      header >> name;
+      if (name == "#CHROM") {
+        for (int col = 1; header >> name; ++col) {
+          if (name == "ID") target_col = col;
+        }
       }
-      if (!header_skipped && (line.rfind("FID", 0) == 0 || line.rfind("IID", 0) == 0 ||
-                              line.rfind("CHROM", 0) == 0)) {
-        header_skipped = true;
-        continue;
-      }
+      continue;
     }
     std::istringstream iss(line);
     std::string tok;
@@ -907,7 +908,7 @@ std::unique_ptr<Dataset> CreateFromPlinkPgenImpl(
   }
   std::vector<std::string> variant_names;
   if (pvar_path != nullptr && pvar_path[0] != '\0') {
-    ReadLinesTokens(pvar_path, &variant_names, 2, true);
+    ReadLinesTokens(pvar_path, &variant_names, 1, true);
     if (variant_names.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
       Log::Fatal("FLC_DatasetCreateFromPlinkPgen: pvar variant count exceeds int32 max.");
     }

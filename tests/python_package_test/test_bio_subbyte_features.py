@@ -632,6 +632,72 @@ def test_read_plink_pgen_damaged_headers_and_varints_reject_fast(tmp_path: Path)
         flc.read_plink_bed(prefix_bed, n_samples=1_000_000, n_variants=1_000_000, params={"verbose": -1})
 
 
+@pytest.mark.parametrize("reader", ["read_plink_bed", "read_plink_pgen"])
+@pytest.mark.parametrize("as_path", [False, True])
+@pytest.mark.parametrize("full_name", [False, True])
+def test_plink_prefix_with_a_dot(tmp_path: Path, monkeypatch, reader: str, full_name: bool, as_path: bool) -> None:
+    """``study.v1`` must not open the files of ``study``."""
+    opened = {}
+
+    def record(genotypes, variants, samples, *_):
+        opened["paths"] = [None if p is None else Path(p.value.decode()).name for p in (genotypes, variants, samples)]
+        return 0
+
+    bed = reader == "read_plink_bed"
+    name = "FLC_DatasetCreateFromPlinkBed" if bed else "FLC_DatasetCreateFromPlinkPgen"
+    monkeypatch.setattr(flc.bio_io._LIB, name, record)
+    monkeypatch.setattr(flc.bio_io, "_wrap_dataset_handle", lambda *_, **__: None)
+    main, variants, samples = (".bed", ".bim", ".fam") if bed else (".pgen", ".pvar", ".psam")
+    for prefix in ("study", "study.v1"):
+        for suffix in (main, variants, samples):
+            (tmp_path / (prefix + suffix)).touch()
+
+    def read(prefix, ending=main if full_name else ""):
+        arg = str(tmp_path / prefix) + ending
+        getattr(flc, reader)(Path(arg) if as_path else arg)
+        return opened["paths"]
+
+    for prefix in ("study", "study.v1"):
+        assert read(prefix) == [prefix + main, prefix + variants, prefix + samples]
+    # an extension in capitals is an extension too
+    assert read("study.v1", main.upper()) == ["study.v1" + main.upper(), "study.v1" + variants, "study.v1" + samples]
+    if not full_name:
+        assert read("study.v1", "/") == ["study.v1" + main, "study.v1" + variants, "study.v1" + samples]
+    # the files of another prefix are not used when its own are missing
+    (tmp_path / ("study.v1" + variants)).unlink()
+    (tmp_path / ("study.v1" + samples)).unlink()
+    assert read("study.v1") == ["study.v1" + main, None, None]
+    if not bed:
+        (tmp_path / "study.v1.bim").touch()
+        (tmp_path / "study.v1.fam").touch()
+        assert read("study.v1") == ["study.v1.pgen", "study.v1.bim", "study.v1.fam"]
+
+
+@pytest.mark.parametrize("header", ["POS ID REF ALT", "ID POS REF ALT", None])
+@pytest.mark.parametrize("first_id", ["F0", "FID", "FID0", "IID0", "CHROM1"])
+def test_read_plink_pgen_companion_files(tmp_path: Path, header, first_id: str) -> None:
+    """Names come from the ID column, and only a line that starts with # can be a header."""
+    n_samples, n_variants = 8, 3
+    genotypes = np.random.default_rng(0).integers(0, 3, size=(n_variants, n_samples), dtype=np.uint8)
+    packed = (genotypes.reshape(n_variants, -1, 4) << np.array([0, 2, 4, 6], dtype=np.uint8)).sum(axis=2)
+    counts = struct.pack("<IIB", n_variants, n_samples, 0x40)
+    (tmp_path / "s.pgen").write_bytes(b"\x6c\x1b\x02" + counts + packed.astype(np.uint8).tobytes())
+    samples = "".join(f"{first_id} S{i} 0 0 0 -9\n" for i in range(n_samples))
+    if header is None:
+        (tmp_path / "s.fam").write_text(samples)
+        (tmp_path / "s.bim").write_text(
+            "# a comment\n" + "".join(f"{first_id} rs{j} 0 {j + 1} C A\n" for j in range(n_variants))
+        )
+    else:
+        (tmp_path / "s.psam").write_text("# a comment\n#FID IID PAT MAT SEX PHENO1\n" + samples)
+        columns = "{chrom} {pos} {name} A C\n" if header.startswith("POS") else "{chrom} {name} {pos} A C\n"
+        rows = "".join(columns.format(chrom=first_id, pos=j + 1, name=f"rs{j}") for j in range(n_variants))
+        (tmp_path / "s.pvar").write_text(f"##fileformat\n# a comment\n#CHROM {header}\n" + rows)
+    ds = flc.read_plink_pgen(tmp_path / "s", params={"verbose": -1})
+    assert ds.num_data() == n_samples
+    assert ds.get_feature_name() == ["rs0", "rs1", "rs2"]
+
+
 def test_ordinary_datasets_keep_4bit_storage(monkeypatch) -> None:
     """Only packed input is stored in 1 or 2 bits by default."""
     monkeypatch.delenv("FALCATA_MIN_DENSE_BIN_BITS", raising=False)

@@ -16085,7 +16085,8 @@ FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkBed(const char* bed_path,
  *
  * \param pgen_path        Path to ``.pgen`` file
  * \param pvar_path        Optional path to ``.pvar``/``.bim`` file for variant names/counts
- * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts
+ * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts. In both files, only a line that
+ *                         starts with ``#`` can be a header; without one the columns are those of ``.bim``/``.fam``
  * \param n_samples        Expected sample count (``<= 0`` to read from ``.pgen`` header)
  * \param n_variants       Expected variant count (``<= 0`` to read from ``.pgen`` header)
  * \param parameters       Optional Falcata Dataset parameters string
