@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #ifdef USE_CUDA
@@ -379,7 +380,12 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
       cuda_data_partition_->EnsureLevelPartitioned();
       cuda_data_partition_->SetLeafMapZeroDead(false);
     }
+    const Config* prev_config = config_;
+    std::unique_ptr<Config> old_rare_holder = std::move(rare_step_config_);
+    base_config_ = config;
     config_ = config;
+    SyncRareBinaryStepLimitConfig(rare_binary_override_active_, /*refresh_subcomponents=*/true,
+                                  prev_config);
     col_sampler_.SetConfig(config_);
   }
   /*! \brief Redirect this learner's subcomponents onto a private non-blocking execution stream and tree stream. */
@@ -1567,6 +1573,7 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   /*! \brief resolve effective_quant_bins_, fixedpoint_robust_scale_, and effective_quant_train_renew_leaf_
    *  for quantized training using the lazy rare_binary_labels_ cache. */
   void ResolveQuantBins(bool is_constant_hessian);
+  void OnRareBinaryStepLimitConfigChanged(const Config* old_config) override;
   // Root init of the plane structs (BeforeTrain tail).
   void VectorInitRootPlanes(const data_size_t* leaf_splits_init_indices,
                             const data_size_t root_num_data);
@@ -1653,6 +1660,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
   // Resolved exact leaf renewal flag (config_->quant_train_renew_leaf, or
   // auto-enabled on rare binary fixedpoint data when not set explicitly).
   bool effective_quant_train_renew_leaf_ = false;
+  // True when at least one #1245 rare-class override (bins, robust_scale, or leaf renewal) is active.
+  bool rare_binary_override_active_ = false;
   // Lazy cache of label/weight rarity only (-1 = unknown/invalidated, 0 = not rare, 1 = rare).
   // Invalidated on Init / ResetTrainingData / in-place field or objective changes.
   int8_t rare_binary_labels_ = -1;

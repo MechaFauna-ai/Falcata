@@ -72,7 +72,7 @@ inline double HonestLeafOutputCPU(
 }  // namespace
 
 SerialTreeLearner::SerialTreeLearner(const Config* config)
-    : config_(config), col_sampler_(config) {
+    : config_(config), base_config_(config), col_sampler_(config) {
   gradient_discretizer_ = nullptr;
 }
 
@@ -110,7 +110,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
 
   // push split information for all leaves
   best_split_per_leaf_.resize(config_->num_leaves);
-  constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  constraints_.reset(LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
   constraints_->SetFeatureMeta(train_data_);
 
   // initialize splits for leaf
@@ -127,9 +127,13 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   }
 
   if (config_->use_quantized_grad && !IsCUDATreeLearner()) {
-    ConfigureCpuQuantizer(is_constant_hessian);
+    ConfigureCpuQuantizer(is_constant_hessian, /*preserve_state=*/false,
+                          /*rescan_labels=*/true, /*refresh_subcomponents=*/false);
   } else {
     cpu_quantizer_.reset();
+    if (!IsCUDATreeLearner()) {
+      SyncRareBinaryStepLimitConfig(false, /*refresh_subcomponents=*/false);
+    }
   }
 
   GetShareStates(train_data_, is_constant_hessian, true);
@@ -148,7 +152,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   }
   if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
       ObliviousCEGBState::HasPenaltyConfig(config_)) {
-    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+    oblivious_cegb_.Configure(base_config_, train_data_, /*preserve_history=*/false);
   } else {
     oblivious_cegb_.Reset();
   }
@@ -254,7 +258,7 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
     }
     if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
         ObliviousCEGBState::HasPenaltyConfig(config_)) {
-      oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/false);
+      oblivious_cegb_.Configure(base_config_, train_data_, /*preserve_history=*/false);
     } else {
       oblivious_cegb_.Reset();
     }
@@ -280,6 +284,8 @@ void SerialTreeLearner::ResetAfterFailedFirstIter() {
 }
 
 void SerialTreeLearner::ResetConfig(const Config* config) {
+  std::unique_ptr<Config> old_rare_holder = std::move(rare_step_config_);
+  base_config_ = config;
   if (config_->num_leaves != config->num_leaves) {
     config_ = config;
     int max_cache_size = 0;
@@ -323,11 +329,11 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
   }
   if (!IsCUDATreeLearner() && config_->tree_growth == std::string("oblivious") &&
       (ObliviousCEGBState::HasPenaltyConfig(config_) || oblivious_cegb_.TrackLazyHistory())) {
-    oblivious_cegb_.Configure(config_, train_data_, /*preserve_history=*/true);
+    oblivious_cegb_.Configure(base_config_, train_data_, /*preserve_history=*/true);
   } else {
     oblivious_cegb_.Reset();
   }
-  constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  constraints_.reset(LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
   constraints_->SetFeatureMeta(train_data_);
   if (!config_->honest && honest_est_active_) {
     honest_est_active_ = false;
@@ -343,6 +349,7 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
       cpu_quantizer_.reset();
       quant_hessian_ridge_ = 0.0;
       histogram_pool_.SetExtraL2(0.0);
+      SyncRareBinaryStepLimitConfig(false, /*refresh_subcomponents=*/true);
     }
   }
 }
@@ -800,6 +807,9 @@ void SerialTreeLearner::BeforeTrain() {
   if (!IsCUDATreeLearner() && config_->use_quantized_grad && num_data_ > 0) {
     if (cpu_quantizer_ == nullptr) {
       ConfigureCpuQuantizer(share_state_->is_constant_hessian, /*preserve_state=*/false);
+    } else if (cpu_quantizer_->rare_binary_cache_invalid()) {
+      ConfigureCpuQuantizer(share_state_->is_constant_hessian, /*preserve_state=*/true,
+                            /*rescan_labels=*/false);
     }
     data_size_t bag_cnt = 0;
     const data_size_t* bag_idx = data_partition_->GetIndexOnLeaf(0, &bag_cnt);
@@ -5110,11 +5120,13 @@ int SerialTreeLearner::NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& 
 
 void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian,
                                               bool preserve_state,
-                                              bool rescan_labels) {
+                                              bool rescan_labels,
+                                              bool refresh_subcomponents) {
   if (cpu_quantizer_ == nullptr) {
     cpu_quantizer_.reset(new CpuGradientDiscretizer());
   }
-  const auto plan = vector_leaf_cpu::ResolvePlan(config_, LabelMetadata(), trainable_targets_);
+  const Config* cfg = (base_config_ != nullptr) ? base_config_ : config_;
+  const auto plan = vector_leaf_cpu::ResolvePlan(cfg, LabelMetadata(), trainable_targets_);
   const int num_ef_slots = NumQuantizerSlots(plan);
   const bool disable_ef =
       (plan.full_targets > 1 && plan.sketch_method != vector_leaf_cpu::SketchMethod::kNone);
@@ -5123,11 +5135,49 @@ void SerialTreeLearner::ConfigureCpuQuantizer(bool is_constant_hessian,
   const Metadata* count_meta = (label_metadata_ != nullptr)
                                    ? label_metadata_
                                    : (full_data != nullptr ? &full_data->metadata() : nullptr);
-  cpu_quantizer_->Configure(config_, train_data_, num_data_, is_constant_hessian,
+  cpu_quantizer_->Configure(cfg, train_data_, num_data_, is_constant_hessian,
                             num_ef_slots, disable_ef, preserve_state, rescan_labels,
                             full_data, full_num, count_meta,
                             quant_row_mult_.empty() ? nullptr : quant_row_mult_.data(),
                             static_cast<data_size_t>(quant_row_mult_.size()));
+  if (!IsCUDATreeLearner()) {
+    SyncRareBinaryStepLimitConfig(cpu_quantizer_->rare_override_active(), refresh_subcomponents);
+  }
+}
+
+bool SerialTreeLearner::SyncRareBinaryStepLimitConfig(bool rare_override_active,
+                                                       bool refresh_subcomponents,
+                                                       const Config* prev_config_override) {
+  const Config* source = (base_config_ != nullptr) ? base_config_ : config_;
+  const Config* prev_config = (prev_config_override != nullptr) ? prev_config_override : config_;
+  const double prev_max_delta = prev_config->max_delta_step;
+  const double auto_limit =
+      (rare_override_active && source->max_delta_step_from_auto) ? source->AutoStepLimit() : 0.0;
+  std::unique_ptr<Config> old_holder;
+  if (auto_limit > 0.0) {
+    if (rare_step_config_ == nullptr || config_ != rare_step_config_.get() ||
+        rare_step_config_->max_delta_step != auto_limit) {
+      old_holder = std::move(rare_step_config_);
+      std::unique_ptr<Config> next(new Config(*source));
+      next->max_delta_step = auto_limit;
+      rare_step_config_ = std::move(next);
+      config_ = rare_step_config_.get();
+    }
+  } else if (config_ != source || rare_step_config_ != nullptr) {
+    old_holder = std::move(rare_step_config_);
+    config_ = source;
+  }
+  const bool changed = (prev_max_delta != config_->max_delta_step);
+  if (refresh_subcomponents && (changed || (!IsCUDATreeLearner() && prev_config != config_))) {
+    OnRareBinaryStepLimitConfigChanged(prev_config);
+  }
+  return changed;
+}
+
+void SerialTreeLearner::OnRareBinaryStepLimitConfigChanged(const Config* /*old_config*/) {
+  if (!HostGrowthStateUnused() && train_data_ != nullptr) {
+    histogram_pool_.ResetConfig(train_data_, config_);
+  }
 }
 
 void SerialTreeLearner::FillDrawState(SerialDrawState* state) const {

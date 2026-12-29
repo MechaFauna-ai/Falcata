@@ -528,8 +528,12 @@ class SerialTreeLearner: public TreeLearner {
 #endif
   /*! \brief used to cache historical histogram to speed up*/
   HistogramPool histogram_pool_;
-  /*! \brief config of tree learner*/
+  /*! \brief config of tree learner (may point to rare_step_config_ when rare-class auto step limit applies)*/
   const Config* config_;
+  /*! \brief caller-supplied config before any rare-class auto max_delta_step override */
+  const Config* base_config_ = nullptr;
+  /*! \brief effective config copy holding AutoStepLimit() while the rare-class override is active */
+  std::unique_ptr<Config> rare_step_config_;
   ColSampler col_sampler_;
   // nullptr until SetForcedSplit provides one. Must be initialized here: the
   // NCCL per-device components create learners that never receive the
@@ -639,7 +643,10 @@ class SerialTreeLearner: public TreeLearner {
   /*! \brief Error-feedback slots the vector leaves need: one per histogram plane */
   int NumQuantizerSlots(const vector_leaf_cpu::VectorLeafPlan& plan) const;
   void ConfigureCpuQuantizer(bool is_constant_hessian, bool preserve_state = false,
-                             bool rescan_labels = true);
+                             bool rescan_labels = true, bool refresh_subcomponents = true);
+  bool SyncRareBinaryStepLimitConfig(bool rare_override_active, bool refresh_subcomponents,
+                                     const Config* prev_config_override = nullptr);
+  virtual void OnRareBinaryStepLimitConfigChanged(const Config* old_config);
   double ComputeCpuQuantHessianRidge(bool is_bagged, bool hessians_exact);
   void RenewQuantizedLeafOutputsCPU(Tree* tree, const score_t* orig_gradients,
                                     const score_t* orig_hessians) const;

@@ -242,6 +242,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
   fixedpoint_quant_ = (quant_mode == QuantMode::kFixedPoint);
   RefreshRareBinaryClassCache();
   ResolveQuantBins(is_constant_hessian);
+  SyncRareBinaryStepLimitConfig(rare_binary_override_active_, /*refresh_subcomponents=*/false);
   construct_saturation_floor_ = 0;
   // The batched construct's saturation floor (FalcataPlan::batch_construct_saturation_floor): 160 was tuned on the
   // RTX 5090's 170 SMs and scales with the device's SM count, clamped to [10, 5120] -- for both quantized and
@@ -444,7 +445,7 @@ void CUDASingleGPUTreeLearner::Init(const Dataset* train_data, bool is_constant_
     }
     if (UseShadowMonotoneTree()) {
       cuda_leaf_constraints_.reset(
-        LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+        LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
       cuda_leaf_constraints_->SetFeatureMeta(train_data_);
       monotone_leaf_splits_cache_.Resize(static_cast<size_t>(config_->num_leaves));
       monotone_best_splits_.resize(static_cast<size_t>(config_->num_leaves));
@@ -10999,10 +11000,12 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   }
   const bool rare_binary_fixedpoint =
       fixedpoint_quant_ && is_binary_single && !is_distributed && (rare_binary_labels_ == 1);
+  bool rare_bins_override = false;
   if (rare_binary_fixedpoint && config_->quant_bins_from_auto) {
     const int rare_bins = static_cast<int>(std::min<uint64_t>(guard_cap, kRareClassQuantBins));
     if (rare_bins != effective_quant_bins_) {
       effective_quant_bins_ = rare_bins;
+      rare_bins_override = true;
       Log::Info("rare binary class (<=10%% of rows with weight > 0): "
                 "quant_mode=fixedpoint resolved auto quant_bins to %d "
                 "(set quant_bins explicitly to override).",
@@ -11016,12 +11019,17 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   const FalcataPlan quant_plan = FalcataPlan::FromConfig(*config_);
   const bool auto_disable_robust_scale =
       rare_binary_fixedpoint && !quant_plan.robust_scale_explicit;
+  const bool rare_robust_override = auto_disable_robust_scale && quant_plan.robust_scale &&
+      effective_quant_bins_ <= kRobustScaleMaxBins && config_->num_class <= 1;
   fixedpoint_robust_scale_ = fixedpoint_quant_ && quant_plan.robust_scale &&
       !auto_disable_robust_scale &&
       effective_quant_bins_ <= kRobustScaleMaxBins && config_->num_class <= 1;
+  const bool rare_renew_override =
+      rare_binary_fixedpoint && config_->quant_train_renew_leaf_from_auto;
   effective_quant_train_renew_leaf_ =
-      config_->quant_train_renew_leaf ||
-      (rare_binary_fixedpoint && config_->quant_train_renew_leaf_from_auto);
+      config_->quant_train_renew_leaf || rare_renew_override;
+  rare_binary_override_active_ =
+      rare_bins_override || rare_robust_override || rare_renew_override;
   if (config_->use_quantized_grad && effective_quant_bins_ < 2) {
     Log::Fatal("quant_bins=%d is invalid for %d rows (at least 2 quantization bins are required); "
                "use quant_mode=none for datasets exceeding 1B rows.", effective_quant_bins_, guard_rows);
@@ -11029,6 +11037,15 @@ void CUDASingleGPUTreeLearner::ResolveQuantBins(bool is_constant_hessian) {
   if (fixedpoint_quant_) {
     Log::Info("quant_mode=fixedpoint: non-stochastic quant with %d bins", effective_quant_bins_);
   }
+}
+
+void CUDASingleGPUTreeLearner::OnRareBinaryStepLimitConfigChanged(const Config* /*old_config*/) {
+  if (cuda_best_split_finder_ != nullptr && cuda_histogram_constructor_ != nullptr) {
+    cuda_best_split_finder_->ResetConfig(config_, cuda_histogram_constructor_->cuda_hist());
+  }
+#ifdef FALCATA_HYBRID_GRAPH_SUPPORTED
+  ReleaseDeviceLevelGraphs();
+#endif  // FALCATA_HYBRID_GRAPH_SUPPORTED
 }
 
 void CUDASingleGPUTreeLearner::ResetTrainingData(
@@ -11111,6 +11128,7 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
     // depend on the data).
     RefreshRareBinaryClassCache();
     ResolveQuantBins(is_constant_hessian);
+    SyncRareBinaryStepLimitConfig(rare_binary_override_active_, /*refresh_subcomponents=*/true);
     cuda_histogram_constructor_->SetNumGradQuantBins(effective_quant_bins_);
     cuda_gradient_discretizer_->SetNumGradQuantBins(effective_quant_bins_);
     cuda_gradient_discretizer_->SetRobustScale(fixedpoint_robust_scale_);
@@ -11154,9 +11172,12 @@ void CUDASingleGPUTreeLearner::ResetIsConstantHessian(bool is_constant_hessian) 
   const bool old_robust_scale = fixedpoint_robust_scale_;
   const bool old_renew_leaf = effective_quant_train_renew_leaf_;
   ResolveQuantBins(is_constant_hessian);
+  const bool step_limit_changed =
+      SyncRareBinaryStepLimitConfig(rare_binary_override_active_, /*refresh_subcomponents=*/true);
   if (effective_quant_bins_ == old_quant_bins &&
       fixedpoint_robust_scale_ == old_robust_scale &&
-      effective_quant_train_renew_leaf_ == old_renew_leaf) {
+      effective_quant_train_renew_leaf_ == old_renew_leaf &&
+      !step_limit_changed) {
     return;
   }
   if (effective_quant_bins_ != old_quant_bins ||
@@ -11306,7 +11327,7 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
     }
     if (UseShadowMonotoneTree()) {
       cuda_leaf_constraints_.reset(
-        LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+        LeafConstraintsBase::Create(base_config_, config_->num_leaves, train_data_->num_features()));
       cuda_leaf_constraints_->SetFeatureMeta(train_data_);
       monotone_leaf_splits_cache_.Resize(static_cast<size_t>(config_->num_leaves));
       monotone_best_splits_.resize(static_cast<size_t>(config_->num_leaves));
@@ -11360,8 +11381,11 @@ void CUDASingleGPUTreeLearner::ResetConfig(const Config* config) {
         cuda_gradient_discretizer_->SetIteration(iteration);
       }
     }
+    SyncRareBinaryStepLimitConfig(rare_binary_override_active_, /*refresh_subcomponents=*/true);
   } else {
     effective_quant_train_renew_leaf_ = config_->quant_train_renew_leaf;
+    rare_binary_override_active_ = false;
+    SyncRareBinaryStepLimitConfig(false, /*refresh_subcomponents=*/true);
   }
   // config changed: SerialTreeLearner::ResetConfig re-seeded the column
   // sampler, so the predrawn sample / prefilled view are stale
