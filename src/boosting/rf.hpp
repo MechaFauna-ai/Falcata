@@ -67,7 +67,7 @@ class RF : public GBDT {
     GBDT::Init(config, train_data, objective_function, training_metrics);
 
     if (num_init_iteration_ > 0) {
-      for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
+      for (int cur_tree_id = 0; average_output_ && cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         MultiplyScore(cur_tree_id, 1.0f / num_init_iteration_);
       }
     } else if (train_data->metadata().init_score() != nullptr) {
@@ -202,7 +202,7 @@ class RF : public GBDT {
       InvalidateConstClassCache();
     }
     GBDT::ResetTrainingData(train_data, objective_function, training_metrics);
-    if (train_data_changed && iter_ + num_init_iteration_ > 0) {
+    if (train_data_changed && average_output_ && iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         ScaleTreeScore(train_score_updater_.get(), cur_tree_id, 1.0f / (iter_ + num_init_iteration_));
       }
@@ -291,6 +291,7 @@ class RF : public GBDT {
   bool TrainOneIter(const score_t* gradients, const score_t* hessians) override {
     CHECK_EQ(gradients, nullptr);
     CHECK_EQ(hessians, nullptr);
+    CheckCanAddTrees();
     last_tree_ridge_active_ = false;
     #ifdef USE_CUDA
     // the forest slots' learners keep the ridge and their own rounding residuals: once a model had to leave them
@@ -535,7 +536,7 @@ class RF : public GBDT {
     // Rebuild averaged train and validation scores ONCE in double precision instead of
     // accumulating single-precision reciprocal errors across repeated RollbackOneIter() calls.
     RebuildScoresFromScratch();
-    if (target_iteration > 0) {
+    if (average_output_ && target_iteration > 0) {
       const double inv_total = 1.0 / static_cast<double>(target_iteration);
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         MultiplyScore(cur_tree_id, inv_total);
@@ -597,7 +598,7 @@ class RF : public GBDT {
   void AddValidDataset(const Dataset* valid_data,
     const std::vector<const Metric*>& valid_metrics) override {
     GBDT::AddValidDataset(valid_data, valid_metrics);
-    if (iter_ + num_init_iteration_ > 0) {
+    if (average_output_ && iter_ + num_init_iteration_ > 0) {
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         ScaleTreeScore(valid_score_updater_.back().get(), cur_tree_id, 1.0f / (iter_ + num_init_iteration_));
       }
@@ -642,7 +643,12 @@ class RF : public GBDT {
   void MergeFrom(const Falcata::Boosting* other) override {
     FlushDeferredTrainTrees();
     ResetForest(true);
+    const bool was_empty = models_.empty();
     GBDT::MergeFrom(other);
+    if (was_empty && !models_.empty()) {
+      // merged forests are a sum, and stay one
+      CopyForestStateFrom(*static_cast<const GBDT*>(other));
+    }
   }
 
   void ShuffleModels(int start_iter, int end_iter) override {
@@ -1677,8 +1683,53 @@ class RF : public GBDT {
     return true;
   }
 
+  /*! \brief A forest of merged forests is a sum with weights of its own, to which no averaged tree can be added. */
+  void CheckCanAddTrees() const {
+    if (!average_output_) {
+      Log::Fatal("Cannot train more trees with boosting=rf on a model that adds its trees, such as merged forests. "
+                 "Continue training of the forests before you merge them.");
+    }
+  }
+
+  void BeginRefitTrees() override {
+    refits_merged_forest_ = !average_output_ && config_->refit_decay_rate < 1.0;  // a rate of 1 keeps every tree
+    if (refits_merged_forest_ && !HasForestTreeScales()) {
+      Log::Fatal("Cannot refit this model with boosting=rf and refit_decay_rate < 1: it adds its trees instead of "
+                 "averaging them, and does not say how its forests were merged. Models merged by Falcata before 1.5.0 "
+                 "and compressed models do not say it. Merge the forests again, or refit them before you merge them.");
+    }
+  }
+
+  /*! \brief Turn a tree of merged forests back into that of its forest. FinishRefitTree merges it again. */
+  std::unique_ptr<Tree> TreeToRefit(int model_index) const override {
+    if (!refits_merged_forest_) {
+      return nullptr;
+    }
+    const ForestTreeScale& merged = forest_tree_scales_[static_cast<size_t>(model_index)];
+    std::unique_ptr<Tree> tree(new Tree(*models_[model_index]));
+    if (merged.bias != 0.0) {
+      tree->AddBias(-merged.bias);
+    }
+    tree->Shrinkage(1.0 / merged.scale);
+    tree->AddBias(0.0);  // the shrinkage of a forest's tree is 1
+    return tree;
+  }
+
+  void FinishRefitTree(Tree* new_tree, int model_index) const override {
+    if (!refits_merged_forest_) {
+      return;
+    }
+    const ForestTreeScale& merged = forest_tree_scales_[static_cast<size_t>(model_index)];
+    new_tree->Shrinkage(merged.scale);
+    if (merged.bias != 0.0) {
+      new_tree->AddBias(merged.bias);
+    }
+  }
+
+  bool refits_merged_forest_ = false;
+
   void FinalizeRefitTrees(int num_iterations) override {
-    if (num_iterations > 1) {
+    if (average_output_ && num_iterations > 1) {
       const double scale = 1.0 / static_cast<double>(num_iterations);
       for (int cur_tree_id = 0; cur_tree_id < num_tree_per_iteration_; ++cur_tree_id) {
         ScaleTreeScore(train_score_updater_.get(), cur_tree_id, scale);

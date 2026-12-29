@@ -695,6 +695,11 @@ std::string GBDT::CurrentModelToString(int start_iteration, int num_iteration, i
   const int start_model = model_range.first;
   const int num_used_model = model_range.second;
   const int num_trees = std::max(0, num_used_model - start_model);
+  if (HasForestTreeScales() && num_trees > 0) {
+    header.append("merged_forest=");
+    header.append(ForestTreeScalesToString(start_model, num_used_model));
+    header.push_back('\n');
+  }
 
   bool any_leaf_var = false;
   for (const auto& t : models_) {
@@ -1227,8 +1232,11 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   }
 
   // get average_output
-  if (key_vals.count("average_output")) {
-    average_output_ = true;
+  // (assigned in both cases: an RF starts with true, and a merged forest is a plain sum)
+  average_output_ = key_vals.count("average_output") > 0;
+  forest_tree_scales_.clear();
+  if (key_vals.count("merged_forest")) {
+    ParseForestTreeScales(key_vals["merged_forest"]);
   }
 
   // get feature names
@@ -1514,7 +1522,65 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       }
     }
   }
+  CheckLoadedForestTreeScales();
   return true;
+}
+
+std::string GBDT::ForestTreeScalesToString(int start_model, int end_model) const {
+  std::stringstream buf;
+  Common::C_stringstream(buf);
+  buf << std::setprecision(std::numeric_limits<double>::max_digits10);
+  // runs of equal trees, as number_of_trees:scale:bias
+  for (int i = start_model; i < end_model;) {
+    int next = i + 1;
+    while (next < end_model && forest_tree_scales_[next] == forest_tree_scales_[i]) ++next;
+    buf << (i == start_model ? "" : " ") << (next - i) << ":" << forest_tree_scales_[i].scale << ":"
+        << forest_tree_scales_[i].bias;
+    i = next;
+  }
+  return buf.str();
+}
+
+void GBDT::ParseForestTreeScales(const std::string& text) {
+  constexpr int64_t kMaxTrees = 1 << 24;  // a corrupt count must not allocate all memory
+  for (const auto& run : Common::Split(text.c_str(), ' ')) {
+    const auto parts = Common::Split(run.c_str(), ':');
+    int count = 0;
+    ForestTreeScale tree{0.0, 0.0};
+    if (parts.size() != 3 || !Common::AtoiAndCheck(parts[0].c_str(), &count) ||
+        *Common::AtofPrecise(parts[1].c_str(), &tree.scale) != '\0' ||
+        *Common::AtofPrecise(parts[2].c_str(), &tree.bias) != '\0' || count <= 0 || !tree.IsValid() ||
+        static_cast<int64_t>(forest_tree_scales_.size()) + count > kMaxTrees) {
+      Log::Fatal("Model file has an invalid merged_forest entry '%s'", run.substr(0, 64).c_str());
+    }
+    forest_tree_scales_.insert(forest_tree_scales_.end(), static_cast<size_t>(count), tree);
+  }
+}
+
+void GBDT::CheckLoadedForestTreeScales() {
+  if (models_.empty()) {
+    return;  // also the header of a binary model, whose trees follow
+  }
+  if (!forest_tree_scales_.empty()) {
+    if (average_output_ || forest_tree_scales_.size() != models_.size()) {
+      Log::Fatal("Model file has an invalid merged_forest entry: %zu trees, but the model %s %zu",
+                 forest_tree_scales_.size(), average_output_ ? "averages its" : "has", models_.size());
+    }
+    return;
+  }
+  // Models merged before 1.5.0 do not have the entry. Trees of equal weights with sum 1 are the average of forests of
+  // one size without an intercept, such as a single forest. One tree of weight 1 can also have an intercept.
+  const int num_iterations = static_cast<int>(models_.size()) / num_tree_per_iteration_;
+  if (average_output_ || num_iterations < 2 || objective_function_ == nullptr ||
+      !strided_member_objectives_.empty() || !HasForestParameters()) {
+    return;
+  }
+  for (const auto& tree : models_) {
+    if (std::fabs(tree->shrinkage() * num_iterations - 1.0) > 1e-4) {  // model text keeps 6 digits
+      return;
+    }
+  }
+  forest_tree_scales_.assign(models_.size(), {1.0 / num_iterations, 0.0});
 }
 
 std::string GBDT::FormatLoadedParameter() const {
@@ -1614,6 +1680,9 @@ std::unique_ptr<Boosting> GBDT::Clone(int start_iteration, int num_iteration) co
   }
   const int num_trees = std::max(0, end_model - start_model);
   cloned->models_.resize(static_cast<size_t>(num_trees));
+  if (HasForestTreeScales() && num_trees > 0) {
+    cloned->forest_tree_scales_.assign(forest_tree_scales_.begin() + start_model, forest_tree_scales_.begin() + end_model);
+  }
 
   // Compute the target log-scale for the cloned range directly in log-space:
   // if cloning a prefix [0, end_iter) of a model trained with model_shrink_rate > 0
@@ -1943,8 +2012,25 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
     merged->oblique_pool_ = ref->oblique_pool_->Clone();
   }
   merged->loaded_parameter_ = ref->FormatLoadedParameter();
-  if (forest_shares_as_margins) {
-    // The merged model adds margins; with boosting=rf, refit would create an objective for class shares.
+  // The trees of merged forests carry the weight of their forest, divided by its number of trees, so the merged model is
+  // a sum and no average. Refit treats it as forests only if every member is one: the scales recorded below undo the
+  // division. With other members it is a boosted model. Forests merged before 1.5.0 can lack the scales.
+  bool only_forests = !strided_members && !forest_shares_as_margins;
+  bool scales_known = true;
+  const GBDT* first_used = nullptr;
+  for (int k = 0; k < K; ++k) {
+    if (weights[k] != 0.0 && member_tree_counts[static_cast<size_t>(k)] > 0) {
+      const bool scales_known_k = members[k]->average_output_ || members[k]->HasForestTreeScales();
+      only_forests = only_forests && (scales_known_k || members[k]->HasForestParameters());
+      scales_known = scales_known && scales_known_k;
+      first_used = (first_used == nullptr) ? members[k] : first_used;
+    }
+  }
+  if (only_forests && first_used != nullptr) {
+    merged->loaded_parameter_ = first_used->FormatLoadedParameter();  // the first member can be a boosted one of weight 0
+  }
+  if (!only_forests) {
+    // With boosting=rf, refit would average the sum again and create an objective for class shares.
     const std::string from = "[boosting: rf]";
     const size_t pos = merged->loaded_parameter_.find(from);
     if (pos != std::string::npos) {
@@ -1994,6 +2080,9 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         bias_tree->AsConstantTree(b_c, 1);
         merged->models_.push_back(std::move(bias_tree));
       }
+      if (only_forests) {
+        merged->forest_tree_scales_.assign(C, ForestTreeScale{1.0, 0.0});
+      }
     } else {
       std::vector<MergeJob> jobs;
       jobs.reserve(total_trees);
@@ -2012,6 +2101,27 @@ std::unique_ptr<GBDT> GBDT::BuildMergedEnsemble(
         }
       }
       merged->models_.resize(jobs.size());
+      if (only_forests && scales_known) {
+        merged->forest_tree_scales_.reserve(jobs.size());
+        for (const MergeJob& job : jobs) {
+          const GBDT* member = members[job.member_idx];
+          ForestTreeScale tree{job.eff_w, 0.0};
+          if (!member->average_output_) {
+            const ForestTreeScale& inner = member->forest_tree_scales_[job.tree_idx];
+            tree = {job.eff_w * inner.scale, job.eff_w * inner.bias};
+          }
+          merged->forest_tree_scales_.push_back(tree);
+        }
+        for (size_t c = 0; c < C; ++c) {
+          merged->forest_tree_scales_[c].bias += !class_intercepts.empty() ? class_intercepts[c] : intercept;
+        }
+        for (const ForestTreeScale& tree : merged->forest_tree_scales_) {
+          if (!tree.IsValid()) {  // a weight that underflows
+            merged->forest_tree_scales_.clear();
+            break;
+          }
+        }
+      }
       const int nthreads = (jobs.size() >= 256) ? OMP_NUM_THREADS() : 1;
       OMP_INIT_EX();
       #pragma omp parallel for num_threads(nthreads) schedule(static)

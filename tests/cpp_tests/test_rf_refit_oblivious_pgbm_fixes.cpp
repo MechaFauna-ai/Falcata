@@ -479,4 +479,128 @@ TEST(CUDAObliviousPGBMDet, DeterministicLeafVarianceRepeatsBitIdentically) {
 }
 #endif  // USE_CUDA
 
+void RunMergedRFRefitAndConcat(const char* device_type) {
+  constexpr int32_t kN = 400;
+  constexpr int32_t kP = 5;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  std::vector<float> y2(kN);
+  uint64_t state = 0x1463CAFEBABE0001ULL;
+  auto next_val = [&]() -> double {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return (static_cast<double>(state & 0xFFFFFFFFULL) / 4294967296.0 - 0.5) * 3.0;
+  };
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = next_val();
+    }
+    const double s = x[static_cast<size_t>(i) * kP + 0] * x[static_cast<size_t>(i) * kP + 1] + 5.0;
+    y[i] = static_cast<float>(s);
+    y2[i] = static_cast<float>(s + 1.5);
+  }
+
+  const std::string base = std::string(
+      "boosting=rf objective=regression metric=l2 bagging_fraction=0.6 bagging_freq=1 "
+      "num_leaves=15 verbosity=-1 num_threads=2 device_type=") + device_type;
+  const std::string p1 = base + " seed=1";
+  const std::string p2 = base + " seed=2";
+
+  DatasetHandle ds1 = nullptr;
+  DatasetHandle ds2 = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, p1.c_str(), nullptr, &ds1), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds1, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, p1.c_str(), ds1, &ds2), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds2, "label", y2.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  BoosterHandle rf1 = nullptr;
+  BoosterHandle rf2 = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds1, p1.c_str(), &rf1), 0);
+  ASSERT_EQ(FLC_BoosterCreate(ds1, p2.c_str(), &rf2), 0);
+  int fin = 0;
+  for (int it = 0; it < 6; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(rf1, &fin), 0);
+  }
+  for (int it = 0; it < 4; ++it) {
+    ASSERT_EQ(FLC_BoosterUpdateOneIter(rf2, &fin), 0);
+  }
+
+  // Merge rf1 and rf2 separately and concatenate via FLC_BoosterMerge to verify scale preservation.
+  BoosterHandle m1 = nullptr;
+  BoosterHandle m2 = nullptr;
+  const double w1 = 0.4;
+  const double w2 = 0.6;
+  ASSERT_EQ(FLC_EnsembleMergeBoosters(&rf1, 1, &w1, nullptr, 0, &m1), 0);
+  ASSERT_EQ(FLC_EnsembleMergeBoosters(&rf2, 1, &w2, nullptr, 0, &m2), 0);
+  ASSERT_EQ(FLC_BoosterMerge(m2, m1), 0);  // m2 now holds [m1 trees, m2 trees]
+
+  // Build refit booster from m2 on ds2 with decay_rate=0.3 and check eval_train + predictions.
+  const std::string refit_params = p1 + " refit_decay_rate=0.3";
+  BoosterHandle refitted = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds2, refit_params.c_str(), &refitted), 0);
+  ASSERT_EQ(FLC_BoosterMerge(refitted, m2), 0);
+  int32_t n_trees = 0;
+  std::vector<int32_t> leaves = PredictLeafMatrix(m2, x, kN, kP, &n_trees);
+  ASSERT_EQ(n_trees, 10);
+  ASSERT_EQ(FLC_BoosterRefit(refitted, leaves.data(), kN, n_trees), 0);
+
+  // Train eval score must match un-averaged MSE of refitted predictions on y2.
+  double eval_res = 0.0;
+  int eval_len = 0;
+  ASSERT_EQ(FLC_BoosterGetEval(refitted, 0, &eval_len, &eval_res), 0);
+  ASSERT_EQ(eval_len, 1);
+  const std::vector<double> pred = PredictVector(refitted, x, kN, kP, C_API_PREDICT_NORMAL);
+  double mse = 0.0;
+  for (int32_t i = 0; i < kN; ++i) {
+    const double d = pred[i] - static_cast<double>(y2[i]);
+    mse += d * d;
+  }
+  mse /= static_cast<double>(kN);
+  EXPECT_NEAR(eval_res, mse, 1e-5);
+
+  // Compare against refitting rf1 and rf2 independently and merging with [0.4, 0.6].
+  auto refit_single = [&](BoosterHandle src) -> BoosterHandle {
+    BoosterHandle b = nullptr;
+    EXPECT_EQ(FLC_BoosterCreate(ds2, refit_params.c_str(), &b), 0);
+    EXPECT_EQ(FLC_BoosterMerge(b, src), 0);
+    int32_t nt = 0;
+    std::vector<int32_t> lp = PredictLeafMatrix(src, x, kN, kP, &nt);
+    EXPECT_EQ(FLC_BoosterRefit(b, lp.data(), kN, nt), 0);
+    return b;
+  };
+  BoosterHandle rf1_refit = refit_single(rf1);
+  BoosterHandle rf2_refit = refit_single(rf2);
+  BoosterHandle parts[2] = {rf1_refit, rf2_refit};
+  const double ws[2] = {0.4, 0.6};
+  BoosterHandle expected = nullptr;
+  ASSERT_EQ(FLC_EnsembleMergeBoosters(parts, 2, ws, nullptr, 0, &expected), 0);
+  const std::vector<double> exp_pred = PredictVector(expected, x, kN, kP, C_API_PREDICT_NORMAL);
+  for (int32_t i = 0; i < kN; ++i) {
+    EXPECT_NEAR(pred[i], exp_pred[i], 1e-5) << "row " << i;
+  }
+
+  ASSERT_EQ(FLC_BoosterFree(expected), 0);
+  ASSERT_EQ(FLC_BoosterFree(rf2_refit), 0);
+  ASSERT_EQ(FLC_BoosterFree(rf1_refit), 0);
+  ASSERT_EQ(FLC_BoosterFree(refitted), 0);
+  ASSERT_EQ(FLC_BoosterFree(m2), 0);
+  ASSERT_EQ(FLC_BoosterFree(m1), 0);
+  ASSERT_EQ(FLC_BoosterFree(rf2), 0);
+  ASSERT_EQ(FLC_BoosterFree(rf1), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds2), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds1), 0);
+}
+
+TEST(MergedRFRefit, CPUConcatAndEvalTrainMatchMergedRefits) {
+  RunMergedRFRefitAndConcat("cpu");
+}
+
+#ifdef USE_CUDA
+TEST(MergedRFRefit, CUDAConcatAndEvalTrainMatchMergedRefits) {
+  if (!HasCUDADevice()) GTEST_SKIP() << "No CUDA device available";
+  RunMergedRFRefitAndConcat("cuda");
+}
+#endif  // USE_CUDA
+
 }  // namespace

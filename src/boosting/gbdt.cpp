@@ -2380,6 +2380,17 @@ void GBDT::ApplyAffineToOutput(double scale, double bias) {
   }
   #endif  // USE_CUDA
   const size_t trees_per_iter = static_cast<size_t>(num_tree_per_iteration_);
+  if (scale == 0.0) {
+    forest_tree_scales_.clear();
+  }
+  for (size_t i = 0; i < forest_tree_scales_.size(); ++i) {
+    ForestTreeScale* tree = &forest_tree_scales_[i];
+    *tree = {scale * tree->scale, scale * tree->bias + (i < trees_per_iter ? bias : 0.0)};
+    if (!tree->IsValid()) {
+      forest_tree_scales_.clear();
+      break;
+    }
+  }
   for (size_t i = 0; i < models_.size(); ++i) {
     models_[i]->Shrinkage(scale);
     // An averaged forest needs the bias in every tree, a sum only in the first iteration.
@@ -2553,6 +2564,7 @@ void GBDT::RefitTrees(
     }
   } bag_restore_guard{this};
 
+  BeginRefitTrees();
   // Reset training score cleanly to init_score (or 0) so in-place refits do not accumulate on top of prior scores.
   train_score_updater_->ResetToInitScore();
 
@@ -2582,18 +2594,19 @@ void GBDT::RefitTrees(
   // overflowed to inf and NaN. Start from the refit data's average as training does, and rebuild those trees as
   // training built them. A first tree without the bias keeps the learning rate as its shrinkage and is refit as before.
   std::vector<double> init_scores(num_tree_per_iteration_, 0.0);
-  // whether training added the bias to the tree: tracked apart from init_scores, since the refit data's average can
-  // be 0 while the tree still holds a bias and an unshrunk step
-  std::vector<bool> rebuild_first_tree(num_tree_per_iteration_, false);
+  // 0: skip, 1: first tree has unit shrinkage (unmerged GBDT with AddBias; rescale step by TreeShrinkage()),
+  // 2: first tree has non-unit shrinkage (e.g. weighted merged ensemble; preserve its shrinkage while adding init_score)
+  std::vector<uint8_t> rebuild_first_tree(num_tree_per_iteration_, 0);
   if (num_iterations > 0 && !linear_tree_ && config_->boosting == std::string("gbdt") && objective_function_ != nullptr &&
       !train_score_updater_->has_init_score() &&
       (config_->boost_from_average || train_data_->num_features() == 0)) {
     for (int tree_id = 0; tree_id < num_tree_per_iteration_; ++tree_id) {
-      if (std::fabs(models_[tree_id]->shrinkage() - 1.0) > kEpsilon) {
-        continue;  // the learning rate as shrinkage: training added no bias to this tree
-      }
-      rebuild_first_tree[tree_id] = true;
+      const bool has_unit_shrinkage = (std::fabs(models_[tree_id]->shrinkage() - 1.0) <= kEpsilon);
       init_scores[tree_id] = ObtainAutomaticInitialScore(objective_function_, tree_id);
+      if (!has_unit_shrinkage && init_scores[tree_id] == 0.0) {
+        continue;
+      }
+      rebuild_first_tree[tree_id] = has_unit_shrinkage ? 1 : 2;
       if (init_scores[tree_id] != 0.0) {
         train_score_updater_->AddScore(init_scores[tree_id], tree_id);
       }
@@ -2609,22 +2622,29 @@ void GBDT::RefitTrees(
       size_t offset = static_cast<size_t>(tree_id) * num_data_;
       auto grad = gradients_pointer_ + offset;
       auto hess = hessians_pointer_ + offset;
-      const Tree* old_tree = models_[model_index].get();
+      const std::unique_ptr<Tree> tree_to_refit = TreeToRefit(model_index);
+      const Tree* old_tree = tree_to_refit != nullptr ? tree_to_refit.get() : models_[model_index].get();
       auto new_tree = fit_by_existing_tree(old_tree, model_index, grad, hess);
-      if (iter == 0 && rebuild_first_tree[tree_id]) {
+      if (iter == 0 && rebuild_first_tree[tree_id] != 0) {
         const double init_score = init_scores[tree_id];
-        // The learner blended new = d * old + (1 - d) * step with the tree's shrinkage of 1. Training built the leaf
-        // as init + learning_rate * step (init alone for a single-leaf tree), so the refit leaf is
-        // d * old + (1 - d) * (init + learning_rate * step), which is linear in the learner's result.
+        // The learner blended new = d * old + (1 - d) * step with the tree's shrinkage. For an unmerged GBDT
+        // first tree (shrinkage == 1), training built init + learning_rate * step, so rescale the step by
+        // TreeShrinkage(). For a weighted merged first tree (shrinkage != 1), keep its existing shrinkage.
         const double d = config_->refit_decay_rate;
         const bool has_step = old_tree->num_leaves() > 1;
+        const bool rescale_step = (rebuild_first_tree[tree_id] == 1);
         for (int leaf = 0; leaf < new_tree->num_leaves(); ++leaf) {
           const double old_output = old_tree->LeafOutput(leaf);
           const double blended = new_tree->LeafOutput(leaf);
-          const double shrinkage = TreeShrinkage();
-          const double output = has_step
-              ? shrinkage * blended + d * (1.0 - shrinkage) * old_output + (1.0 - d) * init_score
-              : d * old_output + (1.0 - d) * init_score;
+          double output;
+          if (!has_step) {
+            output = d * old_output + (1.0 - d) * init_score;
+          } else if (rescale_step) {
+            const double shrinkage = TreeShrinkage();
+            output = shrinkage * blended + d * (1.0 - shrinkage) * old_output + (1.0 - d) * init_score;
+          } else {
+            output = blended + (1.0 - d) * init_score;
+          }
           new_tree->SetLeafOutput(leaf, output);
         }
         #ifdef USE_CUDA
@@ -2644,6 +2664,7 @@ void GBDT::RefitTrees(
           new_tree->AddBias((1.0 - config_->refit_decay_rate) * rf_bias);
         }
       }
+      FinishRefitTree(new_tree, model_index);
       if (new_tree->num_leaves() <= 1 && !new_tree->is_linear()) {
         // the CPU learner skips single-leaf trees, and without their score every later tree repeats the same step
         train_score_updater_->AddScore(new_tree->LeafOutput(0), tree_id);

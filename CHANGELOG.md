@@ -125,6 +125,11 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   premature splits and divergence from the CPU. Quantized CUDA models with
   categorical features (including `cat_l2 > 0` or monotone constraints) or
   `path_smooth > 0` can change.
+- Fixed: `refit` and `refit_many` of merged random forests (`merge_boosters`,
+  `DiverseEnsemble.to_booster()`) divided the predictions by the number of rounds
+  again, for example 0.594 instead of 5.941. This includes forests merged with other
+  families, if a forest came first. Refit of merged forests now equals merging the
+  refitted forests. Also in 1.4.0; predictions of merged models were correct (#1463).
 - Fixed: `refit` and `refit_many` on the CPU ignored the score of trees without
   splits. A class without rows in the original training but with rows in the refit
   data could be predicted with a wrong share, for example 0. Such refitted models

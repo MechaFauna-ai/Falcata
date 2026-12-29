@@ -618,6 +618,12 @@ std::string GBDT::SaveModelToBinary(int start_iteration, int num_iteration,
     }
   }
 
+  if (HasForestTreeScales() && num_trees > 0) {
+    // one entry per tree, so the header of an empty slice has none
+    const size_t line_end = meta.find('\n', meta.find("\nmax_feature_idx=") + 1);
+    meta.insert(line_end + 1, "merged_forest=" + ForestTreeScalesToString(start_model, num_used_model) + "\n");
+  }
+
   // ---- per-array sizing ----
   // Everything here scans exactly the nodes the tree HAS: a Tree's vectors may
   // be wider than num_leaves-1 (the CPU learner keeps them at the max_leaves it
@@ -1888,6 +1894,7 @@ bool GBDT::LoadModelFromBinary(const char* buffer, size_t len) {
   // without diagnostics every split_gain is 0, and split importance counts
   // only splits with a positive gain: it would report zero for every feature
   falb_without_diagnostics_ = !has_diag;
+  CheckLoadedForestTreeScales();
   return true;
 }
 
