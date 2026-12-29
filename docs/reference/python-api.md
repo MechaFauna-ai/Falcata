@@ -975,8 +975,8 @@ print(found.interactions[0].features, found.interactions[0].stability)
 
 These functions build a `Dataset` from 1-bit or 2-bit values without expanding them to bytes on the host:
 
-- `read_plink_bed(prefix_or_bed, *, bim_path=None, fam_path=None, n_samples=0, n_variants=0, a1_dosage=False, load_fam_label=True, label=None, weight=None, params=None)` reads a PLINK 1 `.bed` file. The `.bim` and `.fam` files with the same prefix are found by themselves, unless the prefix has a dot (`study.v1`): then give all paths.
-- `read_plink_pgen(prefix_or_pgen, *, pvar_path=None, psam_path=None, n_samples=0, n_variants=0, label=None, weight=None, params=None)` reads a PLINK 2 `.pgen` file (unphased biallelic hardcall modes `0x02`, `0x10`, and `0x11`). A `.pvar` or `.bim` and a `.psam` or `.fam` file with the same prefix are found by themselves, with the same limit for a prefix with a dot.
+- `read_plink_bed(prefix_or_bed, *, bim_path=None, fam_path=None, n_samples=0, n_variants=0, a1_dosage=False, load_fam_label=True, label=None, weight=None, params=None)` reads a PLINK 1 `.bed` file. The `.bim` and `.fam` files with the same prefix are found by themselves.
+- `read_plink_pgen(prefix_or_pgen, *, pvar_path=None, psam_path=None, n_samples=0, n_variants=0, label=None, weight=None, params=None)` reads a PLINK 2 `.pgen` file (unphased biallelic hardcall modes `0x02`, `0x10`, and `0x11`). A `.pvar` or `.bim` and a `.psam` or `.fam` file with the same prefix are found by themselves.
 - `dataset_from_packed_bits(packed, *, n_rows, n_cols, bits_per_value=1, ...)` takes the output of `np.packbits` for 0/1 values. With `bits_per_value=2`, pack four values (0 to 3) per byte yourself, the first one in the highest bits: `v0 << 6 | v1 << 4 | v2 << 2 | v3`.
 - `dataset_bit_widths(dataset)` returns `(bit_widths, host_bin_bytes)`: the bits per bin of each feature (0 for sparse or unused features) and the host memory of the bins.
 
