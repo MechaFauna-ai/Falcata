@@ -10237,6 +10237,10 @@ void CUDASingleGPUTreeLearner::ResetTreeStateForClassicRetry(CUDATree* tree) {
   cuda_data_partition_->ResetForClassicRetry();
   EnsureClassicColumnView();
   const data_size_t root_num_data = cuda_data_partition_->root_num_data();
+  // the rows of all ranks at the root, as BeforeTrain counted them
+  const data_size_t global_root_num_data =
+      (cuda_honest_struct_active_ && cuda_honest_helper_ != nullptr) ? cuda_honest_helper_->global_num_structure() :
+      (cuda_data_partition_->use_bagging() && nccl_global_bag_cnt_ >= 0) ? nccl_global_bag_cnt_ : global_num_data_;
   const data_size_t* leaf_splits_init_indices =
       cuda_data_partition_->use_bagging() ? cuda_data_partition_->cuda_data_indices() : nullptr;
   if (config_->use_quantized_grad) {
@@ -10258,8 +10262,6 @@ void CUDASingleGPUTreeLearner::ResetTreeStateForClassicRetry(CUDATree* tree) {
         /*defer_readback=*/false);
     cuda_gradient_discretizer_->SetNumBitsInHistogramBin<false>(0, -1, root_num_data, 0);
     if (nccl_communicator_ != nullptr) {
-      const data_size_t global_root_num_data =
-          (cuda_data_partition_->use_bagging() && nccl_global_bag_cnt_ >= 0) ? nccl_global_bag_cnt_ : global_num_data_;
       cuda_gradient_discretizer_->SetNumBitsInHistogramBin<true>(0, -1, global_root_num_data, 0);
     }
   } else {
@@ -10284,8 +10286,7 @@ void CUDASingleGPUTreeLearner::ResetTreeStateForClassicRetry(CUDATree* tree) {
   smaller_leaf_index_ = 0;
   larger_leaf_index_ = -1;
   if (nccl_communicator_ != nullptr) {
-    global_num_data_in_leaf_[0] =
-        (cuda_data_partition_->use_bagging() && nccl_global_bag_cnt_ >= 0) ? nccl_global_bag_cnt_ : global_num_data_;
+    global_num_data_in_leaf_[0] = global_root_num_data;
     leaf_to_hist_index_map_[0] = 0;
   }
   if (vec_num_targets_ > 1) {

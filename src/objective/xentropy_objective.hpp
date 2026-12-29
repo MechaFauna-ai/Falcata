@@ -74,6 +74,10 @@ class CrossEntropy: public ObjectiveFunction {
       if (minw < 0.0f) {
         Log::Fatal("[%s]: at least one weight is negative", GetName());
       }
+      // over all machines: one of them can hold only zero weights
+      if (Network::num_machines() > 1) {
+        sumw = Network::GlobalSyncUpBySum(sumw);
+      }
       if (sumw == 0.0f) {
         Log::Fatal("[%s]: sum of weights is zero", GetName());
       }

@@ -610,7 +610,12 @@ class RegressionPoissonLoss: public RegressionL2loss {
     if (miny < 0.0f) {
       Log::Fatal("[%s]: at least one target label is negative", GetName());
     }
-    if (sumy == 0.0f) {
+    // The sum is over all rows: one machine or one GPU can hold only zeros. The Booster checks it on the full data
+    // before it hands the shards to several GPUs.
+    if (Network::num_machines() > 1) {
+      sumy = Network::GlobalSyncUpBySum(sumy);
+    }
+    if (sumy == 0.0f && !IsDataShard()) {
       Log::Fatal("[%s]: sum of labels is zero", GetName());
     }
   }

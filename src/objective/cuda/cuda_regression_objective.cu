@@ -1446,7 +1446,8 @@ void CUDARegressionPoissonLoss::LaunchCheckLabelKernel() const {
   if (label_min < 0.0f) {
     Log::Fatal("[%s]: at least one target label is negative", GetName());
   }
-  if (label_sum == 0.0f) {
+  // one GPU's rows can all be 0: the Booster checked the sum over all rows
+  if (label_sum == 0.0f && !IsDataShard()) {
     Log::Fatal("[%s]: sum of labels is zero", GetName());
   }
 }

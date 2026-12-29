@@ -288,3 +288,32 @@ def test_multigpu_bagging_by_query_parity(tree_learner, objective):
     p1, p2 = m1.predict(X_va), m2.predict(X_va)
     assert np.all(np.isfinite(p2))
     np.testing.assert_allclose(p2, p1, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("objective", ["poisson", "tweedie"])
+def test_shard_whose_labels_are_all_zero_trains(objective):
+    """Sorted count data leaves one GPU with only zero labels: legal, as the sum over all rows is positive."""
+    rng = np.random.default_rng(5)
+    X = rng.standard_normal((4000, 5))
+    y = np.sort(rng.poisson(0.3, size=4000)).astype(np.float64)
+    assert y[:2000].sum() == 0
+    assert y.sum() > 0
+    params = {
+        "objective": objective,
+        "device_type": "cuda",
+        "num_leaves": 15,
+        "min_data_in_leaf": 20,
+        "deterministic": True,
+        "seed": 3,
+        "verbose": -1,
+    }
+    one = flc.train(params, flc.Dataset(X, label=y), num_boost_round=5)
+    two = flc.train({**params, "num_gpu": 2}, flc.Dataset(X, label=y), num_boost_round=5)
+    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+
+
+def test_all_zero_labels_are_still_refused_on_two_gpus():
+    X = np.random.default_rng(5).standard_normal((400, 3))
+    params = {"objective": "poisson", "device_type": "cuda", "num_gpu": 2, "verbose": -1}
+    with pytest.raises(flc.basic.FalcataError, match="sum of labels is zero"):
+        flc.train(params, flc.Dataset(X, label=np.zeros(400)), num_boost_round=2)

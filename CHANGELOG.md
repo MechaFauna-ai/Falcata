@@ -19,6 +19,14 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   packed-bit files, ultra-wide $p \gg n$ training, `objective=negative_binomial`, `objective=ordinal_cdf`,
   `feature_fraction_bylevel`, `gbm_step`, `strict_params`, and `get_version_info()`. Retained `FitManyModelSet` objects
   and fitted estimators serialize cleanly via `pickle` and `copy.deepcopy` (`FLFM v1`, #1492, #1516).
+- Changed: training on several GPUs without a depth limit now grows a whole level of the tree at a time, as one GPU
+  already does, with the same trees as before. On 2 L40S GPUs, 100 trees on 3 million rows take 0.56 s instead of
+  3.87 s, and on 21 million rows 2.6 s instead of 29 s. One GPU is still faster than two up to a few million rows.
+  With `extra_trees` the trees change. With `tree_learner=feature` and `quant_mode=none` the last bits can now change
+  from run to run; `deterministic=true` prevents it.
+- Fixed: `poisson`, `gamma`, `tweedie` and `negative_binomial` refused to train with "sum of labels is zero" when the
+  rows of one GPU or one machine had only zero labels, for example with sorted labels, and `cross_entropy` did the
+  same for zero weights on one machine.
 - Added: `CatCTRPool.transform` and `FeaturePool.transform` accept `device="cuda"`
   (`device_mode=1` of `FLC_CatCTRTransformEx` and `FLC_FeaturePoolTransformEx`) (#1544).
 - Fixed: `linear_tree=true` could diverge and emit extreme or non-finite predictions on `survival_cox` at default settings and on small-Hessian objectives (`binary`, `cross_entropy`, `ordinal_cdf`) with bagging, GOSS, quantized gradients, or missing values. Leaf linear solves for non-fixed-Hessian objectives now use a scale-invariant centered Schur-complement unit-Hessian prior, complete-row `min_sum_hessian_in_leaf` fallback, and `max_delta_step` intercept/slope-norm damping across CPU, CUDA, and Metal, and `survival_cox` now participates in automatic `max_delta_step` stabilization (#1489, #1490).
