@@ -499,5 +499,117 @@ TEST(EBM, PureXorInteractionCorrelatedPurificationFisherAndEdgeCases) {
   }
 }
 
+TEST(EBMCore, RegressionTargetScaleInvarianceAndConstantTargets) {
+  const int64_t nrow = 600;
+  const int32_t ncol = 4;
+  std::vector<float> x(static_cast<size_t>(nrow * ncol));
+  std::vector<double> y_base(static_cast<size_t>(nrow));
+  uint64_t st = 1494ULL;
+  auto next_u = [&]() -> double {
+    st ^= st >> 12;
+    st ^= st << 25;
+    st ^= st >> 27;
+    return static_cast<double>((st * 2685821657736338717ULL) >> 11) * (1.0 / 9007199254740992.0) - 0.5;
+  };
+  for (int64_t i = 0; i < nrow; ++i) {
+    for (int32_t j = 0; j < ncol; ++j) {
+      x[static_cast<size_t>(i * ncol + j)] = static_cast<float>(next_u() * 4.0);
+    }
+    const double x0 = x[static_cast<size_t>(i * ncol + 0)];
+    const double x1 = x[static_cast<size_t>(i * ncol + 1)];
+    const double x2 = x[static_cast<size_t>(i * ncol + 2)];
+    y_base[static_cast<size_t>(i)] = x0 + x1 * x2 + 0.2 * next_u();
+  }
+
+  auto fit_scaled = [&](double scale, int32_t es_rounds, std::vector<double>* out_preds, int32_t* out_inter) {
+    std::vector<double> y_s(static_cast<size_t>(nrow));
+    for (int64_t i = 0; i < nrow; ++i) {
+      y_s[static_cast<size_t>(i)] = y_base[static_cast<size_t>(i)] * scale;
+    }
+    EBMConfig cfg;
+    cfg.outer_bags = 2;
+    cfg.max_rounds = 200;
+    cfg.max_interaction_rounds = 100;
+    cfg.early_stopping_rounds = es_rounds;
+    cfg.max_interactions = 2;
+    cfg.seed = 1494;
+    cfg.num_threads = 2;
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y_s.data(), nullptr, nrow, ncol, cfg, &m);
+    out_preds->assign(static_cast<size_t>(nrow), 0.0);
+    PredictEBM(*m, x.data(), nrow, ncol, true, false, 0, 2, out_preds->data());
+    for (double& v : *out_preds) v /= scale;
+    int32_t n_inter = 0;
+    for (const auto& t : m->terms) {
+      if (t.features.size() == 2) ++n_inter;
+    }
+    *out_inter = n_inter;
+  };
+
+  std::vector<double> ref_preds;
+  int32_t ref_inter = 0;
+  fit_scaled(1.0, 25, &ref_preds, &ref_inter);
+  EXPECT_EQ(ref_inter, 2);
+
+  for (double scale : {1e8, 1e-4, 1e-6, 1e-8, 1e-12, 1e-24}) {
+    std::vector<double> preds;
+    int32_t n_inter = 0;
+    fit_scaled(scale, 25, &preds, &n_inter);
+    EXPECT_EQ(n_inter, ref_inter) << "scale=" << scale;
+    double max_diff = 0.0;
+    for (int64_t i = 0; i < nrow; ++i) {
+      max_diff = std::max(max_diff, std::fabs(preds[static_cast<size_t>(i)] - ref_preds[static_cast<size_t>(i)]));
+    }
+    EXPECT_LT(max_diff, 1e-10) << "scale=" << scale;
+  }
+
+  // Constant targets across scales must produce a constant model with zero interactions.
+  for (double c : {0.0, 1e-12, 1.0, 1e6 + 0.1, 1e8}) {
+    std::vector<double> y_c(static_cast<size_t>(nrow), c);
+    EBMConfig cfg;
+    cfg.outer_bags = 2;
+    cfg.max_rounds = 100;
+    cfg.early_stopping_rounds = 20;
+    cfg.max_interactions = 2;
+    cfg.l2_reg = 0.0;
+    cfg.seed = 1494;
+    cfg.num_threads = 2;
+    std::unique_ptr<EBMModel> m;
+    FitEBM(x.data(), y_c.data(), nullptr, nrow, ncol, cfg, &m);
+    std::vector<double> preds(static_cast<size_t>(nrow), 0.0);
+    PredictEBM(*m, x.data(), nrow, ncol, true, false, 0, 2, preds.data());
+    for (const auto& t : m->terms) {
+      EXPECT_EQ(t.features.size(), 1u) << "const=" << c;
+    }
+    for (int64_t i = 0; i < nrow; ++i) {
+      EXPECT_NEAR(preds[static_cast<size_t>(i)], preds[0], 1e-12 * std::max(1.0, std::fabs(c))) << "const=" << c;
+    }
+  }
+
+  // Perfectly additive y = x0 + x1 on a binary grid must select 0 spurious interactions at any scale.
+  {
+    const std::vector<float> x_add = {
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f,
+        1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::vector<double> y_add = {0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0};
+    for (double scale : {1.0, 1e-6, 1e-24}) {
+      std::vector<double> ys = y_add;
+      for (double& v : ys) v *= scale;
+      EBMConfig cfg;
+      cfg.num_threads = 1;
+      cfg.outer_bags = 1;
+      cfg.validation_size = 0.0;
+      cfg.learning_rate = 1.0;
+      cfg.interaction_learning_rate = 1.0;
+      cfg.l2_reg = 0.0;
+      cfg.max_rounds = 1;
+      cfg.max_interaction_rounds = 1;
+      std::unique_ptr<EBMModel> m;
+      FitEBM(x_add.data(), ys.data(), nullptr, 8, 2, cfg, &m);
+      EXPECT_EQ(m->terms.size(), 2u) << "spurious interaction at scale=" << scale;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace Falcata

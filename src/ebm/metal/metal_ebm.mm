@@ -200,7 +200,13 @@ using namespace metal;
 
 constant float kHessFloor = 1e-16f;
 constant float kMinDenom = 1e-20f;
-constant float kSplitGainEps = 1e-12f;
+constant float kSplitGainRelEps = 1e-6f;
+
+inline bool is_significant_gain(float gain, float parent_obj, float child_obj) {
+  if (!isfinite(gain) || !(gain > 0.0f)) return false;
+  const float scale = fmax(fabs(parent_obj), fabs(child_obj));
+  return gain > kSplitGainRelEps * scale;
+}
 
 struct MetalEBMMainStepParams {
   uint nrow;
@@ -603,8 +609,9 @@ inline bool fit_1d_tree_tg_parallel(
               if (!isfinite(vl) || !isfinite(vr)) continue;
               if (p.monotone > 0 && vl > vr) continue;
               if (p.monotone < 0 && vl < vr) continue;
-              const float gain = leaf_obj(gl, hl, p.l2_reg, vl) + leaf_obj(gr, hr, p.l2_reg, vr) - parent_obj;
-              if (isfinite(gain) && gain > kSplitGainEps && gain > my_gain) {
+              const float child_obj = leaf_obj(gl, hl, p.l2_reg, vl) + leaf_obj(gr, hr, p.l2_reg, vr);
+              const float gain = child_obj - parent_obj;
+              if (is_significant_gain(gain, parent_obj, child_obj) && gain > my_gain) {
                 my_gain = gain;
                 my_key = (li << 12) | (uint(s) << 2) | uint(mode);
               }
@@ -623,8 +630,9 @@ inline bool fit_1d_tree_tg_parallel(
             const float vl = clamp_f(-gl / (hl + p.l2_reg), lf.bound_lo, lf.bound_hi);
             const float vr = -gr / (hr + p.l2_reg);
             if (isfinite(vl) && isfinite(vr)) {
-              const float gain = leaf_obj(gl, hl, p.l2_reg, vl) + leaf_obj(gr, hr, p.l2_reg, vr) - parent_obj;
-              if (isfinite(gain) && gain > kSplitGainEps) {
+              const float child_obj = leaf_obj(gl, hl, p.l2_reg, vl) + leaf_obj(gr, hr, p.l2_reg, vr);
+              const float gain = child_obj - parent_obj;
+              if (is_significant_gain(gain, parent_obj, child_obj)) {
                 my_gain = gain;
                 my_key = (li << 12) | (uint(s) << 2) | 3u;
               }
@@ -653,7 +661,7 @@ inline bool fit_1d_tree_tg_parallel(
     }
 
     if (tid == 0u) {
-      if (red_key[0] == 0xFFFFFFFFu || !(scratch_f[0] > kSplitGainEps)) {
+      if (red_key[0] == 0xFFFFFFFFu || !(scratch_f[0] > 0.0f)) {
         tg_ctrl[0] = 0u;  // stop
       } else {
         const uint key = red_key[0];
@@ -1166,8 +1174,8 @@ kernel void ebm_val_loss_step(
         bag_state[bag].best_round = 0;
         bag_state[bag].no_improve = 0;
       } else {
-        const float tol = max(1e-12f, 1e-7f * fabs(bag_state[bag].best_val_loss));
-        if (val_loss < bag_state[bag].best_val_loss - tol) {
+        const float tol = 1e-6f * fabs(bag_state[bag].best_val_loss);
+        if (isfinite(val_loss) && (!isfinite(bag_state[bag].best_val_loss) || val_loss < bag_state[bag].best_val_loss - tol)) {
           bag_state[bag].best_val_loss = val_loss;
           bag_state[bag].best_round = p.cur_round;
           bag_state[bag].no_improve = 0;
@@ -1328,7 +1336,7 @@ kernel void ebm_fast_interactions(
                       (g_bl * g_bl) / (h_bl + p.l2_reg) +
                       (g_br * g_br) / (h_br + p.l2_reg);
         float gain = q_obj - base_obj;
-        if (isfinite(gain) && gain > local_best) local_best = gain;
+        if (is_significant_gain(gain, base_obj, q_obj) && gain > local_best) local_best = gain;
       }
     }
     best_arr[tid] = local_best;
@@ -1474,7 +1482,7 @@ kernel void ebm_fused_2d_step(
             int best_leaf = -1;
             int best_axis = -1;
             int best_ca = -1, best_cb = -1;
-            float best_gain = kSplitGainEps;
+            float best_gain = 0.0f;
             float b_gl = 0.0f, b_hl = 0.0f, b_gr = 0.0f, b_hr = 0.0f;
             uint b_cl = 0u, b_cr = 0u;
             float qg[4] = {0, 0, 0, 0};
@@ -1517,8 +1525,9 @@ kernel void ebm_fused_2d_step(
                   if (cl < min_cnt || cr < min_cnt) continue;
                   if (hl < p.min_hessian_leaf || hr < p.min_hessian_leaf) continue;
                   if (hl + p.l2_reg <= kMinDenom || hr + p.l2_reg <= kMinDenom) continue;
-                  float gain = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg) - parent_obj;
-                  if (isfinite(gain) && gain > best_gain) {
+                  float child_obj = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg);
+                  float gain = child_obj - parent_obj;
+                  if (is_significant_gain(gain, parent_obj, child_obj) && gain > best_gain) {
                     best_gain = gain; best_leaf = li; best_axis = 0; best_ca = lf.a0 + d;
                     b_gl = gl; b_hl = hl; b_cl = cl; b_gr = gr; b_hr = hr; b_cr = cr;
                   }
@@ -1555,8 +1564,9 @@ kernel void ebm_fused_2d_step(
                   if (cl < min_cnt || cr < min_cnt) continue;
                   if (hl < p.min_hessian_leaf || hr < p.min_hessian_leaf) continue;
                   if (hl + p.l2_reg <= kMinDenom || hr + p.l2_reg <= kMinDenom) continue;
-                  float gain = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg) - parent_obj;
-                  if (isfinite(gain) && gain > best_gain) {
+                  float child_obj = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg);
+                  float gain = child_obj - parent_obj;
+                  if (is_significant_gain(gain, parent_obj, child_obj) && gain > best_gain) {
                     best_gain = gain; best_leaf = li; best_axis = 1; best_cb = lf.b0 + d;
                     b_gl = gl; b_hl = hl; b_cl = cl; b_gr = gr; b_hr = hr; b_cr = cr;
                   }
@@ -1645,11 +1655,12 @@ kernel void ebm_fused_2d_step(
                         h_bl < p.min_hessian_leaf || h_br < p.min_hessian_leaf) continue;
                     if (h_tl + p.l2_reg <= kMinDenom || h_tr + p.l2_reg <= kMinDenom ||
                         h_bl + p.l2_reg <= kMinDenom || h_br + p.l2_reg <= kMinDenom) continue;
-                    float gain = (g_tl * g_tl) / (h_tl + p.l2_reg) +
-                                 (g_tr * g_tr) / (h_tr + p.l2_reg) +
-                                 (g_bl * g_bl) / (h_bl + p.l2_reg) +
-                                 (g_br * g_br) / (h_br + p.l2_reg) - parent_obj;
-                    if (isfinite(gain) && gain > best_gain) {
+                    float child_obj = (g_tl * g_tl) / (h_tl + p.l2_reg) +
+                                      (g_tr * g_tr) / (h_tr + p.l2_reg) +
+                                      (g_bl * g_bl) / (h_bl + p.l2_reg) +
+                                      (g_br * g_br) / (h_br + p.l2_reg);
+                    float gain = child_obj - parent_obj;
+                    if (is_significant_gain(gain, parent_obj, child_obj) && gain > best_gain) {
                       best_gain = gain; best_leaf = li; best_axis = 2;
                       best_ca = lf.a0 + da; best_cb = lf.b0 + db;
                       qg[0] = g_tl; qh[0] = h_tl; qc[0] = c_tl;
@@ -1940,7 +1951,7 @@ kernel void ebm_fit_2d_tree(
           int best_leaf = -1;
           int best_axis = -1;
           int best_ca = -1, best_cb = -1;
-          float best_gain = kSplitGainEps;
+          float best_gain = 0.0f;
           float b_gl = 0.0f, b_hl = 0.0f, b_gr = 0.0f, b_hr = 0.0f;
           uint b_cl = 0u, b_cr = 0u;
           float qg[4] = {0, 0, 0, 0};
@@ -1981,8 +1992,9 @@ kernel void ebm_fit_2d_tree(
                 if (cl < min_cnt || cr < min_cnt) continue;
                 if (hl < p.min_hessian_leaf || hr < p.min_hessian_leaf) continue;
                 if (hl + p.l2_reg <= kMinDenom || hr + p.l2_reg <= kMinDenom) continue;
-                float gain = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg) - parent_obj;
-                if (isfinite(gain) && gain > best_gain) {
+                float child_obj = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg);
+                float gain = child_obj - parent_obj;
+                if (is_significant_gain(gain, parent_obj, child_obj) && gain > best_gain) {
                   best_gain = gain; best_leaf = li; best_axis = 0; best_ca = lf.a0 + d;
                   b_gl = gl; b_hl = hl; b_cl = cl; b_gr = gr; b_hr = hr; b_cr = cr;
                 }
@@ -2017,8 +2029,9 @@ kernel void ebm_fit_2d_tree(
                 if (cl < min_cnt || cr < min_cnt) continue;
                 if (hl < p.min_hessian_leaf || hr < p.min_hessian_leaf) continue;
                 if (hl + p.l2_reg <= kMinDenom || hr + p.l2_reg <= kMinDenom) continue;
-                float gain = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg) - parent_obj;
-                if (isfinite(gain) && gain > best_gain) {
+                float child_obj = (gl * gl) / (hl + p.l2_reg) + (gr * gr) / (hr + p.l2_reg);
+                float gain = child_obj - parent_obj;
+                if (is_significant_gain(gain, parent_obj, child_obj) && gain > best_gain) {
                   best_gain = gain; best_leaf = li; best_axis = 1; best_cb = lf.b0 + d;
                   b_gl = gl; b_hl = hl; b_cl = cl; b_gr = gr; b_hr = hr; b_cr = cr;
                 }
@@ -2094,11 +2107,12 @@ kernel void ebm_fit_2d_tree(
                       h_bl < p.min_hessian_leaf || h_br < p.min_hessian_leaf) continue;
                   if (h_tl + p.l2_reg <= kMinDenom || h_tr + p.l2_reg <= kMinDenom ||
                       h_bl + p.l2_reg <= kMinDenom || h_br + p.l2_reg <= kMinDenom) continue;
-                  float gain = (g_tl * g_tl) / (h_tl + p.l2_reg) +
-                               (g_tr * g_tr) / (h_tr + p.l2_reg) +
-                               (g_bl * g_bl) / (h_bl + p.l2_reg) +
-                               (g_br * g_br) / (h_br + p.l2_reg) - parent_obj;
-                  if (isfinite(gain) && gain > best_gain) {
+                  float child_obj = (g_tl * g_tl) / (h_tl + p.l2_reg) +
+                                    (g_tr * g_tr) / (h_tr + p.l2_reg) +
+                                    (g_bl * g_bl) / (h_bl + p.l2_reg) +
+                                    (g_br * g_br) / (h_br + p.l2_reg);
+                  float gain = child_obj - parent_obj;
+                  if (is_significant_gain(gain, parent_obj, child_obj) && gain > best_gain) {
                     best_gain = gain; best_leaf = li; best_axis = 2;
                     best_ca = lf.a0 + da; best_cb = lf.b0 + db;
                     qg[0] = g_tl; qh[0] = h_tl; qc[0] = c_tl;
@@ -2425,6 +2439,38 @@ inline double ComputeRegressionLabelShift(const double* labels,
   return 0.0;
 }
 
+// Pick an exact power-of-two scale factor (zero mantissa rounding) so float32 GPU math
+// never underflows (e.g. y * 1e-24 -> squared residual 1e-48) or overflows on extreme scales.
+inline double ComputePowerOfTwoScale(double max_abs) {
+  if (!std::isfinite(max_abs) || max_abs <= 0.0) return 1.0;
+  if (max_abs >= 1e-6 && max_abs <= 1e6) return 1.0;
+  int exp = 0;
+  (void)std::frexp(max_abs, &exp);
+  return std::ldexp(1.0, exp);
+}
+
+inline double ComputeRegressionLabelScale(const double* labels,
+                                          const double* weights,
+                                          int64_t nrow,
+                                          double shift) {
+  double max_abs = 0.0;
+  for (int64_t r = 0; r < nrow; ++r) {
+    if (weights != nullptr && weights[r] <= 0.0) continue;
+    const double a = std::fabs(labels[r] - shift);
+    if (std::isfinite(a) && a > max_abs) max_abs = a;
+  }
+  return ComputePowerOfTwoScale(max_abs);
+}
+
+inline double ComputeGradScale(const double* residual_grad, size_t count) {
+  double max_abs = 0.0;
+  for (size_t i = 0; i < count; ++i) {
+    const double a = std::fabs(residual_grad[i]);
+    if (std::isfinite(a) && a > max_abs) max_abs = a;
+  }
+  return ComputePowerOfTwoScale(max_abs);
+}
+
 }  // namespace
 
 bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
@@ -2539,6 +2585,10 @@ bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
     const double label_shift = (config.objective == EBMObjective::kRegression)
                                    ? ComputeRegressionLabelShift(labels, weights, nrow)
                                    : 0.0;
+    const double label_scale = (config.objective == EBMObjective::kRegression)
+                                   ? ComputeRegressionLabelScale(labels, weights, nrow, label_shift)
+                                   : 1.0;
+    const double inv_label_scale = 1.0 / label_scale;
     auto* y_f = reinterpret_cast<float*>([y_stage contents]);
     auto* w_f = reinterpret_cast<float*>([w_stage contents]);
     if (nrow >= 16384 && n_threads > 1) {
@@ -2546,14 +2596,14 @@ bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
       #pragma omp parallel for schedule(static) num_threads(n_threads)
       for (int64_t r = 0; r < nrow; ++r) {
         OMP_LOOP_EX_BEGIN();
-        y_f[r] = static_cast<float>(labels[r] - label_shift);
+        y_f[r] = static_cast<float>((labels[r] - label_shift) * inv_label_scale);
         w_f[r] = (weights != nullptr) ? static_cast<float>(weights[r]) : 1.0f;
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
     } else {
       for (int64_t r = 0; r < nrow; ++r) {
-        y_f[r] = static_cast<float>(labels[r] - label_shift);
+        y_f[r] = static_cast<float>((labels[r] - label_shift) * inv_label_scale);
         w_f[r] = (weights != nullptr) ? static_cast<float>(weights[r]) : 1.0f;
       }
     }
@@ -2564,7 +2614,7 @@ bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
       #pragma omp parallel for schedule(static) num_threads(n_threads)
       for (int32_t bc = 0; bc < M * C; ++bc) {
         OMP_LOOP_EX_BEGIN();
-        const float init_v = static_cast<float>(bag_init_scores[static_cast<size_t>(bc)] - label_shift);
+        const float init_v = static_cast<float>((bag_init_scores[static_cast<size_t>(bc)] - label_shift) * inv_label_scale);
         float* dst = sc_f + static_cast<size_t>(bc) * static_cast<size_t>(nrow);
         std::fill(dst, dst + nrow, init_v);
         OMP_LOOP_EX_END();
@@ -2572,7 +2622,7 @@ bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
       OMP_THROW_EX();
     } else {
       for (int32_t bc = 0; bc < M * C; ++bc) {
-        const float init_v = static_cast<float>(bag_init_scores[static_cast<size_t>(bc)] - label_shift);
+        const float init_v = static_cast<float>((bag_init_scores[static_cast<size_t>(bc)] - label_shift) * inv_label_scale);
         float* dst = sc_f + static_cast<size_t>(bc) * static_cast<size_t>(nrow);
         std::fill(dst, dst + nrow, init_v);
       }
@@ -2848,7 +2898,7 @@ bool FitEBMMainEffectsMetal(const uint8_t* x_main_col_major,
     const auto* chosen = reinterpret_cast<const float*>([readback_buf contents]);
     const size_t total_els = static_cast<size_t>(M) * bag_shape_size;
     for (size_t i = 0; i < total_els; ++i) {
-      (*out_bag_main_shapes)[i] = static_cast<double>(chosen[i]);
+      (*out_bag_main_shapes)[i] = static_cast<double>(chosen[i]) * label_scale;
     }
     for (int32_t bag = 0; bag < M; ++bag) {
       (*out_best_rounds)[static_cast<size_t>(bag)] =
@@ -2909,6 +2959,8 @@ bool DetectFastInteractionsMetal(const uint8_t* x_inter_col_major,
       return false;
     }
 
+    const double grad_scale = ComputeGradScale(residual_grad, gh_elems);
+    const double inv_grad_scale = 1.0 / grad_scale;
     auto* rg_f = reinterpret_cast<float*>([rg_buf contents]);
     auto* rh_f = reinterpret_cast<float*>([rh_buf contents]);
     const int32_t n_threads = (config.num_threads > 0) ? config.num_threads : std::max(1, OMP_NUM_THREADS());
@@ -2918,14 +2970,14 @@ bool DetectFastInteractionsMetal(const uint8_t* x_inter_col_major,
       #pragma omp parallel for schedule(static) num_threads(n_threads)
       for (int64_t i = 0; i < static_cast<int64_t>(gh_elems); ++i) {
         OMP_LOOP_EX_BEGIN();
-        rg_f[i] = static_cast<float>(residual_grad[i]);
+        rg_f[i] = static_cast<float>(residual_grad[i] * inv_grad_scale);
         rh_f[i] = static_cast<float>(residual_hess[i]);
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
     } else {
       for (size_t i = 0; i < gh_elems; ++i) {
-        rg_f[i] = static_cast<float>(residual_grad[i]);
+        rg_f[i] = static_cast<float>(residual_grad[i] * inv_grad_scale);
         rh_f[i] = static_cast<float>(residual_hess[i]);
       }
     }
@@ -2967,8 +3019,9 @@ bool DetectFastInteractionsMetal(const uint8_t* x_inter_col_major,
     CheckCmdCompleted(cmd, "DetectFastInteractionsMetal");
 
     const auto* scores_f = reinterpret_cast<const float*>([out_buf contents]);
+    const double grad_scale2 = grad_scale * grad_scale;
     for (size_t i = 0; i < npairs; ++i) {
-      (*out_pair_scores)[i] = static_cast<double>(scores_f[i]);
+      (*out_pair_scores)[i] = static_cast<double>(scores_f[i]) * grad_scale2;
     }
   }
   return true;
@@ -3099,6 +3152,10 @@ bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
     const double label_shift = (config.objective == EBMObjective::kRegression)
                                    ? ComputeRegressionLabelShift(labels, weights, nrow)
                                    : 0.0;
+    const double label_scale = (config.objective == EBMObjective::kRegression)
+                                   ? ComputeRegressionLabelScale(labels, weights, nrow, label_shift)
+                                   : 1.0;
+    const double inv_label_scale = 1.0 / label_scale;
     auto* y_f = reinterpret_cast<float*>([y_stage contents]);
     auto* w_f = reinterpret_cast<float*>([w_stage contents]);
     if (nrow >= 16384 && n_threads > 1) {
@@ -3106,14 +3163,14 @@ bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
       #pragma omp parallel for schedule(static) num_threads(n_threads)
       for (int64_t r = 0; r < nrow; ++r) {
         OMP_LOOP_EX_BEGIN();
-        y_f[r] = static_cast<float>(labels[r] - label_shift);
+        y_f[r] = static_cast<float>((labels[r] - label_shift) * inv_label_scale);
         w_f[r] = (weights != nullptr) ? static_cast<float>(weights[r]) : 1.0f;
         OMP_LOOP_EX_END();
       }
       OMP_THROW_EX();
     } else {
       for (int64_t r = 0; r < nrow; ++r) {
-        y_f[r] = static_cast<float>(labels[r] - label_shift);
+        y_f[r] = static_cast<float>((labels[r] - label_shift) * inv_label_scale);
         w_f[r] = (weights != nullptr) ? static_cast<float>(weights[r]) : 1.0f;
       }
     }
@@ -3137,11 +3194,11 @@ bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
     }
     auto* init_f = reinterpret_cast<float*>([init_sc_buf contents]);
     for (int32_t bc = 0; bc < M * C; ++bc) {
-      init_f[bc] = static_cast<float>(bag_init_scores[static_cast<size_t>(bc)] - label_shift);
+      init_f[bc] = static_cast<float>((bag_init_scores[static_cast<size_t>(bc)] - label_shift) * inv_label_scale);
     }
     auto* msh_f = reinterpret_cast<float*>([msh_buf contents]);
     for (size_t i = 0; i < main_shapes_els; ++i) {
-      msh_f[i] = static_cast<float>(bag_main_shapes[i]);
+      msh_f[i] = static_cast<float>(bag_main_shapes[i] * inv_label_scale);
     }
     auto* states = reinterpret_cast<MetalEBMBagState*>([state_buf contents]);
     for (int32_t bag = 0; bag < M; ++bag) {
@@ -3425,7 +3482,7 @@ bool FitEBMInteractionsMetal(const uint8_t* x_main_col_major,
     const auto* chosen = reinterpret_cast<const float*>([readback_buf contents]);
     const size_t total_els = static_cast<size_t>(M) * bag_inter_size;
     for (size_t i = 0; i < total_els; ++i) {
-      (*out_bag_inter_shapes)[i] = static_cast<double>(chosen[i]);
+      (*out_bag_inter_shapes)[i] = static_cast<double>(chosen[i]) * label_scale;
     }
     for (int32_t bag = 0; bag < M; ++bag) {
       (*out_best_rounds)[static_cast<size_t>(bag)] =

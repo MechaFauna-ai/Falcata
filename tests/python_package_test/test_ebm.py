@@ -256,3 +256,55 @@ def test_ebm_native_file_preserves_classes_feature_names_and_concurrent_refit() 
     for t in threads:
         t.join()
     assert not errors, f"Concurrent refit/predict raised: {errors}"
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+def test_ebm_regressor_target_scale_invariance(device: str) -> None:
+    """Issue #1494: EBMRegressor must be scale-invariant across tiny and huge targets."""
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(1500, 5))
+    y = X[:, 0] + X[:, 1] * X[:, 2] + 0.3 * rng.normal(size=1500)
+    w = rng.uniform(0.5, 2.0, size=1500)
+
+    def _r2(pred: np.ndarray) -> float:
+        return float(1.0 - np.mean((pred - y) ** 2) / np.var(y))
+
+    kw = {"interactions": 3, "device": device, "n_jobs": 2, "random_state": 42}
+    ref = flc.EBMRegressor(**kw).fit(X, y)
+    ref_pred = ref.predict(X)
+    ref_r2 = _r2(ref_pred)
+    ref_inter = sum(1 for t in ref.term_features_ if len(t) == 2)
+    assert ref_r2 > 0.85
+    assert ref_inter == 3
+
+    for scale in (1e8, 1e4, 1e-4, 1e-6, 1e-8, 1e-12, 1e-24):
+        ebm = flc.EBMRegressor(**kw).fit(X, y * scale)
+        pred_scaled = ebm.predict(X) / scale
+        n_inter = sum(1 for t in ebm.term_features_ if len(t) == 2)
+        assert n_inter == ref_inter, f"device={device} scale={scale:g}: got {n_inter} interactions"
+        if device == "cpu":
+            assert _r2(pred_scaled) == pytest.approx(ref_r2, abs=1e-10)
+            np.testing.assert_allclose(pred_scaled, ref_pred, atol=1e-10, rtol=1e-10)
+        else:
+            # FP32 shared-histogram atomics can flip an occasional near-tied split across runs;
+            # verify R2, interaction selection, and correlation without flakiness.
+            assert _r2(pred_scaled) == pytest.approx(ref_r2, abs=5e-3)
+            corr = float(np.corrcoef(pred_scaled, ref_pred)[0, 1])
+            assert corr > 0.999, f"cuda scale={scale:g}: corr={corr}"
+
+        # Also verify early_stopping_rounds=0 at tiny scale (tests split gain + FAST interactions).
+        if scale in (1e-8, 1e-12):
+            ebm_no_stop = flc.EBMRegressor(early_stopping_rounds=0, max_rounds=300, **kw).fit(
+                X, y * scale, sample_weight=w
+            )
+            assert _r2(ebm_no_stop.predict(X) / scale) > 0.85
+            assert sum(1 for t in ebm_no_stop.term_features_ if len(t) == 2) == 3
+
+    # Truly constant targets at any scale must still yield a constant model with zero interactions.
+    for const_val in (0.0, 1e-12, 1.0, 1e6 + 0.1, 1e8):
+        ebm_const = flc.EBMRegressor(interactions=3, device=device, n_jobs=2, random_state=42, l2_reg=0.0).fit(
+            X, np.full(len(X), const_val)
+        )
+        preds = ebm_const.predict(X)
+        assert sum(1 for t in ebm_const.term_features_ if len(t) == 2) == 0
+        assert np.std(preds) <= 1e-12 * max(1.0, abs(const_val))
