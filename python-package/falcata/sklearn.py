@@ -958,6 +958,15 @@ class FalcataModel(_FalcataModelBase):
         params.update(self._other_params)
         return params
 
+    def __copy__(self) -> "FalcataModel":
+        """Shallow-copy without triggering pickle/recompression of non-picklable compressed models."""
+        cls = self.__class__
+        cp = cls.__new__(cls)
+        cp.__dict__.update(self.__dict__)
+        if "_other_params" in self.__dict__ and isinstance(self._other_params, dict):
+            cp._other_params = self._other_params.copy()
+        return cp
+
     def set_params(self, **params: Any) -> "FalcataModel":
         """Set the parameters of this estimator.
 

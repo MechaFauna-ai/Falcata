@@ -251,9 +251,9 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   bin; before, most bins of such a feature were lost. Models on such data change.
 - Changed: `falcata.ranger` with `splitrule="maxstat"` on CUDA uses the CPU's lower
   bound for the variance of a node. Only nodes with almost constant targets change.
-- Fixed: with Dask, `class_weight="balanced"` and `eval_class_weight=["balanced"]` were
-  computed per worker. They now use the class counts of all workers, which changes models
-  if the classes are spread unevenly.
+- Fixed: with `DaskFalcataClassifier`, `class_weight="balanced"` and
+  `eval_class_weight=["balanced"]` were computed per worker. They now use the class
+  counts of all workers, which changes models if the classes are spread unevenly.
 - Fixed: Dask estimators with `compression="quickscorer"` and other compressed models that
   are rebuilt after loading could not predict or be pickled.
 - `boosting=rf` accepts `extra_trees=true` or `feature_fraction_bynode < 1` as the

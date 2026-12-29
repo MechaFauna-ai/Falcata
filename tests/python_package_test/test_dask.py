@@ -1,6 +1,7 @@
 # coding: utf-8
 """Tests for falcata.dask module"""
 
+import copy
 import inspect
 import pickle
 import re
@@ -1767,6 +1768,106 @@ def test_balanced_class_weight_trains_like_the_weights_of_the_whole_data(cluster
             models.append(model.to_local())
     # Dask may place the partitions differently in the second fit, which changes the bins a little
     np.testing.assert_allclose(models[0].predict_proba(X), models[1].predict_proba(X), atol=0.03)
+
+
+def test_compressed_dask_model_copy_cloudpickle_error_and_zero_recompress(cluster, rng, monkeypatch):
+    import cloudpickle  # noqa: PLC0415
+
+    import falcata.compressor as compressor_mod  # noqa: PLC0415
+
+    X = rng.normal(size=(400, 3))
+    y = (X[:, 0] > 0).astype(int)
+    dX, dy = da.from_array(X, chunks=(200, 3)), da.from_array(y, chunks=200)
+    dy_reg = da.from_array(X[:, 0], chunks=200)
+    with Client(cluster) as client:
+        model = lgb.DaskFalcataClassifier(client=client, n_estimators=3, verbose=-1, compression="quickscorer")
+        model.fit(dX, dy)
+        expected = model.to_local().predict_proba(X)
+
+        calls = 0
+        orig_compress = compressor_mod.compress
+
+        def counting_compress(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return orig_compress(*args, **kwargs)
+
+        monkeypatch.setattr(compressor_mod, "compress", counting_compress)
+        _ = model.get_params()
+        _ = model.to_local()
+        _ = copy.copy(model)
+        assert calls == 0
+        np.testing.assert_allclose(model.predict_proba(dX).compute(), expected)
+
+        # cloudpickle and deepcopy rebuild cleanly
+        for restored in (cloudpickle.loads(cloudpickle.dumps(model)), copy.deepcopy(model)):
+            assert type(restored._compressed_model) is type(model._compressed_model)
+            np.testing.assert_allclose(restored.to_local().predict_proba(X), expected)
+
+        # post-fit .compress() also round-trips cleanly
+        reg = lgb.DaskFalcataRegressor(client=client, n_estimators=3, verbose=-1).fit(dX, dy_reg)
+        reg.compress("quickscorer")
+        reg_restored = pickle.loads(pickle.dumps(reg))
+        np.testing.assert_allclose(reg_restored.to_local().predict(X), reg.to_local().predict(X))
+
+        # failing serialization must not strip .client or mutate _other_params
+        model._other_params["client"] = client
+        monkeypatch.setattr(lgb.FalcataModel, "__getstate__", lambda self: (_ for _ in ()).throw(RuntimeError("boom")))
+        with pytest.raises(RuntimeError, match="boom"):
+            pickle.dumps(model)
+        assert model.client is client
+        assert model._other_params["client"] is client
+
+
+def test_balanced_eval_class_weight_duplicate_encoded_labels_and_containers(cluster, rng, monkeypatch):
+    # Codex P2 regression: duplicate encoded spellings ('01' and '1') must accumulate counts, not overwrite
+    encoder = lgb.sklearn._FalcataLabelEncoder().fit([1, 2])
+    labels = pd.Series(["01", "1", "1", "2"], dtype="object")
+    weights = lgb.dask._balanced_class_weight(encoder, [np.unique(np.ravel(labels), return_counts=True)])
+    assert weights == pytest.approx({1: 4 / (2 * 3), 2: 4 / (2 * 1)})
+
+    X = rng.normal(size=(800, 3))
+    y = (np.arange(800) % 5 == 0).astype(int)
+    X_val = rng.normal(size=(400, 3))
+    y_val = (np.arange(400) % 4 == 0).astype(int)
+    dX, dy = da.from_array(X, chunks=(400, 3)), da.from_array(y, chunks=400)
+    dXv, dyv = da.from_array(X_val, chunks=(200, 3)), da.from_array(y_val, chunks=200)
+
+    # Held-out-only eval_class_weight=["balanced"] must not request training-row counts
+    seen_count_rows = []
+    with Client(cluster) as client:
+        orig_submit = client.submit
+
+        def spy_submit(func, *args, **kwargs):
+            if func is lgb.dask._find_classes_part:
+                seen_count_rows.append(args[1])
+            return orig_submit(func, *args, **kwargs)
+
+        monkeypatch.setattr(client, "submit", spy_submit)
+        m_held = lgb.DaskFalcataClassifier(client=client, n_estimators=2, num_leaves=3, verbose=-1)
+        m_held.fit(dX, dy, eval_X=dXv, eval_y=dyv, eval_class_weight=["balanced"])
+        assert seen_count_rows
+        assert not any(seen_count_rows)
+        monkeypatch.undo()
+
+        # Sparse dict {1: "balanced"}, short list ["balanced"], tuple, and defaultdict(lambda: "balanced")
+        for eval_cw in (
+            {1: "balanced"},
+            ["balanced"],
+            ("balanced", None),
+            defaultdict(lambda: "balanced", {0: None}),
+        ):
+            m = lgb.DaskFalcataClassifier(n_estimators=2, num_leaves=3, verbose=-1)
+            m.fit(dX, dy, eval_X=(dX, dXv), eval_y=(dy, dyv), eval_class_weight=eval_cw)
+            assert len(m.evals_result_) == 2
+
+        # sample_weight + class_weight="balanced" + refit keeps "balanced"
+        sw = da.from_array(rng.uniform(0.5, 1.5, size=800), chunks=400)
+        m_sw = lgb.DaskFalcataClassifier(class_weight="balanced", n_estimators=2, num_leaves=3, verbose=-1)
+        m_sw.fit(dX, dy, sample_weight=sw)
+        assert m_sw.class_weight == "balanced"
+        m_sw.fit(dX, dy)
+        assert m_sw.class_weight == "balanced"
 
 
 def _fails_on_one_worker(y_true, y_pred):
