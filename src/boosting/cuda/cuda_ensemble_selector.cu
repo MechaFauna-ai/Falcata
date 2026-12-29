@@ -5,6 +5,8 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_utils.hu>
+
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_scan.cuh>
@@ -4170,7 +4172,7 @@ void CopyDeviceMatrixWithUpdatedCols(const double* src_mat,
     WriteColumnKernel<<<g, kBlockThreads>>>(d_copy.As<double>(), n_rows, static_cast<int64_t>(n_cols), cols[k], d_col.As<double>());
     CUDASUCCESS_OR_FATAL(cudaGetLastError());
   }
-  CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+  SynchronizeCUDADevice(__FILE__, __LINE__);
   *out_d_mat = d_copy.Release<double>();
 }
 

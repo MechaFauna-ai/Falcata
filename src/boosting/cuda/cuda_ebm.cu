@@ -4,6 +4,7 @@
  */
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/ebm.h>
 #include <Falcata/utils/log.h>
 
@@ -2940,7 +2941,7 @@ void FitEBMMainEffectsCUDA(const uint8_t* x_main_col_major,
         config.early_stopping_rounds, d_scores.data(), d_cur_shapes.data(),
         d_best_shapes.data(), d_best_round.data());
     EBM_CUDA_CHECK(cudaGetLastError());
-    EBM_CUDA_CHECK(cudaDeviceSynchronize());
+    EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
 
     if (use_early_stop) {
       d_best_shapes.CopyToHost(out_bag_main_shapes->data(), out_bag_main_shapes->size());
@@ -3089,7 +3090,7 @@ void FitEBMMainEffectsCUDA(const uint8_t* x_main_col_major,
     }
   }
 
-  EBM_CUDA_CHECK(cudaDeviceSynchronize());
+  EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   if (use_early_stop) {
     d_best_shapes.CopyToHost(out_bag_main_shapes->data(), out_bag_main_shapes->size());
     d_best_round.CopyToHost(out_best_rounds->data(), out_best_rounds->size());
@@ -3157,7 +3158,7 @@ void DetectFastInteractionsCUDA(const uint8_t* x_inter_col_major,
         config.l2_reg, d_scores.data());
     EBM_CUDA_CHECK(cudaGetLastError());
   }
-  EBM_CUDA_CHECK(cudaDeviceSynchronize());
+  EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   d_scores.CopyToHost(out_pair_scores->data(), npairs);
 }
 
@@ -3263,7 +3264,7 @@ void FitEBMInteractionsCUDA(const uint8_t* x_main_col_major,
         config.early_stopping_rounds, d_scores.data(), d_cur_shapes.data(),
         d_best_shapes.data(), d_best_round.data());
     EBM_CUDA_CHECK(cudaGetLastError());
-    EBM_CUDA_CHECK(cudaDeviceSynchronize());
+    EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
 
     if (use_early_stop) {
       d_best_shapes.CopyToHost(out_bag_inter_shapes->data(), out_bag_inter_shapes->size());
@@ -3294,7 +3295,7 @@ void FitEBMInteractionsCUDA(const uint8_t* x_main_col_major,
         d_x_main.data(), d_main_off.data(), d_init.data(), d_main_sh.data(),
         nrow, ncol, total_main_bins, M, C, d_scores.data());
     EBM_CUDA_CHECK(cudaGetLastError());
-    EBM_CUDA_CHECK(cudaDeviceSynchronize());
+    EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   }
 
   d_cur_shapes.Zero();
@@ -3424,7 +3425,7 @@ void FitEBMInteractionsCUDA(const uint8_t* x_main_col_major,
     }
   }
 
-  EBM_CUDA_CHECK(cudaDeviceSynchronize());
+  EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
   if (use_early_stop) {
     d_best_shapes.CopyToHost(out_bag_inter_shapes->data(), out_bag_inter_shapes->size());
     d_best_round.CopyToHost(out_best_rounds->data(), out_best_rounds->size());
@@ -3553,7 +3554,7 @@ void PredictOrExplainEBMCUDA(const EBMModel& model,
     d_out.CopyToHost(out_buf + static_cast<size_t>(row_off) * out_cols_per_row,
                      static_cast<size_t>(cur) * out_cols_per_row);
   }
-  EBM_CUDA_CHECK(cudaDeviceSynchronize());
+  EBM_CUDA_CHECK(Falcata::SynchronizeCUDADeviceNoThrow());
 }
 
 }  // namespace cuda_ebm

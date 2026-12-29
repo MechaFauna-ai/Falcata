@@ -792,6 +792,15 @@ class CUDATree : public Tree {
    *  against the next level's best-split sync through it */
   cudaStream_t tree_stream() const { return cuda_stream_; }
 
+  /*! \brief cuda_plan key device_level_graph: temporarily redirect tree_stream during CUDA graph
+   *  recording to a non-blocking stream so forked capture never enters a blocking stream; returns
+   *  the replaced stream */
+  cudaStream_t ExchangeTreeStream(cudaStream_t stream) {
+    cudaStream_t old = cuda_stream_;
+    cuda_stream_ = stream;
+    return old;
+  }
+
  private:
   const int num_threads_per_block_add_prediction_to_score_;
 };

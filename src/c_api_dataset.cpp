@@ -1982,7 +1982,7 @@ int FLC_DatasetCreateFromMatDevice(const void* data,
   // synchronize on the device that owns `data`
   {
     const ScopedPointerDevice ptr_dev(data);
-    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+    Falcata::SynchronizeCUDADevice(__FILE__, __LINE__);
   }
   std::unique_ptr<Dataset> ret;
   bool device_ptr_accessible = true;
@@ -2353,7 +2353,7 @@ class DeviceDatasetBuilder {
         // the producer of the chunk may still have work in flight; sync and
         // gather on the device that owns `data`
         const ScopedPointerDevice ptr_dev(data);
-        CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+        Falcata::SynchronizeCUDADevice(__FILE__, __LINE__);
         // gather row-major in bounded row batches (at most about 64 MB of
         // staging), then scatter into the column-major block
         const size_t row_bytes = static_cast<size_t>(ncol_) * elem_size_;
@@ -2393,7 +2393,7 @@ class DeviceDatasetBuilder {
       // the producer of the chunk may still have work in flight; synchronize
       // on the device that owns `data`
       const ScopedPointerDevice ptr_dev(data);
-      CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+      Falcata::SynchronizeCUDADevice(__FILE__, __LINE__);
     }
     const bool chunk_gpu_accessible =
         !is_device || DevicePointerMatchesDevice(data, binner_gpu_device_);

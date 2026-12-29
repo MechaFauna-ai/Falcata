@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -31,8 +32,63 @@ namespace Falcata {
 // defined in cuda_device_probe.cu (needs nvcc's __CUDA_ARCH_LIST__)
 void CheckCUDADeviceSupportsThisBuild(int device_id);
 
+namespace {
+constexpr int kMaxCaptureSyncDevices = 64;
+
+std::shared_mutex& DeviceCaptureSyncMutex(int slot) noexcept {
+  // Constructed once via placement-new into static aligned storage: zero heap allocation and
+  // never destroyed at process exit so shutdown destructors remain safe.
+  alignas(std::shared_mutex) static unsigned char storage[kMaxCaptureSyncDevices * sizeof(std::shared_mutex)];
+  static std::shared_mutex* const mutexes = []() noexcept {
+    auto* arr = reinterpret_cast<std::shared_mutex*>(storage);
+    for (int i = 0; i < kMaxCaptureSyncDevices; ++i) {
+      new (&arr[i]) std::shared_mutex();
+    }
+    return arr;
+  }();
+  return mutexes[slot];
+}
+
+int ResolveCaptureSyncSlot(int device_id) noexcept {
+  if (device_id < 0) {
+    int cur = 0;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur >= 0) {
+      device_id = cur;
+    } else {
+      device_id = 0;
+    }
+  }
+  return (device_id >= 0) ? (device_id % kMaxCaptureSyncDevices) : 0;
+}
+
+thread_local int g_tls_capture_lock_depth[kMaxCaptureSyncDevices] = {};
+}  // namespace
+
+int CUDAGraphCaptureLock(int device_id) {
+  const int slot = ResolveCaptureSyncSlot(device_id);
+  DeviceCaptureSyncMutex(slot).lock();
+  ++g_tls_capture_lock_depth[slot];
+  return slot;
+}
+
+void CUDAGraphCaptureUnlock(int slot) noexcept {
+  --g_tls_capture_lock_depth[slot];
+  DeviceCaptureSyncMutex(slot).unlock();
+}
+
+cudaError_t SynchronizeCUDADeviceNoThrow() noexcept {
+  const int slot = ResolveCaptureSyncSlot(-1);
+  if (g_tls_capture_lock_depth[slot] > 0) {
+    // Reentrant sync from a capturing thread on the same device: skip lock to avoid self-deadlock
+    // and let CUDA report the error directly.
+    return cudaDeviceSynchronize();
+  }
+  std::shared_lock<std::shared_mutex> lock(DeviceCaptureSyncMutex(slot));
+  return cudaDeviceSynchronize();
+}
+
 void SynchronizeCUDADevice(const char* file, const int line) {
-  gpuAssert(cudaDeviceSynchronize(), file, line);
+  gpuAssert(SynchronizeCUDADeviceNoThrow(), file, line);
 }
 
 void SynchronizeCUDAStream(cudaStream_t cuda_stream, const char* file, const int line) {

@@ -5,6 +5,8 @@
 
 #ifdef USE_CUDA
 
+#include <Falcata/cuda/cuda_utils.hu>
+
 #include <algorithm>
 #include <cinttypes>
 #include <cmath>
@@ -998,7 +1000,7 @@ void FitGroupBalancedBlendCUDA(
       *out_oof_loss = std::sqrt(h_lw[0] / h_lw[1]);
     }
     d_oof_pred.CopyBackIfHost();
-    CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+    SynchronizeCUDADevice(__FILE__, __LINE__);
   }
   if (out_oof_loss != nullptr && y == nullptr) {
     *out_oof_loss = std::numeric_limits<double>::quiet_NaN();

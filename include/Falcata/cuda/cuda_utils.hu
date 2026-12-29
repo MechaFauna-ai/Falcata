@@ -145,6 +145,17 @@ inline cudaStream_t CUDACreateStreamOrFatal(const char* file, int line) {
   return stream;
 }
 
+inline cudaStream_t CUDACreateStreamWithFlagsOrFatal(unsigned int flags, const char* file, int line) {
+  MaybeInjectCUDACreateOOM(file, line);
+  cudaStream_t stream = nullptr;
+  const cudaError_t err = cudaStreamCreateWithFlags(&stream, flags);
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    gpuAssert(err, file, line);
+  }
+  return stream;
+}
+
 inline cudaStream_t CUDACreateStreamWithPriorityOrFatal(unsigned int flags, int priority,
                                                         const char* file, int line) {
   MaybeInjectCUDACreateOOM(file, line);
@@ -358,12 +369,35 @@ void CopyFromCUDADeviceToCUDADeviceAsync(T* dst_ptr, const T* src_ptr, size_t si
 
 void SynchronizeCUDADevice(const char* file, const int line);
 
+/*! \brief Device-wide synchronize coordinated against concurrent thread-local CUDA graph capture
+ *  without throwing (returns the cudaError_t directly). */
+cudaError_t SynchronizeCUDADeviceNoThrow() noexcept;
+
+/*! \brief Per-device exclusive lock held strictly around cudaStreamBeginCapture..cudaStreamEndCapture
+ *  so concurrent SynchronizeCUDADevice() calls on sibling threads never fail with
+ *  cudaErrorStreamCaptureUnsupported or invalidate an active capture (#1534). */
+int CUDAGraphCaptureLock(int device_id);
+void CUDAGraphCaptureUnlock(int slot) noexcept;
+
+class ScopedCUDAGraphCaptureLock {
+ public:
+  explicit ScopedCUDAGraphCaptureLock(int device_id) : slot_(CUDAGraphCaptureLock(device_id)) {}
+  ~ScopedCUDAGraphCaptureLock() noexcept { CUDAGraphCaptureUnlock(slot_); }
+  ScopedCUDAGraphCaptureLock(const ScopedCUDAGraphCaptureLock&) = delete;
+  ScopedCUDAGraphCaptureLock& operator=(const ScopedCUDAGraphCaptureLock&) = delete;
+
+ private:
+  int slot_;
+};
+
 void SynchronizeCUDAStream(cudaStream_t cuda_stream, const char* file, const int line);
 
+/*! \brief Fill device memory on the legacy default stream and synchronize stream 0 (which completes
+ *  the memset and drains blocking streams without interfering with non-blocking capture streams). */
 template <typename T>
 void SetCUDAMemory(T* dst_ptr, int value, size_t size, const char* file, const int line) {
   CUDASUCCESS_OR_FATAL_OUTER(cudaMemset(reinterpret_cast<void*>(dst_ptr), value, size * sizeof(T)));
-  SynchronizeCUDADevice(file, line);
+  SynchronizeCUDAStream(nullptr, file, line);
 }
 
 template <typename T>

@@ -27,7 +27,7 @@ __global__ void CUDAWarmupKernel() {}
 void WarmupCUDAKernelModule() {
   CUDAWarmupKernel<<<1, 1>>>();
   CUDASUCCESS_OR_FATAL(cudaGetLastError());
-  CUDASUCCESS_OR_FATAL(cudaDeviceSynchronize());
+  SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 
 __global__ void CopySubrowKernel_ColumnData(
