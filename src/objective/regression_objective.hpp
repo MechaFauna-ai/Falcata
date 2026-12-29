@@ -1109,6 +1109,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
     if (!(dispersion_ > 0.0) || !std::isfinite(dispersion_)) {
       Log::Fatal("[negative_binomial]: negbin_dispersion must be finite and > 0, got %g", dispersion_);
     }
+    config_dispersion_ = dispersion_;
     estimate_dispersion_ = config.negbin_estimate_dispersion;
     #ifdef USE_METAL
     use_metal_ = (config.device_type == std::string("metal"));
@@ -1130,6 +1131,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
         }
       }
     }
+    config_dispersion_ = dispersion_;
     staged_dispersion_ = dispersion_;
     iter_count_ = 0;
   }
@@ -1377,9 +1379,21 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
       return;
     }
     if (const auto* prev_nb = dynamic_cast<const RegressionNegBinLoss*>(prev)) {
-      dispersion_ = prev_nb->dispersion_;
-      staged_dispersion_ = prev_nb->staged_dispersion_;
-      dispersion_history_ = prev_nb->dispersion_history_;
+      // Preserve estimated/running dispersion across unrelated rebuilds (e.g., training data or
+      // metadata refresh, learning_rate/other objective param resets, or changing the unused
+      // negbin_dispersion while negbin_estimate_dispersion=true), but let an explicit change to
+      // fixed negbin_dispersion or toggling negbin_estimate_dispersion take effect cleanly
+      // (including across subsequent rollbacks).
+      const bool keep_dispersion =
+          (prev_nb->estimate_dispersion_ == estimate_dispersion_) &&
+          (estimate_dispersion_ || prev_nb->config_dispersion_ == config_dispersion_);
+      if (keep_dispersion) {
+        dispersion_ = prev_nb->dispersion_;
+        staged_dispersion_ = prev_nb->staged_dispersion_;
+        dispersion_history_ = prev_nb->dispersion_history_;
+      } else {
+        dispersion_history_.assign(prev_nb->dispersion_history_.size(), dispersion_);
+      }
       iter_count_ = prev_nb->iter_count_;
       return;
     }
@@ -1414,6 +1428,7 @@ class RegressionNegBinLoss : public RegressionPoissonLoss {
  protected:
   mutable double dispersion_ = 1.0;
   mutable double staged_dispersion_ = 1.0;
+  double config_dispersion_ = 1.0;
   mutable int iter_count_ = 0;
   mutable std::vector<double> dispersion_history_;
   bool estimate_dispersion_ = false;

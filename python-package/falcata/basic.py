@@ -6723,6 +6723,13 @@ class Booster:
                 )
             )
             self._clear_fast_predict_cache()
+            # Refresh cached output count when a pre-training ordinal_cdf threshold reset changes num_class.
+            out_num_class = ctypes.c_int(0)
+            _safe_call(_LIB.FLC_BoosterGetNumClasses(self._handle, ctypes.byref(out_num_class)))
+            if out_num_class.value != self.__num_class:
+                self.__num_class = out_num_class.value
+                self.__inner_predict_buffer = [None] * self.__num_dataset
+                self.__is_predicted_cur_iter = [False] * self.__num_dataset
             # a reset can rebuild the metrics (objective, eval_at, ...), changing their number and names
             self.__need_reload_eval_info = True
         self.params.update(params)

@@ -1468,6 +1468,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_rollback_to_iteration.cpp
       tests/cpp_tests/test_byte_buffer.cpp
       tests/cpp_tests/test_c_api_error.cpp
+      tests/cpp_tests/test_reset_parameter_objectives.cpp
       tests/cpp_tests/test_chunked_array.cpp
       tests/cpp_tests/test_cli_custom_objective.cpp
       tests/cpp_tests/test_cli_ordinal_cdf_continuation.cpp
