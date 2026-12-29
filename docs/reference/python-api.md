@@ -721,6 +721,25 @@ scores = model.decision_function(X)  # negative for outliers
 
 ## Specialized Native Models & Uncertainty Quantification
 
+### Random Forests & Extra Trees (`FalcataRandomForestClassifier`, `FalcataExtraTreesClassifier` & `ranger`)
+
+`FalcataRandomForestClassifier`, `FalcataRandomForestRegressor`, `FalcataExtraTreesClassifier` and `FalcataExtraTreesRegressor` replace the scikit-learn classes `RandomForest*` and `ExtraTrees*`, with the same defaults for the size and shape of the trees. They take one target, and `criterion`, `oob_score`, `warm_start` and some others are not available. `n_jobs=None` uses all threads. Features are binned first (`max_bin=254`), and `random_state=None` is a fixed seed. The docstrings list more differences. Training runs on CPU, CUDA and Metal; models trained with Metal predict on the CPU.
+
+`falcata.ranger(X, y, *, num_trees=500, mtry=None, ...)` follows the function `ranger()` of the R package ranger, with its parameter names and split rules. It returns a fitted `FalcataRandomForestRegressor`, or a `FalcataRandomForestClassifier` for text or boolean labels. For numeric class labels, set `classification=True` or `probability=True`. With `replace=False`, set `sample_fraction` yourself: it stays 1.0, while R uses 0.632.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(500, 5))
+y = (X[:, 0] + X[:, 1] > 0).astype(int)
+forest = falcata.FalcataRandomForestClassifier(n_estimators=200, random_state=0).fit(X, y)
+proba = forest.predict_proba(X)
+rf = falcata.ranger(X, X[:, 0] + X[:, 1], num_trees=200, importance="permutation")
+print(rf.oob_prediction_error_, rf.feature_importances_)
+```
+
 ### Glass-Box Explainable Boosting (`EBMRegressor` & `EBMClassifier`)
 
 ```python
@@ -927,6 +946,61 @@ result.close()
 binned.close()
 ```
 
+### Importances for Many Targets (`many_target_importance`)
+
+`many_target_importance(X, Y, params=None, self_feature=None)` fits small models for each column of `Y` and returns only `(importance, n_trees)`. `importance` holds split gains, with one row per target and one column per feature: each row sums to 1 for `"rf"` and to the number of trees for `"gbdt"`, averaged over the repeats (a target without any split, such as a constant one, has zeros). `n_trees` is the number of trees of each target, summed over the repeats. `params` takes, among others, `boosting` (`"gbdt"` or `"rf"`), `device_type`, `num_iterations` and `num_repeats`; unknown names are rejected. If targets are also columns of `X`, give `self_feature`, one column index per target (-1 for none), so that no target explains itself. For gene networks, `falcata.grn` below is easier to use.
+
+### Imputation (`falcata.impute`)
+
+`impute.missforest(X, *, mode="jacobi", pmm_k=0, n_imputations=1, device="auto", ...)` predicts the missing values of each column from the other columns with random forests, like the R packages missForest and missRanger. It returns a `MissForestResult` with `X_imputed`, the out-of-bag errors `oob_nrmse` (numeric columns) and `oob_pfc` (categorical columns), `n_iter` and the fitted `imputer`. With `n_imputations` above 1 it returns a list of results. `impute.MissForestImputer` is the estimator form; its `transform` fills new rows. A column without missing values in `fit` gets no forest, so `transform` fills it with its mean or most frequent value.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(300, 4))
+X[:, 3] = X[:, 0] + X[:, 1]
+X[rng.random(X.shape) < 0.1] = np.nan
+result = falcata.impute.missforest(X, n_estimators=50)
+print(result.oob_nrmse, np.isnan(result.X_imputed).sum())
+```
+
+### Multi-Label & Multi-Output Models (`falcata.multilabel`)
+
+- `MultiOutputFalcataClassifier` and `MultiOutputFalcataRegressor` train one independent model per output, all in one `fit_many` call.
+- `FalcataClassifierChain` lets each label use the labels before it as features; `FalcataClassifierChainEnsemble` averages `n_chains` chains with random label orders.
+- `VectorLeafMultiLabelClassifier` trains one model whose leaves hold a value for every label.
+
+```python
+import numpy as np
+from falcata.multilabel import MultiOutputFalcataClassifier
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(400, 6))
+Y = np.column_stack([X[:, 0] > 0, X[:, 1] + X[:, 2] > 0]).astype(int)
+model = MultiOutputFalcataClassifier(n_estimators=50).fit(X, Y)
+labels = model.predict(X)  # shape (400, 2)
+```
+
+### Feature Selection (`falcata.select`)
+
+Each function trains random forests with `fit_many` and compares the importance of the features with that of noise. `task` is `"auto"`, or name it yourself.
+
+- `select.boruta(X, y, ...)` compares each feature with shuffled copies of the features. The `BorutaResult` has `support_` (confirmed features), `support_weak_`, `ranking_` and `decision`. It needs `scipy`.
+- `select.altmann(X, y, *, n_permutations=100, ...)` repeats the fit with shuffled labels, and `select.vita(X, y, *, n_folds=2, ...)` uses the features with an importance of zero or less as noise. Both return a `SelectionPValuesResult` with `importance`, `pvalue` and `pvalue_bh` (adjusted for the number of features).
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(500, 8))
+y = X[:, 0] + X[:, 1] + 0.5 * rng.normal(size=500)
+found = falcata.select.boruta(X, y, max_runs=20, n_estimators=100)
+print(np.flatnonzero(found.support_))
+```
+
 ### `falcata.gbm_step` & `GbmStepResult`
 
 `gbm_step(X, y, params=None, *, n_folds=10, init_trees=50, step_size=50, max_trees=10000, ...)` chooses the number of trees by cross-validation, like `gbm.step` of the R package dismo, and trains a final model on all rows. The default objective is `binary`. It takes the best value of the metric: the highest for metrics such as `auc`, the lowest for losses.
@@ -1013,6 +1087,29 @@ train_set = falcata.read_plink_bed("study", label=y)
 | `CallbackEnv` *(in `falcata.callback`)* | — | Dataclass passed into callbacks (`model`, `params`, `iteration`, `begin_iteration`, `end_iteration`, `evaluation_result_list`). |
 
 ---
+
+## Partial Dependence
+
+### `falcata.partial_dependence`
+
+`partial_dependence(model, features, X=None, *, grid_values=None, method="auto", raw_score=None, device="auto", ...)` shows how the prediction depends on 1 to 8 features. It returns a dictionary with `grid_values` and `average`, as scikit-learn does.
+
+- `method="recursion"` uses only the trees and returns raw scores. It needs `X` only to build the grid.
+- `method="brute"` averages the predictions over the rows of `X`, by default after the output transform (probabilities, for example).
+- `method="auto"` is `"recursion"`, or `"brute"` with `raw_score=False`.
+
+Raw scores of a random forest (`boosting="rf"`) differ between the methods: `"recursion"` returns the average over the trees, and `"brute"` with `raw_score=True` their sum, as `predict(raw_score=True)` does.
+
+```python
+import numpy as np
+import falcata
+
+rng = np.random.default_rng(0)
+X = rng.normal(size=(1000, 3))
+booster = falcata.train({"objective": "regression", "verbosity": -1}, falcata.Dataset(X, X[:, 0] ** 2), 50)
+result = falcata.partial_dependence(booster, 0, X, grid_resolution=20)
+curve = result["average"][0]  # one value per grid point in result["grid_values"][0]
+```
 
 ## Plotting Helpers
 
