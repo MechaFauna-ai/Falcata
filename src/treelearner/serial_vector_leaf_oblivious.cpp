@@ -15,6 +15,7 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -244,7 +245,7 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
     }
     return;
   }
-  // each category's gradient per hessian of every plane, finite because the hessian sums are
+  // each category's gradient per hessian of every plane (may be non-finite if denom is subnormal/tiny)
   std::vector<double> ratios;
   ratios.reserve(static_cast<size_t>(num_cats) * static_cast<size_t>(K));
   std::vector<std::pair<double, int>> sorted_cats;
@@ -258,7 +259,8 @@ void FindBestObliviousVectorSplit(const ObliviousVectorSearch& search, const Dat
     sorted_cats.emplace_back(0.0, b);
   }
   ComputeVectorCatSortKeysCPU(ratios.data(), num_cats, K, &sorted_cats);
-  std::sort(sorted_cats.begin(), sorted_cats.end());  // equal keys by bin
+  // Strict weak ordering even with NaN keys (non-finite category ratios sort after finite ones, ties by bin).
+  std::sort(sorted_cats.begin(), sorted_cats.end(), VectorCatSortKeyLess);
   for (int i = 0; i < num_cats; ++i) {
     cats[static_cast<size_t>(i)] = sorted_cats[static_cast<size_t>(i)].second;
   }

@@ -1589,6 +1589,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_catset_forest.cpp
       tests/cpp_tests/test_ranger_ignore_highcard.cpp
       tests/cpp_tests/test_cuda_oblivious_cegb.cpp
+      tests/cpp_tests/test_oblivious_vector_cat_order.cpp
       tests/cpp_tests/test_model_export.cpp
       tests/cpp_tests/test_distributional_math.cpp
       tests/cpp_tests/test_threshold_dictionary_bounds.cpp

@@ -172,6 +172,7 @@ struct SearchArgs {
   uint8_t* candidate_states;
   int* bin_order;
   double* bin_totals;
+  int2* cat_meta;
   ObliviousVectorFeatureBest* best;
   ObliviousPlaneRegs regs;
   double lambda_l2;
@@ -194,14 +195,16 @@ struct SearchArgs {
 /*!
  * \brief The sort keys of a level's categories, as ComputeVectorCatSortKeysCPU computes them; the whole block calls it.
  * \param rows_of_bin a bin b >= 1 is a category of the level if it has rows
- * \param ratios [plane][bin] gradient per hessian; centered here
+ * \param ratios [plane][bin] gradient per hessian; centered here for finite categories
+ * \param keys [bin] output sort keys (NaN for categories with any non-finite ratio); also used as scratch finite mask
  */
-__device__ void ComputeCategoryKeys(const int num_bin, const int num_cats, const int K, const double* rows_of_bin,
+__device__ void ComputeCategoryKeys(const int num_bin, const int K, const double* rows_of_bin,
                                     double* ratios, double* keys) {
   __shared__ double cov[kMaxPlanes * kMaxPlanes];
   __shared__ double direction[kMaxPlanes];
   __shared__ double plane_max[kMaxPlanes];
   __shared__ double max_abs;
+  __shared__ int finite_cnt;
   const int thread = static_cast<int>(threadIdx.x);
   const int block = static_cast<int>(blockDim.x);
   if (K <= 1) {
@@ -214,20 +217,64 @@ __device__ void ComputeCategoryKeys(const int num_bin, const int num_cats, const
   const auto plane = [ratios, num_bin](const int k) {
     return ratios + static_cast<size_t>(k) * static_cast<size_t>(num_bin);
   };
+  if (thread == 0) {
+    finite_cnt = 0;
+  }
+  __syncthreads();
+  int local_finite = 0;
+  for (int b = thread; b < num_bin; b += block) {
+    bool ok = (b >= 1 && rows_of_bin[b] > 0.0);
+    if (ok) {
+      for (int k = 0; k < K; ++k) {
+        if (!isfinite(plane(k)[b])) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    keys[b] = ok ? 1.0 : 0.0;
+    if (ok) {
+      ++local_finite;
+    }
+  }
+  if (local_finite > 0) {
+    atomicAdd(&finite_cnt, local_finite);
+  }
+  __syncthreads();
+  const double nan_val = nan("");
+  if (finite_cnt <= 1) {
+    for (int b = thread; b < num_bin; b += block) {
+      keys[b] = (keys[b] != 0.0) ? 0.0 : nan_val;
+    }
+    __syncthreads();
+    return;
+  }
   if (thread < K) {
     double* row = plane(thread);
     double sum = 0.0;
     for (int b = 1; b < num_bin; ++b) {
-      if (rows_of_bin[b] > 0.0) {
+      if (keys[b] != 0.0) {
         sum += row[b];
       }
     }
-    const double mean = sum / static_cast<double>(num_cats);
+    const double mean = sum / static_cast<double>(finite_cnt);
     double largest = 0.0;
-    for (int b = 1; b < num_bin; ++b) {
-      if (rows_of_bin[b] > 0.0) {
-        row[b] -= mean;
-        largest = fmax(largest, fabs(row[b]));
+    if (!isfinite(mean)) {
+      largest = INFINITY;
+    } else {
+      for (int b = 1; b < num_bin; ++b) {
+        if (keys[b] != 0.0) {
+          const double d = row[b] - mean;
+          row[b] = d;
+          if (!isfinite(d)) {
+            largest = INFINITY;
+          } else {
+            const double a = fabs(d);
+            if (a > largest) {
+              largest = a;
+            }
+          }
+        }
       }
     }
     plane_max[thread] = largest;
@@ -236,19 +283,25 @@ __device__ void ComputeCategoryKeys(const int num_bin, const int num_cats, const
   if (thread == 0) {
     double largest = 0.0;
     for (int k = 0; k < K; ++k) {
-      largest = fmax(largest, plane_max[k]);
+      if (!isfinite(plane_max[k])) {
+        largest = INFINITY;
+        break;
+      }
+      if (plane_max[k] > largest) {
+        largest = plane_max[k];
+      }
     }
     max_abs = largest;
   }
   __syncthreads();
-  const bool all_equal = !(max_abs > 0.0);
-  if (!all_equal && thread < K * K && thread / K <= thread % K) {
+  const bool degenerate = !(max_abs > 0.0) || !isfinite(max_abs);
+  if (!degenerate && thread < K * K && thread / K <= thread % K) {
     const double inv_max = 1.0 / max_abs;
     const double* row_a = plane(thread / K);
     const double* row_b = plane(thread % K);
     double sum = 0.0;
     for (int b = 1; b < num_bin; ++b) {
-      if (rows_of_bin[b] > 0.0) {
+      if (keys[b] != 0.0) {
         sum += VecCatMul(VecCatMul(row_a[b], inv_max), VecCatMul(row_b[b], inv_max));
       }
     }
@@ -256,15 +309,19 @@ __device__ void ComputeCategoryKeys(const int num_bin, const int num_cats, const
     cov[(thread % K) * K + thread / K] = sum;
   }
   __syncthreads();
-  if (!all_equal && thread == 0) {
+  if (!degenerate && thread == 0) {
     ComputeVectorCatSortDirection(cov, K, direction);
   }
   __syncthreads();
   for (int b = thread; b < num_bin; b += block) {
-    double key = 0.0;
-    if (!all_equal) {
-      for (int k = 0; k < K; ++k) {
-        key += VecCatMul(plane(k)[b], direction[k]);
+    const bool is_finite = keys[b] != 0.0;
+    double key = nan_val;
+    if (is_finite) {
+      key = 0.0;
+      if (!degenerate) {
+        for (int k = 0; k < K; ++k) {
+          key += VecCatMul(plane(k)[b], direction[k]);
+        }
       }
     }
     keys[b] = key;
@@ -272,14 +329,105 @@ __device__ void ComputeCategoryKeys(const int num_bin, const int num_cats, const
   __syncthreads();
 }
 
+/*! \brief Prepare per-bin totals, PCA sort keys, and sorted bin order for categorical features only.
+ *  Kept separate from FindBestSplitKernel so numerical split search pays zero register/stack/smem overhead. */
+__global__ void PrepareCategoricalOrderKernel(const SearchArgs a) {
+  __shared__ int shared_flags[2];  // whether bin 0 has rows, and the number of categories
+  const ObliviousFeatureDesc desc = a.descs[blockIdx.x];
+  const int num_bin = desc.num_bin;
+  const int K = a.num_planes;
+  const int width = K + 2;
+  const size_t chunk_offset = desc.hist_bin_offset;
+  const int64_t* hist = a.hists + chunk_offset * static_cast<size_t>(a.num_nodes) * static_cast<size_t>(width);
+  int* order = a.bin_order + chunk_offset;
+  double* keys = a.bin_totals + static_cast<size_t>(width) * chunk_offset;
+  double* rows_of_bin = keys + num_bin;
+  double* ratios = rows_of_bin + num_bin;  // [plane][bin]
+  const auto bin_row = [hist, num_bin, width](const int node, const int bin) {
+    return hist + (static_cast<size_t>(node) * static_cast<size_t>(num_bin) + static_cast<size_t>(bin)) *
+                  static_cast<size_t>(width);
+  };
+  const double hess_factor = a.inverse_scales[0];
+
+  if (threadIdx.x == 0) {
+    shared_flags[0] = 0;
+    shared_flags[1] = 0;
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < num_bin; b += blockDim.x) {
+    double grad[kMaxPlanes];
+    for (int k = 0; k < K; ++k) {
+      grad[k] = 0.0;
+    }
+    double hess = 0.0;
+    int64_t count = 0;
+    for (int u = 0; u < a.num_nodes; ++u) {
+      if (a.node_count[u] <= 0) {
+        continue;
+      }
+      const int64_t* row = bin_row(u, b);
+      hess += static_cast<double>(row[0]) * hess_factor;
+      count += row[K + 1];
+      for (int k = 0; k < K; ++k) {
+        grad[k] += VecCatMul(static_cast<double>(row[1 + k]), a.inverse_scales[1 + k]);
+      }
+    }
+    const double denom = hess + a.cat_smooth;
+    for (int k = 0; k < K; ++k) {
+      ratios[static_cast<size_t>(k) * static_cast<size_t>(num_bin) + b] = denom > 0.0 ? grad[k] / denom : 0.0;
+    }
+    rows_of_bin[b] = static_cast<double>(count);
+    if (count > 0) {
+      atomicAdd(&shared_flags[b == 0 ? 0 : 1], 1);
+    }
+  }
+  __syncthreads();
+  const int has_other = shared_flags[0] > 0 ? 1 : 0;
+  const int num_cats = shared_flags[1];
+  if (threadIdx.x == 0) {
+    a.cat_meta[blockIdx.x] = make_int2(has_other, num_cats);
+  }
+  const bool by_bin = num_cats <= a.max_cat_to_onehot;
+  if (!by_bin) {
+    ComputeCategoryKeys(num_bin, K, rows_of_bin, ratios, keys);
+  }
+  for (int b = threadIdx.x; b < num_bin; b += blockDim.x) {
+    if (b == 0 || !(rows_of_bin[b] > 0.0)) {
+      continue;
+    }
+    const bool b_nan = !by_bin && isnan(keys[b]);
+    int rank = 0;
+    for (int other = 1; other < num_bin; ++other) {
+      if (rows_of_bin[other] > 0.0) {
+        bool first = false;
+        if (by_bin) {
+          first = other < b;
+        } else {
+          const bool o_nan = isnan(keys[other]);
+          if (o_nan != b_nan) {
+            first = !o_nan;
+          } else if (o_nan || keys[other] == keys[b]) {
+            first = other < b;
+          } else {
+            first = keys[other] < keys[b];
+          }
+        }
+        rank += first ? 1 : 0;
+      }
+    }
+    order[rank] = b;
+  }
+}
+
 /*! \brief One feature's best split of the level, one block per feature: the device twin of
  *  vector_leaf_cpu::FindBestObliviousVectorSplit. Each thread scans whole nodes and leaves its gain changes in global
- *  memory; the changes of a candidate are then added in the order of the nodes, as on the CPU. */
+ *  memory; the changes of a candidate are then added in the order of the nodes, as on the CPU.
+ *  Templated on CATEGORICAL so numerical split search avoids all categorical state and keeps full SM occupancy. */
+template <bool CATEGORICAL>
 __global__ void FindBestSplitKernel(const SearchArgs a) {
   __shared__ double shared_gain[kBlockSize];
   __shared__ int shared_candidate[kBlockSize];
   __shared__ int shared_direction[kBlockSize];
-  __shared__ int shared_flags[2];  // whether bin 0 has rows, and the number of categories
   const ObliviousFeatureDesc desc = a.descs[blockIdx.x];
   const int num_bin = desc.num_bin;
   const int K = a.num_planes;
@@ -288,11 +436,6 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
   const int64_t* hist = a.hists + chunk_offset * static_cast<size_t>(a.num_nodes) * static_cast<size_t>(width);
   double* gains = a.candidate_gains + chunk_offset * static_cast<size_t>(a.num_nodes);
   uint8_t* states = a.candidate_states + chunk_offset * static_cast<size_t>(a.num_nodes);
-  int* order = a.bin_order + chunk_offset;
-  double* keys = a.bin_totals + static_cast<size_t>(width) * chunk_offset;
-  double* rows_of_bin = keys + num_bin;
-  double* ratios = rows_of_bin + num_bin;  // [plane][bin]
-  const bool categorical = desc.is_categorical != 0u;
   const auto bin_row = [hist, num_bin, width](const int node, const int bin) {
     return hist + (static_cast<size_t>(node) * static_cast<size_t>(num_bin) + static_cast<size_t>(bin)) *
                   static_cast<size_t>(width);
@@ -301,84 +444,39 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
 
   int num_cats = 0;
   bool has_other = false;
-  if (categorical) {
-    // the level's totals per bin, and the categories with rows sorted by their keys (one-hot: by bin)
-    if (threadIdx.x == 0) {
-      shared_flags[0] = 0;
-      shared_flags[1] = 0;
-    }
-    __syncthreads();
-    for (int b = threadIdx.x; b < num_bin; b += blockDim.x) {
-      double grad[kMaxPlanes];
-      for (int k = 0; k < K; ++k) {
-        grad[k] = 0.0;
-      }
-      double hess = 0.0;
-      int64_t count = 0;
-      for (int u = 0; u < a.num_nodes; ++u) {
-        if (a.node_count[u] <= 0) {
-          continue;
-        }
-        const int64_t* row = bin_row(u, b);
-        hess += static_cast<double>(row[0]) * hess_factor;
-        count += row[K + 1];
-        for (int k = 0; k < K; ++k) {
-          grad[k] += VecCatMul(static_cast<double>(row[1 + k]), a.inverse_scales[1 + k]);
-        }
-      }
-      const double denom = hess + a.cat_smooth;
-      for (int k = 0; k < K; ++k) {
-        ratios[static_cast<size_t>(k) * static_cast<size_t>(num_bin) + b] = denom > 0.0 ? grad[k] / denom : 0.0;
-      }
-      rows_of_bin[b] = static_cast<double>(count);
-      if (count > 0) {
-        atomicAdd(&shared_flags[b == 0 ? 0 : 1], 1);
-      }
-    }
-    __syncthreads();
-    has_other = shared_flags[0] > 0;
-    num_cats = shared_flags[1];
-    const bool by_bin = num_cats <= a.max_cat_to_onehot;
-    if (!by_bin) {
-      ComputeCategoryKeys(num_bin, num_cats, K, rows_of_bin, ratios, keys);
-    }
-    for (int b = threadIdx.x; b < num_bin; b += blockDim.x) {
-      if (b == 0 || !(rows_of_bin[b] > 0.0)) {
-        continue;
-      }
-      int rank = 0;
-      for (int other = 1; other < num_bin; ++other) {
-        if (rows_of_bin[other] > 0.0) {
-          const bool first = by_bin || keys[other] == keys[b] ? other < b : keys[other] < keys[b];
-          rank += first ? 1 : 0;
-        }
-      }
-      order[rank] = b;
-    }
-    __syncthreads();
+  const int* order = nullptr;
+  const double* rows_of_bin = nullptr;
+  if constexpr (CATEGORICAL) {
+    const int2 meta = a.cat_meta[blockIdx.x];
+    has_other = meta.x != 0;
+    num_cats = meta.y;
+    order = a.bin_order + chunk_offset;
+    rows_of_bin = a.bin_totals + static_cast<size_t>(width) * chunk_offset + num_bin;
   }
 
-  const bool one_hot = categorical && num_cats <= a.max_cat_to_onehot;
+  const bool one_hot = CATEGORICAL && num_cats <= a.max_cat_to_onehot;
   const ObliviousNumericalScan scan(num_bin, desc.missing_type == 1u, desc.missing_type == 2u, desc.default_bin);
-  const int num_directions = categorical ? (one_hot ? 1 : 2) : scan.num_directions;
-  const double l2 = a.lambda_l2 + (categorical && !one_hot ? a.cat_l2 : 0.0);
-  const data_size_t min_side = categorical && !one_hot && a.min_data_per_group > a.min_data_in_leaf ?
+  const int num_directions = CATEGORICAL ? (one_hot ? 1 : 2) : scan.num_directions;
+  const double l2 = a.lambda_l2 + (CATEGORICAL && !one_hot ? a.cat_l2 : 0.0);
+  const data_size_t min_side = CATEGORICAL && !one_hot && a.min_data_per_group > a.min_data_in_leaf ?
       a.min_data_per_group : a.min_data_in_leaf;
-  const int drawn = !categorical && a.extra_trees ?
+  const int drawn = !CATEGORICAL && a.extra_trees ?
       ObliviousExtraThreshold(a.extra_seed, a.tree_index, a.depth, desc.real_feature, num_bin) : -1;
-  const bool searchable = !categorical || (num_cats > 0 && (has_other || num_cats >= 2));
+  const bool searchable = !CATEGORICAL || (num_cats > 0 && (has_other || num_cats >= 2));
 
   double best_gain = kMinScore;
   int best_candidate = -1;
   int best_direction = 0;
   for (int direction = 0; searchable && direction < num_directions; ++direction) {
     const bool default_left = ObliviousNumericalScan::DefaultLeft(direction);
-    int num_candidates = scan.LastThreshold(default_left) + 1;
-    if (categorical) {
+    int num_candidates = 0;
+    if constexpr (CATEGORICAL) {
       num_candidates = one_hot || has_other ? num_cats : num_cats - 1;
       if (!one_hot && num_candidates > a.max_cat_threshold) {
         num_candidates = a.max_cat_threshold;
       }
+    } else {
+      num_candidates = scan.LastThreshold(default_left) + 1;
     }
     for (int u = threadIdx.x; u < a.num_nodes; u += blockDim.x) {
       const size_t node_offset = static_cast<size_t>(u) * static_cast<size_t>(num_bin);
@@ -404,15 +502,17 @@ __global__ void FindBestSplitKernel(const SearchArgs a) {
         }
       };
       clear();
-      if (!categorical && count > 0 && scan.MissingBin(default_left) >= 0) {
-        add(scan.MissingBin(default_left));
+      if constexpr (!CATEGORICAL) {
+        if (count > 0 && scan.MissingBin(default_left) >= 0) {
+          add(scan.MissingBin(default_left));
+        }
       }
       for (int c = 0; c < num_candidates; ++c) {
         states[node_offset + c] = 0;
         if (count <= 0) {
           continue;
         }
-        if (categorical) {
+        if constexpr (CATEGORICAL) {
           if (one_hot) {
             clear();
           }
@@ -669,16 +769,25 @@ void CUDAObliviousVectorTrainer::Train(const Dataset* train_data, const CUDAColu
     vector_leaf_cpu::SampleObliviousLevelFeatures(config, col_sampler, tree, leaves[0], level_key,
                                                   train_data->num_features(), &mask);
     level_key = vector_leaf_key::Left(level_key);
-    std::vector<ObliviousFeatureDesc> descs;
-    std::copy_if(tree_descs.begin(), tree_descs.end(), std::back_inserter(descs),
-                 [&mask](const ObliviousFeatureDesc& desc) { return mask[static_cast<size_t>(desc.inner_feature)] != 0; });
+    std::vector<ObliviousFeatureDesc> num_descs;
+    std::vector<ObliviousFeatureDesc> cat_descs;
+    for (const ObliviousFeatureDesc& desc : tree_descs) {
+      if (mask[static_cast<size_t>(desc.inner_feature)] == 0) {
+        continue;
+      }
+      if (desc.is_categorical != 0u) {
+        cat_descs.push_back(desc);
+      } else {
+        num_descs.push_back(desc);
+      }
+    }
 
     const size_t nodes = static_cast<size_t>(level.num_nodes);
     std::vector<double> level_values(level.sum_hess);
     level_values.insert(level_values.end(), level.gain.begin(), level.gain.end());
     level_values.insert(level_values.end(), level.sum_grad.begin(), level.sum_grad.end());
     level_values.insert(level_values.end(), level.output.begin(), level.output.end());
-    SearchArgs args;
+    SearchArgs args{};
     args.node_hess = Upload(&cuda_level_values_, level_values.data(), level_values.size());
     args.node_gain = args.node_hess + nodes;
     args.node_grad = args.node_gain + nodes;
@@ -705,69 +814,90 @@ void CUDAObliviousVectorTrainer::Train(const Dataset* train_data, const CUDAColu
     ObliviousVectorSplit best;
     ObliviousFeatureDesc best_desc{};
     const size_t hist_width = static_cast<size_t>(K + 2);
-    const size_t max_chunk_bins = std::max<size_t>(kMaxChunkBytes / (nodes * (hist_width * sizeof(int64_t) + 9)), 1);
-    for (size_t begin = 0; begin < descs.size();) {
-      // as many features as the histogram memory allows, at least one
-      size_t end = begin;
-      size_t bins = 0;
-      while (end < descs.size() && (end == begin || bins + static_cast<size_t>(descs[end].num_bin) <= max_chunk_bins)) {
-        descs[end].hist_bin_offset = bins;
-        bins += static_cast<size_t>(descs[end].num_bin);
-        ++end;
+    const int tiles = std::min(std::max((input.num_used + 16383) / 16384, 1), 64);
+    const auto search_group = [&](std::vector<ObliviousFeatureDesc>& group, const bool is_categorical) {
+      if (group.empty()) {
+        return;
       }
-      const int num_features = static_cast<int>(end - begin);
-      args.descs = Upload(&cuda_descs_, descs.data() + begin, end - begin);
-      int64_t* hists = Reserve(&cuda_hists_, bins * nodes * hist_width);
-      args.hists = hists;
-      args.candidate_gains = Reserve(&cuda_threshold_gains_, bins * nodes);
-      args.candidate_states = Reserve(&cuda_threshold_states_, bins * nodes);
-      args.bin_order = Reserve(&cuda_bin_order_, bins);
-      args.bin_totals = Reserve(&cuda_bin_totals_, hist_width * bins);
-      args.best = Reserve(&cuda_best_, end - begin);
-      SetCUDAMemory<int64_t>(hists, 0, bins * nodes * hist_width, __FILE__, __LINE__);
-      const int tiles = std::min(std::max((input.num_used + 16383) / 16384, 1), 64);
-      HistogramKernel<<<dim3(num_features, tiles), kBlockSize>>>(
-          input.num_used, input.used_indices, hessians_, gradients_, stride_, K, scales, node_ids, level.num_nodes,
-          args.descs, hists);
-      FindBestSplitKernel<<<num_features, kBlockSize>>>(args);
-      CUDASUCCESS_OR_FATAL(cudaGetLastError());
-      std::vector<ObliviousVectorFeatureBest> feature_best(end - begin);
-      CopyFromCUDADeviceToHost<ObliviousVectorFeatureBest>(feature_best.data(), args.best, feature_best.size(), __FILE__,
-                                                           __LINE__);
-      int winner = -1;
-      for (int f = 0; f < num_features; ++f) {
-        const ObliviousVectorFeatureBest& found = feature_best[static_cast<size_t>(f)];
-        const ObliviousFeatureDesc& desc = descs[begin + static_cast<size_t>(f)];
-        if (found.candidate < 0) {
-          continue;
+      const size_t base_bytes_per_bin = nodes * (hist_width * sizeof(int64_t) + sizeof(double) + sizeof(uint8_t));
+      const size_t cat_bytes_per_bin = is_categorical ? (sizeof(int) + hist_width * sizeof(double)) : 0;
+      const size_t max_chunk_bins = std::max<size_t>(kMaxChunkBytes / (base_bytes_per_bin + cat_bytes_per_bin), 1);
+      for (size_t begin = 0; begin < group.size();) {
+        // as many features as the chunk memory budget allows, at least one
+        size_t end = begin;
+        size_t bins = 0;
+        while (end < group.size() && (end == begin || bins + static_cast<size_t>(group[end].num_bin) <= max_chunk_bins)) {
+          group[end].hist_bin_offset = bins;
+          bins += static_cast<size_t>(group[end].num_bin);
+          ++end;
         }
-        ObliviousVectorSplit split;
-        split.inner_feature = desc.inner_feature;
-        split.real_feature = desc.real_feature;
-        split.is_categorical = desc.is_categorical != 0u;
-        split.use_cat_l2 = split.is_categorical && found.one_hot == 0;
-        split.default_left = !split.is_categorical && ObliviousNumericalScan::DefaultLeft(found.direction);
-        split.threshold = static_cast<uint32_t>(found.candidate);
-        split.gain = found.gain * col_sampler->feature_group_gain_weight(desc.inner_feature);
-        if (split.IsBetterThan(best)) {
-          best = split;
-          best_desc = desc;
-          winner = f;
+        const int num_features = static_cast<int>(end - begin);
+        args.descs = Upload(&cuda_descs_, group.data() + begin, end - begin);
+        int64_t* hists = Reserve(&cuda_hists_, bins * nodes * hist_width);
+        args.hists = hists;
+        args.candidate_gains = Reserve(&cuda_threshold_gains_, bins * nodes);
+        args.candidate_states = Reserve(&cuda_threshold_states_, bins * nodes);
+        if (is_categorical) {
+          args.bin_order = Reserve(&cuda_bin_order_, bins);
+          args.bin_totals = Reserve(&cuda_bin_totals_, hist_width * bins);
+          args.cat_meta = Reserve(&cuda_cat_meta_, end - begin);
+        } else {
+          args.bin_order = nullptr;
+          args.bin_totals = nullptr;
+          args.cat_meta = nullptr;
         }
+        args.best = Reserve(&cuda_best_, end - begin);
+        SetCUDAMemory<int64_t>(hists, 0, bins * nodes * hist_width, __FILE__, __LINE__);
+        HistogramKernel<<<dim3(num_features, tiles), kBlockSize>>>(
+            input.num_used, input.used_indices, hessians_, gradients_, stride_, K, scales, node_ids, level.num_nodes,
+            args.descs, hists);
+        if (is_categorical) {
+          PrepareCategoricalOrderKernel<<<num_features, kBlockSize>>>(args);
+          FindBestSplitKernel<true><<<num_features, kBlockSize>>>(args);
+        } else {
+          FindBestSplitKernel<false><<<num_features, kBlockSize>>>(args);
+        }
+        CUDASUCCESS_OR_FATAL(cudaGetLastError());
+        std::vector<ObliviousVectorFeatureBest> feature_best(end - begin);
+        CopyFromCUDADeviceToHost<ObliviousVectorFeatureBest>(feature_best.data(), args.best, feature_best.size(), __FILE__,
+                                                             __LINE__);
+        int winner = -1;
+        for (int f = 0; f < num_features; ++f) {
+          const ObliviousVectorFeatureBest& found = feature_best[static_cast<size_t>(f)];
+          const ObliviousFeatureDesc& desc = group[begin + static_cast<size_t>(f)];
+          if (found.candidate < 0) {
+            continue;
+          }
+          ObliviousVectorSplit split;
+          split.inner_feature = desc.inner_feature;
+          split.real_feature = desc.real_feature;
+          split.is_categorical = is_categorical;
+          split.use_cat_l2 = is_categorical && found.one_hot == 0;
+          split.default_left = !is_categorical && ObliviousNumericalScan::DefaultLeft(found.direction);
+          split.threshold = static_cast<uint32_t>(found.candidate);
+          split.gain = found.gain * col_sampler->feature_group_gain_weight(desc.inner_feature);
+          if (split.IsBetterThan(best)) {
+            best = split;
+            best_desc = desc;
+            winner = f;
+          }
+        }
+        if (winner >= 0 && is_categorical) {
+          // the categories of the winning side, from the feature's bin order
+          const ObliviousVectorFeatureBest& found = feature_best[static_cast<size_t>(winner)];
+          std::vector<int> order(static_cast<size_t>(found.num_categories));
+          CopyFromCUDADeviceToHost<int>(order.data(), args.bin_order + best_desc.hist_bin_offset, order.size(), __FILE__,
+                                        __LINE__);
+          for (int c = found.one_hot != 0 ? found.candidate : 0; c <= found.candidate; ++c) {
+            best.cat_bins.push_back(static_cast<uint32_t>(
+                order[static_cast<size_t>(found.direction == 0 ? c : found.num_categories - 1 - c)]));
+          }
+        }
+        begin = end;
       }
-      if (winner >= 0 && best.is_categorical) {
-        // the categories of the winning side, from the feature's bin order
-        const ObliviousVectorFeatureBest& found = feature_best[static_cast<size_t>(winner)];
-        std::vector<int> order(static_cast<size_t>(found.num_categories));
-        CopyFromCUDADeviceToHost<int>(order.data(), args.bin_order + best_desc.hist_bin_offset, order.size(), __FILE__,
-                                      __LINE__);
-        for (int c = found.one_hot != 0 ? found.candidate : 0; c <= found.candidate; ++c) {
-          best.cat_bins.push_back(static_cast<uint32_t>(
-              order[static_cast<size_t>(found.direction == 0 ? c : found.num_categories - 1 - c)]));
-        }
-      }
-      begin = end;
-    }
+    };
+    search_group(num_descs, false);
+    search_group(cat_descs, true);
     if (best.inner_feature < 0) {
       break;
     }

@@ -66,6 +66,9 @@ class CUDAObliviousVectorTrainer {
   void Train(const Dataset* train_data, const CUDAColumnData* column_data, const Config* config, ColSampler* col_sampler,
              const CUDAObliviousVectorInput& input, CUDATree* tree, int* row_to_leaf);
 
+  size_t bin_order_capacity() const { return cuda_bin_order_.Size(); }
+  size_t bin_totals_capacity() const { return cuda_bin_totals_.Size(); }
+
  private:
   /*! \brief Dequantize the planes if need be, and choose the fixed-point scales */
   void PreparePlanes(const CUDAObliviousVectorInput& input, data_size_t num_data);
@@ -89,8 +92,9 @@ class CUDAObliviousVectorTrainer {
   CUDAVector<int64_t> cuda_hists_;                  // per feature: [node][bin][hessian, gradient of plane 0, ...]
   CUDAVector<double> cuda_threshold_gains_;         // per feature: [node][bin]
   CUDAVector<uint8_t> cuda_threshold_states_;
-  CUDAVector<int> cuda_bin_order_;                  // per categorical feature: its bins in the order of the scan
-  CUDAVector<double> cuda_bin_totals_;              // per categorical feature: [bin] sort key, row count, then the ratio of each plane
+  CUDAVector<int> cuda_bin_order_;                  // categorical features only: bins in scan order
+  CUDAVector<double> cuda_bin_totals_;              // categorical features only: [bin] sort key, row count, then ratio of each plane
+  CUDAVector<int2> cuda_cat_meta_;                  // categorical features only: (has_other, num_cats) per feature in chunk
   CUDAVector<ObliviousVectorFeatureBest> cuda_best_;
   CUDAVector<uint32_t> cuda_split_bits_;
   CUDAVector<int> cuda_node_to_leaf_;

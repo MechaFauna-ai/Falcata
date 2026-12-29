@@ -144,6 +144,20 @@ FALCATA_VEC_CAT_HD void ComputeVectorCatSortDirection(const double* cov, int K, 
 }
 
 #ifndef __CUDACC__
+// Strict weak ordering for (sort_key, bin) pairs: finite (and +/-inf) keys sort
+// before NaN keys, with equal or both-NaN keys broken deterministically by bin.
+inline bool VectorCatSortKeyLess(const std::pair<double, int>& a, const std::pair<double, int>& b) {
+  const bool an = std::isnan(a.first);
+  const bool bn = std::isnan(b.first);
+  if (an != bn) {
+    return !an;
+  }
+  if (an || a.first == b.first) {
+    return a.second < b.second;
+  }
+  return a.first < b.first;
+}
+
 // Compute 1D categorical sort keys for `used_bin` categories with K-dimensional
 // regularized mean gradient vectors stored row-major in `vals` (`used_bin * K`).
 // Writes each category's sort key into `(*sorted_bins)[i].first`.
@@ -210,13 +224,21 @@ inline void ComputeVectorCatSortKeysCPU(const double* vals, int used_bin, int K,
   double max_abs = 0.0;
   for (int k = 0; k < K; ++k) {
     const double mk = mean[k];
+    if (!std::isfinite(mk)) {
+      max_abs = std::numeric_limits<double>::infinity();
+      break;
+    }
     for (int i = 0; i < used_bin; ++i) {
       if (is_finite[i]) {
         const double d = vals[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(k)] - mk;
         centered[static_cast<size_t>(i) * static_cast<size_t>(K) + static_cast<size_t>(k)] = d;
-        const double a = std::fabs(d);
-        if (a > max_abs) {
-          max_abs = a;
+        if (!std::isfinite(d)) {
+          max_abs = std::numeric_limits<double>::infinity();
+        } else {
+          const double a = std::fabs(d);
+          if (a > max_abs) {
+            max_abs = a;
+          }
         }
       }
     }
