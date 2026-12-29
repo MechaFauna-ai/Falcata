@@ -3253,11 +3253,11 @@ class DiverseEnsemble:
             fam_es.append(max(0, int(sp.early_stopping_rounds)) if sp.early_stopping_rounds is not None else -1)
             fam_archs.append(_spec_archetype_id(sp, base_params))
             fam_deferred.append(1 if _resolve_boosting_kind(base_params, sp.params) == "dart" else 0)
+            rp, rparam, rstoch = _row_policy_args(sp.rows)
+            row_policies.append(int(rp))
+            row_params.append(float(rparam))
+            row_stoch.append(int(rstoch))
             if not use_fold_members:
-                rp, rparam, rstoch = _row_policy_args(sp.rows)
-                row_policies.append(int(rp))
-                row_params.append(float(rparam))
-                row_stoch.append(int(rstoch))
                 apply_base.append(1 if (sp.tomek and tomek_available) else 0)
                 fam_params = dict(base_params)
                 fam_params.update(canon_sp)
@@ -3286,9 +3286,9 @@ class DiverseEnsemble:
             "es_arr": (ctypes.c_int * n_grp)(*fam_es),
             "archs_arr": np.ascontiguousarray(fam_archs, dtype=np.int32),
             "deferred_arr": np.ascontiguousarray(fam_deferred, dtype=np.uint8),
-            "row_policies_arr": (ctypes.c_int * n_grp)(*row_policies) if not use_fold_members else None,
-            "row_params_arr": (ctypes.c_double * n_grp)(*row_params) if not use_fold_members else None,
-            "row_stoch_arr": (ctypes.c_int * n_grp)(*row_stoch) if not use_fold_members else None,
+            "row_policies_arr": (ctypes.c_int * n_grp)(*row_policies),
+            "row_params_arr": (ctypes.c_double * n_grp)(*row_params),
+            "row_stoch_arr": (ctypes.c_int * n_grp)(*row_stoch),
             "apply_base_arr": (np.ascontiguousarray(apply_base, dtype=np.uint8) if not use_fold_members else None),
             "vmks_arr": (ctypes.c_int * n_grp)(*vmks) if not use_fold_members else None,
             "feat_masks_arr": feat_masks_arr,

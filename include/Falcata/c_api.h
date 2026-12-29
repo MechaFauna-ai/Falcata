@@ -11028,8 +11028,8 @@ FALCATA_C_EXPORT int FLC_EnsembleInterleaveByArchetype(
  * \param family_early_stopping_rounds  Optional length-``num_families`` per-family ES rounds (< 0 inherits default)
  * \param family_archetype_ids          Optional length-``num_families`` archetype IDs for time-limit interleaving
  * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families (e.g. DART)
- * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (batched mode only)
- * \param family_row_params             Optional length-``num_families`` row policy parameters (batched mode only)
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (fold-member mode supports ``kAll``, ``kFoldMask`` as all rows, ``kSubsample``, ``kBootstrap``; balanced policies return an error)
+ * \param family_row_params             Optional length-``num_families`` row policy parameters
  * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
  * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling ``tomek_keep`` per family
  * \param family_valid_metric_kinds     Optional length-``num_families`` per-family validation metric kinds (< 0 inherits)
@@ -11162,8 +11162,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroup(
  * \param family_early_stopping_rounds  Optional length-``num_families`` per-family ES rounds (< 0 inherits default)
  * \param family_archetype_ids          Optional length-``num_families`` archetype IDs for time-limit interleaving
  * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families (e.g. DART)
- * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (batched mode only)
- * \param family_row_params             Optional length-``num_families`` row policy parameters (batched mode only)
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (fold-member mode supports ``kAll``, ``kFoldMask`` as all rows, ``kSubsample``, ``kBootstrap``; balanced policies return an error)
+ * \param family_row_params             Optional length-``num_families`` row policy parameters
  * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
  * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling ``tomek_keep`` per family
  * \param family_valid_metric_kinds     Optional length-``num_families`` per-family validation metric kinds (< 0 inherits)
@@ -11298,8 +11298,8 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx(
  * \param family_early_stopping_rounds  Optional length-``num_families`` per-family ES rounds (< 0 inherits default)
  * \param family_archetype_ids          Optional length-``num_families`` archetype IDs for time-limit interleaving
  * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families (e.g. DART)
- * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (batched mode only)
- * \param family_row_params             Optional length-``num_families`` row policy parameters (batched mode only)
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (fold-member mode supports ``kAll``, ``kFoldMask`` as all rows, ``kSubsample``, ``kBootstrap``; balanced policies return an error)
+ * \param family_row_params             Optional length-``num_families`` row policy parameters
  * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
  * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling ``tomek_keep`` per family
  * \param family_valid_metric_kinds     Optional length-``num_families`` per-family validation metric kinds (< 0 inherits)
@@ -11436,7 +11436,7 @@ FALCATA_C_EXPORT int FLC_EnsembleTrainGroupEx2(
  * \param family_early_stopping_rounds  Optional length-``num_families`` uncapped family ES rounds (< 0 inherits)
  * \param family_archetype_ids          Optional length-``num_families`` structural archetype IDs
  * \param family_is_deferred            Optional length-``num_families`` byte flags deferring slow families
- * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints
+ * \param family_row_policies           Optional length-``num_families`` ``RowMultPolicy`` ints (fold-member mode supports ``kAll``, ``kFoldMask`` as all rows, ``kSubsample``, ``kBootstrap``; balanced policies return an error)
  * \param family_row_params             Optional length-``num_families`` row policy parameters
  * \param family_row_stochastic         Optional length-``num_families`` row policy stochasticity flags
  * \param family_apply_base_row_mult    Optional length-``num_families`` byte flags enabling Tomek mask per family

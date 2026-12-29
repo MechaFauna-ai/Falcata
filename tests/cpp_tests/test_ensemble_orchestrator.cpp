@@ -1122,11 +1122,147 @@ void VerifyTrainGroupRowPolicyBaggingSeed(bool use_cuda) {
   }
 }
 
+void VerifyMulticlassFoldMembersRowPolicies(bool use_cuda) {
+  constexpr int32_t kRows = 450;
+  constexpr int32_t kCols = 6;
+  constexpr int kFolds = 3;
+  constexpr int kClasses = 3;
+  std::vector<double> y_f64;
+  DatasetGuard ds = MakeSyntheticDataset(kRows, kCols, /*task=*/2, kClasses, &y_f64);
+  std::vector<uint8_t> fids(static_cast<size_t>(kRows));
+  for (int32_t i = 0; i < kRows; ++i) fids[static_cast<size_t>(i)] = static_cast<uint8_t>(i % kFolds);
+
+  const std::string base_params =
+      use_cuda
+          ? "objective=multiclass num_class=3 device_type=cuda verbose=-1 min_data_in_leaf=5 "
+            "cuda_plan=auto,nonquant_deterministic:on"
+          : "objective=multiclass num_class=3 device_type=cpu verbose=-1 num_threads=2 min_data_in_leaf=5";
+
+  auto run_mc = [&](int policy, double rparam, const char* fam_ov, int ens_seed) -> std::vector<double> {
+    const char* ovs[1] = {fam_ov};
+    const int32_t arch_ids[1] = {0};
+    const int rps[1] = {policy};
+    const double rps_param[1] = {rparam};
+    const int rps_stoch[1] = {1};
+    BoosterVecGuard boosters(kFolds);
+    std::vector<double> oof(static_cast<size_t>(kRows) * kClasses, 0.0);
+    const int rc = FLC_EnsembleTrainGroup(
+        ds.h, nullptr, 0, nullptr, base_params.c_str(),
+        1, ovs, nullptr, nullptr, nullptr, arch_ids, nullptr,
+        rps, rps_param, rps_stoch, nullptr, nullptr, nullptr, 0,
+        kFolds, 1, fids.data(), kRows,
+        nullptr, nullptr, 0, nullptr, 0, 0,
+        /*batch_mode=*/0, /*is_cuda=*/use_cuda ? 1 : 0, /*use_fold_members=*/1, kClasses,
+        8, 0, ens_seed, 0, /*seed_mode=*/1, 0.0, 1.0, 0, nullptr,
+        boosters.handles.data(), nullptr, nullptr,
+        oof.data(), static_cast<int64_t>(oof.size()),
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr);
+    if (rc != 0) {
+      ADD_FAILURE() << "FLC_EnsembleTrainGroup multiclass failed (rc=" << rc << "): " << FLC_GetLastError();
+      return {};
+    }
+    return oof;
+  };
+
+  auto max_diff = [](const std::vector<double>& a, const std::vector<double>& b) -> double {
+    if (a.size() != b.size() || a.empty()) {
+      ADD_FAILURE() << "OOF size mismatch: " << a.size() << " vs " << b.size();
+      return -1.0;
+    }
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+    return m;
+  };
+
+  const size_t expected_oof = static_cast<size_t>(kRows) * kClasses;
+  const auto oof_all = run_mc(static_cast<int>(Falcata::RowMultPolicy::kAll), 1.0, "num_leaves=7 learning_rate=0.1", 1);
+  ASSERT_EQ(oof_all.size(), expected_oof);
+
+  const auto oof_sub1 =
+      run_mc(static_cast<int>(Falcata::RowMultPolicy::kSubsample), 1.0, "num_leaves=7 learning_rate=0.1", 1);
+  ASSERT_EQ(oof_sub1.size(), expected_oof);
+  EXPECT_DOUBLE_EQ(max_diff(oof_all, oof_sub1), 0.0);
+
+  for (const auto& pol : std::vector<std::pair<int, double>>{
+           {static_cast<int>(Falcata::RowMultPolicy::kBootstrap), 1.0},
+           {static_cast<int>(Falcata::RowMultPolicy::kSubsample), 0.5}}) {
+    const auto oof_def = run_mc(pol.first, pol.second, "num_leaves=7 learning_rate=0.1", 1);
+    const auto oof_empty = run_mc(pol.first, pol.second, "num_leaves=7 learning_rate=0.1 bagging_seed=", 1);
+    const auto oof_s2 = run_mc(pol.first, pol.second, "num_leaves=7 learning_rate=0.1", 2);
+    const auto oof_b9 = run_mc(pol.first, pol.second, "num_leaves=7 learning_rate=0.1 bagging_seed=9", 1);
+    const auto oof_b9_alias =
+        run_mc(pol.first, pol.second, "num_leaves=7 learning_rate=0.1 bagging_fraction_seed=9", 1);
+    const auto oof_b10 = run_mc(pol.first, pol.second, "num_leaves=7 learning_rate=0.1 bagging_seed=10", 1);
+    ASSERT_EQ(oof_def.size(), expected_oof);
+    ASSERT_EQ(oof_empty.size(), expected_oof);
+    ASSERT_EQ(oof_s2.size(), expected_oof);
+    ASSERT_EQ(oof_b9.size(), expected_oof);
+    ASSERT_EQ(oof_b9_alias.size(), expected_oof);
+    ASSERT_EQ(oof_b10.size(), expected_oof);
+    EXPECT_GT(max_diff(oof_def, oof_all), 1e-3) << "policy=" << pol.first;
+    EXPECT_DOUBLE_EQ(max_diff(oof_def, oof_empty), 0.0) << "policy=" << pol.first;
+    EXPECT_GT(max_diff(oof_def, oof_s2), 1e-3) << "policy=" << pol.first;
+    EXPECT_DOUBLE_EQ(max_diff(oof_b9, oof_b9_alias), 0.0) << "policy=" << pol.first;
+    EXPECT_GT(max_diff(oof_b9, oof_b10), 1e-3) << "policy=" << pol.first;
+  }
+
+  // Unsupported RUS/ROS policies and SetRowMult-incompatible configs must fail upfront.
+  {
+    const char* ovs[1] = {"num_leaves=7"};
+    const int32_t arch_ids[1] = {0};
+    const int rus_rp[1] = {static_cast<int>(Falcata::RowMultPolicy::kBalancedRUS)};
+    const double rus_param[1] = {1.0};
+    const int rus_stoch[1] = {1};
+    BoosterVecGuard bad_boosters(kFolds);
+    std::vector<double> bad_oof(expected_oof, 0.0);
+    EXPECT_NE(FLC_EnsembleTrainGroup(
+                  ds.h, nullptr, 0, nullptr, base_params.c_str(),
+                  1, ovs, nullptr, nullptr, nullptr, arch_ids, nullptr,
+                  rus_rp, rus_param, rus_stoch, nullptr, nullptr, nullptr, 0,
+                  kFolds, 1, fids.data(), kRows,
+                  nullptr, nullptr, 0, nullptr, 0, 0,
+                  0, use_cuda ? 1 : 0, 1, kClasses,
+                  4, 0, 1, 0, 1, 0.0, 1.0, 0, nullptr,
+                  bad_boosters.handles.data(), nullptr, nullptr,
+                  bad_oof.data(), static_cast<int64_t>(bad_oof.size()),
+                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr),
+              0);
+  }
+  {
+    const char* ovs[1] = {"num_leaves=7 tree_mode=vector_leaf"};
+    const int32_t arch_ids[1] = {0};
+    const int boot_rp[1] = {static_cast<int>(Falcata::RowMultPolicy::kBootstrap)};
+    const double boot_param[1] = {1.0};
+    const int boot_stoch[1] = {1};
+    BoosterVecGuard bad_boosters(kFolds);
+    std::vector<double> bad_oof(expected_oof, 0.0);
+    EXPECT_NE(FLC_EnsembleTrainGroup(
+                  ds.h, nullptr, 0, nullptr, base_params.c_str(),
+                  1, ovs, nullptr, nullptr, nullptr, arch_ids, nullptr,
+                  boot_rp, boot_param, boot_stoch, nullptr, nullptr, nullptr, 0,
+                  kFolds, 1, fids.data(), kRows,
+                  nullptr, nullptr, 0, nullptr, 0, 0,
+                  0, use_cuda ? 1 : 0, 1, kClasses,
+                  4, 0, 1, 0, 1, 0.0, 1.0, 0, nullptr,
+                  bad_boosters.handles.data(), nullptr, nullptr,
+                  bad_oof.data(), static_cast<int64_t>(bad_oof.size()),
+                  nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr),
+              0);
+  }
+}
+
 }  // namespace
 
 TEST(EnsembleOrchestrator, RowPolicyBaggingSeedPrecedenceCPU) {
   VerifyRowPolicyBaggingSeedPrecedence(/*use_cuda=*/false);
   VerifyTrainGroupRowPolicyBaggingSeed(/*use_cuda=*/false);
+}
+
+TEST(EnsembleOrchestrator, MulticlassFoldMembersRowPoliciesCPU) {
+  VerifyMulticlassFoldMembersRowPolicies(/*use_cuda=*/false);
 }
 
 #ifdef USE_CUDA
@@ -1137,5 +1273,13 @@ TEST(EnsembleOrchestrator, RowPolicyBaggingSeedPrecedenceCUDA) {
   }
   VerifyRowPolicyBaggingSeedPrecedence(/*use_cuda=*/true);
   VerifyTrainGroupRowPolicyBaggingSeed(/*use_cuda=*/true);
+}
+
+TEST(EnsembleOrchestrator, MulticlassFoldMembersRowPoliciesCUDA) {
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    GTEST_SKIP() << "No CUDA device available";
+  }
+  VerifyMulticlassFoldMembersRowPolicies(/*use_cuda=*/true);
 }
 #endif  // USE_CUDA

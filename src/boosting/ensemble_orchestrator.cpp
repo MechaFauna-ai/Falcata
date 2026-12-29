@@ -1099,6 +1099,10 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
         sp.max_iterations = r_sp;
         sp.early_stopping_rounds = es_sp;
         sp.oof_group = static_cast<int>(pos);
+        sp.row_policy = fam.row_policy;
+        sp.row_param = fam.row_param;
+        sp.member_seed = ResolveOrchestratorMemberSeed(fam_ov_maps[static_cast<size_t>(pos)], raw_seed);
+        sp.has_member_seed = true;
         if (any_masks) {
           sp.allowed_features = fam.allowed_features.empty() ? ones_mask : fam.allowed_features;
         }
@@ -1168,6 +1172,10 @@ SingleRepeatOutput RunSingleRepeatFoldMembers(
       sp.max_iterations = r_sp;
       sp.early_stopping_rounds = es_sp;
       sp.oof_group = static_cast<int>(pos);
+      sp.row_policy = fam.row_policy;
+      sp.row_param = fam.row_param;
+      sp.member_seed = ResolveOrchestratorMemberSeed(fam_ov_maps[static_cast<size_t>(pos)], raw_seed);
+      sp.has_member_seed = true;
       if (any_masks) {
         sp.allowed_features = fam.allowed_features.empty() ? ones_mask : fam.allowed_features;
       }

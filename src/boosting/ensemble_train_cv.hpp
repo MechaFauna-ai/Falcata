@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include <Falcata/utils/row_mult.hpp>
 #include "../io/cat_ctr_transform.hpp"
 #include "gbdt.h"
 
@@ -66,6 +67,10 @@ struct FoldMemberSpec {
   int early_stopping_rounds = -1;
   int oof_group = 0;
   std::vector<uint8_t> allowed_features;
+  RowMultPolicy row_policy = RowMultPolicy::kAll;
+  double row_param = 1.0;
+  uint32_t member_seed = 0u;
+  bool has_member_seed = false;
 };
 
 /*!
@@ -246,15 +251,70 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
       Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d allowed_features length (%zu) != num_total_features (%d)",
                  m, sp.allowed_features.size(), num_total_features);
     }
+    switch (sp.row_policy) {
+      case RowMultPolicy::kAll:
+      case RowMultPolicy::kFoldMask:
+      case RowMultPolicy::kBootstrap:
+        break;
+      case RowMultPolicy::kSubsample:
+        if (!(sp.row_param > 0.0 && sp.row_param <= 1.0)) {
+          Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d Subsample fraction must be in (0, 1], got %g",
+                     m, sp.row_param);
+        }
+        break;
+      case RowMultPolicy::kBalancedRUS:
+      case RowMultPolicy::kBalancedROS:
+      case RowMultPolicy::kBalancedRUSDynamic:
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d BalancedRUS / BalancedROS row policies are not supported "
+                   "in fold-member mode", m);
+        break;
+      default:
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d invalid row_policy %d",
+                   m, static_cast<int>(sp.row_policy));
+    }
+    if (row_options != nullptr && sp.row_policy != RowMultPolicy::kAll && sp.row_policy != RowMultPolicy::kFoldMask) {
+      Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d row_policy is not supported with FoldRowOptions", m);
+    }
     auto merged_map = base_map;
     if (!sp.param_override.empty()) {
       auto ov_map = Config::Str2Map(sp.param_override.c_str());
       ParameterAlias::KeyAliasTransform(&ov_map);
       for (const auto& kv : ov_map) {
+        if (kv.first == "bagging_seed" && Common::Trim(kv.second).empty()) {
+          continue;
+        }
         merged_map[kv.first] = kv.second;
       }
     }
     member_configs[static_cast<size_t>(m)].Set(merged_map);
+    const bool active_row_policy =
+        (sp.row_policy == RowMultPolicy::kBootstrap) ||
+        (sp.row_policy == RowMultPolicy::kSubsample && sp.row_param < 1.0);
+    if (active_row_policy) {
+      const Config& mc = member_configs[static_cast<size_t>(m)];
+      if (mc.tree_mode == std::string("vector_leaf")) {
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d row_policy is not supported with tree_mode=vector_leaf", m);
+      }
+      if (mc.trees_per_gradient > 1) {
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d row_policy is not supported with trees_per_gradient > 1", m);
+      }
+      if (mc.bagging_by_query) {
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d row_policy is not supported with bagging_by_query=true", m);
+      }
+      if (mc.oob_early_stopping_window > 0) {
+        Log::Fatal(
+            "FLC_EnsembleTrainFoldMembers: member %d row_policy is not supported with oob_early_stopping_window > 0",
+            m);
+      }
+      if (mc.data_sample_strategy != std::string("bagging")) {
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d row_policy requires data_sample_strategy=bagging, got '%s'",
+                   m, mc.data_sample_strategy.c_str());
+      }
+      if (mc.feature_neutral_lambda > 0.0 || mc.pgbm_leaf_variance) {
+        Log::Fatal("FLC_EnsembleTrainFoldMembers: member %d row_policy is not supported with "
+                   "feature_neutral_lambda > 0 or pgbm_leaf_variance=true", m);
+      }
+    }
     if (use_nested_ctr) {
       const Config& mc = member_configs[static_cast<size_t>(m)];
       if (!mc.monotone_constraints.empty()) {
@@ -777,6 +837,31 @@ inline FoldMemberTrainResult TrainEnsembleFoldMembers(
         gbdt->SetAllowedFeatures(expanded);
       } else {
         gbdt->SetAllowedFeatures(sp.allowed_features);
+      }
+    }
+
+    const bool apply_row_policy =
+        (sp.row_policy == RowMultPolicy::kBootstrap) ||
+        (sp.row_policy == RowMultPolicy::kSubsample && sp.row_param < 1.0);
+    if (apply_row_policy) {
+      // Draw on original parent row indices with stream_id = 0u (matching batched CPU/CUDA trainers), then gather
+      // onto this fold's training split so held-out validation rows remain untouched. Subsample(1.0) is a true no-op.
+      const uint32_t row_seed = sp.has_member_seed ? sp.member_seed : static_cast<uint32_t>(cfg.bagging_seed);
+      std::vector<uint8_t> full_row_mult(static_cast<size_t>(num_data), 0u);
+      if (sp.row_policy == RowMultPolicy::kSubsample) {
+        FillRowMultSubsampleCPU(full_row_mult.data(), num_data, static_cast<float>(sp.row_param), row_seed, 0u);
+      } else {
+        FillRowMultBootstrapCPU(full_row_mult.data(), num_data, row_seed, 0u);
+      }
+      if (cv_member) {
+        const auto& tr = fold_train_rows[static_cast<size_t>(sp.fold_id)];
+        std::vector<uint8_t> tr_row_mult(tr.size());
+        for (size_t j = 0; j < tr.size(); ++j) {
+          tr_row_mult[j] = full_row_mult[static_cast<size_t>(tr[j])];
+        }
+        bst->SetRowMult(tr_row_mult.data(), static_cast<data_size_t>(tr_row_mult.size()));
+      } else {
+        bst->SetRowMult(full_row_mult.data(), static_cast<data_size_t>(full_row_mult.size()));
       }
     }
 
