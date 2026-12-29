@@ -1,9 +1,10 @@
 """Shared batched multi-model trainer over one binned feature matrix (CPU and CUDA)."""
 
 import ctypes
+import threading
 import weakref
-from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple, Union
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -74,6 +75,15 @@ class FitManyBinnedMatrix:
             self._finalizer()
             self._handle = None
 
+    def __reduce__(self) -> Any:
+        raise TypeError("FitManyBinnedMatrix wraps a transient native handle and cannot be pickled or copied.")
+
+    def __copy__(self) -> "FitManyBinnedMatrix":
+        raise TypeError("FitManyBinnedMatrix wraps a transient native handle and cannot be copied.")
+
+    def __deepcopy__(self, memo: Any) -> "FitManyBinnedMatrix":
+        raise TypeError("FitManyBinnedMatrix wraps a transient native handle and cannot be deep-copied.")
+
 
 @dataclass
 class FitManyResult:
@@ -87,37 +97,121 @@ class FitManyResult:
     train_predictions: Optional[np.ndarray] = None
     test_predictions: Optional[np.ndarray] = None
     peak_gpu_mb: float = 0.0
-    _model_handle: Optional[ctypes.c_void_p] = None
     _n_models: int = 0
     _n_features: int = 0
-    _finalizer: Optional[weakref.finalize] = None
+    _model_handle: Optional[ctypes.c_void_p] = field(default=None, init=False, repr=False, compare=False)
+    _finalizer: Optional[weakref.finalize] = field(default=None, init=False, repr=False, compare=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+
+    def _attach_handle(self, handle: ctypes.c_void_p) -> None:
+        with self._lock:
+            self._model_handle = handle
+            self._finalizer = weakref.finalize(self, _LIB.FLC_FitManyModelFree, handle)
 
     def predict(self, X: Any, *, raw_score: bool = False, num_threads: int = 0) -> np.ndarray:
         """Predict with retained models (requires ``keep_models=True``). Returns shape ``(n_rows, n_models)``."""
-        if self._model_handle is None:
-            raise ValueError("Models were not retained; pass keep_models=True to fit_many() to call predict().")
         arr = _to_f32_2d(X, "X")
-        if arr.shape[1] != self._n_features:
-            raise ValueError(f"Expected {self._n_features} features, got {arr.shape[1]}.")
-        n_rows = int(arr.shape[0])
-        out_tm = np.empty((self._n_models, n_rows), dtype=np.float64)
-        _safe_call(
-            _LIB.FLC_FitManyModelPredict(
-                self._model_handle,
-                arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                ctypes.c_int32(n_rows),
-                ctypes.c_int32(1 if raw_score else 0),
-                ctypes.c_int32(int(num_threads)),
-                out_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        with self._lock:
+            if self._model_handle is None:
+                raise ValueError("Models were not retained; pass keep_models=True to fit_many() to call predict().")
+            if arr.shape[1] != self._n_features:
+                raise ValueError(f"Expected {self._n_features} features, got {arr.shape[1]}.")
+            n_rows = int(arr.shape[0])
+            out_tm = np.empty((self._n_models, n_rows), dtype=np.float64)
+            _safe_call(
+                _LIB.FLC_FitManyModelPredict(
+                    self._model_handle,
+                    arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                    ctypes.c_int32(n_rows),
+                    ctypes.c_int32(1 if raw_score else 0),
+                    ctypes.c_int32(int(num_threads)),
+                    out_tm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                )
             )
-        )
         return out_tm.T.copy()
 
     def close(self) -> None:
         """Release retained native models immediately."""
-        if self._model_handle is not None and self._finalizer is not None:
-            self._finalizer()
+        with self._lock:
+            finalizer = self._finalizer
             self._model_handle = None
+            self._finalizer = None
+            if finalizer is not None:
+                finalizer()
+
+    def __getstate__(self) -> Dict[str, Any]:
+        with self._lock:
+            state = dict(self.__dict__)
+            handle = state.pop("_model_handle", None)
+            state.pop("_finalizer", None)
+            state.pop("_lock", None)
+            if handle is not None and getattr(handle, "value", None):
+                size = ctypes.c_int64(0)
+                _safe_call(
+                    _LIB.FLC_FitManyModelSaveToBuffer(
+                        handle,
+                        ctypes.c_int64(0),
+                        ctypes.byref(size),
+                        None,
+                    )
+                )
+                buf = ctypes.create_string_buffer(size.value)
+                _safe_call(
+                    _LIB.FLC_FitManyModelSaveToBuffer(
+                        handle,
+                        size,
+                        ctypes.byref(size),
+                        buf,
+                    )
+                )
+                state["_model_bytes"] = buf.raw[: size.value]
+            else:
+                state["_model_bytes"] = None
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        state = dict(state)
+        model_bytes = state.pop("_model_bytes", None)
+        state.pop("_model_handle", None)
+        state.pop("_finalizer", None)
+        state.pop("_lock", None)
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+        self._model_handle = None
+        self._finalizer = None
+        if model_bytes is not None:
+            payload = bytes(model_bytes)
+            handle = ctypes.c_void_p()
+            _safe_call(
+                _LIB.FLC_FitManyModelLoadFromBuffer(
+                    ctypes.c_char_p(payload),
+                    ctypes.c_int64(len(payload)),
+                    ctypes.byref(handle),
+                )
+            )
+            if handle.value:
+                n_models_c = ctypes.c_int32(0)
+                n_features_c = ctypes.c_int32(0)
+                try:
+                    _safe_call(
+                        _LIB.FLC_FitManyModelGetInfo(
+                            handle,
+                            ctypes.byref(n_models_c),
+                            ctypes.byref(n_features_c),
+                            None,
+                            None,
+                        )
+                    )
+                    if int(n_models_c.value) != int(self._n_models) or int(n_features_c.value) != int(self._n_features):
+                        raise ValueError(
+                            f"Serialized FitManyResult metadata mismatch: native model has "
+                            f"(n_models={n_models_c.value}, n_features={n_features_c.value}), "
+                            f"state has (n_models={self._n_models}, n_features={self._n_features})."
+                        )
+                except Exception:
+                    _LIB.FLC_FitManyModelFree(handle)
+                    raise
+                self._attach_handle(handle)
 
 
 def _encode_feature_masks(
@@ -252,6 +346,9 @@ def fit_many(
                 codes = [int(t) if isinstance(t, (int, np.integer)) else _TASK_MAP[str(t).lower()] for t in tasks]
                 if len(codes) != n_models:
                     raise ValueError(f"tasks length ({len(codes)}) must match n_models ({n_models}).")
+                for code in codes:
+                    if code not in (0, 1):
+                        raise ValueError(f"Unknown task code {code!r}; expected 0 (regression) or 1 (binary).")
                 task_arr = np.ascontiguousarray(codes, dtype=np.int32)
 
         # Seeds
@@ -438,6 +535,7 @@ def fit_many(
                 )
             )
 
+        has_handle = bool(keep_models and model_handle.value)
         res = FitManyResult(
             importances_gain=imp_gain,
             importances_gain_raw=imp_gain_raw,
@@ -447,12 +545,11 @@ def fit_many(
             train_predictions=train_tm.T.copy() if train_tm is not None else None,
             test_predictions=test_tm.T.copy() if test_tm is not None else None,
             peak_gpu_mb=float(peak_gpu_mb.value),
-            _model_handle=model_handle if keep_models else None,
             _n_models=n_models,
             _n_features=n_features,
         )
-        if keep_models and model_handle.value:
-            res._finalizer = weakref.finalize(res, _LIB.FLC_FitManyModelFree, model_handle)
+        if has_handle:
+            res._attach_handle(model_handle)
         return res
     finally:
         if owned_binned:

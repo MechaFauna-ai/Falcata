@@ -111,6 +111,9 @@
 %ignore FLC_FitManyRun;
 %ignore FLC_FitManyRunWeighted;
 %ignore FLC_FitManyModelPredict;
+%ignore FLC_FitManyModelSaveToBuffer;
+%ignore FLC_FitManyModelLoadFromBuffer;
+%ignore FLC_FitManyModelGetInfo;
 %ignore FLC_FitManyModelFree;
 %ignore FLC_FitManyExportPaths;
 %ignore FLC_GeneralizedRIT;

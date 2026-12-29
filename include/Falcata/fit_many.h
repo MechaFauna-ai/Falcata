@@ -6,8 +6,10 @@
 #ifndef FALCATA_INCLUDE_FALCATA_FIT_MANY_H_
 #define FALCATA_INCLUDE_FALCATA_FIT_MANY_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace Falcata {
@@ -162,6 +164,17 @@ void PredictFitManyModelSet(const FitManyModelSet& model_set,
                             int32_t raw_score,
                             int32_t num_threads,
                             double* out_preds);  // shape [n_models, n_rows]
+
+/*! \brief Compute the exact serialized byte length of a FitManyModelSet ("FLFM" v1 format). */
+size_t ComputeFitManyModelSetSerializedBytes(const FitManyModelSet& model_set);
+
+/*! \brief Serialize a FitManyModelSet into a binary buffer ("FLFM" v1 format). */
+void SerializeFitManyModelSet(const FitManyModelSet& model_set, std::string* out_bytes);
+
+/*! \brief Deserialize a FitManyModelSet from an "FLFM" v1 binary buffer. Corrupted buffers are refused. */
+void DeserializeFitManyModelSet(const char* buffer,
+                                size_t buffer_len,
+                                std::unique_ptr<FitManyModelSet>* out_model_set);
 
 /*! \brief CSR representation of all root-to-leaf decision paths exported from a FitManyModelSet. */
 struct FitManyExportedPaths {

@@ -1498,6 +1498,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_falb_writer_alignment.cpp
       tests/cpp_tests/test_fast_model_serialization.cpp
       tests/cpp_tests/test_find_groups.cpp
+      tests/cpp_tests/test_fit_many_serialize.cpp
       tests/cpp_tests/test_fitmany_monotone_veccat_interconst.cpp
       tests/cpp_tests/test_flat_forest.cpp
       tests/cpp_tests/test_flat_forest_f32.cpp
