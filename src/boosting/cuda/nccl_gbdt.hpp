@@ -159,9 +159,15 @@ class NCCLGBDT: public GBDT_T {
   void InitNCCLNesterovBuffers();
 
   void SyncNCCLCEGBUsedFeaturesFromModels(bool reset_existing);
-  /*! \brief the Booster's own objective takes the dispersion the GPUs' objectives trained with: the metrics and the
-   *  saved model read it from there */
-  void SyncObjectiveStateFromMaster();
+  /*! \brief negative_binomial: the Booster's objective, which has all rows, holds the dispersion and its history. The
+   *  GPUs' objectives take them before every gradient pass, and it takes back the dispersion they refined over all
+   *  GPUs' rows; the metrics and the saved model read it there */
+  void PushDispersionToRanks();
+  void PullStagedDispersion();
+  /*! \brief commit, discard, roll back or reset the round on the Booster's objective */
+  void UpdateBoosterDispersion(void (ObjectiveFunction::*hook)() const, int times = 1);
+  /*! \brief the end of a round on every GPU's objective and the Booster's: its trees stay in the model, or not */
+  void FinishObjectiveRound(bool kept);
 
   int FindFeatureViewIndex(const Dataset* ds) const;
 

@@ -3510,7 +3510,12 @@ bool GBDT::TrainOneIter(const score_t* gradients, const score_t* hessians) {
   // boosting first
   if (gradients == nullptr || hessians == nullptr) {
     // under trees_per_gradient > 1 the iterations of a batch share the gradients of its first
-    if (gradient_batch_left_ == 0 || config_->trees_per_gradient == 1) {
+    bool fresh_gradients = gradient_batch_left_ == 0 || config_->trees_per_gradient == 1;
+    if (config_->trees_per_gradient > 1 && Network::num_machines() > 1) {
+      // new labels on one machine end its batch only, and the gradients can hold sums over all machines
+      fresh_gradients = Network::GlobalSyncUpByMax(fresh_gradients ? 1 : 0) != 0;
+    }
+    if (fresh_gradients) {
       if (models_.empty()) {
         first_iter_guard.Arm();
         boost_from_average_bias_.assign(static_cast<size_t>(num_tree_per_iteration_), 0.0);

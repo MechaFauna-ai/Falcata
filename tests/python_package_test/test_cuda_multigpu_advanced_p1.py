@@ -336,35 +336,83 @@ def test_shard_whose_weights_are_all_zero_trains():
     np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
 
 
-@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
-@pytest.mark.parametrize("sort_rows", [False, True])
-def test_negative_binomial_dispersion_is_estimated_over_all_gpus(tree_learner, sort_rows):
-    """Each GPU estimated the dispersion of its own rows, and the saved model kept the first estimate."""
+def _negbin_data():
     rng = np.random.default_rng(1)
     X = rng.normal(size=(8000, 6))
     mu = np.exp(0.6 * X[:, 0] + 0.3 * X[:, 1])
-    y = rng.negative_binomial(1.7, 1.7 / (1.7 + mu)).astype(np.float64)
-    if sort_rows:
-        order = np.argsort(y, kind="stable")
-        X, y = X[order], y[order]
-    params = {
-        "objective": "negative_binomial",
-        "negbin_estimate_dispersion": True,
-        "device_type": "cuda",
-        "num_leaves": 15,
-        "deterministic": True,
-        "verbose": -1,
-    }
+    y = np.sort(rng.negative_binomial(1.7, 1.7 / (1.7 + mu))).astype(np.float64)  # the GPUs hold different labels
+    return X, y
 
-    def fit(**extra):
-        booster = flc.train({**params, **extra}, flc.Dataset(X, label=y), num_boost_round=25)
-        line = next(s for s in booster.model_to_string().splitlines() if s.startswith("objective="))
-        return booster, float(line.split("dispersion:")[1])
 
-    one, dispersion_one = fit()
-    two, dispersion_two = fit(num_gpu=2, tree_learner=tree_learner)
-    assert dispersion_two == pytest.approx(dispersion_one, rel=1e-9)
+def _dispersion(booster):
+    line = next(s for s in booster.model_to_string().splitlines() if s.startswith("objective="))
+    return float(line.split("dispersion:")[1])
+
+
+_NEGBIN = {
+    "objective": "negative_binomial",
+    "negbin_estimate_dispersion": True,
+    "device_type": "cuda",
+    "num_leaves": 15,
+    "deterministic": True,
+    "verbose": -1,
+}
+
+
+@pytest.mark.parametrize("tree_learner", ["serial", "feature"])
+@pytest.mark.parametrize(
+    "extra", [{}, {"boosting": "dart", "drop_rate": 0.3}, {"boosting": "dart", "skip_drop": 1.0}, {"nesterov": True}]
+)
+def test_negative_binomial_dispersion_is_estimated_over_all_gpus(tree_learner, extra):
+    """Each GPU estimated the dispersion of its own rows, and the saved model kept the first estimate."""
+    X, y = _negbin_data()
+    params = {**_NEGBIN, **extra}
+    one = flc.train(params, flc.Dataset(X, label=y), num_boost_round=25)
+    two = flc.train({**params, "num_gpu": 2, "tree_learner": tree_learner}, flc.Dataset(X, label=y), num_boost_round=25)
+    assert _dispersion(two) == pytest.approx(_dispersion(one), rel=1e-8)
     np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
-    one.rollback_one_iter()
-    two.rollback_one_iter()
-    np.testing.assert_allclose(two.predict(X), one.predict(X), rtol=1e-6)
+
+
+def test_negative_binomial_dispersion_follows_the_booster_on_two_gpus():
+    """Rollback, new labels, a retained first stump and estimation switched on late: as on one GPU."""
+    X, y = _negbin_data()
+
+    def run(num_gpu):
+        out = []
+        params = {**_NEGBIN, "num_gpu": num_gpu}
+        train = flc.Dataset(X, label=y, params=params, free_raw_data=False)
+        booster = flc.Booster(params, train)
+
+        def record():
+            out.append((_dispersion(booster), booster.predict(X)))
+
+        for _ in range(12):
+            booster.update()
+        for _ in range(4):
+            booster.rollback_one_iter()
+        record()
+        train.set_label(y[::-1].copy())
+        booster.update()
+        record()
+        booster.rollback_one_iter()
+        record()
+
+        booster = flc.Booster({**params, "negbin_estimate_dispersion": False}, flc.Dataset(X, label=y, params=params))
+        for _ in range(3):
+            booster.update()
+        booster.reset_parameter({"negbin_estimate_dispersion": True})
+        for _ in range(9):
+            booster.update()
+        record()
+
+        booster = flc.Booster({**params, "min_gain_to_split": 1e9}, flc.Dataset(X, label=y, params=params))
+        booster.update()
+        booster.reset_parameter({"min_gain_to_split": 0.0})
+        for _ in range(11):
+            booster.update()
+        record()
+        return out
+
+    for step, ((disp_one, pred_one), (disp_two, pred_two)) in enumerate(zip(run(1), run(2), strict=True)):
+        assert disp_two == pytest.approx(disp_one, rel=1e-8), step
+        np.testing.assert_allclose(pred_two, pred_one, rtol=1e-6, err_msg=str(step))

@@ -30,7 +30,10 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
 - **Models change:** `objective=negative_binomial` with `negbin_estimate_dispersion=true` on several GPUs or machines:
   each of them estimated the dispersion from its own rows and trained on a different loss, with predictions up to
   34% away from one GPU's in a test on 8,000 rows. The estimate now uses all rows. The saved model and the metrics on
-  several GPUs also use the refined dispersion instead of the first estimate.
+  several GPUs also use the refined dispersion instead of the first estimate, and `boosting=dart` on several GPUs
+  refines it at all.
+- **Models change:** `poisson`, `gamma`, `tweedie` and `negative_binomial` with an `offset` or `exposure` on several
+  machines started from the average of the machines' own starting scores instead of the score of all rows.
 - **Models change:** when two leaves have exactly the same gain, leaf-wise growth on CUDA splits the one with the lower
   index first, as the CPU does. It could take the other one, which changes the tree if `num_leaves` is reached first.
 - Fixed: CUDA training with more than 4,096 leaves could stop with "a device level left the gated regime", depending on

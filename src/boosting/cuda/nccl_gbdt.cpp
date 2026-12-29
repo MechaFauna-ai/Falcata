@@ -276,7 +276,20 @@ NCCLGBDT<GBDT_T>::ScopedNCCLFeatureViewGuard::~ScopedNCCLFeatureViewGuard() {
 }
 
 template <typename GBDT_T>
-void NCCLGBDT<GBDT_T>::SyncObjectiveStateFromMaster() {
+void NCCLGBDT<GBDT_T>::PushDispersionToRanks() {
+  if (this->objective_function_ == nullptr || !(this->objective_function_->GetNegBinDispersion() > 0.0)) {
+    return;
+  }
+  const ObjectiveFunction* booster_objective = this->objective_function_;
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [booster_objective](NCCLGBDTComponent* thread_data) {
+        thread_data->objective_function()->TransferStateFrom(booster_objective);
+      });
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::PullStagedDispersion() {
   if (this->objective_function_ == nullptr || !(this->objective_function_->GetNegBinDispersion() > 0.0)) {
     return;
   }
@@ -286,6 +299,29 @@ void NCCLGBDT<GBDT_T>::SyncObjectiveStateFromMaster() {
       [booster_objective](NCCLGBDTComponent* thread_data) {
         booster_objective->TransferStateFrom(thread_data->objective_function());
       });
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::UpdateBoosterDispersion(void (ObjectiveFunction::*hook)() const, const int times) {
+  if (this->objective_function_ == nullptr || !(this->objective_function_->GetNegBinDispersion() > 0.0)) {
+    return;
+  }
+  for (int i = 0; i < times; ++i) {
+    (this->objective_function_->*hook)();
+  }
+}
+
+template <typename GBDT_T>
+void NCCLGBDT<GBDT_T>::FinishObjectiveRound(const bool kept) {
+  const auto hook = kept ? &ObjectiveFunction::OnCommitIter : &ObjectiveFunction::OnDiscardIter;
+  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
+      nccl_gbdt_components_,
+      [hook](NCCLGBDTComponent* thread_data) {
+        if (thread_data->objective_function() != nullptr) {
+          (thread_data->objective_function()->*hook)();
+        }
+      });
+  UpdateBoosterDispersion(hook);
 }
 
 template <typename GBDT_T>
@@ -578,7 +614,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
           thread_data->objective_function()->OnResetState();
         }
       });
-  SyncObjectiveStateFromMaster();
+  UpdateBoosterDispersion(&ObjectiveFunction::OnResetState);
 
   if (this->linear_tree_) {
     int max_leaves = this->config_->num_leaves;
@@ -766,7 +802,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
               thread_data->objective_function()->OnResetState();
             }
           });
-      SyncObjectiveStateFromMaster();
+      UpdateBoosterDispersion(&ObjectiveFunction::OnResetState);
       if (GBDT::IsForestMemberKind(kind)) {
         const bool member_breiman =
             (kind == GBDT::MergedMemberKind::kForestBreiman) && this->num_tree_per_iteration_ == 1 &&
@@ -987,7 +1023,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                   thread_data->objective_function()->OnCommitIter();
                 }
               });
-          SyncObjectiveStateFromMaster();
+          UpdateBoosterDispersion(&ObjectiveFunction::OnCommitIter);
         }
       }
       span_start = span_end;
@@ -1112,7 +1148,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
             thread_data->objective_function()->OnCommitIter();
           }
         });
-    SyncObjectiveStateFromMaster();
+    UpdateBoosterDispersion(&ObjectiveFunction::OnCommitIter);
   }
   }
   if (this->num_init_iteration_ > 0) {
@@ -1511,7 +1547,7 @@ void NCCLGBDT<GBDT_T>::RollbackOneIter() {
           thread_data->objective_function()->OnRollbackIter();
         }
       });
-  SyncObjectiveStateFromMaster();
+  UpdateBoosterDispersion(&ObjectiveFunction::OnRollbackIter);
   this->SyncQuantRidgeAfterShrink();
   this->InvalidateFlatForest();
 }
@@ -1944,7 +1980,7 @@ void NCCLGBDT<GBDT_T>::RollbackToIteration(int target_iteration) {
           }
         }
       });
-  SyncObjectiveStateFromMaster();
+  UpdateBoosterDispersion(&ObjectiveFunction::OnRollbackIter, pop_iters);
   this->RollbackOOBEarlyStopping();
   this->InvalidateFlatForest();
 }
@@ -3251,7 +3287,9 @@ void NCCLGBDT<GBDT_T>::Boosting() {
   if (this->objective_function_ == nullptr) {
     Log::Fatal("No object function provided");
   }
+  PushDispersionToRanks();
   nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(&nccl_gbdt_components_, BoostingThread);
+  PullStagedDispersion();
 }
 
 template <>
@@ -3274,6 +3312,7 @@ void NCCLGBDT<RF>::Boosting() {
   const std::vector<double> init_scores = this->init_scores_;
   const bool need_keep_init = this->objective_function_->IsRenewTreeOutput();
   const bool has_rm = nccl_has_row_mult_;
+  PushDispersionToRanks();
   nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(
       &nccl_gbdt_components_,
       [num_outputs, init_scores, need_keep_init, has_rm](NCCLGBDTComponent* thread_data) {
@@ -3302,6 +3341,7 @@ void NCCLGBDT<RF>::Boosting() {
         }
         SynchronizeCUDADevice(__FILE__, __LINE__);
       });
+  PullStagedDispersion();
 }
 
 template <typename GBDT_T>
@@ -3625,7 +3665,9 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
     const bool need_fresh_grad = (this->config_->trees_per_gradient <= 1) || (nccl_grad_batch_remaining_ <= 0);
     if (need_fresh_grad) {
       if (use_nesterov) {
+        PushDispersionToRanks();
         nccl_topology_->DispatchPerDevice<NCCLGBDTComponent>(&nccl_gbdt_components_, BoostingLookaheadThread);
+        PullStagedDispersion();
       } else {
         Boosting();
       }
@@ -3801,7 +3843,8 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
   if (!should_continue) {
     nccl_grad_batch_remaining_ = 0;
     this->WarnNoSplit();
-    if (this->models_.size() > static_cast<size_t>(this->num_tree_per_iteration_)) {
+    const bool round_kept = this->models_.size() <= static_cast<size_t>(this->num_tree_per_iteration_);
+    if (!round_kept) {
       for (int cur_tree_id = 0; cur_tree_id < this->num_tree_per_iteration_; ++cur_tree_id) {
         this->PopModelTree();
       }
@@ -3829,13 +3872,8 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
       this->iter_birth_views_.push_back(birth_view);
       ++this->iter_;
     }
-    nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
-        nccl_gbdt_components_,
-        [](NCCLGBDTComponent* thread_data) {
-          if (thread_data->objective_function() != nullptr) {
-            thread_data->objective_function()->OnDiscardIter();
-          }
-        });
+    // (the first round's constant trees stay in the model: a round like any other)
+    FinishObjectiveRound(round_kept);
     nccl_first_iter_guard.Dismiss();
     return true;
   }
@@ -3898,14 +3936,7 @@ bool NCCLGBDT<GBDT_T>::TrainOneIter(const score_t* gradients, const score_t* hes
 
   this->shrink_factors_.push_back(applied_shrink_factor);
   this->iter_birth_views_.push_back(birth_view);
-  nccl_topology_->RunPerDevice<NCCLGBDTComponent, void>(
-      nccl_gbdt_components_,
-      [](NCCLGBDTComponent* thread_data) {
-        if (thread_data->objective_function() != nullptr) {
-          thread_data->objective_function()->OnCommitIter();
-        }
-      });
-  SyncObjectiveStateFromMaster();
+  FinishObjectiveRound(/*kept=*/true);
   ++this->iter_;
   nccl_first_iter_guard.Dismiss();
   return false;
@@ -4394,7 +4425,8 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
     // Undo drop so previously dropped trees keep their positive weights & scores.
     ShrinkAndAddDroppedDART(-1.0, true);
     this->drop_index_.clear();
-    if (this->models_.size() > static_cast<size_t>(this->num_tree_per_iteration_)) {
+    const bool round_kept = this->models_.size() <= static_cast<size_t>(this->num_tree_per_iteration_);
+    if (!round_kept) {
       for (int cur_tree_id = 0; cur_tree_id < this->num_tree_per_iteration_; ++cur_tree_id) {
         this->PopModelTree();
       }
@@ -4421,6 +4453,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
         this->dart_norm_history_.push_back(std::move(step));
       }
     }
+    FinishObjectiveRound(round_kept);
     this->is_update_score_cur_iter_ = false;
     this->has_pending_drop_ = false;
     nccl_first_iter_guard.Dismiss();
@@ -4475,6 +4508,7 @@ bool NCCLGBDT<DART>::TrainOneIter(const score_t* gradients, const score_t* hessi
   }
   this->iter_birth_views_.push_back(birth_view);
   ++this->iter_;
+  FinishObjectiveRound(/*kept=*/true);
   this->is_update_score_cur_iter_ = false;
   this->has_pending_drop_ = false;
   nccl_first_iter_guard.Dismiss();
