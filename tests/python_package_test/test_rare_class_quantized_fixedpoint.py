@@ -60,9 +60,11 @@ def _base_params(device: str):
     }
 
 
-def _max_abs_tree_leaf(booster: flc.Booster, skip_tree0: bool = True) -> float:
+def _max_abs_tree_leaf(booster: flc.Booster, skip_tree0: bool = True, start_tree: int | None = None) -> float:
     trees = booster.dump_model()["tree_info"]
-    if skip_tree0:
+    if start_tree is not None:
+        trees = trees[start_tree:]
+    elif skip_tree0:
         trees = trees[1:]
     worst = 0.0
     for tree in trees:
@@ -964,15 +966,14 @@ def test_rare_binary_reset_max_delta_step_transitions(device: str):
         p = {**base} if init_cap is None else {**base, "max_delta_step": init_cap}
         ds = flc.Dataset(X_tr, label=y_tr, params=p).construct()
         b = flc.Booster(p, ds)
-        for _ in range(5):
-            b.update()
+        b.update()
         if reset_cap is not None:
             b.reset_parameter({"max_delta_step": reset_cap})
-        for _ in range(10):
+        for _ in range(2):
             b.update()
         if restore_cap is not None:
             b.reset_parameter({"max_delta_step": restore_cap})
-        for _ in range(10):
+        for _ in range(20):
             b.update()
         return b
 
@@ -983,26 +984,28 @@ def test_rare_binary_reset_max_delta_step_transitions(device: str):
     assert _model_trees(b_auto) == _model_trees(b_exp)
     assert _model_trees(b_stay_zero) == _model_trees(b_exp_stay_zero)
     assert _model_trees(b_auto) != _model_trees(b_stay_zero)
+    assert _max_abs_tree_leaf(b_auto, start_tree=3) <= 1.0 + 1e-9
+    assert _max_abs_tree_leaf(b_stay_zero, start_tree=3) > 10.0
 
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_REQUIRES_CUDA)])
 def test_rare_binary_row_mult_switches_auto_step_limit(device: str):
     """Masking rows with row_mult so active positives drop to <=10% must enable the auto step cap."""
-    X_r, y_r, _, _ = _make_rare_binary(seed=240, pos_fraction=0.001, n_train=9600, n_test=100)
-    n_extra = 2000
+    X_r, y_r, _, _ = _make_rare_binary(seed=241, pos_fraction=0.001, n_train=9600, n_test=100)
+    n_extra = 1200
     rng = np.random.default_rng(341)
     X_extra = rng.standard_normal((n_extra, X_r.shape[1])).astype(np.float32)
     y_extra = np.ones(n_extra, dtype=np.float32)
     X = np.concatenate([X_r, X_extra], axis=0)
     y = np.concatenate([y_r, y_extra], axis=0)
     mask = np.ones(len(y), dtype=np.uint8)
-    mask[len(y_r) :] = 0  # flips active positive rate from ~17% (balanced) to ~0.1% (rare)
+    mask[len(y_r) :] = 0  # flips active positive rate from ~11.2% (balanced) to ~0.1% (rare)
     base = {
         **_base_params(device),
         "num_leaves": 1023,
         "max_depth": 10,
         "min_data_in_leaf": 1,
-        "learning_rate": 0.1,
+        "learning_rate": 0.5,
         "quant_mode": "fixedpoint",
     }
 
@@ -1018,7 +1021,7 @@ def test_rare_binary_row_mult_switches_auto_step_limit(device: str):
     b_exp = flc.Booster(p_exp, ds_exp)
     b_exp.update()
     b_exp.set_row_mult(mask)
-    b_exp.reset_parameter({"quant_bins": 256, "quant_train_renew_leaf": True, "max_delta_step": 10.0})
+    b_exp.reset_parameter({"quant_bins": 256, "quant_train_renew_leaf": True, "max_delta_step": 2.0})
     for _ in range(25):
         b_exp.update()
 
@@ -1033,6 +1036,7 @@ def test_rare_binary_row_mult_switches_auto_step_limit(device: str):
     assert _model_trees(b_auto) == _model_trees(b_exp)
     assert _model_trees(b_auto) != _model_trees(b_nocap)
     assert _max_abs_tree_leaf(b_auto) <= 1.0 + 1e-9
+    assert _max_abs_tree_leaf(b_nocap) > 2.0
 
 
 @_REQUIRES_CUDA
