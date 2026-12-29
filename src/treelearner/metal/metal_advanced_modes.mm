@@ -2567,11 +2567,8 @@ void MetalAdvancedModes::FitLinearLeaves(Tree* tree,
 
     if (total_nonzero < num_feat + 1) {
       if (is_refit) {
-        const double old_const = tree->LeafConst(leaf_num);
-        tree->SetLeafConst(
-            leaf_num, decay_rate * old_const + (1.0 - decay_rate) * tree->LeafOutput(leaf_num) * shrinkage);
-        tree->SetLeafCoeffs(leaf_num, std::vector<double>(static_cast<size_t>(num_feat), 0.0));
-        tree->SetLeafFeaturesInner(leaf_num, leaf_features[static_cast<size_t>(leaf_num)]);
+        LinearLeafSolver::StoreRefitConstant(
+            tree, leaf_num, leaf_features[static_cast<size_t>(leaf_num)], train_data, decay_rate, shrinkage);
       } else {
         tree->SetLeafConst(leaf_num, tree->LeafOutput(leaf_num));
       }
