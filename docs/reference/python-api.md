@@ -586,6 +586,8 @@ ctr.save(path)                # or ctr.to_string()
 ctr = falcata.CatCTRPool.load(path)  # or falcata.CatCTRPool.from_string(text)
 ```
 
+`transform` also takes `device="cpu"`, `"cuda"`, `"metal"` or `"auto"`, and `gpu_device_id`. By default a pool fitted with `device="cuda"` transforms on the CPU, so that it also works on a machine without a GPU; pass `device="cuda"` to use the GPU. `"auto"` chooses between CPU and Metal. On an RTX 5090, CUDA was faster than a 24-thread CPU from about 100,000 rows.
+
 Embed directly inside a `Booster` via `booster.set_cat_ctr_pool(ctr)`. See [CatBoost-Style Categorical CTR Pools](../guides/advanced-features.md#catboost-style-categorical-ctr-pools-catctrpool).
 
 ### `falcata.FeaturePool`
@@ -620,6 +622,8 @@ if fp.is_fitted_:
     fp.save(path)             # or fp.to_string()
     fp = falcata.FeaturePool.load(path)  # or falcata.FeaturePool.from_string(text)
 ```
+
+`transform` also takes `device="cpu"`, `"cuda"`, `"metal"` or `"auto"`, and `gpu_device_id`. By default a pool fitted with `device="cuda"` transforms on the CPU, so that it also works on a machine without a GPU; pass `device="cuda"` to use the GPU. `"auto"` chooses between CPU and Metal. On an RTX 5090, CUDA was about as fast as a 24-thread CPU for large tables, and slower for small ones.
 
 Embed directly inside a `Booster` via `booster.set_feature_pool(fp)` (when `fp.is_fitted_` is `True`). See [Native Feature Engineering Pool](../guides/advanced-features.md#native-feature-engineering-pool-featurepool-and-multi-scale-rff-kernel-rffkernelmodel).
 

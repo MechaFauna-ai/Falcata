@@ -9,6 +9,7 @@
 #include <Falcata/c_api.h>
 #include <Falcata/cuda/cuda_utils.hu>
 #include <Falcata/feature_pool.h>
+#include <Falcata/utils/openmp_wrapper.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "../../src/io/cuda/cuda_feature_pool_device.hpp"
+#include "../../src/io/cuda/cuda_pool_transform.hpp"
 #include "../../src/io/feature_pool_transform.hpp"
 
 namespace {
@@ -225,5 +227,39 @@ TEST(CUDAFeaturePoolTransform, DirectMatrixParityAllBlocksRanksAndLayouts) {
 }
 
 }  // namespace
+
+// An error while the stream of a worker is created must not leak into the next call.
+TEST(CUDAFeaturePoolTransform, HostTransformRecoversFromFailedSetup) {
+  if (!HasUsableCUDADevice()) {
+    GTEST_SKIP() << "No usable CUDA device";
+  }
+  const int max_workers = std::min(2, OMP_NUM_THREADS());
+  const EmbeddedFeaturePool pool = BuildFullFeaturePool(4);
+  const int64_t nrow = 60000;  // several chunks, so several workers
+  const int32_t ncol = pool.num_input_features;
+  std::vector<double> data(static_cast<size_t>(nrow) * static_cast<size_t>(ncol));
+  std::mt19937_64 rng(7);
+  std::normal_distribution<double> dist;
+  for (double& value : data) value = dist(rng);
+  const int64_t out_len = nrow * pool.num_generated_features;
+  std::vector<double> expected(static_cast<size_t>(out_len));
+  TransformFeaturePoolCPU(pool, data.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1, 0, C_API_DTYPE_FLOAT64,
+                          expected.data(), out_len, 0);
+  for (int fail_at = 1; fail_at <= max_workers; ++fail_at) {  // the stream of the first and of the second worker
+    std::vector<double> actual(static_cast<size_t>(out_len));
+    const auto transform = [&]() {
+      Falcata::TransformFeaturePoolCUDA(pool, data.data(), C_API_DTYPE_FLOAT64, nrow, ncol, 1, 0, C_API_DTYPE_FLOAT64,
+                                        actual.data(), out_len, 2, 0);
+    };
+    Falcata::CUDACreateFailCountdown().store(fail_at);
+    EXPECT_ANY_THROW(transform()) << fail_at;
+    EXPECT_EQ(Falcata::CUDACreateFailCountdown().load(), 0);
+    Falcata::CUDACreateFailCountdown().store(0);
+    ASSERT_NO_THROW(transform());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      ASSERT_NEAR(actual[i], expected[i], 1e-9 * (1.0 + std::fabs(expected[i]))) << i;
+    }
+  }
+}
 
 #endif  // USE_CUDA
