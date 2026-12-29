@@ -784,7 +784,7 @@ void BitonicArgSortItemsGlobal(
   data_size_t* out_indices,
   cudaStream_t stream = nullptr);
 
-template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool STABLE = false>
 void BitonicArgSortGlobal(const VAL_T* values, INDEX_T* indices, const size_t len);
 
 template <typename VAL_T, typename REDUCE_T>
@@ -1690,7 +1690,13 @@ __device__ VAL_T PercentileDevice(const VAL_T* values,
                                   REDUCE_WEIGHT_T* weights_prefix_sum,
                                   const double alpha,
                                   const INDEX_T len) {
-  if (len <= 1) {
+  if (len <= 0) {
+    return static_cast<VAL_T>(0);
+  }
+  if (len == 1) {
+    if constexpr (USE_WEIGHT) {
+      return (weights[0] > static_cast<WEIGHT_T>(0)) ? values[0] : static_cast<VAL_T>(0);
+    }
     return values[0];
   }
   if constexpr (!USE_WEIGHT) {
@@ -1735,7 +1741,7 @@ __device__ VAL_T PercentileDevice(const VAL_T* values,
       return static_cast<VAL_T>(v1 - (v1 - v2) * bias);
     }
   } else {
-    BitonicArgSortDevice<VAL_T, INDEX_T, ASCENDING, BITONIC_SORT_NUM_ELEMENTS / 4, 9>(values, indices, len);
+    BitonicArgSortDevice<VAL_T, INDEX_T, ASCENDING, BITONIC_SORT_NUM_ELEMENTS / 4, 9, /*STABLE=*/true>(values, indices, len);
     ShuffleSortedPrefixSumDevice<WEIGHT_T, REDUCE_WEIGHT_T, INDEX_T>(weights, indices, weights_prefix_sum, len);
     // see PercentileGlobalKernel: ascending sort, so the CPU threshold applies
     const REDUCE_WEIGHT_T threshold = weights_prefix_sum[len - 1] * alpha;
@@ -1815,6 +1821,123 @@ __global__ void PercentileSingleBlockRadixKernel(const VAL_T* values,
   }
 }
 
+template <typename WEIGHT_T, typename INDEX_T>
+__global__ void CountPositiveWeightTilesKernel(const WEIGHT_T* __restrict__ weights,
+                                               const INDEX_T len,
+                                               const int num_blocks,
+                                               INDEX_T* __restrict__ block_counts) {
+  constexpr int kThreads = 256;
+  __shared__ INDEX_T s_warp[kThreads / 32];
+  const int b = static_cast<int>(blockIdx.x);
+  const int64_t tile_start = (static_cast<int64_t>(b) * static_cast<int64_t>(len)) / num_blocks;
+  const int64_t tile_end = (static_cast<int64_t>(b + 1) * static_cast<int64_t>(len)) / num_blocks;
+  INDEX_T local_cnt = 0;
+  for (int64_t idx = tile_start + static_cast<int64_t>(threadIdx.x); idx < tile_end; idx += kThreads) {
+    if (weights[static_cast<INDEX_T>(idx)] > static_cast<WEIGHT_T>(0)) {
+      ++local_cnt;
+    }
+  }
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  #pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    local_cnt += __shfl_down_sync(0xffffffffu, local_cnt, off);
+  }
+  if (lane == 0) {
+    s_warp[warp] = local_cnt;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    constexpr int kWarps = kThreads / 32;
+    INDEX_T v = (lane < kWarps) ? s_warp[lane] : 0;
+    #pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      v += __shfl_down_sync(0xffffffffu, v, off);
+    }
+    if (lane == 0) {
+      block_counts[b] = v;
+    }
+  }
+}
+
+template <typename INDEX_T>
+__global__ void ScanPositiveWeightTilesKernel(const INDEX_T* __restrict__ block_counts,
+                                              const int num_blocks,
+                                              INDEX_T* __restrict__ block_offsets) {
+  if (blockIdx.x == 0u && threadIdx.x == 0u) {
+    INDEX_T running = 0;
+    for (int b = 0; b < num_blocks; ++b) {
+      block_offsets[b] = running;
+      running += block_counts[b];
+    }
+    block_offsets[num_blocks] = running;
+  }
+}
+
+template <typename VAL_T, typename WEIGHT_T, typename INDEX_T>
+__global__ void CompactPositiveWeightTilesKernel(const VAL_T* __restrict__ values,
+                                                 const WEIGHT_T* __restrict__ weights,
+                                                 const INDEX_T len,
+                                                 const int num_blocks,
+                                                 const INDEX_T* __restrict__ block_offsets,
+                                                 VAL_T* __restrict__ out_values,
+                                                 WEIGHT_T* __restrict__ out_weights) {
+  constexpr int kThreads = 256;
+  static_assert(kThreads <= 1024, "Warp counts must fit inside one warp.");
+  __shared__ INDEX_T s_warp_cnt[kThreads / 32];
+  __shared__ INDEX_T s_chunk_total;
+  const int b = static_cast<int>(blockIdx.x);
+  const int64_t tile_start = (static_cast<int64_t>(b) * static_cast<int64_t>(len)) / num_blocks;
+  const int64_t tile_end = (static_cast<int64_t>(b + 1) * static_cast<int64_t>(len)) / num_blocks;
+  const int lane = static_cast<int>(threadIdx.x & 31u);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  INDEX_T write_base = block_offsets[b];
+  for (int64_t chunk_start = tile_start; chunk_start < tile_end; chunk_start += kThreads) {
+    const int64_t idx = chunk_start + static_cast<int64_t>(threadIdx.x);
+    bool keep = false;
+    VAL_T val = static_cast<VAL_T>(0);
+    WEIGHT_T w = static_cast<WEIGHT_T>(0);
+    if (idx < tile_end) {
+      w = weights[static_cast<INDEX_T>(idx)];
+      if (w > static_cast<WEIGHT_T>(0)) {
+        keep = true;
+        val = values[static_cast<INDEX_T>(idx)];
+      }
+    }
+    const unsigned int ballot = __ballot_sync(0xffffffffu, keep);
+    const INDEX_T lane_off = static_cast<INDEX_T>(__popc(ballot & ((1u << lane) - 1u)));
+    if (lane == 0) {
+      s_warp_cnt[warp] = static_cast<INDEX_T>(__popc(ballot));
+    }
+    __syncthreads();
+    if (warp == 0) {
+      INDEX_T v = (lane < (kThreads / 32)) ? s_warp_cnt[lane] : 0;
+      #pragma unroll
+      for (int off = 1; off < (kThreads / 32); off <<= 1) {
+        const INDEX_T prev = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) {
+          v += prev;
+        }
+      }
+      if (lane < (kThreads / 32)) {
+        s_warp_cnt[lane] = v;
+      }
+      if (lane == (kThreads / 32) - 1) {
+        s_chunk_total = v;
+      }
+    }
+    __syncthreads();
+    if (keep) {
+      const INDEX_T warp_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+      const INDEX_T dst = write_base + warp_off + lane_off;
+      out_values[dst] = val;
+      out_weights[dst] = w;
+    }
+    write_base += s_chunk_total;
+    __syncthreads();
+  }
+}
+
 }  // namespace detail
 
 template <typename VAL_T, typename INDEX_T, typename WEIGHT_T, typename WEIGHT_REDUCE_T, bool ASCENDING, bool USE_WEIGHT>
@@ -1825,9 +1948,58 @@ void PercentileGlobal(const VAL_T* values,
                       WEIGHT_REDUCE_T* weights_prefix_sum_buffer,
                       const double alpha,
                       const INDEX_T len,
-                      VAL_T* cuda_out_value) {
-  if (len <= 1) {
-    CopyFromCUDADeviceToCUDADevice<VAL_T>(cuda_out_value, values, 1, __FILE__, __LINE__);
+                      VAL_T* cuda_out_value,
+                      VAL_T* compact_values_buf = nullptr,
+                      WEIGHT_T* compact_weights_buf = nullptr) {
+  if (len <= 0) {
+    SetCUDAMemory<VAL_T>(cuda_out_value, 0, 1, __FILE__, __LINE__);
+    return;
+  }
+  const VAL_T* eff_values = values;
+  const WEIGHT_T* eff_weights = weights;
+  INDEX_T eff_len = len;
+  CUDAVector<VAL_T> compact_values;
+  CUDAVector<WEIGHT_T> compact_weights;
+  if constexpr (USE_WEIGHT) {
+    // Deterministically compact strictly positive-weight rows before sorting so zero-weight rows
+    // never influence weighted CDF interpolation or stable tie-break order (matching CPU WeightedPercentileFun).
+    constexpr int kThreads = 256;
+    const int num_blocks = std::min(1024, std::max(1, CUDABlockCount(static_cast<int64_t>(len), kThreads)));
+    CUDAVector<INDEX_T> block_counts(static_cast<size_t>(num_blocks));
+    CUDAVector<INDEX_T> block_offsets(static_cast<size_t>(num_blocks) + 1u);
+    detail::CountPositiveWeightTilesKernel<WEIGHT_T, INDEX_T><<<num_blocks, kThreads>>>(
+        weights, len, num_blocks, block_counts.RawData());
+    detail::ScanPositiveWeightTilesKernel<INDEX_T><<<1, 1>>>(
+        block_counts.RawDataReadOnly(), num_blocks, block_offsets.RawData());
+    CUDASUCCESS_OR_FATAL(cudaGetLastError());
+    INDEX_T active_len = 0;
+    CopyFromCUDADeviceToHost<INDEX_T>(&active_len, block_offsets.RawDataReadOnly() + num_blocks, 1, __FILE__, __LINE__);
+    if (active_len <= 0) {
+      SetCUDAMemory<VAL_T>(cuda_out_value, 0, 1, __FILE__, __LINE__);
+      return;
+    }
+    if (active_len < len) {
+      VAL_T* out_vals = compact_values_buf;
+      if (out_vals == nullptr) {
+        compact_values.Resize(static_cast<size_t>(active_len));
+        out_vals = compact_values.RawData();
+      }
+      WEIGHT_T* out_ws = compact_weights_buf;
+      if (out_ws == nullptr) {
+        compact_weights.Resize(static_cast<size_t>(active_len));
+        out_ws = compact_weights.RawData();
+      }
+      detail::CompactPositiveWeightTilesKernel<VAL_T, WEIGHT_T, INDEX_T><<<num_blocks, kThreads>>>(
+          values, weights, len, num_blocks, block_offsets.RawDataReadOnly(),
+          out_vals, out_ws);
+      CUDASUCCESS_OR_FATAL(cudaGetLastError());
+      eff_values = out_vals;
+      eff_weights = out_ws;
+      eff_len = active_len;
+    }
+  }
+  if (eff_len == 1) {
+    CopyFromCUDADeviceToCUDADevice<VAL_T>(cuda_out_value, eff_values, 1, __FILE__, __LINE__);
     return;
   }
   if constexpr (!USE_WEIGHT && detail::RadixKeyTraits<VAL_T>::kSupported) {
@@ -1835,9 +2007,9 @@ void PercentileGlobal(const VAL_T* values,
     using KeyT = typename Traits::KeyT;
     using StateT = detail::RadixGlobalState<KeyT>;
     constexpr INDEX_T kSingleBlockLimit = 4096;
-    if (len <= kSingleBlockLimit && indices != nullptr) {
+    if (eff_len <= kSingleBlockLimit && indices != nullptr) {
       detail::PercentileSingleBlockRadixKernel<VAL_T, INDEX_T, ASCENDING><<<1, BITONIC_SORT_NUM_ELEMENTS / 2>>>(
-        values, alpha, len, cuda_out_value, indices);
+        eff_values, alpha, eff_len, cuda_out_value, indices);
       INDEX_T host_fallback = 0;
       CopyFromCUDADeviceToHost<INDEX_T>(&host_fallback, indices, 1, __FILE__, __LINE__);
       if (host_fallback == 0) {
@@ -1845,20 +2017,20 @@ void PercentileGlobal(const VAL_T* values,
       }
       // NaN, non-finite float_pos, or mixed -0/+0: fall back to BitonicArgSortGlobal + PercentileGlobalKernel.
     } else if (indices != nullptr &&
-               static_cast<uint64_t>(len) <= 0x7FFFFFFFULL &&
-               static_cast<size_t>(len) * sizeof(INDEX_T) >= sizeof(StateT) + alignof(StateT)) {
+               static_cast<uint64_t>(eff_len) <= 0x7FFFFFFFULL &&
+               static_cast<size_t>(eff_len) * sizeof(INDEX_T) >= sizeof(StateT) + alignof(StateT)) {
       const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(indices);
       const uintptr_t aligned_addr = (raw_addr + alignof(StateT) - 1) & ~(alignof(StateT) - 1);
       StateT* state = reinterpret_cast<StateT*>(aligned_addr);
       constexpr int kBlockSize = 256;
-      const int num_blocks = std::min(CUDABlockCount(static_cast<int64_t>(len), kBlockSize), 512);
-      detail::RadixGlobalInitKernel<VAL_T, INDEX_T, ASCENDING><<<1, 256>>>(state, alpha, len);
+      const int num_blocks = std::min(CUDABlockCount(static_cast<int64_t>(eff_len), kBlockSize), 512);
+      detail::RadixGlobalInitKernel<VAL_T, INDEX_T, ASCENDING><<<1, 256>>>(state, alpha, eff_len);
       for (int pass = Traits::kNumPasses - 1; pass >= 0; --pass) {
-        detail::RadixGlobalHistPassKernel<VAL_T, INDEX_T><<<num_blocks, kBlockSize>>>(values, len, state, pass);
+        detail::RadixGlobalHistPassKernel<VAL_T, INDEX_T><<<num_blocks, kBlockSize>>>(eff_values, eff_len, state, pass);
         detail::RadixGlobalSelectBucketKernel<VAL_T><<<1, 256>>>(state, pass);
       }
-      detail::RadixGlobalSplitMinMaxKernel<VAL_T, INDEX_T><<<num_blocks, kBlockSize>>>(values, len, state);
-      detail::RadixGlobalFinalizeKernel<VAL_T, INDEX_T, ASCENDING><<<1, 1>>>(state, alpha, len, cuda_out_value);
+      detail::RadixGlobalSplitMinMaxKernel<VAL_T, INDEX_T><<<num_blocks, kBlockSize>>>(eff_values, eff_len, state);
+      detail::RadixGlobalFinalizeKernel<VAL_T, INDEX_T, ASCENDING><<<1, 1>>>(state, alpha, eff_len, cuda_out_value);
       uint32_t host_has_nan = 0U;
       CopyFromCUDADeviceToHost<uint32_t>(&host_has_nan, &state->has_nan, 1, __FILE__, __LINE__);
       if (host_has_nan == 0U) {
@@ -1867,13 +2039,13 @@ void PercentileGlobal(const VAL_T* values,
       // NaN, non-finite float_pos, or mixed -0/+0: fall back to BitonicArgSortGlobal + PercentileGlobalKernel.
     }
   }
-  BitonicArgSortGlobal<VAL_T, INDEX_T, ASCENDING>(values, indices, len);
+  BitonicArgSortGlobal<VAL_T, INDEX_T, ASCENDING, /*STABLE=*/USE_WEIGHT>(eff_values, indices, eff_len);
   SynchronizeCUDADevice(__FILE__, __LINE__);
   if (USE_WEIGHT) {
-    GlobalInclusiveArgPrefixSum<WEIGHT_T, WEIGHT_REDUCE_T, INDEX_T>(indices, weights, weights_prefix_sum, weights_prefix_sum_buffer, static_cast<size_t>(len));
+    GlobalInclusiveArgPrefixSum<WEIGHT_T, WEIGHT_REDUCE_T, INDEX_T>(indices, eff_weights, weights_prefix_sum, weights_prefix_sum_buffer, static_cast<size_t>(eff_len));
   }
   SynchronizeCUDADevice(__FILE__, __LINE__);
-  PercentileGlobalKernel<VAL_T, INDEX_T, WEIGHT_T, WEIGHT_REDUCE_T, ASCENDING, USE_WEIGHT><<<1, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(values, weights, indices, weights_prefix_sum, alpha, len, cuda_out_value);
+  PercentileGlobalKernel<VAL_T, INDEX_T, WEIGHT_T, WEIGHT_REDUCE_T, ASCENDING, USE_WEIGHT><<<1, GLOBAL_PREFIX_SUM_BLOCK_SIZE>>>(eff_values, eff_weights, indices, weights_prefix_sum, alpha, eff_len, cuda_out_value);
   SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 

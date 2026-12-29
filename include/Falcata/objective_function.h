@@ -90,6 +90,13 @@ class ObjectiveFunction {
   /*! \brief Whether some rows lack a label, so that HasLabelledRow must be asked */
   virtual bool HasMissingLabels() const { return false; }
 
+  /*! \brief Whether leaf renewal excludes a subset of rows (e.g. missing labels or zero weights),
+   *         so honest-tree estimation bucketing must filter excluded rows. */
+  virtual bool HasRenewalRowFilter() const { return HasMissingLabels(); }
+
+  /*! \brief Rank-local device pointer to sample weights on CUDA, or nullptr if unweighted/CPU. */
+  virtual const label_t* GetCUDAWeights() const { return nullptr; }
+
   /*!
    * \brief Whether these rows have any label to renew a leaf from. A machine without one is left out of the average
    *        of the machines' renewed outputs.

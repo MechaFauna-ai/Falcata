@@ -159,10 +159,14 @@ class MultiQuantileLoss : public ObjectiveFunction {
     num_data_ = num_data;
     label_ = metadata.label();
     weights_ = metadata.weights();
+    any_nonpositive_weight_ = false;
     if (weights_ != nullptr) {
       for (data_size_t i = 0; i < num_data_; ++i) {
         if (!std::isfinite(weights_[i]) || weights_[i] < 0.0) {
           Log::Fatal("multi_quantile requires finite non-negative sample weights.");
+        }
+        if (!(static_cast<double>(weights_[i]) > 0.0)) {
+          any_nonpositive_weight_ = true;
         }
       }
     }
@@ -269,9 +273,11 @@ class MultiQuantileLoss : public ObjectiveFunction {
 
   bool HasMissingLabels() const override { return any_missing_; }
 
+  bool HasRenewalRowFilter() const override { return any_missing_ || any_nonpositive_weight_; }
+
   bool HasLabelledRow(const data_size_t* index_mapper, const data_size_t* bagging_mapper,
                       data_size_t num_data_in_leaf) const override {
-    if (!any_missing_) {
+    if (!any_missing_ && weights_ == nullptr) {
       return num_data_in_leaf > 0;
     }
     for (data_size_t i = 0; i < num_data_in_leaf; ++i) {
@@ -333,11 +339,11 @@ class MultiQuantileLoss : public ObjectiveFunction {
   }
 
   double BoostFromScore(int class_id) const override {
+    if (any_missing_ || Network::num_machines() > 1) {
+      return BoostFromLabelledRows(class_id, nullptr);
+    }
     if (num_data_ <= 0) {
       return 0.0;
-    }
-    if (any_missing_) {
-      return BoostFromLabelledRows(class_id, nullptr);
     }
     CHECK(class_id >= 0 && class_id < static_cast<int>(alphas_.size()));
     const double alpha = alphas_[static_cast<size_t>(class_id)];
@@ -376,12 +382,12 @@ class MultiQuantileLoss : public ObjectiveFunction {
   double BoostFromLabelledRows(int class_id, const uint8_t* row_mult) const {
     bool has_label = false;
     const double score = LocalBoostFromLabelledRows(class_id, row_mult, &has_label);
-    if (!any_missing_ || Network::num_machines() <= 1) {
+    if (Network::num_machines() <= 1) {
       return score;
     }
     // the caller averages over all machines: scale so that this is the average over the machines that have labels
     const double num_labelled = Network::GlobalSyncUpBySum(has_label ? 1.0 : 0.0);
-    return has_label ? score * Network::num_machines() / num_labelled : 0.0;
+    return (has_label && num_labelled > 0.0) ? score * Network::num_machines() / num_labelled : 0.0;
   }
 
   double LocalBoostFromLabelledRows(int class_id, const uint8_t* row_mult, bool* has_label) const {
@@ -446,6 +452,8 @@ class MultiQuantileLoss : public ObjectiveFunction {
   const uint32_t* missing_ = nullptr;
   /*! \brief True if any machine has missing labels */
   bool any_missing_ = false;
+  /*! \brief True if weights_ is present and at least one row has weight <= 0 */
+  bool any_nonpositive_weight_ = false;
   std::vector<double> alphas_;
   bool non_crossing_ = false;
 };

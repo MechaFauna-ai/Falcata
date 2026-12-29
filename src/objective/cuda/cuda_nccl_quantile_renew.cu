@@ -33,6 +33,7 @@ struct UnweightedLeafState {
 
 struct WeightedLeafState {
   uint64_t total_count;
+  uint64_t raw_count;
   double total_weight;
   double threshold;
   double w_lt;
@@ -46,7 +47,7 @@ struct WeightedLeafState {
 };
 
 __device__ __forceinline__ uint64_t EncodeDoubleKey(const double v) {
-  return detail::RadixKeyTraits<double>::Encode(v);
+  return detail::RadixKeyTraits<double>::Encode(v == 0.0 ? 0.0 : v);
 }
 
 __device__ __forceinline__ double DecodeDoubleKey(const uint64_t k) {
@@ -276,6 +277,7 @@ __global__ void WeightedInitTotalsKernel(
     const data_size_t* __restrict__ data_indices_in_leaf,
     const data_size_t* __restrict__ num_data_in_leaf,
     const data_size_t* __restrict__ data_start_in_leaf,
+    const int num_leaves,
     uint64_t* __restrict__ out_counts,
     double* __restrict__ out_weights) {
   constexpr int kExactDigits = ExactSumTraits<label_t>::kDigits;
@@ -320,12 +322,14 @@ __global__ void WeightedInitTotalsKernel(
   if constexpr (DETERMINISTIC) {
     if (threadIdx.x == 0) {
       out_counts[leaf] = total_cnt;
+      out_counts[num_leaves + leaf] = static_cast<uint64_t>(n);
       out_weights[leaf] = ExactSumValueOrNonFinite<label_t>(s_w_exact, s_w_nonfin);
     }
   } else {
     const double total_w = ShuffleReduceSum<double>(local_w, s_w, blockDim.x);
     if (threadIdx.x == 0) {
       out_counts[leaf] = total_cnt;
+      out_counts[num_leaves + leaf] = static_cast<uint64_t>(n);
       out_weights[leaf] = total_w;
     }
   }
@@ -343,6 +347,7 @@ __global__ void WeightedInitStateKernel(
   }
   WeightedLeafState st;
   st.total_count = global_counts[leaf];
+  st.raw_count = global_counts[num_leaves + leaf];
   st.total_weight = global_weights[leaf];
   st.threshold = st.total_weight * alpha;
   st.w_lt = 0.0;
@@ -534,10 +539,81 @@ __global__ void WeightedRadixAdvanceKernel(
   states[leaf] = st;
 }
 
+__global__ void WeightedFirstEqKeyKernel(
+    const double* __restrict__ score,
+    const label_t* __restrict__ label,
+    const label_t* __restrict__ weight,
+    const bool skip_nonpositive_weights,
+    const data_size_t* __restrict__ data_indices_in_leaf,
+    const data_size_t* __restrict__ num_data_in_leaf,
+    const data_size_t* __restrict__ data_start_in_leaf,
+    const WeightedLeafState* __restrict__ states,
+    const uint64_t rank_hi,
+    uint64_t* __restrict__ out_min_key) {
+  const int leaf = static_cast<int>(blockIdx.x);
+  const WeightedLeafState st = states[leaf];
+  if (st.active == 0u || st.total_count <= 1ULL || st.has_prev == 0u || st.cnt_eq <= 1ULL) {
+    if (threadIdx.x == 0) {
+      out_min_key[leaf] = UINT64_MAX;
+    }
+    return;
+  }
+  const data_size_t start = data_start_in_leaf[leaf];
+  const data_size_t n = num_data_in_leaf[leaf];
+  uint64_t local_min = UINT64_MAX;
+  for (data_size_t i = static_cast<data_size_t>(threadIdx.x); i < n;
+       i += static_cast<data_size_t>(blockDim.x)) {
+    const data_size_t row = data_indices_in_leaf[start + i];
+    const double w = static_cast<double>(weight[row]);
+    if (skip_nonpositive_weights && !(w > 0.0)) {
+      continue;
+    }
+    const double r = static_cast<double>(label[row]) - score[row];
+    if (isnan(r)) {
+      continue;
+    }
+    if (EncodeDoubleKey(r) == st.prefix_pos) {
+      const uint64_t cand = rank_hi | static_cast<uint64_t>(static_cast<uint32_t>(i));
+      if (cand < local_min) {
+        local_min = cand;
+      }
+    }
+  }
+  __shared__ uint64_t s_min[WARPSIZE];
+  const uint64_t block_min = ShuffleReduceMin<uint64_t>(local_min, s_min, blockDim.x);
+  if (threadIdx.x == 0) {
+    out_min_key[leaf] = block_min;
+  }
+}
+
+__global__ void WeightedFirstEqWeightKernel(
+    const uint64_t* __restrict__ global_min_key,
+    const label_t* __restrict__ weight,
+    const data_size_t* __restrict__ data_indices_in_leaf,
+    const data_size_t* __restrict__ data_start_in_leaf,
+    const int num_leaves,
+    const uint64_t rank_hi,
+    double* __restrict__ out_first_weight) {
+  const int leaf = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (leaf >= num_leaves) {
+    return;
+  }
+  const uint64_t key = global_min_key[leaf];
+  if (key != UINT64_MAX && (key & 0xFFFFFFFF00000000ULL) == rank_hi) {
+    const data_size_t local_pos = static_cast<data_size_t>(key & 0xFFFFFFFFULL);
+    const data_size_t row = data_indices_in_leaf[data_start_in_leaf[leaf] + local_pos];
+    out_first_weight[leaf] = static_cast<double>(weight[row]);
+  } else {
+    out_first_weight[leaf] = 0.0;
+  }
+}
+
 __global__ void WeightedFinalizeKernel(
     const WeightedLeafState* __restrict__ states,
+    const double* __restrict__ first_eq_weight,
     const int num_leaves,
     const bool zero_if_empty,
+    const bool preserve_zero_row_leaves,
     double* __restrict__ leaf_out,
     const int leaf_stride,
     const int leaf_offset,
@@ -548,7 +624,7 @@ __global__ void WeightedFinalizeKernel(
   }
   const WeightedLeafState st = states[leaf];
   if (st.active == 0u) {
-    if (zero_if_empty) {
+    if (zero_if_empty && (!preserve_zero_row_leaves || st.raw_count > 0ULL)) {
       leaf_out[static_cast<size_t>(leaf) * static_cast<size_t>(leaf_stride) +
                static_cast<size_t>(leaf_offset)] = 0.0;
       if (leaf_scalar_out != nullptr) {
@@ -568,12 +644,12 @@ __global__ void WeightedFinalizeKernel(
         val = (cdf_gap >= 1.0) ? ((st.threshold - st.w_lt) / cdf_gap * (v2 - v1) + v1) : v1;
       }
     } else {
-      const double avg_w = st.w_eq / static_cast<double>(st.cnt_eq);
-      if (st.w_lt + avg_w > st.threshold) {
-        // Crossing occurs on the first duplicate of v2.
-        val = (avg_w >= 1.0) ? ((st.threshold - st.w_lt) / avg_w * (v2 - v1) + v1) : v1;
+      // Multiple tied rows at v2: crossing only interpolates with v1 if it falls on the first
+      // row at v2 in stable global (rank, row) order; any later crossing falls between (v2, v2).
+      const double w_first = first_eq_weight[leaf];
+      if (w_first > 0.0 && st.w_lt + w_first > st.threshold) {
+        val = (w_first >= 1.0) ? ((st.threshold - st.w_lt) / w_first * (v2 - v1) + v1) : v1;
       }
-      // Otherwise crossing is between two equal values (v2, v2) -> val stays v2.
     }
   }
   leaf_out[static_cast<size_t>(leaf) * static_cast<size_t>(leaf_stride) +
@@ -601,7 +677,9 @@ void NCCLRenewTreeOutputQuantileCUDA(
     const int leaf_stride,
     const int leaf_offset,
     double* leaf_scalar_out,
-    const bool deterministic) {
+    const bool deterministic,
+    const bool preserve_zero_row_leaves,
+    const int nccl_rank) {
   if (num_leaves <= 0) {
     return;
   }
@@ -636,7 +714,7 @@ void NCCLRenewTreeOutputQuantileCUDA(
         states.RawDataReadOnly(), num_leaves, zero_if_empty,
         leaf_out, leaf_stride, leaf_offset, leaf_scalar_out);
   } else {
-    CUDAVector<uint64_t> counts(static_cast<size_t>(num_leaves));
+    CUDAVector<uint64_t> counts(static_cast<size_t>(num_leaves) * 2u);
     CUDAVector<double> weights(static_cast<size_t>(num_leaves));
     CUDAVector<WeightedLeafState> states(static_cast<size_t>(num_leaves));
     CUDAVector<double> w_hist(static_cast<size_t>(num_leaves) * kRadixBins);
@@ -653,17 +731,17 @@ void NCCLRenewTreeOutputQuantileCUDA(
     if (deterministic) {
       WeightedInitTotalsKernel<true><<<num_leaves, kQuantileBlockThreads>>>(
           score, label, weight, skip_nonpositive_weights,
-          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf, num_leaves,
           counts.RawData(), weights.RawData());
     } else {
       WeightedInitTotalsKernel<false><<<num_leaves, kQuantileBlockThreads>>>(
           score, label, weight, skip_nonpositive_weights,
-          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+          data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf, num_leaves,
           counts.RawData(), weights.RawData());
     }
     NCCLGroupStart();
     NCCLAllReduce<uint64_t>(counts.RawDataReadOnly(), counts.RawData(),
-                            static_cast<size_t>(num_leaves), ncclUint64, ncclSum, nccl_comm, nullptr);
+                            static_cast<size_t>(num_leaves) * 2u, ncclUint64, ncclSum, nccl_comm, nullptr);
     NCCLAllReduce<double>(weights.RawDataReadOnly(), weights.RawData(),
                           static_cast<size_t>(num_leaves), ncclFloat64, ncclSum, nccl_comm, nullptr);
     NCCLGroupEnd();
@@ -704,8 +782,26 @@ void NCCLRenewTreeOutputQuantileCUDA(
           w_hist.RawDataReadOnly(), cnt_hist.RawDataReadOnly(), num_leaves, shift, states.RawData());
     }
 
+    // Resolve the exact weight of the earliest row at v2 in stable leaf window order
+    // (rank, local_pos) for leaves with tied residuals (cnt_eq > 1), matching CPU std::stable_sort and single-GPU.
+    const uint64_t rank_hi = static_cast<uint64_t>(static_cast<uint32_t>(nccl_rank >= 0 ? nccl_rank : 0)) << 32;
+    CUDAVector<uint64_t> first_eq_key(static_cast<size_t>(num_leaves));
+    CUDAVector<double> first_eq_weight(static_cast<size_t>(num_leaves));
+    WeightedFirstEqKeyKernel<<<num_leaves, kQuantileBlockThreads>>>(
+        score, label, weight, skip_nonpositive_weights,
+        data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
+        states.RawDataReadOnly(), rank_hi, first_eq_key.RawData());
+    NCCLAllReduce<uint64_t>(first_eq_key.RawDataReadOnly(), first_eq_key.RawData(),
+                            static_cast<size_t>(num_leaves), ncclUint64, ncclMin, nccl_comm, nullptr);
+    WeightedFirstEqWeightKernel<<<state_blocks, 256>>>(
+        first_eq_key.RawDataReadOnly(), weight, data_indices_in_leaf, data_start_in_leaf,
+        num_leaves, rank_hi, first_eq_weight.RawData());
+    NCCLAllReduce<double>(first_eq_weight.RawDataReadOnly(), first_eq_weight.RawData(),
+                          static_cast<size_t>(num_leaves), ncclFloat64, ncclSum, nccl_comm, nullptr);
+
     WeightedFinalizeKernel<<<state_blocks, 256>>>(
-        states.RawDataReadOnly(), num_leaves, zero_if_empty,
+        states.RawDataReadOnly(), first_eq_weight.RawDataReadOnly(),
+        num_leaves, zero_if_empty, preserve_zero_row_leaves,
         leaf_out, leaf_stride, leaf_offset, leaf_scalar_out);
   }
   SynchronizeCUDADevice(__FILE__, __LINE__);

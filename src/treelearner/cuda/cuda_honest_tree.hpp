@@ -109,12 +109,11 @@ class CUDAHonestTreeHelper {
       std::vector<data_size_t>* out_bucket_starts,
       std::vector<data_size_t>* out_bucket_counts,
       std::vector<int>* out_leaf_to_bucket,
-#ifdef USE_NCCL
       std::vector<std::vector<int>>* out_disjoint_batches,
-      ncclComm_t nccl_comm = nullptr);
-#else
-      std::vector<std::vector<int>>* out_disjoint_batches);
+#ifdef USE_NCCL
+      ncclComm_t nccl_comm = nullptr,
 #endif
+      const label_t* cuda_weights = nullptr);
 
   // Upload one pairwise-disjoint batch of renewal buckets (indices into out_bucket_starts/counts)
   // to device buffers for RenewTreeOutputCUDA.
@@ -155,6 +154,7 @@ class CUDAHonestTreeHelper {
   CUDAVector<double> d_leaf_hess_;
   CUDAVector<int32_t> d_leaf_cnt_;
   CUDAVector<int32_t> d_est_leaf_ids_;
+  CUDAVector<int32_t> d_est_leaf_filtered_;
   CUDAVector<data_size_t> d_renew_sorted_indices_;
   CUDAVector<data_size_t> d_renew_nonempty_starts_;
   CUDAVector<data_size_t> d_renew_nonempty_counts_;

@@ -122,10 +122,12 @@ TEST(CUDAAlgorithms, SortedPrefixSumIgnoresScratchAndScansEveryBlock) {
 }
 
 TEST(CUDAAlgorithms, WeightedPercentileMatchesCPUSemanticsWithDirtyScratch) {
-  // Unsorted labels exercise the sort permutation. Include zero weights, a
-  // CDF gap below one (CPU selects the lower value), and zero total weight
-  // (CPU selects the largest label). This changes no percentile conventions.
+  // Unsorted labels exercise the sort permutation. Include zero weights (excluded
+  // from sorting and interpolation so zero-weight labels never leak), a CDF gap
+  // below one (CPU selects the lower positive-weight value), and zero total weight
+  // (returns 0).
   const std::vector<float> labels{5, 2, 4, 3};
+  const std::vector<float> poisoned_labels{999, -999, 4, 3};
   const std::vector<std::vector<float>> weights{{1, 4, 2, 3}, {0, 0, 2, 3},
                                                {0.0625f, 0.25f, 0.125f, 0.1875f}, {0, 0, 0, 0}};
   DeviceBuffer<float> device_labels(4);
@@ -138,22 +140,34 @@ TEST(CUDAAlgorithms, WeightedPercentileMatchesCPUSemanticsWithDirtyScratch) {
   for (const auto& w : weights) {
     ASSERT_EQ(cudaMemcpy(device_weights.data(), w.data(), 4 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
     for (const double alpha : {0.0, 0.3, 0.5, 0.7, 1.0}) {
-      std::vector<int> sorted{0, 1, 2, 3};
-      std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) { return labels[a] < labels[b]; });
-      std::vector<double> cdf;
-      double total = 0;
-      for (const int i : sorted) {
-        total += w[i];
-        cdf.push_back(total);
+      std::vector<int> sorted;
+      for (int i = 0; i < 4; ++i) {
+        if (w[static_cast<size_t>(i)] > 0.0f) {
+          sorted.push_back(i);
+        }
       }
-      const double threshold = total * alpha;
-      const size_t pos = std::min(static_cast<size_t>(std::upper_bound(cdf.begin(), cdf.end(), threshold) - cdf.begin()), labels.size() - 1);
-      float expected = labels[sorted[pos]];
-      if (pos != 0 && pos != labels.size() - 1) {
-        const double gap = cdf[pos] - cdf[pos - 1];
-        expected = labels[sorted[pos - 1]];
-        if (gap >= 1.0) {
-          expected = static_cast<float>((threshold - cdf[pos - 1]) / gap * (labels[sorted[pos]] - expected) + expected);
+      float expected = 0.0f;
+      if (sorted.size() == 1) {
+        expected = labels[sorted[0]];
+      } else if (sorted.size() > 1) {
+        std::stable_sort(sorted.begin(), sorted.end(), [&](int a, int b) { return labels[a] < labels[b]; });
+        std::vector<double> cdf;
+        double total = 0;
+        for (const int i : sorted) {
+          total += w[static_cast<size_t>(i)];
+          cdf.push_back(total);
+        }
+        const double threshold = total * alpha;
+        const size_t pos = std::min(
+            static_cast<size_t>(std::upper_bound(cdf.begin(), cdf.end(), threshold) - cdf.begin()),
+            sorted.size() - 1);
+        expected = labels[sorted[pos]];
+        if (pos != 0 && pos != sorted.size() - 1) {
+          const double gap = cdf[pos] - cdf[pos - 1];
+          expected = labels[sorted[pos - 1]];
+          if (gap >= 1.0) {
+            expected = static_cast<float>((threshold - cdf[pos - 1]) / gap * (labels[sorted[pos]] - expected) + expected);
+          }
         }
       }
       for (const double poison : {10.0, std::numeric_limits<double>::quiet_NaN()}) {
@@ -168,6 +182,42 @@ TEST(CUDAAlgorithms, WeightedPercentileMatchesCPUSemanticsWithDirtyScratch) {
       }
     }
   }
+  // Changing labels only on zero-weight entries (indices 0 and 1 for weights {0, 0, 2, 3}) must not change output.
+  ASSERT_EQ(cudaMemcpy(device_weights.data(), weights[1].data(), 4 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  for (const double alpha : {0.0, 0.3, 0.5, 0.7, 1.0}) {
+    ASSERT_EQ(cudaMemcpy(device_labels.data(), labels.data(), 4 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    Falcata::PercentileGlobal<float, int, float, double, true, true>(
+      device_labels.data(), device_weights.data(), indices.data(), prefix.data(), scratch.data(), alpha, 4, output.data());
+    float clean_out = 0;
+    ASSERT_EQ(cudaMemcpy(&clean_out, output.data(), sizeof(clean_out), cudaMemcpyDeviceToHost), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(device_labels.data(), poisoned_labels.data(), 4 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    Falcata::PercentileGlobal<float, int, float, double, true, true>(
+      device_labels.data(), device_weights.data(), indices.data(), prefix.data(), scratch.data(), alpha, 4, output.data());
+    float poisoned_out = 0;
+    ASSERT_EQ(cudaMemcpy(&poisoned_out, output.data(), sizeof(poisoned_out), cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(clean_out, poisoned_out) << "alpha=" << alpha;
+  }
+
+  // Tied positive-weight labels with unequal weights must preserve input order (matching CPU std::stable_sort):
+  // labels=[10, 1, 1, 2, 2], weights=[0, 1, 1, 1, 2], alpha=0.5 -> positive rows (1,w=1),(1,w=1),(2,w=1),(2,w=2),
+  // CDF=[1,2,3,5], threshold=2.5, pos=2 (gap=1.0) -> (2.5-2)/1*(2-1)+1 = 1.5.
+  // An unstable sort that swaps (2,w=1) and (2,w=2) gives CDF=[1,2,4,5], gap=2.0 -> 1.25.
+  const std::vector<float> tied_labels{10.0f, 1.0f, 1.0f, 2.0f, 2.0f};
+  const std::vector<float> tied_weights{0.0f, 1.0f, 1.0f, 1.0f, 2.0f};
+  DeviceBuffer<float> d_tied_labels(5);
+  DeviceBuffer<float> d_tied_weights(5);
+  DeviceBuffer<int> d_tied_indices(5);
+  DeviceBuffer<double> d_tied_prefix(5);
+  DeviceBuffer<float> d_compact_vals(5);
+  DeviceBuffer<float> d_compact_ws(5);
+  ASSERT_EQ(cudaMemcpy(d_tied_labels.data(), tied_labels.data(), 5 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(d_tied_weights.data(), tied_weights.data(), 5 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  Falcata::PercentileGlobal<float, int, float, double, true, true>(
+      d_tied_labels.data(), d_tied_weights.data(), d_tied_indices.data(), d_tied_prefix.data(),
+      scratch.data(), 0.5, 5, output.data(), d_compact_vals.data(), d_compact_ws.data());
+  float tied_actual = 0.0f;
+  ASSERT_EQ(cudaMemcpy(&tied_actual, output.data(), sizeof(tied_actual), cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_FLOAT_EQ(tied_actual, 1.5f);
 }
 
 namespace {

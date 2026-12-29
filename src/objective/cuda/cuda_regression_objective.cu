@@ -795,9 +795,11 @@ double CUDARegressionL1loss::LaunchCalcInitScoreKernel(const int /*class_id*/) c
     PercentileGlobal<label_t, data_size_t, label_t, double, false, false>(
       cuda_labels_, nullptr, cuda_data_indices_buffer_.RawData(), nullptr, nullptr, alpha, num_data_, cuda_percentile_result_.RawData());
   } else {
+    static_assert(sizeof(double) >= sizeof(label_t), "cuda_residual_buffer_ must fit num_data_ label_t entries");
     PercentileGlobal<label_t, data_size_t, label_t, double, true, true>(
       cuda_labels_, cuda_weights_, cuda_data_indices_buffer_.RawData(), cuda_weights_prefix_sum_.RawData(),
-      cuda_weights_prefix_sum_buffer_.RawData(), alpha, num_data_, cuda_percentile_result_.RawData());
+      cuda_weights_prefix_sum_buffer_.RawData(), alpha, num_data_, cuda_percentile_result_.RawData(),
+      reinterpret_cast<label_t*>(cuda_residual_buffer_.RawData()), cuda_weight_by_leaf_buffer_.RawData());
   }
   label_t percentile_result = 0.0f;
   CopyFromCUDADeviceToHost<label_t>(&percentile_result, cuda_percentile_result_.RawData(), 1, __FILE__, __LINE__);
@@ -979,20 +981,79 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionL1(
   double* weight_prefix_sum_buffer_pointer = weight_prefix_sum_buffer + data_start;
   const double* residual_buffer_pointer = residual_buffer + data_start;
   const double alpha = 0.5f;
-  for (data_size_t inner_data_index = data_start + static_cast<data_size_t>(threadIdx.x);
-    inner_data_index < data_start + num_data; inner_data_index += static_cast<data_size_t>(blockDim.x)) {
-    const data_size_t data_index = data_indices_in_leaf[inner_data_index];
-    const label_t data_label = label[data_index];
-    const double data_score = score[data_index];
-    residual_buffer[inner_data_index] = static_cast<double>(data_label) - data_score;
-    if (USE_WEIGHT) {
-      weight_by_leaf[inner_data_index] = weight[data_index];
+  data_size_t active_cnt = num_data;
+  if constexpr (!USE_WEIGHT) {
+    for (data_size_t inner_data_index = data_start + static_cast<data_size_t>(threadIdx.x);
+      inner_data_index < data_start + num_data; inner_data_index += static_cast<data_size_t>(blockDim.x)) {
+      const data_size_t data_index = data_indices_in_leaf[inner_data_index];
+      const label_t data_label = label[data_index];
+      const double data_score = score[data_index];
+      residual_buffer[inner_data_index] = static_cast<double>(data_label) - data_score;
     }
+    __syncthreads();
+  } else {
+    // Deterministically compact strictly positive-weight rows so zero-weight rows cannot
+    // pollute weighted median interpolation or stable tie-break order (matching CPU WeightedPercentileFun).
+    constexpr int kThreads = GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 4;
+    static_assert(kThreads <= 1024, "Warp counts must fit inside one warp.");
+    __shared__ data_size_t s_warp_cnt[kThreads / 32];
+    __shared__ data_size_t s_chunk_total;
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    data_size_t write_base = 0;
+    for (data_size_t chunk_start = 0; chunk_start < num_data;
+         chunk_start += static_cast<data_size_t>(kThreads)) {
+      const data_size_t local_idx = chunk_start + static_cast<data_size_t>(threadIdx.x);
+      bool keep = false;
+      double resid = 0.0;
+      label_t w = static_cast<label_t>(0);
+      if (local_idx < num_data) {
+        const data_size_t data_index = data_indices_in_leaf[data_start + local_idx];
+        w = weight[data_index];
+        if (w > static_cast<label_t>(0)) {
+          keep = true;
+          resid = static_cast<double>(label[data_index]) - score[data_index];
+        }
+      }
+      const unsigned int ballot = __ballot_sync(0xffffffffu, keep);
+      const data_size_t lane_off = static_cast<data_size_t>(__popc(ballot & ((1u << lane) - 1u)));
+      if (lane == 0) {
+        s_warp_cnt[warp] = static_cast<data_size_t>(__popc(ballot));
+      }
+      __syncthreads();
+      if (warp == 0) {
+        data_size_t val = (lane < (kThreads / 32)) ? s_warp_cnt[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < (kThreads / 32); off <<= 1) {
+          const data_size_t prev = __shfl_up_sync(0xffffffffu, val, off);
+          if (lane >= off) {
+            val += prev;
+          }
+        }
+        if (lane < (kThreads / 32)) {
+          s_warp_cnt[lane] = val;
+        }
+        if (lane == (kThreads / 32) - 1) {
+          s_chunk_total = val;
+        }
+      }
+      __syncthreads();
+      if (keep) {
+        const data_size_t warp_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+        const data_size_t dst = data_start + write_base + warp_off + lane_off;
+        residual_buffer[dst] = resid;
+        weight_by_leaf[dst] = w;
+      }
+      write_base += s_chunk_total;
+      __syncthreads();
+    }
+    active_cnt = write_base;
   }
-  __syncthreads();
-  const double renew_leaf_value = PercentileDevice<double, data_size_t, label_t, double, USE_WEIGHT, USE_WEIGHT>(
-    residual_buffer_pointer, weight_by_leaf_pointer, data_indices_buffer_pointer,
-    weight_prefix_sum_buffer_pointer, alpha, num_data);
+  const double renew_leaf_value = (active_cnt > 0)
+      ? PercentileDevice<double, data_size_t, label_t, double, USE_WEIGHT, USE_WEIGHT>(
+            residual_buffer_pointer, weight_by_leaf_pointer, data_indices_buffer_pointer,
+            weight_prefix_sum_buffer_pointer, alpha, active_cnt)
+      : 0.0;
   if (threadIdx.x == 0) {
     leaf_value[leaf_index] = renew_leaf_value;
   }
@@ -1012,9 +1073,10 @@ void CUDARegressionL1loss::LaunchRenewTreeOutputCUDAKernel(
   if (nccl_communicator_ != nullptr) {
     NCCLRenewTreeOutputQuantileCUDA(
         nccl_communicator_, score, cuda_labels_, cuda_weights_,
-        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/(cuda_weights_ != nullptr),
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, 0.5, leaf_value, 1, 0, nullptr, deterministic_);
+        num_leaves, 0.5, leaf_value, 1, 0, nullptr, deterministic_,
+        /*preserve_zero_row_leaves=*/true, std::max(0, nccl_gpu_rank_));
     return;
   }
 #endif  // USE_NCCL
@@ -1624,9 +1686,11 @@ double CUDARegressionQuantileloss::LaunchCalcInitScoreKernel(const int /*class_i
     PercentileGlobal<label_t, data_size_t, label_t, double, false, false>(
       cuda_labels_, nullptr, cuda_data_indices_buffer_.RawData(), nullptr, nullptr, alpha_, num_data_, cuda_percentile_result_.RawData());
   } else {
+    static_assert(sizeof(double) >= sizeof(label_t), "cuda_residual_buffer_ must fit num_data_ label_t entries");
     PercentileGlobal<label_t, data_size_t, label_t, double, true, true>(
       cuda_labels_, cuda_weights_, cuda_data_indices_buffer_.RawData(), cuda_weights_prefix_sum_.RawData(),
-      cuda_weights_prefix_sum_buffer_.RawData(), alpha_, num_data_, cuda_percentile_result_.RawData());
+      cuda_weights_prefix_sum_buffer_.RawData(), alpha_, num_data_, cuda_percentile_result_.RawData(),
+      reinterpret_cast<label_t*>(cuda_residual_buffer_.RawData()), cuda_weight_by_leaf_buffer_.RawData());
   }
   label_t percentile_result = 0.0f;
   CopyFromCUDADeviceToHost<label_t>(&percentile_result, cuda_percentile_result_.RawData(), 1, __FILE__, __LINE__);
@@ -1658,19 +1722,79 @@ __global__ void RenewTreeOutputCUDAKernel_RegressionQuantile(
   const label_t* weight_by_leaf_pointer = weight_by_leaf + data_start;
   double* weight_prefix_sum_buffer_pointer = weight_prefix_sum_buffer + data_start;
   const double* residual_buffer_pointer = residual_buffer + data_start;
-  for (data_size_t inner_data_index = data_start + static_cast<data_size_t>(threadIdx.x); inner_data_index < data_start + num_data; inner_data_index += static_cast<data_size_t>(blockDim.x)) {
-    const data_size_t data_index = data_indices_in_leaf[inner_data_index];
-    const label_t data_label = label[data_index];
-    const double data_score = score[data_index];
-    residual_buffer[inner_data_index] = static_cast<double>(data_label) - data_score;
-    if (USE_WEIGHT) {
-      weight_by_leaf[inner_data_index] = weight[data_index];
+  data_size_t active_cnt = num_data;
+  if constexpr (!USE_WEIGHT) {
+    for (data_size_t inner_data_index = data_start + static_cast<data_size_t>(threadIdx.x);
+      inner_data_index < data_start + num_data; inner_data_index += static_cast<data_size_t>(blockDim.x)) {
+      const data_size_t data_index = data_indices_in_leaf[inner_data_index];
+      const label_t data_label = label[data_index];
+      const double data_score = score[data_index];
+      residual_buffer[inner_data_index] = static_cast<double>(data_label) - data_score;
     }
+    __syncthreads();
+  } else {
+    // Deterministically compact strictly positive-weight rows so zero-weight rows cannot
+    // pollute weighted quantile interpolation or stable tie-break order (matching CPU WeightedPercentileFun).
+    constexpr int kThreads = GET_GRADIENTS_BLOCK_SIZE_REGRESSION / 4;
+    static_assert(kThreads <= 1024, "Warp counts must fit inside one warp.");
+    __shared__ data_size_t s_warp_cnt[kThreads / 32];
+    __shared__ data_size_t s_chunk_total;
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const int warp = static_cast<int>(threadIdx.x >> 5);
+    data_size_t write_base = 0;
+    for (data_size_t chunk_start = 0; chunk_start < num_data;
+         chunk_start += static_cast<data_size_t>(kThreads)) {
+      const data_size_t local_idx = chunk_start + static_cast<data_size_t>(threadIdx.x);
+      bool keep = false;
+      double resid = 0.0;
+      label_t w = static_cast<label_t>(0);
+      if (local_idx < num_data) {
+        const data_size_t data_index = data_indices_in_leaf[data_start + local_idx];
+        w = weight[data_index];
+        if (w > static_cast<label_t>(0)) {
+          keep = true;
+          resid = static_cast<double>(label[data_index]) - score[data_index];
+        }
+      }
+      const unsigned int ballot = __ballot_sync(0xffffffffu, keep);
+      const data_size_t lane_off = static_cast<data_size_t>(__popc(ballot & ((1u << lane) - 1u)));
+      if (lane == 0) {
+        s_warp_cnt[warp] = static_cast<data_size_t>(__popc(ballot));
+      }
+      __syncthreads();
+      if (warp == 0) {
+        data_size_t val = (lane < (kThreads / 32)) ? s_warp_cnt[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < (kThreads / 32); off <<= 1) {
+          const data_size_t prev = __shfl_up_sync(0xffffffffu, val, off);
+          if (lane >= off) {
+            val += prev;
+          }
+        }
+        if (lane < (kThreads / 32)) {
+          s_warp_cnt[lane] = val;
+        }
+        if (lane == (kThreads / 32) - 1) {
+          s_chunk_total = val;
+        }
+      }
+      __syncthreads();
+      if (keep) {
+        const data_size_t warp_off = (warp > 0) ? s_warp_cnt[warp - 1] : 0;
+        const data_size_t dst = data_start + write_base + warp_off + lane_off;
+        residual_buffer[dst] = resid;
+        weight_by_leaf[dst] = w;
+      }
+      write_base += s_chunk_total;
+      __syncthreads();
+    }
+    active_cnt = write_base;
   }
-  __syncthreads();
-  const double renew_leaf_value = PercentileDevice<double, data_size_t, label_t, double, USE_WEIGHT, USE_WEIGHT>(
-    residual_buffer_pointer, weight_by_leaf_pointer, data_indices_buffer_pointer,
-    weight_prefix_sum_buffer_pointer, alpha, num_data);
+  const double renew_leaf_value = (active_cnt > 0)
+      ? PercentileDevice<double, data_size_t, label_t, double, USE_WEIGHT, USE_WEIGHT>(
+            residual_buffer_pointer, weight_by_leaf_pointer, data_indices_buffer_pointer,
+            weight_prefix_sum_buffer_pointer, alpha, active_cnt)
+      : 0.0;
   if (threadIdx.x == 0) {
     leaf_value[leaf_index] = renew_leaf_value;
   }
@@ -1686,9 +1810,10 @@ void CUDARegressionQuantileloss::LaunchRenewTreeOutputCUDAKernel(
   if (nccl_communicator_ != nullptr) {
     NCCLRenewTreeOutputQuantileCUDA(
         nccl_communicator_, score, cuda_labels_, cuda_weights_,
-        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/(cuda_weights_ != nullptr),
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, alpha_, leaf_value, 1, 0, nullptr, deterministic_);
+        num_leaves, alpha_, leaf_value, 1, 0, nullptr, deterministic_,
+        /*preserve_zero_row_leaves=*/true, std::max(0, nccl_gpu_rank_));
     return;
   }
 #endif  // USE_NCCL
@@ -1914,10 +2039,12 @@ void CUDARegressionMAPELoss::LaunchGetGradientsKernel(const double* score, score
 }
 
 double CUDARegressionMAPELoss::LaunchCalcInitScoreKernel(const int /*class_id*/) const {
+  static_assert(sizeof(double) >= sizeof(label_t), "cuda_residual_buffer_ must fit num_data_ label_t entries");
   PercentileGlobal<label_t, data_size_t, label_t, double, true, true>(
       cuda_labels_, cuda_label_weight_.RawData(), cuda_data_indices_buffer_.RawData(),
       cuda_weights_prefix_sum_.RawData(), cuda_weights_prefix_sum_buffer_.RawData(),
-      0.5, num_data_, cuda_percentile_result_.RawData());
+      0.5, num_data_, cuda_percentile_result_.RawData(),
+      reinterpret_cast<label_t*>(cuda_residual_buffer_.RawData()), cuda_weight_by_leaf_buffer_.RawData());
   label_t percentile_result = 0.0f;
   CopyFromCUDADeviceToHost<label_t>(&percentile_result, cuda_percentile_result_.RawData(), 1, __FILE__, __LINE__);
   SynchronizeCUDADevice(__FILE__, __LINE__);
@@ -1934,9 +2061,10 @@ void CUDARegressionMAPELoss::LaunchRenewTreeOutputCUDAKernel(
   if (nccl_communicator_ != nullptr) {
     NCCLRenewTreeOutputQuantileCUDA(
         nccl_communicator_, score, cuda_labels_, cuda_label_weight_.RawDataReadOnly(),
-        /*skip_nonpositive_weights=*/false, /*zero_if_empty=*/false,
+        /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/true,
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, 0.5, leaf_value, 1, 0, nullptr, deterministic_);
+        num_leaves, 0.5, leaf_value, 1, 0, nullptr, deterministic_,
+        /*preserve_zero_row_leaves=*/true, std::max(0, nccl_gpu_rank_));
     return;
   }
 #endif  // USE_NCCL

@@ -797,7 +797,11 @@ kernel void leaf_gather_res_u64(
   if (p.has_weights != 0u || p.is_mape != 0u) {
     float w = (p.has_weights != 0u) ? weights[r] : 1.0f;
     if (p.is_mape != 0u) {
-      w = w / max(1.0f, fabs(y));
+      float raw_w = w;
+      w = (1.0f / max(1.0f, fabs(y))) * raw_w;
+      if (raw_w > 0.0f && !(w > 0.0f)) {
+        w = as_type<float>(0x00000001u);  // FLT_TRUE_MIN: smaller than any representable positive weight
+      }
     }
     out_weights[out_idx] = w;
   }

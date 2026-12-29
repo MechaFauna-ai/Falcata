@@ -233,7 +233,8 @@ void CUDAMultiQuantileLoss::LaunchRenewQuantileChannel(
         nccl_communicator_, score_k, cuda_labels_, cuda_weights_,
         /*skip_nonpositive_weights=*/true, /*zero_if_empty=*/true,
         data_indices_in_leaf, num_data_in_leaf, data_start_in_leaf,
-        num_leaves, alpha, leaf_out, leaf_stride, leaf_offset, leaf_scalar_out, deterministic_);
+        num_leaves, alpha, leaf_out, leaf_stride, leaf_offset, leaf_scalar_out, deterministic_,
+        /*preserve_zero_row_leaves=*/false, std::max(0, nccl_gpu_rank_));
     return;
   }
 #endif  // USE_NCCL

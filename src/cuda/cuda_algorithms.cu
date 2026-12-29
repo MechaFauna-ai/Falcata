@@ -267,7 +267,22 @@ void GlobalInclusiveArgPrefixSum(const INDEX_T* sorted_indices, const VAL_T* in_
 
 template void GlobalInclusiveArgPrefixSum<label_t, double, data_size_t>(const data_size_t* sorted_indices, const label_t* in_values, double* out_values, double* block_buffer, size_t n);
 
-template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool STABLE>
+__device__ __forceinline__ bool BitonicGlobalShouldSwap(
+    const VAL_T this_value, const INDEX_T this_index,
+    const VAL_T other_value, const INDEX_T other_index,
+    const bool ascending) {
+  if constexpr (STABLE) {
+    const bool gt = (this_value > other_value) ||
+                    (this_value == other_value &&
+                     (ASCENDING ? (this_index > other_index) : (this_index < other_index)));
+    return gt == ascending;
+  } else {
+    return (this_value > other_value) == ascending;
+  }
+}
+
+template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool STABLE>
 __global__ void BitonicArgSortGlobalKernel(const VAL_T* values, INDEX_T* indices, const int num_total_data) {
   const int thread_index = static_cast<int>(threadIdx.x);
   const int low = static_cast<int>(blockIdx.x * BITONIC_SORT_NUM_ELEMENTS);
@@ -301,7 +316,9 @@ __global__ void BitonicArgSortGlobalKernel(const VAL_T* values, INDEX_T* indices
           const INDEX_T other_index = shared_indices[index_to_compare];
           const VAL_T this_value = shared_values[thread_index];
           const VAL_T other_value = shared_values[index_to_compare];
-          if (index_to_compare < num_data && (this_value > other_value) == ascending) {
+          if (index_to_compare < num_data &&
+              BitonicGlobalShouldSwap<VAL_T, INDEX_T, ASCENDING, STABLE>(
+                  this_value, this_index, other_value, other_index, ascending)) {
             shared_indices[thread_index] = other_index;
             shared_indices[index_to_compare] = this_index;
             shared_values[thread_index] = other_value;
@@ -320,7 +337,9 @@ __global__ void BitonicArgSortGlobalKernel(const VAL_T* values, INDEX_T* indices
         const INDEX_T other_index = shared_indices[index_to_compare];
         const VAL_T this_value = shared_values[thread_index];
         const VAL_T other_value = shared_values[index_to_compare];
-        if (index_to_compare < num_data && (this_value > other_value) == ascending) {
+        if (index_to_compare < num_data &&
+            BitonicGlobalShouldSwap<VAL_T, INDEX_T, ASCENDING, STABLE>(
+                this_value, this_index, other_value, other_index, ascending)) {
           shared_indices[thread_index] = other_index;
           shared_indices[index_to_compare] = this_index;
           shared_values[thread_index] = other_value;
@@ -335,7 +354,7 @@ __global__ void BitonicArgSortGlobalKernel(const VAL_T* values, INDEX_T* indices
   }
 }
 
-template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool STABLE>
 __global__ void BitonicArgSortMergeKernel(const VAL_T* values, INDEX_T* indices, const int segment_length, const int len) {
   const int thread_index = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
   const int segment_index = thread_index / segment_length;
@@ -359,7 +378,9 @@ __global__ void BitonicArgSortMergeKernel(const VAL_T* values, INDEX_T* indices,
       const INDEX_T other_index = shared_indices[index_to_compare];
       const VAL_T this_value = shared_values[threadIdx.x];
       const VAL_T other_value = shared_values[index_to_compare];
-      if (index_to_compare < local_len && ((this_value > other_value) == ascending)) {
+      if (index_to_compare < local_len &&
+          BitonicGlobalShouldSwap<VAL_T, INDEX_T, ASCENDING, STABLE>(
+              this_value, this_index, other_value, other_index, ascending)) {
         shared_indices[threadIdx.x] = other_index;
         shared_indices[index_to_compare] = this_index;
         shared_values[threadIdx.x] = other_value;
@@ -374,7 +395,7 @@ __global__ void BitonicArgSortMergeKernel(const VAL_T* values, INDEX_T* indices,
   }
 }
 
-template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool BEGIN>
+template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool BEGIN, bool STABLE>
 __global__ void BitonicArgCompareKernel(const VAL_T* values, INDEX_T* indices, const int half_segment_length, const int outer_segment_length, const int len) {
   const int thread_index = static_cast<int>(threadIdx.x + blockIdx.x * blockDim.x);
   const int segment_index = thread_index / outer_segment_length;
@@ -390,7 +411,8 @@ __global__ void BitonicArgCompareKernel(const VAL_T* values, INDEX_T* indices, c
         if (index_to_compare < len) {
           const INDEX_T this_index = indices[thread_index];
           const INDEX_T other_index = indices[index_to_compare];
-          if ((values[this_index] > values[other_index]) == ascending) {
+          if (BitonicGlobalShouldSwap<VAL_T, INDEX_T, ASCENDING, STABLE>(
+                  values[this_index], this_index, values[other_index], other_index, ascending)) {
             indices[thread_index] = other_index;
             indices[index_to_compare] = this_index;
           }
@@ -401,7 +423,8 @@ __global__ void BitonicArgCompareKernel(const VAL_T* values, INDEX_T* indices, c
       if (index_to_compare < len) {
         const INDEX_T this_index = indices[thread_index];
         const INDEX_T other_index = indices[index_to_compare];
-        if ((values[this_index] > values[other_index]) == ascending) {
+        if (BitonicGlobalShouldSwap<VAL_T, INDEX_T, ASCENDING, STABLE>(
+                values[this_index], this_index, values[other_index], other_index, ascending)) {
           indices[thread_index] = other_index;
           indices[index_to_compare] = this_index;
         }
@@ -410,7 +433,7 @@ __global__ void BitonicArgCompareKernel(const VAL_T* values, INDEX_T* indices, c
   }
 }
 
-template <typename VAL_T, typename INDEX_T, bool ASCENDING>
+template <typename VAL_T, typename INDEX_T, bool ASCENDING, bool STABLE>
 void BitonicArgSortGlobalHelper(const VAL_T* values, INDEX_T* indices, const size_t len) {
   int max_depth = 1;
   int len_to_shift = static_cast<int>(len) - 1;
@@ -421,51 +444,61 @@ void BitonicArgSortGlobalHelper(const VAL_T* values, INDEX_T* indices, const siz
   const int num_blocks = (static_cast<int>(len) + BITONIC_SORT_NUM_ELEMENTS - 1) / BITONIC_SORT_NUM_ELEMENTS;
   // Every pass is ordered after the previous one on the default stream; one
   // synchronize at the end surfaces errors instead of one per pass.
-  BitonicArgSortGlobalKernel<VAL_T, INDEX_T, ASCENDING><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(values, indices, static_cast<int>(len));
+  BitonicArgSortGlobalKernel<VAL_T, INDEX_T, ASCENDING, STABLE><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(values, indices, static_cast<int>(len));
   for (int depth = max_depth - 11; depth >= 1; --depth) {
     const int segment_length = (1 << (max_depth - depth));
     int half_segment_length = (segment_length >> 1);
     {
-      BitonicArgCompareKernel<VAL_T, INDEX_T, ASCENDING, true><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
+      BitonicArgCompareKernel<VAL_T, INDEX_T, ASCENDING, true, STABLE><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
         values, indices, half_segment_length, segment_length, static_cast<int>(len));
       half_segment_length >>= 1;
     }
     for (int inner_depth = depth + 1; inner_depth <= max_depth - 11; ++inner_depth) {
-      BitonicArgCompareKernel<VAL_T, INDEX_T, ASCENDING, false><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
+      BitonicArgCompareKernel<VAL_T, INDEX_T, ASCENDING, false, STABLE><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
         values, indices, half_segment_length, segment_length, static_cast<int>(len));
       half_segment_length >>= 1;
     }
-    BitonicArgSortMergeKernel<VAL_T, INDEX_T, ASCENDING><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
+    BitonicArgSortMergeKernel<VAL_T, INDEX_T, ASCENDING, STABLE><<<num_blocks, BITONIC_SORT_NUM_ELEMENTS>>>(
       values, indices, segment_length, static_cast<int>(len));
   }
   SynchronizeCUDADevice(__FILE__, __LINE__);
 }
 
 template <>
-void BitonicArgSortGlobal<double, data_size_t, false>(const double* values, data_size_t* indices, const size_t len) {
-  BitonicArgSortGlobalHelper<double, data_size_t, false>(values, indices, len);
+void BitonicArgSortGlobal<double, data_size_t, false, false>(const double* values, data_size_t* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<double, data_size_t, false, false>(values, indices, len);
 }
 
 template <>
-void BitonicArgSortGlobal<double, data_size_t, true>(const double* values, data_size_t* indices, const size_t len) {
-  BitonicArgSortGlobalHelper<double, data_size_t, true>(values, indices, len);
+void BitonicArgSortGlobal<double, data_size_t, true, false>(const double* values, data_size_t* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<double, data_size_t, true, false>(values, indices, len);
 }
 
 template <>
-void BitonicArgSortGlobal<label_t, data_size_t, false>(const label_t* values, data_size_t* indices, const size_t len) {
-  BitonicArgSortGlobalHelper<label_t, data_size_t, false>(values, indices, len);
-}
-
-// ascending: the weighted percentile path sorts this way so it can follow
-// WeightedPercentileFun directly (see PercentileGlobalKernel)
-template <>
-void BitonicArgSortGlobal<label_t, data_size_t, true>(const label_t* values, data_size_t* indices, const size_t len) {
-  BitonicArgSortGlobalHelper<label_t, data_size_t, true>(values, indices, len);
+void BitonicArgSortGlobal<double, data_size_t, true, true>(const double* values, data_size_t* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<double, data_size_t, true, true>(values, indices, len);
 }
 
 template <>
-void BitonicArgSortGlobal<data_size_t, int, true>(const data_size_t* values, int* indices, const size_t len) {
-  BitonicArgSortGlobalHelper<data_size_t, int, true>(values, indices, len);
+void BitonicArgSortGlobal<label_t, data_size_t, false, false>(const label_t* values, data_size_t* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<label_t, data_size_t, false, false>(values, indices, len);
+}
+
+// ascending + stable: the weighted percentile path sorts this way so it matches
+// CPU WeightedPercentileFun (std::stable_sort) on tied labels with unequal weights.
+template <>
+void BitonicArgSortGlobal<label_t, data_size_t, true, false>(const label_t* values, data_size_t* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<label_t, data_size_t, true, false>(values, indices, len);
+}
+
+template <>
+void BitonicArgSortGlobal<label_t, data_size_t, true, true>(const label_t* values, data_size_t* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<label_t, data_size_t, true, true>(values, indices, len);
+}
+
+template <>
+void BitonicArgSortGlobal<data_size_t, int, true, false>(const data_size_t* values, int* indices, const size_t len) {
+  BitonicArgSortGlobalHelper<data_size_t, int, true, false>(values, indices, len);
 }
 
 // cuda_plan key readback_kernel (see CopyFromCUDADeviceToMappedHost): 16-byte body plus byte tail
