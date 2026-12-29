@@ -10393,8 +10393,16 @@ void CUDASingleGPUTreeLearner::RefreshRareBinaryClassCache() {
   logged_rare_distributed_ = false;
 }
 
+void CUDASingleGPUTreeLearner::InvalidateGradientCaches() {
+  if (count_hist_cache_ != nullptr) {
+    count_hist_cache_->Clear();  // cuda_plan key forest_count_hist: gradients may hold new values at the same address
+  }
+  count_hist_logged_ = false;
+}
+
 void CUDASingleGPUTreeLearner::ResetTrainFieldDependentState() {
   RefreshRareBinaryClassCache();
+  InvalidateGradientCaches();
 }
 
 void CUDASingleGPUTreeLearner::SetQuantRareClassRowMult(const uint8_t* row_mult, data_size_t num_data) {
@@ -10648,6 +10656,7 @@ void CUDASingleGPUTreeLearner::ResetTrainingData(
   if (count_hist_cache_ != nullptr) {
     count_hist_cache_->Clear();  // cuda_plan key forest_count_hist: the gradient arrays get other values
   }
+  count_hist_logged_ = false;
   cuda_histogram_constructor_->ResetTrainingData(train_data, share_state_.get());
   // a dataset without a usable feature (all filtered, e.g. by feature_pre_filter) has no histogram offsets: zero
   // bins, as in Init

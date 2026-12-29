@@ -62,6 +62,8 @@ class CUDASingleGPUTreeLearner: public SerialTreeLearner, public NCCLInfo {
 
   void ResetTrainFieldDependentState() override;
 
+  void InvalidateGradientCaches() override;
+
   void SetQuantRareClassRowMult(const uint8_t* row_mult, data_size_t num_data) override;
 
   /*! \brief Override rare-class binary detection for a batched CUDA ensemble member (-1 clears override). */

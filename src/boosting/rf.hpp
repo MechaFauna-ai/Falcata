@@ -233,6 +233,16 @@ class RF : public GBDT {
     last_boosting_field_version_ = (train_data_ != nullptr) ? train_data_->field_version() : 0;
     size_t total_size = static_cast<size_t>(num_data_) * num_outputs;
     objective_function_->SetActiveTargets({});  // a gbdt that used the objective before may have stopped targets
+    // Gradients are rewritten in place into the same buffers: invalidate per-pointer gradient caches (e.g., CUDA
+    // forest_count_hist) on the main learner and every feature-view learner without discarding unrelated label caches.
+    if (tree_learner_ != nullptr) {
+      tree_learner_->InvalidateGradientCaches();
+    }
+    for (auto& view_learner : feature_view_learners_) {
+      if (view_learner != nullptr) {
+        view_learner->InvalidateGradientCaches();
+      }
+    }
     #ifdef USE_CUDA
     // cuda_plan key rf_device_objective: the objective's kernel computes the gradients into device memory, where
     // they stay for every tree; the init score column is kept on the device only for the objectives that renew leaf

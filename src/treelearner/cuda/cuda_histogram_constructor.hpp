@@ -332,7 +332,9 @@ struct CUDACountHistCodes {
 /*!
  * \brief cuda_plan key forest_count_hist: the codes of each constant gradient array a forest's learners train on,
  *        keyed by the array's device pointer, built on first use (Get) and shared by a booster learner and its forest
- *        slots (thread-safe). Cleared when the training data or config is reset (the arrays may then hold other values).
+ *        slots (Get is mutex-synchronized for concurrent slot lookups). Cleared between trees (after forest slot
+ *        threads have joined) whenever training data, config, or in-place training fields/gradients (labels, weights,
+ *        row_mult, RF::Boosting) change, since the arrays may then hold other values at the same address.
  */
 class CUDACountHistCache {
  public:
