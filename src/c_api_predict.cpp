@@ -1224,12 +1224,8 @@ static void TransposeCSCToCSR(const void* col_ptr, int col_ptr_type, const int32
 
 static inline int ResolvePredictThreads(int config_num_threads) {
 #ifdef _OPENMP
-  int n = (config_num_threads > 0) ? config_num_threads : omp_get_max_threads();
-  const int max_cap = OMP_GET_MAX_NUM_THREADS();
-  if (max_cap > 0 && n > max_cap) {
-    n = max_cap;
-  }
-  return n > 0 ? n : 1;
+  const int requested = (config_num_threads > 0) ? config_num_threads : omp_get_max_threads();
+  return OMP_CLAMP_THREADS(requested);
 #else
   (void)config_num_threads;
   return 1;

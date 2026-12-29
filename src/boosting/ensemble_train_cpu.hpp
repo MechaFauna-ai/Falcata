@@ -1518,7 +1518,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
             static_cast<size_t>(std::max(31, base_config.num_leaves)) *
                 static_cast<size_t>(std::max(1, train_data->num_features())) * 4096ULL);
     const int mem_cap = (max_ws > 0) ? static_cast<int>(std::max<size_t>(1, (max_ws / 3) / per_slot_est)) : 4;
-    const int eff_threads = std::max(1, (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS());
+    const int eff_threads = OMP_RESOLVE_THREADS(base_config.num_threads);
     const int hw_threads = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
     const int hw_cap = std::min(6, std::max(2, hw_threads / 3));
     metal_slots = std::max(1, std::min({num_members, mem_cap, hw_cap, eff_threads}));
@@ -1605,7 +1605,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       ran_concurrent_metal = true;
       reported_slots = metal_slots;
       reported_waves = (num_members + metal_slots - 1) / metal_slots;
-      const int eff_omp = (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS();
+      const int eff_omp = OMP_RESOLVE_THREADS(base_config.num_threads);
       const int worker_omp = std::max(1, eff_omp / metal_slots);
       const ScopedOmpNumThreads omp_guard(worker_omp);
 
@@ -1922,7 +1922,7 @@ inline CpuEnsembleTrainResult TrainEnsembleHostOrMetal(
       ran_concurrent_lockstep_metal = true;
       reported_slots = metal_slots;
       reported_waves = (num_members + metal_slots - 1) / metal_slots;
-      const int eff_omp = (base_config.num_threads > 0) ? base_config.num_threads : OMP_NUM_THREADS();
+      const int eff_omp = OMP_RESOLVE_THREADS(base_config.num_threads);
       const int worker_omp = std::max(1, eff_omp / metal_slots);
       const ScopedOmpNumThreads omp_guard(worker_omp);
 

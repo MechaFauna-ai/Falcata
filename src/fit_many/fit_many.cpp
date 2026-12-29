@@ -46,10 +46,7 @@ inline uint8_t LookupBin(double val, const double* bounds, int32_t n_bounds) {
 }
 
 inline int32_t ResolveNumThreads(int32_t requested) {
-  if (requested > 0) {
-    return requested;
-  }
-  return OMP_NUM_THREADS();
+  return OMP_RESOLVE_THREADS(requested);
 }
 
 }  // namespace

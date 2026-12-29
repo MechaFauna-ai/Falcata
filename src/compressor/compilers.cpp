@@ -721,7 +721,7 @@ void RunLlvmRangeParallel(void* fn_ptr,
                           double* out) {
   using RangeFn = void (*)(const float*, int64_t, int64_t, int, int, double*);
   RangeFn fn = reinterpret_cast<RangeFn>(fn_ptr);
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   if (nthreads <= 1 || num_rows < 256) {
     fn(data, 0, num_rows, num_cols, raw_score, out);
     return;
@@ -1333,7 +1333,7 @@ void TensorModel::PredictFloat32(const float* data,
   }
 
   constexpr float kZeroLim = static_cast<float>(kZeroThreshold);
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   const int eff_threads = (num_rows >= 64) ? std::max(1, nthreads) : 1;
   (void)eff_threads;
   const int num_blocks = static_cast<int>(data_.blocks.size());
@@ -1669,7 +1669,7 @@ void CompiledNativeModel::PredictFloat32(const float* data,
   if (kind_ == NativeCompilerKind::kC) {
     using BatchFn = void (*)(const float*, int64_t, int, int, int, double*);
     BatchFn fn = reinterpret_cast<BatchFn>(fn_ptr_);
-    const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+    const int nthreads = OMP_RESOLVE_THREADS(num_threads);
     fn(data, num_rows, num_cols, raw_score ? 1 : 0, nthreads, out);
   } else {
     RunLlvmRangeParallel(fn_ptr_, data, num_rows, num_cols, raw_score ? 1 : 0, num_threads, out);

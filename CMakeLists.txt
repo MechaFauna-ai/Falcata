@@ -1558,6 +1558,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_gbdt_rollback_empty_split_pathsmooth.cpp
       tests/cpp_tests/test_rf_refit_oblivious_pgbm_fixes.cpp
       tests/cpp_tests/test_refit_bagging_by_query.cpp
+      tests/cpp_tests/test_four_minor_defects_1535.cpp
       tests/cpp_tests/test_security_deserialization.cpp
       tests/cpp_tests/test_ensemble_selector.cpp
       tests/cpp_tests/test_cross_fit_teacher.cpp

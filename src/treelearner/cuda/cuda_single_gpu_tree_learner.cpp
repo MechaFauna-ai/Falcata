@@ -6596,8 +6596,8 @@ int CUDASingleGPUTreeLearner::TrainDeviceLevels(CUDATree* tree, const int num_le
       cfg.cat.bitset_slab = cuda_batch_cat_bitset_.RawData();
       cfg.cat.lens = cuda_batch_cat_lens_.RawData();
       cfg.cat.bitset_stride = static_cast<int>(batch_cat_bitset_stride_);
-      cfg.cat.bin_to_value = cuda_categorical_bin_to_value_;
-      cfg.cat.bin_offsets = cuda_categorical_bin_offsets_;
+      cfg.cat.bin_to_value = cuda_categorical_bin_to_value_.RawDataReadOnly();
+      cfg.cat.bin_offsets = cuda_categorical_bin_offsets_.RawDataReadOnly();
     } else {
       CHECK_GE(cuda_device_tree_cat_record_index_.Size(), level_splits);
       cfg.cat.record_index = cuda_device_tree_cat_record_index_.RawData();
@@ -10039,7 +10039,7 @@ int CUDASingleGPUTreeLearner::ApplySplit(CUDATree* tree, const CUDASplitInfo* be
                               expected_right_leaf_index,
                               split_inner_feature,
                               leaf_best_split_threshold_[leaf_index],
-                              cuda_bitset_inner_,
+                              cuda_bitset_inner_.RawData(),
                               static_cast<int>(cuda_bitset_inner_len_),
                               leaf_best_split_default_left_[leaf_index],
                               orig_num_data,
@@ -10133,9 +10133,9 @@ int CUDASingleGPUTreeLearner::ApplySplit(CUDATree* tree, const CUDASplitInfo* be
                                      real_feature,
                                      missing_type,
                                      best_split_info,
-                                     cuda_bitset_,
+                                     cuda_bitset_.RawData(),
                                      cuda_bitset_len_,
-                                     cuda_bitset_inner_,
+                                     cuda_bitset_inner_.RawData(),
                                      cuda_bitset_inner_len_);
     if (vec_num_targets_ > 1 && !vec_needs_full_refit_) {
       // same as the numerical branch: the split kernel wrote the target-0
@@ -12293,8 +12293,8 @@ void CUDASingleGPUTreeLearner::StartTrainAsync(const score_t* gradients, const s
         cfg.cat.lens = cuda_batch_cat_lens_.RawData();
         cfg.cat.bitset_stride = static_cast<int>(batch_cat_bitset_stride_);
         cfg.cat.bitset_inner_stride = static_cast<int>(batch_cat_bitset_inner_stride_);
-        cfg.cat.bin_to_value = cuda_categorical_bin_to_value_;
-        cfg.cat.bin_offsets = cuda_categorical_bin_offsets_;
+        cfg.cat.bin_to_value = cuda_categorical_bin_to_value_.RawDataReadOnly();
+        cfg.cat.bin_offsets = cuda_categorical_bin_offsets_.RawDataReadOnly();
       }
       const int max_total_splits = std::min((1 << device_levels) - 1, config_->num_leaves - 1);
       const bool lean_end = FalcataPlan::Get().device_tree_lean_end && device_levels >= 2;
@@ -14033,8 +14033,8 @@ void CUDASingleGPUTreeLearner::AllocateBitset() {
     const size_t cuda_bitset_inner_max_size = std::max(static_cast<size_t>((max_cat_num_bin + 31) / 32), static_cast<size_t>(1));
     batch_cat_bitset_stride_ = cuda_bitset_max_size;
     batch_cat_bitset_inner_stride_ = cuda_bitset_inner_max_size;
-    AllocateCUDAMemory<uint32_t>(&cuda_bitset_, cuda_bitset_max_size, __FILE__, __LINE__);
-    AllocateCUDAMemory<uint32_t>(&cuda_bitset_inner_, cuda_bitset_inner_max_size, __FILE__, __LINE__);
+    cuda_bitset_.ResizeDiscard(cuda_bitset_max_size);
+    cuda_bitset_inner_.ResizeDiscard(cuda_bitset_inner_max_size);
     // presize the trees' categorical record buffers to the per-tree bound (num_leaves - 1 categorical splits of
     // at most the per-split bitset words), capped at 1 MiB each; past the cap they grow by doubling
     const size_t max_cat_splits = static_cast<size_t>(std::max(config_->num_leaves - 1, 1));
@@ -14044,7 +14044,7 @@ void CUDASingleGPUTreeLearner::AllocateBitset() {
       std::min(max_cat_splits * cuda_bitset_inner_max_size, kCatArenaReserveCapWords));
     const int max_cat_in_split = std::max(1, max_cat_num_bin / 2);
     const int num_blocks = (max_cat_in_split + CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE - 1) / CUDA_SINGLE_GPU_TREE_LEARNER_BLOCK_SIZE;
-    AllocateCUDAMemory<size_t>(&cuda_block_bitset_len_buffer_, num_blocks, __FILE__, __LINE__);
+    cuda_block_bitset_len_buffer_.ResizeDiscard(static_cast<size_t>(num_blocks));
 
     for (int i = 0; i < train_data_->num_features(); ++i) {
       const BinMapper* bin_mapper = train_data_->FeatureBinMapper(i);
@@ -14067,11 +14067,14 @@ void CUDASingleGPUTreeLearner::AllocateBitset() {
         }
       }
     }
-    InitCUDAMemoryFromHostMemory<int>(&cuda_categorical_bin_offsets_, categorical_bin_offsets_.data(), categorical_bin_offsets_.size(), __FILE__, __LINE__);
-    InitCUDAMemoryFromHostMemory<int>(&cuda_categorical_bin_to_value_, categorical_bin_to_value_.data(), categorical_bin_to_value_.size(), __FILE__, __LINE__);
+    cuda_categorical_bin_offsets_.InitFromHostVector(categorical_bin_offsets_);
+    cuda_categorical_bin_to_value_.InitFromHostVector(categorical_bin_to_value_);
   } else {
-    cuda_bitset_ = nullptr;
-    cuda_bitset_inner_ = nullptr;
+    cuda_bitset_.Clear();
+    cuda_bitset_inner_.Clear();
+    cuda_block_bitset_len_buffer_.Clear();
+    cuda_categorical_bin_offsets_.Clear();
+    cuda_categorical_bin_to_value_.Clear();
   }
   cuda_bitset_len_ = 0;
   cuda_bitset_inner_len_ = 0;

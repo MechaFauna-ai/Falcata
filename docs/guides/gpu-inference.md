@@ -38,8 +38,8 @@ When `device=None`, Falcata decides on the host before initializing CUDA or Meta
 3. **Everything else** (sparse matrices, Arrow/Polars tables, text files, CPU-trained models, or `pred_contrib=True` / `pred_interactions=True` on a host array):
    - Uses the CPU predictor.
 
-!!! warning "Forking processes after GPU prediction"
-    A call that runs on the GPU initializes a CUDA context in the current process. If your application forks child processes that use CUDA, pass `device="cpu"` for any predictions executed before `fork()`.
+!!! warning "Forking processes after GPU or multi-threaded CPU work"
+    A call that runs on the GPU initializes a CUDA context in the current process, and multi-threaded CPU training or prediction initializes the OpenMP thread pool. Neither survives POSIX `fork()` cleanly. Prefer `multiprocessing.set_start_method("spawn")` (or `multiprocessing.get_context("spawn")`) for multi-threaded or GPU child processes; if a child is forked after multi-threaded CPU work, Falcata automatically falls back to 1 OpenMP thread to avoid deadlocking on the inherited thread pool. For GPU-only fork avoidance before `fork()`, pass `device="cpu"`.
 
 !!! note "Errors never silently fall back on CUDA"
     If `device="cuda"` or a CUDA device array encounters a CUDA failure, Falcata raises an error immediately rather than silently falling back to CPU. On `device="metal"`, linear-tree models predict on CPU and unsupported vector-leaf modes (TreeSHAP, early stopping, column-major input) fall back to CPU with a logged warning (see the [Apple Silicon (Metal) Guide](apple-silicon-metal.md#explicit-metal-prediction-devicemetal)).

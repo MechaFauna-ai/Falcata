@@ -886,7 +886,7 @@ void AddModel::PredictFloat32(const float* data,
   const ObjectiveFunction* obj = (!raw_score && objective_ != nullptr) ? objective_.get() : nullptr;
   const double inv_avg = (!raw_score && average_divisor_ > 1.0) ? (1.0 / average_divisor_) : 1.0;
 
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   if (nthreads <= 1 || num_rows < 256) {
     for (int64_t r = 0; r < num_rows; ++r) {
       const float* row = data + r * static_cast<int64_t>(num_cols);
@@ -961,7 +961,7 @@ void AddModel::PredictFloat64(const double* data,
   const ObjectiveFunction* obj = (!raw_score && objective_ != nullptr) ? objective_.get() : nullptr;
   const double inv_avg = (!raw_score && average_divisor_ > 1.0) ? (1.0 / average_divisor_) : 1.0;
 
-  const int nthreads = (num_threads > 0) ? num_threads : OMP_NUM_THREADS();
+  const int nthreads = OMP_RESOLVE_THREADS(num_threads);
   if (nthreads <= 1 || num_rows < 256) {
     for (int64_t r = 0; r < num_rows; ++r) {
       const double* row = data + r * static_cast<int64_t>(num_cols);

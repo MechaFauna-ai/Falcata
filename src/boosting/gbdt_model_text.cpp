@@ -11,7 +11,10 @@
 #include <Falcata/utils/openmp_wrapper.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -1167,6 +1170,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
   auto p = c_str;
   auto end = p + len;
   std::unordered_map<std::string, std::string> key_vals;
+  bool saw_end_of_trees = false;
   while (p < end) {
     auto line_len = Common::GetLine(p);
     if (line_len > 0) {
@@ -1176,6 +1180,7 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       // line for a feature named "a=b" reads "a=b=3" and must not be parsed
       // as one. This is every FALB metadata block, which is a zero-tree model.
       if (cur_line == "end of trees") {
+        saw_end_of_trees = true;
         break;
       }
       if (!Common::StartsWith(cur_line, "Tree=")) {
@@ -1339,7 +1344,33 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
       p = Common::SkipNewLine(p);
     }
   } else {
-    std::vector<size_t> tree_sizes = CommonC::StringToArray<size_t>(key_vals[tree_sizes_key].c_str(), ' ');
+    const std::string& raw_tree_sizes = key_vals[tree_sizes_key];
+    const auto size_tokens = Common::Split(raw_tree_sizes.c_str(), ' ');
+    std::vector<size_t> tree_sizes;
+    tree_sizes.reserve(size_tokens.size());
+    for (size_t i = 0; i < size_tokens.size(); ++i) {
+      const std::string& tok = size_tokens[i];
+      if (tok.empty() ||
+          !std::all_of(tok.begin(), tok.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+        Log::Fatal("Model format error: invalid tree_sizes entry at tree %zu", i);
+      }
+      uint64_t val = 0;
+      const char* end_ptr = Common::Atoi(tok.c_str(), &val);
+      if (end_ptr == tok.c_str() || *end_ptr != '\0' || val == 0 ||
+          val > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        Log::Fatal("Model format error: invalid tree_sizes entry at tree %zu", i);
+      }
+      // Also catch uint64_t wraparound during decimal parsing (e.g. > UINT64_MAX).
+      if (tok.size() >= 20) {
+        char* strtoull_end = nullptr;
+        errno = 0;
+        const auto checked = std::strtoull(tok.c_str(), &strtoull_end, 10);
+        if (errno == ERANGE || strtoull_end != tok.c_str() + tok.size() || static_cast<uint64_t>(checked) != val) {
+          Log::Fatal("Model format error: invalid tree_sizes entry at tree %zu", i);
+        }
+      }
+      tree_sizes.push_back(static_cast<size_t>(val));
+    }
     std::vector<size_t> tree_boundaries(tree_sizes.size() + 1, 0);
     int num_trees = static_cast<int>(tree_sizes.size());
     const size_t remaining = static_cast<size_t>(end - p);
@@ -1393,6 +1424,9 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     OMP_THROW_EX();
     p += std::min(tree_boundaries[num_trees], last_tree_end);
   }
+  if (models_.empty() && !saw_end_of_trees) {
+    Log::Fatal("Model format error: unexpected end of model before trees or 'end of trees'");
+  }
   ValidateLeafValueDimensions();
   ResetLazyShrinkage();
   InvalidateFlatForest();
@@ -1425,7 +1459,9 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     if (line_len > 0) {
       std::string cur_line(p, line_len);
       if (section == kFooterNone) {
-        if (cur_line == std::string("parameters:")) {
+        if (cur_line == std::string("end of trees")) {
+          saw_end_of_trees = true;
+        } else if (cur_line == std::string("parameters:")) {
           section = kFooterParameters;
         } else if (cur_line == std::string("parser:")) {
           section = kFooterParser;
@@ -1490,6 +1526,15 @@ bool GBDT::LoadModelFromString(const char* buffer, size_t len) {
     }
     p += line_len;
     p = Common::SkipNewLine(p);
+  }
+  if (key_vals.count(tree_sizes_key) && !saw_end_of_trees) {
+    Log::Fatal("Model format error: missing 'end of trees' marker");
+  }
+  if (section == kFooterParameters) {
+    Log::Fatal("Model format error: unterminated parameters section");
+  }
+  if (section == kFooterParser) {
+    Log::Fatal("Model format error: unterminated parser section");
   }
   if (!param_ss.str().empty()) {
     loaded_parameter_ = param_ss.str();

@@ -164,12 +164,34 @@ class AddModel(CompressedModel):
         }
 
     def __setstate__(self, state: Dict[str, Any]) -> None:
-        restored = type(self).from_bytes(state["payload"])
-        self.__dict__.update(restored.__dict__)
-        self.mode = state["mode"]
-        self.stats = state["stats"]
-        self._pre_transform = state.get("pre_transform")
+        if not isinstance(state, dict):
+            raise TypeError(f"Expected dict state for {type(self).__name__}, got {type(state).__name__}")
+        payload = state["payload"]
+        mode = state["mode"]
+        stats = state["stats"]
+        pre_transform = state.get("pre_transform")
+        if not isinstance(payload, (bytes, bytearray)):
+            raise TypeError(f"Expected bytes payload for {type(self).__name__}, got {type(payload).__name__}")
+        restored = type(self).from_bytes(bytes(payload))
+        handle = restored._handle
         restored._handle = None
+        old_handle = getattr(self, "_handle", None)
+        self._handle = None
+        if (
+            old_handle is not None
+            and old_handle.value
+            and old_handle.value != (handle.value if handle is not None else None)
+        ):
+            try:
+                _LIB.FLC_AddFree(old_handle)
+            except Exception:
+                pass
+        restored_dict = restored.__dict__.copy()
+        restored_dict["_handle"] = handle
+        self.__dict__.update(restored_dict)
+        self.mode = mode
+        self.stats = stats
+        self._pre_transform = pre_transform
 
 
 def compress_add(

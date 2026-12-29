@@ -47,7 +47,7 @@ GeurtsData PrepareGeurts(const RangerFitInput& input, const RangerParams& params
   const int32_t n = input.n_rows;
   const int32_t p = input.n_features;
   const bool is_reg = params.task_type == kRangerTaskRegression;
-  d.n_threads = (params.num_threads > 0) ? params.num_threads : OMP_NUM_THREADS();
+  d.n_threads = OMP_RESOLVE_THREADS(params.num_threads);
   d.n_classes = is_reg ? 1 : std::max(2, input.num_classes);
   d.mtry = std::min(p, (params.mtry > 0) ? params.mtry
                                          : std::max(1, static_cast<int32_t>(std::sqrt(static_cast<double>(p)))));

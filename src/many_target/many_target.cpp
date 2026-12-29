@@ -139,7 +139,7 @@ void TargetSource::Standardized(const int t, float* out) const {
 
 namespace {
 
-int NumThreads(const Params& p) { return p.num_threads > 0 ? p.num_threads : OMP_NUM_THREADS(); }
+int NumThreads(const Params& p) { return OMP_RESOLVE_THREADS(p.num_threads); }
 
 struct Best {
   double gain = -1.0;

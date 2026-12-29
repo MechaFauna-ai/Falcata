@@ -471,8 +471,9 @@ void VotingParallelTreeLearner<TREELEARNER_T>::FindBestSplitsFromHistograms(cons
   double smaller_leaf_parent_output = this->GetParentOutput(tree, this->smaller_leaf_splits_global_.get());
   double larger_leaf_parent_output = this->GetParentOutput(tree, this->larger_leaf_splits_global_.get());
   // find best split from local aggregated histograms
+  const int eff_threads = OMP_CLAMP_THREADS(this->share_state_->num_threads);
   OMP_INIT_EX();
-#pragma omp parallel for schedule(static) num_threads(this->share_state_->num_threads)
+#pragma omp parallel for schedule(static) num_threads(eff_threads)
   for (int feature_index = 0; feature_index < this->num_features_; ++feature_index) {
     OMP_LOOP_EX_BEGIN();
     const int tid = omp_get_thread_num();
