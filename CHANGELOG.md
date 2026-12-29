@@ -30,6 +30,8 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   `get_version_info()`. Several fitted objects of these modules cannot be pickled yet; see the release notes.
 - **Models change:** oblivious trees on the CPU with weights or a non-constant Hessian (binary, multiclass, ranking) use
   exact row counts, so `min_data_in_leaf` holds for every leaf that has rows (#1435).
+  The rows are counted only for the features that can still win a level, which keeps training close to the 1.4.0 speed
+  (#1520).
 - Changed: NaN labels are an error for single-target objectives. They were trained as 0 (#1347).
 - **Models change:** GOSS (#1145), `pos_bagging_fraction`/`neg_bagging_fraction` and `bagging_by_query` (#1159) draw their rows
   on the GPU with `device_type=cuda`, so other rows are drawn. If a falling learning rate brings training
