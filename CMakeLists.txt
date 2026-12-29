@@ -1530,6 +1530,7 @@ if(BUILD_CPP_TEST)
       tests/cpp_tests/test_multiclass_early_stop.cpp
       tests/cpp_tests/test_multiclass_softmax_tiling.cpp
       tests/cpp_tests/test_missing_label_mask.cpp
+      tests/cpp_tests/test_monotone_constraints_missing.cpp
       tests/cpp_tests/test_nan_label_validation.cpp
       tests/cpp_tests/test_nccl_row_split.cpp
       tests/cpp_tests/test_ndcg_reinitialization.cpp

@@ -79,6 +79,8 @@ struct CUDAAdvancedMonotoneBounds {
   double left_max;
   double right_min;
   double right_max;
+  double missing_min;
+  double missing_max;
 };
 
 struct CUDAAdvancedMonotoneBoundsView {

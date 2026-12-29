@@ -458,6 +458,8 @@ class FeatureHistogram {
       double lout = calc_output(lg, lh, lc);
       double rout = calc_output(rg, rh, rc);
       if (use_mc) {
+        constraints->SetMissingDirection(
+            (meta_->missing_type != MissingType::None) ? (go_left ? -1 : 1) : 0);
         const BasicConstraint lcons = constraints->LeftToBasicConstraint();
         const BasicConstraint rcons = constraints->RightToBasicConstraint();
         if (lcons.min > lcons.max || rcons.min > rcons.max) {
@@ -651,7 +653,8 @@ class FeatureHistogram {
         meta_->config->path_smooth, right_count, parent_output);
     int8_t monotone_type = 0;
     if (constraints != nullptr) {
-      constraints->InitCumulativeConstraints(true);
+      const int forced_missing_dir = (meta_->missing_type != MissingType::None) ? -1 : 0;
+      constraints->InitCumulativeConstraints(true, forced_missing_dir);
       if (constraints->ConstraintDifferentDependingOnThreshold() && meta_->num_bin >= 2) {
         const uint32_t clamped_thr =
             std::min<uint32_t>(threshold, static_cast<uint32_t>(meta_->num_bin - 2));
@@ -767,7 +770,8 @@ class FeatureHistogram {
         meta_->config->max_delta_step, meta_->config->path_smooth, right_count,
         parent_output);
     if (constraints != nullptr) {
-      constraints->InitCumulativeConstraints(true);
+      const int forced_missing_dir = (meta_->missing_type != MissingType::None) ? -1 : 0;
+      constraints->InitCumulativeConstraints(true, forced_missing_dir);
       const BasicConstraint left_b = constraints->LeftToBasicConstraint();
       const BasicConstraint right_b = constraints->RightToBasicConstraint();
       if (left_b.min > left_b.max || right_b.min > right_b.max) {
@@ -1013,7 +1017,13 @@ class FeatureHistogram {
         USE_MC && constraints->ConstraintDifferentDependingOnThreshold();
 
     if (USE_MC) {
-      constraints->InitCumulativeConstraints(REVERSE);
+      int missing_dir = 0;
+      if (meta_->missing_type != MissingType::None) {
+        const bool effective_default_left =
+            (meta_->missing_type == MissingType::NaN && num_bin <= 2) ? false : REVERSE;
+        missing_dir = effective_default_left ? -1 : 1;
+      }
+      constraints->InitCumulativeConstraints(REVERSE, missing_dir);
     }
 
     // the first position to visit at or after t, in scan order

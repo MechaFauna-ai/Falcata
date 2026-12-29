@@ -48,27 +48,40 @@ def _assert_trees_break_the_constraints(booster):
         copy.reset_parameter({"monotone_constraints": CONSTRAINTS})
 
 
+def _legacy_violating_model(device, method, data):
+    """Build a legacy model whose trees violate CONSTRAINTS while declaring CONSTRAINTS in its model text."""
+    falling = _train(_params(device, constraints=[-1, 0, 0, 0]), (data[0], -data[1]), 10)
+    header = "monotone_constraints=-1 0 0 0"
+    param_line = "[monotone_constraints: -1,0,0,0]"
+    text = falling.model_to_string()
+    assert header in text
+    assert param_line in text
+    text = text.replace(header, "monotone_constraints=1 -1 0 0")
+    text = text.replace(param_line, "[monotone_constraints: 1,-1,0,0]")
+    text = text.replace("[monotone_constraints_method: intermediate]", f"[monotone_constraints_method: {method}]")
+    return flc.Booster(model_str=text)
+
+
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("method", ["intermediate", "advanced"])
 def test_unchanged_constraints_are_not_refused(method, device, data):
     params = _params(device, method)
-    first = _train(params, data)
-    if device == "cpu":
-        _assert_trees_break_the_constraints(first)  # otherwise this test shows nothing
+    legacy = _legacy_violating_model(device, method, data)
+    _assert_trees_break_the_constraints(legacy)  # otherwise this test shows nothing
     schedule = flc.reset_parameter(learning_rate=lambda i: 0.1 * 0.99**i)
 
-    assert _train(params, data, 5, init_model=first).num_trees() == 35
-    assert _train(params, data, 5, init_model=flc.Booster(model_str=first.model_to_string())).num_trees() == 35
+    assert _train(params, data, 5, init_model=legacy).num_trees() == 15
+    assert _train(params, data, 5, init_model=flc.Booster(model_str=legacy.model_to_string())).num_trees() == 15
     assert _train(params, data, callbacks=[schedule]).num_trees() == 30
     history = flc.cv(params, flc.Dataset(*data), 30, nfold=2, stratified=False, callbacks=[schedule])
     assert len(history["valid l2-mean"]) == 30
-    refitted = first.refit(*data)
-    assert refitted.num_trees() == 30
-    assert _train(params, data, 5, init_model=refitted).num_trees() == 35
-    live = _train(params, data, keep_training_booster=True)
+    refitted = legacy.refit(*data)
+    assert refitted.num_trees() == 10
+    assert _train(params, data, 5, init_model=refitted).num_trees() == 15
+    live = _train(params, data, 5, init_model=legacy, keep_training_booster=True)
     live.reset_parameter({"lambda_l2": 1.0})
     live.update()
-    assert live.num_trees() == 31
+    assert live.num_trees() == 16
     assert live.dump_model()["monotone_constraints"] == CONSTRAINTS
 
 

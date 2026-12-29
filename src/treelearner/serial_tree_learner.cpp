@@ -111,6 +111,7 @@ void SerialTreeLearner::Init(const Dataset* train_data, bool is_constant_hessian
   // push split information for all leaves
   best_split_per_leaf_.resize(config_->num_leaves);
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  constraints_->SetFeatureMeta(train_data_);
 
   // initialize splits for leaf
   smaller_leaf_splits_.reset(new LeafSplits(train_data_->num_data(), config_));
@@ -206,6 +207,9 @@ void SerialTreeLearner::ResetTrainingDataInner(const Dataset* train_data,
   train_data_ = train_data;
   num_data_ = train_data_->num_data();
   CHECK_EQ(num_features_, train_data_->num_features());
+  if (constraints_ != nullptr) {
+    constraints_->SetFeatureMeta(train_data_);
+  }
   // a bagging subset is refilled in place, so its address does not tell that the rows changed
   small_node_search_.InvalidateColumns();
   if (reset_multi_val_bin) {
@@ -324,6 +328,7 @@ void SerialTreeLearner::ResetConfig(const Config* config) {
     oblivious_cegb_.Reset();
   }
   constraints_.reset(LeafConstraintsBase::Create(config_, config_->num_leaves, train_data_->num_features()));
+  constraints_->SetFeatureMeta(train_data_);
   if (!config_->honest && honest_est_active_) {
     honest_est_active_ = false;
     if (data_partition_ != nullptr) {
@@ -1483,7 +1488,8 @@ int32_t SerialTreeLearner::ForceSplits(Tree* tree, int* left_leaf,
         if (train_data_->FeatureBinMapper(left_inner_feature_index)->bin_type() == BinType::NumericalBin) {
           constraints_->RecomputeConstraintsIfNeeded(
               constraints_.get(), left_inner_feature_index, ~(*left_leaf),
-              static_cast<uint32_t>(train_data_->FeatureNumBin(left_inner_feature_index)));
+              static_cast<uint32_t>(train_data_->FeatureNumBin(left_inner_feature_index)),
+              train_data_->FeatureBinMapper(left_inner_feature_index)->missing_type());
         }
         left_constraint = constraints_->GetFeatureConstraint(*left_leaf, left_inner_feature_index);
       }
@@ -1520,7 +1526,8 @@ int32_t SerialTreeLearner::ForceSplits(Tree* tree, int* left_leaf,
         if (train_data_->FeatureBinMapper(right_inner_feature_index)->bin_type() == BinType::NumericalBin) {
           constraints_->RecomputeConstraintsIfNeeded(
               constraints_.get(), right_inner_feature_index, ~(*right_leaf),
-              static_cast<uint32_t>(train_data_->FeatureNumBin(right_inner_feature_index)));
+              static_cast<uint32_t>(train_data_->FeatureNumBin(right_inner_feature_index)),
+              train_data_->FeatureBinMapper(right_inner_feature_index)->missing_type());
         }
         right_constraint = constraints_->GetFeatureConstraint(*right_leaf, right_inner_feature_index);
       }
@@ -2143,7 +2150,8 @@ void SerialTreeLearner::ComputeBestSplitForFeatureWithScratch(
   if (is_feature_numerical & !config_->monotone_constraints.empty()) {
     constraints_->RecomputeConstraintsIfNeeded(
         constraints_.get(), feature_index, ~(leaf_splits->leaf_index()),
-        train_data_->FeatureNumBin(feature_index));
+        train_data_->FeatureNumBin(feature_index),
+        train_data_->FeatureBinMapper(feature_index)->missing_type());
   }
   scratch_split->ResetAll();
   if (is_feature_numerical && config_->missing_value_policy != std::string("default_direction")) {
