@@ -166,6 +166,8 @@ def partial_dependence(
     raw_score : bool, optional
         If True, compute PDP in raw margin space; if False, apply model output transform
         (e.g. probability, exp rate). Defaults to True for ``'recursion'`` and False for ``'brute'``.
+        For random forests, raw scores are the average over the trees with ``'recursion'``, and their sum with
+        ``'brute'``, as in ``predict(raw_score=True)``.
     sample_weight : array-like of shape (n_samples,), optional
         Non-negative observation weights for ``method='brute'``.
     start_iteration : int, default=0
