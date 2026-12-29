@@ -16077,11 +16077,17 @@ FALCATA_C_EXPORT int FLC_DatasetCreateFromPlinkBed(const char* bed_path,
  * \brief Create a Dataset directly from a PLINK 2 ``.pgen`` file (+ optional ``.pvar``/``.psam``)
  *        without expanding 1-bit/2-bit genotypes to bytes on the host.
  *
+ * Supports PLINK 2 unphased biallelic hardcall modes ``0x02``, ``0x10``, and ``0x11``.
+ * Fixed-width dosage modes (``0x03``/``0x04``) and records with auxiliary tracks
+ * (multiallelic, phased hardcalls, or dosages) are rejected. If positive ``n_samples`` or
+ * ``n_variants`` are supplied (directly or via companion ``.psam``/``.pvar``), they must match
+ * the ``.pgen`` header dimensions.
+ *
  * \param pgen_path        Path to ``.pgen`` file
  * \param pvar_path        Optional path to ``.pvar``/``.bim`` file for variant names/counts
  * \param psam_path        Optional path to ``.psam``/``.fam`` file for sample counts
- * \param n_samples        Sample count (``<= 0`` to read from ``.pgen`` header or ``.psam``)
- * \param n_variants       Variant count (``<= 0`` to read from ``.pgen`` header or ``.pvar``)
+ * \param n_samples        Expected sample count (``<= 0`` to read from ``.pgen`` header)
+ * \param n_variants       Expected variant count (``<= 0`` to read from ``.pgen`` header)
  * \param parameters       Optional Falcata Dataset parameters string
  * \param[out] out         Created DatasetHandle
  * \return 0 on success, -1 on error

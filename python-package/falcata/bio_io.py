@@ -141,13 +141,10 @@ def read_plink_pgen(
 ) -> Dataset:
     """Create a ``falcata.Dataset`` directly from PLINK 2 ``.pgen`` (+ ``.pvar``/``.psam``).
 
-    Supports modes ``0x02``, ``0x03``, and ``0x10`` (2-bit raw, 1-bit biallelic, LD-compressed,
-    and sparse difflist variants) directly into 1-bit/2-bit packed columns without byte expansion.
-
-    .. warning::
-        Valid ``.pgen`` files can load with wrong genotypes and no error; others are rejected
-        (https://github.com/MechaFauna-ai/Falcata/issues/1521). Convert them with ``plink2 --make-bed``
-        and use ``read_plink_bed(..., a1_dosage=True)``, which then counts ALT alleles as a ``.pgen`` file does.
+    Supports PLINK 2 unphased biallelic hardcall modes ``0x02``, ``0x10``, and ``0x11``
+    (2-bit raw, 1-bit + difflist, LD-compressed, all-zero, and sparse difflist variants) directly
+    into 1-bit/2-bit packed columns without byte expansion. Auxiliary tracks (multiallelic,
+    phased hardcalls, and dosages) and fixed-width dosage modes ``0x03``/``0x04`` are rejected.
     """
     p = Path(prefix_or_pgen)
     pgen = p if p.suffix == ".pgen" else p.with_suffix(".pgen")
