@@ -243,9 +243,13 @@ TEST(MonotoneConstraints1352, ExistingTreeValidationScalarAndVector) {
   std::vector<std::unique_ptr<Tree>> trees;
   trees.push_back(std::move(scalar_tree));
 
-  // Violates +1 constraint on feature 0 -> must throw (even if stale existing_constraints claimed +1).
+  // Violates +1 constraint on feature 0 -> must throw when the constraint is new or changed.
   EXPECT_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {}, {1, 0}), std::runtime_error);
-  EXPECT_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {1, 0}, {1, 0}), std::runtime_error);
+  EXPECT_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {-1, 0}, {1, 0}), std::runtime_error);
+  // an unchanged constraint is not checked, even if the trees break it; a changed one beside it is
+  EXPECT_NO_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {1, 0}, {1, 0}));
+  EXPECT_NO_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {1, 0}, {1, 1}));
+  EXPECT_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {0, 1}, {1, 1}), std::runtime_error);
   // Satisfies -1 constraint on feature 0 -> passes.
   EXPECT_NO_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {}, {-1, 0}));
   EXPECT_NO_THROW(GBDT::CheckMonotoneConstraintsForExistingTrees(trees, {-1, 0}, {-1, 0}));

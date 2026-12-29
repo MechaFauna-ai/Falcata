@@ -341,18 +341,26 @@ bool FeatureInfoIsCategorical(const std::string& info) {
 void GBDT::CheckMonotoneConstraintsForExistingTrees(
     const std::vector<std::unique_ptr<Tree>>& trees,
     const std::vector<int8_t>& existing_constraints,
-    const std::vector<int8_t>& new_constraints) {
-  if (trees.empty() || new_constraints.empty()) {
-    return;
-  }
-  bool any_nonzero = false;
-  for (int8_t c : new_constraints) {
-    if (c != 0) {
-      any_nonzero = true;
-      break;
+    const std::vector<int8_t>& new_constraints,
+    const bool warn_if_unchanged) {
+  // Trees can break a constraint that they were trained with (methods intermediate and advanced with missing values, or
+  // a refit), so only a changed or added constraint is a conflict.
+  const auto is_unchanged = [&](size_t f) {
+    return f < existing_constraints.size() && existing_constraints[f] == new_constraints[f];
+  };
+  std::vector<int8_t> checked_constraints(new_constraints);
+  const auto skip_unchanged = [&]() {
+    for (size_t f = 0; f < checked_constraints.size(); ++f) {
+      if (is_unchanged(f)) {
+        checked_constraints[f] = 0;
+      }
     }
+  };
+  if (!warn_if_unchanged) {
+    skip_unchanged();
   }
-  if (!any_nonzero) {
+  if (trees.empty() ||
+      std::all_of(checked_constraints.begin(), checked_constraints.end(), [](int8_t c) { return c == 0; })) {
     return;
   }
   for (size_t tree_idx = 0; tree_idx < trees.size(); ++tree_idx) {
@@ -361,9 +369,8 @@ void GBDT::CheckMonotoneConstraintsForExistingTrees(
       continue;
     }
     if (tree->is_linear() || tree->num_oblique() > 0) {
-      for (size_t f = 0; f < new_constraints.size(); ++f) {
-        if (new_constraints[f] != 0 &&
-            !(f < existing_constraints.size() && existing_constraints[f] == new_constraints[f])) {
+      for (size_t f = 0; f < checked_constraints.size(); ++f) {
+        if (checked_constraints[f] != 0 && !is_unchanged(f)) {
           Log::Fatal("Existing tree %zu has linear leaves or oblique splits and was not trained under the requested "
                      "monotone_constraints; cannot continue or reset training with conflicting monotone_constraints",
                      tree_idx);
@@ -398,8 +405,8 @@ void GBDT::CheckMonotoneConstraintsForExistingTrees(
       const int l = tree->left_child(u);
       const int r = tree->right_child(u);
       const int f = tree->split_feature(u);
-      const int8_t dir = (f >= 0 && static_cast<size_t>(f) < new_constraints.size())
-                             ? new_constraints[static_cast<size_t>(f)]
+      const int8_t dir = (f >= 0 && static_cast<size_t>(f) < checked_constraints.size())
+                             ? checked_constraints[static_cast<size_t>(f)]
                              : static_cast<int8_t>(0);
       if (dir != 0 && !tree->IsNumericalSplit(u)) {
         Log::Fatal("Existing tree %zu has a categorical split on feature %d, which cannot have "
@@ -449,6 +456,15 @@ void GBDT::CheckMonotoneConstraintsForExistingTrees(
               }
             }
             if (pair_violates && LeafRegionsOverlap(lr, rr)) {
+              if (is_unchanged(static_cast<size_t>(f))) {
+                if (checked_constraints[static_cast<size_t>(f)] != 0) {
+                  Log::Warning("Existing tree %zu violates monotone_constraints[%d] = %d, which the existing model was "
+                               "trained with according to its header. Training continues",
+                               tree_idx, f, static_cast<int>(dir));
+                  skip_unchanged();
+                }
+                continue;
+              }
               Log::Fatal("Existing tree %zu violates monotone_constraints[%d] = %d; cannot continue or reset training "
                          "with conflicting monotone_constraints",
                          tree_idx, f, static_cast<int>(dir));
@@ -771,7 +787,8 @@ void GBDT::Init(const Config* config, const Dataset* train_data, const Objective
                "the first model as ordinal_thresholds");
   }
   if (!models_.empty()) {
-    CheckMonotoneConstraintsForExistingTrees(models_, monotone_constraints_, config->monotone_constraints);
+    CheckMonotoneConstraintsForExistingTrees(models_, monotone_constraints_, config->monotone_constraints,
+                                             /*warn_if_unchanged=*/true);
   }
   objective_function_ = objective_function;
   num_tree_per_iteration_ = num_class_;

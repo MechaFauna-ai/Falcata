@@ -127,11 +127,15 @@ class GBDT : public GBDTBase {
   /*! \brief Check per-feature config parameters (lengths, categorical monotone constraints, interaction indices). */
   static void CheckPerFeatureParameters(const Config& config, const Dataset& train_data);
 
-  /*! \brief Verify existing trees do not conflict with new monotone_constraints before merging, continuing, or resetting. */
+  /*! \brief Verify existing trees do not conflict with new monotone_constraints before merging, continuing, or resetting.
+  *        Only a constraint that differs from existing_constraints is an error. With warn_if_unchanged, trees that break an
+  *        unchanged one give a warning: existing_constraints then come from a model header, which can be out of date
+  *        (1.4.0 did not update it in a reset, and merged models take that of their first member). */
   static void CheckMonotoneConstraintsForExistingTrees(
       const std::vector<std::unique_ptr<Tree>>& trees,
       const std::vector<int8_t>& existing_constraints,
-      const std::vector<int8_t>& new_constraints);
+      const std::vector<int8_t>& new_constraints,
+      bool warn_if_unchanged = false);
 
   /*!
   * \brief Merge model from other boosting object. Will insert to the front of current boosting object
@@ -149,7 +153,7 @@ class GBDT : public GBDTBase {
     }
     CheckLeafValueDimensions(merged_models);
     CheckMonotoneConstraintsForExistingTrees(
-        other_gbdt->models_, other_gbdt->monotone_constraints_, monotone_constraints_);
+        other_gbdt->models_, other_gbdt->monotone_constraints_, monotone_constraints_, /*warn_if_unchanged=*/true);
     // the merged trees are scored as this model's iterations and over this model's feature vector: a model
     // with another number of trees per iteration would be summed into the wrong outputs, and one with more
     // features would read past the prediction buffer (heap-buffer-overflow)

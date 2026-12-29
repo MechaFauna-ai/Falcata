@@ -12,6 +12,12 @@ the dates each version was published on [PyPI](https://pypi.org/project/falcata/
   adaptive gradient restarts, divergence gradient-norm checks, stochastic
   quantization imbalance detection, and absent-class constant trees in random
   forests on CPU and CUDA. Masked rows are now excluded from those calculations.
+- Fixed: with `monotone_constraints_method=intermediate` or `advanced` and missing
+  values, `init_model`, `reset_parameter` (such as a learning-rate schedule) and
+  `refit` stopped with "Existing tree violates monotone_constraints" although the
+  constraints had not changed. Only changed or added constraints are now checked
+  against the existing trees; if a continued or refitted model breaks an unchanged
+  one, a warning says so. Only development versions after 1.4.0 were affected.
 - Fixed: on CUDA with `boosting=rf`, updating `Dataset` labels or weights mid-training
   reused stale `forest_count_hist` gradient codes from the old labels, producing wrong
   trees. The count-histogram cache is now invalidated whenever training fields or RF
