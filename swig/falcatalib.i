@@ -89,6 +89,7 @@
 %ignore FLC_EnsembleTrainMetalEx3;
 %ignore FLC_EnsembleTrainFoldMembersEx2;
 %ignore FLC_EnsembleMergeBoostersWithIntercept;
+%ignore FLC_EnsembleMergeBoostersWithClassInterceptsEx2;
 %ignore FLC_EnsembleSelectPearson;
 %ignore FLC_FitNonNegativeRidge;
 %ignore FLC_FitNonNegativeLogistic;

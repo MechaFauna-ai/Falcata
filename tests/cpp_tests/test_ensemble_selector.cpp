@@ -12,6 +12,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 TEST(EnsembleSelector, NonNegativeRidgeRecoversSparseWeightsAndIntercept) {
@@ -881,3 +882,197 @@ TEST(EnsembleSelector, NonFinitePredictionsAndRegressionGuardSwitch) {
   EXPECT_DOUBLE_EQ(wg[1], 0.0);
   EXPECT_TRUE(std::isfinite(loss));
 }
+
+namespace {
+
+void RunMulticlassOVASoftmaxMergeTest(const char* device_type) {
+  constexpr int32_t kN = 360;
+  constexpr int32_t kP = 5;
+  constexpr int32_t kC = 3;
+  std::vector<double> x(static_cast<size_t>(kN) * kP);
+  std::vector<float> y(kN);
+  std::mt19937_64 rng(1462);
+  std::normal_distribution<double> normal_dist(0.0, 1.0);
+  for (int32_t i = 0; i < kN; ++i) {
+    for (int32_t j = 0; j < kP; ++j) {
+      x[static_cast<size_t>(i) * kP + j] = normal_dist(rng);
+    }
+    const double s = x[static_cast<size_t>(i) * kP + 0] * x[static_cast<size_t>(i) * kP + 1] +
+                     std::sin(2.0 * x[static_cast<size_t>(i) * kP + 2]);
+    y[i] = static_cast<float>(s < -0.4 ? 0 : (s < 0.5 ? 1 : 2));
+  }
+
+  const std::string ds_params = std::string("verbosity=-1 num_threads=2 device_type=") + device_type;
+  const std::string base = std::string(
+      "num_class=3 num_leaves=7 verbosity=-1 num_threads=2 device_type=") + device_type;
+  DatasetHandle ds = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, ds_params.c_str(), nullptr, &ds), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds, "label", y.data(), kN, C_API_DTYPE_FLOAT32), 0);
+
+  auto train_one = [&](const std::string& extra, int rounds) -> BoosterHandle {
+    BoosterHandle b = nullptr;
+    const std::string p = base + " " + extra;
+    EXPECT_EQ(FLC_BoosterCreate(ds, p.c_str(), &b), 0) << FLC_GetLastError();
+    int fin = 0;
+    for (int r = 0; r < rounds; ++r) {
+      EXPECT_EQ(FLC_BoosterUpdateOneIter(b, &fin), 0) << FLC_GetLastError();
+    }
+    return b;
+  };
+
+  BoosterHandle ova1 = train_one("objective=multiclassova sigmoid=1.0 seed=1", 6);
+  BoosterHandle ova2 = train_one("objective=multiclassova sigmoid=2.0 seed=2", 5);
+  BoosterHandle mc_gbdt = train_one("objective=multiclass seed=3", 5);
+  BoosterHandle mc_rf = train_one("objective=multiclass boosting=rf bagging_fraction=0.6 bagging_freq=1 seed=4", 5);
+
+  auto pred_mat = [&](BoosterHandle b, int pred_type, int num_iter = -1) -> std::vector<double> {
+    std::vector<double> out(static_cast<size_t>(kN) * kC, 0.0);
+    int64_t out_len = 0;
+    EXPECT_EQ(FLC_BoosterPredictForMat(b, x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1,
+                                       pred_type, 0, num_iter, "", &out_len, out.data()),
+              0) << FLC_GetLastError();
+    EXPECT_EQ(out_len, static_cast<int64_t>(kN) * kC);
+    return out;
+  };
+
+  auto check_softmax_merge = [&](const std::vector<BoosterHandle>& members,
+                                 const std::vector<double>& weights,
+                                 const std::vector<double>& intercepts,
+                                 const std::vector<int>& niters = {},
+                                 int forest_flag = 0) {
+    BoosterHandle merged = nullptr;
+    ASSERT_EQ(FLC_EnsembleMergeBoostersWithClassInterceptsEx2(
+                  members.data(), static_cast<int>(members.size()), weights.data(),
+                  niters.empty() ? nullptr : niters.data(), 0,
+                  intercepts.data(), static_cast<int>(intercepts.size()), forest_flag,
+                  /*multiclass_softmax_output=*/1, &merged),
+              0) << FLC_GetLastError();
+    // Compute reference raw margins directly from individual member boosters (including 1/n_iters for RF).
+    std::vector<double> ref_raw(static_cast<size_t>(kN) * kC, 0.0);
+    for (int32_t i = 0; i < kN; ++i) {
+      for (int32_t c = 0; c < kC; ++c) {
+        ref_raw[static_cast<size_t>(i) * kC + c] = intercepts[static_cast<size_t>(c)];
+      }
+    }
+    for (size_t k = 0; k < members.size(); ++k) {
+      if (weights[k] == 0.0) continue;
+      const int use_it = (!niters.empty() && niters[k] > 0) ? niters[k] : -1;
+      const std::vector<double> mraw = pred_mat(members[k], C_API_PREDICT_RAW_SCORE, use_it);
+      int is_rf_shares = 0;
+      ASSERT_EQ(FLC_BoosterOutputsClassShares(members[k], &is_rf_shares), 0);
+      int total_models = 0;
+      ASSERT_EQ(FLC_BoosterNumberOfTotalModel(members[k], &total_models), 0);
+      const int eff_iters = (use_it > 0) ? std::min(use_it, total_models / kC) : (total_models / kC);
+      const double scale = (is_rf_shares != 0 && eff_iters > 0) ? (weights[k] / static_cast<double>(eff_iters))
+                                                                : weights[k];
+      for (size_t idx = 0; idx < ref_raw.size(); ++idx) {
+        ref_raw[idx] += scale * mraw[idx];
+      }
+    }
+    const std::vector<double> raw = pred_mat(merged, C_API_PREDICT_RAW_SCORE);
+    const std::vector<double> prob = pred_mat(merged, C_API_PREDICT_NORMAL);
+    for (size_t idx = 0; idx < raw.size(); ++idx) {
+      EXPECT_NEAR(raw[idx], ref_raw[idx], 1e-11);
+    }
+    for (int32_t i = 0; i < kN; ++i) {
+      double m = ref_raw[static_cast<size_t>(i) * kC];
+      for (int32_t c = 1; c < kC; ++c) m = std::max(m, ref_raw[static_cast<size_t>(i) * kC + c]);
+      double esum = 0.0;
+      double e[kC];
+      for (int32_t c = 0; c < kC; ++c) {
+        e[c] = std::exp(ref_raw[static_cast<size_t>(i) * kC + c] - m);
+        esum += e[c];
+      }
+      double psum = 0.0;
+      for (int32_t c = 0; c < kC; ++c) {
+        EXPECT_NEAR(prob[static_cast<size_t>(i) * kC + c], e[c] / esum, 1e-11);
+        psum += prob[static_cast<size_t>(i) * kC + c];
+      }
+      EXPECT_NEAR(psum, 1.0, 1e-12);
+    }
+
+    // Text round-trip preserves softmax objective and [objective: multiclass].
+    int64_t slen = 0;
+    ASSERT_EQ(FLC_BoosterSaveModelToString(merged, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, 0, &slen, nullptr), 0);
+    std::string model_str(static_cast<size_t>(slen), '\0');
+    ASSERT_EQ(FLC_BoosterSaveModelToString(merged, 0, -1, C_API_FEATURE_IMPORTANCE_SPLIT, slen, &slen, &model_str[0]), 0);
+    EXPECT_NE(model_str.find("objective=multiclass num_class:3\n"), std::string::npos);
+    EXPECT_EQ(model_str.find("objective=multiclassova"), std::string::npos);
+    EXPECT_NE(model_str.find("[objective: multiclass]"), std::string::npos);
+    EXPECT_EQ(model_str.find("[boosting: rf]"), std::string::npos);
+
+    BoosterHandle loaded = nullptr;
+    int num_iters = 0;
+    ASSERT_EQ(FLC_BoosterLoadModelFromString(model_str.c_str(), &num_iters, &loaded), 0);
+    const std::vector<double> prob_loaded = pred_mat(loaded, C_API_PREDICT_NORMAL);
+    for (size_t idx = 0; idx < prob.size(); ++idx) {
+      EXPECT_NEAR(prob_loaded[idx], prob[idx], 1e-11);
+    }
+    ASSERT_EQ(FLC_BoosterFree(loaded), 0);
+    ASSERT_EQ(FLC_BoosterFree(merged), 0);
+  };
+
+  const std::vector<double> cb = {0.15, -0.1, 0.05};
+  check_softmax_merge({ova1, ova2}, {0.6, 0.4}, cb);
+  check_softmax_merge({ova1, ova2}, {0.8, -0.2}, cb, {4, 3}, /*forest_flag=*/1);
+  check_softmax_merge({ova1, mc_gbdt}, {0.0, 0.7}, cb);
+  check_softmax_merge({ova1, mc_gbdt}, {0.5, 0.5}, cb);
+  check_softmax_merge({mc_gbdt, ova1}, {0.5, 0.5}, cb);
+  check_softmax_merge({ova1, mc_rf}, {0.7, 0.3}, cb);
+  check_softmax_merge({mc_rf, ova1}, {0.3, 0.7}, cb);
+  check_softmax_merge({ova1}, {0.0}, cb);
+
+  // Without multiclass_softmax_output, merging OVA with itself preserves multiclassova (independent sigmoids).
+  BoosterHandle plain_ova = nullptr;
+  const double w1 = 1.0;
+  ASSERT_EQ(FLC_EnsembleMergeBoostersWithClassInterceptsEx2(
+                &ova1, 1, &w1, nullptr, 0, cb.data(), kC, 0, /*multiclass_softmax_output=*/0, &plain_ova),
+            0);
+  const std::vector<double> raw_plain = pred_mat(plain_ova, C_API_PREDICT_RAW_SCORE);
+  const std::vector<double> prob_plain = pred_mat(plain_ova, C_API_PREDICT_NORMAL);
+  for (size_t idx = 0; idx < raw_plain.size(); ++idx) {
+    EXPECT_NEAR(prob_plain[idx], 1.0 / (1.0 + std::exp(-raw_plain[idx])), 1e-12);
+  }
+  ASSERT_EQ(FLC_BoosterFree(plain_ova), 0);
+
+  // Reject strided_members=1 with multiclass_softmax_output=1.
+  BoosterHandle bad = nullptr;
+  EXPECT_NE(FLC_EnsembleMergeBoostersWithClassInterceptsEx2(
+                &ova1, 1, &w1, nullptr, 1, nullptr, 0, 0, /*multiclass_softmax_output=*/1, &bad),
+            0);
+  EXPECT_EQ(bad, nullptr);
+
+  // Reject non-multiclass objective with multiclass_softmax_output=1.
+  std::vector<float> y_reg(kN, 1.5f);
+  DatasetHandle ds_reg = nullptr;
+  ASSERT_EQ(FLC_DatasetCreateFromMat(x.data(), C_API_DTYPE_FLOAT64, kN, kP, 1, "verbosity=-1", nullptr, &ds_reg), 0);
+  ASSERT_EQ(FLC_DatasetSetField(ds_reg, "label", y_reg.data(), kN, C_API_DTYPE_FLOAT32), 0);
+  BoosterHandle reg_b = nullptr;
+  ASSERT_EQ(FLC_BoosterCreate(ds_reg, "objective=regression verbosity=-1 num_threads=2", &reg_b), 0);
+  int fin = 0;
+  ASSERT_EQ(FLC_BoosterUpdateOneIter(reg_b, &fin), 0);
+  EXPECT_NE(FLC_EnsembleMergeBoostersWithClassInterceptsEx2(
+                &reg_b, 1, &w1, nullptr, 0, nullptr, 0, 0, /*multiclass_softmax_output=*/1, &bad),
+            0);
+  EXPECT_EQ(bad, nullptr);
+
+  ASSERT_EQ(FLC_BoosterFree(reg_b), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds_reg), 0);
+  ASSERT_EQ(FLC_BoosterFree(mc_rf), 0);
+  ASSERT_EQ(FLC_BoosterFree(mc_gbdt), 0);
+  ASSERT_EQ(FLC_BoosterFree(ova2), 0);
+  ASSERT_EQ(FLC_BoosterFree(ova1), 0);
+  ASSERT_EQ(FLC_DatasetFree(ds), 0);
+}
+
+}  // namespace
+
+TEST(EnsembleMergeMulticlassSoftmax, AllOVAAndMixedCPU) {
+  RunMulticlassOVASoftmaxMergeTest("cpu");
+}
+
+#ifdef USE_CUDA
+TEST(EnsembleMergeMulticlassSoftmax, AllOVAAndMixedCUDA) {
+  RunMulticlassOVASoftmaxMergeTest("cuda");
+}
+#endif  // USE_CUDA

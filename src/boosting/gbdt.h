@@ -978,11 +978,14 @@ class GBDT : public GBDTBase {
   *        Optional num_iterations (empty or length K, <= 0 uses all trees) truncates each member's trees.
   *        forest_shares_as_margins (margin_mean only): class shares of multiclass forests are inputs of the softmax,
   *        and the merged model has the plain softmax objective, also if all members are forests.
+  *        multiclass_softmax_output (margin_mean only): accept multiclass (softmax or class_share) and multiclassova
+  *        members in any mix and emit the plain softmax objective (multiclass num_class:C).
   */
   static std::unique_ptr<GBDT> BuildMergedEnsemble(
       const std::vector<const GBDT*>& members, const std::vector<double>& weights, bool strided_members,
       const std::vector<int>& num_iterations = {}, double intercept = 0.0,
-      const std::vector<double>& class_intercepts = {}, bool forest_shares_as_margins = false);
+      const std::vector<double>& class_intercepts = {}, bool forest_shares_as_margins = false,
+      bool multiclass_softmax_output = false);
 
   /*!
   * \brief Calculate feature importances

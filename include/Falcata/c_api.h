@@ -2619,7 +2619,9 @@ FALCATA_C_EXPORT int FLC_SelectMulticlassEnsembleWeightsCVCalibrated(
  * such forests, two formulas can turn the blended shares into probabilities. With ``forest_shares != 0`` both are
  * fitted and compared on the held-out folds, and the outputs describe the better one:
  * - ``*out_class_shares == 0``: ``softmax(out_class_intercepts + sum_m out_weights[m] * X[:, m, :])``. Merge the members
- *   with ``forest_shares_as_margins=1`` of ``FLC_EnsembleMergeBoostersWithClassInterceptsEx``.
+ *   with ``forest_shares_as_margins=1`` of ``FLC_EnsembleMergeBoostersWithClassInterceptsEx`` (or
+ *   ``multiclass_softmax_output=1`` of ``FLC_EnsembleMergeBoostersWithClassInterceptsEx2`` when any member uses
+ *   ``objective=multiclassova``).
  * - ``*out_class_shares == 1``: ``out_class_intercepts + sum_m out_weights[m] * X[:, m, :]``, clipped at 0 and divided
  *   by its sum over the classes. The weights sum to 1, the intercepts are not negative, and there is no temperature.
  *   Merge the members with ``forest_shares_as_margins=0``.
@@ -2729,6 +2731,43 @@ FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassInterceptsEx(
     const double* class_intercepts,
     int num_class_intercepts,
     int forest_shares_as_margins,
+    BoosterHandle* out_booster);
+
+/*!
+ * \brief ``FLC_EnsembleMergeBoostersWithClassInterceptsEx`` that can also emit a softmax over ``multiclassova``
+ *        and mixed multiclass members.
+ *
+ * When ``multiclass_softmax_output != 0``, every member must have ``objective=multiclass`` (softmax or random-forest
+ * ``class_share``) or ``objective=multiclassova`` (with any ``sigmoid``) and the same ``num_class``. The merged model
+ * adds the weighted raw margins (and averaged forest shares) plus ``class_intercepts`` and stores
+ * ``objective=multiclass num_class:<C>``, so prediction applies ``softmax(class_intercepts + sum_k weights[k] * raw_k)``
+ * rather than independent per-class sigmoids or share normalization.
+ *
+ * \param member_handles             ``[num_members]`` Boosters with the same features and classes
+ * \param num_members                Number of members, at least 1
+ * \param weights                    ``[num_members]`` finite weights, or NULL for ``1 / num_members``. Members with
+ *                                   weight 0 add no trees
+ * \param num_iterations             ``[num_members]`` iterations to use of each member (``<= 0``: all), or NULL for all
+ * \param strided_members            0: add the raw scores. 1: one output per member (requires
+ *                                   ``forest_shares_as_margins == 0`` and ``multiclass_softmax_output == 0``)
+ * \param class_intercepts           ``[num_class_intercepts]`` finite values to add to the raw score of each class, or NULL
+ * \param num_class_intercepts       Number of classes, or 0 without intercepts
+ * \param forest_shares_as_margins   0: default. 1: treat ``multiclass`` forest shares as softmax margins
+ * \param multiclass_softmax_output  0: keep members' objective. 1: accept ``multiclass`` and ``multiclassova`` members
+ *                                   in any mix and emit ``objective=multiclass`` (softmax)
+ * \param[out] out_booster           New Booster, to be freed with ``FLC_BoosterFree``
+ * \return 0 when succeed, -1 when failure happens
+ */
+FALCATA_C_EXPORT int FLC_EnsembleMergeBoostersWithClassInterceptsEx2(
+    const BoosterHandle* member_handles,
+    int num_members,
+    const double* weights,
+    const int* num_iterations,
+    int strided_members,
+    const double* class_intercepts,
+    int num_class_intercepts,
+    int forest_shares_as_margins,
+    int multiclass_softmax_output,
     BoosterHandle* out_booster);
 
 /*!
