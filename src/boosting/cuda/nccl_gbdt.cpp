@@ -842,7 +842,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                       }
                     }
                   } else if (std::fabs(rf_b) > kEpsilon) {
-                    new_tree->AddBias((1.0 - d_decay) * rf_b);
+                    new_tree->AddBiasToLeaves((1.0 - d_decay) * rf_b);
                   }
                   new_tree->Shrinkage(entry.scale);
                   if (entry.bias != 0.0) {
@@ -1073,7 +1073,7 @@ void NCCLGBDT<GBDT_T>::RefitTree(const int* tree_leaf_prediction, const size_t n
                 }
               }
             } else if (std::fabs(rf_bias) > kEpsilon) {
-              new_tree->AddBias((1.0 - d_decay) * rf_bias);
+              new_tree->AddBiasToLeaves((1.0 - d_decay) * rf_bias);
             }
             this->FinishRefitTree(new_tree, model_index);
             if (kept_mean_change != 0.0) {

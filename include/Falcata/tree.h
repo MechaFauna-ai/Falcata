@@ -548,6 +548,14 @@ class Tree {
     InvalidateShapCache();
   }
 
+  /*! \brief Add val to the leaf outputs only. A refit keeps the internal values of the tree it refits, and those
+   *  already hold the init score that AddBias added in training. */
+  inline void AddBiasToLeaves(double val) {
+    const std::vector<double> internal_value = internal_value_;
+    AddBias(val);
+    internal_value_ = internal_value;
+  }
+
   virtual inline void AddBiasVec(const std::vector<double>& biases) {
     CHECK_EQ(static_cast<int>(biases.size()), leaf_value_dim_);
     if (leaf_value_dim_ > 1) {
